@@ -252,8 +252,16 @@ isolation backend, and shrink the operator's role to policy and state.
 
 - **Agent (node-side):** owns "configure the kubelet to use the managed credential
   provider, verify it, and report state," done through `isolation.Backend` so all three
-  modes work by construction. The agent already runs on every Flex node and already knows
-  the mode; it adds a registry-auth goal state driven by the policy.
+  modes work by construction. The node agent already knows the mode; it adds a
+  registry-auth goal state driven by the policy. Two agents run Flex nodes: `cmd/agent`
+  on Unbounded agent nodes, and the separate AKS Flex Node agent on AKS Flex workers,
+  which is built on the public agent SDK and cannot import `cmd/agent` internals. The
+  reconciler therefore lives in the public `pkg/agent/registryauth` package, which each
+  host agent registers with its controller manager. AKS Flex workers have no
+  pre-created `Machine`, so the AKS Flex Node agent registers one named after its node
+  with only `spec.isolation`, as `cmd/agent` does for agent-registered nodes; an
+  admission policy limits its `aks-flex-node-daemons` credential to that `Machine` and
+  its status.
 - **Operator (control plane):** owns "reconcile the policy (the `node-auth.yaml` content) to
   each node, and read back the node-reported state." It no longer creates a DaemonSet that
   restarts kubelets.
