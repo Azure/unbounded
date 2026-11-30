@@ -553,6 +553,10 @@ Apply ClusterRole/unbounded-daemon-controller-machine
 Apply ClusterRoleBinding/unbounded-daemon-controller-machine
 Apply ClusterRoleBinding/unbounded-bootstrapper-node
 Apply ClusterRoleBinding/unbounded-bootstrapper-node-autoapprove
+Apply ClusterRole/unbounded-aks-flex-node-daemon-machine
+Apply ClusterRoleBinding/unbounded-aks-flex-node-daemon-machine
+Apply ValidatingAdmissionPolicy/unbounded-aks-flex-node-daemon-machine
+Apply ValidatingAdmissionPolicyBinding/unbounded-aks-flex-node-daemon-machine
 `
 
 	if got := plan.Summary(); got != want {
@@ -581,7 +585,7 @@ func TestExecutionOrderGolden(t *testing.T) {
 	}
 
 	// Identity, then the config the Deployment mounts, then the Deployment,
-	// then the Service that fronts it.
+	// then the Service that fronts it. Admission policies activate last.
 	want := `Apply ServiceAccount/unbounded-system/machina-controller
 Apply Role/unbounded-system/machina-controller
 Apply RoleBinding/unbounded-system/machina-controller
@@ -591,9 +595,13 @@ Apply ClusterRole/unbounded-daemon-controller-machine
 Apply ClusterRoleBinding/unbounded-daemon-controller-machine
 Apply ClusterRoleBinding/unbounded-bootstrapper-node
 Apply ClusterRoleBinding/unbounded-bootstrapper-node-autoapprove
+Apply ClusterRole/unbounded-aks-flex-node-daemon-machine
+Apply ClusterRoleBinding/unbounded-aks-flex-node-daemon-machine
 CreateIfAbsent ConfigMap/unbounded-system/machina-config
 Apply Service/unbounded-system/machina-controller
 Apply Deployment/unbounded-system/machina-controller
+Apply ValidatingAdmissionPolicy/unbounded-aks-flex-node-daemon-machine
+Apply ValidatingAdmissionPolicyBinding/unbounded-aks-flex-node-daemon-machine
 `
 
 	if got != want {

@@ -77,3 +77,80 @@ roleRef:
   kind: ClusterRole
   name: system:certificates.k8s.io:certificatesigningrequests:nodeclient
   apiGroup: rbac.authorization.k8s.io
+
+---
+# AKS Flex Node daemons authenticate as system:node:<node> in the
+# aks-flex-node-daemons group; AKS-managed Flex pools approve those credentials
+# and grant MachineOperation access. The daemon also registers a Machine named
+# after its node, when none exists, and reports the RegistryAuth condition on
+# it, the same way the unbounded-agent daemon does.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: unbounded-aks-flex-node-daemon-machine
+rules:
+  - apiGroups: ["unbounded-cloud.io"]
+    resources: ["machines"]
+    verbs: ["create", "get", "list", "watch"]
+  - apiGroups: ["unbounded-cloud.io"]
+    resources: ["machines/status"]
+    verbs: ["get", "update", "patch"]
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: unbounded-aks-flex-node-daemon-machine
+subjects:
+  - kind: Group
+    name: aks-flex-node-daemons
+    apiGroup: rbac.authorization.k8s.io
+roleRef:
+  kind: ClusterRole
+  name: unbounded-aks-flex-node-daemon-machine
+  apiGroup: rbac.authorization.k8s.io
+
+---
+# RBAC cannot scope Machines by name. An AKS Flex Node daemon may write only the
+# Machine named after its own node, may create it only with spec.isolation, so
+# it can never request SSH, PXE, host or agent provisioning or set the
+# operator-owned registry-auth policy, and may update only its status.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: unbounded-aks-flex-node-daemon-machine
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["unbounded-cloud.io"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["machines", "machines/status"]
+  matchConditions:
+    - name: is-aks-flex-node-daemon
+      expression: "'aks-flex-node-daemons' in request.userInfo.groups"
+  validations:
+    - expression: "request.userInfo.username == 'system:node:' + object.metadata.name"
+      message: "AKS Flex Node daemons may only write the Machine named after their own node"
+      reason: Forbidden
+    - expression: "request.operation != 'UPDATE' || (has(request.subResource) && request.subResource == 'status')"
+      message: "AKS Flex Node daemons may update only Machine status"
+      reason: Forbidden
+    - expression: >-
+        request.operation != 'CREATE' || !has(object.spec) ||
+        (!has(object.spec.ssh) && !has(object.spec.pxe) && !has(object.spec.kubernetes) &&
+        !has(object.spec.agent) && !has(object.spec.provider) && !has(object.spec.providerID) &&
+        !has(object.spec.host) && !has(object.spec.configurationRef) && !has(object.spec.allocationRef) &&
+        !has(object.spec.registryAuth) && !(has(object.spec.fenced) && object.spec.fenced))
+      message: "AKS Flex Node daemons may create a Machine with only spec.isolation"
+      reason: Forbidden
+
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: unbounded-aks-flex-node-daemon-machine
+spec:
+  policyName: unbounded-aks-flex-node-daemon-machine
+  validationActions: ["Deny"]
