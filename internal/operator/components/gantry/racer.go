@@ -25,13 +25,14 @@ import (
 )
 
 const (
-	// RacerCacheName is the ClusterCache that switches an enabled Gantry
-	// installation to its Racer backend. The Gantry agent always serves the
-	// cache with this name (internal/gantry/racer.CacheName), so no other
-	// cache name can select it.
-	RacerCacheName = "gantry"
+	// racerCacheName is the ClusterCache that switches an enabled Gantry
+	// installation to its Racer backend. The operator passes it to Gantry in
+	// racerCacheEnv, so this is the only definition of the name.
+	racerCacheName = "gantry"
 
-	racerEnabledEnv    = "GANTRY_RACER_ENABLED"
+	// racerCacheEnv tells Gantry which Racer cache to serve. Gantry uses the
+	// default backend when it is unset.
+	racerCacheEnv      = "GANTRY_RACER_CACHE"
 	racerClientVolume  = "racer-client"
 	racerOriginVolume  = "racer-origin"
 	reasonRacerPending = "RacerPending"
@@ -48,7 +49,7 @@ const (
 // SDK role. The Racer dataplane creates both directories; Gantry connects to
 // the client socket and listens on the origin socket.
 func racerSocketDir(role string) string {
-	return "/run/racer/" + RacerCacheName + "/" + role
+	return "/run/racer/" + racerCacheName + "/" + role
 }
 
 // racerMode reports whether the Gantry Racer backend is requested and, when
@@ -61,13 +62,13 @@ func racerSocketDir(role string) string {
 func racerMode(ctx context.Context, env *component.Env) (requested, conflict bool, placement *workload.NodePlacement, err error) {
 	cache := &racerv1.ClusterCache{}
 
-	err = env.LiveReader().Get(ctx, client.ObjectKey{Name: RacerCacheName}, cache)
+	err = env.LiveReader().Get(ctx, client.ObjectKey{Name: racerCacheName}, cache)
 	if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) {
 		return false, false, nil, nil
 	}
 
 	if err != nil {
-		return false, false, nil, fmt.Errorf("get ClusterCache/%s: %w", RacerCacheName, err)
+		return false, false, nil, fmt.Errorf("get ClusterCache/%s: %w", racerCacheName, err)
 	}
 
 	if cache.DeletionTimestamp != nil {
@@ -98,7 +99,7 @@ func racerMode(ctx context.Context, env *component.Env) (requested, conflict boo
 // dataplane before switching to the Racer backend.
 func racerPending() component.Result {
 	return component.NotReadyAfter(reasonRacerPending,
-		fmt.Sprintf("ClusterCache/%s selects the Gantry Racer backend; waiting for DaemonSet/%s", RacerCacheName, workload.DataplaneDaemonSetName),
+		fmt.Sprintf("ClusterCache/%s selects the Gantry Racer backend; waiting for DaemonSet/%s", racerCacheName, workload.DataplaneDaemonSetName),
 		racerPendingRequeue)
 }
 
@@ -106,7 +107,7 @@ func racerPending() component.Result {
 // origin. Gantry stays in default mode because it is the origin for that cache.
 func racerOriginConflict() component.Result {
 	return component.NotReady(reasonRacerOriginConflict,
-		fmt.Sprintf("ClusterCache/%s must not set spec.origin because Gantry is its origin; Gantry stays in default mode", RacerCacheName))
+		fmt.Sprintf("ClusterCache/%s must not set spec.origin because Gantry is its origin; Gantry stays in default mode", racerCacheName))
 }
 
 // applyRacerMode configures the Gantry agent DaemonSet for the Racer backend:
@@ -131,7 +132,7 @@ func applyRacerMode(obj *unstructured.Unstructured, placement *workload.NodePlac
 
 		found = true
 
-		if err := upsertNamed(container, "env", &corev1.EnvVar{Name: racerEnabledEnv, Value: "true"}); err != nil {
+		if err := upsertNamed(container, "env", &corev1.EnvVar{Name: racerCacheEnv, Value: racerCacheName}); err != nil {
 			return err
 		}
 
@@ -261,7 +262,7 @@ func upsertNamed(obj map[string]any, field string, value any) error {
 // deleted, starts deleting, or changes its spec (generation), such as adding
 // or removing spec.origin. Status-only writes do not change the Gantry mode.
 func racerCachePredicate() predicate.Predicate {
-	match := func(obj client.Object) bool { return obj.GetName() == RacerCacheName }
+	match := func(obj client.Object) bool { return obj.GetName() == racerCacheName }
 
 	return predicate.Funcs{
 		CreateFunc: func(ev event.CreateEvent) bool { return match(ev.Object) },

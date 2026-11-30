@@ -73,7 +73,7 @@ func TestGantryIntegration(t *testing.T) {
 	// Multiple upstreams make ns routing necessary rather than letting a
 	// missing namespace silently succeed via Gantry's single-upstream default.
 	cfg := &config.Config{
-		RacerEnabled: true,
+		RacerCache: "gantry",
 		UpstreamRegistries: []config.UpstreamRegistry{
 			{Name: "loadgen.invalid", Endpoint: upstreamServer.URL},
 			{Name: "unused.invalid", Endpoint: upstreamServer.URL + "/wrong-upstream"},
@@ -283,7 +283,7 @@ func TestGantryGenericBlobs(t *testing.T) {
 
 	upstreamServer := httptest.NewServer(catalog.handler())
 	t.Cleanup(upstreamServer.Close)
-	cfg := &config.Config{RacerEnabled: true, UpstreamRegistries: []config.UpstreamRegistry{{Name: "loadgen.invalid", Endpoint: upstreamServer.URL}}}
+	cfg := &config.Config{RacerCache: "gantry", UpstreamRegistries: []config.UpstreamRegistry{{Name: "loadgen.invalid", Endpoint: upstreamServer.URL}}}
 	upstream, err := origin.New(cfg)
 	require.NoError(t, err)
 	client := racersdktest.NewClient(t, gantryracer.Origin(cfg, upstream))

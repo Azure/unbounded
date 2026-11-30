@@ -35,6 +35,7 @@ import (
 	"time"
 
 	"gopkg.in/yaml.v3"
+	"k8s.io/apimachinery/pkg/util/validation"
 )
 
 // Recognized StorageMode values.
@@ -55,12 +56,14 @@ const (
 // Config is the typed configuration surface.
 //
 // Fields carry YAML tags matching the file names, except environment-only
-// switches such as RacerEnabled. Defaults are set by
+// switches such as RacerCache. Defaults are set by
 // NewDefault; see Validate for hard correctness constraints.
 type Config struct {
-	// RacerEnabled is an environment-only opt-in (GANTRY_RACER_ENABLED).
-	// The Racer cache name is fixed to gantry.
-	RacerEnabled bool `yaml:"-"`
+	// RacerCache is the Racer ClusterCache Gantry serves. It is set only from
+	// the environment (GANTRY_RACER_CACHE), which the operator sets when a
+	// ClusterCache selects the Racer backend. Empty selects the default
+	// backend.
+	RacerCache string `yaml:"-"`
 
 	// Zero resource limits select SDK defaults. Negative values are invalid.
 	RacerMaxConnections           int `yaml:"racer_max_connections"`
@@ -563,7 +566,7 @@ type LegacyDeprecatedConfig struct {
 // All fields are set; Validate against this MUST pass.
 func NewDefault() *Config {
 	return &Config{
-		RacerEnabled:                  false,
+		RacerCache:                    "",
 		RacerMaxConnections:           64,
 		RacerOriginConcurrentRequests: 64,
 		RacerRetryBudget:              30 * time.Second,
@@ -795,7 +798,7 @@ func (c *Config) LoadEnv(env func(string) string) error {
 		}
 	}
 
-	setBool("RACER_ENABLED", &c.RacerEnabled)
+	setStr("RACER_CACHE", &c.RacerCache)
 	setInt("RACER_MAX_CONNECTIONS", &c.RacerMaxConnections)
 	setInt("RACER_ORIGIN_CONCURRENT_REQUESTS", &c.RacerOriginConcurrentRequests)
 	setDur("RACER_RETRY_BUDGET", &c.RacerRetryBudget)
@@ -1056,13 +1059,28 @@ func Load(args []string, env func(string) string, configPath string) (*Config, *
 	return c, fs, nil
 }
 
+// RacerEnabled reports whether Gantry serves a Racer cache instead of the
+// default backend.
+func (c *Config) RacerEnabled() bool {
+	return c.RacerCache != ""
+}
+
 // Validate runs hard-correctness checks on c. Returns nil if c is usable;
 // otherwise returns a joined error listing every problem found.
 func (c *Config) Validate() error {
 	var errs []error
 
-	if c.RacerEnabled && c.ArtifactStreamingEnabled {
-		errs = append(errs, errors.New("artifact_streaming_enabled cannot be combined with GANTRY_RACER_ENABLED; Artifact Streaming requires the containerd backend"))
+	if c.RacerEnabled() {
+		// The cache names a ClusterCache, so it follows Kubernetes object
+		// naming. Checking it here keeps an invalid name from reaching the
+		// socket paths built from it.
+		for _, msg := range validation.IsDNS1123Subdomain(c.RacerCache) {
+			errs = append(errs, fmt.Errorf("GANTRY_RACER_CACHE %q: %s", c.RacerCache, msg))
+		}
+	}
+
+	if c.RacerEnabled() && c.ArtifactStreamingEnabled {
+		errs = append(errs, errors.New("artifact_streaming_enabled cannot be combined with GANTRY_RACER_CACHE; Artifact Streaming requires the containerd backend"))
 	}
 
 	mustAddr := func(field, val string) {
@@ -1077,13 +1095,13 @@ func (c *Config) Validate() error {
 	}
 	mustAddr("mirror_listen", c.MirrorListen)
 
-	if !c.RacerEnabled {
+	if !c.RacerEnabled() {
 		mustAddr("transfer_listen", c.TransferListen)
 	}
 
 	mustAddr("metrics_listen", c.MetricsListen)
 
-	if !c.RacerEnabled {
+	if !c.RacerEnabled() {
 		if c.ArtifactStreamingEnabled && len(c.ArtifactStreamingAllowedHostSuffixes) == 0 {
 			errs = append(errs, errors.New("artifact_streaming_enabled requires artifact_streaming_allowed_host_suffixes"))
 		}
@@ -1145,7 +1163,7 @@ func (c *Config) Validate() error {
 	// breaking change). We do neither; the fields exist as no-ops
 	// until a future major version removes them.
 
-	if !c.RacerEnabled {
+	if !c.RacerEnabled() {
 		switch c.StorageMode {
 		case StorageModeContainerd:
 			// valid
@@ -1222,7 +1240,7 @@ func (c *Config) Validate() error {
 		errs = append(errs, fmt.Errorf("log_format %q: must be json|text", c.LogFormat))
 	}
 
-	if c.RacerEnabled {
+	if c.RacerEnabled() {
 		for i, ur := range c.UpstreamRegistries {
 			if ur.Name == "" {
 				continue

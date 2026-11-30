@@ -23,7 +23,10 @@ func TestArtifactStreamingAndRacerCompatibility(t *testing.T) {
 			config := NewDefault()
 			config.UpstreamRegistries = []UpstreamRegistry{{Name: "registry.example.com", Endpoint: "https://registry.example.com"}}
 			config.ArtifactStreamingEnabled = test.streaming
-			config.RacerEnabled = test.racer
+
+			if test.racer {
+				config.RacerCache = "gantry"
+			}
 
 			err := config.Validate()
 			if test.streaming && test.racer {

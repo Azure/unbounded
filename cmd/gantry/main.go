@@ -137,7 +137,7 @@ func runAgent(args []string) error {
 		logger.Info("tracing enabled", slog.String("service", tracing.ServiceName()))
 	}
 
-	if c.RacerEnabled {
+	if c.RacerEnabled() {
 		return runRacerAgent(c, logger)
 	}
 

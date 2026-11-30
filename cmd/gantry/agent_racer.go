@@ -41,7 +41,7 @@ func runRacerAgent(c *config.Config, logger *slog.Logger) error {
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
 
-	cache := racer.CacheName
+	cache := c.RacerCache
 
 	client, err := racersdk.NewClient(racer.ClientConfig(c, cache))
 	if err != nil {
@@ -128,9 +128,9 @@ func serveRacerAgent(ctx context.Context, c *config.Config, logger *slog.Logger,
 		}
 	}
 
-	logger.Info("Racer agent started", slog.String("cache", racer.CacheName), slog.String("mirror", listener.Addr().String()))
+	logger.Info("Racer agent started", slog.String("cache", cache), slog.String("mirror", listener.Addr().String()))
 
-	return superviseRacerAgent(ctx, logger, mirrorSrv, &ready, deps.probe, racerAgentEvents{
+	return superviseRacerAgent(ctx, logger, mirrorSrv, &ready, cache, deps.probe, racerAgentEvents{
 		originDone: originDone, originErr: &originErr,
 		mirror: mirrorErrors, ops: opsErrors, pprof: pprofErrors,
 	})
@@ -146,7 +146,7 @@ type racerAgentEvents struct {
 
 // superviseRacerAgent watches endpoint exits and socket availability. Startup and
 // cleanup stay in serveRacerAgent, which registers ownership before serving HTTP.
-func superviseRacerAgent(ctx context.Context, logger *slog.Logger, mirrorSrv *mirror.Server, ready *atomic.Bool, probe func(context.Context, string) error, events racerAgentEvents) error {
+func superviseRacerAgent(ctx context.Context, logger *slog.Logger, mirrorSrv *mirror.Server, ready *atomic.Bool, cache string, probe func(context.Context, string) error, events racerAgentEvents) error {
 	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
 
@@ -177,7 +177,7 @@ func superviseRacerAgent(ctx context.Context, logger *slog.Logger, mirrorSrv *mi
 
 			events.pprof = nil
 		case <-ticker.C:
-			available := racerSocketsAvailable(ctx, probe)
+			available := racerSocketsAvailable(ctx, cache, probe)
 			ready.Store(available)
 
 			if available && !markedReady {
@@ -193,12 +193,12 @@ func superviseRacerAgent(ctx context.Context, logger *slog.Logger, mirrorSrv *mi
 
 // A successful Unix dial proves socket availability only, not cache readiness,
 // cluster health, origin registration, or the ability to serve an object.
-func racerSocketsAvailable(ctx context.Context, probe func(context.Context, string) error) bool {
+func racerSocketsAvailable(ctx context.Context, cache string, probe func(context.Context, string) error) bool {
 	ctx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
 	defer cancel()
 
 	for _, role := range []string{"origin", "client"} {
-		if err := probe(ctx, racer.SocketPath(role)); err != nil {
+		if err := probe(ctx, racer.SocketPath(cache, role)); err != nil {
 			return false
 		}
 	}

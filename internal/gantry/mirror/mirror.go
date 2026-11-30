@@ -893,7 +893,7 @@ func (s *Server) handleV2(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if s.cfg.RacerEnabled {
+	if s.cfg.RacerEnabled() {
 		s.logger.Error("mirror: Racer enabled without a content backend")
 		http.Error(w, "Racer unavailable", http.StatusServiceUnavailable)
 

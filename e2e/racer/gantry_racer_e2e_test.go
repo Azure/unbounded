@@ -22,7 +22,7 @@ import (
 const (
 	gantrySite      = "gantry-racer-e2e"
 	gantryCacheName = "gantry"
-	gantryEnv       = "GANTRY_RACER_ENABLED"
+	gantryEnv       = "GANTRY_RACER_CACHE"
 	gantryGateLog   = "Racer sockets accept connections; mirror startup gate released"
 	gantryRepo      = "unbounded/gantry"
 
@@ -83,7 +83,7 @@ metadata:
 
 	h.waitFor("Gantry DaemonSet in Racer mode", 5*time.Minute, func() (bool, string) {
 		env := h.gantryEnv()
-		return env == "true", gantryEnv + "=" + env
+		return env == gantryCacheName, gantryEnv + "=" + env
 	})
 	h.checkGantryRacerSpec()
 	h.rollout("daemonset", "gantry", 5*time.Minute)
@@ -171,7 +171,7 @@ func (h *harness) patchGantryUpstream() {
 	h.kubectl("-n", operatorNamespace, "patch", "configmap", "gantry-config", "--type=merge", "-p", string(patch))
 }
 
-// gantryEnv returns the GANTRY_RACER_ENABLED value on the gantry container.
+// gantryEnv returns the GANTRY_RACER_CACHE value on the gantry container.
 func (h *harness) gantryEnv() string {
 	h.t.Helper()
 
