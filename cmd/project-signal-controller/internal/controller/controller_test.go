@@ -574,6 +574,8 @@ func TestValidateStageEvidenceSummaryBoundaries(t *testing.T) {
 				DriverVersion:      "580.1",
 				GPUInventoryDigest: "sha256:" + strings.Repeat("8", 64),
 			},
+			VisibleDevices: []string{"gpu-index-0"},
+			CoveredDevices: []string{"gpu-index-0"},
 		}},
 		DurableEvidenceDigest: "sha256:" + strings.Repeat("b", 64),
 	}
@@ -965,11 +967,52 @@ func TestResolvedQualificationEvidenceHandlesNonPassingStages(t *testing.T) {
 	})
 }
 
-func TestMergeResolvedQualificationFingerprintAllowsDifferentVisibleGPUInventory(t *testing.T) {
+func TestResolvedQualificationEvidencePropagatesDeviceIdentity(t *testing.T) {
+	t.Parallel()
+
+	node := qualificationNode("node", "node-uid", "boot-a")
+	scheme := qualificationScheme(t)
+	kube := fake.NewClientBuilder().WithScheme(scheme).WithObjects(node).Build()
+	reconciler := &RunReconciler{
+		Client:          kube,
+		APIReader:       kube,
+		ControllerImage: pinnedImage("controller", "a"),
+	}
+	run, summary, runnerImage := resolvedTerminalTestRun(
+		t,
+		node,
+		signalv1.StageVerdictPassed,
+		false,
+	)
+
+	identity, verdict, reason, err := reconciler.resolvedQualificationEvidenceIdentity(
+		context.Background(),
+		run,
+		[]signalv1.StageEvidenceSummary{summary},
+		[]string{runnerImage},
+		"Pass",
+		"AllRequiredStagesPassed",
+	)
+	if err != nil {
+		t.Fatalf("resolvedQualificationEvidenceIdentity() error = %v", err)
+	}
+
+	devices := []string{"gpu-index-0"}
+	if identity == nil || verdict != "Pass" || reason != "AllRequiredStagesPassed" ||
+		!slices.Equal(identity.Participants[0].VisibleDevices, devices) ||
+		!slices.Equal(identity.Participants[0].CoveredDevices, devices) ||
+		!slices.Equal(identity.Stages[0].Participants[0].VisibleDevices, devices) ||
+		!slices.Equal(identity.Stages[0].Participants[0].CoveredDevices, devices) {
+		t.Fatalf("resolved device evidence identity = %#v, verdict %q, reason %q", identity, verdict, reason)
+	}
+}
+
+func TestMergeResolvedQualificationFingerprintAllowsDifferentGPUInventoryDigest(t *testing.T) {
 	t.Parallel()
 
 	fullInventory := "sha256:" + strings.Repeat("1", 64)
 	subsetInventory := "sha256:" + strings.Repeat("2", 64)
+	devices := []string{"gpu-index-0"}
 	current := signalv1.ParticipantEvidenceIdentity{
 		Start: signalv1.NodeFingerprint{
 			DriverVersion:      "590.48.01",
@@ -979,6 +1022,8 @@ func TestMergeResolvedQualificationFingerprintAllowsDifferentVisibleGPUInventory
 			DriverVersion:      "590.48.01",
 			GPUInventoryDigest: fullInventory,
 		},
+		VisibleDevices: devices,
+		CoveredDevices: devices,
 	}
 	observed := signalv1.ParticipantEvidenceIdentity{
 		Start: signalv1.NodeFingerprint{
@@ -989,6 +1034,8 @@ func TestMergeResolvedQualificationFingerprintAllowsDifferentVisibleGPUInventory
 			DriverVersion:      "590.48.01",
 			GPUInventoryDigest: subsetInventory,
 		},
+		VisibleDevices: devices,
+		CoveredDevices: devices,
 	}
 
 	if err := mergeResolvedQualificationFingerprint(&current, observed); err != nil {
@@ -998,6 +1045,33 @@ func TestMergeResolvedQualificationFingerprintAllowsDifferentVisibleGPUInventory
 	if current.Start.GPUInventoryDigest != fullInventory ||
 		current.End.GPUInventoryDigest != fullInventory {
 		t.Fatalf("participant inventory digest = %#v, want retained full inventory", current)
+	}
+}
+
+func TestMergeResolvedQualificationFingerprintRejectsDeviceIdentityDrift(t *testing.T) {
+	t.Parallel()
+
+	digest := "sha256:" + strings.Repeat("1", 64)
+	fingerprint := signalv1.NodeFingerprint{
+		DriverVersion:      "590.48.01",
+		GPUInventoryDigest: digest,
+	}
+	current := signalv1.ParticipantEvidenceIdentity{
+		Start:          fingerprint,
+		End:            fingerprint,
+		VisibleDevices: []string{"gpu-index-0"},
+		CoveredDevices: []string{"gpu-index-0"},
+	}
+	observed := signalv1.ParticipantEvidenceIdentity{
+		Start:          fingerprint,
+		End:            fingerprint,
+		VisibleDevices: []string{"gpu-index-1"},
+		CoveredDevices: []string{"gpu-index-1"},
+	}
+
+	if err := mergeResolvedQualificationFingerprint(&current, observed); err == nil ||
+		!strings.Contains(err.Error(), "device evidence disagrees") {
+		t.Fatalf("mergeResolvedQualificationFingerprint() error = %v", err)
 	}
 }
 
@@ -2022,11 +2096,13 @@ func resolvedTerminalTestRun(
 		}
 
 		summary.Participants = []signalv1.ParticipantEvidenceIdentity{{
-			Index:   0,
-			Role:    signalv1.ParticipantRoleRequester,
-			Verdict: participantVerdict,
-			Start:   stageFingerprint,
-			End:     stageFingerprint,
+			Index:          0,
+			Role:           signalv1.ParticipantRoleRequester,
+			Verdict:        participantVerdict,
+			Start:          stageFingerprint,
+			End:            stageFingerprint,
+			VisibleDevices: []string{"gpu-index-0"},
+			CoveredDevices: []string{"gpu-index-0"},
 		}}
 	}
 

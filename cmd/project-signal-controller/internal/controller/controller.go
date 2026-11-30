@@ -5168,6 +5168,16 @@ func (r *RunReconciler) qualificationEvidenceIdentity(
 			identity := &participants[observed.ParticipantIndex]
 			if index == 0 {
 				identity.Start = observed.Start
+				identity.VisibleDevices = append([]string(nil), observed.VisibleDevices...)
+				identity.CoveredDevices = append([]string(nil), observed.CoveredDevices...)
+			} else if !slices.Equal(identity.VisibleDevices, observed.VisibleDevices) ||
+				!slices.Equal(identity.CoveredDevices, observed.CoveredDevices) {
+				verdict = "Inconclusive"
+				reason = fmt.Sprintf(
+					"QualificationEvidenceIdentityMismatch: check %s participant %d device evidence changed",
+					run.Spec.Checks[index].ID,
+					observed.ParticipantIndex,
+				)
 			}
 
 			identity.End = observed.End
@@ -5503,9 +5513,20 @@ func mergeResolvedQualificationFingerprint(
 		return errors.New("GPU inventory digest is missing, mismatched, or invalid")
 	}
 
+	if len(observed.VisibleDevices) == 0 ||
+		!slices.Equal(observed.VisibleDevices, observed.CoveredDevices) {
+		return errors.New("visible and covered device evidence is missing or mismatched")
+	}
+
 	if current.Start.DriverVersion != "" &&
 		current.Start.DriverVersion != observed.Start.DriverVersion {
 		return errors.New("driver version disagrees across qualification stages")
+	}
+
+	if len(current.VisibleDevices) > 0 &&
+		(!slices.Equal(current.VisibleDevices, observed.VisibleDevices) ||
+			!slices.Equal(current.CoveredDevices, observed.CoveredDevices)) {
+		return errors.New("device evidence disagrees across qualification stages")
 	}
 
 	current.Start.DriverVersion = observed.Start.DriverVersion
@@ -5514,6 +5535,11 @@ func mergeResolvedQualificationFingerprint(
 	if current.Start.GPUInventoryDigest == "" {
 		current.Start.GPUInventoryDigest = observed.Start.GPUInventoryDigest
 		current.End.GPUInventoryDigest = observed.End.GPUInventoryDigest
+	}
+
+	if len(current.VisibleDevices) == 0 {
+		current.VisibleDevices = append([]string(nil), observed.VisibleDevices...)
+		current.CoveredDevices = append([]string(nil), observed.CoveredDevices...)
 	}
 
 	return nil

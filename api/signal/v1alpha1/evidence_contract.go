@@ -52,6 +52,14 @@ type ParticipantEvidenceIdentity struct {
 	Verdict QualificationVerdict `json:"verdict"`
 	Start   NodeFingerprint      `json:"start"`
 	End     NodeFingerprint      `json:"end"`
+	// +kubebuilder:validation:MaxItems=64
+	// +listType=set
+	// +kubebuilder:validation:items:MaxLength=128
+	VisibleDevices []string `json:"visibleDevices,omitempty"`
+	// +kubebuilder:validation:MaxItems=64
+	// +listType=set
+	// +kubebuilder:validation:items:MaxLength=128
+	CoveredDevices []string `json:"coveredDevices,omitempty"`
 }
 
 const MaxDeviceIntervalCoverageEntries = 64

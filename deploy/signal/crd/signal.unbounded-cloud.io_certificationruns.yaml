@@ -2285,6 +2285,13 @@ spec:
                       participants:
                         items:
                           properties:
+                            coveredDevices:
+                              items:
+                                maxLength: 128
+                                type: string
+                              maxItems: 64
+                              type: array
+                              x-kubernetes-list-type: set
                             end:
                               properties:
                                 bootID:
@@ -2371,6 +2378,13 @@ spec:
                               - Fail
                               - Inconclusive
                               type: string
+                            visibleDevices:
+                              items:
+                                maxLength: 128
+                                type: string
+                              maxItems: 64
+                              type: array
+                              x-kubernetes-list-type: set
                           required:
                           - end
                           - index
@@ -2752,6 +2766,13 @@ spec:
                             participants:
                               items:
                                 properties:
+                                  coveredDevices:
+                                    items:
+                                      maxLength: 128
+                                      type: string
+                                    maxItems: 64
+                                    type: array
+                                    x-kubernetes-list-type: set
                                   end:
                                     properties:
                                       bootID:
@@ -2838,6 +2859,13 @@ spec:
                                     - Fail
                                     - Inconclusive
                                     type: string
+                                  visibleDevices:
+                                    items:
+                                      maxLength: 128
+                                      type: string
+                                    maxItems: 64
+                                    type: array
+                                    x-kubernetes-list-type: set
                                 required:
                                 - end
                                 - index

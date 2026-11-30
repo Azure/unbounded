@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -37,6 +38,36 @@ func qualificationBackendEvidence(
 	verdicts []signalv1.QualificationVerdict,
 	perDeviceCoverage bool,
 ) string {
+	return qualificationBackendEvidenceWithDevices(
+		t,
+		run,
+		checkIndex,
+		startedAt,
+		finishedAt,
+		maxGap,
+		starts,
+		ends,
+		verdicts,
+		perDeviceCoverage,
+		nil,
+		nil,
+	)
+}
+
+func qualificationBackendEvidenceWithDevices(
+	t *testing.T,
+	run *signalv1.CertificationRun,
+	checkIndex int,
+	startedAt time.Time,
+	finishedAt time.Time,
+	maxGap *metav1.Duration,
+	starts []signalv1.NodeFingerprint,
+	ends []signalv1.NodeFingerprint,
+	verdicts []signalv1.QualificationVerdict,
+	perDeviceCoverage bool,
+	visibleDevices [][]string,
+	coveredDevices [][]string,
+) string {
 	t.Helper()
 
 	participants := make([]adapterParticipantBackendEvidence, len(starts))
@@ -52,6 +83,8 @@ func qualificationBackendEvidence(
 			Start:             starts[index],
 			End:               ends[index],
 			MaxObservedGap:    maxGap,
+			VisibleDevices:    append([]string(nil), visibleDevicesAt(visibleDevices, index)...),
+			CoveredDevices:    append([]string(nil), visibleDevicesAt(coveredDevices, index)...),
 			PerDeviceCoverage: perDeviceCoverage,
 			Resource: adapterBackendObjectEvidence{
 				APIVersion: "v1",
@@ -93,6 +126,14 @@ func qualificationBackendEvidence(
 	}
 
 	return string(content)
+}
+
+func visibleDevicesAt(devices [][]string, index int) []string {
+	if index >= len(devices) {
+		return nil
+	}
+
+	return devices[index]
 }
 
 func TestQualificationEvidenceRejectsEarlySuccessAndUnsupportedContinuity(t *testing.T) {
@@ -325,6 +366,163 @@ func TestQualificationEvidenceDoesNotInferMultiParticipantVerdicts(t *testing.T)
 		identity.Participants[0].Verdict != signalv1.QualificationVerdictPass ||
 		identity.Participants[1].Verdict != signalv1.QualificationVerdictInconclusive {
 		t.Fatalf("multi-participant evidence identity = %#v, verdict %q", identity, verdict)
+	}
+}
+
+func TestQualificationEvidencePropagatesStableDeviceIdentity(t *testing.T) {
+	t.Parallel()
+
+	scheme := runtime.NewScheme()
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+
+	node := qualificationNode("node", "node-uid", "boot-a")
+	kube := fake.NewClientBuilder().WithScheme(scheme).WithObjects(node).Build()
+	reconciler := &RunReconciler{
+		Client:          kube,
+		APIReader:       kube,
+		ControllerImage: pinnedImage("controller", "a"),
+	}
+
+	finishedAt := time.Now().UTC()
+	run := qualificationRun("run", node, signalv1.QualificationVerdictPass, finishedAt)
+	run.Annotations = map[string]string{
+		RunStartIdentityAnnotation: `[{"nodeUID":"node-uid","bootID":"boot-a"}]`,
+	}
+	start := metav1.NewTime(finishedAt.Add(-time.Minute))
+	finish := metav1.NewTime(finishedAt)
+	devices := []string{"gpu-index-0", "gpu-index-1"}
+	fingerprint := signalv1.NodeFingerprint{NodeUID: node.UID, BootID: "boot-a"}
+
+	identity, verdict, reason, err := reconciler.qualificationEvidenceIdentity(
+		context.Background(),
+		run,
+		[]signalv1.CheckStatus{{
+			ID:    signalv1.CheckID("R01"),
+			Phase: signalv1.CheckPhaseSucceeded,
+			BackendEvidence: signalv1.BackendEvidenceStatus{
+				Complete: true,
+				Content: qualificationBackendEvidenceWithDevices(
+					t,
+					run,
+					0,
+					start.Time,
+					finish.Time,
+					nil,
+					[]signalv1.NodeFingerprint{fingerprint},
+					[]signalv1.NodeFingerprint{fingerprint},
+					[]signalv1.QualificationVerdict{signalv1.QualificationVerdictPass},
+					true,
+					[][]string{devices},
+					[][]string{devices},
+				),
+			},
+		}},
+		"Pass",
+		"",
+	)
+	if err != nil {
+		t.Fatalf("qualificationEvidenceIdentity() error = %v", err)
+	}
+
+	if identity == nil || verdict != "Pass" || reason != "" ||
+		!slices.Equal(identity.Participants[0].VisibleDevices, devices) ||
+		!slices.Equal(identity.Participants[0].CoveredDevices, devices) {
+		t.Fatalf("device evidence identity = %#v, verdict %q, reason %q", identity, verdict, reason)
+	}
+}
+
+func TestQualificationEvidenceRejectsDeviceIdentityDrift(t *testing.T) {
+	t.Parallel()
+
+	scheme := runtime.NewScheme()
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+
+	node := qualificationNode("node", "node-uid", "boot-a")
+	kube := fake.NewClientBuilder().WithScheme(scheme).WithObjects(node).Build()
+	reconciler := &RunReconciler{
+		Client:          kube,
+		APIReader:       kube,
+		ControllerImage: pinnedImage("controller", "a"),
+	}
+
+	finishedAt := time.Now().UTC()
+	run := qualificationRun("run", node, signalv1.QualificationVerdictPass, finishedAt)
+	run.Annotations = map[string]string{
+		RunStartIdentityAnnotation: `[{"nodeUID":"node-uid","bootID":"boot-a"}]`,
+	}
+	secondCheck := run.Spec.Checks[0]
+	secondCheck.ID = signalv1.CheckID("R02")
+	run.Spec.Checks = append(run.Spec.Checks, secondCheck)
+	refreshPlanDigest(run)
+
+	start := metav1.NewTime(finishedAt.Add(-time.Minute))
+	finish := metav1.NewTime(finishedAt)
+	fingerprint := signalv1.NodeFingerprint{NodeUID: node.UID, BootID: "boot-a"}
+	statuses := []signalv1.CheckStatus{
+		{
+			ID:    signalv1.CheckID("R01"),
+			Phase: signalv1.CheckPhaseSucceeded,
+			BackendEvidence: signalv1.BackendEvidenceStatus{
+				Complete: true,
+				Content: qualificationBackendEvidenceWithDevices(
+					t,
+					run,
+					0,
+					start.Time,
+					finish.Time,
+					nil,
+					[]signalv1.NodeFingerprint{fingerprint},
+					[]signalv1.NodeFingerprint{fingerprint},
+					[]signalv1.QualificationVerdict{signalv1.QualificationVerdictPass},
+					true,
+					[][]string{{"gpu-index-0"}},
+					[][]string{{"gpu-index-0"}},
+				),
+			},
+		},
+		{
+			ID:    signalv1.CheckID("R02"),
+			Phase: signalv1.CheckPhaseSucceeded,
+			BackendEvidence: signalv1.BackendEvidenceStatus{
+				Complete: true,
+				Content: qualificationBackendEvidenceWithDevices(
+					t,
+					run,
+					1,
+					start.Time,
+					finish.Time,
+					nil,
+					[]signalv1.NodeFingerprint{fingerprint},
+					[]signalv1.NodeFingerprint{fingerprint},
+					[]signalv1.QualificationVerdict{signalv1.QualificationVerdictPass},
+					true,
+					[][]string{{"gpu-index-1"}},
+					[][]string{{"gpu-index-1"}},
+				),
+			},
+		},
+	}
+
+	identity, verdict, reason, err := reconciler.qualificationEvidenceIdentity(
+		context.Background(),
+		run,
+		statuses,
+		"Pass",
+		"",
+	)
+	if err != nil {
+		t.Fatalf("qualificationEvidenceIdentity() error = %v", err)
+	}
+
+	if identity == nil || verdict != "Inconclusive" ||
+		!strings.Contains(reason, "QualificationEvidenceIdentityMismatch") ||
+		!slices.Equal(identity.Participants[0].VisibleDevices, []string{"gpu-index-0"}) ||
+		!slices.Equal(identity.Participants[0].CoveredDevices, []string{"gpu-index-0"}) {
+		t.Fatalf("device identity drift = %#v, verdict %q, reason %q", identity, verdict, reason)
 	}
 }
 
