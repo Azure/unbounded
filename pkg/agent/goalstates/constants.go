@@ -226,6 +226,16 @@ const (
 	// reads for the identity binding exchange.
 	RegistryAuthAzureConfigPath = RegistryAuthProviderDir + "/azure.json"
 
+	// RegistryAuthProxyCAPath is the fixed AKS path the stock credential
+	// provider reads the identity-binding token proxy CA from. Other node
+	// tooling may own a file there, so the agent records the certificate it
+	// placed at RegistryAuthOwnedProxyCAPath.
+	RegistryAuthProxyCAPath = "/etc/kubernetes/certs/ca.crt"
+
+	// RegistryAuthOwnedProxyCAPath records the CA the agent wrote to
+	// RegistryAuthProxyCAPath, so it replaces or removes only its own file.
+	RegistryAuthOwnedProxyCAPath = RegistryAuthProviderDir + "/proxy-ca.crt"
+
 	SystemdUnitKubelet             = "kubelet.service"
 	KubeletConfigurationPath       = "/var/lib/kubelet/config.yaml"
 	KubeletKubeconfigPath          = "/var/lib/kubelet/kubeconfig"

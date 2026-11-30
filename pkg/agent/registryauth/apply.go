@@ -179,6 +179,130 @@ func managedRegistryAuthProvider() *goalstates.ImageCredentialProvider {
 	}
 }
 
+// installProxyCA places the policy's token proxy CA where the stock provider
+// reads it. The provider reads the file on every exec, so placing it needs no
+// kubelet restart. The path is shared with other node tooling: the agent never
+// replaces a different certificate it did not write, and a matching file it did
+// not write stays unowned, so the external policy never removes it.
+func installProxyCA(root isolation.NodeRoot, ca []byte) error {
+	if err := refuseSymlinks(root, goalstates.RegistryAuthProxyCAPath); err != nil {
+		return err
+	}
+
+	caPath := root.Path(goalstates.RegistryAuthProxyCAPath)
+	ownedPath := root.Path(goalstates.RegistryAuthOwnedProxyCAPath)
+
+	existing, err := os.ReadFile(caPath)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+
+	created := os.IsNotExist(err)
+
+	owned, ownedErr := os.ReadFile(ownedPath)
+	if ownedErr != nil && !os.IsNotExist(ownedErr) {
+		return ownedErr
+	}
+
+	if !created && !bytesEqual(existing, ca) && (ownedErr != nil || !bytesEqual(existing, owned)) {
+		return fmt.Errorf("%s already holds a different certificate the agent did not write; refusing to overwrite it", goalstates.RegistryAuthProxyCAPath)
+	}
+
+	if created {
+		// Record ownership first, so a crash before the file is written still
+		// leaves the next pass owning the file it creates.
+		if err := os.MkdirAll(filepath.Dir(ownedPath), 0o755); err != nil {
+			return err
+		}
+
+		if _, err := writeFileIfChanged(ownedPath, ca, 0o644); err != nil {
+			return err
+		}
+
+		if err := os.MkdirAll(filepath.Dir(caPath), 0o755); err != nil {
+			return err
+		}
+	}
+
+	if _, err := writeFileIfChanged(caPath, ca, 0o644); err != nil {
+		return err
+	}
+
+	if !created && ownedErr == nil {
+		// Rotating its own certificate: update the record after the file, so a
+		// crash in between still matches the file on the next pass.
+		if _, err := writeFileIfChanged(ownedPath, ca, 0o644); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// releaseProxyCA removes the token proxy CA the agent wrote. A file another
+// tool has since replaced is left in place; only the agent's record is dropped.
+func releaseProxyCA(root isolation.NodeRoot) error {
+	ownedPath := root.Path(goalstates.RegistryAuthOwnedProxyCAPath)
+
+	owned, err := os.ReadFile(ownedPath)
+	if os.IsNotExist(err) {
+		return nil
+	}
+
+	if err != nil {
+		return err
+	}
+
+	if err := refuseSymlinks(root, goalstates.RegistryAuthProxyCAPath); err != nil {
+		return err
+	}
+
+	caPath := root.Path(goalstates.RegistryAuthProxyCAPath)
+
+	existing, err := os.ReadFile(caPath)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+
+	if err == nil && bytesEqual(existing, owned) {
+		if err := os.Remove(caPath); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+
+	if err := os.Remove(ownedPath); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+
+	return nil
+}
+
+// refuseSymlinks fails when a component of the in-node path is a symbolic link.
+// The agent runs on the host, so following a link the node stack created could
+// write outside the node's filesystem.
+func refuseSymlinks(root isolation.NodeRoot, inNode string) error {
+	current := "/"
+
+	for _, part := range strings.Split(strings.TrimPrefix(filepath.Clean(inNode), "/"), "/") {
+		current = filepath.Join(current, part)
+
+		info, err := os.Lstat(root.Path(current))
+		if os.IsNotExist(err) {
+			return nil
+		}
+
+		if err != nil {
+			return err
+		}
+
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing symlink at %s in registry-auth path %s", current, inNode)
+		}
+	}
+
+	return nil
+}
+
 // executableFile reports whether path exists, is a regular file, and has any
 // execute bit set.
 func executableFile(path string) bool {

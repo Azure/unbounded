@@ -371,6 +371,101 @@ func TestApplyProviderToNodeConfigRoundtrip(t *testing.T) {
 	require.Equal(t, before, after, "rejected attach must not modify the drop-in")
 }
 
+// The token proxy CA path is shared with other node tooling, so the agent
+// creates, rotates, and removes only a certificate it wrote.
+func TestProxyCAOwnership(t *testing.T) {
+	t.Parallel()
+
+	caA, caB, foreign := []byte("ca-a\n"), []byte("ca-b\n"), []byte("foreign\n")
+
+	setup := func(t *testing.T, existing []byte) (isolation.DirRoot, string) {
+		t.Helper()
+
+		root, err := isolation.NewDirRoot("slot1", t.TempDir())
+		require.NoError(t, err)
+
+		caPath := root.Path(goalstates.RegistryAuthProxyCAPath)
+		if existing != nil {
+			require.NoError(t, os.MkdirAll(filepath.Dir(caPath), 0o755))
+			require.NoError(t, os.WriteFile(caPath, existing, 0o644))
+		}
+
+		return root, caPath
+	}
+
+	requireContent := func(t *testing.T, path string, want []byte) {
+		t.Helper()
+
+		data, err := os.ReadFile(path)
+		require.NoError(t, err)
+		require.Equal(t, want, data)
+	}
+
+	t.Run("creates, rotates, and removes its own certificate", func(t *testing.T) {
+		t.Parallel()
+
+		root, caPath := setup(t, nil)
+
+		require.NoError(t, installProxyCA(root, caA))
+		requireContent(t, caPath, caA)
+		require.NoError(t, installProxyCA(root, caB))
+		requireContent(t, caPath, caB)
+
+		require.NoError(t, releaseProxyCA(root))
+		require.NoFileExists(t, caPath)
+		require.NoFileExists(t, root.Path(goalstates.RegistryAuthOwnedProxyCAPath))
+	})
+
+	t.Run("keeps a matching certificate it did not write", func(t *testing.T) {
+		t.Parallel()
+
+		root, caPath := setup(t, caA)
+
+		require.NoError(t, installProxyCA(root, caA))
+		require.NoError(t, releaseProxyCA(root))
+		requireContent(t, caPath, caA)
+	})
+
+	t.Run("refuses to overwrite a different certificate", func(t *testing.T) {
+		t.Parallel()
+
+		root, caPath := setup(t, foreign)
+
+		require.ErrorContains(t, installProxyCA(root, caA), "refusing to overwrite")
+		requireContent(t, caPath, foreign)
+	})
+
+	t.Run("keeps a certificate replaced after it was written", func(t *testing.T) {
+		t.Parallel()
+
+		root, caPath := setup(t, nil)
+
+		require.NoError(t, installProxyCA(root, caA))
+		require.NoError(t, os.WriteFile(caPath, foreign, 0o644))
+
+		require.ErrorContains(t, installProxyCA(root, caA), "refusing to overwrite")
+		require.NoError(t, releaseProxyCA(root))
+		requireContent(t, caPath, foreign)
+		require.NoFileExists(t, root.Path(goalstates.RegistryAuthOwnedProxyCAPath))
+	})
+
+	t.Run("refuses a symlinked path", func(t *testing.T) {
+		t.Parallel()
+
+		root, _ := setup(t, nil)
+		outside := t.TempDir()
+
+		require.NoError(t, os.MkdirAll(root.Path("/etc"), 0o755))
+		require.NoError(t, os.Symlink(outside, root.Path("/etc/kubernetes")))
+
+		require.ErrorContains(t, installProxyCA(root, caA), "symlink")
+
+		entries, err := os.ReadDir(outside)
+		require.NoError(t, err)
+		require.Empty(t, entries)
+	})
+}
+
 func TestEffectiveManagedFlags(t *testing.T) {
 	t.Parallel()
 

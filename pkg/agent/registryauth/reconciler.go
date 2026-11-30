@@ -239,6 +239,19 @@ func (r *registryAuthReconciler) ReconcileRegistryAuth(ctx context.Context) (rec
 		return reconcile.Result{RequeueAfter: registryAuthRequeue}, fmt.Errorf("reset registry-auth budget: %w", err)
 	}
 
+	if !desired.active {
+		// The running kubelet is verified not to use the managed provider, so
+		// the token proxy CA it read can go. This runs after the ledgers are
+		// cleared, so a failure here never owes a kubelet restart.
+		if err := releaseProxyCA(gs.NodeStart.Root()); err != nil {
+			if werr := r.writeCondition(ctx, machine, false, "ApplyFailed", fmt.Sprintf("remove token proxy CA: %v", err)); werr != nil {
+				r.log.Warn("write registry-auth condition failed", "error", werr)
+			}
+
+			return reconcile.Result{RequeueAfter: registryAuthRequeue}, nil
+		}
+	}
+
 	// The healthy condition reasons match the API contract: "Configured" for an
 	// active, verified managed provider, and "External" when the policy leaves
 	// the kubelet's authentication untouched.
@@ -348,6 +361,13 @@ func (r *registryAuthReconciler) pendingWork(ctx context.Context, active *Active
 			return nil, fmt.Errorf("write azure config: %w", err)
 		} else {
 			changed = changed || c
+		}
+
+		// Not a kubelet change: see installProxyCA.
+		if desired.policy.CACert != "" {
+			if err := installProxyCA(root, []byte(desired.policy.CACert)); err != nil {
+				return nil, fmt.Errorf("install token proxy CA: %w", err)
+			}
 		}
 
 		// Toggle the managed provider flags in the kubelet node-config drop-in
