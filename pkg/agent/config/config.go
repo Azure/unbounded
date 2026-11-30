@@ -788,7 +788,7 @@ func validateMachinePath(path string) error {
 
 	if strings.IndexFunc(path, func(r rune) bool {
 		return unicode.IsSpace(r) || unicode.IsControl(r)
-	}) >= 0 || strings.ContainsAny(path, "\"\\%$") {
+	}) >= 0 || strings.ContainsAny(path, "\"'\\%$") {
 		return fmt.Errorf("%q contains characters that are unsafe in a systemd argument", path)
 	}
 
