@@ -7,6 +7,7 @@ import (
 	_ "embed"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 	"sort"
@@ -39,13 +40,22 @@ type dataplaneSetting struct {
 	// EmptyUnset marks settings where "" means unset, as Kubernetes expands
 	// absent field references.
 	EmptyUnset bool `json:"empty_unset"`
+	// OperatorSet marks Pod wiring the operator sets as explicit env, so
+	// administrators must not set it.
+	OperatorSet bool `json:"operator_set"`
+	// Retired marks a key that is not an administrator setting: one an
+	// earlier release accepted, or a hidden test-only override. A release
+	// dataplane logs a warning and ignores it unless RACER_TEST_OVERRIDES=1
+	// is set, and the operator drops it from racer-settings. The entry
+	// carries only the name.
+	Retired bool `json:"retired"`
 }
 
 // dataplaneSettings indexes the generated table by name. The checks below
 // apply the same per-key rules the dataplane applies at startup, so a value
 // it would refuse fails the operator plan instead of rolling Pods into a
-// crash loop. Cross-key rules that need the node, such as plaintext budgets
-// that must fit the range window, are left to the dataplane.
+// crash loop. Rules that need the node, such as whether its CPUs can run
+// RACER_MAX_THREADS, are left to the dataplane.
 var dataplaneSettings = func() map[string]dataplaneSetting {
 	var list []dataplaneSetting
 
@@ -142,6 +152,20 @@ func unsignedBounds(setting dataplaneSetting) (minimum, maximum, step uint64, er
 // validateDataplaneConfig reports every racer-settings value the
 // dataplane or operator would reject, sorted by key, in one error.
 func validateDataplaneConfig(data map[string]string) error {
+	problems := dataplaneConfigProblems(data, false)
+	if len(problems) == 0 {
+		return nil
+	}
+
+	return fmt.Errorf("ConfigMap %s is invalid, so the dataplane DaemonSet keeps its current configuration: %s", dataplaneConfigName, strings.Join(problems, "; "))
+}
+
+// dataplaneConfigProblems returns every RACER_* value in data the dataplane
+// or operator would reject, sorted by key. Other keys are ignored. Override
+// env is checked without racer-settings, so it accepts keys the dataplane
+// logs and ignores, and checks RACER_MAX_THREADS against RACER_ENABLE_RDMA
+// only when the override sets both.
+func dataplaneConfigProblems(data map[string]string, override bool) []string {
 	var problems []string
 
 	add := func(key, rule string) {
@@ -154,36 +178,20 @@ func validateDataplaneConfig(data map[string]string) error {
 		}
 
 		setting, known := dataplaneSettings[key]
-		if !known {
-			if retired, ok := retiredSettings[key]; ok {
-				if _, conflict := data[retired.replacement]; conflict && retired.rename {
-					add(key, "is retired and conflicts with "+retired.replacement+"; remove one of them")
-				} else {
-					add(key, "is retired; set "+retired.replacement+" instead")
-				}
 
-				continue
-			}
-
+		switch {
+		case override && setting.Retired:
+		case isRetiredSetting(key):
+			add(key, "is retired and has no effect; remove it")
+		case !known:
 			add(key, "is not a recognized setting; unknown RACER_* variables fail dataplane startup")
-
-			continue
-		}
-
-		if rule := checkDataplaneValue(setting, value); rule != "" {
-			add(key, rule)
-		}
-
-		if _, both := data[key+"_PER_WORKER"]; both {
-			if _, paired := dataplaneSettings[key+"_PER_WORKER"]; paired {
-				add(key, "and "+key+"_PER_WORKER must not both be set; the first is a node-wide total, the second a per-worker amount")
+		case setting.OperatorSet:
+			add(key, "is set by the operator; remove it")
+		default:
+			if rule := checkDataplaneValue(setting, value); rule != "" {
+				add(key, rule)
 			}
 		}
-	}
-
-	_, ioSet := data["RACER_IO_WORKERS"]
-	if _, helpersSet := data["RACER_CRYPTO_HELPERS"]; ioSet != helpersSet {
-		add("RACER_IO_WORKERS", "and RACER_CRYPTO_HELPERS must be set together")
 	}
 
 	if value, ok := data[workload.ControlSeatsKey]; ok && value != "auto" {
@@ -200,7 +208,7 @@ func validateDataplaneConfig(data map[string]string) error {
 		// thread on any node with RDMA hardware, so only an explicit false
 		// lowers the floor.
 		required, reason := uint64(minThreadsRDMA), "including the control plane thread and the RDMA owner thread (set RACER_ENABLE_RDMA=false to allow 3)"
-		if data["RACER_ENABLE_RDMA"] == "false" {
+		if rdma, ok := data["RACER_ENABLE_RDMA"]; rdma == "false" || override && !ok {
 			required, reason = minThreads, "including the control plane thread"
 		}
 
@@ -209,13 +217,9 @@ func validateDataplaneConfig(data map[string]string) error {
 		}
 	}
 
-	if len(problems) == 0 {
-		return nil
-	}
-
 	sort.Strings(problems)
 
-	return fmt.Errorf("ConfigMap %s is invalid, so the dataplane DaemonSet keeps its current configuration: %s", dataplaneConfigName, strings.Join(problems, "; "))
+	return problems
 }
 
 // dataplaneDecimal mirrors the dataplane's text and decimal rules: nonempty,
@@ -236,93 +240,65 @@ func dataplaneDecimal(value string) (uint64, bool) {
 	return n, err == nil
 }
 
-// retiredSetting describes a RACER_* key that an earlier release accepted
-// and the current dataplane rejects at startup.
-type retiredSetting struct {
-	// replacement names the key that took over, or how to replace the
-	// setting when no key did, for error messages.
-	replacement string
+// earlierRetiredSettings lists retired keys that an administrator or an
+// earlier template may have left in racer-settings and that the generated
+// table may not name: keys earlier releases renamed or retired, the
+// RACER_WARM_* keys earlier templates seeded but no released dataplane read,
+// and the settings of features removed from the dataplane.
+var earlierRetiredSettings = []string{
+	"RACER_SLAB_BYTES",
+	"RACER_FREE_SEGMENT_RESERVE",
+	"RACER_ACTIVE_PATH_SEARCHES",
+	"RACER_CONNECTIONS_PER_NEIGHBOR",
+	"RACER_ORIGIN_CONNECTIONS_PER_CACHE",
+	"RACER_SEND_CRC_PAIR",
+	"RACER_TRUST_BUNDLE",
+	"RACER_SERVICE_ACCOUNT_TOKEN",
+	"RACER_API_CA",
+	"RACER_API_TOKEN",
+	"RACER_PEER_PORT",
 
-	// rename marks a key whose replacement has the same meaning and units,
-	// so migration moves the value to the replacement key unchanged.
-	rename bool
+	"RACER_WARM_MAX_TTL_SECS",
+	"RACER_WARM_FILL_TIMEOUT_SECS",
+	"RACER_WARM_MAX_JOBS",
+	"RACER_WARM_WINDOW_PAGES",
 
-	// drop marks a key that never had an effect, so migration deletes it.
-	drop bool
+	"RACER_SHARES",
+	"RACER_PIPES",
+	"RACER_PIPES_PER_WORKER",
+	"RACER_OPAQUE_RELAY",
+	"RACER_PEER_RECEIVE_MAX",
+	"RACER_PEER_RECEIVE_QUEUE_MAX",
+	"RACER_PEER_RECEIVE_WAIT_MS",
+	"RACER_RDMA_BREAKER",
+	"RACER_RDMA_BREAKER_COOLDOWN_MS",
+	"RACER_RDMA_BREAKER_MAX_COOLDOWN_MS",
+	"RACER_RANGE_SPILL_PAGES",
+	"RACER_RETAINED_SEGMENT_PERCENT",
 }
 
-// retiredSettings lists retired keys an administrator or an earlier template
-// may have left in racer-settings (see the rename table in cmd/racer/README.md).
-//
-// The budget renames keep their meaning: the old keys were already
-// per-worker amounts (each I/O worker had its own slab of RACER_SLAB_BYTES,
-// for example), so migration carries the value over to the _PER_WORKER key.
-// Dropping them instead would fall back to the new defaults, which differ
-// (RACER_SLAB_BYTES_PER_WORKER defaults to 16 GiB, the old template shipped
-// 1 GiB). The other renames are the same setting under a new name.
-//
-// The RACER_WARM_* keys were seeded by earlier templates but no released
-// dataplane read them, so migration drops them.
-//
-// RACER_PEER_PORT has no replacement key: the published port is now the
-// port of RACER_PEER_LISTEN, so the administrator must move it by hand.
-var retiredSettings = map[string]retiredSetting{
-	"RACER_SLAB_BYTES":                   {replacement: "RACER_SLAB_BYTES_PER_WORKER", rename: true},
-	"RACER_FREE_SEGMENT_RESERVE":         {replacement: "RACER_FREE_SEGMENT_RESERVE_PER_WORKER", rename: true},
-	"RACER_ACTIVE_PATH_SEARCHES":         {replacement: "RACER_ACTIVE_PATH_SEARCHES_PER_WORKER", rename: true},
-	"RACER_CONNECTIONS_PER_NEIGHBOR":     {replacement: "RACER_NEIGHBOR_CONNECTIONS_PER_WORKER", rename: true},
-	"RACER_ORIGIN_CONNECTIONS_PER_CACHE": {replacement: "RACER_CACHE_ORIGIN_CONNECTIONS_PER_WORKER", rename: true},
-	"RACER_SEND_CRC_PAIR":                {replacement: "RACER_SEND_TAG_PAIR", rename: true},
-	"RACER_TRUST_BUNDLE":                 {replacement: "RACER_CONTROL_TRUST_BUNDLE", rename: true},
-	"RACER_SERVICE_ACCOUNT_TOKEN":        {replacement: "RACER_CONTROL_TOKEN", rename: true},
-	"RACER_API_CA":                       {replacement: "RACER_KUBE_API_CA", rename: true},
-	"RACER_API_TOKEN":                    {replacement: "RACER_KUBE_API_TOKEN", rename: true},
-	"RACER_PEER_PORT":                    {replacement: "the port of RACER_PEER_LISTEN"},
-	"RACER_WARM_MAX_TTL_SECS":            {replacement: "nothing (it had no effect)", drop: true},
-	"RACER_WARM_FILL_TIMEOUT_SECS":       {replacement: "nothing (it had no effect)", drop: true},
-	"RACER_WARM_MAX_JOBS":                {replacement: "nothing (it had no effect)", drop: true},
-	"RACER_WARM_WINDOW_PAGES":            {replacement: "nothing (it had no effect)", drop: true},
+// isRetiredSetting reports whether key is a RACER_* key that an earlier
+// release accepted and the current dataplane ignores.
+func isRetiredSetting(key string) bool {
+	return dataplaneSettings[key].Retired || slices.Contains(earlierRetiredSettings, key)
 }
 
-// migrateRetiredSettings returns data with retired keys migrated, and
-// whether it changed anything. The input is not modified. A renamed key
-// moves its value to the replacement; when the replacement is already set
-// to the same value the old key is dropped, and when it is set to a
-// different value both are kept so validation reports the conflict rather
-// than silently picking one. Keys that never had an effect are dropped.
-// Keys without an automatic migration are kept so validation reports them.
+// migrateRetiredSettings returns data without retired keys, and whether it
+// dropped any. The input is not modified. Retired settings are sized
+// automatically or fixed now, so no value carries over to another key.
 func migrateRetiredSettings(data map[string]string) (map[string]string, bool) {
 	var out map[string]string
 
-	clone := func() {
-		if out == nil {
-			out = make(map[string]string, len(data))
-			for key, value := range data {
-				out[key] = value
-			}
-		}
-	}
-
-	for key, retired := range retiredSettings {
-		value, ok := data[key]
-		if !ok {
+	for key := range data {
+		if !isRetiredSetting(key) {
 			continue
 		}
 
-		switch {
-		case retired.drop:
-			clone()
-			delete(out, key)
-		case retired.rename:
-			existing, set := data[retired.replacement]
-			if set && existing != value {
-				continue
-			}
-
-			clone()
-			delete(out, key)
-			out[retired.replacement] = value
+		if out == nil {
+			out = maps.Clone(data)
 		}
+
+		delete(out, key)
 	}
 
 	if out == nil {

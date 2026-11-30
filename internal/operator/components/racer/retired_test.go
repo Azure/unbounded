@@ -15,72 +15,66 @@ import (
 	"github.com/Azure/unbounded/internal/operator/component"
 )
 
-// oldTemplateData is the racer-settings payload the earlier template seeded.
+// oldTemplateData is a racer-settings payload earlier templates seeded: the
+// keys of the template before the _PER_WORKER renames and of the one after.
 func oldTemplateData() map[string]string {
 	return map[string]string{
-		"RACER_CONTROL_SEATS":            "auto",
-		"RACER_ENABLE_RDMA":              "auto",
-		"RACER_SHARES":                   "4",
-		"RACER_METADATA_ENTRIES":         "4096",
-		"RACER_DISK_PAGE_ENTRIES":        "65536",
-		"RACER_CHECKPOINT_BYTES":         "67108864",
-		"RACER_RETAINED_SEGMENT_PERCENT": "50",
-		"RACER_SLAB_BYTES":               "1073741824",
-		"RACER_SEGMENT_BYTES":            "67108864",
-		"RACER_FREE_SEGMENT_RESERVE":     "2",
+		"RACER_CONTROL_SEATS":                   "auto",
+		"RACER_ENABLE_RDMA":                     "auto",
+		"RACER_SHARES":                          "4",
+		"RACER_METADATA_ENTRIES":                "4096",
+		"RACER_DISK_PAGE_ENTRIES":               "65536",
+		"RACER_CHECKPOINT_BYTES":                "67108864",
+		"RACER_RETAINED_SEGMENT_PERCENT":        "50",
+		"RACER_SLAB_BYTES":                      "1073741824",
+		"RACER_SEGMENT_BYTES":                   "67108864",
+		"RACER_FREE_SEGMENT_RESERVE":            "2",
+		"RACER_SLAB_BYTES_PER_WORKER":           "4294967296",
+		"RACER_FREE_SEGMENT_RESERVE_PER_WORKER": "2",
 	}
+}
+
+// keptTemplateData is what migration leaves of oldTemplateData.
+func keptTemplateData() map[string]string {
+	return map[string]string{"RACER_CONTROL_SEATS": "auto", "RACER_ENABLE_RDMA": "auto"}
 }
 
 func TestMigrateRetiredSettings(t *testing.T) {
 	in := oldTemplateData()
 	out, changed := migrateRetiredSettings(in)
 	require.True(t, changed)
-	require.NotContains(t, out, "RACER_SLAB_BYTES")
-	require.NotContains(t, out, "RACER_FREE_SEGMENT_RESERVE")
-	// The old keys were already per-worker, so the values carry over rather
-	// than falling back to the new, larger defaults.
-	require.Equal(t, "1073741824", out["RACER_SLAB_BYTES_PER_WORKER"])
-	require.Equal(t, "2", out["RACER_FREE_SEGMENT_RESERVE_PER_WORKER"])
-	require.Equal(t, "4", out["RACER_SHARES"])
+	require.Equal(t, keptTemplateData(), out)
 	require.Contains(t, in, "RACER_SLAB_BYTES", "input is not modified")
 	require.NoError(t, validateDataplaneConfig(out))
 
-	custom := map[string]string{"RACER_SLAB_BYTES": "2147483648", "RACER_SHARES": "4"}
-	out, changed = migrateRetiredSettings(custom)
-	require.True(t, changed)
-	require.Equal(t, map[string]string{"RACER_SLAB_BYTES_PER_WORKER": "2147483648", "RACER_SHARES": "4"}, out)
+	kept := map[string]string{"RACER_MAX_THREADS": "8", "OTHER": "x"}
+	out, changed = migrateRetiredSettings(kept)
+	require.False(t, changed)
+	require.Equal(t, kept, out)
 
 	out, changed = migrateRetiredSettings(nil)
 	require.False(t, changed)
 	require.Nil(t, out)
 }
 
-func TestMigrateRetiredSettingsRenames(t *testing.T) {
-	for key, retired := range retiredSettings {
-		if !retired.rename {
-			continue
+// Every retired key is dropped: none has a replacement any more.
+func TestMigrateRetiredSettingsDropsEveryRetiredKey(t *testing.T) {
+	retired := append([]string(nil), earlierRetiredSettings...)
+
+	for name, setting := range dataplaneSettings {
+		if setting.Retired {
+			retired = append(retired, name)
 		}
-
-		_, known := dataplaneSettings[retired.replacement]
-		require.True(t, known, "%s replacement %s is a dataplane setting", key, retired.replacement)
-
-		out, changed := migrateRetiredSettings(map[string]string{key: "/x"})
-		require.True(t, changed)
-		require.Equal(t, map[string]string{retired.replacement: "/x"}, out, key)
 	}
-}
 
-func TestMigrateRetiredSettingsReplacementAlreadySet(t *testing.T) {
-	same := map[string]string{"RACER_SLAB_BYTES": "1073741824", "RACER_SLAB_BYTES_PER_WORKER": "1073741824"}
-	out, changed := migrateRetiredSettings(same)
-	require.True(t, changed)
-	require.Equal(t, map[string]string{"RACER_SLAB_BYTES_PER_WORKER": "1073741824"}, out)
+	require.Contains(t, retired, "RACER_PLAINTEXT_BYTES_PER_WORKER")
+	require.Contains(t, retired, "RACER_PEER_LISTEN")
 
-	conflict := map[string]string{"RACER_SLAB_BYTES": "1073741824", "RACER_SLAB_BYTES_PER_WORKER": "2147483648"}
-	out, changed = migrateRetiredSettings(conflict)
-	require.False(t, changed)
-	require.Equal(t, conflict, out)
-	require.ErrorContains(t, validateDataplaneConfig(out), "RACER_SLAB_BYTES is retired and conflicts with RACER_SLAB_BYTES_PER_WORKER")
+	for _, key := range retired {
+		out, changed := migrateRetiredSettings(map[string]string{key: "/x", "RACER_MAX_THREADS": "8"})
+		require.True(t, changed, key)
+		require.Equal(t, map[string]string{"RACER_MAX_THREADS": "8"}, out, key)
+	}
 }
 
 func TestMigrateRetiredSettingsDropsWarmKeys(t *testing.T) {
@@ -91,12 +85,7 @@ func TestMigrateRetiredSettingsDropsWarmKeys(t *testing.T) {
 
 	out, changed := migrateRetiredSettings(data)
 	require.True(t, changed)
-
-	for key := range warmKeys() {
-		require.NotContains(t, out, key)
-	}
-
-	require.NoError(t, validateDataplaneConfig(out))
+	require.Equal(t, keptTemplateData(), out)
 }
 
 func warmKeys() map[string]string {
@@ -108,18 +97,17 @@ func warmKeys() map[string]string {
 	}
 }
 
-func TestPeerPortIsReportedNotMigrated(t *testing.T) {
-	data := map[string]string{"RACER_PEER_PORT": "7000"}
-	out, changed := migrateRetiredSettings(data)
-	require.False(t, changed)
-	require.ErrorContains(t, validateDataplaneConfig(out), "RACER_PEER_PORT is retired; set the port of RACER_PEER_LISTEN")
+// The peer port is fixed, so a leftover RACER_PEER_PORT is dropped too.
+func TestPeerPortIsDropped(t *testing.T) {
+	out, changed := migrateRetiredSettings(map[string]string{"RACER_PEER_PORT": "7000"})
+	require.True(t, changed)
+	require.Empty(t, out)
 }
 
-func TestRetiredSettingErrorNamesReplacement(t *testing.T) {
-	for key, retired := range retiredSettings {
+func TestRetiredSettingErrorSaysRetired(t *testing.T) {
+	for _, key := range earlierRetiredSettings {
 		err := validateDataplaneConfig(map[string]string{key: "12345"})
-		require.ErrorContains(t, err, key)
-		require.ErrorContains(t, err, retired.replacement)
+		require.ErrorContains(t, err, key+" is retired and has no effect")
 	}
 }
 
@@ -148,8 +136,7 @@ func TestMigrationPatchFoldsIntoRestamp(t *testing.T) {
 
 	persist(t, env, plan)
 	require.NoError(t, env.Client.Get(t.Context(), objectKey(env, dataplaneConfigName), config))
-	require.Equal(t, "1073741824", config.Data["RACER_SLAB_BYTES_PER_WORKER"])
-	require.NotContains(t, config.Data, "RACER_SLAB_BYTES")
+	require.Equal(t, keptTemplateData(), config.Data)
 	require.Equal(t, "true", config.Annotations["example.test/restamped"])
 }
 
@@ -166,11 +153,7 @@ func TestExistingConfigWithOldDefaultsIsMigrated(t *testing.T) {
 	persist(t, env, planPass(t, env))
 
 	require.NoError(t, env.Client.Get(t.Context(), objectKey(env, dataplaneConfigName), config))
-	require.NotContains(t, config.Data, "RACER_SLAB_BYTES")
-	require.NotContains(t, config.Data, "RACER_FREE_SEGMENT_RESERVE")
-	require.Equal(t, "1073741824", config.Data["RACER_SLAB_BYTES_PER_WORKER"])
-	require.Equal(t, "2", config.Data["RACER_FREE_SEGMENT_RESERVE_PER_WORKER"])
-	require.Equal(t, "4", config.Data["RACER_SHARES"], "other settings survive")
+	require.Equal(t, keptTemplateData(), config.Data, "retired keys are dropped and settings survive")
 	require.Equal(t, component.ConfigMapPayloadHash(config), liveDataplane(t, env).Spec.Template.Annotations[dataplaneConfigHash])
 
 	// A second pass is a no-op for the ConfigMap.
@@ -221,7 +204,9 @@ func TestExistingConfigWithWarmKeysIsMigrated(t *testing.T) {
 	}
 }
 
-func TestExistingConfigWithConflictingRetiredValueFails(t *testing.T) {
+// Retired keys are dropped before validation, so only the kept settings
+// are reported.
+func TestExistingConfigWithRetiredKeysReportsOnlyKeptSettings(t *testing.T) {
 	env := testEnv(t, cacheObject("cache"))
 	initialize(t, env)
 
@@ -229,14 +214,13 @@ func TestExistingConfigWithConflictingRetiredValueFails(t *testing.T) {
 	require.NoError(t, env.Client.Get(t.Context(), objectKey(env, dataplaneConfigName), config))
 
 	config.Data = oldTemplateData()
-	config.Data["RACER_SLAB_BYTES_PER_WORKER"] = "2147483648"
 	config.Data["RACER_PEER_PORT"] = "7000"
+	config.Data["RACER_MAX_THREADS"] = "2"
 	require.NoError(t, env.Client.Update(t.Context(), config))
 
 	_, _, err := (Component{}).Plan(t.Context(), env, nil)
-	require.ErrorContains(t, err, "RACER_SLAB_BYTES is retired and conflicts with RACER_SLAB_BYTES_PER_WORKER")
-	require.ErrorContains(t, err, "RACER_PEER_PORT is retired")
-	require.NotContains(t, err.Error(), "RACER_FREE_SEGMENT_RESERVE ", "migrated retired keys are not reported")
+	require.ErrorContains(t, err, "RACER_MAX_THREADS")
+	require.NotContains(t, err.Error(), "retired")
 }
 
 func TestRenamedConfigWithOldDefaultsIsMigrated(t *testing.T) {
@@ -249,7 +233,7 @@ func TestRenamedConfigWithOldDefaultsIsMigrated(t *testing.T) {
 		data[renamedKeyPrefix+key[len("RACER_"):]] = value
 	}
 
-	data["RACER_DATAPLANE_SHARES"] = "7"
+	data["RACER_DATAPLANE_MAX_THREADS"] = "8"
 
 	ns := "custom-system"
 	renamed := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: renamedConfig, Namespace: ns, UID: types.UID(uuid.NewString()), Annotations: managed()}, Data: data}
@@ -258,12 +242,7 @@ func TestRenamedConfigWithOldDefaultsIsMigrated(t *testing.T) {
 
 	config := &corev1.ConfigMap{}
 	require.NoError(t, env.Client.Get(t.Context(), objectKey(env, dataplaneConfigName), config))
-	require.Equal(t, "7", config.Data["RACER_SHARES"], "settings carry over")
-	require.NotContains(t, config.Data, "RACER_SLAB_BYTES")
-	require.NotContains(t, config.Data, "RACER_FREE_SEGMENT_RESERVE")
-	require.Equal(t, "1073741824", config.Data["RACER_SLAB_BYTES_PER_WORKER"])
-
-	for key := range warmKeys() {
-		require.NotContains(t, config.Data, key)
-	}
+	want := keptTemplateData()
+	want["RACER_MAX_THREADS"] = "8"
+	require.Equal(t, want, config.Data, "settings carry over and retired keys are dropped")
 }

@@ -10,8 +10,6 @@ use crate::memory::VerifiedPage;
 use crate::model::PageSlice;
 use crate::runtime::Reactor;
 use crate::runtime::RequestScope;
-use flow_control::PipeLease;
-use flow_control::PipePool;
 use http1::MessageHead;
 use racer_io::ring::Descriptor;
 use racer_io::ring::SendBuffer;
@@ -20,8 +18,6 @@ use racer_io::ring::SocketAddress;
 use std::io;
 use std::path::PathBuf;
 use std::rc::Rc;
-#[cfg(test)]
-use std::task::Waker;
 use std::time::Duration;
 
 pub const MAX_HEAD_BYTES: usize = 32 * 1024;
@@ -94,37 +90,6 @@ pub async fn exchange_head(
             error,
         })
 }
-pub fn new_pipe_pool(
-    admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
-    #[cfg_attr(not(test), allow(unused_variables))] sim: Option<racer_io::sim::SimOs>,
-) -> PipePool<AdmissionPolicy> {
-    let waiter_limit = admission.policy().limits().queue_entries.get();
-    let pool = PipePool::new(
-        admission,
-        ResourceClass::Pipe,
-        ResourceClass::RequestContext,
-        waiter_limit,
-    );
-    // Simulated reactors keep their pipes in the same world.
-    #[cfg(test)]
-    if let Some(sim) = sim {
-        return pool.simulated(sim);
-    }
-    pool
-}
-#[cfg(test)]
-pub(crate) fn acquire_wait<'a>(
-    pool: &'a PipePool<AdmissionPolicy>,
-    scope: &'a RequestScope,
-) -> Operation<'a, PipeLease<AdmissionPolicy>> {
-    Box::pin(pool.acquire_wait(
-        || scope.check(),
-        || {
-            let cancellation = scope.cancellation.subscribe()?;
-            Ok(move |waker: &Waker| cancellation.register(waker))
-        },
-    ))
-}
 pub struct RacerOpaque;
 impl http1::Opaque for RacerOpaque {
     const NAMES: &'static [&'static str] = &["authorization", "racer-metadata"];
@@ -169,58 +134,27 @@ impl http1::connection::Context for HttpContext {
 pub struct State {
     pub(crate) exchange: PeerExchange,
 
-    pub(crate) relay: RelayResources,
-
-    #[cfg(test)]
-    pub(crate) relay_fallback: bool,
-
-    #[cfg(test)]
-    pub(crate) relay_fallback_at: Option<usize>,
-
     pub(crate) session: Option<crate::peer::protocol::Session>,
 
     pub(crate) control_reservation: Option<flow_control::Charge<AdmissionPolicy>>,
 }
 
 /// Checkout permits remain owned until the connection reaches its fence.
-/// Either admission gate may be disabled independently.
 #[derive(Default)]
 pub(crate) struct PeerExchange {
     pub(crate) admission: Option<std::sync::Arc<crate::peer::Permit>>,
 
-    pub(crate) receive_permit: Option<std::sync::Arc<crate::peer::receive::Permit>>,
-
     pub(crate) connect_failure: Option<Rc<std::cell::Cell<bool>>>,
-
-    response_verified: bool,
 }
 
 impl PeerExchange {
-    /// Begin a checkout without carrying verification from an earlier response.
     pub(crate) fn new(
         admission: Option<std::sync::Arc<crate::peer::Permit>>,
-        receive_permit: Option<std::sync::Arc<crate::peer::receive::Permit>>,
         connect_failure: Option<Rc<std::cell::Cell<bool>>>,
     ) -> Self {
         Self {
             admission,
-            receive_permit,
             connect_failure,
-            response_verified: false,
-        }
-    }
-
-    /// Record authenticated success, but wait for the body fence to report it.
-    pub(crate) fn verified_response(&mut self, successful: bool) {
-        self.response_verified = successful;
-    }
-
-    /// Report at most once without releasing completion-owned permits.
-    fn finished(&mut self) {
-        if std::mem::take(&mut self.response_verified)
-            && let Some(permit) = &self.admission
-        {
-            permit.observe(crate::peer::Outcome::Verified);
         }
     }
 
@@ -234,51 +168,6 @@ impl PeerExchange {
                 peer.observe(crate::peer::Outcome::PeerFailure);
             }
         }
-    }
-}
-
-/// Relay resources are acquired in stages and follow their carrying connection.
-/// A zero-length response needs no pipe; a failed checkout may own only admission.
-#[derive(Default)]
-pub(crate) struct RelayResources {
-    body: Option<RelayBody>,
-
-    pub(crate) context: Option<flow_control::Charge<AdmissionPolicy>>,
-
-    pub(crate) reservation: Option<Rc<flow_control::Charge<AdmissionPolicy>>>,
-}
-
-/// The downstream body is staged as one owner during the upstream head send.
-struct RelayBody {
-    peer: Box<ConnectionLease>,
-
-    pipe: Option<PipeLease<AdmissionPolicy>>,
-}
-
-impl RelayResources {
-    /// Start admission before a downstream connection or response exists.
-    pub(crate) fn admitted(reservation: Option<Rc<flow_control::Charge<AdmissionPolicy>>>) -> Self {
-        Self {
-            reservation,
-            ..Default::default()
-        }
-    }
-
-    /// Retain the downstream connection and optional pipe during the head send.
-    pub(crate) fn stage(
-        &mut self,
-        peer: Box<ConnectionLease>,
-        pipe: Option<PipeLease<AdmissionPolicy>>,
-    ) {
-        self.body = Some(RelayBody { peer, pipe });
-    }
-
-    /// Move body resources together after the head send has fenced.
-    pub(crate) fn take_body(
-        &mut self,
-    ) -> Result<(ConnectionLease, Option<PipeLease<AdmissionPolicy>>)> {
-        let RelayBody { peer, pipe } = self.body.take().ok_or(Error::Internal)?;
-        Ok((*peer, pipe))
     }
 }
 
@@ -297,10 +186,6 @@ impl http1::connection::State<Error> for State {
         }
     }
 
-    fn finished(&mut self) {
-        self.exchange.finished();
-    }
-
     fn connect_failed(&self, errno: Option<i32>) {
         self.exchange.connect_failed(errno);
     }
@@ -308,9 +193,7 @@ impl http1::connection::State<Error> for State {
     fn attach(&mut self, checkout: Self) {
         // Only checkout admission moves here. Session and response progress belong
         // to the carrying connection; idle() clears its completed request owners.
-        self.relay.reservation = checkout.relay.reservation;
         self.exchange.admission = checkout.exchange.admission;
-        self.exchange.receive_permit = checkout.exchange.receive_permit;
         self.exchange.connect_failure = checkout.exchange.connect_failure;
     }
 
@@ -490,7 +373,6 @@ pub fn pool_with_limits(
 pub(crate) fn checkout_peer<'a>(
     pool: &'a HttpPool,
     endpoint: &'a Endpoint,
-    relay: Option<Rc<flow_control::Charge<AdmissionPolicy>>>,
     peer: Option<std::sync::Arc<crate::peer::Permit>>,
     failure: Option<Rc<std::cell::Cell<bool>>>,
     scope: &'a RequestScope,
@@ -498,8 +380,7 @@ pub(crate) fn checkout_peer<'a>(
     pool.checkout_with_state(
         endpoint,
         State {
-            relay: RelayResources::admitted(relay),
-            exchange: PeerExchange::new(peer, None, failure),
+            exchange: PeerExchange::new(peer, failure),
             ..State::default()
         },
         scope,
@@ -575,12 +456,10 @@ unsafe impl SendBuffer for PageSendRange {
 }
 pub struct Delivery {
     metrics: crate::telemetry::Metrics,
-    #[cfg(test)]
-    pipes: Rc<PipePool<AdmissionPolicy>>,
     reactor: Rc<Reactor>,
     stall_timeout: Duration,
 }
-/// A reader pins an immutable page and its own socket-accepted cursor, without a pipe.
+/// A reader pins an immutable page and its own socket-accepted cursor.
 pub struct ReaderLease {
     _active: crate::telemetry::primitives::Lease,
     page: VerifiedPage,
@@ -655,11 +534,6 @@ impl http1::delivery::Observer<HttpContext> for DeliveryObserver<'_> {
             .metrics
             .record(crate::telemetry::Event::DeliveryBytes, count as u64);
     }
-    fn pipe_drained(&self) {
-        self.delivery
-            .metrics
-            .record(crate::telemetry::Event::DeliveryPipeDrain, 1);
-    }
     fn before_send(&self, count: usize, remaining: usize) {
         if let Some(state) = self.final_send {
             state.before_send(count, remaining);
@@ -680,8 +554,6 @@ impl Delivery {
     pub fn new(reactor: Rc<Reactor>, stall_timeout: Duration) -> Self {
         Self {
             metrics: crate::telemetry::Metrics::default(),
-            #[cfg(test)]
-            pipes: Rc::new(new_pipe_pool(reactor.admission().clone(), reactor.sim_os())),
             reactor,
             stall_timeout,
         }
@@ -862,219 +734,35 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn exchange_owners_report_only_finished_verification_and_release_on_idle() {
-        use crate::telemetry::{Event, Gauge, Metrics};
+    fn exchange_owners_release_on_idle() {
+        use crate::telemetry::{Gauge, Metrics};
         use http1::connection::State as _;
-        let env = racer_io::Env::host();
-
         for adaptive in [false, true] {
-            for receive in [false, true] {
-                for finish in [false, true] {
-                    let (admission, _, _, scope) = setup(&env);
-                    let metrics = Metrics::default();
-                    let peers = crate::peer::AdaptivePeers::new(
-                        crate::peer::Config {
-                            total: 1,
-                            per_peer: 1,
-                            ..Default::default()
-                        },
-                        metrics.clone(),
-                        racer_io::Clock::host(),
-                    )
-                    .unwrap();
-                    let gate = crate::peer::receive::Gate::with_metrics(
-                        crate::peer::receive::Config {
-                            active: 1,
-                            ..Default::default()
-                        },
-                        metrics.clone(),
-                    )
-                    .unwrap();
-                    let peer = adaptive.then(|| {
-                        peers
-                            .acquire(&racer_wire::control::NodeId("peer".into()))
-                            .unwrap()
-                    });
-                    let receiver = if receive {
-                        futures::executor::block_on(gate.acquire(&admission, &scope)).unwrap()
-                    } else {
-                        None
-                    };
-                    let mut state = State::default();
-                    state.attach(State {
-                        exchange: PeerExchange::new(peer, receiver, None),
-                        ..Default::default()
-                    });
-                    state.exchange.verified_response(true);
-                    assert_eq!(metrics.count(Event::PeerVerified), 0);
-                    if finish {
-                        state.finished();
-                        state.finished();
-                        assert!(!state.exchange.response_verified);
-                    }
-                    assert_eq!(
-                        metrics.count(Event::PeerVerified),
-                        u64::from(adaptive && finish)
-                    );
-                    assert_eq!(metrics.gauge(Gauge::PeerExchanges), u64::from(adaptive));
-                    assert_eq!(metrics.gauge(Gauge::PeerReceiveActive), u64::from(receive));
-                    let idle = state.idle();
-                    assert!(!idle.exchange.response_verified);
-                    assert!(idle.exchange.admission.is_none());
-                    assert!(idle.exchange.receive_permit.is_none());
-                    assert_eq!(
-                        metrics.count(Event::PeerVerified),
-                        u64::from(adaptive && finish)
-                    );
-                    assert_eq!(metrics.gauge(Gauge::PeerExchanges), 0);
-                    assert_eq!(metrics.gauge(Gauge::PeerReceiveActive), 0);
-                }
-            }
-        }
-    }
-
-    /// Authenticated overload and a dropped response are not recovery evidence.
-    #[test]
-    fn exchange_owners_clear_overload_and_drop_without_reporting_success() {
-        let metrics = crate::telemetry::Metrics::default();
-        let peers = crate::peer::AdaptivePeers::new(
-            Default::default(),
-            metrics.clone(),
-            racer_io::Clock::host(),
-        )
-        .unwrap();
-        let node = racer_wire::control::NodeId("peer".into());
-        let mut exchange = PeerExchange::new(Some(peers.acquire(&node).unwrap()), None, None);
-        exchange.verified_response(true);
-        exchange.verified_response(false);
-        exchange.finished();
-        assert!(!exchange.response_verified);
-        assert_eq!(metrics.count(crate::telemetry::Event::PeerVerified), 0);
-        exchange.verified_response(true);
-        drop(exchange);
-        assert_eq!(metrics.count(crate::telemetry::Event::PeerVerified), 0);
-        assert_eq!(metrics.gauge(crate::telemetry::Gauge::PeerExchanges), 0);
-    }
-
-    /// Partial relay admission and zero-body staging remain valid lifecycle states.
-    #[test]
-    fn relay_owners_preserve_partial_admission_and_move_body_resources_together() {
-        use http1::connection::State as _;
-        let env = racer_io::Env::host();
-
-        for reserved in [false, true] {
-            for context in [false, true] {
-                for staged in [false, true] {
-                    for piped in [false, true] {
-                        if piped && !staged {
-                            continue;
-                        }
-                        let (admission, _, _, _) = setup(&env);
-                        let baseline = admission.used(ResourceClass::RequestContext);
-                        let pipes = new_pipe_pool(admission.clone(), env.sim_os().cloned());
-                        let mut state = State {
-                            relay: RelayResources::admitted(reserved.then(|| {
-                                Rc::new(admission.reserve(None, ResourceClass::Relay, 1).unwrap())
-                            })),
-                            ..Default::default()
-                        };
-                        state.relay.context = context.then(|| {
-                            admission
-                                .reserve(None, ResourceClass::RequestContext, 123)
-                                .unwrap()
-                        });
-                        let mut remote = None;
-                        if staged {
-                            let (socket, peer) = UnixStream::pair().unwrap();
-                            remote = Some(peer);
-                            state.relay.stage(
-                                Box::new(from_accepted(socket.into(), &admission).unwrap()),
-                                piped.then(|| pipes.acquire().unwrap()),
-                            );
-                        }
-                        let body = state.relay.take_body();
-                        assert_eq!(body.is_ok(), staged);
-                        assert_eq!(state.relay.reservation.is_some(), reserved);
-                        assert_eq!(state.relay.context.is_some(), context);
-                        assert!(state.relay.body.is_none());
-                        assert!(matches!(state.relay.take_body(), Err(Error::Internal)));
-                        if let Ok((peer, pipe)) = body {
-                            assert_eq!(pipe.is_some(), piped);
-                            assert_eq!(admission.used(ResourceClass::Connection), 1);
-                            if piped {
-                                assert_eq!(admission.used(ResourceClass::Pipe), 1);
-                            }
-                            drop((peer, pipe));
-                        }
-                        let idle = state.idle();
-                        assert!(idle.relay.reservation.is_none());
-                        assert!(idle.relay.context.is_none());
-                        assert_eq!(admission.used(ResourceClass::Relay), 0);
-                        assert_eq!(admission.used(ResourceClass::Connection), 0);
-                        drop((pipes, remote));
-                        assert_eq!(admission.used(ResourceClass::RequestContext), baseline);
-                    }
-                }
-            }
-        }
-    }
-
-    /// A submitted head owns the staged downstream body until cancellation fences.
-    #[test]
-    fn relay_owners_survive_head_send_abandonment_until_completion_fence() {
-        let env = racer_io::Env::host();
-        for submit in [false, true] {
-            for cancel in [false, true] {
-                let (admission, reactor, io, scope) = setup(&env);
-                reactor.init().unwrap();
-                let baseline = admission.used(ResourceClass::RequestContext);
-                let pipes = new_pipe_pool(admission.clone(), env.sim_os().cloned());
-                let (upstream, _reader) = UnixStream::pair().unwrap();
-                let (downstream, _writer) = UnixStream::pair().unwrap();
-                let mut destination = from_accepted(upstream.into(), &admission).unwrap();
-                destination.state_mut().relay = RelayResources::admitted(Some(Rc::new(
-                    admission.reserve(None, ResourceClass::Relay, 1).unwrap(),
-                )));
-                destination.state_mut().relay.context = Some(
-                    admission
-                        .reserve(None, ResourceClass::RequestContext, 123)
-                        .unwrap(),
-                );
-                destination.state_mut().relay.stage(
-                    Box::new(from_accepted(downstream.into(), &admission).unwrap()),
-                    Some(pipes.acquire().unwrap()),
-                );
-                let mut send = io.send_head(destination, response(1), &scope);
-                if submit {
-                    assert!(
-                        send.as_mut()
-                            .poll(&mut Context::from_waker(futures::task::noop_waker_ref()))
-                            .is_pending()
-                    );
-                    assert_eq!(reactor.in_flight(), 1);
-                }
-                if cancel {
-                    scope.cancel().unwrap();
-                }
-                drop(send);
-                assert_eq!(
-                    admission.used(ResourceClass::Connection),
-                    if submit { 2 } else { 0 }
-                );
-                assert_eq!(admission.used(ResourceClass::Relay), usize::from(submit));
-                if submit {
-                    assert!(admission.used(ResourceClass::RequestContext) >= baseline + 123);
-                    drain(&reactor);
-                }
-                assert_eq!(admission.used(ResourceClass::Connection), 0);
-                assert_eq!(admission.used(ResourceClass::Relay), 0);
-                drop(pipes);
-                assert_eq!(admission.used(ResourceClass::Pipe), 0);
-                assert_eq!(
-                    admission.used(ResourceClass::RequestContext),
-                    baseline + io.retained_buffer_bytes()
-                );
-            }
+            let metrics = Metrics::default();
+            let peers = crate::peer::AdaptivePeers::new(
+                crate::peer::Config {
+                    total: 1,
+                    per_peer: 1,
+                    ..Default::default()
+                },
+                metrics.clone(),
+                racer_io::Clock::host(),
+            )
+            .unwrap();
+            let peer = adaptive.then(|| {
+                peers
+                    .acquire(&racer_wire::control::NodeId("peer".into()))
+                    .unwrap()
+            });
+            let mut state = State::default();
+            state.attach(State {
+                exchange: PeerExchange::new(peer, None),
+                ..Default::default()
+            });
+            assert_eq!(metrics.gauge(Gauge::PeerExchanges), u64::from(adaptive));
+            let idle = state.idle();
+            assert!(idle.exchange.admission.is_none());
+            assert_eq!(metrics.gauge(Gauge::PeerExchanges), 0);
         }
     }
 
@@ -1145,7 +833,7 @@ pub(crate) mod tests {
         use std::task::Context;
         use std::task::Poll;
         use std::time::Instant;
-        fn admission(pipes: usize) -> Rc<flow_control::Quotas<AdmissionPolicy>> {
+        fn admission() -> Rc<flow_control::Quotas<AdmissionPolicy>> {
             let small = std::num::NonZeroUsize::new(8).unwrap();
             let bytes = std::num::NonZeroUsize::new(32 * 1024 * 1024).unwrap();
             Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(
@@ -1162,7 +850,6 @@ pub(crate) mod tests {
                     client_connections: small,
                     peer_connections: small,
                     outbound_connections: small,
-                    pipes: std::num::NonZeroUsize::new(pipes).unwrap(),
                     range_window_pages: small,
                     header_bytes: small,
                     placement_cache_bytes: small,
@@ -1177,27 +864,15 @@ pub(crate) mod tests {
         }
         fn setup(
             env: &racer_io::Env,
-            pipes: usize,
             stall: Duration,
         ) -> (
             Rc<flow_control::Quotas<AdmissionPolicy>>,
             Rc<Reactor>,
             Delivery,
         ) {
-            let admission = admission(pipes);
+            let admission = admission();
             let reactor = Rc::new(Reactor::new(admission.clone(), env));
-            let pool = Rc::new(crate::http::new_pipe_pool(
-                admission.clone(),
-                env.sim_os().cloned(),
-            ));
-            (
-                admission,
-                reactor.clone(),
-                Delivery {
-                    pipes: pool,
-                    ..Delivery::new(reactor, stall)
-                },
-            )
+            (admission, reactor.clone(), Delivery::new(reactor, stall))
         }
         fn scope() -> RequestScope {
             RequestScope {
@@ -1320,7 +995,7 @@ pub(crate) mod tests {
         #[test]
         fn page_send_range_is_a_stable_admitted_immutable_subrange() {
             let env = racer_io::Env::host();
-            let (admission, _, _) = setup(&env, 1, Duration::from_secs(1));
+            let (admission, _, _) = setup(&env, Duration::from_secs(1));
             let page = page(&admission, b"prefix-selected-suffix".to_vec());
             let weak = Arc::downgrade(&page.inner);
             let pointer = page.bytes()[7..].as_ptr();
@@ -1353,7 +1028,7 @@ pub(crate) mod tests {
         fn copying_http_send_keeps_full_admission_until_failure_fence() {
             let env = racer_io::Env::host();
             for failure in ["abandon", "cancel", "disconnect", "deadline", "drain"] {
-                let (admission, reactor, delivery) = setup(&env, 1, Duration::from_secs(2));
+                let (admission, reactor, delivery) = setup(&env, Duration::from_secs(2));
                 let page = page(&admission, vec![0x5a; 512 * 1024]);
                 let weak = Arc::downgrade(&page.inner);
                 let reader = delivery.attach(page, slice(7, 500 * 1024)).unwrap();
@@ -1388,14 +1063,12 @@ pub(crate) mod tests {
                 assert_eq!(reactor.in_flight(), 1);
                 assert_eq!(admission.used(ResourceClass::Plaintext), 512 * 1024);
                 assert_eq!(admission.used(ResourceClass::Connection), 1);
-                assert!(delivery.pipes.acquire().is_ok());
                 match failure {
                     "abandon" => {
                         drop(operation);
                         assert_eq!(weak.strong_count(), 2);
                         assert_eq!(admission.used(ResourceClass::Plaintext), 512 * 1024);
                         assert_eq!(admission.used(ResourceClass::Connection), 1);
-                        assert!(delivery.pipes.acquire().is_ok());
                         drive(&reactor, reactor.drain()).unwrap();
                     }
                     "drain" => {
@@ -1423,7 +1096,6 @@ pub(crate) mod tests {
                 assert!(weak.upgrade().is_none());
                 assert_eq!(admission.used(ResourceClass::Plaintext), 0);
                 assert_eq!(admission.used(ResourceClass::Connection), 0);
-                assert!(delivery.pipes.acquire().is_ok());
             }
         }
         /// Real TCP, bounded send queue, and receiver pacing force repeated owned sends.
@@ -1438,7 +1110,7 @@ pub(crate) mod tests {
             let env = racer_io::Env::host();
             const LENGTH: usize = 512 * 1024;
             const PAGES: usize = 1024;
-            let (admission, reactor, delivery) = setup(&env, 1, Duration::from_secs(5));
+            let (admission, reactor, delivery) = setup(&env, Duration::from_secs(5));
             let bytes: Vec<u8> = (0..LENGTH).map(|i| (i % 251) as u8).collect();
             let page = page(&admission, bytes.clone());
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1468,9 +1140,6 @@ pub(crate) mod tests {
                 let wall = Instant::now();
                 let mut cpu = Duration::ZERO;
                 let mut pending_turns = 0;
-                let drains = delivery
-                    .metrics
-                    .count(crate::telemetry::Event::DeliveryPipeDrain);
                 for _ in 0..PAGES {
                     let scope = scope();
                     connection.set_framing(
@@ -1533,13 +1202,9 @@ pub(crate) mod tests {
                     assert_eq!(connection.send_remaining(), Some(0));
                     assert_eq!(reactor.in_flight(), 0);
                 }
-                let drains = delivery
-                    .metrics
-                    .count(crate::telemetry::Event::DeliveryPipeDrain)
-                    - drains;
-                assert!(drains == 0 && pending_turns > PAGES);
+                assert!(pending_turns > PAGES);
                 eprintln!(
-                    "delivery_tcp sample={sample} warmup={} bytes={} sender_cpu_ms={:.3} cpu_ns_per_byte={:.4} wall_ms={} pipe_drains={drains} pending_turns={pending_turns}",
+                    "delivery_tcp sample={sample} warmup={} bytes={} sender_cpu_ms={:.3} cpu_ns_per_byte={:.4} wall_ms={} pending_turns={pending_turns}",
                     sample == 0,
                     LENGTH * PAGES,
                     cpu.as_secs_f64() * 1000.0,
@@ -1551,7 +1216,7 @@ pub(crate) mod tests {
         #[test]
         fn independent_slices_share_page_until_last_reader_and_return_socket() {
             let env = racer_io::Env::host();
-            let (admission, reactor, delivery) = setup(&env, 2, Duration::from_secs(1));
+            let (admission, reactor, delivery) = setup(&env, Duration::from_secs(1));
             let page = page(&admission, b"0123456789".to_vec());
             let weak = Arc::downgrade(&page.inner);
             let first = delivery.attach(page.clone(), slice(1, 3)).unwrap();
@@ -1574,40 +1239,13 @@ pub(crate) mod tests {
             peer.read_exact(&mut bytes).unwrap();
             assert_eq!(&bytes, b"1236789");
             drop(socket);
-            assert!(delivery.pipes.acquire().is_ok());
         }
         #[test]
-        fn fallback_after_partial_splice_restarts_at_accepted_cursor() {
-            let env = racer_io::Env::host();
-            let (admission, reactor, delivery) = setup(&env, 1, Duration::from_secs(1));
-            let page = page(&admission, b"0123456789".to_vec());
-            let mut reader = delivery.attach(page, slice(1, 8)).unwrap();
-            let (socket, mut peer) = UnixStream::pair().unwrap();
-            socket.set_nonblocking(true).unwrap();
-            let mut pipe = delivery.pipes.acquire().unwrap();
-            pipe.try_write(b"12345678").unwrap();
-            reader.sent = pipe.try_splice_to(&socket, 3).unwrap();
-            assert_eq!(reader.sent, 3);
-            assert_eq!(pipe.buffered(), 5);
-            // A blocking FD is deliberately unsupported by the splice API, but the
-            // send fallback still cannot block and must not resend the accepted prefix.
-            socket.set_nonblocking(false).unwrap();
-            let socket = drive(
-                &reactor,
-                delivery.finish_to(reader, connection(socket.into(), &admission, 5), &scope()),
-            )
-            .unwrap();
-            drop(socket);
-            let mut bytes = Vec::new();
-            peer.read_to_end(&mut bytes).unwrap();
-            assert_eq!(bytes, b"12345678");
-        }
-        #[test]
-        fn tcp_splice_delivers_selected_slice_and_returns_connection() {
+        fn tcp_delivers_selected_slice_and_returns_connection() {
             use std::net::TcpListener;
             use std::net::TcpStream;
             let env = racer_io::Env::host();
-            let (admission, reactor, delivery) = setup(&env, 1, Duration::from_secs(1));
+            let (admission, reactor, delivery) = setup(&env, Duration::from_secs(1));
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
             let (socket, _) = listener.accept().unwrap();
@@ -1619,12 +1257,6 @@ pub(crate) mod tests {
             let connection = connection(socket.into(), &admission, 8);
             drop(drive(&reactor, delivery.finish_to(reader, connection, &scope())).unwrap());
             assert!(weak.upgrade().is_none());
-            assert_eq!(
-                admission.used(ResourceClass::Pipe),
-                0,
-                "direct delivery needs no pipe"
-            );
-            assert!(delivery.pipes.acquire().is_ok());
             let mut bytes = Vec::new();
             peer.read_to_end(&mut bytes).unwrap();
             assert_eq!(bytes, b"selected");
@@ -1632,7 +1264,7 @@ pub(crate) mod tests {
         #[test]
         fn invalid_ranges_fail_without_sending() {
             let env = racer_io::Env::host();
-            let (admission, _, delivery) = setup(&env, 1, Duration::from_secs(1));
+            let (admission, _, delivery) = setup(&env, Duration::from_secs(1));
             let page = page(&admission, b"abc".to_vec());
             for invalid in [
                 slice(4, 0),
@@ -1653,7 +1285,7 @@ pub(crate) mod tests {
         #[test]
         fn framed_delivery_and_empty_slices_work() {
             let env = racer_io::Env::host();
-            let (admission, reactor, delivery) = setup(&env, 1, Duration::from_secs(1));
+            let (admission, reactor, delivery) = setup(&env, Duration::from_secs(1));
             let page = page(&admission, b"abc".to_vec());
             let (socket, mut peer) = UnixStream::pair().unwrap();
             let reader = delivery.attach(page.clone(), slice(1, 2)).unwrap();
@@ -1680,7 +1312,7 @@ pub(crate) mod tests {
         #[test]
         fn canceled_expired_and_disconnected_readers_release_resources() {
             let env = racer_io::Env::host();
-            let (admission, reactor, delivery) = setup(&env, 1, Duration::from_secs(1));
+            let (admission, reactor, delivery) = setup(&env, Duration::from_secs(1));
             for failure in [Error::Canceled, Error::DeadlineExceeded, Error::Io] {
                 let mut scope = scope();
                 let (socket, peer) = UnixStream::pair().unwrap();
@@ -1697,13 +1329,12 @@ pub(crate) mod tests {
                     matches!(drive(&reactor, delivery.finish_to(reader, connection(socket.into(), &admission, 3), &scope)), Err(error) if error == failure)
                 );
                 assert!(weak.upgrade().is_none());
-                assert!(delivery.pipes.acquire().is_ok());
             }
         }
         #[test]
         fn rejects_nonsockets_and_datagrams() {
             let env = racer_io::Env::host();
-            let (admission, reactor, delivery) = setup(&env, 1, Duration::from_secs(1));
+            let (admission, reactor, delivery) = setup(&env, Duration::from_secs(1));
             let page = page(&admission, b"abc".to_vec());
             let reader = delivery.attach(page.clone(), slice(0, 3)).unwrap();
             let file = std::fs::File::open("/dev/null").unwrap();
@@ -1731,7 +1362,7 @@ pub(crate) mod tests {
         #[test]
         fn stalled_reader_times_out_without_canceling_another_reader() {
             let env = racer_io::Env::host();
-            let (admission, reactor, delivery) = setup(&env, 2, Duration::from_millis(25));
+            let (admission, reactor, delivery) = setup(&env, Duration::from_millis(25));
             let page = page(&admission, vec![0x5a; 512 * 1024]);
             let weak = Arc::downgrade(&page.inner);
             let slow = delivery.attach(page.clone(), slice(0, 512 * 1024)).unwrap();
@@ -1766,7 +1397,7 @@ pub(crate) mod tests {
         #[test]
         fn http_delivery_preserves_framing_and_owned_connection() {
             let env = racer_io::Env::host();
-            let (admission, reactor, delivery) = setup(&env, 1, Duration::from_secs(1));
+            let (admission, reactor, delivery) = setup(&env, Duration::from_secs(1));
             let page = page(&admission, b"abc".to_vec());
             let (socket, mut peer) = UnixStream::pair().unwrap();
             let mut connection = crate::http::from_accepted(socket.into(), &admission).unwrap();
@@ -1797,7 +1428,7 @@ pub(crate) mod tests {
         #[test]
         fn http_delivery_rejects_missing_or_insufficient_body_framing() {
             let env = racer_io::Env::host();
-            let (admission, reactor, delivery) = setup(&env, 1, Duration::from_secs(1));
+            let (admission, reactor, delivery) = setup(&env, Duration::from_secs(1));
             for (remaining, slice) in [
                 (None, slice(0, 3)),
                 (None, slice(3, 0)),
@@ -1819,32 +1450,24 @@ pub(crate) mod tests {
         #[test]
         fn http_connection_and_reader_admission_survive_readiness_wait() {
             let env = racer_io::Env::host();
-            let (admission, reactor, delivery) = setup(&env, 1, Duration::from_secs(1));
+            let (admission, reactor, delivery) = setup(&env, Duration::from_secs(1));
             let (reader, connection, _peer, weak) = blocked_reader(&admission, &delivery);
             let scope = scope();
             let mut operation = delivery.finish_to(reader, connection, &scope);
             assert_pending(&mut operation);
             assert!(reactor.in_flight() > 0);
             assert!(weak.upgrade().is_some());
-            assert_eq!(admission.used(ResourceClass::Pipe), 0);
-            assert!(delivery.pipes.acquire().is_ok());
             assert_eq!(admission.used(ResourceClass::Connection), 1);
             scope.cancel().unwrap();
             assert!(matches!(drive(&reactor, operation), Err(Error::Canceled)));
             assert_eq!(reactor.in_flight(), 0);
             assert!(weak.upgrade().is_none());
-            assert_eq!(
-                admission.used(ResourceClass::Pipe),
-                1,
-                "the test's quota probe left an idle pipe"
-            );
-            assert!(delivery.pipes.acquire().is_ok());
             assert_eq!(admission.used(ResourceClass::Connection), 0);
         }
         #[test]
         fn original_deadline_caps_a_longer_stall_timeout() {
             let env = racer_io::Env::host();
-            let (admission, reactor, delivery) = setup(&env, 1, Duration::from_secs(30));
+            let (admission, reactor, delivery) = setup(&env, Duration::from_secs(30));
             let (reader, connection, _peer, _) = blocked_reader(&admission, &delivery);
             let mut scope = scope();
             scope.deadline = Deadline(Instant::now() + Duration::from_millis(25));
@@ -1858,7 +1481,7 @@ pub(crate) mod tests {
         #[test]
         fn abandoned_http_send_does_not_cycle_through_reactor_owner() {
             let env = racer_io::Env::host();
-            let (admission, reactor, delivery) = setup(&env, 1, Duration::from_secs(1));
+            let (admission, reactor, delivery) = setup(&env, Duration::from_secs(1));
             let weak_reactor = Rc::downgrade(&reactor);
             let (reader, connection, _peer, weak_page) = blocked_reader(&admission, &delivery);
             let scope = scope();
@@ -1873,13 +1496,12 @@ pub(crate) mod tests {
             drop(reactor);
             assert!(weak_reactor.upgrade().is_none());
             assert!(weak_page.upgrade().is_none());
-            assert_eq!(admission.used(ResourceClass::Pipe), 0);
             assert_eq!(admission.used(ResourceClass::Connection), 0);
         }
         #[test]
         fn abandoned_http_send_retains_all_leases_until_completion_fence() {
             let env = racer_io::Env::host();
-            let (admission, reactor, delivery) = setup(&env, 1, Duration::from_secs(1));
+            let (admission, reactor, delivery) = setup(&env, Duration::from_secs(1));
             let (reader, connection, _peer, weak) = blocked_reader(&admission, &delivery);
             let scope = scope();
             let mut operation = delivery.finish_to(reader, connection, &scope);
@@ -1888,7 +1510,6 @@ pub(crate) mod tests {
             assert_eq!(reactor.in_flight(), 1);
             drop(operation);
             assert!(weak.upgrade().is_some());
-            assert!(delivery.pipes.acquire().is_ok());
             assert_eq!(admission.used(ResourceClass::Connection), 1);
             let start = Instant::now();
             while reactor.in_flight() != 0 {
@@ -1898,13 +1519,12 @@ pub(crate) mod tests {
             }
             assert!(weak.upgrade().is_none());
             assert_eq!(admission.used(ResourceClass::Connection), 0);
-            assert!(delivery.pipes.acquire().is_ok());
         }
         #[test]
         fn reactor_drain_fences_pending_http_delivery_and_releases_all_leases() {
             let env = racer_io::Env::host();
             for abandon in [false, true] {
-                let (admission, reactor, delivery) = setup(&env, 1, Duration::from_secs(30));
+                let (admission, reactor, delivery) = setup(&env, Duration::from_secs(30));
                 let (reader, connection, _peer, weak) = blocked_reader(&admission, &delivery);
                 let scope = scope();
                 let mut operation = delivery.finish_to(reader, connection, &scope);
@@ -1918,9 +1538,7 @@ pub(crate) mod tests {
                     Some(operation)
                 };
                 assert!(weak.upgrade().is_some());
-                assert_eq!(admission.used(ResourceClass::Pipe), 0);
                 assert_eq!(admission.used(ResourceClass::Connection), 1);
-                assert!(delivery.pipes.acquire().is_ok());
                 // drain is a completion fence, not a blocking shutdown call. The
                 // driver must keep polling CQEs until the outstanding send is fenced.
                 drive(&reactor, reactor.drain()).unwrap();
@@ -1930,24 +1548,18 @@ pub(crate) mod tests {
                 drop(operation);
                 assert_eq!(reactor.in_flight(), 0);
                 assert!(weak.upgrade().is_none());
-                assert_eq!(
-                    admission.used(ResourceClass::Pipe),
-                    1,
-                    "the test's quota probe left an idle pipe"
-                );
                 assert_eq!(admission.used(ResourceClass::Connection), 0);
                 // The reactor's own ring allocation remains admitted until drop.
                 drop(delivery);
-                assert_eq!(admission.used(ResourceClass::Pipe), 0);
                 drop(reactor);
                 assert_eq!(admission.used(ResourceClass::RequestContext), 0);
                 assert_eq!(scope.check(), Ok(()));
             }
         }
         #[test]
-        fn http_splice_and_backpressure_send_deliver_exactly_once() {
+        fn http_backpressure_send_delivers_exactly_once() {
             let env = racer_io::Env::host();
-            let (admission, reactor, delivery) = setup(&env, 1, Duration::from_secs(2));
+            let (admission, reactor, delivery) = setup(&env, Duration::from_secs(2));
             let bytes: Vec<u8> = (0..512 * 1024).map(|i| (i % 251) as u8).collect();
             let mut backing = b"prefix!".to_vec();
             backing.extend_from_slice(&bytes);
@@ -1996,13 +1608,6 @@ pub(crate) mod tests {
             );
             assert_eq!(received, bytes);
             assert_eq!(completed.as_ref().unwrap().send_remaining(), Some(0));
-            assert_eq!(
-                delivery
-                    .metrics
-                    .count(crate::telemetry::Event::DeliveryPipeDrain),
-                0,
-                "a backpressured page sends immutable views without pipe drains"
-            );
             assert!(
                 delivery
                     .metrics
@@ -2010,12 +1615,6 @@ pub(crate) mod tests {
                     > 0
             );
             assert!(weak.upgrade().is_none());
-            assert_eq!(
-                admission.used(ResourceClass::Pipe),
-                0,
-                "direct delivery needs no pipe"
-            );
-            assert!(delivery.pipes.acquire().is_ok());
             assert_eq!(admission.used(ResourceClass::Connection), 1);
             drop(completed);
             assert_eq!(admission.used(ResourceClass::Connection), 0);
@@ -2023,7 +1622,7 @@ pub(crate) mod tests {
         #[test]
         fn pending_http_send_cancellation_disconnect_and_stall_release_all_leases() {
             let env = racer_io::Env::host();
-            let (admission, reactor, delivery) = setup(&env, 1, Duration::from_millis(25));
+            let (admission, reactor, delivery) = setup(&env, Duration::from_millis(25));
             for failure in [
                 Error::Canceled,
                 Error::Os(libc::EPIPE),
@@ -2048,19 +1647,13 @@ pub(crate) mod tests {
                 }
                 assert_eq!(reactor.in_flight(), 0);
                 assert!(weak.upgrade().is_none());
-                assert_eq!(
-                    admission.used(ResourceClass::Pipe),
-                    delivery.pipes.idle_count(),
-                    "only the test's quota probes allocate pipes"
-                );
-                assert!(delivery.pipes.acquire().is_ok());
                 assert_eq!(admission.used(ResourceClass::Connection), 0);
             }
         }
         #[test]
         fn unpolled_http_delivery_closes_connection_and_releases_admission() {
             let env = racer_io::Env::host();
-            let (admission, reactor, delivery) = setup(&env, 1, Duration::from_secs(1));
+            let (admission, reactor, delivery) = setup(&env, Duration::from_secs(1));
             let page = page(&admission, b"abc".to_vec());
             let weak = Arc::downgrade(&page.inner);
             let reader = delivery.attach(page, slice(0, 3)).unwrap();
@@ -2071,25 +1664,18 @@ pub(crate) mod tests {
             let operation = delivery.finish_to(reader, connection, &scope);
             assert_eq!(admission.used(ResourceClass::Connection), 1);
             assert!(weak.upgrade().is_some());
-            assert!(delivery.pipes.acquire().is_ok());
             drop(operation);
             assert_eq!(reactor.in_flight(), 0);
             assert!(weak.upgrade().is_none());
-            assert_eq!(
-                admission.used(ResourceClass::Pipe),
-                1,
-                "the test's quota probe left an idle pipe"
-            );
-            assert!(delivery.pipes.acquire().is_ok());
             assert_eq!(admission.used(ResourceClass::Connection), 0);
             assert_eq!(peer.read(&mut [0; 1]).unwrap(), 0);
         }
         #[test]
-        fn tcp_http_delivery_survives_page_and_pipe_release_before_peer_reads() {
+        fn tcp_http_delivery_survives_page_release_before_peer_reads() {
             use std::net::TcpListener;
             use std::net::TcpStream;
             let env = racer_io::Env::host();
-            let (admission, reactor, delivery) = setup(&env, 1, Duration::from_secs(1));
+            let (admission, reactor, delivery) = setup(&env, Duration::from_secs(1));
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
             peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
@@ -2105,13 +1691,6 @@ pub(crate) mod tests {
             assert_eq!(connection.send_remaining(), Some(0));
             assert!(weak.upgrade().is_none());
             assert_eq!(admission.used(ResourceClass::Plaintext), 0);
-            assert_eq!(
-                admission.used(ResourceClass::Pipe),
-                0,
-                "direct delivery needs no pipe"
-            );
-            let mut replacement = delivery.pipes.acquire().unwrap();
-            replacement.try_write(&[0xff; 4096]).unwrap();
             let mut received = vec![0; bytes.len()];
             peer.read_exact(&mut received).unwrap();
             assert_eq!(received, bytes);
@@ -2626,7 +2205,7 @@ pub(crate) mod tests {
             assert_eq!(admission.used(ResourceClass::Connection), 0);
         }
         #[test]
-        fn opaque_staging_and_connection_reservations_survive_reactor_abandonment() {
+        fn staging_and_connection_reservations_survive_reactor_abandonment() {
             let env = racer_io::Env::host();
             let admission = Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(
                 crate::test_support::cluster::config(false).limits,
@@ -2636,33 +2215,16 @@ pub(crate) mod tests {
             let baseline = admission.used(ResourceClass::RequestContext);
             let pool = new_pool(reactor.clone(), admission.clone(), 1);
             let (listener, endpoint) = Listener::peer();
-            let (mut connection, peer) =
-                held(&env, &pool, &reactor, &admission, &endpoint, &listener);
+            let (connection, peer) = held(&env, &pool, &reactor, &admission, &endpoint, &listener);
             let scope =
                 RequestScope::host(RequestId([9; 16]), Instant::now() + Duration::from_secs(5))
                     .unwrap();
-            let metrics = crate::telemetry::Metrics::default();
-            let gate = crate::peer::receive::Gate::with_metrics(
-                crate::peer::receive::Config {
-                    active: 1,
-                    ..Default::default()
-                },
-                metrics.clone(),
-            )
-            .unwrap();
-            connection.state_mut().exchange.receive_permit =
-                futures::executor::block_on(gate.acquire(&admission, &scope)).unwrap();
             let staging = OwnedBuffer::new(&HttpContext(admission.clone()), 4096).unwrap();
             let mut receive = reactor.recv(connection.socket(), staging, connection, &scope);
             let mut cx = Context::from_waker(futures::task::noop_waker_ref());
             assert!(matches!(receive.as_mut().poll(&mut cx), Poll::Pending));
             drop(receive);
             drop(pool);
-            assert_eq!(
-                metrics.gauge(crate::telemetry::Gauge::PeerReceiveActive),
-                1,
-                "abandonment is not a receive fence"
-            );
             assert_eq!(admission.used(ResourceClass::OutboundConnection), 1);
             assert!(admission.used(ResourceClass::RequestContext) >= baseline + 4096);
             let deadline = Instant::now() + Duration::from_secs(5);
@@ -2674,7 +2236,6 @@ pub(crate) mod tests {
             drop(peer);
             assert_eq!(admission.used(ResourceClass::Connection), 0);
             assert_eq!(admission.used(ResourceClass::RequestContext), baseline);
-            assert_eq!(metrics.gauge(crate::telemetry::Gauge::PeerReceiveActive), 0);
         }
         #[test]
         fn adaptive_connect_errno_preserves_local_exhaustion_as_neutral() {
@@ -2734,7 +2295,6 @@ pub(crate) mod tests {
                 let mut checkout = checkout_peer(
                     &pool,
                     &endpoint,
-                    None,
                     Some(permit.clone()),
                     Some(failure.clone()),
                     &scope,
@@ -2756,374 +2316,6 @@ pub(crate) mod tests {
                 assert_eq!(metrics.count(Event::PeerLinkFailure), u64::from(blame));
                 assert_eq!(metrics.gauge(Gauge::PeerExchanges), 0);
             }
-        }
-    }
-
-    mod relay_tests {
-        use super::*;
-        use crate::peer::transport::relay_body;
-        use flow_control::MAX_PIPE_BYTES;
-        use std::net::TcpStream;
-        use std::os::fd::AsRawFd;
-        fn pair() -> (TcpStream, TcpStream) {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-            let (socket, _) = listener.accept().unwrap();
-            peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-            peer.set_write_timeout(Some(Duration::from_secs(5)))
-                .unwrap();
-            (socket, peer)
-        }
-        fn poll<F: Future + ?Sized>(future: std::pin::Pin<&mut F>) -> Poll<F::Output> {
-            future.poll(&mut Context::from_waker(futures::task::noop_waker_ref()))
-        }
-        // Match the production service's wake-driven FuturesUnordered and reactor wait,
-        // rather than repeatedly polling a blocked future with a noop waker.
-        fn drive_worker<T>(reactor: &Reactor, work: impl Future<Output = T>) -> T {
-            use futures::Stream;
-            use futures::stream::FuturesUnordered;
-            use std::sync::Arc;
-            use std::task::Wake;
-            struct WakeReactor(racer_io::scoped::ReactorWake);
-            impl Wake for WakeReactor {
-                fn wake(self: Arc<Self>) {
-                    self.0.wake().unwrap();
-                }
-            }
-            let waker = std::task::Waker::from(Arc::new(WakeReactor(reactor.waker().unwrap())));
-            let mut active = FuturesUnordered::new();
-            active.push(work);
-            let until = Instant::now() + Duration::from_secs(8);
-            loop {
-                reactor.poll_budgeted(64).unwrap();
-                if let Poll::Ready(Some(result)) =
-                    std::pin::Pin::new(&mut active).poll_next(&mut Context::from_waker(&waker))
-                {
-                    return result;
-                }
-                assert!(Instant::now() < until, "wake-driven relay watchdog");
-                reactor.wait(Duration::from_millis(10)).unwrap();
-            }
-        }
-        struct Fixture {
-            admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
-            reactor: Rc<Reactor>,
-            io: HttpIo,
-            pipes: PipePool<AdmissionPolicy>,
-            scope: RequestScope,
-        }
-        impl Fixture {
-            fn new(env: &racer_io::Env) -> Self {
-                let mut limits = crate::test_support::cluster::config(false).limits;
-                limits.pipes = std::num::NonZeroUsize::new(1).unwrap();
-                limits.relay_transfers = std::num::NonZeroUsize::new(1).unwrap();
-                let admission = Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(limits)));
-                let reactor = Rc::new(Reactor::new(admission.clone(), env));
-                reactor.init().unwrap();
-                Self {
-                    io: new_io(
-                        reactor.clone(),
-                        Codec::new(4096),
-                        admission.clone(),
-                        crate::model::PAGE_BYTES + 16,
-                    ),
-                    pipes: new_pipe_pool(admission.clone(), env.sim_os().cloned()),
-                    admission,
-                    reactor,
-                    scope: RequestScope::host(
-                        RequestId([3; 16]),
-                        Instant::now() + Duration::from_secs(8),
-                    )
-                    .unwrap(),
-                }
-            }
-            fn connections(
-                &self,
-                length: usize,
-            ) -> (ConnectionLease, ConnectionLease, TcpStream, TcpStream) {
-                let (source, writer) = pair();
-                let (destination, reader) = pair();
-                let mut source = from_accepted(source.into(), &self.admission).unwrap();
-                let mut destination = from_accepted(destination.into(), &self.admission).unwrap();
-                let reservation = Rc::new(
-                    self.admission
-                        .reserve(None, ResourceClass::Relay, 1)
-                        .unwrap(),
-                );
-                source.state_mut().relay.reservation = Some(reservation.clone());
-                destination.state_mut().relay.reservation = Some(reservation);
-                source.set_framing(Some(length as u64), Some(0), false);
-                destination.set_framing(Some(0), Some(length as u64), false);
-                (source, destination, writer, reader)
-            }
-            fn drain(&self) {
-                drive(&self.reactor, self.reactor.drain()).unwrap();
-            }
-        }
-        #[test]
-        fn truncation_after_success_closes_both_without_error_suffix_or_pool_reuse() {
-            let env = racer_io::Env::host();
-            let f = Fixture::new(&env);
-            let (source, mut destination, mut writer, mut reader) = f.connections(1024);
-            destination.set_framing(destination.receive_remaining(), None, false);
-            destination = drive(
-                &f.reactor,
-                f.io.send_head(
-                    destination,
-                    MessageHead {
-                        start: StartLine::Response { status: 200 },
-                        headers: vec![Header {
-                            name: "Content-Length".into(),
-                            value: b"1024".to_vec(),
-                        }],
-                    },
-                    &f.scope,
-                ),
-            )
-            .unwrap()
-            .connection;
-            writer.write_all(b"short").unwrap();
-            writer.shutdown(std::net::Shutdown::Write).unwrap();
-            let pipe = f.pipes.acquire().unwrap();
-            assert!(matches!(
-                drive(
-                    &f.reactor,
-                    relay_body(&f.io, source, destination, Some(pipe), &f.scope)
-                ),
-                Err(Error::Io)
-            ));
-            let mut bytes = Vec::new();
-            reader.read_to_end(&mut bytes).unwrap();
-            assert_eq!(bytes, b"HTTP/1.1 200 \r\nContent-Length: 1024\r\n\r\nshort");
-            assert_eq!(writer.read(&mut [0]).unwrap(), 0);
-            f.drain();
-            assert_eq!(f.admission.used(ResourceClass::Connection), 0);
-            assert_eq!(f.admission.used(ResourceClass::Relay), 0);
-        }
-        #[test]
-        fn stalled_transit_retains_both_connections_pipe_and_relay_until_cancel_fence() {
-            let env = racer_io::Env::host();
-            for writing in [false, true] {
-                for end in ["drop", "cancel", "deadline", "disconnect"] {
-                    let mut f = Fixture::new(&env);
-                    if end == "deadline" {
-                        f.scope.deadline.0 = Instant::now() + Duration::from_millis(40);
-                    }
-                    let (mut source, destination, writer, reader) =
-                        f.connections(16 * 1024 * 1024 + 16);
-                    let metrics = crate::telemetry::Metrics::default();
-                    let gate = crate::peer::receive::Gate::with_metrics(
-                        crate::peer::receive::Config {
-                            active: 1,
-                            ..Default::default()
-                        },
-                        metrics.clone(),
-                    )
-                    .unwrap();
-                    source.state_mut().exchange.receive_permit =
-                        futures::executor::block_on(gate.acquire(&f.admission, &f.scope)).unwrap();
-                    let pipe = f.pipes.acquire().unwrap();
-                    let mut held_writer = Some(writer);
-                    let producer = if writing {
-                        let mut writer = held_writer.take().unwrap();
-                        Some(std::thread::spawn(move || {
-                            let _ = writer.write_all(&vec![91; 16 * 1024 * 1024 + 16]);
-                        }))
-                    } else {
-                        None
-                    };
-                    let mut work =
-                        Box::pin(relay_body(&f.io, source, destination, Some(pipe), &f.scope));
-                    assert!(poll(work.as_mut()).is_pending());
-                    if writing {
-                        let until = Instant::now() + Duration::from_millis(15);
-                        while Instant::now() < until {
-                            f.reactor.poll_budgeted(128).unwrap();
-                            assert!(poll(work.as_mut()).is_pending());
-                        }
-                    }
-                    assert_eq!(f.admission.used(ResourceClass::Connection), 2);
-                    assert_eq!(f.admission.used(ResourceClass::Relay), 1);
-                    assert_eq!(f.admission.used(ResourceClass::Pipe), 1);
-                    assert!(matches!(
-                        f.pipes.acquire(),
-                        Err(flow_control::Error::Overloaded)
-                    ));
-                    assert!(matches!(
-                        f.admission.reserve(None, ResourceClass::Relay, 1),
-                        Err(flow_control::Error::Overloaded)
-                    ));
-                    let mut reader = Some(reader);
-                    if end == "disconnect" {
-                        // A graceful TCP close first appears as a FIN, which the
-                        // half-close-safe relay must allow while sending. Force
-                        // a reset to model an unambiguous abandoned requester.
-                        let linger = libc::linger {
-                            l_onoff: 1,
-                            l_linger: 0,
-                        };
-                        // SAFETY: the live socket and initialized linger value
-                        // remain valid for the duration of setsockopt.
-                        assert_eq!(
-                            unsafe {
-                                libc::setsockopt(
-                                    reader.as_ref().unwrap().as_raw_fd(),
-                                    libc::SOL_SOCKET,
-                                    libc::SO_LINGER,
-                                    (&linger as *const libc::linger).cast(),
-                                    std::mem::size_of_val(&linger) as libc::socklen_t,
-                                )
-                            },
-                            0
-                        );
-                        reader.take();
-                    }
-                    if end == "cancel" {
-                        f.scope.cancel().unwrap();
-                    }
-                    if end != "drop" {
-                        let result = drive(&f.reactor, work.as_mut());
-                        let expected = match end {
-                            "cancel" => Error::Canceled,
-                            "deadline" => Error::DeadlineExceeded,
-                            _ => Error::Io,
-                        };
-                        assert!(
-                            matches!(result, Err(error) if error == expected),
-                            "{writing}/{end}: {:?}",
-                            result.as_ref().err()
-                        );
-                    }
-                    drop(work);
-                    if end == "drop" && !writing {
-                        assert_eq!(metrics.gauge(crate::telemetry::Gauge::PeerReceiveActive), 1);
-                        assert_eq!(f.reactor.in_flight(), 1);
-                        assert_eq!(f.admission.used(ResourceClass::Connection), 2);
-                        assert_eq!(f.admission.used(ResourceClass::Relay), 1);
-                        assert_eq!(f.admission.used(ResourceClass::Pipe), 1);
-                    }
-                    f.drain();
-                    assert_eq!(metrics.gauge(crate::telemetry::Gauge::PeerReceiveActive), 0);
-                    assert_eq!(f.admission.used(ResourceClass::Connection), 0);
-                    assert_eq!(f.admission.used(ResourceClass::Relay), 0);
-                    assert_eq!(f.admission.used(ResourceClass::Ciphertext), 0);
-                    assert!(f.admission.used(ResourceClass::Pipe) <= 1);
-                    if let Some(producer) = producer {
-                        producer.join().unwrap();
-                    }
-                }
-            }
-        }
-        #[test]
-        fn unsupported_splice_with_buffered_pipe_drains_suffix_and_keeps_exact_frame() {
-            let env = racer_io::Env::host();
-            let f = Fixture::new(&env);
-            let length = 1024 * 1024 + 16;
-            let (source, mut destination, mut writer, mut reader) = f.connections(length);
-            destination.state_mut().relay_fallback_at = Some(length / 2);
-            let producer = std::thread::spawn(move || {
-                writer.write_all(&vec![83; length]).unwrap();
-                writer
-            });
-            let consumer = std::thread::spawn(move || {
-                let mut body = vec![0; length];
-                reader.read_exact(&mut body).unwrap();
-                assert!(body.iter().all(|b| *b == 83));
-                reader
-            });
-            let pipe = f.pipes.acquire().unwrap();
-            let result = drive(
-                &f.reactor,
-                relay_body(&f.io, source, destination, Some(pipe), &f.scope),
-            )
-            .unwrap();
-            assert!(result.is_reusable());
-            drop(result);
-            drop(producer.join().unwrap());
-            drop(consumer.join().unwrap());
-            f.drain();
-            assert_eq!(f.admission.used(ResourceClass::Relay), 0);
-            assert_eq!(f.admission.used(ResourceClass::Ciphertext), 0);
-            assert!(f.io.retained_buffer_bytes() <= MAX_PIPE_BYTES);
-        }
-        #[test]
-        fn tcp_backpressure_recovers_and_wakes_queued_pipe_owner_without_losing_frame() {
-            use std::os::fd::AsRawFd;
-            let env = racer_io::Env::host();
-            let f = Fixture::new(&env);
-            let length = 16 * 1024 * 1024 + 16;
-            let (source, destination, mut writer, mut reader) = f.connections(length);
-            let size: libc::c_int = 64 * 1024;
-            // SAFETY: live TCP descriptor and correctly sized option storage.
-            assert_eq!(
-                unsafe {
-                    libc::setsockopt(
-                        destination.socket().as_raw_fd(),
-                        libc::SOL_SOCKET,
-                        libc::SO_SNDBUF,
-                        (&size as *const libc::c_int).cast(),
-                        std::mem::size_of_val(&size) as libc::socklen_t,
-                    )
-                },
-                0
-            );
-            let producer = std::thread::spawn(move || {
-                writer.write_all(&vec![83; length]).unwrap();
-                writer
-            });
-            let mut pipe = f.pipes.acquire().unwrap();
-            pipe.prepare_transit();
-            let mut relay = Box::pin(relay_body(&f.io, source, destination, Some(pipe), &f.scope));
-            let mut waiting = acquire_wait(&f.pipes, &f.scope);
-            assert!(poll(waiting.as_mut()).is_pending());
-            // The reader is deliberately not running. A page cannot fit in the bounded
-            // send/receive buffers, so transit must retain its owners under backpressure.
-            let pause = Instant::now() + Duration::from_millis(40);
-            while Instant::now() < pause {
-                f.reactor.poll_budgeted(64).unwrap();
-                assert!(poll(relay.as_mut()).is_pending());
-                std::thread::yield_now();
-            }
-            assert!(poll(waiting.as_mut()).is_pending());
-            assert_eq!(f.admission.used(ResourceClass::Relay), 1);
-            assert_eq!(f.admission.used(ResourceClass::Pipe), 1);
-            assert_eq!(f.admission.used(ResourceClass::Connection), 2);
-            let consumer = std::thread::spawn(move || {
-                let mut body = vec![0; length];
-                reader.read_exact(&mut body).unwrap();
-                assert!(body.iter().all(|b| *b == 83));
-                reader
-            });
-            let (connection, pipe) =
-                drive_worker(&f.reactor, async { futures::join!(relay, waiting) });
-            let mut connection = connection.unwrap();
-            let mut pipe = pipe.unwrap();
-            assert!(connection.is_reusable());
-            assert_eq!(f.admission.used(ResourceClass::Relay), 0);
-            assert_eq!(pipe.buffered(), 0);
-            assert_eq!(f.admission.used(ResourceClass::Connection), 1);
-            // Reusing the pipe must not corrupt bytes already accepted by the socket.
-            pipe.try_write(b"replacement").unwrap();
-            let mut bytes = [0; 11];
-            assert_eq!(pipe.try_read(&mut bytes).unwrap(), 11);
-            assert_eq!(&bytes, b"replacement");
-            drop(pipe);
-            drop(producer.join().unwrap());
-            let mut reader = consumer.join().unwrap();
-            connection.set_framing(Some(0), Some(4), false);
-            let mut suffix = f.io.buffer(4).unwrap();
-            suffix.bytes_mut().unwrap().copy_from_slice(b"next");
-            drop(drive_worker(&f.reactor, f.io.write_body(connection, suffix, &f.scope)).unwrap());
-            let mut next = [0; 4];
-            reader.read_exact(&mut next).unwrap();
-            assert_eq!(&next, b"next");
-            assert_eq!(reader.read(&mut next).unwrap(), 0);
-            f.drain();
-            assert_eq!(f.admission.used(ResourceClass::Connection), 0);
-            assert_eq!(f.admission.used(ResourceClass::Ciphertext), 0);
-            // HttpIo retains its bounded reusable read/write buffers after completion.
-            assert!(f.io.retained_buffer_bytes() <= MAX_PIPE_BYTES);
-            assert_eq!(f.pipes.idle_count(), 1);
         }
     }
 
@@ -3528,25 +2720,7 @@ pub(crate) mod tests {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let endpoint = Endpoint::Peer(listener.local_addr().unwrap().to_string());
             let pool = new_pool(reactor.clone(), admission.clone(), 1);
-            let metrics = crate::telemetry::Metrics::default();
-            let gate = crate::peer::receive::Gate::with_metrics(
-                crate::peer::receive::Config {
-                    active: 1,
-                    ..Default::default()
-                },
-                metrics.clone(),
-            )
-            .unwrap();
-            let receive_permit =
-                futures::executor::block_on(gate.acquire(&admission, &scope)).unwrap();
-            let mut future = pool.checkout_with_state(
-                &endpoint,
-                State {
-                    exchange: PeerExchange::new(None, receive_permit, None),
-                    ..Default::default()
-                },
-                &scope,
-            );
+            let mut future = pool.checkout_with_state(&endpoint, State::default(), &scope);
             let mut cx = Context::from_waker(futures::task::noop_waker_ref());
             assert!(future.as_mut().poll(&mut cx).is_pending());
             assert_eq!(reactor.in_flight(), 1);
@@ -3558,15 +2732,9 @@ pub(crate) mod tests {
             }
             drop(future);
             drop(pool);
-            assert_eq!(
-                metrics.gauge(crate::telemetry::Gauge::PeerReceiveActive),
-                1,
-                "connect cancel/drop must fence before receive readmission"
-            );
             assert_eq!(admission.used(ResourceClass::Connection), 1);
             assert_eq!(reactor.in_flight(), 1);
             drain(&reactor);
-            assert_eq!(metrics.gauge(crate::telemetry::Gauge::PeerReceiveActive), 0);
             assert_eq!(admission.used(ResourceClass::Connection), 0);
             assert_eq!(admission.used(ResourceClass::RequestContext), baseline);
             // No pool sweep exists: prove admission regained the charge rather than leaking it.

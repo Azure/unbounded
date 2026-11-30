@@ -3611,6 +3611,11 @@ fn actual_enospc_completion_discards_both_writes_and_drains() {
     f.admission.stop();
     drive(&f.reactor, f.store.writer.drain(&scope(&env))).unwrap();
     assert_eq!(f.store.writer.discarded_count(), 2);
+    assert_eq!(
+        f.metrics
+            .count(crate::telemetry::Event::DirtyDiscardWriteFailedNoSpace),
+        2
+    );
     assert!(f.store.writer.is_idle());
     assert!(
         f.store
@@ -6429,6 +6434,11 @@ fn write_failure_causes_map_to_distinct_discard_reasons() {
     use crate::telemetry::Event;
     assert_eq!(WriteFailure::classify(Error::Io), WriteFailure::Io);
     assert_eq!(WriteFailure::classify(Error::Os(5)), WriteFailure::Io);
+    // A full filesystem under a sparse slab is out of space, not a device fault.
+    assert_eq!(
+        WriteFailure::classify(Error::Os(libc::ENOSPC)),
+        WriteFailure::NoSpace
+    );
     assert_eq!(
         WriteFailure::classify(Error::Overloaded),
         WriteFailure::Other

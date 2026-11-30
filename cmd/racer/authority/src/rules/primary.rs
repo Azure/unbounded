@@ -274,7 +274,12 @@ pub fn plan_pass(i: &PassInputs<'_>, rng: &mut dyn Entropy) -> Result<PassPlan, 
             None,
         ),
     };
-    let desired = election::desired_seats(i.seats, member_count, eligible.max(i.live.len()));
+    let desired = election::desired_seats(
+        i.seats,
+        member_count,
+        eligible.max(i.live.len()),
+        i.current.map_or(0, |c| usize::from(c.desired_seats)),
+    );
     let term_changed = i.current.is_none_or(|c| c.term != *i.writer.term());
     let base = i.current.cloned().unwrap_or_else(|| StateRecord {
         version: state::VERSION,
@@ -701,7 +706,7 @@ mod tests {
         let inv = inventory(4);
         let p = seeded(&inv, None, 1);
         assert!(p.changed);
-        assert_eq!((p.desired, p.eligible), (3, 4));
+        assert_eq!((p.desired, p.eligible), (2, 4));
         let image = p.image.expect("complete observation builds an image");
         assert_eq!(image.record.sequence, p.next.sequence);
         assert_eq!(image.publication.members.len(), 4);

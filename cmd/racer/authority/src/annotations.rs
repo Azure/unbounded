@@ -68,10 +68,18 @@ pub const SEATS: &str = "racer.unbounded-cloud.io/seats";
 /// Each item is `{"url": "...", "certificate": "<base64 DER>", "generation": "..."}`.
 pub const ENDPOINTS: &str = "racer.unbounded-cloud.io/endpoints";
 
-/// Pod annotation: JSON `{"shares": N, "rdma_nics": [...]}` reported by the Pod itself.
+/// Pod annotation: JSON `{"shares": 4, "rdma_nics": [...], "capacity_bytes": N}`
+/// reported by the Pod itself. See [`crate::rules::rails`].
 pub const REPORT: &str = "racer.unbounded-cloud.io/report";
 
-/// Node annotation set by an administrator. Overrides the Pod report.
+/// Primary Lease annotation: the holder Pod UID, set by primaries that weigh
+/// members by reported `capacity_bytes`. Older primaries reject reports with
+/// it and leave this annotation in place, so Pods send it only while the
+/// value matches [`HOLDER_UID`].
+pub const READS_CAPACITY: &str = "racer.unbounded-cloud.io/reads-capacity";
+
+/// Node annotation set by an administrator: placement weight relative to
+/// `DEFAULT_SHARES` (4). Overrides the weight from reported capacity.
 pub const SHARES: &str = "racer.unbounded-cloud.io/shares";
 
 /// Node annotation set by an administrator. Overrides the Pod report.

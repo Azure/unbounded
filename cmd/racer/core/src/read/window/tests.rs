@@ -16,7 +16,6 @@ fn config(end: u64, window_pages: usize) -> WindowConfig {
         window_pages,
         sealed: false,
         passthrough: false,
-        spill: 0,
         budget: PageBudget::Client {
             deadline: Instant::now() + Duration::from_secs(60),
         },
@@ -63,9 +62,7 @@ impl Harness {
 
     fn on_scope(&mut self, input: Input, live: bool) -> Vec<Effect> {
         let mut out = Vec::new();
-        self.window
-            .on(input, live, &mut self.ids, &mut out)
-            .expect("accepted");
+        self.window.on(input, live, &mut out).expect("accepted");
         out
     }
 
@@ -524,15 +521,8 @@ fn stale_completions_are_refused() {
             ok: true,
             started: true,
         },
-        Input::SpillFilled {
-            id: bogus,
-            ok: true,
-        },
     ] {
-        assert_eq!(
-            h.window.on(input, true, &mut h.ids, &mut out),
-            Err(Stale(bogus))
-        );
+        assert_eq!(h.window.on(input, true, &mut out), Err(Stale(bogus)));
     }
     assert!(out.is_empty());
 }
@@ -607,174 +597,6 @@ fn progressing_pages_get_their_own_deadline() {
     assert_eq!(deadline, Some(h.now + Duration::from_secs(5)));
 }
 
-fn spill_config() -> WindowConfig {
-    WindowConfig {
-        spill: 2,
-        ..config(6, 2)
-    }
-}
-
-fn holds(effects: &[Effect]) -> Vec<(u64, EffectId)> {
-    effects
-        .iter()
-        .filter_map(|e| match e {
-            Effect::Hold { page, id, .. } => Some((*page, *id)),
-            _ => None,
-        })
-        .collect()
-}
-
-fn releases(effects: &[Effect]) -> Vec<(u64, Epoch)> {
-    effects
-        .iter()
-        .flat_map(|e| match e {
-            Effect::Release(pages) => pages.clone(),
-            _ => Vec::new(),
-        })
-        .collect()
-}
-
-#[test]
-fn spilled_pages_are_read_back_and_released_once_on_delivery() {
-    let mut h = Harness::new(spill_config());
-    let effects = h.pump();
-    assert_eq!(probes(&effects), [0, 1]);
-    let held = holds(&effects);
-    assert_eq!(held.iter().map(|h| h.0).collect::<Vec<_>>(), [2, 3]);
-    let fill = h.on(Input::Held {
-        id: held[0].1,
-        result: Ok(7),
-    });
-    let [Effect::SpillFill { id: fill, page: 2 }] = fill[..] else {
-        panic!("{fill:?}");
-    };
-    h.on(Input::SpillFilled { id: fill, ok: true });
-    // Deliver pages 0 and 1 so page 2 enters the window.
-    for effect in &effects {
-        if let Effect::Probe { id, .. } = effect {
-            h.on(Input::Probed {
-                id: *id,
-                found: true,
-            });
-        }
-    }
-    assert!(releases(&h.next().1).is_empty());
-    assert!(releases(&h.next().1).is_empty());
-    let effects = h.pump();
-    assert!(effects.iter().any(|e| matches!(
-        e,
-        Effect::Probe {
-            page: 2,
-            from: ProbeFrom::Held { after: None },
-            ..
-        }
-    )));
-    let probe = effects
-        .iter()
-        .find_map(|e| match e {
-            Effect::Probe { page: 2, id, .. } => Some(*id),
-            _ => None,
-        })
-        .unwrap();
-    h.on(Input::Probed {
-        id: probe,
-        found: true,
-    });
-    let (next, out) = h.next();
-    assert!(matches!(next, Next::Page { page: 2, .. }));
-    assert_eq!(releases(&out), [(2, 7)]);
-    // Ending the read releases nothing twice.
-    let mut out = Vec::new();
-    h.window.terminate(&mut out);
-    assert!(!releases(&out).contains(&(2, 7)));
-}
-
-#[test]
-fn a_hold_the_window_overtook_is_released_at_once() {
-    let mut h = Harness::new(spill_config());
-    let effects = h.pump();
-    let held = holds(&effects);
-    // Pages 0 and 1 deliver and pages 2, 3 enter the window before the hold completes.
-    for effect in &effects {
-        if let Effect::Probe { id, .. } = effect {
-            h.on(Input::Probed {
-                id: *id,
-                found: true,
-            });
-        }
-    }
-    h.next();
-    h.next();
-    let effects = h.pump();
-    assert!(probes(&effects).contains(&2));
-    let out = h.on(Input::Held {
-        id: held[0].1,
-        result: Ok(3),
-    });
-    assert_eq!(releases(&out), [(2, 3)]);
-}
-
-#[test]
-fn a_failed_spill_fill_releases_its_hold_and_stops_spilling() {
-    let mut h = Harness::new(spill_config());
-    let effects = h.pump();
-    let held = holds(&effects);
-    let out = h.on(Input::Held {
-        id: held[0].1,
-        result: Ok(1),
-    });
-    let [Effect::SpillFill { id: fill, .. }] = out[..] else {
-        panic!()
-    };
-    let out = h.on(Input::SpillFilled {
-        id: fill,
-        ok: false,
-    });
-    assert_eq!(releases(&out), [(2, 1)]);
-    assert!(holds(&h.pump()).is_empty());
-    // A refused hold stops spilling too.
-    let mut h = Harness::new(spill_config());
-    let held = holds(&h.pump());
-    h.on(Input::Held {
-        id: held[0].1,
-        result: Err(Error::Overloaded),
-    });
-    assert!(holds(&h.pump()).is_empty());
-}
-
-#[test]
-fn terminate_releases_held_pages_and_pending_holds_on_completion() {
-    let mut h = Harness::new(spill_config());
-    let held = holds(&h.pump());
-    h.on(Input::Held {
-        id: held[0].1,
-        result: Ok(5),
-    });
-    let mut out = Vec::new();
-    h.window.terminate(&mut out);
-    assert_eq!(releases(&out), [(2, 5)]);
-    // The pending hold completes after the read ended: released then, exactly once.
-    let out = h.on(Input::Held {
-        id: held[1].1,
-        result: Ok(6),
-    });
-    assert_eq!(releases(&out), [(3, 6)]);
-    let mut out = Vec::new();
-    assert!(
-        h.window
-            .on(
-                Input::Held {
-                    id: held[1].1,
-                    result: Ok(6)
-                },
-                true,
-                &mut h.ids,
-                &mut out
-            )
-            .is_err()
-    );
-}
-
 #[test]
 fn cancel_discards_ready_pages_and_late_fills() {
     let mut h = Harness::new(config(2, 2));
@@ -803,10 +625,9 @@ fn cancel_discards_ready_pages_and_late_fills() {
     assert!(h.pump().is_empty());
 }
 
-/// Seeded random completions: pages deliver in order, each hold epoch is released exactly once
-/// over the read, and the read always ends.
+/// Seeded random completions: pages deliver in order and the read always ends.
 #[test]
-fn seeded_reads_deliver_in_order_and_release_each_hold_once() {
+fn seeded_reads_deliver_in_order() {
     let mut seed = 0x2545_f491_4f6c_dd1du64;
     let mut rand = move || {
         seed ^= seed << 13;
@@ -817,27 +638,21 @@ fn seeded_reads_deliver_in_order_and_release_each_hold_once() {
     for _ in 0..300 {
         let end = 1 + rand() % 12;
         let mut h = Harness::new(WindowConfig {
-            spill: (rand() % 3) as usize,
             sealed: rand() % 5 == 0,
             ..config(end, 1 + (rand() % 4) as usize)
         });
         h.facts.spare = (rand() % 3) as usize;
         let mut outstanding: Vec<Effect> = Vec::new();
-        let mut epochs = 0u64;
-        let mut granted: BTreeMap<u64, u64> = BTreeMap::new();
-        let mut released: Vec<(u64, Epoch)> = Vec::new();
         let mut delivered = Vec::new();
         let mut ended = false;
         for _ in 0..2000 {
             let effects = h.pump();
-            released.extend(releases(&effects));
             outstanding.extend(
                 effects
                     .into_iter()
-                    .filter(|e| !matches!(e, Effect::Release(_) | Effect::Discard(_))),
+                    .filter(|e| !matches!(e, Effect::Discard(_))),
             );
-            let (next, out) = h.next();
-            released.extend(releases(&out));
+            let (next, _) = h.next();
             match next {
                 Next::Page { page, .. } => delivered.push(page),
                 Next::End | Next::Fail(_) => {
@@ -869,70 +684,14 @@ fn seeded_reads_deliver_in_order_and_release_each_hold_once() {
                     ok: pick % 2 == 0,
                     started: pick % 3 != 0,
                 },
-                Effect::Hold { id, page, .. } => {
-                    if pick % 4 == 0 {
-                        Input::Held {
-                            id,
-                            result: Err(Error::Overloaded),
-                        }
-                    } else {
-                        epochs += 1;
-                        granted.insert(page, epochs);
-                        Input::Held {
-                            id,
-                            result: Ok(epochs),
-                        }
-                    }
-                }
-                Effect::SpillFill { id, .. } => Input::SpillFilled {
-                    id,
-                    ok: pick % 4 != 0,
-                },
-                Effect::Release(_) | Effect::Discard(_) => unreachable!(),
+                Effect::Discard(_) => unreachable!(),
             };
             let mut out = Vec::new();
-            let _ = h.window.on(input, true, &mut h.ids, &mut out);
-            released.extend(releases(&out));
-            outstanding.extend(
-                out.into_iter()
-                    .filter(|e| matches!(e, Effect::SpillFill { .. })),
-            );
+            let _ = h.window.on(input, true, &mut out);
         }
         assert!(ended, "the read ends");
-        // Finish: terminate, then complete everything still outstanding.
-        let mut out = Vec::new();
-        h.window.terminate(&mut out);
-        released.extend(releases(&out));
-        for effect in outstanding {
-            let mut out = Vec::new();
-            let input = match effect {
-                Effect::Hold { id, page, .. } => {
-                    epochs += 1;
-                    granted.insert(page, epochs);
-                    Input::Held {
-                        id,
-                        result: Ok(epochs),
-                    }
-                }
-                Effect::SpillFill { id, .. } => Input::SpillFilled { id, ok: true },
-                _ => continue,
-            };
-            let _ = h.window.on(input, true, &mut h.ids, &mut out);
-            released.extend(releases(&out));
-        }
         let expected: Vec<_> = (0..delivered.len() as u64).collect();
         assert_eq!(delivered, expected, "in order, no gaps");
-        let mut seen = BTreeSet::new();
-        for release in &released {
-            assert!(seen.insert(*release), "released twice: {release:?}");
-            assert_eq!(granted.get(&release.0), Some(&release.1));
-        }
-        for (page, epoch) in granted {
-            assert!(
-                seen.contains(&(page, epoch)),
-                "never released: {page} {epoch}"
-            );
-        }
     }
 }
 
@@ -974,7 +733,6 @@ fn index_of_tracks_probes_and_fetches_and_forgets_completions() {
                 found: true
             },
             true,
-            &mut h.ids,
             &mut out
         ),
         Err(Stale(ids[1]))

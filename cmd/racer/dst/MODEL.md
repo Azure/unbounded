@@ -19,7 +19,7 @@ limits, report checks) instead of a node factory.
 - **Client.** A recoverable failure is retried up to 4 attempts with a linear backoff; read
   latency runs from the first attempt.
 - **Range reads** (`Storm::range`): windows with client credits, probes of the node store,
-  spill holds and fills, and buffered-page discards. A provider selection is answered as not
+  and buffered-page discards. A provider selection is answered as not
   started, so its pages are filled directly.
 - **Metadata** (`ModelSpec::metadata`): each page read first refreshes its object through the
   worker's `MetadataCohort`; the refresh is priced as an origin HEAD and draws the origin error

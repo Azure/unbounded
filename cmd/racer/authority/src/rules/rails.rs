@@ -63,17 +63,30 @@ pub fn encode_nics(nics: &[RailMapping]) -> Result<Value, wire::Error> {
 }
 
 /// Pod report annotation.
+///
+/// Older primaries require `shares` and reject unknown fields, and a Node
+/// whose report they reject cannot join. So `shares` is always sent, though
+/// no longer read, and `capacity_bytes` only while the primary advertises
+/// [`crate::annotations::READS_CAPACITY`]. Unknown fields are ignored here, so
+/// later additions need no such gate against this release.
 #[derive(Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 struct ReportDto {
+    #[serde(default)]
     shares: u32,
     rdma_nics: Value,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    capacity_bytes: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 /// Values a Pod reports for its own Node.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Report {
-    pub shares: NonZeroU32,
+    /// Usable disk cache bytes; 0 when unknown or not sent.
+    pub capacity_bytes: u64,
     pub rdma_nics: Vec<RailMapping>,
 }
 
@@ -84,7 +97,7 @@ pub fn parse_report(s: &str) -> Result<Report, wire::Error> {
     }
     let d: ReportDto = serde_json::from_str(s).map_err(|_| wire::Error::InvalidRequest)?;
     Ok(Report {
-        shares: NonZeroU32::new(d.shares).ok_or(wire::Error::InvalidRequest)?,
+        capacity_bytes: d.capacity_bytes,
         rdma_nics: parse_nics(&d.rdma_nics)?,
     })
 }
@@ -92,8 +105,9 @@ pub fn parse_report(s: &str) -> Result<Report, wire::Error> {
 /// Encode a report annotation.
 pub fn encode_report(r: &Report) -> Result<String, wire::Error> {
     let s = serde_json::to_string(&ReportDto {
-        shares: r.shares.get(),
+        shares: wire::DEFAULT_SHARES,
         rdma_nics: encode_nics(&r.rdma_nics)?,
+        capacity_bytes: r.capacity_bytes,
     })
     .map_err(|_| wire::Error::InvalidRequest)?;
     if s.len() > crate::limits::MAX_REPORT_BYTES {
@@ -123,17 +137,52 @@ pub(crate) mod tests {
     #[test]
     fn report_roundtrip_and_limits() {
         let r = Report {
-            shares: NonZeroU32::new(8).unwrap(),
+            capacity_bytes: 8 << 40,
             rdma_nics: parse_nics(&json!([{"device":"d","port":1,"rail":0}])).unwrap(),
         };
         let s = encode_report(&r).unwrap();
         assert_eq!(parse_report(&s).unwrap(), r);
-        assert!(parse_report(r#"{"shares":0,"rdma_nics":[]}"#).is_err());
         assert!(parse_report(r#"{"shares":1}"#).is_err());
-        assert!(parse_report(r#"{"shares":1,"rdma_nics":[],"x":1}"#).is_err());
+        assert!(parse_report(r#"{"capacity_bytes":-1,"rdma_nics":[]}"#).is_err());
         assert_eq!(
             parse_report(&" ".repeat(crate::limits::MAX_REPORT_BYTES + 1)),
             Err(wire::Error::Overloaded)
+        );
+    }
+
+    /// Reports stay readable by older primaries, and this one reads theirs.
+    #[test]
+    fn report_forms_across_versions() {
+        let none = Report {
+            capacity_bytes: 0,
+            rdma_nics: Vec::new(),
+        };
+        // Without capacity, the exact form older primaries accept.
+        assert_eq!(
+            encode_report(&none).unwrap(),
+            r#"{"shares":4,"rdma_nics":[]}"#
+        );
+        let with = Report {
+            capacity_bytes: 1 << 40,
+            ..none.clone()
+        };
+        assert_eq!(
+            encode_report(&with).unwrap(),
+            r#"{"shares":4,"rdma_nics":[],"capacity_bytes":1099511627776}"#
+        );
+        // Shares, which older dataplanes set, are ignored.
+        for old in [
+            r#"{"shares":9,"rdma_nics":[]}"#,
+            r#"{"shares":0,"rdma_nics":[]}"#,
+            r#"{"rdma_nics":[]}"#,
+            r#"{"shares":4,"rdma_nics":[],"capacity_bytes":0}"#,
+        ] {
+            assert_eq!(parse_report(old).unwrap(), none, "{old}");
+        }
+        // Later additions are ignored.
+        assert_eq!(
+            parse_report(r#"{"rdma_nics":[],"capacity_bytes":1099511627776,"x":1}"#).unwrap(),
+            with
         );
     }
 
@@ -151,7 +200,7 @@ pub(crate) mod tests {
 
     pub(crate) fn max_report() -> Report {
         Report {
-            shares: NonZeroU32::MAX,
+            capacity_bytes: u64::MAX,
             rdma_nics: (0..64).map(widest_nic).collect(),
         }
     }
@@ -166,7 +215,7 @@ pub(crate) mod tests {
         assert_eq!(parse_report(&s).unwrap(), r);
         // A typical 64-port inventory, the case the old 4 KiB limit rejected.
         let typical = Report {
-            shares: NonZeroU32::new(8).unwrap(),
+            capacity_bytes: 4 << 40,
             rdma_nics: (0..64)
                 .map(|i| RailMapping {
                     device: format!("mlx5_{i}"),
@@ -243,7 +292,7 @@ pub(crate) mod tests {
             r#"{"shares":1,"rdma_nics":[{"device":"d","port":0,"rail":0}]}"#,
             r#"{"shares":1,"rdma_nics":[{"device":"d\n","port":1,"rail":0}]}"#,
             r#"{"shares":1,"rdma_nics":[{"device":"d","port":1,"rail":0,"gid":"ab"}]}"#,
-            r#"{"shares":4294967296,"rdma_nics":[]}"#,
+            r#"{"rdma_nics":[],"capacity_bytes":18446744073709551616}"#,
         ] {
             assert_eq!(parse_report(bad), Err(wire::Error::InvalidRequest), "{bad}");
         }

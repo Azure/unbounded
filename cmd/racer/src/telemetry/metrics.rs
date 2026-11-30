@@ -84,7 +84,7 @@ impl From<&crate::pressure::MemorySample> for ProcessMemory {
 }
 
 /// Snake-case `class` label values for every admission class, in index order.
-const ADMISSION_CLASSES: [(crate::admission::ResourceClass, &str); 17] = {
+const ADMISSION_CLASSES: [(crate::admission::ResourceClass, &str); 16] = {
     use crate::admission::ResourceClass as C;
     [
         (C::Plaintext, "plaintext"),
@@ -95,7 +95,6 @@ const ADMISSION_CLASSES: [(crate::admission::ResourceClass, &str); 17] = {
         (C::Flight, "flight"),
         (C::Waiter, "waiter"),
         (C::Connection, "connection"),
-        (C::Pipe, "pipe"),
         (C::ControlProgress, "control_progress"),
         (C::Relay, "relay"),
         (C::IngressConnection, "ingress_connection"),
@@ -250,11 +249,6 @@ const HOST_READ_MAPPING_LINES: usize = 5;
 
 // Declaration order is the counter index; names are the exported wire contract.
 metrics! { Event, EVENTS, EVENT_COUNT;
-            Self::PeerReceiveAdmitted => "racer_peer_receive_admitted_total",
-            Self::PeerReceiveFull => "racer_peer_receive_full_total",
-            Self::PeerReceiveTimeout => "racer_peer_receive_timeout_total",
-            Self::PeerReceiveCanceled => "racer_peer_receive_canceled_total",
-            Self::PeerReceiveWaitNs => "racer_peer_receive_wait_ns_total",
             Self::PageHedgeStarted => "racer_page_hedges_started_total",
             Self::PageHedgeWon => "racer_page_hedges_won_total",
             Self::PageHedgeSuppressed => "racer_page_hedges_suppressed_total",
@@ -293,7 +287,6 @@ metrics! { Event, EVENTS, EVENT_COUNT;
             Self::PageDecrypt => "racer_page_decrypts_total",
             Self::PeerBootstrap => "racer_peer_bootstraps_total",
             Self::DiagnosticFailures => "racer_diagnostic_failures_total",
-            Self::DeliveryPipeDrain => "racer_delivery_pipe_drains_total",
             Self::DeliveryDirectBytes => "racer_delivery_direct_bytes_total",
             Self::DeliveryBytes => "racer_delivery_bytes_total",
             Self::CryptoEncryptStarted => "racer_crypto_encrypt_started_total",
@@ -339,9 +332,6 @@ metrics! { Event, EVENTS, EVENT_COUNT;
             Self::FillDecryptDiskCorrupt => "racer_fill_decrypt_disk_corrupt_total",
             Self::FillDecryptRetainedCorrupt => "racer_fill_decrypt_retained_corrupt_total",
             Self::FillDecryptPeerCorrupt => "racer_fill_decrypt_peer_corrupt_total",
-            Self::OpaqueRelayBodyCompleted => "racer_opaque_relay_body_completed_total",
-            Self::OpaqueRelayBodyBytes => "racer_opaque_relay_body_completed_bytes_total",
-            Self::OpaqueRelayBodyFailed => "racer_opaque_relay_body_failed_total",
             // Published metric name; keeps the British "cancelled" spelling.
             Self::CryptoDecryptFailureCanceled => "racer_crypto_decrypt_failure_cancelled_total",
             Self::CryptoDecryptFailureDeadlineExceeded => "racer_crypto_decrypt_failure_deadline_exceeded_total",
@@ -376,17 +366,6 @@ metrics! { Event, EVENTS, EVENT_COUNT;
             Self::RdmaPoolDeregistrations => "racer_rdma_pool_deregistrations_total",
             Self::RdmaOwnerWakeCommands => "racer_rdma_owner_immediate_wakes_total" { "reason=\"commands\"" },
             Self::RdmaOwnerWakeCompletions => "racer_rdma_owner_immediate_wakes_total" { "reason=\"completions\"" },
-            Self::RdmaBreakerTripLinkDown => "racer_rdma_breaker_trips_total" { "reason=\"link_down\"" },
-            Self::RdmaBreakerTripGrant => "racer_rdma_breaker_trips_total" { "reason=\"grant\"" },
-            Self::RdmaBreakerTripSend => "racer_rdma_breaker_trips_total" { "reason=\"send\"" },
-            Self::RdmaBreakerTripTimeout => "racer_rdma_breaker_trips_total" { "reason=\"timeout\"" },
-            Self::RdmaBreakerTripSlowFallback => "racer_rdma_breaker_trips_total" { "reason=\"slow_fallback\"" },
-            Self::RdmaBreakerTripSetup => "racer_rdma_breaker_trips_total" { "reason=\"setup\"" },
-            Self::RdmaBreakerSoftTimeout => "racer_rdma_breaker_soft_failures_total" { "reason=\"timeout\"" },
-            Self::RdmaBreakerSoftSlowFallback => "racer_rdma_breaker_soft_failures_total" { "reason=\"slow_fallback\"" },
-            Self::RdmaBreakerSoftLoad => "racer_rdma_breaker_soft_failures_total" { "reason=\"load\"" },
-            Self::RdmaBreakerClose => "racer_rdma_breaker_closes_total",
-            Self::RdmaBreakerHttp => "racer_rdma_breaker_http_total",
             Self::RdmaPageTimeout => "racer_rdma_page_timeouts_total",
             Self::PeerConnectLocalExhausted => "racer_peer_connect_local_exhausted_total",
             Self::PeerReceiveCiphertextWaits => "racer_peer_receive_ciphertext_waits_total",
@@ -559,8 +538,6 @@ fn gpu_read_event(outcome: crate::gpu_telemetry::GpuReadOutcome) -> Event {
     }
 }
 metrics! { Gauge, GAUGES, GAUGE_COUNT;
-            Self::PeerReceiveActive => "racer_peer_receive_active",
-            Self::PeerReceiveQueued => "racer_peer_receive_queued",
             Self::PeerAdmissionLimit => "racer_peer_admission_limit",
             Self::PeerExchanges => "racer_peer_exchanges_active",
             Self::DiagnosticConnections => "racer_diagnostic_connections",
@@ -591,38 +568,10 @@ metrics! { Gauge, GAUGES, GAUGE_COUNT;
             Self::RdmaLinksConnecting => "racer_rdma_links_connecting",
             Self::RdmaLinksBackoff => "racer_rdma_links_backoff",
             Self::RdmaLinksBreaking => "racer_rdma_links_breaking",
-            Self::RdmaBreakerOpen => "racer_rdma_breaker_open",
             Self::RdmaGrantWaiters => "racer_rdma_grant_waiters",
             Self::RdmaOwnerStalled => "racer_rdma_owner_stalled",
             Self::RdmaWaitingDevice => "racer_rdma_reactivation_waiting_device",
             Self::RdmaWaitingDrain => "racer_rdma_reactivation_waiting_drain",
-}
-/// One nonempty intermediate HTTP relay_body call, after sending its response head.
-/// Success credits the entire ciphertext body only after both HTTP finish checks.
-/// Error or abandonment credits one failure and no bytes, even after partial writes.
-/// Head failures, empty bodies, materialized/native paths, and pre-body retries are
-/// excluded. Splice-to-copy fallback is still one attempt. These are per-hop transfer
-/// counts, not unique pages, endpoint AEAD acceptance, or confirmed client delivery.
-pub(crate) struct OpaqueRelayBody<'a> {
-    metrics: &'a Metrics,
-    bytes: usize,
-    completed: bool,
-}
-impl OpaqueRelayBody<'_> {
-    pub(crate) fn complete(&mut self) {
-        self.completed = true;
-    }
-}
-impl Drop for OpaqueRelayBody<'_> {
-    fn drop(&mut self) {
-        if self.completed {
-            self.metrics
-                .record(Event::OpaqueRelayBodyBytes, self.bytes as u64);
-            self.metrics.record(Event::OpaqueRelayBodyCompleted, 1);
-        } else {
-            self.metrics.record(Event::OpaqueRelayBodyFailed, 1);
-        }
-    }
 }
 /// One complete client head through final delivery, including cancellation/drop.
 /// Holds one worker-local lease, which is also its counter handle, so opening
@@ -845,13 +794,6 @@ impl Metrics {
         .write_labeled(out, "classification", ["nonowned", "owned"], classes)
     }
 
-    pub(crate) fn opaque_relay_body(&self, bytes: usize) -> Option<OpaqueRelayBody<'_>> {
-        (bytes != 0).then(|| OpaqueRelayBody {
-            metrics: self,
-            bytes,
-            completed: false,
-        })
-    }
     /// Replace this worker's slab staging pool statistics from its health tick.
     pub(crate) fn observe_staging_pool(&self, worker: WorkerId, stats: flow_control::PoolStats) {
         self.memory
@@ -1630,22 +1572,6 @@ mod tests {
         }
 
         #[test]
-        fn opaque_body_attempts_exclude_empty_and_count_abandonment_once() {
-            let metrics = Metrics::default();
-            assert!(metrics.opaque_relay_body(0).is_none());
-            assert_eq!(metrics.count(Event::OpaqueRelayBodyFailed), 0);
-            let mut completed = metrics.opaque_relay_body(17).unwrap();
-            assert_eq!(metrics.count(Event::OpaqueRelayBodyBytes), 0);
-            completed.complete();
-            completed.complete();
-            drop(completed);
-            drop(metrics.opaque_relay_body(19));
-            assert_eq!(metrics.count(Event::OpaqueRelayBodyCompleted), 1);
-            assert_eq!(metrics.count(Event::OpaqueRelayBodyBytes), 17);
-            assert_eq!(metrics.count(Event::OpaqueRelayBodyFailed), 1);
-        }
-
-        #[test]
         fn integrity_diagnostics_have_fixed_names_and_wrapping_sharded_counts() {
             let workers = Metrics::for_workers(2).unwrap();
             let events = [
@@ -2225,8 +2151,6 @@ mod tests {
                     line.contains('{')
                         && !line.starts_with("racer_gpu_read_requests_total{")
                         && !line.starts_with("racer_rdma_link_breaks_total{")
-                        && !line.starts_with("racer_rdma_breaker_trips_total{")
-                        && !line.starts_with("racer_rdma_breaker_soft_failures_total{")
                         && !line.starts_with("racer_peer_connection_closes_total{")
                         && !line.starts_with("racer_rdma_link_setups_total{")
                         && !line.starts_with("racer_rdma_plan_http_total{")

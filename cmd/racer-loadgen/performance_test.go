@@ -594,30 +594,25 @@ func performanceProcess(t *testing.T, root string) (int, string) {
 		}
 	}
 
-	// SEGMENT_BYTES stays at 64 MiB, not the 1 GiB default, so the 1 GiB file-backed
-	// slab holds more segments than FREE_SEGMENT_RESERVE.
-	settings := map[string]string{
-		"CLUSTER_ID": "11111111-1111-4111-8111-111111111111", "CONTROL_ENDPOINT": endpoint,
-		"PEER_LISTEN": port(), "DIAGNOSTICS_LISTEN": diagnostics, "MAX_THREADS": "2", "ENABLE_RDMA": "false",
-		"PLAINTEXT_BYTES": "268435456", "CIPHERTEXT_BYTES": "536870912", "DIRTY_BYTES": "134217728", "REGISTERED_BYTES": "1",
-		"REQUEST_CONTEXT_BYTES": "16777216", "SLAB_BYTES": "1073741824", "SEGMENT_BYTES": "67108864", "FREE_SEGMENT_RESERVE": "2",
-		"QUEUE_ENTRIES": "256", "CLIENT_CONNECTIONS": "128", "ORIGIN_CONNECTIONS_PER_CACHE": "8", "METADATA_ENTRIES": "128", "FLIGHTS": "64", "PIPES": "72", "RANGE_WINDOW_PAGES": "2",
-		"REQUEST_TIMEOUT_MS": "60000", "READER_STALL_TIMEOUT_MS": "30000", "SHUTDOWN_TIMEOUT_MS": "10000",
-	}
-	// Use production resource defaults unless a run explicitly records an override.
-	// In particular, do not hide pipe contention by budgeting one per SDK slot.
-	for name, fallback := range map[string]string{
-		"PIPES": "16", "CIPHERTEXT_BYTES": "268435456",
-		"REQUEST_TIMEOUT_MS": "30000", "READER_STALL_TIMEOUT_MS": "10000",
-		"MAX_THREADS": "2", "CLIENT_CONNECTIONS": "128",
-	} {
-		settings[name] = fallback
-		if value := os.Getenv("RACER_PERF_" + name); value != "" {
-			settings[name] = value
-		}
+	// Budgets are sized automatically, as in production. The slab stays at
+	// 1 GiB per worker so a run does not reserve half of the disk.
+	// RACER_PERF_MAX_THREADS records a different thread cap for a run.
+	threads := os.Getenv("RACER_PERF_MAX_THREADS")
+	if threads == "" {
+		threads = "2"
 	}
 
-	for name, path := range map[string]string{"TRUST_BUNDLE": "trust.pem", "SERVICE_ACCOUNT_TOKEN": "token", "SECRET_DIRECTORY": "secrets", "IDENTITY_DIRECTORY": "identity", "SLAB_DIRECTORY": "slabs"} {
+	settings := map[string]string{"MAX_THREADS": threads, "ENABLE_RDMA": "false", "SLAB_BYTES_PER_WORKER": "1073741824"}
+
+	// Standalone wiring for the local control fixture, with listeners and
+	// state kept out of the host's fixed ports and paths. These names are
+	// hidden test-only overrides: a release dataplane reads them only with
+	// RACER_TEST_OVERRIDES=1.
+	settings["TEST_OVERRIDES"] = "1"
+	settings["CLUSTER_ID"], settings["CONTROL_ENDPOINT"] = "11111111-1111-4111-8111-111111111111", endpoint
+	settings["PEER_LISTEN"], settings["DIAGNOSTICS_LISTEN"] = port(), diagnostics
+
+	for name, path := range map[string]string{"CONTROL_TRUST_BUNDLE": "trust.pem", "CONTROL_TOKEN": "token", "IDENTITY_DIRECTORY": "identity", "SLAB_DIRECTORY": "slabs"} {
 		settings[name] = filepath.Join(root, path)
 	}
 
@@ -644,7 +639,8 @@ func performanceProcess(t *testing.T, root string) (int, string) {
 		select {
 		case err := <-done:
 			require.NoError(t, err)
-		case <-time.After(15 * time.Second):
+		// The dataplane bounds its shutdown at 30 seconds.
+		case <-time.After(35 * time.Second):
 			_ = cmd.Process.Kill()
 
 			<-done

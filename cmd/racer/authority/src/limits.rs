@@ -174,14 +174,16 @@ pub const MAX_REPORT_DEVICE_BYTES: usize = 63;
 /// field at its widest:
 /// `{"device":"..","port":255,"rail":65535,"gid":"<32 hex>","numa_node":4294967295}`.
 /// The report holds the wire maximum of 64 (`normalize_rails`) of them in
-/// `{"shares":4294967295,"rdma_nics":[..]}`.
+/// `{"shares":4,"rdma_nics":[..],"capacity_bytes":18446744073709551615}`.
 pub const MAX_REPORT_INVENTORY_BYTES: usize = {
     const NIC: usize = r#"{"device":"","port":255,"rail":65535,"gid":"","numa_node":4294967295}"#
         .len()
         + MAX_REPORT_DEVICE_BYTES * 6
         + 32;
     const RAILS: usize = 64;
-    r#"{"shares":4294967295,"rdma_nics":[]}"#.len() + RAILS * NIC + (RAILS - 1)
+    r#"{"shares":4,"rdma_nics":[],"capacity_bytes":18446744073709551615}"#.len()
+        + RAILS * NIC
+        + (RAILS - 1)
 };
 
 /// Maximum Pod report annotation length. It is the inventory bound rounded up
@@ -193,11 +195,8 @@ pub const MAX_REPORT_BYTES: usize = 32 * 1024;
 const _: () = assert!(MAX_REPORT_INVENTORY_BYTES <= MAX_REPORT_BYTES);
 const _: () = assert!(MAX_REPORT_BYTES <= 256 * 1024 / 4);
 
-/// Members per seat when seats are automatic.
-pub const MEMBERS_PER_SEAT: usize = 2048;
-
-/// Minimum automatic seat count.
-pub const MIN_AUTO_SEATS: usize = 3;
+/// Minimum automatic seat count, also claimed before any primary sizes seats.
+pub const MIN_AUTO_SEATS: usize = 2;
 
 /// Interval between state Secret reads by a seat.
 pub const FOLLOW_INTERVAL: Duration = Duration::from_secs(5);

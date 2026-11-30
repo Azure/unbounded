@@ -58,7 +58,7 @@ and `sha2`.
 | `read::acquisition` | `PageAcquisition`: the walk plus the rankings, memberships and answers the dataplane keeps beside it, as effects (`Effect::Io`, `Report`, `Done`) and inputs |
 | `read::effect` | `EffectId`s that pair each machine effect with its answer |
 | `read::errors` | The retry/terminal table over the closed `Error` enum |
-| `read::window` | `ReadWindow`: one range read's window of pages (probes, fills, spill holds) |
+| `read::window` | `ReadWindow`: one range read's window of pages (probes, fills) |
 | `read::serve` | `ServeDecision`: per-page streaming counters, hot page shedding and the serve dispatch |
 | `read::cohort` | `MetadataCohort`: metadata refresh cohorts on a flight table |
 | `read::hints` | Orphan copy notices and successor hints |

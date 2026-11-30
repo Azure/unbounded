@@ -249,7 +249,7 @@ fn shared_routes_survive_cancellation_and_weight_only_successors() {
     )
     .unwrap();
     // Block every common neighbor, so the route is one of many equivalent
-    // 3-link fallbacks and weights decide the pick.
+    // 3-link fallbacks and the seed decides the pick.
     let ends = old.neighbors(9999);
     let common: Vec<_> = old
         .neighbors(0)
@@ -288,8 +288,11 @@ fn shared_routes_survive_cancellation_and_weight_only_successors() {
         ..query
     };
     let expected_next = block_on(oracle.route(&next, next_query)).unwrap();
-    assert_eq!(expected_next[1], favored);
-    assert_ne!(expected_next[1], expected_old[1]);
+    // Weights do not pick relays: the successor routes as its predecessor.
+    assert_eq!(
+        expected_next,
+        block_on(oracle.route(&old, next_query)).unwrap()
+    );
 
     let paths = Paths::with_limits(1, 1024 * 1024, 1);
     let mut cx = Context::from_waker(noop_waker_ref());

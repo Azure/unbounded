@@ -88,6 +88,7 @@ pub struct Index {
     /// Worker time for freshness, retention scoring, and hold expiry.
     clock: racer_io::Clock,
 }
+use super::holds::HOLD_PERCENT;
 use super::pages::Pages;
 use super::pages::Walk;
 
@@ -238,20 +239,6 @@ impl Index {
         holds.free_reserve = free_reserve;
     }
 
-    /// Startup only. Cap hard holds as a percentage of both slots and index entries.
-    /// The default is 50. One reserved page charges one whole segment.
-    pub fn set_hold_capacity_percent(&self, percent: usize) -> Result<()> {
-        self.expire_holds(usize::MAX);
-        let mut holds = self.holds_mut();
-        if percent > 100 || !holds.entries.is_empty() {
-            return Err(Error::InvalidConfiguration);
-        }
-        let slots = page_slots(self.page_capacity.get(), percent)?;
-        self.state_mut().pages.resize(slots)?;
-        holds.percent = percent;
-        Ok(())
-    }
-
     /// Hold pages `0..pages` of `version` with one reader holder each.
     #[cfg(test)]
     pub fn reserve_hold(
@@ -342,9 +329,9 @@ impl Index {
             .members
             .checked_add(joining.len())
             .ok_or(Error::Overloaded)?;
-        let limit = (segments.count() * holds.percent / 100)
+        let limit = (segments.count() * HOLD_PERCENT / 100)
             .min(segments.count().saturating_sub(holds.free_reserve.max(1)))
-            .min(self.page_capacity.get() * holds.percent / 100);
+            .min(self.page_capacity.get() * HOLD_PERCENT / 100);
         if total > limit {
             return Err(Error::Overloaded);
         }
@@ -803,9 +790,9 @@ impl Index {
             count += usize::from(pages.contains(page));
         }
         let holds = self.holds.borrow();
-        let limit = (segment_count * holds.percent / 100)
+        let limit = (segment_count * HOLD_PERCENT / 100)
             .min(segment_count.saturating_sub(holds.free_reserve.max(1)))
-            .min(self.page_capacity.get() * holds.percent / 100);
+            .min(self.page_capacity.get() * HOLD_PERCENT / 100);
         if count > limit || (count != 0 && holds.segments.is_none()) {
             return Err(Error::Overloaded);
         }
@@ -824,8 +811,7 @@ impl Index {
             metadata_capacity,
             page_capacity: Cell::new(DEFAULT_PAGE_CAPACITY),
             state: RefCell::new(State::new(
-                page_slots(DEFAULT_PAGE_CAPACITY, super::holds::DEFAULT_HOLD_PERCENT)
-                    .expect("default page slots"),
+                page_slots(DEFAULT_PAGE_CAPACITY, HOLD_PERCENT).expect("default page slots"),
             )),
             availability,
             reserved: Cell::new(0),
@@ -916,7 +902,7 @@ impl Index {
         if capacity == 0 || capacity < used {
             return Err(Error::InvalidConfiguration);
         }
-        let slots = page_slots(capacity, self.holds.borrow().percent)?;
+        let slots = page_slots(capacity, HOLD_PERCENT)?;
         self.state_mut().pages.resize(slots)?;
         self.page_capacity.set(capacity);
         Ok(())

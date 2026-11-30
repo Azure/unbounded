@@ -91,7 +91,8 @@ func TestApplyRacerEnvironmentParity(t *testing.T) {
 	}{
 		{name: "resources and security", container: map[string]any{"resources": map[string]any{"limits": map[string]any{"memory": "512Mi"}}, "securityContext": map[string]any{"runAsNonRoot": true}}},
 		{name: "identical environment", container: map[string]any{"env": env, "envFrom": envFrom}},
-		{name: "added env", container: map[string]any{"env": []any{map[string]any{"name": "RACER_EXTRA", "value": "allowed"}}}},
+		{name: "added env", container: map[string]any{"env": []any{map[string]any{"name": "RACER_ENABLE_GPU", "value": "false"}}}},
+		{name: "unknown env", container: map[string]any{"env": []any{map[string]any{"name": "RACER_EXTRA", "value": "1"}}}, wantError: "RACER_EXTRA"},
 		{name: "explicit env", container: map[string]any{"env": []any{map[string]any{"name": "RACER_CONTROL_SEATS", "value": "16"}}}, wantError: "env"},
 		{name: "env field source", container: map[string]any{"env": []any{map[string]any{"name": "POD_NAMESPACE", "valueFrom": map[string]any{"fieldRef": map[string]any{"fieldPath": "metadata.name"}}}}}, wantError: "env"},
 		{name: "envFrom source", container: map[string]any{"envFrom": []any{map[string]any{"secretRef": map[string]any{"name": "other"}}}}, wantError: "envFrom"},
@@ -211,7 +212,8 @@ func TestApplyRacerManifestEnvironmentParity(t *testing.T) {
 		wantError bool
 	}{
 		{name: "valid resources", field: "resources", value: map[string]any{"limits": map[string]any{"memory": "512Mi"}}},
-		{name: "added env", field: "env", value: []any{map[string]any{"name": "RACER_EXTRA", "value": "allowed"}}},
+		{name: "added env", field: "env", value: []any{map[string]any{"name": "RACER_ENABLE_GPU", "value": "false"}}},
+		{name: "retired env", field: "env", value: []any{map[string]any{"name": "RACER_SHARES", "value": "4"}}, wantError: true},
 		{name: "explicit env override", field: "env", value: []any{map[string]any{"name": "RACER_CONTROL_SEATS", "value": "16"}}, wantError: true},
 		{name: "volume mount override", field: "volumeMounts", value: []any{map[string]any{"name": "token", "mountPath": "/elsewhere"}}, wantError: true},
 		{name: "envFrom override", field: "envFrom", value: []any{map[string]any{"configMapRef": map[string]any{"name": "other"}}}, wantError: true},

@@ -1446,6 +1446,7 @@ impl<C: Context> ConnectionLease<C> {
     }
 
     /// Return a partially consumed tail; validate the fixed allocation bounds.
+    #[cfg(test)]
     pub(crate) fn restore_read_ahead(
         &mut self,
         buffer: OwnedBuffer<C>,

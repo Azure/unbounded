@@ -24,9 +24,6 @@ pub fn effect_name(effect: &Effect<ModelTypes>) -> &'static str {
             Win::Probe { .. } => "Window::Probe",
             Win::Fetch { .. } => "Window::Fetch",
             Win::Select { .. } => "Window::Select",
-            Win::Hold { .. } => "Window::Hold",
-            Win::SpillFill { .. } => "Window::SpillFill",
-            Win::Release(_) => "Window::Release",
             Win::Discard(_) => "Window::Discard",
         },
         Effect::Deliver { next, .. } => match next {

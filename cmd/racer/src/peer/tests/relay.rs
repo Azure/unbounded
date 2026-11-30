@@ -16,7 +16,6 @@ use http1::connection::BufferRange;
 use racer_crypto::{TAG_LEN, open, seal};
 use racer_io::ring::IoBuffer;
 use racer_wire::control::CacheId;
-use racer_wire::control::ClusterId;
 use std::cell::Cell;
 use std::net::TcpListener;
 use std::net::TcpStream;
@@ -99,8 +98,7 @@ mod materialized_pairing {
             scope,
             mut metadata,
             ..
-        } = RelayFixture::with_pool_limit(&env, true, 2);
-        assert!(!server.opaque_relay());
+        } = RelayFixture::with_pool_limit(&env, 2);
         metadata.length = 3 * crate::model::PAGE_BYTES;
         metadata.expires_at = ExpiresAt::test_time(
             std::time::UNIX_EPOCH
@@ -402,468 +400,7 @@ mod materialized_pairing {
         assert_eq!(admissions[1].used(ResourceClass::Relay), 0);
     }
 }
-mod safety {
-    //! Opaque transit keeps deadline and endpoint authentication safety boundaries.
-    use super::*;
-    use crate::security;
-    use crate::security::CryptoClient;
-    use crate::worker::CryptoRuntime;
-
-    use crate::security::PageCrypto;
-    use crate::security::PageCryptoEngine;
-    use crate::telemetry::Event;
-    use crate::telemetry::Metrics;
-    use racer_wire::control::CacheEncryptionKey;
-    use racer_wire::control::CacheKeyPurpose;
-    use racer_wire::control::CacheKeyRef;
-    use racer_wire::control::CacheKeyState;
-    use std::cell::RefCell;
-    use std::net::Shutdown;
-
-    #[test]
-    fn upstream_fin_before_response_head_recovers_quota_by_signed_deadline() {
-        let env = racer_io::Env::host();
-        abandoned_head(&env, false, false);
-    }
-
-    #[test]
-    fn upstream_fin_before_response_head_promptly_releases_relay() {
-        let env = racer_io::Env::host();
-        abandoned_head(&env, true, false);
-    }
-
-    #[test]
-    fn parent_cancel_before_response_head_promptly_releases_relay() {
-        let env = racer_io::Env::host();
-        abandoned_head(&env, true, true);
-    }
-
-    fn abandoned_head(env: &racer_io::Env, prompt: bool, cancel_parent: bool) {
-        let mut f = RelayFixture::new(env, false);
-        let metrics = Metrics::default();
-        f.server = f.server.with_metrics(metrics.clone());
-        f.reactors[1].init().unwrap();
-        let context_baseline = f.admissions[1].used(ResourceClass::RequestContext);
-        assert!(f.server.opaque_relay());
-        let admitted = Cell::new(false);
-        let finished = Cell::new(false);
-        let deadline = Cell::new(None);
-        let abandoned = Cell::new(None);
-        let relay_scope = RequestScope::host(f.scope.request, f.scope.deadline.0).unwrap();
-        let shutdown = f.requester_socket.try_clone().unwrap();
-        let destination = async {
-            let fd = f.reactors[2]
-                .accept(Rc::new(f.listener.into()), &f.scope)
-                .await?;
-            let conn = crate::http::from_accepted(fd, &f.admissions[2])?;
-            let conn = connection::accept(&f.ios[2], conn, f.signers[2].clone(), &f.scope).await?;
-            let received = f.ios[2].receive_head(conn, &f.scope).await?;
-            let (head, length) = decode_envelope(
-                received.value,
-                false,
-                crate::peer::protocol::chains(&received.connection)?,
-            )?;
-            assert_eq!(length, 0);
-            let request = Forwarding::new(f.signers[2].clone())
-                .verify_request(codec(&f.admissions[2]).request(head, &f.scope)?)?;
-            assert_eq!(
-                request.request().route.visited,
-                vec![NodeId(A.into()), NodeId(B.into())]
-            );
-            assert!(request.request().route.deadline.0 < f.scope.deadline.0);
-            admitted.set(true);
-            // Never send a response head. Only relay cleanup can cause this EOF.
-            let done = f.reactors[2]
-                .recv(
-                    received.connection.socket(),
-                    f.ios[2].buffer(1)?,
-                    received.connection,
-                    &f.scope,
-                )
-                .await?;
-            assert_eq!(done.bytes, 0);
-            Ok::<_, Error>(())
-        };
-        let relay = async {
-            let conn = crate::http::from_accepted(f.relay_socket.into(), &f.admissions[1])?;
-            let result = f.server.serve_connection(conn, &relay_scope).await;
-            assert!(matches!(
-                result,
-                Err(Error::DeadlineExceeded | Error::Canceled | Error::Io)
-            ));
-            assert!(Instant::now() <= deadline.get().unwrap() + Duration::from_secs(1));
-            if prompt {
-                assert!(
-                    Instant::now() - abandoned.get().unwrap() < Duration::from_secs(2),
-                    "abandoned pre-head work must not wait for the signed deadline"
-                );
-                assert!(Instant::now() < deadline.get().unwrap());
-            }
-            assert_eq!(
-                f.reactors[1].in_flight(),
-                0,
-                "watch and downstream I/O fenced"
-            );
-            assert_eq!(f.admissions[1].used(ResourceClass::Relay), 0);
-            assert_eq!(f.admissions[1].used(ResourceClass::Connection), 0);
-            finished.set(true);
-            Ok::<_, Error>(())
-        };
-        let client = async {
-            let conn = crate::http::from_accepted(f.requester_socket.into(), &f.admissions[0])?;
-            let conn = connection::connect(
-                &f.ios[0],
-                conn,
-                f.signers[0].clone(),
-                f.signers[1].node(),
-                &f.scope,
-            )
-            .await?;
-            let mut request = request(env, &f.admissions[0], 11);
-            let end = Instant::now()
-                + if prompt {
-                    Duration::from_secs(5)
-                } else {
-                    Duration::from_millis(500)
-                };
-            deadline.set(Some(end));
-            request.route.deadline = Deadline(end);
-            request.origin.scope.deadline = Deadline(end);
-            let (signed, _) = Forwarding::new(f.signers[0].clone())
-                .sign_request_to(request, f.signers[1].node())?;
-            let conn = f.ios[0]
-                .send_head(
-                    conn,
-                    encode_envelope(&signed.authentication, false, 0)?,
-                    &f.scope,
-                )
-                .await?
-                .connection;
-            materialized_pairing::until(|| admitted.get()).await;
-            assert!(!finished.get());
-            assert_eq!(f.admissions[1].used(ResourceClass::Relay), 1);
-            assert_eq!(f.admissions[1].used(ResourceClass::Ciphertext), 0);
-            assert_eq!(f.admissions[1].used(ResourceClass::Pipe), 0);
-            abandoned.set(Some(Instant::now()));
-            if cancel_parent {
-                relay_scope.cancel().unwrap();
-            } else {
-                shutdown.shutdown(Shutdown::Write).unwrap();
-            }
-            let done = f.reactors[0]
-                .recv(conn.socket(), f.ios[0].buffer(1)?, conn, &f.scope)
-                .await?;
-            assert_eq!(
-                done.bytes, 0,
-                "no success or error head after abandoned stalled request"
-            );
-            Ok::<_, Error>(())
-        };
-        drive(
-            &f.reactors,
-            async { futures::try_join!(destination, relay, client) },
-            || {},
-        )
-        .unwrap();
-        assert!(admitted.get() && finished.get());
-        assert_eq!(relay_scope.cancellation.is_canceled(), cancel_parent);
-        assert!(
-            f.scope.check().is_ok(),
-            "unrelated listener scope remains usable"
-        );
-        for event in [
-            Event::OpaqueRelayBodyCompleted,
-            Event::OpaqueRelayBodyBytes,
-            Event::OpaqueRelayBodyFailed,
-        ] {
-            assert_eq!(
-                metrics.count(event),
-                0,
-                "no body attempt before response head"
-            );
-        }
-        f.pool.close();
-        for reactor in &f.reactors {
-            drive(&f.reactors, reactor.drain(), || {}).unwrap();
-        }
-        f.ios[1].reclaim_buffer();
-        for class in [
-            ResourceClass::Connection,
-            ResourceClass::Relay,
-            ResourceClass::Ciphertext,
-        ] {
-            assert_eq!(f.admissions[1].used(class), 0, "{class:?}");
-        }
-        assert_eq!(
-            f.admissions[1].used(ResourceClass::RequestContext),
-            context_baseline
-        );
-        let recovered = f.admissions[1]
-            .reserve(None, ResourceClass::Relay, 1)
-            .unwrap();
-        drop(recovered);
-    }
-
-    #[test]
-    fn wrong_equal_length_body_through_opaque_relay_fails_aead_then_recovers() {
-        let env = racer_io::Env::host();
-        let mut f = RelayFixture::new(&env, false);
-        let relay_metrics = Metrics::default();
-        f.server = f.server.with_metrics(relay_metrics.clone());
-        assert!(f.server.opaque_relay());
-        let identities = crate::test_support::security::identities(
-            &env,
-            ClusterId(CLUSTER.into()),
-            &[NodeId(A.into()), NodeId(C.into())],
-            || {
-                let mut keys = crate::test_support::security::mac_test_key(CACHE);
-                keys.push(CacheEncryptionKey::new(
-                    CacheKeyRef {
-                        cache: CacheId(CACHE.into()),
-                        id: crate::model::key_id_from_generation(1, 7).unwrap(),
-                        purpose: CacheKeyPurpose::Page,
-                    },
-                    CacheKeyState::Active,
-                    zeroize::Zeroizing::new([19; 32]),
-                ));
-                keys
-            },
-        );
-        let metrics = Metrics::default();
-        let mut clients = Vec::new();
-        let mut cryptos = Vec::new();
-        let engines = RefCell::new(Vec::new());
-        for (index, identity) in identities.iter().enumerate() {
-            let (io, port) = security::pair(
-                WorkerId(index as u16),
-                1,
-                std::num::NonZeroUsize::new(4).unwrap(),
-            );
-            let client = Rc::new(CryptoClient::new(io));
-            if index == 0 {
-                client.set_metrics(metrics.clone());
-            }
-            cryptos.push(PageCrypto::new(
-                identity.keys.clone(),
-                client.clone(),
-                BufferPool::new(f.admissions[2].clone()),
-            ));
-            clients.push(client);
-            engines
-                .borrow_mut()
-                .push(PageCryptoEngine::new(CryptoRuntime {
-                    port,
-                    ctx: racer_io::WorkerCtx::host(),
-                }));
-        }
-        let poll_crypto = || {
-            for engine in engines.borrow_mut().iter_mut() {
-                crate::lifecycle::Service::poll_budgeted(
-                    engine,
-                    &mut std::task::Context::from_waker(futures::task::noop_waker_ref()),
-                    8,
-                )
-                .unwrap();
-            }
-            for client in &clients {
-                client.poll_budgeted(8).unwrap();
-            }
-        };
-        let length = 1 << 20;
-        f.metadata.length = length as u64;
-        let mut pages = Vec::new();
-        for index in 0..2u8 {
-            let mut page = f.page.envelope().page.clone();
-            page.version.object.key = CacheKey([3 + index; 32]);
-            let cache = &page.version.object.cache;
-            let mut plain = BufferPool::new(f.admissions[2].clone())
-                .plaintext(
-                    f.admissions[2]
-                        .reserve(Some(cache), ResourceClass::Plaintext, length)
-                        .unwrap(),
-                    length,
-                )
-                .unwrap();
-            plain.bytes_mut().unwrap().fill(31 + index);
-            let output = f.admissions[2]
-                .reserve(Some(cache), ResourceClass::Ciphertext, length + 16)
-                .unwrap();
-            let (verified, encrypted) = drive(
-                &f.reactors,
-                cryptos[1].encrypt(
-                    page,
-                    racer_wire::object::PageSize::DEFAULT,
-                    plain,
-                    output,
-                    &f.scope,
-                ),
-                poll_crypto,
-            )
-            .unwrap();
-            assert!(verified.bytes().iter().all(|b| *b == 31 + index));
-            pages.push(encrypted);
-        }
-        assert_eq!(pages[0].bytes().len(), pages[1].bytes().len());
-        assert_ne!(pages[0].bytes(), pages[1].bytes());
-        let destination = async {
-            let fd = f.reactors[2]
-                .accept(Rc::new(f.listener.into()), &f.scope)
-                .await?;
-            let conn = crate::http::from_accepted(fd, &f.admissions[2])?;
-            let mut conn =
-                connection::accept(&f.ios[2], conn, f.signers[2].clone(), &f.scope).await?;
-            for wrong in [true, false] {
-                let received = f.ios[2].receive_head(conn, &f.scope).await?;
-                let (head, _) = decode_envelope(
-                    received.value,
-                    false,
-                    crate::peer::protocol::chains(&received.connection)?,
-                )?;
-                let auth = Forwarding::new(f.signers[2].clone());
-                let request =
-                    auth.verify_request(codec(&f.admissions[2]).request(head, &f.scope)?)?;
-                assert_eq!(
-                    request.request().route.visited,
-                    vec![NodeId(A.into()), NodeId(B.into())]
-                );
-                let response = auth.sign_response(
-                    request.binding(),
-                    PeerResponse::Page {
-                        metadata: f.metadata.clone(),
-                        ciphertext: pages[0].clone(),
-                    },
-                )?;
-                conn = f.ios[2]
-                    .send_head(
-                        received.connection,
-                        encode_envelope(&response.authentication, true, length + 16)?,
-                        &f.scope,
-                    )
-                    .await?
-                    .connection;
-                conn = f.ios[2]
-                    .write_body(conn, pages[usize::from(wrong)].clone(), &f.scope)
-                    .await?
-                    .lease;
-                conn.finish_exchange()?;
-            }
-            Ok::<_, Error>(())
-        };
-        let relay = async {
-            let mut conn = crate::http::from_accepted(f.relay_socket.into(), &f.admissions[1])?;
-            for _ in 0..2 {
-                conn = f.server.serve_connection(conn, &f.scope).await?;
-                assert!(conn.is_reusable());
-            }
-            Ok::<_, Error>(())
-        };
-        let client = async {
-            let conn = crate::http::from_accepted(f.requester_socket.into(), &f.admissions[0])?;
-            let mut conn = connection::connect(
-                &f.ios[0],
-                conn,
-                f.signers[0].clone(),
-                f.signers[1].node(),
-                &f.scope,
-            )
-            .await?;
-            for (attempt, wrong) in [true, false].into_iter().enumerate() {
-                let mut request = request(&env, &f.admissions[0], attempt as u8 + 1);
-                request.operation = protocol::Operation::Page {
-                    page: pages[0].envelope().page.clone(),
-                    mode: protocol::FetchMode::CopyOnly,
-                };
-                let auth = Forwarding::new(f.signers[0].clone());
-                let (signed, binding) = auth.sign_request_to(request, f.signers[1].node())?;
-                let received = f.ios[0]
-                    .exchange_head(
-                        conn,
-                        encode_envelope(&signed.authentication, false, 0)?,
-                        &f.scope,
-                    )
-                    .await?;
-                let (head, size) = decode_envelope(
-                    received.value,
-                    true,
-                    crate::peer::protocol::chains(&received.connection)?,
-                )?;
-                assert_eq!(head.hops.len(), 1);
-                assert_eq!(size, length + 16);
-                conn = received.connection;
-                let mut bytes = Vec::new();
-                while bytes.len() < size {
-                    let done = f.ios[0]
-                        .read_body(conn, f.ios[0].buffer(32749)?, &f.scope)
-                        .await?;
-                    assert!(done.bytes > 0);
-                    bytes.extend_from_slice(&done.buffer.bytes()?[..done.bytes]);
-                    conn = done.lease;
-                }
-                assert_eq!(bytes, pages[usize::from(wrong)].bytes());
-                let response = auth.verify_response(
-                    codec(&f.admissions[0]).response(head, bytes, &f.scope)?,
-                    &binding,
-                )?;
-                let PeerResponse::Page { ciphertext, .. } = response.response() else {
-                    panic!("page required")
-                };
-                assert_eq!(ciphertext.envelope(), pages[0].envelope());
-                let clear = cryptos[0]
-                    .decrypt(
-                        ciphertext.clone(),
-                        crate::memory::fixture_plaintext(
-                            &f.admissions[0],
-                            Some(&CacheId(CACHE.into())),
-                            &vec![0; length],
-                        ),
-                        &f.scope,
-                    )
-                    .await;
-                if wrong {
-                    assert!(matches!(clear, Err(Error::CorruptRecord)));
-                    assert_eq!(
-                        metrics.count(Event::CryptoDecryptSuccess),
-                        0,
-                        "no publishable plaintext"
-                    );
-                    assert_eq!(metrics.count(Event::CryptoDecryptAeadRejected), 1);
-                } else {
-                    let clear = clear?;
-                    assert!(clear.bytes().iter().all(|b| *b == 31));
-                    assert_eq!(metrics.count(Event::CryptoDecryptSuccess), 1);
-                }
-                conn.finish_exchange()?;
-            }
-            Ok::<_, Error>(())
-        };
-        drive(
-            &f.reactors,
-            async { futures::try_join!(destination, relay, client) },
-            || {
-                poll_crypto();
-                assert_eq!(f.admissions[1].used(ResourceClass::Ciphertext), 0);
-                assert_eq!(f.admissions[1].used(ResourceClass::Plaintext), 0);
-            },
-        )
-        .unwrap();
-        f.pool.close();
-        for reactor in &f.reactors {
-            drive(&f.reactors, reactor.drain(), poll_crypto).unwrap();
-        }
-        assert!(clients.iter().all(|client| client.outstanding() == 0));
-        assert_eq!(relay_metrics.count(Event::OpaqueRelayBodyCompleted), 2);
-        assert_eq!(
-            relay_metrics.count(Event::OpaqueRelayBodyBytes),
-            2 * (length + 16) as u64
-        );
-        assert_eq!(relay_metrics.count(Event::OpaqueRelayBodyFailed), 0);
-        assert_eq!(f.admissions[1].used(ResourceClass::Connection), 0);
-        assert_eq!(f.admissions[1].used(ResourceClass::Relay), 0);
-        assert_eq!(f.admissions[0].used(ResourceClass::Plaintext), 0);
-    }
-}
-
-// These opaque-transport fixtures intentionally use empty AAD, not page AAD.
+// These relay fixtures intentionally use empty AAD, not page AAD.
 fn seal_fixture(nonce: &[u8; 24], plaintext: &[u8]) -> Vec<u8> {
     let mut output = vec![0; plaintext.len() + TAG_LEN];
     seal(
@@ -920,7 +457,7 @@ fn drive<T>(
             return result;
         }
         inspect();
-        assert!(Instant::now() < deadline, "opaque relay watchdog");
+        assert!(Instant::now() < deadline, "relay watchdog");
         let mut progress = 0;
         for r in reactors {
             progress += r.poll_budgeted(128).unwrap();
@@ -931,26 +468,6 @@ fn drive<T>(
             deadline = Instant::now() + Duration::from_secs(25);
         }
     }
-}
-
-// Wall and thread CPU include all three roles. The same signed fixture can
-// execute the materialized relay path for a local mechanism A/B.
-fn exchange(
-    env: &racer_io::Env,
-    materialized: bool,
-    fallback: bool,
-    rounds: usize,
-    fragmented: bool,
-    truncated: bool,
-) -> (Duration, Duration) {
-    RelayFixture::new(env, materialized).run(
-        env,
-        materialized,
-        fallback,
-        rounds,
-        fragmented,
-        truncated,
-    )
 }
 
 struct RelayFixture {
@@ -979,7 +496,7 @@ struct RelayFixture {
 #[test]
 fn page_bodies_count_toward_the_hot_page_shed_on_every_transport() {
     let env = racer_io::Env::host();
-    let f = RelayFixture::new(&env, true);
+    let f = RelayFixture::new(&env);
     let id = f.page.envelope().page.clone();
     let page = PeerResponse::Page {
         metadata: f.metadata.clone(),
@@ -1012,7 +529,7 @@ fn send_tag_http_success_failure_drop_do_not_wait_for_crypto() {
     use crate::telemetry::Samples;
     let env = racer_io::Env::host();
     for mode in ["success", "failure", "drop"] {
-        let f = RelayFixture::new(&env, true);
+        let f = RelayFixture::new(&env);
         let (_, ids) = identities(&env);
         let (io, _engine) = pair(
             crate::model::WorkerId(0),
@@ -1145,11 +662,11 @@ fn send_tag_http_success_failure_drop_do_not_wait_for_crypto() {
 }
 
 impl RelayFixture {
-    fn new(env: &racer_io::Env, materialized: bool) -> Self {
-        Self::with_pool_limit(env, materialized, 1)
+    fn new(env: &racer_io::Env) -> Self {
+        Self::with_pool_limit(env, 1)
     }
 
-    fn with_pool_limit(env: &racer_io::Env, materialized: bool, limit: usize) -> Self {
+    fn with_pool_limit(env: &racer_io::Env, limit: usize) -> Self {
         let signers = signers(env);
         let admissions: Vec<_> = (0..3)
             .map(|_| {
@@ -1247,8 +764,7 @@ impl RelayFixture {
             Rc::new(codec(&admissions[1])),
             signers[1].clone(),
         )
-        .with_transfers(transfers)
-        .with_opaque_relay(!materialized);
+        .with_transfers(transfers);
         let scope = RequestScope::with_clock(
             RequestId([1; 16]),
             env.ctx.now() + Duration::from_secs(25),
@@ -1317,15 +833,8 @@ impl RelayFixture {
         }
     }
 
-    fn run(
-        self,
-        env: &racer_io::Env,
-        materialized: bool,
-        fallback: bool,
-        rounds: usize,
-        fragmented: bool,
-        truncated: bool,
-    ) -> (Duration, Duration) {
+    /// Relay `rounds` fragmented full pages over one kept-alive downstream connection.
+    fn run(self, env: &racer_io::Env, rounds: usize) {
         let Self {
             signers,
             admissions,
@@ -1342,17 +851,13 @@ impl RelayFixture {
             metadata,
             page,
         } = self;
-        use crate::telemetry::Event;
-        use crate::telemetry::Metrics;
-        let metrics = Metrics::default();
-        let server = server.with_metrics(metrics.clone());
         let accepted = Cell::new(0);
         let destination = async {
             let fd = reactors[2].accept(Rc::new(listener.into()), &scope).await?;
             accepted.set(accepted.get() + 1);
             let conn = crate::http::from_accepted(fd, &admissions[2])?;
             let mut conn = connection::accept(&ios[2], conn, signers[2].clone(), &scope).await?;
-            for i in 0..rounds {
+            for _ in 0..rounds {
                 let received = ios[2].receive_head(conn, &scope).await?;
                 let (head, length) = decode_envelope(
                     received.value,
@@ -1389,32 +894,17 @@ impl RelayFixture {
                 };
                 let response = auth.sign_response(request.binding(), response)?;
                 conn = received.connection;
-                let head = encode_envelope(&response.authentication, true, body.len())?;
-                if truncated && i + 1 == rounds {
-                    conn = ios[2].send_head(conn, head, &scope).await?.connection;
-                    let done = ios[2]
-                        .write_body_range(conn, page.clone(), 0..5, &scope)
-                        .await?;
-                    drop(done);
-                    return Ok::<_, Error>(());
-                }
-                if fragmented {
-                    conn = materialized_pairing::prefix(&ios[2], conn, response, &page, &scope)
-                        .await?;
-                    for start in (173..body.len()).step_by(65521) {
-                        conn = ios[2]
-                            .write_body_range(
-                                conn,
-                                page.clone(),
-                                start..(start + 65521).min(body.len()),
-                                &scope,
-                            )
-                            .await?
-                            .lease;
-                    }
-                } else {
-                    conn = ios[2].send_head(conn, head, &scope).await?.connection;
-                    conn = ios[2].write_body(conn, page.clone(), &scope).await?.lease;
+                conn = materialized_pairing::prefix(&ios[2], conn, response, &page, &scope).await?;
+                for start in (173..body.len()).step_by(65521) {
+                    conn = ios[2]
+                        .write_body_range(
+                            conn,
+                            page.clone(),
+                            start..(start + 65521).min(body.len()),
+                            &scope,
+                        )
+                        .await?
+                        .lease;
                 }
                 conn.finish_exchange()?;
             }
@@ -1422,31 +912,9 @@ impl RelayFixture {
         };
         let relay = async {
             let mut conn = crate::http::from_accepted(relay_socket.into(), &admissions[1])?;
-            conn.state_mut().relay_fallback = fallback;
-            for i in 0..rounds {
-                let result = server.serve_connection(conn, &scope).await;
-                if truncated && i + 1 == rounds {
-                    assert!(matches!(result, Err(Error::Io)));
-                    assert_eq!(metrics.count(Event::OpaqueRelayBodyFailed), 1);
-                    assert_eq!(metrics.count(Event::OpaqueRelayBodyCompleted), i as u64);
-                    assert_eq!(
-                        metrics.count(Event::OpaqueRelayBodyBytes),
-                        (i * body.len()) as u64
-                    );
-                    return Ok::<_, Error>(());
-                }
-                conn = result?;
+            for _ in 0..rounds {
+                conn = server.serve_connection(conn, &scope).await?;
                 assert!(conn.is_reusable());
-                let completed = if materialized { 0 } else { i + 1 };
-                assert_eq!(
-                    metrics.count(Event::OpaqueRelayBodyCompleted),
-                    completed as u64
-                );
-                assert_eq!(
-                    metrics.count(Event::OpaqueRelayBodyBytes),
-                    (completed * body.len()) as u64
-                );
-                assert_eq!(metrics.count(Event::OpaqueRelayBodyFailed), 0);
             }
             Ok::<_, Error>(())
         };
@@ -1487,28 +955,20 @@ impl RelayFixture {
                 conn = received.connection;
                 let mut bytes = Vec::with_capacity(length);
                 while bytes.len() < length {
-                    let buffer = ios[0].buffer(if fragmented { 32749 } else { 65536 })?;
-                    let result = ios[0].read_body(conn, buffer, &scope).await;
-                    if truncated && i + 1 == rounds && result.is_err() {
-                        assert!(matches!(result, Err(Error::Io)));
-                        assert_eq!(bytes, body[..5], "no appended error after signed success");
-                        return Ok::<_, Error>(());
-                    }
-                    let done = result?;
+                    let buffer = ios[0].buffer(32749)?;
+                    let done = ios[0].read_body(conn, buffer, &scope).await?;
                     bytes.extend_from_slice(&done.buffer.bytes()?[..done.bytes]);
                     conn = done.lease;
-                    if fragmented {
-                        let start = Instant::now();
-                        std::future::poll_fn(|cx| {
-                            if start.elapsed() >= Duration::from_micros(50) {
-                                Poll::Ready(())
-                            } else {
-                                cx.waker().wake_by_ref();
-                                Poll::Pending
-                            }
-                        })
-                        .await;
-                    }
+                    let start = Instant::now();
+                    std::future::poll_fn(|cx| {
+                        if start.elapsed() >= Duration::from_micros(50) {
+                            Poll::Ready(())
+                        } else {
+                            cx.waker().wake_by_ref();
+                            Poll::Pending
+                        }
+                    })
+                    .await;
                 }
                 assert_eq!(bytes, body);
                 let response = codec(&admissions[0]).response(head, bytes, &scope)?;
@@ -1533,22 +993,12 @@ impl RelayFixture {
             }
             Ok::<_, Error>(())
         };
-        let start = Instant::now();
-        let started_cpu = cpu();
         drive(
             &reactors,
             async { futures::try_join!(destination, relay, client) },
-            || {
-                if !materialized {
-                    assert_eq!(admissions[1].used(ResourceClass::Ciphertext), 0);
-                    assert_eq!(admissions[1].used(ResourceClass::Plaintext), 0);
-                    assert!(admissions[1].used(ResourceClass::Pipe) <= 1);
-                    assert!(admissions[1].used(ResourceClass::Relay) <= 1);
-                }
-            },
+            || (),
         )
         .unwrap();
-        let measured = (start.elapsed(), cpu() - started_cpu);
         assert_eq!(
             accepted.get(),
             1,
@@ -1560,181 +1010,13 @@ impl RelayFixture {
         }
         assert_eq!(admissions[1].used(ResourceClass::Connection), 0);
         assert_eq!(admissions[1].used(ResourceClass::Relay), 0);
-        measured
-    }
-}
-fn cpu() -> Duration {
-    let mut time = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: clock_gettime writes one correctly sized stack-local timespec.
-    assert_eq!(
-        unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) },
-        0
-    );
-    Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
-}
-#[test]
-fn signed_full_page_bootstrap_and_page_stream_without_transit_allocation() {
-    // Sixty-four MiB through fragmented reads is CPU-bound, so a loaded host
-    // can exceed any wall-clock request budget. Freeze the request clock; the
-    // drive watchdog still catches a stalled relay.
-    let clock = racer_io::ctx::VirtualClock::new();
-    let env = racer_io::Env::new(
-        racer_io::Driver::Uring,
-        racer_io::WorkerCtx::simulated(&clock, 0, 0),
-    );
-    for fallback in [false, true] {
-        exchange(&env, false, fallback, 2, true, false);
     }
 }
 #[test]
 fn signed_materialized_full_page_bootstrap_and_page_keepalive() {
     let env = racer_io::Env::host();
-    exchange(&env, true, false, 2, true, false);
+    RelayFixture::new(&env).run(&env, 2);
 }
-#[test]
-fn signed_success_truncation_closes_relay_and_pooled_destination() {
-    let env = racer_io::Env::host();
-    exchange(&env, false, false, 2, false, true);
-}
-#[test]
-fn opaque_truncation_without_prior_success_credits_no_complete_bytes() {
-    let env = racer_io::Env::host();
-    for fallback in [false, true] {
-        exchange(&env, false, fallback, 1, false, true);
-    }
-}
-#[test]
-#[ignore = "local bounded before/after benchmark; run explicitly"]
-fn opaque_relay_benchmark() {
-    let env = racer_io::Env::host();
-    for materialized in [true, false, false, true] {
-        let (wall, cpu) = exchange(&env, materialized, false, 8, false, false);
-        eprintln!(
-            "materialized={materialized} bytes={} wall_ms={:.3} cpu_ms={:.3}",
-            8 * (16 * 1024 * 1024 + 16),
-            wall.as_secs_f64() * 1000.0,
-            cpu.as_secs_f64() * 1000.0
-        );
-    }
-}
-
-#[test]
-fn opaque_head_rejects_binding_length_authority_and_reverse_proof_substitution() {
-    use crate::peer::forwarding::ForwardedHead;
-    use crate::peer::protocol;
-    let env = racer_io::Env::host();
-    fn copy(head: &http1::MessageHead) -> http1::MessageHead {
-        let codec = Codec::new(crate::peer::protocol::MAX_SIGNED_HEAD);
-        let mut head = codec
-            .decode_head(&codec.encode_head(head).unwrap())
-            .unwrap()
-            .unwrap()
-            .0;
-        head.headers.retain(|h| {
-            !crate::peer::protocol::is_auth_field(&h.name) || h.name == "racer-receiver"
-        });
-        head
-    }
-    for attack in [
-        "valid",
-        "binding",
-        "length",
-        "unknown",
-        "path",
-        "signature",
-        "hop",
-        "deadline",
-    ] {
-        let signers = signers(&env);
-        let a = Forwarding::new(signers[0].clone());
-        let b = Forwarding::new(signers[1].clone());
-        let c = Forwarding::new(signers[2].clone());
-        let admission = Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(
-            crate::test_support::cluster::config(false).limits,
-        )));
-        let local = request(&env, &admission, 1);
-        let (signed, _) = a.sign_request_to(local, signers[1].node()).unwrap();
-        let verified = b.verify_request(signed).unwrap();
-        let binding = verified.binding().clone();
-        let mut budget = verified.request().route.clone();
-        budget.visited.push(signers[1].node().clone());
-        budget.remaining_links -= 1;
-        let outbound = b
-            .append_request(verified, signers[2].node(), budget)
-            .unwrap();
-        let verified = c.verify_request(outbound).unwrap();
-        let mut response = c
-            .sign_response(verified.binding(), PeerResponse::Miss)
-            .unwrap()
-            .authentication;
-        if attack == "signature" {
-            response.original = Arc::new(signers[0].sign(copy(&response.original.head)).unwrap());
-        } else if attack == "hop" {
-            let head = c
-                .sign_response(verified.binding(), PeerResponse::Miss)
-                .unwrap()
-                .authentication;
-            response
-                .hops
-                .push(signers[1].sign(copy(&head.original.head)).unwrap());
-        } else if matches!(attack, "binding" | "unknown" | "path") {
-            let mut head = copy(&response.original.head);
-            match attack {
-                "binding" => {
-                    head.headers
-                        .iter_mut()
-                        .find(|h| h.name == "racer-request-binding")
-                        .unwrap()
-                        .value = protocol::binary(&[0; 32]).into_bytes()
-                }
-                "path" => {
-                    head.headers
-                        .iter_mut()
-                        .find(|h| h.name == "racer-response-path")
-                        .unwrap()
-                        .value =
-                        protocol::nodes(&[signers[0].node().clone(), signers[2].node().clone()])
-                            .unwrap()
-                            .into_bytes()
-                }
-                _ => protocol::push(&mut head, "racer-unknown", "1"),
-            }
-            response = ForwardedHead {
-                original: Arc::new(signers[2].sign(head).unwrap()),
-                hops: vec![],
-            };
-        }
-        if attack == "deadline" {
-            // The binding retains its signed monotonic deadline; scope changes
-            // cannot make a stale head eligible for reverse forwarding.
-            let clock = racer_io::SimClock::new_at(
-                91,
-                Instant::now() + Duration::from_secs(60),
-                std::time::SystemTime::now() + Duration::from_secs(60),
-            );
-            let environment = clock.ctx(0);
-            // The forwarder reads time from its own context, now the later one.
-            let b = Forwarding::new(Rc::new(signers[1].with_ctx(environment.clone())));
-            assert!(
-                b.forward_opaque(response, 0, &binding, signers[0].node())
-                    .is_err()
-            );
-        } else {
-            let result = b.forward_opaque(
-                response,
-                usize::from(attack == "length"),
-                &binding,
-                signers[0].node(),
-            );
-            assert_eq!(result.is_ok(), attack == "valid", "{attack}");
-        }
-        assert_eq!(admission.used(ResourceClass::Ciphertext), 0);
-    }
-}
-
 /// Per-operation cost of the peer request crypto path, the source of racer-dst's `[crypto]`
 /// `sign_ns` / `verify_ns` constants (`dst/costs.toml`). Run with
 /// `cargo test --release -p racer --lib peer_crypto_cost_benchmark -- --ignored --nocapture`.

@@ -311,15 +311,11 @@ mod world {
     }
 
     #[test]
-    /// Check pipe close errors, small-write atomicity, and empty splice behavior.
-    fn pipe_close_atomicity_and_empty_splice() {
+    /// Check pipe close errors and small-write atomicity.
+    fn pipe_close_and_atomicity() {
         let sim = SimOs::new();
         let (read, write) = sim.pipe(4096);
         let (read, write) = (read.into_sim().unwrap(), write.into_sim().unwrap());
-        let (socket, _peer) = sim.socket_pair();
-        let socket = socket.into_sim().unwrap();
-        assert_eq!(code(read.splice(&socket, 1)), libc::EAGAIN);
-        assert_eq!(read.splice(&socket, 0).unwrap(), 0);
         write.pipe_write(&[1; 4095]).unwrap();
         assert_eq!(code(write.pipe_write(&[2; 2])), libc::EAGAIN);
         assert_eq!(write.pipe_write(&[2; 4097]).unwrap(), 1);
@@ -328,7 +324,6 @@ mod world {
         assert_eq!(bytes[4095], 2);
         drop(write);
         assert_eq!(read.pipe_read(&mut bytes).unwrap(), 0);
-        assert_eq!(read.splice(&socket, 1).unwrap(), 0);
         let (read, write) = sim.pipe(4096);
         drop(read);
         let write = write.into_sim().unwrap();
@@ -1078,7 +1073,7 @@ mod network {
     }
 
     #[test]
-    /// Preserve wrapped queue prefixes across short reads, splice failures, and EOF.
+    /// Preserve wrapped queue prefixes across short reads and EOF.
     fn wrapped_stream_and_pipe_copies_preserve_short_io_and_errors() {
         let sim = SimOs::new();
         let (writer, reader) = sim.socket_pair();
@@ -1120,17 +1115,8 @@ mod network {
         assert_eq!(pipe_reader.pipe_read(&mut output).unwrap(), 7);
         assert_eq!(&output[..7], &[12, 13, 14, 15, 16, 17, 18]);
         assert_eq!(pipe_writer.pipe_write(&[24, 25, 26, 27]).unwrap(), 4);
-        sim.inject("send", Fault::Errno(libc::EPIPE)).unwrap();
-        assert_eq!(
-            pipe_reader.splice(&writer, 9).unwrap_err().raw_os_error(),
-            Some(libc::EPIPE)
-        );
-        sim.inject("splice", Fault::Short(6)).unwrap();
-        assert_eq!(pipe_reader.splice(&writer, 9).unwrap(), 6);
-        assert_eq!(reader.recv(&mut output).unwrap(), 6);
-        assert_eq!(&output[..6], &[19, 20, 21, 22, 23, 24]);
-        assert_eq!(pipe_reader.pipe_read(&mut output).unwrap(), 3);
-        assert_eq!(&output[..3], &[25, 26, 27]);
+        assert_eq!(pipe_reader.pipe_read(&mut output).unwrap(), 9);
+        assert_eq!(&output[..9], &[19, 20, 21, 22, 23, 24, 25, 26, 27]);
         assert_eq!(
             pipe_reader.pipe_read(&mut output).unwrap_err().kind(),
             io::ErrorKind::WouldBlock

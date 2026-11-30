@@ -627,7 +627,7 @@ fn production_aggregate_delivery_capacity() {
             }
             assert!(
                 Instant::now() < deadline,
-                "{pairs} pairs admitted only {active}/16 delivery pipes"
+                "{pairs} pairs admitted only {active}/16 deliveries"
             );
             thread::sleep(Duration::from_millis(5));
         }

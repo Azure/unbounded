@@ -44,6 +44,7 @@ use std::rc::Rc;
 pub mod catalog;
 pub mod checkpoint;
 pub mod holds;
+pub mod layout;
 mod pages;
 
 pub struct Store {
@@ -602,7 +603,8 @@ pub struct StoreWriter {
 /// Why a dirty page write failed, for `racer_dirty_discard_reasons_total`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WriteFailure {
-    /// No free segment slot was available after reclamation.
+    /// No free segment slot was available after reclamation, or the
+    /// filesystem holding a sparse slab file was full.
     NoSpace,
     /// No index entry was available after reclamation.
     IndexFull,
@@ -614,6 +616,7 @@ pub(crate) enum WriteFailure {
 impl WriteFailure {
     pub(crate) fn classify(error: Error) -> Self {
         match error {
+            Error::Os(libc::ENOSPC) => Self::NoSpace,
             Error::Io | Error::Os(_) => Self::Io,
             _ => Self::Other,
         }

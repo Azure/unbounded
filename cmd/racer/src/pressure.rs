@@ -72,7 +72,8 @@ impl PressureLevel {
 pub(crate) struct MemorySample {
     /// cgroup `memory.current` in bytes.
     pub(crate) current: Option<u64>,
-    /// Smaller of `memory.high` and `memory.max`, ignoring unset (`max`) values.
+    /// Smallest `memory.high` or `memory.max` on the cgroup or any ancestor,
+    /// ignoring unset (`max`) values. `current` is read from the same cgroup.
     pub(crate) limit: Option<u64>,
     /// PSI `some avg10` from `memory.pressure`, in percent.
     pub(crate) some_avg10: Option<f64>,
@@ -156,22 +157,29 @@ fn read_small(path: &Path) -> Option<String> {
     fs::read_to_string(path).ok()
 }
 
-/// Read one sample from `cgroup` (may be None) and `statm`.
-pub(crate) fn read_sample(cgroup: Option<&Path>, statm: &Path, page_size: u64) -> MemorySample {
+/// The cgroup directory and its ancestors up to the mount, leaf first.
+pub(crate) fn cgroup_chain(leaf: &Path, mount: &Path) -> Vec<PathBuf> {
+    leaf.ancestors()
+        .take_while(|path| path.starts_with(mount))
+        .map(Path::to_path_buf)
+        .collect()
+}
+
+/// Read one sample from `chain` (the cgroup first, then its ancestors; empty
+/// when unknown) and `statm`. The tightest limit on any level applies, and
+/// utilization is measured on the cgroup that sets it; PSI is the leaf's.
+pub(crate) fn read_sample(chain: &[PathBuf], statm: &Path, page_size: u64) -> MemorySample {
     let mut sample = MemorySample {
         resident: read_small(statm).and_then(|text| parse_statm_resident(&text, page_size)),
         ..MemorySample::default()
     };
-    if let Some(dir) = cgroup {
-        sample.current = read_small(&dir.join("memory.current")).and_then(|t| parse_u64(&t));
-        let high = read_small(&dir.join("memory.high")).and_then(|t| parse_limit(&t).ok()?);
-        let max = read_small(&dir.join("memory.max")).and_then(|t| parse_limit(&t).ok()?);
-        sample.limit = match (high, max) {
-            (Some(h), Some(m)) => Some(h.min(m)),
-            (h, m) => h.or(m),
-        };
+    if let Some(leaf) = chain.first() {
+        let tightest = crate::sizing::tightest_limit(chain, true, read_small);
+        let measured = tightest.as_ref().map_or(leaf.as_path(), |(_, dir)| dir);
+        sample.limit = tightest.as_ref().map(|(limit, _)| *limit);
+        sample.current = read_small(&measured.join("memory.current")).and_then(|t| parse_u64(&t));
         sample.some_avg10 =
-            read_small(&dir.join("memory.pressure")).and_then(|t| parse_psi_some_avg10(&t));
+            read_small(&leaf.join("memory.pressure")).and_then(|t| parse_psi_some_avg10(&t));
     }
     sample
 }
@@ -235,7 +243,7 @@ impl SharedPressure {
 /// Periodic sampler and classifier. Owned by exactly one thread.
 #[derive(Debug)]
 pub(crate) struct PressureMonitor {
-    root: Option<PathBuf>,
+    chain: Vec<PathBuf>,
     statm: PathBuf,
     page_size: u64,
     interval: Duration,
@@ -248,27 +256,23 @@ pub(crate) struct PressureMonitor {
 impl PressureMonitor {
     /// Monitor this process using the discovered cgroup v2 directory.
     pub(crate) fn new(shared: SharedPressure) -> Self {
-        Self::with_paths(
-            discover_cgroup_dir(),
-            PathBuf::from(PROC_SELF_STATM),
-            shared,
-        )
+        let chain = discover_cgroup_dir()
+            .map(|leaf| cgroup_chain(&leaf, Path::new(CGROUP_MOUNT)))
+            .unwrap_or_default();
+        Self::with_paths(chain, PathBuf::from(PROC_SELF_STATM), shared)
     }
 
-    /// Monitor explicit paths; `root` is the cgroup directory, if known.
-    pub(crate) fn with_paths(
-        root: Option<PathBuf>,
-        statm: PathBuf,
-        shared: SharedPressure,
-    ) -> Self {
-        let interval = if root.is_some() {
+    /// Monitor explicit paths; `chain` is the cgroup directory then its
+    /// ancestors, or empty when unknown.
+    pub(crate) fn with_paths(chain: Vec<PathBuf>, statm: PathBuf, shared: SharedPressure) -> Self {
+        let interval = if !chain.is_empty() {
             SAMPLE_INTERVAL
         } else {
             UNAVAILABLE_INTERVAL
         };
         shared.store(PressureLevel::Normal);
         Self {
-            root,
+            chain,
             statm,
             page_size: page_size(),
             interval,
@@ -284,7 +288,7 @@ impl PressureMonitor {
         if self.next.is_some_and(|next| now < next) {
             return None;
         }
-        let sample = read_sample(self.root.as_deref(), &self.statm, self.page_size);
+        let sample = read_sample(&self.chain, &self.statm, self.page_size);
         // Degrade to Normal and back off when no cgroup signal is readable.
         self.interval = if sample.has_cgroup_signal() {
             SAMPLE_INTERVAL
@@ -606,26 +610,55 @@ mod tests {
             "some avg10=3.00 avg60=0 avg300=0 total=1\n",
         );
         dir.write("statm", "10 2 0 0 0 0 0\n");
-        let s = read_sample(Some(&dir.0), &dir.0.join("statm"), 4096);
+        let s = read_sample(std::slice::from_ref(&dir.0), &dir.0.join("statm"), 4096);
         assert_eq!(s.current, Some(800));
         assert_eq!(s.limit, Some(1000));
         assert_eq!(s.some_avg10, Some(3.0));
         assert_eq!(s.resident, Some(8192));
         dir.write("memory.high", "max\n");
         assert_eq!(
-            read_sample(Some(&dir.0), &dir.0.join("statm"), 4096).limit,
+            read_sample(std::slice::from_ref(&dir.0), &dir.0.join("statm"), 4096).limit,
             Some(2000)
         );
         dir.write("memory.max", "max\n");
         assert_eq!(
-            read_sample(Some(&dir.0), &dir.0.join("statm"), 4096).limit,
+            read_sample(std::slice::from_ref(&dir.0), &dir.0.join("statm"), 4096).limit,
             None
         );
         dir.write("memory.max", "garbage\n");
         assert_eq!(
-            read_sample(Some(&dir.0), &dir.0.join("statm"), 4096).limit,
+            read_sample(std::slice::from_ref(&dir.0), &dir.0.join("statm"), 4096).limit,
             None
         );
+    }
+
+    #[test]
+    fn ancestor_limit_applies_and_measures_its_own_usage() {
+        let dir = Scratch::new("ancestor");
+        let leaf = dir.0.join("leaf");
+        fs::create_dir_all(&leaf).unwrap();
+        fs::write(leaf.join("memory.current"), "100\n").unwrap();
+        fs::write(leaf.join("memory.max"), "max\n").unwrap();
+        fs::write(leaf.join("memory.pressure"), "some avg10=7.00\n").unwrap();
+        dir.write("memory.current", "900\n");
+        dir.write("memory.high", "1000\n");
+        let chain = cgroup_chain(&leaf, &dir.0);
+        assert_eq!(chain, vec![leaf.clone(), dir.0.clone()]);
+        let s = read_sample(&chain, &dir.0.join("statm"), 4096);
+        assert_eq!(
+            (s.limit, s.current, s.some_avg10),
+            (Some(1000), Some(900), Some(7.0))
+        );
+        // A tighter leaf limit wins and is measured on the leaf.
+        fs::write(leaf.join("memory.max"), "500\n").unwrap();
+        let s = read_sample(&chain, &dir.0.join("statm"), 4096);
+        assert_eq!((s.limit, s.current), (Some(500), Some(100)));
+        // No limit anywhere: usage is the leaf's and utilization is unknown.
+        fs::write(leaf.join("memory.max"), "max\n").unwrap();
+        dir.write("memory.high", "max\n");
+        let s = read_sample(&chain, &dir.0.join("statm"), 4096);
+        assert_eq!((s.limit, s.current), (None, Some(100)));
+        assert_eq!(read_sample(&[], &dir.0.join("statm"), 4096).current, None);
     }
 
     #[test]
@@ -635,7 +668,7 @@ mod tests {
         dir.write("memory.max", "1000\n");
         let shared = SharedPressure::default();
         let mut monitor =
-            PressureMonitor::with_paths(Some(dir.0.clone()), dir.0.join("statm"), shared.clone());
+            PressureMonitor::with_paths(vec![dir.0.clone()], dir.0.join("statm"), shared.clone());
         let t0 = Instant::now();
         assert_eq!(monitor.poll(t0), None);
         assert_eq!(monitor.last_sample().unwrap().current, Some(500));
@@ -658,7 +691,7 @@ mod tests {
         let shared = SharedPressure::default();
         shared.store(Critical);
         let mut monitor = PressureMonitor::with_paths(
-            Some(dir.0.join("absent")),
+            vec![dir.0.join("absent")],
             dir.0.join("statm"),
             shared.clone(),
         );
@@ -668,7 +701,7 @@ mod tests {
         assert_eq!(monitor.level(), Normal);
         assert_eq!(monitor.interval(), UNAVAILABLE_INTERVAL);
         assert_eq!(monitor.poll(t0 + SAMPLE_INTERVAL * 5), None);
-        let mut none = PressureMonitor::with_paths(None, dir.0.join("statm"), shared);
+        let mut none = PressureMonitor::with_paths(Vec::new(), dir.0.join("statm"), shared);
         assert_eq!(none.interval(), UNAVAILABLE_INTERVAL);
         assert_eq!(none.poll(t0), None);
         assert_eq!(none.last_sample().unwrap(), &MemorySample::default());

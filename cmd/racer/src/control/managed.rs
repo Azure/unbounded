@@ -29,8 +29,9 @@ pub trait ClusterControl: Send + Sync + 'static {
     /// Shared, discovery-refreshed elected endpoint set.
     fn endpoints(&self) -> crate::control::rest::DiscoveredEndpoints;
 
-    /// Enqueue a Pod report of shares and rails; must not block the caller.
-    fn report(&self, shares: u32, rails: Vec<racer_wire::control::RailMapping>);
+    /// Enqueue a Pod report of usable disk cache bytes and rails; must not
+    /// block the caller.
+    fn report(&self, capacity_bytes: u64, rails: Vec<racer_wire::control::RailMapping>);
 }
 
 /// Cluster state returned once cluster control has initialized or joined it.
@@ -128,7 +129,7 @@ fn start_with(
     let reporter = control.clone();
     let managed = Managed {
         endpoints: control.endpoints(),
-        report: std::sync::Arc::new(move |shares, rails| reporter.report(shares, rails)),
+        report: std::sync::Arc::new(move |capacity, rails| reporter.report(capacity, rails)),
         block_devices: bootstrapped.block_devices,
     };
     adopt(config, bootstrapped.cluster, managed)
@@ -522,7 +523,7 @@ mod tests {
     struct Scripted {
         results: std::sync::Mutex<Vec<std::result::Result<Bootstrapped, BootstrapError>>>,
 
-        reports: std::sync::Mutex<Vec<(u32, usize)>>,
+        reports: std::sync::Mutex<Vec<(u64, usize)>>,
 
         endpoints: crate::control::rest::DiscoveredEndpoints,
     }
@@ -546,8 +547,11 @@ mod tests {
             self.endpoints.clone()
         }
 
-        fn report(&self, shares: u32, rails: Vec<racer_wire::control::RailMapping>) {
-            self.reports.lock().unwrap().push((shares, rails.len()));
+        fn report(&self, capacity_bytes: u64, rails: Vec<racer_wire::control::RailMapping>) {
+            self.reports
+                .lock()
+                .unwrap()
+                .push((capacity_bytes, rails.len()));
         }
     }
 

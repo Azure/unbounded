@@ -29,7 +29,6 @@ mod peer_copies;
 mod persist_policy;
 mod prefetch;
 mod remote;
-mod spill;
 
 pub(crate) fn page(byte: u8) -> crate::memory::PageResult {
     use crate::memory::CiphertextBytes;

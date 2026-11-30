@@ -95,14 +95,6 @@ pub enum Op {
         path: *const libc::c_char,
         mode: u32,
     },
-    Splice {
-        fd_in: RawFd,
-        off_in: i64,
-        fd_out: RawFd,
-        off_out: i64,
-        len: u32,
-        flags: u32,
-    },
     Cancel {
         target: u64,
     },
@@ -130,7 +122,6 @@ impl Op {
             Self::RenameAt { .. } => "rename",
             Self::UnlinkAt { .. } => "unlink",
             Self::MkdirAt { .. } => "mkdir",
-            Self::Splice { .. } => "splice",
             Self::Cancel { .. } => "cancel",
         }
     }
@@ -243,16 +234,6 @@ impl Op {
                 .mode(mode)
                 .build()
                 .flags(async_),
-            Self::Splice {
-                fd_in,
-                off_in,
-                fd_out,
-                off_out,
-                len,
-                flags,
-            } => opcode::Splice::new(fd(fd_in), off_in, fd(fd_out), off_out, len)
-                .flags(flags)
-                .build(),
             Self::Cancel { target } => opcode::AsyncCancel::new(target).build(),
         }
     }

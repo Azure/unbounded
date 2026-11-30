@@ -136,8 +136,8 @@ impl Hold {
     }
 }
 
-/// Default hold cap, as a percentage of page slots and segments.
-pub const DEFAULT_HOLD_PERCENT: usize = 50;
+/// Hold cap, as a percentage of page slots and segments.
+pub const HOLD_PERCENT: usize = 50;
 
 pub(super) struct Holds {
     pub entries: HashMap<ObjectVersion, Hold>,
@@ -147,7 +147,6 @@ pub(super) struct Holds {
     pub members: usize,
     pub segments: Option<Rc<Segments>>,
     pub free_reserve: usize,
-    pub percent: usize,
     /// Origin of disk index deadlines.
     base: Instant,
 }
@@ -161,7 +160,6 @@ impl Holds {
             members: 0,
             segments: None,
             free_reserve: 1,
-            percent: DEFAULT_HOLD_PERCENT,
         }
     }
 

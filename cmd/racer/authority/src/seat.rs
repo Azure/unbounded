@@ -114,6 +114,7 @@ pub fn apply_primary(
             .and_then(|v| v.parse().ok())
             .unwrap_or(30),
         endpoint,
+        reads_capacity: reads_capacity(obs, shared.primary.borrow().reads_capacity),
     };
     *shared.primary.borrow_mut() = view;
     let list = parse_endpoints(a.get(annotations::ENDPOINTS));
@@ -123,6 +124,19 @@ pub fn apply_primary(
     }
     shared.primary_lease.notify();
     shared.changed.notify();
+}
+
+/// Whether the holder of the primary Lease `obs` reads `capacity_bytes` in
+/// Pod reports. A vacant Lease, as after a release, keeps the `previous`
+/// answer, so a handover between such primaries leaves reports as they are.
+fn reads_capacity(obs: &LeaseObservation, previous: bool) -> bool {
+    let a = &obs.annotations;
+    match obs.spec.holder.as_deref() {
+        Some(holder) if !holder.is_empty() => a
+            .get(annotations::READS_CAPACITY)
+            .is_some_and(|uid| !uid.is_empty() && a.get(annotations::HOLDER_UID) == Some(uid)),
+        _ => previous,
+    }
 }
 
 /// Seat count used before any primary has written one.
@@ -1009,6 +1023,32 @@ mod tests {
             election::seat_to_claim(&views, 3, "other-node", "new-pod/nonce"),
             None
         );
+    }
+
+    /// Only a holder that set the annotation to its own UID reads capacity:
+    /// an older primary taking over keeps the annotation of its predecessor.
+    #[test]
+    fn reads_capacity_follows_the_holder() {
+        let mut obs = LeaseObservation::default();
+        obs.spec.holder = Some("new".into());
+        obs.annotations
+            .insert(annotations::HOLDER_UID.into(), "u1".into());
+        assert!(!reads_capacity(&obs, true));
+        obs.annotations
+            .insert(annotations::READS_CAPACITY.into(), "u1".into());
+        assert!(reads_capacity(&obs, false));
+        // An older primary claims: new holder UID, stale annotation.
+        obs.spec.holder = Some("old".into());
+        obs.annotations
+            .insert(annotations::HOLDER_UID.into(), "u2".into());
+        assert!(!reads_capacity(&obs, true));
+        // Vacant: unchanged.
+        obs.spec.holder = None;
+        obs.annotations.clear();
+        assert!(reads_capacity(&obs, true));
+        assert!(!reads_capacity(&obs, false));
+        obs.spec.holder = Some(String::new());
+        assert!(reads_capacity(&obs, true));
     }
 
     #[test]

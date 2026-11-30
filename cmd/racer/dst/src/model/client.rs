@@ -64,7 +64,6 @@ impl<'s> Model<'s> {
             window_pages: range.window_pages.max(1),
             sealed: false,
             passthrough: false,
-            spill: range.spill,
             budget: PageBudget::Client {
                 deadline: self.instant(now + self.spec.read_timeout),
             },
@@ -166,25 +165,8 @@ impl<'s> Model<'s> {
                 };
                 self.engine.at(now + costs.cpu_request_ns, answer(input));
             }
-            Win::Hold { id, .. } => {
-                self.report.counters.spill_holds += 1;
-                let at = self.fabric.disk_write(now, node, 0);
-                let input = window::Input::Held {
-                    id,
-                    result: Ok(id.0),
-                };
-                self.engine.at(at, answer(input));
-            }
-            // The held page is persisted when the node already stores it; otherwise the spill
-            // fill fails and the window fills the page directly.
-            Win::SpillFill { id, page } => {
-                let ok = self.nodes[node as usize].stored.contains(&key(page));
-                let at = self.fabric.disk_write(now, node, self.spec.page_bytes);
-                self.engine
-                    .at(at, answer(window::Input::SpillFilled { id, ok }));
-            }
             Win::Fetch { .. } => self.violation(format!("node {node} leaked a window fetch")),
-            Win::Release(_) | Win::Discard(_) => {}
+            Win::Discard(_) => {}
         }
     }
 

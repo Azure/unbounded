@@ -219,7 +219,6 @@ pub fn range_deadline() -> Scenario {
     const NODES: u32 = 32;
     let range = Some(RangeRead {
         window_pages: 4,
-        spill: 4,
         leased: true,
     });
     let spec = ModelSpec {
@@ -238,14 +237,13 @@ pub fn range_deadline() -> Scenario {
 }
 
 /// Range reads through `ReadWindow`: 32 nodes read one
-/// cold object as a range through windows of 4 pages with 4 spill pages, then read it again
+/// cold object as a range through windows of 4 pages, then read it again
 /// 1 s later from their local copies. Every page is delivered in order, origin traffic stays
 /// per owner, and the second pass reads from disk.
 pub fn range_readers() -> Scenario {
     const NODES: u32 = 32;
     let range = Some(RangeRead {
         window_pages: 4,
-        spill: 4,
         leased: true,
     });
     let spec = ModelSpec {
@@ -334,7 +332,6 @@ pub fn faults() -> Scenario {
     const NODES: u32 = 32;
     let range = Some(RangeRead {
         window_pages: 4,
-        spill: 0,
         leased: false,
     });
     let spec = ModelSpec {

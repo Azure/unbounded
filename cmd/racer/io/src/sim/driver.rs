@@ -343,8 +343,7 @@ fn op_bytes(op: &Op) -> u64 {
         Op::Read { len, .. }
         | Op::Write { len, .. }
         | Op::Recv { len, .. }
-        | Op::Send { len, .. }
-        | Op::Splice { len, .. } => u64::from(len),
+        | Op::Send { len, .. } => u64::from(len),
         Op::Readv { iov, count, .. } | Op::Writev { iov, count, .. } => iovecs(iov, count),
         // SAFETY: as above.
         Op::RecvMsg { msg, .. } => unsafe { iovecs((*msg).msg_iov, (*msg).msg_iovlen as u32) },
@@ -415,7 +414,6 @@ impl Pending {
                 | Op::Poll { .. }
                 | Op::Accept { .. }
                 | Op::Connect { .. }
-                | Op::Splice { .. }
         )
     }
 
@@ -615,13 +613,6 @@ impl Pending {
                         .path(view.as_deref(), c_path(self.paths[0].as_ref().unwrap()))?;
                 os.unlink(&path)?;
                 Ok(0)
-            }
-            Op::Splice {
-                fd_in, fd_out, len, ..
-            } => {
-                let pipe = handle(fd_in)?;
-                let socket = handle(fd_out)?;
-                count(pipe.splice(&socket, (len as usize).min(limit))?)
             }
             Op::Cancel { .. } => Err(errno(libc::EINVAL)),
         }
