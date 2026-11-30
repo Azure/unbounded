@@ -693,6 +693,7 @@ mod safety {
                 cryptos[1].encrypt(
                     page,
                     racer_wire::object::PageSize::DEFAULT,
+                    crate::model::PageCipher::Xaes256Gcm,
                     plain,
                     output,
                     &f.scope,

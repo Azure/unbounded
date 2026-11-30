@@ -20,6 +20,7 @@ import metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 // +kubebuilder:validation:XValidation:rule="size(self.metadata.name) <= 82",message="name must fit the canonical Unix socket path"
 // +kubebuilder:validation:XValidation:rule="self.metadata.name.matches('^[^.]{1,63}([.][^.]{1,63})*$')",message="each name label must be at most 63 characters"
 // +kubebuilder:validation:XValidation:rule="(has(self.spec) && has(self.spec.origin)) == (has(oldSelf.spec) && has(oldSelf.spec.origin))",message="spec.origin cannot be added or removed; create a new ClusterCache to change the origin"
+// +kubebuilder:validation:XValidation:rule="(has(self.spec) && has(self.spec.encryption) && self.spec.encryption == 'Disabled') == (has(oldSelf.spec) && has(oldSelf.spec.encryption) && oldSelf.spec.encryption == 'Disabled')",message="spec.encryption cannot be changed; create a new ClusterCache to change it"
 type ClusterCache struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`
@@ -73,7 +74,26 @@ type ClusterCacheSpec struct {
 	// restricts client pods that use this cache to matching nodes.
 	// +optional
 	NodeSelector *metav1.LabelSelector `json:"nodeSelector,omitempty"`
+
+	// Encryption controls whether Racer encrypts this cache's pages. Disabled
+	// saves the CPU spent on encryption: pages are still authenticated, so
+	// tampering is detected, but they are stored on disk and sent between
+	// nodes in cleartext. Encryption is fixed at creation. When unset,
+	// Enabled.
+	// +optional
+	Encryption Encryption `json:"encryption,omitempty"`
 }
+
+// Encryption selects whether a cache's pages are encrypted.
+// +kubebuilder:validation:Enum=Enabled;Disabled
+type Encryption string
+
+const (
+	// EncryptionEnabled encrypts and authenticates pages.
+	EncryptionEnabled Encryption = "Enabled"
+	// EncryptionDisabled only authenticates pages.
+	EncryptionDisabled Encryption = "Disabled"
+)
 
 // PassthroughRoute selects which node's origin serves a passthrough read.
 // +kubebuilder:validation:Enum=Peers;Local

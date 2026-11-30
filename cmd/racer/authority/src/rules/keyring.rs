@@ -831,6 +831,7 @@ pub(crate) mod tests {
             client_socket: client,
             priority: wire::DEFAULT_PRIORITY,
             mode: wire::CacheMode::Cached,
+            encrypted: true,
             origin: None,
             origin_socket: origin,
         }

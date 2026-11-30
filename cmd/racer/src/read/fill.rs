@@ -1131,8 +1131,16 @@ impl Fill {
     ) -> Result<super::sealed::Fetched> {
         use super::sealed::Fetched;
         // Verified memory, and pages another reader already authenticates,
-        // keep the plaintext path: the bytes are on the CPU anyway.
-        if self.cached_page(&page, scope)?.is_some() {
+        // keep the plaintext path: the bytes are on the CPU anyway. So do
+        // unencrypted pages, which offloaded decryption would corrupt.
+        if self.cached_page(&page, scope)?.is_some()
+            || self
+                .dependencies
+                .memory
+                .availability()
+                .page_cipher(&page.version.object.cache)
+                != crate::model::PageCipher::Xaes256Gcm
+        {
             return self
                 .acquire(page, membership, context, scope, budget)
                 .await
@@ -2165,6 +2173,10 @@ impl Fill {
                 self.dependencies.crypto.encrypt(
                     page.clone(),
                     origin.page_size,
+                    self.dependencies
+                        .memory
+                        .availability()
+                        .page_cipher(&page.version.object.cache),
                     origin.plaintext,
                     ciphertext,
                     scope,
@@ -2922,6 +2934,10 @@ impl Fill {
                 self.dependencies.crypto.encrypt(
                     page.clone(),
                     origin.page_size,
+                    self.dependencies
+                        .memory
+                        .availability()
+                        .page_cipher(&page.version.object.cache),
                     origin.plaintext,
                     ciphertext,
                     scope,

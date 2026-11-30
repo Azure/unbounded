@@ -661,6 +661,7 @@ pub(super) fn definition() -> racer_wire::control::CacheDefinition {
         origin_socket,
         priority: racer_wire::control::DEFAULT_PRIORITY,
         mode: racer_wire::control::CacheMode::Cached,
+        encrypted: true,
         origin: None,
     }
 }
@@ -2582,6 +2583,7 @@ fn removal_publication_finishes_locally_after_controller_disappears() {
         origin_socket: "/run/racer/keep/origin/socket".into(),
         priority: racer_wire::control::DEFAULT_PRIORITY,
         mode: racer_wire::control::CacheMode::Cached,
+        encrypted: true,
         origin: None,
     };
     *fixture.publication.lock().unwrap() =
@@ -3583,6 +3585,7 @@ fn real_control_bootstrap_recovery_publication_readiness_and_shutdown() {
     let mut accepted = runtime.crypto.execute(
         crate::security::CryptoInput::Encrypt {
             page_size: racer_wire::object::PageSize::DEFAULT,
+            cipher: crate::model::PageCipher::Xaes256Gcm,
             page,
             plaintext,
             ciphertext: crate::memory::fixture_encrypt_output(&runtime.admission, ciphertext),

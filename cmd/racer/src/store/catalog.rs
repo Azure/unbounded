@@ -3222,6 +3222,7 @@ mod priority_tests {
             origin_socket: "/origin".into(),
             priority,
             mode: racer_wire::control::CacheMode::Cached,
+            encrypted: true,
             origin: None,
         }
     }

@@ -53,6 +53,17 @@ spec:
           spec:
             description: Spec configures optional cache features.
             properties:
+              encryption:
+                description: |-
+                  Encryption controls whether Racer encrypts this cache's pages. Disabled
+                  saves the CPU spent on encryption: pages are still authenticated, so
+                  tampering is detected, but they are stored on disk and sent between
+                  nodes in cleartext. Encryption is fixed at creation. When unset,
+                  Enabled.
+                enum:
+                - Enabled
+                - Disabled
+                type: string
               nodeSelector:
                 description: |-
                   NodeSelector selects, by Node labels, the Racer nodes that store, serve,
@@ -294,5 +305,10 @@ spec:
             to change the origin
           rule: (has(self.spec) && has(self.spec.origin)) == (has(oldSelf.spec) &&
             has(oldSelf.spec.origin))
+        - message: spec.encryption cannot be changed; create a new ClusterCache to
+            change it
+          rule: (has(self.spec) && has(self.spec.encryption) && self.spec.encryption
+            == 'Disabled') == (has(oldSelf.spec) && has(oldSelf.spec.encryption) &&
+            oldSelf.spec.encryption == 'Disabled')
     served: true
     storage: true

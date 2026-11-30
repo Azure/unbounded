@@ -19,6 +19,8 @@ pub struct CacheInfo {
     /// spec.origin as written; None when unset. Parsed by `build` like
     /// passthrough, so an invalid origin fails the catalog.
     pub origin: Option<Value>,
+    /// spec.encryption is Disabled.
+    pub encryption_disabled: bool,
     /// spec.nodeSelector as written; None when unset. Parsed by `build` so an
     /// invalid selector drops only this cache.
     pub node_selector: Option<Value>,
@@ -35,6 +37,8 @@ impl CacheInfo {
                 .filter(|p| !p.is_null())
                 .cloned(),
             origin: v.pointer("/spec/origin").filter(|o| !o.is_null()).cloned(),
+            encryption_disabled: v.pointer("/spec/encryption").and_then(Value::as_str)
+                == Some("Disabled"),
             node_selector: v
                 .pointer("/spec/nodeSelector")
                 .filter(|p| !p.is_null())
@@ -263,6 +267,7 @@ pub fn build(caches: &[CacheInfo]) -> Result<Catalog, wire::Error> {
             origin_socket: origin,
             priority: priority as u16,
             mode: mode(c.passthrough.as_ref())?,
+            encrypted: !c.encryption_disabled,
             origin: origin_definition(c.origin.as_ref())?,
         });
         if let Some(s) = selector {
@@ -289,6 +294,7 @@ mod tests {
             priority: None,
             passthrough: None,
             origin: None,
+            encryption_disabled: false,
             node_selector: None,
         }
     }
@@ -405,6 +411,23 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn encryption_maps_to_definition() {
+        let u = "11111111-1111-4111-8111-111111111111";
+        let parse = |spec: Value| {
+            let info = CacheInfo::from_json(
+                &serde_json::json!({"metadata":{"uid":u,"name":"a"},"spec":spec}),
+            );
+            build(&[info]).unwrap().caches[0].encrypted
+        };
+        assert!(parse(serde_json::json!({})));
+        assert!(parse(serde_json::json!({"encryption":"Enabled"})));
+        assert!(!parse(serde_json::json!({"encryption":"Disabled"})));
+        // Anything else keeps the safe default.
+        assert!(parse(serde_json::json!({"encryption":"disabled"})));
+        assert!(parse(serde_json::json!({"encryption":false})));
     }
 
     #[test]

@@ -50,7 +50,8 @@ another fetch.
   for S3. vLLM and
   containerd have their own integrations.
 - **Encrypted and verified data.** Pages are encrypted and authenticated with
-  a per-cache key between nodes and on disk. Nodes sign their requests. The
+  a per-cache key between nodes and on disk, unless a cache turns encryption
+  off. Nodes sign their requests. The
   SDK holds back the last byte of each range until Racer confirms the whole
   range arrived intact. Data streams to the app as it arrives, so an app
   that needs all-or-nothing input should wait for the read to complete

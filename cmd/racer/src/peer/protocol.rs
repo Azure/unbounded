@@ -1478,7 +1478,7 @@ pub(crate) mod tests {
         for value in [
             None,
             Some("0"),
-            Some("2"),
+            Some("3"),
             Some("01"),
             Some("4294967296"),
             Some("invalid"),

@@ -596,6 +596,9 @@ mod definitions {
         /// Whether nodes retain this cache's pages and metadata.
         pub mode: CacheMode,
 
+        /// Whether pages are encrypted. When false they are only authenticated.
+        pub encrypted: bool,
+
         /// Object origin the dataplane reads directly. None keeps the cache's
         /// origin Unix socket as the only origin.
         pub origin: Option<crate::control::OriginDefinition>,
@@ -1358,6 +1361,11 @@ mod codec {
         #[serde(default, skip_serializing_if = "ModeDto::is_cached")]
         mode: ModeDto,
 
+        // Optional and omitted unless true, so encrypted caches keep their
+        // canonical bytes and older parsers still accept them.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        unencrypted: bool,
+
         // Optional and omitted when absent, so caches without an origin keep
         // their canonical bytes.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1652,6 +1660,7 @@ mod codec {
                     origin_socket: c.origin_socket.into(),
                     priority: c.priority,
                     mode: c.mode.into(),
+                    encrypted: !c.unencrypted,
                     origin: c.origin.map(OriginDto::into_definition).transpose()?,
                 })
             })
@@ -1708,6 +1717,7 @@ mod codec {
                     .into(),
                 priority: c.priority,
                 mode: c.mode.into(),
+                unencrypted: !c.encrypted,
                 origin: c
                     .origin
                     .as_ref()
@@ -2551,6 +2561,34 @@ mod codec {
                 assert!(decode_publication(bad.as_bytes()).is_err(), "{to}");
             }
             assert!(decode_publication(good.as_bytes()).is_ok());
+        }
+
+        #[test]
+        fn cache_encryption_round_trip_and_omission() {
+            let raw = fixture("publication.json");
+            let p = decode_publication(&raw).unwrap();
+            assert!(p.caches.iter().all(|c| c.encrypted));
+            let base_bytes = encode_publication(&p).unwrap();
+            assert!(
+                !String::from_utf8(base_bytes.clone())
+                    .unwrap()
+                    .contains("unencrypted")
+            );
+            let mut next = p.clone();
+            next.caches[0].encrypted = false;
+            let b = encode_publication(&next).unwrap();
+            assert!(
+                String::from_utf8(b.clone())
+                    .unwrap()
+                    .contains(",\"unencrypted\":true")
+            );
+            assert_eq!(decode_publication(&b).unwrap().caches, next.caches);
+            assert_ne!(
+                content_hashes(&next).unwrap().0,
+                content_hashes(&p).unwrap().0
+            );
+            next.caches[0].encrypted = true;
+            assert_eq!(encode_publication(&next).unwrap(), base_bytes);
         }
 
         /// Cache priority is required, bounded, and part of canonical content.

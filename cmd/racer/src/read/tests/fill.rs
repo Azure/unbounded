@@ -678,6 +678,7 @@ fn optional_persistence_owned_dirty_pressure_keeps_disk_share_order() {
         origin_socket: "/o".into(),
         priority,
         mode: racer_wire::control::CacheMode::Cached,
+        encrypted: true,
         origin: None,
     };
     let weigh = |under_priority, over_priority| {
@@ -2956,6 +2957,7 @@ mod pressure {
                 origin_socket: "/o".into(),
                 priority,
                 mode: racer_wire::control::CacheMode::Cached,
+                encrypted: true,
                 origin: None,
             };
             let weigh = |under_priority, over_priority| {
@@ -3409,6 +3411,7 @@ impl Fixture {
                 origin_socket,
                 priority: racer_wire::control::DEFAULT_PRIORITY,
                 mode: racer_wire::control::CacheMode::Cached,
+                encrypted: true,
                 origin: None,
             }],
             page_size: racer_wire::object::PageSize::DEFAULT,
@@ -3791,6 +3794,7 @@ pub(super) fn adapter_client(
                     origin_socket,
                     priority: racer_wire::control::DEFAULT_PRIORITY,
                     mode: racer_wire::control::CacheMode::Cached,
+                    encrypted: true,
                     origin: None,
                 }],
                 page_size: racer_wire::object::PageSize::DEFAULT,

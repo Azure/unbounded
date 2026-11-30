@@ -256,6 +256,7 @@ impl SubscriptionFixture {
             origin_socket,
             priority: racer_wire::control::DEFAULT_PRIORITY,
             mode: racer_wire::control::CacheMode::Cached,
+            encrypted: true,
             origin: None,
         };
         snapshots

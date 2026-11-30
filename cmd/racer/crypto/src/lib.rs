@@ -310,10 +310,42 @@ impl PageCipher {
         ciphertext: &[u8],
         tag: &[u8],
     ) -> Result<(), Error> {
-        use aes::cipher::{BlockCipherEncrypt, KeyInit};
         if tag.len() != TAG_LEN {
             return Err(Error(()));
         }
+        if ct_eq(&self.tag(nonce, aad, ciphertext)?[..], tag) {
+            Ok(())
+        } else {
+            Err(Error(()))
+        }
+    }
+
+    /// Write `plaintext` and an XAES-256-GCM tag computed over it as if it
+    /// were ciphertext, so [`Self::verify_tag`] accepts the stored body.
+    pub(crate) fn tag_plaintext(
+        &self,
+        nonce: &[u8; 24],
+        aad: &[u8],
+        plaintext: &[u8],
+        out: &mut [u8],
+    ) -> Result<(), Error> {
+        if out.len() != plaintext.len() + TAG_LEN {
+            return Err(Error(()));
+        }
+        let tag = self.tag(nonce, &[aad], plaintext)?;
+        let (body, tail) = out.split_at_mut(plaintext.len());
+        body.copy_from_slice(plaintext);
+        tail.copy_from_slice(&tag[..]);
+        Ok(())
+    }
+
+    fn tag(
+        &self,
+        nonce: &[u8; 24],
+        aad: &[&[u8]],
+        ciphertext: &[u8],
+    ) -> Result<Zeroizing<[u8; 16]>, Error> {
+        use aes::cipher::{BlockCipherEncrypt, KeyInit};
         let kx = self.derive_key(nonce)?;
         let aes = aes::Aes256::new((&*kx).into());
         // H = AES_K(0^128) keys GHASH.
@@ -362,11 +394,7 @@ impl PageCipher {
         for i in 0..16 {
             expected[i] = s[i] ^ j0[i];
         }
-        if ct_eq(&expected[..], tag) {
-            Ok(())
-        } else {
-            Err(Error(()))
-        }
+        Ok(expected)
     }
 }
 
@@ -1500,6 +1528,27 @@ pub mod identity {
                 .secret
                 .page_cipher
                 .seal(nonce, aad, input, out)
+                .map_err(|_| Error::CorruptRecord)
+        }
+
+        /// Like [`Self::seal_page`], but copy `input` unencrypted and append a
+        /// tag over it that [`Self::verify_page_tag`] accepts.
+        pub fn tag_page(
+            &self,
+            cache: &CacheId,
+            nonce: &[u8; 24],
+            aad: &[u8],
+            input: &[u8],
+            out: &mut [u8],
+        ) -> Result<()> {
+            self.bound_material(cache, self.id(), KeyPurpose::Page)?;
+            if !self.sealable {
+                return Err(Error::MissingKey);
+            }
+            self.entry
+                .secret
+                .page_cipher
+                .tag_plaintext(nonce, aad, input, out)
                 .map_err(|_| Error::CorruptRecord)
         }
 
@@ -3097,6 +3146,10 @@ pub mod identity {
             let nonce: [u8; 24] = hex_fixture(&"01".repeat(24));
             assert_eq!(
                 decrypt.seal_page(&cache, &nonce, b"aad", b"abc", &mut sealed),
+                Err(Error::MissingKey)
+            );
+            assert_eq!(
+                decrypt.tag_page(&cache, &nonce, b"aad", b"abc", &mut sealed),
                 Err(Error::MissingKey)
             );
             active

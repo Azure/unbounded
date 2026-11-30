@@ -637,6 +637,7 @@ mod tests {
             origin_socket: "/origin".into(),
             priority,
             mode: racer_wire::control::CacheMode::Cached,
+            encrypted: true,
             origin: None,
         };
         // "u" holds payload but is unpublished; "e" is published but empty.
@@ -688,6 +689,7 @@ mod tests {
             origin_socket: "/origin".into(),
             priority,
             mode: racer_wire::control::CacheMode::Cached,
+            encrypted: true,
             origin: None,
         };
         // Reference: a fresh full count over the current resident set.
@@ -783,6 +785,7 @@ mod tests {
             origin_socket: "/origin".into(),
             priority,
             mode: racer_wire::control::CacheMode::Cached,
+            encrypted: true,
             origin: None,
         };
         const CACHES: usize = 2000;
