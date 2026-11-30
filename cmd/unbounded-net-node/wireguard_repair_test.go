@@ -9,6 +9,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/vishvananda/netlink"
 	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
 
 	unboundednetnetlink "github.com/Azure/unbounded/internal/net/netlink"
@@ -18,6 +19,7 @@ type reconcileWireGuardClient struct {
 	device    *wgtypes.Device
 	deviceErr error
 	writes    int
+	closes    int
 }
 
 func (c *reconcileWireGuardClient) Device(string) (*wgtypes.Device, error) {
@@ -59,7 +61,54 @@ func (c *reconcileWireGuardClient) ConfigureDevice(_ string, cfg wgtypes.Config)
 	return nil
 }
 
-func (c *reconcileWireGuardClient) Close() error { return nil }
+func (c *reconcileWireGuardClient) Close() error {
+	c.closes++
+
+	return nil
+}
+
+func TestWireGuardTeardownClearsMeshManager(t *testing.T) {
+	originalList := listWireGuardLinks
+
+	t.Cleanup(func() { listWireGuardLinks = originalList })
+
+	listWireGuardLinks = func() ([]netlink.Link, error) { return nil, nil }
+
+	privateKey, err := wgtypes.GeneratePrivateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	client := &reconcileWireGuardClient{device: &wgtypes.Device{Name: "no-peer-wg"}}
+
+	manager := unboundednetnetlink.NewWireGuardManagerWithClient("no-peer-wg", client)
+	if err := manager.Configure(privateKey.String(), 51820, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	state := &wireGuardState{
+		linkManager:      unboundednetnetlink.NewLinkManager("no-peer-wg-does-not-exist"),
+		wireguardManager: manager,
+	}
+	cfg := &config{WireGuardPort: 51820}
+
+	if err := configureWireGuard(t.Context(), cfg, privateKey.String(), nil, nil, "local", nil, nil, nil,
+		nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, state, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	if state.wireguardManager != nil {
+		t.Fatal("successful teardown retained mesh WireGuard manager")
+	}
+
+	if client.closes != 1 {
+		t.Fatalf("mesh WireGuard manager closes = %d, want 1", client.closes)
+	}
+
+	if err := repairWireGuardDrift(state); err != nil {
+		t.Fatalf("unchanged repair inspected deleted mesh interface: %v", err)
+	}
+}
 
 func TestUnchangedReconcileRepairsWireGuardDrift(t *testing.T) {
 	fixture := newPoolPeeringProtocolFixture(t, false)
@@ -84,7 +133,27 @@ func TestUnchangedReconcileRepairsWireGuardDrift(t *testing.T) {
 	}
 
 	client.writes = 0
+	fixture.state.nodePodCIDRs = []string{"10.244.1.0/24", "fd00:1::/64"}
 	fixture.state.gatewayWireguardManagers = map[string]*unboundednetnetlink.WireGuardManager{"wg51821": manager}
+	fixture.state.gatewayLinkManagers = map[string]*unboundednetnetlink.LinkManager{"wg51821": unboundednetnetlink.NewLinkManager("wg51821")}
+
+	originalRepairLink := repairWireGuardLink
+
+	t.Cleanup(func() { repairWireGuardLink = originalRepairLink })
+
+	var (
+		linkRepairs int
+		linkErr     error
+		addresses   []string
+	)
+
+	repairWireGuardLink = func(_ *unboundednetnetlink.LinkManager, desired []string) error {
+		linkRepairs++
+
+		addresses = append([]string(nil), desired...)
+
+		return linkErr
+	}
 
 	if err := fixture.update(); err != nil {
 		t.Fatal(err)
@@ -112,6 +181,30 @@ func TestUnchangedReconcileRepairsWireGuardDrift(t *testing.T) {
 		t.Fatalf("drift repair writes = %d, want 1", client.writes)
 	}
 
+	if linkRepairs != 1 || !slices.Equal(addresses, []string{"10.244.1.1/32", "fd00:1::1/128"}) {
+		t.Fatalf("link repair calls=%d addresses=%v", linkRepairs, addresses)
+	}
+
+	linkErr = errors.New("link down or address missing")
+
+	if err := fixture.update(); err == nil {
+		t.Fatal("expected link/address repair failure")
+	}
+
+	if !fixture.state.dataplaneDirty {
+		t.Fatal("link/address repair failure did not mark dataplane dirty")
+	}
+
+	linkErr = nil
+
+	if err := fixture.update(); err != nil {
+		t.Fatal(err)
+	}
+
+	if fixture.configureCalls != 2 {
+		t.Fatalf("link repair dirty retry calls=%d, want 2", fixture.configureCalls)
+	}
+
 	client.deviceErr = errors.New("device unavailable")
 
 	if err := fixture.update(); err == nil {
@@ -128,8 +221,8 @@ func TestUnchangedReconcileRepairsWireGuardDrift(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if fixture.configureCalls != 2 {
-		t.Fatalf("dirty retry did not run full configuration: calls=%d", fixture.configureCalls)
+	if fixture.configureCalls != 3 {
+		t.Fatalf("device repair dirty retry calls=%d, want 3", fixture.configureCalls)
 	}
 
 	if fixture.state.dataplaneDirty {

@@ -52,12 +52,41 @@ func (state *wireGuardState) storeGatewayWireGuardManager(iface string, manager 
 	state.gatewayWireguardManagers[iface] = manager
 }
 
+type wireGuardDriftTarget struct {
+	manager   *unboundednetnetlink.WireGuardManager
+	link      *unboundednetnetlink.LinkManager
+	addresses []string
+}
+
+var repairWireGuardLink = func(link *unboundednetnetlink.LinkManager, addresses []string) error {
+	if _, _, err := link.SyncAddresses(addresses, false); err != nil {
+		return err
+	}
+
+	currentAddresses, err := link.GetAddresses()
+	if err != nil {
+		return err
+	}
+
+	for _, desired := range addresses {
+		if !slices.Contains(currentAddresses, desired) {
+			return fmt.Errorf("WireGuard address %s is not configured", desired)
+		}
+	}
+
+	return link.SetLinkUp()
+}
+
 func repairWireGuardDrift(state *wireGuardState) error {
 	state.mu.Lock()
 
-	managers := make([]*unboundednetnetlink.WireGuardManager, 0, 1+len(state.gatewayWireguardManagers))
+	desiredAddresses := wireGuardAddresses(state.nodePodCIDRs)
+
+	targets := make([]wireGuardDriftTarget, 0, 1+len(state.gatewayWireguardManagers))
 	if state.wireguardManager != nil {
-		managers = append(managers, state.wireguardManager)
+		targets = append(targets, wireGuardDriftTarget{
+			manager: state.wireguardManager, link: state.linkManager, addresses: desiredAddresses,
+		})
 	}
 
 	interfaces := make([]string, 0, len(state.gatewayWireguardManagers))
@@ -68,21 +97,52 @@ func repairWireGuardDrift(state *wireGuardState) error {
 	slices.Sort(interfaces)
 
 	for _, iface := range interfaces {
-		if manager := state.gatewayWireguardManagers[iface]; manager != nil {
-			managers = append(managers, manager)
+		manager := state.gatewayWireguardManagers[iface]
+		if manager != nil {
+			targets = append(targets, wireGuardDriftTarget{
+				manager: manager, link: state.gatewayLinkManagers[iface], addresses: desiredAddresses,
+			})
 		}
 	}
 	state.mu.Unlock()
 
 	var repairErrors []error
 
-	for _, manager := range managers {
-		if err := manager.RepairDrift(); err != nil {
+	for _, target := range targets {
+		if target.link == nil {
+			repairErrors = append(repairErrors, errors.New("managed WireGuard link is unavailable"))
+			continue
+		}
+
+		if err := target.manager.RepairDrift(); err != nil {
+			repairErrors = append(repairErrors, err)
+		}
+
+		if err := repairWireGuardLink(target.link, target.addresses); err != nil {
 			repairErrors = append(repairErrors, err)
 		}
 	}
 
 	return errors.Join(repairErrors...)
+}
+
+func wireGuardAddresses(nodePodCIDRs []string) []string {
+	var addresses []string
+
+	for _, cidr := range nodePodCIDRs {
+		gatewayIP := getGatewayIPFromCIDR(cidr)
+		if gatewayIP == nil {
+			continue
+		}
+
+		if gatewayIP.To4() != nil {
+			addresses = append(addresses, gatewayIP.String()+"/32")
+		} else {
+			addresses = append(addresses, gatewayIP.String()+"/128")
+		}
+	}
+
+	return addresses
 }
 
 func (state *wireGuardState) clearGatewayPeerMetadataLocked(iface string) {
@@ -103,6 +163,19 @@ func (state *wireGuardState) removeGatewayInterfaceState(iface string) {
 	delete(state.gatewayLinkManagers, iface)
 	delete(state.gatewayWireguardManagers, iface)
 	state.clearGatewayPeerMetadataLocked(iface)
+}
+
+func (state *wireGuardState) closeMeshWireGuardManager() error {
+	state.mu.Lock()
+	manager := state.wireguardManager
+	state.wireguardManager = nil
+	state.mu.Unlock()
+
+	if manager == nil {
+		return nil
+	}
+
+	return manager.Close()
 }
 
 // configureWireGuard sets up WireGuard interfaces and configures peers
@@ -232,6 +305,10 @@ func configureWireGuard(ctx context.Context, cfg *config, privKey string, peers 
 			}
 		}
 
+		if cleanupErr == nil {
+			cleanupErr = errors.Join(cleanupErr, state.closeMeshWireGuardManager())
+		}
+
 		return cleanupErr
 	}
 
@@ -330,20 +407,7 @@ func configureWireGuard(ctx context.Context, cfg *config, privKey string, peers 
 	}
 
 	// Calculate cbr0 gateway IPs for WireGuard address assignment
-	var wgAddresses []string
-
-	for _, cidr := range nodePodCIDRs {
-		gatewayIP := getGatewayIPFromCIDR(cidr)
-		if gatewayIP == nil {
-			continue
-		}
-
-		if gatewayIP.To4() != nil {
-			wgAddresses = append(wgAddresses, gatewayIP.String()+"/32")
-		} else {
-			wgAddresses = append(wgAddresses, gatewayIP.String()+"/128")
-		}
-	}
+	wgAddresses := wireGuardAddresses(nodePodCIDRs)
 
 	// Sync addresses on mesh interface
 	if _, _, err := state.linkManager.SyncAddresses(wgAddresses, false); err != nil {
