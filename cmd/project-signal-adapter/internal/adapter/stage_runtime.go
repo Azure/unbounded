@@ -643,6 +643,27 @@ func summarizeStageParticipants(
 
 			current.Start = start
 			current.End = end
+
+			visibleDevices, err := mergeStageDeviceEvidence(
+				current.VisibleDevices,
+				observed.VisibleDevices,
+				"visible",
+			)
+			if err != nil {
+				return nil, fmt.Errorf("participant %d %w", observed.Index, err)
+			}
+
+			coveredDevices, err := mergeStageDeviceEvidence(
+				current.CoveredDevices,
+				observed.CoveredDevices,
+				"covered",
+			)
+			if err != nil {
+				return nil, fmt.Errorf("participant %d %w", observed.Index, err)
+			}
+
+			current.VisibleDevices = visibleDevices
+			current.CoveredDevices = coveredDevices
 			current.Verdict = combineStageParticipantVerdict(
 				current.Verdict,
 				invocationQualificationVerdict(observed.Outcome),
@@ -664,6 +685,22 @@ func summarizeStageParticipants(
 	}
 
 	return result, nil
+}
+
+func mergeStageDeviceEvidence(current, observed []string, name string) ([]string, error) {
+	if len(observed) == 0 {
+		return current, nil
+	}
+
+	if len(current) == 0 {
+		return slices.Clone(observed), nil
+	}
+
+	if !slices.Equal(current, observed) {
+		return nil, fmt.Errorf("%s device evidence disagreement across invocations", name)
+	}
+
+	return current, nil
 }
 
 func mergeStageFingerprint(

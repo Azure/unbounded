@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -323,6 +324,25 @@ func TestStageSummaryTimingSurvivesJSONRoundTrip(t *testing.T) {
 			persisted.ObservedCoverageWindow.Duration,
 			maximum,
 		)
+	}
+
+	devices := []string{"gpu-index-0"}
+	if !slices.Equal(persisted.Participants[0].VisibleDevices, devices) ||
+		!slices.Equal(persisted.Participants[0].CoveredDevices, devices) {
+		t.Fatalf("persisted participant device evidence = %#v", persisted.Participants[0])
+	}
+}
+
+func TestMergeStageDeviceEvidenceRejectsDrift(t *testing.T) {
+	t.Parallel()
+
+	_, err := mergeStageDeviceEvidence(
+		[]string{"gpu-index-0"},
+		[]string{"gpu-index-1"},
+		"visible",
+	)
+	if err == nil || !strings.Contains(err.Error(), "device evidence disagreement") {
+		t.Fatalf("mergeStageDeviceEvidence() error = %v", err)
 	}
 }
 
