@@ -263,6 +263,7 @@ func TestApplyProviderToNodeConfig(t *testing.T) {
 			// The drop-in is written under the node-stack root at the mode-correct
 			// path (nspawn -> kubelet.service.d/20-node-config.conf).
 			path := filepath.Join(rootDir, goalstates.SystemdSystemDir, "kubelet.service.d", "20-node-config.conf")
+			require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
 
 			changed, err := applyProviderToNodeConfig(root, isolation.ModeNSpawn, nil, gs, tc.policy)
 			if tc.wantErr {
@@ -274,6 +275,7 @@ func TestApplyProviderToNodeConfig(t *testing.T) {
 
 			require.NoError(t, err)
 			require.Equal(t, tc.wantChange, changed)
+			require.Equal(t, tc.customer, gs.NodeStart.Kubelet.ImageCredentialProvider, "applying provider flags must not mutate the configured provider")
 
 			data, readErr := os.ReadFile(path)
 			if !tc.wantChange {
@@ -324,6 +326,7 @@ func TestApplyProviderToNodeConfigRoundtrip(t *testing.T) {
 		},
 	}
 	path := filepath.Join(rootDir, goalstates.SystemdSystemDir, "kubelet.service.d", "20-node-config.conf")
+	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
 
 	// Step 1: attach. The managed pair appears.
 	changed, err := applyProviderToNodeConfig(root, isolation.ModeNSpawn, nil, gs, &registryauth.Config{Mode: registryauth.IdentityBindingMode})
@@ -334,6 +337,10 @@ func TestApplyProviderToNodeConfigRoundtrip(t *testing.T) {
 	require.NoError(t, err)
 	require.Contains(t, string(data), "--image-credential-provider-config="+goalstates.RegistryAuthCredentialConfigPath)
 	require.Contains(t, string(data), "--image-credential-provider-bin-dir="+goalstates.RegistryAuthProviderBinDir)
+
+	changed, err = applyProviderToNodeConfig(root, isolation.ModeNSpawn, nil, gs, &registryauth.Config{Mode: registryauth.IdentityBindingMode})
+	require.NoError(t, err)
+	require.False(t, changed, "reapplying the same provider must not require another restart")
 
 	// Step 2: detach with no customer provider. The managed pair is removed.
 	changed, err = applyProviderToNodeConfig(root, isolation.ModeNSpawn, nil, gs, nil)
@@ -492,6 +499,7 @@ func TestVerifyKubeletExternalSplitFormIsRegression(t *testing.T) {
 		Dir:      t.TempDir(),
 		ExecFunc: func(spec isolation.ExecSpec) (isolation.ExecResult, error) {
 			callCount++
+
 			switch {
 			case len(spec.Args) > 0 && spec.Args[0] == "systemctl":
 				return isolation.ExecResult{Stdout: "4242\n"}, nil

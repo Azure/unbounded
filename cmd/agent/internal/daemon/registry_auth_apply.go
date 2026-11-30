@@ -129,11 +129,11 @@ func registryAuthProviderFlags() []string {
 // which is what the agent already does on every repave.
 func applyProviderToNodeConfig(root isolation.NodeRoot, mode isolation.Mode, active *ActiveMachine, gs *goalstates.MachineGoalState, policy *registryauth.Config) (bool, error) {
 	path := registryAuthNodeConfigDropIn(root, mode)
+	kubelet := gs.NodeStart.Kubelet
 
-	// Reconcile the provider flags on the goal state with the desired policy,
-	// WITHOUT clobbering a customer-configured provider that the applied
-	// AgentConfig declared. The goal state's ImageCredentialProvider (projected
-	// from the applied config) is the authoritative customer value.
+	// Apply the policy to a copy so a later detach still sees the configured
+	// provider. The goal state's ImageCredentialProvider (projected from the
+	// applied config) is the authoritative customer value.
 	//
 	//   - External/detach (policy nil): leave the customer provider as-is (it
 	//     may be nil). Do NOT clear it: a customer provider declared via the
@@ -144,15 +144,15 @@ func applyProviderToNodeConfig(root isolation.NodeRoot, mode isolation.Mode, act
 	switch {
 	case policy == nil:
 		// Customer provider (or none) stays as projected from the applied config.
-		// No mutation: gs.NodeStart.Kubelet.ImageCredentialProvider is already
+		// No mutation: kubelet.ImageCredentialProvider is already
 		// whatever the customer configured (nil or their paths).
-	case gs.NodeStart.Kubelet.ImageCredentialProvider == nil:
+	case kubelet.ImageCredentialProvider == nil:
 		// No customer provider: apply the managed pair.
-		gs.NodeStart.Kubelet.ImageCredentialProvider = managedRegistryAuthProvider()
+		kubelet.ImageCredentialProvider = managedRegistryAuthProvider()
 	default:
 		// Customer configured a provider. Reject if it is not the managed pair,
 		// so we never silently overwrite a customer's registry auth.
-		cust := gs.NodeStart.Kubelet.ImageCredentialProvider
+		cust := kubelet.ImageCredentialProvider
 		if cust.ConfigPath != goalstates.RegistryAuthCredentialConfigPath || cust.BinDir != goalstates.RegistryAuthProviderBinDir {
 			return false, fmt.Errorf(
 				"registry-auth: node config already declares image-credential-provider "+
@@ -162,7 +162,7 @@ func applyProviderToNodeConfig(root isolation.NodeRoot, mode isolation.Mode, act
 		}
 	}
 
-	rendered, err := nodestart.RenderNodeConfigDropIn(&gs.NodeStart.Kubelet, gs.NodeStart.NodeName, gs.NodeStart.Kubelet.NodeIP)
+	rendered, err := nodestart.RenderNodeConfigDropIn(&kubelet, gs.NodeStart.NodeName, kubelet.NodeIP)
 	if err != nil {
 		return false, fmt.Errorf("render node-config drop-in: %w", err)
 	}
