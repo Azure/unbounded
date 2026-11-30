@@ -160,10 +160,11 @@ func (h *detachACRHandler) execute(ctx context.Context) error {
 // the external policy converged (RegistryAuth condition True with reason
 // External, observed at the current generation, with the delivered spec
 // matching the external policy). Every eligible not-ready node is checked,
-// including a node with no Machine yet (still installing) and a node that still
-// reports a managed (Configured) condition, stale generation, or undelivered
-// policy: all are retried until the timeout. A node reporting a terminal
-// failure is surfaced immediately, not polled to the timeout.
+// including a node that still reports a managed (Configured) condition, stale
+// generation, or undelivered policy: all are retried until the timeout. A node
+// with no Machine has no agent that applied a policy, so the reader reports it
+// converged. A node reporting a terminal failure is surfaced immediately, not
+// polled to the timeout.
 func (h *detachACRHandler) waitForExternalConvergence(ctx context.Context) error {
 	// The desired policy for detach is external (nil spec.registryAuth).
 	var lastError error
@@ -183,9 +184,9 @@ func (h *detachACRHandler) waitForExternalConvergence(ctx context.Context) error
 			}
 
 			if !st.ready {
-				// Not converged: a node with no Machine is still installing, and
-				// a node that still reports a managed or stale condition is still
-				// converging. Both are retried until the timeout.
+				// Not converged: a node that still reports a managed or stale
+				// condition is still converging and is retried until the
+				// timeout.
 				lastError = fmt.Errorf("flex node %s has not converged to external authentication: %s", name, st.detail)
 
 				return false, nil

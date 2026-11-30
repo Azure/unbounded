@@ -248,6 +248,31 @@ func TestRegistryAuthNoFlexNodesIsReady(t *testing.T) {
 	require.Contains(t, result.Message, "no agent-backed Flex nodes")
 }
 
+// A Flex node whose agent registers no Machine cannot apply a policy: it blocks
+// a managed policy, by name, and is ignored for the external policy.
+func TestRegistryAuthFlexNodeWithoutMachine(t *testing.T) {
+	t.Run("external policy is ready", func(t *testing.T) {
+		env := testEnv(t, authSource("mode: external"), registryAuthFlexNodeMachine("flex-a"))
+
+		_, result, err := planRegistryAuth(t.Context(), env)
+		require.NoError(t, err)
+		require.True(t, result.Ready, result.Message)
+	})
+
+	t.Run("managed policy names the node", func(t *testing.T) {
+		env := testEnv(t, authSource(""), registryAuthFlexNodeMachine("flex-a"), registryAuthFlexNodeMachine("flex-b"),
+			registryAuthMachine("flex-b", nil, nil))
+
+		_, result, err := planRegistryAuth(t.Context(), env)
+		require.NoError(t, err)
+		require.False(t, result.Ready)
+		require.Equal(t, "RegistryAuthInstalling", result.Reason)
+		require.Contains(t, result.Message, "1 node(s) are still reporting")
+		require.Contains(t, result.Message, "1 Flex node(s) have no Unbounded Machine")
+		require.Contains(t, result.Message, "first: flex-a")
+	})
+}
+
 func TestExternalCleanupRevokesOnlyOwnedIdentityUseBinding(t *testing.T) {
 	for _, owned := range []bool{false, true} {
 		t.Run(fmt.Sprint(owned), func(t *testing.T) {
@@ -336,9 +361,10 @@ func TestRegistryAuthBoundedAt10kNodes(t *testing.T) {
 	// no longer calls it at all.
 
 	policy := &unboundedv1alpha3.RegistryAuthPolicy{Mode: registryauth.IdentityBindingMode}
-	operations, machines, err := planRegistryAuthMachines(t.Context(), env, policy, true)
+	operations, machines, pending, err := planRegistryAuthMachines(t.Context(), env, policy, true)
 	require.NoError(t, err)
 	require.Len(t, machines, nodes)
+	require.Empty(t, pending)
 
 	// Bounded observation: the node membership List plus the single Machine
 	// List. No per-node Get, so the cost is O(1) reads, not O(nodes).

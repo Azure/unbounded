@@ -411,6 +411,11 @@ Requirements:
 
 - Linux Flex kubelets >= 1.34 with
   `KubeletServiceAccountTokenForCredentialProviders` enabled.
+- A node agent on every Linux Flex worker that registers the worker's Unbounded
+  `Machine` and applies the policy: the Unbounded agent, or an AKS Flex Node agent
+  built with Unbounded registry-auth support. AKS Flex Node releases through
+  `v0.5.0-alpha.1` lack that support. There is no fallback: under a managed policy,
+  a worker without a `Machine` keeps attachment and Gantry status waiting.
 - AKS identity bindings available and their token proxy reachable from every
   worker. API-server VNet integration is unsupported.
 - Administrative Kubernetes permissions and Azure read access to both resources,

@@ -31,6 +31,7 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/rest"
 	k8stesting "k8s.io/client-go/testing"
+	fakeclient "sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	v1alpha3 "github.com/Azure/unbounded/api/machina/v1alpha3"
 	"github.com/Azure/unbounded/internal/registryauth"
@@ -1001,6 +1002,32 @@ func TestFlexMachineStatusCountercases(t *testing.T) {
 	require.True(t, st.hasMachine)
 }
 
+// A Flex node with no Machine has nothing to remove for the external policy, but
+// it cannot verify a managed one and says which agent it needs.
+func TestFlexMachinesNodeWithoutMachine(t *testing.T) {
+	t.Parallel()
+
+	s := runtime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(s))
+	require.NoError(t, v1alpha3.AddToScheme(s))
+
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "flex-a", Labels: map[string]string{
+		"kubernetes.io/os": "linux", registryauth.FlexNodeLabel: registryauth.FlexNodeValue,
+	}}}
+	reader := machineStatusClient{client: fakeclient.NewClientBuilder().WithScheme(s).WithObjects(node).Build()}
+
+	external, err := reader.flexMachines(t.Context(), nil)
+	require.NoError(t, err)
+	require.True(t, external["flex-a"].ready)
+	require.False(t, external["flex-a"].hasMachine)
+
+	managed, err := reader.flexMachines(t.Context(), &v1alpha3.RegistryAuthPolicy{Mode: registryauth.IdentityBindingMode})
+	require.NoError(t, err)
+	require.False(t, managed["flex-a"].ready)
+	require.False(t, managed["flex-a"].terminal)
+	require.Contains(t, managed["flex-a"].detail, "AKS Flex Node agent")
+}
+
 // TestGantryAttachACRManagedDoesNotSucceedOnExternalReport verifies the managed
 // attach wait does not complete when a node reports the external policy (reason
 // mismatch), even if the condition is True and at the current generation: the
@@ -1031,7 +1058,7 @@ func TestGantryAttachACRDoesNotSucceedOnMissingMachine(t *testing.T) {
 		// A node with no Machine yet: the reader retains it as eligible but
 		// unverified. A wait that only checked hasMachine && !ready would skip
 		// it and declare success immediately.
-		return map[string]flexNodeStatus{"off-azure": {name: "off-azure", hasMachine: false, ready: false, detail: "no agent-backed Machine registered yet"}}, nil
+		return map[string]flexNodeStatus{"off-azure": {name: "off-azure", hasMachine: false, ready: false, detail: "no Unbounded Machine registered"}}, nil
 	})
 
 	require.ErrorContains(t, h.execute(t.Context()), "timed out waiting for Flex nodes")

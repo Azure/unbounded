@@ -150,7 +150,7 @@ func planRegistryAuth(ctx context.Context, env *component.Env) ([]component.Oper
 	active := cfg.Mode == registryauth.IdentityBindingMode
 	policy := registryauth.PolicyFromConfig(cfg)
 
-	operations, machines, err := planRegistryAuthMachines(ctx, env, policy, active)
+	operations, machines, pending, err := planRegistryAuthMachines(ctx, env, policy, active)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -165,16 +165,17 @@ func planRegistryAuth(ctx context.Context, env *component.Env) ([]component.Oper
 
 	operations = append(operations, cleanup...)
 
-	return operations, registryAuthResult(machines, policy, active), nil
+	return operations, registryAuthResult(machines, pending, policy, active), nil
 }
 
 // planRegistryAuthMachines writes the policy to every eligible Flex node's
-// Machine and returns the planned operations plus the observed Machines, so the
-// caller can read back the node-reported readiness.
-func planRegistryAuthMachines(ctx context.Context, env *component.Env, policy *v1alpha3.RegistryAuthPolicy, active bool) ([]component.Operation, []v1alpha3.Machine, error) {
+// Machine and returns the planned operations, the observed Machines, and the
+// eligible nodes that have no Machine, so the caller can read back the
+// node-reported readiness.
+func planRegistryAuthMachines(ctx context.Context, env *component.Env, policy *v1alpha3.RegistryAuthPolicy, active bool) ([]component.Operation, []v1alpha3.Machine, []string, error) {
 	nodes, err := eligibleFlexNodes(ctx, env)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 
 	// Read the Machines once through the cached client (a single bounded List,
@@ -183,7 +184,7 @@ func planRegistryAuthMachines(ctx context.Context, env *component.Env, policy *v
 	// the watched kind plus an in-memory map, not N apiserver calls.
 	machinesList := &v1alpha3.MachineList{}
 	if err := env.Client.List(ctx, machinesList); err != nil {
-		return nil, nil, fmt.Errorf("list Machines for registry-auth: %w", err)
+		return nil, nil, nil, fmt.Errorf("list Machines for registry-auth: %w", err)
 	}
 
 	byNode := make(map[string]*v1alpha3.Machine, len(machinesList.Items))
@@ -203,10 +204,9 @@ func planRegistryAuthMachines(ctx context.Context, env *component.Env, policy *v
 	for _, name := range nodes {
 		machine, ok := byNode[name]
 		if !ok {
-			// A node without a Machine is not yet agent-backed. It is kept as
-			// pending (reported by the readiness aggregation) rather than
-			// silently skipped, so initial delivery and membership changes are
-			// not lost.
+			// A node without a Machine has no agent that can apply the policy
+			// yet. It is returned as pending rather than silently skipped, so
+			// the readiness aggregation can report it for a managed policy.
 			pendingNodes = append(pendingNodes, name)
 
 			continue
@@ -239,13 +239,7 @@ func planRegistryAuthMachines(ctx context.Context, env *component.Env, policy *v
 		})
 	}
 
-	// Pending nodes are reported through a synthetic Machine so the readiness
-	// aggregation sees them as installing rather than ignoring them.
-	for _, name := range pendingNodes {
-		machines = append(machines, v1alpha3.Machine{ObjectMeta: metav1.ObjectMeta{Name: name}})
-	}
-
-	return operations, machines, nil
+	return operations, machines, pendingNodes, nil
 }
 
 // eligibleFlexNodes returns the names of the Linux AKS Flex nodes the registry-
@@ -291,10 +285,17 @@ func sameRegistryAuthPolicy(a, b *v1alpha3.RegistryAuthPolicy) bool {
 // at or after the current generation. A single failing node is reported as
 // NotReady with RegistryAuthFailed; a node still installing (no condition yet,
 // an unacknowledged generation, or an undelivered policy) is reported as NotReady
-// with RegistryAuthInstalling. The aggregation is bounded to the node count: it
-// does not fan out per-node events on the control plane.
-func registryAuthResult(machines []v1alpha3.Machine, policy *v1alpha3.RegistryAuthPolicy, active bool) *component.Result {
-	if len(machines) == 0 {
+// with RegistryAuthInstalling. An eligible node without a Machine has no agent
+// that can apply a policy: it blocks a managed policy, reported by name, and is
+// ignored for the external policy, which leaves its authentication untouched.
+// The aggregation is bounded to the node count: it does not fan out per-node
+// events on the control plane.
+func registryAuthResult(machines []v1alpha3.Machine, pending []string, policy *v1alpha3.RegistryAuthPolicy, active bool) *component.Result {
+	if !active {
+		pending = nil
+	}
+
+	if len(machines) == 0 && len(pending) == 0 {
 		message := "no Linux AKS Flex nodes currently require registry-auth reconciliation; private pulls are unverified"
 		if active {
 			message = "managed ACR authentication is enabled but no agent-backed Flex nodes are present"
@@ -356,6 +357,17 @@ func registryAuthResult(machines []v1alpha3.Machine, policy *v1alpha3.RegistryAu
 
 	if len(failures) > 0 {
 		res := component.NotReady("RegistryAuthFailed", fmt.Sprintf("%d node(s) failed to configure the kubelet credential provider; first: %s", len(failures), failures[0]))
+
+		return &res
+	}
+
+	if len(pending) > 0 {
+		message := fmt.Sprintf("%d Flex node(s) have no Unbounded Machine; managed registry auth needs a node agent that registers one, such as an AKS Flex Node agent with Unbounded registry-auth support; first: %s", len(pending), pending[0])
+		if installing > 0 {
+			message = fmt.Sprintf("%d node(s) are still reporting their registry-auth state, and %s", installing, message)
+		}
+
+		res := component.NotReady("RegistryAuthInstalling", message)
 
 		return &res
 	}

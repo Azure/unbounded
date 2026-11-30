@@ -91,18 +91,17 @@ func TestGantryDetachACRDoesNotSucceedOnConfiguredReport(t *testing.T) {
 }
 
 // TestGantryDetachACRDoesNotSucceedOnMissingMachine verifies the detach wait
-// does not complete when an eligible node has no agent-backed Machine yet: a
-// hasMachine=false, ready=false status is an eligible unverified node, not a
-// converged one, so it is retried until the timeout (a wait that only checked
-// hasMachine && !ready would skip it and declare success immediately).
+// trusts the reader's readiness instead of skipping nodes without a Machine: a
+// hasMachine=false, ready=false status is retried until the timeout (a wait
+// that only checked hasMachine && !ready would skip it and declare success
+// immediately). The real reader reports such a node ready for the external
+// policy; see TestFlexMachinesNodeWithoutMachine.
 func TestGantryDetachACRDoesNotSucceedOnMissingMachine(t *testing.T) {
 	h, _ := detachFixture(t)
 	h.timeout = 2 * time.Second
 
 	h.machineClient = machineStatusReaderFunc(func(context.Context, *v1alpha3.RegistryAuthPolicy) (map[string]flexNodeStatus, error) {
-		// A node with no Machine yet: the reader retains it as eligible but
-		// unverified.
-		return map[string]flexNodeStatus{"off-azure": {name: "off-azure", hasMachine: false, ready: false, detail: "no agent-backed Machine registered yet"}}, nil
+		return map[string]flexNodeStatus{"off-azure": {name: "off-azure", hasMachine: false, ready: false, detail: "no Unbounded Machine registered"}}, nil
 	})
 
 	require.ErrorContains(t, h.execute(t.Context()), "timed out waiting for Flex nodes")

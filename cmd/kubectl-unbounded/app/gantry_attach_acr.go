@@ -71,8 +71,9 @@ type attachACRHandler struct {
 type flexNodeStatus struct {
 	// name is the node name.
 	name string
-	// hasMachine is false when the node has no agent-backed Machine yet; the
-	// operator delivers the policy to the Machine as it appears.
+	// hasMachine is false when the node has no Machine, so no agent applies a
+	// policy there: it is ready for the external policy and unverifiable for a
+	// managed one.
 	hasMachine bool
 	// ready is true when the Machine reports the expected healthy condition for
 	// the desired policy: the reason matches the mode (Configured for managed,
@@ -139,9 +140,7 @@ func (m machineStatusClient) flexMachines(ctx context.Context, policy *v1alpha3.
 		machine, ok := byNode[name]
 
 		if !ok {
-			// No agent-backed Machine yet: the operator delivers the policy to
-			// the Machine as it appears. The node is not yet verifiable.
-			statuses[name] = flexNodeStatus{name: name, hasMachine: false, detail: "no agent-backed Machine registered yet"}
+			statuses[name] = machinelessFlexNodeStatus(name, policy)
 
 			continue
 		}
@@ -150,6 +149,18 @@ func (m machineStatusClient) flexMachines(ctx context.Context, policy *v1alpha3.
 	}
 
 	return statuses, nil
+}
+
+// machinelessFlexNodeStatus is the status of an eligible node with no Machine.
+// No agent can apply a policy there, so it has nothing to remove for the
+// external policy and cannot verify a managed one until its agent registers a
+// Machine.
+func machinelessFlexNodeStatus(name string, policy *v1alpha3.RegistryAuthPolicy) flexNodeStatus {
+	if policy == nil {
+		return flexNodeStatus{name: name, ready: true}
+	}
+
+	return flexNodeStatus{name: name, detail: "no Unbounded Machine registered; managed registry auth needs a node agent that registers one, such as an AKS Flex Node agent with Unbounded registry-auth support"}
 }
 
 // flexMachineStatus evaluates one Machine's node-reported RegistryAuth condition
