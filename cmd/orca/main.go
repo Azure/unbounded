@@ -3,7 +3,7 @@
 
 package main
 
-import "github.com/Azure/unbounded/cmd/orca/orca"
+import "github.com/Azure/unbounded/cmd/orca/internal/orca"
 
 func main() {
 	orca.Run()

@@ -4,7 +4,7 @@
 // Package app wires the Orca runtime: origin + cachestore + cluster +
 // fetch coordinator + edge / internal HTTP listeners.
 //
-// Production callers (cmd/orca/orca/orca.go) drive this from a YAML
+// Production callers (cmd/orca/internal/orca/orca.go) drive this from a YAML
 // config; integration tests (cmd/orca/internal/inttest) drive it from a
 // programmatic *config.Config plus options that inject in-memory or
 // counting decorators around the origin / cachestore.
