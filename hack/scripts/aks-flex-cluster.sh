@@ -23,6 +23,7 @@ KUBERNETES_VERSION=""
 UNBOUNDED_VERSION="v0.8.0"
 UNBOUNDED_VERSION_SET=false
 AGENT_VERSION="v0.2.0"
+AGENT_REPOSITORY="Azure/AKSFlexNode"
 BUILD_FROM_CHECKOUT=false
 CHECKOUT_SOURCE_HASH=""
 CONTAINER_ENGINE=""
@@ -93,6 +94,8 @@ Options:
   --kubernetes-version V      Initial AKS version (default: AKS default)
   --unbounded-version TAG     Pinned plugin/operator release (default: v0.8.0)
   --agent-version TAG         Pinned Flex agent release (default: v0.2.0)
+  --agent-repository REPO     GitHub repository publishing that release
+                              (default: Azure/AKSFlexNode), e.g. a fork
   --build-from-checkout       Build/push the local installer and components;
                               requires --image-registry and public pull access
   --engine NAME               Checkout builder: podman or docker
@@ -141,7 +144,7 @@ parse_args() {
       --no-artifact-streaming) ARTIFACT_STREAMING=false; shift ;;
       --build-from-checkout) BUILD_FROM_CHECKOUT=true; shift ;;
       -h|--help) usage; exit 0 ;;
-      --name|--location|--subscription|--resource-group|--flex-count|--worker-arch|--vm-size|--system-vm-size|--kubernetes-version|--unbounded-version|--agent-version|--engine|--build-dns|--plugin-binary|--image-registry|--operator-image|--vnet-cidr|--cluster-pod-cidr|--flex-pod-cidr|--service-cidr|--ssh-key|--ssh-source-ip|--state-dir|--timeout)
+      --name|--location|--subscription|--resource-group|--flex-count|--worker-arch|--vm-size|--system-vm-size|--kubernetes-version|--unbounded-version|--agent-version|--agent-repository|--engine|--build-dns|--plugin-binary|--image-registry|--operator-image|--vnet-cidr|--cluster-pod-cidr|--flex-pod-cidr|--service-cidr|--ssh-key|--ssh-source-ip|--state-dir|--timeout)
         [[ $# -ge 2 && -n "$2" && "$2" != --* ]] || die "$1 requires a value"
         case "$1" in
           --name) NAME="$2" ;;
@@ -155,6 +158,7 @@ parse_args() {
           --kubernetes-version) KUBERNETES_VERSION="$2" ;;
           --unbounded-version) UNBOUNDED_VERSION="$2"; UNBOUNDED_VERSION_SET=true ;;
           --agent-version) AGENT_VERSION="$2" ;;
+          --agent-repository) AGENT_REPOSITORY="$2" ;;
           --engine) CONTAINER_ENGINE="$2" ;;
           --build-dns) BUILD_DNS="$2" ;;
           --plugin-binary) PLUGIN_BINARY="$2" ;;
@@ -196,6 +200,7 @@ validate_args() {
   [[ -z "$IMAGE_REGISTRY" || "$IMAGE_REGISTRY" =~ ^[a-z0-9][a-z0-9.-]*(:[0-9]+)?(/[a-z0-9]+([._-][a-z0-9]+)*)*$ ]] || die "--image-registry must be a registry/repository prefix without a scheme or tag"
   [[ -z "$OPERATOR_IMAGE" || "$OPERATOR_IMAGE" =~ ^[a-z0-9][a-z0-9._-]*:[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$ ]] || die "--operator-image must be NAME:TAG without a registry"
   [[ -z "$KUBERNETES_VERSION" || "$KUBERNETES_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "--kubernetes-version must be a full x.y.z version"
+  [[ "$AGENT_REPOSITORY" =~ ^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+$ ]] || die "--agent-repository must be OWNER/REPO"
   local tag
   for tag in "$AGENT_VERSION" "$UNBOUNDED_VERSION"; do
     [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][a-zA-Z0-9.-]+)?$ ]] || die "release versions must be pinned vX.Y.Z tags (optionally prerelease)"
@@ -287,7 +292,11 @@ print_plan() {
   printf '  Flex OS disk:             %s GiB %s\n' "$WORKER_OS_DISK_GB" "$WORKER_OS_DISK_SKU"
   printf '  Flex architecture/image:  %s / Ubuntu 24.04 %s\n' "$WORKER_ARCH" "$WORKER_IMAGE_SKU"
   printf '  Initial Kubernetes:       %s\n' "${KUBERNETES_VERSION:-AKS default}"
-  printf '  Operator / Flex agent:    %s / %s\n' "$UNBOUNDED_VERSION" "$AGENT_VERSION"
+  if [[ "$AGENT_REPOSITORY" == Azure/AKSFlexNode ]]; then
+    printf '  Operator / Flex agent:    %s / %s\n' "$UNBOUNDED_VERSION" "$AGENT_VERSION"
+  else
+    printf '  Operator / Flex agent:    %s / %s from %s\n' "$UNBOUNDED_VERSION" "$AGENT_VERSION" "$AGENT_REPOSITORY"
+  fi
   [[ "$BUILD_FROM_CHECKOUT" != true ]] || printf '  Checkout build:           build/push linux/amd64,linux/arm64 before Azure provisioning\n'
   [[ "$BUILD_FROM_CHECKOUT" != true ]] || printf '  Container engine:         %s\n' "${CONTAINER_ENGINE:-auto (Podman preferred)}"
   [[ -z "$BUILD_DNS" ]] || printf '  Build-container DNS:      %s (host and cluster DNS unchanged)\n' "$BUILD_DNS"
@@ -512,6 +521,7 @@ prepare_state() {
     --arg location "$LOCATION" --argjson count "$FLEX_COUNT" --arg vm "$VM_SIZE" \
     --arg systemVM "$SYSTEM_VM_SIZE" --arg k8s "$KUBERNETES_VERSION" \
     --arg unbounded "$UNBOUNDED_VERSION" --arg agent "$AGENT_VERSION" \
+    --arg agentRepository "$AGENT_REPOSITORY" \
     --arg arch "$WORKER_ARCH" --arg plugin "$PLUGIN_DIGEST" --argjson streaming "$ARTIFACT_STREAMING" \
     --arg source "$CHECKOUT_SOURCE_HASH" \
     --arg registry "$IMAGE_REGISTRY" --arg operator "$OPERATOR_IMAGE" \
@@ -523,6 +533,7 @@ prepare_state() {
       unboundedVersion:$unbounded,agentVersion:$agent,vnetCIDR:$vnet,
       clusterPodCIDR:$clusterPods,flexPodCIDR:$flexPods,serviceCIDR:$services,sshKey:$sshKey}
       | if $arch == "amd64" then . else . + {workerArchitecture:$arch} end
+      | if $agentRepository == "Azure/AKSFlexNode" then . else . + {agentRepository:$agentRepository} end
       | if $source == "" then . else . + {checkoutSourceSHA256:$source} end
       | if $streaming then . + {artifactStreaming:true} else . end
       | if $plugin == "" then . else . + {pluginSHA256:$plugin} end
@@ -1103,6 +1114,13 @@ overrides=$(jq -cn --arg name "$NODE" --arg ip "$NODE_IP" \
 bash /run/aks-flex-node-bootstrap/bootstrap.sh \
   --auth msi --fetch-bootstrap-data --cluster-resource-id "$AKS_ID" \
   --agent-pool-name "$POOL" --agent-version "$VERSION" --agent-sha256 "$DIGEST" \
+REMOTE
+    # A release from another repository is downloaded from that repository;
+    # the default keeps the generated bootstrap byte-for-byte unchanged.
+    if [[ "$AGENT_REPOSITORY" != Azure/AKSFlexNode ]]; then
+      printf '  --agent-url %q \\\n' "https://github.com/$AGENT_REPOSITORY/releases/download/$AGENT_VERSION/aks-flex-node-linux-$WORKER_ARCH.tar.gz"
+    fi
+    cat <<'REMOTE'
   --config-overrides "$overrides"
 systemctl is-active --quiet aks-flex-node-agent.service
 rm -f /run/aks-flex-node-bootstrap/bootstrap.sh
@@ -1265,8 +1283,8 @@ main() {
     [[ "$confirmation" == y || "$confirmation" == Y ]] || die "deployment canceled"
   fi
   prepare_state
-  AGENT_DIGEST=$(release_digest Azure/AKSFlexNode "$AGENT_VERSION" "aks-flex-node-linux-$WORKER_ARCH.tar.gz")
-  fetch_file "https://raw.githubusercontent.com/Azure/AKSFlexNode/$AGENT_VERSION/scripts/bootstrap.sh" "$STATE_DIR/cache/bootstrap-$AGENT_VERSION.sh"
+  AGENT_DIGEST=$(release_digest "$AGENT_REPOSITORY" "$AGENT_VERSION" "aks-flex-node-linux-$WORKER_ARCH.tar.gz")
+  fetch_file "https://raw.githubusercontent.com/$AGENT_REPOSITORY/$AGENT_VERSION/scripts/bootstrap.sh" "$STATE_DIR/cache/bootstrap-$AGENT_VERSION.sh"
   bash -n "$STATE_DIR/cache/bootstrap-$AGENT_VERSION.sh"
   ensure_features
   ensure_group
