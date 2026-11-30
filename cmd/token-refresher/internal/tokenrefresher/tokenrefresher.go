@@ -9,7 +9,7 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/Azure/unbounded/cmd/token-refresher/tokenrefresher/controller"
+	"github.com/Azure/unbounded/cmd/token-refresher/internal/tokenrefresher/controller"
 	"github.com/Azure/unbounded/internal/version"
 )
 

@@ -6,7 +6,7 @@ blob storage (AWS S3, Azure Blob) on a cache miss, keeping them as fixed-size ch
 
 ## Layout
 
-- `main.go` and `orca/` - the `orca` binary.
+- `main.go` - the `orca` binary. `internal/orca` parses its flags and config and starts `internal/app`.
 - `internal/` - private packages. `internal/app` wires them together, `internal/inttest` holds the integration tests,
   and `internal/manifests` tests the `deploy/orca` templates.
 - `hack/orcadev/` - the `orcadev` tool for seeding, inspecting and benchmarking a running dev cluster.
