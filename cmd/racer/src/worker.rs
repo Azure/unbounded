@@ -2050,6 +2050,7 @@ mod tests {
                 let cache = CacheId(crate::test_support::security::CACHE.into());
                 CryptoInput::Encrypt {
                     page_size: racer_wire::object::PageSize::DEFAULT,
+                    cipher: crate::model::PageCipher::Xaes256Gcm,
                     page: PageId {
                         version: ObjectVersion {
                             object: ObjectId {

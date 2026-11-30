@@ -22,6 +22,9 @@ pub struct Nonce(pub [u8; 24]);
 pub enum PageCipher {
     /// C2SP XAES-256-GCM with a 192-bit nonce and a 128-bit tag.
     Xaes256Gcm = 1,
+
+    /// Unencrypted body under the XAES-256-GCM tag it would carry as ciphertext.
+    Xaes256GcmTagOnly = 2,
 }
 
 impl TryFrom<u32> for PageCipher {
@@ -30,6 +33,7 @@ impl TryFrom<u32> for PageCipher {
     fn try_from(value: u32) -> Result<Self> {
         match value {
             1 => Ok(Self::Xaes256Gcm),
+            2 => Ok(Self::Xaes256GcmTagOnly),
             _ => Err(Error::CorruptRecord),
         }
     }
@@ -109,7 +113,8 @@ mod tests {
     #[test]
     fn cipher_id_accepts_only_known_values() {
         assert_eq!(PageCipher::try_from(1), Ok(PageCipher::Xaes256Gcm));
-        for value in [0, 2, u32::MAX] {
+        assert_eq!(PageCipher::try_from(2), Ok(PageCipher::Xaes256GcmTagOnly));
+        for value in [0, 3, u32::MAX] {
             assert_eq!(PageCipher::try_from(value), Err(Error::CorruptRecord));
         }
     }

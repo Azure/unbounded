@@ -1213,6 +1213,7 @@ mod encrypted_http {
                 cryptos[1].encrypt(
                     page,
                     racer_wire::object::PageSize::DEFAULT,
+                    crate::model::PageCipher::Xaes256Gcm,
                     plaintext,
                     output,
                     &scope,

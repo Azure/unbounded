@@ -977,6 +977,7 @@ fn definition() -> CacheDefinition {
         origin_socket: "/run/racer/example/origin/socket".into(),
         priority: racer_wire::control::DEFAULT_PRIORITY,
         mode: racer_wire::control::CacheMode::Cached,
+        encrypted: true,
         origin: None,
     }
 }
@@ -3001,6 +3002,7 @@ fn priority_only_changes_reuse_listeners_beyond_retirement_bound() {
                 name,
                 priority: racer_wire::control::DEFAULT_PRIORITY,
                 mode: racer_wire::control::CacheMode::Cached,
+                encrypted: true,
                 origin: None,
             }
         })

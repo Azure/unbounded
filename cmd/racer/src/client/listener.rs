@@ -1619,6 +1619,7 @@ pub(super) fn same_endpoint(current: &CacheDefinition, next: &CacheDefinition) -
         origin_socket,
         priority: _,
         mode: _,
+        encrypted: _,
         origin: _,
     } = current;
     *id == next.id

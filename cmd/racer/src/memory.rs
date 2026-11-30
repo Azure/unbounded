@@ -2410,6 +2410,7 @@ pub(crate) mod tests {
             let mut work = crypto.encrypt(
                 page_id(&descriptor(&cache, "v1", 3)),
                 racer_wire::object::PageSize::DEFAULT,
+                crate::model::PageCipher::Xaes256Gcm,
                 plaintext,
                 reserved.ciphertext,
                 &scope,
@@ -3175,6 +3176,7 @@ pub(crate) mod tests {
                             origin_socket: "/o".into(),
                             priority,
                             mode: racer_wire::control::CacheMode::Cached,
+                            encrypted: true,
                             origin: None,
                         };
                     let weigh = |low_priority, high_priority| {

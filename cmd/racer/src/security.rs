@@ -441,6 +441,10 @@ impl PageCrypto {
         envelope: &PageEnvelope,
     ) -> Result<racer_crypto::DerivedPageKey> {
         let cache = &envelope.page.version.object.cache;
+        // Offloaded decryption would turn an unencrypted body into garbage.
+        if envelope.cipher != crate::model::PageCipher::Xaes256Gcm {
+            return Err(Error::InvalidRequest);
+        }
         let key = self
             .keys
             .lease(Some(cache), envelope.key_id, KeyPurpose::Page)?;
@@ -497,6 +501,7 @@ impl PageCrypto {
         &'a self,
         page: PageId,
         page_size: racer_wire::object::PageSize,
+        cipher: crate::model::PageCipher,
         plaintext: PlaintextBuffer,
         ciphertext: flow_control::Charge<AdmissionPolicy>,
         scope: &'a RequestScope,
@@ -520,6 +525,7 @@ impl PageCrypto {
                     CryptoInput::Encrypt {
                         page,
                         page_size,
+                        cipher,
                         plaintext,
                         ciphertext,
                     },
@@ -939,6 +945,7 @@ impl PageCryptoEngine {
             CryptoInput::Encrypt {
                 page,
                 page_size,
+                cipher,
                 plaintext,
                 ciphertext,
             } => {
@@ -954,7 +961,7 @@ impl PageCryptoEngine {
                 }
                 let length = u32::try_from(raw.len()).map_err(|_| Error::InvalidRequest)?;
                 let envelope = PageEnvelope {
-                    cipher: crate::model::PageCipher::Xaes256Gcm,
+                    cipher: *cipher,
                     page_size: *page_size,
                     page: page.clone(),
                     key_id: key.id(),
@@ -976,8 +983,13 @@ impl PageCryptoEngine {
                 // Plaintext input remains immutable until the final cancellation
                 // check. AEAD output is erased if sealing fails part way, since
                 // pooled ciphertext storage is recycled without a wipe.
-                if let Err(error) = with_page_aad(&envelope, |aad| {
-                    key.seal_page(cache, &envelope.nonce.0, aad, raw, &mut *output)
+                if let Err(error) = with_page_aad(&envelope, |aad| match cipher {
+                    crate::model::PageCipher::Xaes256Gcm => {
+                        key.seal_page(cache, &envelope.nonce.0, aad, raw, &mut *output)
+                    }
+                    crate::model::PageCipher::Xaes256GcmTagOnly => {
+                        key.tag_page(cache, &envelope.nonce.0, aad, raw, &mut *output)
+                    }
                 })? {
                     output.fill(0);
                     return Err(error.into());
@@ -1014,14 +1026,30 @@ impl PageCryptoEngine {
                         return Err(Error::InvalidConfiguration);
                     }
                     with_page_aad(envelope, |aad| {
-                        key.open_page(
-                            &envelope.page.version.object.cache,
-                            envelope.key_id,
-                            &envelope.nonce.0,
-                            aad,
-                            ciphertext.bytes(),
-                            &mut plaintext[..],
-                        )
+                        let cache = &envelope.page.version.object.cache;
+                        let nonce = &envelope.nonce.0;
+                        match envelope.cipher {
+                            crate::model::PageCipher::Xaes256Gcm => key.open_page(
+                                cache,
+                                envelope.key_id,
+                                nonce,
+                                aad,
+                                ciphertext.bytes(),
+                                &mut plaintext[..],
+                            ),
+                            crate::model::PageCipher::Xaes256GcmTagOnly => {
+                                let (body, tag) = ciphertext.bytes().split_at(length);
+                                key.verify_page_tag(
+                                    cache,
+                                    envelope.key_id,
+                                    nonce,
+                                    &[aad],
+                                    body,
+                                    tag,
+                                )
+                                .map(|()| plaintext.copy_from_slice(body))
+                            }
+                        }
                         .map_err(|_| aad.to_vec())
                     })?
                     .map_err(|aad| {
@@ -1602,6 +1630,7 @@ pub enum CryptoInput {
         page: PageId,
         /// Cluster page size the plaintext was cut at.
         page_size: racer_wire::object::PageSize,
+        cipher: crate::model::PageCipher,
         plaintext: PlaintextBuffer,
         /// Aligned AEAD output checked out of the requesting worker's pool,
         /// already charged; the page is held as disk-aligned ciphertext.
@@ -3259,6 +3288,104 @@ mod tests {
             }
 
             #[test]
+            fn tag_only_pages_keep_plaintext_bodies_and_reject_every_tamper() {
+                use crate::model::PageCipher;
+                use crate::security::PageCryptoEngine;
+                use racer_io::ring::IoBuffer;
+                let env = racer_io::Env::host();
+                let admission = std::rc::Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(
+                    crate::test_support::cluster::config(false).limits,
+                )));
+                let keys = std::rc::Rc::new(keyring(&env));
+                let cache =
+                    racer_wire::control::CacheId("00000000-0000-4000-8000-000000000003".into());
+                let lease = || {
+                    keys.active(&cache, racer_crypto::identity::KeyPurpose::Page)
+                        .unwrap()
+                };
+                let scope = RequestScope::host(
+                    crate::model::RequestId([7; 16]),
+                    racer_io::Clock::host().now() + Duration::from_secs(10),
+                )
+                .unwrap();
+                let process = |input| {
+                    let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+                    let (setup, _engine) = pair(WorkerId(0), 0, NonZeroUsize::new(1).unwrap());
+                    let Poll::Ready(Ok(permit)) = setup.poll_reserve(
+                        &mut cx,
+                        CryptoId {
+                            worker: WorkerId(0),
+                            generation: 0,
+                            sequence: 1,
+                        },
+                    ) else {
+                        panic!("permit")
+                    };
+                    PageCryptoEngine::process(
+                        permit.job(input, lease(), scope.clone()),
+                        &racer_io::WorkerCtx::host(),
+                    )
+                    .outcome
+                };
+                let sealed = || {
+                    let mut data = input(&admission);
+                    let CryptoInput::Encrypt {
+                        cipher, plaintext, ..
+                    } = &mut data
+                    else {
+                        unreachable!()
+                    };
+                    *cipher = PageCipher::Xaes256GcmTagOnly;
+                    plaintext.bytes_mut().unwrap().fill(0x5a);
+                    let CryptoOutcome::Completed(CryptoOutput::Encrypted(_, ciphertext)) =
+                        process(data)
+                    else {
+                        panic!("tagged")
+                    };
+                    ciphertext
+                };
+                let open = |ciphertext| {
+                    process(CryptoInput::Decrypt {
+                        ciphertext,
+                        plaintext: crate::memory::fixture_plaintext(&admission, Some(&cache), &[0]),
+                    })
+                };
+                let page = sealed();
+                assert_eq!(page.envelope().cipher, PageCipher::Xaes256GcmTagOnly);
+                assert_eq!(page.bytes()[0], 0x5a);
+                assert_eq!(super::super::verify_stored_tag(&lease(), &page), Ok(()));
+                let (io, _engine) = pair(WorkerId(0), 0, NonZeroUsize::new(1).unwrap());
+                let crypto = PageCrypto::new(
+                    keys.clone(),
+                    std::rc::Rc::new(CryptoClient::new(io)),
+                    crate::memory::BufferPool::new(admission.clone()),
+                );
+                assert!(matches!(
+                    crypto.derive_page_key(page.envelope()),
+                    Err(Error::InvalidRequest)
+                ));
+                let CryptoOutcome::Completed(CryptoOutput::Decrypted(clear, _)) = open(page) else {
+                    panic!("opened")
+                };
+                assert_eq!(clear.bytes(), [0x5a]);
+                for case in ["body", "tag", "cipher"] {
+                    let mut page = sealed();
+                    let inner = Arc::get_mut(&mut page.inner).unwrap();
+                    match case {
+                        "body" => inner.fixture_bytes_mut()[0] ^= 1,
+                        "tag" => inner.fixture_bytes_mut()[16] ^= 1,
+                        _ => inner.envelope.cipher = PageCipher::Xaes256Gcm,
+                    }
+                    assert_eq!(
+                        super::super::verify_stored_tag(&lease(), &page),
+                        Err(Error::CorruptRecord),
+                        "{case}"
+                    );
+                    assert!(matches!(open(page), CryptoOutcome::Failed { .. }), "{case}");
+                }
+            }
+
+            #[test]
             fn send_tag_verifies_body_and_holds_owner_through_abandoned_reap() {
                 use crate::security::PageCryptoEngine;
                 use crate::telemetry::Pair;
@@ -3858,6 +3985,7 @@ mod tests {
                         plain.bytes_mut().unwrap().copy_from_slice(source);
                         CryptoInput::Encrypt {
                             page_size: racer_wire::object::PageSize::DEFAULT,
+                            cipher: crate::model::PageCipher::Xaes256Gcm,
                             page: page.clone(),
                             plaintext: plain,
                             ciphertext: crate::memory::fixture_encrypt_output(
@@ -3964,6 +4092,7 @@ mod tests {
                 let cache = CacheId("00000000-0000-4000-8000-000000000003".into());
                 CryptoInput::Encrypt {
                     page_size: racer_wire::object::PageSize::DEFAULT,
+                    cipher: crate::model::PageCipher::Xaes256Gcm,
                     page: PageId {
                         version: ObjectVersion {
                             object: ObjectId {
@@ -4279,6 +4408,7 @@ mod tests {
                     .unwrap();
                 let input = CryptoInput::Encrypt {
                     page_size: racer_wire::object::PageSize::DEFAULT,
+                    cipher: crate::model::PageCipher::Xaes256Gcm,
                     page: PageId {
                         version: ObjectVersion {
                             object: ObjectId {
@@ -4391,6 +4521,7 @@ mod tests {
                 let result = futures::executor::block_on(client.execute(
                     CryptoInput::Encrypt {
                         page_size: racer_wire::object::PageSize::DEFAULT,
+                        cipher: crate::model::PageCipher::Xaes256Gcm,
                         page,
                         plaintext,
                         ciphertext: crate::memory::fixture_encrypt_output(&admission, ciphertext),
@@ -5036,6 +5167,7 @@ mod tests {
             let mut future = crypto.encrypt(
                 page.clone(),
                 racer_wire::object::PageSize::DEFAULT,
+                crate::model::PageCipher::Xaes256Gcm,
                 plaintext,
                 reservation,
                 &scope,
@@ -5166,6 +5298,7 @@ mod tests {
             let mut future = crypto.encrypt(
                 page.clone(),
                 racer_wire::object::PageSize::DEFAULT,
+                crate::model::PageCipher::Xaes256Gcm,
                 plaintext,
                 reservation,
                 &scope,
@@ -5274,6 +5407,7 @@ mod tests {
                 io.try_submit(permit.job(
                     CryptoInput::Encrypt {
                         page_size: racer_wire::object::PageSize::DEFAULT,
+                        cipher: crate::model::PageCipher::Xaes256Gcm,
                         page: page.clone(),
                         plaintext,
                         ciphertext: crate::memory::fixture_encrypt_output(&admission, ciphertext)

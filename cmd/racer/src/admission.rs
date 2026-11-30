@@ -309,6 +309,7 @@ mod observer_tests {
             origin_socket: "/o".into(),
             priority,
             mode: racer_wire::control::CacheMode::Cached,
+            encrypted: true,
             origin: None,
         };
         // Unknown caches use the default priority, so shares start equal.
@@ -354,6 +355,7 @@ mod observer_tests {
             origin_socket: "/o".into(),
             priority,
             mode: racer_wire::control::CacheMode::Cached,
+            encrypted: true,
             origin: None,
         };
         quotas
@@ -880,6 +882,7 @@ mod tests {
             origin_socket: "/o".into(),
             priority,
             mode: racer_wire::control::CacheMode::Cached,
+            encrypted: true,
             origin: None,
         };
         limits.range_window_pages = std::num::NonZeroUsize::new(2).unwrap();

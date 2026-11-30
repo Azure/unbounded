@@ -1193,6 +1193,7 @@ fn encrypted_copy(f: &mut Fixture) -> CiphertextCopy {
         f.fill.dependencies.crypto.encrypt(
             f.page.clone(),
             racer_wire::object::PageSize::DEFAULT,
+            crate::model::PageCipher::Xaes256Gcm,
             plaintext,
             ciphertext,
             &f.scope,
@@ -1421,6 +1422,7 @@ fn known_copy_full_page_still_requires_full_plaintext_admission() {
         f.fill.dependencies.crypto.encrypt(
             f.page.clone(),
             racer_wire::object::PageSize::DEFAULT,
+            crate::model::PageCipher::Xaes256Gcm,
             plaintext,
             ciphertext,
             &f.scope,
@@ -1976,6 +1978,7 @@ fn hedge_full_page_exact_plaintext_quotas_suppress_before_spending_serial_credit
             f.fill.dependencies.crypto.encrypt(
                 f.page.clone(),
                 racer_wire::object::PageSize::DEFAULT,
+                crate::model::PageCipher::Xaes256Gcm,
                 plaintext,
                 ciphertext,
                 &f.scope,
@@ -2056,6 +2059,7 @@ fn hedge_authenticated_metadata_conflict_cannot_win_over_retained_descriptor() {
             f.fill.dependencies.crypto.encrypt(
                 f.page.clone(),
                 racer_wire::object::PageSize::DEFAULT,
+                crate::model::PageCipher::Xaes256Gcm,
                 plaintext,
                 ciphertext,
                 &f.scope,

@@ -19,7 +19,7 @@ See [Racer concepts]({{< relref "concepts/racer" >}}) and the [Azure Blob cache 
 | API | `racer.unbounded-cloud.io/v1alpha1`, kind `ClusterCache` |
 | Resource / short name | `clustercaches` / `ccache` |
 | Scope | Cluster-scoped |
-| Fields | Optional `spec.origin` for an Azure Blob origin that the dataplane reads directly; optional `spec.priority` for the cache's share of node capacity; optional `spec.passthrough` to proxy reads without caching; optional `spec.nodeSelector` to limit the cache to some nodes; no `status` |
+| Fields | Optional `spec.origin` for an Azure Blob origin that the dataplane reads directly; optional `spec.priority` for the cache's share of node capacity; optional `spec.passthrough` to proxy reads without caching; optional `spec.nodeSelector` to limit the cache to some nodes; optional `spec.encryption` to turn off page encryption; no `status` |
 | Name | DNS subdomain, at most 82 characters total and 63 per dot-separated label |
 | Identity | Kubernetes UID, not name; deleting and recreating a cache creates a new identity |
 
@@ -151,6 +151,24 @@ spec:
 
 The controller and dataplane must run the same version. A mismatched pair
 rejects the cache catalog.
+
+### Encryption
+
+Racer encrypts and authenticates every page. Set `spec.encryption: Disabled` to
+skip encryption for a cache whose data does not need it and save the CPU it
+costs. Pages are still authenticated with the cache key, so tampered pages are
+rejected, but they are kept in memory and on disk and sent between nodes in
+cleartext. GPU reads of these pages go through host memory.
+
+```yaml
+spec:
+  encryption: Disabled
+```
+
+- `spec.encryption` is `Enabled` or `Disabled`. Unset means `Enabled`.
+- It is fixed at creation. Create a new ClusterCache to change it.
+- Upgrade every control seat and dataplane before you set it, because an older
+  parser rejects the whole publication.
 
 ### Azure origin
 

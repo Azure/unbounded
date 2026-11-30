@@ -292,6 +292,7 @@ fn active_crypto_operation_completes_after_rotation_with_its_original_key_lease(
     let mut operation = client.execute(
         CryptoInput::Encrypt {
             page_size: racer_wire::object::PageSize::DEFAULT,
+            cipher: racer::model::PageCipher::Xaes256Gcm,
             page,
             plaintext,
             ciphertext: Box::new(

@@ -363,6 +363,7 @@ mod tests {
             origin_socket,
             priority,
             mode: racer_wire::control::CacheMode::Cached,
+            encrypted: true,
             origin: None,
         }
     }

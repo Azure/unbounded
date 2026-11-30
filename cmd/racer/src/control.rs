@@ -240,6 +240,15 @@ impl Availability {
         self.mode(cache).passthrough()
     }
 
+    /// Cipher that seals this cache's new pages. Unknown caches encrypt.
+    pub fn page_cipher(&self, cache: &CacheId) -> crate::model::PageCipher {
+        if self.with_cache(cache, |c| c.is_none_or(|c| c.encrypted)) {
+            crate::model::PageCipher::Xaes256Gcm
+        } else {
+            crate::model::PageCipher::Xaes256GcmTagOnly
+        }
+    }
+
     /// Freshness policy of this cache's published origin. Absent when the cache
     /// has no published origin and a self-deployed origin process defines
     /// freshness instead.
@@ -379,6 +388,7 @@ pub(crate) fn test_cache_definition(
         origin_socket,
         priority: racer_wire::control::DEFAULT_PRIORITY,
         mode,
+        encrypted: true,
         origin,
     }
 }
@@ -3392,6 +3402,7 @@ mod caches_tests {
             origin_socket: PathBuf::new(),
             priority,
             mode: racer_wire::control::CacheMode::default(),
+            encrypted: true,
             origin: None,
         }
     }
@@ -3409,5 +3420,36 @@ mod caches_tests {
         assert!(!caches.contains(&CacheId("d".into())));
         assert_eq!(caches[0].id, CacheId("c".into()));
         assert!(!Caches::default().contains(&CacheId("a".into())));
+    }
+
+    #[test]
+    fn page_cipher_follows_cache_encryption() {
+        use crate::model::PageCipher;
+        let env = racer_io::Env::host();
+        let cache = CacheId(crate::test_support::security::CACHE.into());
+        let availability = crate::test_support::availability(&env);
+        for (encrypted, cipher) in [
+            (true, PageCipher::Xaes256Gcm),
+            (false, PageCipher::Xaes256GcmTagOnly),
+        ] {
+            availability.publish_definitions(
+                &env,
+                vec![CacheDefinition {
+                    encrypted,
+                    ..test_cache_definition(
+                        cache.clone(),
+                        "cipher",
+                        racer_wire::control::CacheMode::Cached,
+                        None,
+                    )
+                }],
+            );
+            assert_eq!(availability.page_cipher(&cache), cipher);
+        }
+        // Unknown caches never weaken protection.
+        assert_eq!(
+            availability.page_cipher(&CacheId("unknown".into())),
+            PageCipher::Xaes256Gcm
+        );
     }
 }

@@ -319,6 +319,7 @@ fn remote_candidate_with_churn(
             origin_socket: "/run/racer/remote/origin/socket".into(),
             priority: racer_wire::control::DEFAULT_PRIORITY,
             mode: racer_wire::control::CacheMode::Cached,
+            encrypted: true,
             origin: None,
         }],
         members: (0..4)
@@ -968,6 +969,7 @@ fn metadata_coordinator_with_newer_publication(
             origin_socket: "/run/racer/remote/origin/socket".into(),
             priority: racer_wire::control::DEFAULT_PRIORITY,
             mode: racer_wire::control::CacheMode::Cached,
+            encrypted: true,
             origin: None,
         }],
         page_size: racer_wire::object::PageSize::DEFAULT,

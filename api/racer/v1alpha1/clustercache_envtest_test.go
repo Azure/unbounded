@@ -544,3 +544,89 @@ func TestEnvtestClusterCachePassthroughValidation(t *testing.T) {
 		require.NoError(t, update(t, name, nil))
 	})
 }
+
+func TestEnvtestClusterCacheEncryptionValidation(t *testing.T) {
+	assets := os.Getenv("KUBEBUILDER_ASSETS")
+	if assets == "" {
+		t.Skip("set KUBEBUILDER_ASSETS for real API validation tests")
+	}
+
+	environment := &envtest.Environment{BinaryAssetsDirectory: assets, CRDDirectoryPaths: []string{"crd"}, ErrorIfCRDPathMissing: true}
+	rc, err := environment.Start()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, environment.Stop()) })
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, AddToScheme(scheme))
+	c, err := client.New(rc, client.Options{Scheme: scheme})
+	require.NoError(t, err)
+
+	n := 0
+	create := func(encryption any) (string, error) {
+		n++
+		name := fmt.Sprintf("encryption-%d", n)
+		spec := map[string]any{}
+
+		if encryption != nil {
+			spec["encryption"] = encryption
+		}
+
+		obj := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": GroupVersion.String(),
+			"kind":       "ClusterCache",
+			"metadata":   map[string]any{"name": name},
+			"spec":       spec,
+		}}
+
+		return name, c.Create(t.Context(), obj)
+	}
+
+	update := func(t *testing.T, name string, encryption any) error {
+		t.Helper()
+
+		obj := &unstructured.Unstructured{}
+		obj.SetGroupVersionKind(GroupVersion.WithKind("ClusterCache"))
+		require.NoError(t, c.Get(t.Context(), client.ObjectKey{Name: name}, obj))
+
+		if encryption == nil {
+			unstructured.RemoveNestedField(obj.Object, "spec", "encryption")
+		} else {
+			require.NoError(t, unstructured.SetNestedField(obj.Object, encryption, "spec", "encryption"))
+		}
+
+		return c.Update(t.Context(), obj)
+	}
+
+	for _, encryption := range []any{nil, "Enabled", "Disabled"} {
+		t.Run(fmt.Sprintf("accepts %v", encryption), func(t *testing.T) {
+			_, err := create(encryption)
+			require.NoError(t, err)
+		})
+	}
+
+	for _, encryption := range []any{"disabled", "", "None"} {
+		t.Run(fmt.Sprintf("rejects %q", encryption), func(t *testing.T) {
+			_, err := create(encryption)
+			require.True(t, apierrors.IsInvalid(err), "%v", err)
+			require.ErrorContains(t, err, "spec.encryption")
+		})
+	}
+
+	t.Run("allows switching between unset and Enabled", func(t *testing.T) {
+		name, err := create(nil)
+		require.NoError(t, err)
+		require.NoError(t, update(t, name, "Enabled"))
+		require.NoError(t, update(t, name, nil))
+	})
+
+	for _, change := range [][2]any{{nil, "Disabled"}, {"Enabled", "Disabled"}, {"Disabled", "Enabled"}, {"Disabled", nil}} {
+		t.Run(fmt.Sprintf("rejects changing %v to %v", change[0], change[1]), func(t *testing.T) {
+			name, err := create(change[0])
+			require.NoError(t, err)
+
+			err = update(t, name, change[1])
+			require.True(t, apierrors.IsInvalid(err), "%v", err)
+			require.ErrorContains(t, err, "spec.encryption cannot be changed")
+		})
+	}
+}

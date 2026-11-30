@@ -251,6 +251,7 @@ fn failed_crypto_output_is_scrubbed(config: &Config) {
             watch(plaintext.bytes().unwrap().as_ptr());
             CryptoInput::Encrypt {
                 page_size: racer_wire::object::PageSize::DEFAULT,
+                cipher: racer::model::PageCipher::Xaes256Gcm,
                 page: descriptor.page,
                 plaintext,
                 ciphertext: Box::new(

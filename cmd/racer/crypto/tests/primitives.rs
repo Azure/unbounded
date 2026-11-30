@@ -993,6 +993,28 @@ mod identity_workflows {
             Err(Error::CorruptRecord)
         );
         assert_eq!(inout, [0; 3]);
+
+        // Tagged pages keep the body unencrypted under a tag that tag-only
+        // verification accepts.
+        let mut tagged = [0; 19];
+        page.tag_page(&cache, &nonce, b"aad", b"abc", &mut tagged)
+            .unwrap();
+        let (body, tag) = tagged.split_at(3);
+        assert_eq!(body, b"abc");
+        page.verify_page_tag(&cache, page.id(), &nonce, &[b"aad"], body, tag)
+            .unwrap();
+        assert_eq!(
+            page.verify_page_tag(&cache, page.id(), &nonce, &[b"aad"], b"abd", tag),
+            Err(Error::CorruptRecord)
+        );
+        assert_eq!(
+            page.tag_page(&cache, &nonce, b"aad", b"abc", &mut tagged[1..]),
+            Err(Error::CorruptRecord)
+        );
+        assert_eq!(
+            credentials.tag_page(&cache, &nonce, b"aad", b"abc", &mut tagged),
+            Err(Error::MissingKey)
+        );
         let original = sealed;
         assert_eq!(
             credentials.seal_page(&cache, &nonce, b"aad", b"abc", &mut sealed),
