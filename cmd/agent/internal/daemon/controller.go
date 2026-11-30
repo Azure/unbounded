@@ -25,9 +25,11 @@ import (
 
 	v1alpha3 "github.com/Azure/unbounded/api/machina/v1alpha3"
 	"github.com/Azure/unbounded/cmd/agent/internal/installstate"
+	"github.com/Azure/unbounded/internal/provision"
 	daemon "github.com/Azure/unbounded/pkg/agent/daemon"
 	"github.com/Azure/unbounded/pkg/agent/goalstates"
 	"github.com/Azure/unbounded/pkg/agent/isolation"
+	"github.com/Azure/unbounded/pkg/agent/registryauth"
 )
 
 type repaveReconciler struct {
@@ -182,17 +184,22 @@ func runController(
 	// condition. It is not part of the serialized repave/machine-operation
 	// controller because it does not repave or restart the whole stack; it
 	// configures and verifies the kubelet's credential provider in place.
-	registryAuth := &registryAuthReconciler{
-		log:         log,
-		machineName: machineName,
-		active:      func(l *slog.Logger) (*ActiveMachine, error) { return nodeOperator.FindActiveMachine(l) },
-		backends:    backends,
-		client:      c,
-	}
-	if err := ctrl.NewControllerManagedBy(mgr).
-		Named("unbounded-agent-registry-auth").
-		For(&v1alpha3.Machine{}, builder.WithPredicates(registryAuthPredicate(machineName))).
-		Complete(&registryAuthControllerAdapter{r: registryAuth}); err != nil {
+	if err := registryauth.SetupWithManager(mgr, registryauth.Options{
+		Name:        "unbounded-agent-registry-auth",
+		Log:         log,
+		Client:      c,
+		MachineName: machineName,
+		Active: func(l *slog.Logger) (*registryauth.Active, error) {
+			active, err := nodeOperator.FindActiveMachine(l)
+			if err != nil {
+				return nil, err
+			}
+
+			return &registryauth.Active{Name: active.Name, Config: active.Config, Mode: active.Mode}, nil
+		},
+		Executors: registryAuthExecutors(backends),
+		StateDir:  goalstates.AgentConfigDir,
+	}); err != nil {
 		return fmt.Errorf("setup registry-auth controller: %w", err)
 	}
 
@@ -237,3 +244,21 @@ func (r *repaveReconciler) SetupController(b *builder.TypedBuilder[daemon.Reques
 }
 
 var _ daemon.RepaveReconciler = (*repaveReconciler)(nil)
+
+// registryAuthExecutors runs the registry-auth reconciler's node commands
+// through the same mode backends the daemon operates.
+func registryAuthExecutors(backends ModeBackends) registryauth.Executors {
+	executors := make(registryauth.Executors, len(backends))
+
+	for mode, newBackend := range backends {
+		if newBackend == nil {
+			continue
+		}
+
+		executors[mode] = func(log *slog.Logger, cfg *provision.AgentConfig) registryauth.Executor {
+			return newBackend(log, cfg)
+		}
+	}
+
+	return executors
+}

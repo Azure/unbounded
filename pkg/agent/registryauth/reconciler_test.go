@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // SPDX-License-Identifier: Apache-2.0
 
-package daemon
+package registryauth
 
 import (
 	"context"
@@ -15,8 +15,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	v1alpha3 "github.com/Azure/unbounded/api/machina/v1alpha3"
-	"github.com/Azure/unbounded/internal/provision"
-	"github.com/Azure/unbounded/internal/registryauth"
+	authpolicy "github.com/Azure/unbounded/internal/registryauth"
+	"github.com/Azure/unbounded/pkg/agent/config"
 	"github.com/Azure/unbounded/pkg/agent/goalstates"
 	"github.com/Azure/unbounded/pkg/agent/isolation"
 )
@@ -37,13 +37,13 @@ func TestDesiredRegistryAuth(t *testing.T) {
 		},
 		{
 			name:       "external mode is external",
-			spec:       &v1alpha3.RegistryAuthPolicy{Mode: registryauth.ExternalMode},
+			spec:       &v1alpha3.RegistryAuthPolicy{Mode: authpolicy.ExternalMode},
 			wantActive: false,
 		},
 		{
 			name: "identity binding is active",
 			spec: &v1alpha3.RegistryAuthPolicy{
-				Mode: registryauth.IdentityBindingMode, Registry: "myacr.azurecr.io", ClientID: "a", TenantID: "b",
+				Mode: authpolicy.IdentityBindingMode, Registry: "myacr.azurecr.io", ClientID: "a", TenantID: "b",
 				SNIName: "c", ProxyAddress: "d", Audience: "e", CACert: "f",
 			},
 			wantActive:   true,
@@ -75,9 +75,9 @@ func TestDesiredRegistryAuth(t *testing.T) {
 func TestRegistryAuthPolicyHashStable(t *testing.T) {
 	t.Parallel()
 
-	p1 := registryauth.Config{Mode: registryauth.IdentityBindingMode, Registry: "r", ClientID: "c", TenantID: "t"}
-	p2 := registryauth.Config{Mode: registryauth.IdentityBindingMode, Registry: "r", ClientID: "c", TenantID: "t"}
-	p3 := registryauth.Config{Mode: registryauth.IdentityBindingMode, Registry: "other", ClientID: "c", TenantID: "t"}
+	p1 := authpolicy.Config{Mode: authpolicy.IdentityBindingMode, Registry: "r", ClientID: "c", TenantID: "t"}
+	p2 := authpolicy.Config{Mode: authpolicy.IdentityBindingMode, Registry: "r", ClientID: "c", TenantID: "t"}
+	p3 := authpolicy.Config{Mode: authpolicy.IdentityBindingMode, Registry: "other", ClientID: "c", TenantID: "t"}
 
 	require.Equal(t, registryAuthPolicyHash(p1), registryAuthPolicyHash(p2))
 	require.NotEqual(t, registryAuthPolicyHash(p1), registryAuthPolicyHash(p3))
@@ -93,23 +93,21 @@ func TestRegistryAuthBackoff(t *testing.T) {
 }
 
 func TestLoadSaveRegistryAuthBudget(t *testing.T) {
-	orig := registryAuthBudgetDir
+	t.Parallel()
 
-	registryAuthBudgetDir = t.TempDir()
-	defer func() { registryAuthBudgetDir = orig }()
-
+	dir := t.TempDir()
 	slot := "kube1"
 
-	b, err := loadRegistryAuthBudget(slot)
+	b, err := loadRegistryAuthBudget(dir, slot)
 	require.NoError(t, err)
 	require.Equal(t, 0, b.Attempts)
 
 	b.Attempts = 2
 	b.PolicyHash = "abc"
 	b.LastAttempt = time.Now().Truncate(time.Second)
-	require.NoError(t, saveRegistryAuthBudget(slot, b))
+	require.NoError(t, saveRegistryAuthBudget(dir, slot, b))
 
-	reloaded, err := loadRegistryAuthBudget(slot)
+	reloaded, err := loadRegistryAuthBudget(dir, slot)
 	require.NoError(t, err)
 	require.Equal(t, 2, reloaded.Attempts)
 	require.Equal(t, "abc", reloaded.PolicyHash)
@@ -118,12 +116,7 @@ func TestLoadSaveRegistryAuthBudget(t *testing.T) {
 func TestPendingWorkRecordRoundTrip(t *testing.T) {
 	t.Parallel()
 
-	orig := registryAuthBudgetDir
-
-	registryAuthBudgetDir = t.TempDir()
-	defer func() { registryAuthBudgetDir = orig }()
-
-	r := &registryAuthReconciler{}
+	r := &registryAuthReconciler{stateDir: t.TempDir()}
 	slot := "kube1"
 
 	pending, err := r.readPending(slot)
@@ -143,7 +136,7 @@ func TestPendingWorkRecordRoundTrip(t *testing.T) {
 	require.Equal(t, "abc", pending.PolicyHash)
 	require.False(t, pending.Work)
 
-	path := registryAuthPendingPath(slot)
+	path := registryAuthPendingPath(r.stateDir, slot)
 	require.NoError(t, os.WriteFile(path, []byte("{not json"), 0o644))
 
 	_, err = r.readPending(slot)
@@ -204,7 +197,7 @@ func TestApplyProviderToNodeConfig(t *testing.T) {
 
 	tt := []struct {
 		name       string
-		policy     *registryauth.Config
+		policy     *authpolicy.Config
 		customer   *goalstates.ImageCredentialProvider
 		wantChange bool
 		wantErr    bool
@@ -215,14 +208,14 @@ func TestApplyProviderToNodeConfig(t *testing.T) {
 	}{
 		{
 			name:       "attach with no customer provider adds managed flags",
-			policy:     &registryauth.Config{Mode: registryauth.IdentityBindingMode},
+			policy:     &authpolicy.Config{Mode: authpolicy.IdentityBindingMode},
 			customer:   nil,
 			wantChange: true,
 			wantFlags:  true,
 		},
 		{
 			name:       "attach rejects a different customer provider",
-			policy:     &registryauth.Config{Mode: registryauth.IdentityBindingMode},
+			policy:     &authpolicy.Config{Mode: authpolicy.IdentityBindingMode},
 			customer:   customerProvider,
 			wantChange: false,
 			wantErr:    true,
@@ -329,7 +322,7 @@ func TestApplyProviderToNodeConfigRoundtrip(t *testing.T) {
 	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
 
 	// Step 1: attach. The managed pair appears.
-	changed, err := applyProviderToNodeConfig(root, isolation.ModeNSpawn, nil, gs, &registryauth.Config{Mode: registryauth.IdentityBindingMode})
+	changed, err := applyProviderToNodeConfig(root, isolation.ModeNSpawn, nil, gs, &authpolicy.Config{Mode: authpolicy.IdentityBindingMode})
 	require.NoError(t, err)
 	require.True(t, changed)
 
@@ -338,7 +331,7 @@ func TestApplyProviderToNodeConfigRoundtrip(t *testing.T) {
 	require.Contains(t, string(data), "--image-credential-provider-config="+goalstates.RegistryAuthCredentialConfigPath)
 	require.Contains(t, string(data), "--image-credential-provider-bin-dir="+goalstates.RegistryAuthProviderBinDir)
 
-	changed, err = applyProviderToNodeConfig(root, isolation.ModeNSpawn, nil, gs, &registryauth.Config{Mode: registryauth.IdentityBindingMode})
+	changed, err = applyProviderToNodeConfig(root, isolation.ModeNSpawn, nil, gs, &authpolicy.Config{Mode: authpolicy.IdentityBindingMode})
 	require.NoError(t, err)
 	require.False(t, changed, "reapplying the same provider must not require another restart")
 
@@ -369,7 +362,7 @@ func TestApplyProviderToNodeConfigRoundtrip(t *testing.T) {
 	before, err := os.ReadFile(path)
 	require.NoError(t, err)
 
-	changed, err = applyProviderToNodeConfig(root, isolation.ModeNSpawn, nil, gs2, &registryauth.Config{Mode: registryauth.IdentityBindingMode})
+	changed, err = applyProviderToNodeConfig(root, isolation.ModeNSpawn, nil, gs2, &authpolicy.Config{Mode: authpolicy.IdentityBindingMode})
 	require.Error(t, err)
 	require.False(t, changed)
 
@@ -516,14 +509,14 @@ func TestVerifyKubeletExternalSplitFormIsRegression(t *testing.T) {
 	r := &registryAuthReconciler{
 		log:         slog.New(slog.NewTextHandler(os.Stderr, nil)),
 		machineName: "test-machine",
-		backends: ModeBackends{
-			isolation.ModeNSpawn: func(log *slog.Logger, cfg *provision.AgentConfig) isolation.Backend {
+		executors: Executors{
+			isolation.ModeNSpawn: func(*slog.Logger, *config.AgentConfig) Executor {
 				return backend
 			},
 		},
 	}
 
-	active := &ActiveMachine{
+	active := &Active{
 		Name: "test-machine",
 		Mode: isolation.ModeNSpawn,
 	}

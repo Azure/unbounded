@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // SPDX-License-Identifier: Apache-2.0
 
-package daemon
+package registryauth
 
 import (
 	"context"
@@ -15,7 +15,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Azure/unbounded/internal/registryauth"
+	authpolicy "github.com/Azure/unbounded/internal/registryauth"
 	"github.com/Azure/unbounded/pkg/agent/goalstates"
 	"github.com/Azure/unbounded/pkg/agent/isolation"
 	"github.com/Azure/unbounded/pkg/agent/isolation/container"
@@ -39,13 +39,13 @@ import (
 // to remain available for every reconcile pass. The provider download
 // (ensureACRProviderBinary) resolves the bundle lazily, only when a download is
 // actually needed.
-func registryAuthNodeStart(log *slog.Logger, active *ActiveMachine) (*goalstates.MachineGoalState, error) {
+func registryAuthNodeStart(log *slog.Logger, active *Active) (*goalstates.MachineGoalState, error) {
 	gs, err := goalstates.ResolveMachineForPreflight(log, active.Config, active.Name, nil)
 	if err != nil {
 		return nil, fmt.Errorf("resolve node stack root for %s: %w", active.Name, err)
 	}
 
-	switch activeModeOf(active) {
+	switch modeOf(active) {
 	case isolation.ModeNone:
 		gs.NodeStart.RootOverride = none.Root{}
 	case isolation.ModeContainer:
@@ -69,7 +69,7 @@ func registryAuthNodeStart(log *slog.Logger, active *ActiveMachine) (*goalstates
 // The offline bundle is resolved only when a download is actually needed. A node
 // that already carries the provider binary (the common steady state) does not
 // need the bootstrap source to remain available.
-func ensureACRProviderBinary(ctx context.Context, log *slog.Logger, active *ActiveMachine, gs *goalstates.MachineGoalState) error {
+func ensureACRProviderBinary(ctx context.Context, log *slog.Logger, active *Active, gs *goalstates.MachineGoalState) error {
 	gs.RootFS.RootOverride = gs.NodeStart.Root()
 
 	target := gs.RootFS.Root().Path(filepath.Join(goalstates.RegistryAuthProviderBinDir, goalstates.RegistryAuthProviderName))
@@ -127,7 +127,7 @@ func registryAuthProviderFlags() []string {
 // the provider flags. This is simpler and safer than parsing the existing
 // drop-in: if the file was manually edited, we re-render the canonical form,
 // which is what the agent already does on every repave.
-func applyProviderToNodeConfig(root isolation.NodeRoot, mode isolation.Mode, active *ActiveMachine, gs *goalstates.MachineGoalState, policy *registryauth.Config) (bool, error) {
+func applyProviderToNodeConfig(root isolation.NodeRoot, mode isolation.Mode, active *Active, gs *goalstates.MachineGoalState, policy *authpolicy.Config) (bool, error) {
 	path := registryAuthNodeConfigDropIn(root, mode)
 	kubelet := gs.NodeStart.Kubelet
 
@@ -339,7 +339,7 @@ func registryAuthBackoff(attempts int) time.Duration {
 }
 
 // registryAuthPolicyHash is a stable digest of the active policy.
-func registryAuthPolicyHash(policy registryauth.Config) string {
+func registryAuthPolicyHash(policy authpolicy.Config) string {
 	data, err := json.Marshal(policy)
 	if err != nil {
 		return ""
@@ -375,7 +375,7 @@ func registryAuthFailureOutcome(_ string, err error) (reason, message string, af
 	case isBackoffPending(err):
 		return "RestartBackoff", "waiting out the bounded-restart backoff after a failed kubelet restart", backoffWait(err)
 	case isBudgetExhausted(err):
-		return registryauth.ConditionReasonRestartBudgetExhausted, err.Error(), 0
+		return authpolicy.ConditionReasonRestartBudgetExhausted, err.Error(), 0
 	default:
 		return "RestartFailed", err.Error(), registryAuthRequeue
 	}
@@ -402,8 +402,8 @@ func backoffWait(err error) time.Duration {
 }
 
 // loadRegistryAuthBudget reads the persisted budget for a slot.
-func loadRegistryAuthBudget(slot string) (*registryAuthBudget, error) {
-	path := registryAuthBudgetPath(slot)
+func loadRegistryAuthBudget(dir, slot string) (*registryAuthBudget, error) {
+	path := registryAuthBudgetPath(dir, slot)
 
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -424,12 +424,12 @@ func loadRegistryAuthBudget(slot string) (*registryAuthBudget, error) {
 
 // resetBudget clears a slot's bounded-restart budget.
 func (r *registryAuthReconciler) resetBudget(slot, policyHash string) error {
-	return saveRegistryAuthBudget(slot, &registryAuthBudget{PolicyHash: policyHash})
+	return saveRegistryAuthBudget(r.stateDir, slot, &registryAuthBudget{PolicyHash: policyHash})
 }
 
 // saveRegistryAuthBudget persists the budget for a slot atomically.
-func saveRegistryAuthBudget(slot string, budget *registryAuthBudget) error {
-	path := registryAuthBudgetPath(slot)
+func saveRegistryAuthBudget(dir, slot string, budget *registryAuthBudget) error {
+	path := registryAuthBudgetPath(dir, slot)
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
@@ -573,7 +573,7 @@ func providerFlagEffectiveValue(tokens []string, name string) (string, bool) {
 }
 
 // registryAuthProcessArgv reads /proc/<pid>/cmdline in the node's namespace.
-func registryAuthProcessArgv(ctx context.Context, backend isolation.Backend, active *ActiveMachine, pid int) ([]string, error) {
+func registryAuthProcessArgv(ctx context.Context, backend Executor, active *Active, pid int) ([]string, error) {
 	res, err := backend.Exec(ctx, isolation.SlotName(active.Name), isolation.ExecSpec{
 		Args: []string{"cat", fmt.Sprintf("/proc/%d/cmdline", pid)},
 	})
@@ -594,7 +594,7 @@ func registryAuthProcessArgv(ctx context.Context, backend isolation.Backend, act
 
 // registryAuthMainPID reads the unit's MainPID through the node's systemd
 // manager.
-func registryAuthMainPID(ctx context.Context, backend isolation.Backend, active *ActiveMachine, unit string) (int, error) {
+func registryAuthMainPID(ctx context.Context, backend Executor, active *Active, unit string) (int, error) {
 	res, err := backend.Exec(ctx, isolation.SlotName(active.Name), isolation.ExecSpec{
 		Args: []string{"systemctl", "show", "-p", "MainPID", "--value", unit},
 	})

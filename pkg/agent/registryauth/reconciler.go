@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // SPDX-License-Identifier: Apache-2.0
 
-package daemon
+package registryauth
 
 import (
 	"context"
@@ -20,7 +20,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	v1alpha3 "github.com/Azure/unbounded/api/machina/v1alpha3"
-	"github.com/Azure/unbounded/internal/registryauth"
+	authpolicy "github.com/Azure/unbounded/internal/registryauth"
 	"github.com/Azure/unbounded/pkg/agent/goalstates"
 	"github.com/Azure/unbounded/pkg/agent/isolation"
 )
@@ -42,16 +42,11 @@ const (
 	registryAuthBackoffFactor = 2
 )
 
-// registryAuthBudgetDir is where the agent persists the per-slot restart
-// budgets. It is a package variable so tests can redirect it; production uses
-// the agent config directory next to the applied configuration.
-var registryAuthBudgetDir = goalstates.AgentConfigDir
-
 // registryAuthBudgetPath is where the agent persists the per-slot restart
-// budget. It survives agent restarts, so a host that reboots does not get a
-// fresh budget for a still-failing policy.
-func registryAuthBudgetPath(slot string) string {
-	return filepath.Join(registryAuthBudgetDir, "registry-auth-restart-"+slot+".json")
+// budget under dir. It survives agent restarts, so a host that reboots does not
+// get a fresh budget for a still-failing policy.
+func registryAuthBudgetPath(dir, slot string) string {
+	return filepath.Join(dir, "registry-auth-restart-"+slot+".json")
 }
 
 // registryAuthBudget is the persisted bounded-restart state for one slot.
@@ -75,12 +70,17 @@ type registryAuthReconciler struct {
 	machineName string
 
 	// active returns the currently active node slot and its applied
-	// configuration. It is the nodeOperator's FindActiveMachine.
-	active func(*slog.Logger) (*ActiveMachine, error)
-	// backends is the backend of every isolation mode this agent can operate.
-	backends ModeBackends
+	// configuration.
+	active func(*slog.Logger) (*Active, error)
+	// executors runs commands in the node stack of every isolation mode the
+	// host agent can operate.
+	executors Executors
 	// client writes the Machine status condition.
 	client client.Client
+	// stateDir holds the per-slot restart budget and pending-work ledgers.
+	stateDir string
+	// ready gates host mutation; nil means always ready.
+	ready func() bool
 }
 
 // registryAuthActivePolicy reports the desired registry-auth policy for the
@@ -88,7 +88,7 @@ type registryAuthReconciler struct {
 // is the full policy (set only when active).
 type registryAuthActivePolicy struct {
 	active     bool
-	policy     registryauth.Config
+	policy     authpolicy.Config
 	policyHash string
 }
 
@@ -96,11 +96,11 @@ func desiredRegistryAuth(machine *v1alpha3.Machine) registryAuthActivePolicy {
 	p := registryAuthActivePolicy{}
 
 	spec := machine.Spec.RegistryAuth
-	if spec == nil || spec.Mode == "" || spec.Mode == registryauth.ExternalMode {
+	if spec == nil || spec.Mode == "" || spec.Mode == authpolicy.ExternalMode {
 		return p
 	}
 
-	policy := registryauth.Config{
+	policy := authpolicy.Config{
 		Mode:         spec.Mode,
 		Registry:     spec.Registry,
 		ClientID:     spec.ClientID,
@@ -111,7 +111,7 @@ func desiredRegistryAuth(machine *v1alpha3.Machine) registryAuthActivePolicy {
 		CACert:       spec.CACert,
 	}
 
-	if policy.Mode != registryauth.IdentityBindingMode {
+	if policy.Mode != authpolicy.IdentityBindingMode {
 		// An unknown mode is treated as external: the kubelet's authentication
 		// is left untouched rather than configured with a half-known policy.
 		return p
@@ -127,7 +127,11 @@ func desiredRegistryAuth(machine *v1alpha3.Machine) registryAuthActivePolicy {
 // ReconcileRegistryAuth brings the kubelet's credential provider to the desired
 // state described by the machine's spec.registryAuth.
 func (r *registryAuthReconciler) ReconcileRegistryAuth(ctx context.Context) (reconcile.Result, error) {
-	machine, err := getLocalMachine(ctx, r.client, r.machineName)
+	if r.ready != nil && !r.ready() {
+		return reconcile.Result{RequeueAfter: registryAuthNotReadyRequeue}, nil
+	}
+
+	machine, err := getMachine(ctx, r.client, r.machineName)
 	if err != nil {
 		return reconcile.Result{}, err
 	}
@@ -238,9 +242,9 @@ func (r *registryAuthReconciler) ReconcileRegistryAuth(ctx context.Context) (rec
 	// The healthy condition reasons match the API contract: "Configured" for an
 	// active, verified managed provider, and "External" when the policy leaves
 	// the kubelet's authentication untouched.
-	reason := registryauth.ConditionReasonExternal
+	reason := authpolicy.ConditionReasonExternal
 	if desired.active {
-		reason = registryauth.ConditionReasonConfigured
+		reason = authpolicy.ConditionReasonConfigured
 	}
 
 	if err := r.writeCondition(ctx, machine, true, reason, registryAuthHealthMessage(desired)); err != nil {
@@ -273,8 +277,8 @@ type registryAuthPending struct {
 	Work bool `json:"work"`
 }
 
-func registryAuthPendingPath(slot string) string {
-	return filepath.Join(registryAuthBudgetDir, "registry-auth-pending-"+slot+".json")
+func registryAuthPendingPath(dir, slot string) string {
+	return filepath.Join(dir, "registry-auth-pending-"+slot+".json")
 }
 
 // pendingWork brings the provider binary, the credential-provider and azure
@@ -291,7 +295,7 @@ func registryAuthPendingPath(slot string) string {
 // manager reload is retried whenever work is owed, even when this pass made no
 // on-disk change, so a reload that failed or was skipped by a crash is not
 // lost.
-func (r *registryAuthReconciler) pendingWork(ctx context.Context, active *ActiveMachine, gs *goalstates.MachineGoalState, desired registryAuthActivePolicy) (*pendingWorkResult, error) {
+func (r *registryAuthReconciler) pendingWork(ctx context.Context, active *Active, gs *goalstates.MachineGoalState, desired registryAuthActivePolicy) (*pendingWorkResult, error) {
 	root := gs.NodeStart.Root()
 	slot := active.Name
 
@@ -348,7 +352,7 @@ func (r *registryAuthReconciler) pendingWork(ctx context.Context, active *Active
 
 		// Toggle the managed provider flags in the kubelet node-config drop-in
 		// by re-rendering from the template with the provider on.
-		if c, err := applyProviderToNodeConfig(root, activeModeOf(active), active, gs, &desired.policy); err != nil {
+		if c, err := applyProviderToNodeConfig(root, modeOf(active), active, gs, &desired.policy); err != nil {
 			return nil, fmt.Errorf("apply provider to node-config drop-in: %w", err)
 		} else {
 			changed = changed || c
@@ -356,7 +360,7 @@ func (r *registryAuthReconciler) pendingWork(ctx context.Context, active *Active
 	} else {
 		// No managed provider: re-render the drop-in from the template with the
 		// provider off, leaving the kubelet's other authentication untouched.
-		if c, err := applyProviderToNodeConfig(root, activeModeOf(active), active, gs, nil); err != nil {
+		if c, err := applyProviderToNodeConfig(root, modeOf(active), active, gs, nil); err != nil {
 			return nil, fmt.Errorf("remove provider from node-config drop-in: %w", err)
 		} else {
 			changed = changed || c
@@ -394,7 +398,7 @@ func (r *registryAuthReconciler) pendingWork(ctx context.Context, active *Active
 }
 
 func (r *registryAuthReconciler) readPending(slot string) (*registryAuthPending, error) {
-	path := registryAuthPendingPath(slot)
+	path := registryAuthPendingPath(r.stateDir, slot)
 
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -416,7 +420,7 @@ func (r *registryAuthReconciler) readPending(slot string) (*registryAuthPending,
 }
 
 func (r *registryAuthReconciler) savePending(slot, policyHash string, work bool) error {
-	return writeJSONFile(registryAuthPendingPath(slot), &registryAuthPending{PolicyHash: policyHash, Work: work})
+	return writeJSONFile(registryAuthPendingPath(r.stateDir, slot), &registryAuthPending{PolicyHash: policyHash, Work: work})
 }
 
 // clearPendingWork records that the policy revision was applied and verified,
@@ -434,7 +438,7 @@ func (r *registryAuthReconciler) clearPendingWork(slot, policyHash string) error
 // mode-correct reload: it runs through the node's backend (in-machine for
 // nspawn/container, on the host for none) so the manager that owns the kubelet
 // unit is the one reloaded.
-func (r *registryAuthReconciler) reloadKubeletUnit(ctx context.Context, active *ActiveMachine) error {
+func (r *registryAuthReconciler) reloadKubeletUnit(ctx context.Context, active *Active) error {
 	backend, err := r.backendFor(active)
 	if err != nil {
 		return err
@@ -455,10 +459,10 @@ func (r *registryAuthReconciler) reloadKubeletUnit(ctx context.Context, active *
 // reported as the failure so the caller backs off. The budget is charged
 // before the disruptive restart, so a restart that cannot be verified still
 // counts.
-func (r *registryAuthReconciler) boundedRestartKubelet(ctx context.Context, active *ActiveMachine, desired registryAuthActivePolicy) error {
+func (r *registryAuthReconciler) boundedRestartKubelet(ctx context.Context, active *Active, desired registryAuthActivePolicy) error {
 	slot := active.Name
 
-	budget, err := loadRegistryAuthBudget(slot)
+	budget, err := loadRegistryAuthBudget(r.stateDir, slot)
 	if err != nil {
 		return err
 	}
@@ -484,7 +488,7 @@ func (r *registryAuthReconciler) boundedRestartKubelet(ctx context.Context, acti
 	budget.Attempts++
 	budget.LastAttempt = time.Now()
 
-	if err := saveRegistryAuthBudget(slot, budget); err != nil {
+	if err := saveRegistryAuthBudget(r.stateDir, slot, budget); err != nil {
 		return err
 	}
 
@@ -502,13 +506,13 @@ func (r *registryAuthReconciler) boundedRestartKubelet(ctx context.Context, acti
 
 // restartKubelet restarts only the kubelet unit in the active node stack, using
 // the mode's unit name.
-func (r *registryAuthReconciler) restartKubelet(ctx context.Context, active *ActiveMachine) error {
+func (r *registryAuthReconciler) restartKubelet(ctx context.Context, active *Active) error {
 	backend, err := r.backendFor(active)
 	if err != nil {
 		return err
 	}
 
-	unit := registryAuthKubeletUnitName(activeModeOf(active))
+	unit := registryAuthKubeletUnitName(modeOf(active))
 
 	_, err = backend.Exec(ctx, isolation.SlotName(active.Name), isolation.ExecSpec{
 		Args: []string{"systemctl", "restart", unit},
@@ -520,7 +524,7 @@ func (r *registryAuthReconciler) restartKubelet(ctx context.Context, active *Act
 // waitKubeletRestart polls the backend until the node stack reports running,
 // bounding the wait. It returns an error if the stack does not come back up in
 // time, so the caller treats the restart as failed.
-func (r *registryAuthReconciler) waitKubeletRestart(ctx context.Context, active *ActiveMachine) error {
+func (r *registryAuthReconciler) waitKubeletRestart(ctx context.Context, active *Active) error {
 	deadline := time.Now().Add(60 * time.Second)
 
 	backend, err := r.backendFor(active)
@@ -556,13 +560,13 @@ func (r *registryAuthReconciler) waitKubeletRestart(ctx context.Context, active 
 // namespace, reads that process's /proc/<pid>/cmdline, and checks the exact argv
 // tokens. A missing MainPID or an unreadable cmdline is an unknown state and is
 // reported as a failure, not as proven cleanup.
-func (r *registryAuthReconciler) verifyKubelet(ctx context.Context, active *ActiveMachine, desired registryAuthActivePolicy) (bool, error) {
+func (r *registryAuthReconciler) verifyKubelet(ctx context.Context, active *Active, desired registryAuthActivePolicy) (bool, error) {
 	backend, err := r.backendFor(active)
 	if err != nil {
 		return false, err
 	}
 
-	unit := registryAuthKubeletUnitName(activeModeOf(active))
+	unit := registryAuthKubeletUnitName(modeOf(active))
 
 	mainPID, err := registryAuthMainPID(ctx, backend, active, unit)
 	if err != nil {
@@ -625,10 +629,10 @@ func registryAuthHealthMessage(desired registryAuthActivePolicy) string {
 }
 
 // backendFor returns the isolation backend for the active machine's mode.
-func (r *registryAuthReconciler) backendFor(active *ActiveMachine) (isolation.Backend, error) {
-	factory, ok := r.backends[activeModeOf(active)]
+func (r *registryAuthReconciler) backendFor(active *Active) (Executor, error) {
+	factory, ok := r.executors[modeOf(active)]
 	if !ok || factory == nil {
-		return nil, fmt.Errorf("this agent has no backend for isolation mode %q", activeModeOf(active))
+		return nil, fmt.Errorf("this agent has no backend for isolation mode %q", modeOf(active))
 	}
 
 	return factory(r.log, active.Config), nil
