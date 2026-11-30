@@ -993,7 +993,7 @@ ensure_vmss() {
 }
 
 write_remote_script() {
-  local file="$1"
+  local file="$1" compress="${2:-false}"
   {
     printf '#!/usr/bin/env bash\nset -euo pipefail\numask 077\n'
     printf 'AKS_ID=%q\nPOOL=%q\nVMSS_ID=%q\nVMSS_NAME=%q\nPREFIX=%q\nSUBNET=%q\nVERSION=%q\nDIGEST=%q\nWAIT_TIMEOUT=%q\n' \
@@ -1102,9 +1102,14 @@ while true; do
   ((SECONDS < deadline)) || { echo 'managed identity/pool role is not usable yet; rerun after propagation' >&2; exit 1; }
   sleep 15
 done
-base64 -d > /run/aks-flex-node-bootstrap/bootstrap.sh <<'BOOTSTRAP_BASE64'
 REMOTE
-    base64 < "$STATE_DIR/cache/bootstrap-$AGENT_VERSION.sh"
+    if [[ "$compress" == true ]]; then
+      printf '%s\n' "base64 -d <<'BOOTSTRAP_BASE64' | gunzip > /run/aks-flex-node-bootstrap/bootstrap.sh"
+      gzip -9 -n < "$STATE_DIR/cache/bootstrap-$AGENT_VERSION.sh" | base64
+    else
+      printf '%s\n' "base64 -d > /run/aks-flex-node-bootstrap/bootstrap.sh <<'BOOTSTRAP_BASE64'"
+      base64 < "$STATE_DIR/cache/bootstrap-$AGENT_VERSION.sh"
+    fi
     cat <<'REMOTE'
 BOOTSTRAP_BASE64
 chmod 0700 /run/aks-flex-node-bootstrap/bootstrap.sh
@@ -1131,8 +1136,19 @@ REMOTE
 }
 
 write_vmss_custom_data() {
-  local file="$1" bootstrap="$STATE_DIR/vmss-bootstrap.sh"
-  write_remote_script "$bootstrap"
+  local file="$1" bootstrap="$STATE_DIR/vmss-bootstrap.sh" compress
+  # Newer agent bootstrap scripts exceed the limit uncompressed. Compress only
+  # then, so custom data that already fits stays byte-for-byte unchanged.
+  for compress in false true; do
+    write_remote_script "$bootstrap" "$compress"
+    render_vmss_custom_data "$file" "$bootstrap"
+    (($(wc -c < "$file") <= 65535)) && return
+  done
+  die "VMSS custom data exceeds the Azure 64 KiB limit"
+}
+
+render_vmss_custom_data() {
+  local file="$1" bootstrap="$2"
   {
     cat <<'CUSTOM_DATA'
 #!/bin/bash
@@ -1172,7 +1188,6 @@ systemctl enable --now --no-block aks-flex-vmss-bootstrap.service
 CUSTOM_DATA
   } > "$file"
   bash -n "$file"
-  (($(wc -c < "$file") <= 65535)) || die "VMSS custom data exceeds the Azure 64 KiB limit"
 }
 
 write_ssh_access() {
