@@ -3670,9 +3670,11 @@ mod landing {
     }
 
     fn acquire_sealed_on(l: &mut Landing, ordinal: i32) -> Result<Fetched> {
-        let target = SealedTarget::gpu(l.helper.clone(), ordinal);
-        let mut budget = AcquisitionBudget::new(l.f.scope.deadline.0, 16, 32);
-        let f = &mut l.f;
+        acquire_sealed_for(&mut l.f, &SealedTarget::gpu(l.helper.clone(), ordinal))
+    }
+
+    fn acquire_sealed_for(f: &mut Fixture, target: &SealedTarget) -> Result<Fetched> {
+        let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 16, 32);
         drive(
             f.fill.acquire_sealed(
                 f.page.clone(),
@@ -3680,7 +3682,7 @@ mod landing {
                 &f.context,
                 &f.scope,
                 &mut budget,
-                &target,
+                target,
             ),
             &mut f.engine,
             &f.crypto,
@@ -4319,6 +4321,115 @@ mod landing {
             assert!(fetched.is_ok(), "{mode:?}: {:?}", fetched.err());
             assert_eq!(l.f.fill.metrics.count(Event::DiskHit), 0, "{mode:?}");
         }
+    }
+
+    /// Republish the fixture's cache unencrypted, as a ClusterCache edit would.
+    fn unencrypted(env: &racer_io::Env, f: &Fixture) {
+        f.fill
+            .dependencies
+            .memory
+            .availability()
+            .publish_definitions(
+                env,
+                vec![racer_wire::control::CacheDefinition {
+                    encrypted: false,
+                    ..crate::control::test_cache_definition(
+                        f.context.object.cache.clone(),
+                        "plain",
+                        racer_wire::control::CacheMode::Cached,
+                        None,
+                    )
+                }],
+            );
+    }
+
+    #[test]
+    /// A cache published unencrypted stores tag-only pages, which offloaded
+    /// decryption would corrupt: a retained page reaches GPU and host
+    /// targets as plaintext the CPU verified, and a tampered body or tag is
+    /// rejected.
+    fn unencrypted_retained_page_is_verified_on_the_cpu_for_every_target() {
+        let env = racer_io::Env::host();
+        let mut f = fixture(&env);
+        unencrypted(&env, &f);
+        let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8, 8);
+        let good = acquire(&mut f, &mut budget).unwrap().copy();
+        let envelope = good.ciphertext.envelope().clone();
+        assert_eq!(envelope.cipher, crate::model::PageCipher::Xaes256GcmTagOnly);
+        assert_eq!(&good.ciphertext.bytes()[..3], b"abc");
+        let helper = crate::gpu::testing::helper(&[None]);
+        let targets = [SealedTarget::gpu(helper, 0), SealedTarget::host()];
+        for target in &targets {
+            assert!(f.fill.cached_page(&f.page, &f.scope).unwrap().is_none());
+            assert!(
+                f.fill
+                    .dependencies
+                    .memory
+                    .unverified(&f.page)
+                    .unwrap()
+                    .is_some()
+            );
+            let Fetched::Page(page) = acquire_sealed_for(&mut f, target).unwrap() else {
+                panic!("expected plaintext");
+            };
+            assert_eq!(page.plaintext.bytes(), b"abc");
+        }
+        assert_eq!(f.origin.calls.get(), 1);
+        for flip in [0, good.ciphertext.bytes().len() - 1] {
+            let mut bytes = good.ciphertext.bytes().to_vec();
+            bytes[flip] ^= 1;
+            let deps = &f.fill.dependencies;
+            let charge = deps
+                .admission
+                .reserve(
+                    Some(&f.context.object.cache),
+                    ResourceClass::Ciphertext,
+                    bytes.len(),
+                )
+                .unwrap();
+            let copy = CiphertextCopy {
+                metadata: good.metadata.clone(),
+                ciphertext: deps
+                    .buffers
+                    .ciphertext(charge, envelope.clone(), bytes)
+                    .unwrap(),
+            };
+            deps.memory.remove_cache(&f.context.object.cache).unwrap();
+            deps.memory
+                .publish_ciphertext(crate::memory::UnverifiedPage {
+                    copy,
+                    disk_token: None,
+                })
+                .unwrap();
+            let corrupt = f.fill.metrics.count(Event::FillDecryptRetainedCorrupt);
+            for target in &targets {
+                let Fetched::Page(page) = acquire_sealed_for(&mut f, target).unwrap() else {
+                    panic!("expected plaintext");
+                };
+                assert_eq!(page.plaintext.bytes(), b"abc", "byte {flip}");
+            }
+            assert_eq!(
+                f.fill.metrics.count(Event::FillDecryptRetainedCorrupt),
+                corrupt + 1,
+                "byte {flip}"
+            );
+        }
+    }
+
+    #[test]
+    /// A sealed read of an unencrypted cache never asks a peer to land the
+    /// page on the GPU: it takes the plaintext path.
+    fn unencrypted_cache_sealed_read_never_lands_on_the_gpu() {
+        let env = racer_io::Env::host();
+        let mut l = landing(&env, 0, true);
+        unencrypted(&env, &l.f);
+        l.peers.reply(&l.ordered[0], Reply::Copy(l.copy.clone()));
+        let Fetched::Page(page) = acquire_sealed(&mut l).unwrap() else {
+            panic!("expected plaintext");
+        };
+        assert_eq!(page.plaintext.bytes(), b"abc");
+        assert_eq!(l.asked.get(), 0);
+        assert_eq!(landed_count(&l.helper), 0);
     }
 }
 
