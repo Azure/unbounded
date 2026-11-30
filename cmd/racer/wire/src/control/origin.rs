@@ -1,9 +1,9 @@
 //! Native object origin definitions carried in cache publications.
 //!
-//! `AzureContainerUrl` is a port of the Go `ParseAzureContainerURL` and
-//! `ValidateAzureAccountURL` checks in `internal/racerobject`. The credential
-//! check is split out: `OriginDefinition::validate` requires HTTPS for every
-//! credential other than `Anonymous`.
+//! `AzureContainerUrl` is a port of the Go `parseAzureContainerURL` and
+//! `validateAzureAccountURL` checks in `internal/operator/components/racer`.
+//! The credential check is split out: `OriginDefinition::validate` requires
+//! HTTPS for every credential other than `Anonymous`.
 
 use crate::control::{Error, Result};
 use std::time::Duration;
@@ -195,7 +195,7 @@ struct Account<'a> {
 }
 
 /// Validate the part of an account URL after `scheme://`, mirroring Go's
-/// `ValidateAzureAccountURL`: a host with an optional port, then at most one
+/// `validateAzureAccountURL`: a host with an optional port, then at most one
 /// simple path segment with an optional trailing slash.
 fn parse_account(rest: &str) -> Result<Account<'_>> {
     let invalid = Err(Error::InvalidRequest);
