@@ -415,6 +415,76 @@ mod tests {
         );
     }
 
+    fn optional_kernel_ring<T>(
+        setup: std::io::Result<T>,
+        require: std::result::Result<String, std::env::VarError>,
+    ) -> std::io::Result<Option<T>> {
+        match setup {
+            Err(error)
+                if matches!(
+                    error.raw_os_error(),
+                    Some(libc::ENOSYS | libc::EPERM | libc::EACCES)
+                ) && require.as_deref() != Ok("1") =>
+            {
+                eprintln!("io_uring kernel test unavailable: {error}");
+                Ok(None)
+            }
+            result => result.map(Some),
+        }
+    }
+
+    #[test]
+    fn kernel_ring_availability_only_requires_exact_one() {
+        use std::{env::VarError, ffi::OsString, os::unix::ffi::OsStringExt};
+
+        for (require, mandatory) in [
+            (Err(VarError::NotPresent), false),
+            (Ok("0".into()), false),
+            (Ok("1".into()), true),
+            (Ok("other".into()), false),
+            (Ok(String::new()), false),
+            (
+                Err(VarError::NotUnicode(OsString::from_vec(vec![0xff]))),
+                false,
+            ),
+        ] {
+            assert_eq!(
+                optional_kernel_ring(Ok(7), require.clone()).unwrap(),
+                Some(7),
+                "{require:?}"
+            );
+            for (errno, unavailable) in [
+                (libc::ENOSYS, true),
+                (libc::EPERM, true),
+                (libc::EACCES, true),
+                (libc::EINVAL, false),
+                (libc::EOPNOTSUPP, false),
+                (libc::ENOMEM, false),
+                (libc::EMFILE, false),
+            ] {
+                let result = optional_kernel_ring::<()>(
+                    Err(std::io::Error::from_raw_os_error(errno)),
+                    require.clone(),
+                );
+                if unavailable && !mandatory {
+                    assert_eq!(result.unwrap(), None, "{require:?}, errno {errno}");
+                } else {
+                    assert_eq!(
+                        result.unwrap_err().raw_os_error(),
+                        Some(errno),
+                        "{require:?}, errno {errno}"
+                    );
+                }
+            }
+            let error = optional_kernel_ring::<()>(
+                Err(std::io::Error::other("unexpected setup failure")),
+                require,
+            )
+            .unwrap_err();
+            assert_eq!(error.to_string(), "unexpected setup failure");
+        }
+    }
+
     #[test]
     fn real_thread_pool_preserves_limits_across_rings_and_constrains_workers() {
         if !observation::isolated() {
@@ -425,15 +495,11 @@ mod tests {
         std::thread::spawn(|| {
             let cpu = *crate::pin::current_cpus().unwrap().first().unwrap();
             crate::pin::pin_cpu(cpu).unwrap();
-            let mut ring = match IoUring::new(8) {
-                Ok(ring) => ring,
-                Err(error)
-                    if matches!(error.raw_os_error(), Some(libc::ENOSYS | libc::EPERM))
-                        && std::env::var_os("RUNTIME_REQUIRE_IO_URING").is_none() =>
-                {
-                    return;
-                }
-                Err(error) => panic!("io_uring setup failed: {error}"),
+            let Some(mut ring) =
+                optional_kernel_ring(IoUring::new(8), std::env::var("RUNTIME_REQUIRE_IO_URING"))
+                    .expect("io_uring setup failed")
+            else {
+                return;
             };
             let config = IowqConfig::new(1, BTreeSet::from([cpu])).unwrap();
             let state = configure(&mut ring, 8, &config).unwrap();
