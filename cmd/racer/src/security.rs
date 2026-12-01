@@ -569,7 +569,8 @@ struct SharedLane {
     /// Jobs taken from this lane whose completions are not yet published.
     in_flight: usize,
 
-    /// Completions a helper could not publish; any helper retries them.
+    /// Completions a helper could not publish because the ring was full; any
+    /// helper retries them. Undeliverable completions are dropped instead.
     deferred: std::collections::VecDeque<CryptoCompletion>,
 
     /// A helper observed closed submissions with no queued job.
@@ -592,6 +593,12 @@ struct ForeignQueue {
 
     /// Every helper of the share is gone; forwarding runs the job locally.
     closed: bool,
+}
+/// Whether a failed completion publication can succeed on a later attempt.
+/// A stale permit or a closed completion channel can never accept the
+/// completion; only a momentarily full completions ring is worth retrying.
+fn transient_publication(error: offload::Error) -> bool {
+    matches!(error, offload::Error::Runtime(racer_io::Error::Overloaded))
 }
 /// Crypto lanes whose helpers may run each other's jobs, normally one NUMA node.
 /// Every lock is held only for queue operations, never across AEAD work.
@@ -854,20 +861,35 @@ impl CryptoShare {
         })
     }
     /// Retry deferred completions on every lane. Any helper may publish them.
-    fn retry_deferred(&self) -> Result<()> {
+    /// A transient failure stays deferred for the next attempt; a completion
+    /// that can never be delivered is dropped, releasing its permit, so one
+    /// closed lane cannot stop this helper from retrying the other lanes.
+    fn retry_deferred(&self) {
+        let mut wake = false;
         for lane in 0..self.lanes.len() {
             let mut slot = self.slot(lane);
             let Some(shared) = slot.as_mut() else {
                 continue;
             };
             while let Some(completion) = shared.deferred.pop_front() {
-                if let Err(failure) = shared.port.complete(completion) {
-                    shared.deferred.push_front(failure.command);
-                    return Err(failure.error.into());
+                match shared.port.complete(completion) {
+                    Ok(()) => {}
+                    Err(failure) if transient_publication(failure.error) => {
+                        shared.deferred.push_front(failure.command);
+                        break;
+                    }
+                    Err(_) => {
+                        if shared.closed && shared.in_flight == 0 && shared.deferred.is_empty() {
+                            wake = true;
+                        }
+                    }
                 }
             }
         }
-        Ok(())
+        if wake {
+            // A helper waiting to drain may be idle; let it recheck.
+            self.wake_idle(None);
+        }
     }
     /// Take one queued job from any lane, round-robin from `cursor`. Closure is
     /// recorded here: a helper that observes closed submissions and an empty
@@ -914,15 +936,18 @@ impl CryptoShare {
         }
         Ok(None)
     }
-    /// Publish a job's completion on its source lane. Failed publications are
-    /// deferred for any helper to retry; an absent slot drops the completion.
+    /// Publish a job's completion on its source lane. A transient publication
+    /// failure is deferred for any helper to retry; a completion that can never
+    /// be delivered, like an absent slot, is dropped and releases its permit.
     fn finish(&self, source: usize, completion: CryptoCompletion) {
         let wake = {
             let mut slot = self.slot(source);
             match slot.as_mut() {
                 Some(shared) => {
                     shared.in_flight -= 1;
-                    if let Err(failure) = shared.port.complete(completion) {
+                    if let Err(failure) = shared.port.complete(completion)
+                        && transient_publication(failure.error)
+                    {
                         shared.deferred.push_back(failure.command);
                     }
                     (shared.closed && shared.in_flight == 0) || !shared.deferred.is_empty()
@@ -1245,7 +1270,7 @@ impl PageCryptoEngine {
         // before this helper can park. This happens only after a wake event.
         self.share.rearm_dispatchers();
         // Publish completions a helper could not, before taking more work.
-        self.share.retry_deferred()?;
+        self.share.retry_deferred();
         let mut processed = 0;
         while processed < budget {
             let Some((source, job)) = self.share.take(&mut self.cursor)? else {
@@ -5577,6 +5602,231 @@ mod tests {
         engines[1].poll_budgeted(&mut cx, 1).unwrap();
         client.poll_budgeted(2).unwrap();
         assert!(matches!(future.as_mut().poll(&mut cx), Poll::Ready(Ok(_))));
+    }
+    /// Counts wakes for tests that park a helper and expect a recheck.
+    struct WakeCount(std::sync::atomic::AtomicUsize);
+    impl futures::task::ArcWake for WakeCount {
+        fn wake_by_ref(this: &Arc<Self>) {
+            this.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    /// A lane client may disappear while its job runs. The undeliverable
+    /// completion is dropped, the helper still runs the other lane, and the
+    /// closed lane drains without a permanently deferred completion.
+    #[test]
+    fn dead_lane_completion_does_not_block_other_lanes() {
+        use crate::admission::AdmissionPolicy;
+        use crate::memory::BufferPool;
+        let env = racer_io::Env::host();
+        let keys = Rc::new(crate::test_support::security::keys(&env));
+        let page = envelope().page;
+        let cache = page.version.object.cache.clone();
+        let admission = Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(
+            crate::test_support::cluster::config(false).limits,
+        )));
+        let pool = BufferPool::new(admission.clone());
+        let share = CryptoShare::new(2);
+        let (io_a, port_a) = pair(WorkerId(0), 1, NonZeroUsize::new(4).unwrap());
+        let (io_b, port_b) = pair(WorkerId(1), 1, NonZeroUsize::new(4).unwrap());
+        share.install(0, port_a);
+        share.install(1, port_b);
+        let client_a = Rc::new(CryptoClient::new(io_a));
+        let client_b = Rc::new(CryptoClient::new(io_b));
+        let crypto_a = PageCrypto::new(keys.clone(), client_a.clone(), pool.clone());
+        let crypto_b = PageCrypto::new(keys, client_b.clone(), pool.clone());
+        let mut engine = PageCryptoEngine::new(CryptoRuntime::shared(
+            share.clone(),
+            0,
+            racer_io::WorkerCtx::host(),
+        ));
+        let scope = RequestScope::host(
+            RequestId([7; 16]),
+            std::time::Instant::now() + std::time::Duration::from_secs(10),
+        )
+        .unwrap();
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        let mut future_a = crypto_a.encrypt(
+            page.clone(),
+            racer_wire::object::PageSize::DEFAULT,
+            pool.plaintext(
+                admission
+                    .reserve(Some(&cache), ResourceClass::Plaintext, 3000)
+                    .unwrap(),
+                3000,
+            )
+            .unwrap(),
+            admission
+                .reserve(Some(&cache), ResourceClass::Ciphertext, 3016)
+                .unwrap(),
+            &scope,
+        );
+        assert!(future_a.as_mut().poll(&mut cx).is_pending());
+        let mut cursor = 0;
+        let (source_a, job_a) = share.take(&mut cursor).unwrap().unwrap();
+        assert_eq!(source_a, 0);
+        drop(future_a);
+        drop(crypto_a);
+        drop(client_a);
+        // The helper sees lane A closed and parks while A's job is in flight.
+        let idle = Arc::new(WakeCount(std::sync::atomic::AtomicUsize::new(0)));
+        let idle_waker = futures::task::waker(idle.clone());
+        engine
+            .poll_budgeted(&mut Context::from_waker(&idle_waker), 1)
+            .unwrap();
+        assert!(share.slot(0).as_ref().unwrap().closed);
+        assert!(!engine.is_drained());
+        assert_eq!(idle.0.load(Ordering::SeqCst), 0);
+        share.finish(source_a, PageCryptoEngine::process(job_a, engine.ctx()));
+        // Dropping the completion drains the closed lane and wakes the helper.
+        {
+            let mut slot = share.slot(0);
+            let shared = slot.as_mut().unwrap();
+            assert_eq!(shared.in_flight, 0);
+            assert!(shared.deferred.is_empty());
+        }
+        assert_eq!(idle.0.load(Ordering::SeqCst), 1);
+        // Lane B still takes and completes work on the same helper.
+        let mut future_b = crypto_b.encrypt(
+            page.clone(),
+            racer_wire::object::PageSize::DEFAULT,
+            pool.plaintext(
+                admission
+                    .reserve(Some(&cache), ResourceClass::Plaintext, 3010)
+                    .unwrap(),
+                3010,
+            )
+            .unwrap(),
+            admission
+                .reserve(Some(&cache), ResourceClass::Ciphertext, 3026)
+                .unwrap(),
+            &scope,
+        );
+        assert!(future_b.as_mut().poll(&mut cx).is_pending());
+        engine.poll_budgeted(&mut cx, 1).unwrap();
+        client_b.poll_budgeted(2).unwrap();
+        assert!(matches!(
+            future_b.as_mut().poll(&mut cx),
+            Poll::Ready(Ok(_))
+        ));
+        drop(future_b);
+        client_b.port.close_submissions().unwrap();
+        engine.poll_budgeted(&mut cx, 1).unwrap();
+        assert!(engine.is_drained());
+    }
+    /// A dead lane's deferred completion is dropped, not returned as an error,
+    /// so a later lane's deferred completion is still published.
+    #[test]
+    fn retry_deferred_skips_dead_lane_and_publishes_healthy_lane() {
+        use crate::admission::AdmissionPolicy;
+        use crate::memory::BufferPool;
+        let env = racer_io::Env::host();
+        let keys = Rc::new(crate::test_support::security::keys(&env));
+        let page = envelope().page;
+        let cache = page.version.object.cache.clone();
+        let admission = Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(
+            crate::test_support::cluster::config(false).limits,
+        )));
+        let pool = BufferPool::new(admission.clone());
+        let share = CryptoShare::new(2);
+        let (io_a, port_a) = pair(WorkerId(0), 1, NonZeroUsize::new(4).unwrap());
+        let (io_b, port_b) = pair(WorkerId(1), 1, NonZeroUsize::new(4).unwrap());
+        share.install(0, port_a);
+        share.install(1, port_b);
+        let client_a = Rc::new(CryptoClient::new(io_a));
+        let client_b = Rc::new(CryptoClient::new(io_b));
+        let crypto_a = PageCrypto::new(keys.clone(), client_a.clone(), pool.clone());
+        let crypto_b = PageCrypto::new(keys, client_b.clone(), pool.clone());
+        let ctx = racer_io::WorkerCtx::host();
+        let scope = RequestScope::host(
+            RequestId([8; 16]),
+            std::time::Instant::now() + std::time::Duration::from_secs(10),
+        )
+        .unwrap();
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        let mut future_a = crypto_a.encrypt(
+            page.clone(),
+            racer_wire::object::PageSize::DEFAULT,
+            pool.plaintext(
+                admission
+                    .reserve(Some(&cache), ResourceClass::Plaintext, 3000)
+                    .unwrap(),
+                3000,
+            )
+            .unwrap(),
+            admission
+                .reserve(Some(&cache), ResourceClass::Ciphertext, 3016)
+                .unwrap(),
+            &scope,
+        );
+        assert!(future_a.as_mut().poll(&mut cx).is_pending());
+        let mut cursor = 0;
+        let (source_a, job_a) = share.take(&mut cursor).unwrap().unwrap();
+        assert_eq!(source_a, 0);
+        drop(future_a);
+        drop(crypto_a);
+        drop(client_a);
+        let completion_a = PageCryptoEngine::process(job_a, &ctx);
+        {
+            // Model a completion left behind by the dead lane's client.
+            let mut slot = share.slot(0);
+            let shared = slot.as_mut().unwrap();
+            shared.in_flight -= 1;
+            shared.deferred.push_back(completion_a);
+        }
+        // A helper turn records lane A's closure while its completion waits.
+        assert!(share.take(&mut cursor).unwrap().is_none());
+        assert!(share.slot(0).as_ref().unwrap().closed);
+        let mut future_b = crypto_b.encrypt(
+            page.clone(),
+            racer_wire::object::PageSize::DEFAULT,
+            pool.plaintext(
+                admission
+                    .reserve(Some(&cache), ResourceClass::Plaintext, 3010)
+                    .unwrap(),
+                3010,
+            )
+            .unwrap(),
+            admission
+                .reserve(Some(&cache), ResourceClass::Ciphertext, 3026)
+                .unwrap(),
+            &scope,
+        );
+        assert!(future_b.as_mut().poll(&mut cx).is_pending());
+        let (source_b, job_b) = share.take(&mut cursor).unwrap().unwrap();
+        assert_eq!(source_b, 1);
+        let completion_b = PageCryptoEngine::process(job_b, &ctx);
+        {
+            // A full completion ring deferred this deliverable completion.
+            let mut slot = share.slot(1);
+            let shared = slot.as_mut().unwrap();
+            shared.in_flight -= 1;
+            shared.deferred.push_back(completion_b);
+        }
+        let idle = Arc::new(WakeCount(std::sync::atomic::AtomicUsize::new(0)));
+        share.set_idle(7, &futures::task::waker(idle.clone()));
+        share.retry_deferred();
+        assert!(share.slot(0).as_ref().unwrap().deferred.is_empty());
+        assert!(share.slot(1).as_ref().unwrap().deferred.is_empty());
+        // Dropping the dead lane's completion wakes the draining helper.
+        assert!(idle.0.load(Ordering::SeqCst) > 0);
+        client_b.poll_budgeted(2).unwrap();
+        assert!(matches!(
+            future_b.as_mut().poll(&mut cx),
+            Poll::Ready(Ok(_))
+        ));
+    }
+    /// Only a full completions ring is retried. A stale handoff or closed
+    /// completion channel drops the completion instead of deferring forever.
+    #[test]
+    fn publication_failure_classification() {
+        use racer_io::xthread::offload::Error as OffloadError;
+        assert!(transient_publication(OffloadError::Runtime(
+            racer_io::Error::Overloaded
+        )));
+        assert!(!transient_publication(OffloadError::Stale));
+        assert!(!transient_publication(OffloadError::Runtime(
+            racer_io::Error::Unavailable
+        )));
     }
     #[test]
     fn encryption_preserves_staging_and_charges_on_failure() {
