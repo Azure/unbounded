@@ -180,7 +180,6 @@ func dataplaneConfigProblems(data map[string]string, override bool) []string {
 		setting, known := dataplaneSettings[key]
 
 		switch {
-		case override && setting.Retired:
 		case isRetiredSetting(key):
 			add(key, "is retired and has no effect; remove it")
 		case !known:
