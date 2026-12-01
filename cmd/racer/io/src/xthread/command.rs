@@ -294,11 +294,21 @@ impl<W, V, B, S: Scope> Future for Receipt<W, V, B, S> {
 
 impl<W, V, B, S: Scope> Drop for Receipt<W, V, B, S> {
     /// Abandon delivery and discard unread output without fencing producer work.
+    /// Notify the owner only while it can still observe the abandonment. A
+    /// completed reply needs no owner turn: its executor already has the result.
     fn drop(&mut self) {
         self.reply.abandoned.store(true, Ordering::Release);
-        let completion = lock(&self.reply.state).completion.take();
+        let (completion, pending) = {
+            let mut state = lock(&self.reply.state);
+            (
+                state.completion.take(),
+                state.status == ReplyStatus::Pending,
+            )
+        };
         drop(completion);
-        self.permit.credits.waker.wake();
+        if pending {
+            self.permit.credits.waker.wake();
+        }
     }
 }
 
@@ -658,6 +668,103 @@ mod tests {
         assert_eq!(mailbox.outstanding(), 1);
         drop(receipt);
         assert_eq!(mailbox.outstanding(), 0);
+    }
+
+    /// Dropping a completed receipt must not request another owner turn.
+    #[test]
+    fn completed_receipt_drop_does_not_wake_the_driver() {
+        for poll_first in [false, true] {
+            let (mailbox, scope) = setup();
+            let receipt = mailbox.submit(1, String::new(), &scope, None).unwrap();
+            let command = mailbox.pop().unwrap();
+            command
+                .reply
+                .complete(
+                    command.generation,
+                    Completion {
+                        value: 7,
+                        budget: None,
+                    },
+                )
+                .unwrap();
+            let count = Arc::new(WakeCounter::default());
+            let waker = Waker::from(count.clone());
+            if poll_first {
+                let mut cx = Context::from_waker(&waker);
+                assert!(matches!(
+                    receipt.poll_completion(&mut cx),
+                    Poll::Ready(Ok(_))
+                ));
+            }
+            mailbox.register(&waker);
+            drop(receipt);
+            assert_eq!(count.count(), 0, "completed reply has no owner work left");
+            drop(command);
+            assert_eq!(mailbox.outstanding(), 0);
+        }
+    }
+
+    /// Dropping an uncompleted receipt still tells the owner to abandon its work.
+    #[test]
+    fn pending_receipt_drop_wakes_the_driver() {
+        let (mailbox, scope) = setup();
+        let receipt = mailbox.submit(1, String::new(), &scope, None).unwrap();
+        let count = Arc::new(WakeCounter::default());
+        let waker = Waker::from(count.clone());
+        mailbox.register(&waker);
+        drop(receipt);
+        assert_eq!(count.count(), 1);
+        assert_eq!(mailbox.outstanding(), 1);
+        let command = mailbox.pop().unwrap();
+        assert!(command.reply.is_abandoned());
+        drop(command);
+        assert_eq!(mailbox.outstanding(), 0);
+    }
+
+    /// Either deterministic completion/abandonment order remains observable
+    /// without missing an owner wake for work that is still unfinished.
+    #[test]
+    fn completion_and_abandonment_orderings_never_miss_a_needed_wake() {
+        for completion_first in [false, true] {
+            let (mailbox, scope) = setup();
+            let receipt = mailbox.submit(1, String::new(), &scope, None).unwrap();
+            let command = mailbox.pop().unwrap();
+            let count = Arc::new(WakeCounter::default());
+            let waker = Waker::from(count.clone());
+            mailbox.register(&waker);
+            if completion_first {
+                command
+                    .reply
+                    .complete(
+                        command.generation,
+                        Completion {
+                            value: 7,
+                            budget: None,
+                        },
+                    )
+                    .unwrap();
+                assert_eq!(count.count(), 0);
+                drop(receipt);
+                assert_eq!(count.count(), 0, "abandonment followed completion");
+            } else {
+                drop(receipt);
+                assert_eq!(count.count(), 1, "abandonment preceded completion");
+                command
+                    .reply
+                    .complete(
+                        command.generation,
+                        Completion {
+                            value: 7,
+                            budget: None,
+                        },
+                    )
+                    .unwrap();
+                assert_eq!(count.count(), 1, "discarded output needs no extra wake");
+                assert!(command.reply.is_abandoned());
+            }
+            drop(command);
+            assert_eq!(mailbox.outstanding(), 0);
+        }
     }
 
     /// Abandonment during registration cannot strand a delivery waiter.
