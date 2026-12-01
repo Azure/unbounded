@@ -11,12 +11,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Azure/unbounded/internal/gantry/coldstart"
-	"github.com/Azure/unbounded/internal/gantry/digest"
-	"github.com/Azure/unbounded/internal/gantry/ifaces"
-	"github.com/Azure/unbounded/internal/gantry/ifaces/fakes"
-	"github.com/Azure/unbounded/internal/gantry/manifest"
-	"github.com/Azure/unbounded/internal/gantry/rangecache"
+	"github.com/Azure/unbounded/cmd/gantry/internal/coldstart"
+	"github.com/Azure/unbounded/cmd/gantry/internal/digest"
+	"github.com/Azure/unbounded/cmd/gantry/internal/ifaces"
+	"github.com/Azure/unbounded/cmd/gantry/internal/ifaces/fakes"
+	"github.com/Azure/unbounded/cmd/gantry/internal/manifest"
+	"github.com/Azure/unbounded/cmd/gantry/internal/rangecache"
 )
 
 type streamingReconcileResolverStub struct {

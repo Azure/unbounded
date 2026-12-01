@@ -64,10 +64,10 @@ transition.
 
 | Package | Responsibility |
 |---|---|
-| `internal/gantry/httprange` | Parse exact request ranges and validate `Content-Range` responses. |
-| `internal/gantry/streaming` | Handle OverlayBD requests, parse Azure data URLs, choose a source, and stream the response. |
-| `internal/gantry/overlaybd` | Validate the ACR contract, read and stack sealed LSMT layers, expose NBD devices, and implement containerd snapshots. |
-| `internal/gantry/containerdconfig` | Apply and restore the containerd proxy snapshotter drop-in transactionally. |
+| `cmd/gantry/internal/httprange` | Parse exact request ranges and validate `Content-Range` responses. |
+| `cmd/gantry/internal/streaming` | Handle OverlayBD requests, parse Azure data URLs, choose a source, and stream the response. |
+| `cmd/gantry/internal/overlaybd` | Validate the ACR contract, read and stack sealed LSMT layers, expose NBD devices, and implement containerd snapshots. |
+| `cmd/gantry/internal/containerdconfig` | Apply and restore the containerd proxy snapshotter drop-in transactionally. |
 
 `httprange` is shared by the streaming handler and peer transfer client. It
 must not import Gantry networking or storage packages.
@@ -80,13 +80,13 @@ mirror package or the chair coordinator.
 
 | Package/file | Change |
 |---|---|
-| `internal/gantry/containerdstore` | Add an efficient complete-object range reader backed by containerd `ReaderAt`. |
-| `internal/gantry/transfer/client.go` | Add exact bounded peer range requests. |
-| `internal/gantry/transfer/transfer.go` | Keep the existing server wire contract; add conformance tests for exact ranges. |
-| `internal/gantry/config/config.go` | Add feature, origin-policy, lookup, and concurrency configuration. |
-| `internal/gantry/mirror/mirror.go` | Permit composition of the mirror handler with the streaming handler on one listener. Do not add streaming source logic here. |
+| `cmd/gantry/internal/containerdstore` | Add an efficient complete-object range reader backed by containerd `ReaderAt`. |
+| `cmd/gantry/internal/transfer/client.go` | Add exact bounded peer range requests. |
+| `cmd/gantry/internal/transfer/transfer.go` | Keep the existing server wire contract; add conformance tests for exact ranges. |
+| `cmd/gantry/internal/config/config.go` | Add feature, origin-policy, lookup, and concurrency configuration. |
+| `cmd/gantry/internal/mirror/mirror.go` | Permit composition of the mirror handler with the streaming handler on one listener. Do not add streaming source logic here. |
 | `cmd/gantry/main.go` | Construct and wire the streaming server and expose the `snapshotter` subcommand. |
-| `cmd/gantry-node-config` | Manage the host containerd import and proxy-plugin drop-in. |
+| `cmd/gantry/gantry-node-config` | Manage the host containerd import and proxy-plugin drop-in. |
 | `cmd/gantry/agent_metrics.go` | Register bounded streaming metrics. |
 | `deploy/gantry/chart` | Render the optional privileged snapshotter and host configurator workload. |
 
@@ -142,7 +142,7 @@ credentials.
 
 ## Phase 1: Shared exact-range primitives
 
-Add `internal/gantry/httprange` with a small immutable value type:
+Add `cmd/gantry/internal/httprange` with a small immutable value type:
 
 ```go
 type Range struct {
@@ -326,7 +326,7 @@ closed.
 
 ## Phase 4: Gantry streaming server
 
-Add `internal/gantry/streaming.Server` with these dependencies:
+Add `cmd/gantry/internal/streaming.Server` with these dependencies:
 
 - complete local range store;
 - digest-keyed DHT discovery;
@@ -450,7 +450,7 @@ artifact_streaming_allowed_host_suffixes
 The peer lookup budget, peer attempt count, origin read concurrency, and origin
 response-header timeout are tuning values rather than operator policy: a wrong
 value degrades cold-start latency in ways an operator cannot observe from the
-outside. Keep them as defaults in `internal/gantry/streaming` beside the
+outside. Keep them as defaults in `cmd/gantry/internal/streaming` beside the
 behavior they govern and change them with a measurement, not a knob.
 
 Validation must reject an enabled configuration with an empty allowlist or a
@@ -589,7 +589,7 @@ containerd, and no OverlayBD daemon or snapshotter process is required.
 ### Kind contract tests
 
 Kind does not need a real NBD device to validate Gantry's HTTP, LSMT, snapshot
-metadata, and peer behavior. The `e2e/gantry` contract uses a strict range client, a
+metadata, and peer behavior. The `cmd/gantry/e2e` contract uses a strict range client, a
 cluster-local TLS origin, and a complete blob inserted on a peer node to prove:
 
 - raw signed URL preservation;
@@ -678,11 +678,11 @@ Use the narrowest check after each change, then the full Gantry target before
 merging.
 
 ```text
-go test ./internal/gantry/httprange
-go test ./internal/gantry/streaming
-go test ./internal/gantry/transfer
-go test ./internal/gantry/containerdstore
-go test ./internal/gantry/config
+go test ./cmd/gantry/internal/httprange
+go test ./cmd/gantry/internal/streaming
+go test ./cmd/gantry/internal/transfer
+go test ./cmd/gantry/internal/containerdstore
+go test ./cmd/gantry/internal/config
 go test ./cmd/gantry
 make gantry-manifests
 make gantry-chart-lint

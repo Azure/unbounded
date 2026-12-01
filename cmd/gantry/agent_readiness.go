@@ -9,7 +9,7 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/Azure/unbounded/internal/gantry/metrics"
+	"github.com/Azure/unbounded/cmd/gantry/internal/metrics"
 )
 
 // startOpsEndpoint binds the Prometheus + probe endpoints on

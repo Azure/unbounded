@@ -8,10 +8,10 @@ import (
 	"context"
 	"io"
 
-	"github.com/Azure/unbounded/internal/gantry/advertise"
-	"github.com/Azure/unbounded/internal/gantry/digest"
-	"github.com/Azure/unbounded/internal/gantry/ifaces"
-	"github.com/Azure/unbounded/internal/gantry/rangecache"
+	"github.com/Azure/unbounded/cmd/gantry/internal/advertise"
+	"github.com/Azure/unbounded/cmd/gantry/internal/digest"
+	"github.com/Azure/unbounded/cmd/gantry/internal/ifaces"
+	"github.com/Azure/unbounded/cmd/gantry/internal/rangecache"
 )
 
 // rangeAwareInventory lets a node advertise blobs it holds only in part.

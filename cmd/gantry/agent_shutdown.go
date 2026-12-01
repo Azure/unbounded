@@ -10,8 +10,8 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/Azure/unbounded/internal/gantry/cdsub"
-	"github.com/Azure/unbounded/internal/gantry/mirror"
+	"github.com/Azure/unbounded/cmd/gantry/internal/cdsub"
+	"github.com/Azure/unbounded/cmd/gantry/internal/mirror"
 )
 
 // shutdownDeps bundles the subsystems the agent has to drain on

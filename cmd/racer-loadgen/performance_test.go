@@ -29,12 +29,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/Azure/unbounded/internal/gantry/config"
-	gantrydigest "github.com/Azure/unbounded/internal/gantry/digest"
-	"github.com/Azure/unbounded/internal/gantry/ifaces"
-	"github.com/Azure/unbounded/internal/gantry/mirror"
-	"github.com/Azure/unbounded/internal/gantry/origin"
-	gantryracer "github.com/Azure/unbounded/internal/gantry/racer"
+	"github.com/Azure/unbounded/cmd/gantry/gantrytest"
 	"github.com/Azure/unbounded/pkg/racersdk"
 )
 
@@ -81,8 +76,7 @@ func TestRacerMixedPerformance(t *testing.T) {
 		}
 	}))
 	t.Cleanup(upstreamServer.Close)
-	cfg := &config.Config{RacerCache: "gantry", UpstreamRegistries: []config.UpstreamRegistry{{Name: "loadgen.invalid", Endpoint: upstreamServer.URL}}}
-	upstream, err := origin.New(cfg)
+	backend, err := gantrytest.NewRacer("gantry", gantrytest.Upstream{Name: "loadgen.invalid", Endpoint: upstreamServer.URL})
 	require.NoError(t, err)
 
 	cache := "gantry"
@@ -90,7 +84,7 @@ func TestRacerMixedPerformance(t *testing.T) {
 	t.Cleanup(cancel)
 
 	originDone := make(chan error, 1)
-	originCallback := gantryracer.Origin(cfg, upstream)
+	originCallback := backend.Origin()
 
 	go func() {
 		originDone <- racersdk.ServeOrigin(ctx, racersdk.OriginConfig{Cache: cache}, func(ctx context.Context, request racersdk.OriginRequest) (racersdk.Metadata, io.ReadCloser, error) {
@@ -116,7 +110,7 @@ func TestRacerMixedPerformance(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, client.Close()) })
 
-	server := httptest.NewServer(gantryracer.WrapHTTP(mirror.New(cfg, nil, upstream, mirror.WithContentBackend(gantryracer.NewHandler(performanceObservedClient{Client: client, t: t}, upstream, nil))).Handler(), 60*time.Second, nil))
+	server := httptest.NewServer(backend.Mirror(performanceObservedClient{Client: client, t: t}, gantrytest.MirrorOptions{WriteTimeout: 60 * time.Second}))
 	t.Cleanup(server.Close)
 	opts := pullTestOptions(server.URL)
 	opts.Namespace, opts.Concurrency, opts.BlobConcurrency, opts.Timeout = "loadgen.invalid", concurrency, 1, 60*time.Second
@@ -407,9 +401,7 @@ func performanceResume(t *testing.T, p *puller, img *syntheticImage) int64 {
 func performancePressure(t *testing.T, client *racersdk.Client, img *syntheticImage, p *puller, pid int) map[string]any {
 	t.Helper()
 
-	digest, err := gantrydigest.Parse(img.Layers[0].Digest.String())
-	require.NoError(t, err)
-	request, err := gantryracer.Request(ifaces.OriginRef{Registry: "loadgen.invalid", Repository: img.repository, Digest: digest, Kind: ifaces.KindBlob}, "")
+	request, err := gantrytest.BlobRequest("loadgen.invalid", img.repository, img.Layers[0].Digest.String())
 	require.NoError(t, err)
 
 	ctx, cancel := context.WithCancel(t.Context())
@@ -459,9 +451,7 @@ func performancePressure(t *testing.T, client *racersdk.Client, img *syntheticIm
 
 	manifestMillis := float64(time.Since(started)) / float64(time.Millisecond)
 
-	manifestDigest, err := gantrydigest.Parse(img.Manifest.Digest.String())
-	require.NoError(t, err)
-	manifestRequest, err := gantryracer.Request(ifaces.OriginRef{Registry: "loadgen.invalid", Repository: img.repository, Digest: manifestDigest, Kind: ifaces.KindManifest}, "")
+	manifestRequest, err := gantrytest.ManifestRequest("loadgen.invalid", img.repository, img.Manifest.Digest.String())
 	require.NoError(t, err)
 
 	value, err := client.Get(ctx, manifestRequest, racersdk.ReadOptions{SmallObject: true})

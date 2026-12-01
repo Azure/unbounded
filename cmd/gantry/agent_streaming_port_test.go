@@ -6,9 +6,9 @@ package main
 import (
 	"testing"
 
-	"github.com/Azure/unbounded/internal/gantry/config"
-	"github.com/Azure/unbounded/internal/gantry/digest"
-	"github.com/Azure/unbounded/internal/gantry/streaming"
+	"github.com/Azure/unbounded/cmd/gantry/internal/config"
+	"github.com/Azure/unbounded/cmd/gantry/internal/digest"
+	"github.com/Azure/unbounded/cmd/gantry/internal/streaming"
 )
 
 func TestCanonicalOriginResolverPreservesRegistryAuthority(t *testing.T) {

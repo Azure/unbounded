@@ -19,10 +19,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 
-	"github.com/Azure/unbounded/internal/gantry/config"
-	"github.com/Azure/unbounded/internal/gantry/mirror"
-	"github.com/Azure/unbounded/internal/gantry/origin"
-	gantryracer "github.com/Azure/unbounded/internal/gantry/racer"
+	"github.com/Azure/unbounded/cmd/gantry/gantrytest"
 	"github.com/Azure/unbounded/pkg/racersdk"
 	"github.com/Azure/unbounded/pkg/racersdk/racersdktest"
 )
@@ -72,17 +69,13 @@ func TestGantryIntegration(t *testing.T) {
 
 	// Multiple upstreams make ns routing necessary rather than letting a
 	// missing namespace silently succeed via Gantry's single-upstream default.
-	cfg := &config.Config{
-		RacerCache: "gantry",
-		UpstreamRegistries: []config.UpstreamRegistry{
-			{Name: "loadgen.invalid", Endpoint: upstreamServer.URL},
-			{Name: "unused.invalid", Endpoint: upstreamServer.URL + "/wrong-upstream"},
-		},
-	}
-	upstream, err := origin.New(cfg)
+	backend, err := gantrytest.NewRacer("gantry",
+		gantrytest.Upstream{Name: "loadgen.invalid", Endpoint: upstreamServer.URL},
+		gantrytest.Upstream{Name: "unused.invalid", Endpoint: upstreamServer.URL + "/wrong-upstream"},
+	)
 	require.NoError(t, err)
 
-	callback := gantryracer.Origin(cfg, upstream)
+	callback := backend.Origin()
 
 	var callbacks atomic.Int64
 
@@ -104,8 +97,7 @@ func TestGantryIntegration(t *testing.T) {
 	})
 
 	// Retries are disabled so callback counts reflect exactly one attempt per page.
-	handler := gantryracer.NewHandler(client, upstream, nil, gantryracer.WithRetryBudget(0))
-	server := httptest.NewServer(mirror.New(cfg, nil, upstream, mirror.WithContentBackend(handler)).Handler())
+	server := httptest.NewServer(backend.Mirror(client, gantrytest.MirrorOptions{NoRetries: true}))
 	t.Cleanup(server.Close)
 	opts := pullTestOptions(server.URL)
 	opts.Namespace = "loadgen.invalid"
@@ -283,12 +275,11 @@ func TestGantryGenericBlobs(t *testing.T) {
 
 	upstreamServer := httptest.NewServer(catalog.handler())
 	t.Cleanup(upstreamServer.Close)
-	cfg := &config.Config{RacerCache: "gantry", UpstreamRegistries: []config.UpstreamRegistry{{Name: "loadgen.invalid", Endpoint: upstreamServer.URL}}}
-	upstream, err := origin.New(cfg)
+	backend, err := gantrytest.NewRacer("gantry", gantrytest.Upstream{Name: "loadgen.invalid", Endpoint: upstreamServer.URL})
 	require.NoError(t, err)
-	client := racersdktest.NewClient(t, gantryracer.Origin(cfg, upstream))
+	client := racersdktest.NewClient(t, backend.Origin())
 
-	server := httptest.NewServer(mirror.New(cfg, nil, upstream, mirror.WithContentBackend(gantryracer.NewHandler(client, upstream, nil))).Handler())
+	server := httptest.NewServer(backend.Mirror(client, gantrytest.MirrorOptions{}))
 	t.Cleanup(server.Close)
 	opts := pullTestOptions(server.URL)
 	opts.Namespace = "loadgen.invalid"

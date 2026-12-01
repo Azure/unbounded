@@ -18,7 +18,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Azure/unbounded/internal/gantry/config"
+	"github.com/Azure/unbounded/cmd/gantry/internal/config"
 	"github.com/Azure/unbounded/pkg/racersdk"
 )
 
