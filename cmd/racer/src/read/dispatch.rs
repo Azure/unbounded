@@ -128,6 +128,8 @@ pub struct NodeDirectory {
 
 enum Work {
     WarmLocal(PageId),
+    /// Live plaintext first, then the held copy, in one owner handoff.
+    LocalCopy(PageId),
     /// Fill one prefetch page on its owning worker and persist it normally.
     PrefetchFill(
         PageId,
@@ -182,6 +184,7 @@ enum Value {
     Page(PageResult),
     Fetched(super::sealed::Fetched),
     Cached(Option<PageResult>),
+    LocalCopy(Option<PageResult>),
     Published,
     Retained(Option<VersionMetadata>),
     Peer(PeerResponse),
@@ -460,13 +463,26 @@ impl WorkerDirectory {
         page: PageId,
         scope: &RequestScope,
     ) -> Result<Option<PageResult>> {
-        if let Some(result) = self.cached_page(page.clone(), scope).await? {
-            return Ok(Some(result));
+        let owner = self.page_owner(&page)?;
+        if self.is_local(owner) {
+            if let Some(result) = self.cached_page(page.clone(), scope).await? {
+                return Ok(Some(result));
+            }
+            return match self.held_page(page, scope).await {
+                Ok(page) => Ok(Some(page)),
+                Err(Error::Unavailable) => Ok(None),
+                Err(error) => Err(error),
+            };
         }
-        match self.held_page(page, scope).await {
-            Ok(page) => Ok(Some(page)),
-            Err(Error::Unavailable) => Ok(None),
-            Err(error) => Err(error),
+        // One handoff runs both probes on the owner: a second mailbox command
+        // would repeat the cross-thread wakeup for the same page.
+        match self
+            .submit(owner, Work::LocalCopy(page), scope, None)?
+            .await?
+            .value?
+        {
+            Value::LocalCopy(result) => Ok(result),
+            _ => Err(Error::StaleFlight),
         }
     }
 
@@ -959,6 +975,16 @@ async fn execute(
             )))
         }
         Work::WarmLocal(page) => local.fill.warm_local(&page, scope).await.map(Value::Page),
+        Work::LocalCopy(page) => {
+            if let Some(result) = local.fill.cached_page(&page, scope)? {
+                return Ok(Value::LocalCopy(Some(result)));
+            }
+            match local.fill.warm_local(&page, scope).await {
+                Ok(page) => Ok(Value::LocalCopy(Some(page))),
+                Err(Error::Unavailable) => Ok(Value::LocalCopy(None)),
+                Err(error) => Err(error),
+            }
+        }
         Work::Probe(page) => probe(local, &page).map(Value::Resident),
         Work::PrefetchFill(page, metadata, membership, envelope) => {
             if probe(local, &page)? {
@@ -1757,6 +1783,127 @@ mod tests {
             }
             drop((lookup, command));
             assert_eq!(directory.mailbox(owner).unwrap().outstanding(), 0);
+        }
+    }
+
+    /// Either local copy source answers a remote probe through the same single
+    /// mailbox command: the owner runs the cache lookup and the warm fallback.
+    #[test]
+    fn local_page_remote_probe_uses_one_handoff_for_cache_and_held_hits() {
+        for source in ["cache", "held"] {
+            let directory = directory(1);
+            let scope = scope();
+            let page = page_owned_by(&directory, WorkerId(1));
+            let result = crate::read::tests::page(3);
+            let expected = result.plaintext.page().clone();
+            let mut probe = Box::pin(directory.local_page(page.clone(), &scope));
+            let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+            assert!(probe.as_mut().poll(&mut cx).is_pending());
+            let mailbox = directory.mailbox(WorkerId(1)).unwrap();
+            let command = mailbox.pop().unwrap();
+            assert!(
+                matches!(&command.work, Work::LocalCopy(requested) if requested == &page),
+                "{source}: probe must reuse the owner's local lookup"
+            );
+            assert!(
+                command.budget.is_none(),
+                "{source}: a local probe cannot acquire"
+            );
+            assert!(
+                !mailbox.has_queued(),
+                "{source}: one command must carry both probe steps"
+            );
+            command
+                .reply
+                .complete(
+                    command.generation,
+                    Completion {
+                        value: Ok(Value::LocalCopy(Some(result))),
+                        budget: None,
+                    },
+                )
+                .unwrap();
+            match probe.as_mut().poll(&mut cx) {
+                Poll::Ready(Ok(Some(actual))) => assert_eq!(actual.plaintext.page(), &expected),
+                _ => panic!("unexpected local-copy hit from {source}"),
+            }
+            drop((probe, command));
+            assert_eq!(mailbox.outstanding(), 0);
+        }
+    }
+
+    /// A remote probe preserves the local path's miss and error mapping.
+    #[test]
+    fn local_page_remote_probe_maps_misses_and_propagates_errors() {
+        for error in [None, Some(Error::Canceled), Some(Error::CorruptRecord)] {
+            let directory = directory(1);
+            let scope = scope();
+            let page = page_owned_by(&directory, WorkerId(1));
+            let mut probe = Box::pin(directory.local_page(page.clone(), &scope));
+            let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+            assert!(probe.as_mut().poll(&mut cx).is_pending());
+            let mailbox = directory.mailbox(WorkerId(1)).unwrap();
+            let command = mailbox.pop().unwrap();
+            assert!(matches!(&command.work, Work::LocalCopy(requested) if requested == &page));
+            command
+                .reply
+                .complete(
+                    command.generation,
+                    Completion {
+                        value: error.map_or(Ok(Value::LocalCopy(None)), Err),
+                        budget: None,
+                    },
+                )
+                .unwrap();
+            match probe.as_mut().poll(&mut cx) {
+                Poll::Ready(Ok(None)) => assert!(error.is_none()),
+                Poll::Ready(Err(actual)) => assert_eq!(Some(actual), error),
+                _ => panic!("unexpected local-copy miss completion"),
+            }
+            drop((probe, command));
+            assert_eq!(mailbox.outstanding(), 0);
+        }
+    }
+
+    /// The owner's executor runs the live lookup before any warm fallback.
+    #[test]
+    fn local_copy_execution_returns_a_cached_page_without_falling_back() {
+        let env = racer_io::Env::host();
+        let (local, _fixture) = crate::read::tests::admission_coordinator(&env);
+        let result = crate::memory::tests::bundle_for(
+            &local.fill.dependencies.admission,
+            VersionMetadata {
+                version: ObjectVersion {
+                    object: ObjectId {
+                        cache: CacheId(crate::test_support::security::CACHE.into()),
+                        key: CacheKey([7; 32]),
+                    },
+                    etag: StrongEtag::test_value("v1"),
+                },
+                length: 3,
+                content_type: None,
+            },
+        );
+        let page = result.plaintext.page().clone();
+        local
+            .fill
+            .dependencies
+            .memory
+            .publish(result.clone())
+            .unwrap();
+        let value = futures::executor::block_on(execute(
+            &local,
+            Work::LocalCopy(page.clone()),
+            &scope(),
+            None,
+        ))
+        .unwrap();
+        match value {
+            Value::LocalCopy(Some(hit)) => {
+                assert_eq!(hit.plaintext.page(), &page);
+                assert!(Arc::ptr_eq(&hit.plaintext.inner, &result.plaintext.inner));
+            }
+            _ => panic!("cached local copy did not answer the probe"),
         }
     }
 
