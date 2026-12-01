@@ -7,7 +7,8 @@ on:
   pull_request:
     paths:
       - internal/operator/**
-      - internal/net/controller/**
+      - cmd/net/internal/controller/**
+      - cmd/net/nettest/**
       - cmd/unbounded-operator/**
       - deploy/unbounded-operator/**
       - deploy/machina/crd/**
@@ -24,7 +25,8 @@ on:
     branches: [main, release-*]
     paths:
       - internal/operator/**
-      - internal/net/controller/**
+      - cmd/net/internal/controller/**
+      - cmd/net/nettest/**
       - cmd/unbounded-operator/**
       - deploy/unbounded-operator/**
       - deploy/machina/crd/**
