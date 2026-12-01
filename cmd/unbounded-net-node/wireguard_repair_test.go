@@ -136,6 +136,7 @@ func TestUnchangedReconcileRepairsWireGuardDrift(t *testing.T) {
 	fixture.state.nodePodCIDRs = []string{"10.244.1.0/24", "fd00:1::/64"}
 	fixture.state.gatewayWireguardManagers = map[string]*unboundednetnetlink.WireGuardManager{"wg51821": manager}
 	fixture.state.gatewayLinkManagers = map[string]*unboundednetnetlink.LinkManager{"wg51821": unboundednetnetlink.NewLinkManager("wg51821")}
+	fixture.state.wireGuardMTUs = map[string]int{"wg51821": 1380}
 
 	originalRepairLink := repairWireGuardLink
 
@@ -145,12 +146,14 @@ func TestUnchangedReconcileRepairsWireGuardDrift(t *testing.T) {
 		linkRepairs int
 		linkErr     error
 		addresses   []string
+		linkMTU     int
 	)
 
-	repairWireGuardLink = func(_ *unboundednetnetlink.LinkManager, desired []string) error {
+	repairWireGuardLink = func(_ *unboundednetnetlink.LinkManager, desired []string, mtu int) error {
 		linkRepairs++
 
 		addresses = append([]string(nil), desired...)
+		linkMTU = mtu
 
 		return linkErr
 	}
@@ -181,8 +184,8 @@ func TestUnchangedReconcileRepairsWireGuardDrift(t *testing.T) {
 		t.Fatalf("drift repair writes = %d, want 1", client.writes)
 	}
 
-	if linkRepairs != 1 || !slices.Equal(addresses, []string{"10.244.1.1/32", "fd00:1::1/128"}) {
-		t.Fatalf("link repair calls=%d addresses=%v", linkRepairs, addresses)
+	if linkRepairs != 1 || !slices.Equal(addresses, []string{"10.244.1.1/32", "fd00:1::1/128"}) || linkMTU != 1380 {
+		t.Fatalf("link repair calls=%d addresses=%v mtu=%d", linkRepairs, addresses, linkMTU)
 	}
 
 	linkErr = errors.New("link down or address missing")
