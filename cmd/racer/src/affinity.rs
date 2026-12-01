@@ -150,7 +150,9 @@ pub struct LanePlacement {
     /// Optional caller-filtered local device hint.
     pub nic: Option<NicLocality>,
 
-    /// I/O capacity units used for this node's bounded io-wq concurrency.
+    /// Share of the node's I/O capacity units for this lane, used for its
+    /// bounded io-wq concurrency. Lanes on one node split the node total and
+    /// each gets at least one so it can make progress.
     pub io_units: usize,
 }
 
@@ -179,15 +181,12 @@ pub struct PlacementPlan {
 
 impl PlacementPlan {
     /// Number of I/O lanes the previous per-CPU placement would have created
-    /// for the same eligible CPUs, summed over planned NUMA nodes. Node-wide
-    /// default budgets scale by this count, not by the smaller lane count, so
-    /// they stay equal to the previous layout's total.
+    /// for the same eligible CPUs, summed over planned NUMA nodes. Lanes on one
+    /// node carry apportioned shares, so summing them keeps that node's total.
+    /// Node-wide default budgets scale by this count, not by the smaller lane
+    /// count, so they stay equal to the previous layout's total.
     pub fn capacity_units(&self) -> usize {
-        let mut nodes = BTreeMap::new();
-        for lane in &self.lanes {
-            nodes.insert(lane.node, lane.io_units);
-        }
-        nodes.values().sum()
+        self.lanes.iter().map(|lane| lane.io_units).sum()
     }
 }
 
@@ -290,6 +289,21 @@ fn io_capacity_units(
     units
 }
 
+/// Split one node's I/O capacity units over the lanes placed on it. Each lane
+/// gets the integer quotient, the first `units % lanes` get one more, and every
+/// lane gets at least one so it can make progress. The progress floor makes the
+/// sum exceed `units` when there are more lanes than units.
+pub(crate) fn apportion_units(units: usize, lanes: usize) -> Vec<usize> {
+    if lanes == 0 {
+        return Vec::new();
+    }
+    let share = units / lanes;
+    let extra = units % lanes;
+    (0..lanes)
+        .map(|lane| (share + usize::from(lane < extra)).max(1))
+        .collect()
+}
+
 /// Place one I/O lane per NUMA node, with an automatic per-node helper pool,
 /// within effective CPU, quota, and thread budgets. Device filtering and lane
 /// identity limits remain caller policy.
@@ -384,7 +398,8 @@ impl std::error::Error for PlacementError {}
 /// nodes is the smallest of the lane count, the helper count, and the node
 /// count, so fewer helpers than nodes never fails placement. Helpers are
 /// spread over those nodes in proportion to their lane counts, with at least
-/// one helper per node. Every role runs on its node's full eligible CPU mask.
+/// one helper per node. Each node's I/O capacity units are divided among its
+/// lanes, and every role runs on its node's full eligible CPU mask.
 pub fn place_exact(
     topology: EffectiveTopology,
     max_threads: usize,
@@ -438,6 +453,10 @@ pub fn place_exact(
     let helper_counts =
         allocate_helpers(&lane_counts, helpers).expect("active nodes never outnumber helpers");
     let units = io_capacity_units(nodes, max_threads, quota, eligible);
+    let shares = (0..active)
+        .map(|node| apportion_units(units[node], lane_counts[node]))
+        .collect::<Vec<_>>();
+    let mut next_share = vec![0usize; active];
     let mut per_node_lanes = vec![Vec::new(); active];
     for (lane, &node) in lane_nodes.iter().enumerate() {
         per_node_lanes[node].push(lane);
@@ -448,11 +467,13 @@ pub fn place_exact(
     };
     for &node in &lane_nodes {
         let plan = &nodes[node];
+        let share = shares[node][next_share[node]];
+        next_share[node] += 1;
         placements.lanes.push(LanePlacement {
             node: plan.node,
             cpus: plan.mask.clone(),
             nic: plan.nic.clone(),
-            io_units: units[node],
+            io_units: share,
         });
     }
     for (node, count) in helper_counts.into_iter().enumerate() {
@@ -803,6 +824,7 @@ mod placement_tests {
                 }
             );
         }
+        assert_eq!(plan.capacity_units(), 6);
         // Helpers may outnumber lanes now.
         let many = place_exact(topology(cpus, None), 20, 2, 5, false).unwrap();
         assert_eq!(many.helpers.len(), 5);
@@ -873,6 +895,44 @@ mod placement_tests {
             plan.helpers[3..]
                 .iter()
                 .all(|helper| helper.node == Some(1) && helper.lanes == vec![1])
+        );
+    }
+
+    /// Explicit lanes on one node split that node's units instead of each
+    /// claiming the whole total. Automatic placement keeps one lane with the
+    /// full node total, and the progress floor covers nodes with more lanes
+    /// than units.
+    #[test]
+    fn explicit_lanes_split_node_units_with_a_progress_floor() {
+        let large = topology(node(0..72, 0), None);
+        let plan = place_exact(large.clone(), usize::MAX, 10, 10, false).unwrap();
+        assert_eq!(
+            plan.lanes
+                .iter()
+                .map(|lane| lane.io_units)
+                .collect::<Vec<_>>(),
+            vec![5, 5, 5, 5, 5, 5, 5, 5, 4, 4]
+        );
+        assert_eq!(
+            plan.lanes.iter().map(|lane| lane.io_units).sum::<usize>(),
+            48
+        );
+        assert_eq!(plan.capacity_units(), 48);
+        assert!(plan.lanes.iter().all(|lane| lane.cpus == (0..72).collect()));
+
+        let automatic = place(large, usize::MAX, usize::MAX, false).unwrap();
+        assert_eq!(automatic.lanes.len(), 1);
+        assert_eq!(automatic.lanes[0].io_units, 48);
+        assert_eq!(automatic.capacity_units(), 48);
+
+        let crowded = place_exact(topology(node(0..4, 0), None), 20, 5, 1, false).unwrap();
+        assert_eq!(
+            crowded
+                .lanes
+                .iter()
+                .map(|lane| lane.io_units)
+                .collect::<Vec<_>>(),
+            vec![1; 5]
         );
     }
 

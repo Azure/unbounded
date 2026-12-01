@@ -70,8 +70,8 @@ pub struct WorkerPair {
     pub node: Option<usize>,
     pub cpus: BTreeSet<usize>,
     pub nic: Option<NicLocality>,
-    /// I/O capacity units the previous per-CPU layout gave this node, used for
-    /// the lane's bounded io-wq concurrency.
+    /// Share of the node's I/O capacity units for this lane, used for its
+    /// bounded io-wq concurrency. Lanes on one node split the node total.
     pub io_units: usize,
 }
 /// One crypto helper of a NUMA node's shared pool. Helpers are identical
@@ -225,15 +225,12 @@ impl AffinityPlan {
         Self::from_placements(placements, max_threads)
     }
     /// Number of I/O lanes the previous per-CPU placement would have created
-    /// for the same eligible CPUs, summed over planned NUMA nodes. Node-wide
-    /// default budgets scale by this count so they do not shrink when one lane
-    /// replaces many.
+    /// for the same eligible CPUs, summed over planned NUMA nodes. Lanes on one
+    /// node carry apportioned shares, so summing them keeps that node's total.
+    /// Node-wide default budgets scale by this count so they do not shrink when
+    /// one lane replaces many.
     pub fn capacity_units(&self) -> usize {
-        let mut nodes = BTreeMap::new();
-        for lane in &self.pairs {
-            nodes.insert(lane.node, lane.io_units);
-        }
-        nodes.values().sum()
+        self.pairs.iter().map(|lane| lane.io_units).sum()
     }
     /// Capacity units to scale node-wide default budgets by. An explicit I/O
     /// worker count is a floor, so its budgets never shrink below the configured
@@ -247,7 +244,7 @@ impl AffinityPlan {
         self.pairs.iter().map(|lane| lane.node).collect()
     }
     /// Each lane uses its node's full eligible CPU mask and a bounded io-wq
-    /// budget equal to the node's I/O capacity units.
+    /// budget equal to its share of the node's I/O capacity units.
     fn iowq_configs(&self) -> Result<Vec<racer_io::ring::IowqConfig>> {
         (0..self.pairs.len())
             .map(|lane| self.iowq_config(lane))
@@ -279,12 +276,29 @@ impl AffinityPlan {
             .collect()
     }
     /// Drop unfunded lanes and the helper pools of nodes that no longer have a
-    /// lane. Never moves a lane across a NUMA boundary.
+    /// lane. Surviving lanes regain the shares of dropped lanes on their node,
+    /// apportioned over the survivors. Never moves a lane across a NUMA boundary.
     pub(crate) fn reduce_workers(&mut self, count: usize) {
+        // Sum before truncation: the shares are the only record of each node's
+        // total. A node that started with more lanes than units sums to that
+        // larger progress floor, not its nominal units.
+        let mut node_units = BTreeMap::<Option<usize>, usize>::new();
+        for lane in &self.pairs {
+            *node_units.entry(lane.node).or_default() += lane.io_units;
+        }
         self.pairs.truncate(count);
         let mut nodes = BTreeMap::<Option<usize>, Vec<usize>>::new();
         for (index, lane) in self.pairs.iter().enumerate() {
             nodes.entry(lane.node).or_default().push(index);
+        }
+        for (node, lanes) in &nodes {
+            let units = node_units.get(node).copied().unwrap_or(0);
+            for (&index, share) in lanes
+                .iter()
+                .zip(crate::affinity::apportion_units(units, lanes.len()))
+            {
+                self.pairs[index].io_units = share;
+            }
         }
         self.helpers
             .retain(|helper| nodes.contains_key(&helper.node));
@@ -1776,6 +1790,34 @@ mod tests {
                 let policy = plan.iowq_config(0).unwrap();
                 assert_eq!(policy.cpus().len(), 72);
                 assert_eq!(policy.cpu_budget(), 48);
+            }
+
+            /// Explicit lanes on one node divide its io-wq budget, and a
+            /// reduction gives the surviving lanes the dropped shares back.
+            #[test]
+            fn explicit_lanes_split_the_node_iowq_budget() {
+                let mut config = config();
+                config.io_workers = Some(10);
+                config.crypto_helpers = Some(10);
+                config.max_threads = 72;
+                let mut plan =
+                    AffinityPlan::from_topology(&config, split_nodes(&[72]), &[]).unwrap();
+                assert_eq!(plan.pairs.len(), 10);
+                assert_eq!(plan.capacity_units(), 48);
+                assert!(plan.pairs.iter().all(|lane| lane.cpus == (0..72).collect()));
+                let budgets = (0..plan.pairs.len())
+                    .map(|lane| plan.iowq_config(lane).unwrap().cpu_budget())
+                    .collect::<Vec<_>>();
+                assert_eq!(budgets, vec![5, 5, 5, 5, 5, 5, 5, 5, 4, 4]);
+                plan.reduce_workers(3);
+                assert_eq!(
+                    plan.pairs
+                        .iter()
+                        .map(|lane| lane.io_units)
+                        .collect::<Vec<_>>(),
+                    vec![16, 16, 16]
+                );
+                assert_eq!(plan.capacity_units(), 48);
             }
 
             /// Capacity units keep the old lane count, so node-wide defaults do

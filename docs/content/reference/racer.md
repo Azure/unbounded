@@ -410,9 +410,11 @@ thread count, so each lane receives a larger share. Explicit `RACER_IO_WORKERS`
 and `RACER_CRYPTO_HELPERS` replace the automatic lane and helper counts; lanes
 are placed round-robin over the highest-priority nodes that can each receive a
 helper, so the number of nodes with lanes never exceeds the helper count, and
-every node with a lane gets at least one helper. File-backed storage is sized
-from the slab filesystem and, like raw-device capacity, divided among the I/O
-lanes. Admission budgets
+every node with a lane gets at least one helper. A lane's bounded io-wq worker
+cap is a share of its node's I/O capacity units, divided equally across that
+node's lanes with at least one unit each, so explicit lanes do not multiply the
+node's worker cap. File-backed storage is sized from the slab filesystem and,
+like raw-device capacity, divided among the I/O lanes. Admission budgets
 are not RSS limits: allocator, TLS, and filesystem cache are additional.
 
 ### File storage
