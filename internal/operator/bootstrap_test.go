@@ -23,12 +23,23 @@ import (
 
 func TestBootstrapCRDsTimeoutCancelsBlockedApply(t *testing.T) {
 	applyStarted := make(chan struct{})
-	name := RequiredCRDNames[0]
-	CRDEnsureErrors.WithLabelValues(name).Add(0)
+
+	var (
+		name   string
+		before float64
+	)
 
 	cli := fake.NewClientBuilder().
 		WithInterceptorFuncs(interceptor.Funcs{
-			Apply: func(ctx context.Context, _ client.WithWatch, _ runtime.ApplyConfiguration, _ ...client.ApplyOption) error {
+			Apply: func(ctx context.Context, _ client.WithWatch, obj runtime.ApplyConfiguration, _ ...client.ApplyOption) error {
+				named, ok := obj.(interface{ GetName() string })
+				if !ok {
+					t.Fatal("CRD apply configuration does not expose a name")
+				}
+
+				name = named.GetName()
+				before = testutil.ToFloat64(CRDEnsureErrors.WithLabelValues(name))
+
 				close(applyStarted)
 				<-ctx.Done()
 
@@ -42,8 +53,8 @@ func TestBootstrapCRDsTimeoutCancelsBlockedApply(t *testing.T) {
 		t.Fatalf("bootstrapCRDs error = %v, want context deadline exceeded", err)
 	}
 
-	if got := testutil.ToFloat64(CRDEnsureErrors.WithLabelValues(name)); got < 1 {
-		t.Fatalf("CRD ensure errors = %v, want at least 1", got)
+	if got := testutil.ToFloat64(CRDEnsureErrors.WithLabelValues(name)); got != before+1 {
+		t.Fatalf("CRD ensure errors = %v, want %v", got, before+1)
 	}
 
 	select {
@@ -110,20 +121,51 @@ func TestBootstrapCRDsAppliesEmbeddedCRDs(t *testing.T) {
 		t.Fatalf("BootstrapCRDs applied %d CRDs, want %d (applied=%v)", len(applied), len(RequiredCRDNames), applied)
 	}
 
-	if count := testutil.CollectAndCount(CRDEnsureDuration); count != 1 {
-		t.Fatalf("CRD duration metric family has %d series, want 1", count)
+	if count := testutil.CollectAndCount(CRDEnsureDuration); count != len(RequiredCRDNames) {
+		t.Fatalf("CRD duration metric has %d series, want %d", count, len(RequiredCRDNames))
 	}
 
-	count, err := testutil.GatherAndCount(ctrlmetrics.Registry,
-		"unbounded_cni_controller_crd_ensure_duration_seconds",
-		"unbounded_cni_controller_crd_ensure_errors_total",
-	)
+	metricFamilies, err := ctrlmetrics.Registry.Gather()
 	if err != nil {
-		t.Fatalf("gather CRD metrics: %v", err)
+		t.Fatalf("gather controller-runtime metrics: %v", err)
 	}
 
-	if count != 2 {
-		t.Fatalf("controller-runtime registry exposed %d CRD metric families, want 2", count)
+	observed := map[string]bool{}
+
+	for _, family := range metricFamilies {
+		if family.GetName() != "unbounded_cni_controller_crd_ensure_duration_seconds" {
+			continue
+		}
+
+		for _, metric := range family.Metric {
+			for _, label := range metric.Label {
+				if label.GetName() == "crd" {
+					observed[label.GetValue()] = metric.Histogram.GetSampleCount() > 0
+				}
+			}
+		}
+	}
+
+	for _, name := range RequiredCRDNames {
+		if !observed[name] {
+			t.Fatalf("CRD duration metric for %s has no observations", name)
+		}
+	}
+
+	wantFamilies := map[string]bool{
+		"unbounded_cni_controller_crd_ensure_duration_seconds": false,
+		"unbounded_cni_controller_crd_ensure_errors_total":     false,
+	}
+	for _, family := range metricFamilies {
+		if _, ok := wantFamilies[family.GetName()]; ok {
+			wantFamilies[family.GetName()] = len(family.Metric) > 0
+		}
+	}
+
+	for family, present := range wantFamilies {
+		if !present {
+			t.Fatalf("controller-runtime registry did not expose %s", family)
+		}
 	}
 }
 
