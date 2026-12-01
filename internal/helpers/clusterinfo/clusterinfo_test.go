@@ -37,30 +37,17 @@ func clusterInfoCM(data map[string]string) *corev1.ConfigMap {
 func TestResolveReturnsURLAndCA(t *testing.T) {
 	client := fake.NewSimpleClientset(clusterInfoCM(map[string]string{"kubeconfig": validKubeconfig}))
 
-	info, err := Resolve(context.Background(), client)
+	apiserverURL, caPEM, err := Resolve(context.Background(), client)
 	if err != nil {
 		t.Fatalf("Resolve: %v", err)
 	}
 
-	if info.ApiserverURL != "https://control-plane.example:6443" {
-		t.Fatalf("ApiserverURL = %q, want https://control-plane.example:6443", info.ApiserverURL)
+	if apiserverURL != "https://control-plane.example:6443" {
+		t.Fatalf("apiserverURL = %q, want https://control-plane.example:6443", apiserverURL)
 	}
 
-	if string(info.CACertPEM) != "test-ca" {
-		t.Fatalf("CACertPEM = %q, want test-ca", info.CACertPEM)
-	}
-}
-
-func TestResolveApiserverURL(t *testing.T) {
-	client := fake.NewSimpleClientset(clusterInfoCM(map[string]string{"kubeconfig": validKubeconfig}))
-
-	url, err := ResolveApiserverURL(context.Background(), client)
-	if err != nil {
-		t.Fatalf("ResolveApiserverURL: %v", err)
-	}
-
-	if url != "https://control-plane.example:6443" {
-		t.Fatalf("url = %q, want https://control-plane.example:6443", url)
+	if string(caPEM) != "test-ca" {
+		t.Fatalf("caPEM = %q, want test-ca", caPEM)
 	}
 }
 
@@ -111,7 +98,7 @@ kind: Config
 				}
 			}
 
-			if _, err := Resolve(context.Background(), client); err == nil {
+			if _, _, err := Resolve(context.Background(), client); err == nil {
 				t.Fatal("Resolve: expected error, got nil")
 			}
 		})

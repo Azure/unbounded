@@ -7,6 +7,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"k8s.io/client-go/kubernetes/fake"
@@ -81,7 +82,7 @@ func TestKubeServiceHostEndpoint(t *testing.T) {
 				t.Setenv(k, v)
 			}
 
-			got, ok := KubeServiceHostEndpoint()
+			got, ok := kubeServiceHostEndpoint()
 			if ok != tc.wantOK {
 				t.Fatalf("ok = %v, want %v (got %q)", ok, tc.wantOK, got)
 			}
@@ -93,18 +94,16 @@ func TestKubeServiceHostEndpoint(t *testing.T) {
 	}
 }
 
-func TestInClusterCA(t *testing.T) {
+func TestReadInClusterCA(t *testing.T) {
 	t.Run("reads mounted CA", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "ca.crt")
 		if err := os.WriteFile(path, []byte("test-ca"), 0o600); err != nil {
 			t.Fatalf("write CA: %v", err)
 		}
 
-		withInClusterCAPath(t, path)
-
-		got, err := InClusterCA()
+		got, err := readCA(path)
 		if err != nil {
-			t.Fatalf("InClusterCA: %v", err)
+			t.Fatalf("readCA: %v", err)
 		}
 
 		if string(got) != "test-ca" {
@@ -113,10 +112,8 @@ func TestInClusterCA(t *testing.T) {
 	})
 
 	t.Run("missing file errors", func(t *testing.T) {
-		withInClusterCAPath(t, filepath.Join(t.TempDir(), "absent.crt"))
-
-		if _, err := InClusterCA(); err == nil {
-			t.Fatal("InClusterCA: expected error for missing file, got nil")
+		if _, err := readCA(filepath.Join(t.TempDir(), "absent.crt")); err == nil {
+			t.Fatal("readCA: expected error for missing file, got nil")
 		}
 	})
 
@@ -126,12 +123,42 @@ func TestInClusterCA(t *testing.T) {
 			t.Fatalf("write CA: %v", err)
 		}
 
-		withInClusterCAPath(t, path)
-
-		if _, err := InClusterCA(); err == nil {
-			t.Fatal("InClusterCA: expected error for empty file, got nil")
+		if _, err := readCA(path); err == nil {
+			t.Fatal("readCA: expected error for empty file, got nil")
 		}
 	})
+}
+
+func TestReadInClusterCAUsesTheKubeletMount(t *testing.T) {
+	if _, err := os.Stat(inClusterCAPath); err == nil {
+		t.Skip("running in a pod: the kubelet CA mount exists")
+	}
+
+	_, err := ReadInClusterCA()
+	if err == nil || !strings.Contains(err.Error(), inClusterCAPath) {
+		t.Fatalf("ReadInClusterCA error = %v, want one naming %s", err, inClusterCAPath)
+	}
+}
+
+func TestIsInClusterServiceName(t *testing.T) {
+	for _, tc := range []struct {
+		host string
+		want bool
+	}{
+		{host: "kubernetes", want: true},
+		{host: "kubernetes.default", want: true},
+		{host: "kubernetes.default.svc", want: true},
+		{host: "kubernetes.default.svc.cluster.local", want: true},
+		{host: "Kubernetes.Default.SVC", want: true},
+		{host: "kubernetes.default.svc.", want: true},
+		{host: "kubernetes.example.com"},
+		{host: "my-aks.hcp.eastus.azmk8s.io"},
+		{host: ""},
+	} {
+		if got := isInClusterServiceName(tc.host); got != tc.want {
+			t.Errorf("isInClusterServiceName(%q) = %v, want %v", tc.host, got, tc.want)
+		}
+	}
 }
 
 func TestDiscoverURL(t *testing.T) {
@@ -167,8 +194,8 @@ func TestDiscoverURL(t *testing.T) {
 
 	t.Run("succeeds without reading the in-cluster CA", func(t *testing.T) {
 		// The URL path must never touch the CA: an unreadable CA mount must not
-		// prevent endpoint resolution.
-		withInClusterCAPath(t, filepath.Join(t.TempDir(), "absent.crt"))
+		// prevent endpoint resolution. Outside a pod the kubelet's CA mount
+		// does not exist, so a CA read here would fail.
 		t.Setenv("KUBERNETES_SERVICE_HOST", "my-aks.hcp.eastus.azmk8s.io")
 		t.Setenv("KUBERNETES_SERVICE_PORT_HTTPS", "443")
 
@@ -185,15 +212,4 @@ func TestDiscoverURL(t *testing.T) {
 			t.Fatal("DiscoverURL: expected error, got nil")
 		}
 	})
-}
-
-// withInClusterCAPath points the package-level CA path at a fixture for the
-// duration of the test and restores it afterwards.
-func withInClusterCAPath(t *testing.T, path string) {
-	t.Helper()
-
-	previous := inClusterCAPath
-	inClusterCAPath = path
-
-	t.Cleanup(func() { inClusterCAPath = previous })
 }
