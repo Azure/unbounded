@@ -75,7 +75,7 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: frontend-dist
-          path: internal/net/html/dist
+          path: cmd/net/internal/html/dist
 
       - name: Set up Go
         id: setup-go
@@ -142,7 +142,7 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: frontend-dist
-          path: internal/net/html/dist
+          path: cmd/net/internal/html/dist
 
       - name: Set up Go
         id: setup-go
@@ -751,7 +751,7 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: frontend-dist
-          path: internal/net/html/dist
+          path: cmd/net/internal/html/dist
 
       - name: Set up Go
         id: setup-go
@@ -775,7 +775,7 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: frontend-dist
-          path: internal/net/html/dist
+          path: cmd/net/internal/html/dist
 
       - name: Set up Go
         id: setup-go
@@ -874,7 +874,7 @@ jobs:
   #
   # Recompiles bpf/unbounded_encap.c via bpf2go using the pinned clang
   # version (bpf/clang-version) and diffs the result against the
-  # committed internal/net/ebpf/unboundedencap_bpfel.{go,o}. Catches any
+  # committed cmd/net/internal/ebpf/unboundedencap_bpfel.{go,o}. Catches any
   # PR that edits the BPF source (or its CO-RE inputs in bpf/vmlinux.h)
   # without re-running `make generate` and committing the updated
   # bindings.
@@ -914,14 +914,14 @@ jobs:
           cache-name: bpf-clang
 
       - name: Recompile BPF bindings via bpf2go
-        run: go generate ./internal/net/ebpf/...
+        run: go generate ./cmd/net/internal/ebpf/...
 
       - name: Check for drift in bpf2go output
         run: |
-          if ! git diff --exit-code -- internal/net/ebpf/ bpf/; then
+          if ! git diff --exit-code -- cmd/net/internal/ebpf/ bpf/; then
             echo "::error::Committed BPF bindings are out of date."
             echo "::error::Run 'make generate' locally (with $(grep -v '^#' bpf/clang-version | grep -v '^$' | head -n1) installed) and commit the updated"
-            echo "::error::internal/net/ebpf/unboundedencap_bpfel.{go,o}."
+            echo "::error::cmd/net/internal/ebpf/unboundedencap_bpfel.{go,o}."
             exit 1
           fi
 
@@ -1020,7 +1020,7 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: frontend-dist
-          path: internal/net/html/dist
+          path: cmd/net/internal/html/dist
 
       - name: Cache CNI plugins
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

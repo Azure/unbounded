@@ -140,22 +140,22 @@ KUBECTL_UNBOUNDED_CMD=./cmd/kubectl-unbounded
 
 # Net binaries
 NET_CONTROLLER_BIN=bin/unbounded-net-controller
-NET_CONTROLLER_CMD=./cmd/unbounded-net-controller
+NET_CONTROLLER_CMD=./cmd/net/unbounded-net-controller
 
 NET_NODE_BIN=bin/unbounded-net-node
-NET_NODE_CMD=./cmd/unbounded-net-node
+NET_NODE_CMD=./cmd/net/unbounded-net-node
 
 IPAM_BIN=bin/unbounded-ipam
-IPAM_CMD=./cmd/unbounded-ipam
+IPAM_CMD=./cmd/net/unbounded-ipam
 
 NET_ROUTEPLAN_DEBUG_BIN=bin/unbounded-net-routeplan-debug
-NET_ROUTEPLAN_DEBUG_CMD=./cmd/unbounded-net-routeplan-debug
+NET_ROUTEPLAN_DEBUG_CMD=./cmd/net/unbounded-net-routeplan-debug
 
 UNPING_BIN=bin/unping
-UNPING_CMD=./cmd/unping
+UNPING_CMD=./cmd/net/unping
 
 UNROUTE_BIN=bin/unroute
-UNROUTE_CMD=./cmd/unroute
+UNROUTE_CMD=./cmd/net/unroute
 
 # Gantry (peer-to-peer OCI distribution)
 GANTRY_BIN=bin/gantry
@@ -246,7 +246,7 @@ NET_MANIFEST_TEMPLATES_DIR := deploy/net
 NET_MANIFEST_RENDERED_DIR  := deploy/net/rendered
 NET_CRD_DIR                := deploy/net/crd
 NET_FRONTEND_DIR           := frontend
-NET_FRONTEND_DIST_DIR      := internal/net/html/dist
+NET_FRONTEND_DIST_DIR      := cmd/net/internal/html/dist
 NET_FRONTEND_CACHE_FILE    := $(NET_FRONTEND_DIST_DIR)/.frontend-build-key
 
 # Frontend build toggle (dev builds produce unminified output with sourcemaps).
@@ -1578,12 +1578,12 @@ net-frontend-clean: ## Remove frontend node_modules and dist artifacts
 
 ##@ Net eBPF
 
-net-ebpf-build: ## Compile bpf/unbounded_encap.c to internal/net/ebpf/unbounded_encap_bpfel.o (requires clang-18; see bpf/clang-version)
+net-ebpf-build: ## Compile bpf/unbounded_encap.c to cmd/net/internal/ebpf/unbounded_encap_bpfel.o (requires clang-18; see bpf/clang-version)
 	@echo "Compiling eBPF programs..."
 	@clang-18 -O2 -g -target bpf \
 		-I/usr/include \
 		-c bpf/unbounded_encap.c \
-		-o internal/net/ebpf/unbounded_encap_bpfel.o
+		-o cmd/net/internal/ebpf/unbounded_encap_bpfel.o
 	@echo "eBPF programs compiled."
 
 net-ebpf-generate: ## Regenerate bpf/vmlinux.h from pinned kernel and run bpf2go (requires bpftool, curl, dpkg-deb, python3)

@@ -153,12 +153,12 @@ jobs:
           set -euo pipefail
           npm ci --prefer-offline --no-audit
           npm run build
-          # internal/net/html/pages.go embeds internal/net/html/dist via
+          # cmd/net/internal/html/pages.go embeds cmd/net/internal/html/dist via
           # go:embed; the Containerfile copies the whole context, so the Go
           # build picks up exactly this snapshot's UI.
-          rm -rf ../internal/net/html/dist
-          mkdir -p ../internal/net/html/dist
-          cp -R dist/. ../internal/net/html/dist/
+          rm -rf ../cmd/net/internal/html/dist
+          mkdir -p ../cmd/net/internal/html/dist
+          cp -R dist/. ../cmd/net/internal/html/dist/
         working-directory: frontend
 
       - name: Cache CNI plugins

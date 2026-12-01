@@ -46,9 +46,6 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	utilwait "k8s.io/apimachinery/pkg/util/wait"
-	"k8s.io/client-go/dynamic"
-	"k8s.io/client-go/dynamic/dynamicinformer"
-	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
@@ -58,7 +55,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 
 	unboundedv1alpha3 "github.com/Azure/unbounded/api/machina/v1alpha3"
-	netcontroller "github.com/Azure/unbounded/internal/net/controller"
+	"github.com/Azure/unbounded/cmd/net/nettest"
 	"github.com/Azure/unbounded/internal/operator"
 )
 
@@ -332,7 +329,7 @@ func stageLegacySites(ctx context.Context, t *testing.T, cli client.Client) site
 		nodeData["podCIDRs"] = stringSliceToAny(node.Spec.PodCIDRs)
 	}
 
-	if publicKey := node.Annotations[netcontroller.WireGuardPubKeyAnnotation]; publicKey != "" {
+	if publicKey := node.Annotations[nettest.WireGuardPubKeyAnnotation]; publicKey != "" {
 		nodeData["wireGuardPublicKey"] = publicKey
 	}
 
@@ -1104,32 +1101,10 @@ func assertRestrictedSiteControllerPermissions(ctx context.Context, t *testing.T
 func startRestrictedSiteController(ctx context.Context, t *testing.T, config *rest.Config) <-chan error {
 	t.Helper()
 
-	clientset, err := kubernetes.NewForConfig(config)
+	result, err := nettest.StartSiteController(ctx, config)
 	if err != nil {
-		t.Fatalf("build restricted typed client: %v", err)
+		t.Fatalf("start real SiteController: %v", err)
 	}
-
-	dynamicClient, err := dynamic.NewForConfig(config)
-	if err != nil {
-		t.Fatalf("build restricted dynamic client: %v", err)
-	}
-
-	dynamicInformerFactory := dynamicinformer.NewDynamicSharedInformerFactory(dynamicClient, 0)
-	typedInformerFactory := informers.NewSharedInformerFactory(clientset, 0)
-
-	siteController, err := netcontroller.NewSiteController(clientset, dynamicClient, dynamicInformerFactory, typedInformerFactory)
-	if err != nil {
-		t.Fatalf("build real SiteController: %v", err)
-	}
-
-	dynamicInformerFactory.Start(ctx.Done())
-	typedInformerFactory.Start(ctx.Done())
-
-	result := make(chan error, 1)
-
-	go func() {
-		result <- siteController.Run(ctx, 1)
-	}()
 
 	return result
 }

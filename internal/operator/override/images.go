@@ -9,7 +9,7 @@ import (
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
-	netconfig "github.com/Azure/unbounded/internal/net/config"
+	netcontract "github.com/Azure/unbounded/cmd/net/contract"
 )
 
 // images.kubeProxy reaches the managed kube-proxy DaemonSets through the net
@@ -23,7 +23,7 @@ const (
 	kubeProxyImageContainer = "controller"
 
 	// kubeProxyImageFlag is the argument the net controller reads the image from.
-	kubeProxyImageFlag = "--" + netconfig.ManagedKubeProxyImageFlag
+	kubeProxyImageFlag = "--" + netcontract.ManagedKubeProxyImageFlag
 )
 
 // imageEntries turns a document's images block into the entries it stands for.
@@ -55,7 +55,7 @@ func validateKubeProxyImage(image string) []string {
 		return []string{"image is required"}
 	}
 
-	if _, err := netconfig.ParseImageReference(image); err != nil {
+	if _, err := netcontract.ParseImageReference(image); err != nil {
 		return []string{err.Error()}
 	}
 

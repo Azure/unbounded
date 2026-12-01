@@ -111,6 +111,10 @@ linters:
           files:
             - "${config-path}/internal/**"
             - "${config-path}/pkg/**"
+            # Temporary: the operator validates net's kube-proxy image flag with
+            # cmd/net/contract. Remove this when the operator moves under cmd/
+            # (#1175); the import is then one component using another's export.
+            - "!${config-path}/internal/operator/override/images.go"
           deny:
             - pkg: github.com/Azure/unbounded/cmd/
               desc: internal/ and pkg/ must not import cmd/; see "Where new code goes" in internal/AGENTS.md
