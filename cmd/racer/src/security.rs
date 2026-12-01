@@ -854,6 +854,35 @@ impl CryptoShare {
             }
         }
     }
+    /// Wake every idle helper to recheck a drain transition. Draining is
+    /// share-wide, so any parked helper may be the one that must publish the
+    /// share's final drain; waking one would leave the rest parked. When no
+    /// helper is idle, fall back to every registered driver, as [`Self::wake_idle`]
+    /// falls back to one.
+    fn wake_all_idle(&self) {
+        let wakers = {
+            let mut idle = self.idle();
+            idle.drain(..)
+                .map(|(_, waker)| waker)
+                .collect::<Vec<Waker>>()
+        };
+        if wakers.is_empty() {
+            let drivers = {
+                let drivers = self.drivers();
+                drivers
+                    .iter()
+                    .map(|(_, waker)| waker.clone())
+                    .collect::<Vec<Waker>>()
+            };
+            for waker in drivers {
+                waker.wake();
+            }
+            return;
+        }
+        for waker in wakers {
+            waker.wake();
+        }
+    }
     fn set_idle(&self, helper: usize, waker: &Waker) {
         let mut idle = self.idle();
         match idle.iter_mut().find(|(idle, _)| *idle == helper) {
@@ -891,24 +920,24 @@ impl CryptoShare {
             let Some(shared) = slot.as_mut() else {
                 continue;
             };
+            let mut settled = false;
             while let Some(completion) = shared.deferred.pop_front() {
                 match shared.port.complete(completion) {
-                    Ok(()) => {}
+                    Ok(()) => settled = true,
                     Err(failure) if transient_publication(failure.error) => {
                         shared.deferred.push_front(failure.command);
                         break;
                     }
-                    Err(_) => {
-                        if shared.closed && shared.in_flight == 0 && shared.deferred.is_empty() {
-                            wake = true;
-                        }
-                    }
+                    Err(_) => settled = true,
                 }
+            }
+            if settled && shared.closed && shared.in_flight == 0 && shared.deferred.is_empty() {
+                wake = true;
             }
         }
         if wake {
-            // A helper waiting to drain may be idle; let it recheck.
-            self.wake_idle(None);
+            // A closed lane settled; every helper waiting to drain may be idle.
+            self.wake_all_idle();
         }
     }
     /// Take one queued job from any lane, round-robin from `cursor`. Closure is
@@ -925,6 +954,7 @@ impl CryptoShare {
             let Some(shared) = slot.as_mut() else {
                 continue;
             };
+            let mut closed = false;
             let job = match shared.port.try_job()? {
                 Some(job) => Some(job),
                 None => {
@@ -935,7 +965,7 @@ impl CryptoShare {
                             Some(job) => Some(job),
                             None => {
                                 shared.closed = true;
-                                closed_any = true;
+                                closed = true;
                                 None
                             }
                         }
@@ -947,12 +977,19 @@ impl CryptoShare {
             if let Some(job) = job {
                 shared.in_flight += 1;
                 *cursor = (lane + 1) % count;
+                drop(slot);
+                if closed {
+                    // Every helper waiting to drain must recheck a closure,
+                    // even when another lane still has a job for this helper.
+                    self.wake_all_idle();
+                }
                 return Ok(Some((lane, job)));
             }
+            closed_any |= closed;
         }
         if closed_any {
-            // A helper waiting to drain may be idle; let it recheck.
-            self.wake_idle(None);
+            // This may be the share's final lane closure; wake every drain.
+            self.wake_all_idle();
         }
         Ok(None)
     }
@@ -960,7 +997,7 @@ impl CryptoShare {
     /// failure is deferred for any helper to retry; a completion that can never
     /// be delivered, like an absent slot, is dropped and releases its permit.
     fn finish(&self, source: usize, completion: CryptoCompletion) {
-        let wake = {
+        let (drained, deferred) = {
             let mut slot = self.slot(source);
             match slot.as_mut() {
                 Some(shared) => {
@@ -970,12 +1007,19 @@ impl CryptoShare {
                     {
                         shared.deferred.push_back(failure.command);
                     }
-                    (shared.closed && shared.in_flight == 0) || !shared.deferred.is_empty()
+                    (
+                        shared.closed && shared.in_flight == 0 && shared.deferred.is_empty(),
+                        !shared.deferred.is_empty(),
+                    )
                 }
-                None => false,
+                None => (false, false),
             }
         };
-        if wake {
+        if drained {
+            // A closed lane settled; every helper waiting to drain may be idle.
+            self.wake_all_idle();
+        } else if deferred {
+            // Deferred completions are ordinary backlog for any one helper.
             self.wake_idle(None);
         }
     }
@@ -5554,6 +5598,71 @@ mod tests {
         assert!(engines[1].is_drained());
         client.poll_budgeted(2).unwrap();
         assert!(matches!(future.as_mut().poll(&mut cx), Poll::Ready(Ok(_))));
+    }
+    /// A helper that records the lane closure must wake every drain parked on
+    /// the share, not just the most recently idle one. Otherwise the helpers
+    /// left parked can stall after the others observe the share drained.
+    #[test]
+    fn lane_closure_wakes_every_parked_helper_drain() {
+        use std::sync::atomic::AtomicUsize;
+        let share = CryptoShare::new(1);
+        let (io, port) = pair(WorkerId(0), 1, NonZeroUsize::new(4).unwrap());
+        share.install(0, port);
+        // Isolate the closure wake from the lane port's dispatcher wake, which
+        // would otherwise wake one parked helper before the closure is seen.
+        share
+            .slot(0)
+            .as_ref()
+            .unwrap()
+            .port
+            .register_notification(futures::task::noop_waker_ref());
+        let scope = RequestScope::host(
+            RequestId([9; 16]),
+            std::time::Instant::now() + std::time::Duration::from_secs(10),
+        )
+        .unwrap();
+        let mut engines = (0..3)
+            .map(|helper| {
+                PageCryptoEngine::new(CryptoRuntime::shared(
+                    share.clone(),
+                    helper,
+                    racer_io::WorkerCtx::host(),
+                ))
+            })
+            .collect::<Vec<_>>();
+        let counts = (0..3)
+            .map(|_| Arc::new(WakeCount(AtomicUsize::new(0))))
+            .collect::<Vec<_>>();
+        let wakers = counts
+            .iter()
+            .map(|count| futures::task::waker(count.clone()))
+            .collect::<Vec<_>>();
+        let mut drains = engines
+            .iter_mut()
+            .map(|engine| engine.drain(&scope))
+            .collect::<Vec<_>>();
+        // Two helpers find no work and park with distinct counting wakers.
+        for index in 0..2 {
+            let mut cx = Context::from_waker(&wakers[index]);
+            assert!(drains[index].as_mut().poll(&mut cx).is_pending());
+        }
+        // The third helper observes the closure; both parked drains must wake.
+        io.close_submissions().unwrap();
+        let mut cx = Context::from_waker(&wakers[2]);
+        assert!(matches!(
+            drains[2].as_mut().poll(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(counts[0].0.load(Ordering::SeqCst), 1);
+        assert_eq!(counts[1].0.load(Ordering::SeqCst), 1);
+        // Every drain rechecks and completes.
+        for index in 0..3 {
+            let mut cx = Context::from_waker(&wakers[index]);
+            assert!(matches!(
+                drains[index].as_mut().poll(&mut cx),
+                Poll::Ready(Ok(()))
+            ));
+        }
     }
     /// A deferred completion is retried at the start of any helper's turn,
     /// including one that never took the job.
