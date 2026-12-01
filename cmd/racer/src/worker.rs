@@ -2692,7 +2692,7 @@ mod tests {
         }
 
         #[test]
-        fn shared_crypto_errors_do_not_skip_sibling_drain_or_shutdown() {
+        fn crypto_errors_do_not_skip_lane_drain_or_shutdown() {
             let env = racer_io::Env::host();
             for failure in [
                 Failure::PollCrypto,
