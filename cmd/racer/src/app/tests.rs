@@ -1,5 +1,8 @@
 //! Application lifecycle tests and shared assembled-worker fixtures.
 
+#[path = "../../tests/support/iowq.rs"]
+mod iowq_observation;
+
 use super::*;
 use crate::admission::AdmissionPolicy;
 use crate::admission::ResourceClass;
@@ -3622,6 +3625,10 @@ fn network_keyring_bootstrap_rotation_recovery_and_failure_retention() {
 fn bootstrap_iowq_policy_survives_last_ring_drop_and_lane_zero_reconfiguration() {
     use racer_io::scoped::fs::Files;
 
+    if !iowq_observation::isolated() {
+        return;
+    }
+    assert!(iowq_observation::worker_masks().unwrap().is_empty());
     thread::spawn(|| {
         let env = racer_io::Env::host();
         if crate::test_support::enrollment::reactor(&env).is_none() {
@@ -3693,28 +3700,7 @@ fn bootstrap_iowq_policy_survives_last_ring_drop_and_lane_zero_reconfiguration()
         // Observe actual helpers from enrollment's filesystem operations,
         // before any lane reactor can register affinity. Late-only setup
         // leaves these helpers on their old broad mask and fails this check.
-        // SAFETY: gettid takes no arguments and returns the calling thread ID.
-        let tid = unsafe { libc::syscall(libc::SYS_gettid) };
-        let comm = format!("iou-wrk-{tid}");
-        let helpers = || {
-            std::fs::read_dir("/proc/self/task")
-                .unwrap()
-                .filter_map(|task| {
-                    let path = task.unwrap().path();
-                    let name = std::fs::read_to_string(path.join("comm")).ok()?;
-                    if name.trim() != comm {
-                        return None;
-                    }
-                    let status = std::fs::read_to_string(path.join("status")).ok()?;
-                    let mask = status
-                        .lines()
-                        .find_map(|line| line.strip_prefix("Cpus_allowed_list:"))
-                        .unwrap();
-                    Some(mask.trim().to_owned())
-                })
-                .collect::<Vec<_>>()
-        };
-        let before = helpers();
+        let before = iowq_observation::worker_masks().unwrap();
         assert!(
             !before.is_empty(),
             "bootstrap must have created actual helpers"
@@ -3773,7 +3759,7 @@ fn bootstrap_iowq_policy_survives_last_ring_drop_and_lane_zero_reconfiguration()
                         drive_bootstrap(&runtime.reactor, Some(&scope), true, open.as_mut())
                             .unwrap(),
                     );
-                    let after = helpers();
+                    let after = iowq_observation::worker_masks().unwrap();
                     assert!(
                         !after.is_empty(),
                         "lane file open must create or reuse a helper"

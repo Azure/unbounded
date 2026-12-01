@@ -221,6 +221,10 @@ fn log_unsupported(operation: &str, errno: i32) {
 }
 
 #[cfg(test)]
+#[path = "../../../tests/support/iowq.rs"]
+mod observation;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -413,6 +417,10 @@ mod tests {
 
     #[test]
     fn real_thread_pool_preserves_limits_across_rings_and_constrains_workers() {
+        if !observation::isolated() {
+            return;
+        }
+        assert!(observation::worker_masks().unwrap().is_empty());
         // Separate thread: do not modify a test harness thread's shared pool.
         std::thread::spawn(|| {
             let cpu = *crate::pin::current_cpus().unwrap().first().unwrap();
@@ -479,29 +487,13 @@ mod tests {
                     .collect::<Vec<_>>(),
                 vec![0; 8]
             );
-            // SAFETY: gettid takes no arguments and returns this live thread ID.
-            let tid = unsafe { libc::syscall(libc::SYS_gettid) };
-            let comm = format!("iou-wrk-{tid}");
-            let mut workers = 0;
-            for task in std::fs::read_dir("/proc/self/task").unwrap() {
-                let path = task.unwrap().path();
-                let Ok(name) = std::fs::read_to_string(path.join("comm")) else {
-                    continue;
-                };
-                if name.trim() != comm {
-                    continue;
-                }
-                let status = std::fs::read_to_string(path.join("status")).unwrap();
-                let allowed = status
-                    .lines()
-                    .find_map(|line| line.strip_prefix("Cpus_allowed_list:"))
-                    .unwrap();
-                assert_eq!(allowed.trim(), cpu.to_string());
-                workers += 1;
+            let workers = observation::worker_masks().unwrap();
+            for allowed in &workers {
+                assert_eq!(allowed, &cpu.to_string());
             }
             assert!(
-                (1..=4).contains(&workers),
-                "bounded worker count: {workers}"
+                (1..=4).contains(&workers.len()),
+                "bounded worker masks: {workers:?}"
             );
         })
         .join()
