@@ -734,6 +734,15 @@ impl CryptoShare {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
+    /// Whether any helper engine is attached. Forwarding takes `foreign`
+    /// before this lock; nothing takes them in the opposite order.
+    fn has_helpers(&self) -> bool {
+        !self
+            .helpers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
+    }
     /// The linked share of node `node`, when it is not this share's node.
     fn peer_on(&self, node: u16) -> Option<Arc<Self>> {
         let node = Some(usize::from(node));
@@ -748,7 +757,8 @@ impl CryptoShare {
     }
     /// Hand `job`, taken from `lane` of this share, to the helpers of the
     /// node it asks for. Returns the job, to run here, when it asks for no
-    /// other linked node or that node's helpers are gone.
+    /// other linked node, or when that node has no helper attached to run it.
+    /// The last helper drains queued jobs as it detaches.
     fn forward(self: &Arc<Self>, lane: usize, mut job: CryptoJob) -> Option<CryptoJob> {
         let Some(peer) = job
             .permit
@@ -760,7 +770,13 @@ impl CryptoShare {
         };
         {
             let mut foreign = peer.foreign();
-            if foreign.closed {
+            // Lock order is `foreign` then `helpers`. The last helper empties
+            // `helpers` and releases that lock before `close_foreign` takes
+            // `foreign`, so a job is queued only while a helper exists to run
+            // it or to drain it on detach. Without this check a peer whose
+            // helper failed to start would retain the job and its origin lane
+            // would wait forever.
+            if foreign.closed || !peer.has_helpers() {
                 return Some(job);
             }
             job.permit.measurement.forwarded = true;
@@ -5626,6 +5642,133 @@ mod tests {
             completion.outcome,
             CryptoOutcome::Completed(CryptoOutput::Decrypted(..))
         ));
+    }
+    /// A valid decrypt job reserved on `io` and labeled for NUMA node `node`.
+    fn forwarding_job(
+        admission: &Rc<flow_control::Quotas<AdmissionPolicy>>,
+        keys: &Keyring,
+        io: &IoCryptoPort,
+        descriptor: &PageEnvelope,
+        sequence: u64,
+        node: Option<u16>,
+    ) -> CryptoJob {
+        let cache = &descriptor.page.version.object.cache;
+        let mut bytes = vec![0; 5 + TAG_LEN];
+        racer_crypto::seal(
+            &crate::test_support::test_vector([7; 32]),
+            &descriptor.nonce.0,
+            &page_aad(descriptor).unwrap(),
+            b"hello",
+            &mut bytes,
+        )
+        .unwrap();
+        let ciphertext = CiphertextPage {
+            pinned: true,
+            provenance: None,
+            inner: Arc::new(crate::memory::CiphertextBytes {
+                pins: Default::default(),
+                envelope: descriptor.clone(),
+                storage: crate::memory::fixture_ciphertext_storage(admission, Some(cache), &bytes),
+            }),
+        };
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        let id = CryptoId {
+            worker: WorkerId(0),
+            generation: 1,
+            sequence,
+        };
+        let Poll::Ready(Ok(permit)) = io.poll_reserve(&mut cx, id) else {
+            panic!("reserve forwarding job");
+        };
+        let mut job = permit.job(
+            CryptoInput::Decrypt {
+                ciphertext,
+                plaintext: crate::memory::fixture_plaintext(admission, Some(cache), &[0; 5]),
+            },
+            keys.active(cache, KeyPurpose::Page).unwrap(),
+            RequestScope::host(
+                RequestId([sequence as u8 + 1; 16]),
+                std::time::Instant::now() + std::time::Duration::from_secs(10),
+            )
+            .unwrap(),
+        );
+        job.permit.measurement.node = node;
+        job
+    }
+    /// A linked peer with no attached helper must not retain a forwarded job:
+    /// the origin runs it locally, as when the peer's helpers have exited.
+    #[test]
+    fn forward_without_a_peer_helper_returns_the_job_locally() {
+        let env = racer_io::Env::host();
+        let keys = crate::test_support::security::keys(&env);
+        let admission = Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(
+            crate::test_support::cluster::config(false).limits,
+        )));
+        let descriptor = envelope();
+        let near = CryptoShare::on_node(1, Some(0));
+        let far = CryptoShare::on_node(1, Some(1));
+        CryptoShare::link(&[near.clone(), far.clone()]);
+        let (io, _port) = pair(WorkerId(0), 1, NonZeroUsize::new(2).unwrap());
+        let job = forwarding_job(&admission, &keys, &io, &descriptor, 0, Some(1));
+        let Some(job) = near.forward(0, job) else {
+            panic!("a peer without an attached helper must return the job");
+        };
+        assert!(!job.permit.measurement.forwarded);
+        assert!(far.foreign().jobs.is_empty());
+    }
+    /// Attaching a helper to the peer preserves forwarding: the job waits in
+    /// the peer's foreign queue for that helper to run it.
+    #[test]
+    fn forward_to_an_attached_peer_helper_queues_the_job() {
+        let env = racer_io::Env::host();
+        let keys = crate::test_support::security::keys(&env);
+        let admission = Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(
+            crate::test_support::cluster::config(false).limits,
+        )));
+        let descriptor = envelope();
+        let near = CryptoShare::on_node(1, Some(0));
+        let far = CryptoShare::on_node(1, Some(1));
+        CryptoShare::link(&[near.clone(), far.clone()]);
+        let far_engine = PageCryptoEngine::new(CryptoRuntime::shared(
+            far.clone(),
+            0,
+            racer_io::WorkerCtx::host(),
+        ));
+        let (io, _port) = pair(WorkerId(0), 1, NonZeroUsize::new(2).unwrap());
+        let job = forwarding_job(&admission, &keys, &io, &descriptor, 0, Some(1));
+        assert!(near.forward(0, job).is_none());
+        assert_eq!(far.foreign().jobs.len(), 1);
+        drop(far.take_foreign().expect("queued forwarded job"));
+        drop(far_engine);
+    }
+    /// After the peer's last helper detaches and closes its foreign queue,
+    /// forwarding returns the job to the origin instead of queueing it where
+    /// no helper can run it.
+    #[test]
+    fn forward_after_the_peers_last_helper_detaches_returns_the_job_locally() {
+        let env = racer_io::Env::host();
+        let keys = crate::test_support::security::keys(&env);
+        let admission = Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(
+            crate::test_support::cluster::config(false).limits,
+        )));
+        let descriptor = envelope();
+        let near = CryptoShare::on_node(1, Some(0));
+        let far = CryptoShare::on_node(1, Some(1));
+        CryptoShare::link(&[near.clone(), far.clone()]);
+        let far_engine = PageCryptoEngine::new(CryptoRuntime::shared(
+            far.clone(),
+            0,
+            racer_io::WorkerCtx::host(),
+        ));
+        drop(far_engine);
+        assert!(far.foreign().closed);
+        let (io, _port) = pair(WorkerId(0), 1, NonZeroUsize::new(2).unwrap());
+        let job = forwarding_job(&admission, &keys, &io, &descriptor, 0, Some(1));
+        let Some(job) = near.forward(0, job) else {
+            panic!("a peer whose last helper detached must return the job");
+        };
+        assert!(!job.permit.measurement.forwarded);
+        assert!(far.foreign().jobs.is_empty());
     }
     /// Separate shares never expose one lane's backlog to another helper.
     #[test]
