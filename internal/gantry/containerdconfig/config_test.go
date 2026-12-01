@@ -149,6 +149,53 @@ func TestApplyActivatesAgainAfterBoot(t *testing.T) {
 	}
 }
 
+// When the snapshotter stops, Deactivate removes only the activation, so the
+// snapshotter's replacement container can be created with containerd's
+// previous snapshotter, and Apply selects the snapshotter again afterwards.
+func TestDeactivateKeepsThePersistentFiles(t *testing.T) {
+	root := t.TempDir()
+
+	manager := Manager{
+		ConfigPath:       filepath.Join(root, "etc/containerd/config.toml"),
+		DropInPath:       filepath.Join(root, "etc/containerd/conf.d/99-gantry-overlaybd.toml"),
+		ActivationPath:   testActivationPath(root),
+		ActivationImport: testActivationImport,
+		StateDir:         filepath.Join(root, "state"),
+		Address:          "/run/gantry-overlaybd/gantry-overlaybd.sock",
+		SnapshotterName:  "gantry-overlaybd",
+	}
+
+	if err := atomicWrite(manager.ConfigPath, []byte("version = 2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := manager.Apply(); err != nil {
+		t.Fatal(err)
+	}
+
+	persistent := readFiles(t, manager.ConfigPath, manager.DropInPath)
+
+	if result, err := manager.Deactivate(); err != nil || !result.Changed {
+		t.Fatalf("Deactivate = %+v, %v", result, err)
+	}
+
+	if _, err := os.Stat(manager.ActivationPath); !os.IsNotExist(err) {
+		t.Fatalf("activation remains: %v", err)
+	}
+
+	if got := readFiles(t, manager.ConfigPath, manager.DropInPath); got != persistent {
+		t.Fatalf("persistent files after Deactivate = %q, want %q", got, persistent)
+	}
+
+	if result, err := manager.Deactivate(); err != nil || result.Changed {
+		t.Fatalf("second Deactivate = %+v, %v", result, err)
+	}
+
+	if result, err := manager.Apply(); err != nil || !result.Changed {
+		t.Fatalf("Apply after Deactivate = %+v, %v; want the activation written again", result, err)
+	}
+}
+
 // containerd reads the activation through the drop-in only while it exists, and
 // starts without it when a boot has emptied /run, instead of routing every new
 // sandbox through a snapshotter that is not running yet.

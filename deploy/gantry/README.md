@@ -272,8 +272,10 @@ with native `overlayfs`, verify the new adapter is ready, restore
 its own replacement container through its socket while that adapter is stopped;
 pre-pulling the replacement image alone does not remove this dependency.
 The configurator waits for `/artifact-streaming/readyz` on the listener selected
-by `overlaybdConfig.gantryEndpoint` and for the host-visible snapshotter socket,
-loads the `nbd` module, and verifies device capacity. A custom socket filename
+by `overlaybdConfig.gantryEndpoint` and for the snapshotter to accept connections
+on its host-visible socket, loads the `nbd` module, and verifies device
+capacity. A socket file alone is not enough: a killed snapshotter leaves it
+behind. A custom socket filename
 must remain directly under the shared `/run/gantry-overlaybd` directory. It
 then snapshots the current containerd configuration under
 `/var/lib/gantry/snapshotter-config`, enables `/etc/containerd/conf.d/*.toml`
@@ -287,7 +289,13 @@ which lets the adapter pod start, and the configurator writes the activation
 again and restarts containerd. A persistent activation would instead route every
 new sandbox, including the adapter's own, through a snapshotter that is not
 running, and no pod could start on the node. Restore removes the activation
-first, even when a conflict keeps the persistent files.
+first, even when a conflict keeps the persistent files. While containerd
+selects it, the configurator checks every two seconds that the snapshotter
+accepts connections. After three failed checks in a row, such as when the
+snapshotter process was killed, it removes the activation and restarts
+containerd, retrying until that succeeds, so the kubelet can create the
+snapshotter's replacement container with containerd's previous snapshotter. It
+then selects `gantry-overlaybd` again once the replacement serves.
 Containerd restarts when effective configuration changes or when a previous
 activation failed. A pending-activation marker survives apply or restore failures;
 retries clear it only after a successful restart and service health check.

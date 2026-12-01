@@ -75,6 +75,70 @@ func TestConfiguratorKeepsActivationOnHostRun(t *testing.T) {
 	}
 }
 
+// When the snapshotter stops serving, the configurator switches containerd back
+// to its previous snapshotter, retrying until containerd has restarted, so the
+// kubelet can create the snapshotter's replacement container. It then applies
+// again and waits for the replacement; here that never serves, so it exits,
+// which is safe once containerd no longer selects the snapshotter.
+func TestConfiguratorSwitchesBackWhenSnapshotterStops(t *testing.T) {
+	fixture := newConfiguratorFixture(t)
+	root := filepath.Dir(fixture.hostRoot)
+
+	command := exec.Command("/bin/sh", "configure-overlaybd.sh", "apply")
+
+	command.Env = append(fixture.env,
+		"GANTRY_OVERLAYBD_ONESHOT=false",
+		"GANTRY_READY_TIMEOUT_SECONDS=1",
+		"TEST_CONFIG_RESULT=changed",
+		"TEST_DEACTIVATED="+filepath.Join(root, "deactivated"),
+		"TEST_FAIL_RESTART_ONCE="+filepath.Join(root, "fail-restart-once"),
+	)
+
+	if output, err := command.CombinedOutput(); err == nil {
+		t.Fatalf("configurator kept running without a serving snapshotter: %s", output)
+	}
+
+	want := []string{
+		"restart containerd", "is-active --quiet containerd", // activate
+		"restart containerd",                                 // deactivate, failed
+		"restart containerd", "is-active --quiet containerd", // deactivate, retried
+	}
+	if calls := readLines(t, fixture.systemctlLog); strings.Join(calls, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("systemctl calls = %q, want %q", calls, want)
+	}
+
+	calls := readLines(t, fixture.configToolLog)
+	if len(calls) != 3 || !strings.HasPrefix(calls[0], "--action apply ") ||
+		!strings.HasPrefix(calls[1], "--action deactivate ") || !strings.HasPrefix(calls[2], "--action deactivate ") {
+		t.Fatalf("config tool calls = %v, want apply then two deactivations", calls)
+	}
+
+	for _, path := range []string{fixture.readyMarker, fixture.pendingActivation} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("%s remains after deactivation: %v", path, err)
+		}
+	}
+}
+
+// A killed snapshotter leaves its socket behind. Selecting it then would hide
+// every image from the kubelet, so a socket that accepts no connections is not
+// ready.
+func TestConfiguratorWaitsForSnapshotterConnections(t *testing.T) {
+	fixture := newConfiguratorFixture(t)
+
+	command := exec.Command("/bin/sh", "configure-overlaybd.sh", "apply")
+
+	command.Env = append(fixture.env, "TEST_CONFIG_RESULT=changed", "TEST_PROBE_FAILS=true", "GANTRY_READY_TIMEOUT_SECONDS=1")
+
+	if output, err := command.CombinedOutput(); err == nil || !strings.Contains(string(output), "did not become ready") {
+		t.Fatalf("apply with a socket nobody serves = %v\n%s", err, output)
+	}
+
+	if calls := readLines(t, fixture.systemctlLog); len(calls) != 0 {
+		t.Fatalf("systemctl calls = %v, want none before the snapshotter serves", calls)
+	}
+}
+
 type configuratorFixture struct {
 	env               []string
 	hostRoot          string
@@ -125,7 +189,9 @@ while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do shift; done
 shift
 exec "$@"
 `)
-	writeExecutable(t, binDir, "curl", "#!/bin/sh\nexit 0\n")
+	writeExecutable(t, binDir, "curl", `#!/bin/sh
+[ -z "${TEST_DEACTIVATED:-}" ] || [ ! -e "$TEST_DEACTIVATED" ]
+`)
 	writeExecutable(t, binDir, "flock", `#!/bin/sh
 case "$*" in
 "-x 9"|"-u 9") exit 0 ;;
@@ -135,14 +201,36 @@ esac
 	writeExecutable(t, binDir, "modprobe", "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$TEST_MODPROBE_LOG\"\n")
 	writeExecutable(t, binDir, "systemctl", `#!/bin/sh
 printf '%s\n' "$*" >> "$TEST_SYSTEMCTL_LOG"
+if [ "$1" = restart ] && [ -n "${TEST_FAIL_RESTART_ONCE:-}" ] && [ -e "$TEST_FAIL_RESTART_ONCE" ]; then
+	rm -f "$TEST_FAIL_RESTART_ONCE"
+	exit 1
+fi
 [ "$1" != "${TEST_FAIL_SYSTEMCTL_ACTION:-}" ]
 `)
 	writeExecutable(t, binDir, "sh", `#!/bin/sh
 if [ "$1" = -c ]; then echo 64; exit 0; fi
 exec /bin/sh "$@"
 `)
+	// The watch returns at once, as if the snapshotter had stopped. The first
+	// deactivation marks the snapshotter as not serving and makes the next
+	// containerd restart fail once.
 	configTool := writeExecutable(t, binDir, "gantry-node-config", `#!/bin/sh
+case "$*" in
+*"--action watch"*) exit 0 ;;
+*"--action probe"*)
+	while [ "$1" != --socket ]; do shift; done
+	[ "${TEST_PROBE_FAILS:-false}" != true ] && [ -S "$2" ]
+	exit
+	;;
+esac
 printf '%s\n' "$*" >> "$TEST_CONFIG_TOOL_LOG"
+case "$*" in
+*"--action deactivate"*)
+	if [ -n "${TEST_DEACTIVATED:-}" ] && [ ! -e "$TEST_DEACTIVATED" ]; then
+		touch "$TEST_DEACTIVATED" "$TEST_FAIL_RESTART_ONCE"
+	fi
+	;;
+esac
 [ "${TEST_CONFIG_FAIL:-false}" != true ] || exit 1
 printf '%s\n' "$TEST_CONFIG_RESULT"
 `)

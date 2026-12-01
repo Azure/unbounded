@@ -233,6 +233,22 @@ func (m Manager) deactivate() (bool, error) {
 	return true, nil
 }
 
+// Deactivate removes the activation so that containerd, once restarted, no
+// longer selects the snapshotter. It keeps the persistent files and the state
+// that restores them, so Apply only has to write the activation again.
+func (m Manager) Deactivate() (Result, error) {
+	if err := m.validate(); err != nil {
+		return Result{}, err
+	}
+
+	removed, err := m.deactivate()
+	if err != nil {
+		return Result{}, err
+	}
+
+	return Result{Changed: removed}, nil
+}
+
 func (m Manager) Restore() (Result, error) {
 	if err := m.validate(); err != nil {
 		return Result{}, err
