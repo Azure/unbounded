@@ -102,7 +102,7 @@ func nodeRegistryAuthPolicyObjects(t *testing.T, namespace string) []*unstructur
 	rendered := t.TempDir()
 	require.NoError(t, render.Render(".", rendered, map[string]string{"Namespace": namespace}))
 
-	data, err := os.ReadFile(filepath.Join(rendered, "07-bootstrapper-rbac.yaml"))
+	data, err := os.ReadFile(filepath.Join(rendered, "08-node-registry-auth-rbac.yaml"))
 	require.NoError(t, err)
 
 	var objects []*unstructured.Unstructured

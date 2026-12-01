@@ -77,39 +77,3 @@ roleRef:
   kind: ClusterRole
   name: system:certificates.k8s.io:certificatesigningrequests:nodeclient
   apiGroup: rbac.authorization.k8s.io
-
----
-# The unbounded-agent and AKS Flex Node daemons read the registry-auth policy
-# the unbounded-operator publishes for Linux Flex nodes. The grant names the one
-# ConfigMap, so it covers a get, and a list or watch that selects it by name,
-# whether or not it exists, and nothing else in the namespace. Each daemon
-# reports its result in labels on its own Node, which the Node authorizer and
-# NodeRestriction already allow and confine to that Node.
-apiVersion: rbac.authorization.k8s.io/v1
-kind: Role
-metadata:
-  name: unbounded-node-registry-auth-policy
-  namespace: {{ default "unbounded-system" .Namespace }}
-rules:
-  - apiGroups: [""]
-    resources: ["configmaps"]
-    resourceNames: ["gantry-node-auth"]
-    verbs: ["get", "list", "watch"]
-
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: RoleBinding
-metadata:
-  name: unbounded-node-registry-auth-policy
-  namespace: {{ default "unbounded-system" .Namespace }}
-subjects:
-  - kind: Group
-    name: unbounded-agent-daemons
-    apiGroup: rbac.authorization.k8s.io
-  - kind: Group
-    name: aks-flex-node-daemons
-    apiGroup: rbac.authorization.k8s.io
-roleRef:
-  kind: Role
-  name: unbounded-node-registry-auth-policy
-  apiGroup: rbac.authorization.k8s.io

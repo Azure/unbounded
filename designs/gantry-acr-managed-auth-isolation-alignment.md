@@ -274,7 +274,7 @@ isolation backend, and shrink the operator's role to policy and state.
   - reads the policy from `ConfigMap/unbounded-system/gantry-node-auth` (key
     `policy.json`), which only the operator writes. A missing ConfigMap is the external
     policy. Daemon credentials may get, and list or watch by name, only that ConfigMap
-    (`deploy/machina/07-bootstrapper-rbac.yaml.tmpl`),
+    (`deploy/machina/08-node-registry-auth-rbac.yaml.tmpl`),
   - downloads the stock ACR credential-provider binary into the node stack
     (`/opt/unbounded/registry-auth/bin`, pinned per-arch SHA256, like the other node
     binaries; it is a large upstream artifact, so it is not embedded in the agent). The
