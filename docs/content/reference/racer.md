@@ -352,7 +352,7 @@ error that names the variable, the value, and the rule.
 
 | Variable | Default | Accepted | Description |
 | --- | --- | --- | --- |
-| `RACER_MAX_THREADS` | Unset: no cap | 2..2^64-1 | Total I/O, crypto, RDMA owner (when RDMA is enabled), and managed control threads. Managed deployments need at least 4, or 3 when `RACER_ENABLE_RDMA` is `false`. Kernel io_uring workers are not counted. |
+| `RACER_MAX_THREADS` | Unset: no cap | 2..2^64-1 | Total I/O lanes, crypto helpers, RDMA owner (when RDMA is enabled), and managed control threads. Managed deployments need at least 4, or 3 when `RACER_ENABLE_RDMA` is `false`. Kernel io_uring workers are not counted. |
 | `RACER_DISK_PERCENT` | Unset: automatic | 1..95 % | Percentage of the slab directory's filesystem the file-mode cache may use, reduced so the filesystem stays at most 95% full. Unset sizes it automatically: a filesystem mounted at the slab directory itself may fill to 95%; on any other filesystem the cache takes at most 50% and keeps it at most 75% full, below the kubelet's default image garbage collection (85%) and eviction (90%) thresholds. A restart keeps the current slab size while it fits, unless the new size is at least 25% larger. Ignored in device mode. |
 | `RACER_ENABLE_RDMA` | `auto` | `auto`, `true`, `false` | `auto` uses native RDMA when built in and ports exist at startup; `true` reserves RDMA resources even without ports, for hotplug; `false` turns it off. |
 | `RACER_ENABLE_GPU` | `auto` | `auto`, `true`, `false` | `auto` turns GPU reads on at the first `gpu-read` if a usable GPU is found; `true` sets GPUs up at startup and fails without one; `false` turns them off. |
@@ -376,25 +376,42 @@ error that names the variable, the value, and the rule.
 
 <!-- END GENERATED: racer configuration table -->
 
-I/O workers on one NUMA node share a crypto pool. Each helper is an identical
-worker of that pool: any helper runs a queued job from any I/O lane on the node,
-so the helper count is independent of the I/O lane count. A busy I/O worker
-therefore does not leave its jobs waiting while other helpers on that node sit
-idle. Results always return to the submitting I/O worker. Jobs move to a helper
-on another NUMA node only when they ask for that node: a host-read decrypt into
-a destination resident on the other node runs there (see host reads below).
+Racer runs one I/O lane on each NUMA node that has eligible CPUs, ordered with
+NIC-local nodes first. Every lane on a node uses that node's full eligible CPU
+mask rather than a single pinned CPU, so the kernel can move it to an idle core.
+A per-node pool of crypto helpers runs beside the lanes. Each helper is an
+identical worker of that pool: any helper runs a queued job from any I/O lane on
+the node, so the helper count is independent of the I/O lane count and several
+helpers may serve the same lane. Helpers park when idle and are not pinned to
+single CPUs; automatic sizing uses `ceil(eligible CPUs / 8)` helpers per node,
+capped at eight, to bound wake fan-out. A busy I/O worker therefore does not
+leave its jobs waiting while other helpers on that node sit idle. Results always
+return to the submitting I/O worker. Jobs move to a helper on another NUMA node
+only when they ask for that node: a host-read decrypt into a destination
+resident on the other node runs there (see host reads below).
 `racer_crypto_stolen_jobs_total` counts jobs a helper took from a lane other
 than the lane it served most recently, and
 `racer_crypto_numa_forwarded_jobs_total` counts jobs forwarded to a helper on
 another node.
 
 Automatic sizing considers CPU affinity, quota, NUMA locality, and progress reserves.
-Without `RACER_MAX_THREADS`, one unpinned control thread runs alongside the
-automatically sized I/O and crypto workers. With a cap, it consumes one slot.
-Node-wide budgets divide by final I/O worker count, not crypto thread count.
-File-backed storage is sized from the slab filesystem and, like raw-device
-capacity, divided among them. Admission budgets are not RSS limits: allocator,
-TLS, and filesystem cache are additional.
+A cgroup CPU quota or `RACER_MAX_THREADS` caps lanes plus helpers. When either
+budget is too small, helper pools shrink to one helper per node first, then the
+lowest-priority nodes drop with their lane and helpers; startup fails if one
+lane and one helper cannot fit. Every lane, helper, and the RDMA owner uses the
+eligible CPU mask of its NUMA node. `RACER_ALLOW_SMT=false` removes SMT siblings
+from those masks, so sibling CPUs are never used even though threads are not
+pinned. Without `RACER_MAX_THREADS`, one unpinned control thread runs alongside
+the automatically sized I/O and crypto workers. With a cap, it consumes one slot.
+Node-wide default budgets scale by the number of I/O lanes the previous per-CPU
+layout would have created for the same eligible CPUs, so one lane per node does
+not shrink node-wide limits. They divide by final I/O lane count, not crypto
+thread count, so each lane receives a larger share. Explicit `RACER_IO_WORKERS`
+and `RACER_CRYPTO_HELPERS` replace the automatic lane and helper counts; lanes
+are placed round-robin over nodes in priority order, and every node with a lane
+gets at least one helper. File-backed storage is sized from the slab filesystem
+and, like raw-device capacity, divided among the I/O lanes. Admission budgets
+are not RSS limits: allocator, TLS, and filesystem cache are additional.
 
 ### File storage
 

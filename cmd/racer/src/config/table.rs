@@ -150,7 +150,7 @@ pub static TABLE: &[Var] = &[
         "RACER_MAX_THREADS",
         uint(2, u64::MAX, COUNT),
         Unset("no cap"),
-        "Total I/O, crypto, RDMA owner (when RDMA is enabled), and managed control threads. Managed deployments need at least 4, or 3 when `RACER_ENABLE_RDMA` is `false`. Kernel io_uring workers are not counted.",
+        "Total I/O lanes, crypto helpers, RDMA owner (when RDMA is enabled), and managed control threads. Managed deployments need at least 4, or 3 when `RACER_ENABLE_RDMA` is `false`. Kernel io_uring workers are not counted.",
     )),
     setting(var(
         "RACER_DISK_PERCENT",
@@ -283,13 +283,13 @@ pub static TABLE: &[Var] = &[
         "RACER_IO_WORKERS",
         uint(1, 65_536, COUNT),
         Unset("automatic"),
-        "Exact I/O worker count. Requires `RACER_CRYPTO_HELPERS`; their sum, plus one RDMA owner thread when RDMA is enabled, must fit `RACER_MAX_THREADS`. Workers and helpers are spread over the NUMA nodes of the RDMA NICs in proportion to their usable CPUs, with each helper on the node of the workers it serves.",
+        "Exact I/O lane count. Requires `RACER_CRYPTO_HELPERS`; their sum, plus one RDMA owner thread when RDMA is enabled, must fit `RACER_MAX_THREADS`. Lanes are placed round-robin over NUMA nodes with eligible CPUs in priority order, NIC-local first; every lane and helper uses its node's eligible CPU mask.",
     ),
     var(
         "RACER_CRYPTO_HELPERS",
         uint(1, 65_536, COUNT),
         Unset("automatic"),
-        "Exact crypto helper count, at most `RACER_IO_WORKERS`. Requires `RACER_IO_WORKERS`.",
+        "Exact crypto helper count. Requires `RACER_IO_WORKERS`. Helpers are pooled per NUMA node and spread over the nodes that have lanes in proportion to their lane counts, with at least one helper per such node.",
     ),
     var(
         "RACER_ALLOW_SMT",
