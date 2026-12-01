@@ -44,9 +44,21 @@ fn allowed_cpus(status: &str) -> io::Result<&str> {
 }
 
 fn read_live_task_file(path: PathBuf) -> io::Result<Option<String>> {
-    match std::fs::read_to_string(path) {
+    read_live_task_file_with(|| std::fs::read_to_string(path))
+}
+
+fn read_live_task_file_with(
+    read: impl FnOnce() -> io::Result<String>,
+) -> io::Result<Option<String>> {
+    match read() {
         // Idle helpers may exit while their proc entries are being read.
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        // ESRCH can occur when the task exits after its file was opened.
+        Err(error)
+            if error.kind() == io::ErrorKind::NotFound
+                || error.raw_os_error() == Some(libc::ESRCH) =>
+        {
+            Ok(None)
+        }
         result => result.map(Some),
     }
 }
@@ -67,6 +79,43 @@ pub fn worker_masks() -> io::Result<Vec<String>> {
         masks.push(allowed_cpus(&status)?.to_owned());
     }
     Ok(masks)
+}
+
+#[test]
+fn disappeared_task_files_are_skipped() {
+    for errno in [libc::ENOENT, libc::ESRCH] {
+        assert_eq!(
+            read_live_task_file_with(|| Err(io::Error::from_raw_os_error(errno))).unwrap(),
+            None,
+            "errno {errno}"
+        );
+    }
+}
+
+#[test]
+fn other_task_file_read_errors_are_propagated() {
+    for errno in [libc::EACCES, libc::EPERM, libc::EIO, libc::EINVAL] {
+        assert_eq!(
+            read_live_task_file_with(|| Err(io::Error::from_raw_os_error(errno)))
+                .unwrap_err()
+                .raw_os_error(),
+            Some(errno)
+        );
+    }
+    let error =
+        read_live_task_file_with(|| Err(io::Error::other("unexpected read failure"))).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Other);
+    assert_eq!(error.to_string(), "unexpected read failure");
+}
+
+#[test]
+fn successful_task_file_reads_preserve_contents() {
+    for contents in ["iou-wrk-123\n", "Cpus_allowed_list:\t3,8-10\n", ""] {
+        assert_eq!(
+            read_live_task_file_with(|| Ok(contents.to_owned())).unwrap(),
+            Some(contents.to_owned())
+        );
+    }
 }
 
 #[test]
