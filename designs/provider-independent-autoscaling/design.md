@@ -132,14 +132,14 @@ DRA, reservations, and specialized repair policies remain separate extensions.
 | MachineClass references a Site, provider, immutable ConfigMap, and versioned machine configuration. | `api/machina/v1alpha3/machineclass_types.go:65-116` | Keep provider settings behind a reference. Arbitrary provider-CR references are not implemented. |
 | Allocation inputs are immutable except for the one-way lifecycle intent. | `api/machina/v1alpha3/machineallocation_types.go:95-145` | Changes to an existing request cannot silently launch a different machine. |
 | Class resolution and pure identity planning are separate from long-running effects. | `pkg/machineops/capacity.go:15-74`, `:125-200` | Extend the existing SDK, not a new provider RPC service. |
-| A snapshot is persisted before launch, and launch ensures a Machine before creating HostAllocate. | `pkg/machineops/internal/machineops/allocation_launch.go:28-63`, `:413-444` | The POC precreates an Unbounded Machine; late binding for inventory providers remains design work. |
+| A snapshot is persisted before launch, and launch ensures a Machine before creating HostAllocate. | `pkg/machineops/controller/internal/reconcilers/allocation_launch.go:28-63`, `:413-444` | The POC precreates an Unbounded Machine; late binding for inventory providers remains design work. |
 | Karpenter creates one allocation named from the NodeClaim UID. | `plugins/karpenter/internal/provider/provider.go:59-197` | Create retries refer to the same durable request. |
 | Karpenter Delete writes release intent; confirmed release is reported separately. | `plugins/karpenter/internal/provider/inventory.go:177-230` | Accepted deletion is not proof that infrastructure is gone. |
-| Retirement fences the Machine and revokes bootstrap before checking release authorization. | `pkg/machineops/internal/machineops/allocation_release.go:24-77`, `:98-167` | Deletion, fencing, and safe release are distinct. |
-| Allocation-backed Machines reject HostReplace, HostPowerOff, and HostPowerOn even if the provider registers them. | `pkg/machineops/internal/machineops/operation_allocation.go:861-880`; `pkg/machineops/internal/machineops/controller.go:152-154` | Provider capability and permission to operate on a particular Machine are separate; broader support needs lifecycle review. |
-| A recorded allocate operation cannot be silently replaced. | `pkg/machineops/internal/machineops/allocation_launch.go:389-400`, `:851-858`; `pkg/machineops/internal/machineops/operation_allocation.go:193-223` | Losing the recorded journal requires recovery, not another launch. |
+| Retirement fences the Machine and revokes bootstrap before checking release authorization. | `pkg/machineops/controller/internal/reconcilers/allocation_release.go:24-77`, `:98-167` | Deletion, fencing, and safe release are distinct. |
+| Allocation-backed Machines reject HostReplace, HostPowerOff, and HostPowerOn even if the provider registers them. | `pkg/machineops/controller/internal/reconcilers/operation_allocation.go:861-880`; `pkg/machineops/controller/internal/reconcilers/controller.go:152-154` | Provider capability and permission to operate on a particular Machine are separate; broader support needs lifecycle review. |
+| A recorded allocate operation cannot be silently replaced. | `pkg/machineops/controller/internal/reconcilers/allocation_launch.go:389-400`, `:851-858`; `pkg/machineops/controller/internal/reconcilers/operation_allocation.go:193-223` | Losing the recorded journal requires recovery, not another launch. |
 | Providers record actual attached resources, including results from failed allocation. | `cmd/azure-machine-ops-controller/internal/azurevm/capacity_allocate.go:557-617, :681-758`; AWSEC2 proof of concept, not in this repository | Cleanup cannot be derived from a naming convention alone. |
-| Watches map related objects to their allocations. The allocation controller has no field index and no selective class watch: every MachineClass event enqueues each allocation that names the class. Only the Karpenter plugin indexes allocations, by UID and consumer. | `pkg/machineops/internal/machineops/allocation_controller.go:538-622`; `plugins/karpenter/internal/provider/inventory.go:50-63` | An offering refresh must not wake every healthy allocation. The POC does not limit this fan-out yet. |
+| Watches map related objects to their allocations. The allocation controller has no field index and no selective class watch: every MachineClass event enqueues each allocation that names the class. Only the Karpenter plugin indexes allocations, by UID and consumer. | `pkg/machineops/controller/internal/reconcilers/allocation_controller.go:538-622`; `plugins/karpenter/internal/provider/inventory.go:50-63` | An offering refresh must not wake every healthy allocation. The POC does not limit this fan-out yet. |
 | Provider/Site selection gives controllers separate leader leases; only the Azure VM provider is registered. | `cmd/azure-machine-ops-controller/main.go:216-223, :323-332` | Providers can share code without sharing cloud credentials or a global leader. |
 
 The earlier proposal used provider-specific CR references, illustrative
@@ -219,7 +219,7 @@ autoscaler patch.
 The revision excludes volatile offering observations. A change to launch
 configuration changes the revision; a timestamp refresh alone does not.
 Prices embedded in provider configuration can still change that configuration's
-hash. See `pkg/machineops/internal/machineops/class_inputs.go:42-53`, `:131-139`.
+hash. See `pkg/machineops/controller/internal/reconcilers/class_inputs.go:42-53`, `:131-139`.
 
 ### 5.2 MachineAllocation: protected demand
 
@@ -496,7 +496,7 @@ ENIs, volumes, reservations, and credentials that belong to the allocation.
 Record native identities while ownership is provable, including partial failure
 results. Read both allocation status and its UID-matched allocate operation so a
 delayed status copy does not lose cleanup evidence
-(`pkg/machineops/internal/machineops/operation_allocation.go:279-338`, `:356-377`).
+(`pkg/machineops/controller/internal/reconcilers/operation_allocation.go:279-338`, `:356-377`).
 
 Names are insufficient: Azure created a suffixed NIC, and EC2 assigned native
 identities after launch. Missing metadata during creation requires observation,
@@ -514,7 +514,7 @@ The existing operation engine persists provider handles and polls them after
 restart. A crash between remote acceptance and saving the handle can still
 cause Begin to run again. Each adapter must explain how it recovers that window;
 a correlation string alone is not a recovery contract
-(`pkg/machineops/internal/machineops/resumable.go:31-123`, `:164-196`).
+(`pkg/machineops/controller/internal/reconcilers/resumable.go:31-123`, `:164-196`).
 
 | Event | Required behavior |
 | --- | --- |
@@ -530,8 +530,8 @@ a correlation string alone is not a recovery contract
 | Release cannot prove ownership or completion | Keep protection and expose the reason; no success-shaped fallback. |
 
 The recorded-operation fence is exercised with both ordinary and lagging-cache
-reads in `pkg/machineops/internal/machineops/allocation_controller_test.go:591-796`. It is also checked
-before provider Begin (`pkg/machineops/internal/machineops/operation_allocation.go:193-223`), so recreating the operation cannot bypass the controller.
+reads in `pkg/machineops/controller/internal/reconcilers/allocation_controller_test.go:591-796`. It is also checked
+before provider Begin (`pkg/machineops/controller/internal/reconcilers/operation_allocation.go:193-223`), so recreating the operation cannot bypass the controller.
 
 ### 10.1 What the AWS adapter taught us
 
@@ -671,7 +671,7 @@ discovery caches, rate limits, and bounded concurrency.
 The POC does not do this yet for allocations. The allocation controller lists
 allocations from its cache for each watch event, and every MachineClass event
 wakes each allocation that names the class, healthy or not
-(`pkg/machineops/internal/machineops/allocation_controller.go:538-622`). Only the Karpenter
+(`pkg/machineops/controller/internal/reconcilers/allocation_controller.go:538-622`). Only the Karpenter
 plugin indexes allocations, by UID and consumer
 (`plugins/karpenter/internal/provider/inventory.go:50-63`).
 
@@ -866,7 +866,7 @@ optionally declare its GroupKind with `WithProviderMachineKind`
 
 The full types are in `pkg/machineops/types.go:16-146` and
 `pkg/machineops/capacity.go:15-123`. The shared request builder supplies launch
-inputs only when needed (`pkg/machineops/internal/machineops/operation_allocation.go:257-271`, `:533-554`).
+inputs only when needed (`pkg/machineops/controller/internal/reconcilers/operation_allocation.go:257-271`, `:533-554`).
 Resume tokens and status messages must not contain credentials or user data.
 For capacity, providers must be able to observe and release accepted effects
 using persisted identity/handles and the frozen authority, without depending
@@ -890,7 +890,7 @@ on a subsequently deleted class configuration.
    are retried; `PermanentError` stops retries. Poll can report a terminal
    failed outcome together with an allocation result for cleanup. Immediate
    Execute errors currently fail the operation; they do not use the same retry
-   contract (`pkg/machineops/internal/machineops/controller.go:237-240`).
+   contract (`pkg/machineops/controller/internal/reconcilers/controller.go:237-240`).
 6. **Bound work.** Honor context cancellation, use bounded API calls and shared
    discovery caches, and return polling delays rather than waiting indefinitely
    inside a reconciliation. Do not add account-wide scans per allocation.
@@ -903,7 +903,7 @@ Consumer cancellation fences the allocation; the shared controller settles the
 original operation before release. A provider-observed `Canceled` outcome does
 not prove that partial resources are absent. Optional capabilities and stronger
 recovery guarantees remain subject to sections 10 and 17, not implied by these
-signatures (`pkg/machineops/internal/machineops/resumable.go:31-259`).
+signatures (`pkg/machineops/controller/internal/reconcilers/resumable.go:31-259`).
 
 #### Capability does not bypass lifecycle policy
 
@@ -912,8 +912,8 @@ for every Machine in every state. The shared lifecycle authorizes dispatch.
 In the POC, allocation-backed Machines reject HostReplace, HostPowerOff, and
 HostPowerOn even while active. A fence blocks further host operations except
 release and observation of an already accepted allocation
-(`pkg/machineops/internal/machineops/operation_allocation.go:861-880`;
-`pkg/machineops/internal/machineops/controller.go:152-154`).
+(`pkg/machineops/controller/internal/reconcilers/operation_allocation.go:861-880`;
+`pkg/machineops/controller/internal/reconcilers/controller.go:152-154`).
 
 Supporting power or replacement operations on those Machines needs an explicit
 policy for allocation identity, readiness, bootstrap, and old/new native-resource

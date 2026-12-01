@@ -1,7 +1,9 @@
 // Copyright (c) Microsoft Corporation.
 // SPDX-License-Identifier: Apache-2.0
 
-package machineops
+// Package reconcilers holds the MachineOperation, MachineAllocation and
+// MachineClass reconcilers that pkg/machineops/controller adds to a manager.
+package reconcilers
 
 import (
 	"context"

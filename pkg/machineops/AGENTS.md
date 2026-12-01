@@ -9,12 +9,12 @@ the provider contract.
 
 - This directory - the provider registration: `NewProvider`, the operation and capacity callbacks, and their types.
 - `controller/` - adds the reconcilers to a controller-runtime manager (`AddToManager`, `AddCapacityToManager`).
-- `internal/machineops/` - the reconcilers. Go's `internal` rule limits it to this tree.
+- `controller/internal/reconcilers/` - the reconcilers. Go's `internal` rule limits it to `controller/`, its only user.
 
 ## Things to know
 
 - Other repositories can import `pkg/machineops` and `pkg/machineops/controller`, so changing their exported API breaks
-  those providers. Keep new code in `internal/machineops` unless a provider needs it.
+  those providers. Keep new code in `controller/internal/reconcilers` unless a provider needs it.
 - The reconcilers build host replacement and allocation cloud-init with `internal/provision`, and resolve Machine
   configurations with `internal/machineconfigs`.
 
