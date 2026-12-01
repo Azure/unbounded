@@ -599,10 +599,16 @@ struct ForeignQueue {
     /// Every helper of the share is gone; forwarding runs the job locally.
     closed: bool,
 }
-/// Whether one lane slot has queued or deferred work.
+/// Whether one lane slot has queued, deferred, or closure-observation work.
+/// An unrecorded closure counts as work: only `take` records it, so a helper
+/// that skipped this slot while another helper held it must run another turn
+/// to record the closure instead of parking on an empty, closed lane.
 fn slot_backlog(slot: &Option<SharedLane>) -> bool {
-    slot.as_ref()
-        .is_some_and(|shared| shared.port.has_jobs() || !shared.deferred.is_empty())
+    slot.as_ref().is_some_and(|shared| {
+        shared.port.has_jobs()
+            || !shared.deferred.is_empty()
+            || (!shared.closed && shared.port.jobs_closed())
+    })
 }
 /// Whether a failed completion publication can succeed on a later attempt.
 /// A stale permit or a closed completion channel can never accept the
@@ -936,9 +942,14 @@ impl CryptoShare {
     fn clear_idle(&self, helper: usize) {
         self.idle().retain(|(idle, _)| *idle != helper);
     }
-    /// Whether any lane or the foreign queue has queued or deferred work.
-    /// A contended lane is possible backlog: the lock is only held for queue
-    /// operations, and skipping the lane here could park the last helper
+    /// Whether any lane or the foreign queue has queued, deferred, or
+    /// not-yet-recorded closure work. A lane whose client stopped submitting
+    /// and whose queue is empty is backlog until a helper runs `take` and
+    /// records the closure: the helper that skipped the lane while another
+    /// helper held its slot must retry, or it could park after the other helper
+    /// finishes the lane's last job and never wake the share's drain.
+    /// A contended lane is also possible backlog: the lock is only held for
+    /// queue operations, and skipping the lane here could park the last helper
     /// while its queue still holds work.
     fn has_backlog(&self) -> bool {
         if self
@@ -6203,6 +6214,105 @@ mod tests {
         assert!(share.has_backlog());
         drop(slot);
         assert!(!share.has_backlog());
+    }
+    /// A lane whose client stopped submitting and whose queue is empty is
+    /// backlog until a take records the closure, even when no job or deferred
+    /// completion remains. A helper that skipped the lane while another helper
+    /// held it must retry rather than park on the unrecorded closure.
+    #[test]
+    fn unrecorded_lane_closure_reports_backlog_until_take_records_it() {
+        let share = CryptoShare::new(1);
+        let (io, port) = pair(WorkerId(0), 1, NonZeroUsize::new(4).unwrap());
+        share.install(0, port);
+        assert!(!share.has_backlog());
+        io.close_submissions().unwrap();
+        assert!(!share.slot(0).as_ref().unwrap().closed);
+        assert!(
+            share.has_backlog(),
+            "an unrecorded closure is backlog, not an empty lane"
+        );
+        let mut cursor = 0;
+        assert!(share.take(&mut cursor).unwrap().is_none());
+        assert!(share.slot(0).as_ref().unwrap().closed);
+        assert!(
+            !share.has_backlog(),
+            "a recorded closure is no longer backlog"
+        );
+        assert!(share.is_drained());
+    }
+    /// The finding's race: helper B takes the lane's last job, the I/O side
+    /// closes submissions, and B finishes the job before helper A's idle
+    /// recheck after A skipped the lane. The empty lane still has an
+    /// unrecorded closure, which is backlog: A's next turn records it and the
+    /// share drains instead of A parking forever.
+    #[test]
+    fn stolen_last_job_unrecorded_closure_does_not_park_helper_drain() {
+        use crate::admission::AdmissionPolicy;
+        use crate::memory::BufferPool;
+        let env = racer_io::Env::host();
+        let keys = Rc::new(crate::test_support::security::keys(&env));
+        let page = envelope().page;
+        let cache = page.version.object.cache.clone();
+        let admission = Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(
+            crate::test_support::cluster::config(false).limits,
+        )));
+        let pool = BufferPool::new(admission.clone());
+        let share = CryptoShare::new(1);
+        let (io, port) = pair(WorkerId(0), 1, NonZeroUsize::new(4).unwrap());
+        share.install(0, port);
+        let client = Rc::new(CryptoClient::new(io));
+        let crypto = PageCrypto::new(keys, client.clone(), pool.clone());
+        let mut engine = PageCryptoEngine::new(CryptoRuntime::shared(
+            share.clone(),
+            0,
+            racer_io::WorkerCtx::host(),
+        ));
+        let scope = RequestScope::host(
+            RequestId([14; 16]),
+            std::time::Instant::now() + std::time::Duration::from_secs(10),
+        )
+        .unwrap();
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        let mut future = crypto.encrypt(
+            page,
+            racer_wire::object::PageSize::DEFAULT,
+            pool.plaintext(
+                admission
+                    .reserve(Some(&cache), ResourceClass::Plaintext, 3000)
+                    .unwrap(),
+                3000,
+            )
+            .unwrap(),
+            admission
+                .reserve(Some(&cache), ResourceClass::Ciphertext, 3016)
+                .unwrap(),
+            &scope,
+        );
+        assert!(future.as_mut().poll(&mut cx).is_pending());
+        // Helper B takes the lane's only job, then the I/O side closes
+        // submissions before B publishes the completion.
+        let mut cursor = 0;
+        let (source, job) = share.take(&mut cursor).unwrap().unwrap();
+        client.port.close_submissions().unwrap();
+        // Coordinate the interleaving: A runs its take while B holds the slot,
+        // so A skips the lane without recording the closure.
+        let slot = share.slot(source);
+        assert!(share.take(&mut cursor).unwrap().is_none());
+        drop(slot);
+        // B publishes the last completion after A's take. finish does not wake
+        // a drain because only take has recorded closure so far.
+        share.finish(source, PageCryptoEngine::process(job, engine.ctx()));
+        assert!(!share.slot(source).as_ref().unwrap().closed);
+        assert!(
+            share.has_backlog(),
+            "the unrecorded closure must schedule A's idle recheck"
+        );
+        // A's next turn records the closure and the share drains.
+        engine.poll_budgeted(&mut cx, 1).unwrap();
+        assert!(engine.is_drained());
+        assert!(!share.has_backlog());
+        client.poll_budgeted(2).unwrap();
+        assert!(matches!(future.as_mut().poll(&mut cx), Poll::Ready(Ok(_))));
     }
     /// The last awake helper must not park after skipping a contended lane
     /// slot with a queued job. Its idle recheck reports backlog, and its next
