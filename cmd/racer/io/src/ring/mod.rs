@@ -200,8 +200,11 @@ impl Env {
 /// Ring sizing.
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
-    /// Maximum operations in flight. The SQ holds twice this many entries so
-    /// every operation can also have a cancel in flight; the CQ twice the SQ.
+    /// Maximum operations in flight. The ring is sized for twice this many
+    /// entries so every operation can also have a cancel in flight, but the
+    /// kernel caps the SQ at 32768 and the CQ at 65536. A full SQ is flushed
+    /// before the next push, so a clamped ring still admits this many
+    /// operations.
     pub queue_entries: u32,
 
     /// Slots usable only by operations with [`OpCtx::reserved`]; ordinary
@@ -721,6 +724,8 @@ impl Reactor {
                 if ctx.is_simulated() {
                     return Err(Error::InvalidConfiguration);
                 }
+                // The driver clamps the ring to the kernel maximum. Admission
+                // stays `entries`; a full SQ is flushed before the next push.
                 let sq = entries.checked_mul(2).ok_or(Error::InvalidConfiguration)?;
                 let mut ring = UringDriver::new(sq)?;
                 if let Some(config) = iowq {

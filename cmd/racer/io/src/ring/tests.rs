@@ -507,6 +507,24 @@ fn kernel_idle_turns_never_enter_with_an_empty_queue() {
 }
 
 #[test]
+fn kernel_ring_clamps_an_oversized_queue_without_shrinking_admission() {
+    let Some(reactor) = kernel(65536) else {
+        return;
+    };
+    let state = reactor.state();
+    let Backend::Uring(ring) = &state.backend else {
+        unreachable!("kernel reactor");
+    };
+    assert_eq!(
+        ring.ring_entries(),
+        (uring::MAX_SQ_ENTRIES, 2 * uring::MAX_SQ_ENTRIES)
+    );
+    // The configured queue remains the operation admission bound.
+    assert_eq!(state.ordinary_limit, 65536);
+    assert_eq!(state.slab.capacity, 65536);
+}
+
+#[test]
 fn kernel_lane_wakes_from_another_thread_without_polling() {
     let Some(reactor) = kernel(8) else {
         return;

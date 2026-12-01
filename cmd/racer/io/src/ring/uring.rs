@@ -29,6 +29,20 @@ pub struct EnterStats {
     pub offloaded: u64,
 }
 
+/// Largest SQ the kernel accepts without `IORING_SETUP_CLAMP`
+/// (`IORING_MAX_ENTRIES` in `include/uapi/linux/io_uring.h`).
+pub(crate) const MAX_SQ_ENTRIES: u32 = 32768;
+
+/// Largest CQ the kernel accepts without `IORING_SETUP_CLAMP`
+/// (`IORING_MAX_CQ_ENTRIES`), twice [`MAX_SQ_ENTRIES`].
+const MAX_CQ_ENTRIES: u32 = 2 * MAX_SQ_ENTRIES;
+
+/// Clamp a requested SQ size to the kernel maximum. The CQ is sized at twice
+/// this value, so it stays at or below [`MAX_CQ_ENTRIES`].
+fn clamped_sq(requested: u32) -> u32 {
+    requested.min(MAX_SQ_ENTRIES)
+}
+
 /// The kernel ring and its setup facts.
 pub(crate) struct UringDriver {
     ring: IoUring,
@@ -41,11 +55,19 @@ pub(crate) struct UringDriver {
 }
 
 impl UringDriver {
-    /// Build a ring with `sq` submission and `2 * sq` completion entries,
-    /// preferring `COOP_TASKRUN | TASKRUN_FLAG` with `SINGLE_ISSUER` and
-    /// `SUBMIT_ALL`, then falling back when the kernel rejects setup flags.
-    /// Cooperative task work avoids forceful task-work notification IPIs,
-    /// not device interrupts; `TASKRUN_FLAG` lets an empty submit drive it.
+    /// Build a ring with up to `requested_sq` submission and `2 *
+    /// requested_sq` completion entries, preferring `COOP_TASKRUN |
+    /// TASKRUN_FLAG` with `SINGLE_ISSUER` and `SUBMIT_ALL`, then falling back
+    /// when the kernel rejects setup flags. Cooperative task work avoids
+    /// forceful task-work notification IPIs, not device interrupts;
+    /// `TASKRUN_FLAG` lets an empty submit drive it.
+    ///
+    /// The SQ is clamped to [`MAX_SQ_ENTRIES`] and the CQ to
+    /// [`MAX_CQ_ENTRIES`], because the kernel rejects larger rings with
+    /// `EINVAL` unless `IORING_SETUP_CLAMP` is set. A clamped ring still holds
+    /// every admitted operation: a full SQ is flushed before the next push and
+    /// the kernel keeps overflowing completions, so the clamp only costs extra
+    /// submissions.
     ///
     /// The kernel charges ring memory to `RLIMIT_MEMLOCK` for unprivileged
     /// users, and the limit is shared by every ring the user holds. When
@@ -53,8 +75,9 @@ impl UringDriver {
     /// [`MIN_FALLBACK_SQ`]: a full SQ is flushed before the next push and
     /// the kernel keeps overflowing completions, so a smaller ring only
     /// costs extra submissions.
-    pub(crate) fn new(sq: u32) -> Result<Self> {
-        sq.checked_mul(2).ok_or(Error::InvalidConfiguration)?;
+    pub(crate) fn new(requested_sq: u32) -> Result<Self> {
+        let sq = clamped_sq(requested_sq);
+        debug_assert!(sq * 2 <= MAX_CQ_ENTRIES);
         let mut used = 0;
         let ring = shrink_ring(sq, |sq| {
             probe_ring(|flags| {
@@ -98,6 +121,13 @@ impl UringDriver {
     /// Setup flags the kernel accepted.
     pub(crate) fn setup_flags(&self) -> u32 {
         self.flags
+    }
+
+    /// The kernel's actual ring sizes after setup.
+    #[cfg(test)]
+    pub(crate) fn ring_entries(&self) -> (u32, u32) {
+        let params = self.ring.params();
+        (params.sq_entries(), params.cq_entries())
     }
 
     /// Queue one SQE; `Err` when the SQ is full.
@@ -329,6 +359,20 @@ mod tests {
         });
         assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::EINVAL));
         assert_eq!(attempts, 4);
+    }
+
+    #[test]
+    fn requested_sq_is_clamped_to_the_kernel_maximum() {
+        assert_eq!(MAX_SQ_ENTRIES, 32768);
+        assert_eq!(MAX_CQ_ENTRIES, 65536);
+        for requested in [1, MAX_SQ_ENTRIES / 2, MAX_SQ_ENTRIES] {
+            assert_eq!(clamped_sq(requested), requested);
+            assert!(clamped_sq(requested) * 2 <= MAX_CQ_ENTRIES);
+        }
+        for requested in [MAX_SQ_ENTRIES + 1, 2 * MAX_SQ_ENTRIES, u32::MAX] {
+            assert_eq!(clamped_sq(requested), MAX_SQ_ENTRIES);
+            assert_eq!(clamped_sq(requested) * 2, MAX_CQ_ENTRIES);
+        }
     }
 
     #[test]
