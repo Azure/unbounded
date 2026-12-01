@@ -243,22 +243,24 @@ impl AffinityPlan {
     /// I/O CPUs on that NUMA node, never crypto-only, spare, or host-online-only
     /// CPUs. Without NUMA information, stay on the lane's own CPU.
     fn iowq_configs(&self) -> Result<Vec<racer_io::ring::IowqConfig>> {
-        self.pairs
-            .iter()
-            .map(|pair| {
-                let cpus = self
-                    .pairs
-                    .iter()
-                    .filter(|other| {
-                        other.io.cpu == pair.io.cpu
-                            || pair.io.numa_node.is_some()
-                                && other.io.numa_node == pair.io.numa_node
-                    })
-                    .map(|other| other.io.cpu)
-                    .collect();
-                racer_io::ring::IowqConfig::new(1, cpus).map_err(Into::into)
-            })
+        (0..self.pairs.len())
+            .map(|lane| self.iowq_config(lane))
             .collect()
+    }
+    /// Also used before enrollment: lane zero runs on the bootstrap caller, so
+    /// its existing helpers must already have this policy when workers start.
+    pub(crate) fn iowq_config(&self, lane: usize) -> Result<racer_io::ring::IowqConfig> {
+        let pair = self.pairs.get(lane).ok_or(Error::InvalidConfiguration)?;
+        let cpus = self
+            .pairs
+            .iter()
+            .filter(|other| {
+                other.io.cpu == pair.io.cpu
+                    || pair.io.numa_node.is_some() && other.io.numa_node == pair.io.numa_node
+            })
+            .map(|other| other.io.cpu)
+            .collect();
+        racer_io::ring::IowqConfig::new(1, cpus).map_err(Into::into)
     }
     /// Deterministic execution groups ordered by crypto CPU, then pair index.
     pub fn crypto_groups(&self) -> Vec<Vec<usize>> {
@@ -1081,6 +1083,9 @@ mod tests {
     fn iowq_resources_pass_policy_to_the_owning_lane_reactor() {
         thread::spawn(|| {
             let env = racer_io::Env::host();
+            if crate::test_support::enrollment::reactor(&env).is_none() {
+                return;
+            }
             let plan = colocated_plan(4, 1);
             crate::affinity::pin_cpu(plan.pairs[0].io.cpu).unwrap();
             let limits = crate::test_support::cluster::config(false).limits;

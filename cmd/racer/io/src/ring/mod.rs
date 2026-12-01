@@ -692,8 +692,9 @@ impl Reactor {
     /// Configure the submitting thread's shared io-wq pool before application
     /// I/O. Use only on its owning thread, with the same policy and budgets for
     /// every ring configured there. Simulated reactors perform no registration.
-    /// Configure before any ring on the thread submits offloaded work; kernels
-    /// differ in whether affinity updates move already existing helpers.
+    /// Configure before any ring on the thread submits offloaded work. Affinity
+    /// registration updates the creation mask, not existing helpers' affinity.
+    /// Reused threads must retain the policy of their earlier offloaded work.
     /// The setup NOP is not included in the lane's [`EnterStats`].
     pub fn new_with_iowq(
         driver: Driver,

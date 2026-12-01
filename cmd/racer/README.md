@@ -95,13 +95,27 @@ offloaded I/O. The policy uses the final, resource-funded affinity plan:
 io-wq accounting is shared by rings submitted from the same thread, not a
 separate allowance per ring. Configured rings on a thread must use the same
 policy and ring budgets. Generic `racer-io` reactors do not register a policy
-and therefore leave any existing thread pool settings unchanged. The
-single-threaded enrollment bootstrap also keeps the default; its reactor is
-drained before the production lane threads start. Production lane pools are
-configured on fresh owning threads before offloaded work, rather than relying
-on kernel-dependent migration of existing helpers. On older kernels, the maxima
-apply per NUMA node rather than to the entire thread pool; lane submitters stay
-pinned to one node.
+and therefore leave any existing thread pool settings unchanged.
+
+Production enrollment installs the final lane-zero policy before its first
+offloaded operation. Lane zero runs on the bootstrap caller, not a fresh thread
+(see `src/lifecycle/mod.rs`, `run_prepared`). Closing the last bootstrap ring
+removes the ring's task-context membership but does not destroy the caller's
+io-wq pool or reset its caps. Existing helpers can survive too: Linux v6.12
+keeps the last idle helper in each category, whereas v7.0 marks all helpers for
+idle exit after the last ring closes. Neither version's affinity registration
+migrates existing helpers; it updates the mask used when creating new ones.
+
+`src/app.rs` (`bootstrap`) therefore temporarily pins enrollment to lane zero's
+final CPU and configures its ring with that lane's CPU mask and budgets before
+filesystem operations can create helpers. It restores the caller's affinity on
+success and failure. Bootstrap retries and the later lane-zero ring reapply the
+same policy, so retained bootstrap helpers already have the correct mask and
+never need migration. Other lanes initialize their own pools on their owning
+threads. On older kernels, maxima apply per NUMA node rather than to the entire
+thread pool; pinning bootstrap and lane zero to the same CPU also avoids
+creating bootstrap pools on other NUMA nodes. The process entry point starts
+embedded authority on a separate thread, not on this caller (`src/main.rs`).
 
 Setup submits a pointer-free, non-async NOP before registration to establish the
 thread's kernel io-wq context. Registering affinity before that can produce
@@ -120,6 +134,11 @@ The kernel behavior above was checked against Linux v6.12
 and [`io-wq.c`](https://github.com/torvalds/linux/blob/v6.12/io_uring/io-wq.c).
 Legacy per-node accounting is visible in
 [Linux v6.1 `io-wq.c`](https://github.com/torvalds/linux/blob/v6.1/io_uring/io-wq.c).
+Pool lifetime and affinity behavior are explicit in
+[v6.12 `tctx.c:155-195`](https://github.com/torvalds/linux/blob/v6.12/io_uring/tctx.c#L155-L195),
+[v7.0 `tctx.c:181-224`](https://github.com/torvalds/linux/blob/v7.0/io_uring/tctx.c#L181-L224),
+[v6.12 `io-wq.c:1324-1349`](https://github.com/torvalds/linux/blob/v6.12/io_uring/io-wq.c#L1324-L1349),
+and [v7.0 `io-wq.c:1445-1469`](https://github.com/torvalds/linux/blob/v7.0/io_uring/io-wq.c#L1445-L1469).
 Representative-node tracing is still needed to evaluate helper queue delay,
 CPU contention with lanes, NUMA placement, and cold-cache throughput/tail latency.
 No disk-read splitting or evidence-gated offload changes are implied here.

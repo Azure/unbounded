@@ -383,6 +383,7 @@ impl ControlFixture {
             &config.limits,
             &scope(&racer_io::Clock::host(), timeout).unwrap(),
             &env.ctx,
+            None,
         )
         .unwrap()
         .0;
@@ -2716,6 +2717,7 @@ fn removal_publication_finishes_locally_after_controller_disappears() {
         &config.limits,
         &scope(&racer_io::Clock::host(), Duration::from_secs(15)).unwrap(),
         &env.ctx,
+        None,
     )
     .unwrap()
     .0;
@@ -2909,7 +2911,8 @@ fn startup_tls_authentication_alert_remains_terminal() {
             &node,
             &config.limits,
             &scope(&racer_io::Clock::host(), Duration::from_secs(5)).unwrap(),
-            &env.ctx
+            &env.ctx,
+            None,
         ),
         Err(Error::Unauthorized)
     );
@@ -2932,7 +2935,8 @@ fn startup_tls_internal_error_respects_deadline() {
             &node,
             &config.limits,
             &scope(&racer_io::Clock::host(), Duration::from_millis(500)).unwrap(),
-            &env.ctx
+            &env.ctx,
+            None,
         ),
         Err(Error::DeadlineExceeded)
     );
@@ -2955,6 +2959,7 @@ fn startup_reauthenticates_retained_identity_and_fails_closed() {
             &config.limits,
             &scope(&racer_io::Clock::host(), Duration::from_secs(30)).unwrap(),
             &env.ctx,
+            None,
         )
     };
     let (old, selector) = start().unwrap();
@@ -3067,6 +3072,7 @@ fn node_replacement_drains_all_workers_and_restart_converges() {
             &config.limits,
             &scope(&racer_io::Clock::host(), Duration::from_secs(15)).unwrap(),
             &env.ctx,
+            None,
         )
         .unwrap()
         .0;
@@ -3423,6 +3429,7 @@ fn network_keyring_bootstrap_rotation_recovery_and_failure_retention() {
         &config.limits,
         &scope(&racer_io::Clock::host(), Duration::from_secs(15)).unwrap(),
         &env.ctx,
+        None,
     )
     .unwrap()
     .0;
@@ -3612,6 +3619,197 @@ fn network_keyring_bootstrap_rotation_recovery_and_failure_retention() {
 }
 
 #[test]
+fn bootstrap_iowq_policy_survives_last_ring_drop_and_lane_zero_reconfiguration() {
+    use racer_io::scoped::fs::Files;
+
+    thread::spawn(|| {
+        let env = racer_io::Env::host();
+        if crate::test_support::enrollment::reactor(&env).is_none() {
+            return;
+        }
+        let original = crate::affinity::current_cpus().unwrap();
+        let cpu = *original.first().unwrap();
+        let location = crate::affinity::CpuLocation {
+            cpu,
+            package: 0,
+            core: 0,
+            numa_node: None,
+        };
+        let plan = AffinityPlan {
+            pairs: vec![crate::worker::WorkerPair {
+                worker: WorkerId(0),
+                io: location.clone(),
+                crypto: location,
+                nic: None,
+            }],
+            max_threads: 3,
+            owner_cpu: None,
+        };
+        // Establish a pool, but no helpers, before bootstrap. Keeping this
+        // generic ring active retains bootstrap helpers even on kernels that
+        // reap all idle helpers once the last ring closes (Linux 7.0).
+        let mut keepalive = io_uring::IoUring::new(2).unwrap();
+        // SAFETY: NOP has no borrowed resources and the fresh SQ has space.
+        unsafe {
+            keepalive
+                .submission()
+                .push(&io_uring::opcode::Nop::new().build())
+        }
+        .unwrap();
+        keepalive.submit_and_wait(1).unwrap();
+        assert_eq!(keepalive.completion().next().unwrap().result(), 0);
+
+        let mut fixture = ControlFixture::new();
+        let config = fixture.config.take().unwrap();
+        let node = NodeState::new(vec![WorkerId(0)], 64, env.ctx.clone()).unwrap();
+        let startup = scope(&env.ctx.clock, Duration::from_secs(30)).unwrap();
+        bootstrap(
+            &config,
+            &node,
+            &config.limits,
+            &startup,
+            &env.ctx,
+            Some(&plan),
+        )
+        .unwrap();
+        assert_eq!(crate::affinity::current_cpus().unwrap(), original);
+        assert!(config.identity_directory.join("identity.json").exists());
+
+        // This readback happens before a new ring submission: nonzero caps
+        // prove the existing task context/pool survived bootstrap ring close.
+        let query = io_uring::IoUring::new(2).unwrap();
+        let mut caps = [0; 2];
+        match query.submitter().register_iowq_max_workers(&mut caps) {
+            Err(error) if matches!(error.raw_os_error(), Some(libc::EINVAL | libc::EOPNOTSUPP)) => {
+                return;
+            }
+            result => result.unwrap(),
+        }
+        let entries = config.limits.queue_entries.get() as u32;
+        assert!(caps[0] > 0 && caps[0] <= entries.min(4));
+        assert!(caps[1] > 0 && caps[1] <= entries);
+        drop(query);
+
+        // Observe actual helpers from enrollment's filesystem operations,
+        // before any lane reactor can register affinity. Late-only setup
+        // leaves these helpers on their old broad mask and fails this check.
+        // SAFETY: gettid takes no arguments and returns the calling thread ID.
+        let tid = unsafe { libc::syscall(libc::SYS_gettid) };
+        let comm = format!("iou-wrk-{tid}");
+        let helpers = || {
+            std::fs::read_dir("/proc/self/task")
+                .unwrap()
+                .filter_map(|task| {
+                    let path = task.unwrap().path();
+                    let name = std::fs::read_to_string(path.join("comm")).ok()?;
+                    if name.trim() != comm {
+                        return None;
+                    }
+                    let status = std::fs::read_to_string(path.join("status")).ok()?;
+                    let mask = status
+                        .lines()
+                        .find_map(|line| line.strip_prefix("Cpus_allowed_list:"))
+                        .unwrap();
+                    Some(mask.trim().to_owned())
+                })
+                .collect::<Vec<_>>()
+        };
+        let before = helpers();
+        assert!(
+            !before.is_empty(),
+            "bootstrap must have created actual helpers"
+        );
+
+        // Now close the LAST active ring, not merely the bootstrap ring.
+        drop(keepalive);
+        let query = io_uring::IoUring::new(2).unwrap();
+        let mut after_close = [0; 2];
+        query
+            .submitter()
+            .register_iowq_max_workers(&mut after_close)
+            .unwrap();
+        assert_eq!(after_close, caps, "last ring close does not reset the pool");
+        drop(query);
+
+        let resources = crate::worker::Resources::new(
+            config.limits.clone(),
+            vec![WorkerId(0)],
+            1,
+            env.ctx.clone(),
+        )
+        .unwrap()
+        .with_iowq(&plan)
+        .unwrap();
+        let service = resources
+            .build_lane(0, |_, runtime| {
+                // Same caller, just as lifecycle::run_prepared runs lane zero.
+                crate::affinity::pin_cpu(cpu).unwrap();
+                runtime.reactor.init().unwrap();
+                let state = runtime.reactor.iowq_state().unwrap();
+                assert_eq!(state.max_workers, [entries.min(4), entries]);
+                if state.affinity_registered {
+                    // This is the snapshot captured BEFORE lane registration,
+                    // so late migration cannot make an incorrect bootstrap pass.
+                    assert!(
+                        before.iter().all(|mask| mask == &cpu.to_string()),
+                        "bootstrap helper masks: {before:?}"
+                    );
+                    let scope = scope(&env.ctx.clock, Duration::from_secs(30)).unwrap();
+                    let mut open = runtime.reactor.file_open(
+                        None,
+                        std::ffi::CString::new(
+                            config
+                                .identity_directory
+                                .join("identity.json")
+                                .as_os_str()
+                                .as_encoded_bytes(),
+                        )
+                        .unwrap(),
+                        libc::O_RDONLY,
+                        0,
+                        &scope,
+                    );
+                    drop(
+                        drive_bootstrap(&runtime.reactor, Some(&scope), true, open.as_mut())
+                            .unwrap(),
+                    );
+                    let after = helpers();
+                    assert!(
+                        !after.is_empty(),
+                        "lane file open must create or reuse a helper"
+                    );
+                    assert!(
+                        after.iter().all(|mask| mask == &cpu.to_string()),
+                        "lane helper masks: {after:?}"
+                    );
+                }
+                Err(Error::Unavailable)
+            })
+            .unwrap();
+        drop(service);
+        crate::affinity::set_cpus(&original).unwrap();
+
+        // The temporary bootstrap pin must also be restored on failure.
+        let canceled = scope(&env.ctx.clock, Duration::from_secs(30)).unwrap();
+        canceled.cancel().unwrap();
+        assert_eq!(
+            bootstrap(
+                &config,
+                &node,
+                &config.limits,
+                &canceled,
+                &env.ctx,
+                Some(&plan)
+            ),
+            Err(Error::Canceled),
+        );
+        assert_eq!(crate::affinity::current_cpus().unwrap(), original);
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
 fn real_control_bootstrap_recovery_publication_readiness_and_shutdown() {
     let env = racer_io::Env::host();
     let mut fixture = ControlFixture::new();
@@ -3619,7 +3817,7 @@ fn real_control_bootstrap_recovery_publication_readiness_and_shutdown() {
     let node =
         Arc::new(NodeState::new(vec![WorkerId(0)], 64, racer_io::WorkerCtx::host()).unwrap());
     let startup = scope(&racer_io::Clock::host(), Duration::from_secs(15)).unwrap();
-    config.node = bootstrap(&config, &node, &config.limits, &startup, &env.ctx)
+    config.node = bootstrap(&config, &node, &config.limits, &startup, &env.ctx, None)
         .unwrap()
         .0;
     assert_eq!(fixture.enrollments.load(Ordering::Acquire), 1);

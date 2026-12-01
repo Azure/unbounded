@@ -563,7 +563,14 @@ impl Application {
             let enrolled = retry_enrollment(
                 || {
                     let attempt = scope(&self.node.clock, MANAGED_ENROLLMENT_ATTEMPT)?;
-                    bootstrap(&self.config, &self.node, &self.limits, &attempt, &self.ctx)
+                    bootstrap(
+                        &self.config,
+                        &self.node,
+                        &self.limits,
+                        &attempt,
+                        &self.ctx,
+                        Some(&plan),
+                    )
                 },
                 stop_requested,
                 MANAGED_ENROLLMENT_PACE,
@@ -576,7 +583,14 @@ impl Application {
             }
         } else {
             let scope = scope(&self.node.clock, self.config.request_timeout)?;
-            bootstrap(&self.config, &self.node, &self.limits, &scope, &self.ctx)?
+            bootstrap(
+                &self.config,
+                &self.node,
+                &self.limits,
+                &scope,
+                &self.ctx,
+                Some(&plan),
+            )?
         };
         let selector = self
             .config
@@ -795,20 +809,51 @@ fn partition_limits(node: &Limits, workers: usize, rdma: bool) -> Result<Limits>
 
 /// Enrollment is the only authority for the Node UID. No node-bound service graph
 /// exists during this single-threaded, reactor-driven bootstrap.
+/// Production passes the final plan to constrain lane zero's pool before any
+/// offloaded work. Unplanned fixtures can leave kernel policy unchanged.
 fn bootstrap(
     config: &Config,
     node: &NodeState,
     limits: &Limits,
     startup: &RequestScope,
     ctx: &racer_io::WorkerCtx,
+    plan: Option<&AffinityPlan>,
+) -> Result<(NodeId, Option<String>)> {
+    let Some(plan) = plan else {
+        return bootstrap_on(config, node, limits, startup, ctx, None);
+    };
+    let iowq = plan.iowq_config(0)?;
+    let original = crate::affinity::current_cpus()?;
+    // The final plan is fixed before enrollment. Lane zero later reuses this
+    // caller (lifecycle::run_prepared), and closing the bootstrap ring does not
+    // destroy its kernel io-wq pool. Affinity registration does not migrate old
+    // helpers, so install the final policy before bootstrap can create any.
+    // Pinning here also keeps legacy per-NUMA pool creation on lane zero's node.
+    crate::affinity::pin_cpu(plan.pairs[0].io.cpu)?;
+    let result = bootstrap_on(config, node, limits, startup, ctx, Some(iowq));
+    let restored = crate::affinity::set_cpus(&original).map_err(Error::from);
+    result.and_then(|identity| restored.map(|()| identity))
+}
+
+fn bootstrap_on(
+    config: &Config,
+    node: &NodeState,
+    limits: &Limits,
+    startup: &RequestScope,
+    ctx: &racer_io::WorkerCtx,
+    iowq: Option<racer_io::ring::IowqConfig>,
 ) -> Result<(NodeId, Option<String>)> {
     let admission = Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(
         limits.clone(),
     )));
-    let reactor = Rc::new(Reactor::new(
+    let reactor = Reactor::new(
         admission,
         &racer_io::Env::new(racer_io::Driver::Uring, ctx.clone()),
-    ));
+    );
+    let reactor = Rc::new(match iowq {
+        Some(iowq) => reactor.with_iowq(iowq),
+        None => reactor,
+    });
     let unresolved = Rc::new(Keyring::new(
         config.cluster.clone(),
         NodeId(String::new()),
