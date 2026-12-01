@@ -242,6 +242,7 @@ func TestRenamedConfigWithOldDefaultsIsMigrated(t *testing.T) {
 
 	config := &corev1.ConfigMap{}
 	require.NoError(t, env.Client.Get(t.Context(), objectKey(env, dataplaneConfigName), config))
+
 	want := keptTemplateData()
 	want["RACER_MAX_THREADS"] = "8"
 	require.Equal(t, want, config.Data, "settings carry over and retired keys are dropped")

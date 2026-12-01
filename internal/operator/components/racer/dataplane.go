@@ -349,7 +349,16 @@ func ValidateDataplaneOverride(original, candidate *unstructured.Unstructured) e
 			return fmt.Errorf("racer DaemonSet container dataplane env %s must set a literal value; tune ConfigMap %s instead", envName, dataplaneConfigName)
 		}
 
-		value, _ := e["value"].(string)
+		value := ""
+		if raw, ok := e["value"]; ok {
+			text, isString := raw.(string)
+			if !isString {
+				return fmt.Errorf("racer DaemonSet container dataplane env %s must set a string value; tune ConfigMap %s instead", envName, dataplaneConfigName)
+			}
+
+			value = text
+		}
+
 		settings[envName] = value
 	}
 
