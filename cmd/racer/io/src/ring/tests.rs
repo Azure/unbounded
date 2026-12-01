@@ -9,6 +9,7 @@ use std::{
     cell::Cell,
     io::{Read as _, Write as _},
     os::unix::net::UnixStream,
+    sync::atomic::AtomicBool,
     time::Duration,
 };
 

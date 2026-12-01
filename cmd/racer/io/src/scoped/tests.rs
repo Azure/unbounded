@@ -77,6 +77,35 @@ fn limits(capacity: usize) -> Limits {
     }
 }
 
+/// Production ThreadWake forwards same-thread and remote notifications through
+/// this adapter. Both must skip a wait without needing an eventfd completion.
+#[test]
+fn running_adapter_wakes_skip_waits_and_are_acknowledged_on_poll() {
+    let Some(reactor) = kernel_reactor(8) else {
+        return;
+    };
+    reactor.poll_budgeted(8).unwrap();
+    let io = reactor.io.get().unwrap();
+    let notify = reactor.waker().unwrap();
+    for remote in [false, true] {
+        if remote {
+            let notify = notify.clone();
+            std::thread::spawn(move || notify.wake().unwrap())
+                .join()
+                .unwrap();
+        } else {
+            notify.wake().unwrap();
+        }
+        assert!(io.wake_handle().is_pending());
+        let waits = io.stats().enters.waits;
+        reactor.wait(Duration::from_secs(10)).unwrap();
+        assert_eq!(io.stats().enters.waits, waits);
+        assert!(io.wake_handle().is_pending());
+        reactor.poll_budgeted(8).unwrap();
+        assert!(!io.wake_handle().is_pending());
+    }
+}
+
 /// Create fresh cancellation state and a five-second deadline for a test operation.
 pub(super) fn scope() -> RequestScope {
     RequestScope::new(Instant::now() + Duration::from_secs(5))

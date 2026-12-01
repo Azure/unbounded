@@ -605,11 +605,10 @@ fn startup_scope(budget: Duration, clock: &racer_io::Clock) -> Result<RequestSco
 }
 
 fn poll_runtime(runtime: &WorkerRuntime) -> Result<()> {
-    // Reap before draining crypto. The reap consumes the lane's eventfd wake
-    // and clears its coalescing flag, so a completion published before that
-    // clear may not have written the eventfd. Draining crypto afterwards
-    // receives it; any later completion sees the cleared flag and wakes the
-    // park itself.
+    // Reap before draining crypto. Reap acknowledges previous notifications
+    // before consuming completions. Draining crypto afterwards receives work
+    // published before that acknowledgment; later publications leave a new
+    // notification that prevents parking or interrupts an already parked lane.
     let reactor = runtime.reactor.poll_budgeted(WORK_BUDGET);
     let crypto = runtime.crypto.poll_budgeted(WORK_BUDGET);
     reactor.map(|_| ()).and(crypto)

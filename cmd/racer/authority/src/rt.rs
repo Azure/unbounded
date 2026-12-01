@@ -1,11 +1,11 @@
 //! The control thread's runtime: a `racer-io` reactor and local executor.
 //!
 //! All control futures run on one thread. Sockets, timers, and cross-thread
-//! wakes are completions of one reactor, so a parked control thread blocks in
-//! one `io_uring_enter` and never polls on an interval. The same code runs on
-//! the simulated driver with a virtual clock: [`Executor::turn`] does one
-//! bounded step and reports when it next needs to run, which a deterministic
-//! test can drive itself.
+//! wakes use one reactor. Wakes while running only notify memory; a parked
+//! control thread blocks in one `io_uring_enter` and never polls on an interval.
+//! The same code runs on the simulated driver with a virtual clock.
+//! [`Executor::turn`] does one bounded step and reports when it next needs to
+//! run, which a deterministic test can drive itself.
 //!
 //! The reactor in use is thread-local while [`Executor::run`],
 //! [`Executor::turn`], or [`Executor::block_on`] is on the stack.
@@ -520,6 +520,30 @@ mod tests {
         sync::atomic::{AtomicUsize, Ordering::SeqCst},
         task::{Poll, Waker},
     };
+
+    #[test]
+    fn running_notifications_request_one_turn_without_spinning() {
+        let clock = racer_io::ctx::VirtualClock::new();
+        let mut ex = Executor::simulated(racer_io::sim::SimOs::new(), &clock, 0, 8).unwrap();
+        assert_eq!(ex.turn().unwrap(), Next::Idle);
+        let notify = ex.notifier();
+        std::thread::spawn(move || {
+            notify.notify();
+            notify.notify();
+        })
+        .join()
+        .unwrap();
+        assert_eq!(ex.next(), Next::Ready);
+        let start = clock.now();
+        let deadline = start + Duration::from_secs(1);
+        // A stale park decision still honors a running notification.
+        ex.park(Next::WaitUntil(deadline)).unwrap();
+        assert_eq!(clock.now(), start);
+        assert_eq!(ex.turn().unwrap(), Next::Idle);
+        assert_eq!(ex.next(), Next::Idle);
+        ex.park(Next::WaitUntil(deadline)).unwrap();
+        assert_eq!(clock.now(), deadline);
+    }
 
     #[test]
     fn timers_fire_in_order_and_deadline_cancels() {
