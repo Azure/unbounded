@@ -1758,7 +1758,7 @@ mod tests {
         for budget in [1, 64 * 1024 * 1024] {
             let mut fixture = ControlFixture::new();
             let mut config = fixture.config.take().unwrap();
-            config.checkpoint_bytes = std::num::NonZeroUsize::new(budget).unwrap();
+            config.checkpoint_bytes = std::num::NonZeroUsize::new(budget);
             let node = Arc::new(
                 NodeState::new(vec![WorkerId(0)], 16, racer_io::WorkerCtx::host()).unwrap(),
             );

@@ -108,6 +108,9 @@ pub struct Telemetry {
     /// Prepares live hardware discovery for `/debug/hardware`; installed on the
     /// control worker only. The returned job runs on a helper thread.
     pub(crate) hardware: OnceCell<Rc<dyn Fn() -> HardwareJob>>,
+    /// Effective startup sizing as JSON for `/debug/config`; installed on the
+    /// control worker only.
+    pub(crate) config: OnceCell<Arc<str>>,
     /// The current hardware helper, alive until both its thread and response finish.
     hardware_active: std::cell::RefCell<std::sync::Weak<HardwareState>>,
     pub send_tag: crate::telemetry::Samples,

@@ -48,7 +48,6 @@ pub fn reactor_in(env: &racer_io::Env) -> Rc<Reactor> {
             client_connections: n,
             peer_connections: n,
             outbound_connections: n,
-            pipes: n,
             range_window_pages: n,
             header_bytes: n,
             placement_cache_bytes: n,

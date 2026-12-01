@@ -365,8 +365,6 @@ mod body_progress {
                 crate::rdma::TransportPlan::Http,
                 None,
                 None,
-                None,
-                None,
                 Rc::new(Cell::new(false)),
                 Some(&mut timing),
                 None,
@@ -1345,8 +1343,6 @@ mod encrypted_http {
                         TransportPlan::Http,
                         None,
                         None,
-                        None,
-                        None,
                         Rc::new(Cell::new(false)),
                         None,
                         None,
@@ -1430,12 +1426,11 @@ mod encrypted_http {
         assert_eq!(reactor.in_flight(), 0);
     }
 }
-mod opaque;
 mod protocol_socket;
+mod relay;
 mod requester_safety {
     //! Real socket exchange with the adaptive controller attached to routing/requester.
     use crate::admission::AdmissionPolicy;
-    use crate::admission::ResourceClass;
     use crate::http::Codec;
     use crate::peer::AdaptivePeers;
     use crate::peer::Outcome;
@@ -1460,19 +1455,17 @@ mod requester_safety {
     use std::time::Instant;
 
     #[test]
-    fn attached_requester_verification_and_opaque_outcome_gate_real_probe_recovery() {
+    fn attached_requester_verification_and_outcome_gate_real_probe_recovery() {
         let env = racer_io::Env::host();
-        for opaque in [false, true] {
-            for case in ["overloaded", "corrupt", "miss"] {
-                probe_exchange(&env, opaque, case);
-            }
+        for case in ["overloaded", "corrupt", "miss"] {
+            probe_exchange(&env, case);
         }
     }
 
     #[test]
     fn direct_page_hedge_transport_pins_receiver_and_uses_shared_admission() {
         let env = racer_io::Env::host();
-        probe_exchange(&env, false, "direct");
+        probe_exchange(&env, "direct");
     }
 
     #[test]
@@ -1545,24 +1538,10 @@ mod requester_safety {
         assert!(!requester.direct_hedge_available(&members, &nonneighbor.node));
     }
 
-    fn probe_exchange(env: &racer_io::Env, opaque: bool, case: &str) {
+    fn probe_exchange(env: &racer_io::Env, case: &str) {
         let signers = crate::peer::tests::signers(env);
         let fixture = super::SocketFixture::with_body_limit(env, 2, 0);
-        let receive_metrics = Metrics::default();
-        let receive_gate = crate::peer::receive::Gate::with_metrics(
-            crate::peer::receive::Config {
-                active: 1,
-                ..Default::default()
-            },
-            receive_metrics.clone(),
-        )
-        .unwrap();
-        let transfers = Rc::new(
-            Rc::try_unwrap(fixture.transfers(signers[0].clone()))
-                .ok()
-                .unwrap()
-                .with_receive_gate(receive_gate),
-        );
+        let transfers = fixture.transfers(signers[0].clone());
         let super::SocketFixture {
             admission,
             reactor,
@@ -1701,15 +1680,6 @@ mod requester_safety {
                     .request_direct(request, membership, &scope)
                     .await
                     .map(RelayResponse::Complete)
-            } else if opaque {
-                requester
-                    .exchange_inner(
-                        signed.unwrap(),
-                        membership,
-                        Some(Rc::new(admission.reserve(None, ResourceClass::Relay, 1)?)),
-                        &scope,
-                    )
-                    .await
             } else {
                 requester
                     .exchange(signed.unwrap(), membership, &scope)
@@ -1733,7 +1703,7 @@ mod requester_safety {
         };
         served.unwrap();
         drop(work);
-        // Each direct, materialized, and opaque response is verified exactly once,
+        // Each direct and materialized response is verified exactly once,
         // including the tampered response, which still fails.
         assert_eq!(
             crate::peer::forwarding::ENVELOPE_VERIFICATIONS.with(std::cell::Cell::get),
@@ -1744,26 +1714,6 @@ mod requester_safety {
             assert!(result.is_err());
         } else {
             match result.unwrap() {
-                RelayResponse::Http {
-                    mut connection,
-                    length,
-                    ..
-                } => {
-                    assert_eq!(length, 0);
-                    assert_eq!(
-                        metrics.count(Event::PeerVerified),
-                        0,
-                        "headers cannot recover probe"
-                    );
-                    assert_eq!(metrics.gauge(Gauge::PeerExchanges), 1);
-                    assert_eq!(
-                        receive_metrics.gauge(Gauge::PeerReceiveActive),
-                        1,
-                        "opaque head is not body completion"
-                    );
-                    connection.finish_exchange().unwrap();
-                    drop(connection);
-                }
                 RelayResponse::Complete(response) => assert_eq!(
                     matches!(response.response(), PeerResponse::Overloaded),
                     case == "overloaded"
@@ -1781,8 +1731,6 @@ mod requester_safety {
             case == "miss" || case == "direct"
         );
         assert_eq!(metrics.gauge(Gauge::PeerExchanges), 0);
-        assert_eq!(receive_metrics.gauge(Gauge::PeerReceiveActive), 0);
-        assert_eq!(receive_metrics.count(Event::PeerReceiveAdmitted), 1);
     }
 }
 mod subscriptions {
@@ -2799,7 +2747,7 @@ mod timing {
         let env = racer_io::Env::new(env.driver.clone(), sim_env.clone());
         let sim_ctx = sim_env.clone();
         let mut timing = PageTiming::new(&metrics, sim_ctx.clock.clone());
-        timing.enable(&local, TransportPlan::Http, false);
+        timing.enable(&local, TransportPlan::Http);
         for stage in 0..4 {
             if stage > 0 {
                 timing.begin();
@@ -2831,13 +2779,13 @@ mod timing {
     }
 
     #[test]
-    fn page_timing_excludes_metadata_transit_native_and_opaque() {
+    fn page_timing_excludes_metadata_transit_and_native() {
         let env = racer_io::Env::host();
         let admission = flow_control::Quotas::new(AdmissionPolicy::new(
             crate::test_support::cluster::config(false).limits,
         ));
         let metrics = Metrics::default();
-        for case in ["metadata", "bootstrap", "transit", "native", "opaque"] {
+        for case in ["metadata", "bootstrap", "transit", "native"] {
             let mut local = page_request(&env, &admission, 1);
             if case == "metadata" {
                 local = request(&env, &admission, 1);
@@ -2857,7 +2805,7 @@ mod timing {
                 TransportPlan::Http
             };
             let mut timing = PageTiming::new(&metrics, racer_io::Clock::host());
-            timing.enable(&local, plan, case == "opaque");
+            timing.enable(&local, plan);
             for stage in 0..4 {
                 timing.begin();
                 timing.end(stage);
@@ -2886,7 +2834,7 @@ mod timing {
         let sim_ctx = sim_env.clone();
         let mut work = Box::pin(async {
             let mut timing = PageTiming::new(&metrics, sim_ctx.clock.clone());
-            timing.enable(&local, TransportPlan::Http, false);
+            timing.enable(&local, TransportPlan::Http);
             clock.advance(Duration::from_nanos(17));
             timing.end(0);
             futures::future::pending::<()>().await;
@@ -2918,7 +2866,7 @@ mod timing {
         for (attempt, case) in ["invalid", "miss", "drop"].into_iter().enumerate() {
             let local = page_request(&env, &admission, attempt as u8);
             let mut timing = PageTiming::new(&metrics, racer_io::Clock::host());
-            timing.enable(&local, TransportPlan::Http, false);
+            timing.enable(&local, TransportPlan::Http);
             for stage in 0..4 {
                 timing.begin();
                 timing.end(stage);
@@ -2962,21 +2910,7 @@ mod timing {
         let env = racer_io::Env::host();
         let signers = signers(&env);
         let fixture = SocketFixture::new(&env, 1);
-        let receive_metrics = Metrics::default();
-        let gate = crate::peer::receive::Gate::with_metrics(
-            crate::peer::receive::Config {
-                active: 1,
-                ..Default::default()
-            },
-            receive_metrics.clone(),
-        )
-        .unwrap();
-        let transfers = Rc::new(
-            Rc::try_unwrap(fixture.transfers(signers[0].clone()))
-                .ok()
-                .unwrap()
-                .with_receive_gate(gate),
-        );
+        let transfers = fixture.transfers(signers[0].clone());
         let SocketFixture {
             admission,
             reactor,
@@ -3047,15 +2981,6 @@ mod timing {
                         )
                         .await
                 };
-                assert_eq!(
-                    receive_metrics.gauge(crate::telemetry::Gauge::PeerReceiveActive),
-                    0,
-                    "completed socket returns idle without permit"
-                );
-                assert_eq!(
-                    receive_metrics.count(Event::PeerReceiveAdmitted),
-                    attempt as u64 + 1
-                );
                 if attempt < 2 {
                     assert!(matches!(
                         response.unwrap().response(),
@@ -3221,174 +3146,6 @@ pub(super) fn request(
 }
 pub(super) fn codec(admission: &Rc<flow_control::Quotas<AdmissionPolicy>>) -> SecurityCodec {
     SecurityCodec::new(admission.clone(), BufferPool::new(admission.clone()))
-}
-
-#[test]
-fn receive_gate_operation_bypass_and_chained_small_caps_expire_and_recover() {
-    use crate::telemetry::{Gauge, Metrics};
-    let clock = racer_io::SimClock::new(920);
-    let sim_env = clock.ctx(0);
-    let env = racer_io::Env::new(racer_io::Driver::Uring, sim_env.clone());
-    let sim_ctx = sim_env.clone();
-    let fixtures = [SocketFixture::new(&env, 1), SocketFixture::new(&env, 1)];
-    let metrics = [Metrics::default(), Metrics::default()];
-    let gates: Vec<_> = metrics
-        .iter()
-        .map(|m| {
-            crate::peer::receive::Gate::with_metrics(
-                crate::peer::receive::Config {
-                    active: 1,
-                    wait: Duration::from_millis(10),
-                    ..Default::default()
-                },
-                m.clone(),
-            )
-            .unwrap()
-        })
-        .collect();
-    let signers = signers(&env);
-    let transfers: Vec<_> = fixtures
-        .iter()
-        .zip(&gates)
-        .map(|(f, g)| {
-            Rc::try_unwrap(f.transfers(signers[0].clone()))
-                .ok()
-                .unwrap()
-                .with_receive_gate(g.clone())
-        })
-        .collect();
-    let scope = RequestScope::on(
-        &sim_ctx.clock,
-        RequestId([20; 16]),
-        sim_ctx.clock.now() + Duration::from_secs(1),
-    )
-    .unwrap();
-    let mut requests: Vec<_> = fixtures
-        .iter()
-        .map(|f| request(&env, &f.admission, 20))
-        .collect();
-    let original = (
-        requests[0].route.remaining_links,
-        requests[0].route.remaining_attempts,
-        requests[0].route.deadline.0,
-    );
-    let mut held = Vec::new();
-    for (r, t) in requests.iter_mut().zip(&transfers) {
-        r.operation = Operation::Bootstrap {
-            object: r.origin.object.clone(),
-            mode: FetchMode::CopyOnly,
-        };
-        held.push(futures::executor::block_on(t.admit_receive(r, &scope)).unwrap());
-    }
-    // Opposing chains already own their first-hop receive slots. Their next
-    // exchanges queue at saturated receivers, not recursively acquiring a slot.
-    requests[0].operation = Operation::Page {
-        page: PageId {
-            version: ObjectVersion {
-                object: requests[0].origin.object.clone(),
-                etag: StrongEtag::test_value("incast"),
-            },
-            number: PageNumber(0),
-        },
-        mode: FetchMode::CopyOnly,
-    };
-    requests[1].operation = Operation::Subscribe {
-        subscription: super::subscriptions::Subscription {
-            id: [20; 16],
-            sequence: 0,
-            page_budget: 1,
-            byte_budget: PAGE_BYTES + 16,
-            flights: None,
-            version: ObjectVersion {
-                object: requests[1].origin.object.clone(),
-                etag: StrongEtag::test_value("incast"),
-            },
-            demand: racer_core::subscriptions::Demand::new(vec![
-                flow_control::subscriptions::Interval { start: 0, end: 1 },
-            ])
-            .unwrap(),
-        },
-        mode: FetchMode::CopyOnly,
-    };
-    let mut pending: Vec<_> = transfers
-        .iter()
-        .zip(&requests)
-        .map(|(t, r)| Box::pin(t.admit_receive(r, &scope)))
-        .collect();
-    let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
-    for p in &mut pending {
-        assert!(p.as_mut().poll(&mut cx).is_pending());
-    }
-    for (f, t) in fixtures.iter().zip(&transfers) {
-        let metadata = request(&env, &f.admission, 21);
-        assert!(
-            futures::executor::block_on(t.admit_receive(&metadata, &scope))
-                .unwrap()
-                .is_none(),
-            "metadata bypasses saturated body gate"
-        );
-    }
-    // Bodyless page modes bypass too; a body-carrying page still queues.
-    for mode in 0..3 {
-        for (f, t) in fixtures.iter().zip(&transfers) {
-            let mut page = request(&env, &f.admission, 22);
-            page.operation = Operation::Page {
-                page: PageId {
-                    version: ObjectVersion {
-                        object: page.origin.object.clone(),
-                        etag: StrongEtag::test_value("incast"),
-                    },
-                    number: PageNumber(0),
-                },
-                mode: [FetchMode::Ping, FetchMode::Offer, FetchMode::CopyOnly]
-                    .into_iter()
-                    .nth(mode)
-                    .unwrap(),
-            };
-            let mut admit = Box::pin(t.admit_receive(&page, &scope));
-            match (mode, admit.as_mut().poll(&mut cx)) {
-                (2, poll) => {
-                    assert!(poll.is_pending(), "body page waits at saturated gate")
-                }
-                (_, std::task::Poll::Ready(Ok(None))) => {}
-                (_, poll) => panic!(
-                    "bodyless page must bypass the gate, ready: {}",
-                    poll.is_ready()
-                ),
-            }
-        }
-    }
-    clock.advance(Duration::from_millis(11));
-    for g in &gates {
-        g.poll_deadlines(64);
-    }
-    for p in &mut pending {
-        assert!(matches!(
-            p.as_mut().poll(&mut cx),
-            std::task::Poll::Ready(Err(Error::DeadlineExceeded))
-        ));
-    }
-    drop(pending);
-    drop(held);
-    for (t, r) in transfers.iter().zip(&requests) {
-        assert!(
-            futures::executor::block_on(t.admit_receive(r, &scope))
-                .unwrap()
-                .is_some()
-        );
-    }
-    assert_eq!(
-        (
-            requests[0].route.remaining_links,
-            requests[0].route.remaining_attempts,
-            requests[0].route.deadline.0
-        ),
-        original
-    );
-    for m in metrics {
-        assert_eq!(m.gauge(Gauge::PeerReceiveActive), 0);
-        assert_eq!(m.gauge(Gauge::PeerReceiveQueued), 0);
-    }
 }
 
 /// Common signed HTTP plumbing. Scenarios retain their own membership and service.

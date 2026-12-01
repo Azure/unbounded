@@ -5,6 +5,11 @@
 //! generated reference documentation come from that table; cross-variable
 //! rules live in [`Config::validate`] and name every variable they involve.
 //!
+//! Administrators set a handful of settings; the operator and kubelet set the
+//! Pod wiring. Every other variable is a hidden test override: a release build
+//! honors it only with `RACER_TEST_OVERRIDES=1`, and otherwise logs and ignores
+//! it, as it does names in [`table::RETIRED`].
+//!
 //! Only `main` reads the process environment ([`Config::from_env`]). Tests and
 //! simulations build a [`Config`] from an explicit map ([`Config::from_map`])
 //! or lookup ([`Config::from_lookup`]), so many nodes in one process never see
@@ -33,6 +38,7 @@ use std::time::Duration;
 use table::MAX_BYTES;
 use table::MAX_ENTRIES;
 use table::RECORD_BYTES;
+use table::RETIRED;
 use table::TABLE;
 
 pub const DEFAULT_MAX_THREADS: usize = usize::MAX;
@@ -44,6 +50,14 @@ pub const UNRESOLVED_CLUSTER_ID: &str = "";
 pub const MANAGED_SERVICE_ACCOUNT_TOKEN: &str = "/var/run/racer-token/token";
 /// Control-audience token default for a standalone controller.
 pub const STANDALONE_SERVICE_ACCOUNT_TOKEN: &str = "/var/run/secrets/racer-control/token";
+/// Workload identity token the operator projects into managed Pods.
+pub const AZURE_FEDERATED_TOKEN_FILE: &str = "/var/run/secrets/azure/tokens/azure-identity-token";
+/// Managed-mode listener ports, bound on `RACER_POD_IP`. The operator's Pod
+/// spec publishes the same ports.
+pub const MANAGED_PEER_PORT: u16 = 8082;
+pub const MANAGED_DIAGNOSTICS_PORT: u16 = 9090;
+pub const CONTROL_PORT: u16 = 8443;
+pub const WEBHOOK_PORT: u16 = 9443;
 /// Smallest explicit thread cap in managed mode: I/O, crypto, and cluster control.
 pub const MANAGED_MIN_THREADS: usize = 3;
 const MIB: u64 = 1024 * 1024;
@@ -76,7 +90,6 @@ pub struct ScaledLimits {
     pub client_connections: bool,
     pub peer_connections: bool,
     pub outbound_connections: bool,
-    pub pipes: bool,
     pub placement_cache_bytes: bool,
     pub cached_paths: bool,
     pub path_cache_bytes: bool,
@@ -100,7 +113,8 @@ pub struct OriginSettings {
     pub trust_bundle: PathBuf,
     /// Entra authority base URL ending in `/`.
     pub azure_authority_host: String,
-    /// Workload identity federated token file.
+    /// Workload identity federated token file. `None` makes workload identity
+    /// unavailable.
     pub azure_federated_token_file: Option<PathBuf>,
 }
 
@@ -109,27 +123,27 @@ impl Default for OriginSettings {
         Self {
             trust_bundle: http1::tls::DEFAULT_TRUST_BUNDLE.into(),
             azure_authority_host: crate::origin::azure_auth::DEFAULT_AUTHORITY_HOST.into(),
-            azure_federated_token_file: None,
+            azure_federated_token_file: Some(AZURE_FEDERATED_TOKEN_FILE.into()),
         }
     }
 }
 
 pub struct Config {
-    pub spill: crate::read::spill::Config,
     pub prefetch: crate::prefetch::Config,
     pub send_tag_pair: Option<crate::telemetry::Pair>,
     pub page_hedge: crate::read::candidates::HedgeConfig,
     /// Order in which a non-owner requester visits a page's ranked owners.
     pub replica_selection: crate::read::candidates::ReplicaSelection,
     pub peer_admission: crate::peer::Config,
-    pub peer_receive: crate::peer::receive::Config,
-    pub shares: std::num::NonZeroU32,
-    pub disk_page_entries: NonZeroUsize,
+    /// Node-wide page-index budget. Unset is sized from disk capacity at
+    /// startup, which stores the result here.
+    pub disk_page_entries: Option<NonZeroUsize>,
     pub admission_mode: AdmissionMode,
     /// Node-wide Bloom history, divided by final I/O worker count.
     pub admission_history_bytes: NonZeroUsize,
     pub admission_period: Duration,
-    pub checkpoint_bytes: NonZeroUsize,
+    /// Unset is sized from disk capacity at startup, which stores the result here.
+    pub checkpoint_bytes: Option<NonZeroUsize>,
     /// Explicit standalone cluster, or unresolved until managed bootstrap adopts it.
     pub cluster: ClusterId,
     /// Resolved by verified bootstrap/local identity recovery before workers start,
@@ -145,8 +159,9 @@ pub struct Config {
     /// Opt into logical-CPU sizing instead of one eligible CPU per physical core.
     pub allow_smt: bool,
     pub enable_rdma: bool,
-    /// RDMA-to-HTTP circuit breaker and per-page RDMA timeout.
-    pub rdma_breaker: crate::rdma::breaker::BreakerConfig,
+    /// Longest one page's RDMA grant or write may take before the page goes
+    /// over HTTP.
+    pub rdma_page_timeout: Duration,
     /// `gpu-read` support. Resolved against hardware at startup, on the GPU
     /// helper thread, because GPU handles cannot move between threads.
     pub enable_gpu: GpuMode,
@@ -169,8 +184,6 @@ pub struct Config {
     /// allows it; `off` never enables peer access and moves such ciphertext
     /// through host memory instead.
     pub gpu_peer: bool,
-    /// Opt into experimental opaque HTTP transit; materialized relay is the default.
-    pub opaque_relay: bool,
     /// Peer-only TCP_NODELAY. Peer exchanges are strictly request/response with
     /// multi-segment signed heads, so Nagle stalls every round on a delayed ACK.
     /// Defaults on; set false only to reproduce the pre-nodelay socket behavior.
@@ -199,9 +212,15 @@ pub struct Config {
     /// EBUSY, such as a predecessor process still releasing its claim. Zero
     /// disables waiting.
     pub device_busy_wait: Duration,
-    pub slab_bytes: u64,
-    pub segment_bytes: u64,
+    /// File-mode slab size per worker. Unset is sized from the slab
+    /// directory's filesystem at startup, which stores the result here.
+    pub slab_bytes: Option<u64>,
+    /// Unset follows the slab size, or 1 GiB in device mode; startup stores
+    /// the result here.
+    pub segment_bytes: Option<u64>,
     pub free_segment_reserve: usize,
+    /// Percentage of the slab filesystem the file-mode cache may use.
+    pub disk_percent: Option<u64>,
     pub limits: Limits,
     /// Limit dimensions still carrying per-worker defaults. See [`ScaledLimits`].
     pub scaled_limits: ScaledLimits,
@@ -227,14 +246,39 @@ pub(crate) fn min_ciphertext_bytes(window: u64) -> u64 {
 
 impl Config {
     /// Read the process environment and parse it. Only `main` calls this.
+    /// Hidden variables take effect in debug builds, or with
+    /// `RACER_TEST_OVERRIDES=1`.
     pub fn from_env() -> std::result::Result<Self, ConfigError> {
-        Self::from_map(&environment()?)
+        Self::from_environment(&environment()?, cfg!(debug_assertions))
     }
 
-    /// Parse an explicit environment. Any `RACER_*` name the table does not
-    /// list is rejected.
+    /// Parse an explicit environment, honoring hidden variables. Any `RACER_*`
+    /// name that is neither in the table nor retired is rejected.
     pub fn from_map(map: &BTreeMap<String, String>) -> std::result::Result<Self, ConfigError> {
-        spec::reject_unknown(TABLE, map.keys().map(String::as_str))?;
+        Self::from_environment(map, true)
+    }
+
+    /// Parse `map`, honoring hidden variables when `hidden` is true or the map
+    /// sets `RACER_TEST_OVERRIDES=1`. Retired names, and hidden ones that are
+    /// not honored, are logged and ignored.
+    fn from_environment(
+        map: &BTreeMap<String, String>,
+        hidden: bool,
+    ) -> std::result::Result<Self, ConfigError> {
+        let overrides = match map.get(spec::TEST_OVERRIDES).map(String::as_str) {
+            None | Some("0") => false,
+            Some("1") => true,
+            Some(value) => {
+                return Err(ConfigError::value(
+                    spec::TEST_OVERRIDES,
+                    value,
+                    "must be 0 or 1",
+                ));
+            }
+        };
+        let mut map = map.clone();
+        map.remove(spec::TEST_OVERRIDES);
+        let map = spec::screen(TABLE, RETIRED, &map, hidden || overrides)?;
         Self::parse(|name| Ok(map.get(name).cloned()))
     }
 
@@ -261,6 +305,7 @@ impl Config {
                     .ok_or_else(|| ConfigError::value(name, "0", "must be positive"))
             })
         };
+        let optional_nonzero = |name: &str| v.unsigned(name).map(|_| nonzero(name)).transpose();
         let flag = |name: &str| v.boolean(name).expect("defaulted");
         let word = |name: &str| v.text(name).expect("defaulted");
         let path = |name: &str| -> std::result::Result<PathBuf, ConfigError> {
@@ -301,29 +346,48 @@ impl Config {
             None if control_endpoint.is_some() => STANDALONE_SERVICE_ACCOUNT_TOKEN.into(),
             None => MANAGED_SERVICE_ACCOUNT_TOKEN.into(),
         };
-        let listener = |name: &str| {
-            parse_listener_address(word(name)).map_err(|_| {
-                ConfigError::value(name, word(name), "must be a numeric ip:port socket address")
-            })
+        // Managed listeners bind the Pod IP at fixed ports. An invalid Pod IP
+        // is reported by the authority settings below.
+        let pod_ip = v
+            .text("RACER_NAMESPACE")
+            .and(v.text("RACER_POD_IP"))
+            .and_then(|ip| ip.parse::<IpAddr>().ok());
+        let listener = |name: &str, managed: u16, standalone: &str| match v.text(name) {
+            Some(text) => parse_listener_address(text).map_err(|_| {
+                ConfigError::value(name, text, "must be a numeric ip:port socket address")
+            }),
+            None => Ok(pod_ip.map_or_else(
+                || standalone.parse().expect("valid default"),
+                |ip| SocketAddr::new(ip, managed),
+            )),
         };
 
-        // Each shared budget comes from its node-wide name or, by default,
-        // from its per-worker name, which is scaled later.
-        let mut scaled = [false; 16];
-        let mut shared = [NonZeroUsize::MIN; 16];
-        for (index, (node, worker)) in table::SHARED_BUDGETS.iter().enumerate() {
-            match (v.is_set(node), v.is_set(worker)) {
-                (true, true) => {
-                    return Err(ConfigError::new(
-                        format!("{node}, {worker}"),
-                        "set either the node-wide total or the per-worker amount, not both",
-                    ));
-                }
-                (true, false) => shared[index] = nonzero(node)?,
-                (false, _) => {
-                    shared[index] = nonzero(worker)?;
-                    scaled[index] = true;
-                }
+        // A set shared budget is a node-wide total. Unset, the per-worker
+        // default is scaled by the I/O worker count later.
+        let defaults = Limits::default();
+        let per_worker = [
+            defaults.plaintext_bytes,
+            defaults.ciphertext_bytes,
+            defaults.dirty_bytes,
+            defaults.registered_bytes,
+            defaults.request_context_bytes,
+            defaults.flights,
+            defaults.queue_entries,
+            defaults.client_connections,
+            defaults.peer_connections,
+            defaults.outbound_connections,
+            defaults.placement_cache_bytes,
+            defaults.cached_paths,
+            defaults.path_cache_bytes,
+            defaults.metadata_entries,
+            defaults.relay_transfers,
+        ];
+        let mut scaled = [false; 15];
+        let mut shared = per_worker;
+        for (index, name) in table::SHARED_BUDGETS.iter().enumerate() {
+            match v.unsigned(name) {
+                Some(_) => shared[index] = nonzero(name)?,
+                None => scaled[index] = true,
             }
         }
         let [
@@ -337,7 +401,6 @@ impl Config {
             client_connections,
             peer_connections,
             outbound_connections,
-            pipes,
             placement_cache_bytes,
             cached_paths,
             path_cache_bytes,
@@ -357,7 +420,6 @@ impl Config {
             client_connections,
             peer_connections,
             outbound_connections,
-            pipes,
             range_window_pages: nonzero("RACER_RANGE_WINDOW_PAGES")?,
             header_bytes: nonzero("RACER_HEADER_BYTES")?,
             placement_cache_bytes,
@@ -379,17 +441,14 @@ impl Config {
             client_connections,
             peer_connections,
             outbound_connections,
-            pipes,
             placement_cache_bytes,
             cached_paths,
             path_cache_bytes,
             metadata_entries,
             relay_transfers,
         ] = scaled;
-        let registered_bytes_default_cap =
-            !v.is_set("RACER_REGISTERED_BYTES") && !v.is_set("RACER_REGISTERED_BYTES_PER_WORKER");
         let scaled_limits = ScaledLimits {
-            registered_bytes_default_cap,
+            registered_bytes_default_cap: registered_bytes,
             plaintext_bytes,
             ciphertext_bytes,
             dirty_bytes,
@@ -400,7 +459,6 @@ impl Config {
             client_connections,
             peer_connections,
             outbound_connections,
-            pipes,
             placement_cache_bytes,
             cached_paths,
             path_cache_bytes,
@@ -414,12 +472,8 @@ impl Config {
             origin_connections_per_cache =
                 origin_connections_per_cache.min(limits.client_connections);
         }
-        let peer_listen = listener("RACER_PEER_LISTEN")?;
+        let peer_listen = listener("RACER_PEER_LISTEN", MANAGED_PEER_PORT, "0.0.0.0:7443")?;
         let mut config = Self {
-            spill: crate::read::spill::Config {
-                retained_percent: size("RACER_RETAINED_SEGMENT_PERCENT")?,
-                range_spill_pages: size("RACER_RANGE_SPILL_PAGES")?,
-            },
             prefetch: crate::prefetch::Config {
                 max_body_bytes: u("RACER_PREFETCH_MAX_BODY_BYTES"),
                 max_refs: u("RACER_PREFETCH_MAX_REFS"),
@@ -460,23 +514,14 @@ impl Config {
                 per_peer: size("RACER_PEER_PER_NEIGHBOR_MAX")?,
                 recovery: millis("RACER_PEER_ADMISSION_RECOVERY_MS"),
             },
-            peer_receive: crate::peer::receive::Config {
-                active: size("RACER_PEER_RECEIVE_MAX")?,
-                queued: size("RACER_PEER_RECEIVE_QUEUE_MAX")?,
-                wait: millis("RACER_PEER_RECEIVE_WAIT_MS"),
-            },
-            shares: std::num::NonZeroU32::new(
-                u32::try_from(u("RACER_SHARES")).map_err(|_| too_large(&v, "RACER_SHARES"))?,
-            )
-            .ok_or_else(|| ConfigError::value("RACER_SHARES", "0", "must be positive"))?,
-            disk_page_entries: nonzero("RACER_DISK_PAGE_ENTRIES")?,
+            disk_page_entries: optional_nonzero("RACER_DISK_PAGE_ENTRIES")?,
             admission_mode: match word("RACER_ADMISSION_MODE") {
                 "disabled" => AdmissionMode::Disabled,
                 _ => AdmissionMode::SecondSight,
             },
             admission_history_bytes: nonzero("RACER_ADMISSION_HISTORY_BYTES")?,
             admission_period: secs("RACER_ADMISSION_PERIOD_SECS"),
-            checkpoint_bytes: nonzero("RACER_CHECKPOINT_BYTES")?,
+            checkpoint_bytes: optional_nonzero("RACER_CHECKPOINT_BYTES")?,
             cluster: ClusterId(
                 cluster_id
                     .clone()
@@ -497,12 +542,7 @@ impl Config {
                 .transpose()?,
             allow_smt: flag("RACER_ALLOW_SMT"),
             enable_rdma,
-            rdma_breaker: crate::rdma::breaker::BreakerConfig {
-                enabled: flag("RACER_RDMA_BREAKER"),
-                base: millis("RACER_RDMA_BREAKER_COOLDOWN_MS"),
-                max: millis("RACER_RDMA_BREAKER_MAX_COOLDOWN_MS"),
-                page_timeout: millis("RACER_RDMA_PAGE_TIMEOUT_MS"),
-            },
+            rdma_page_timeout: millis("RACER_RDMA_PAGE_TIMEOUT_MS"),
             enable_gpu,
             gpu_staging_bytes: u("RACER_GPU_STAGING_BYTES"),
             gpu_landing_bytes: u("RACER_GPU_LANDING_BYTES"),
@@ -512,7 +552,6 @@ impl Config {
                 _ => None,
             },
             gpu_peer: word("RACER_GPU_PEER") == "auto",
-            opaque_relay: flag("RACER_OPAQUE_RELAY"),
             peer_tcp_nodelay: flag("RACER_PEER_TCP_NODELAY"),
             memory_pressure: flag("RACER_MEMORY_PRESSURE"),
             pprof_enabled: flag("RACER_PPROF_ENABLED"),
@@ -520,16 +559,21 @@ impl Config {
             managed_control: None,
             enrollment_directory: None,
             peer_listen,
-            diagnostics_listen: listener("RACER_DIAGNOSTICS_LISTEN")?,
+            diagnostics_listen: listener(
+                "RACER_DIAGNOSTICS_LISTEN",
+                MANAGED_DIAGNOSTICS_PORT,
+                "127.0.0.1:9090",
+            )?,
             trust_bundle: path("RACER_CONTROL_TRUST_BUNDLE")?,
             service_account_token,
             identity_directory: path("RACER_IDENTITY_DIRECTORY")?,
             slab_directory: path("RACER_SLAB_DIRECTORY")?,
             device_directory: path("RACER_DEVICE_DIRECTORY")?,
             device_busy_wait: secs("RACER_DEVICE_BUSY_WAIT_SECS"),
-            slab_bytes: u("RACER_SLAB_BYTES_PER_WORKER"),
-            segment_bytes: u("RACER_SEGMENT_BYTES"),
+            slab_bytes: v.unsigned("RACER_SLAB_BYTES_PER_WORKER"),
+            segment_bytes: v.unsigned("RACER_SEGMENT_BYTES"),
             free_segment_reserve: size("RACER_FREE_SEGMENT_RESERVE_PER_WORKER")?,
+            disk_percent: v.unsigned("RACER_DISK_PERCENT"),
             limits,
             scaled_limits,
             origin_connections_per_cache,
@@ -601,7 +645,6 @@ impl Config {
             &mut limits.outbound_connections,
             scaled.outbound_connections,
         )?;
-        scale(&mut limits.pipes, scaled.pipes)?;
         scale(
             &mut limits.placement_cache_bytes,
             scaled.placement_cache_bytes,
@@ -693,13 +736,8 @@ impl Config {
         let backstop = |result: Result<()>, names: &str| {
             result.map_err(|_| ConfigError::new(names, "rejected by its subsystem"))
         };
-        backstop(
-            self.spill.validate(),
-            "RACER_RETAINED_SEGMENT_PERCENT, RACER_RANGE_SPILL_PAGES",
-        )?;
         backstop(self.prefetch.validate(), "RACER_PREFETCH_*")?;
         backstop(self.page_hedge.validate(), "RACER_PAGE_HEDGE_*")?;
-        backstop(self.peer_receive.validate(), "RACER_PEER_RECEIVE_*")?;
         backstop(
             self.peer_admission.validate(),
             "RACER_PEER_INFLIGHT_MAX, RACER_PEER_PER_NEIGHBOR_MAX, RACER_PEER_ADMISSION_RECOVERY_MS",
@@ -771,18 +809,24 @@ impl Config {
                 }
             }
         }
-        if !self.slab_bytes.is_multiple_of(self.segment_bytes) {
-            return rule(
-                "RACER_SLAB_BYTES_PER_WORKER, RACER_SEGMENT_BYTES",
-                "the slab must be a whole number of segments",
-            );
-        }
-        let segments = self.slab_bytes / self.segment_bytes;
-        if segments > MAX_ENTRIES || self.free_segment_reserve as u64 >= segments {
-            return rule(
-                "RACER_SLAB_BYTES_PER_WORKER, RACER_SEGMENT_BYTES, RACER_FREE_SEGMENT_RESERVE_PER_WORKER",
-                "a slab needs more segments than the free reserve, and at most 1,048,576",
-            );
+        // An unset slab is sized at startup to fit the reserve; check a set one now.
+        if let Some(slab) = self.slab_bytes {
+            let segment = self
+                .segment_bytes
+                .unwrap_or_else(|| crate::store::layout::segment_for(slab));
+            if !slab.is_multiple_of(segment) {
+                return rule(
+                    "RACER_SLAB_BYTES_PER_WORKER, RACER_SEGMENT_BYTES",
+                    "the slab must be a whole number of segments",
+                );
+            }
+            let segments = slab / segment;
+            if segments > MAX_ENTRIES || self.free_segment_reserve as u64 >= segments {
+                return rule(
+                    "RACER_SLAB_BYTES_PER_WORKER, RACER_SEGMENT_BYTES, RACER_FREE_SEGMENT_RESERVE_PER_WORKER",
+                    "a slab needs more segments than the free reserve, and at most 1,048,576",
+                );
+            }
         }
         let limits = &self.limits;
         if self.origin_connections_per_cache > limits.client_connections {
@@ -851,12 +895,6 @@ impl Config {
             return rule(
                 "RACER_FLIGHTS, RACER_WAITERS_PER_FLIGHT",
                 "flights times waiters must be at most 1,048,576",
-            );
-        }
-        if self.rdma_breaker.base > self.rdma_breaker.max {
-            return rule(
-                "RACER_RDMA_BREAKER_COOLDOWN_MS, RACER_RDMA_BREAKER_MAX_COOLDOWN_MS",
-                "the breaker cooldown must not exceed its maximum",
             );
         }
         if self.reader_stall_timeout > self.request_timeout {
@@ -1080,13 +1118,15 @@ fn authority(
             }
         },
     };
-    let address = |name: &str| -> std::result::Result<SocketAddr, ConfigError> {
-        let raw = v.text(name).expect("defaulted");
+    let address = |name: &str, port: u16| -> std::result::Result<SocketAddr, ConfigError> {
+        let Some(raw) = v.text(name) else {
+            return Ok(SocketAddr::new(pod_ip, port));
+        };
         control_address(raw)
             .ok_or_else(|| ConfigError::value(name, raw, "must be ip:port, [ip]:port, or :port"))
     };
-    let control_listen = address("RACER_CONTROL_LISTEN")?;
-    let webhook_listen = address("RACER_WEBHOOK_LISTEN")?;
+    let control_listen = address("RACER_CONTROL_LISTEN", CONTROL_PORT)?;
+    let webhook_listen = address("RACER_WEBHOOK_LISTEN", WEBHOOK_PORT)?;
     if control_listen.port() != 0 && control_listen.port() == webhook_listen.port() {
         return Err(ConfigError::new(
             "RACER_CONTROL_LISTEN, RACER_WEBHOOK_LISTEN",
@@ -1137,10 +1177,7 @@ fn authority(
             retained_page_keys: v.unsigned("RACER_RETAINED_PAGE_KEYS").expect("defaulted") as usize,
             ..Default::default()
         },
-        page_size: racer_wire::object::PageSize::new(
-            v.unsigned("RACER_PAGE_BYTES").expect("defaulted"),
-        )
-        .map_err(|_| ConfigError::new("RACER_PAGE_BYTES", "must be a power of two"))?,
+        page_size: racer_wire::object::PageSize::DEFAULT,
     };
     control.validate().map_err(|error| {
         ConfigError::new(
@@ -1289,7 +1326,6 @@ fn absolute_path(path: &Path, maximum: usize, component_maximum: usize) -> Resul
 mod tests {
     use super::*;
     use crate::store::MAX_HEADER_BYTES;
-    use racer_wire::control::DEFAULT_SHARES;
     use std::io::Read;
 
     /// `RACER_CACHE_ORIGIN_CONNECTIONS_PER_WORKER` default.
@@ -1333,11 +1369,6 @@ mod tests {
             config.page_hedge.bytes,
             crate::read::candidates::DUPLICATE_BYTES
         );
-        assert_eq!(
-            config.shares.get(),
-            racer_wire::control::DEFAULT_SHARES,
-            "RACER_SHARES default"
-        );
         assert_eq!(config.origin, OriginSettings::default());
     }
 
@@ -1346,7 +1377,7 @@ mod tests {
         let error = parse(&[("RACER_MAX_THREAD", "4")]).err().unwrap();
         assert_eq!(error.name, "RACER_MAX_THREAD");
         assert!(error.reason.contains("unknown"), "{error}");
-        // Retired and renamed names are unknown too.
+        // Names renamed before the retired list was kept are unknown too.
         for name in [
             "RACER_WARM_MAX_TTL_SECS",
             "RACER_SLAB_BYTES",
@@ -1423,7 +1454,6 @@ mod tests {
                 client_connections: true,
                 peer_connections: true,
                 outbound_connections: true,
-                pipes: true,
                 placement_cache_bytes: true,
                 cached_paths: true,
                 path_cache_bytes: true,
@@ -1432,11 +1462,13 @@ mod tests {
                 registered_bytes_default_cap: true,
             }
         );
-        // An explicit per-worker amount is still scaled.
-        let mut worker = parse(&[("RACER_FLIGHTS_PER_WORKER", "10")]).unwrap();
-        assert!(worker.scaled_limits.flights);
+        // The per-worker default is scaled.
+        let mut worker = parse(&[]).unwrap();
         worker.scale_limits(3).unwrap();
-        assert_eq!(worker.limits.flights.get(), 30);
+        assert_eq!(
+            worker.limits.flights.get(),
+            3 * Limits::default().flights.get()
+        );
         // A node-wide total is never scaled.
         let mut node = parse(&[("RACER_FLIGHTS", "10")]).unwrap();
         assert!(!node.scaled_limits.flights);
@@ -1453,41 +1485,136 @@ mod tests {
             large.limits.registered_bytes.get() as u64,
             DEFAULT_REGISTERED_BYTES_CAP
         );
-        // An explicit per-worker amount or node-wide total is never capped.
-        let mut explicit = parse(&[("RACER_REGISTERED_BYTES_PER_WORKER", "402653184")]).unwrap();
-        assert!(!explicit.scaled_limits.registered_bytes_default_cap);
-        explicit.scale_limits(86).unwrap();
-        assert_eq!(explicit.limits.registered_bytes.get(), 86 * per_worker);
+        // A node-wide total is never capped.
         let total = 16 * 1024 * MIB;
         let mut node = parse(&[("RACER_REGISTERED_BYTES", &total.to_string())]).unwrap();
+        assert!(!node.scaled_limits.registered_bytes_default_cap);
         node.scale_limits(86).unwrap();
         assert_eq!(node.limits.registered_bytes.get() as u64, total);
-        // Each pair is a node-wide name and its per-worker name.
-        for (node_name, worker_name) in table::SHARED_BUDGETS {
-            assert_eq!(format!("{node_name}_PER_WORKER"), worker_name);
-            let node_var = TABLE.iter().find(|v| v.name == node_name).unwrap();
-            let worker_var = TABLE.iter().find(|v| v.name == worker_name).unwrap();
-            assert_eq!(node_var.scope, spec::Scope::Node);
-            assert_eq!(worker_var.scope, spec::Scope::PerWorker);
-            assert!(matches!(node_var.default, spec::Default::Unset(_)));
-            assert!(matches!(worker_var.default, spec::Default::Value(_)));
-            let spec::Default::Value(value) = worker_var.default else {
-                unreachable!()
-            };
-            let error = parse(&[(node_name, value), (worker_name, value)])
-                .err()
-                .unwrap();
-            assert_eq!(error.name, format!("{node_name}, {worker_name}"));
+        // Every shared budget is a hidden node-wide variable; the per-worker
+        // names are retired.
+        for name in table::SHARED_BUDGETS {
+            let var = TABLE.iter().find(|v| v.name == name).unwrap();
+            assert_eq!(var.scope, spec::Scope::Node);
+            assert_eq!(var.tier, spec::Tier::Hidden);
+            assert!(matches!(var.default, spec::Default::Unset(_)));
+            assert!(RETIRED.contains(&format!("{name}_PER_WORKER").as_str()));
         }
         // Per-worker variables carry the suffix; node-wide ones do not.
         for var in TABLE {
-            if var.scope == spec::Scope::PerWorker && var.name != "RACER_RETAINED_SEGMENT_PERCENT" {
+            if var.scope == spec::Scope::PerWorker {
                 assert!(var.name.ends_with("_PER_WORKER"), "{}", var.name);
             }
             if var.name.ends_with("_PER_WORKER") {
                 assert_eq!(var.scope, spec::Scope::PerWorker, "{}", var.name);
             }
         }
+    }
+
+    #[test]
+    fn only_settings_and_wiring_are_public() {
+        let names = |tier| {
+            TABLE
+                .iter()
+                .filter(|var| var.tier == tier)
+                .map(|var| var.name)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names(spec::Tier::Setting),
+            [
+                "RACER_MAX_THREADS",
+                "RACER_DISK_PERCENT",
+                "RACER_ENABLE_RDMA",
+                "RACER_ENABLE_GPU",
+                "RACER_CONTROL_SEATS",
+                "RACER_NVIDIA",
+                "RACER_PPROF_ENABLED",
+            ]
+        );
+        assert_eq!(
+            names(spec::Tier::Wiring),
+            [
+                "RACER_NAMESPACE",
+                "RACER_POD_NAME",
+                "RACER_POD_UID",
+                "RACER_NODE_NAME",
+                "RACER_POD_IP",
+                "RACER_POD_IPS",
+                "RACER_OBJECT_IMAGE",
+                "KUBERNETES_SERVICE_HOST",
+                "KUBERNETES_SERVICE_PORT",
+            ]
+        );
+        // Retired names are unique, never in the table, and carry the prefix.
+        let mut seen = std::collections::BTreeSet::new();
+        for name in RETIRED {
+            assert!(seen.insert(*name), "{name} listed twice");
+            assert!(name.starts_with(spec::PREFIX), "{name}");
+            assert!(!TABLE.iter().any(|var| var.name == *name), "{name}");
+        }
+        assert!(!TABLE.iter().any(|var| var.name == spec::TEST_OVERRIDES));
+    }
+
+    #[test]
+    fn release_builds_ignore_hidden_and_retired_variables() {
+        let standalone = [
+            ("RACER_CLUSTER_ID", "00000000-0000-4000-8000-000000000001"),
+            ("RACER_CONTROL_ENDPOINT", "https://control.example"),
+        ];
+        let release = |pairs: &[(&str, &str)]| Config::from_environment(&map(pairs), false);
+        // A release build drops hidden variables, so standalone mode and its
+        // checks are unreachable without the override.
+        let config = release(&[
+            standalone[0],
+            standalone[1],
+            ("RACER_FLIGHTS", "10"),
+            ("RACER_RANGE_WINDOW_PAGES", "65"),
+        ])
+        .unwrap();
+        assert!(config.managed());
+        assert!(config.scaled_limits.flights);
+        // Settings still apply and are still checked.
+        assert_eq!(
+            release(&[("RACER_MAX_THREADS", "7")]).unwrap().max_threads,
+            7
+        );
+        assert_eq!(
+            release(&[("RACER_ENABLE_GPU", "yes")]).err().unwrap().name,
+            "RACER_ENABLE_GPU"
+        );
+        // RACER_TEST_OVERRIDES=1 honors hidden variables, checks included.
+        let mut overridden = standalone.to_vec();
+        overridden.push((spec::TEST_OVERRIDES, "1"));
+        overridden.push(("RACER_FLIGHTS", "10"));
+        let config = release(&overridden).unwrap();
+        assert!(!config.managed());
+        assert_eq!(config.limits.flights.get(), 10);
+        overridden.push(("RACER_RANGE_WINDOW_PAGES", "65"));
+        assert_eq!(
+            release(&overridden).err().unwrap().name,
+            "RACER_RANGE_WINDOW_PAGES"
+        );
+        // Only 0 and 1 are accepted for the override itself.
+        assert!(release(&[(spec::TEST_OVERRIDES, "0")]).is_ok());
+        for value in ["", "true", "2"] {
+            assert_eq!(
+                release(&[(spec::TEST_OVERRIDES, value)])
+                    .err()
+                    .unwrap()
+                    .name,
+                spec::TEST_OVERRIDES
+            );
+        }
+        // Retired names are ignored in every build; unknown ones still fail.
+        for name in RETIRED {
+            release(&[(name, "1")]).unwrap();
+            parse(&[(name, "x")]).unwrap();
+        }
+        assert_eq!(
+            release(&[("RACER_FLIGHT", "1")]).err().unwrap().name,
+            "RACER_FLIGHT"
+        );
     }
 
     #[test]
@@ -1515,7 +1642,7 @@ mod tests {
             );
         }
         let json = root.join("internal/operator/components/racer/dataplane-settings.json");
-        let expected = spec::json(TABLE, &empty_is_unset);
+        let expected = spec::json(TABLE, RETIRED, &empty_is_unset);
         if bless {
             std::fs::write(&json, &expected).unwrap();
         } else {
@@ -1610,15 +1737,6 @@ mod tests {
         ] {
             assert!(spec::unsigned(value).is_none());
         }
-        assert!(parse(&[("RACER_SHARES", "0")]).is_err());
-        assert!(parse(&[("RACER_SHARES", &(u32::MAX as u64 + 1).to_string())]).is_err());
-        assert_eq!(
-            parse(&[("RACER_SHARES", &u32::MAX.to_string())])
-                .unwrap()
-                .shares
-                .get(),
-            u32::MAX
-        );
     }
 
     #[test]
@@ -1735,11 +1853,15 @@ mod tests {
                 "RACER_ALLOW_SMT",
             ),
             (
-                "RACER_SHARES",
+                "RACER_DISK_PAGE_ENTRIES",
                 std::ffi::OsString::from_vec(vec![0xff]),
-                "RACER_SHARES",
+                "RACER_DISK_PAGE_ENTRIES",
             ),
-            ("RACER_SHARES", "".into(), "RACER_SHARES"),
+            (
+                "RACER_DISK_PAGE_ENTRIES",
+                "".into(),
+                "RACER_DISK_PAGE_ENTRIES",
+            ),
             ("RACER_ALLOW_SMT", "".into(), "RACER_ALLOW_SMT"),
             ("RACER_UNKNOWN", "1".into(), "RACER_UNKNOWN"),
         ] {
@@ -1754,7 +1876,7 @@ mod tests {
                 .env("RACER_MAX_THREADS", "7")
                 .env("racer_max_threads", "9")
                 .env("Racer_ALLOW_SMT", "true")
-                .env("racer_shares", "ignored")
+                .env("racer_disk_page_entries", "ignored")
                 .env(std::ffi::OsString::from_vec(vec![0xff]), "ignored")
                 .env(name, value)
                 .output()
@@ -2131,29 +2253,6 @@ mod tests {
         Config::from_map(&values)
     }
     #[test]
-    fn spill_defaults_and_environment_limits_are_bounded() {
-        let spill = parse(&[]).unwrap().spill;
-        assert_eq!((spill.retained_percent, spill.range_spill_pages), (50, 0));
-        let spill = parse(&[
-            ("RACER_RETAINED_SEGMENT_PERCENT", "100"),
-            ("RACER_RANGE_SPILL_PAGES", "1024"),
-        ])
-        .unwrap()
-        .spill;
-        assert_eq!(
-            (spill.retained_percent, spill.range_spill_pages),
-            (100, 1024)
-        );
-        for (name, value) in [
-            ("RACER_RETAINED_SEGMENT_PERCENT", "0"),
-            ("RACER_RETAINED_SEGMENT_PERCENT", "101"),
-            ("RACER_RANGE_SPILL_PAGES", "1025"),
-        ] {
-            assert!(parse(&[(name, value)]).is_err(), "{name}={value}");
-        }
-    }
-
-    #[test]
     fn prefetch_defaults_and_bounds() {
         let prefetch = parse(&[]).unwrap().prefetch;
         assert_eq!(prefetch, crate::prefetch::Config::default());
@@ -2381,29 +2480,6 @@ mod tests {
     }
 
     #[test]
-    fn receive_gate_is_opt_in_and_bounded() {
-        assert_eq!(parse(&[]).unwrap().peer_receive.active, 0);
-        let c = parse(&[
-            ("RACER_PEER_RECEIVE_MAX", "8"),
-            ("RACER_PEER_RECEIVE_QUEUE_MAX", "32"),
-            ("RACER_PEER_RECEIVE_WAIT_MS", "500"),
-        ])
-        .unwrap();
-        assert_eq!(c.peer_receive.active, 8);
-        assert_eq!(c.peer_receive.queued, 32);
-        assert_eq!(c.peer_receive.wait, Duration::from_millis(500));
-        for pair in [
-            ("RACER_PEER_RECEIVE_MAX", "65537"),
-            ("RACER_PEER_RECEIVE_QUEUE_MAX", "0"),
-            ("RACER_PEER_RECEIVE_QUEUE_MAX", "65537"),
-            ("RACER_PEER_RECEIVE_WAIT_MS", "0"),
-            ("RACER_PEER_RECEIVE_WAIT_MS", "30001"),
-        ] {
-            assert!(parse(&[pair]).is_err());
-        }
-    }
-
-    #[test]
     fn defaults_are_bounded_and_identity_is_unresolved() {
         let config = parse(&[]).unwrap();
         assert_eq!(config.max_threads, usize::MAX);
@@ -2413,8 +2489,11 @@ mod tests {
             config.enable_rdma,
             cfg!(feature = "rdma") && rdma_verbs::inventory().is_ok_and(|ports| !ports.is_empty())
         );
-        assert_eq!(config.slab_bytes / config.segment_bytes, 16);
-        assert!(!config.opaque_relay);
+        assert_eq!(config.slab_bytes, None);
+        assert_eq!(config.segment_bytes, None);
+        assert_eq!(config.disk_page_entries, None);
+        assert_eq!(config.checkpoint_bytes, None);
+        assert_eq!(config.disk_percent, None);
         assert_eq!(config.free_segment_reserve, 2);
         assert!(config.diagnostics_listen.ip().is_loopback());
         assert_eq!(config.request_timeout, Duration::from_secs(30));
@@ -2431,7 +2510,7 @@ mod tests {
 
     type LimitField = (&'static str, fn(&Limits) -> NonZeroUsize);
 
-    const SCALED_FIELDS: [LimitField; 16] = [
+    const SCALED_FIELDS: [LimitField; 15] = [
         ("RACER_PLAINTEXT_BYTES", |l| l.plaintext_bytes),
         ("RACER_CIPHERTEXT_BYTES", |l| l.ciphertext_bytes),
         ("RACER_DIRTY_BYTES", |l| l.dirty_bytes),
@@ -2442,7 +2521,6 @@ mod tests {
         ("RACER_CLIENT_CONNECTIONS", |l| l.client_connections),
         ("RACER_PEER_CONNECTIONS", |l| l.peer_connections),
         ("RACER_OUTBOUND_CONNECTIONS", |l| l.outbound_connections),
-        ("RACER_PIPES", |l| l.pipes),
         ("RACER_PLACEMENT_CACHE_BYTES", |l| l.placement_cache_bytes),
         ("RACER_CACHED_PATHS", |l| l.cached_paths),
         ("RACER_PATH_CACHE_BYTES", |l| l.path_cache_bytes),
@@ -2526,7 +2604,6 @@ mod tests {
                 "RACER_OUTBOUND_CONNECTIONS" => {
                     config.scaled_limits.outbound_connections = true;
                 }
-                "RACER_PIPES" => config.scaled_limits.pipes = true,
                 "RACER_PLACEMENT_CACHE_BYTES" => config.scaled_limits.placement_cache_bytes = true,
                 "RACER_CACHED_PATHS" => config.scaled_limits.cached_paths = true,
                 "RACER_PATH_CACHE_BYTES" => config.scaled_limits.path_cache_bytes = true,
@@ -2655,11 +2732,6 @@ mod tests {
     #[test]
     fn memory_pressure_requires_exact_boolean_and_defaults_on() {
         exact_boolean_default("RACER_MEMORY_PRESSURE", |c| c.memory_pressure, true);
-    }
-
-    #[test]
-    fn opaque_relay_requires_an_exact_explicit_boolean() {
-        exact_boolean("RACER_OPAQUE_RELAY", |c| c.opaque_relay);
     }
 
     #[test]
@@ -2919,7 +2991,7 @@ mod tests {
                 .err()
                 .unwrap()
                 .name,
-            "RACER_CLUSTER_ID"
+            TABLE[0].name
         );
         for value in [
             "",
@@ -2929,7 +3001,7 @@ mod tests {
         ] {
             assert!(parse(&[("RACER_CLUSTER_ID", value)]).is_err(), "{value}");
         }
-        assert!(parse(&[("RACER_SHARES", "")]).is_err());
+        assert!(parse(&[("RACER_DISK_PAGE_ENTRIES", "")]).is_err());
         let mut config = parse(&[]).unwrap();
         config.node = NodeId("node-name".into());
         assert!(config.validate().is_err());
@@ -2939,18 +3011,16 @@ mod tests {
 
     #[test]
     fn numeric_and_boolean_parsing_is_strict() {
-        assert_eq!(parse(&[]).unwrap().shares.get(), 4);
-        assert_eq!(parse(&[]).unwrap().shares.get(), DEFAULT_SHARES);
-        assert_eq!(parse(&[("RACER_SHARES", "9")]).unwrap().shares.get(), 9);
-        for value in ["0", "-1", "+4", "4294967296", "4.0"] {
-            assert!(parse(&[("RACER_SHARES", value)]).is_err());
+        assert_eq!(parse(&[]).unwrap().disk_page_entries, None);
+        for value in ["0", "-1", "+4", "4.0"] {
+            assert!(parse(&[("RACER_DISK_PAGE_ENTRIES", value)]).is_err());
         }
         let config = parse(&[
             ("RACER_METADATA_ENTRIES", "32"),
             ("RACER_DISK_PAGE_ENTRIES", "8192"),
         ])
         .unwrap();
-        assert_eq!(config.disk_page_entries.get(), 8192);
+        assert_eq!(config.disk_page_entries.unwrap().get(), 8192);
         assert_eq!(config.limits.metadata_entries.get(), 32);
         for value in [
             "",
@@ -3105,15 +3175,41 @@ mod tests {
             ("RACER_SEGMENT_BYTES", "16777216"),
             ("RACER_SLAB_BYTES_PER_WORKER", "1073741825"),
             ("RACER_FREE_SEGMENT_RESERVE_PER_WORKER", "0"),
-            ("RACER_FREE_SEGMENT_RESERVE_PER_WORKER", "16"),
             ("RACER_SLAB_BYTES_PER_WORKER", "18446744073709551615"),
             (
                 "RACER_FREE_SEGMENT_RESERVE_PER_WORKER",
                 "18446744073709551615",
             ),
+            // An unset segment follows the slab: 64 MiB below 2 GiB, which
+            // 300 MiB is not a multiple of, and 128 MiB is too few of.
+            ("RACER_SLAB_BYTES_PER_WORKER", "314572800"),
+            ("RACER_SLAB_BYTES_PER_WORKER", "134217728"),
+            ("RACER_DISK_PERCENT", "0"),
+            ("RACER_DISK_PERCENT", "96"),
         ] {
             assert!(parse(&[(name, value)]).is_err(), "{name}={value}");
         }
+        let reserve = |reserve: &str| {
+            parse(&[
+                ("RACER_SLAB_BYTES_PER_WORKER", "17179869184"),
+                ("RACER_SEGMENT_BYTES", "1073741824"),
+                ("RACER_FREE_SEGMENT_RESERVE_PER_WORKER", reserve),
+            ])
+        };
+        assert!(reserve("15").is_ok());
+        assert!(reserve("16").is_err());
+        // Without a slab size, startup sizes the slab to fit the reserve.
+        assert!(parse(&[("RACER_FREE_SEGMENT_RESERVE_PER_WORKER", "16")]).is_ok());
+        let config = parse(&[("RACER_SLAB_BYTES_PER_WORKER", "4294967296")]).unwrap();
+        assert_eq!(config.segment_bytes, None);
+        assert_eq!(
+            crate::store::layout::segment_for(config.slab_bytes.unwrap()),
+            256 * MIB
+        );
+        assert_eq!(
+            parse(&[("RACER_DISK_PERCENT", "95")]).unwrap().disk_percent,
+            Some(95)
+        );
     }
 
     #[test]
@@ -3128,14 +3224,13 @@ mod tests {
             ("RACER_HEADER_BYTES", "32769"),
             ("RACER_HEADER_BYTES", "1023"),
             ("RACER_FLIGHTS", "0"),
-            ("RACER_PIPES", "65537"),
             ("RACER_RANGE_WINDOW_PAGES", "16"),
             ("RACER_PLAINTEXT_BYTES", "18446744073709551615"),
             ("RACER_NEIGHBOR_CONNECTIONS_PER_WORKER", "129"),
             ("RACER_NEIGHBOR_CONNECTIONS_PER_WORKER", "65"),
-            ("RACER_PEER_CONNECTIONS_PER_WORKER", "0"),
+            ("RACER_PEER_CONNECTIONS", "0"),
             ("RACER_PEER_CONNECTIONS", "65537"),
-            ("RACER_OUTBOUND_CONNECTIONS_PER_WORKER", "0"),
+            ("RACER_OUTBOUND_CONNECTIONS", "0"),
         ] {
             assert!(parse(&[(name, value)]).is_err(), "{name}={value}");
         }
@@ -3143,8 +3238,8 @@ mod tests {
         assert!(parse(&[("RACER_NEIGHBOR_CONNECTIONS_PER_WORKER", "64")]).is_ok());
         let wide = parse(&[
             ("RACER_NEIGHBOR_CONNECTIONS_PER_WORKER", "65"),
-            ("RACER_OUTBOUND_CONNECTIONS_PER_WORKER", "128"),
-            ("RACER_CLIENT_CONNECTIONS_PER_WORKER", "8"),
+            ("RACER_OUTBOUND_CONNECTIONS", "128"),
+            ("RACER_CLIENT_CONNECTIONS", "8"),
         ])
         .unwrap();
         assert_eq!(wide.limits.outbound_connections.get(), 128);
@@ -3152,7 +3247,7 @@ mod tests {
         assert!(
             parse(&[
                 ("RACER_NEIGHBOR_CONNECTIONS_PER_WORKER", "9"),
-                ("RACER_OUTBOUND_CONNECTIONS_PER_WORKER", "8"),
+                ("RACER_OUTBOUND_CONNECTIONS", "8"),
             ])
             .is_err()
         );
@@ -3220,39 +3315,16 @@ mod tests {
     }
 
     #[test]
-    fn rdma_breaker_defaults_off_and_cooldowns_are_ordered() {
+    fn rdma_page_timeout_parses() {
         let config = parse(&[]).unwrap();
-        assert_eq!(
-            config.rdma_breaker,
-            crate::rdma::breaker::BreakerConfig {
-                enabled: false,
-                ..crate::rdma::breaker::BreakerConfig::default()
-            }
-        );
-        let tuned = parse(&[
-            ("RACER_RDMA_BREAKER", "true"),
-            ("RACER_RDMA_BREAKER_COOLDOWN_MS", "500"),
-            ("RACER_RDMA_BREAKER_MAX_COOLDOWN_MS", "500"),
-            ("RACER_RDMA_PAGE_TIMEOUT_MS", "750"),
-        ])
-        .unwrap();
-        assert!(tuned.rdma_breaker.enabled);
-        assert_eq!(tuned.rdma_breaker.base, Duration::from_millis(500));
-        assert_eq!(tuned.rdma_breaker.max, Duration::from_millis(500));
-        assert_eq!(tuned.rdma_breaker.page_timeout, Duration::from_millis(750));
-        for port in ["1", "18515", "65535"] {
-            assert!(parse(&[("RACER_RDMA_CM_PORT", port)]).is_ok(), "{port}");
+        assert_eq!(config.rdma_page_timeout, Duration::from_secs(5));
+        let tuned = parse(&[("RACER_RDMA_PAGE_TIMEOUT_MS", "750")]).unwrap();
+        assert_eq!(tuned.rdma_page_timeout, Duration::from_millis(750));
+        for value in ["0", "60001"] {
+            assert!(parse(&[("RACER_RDMA_PAGE_TIMEOUT_MS", value)]).is_err());
         }
-        for (name, value) in [
-            ("RACER_RDMA_PAGE_TIMEOUT_MS", "0"),
-            ("RACER_RDMA_PAGE_TIMEOUT_MS", "60001"),
-            ("RACER_RDMA_BREAKER_COOLDOWN_MS", "0"),
-            ("RACER_RDMA_BREAKER_COOLDOWN_MS", "30001"),
-            ("RACER_RDMA_CM_PORT", "0"),
-            ("RACER_RDMA_CM_PORT", "65536"),
-        ] {
-            assert!(parse(&[(name, value)]).is_err(), "{name}={value}");
-        }
+        // The RDMA connection manager port is fixed; an old setting is ignored.
+        assert!(parse(&[("RACER_RDMA_CM_PORT", "0")]).is_ok());
     }
 
     #[test]
@@ -3311,8 +3383,20 @@ mod tests {
         let config = managed_env(&[]).unwrap();
         let c = config.authority.as_ref().unwrap();
         assert_eq!(c.seats, racer_authority::SeatPolicy::Auto);
-        assert_eq!(c.control_listen.port(), 8443);
-        assert_eq!(c.webhook_listen.port(), 9443);
+        // Every listener binds the Pod IP at its fixed port.
+        let pod_ip: IpAddr = "10.0.0.5".parse().unwrap();
+        assert_eq!(c.control_listen, SocketAddr::new(pod_ip, 8443));
+        assert_eq!(c.webhook_listen, SocketAddr::new(pod_ip, 9443));
+        assert_eq!(config.peer_listen, SocketAddr::new(pod_ip, 8082));
+        assert_eq!(config.diagnostics_listen, SocketAddr::new(pod_ip, 9090));
+        assert_eq!(
+            config.identity_directory,
+            PathBuf::from("/var/lib/racer/identity/private")
+        );
+        assert_eq!(
+            config.origin.azure_federated_token_file,
+            Some(PathBuf::from(AZURE_FEDERATED_TOKEN_FILE))
+        );
         assert_eq!(c.api_server, "10.96.0.1:443");
         assert!(c.object_image.is_none());
         assert_eq!(c.daemonset, "racer");
@@ -3323,9 +3407,15 @@ mod tests {
             PathBuf::from(MANAGED_SERVICE_ACCOUNT_TOKEN)
         );
         // The published peer port is the peer listener's port.
-        assert_eq!(c.peer_port, config.peer_listen.port());
-        let c = control(&[("RACER_PEER_LISTEN", "[10.0.0.5]:8082")]);
         assert_eq!(c.peer_port, 8082);
+        let c = control(&[("RACER_PEER_LISTEN", "[10.0.0.5]:7443")]);
+        assert_eq!(c.peer_port, 7443);
+        // IPv6 Pod IPs bind the same ports.
+        let v6 = managed_env(&[("RACER_POD_IP", "fd00::5")]).unwrap();
+        assert_eq!(v6.peer_listen, "[fd00::5]:8082".parse().unwrap());
+        let c = v6.authority.unwrap();
+        assert_eq!(c.control_listen, "[fd00::5]:8443".parse().unwrap());
+        assert_eq!(c.webhook_listen, "[fd00::5]:9443".parse().unwrap());
         // Kubernetes may expand absent fields to empty strings.
         let c = control(&[("RACER_OBJECT_IMAGE", ""), ("RACER_POD_IPS", "")]);
         assert!(c.object_image.is_none());
@@ -3361,17 +3451,11 @@ mod tests {
             control(&[]).page_size,
             racer_wire::object::PageSize::DEFAULT
         );
-        let c = control(&[("RACER_PAGE_BYTES", "16777216")]);
-        assert_eq!(c.page_size.get(), 16 * 1024 * 1024);
-        // The SDKs and disk index assume 16 MiB pages; other sizes are refused.
-        for bad in ["4096", "65536", "1048576", "98304", "33554432", "x"] {
-            assert_eq!(
-                managed_env(&[("RACER_PAGE_BYTES", bad)])
-                    .err()
-                    .unwrap()
-                    .name,
-                "RACER_PAGE_BYTES"
-            );
+        // The SDKs and disk index assume 16 MiB pages; the old setting is
+        // retired and ignored.
+        for value in ["16777216", "4096", "x"] {
+            let c = control(&[("RACER_PAGE_BYTES", value)]);
+            assert_eq!(c.page_size.get(), 16 * 1024 * 1024);
         }
     }
 
@@ -3542,10 +3626,18 @@ mod tests {
     #[test]
     fn markdown_and_json_cover_every_variable() {
         let markdown = spec::markdown(TABLE);
-        let json = spec::json(TABLE, &empty_is_unset);
+        let json = spec::json(TABLE, RETIRED, &empty_is_unset);
         for var in TABLE {
-            assert!(
+            assert_eq!(
                 markdown.contains(&format!("| `{}` |", var.name)),
+                var.tier != spec::Tier::Hidden,
+                "{}",
+                var.name
+            );
+            let retired = format!("{{\"name\": \"{}\", \"retired\": true}}", var.name);
+            assert_eq!(
+                json.contains(&retired),
+                var.tier == spec::Tier::Hidden,
                 "{}",
                 var.name
             );
@@ -3555,6 +3647,10 @@ mod tests {
                 var.name
             );
         }
+        for name in RETIRED {
+            assert!(json.contains(&format!("{{\"name\": \"{name}\", \"retired\": true}}")));
+        }
+        assert!(!json.contains(spec::TEST_OVERRIDES));
         assert!(!markdown.contains('\u{2014}'));
     }
 }

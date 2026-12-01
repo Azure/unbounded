@@ -25,6 +25,10 @@ const MAX_CHECKPOINT: usize = 4 * 1024 * 1024 * 1024;
 /// Planned descriptor string bytes per entry (cache ID, etag and content type).
 /// Typical descriptors are far smaller than the 3 x 8192 byte wire maximum.
 const TYPICAL_DESCRIPTOR_STRINGS: usize = 256;
+/// Node-wide page-index floor when `RACER_DISK_PAGE_ENTRIES` is unset.
+const DEFAULT_DISK_PAGE_ENTRIES: usize = 65536;
+/// Checkpoint budget floor when `RACER_CHECKPOINT_BYTES` is unset.
+const DEFAULT_CHECKPOINT_BYTES: usize = 64 * 1024 * 1024;
 const GUARD_BYTES: u64 = 1024 * 1024;
 
 pub struct Device {
@@ -150,7 +154,7 @@ pub fn discover(config: &Config, selector: Option<&str>, workers: usize) -> Opti
                 if fs::metadata(path).is_ok_and(|m| seen.contains(&m.rdev())) {
                     return Ok(());
                 }
-                let device = open_device(&root, path, id, config.segment_bytes)?;
+                let device = open_device(&root, path, id, segment_bytes(config))?;
                 match device.file.metadata() {
                     Ok(metadata) => {
                         if seen.insert(metadata.rdev()) {
@@ -457,7 +461,7 @@ fn tail_percent(segment_bytes: u64, record: u64) -> u64 {
 
 /// Device bytes one full page record occupies: the page, its largest header,
 /// and its AEAD tag, rounded up to `alignment`.
-fn page_record_bytes(alignment: Alignment) -> Result<u64> {
+pub(super) fn page_record_bytes(alignment: Alignment) -> Result<u64> {
     Ok(alignment
         .extent(
             0,
@@ -487,20 +491,84 @@ fn tail_warning(segment_bytes: u64, record: u64, segments: u64) -> Option<String
     ))
 }
 
+/// Device-mode segment size: `RACER_SEGMENT_BYTES`, or 1 GiB.
+pub(super) fn segment_bytes(config: &Config) -> u64 {
+    config.segment_bytes.unwrap_or(RECOMMENDED_SEGMENT_BYTES)
+}
+
+/// Page-index entries for `worker`'s `segments` segments: every full page
+/// record they hold after the free reserve, at least the worker's share of
+/// `RACER_DISK_PAGE_ENTRIES` so smaller pages fit too, and at most `MAX_PAGES`.
+pub(super) fn page_entries(
+    config: &Config,
+    worker: usize,
+    workers: usize,
+    segments: u64,
+    segment_bytes: u64,
+    record: u64,
+) -> usize {
+    let capacity = segments
+        .saturating_sub(config.free_segment_reserve as u64)
+        .saturating_mul(segment_bytes / record);
+    let floor = config
+        .disk_page_entries
+        .map_or(DEFAULT_DISK_PAGE_ENTRIES, std::num::NonZeroUsize::get);
+    let requested = capacity.max((floor / workers.max(1)).max(1) as u64);
+    if requested > MAX_PAGES {
+        eprintln!(
+            "racer: worker={worker} disk page index capped at {MAX_PAGES}; requested={requested}"
+        );
+    }
+    requested.min(MAX_PAGES) as usize
+}
+
+/// Checkpoint bytes one of `workers` workers needs to snapshot `segments`
+/// segments and `pages` page entries.
+pub(super) fn snapshot_bytes(
+    config: &Config,
+    workers: usize,
+    segments: u64,
+    pages: usize,
+) -> usize {
+    let metadata = (config.limits.metadata_entries.get() / workers.max(1)).max(1);
+    crate::store::checkpoint::checkpoint_budget(
+        workers,
+        segments as usize,
+        pages,
+        metadata,
+        TYPICAL_DESCRIPTOR_STRINGS,
+    )
+}
+
+/// The checkpoint budget for a largest worker snapshot of `snapshot` bytes.
+///
+/// Size from capacity so a full cache's cut is both written and recovered,
+/// up to `MAX_CHECKPOINT`; a larger `RACER_CHECKPOINT_BYTES` always wins.
+pub(super) fn checkpoint_bytes(config: &Config, snapshot: usize) -> usize {
+    let checkpoint_bytes = snapshot.min(MAX_CHECKPOINT).max(
+        config
+            .checkpoint_bytes
+            .map_or(DEFAULT_CHECKPOINT_BYTES, std::num::NonZeroUsize::get),
+    );
+    if snapshot > checkpoint_bytes {
+        eprintln!(
+            "racer: checkpoint budget capped at {checkpoint_bytes}; full-cache demand={snapshot}; cuts beyond the budget will be skipped and the cache will start cold after a restart"
+        );
+    }
+    checkpoint_bytes
+}
+
 fn plan(mut devices: Vec<Device>, config: &Config, workers: usize) -> Result<Plan> {
-    if workers == 0 || devices.is_empty() || config.segment_bytes == 0 {
+    let segment_bytes = segment_bytes(config);
+    if workers == 0 || devices.is_empty() || segment_bytes == 0 {
         return Err(Error::InvalidConfiguration);
     }
     devices.sort_by(|a, b| a.id.cmp(&b.id));
     let total = devices.iter().try_fold(0u64, |n, d| {
-        n.checked_add(guarded_capacity(
-            d.bytes,
-            config.segment_bytes,
-            d.alignment,
-        )?)
-        .ok_or(Error::InvalidConfiguration)
+        n.checked_add(guarded_capacity(d.bytes, segment_bytes, d.alignment)?)
+            .ok_or(Error::InvalidConfiguration)
     })?;
-    let worker_limit = MAX_SEGMENTS.min(i64::MAX as u64 / config.segment_bytes);
+    let worker_limit = MAX_SEGMENTS.min(i64::MAX as u64 / segment_bytes);
     let usable = total.min(
         worker_limit
             .checked_mul(workers as u64)
@@ -528,13 +596,13 @@ fn plan(mut devices: Vec<Device>, config: &Config, workers: usize) -> Result<Pla
         )?;
     }
     for device in &devices {
-        guarded_capacity(device.bytes, config.segment_bytes, alignment)?;
+        guarded_capacity(device.bytes, segment_bytes, alignment)?;
     }
     let record = page_record_bytes(alignment)?;
-    if record > config.segment_bytes {
+    if record > segment_bytes {
         return Err(Error::InvalidConfiguration);
     }
-    if let Some(warning) = tail_warning(config.segment_bytes, record, usable) {
+    if let Some(warning) = tail_warning(segment_bytes, record, usable) {
         eprintln!("{warning}");
     }
     let mut device_index = 0;
@@ -543,15 +611,7 @@ fn plan(mut devices: Vec<Device>, config: &Config, workers: usize) -> Result<Pla
     let mut max_snapshot = 0usize;
     for worker in 0..workers {
         let count = usable / workers as u64 + u64::from((worker as u64) < usable % workers as u64);
-        let capacity = (count - config.free_segment_reserve as u64)
-            .saturating_mul(config.segment_bytes / record);
-        let requested = capacity.max((config.disk_page_entries.get() / workers).max(1) as u64);
-        let pages = requested.min(MAX_PAGES) as usize;
-        if requested > MAX_PAGES {
-            eprintln!(
-                "racer: worker={worker} disk page index capped at {MAX_PAGES}; requested={requested}"
-            );
-        }
+        let pages = page_entries(config, worker, workers, count, segment_bytes, record);
         let mut hash = Sha256::new();
         hash.update(b"racer-raw-layout-v1\0");
         hash.update(GUARD_BYTES.to_le_bytes());
@@ -561,7 +621,7 @@ fn plan(mut devices: Vec<Device>, config: &Config, workers: usize) -> Result<Pla
         let mut last_device = None;
         for _ in 0..count {
             while offset
-                .checked_add(config.segment_bytes)
+                .checked_add(segment_bytes)
                 .ok_or(Error::InvalidConfiguration)?
                 > devices[device_index].bytes - GUARD_BYTES
             {
@@ -584,17 +644,10 @@ fn plan(mut devices: Vec<Device>, config: &Config, workers: usize) -> Result<Pla
                 offset,
             });
             offset = offset
-                .checked_add(config.segment_bytes)
+                .checked_add(segment_bytes)
                 .ok_or(Error::InvalidConfiguration)?;
         }
-        let metadata = (config.limits.metadata_entries.get() / workers).max(1);
-        max_snapshot = max_snapshot.max(crate::store::checkpoint::checkpoint_budget(
-            workers,
-            count as usize,
-            pages,
-            metadata,
-            TYPICAL_DESCRIPTOR_STRINGS,
-        ));
+        max_snapshot = max_snapshot.max(snapshot_bytes(config, workers, count, pages));
         plans.push(WorkerDevices {
             placements,
             disk_groups,
@@ -603,20 +656,11 @@ fn plan(mut devices: Vec<Device>, config: &Config, workers: usize) -> Result<Pla
             page_entries: pages,
         });
     }
-    // Size from the discovered capacity so a full cache's cut is both written
-    // and recovered; an operator-configured larger budget always wins.
-    let checkpoint_bytes = max_snapshot
-        .min(MAX_CHECKPOINT)
-        .max(config.checkpoint_bytes.get());
-    if max_snapshot > checkpoint_bytes {
-        eprintln!(
-            "racer: checkpoint budget capped at {checkpoint_bytes}; full-cache demand={max_snapshot}; cuts beyond the budget will be skipped and the cache will start cold after a restart"
-        );
-    }
+    let checkpoint_bytes = checkpoint_bytes(config, max_snapshot);
     eprintln!(
         "racer: raw-device storage devices={} workers={workers} segments={usable} segment_bytes={}",
         devices.len(),
-        config.segment_bytes
+        segment_bytes
     );
     Ok(Plan {
         workers: plans,
@@ -635,7 +679,7 @@ fn lcm(a: u64, b: u64) -> Result<u64> {
 #[cfg(test)]
 pub(super) fn recovery_layout_fixture() -> Vec<crate::store::checkpoint::CheckpointGeometry> {
     let c = crate::test_support::cluster::config(false);
-    let bytes = 6 * c.segment_bytes + 2 * GUARD_BYTES;
+    let bytes = 6 * c.segment_bytes.unwrap() + 2 * GUARD_BYTES;
     let devices: Vec<_> = ["cache-a", "cache-b"]
         .into_iter()
         .map(|id| Device {
@@ -651,8 +695,8 @@ pub(super) fn recovery_layout_fixture() -> Vec<crate::store::checkpoint::Checkpo
         .map(|worker| {
             assert_eq!(worker.placements.len(), 6);
             let mut geometry = crate::store::checkpoint::CheckpointGeometry::new(
-                6 * c.segment_bytes,
-                c.segment_bytes,
+                6 * c.segment_bytes.unwrap(),
+                c.segment_bytes.unwrap(),
                 6,
                 worker.alignment,
             )
@@ -850,7 +894,7 @@ mod tests {
     #[test]
     fn split_sorted_devices_preserves_remainders_and_shared_claims() {
         let c = config();
-        let s = c.segment_bytes;
+        let s = c.segment_bytes.unwrap();
         let p = plan(vec![device("z", 6, s), device("a", 5, s)], &c, 3).unwrap();
         assert_eq!(
             p.workers
@@ -894,7 +938,7 @@ mod tests {
             c.validate().unwrap();
             plan(
                 (0..5)
-                    .map(|i| device(&format!("disk-{i}"), 100, c.segment_bytes))
+                    .map(|i| device(&format!("disk-{i}"), 100, segment_bytes(&c)))
                     .collect(),
                 &c,
                 c.io_workers.unwrap(),
@@ -920,7 +964,7 @@ mod tests {
     #[test]
     fn disk_usage_shared_device_plan_exports_each_assigned_segment_once() {
         let c = config();
-        let s = c.segment_bytes;
+        let s = c.segment_bytes.unwrap();
         let p = plan(vec![device("z", 6, s), device("a", 5, s)], &c, 3).unwrap();
         let metrics = crate::telemetry::Metrics::for_workers(3).unwrap();
         for (worker, metric) in p.workers.iter().zip(&metrics) {
@@ -970,7 +1014,7 @@ mod tests {
     #[test]
     fn layout_binds_stable_id_size_and_offset_not_fd() {
         let c = config();
-        let s = c.segment_bytes;
+        let s = c.segment_bytes.unwrap();
         let digest = |id, count| plan(vec![device(id, count, s)], &c, 1).unwrap().workers[0].digest;
         assert_eq!(digest("a", 8), digest("a", 8));
         assert_ne!(digest("a", 8), digest("b", 8));
@@ -984,7 +1028,7 @@ mod tests {
             plan(vec![resized], &c, 1).unwrap().workers[0].digest
         );
         let mut changed = config();
-        changed.segment_bytes /= 2;
+        changed.segment_bytes = changed.segment_bytes.map(|s| s / 2);
         assert_ne!(
             original,
             plan(vec![device("a", 8, s)], &changed, 1).unwrap().workers[0].digest
@@ -1021,8 +1065,15 @@ mod tests {
         }
         assert!(guarded_capacity(2 * GUARD_BYTES + s + 1, s, a).is_err());
         let c = config();
-        assert!(plan(vec![device("a", 8, c.segment_bytes)], &c, usize::MAX).is_err());
-        assert!(plan(vec![device("a", 8, c.segment_bytes)], &c, 0).is_err());
+        assert!(
+            plan(
+                vec![device("a", 8, c.segment_bytes.unwrap())],
+                &c,
+                usize::MAX
+            )
+            .is_err()
+        );
+        assert!(plan(vec![device("a", 8, c.segment_bytes.unwrap())], &c, 0).is_err());
         assert_eq!(lcm(6, 8).unwrap(), 24);
         assert!(lcm(u64::MAX, 2).is_err());
     }
@@ -1030,7 +1081,7 @@ mod tests {
     #[test]
     fn every_worker_stays_inside_each_devices_guards_and_digest() {
         let c = config();
-        let s = c.segment_bytes;
+        let s = c.segment_bytes.unwrap();
         let devices = vec![device("a", 5, s), device("b", 6, s)];
         let files: Vec<_> = devices
             .iter()
@@ -1065,7 +1116,7 @@ mod tests {
     #[test]
     fn combined_alignment_applies_to_all_workers_and_devices() {
         let c = config();
-        let s = c.segment_bytes;
+        let s = c.segment_bytes.unwrap();
         let a = device("a", 5, s);
         let mut b = device("b", 6, s);
         b.alignment = Alignment::new(8192, 8192, 8192).unwrap();
@@ -1157,9 +1208,35 @@ mod tests {
     }
 
     #[test]
+    fn unset_sizes_use_device_defaults() {
+        let mut c = config();
+        c.segment_bytes = None;
+        c.disk_page_entries = None;
+        c.checkpoint_bytes = None;
+        assert_eq!(segment_bytes(&c), RECOMMENDED_SEGMENT_BYTES);
+        let p = plan(vec![device("a", 8, RECOMMENDED_SEGMENT_BYTES)], &c, 2).unwrap();
+        assert_eq!(p.workers[0].placements.len(), 4);
+        // Two usable 1 GiB segments hold far fewer pages than the default floor.
+        assert_eq!(p.workers[0].page_entries, DEFAULT_DISK_PAGE_ENTRIES / 2);
+        assert!(p.checkpoint_bytes >= DEFAULT_CHECKPOINT_BYTES);
+        c.disk_page_entries = std::num::NonZeroUsize::new(1);
+        assert_eq!(
+            page_entries(&c, 0, 2, 4, RECOMMENDED_SEGMENT_BYTES, 1 << 24),
+            2 * 64
+        );
+        assert_eq!(
+            page_entries(&c, 0, 0, 0, RECOMMENDED_SEGMENT_BYTES, 1 << 24),
+            1
+        );
+        c.checkpoint_bytes = std::num::NonZeroUsize::new(1);
+        assert_eq!(checkpoint_bytes(&c, 10), 10);
+        assert_eq!(checkpoint_bytes(&c, usize::MAX), MAX_CHECKPOINT);
+    }
+
+    #[test]
     fn empty_too_small_invalid_and_missing_selectors_fall_back() {
         let mut c = config();
-        let s = c.segment_bytes;
+        let s = c.segment_bytes.unwrap();
         assert!(plan(Vec::new(), &c, 1).is_err());
         assert!(plan(vec![device("a", 2, s)], &c, 1).is_err());
         assert!(plan(vec![device("a", 5, s)], &c, 2).is_err());
@@ -1182,8 +1259,8 @@ mod tests {
     #[test]
     fn sizing_uses_capacity_or_configured_share_and_caps_checkpoint_memory() {
         let mut c = config();
-        c.disk_page_entries = std::num::NonZeroUsize::new(1).unwrap();
-        let s = c.segment_bytes;
+        c.disk_page_entries = Some(std::num::NonZeroUsize::new(1).unwrap());
+        let s = c.segment_bytes.unwrap();
         let p = plan(vec![device("a", 9, s)], &c, 2).unwrap();
         let record = p.workers[0]
             .alignment
@@ -1197,22 +1274,22 @@ mod tests {
             p.workers[0].page_entries as u64,
             (5 - c.free_segment_reserve as u64) * (s / record)
         );
-        c.disk_page_entries = std::num::NonZeroUsize::new(100_000).unwrap();
+        c.disk_page_entries = Some(std::num::NonZeroUsize::new(100_000).unwrap());
         let p = plan(vec![device("a", 9, s)], &c, 2).unwrap();
         assert_eq!(p.workers[0].page_entries, 50_000);
-        assert!(p.checkpoint_bytes >= c.checkpoint_bytes.get());
+        assert!(p.checkpoint_bytes >= c.checkpoint_bytes.unwrap().get());
         assert!(p.checkpoint_bytes <= MAX_CHECKPOINT);
-        c.slab_bytes = 1;
+        c.slab_bytes = Some(1);
         assert!(plan(vec![device("a", 9, s)], &c, 2).is_ok());
     }
 
     #[test]
     fn checkpoint_budget_scales_with_device_capacity() {
         let mut c = config();
-        c.segment_bytes = 64 * 1024 * 1024;
-        c.disk_page_entries = std::num::NonZeroUsize::new(1).unwrap();
-        c.checkpoint_bytes = std::num::NonZeroUsize::new(64 * 1024 * 1024).unwrap();
-        let s = c.segment_bytes;
+        c.segment_bytes = Some(64 * 1024 * 1024);
+        c.disk_page_entries = Some(std::num::NonZeroUsize::new(1).unwrap());
+        c.checkpoint_bytes = Some(std::num::NonZeroUsize::new(64 * 1024 * 1024).unwrap());
+        let s = c.segment_bytes.unwrap();
         let workers = 86;
         // 8 x 3.84 TB NVMe at 64 MiB segments: about 457k segments.
         let large: Vec<_> = (0..8)
@@ -1236,8 +1313,8 @@ mod tests {
 
         // Small devices keep the configured seed; a larger operator value wins.
         let small = plan(vec![device("a", 9, s)], &c, 2).unwrap();
-        assert_eq!(small.checkpoint_bytes, c.checkpoint_bytes.get());
-        c.checkpoint_bytes = std::num::NonZeroUsize::new(MAX_CHECKPOINT * 2).unwrap();
+        assert_eq!(small.checkpoint_bytes, c.checkpoint_bytes.unwrap().get());
+        c.checkpoint_bytes = Some(std::num::NonZeroUsize::new(MAX_CHECKPOINT * 2).unwrap());
         let p = plan(vec![device("a", 9, s)], &c, 2).unwrap();
         assert_eq!(p.checkpoint_bytes, MAX_CHECKPOINT * 2);
     }

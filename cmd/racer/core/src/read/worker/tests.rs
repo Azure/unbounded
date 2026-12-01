@@ -310,7 +310,6 @@ fn window_config(now: Instant, end: u64) -> WindowConfig {
         window_pages: end as usize,
         sealed: false,
         passthrough: false,
-        spill: 0,
         budget: PageBudget::Client {
             deadline: now + Duration::from_secs(60),
         },
@@ -1048,15 +1047,8 @@ fn answer(
                     ok: false,
                     started: false,
                 }),
-                window::Effect::Hold { id, .. } => Some(window::Input::Held {
-                    id,
-                    result: Err(Error::Unavailable),
-                }),
-                window::Effect::SpillFill { id, .. } => {
-                    Some(window::Input::SpillFilled { id, ok: false })
-                }
                 window::Effect::Fetch { .. } => panic!("the core routes fetches"),
-                window::Effect::Release(_) | window::Effect::Discard(_) => None,
+                window::Effect::Discard(_) => None,
             };
             if let Some(input) = input {
                 let _ = c.on_window(window, input, true, now, &mut o);

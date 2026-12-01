@@ -29,7 +29,6 @@ use std::time::Instant;
 
 pub mod forwarding;
 pub mod protocol;
-pub mod receive;
 pub mod server;
 pub mod subscriptions;
 pub mod transport;
@@ -61,9 +60,8 @@ impl<'a> PageTiming<'a> {
             completed: 0,
         }
     }
-    fn enable(&mut self, request: &PeerRequest, plan: TransportPlan, opaque: bool) {
-        self.active = !opaque
-            && matches!(plan, TransportPlan::Http)
+    fn enable(&mut self, request: &PeerRequest, plan: TransportPlan) {
+        self.active = matches!(plan, TransportPlan::Http)
             && request.route.visited.len() == 1
             && matches!(request.operation, protocol::Operation::Page { .. });
         self.begin();
@@ -395,21 +393,6 @@ impl Relay {
         scope: &'a RequestScope,
     ) -> Operation<'a, SignedResponse> {
         Box::pin(async move {
-            match self.forward_inner(request, membership, None, scope).await? {
-                transport::RelayResponse::Complete(response) => Ok(response),
-                _ => Err(Error::Internal),
-            }
-        })
-    }
-
-    pub(crate) fn forward_inner<'a>(
-        &'a self,
-        request: VerifiedRequest,
-        membership: std::sync::Arc<crate::topology::Membership>,
-        relay: Option<Rc<flow_control::Charge<AdmissionPolicy>>>,
-        scope: &'a RequestScope,
-    ) -> Operation<'a, transport::RelayResponse> {
-        Box::pin(async move {
             let scope = request_scope(request.request(), scope)?;
             check_membership(request.request(), &membership)?;
             let network = &self.network;
@@ -423,10 +406,7 @@ impl Relay {
             if remaining_links == Err(racer_core::route::RouteFault::Invalid) {
                 return Err(Error::InvalidRequest);
             }
-            let reservation = match relay.as_ref() {
-                Some(reservation) => reservation.clone(),
-                None => Rc::new(self.admission.reserve(None, ResourceClass::Relay, 1)?),
-            };
+            let _reservation = self.admission.reserve(None, ResourceClass::Relay, 1)?;
             // A destination this node holds silent fails at once:
             // signed `Unavailable`, as for no route.
             if self.paths.link_health().silent(&budget.destination) {
@@ -444,7 +424,6 @@ impl Relay {
                 .unwrap_or(request.origin())
                 .node()
                 .clone();
-            let binding = request.binding().clone();
             let mut visited = budget.visited.clone();
             visited.push(network.local.clone());
             let remaining_links = remaining_links?;
@@ -463,40 +442,16 @@ impl Relay {
                 .append_request(request, next, outbound_budget)?;
             let response = self
                 .transport
-                .exchange_inner(
-                    outbound,
-                    membership,
-                    relay.is_some().then(|| reservation.clone()),
-                    &scope,
-                )
+                .exchange_inner(outbound, membership, &scope)
                 .await?;
             scope.check()?;
-            // The exchange verified every proof against `binding`; only append.
+            // The exchange verified every proof against the binding; only append.
             match response {
-                transport::RelayResponse::Complete(response) => self
-                    .forwarding
-                    .append_response(response, &previous)
-                    .map(transport::RelayResponse::Complete),
+                transport::RelayResponse::Complete(response) => {
+                    self.forwarding.append_response(response, &previous)
+                }
                 // A relay never asks for landing.
                 transport::RelayResponse::Landed(_) => Err(Error::Internal),
-                transport::RelayResponse::Http {
-                    authentication,
-                    connection,
-                    length,
-                    overflow,
-                } => {
-                    let authentication = self.forwarding.forward_opaque_verified(
-                        authentication,
-                        &binding,
-                        &previous,
-                    )?;
-                    Ok(transport::RelayResponse::Http {
-                        authentication,
-                        connection,
-                        length,
-                        overflow,
-                    })
-                }
             }
         })
     }
@@ -727,10 +682,9 @@ impl Requester {
         }
     }
 }
-/// Owned signed-envelope exchange shared by requesters and opaque relays.
+/// Owned signed-envelope exchange shared by requesters and relays.
 /// Receiving a signed response does not authenticate it: callers must verify it
 /// against their retained request binding before use or reverse forwarding.
-/// Requesters handle both complete and opaque I/O.
 ///
 /// ```no_run
 /// use racer::{error::Result, peer::{Requester,
@@ -785,15 +739,7 @@ impl Requester {
             let (signed, _binding) = forwarding.sign_request_to(request, &next)?;
             let mut timing = PageTiming::new(metrics, scope.clock().clone());
             let response = self
-                .exchange_inner_mode(
-                    signed,
-                    membership,
-                    None,
-                    &scope,
-                    true,
-                    Some(&mut timing),
-                    None,
-                )
+                .exchange_inner_mode(signed, membership, &scope, true, Some(&mut timing), None)
                 .await?;
             let transport::RelayResponse::Complete(response) = response else {
                 return Err(Error::Internal);
@@ -926,7 +872,6 @@ impl Requester {
                 .exchange_inner_mode(
                     signed,
                     membership,
-                    None,
                     &scope,
                     false,
                     Some(&mut timing),
@@ -940,7 +885,6 @@ impl Requester {
                     scope.check()?;
                     return Ok(Delivered::Landed(landed));
                 }
-                transport::RelayResponse::Http { .. } => return Err(Error::Internal),
             };
             scope.check()?;
             timing.success(&response);
@@ -967,10 +911,7 @@ impl Requester {
         scope: &'a RequestScope,
     ) -> Operation<'a, VerifiedResponse> {
         Box::pin(async move {
-            match self
-                .exchange_inner(request, membership, None, scope)
-                .await?
-            {
+            match self.exchange_inner(request, membership, scope).await? {
                 transport::RelayResponse::Complete(response) => Ok(response),
                 _ => Err(Error::Internal),
             }
@@ -990,17 +931,14 @@ impl Requester {
         &'a self,
         request: SignedRequest,
         membership: std::sync::Arc<crate::topology::Membership>,
-        relay: Option<Rc<flow_control::Charge<AdmissionPolicy>>>,
         scope: &'a RequestScope,
     ) -> Operation<'a, transport::VerifiedExchange> {
-        self.exchange_inner_mode(request, membership, relay, scope, false, None, None)
+        self.exchange_inner_mode(request, membership, scope, false, None, None)
     }
-    #[allow(clippy::too_many_arguments)] // Keep transport, routing, and landing inputs explicit.
     fn exchange_inner_mode<'a>(
         &'a self,
         request: SignedRequest,
         membership: std::sync::Arc<crate::topology::Membership>,
-        relay: Option<Rc<flow_control::Charge<AdmissionPolicy>>>,
         scope: &'a RequestScope,
         direct_http: bool,
         timing: Option<&'a mut PageTiming<'_>>,
@@ -1080,7 +1018,6 @@ impl Requester {
                 }
                 _ => None,
             };
-            let receive_permit = transfers.admit_receive(&request.request, &scope).await?;
             let probe = health.acquire(&next)?;
             let sent = scope.clock().now();
             let permit = match paths.peer_admission.as_ref().map(|a| a.acquire(&next)) {
@@ -1100,9 +1037,7 @@ impl Requester {
                     request,
                     plan,
                     Some(membership.clone()),
-                    relay,
                     permit.clone(),
-                    receive_permit,
                     socket_failure.clone(),
                     timing,
                     landing,
@@ -1133,7 +1068,6 @@ impl Requester {
                 Ok(transport::RelayResponse::Landed(_)) => {
                     route::Exchange::Complete { overloaded: false }
                 }
-                Ok(_) => route::Exchange::Streaming,
                 Err(error) => route::Exchange::Failed {
                     fault: error.fault(),
                     socket_failure: socket_failure.get(),
@@ -1196,30 +1130,6 @@ impl Requester {
                     binding,
                 )?;
                 Ok(transport::RelayResponse::Landed(landed))
-            }
-            transport::RelayResponse::Http {
-                authentication,
-                mut connection,
-                length,
-                overflow,
-            } => {
-                let authentication = forwarding
-                    .verify_opaque_async(authentication, length, binding, scope)
-                    .await?;
-                // All Racer outcomes use HTTP 200. Inspect the authenticated
-                // outcome, exactly as the materialized path does, not HTTP status.
-                connection.state_mut().exchange.verified_response(
-                    crate::peer::protocol::field(
-                        &authentication.authentication().original.head,
-                        "racer-outcome",
-                    )? != "overloaded",
-                );
-                Ok(transport::RelayResponse::Http {
-                    authentication,
-                    connection,
-                    length,
-                    overflow,
-                })
             }
         }
     }

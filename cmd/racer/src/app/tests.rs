@@ -408,7 +408,7 @@ impl ControlFixture {
         config.service_account_token = directory.join("token");
         config.identity_directory = directory.join("identity");
         config.slab_directory = directory.join("slabs");
-        config.slab_bytes = 256 * 1024 * 1024;
+        config.slab_bytes = Some(256 * 1024 * 1024);
         config.limits.range_window_pages = NonZeroUsize::new(2).unwrap();
         config.limits.connections_per_neighbor = NonZeroUsize::new(2).unwrap();
         config.limits.queue_entries = NonZeroUsize::new(64).unwrap();
@@ -749,7 +749,7 @@ fn worker_sizing_reports_specific_resource_floor() {
         "client_connections",
         "outbound_connections",
         "registered_bytes",
-        "pipes",
+        "relay_transfers",
         "placement_cache_bytes",
     ] {
         let mut limits = base.clone();
@@ -763,10 +763,10 @@ fn worker_sizing_reports_specific_resource_floor() {
             "outbound_connections" => &mut limits.outbound_connections,
             "registered_bytes" => &mut limits.registered_bytes,
             "placement_cache_bytes" => &mut limits.placement_cache_bytes,
-            _ => &mut limits.pipes,
+            _ => &mut limits.relay_transfers,
         };
         *value = NonZeroUsize::new(1).unwrap();
-        let workers = if dimension == "pipes" { 2 } else { 1 };
+        let workers = if dimension == "relay_transfers" { 2 } else { 1 };
         let rdma = dimension == "registered_bytes";
         // One client connection leaves no control slot.
         let cause = if dimension == "client_connections" {
@@ -880,6 +880,128 @@ fn worker_sizing_rejects_below_half_and_reports_limiting_resource() {
     for floor in [1, 2, 3] {
         assert!(stderr.contains(&format!("stage=worker-sizing io_workers={floor} limiting_resource=queue_entries error=InvalidConfiguration")), "{stderr}");
     }
+}
+
+/// Limits at exactly the node-wide floors partition; one less byte or slot fails
+/// on the dimension that was short.
+#[test]
+fn worker_floors_match_partition_checks() {
+    let workers = 4;
+    let (mut node, _) = queue_limited_plan(workers, workers);
+    let floors = worker_floors(&node, workers as u64, false);
+    let size = |value: u64| NonZeroUsize::new(value as usize).unwrap();
+    node.plaintext_bytes = size(floors.plaintext_bytes);
+    node.ciphertext_bytes = size(floors.ciphertext_bytes);
+    node.dirty_bytes = size(floors.dirty_bytes);
+    node.request_context_bytes = size(floors.request_context_bytes);
+    node.placement_cache_bytes = size(floors.placement_cache_bytes);
+    node.path_cache_bytes = size(floors.path_cache_bytes);
+    node.registered_bytes = size(floors.registered_bytes);
+    node.client_connections = size(floors.client_connections);
+    node.peer_connections = size(floors.peer_connections);
+    node.outbound_connections = size(floors.outbound_connections);
+    partition_limits_with_cause(&node, workers, true).unwrap();
+    for (dimension, short) in [
+        ("plaintext_bytes", {
+            let mut l = node.clone();
+            l.plaintext_bytes = size(floors.plaintext_bytes - 1);
+            l
+        }),
+        ("ciphertext_bytes", {
+            let mut l = node.clone();
+            l.ciphertext_bytes = size(floors.ciphertext_bytes - 1);
+            l
+        }),
+        ("dirty_bytes", {
+            let mut l = node.clone();
+            l.dirty_bytes = size(floors.dirty_bytes - 1);
+            l
+        }),
+        ("request_context_bytes", {
+            let mut l = node.clone();
+            l.request_context_bytes = size(floors.request_context_bytes - 1);
+            l
+        }),
+        ("placement_cache_bytes", {
+            let mut l = node.clone();
+            l.placement_cache_bytes = size(floors.placement_cache_bytes - 1);
+            l
+        }),
+        ("registered_bytes", {
+            let mut l = node.clone();
+            l.registered_bytes = size(floors.registered_bytes - 1);
+            l
+        }),
+        ("outbound_connections", {
+            let mut l = node.clone();
+            l.outbound_connections = size(floors.outbound_connections - 1);
+            l
+        }),
+        ("control_connections", {
+            let mut l = node.clone();
+            l.client_connections = size(floors.client_connections - 1);
+            l
+        }),
+    ] {
+        assert_eq!(
+            partition_limits_with_cause(&short, workers, true)
+                .err()
+                .map(|(d, _)| d),
+            Some(dimension)
+        );
+    }
+    // Profiling raises the request-context floor to what sizing requires.
+    let profiling = worker_floors(&node, workers as u64, true);
+    assert!(profiling.request_context_bytes > floors.request_context_bytes);
+    let mut plan = queue_limited_plan(workers, workers).1;
+    node.queue_entries = NonZeroUsize::new(
+        workers
+            * (crate::telemetry::CONTROL_SLOTS
+                + crate::telemetry::primitives::server::BINARY_CONTROL_SLOTS
+                + 2),
+    )
+    .unwrap();
+    node.request_context_bytes = size(profiling.request_context_bytes);
+    size_workers_policy(&node, &mut plan, false, true, true).unwrap();
+    node.request_context_bytes = size(profiling.request_context_bytes - 1);
+    assert!(size_workers_policy(&node, &mut plan, false, true, true).is_err());
+}
+
+/// Fitting defaults to a small node keeps every planned worker funded.
+#[test]
+fn fitted_defaults_keep_every_planned_worker() {
+    let workers = 8;
+    let mut config = Config::from_lookup(|name| {
+        Ok(match name {
+            "RACER_CLUSTER_ID" => Some("00000000-0000-4000-8000-000000000001".into()),
+            "RACER_CONTROL_ENDPOINT" => Some("https://control.example".into()),
+            "RACER_ENABLE_RDMA" => Some("false".into()),
+            _ => None,
+        })
+    })
+    .unwrap();
+    let unset = config.scaled_limits;
+    config.scale_limits(workers).unwrap();
+    let floors = worker_floors(&config.limits, workers as u64, false);
+    let cap = crate::sizing::MemoryCap {
+        bytes: Some(1024 * 1024 * 1024),
+        source: crate::sizing::CapSource::Cgroup,
+    };
+    let fitted = crate::sizing::fit(
+        &mut config.limits,
+        &unset,
+        workers,
+        false,
+        &floors,
+        cap,
+        4096,
+    )
+    .unwrap();
+    assert!(fitted.memory.is_some() && fitted.descriptors.is_some());
+    assert!(crate::fd_limit::required(&config.limits, workers) <= 4096);
+    let mut plan = queue_limited_plan(workers, workers).1;
+    size_workers_policy(&config.limits, &mut plan, false, false, false).unwrap();
+    assert_eq!(plan.pairs.len(), workers);
 }
 
 #[test]
@@ -4100,64 +4222,6 @@ fn disabled_rdma_turn_does_not_refresh_inventory() {
     app.poll_native(&mut Context::from_waker(futures::task::noop_waker_ref()))
         .unwrap();
     assert_eq!(app.inventory_generation, generation);
-}
-
-#[test]
-fn receive_gate_two_workers_share_capacity_and_wake_expiry_without_cqe() {
-    use futures::Stream;
-    use futures::stream::FuturesUnordered;
-    let clock = racer_io::SimClock::new(919);
-    let sim_env = clock.ctx(0);
-    let env = racer_io::Env::new(racer_io::Driver::Uring, sim_env.clone());
-    let sim_ctx = sim_env.clone();
-    let mut config = crate::test_support::cluster::config(false);
-    config.peer_receive.active = 1;
-    config.peer_receive.wait = Duration::from_millis(10);
-    let node =
-        Arc::new(NodeState::new(vec![WorkerId(0), WorkerId(1)], 16, sim_ctx.clone()).unwrap());
-    let (mut first, _, _) = local_worker(&env, &config, &node, 0);
-    let (second, _, _) = local_worker(&env, &config, &node, 1);
-    let gate = node.peer_receive.get().unwrap().clone();
-    assert!(Arc::ptr_eq(&gate, second.node.peer_receive.get().unwrap()));
-    let scope = crate::runtime::RequestScope::on(
-        &sim_ctx.clock,
-        crate::model::RequestId([19; 16]),
-        sim_ctx.clock.now() + Duration::from_secs(1),
-    )
-    .unwrap();
-    let permit = futures::executor::block_on(gate.acquire(&first.runtime.admission, &scope))
-        .unwrap()
-        .unwrap();
-    let pending = async { gate.acquire(&second.runtime.admission, &scope).await };
-    let mut children = FuturesUnordered::new();
-    children.push(Box::pin(pending));
-    let mut cx = Context::from_waker(futures::task::noop_waker_ref());
-    assert!(
-        std::pin::Pin::new(&mut children)
-            .poll_next(&mut cx)
-            .is_pending()
-    );
-    first.started = true;
-    first.stopping = true;
-    clock.advance(Duration::from_millis(11));
-    first.poll_budgeted(&mut cx, 0).unwrap();
-    assert!(
-        std::pin::Pin::new(&mut children)
-            .poll_next(&mut cx)
-            .is_pending()
-    );
-    first.poll_budgeted(&mut cx, 64).unwrap();
-    assert!(matches!(
-        std::pin::Pin::new(&mut children).poll_next(&mut cx),
-        Poll::Ready(Some(Err(Error::DeadlineExceeded)))
-    ));
-    drop(children);
-    drop(permit);
-    assert!(
-        futures::executor::block_on(gate.acquire(&second.runtime.admission, &scope))
-            .unwrap()
-            .is_some()
-    );
 }
 
 #[test]

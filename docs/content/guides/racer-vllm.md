@@ -228,8 +228,7 @@ kubectl cp hack/scripts/racer-vllm-bench.sh vllm:/models/racer-vllm-bench.sh
 kubectl exec vllm -- \
   racer-vllm-fetch racer://models/llama/Llama-3.1-8B-Instruct /models/llama
 kubectl exec vllm -- env \
-  TP=1 OUT=/models/bench/results.csv \
-  RANGE_WINDOW_PAGES=4 GPU_STAGING_BYTES=268435456 \
+  TP=1 OUT=/models/bench/results.csv LABEL=baseline \
   RACER_METRICS_URL=http://<dataplane-pod-ip>:9090/metrics \
   bash /models/racer-vllm-bench.sh /models/llama --max-model-len 4096
 kubectl cp vllm:/models/bench ./bench
@@ -254,11 +253,10 @@ load lines to wait for. With `{"tensor_device": "cpu"}` in `EXTRA_CONFIG`,
 | `WARMUP` | `1` | Runs of the first combination before the matrix, recorded with `phase` `warmup`. |
 | `TIMEOUT` | `3600` | Seconds to wait for one load. |
 | `PAUSE` | `5` | Seconds to wait after vLLM stops, so its GPU memory is freed. |
-| `OUT` | `racer-vllm-bench.csv` | CSV file. Rows are appended, so runs with other dataplane settings can share it. |
+| `OUT` | `racer-vllm-bench.csv` | CSV file. Rows are appended, so runs with other dataplane settings can share it. The script stops if the file has other columns, such as one from an older version of the script. |
 | `LOG_DIR` | `OUT` without `.csv`, plus `-logs` | Per-run directories. |
 | `RACER_METRICS_URL` | none | The dataplane's `/metrics` URL. Without it, the `dp_*` columns are empty. |
-| `LABEL` | none | Free-form text for the `label` column. |
-| `RANGE_WINDOW_PAGES`, `GPU_STAGING_BYTES` | none | The dataplane's `RACER_RANGE_WINDOW_PAGES` and `RACER_GPU_STAGING_BYTES`, written to each row. They are labels only. |
+| `LABEL` | none | Free-form text for the `label` column, such as the `racer-settings` values of the run. |
 
 For `RACER_METRICS_URL`, use the IP of the `racer-*` dataplane pod on the vLLM
 pod's node (`kubectl -n unbounded-system get pods -o wide --field-selector
@@ -268,29 +266,27 @@ Leave it unset if a network policy blocks the port.
 
 ### Change Dataplane Settings
 
-`RACER_RANGE_WINDOW_PAGES` and `RACER_GPU_STAGING_BYTES` are dataplane
-settings, so the script cannot change them from the vLLM pod. Change them in
-`racer-settings` between invocations, wait for the dataplane to restart, and
-run the script again with labels that match:
+The dataplane sizes its read window, its memory budgets, and its GPU staging
+memory by itself. They are not settings, so there is nothing to tune for them.
+The settings in `racer-settings`, such as `RACER_ENABLE_GPU`, cannot be
+changed from the vLLM pod. Change them between invocations, wait for the
+dataplane to restart, and run the script again with a `LABEL` that matches:
 
 ```bash
 kubectl -n unbounded-system patch configmap racer-settings --type merge \
-  -p '{"data":{"RACER_RANGE_WINDOW_PAGES":"8","RACER_GPU_STAGING_BYTES":"1073741824"}}'
+  -p '{"data":{"RACER_ENABLE_GPU":"true"}}'
 kubectl -n unbounded-system rollout status daemonset/racer
 ```
 
 A restarted dataplane pod may have a new IP, so check `RACER_METRICS_URL`. It
-also starts with an empty memory cache, so keep `WARMUP` at 1 or more. Each
-I/O worker's share of `RACER_PLAINTEXT_BYTES` and `RACER_CIPHERTEXT_BYTES`
-must still hold the window plus one page; see
-[GPU reads]({{< relref "reference/racer" >}}#gpu-reads).
+also starts with an empty memory cache, so keep `WARMUP` at 1 or more.
 
 ### Columns
 
 | Column | Meaning |
 |---|---|
 | `started` | UTC start time of the run. |
-| `label`, `range_window_pages`, `gpu_staging_bytes` | The `LABEL`, `RANGE_WINDOW_PAGES`, and `GPU_STAGING_BYTES` labels. |
+| `label` | The `LABEL` text. |
 | `phase` | `warmup` or `measure`. Compare `measure` rows only. |
 | `concurrency`, `staging_bytes`, `use_vmm` | The loader settings of the run. `staging_bytes` is in bytes. |
 | `status` | `ok`, `exited` if vLLM exited before every rank loaded, or `timeout`. The end of `vllm.log` is printed for the last two. |
@@ -328,22 +324,18 @@ A validation run loaded a 475.24 GiB checkpoint with a tensor parallel size of
 ### Tuning Table
 
 Record measured `measure` rows here. Cells marked "to be measured" have no
-result yet. Window pages is `RACER_RANGE_WINDOW_PAGES` and GPU staging is
-`RACER_GPU_STAGING_BYTES`; their defaults are 4 pages and 256 MiB.
+result yet.
 
-| `concurrency` | `staging_bytes` | `use_vmm` | Window pages | GPU staging | Aggregate GiB/s | Per-rank GiB/s | Peak GPU MiB | Delivery mix |
-|---|---|---|---|---|---|---|---|---|
-| 2 | not recorded | false | not recorded | not recorded | 11.93 | 3.01 to 3.48 | not recorded | not recorded |
-| 2 | 256 MiB | true | 4 | 256 MiB | to be measured | to be measured | to be measured | to be measured |
-| 4 | 256 MiB | true | 4 | 256 MiB | to be measured | to be measured | to be measured | to be measured |
-| 8 | 256 MiB | true | 4 | 256 MiB | to be measured | to be measured | to be measured | to be measured |
-| 4 | 512 MiB | true | 4 | 256 MiB | to be measured | to be measured | to be measured | to be measured |
-| 4 | 1 GiB | true | 4 | 256 MiB | to be measured | to be measured | to be measured | to be measured |
-| 8 | 1 GiB | true | 4 | 256 MiB | to be measured | to be measured | to be measured | to be measured |
-| 4 | 256 MiB | false | 4 | 256 MiB | to be measured | to be measured | to be measured | to be measured |
-| 4 | 1 GiB | true | 8 | 256 MiB | to be measured | to be measured | to be measured | to be measured |
-| 4 | 1 GiB | true | 8 | 1 GiB | to be measured | to be measured | to be measured | to be measured |
-| 8 | 1 GiB | true | 8 | 1 GiB | to be measured | to be measured | to be measured | to be measured |
+| `concurrency` | `staging_bytes` | `use_vmm` | Aggregate GiB/s | Per-rank GiB/s | Peak GPU MiB | Delivery mix |
+|---|---|---|---|---|---|---|
+| 2 | not recorded | false | 11.93 | 3.01 to 3.48 | not recorded | not recorded |
+| 2 | 256 MiB | true | to be measured | to be measured | to be measured | to be measured |
+| 4 | 256 MiB | true | to be measured | to be measured | to be measured | to be measured |
+| 8 | 256 MiB | true | to be measured | to be measured | to be measured | to be measured |
+| 4 | 512 MiB | true | to be measured | to be measured | to be measured | to be measured |
+| 4 | 1 GiB | true | to be measured | to be measured | to be measured | to be measured |
+| 8 | 1 GiB | true | to be measured | to be measured | to be measured | to be measured |
+| 4 | 256 MiB | false | to be measured | to be measured | to be measured | to be measured |
 
 ### Harmful Combinations
 
@@ -363,12 +355,10 @@ result yet. Window pages is `RACER_RANGE_WINDOW_PAGES` and GPU staging is
   `concurrency` pinned host buffers of `staging_bytes` (`peak_host_mib`). With
   `use_vmm` true the loader falls back to torch memory by itself, with a
   warning, when exportable GPU memory is not available, so leave it on.
-- **`RACER_GPU_STAGING_BYTES` smaller than the slots needed.** The dataplane
-  splits it into slots of about one page. Two or more slots are kept for GPU
-  decryption, and the rest hold pages that cuFile reads from local disk. A GPU
-  read fetches up to `RACER_RANGE_WINDOW_PAGES` pages ahead, so a GPU needs
-  roughly `concurrency` times the window in free slots to keep every disk
-  read on cuFile. With fewer, `dp_gpu_staging_exhausted` grows and pages go
-  through host memory. Below two slots (about 34 MiB) the CPU decrypts every
-  page (`dp_gpu_pages_cpu_decrypt`). Raising the window without raising
-  `RACER_GPU_STAGING_BYTES` makes this worse.
+- **High `concurrency` against a fixed amount of GPU staging.** The dataplane
+  sizes its GPU staging memory by itself and splits it into slots of about one
+  page. Some slots are kept for GPU decryption, and the rest hold pages that
+  cuFile reads from local disk. Each GPU read fetches several pages ahead, so
+  more reads in flight need more free slots to keep every disk read on cuFile.
+  When slots run out, `dp_gpu_staging_exhausted` grows and pages go through
+  host memory. If it grows, lower `concurrency`.

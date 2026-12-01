@@ -110,11 +110,6 @@ impl Signatures {
     pub fn node(&self) -> &NodeId {
         self.inner.node()
     }
-    /// The same identity on another worker context.
-    #[cfg(test)]
-    pub(crate) fn with_ctx(&self, ctx: racer_io::WorkerCtx) -> Self {
-        Self::new(self.keys.clone(), self.certificates.clone(), ctx)
-    }
     /// The worker's time and entropy.
     pub fn ctx(&self) -> &racer_io::WorkerCtx {
         self.inner.ctx()
@@ -879,45 +874,6 @@ fn page_fields(
     Ok(())
 }
 
-/// Page-bearing outcomes with distinct canonical header shapes.
-#[derive(Clone, Copy)]
-enum PageOutcome {
-    Page,
-    Bootstrap,
-    Selected,
-}
-
-impl PageOutcome {
-    /// Return the signed wire spelling for this outcome.
-    fn name(self) -> &'static str {
-        match self {
-            Self::Page => "page",
-            Self::Bootstrap => "bootstrap",
-            Self::Selected => "selected",
-        }
-    }
-}
-
-/// Encode page-bearing opaque outcomes without constructing a temporary body.
-fn opaque_page_response(
-    m: &ObjectMetadata,
-    e: &PageEnvelope,
-    outcome: PageOutcome,
-    binding: &[u8; 32],
-    path: &[NodeId],
-) -> Result<MessageHead> {
-    let bootstrap = matches!(outcome, PageOutcome::Bootstrap);
-    if bootstrap && (m.length == 0 || e.page.number.0 != 0) {
-        return Err(Error::InvalidRequest);
-    }
-    let mut head = response_prefix(binding, path)?;
-    page_fields(&mut head, m, e)?;
-    if bootstrap {
-        push(&mut head, "racer-page-present", 1);
-    }
-    response_tail(&mut head, outcome.name(), u64::from(e.ciphertext_length));
-    Ok(head)
-}
 /// Exact logical agreement, rejecting unknown application fields as well as
 /// missing fields. Only the signing layer's fixed authentication fields are elided.
 pub fn agrees(actual: &MessageHead, expected: &MessageHead, ignore_route: bool) -> Result<()> {
@@ -1123,42 +1079,6 @@ fn present(head: &MessageHead, name: &str) -> Result<bool> {
         _ => Err(Error::InvalidRequest),
     }
 }
-/// Decode only the canonical signed metadata. The caller must authenticate the
-/// original and reverse proofs before exposing this head or any body bytes.
-pub(crate) fn opaque_response_head(head: &MessageHead, length: usize) -> Result<MessageHead> {
-    let outcome = field(head, "racer-outcome")?;
-    let binding = array(head, "racer-request-binding")?;
-    let path = decode_nodes(field(head, "racer-response-path")?.as_bytes())?;
-    if matches!(outcome.as_str(), "page" | "selected")
-        || (outcome == "bootstrap" && present(head, "racer-page-present")?)
-    {
-        let (metadata, envelope) = page_descriptor(head)?;
-        if length != envelope.ciphertext_length as usize {
-            return Err(Error::InvalidRequest);
-        }
-        let mut canonical = opaque_page_response(
-            &metadata,
-            &envelope,
-            match outcome.as_str() {
-                "bootstrap" => PageOutcome::Bootstrap,
-                "selected" => PageOutcome::Selected,
-                _ => PageOutcome::Page,
-            },
-            &binding,
-            &path,
-        )?;
-        if outcome == "selected" {
-            grant_fields(&mut canonical, &grant(head)?)?;
-        }
-        return Ok(canonical);
-    }
-    if length != 0 {
-        return Err(Error::InvalidRequest);
-    }
-    let response = bodyless_response(head, &outcome)?;
-    response_head(&response, &binding, &path)
-}
-
 fn bodyless_response(head: &MessageHead, outcome: &str) -> Result<PeerResponse> {
     Ok(match outcome {
         "bootstrap" => PeerResponse::Bootstrap {
@@ -1472,8 +1392,7 @@ pub(crate) mod tests {
             plaintext_length: 1,
             ciphertext_length: 17,
         };
-        let head =
-            opaque_page_response(&metadata, &envelope, PageOutcome::Page, &[0; 32], &[]).unwrap();
+        let head = landed_response_head(&metadata, &envelope, &[0; 32], &[]).unwrap();
         assert_eq!(page_descriptor(&head).unwrap().1, envelope);
         for value in [
             None,
@@ -1483,9 +1402,7 @@ pub(crate) mod tests {
             Some("4294967296"),
             Some("invalid"),
         ] {
-            let mut changed =
-                opaque_page_response(&metadata, &envelope, PageOutcome::Page, &[0; 32], &[])
-                    .unwrap();
+            let mut changed = landed_response_head(&metadata, &envelope, &[0; 32], &[]).unwrap();
             changed.headers.retain(|h| h.name != "racer-page-cipher");
             if let Some(value) = value {
                 push(&mut changed, "racer-page-cipher", value);
@@ -1654,18 +1571,7 @@ pub(crate) mod tests {
                     .map(|(n, v)| (n.to_owned(), v.as_bytes().to_vec()))
                     .collect::<Vec<_>>()
             };
-            assert_eq!(fields(&head), owned(expected.clone()), "{outcome}");
-            let opaque =
-                opaque_response_head(&head, if outcome == "empty" { 0 } else { 19 }).unwrap();
-            if outcome == "selected" {
-                // Opaque canonicalization appends grants after framing.
-                expected.drain(
-                    prefix.len() + page_fields.len()
-                        ..prefix.len() + page_fields.len() + grant_fields.len(),
-                );
-                expected.extend(grant_fields);
-            }
-            assert_eq!(fields(&opaque), owned(expected), "opaque {outcome}");
+            assert_eq!(fields(&head), owned(expected), "{outcome}");
         }
         let mut invalid = metadata.clone();
         invalid.length = 0;
@@ -1711,21 +1617,11 @@ pub(crate) mod tests {
             assert_eq!(head.headers[4].value, b"0");
         }
         let mut invalid = envelope.clone();
-        invalid.page.number = PageNumber(1);
-        assert!(matches!(
-            opaque_page_response(&metadata, &invalid, PageOutcome::Bootstrap, &[0; 32], &[]),
-            Err(Error::InvalidRequest)
-        ));
-        invalid = envelope.clone();
         invalid.ciphertext_length = 18;
-        assert!(
-            opaque_page_response(&metadata, &invalid, PageOutcome::Page, &[0; 32], &[]).is_err()
-        );
+        assert!(landed_response_head(&metadata, &invalid, &[0; 32], &[]).is_err());
         invalid = envelope;
         invalid.page.version.etag = StrongEtag::test_value("other");
-        assert!(
-            opaque_page_response(&metadata, &invalid, PageOutcome::Page, &[0; 32], &[]).is_err()
-        );
+        assert!(landed_response_head(&metadata, &invalid, &[0; 32], &[]).is_err());
         let mut page = page;
         Arc::get_mut(&mut page.inner).unwrap().fixture_pop();
         assert!(matches!(

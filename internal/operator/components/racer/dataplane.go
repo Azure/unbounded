@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -40,9 +41,9 @@ const (
 	minThreadsRDMA = minThreads + 1
 )
 
-// planDataplaneConfig creates racer-settings when it is absent, seeded
-// from the owned pre-rename racer-dataplane-config or else with defaults, and otherwise reads it. Every key is administrator payload; its
-// hash rolls the DaemonSet.
+// planDataplaneConfig creates racer-settings when it is absent, seeded from
+// the owned pre-rename racer-dataplane-config or else empty, and otherwise
+// reads it. Every key is administrator payload; its hash rolls the DaemonSet.
 func planDataplaneConfig(ctx context.Context, env *component.Env, plan *component.Plan) (*corev1.ConfigMap, error) {
 	decoded, err := env.DecodeManifestFiles(manifests.Manifests, []string{"dataplane-config.yaml"}, nil)
 	if err != nil {
@@ -98,10 +99,10 @@ func planDataplaneConfig(ctx context.Context, env *component.Env, plan *componen
 		return nil, err
 	}
 
-	// Earlier templates seeded retired keys with defaults the dataplane now
-	// rejects. Drop them and write the result back, so Pods never import the
-	// old keys through envFrom. The patch carries the observed
-	// resourceVersion, so a concurrent edit conflicts and the pass retries.
+	// Earlier templates seeded settings that are now retired. Drop them and
+	// write the result back, so Pods never import the old keys through
+	// envFrom. The patch carries the observed resourceVersion, so a
+	// concurrent edit conflicts and the pass retries.
 	if migrated, changed := migrateRetiredSettings(config.Data); changed {
 		observed := config.Data
 
@@ -250,7 +251,7 @@ func recordedStateUID(ctx context.Context, env *component.Env) (string, error) {
 
 // ValidateDataplaneOverride permits scheduling, rollout, resource, and extra
 // environment tuning, but keeps identity, credentials, and runtime wiring
-// canonical.
+// canonical. Extra RACER_* env must be settings racer-settings would accept.
 func ValidateDataplaneOverride(original, candidate *unstructured.Unstructured) error {
 	container := func(ds *unstructured.Unstructured) (map[string]any, int) {
 		var found map[string]any
@@ -305,7 +306,21 @@ func ValidateDataplaneOverride(original, candidate *unstructured.Unstructured) e
 		return err
 	}
 
+	beforeEnvs, err := containerEnv(before)
+	if err != nil {
+		return err
+	}
+
+	canonical := map[string]bool{}
+
+	for _, entry := range beforeEnvs {
+		if e, ok := entry.(map[string]any); ok {
+			canonical[fmt.Sprint(e["name"])] = true
+		}
+	}
+
 	afterEnv := map[string]any{}
+	settings := map[string]string{}
 
 	for _, entry := range afterEnvs {
 		e, ok := entry.(map[string]any)
@@ -318,16 +333,38 @@ func ValidateDataplaneOverride(original, candidate *unstructured.Unstructured) e
 			return fmt.Errorf("racer DaemonSet container dataplane env %s is set more than once; tune ConfigMap %s instead", envName, dataplaneConfigName)
 		}
 
-		if envName == workload.ControlSeatsKey {
+		// The operator reads these from the ConfigMap, so env must not
+		// disagree with it.
+		if envName == workload.ControlSeatsKey || envName == workload.NVIDIAKey {
 			return fmt.Errorf("racer DaemonSet container dataplane env %s would shadow ConfigMap %s; tune it there instead", envName, dataplaneConfigName)
 		}
 
 		afterEnv[envName] = e
+
+		if canonical[envName] || !strings.HasPrefix(envName, "RACER_") {
+			continue
+		}
+
+		if _, ok := e["valueFrom"]; ok {
+			return fmt.Errorf("racer DaemonSet container dataplane env %s must set a literal value; tune ConfigMap %s instead", envName, dataplaneConfigName)
+		}
+
+		value := ""
+
+		if raw, ok := e["value"]; ok {
+			text, isString := raw.(string)
+			if !isString {
+				return fmt.Errorf("racer DaemonSet container dataplane env %s must set a string value; tune ConfigMap %s instead", envName, dataplaneConfigName)
+			}
+
+			value = text
+		}
+
+		settings[envName] = value
 	}
 
-	beforeEnvs, err := containerEnv(before)
-	if err != nil {
-		return err
+	if problems := dataplaneConfigProblems(settings, true); len(problems) != 0 {
+		return fmt.Errorf("racer DaemonSet container dataplane env is invalid: %s; tune ConfigMap %s instead", strings.Join(problems, "; "), dataplaneConfigName)
 	}
 
 	for _, entry := range beforeEnvs {

@@ -186,12 +186,12 @@ fn disposable_loop_devices_read_only_bind_restart() {
     fs::create_dir_all(root.join("dev/disk/by-id")).unwrap();
     fs::create_dir(root.join("mounted")).unwrap();
     let mut config = crate::test_support::cluster::config(false);
-    config.segment_bytes = 32 * 1024 * 1024;
+    config.segment_bytes = Some(32 * 1024 * 1024);
     config.free_segment_reserve = 1;
     config.device_directory = root.join("mounted");
     config.slab_directory = root.join("checkpoints");
     assert!(!config.slab_directory.exists());
-    let segment = config.segment_bytes;
+    let segment = config.segment_bytes.unwrap();
     let first = new_loop(root, "cache-a", 5 * segment + 2 * GUARD_BYTES);
     let second = new_loop(root, "cache-b", 6 * segment + 2 * GUARD_BYTES);
     command(

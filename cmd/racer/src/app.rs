@@ -33,7 +33,6 @@ use crate::error::Operation;
 use crate::error::Result;
 use crate::http::Delivery;
 use crate::http::HttpPool;
-use crate::http::new_pipe_pool;
 use crate::memory::BufferPool;
 use crate::memory::MemoryCache;
 use crate::model::RequestId;
@@ -99,8 +98,8 @@ use std::num::NonZeroUsize;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, AtomicUsize};
 use std::task::Context;
 use std::task::Poll;
 use std::time::Duration;
@@ -114,6 +113,7 @@ mod devices;
 #[cfg(any(test, feature = "dst"))]
 #[doc(hidden)]
 pub mod dst;
+mod file_storage;
 mod native;
 mod recovery;
 pub(crate) mod rollout;
@@ -151,6 +151,9 @@ pub struct NodeState {
     /// the report's own copy is still charged against the walk budget.
     hardware: Arc<crate::hardware::Context>,
 
+    /// Startup-fixed effective sizing as JSON for `/debug/config`; empty until sized.
+    sizing: Arc<str>,
+
     send_tag: crate::telemetry::Samples,
 
     profiling: std::sync::OnceLock<Arc<crate::profiling::ProfilingController>>,
@@ -158,8 +161,6 @@ pub struct NodeState {
     hedges: std::sync::OnceLock<Arc<crate::read::candidates::Hedges>>,
 
     peer_admission: Arc<crate::peer::AdaptivePeers>,
-
-    peer_receive: std::sync::OnceLock<Arc<crate::peer::receive::Gate>>,
 
     subscriptions: Arc<crate::peer::subscriptions::Subscriptions>,
 
@@ -183,6 +184,9 @@ pub struct NodeState {
     count: usize,
 
     prepared: AtomicUsize,
+
+    /// Usable disk cache bytes, summed by workers as they prepare storage.
+    disk_capacity: AtomicU64,
 
     checkpoint: Mutex<CheckpointCut>,
 
@@ -243,9 +247,9 @@ impl NodeState {
             peer_admission,
             devices: None,
             gpu: Default::default(),
-            peer_receive: Default::default(),
             inventory: Arc::new(crate::rdma::Inventory::default()),
             hardware: Default::default(),
+            sizing: Arc::from(""),
             send_tag: Default::default(),
             profiling: Default::default(),
             hedges: std::sync::OnceLock::new(),
@@ -263,6 +267,7 @@ impl NodeState {
             workers: Arc::new(NodeDirectory::new(map, workers, capacity, ctx)?),
             count,
             prepared: AtomicUsize::new(0),
+            disk_capacity: AtomicU64::new(0),
             checkpoint: Mutex::new(CheckpointCut::default()),
             periodic_checkpoint: Mutex::new(CheckpointCut::default()),
             recovery: Mutex::new(recovery::RecoveryCut::default()),
@@ -478,10 +483,28 @@ impl Application {
         log_worker_plan("planned", &plan);
         // Defaulted limits are stated per worker. Scale them to node-wide totals
         // before sizing partitions them back out, so lane budgets stay constant
-        // as cores are added instead of shrinking until workers are shed.
-        Arc::get_mut(&mut self.config)
-            .ok_or(Error::Internal)?
-            .scale_limits(plan.pairs.len())?;
+        // as cores are added instead of shrinking until workers are shed. Then
+        // fit the defaults to node memory and descriptors at the planned count;
+        // shedding workers afterwards only needs fewer descriptors.
+        let memory = crate::sizing::MemoryFacts::read();
+        let nofile_hard = crate::fd_limit::hard_limit()?;
+        let config = Arc::get_mut(&mut self.config).ok_or(Error::Internal)?;
+        let unset = config.scaled_limits;
+        config.scale_limits(plan.pairs.len())?;
+        let floors = worker_floors(
+            &config.limits,
+            plan.pairs.len() as u64,
+            config.pprof_enabled,
+        );
+        crate::sizing::fit(
+            &mut config.limits,
+            &unset,
+            plan.pairs.len(),
+            config.enable_rdma,
+            &floors,
+            crate::sizing::memory_cap(&memory),
+            nofile_hard,
+        )?;
         self.limits = size_workers_policy(
             &self.config.limits,
             &mut plan,
@@ -490,18 +513,27 @@ impl Application {
             self.config.io_workers.is_some(),
         )?;
         self.config.admission_history_per_worker(plan.pairs.len())?;
-        // Every admitted connection and pipe is a descriptor; check before any opens.
+        // Every admitted connection is a descriptor; check before any opens.
         crate::fd_limit::ensure(&self.config.limits, plan.pairs.len())?;
         log_worker_plan("final", &plan);
+        let sizing = crate::sizing::Summary::new(
+            &self.config.limits,
+            plan.pairs.len(),
+            plan.crypto_groups().len(),
+            self.config.enable_rdma,
+            &memory,
+            nofile_hard,
+        );
+        eprintln!("{}", sizing.log_line());
         let mut node = NodeState::with_peer_admission(
             plan.pairs.iter().map(|p| p.worker).collect(),
             self.limits.queue_entries.get(),
             self.config.peer_admission,
             self.ctx.clone(),
         )?;
+        node.sizing = Arc::from(sizing.json());
         node.azure = crate::origin::azure::AzureNode::new(&self.config.origin);
         self.node = Arc::new(node);
-        self.node.workers.configure_spill(self.config.spill)?;
         self.node.workers.prefetch.configure(self.config.prefetch)?;
         Arc::get_mut(&mut self.node)
             .ok_or(Error::Internal)?
@@ -553,11 +585,21 @@ impl Application {
             .and_then(|managed| managed.block_devices.clone())
             .or(enrolled_selector);
         let devices = devices::discover(&self.config, selector.as_deref(), plan.pairs.len());
+        let config = Arc::get_mut(&mut self.config).ok_or(Error::Internal)?;
         if let Some(devices) = &devices {
-            Arc::get_mut(&mut self.config)
-                .ok_or(Error::Internal)?
-                .checkpoint_bytes =
-                std::num::NonZeroUsize::new(devices.checkpoint_bytes).ok_or(Error::Internal)?;
+            config.segment_bytes = Some(devices::segment_bytes(config));
+            config.checkpoint_bytes =
+                Some(std::num::NonZeroUsize::new(devices.checkpoint_bytes).ok_or(Error::Internal)?);
+        } else {
+            let workers: Vec<_> = plan.pairs.iter().map(|p| p.worker).collect();
+            // Prune first, so sizing sees only the slab files this run keeps.
+            prune_stale_slab_files(&config.slab_directory, &workers);
+            let sizes = file_storage::size(config, &workers)?;
+            config.slab_bytes = Some(sizes.slab_bytes);
+            config.segment_bytes = Some(sizes.segment_bytes);
+            config.disk_page_entries =
+                std::num::NonZeroUsize::new(sizes.page_entries.saturating_mul(workers.len()));
+            config.checkpoint_bytes = std::num::NonZeroUsize::new(sizes.checkpoint_bytes);
         }
         let node = Arc::get_mut(&mut self.node).ok_or(Error::Internal)?;
         node.hardware = Arc::new(crate::hardware::Context {
@@ -567,10 +609,6 @@ impl Application {
                 .map(devices::Plan::claimed_disks)
                 .unwrap_or_default(),
         });
-        if devices.is_none() {
-            let workers: Vec<_> = plan.pairs.iter().map(|p| p.worker).collect();
-            prune_stale_slab_files(&self.config.slab_directory, &workers);
-        }
         node.devices = devices;
         Arc::get_mut(&mut self.config)
             .ok_or(Error::InvalidConfiguration)?
@@ -1037,10 +1075,10 @@ pub struct WorkerApplication {
     /// Consecutive failed activations, for the retry backoff.
     native_failures: u32,
 
-    /// Managed-mode report sink and shares, so a failed native activation can
+    /// Managed-mode report sink, so a failed native activation can
     /// withdraw this node's RDMA rails instead of advertising rails it cannot
     /// serve. `None` outside managed mode.
-    rdma_report: Option<(crate::control::Report, u32)>,
+    rdma_report: Option<crate::control::Report>,
 
     /// The rails were withdrawn after a failed activation.
     rdma_withdrawn: bool,
@@ -1498,7 +1536,6 @@ impl WorkerApplication {
             runtime.crypto.clone(),
             buffers.clone(),
         ));
-        let pipes = Rc::new(new_pipe_pool(admission.clone(), reactor.sim_os()));
         let delivery = Rc::new(
             Delivery::new(reactor.clone(), config.reader_stall_timeout)
                 .with_metrics(metrics.clone()),
@@ -1528,7 +1565,7 @@ impl WorkerApplication {
                         reactor.ctx().clone(),
                     )
                     .with_numa(numa)
-                    .with_breaker(config.rdma_breaker)
+                    .with_page_timeout(config.rdma_page_timeout)
                     .with_metrics(metrics.clone()),
                 )
             })
@@ -1575,15 +1612,6 @@ impl WorkerApplication {
             wire.clone(),
             signatures.clone(),
         )
-        .with_receive_gate({
-            let gate = crate::peer::receive::Gate::with_metrics(
-                config.peer_receive,
-                node.metrics[0].1.clone(),
-            )?;
-            node.peer_receive
-                .get_or_init(|| gate)
-                .for_worker(metrics.clone())
-        })
         .with_reclamation(Self::ciphertext_reclaimer(
             admission.clone(),
             memory.clone(),
@@ -1707,7 +1735,6 @@ impl WorkerApplication {
             wire,
             signatures,
             node.subscriptions.clone(),
-            pipes.clone(),
             transfers,
             crate::peer::server::Settings {
                 tcp_nodelay: config.peer_tcp_nodelay,
@@ -1717,7 +1744,6 @@ impl WorkerApplication {
                     crate::peer::server::AcceptMode::Local
                 },
                 request_timeout: config.request_timeout,
-                opaque_relay: config.opaque_relay,
             },
             drivers.clone(),
         )
@@ -1779,7 +1805,7 @@ impl WorkerApplication {
             rdma_report: config
                 .managed_control
                 .as_ref()
-                .map(|managed| (managed.report.clone(), config.shares.get())),
+                .map(|managed| managed.report.clone()),
             rdma_withdrawn: false,
             rdma_readvertised: false,
             rdma_losses_seen: 0,
@@ -1814,7 +1840,10 @@ impl WorkerApplication {
             checkpoint_snapshot: None,
             checkpoint_generation: 0,
             checkpoint_completed: 0,
-            checkpoint_budget: config.checkpoint_bytes.get(),
+            checkpoint_budget: config
+                .checkpoint_bytes
+                .ok_or(Error::InvalidConfiguration)?
+                .get(),
             placement,
             candidates,
             ownership_maintenance: OwnershipMaintenance::new(started),
@@ -1972,7 +2001,6 @@ impl WorkerApplication {
             },
             enrollment,
             rails,
-            config.shares,
             keys,
             secrets,
             snapshots,
@@ -2004,7 +2032,9 @@ impl WorkerApplication {
             runtime.reactor.ctx().clock.clone(),
         ));
         index.seed_page_hash(&runtime.reactor.ctx().rng)?;
-        let segments = Rc::new(page_alloc::Segments::new(config.segment_bytes));
+        let segment_bytes = config.segment_bytes.ok_or(Error::InvalidConfiguration)?;
+        let slab_bytes = config.slab_bytes.ok_or(Error::InvalidConfiguration);
+        let segments = Rc::new(page_alloc::Segments::new(segment_bytes));
         let eviction = Rc::new(SegmentClock::with_budget(
             index.clone(),
             segments.clone(),
@@ -2025,7 +2055,7 @@ impl WorkerApplication {
                         offset: placement.offset,
                     })
                     .collect(),
-                config.segment_bytes,
+                segment_bytes,
                 crate::model::PAGE_BYTES as usize + crate::store::MAX_HEADER_BYTES + 16,
                 devices.alignment,
             )?
@@ -2034,8 +2064,8 @@ impl WorkerApplication {
                 config
                     .slab_directory
                     .join(format!("worker-{}-slab-0.dat", worker.0)),
-                config.slab_bytes,
-                config.segment_bytes,
+                slab_bytes?,
+                segment_bytes,
                 crate::model::PAGE_BYTES as usize + crate::store::MAX_HEADER_BYTES + 16,
             )
             // Slab files are a re-fetchable cache. A checkpoint taken at the old
@@ -2071,20 +2101,23 @@ impl WorkerApplication {
                 availability,
             )
             .with_metrics(metrics.clone())
-            .with_disk_groups(devices.map_or_else(
-                || {
-                    vec![(
-                        format!("file:worker-{}-slab-0.dat", worker.0).into(),
-                        (config.slab_bytes / config.segment_bytes) as usize,
-                    )]
-                },
-                |devices| devices.disk_groups.clone(),
-            )),
+            .with_disk_groups(match devices {
+                Some(devices) => devices.disk_groups.clone(),
+                None => vec![(
+                    format!("file:worker-{}-slab-0.dat", worker.0).into(),
+                    (slab_bytes? / segment_bytes) as usize,
+                )],
+            }),
         );
-        let disk_page_entries = devices
-            .map_or((config.disk_page_entries.get() / node.count).max(1), |d| {
-                d.page_entries
-            });
+        let disk_page_entries = match devices {
+            Some(devices) => devices.page_entries,
+            None => {
+                let entries = config
+                    .disk_page_entries
+                    .ok_or(Error::InvalidConfiguration)?;
+                (entries.get() / node.count).max(1)
+            }
+        };
         writer.configure(
             runtime.admission.clone(),
             eviction.clone(),
@@ -2264,9 +2297,6 @@ impl WorkerApplication {
         self.http.poll_waiters(budget);
         self.poll_pressure(now);
         self.maintain_pools(now);
-        if let Some(gate) = self.node.peer_receive.get() {
-            gate.poll_deadlines(budget);
-        }
         // Expire metadata before advancing peer/listener tasks.
         self.metadata.poll_deadlines(self.ctx().now(), budget);
         if !self.stopping {
@@ -3284,6 +3314,10 @@ impl WorkerApplication {
                 Ok(diagnostic)
             }))
             .map_err(|_| Error::InvalidConfiguration)?;
+        self.telemetry
+            .config
+            .set(self.node.sizing.clone())
+            .map_err(|_| Error::InvalidConfiguration)?;
         let node = self.node.clone();
         let device_directory = self.device_directory.clone();
         self.telemetry
@@ -3416,7 +3450,7 @@ impl WorkerApplication {
             // admits a new member once it reports, so peers never route to
             // a member whose listener is not open.
             if let Some(control) = &self.control {
-                control.mark_serving();
+                control.mark_serving(self.node.disk_capacity.load(Ordering::Acquire));
             }
             self.started = true;
             self.observe_health()?;
@@ -3435,6 +3469,9 @@ impl WorkerApplication {
         self.telemetry
             .metrics
             .add_gauge(Gauge::EffectivePayloadBytes, payload);
+        self.node
+            .disk_capacity
+            .fetch_add(payload, Ordering::Release);
         self.telemetry
             .metrics
             .add_gauge(Gauge::SegmentTailBytes, tail);
@@ -3562,7 +3599,6 @@ fn partition_limits_with_cause(
         ("client_connections", &mut limits.client_connections),
         ("peer_connections", &mut limits.peer_connections),
         ("outbound_connections", &mut limits.outbound_connections),
-        ("pipes", &mut limits.pipes),
         ("placement_cache_bytes", &mut limits.placement_cache_bytes),
         ("cached_paths", &mut limits.cached_paths),
         ("path_cache_bytes", &mut limits.path_cache_bytes),
@@ -3573,22 +3609,21 @@ fn partition_limits_with_cause(
     }
     // Registered memory is one node-wide pool owned by a single native thread;
     // it is never divided per worker.
-    let page = crate::model::PAGE_BYTES as usize;
-    let window = limits.range_window_pages.get();
+    let floors = worker_floors(&limits, 1, false);
+    let below = |value: NonZeroUsize, floor: u64| (value.get() as u64) < floor;
     for (dimension, insufficient) in [
         (
             "plaintext_bytes",
-            limits.plaintext_bytes.get() < (window + 1) * page,
+            below(limits.plaintext_bytes, floors.plaintext_bytes),
         ),
         (
             "ciphertext_bytes",
-            (limits.ciphertext_bytes.get() as u64)
-                < crate::config::min_ciphertext_bytes(window as u64),
+            below(limits.ciphertext_bytes, floors.ciphertext_bytes),
         ),
-        ("dirty_bytes", limits.dirty_bytes.get() < page + 16),
+        ("dirty_bytes", below(limits.dirty_bytes, floors.dirty_bytes)),
         (
             "placement_cache_bytes",
-            limits.placement_cache_bytes.get() < crate::topology::RANKING_BYTES,
+            below(limits.placement_cache_bytes, floors.placement_cache_bytes),
         ),
         (
             "registered_bytes",
@@ -3596,10 +3631,7 @@ fn partition_limits_with_cause(
         ),
         (
             "request_context_bytes",
-            limits.request_context_bytes.get()
-                < crate::telemetry::RESERVED_BYTES
-                    + crate::peer::protocol::MIN_REQUEST_CONTEXT_BYTES
-                    + 4 * limits.header_bytes.get().max(crate::model::MAX_FIELD_BYTES),
+            below(limits.request_context_bytes, floors.request_context_bytes),
         ),
         // Diagnostics permanently partition the reactor and ControlProgress
         // quota. Preserve the ordinary two-slot progress floor alongside them.
@@ -3622,6 +3654,39 @@ fn partition_limits_with_cause(
         return Err(invalid("control_connections"));
     }
     Ok(limits)
+}
+
+/// Node-wide floors for `workers` I/O workers: each worker's progress floor
+/// checked by [`partition_limits_with_cause`] (and, when `profiling`, by
+/// [`size_workers_policy`]) times the worker count. The registered pool is
+/// not divided, so its floor is one buffer for the whole node.
+fn worker_floors(limits: &Limits, workers: u64, profiling: bool) -> crate::sizing::Floors {
+    let page = crate::model::PAGE_BYTES;
+    let window = limits.range_window_pages.get() as u64;
+    let profiling_bytes = if profiling {
+        crate::telemetry::primitives::server::BINARY_CONTROL_SLOTS
+            * racer_io::scoped::SUBMISSION_BYTES
+    } else {
+        0
+    };
+    let request_context = crate::telemetry::RESERVED_BYTES
+        + crate::peer::protocol::MIN_REQUEST_CONTEXT_BYTES
+        + 4 * limits.header_bytes.get().max(crate::model::MAX_FIELD_BYTES)
+        + profiling_bytes;
+    let per_worker = |floor: u64| floor.saturating_mul(workers);
+    crate::sizing::Floors {
+        plaintext_bytes: per_worker((window + 1) * page),
+        ciphertext_bytes: per_worker(crate::config::min_ciphertext_bytes(window)),
+        dirty_bytes: per_worker(page + 16),
+        request_context_bytes: per_worker(request_context as u64),
+        placement_cache_bytes: per_worker(crate::topology::RANKING_BYTES as u64),
+        path_cache_bytes: per_worker(1),
+        registered_bytes: crate::rdma::BUFFER_LEN as u64,
+        // A quarter of each worker's client share, up to three, is control.
+        client_connections: per_worker(12),
+        peer_connections: per_worker(1),
+        outbound_connections: per_worker(limits.connections_per_neighbor.get() as u64),
+    }
 }
 
 /// Report worker counts and CPU placement for one startup planning stage.
@@ -3683,12 +3748,9 @@ fn size_workers_policy(
     loop {
         let partition = partition_limits_with_cause(node, count, rdma).and_then(|limits| {
             if profiling {
-                let extra = crate::telemetry::primitives::server::BINARY_CONTROL_SLOTS
-                    * racer_io::scoped::SUBMISSION_BYTES;
-                let floor = crate::telemetry::RESERVED_BYTES
-                    + crate::peer::protocol::MIN_REQUEST_CONTEXT_BYTES
-                    + 4 * limits.header_bytes.get().max(crate::model::MAX_FIELD_BYTES);
-                if limits.request_context_bytes.get() < floor + extra {
+                if (limits.request_context_bytes.get() as u64)
+                    < worker_floors(&limits, 1, true).request_context_bytes
+                {
                     return Err(("pprof_context_bytes", Error::InvalidConfiguration));
                 }
                 if limits.queue_entries.get()
@@ -3942,8 +4004,7 @@ mod lifecycle_policy_tests {
                     "RACER_REQUEST_CONTEXT_BYTES" => Some("536870912".into()),
                     "RACER_QUEUE_ENTRIES"
                     | "RACER_CLIENT_CONNECTIONS"
-                    | "RACER_OUTBOUND_CONNECTIONS"
-                    | "RACER_PIPES" => Some("1024".into()),
+                    | "RACER_OUTBOUND_CONNECTIONS" => Some("1024".into()),
                     "RACER_RELAY_TRANSFERS" => Some("64".into()),
                     _ => None,
                 })

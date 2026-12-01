@@ -109,8 +109,6 @@ mod duplex_release {
             let end = head_end.unwrap();
             assert_eq!(bytes.len(), end + 21);
             // Force the payload's final owned send, execute it, but withhold its CQE.
-            sim.inject("splice", Fault::Errno(libc::EOPNOTSUPP))
-                .unwrap();
             sim.inject("send", Fault::Errno(libc::EAGAIN)).unwrap();
             sim.inject("send", Fault::HoldCompletion(40)).unwrap();
             if mode == "short" {
@@ -130,7 +128,6 @@ mod duplex_release {
             assert_eq!(n, if mode == "short" { 2 } else { 3 });
             assert_eq!(&payload[..n], &b"abc"[..n]);
             assert!(f.reactor.in_flight() > 0);
-            assert_eq!(admission.used(ResourceClass::Pipe), 0);
             assert!(admission.used(ResourceClass::Plaintext) >= 3);
             sim.set_max_chunk(usize::MAX).unwrap();
             let mut release = [0; 12];
@@ -146,11 +143,6 @@ mod duplex_release {
             } else {
                 assert!(observed.is_pending());
             }
-            assert_eq!(
-                admission.used(ResourceClass::Pipe),
-                0,
-                "direct sends do not own a pipe"
-            );
             assert!(
                 admission.used(ResourceClass::Plaintext) >= 3,
                 "release cannot drop CQE owners"
@@ -181,7 +173,6 @@ mod duplex_release {
                 pump(&mut endpoint);
             }
             assert_eq!(f.reactor.in_flight(), 0);
-            assert_eq!(admission.used(ResourceClass::Pipe), 0);
             assert_eq!(admission.used(ResourceClass::Connection), 0);
             endpoint.uninstall().unwrap();
         }

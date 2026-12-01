@@ -4649,12 +4649,12 @@ pub(super) mod tests {
             ));
             let writer = Rc::new(crate::store::StoreWriter::new(
                 index,
-                Rc::new(page_alloc::Segments::new(config.segment_bytes)),
+                Rc::new(page_alloc::Segments::new(config.segment_bytes.unwrap())),
                 Rc::new(page_alloc::Slab::new(
                     std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                         .join("target/ownership-unopened-slab"),
-                    config.slab_bytes,
-                    config.segment_bytes,
+                    config.slab_bytes.unwrap(),
+                    config.segment_bytes.unwrap(),
                     crate::model::PAGE_BYTES as usize + crate::store::MAX_HEADER_BYTES + 16,
                 )),
                 admission.clone(),

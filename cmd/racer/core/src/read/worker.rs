@@ -81,15 +81,15 @@ pub enum Class {
     OriginFetch,
     /// Local memory or disk read (window probes).
     DiskRead,
-    /// Local persistence (publish, spill hold and fill).
+    /// Local persistence (publish).
     DiskWrite,
     /// Payload verification and decryption.
     Crypto,
     Timer,
     /// A page or result handed to the client.
     ClientDeliver,
-    /// A message to another worker of this node (direct fills owned elsewhere, spill releases,
-    /// buffer drops, rankings and membership state held by the topology owner).
+    /// A message to another worker of this node (direct fills owned elsewhere, buffer drops,
+    /// rankings and membership state held by the topology owner).
     WorkerMsg,
 }
 
@@ -176,8 +176,7 @@ impl<T: Types> Effect<T> {
             Effect::Window { effect, .. } => match effect {
                 Win::Probe { .. } => Class::DiskRead,
                 Win::Select { .. } => Class::PeerSend,
-                Win::Hold { .. } | Win::SpillFill { .. } => Class::DiskWrite,
-                Win::Fetch { .. } | Win::Release(_) | Win::Discard(_) => Class::WorkerMsg,
+                Win::Fetch { .. } | Win::Discard(_) => Class::WorkerMsg,
             },
             Effect::Worker { .. } => Class::WorkerMsg,
             Effect::Metadata { .. } => Class::OriginFetch,
@@ -207,12 +206,8 @@ impl<T: Types> Effect<T> {
                 | Acq::Publish { id, .. } => Some(*id),
             },
             Effect::Window { effect, .. } => match effect {
-                Win::Probe { id, .. }
-                | Win::Fetch { id, .. }
-                | Win::Select { id, .. }
-                | Win::Hold { id, .. }
-                | Win::SpillFill { id, .. } => Some(*id),
-                Win::Release(_) | Win::Discard(_) => None,
+                Win::Probe { id, .. } | Win::Fetch { id, .. } | Win::Select { id, .. } => Some(*id),
+                Win::Discard(_) => None,
             },
             Effect::Worker { msg, .. } => match msg {
                 WorkerMsg::Fetch { id, .. } => Some(*id),
@@ -1060,9 +1055,7 @@ impl<T: Types> WorkerCore<T> {
     ) -> Result<(), Refused> {
         let entry = self.windows.get_mut(&window).ok_or(Refused::Unknown)?;
         let mut effects = Vec::new();
-        entry
-            .machine
-            .on(input, scope_live, &mut self.ids, &mut effects)?;
+        entry.machine.on(input, scope_live, &mut effects)?;
         self.route_window(window, effects, now, out);
         self.deliver(window, now, out)
     }

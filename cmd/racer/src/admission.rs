@@ -921,7 +921,6 @@ mod tests {
             ResourceClass::Flight,
             ResourceClass::Waiter,
             ResourceClass::Connection,
-            ResourceClass::Pipe,
             ResourceClass::ControlProgress,
             ResourceClass::Relay,
             ResourceClass::IngressConnection,
@@ -1243,7 +1242,7 @@ mod tests {
         const PLAIN: usize = PAGE_BYTES as usize;
         const CIPHER: usize = PLAIN + 16;
 
-        /// 16 pages, 16 dirty pages, 6 pipes, 64 queue entries.
+        /// 16 pages, 16 dirty pages, 64 queue entries.
         fn global_capacity() -> flow_control::Quotas<AdmissionPolicy> {
             const CONTEXT: usize = 256;
             let nz = |n: usize| NonZeroUsize::new(n).unwrap();
@@ -1251,7 +1250,6 @@ mod tests {
             limits.plaintext_bytes = nz(16 * PLAIN);
             limits.ciphertext_bytes = nz(16 * CIPHER);
             limits.dirty_bytes = nz(16 * CIPHER);
-            limits.pipes = nz(6);
             limits.queue_entries = nz(64);
             limits.flights = nz(16);
             limits.waiters_per_flight = nz(64);
@@ -1261,44 +1259,43 @@ mod tests {
             flow_control::Quotas::new(AdmissionPolicy::new(limits))
         }
 
-        /// Pipe and connection leases are node-wide (no cache key, as `PipePool`
-        /// and `HttpPool` charge them): one live cache may use more than half
-        /// while another cache holds request contexts, until the global limit.
+        /// Connection leases are node-wide (no cache key, as `HttpPool` charges
+        /// them): one live cache may use more than half while another cache
+        /// holds request contexts, until the global limit.
         #[test]
         fn transport_capacity_is_global_across_live_caches() {
-            for class in [ResourceClass::Pipe, ResourceClass::Connection] {
-                let admission = global_capacity();
-                let caches = [CacheId("0".into()), CacheId("1".into())];
-                let contexts: Vec<_> = caches
+            let class = ResourceClass::Connection;
+            let admission = global_capacity();
+            let caches = [CacheId("0".into()), CacheId("1".into())];
+            let contexts: Vec<_> = caches
+                .iter()
+                .map(|cache| {
+                    admission
+                        .reserve(Some(cache), ResourceClass::RequestContext, 256)
+                        .unwrap()
+                })
+                .collect();
+            let limit = admission.limit(class);
+            let leases: Vec<_> = (0..limit)
+                .map(|slot| {
+                    admission
+                        .reserve(None, class, 1)
+                        .unwrap_or_else(|_| panic!("{class:?} rejected at {slot}/{limit}"))
+                })
+                .collect();
+            assert!(leases.iter().all(|lease| lease.key().is_none()));
+            assert_eq!(admission.used(class), limit);
+            assert!(admission.reserve(None, class, 1).is_err());
+            let mut leases = leases;
+            drop(leases.pop());
+            let reused = admission.reserve(None, class, 1).unwrap();
+            assert_eq!(admission.used(class), limit);
+            drop((leases, reused, contexts));
+            assert!(
+                ResourceClass::ALL
                     .iter()
-                    .map(|cache| {
-                        admission
-                            .reserve(Some(cache), ResourceClass::RequestContext, 256)
-                            .unwrap()
-                    })
-                    .collect();
-                let limit = admission.limit(class);
-                let leases: Vec<_> = (0..limit)
-                    .map(|slot| {
-                        admission
-                            .reserve(None, class, 1)
-                            .unwrap_or_else(|_| panic!("{class:?} rejected at {slot}/{limit}"))
-                    })
-                    .collect();
-                assert!(leases.iter().all(|lease| lease.key().is_none()));
-                assert_eq!(admission.used(class), limit);
-                assert!(admission.reserve(None, class, 1).is_err());
-                let mut leases = leases;
-                drop(leases.pop());
-                let reused = admission.reserve(None, class, 1).unwrap();
-                assert_eq!(admission.used(class), limit);
-                drop((leases, reused, contexts));
-                assert!(
-                    ResourceClass::ALL
-                        .iter()
-                        .all(|class| admission.used(*class) == 0)
-                );
-            }
+                    .all(|class| admission.used(*class) == 0)
+            );
         }
 
         /// Cache-keyed classes keep per-cache fair share even with global room: a
@@ -1371,7 +1368,6 @@ mod rules_equivalence_tests {
                 .get()
                 .saturating_sub(reference_limit(limits, ResourceClass::ControlConnection)),
             ResourceClass::PeerIngressConnection => limits.peer_connections.get(),
-            ResourceClass::Pipe => limits.pipes.get(),
             ResourceClass::ControlProgress => limits.queue_entries.get(),
             ResourceClass::Relay => limits.relay_transfers.get(),
             ResourceClass::Pool => limits.ciphertext_bytes.get(),

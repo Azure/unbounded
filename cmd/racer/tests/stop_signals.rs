@@ -37,7 +37,7 @@ impl ClusterControl for Outage {
         Default::default()
     }
 
-    fn report(&self, _: u32, _: Vec<racer_wire::control::RailMapping>) {}
+    fn report(&self, _: u64, _: Vec<racer_wire::control::RailMapping>) {}
 }
 
 fn bootstrap_stops_on(signal: libc::c_int) {
@@ -121,6 +121,8 @@ fn binary_exits_cleanly_on_signal_during_bootstrap() {
                 ("KUBERNETES_SERVICE_HOST", "127.0.0.1"),
             ])
             .env("KUBERNETES_SERVICE_PORT", api.port().to_string())
+            // Release builds honor the hidden settings below only with this.
+            .env("RACER_TEST_OVERRIDES", "1")
             .env("RACER_KUBE_API_CA", root.join("ca.crt"))
             .env("RACER_KUBE_API_TOKEN", root.join("token"))
             .env("RACER_CONTROL_TOKEN", root.join("token"))

@@ -1518,8 +1518,6 @@ fn real_http_ciphertext_fragmentation_pool_reuse_and_truncation() {
                     plan,
                     Some(membership.clone()),
                     None,
-                    None,
-                    None,
                     Rc::new(std::cell::Cell::new(false)),
                     None,
                     None,

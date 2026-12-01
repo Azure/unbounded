@@ -93,6 +93,10 @@ fn primary_annotations(
 ) -> BTreeMap<&'static str, Option<String>> {
     let mut a = BTreeMap::new();
     a.insert(annotations::HOLDER_UID, Some(shared.config.pod_uid.clone()));
+    a.insert(
+        annotations::READS_CAPACITY,
+        Some(shared.config.pod_uid.clone()),
+    );
     a.insert(annotations::HOLDER_NONCE, Some(shared.nonce.clone()));
     a.insert(
         annotations::HOLDER_NODE,

@@ -42,9 +42,10 @@
 //! guarantee disjoint physical storage across aliases and slabs, keep exclusive
 //! ownership, and not change file flags or sizes while in use.
 //!
-//! In file mode, empty files are sparsely extended to capacity; nonempty size mismatches are
-//! rejected without truncation. Capacity is a logical bound, not reserved disk
-//! space, so later writes can fail with ENOSPC. Recycling changes metadata only:
+//! In file mode, empty files are extended to capacity with `fallocate`, or sparsely
+//! where the filesystem cannot reserve the space; nonempty size mismatches are
+//! rejected without truncation. A sparse file's capacity is a logical bound, not
+//! reserved disk space, so later writes can fail with ENOSPC. Recycling changes metadata only:
 //! it does not erase, truncate, or hole-punch disk bytes. Buffer zeroization is
 //! not secure erasure of the file, and physical blocks can survive eviction.
 //!
