@@ -27,6 +27,7 @@ use racer_crypto::identity::Keyring;
 use racer_io::ring::IoBuffer;
 use racer_io::xthread::offload;
 use racer_wire::control::KeyId;
+use std::cell::Cell;
 use std::cell::RefCell;
 use std::fmt;
 use std::num::NonZeroUsize;
@@ -560,6 +561,10 @@ type SharedPort = offload::WorkerPort<CryptoId, CryptoJob, CryptoCompletion>;
 struct SharedLane {
     port: SharedPort,
 
+    /// A front job inspected by I/O but left for a helper. It keeps its exact
+    /// permit and queue order until a helper takes it.
+    pending: Option<CryptoJob>,
+
     /// Jobs taken from this lane whose completions are not yet published.
     in_flight: usize,
 
@@ -571,6 +576,18 @@ struct SharedLane {
 
     /// Owner driver, woken when a thief finishes this lane's last job.
     owner: Option<Waker>,
+}
+impl SharedLane {
+    fn has_jobs(&self) -> bool {
+        self.pending.is_some() || self.port.has_jobs()
+    }
+
+    fn try_job(&mut self) -> racer_io::Result<Option<CryptoJob>> {
+        match self.pending.take() {
+            Some(job) => Ok(Some(job)),
+            None => self.port.try_job(),
+        }
+    }
 }
 /// A job a helper on another NUMA node handed to this share's helpers,
 /// because its memory is on this node. Its completion goes back to `lane` of
@@ -704,12 +721,13 @@ impl CryptoShare {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
-    /// Wake one idle sibling to help with `lane`'s backlog.
+    /// Wake one idle sibling to help with `lane`'s backlog. Prefer the most
+    /// recently idle helper, keeping sparse demand on a smaller hot set.
     fn wake_idle(&self, lane: usize) {
         let waker = {
             let mut idle = self.idle();
             idle.iter()
-                .position(|(idle, _)| *idle != lane)
+                .rposition(|(idle, _)| *idle != lane)
                 .map(|index| idle.swap_remove(index).1)
         };
         if let Some(waker) = waker {
@@ -740,7 +758,7 @@ impl CryptoShare {
             other != lane
                 && self.lanes[other]
                     .try_lock()
-                    .is_ok_and(|slot| slot.as_ref().is_some_and(|l| l.port.has_jobs()))
+                    .is_ok_and(|slot| slot.as_ref().is_some_and(SharedLane::has_jobs))
         })
     }
     /// Take one queued job from a sibling, skipping contended or absent lanes.
@@ -757,7 +775,7 @@ impl CryptoShare {
             let Some(shared) = slot.as_mut() else {
                 continue;
             };
-            if let Ok(Some(job)) = shared.port.try_job() {
+            if let Ok(Some(job)) = shared.try_job() {
                 shared.in_flight += 1;
                 *cursor = (other + 1) % count;
                 return Some((other, job));
@@ -808,12 +826,19 @@ impl CryptoPort {
 impl PageCryptoEngine {
     pub fn new(runtime: CryptoRuntime) -> Self {
         let CryptoRuntime {
-            port: CryptoPort { queue, share },
+            port:
+                CryptoPort {
+                    queue,
+                    share,
+                    inline,
+                },
             ctx,
         } = runtime;
         let (share, lane) = share.unwrap_or_else(|| (CryptoShare::new(1), 0));
+        let _ = inline.set((share.clone(), lane));
         *share.slot(lane) = Some(SharedLane {
             port: queue,
+            pending: None,
             in_flight: 0,
             deferred: std::collections::VecDeque::new(),
             closed: false,
@@ -1108,7 +1133,11 @@ impl PageCryptoEngine {
             let (own, backlog) = {
                 let mut slot = self.share.slot(self.lane);
                 let shared = slot.as_mut().ok_or(Error::Io)?;
-                match shared.port.poll_job(cx) {
+                let job = match shared.pending.take() {
+                    Some(job) => Poll::Ready(Ok(Some(job))),
+                    None => shared.port.poll_job_notified(cx),
+                };
+                match job {
                     Poll::Pending => (None, false),
                     Poll::Ready(Err(error)) => return Err(error.into()),
                     Poll::Ready(Ok(None)) => {
@@ -1117,7 +1146,7 @@ impl PageCryptoEngine {
                     }
                     Poll::Ready(Ok(Some(job))) => {
                         shared.in_flight += 1;
-                        (Some(job), shared.port.has_jobs())
+                        (Some(job), shared.has_jobs())
                     }
                 }
             };
@@ -1663,6 +1692,9 @@ struct Measurement {
 
     /// Forwarded to a helper on [`Self::node`] from another node's helper.
     forwarded: bool,
+
+    /// Executed in the bounded idle tail of the owning I/O lane.
+    inline: bool,
 }
 struct DecryptFailureMeta {
     request: RequestId,
@@ -1763,6 +1795,16 @@ impl CryptoCompletion {
         ];
         for (event, amount) in events.into_iter().zip(amounts) {
             metrics.record(event, amount);
+        }
+        if m.decrypt {
+            metrics.record(
+                if m.inline {
+                    CryptoDecryptInline
+                } else {
+                    CryptoDecryptOffloaded
+                },
+                1,
+            );
         }
         if m.stolen {
             metrics.record(CryptoStolenJobs, 1);
@@ -1886,11 +1928,15 @@ impl offload::Reserved<CryptoId> for CryptoCompletion {
 /// They are not Clone: exactly one producer/consumer exists in each direction.
 pub struct IoCryptoPort {
     queue: offload::ClientPort<CryptoId, CryptoJob, CryptoCompletion>,
+
+    inline: Arc<std::sync::OnceLock<(Arc<CryptoShare>, usize)>>,
 }
 pub struct CryptoPort {
     queue: offload::WorkerPort<CryptoId, CryptoJob, CryptoCompletion>,
 
     share: Option<(Arc<CryptoShare>, usize)>,
+
+    inline: Arc<std::sync::OnceLock<(Arc<CryptoShare>, usize)>>,
 }
 /// Crypto-thread resources, independent of the I/O worker service graph.
 pub struct CryptoRuntime {
@@ -1921,11 +1967,16 @@ pub fn try_pair(
         },
         capacity,
     )?;
+    let inline = Arc::new(std::sync::OnceLock::new());
     Ok((
-        IoCryptoPort { queue: client },
+        IoCryptoPort {
+            queue: client,
+            inline: inline.clone(),
+        },
         CryptoPort {
             queue: worker,
             share: None,
+            inline,
         },
     ))
 }
@@ -1998,8 +2049,109 @@ pub struct CryptoClient {
     metrics: RefCell<Option<crate::telemetry::Metrics>>,
 
     executor: offload::Client<CryptoId, CryptoCompletion, RequestScope>,
+
+    /// Notification batching exists only during a complete steady-state owner
+    /// turn. Lifecycle and standalone callers retain immediate helper wakes.
+    batching: Cell<bool>,
+
+    /// Latest quietly published identity. Completion callbacks may reenter and
+    /// publish another job, so a boolean would lose that newer notification.
+    notify: Cell<Option<CryptoId>>,
 }
+
+/// A whole owner turn, not a future poll. Drop always releases deferred wakes,
+/// including service errors and unwinds. It never abandons accepted work.
+pub(crate) struct CryptoTurn<'a>(&'a CryptoClient);
+
+impl CryptoTurn<'_> {
+    /// Skip owner graph inspection when this turn published no crypto work.
+    /// This is not an idle signal and cannot authorize inline execution.
+    pub(crate) fn has_deferred_submission(&self) -> bool {
+        self.0.notify.get().is_some()
+    }
+
+    /// At most one small page per turn. New I/O can arrive after this snapshot,
+    /// so large pages and NUMA-directed host writes stay on helpers.
+    pub(crate) fn finish(self, idle: bool, ctx: &racer_io::WorkerCtx) -> Result<()> {
+        if idle {
+            self.0.try_inline(ctx)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for CryptoTurn<'_> {
+    fn drop(&mut self) {
+        self.0.batching.set(false);
+        if self.0.notify.take().is_some() {
+            self.0.port.queue.notify_worker();
+        }
+    }
+}
+
+/// A full default page can be 16 MiB. Never borrow an I/O lane for that much
+/// nonpreemptible AEAD work; a small page or tail can use the idle fast path.
+const INLINE_DECRYPT_BYTES: u64 = 1024 * 1024;
+
+fn inline_eligible(job: &CryptoJob) -> bool {
+    job.permit.measurement.bytes <= INLINE_DECRYPT_BYTES
+        && match &job.input {
+            CryptoInput::Decrypt { .. } => true,
+            // A one-byte range still authenticates the whole sealed page.
+            CryptoInput::DecryptInto(job) => {
+                job.node.is_none()
+                    && u64::from(job.page.envelope.plaintext_length) <= INLINE_DECRYPT_BYTES
+            }
+            _ => false,
+        }
+}
+
 impl CryptoClient {
+    pub(crate) fn begin_turn(&self) -> CryptoTurn<'_> {
+        assert!(!self.batching.replace(true), "nested crypto owner turn");
+        CryptoTurn(self)
+    }
+
+    /// Claim through the same mutex used by helpers and thieves. Queue
+    /// emptiness alone never authorizes this call: the caller proved owner
+    /// quiescence after polling its entire graph and the reactor.
+    fn try_inline(&self, ctx: &racer_io::WorkerCtx) -> Result<()> {
+        // Other accepted owners, including unconsumed results and jobs running
+        // elsewhere, are backlog. Be conservative even if they are sleeping.
+        if self.notify.get().is_none() || self.outstanding() != 1 {
+            return Ok(());
+        }
+        let Some((share, lane)) = self.port.inline.get() else {
+            return Ok(());
+        };
+        let Ok(mut slot) = share.lanes[*lane].try_lock() else {
+            return Ok(());
+        };
+        let Some(shared) = slot.as_mut() else {
+            return Ok(());
+        };
+        let Some(mut job) = shared.try_job()? else {
+            return Ok(());
+        };
+        if !inline_eligible(&job) {
+            shared.pending = Some(job);
+            return Ok(());
+        }
+        shared.in_flight += 1;
+        let id = job.id();
+        job.permit.dequeued(ctx.clock.now());
+        job.permit.measurement.inline = true;
+        drop(slot);
+        let completion = PageCryptoEngine::process(job, ctx);
+        // Use the ordinary reserved completion queue and ordinary I/O reap.
+        // Even a dropped waiter is observed exactly once before credit release.
+        share.finish_stolen(*lane, completion);
+        if self.notify.get() == Some(id) {
+            self.notify.set(None);
+        }
+        Ok(())
+    }
+
     pub(crate) fn verify_envelope<'a>(
         &'a self,
         job: Box<crate::peer::forwarding::EnvelopeJob>,
@@ -2029,6 +2181,8 @@ impl CryptoClient {
             port,
             metrics: RefCell::new(None),
             executor,
+            batching: Cell::new(false),
+            notify: Cell::new(None),
         }
     }
     /// Install the I/O writer before admission; crypto never writes this shard.
@@ -2067,7 +2221,7 @@ impl CryptoClient {
         Box::pin(async move {
             let completion = self
                 .executor
-                .execute(
+                .execute_with(
                     &self.port.queue,
                     scope,
                     scope.clock().now(),
@@ -2103,8 +2257,21 @@ impl CryptoClient {
                             }
                         }
                     },
+                    #[allow(clippy::result_large_err)]
+                    // Rejection must return the owned job without allocating.
                     |job| {
-                        job.permit.submitted(job.scope.clock().now());
+                        let before = |job: &mut CryptoJob| {
+                            job.permit.submitted(job.scope.clock().now());
+                        };
+                        if self.batching.get() {
+                            let id = job.id();
+                            self.port.queue.try_submit_deferred(job, before)?;
+                            self.notify
+                                .set(Some(self.notify.get().map_or(id, |last| last.max(id))));
+                            Ok(())
+                        } else {
+                            self.port.queue.try_submit(job, before)
+                        }
                     },
                 )
                 .await?;
@@ -2178,6 +2345,8 @@ impl CryptoClient {
 }
 #[cfg(test)]
 mod tests {
+    mod demand;
+
     use super::*;
     use crate::lifecycle::Service;
     use crate::model::*;

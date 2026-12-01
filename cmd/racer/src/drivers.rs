@@ -158,6 +158,18 @@ impl DriverQueue {
         self.count.get()
     }
 
+    /// Runnable backlog, unlike `pending`, excludes sleeping tasks. Inspect
+    /// only outside a polling turn, when no active task is temporarily removed.
+    pub(crate) fn has_runnable_work(&self) -> bool {
+        self.polling.get()
+            || !self.new.borrow().is_empty()
+            || self
+                .drivers
+                .borrow()
+                .iter()
+                .any(|driver| driver.wake.is_ready())
+    }
+
     /// Give at most budget queued tasks a turn, deferring children to a later turn.
     /// Recursive calls are ignored and remaining runnable work wakes the owner.
     pub fn poll(&self, cx: &mut Context<'_>, budget: usize) {

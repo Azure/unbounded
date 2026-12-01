@@ -125,9 +125,16 @@ the client's file only when the file is a tmpfs memfd sealed with
 `F_SEAL_SHRINK`, open read-write, and long enough for the window, so a client
 cannot truncate it under the mapping and crash the dataplane. Then pages that
 are not plaintext in dataplane memory arrive sealed, as for `gpu-read`, and a
-crypto worker decrypts the ciphertext straight into the mapping in one pass
-with an out-of-place AES-256-GCM open, zeroing the bytes if the tag check fails
+crypto worker normally decrypts the ciphertext straight into the mapping in one
+pass with an out-of-place AES-256-GCM open. A failed full-page open zeroes its
+output. A non-fused partial-range open authenticates into wiped scratch and
+leaves the destination untouched on failure
 (`cmd/racer/src/client/direct/host_map.rs`).
+The owning I/O lane may instead run one decrypt at the end of a quiescent turn
+when the entire authenticated page is at most 1 MiB and the job has no NUMA
+destination hint. A partial range does not lower that page-size bound. It uses
+the same accepted job and completion fence; a busy lane or a larger page keeps
+the crypto helper path.
 
 ### Fallback
 

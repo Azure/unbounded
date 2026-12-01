@@ -832,6 +832,20 @@ impl<S: Scope> Reactor<S> {
         Ok(reaped)
     }
 
+    /// Ready completions, wakes, or due timers that an owner must service
+    /// before borrowing its lane for bounded CPU work. Sleeping I/O is not
+    /// runnable work, except conservatively for operations needing scope scans.
+    /// This is a snapshot, not an exclusion of future arrivals.
+    pub fn has_runnable_work(&self) -> bool {
+        self.io.get().is_some_and(|io| {
+            io.has_ready()
+                || io.next_deadline().is_some_and(|at| at <= io.now())
+                // A budgeted scope scan may have unvisited polled checks.
+                // Without a ring wake for those checks, prefer helpers.
+                || self.needs_scan()
+        })
+    }
+
     /// Drop finished records and cancel up to `budget` operations whose
     /// scope check fails. Only in-flight operations whose check is not
     /// covered by the ring (polled checks or a foreign clock) are checked,
