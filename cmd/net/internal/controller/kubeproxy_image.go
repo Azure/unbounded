@@ -15,8 +15,6 @@ import (
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/klog/v2"
-
-	"github.com/Azure/unbounded/cmd/net/contract"
 )
 
 // DefaultKubeProxyRepository is where the managed kube-proxy image comes from
@@ -60,12 +58,12 @@ func managedKubeProxyImage(
 	repository := DefaultKubeProxyRepository
 
 	if configured != "" {
-		ref, err := contract.ParseImageReference(configured)
+		ref, err := parseImageReference(configured)
 		if err != nil {
 			return "", fmt.Errorf("managed kube-proxy image: %w", err)
 		}
 
-		if ref.HasVersion() {
+		if ref.hasVersion() {
 			return configured, nil
 		}
 
@@ -78,14 +76,14 @@ func managedKubeProxyImage(
 	}
 
 	if configured == "" && provider != "" {
-		ref, parseErr := contract.ParseImageReference(provider)
+		ref, parseErr := parseImageReference(provider)
 		// Preserve provider references verbatim. Only a valid, unversioned
 		// reference needs its repository carried into fallback tag selection.
-		if parseErr != nil || ref.HasVersion() {
+		if parseErr != nil || ref.hasVersion() {
 			return provider, nil
 		}
 
-		repository = ref.Name
+		repository = ref.name
 	}
 
 	tag := imageTag(provider)
@@ -179,14 +177,14 @@ func imageTag(image string) string {
 		return ""
 	}
 
-	ref, err := contract.ParseImageReference(image)
+	ref, err := parseImageReference(image)
 	if err != nil {
 		klog.Warningf("Cannot take a tag from kube-system/kube-proxy image %q: %v", image, err)
 
 		return ""
 	}
 
-	return ref.Tag
+	return ref.tag
 }
 
 // serverVersionTag returns the API server's major.minor.patch version, with a

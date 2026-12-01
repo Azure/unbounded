@@ -12,7 +12,8 @@ the eBPF dataplane on every node. `docs/net/` has the architecture, operations a
 - `internal/` - private packages. `internal/html` embeds the web UI, built from `frontend/` into `internal/html/dist`
   (`make net-frontend`).
 - `contract/` - what other components need from net: the operator passes the managed kube-proxy image with
-  `ManagedKubeProxyImageFlag` and checks it with `ParseImageReference`.
+  `ManagedKubeProxyImageFlag`. Both sides check that image with `reference.Parse` from
+  `github.com/distribution/reference`, so change them together.
 - `kubectlplugin/` - kubectl-unbounded's `net` subcommand.
 - `nettest/` - runs net's SiteController in process for the operator's e2e tests.
 - `deploy/net/` - manifests. The operator installs net once any Site exists. `hack/net/` has scripts to deploy it by
