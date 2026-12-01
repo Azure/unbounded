@@ -16,7 +16,7 @@ import (
 
 // skipIfFrontendUnbuilt skips the calling test when the embedded frontend
 // has no index.html (i.e. `make net-frontend` has not been run on this
-// tree). Mirrors the precedent in internal/net/html/pages_test.go.
+// tree). Mirrors the precedent in cmd/net/internal/html/pages_test.go.
 func skipIfFrontendUnbuilt(t *testing.T) {
 	t.Helper()
 

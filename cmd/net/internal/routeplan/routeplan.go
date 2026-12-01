@@ -1583,7 +1583,7 @@ func dedupeStrings(values []string) []string {
 }
 
 // InterfaceNames captures the runtime-configurable tunnel interface names
-// used by the node agent. Callers in cmd/unbounded-net-node populate it
+// used by the node agent. Callers in cmd/net/unbounded-net-node populate it
 // from the merged CLI/YAML config and pass it into routeplan helpers that
 // need to decide whether a peer.Interface value belongs to a managed
 // tunnel device.

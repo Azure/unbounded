@@ -264,7 +264,7 @@ func loadMachinaRBAC(t *testing.T) (roles []rbacv1.Role, clusterRoles []rbacv1.C
 // component workload overrides ConfigMap.
 //
 // The machina controller reads ConfigMaps only in kube-public
-// (cmd/machina/machina/controller/cluster_info.go): kube-root-ca.crt, and any
+// (cmd/machina/internal/controller/cluster_info.go): kube-root-ca.crt, and any
 // that the cluster provider detectors read
 // (internal/provision/cluster_provider.go). It reads them through the uncached
 // clientset; those reads are served by the cluster-wide configmaps get in its

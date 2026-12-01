@@ -328,7 +328,7 @@ not named `unbounded-net-serving-ca`. It cannot create the overrides ConfigMap.
 one ConfigMap API call in the entire codebase:
 
 ```
-cmd/machina/machina/controller/cluster_info.go:63
+cmd/machina/internal/controller/cluster_info.go:63
     k.CoreV1().ConfigMaps(metav1.NamespacePublic).Get(ctx, "kube-root-ca.crt", ...)
 ```
 

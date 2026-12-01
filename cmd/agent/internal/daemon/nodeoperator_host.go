@@ -15,10 +15,10 @@ import (
 	"time"
 
 	"github.com/Azure/unbounded/cmd/agent/internal/installstate"
+	"github.com/Azure/unbounded/cmd/agent/internal/migrate"
 	"github.com/Azure/unbounded/internal/provision"
 	daemon "github.com/Azure/unbounded/pkg/agent/daemon"
 	"github.com/Azure/unbounded/pkg/agent/goalstates"
-	"github.com/Azure/unbounded/pkg/agent/isolation/migrate"
 )
 
 // hostOperator implements hostOperations on the real host.
