@@ -9,7 +9,7 @@
 // through, so its control flow is covered here instead.
 //
 // The tests drive the real script with a fake kubectl on PATH, following the
-// pattern in hack/cmd/gantry-benchmark/enable_test.go.
+// pattern in cmd/gantry/hack/gantry-benchmark/enable_test.go.
 package release
 
 import (

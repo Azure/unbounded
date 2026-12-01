@@ -15,7 +15,7 @@ registry API, Racer's client Unix socket or racer-object's S3 endpoint, without 
 
 ## Things to know
 
-- `gantry_test.go` and `performance_test.go` run Gantry in-process from `internal/gantry` packages, so changes to
+- `gantry_test.go` and `performance_test.go` run Gantry in-process through `cmd/gantry/gantrytest`, so changes to
   Gantry can break them.
 
 ## Building and testing

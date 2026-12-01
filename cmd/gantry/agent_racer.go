@@ -15,11 +15,11 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/Azure/unbounded/internal/gantry/config"
-	"github.com/Azure/unbounded/internal/gantry/metrics"
-	"github.com/Azure/unbounded/internal/gantry/mirror"
-	"github.com/Azure/unbounded/internal/gantry/origin"
-	"github.com/Azure/unbounded/internal/gantry/racer"
+	"github.com/Azure/unbounded/cmd/gantry/internal/config"
+	"github.com/Azure/unbounded/cmd/gantry/internal/metrics"
+	"github.com/Azure/unbounded/cmd/gantry/internal/mirror"
+	"github.com/Azure/unbounded/cmd/gantry/internal/origin"
+	"github.com/Azure/unbounded/cmd/gantry/internal/racer"
 	"github.com/Azure/unbounded/pkg/racersdk"
 )
 

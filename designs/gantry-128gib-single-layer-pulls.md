@@ -21,7 +21,7 @@ may download.
 Gantry `v0.8.0` has two independent absolute duration limits on origin pulls:
 
 1. Every registry HTTP request has a five-minute `http.Client.Timeout`
-   (`internal/gantry/origin/origin.go:364`). This includes reading the entire
+   (`cmd/gantry/internal/origin/origin.go:364`). This includes reading the entire
    response body.
 2. A chair's background origin pull starts with a five-minute budget, extends
    that budget using the advertised content size, and clamps the result to 30
@@ -44,7 +44,7 @@ end-to-end resume path.
 The local containerd requests a digest from Gantry. Gantry may stream an origin
 response directly back to containerd without writing a second local Gantry
 copy (`cmd/gantry/main.go:542-548`,
-`internal/gantry/mirror/mirror.go:1127-1182`). In `v0.8.0`, the origin HTTP
+`cmd/gantry/internal/mirror/mirror.go:1127-1182`). In `v0.8.0`, the origin HTTP
 client's five-minute total timeout remains active while containerd reads the
 body. PR 1 removes that total deadline.
 
@@ -98,9 +98,9 @@ pull from follow-up work that reduces the cost of an interruption. An issue is
 
 | ID | Issue | Evidence | Owning PR | Status |
 |---|---|---|---|---|
-| L1 | Registry HTTP requests have a five-minute total timeout, including body reads. | [Gantry v0.8.0 origin client](https://github.com/Azure/unbounded/blob/v0.8.0/internal/gantry/origin/origin.go#L351-L365) | PR 1 | Addressed |
+| L1 | Registry HTTP requests have a five-minute total timeout, including body reads. | [Gantry v0.8.0 origin client](https://github.com/Azure/unbounded/blob/v0.8.0/cmd/gantry/internal/origin/origin.go#L351-L365) | PR 1 | Addressed |
 | L2 | Detached chair origin pulls have a 30-minute absolute ceiling after size adjustment. | [PR 1 baseline](https://github.com/Azure/unbounded/blob/c331e14027c23cb0dede37d9d16288d924ef7696/cmd/gantry/main.go#L1837-L1898) | PR 2 | Addressed |
-| L3 | Detached pulls have no operator-configurable no-progress timeout. The existing settings are absolute duration limits, which are not the desired policy. | [PR 1 baseline](https://github.com/Azure/unbounded/blob/c331e14027c23cb0dede37d9d16288d924ef7696/internal/gantry/config/config.go) | PR 2 | Addressed |
+| L3 | Detached pulls have no operator-configurable no-progress timeout. The existing settings are absolute duration limits, which are not the desired policy. | [PR 1 baseline](https://github.com/Azure/unbounded/blob/c331e14027c23cb0dede37d9d16288d924ef7696/cmd/gantry/internal/config/config.go) | PR 2 | Addressed |
 
 Resolving L1-L3 is sufficient for a continuously progressing 128 GiB layer to
 run beyond five and 30 minutes. It does not make interrupted transfers
@@ -110,9 +110,9 @@ resumable.
 
 | ID | Issue | Evidence | Owning PR | Status |
 |---|---|---|---|---|
-| L4 | Gantry origin pulls do not send `Range` and cannot request an origin body from an offset. | `internal/gantry/origin/origin.go:25`, `internal/gantry/origin/origin.go:477-542` | PR 4 | Addressed |
-| L5 | A failed background ingest is aborted. A later writer with a stale nonzero offset is also aborted because callers restart at byte zero. | `internal/gantry/containerdstore/store.go:328-383`, `internal/gantry/containerdstore/store.go:502-519` | PR 5 | Addressed |
-| L6 | Gantry does not handle the local containerd client's inbound `Range` header on the origin path. | `internal/gantry/mirror/mirror.go:685-930` | PR 4 | Addressed |
+| L4 | Gantry origin pulls do not send `Range` and cannot request an origin body from an offset. | `cmd/gantry/internal/origin/origin.go:25`, `cmd/gantry/internal/origin/origin.go:477-542` | PR 4 | Addressed |
+| L5 | A failed background ingest is aborted. A later writer with a stale nonzero offset is also aborted because callers restart at byte zero. | `cmd/gantry/internal/containerdstore/store.go:328-383`, `cmd/gantry/internal/containerdstore/store.go:502-519` | PR 5 | Addressed |
+| L6 | Gantry does not handle the local containerd client's inbound `Range` header on the origin path. | `cmd/gantry/internal/mirror/mirror.go:685-930` | PR 4 | Addressed |
 
 L4-L6 do not cause the fixed five- or 30-minute failures. They determine
 whether a transfer interrupted for another reason can continue without
@@ -122,7 +122,7 @@ downloading its prefix from origin again.
 
 | ID | Issue | Evidence | Owning PR | Status |
 |---|---|---|---|---|
-| L7 | Logs expose a context deadline, but do not identify the deadline owner, bytes transferred, elapsed time, or whether the pull was live or detached. | `cmd/gantry/main.go:1963-1977`, `internal/gantry/mirror/mirror.go:1151-1160` | PR 3 | Addressed |
+| L7 | Logs expose a context deadline, but do not identify the deadline owner, bytes transferred, elapsed time, or whether the pull was live or detached. | `cmd/gantry/main.go:1963-1977`, `cmd/gantry/internal/mirror/mirror.go:1151-1160` | PR 3 | Addressed |
 
 ### Constraints, not open Gantry issues
 
@@ -213,7 +213,7 @@ chair_cluster_size_estimate: 100000
 The spellings `chair_cliam_initial_divisor` and
 `chair_cluster_size_esitmate` are invalid. Gantry loads YAML with known-field
 checking, so those misspellings in an actual ConfigMap should fail startup
-rather than tune the intended values (`internal/gantry/config/config.go:543-549`).
+rather than tune the intended values (`cmd/gantry/internal/config/config.go:543-549`).
 
 ## Delivery Plan
 

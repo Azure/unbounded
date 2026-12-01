@@ -20,7 +20,6 @@ on:
       - images/racer/**
       - images/racer-object/**
       - cmd/gantry/**
-      - internal/gantry/**
       - internal/operator/components/gantry/**
       - deploy/gantry/**
       - images/gantry/**
@@ -49,7 +48,6 @@ on:
       - images/racer/**
       - images/racer-object/**
       - cmd/gantry/**
-      - internal/gantry/**
       - internal/operator/components/gantry/**
       - deploy/gantry/**
       - images/gantry/**
