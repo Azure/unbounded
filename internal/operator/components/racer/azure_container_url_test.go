@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // SPDX-License-Identifier: Apache-2.0
 
-package racerobject
+package racer
 
 import (
 	"strings"
@@ -16,7 +16,7 @@ func TestParseAzureContainerURL(t *testing.T) {
 		{"https://[::1]/account/abc", "default", "https://[::1]/account", "abc"},
 		{"https://host/" + strings.Repeat("a", 63), "default", "https://host", strings.Repeat("a", 63)},
 	} {
-		account, container, err := ParseAzureContainerURL(tc.value, tc.credential)
+		account, container, err := parseAzureContainerURL(tc.value, tc.credential)
 		if err != nil || account != tc.account || container != tc.container {
 			t.Errorf("%q: got %q %q %v", tc.value, account, container, err)
 		}
@@ -31,18 +31,18 @@ func TestParseAzureContainerURL(t *testing.T) {
 		"https://host/acc%2Fount/models", "https://host:0/models",
 	} {
 		for _, credential := range []string{"default", "anonymous"} {
-			_, _, err := ParseAzureContainerURL(value, credential)
+			_, _, err := parseAzureContainerURL(value, credential)
 			if err == nil || strings.Contains(err.Error(), "private-token") {
 				t.Errorf("invalid URL accepted or leaked: %q (%s): %v", value, credential, err)
 			}
 		}
 	}
 
-	if _, _, err := ParseAzureContainerURL("http://127.0.0.1:10000/devstoreaccount1/container", "default"); err == nil {
+	if _, _, err := parseAzureContainerURL("http://127.0.0.1:10000/devstoreaccount1/container", "default"); err == nil {
 		t.Error("accepted default credential over HTTP")
 	}
 
-	if _, _, err := ParseAzureContainerURL("https://host/models", "workload"); err == nil {
+	if _, _, err := parseAzureContainerURL("https://host/models", "workload"); err == nil {
 		t.Error("accepted unknown credential")
 	}
 }

@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // SPDX-License-Identifier: Apache-2.0
 
-package racerobject
+package racer
 
 import (
 	"errors"
@@ -11,10 +11,10 @@ import (
 	"strings"
 )
 
-// ValidateAzureAccountURL checks an Azure Blob account URL for the origin.
+// validateAzureAccountURL checks an Azure Blob account URL for the origin.
 // credential is "default" or "anonymous"; the default credential requires HTTPS.
 // Azurite-style URLs may carry one simple account path segment.
-func ValidateAzureAccountURL(value, credential string) error {
+func validateAzureAccountURL(value, credential string) error {
 	if credential != "default" && credential != "anonymous" {
 		return errors.New("azure credential must be default or anonymous")
 	}

@@ -1,19 +1,19 @@
 // Copyright (c) Microsoft Corporation.
 // SPDX-License-Identifier: Apache-2.0
 
-package racerobject
+package racer
 
 import (
 	"errors"
 	"strings"
 )
 
-// ParseAzureContainerURL splits an Azure Blob container URL into the account
+// parseAzureContainerURL splits an Azure Blob container URL into the account
 // URL and the container name. The last path segment is the container; what
-// precedes it must be a valid account URL (see ValidateAzureAccountURL), so
+// precedes it must be a valid account URL (see validateAzureAccountURL), so
 // Azurite-style URLs such as http://127.0.0.1:10000/account/container work.
 // credential is "default" or "anonymous"; the default credential requires HTTPS.
-func ParseAzureContainerURL(value, credential string) (accountURL, container string, err error) {
+func parseAzureContainerURL(value, credential string) (accountURL, container string, err error) {
 	invalid := errors.New("container URL must be an HTTP(S) Azure Blob container URL without credentials, query, fragment, or trailing slash")
 
 	if strings.ContainsAny(value, "?#") {
@@ -31,21 +31,21 @@ func ParseAzureContainerURL(value, credential string) (accountURL, container str
 	}
 
 	accountURL, container = scheme+"://"+rest[:slash], rest[slash+1:]
-	if !ValidAzureContainerName(container) {
+	if !validAzureContainerName(container) {
 		return "", "", errors.New("container URL must end in a valid Azure container name")
 	}
 
-	if err := ValidateAzureAccountURL(accountURL, credential); err != nil {
+	if err := validateAzureAccountURL(accountURL, credential); err != nil {
 		return "", "", err
 	}
 
 	return accountURL, container, nil
 }
 
-// ValidAzureContainerName reports whether name follows the Azure Blob
+// validAzureContainerName reports whether name follows the Azure Blob
 // container naming rules: 3 to 63 lowercase letters, digits, and single
 // hyphens, starting and ending with a letter or digit.
-func ValidAzureContainerName(name string) bool {
+func validAzureContainerName(name string) bool {
 	if len(name) < 3 || len(name) > 63 || name[0] == '-' || name[len(name)-1] == '-' || strings.Contains(name, "--") {
 		return false
 	}
