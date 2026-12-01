@@ -11,7 +11,7 @@ import (
 	"github.com/spf13/cobra"
 	ctrl "sigs.k8s.io/controller-runtime"
 
-	netcmd "github.com/Azure/unbounded/cmd/kubectl-unbounded/app/net"
+	netcmd "github.com/Azure/unbounded/cmd/net/kubectlplugin"
 	"github.com/Azure/unbounded/internal/version"
 )
 

@@ -416,7 +416,7 @@ Writes go through `/proc/1/root/proc/sys/` to bypass the container procfs overla
 
 ### unroute Debug Tool
 
-The `unroute` tool (`cmd/unroute/main.go`) is a diagnostic utility for the eBPF dataplane. It can:
+The `unroute` tool (`cmd/net/unroute/main.go`) is a diagnostic utility for the eBPF dataplane. It can:
 
 - Dump all entries in the `unb_endpts` LPM trie with one row per nexthop
 - Perform longest-prefix-match lookups for specific IPs to show which nexthop would be selected
