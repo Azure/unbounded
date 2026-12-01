@@ -599,6 +599,11 @@ struct ForeignQueue {
     /// Every helper of the share is gone; forwarding runs the job locally.
     closed: bool,
 }
+/// Whether one lane slot has queued or deferred work.
+fn slot_backlog(slot: &Option<SharedLane>) -> bool {
+    slot.as_ref()
+        .is_some_and(|shared| shared.port.has_jobs() || !shared.deferred.is_empty())
+}
 /// Whether a failed completion publication can succeed on a later attempt.
 /// A stale permit or a closed completion channel can never accept the
 /// completion; only a momentarily full completions ring is worth retrying.
@@ -932,6 +937,9 @@ impl CryptoShare {
         self.idle().retain(|(idle, _)| *idle != helper);
     }
     /// Whether any lane or the foreign queue has queued or deferred work.
+    /// A contended lane is possible backlog: the lock is only held for queue
+    /// operations, and skipping the lane here could park the last helper
+    /// while its queue still holds work.
     fn has_backlog(&self) -> bool {
         if self
             .foreign
@@ -940,11 +948,13 @@ impl CryptoShare {
         {
             return true;
         }
-        (0..self.lanes.len()).any(|lane| {
-            self.lanes[lane].try_lock().is_ok_and(|slot| {
-                slot.as_ref()
-                    .is_some_and(|l| l.port.has_jobs() || !l.deferred.is_empty())
-            })
+        (0..self.lanes.len()).any(|lane| match self.lanes[lane].try_lock() {
+            Ok(slot) => slot_backlog(&slot),
+            // Recover the data a panic left behind, as every blocking lock does.
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                slot_backlog(&poisoned.into_inner())
+            }
+            Err(std::sync::TryLockError::WouldBlock) => true,
         })
     }
     /// Retry deferred completions on every lane. Any helper may publish them.
@@ -986,8 +996,12 @@ impl CryptoShare {
         let mut closed_any = false;
         for step in 0..count {
             let lane = (*cursor + step) % count;
-            let Ok(mut slot) = self.lanes[lane].try_lock() else {
-                continue;
+            let mut slot = match self.lanes[lane].try_lock() {
+                Ok(slot) => slot,
+                // Another helper holds this lane briefly; try it next turn.
+                Err(std::sync::TryLockError::WouldBlock) => continue,
+                // A panic under the lock must not strand this lane's queue.
+                Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
             };
             let Some(shared) = slot.as_mut() else {
                 continue;
@@ -6055,6 +6069,137 @@ mod tests {
             let mut cx = Context::from_waker(&driver_wakers[index]);
             assert!(matches!(drain.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
         }
+    }
+    /// A contended lane slot is possible backlog, not an empty lane: the
+    /// holder may be publishing a completion while a job waits in the queue.
+    #[test]
+    fn contended_lane_slot_reports_backlog() {
+        let share = CryptoShare::new(1);
+        let (_io, port) = pair(WorkerId(0), 1, NonZeroUsize::new(4).unwrap());
+        share.install(0, port);
+        assert!(!share.has_backlog());
+        let slot = share.slot(0);
+        assert!(share.has_backlog());
+        drop(slot);
+        assert!(!share.has_backlog());
+    }
+    /// The last awake helper must not park after skipping a contended lane
+    /// slot with a queued job. Its idle recheck reports backlog, and its next
+    /// turn after the holder releases takes the job and completes it.
+    #[test]
+    fn contended_lane_slot_does_not_park_last_helper() {
+        use crate::admission::AdmissionPolicy;
+        use crate::memory::BufferPool;
+        let env = racer_io::Env::host();
+        let keys = Rc::new(crate::test_support::security::keys(&env));
+        let page = envelope().page;
+        let cache = page.version.object.cache.clone();
+        let admission = Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(
+            crate::test_support::cluster::config(false).limits,
+        )));
+        let pool = BufferPool::new(admission.clone());
+        let share = CryptoShare::new(1);
+        let (io, port) = pair(WorkerId(0), 1, NonZeroUsize::new(4).unwrap());
+        share.install(0, port);
+        let client = Rc::new(CryptoClient::new(io));
+        let crypto = PageCrypto::new(keys, client.clone(), pool.clone());
+        let mut engine = PageCryptoEngine::new(CryptoRuntime::shared(
+            share.clone(),
+            0,
+            racer_io::WorkerCtx::host(),
+        ));
+        let scope = RequestScope::host(
+            RequestId([11; 16]),
+            std::time::Instant::now() + std::time::Duration::from_secs(10),
+        )
+        .unwrap();
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        let mut future = crypto.encrypt(
+            page,
+            racer_wire::object::PageSize::DEFAULT,
+            pool.plaintext(
+                admission
+                    .reserve(Some(&cache), ResourceClass::Plaintext, 3000)
+                    .unwrap(),
+                3000,
+            )
+            .unwrap(),
+            admission
+                .reserve(Some(&cache), ResourceClass::Ciphertext, 3016)
+                .unwrap(),
+            &scope,
+        );
+        assert!(future.as_mut().poll(&mut cx).is_pending());
+        // Hold the lane as a helper briefly does while publishing a completion,
+        // so this helper's turn skips the only lane and finds no job.
+        let slot = share.slot(0);
+        let mut cursor = 0;
+        assert!(share.take(&mut cursor).unwrap().is_none());
+        // The idle recheck must schedule a retry instead of parking the helper
+        // while the queued job waits behind the held slot.
+        assert!(share.has_backlog());
+        drop(slot);
+        // The next turn takes the job and publishes its completion.
+        engine.poll_budgeted(&mut cx, 1).unwrap();
+        client.poll_budgeted(2).unwrap();
+        assert!(matches!(future.as_mut().poll(&mut cx), Poll::Ready(Ok(_))));
+    }
+    /// A poisoned lane slot still reports and takes its queued work, so a
+    /// panic under the slot lock neither strands the queue nor spins a helper.
+    #[test]
+    fn poisoned_lane_slot_still_reports_and_takes_backlog() {
+        use crate::admission::AdmissionPolicy;
+        use crate::memory::BufferPool;
+        let env = racer_io::Env::host();
+        let keys = Rc::new(crate::test_support::security::keys(&env));
+        let page = envelope().page;
+        let cache = page.version.object.cache.clone();
+        let admission = Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(
+            crate::test_support::cluster::config(false).limits,
+        )));
+        let pool = BufferPool::new(admission.clone());
+        let share = CryptoShare::new(1);
+        let (io, port) = pair(WorkerId(0), 1, NonZeroUsize::new(4).unwrap());
+        share.install(0, port);
+        let client = Rc::new(CryptoClient::new(io));
+        let crypto = PageCrypto::new(keys, client.clone(), pool.clone());
+        let mut engine = PageCryptoEngine::new(CryptoRuntime::shared(
+            share.clone(),
+            0,
+            racer_io::WorkerCtx::host(),
+        ));
+        let scope = RequestScope::host(
+            RequestId([12; 16]),
+            std::time::Instant::now() + std::time::Duration::from_secs(10),
+        )
+        .unwrap();
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        let mut future = crypto.encrypt(
+            page,
+            racer_wire::object::PageSize::DEFAULT,
+            pool.plaintext(
+                admission
+                    .reserve(Some(&cache), ResourceClass::Plaintext, 3000)
+                    .unwrap(),
+                3000,
+            )
+            .unwrap(),
+            admission
+                .reserve(Some(&cache), ResourceClass::Ciphertext, 3016)
+                .unwrap(),
+            &scope,
+        );
+        assert!(future.as_mut().poll(&mut cx).is_pending());
+        // A panic under the slot lock poisons it, as a panicking holder does.
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _slot = share.slot(0);
+            panic!("poison the crypto lane slot");
+        }));
+        assert!(poisoned.is_err());
+        assert!(share.has_backlog());
+        engine.poll_budgeted(&mut cx, 1).unwrap();
+        client.poll_budgeted(2).unwrap();
+        assert!(matches!(future.as_mut().poll(&mut cx), Poll::Ready(Ok(_))));
     }
     /// A deferred completion is retried at the start of any helper's turn,
     /// including one that never took the job.
