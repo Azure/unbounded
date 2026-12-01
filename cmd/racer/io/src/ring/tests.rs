@@ -138,8 +138,11 @@ fn unconfigured_and_simulated_rings_do_not_register_iowq() {
     )
     .unwrap();
     assert_eq!(reactor.iowq_state(), None);
-    if let Some(reactor) = kernel(8) {
-        assert_eq!(reactor.iowq_state(), None);
+    match Reactor::new(Driver::Uring, Config::new(8), WorkerCtx::host()) {
+        Ok(reactor) => assert_eq!(reactor.iowq_state(), None),
+        Err(Error::Os(libc::ENOSYS | libc::EPERM | libc::EACCES))
+            if std::env::var("RUNTIME_REQUIRE_IO_URING").as_deref() != Ok("1") => {}
+        Err(error) => panic!("io_uring setup failed: {error}"),
     }
 }
 
