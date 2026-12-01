@@ -17,7 +17,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/cache"
 
-	"github.com/Azure/unbounded/internal/clusterinfo"
+	"github.com/Azure/unbounded/internal/helpers/clusterinfo"
 	"github.com/Azure/unbounded/internal/metalman/netboot"
 )
 
@@ -57,7 +57,7 @@ type ClusterInfoWatcher struct {
 
 	// inClusterCA reads the fallback CA when cluster-info is unavailable. It is
 	// a field so tests can inject a fixture; it defaults to
-	// clusterinfo.InClusterCA.
+	// clusterinfo.ReadInClusterCA.
 	inClusterCA func() ([]byte, error)
 
 	mu   sync.RWMutex
@@ -82,7 +82,7 @@ func NewClusterInfoWatcher(
 		clientset:            clientset,
 		log:                  log,
 		apiserverURLOverride: os.Getenv(apiserverURLOverrideEnv),
-		inClusterCA:          clusterinfo.InClusterCA,
+		inClusterCA:          clusterinfo.ReadInClusterCA,
 	}
 
 	if w.apiserverURLOverride != "" {
@@ -163,13 +163,13 @@ func (w *ClusterInfoWatcher) refresh(ctx context.Context) error {
 		caPEM        []byte
 	)
 
-	if resolved, err := clusterinfo.Resolve(ctx, w.clientset); err != nil {
+	if resolvedURL, resolvedCA, err := clusterinfo.Resolve(ctx, w.clientset); err != nil {
 		// Debug, not Info: on clusters without cluster-info (e.g. AKS) this is
 		// the steady state and the periodic poll would otherwise log it forever.
 		w.log.Debug("cluster-info unavailable; relying on overrides and the in-cluster CA", "error", err)
 	} else {
-		apiserverURL = resolved.ApiserverURL
-		caPEM = resolved.CACertPEM
+		apiserverURL = resolvedURL
+		caPEM = resolvedCA
 	}
 
 	if w.apiserverURLOverride != "" {
@@ -179,7 +179,7 @@ func (w *ClusterInfoWatcher) refresh(ctx context.Context) error {
 	if len(caPEM) == 0 {
 		readCA := w.inClusterCA
 		if readCA == nil {
-			readCA = clusterinfo.InClusterCA
+			readCA = clusterinfo.ReadInClusterCA
 		}
 
 		ca, err := readCA()

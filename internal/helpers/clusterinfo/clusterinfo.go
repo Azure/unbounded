@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Package clusterinfo discovers the external Kubernetes API server endpoint and
-// trust anchor without requiring them to be configured explicitly.
+// trust anchor without requiring them to be configured explicitly. The operator
+// and metalman both advertise the endpoint to nodes that are still joining the
+// cluster, so they share how it is discovered.
 //
 // The primary source is the standard cluster-info ConfigMap in the kube-public
 // namespace, which kubeadm-provisioned clusters (including kind) publish. Some
@@ -11,7 +13,7 @@
 // when it resolves to an external FQDN rather than the in-cluster ClusterIP (on
 // AKS the kubernetes.azure.com/set-kube-service-host-fqdn pod annotation makes it the
 // public API FQDN). The CA for that fallback comes from the in-cluster
-// service-account mount (see InClusterCA).
+// service-account mount (see ReadInClusterCA).
 package clusterinfo
 
 import (
@@ -27,91 +29,55 @@ import (
 )
 
 // inClusterCAPath is the projected service-account CA bundle the kubelet mounts
-// into every pod. It is a package variable so tests can point it at a fixture.
-var inClusterCAPath = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
-
-// inClusterServiceDNSNames are the in-cluster DNS names for the API server
-// Service. They resolve only from inside the cluster, so they are never a valid
-// endpoint to advertise to a node that is still joining.
-var inClusterServiceDNSNames = map[string]struct{}{
-	"kubernetes":                           {},
-	"kubernetes.default":                   {},
-	"kubernetes.default.svc":               {},
-	"kubernetes.default.svc.cluster.local": {},
-}
-
-// ClusterInfo holds the API server URL and CA certificate discovered from the
-// standard cluster-info ConfigMap in kube-public.
-type ClusterInfo struct {
-	// ApiserverURL is the external API server URL (e.g. "https://10.0.0.1:6443").
-	ApiserverURL string
-	// CACertPEM is the PEM-encoded cluster CA certificate.
-	CACertPEM []byte
-}
+// into every pod.
+const inClusterCAPath = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
 
 // Resolve reads the standard cluster-info ConfigMap from the kube-public
-// namespace and returns both the API server URL and the CA certificate from the
-// embedded kubeconfig. Clusters provisioned by kubeadm (including kind) publish
-// this ConfigMap; Discover layers a fallback on top for those that do not.
-func Resolve(ctx context.Context, clientset kubernetes.Interface) (*ClusterInfo, error) {
+// namespace and returns the API server URL (e.g. "https://10.0.0.1:6443") and
+// the PEM-encoded CA certificate from its embedded kubeconfig. Clusters
+// provisioned by kubeadm (including kind) publish this ConfigMap; DiscoverURL
+// adds a fallback for those that do not.
+func Resolve(ctx context.Context, clientset kubernetes.Interface) (apiserverURL string, caPEM []byte, err error) {
 	cm, err := clientset.CoreV1().ConfigMaps(metav1.NamespacePublic).Get(ctx, "cluster-info", metav1.GetOptions{})
 	if err != nil {
-		return nil, fmt.Errorf("get cluster-info ConfigMap from kube-public: %w", err)
+		return "", nil, fmt.Errorf("get cluster-info ConfigMap from kube-public: %w", err)
 	}
 
 	kubeconfig, ok := cm.Data["kubeconfig"]
 	if !ok {
-		return nil, fmt.Errorf("kubeconfig key not found in cluster-info ConfigMap")
+		return "", nil, fmt.Errorf("kubeconfig key not found in cluster-info ConfigMap")
 	}
 
 	cfg, err := clientcmd.RESTConfigFromKubeConfig([]byte(kubeconfig))
 	if err != nil {
-		return nil, fmt.Errorf("parsing kubeconfig from cluster-info ConfigMap: %w", err)
+		return "", nil, fmt.Errorf("parsing kubeconfig from cluster-info ConfigMap: %w", err)
 	}
 
 	if cfg.Host == "" {
-		return nil, fmt.Errorf("cluster-info kubeconfig has no server URL")
+		return "", nil, fmt.Errorf("cluster-info kubeconfig has no server URL")
 	}
 
 	if len(cfg.CAData) == 0 {
-		return nil, fmt.Errorf("cluster-info kubeconfig has no CA certificate")
+		return "", nil, fmt.Errorf("cluster-info kubeconfig has no CA certificate")
 	}
 
-	return &ClusterInfo{
-		ApiserverURL: cfg.Host,
-		CACertPEM:    cfg.CAData,
-	}, nil
-}
-
-// ResolveApiserverURL reads the standard cluster-info ConfigMap from the
-// kube-public namespace and returns the Kubernetes API server URL contained in
-// the embedded kubeconfig.
-//
-// Deprecated: Use Resolve instead, which also returns the CA certificate from
-// the same kubeconfig.
-func ResolveApiserverURL(ctx context.Context, clientset kubernetes.Interface) (string, error) {
-	info, err := Resolve(ctx, clientset)
-	if err != nil {
-		return "", err
-	}
-
-	return info.ApiserverURL, nil
+	return cfg.Host, cfg.CAData, nil
 }
 
 // DiscoverURL resolves only the external API server URL, preferring the
 // kube-public/cluster-info ConfigMap and falling back to the
-// KUBERNETES_SERVICE_HOST FQDN (see KubeServiceHostEndpoint).
+// KUBERNETES_SERVICE_HOST FQDN (see kubeServiceHostEndpoint).
 //
 // Unlike a CA-inclusive resolve it never reads the in-cluster CA, so callers
 // that advertise only the endpoint (e.g. the operator) do not fail when the CA
 // mount is unavailable or unreadable.
 func DiscoverURL(ctx context.Context, clientset kubernetes.Interface) (string, error) {
-	info, cmErr := Resolve(ctx, clientset)
+	apiserverURL, _, cmErr := Resolve(ctx, clientset)
 	if cmErr == nil {
-		return info.ApiserverURL, nil
+		return apiserverURL, nil
 	}
 
-	endpoint, ok := KubeServiceHostEndpoint()
+	endpoint, ok := kubeServiceHostEndpoint()
 	if !ok {
 		return "", fmt.Errorf("cluster-info discovery failed (%w) and no external KUBERNETES_SERVICE_HOST FQDN is available", cmErr)
 	}
@@ -119,7 +85,7 @@ func DiscoverURL(ctx context.Context, clientset kubernetes.Interface) (string, e
 	return endpoint, nil
 }
 
-// KubeServiceHostEndpoint builds the API server URL from the
+// kubeServiceHostEndpoint builds the API server URL from the
 // KUBERNETES_SERVICE_HOST and KUBERNETES_SERVICE_PORT_HTTPS/PORT environment
 // variables the kubelet injects into pods.
 //
@@ -129,7 +95,7 @@ func DiscoverURL(ctx context.Context, clientset kubernetes.Interface) (string, e
 // by a node that is still joining the cluster. On AKS the
 // kubernetes.azure.com/set-kube-service-host-fqdn pod annotation makes this env the
 // public API FQDN, which is accepted.
-func KubeServiceHostEndpoint() (string, bool) {
+func kubeServiceHostEndpoint() (string, bool) {
 	host := strings.TrimSpace(os.Getenv("KUBERNETES_SERVICE_HOST"))
 	if host == "" {
 		return "", false
@@ -139,7 +105,7 @@ func KubeServiceHostEndpoint() (string, bool) {
 		return "", false
 	}
 
-	if _, ok := inClusterServiceDNSNames[strings.ToLower(strings.TrimSuffix(host, "."))]; ok {
+	if isInClusterServiceName(host) {
 		return "", false
 	}
 
@@ -155,18 +121,34 @@ func KubeServiceHostEndpoint() (string, bool) {
 	return "https://" + net.JoinHostPort(host, port), true
 }
 
-// InClusterCA reads the service-account CA bundle the kubelet mounts into every
-// pod. It is the cluster CA and signs the API server serving certificate
+// isInClusterServiceName reports whether host is an in-cluster DNS name for the
+// API server Service. Those resolve only from inside the cluster, so they are
+// never a valid endpoint to advertise to a node that is still joining.
+func isInClusterServiceName(host string) bool {
+	switch strings.ToLower(strings.TrimSuffix(host, ".")) {
+	case "kubernetes", "kubernetes.default", "kubernetes.default.svc", "kubernetes.default.svc.cluster.local":
+		return true
+	default:
+		return false
+	}
+}
+
+// ReadInClusterCA reads the service-account CA bundle the kubelet mounts into
+// every pod. It is the cluster CA and signs the API server serving certificate
 // (including the AKS FQDN SAN), so it is the correct trust anchor for the
 // KUBERNETES_SERVICE_HOST fallback when cluster-info is unavailable.
-func InClusterCA() ([]byte, error) {
-	caPEM, err := os.ReadFile(inClusterCAPath)
+func ReadInClusterCA() ([]byte, error) {
+	return readCA(inClusterCAPath)
+}
+
+func readCA(path string) ([]byte, error) {
+	caPEM, err := os.ReadFile(path)
 	if err != nil {
-		return nil, fmt.Errorf("read in-cluster CA %q: %w", inClusterCAPath, err)
+		return nil, fmt.Errorf("read in-cluster CA %q: %w", path, err)
 	}
 
 	if len(caPEM) == 0 {
-		return nil, fmt.Errorf("in-cluster CA %q is empty", inClusterCAPath)
+		return nil, fmt.Errorf("in-cluster CA %q is empty", path)
 	}
 
 	return caPEM, nil
