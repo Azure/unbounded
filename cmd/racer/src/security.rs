@@ -560,6 +560,11 @@ pub struct PageCryptoEngine {
 
     /// Last source lane this helper served, for the stolen-job metric.
     last_lane: Option<usize>,
+
+    /// Next pick tries the foreign queue before the local lanes. Toggled after
+    /// every taken job, so a helper whose local lanes never run empty still
+    /// runs jobs forwarded from other nodes.
+    foreign_first: bool,
 }
 type SharedPort = offload::WorkerPort<CryptoId, CryptoJob, CryptoCompletion>;
 /// One lane's worker endpoint, reachable from every helper of its share group.
@@ -1069,6 +1074,7 @@ impl PageCryptoEngine {
             helper,
             cursor: 0,
             last_lane: None,
+            foreign_first: false,
         }
     }
     /// The crypto thread's clock and entropy.
@@ -1337,9 +1343,21 @@ impl PageCryptoEngine {
         self.share.retry_deferred();
         let mut processed = 0;
         while processed < budget {
+            // Alternate which source is tried first. A helper whose local lanes
+            // never run empty would otherwise never reach the foreign queue,
+            // retaining forwarded jobs and their permits indefinitely.
+            if self.foreign_first
+                && let Some(forwarded) = self.share.take_foreign()
+            {
+                self.foreign_first = !self.foreign_first;
+                self.run_forwarded(forwarded);
+                processed += 1;
+                continue;
+            }
             let Some((source, job)) = self.share.take(&mut self.cursor)? else {
                 match self.share.take_foreign() {
                     Some(forwarded) => {
+                        self.foreign_first = !self.foreign_first;
                         self.run_forwarded(forwarded);
                         processed += 1;
                         continue;
@@ -1347,6 +1365,7 @@ impl PageCryptoEngine {
                     None => break,
                 }
             };
+            self.foreign_first = !self.foreign_first;
             // A job for memory on another node runs on that node's helpers.
             let Some(mut job) = self.share.forward(source, job) else {
                 processed += 1;
@@ -5449,6 +5468,147 @@ mod tests {
         engines[0].poll_budgeted(&mut cx, 1).unwrap();
         assert!(engines[0].is_drained());
         assert!(engines[1].is_drained());
+    }
+    /// A helper whose local lane never runs empty still alternates to the
+    /// foreign queue, so a job forwarded from another node completes.
+    #[test]
+    fn forwarded_job_runs_while_local_lane_stays_backlogged() {
+        use crate::admission::AdmissionPolicy;
+        use crate::memory::BufferPool;
+        use crate::security::CryptoId;
+        use crate::security::pair;
+        const DRIVE_CALLS: u64 = 4;
+        let env = racer_io::Env::host();
+        let keys = crate::test_support::security::keys(&env);
+        let admission = Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(
+            crate::test_support::cluster::config(false).limits,
+        )));
+        let pool = BufferPool::new(admission.clone());
+        let descriptor = envelope();
+        let cache = &descriptor.page.version.object.cache;
+        let scope = RequestScope::host(
+            RequestId([5; 16]),
+            std::time::Instant::now() + std::time::Duration::from_secs(10),
+        )
+        .unwrap();
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        // The far node's helper has a local lane that never runs dry: twice as
+        // many jobs are queued as budget-one turns that will be driven.
+        let far = CryptoShare::on_node(1, Some(1));
+        let (far_io, far_port) = pair(WorkerId(1), 1, NonZeroUsize::new(16).unwrap());
+        far.install(0, far_port);
+        let mut engine = PageCryptoEngine::new(CryptoRuntime::shared(
+            far.clone(),
+            0,
+            racer_io::WorkerCtx::host(),
+        ));
+        for sequence in 0..DRIVE_CALLS * 2 {
+            let plaintext = pool
+                .plaintext(
+                    admission
+                        .reserve(Some(cache), ResourceClass::Plaintext, 5)
+                        .unwrap(),
+                    5,
+                )
+                .unwrap();
+            let reservation = admission
+                .reserve(Some(cache), ResourceClass::Ciphertext, 5 + TAG_LEN)
+                .unwrap();
+            let Poll::Ready(Ok(permit)) = far_io.poll_reserve(
+                &mut cx,
+                CryptoId {
+                    worker: WorkerId(1),
+                    generation: 1,
+                    sequence,
+                },
+            ) else {
+                panic!("reserve local job");
+            };
+            assert!(
+                far_io
+                    .try_submit(permit.job(
+                        CryptoInput::Encrypt {
+                            page_size: racer_wire::object::PageSize::DEFAULT,
+                            page: descriptor.page.clone(),
+                            plaintext,
+                            ciphertext: crate::memory::fixture_encrypt_output(
+                                &admission,
+                                reservation
+                            ),
+                        },
+                        keys.active(cache, KeyPurpose::Page).unwrap(),
+                        scope.clone(),
+                    ))
+                    .is_ok()
+            );
+        }
+        // The near node's helper forwards one decrypt into the far node's
+        // foreign queue.
+        let near = CryptoShare::on_node(1, Some(0));
+        CryptoShare::link(&[near.clone(), far.clone()]);
+        let (near_io, near_port) = pair(WorkerId(9), 1, NonZeroUsize::new(1).unwrap());
+        near.install(0, near_port);
+        let mut near_engine = PageCryptoEngine::new(CryptoRuntime::shared(
+            near.clone(),
+            0,
+            racer_io::WorkerCtx::host(),
+        ));
+        let mut ciphertext = vec![0; 5 + TAG_LEN];
+        racer_crypto::seal(
+            &crate::test_support::test_vector([7; 32]),
+            &descriptor.nonce.0,
+            &page_aad(&descriptor).unwrap(),
+            b"hello",
+            &mut ciphertext,
+        )
+        .unwrap();
+        let cipher = pool
+            .ciphertext(
+                admission
+                    .reserve(Some(cache), ResourceClass::Ciphertext, ciphertext.len())
+                    .unwrap(),
+                descriptor.clone(),
+                ciphertext,
+            )
+            .unwrap();
+        let id = CryptoId {
+            worker: WorkerId(9),
+            generation: 1,
+            sequence: 0,
+        };
+        let Poll::Ready(Ok(permit)) = near_io.poll_reserve(&mut cx, id) else {
+            panic!("reserve forwarded job");
+        };
+        let mut job = permit.job(
+            CryptoInput::Decrypt {
+                ciphertext: cipher,
+                plaintext: crate::memory::fixture_plaintext(&admission, Some(cache), &[0; 5]),
+            },
+            keys.active(cache, KeyPurpose::Page).unwrap(),
+            scope,
+        );
+        job.permit.measurement.node = Some(1);
+        assert!(near_io.try_submit(job).is_ok());
+        near_engine.poll_budgeted(&mut cx, 1).unwrap();
+        assert_eq!(far.foreign().jobs.len(), 1);
+        // Every turn starts with local work still queued, so the foreign job
+        // only runs if the helper alternates its preferred source.
+        for _ in 0..DRIVE_CALLS {
+            engine.poll_budgeted(&mut cx, 1).unwrap();
+            assert!(
+                far.slot(0).as_ref().unwrap().port.has_jobs(),
+                "local lane must stay backlogged"
+            );
+        }
+        let Poll::Ready(Ok(Some(completion))) = near_io.poll_completion(&mut cx) else {
+            panic!("the forwarded job completed on its origin lane");
+        };
+        assert_eq!(completion.id(), id);
+        assert!(completion.permit.measurement.forwarded);
+        assert!(matches!(
+            completion.outcome,
+            CryptoOutcome::Completed(CryptoOutput::Decrypted(..))
+        ));
     }
     /// Separate shares never expose one lane's backlog to another helper.
     #[test]
