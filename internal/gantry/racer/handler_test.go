@@ -1128,7 +1128,7 @@ func TestRacerUnavailableFailsClosed(t *testing.T) {
 
 		logger := slog.New(slog.NewJSONHandler(&logs, nil))
 		cfg := racerConfig()
-		cfg.RacerEnabled = true
+		cfg.RacerCache = "gantry"
 		trap := &racerDirectTrap{}
 		server := mirror.New(cfg, trap, trap, mirror.WithContentBackend(nil), mirror.WithLogger(logger))
 		w := httptest.NewRecorder()
@@ -1148,7 +1148,7 @@ func TestRacerUnavailableFailsClosed(t *testing.T) {
 
 		logger := slog.New(slog.NewJSONHandler(&logs, nil))
 		cfg := racerConfig()
-		cfg.RacerEnabled = true
+		cfg.RacerCache = "gantry"
 		trap := &racerDirectTrap{}
 		server := mirror.New(cfg, trap, trap, mirror.WithContentBackend(NewHandler(nil, trap, logger)))
 		ids := make(map[string]bool)
@@ -1187,7 +1187,7 @@ func TestRacerUnavailableFailsClosed(t *testing.T) {
 		for _, mode := range handlerRequestModes() {
 			t.Run(state+"/"+mode.name, func(t *testing.T) {
 				cfg := racerConfig()
-				cfg.RacerEnabled = true
+				cfg.RacerCache = "gantry"
 
 				var client Client
 

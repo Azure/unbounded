@@ -85,7 +85,7 @@ func TestOverlayBDContainersShareConfiguredEndpoint(t *testing.T) {
 
 func TestOverlayBDRejectsSocketOutsideSharedDirectory(t *testing.T) {
 	deployDir := filepath.Dir(sourceFile(t))
-	helm := filepath.Clean(filepath.Join(deployDir, "..", "..", "bin", "helm"))
+	helm := helmBinary(t)
 
 	for _, address := range []string{"/run/custom/snapshotter.sock", "/run/gantry-overlaybd/../snapshotter.sock", "/run/gantry-overlaybd/nested/snapshotter.sock", "/run/gantry-overlaybd"} {
 		for _, skipSchema := range []bool{false, true} {

@@ -97,7 +97,7 @@ func TestGantryOriginEnablesOwnedRecoveryAfterDirectoryPreparation(t *testing.T)
 	want := errors.New("serve result")
 	called := false
 
-	err := serveOriginAt(t.Context(), racersdk.OriginConfig{}, nil, root,
+	err := serveOriginAt(t.Context(), racersdk.OriginConfig{Cache: "gantry"}, nil, root,
 		func(_ context.Context, config racersdk.OriginConfig, _ racersdk.Origin) error {
 			called = true
 
@@ -141,7 +141,7 @@ func TestPrepareRacerOriginDirectory(t *testing.T) {
 			var workers sync.WaitGroup
 			for range 8 {
 				workers.Go(func() {
-					if err := prepareRacerOriginDirectory(root); err != nil {
+					if err := prepareRacerOriginDirectory(root, "gantry"); err != nil {
 						t.Error(err)
 					}
 				})
@@ -174,7 +174,7 @@ func TestPrepareRacerOriginDirectory(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			if err := prepareRacerOriginDirectory(root); err != nil {
+			if err := prepareRacerOriginDirectory(root, "gantry"); err != nil {
 				t.Fatal(err)
 			}
 
@@ -228,7 +228,7 @@ func TestPrepareRacerOriginDirectoryRejectsUnsafePaths(t *testing.T) {
 					t.Fatal(err)
 				}
 
-				if err := prepareRacerOriginDirectory(root); err == nil {
+				if err := prepareRacerOriginDirectory(root, "gantry"); err == nil {
 					t.Fatal("accepted unsafe directory")
 				}
 
@@ -240,9 +240,22 @@ func TestPrepareRacerOriginDirectoryRejectsUnsafePaths(t *testing.T) {
 		}
 	}
 
+	t.Run("invalid-cache", func(t *testing.T) {
+		for _, cache := range []string{"", ".", "..", "a/b", "../escape"} {
+			root := t.TempDir()
+			if err := prepareRacerOriginDirectory(root, cache); err == nil {
+				t.Fatalf("accepted cache %q", cache)
+			}
+
+			if entries, err := os.ReadDir(root); err != nil || len(entries) != 0 {
+				t.Fatalf("cache %q created %v (%v)", cache, entries, err)
+			}
+		}
+	})
+
 	t.Run("missing-mount", func(t *testing.T) {
 		root := filepath.Join(t.TempDir(), "missing")
-		if err := prepareRacerOriginDirectory(root); !os.IsNotExist(err) {
+		if err := prepareRacerOriginDirectory(root, "gantry"); !os.IsNotExist(err) {
 			t.Fatalf("expected missing mount error, got %v", err)
 		}
 
@@ -253,7 +266,9 @@ func TestPrepareRacerOriginDirectoryRejectsUnsafePaths(t *testing.T) {
 }
 
 func TestRacerSDKConfigWiring(t *testing.T) {
-	if SocketPath("origin") != "/run/racer/gantry/origin/socket" || SocketPath("client") != "/run/racer/gantry/client/socket" {
+	const cache = "build-cache"
+
+	if SocketPath(cache, "origin") != "/run/racer/build-cache/origin/socket" || SocketPath(cache, "client") != "/run/racer/build-cache/client/socket" {
 		t.Fatal("unexpected canonical sockets")
 	}
 
@@ -267,10 +282,10 @@ func TestRacerSDKConfigWiring(t *testing.T) {
 		{name: "explicit limits", config: &config.Config{RacerMaxConnections: 7, RacerOriginConcurrentRequests: 3}, connections: 7, requests: 3},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			client := ClientConfig(test.config, CacheName)
+			client := ClientConfig(test.config, cache)
 
-			origin := OriginConfig(test.config, CacheName)
-			if client.Cache != CacheName || origin.Cache != CacheName || client.MaxConnections != test.connections || origin.MaxConcurrentRequests != test.requests {
+			origin := OriginConfig(test.config, cache)
+			if client.Cache != cache || origin.Cache != cache || client.MaxConnections != test.connections || origin.MaxConcurrentRequests != test.requests {
 				t.Fatalf("client=%+v origin=%+v", client, origin)
 			}
 

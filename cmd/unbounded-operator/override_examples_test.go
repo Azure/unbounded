@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // SPDX-License-Identifier: Apache-2.0
 
-package operator
+package main
 
 import (
 	"io/fs"
@@ -195,10 +195,10 @@ func assertExampleContainersExist(t *testing.T, entry override.SourcedEntry) {
 // componentFlagSets maps a component to the command whose flags its container
 // actually parses, for the components this package can reach.
 //
-// Only metalman qualifies today: its command is built in internal/, so this
-// package may import it. machina, net, and gantry all define their
-// flags in cmd/ packages, which internal/ must not import (see AGENTS.md), so
-// an extraArgs example naming one of those cannot be checked here.
+// Only metalman qualifies today: its command is built in an importable package
+// (internal/metalman/commands). machina, net, and gantry register their flags
+// in their binaries' own packages, which this package does not import, so an
+// extraArgs example naming one of those cannot be checked here.
 var componentFlagSets = map[string]func() *cobra.Command{
 	"metalman": commands.ServePXECmd,
 }

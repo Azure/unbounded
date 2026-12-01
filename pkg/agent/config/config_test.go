@@ -591,6 +591,8 @@ func TestImageCredentialProviderValidate(t *testing.T) {
 		{name: "relative config path", provider: &ImageCredentialProvider{ConfigPath: "config.yaml", BinDir: "/usr/bin"}, wantErr: "absolute path"},
 		{name: "unclean binary directory", provider: &ImageCredentialProvider{ConfigPath: "/etc/config.yaml", BinDir: "/usr/local/../bin"}, wantErr: "clean absolute path"},
 		{name: "unsafe config path", provider: &ImageCredentialProvider{ConfigPath: `/etc/config"bad.yaml`, BinDir: "/usr/bin"}, wantErr: "unsafe in a systemd argument"},
+		{name: "single quote in config path", provider: &ImageCredentialProvider{ConfigPath: "/etc/config'prod'.yaml", BinDir: "/usr/bin"}, wantErr: "Kubelet.ImageCredentialProvider.ConfigPath"},
+		{name: "single quote in binary directory", provider: &ImageCredentialProvider{ConfigPath: "/etc/config.yaml", BinDir: "/usr/bin'prod'"}, wantErr: "Kubelet.ImageCredentialProvider.BinDir"},
 	}
 
 	for _, tt := range tests {
@@ -598,6 +600,37 @@ func TestImageCredentialProviderValidate(t *testing.T) {
 			t.Parallel()
 
 			err := tt.provider.Validate()
+			if tt.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+
+			require.ErrorContains(t, err, tt.wantErr)
+		})
+	}
+}
+
+func TestKubeletConfigDirValidate(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		configDir string
+		wantErr   string
+	}{
+		{name: "unset"},
+		{name: "absolute path", configDir: "/etc/kubernetes/kubelet.conf.d"},
+		{name: "relative path", configDir: "kubelet.conf.d", wantErr: "absolute path"},
+		{name: "unclean path", configDir: "/etc/kubernetes/../kubelet.conf.d", wantErr: "clean absolute path"},
+		{name: "unsafe path", configDir: `/etc/kubernetes/"config.d`, wantErr: "unsafe in a systemd argument"},
+		{name: "single quotes", configDir: "/etc/kubernetes/config'prod'.d", wantErr: "unsafe in a systemd argument"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			err := (&AgentKubeletConfig{ConfigDir: tt.configDir}).Validate()
 			if tt.wantErr == "" {
 				require.NoError(t, err)
 				return

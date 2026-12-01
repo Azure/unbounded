@@ -1172,17 +1172,7 @@ func renderChart(t *testing.T, operatorProfile bool, extraArgs ...string) string
 	t.Helper()
 
 	deployDir := filepath.Dir(sourceFile(t))
-	repositoryDir := filepath.Clean(filepath.Join(deployDir, "..", ".."))
-
-	helm := filepath.Join(repositoryDir, "bin", "helm")
-	if _, err := os.Stat(helm); err != nil {
-		var lookupErr error
-
-		helm, lookupErr = exec.LookPath("helm")
-		if lookupErr != nil {
-			t.Fatal("helm not found; run make install-helm")
-		}
-	}
+	helm := helmBinary(t)
 
 	outputRoot := t.TempDir()
 
@@ -1343,6 +1333,24 @@ func sourceFile(t *testing.T) string {
 	}
 
 	return file
+}
+
+// helmBinary returns the repository's bin/helm, or helm from PATH when
+// bin/helm is not installed.
+func helmBinary(t *testing.T) string {
+	t.Helper()
+
+	helm := filepath.Join(filepath.Dir(sourceFile(t)), "..", "..", "bin", "helm")
+	if _, err := os.Stat(helm); err == nil {
+		return filepath.Clean(helm)
+	}
+
+	helm, err := exec.LookPath("helm")
+	if err != nil {
+		t.Fatal("helm not found; run make install-helm")
+	}
+
+	return helm
 }
 
 func TestRendersConfiguredAgentUpdateStrategy(t *testing.T) {
