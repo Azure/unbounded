@@ -90,14 +90,14 @@ func TestValidateEndpointErrorsDoNotLeakCredentials(t *testing.T) {
 		"http://private-user:private-password@:5000/private-path",
 	} {
 		t.Run(endpoint, func(t *testing.T) {
-			for _, racer := range []bool{false, true} {
+			for _, racer := range []string{"", "gantry"} {
 				c := NewDefault()
-				c.RacerEnabled = racer
+				c.RacerCache = racer
 				c.UpstreamRegistries = []UpstreamRegistry{{Name: "registry.example", Endpoint: endpoint}}
 
 				err := c.Validate()
 				if err == nil || !strings.Contains(err.Error(), "upstream_registries[0].endpoint") {
-					t.Fatalf("RacerEnabled=%t: expected endpoint validation error, got %v", racer, err)
+					t.Fatalf("RacerCache=%q: expected endpoint validation error, got %v", racer, err)
 				}
 
 				if strings.Contains(err.Error(), "private") {
@@ -122,10 +122,10 @@ func TestValidateEndpointParseErrors(t *testing.T) {
 		{"empty bracketed host", "[]:443/private-path"},
 	} {
 		for _, scheme := range []string{"http://", "https://"} {
-			for _, racer := range []bool{false, true} {
-				t.Run(fmt.Sprintf("%s/%s/racer=%t", tt.name, scheme, racer), func(t *testing.T) {
+			for _, racer := range []string{"", "gantry"} {
+				t.Run(fmt.Sprintf("%s/%s/racer=%q", tt.name, scheme, racer), func(t *testing.T) {
 					c := NewDefault()
-					c.RacerEnabled = racer
+					c.RacerCache = racer
 					c.UpstreamRegistries = []UpstreamRegistry{{Name: "registry.example", Endpoint: scheme + tt.endpoint}}
 
 					const want = "upstream_registries[0].endpoint: invalid URL"
@@ -151,13 +151,13 @@ func TestValidateEndpointValidHostname(t *testing.T) {
 		"https://private%2Duser:private%2Dpassword@registry.example:443/prefix%2Fpath",
 	} {
 		t.Run(endpoint, func(t *testing.T) {
-			for _, racer := range []bool{false, true} {
+			for _, racer := range []string{"", "gantry"} {
 				c := NewDefault()
-				c.RacerEnabled = racer
+				c.RacerCache = racer
 				c.UpstreamRegistries = []UpstreamRegistry{{Name: "registry.example", Endpoint: endpoint}}
 
 				if err := c.Validate(); err != nil {
-					t.Fatalf("RacerEnabled=%t: %v", racer, err)
+					t.Fatalf("RacerCache=%q: %v", racer, err)
 				}
 			}
 		})

@@ -89,3 +89,24 @@ LocalDNS requires direct IPv4 nameservers in `/etc/resolv.conf`, or a
 `systemd-resolved` stub backed by direct nameservers in
 `/run/systemd/resolve/resolv.conf`. Other local caching stubs and split-DNS
 routing policies are not supported when LocalDNS is enabled.
+
+## Kubelet serving certificates
+
+Kubelet serving certificate bootstrap is off by default. When joining an AKS
+cluster that approves and signs `kubernetes.io/kubelet-serving` certificate
+signing requests (CSRs) for your workers, set `Kubelet.Configuration.serverTLSBootstrap`
+to `true` to use cluster-signed kubelet serving certificates:
+
+```json
+{
+  "Kubelet": {
+    "Configuration": {
+      "serverTLSBootstrap": true
+    }
+  }
+}
+```
+
+Use `kubectl get csr` to verify that the worker's serving CSR reaches
+`Approved,Issued`. Until the first serving certificate is issued, the node can
+be `Ready` while `kubectl logs`, `kubectl exec`, and `kubectl port-forward` fail.

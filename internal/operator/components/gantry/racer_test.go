@@ -18,13 +18,12 @@ import (
 
 	unboundedv1alpha3 "github.com/Azure/unbounded/api/machina/v1alpha3"
 	racerv1 "github.com/Azure/unbounded/api/racer/v1alpha1"
-	gantryracer "github.com/Azure/unbounded/internal/gantry/racer"
 	"github.com/Azure/unbounded/internal/operator/component"
 	"github.com/Azure/unbounded/internal/racer/workload"
 )
 
 func racerCache() *racerv1.ClusterCache {
-	return &racerv1.ClusterCache{ObjectMeta: metav1.ObjectMeta{Name: RacerCacheName}}
+	return &racerv1.ClusterCache{ObjectMeta: metav1.ObjectMeta{Name: racerCacheName}}
 }
 
 // racerDaemonSet returns a dataplane DaemonSet whose placement differs from
@@ -89,7 +88,7 @@ func agentContainer(t *testing.T, ds *appsv1.DaemonSet) corev1.Container {
 
 func racerEnv(container corev1.Container) (string, bool) {
 	for _, env := range container.Env {
-		if env.Name == racerEnabledEnv {
+		if env.Name == racerCacheEnv {
 			return env.Value, true
 		}
 	}
@@ -108,12 +107,6 @@ func planGantry(t *testing.T, env *component.Env, sites ...unboundedv1alpha3.Sit
 	return plan, res
 }
 
-func TestRacerCacheNameMatchesAgent(t *testing.T) {
-	if RacerCacheName != gantryracer.CacheName {
-		t.Fatalf("RacerCacheName = %q, Gantry agent serves %q", RacerCacheName, gantryracer.CacheName)
-	}
-}
-
 func TestPlanWithoutRacerCacheKeepsDefaultMode(t *testing.T) {
 	env := testEnv(t, racerDaemonSet())
 
@@ -124,7 +117,7 @@ func TestPlanWithoutRacerCacheKeepsDefaultMode(t *testing.T) {
 
 	ds, _ := agentDaemonSet(t, plan)
 	if _, ok := racerEnv(agentContainer(t, ds)); ok {
-		t.Fatalf("%s set without ClusterCache/%s", racerEnabledEnv, RacerCacheName)
+		t.Fatalf("%s set without ClusterCache/%s", racerCacheEnv, racerCacheName)
 	}
 
 	if ds.Spec.Template.Spec.NodeSelector["pool"] == "cache" {
@@ -146,8 +139,8 @@ func TestPlanWithRacerCacheConfiguresRacerBackend(t *testing.T) {
 	}
 
 	container := agentContainer(t, ds)
-	if value, ok := racerEnv(container); !ok || value != "true" {
-		t.Fatalf("%s = %q (set=%t), want true", racerEnabledEnv, value, ok)
+	if value, ok := racerEnv(container); !ok || value != racerCacheName {
+		t.Fatalf("%s = %q (set=%t), want %q", racerCacheEnv, value, ok, racerCacheName)
 	}
 
 	// The container image and config hash are still stamped in Racer mode.
@@ -269,7 +262,7 @@ func TestPlanRetainedInstallationFollowsRacerCache(t *testing.T) {
 	plan, _ := planGantry(t, env, *siteWithGantry("edge", &no))
 
 	ds, _ := agentDaemonSet(t, plan)
-	if value, ok := racerEnv(agentContainer(t, ds)); !ok || value != "true" {
+	if value, ok := racerEnv(agentContainer(t, ds)); !ok || value != racerCacheName {
 		t.Fatal("retained Gantry installation did not switch to the Racer backend")
 	}
 }
@@ -283,7 +276,7 @@ func TestApplyRacerModeIsIdempotent(t *testing.T) {
 			"nodeSelector": map[string]any{"kubernetes.io/os": "linux"},
 			"tolerations":  []any{map[string]any{"operator": "Exists"}},
 			"containers": []any{
-				map[string]any{"name": agentContainerName, "env": []any{map[string]any{"name": racerEnabledEnv, "value": "false"}}},
+				map[string]any{"name": agentContainerName, "env": []any{map[string]any{"name": racerCacheEnv, "value": "stale"}}},
 				map[string]any{"name": "sidecar"},
 			},
 		}}},
@@ -312,7 +305,7 @@ func TestApplyRacerModeIsIdempotent(t *testing.T) {
 	}
 
 	agent := pod.Containers[0]
-	if len(agent.Env) != 1 || agent.Env[0].Value != "true" || len(agent.VolumeMounts) != 2 {
+	if len(agent.Env) != 1 || agent.Env[0].Value != racerCacheName || len(agent.VolumeMounts) != 2 {
 		t.Fatalf("agent = %+v, want one Racer env var and two mounts", agent)
 	}
 

@@ -35,9 +35,6 @@ import (
 	"github.com/Azure/unbounded/pkg/racersdk"
 )
 
-// CacheName is the fixed cache shared by Gantry's Racer client and origin.
-const CacheName = "gantry"
-
 const (
 	socketRoot                     = "/run/racer"
 	metadataTTL                    = 24 * time.Hour
@@ -329,9 +326,9 @@ func classifyError(err error) error {
 
 // Origin socket ownership.
 
-// SocketPath returns the canonical Gantry socket path for an SDK role.
-func SocketPath(role string) string {
-	return filepath.Join(socketRoot, CacheName, role, "socket")
+// SocketPath returns the socket path the SDK uses for a cache and role.
+func SocketPath(cache, role string) string {
+	return filepath.Join(socketRoot, cache, role, "socket")
 }
 
 // ServeOrigin prepares Gantry's endpoint and enables recovery of owned stale sockets.
@@ -340,7 +337,7 @@ func ServeOrigin(ctx context.Context, config racersdk.OriginConfig, origin racer
 }
 
 func serveOriginAt(ctx context.Context, config racersdk.OriginConfig, origin racersdk.Origin, root string, serve func(context.Context, racersdk.OriginConfig, racersdk.Origin) error) error {
-	if err := prepareRacerOriginDirectory(root); err != nil {
+	if err := prepareRacerOriginDirectory(root, config.Cache); err != nil {
 		return fmt.Errorf("prepare origin directory: %w", err)
 	}
 
@@ -354,9 +351,13 @@ func serveOriginAt(ctx context.Context, config racersdk.OriginConfig, origin rac
 // directory. Match Racer's 0755 directory mode without changing existing modes
 // or touching either socket. As with the SDK, ancestors must be trusted against
 // concurrent replacement, and symlink traversal is refused.
-func prepareRacerOriginDirectory(root string) error {
+func prepareRacerOriginDirectory(root, cache string) error {
 	if !filepath.IsAbs(root) || filepath.Clean(root) != root {
 		return fmt.Errorf("invalid socket root %q", root)
+	}
+
+	if cache == "" || cache == "." || cache == ".." || filepath.Base(cache) != cache {
+		return fmt.Errorf("invalid cache name %q", cache)
 	}
 
 	parent := string(filepath.Separator)
@@ -367,7 +368,7 @@ func prepareRacerOriginDirectory(root string) error {
 		}
 	}
 
-	for _, part := range []string{CacheName, "origin"} {
+	for _, part := range []string{cache, "origin"} {
 		parent = filepath.Join(parent, part)
 		if err := os.Mkdir(parent, 0o755); err != nil && !os.IsExist(err) {
 			return err
