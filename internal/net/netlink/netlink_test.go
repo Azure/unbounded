@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/vishvananda/netlink"
@@ -83,6 +84,73 @@ func TestLinkManager_parseAddress(t *testing.T) {
 			ones, _ := addr.Mask.Size()
 			if ones != tt.wantPrefix {
 				t.Errorf("expected prefix %d, got %d", tt.wantPrefix, ones)
+			}
+		})
+	}
+}
+
+func TestBuildAddressSyncPlanMatchesPrefixAndPreservesLinkLocal(t *testing.T) {
+	address := func(value string) *netlink.Addr {
+		t.Helper()
+
+		addr, err := parseAddress(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		return addr
+	}
+	cidrs := func(values []*netlink.Addr) []string {
+		result := make([]string, 0, len(values))
+		for _, addr := range values {
+			result = append(result, addr.IPNet.String())
+		}
+
+		return result
+	}
+	removedCIDRs := func(values []netlink.Addr) []string {
+		result := make([]string, 0, len(values))
+		for _, addr := range values {
+			result = append(result, addr.IPNet.String())
+		}
+
+		return result
+	}
+
+	for _, test := range []struct {
+		name       string
+		current    []string
+		desired    []string
+		removeAll  bool
+		wantAdd    []string
+		wantRemove []string
+	}{
+		{name: "unchanged", current: []string{"10.244.1.1/32"}, desired: []string{"10.244.1.1/32"}},
+		{name: "IPv4 prefix replacement", current: []string{"10.244.1.1/24"}, desired: []string{"10.244.1.1/32"}, wantAdd: []string{"10.244.1.1/32"}, wantRemove: []string{"10.244.1.1/24"}},
+		{name: "IPv6 prefix replacement", current: []string{"fd00:1::1/64"}, desired: []string{"fd00:1::1/128"}, wantAdd: []string{"fd00:1::1/128"}, wantRemove: []string{"fd00:1::1/64"}},
+		{name: "missing address", desired: []string{"10.244.1.1/32"}, wantAdd: []string{"10.244.1.1/32"}},
+		{name: "stale address", current: []string{"10.244.1.1/32"}, wantRemove: []string{"10.244.1.1/32"}},
+		{name: "preserve link local", current: []string{"169.254.1.1/32"}},
+		{name: "remove link local", current: []string{"169.254.1.1/32"}, removeAll: true, wantRemove: []string{"169.254.1.1/32"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			current := make([]netlink.Addr, 0, len(test.current))
+			for _, value := range test.current {
+				current = append(current, *address(value))
+			}
+
+			desired := make([]*netlink.Addr, 0, len(test.desired))
+			for _, value := range test.desired {
+				desired = append(desired, address(value))
+			}
+
+			plan := buildAddressSyncPlan(current, desired, test.removeAll)
+			if got := cidrs(plan.add); !slices.Equal(got, test.wantAdd) {
+				t.Fatalf("add = %v, want %v", got, test.wantAdd)
+			}
+
+			if got := removedCIDRs(plan.remove); !slices.Equal(got, test.wantRemove) {
+				t.Fatalf("remove = %v, want %v", got, test.wantRemove)
 			}
 		})
 	}
