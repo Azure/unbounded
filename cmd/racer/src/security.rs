@@ -861,17 +861,17 @@ impl CryptoShare {
     }
     /// Wake every idle helper to recheck a drain transition. Draining is
     /// share-wide, so any parked helper may be the one that must publish the
-    /// share's final drain; waking one would leave the rest parked. When no
-    /// helper is idle, fall back to every registered driver, as [`Self::wake_idle`]
-    /// falls back to one.
+    /// share's final drain; waking one would leave the rest parked. Wake each
+    /// helper's registered driver as well as the waker of its last poll when
+    /// they differ, so a diagnostic or noop poll cannot hide the helper. When
+    /// no helper is idle, fall back to every registered driver, as
+    /// [`Self::wake_idle`] falls back to one.
     fn wake_all_idle(&self) {
-        let wakers = {
+        let idle = {
             let mut idle = self.idle();
-            idle.drain(..)
-                .map(|(_, waker)| waker)
-                .collect::<Vec<Waker>>()
+            idle.drain(..).collect::<Vec<(usize, Waker)>>()
         };
-        if wakers.is_empty() {
+        if idle.is_empty() {
             let drivers = {
                 let drivers = self.drivers();
                 drivers
@@ -884,8 +884,25 @@ impl CryptoShare {
             }
             return;
         }
-        for waker in wakers {
-            waker.wake();
+        for (helper, waiter) in idle {
+            // Clone the registered driver out before waking anything: never
+            // hold `idle` and `drivers` together, and never wake under a lock.
+            let driver = {
+                let drivers = self.drivers();
+                drivers
+                    .iter()
+                    .find(|(idle, _)| *idle == helper)
+                    .map(|(_, waker)| waker.clone())
+            };
+            match driver {
+                Some(driver) => {
+                    driver.wake_by_ref();
+                    if !driver.will_wake(&waiter) {
+                        waiter.wake();
+                    }
+                }
+                None => waiter.wake(),
+            }
         }
     }
     fn set_idle(&self, helper: usize, waker: &Waker) {
@@ -5822,6 +5839,78 @@ mod tests {
                 drains[index].as_mut().poll(&mut cx),
                 Poll::Ready(Ok(()))
             ));
+        }
+    }
+    /// A noop poll waker must not hide a parked helper from its registered
+    /// driver when a drain transition wakes every parked helper.
+    #[test]
+    fn lane_closure_wakes_driver_of_noop_parked_helper() {
+        use std::sync::atomic::AtomicUsize;
+        let share = CryptoShare::new(1);
+        let (io, port) = pair(WorkerId(0), 1, NonZeroUsize::new(4).unwrap());
+        share.install(0, port);
+        // Isolate the closure wake from the lane port's dispatcher wake, which
+        // would otherwise wake one parked helper before the closure is seen.
+        share
+            .slot(0)
+            .as_ref()
+            .unwrap()
+            .port
+            .register_notification(futures::task::noop_waker_ref());
+        let scope = RequestScope::host(
+            RequestId([10; 16]),
+            std::time::Instant::now() + std::time::Duration::from_secs(10),
+        )
+        .unwrap();
+        let mut engines = (0..3)
+            .map(|helper| {
+                PageCryptoEngine::new(CryptoRuntime::shared(
+                    share.clone(),
+                    helper,
+                    racer_io::WorkerCtx::host(),
+                ))
+            })
+            .collect::<Vec<_>>();
+        let drivers = (0..3)
+            .map(|_| Arc::new(WakeCount(AtomicUsize::new(0))))
+            .collect::<Vec<_>>();
+        let driver_wakers = drivers
+            .iter()
+            .map(|count| futures::task::waker(count.clone()))
+            .collect::<Vec<_>>();
+        for (engine, waker) in engines.iter().zip(&driver_wakers) {
+            engine.register_driver(waker);
+        }
+        let mut drains = engines
+            .iter_mut()
+            .map(|engine| engine.drain(&scope))
+            .collect::<Vec<_>>();
+        // Two helpers park with noop poll wakers, so only their registered
+        // drivers can wake them.
+        for drain in drains.iter_mut().take(2) {
+            assert!(
+                drain
+                    .as_mut()
+                    .poll(&mut Context::from_waker(futures::task::noop_waker_ref()))
+                    .is_pending()
+            );
+        }
+        assert_eq!(drivers[0].0.load(Ordering::SeqCst), 0);
+        assert_eq!(drivers[1].0.load(Ordering::SeqCst), 0);
+        // The third helper observes the closure; both parked helpers' drivers
+        // must wake so their drains recheck.
+        io.close_submissions().unwrap();
+        let mut cx = Context::from_waker(&driver_wakers[2]);
+        assert!(matches!(
+            drains[2].as_mut().poll(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(drivers[0].0.load(Ordering::SeqCst), 1);
+        assert_eq!(drivers[1].0.load(Ordering::SeqCst), 1);
+        // Every drain rechecks and completes.
+        for (index, drain) in drains.iter_mut().enumerate() {
+            let mut cx = Context::from_waker(&driver_wakers[index]);
+            assert!(matches!(drain.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
         }
     }
     /// A deferred completion is retried at the start of any helper's turn,
