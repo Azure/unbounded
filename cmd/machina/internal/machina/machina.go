@@ -9,7 +9,7 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/Azure/unbounded/cmd/machina/machina/controller"
+	"github.com/Azure/unbounded/cmd/machina/internal/controller"
 	"github.com/Azure/unbounded/internal/version"
 )
 

@@ -6727,7 +6727,7 @@ def set_effective_isolation(mode: str) -> None:
     ISOLATION_MODE = mode
 
 
-# Ordered mode pairs the daemon changes in place (pkg/agent/isolation/migrate.Plan).
+# Ordered mode pairs the daemon changes in place (cmd/agent/internal/migrate.Plan).
 # In place needs a target with a slot of its own beside the source; none has no
 # slot, so only nspawn and container change in place, in both directions, and
 # any pair involving none is a reprovision.
@@ -6859,7 +6859,7 @@ def assert_no_automatic_retry(change: dict[str, Any], soak_secs: int | None = No
 
 # status.isolationChange reasons of a change the agent refused before touching
 # the node; the controller reports them as ChangeRefused, any other failure as
-# ChangeFailed (cmd/machina/machina/controller/isolation_conditions.go).
+# ChangeFailed (cmd/machina/internal/controller/isolation_conditions.go).
 REASON_REPROVISION_NOT_ALLOWED = "ReprovisionNotAllowed"
 REASON_EXPERIMENTAL_NOT_ENABLED = "ExperimentalNotEnabled"
 REFUSED_CHANGE_REASONS = (REASON_REPROVISION_NOT_ALLOWED, REASON_EXPERIMENTAL_NOT_ENABLED, "UnsupportedMode")
@@ -7282,7 +7282,7 @@ def isolation_drift_expectation(spec_isolation: str, observed: str,
                                 now: float | None = None) -> tuple[str, str]:
     """Return the IsolationDrift status and reason the machina controller sets
     for a Machine spec, the mode the agent reported and its status.isolationChange.
-    An empty spec declares nothing. cmd/machina/machina/controller/isolation_conditions.go."""
+    An empty spec declares nothing. cmd/machina/internal/controller/isolation_conditions.go."""
     if not spec_isolation:
         return "False", "NoModeDeclared"
     if spec_isolation == observed:
