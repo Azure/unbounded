@@ -731,6 +731,9 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: Test Racer contention measurement helper
+        run: timeout --signal=TERM --kill-after=10s 60s python3 -B -m unittest discover -s hack/scripts -p test_racer_contention.py -v
+
       - name: Run Python client and vLLM plugin tests
         run: timeout --signal=TERM --kill-after=10s 540s make racer-python-test
 
