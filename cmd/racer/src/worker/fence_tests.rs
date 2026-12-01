@@ -144,7 +144,11 @@ fn simulated_self_waking_inner_fences_keep_the_lane_notified() {
 
 #[test]
 fn kernel_self_waking_inner_fences_skip_parking() {
-    assert_self_waking_fences(&racer_io::Env::host());
+    let env = racer_io::Env::host();
+    if crate::test_support::enrollment::reactor(&env).is_none() {
+        return;
+    }
+    assert_self_waking_fences(&env);
 }
 
 fn submit_crypto(service: &IoService, env: &racer_io::Env, scope: &RequestScope) {
