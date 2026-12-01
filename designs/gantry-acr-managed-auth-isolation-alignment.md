@@ -320,6 +320,16 @@ isolation backend, and shrink the operator's role to policy and state.
     from a stale one. The agent writes only on change, and removes the labels once the
     external policy is verified, so a node that never ran the managed provider carries
     none.
+- Each pass runs under the host agent's lifecycle lock (`registryauth.Options.Lock`), so it
+  never overlaps a repave, NodeReboot, AgentReset or upgrade of the same node.
+  `unbounded-agent` takes installation ownership, the flock its lifecycle work, bootstrap
+  and reset already take; the AKS Flex agent takes an in-process lock that its gated repave
+  and MachineOperation reconcilers take. Lifecycle work that finds the lock held requeues
+  after 2 seconds instead of blocking its serialized queue. A pass waits up to 30 seconds
+  for the lock, retries 15 seconds later if it is still held, and is bounded to 15 minutes,
+  so it cannot hold the lock indefinitely. Host agents also report node-stack changes
+  (`registryauth.Options.Changes`), which start a pass as soon as the lock is free (see
+  "Repave and reboot" in section 8).
 - The `Backend.Restart` contract ("restart the node stack only, never the host") is exactly
   the safety property the installer's `chroot systemctl restart kubelet` was approximating
   and getting wrong on nspawn.
@@ -436,8 +446,10 @@ Constraints:
 Open questions (resolved in the implementation):
 
 - **Reconciler shape:** implemented as a dedicated, separate controller over the published
-  policy (its own watch of the policy ConfigMap plus a bounded 5m periodic requeue), not
-  folded into the serialized repave/machine-op setup path. It re-resolves the **mode-aware**
+  policy (its own watch of the policy ConfigMap, a pass whenever the host agent reports a
+  node-stack change, and a bounded 5m periodic requeue), not folded into the serialized
+  repave/machine-op setup path, and serialized with that path by the host agent's lifecycle
+  lock (section 6.2). It re-resolves the **mode-aware**
   node-stack root for the active slot (host for `none`, container rootfs for `container`,
   the machine directory for `nspawn`) so the provider files and the node-config drop-in land
   on the correct filesystem in every mode. The offline-artifact download override is
@@ -462,13 +474,25 @@ Open questions (resolved in the implementation):
   policy is reported as `RegistryAuthNamespace` instead of being published where no node
   reads it, and `attach-acr --auth-mode aks-identity-binding` refuses before any side
   effect.
-- **Repave:** a repave renders the kubelet drop-in from the applied agent configuration,
-  which does not carry the managed provider, and the reconciler's next pass (at most
-  5 minutes later) restores it with one bounded kubelet restart. Folding the provider into
-  the repave's desired configuration would instead register as drift
-  (`hasDrift` compares `Kubelet.ImageCredentialProvider`,
+- **Repave and reboot:** a repave, an isolation change or a NodeReboot renders the kubelet
+  drop-in from the applied agent configuration, which does not carry the managed provider.
+  The host agent reports the change once its lifecycle work ends (`unbounded-agent` after
+  each repave reconcile and NodeReboot that held installation ownership, the AKS Flex agent
+  after each worker start or restart), and the reconciler's pass runs as soon as the
+  lifecycle lock is free. Before its one bounded kubelet restart, the pass withdraws a
+  `Configured` report for the policy (writes `Pending`, "Reapplying: ..."), so the labels
+  never report a kubelet that runs without the policy as configured. Private pulls fail
+  between the rebuilt kubelet's start and that restart, typically seconds, and the kubelet
+  retries them. Without the report, the gap would last until the next periodic pass, up to
+  5 minutes. Folding the provider into the repave's desired configuration would instead
+  register as drift (`hasDrift` compares `Kubelet.ImageCredentialProvider`,
   `cmd/agent/internal/daemon/nodeoperator.go`) and repave every Unbounded agent node at
   once on a policy change.
+- **Lock contention:** a pass holds installation ownership while it runs, including each
+  periodic verification. A hand-run `unbounded-agent reset` or host `agent-upgrade` that
+  lands during a pass fails at once with the error it already returns during any daemon
+  lifecycle work ("another host lifecycle operation holds the installation lock"), and
+  succeeds when retried.
 - **Unit naming:** the restart and the node-config drop-in it edits use the mode-correct
   unit name (`unbounded-kubelet.service` for `none`, `kubelet.service` for
   `nspawn`/`container`), and the drop-in is edited in that unit's existing

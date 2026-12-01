@@ -179,6 +179,8 @@ func (r *registryAuthReconciler) ReconcileRegistryAuth(ctx context.Context) (rec
 	}
 
 	if pending.restart {
+		r.withdrawConfigured(ctx, desired)
+
 		if err := r.boundedRestartKubelet(ctx, active, desired); err != nil {
 			if wait, ok := restartSpreadWait(err); ok {
 				// Waiting for this node's turn in the fleet's restart window is
@@ -273,6 +275,30 @@ func (r *registryAuthReconciler) reportRetry(ctx context.Context, desired regist
 	}
 
 	return reconcile.Result{RequeueAfter: after}, nil
+}
+
+// withdrawConfigured reports the policy Pending when the local Node reports it
+// Configured although its kubelet must restart to run it, which happens when a
+// repave or reboot rebuilt the kubelet drop-in without the managed provider.
+// The report stays withdrawn until the restarted kubelet is verified. A node
+// still converging on a new policy reports another policy and is left alone, so
+// a rollout costs no extra write. A failed read or write is only logged.
+func (r *registryAuthReconciler) withdrawConfigured(ctx context.Context, desired registryAuthActivePolicy) {
+	var node corev1.Node
+	if err := r.client.Get(ctx, client.ObjectKey{Name: r.nodeName}, &node); err != nil {
+		r.log.Warn("read registry-auth node status failed", "error", err)
+
+		return
+	}
+
+	if node.Labels[authpolicy.PolicyLabel] != desired.policyID || node.Labels[authpolicy.StateLabel] != string(authpolicy.StateConfigured) {
+		return
+	}
+
+	if err := r.writeNodeStatus(ctx, statusLabels(desired.policyID, authpolicy.StatePending),
+		"Reapplying: the kubelet no longer runs the policy, for example after a repave or reboot rebuilt the node stack; restarting it"); err != nil {
+		r.log.Warn("withdraw registry-auth Configured report failed", "error", err)
+	}
 }
 
 // pendingWorkResult reports the durable work state after a pass applied the
@@ -642,6 +668,10 @@ func (r *registryAuthReconciler) verifyKubelet(ctx context.Context, active *Acti
 // state.
 const maxStatusMessage = 512
 
+// statusWriteTimeout bounds a Node status patch, so a stalled API server cannot
+// hold Options.Lock.
+const statusWriteTimeout = 30 * time.Second
+
 // statusLabels are the registry-auth Node labels for a state of a policy.
 func statusLabels(policyID string, state authpolicy.State) map[string]string {
 	return map[string]string{authpolicy.PolicyLabel: policyID, authpolicy.StateLabel: string(state)}
@@ -670,7 +700,10 @@ func (r *registryAuthReconciler) writeNodeStatus(ctx context.Context, want map[s
 		return nil
 	}
 
-	if err := r.client.Patch(ctx, &node, client.MergeFrom(base)); err != nil {
+	patchCtx, cancel := context.WithTimeout(ctx, statusWriteTimeout)
+	defer cancel()
+
+	if err := r.client.Patch(patchCtx, &node, client.MergeFrom(base)); err != nil {
 		return fmt.Errorf("patch Node %s registry-auth status: %w", r.nodeName, err)
 	}
 
@@ -714,12 +747,28 @@ func (r *registryAuthReconciler) backendFor(active *Active) (Executor, error) {
 
 // registryAuthControllerAdapter adapts the registry-auth reconciler to the
 // controller-runtime Reconciler interface, ignoring the request's identity
-// (the agent follows exactly one policy ConfigMap).
+// (the agent follows exactly one policy ConfigMap). It holds lock, when set,
+// for the whole pass.
 type registryAuthControllerAdapter struct {
-	r *registryAuthReconciler
+	r    *registryAuthReconciler
+	lock func(context.Context) (func(), error)
 }
 
 func (a *registryAuthControllerAdapter) Reconcile(ctx context.Context, _ reconcile.Request) (reconcile.Result, error) {
+	if a.lock != nil {
+		unlock, err := a.lock(ctx)
+		if err != nil {
+			a.r.log.Debug("registry auth waits for the host agent's lifecycle work", "error", err, "retry", registryAuthBusyRequeue)
+
+			return reconcile.Result{RequeueAfter: registryAuthBusyRequeue}, nil
+		}
+
+		defer unlock()
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, registryAuthPassTimeout)
+	defer cancel()
+
 	return a.r.ReconcileRegistryAuth(ctx)
 }
 

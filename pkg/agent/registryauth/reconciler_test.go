@@ -26,8 +26,10 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/util/workqueue"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	authpolicy "github.com/Azure/unbounded/internal/registryauth"
 	"github.com/Azure/unbounded/pkg/agent/config"
@@ -192,6 +194,133 @@ func TestWriteNodeStatus(t *testing.T) {
 	require.NotContains(t, node.Labels, authpolicy.StateLabel)
 	require.NotContains(t, node.Annotations, authpolicy.MessageAnnotation)
 	require.Equal(t, "me", node.Labels["keep"])
+}
+
+// A node that reports the policy Configured withdraws the report before the
+// kubelet restart that repairs it, as after a repave or reboot rebuilt the
+// drop-in without the provider. A node still converging is not written.
+func TestWithdrawConfigured(t *testing.T) {
+	t.Parallel()
+
+	desired := registryAuthActivePolicy{active: true, policyID: "abc"}
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	tests := []struct {
+		name      string
+		labels    map[string]string
+		wantState authpolicy.State
+		wantWrite bool
+	}{
+		{name: "configured for the policy", labels: statusLabels("abc", authpolicy.StateConfigured), wantState: authpolicy.StatePending, wantWrite: true},
+		{name: "configured for another policy", labels: statusLabels("old", authpolicy.StateConfigured), wantState: authpolicy.StateConfigured},
+		{name: "already pending", labels: statusLabels("abc", authpolicy.StatePending), wantState: authpolicy.StatePending},
+		{name: "no report"},
+	}
+
+	for i := range tests {
+		tc := tests[i]
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			c := newFakeClient(t, &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "flex-a", Labels: tc.labels}})
+			r := &registryAuthReconciler{log: log, nodeName: "flex-a", client: c}
+
+			var before corev1.Node
+			require.NoError(t, c.Get(t.Context(), client.ObjectKey{Name: "flex-a"}, &before))
+
+			r.withdrawConfigured(t.Context(), desired)
+
+			var after corev1.Node
+			require.NoError(t, c.Get(t.Context(), client.ObjectKey{Name: "flex-a"}, &after))
+			require.Equal(t, string(tc.wantState), after.Labels[authpolicy.StateLabel])
+
+			if !tc.wantWrite {
+				require.Equal(t, before.ResourceVersion, after.ResourceVersion, "a node that does not report the policy Configured must not be written")
+
+				return
+			}
+
+			require.Equal(t, "abc", after.Labels[authpolicy.PolicyLabel])
+			require.True(t, strings.HasPrefix(after.Annotations[authpolicy.MessageAnnotation], "Reapplying: "), after.Annotations[authpolicy.MessageAnnotation])
+		})
+	}
+
+	// A Node that cannot be read is left for the pass's own status write.
+	r := &registryAuthReconciler{log: log, nodeName: "flex-a", client: newFakeClient(t)}
+	r.withdrawConfigured(t.Context(), desired)
+}
+
+// A pass holds the host agent's lifecycle lock from start to finish. When the
+// lifecycle work holds the lock, the pass is retried later without running.
+func TestRegistryAuthAdapterLock(t *testing.T) {
+	t.Parallel()
+
+	held, passes := false, 0
+	r := &registryAuthReconciler{log: slog.New(slog.NewTextHandler(io.Discard, nil)), ready: func() bool {
+		passes++
+
+		require.True(t, held, "a pass must run under the lock")
+
+		return false
+	}}
+
+	busy := &registryAuthControllerAdapter{r: r, lock: func(context.Context) (func(), error) {
+		return nil, errors.New("a repave holds the lock")
+	}}
+
+	result, err := busy.Reconcile(t.Context(), reconcile.Request{})
+	require.NoError(t, err)
+	require.Equal(t, registryAuthBusyRequeue, result.RequeueAfter)
+	require.Zero(t, passes, "a pass must not run without the lock")
+
+	locked := &registryAuthControllerAdapter{r: r, lock: func(context.Context) (func(), error) {
+		held = true
+
+		return func() { held = false }, nil
+	}}
+
+	_, err = locked.Reconcile(t.Context(), reconcile.Request{})
+	require.NoError(t, err)
+	require.Equal(t, 1, passes)
+	require.False(t, held, "a pass must release the lock")
+}
+
+// The controller queues a pass when it starts and after every change the host
+// agent reports. Reporting a change never blocks the host agent.
+func TestPassTriggers(t *testing.T) {
+	t.Parallel()
+
+	var none Changes
+	none.Notify()
+
+	q := workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[reconcile.Request]())
+	t.Cleanup(q.ShutDown)
+
+	take := func() {
+		t.Helper()
+
+		item, shutdown := q.Get()
+		require.False(t, shutdown)
+		require.Equal(t, policyKey, item.NamespacedName)
+		q.Done(item)
+	}
+
+	require.NoError(t, passTriggers(none).Start(t.Context(), q))
+	require.Equal(t, 1, q.Len(), "the controller must reconcile once at start")
+	take()
+
+	changes := NewChanges()
+	require.NoError(t, passTriggers(changes).Start(t.Context(), q))
+	take()
+
+	changes.Notify()
+	require.Eventually(t, func() bool { return q.Len() == 1 }, 5*time.Second, 10*time.Millisecond, "a reported change must queue a pass")
+	take()
+
+	idle := NewChanges()
+	idle.Notify()
+	idle.Notify()
+	require.Len(t, idle, 1, "changes reported while no controller takes them must coalesce rather than block")
 }
 
 // The first kubelet restart for a policy waits for the node's turn in the

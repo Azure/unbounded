@@ -57,6 +57,13 @@ const (
 	// errorRecheck is how soon a node retries after a failed access check or
 	// after its registry-auth manager stopped.
 	errorRecheck = time.Minute
+	// registryAuthBusyRequeue is how soon a pass is retried when the host
+	// agent's lifecycle work holds Options.Lock.
+	registryAuthBusyRequeue = 15 * time.Second
+	// registryAuthPassTimeout bounds a pass, so a stalled command or request
+	// cannot hold Options.Lock, and with it the host agent's lifecycle work,
+	// indefinitely. It allows the provider download its own 10-minute timeout.
+	registryAuthPassTimeout = 15 * time.Minute
 )
 
 var policyKey = types.NamespacedName{Namespace: authpolicy.PolicyNamespace, Name: authpolicy.PolicyConfigMapName}
@@ -119,6 +126,37 @@ type Options struct {
 	// Ready reports whether the host agent allows node mutation. Nil means
 	// always.
 	Ready func() bool
+	// Lock, when set, is held for each whole pass, from resolving the active
+	// slot to verifying the kubelet, so a pass never overlaps the host agent's
+	// lifecycle work, such as a repave, reboot, or reset, which takes the same
+	// lock. It may wait for that work to finish; an error, such as the work
+	// still holding the lock, retries the pass shortly.
+	Lock func(context.Context) (unlock func(), err error)
+	// Changes, when set, starts a pass whenever the host agent reports that it
+	// rebuilt or restarted the node stack, so a kubelet drop-in rebuilt without
+	// the managed provider gets it back at once rather than at the next
+	// periodic pass.
+	Changes Changes
+}
+
+// Changes reports changes to the node stack to the registry-auth controller.
+// The host agent calls Notify after work that rebuilt or restarted the stack,
+// such as a repave or a reboot. Notify never blocks, and notifications that
+// arrive before the controller takes the last one coalesce.
+type Changes chan struct{}
+
+// NewChanges returns a Changes for Options.Changes.
+func NewChanges() Changes {
+	return make(Changes, 1)
+}
+
+// Notify reports that the node stack changed. It does nothing on a nil
+// Changes.
+func (c Changes) Notify() {
+	select {
+	case c <- struct{}{}:
+	default:
+	}
 }
 
 func (o Options) validate() error {
@@ -243,7 +281,8 @@ func runManager(ctx context.Context, restCfg *rest.Config, scheme *runtime.Schem
 
 // setupWithManager registers the controller with mgr. It watches only the
 // policy ConfigMap, reconciles once at start so a policy removed while the
-// agent was down is undone, and requeues itself to keep the node verified.
+// agent was down is undone, reconciles whenever the host agent reports a change
+// to the node stack, and requeues itself to keep the node verified.
 func setupWithManager(mgr ctrl.Manager, c client.Client, opts Options) error {
 	executors := opts.Executors
 	if executors == nil {
@@ -261,17 +300,38 @@ func setupWithManager(mgr ctrl.Manager, c client.Client, opts Options) error {
 		ready:     opts.Ready,
 	}
 
-	startup := source.Func(func(_ context.Context, q workqueue.TypedRateLimitingInterface[reconcile.Request]) error {
-		q.Add(reconcile.Request{NamespacedName: policyKey})
-
-		return nil
-	})
-
 	return ctrl.NewControllerManagedBy(mgr).
 		Named(opts.Name).
 		For(&corev1.ConfigMap{}, builder.WithPredicates(policyPredicate())).
-		WatchesRawSource(startup).
-		Complete(&registryAuthControllerAdapter{r: r})
+		WatchesRawSource(passTriggers(opts.Changes)).
+		Complete(&registryAuthControllerAdapter{r: r, lock: opts.Lock})
+}
+
+// passTriggers queues a pass when the controller starts and after every change
+// the host agent reports, until the controller stops. A change reported while
+// no controller runs, such as between manager restarts, waits in changes for
+// the next one.
+func passTriggers(changes Changes) source.Source {
+	return source.Func(func(ctx context.Context, q workqueue.TypedRateLimitingInterface[reconcile.Request]) error {
+		q.Add(reconcile.Request{NamespacedName: policyKey})
+
+		if changes == nil {
+			return nil
+		}
+
+		go func() {
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-changes:
+					q.Add(reconcile.Request{NamespacedName: policyKey})
+				}
+			}
+		}()
+
+		return nil
+	})
 }
 
 // staggered spreads a fleet's periodic checks: interval scaled into
