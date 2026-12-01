@@ -56,7 +56,7 @@ const (
 	TunnelProtoNone      uint32 = 5
 )
 
-// Map and program names exported so cmd/unroute and other diagnostic
+// Map and program names exported so cmd/net/unroute and other diagnostic
 // tools agree on what to look for in the kernel.
 const (
 	MapName      = "unb_endpts"
@@ -66,7 +66,7 @@ const (
 
 // Type aliases for the bpf2go-generated kernel structs. The lower-case
 // aliases are used internally; the upper-case ones are exported so
-// diagnostic tools like cmd/unroute can iterate the map with the exact
+// diagnostic tools like cmd/net/unroute can iterate the map with the exact
 // kernel wire format. The Go-facing TunnelEndpoint / TunnelNexthop types
 // stay unchanged as the user-facing API.
 type (
@@ -80,14 +80,14 @@ type (
 
 	// RawTunnelEndpoint is the on-the-wire LPM trie value. It contains
 	// a fixed-size array of nexthops with Count set to the number of
-	// valid entries at the front of the array. cmd/unroute uses this
+	// valid entries at the front of the array. cmd/net/unroute uses this
 	// to iterate the map without re-translating to the higher-level
 	// TunnelEndpoint type.
 	RawTunnelEndpoint = unboundedEncapTunnelEndpoint
 
 	// RawTraceEvent is one record emitted to the unb_trace ringbuf per
 	// packet processed by unbounded_encap when a consumer is reading.
-	// cmd/unroute --trace decodes the stream into human-readable form.
+	// cmd/net/unroute --trace decodes the stream into human-readable form.
 	RawTraceEvent = unboundedEncapUnbTraceEvent
 )
 
@@ -754,7 +754,7 @@ func endpointToC(ep TunnelEndpoint) tunnelEndpointC {
 }
 
 // IsV4Mapped reports whether a 16-byte address is in the IPv4-mapped
-// IPv6 prefix ::ffff:0:0/96. Exported so cmd/unroute can classify entries.
+// IPv6 prefix ::ffff:0:0/96. Exported so cmd/net/unroute can classify entries.
 func IsV4Mapped(addr [16]byte) bool {
 	for i := 0; i < 10; i++ {
 		if addr[i] != 0 {
