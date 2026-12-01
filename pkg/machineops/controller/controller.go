@@ -13,8 +13,8 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	internalmachineops "github.com/Azure/unbounded/internal/machineops"
 	"github.com/Azure/unbounded/pkg/machineops"
+	internalmachineops "github.com/Azure/unbounded/pkg/machineops/internal/machineops"
 )
 
 // ClusterInfo contains bootstrap data used by host replacement operations.
@@ -48,7 +48,7 @@ type Options struct {
 	ClusterInfo                 *ClusterInfo
 	// ExperimentalContainerIsolation enables the experimental container
 	// isolation mode for HostReplace. See
-	// internal/machineops.MachineOperationReconciler.
+	// pkg/machineops/internal/machineops.MachineOperationReconciler.
 	ExperimentalContainerIsolation bool
 }
 

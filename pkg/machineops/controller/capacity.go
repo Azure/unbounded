@@ -12,8 +12,8 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 
-	internalmachineops "github.com/Azure/unbounded/internal/machineops"
 	"github.com/Azure/unbounded/pkg/machineops"
+	internalmachineops "github.com/Azure/unbounded/pkg/machineops/internal/machineops"
 )
 
 // CapacityOptions scopes and tunes the capacity controllers. Later capacity
