@@ -1421,12 +1421,16 @@ impl PageCryptoEngine {
             job.permit.dequeued(self.ctx.clock.now());
             job.permit.measurement.stolen = self.last_lane.is_some_and(|last| last != source);
             self.last_lane = Some(source);
-            let completion = Self::process(job, &self.ctx);
-            processed += 1;
-            self.share.finish(source, completion);
+            // Wake an idle sibling before running this page, so the queued
+            // pages of a batch run on different crypto CPUs. Submissions that
+            // arrive during processing wake helpers through the lane
+            // dispatcher.
             if self.share.has_backlog() {
                 self.share.wake_idle(Some(self.helper));
             }
+            let completion = Self::process(job, &self.ctx);
+            processed += 1;
+            self.share.finish(source, completion);
         }
         if budget != 0 && processed == budget {
             self.share.clear_idle(self.helper);
@@ -5866,6 +5870,123 @@ mod tests {
             engine.poll_budgeted(&mut cx, 1).unwrap();
             assert!(engine.is_drained());
         }
+    }
+    /// A taken page wakes an idle sibling before its own crypto runs, so the
+    /// second page of a batch does not wait behind a full-page AEAD. The
+    /// probe observes the source lane still in flight at the wake, which is
+    /// before `finish` publishes the first completion.
+    #[test]
+    fn taken_page_wakes_sibling_before_processing() {
+        use crate::admission::AdmissionPolicy;
+        use crate::memory::BufferPool;
+        use std::sync::atomic::AtomicUsize;
+        struct Probe {
+            share: Arc<CryptoShare>,
+            wakes: AtomicUsize,
+            in_flight_on_wake: AtomicUsize,
+        }
+        impl futures::task::ArcWake for Probe {
+            fn wake_by_ref(this: &Arc<Self>) {
+                this.wakes.fetch_add(1, Ordering::SeqCst);
+                let slot = this.share.slot(0);
+                let shared = slot.as_ref().unwrap();
+                this.in_flight_on_wake
+                    .store(shared.in_flight, Ordering::SeqCst);
+            }
+        }
+        let env = racer_io::Env::host();
+        let keys = Rc::new(crate::test_support::security::keys(&env));
+        let page = envelope().page;
+        let cache = page.version.object.cache.clone();
+        let admission = Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(
+            crate::test_support::cluster::config(false).limits,
+        )));
+        let pool = BufferPool::new(admission.clone());
+        let share = CryptoShare::new(1);
+        let (io, port) = pair(WorkerId(0), 1, NonZeroUsize::new(4).unwrap());
+        share.install(0, port);
+        // Isolate the sibling wake from submission wakes; only the backlog
+        // check under test may wake the probe.
+        share
+            .slot(0)
+            .as_ref()
+            .unwrap()
+            .port
+            .register_notification(futures::task::noop_waker_ref());
+        let client = Rc::new(CryptoClient::new(io));
+        let crypto = PageCrypto::new(keys, client.clone(), pool.clone());
+        let mut busy = PageCryptoEngine::new(CryptoRuntime::shared(
+            share.clone(),
+            0,
+            racer_io::WorkerCtx::host(),
+        ));
+        let mut idle = PageCryptoEngine::new(CryptoRuntime::shared(
+            share.clone(),
+            1,
+            racer_io::WorkerCtx::host(),
+        ));
+        let probe = Arc::new(Probe {
+            share: share.clone(),
+            wakes: AtomicUsize::new(0),
+            in_flight_on_wake: AtomicUsize::new(usize::MAX),
+        });
+        let probe_waker = futures::task::waker(probe.clone());
+        idle.register_driver(&probe_waker);
+        // The idle helper parks with a noop poll waker, so only its driver
+        // can report a sibling wake.
+        idle.poll_budgeted(&mut Context::from_waker(futures::task::noop_waker_ref()), 1)
+            .unwrap();
+        let scope = RequestScope::host(
+            RequestId([13; 16]),
+            std::time::Instant::now() + std::time::Duration::from_secs(10),
+        )
+        .unwrap();
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        let mut futures = Vec::new();
+        for index in 0..2 {
+            let length = 3000 + index;
+            let plaintext = pool
+                .plaintext(
+                    admission
+                        .reserve(Some(&cache), ResourceClass::Plaintext, length)
+                        .unwrap(),
+                    length,
+                )
+                .unwrap();
+            let reservation = admission
+                .reserve(Some(&cache), ResourceClass::Ciphertext, length + 16)
+                .unwrap();
+            let mut future = crypto.encrypt(
+                page.clone(),
+                racer_wire::object::PageSize::DEFAULT,
+                plaintext,
+                reservation,
+                &scope,
+            );
+            assert!(future.as_mut().poll(&mut cx).is_pending());
+            futures.push(future);
+        }
+        assert_eq!(
+            probe.wakes.load(Ordering::SeqCst),
+            0,
+            "submissions must not wake the isolated sibling"
+        );
+        // One budget-one turn takes and processes exactly the first page, and
+        // must wake the sibling before that page's completion exists.
+        busy.poll_budgeted(&mut cx, 1).unwrap();
+        assert_eq!(probe.wakes.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            probe.in_flight_on_wake.load(Ordering::SeqCst),
+            1,
+            "sibling wake must precede the first page's completion"
+        );
+        // The woken sibling takes the second page; both pages complete.
+        idle.poll_budgeted(&mut cx, 1).unwrap();
+        client.poll_budgeted(4).unwrap();
+        for future in &mut futures {
+            assert!(matches!(future.as_mut().poll(&mut cx), Poll::Ready(Ok(_))));
+        }
+        assert_eq!(probe.wakes.load(Ordering::SeqCst), 1);
     }
     /// Drained is share-wide: a helper stays pending while another helper
     /// still runs a stolen job from the only lane.
