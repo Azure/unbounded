@@ -16,7 +16,7 @@ Code references for the contract below:
 - Owner ordering: `cmd/racer/io/src/exec.rs:284`,
   `cmd/racer/io/src/exec.rs:418`, `cmd/racer/authority/src/rt.rs:155`,
   `cmd/racer/src/worker.rs:607`, `cmd/racer/src/worker.rs:900`, and
-  `cmd/racer/src/lifecycle/mod.rs:1632`.
+  `cmd/racer/src/lifecycle/mod.rs:1644`.
 
 ## State and ordering
 
@@ -61,6 +61,19 @@ Draining a wake CQE therefore never acknowledges memory notifications.
   wakes while running are memory-only at the shared endpoint.
   `worker::poll_runtime` reaps before draining crypto; `IoService` and
   `lifecycle::drive_local_with` drive those resources before service futures.
+- Lifecycle stop and scope predicates checked before a service/resource poll
+  are checked again if the poll would leave the lifecycle pending, before
+  the driver can park. A wake published between the first check and `reap`
+  is acknowledged by that reap. The post-poll check observes its stop or
+  cancellation state instead of relying on another wake. Later notifications
+  still prevent or interrupt parking.
+  Steady-state lanes and startup's `drive` follow this rule in
+  `cmd/racer/src/lifecycle/mod.rs:1334` and `:1201`. Lane teardown diagnoses
+  scope failure on that same pass without canceling its pending operation. Helper close
+  and fence predicates already follow resource polling, and helper startup
+  uses a thread-unpark token that reactor acknowledgment cannot consume.
+  Deterministic check-to-reap interleavings and drain/join coverage are in
+  `cmd/racer/src/lifecycle/tests/stop.rs`.
 - The simulated backend uses the same states, skips virtual-time advancement
   when notified, and never leaves the endpoint Parked after returning.
 - Stopping admission is not a completion fence and does not disable the wake
