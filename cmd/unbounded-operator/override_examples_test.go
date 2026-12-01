@@ -20,11 +20,11 @@ import (
 	"sigs.k8s.io/yaml"
 
 	unboundedv1alpha3 "github.com/Azure/unbounded/api/machina/v1alpha3"
+	"github.com/Azure/unbounded/cmd/metalman/metalmantest"
 	gantrymanifests "github.com/Azure/unbounded/deploy/gantry"
 	machinamanifests "github.com/Azure/unbounded/deploy/machina"
 	netmanifests "github.com/Azure/unbounded/deploy/net"
 	tokenrefreshermanifests "github.com/Azure/unbounded/deploy/token-refresher"
-	"github.com/Azure/unbounded/internal/metalman/commands"
 	"github.com/Azure/unbounded/internal/operator/component"
 	"github.com/Azure/unbounded/internal/operator/components/metalman"
 	"github.com/Azure/unbounded/internal/operator/override"
@@ -195,12 +195,12 @@ func assertExampleContainersExist(t *testing.T, entry override.SourcedEntry) {
 // componentFlagSets maps a component to the command whose flags its container
 // actually parses, for the components this package can reach.
 //
-// Only metalman qualifies today: its command is built in an importable package
-// (internal/metalman/commands). machina, net, and gantry register their flags
+// Only metalman qualifies today: it exports its command for tests
+// (cmd/metalman/metalmantest). machina, net, and gantry register their flags
 // in their binaries' own packages, which this package does not import, so an
 // extraArgs example naming one of those cannot be checked here.
 var componentFlagSets = map[string]func() *cobra.Command{
-	"metalman": commands.ServePXECmd,
+	"metalman": metalmantest.ServePXECommand,
 }
 
 // unverifiableExampleFlags records the extraArgs flags in shipped examples that

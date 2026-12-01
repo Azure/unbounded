@@ -8,7 +8,6 @@ on:
     paths:
       - cmd/agent/**
       - cmd/metalman/**
-      - internal/metalman/**
       - api/machina/v1alpha3/**
       - deploy/machina/crd/**
       - images/agent-ubuntu2404/**
@@ -27,7 +26,6 @@ on:
     paths:
       - cmd/agent/**
       - cmd/metalman/**
-      - internal/metalman/**
       - api/machina/v1alpha3/**
       - deploy/machina/crd/**
       - images/agent-ubuntu2404/**
