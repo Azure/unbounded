@@ -7,6 +7,8 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
+
 	unboundedv1alpha3 "github.com/Azure/unbounded/api/machina/v1alpha3"
 	unboundednetv1alpha1 "github.com/Azure/unbounded/api/net/v1alpha1"
 )
@@ -78,6 +80,11 @@ func TestComputeReachable_DirectVsTransitiveSites(t *testing.T) {
 
 	if !foundSite1NodeCIDR {
 		t.Fatalf("expected transitive site1 node CIDR route to be present in reachable routes")
+	}
+
+	setGatewayPoolMetrics("site2extgw1", len(reachable.reachable), len(routes))
+	if got := testutil.ToFloat64(GatewayPoolRoutesGauge.WithLabelValues("site2extgw1")); got != 4 {
+		t.Fatalf("gateway pool route metric = %v, want 4", got)
 	}
 }
 

@@ -11,16 +11,20 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 )
 
 func TestBootstrapCRDsTimeoutCancelsBlockedApply(t *testing.T) {
 	applyStarted := make(chan struct{})
+	name := RequiredCRDNames[0]
+	CRDEnsureErrors.WithLabelValues(name).Add(0)
 
 	cli := fake.NewClientBuilder().
 		WithInterceptorFuncs(interceptor.Funcs{
@@ -36,6 +40,9 @@ func TestBootstrapCRDsTimeoutCancelsBlockedApply(t *testing.T) {
 	err := bootstrapCRDs(context.Background(), cli, 20*time.Millisecond)
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("bootstrapCRDs error = %v, want context deadline exceeded", err)
+	}
+	if got := testutil.ToFloat64(CRDEnsureErrors.WithLabelValues(name)); got < 1 {
+		t.Fatalf("CRD ensure errors = %v, want at least 1", got)
 	}
 
 	select {
@@ -100,6 +107,20 @@ func TestBootstrapCRDsAppliesEmbeddedCRDs(t *testing.T) {
 
 	if len(applied) != len(RequiredCRDNames) {
 		t.Fatalf("BootstrapCRDs applied %d CRDs, want %d (applied=%v)", len(applied), len(RequiredCRDNames), applied)
+	}
+
+	if count := testutil.CollectAndCount(CRDEnsureDuration); count != 1 {
+		t.Fatalf("CRD duration metric family has %d series, want 1", count)
+	}
+	count, err := testutil.GatherAndCount(ctrlmetrics.Registry,
+		"unbounded_cni_controller_crd_ensure_duration_seconds",
+		"unbounded_cni_controller_crd_ensure_errors_total",
+	)
+	if err != nil {
+		t.Fatalf("gather CRD metrics: %v", err)
+	}
+	if count != 2 {
+		t.Fatalf("controller-runtime registry exposed %d CRD metric families, want 2", count)
 	}
 }
 
