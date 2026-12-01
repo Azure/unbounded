@@ -1,9 +1,7 @@
 //! Native object origin definitions carried in cache publications.
 //!
-//! `AzureContainerUrl` is a port of the Go `parseAzureContainerURL` and
-//! `validateAzureAccountURL` checks in `internal/operator/components/racer`.
-//! The credential check is split out: `OriginDefinition::validate` requires
-//! HTTPS for every credential other than `Anonymous`.
+//! `AzureContainerUrl` checks only the URL. `OriginDefinition::validate` checks
+//! the credential, requiring HTTPS for every credential other than `Anonymous`.
 
 use crate::control::{Error, Result};
 use std::time::Duration;
@@ -194,9 +192,9 @@ struct Account<'a> {
     segment: Option<&'a str>,
 }
 
-/// Validate the part of an account URL after `scheme://`, mirroring Go's
-/// `validateAzureAccountURL`: a host with an optional port, then at most one
-/// simple path segment with an optional trailing slash.
+/// Validate the part of an account URL after `scheme://`: a host with an
+/// optional port, then at most one simple path segment with an optional
+/// trailing slash.
 fn parse_account(rest: &str) -> Result<Account<'_>> {
     let invalid = Err(Error::InvalidRequest);
     let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
@@ -214,7 +212,7 @@ fn parse_account(rest: &str) -> Result<Account<'_>> {
         let Some((host, after)) = bracketed.split_once(']') else {
             return invalid;
         };
-        // Stricter than Go: only IPv6 literals belong in brackets.
+        // Only IPv6 literals belong in brackets.
         if host.parse::<std::net::Ipv6Addr>().is_err() {
             return invalid;
         }
@@ -332,7 +330,7 @@ impl OriginDefinition {
 mod tests {
     use super::*;
 
-    /// Go-compatible account validation for tests, with "default" requiring HTTPS.
+    /// Account validation for tests, with "default" requiring HTTPS.
     fn account(value: &str, credential: &str) -> Result<()> {
         if credential != "default" && credential != "anonymous" {
             return Err(Error::InvalidRequest);
@@ -363,7 +361,6 @@ mod tests {
         Ok((account.into(), url.container().into()))
     }
 
-    /// Port of Go TestParseAzureContainerURL.
     #[test]
     fn parse_container_url() {
         let a63 = "a".repeat(63);
@@ -447,7 +444,6 @@ mod tests {
         assert!(container("https://host/models", "workload").is_err());
     }
 
-    /// Port of Go TestAzureAccountURLValidation.
     #[test]
     fn account_url_validation() {
         for value in [
