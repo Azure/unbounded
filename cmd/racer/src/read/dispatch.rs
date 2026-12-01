@@ -1907,6 +1907,88 @@ mod tests {
         }
     }
 
+    /// The owner's executor runs the warm fallback for a held copy, and the
+    /// requester reaches that fallback through exactly one queued handoff.
+    #[test]
+    fn local_copy_execution_returns_a_held_page_through_one_owner_handoff() {
+        let env = racer_io::Env::host();
+        let directory = Rc::new(directory(4));
+        let mut held = crate::read::tests::local_copy_fixture(&env);
+        let page = held.page();
+        held.seed_held(page.clone());
+        let origin_calls = held.origin_calls();
+        // No local worker is installed, so the requester submits to the page
+        // owner as a remote worker would.
+        let owner = directory.page_owner(&page).unwrap();
+        let scope = scope();
+        let before = directory.sequence.load(Ordering::Relaxed);
+        let mut probe = Box::pin(directory.local_page(page.clone(), &scope));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(probe.as_mut().poll(&mut cx).is_pending());
+        let mailbox = directory.mailbox(owner).unwrap();
+        assert!(
+            mailbox.has_queued(),
+            "the requester must submit an owner command"
+        );
+        assert_eq!(
+            mailbox.outstanding(),
+            1,
+            "one command must carry both probe steps"
+        );
+        let mut endpoint = WorkerEndpoint {
+            mailbox: mailbox.clone(),
+            directory: directory.clone(),
+            local: held.local.clone(),
+            active: Executor::default(),
+        };
+        let result = held.drive(std::future::poll_fn(|cx| {
+            endpoint.poll(cx, 64).unwrap();
+            probe.as_mut().poll(cx)
+        }));
+        assert_eq!(
+            directory.sequence.load(Ordering::Relaxed) - before,
+            1,
+            "the held probe must reuse its one handoff"
+        );
+        let hit = result.unwrap().expect("held copy must answer the probe");
+        assert_eq!(hit.plaintext.page(), &page);
+        assert_eq!(hit.plaintext.bytes(), b"abc");
+        assert_eq!(held.origin_calls(), origin_calls, "no network transfer");
+        assert_eq!(mailbox.outstanding(), 0);
+        assert!(!mailbox.has_queued());
+        drop(probe);
+        endpoint.uninstall().unwrap();
+    }
+
+    /// The owner's executor maps a miss in both local-copy tiers to `None`.
+    #[test]
+    fn local_copy_execution_maps_a_missing_local_copy_to_none() {
+        let env = racer_io::Env::host();
+        let mut fixture = crate::read::tests::local_copy_fixture(&env);
+        let page = fixture.page();
+        let origin_calls = fixture.origin_calls();
+        let local = fixture.local.clone();
+        let value = fixture
+            .drive(execute(&local, Work::LocalCopy(page), &scope(), None))
+            .unwrap();
+        assert!(matches!(value, Value::LocalCopy(None)));
+        assert_eq!(fixture.origin_calls(), origin_calls, "no network transfer");
+    }
+
+    /// The owner's executor propagates a warm fallback failure instead of
+    /// mapping it to a miss.
+    #[test]
+    fn local_copy_execution_propagates_a_warm_fallback_error() {
+        let env = racer_io::Env::host();
+        let mut fixture = crate::read::tests::local_copy_fixture(&env);
+        let page = fixture.page();
+        fixture.seed_held(page.clone());
+        let _plaintext = fixture.exhaust_plaintext();
+        let local = fixture.local.clone();
+        let result = fixture.drive(execute(&local, Work::LocalCopy(page), &scope(), None));
+        assert!(matches!(result, Err(Error::Overloaded)));
+    }
+
     #[test]
     fn retained_metadata_requires_exact_mime_in_both_orders() {
         let version = version();
