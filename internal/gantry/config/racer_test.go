@@ -11,37 +11,62 @@ import (
 	"time"
 )
 
-func TestRacerEnabledEnvironment(t *testing.T) {
+func TestRacerCacheEnvironment(t *testing.T) {
 	for _, test := range []struct {
-		value   string
-		want    bool
-		invalid bool
+		value string
+		want  bool
 	}{
-		{value: ""}, {value: "true", want: true}, {value: "false"}, {value: "invalid", invalid: true},
+		{value: ""}, {value: "gantry", want: true}, {value: "build-cache", want: true},
 	} {
 		t.Run("value="+test.value, func(t *testing.T) {
 			c := NewDefault()
-			if c.RacerEnabled {
+			if c.RacerEnabled() {
 				t.Fatal("Racer must default to disabled")
 			}
 
 			err := c.LoadEnv(func(key string) string {
-				if key == "GANTRY_RACER_ENABLED" {
+				if key == "GANTRY_RACER_CACHE" {
 					return test.value
 				}
 
 				return ""
 			})
-			if test.invalid {
-				if err == nil || !strings.Contains(err.Error(), "GANTRY_RACER_ENABLED") {
-					t.Fatalf("expected named parse error, got %v", err)
+			if err != nil || c.RacerCache != test.value || c.RacerEnabled() != test.want {
+				t.Fatalf("cache=%q enabled=%v err=%v, want cache %q enabled %v", c.RacerCache, c.RacerEnabled(), err, test.value, test.want)
+			}
+		})
+	}
+}
+
+func TestRacerCacheNameValidation(t *testing.T) {
+	for _, test := range []struct {
+		cache string
+		valid bool
+	}{
+		{cache: "gantry", valid: true},
+		{cache: "build-cache.example", valid: true},
+		{cache: "Gantry"},
+		{cache: "../gantry"},
+		{cache: "a/b"},
+		{cache: "-gantry"},
+		{cache: strings.Repeat("a", 254)},
+	} {
+		t.Run(test.cache, func(t *testing.T) {
+			c := NewDefault()
+			c.RacerCache = test.cache
+			c.UpstreamRegistries = []UpstreamRegistry{{Name: "registry.example", Endpoint: "https://registry.example"}}
+
+			err := c.Validate()
+			if test.valid {
+				if err != nil {
+					t.Fatalf("Validate: %v", err)
 				}
 
 				return
 			}
 
-			if err != nil || c.RacerEnabled != test.want {
-				t.Fatalf("enabled=%v err=%v, want %v", c.RacerEnabled, err, test.want)
+			if err == nil || !strings.Contains(err.Error(), "GANTRY_RACER_CACHE") {
+				t.Fatalf("expected a GANTRY_RACER_CACHE error, got %v", err)
 			}
 		})
 	}
@@ -61,7 +86,7 @@ func TestRacerTuning(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			c := NewDefault()
-			c.RacerEnabled = true
+			c.RacerCache = "gantry"
 
 			c.UpstreamRegistries = []UpstreamRegistry{{Name: "registry.example", Endpoint: "https://registry.example"}}
 			if got := test.get(c); got != test.defaultValue {
@@ -142,7 +167,7 @@ func TestRacerTuning(t *testing.T) {
 
 func TestRacerRetryBudget(t *testing.T) {
 	c := NewDefault()
-	c.RacerEnabled = true
+	c.RacerCache = "gantry"
 	c.UpstreamRegistries = []UpstreamRegistry{{Name: "registry.example", Endpoint: "https://registry.example"}}
 
 	if c.RacerRetryBudget != 30*time.Second {
@@ -193,16 +218,16 @@ func TestRacerRetryBudget(t *testing.T) {
 	}
 }
 
-func TestRacerEnabledEnvOnly(t *testing.T) {
+func TestRacerCacheEnvOnly(t *testing.T) {
 	c := NewDefault()
-	if err := c.LoadYAML(strings.NewReader("racer_enabled: true\n")); err == nil {
-		t.Fatal("YAML must reject the environment-only switch")
+	if err := c.LoadYAML(strings.NewReader("racer_cache: gantry\n")); err == nil {
+		t.Fatal("YAML must reject the environment-only setting")
 	}
 
 	flags := flag.NewFlagSet("test", flag.ContinueOnError)
 	c.BindFlags(flags)
 
-	if flags.Lookup("racer-enabled") != nil {
+	if flags.Lookup("racer-cache") != nil {
 		t.Fatal("Racer must not expose a flag")
 	}
 }
@@ -210,7 +235,7 @@ func TestRacerEnabledEnvOnly(t *testing.T) {
 func TestRacerValidation(t *testing.T) {
 	// A common-only config proves none of the legacy required fields are needed.
 	minimal := Config{
-		RacerEnabled: true, MirrorListen: "127.0.0.1:5000", MetricsListen: "127.0.0.1:9095",
+		RacerCache: "gantry", MirrorListen: "127.0.0.1:5000", MetricsListen: "127.0.0.1:9095",
 		LogLevel: "info", LogFormat: "json",
 		UpstreamRegistries: []UpstreamRegistry{{Name: "registry.example.com", Endpoint: "https://registry.example.com"}},
 	}
@@ -220,7 +245,7 @@ func TestRacerValidation(t *testing.T) {
 
 	legacy := minimal
 
-	legacy.RacerEnabled = false
+	legacy.RacerCache = ""
 	if err := legacy.Validate(); err == nil {
 		t.Fatal("legacy requirements must still be enforced")
 	}
@@ -276,7 +301,7 @@ func TestRacerDisabledPreservesLegacyValidation(t *testing.T) {
 				t.Fatalf("legacy validation changed: %v", err)
 			}
 
-			copy.RacerEnabled = true
+			copy.RacerCache = "gantry"
 			copy.RacerMaxConnections = 0
 
 			copy.RacerOriginConcurrentRequests = 0

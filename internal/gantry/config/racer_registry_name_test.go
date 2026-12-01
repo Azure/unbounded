@@ -70,7 +70,7 @@ func TestRacerRegistryNameValidation(t *testing.T) {
 			}
 
 			c := config.NewDefault()
-			c.RacerEnabled = true
+			c.RacerCache = "gantry"
 			c.UpstreamRegistries = []config.UpstreamRegistry{{Name: tt.name, Endpoint: "https://registry.example"}}
 
 			err := c.Validate()
@@ -82,7 +82,7 @@ func TestRacerRegistryNameValidation(t *testing.T) {
 				t.Fatalf("missing indexed name error: %v", err)
 			}
 
-			c.RacerEnabled = false
+			c.RacerCache = ""
 			if err := c.Validate(); (err == nil) != (tt.name != "") {
 				t.Fatalf("legacy name validation changed: %v", err)
 			}
@@ -92,7 +92,7 @@ func TestRacerRegistryNameValidation(t *testing.T) {
 
 func TestRacerRegistryNameValidationJoinsErrors(t *testing.T) {
 	c := config.NewDefault()
-	c.RacerEnabled = true
+	c.RacerCache = "gantry"
 	c.RacerMaxConnections = -1
 	c.UpstreamRegistries = []config.UpstreamRegistry{
 		{Name: "registry.example", Endpoint: "https://registry.example"},

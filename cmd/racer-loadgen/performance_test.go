@@ -81,7 +81,7 @@ func TestRacerMixedPerformance(t *testing.T) {
 		}
 	}))
 	t.Cleanup(upstreamServer.Close)
-	cfg := &config.Config{RacerEnabled: true, UpstreamRegistries: []config.UpstreamRegistry{{Name: "loadgen.invalid", Endpoint: upstreamServer.URL}}}
+	cfg := &config.Config{RacerCache: "gantry", UpstreamRegistries: []config.UpstreamRegistry{{Name: "loadgen.invalid", Endpoint: upstreamServer.URL}}}
 	upstream, err := origin.New(cfg)
 	require.NoError(t, err)
 
