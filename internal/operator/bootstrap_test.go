@@ -41,6 +41,7 @@ func TestBootstrapCRDsTimeoutCancelsBlockedApply(t *testing.T) {
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("bootstrapCRDs error = %v, want context deadline exceeded", err)
 	}
+
 	if got := testutil.ToFloat64(CRDEnsureErrors.WithLabelValues(name)); got < 1 {
 		t.Fatalf("CRD ensure errors = %v, want at least 1", got)
 	}
@@ -112,6 +113,7 @@ func TestBootstrapCRDsAppliesEmbeddedCRDs(t *testing.T) {
 	if count := testutil.CollectAndCount(CRDEnsureDuration); count != 1 {
 		t.Fatalf("CRD duration metric family has %d series, want 1", count)
 	}
+
 	count, err := testutil.GatherAndCount(ctrlmetrics.Registry,
 		"unbounded_cni_controller_crd_ensure_duration_seconds",
 		"unbounded_cni_controller_crd_ensure_errors_total",
@@ -119,6 +121,7 @@ func TestBootstrapCRDsAppliesEmbeddedCRDs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("gather CRD metrics: %v", err)
 	}
+
 	if count != 2 {
 		t.Fatalf("controller-runtime registry exposed %d CRD metric families, want 2", count)
 	}

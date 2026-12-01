@@ -228,6 +228,7 @@ func (mm *MasqueradeManager) syncRulesForFamily(ipt *iptables.IPTables, family, 
 				if err := ipt.Delete("nat", masqueradeChain, ruleArgs...); err != nil {
 					return fmt.Errorf("failed to remove %s rule: %w", family, err)
 				}
+
 				removed++
 			} else {
 				consecutiveParseFailures++
@@ -249,6 +250,7 @@ func (mm *MasqueradeManager) syncRulesForFamily(ipt *iptables.IPTables, family, 
 			if err := ipt.Append("nat", masqueradeChain, rule...); err != nil {
 				return fmt.Errorf("failed to add %s rule: %w", family, err)
 			}
+
 			added++
 		}
 	}

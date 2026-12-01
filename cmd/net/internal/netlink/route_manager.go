@@ -587,6 +587,7 @@ func (m *UnifiedRouteManager) updateRouteMetrics() {
 	RoutesInstalled.WithLabelValues(m.linkName).Set(float64(len(m.installedRoutes)))
 
 	ecmpRoutes := 0
+
 	for _, route := range m.installedRoutes {
 		if len(route.peerNexthops) > 1 {
 			ecmpRoutes++

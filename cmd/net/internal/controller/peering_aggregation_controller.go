@@ -294,6 +294,7 @@ func (pc *PeeringAggregationController) syncPool(ctx context.Context, poolName s
 	if !exists {
 		GatewayPoolRoutesGauge.DeleteLabelValues(poolName)
 		GatewayPoolReachableSitesGauge.DeleteLabelValues(poolName)
+
 		return nil
 	}
 

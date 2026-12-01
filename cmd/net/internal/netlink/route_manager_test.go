@@ -716,6 +716,7 @@ func TestUpdateRouteMetrics(t *testing.T) {
 	if got := testutil.ToFloat64(RoutesInstalled.WithLabelValues("metrics-test")); got != 2 {
 		t.Fatalf("installed routes = %v, want 2", got)
 	}
+
 	if got := testutil.ToFloat64(ECMPRoutesInstalled); got != 1 {
 		t.Fatalf("ECMP routes = %v, want 1", got)
 	}

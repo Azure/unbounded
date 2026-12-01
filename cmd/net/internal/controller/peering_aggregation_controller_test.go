@@ -83,6 +83,7 @@ func TestComputeReachable_DirectVsTransitiveSites(t *testing.T) {
 	}
 
 	setGatewayPoolMetrics("site2extgw1", len(reachable.reachable), len(routes))
+
 	if got := testutil.ToFloat64(GatewayPoolRoutesGauge.WithLabelValues("site2extgw1")); got != 4 {
 		t.Fatalf("gateway pool route metric = %v, want 4", got)
 	}
