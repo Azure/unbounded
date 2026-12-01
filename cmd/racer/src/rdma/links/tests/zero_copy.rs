@@ -626,16 +626,15 @@ fn helper_on(
 ) {
     use crate::lifecycle::Service as _;
     let share = crate::security::CryptoShare::on_node(1, Some(node));
-    let (io, mut port) = crate::security::pair(
+    let (io, port) = crate::security::pair(
         crate::model::WorkerId(worker),
         1,
         std::num::NonZeroUsize::new(4).unwrap(),
     );
-    port.share(share.clone(), 0);
-    let mut engine = crate::security::PageCryptoEngine::new(crate::security::CryptoRuntime {
-        port,
-        ctx: racer_io::WorkerCtx::host(),
-    });
+    share.install(0, port);
+    let mut engine = crate::security::PageCryptoEngine::new(
+        crate::security::CryptoRuntime::shared(share.clone(), 0, racer_io::WorkerCtx::host()),
+    );
     // Start the lane and let it find no work.
     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
     engine.poll_budgeted(&mut cx, 1).unwrap();

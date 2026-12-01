@@ -57,15 +57,14 @@ fn full_page_owner_turn_batches_helper_wakes_including_service_error_and_unwind(
         let cache = racer_wire::control::CacheId(crate::test_support::security::CACHE.into());
         let (io, port) = security::pair(WorkerId(0), 1, NonZeroUsize::new(2).unwrap());
         let crypto = Rc::new(CryptoClient::new(io));
-        let mut engine = PageCryptoEngine::new(CryptoRuntime {
-            port,
-            ctx: env.ctx.clone(),
-        });
+        let mut engine = PageCryptoEngine::new(CryptoRuntime::new(port, env.ctx.clone()));
         let helper = Arc::new(WakeCounter::default());
-        engine.register_driver(&Waker::from(helper.clone()));
-        // A noop operation context must not replace the runtime driver's wake.
+        let helper_waker = Waker::from(helper.clone());
+        engine.register_driver(&helper_waker);
+        // The helper advertises idleness with its own driver waker; a later
+        // noop operation context must not replace that wake registration.
         engine
-            .poll_budgeted(&mut Context::from_waker(Waker::noop()), 1)
+            .poll_budgeted(&mut Context::from_waker(&helper_waker), 1)
             .unwrap();
         let metrics = Metrics::default();
         crypto.set_metrics(metrics.clone());

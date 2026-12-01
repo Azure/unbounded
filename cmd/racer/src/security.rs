@@ -34,7 +34,7 @@ use std::num::NonZeroUsize;
 use std::ops::Deref;
 use std::rc::Rc;
 use std::sync::Arc;
-#[cfg(test)]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::task::Context;
 use std::task::Poll;
@@ -539,22 +539,27 @@ impl PageCrypto {
     }
 }
 
-/// Constructed on the paired crypto thread, without access to the I/O service graph.
+/// Constructed on a crypto helper thread, without access to the I/O service graph.
 /// The vetted AEAD adapter processes owned jobs in bounded quanta, checks the
 /// original deadline/cancellation, and returns every accepted job as a completion.
 ///
-/// Helpers that share a [`CryptoShare`] also run each other's queued jobs, so a
-/// backlog on one lane does not wait behind its own helper while siblings idle.
-/// Completions always return through the owning lane's port.
+/// Helpers are identical workers of a [`CryptoShare`]: any helper takes, runs,
+/// and completes a job from any lane of its share. A helper holds no lane, so
+/// the number of helpers is independent of the number of I/O lanes. Completions
+/// return through the source lane's port.
 pub struct PageCryptoEngine {
     ctx: racer_io::WorkerCtx,
 
     share: Arc<CryptoShare>,
 
-    lane: usize,
+    /// Unique helper id within the share. Idle wakers are keyed by it.
+    helper: usize,
 
-    /// Next sibling lane to try when stealing, so thieves spread over lanes.
+    /// Next lane to try, so helpers spread over the share's lanes.
     cursor: usize,
+
+    /// Last source lane this helper served, for the stolen-job metric.
+    last_lane: Option<usize>,
 }
 type SharedPort = offload::WorkerPort<CryptoId, CryptoJob, CryptoCompletion>;
 /// One lane's worker endpoint, reachable from every helper of its share group.
@@ -564,18 +569,15 @@ struct SharedLane {
     /// Jobs taken from this lane whose completions are not yet published.
     in_flight: usize,
 
-    /// Completions a thief could not publish; the owner retries and reports them.
+    /// Completions a helper could not publish; any helper retries them.
     deferred: std::collections::VecDeque<CryptoCompletion>,
 
-    /// The owner observed closure with no queued job.
+    /// A helper observed closed submissions with no queued job.
     closed: bool,
-
-    /// Owner driver, woken when a thief finishes this lane's last job.
-    owner: Option<Waker>,
 }
 /// A job a helper on another NUMA node handed to this share's helpers,
 /// because its memory is on this node. Its completion goes back to `lane` of
-/// `origin`, as for a stolen job.
+/// `origin`, as for a job taken from another lane.
 struct Forwarded {
     origin: Arc<CryptoShare>,
 
@@ -594,15 +596,24 @@ struct ForeignQueue {
 /// Crypto lanes whose helpers may run each other's jobs, normally one NUMA node.
 /// Every lock is held only for queue operations, never across AEAD work.
 ///
+/// The share owns each lane's worker endpoint. Helpers are identical workers:
+/// any helper may take, run, and complete a job from any lane in the share.
+///
 /// Shares of different nodes are linked with [`Self::link`]: a job that asks
 /// for another node's helpers (a host-read decrypt into memory on that node)
 /// is forwarded to that node's share, run by one of its helpers, and
-/// completed on its owner lane like a stolen job.
+/// completed on its origin lane.
 pub struct CryptoShare {
     lanes: Box<[std::sync::Mutex<Option<SharedLane>>]>,
 
-    /// Lanes whose helper found no work anywhere, with the driver to wake.
+    /// Helpers that found no work anywhere, with the waker that drives them.
     idle: std::sync::Mutex<Vec<(usize, Waker)>>,
+
+    /// Latest driver waker registered by each helper.
+    drivers: std::sync::Mutex<Vec<(usize, Waker)>>,
+
+    /// Helper engines attached to this share.
+    helpers: std::sync::Mutex<std::collections::HashSet<usize>>,
 
     /// NUMA node of this share's helpers, when they are pinned to one.
     node: Option<usize>,
@@ -612,9 +623,17 @@ pub struct CryptoShare {
 
     /// Jobs forwarded here from other nodes' helpers.
     foreign: std::sync::Mutex<ForeignQueue>,
+
+    /// One dispatcher per share, registered on every lane port. It wakes one
+    /// helper instead of letting each helper overwrite the lane's single waker.
+    dispatcher: std::sync::OnceLock<Waker>,
+
+    /// A lane port consumed the registered dispatcher waker; rearm it before
+    /// the next helper turn. This avoids re-registering on every poll.
+    dispatch_stale: AtomicBool,
 }
 impl CryptoShare {
-    /// Allocate a group of `lanes` slots, filled as each helper engine starts.
+    /// Allocate a group of `lanes` slots, filled before helpers start.
     pub fn new(lanes: usize) -> Arc<Self> {
         Self::on_node(lanes, None)
     }
@@ -623,9 +642,13 @@ impl CryptoShare {
         Arc::new(Self {
             lanes: (0..lanes).map(|_| std::sync::Mutex::new(None)).collect(),
             idle: std::sync::Mutex::new(Vec::new()),
+            drivers: std::sync::Mutex::new(Vec::new()),
+            helpers: std::sync::Mutex::new(std::collections::HashSet::new()),
             node,
             peers: std::sync::OnceLock::new(),
             foreign: std::sync::Mutex::new(ForeignQueue::default()),
+            dispatcher: std::sync::OnceLock::new(),
+            dispatch_stale: AtomicBool::new(false),
         })
     }
     /// Let jobs move between `shares` by node. Shares without a node, and
@@ -639,6 +662,60 @@ impl CryptoShare {
                 .collect();
             let _ = share.peers.set(peers);
         }
+    }
+    /// Install one lane's worker endpoint. The share owns the endpoint until
+    /// it is dropped after every lane and helper has fenced.
+    pub(crate) fn install(self: &Arc<Self>, lane: usize, port: CryptoPort) {
+        let dispatcher = self.dispatcher();
+        port.queue.register_notification(&dispatcher);
+        let mut slot = self.slot(lane);
+        assert!(slot.is_none(), "crypto lane installed once");
+        *slot = Some(SharedLane {
+            port: port.queue,
+            in_flight: 0,
+            deferred: std::collections::VecDeque::new(),
+            closed: false,
+        });
+    }
+    /// The share-level dispatcher waker. It holds a weak share reference, so a
+    /// lane port never keeps its share alive.
+    fn dispatcher(self: &Arc<Self>) -> Waker {
+        self.dispatcher
+            .get_or_init(|| Waker::from(Arc::new(ShareWake(Arc::downgrade(self)))))
+            .clone()
+    }
+    /// Re-register the dispatcher after a lane port consumed it.
+    fn rearm_dispatchers(&self) {
+        if !self.dispatch_stale.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        let Some(waker) = self.dispatcher.get().cloned() else {
+            return;
+        };
+        for lane in 0..self.lanes.len() {
+            let mut slot = self.slot(lane);
+            if let Some(shared) = slot.as_mut() {
+                shared.port.register_notification(&waker);
+            }
+        }
+    }
+    /// Attach one helper engine. Idle keys are per share, so ids are unique.
+    fn attach_helper(&self, helper: usize) {
+        let inserted = self
+            .helpers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(helper);
+        assert!(inserted, "crypto helper attached twice");
+    }
+    /// Detach one helper engine; true when it was the share's last helper.
+    fn detach_helper(&self, helper: usize) -> bool {
+        let mut helpers = self
+            .helpers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        helpers.remove(&helper);
+        helpers.is_empty()
     }
     fn foreign(&self) -> std::sync::MutexGuard<'_, ForeignQueue> {
         self.foreign
@@ -681,7 +758,7 @@ impl CryptoShare {
                 job,
             });
         }
-        peer.wake_idle(usize::MAX);
+        peer.wake_idle(None);
         None
     }
     fn take_foreign(&self) -> Option<Forwarded> {
@@ -705,32 +782,63 @@ impl CryptoShare {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
-    /// Wake one idle sibling to help with `lane`'s backlog. Prefer the most
-    /// recently idle helper, keeping sparse demand on a smaller hot set.
-    fn wake_idle(&self, lane: usize) {
+    fn drivers(&self) -> std::sync::MutexGuard<'_, Vec<(usize, Waker)>> {
+        self.drivers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+    /// Record the helper's latest driver waker. The dispatcher falls back to
+    /// one of these when no helper has advertised idleness yet.
+    fn register_driver(&self, helper: usize, waker: &Waker) {
+        let mut drivers = self.drivers();
+        match drivers.iter_mut().find(|(id, _)| *id == helper) {
+            Some((_, current)) => current.clone_from(waker),
+            None => drivers.push((helper, waker.clone())),
+        }
+    }
+    fn remove_driver(&self, helper: usize) {
+        self.drivers().retain(|(id, _)| *id != helper);
+    }
+    /// Wake one idle helper to help with backlog. Prefer the most recently
+    /// idle helper, keeping sparse demand on a smaller hot set. A dispatcher
+    /// wake (no `except`) may instead wake a registered driver when no helper
+    /// has advertised idleness yet; synthetic backlog expansion never does.
+    fn wake_idle(&self, except: Option<usize>) {
         let waker = {
             let mut idle = self.idle();
             idle.iter()
-                .rposition(|(idle, _)| *idle != lane)
+                .rposition(|(idle, _)| Some(*idle) != except)
                 .map(|index| idle.swap_remove(index).1)
         };
         if let Some(waker) = waker {
             waker.wake();
+            return;
+        }
+        if except.is_none() {
+            let driver = {
+                let drivers = self.drivers();
+                drivers
+                    .iter()
+                    .rposition(|(idle, _)| Some(*idle) != except)
+                    .map(|index| drivers[index].1.clone())
+            };
+            if let Some(waker) = driver {
+                waker.wake();
+            }
         }
     }
-    fn set_idle(&self, lane: usize, waker: &Waker) {
+    fn set_idle(&self, helper: usize, waker: &Waker) {
         let mut idle = self.idle();
-        match idle.iter_mut().find(|(idle, _)| *idle == lane) {
+        match idle.iter_mut().find(|(idle, _)| *idle == helper) {
             Some((_, current)) => current.clone_from(waker),
-            None => idle.push((lane, waker.clone())),
+            None => idle.push((helper, waker.clone())),
         }
     }
-    fn clear_idle(&self, lane: usize) {
-        self.idle().retain(|(idle, _)| *idle != lane);
+    fn clear_idle(&self, helper: usize) {
+        self.idle().retain(|(idle, _)| *idle != helper);
     }
-    /// Whether any lane other than `lane`, or the foreign queue, has a
-    /// queued job.
-    fn backlog_except(&self, lane: usize) -> bool {
+    /// Whether any lane or the foreign queue has queued or deferred work.
+    fn has_backlog(&self) -> bool {
         if self
             .foreign
             .try_lock()
@@ -738,94 +846,140 @@ impl CryptoShare {
         {
             return true;
         }
-        (0..self.lanes.len()).any(|other| {
-            other != lane
-                && self.lanes[other]
-                    .try_lock()
-                    .is_ok_and(|slot| slot.as_ref().is_some_and(|l| l.port.has_jobs()))
+        (0..self.lanes.len()).any(|lane| {
+            self.lanes[lane].try_lock().is_ok_and(|slot| {
+                slot.as_ref()
+                    .is_some_and(|l| l.port.has_jobs() || !l.deferred.is_empty())
+            })
         })
     }
-    /// Take one queued job from a sibling, skipping contended or absent lanes.
-    fn steal(&self, lane: usize, cursor: &mut usize) -> Option<(usize, CryptoJob)> {
-        let count = self.lanes.len();
-        for step in 0..count {
-            let other = (*cursor + step) % count;
-            if other == lane {
+    /// Retry deferred completions on every lane. Any helper may publish them.
+    fn retry_deferred(&self) -> Result<()> {
+        for lane in 0..self.lanes.len() {
+            let mut slot = self.slot(lane);
+            let Some(shared) = slot.as_mut() else {
                 continue;
+            };
+            while let Some(completion) = shared.deferred.pop_front() {
+                if let Err(failure) = shared.port.complete(completion) {
+                    shared.deferred.push_front(failure.command);
+                    return Err(failure.error.into());
+                }
             }
-            let Ok(mut slot) = self.lanes[other].try_lock() else {
+        }
+        Ok(())
+    }
+    /// Take one queued job from any lane, round-robin from `cursor`. Closure is
+    /// recorded here: a helper that observes closed submissions and an empty
+    /// queue marks the lane closed while holding its slot.
+    fn take(&self, cursor: &mut usize) -> Result<Option<(usize, CryptoJob)>> {
+        let count = self.lanes.len();
+        let mut closed_any = false;
+        for step in 0..count {
+            let lane = (*cursor + step) % count;
+            let Ok(mut slot) = self.lanes[lane].try_lock() else {
                 continue;
             };
             let Some(shared) = slot.as_mut() else {
                 continue;
             };
-            if let Ok(Some(job)) = shared.port.try_job() {
+            let job = match shared.port.try_job()? {
+                Some(job) => Some(job),
+                None => {
+                    // Acquiring close observes the final publication, so the
+                    // empty check must follow it before recording closure.
+                    if !shared.closed && shared.port.jobs_closed() {
+                        match shared.port.try_job()? {
+                            Some(job) => Some(job),
+                            None => {
+                                shared.closed = true;
+                                closed_any = true;
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    }
+                }
+            };
+            if let Some(job) = job {
                 shared.in_flight += 1;
-                *cursor = (other + 1) % count;
-                return Some((other, job));
+                *cursor = (lane + 1) % count;
+                return Ok(Some((lane, job)));
             }
         }
-        None
+        if closed_any {
+            // A helper waiting to drain may be idle; let it recheck.
+            self.wake_idle(None);
+        }
+        Ok(None)
     }
-    /// Publish a stolen job's completion on its owner lane. Failures are kept
-    /// for the owner to report; a lane whose owner is gone drops it.
-    fn finish_stolen(&self, source: usize, completion: CryptoCompletion) {
-        let (wake, orphan) = {
+    /// Publish a job's completion on its source lane. Failed publications are
+    /// deferred for any helper to retry; an absent slot drops the completion.
+    fn finish(&self, source: usize, completion: CryptoCompletion) {
+        let wake = {
             let mut slot = self.slot(source);
             match slot.as_mut() {
                 Some(shared) => {
                     shared.in_flight -= 1;
-                    let failed = match shared.port.complete(completion) {
-                        Ok(()) => false,
-                        Err(failure) => {
-                            shared.deferred.push_back(failure.command);
-                            true
-                        }
-                    };
-                    let wake = (failed || (shared.closed && shared.in_flight == 0))
-                        .then(|| shared.owner.clone())
-                        .flatten();
-                    (wake, None)
+                    if let Err(failure) = shared.port.complete(completion) {
+                        shared.deferred.push_back(failure.command);
+                    }
+                    (shared.closed && shared.in_flight == 0) || !shared.deferred.is_empty()
                 }
-                None => (None, Some(completion)),
+                None => false,
             }
         };
-        drop(orphan);
-        if let Some(waker) = wake {
-            waker.wake();
+        if wake {
+            self.wake_idle(None);
+        }
+    }
+    /// All lanes closed, with no job running or awaiting publication.
+    fn is_drained(&self) -> bool {
+        (0..self.lanes.len()).all(|lane| {
+            self.slot(lane).as_ref().is_none_or(|shared| {
+                shared.closed && shared.in_flight == 0 && shared.deferred.is_empty()
+            })
+        })
+    }
+}
+/// Wakes one idle helper when any lane port publishes work or closure.
+struct ShareWake(std::sync::Weak<CryptoShare>);
+impl std::task::Wake for ShareWake {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+    fn wake_by_ref(self: &Arc<Self>) {
+        if let Some(share) = self.0.upgrade() {
+            share.dispatch_stale.store(true, Ordering::Release);
+            share.wake_idle(None);
         }
     }
 }
-impl CryptoPort {
-    /// Let helpers sharing `share` run this lane's jobs. `lane` must be unique
-    /// within the share and below its size.
-    pub fn share(&mut self, share: Arc<CryptoShare>, lane: usize) {
-        self.share = Some((share, lane));
-    }
-    #[cfg(test)]
-    pub(crate) fn shared(&self) -> Option<(&Arc<CryptoShare>, usize)> {
-        self.share.as_ref().map(|(share, lane)| (share, *lane))
-    }
-}
 impl PageCryptoEngine {
+    /// Construct a helper of `runtime`'s share. A standalone runtime with one
+    /// lane port builds a one-slot share, so tests and DST need no share setup.
     pub fn new(runtime: CryptoRuntime) -> Self {
-        let CryptoRuntime {
-            port: CryptoPort { queue, share },
-            ctx,
-        } = runtime;
-        let (share, lane) = share.unwrap_or_else(|| (CryptoShare::new(1), 0));
-        *share.slot(lane) = Some(SharedLane {
-            port: queue,
-            in_flight: 0,
-            deferred: std::collections::VecDeque::new(),
-            closed: false,
-            owner: None,
-        });
+        let CryptoRuntime { port, share, ctx } = runtime;
+        let (share, helper) = match (port, share) {
+            (Some(port), None) => {
+                let share = CryptoShare::new(1);
+                share.install(0, port);
+                share.attach_helper(0);
+                (share, 0)
+            }
+            (None, Some((share, helper))) => {
+                share.attach_helper(helper);
+                (share, helper)
+            }
+            _ => panic!("crypto runtime needs exactly one lane port or one shared helper"),
+        };
         Self {
             ctx,
             share,
-            cursor: lane + 1,
-            lane,
+            helper,
+            cursor: 0,
+            last_lane: None,
         }
     }
     /// The crypto thread's clock and entropy.
@@ -1087,58 +1241,22 @@ impl PageCryptoEngine {
         }
     }
     fn drive(&mut self, cx: &mut Context<'_>, budget: usize) -> Result<()> {
-        // Publish completions a thief could not, before taking more work.
-        {
-            let mut slot = self.share.slot(self.lane);
-            let shared = slot.as_mut().ok_or(Error::Io)?;
-            if !shared
-                .owner
-                .as_ref()
-                .is_some_and(|w| w.will_wake(cx.waker()))
-            {
-                shared.owner = Some(cx.waker().clone());
-            }
-            while let Some(completion) = shared.deferred.pop_front() {
-                if let Err(failure) = shared.port.complete(completion) {
-                    shared.deferred.push_front(failure.command);
-                    return Err(failure.error.into());
-                }
-            }
-        }
+        // A lane port consumed the one dispatcher waker; arm every lane again
+        // before this helper can park. This happens only after a wake event.
+        self.share.rearm_dispatchers();
+        // Publish completions a helper could not, before taking more work.
+        self.share.retry_deferred()?;
         let mut processed = 0;
         while processed < budget {
-            let (own, backlog) = {
-                let mut slot = self.share.slot(self.lane);
-                let shared = slot.as_mut().ok_or(Error::Io)?;
-                match shared.port.poll_job_notified(cx) {
-                    Poll::Pending => (None, false),
-                    Poll::Ready(Err(error)) => return Err(error.into()),
-                    Poll::Ready(Ok(None)) => {
-                        shared.closed = true;
-                        (None, false)
-                    }
-                    Poll::Ready(Ok(Some(job))) => {
-                        shared.in_flight += 1;
-                        (Some(job), shared.port.has_jobs())
-                    }
-                }
-            };
-            if backlog {
-                self.share.wake_idle(self.lane);
-            }
-            let (source, job) = match own {
-                Some(job) => (self.lane, job),
-                None => match self.share.take_foreign() {
+            let Some((source, job)) = self.share.take(&mut self.cursor)? else {
+                match self.share.take_foreign() {
                     Some(forwarded) => {
                         self.run_forwarded(forwarded);
                         processed += 1;
                         continue;
                     }
-                    None => match self.share.steal(self.lane, &mut self.cursor) {
-                        Some(stolen) => stolen,
-                        None => break,
-                    },
-                },
+                    None => break,
+                }
             };
             // A job for memory on another node runs on that node's helpers.
             let Some(mut job) = self.share.forward(source, job) else {
@@ -1146,36 +1264,30 @@ impl PageCryptoEngine {
                 continue;
             };
             job.permit.dequeued(self.ctx.clock.now());
-            job.permit.measurement.stolen = source != self.lane;
+            job.permit.measurement.stolen = self.last_lane.is_some_and(|last| last != source);
+            self.last_lane = Some(source);
             let completion = Self::process(job, &self.ctx);
             processed += 1;
-            if source != self.lane {
-                self.share.finish_stolen(source, completion);
-                continue;
-            }
-            let mut slot = self.share.slot(self.lane);
-            let shared = slot.as_mut().ok_or(Error::Io)?;
-            shared.in_flight -= 1;
-            if let Err(failure) = shared.port.complete(completion) {
-                shared.deferred.push_back(failure.command);
-                return Err(failure.error.into());
+            self.share.finish(source, completion);
+            if self.share.has_backlog() {
+                self.share.wake_idle(Some(self.helper));
             }
         }
         if budget != 0 && processed == budget {
-            self.share.clear_idle(self.lane);
+            self.share.clear_idle(self.helper);
             cx.waker().wake_by_ref();
         } else if budget != 0 {
             // Advertise idleness, then recheck so a backlog published in
             // between is not missed.
-            self.share.set_idle(self.lane, cx.waker());
-            if self.share.backlog_except(self.lane) {
-                self.share.clear_idle(self.lane);
+            self.share.set_idle(self.helper, cx.waker());
+            if self.share.has_backlog() {
+                self.share.clear_idle(self.helper);
                 cx.waker().wake_by_ref();
             }
         }
         Ok(())
     }
-    /// Run a job forwarded from another node and complete it on its owner.
+    /// Run a job forwarded from another node and complete it on its origin.
     fn run_forwarded(&self, forwarded: Forwarded) {
         let Forwarded {
             origin,
@@ -1184,24 +1296,21 @@ impl PageCryptoEngine {
         } = forwarded;
         job.permit.dequeued(self.ctx.clock.now());
         let completion = Self::process(job, &self.ctx);
-        origin.finish_stolen(lane, completion);
+        origin.finish(lane, completion);
     }
-    /// Closed, with no job queued, running elsewhere, or awaiting publication.
+    /// Every lane in the share is closed with no job running or deferred.
     fn is_drained(&self) -> bool {
-        self.share.slot(self.lane).as_ref().is_none_or(|shared| {
-            shared.closed && shared.in_flight == 0 && shared.deferred.is_empty()
-        })
+        self.share.is_drained()
     }
 }
 impl Drop for PageCryptoEngine {
-    /// Remove this lane from its share; dropping the port announces closure.
+    /// Detach this helper; retain every lane endpoint until the share is dropped.
     fn drop(&mut self) {
-        self.share.clear_idle(self.lane);
-        let shared = self.share.slot(self.lane).take();
-        drop(shared);
+        self.share.clear_idle(self.helper);
+        self.share.remove_driver(self.helper);
         // The last helper of the share runs jobs forwarded to it, so their
-        // owner lanes still see every completion.
-        if (0..self.share.lanes.len()).all(|lane| self.share.slot(lane).is_none()) {
+        // origin lanes still see every completion.
+        if self.share.detach_helper(self.helper) {
             for forwarded in self.share.close_foreign() {
                 self.run_forwarded(forwarded);
             }
@@ -1210,9 +1319,7 @@ impl Drop for PageCryptoEngine {
 }
 impl crate::lifecycle::Service<RequestScope> for PageCryptoEngine {
     fn register_driver(&self, waker: &std::task::Waker) {
-        if let Some(shared) = self.share.slot(self.lane).as_ref() {
-            shared.port.register_driver(waker);
-        }
+        self.share.register_driver(self.helper, waker);
     }
     fn start<'a>(&'a mut self, scope: &'a RequestScope) -> Operation<'a, ()> {
         Box::pin(async move { scope.check() })
@@ -1891,15 +1998,35 @@ pub struct IoCryptoPort {
 }
 pub struct CryptoPort {
     queue: offload::WorkerPort<CryptoId, CryptoJob, CryptoCompletion>,
-
-    share: Option<(Arc<CryptoShare>, usize)>,
 }
 /// Crypto-thread resources, independent of the I/O worker service graph.
+/// Exactly one of `port` and `share` is set.
 pub struct CryptoRuntime {
-    /// Unique offload worker endpoint, transferred before local construction.
-    pub port: CryptoPort,
+    /// Unique lane worker endpoint for a standalone engine.
+    pub port: Option<CryptoPort>,
+    /// Shared helper identity; any helper of `share` runs any lane's jobs.
+    pub share: Option<(Arc<CryptoShare>, usize)>,
     /// The crypto thread's clock and entropy.
     pub ctx: racer_io::WorkerCtx,
+}
+impl CryptoRuntime {
+    /// Standalone engine endpoint used by tests, DST, and non-shared runtimes.
+    pub fn new(port: CryptoPort, ctx: racer_io::WorkerCtx) -> Self {
+        Self {
+            port: Some(port),
+            share: None,
+            ctx,
+        }
+    }
+    /// One identical helper of a per-NUMA-node share. `helper` is unique
+    /// within `share`.
+    pub fn shared(share: Arc<CryptoShare>, helper: usize, ctx: racer_io::WorkerCtx) -> Self {
+        Self {
+            port: None,
+            share: Some((share, helper)),
+            ctx,
+        }
+    }
 }
 /// Allocate fixed-capacity handoffs without starting either service.
 pub fn pair(
@@ -1923,13 +2050,7 @@ pub fn try_pair(
         },
         capacity,
     )?;
-    Ok((
-        IoCryptoPort { queue: client },
-        CryptoPort {
-            queue: worker,
-            share: None,
-        },
-    ))
+    Ok((IoCryptoPort { queue: client }, CryptoPort { queue: worker }))
 }
 impl IoCryptoPort {
     /// Atomically reserve both directions. Saturation parks with a wakeup rather
@@ -4908,10 +5029,8 @@ mod tests {
         let descriptor = envelope();
         let cache = &descriptor.page.version.object.cache;
         let (io, port) = pair(WorkerId(0), 1, std::num::NonZeroUsize::new(1).unwrap());
-        let mut engine = PageCryptoEngine::new(CryptoRuntime {
-            port,
-            ctx: racer_io::WorkerCtx::host(),
-        });
+        let mut engine =
+            PageCryptoEngine::new(CryptoRuntime::new(port, racer_io::WorkerCtx::host()));
         let mut cx = Context::from_waker(futures::task::noop_waker_ref());
         for sequence in 1..=6 {
             let canceled = sequence == 2;
@@ -5050,10 +5169,10 @@ mod tests {
                 PageCrypto::new(keys.clone(), Rc::new(CryptoClient::new(io)), pool.clone());
             holders.push((admission, pool, crypto));
             // One crypto thread (this one) drives both workers' queues.
-            engines.push(PageCryptoEngine::new(CryptoRuntime {
+            engines.push(PageCryptoEngine::new(CryptoRuntime::new(
                 port,
-                ctx: racer_io::WorkerCtx::host(),
-            }));
+                racer_io::WorkerCtx::host(),
+            )));
         }
         let scope = RequestScope::host(
             RequestId([1; 16]),
@@ -5147,10 +5266,10 @@ mod tests {
             assert_eq!(admission.used(ResourceClass::Ciphertext), 0);
         }
     }
-    /// Helpers sharing a NUMA group run a sibling lane's backlog, return the
-    /// completions to the owning lane, wake an idle sibling, and count the theft.
+    /// Helpers sharing a NUMA group take a sibling lane's backlog, return the
+    /// completions to the source lane, and wake an idle sibling.
     #[test]
-    fn shared_helpers_steal_backlog_and_complete_on_owner_lane() {
+    fn shared_helpers_take_backlog_and_complete_on_source_lane() {
         use crate::admission::AdmissionPolicy;
         use crate::memory::BufferPool;
         struct Count(std::sync::atomic::AtomicUsize);
@@ -5172,13 +5291,14 @@ mod tests {
         let mut engines = Vec::new();
         let mut clients = Vec::new();
         for worker in 0..2 {
-            let (io, mut port) = pair(WorkerId(worker), 1, NonZeroUsize::new(4).unwrap());
-            port.share(share.clone(), usize::from(worker));
+            let (io, port) = pair(WorkerId(worker), 1, NonZeroUsize::new(4).unwrap());
+            share.install(usize::from(worker), port);
             clients.push(Rc::new(CryptoClient::new(io)));
-            engines.push(PageCryptoEngine::new(CryptoRuntime {
-                port,
-                ctx: racer_io::WorkerCtx::host(),
-            }));
+            engines.push(PageCryptoEngine::new(CryptoRuntime::shared(
+                share.clone(),
+                usize::from(worker),
+                racer_io::WorkerCtx::host(),
+            )));
         }
         let metrics = crate::telemetry::Metrics::default();
         clients[0].set_metrics(metrics.clone());
@@ -5219,39 +5339,244 @@ mod tests {
             assert!(future.as_mut().poll(&mut cx).is_pending());
             futures.push(future);
         }
-        // The owner takes one job, sees a backlog, and wakes the idle sibling.
-        engines[0].poll_budgeted(&mut cx, 1).unwrap();
+        // The idle helper was woken once by the submissions; the busy helper
+        // takes one job and leaves the rest visible to its sibling.
         assert_eq!(idle.0.load(Ordering::SeqCst), 1);
-        // The sibling runs the remaining backlog of lane 0.
+        engines[0].poll_budgeted(&mut cx, 1).unwrap();
         engines[1].poll_budgeted(&mut cx, 4).unwrap();
         engines[0].poll_budgeted(&mut cx, 4).unwrap();
         clients[0].poll_budgeted(8).unwrap();
         for future in &mut futures {
             assert!(matches!(future.as_mut().poll(&mut cx), Poll::Ready(Ok(_))));
         }
-        assert_eq!(metrics.count(crate::telemetry::Event::CryptoStolenJobs), 2);
+        // Every job came from the same lane, so no helper switched lanes.
+        assert_eq!(metrics.count(crate::telemetry::Event::CryptoStolenJobs), 0);
         drop(futures);
-        // Closing lane 0 drains once no stolen job remains in flight.
+        // Drained is share-wide: both lanes must close before any helper is done.
         clients[0].port.close_submissions().unwrap();
         engines[0].poll_budgeted(&mut cx, 1).unwrap();
+        assert!(!engines[0].is_drained());
+        clients[1].port.close_submissions().unwrap();
+        engines[0].poll_budgeted(&mut cx, 1).unwrap();
         assert!(engines[0].is_drained());
-        assert!(!engines[1].is_drained());
+        assert!(engines[1].is_drained());
     }
-    /// Without a share, a lane's backlog is never visible to another helper.
+    /// Separate shares never expose one lane's backlog to another helper.
     #[test]
-    fn unshared_helpers_do_not_steal() {
+    fn separate_shares_do_not_take_each_others_jobs() {
         let (io, port) = pair(WorkerId(0), 1, NonZeroUsize::new(1).unwrap());
         let (_io, other) = pair(WorkerId(1), 1, NonZeroUsize::new(1).unwrap());
-        let engine = PageCryptoEngine::new(CryptoRuntime {
-            port,
-            ctx: racer_io::WorkerCtx::host(),
-        });
-        let thief = PageCryptoEngine::new(CryptoRuntime {
-            port: other,
-            ctx: racer_io::WorkerCtx::host(),
-        });
+        let engine = PageCryptoEngine::new(CryptoRuntime::new(port, racer_io::WorkerCtx::host()));
+        let thief = PageCryptoEngine::new(CryptoRuntime::new(other, racer_io::WorkerCtx::host()));
         assert!(!Arc::ptr_eq(&engine.share, &thief.share));
         drop(io);
+    }
+    /// One lane and three helpers: every helper takes and completes a job from
+    /// the single lane, then all see the share drained after closure.
+    #[test]
+    fn one_lane_three_helpers_all_take_and_complete_jobs() {
+        use crate::admission::AdmissionPolicy;
+        use crate::memory::BufferPool;
+        let env = racer_io::Env::host();
+        let keys = Rc::new(crate::test_support::security::keys(&env));
+        let page = envelope().page;
+        let cache = page.version.object.cache.clone();
+        let admission = Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(
+            crate::test_support::cluster::config(false).limits,
+        )));
+        let pool = BufferPool::new(admission.clone());
+        let share = CryptoShare::new(1);
+        let (io, port) = pair(WorkerId(0), 1, NonZeroUsize::new(8).unwrap());
+        share.install(0, port);
+        let client = Rc::new(CryptoClient::new(io));
+        let crypto = PageCrypto::new(keys, client.clone(), pool.clone());
+        let mut engines = (0..3)
+            .map(|helper| {
+                PageCryptoEngine::new(CryptoRuntime::shared(
+                    share.clone(),
+                    helper,
+                    racer_io::WorkerCtx::host(),
+                ))
+            })
+            .collect::<Vec<_>>();
+        let scope = RequestScope::host(
+            RequestId([4; 16]),
+            std::time::Instant::now() + std::time::Duration::from_secs(10),
+        )
+        .unwrap();
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        let mut futures = Vec::new();
+        for index in 0..3 {
+            let length = 3000 + index;
+            let plaintext = pool
+                .plaintext(
+                    admission
+                        .reserve(Some(&cache), ResourceClass::Plaintext, length)
+                        .unwrap(),
+                    length,
+                )
+                .unwrap();
+            let reservation = admission
+                .reserve(Some(&cache), ResourceClass::Ciphertext, length + 16)
+                .unwrap();
+            let mut future = crypto.encrypt(
+                page.clone(),
+                racer_wire::object::PageSize::DEFAULT,
+                plaintext,
+                reservation,
+                &scope,
+            );
+            assert!(future.as_mut().poll(&mut cx).is_pending());
+            futures.push(future);
+        }
+        // Each helper takes exactly one queued job from the one lane.
+        for engine in &mut engines {
+            engine.poll_budgeted(&mut cx, 1).unwrap();
+        }
+        client.poll_budgeted(8).unwrap();
+        for future in &mut futures {
+            assert!(matches!(future.as_mut().poll(&mut cx), Poll::Ready(Ok(_))));
+        }
+        drop(futures);
+        client.port.close_submissions().unwrap();
+        for engine in &mut engines {
+            engine.poll_budgeted(&mut cx, 1).unwrap();
+            assert!(engine.is_drained());
+        }
+    }
+    /// Drained is share-wide: a helper stays pending while another helper
+    /// still runs a stolen job from the only lane.
+    #[test]
+    fn shared_drain_waits_for_stolen_in_flight_job() {
+        use crate::admission::AdmissionPolicy;
+        use crate::memory::BufferPool;
+        let env = racer_io::Env::host();
+        let keys = Rc::new(crate::test_support::security::keys(&env));
+        let page = envelope().page;
+        let cache = page.version.object.cache.clone();
+        let admission = Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(
+            crate::test_support::cluster::config(false).limits,
+        )));
+        let pool = BufferPool::new(admission.clone());
+        let share = CryptoShare::new(1);
+        let (io, port) = pair(WorkerId(0), 1, NonZeroUsize::new(4).unwrap());
+        share.install(0, port);
+        let client = Rc::new(CryptoClient::new(io));
+        let crypto = PageCrypto::new(keys, client.clone(), pool.clone());
+        let mut engines = (0..2)
+            .map(|helper| {
+                PageCryptoEngine::new(CryptoRuntime::shared(
+                    share.clone(),
+                    helper,
+                    racer_io::WorkerCtx::host(),
+                ))
+            })
+            .collect::<Vec<_>>();
+        let scope = RequestScope::host(
+            RequestId([5; 16]),
+            std::time::Instant::now() + std::time::Duration::from_secs(10),
+        )
+        .unwrap();
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        let plaintext = pool
+            .plaintext(
+                admission
+                    .reserve(Some(&cache), ResourceClass::Plaintext, 3000)
+                    .unwrap(),
+                3000,
+            )
+            .unwrap();
+        let reservation = admission
+            .reserve(Some(&cache), ResourceClass::Ciphertext, 3016)
+            .unwrap();
+        let mut future = crypto.encrypt(
+            page,
+            racer_wire::object::PageSize::DEFAULT,
+            plaintext,
+            reservation,
+            &scope,
+        );
+        assert!(future.as_mut().poll(&mut cx).is_pending());
+        // Take the job without publishing, as if another helper is still running it.
+        let mut cursor = 0;
+        let (source, job) = share.take(&mut cursor).unwrap().unwrap();
+        client.port.close_submissions().unwrap();
+        engines[1].poll_budgeted(&mut cx, 1).unwrap();
+        assert!(!engines[1].is_drained(), "a stolen job is still in flight");
+        let completion = PageCryptoEngine::process(job, engines[0].ctx());
+        share.finish(source, completion);
+        engines[1].poll_budgeted(&mut cx, 1).unwrap();
+        assert!(engines[1].is_drained());
+        client.poll_budgeted(2).unwrap();
+        assert!(matches!(future.as_mut().poll(&mut cx), Poll::Ready(Ok(_))));
+    }
+    /// A deferred completion is retried at the start of any helper's turn,
+    /// including one that never took the job.
+    #[test]
+    fn deferred_completion_is_published_by_another_helper() {
+        use crate::admission::AdmissionPolicy;
+        use crate::memory::BufferPool;
+        let env = racer_io::Env::host();
+        let keys = Rc::new(crate::test_support::security::keys(&env));
+        let page = envelope().page;
+        let cache = page.version.object.cache.clone();
+        let admission = Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(
+            crate::test_support::cluster::config(false).limits,
+        )));
+        let pool = BufferPool::new(admission.clone());
+        let share = CryptoShare::new(1);
+        let (io, port) = pair(WorkerId(0), 1, NonZeroUsize::new(4).unwrap());
+        share.install(0, port);
+        let client = Rc::new(CryptoClient::new(io));
+        let crypto = PageCrypto::new(keys, client.clone(), pool.clone());
+        let mut engines = (0..2)
+            .map(|helper| {
+                PageCryptoEngine::new(CryptoRuntime::shared(
+                    share.clone(),
+                    helper,
+                    racer_io::WorkerCtx::host(),
+                ))
+            })
+            .collect::<Vec<_>>();
+        let scope = RequestScope::host(
+            RequestId([6; 16]),
+            std::time::Instant::now() + std::time::Duration::from_secs(10),
+        )
+        .unwrap();
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        let plaintext = pool
+            .plaintext(
+                admission
+                    .reserve(Some(&cache), ResourceClass::Plaintext, 3000)
+                    .unwrap(),
+                3000,
+            )
+            .unwrap();
+        let reservation = admission
+            .reserve(Some(&cache), ResourceClass::Ciphertext, 3016)
+            .unwrap();
+        let mut future = crypto.encrypt(
+            page,
+            racer_wire::object::PageSize::DEFAULT,
+            plaintext,
+            reservation,
+            &scope,
+        );
+        assert!(future.as_mut().poll(&mut cx).is_pending());
+        let mut cursor = 0;
+        let (source, job) = share.take(&mut cursor).unwrap().unwrap();
+        let completion = PageCryptoEngine::process(job, engines[0].ctx());
+        {
+            // Model a failed publication: the completion waits in the lane
+            // queue with its in-flight count already released.
+            let mut slot = share.slot(source);
+            let shared = slot.as_mut().unwrap();
+            shared.in_flight -= 1;
+            shared.deferred.push_back(completion);
+        }
+        engines[1].poll_budgeted(&mut cx, 1).unwrap();
+        client.poll_budgeted(2).unwrap();
+        assert!(matches!(future.as_mut().poll(&mut cx), Poll::Ready(Ok(_))));
     }
     #[test]
     fn encryption_preserves_staging_and_charges_on_failure() {
@@ -5268,10 +5593,8 @@ mod tests {
         let page = envelope().page;
         let cache = &page.version.object.cache;
         let (io, port) = pair(WorkerId(0), 1, std::num::NonZeroUsize::new(1).unwrap());
-        let mut engine = PageCryptoEngine::new(CryptoRuntime {
-            port,
-            ctx: racer_io::WorkerCtx::host(),
-        });
+        let mut engine =
+            PageCryptoEngine::new(CryptoRuntime::new(port, racer_io::WorkerCtx::host()));
         let mut cx = Context::from_waker(futures::task::noop_waker_ref());
         let mut nonces = std::collections::HashSet::new();
         for sequence in 1..=5 {
@@ -5423,10 +5746,8 @@ mod tests {
         let wake = Arc::new(WakeCount(AtomicUsize::new(0)));
         let waker = std::task::Waker::from(wake.clone());
         let mut cx = Context::from_waker(&waker);
-        let mut engine = PageCryptoEngine::new(CryptoRuntime {
-            port,
-            ctx: racer_io::WorkerCtx::host(),
-        });
+        let mut engine =
+            PageCryptoEngine::new(CryptoRuntime::new(port, racer_io::WorkerCtx::host()));
         engine.register_driver(&waker);
         // Budget polling's noop task waker must not replace the runtime driver.
         engine

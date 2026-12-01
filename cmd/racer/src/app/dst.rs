@@ -51,10 +51,7 @@ pub(crate) fn local_worker_with_fabric(
     (
         app,
         runtime,
-        PageCryptoEngine::new(CryptoRuntime {
-            port: engine,
-            ctx: env.ctx.clone(),
-        }),
+        PageCryptoEngine::new(CryptoRuntime::new(engine, env.ctx.clone())),
     )
 }
 

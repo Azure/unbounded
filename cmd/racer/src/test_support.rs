@@ -617,10 +617,10 @@ impl ReadWorker {
             origin,
             drivers,
             endpoint: RefCell::new(endpoint),
-            engine: RefCell::new(PageCryptoEngine::new(CryptoRuntime {
-                port: engine,
-                ctx: reactor_ctx.clone(),
-            })),
+            engine: RefCell::new(PageCryptoEngine::new(CryptoRuntime::new(
+                engine,
+                reactor_ctx.clone(),
+            ))),
             crypto,
             writer,
             memory,

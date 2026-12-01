@@ -2820,6 +2820,7 @@ impl Application {
         if let Some(plan) = plan {
             resources = resources.with_iowq(plan)?;
             resources.share_crypto(plan.crypto_share_keys())?;
+            resources.bind_helpers(plan.crypto_helpers())?;
         }
         self.resources
             .set(resources)
@@ -2869,12 +2870,12 @@ impl crate::lifecycle::Factory<RequestScope> for Application {
 
     fn build_helper(
         &self,
-        lane: usize,
+        helper: usize,
     ) -> Result<Box<dyn crate::lifecycle::Service<RequestScope>>> {
         self.resources
             .get()
             .ok_or(Error::InvalidConfiguration)?
-            .build_helper(lane, |worker, runtime| self.build_crypto(worker, runtime))
+            .build_helper(helper, |worker, runtime| self.build_crypto(worker, runtime))
     }
 
     fn abandon_lane(&self, lane: usize) -> Result<()> {

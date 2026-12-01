@@ -301,6 +301,7 @@ fn fence_failure_aborts_before_service_drop() {
             drive_helpers(
                 vec![helper_service(
                     0,
+                    &[0],
                     &mut owner,
                     &factory,
                     &TestScope,
@@ -325,7 +326,6 @@ fn fence_failure_aborts_before_service_drop() {
             let mut plan = plan(1);
             plan.max_threads = 1;
             let control = Arc::new(Control::new(1, 0, true));
-            control.lock().helper_ready[0] = true;
             control.set_phase(Phase::Shutdown);
             let _ = lane_thread(&FatalFactory(mode), &plan.lanes[0], 0, TestScope, &control);
         }
@@ -577,14 +577,15 @@ fn owned_drop_joins_local_service_without_helpers() {
     );
 }
 
-/// Reject invalid placement, duplicate helper ownership, and exhausted thread budgets.
+/// Reject invalid placement, within-helper duplicate lanes, and exhausted
+/// thread budgets while allowing shared lanes and zero-lane helpers.
 #[test]
 fn plans_reject_invalid_links_and_count_external_caller() {
     let plan = plan(1);
     let group = Group::<TestScope>::new(plan.clone());
     assert_eq!(group.validate(true), Ok(()));
     assert_eq!(group.validate(false), Err(Error::InvalidConfiguration));
-    for lanes in [vec![], vec![1], vec![0, 0]] {
+    for lanes in [vec![1], vec![0, 0], vec![0, 0, 1]] {
         let mut invalid = plan.clone();
         invalid.max_threads = 3;
         invalid.helpers.push(Helper {
@@ -597,6 +598,29 @@ fn plans_reject_invalid_links_and_count_external_caller() {
             Err(Error::InvalidConfiguration)
         );
     }
+    // A helper with no lanes is a valid idle worker now that readiness is
+    // counted per helper thread, not per lane.
+    let mut zero_lane = plan.clone();
+    zero_lane.max_threads = 3;
+    zero_lane.helpers.push(Helper {
+        name: "idle-helper".into(),
+        cpu: plan.lanes[0].cpu,
+        lanes: Vec::new(),
+    });
+    assert_eq!(
+        Group::<TestScope>::new(zero_lane.clone()).validate(true),
+        Ok(())
+    );
+    // Several helpers may serve the same lane.
+    let shared = Helper {
+        name: "helper".into(),
+        cpu: plan.lanes[0].cpu,
+        lanes: vec![0],
+    };
+    let mut shared_plan = plan.clone();
+    shared_plan.max_threads = 4;
+    shared_plan.helpers = vec![shared.clone(), shared.clone(), shared];
+    assert_eq!(Group::<TestScope>::new(shared_plan).validate(true), Ok(()));
     for helper in [false, true] {
         let mut invalid = plan.clone();
         invalid.max_threads = 3;
@@ -620,24 +644,124 @@ fn plans_reject_invalid_links_and_count_external_caller() {
         Group::<TestScope>::new(invalid).validate(true),
         Err(Error::InvalidConfiguration)
     );
-    let mut invalid = plan.clone();
-    invalid.max_threads = 3;
-    let helper = Helper {
-        name: "helper".into(),
-        cpu: plan.lanes[0].cpu,
-        lanes: vec![0],
-    };
-    invalid.helpers = vec![helper.clone(), helper];
-    assert_eq!(
-        Group::<TestScope>::new(invalid).validate(true),
-        Err(Error::InvalidConfiguration)
-    );
     let mut empty = plan;
     empty.lanes.clear();
     assert_eq!(
         Group::<TestScope>::new(empty).validate(true),
         Err(Error::InvalidConfiguration)
     );
+}
+
+/// A lane starts only after every helper serving it is ready, while a
+/// zero-lane helper still counts as ready and shuts down cleanly.
+#[test]
+fn lane_readiness_waits_for_all_serving_helpers_and_zero_lane_helper() {
+    use std::sync::atomic::AtomicUsize;
+
+    struct Builder {
+        started: Arc<AtomicUsize>,
+        release: Arc<AtomicBool>,
+        lane_built: Arc<AtomicBool>,
+    }
+    struct BlockingHelper {
+        started: Arc<AtomicUsize>,
+        release: Arc<AtomicBool>,
+        block: bool,
+    }
+    struct LaneService {
+        built: Arc<AtomicBool>,
+    }
+    impl Factory<TestScope> for Builder {
+        fn build_lane(&self, _: usize) -> Result<Box<dyn Service<TestScope>>> {
+            Ok(Box::new(LaneService {
+                built: self.lane_built.clone(),
+            }))
+        }
+        fn build_helper(&self, helper: usize) -> Result<Box<dyn Service<TestScope>>> {
+            Ok(Box::new(BlockingHelper {
+                started: self.started.clone(),
+                release: self.release.clone(),
+                block: helper == 1,
+            }))
+        }
+    }
+    impl Service<TestScope> for BlockingHelper {
+        fn start<'a>(&'a mut self, _: &'a TestScope) -> Operation<'a, ()> {
+            self.started.fetch_add(1, Ordering::SeqCst);
+            if !self.block {
+                return Box::pin(async { Ok(()) });
+            }
+            let release = self.release.clone();
+            Box::pin(std::future::poll_fn(move |cx| {
+                if release.load(Ordering::SeqCst) {
+                    Poll::Ready(Ok(()))
+                } else {
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                }
+            }))
+        }
+        fn poll_budgeted(&mut self, _: &mut Context<'_>, _: usize) -> Result<()> {
+            Ok(())
+        }
+        fn drain<'a>(&'a mut self, _: &'a TestScope) -> Operation<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn shutdown<'a>(&'a mut self, _: &'a TestScope) -> Operation<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+    impl Service<TestScope> for LaneService {
+        fn start<'a>(&'a mut self, _: &'a TestScope) -> Operation<'a, ()> {
+            self.built.store(true, Ordering::SeqCst);
+            Box::pin(async { Ok(()) })
+        }
+        fn poll_budgeted(&mut self, _: &mut Context<'_>, _: usize) -> Result<()> {
+            Ok(())
+        }
+        fn drain<'a>(&'a mut self, _: &'a TestScope) -> Operation<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn shutdown<'a>(&'a mut self, _: &'a TestScope) -> Operation<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+    let started = Arc::new(AtomicUsize::new(0));
+    let release = Arc::new(AtomicBool::new(false));
+    let lane_built = Arc::new(AtomicBool::new(false));
+    let mut plan = plan(5);
+    for helper in 0..3 {
+        plan.helpers.push(Helper {
+            name: format!("readiness-helper-{helper}"),
+            cpu: plan.lanes[0].cpu,
+            lanes: if helper == 2 { Vec::new() } else { vec![0] },
+        });
+    }
+    let builder = Arc::new(Builder {
+        started: started.clone(),
+        release: release.clone(),
+        lane_built: lane_built.clone(),
+    });
+    let watch = {
+        let started = started.clone();
+        let release = release.clone();
+        let lane_built = lane_built.clone();
+        thread::spawn(move || {
+            while started.load(Ordering::SeqCst) < 3 {
+                thread::yield_now();
+            }
+            let early = lane_built.load(Ordering::SeqCst);
+            release.store(true, Ordering::SeqCst);
+            assert!(!early, "lane started before every serving helper was ready");
+        })
+    };
+    let mut group = Group::new(plan);
+    group.start(builder, &TestScope).unwrap();
+    watch.join().unwrap();
+    assert!(lane_built.load(Ordering::SeqCst));
+    assert_eq!(group.stats().ready, 4, "one lane and three helpers");
+    group.drain(&TestScope).unwrap();
+    assert_eq!(group.join(), Ok(()));
 }
 
 /// Sibling helper fences progress cooperatively before drain accounting and destruction.
@@ -731,10 +855,13 @@ fn helper_independent_resources_fence_cooperatively_before_barrier_and_drop() {
             let phase = self.fences;
             self.fences += 1;
             self.shared.entered[phase].fetch_add(1, Ordering::SeqCst);
-            Box::pin(std::future::poll_fn(move |_| {
+            Box::pin(std::future::poll_fn(move |cx| {
                 // Each independent owner needs its sibling's fence to run.
                 // Sequential helper fencing would deadlock this lifecycle.
                 if self.shared.entered[phase].load(Ordering::SeqCst) != 2 {
+                    // The sibling is on another helper thread; re-poll until it
+                    // enters rather than relying on same-thread cooperation.
+                    cx.waker().wake_by_ref();
                     return Poll::Pending;
                 }
                 self.shared.completed[phase].fetch_add(1, Ordering::SeqCst);
@@ -753,11 +880,12 @@ fn helper_independent_resources_fence_cooperatively_before_barrier_and_drop() {
     }
 
     impl Drop for Independent {
-        /// Verify owner-thread destruction only after both independent fences ran.
+        /// Verify owner-thread destruction only after this helper's fences ran.
+        /// Sibling second fences may finish independently after the barrier.
         fn drop(&mut self) {
             assert_eq!(*self.owner, thread::current().id());
             assert_eq!(self.fences, 2);
-            assert_eq!(self.shared.completed[1].load(Ordering::SeqCst), 2);
+            assert_eq!(self.shared.completed[0].load(Ordering::SeqCst), 2);
             self.shared.dropped.fetch_add(1, Ordering::SeqCst);
         }
     }
@@ -766,13 +894,17 @@ fn helper_independent_resources_fence_cooperatively_before_barrier_and_drop() {
         completed: Default::default(),
         dropped: AtomicUsize::new(0),
     });
-    let mut plan = plan(4);
+    let mut plan = plan(5);
     plan.lanes.push(plan.lanes[0].clone());
-    plan.helpers.push(Helper {
-        name: "independent-helpers".into(),
-        cpu: plan.lanes[0].cpu,
-        lanes: vec![0, 1],
-    });
+    // Two helper threads each own one identical service for both lanes; their
+    // independent fences must progress cooperatively.
+    for index in 0..2 {
+        plan.helpers.push(Helper {
+            name: format!("independent-helpers-{index}"),
+            cpu: plan.lanes[0].cpu,
+            lanes: vec![0, 1],
+        });
+    }
     let mut group = Group::new(plan);
     group
         .start(

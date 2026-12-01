@@ -319,10 +319,7 @@ impl SubscriptionFixture {
         ));
         let (port, engine) = security::pair(WorkerId(0), 0, limits.queue_entries);
         let crypto = Rc::new(security::CryptoClient::new(port));
-        let engine = PageCryptoEngine::new(CryptoRuntime {
-            port: engine,
-            ctx: reactor.ctx().clone(),
-        });
+        let engine = PageCryptoEngine::new(CryptoRuntime::new(engine, reactor.ctx().clone()));
         let credentials = Rc::new(CredentialCrypto::new(
             keys.clone(),
             admission.clone(),

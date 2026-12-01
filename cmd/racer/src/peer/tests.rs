@@ -1141,10 +1141,10 @@ mod encrypted_http {
                 BufferPool::new(admissions[i].clone()),
             ));
             clients.push(client);
-            engines.push(PageCryptoEngine::new(CryptoRuntime {
+            engines.push(PageCryptoEngine::new(CryptoRuntime::new(
                 port,
-                ctx: racer_io::WorkerCtx::host(),
-            }));
+                racer_io::WorkerCtx::host(),
+            )));
         }
         let ios: Vec<_> = admissions
             .iter()

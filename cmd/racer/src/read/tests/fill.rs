@@ -3711,10 +3711,7 @@ fn fixture_with_flight_clock(
         fill,
         origin,
         crypto,
-        engine: PageCryptoEngine::new(CryptoRuntime {
-            port: engine,
-            ctx: env.ctx.clone(),
-        }),
+        engine: PageCryptoEngine::new(CryptoRuntime::new(engine, env.ctx.clone())),
         context,
         membership,
         page,

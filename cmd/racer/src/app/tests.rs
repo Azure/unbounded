@@ -1566,10 +1566,7 @@ fn composes_http_and_optional_rdma_without_operational_side_effects() {
         let _engine = application
             .build_crypto(
                 WorkerId(0),
-                CryptoRuntime {
-                    port: engine,
-                    ctx: racer_io::WorkerCtx::host(),
-                },
+                CryptoRuntime::new(engine, racer_io::WorkerCtx::host()),
             )
             .unwrap();
         let state = NodeState {
@@ -1613,10 +1610,7 @@ fn composes_http_and_optional_rdma_without_operational_side_effects() {
         let _second_engine = application
             .build_crypto(
                 WorkerId(1),
-                CryptoRuntime {
-                    port: second_engine,
-                    ctx: racer_io::WorkerCtx::host(),
-                },
+                CryptoRuntime::new(second_engine, racer_io::WorkerCtx::host()),
             )
             .unwrap();
         let second = WorkerApplication::assemble(
