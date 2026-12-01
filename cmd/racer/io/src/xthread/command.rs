@@ -105,6 +105,7 @@ impl<W, V, B, S: Scope> Mailbox<W, V, B, S> {
             }),
             credits: Arc::new(Credits {
                 outstanding: AtomicUsize::new(0),
+                draining: AtomicBool::new(false),
                 waker: AtomicWaker::new(),
             }),
         })
@@ -121,19 +122,27 @@ impl<W, V, B, S: Scope> Mailbox<W, V, B, S> {
     }
 
     /// Permanently close admission without discarding queued or executing work.
+    /// Capacity releases notify the driver once a drain may be waiting for them.
     pub fn stop_admission(&self) {
-        lock(&self.state).admission = Admission::Closed;
+        let mut state = lock(&self.state);
+        state.admission = Admission::Closed;
+        // Publish drain state before the drainer rechecks outstanding after
+        // registering its waker. Releases pair with this store using SeqCst.
+        self.credits.draining.store(true, Ordering::SeqCst);
     }
 
     /// Count capacity retained by accepted commands and unread receipts.
     pub fn outstanding(&self) -> usize {
-        self.credits.outstanding.load(Ordering::Acquire)
+        // SeqCst pairs with Permit::release: either this load observes the
+        // decrement or the release observes draining and wakes the drainer.
+        self.credits.outstanding.load(Ordering::SeqCst)
     }
 
     /// Close admission and detach only when all retained capacity has returned.
     pub fn uninstall(&self) -> Result<()> {
         let mut state = lock(&self.state);
         state.admission = Admission::Closed;
+        self.credits.draining.store(true, Ordering::SeqCst);
         if self.outstanding() != 0 {
             return Err(Error::Unavailable);
         }
@@ -200,7 +209,8 @@ impl<W, V, B, S: Scope> Mailbox<W, V, B, S> {
         })
     }
 
-    /// Replace the driver's work and capacity notification waker before checking.
+    /// Replace the driver's work, abandonment, and drain notification waker
+    /// before checking.
     pub fn register(&self, waker: &Waker) {
         self.credits.waker.register(waker);
     }
@@ -438,9 +448,12 @@ struct ReplyState<V, B> {
     status: ReplyStatus,
 }
 
-/// Capacity accounting that does not keep the mailbox itself alive.
+/// Capacity accounting that does not keep the mailbox itself alive. The drain
+/// flag enables release notifications only once a driver can wait for them.
 struct Credits {
     outstanding: AtomicUsize,
+
+    draining: AtomicBool,
 
     waker: AtomicWaker,
 }
@@ -454,11 +467,18 @@ struct Permit {
 }
 
 impl Permit {
-    /// Release capacity at most once, notifying the mailbox driver afterward.
+    /// Release capacity at most once, waking the mailbox driver only when a
+    /// drain may be waiting for the final return. Submitters never wait for
+    /// capacity, so an open mailbox has no release waiter to notify.
     fn release(&self) {
         if !self.released.swap(true, Ordering::AcqRel) {
-            self.credits.outstanding.fetch_sub(1, Ordering::AcqRel);
-            self.credits.waker.wake();
+            // Pair the decrement with stop_admission using SeqCst. On a weakly
+            // ordered CPU, either the drainer sees zero outstanding or this
+            // release sees draining, so the final release cannot miss a wake.
+            self.credits.outstanding.fetch_sub(1, Ordering::SeqCst);
+            if self.credits.draining.load(Ordering::SeqCst) {
+                self.credits.waker.wake();
+            }
         }
     }
 }
@@ -701,6 +721,102 @@ mod tests {
             assert_eq!(count.count(), 0, "completed reply has no owner work left");
             drop(command);
             assert_eq!(mailbox.outstanding(), 0);
+            assert_eq!(count.count(), 0, "final permit release needs no wake");
+        }
+    }
+
+    /// Disposing the producer before a completed receipt leaves the receipt with
+    /// the last permit, whose release must not wake an open driver.
+    #[test]
+    fn completed_command_disposed_producer_first_does_not_wake_the_driver() {
+        let (mailbox, scope) = setup();
+        let receipt = mailbox.submit(1, String::new(), &scope, None).unwrap();
+        let command = mailbox.pop().unwrap();
+        command
+            .reply
+            .complete(
+                command.generation,
+                Completion {
+                    value: 7,
+                    budget: None,
+                },
+            )
+            .unwrap();
+        let count = Arc::new(WakeCounter::default());
+        let waker = Waker::from(count.clone());
+        mailbox.register(&waker);
+        drop(command);
+        assert_eq!(mailbox.outstanding(), 1);
+        assert_eq!(count.count(), 0);
+        drop(receipt);
+        assert_eq!(mailbox.outstanding(), 0);
+        assert_eq!(count.count(), 0, "open mailbox has no capacity waiter");
+    }
+
+    /// Disposing the receipt before a completed producer also releases the final
+    /// permit without waking an open driver.
+    #[test]
+    fn completed_command_disposed_receipt_first_does_not_wake_the_driver() {
+        let (mailbox, scope) = setup();
+        let receipt = mailbox.submit(1, String::new(), &scope, None).unwrap();
+        let command = mailbox.pop().unwrap();
+        command
+            .reply
+            .complete(
+                command.generation,
+                Completion {
+                    value: 7,
+                    budget: None,
+                },
+            )
+            .unwrap();
+        let count = Arc::new(WakeCounter::default());
+        let waker = Waker::from(count.clone());
+        mailbox.register(&waker);
+        drop(receipt);
+        assert_eq!(mailbox.outstanding(), 1);
+        assert_eq!(count.count(), 0);
+        drop(command);
+        assert_eq!(mailbox.outstanding(), 0);
+        assert_eq!(count.count(), 0, "open mailbox has no capacity waiter");
+    }
+
+    /// Closing admission restores release notifications so a drain polled after
+    /// either disposal ordering observes the final return.
+    #[test]
+    fn draining_command_disposal_wakes_the_driver_on_final_release() {
+        for producer_first in [false, true] {
+            let (mailbox, scope) = setup();
+            let receipt = mailbox.submit(1, String::new(), &scope, None).unwrap();
+            let command = mailbox.pop().unwrap();
+            command
+                .reply
+                .complete(
+                    command.generation,
+                    Completion {
+                        value: 7,
+                        budget: None,
+                    },
+                )
+                .unwrap();
+            let count = Arc::new(WakeCounter::default());
+            let waker = Waker::from(count.clone());
+            mailbox.register(&waker);
+            mailbox.stop_admission();
+            assert_eq!(count.count(), 0, "closing admission needs no wake");
+            if producer_first {
+                drop(command);
+                assert_eq!(mailbox.outstanding(), 1);
+                assert_eq!(count.count(), 0);
+                drop(receipt);
+            } else {
+                drop(receipt);
+                assert_eq!(mailbox.outstanding(), 1);
+                assert_eq!(count.count(), 0);
+                drop(command);
+            }
+            assert_eq!(mailbox.outstanding(), 0);
+            assert_eq!(count.count(), 1, "final release must wake the drainer");
         }
     }
 
