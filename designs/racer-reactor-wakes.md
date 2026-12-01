@@ -15,7 +15,8 @@ Code references for the contract below:
   and `cmd/racer/io/src/ring/mod.rs:1303`.
 - Owner ordering: `cmd/racer/io/src/exec.rs:284`,
   `cmd/racer/io/src/exec.rs:418`, `cmd/racer/authority/src/rt.rs:155`,
-  `cmd/racer/src/worker.rs:607`, `cmd/racer/src/worker.rs:900`, and
+  `cmd/racer/src/worker.rs:607`, `cmd/racer/src/worker.rs:881`,
+  `cmd/racer/src/worker.rs:921`, and
   `cmd/racer/src/lifecycle/mod.rs:1644`.
 
 ## State and ordering
@@ -61,6 +62,11 @@ Draining a wake CQE therefore never acknowledges memory notifications.
   wakes while running are memory-only at the shared endpoint.
   `worker::poll_runtime` reaps before draining crypto; `IoService` and
   `lifecycle::drive_local_with` drive those resources before service futures.
+  Joined application/runtime fences share one outer resource driver. Neither
+  sibling fencing nor a runtime fence phase transition may reap again after
+  a pending application fence has produced a wake in that parent poll.
+  Self-waking fence and independent ownership regressions are in
+  `cmd/racer/src/worker/fence_tests.rs`.
 - Lifecycle stop and scope predicates checked before a service/resource poll
   are checked again if the poll would leave the lifecycle pending, before
   the driver can park. A wake published between the first check and `reap`

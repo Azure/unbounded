@@ -614,37 +614,18 @@ fn poll_runtime(runtime: &WorkerRuntime) -> Result<()> {
     reactor.map(|_| ()).and(crypto)
 }
 
-fn fence_runtime<'a>(
-    runtime: &'a WorkerRuntime,
-    scope: &'a RequestScope,
-    reporter: Option<&'a FailureReporter<Error>>,
-) -> Operation<'a, ()> {
+fn fence_runtime<'a>(runtime: &'a WorkerRuntime, scope: &'a RequestScope) -> Operation<'a, ()> {
     // Service drain has ended: detach any delivery waiters it left behind, while
     // still retaining every accepted job until the engine returns its completion.
     Box::pin(async move {
         let fence_scope = lifecycle_scope(scope.clock()).unwrap_or_else(|_| scope.clone());
         let canceled = fence_scope.cancel();
-        let drained = drive_local(
-            Box::pin(async {
-                let (crypto, reactor) =
-                    futures::join!(runtime.crypto.drain(&fence_scope), runtime.reactor.drain());
-                crypto.and(reactor)
-            }),
-            runtime,
-            reporter,
-        )
-        .await;
+        let (crypto, reactor) =
+            futures::join!(runtime.crypto.drain(&fence_scope), runtime.reactor.drain());
         // Backend failures do not relax ownership fences. A permanently failed
         // backend can therefore prevent join; leaking live owners is not success.
-        let mut error = None;
-        std::future::poll_fn(|cx| {
-            runtime.crypto.register_driver(cx.waker());
-            if let Err(failure) = poll_runtime(runtime) {
-                if let Some(reporter) = reporter {
-                    reporter.report(failure);
-                }
-                error.get_or_insert(failure);
-            }
+        // The enclosing driver keeps polling resources even if a drain failed.
+        std::future::poll_fn(|_| {
             if runtime.crypto.outstanding() == 0 && runtime.reactor.in_flight() == 0 {
                 Poll::Ready(())
             } else {
@@ -652,7 +633,7 @@ fn fence_runtime<'a>(
             }
         })
         .await;
-        canceled.and(drained).and(error.map_or(Ok(()), Err))
+        canceled.and(crypto).and(reactor)
     })
 }
 
@@ -938,20 +919,23 @@ impl Service<RequestScope> for IoService {
         inner.and(runtime)
     }
     fn fence<'a>(&'a mut self, scope: &'a RequestScope) -> Operation<'a, ()> {
-        let runtime = fence_runtime(&self.runtime, scope, self.reporter.as_ref());
-        match &mut self.built {
-            Ok(service) => {
-                let inner =
-                    drive_local(service.fence(scope), &self.runtime, self.reporter.as_ref());
-                Box::pin(async move {
-                    // Neither an error nor a pending independent resource may skip
-                    // the other owner's fence. Keep driving both to completion.
-                    let (inner, runtime) = futures::join!(inner, runtime);
-                    inner.and(runtime)
-                })
-            }
-            Err(_) => runtime,
-        }
+        let runtime = fence_runtime(&self.runtime, scope);
+        let inner = match &mut self.built {
+            Ok(service) => service.fence(scope),
+            Err(_) => Box::pin(async { Ok(()) }),
+        };
+        // One resource turn precedes both fences. Sibling or phase-local drivers
+        // would acknowledge wakes produced by an already-polled pending fence.
+        drive_local(
+            Box::pin(async move {
+                // Neither an error nor a pending independent resource may skip
+                // the other owner's fence. Keep driving both to completion.
+                let (inner, runtime) = futures::join!(inner, runtime);
+                inner.and(runtime)
+            }),
+            &self.runtime,
+            self.reporter.as_ref(),
+        )
     }
     fn shutdown<'a>(&'a mut self, scope: &'a RequestScope) -> Operation<'a, ()> {
         match &mut self.built {
@@ -986,6 +970,9 @@ fn colocated_plan(max_threads: usize, workers: u16) -> AffinityPlan {
         owner_cpu: None,
     }
 }
+
+#[cfg(test)]
+mod fence_tests;
 
 #[cfg(test)]
 mod tests {
