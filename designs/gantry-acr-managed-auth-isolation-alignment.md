@@ -5,11 +5,11 @@ Scope: `internal/registryauth`, `internal/operator/components/gantry`, `pkg/agen
 
 Sections 1-5 describe the starting state on main (the DaemonSet installer and its
 misalignment with the three isolation modes). Section 6 is the target design that
-is now implemented: the policy is delivered to the agent as
-`Machine.spec.registryAuth`, the kubelet configuration and bounded restart live in
-the agent's isolation backend, and readiness is read back from
-`Machine.Status` conditions. Section 7 records the relationship to the working
-patch (PR #1201), which the implemented design supersedes.
+is now implemented: the operator publishes the policy in one ConfigMap that every
+node agent watches, the kubelet configuration and a fleet-spread, bounded restart
+live in the agent's isolation backend, and each agent reports its state in labels
+on its own Node. Section 7 records the relationship to the working patch
+(PR #1201), which the implemented design supersedes.
 North star: managed ACR authentication (`attach-acr --auth-mode aks-identity-binding`) must work on every isolation mode the agent supports, and the failure modes observed on air-gapped nspawn nodes must be diagnosed and bounded rather than flapping forever.
 
 ## 1. What is implemented today on main
@@ -210,11 +210,11 @@ asks as follows:
   unit diagnostics in the log.
 
 The target implementation provides its own `kubectl unbounded gantry detach-acr` that
-reverts `node-auth.yaml` to `mode: external`; the operator then clears
-`Machine.spec.registryAuth` and the agent removes the managed credential provider, so the
-supported-disable path is the same policy field used by `attach-acr` rather than a separate
-DaemonSet teardown. `attach-acr` likewise converges by reading the node-reported
-`Machine.Status` condition instead of polling the installer DaemonSet.
+reverts `node-auth.yaml` to `mode: external`; the operator then publishes the external
+policy and the agent removes the managed credential provider, so the supported-disable
+path is the same policy used by `attach-acr` rather than a separate DaemonSet teardown.
+`attach-acr` likewise converges by reading the node-reported registry-auth labels instead
+of polling the installer DaemonSet.
 
 The part that still gets ask 1 wrong is the probe's *claim*. It tests for the absence of a
 host `kubelet.service` unit and labels that "the nspawn case," returning
@@ -256,25 +256,25 @@ isolation backend, and shrink the operator's role to policy and state.
   registry-auth goal state driven by the policy. Two agents run Flex nodes: `cmd/agent`
   on Unbounded agent nodes, and the separate AKS Flex Node agent on AKS Flex workers,
   which is built on the public agent SDK and cannot import `cmd/agent` internals. The
-  reconciler therefore lives in the public `pkg/agent/registryauth` package, which each
-  host agent registers with its controller manager. AKS Flex workers have no
-  pre-created `Machine`, so the AKS Flex Node agent registers one named after its node
-  with only `spec.isolation`, as `cmd/agent` does for agent-registered nodes; an
-  admission policy limits its `aks-flex-node-daemons` credential to that `Machine` and
-  its status.
-- **Operator (control plane):** owns "reconcile the policy (the `node-auth.yaml` content) to
-  each node, and read back the node-reported state." It no longer creates a DaemonSet that
+  reconciler therefore lives in the public `pkg/agent/registryauth` package, whose `Run`
+  each host agent starts with its node name. It runs its own controller manager, whose
+  cache holds only the policy ConfigMap and the agent's own Node, so missing RBAC or a
+  missing API on an older control plane cannot stop the host agent's manager. Neither
+  agent needs an Unbounded `Machine`.
+- **Operator (control plane):** owns "publish the policy (the `node-auth.yaml` content) to
+  the nodes, and read back the node-reported state." It no longer creates a DaemonSet that
   restarts kubelets.
 - **CLI:** `attach-acr` / `detach-acr` unchanged in user-facing shape; they still set the
   policy and the Azure-side objects.
 
 ### 6.2 Concretely
 
-- The agent gains a registry-auth reconciler (a dedicated controller over the local
-  `Machine`) that, per active node slot:
-  - reads the policy from `Machine.spec.registryAuth` (an operator-set field; the
-    operator writes it via an optimistic merge patch so it does not clobber the other
-    spec fields machina owns),
+- The agent gains a registry-auth reconciler (a dedicated controller over the published
+  policy) that, per active node slot:
+  - reads the policy from `ConfigMap/unbounded-system/gantry-node-auth` (key
+    `policy.json`), which only the operator writes. A missing ConfigMap is the external
+    policy. Daemon credentials may get, and list or watch by name, only that ConfigMap
+    (`deploy/machina/07-bootstrapper-rbac.yaml.tmpl`),
   - downloads the stock ACR credential-provider binary into the node stack
     (`/opt/unbounded/registry-auth/bin`, pinned per-arch SHA256, like the other node
     binaries; it is a large upstream artifact, so it is not embedded in the agent). The
@@ -300,7 +300,9 @@ isolation backend, and shrink the operator's role to policy and state.
     succeeded before the disruptive restart, then restarts only the kubelet unit
     (mode-correct unit name: `unbounded-kubelet.service` for `none`, `kubelet.service` for
     `nspawn`/`container`), within a bounded, persisted budget charged before the
-    disruptive restart,
+    disruptive restart. The first restart for a new policy waits for the node's turn in
+    the publication's restart window (section 6.4), so the fleet does not restart every
+    kubelet at once,
   - tracks the pending restart work durably (independent of the on-disk bytes) so a pass
     that wrote the files then crashed, or a restart that failed, still retries on the next
     pass, and clears it only when the kubelet is verified running the expected flags,
@@ -309,10 +311,15 @@ isolation backend, and shrink the operator's role to policy and state.
     MainPID or unreadable cmdline is an unknown state reported as a failure, not as
     proven cleanup; for an external policy a running kubelet with no managed tokens is the
     proven-external state), and
-  - reports the `Machine.Status` `RegistryAuth` condition (`Configured`/`External` when
-    verified True; a terminal failure otherwise; the condition is only True when the
-    flags are actually verified present, with `ObservedGeneration` set so the operator can
-    tell the node acknowledged the current policy generation).
+  - reports its state in labels on its own Node: `registry-auth.unbounded-cloud.io/policy`
+    names the policy by ID (`external`, or the first 16 hex digits of the policy's
+    SHA-256) and `registry-auth.unbounded-cloud.io/state` is `Configured` once the flags
+    are verified, `Pending` while it retries, or `Failed` once the restart budget is
+    spent, with the reason in the `registry-auth.unbounded-cloud.io/message` annotation.
+    Carrying the policy ID lets the operator and CLI tell a report for the current policy
+    from a stale one. The agent writes only on change, and removes the labels once the
+    external policy is verified, so a node that never ran the managed provider carries
+    none.
 - The `Backend.Restart` contract ("restart the node stack only, never the host") is exactly
   the safety property the installer's `chroot systemctl restart kubelet` was approximating
   and getting wrong on nspawn.
@@ -321,7 +328,8 @@ isolation backend, and shrink the operator's role to policy and state.
   node state rather than in a DaemonSet's bind mount.
 - The `gantry-acr-auth` DaemonSet is retired. The operator's `planRegistryAuth` keeps
   reconciling the ServiceAccount / Role / RoleBinding / audience (topology-independent) and
-  changes from "ensure a DaemonSet exists" to "ensure the policy is delivered and read back."
+  changes from "ensure a DaemonSet exists" to "publish the policy and read back the node
+  labels."
 
 ### 6.3 Why this satisfies the north star
 
@@ -356,47 +364,59 @@ What the current design does at scale:
 What the target design does at scale:
 
 - The installer DaemonSet is retired, so the 10k per-node pods and their probes are gone.
-- The agent, which already runs on every node and already writes `Machine.Status` (see
-  `cmd/agent/internal/daemon/controller_node.go` and the `MachineStatus.Conditions` /
-  `Isolation` fields in `api/machina/v1alpha3/machine_types.go`), gains a registry-auth
-  condition on that same status. The agent already polls the control plane for its desired
-  configuration (the repave / `MachineConfiguration` path in `controller_node.go`); it is
-  the same pull-based agent that reports state back. No new per-node watch is introduced;
-  the node reports one condition alongside the conditions it already reports.
-- The operator/machina reads back `Machine.Status` for the registry-auth condition. This is
-  the same mechanism machina already uses to watch `Machine` objects
-  (`cmd/machina/machina/controller/machine_controller.go:808`), so it is an incremental
-  field on an existing watch, not a new one. The Site-level `RegistryAuthFailed` condition
-  becomes a bounded aggregation over the nodes' reported conditions (for example, count of
-  nodes reporting not-ready and the reason), computed on the operator's existing reconcile
-  tick rather than on every node event.
+- **Delivery:** the operator publishes the policy in one ConfigMap,
+  `unbounded-system/gantry-node-auth`, and each node agent watches that one object with a
+  namespace and `metadata.name` field selector, the same kind of per-node ConfigMap watch
+  the kubelet already holds for every ConfigMap a pod on the node mounts. The operator
+  writes the ConfigMap only when the policy's ID changes. Nodes read a missing ConfigMap
+  as the external policy, so an installation that never enables managed authentication
+  publishes nothing.
+- **Restart spread:** the publication carries `publishedAt` and a restart window of 60 ms
+  per node, capped at 10 minutes, which 10k nodes reach. Each node takes its first kubelet
+  restart for a new policy at a stable, hashed offset into the window, so the fleet
+  restarts about 17 kubelets per second instead of all at once. A node that joins after
+  the window restarts at once.
+- **Reporting:** each agent patches the two labels and the message annotation on its own
+  Node only when they change, usually once per policy change. NodeRestriction confines
+  each agent to its own Node. A label patch is a Node update that every Node watcher sees;
+  during a 10-minute rollout at 10k nodes that is about 17 per second, below the
+  kubelets' own default status updates (one per node every 5 minutes, about 33 per
+  second), and none at steady state.
+- **Readiness:** the operator watches Node metadata only, through a cache already
+  restricted to Linux AKS Flex nodes, and re-plans when a node joins, leaves, or changes
+  its registry-auth labels or message. Heartbeats and other updates do not enqueue the
+  fleet pass. Readiness is computed from the cached labels, with no API calls.
+- **CLI wait:** `attach-acr` and `detach-acr` check every 5 seconds with label selectors
+  and a limit of 1, one query for failed nodes and two for converging ones, instead of
+  listing every Node, so a check returns at most a few Nodes whatever the fleet size. The
+  wait allows the remaining restart window on top of `--timeout`.
 
-Net: the target design *reduces* control-plane load at 10k nodes by removing the per-node
-installer pods and their probes, and reports registry-auth state through the agent's
-existing `Machine.Status` path. The only new control-plane surface is one condition on
-`Machine.Status` and one policy field the agent already polls, both of which are
-amortized over the agent's existing control-plane interaction rather than adding new
-per-node watches.
+Cost of one policy change at 10k nodes, against the `Machine`-based delivery this design
+replaced before release:
 
-How the policy is delivered to the agent and how state is read back resolves as follows.
-The policy is `Machine.spec.registryAuth`, a field the operator writes and the agent's
-registry-auth reconciler watches on its own local `Machine` (a per-agent watch of a single
-object, plus a bounded periodic requeue that keeps the condition fresh and enforces the
-restart backoff). This is a watch the agent already has over its own `Machine`, not a new
-per-node fan-out on the control plane. The state is the `Machine.Status` `RegistryAuth`
-condition the agent writes alongside the conditions it already reports. The operator folds
-the fleet of conditions into `GantryReady` on its existing reconcile tick (a bounded list,
-no per-node events). A control-plane polling loop over nodes would violate the scaling
-constraint and is explicitly out of scope.
+| | `Machine` delivery | ConfigMap and Node labels |
+|---|---|---|
+| Operator writes to deliver the policy | about 10k `Machine` patches | 1 ConfigMap write |
+| Agent writes to report | `Machine` status updates | 1-2 label patches per node |
+| Writes for nodes that never run the managed provider | a registered `Machine` and its condition | none |
+| Operator reads per pass | every `Machine` and Flex Node | cached Node metadata |
+| CLI reads per check | every Flex Node and every `Machine`, every 2 s | at most 3 queries of 1 Node, every 5 s |
+| Kubelet restarts | all at once | spread over up to 10 minutes |
+
+Delivery through `Machine` also needed every AKS Flex worker to register a `Machine` named
+after its node, which would conflict with the resource provider publishing `Machine`
+objects for those workers: two `Machine` objects for one worker, a create race between
+them, and an admission policy keyed on the `Machine` name. The node agents need only the
+policy and their own Node, so this design uses neither.
 
 ## 7. Relationship to the working patch
 
 The working patch (PR #1201) was a bounded, safe improvement to the *previous*
 DaemonSet-installer architecture: it stopped the unbounded restart loop (ask 2), added the
 supported disable (ask 3), and made the installer fail closed and diagnosable rather than
-flap. That patch is now superseded: the target design in section 6 (delivered to the agent
-as `Machine.spec.registryAuth`, applied through the agent's isolation backend, and read back
-from `Machine.Status`) is the architecture that is implemented, and it removes the
+flap. That patch is now superseded: the target design in section 6 (published to the agents
+in one ConfigMap, applied through the agent's isolation backend, and read back from Node
+labels) is the architecture that is implemented, and it removes the
 DaemonSet-does-node-work anti-pattern entirely. PR #1201's probe "nspawn" claim is
 corrected in section 4, and its fixes (bounded restart, fail-closed verification,
 detach) are re-expressed in the agent-backed reconciler rather than carried in the
@@ -406,17 +426,17 @@ installer.
 
 Constraints:
 
-- **Scale:** clusters can have up to 10k nodes. The design must not add per-node watches or
-  excessive control-plane calls for a status check. Section 6.4 shows the target design
-  satisfies this: it removes the per-node installer DaemonSet and reports registry-auth
-  state through the agent's existing `Machine.Status` path, so the new control-plane
-  surface is one condition on `Machine.Status` plus one policy field the agent already
-  pulls, not a new per-node watch or a polling loop over nodes.
+- **Scale:** clusters can have up to 10k nodes. The design must not add excessive
+  control-plane calls for a status check. Section 6.4 shows the target design satisfies
+  this: it removes the per-node installer DaemonSet, delivers the policy with one write
+  that each agent receives on a single-object watch, spreads the kubelet restarts, and
+  reads state back from Node labels with cached and selector-limited reads rather than a
+  polling loop over nodes.
 
 Open questions (resolved in the implementation):
 
-- **Reconciler shape:** implemented as a dedicated, separate controller over the local
-  `Machine` (its own watch of `spec.registryAuth` plus a bounded 5m periodic requeue), not
+- **Reconciler shape:** implemented as a dedicated, separate controller over the published
+  policy (its own watch of the policy ConfigMap plus a bounded 5m periodic requeue), not
   folded into the serialized repave/machine-op setup path. It re-resolves the **mode-aware**
   node-stack root for the active slot (host for `none`, container rootfs for `container`,
   the machine directory for `nspawn`) so the provider files and the node-config drop-in land
@@ -425,17 +445,30 @@ Open questions (resolved in the implementation):
   or external-policy pass does not require the bootstrap source to remain available), and
   when resolved it wires `DownloadOverrides.ACRProvider` so the provider binary downloads
   from the offline mirror instead of the public upstream release.
-- **Operator triggers:** the operator enqueues a registry-auth reconcile on Machine
-  create/delete and on a change to the policy, the association (`spec.kubernetes.nodeRef.name`,
-  which the delivery plan indexes via `Machine.NodeName()`), or the reported condition; and
-  on Node membership changes only (a node becoming or stopping being an eligible Linux AKS
-  Flex node), not on status-only Node updates. At 10k nodes a NodeReady heartbeat or
-  unrelated label churn therefore does not fan out into a whole-fleet pass.
+- **Operator triggers:** the operator enqueues a registry-auth reconcile on a change to the
+  policy source or the published policy, and on a Node becoming or stopping being an
+  eligible Linux AKS Flex node or changing its registry-auth labels or message, not on
+  status-only or unrelated Node updates. At 10k nodes a NodeReady heartbeat or unrelated
+  label churn therefore does not fan out into a whole-fleet pass.
 - **Aggregation shape:** `GantryReady` reports `RegistryAuthFailed` when any eligible node
-  reports a terminal failure (the message carries the count and the first failing node), and
-  `RegistryAuthInstalling` while nodes have not yet reported. It is computed on the operator's
-  reconcile tick as a bounded list over the eligible nodes' `Machine.Status` conditions, not on
-  per-node events.
+  reports `Failed` for the current policy (the message carries the count and the first
+  failing node), and `RegistryAuthInstalling` while nodes report another policy, retry, or
+  have not reported. Under a managed policy a node without labels has not reported, which
+  covers a node whose agent cannot apply the policy; under the external policy it has
+  nothing to undo. It is computed from the operator's cached Node metadata, so it costs
+  no API calls.
+- **Namespace:** the node agents have no setting for the operator's namespace, so they read
+  the policy from `unbounded-system`. With the operator in another namespace, a managed
+  policy is reported as `RegistryAuthNamespace` instead of being published where no node
+  reads it, and `attach-acr --auth-mode aks-identity-binding` refuses before any side
+  effect.
+- **Repave:** a repave renders the kubelet drop-in from the applied agent configuration,
+  which does not carry the managed provider, and the reconciler's next pass (at most
+  5 minutes later) restores it with one bounded kubelet restart. Folding the provider into
+  the repave's desired configuration would instead register as drift
+  (`hasDrift` compares `Kubelet.ImageCredentialProvider`,
+  `cmd/agent/internal/daemon/nodeoperator.go`) and repave every Unbounded agent node at
+  once on a policy change.
 - **Unit naming:** the restart and the node-config drop-in it edits use the mode-correct
   unit name (`unbounded-kubelet.service` for `none`, `kubelet.service` for
   `nspawn`/`container`), and the drop-in is edited in that unit's existing

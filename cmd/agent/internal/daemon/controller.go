@@ -179,29 +179,29 @@ func runController(
 		return fmt.Errorf("setup daemon controller: %w", err)
 	}
 
-	// The registry-auth reconciler is a separate controller: it owns its own
-	// Machine watch and periodic requeue, and writes only the RegistryAuth
-	// condition. It is not part of the serialized repave/machine-operation
-	// controller because it does not repave or restart the whole stack; it
-	// configures and verifies the kubelet's credential provider in place.
-	if err := registryauth.SetupWithManager(mgr, registryauth.Options{
-		Name:        "unbounded-agent-registry-auth",
-		Log:         log,
-		Client:      c,
-		MachineName: machineName,
-		Active: func(l *slog.Logger) (*registryauth.Active, error) {
-			active, err := nodeOperator.FindActiveMachine(l)
-			if err != nil {
-				return nil, err
-			}
+	// The registry-auth controller runs beside the daemon controller, in its own
+	// manager: it watches only the published policy ConfigMap and this Node, and
+	// configures and verifies the kubelet's credential provider in place without
+	// repaving. A failure in it never stops the daemon.
+	go func() {
+		if err := registryauth.Run(mgrCtx, restCfg, registryauth.Options{
+			Name:     "unbounded-agent-registry-auth",
+			Log:      log,
+			NodeName: nodeName,
+			Active: func(l *slog.Logger) (*registryauth.Active, error) {
+				active, err := nodeOperator.FindActiveMachine(l)
+				if err != nil {
+					return nil, err
+				}
 
-			return &registryauth.Active{Name: active.Name, Config: active.Config, Mode: active.Mode}, nil
-		},
-		Executors: registryAuthExecutors(backends),
-		StateDir:  goalstates.AgentConfigDir,
-	}); err != nil {
-		return fmt.Errorf("setup registry-auth controller: %w", err)
-	}
+				return &registryauth.Active{Name: active.Name, Config: active.Config, Mode: active.Mode}, nil
+			},
+			Executors: registryAuthExecutors(backends),
+			StateDir:  goalstates.AgentConfigDir,
+		}); err != nil {
+			log.Error("registry-auth controller not started", "error", err)
+		}
+	}()
 
 	err = mgr.Start(mgrCtx)
 

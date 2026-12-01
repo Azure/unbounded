@@ -8,11 +8,14 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/x509"
+	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"maps"
 	"math/big"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
@@ -20,6 +23,7 @@ import (
 	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/yaml"
 
 	unboundedv1alpha3 "github.com/Azure/unbounded/api/machina/v1alpha3"
@@ -65,159 +69,232 @@ func authSource(policy string) *corev1.ConfigMap {
 	return &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: configName, Namespace: component.DefaultNamespace}, Data: map[string]string{"config.yaml": acrUpstream, registryauth.ConfigKey: policy}}
 }
 
-// registryAuthFlexNodeMachine seeds an eligible Linux AKS Flex node and its
-// Machine, so planRegistryAuth has an agent-backed node to deliver the policy
-// to. The Machine's reported condition can be set to model agent readiness.
-func registryAuthFlexNodeMachine(name string) *corev1.Node {
-	return &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: name, Labels: map[string]string{
-		"kubernetes.io/os": "linux", registryauth.FlexNodeLabel: registryauth.FlexNodeValue,
-	}}}
-}
+// registryAuthFlexNode seeds an eligible Linux AKS Flex node. reported holds
+// the registry-auth labels its agent wrote and message the agent's last message,
+// once it has reported.
+func registryAuthFlexNode(name string, reported map[string]string, message string) *corev1.Node {
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: name, Labels: RegistryAuthNodeSelector()}}
+	maps.Copy(node.Labels, reported)
 
-func registryAuthMachine(name string, spec *unboundedv1alpha3.RegistryAuthPolicy, cond *metav1.Condition) *unboundedv1alpha3.Machine {
-	m := &unboundedv1alpha3.Machine{ObjectMeta: metav1.ObjectMeta{Name: name}}
-	m.Spec.RegistryAuth = spec
-
-	if cond != nil {
-		m.Status.Conditions = []metav1.Condition{*cond}
+	if message != "" {
+		node.Annotations = map[string]string{registryauth.MessageAnnotation: message}
 	}
 
-	return m
+	return node
 }
 
-func registryAuthHealthyCondition() *metav1.Condition {
-	return &metav1.Condition{Type: unboundedv1alpha3.MachineConditionRegistryAuth, Status: metav1.ConditionTrue, Reason: "Configured", ObservedGeneration: 1}
+// reported returns the labels an agent writes on its Node once it reaches state
+// for the policy with this PolicyID.
+func reported(policyID string, state registryauth.State) map[string]string {
+	return map[string]string{registryauth.PolicyLabel: policyID, registryauth.StateLabel: string(state)}
 }
 
-// registryAuthExternalCondition models a node that reports the external policy
-// converged (no managed provider on the kubelet).
-func registryAuthExternalCondition() *metav1.Condition {
-	return &metav1.Condition{Type: unboundedv1alpha3.MachineConditionRegistryAuth, Status: metav1.ConditionTrue, Reason: "External", ObservedGeneration: 1}
-}
-
-// managedRegistryAuthPolicy derives the Machine.spec.registryAuth the operator
-// delivers for a given source, so a test can model a node whose delivered spec
-// matches the desired policy (the readiness contract requires the spec to
-// match, not merely the condition to be True).
-func managedRegistryAuthPolicy(t *testing.T, source *corev1.ConfigMap) *unboundedv1alpha3.RegistryAuthPolicy {
+// desiredPolicy returns the policy planRegistryAuth derives from source.
+func desiredPolicy(t *testing.T, source *corev1.ConfigMap) registryauth.Config {
 	t.Helper()
 
 	cfg, err := registryauth.Derive(source.Data["config.yaml"], source.Data[registryauth.ConfigKey])
 	require.NoError(t, err)
 
-	return registryauth.PolicyFromConfig(cfg)
+	return cfg
 }
 
-func TestRegistryAuthDeliversPolicyToAgentBackedNodes(t *testing.T) {
-	source := authSource("")
-	node := registryAuthFlexNodeMachine("flex-a")
-	machine := registryAuthMachine("flex-a", nil, nil)
-	env := testEnv(t, source, node, machine)
+// publishedPolicy returns the node policy ConfigMap as the operator publishes
+// cfg.
+func publishedPolicy(t *testing.T, cfg registryauth.Config) *corev1.ConfigMap {
+	t.Helper()
 
-	operations, result, err := planRegistryAuth(t.Context(), env)
+	data, err := json.Marshal(registryauth.Publication{Policy: cfg, PublishedAt: time.Now().UTC().Truncate(time.Second)})
 	require.NoError(t, err)
-	require.NotNil(t, result)
-	// The node has not reported its state yet, so the operator is installing.
-	require.False(t, result.Ready)
-	require.Equal(t, "RegistryAuthInstalling", result.Reason)
+
+	return &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: registryauth.PolicyConfigMapName, Namespace: component.DefaultNamespace},
+		Data:       map[string]string{registryauth.PolicyKey: string(data)},
+	}
+}
+
+// readPublication returns the node policy published in env.
+func readPublication(t *testing.T, env *component.Env) registryauth.Publication {
+	t.Helper()
+
+	var published corev1.ConfigMap
+	require.NoError(t, env.Client.Get(t.Context(), client.ObjectKey{Namespace: env.Namespace, Name: registryauth.PolicyConfigMapName}, &published))
+
+	publication, err := registryauth.ParsePublication(published.Data[registryauth.PolicyKey])
+	require.NoError(t, err)
+
+	return publication
+}
+
+// executeRegistryAuth runs the operations planRegistryAuth returned.
+func executeRegistryAuth(t *testing.T, env *component.Env, operations []component.Operation) {
+	t.Helper()
 
 	plan := component.NewPlan()
 	plan.Add(operations...)
+
 	executed, err := env.Execute(t.Context(), plan)
 	require.NoError(t, err)
-	require.Empty(t, executed.Failed())
-	require.Empty(t, executed.Deferred)
-
-	// The policy is now on the Machine spec, where the agent reads it.
-	var got unboundedv1alpha3.Machine
-	require.NoError(t, env.Client.Get(t.Context(), client.ObjectKey{Name: "flex-a"}, &got))
-	require.NotNil(t, got.Spec.RegistryAuth)
-	require.Equal(t, registryauth.IdentityBindingMode, got.Spec.RegistryAuth.Mode)
-	require.Equal(t, "example.azurecr.io", got.Spec.RegistryAuth.Registry)
+	require.NoError(t, executed.Err())
 }
 
-func TestRegistryAuthReadyWhenNodesReportHealthy(t *testing.T) {
+func TestRegistryAuthPublishesTheManagedPolicyOnce(t *testing.T) {
 	source := authSource("")
-	node := registryAuthFlexNodeMachine("flex-a")
-	// The node reports healthy AND the delivered spec matches the desired
-	// policy, so readiness is satisfied (not merely a True condition).
-	machine := registryAuthMachine("flex-a", managedRegistryAuthPolicy(t, source), registryAuthHealthyCondition())
-	env := testEnv(t, source, node, machine)
+	cfg := desiredPolicy(t, source)
+	env := testEnv(t, source, registryAuthFlexNode("flex-a", nil, ""))
 
-	_, result, err := planRegistryAuth(t.Context(), env)
+	operations, result, err := planRegistryAuth(t.Context(), env)
 	require.NoError(t, err)
-	require.True(t, result.Ready)
-	require.Equal(t, component.ReasonReconciled, result.Reason)
-	require.Contains(t, result.Message, "verified")
+	require.Len(t, operations, 1, "one ConfigMap write delivers the policy to every node")
+	require.Equal(t, component.OpApply, operations[0].Kind)
+	require.Equal(t, registryauth.PolicyConfigMapName, operations[0].Object.GetName())
+	require.Equal(t, env.Namespace, operations[0].Object.GetNamespace())
+	require.False(t, result.Ready, "the node has not reported the policy yet")
+	require.Equal(t, "RegistryAuthInstalling", result.Reason)
+
+	executeRegistryAuth(t, env, operations)
+	require.Equal(t, cfg.PolicyID(), readPublication(t, env).Policy.PolicyID())
+
+	// Every node watches the publication, so an unchanged policy is not
+	// written again.
+	operations, _, err = planRegistryAuth(t.Context(), env)
+	require.NoError(t, err)
+	require.Empty(t, operations)
 }
 
-func TestRegistryAuthFailedWhenANodeReportsFailure(t *testing.T) {
+func TestRegistryAuthReadyWhenNodesReportTheDesiredPolicy(t *testing.T) {
 	source := authSource("")
-	node := registryAuthFlexNodeMachine("flex-a")
-	cond := &metav1.Condition{Type: unboundedv1alpha3.MachineConditionRegistryAuth, Status: metav1.ConditionFalse, Reason: "RestartBudgetExhausted", Message: "budget exhausted"}
-	// The spec must match the desired policy for the failure to be terminal:
-	// a budget exhaustion for a policy that has actually been delivered is a
-	// genuine failure; one for an undelivered (nil) spec is still installing.
-	machine := registryAuthMachine("flex-a", managedRegistryAuthPolicy(t, source), cond)
-	env := testEnv(t, source, node, machine)
+	cfg := desiredPolicy(t, source)
+	env := testEnv(t, source, publishedPolicy(t, cfg),
+		registryAuthFlexNode("flex-a", reported(cfg.PolicyID(), registryauth.StateConfigured), ""))
+
+	operations, result, err := planRegistryAuth(t.Context(), env)
+	require.NoError(t, err)
+	require.Empty(t, operations)
+	require.True(t, result.Ready, result.Message)
+	require.Equal(t, component.ReasonReconciled, result.Reason)
+	require.Contains(t, result.Message, "verified on 1 node(s)")
+}
+
+func TestRegistryAuthFailedWhenANodeSpendsItsRestartBudget(t *testing.T) {
+	source := authSource("")
+	cfg := desiredPolicy(t, source)
+	env := testEnv(t, source, publishedPolicy(t, cfg),
+		registryAuthFlexNode("flex-a", reported(cfg.PolicyID(), registryauth.StateConfigured), ""),
+		registryAuthFlexNode("flex-b", reported(cfg.PolicyID(), registryauth.StateFailed), "kubelet did not become healthy"))
 
 	_, result, err := planRegistryAuth(t.Context(), env)
 	require.NoError(t, err)
 	require.False(t, result.Ready)
 	require.Equal(t, "RegistryAuthFailed", result.Reason)
-	require.Contains(t, result.Message, "flex-a")
+	require.Contains(t, result.Message, "1 node(s) failed")
+	require.Contains(t, result.Message, "first: flex-b: kubelet did not become healthy")
 }
 
-// TestRegistryAuthStaleSpecFailureIsInstalling verifies that a
-// RestartBudgetExhausted condition for a policy NOT delivered on the spec
-// (the spec is nil, meaning the operator has not yet patched the new policy)
-// is reported as installing, not failed: the failure is for the old (absent)
-// policy, not the one being planned.
-func TestRegistryAuthStaleSpecFailureIsInstalling(t *testing.T) {
+// A node that has not converged on the published policy keeps the component
+// installing, and the message names the first such node and why.
+func TestRegistryAuthInstallingNamesTheFirstUnconvergedNode(t *testing.T) {
 	source := authSource("")
-	node := registryAuthFlexNodeMachine("flex-a")
-	cond := &metav1.Condition{Type: unboundedv1alpha3.MachineConditionRegistryAuth, Status: metav1.ConditionFalse, Reason: "RestartBudgetExhausted", Message: "budget exhausted for old policy"}
-	// The spec is nil: the desired policy has not been delivered yet.
-	machine := registryAuthMachine("flex-a", nil, cond)
-	env := testEnv(t, source, node, machine)
+	cfg := desiredPolicy(t, source)
 
-	_, result, err := planRegistryAuth(t.Context(), env)
-	require.NoError(t, err)
-	require.False(t, result.Ready)
-	require.Equal(t, "RegistryAuthInstalling", result.Reason)
+	for name, tc := range map[string]struct {
+		reported map[string]string
+		message  string
+		want     string
+	}{
+		"not reported": {
+			want: "flex-a has not reported; managed registry auth needs a node agent with Unbounded registry-auth support",
+		},
+		// A failure for an earlier policy says nothing about the current one.
+		"failed an earlier policy": {
+			reported: reported("0123456789abcdef", registryauth.StateFailed), message: "budget exhausted",
+			want: "flex-a still reports registry-auth policy 0123456789abcdef",
+		},
+		"retrying": {
+			reported: reported(cfg.PolicyID(), registryauth.StatePending), message: "proxy CA is not installed yet",
+			want: "flex-a: proxy CA is not installed yet",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			env := testEnv(t, source, publishedPolicy(t, cfg),
+				registryAuthFlexNode("flex-a", tc.reported, tc.message),
+				registryAuthFlexNode("flex-b", reported(cfg.PolicyID(), registryauth.StateConfigured), ""))
+
+			_, result, err := planRegistryAuth(t.Context(), env)
+			require.NoError(t, err)
+			require.False(t, result.Ready)
+			require.Equal(t, "RegistryAuthInstalling", result.Reason)
+			require.Contains(t, result.Message, "1 of 2 node(s)")
+			require.Contains(t, result.Message, "first: "+tc.want)
+		})
+	}
 }
 
-func TestRegistryAuthExternalClearsManagedPolicy(t *testing.T) {
-	source := authSource("mode: external")
-	activePolicy := &unboundedv1alpha3.RegistryAuthPolicy{Mode: registryauth.IdentityBindingMode, Registry: "example.azurecr.io"}
-	node := registryAuthFlexNodeMachine("flex-a")
-	machine := registryAuthMachine("flex-a", activePolicy, registryAuthHealthyCondition())
-	env := testEnv(t, source, node, machine)
+// Nodes read a missing publication as the external policy, so an installation
+// that never enables managed authentication writes nothing, and its nodes need
+// no labels to be ready.
+func TestRegistryAuthExternalWithoutPublicationWritesNothing(t *testing.T) {
+	env := testEnv(t, authSource("mode: external"), registryAuthFlexNode("flex-a", nil, ""))
 
-	operations, _, err := planRegistryAuth(t.Context(), env)
+	operations, result, err := planRegistryAuth(t.Context(), env)
 	require.NoError(t, err)
-	require.NotEmpty(t, operations, "external mode must clear the active policy on the Machine")
+	require.Empty(t, operations)
+	require.True(t, result.Ready, result.Message)
+	require.Contains(t, result.Message, "externally managed")
+}
 
-	plan := component.NewPlan()
-	plan.Add(operations...)
-	_, err = env.Execute(t.Context(), plan)
+func TestRegistryAuthExternalReplacesAManagedPublication(t *testing.T) {
+	managed := desiredPolicy(t, authSource(""))
+	env := testEnv(t, authSource("mode: external"), publishedPolicy(t, managed),
+		registryAuthFlexNode("flex-a", reported(managed.PolicyID(), registryauth.StateConfigured), ""))
+
+	operations, result, err := planRegistryAuth(t.Context(), env)
 	require.NoError(t, err)
+	require.Len(t, operations, 1)
+	require.False(t, result.Ready, "the node still runs the managed provider")
+	require.Equal(t, "RegistryAuthInstalling", result.Reason)
 
-	var got unboundedv1alpha3.Machine
-	require.NoError(t, env.Client.Get(t.Context(), client.ObjectKey{Name: "flex-a"}, &got))
-	require.Nil(t, got.Spec.RegistryAuth, "external mode leaves the kubelet's authentication untouched")
+	executeRegistryAuth(t, env, operations)
+	require.Equal(t, registryauth.ExternalPolicyID, readPublication(t, env).Policy.PolicyID())
+
+	// The agent removed the managed provider and, with it, its labels.
+	var node corev1.Node
+	require.NoError(t, env.Client.Get(t.Context(), client.ObjectKey{Name: "flex-a"}, &node))
+	delete(node.Labels, registryauth.PolicyLabel)
+	delete(node.Labels, registryauth.StateLabel)
+	require.NoError(t, env.Client.Update(t.Context(), &node))
+
+	operations, result, err = planRegistryAuth(t.Context(), env)
+	require.NoError(t, err)
+	require.Empty(t, operations)
+	require.True(t, result.Ready, result.Message)
+	require.Contains(t, result.Message, "removed on 1 node(s)")
+}
+
+// Node agents read the policy from the default namespace only, so an operator
+// elsewhere reports that it cannot deliver a managed policy instead of
+// publishing one no node reads.
+func TestRegistryAuthManagedPolicyNeedsTheDefaultNamespace(t *testing.T) {
+	source := authSource("")
+	source.Namespace = "custom-system"
+	env := testEnv(t, source, registryAuthFlexNode("flex-a", nil, ""))
+	env.Namespace = source.Namespace
+
+	operations, result, err := planRegistryAuth(t.Context(), env)
+	require.NoError(t, err)
+	require.Empty(t, operations)
+	require.False(t, result.Ready)
+	require.Equal(t, "RegistryAuthNamespace", result.Reason)
+	require.Contains(t, result.Message, "needs the operator in namespace "+registryauth.PolicyNamespace)
 }
 
 func TestRegistryAuthRetiresLegacyInstaller(t *testing.T) {
 	source := authSource("mode: external")
-	node := registryAuthFlexNodeMachine("flex-a")
-	// External mode: the desired policy is nil, the machine's spec is nil (a
-	// match), and the node reports the external condition, so readiness holds.
-	machine := registryAuthMachine("flex-a", nil, registryAuthExternalCondition())
+	node := registryAuthFlexNode("flex-a", nil, "")
 	legacyDaemonSet := &appsv1.DaemonSet{ObjectMeta: ownedAuthMetadata()}
 	legacyAccount := &corev1.ServiceAccount{ObjectMeta: ownedAuthMetadata()}
 	legacyMarker := &corev1.ConfigMap{ObjectMeta: ownedAuthMetadata()}
-	env := testEnv(t, source, node, machine, legacyDaemonSet, legacyAccount, legacyMarker)
+	env := testEnv(t, source, node, legacyDaemonSet, legacyAccount, legacyMarker)
 
 	operations, result, err := planRegistryAuth(t.Context(), env)
 	require.NoError(t, err)
@@ -238,39 +315,64 @@ func TestRegistryAuthRetiresLegacyInstaller(t *testing.T) {
 }
 
 func TestRegistryAuthNoFlexNodesIsReady(t *testing.T) {
-	source := authSource("")
-	env := testEnv(t, source)
+	t.Run("external", func(t *testing.T) {
+		operations, result, err := planRegistryAuth(t.Context(), testEnv(t, authSource("mode: external")))
+		require.NoError(t, err)
+		require.Empty(t, operations)
+		require.True(t, result.Ready)
+		require.Contains(t, result.Message, "no Linux AKS Flex nodes currently require registry-auth reconciliation")
+	})
 
-	operations, result, err := planRegistryAuth(t.Context(), env)
-	require.NoError(t, err)
-	require.Empty(t, operations)
-	require.True(t, result.Ready)
-	require.Contains(t, result.Message, "no agent-backed Flex nodes")
+	// The policy is still published, for the nodes that join later.
+	t.Run("managed", func(t *testing.T) {
+		operations, result, err := planRegistryAuth(t.Context(), testEnv(t, authSource("")))
+		require.NoError(t, err)
+		require.Len(t, operations, 1)
+		require.True(t, result.Ready)
+		require.Contains(t, result.Message, "no Linux AKS Flex nodes are present")
+	})
 }
 
-// A Flex node whose agent registers no Machine cannot apply a policy: it blocks
-// a managed policy, by name, and is ignored for the external policy.
-func TestRegistryAuthFlexNodeWithoutMachine(t *testing.T) {
-	t.Run("external policy is ready", func(t *testing.T) {
-		env := testEnv(t, authSource("mode: external"), registryAuthFlexNodeMachine("flex-a"))
+// The fleet pass runs only when a node joins, leaves, or reports a new
+// registry-auth state, never on a heartbeat.
+func TestRegistryAuthNodePredicateReactsToMembershipAndReportedState(t *testing.T) {
+	p := registryAuthNodePredicate()
+	flex := registryAuthFlexNode("flex-a", reported("0123456789abcdef", registryauth.StatePending), "waiting")
+	old := &metav1.PartialObjectMetadata{ObjectMeta: flex.ObjectMeta}
 
-		_, result, err := planRegistryAuth(t.Context(), env)
-		require.NoError(t, err)
-		require.True(t, result.Ready, result.Message)
-	})
+	heartbeat := old.DeepCopy()
+	heartbeat.ResourceVersion = "2"
+	heartbeat.Labels["unrelated"] = "changed"
+	require.False(t, p.Update(event.UpdateEvent{ObjectOld: old, ObjectNew: heartbeat}))
 
-	t.Run("managed policy names the node", func(t *testing.T) {
-		env := testEnv(t, authSource(""), registryAuthFlexNodeMachine("flex-a"), registryAuthFlexNodeMachine("flex-b"),
-			registryAuthMachine("flex-b", nil, nil))
+	for name, change := range map[string]func(*metav1.PartialObjectMetadata){
+		"policy": func(n *metav1.PartialObjectMetadata) { n.Labels[registryauth.PolicyLabel] = "fedcba9876543210" },
+		"state": func(n *metav1.PartialObjectMetadata) {
+			n.Labels[registryauth.StateLabel] = string(registryauth.StateConfigured)
+		},
+		"message": func(n *metav1.PartialObjectMetadata) { delete(n.Annotations, registryauth.MessageAnnotation) },
+		"leaves":  func(n *metav1.PartialObjectMetadata) { delete(n.Labels, registryauth.FlexNodeLabel) },
+		"deleting": func(n *metav1.PartialObjectMetadata) {
+			now := metav1.Now()
+			n.DeletionTimestamp = &now
+		},
+	} {
+		changed := old.DeepCopy()
+		change(changed)
+		require.True(t, p.Update(event.UpdateEvent{ObjectOld: old, ObjectNew: changed}), name)
+	}
 
-		_, result, err := planRegistryAuth(t.Context(), env)
-		require.NoError(t, err)
-		require.False(t, result.Ready)
-		require.Equal(t, "RegistryAuthInstalling", result.Reason)
-		require.Contains(t, result.Message, "1 node(s) are still reporting")
-		require.Contains(t, result.Message, "1 Flex node(s) have no Unbounded Machine")
-		require.Contains(t, result.Message, "first: flex-a")
-	})
+	require.True(t, p.Create(event.CreateEvent{Object: old}))
+	require.True(t, p.Delete(event.DeleteEvent{Object: old}))
+
+	other := old.DeepCopy()
+	delete(other.Labels, registryauth.FlexNodeLabel)
+
+	otherChanged := other.DeepCopy()
+	otherChanged.Labels[registryauth.StateLabel] = string(registryauth.StateConfigured)
+
+	require.False(t, p.Create(event.CreateEvent{Object: other}), "a node outside the fleet is ignored")
+	require.False(t, p.Update(event.UpdateEvent{ObjectOld: other, ObjectNew: otherChanged}))
 }
 
 func TestExternalCleanupRevokesOnlyOwnedIdentityUseBinding(t *testing.T) {
@@ -309,8 +411,8 @@ func ownedAuthMetadata() metav1.ObjectMeta {
 }
 
 // countingClient wraps a client.Client and counts Get and List calls, so a
-// 10k-node test can assert the registry-auth plan is bounded (a single List of
-// the watched kind, not a live Get per node).
+// 10k-node test can assert the registry-auth plan reads the same objects
+// whatever the fleet size.
 type countingClient struct {
 	client.Client
 	gets  int
@@ -329,51 +431,60 @@ func (c *countingClient) List(ctx context.Context, list client.ObjectList, opts 
 	return c.Client.List(ctx, list, opts...)
 }
 
-// TestRegistryAuthBoundedAt10kNodes asserts the registry-auth plan observes the
-// fleet with a single bounded List of Machines plus the node membership List,
-// and does no per-node live read. This is the 10k-node contract: an unchanged
-// fleet must not fan out N apiserver calls as the node count grows.
+// TestRegistryAuthBoundedAt10kNodes asserts the 10k-node contract: one
+// ConfigMap write delivers a policy to the whole fleet, with kubelet restarts
+// spread over the longest window, and a converged fleet costs no writes and
+// the same reads as a single node, because readiness comes from the cached
+// Node labels rather than a read per node.
 func TestRegistryAuthBoundedAt10kNodes(t *testing.T) {
 	const nodes = 10_000
 
 	source := authSource("")
+	cfg := desiredPolicy(t, source)
 
-	objs := make([]client.Object, 0, nodes*2)
+	// converged publishes the policy to a fleet whose nodes already report it,
+	// so the plans that follow differ only in the fleet size.
+	converged := func(t *testing.T, size int) *component.Env {
+		t.Helper()
 
-	for i := 0; i < nodes; i++ {
-		name := fmt.Sprintf("flex-%05d", i)
-		objs = append(objs,
-			registryAuthFlexNodeMachine(name),
-			registryAuthMachine(name, nil, registryAuthHealthyCondition()),
-		)
+		env := testEnv(t, source)
+
+		for i := range size {
+			node := registryAuthFlexNode(fmt.Sprintf("flex-%05d", i), reported(cfg.PolicyID(), registryauth.StateConfigured), "")
+			require.NoError(t, env.Client.Create(t.Context(), node))
+		}
+
+		operations, _, err := planRegistryAuth(t.Context(), env)
+		require.NoError(t, err)
+		require.Len(t, operations, 1, "one ConfigMap write delivers the policy to every node")
+		executeRegistryAuth(t, env, operations)
+
+		return env
 	}
 
-	env := testEnv(t, source)
-	for _, obj := range objs {
-		require.NoError(t, env.Client.Create(t.Context(), obj))
+	reads := func(t *testing.T, env *component.Env) (int, int) {
+		t.Helper()
+
+		reader := &countingClient{Client: env.Client}
+		env.Client = reader
+
+		operations, result, err := planRegistryAuth(t.Context(), env)
+		require.NoError(t, err)
+		require.Empty(t, operations, "a converged fleet costs no writes")
+		require.True(t, result.Ready, result.Message)
+
+		return reader.gets, reader.lists
 	}
 
-	client_ := env.Client
-	reader := &countingClient{Client: client_}
-	env.Client = reader
-	// The registry-auth plan reads only through the cached client; a nil
-	// APIReader makes LiveReader fall back to the cached client, but the plan
-	// no longer calls it at all.
+	fleet := converged(t, nodes)
+	require.Equal(t, int64(registryauth.MaxRestartWindow/time.Second), readPublication(t, fleet).RestartWindowSeconds,
+		"restarts are spread over the longest window")
 
-	policy := &unboundedv1alpha3.RegistryAuthPolicy{Mode: registryauth.IdentityBindingMode}
-	operations, machines, pending, err := planRegistryAuthMachines(t.Context(), env, policy, true)
-	require.NoError(t, err)
-	require.Len(t, machines, nodes)
-	require.Empty(t, pending)
-
-	// Bounded observation: the node membership List plus the single Machine
-	// List. No per-node Get, so the cost is O(1) reads, not O(nodes).
-	require.LessOrEqual(t, reader.gets, 1, "no per-node live Get at 10k scale")
-	require.LessOrEqual(t, reader.lists, 2, "one node membership List and one Machine List at most")
-
-	// An undelivered fleet plans one patch per Machine (the policy is not yet on
-	// the spec); the bound is on the observation above, not the patch count.
-	require.Len(t, operations, nodes)
+	fleetGets, fleetLists := reads(t, fleet)
+	singleGets, singleLists := reads(t, converged(t, 1))
+	require.Equal(t, singleGets, fleetGets, "no read per node")
+	require.Equal(t, singleLists, fleetLists, "no read per node")
+	require.Equal(t, 1, fleetLists, "one cached List of the Flex nodes")
 }
 
 func TestInvalidAuthPolicyStopsPlanning(t *testing.T) {

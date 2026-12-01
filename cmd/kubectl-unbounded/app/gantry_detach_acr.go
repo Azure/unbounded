@@ -15,7 +15,6 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/arm"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/util/retry"
@@ -45,15 +44,14 @@ type detachACRHandler struct {
 	removeAzure                             bool
 	client                                  kubernetes.Interface
 	restConfig                              *rest.Config
-	machineClient                           machineStatusReader
 	runAzure                                func(context.Context, string, ...string) ([]byte, error)
 	out                                     io.Writer
 }
 
 // execute reverts managed ACR authentication to external mode: it sets the
-// node-auth policy to mode: external so the operator clears
-// Machine.spec.registryAuth, waits for the fleet to report the external policy
-// converged, and (optionally) removes the operator-owned cluster pull grant.
+// node-auth policy to mode: external so the operator publishes the external
+// policy, waits for the fleet to report it converged, and (optionally) removes
+// the operator-owned cluster pull grant.
 func (h *detachACRHandler) execute(ctx context.Context) error {
 	if h.timeout <= 0 {
 		return errors.New("--timeout must be positive")
@@ -79,7 +77,9 @@ func (h *detachACRHandler) execute(ctx context.Context) error {
 		}
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, h.timeout)
+	base := ctx
+
+	ctx, cancel := context.WithTimeout(base, h.timeout)
 	defer cancel()
 
 	if h.client == nil {
@@ -91,15 +91,6 @@ func (h *detachACRHandler) execute(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-	}
-
-	if h.machineClient == nil {
-		c, err := newMachineClientWithKubeconfig(h.kubeconfig)
-		if err != nil {
-			return fmt.Errorf("create Machine client: %w", err)
-		}
-
-		h.machineClient = machineStatusClient{client: c}
 	}
 
 	// With --remove-azure, validate the Azure cluster against the selected
@@ -115,8 +106,8 @@ func (h *detachACRHandler) execute(ctx context.Context) error {
 	}
 
 	// Set the node-auth policy to external. The operator derives the external
-	// policy from the ConfigMap and clears Machine.spec.registryAuth on the
-	// affected nodes, so the CLI only rewrites the policy field.
+	// policy from the ConfigMap and publishes it to the nodes, so the CLI only
+	// rewrites the policy field.
 	if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		source, err := h.client.CoreV1().ConfigMaps(h.namespace).Get(ctx, "gantry-config", metav1.GetOptions{})
 		if err != nil {
@@ -136,7 +127,7 @@ func (h *detachACRHandler) execute(ctx context.Context) error {
 		return fmt.Errorf("set node-auth policy to external: %w", err)
 	}
 
-	if err := h.waitForExternalConvergence(ctx); err != nil {
+	if err := newNodePolicyWait(h.client, h.namespace, h.out).wait(ctx, base, registryauth.ExternalPolicyID); err != nil {
 		return err
 	}
 
@@ -151,56 +142,6 @@ func (h *detachACRHandler) execute(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-	}
-
-	return nil
-}
-
-// waitForExternalConvergence blocks until every agent-backed Flex node reports
-// the external policy converged (RegistryAuth condition True with reason
-// External, observed at the current generation, with the delivered spec
-// matching the external policy). Every eligible not-ready node is checked,
-// including a node that still reports a managed (Configured) condition, stale
-// generation, or undelivered policy: all are retried until the timeout. A node
-// with no Machine has no agent that applied a policy, so the reader reports it
-// converged. A node reporting a terminal failure is surfaced immediately, not
-// polled to the timeout.
-func (h *detachACRHandler) waitForExternalConvergence(ctx context.Context) error {
-	// The desired policy for detach is external (nil spec.registryAuth).
-	var lastError error
-
-	err := wait.PollUntilContextCancel(ctx, 2*time.Second, true, func(ctx context.Context) (bool, error) {
-		statuses, err := h.machineClient.flexMachines(ctx, nil)
-		if err != nil {
-			return false, err
-		}
-
-		for name, st := range statuses {
-			if st.terminal {
-				// A terminal failure is surfaced immediately, not polled to the
-				// timeout: the node reported the external policy will not
-				// converge.
-				return false, fmt.Errorf("flex node %s reports a terminal failure: %s", name, st.detail)
-			}
-
-			if !st.ready {
-				// Not converged: a node that still reports a managed or stale
-				// condition is still converging and is retried until the
-				// timeout.
-				lastError = fmt.Errorf("flex node %s has not converged to external authentication: %s", name, st.detail)
-
-				return false, nil
-			}
-		}
-
-		return true, nil
-	})
-	if err != nil {
-		if ctx.Err() == context.DeadlineExceeded {
-			return fmt.Errorf("timed out waiting for Flex nodes to converge to external authentication; last: %v", lastError)
-		}
-
-		return errors.Join(err, lastError)
 	}
 
 	return nil

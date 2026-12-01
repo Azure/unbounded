@@ -23,17 +23,15 @@ import (
 	"github.com/spf13/cobra"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/util/version"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/util/retry"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/yaml"
 
-	v1alpha3 "github.com/Azure/unbounded/api/machina/v1alpha3"
 	"github.com/Azure/unbounded/internal/registryauth"
 	"github.com/Azure/unbounded/internal/systemns"
 )
@@ -59,188 +57,201 @@ type attachACRHandler struct {
 	timeout                                           time.Duration
 	client                                            kubernetes.Interface
 	restConfig                                        *rest.Config
-	machineClient                                     machineStatusReader
 	runAzure                                          func(context.Context, string, ...string) ([]byte, error)
 	out                                               io.Writer
 }
 
-// flexNodeStatus is the structured, per-node registry-auth convergence state the
-// CLI waits on. It carries enough for a caller to tell a verified node apart
-// from one that is still converging or reporting a different policy, instead of
-// a mode-blind bool.
-type flexNodeStatus struct {
-	// name is the node name.
-	name string
-	// hasMachine is false when the node has no Machine, so no agent applies a
-	// policy there: it is ready for the external policy and unverifiable for a
-	// managed one.
-	hasMachine bool
-	// ready is true when the Machine reports the expected healthy condition for
-	// the desired policy: the reason matches the mode (Configured for managed,
-	// External for external), the condition observed at or after the current
-	// generation, and the delivered Machine.spec.registryAuth matches the desired
-	// policy.
-	ready bool
-	// terminal is true when the Machine reports a condition that will not resolve
-	// by re-converging (a False condition): the wait surfaces it immediately
-	// instead of polling to the timeout. A not-ready node that is still
-	// converging (no Machine yet, no condition yet, a stale or mismatched
-	// reason, an undelivered policy) is not terminal and is retried.
-	terminal bool
-	// detail is a human-readable explanation when not ready.
-	detail string
+// registryAuthPollInterval is how often attach-acr and detach-acr check on the
+// node agents. Each check reads the publication and at most a few Nodes,
+// whatever the fleet size.
+const registryAuthPollInterval = 5 * time.Second
+
+// registryAuthFleet selects the Linux AKS Flex nodes the registry-auth policy
+// applies to.
+func registryAuthFleet() map[string]string {
+	return map[string]string{"kubernetes.io/os": "linux", registryauth.FlexNodeLabel: registryauth.FlexNodeValue}
 }
 
-// machineStatusReader reports whether the registry-auth credential provider has
-// converged on the cluster's Flex nodes by reading the node-reported
-// Machine.Status conditions the agent writes. It is injected in tests; the
-// default reads Machines through a controller-runtime client.
-type machineStatusReader interface {
-	// flexMachines returns, for each eligible Linux AKS Flex node, a structured
-	// status against the desired policy: whether it has an agent-backed Machine,
-	// and whether that Machine reports the expected healthy condition for the
-	// policy being delivered.
-	flexMachines(ctx context.Context, policy *v1alpha3.RegistryAuthPolicy) (map[string]flexNodeStatus, error)
+// nodePolicyWait waits for the node agents to apply a registry-auth policy.
+type nodePolicyWait struct {
+	client    kubernetes.Interface
+	namespace string
+	out       io.Writer
+	// interval is the time between checks.
+	interval time.Duration
 }
 
-type machineStatusClient struct{ client client.Client }
+// newNodePolicyWait returns the wait attach-acr and detach-acr run once the
+// policy is saved.
+func newNodePolicyWait(c kubernetes.Interface, namespace string, out io.Writer) nodePolicyWait {
+	return nodePolicyWait{client: c, namespace: namespace, out: out, interval: registryAuthPollInterval}
+}
 
-// flexMachines reads the node-reported convergence state for the desired policy.
-// It associates each eligible Flex node to its Machine via Machine.NodeName()
-// (the field the operator's delivery plan indexes on, not the Machine name) and
-// batches the observation: one bounded List of Machines plus an in-memory map,
-// not a direct GET per node on every poll.
-func (m machineStatusClient) flexMachines(ctx context.Context, policy *v1alpha3.RegistryAuthPolicy) (map[string]flexNodeStatus, error) {
-	nodes := &corev1.NodeList{}
-	if err := m.client.List(ctx, nodes, client.MatchingLabels{
-		"kubernetes.io/os": "linux", registryauth.FlexNodeLabel: registryauth.FlexNodeValue,
-	}); err != nil {
-		return nil, err
+// wait waits for the operator to publish the registry-auth policy with this
+// PolicyID and for every Linux AKS Flex node to report it applied. A node that
+// spent its kubelet restart budget on the policy ends the wait at once. The
+// operator spreads the fleet's kubelet restarts over a restart window, so the
+// wait allows the part of the window still ahead on top of ctx's deadline; base
+// is the context ctx was derived from, without that deadline.
+func (w nodePolicyWait) wait(ctx, base context.Context, policyID string) error {
+	publication, err := w.publication(ctx, policyID)
+	if err != nil {
+		return err
 	}
 
-	machines := &v1alpha3.MachineList{}
-	if err := m.client.List(ctx, machines); err != nil {
-		return nil, err
-	}
+	window := time.Duration(publication.RestartWindowSeconds) * time.Second
+	if ahead := time.Until(publication.PublishedAt.Add(window)); ahead > 0 {
+		if deadline, ok := ctx.Deadline(); ok {
+			var cancel context.CancelFunc
 
-	byNode := make(map[string]*v1alpha3.Machine, len(machines.Items))
-	for i := range machines.Items {
-		byNode[machines.Items[i].NodeName()] = &machines.Items[i]
-	}
-
-	wantReason := "External"
-	if policy != nil {
-		wantReason = "Configured"
-	}
-
-	statuses := make(map[string]flexNodeStatus, len(nodes.Items))
-	for i := range nodes.Items {
-		name := nodes.Items[i].Name
-
-		machine, ok := byNode[name]
-
-		if !ok {
-			statuses[name] = machinelessFlexNodeStatus(name, policy)
-
-			continue
+			ctx, cancel = context.WithDeadline(base, deadline.Add(ahead))
+			defer cancel()
 		}
 
-		statuses[name] = flexMachineStatus(machine, policy, wantReason)
+		if w.out != nil {
+			if _, err := fmt.Fprintf(w.out, "Kubelet restarts are spread over %s; waiting for every Linux Flex node to apply the policy.\n", window); err != nil {
+				return err
+			}
+		}
 	}
 
-	return statuses, nil
-}
+	var lastError error
 
-// machinelessFlexNodeStatus is the status of an eligible node with no Machine.
-// No agent can apply a policy there, so it has nothing to remove for the
-// external policy and cannot verify a managed one until its agent registers a
-// Machine.
-func machinelessFlexNodeStatus(name string, policy *v1alpha3.RegistryAuthPolicy) flexNodeStatus {
-	if policy == nil {
-		return flexNodeStatus{name: name, ready: true}
-	}
+	err = wait.PollUntilContextCancel(ctx, w.interval, true, func(ctx context.Context) (bool, error) {
+		node, failed, err := firstUnconvergedNode(ctx, w.client, policyID)
 
-	return flexNodeStatus{name: name, detail: "no Unbounded Machine registered; managed registry auth needs a node agent that registers one, such as an AKS Flex Node agent with Unbounded registry-auth support"}
-}
+		switch {
+		case retryableAPIError(err):
+			lastError = err
 
-// flexMachineStatus evaluates one Machine's node-reported RegistryAuth condition
-// against the desired policy, returning a structured status. The expected
-// healthy state requires the reason to match the mode, the condition to have
-// observed at or after the current generation, and the delivered
-// Machine.spec.registryAuth to equal the desired policy (a True from a prior
-// policy, or a condition observed before the current policy was written, is not
-// readiness).
-func flexMachineStatus(machine *v1alpha3.Machine, policy *v1alpha3.RegistryAuthPolicy, wantReason string) flexNodeStatus {
-	status := flexNodeStatus{name: machine.Name, hasMachine: true}
-
-	cond := apimeta.FindStatusCondition(machine.Status.Conditions, v1alpha3.MachineConditionRegistryAuth)
-	if cond == nil {
-		status.detail = "no registry-auth condition reported yet"
-
-		return status
-	}
-
-	if cond.Status != metav1.ConditionTrue {
-		// A False condition is not automatically terminal. The agent reports a
-		// False reason while it is scheduling a bounded retry (RestartBackoff,
-		// RestartFailed, ApplyFailed, VerifyFailed, VerificationFailed,
-		// LedgerWriteFailed, BudgetResetFailed); the wait must keep polling for
-		// that to converge. Only RestartBudgetExhausted means no retry is left
-		// for the CURRENT policy generation, and only a verdict observed at or
-		// after the current generation applies: a stale failure from a prior
-		// generation is not terminal, because a new policy or detach resets the
-		// restart budget. Additionally, the verdict must be for the policy
-		// actually being delivered: a failure current for the Machine's OLD
-		// spec is not authority for a different requested policy that has not
-		// yet been patched onto the spec. Surface a current terminal
-		// exhaustion immediately only when the delivered spec matches the
-		// desired policy.
-		if cond.Reason == registryauth.ConditionReasonRestartBudgetExhausted &&
-			cond.ObservedGeneration >= machine.Generation &&
-			registryAuthSpecEquals(machine.Spec.RegistryAuth, policy) {
-			status.terminal = true
+			return false, nil
+		case err != nil:
+			return false, err
+		case node == nil:
+			return true, nil
+		case failed:
+			return false, fmt.Errorf("flex node %s reports a terminal failure: %s", node.Name, node.Annotations[registryauth.MessageAnnotation])
 		}
 
-		status.detail = fmt.Sprintf("condition %s: %s (%s)", cond.Status, cond.Reason, cond.Message)
+		lastError = errors.New(registryauth.ConvergingDetail(node.Name, node.Labels, node.Annotations, policyID))
 
-		return status
+		return false, nil
+	})
+	if err != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return fmt.Errorf("timed out waiting for Flex nodes to apply registry-auth policy %s; last: %v", policyID, lastError)
+		}
+
+		return errors.Join(err, lastError)
 	}
 
-	if cond.ObservedGeneration < machine.Generation {
-		status.detail = fmt.Sprintf("condition observed generation %d lags machine generation %d", cond.ObservedGeneration, machine.Generation)
-
-		return status
-	}
-
-	if cond.Reason != wantReason {
-		status.detail = fmt.Sprintf("condition reports %s, expected %s for this policy", cond.Reason, wantReason)
-
-		return status
-	}
-
-	if !registryAuthSpecEquals(machine.Spec.RegistryAuth, policy) {
-		status.detail = "delivered policy does not match the desired policy"
-
-		return status
-	}
-
-	status.ready = true
-
-	return status
+	return nil
 }
 
-// registryAuthSpecEquals reports whether two Machine registry-auth policies are
-// equal (both nil counts as a match).
-func registryAuthSpecEquals(a, b *v1alpha3.RegistryAuthPolicy) bool {
-	if a == nil && b == nil {
-		return true
+// publication waits for the operator to publish the registry-auth policy with
+// this PolicyID. Nodes read a missing publication as the external policy, so
+// the operator publishes the external policy only to replace a managed one.
+func (w nodePolicyWait) publication(ctx context.Context, policyID string) (registryauth.Publication, error) {
+	var (
+		publication registryauth.Publication
+		lastError   error
+	)
+
+	err := wait.PollUntilContextCancel(ctx, w.interval, true, func(ctx context.Context) (bool, error) {
+		published, err := w.client.CoreV1().ConfigMaps(w.namespace).Get(ctx, registryauth.PolicyConfigMapName, metav1.GetOptions{})
+
+		switch {
+		case apierrors.IsNotFound(err) && policyID == registryauth.ExternalPolicyID:
+			return true, nil
+		case apierrors.IsNotFound(err):
+			lastError = errors.New("the operator has not published the policy yet")
+
+			return false, nil
+		case retryableAPIError(err):
+			lastError = err
+
+			return false, nil
+		case err != nil:
+			return false, err
+		}
+
+		publication, err = registryauth.ParsePublication(published.Data[registryauth.PolicyKey])
+		if err != nil {
+			lastError = err
+
+			return false, nil
+		}
+
+		if id := publication.Policy.PolicyID(); id != policyID {
+			lastError = fmt.Errorf("the operator still publishes registry-auth policy %s", id)
+
+			return false, nil
+		}
+
+		return true, nil
+	})
+	if err != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return registryauth.Publication{}, fmt.Errorf("timed out waiting for the operator to publish registry-auth policy %s; last: %v", policyID, lastError)
+		}
+
+		return registryauth.Publication{}, errors.Join(err, lastError)
 	}
 
-	if a == nil || b == nil {
-		return false
+	return publication, nil
+}
+
+// firstUnconvergedNode returns a Linux AKS Flex node that failed to apply the
+// policy with this PolicyID, or else one that has not applied it yet, or nil
+// once every node has. The label selectors run on the apiserver with a limit of
+// one, so a check reads at most a few Nodes rather than the whole fleet.
+func firstUnconvergedNode(ctx context.Context, c kubernetes.Interface, policyID string) (*corev1.Node, bool, error) {
+	fleet := registryAuthFleet()
+
+	node, err := firstNode(ctx, c, registryauth.FailedSelector(fleet, policyID))
+	if err != nil || node != nil {
+		return node, node != nil, err
 	}
 
-	return *a == *b
+	for _, selector := range registryauth.ConvergingSelectors(fleet, policyID) {
+		if node, err := firstNode(ctx, c, selector); err != nil || node != nil {
+			return node, false, err
+		}
+	}
+
+	return nil, false, nil
+}
+
+// firstNode returns the first Node selector selects, one Node per page. A Node
+// being deleted has left the fleet, so it is skipped.
+func firstNode(ctx context.Context, c kubernetes.Interface, selector labels.Selector) (*corev1.Node, error) {
+	opts := metav1.ListOptions{LabelSelector: selector.String(), Limit: 1}
+
+	for {
+		nodes, err := c.CoreV1().Nodes().List(ctx, opts)
+		if err != nil {
+			return nil, err
+		}
+
+		for i := range nodes.Items {
+			if nodes.Items[i].DeletionTimestamp == nil {
+				return &nodes.Items[i], nil
+			}
+		}
+
+		if nodes.Continue == "" {
+			return nil, nil
+		}
+
+		opts.Continue = nodes.Continue
+	}
+}
+
+// retryableAPIError reports whether err is an apiserver failure a later check
+// may not hit.
+func retryableAPIError(err error) bool {
+	return apierrors.IsServiceUnavailable(err) || apierrors.IsTimeout(err) || apierrors.IsServerTimeout(err) ||
+		apierrors.IsTooManyRequests(err) || apierrors.IsInternalError(err)
 }
 
 func gantryCommandGroup() *cobra.Command {
@@ -257,7 +268,7 @@ func gantryCommandGroup() *cobra.Command {
 	cmd.Flags().StringVar(&h.clusterID, "cluster-resource-id", "", "AKS resource ID (required for aks-identity-binding)")
 	cmd.Flags().StringVar(&h.namespace, "namespace", systemns.Name(), "Operator and Gantry namespace")
 	cmd.Flags().StringVar(&h.kubeconfig, "kubeconfig", "", "Kubeconfig path")
-	cmd.Flags().DurationVar(&h.timeout, "timeout", 10*time.Minute, "Setup and node configuration timeout")
+	cmd.Flags().DurationVar(&h.timeout, "timeout", 10*time.Minute, "Setup and node configuration timeout; the wait for nodes also allows the kubelet restart window the operator publishes")
 
 	if err := cmd.MarkFlagRequired("acr-resource-id"); err != nil {
 		panic(err)
@@ -270,10 +281,9 @@ func gantryCommandGroup() *cobra.Command {
 }
 
 // gantryDetachACRCommand reverts managed ACR authentication to external mode.
-// It flips the node-auth policy to mode: external so the operator clears
-// Machine.spec.registryAuth and the agent removes the managed credential
-// provider from each node's kubelet, then waits for the fleet to report
-// convergence. Azure-side identities and grants are retained by default;
+// It flips the node-auth policy to mode: external so the operator publishes the
+// external policy and each node's agent removes the managed credential provider
+// from its kubelet, then waits for the fleet to report convergence. Azure-side identities and grants are retained by default;
 // --remove-azure deletes the operator-owned pull grant for the cluster.
 func gantryDetachACRCommand() *cobra.Command {
 	h := &detachACRHandler{}
@@ -281,7 +291,7 @@ func gantryDetachACRCommand() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "detach-acr",
 		Short: "Turn off managed ACR authentication and let nodes converge to external",
-		Long:  "Revert managed ACR authentication (attach-acr --auth-mode aks-identity-binding) to external. The node-auth policy is set to mode: external, the operator clears Machine.spec.registryAuth on the affected Flex nodes, and each node's agent removes the managed credential provider and reports convergence. Azure identities and the cluster pull grant are retained by default; use --remove-azure to delete the operator-owned pull grant. With --remove-azure, both --cluster-resource-id and --acr-resource-id are required (the ACR grant may live in a different subscription than the AKS cluster) and are validated before the policy is changed.",
+		Long:  "Revert managed ACR authentication (attach-acr --auth-mode aks-identity-binding) to external. The node-auth policy is set to mode: external, the operator publishes it to the Linux Flex nodes, and each node's agent removes the managed credential provider and reports convergence. Azure identities and the cluster pull grant are retained by default; use --remove-azure to delete the operator-owned pull grant. With --remove-azure, both --cluster-resource-id and --acr-resource-id are required (the ACR grant may live in a different subscription than the AKS cluster) and are validated before the policy is changed.",
 		Args:  cobra.NoArgs,
 		RunE:  func(cmd *cobra.Command, _ []string) error { h.out = cmd.OutOrStdout(); return h.execute(cmd.Context()) },
 	}
@@ -289,7 +299,7 @@ func gantryDetachACRCommand() *cobra.Command {
 	cmd.Flags().StringVar(&h.kubeconfig, "kubeconfig", "", "Kubeconfig path")
 	cmd.Flags().StringVar(&h.clusterID, "cluster-resource-id", "", "AKS resource ID (required with --remove-azure)")
 	cmd.Flags().StringVar(&h.acrID, "acr-resource-id", "", "ACR Azure resource ID whose pull grant to reverse (required with --remove-azure); the grant may live in a different subscription than the AKS cluster")
-	cmd.Flags().DurationVar(&h.timeout, "timeout", 10*time.Minute, "Convergence timeout")
+	cmd.Flags().DurationVar(&h.timeout, "timeout", 10*time.Minute, "Convergence timeout; the wait for nodes also allows the kubelet restart window the operator publishes")
 	cmd.Flags().BoolVar(&h.removeAzure, "remove-azure", false, "Delete the operator-owned cluster pull grant and Azure identity")
 
 	return cmd
@@ -351,12 +361,20 @@ func (h *attachACRHandler) execute(ctx context.Context) error {
 			return fmt.Errorf("--cluster-resource-id is required for managed authentication: %w", err)
 		}
 
-		if _, err := fmt.Fprintln(h.out, "WARNING: managed ACR authentication may restart kubelets on all targeted Linux Flex nodes concurrently. Nodes are not drained automatically; you are responsible for the impact on existing workloads."); err != nil {
+		// Node agents read the published policy from the default namespace
+		// only, so the operator publishes a managed policy nowhere else.
+		if h.namespace != registryauth.PolicyNamespace {
+			return fmt.Errorf("managed ACR authentication needs Gantry and the operator in namespace %s, where node agents read the policy; --namespace is %q", registryauth.PolicyNamespace, h.namespace)
+		}
+
+		if _, err := fmt.Fprintf(h.out, "WARNING: managed ACR authentication restarts the kubelet on every targeted Linux Flex node, spread over up to %s across the fleet. Nodes are not drained automatically; you are responsible for the impact on existing workloads.\n", registryauth.MaxRestartWindow); err != nil {
 			return err
 		}
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, h.timeout)
+	base := ctx
+
+	ctx, cancel := context.WithTimeout(base, h.timeout)
 	defer cancel()
 
 	if h.client == nil {
@@ -364,19 +382,6 @@ func (h *attachACRHandler) execute(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-	}
-
-	// The Machine client is only needed in managed mode, where waitForACRInstallation
-	// polls node-reported readiness. In external/default mode it is unused;
-	// initializing it unconditionally would require a valid kubeconfig even for
-	// the external path, which should not depend on Machine CRD access.
-	if h.authMode == registryauth.IdentityBindingMode && h.machineClient == nil {
-		c, err := newMachineClientWithKubeconfig(h.kubeconfig)
-		if err != nil {
-			return fmt.Errorf("create Machine client: %w", err)
-		}
-
-		h.machineClient = machineStatusClient{client: c}
 	}
 
 	if h.runAzure == nil {
@@ -446,6 +451,10 @@ func (h *attachACRHandler) execute(ctx context.Context) error {
 		}
 	}
 
+	// desired is the policy the operator derives from the saved configuration,
+	// so its PolicyID is the one the nodes report.
+	var desired registryauth.Config
+
 	if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		current, err := h.client.CoreV1().ConfigMaps(h.namespace).Get(ctx, source.Name, metav1.GetOptions{})
 		if err != nil {
@@ -462,7 +471,7 @@ func (h *attachACRHandler) execute(ctx context.Context) error {
 		}
 
 		if h.authMode == registryauth.IdentityBindingMode {
-			if _, err := registryauth.Derive(data, string(policy)); err != nil {
+			if desired, err = registryauth.Derive(data, string(policy)); err != nil {
 				return fmt.Errorf("validate Gantry attachment policy: %w", err)
 			}
 		}
@@ -484,7 +493,7 @@ func (h *attachACRHandler) execute(ctx context.Context) error {
 			return fmt.Errorf("policy saved, but the identity-use grant was not acknowledged: %w", err)
 		}
 
-		if err := h.waitForACRInstallation(ctx, &cfg); err != nil {
+		if err := newNodePolicyWait(h.client, h.namespace, h.out).wait(ctx, base, desired.PolicyID()); err != nil {
 			return fmt.Errorf("policy saved, but stock provider installation is not ready: %w", err)
 		}
 	}
@@ -699,67 +708,6 @@ func (h *attachACRHandler) discoverACRProxy(ctx context.Context, cfg *registryau
 
 	if err := cfg.Validate(); err != nil {
 		return fmt.Errorf("incomplete AKS identity-binding admission metadata: %w", err)
-	}
-
-	return nil
-}
-
-// waitForACRInstallation blocks until every agent-backed Flex node reports the
-// managed credential provider configured and verified on its kubelet, as
-// reflected in the node-reported Machine.Status registry-auth condition the
-// operator delivers policy to. A node still converging (no Machine yet, no
-// condition yet, a stale or mismatched reason, or an undelivered policy) is
-// retried until the timeout; a node reporting a terminal failure surfaces that
-// condition's message. A node reporting the external policy (or a stale
-// Configured from a prior revision) is not counted as converged for this
-// managed attach.
-func (h *attachACRHandler) waitForACRInstallation(ctx context.Context, cfg *registryauth.Config) error {
-	if h.machineClient == nil {
-		return errors.New("machine status reader is not configured")
-	}
-
-	policy := registryauth.PolicyFromConfig(*cfg)
-
-	var lastError error
-
-	err := wait.PollUntilContextCancel(ctx, 2*time.Second, true, func(ctx context.Context) (bool, error) {
-		statuses, err := h.machineClient.flexMachines(ctx, policy)
-		if err != nil {
-			return false, err
-		}
-
-		// A genuinely empty eligible fleet is the only no-node case: the policy
-		// is delivered to Machines as they appear, so there is nothing to wait
-		// on. Every eligible node that is present but not converged is checked,
-		// including a node with no Machine yet (the reader deliberately retains
-		// it as an eligible unverified node) and a node reporting a terminal
-		// failure.
-		for name, st := range statuses {
-			if st.terminal {
-				// A terminal failure is surfaced immediately, not polled to the
-				// timeout: the node reported the policy will not converge.
-				return false, fmt.Errorf("flex node %s reports a terminal failure: %s", name, st.detail)
-			}
-
-			if !st.ready {
-				// Not converged: a node with no Machine is still installing, and
-				// a node with a Machine that reports a stale or mismatched
-				// condition is still converging. Both are retried until the
-				// timeout.
-				lastError = fmt.Errorf("flex node %s has not converged to the managed credential provider: %s", name, st.detail)
-
-				return false, nil
-			}
-		}
-
-		return true, nil
-	})
-	if err != nil {
-		if ctx.Err() == context.DeadlineExceeded {
-			return fmt.Errorf("timed out waiting for Flex nodes to verify the managed credential provider; last: %v", lastError)
-		}
-
-		return errors.Join(err, lastError)
 	}
 
 	return nil

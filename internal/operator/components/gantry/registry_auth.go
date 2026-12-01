@@ -5,87 +5,25 @@ package gantry
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"sort"
+	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
-	v1alpha3 "github.com/Azure/unbounded/api/machina/v1alpha3"
 	gantrymanifests "github.com/Azure/unbounded/deploy/gantry"
 	"github.com/Azure/unbounded/internal/operator/component"
 	"github.com/Azure/unbounded/internal/registryauth"
 )
-
-// registryAuthMachinePredicate enqueues a gantry re-reconcile when a Machine's
-// registry-auth policy (spec) or its reported registry-auth state (status
-// condition) changes, so the operator re-reads the node-reported readiness. It
-// ignores other Machine changes to avoid re-reconciling the whole cluster on
-// unrelated updates.
-func registryAuthMachinePredicate() predicate.Predicate {
-	return predicate.Funcs{
-		// Every Machine create is relevant: an external (nil-policy) Machine is
-		// still agent-backed and reports its registry-auth readiness, so dropping
-		// it here would lose the initial delivery and readiness for external
-		// nodes.
-		CreateFunc: func(ev event.CreateEvent) bool {
-			_, ok := ev.Object.(*v1alpha3.Machine)
-
-			return ok
-		},
-		DeleteFunc:  func(event.DeleteEvent) bool { return true },
-		GenericFunc: func(ev event.GenericEvent) bool { return false },
-		UpdateFunc: func(ev event.UpdateEvent) bool {
-			oldMachine, okOld := ev.ObjectOld.(*v1alpha3.Machine)
-
-			newMachine, okNew := ev.ObjectNew.(*v1alpha3.Machine)
-
-			if !okOld || !okNew {
-				return false
-			}
-
-			// The delivery plan indexes Machines by NodeName(), so a change to
-			// spec.kubernetes.nodeRef.name (the association it reads) re-plans
-			// which node a Machine is delivered to. Include it without
-			// broadening to unrelated spec/status traffic.
-			return !sameRegistryAuthPolicy(oldMachine.Spec.RegistryAuth, newMachine.Spec.RegistryAuth) ||
-				oldMachine.NodeName() != newMachine.NodeName() ||
-				registryAuthConditionChanged(oldMachine, newMachine)
-		},
-	}
-}
-
-// registryAuthConditionChanged reports whether the RegistryAuth condition on a
-// Machine changed between two observations.
-func registryAuthConditionChanged(oldMachine, newMachine *v1alpha3.Machine) bool {
-	oldCond := apimeta.FindStatusCondition(oldMachine.Status.Conditions, v1alpha3.MachineConditionRegistryAuth)
-	newCond := apimeta.FindStatusCondition(newMachine.Status.Conditions, v1alpha3.MachineConditionRegistryAuth)
-
-	if (oldCond == nil) != (newCond == nil) {
-		return true
-	}
-
-	if oldCond == nil {
-		return false
-	}
-
-	// A change that only updates ObservedGeneration still reconciles: the node
-	// re-acknowledged the current generation, which the readiness aggregation
-	// depends on. The message is part of the contract too (terminal vs
-	// transient reasons are carried there).
-	return oldCond.Status != newCond.Status ||
-		oldCond.Reason != newCond.Reason ||
-		oldCond.ObservedGeneration != newCond.ObservedGeneration ||
-		oldCond.Message != newCond.Message
-}
 
 const (
 	registryAuthName         = "gantry-acr-auth"
@@ -93,22 +31,15 @@ const (
 	registryAuthAudienceName = "gantry-acr-kubelet-token-audience"
 )
 
-// registryAuthNodePredicate enqueues a gantry re-reconcile on Node membership
-// changes for the Linux AKS Flex nodes, so the registry-auth plan reflects a
-// node joining or leaving the fleet even before its Machine registers.
-//
-// The UpdateFunc fires only when eligibility CHANGES (a node becomes or stops
-// being a Linux AKS Flex node), matching registryAuthNodeEvents. A status-only
-// update (NodeReady flaps, heartbeats, unrelated label churn) on an already
-// eligible node therefore does not enqueue the singleton fleet planner, which at
-// 10k nodes would otherwise turn every heartbeat into a whole-fleet pass. The
-// singleton request maps every event to one reconcile pass; the eligibility
-// check bounds it to the nodes the policy applies to.
+// registryAuthNodePredicate enqueues a gantry re-reconcile when a Linux AKS Flex
+// node joins or leaves the fleet, or reports a new registry-auth state in its
+// labels. A heartbeat or any other update on an eligible node does not enqueue
+// the singleton fleet pass, which at 10,000 nodes would otherwise run on every
+// heartbeat. The watch is metadata-only, so the operator never caches full
+// Node objects.
 func registryAuthNodePredicate() predicate.Predicate {
 	eligible := func(obj client.Object) bool {
-		node, ok := obj.(*corev1.Node)
-
-		return ok && registryAuthEligibleNode(node)
+		return obj != nil && registryAuthEligibleNode(obj)
 	}
 
 	return predicate.Funcs{
@@ -116,19 +47,32 @@ func registryAuthNodePredicate() predicate.Predicate {
 		DeleteFunc:  func(ev event.DeleteEvent) bool { return eligible(ev.Object) },
 		GenericFunc: func(ev event.GenericEvent) bool { return eligible(ev.Object) },
 		UpdateFunc: func(ev event.UpdateEvent) bool {
-			// Reconcile only when eligibility changes, so a status-only update
-			// on an already-eligible node is not amplified into a fleet pass.
-			return eligible(ev.ObjectOld) != eligible(ev.ObjectNew)
+			if eligible(ev.ObjectOld) != eligible(ev.ObjectNew) {
+				return true
+			}
+
+			return eligible(ev.ObjectNew) && registryAuthStatusChanged(ev.ObjectOld, ev.ObjectNew)
 		},
 	}
 }
 
-// planRegistryAuth delivers the node-auth policy to the agent on every eligible
-// Flex node by writing Machine.spec.registryAuth, and reads back the node-
-// reported Machine.Status.registryAuth condition to determine readiness. The
-// legacy gantry-acr-auth DaemonSet that installed the provider per node is
-// retired: the agent's isolation backend now owns the kubelet configuration, so
-// the operator no longer needs a DaemonSet (and avoids a per-node pod at scale).
+// registryAuthStatusChanged reports whether a node's registry-auth labels or
+// message changed.
+func registryAuthStatusChanged(oldNode, newNode client.Object) bool {
+	for _, key := range []string{registryauth.PolicyLabel, registryauth.StateLabel} {
+		if oldNode.GetLabels()[key] != newNode.GetLabels()[key] {
+			return true
+		}
+	}
+
+	return oldNode.GetAnnotations()[registryauth.MessageAnnotation] != newNode.GetAnnotations()[registryauth.MessageAnnotation]
+}
+
+// planRegistryAuth publishes the node policy that the agent on every Linux AKS
+// Flex node watches, and reads the agents' results back from the registry-auth
+// labels on the cached Flex nodes. Delivery costs one ConfigMap write per policy
+// change and readiness costs no API calls, whatever the fleet size. The legacy
+// gantry-acr-auth DaemonSet that installed the provider per node is retired.
 func planRegistryAuth(ctx context.Context, env *component.Env) ([]component.Operation, *component.Result, error) {
 	var source corev1.ConfigMap
 	if err := env.Client.Get(ctx, client.ObjectKey{Namespace: env.Namespace, Name: configName}, &source); apierrors.IsNotFound(err) {
@@ -147,14 +91,6 @@ func planRegistryAuth(ctx context.Context, env *component.Env) ([]component.Oper
 		return nil, nil, err
 	}
 
-	active := cfg.Mode == registryauth.IdentityBindingMode
-	policy := registryauth.PolicyFromConfig(cfg)
-
-	operations, machines, pending, err := planRegistryAuthMachines(ctx, env, policy, active)
-	if err != nil {
-		return nil, nil, err
-	}
-
 	// Retire the legacy per-node installer DaemonSet (and its ServiceAccount)
 	// once the agent path owns the configuration. The legacy ConfigMap marker
 	// and its RBAC/Lease are cleaned up alongside.
@@ -163,238 +99,164 @@ func planRegistryAuth(ctx context.Context, env *component.Env) ([]component.Oper
 		return nil, nil, err
 	}
 
-	operations = append(operations, cleanup...)
+	// Node agents have no setting for the operator's namespace, so they read
+	// the policy from the default one, and a managed policy published anywhere
+	// else would never reach them.
+	if cfg.PolicyID() != registryauth.ExternalPolicyID && env.Namespace != registryauth.PolicyNamespace {
+		res := component.NotReady("RegistryAuthNamespace", fmt.Sprintf(
+			"managed registry auth needs the operator in namespace %s, where node agents read the policy; it runs in %s",
+			registryauth.PolicyNamespace, env.Namespace))
 
-	return operations, registryAuthResult(machines, pending, policy, active), nil
-}
+		return cleanup, &res, nil
+	}
 
-// planRegistryAuthMachines writes the policy to every eligible Flex node's
-// Machine and returns the planned operations, the observed Machines, and the
-// eligible nodes that have no Machine, so the caller can read back the
-// node-reported readiness.
-func planRegistryAuthMachines(ctx context.Context, env *component.Env, policy *v1alpha3.RegistryAuthPolicy, active bool) ([]component.Operation, []v1alpha3.Machine, []string, error) {
 	nodes, err := eligibleFlexNodes(ctx, env)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, err
 	}
 
-	// Read the Machines once through the cached client (a single bounded List,
-	// not a live read per node) and associate each node with its Machine by
-	// NodeName. This is the 10k-node contract: observation is a single List of
-	// the watched kind plus an in-memory map, not N apiserver calls.
-	machinesList := &v1alpha3.MachineList{}
-	if err := env.Client.List(ctx, machinesList); err != nil {
-		return nil, nil, nil, fmt.Errorf("list Machines for registry-auth: %w", err)
+	operations, err := planRegistryAuthPublication(ctx, env, cfg, len(nodes))
+	if err != nil {
+		return nil, nil, err
 	}
 
-	byNode := make(map[string]*v1alpha3.Machine, len(machinesList.Items))
-	for i := range machinesList.Items {
-		m := &machinesList.Items[i]
-		byNode[m.NodeName()] = m
-	}
-
-	var (
-		operations   []component.Operation
-		machines     []v1alpha3.Machine
-		pendingNodes []string
-	)
-
-	gvk := v1alpha3.GroupVersion.WithKind("Machine")
-
-	for _, name := range nodes {
-		machine, ok := byNode[name]
-		if !ok {
-			// A node without a Machine has no agent that can apply the policy
-			// yet. It is returned as pending rather than silently skipped, so
-			// the readiness aggregation can report it for a managed policy.
-			pendingNodes = append(pendingNodes, name)
-
-			continue
-		}
-
-		machines = append(machines, *machine.DeepCopy())
-
-		if sameRegistryAuthPolicy(machine.Spec.RegistryAuth, policy) {
-			// The Machine already carries the desired policy; nothing to patch.
-			continue
-		}
-
-		desired := machine.DeepCopy()
-		desired.Spec.RegistryAuth = policy
-
-		// A typed read from the client drops TypeMeta, so restore the known
-		// Machine GVK before the executor can tell the object apart from any
-		// other cluster-scoped one.
-		base := component.ToUnstructured(machine)
-		base.SetGroupVersionKind(gvk)
-
-		object := component.ToUnstructured(desired)
-		object.SetGroupVersionKind(gvk)
-
-		operations = append(operations, component.Operation{
-			Kind:      component.OpMergePatch,
-			Component: "gantry",
-			Base:      base,
-			Object:    object,
-		})
-	}
-
-	return operations, machines, pendingNodes, nil
+	return append(operations, cleanup...), registryAuthResult(nodes, cfg.PolicyID()), nil
 }
 
-// eligibleFlexNodes returns the names of the Linux AKS Flex nodes the registry-
-// auth policy applies to, in sorted order.
-func eligibleFlexNodes(ctx context.Context, env *component.Env) ([]string, error) {
+// planRegistryAuthPublication publishes cfg as the node policy when its PolicyID
+// differs from the published one, with a restart window sized to the fleet.
+// Republishing an unchanged policy would restart nothing but would wake every
+// node, so it is skipped. The external policy is published only to replace a
+// managed one: nodes treat a missing policy as external, so an installation
+// that never enables managed authentication writes nothing.
+func planRegistryAuthPublication(ctx context.Context, env *component.Env, cfg registryauth.Config, nodes int) ([]component.Operation, error) {
+	var current corev1.ConfigMap
+
+	err := env.Client.Get(ctx, client.ObjectKey{Namespace: env.Namespace, Name: registryauth.PolicyConfigMapName}, &current)
+
+	switch {
+	case apierrors.IsNotFound(err):
+		if cfg.PolicyID() == registryauth.ExternalPolicyID {
+			return nil, nil
+		}
+	case err != nil:
+		return nil, fmt.Errorf("read published node policy: %w", err)
+	default:
+		published, err := registryauth.ParsePublication(current.Data[registryauth.PolicyKey])
+		if err == nil && published.Policy.PolicyID() == cfg.PolicyID() {
+			return nil, nil
+		}
+	}
+
+	data, err := json.Marshal(registryauth.Publication{
+		Policy:               cfg,
+		PublishedAt:          time.Now().UTC().Truncate(time.Second),
+		RestartWindowSeconds: int64(registryauth.RestartWindow(nodes) / time.Second),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("encode node policy: %w", err)
+	}
+
+	published := &corev1.ConfigMap{
+		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "ConfigMap"},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      registryauth.PolicyConfigMapName,
+			Namespace: env.Namespace,
+			Labels: map[string]string{
+				"app.kubernetes.io/name": registryauth.PolicyConfigMapName, "app.kubernetes.io/managed-by": installationManagerOperator,
+			},
+		},
+		Data: map[string]string{registryauth.PolicyKey: string(data)},
+	}
+
+	object := component.ToUnstructured(published)
+	object.SetGroupVersionKind(corev1.SchemeGroupVersion.WithKind("ConfigMap"))
+
+	return []component.Operation{{Kind: component.OpApply, Component: "gantry", Object: object}}, nil
+}
+
+// eligibleFlexNodes returns the metadata of the Linux AKS Flex nodes the
+// registry-auth policy applies to, sorted by name, from the operator's
+// metadata-only cache.
+func eligibleFlexNodes(ctx context.Context, env *component.Env) ([]metav1.PartialObjectMetadata, error) {
 	nodes := metav1.PartialObjectMetadataList{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "NodeList"}}
 	if err := env.Client.List(ctx, &nodes, client.MatchingLabels(RegistryAuthNodeSelector())); err != nil {
 		return nil, fmt.Errorf("read cached Linux Flex membership: %w", err)
 	}
 
-	names := make([]string, 0, len(nodes.Items))
+	eligible := make([]metav1.PartialObjectMetadata, 0, len(nodes.Items))
 	for i := range nodes.Items {
 		if registryAuthEligibleNode(&nodes.Items[i]) {
-			names = append(names, nodes.Items[i].Name)
+			eligible = append(eligible, nodes.Items[i])
 		}
 	}
 
-	sort.Strings(names)
+	sort.Slice(eligible, func(i, j int) bool { return eligible[i].Name < eligible[j].Name })
 
-	return names, nil
+	return eligible, nil
 }
 
-// sameRegistryAuthPolicy reports whether the Machine's current registry-auth
-// policy equals the desired one (both nil counts as a match).
-func sameRegistryAuthPolicy(a, b *v1alpha3.RegistryAuthPolicy) bool {
-	if a == nil && b == nil {
-		return true
-	}
+// registryAuthResult folds the registry-auth labels the agents report on their
+// Nodes into a component Result for the policy with this PolicyID. A node that
+// spent its restart budget makes it RegistryAuthFailed; a node that has not
+// applied the policy yet, or is retrying, makes it RegistryAuthInstalling. Under
+// a managed policy a node without labels has not reported, which includes a
+// node whose agent cannot apply the policy; under the external policy it has
+// nothing to undo.
+func registryAuthResult(nodes []metav1.PartialObjectMetadata, policyID string) *component.Result {
+	external := policyID == registryauth.ExternalPolicyID
 
-	if a == nil || b == nil {
-		return false
-	}
-
-	return *a == *b
-}
-
-// registryAuthResult reads back the node-reported RegistryAuth conditions on the
-// Machines and folds them into a component Result. Ready means, for every
-// Machine, that (a) the desired policy has actually been delivered to
-// Machine.spec.registryAuth (not merely planned as a patch), and (b) the agent
-// reports the expected healthy condition for the current policy: Configured for
-// a managed provider, External when authentication is left untouched, observed
-// at or after the current generation. A single failing node is reported as
-// NotReady with RegistryAuthFailed; a node still installing (no condition yet,
-// an unacknowledged generation, or an undelivered policy) is reported as NotReady
-// with RegistryAuthInstalling. An eligible node without a Machine has no agent
-// that can apply a policy: it blocks a managed policy, reported by name, and is
-// ignored for the external policy, which leaves its authentication untouched.
-// The aggregation is bounded to the node count: it does not fan out per-node
-// events on the control plane.
-func registryAuthResult(machines []v1alpha3.Machine, pending []string, policy *v1alpha3.RegistryAuthPolicy, active bool) *component.Result {
-	if !active {
-		pending = nil
-	}
-
-	if len(machines) == 0 && len(pending) == 0 {
+	if len(nodes) == 0 {
 		message := "no Linux AKS Flex nodes currently require registry-auth reconciliation; private pulls are unverified"
-		if active {
-			message = "managed ACR authentication is enabled but no agent-backed Flex nodes are present"
+		if !external {
+			message = "managed ACR authentication is enabled but no Linux AKS Flex nodes are present"
 		}
 
 		return &component.Result{Ready: true, Reason: component.ReasonReconciled, Message: message}
 	}
 
-	// The healthy reason the agent reports for each mode. A True condition with
-	// a different reason means the node is verified for a different policy than
-	// the one being delivered, which is not readiness for this intent.
-	wantReason := registryauth.ConditionReasonExternal
-	if active {
-		wantReason = registryauth.ConditionReasonConfigured
-	}
+	var (
+		failed, converging           int
+		firstFailed, firstConverging string
+	)
 
-	installing := 0
+	for i := range nodes {
+		node := &nodes[i]
 
-	var failures []string
+		switch registryauth.NodeOutcome(node.Labels, policyID) {
+		case registryauth.Failed:
+			if failed == 0 {
+				firstFailed = fmt.Sprintf("%s: %s", node.Name, node.Annotations[registryauth.MessageAnnotation])
+			}
 
-	for i := range machines {
-		m := &machines[i]
+			failed++
+		case registryauth.Converging:
+			if converging == 0 {
+				firstConverging = registryauth.ConvergingDetail(node.Name, node.Labels, node.Annotations, policyID)
+			}
 
-		cond := registryAuthCondition(m)
-
-		switch {
-		case cond == nil:
-			// No condition reported yet: the node is still installing.
-			installing++
-		case cond.Status == metav1.ConditionTrue &&
-			cond.Reason == wantReason &&
-			cond.ObservedGeneration >= m.Generation &&
-			sameRegistryAuthPolicy(m.Spec.RegistryAuth, policy):
-			// Healthy, verified by the agent, observed the current generation,
-			// for the exact policy being delivered, with the policy present on
-			// the spec (not merely planned as a patch).
-		case cond.Status == metav1.ConditionTrue:
-			// The condition is healthy but either observed before the current
-			// generation, reports a different reason, or the desired policy is
-			// not yet on the spec; the node has not acknowledged this policy yet.
-			installing++
-		case cond.Reason == registryauth.ConditionReasonRestartBudgetExhausted &&
-			cond.ObservedGeneration >= m.Generation &&
-			sameRegistryAuthPolicy(m.Spec.RegistryAuth, policy):
-			// A current-generation budget exhaustion for the policy actually
-			// delivered on the spec is a genuine failure: no retry is left for
-			// this policy. A failure current for a different (stale) spec is
-			// not authority for the policy being planned; it is still
-			// installing until the operator patches the new policy.
-			failures = append(failures, fmt.Sprintf("%s: %s (%s)", m.Name, cond.Reason, cond.Message))
-		default:
-			// A False condition that is not a current-generation budget
-			// exhaustion is the agent scheduling a bounded retry (backoff,
-			// apply, verify, ledger, budget-reset) or a stale verdict from a
-			// prior generation; the node is still converging, not failed.
-			installing++
+			converging++
+		case registryauth.Converged:
 		}
 	}
 
-	if len(failures) > 0 {
-		res := component.NotReady("RegistryAuthFailed", fmt.Sprintf("%d node(s) failed to configure the kubelet credential provider; first: %s", len(failures), failures[0]))
+	if failed > 0 {
+		res := component.NotReady("RegistryAuthFailed", fmt.Sprintf("%d node(s) failed to configure the kubelet credential provider; first: %s", failed, firstFailed))
 
 		return &res
 	}
 
-	if len(pending) > 0 {
-		message := fmt.Sprintf("%d Flex node(s) have no Unbounded Machine; managed registry auth needs a node agent that registers one, such as an AKS Flex Node agent with Unbounded registry-auth support; first: %s", len(pending), pending[0])
-		if installing > 0 {
-			message = fmt.Sprintf("%d node(s) are still reporting their registry-auth state, and %s", installing, message)
-		}
-
-		res := component.NotReady("RegistryAuthInstalling", message)
+	if converging > 0 {
+		res := component.NotReady("RegistryAuthInstalling", fmt.Sprintf("%d of %d node(s) have not applied the registry-auth policy yet; first: %s", converging, len(nodes), firstConverging))
 
 		return &res
 	}
 
-	if installing > 0 {
-		res := component.NotReady("RegistryAuthInstalling", fmt.Sprintf("%d node(s) are still reporting their registry-auth state", installing))
-
-		return &res
+	if !external {
+		return &component.Result{Ready: true, Reason: component.ReasonReconciled, Message: fmt.Sprintf("managed ACR credential provider configured and verified on %d node(s); private pulls and Gantry acceleration remain unverified", len(nodes))}
 	}
 
-	if active {
-		return &component.Result{Ready: true, Reason: component.ReasonReconciled, Message: fmt.Sprintf("managed ACR credential provider configured and verified on %d node(s); private pulls and Gantry acceleration remain unverified", len(machines))}
-	}
-
-	return &component.Result{Ready: true, Reason: component.ReasonReconciled, Message: fmt.Sprintf("operator-owned node authentication removed on %d node(s); registry authentication is externally managed", len(machines))}
-}
-
-// registryAuthCondition returns the node-reported RegistryAuth condition on a
-// Machine, or nil when it has not been reported yet.
-func registryAuthCondition(machine *v1alpha3.Machine) *metav1.Condition {
-	for i := range machine.Status.Conditions {
-		if machine.Status.Conditions[i].Type == v1alpha3.MachineConditionRegistryAuth {
-			return &machine.Status.Conditions[i]
-		}
-	}
-
-	return apimeta.FindStatusCondition(machine.Status.Conditions, v1alpha3.MachineConditionRegistryAuth)
+	return &component.Result{Ready: true, Reason: component.ReasonReconciled, Message: fmt.Sprintf("operator-owned node authentication removed on %d node(s); registry authentication is externally managed", len(nodes))}
 }
 
 // planRetireLegacyRegistryAuth deletes the operator-owned objects from the old

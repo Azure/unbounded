@@ -5,7 +5,15 @@ package registryauth
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"io"
 	"log/slog"
+	"math/big"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,46 +21,103 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
-	v1alpha3 "github.com/Azure/unbounded/api/machina/v1alpha3"
 	authpolicy "github.com/Azure/unbounded/internal/registryauth"
 	"github.com/Azure/unbounded/pkg/agent/config"
 	"github.com/Azure/unbounded/pkg/agent/goalstates"
 	"github.com/Azure/unbounded/pkg/agent/isolation"
 )
 
+func testCACert(t *testing.T) string {
+	t.Helper()
+
+	public, private, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+
+	template := &x509.Certificate{SerialNumber: big.NewInt(1), IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign}
+
+	der, err := x509.CreateCertificate(rand.Reader, template, template, public, private)
+	require.NoError(t, err)
+
+	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
+}
+
+func testManagedPolicy(t *testing.T) authpolicy.Config {
+	t.Helper()
+
+	return authpolicy.Config{
+		Mode: authpolicy.IdentityBindingMode, Registry: "myacr.azurecr.io",
+		ClientID: "11111111-2222-3333-4444-555555555555", TenantID: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+		SNIName: "proxy.example.com", ProxyAddress: "10.0.0.1", Audience: "api://AKSIdentityBinding", CACert: testCACert(t),
+	}
+}
+
+func policyConfigMap(t *testing.T, data string) *corev1.ConfigMap {
+	t.Helper()
+
+	return &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Namespace: authpolicy.PolicyNamespace, Name: authpolicy.PolicyConfigMapName},
+		Data:       map[string]string{authpolicy.PolicyKey: data},
+	}
+}
+
+func publicationJSON(t *testing.T, pub authpolicy.Publication) string {
+	t.Helper()
+
+	data, err := json.Marshal(pub)
+	require.NoError(t, err)
+
+	return string(data)
+}
+
+func newFakeClient(t *testing.T, objects ...client.Object) client.Client {
+	t.Helper()
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(scheme))
+
+	return fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).Build()
+}
+
 func TestDesiredRegistryAuth(t *testing.T) {
 	t.Parallel()
 
+	managed := testManagedPolicy(t)
+	managedPublication := authpolicy.Publication{Policy: managed, PublishedAt: time.Unix(1000, 0).UTC(), RestartWindowSeconds: 600}
+
 	tests := []struct {
-		name         string
-		spec         *v1alpha3.RegistryAuthPolicy
-		wantActive   bool
-		wantRegistry string
+		name       string
+		objects    []client.Object
+		wantErr    string
+		wantActive bool
+		wantID     string
 	}{
 		{
-			name:       "absent policy is external",
-			spec:       nil,
-			wantActive: false,
+			name:   "no published policy is external",
+			wantID: authpolicy.ExternalPolicyID,
 		},
 		{
-			name:       "external mode is external",
-			spec:       &v1alpha3.RegistryAuthPolicy{Mode: authpolicy.ExternalMode},
-			wantActive: false,
+			name:    "published external policy",
+			objects: []client.Object{policyConfigMap(t, publicationJSON(t, authpolicy.Publication{Policy: authpolicy.Config{Mode: authpolicy.ExternalMode}}))},
+			wantID:  authpolicy.ExternalPolicyID,
 		},
 		{
-			name: "identity binding is active",
-			spec: &v1alpha3.RegistryAuthPolicy{
-				Mode: authpolicy.IdentityBindingMode, Registry: "myacr.azurecr.io", ClientID: "a", TenantID: "b",
-				SNIName: "c", ProxyAddress: "d", Audience: "e", CACert: "f",
-			},
-			wantActive:   true,
-			wantRegistry: "myacr.azurecr.io",
+			name:       "published managed policy",
+			objects:    []client.Object{policyConfigMap(t, publicationJSON(t, managedPublication))},
+			wantActive: true,
+			wantID:     managed.PolicyID(),
 		},
 		{
-			name:       "unknown mode is external",
-			spec:       &v1alpha3.RegistryAuthPolicy{Mode: "bogus"},
-			wantActive: false,
+			name:    "damaged publication",
+			objects: []client.Object{policyConfigMap(t, "{")},
+			wantErr: "parse policy.json",
 		},
 	}
 
@@ -61,15 +126,95 @@ func TestDesiredRegistryAuth(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			got := desiredRegistryAuth(&v1alpha3.Machine{Spec: v1alpha3.MachineSpec{RegistryAuth: tc.spec}})
+			r := &registryAuthReconciler{nodeName: "flex-a", policyKey: policyKey, client: newFakeClient(t, tc.objects...)}
+
+			got, err := r.desiredRegistryAuth(t.Context())
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+
+				return
+			}
+
+			require.NoError(t, err)
 			require.Equal(t, tc.wantActive, got.active)
+			require.Equal(t, tc.wantID, got.policyID)
 
 			if tc.wantActive {
-				require.Equal(t, tc.wantRegistry, got.policy.Registry)
+				require.Equal(t, managed.Registry, got.policy.Registry)
 				require.NotEmpty(t, got.policyHash)
+				require.Equal(t, managedPublication.RestartAt("flex-a"), got.restartAt)
 			}
 		})
 	}
+}
+
+// A node reports on its own Node only when its state changes, and the external
+// policy leaves no labels behind.
+func TestWriteNodeStatus(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	c := newFakeClient(t, &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "flex-a", Labels: map[string]string{"keep": "me"}}})
+	r := &registryAuthReconciler{nodeName: "flex-a", client: c}
+
+	read := func() *corev1.Node {
+		var node corev1.Node
+		require.NoError(t, c.Get(ctx, client.ObjectKey{Name: "flex-a"}, &node))
+
+		return &node
+	}
+
+	require.NoError(t, r.writeNodeStatus(ctx, statusLabels("abc", authpolicy.StatePending), "RestartFailed: boom"))
+
+	node := read()
+	require.Equal(t, "abc", node.Labels[authpolicy.PolicyLabel])
+	require.Equal(t, string(authpolicy.StatePending), node.Labels[authpolicy.StateLabel])
+	require.Equal(t, "RestartFailed: boom", node.Annotations[authpolicy.MessageAnnotation])
+
+	version := node.ResourceVersion
+
+	require.NoError(t, r.writeNodeStatus(ctx, statusLabels("abc", authpolicy.StatePending), "RestartFailed: boom"))
+	require.Equal(t, version, read().ResourceVersion, "an unchanged status must not write the Node")
+
+	require.NoError(t, r.writeNodeStatus(ctx, statusLabels("abc", authpolicy.StateConfigured), ""))
+
+	node = read()
+	require.Equal(t, string(authpolicy.StateConfigured), node.Labels[authpolicy.StateLabel])
+	require.NotContains(t, node.Annotations, authpolicy.MessageAnnotation)
+
+	require.NoError(t, r.writeNodeStatus(ctx, statusLabels("abc", authpolicy.StatePending), strings.Repeat("x", 2*maxStatusMessage)))
+	require.Len(t, read().Annotations[authpolicy.MessageAnnotation], maxStatusMessage)
+
+	require.NoError(t, r.writeNodeStatus(ctx, nil, ""))
+
+	node = read()
+	require.NotContains(t, node.Labels, authpolicy.PolicyLabel)
+	require.NotContains(t, node.Labels, authpolicy.StateLabel)
+	require.NotContains(t, node.Annotations, authpolicy.MessageAnnotation)
+	require.Equal(t, "me", node.Labels["keep"])
+}
+
+// The first kubelet restart for a policy waits for the node's turn in the
+// fleet's restart window without charging the budget; a retry keeps its own
+// backoff.
+func TestBoundedRestartWaitsForNodeTurn(t *testing.T) {
+	t.Parallel()
+
+	r := &registryAuthReconciler{stateDir: t.TempDir()}
+	active := &Active{Name: "kube1"}
+	desired := registryAuthActivePolicy{active: true, policyHash: "h", restartAt: time.Now().Add(time.Hour)}
+
+	err := r.boundedRestartKubelet(t.Context(), active, desired)
+	wait, ok := restartSpreadWait(err)
+	require.True(t, ok, "the first restart must wait for the node's turn: %v", err)
+	require.InDelta(t, time.Hour.Seconds(), wait.Seconds(), 5)
+
+	budget, err := loadRegistryAuthBudget(r.stateDir, "kube1")
+	require.NoError(t, err)
+	require.Zero(t, budget.Attempts, "waiting for the turn must not charge the restart budget")
+
+	require.NoError(t, saveRegistryAuthBudget(r.stateDir, "kube1", &registryAuthBudget{PolicyHash: "h", Attempts: 1, LastAttempt: time.Now()}))
+	require.True(t, isBackoffPending(r.boundedRestartKubelet(t.Context(), active, desired)))
 }
 
 func TestRegistryAuthPolicyHashStable(t *testing.T) {
@@ -146,16 +291,19 @@ func TestPendingWorkRecordRoundTrip(t *testing.T) {
 func TestRegistryAuthFailureOutcome(t *testing.T) {
 	t.Parallel()
 
-	reason, message, after := registryAuthFailureOutcome("", &registryAuthBudgetExhausted{budget: &registryAuthBudget{Attempts: registryAuthMaxAttempts}})
+	state, reason, message, after := registryAuthFailureOutcome(&registryAuthBudgetExhausted{budget: &registryAuthBudget{Attempts: registryAuthMaxAttempts}})
+	require.Equal(t, authpolicy.StateFailed, state)
 	require.Equal(t, "RestartBudgetExhausted", reason)
 	require.Contains(t, message, "exhausted")
 	require.Equal(t, time.Duration(0), after)
 
-	reason, _, after = registryAuthFailureOutcome("", &registryAuthBackoffPending{wait: 5 * time.Minute})
+	state, reason, _, after = registryAuthFailureOutcome(&registryAuthBackoffPending{wait: 5 * time.Minute})
+	require.Equal(t, authpolicy.StatePending, state)
 	require.Equal(t, "RestartBackoff", reason)
 	require.Equal(t, 5*time.Minute, after)
 
-	reason, _, after = registryAuthFailureOutcome("", os.ErrInvalid)
+	state, reason, _, after = registryAuthFailureOutcome(os.ErrInvalid)
+	require.Equal(t, authpolicy.StatePending, state)
 	require.Equal(t, "RestartFailed", reason)
 	require.Equal(t, registryAuthRequeue, after)
 }
@@ -369,6 +517,61 @@ func TestApplyProviderToNodeConfigRoundtrip(t *testing.T) {
 	after, err := os.ReadFile(path)
 	require.NoError(t, err)
 	require.Equal(t, before, after, "rejected attach must not modify the drop-in")
+}
+
+// The drop-in is rewritten only when its provider flags must change, so an
+// agent-only upgrade that renders the node config differently restarts no
+// kubelet.
+func TestApplyProviderToNodeConfigLeavesCurrentDropIn(t *testing.T) {
+	t.Parallel()
+
+	gs := &goalstates.MachineGoalState{
+		NodeStart: &goalstates.NodeStart{NodeName: "node1", Kubelet: goalstates.Kubelet{NodeIP: "10.0.0.5"}},
+	}
+	managed := &authpolicy.Config{Mode: authpolicy.IdentityBindingMode}
+	withFlags := "[Service]\nEnvironment=\"OLD=1 " + strings.Join(registryAuthProviderFlags(), " ") + "\"\n"
+	withoutFlags := "[Service]\nEnvironment=\"OLD=1\"\n"
+
+	tests := []struct {
+		name        string
+		existing    string
+		policy      *authpolicy.Config
+		wantChanged bool
+	}{
+		{name: "external keeps a drop-in without managed flags", existing: withoutFlags},
+		{name: "managed keeps a drop-in with managed flags", existing: withFlags, policy: managed},
+		{name: "managed rewrites a drop-in without managed flags", existing: withoutFlags, policy: managed, wantChanged: true},
+		{name: "external rewrites a drop-in with managed flags", existing: withFlags, wantChanged: true},
+	}
+
+	for i := range tests {
+		tc := tests[i]
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			root, err := isolation.NewDirRoot("slot1", t.TempDir())
+			require.NoError(t, err)
+
+			path := registryAuthNodeConfigDropIn(root, isolation.ModeNSpawn)
+			require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+			require.NoError(t, os.WriteFile(path, []byte(tc.existing), 0o644))
+
+			changed, err := applyProviderToNodeConfig(root, isolation.ModeNSpawn, nil, gs, tc.policy)
+			require.NoError(t, err)
+			require.Equal(t, tc.wantChanged, changed)
+
+			data, err := os.ReadFile(path)
+			require.NoError(t, err)
+
+			if !tc.wantChanged {
+				require.Equal(t, tc.existing, string(data))
+
+				return
+			}
+
+			require.Equal(t, tc.policy != nil, hasManagedProviderFlags(data))
+		})
+	}
 }
 
 // The token proxy CA path is shared with other node tooling, so the agent
@@ -602,8 +805,8 @@ func TestVerifyKubeletExternalSplitFormIsRegression(t *testing.T) {
 	}
 
 	r := &registryAuthReconciler{
-		log:         slog.New(slog.NewTextHandler(os.Stderr, nil)),
-		machineName: "test-machine",
+		log:      slog.New(slog.NewTextHandler(os.Stderr, nil)),
+		nodeName: "test-machine",
 		executors: Executors{
 			isolation.ModeNSpawn: func(*slog.Logger, *config.AgentConfig) Executor {
 				return backend
@@ -622,4 +825,45 @@ func TestVerifyKubeletExternalSplitFormIsRegression(t *testing.T) {
 	ready, err := r.verifyKubelet(context.Background(), active, desired)
 	require.NoError(t, err)
 	require.False(t, ready, "verifyKubelet must reject external acknowledgment when split-form managed flags are in the running kubelet argv")
+}
+
+// scriptedReader answers Get with errs in order, repeating the last one.
+type scriptedReader struct {
+	client.Reader
+	errs  []error
+	calls int
+}
+
+func (s *scriptedReader) Get(context.Context, client.ObjectKey, client.Object, ...client.GetOption) error {
+	err := s.errs[min(s.calls, len(s.errs)-1)]
+	s.calls++
+
+	return err
+}
+
+// A node that may not read the policy, as in a cluster without Unbounded, keeps
+// waiting without starting its controller, and starts once access appears.
+func TestWaitForPolicyAccess(t *testing.T) {
+	t.Parallel()
+
+	resource := schema.GroupResource{Resource: "configmaps"}
+	forbidden := apierrors.NewForbidden(resource, authpolicy.PolicyConfigMapName, errors.New("denied"))
+	notFound := apierrors.NewNotFound(resource, authpolicy.PolicyConfigMapName)
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	reader := &scriptedReader{errs: []error{forbidden, forbidden, notFound}}
+	require.True(t, waitForPolicyAccess(t.Context(), log, reader, time.Millisecond, time.Millisecond))
+	require.Equal(t, 3, reader.calls)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer cancel()
+
+	require.False(t, waitForPolicyAccess(ctx, log, &scriptedReader{errs: []error{forbidden}}, time.Millisecond, time.Millisecond))
+
+	for _, node := range []string{"flex-a", "flex-b"} {
+		wait := staggered(accessRecheck, node)
+		require.GreaterOrEqual(t, wait, accessRecheck*3/4)
+		require.Less(t, wait, accessRecheck*5/4)
+		require.Equal(t, wait, staggered(accessRecheck, node))
+	}
 }

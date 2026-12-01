@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -162,6 +163,14 @@ func applyProviderToNodeConfig(root isolation.NodeRoot, mode isolation.Mode, act
 		}
 	}
 
+	// Rewrite the drop-in only when its provider flags must change. Re-rendering
+	// an otherwise current drop-in would carry a newer node-config template to
+	// the kubelet, and restart it, on an agent-only upgrade; the agent's own
+	// reprovisioning owns that change.
+	if existing, err := os.ReadFile(path); err == nil && hasManagedProviderFlags(existing) == (policy != nil) {
+		return false, nil
+	}
+
 	rendered, err := nodestart.RenderNodeConfigDropIn(&kubelet, gs.NodeStart.NodeName, kubelet.NodeIP)
 	if err != nil {
 		return false, fmt.Errorf("render node-config drop-in: %w", err)
@@ -177,6 +186,18 @@ func managedRegistryAuthProvider() *goalstates.ImageCredentialProvider {
 		ConfigPath: goalstates.RegistryAuthCredentialConfigPath,
 		BinDir:     goalstates.RegistryAuthProviderBinDir,
 	}
+}
+
+// hasManagedProviderFlags reports whether a rendered drop-in carries both
+// managed provider flags.
+func hasManagedProviderFlags(dropIn []byte) bool {
+	for _, flag := range registryAuthProviderFlags() {
+		if !strings.Contains(string(dropIn), flag) {
+			return false
+		}
+	}
+
+	return true
 }
 
 // installProxyCA places the policy's token proxy CA where the stock provider
@@ -492,16 +513,37 @@ func (b *registryAuthBackoffPending) Error() string {
 	return fmt.Sprintf("registry-auth restart backoff pending for %s", b.wait)
 }
 
-// registryAuthFailureOutcome maps a bounded-restart error to the condition
-// reason, message, and requeue delay.
-func registryAuthFailureOutcome(_ string, err error) (reason, message string, after time.Duration) {
+// registryAuthRestartSpread is returned while the node waits for its turn in the
+// fleet's restart window before its first kubelet restart for a policy.
+type registryAuthRestartSpread struct {
+	wait time.Duration
+}
+
+func (s *registryAuthRestartSpread) Error() string {
+	return fmt.Sprintf("waiting %s for this node's turn to restart its kubelet", s.wait)
+}
+
+// restartSpreadWait reports how long the node still waits for its restart turn.
+func restartSpreadWait(err error) (time.Duration, bool) {
+	var spread *registryAuthRestartSpread
+	if !errors.As(err, &spread) {
+		return 0, false
+	}
+
+	return spread.wait, true
+}
+
+// registryAuthFailureOutcome maps a bounded-restart error to the node state,
+// the reason, the message, and the requeue delay. Only an exhausted budget is
+// terminal.
+func registryAuthFailureOutcome(err error) (state authpolicy.State, reason, message string, after time.Duration) {
 	switch {
 	case isBackoffPending(err):
-		return "RestartBackoff", "waiting out the bounded-restart backoff after a failed kubelet restart", backoffWait(err)
+		return authpolicy.StatePending, "RestartBackoff", "waiting out the bounded-restart backoff after a failed kubelet restart", backoffWait(err)
 	case isBudgetExhausted(err):
-		return authpolicy.ConditionReasonRestartBudgetExhausted, err.Error(), 0
+		return authpolicy.StateFailed, "RestartBudgetExhausted", err.Error(), 0
 	default:
-		return "RestartFailed", err.Error(), registryAuthRequeue
+		return authpolicy.StatePending, "RestartFailed", err.Error(), registryAuthRequeue
 	}
 }
 

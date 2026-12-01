@@ -6,20 +6,20 @@ package registryauth
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"time"
 
-	apimeta "k8s.io/apimachinery/pkg/api/meta"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
-	v1alpha3 "github.com/Azure/unbounded/api/machina/v1alpha3"
 	authpolicy "github.com/Azure/unbounded/internal/registryauth"
 	"github.com/Azure/unbounded/pkg/agent/goalstates"
 	"github.com/Azure/unbounded/pkg/agent/isolation"
@@ -62,12 +62,14 @@ type registryAuthBudget struct {
 }
 
 // registryAuthReconciler configures the kubelet's image credential provider per
-// the operator-managed Machine.spec.registryAuth policy, verifies the kubelet
-// actually picked up the flags, restarts the kubelet (bounded) when the policy
-// changes, and reports the outcome in Machine.Status.conditions (RegistryAuth).
+// the policy the operator publishes in the policy ConfigMap, verifies the
+// kubelet actually picked up the flags, restarts the kubelet (bounded, at this
+// node's turn in the fleet's restart window) when the policy changes, and
+// reports the outcome in labels on the local Node.
 type registryAuthReconciler struct {
-	log         *slog.Logger
-	machineName string
+	log       *slog.Logger
+	nodeName  string
+	policyKey types.NamespacedName
 
 	// active returns the currently active node slot and its applied
 	// configuration.
@@ -75,7 +77,8 @@ type registryAuthReconciler struct {
 	// executors runs commands in the node stack of every isolation mode the
 	// host agent can operate.
 	executors Executors
-	// client writes the Machine status condition.
+	// client reads the policy ConfigMap and the local Node, and patches the
+	// Node's registry-auth labels.
 	client client.Client
 	// stateDir holds the per-slot restart budget and pending-work ledgers.
 	stateDir string
@@ -83,60 +86,68 @@ type registryAuthReconciler struct {
 	ready func() bool
 }
 
-// registryAuthActivePolicy reports the desired registry-auth policy for the
-// machine. active is true when a managed provider should be configured; policy
-// is the full policy (set only when active).
+// registryAuthActivePolicy is the published policy as this node applies it.
+// active is true when a managed provider should be configured; policy and
+// policyHash are set only then.
 type registryAuthActivePolicy struct {
 	active     bool
 	policy     authpolicy.Config
 	policyHash string
+	// policyID names the policy in the Node's registry-auth labels.
+	policyID string
+	// restartAt is when this node may first restart its kubelet for the
+	// policy.
+	restartAt time.Time
 }
 
-func desiredRegistryAuth(machine *v1alpha3.Machine) registryAuthActivePolicy {
-	p := registryAuthActivePolicy{}
+// desiredRegistryAuth reads the published policy. A missing policy ConfigMap is
+// the external policy.
+func (r *registryAuthReconciler) desiredRegistryAuth(ctx context.Context) (registryAuthActivePolicy, error) {
+	var cm corev1.ConfigMap
 
-	spec := machine.Spec.RegistryAuth
-	if spec == nil || spec.Mode == "" || spec.Mode == authpolicy.ExternalMode {
-		return p
+	err := r.client.Get(ctx, r.policyKey, &cm)
+	if apierrors.IsNotFound(err) {
+		return desiredFromPublication(authpolicy.Publication{Policy: authpolicy.Config{Mode: authpolicy.ExternalMode}}, r.nodeName), nil
 	}
 
-	policy := authpolicy.Config{
-		Mode:         spec.Mode,
-		Registry:     spec.Registry,
-		ClientID:     spec.ClientID,
-		TenantID:     spec.TenantID,
-		SNIName:      spec.SNIName,
-		ProxyAddress: spec.ProxyAddress,
-		Audience:     spec.Audience,
-		CACert:       spec.CACert,
+	if err != nil {
+		return registryAuthActivePolicy{}, fmt.Errorf("get policy ConfigMap %s: %w", r.policyKey, err)
 	}
 
-	if policy.Mode != authpolicy.IdentityBindingMode {
-		// An unknown mode is treated as external: the kubelet's authentication
-		// is left untouched rather than configured with a half-known policy.
+	pub, err := authpolicy.ParsePublication(cm.Data[authpolicy.PolicyKey])
+	if err != nil {
+		return registryAuthActivePolicy{}, err
+	}
+
+	return desiredFromPublication(pub, r.nodeName), nil
+}
+
+func desiredFromPublication(pub authpolicy.Publication, nodeName string) registryAuthActivePolicy {
+	p := registryAuthActivePolicy{policyID: pub.Policy.PolicyID(), restartAt: pub.RestartAt(nodeName)}
+	if pub.Policy.Mode != authpolicy.IdentityBindingMode {
 		return p
 	}
 
 	p.active = true
-	p.policy = policy
-	p.policyHash = registryAuthPolicyHash(policy)
+	p.policy = pub.Policy
+	p.policyHash = registryAuthPolicyHash(pub.Policy)
 
 	return p
 }
 
-// ReconcileRegistryAuth brings the kubelet's credential provider to the desired
-// state described by the machine's spec.registryAuth.
+// ReconcileRegistryAuth brings the kubelet's credential provider to the
+// published policy and reports the result in labels on the local Node.
 func (r *registryAuthReconciler) ReconcileRegistryAuth(ctx context.Context) (reconcile.Result, error) {
 	if r.ready != nil && !r.ready() {
 		return reconcile.Result{RequeueAfter: registryAuthNotReadyRequeue}, nil
 	}
 
-	machine, err := getMachine(ctx, r.client, r.machineName)
+	// The operator validates the policy before publishing it, so an error here
+	// is a read failure or a damaged publication. The node is left as it is.
+	desired, err := r.desiredRegistryAuth(ctx)
 	if err != nil {
 		return reconcile.Result{}, err
 	}
-
-	desired := desiredRegistryAuth(machine)
 
 	active, err := r.active(r.log)
 	if err != nil {
@@ -164,54 +175,40 @@ func (r *registryAuthReconciler) ReconcileRegistryAuth(ctx context.Context) (rec
 	if err != nil {
 		// A placement or reload failure is reported and retried on the normal
 		// requeue.
-		if werr := r.writeCondition(ctx, machine, false, "ApplyFailed", err.Error()); werr != nil {
-			r.log.Warn("write registry-auth condition failed", "error", werr)
-		}
-
-		return reconcile.Result{RequeueAfter: registryAuthRequeue}, nil
+		return r.reportRetry(ctx, desired, authpolicy.StatePending, "ApplyFailed", err.Error(), registryAuthRequeue)
 	}
 
 	if pending.restart {
 		if err := r.boundedRestartKubelet(ctx, active, desired); err != nil {
+			if wait, ok := restartSpreadWait(err); ok {
+				// Waiting for this node's turn in the fleet's restart window is
+				// not worth a Node write on every node.
+				return reconcile.Result{RequeueAfter: wait}, nil
+			}
+
 			// The restart (or its verification) failed. The budget already
 			// recorded the charge and any backoff; report the failure reason
-			// and retry after the backoff. Exhaustion alone never marks the
-			// condition healthy.
-			reason, message, after := registryAuthFailureOutcome(desired.policyHash, err)
-			if werr := r.writeCondition(ctx, machine, false, reason, message); werr != nil {
-				r.log.Warn("write registry-auth condition failed", "error", werr)
-			}
+			// and retry after the backoff. Exhaustion alone never reports the
+			// node healthy.
+			state, reason, message, after := registryAuthFailureOutcome(err)
 
-			if after > 0 {
-				return reconcile.Result{RequeueAfter: after}, nil
-			}
-
-			return reconcile.Result{RequeueAfter: registryAuthRequeue}, nil
+			return r.reportRetry(ctx, desired, state, reason, message, after)
 		}
 	}
 
 	// The policy is applied (or there is nothing to apply). Verify the kubelet
-	// is running the expected flags before reporting the condition healthy.
+	// is running the expected flags before reporting the node healthy.
 	verified, err := r.verifyKubelet(ctx, active, desired)
 	if err != nil {
-		if werr := r.writeCondition(ctx, machine, false, "VerifyFailed", err.Error()); werr != nil {
-			r.log.Warn("write registry-auth condition failed", "error", werr)
-		}
-
-		return reconcile.Result{RequeueAfter: registryAuthRequeue}, nil
+		return r.reportRetry(ctx, desired, authpolicy.StatePending, "VerifyFailed", err.Error(), registryAuthRequeue)
 	}
 
 	if !verified {
 		// The kubelet is not running the expected flags. If the pending work is
 		// still set, the next pass retries the bounded restart; once the budget
-		// is exhausted the condition stays failing rather than flipping to
-		// healthy.
-		message := "kubelet is not running the expected image credential provider flags"
-		if werr := r.writeCondition(ctx, machine, false, "VerificationFailed", message); werr != nil {
-			r.log.Warn("write registry-auth condition failed", "error", werr)
-		}
-
-		return reconcile.Result{RequeueAfter: registryAuthRequeue}, nil
+		// is exhausted the node stays failing rather than flipping to healthy.
+		return r.reportRetry(ctx, desired, authpolicy.StatePending, "VerificationFailed",
+			"kubelet is not running the expected image credential provider flags", registryAuthRequeue)
 	}
 
 	// The policy is verified healthy. Record the verified revision in the
@@ -224,19 +221,17 @@ func (r *registryAuthReconciler) ReconcileRegistryAuth(ctx context.Context) (rec
 	// failed durability transition therefore must not produce a healthy
 	// success; it is reported as a failure and retried.
 	if err := r.clearPendingWork(active.Name, desired.policyHash); err != nil {
-		if werr := r.writeCondition(ctx, machine, false, "LedgerWriteFailed", "verified registry-auth ledger could not be durably recorded"); werr != nil {
-			r.log.Warn("write registry-auth condition failed", "error", werr)
-		}
+		result, reportErr := r.reportRetry(ctx, desired, authpolicy.StatePending, "LedgerWriteFailed",
+			"verified registry-auth ledger could not be durably recorded", registryAuthRequeue)
 
-		return reconcile.Result{RequeueAfter: registryAuthRequeue}, fmt.Errorf("clear registry-auth pending work: %w", err)
+		return result, errors.Join(fmt.Errorf("clear registry-auth pending work: %w", err), reportErr)
 	}
 
 	if err := r.resetBudget(active.Name, desired.policyHash); err != nil {
-		if werr := r.writeCondition(ctx, machine, false, "BudgetResetFailed", "registry-auth restart budget could not be durably reset"); werr != nil {
-			r.log.Warn("write registry-auth condition failed", "error", werr)
-		}
+		result, reportErr := r.reportRetry(ctx, desired, authpolicy.StatePending, "BudgetResetFailed",
+			"registry-auth restart budget could not be durably reset", registryAuthRequeue)
 
-		return reconcile.Result{RequeueAfter: registryAuthRequeue}, fmt.Errorf("reset registry-auth budget: %w", err)
+		return result, errors.Join(fmt.Errorf("reset registry-auth budget: %w", err), reportErr)
 	}
 
 	if !desired.active {
@@ -244,27 +239,40 @@ func (r *registryAuthReconciler) ReconcileRegistryAuth(ctx context.Context) (rec
 		// the token proxy CA it read can go. This runs after the ledgers are
 		// cleared, so a failure here never owes a kubelet restart.
 		if err := releaseProxyCA(gs.NodeStart.Root()); err != nil {
-			if werr := r.writeCondition(ctx, machine, false, "ApplyFailed", fmt.Sprintf("remove token proxy CA: %v", err)); werr != nil {
-				r.log.Warn("write registry-auth condition failed", "error", werr)
-			}
-
-			return reconcile.Result{RequeueAfter: registryAuthRequeue}, nil
+			return r.reportRetry(ctx, desired, authpolicy.StatePending, "ApplyFailed",
+				fmt.Sprintf("remove token proxy CA: %v", err), registryAuthRequeue)
 		}
+
+		// A node without registry-auth labels has nothing to undo. Removing
+		// them, rather than recording External, keeps a node that never ran a
+		// managed policy free of Node writes.
+		if err := r.writeNodeStatus(ctx, nil, ""); err != nil {
+			return reconcile.Result{}, err
+		}
+
+		return reconcile.Result{RequeueAfter: registryAuthRequeue}, nil
 	}
 
-	// The healthy condition reasons match the API contract: "Configured" for an
-	// active, verified managed provider, and "External" when the policy leaves
-	// the kubelet's authentication untouched.
-	reason := authpolicy.ConditionReasonExternal
-	if desired.active {
-		reason = authpolicy.ConditionReasonConfigured
-	}
-
-	if err := r.writeCondition(ctx, machine, true, reason, registryAuthHealthMessage(desired)); err != nil {
+	if err := r.writeNodeStatus(ctx, statusLabels(desired.policyID, authpolicy.StateConfigured), ""); err != nil {
 		return reconcile.Result{}, err
 	}
 
 	return reconcile.Result{RequeueAfter: registryAuthRequeue}, nil
+}
+
+// reportRetry records a Pending or Failed state for the policy on the local
+// Node and schedules the next pass. A failed write is only logged: the next
+// pass writes it again.
+func (r *registryAuthReconciler) reportRetry(ctx context.Context, desired registryAuthActivePolicy, state authpolicy.State, reason, message string, after time.Duration) (reconcile.Result, error) {
+	if err := r.writeNodeStatus(ctx, statusLabels(desired.policyID, state), reason+": "+message); err != nil {
+		r.log.Warn("write registry-auth node status failed", "error", err)
+	}
+
+	if after <= 0 {
+		after = registryAuthRequeue
+	}
+
+	return reconcile.Result{RequeueAfter: after}, nil
 }
 
 // pendingWorkResult reports the durable work state after a pass applied the
@@ -493,6 +501,15 @@ func (r *registryAuthReconciler) boundedRestartKubelet(ctx context.Context, acti
 		budget = &registryAuthBudget{PolicyHash: desired.policyHash}
 	}
 
+	// The first restart for a policy waits for this node's turn, so the fleet
+	// restarts its kubelets over the published window rather than all at once.
+	// Retries keep their own backoff.
+	if budget.Attempts == 0 {
+		if wait := time.Until(desired.restartAt); wait > 0 {
+			return &registryAuthRestartSpread{wait: wait}
+		}
+	}
+
 	if budget.Attempts >= registryAuthMaxAttempts {
 		return &registryAuthBudgetExhausted{budget: budget}
 	}
@@ -621,31 +638,68 @@ func (r *registryAuthReconciler) verifyKubelet(ctx context.Context, active *Acti
 	return registryAuthEffectiveManagedFlags(argv), nil
 }
 
-// writeCondition publishes the RegistryAuth condition on the Machine status.
-func (r *registryAuthReconciler) writeCondition(ctx context.Context, machine *v1alpha3.Machine, ready bool, reason, message string) error {
-	status := metav1.ConditionTrue
-	if !ready {
-		status = metav1.ConditionFalse
-	}
+// maxStatusMessage bounds the Node annotation explaining a Pending or Failed
+// state.
+const maxStatusMessage = 512
 
-	apimeta.SetStatusCondition(&machine.Status.Conditions, metav1.Condition{
-		Type:               v1alpha3.MachineConditionRegistryAuth,
-		Status:             status,
-		Reason:             reason,
-		Message:            message,
-		ObservedGeneration: machine.Generation,
-	})
-
-	return r.client.Status().Update(ctx, machine)
+// statusLabels are the registry-auth Node labels for a state of a policy.
+func statusLabels(policyID string, state authpolicy.State) map[string]string {
+	return map[string]string{authpolicy.PolicyLabel: policyID, authpolicy.StateLabel: string(state)}
 }
 
-// registryAuthHealthMessage is the condition message for a healthy policy.
-func registryAuthHealthMessage(desired registryAuthActivePolicy) string {
-	if !desired.active {
-		return "registry auth is external; the kubelet's authentication is untouched"
+// writeNodeStatus sets the local Node's registry-auth labels to want and its
+// message annotation to message, removing any that are empty. It reads the Node
+// from the cache and patches only when something changes, so a steady node
+// costs no writes.
+func (r *registryAuthReconciler) writeNodeStatus(ctx context.Context, want map[string]string, message string) error {
+	var node corev1.Node
+	if err := r.client.Get(ctx, client.ObjectKey{Name: r.nodeName}, &node); err != nil {
+		return fmt.Errorf("get Node %s: %w", r.nodeName, err)
 	}
 
-	return fmt.Sprintf("managed ACR credential provider configured and verified for registry %s", desired.policy.Registry)
+	if len(message) > maxStatusMessage {
+		message = message[:maxStatusMessage]
+	}
+
+	base := node.DeepCopy()
+	changed := setOrDelete(&node.Labels, authpolicy.PolicyLabel, want[authpolicy.PolicyLabel])
+	changed = setOrDelete(&node.Labels, authpolicy.StateLabel, want[authpolicy.StateLabel]) || changed
+	changed = setOrDelete(&node.Annotations, authpolicy.MessageAnnotation, message) || changed
+
+	if !changed {
+		return nil
+	}
+
+	if err := r.client.Patch(ctx, &node, client.MergeFrom(base)); err != nil {
+		return fmt.Errorf("patch Node %s registry-auth status: %w", r.nodeName, err)
+	}
+
+	return nil
+}
+
+// setOrDelete sets key to value in *m, or deletes it when value is empty, and
+// reports whether *m changed.
+func setOrDelete(m *map[string]string, key, value string) bool {
+	current, ok := (*m)[key]
+
+	switch {
+	case value == "" && !ok:
+		return false
+	case value == "":
+		delete(*m, key)
+
+		return true
+	case ok && current == value:
+		return false
+	}
+
+	if *m == nil {
+		*m = map[string]string{}
+	}
+
+	(*m)[key] = value
+
+	return true
 }
 
 // backendFor returns the isolation backend for the active machine's mode.
@@ -660,7 +714,7 @@ func (r *registryAuthReconciler) backendFor(active *Active) (Executor, error) {
 
 // registryAuthControllerAdapter adapts the registry-auth reconciler to the
 // controller-runtime Reconciler interface, ignoring the request's identity
-// (the agent operates exactly one Machine, named by the reconciler).
+// (the agent follows exactly one policy ConfigMap).
 type registryAuthControllerAdapter struct {
 	r *registryAuthReconciler
 }
@@ -669,46 +723,11 @@ func (a *registryAuthControllerAdapter) Reconcile(ctx context.Context, _ reconci
 	return a.r.ReconcileRegistryAuth(ctx)
 }
 
-// registryAuthPredicate enqueues on Machine create and on spec.registryAuth
-// changes. It does not enqueue on status changes, so the condition this
-// reconciler writes does not trigger a self-requeue loop.
-func registryAuthPredicate(machineName string) predicate.Predicate {
-	return predicate.Funcs{
-		CreateFunc: func(e event.CreateEvent) bool {
-			return e.Object.GetName() == machineName
-		},
-		DeleteFunc: func(event.DeleteEvent) bool { return false },
-		GenericFunc: func(e event.GenericEvent) bool {
-			return e.Object.GetName() == machineName
-		},
-		UpdateFunc: func(e event.UpdateEvent) bool {
-			if e.ObjectNew.GetName() != machineName {
-				return false
-			}
-
-			oldMachine, ok := e.ObjectOld.(*v1alpha3.Machine)
-			if !ok {
-				return true
-			}
-
-			newMachine, ok := e.ObjectNew.(*v1alpha3.Machine)
-			if !ok {
-				return true
-			}
-
-			return !registryAuthSpecEqual(oldMachine.Spec.RegistryAuth, newMachine.Spec.RegistryAuth)
-		},
-	}
-}
-
-func registryAuthSpecEqual(a, b *v1alpha3.RegistryAuthPolicy) bool {
-	if a == nil && b == nil {
-		return true
-	}
-
-	if a == nil || b == nil {
-		return false
-	}
-
-	return *a == *b
+// policyPredicate admits only the policy ConfigMap. The operator rewrites it
+// only when the policy changes, and deleting it reverts nodes to the external
+// policy, so every event is worth a pass.
+func policyPredicate() predicate.Predicate {
+	return predicate.NewPredicateFuncs(func(obj client.Object) bool {
+		return obj.GetNamespace() == policyKey.Namespace && obj.GetName() == policyKey.Name
+	})
 }

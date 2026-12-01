@@ -2,27 +2,43 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Package registryauth configures a node's kubelet to use the managed ACR
-// credential provider that the operator delivers in the local Machine's
-// spec.registryAuth. It applies the policy through the node's isolation mode,
-// restarts only the kubelet within a persisted budget, verifies the running
-// kubelet's arguments, and reports the RegistryAuth condition on the Machine.
+// credential provider the operator publishes in one ConfigMap that every node
+// watches. It applies the policy through the node's isolation mode, restarts
+// only the kubelet within a persisted budget and at a per-node time spread over
+// the fleet, verifies the running kubelet's arguments, and reports the result in
+// labels on its own Node.
 //
-// Host agents register it with their controller manager: the unbounded agent
-// and the AKS Flex Node agent both use SetupWithManager.
+// Host agents start it with Run: the unbounded agent and the AKS Flex Node
+// agent both do.
 package registryauth
 
 import (
 	"context"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"log/slog"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/fields"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/rest"
+	"k8s.io/client-go/util/workqueue"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
+	ctrlcache "sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	ctrlconfig "sigs.k8s.io/controller-runtime/pkg/config"
+	"sigs.k8s.io/controller-runtime/pkg/manager"
+	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+	"sigs.k8s.io/controller-runtime/pkg/source"
 
-	v1alpha3 "github.com/Azure/unbounded/api/machina/v1alpha3"
+	authpolicy "github.com/Azure/unbounded/internal/registryauth"
 	"github.com/Azure/unbounded/pkg/agent/config"
 	"github.com/Azure/unbounded/pkg/agent/isolation"
 	"github.com/Azure/unbounded/pkg/agent/isolation/container"
@@ -30,9 +46,20 @@ import (
 	"github.com/Azure/unbounded/pkg/agent/isolation/nspawn"
 )
 
-// registryAuthNotReadyRequeue is how soon a pass is retried while the host
-// agent does not yet allow node mutation.
-const registryAuthNotReadyRequeue = 15 * time.Second
+const (
+	// registryAuthNotReadyRequeue is how soon a pass is retried while the host
+	// agent does not yet allow node mutation.
+	registryAuthNotReadyRequeue = 15 * time.Second
+	// accessRecheck is how often a node that may not read the policy, such as
+	// one in a cluster without Unbounded, checks again: about 6 requests per
+	// second across 10,000 nodes.
+	accessRecheck = 30 * time.Minute
+	// errorRecheck is how soon a node retries after a failed access check or
+	// after its registry-auth manager stopped.
+	errorRecheck = time.Minute
+)
+
+var policyKey = types.NamespacedName{Namespace: authpolicy.PolicyNamespace, Name: authpolicy.PolicyConfigMapName}
 
 // Active identifies the node stack the reconciler configures.
 type Active struct {
@@ -80,10 +107,8 @@ type Options struct {
 	Name string
 	// Log receives the controller's logs.
 	Log *slog.Logger
-	// Client reads the local Machine and writes its status.
-	Client client.Client
-	// MachineName is the local Machine.
-	MachineName string
+	// NodeName is the local Node.
+	NodeName string
 	// Active returns the node stack to configure.
 	Active func(*slog.Logger) (*Active, error)
 	// Executors runs commands in the node stack. Nil uses DefaultExecutors.
@@ -96,47 +121,178 @@ type Options struct {
 	Ready func() bool
 }
 
-// SetupWithManager registers the registry-auth controller with mgr. It watches
-// only the Machine named opts.MachineName and requeues itself periodically to
-// keep the reported condition current.
-func SetupWithManager(mgr ctrl.Manager, opts Options) error {
+func (o Options) validate() error {
 	switch {
-	case opts.Name == "":
+	case o.Name == "":
 		return errors.New("registry-auth controller requires a name")
-	case opts.Client == nil:
-		return errors.New("registry-auth controller requires a client")
-	case opts.MachineName == "":
-		return errors.New("registry-auth controller requires the local Machine name")
-	case opts.Active == nil:
+	case o.NodeName == "":
+		return errors.New("registry-auth controller requires the local Node name")
+	case o.Active == nil:
 		return errors.New("registry-auth controller requires an active node stack source")
-	case opts.StateDir == "":
+	case o.StateDir == "":
 		return errors.New("registry-auth controller requires a state directory")
 	}
 
-	log := opts.Log
-	if log == nil {
-		log = slog.Default()
+	return nil
+}
+
+// Run runs the registry-auth controller with restCfg until ctx ends, and returns
+// an error only for invalid options. The controller runs in its own manager,
+// which caches only the policy ConfigMap and the local Node, so a failure in it
+// never stops the host agent. While the node may not read the policy, as in a
+// cluster without Unbounded, Run checks again every accessRecheck, staggered
+// across the fleet; if its manager stops, Run starts it again after
+// errorRecheck.
+func Run(ctx context.Context, restCfg *rest.Config, opts Options) error {
+	if err := opts.validate(); err != nil {
+		return err
 	}
 
+	if opts.Log == nil {
+		opts.Log = slog.Default()
+	}
+
+	scheme := runtime.NewScheme()
+	if err := corev1.AddToScheme(scheme); err != nil {
+		return fmt.Errorf("build registry-auth scheme: %w", err)
+	}
+
+	probe, err := client.New(restCfg, client.Options{Scheme: scheme})
+	if err != nil {
+		return fmt.Errorf("create registry-auth client: %w", err)
+	}
+
+	for {
+		if !waitForPolicyAccess(ctx, opts.Log, probe, staggered(accessRecheck, opts.NodeName), errorRecheck) {
+			return nil
+		}
+
+		err := runManager(ctx, restCfg, scheme, opts)
+		if ctx.Err() != nil {
+			return nil
+		}
+
+		opts.Log.Error("registry-auth controller stopped; starting it again", "error", err, "after", errorRecheck)
+
+		if !sleep(ctx, errorRecheck) {
+			return nil
+		}
+	}
+}
+
+// waitForPolicyAccess blocks until the node may read the policy ConfigMap,
+// reporting false when ctx ends first. A missing ConfigMap is readable: the
+// operator publishes it later and the controller's watch sees it. A node denied
+// access waits forbiddenWait between checks; other errors wait errorWait.
+func waitForPolicyAccess(ctx context.Context, log *slog.Logger, c client.Reader, forbiddenWait, errorWait time.Duration) bool {
+	logged := false
+
+	for {
+		err := c.Get(ctx, policyKey, &corev1.ConfigMap{})
+		if err == nil || apierrors.IsNotFound(err) {
+			return true
+		}
+
+		wait := errorWait
+		if apierrors.IsForbidden(err) {
+			wait = forbiddenWait
+		}
+
+		if !logged {
+			log.Info("registry auth waits for read access to the published policy", "policy", policyKey, "error", err, "recheck", wait)
+
+			logged = true
+		}
+
+		if !sleep(ctx, wait) {
+			return false
+		}
+	}
+}
+
+// runManager runs the controller in a manager that caches only the policy
+// ConfigMap and the local Node.
+func runManager(ctx context.Context, restCfg *rest.Config, scheme *runtime.Scheme, opts Options) error {
+	mgr, err := ctrl.NewManager(restCfg, manager.Options{
+		Scheme:  scheme,
+		Metrics: metricsserver.Options{BindAddress: "0"},
+		// Run starts the controller again after a failure, under the same name.
+		Controller: ctrlconfig.Controller{SkipNameValidation: ptr.To(true)},
+		Cache: ctrlcache.Options{
+			ByObject: map[client.Object]ctrlcache.ByObject{
+				&corev1.ConfigMap{}: {
+					Namespaces: map[string]ctrlcache.Config{policyKey.Namespace: {}},
+					Field:      fields.OneTermEqualSelector("metadata.name", policyKey.Name),
+				},
+				&corev1.Node{}: {
+					Field: fields.OneTermEqualSelector("metadata.name", opts.NodeName),
+				},
+			},
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("create registry-auth manager: %w", err)
+	}
+
+	if err := setupWithManager(mgr, mgr.GetClient(), opts); err != nil {
+		return err
+	}
+
+	return mgr.Start(ctx)
+}
+
+// setupWithManager registers the controller with mgr. It watches only the
+// policy ConfigMap, reconciles once at start so a policy removed while the
+// agent was down is undone, and requeues itself to keep the node verified.
+func setupWithManager(mgr ctrl.Manager, c client.Client, opts Options) error {
 	executors := opts.Executors
 	if executors == nil {
 		executors = DefaultExecutors()
 	}
 
 	r := &registryAuthReconciler{
-		log:         log,
-		machineName: opts.MachineName,
-		active:      opts.Active,
-		executors:   executors,
-		client:      opts.Client,
-		stateDir:    opts.StateDir,
-		ready:       opts.Ready,
+		log:       opts.Log,
+		nodeName:  opts.NodeName,
+		policyKey: policyKey,
+		active:    opts.Active,
+		executors: executors,
+		client:    c,
+		stateDir:  opts.StateDir,
+		ready:     opts.Ready,
 	}
+
+	startup := source.Func(func(_ context.Context, q workqueue.TypedRateLimitingInterface[reconcile.Request]) error {
+		q.Add(reconcile.Request{NamespacedName: policyKey})
+
+		return nil
+	})
 
 	return ctrl.NewControllerManagedBy(mgr).
 		Named(opts.Name).
-		For(&v1alpha3.Machine{}, builder.WithPredicates(registryAuthPredicate(opts.MachineName))).
+		For(&corev1.ConfigMap{}, builder.WithPredicates(policyPredicate())).
+		WatchesRawSource(startup).
 		Complete(&registryAuthControllerAdapter{r: r})
+}
+
+// staggered spreads a fleet's periodic checks: interval scaled into
+// [3/4, 5/4) of itself by a stable hash of the node name.
+func staggered(interval time.Duration, nodeName string) time.Duration {
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(nodeName))
+
+	return interval*3/4 + time.Duration(h.Sum64()%uint64(interval/2))
+}
+
+func sleep(ctx context.Context, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
 }
 
 // modeOf is the mode the active slot runs in. An unset mode is the default
@@ -147,13 +303,4 @@ func modeOf(active *Active) isolation.Mode {
 	}
 
 	return active.Mode
-}
-
-func getMachine(ctx context.Context, c client.Reader, name string) (*v1alpha3.Machine, error) {
-	var machine v1alpha3.Machine
-	if err := c.Get(ctx, client.ObjectKey{Name: name}, &machine); err != nil {
-		return nil, fmt.Errorf("get Machine %s: %w", name, err)
-	}
-
-	return &machine, nil
 }

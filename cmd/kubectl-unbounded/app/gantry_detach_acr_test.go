@@ -21,7 +21,6 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/rest"
 
-	v1alpha3 "github.com/Azure/unbounded/api/machina/v1alpha3"
 	"github.com/Azure/unbounded/internal/registryauth"
 )
 
@@ -45,7 +44,6 @@ func detachFixture(t *testing.T) (*detachACRHandler, *fake.Clientset) {
 
 func TestGantryDetachACRRevertsPolicyToExternal(t *testing.T) {
 	h, client := detachFixture(t)
-	h.machineClient = fakeMachineStatus{healthy: map[string]bool{"off-azure": true}}
 
 	require.NoError(t, h.execute(t.Context()))
 
@@ -57,68 +55,49 @@ func TestGantryDetachACRRevertsPolicyToExternal(t *testing.T) {
 	require.Equal(t, registryauth.ExternalMode, cfg.Mode)
 }
 
+// TestGantryDetachACRWaitTimesOutWhenNodesUnconverged verifies the detach wait
+// does not complete while a node still runs the managed policy, or is still
+// removing it.
 func TestGantryDetachACRWaitTimesOutWhenNodesUnconverged(t *testing.T) {
-	h, _ := detachFixture(t)
-	h.timeout = 2 * time.Second
+	for name, reported := range map[string]map[string]string{
+		"still configured": nodeReport("0123456789abcdef", registryauth.StateConfigured),
+		"still removing":   nodeReport(registryauth.ExternalPolicyID, registryauth.StatePending),
+	} {
+		t.Run(name, func(t *testing.T) {
+			h, client := detachFixture(t)
+			h.timeout = 2 * time.Second
+			_, err := client.CoreV1().Nodes().Create(t.Context(), flexNode("off-azure", reported, ""), metav1.CreateOptions{})
+			require.NoError(t, err)
 
-	polls := 0
-	h.machineClient = machineStatusReaderFunc(func(context.Context, *v1alpha3.RegistryAuthPolicy) (map[string]flexNodeStatus, error) {
-		polls++
-
-		return map[string]flexNodeStatus{"off-azure": {name: "off-azure", hasMachine: true, ready: false, detail: "still converging"}}, nil
-	})
-
-	require.ErrorContains(t, h.execute(t.Context()), "timed out waiting for Flex nodes")
-	require.GreaterOrEqual(t, polls, 1)
+			err = h.execute(t.Context())
+			require.ErrorContains(t, err, "timed out waiting for Flex nodes")
+			require.ErrorContains(t, err, "off-azure")
+		})
+	}
 }
 
-// TestGantryDetachACRDoesNotSucceedOnConfiguredReport verifies the detach wait
-// does not complete when a node still reports the managed (Configured) policy:
-// a mode-blind reader would have counted a True condition as converged, but the
-// structured status rejects a Configured reason for an external detach, so the
-// wait retries until the timeout.
-func TestGantryDetachACRDoesNotSucceedOnConfiguredReport(t *testing.T) {
-	h, _ := detachFixture(t)
-	h.timeout = 2 * time.Second
+// TestGantryDetachACRDoesNotWaitOnNodesThatNeverRanTheManagedProvider verifies
+// a Flex node without registry-auth labels has nothing to remove, so it does
+// not hold up a detach.
+func TestGantryDetachACRDoesNotWaitOnNodesThatNeverRanTheManagedProvider(t *testing.T) {
+	h, client := detachFixture(t)
+	_, err := client.CoreV1().Nodes().Create(t.Context(), flexNode("off-azure", nil, ""), metav1.CreateOptions{})
+	require.NoError(t, err)
 
-	h.machineClient = machineStatusReaderFunc(func(context.Context, *v1alpha3.RegistryAuthPolicy) (map[string]flexNodeStatus, error) {
-		// The node still reports the managed reason (not External): a mode-blind
-		// reader would have counted this as converged.
-		return map[string]flexNodeStatus{"off-azure": {name: "off-azure", hasMachine: true, ready: false, detail: "condition reports Configured, expected External for this policy"}}, nil
-	})
-
-	require.ErrorContains(t, h.execute(t.Context()), "timed out waiting for Flex nodes")
-}
-
-// TestGantryDetachACRDoesNotSucceedOnMissingMachine verifies the detach wait
-// trusts the reader's readiness instead of skipping nodes without a Machine: a
-// hasMachine=false, ready=false status is retried until the timeout (a wait
-// that only checked hasMachine && !ready would skip it and declare success
-// immediately). The real reader reports such a node ready for the external
-// policy; see TestFlexMachinesNodeWithoutMachine.
-func TestGantryDetachACRDoesNotSucceedOnMissingMachine(t *testing.T) {
-	h, _ := detachFixture(t)
-	h.timeout = 2 * time.Second
-
-	h.machineClient = machineStatusReaderFunc(func(context.Context, *v1alpha3.RegistryAuthPolicy) (map[string]flexNodeStatus, error) {
-		return map[string]flexNodeStatus{"off-azure": {name: "off-azure", hasMachine: false, ready: false, detail: "no Unbounded Machine registered"}}, nil
-	})
-
-	require.ErrorContains(t, h.execute(t.Context()), "timed out waiting for Flex nodes")
+	require.NoError(t, h.execute(t.Context()))
 }
 
 // TestGantryDetachACRTerminalFailureSurfacesImmediately verifies a node that
-// reports a terminal (False) condition during detach is surfaced immediately
-// rather than polled to the timeout.
+// spent its kubelet restart budget removing the managed provider is surfaced
+// immediately rather than polled to the timeout.
 func TestGantryDetachACRTerminalFailureSurfacesImmediately(t *testing.T) {
-	h, _ := detachFixture(t)
+	h, client := detachFixture(t)
 	h.timeout = 30 * time.Second
+	_, err := client.CoreV1().Nodes().Create(t.Context(),
+		flexNode("off-azure", nodeReport(registryauth.ExternalPolicyID, registryauth.StateFailed), "kubelet did not become healthy"), metav1.CreateOptions{})
+	require.NoError(t, err)
 
 	start := time.Now()
-
-	h.machineClient = machineStatusReaderFunc(func(context.Context, *v1alpha3.RegistryAuthPolicy) (map[string]flexNodeStatus, error) {
-		return map[string]flexNodeStatus{"off-azure": {name: "off-azure", hasMachine: true, ready: false, terminal: true, detail: "condition False: RestartBudgetExhausted (budget spent)"}}, nil
-	})
 
 	require.ErrorContains(t, h.execute(t.Context()), "terminal failure")
 	require.WithinDuration(t, time.Now(), start, 3*time.Second, "a terminal failure must not be polled to the timeout")
@@ -126,7 +105,6 @@ func TestGantryDetachACRTerminalFailureSurfacesImmediately(t *testing.T) {
 
 func TestGantryDetachACRRemoveGrantRequiresClusterID(t *testing.T) {
 	h, _ := detachFixture(t)
-	h.machineClient = fakeMachineStatus{healthy: map[string]bool{}}
 	h.removeAzure = true
 	h.clusterID = ""
 
@@ -139,7 +117,6 @@ func TestGantryDetachACRRemoveGrantRequiresClusterID(t *testing.T) {
 // external) when the flag error is returned.
 func TestGantryDetachACRRemoveGrantRequiresACRID(t *testing.T) {
 	h, client := detachFixture(t)
-	h.machineClient = fakeMachineStatus{healthy: map[string]bool{}}
 	h.removeAzure = true
 	h.clusterID = attachClusterID
 	// ACR ID intentionally left empty.
@@ -156,7 +133,6 @@ func TestGantryDetachACRRemoveGrantRequiresACRID(t *testing.T) {
 
 func TestGantryDetachACRRemoveGrantIsOwnershipGated(t *testing.T) {
 	h, client := detachFixture(t)
-	h.machineClient = fakeMachineStatus{healthy: map[string]bool{}}
 	h.removeAzure = true
 	h.clusterID = attachClusterID
 	h.acrID = attachACRID
@@ -279,7 +255,6 @@ func detachAzureFixture(t *testing.T) (*detachACRHandler, *[]string) {
 	t.Helper()
 
 	h, _ := detachFixture(t)
-	h.machineClient = fakeMachineStatus{healthy: map[string]bool{}}
 	h.removeAzure = true
 	h.clusterID = attachClusterID
 	h.acrID = attachACRID
@@ -343,7 +318,6 @@ func detachAzureBase(t *testing.T) *detachACRHandler {
 	t.Helper()
 
 	h, _ := detachFixture(t)
-	h.machineClient = fakeMachineStatus{healthy: map[string]bool{}}
 	h.removeAzure = true
 	h.clusterID = attachClusterID
 	h.acrID = attachACRID
@@ -358,7 +332,6 @@ func detachAzureBase(t *testing.T) *detachACRHandler {
 // node-auth policy is left untouched.
 func TestGantryDetachACRPreflightRejectsMismatchedKubeconfig(t *testing.T) {
 	h, client := detachFixture(t)
-	h.machineClient = fakeMachineStatus{healthy: map[string]bool{}}
 	h.removeAzure = true
 	h.clusterID = attachClusterID
 	h.acrID = attachACRID
@@ -611,7 +584,6 @@ func TestGantryDetachACRRemovesRepositoryReaderGrant(t *testing.T) {
 // detach proceeds to revert the policy.
 func TestGantryDetachACRMissingIdentityIsNoOp(t *testing.T) {
 	h, _ := detachFixture(t)
-	h.machineClient = fakeMachineStatus{healthy: map[string]bool{}}
 	h.removeAzure = true
 	h.clusterID = attachClusterID
 	h.acrID = attachACRID

@@ -15,11 +15,13 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"maps"
 	"math/big"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	certificatesv1beta1 "k8s.io/api/certificates/v1beta1"
 	corev1 "k8s.io/api/core/v1"
@@ -31,34 +33,70 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/rest"
 	k8stesting "k8s.io/client-go/testing"
-	fakeclient "sigs.k8s.io/controller-runtime/pkg/client/fake"
 
-	v1alpha3 "github.com/Azure/unbounded/api/machina/v1alpha3"
 	"github.com/Azure/unbounded/internal/registryauth"
 )
 
-// fakeMachineStatus stands in for machineStatusClient in attach-acr tests,
-// returning a fixed per-node registry-auth readiness map instead of reading
-// real Machines. healthy maps node name to ready.
-type fakeMachineStatus struct {
-	healthy map[string]bool
-}
+// flexNode returns a Linux AKS Flex node whose agent reported these
+// registry-auth labels and message.
+func flexNode(name string, reported map[string]string, message string) *corev1.Node {
+	node := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Labels: registryAuthFleet(), Annotations: map[string]string{}},
+		Status:     corev1.NodeStatus{NodeInfo: corev1.NodeSystemInfo{KubeletVersion: "v1.34.0"}},
+	}
+	maps.Copy(node.Labels, reported)
 
-func (f fakeMachineStatus) flexMachines(_ context.Context, _ *v1alpha3.RegistryAuthPolicy) (map[string]flexNodeStatus, error) {
-	statuses := make(map[string]flexNodeStatus, len(f.healthy))
-	for name, ok := range f.healthy {
-		statuses[name] = flexNodeStatus{name: name, hasMachine: true, ready: ok}
+	if message != "" {
+		node.Annotations[registryauth.MessageAnnotation] = message
 	}
 
-	return statuses, nil
+	return node
 }
 
-// machineStatusReaderFunc adapts a function to machineStatusReader for tests
-// that want to observe or vary the readiness polling.
-type machineStatusReaderFunc func(context.Context, *v1alpha3.RegistryAuthPolicy) (map[string]flexNodeStatus, error)
+// nodeReport returns the labels an agent writes on its Node once it reaches
+// state for the policy with this PolicyID.
+func nodeReport(policyID string, state registryauth.State) map[string]string {
+	return map[string]string{registryauth.PolicyLabel: policyID, registryauth.StateLabel: string(state)}
+}
 
-func (f machineStatusReaderFunc) flexMachines(ctx context.Context, policy *v1alpha3.RegistryAuthPolicy) (map[string]flexNodeStatus, error) {
-	return f(ctx, policy)
+// reportNode replaces the registry-auth labels and message on a node, as its
+// agent would.
+func reportNode(t *testing.T, client *fake.Clientset, name string, reported map[string]string, message string) {
+	t.Helper()
+
+	node, err := client.CoreV1().Nodes().Get(t.Context(), name, metav1.GetOptions{})
+	require.NoError(t, err)
+
+	want := flexNode(name, reported, message)
+	node.Labels, node.Annotations = want.Labels, want.Annotations
+	_, err = client.CoreV1().Nodes().Update(t.Context(), node, metav1.UpdateOptions{})
+	require.NoError(t, err)
+}
+
+// policyPublication returns the ConfigMap the operator publishes for cfg.
+func policyPublication(t *testing.T, namespace string, publication registryauth.Publication) *corev1.ConfigMap {
+	t.Helper()
+
+	data, err := json.Marshal(publication)
+	require.NoError(t, err)
+
+	return &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: registryauth.PolicyConfigMapName, Namespace: namespace},
+		Data:       map[string]string{registryauth.PolicyKey: string(data)},
+	}
+}
+
+// publishedPolicyID returns the PolicyID of the policy published in namespace.
+func publishedPolicyID(t *testing.T, client *fake.Clientset, namespace string) string {
+	t.Helper()
+
+	published, err := client.CoreV1().ConfigMaps(namespace).Get(t.Context(), registryauth.PolicyConfigMapName, metav1.GetOptions{})
+	require.NoError(t, err)
+
+	publication, err := registryauth.ParsePublication(published.Data[registryauth.PolicyKey])
+	require.NoError(t, err)
+
+	return publication.Policy.PolicyID()
 }
 
 const (
@@ -75,8 +113,14 @@ const (
 func attachFixture(t *testing.T) (*attachACRHandler, *fake.Clientset, *[]string) {
 	t.Helper()
 
+	return attachFixtureIn(t, "custom-system")
+}
+
+func attachFixtureIn(t *testing.T, namespace string) (*attachACRHandler, *fake.Clientset, *[]string) {
+	t.Helper()
+
 	source := &corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{Name: "gantry-config", Namespace: "custom-system"},
+		ObjectMeta: metav1.ObjectMeta{Name: "gantry-config", Namespace: namespace},
 		Data:       map[string]string{"config.yaml": "# retain comment\nupstream_registries:\n- name: ghcr.io\n  endpoint: https://ghcr.io\n", "other.yaml": "preserve"},
 	}
 	client := fake.NewClientset(source)
@@ -171,7 +215,7 @@ func attachTestCA(t *testing.T) string {
 
 func managedAttachFixture(t *testing.T, bundles ...corev1.ClusterTrustBundleProjection) (*attachACRHandler, *fake.Clientset, *[]string) {
 	t.Helper()
-	h, client, calls := attachFixture(t)
+	h, client, calls := attachFixtureIn(t, registryauth.PolicyNamespace)
 	h.authMode = registryauth.IdentityBindingMode
 	ca := attachTestCA(t)
 	_, err := client.CoreV1().ConfigMaps(h.namespace).Create(t.Context(), &corev1.ConfigMap{
@@ -211,16 +255,14 @@ func managedAttachFixture(t *testing.T, bundles ...corev1.ClusterTrustBundleProj
 		return true, pod, nil
 	})
 
-	// Model the node-reported registry-auth readiness: a single agent-backed
-	// Flex node whose Machine reports the managed credential provider verified.
-	// waitForACRInstallation polls this through machineStatusReader, not the
-	// retired per-node installer DaemonSet.
-	h.machineClient = fakeMachineStatus{healthy: map[string]bool{"off-azure": true}}
+	// Model the operator and the node agent: the operator publishes the policy
+	// the attach saves, and the single Flex node reports it applied.
+	policy := attachTestConfig(ca)
+	_, err = client.CoreV1().ConfigMaps(h.namespace).Create(t.Context(),
+		policyPublication(t, h.namespace, registryauth.Publication{Policy: policy, PublishedAt: time.Now()}), metav1.CreateOptions{})
+	require.NoError(t, err)
 
-	_, err = client.CoreV1().Nodes().Create(t.Context(), &corev1.Node{
-		ObjectMeta: metav1.ObjectMeta{Name: "off-azure", Labels: map[string]string{registryauth.FlexNodeLabel: registryauth.FlexNodeValue, "kubernetes.io/os": "linux"}},
-		Status:     corev1.NodeStatus{NodeInfo: corev1.NodeSystemInfo{KubeletVersion: "v1.34.0"}},
-	}, metav1.CreateOptions{})
+	_, err = client.CoreV1().Nodes().Create(t.Context(), flexNode("off-azure", nodeReport(policy.PolicyID(), registryauth.StateConfigured), ""), metav1.CreateOptions{})
 	require.NoError(t, err)
 
 	// The operator's audience reconciler publishes the identity-use grant once
@@ -254,18 +296,21 @@ func managedAttachFixture(t *testing.T, bundles ...corev1.ClusterTrustBundleProj
 func attachTestGrantHash(t *testing.T, ca string) string {
 	t.Helper()
 
-	cfg := registryauth.Config{
-		Mode: registryauth.IdentityBindingMode, Registry: "central.azurecr.io",
-		ClientID: attachClientID, TenantID: attachTenantID,
-		SNIName: "proxy.example.com", ProxyAddress: "10.0.0.1", Audience: "api://binding", CACert: ca,
-	}
-
-	payload, err := json.Marshal(cfg)
+	payload, err := json.Marshal(attachTestConfig(ca))
 	require.NoError(t, err)
 
 	sum := sha256.Sum256(payload)
 
 	return hex.EncodeToString(sum[:])
+}
+
+// attachTestConfig is the managed policy a fixture attach saves.
+func attachTestConfig(ca string) registryauth.Config {
+	return registryauth.Config{
+		Mode: registryauth.IdentityBindingMode, Registry: "central.azurecr.io",
+		ClientID: attachClientID, TenantID: attachTenantID,
+		SNIName: "proxy.example.com", ProxyAddress: "10.0.0.1", Audience: "api://binding", CACert: ca,
+	}
 }
 
 func TestGantryAttachACRWaitsForAdmissionReadiness(t *testing.T) {
@@ -404,16 +449,8 @@ func TestGantryAttachACRExternalPreservesCustomerAuthentication(t *testing.T) {
 func TestGantryAttachACRRejectsUpstreamAliasCollisionsBeforeWrites(t *testing.T) {
 	for _, mode := range []string{registryauth.ExternalMode, registryauth.IdentityBindingMode} {
 		t.Run(mode, func(t *testing.T) {
-			h, client, calls := attachFixture(t)
+			h, client, calls := attachFixtureIn(t, registryauth.PolicyNamespace)
 			h.authMode = mode
-			// In managed mode, the Machine reader is initialized before the
-			// ns_alias validation. Inject a fake so the test is hermetic and
-			// does not depend on a developer's real kubeconfig.
-			if mode == registryauth.IdentityBindingMode {
-				h.machineClient = machineStatusReaderFunc(func(context.Context, *v1alpha3.RegistryAuthPolicy) (map[string]flexNodeStatus, error) {
-					return map[string]flexNodeStatus{}, nil
-				})
-			}
 
 			source, err := client.CoreV1().ConfigMaps(h.namespace).Get(t.Context(), "gantry-config", metav1.GetOptions{})
 			require.NoError(t, err)
@@ -624,6 +661,17 @@ func TestGantryAttachACRRejectsInvalidAuthModeBeforeWrites(t *testing.T) {
 
 	h.authMode, h.clusterID = registryauth.IdentityBindingMode, ""
 	require.ErrorContains(t, h.execute(t.Context()), "--cluster-resource-id")
+	require.Empty(t, *calls)
+	require.Empty(t, client.Actions())
+}
+
+// Node agents read the published policy from the default namespace only, so a
+// managed attach elsewhere fails before any Azure or Kubernetes side effect.
+func TestGantryAttachACRManagedNeedsTheDefaultNamespace(t *testing.T) {
+	h, client, calls := managedAttachFixture(t)
+	h.namespace = "custom-system"
+
+	require.ErrorContains(t, h.execute(t.Context()), "needs Gantry and the operator in namespace "+registryauth.PolicyNamespace)
 	require.Empty(t, *calls)
 	require.Empty(t, client.Actions())
 }
@@ -855,45 +903,43 @@ func TestGantryAttachACRRejectsIdentityOutsideClusterSubscription(t *testing.T) 
 	}
 }
 
-// TestGantryAttachACRWaitsOnNodeReportedState verifies the CLI waits on the
-// node-reported Machine.Status registry-auth readiness (via machineClient), not
-// on the retired per-node installer DaemonSet, and never polls the DaemonSet.
-func TestGantryAttachACRWaitsOnNodeReportedState(t *testing.T) {
+// TestGantryAttachACRWaitsForTheNodesToApplyTheDerivedPolicy verifies a managed
+// attach waits for the nodes to apply the policy the operator derives from the
+// saved configuration, by node labels rather than the retired installer
+// DaemonSet.
+func TestGantryAttachACRWaitsForTheNodesToApplyTheDerivedPolicy(t *testing.T) {
 	h, client, _ := managedAttachFixture(t)
 
-	polls := 0
-	h.machineClient = machineStatusReaderFunc(func(context.Context, *v1alpha3.RegistryAuthPolicy) (map[string]flexNodeStatus, error) {
-		polls++
-
-		return map[string]flexNodeStatus{"off-azure": {name: "off-azure", hasMachine: true, ready: true}}, nil
-	})
-
 	require.NoError(t, h.execute(t.Context()))
-	require.GreaterOrEqual(t, polls, 1, "attach must confirm the node-reported registry-auth state")
+
+	source, err := client.CoreV1().ConfigMaps(h.namespace).Get(t.Context(), "gantry-config", metav1.GetOptions{})
+	require.NoError(t, err)
+
+	derived, err := registryauth.Derive(source.Data["config.yaml"], source.Data[registryauth.ConfigKey])
+	require.NoError(t, err)
+	require.Equal(t, publishedPolicyID(t, client, h.namespace), derived.PolicyID())
+
+	checkedNodes := false
 
 	for _, action := range client.Actions() {
 		require.False(t, action.Matches("get", "daemonsets"), "attach-acr must not poll the retired installer DaemonSet")
+
+		if list, ok := action.(k8stesting.ListAction); ok && action.GetResource().Resource == "nodes" {
+			checkedNodes = checkedNodes || strings.Contains(list.GetListRestrictions().Labels.String(), registryauth.PolicyLabel)
+		}
 	}
+
+	require.True(t, checkedNodes, "attach must confirm the node-reported registry-auth state")
 }
 
 func TestGantryAttachACRWaitsForHealthyNodeReport(t *testing.T) {
 	h, client, _ := managedAttachFixture(t)
-	h.timeout = 3 * time.Second
+	h.timeout = 2 * time.Second
+	reportNode(t, client, "off-azure", nodeReport(publishedPolicyID(t, client, h.namespace), registryauth.StatePending), "kubelet is not healthy yet")
 
-	polls := 0
-	h.machineClient = machineStatusReaderFunc(func(context.Context, *v1alpha3.RegistryAuthPolicy) (map[string]flexNodeStatus, error) {
-		polls++
-		// The node is not yet verified: keep it not-ready so the wait retries
-		// until the timeout rather than acknowledging a stale state.
-		return map[string]flexNodeStatus{"off-azure": {name: "off-azure", hasMachine: true, ready: false, detail: "still converging"}}, nil
-	})
-
-	// An unhealthy node report must not be acknowledged; the wait must run to
-	// the timeout.
-	require.ErrorContains(t, h.execute(t.Context()), "timed out waiting for Flex nodes")
-	require.GreaterOrEqual(t, polls, 2, "an unhealthy node report must be retried, not acknowledged")
-
-	_ = client
+	err := h.execute(t.Context())
+	require.ErrorContains(t, err, "timed out waiting for Flex nodes")
+	require.ErrorContains(t, err, "off-azure: kubelet is not healthy yet")
 }
 
 func TestGantryAttachACRDoesNotReachInstallationWhenPolicySaveFails(t *testing.T) {
@@ -902,252 +948,166 @@ func TestGantryAttachACRDoesNotReachInstallationWhenPolicySaveFails(t *testing.T
 		return true, nil, errors.New("policy write failed")
 	})
 
-	polls := 0
-	h.machineClient = machineStatusReaderFunc(func(context.Context, *v1alpha3.RegistryAuthPolicy) (map[string]flexNodeStatus, error) {
-		polls++
-
-		return map[string]flexNodeStatus{"off-azure": {name: "off-azure", hasMachine: true, ready: true}}, nil
-	})
-
 	require.ErrorContains(t, h.execute(t.Context()), "policy write failed")
-	require.Zero(t, polls, "a failed opt-in must not proceed to wait for node-reported installation")
 
-	_ = client
-}
-
-// TestFlexMachineStatusCountercases verifies the structured, per-node status
-// the CLI waits on is mode-aware: a True condition is not enough. A managed
-// attach must not count a node as ready when the node reports the external
-// policy (reason mismatch), a stale condition (observed generation behind the
-// machine generation), or a delivered spec that does not match the desired
-// policy. This is the fix for the review finding that a mode-blind bool let a
-// managed attach succeed on External, a stale Configured, or a missing Machine.
-func TestFlexMachineStatusCountercases(t *testing.T) {
-	t.Parallel()
-
-	managed := &v1alpha3.RegistryAuthPolicy{
-		Mode:     registryauth.IdentityBindingMode,
-		Registry: "example.azurecr.io",
-		ClientID: "11111111-2222-3333-4444-555555555555",
-		TenantID: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+	for _, action := range client.Actions() {
+		get, ok := action.(k8stesting.GetAction)
+		require.False(t, ok && get.GetName() == registryauth.PolicyConfigMapName, "a failed opt-in must not wait for the nodes")
 	}
-
-	// A node reporting the external reason is not ready for a managed attach.
-	externalCond := &metav1.Condition{
-		Type: v1alpha3.MachineConditionRegistryAuth, Status: metav1.ConditionTrue,
-		Reason: "External", ObservedGeneration: 1,
-	}
-
-	externalMachine := &v1alpha3.Machine{
-		ObjectMeta: metav1.ObjectMeta{Name: "n", Generation: 1},
-		Spec:       v1alpha3.MachineSpec{RegistryAuth: managed},
-		Status:     v1alpha3.MachineStatus{Conditions: []metav1.Condition{*externalCond}},
-	}
-
-	st := flexMachineStatus(externalMachine, managed, "Configured")
-	require.False(t, st.ready, "an External condition must not count as a managed attach")
-	require.Contains(t, st.detail, "External")
-
-	// A stale Configured (observed generation behind the machine generation) is
-	// not ready.
-	staleCond := &metav1.Condition{
-		Type: v1alpha3.MachineConditionRegistryAuth, Status: metav1.ConditionTrue,
-		Reason: "Configured", ObservedGeneration: 0,
-	}
-	staleMachine := &v1alpha3.Machine{
-		ObjectMeta: metav1.ObjectMeta{Name: "n", Generation: 1},
-		Spec:       v1alpha3.MachineSpec{RegistryAuth: managed},
-		Status:     v1alpha3.MachineStatus{Conditions: []metav1.Condition{*staleCond}},
-	}
-
-	st = flexMachineStatus(staleMachine, managed, "Configured")
-	require.False(t, st.ready, "a stale condition must not count as ready")
-	require.Contains(t, st.detail, "lags machine generation")
-
-	// A delivered spec that does not match the desired policy is not ready, even
-	// with a current-generation Configured condition.
-	otherPolicy := &v1alpha3.RegistryAuthPolicy{
-		Mode:     registryauth.IdentityBindingMode,
-		Registry: "other.azurecr.io",
-		ClientID: "11111111-2222-3333-4444-555555555555",
-		TenantID: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
-	}
-	mismatchCond := &metav1.Condition{
-		Type: v1alpha3.MachineConditionRegistryAuth, Status: metav1.ConditionTrue,
-		Reason: "Configured", ObservedGeneration: 1,
-	}
-	mismatchMachine := &v1alpha3.Machine{
-		ObjectMeta: metav1.ObjectMeta{Name: "n", Generation: 1},
-		Spec:       v1alpha3.MachineSpec{RegistryAuth: otherPolicy},
-		Status:     v1alpha3.MachineStatus{Conditions: []metav1.Condition{*mismatchCond}},
-	}
-
-	st = flexMachineStatus(mismatchMachine, managed, "Configured")
-	require.False(t, st.ready, "a delivered spec that does not match the desired policy must not count as ready")
-
-	// The matching case: current-generation Configured and a matching spec is
-	// ready.
-	matchCond := &metav1.Condition{
-		Type: v1alpha3.MachineConditionRegistryAuth, Status: metav1.ConditionTrue,
-		Reason: "Configured", ObservedGeneration: 1,
-	}
-	matchMachine := &v1alpha3.Machine{
-		ObjectMeta: metav1.ObjectMeta{Name: "n", Generation: 1},
-		Spec:       v1alpha3.MachineSpec{RegistryAuth: managed},
-		Status:     v1alpha3.MachineStatus{Conditions: []metav1.Condition{*matchCond}},
-	}
-
-	st = flexMachineStatus(matchMachine, managed, "Configured")
-	require.True(t, st.ready, "a current-generation Configured with a matching spec must be ready")
-	require.True(t, st.hasMachine)
-}
-
-// A Flex node with no Machine has nothing to remove for the external policy, but
-// it cannot verify a managed one and says which agent it needs.
-func TestFlexMachinesNodeWithoutMachine(t *testing.T) {
-	t.Parallel()
-
-	s := runtime.NewScheme()
-	require.NoError(t, corev1.AddToScheme(s))
-	require.NoError(t, v1alpha3.AddToScheme(s))
-
-	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "flex-a", Labels: map[string]string{
-		"kubernetes.io/os": "linux", registryauth.FlexNodeLabel: registryauth.FlexNodeValue,
-	}}}
-	reader := machineStatusClient{client: fakeclient.NewClientBuilder().WithScheme(s).WithObjects(node).Build()}
-
-	external, err := reader.flexMachines(t.Context(), nil)
-	require.NoError(t, err)
-	require.True(t, external["flex-a"].ready)
-	require.False(t, external["flex-a"].hasMachine)
-
-	managed, err := reader.flexMachines(t.Context(), &v1alpha3.RegistryAuthPolicy{Mode: registryauth.IdentityBindingMode})
-	require.NoError(t, err)
-	require.False(t, managed["flex-a"].ready)
-	require.False(t, managed["flex-a"].terminal)
-	require.Contains(t, managed["flex-a"].detail, "AKS Flex Node agent")
-}
-
-// TestGantryAttachACRManagedDoesNotSucceedOnExternalReport verifies the managed
-// attach wait does not complete when a node reports the external policy (reason
-// mismatch), even if the condition is True and at the current generation: the
-// structured status rejects it, so the wait retries until the timeout.
-func TestGantryAttachACRManagedDoesNotSucceedOnExternalReport(t *testing.T) {
-	h, _, _ := managedAttachFixture(t)
-	h.timeout = 2 * time.Second
-
-	h.machineClient = machineStatusReaderFunc(func(context.Context, *v1alpha3.RegistryAuthPolicy) (map[string]flexNodeStatus, error) {
-		// The node reports the external reason (not Configured): a mode-blind
-		// reader would have counted this as healthy.
-		return map[string]flexNodeStatus{"off-azure": {name: "off-azure", hasMachine: true, ready: false, detail: "condition reports External, expected Configured for this policy"}}, nil
-	})
-
-	require.ErrorContains(t, h.execute(t.Context()), "timed out waiting for Flex nodes")
-}
-
-// TestGantryAttachACRDoesNotSucceedOnMissingMachine verifies the managed attach
-// wait does not complete when an eligible node has no agent-backed Machine yet:
-// a hasMachine=false, ready=false status is an eligible unverified node, not a
-// converged one, so it is retried until the timeout (the reader deliberately
-// retains it, and the wait must not skip it).
-func TestGantryAttachACRDoesNotSucceedOnMissingMachine(t *testing.T) {
-	h, _, _ := managedAttachFixture(t)
-	h.timeout = 2 * time.Second
-
-	h.machineClient = machineStatusReaderFunc(func(context.Context, *v1alpha3.RegistryAuthPolicy) (map[string]flexNodeStatus, error) {
-		// A node with no Machine yet: the reader retains it as eligible but
-		// unverified. A wait that only checked hasMachine && !ready would skip
-		// it and declare success immediately.
-		return map[string]flexNodeStatus{"off-azure": {name: "off-azure", hasMachine: false, ready: false, detail: "no Unbounded Machine registered"}}, nil
-	})
-
-	require.ErrorContains(t, h.execute(t.Context()), "timed out waiting for Flex nodes")
 }
 
 // TestGantryAttachACRTerminalFailureSurfacesImmediately verifies a node that
-// reports a terminal (False) condition is surfaced immediately rather than
-// polled to the timeout: the wait must stop at the first terminal report.
+// spent its kubelet restart budget on the policy ends the wait at once rather
+// than running it to the timeout.
 func TestGantryAttachACRTerminalFailureSurfacesImmediately(t *testing.T) {
-	h, _, _ := managedAttachFixture(t)
+	h, client, _ := managedAttachFixture(t)
 	h.timeout = 30 * time.Second
+	reportNode(t, client, "off-azure", nodeReport(publishedPolicyID(t, client, h.namespace), registryauth.StateFailed), "kubelet did not become healthy")
 
 	start := time.Now()
 
-	h.machineClient = machineStatusReaderFunc(func(context.Context, *v1alpha3.RegistryAuthPolicy) (map[string]flexNodeStatus, error) {
-		// A terminal False condition: the node reports the policy will not
-		// converge.
-		return map[string]flexNodeStatus{"off-azure": {name: "off-azure", hasMachine: true, ready: false, terminal: true, detail: "condition False: RestartBudgetExhausted (budget spent)"}}, nil
-	})
-
-	require.ErrorContains(t, h.execute(t.Context()), "terminal failure")
-	// A terminal failure is surfaced immediately, well before the timeout.
+	require.ErrorContains(t, h.execute(t.Context()), "flex node off-azure reports a terminal failure: kubelet did not become healthy")
 	require.WithinDuration(t, time.Now(), start, 3*time.Second, "a terminal failure must not be polled to the timeout")
 }
 
-// TestFlexMachineStatusTerminal distinguishes a genuinely terminal failure from
-// a retryable one. Only a current-generation RestartBudgetExhausted for the
-// DELIVERED policy is terminal: the agent reports other False reasons while it
-// is scheduling a bounded retry, a stale failure from a prior generation is not
-// terminal, and a failure for a different (undelivered) requested policy is not
-// terminal because the operator has not yet patched the new policy onto the spec.
-func TestFlexMachineStatusTerminal(t *testing.T) {
-	// A managed policy the machine may or may not carry on its spec.
-	managedPolicy := &v1alpha3.RegistryAuthPolicy{Mode: "aks-identity-binding", Registry: "central.azurecr.io"}
+// TestNodePolicyWait covers how the wait reads the publication and the node
+// labels for a managed and for the external policy.
+func TestNodePolicyWait(t *testing.T) {
+	const namespace, earlier = "custom-system", "0123456789abcdef"
 
-	tt := []struct {
-		name         string
-		reason       string
-		observedGen  int64
-		machineGen   int64
-		spec         *v1alpha3.RegistryAuthPolicy // the delivered spec on the machine
-		requested    *v1alpha3.RegistryAuthPolicy // the requested policy (nil = external/detach)
-		wantTerminal bool
+	managed := attachTestConfig(attachTestCA(t))
+	external := registryauth.Config{Mode: registryauth.ExternalMode}
+	id := managed.PolicyID()
+
+	deleting := flexNode("deleting", nil, "")
+	deleting.DeletionTimestamp = &metav1.Time{Time: time.Now()}
+	deleting.Finalizers = []string{"example.com/hold"}
+
+	other := flexNode("other", nil, "")
+	delete(other.Labels, registryauth.FlexNodeLabel)
+
+	for _, tc := range []struct {
+		name      string
+		policyID  string
+		published *registryauth.Config
+		nodes     []*corev1.Node
+		// wantErr is empty when the fleet has converged.
+		wantErr string
 	}{
-		// Current-gen exhaustion for the delivered policy: terminal.
-		{name: "current-gen budget exhaustion for delivered policy is terminal", reason: "RestartBudgetExhausted", observedGen: 1, machineGen: 1, spec: managedPolicy, requested: managedPolicy, wantTerminal: true},
-		// Retryable reasons are never terminal.
-		{name: "retryable backoff is not terminal", reason: "RestartBackoff", observedGen: 1, machineGen: 1, spec: managedPolicy, requested: managedPolicy, wantTerminal: false},
-		{name: "retryable apply failure is not terminal", reason: "ApplyFailed", observedGen: 1, machineGen: 1, spec: managedPolicy, requested: managedPolicy, wantTerminal: false},
-		// Stale-generation exhaustion is not terminal.
-		{name: "stale-generation budget exhaustion is not terminal", reason: "RestartBudgetExhausted", observedGen: 1, machineGen: 2, spec: managedPolicy, requested: managedPolicy, wantTerminal: false},
-		// Exhaustion for a DIFFERENT requested policy (spec does not match): not terminal.
-		{name: "budget exhaustion for undelivered requested policy is not terminal", reason: "RestartBudgetExhausted", observedGen: 1, machineGen: 1, spec: managedPolicy, requested: nil, wantTerminal: false},
-		// Detach (nil requested) while the machine carries an old exhausted managed
-		// policy: not terminal because the spec does not match the requested (nil).
-		{name: "detach with old exhausted managed spec is not terminal", reason: "RestartBudgetExhausted", observedGen: 1, machineGen: 1, spec: managedPolicy, requested: nil, wantTerminal: false},
-		// New managed policy requested while the machine carries an old exhausted
-		// managed policy (different registry): not terminal.
-		{name: "new managed policy with old exhausted spec is not terminal", reason: "RestartBudgetExhausted", observedGen: 1, machineGen: 1, spec: managedPolicy, requested: &v1alpha3.RegistryAuthPolicy{Mode: "aks-identity-binding", Registry: "other.azurecr.io"}, wantTerminal: false},
-	}
-
-	for _, tc := range tt {
+		{
+			name: "managed policy applied", policyID: id, published: &managed,
+			nodes: []*corev1.Node{flexNode("a", nodeReport(id, registryauth.StateConfigured), "")},
+		},
+		{
+			name: "managed policy not published yet", policyID: id,
+			wantErr: "timed out waiting for the operator to publish registry-auth policy " + id + "; last: the operator has not published the policy yet",
+		},
+		{
+			name: "operator still publishes another policy", policyID: id, published: &external,
+			wantErr: "last: the operator still publishes registry-auth policy external",
+		},
+		{
+			name: "node has not reported", policyID: id, published: &managed,
+			nodes:   []*corev1.Node{flexNode("a", nil, "")},
+			wantErr: "last: a has not reported; managed registry auth needs a node agent with Unbounded registry-auth support",
+		},
+		{
+			name: "node still applies the external policy", policyID: id, published: &managed,
+			nodes:   []*corev1.Node{flexNode("a", nodeReport(registryauth.ExternalPolicyID, registryauth.StatePending), "")},
+			wantErr: "last: a still reports registry-auth policy external",
+		},
+		{
+			name: "node retries the policy", policyID: id, published: &managed,
+			nodes:   []*corev1.Node{flexNode("a", nodeReport(id, registryauth.StatePending), "proxy CA is not installed yet")},
+			wantErr: "last: a: proxy CA is not installed yet",
+		},
+		{
+			name: "failure for an earlier policy is not terminal", policyID: id, published: &managed,
+			nodes:   []*corev1.Node{flexNode("a", nodeReport(earlier, registryauth.StateFailed), "budget spent")},
+			wantErr: "last: a still reports registry-auth policy " + earlier,
+		},
+		{
+			name: "failure for the policy is terminal", policyID: id, published: &managed,
+			nodes: []*corev1.Node{
+				flexNode("a", nodeReport(id, registryauth.StatePending), ""),
+				flexNode("b", nodeReport(id, registryauth.StateFailed), "budget spent"),
+			},
+			wantErr: "flex node b reports a terminal failure: budget spent",
+		},
+		{
+			name: "deleting and non-Flex nodes are not waited on", policyID: id, published: &managed,
+			nodes: []*corev1.Node{deleting, other, flexNode("a", nodeReport(id, registryauth.StateConfigured), "")},
+		},
+		{
+			name: "external policy needs no publication or labels", policyID: registryauth.ExternalPolicyID,
+			nodes: []*corev1.Node{flexNode("a", nil, "")},
+		},
+		{
+			name: "node still runs the managed policy", policyID: registryauth.ExternalPolicyID, published: &external,
+			nodes:   []*corev1.Node{flexNode("a", nodeReport(id, registryauth.StateConfigured), "")},
+			wantErr: "timed out waiting for Flex nodes to apply registry-auth policy external; last: a still reports registry-auth policy " + id,
+		},
+		{
+			name: "failure for the external policy is terminal", policyID: registryauth.ExternalPolicyID,
+			nodes:   []*corev1.Node{flexNode("a", nodeReport(registryauth.ExternalPolicyID, registryauth.StateFailed), "cannot restore the kubelet configuration")},
+			wantErr: "flex node a reports a terminal failure: cannot restore the kubelet configuration",
+		},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cond := &metav1.Condition{
-				Type: v1alpha3.MachineConditionRegistryAuth, Status: metav1.ConditionFalse,
-				Reason: tc.reason, ObservedGeneration: tc.observedGen,
-			}
-			machine := &v1alpha3.Machine{
-				ObjectMeta: metav1.ObjectMeta{Name: "n", Generation: tc.machineGen},
-				Spec:       v1alpha3.MachineSpec{RegistryAuth: tc.spec},
-				Status:     v1alpha3.MachineStatus{Conditions: []metav1.Condition{*cond}},
+			client := fake.NewClientset()
+			if tc.published != nil {
+				_, err := client.CoreV1().ConfigMaps(namespace).Create(t.Context(),
+					policyPublication(t, namespace, registryauth.Publication{Policy: *tc.published, PublishedAt: time.Now()}), metav1.CreateOptions{})
+				require.NoError(t, err)
 			}
 
-			wantReason := "External"
-			if tc.requested != nil {
-				wantReason = "Configured"
+			for _, node := range tc.nodes {
+				_, err := client.CoreV1().Nodes().Create(t.Context(), node, metav1.CreateOptions{})
+				require.NoError(t, err)
 			}
 
-			st := flexMachineStatus(machine, tc.requested, wantReason)
-			require.Equal(t, tc.wantTerminal, st.terminal, "terminal flag")
-			require.False(t, st.ready, "a False condition is never ready")
+			ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+			defer cancel()
+
+			err := nodePolicyWait{client: client, namespace: namespace, interval: 10 * time.Millisecond}.wait(ctx, t.Context(), tc.policyID)
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tc.wantErr)
+			}
 		})
 	}
+}
 
-	// A not-ready-but-converging status (no condition) is not terminal.
-	empty := &v1alpha3.Machine{ObjectMeta: metav1.ObjectMeta{Name: "n", Generation: 1}}
-	st := flexMachineStatus(empty, nil, "External")
-	require.False(t, st.terminal, "a not-yet-reported node is not terminal")
-	require.False(t, st.ready)
+// TestNodePolicyWaitAllowsTheRestartWindow verifies the wait outlasts the
+// command's deadline while the operator's restart window is still ahead, since
+// nodes restart their kubelets in turn across it.
+func TestNodePolicyWaitAllowsTheRestartWindow(t *testing.T) {
+	const namespace = "custom-system"
+
+	policy := attachTestConfig(attachTestCA(t))
+	client := fake.NewClientset(
+		policyPublication(t, namespace, registryauth.Publication{Policy: policy, PublishedAt: time.Now(), RestartWindowSeconds: 30}),
+		flexNode("a", nil, ""))
+
+	// The node takes its turn after the command's deadline.
+	turn := time.AfterFunc(300*time.Millisecond, func() {
+		node := flexNode("a", nodeReport(policy.PolicyID(), registryauth.StateConfigured), "")
+		_, err := client.CoreV1().Nodes().Update(context.Background(), node, metav1.UpdateOptions{})
+		assert.NoError(t, err)
+	})
+	defer turn.Stop()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+
+	var out bytes.Buffer
+
+	start := time.Now()
+
+	require.NoError(t, nodePolicyWait{client: client, namespace: namespace, out: &out, interval: 10 * time.Millisecond}.wait(ctx, t.Context(), policy.PolicyID()))
+	require.Greater(t, time.Since(start), 300*time.Millisecond)
+	require.Contains(t, out.String(), "Kubelet restarts are spread over 30s")
 }
 
 func TestGantryAttachACRRejectsConcurrentInvalidEndpoint(t *testing.T) {

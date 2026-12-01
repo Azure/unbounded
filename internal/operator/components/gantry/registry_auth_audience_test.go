@@ -20,7 +20,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 
-	unboundedv1alpha3 "github.com/Azure/unbounded/api/machina/v1alpha3"
 	"github.com/Azure/unbounded/internal/operator/component"
 	"github.com/Azure/unbounded/internal/registryauth"
 )
@@ -411,26 +410,4 @@ func TestRegistryAuthEventsCoalesceWithoutIdlePolling(t *testing.T) {
 	q.Done(key)
 	time.Sleep(300 * time.Millisecond)
 	require.Zero(t, q.Len(), "no timer should requeue a converged controller")
-}
-
-func TestRegistryAuthMachinePredicateReactsToPolicyAndState(t *testing.T) {
-	p := registryAuthMachinePredicate()
-
-	// A change to the reported condition enqueues.
-	old := &unboundedv1alpha3.Machine{ObjectMeta: metav1.ObjectMeta{Name: "m"}}
-	newer := old.DeepCopy()
-	newer.Status.Conditions = []metav1.Condition{{Type: unboundedv1alpha3.MachineConditionRegistryAuth, Status: metav1.ConditionFalse, Reason: "Configuring"}}
-	require.True(t, p.Update(event.UpdateEvent{ObjectOld: old, ObjectNew: newer}))
-
-	// An unrelated Machine change (no registry-auth policy or condition) does not.
-	plain := &unboundedv1alpha3.Machine{ObjectMeta: metav1.ObjectMeta{Name: "m"}}
-	plainNew := plain.DeepCopy()
-	plainNew.Spec.Isolation = "none"
-	require.False(t, p.Update(event.UpdateEvent{ObjectOld: plain, ObjectNew: plainNew}))
-
-	// A change to the desired policy enqueues.
-	withPolicy := &unboundedv1alpha3.Machine{ObjectMeta: metav1.ObjectMeta{Name: "m"}, Spec: unboundedv1alpha3.MachineSpec{RegistryAuth: &unboundedv1alpha3.RegistryAuthPolicy{Mode: registryauth.IdentityBindingMode}}}
-	withoutPolicy := withPolicy.DeepCopy()
-	withoutPolicy.Spec.RegistryAuth = nil
-	require.True(t, p.Update(event.UpdateEvent{ObjectOld: withPolicy, ObjectNew: withoutPolicy}))
 }

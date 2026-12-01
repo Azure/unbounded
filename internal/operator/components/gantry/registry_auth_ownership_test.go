@@ -51,18 +51,20 @@ func kindsOfDeletions(operations []component.Operation) map[string]bool {
 	return kinds
 }
 
-// TestRegistryAuthExternalDoesNotTouchUnownedMachinePolicy verifies that, when
-// the policy is external, the operator clears only the registry-auth field it
-// manages on a Machine and does not invent a policy on a Machine that has none.
-func TestRegistryAuthExternalDoesNotTouchUnownedMachinePolicy(t *testing.T) {
-	node := registryAuthFlexNodeMachine("flex-a")
-	// A Machine with no registry-auth policy: external mode must not patch it.
-	machine := registryAuthMachine("flex-a", nil, nil)
-	env := testEnv(t, authSource("mode: external"), node, machine)
+// TestRegistryAuthLeavesNodeLabelsToTheAgents verifies that the operator never
+// writes the registry-auth labels, which each agent owns on its own Node. When
+// the publication is gone, for example deleted by hand while nodes still run
+// the managed provider, the agents read its absence as the external policy, so
+// the operator writes nothing and waits for them to remove the provider.
+func TestRegistryAuthLeavesNodeLabelsToTheAgents(t *testing.T) {
+	node := registryAuthFlexNode("flex-a", reported("0123456789abcdef", registryauth.StateConfigured), "")
+	env := testEnv(t, authSource("mode: external"), node)
 
-	operations, _, err := planRegistryAuth(t.Context(), env)
+	operations, result, err := planRegistryAuth(t.Context(), env)
 	require.NoError(t, err)
-	require.Empty(t, operations, "an already-external Machine must not be patched")
+	require.Empty(t, operations, "the operator must not write Node labels or republish the external policy")
+	require.False(t, result.Ready)
+	require.Contains(t, result.Message, "flex-a still reports registry-auth policy 0123456789abcdef")
 }
 
 var (
