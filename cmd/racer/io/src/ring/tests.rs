@@ -515,10 +515,20 @@ fn kernel_ring_clamps_an_oversized_queue_without_shrinking_admission() {
     let Backend::Uring(ring) = &state.backend else {
         unreachable!("kernel reactor");
     };
-    assert_eq!(
-        ring.ring_entries(),
-        (uring::MAX_SQ_ENTRIES, 2 * uring::MAX_SQ_ENTRIES)
+    let (sq, cq) = ring.ring_entries();
+    // The ring is clamped to the kernel maximums, but a memory-constrained
+    // host can still shrink it on ENOMEM (`shrink_ring`), so assert the clamp
+    // bounds and the relations the driver preserves instead of the exact
+    // maximum. The driver sizes the CQ at twice the SQ and halves the SQ, so
+    // it stays a power of two down to the fallback floor.
+    assert!(sq <= uring::MAX_SQ_ENTRIES, "SQ {sq} exceeds the clamp");
+    assert!(cq <= uring::MAX_CQ_ENTRIES, "CQ {cq} exceeds the clamp");
+    assert_eq!(cq, 2 * sq, "CQ is sized at twice the SQ");
+    assert!(
+        sq >= uring::MIN_FALLBACK_SQ,
+        "SQ {sq} is below the fallback floor"
     );
+    assert!(sq.is_power_of_two(), "SQ {sq} is not a power of two");
     // The configured queue remains the operation admission bound.
     assert_eq!(state.ordinary_limit, 65536);
     assert_eq!(state.slab.capacity, 65536);

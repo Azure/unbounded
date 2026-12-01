@@ -35,7 +35,7 @@ pub(crate) const MAX_SQ_ENTRIES: u32 = 32768;
 
 /// Largest CQ the kernel accepts without `IORING_SETUP_CLAMP`
 /// (`IORING_MAX_CQ_ENTRIES`), twice [`MAX_SQ_ENTRIES`].
-const MAX_CQ_ENTRIES: u32 = 2 * MAX_SQ_ENTRIES;
+pub(crate) const MAX_CQ_ENTRIES: u32 = 2 * MAX_SQ_ENTRIES;
 
 /// Clamp a requested SQ size to the kernel maximum. The CQ is sized at twice
 /// this value, so it stays at or below [`MAX_CQ_ENTRIES`].
@@ -239,7 +239,7 @@ fn probe_ring<T>(mut build: impl FnMut(u32) -> std::io::Result<T>) -> std::io::R
 }
 
 /// Smallest SQ [`shrink_ring`] falls back to under memory pressure.
-const MIN_FALLBACK_SQ: u32 = 64;
+pub(crate) const MIN_FALLBACK_SQ: u32 = 64;
 
 /// Build with `sq` entries, halving on `ENOMEM` until it succeeds, fails
 /// otherwise, or reaches [`MIN_FALLBACK_SQ`] (or `sq`, if smaller).
