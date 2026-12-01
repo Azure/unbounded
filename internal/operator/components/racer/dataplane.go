@@ -350,6 +350,7 @@ func ValidateDataplaneOverride(original, candidate *unstructured.Unstructured) e
 		}
 
 		value := ""
+
 		if raw, ok := e["value"]; ok {
 			text, isString := raw.(string)
 			if !isString {
