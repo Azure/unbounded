@@ -7,8 +7,11 @@ use std::{os::fd::AsRawFd, time::Duration};
 // Linux UAPI setup flags.
 const SETUP_CQSIZE: u32 = 1 << 3;
 const SETUP_SUBMIT_ALL: u32 = 1 << 7;
+const SETUP_COOP_TASKRUN: u32 = 1 << 8;
+const SETUP_TASKRUN_FLAG: u32 = 1 << 9;
 const SETUP_SINGLE_ISSUER: u32 = 1 << 12;
 const SETUP_NORMAL: u32 = SETUP_CQSIZE | SETUP_SUBMIT_ALL | SETUP_SINGLE_ISSUER;
+const SETUP_COOPERATIVE: u32 = SETUP_NORMAL | SETUP_COOP_TASKRUN | SETUP_TASKRUN_FLAG;
 
 /// Counters for kernel entries, used to verify the skip-empty-enter contract.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -39,8 +42,10 @@ pub(crate) struct UringDriver {
 
 impl UringDriver {
     /// Build a ring with `sq` submission and `2 * sq` completion entries,
-    /// probing `SINGLE_ISSUER` and `SUBMIT_ALL` and falling back when the
-    /// kernel rejects them.
+    /// preferring `COOP_TASKRUN | TASKRUN_FLAG` with `SINGLE_ISSUER` and
+    /// `SUBMIT_ALL`, then falling back when the kernel rejects setup flags.
+    /// Cooperative task work avoids forceful task-work notification IPIs,
+    /// not device interrupts; `TASKRUN_FLAG` lets an empty submit drive it.
     ///
     /// The kernel charges ring memory to `RLIMIT_MEMLOCK` for unprivileged
     /// users, and the limit is shared by every ring the user holds. When
@@ -61,6 +66,12 @@ impl UringDriver {
                 }
                 if flags & SETUP_SINGLE_ISSUER != 0 {
                     builder.setup_single_issuer();
+                }
+                if flags & SETUP_COOP_TASKRUN != 0 {
+                    builder.setup_coop_taskrun();
+                }
+                if flags & SETUP_TASKRUN_FLAG != 0 {
+                    builder.setup_taskrun_flag();
                 }
                 builder.build(sq)
             })
@@ -174,7 +185,12 @@ pub(crate) fn more(flags: u32) -> bool {
 
 /// Probe setup combinations, keeping the first ring the kernel accepts.
 fn probe_ring<T>(mut build: impl FnMut(u32) -> std::io::Result<T>) -> std::io::Result<T> {
-    for flags in [SETUP_NORMAL, SETUP_CQSIZE | SETUP_SUBMIT_ALL, SETUP_CQSIZE] {
+    for flags in [
+        SETUP_COOPERATIVE,
+        SETUP_NORMAL,
+        SETUP_CQSIZE | SETUP_SUBMIT_ALL,
+        SETUP_CQSIZE,
+    ] {
         match build(flags) {
             Err(error) if error.raw_os_error() == Some(libc::EINVAL) && flags != SETUP_CQSIZE => (),
             result => return result,
@@ -203,9 +219,11 @@ fn shrink_ring<T>(
     }
 }
 
-/// Skip empty submissions only for known interrupt-driven modes.
+/// Skip empty submissions only for known modes without pending kernel work.
+/// `DEFER_TASKRUN` remains unsupported: it needs an explicit GETEVENTS policy,
+/// not just a broader setup mask. Unknown modes conservatively require entry.
 fn submission_required(setup_flags: u32, empty: bool, cq_overflow: bool, taskrun: bool) -> bool {
-    setup_flags & !SETUP_NORMAL != 0 || !empty || cq_overflow || taskrun
+    setup_flags & !SETUP_COOPERATIVE != 0 || !empty || cq_overflow || taskrun
 }
 
 /// Defer transient enter failures to the next turn; report fatal ones.
@@ -240,10 +258,68 @@ mod tests {
             }
         });
         assert_eq!(result.unwrap(), SETUP_CQSIZE);
-        assert_eq!(tried.len(), 3);
-        let result: std::io::Result<u32> =
-            probe_ring(|_| Err(std::io::Error::from_raw_os_error(libc::ENOMEM)));
-        assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::ENOMEM));
+        assert_eq!(
+            tried,
+            [
+                SETUP_COOPERATIVE,
+                SETUP_NORMAL,
+                SETUP_CQSIZE | SETUP_SUBMIT_ALL,
+                SETUP_CQSIZE,
+            ]
+        );
+
+        // A non-EINVAL failure at any tier must be returned without trying
+        // another setup mode. ENOMEM is handled by the outer shrink loop.
+        for fail_at in 0..4 {
+            for errno in [libc::ENOMEM, libc::EPERM, libc::ENOSYS, libc::EBUSY] {
+                let mut attempts = 0;
+                let result: std::io::Result<()> = probe_ring(|_| {
+                    let error = if attempts == fail_at {
+                        errno
+                    } else {
+                        libc::EINVAL
+                    };
+                    attempts += 1;
+                    Err(std::io::Error::from_raw_os_error(error))
+                });
+                assert_eq!(result.unwrap_err().raw_os_error(), Some(errno));
+                assert_eq!(attempts, fail_at + 1);
+            }
+        }
+    }
+
+    #[test]
+    fn probing_keeps_the_first_supported_mode() {
+        let modes = [
+            SETUP_COOPERATIVE,
+            SETUP_NORMAL,
+            SETUP_CQSIZE | SETUP_SUBMIT_ALL,
+            SETUP_CQSIZE,
+        ];
+        for (index, accepted) in modes.iter().copied().enumerate() {
+            let mut tried = Vec::new();
+            let result = probe_ring(|flags| {
+                tried.push(flags);
+                if flags == accepted {
+                    Ok(flags)
+                } else {
+                    Err(std::io::Error::from_raw_os_error(libc::EINVAL))
+                }
+            });
+            assert_eq!(result.unwrap(), accepted);
+            assert_eq!(tried, modes[..=index]);
+        }
+    }
+
+    #[test]
+    fn probing_returns_the_baseline_error() {
+        let mut attempts = 0;
+        let result: std::io::Result<()> = probe_ring(|_| {
+            attempts += 1;
+            Err(std::io::Error::from_raw_os_error(libc::EINVAL))
+        });
+        assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::EINVAL));
+        assert_eq!(attempts, 4);
     }
 
     #[test]
@@ -287,11 +363,41 @@ mod tests {
 
     #[test]
     fn empty_submission_is_skipped_only_in_known_modes() {
-        assert!(!submission_required(SETUP_NORMAL, true, false, false));
-        assert!(submission_required(SETUP_NORMAL, false, false, false));
-        assert!(submission_required(SETUP_NORMAL, true, true, false));
-        assert!(submission_required(SETUP_NORMAL, true, false, true));
-        assert!(submission_required(1 << 13, true, false, false));
+        for flags in [
+            SETUP_COOPERATIVE,
+            SETUP_NORMAL,
+            SETUP_CQSIZE | SETUP_SUBMIT_ALL,
+            SETUP_CQSIZE,
+        ] {
+            for empty in [true, false] {
+                for cq_overflow in [true, false] {
+                    for taskrun in [true, false] {
+                        assert_eq!(
+                            submission_required(flags, empty, cq_overflow, taskrun),
+                            !empty || cq_overflow || taskrun,
+                            "flags={flags:#x}, empty={empty}, overflow={cq_overflow}, taskrun={taskrun}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn defer_taskrun_and_unknown_modes_always_require_entry() {
+        const SETUP_DEFER_TASKRUN: u32 = 1 << 13;
+        for unsupported in [1, 1 << 1, SETUP_DEFER_TASKRUN, 1 << 31] {
+            for flags in [
+                unsupported,
+                SETUP_NORMAL | unsupported,
+                SETUP_COOPERATIVE | unsupported,
+            ] {
+                assert!(submission_required(flags, true, false, false));
+                assert!(submission_required(flags, false, false, false));
+                assert!(submission_required(flags, true, true, false));
+                assert!(submission_required(flags, true, false, true));
+            }
+        }
     }
 
     #[test]
