@@ -670,11 +670,14 @@ fn profile_thread_cap(io_shards: usize) -> usize {
 fn profile_plan(io_shards: usize) -> racer::worker::AffinityPlan {
     use racer::config::Config;
     use racer::worker::AffinityPlan;
+    let crypto = io_shards.div_ceil(2);
     let config = Config::from_lookup(|name| {
         Ok(match name {
             "RACER_CLUSTER_ID" => Some(CLUSTER.into()),
             "RACER_CONTROL_ENDPOINT" => Some("https://controller.invalid:443".into()),
             "RACER_MAX_THREADS" => Some(profile_thread_cap(io_shards).to_string()),
+            "RACER_IO_WORKERS" => Some(io_shards.to_string()),
+            "RACER_CRYPTO_HELPERS" => Some(crypto.to_string()),
             _ => None,
         })
     })
@@ -685,6 +688,7 @@ fn profile_plan(io_shards: usize) -> racer::worker::AffinityPlan {
         io_shards,
         "host CPU/quota/NUMA placement cannot provide requested I/O shards"
     );
+    assert_eq!(plan.helpers.len(), crypto);
     plan
 }
 
@@ -694,6 +698,8 @@ fn capped_profiles_count_io_shards_and_unique_crypto_threads() {
     let mut config = enrollment_io::default_config(CLUSTER);
     for (io, crypto, cap) in [(1, 1, 2), (2, 1, 3), (4, 2, 6)] {
         config.max_threads = profile_thread_cap(io);
+        config.io_workers = Some(io);
+        config.crypto_helpers = Some(crypto);
         assert_eq!(config.max_threads, cap);
         let plan = AffinityPlan::from_topology(
             &config,
@@ -713,7 +719,7 @@ fn capped_profiles_count_io_shards_and_unique_crypto_threads() {
         )
         .unwrap();
         assert_eq!(plan.pairs.len(), io);
-        assert_eq!(plan.crypto_groups().len(), crypto);
+        assert_eq!(plan.helpers.len(), crypto);
         assert_eq!(io + crypto, cap);
     }
 }
@@ -829,6 +835,8 @@ impl Process {
         }
         if let Some(plan) = &expected_plan {
             command.env("RACER_MAX_THREADS", plan.max_threads.to_string());
+            command.env("RACER_IO_WORKERS", plan.pairs.len().to_string());
+            command.env("RACER_CRYPTO_HELPERS", plan.helpers.len().to_string());
         } else {
             command.envs([
                 ("RACER_MAX_THREADS", "2"),
@@ -925,8 +933,8 @@ impl Process {
                     .iter()
                     .filter(|name| name.starts_with("racer-crypto-"))
                     .count(),
-                plan.crypto_groups().len(),
-                "crypto execution groups differ from planned placement: {names:?}"
+                plan.helpers.len(),
+                "crypto helpers differ from planned placement: {names:?}"
             );
             assert_eq!(
                 names
@@ -943,7 +951,7 @@ impl Process {
                     .iter()
                     .filter(|name| !name.starts_with("iou-wrk-"))
                     .count(),
-                plan.pairs.len() + plan.crypto_groups().len(),
+                plan.pairs.len() + plan.helpers.len(),
                 "application thread count must match the capped plan: {names:?}"
             );
         }
@@ -1543,15 +1551,7 @@ fn idle_process_threads_sleep_instead_of_polling() {
         .unwrap();
         AffinityPlan::discover(&config).unwrap()
     };
-    let groups = plan.crypto_groups();
-    if !groups.iter().any(|group| group.len() > 1) {
-        eprintln!(
-            "skipping: host placement gives {} I/O lanes and {} crypto helpers, none shared",
-            plan.pairs.len(),
-            groups.len()
-        );
-        return;
-    }
+    let groups = plan.helpers.len();
     let scratch = Scratch::new();
     let control = control::Control::start(&scratch.0);
     let (mut process, origins) = Process::start_with(
@@ -1613,7 +1613,7 @@ fn idle_process_threads_sleep_instead_of_polling() {
         .count();
     assert_eq!(
         (lanes + 1, helpers),
-        (plan.pairs.len(), groups.len()),
+        (plan.pairs.len(), groups),
         "expected the discovered plan's threads:\n{report}"
     );
     let cores = threads.iter().map(|(_, ticks, _)| *ticks).sum::<u64>() as f64 / hz / elapsed;

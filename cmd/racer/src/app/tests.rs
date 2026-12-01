@@ -832,21 +832,22 @@ fn queue_limited_plan(planned: usize, supported: usize) -> (Limits, AffinityPlan
         max_threads: planned * 2,
         pairs: (0..planned)
             .map(|id| {
-                let io = crate::affinity::CpuLocation {
-                    cpu: id,
-                    package: 0,
-                    core: id,
-                    numa_node: Some(0),
-                };
+                let cpus = (0..planned).collect();
                 crate::worker::WorkerPair {
                     worker: WorkerId(id as u16),
-                    crypto: io.clone(),
-                    io,
+                    node: Some(0),
+                    cpus,
                     nic: None,
+                    io_units: 1,
                 }
             })
             .collect(),
-        owner_cpu: None,
+        helpers: vec![crate::worker::HelperPlan {
+            node: Some(0),
+            cpus: (0..planned).collect(),
+            lanes: (0..planned).collect(),
+        }],
+        owner_cpus: None,
     };
     (config.limits, plan)
 }
@@ -1038,6 +1039,9 @@ fn worker_sizing_funds_diagnostics_and_ordinary_progress() {
         })
     })
     .unwrap();
+    // Five explicit lanes keep the per-worker queue budgets under test.
+    config.io_workers = Some(5);
+    config.crypto_helpers = Some(1);
     let mut plan = AffinityPlan::from_topology(
         &config,
         EffectiveTopology {
@@ -1093,8 +1097,9 @@ fn worker_sizing_funds_diagnostics_and_ordinary_progress() {
             );
             let mut rejected_plan = AffinityPlan {
                 pairs: plan.pairs.clone(),
+                helpers: plan.helpers.clone(),
                 max_threads: plan.max_threads,
-                owner_cpu: None,
+                owner_cpus: None,
             };
             assert!(matches!(
                 size_workers(&node, &mut rejected_plan, false),
@@ -1206,6 +1211,8 @@ fn worker_sizing_funds_derived_connection_pools() {
         })
     })
     .unwrap();
+    config.io_workers = Some(5);
+    config.crypto_helpers = Some(1);
     config.scale_limits(5).unwrap();
     let make_plan = || {
         AffinityPlan::from_topology(
@@ -1251,7 +1258,8 @@ fn worker_sizing_funds_derived_connection_pools() {
     }
     let limits = size_workers(&config.limits, &mut plan, false).unwrap();
     assert_eq!(plan.pairs.len(), 3);
-    assert_eq!(plan.crypto_groups(), vec![vec![0, 2], vec![1]]);
+    assert_eq!(plan.helpers.len(), 1);
+    assert_eq!(plan.crypto_helpers(), vec![(0, vec![0, 1, 2])]);
     assert_eq!(limits.client_connections.get(), 12);
 
     for (connections, neighbor, cause) in [
@@ -3008,12 +3016,14 @@ fn node_replacement_drains_all_workers_and_restart_converges() {
                 pairs: (0..2)
                     .map(|id| WorkerPair {
                         worker: WorkerId(id),
-                        io: cpu.clone(),
-                        crypto: cpu.clone(),
+                        node: None,
+                        cpus: std::collections::BTreeSet::from([cpu.cpu]),
                         nic: None,
+                        io_units: 1,
                     })
                     .collect(),
-                owner_cpu: None,
+                helpers: Vec::new(),
+                owner_cpus: None,
             },
             env.ctx.clone(),
         );
@@ -3125,12 +3135,14 @@ fn two_worker_real_control_key_lease_drain_and_checkpoint_cut() {
         pairs: (0..2)
             .map(|id| WorkerPair {
                 worker: WorkerId(id),
-                io: cpu.clone(),
-                crypto: cpu.clone(),
+                node: None,
+                cpus: std::collections::BTreeSet::from([cpu.cpu]),
                 nic: None,
+                io_units: 1,
             })
             .collect(),
-        owner_cpu: None,
+        helpers: Vec::new(),
+        owner_cpus: None,
     };
     let mut group = WorkerGroup::new(plan, env.ctx.clone());
     app.prepare_workers(None).unwrap();
@@ -3630,21 +3642,17 @@ fn bootstrap_iowq_policy_survives_last_ring_drop_and_lane_zero_reconfiguration()
         }
         let original = crate::affinity::current_cpus().unwrap();
         let cpu = *original.first().unwrap();
-        let location = crate::affinity::CpuLocation {
-            cpu,
-            package: 0,
-            core: 0,
-            numa_node: None,
-        };
         let plan = AffinityPlan {
             pairs: vec![crate::worker::WorkerPair {
                 worker: WorkerId(0),
-                io: location.clone(),
-                crypto: location,
+                node: None,
+                cpus: std::collections::BTreeSet::from([cpu]),
                 nic: None,
+                io_units: 1,
             }],
+            helpers: Vec::new(),
             max_threads: 3,
-            owner_cpu: None,
+            owner_cpus: None,
         };
         // Establish a pool, but no helpers, before bootstrap. Keeping this
         // generic ring active retains bootstrap helpers even on kernels that
@@ -4832,15 +4840,13 @@ fn assembled_peer_io_carries_maximum_client_context_over_eight_signed_links() {
 }
 
 #[test]
-fn peer_worker_partition_rejects_underfunding_and_reduces_worker_count() {
+fn peer_worker_partition_rejects_underfunding_for_one_lane() {
     use crate::affinity::CpuLocation;
     use crate::affinity::EffectiveTopology;
     let mut config = crate::test_support::cluster::config(false);
     config.max_threads = 4;
     config.limits.range_window_pages = NonZeroUsize::new(1).unwrap();
     config.limits.connections_per_neighbor = NonZeroUsize::new(1).unwrap();
-    // Fund control progress on all three planned shards so only context bytes
-    // determine which worker counts pass the boundary assertions below.
     config.limits.client_connections = NonZeroUsize::new(36).unwrap();
     let ordinary_floor = protocol::MIN_REQUEST_CONTEXT_BYTES
         + 4 * config.limits.header_bytes.get().max(MAX_FIELD_BYTES);
@@ -4850,10 +4856,6 @@ fn peer_worker_partition_rejects_underfunding_and_reduces_worker_count() {
         assert_eq!(
             partition_limits(&config.limits, 1, false).is_ok(),
             budget >= floor
-        );
-        assert_eq!(
-            partition_limits(&config.limits, 2, false).is_ok(),
-            budget >= 2 * floor
         );
         let mut plan = AffinityPlan::from_topology(
             &config,
@@ -4872,14 +4874,13 @@ fn peer_worker_partition_rejects_underfunding_and_reduces_worker_count() {
             &[],
         )
         .unwrap();
-        assert_eq!(plan.pairs.len(), 3);
+        assert_eq!(plan.pairs.len(), 1);
         let result = size_workers(&config.limits, &mut plan, false);
-        if budget < 2 * floor {
+        assert_eq!(plan.pairs.len(), 1);
+        if budget < floor {
             assert!(matches!(result, Err(Error::InvalidConfiguration)));
-            assert_eq!(plan.pairs.len(), 3);
         } else {
             let limits = result.unwrap();
-            assert_eq!(plan.pairs.len(), (budget / floor).min(2));
             assert!(limits.request_context_bytes.get() >= floor);
             let admission = flow_control::Quotas::new(AdmissionPolicy::new(limits));
             let diagnostics = admission

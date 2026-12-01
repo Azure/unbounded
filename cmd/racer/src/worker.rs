@@ -4,15 +4,17 @@
 //! must never cross threads; only bounded commands and completion-safe leases do.
 //! Drain flights before changing the worker map; no live remapping is implied.
 //!
-//! Each worker is an I/O shard. The I/O thread owns the service graph,
-//! flights, storage shard, and admission. Page AEAD runs on crypto helpers of a
-//! per-NUMA-node share through bounded owned job/completion messages. Helpers are
-//! identical workers: any helper runs any lane's jobs, so helper count is
-//! independent of I/O lane count. Buffers and key leases stay owned until
-//! completion even after cancellation. Queue wakeups and completion capacity
-//! must permit progress when I/O and helper threads share one CPU.
+//! Each worker is an I/O shard on one NUMA node, using that node's eligible CPU
+//! mask. The I/O thread owns the service graph, flights, storage shard, and
+//! admission. Page AEAD runs on a per-NUMA-node pool of identical crypto
+//! helpers through bounded owned job/completion messages. Any helper runs any
+//! lane's jobs, so helper count is independent of I/O lane count. Buffers and
+//! key leases stay owned until completion even after cancellation. Queue
+//! wakeups and completion capacity must permit progress when I/O and helper
+//! threads share a CPU mask.
 
 use crate::admission::AdmissionPolicy;
+#[cfg(test)]
 use crate::affinity::CpuLocation;
 use crate::affinity::EffectiveTopology;
 use crate::affinity::NicLocality;
@@ -41,7 +43,7 @@ use crate::security::CryptoPort;
 use crate::security::IoCryptoPort;
 use racer_wire::control::RailMapping;
 use std::collections::BTreeMap;
-use std::collections::HashMap;
+use std::collections::BTreeSet;
 use std::collections::HashSet;
 #[cfg(test)]
 use std::num::NonZeroUsize;
@@ -60,49 +62,36 @@ use std::time::Instant;
 #[cfg(test)]
 use crate::lifecycle::IDLE_WAIT;
 use crate::lifecycle::WORK_BUDGET;
-/// An allowed CPU that no lane or helper in `pairs` runs on, so the RDMA
-/// owner's grant and completion work does not queue behind a busy worker.
-/// Prefers a physical core no worker uses (not an SMT sibling of one), then
-/// the first helper's NUMA node, then the lowest CPU. `None` when every
-/// allowed CPU is taken.
-fn spare_cpu(cpus: &[CpuLocation], pairs: &[WorkerPair]) -> Option<CpuLocation> {
-    let used: HashSet<usize> = pairs
-        .iter()
-        .flat_map(|pair| [pair.io.cpu, pair.crypto.cpu])
-        .collect();
-    let cores: HashSet<(usize, usize)> = pairs
-        .iter()
-        .flat_map(|pair| [&pair.io, &pair.crypto])
-        .map(|location| (location.package, location.core))
-        .collect();
-    let anchor = pairs.first().map(|pair| pair.crypto.numa_node);
-    cpus.iter()
-        .filter(|location| !used.contains(&location.cpu))
-        .min_by_key(|location| {
-            (
-                cores.contains(&(location.package, location.core)),
-                anchor.is_some_and(|node| node != location.numa_node),
-                location.cpu,
-            )
-        })
-        .cloned()
-}
-/// One I/O shard and its crypto execution placement. Equal crypto CPU IDs identify
-/// the same execution thread. NIC locality never overrides the end-to-end rail.
+/// One I/O shard on a NUMA node. Every lane on a node uses that node's full
+/// eligible CPU mask; NIC locality never overrides the end-to-end rail.
 #[derive(Clone, Debug)]
 pub struct WorkerPair {
     pub worker: WorkerId,
-    pub io: CpuLocation,
-    pub crypto: CpuLocation,
+    pub node: Option<usize>,
+    pub cpus: BTreeSet<usize>,
     pub nic: Option<NicLocality>,
+    /// I/O capacity units the previous per-CPU layout gave this node, used for
+    /// the lane's bounded io-wq concurrency.
+    pub io_units: usize,
 }
-/// NUMA-local roughly 2:1 I/O/crypto placement, bounded by CPU and thread budgets.
+/// One crypto helper of a NUMA node's shared pool. Helpers are identical
+/// workers: any helper serves every lane of its node, and several helpers may
+/// serve the same lane.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HelperPlan {
+    pub node: Option<usize>,
+    pub cpus: BTreeSet<usize>,
+    pub lanes: Vec<usize>,
+}
+/// NUMA-local I/O lanes with per-node helper pools, bounded by CPU and thread
+/// budgets. Every role receives its node's eligible CPU mask rather than one CPU.
 pub struct AffinityPlan {
     pub pairs: Vec<WorkerPair>,
+    pub helpers: Vec<HelperPlan>,
     /// Includes the caller. Owned startup reserves an additional coordinator slot.
     pub max_threads: usize,
-    /// Allowed CPU no lane or helper uses, for the RDMA owner thread.
-    pub owner_cpu: Option<CpuLocation>,
+    /// Eligible CPUs of the first (NIC-local) lane's node, for the RDMA owner.
+    pub owner_cpus: Option<BTreeSet<usize>>,
 }
 #[cfg(test)]
 fn pair_count(max_threads: usize, topology: &EffectiveTopology) -> Result<usize> {
@@ -143,20 +132,15 @@ impl AffinityPlan {
             .max_threads
             .checked_sub(usize::from(config.enable_rdma))
             .ok_or(Error::InvalidConfiguration)?;
-        let cpus = topology.cpus.clone();
         let mut plan = Self::place_configured(config, max_threads, topology, rails)?;
         if config.enable_rdma {
-            plan.owner_cpu = spare_cpu(&cpus, &plan.pairs);
+            plan.owner_cpus = plan.pairs.first().map(|lane| lane.cpus.clone());
         }
         Ok(plan)
     }
-    /// CPU for the RDMA owner thread: a spare from planning when one exists,
-    /// else the first crypto helper's CPU.
-    pub fn owner_cpu(&self) -> Option<usize> {
-        self.owner_cpu
-            .as_ref()
-            .or_else(|| self.pairs.first().map(|pair| &pair.crypto))
-            .map(|location| location.cpu)
+    /// CPUs for the RDMA owner thread: the first (NIC-local) lane's node mask.
+    pub fn owner_cpus(&self) -> Option<&BTreeSet<usize>> {
+        self.owner_cpus.as_ref()
     }
     fn place_configured(
         config: &Config,
@@ -170,32 +154,52 @@ impl AffinityPlan {
                     && (rails.is_empty()
                         || rails.iter().any(|rail| rail.numa_node == nic.numa_node))
             });
-            let pairs =
+            let placements =
                 crate::affinity::place_exact(topology, max_threads, io, helpers, config.allow_smt)
                     .map_err(|error| {
                         eprintln!("racer: affinity placement failed: {error}");
                         Error::InvalidConfiguration
-                    })?
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, placement)| {
-                        Ok(WorkerPair {
-                            worker: WorkerId(
-                                u16::try_from(index).map_err(|_| Error::InvalidConfiguration)?,
-                            ),
-                            io: placement.lane,
-                            crypto: placement.helper,
-                            nic: placement.nic,
-                        })
-                    })
-                    .collect::<Result<_>>()?;
-            return Ok(Self {
-                pairs,
-                max_threads,
-                owner_cpu: None,
-            });
+                    })?;
+            Self::from_placements(placements, max_threads)
+        } else {
+            Self::place_with_policy(max_threads, topology, rails, config.allow_smt)
         }
-        Self::place_with_policy(max_threads, topology, rails, config.allow_smt)
+    }
+    pub(crate) fn from_placements(
+        placements: crate::affinity::PlacementPlan,
+        max_threads: usize,
+    ) -> Result<Self> {
+        let pairs = placements
+            .lanes
+            .into_iter()
+            .enumerate()
+            .map(|(index, lane)| {
+                Ok(WorkerPair {
+                    worker: WorkerId(
+                        u16::try_from(index).map_err(|_| Error::InvalidConfiguration)?,
+                    ),
+                    node: lane.node,
+                    cpus: lane.cpus,
+                    nic: lane.nic,
+                    io_units: lane.io_units,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let helpers = placements
+            .helpers
+            .into_iter()
+            .map(|helper| HelperPlan {
+                node: helper.node,
+                cpus: helper.cpus,
+                lanes: helper.lanes,
+            })
+            .collect();
+        Ok(Self {
+            pairs,
+            helpers,
+            max_threads,
+            owner_cpus: None,
+        })
     }
     #[cfg(test)]
     fn place(
@@ -216,34 +220,34 @@ impl AffinityPlan {
             nic.numa_node.is_some()
                 && (rails.is_empty() || rails.iter().any(|rail| rail.numa_node == nic.numa_node))
         });
-        let pairs =
-            crate::affinity::place(topology, max_threads, usize::from(u16::MAX) + 1, allow_smt)?
-                .into_iter()
-                .enumerate()
-                .map(|(index, placement)| WorkerPair {
-                    worker: WorkerId(index as u16),
-                    io: placement.lane,
-                    crypto: placement.helper,
-                    nic: placement.nic,
-                })
-                .collect();
-        Ok(Self {
-            pairs,
-            max_threads,
-            owner_cpu: None,
-        })
+        let placements =
+            crate::affinity::place(topology, max_threads, usize::from(u16::MAX) + 1, allow_smt)?;
+        Self::from_placements(placements, max_threads)
+    }
+    /// Number of I/O lanes the previous per-CPU placement would have created
+    /// for the same eligible CPUs, summed over planned NUMA nodes. Node-wide
+    /// default budgets scale by this count so they do not shrink when one lane
+    /// replaces many.
+    pub fn capacity_units(&self) -> usize {
+        let mut nodes = BTreeMap::new();
+        for lane in &self.pairs {
+            nodes.insert(lane.node, lane.io_units);
+        }
+        nodes.values().sum()
+    }
+    /// Capacity units to scale node-wide default budgets by. An explicit I/O
+    /// worker count is a floor, so its budgets never shrink below the configured
+    /// lane count.
+    pub fn budget_units(&self, explicit_io_workers: Option<usize>) -> usize {
+        self.capacity_units().max(explicit_io_workers.unwrap_or(1))
     }
     /// Per-lane key of the helpers that may run each other's crypto jobs: the
-    /// crypto NUMA node, so stolen work never crosses a known NUMA boundary.
+    /// lane's NUMA node, so stolen work never crosses a known NUMA boundary.
     pub fn crypto_share_keys(&self) -> Vec<Option<usize>> {
-        self.pairs
-            .iter()
-            .map(|pair| pair.crypto.numa_node)
-            .collect()
+        self.pairs.iter().map(|lane| lane.node).collect()
     }
-    /// Each lane owns one I/O CPU's helper budget. Its pool can use the planned
-    /// I/O CPUs on that NUMA node, never crypto-only, spare, or host-online-only
-    /// CPUs. Without NUMA information, stay on the lane's own CPU.
+    /// Each lane uses its node's full eligible CPU mask and a bounded io-wq
+    /// budget equal to the node's I/O capacity units.
     fn iowq_configs(&self) -> Result<Vec<racer_io::ring::IowqConfig>> {
         (0..self.pairs.len())
             .map(|lane| self.iowq_config(lane))
@@ -252,75 +256,41 @@ impl AffinityPlan {
     /// Also used before enrollment: lane zero runs on the bootstrap caller, so
     /// its existing helpers must already have this policy when workers start.
     pub(crate) fn iowq_config(&self, lane: usize) -> Result<racer_io::ring::IowqConfig> {
-        let pair = self.pairs.get(lane).ok_or(Error::InvalidConfiguration)?;
-        let cpus = self
-            .pairs
-            .iter()
-            .filter(|other| {
-                other.io.cpu == pair.io.cpu
-                    || pair.io.numa_node.is_some() && other.io.numa_node == pair.io.numa_node
-            })
-            .map(|other| other.io.cpu)
-            .collect();
-        racer_io::ring::IowqConfig::new(1, cpus).map_err(Into::into)
-    }
-    /// Deterministic execution groups ordered by crypto CPU, then pair index.
-    pub fn crypto_groups(&self) -> Vec<Vec<usize>> {
-        let mut groups = BTreeMap::<usize, Vec<usize>>::new();
-        for (index, pair) in self.pairs.iter().enumerate() {
-            groups.entry(pair.crypto.cpu).or_default().push(index);
+        let lane = self.pairs.get(lane).ok_or(Error::InvalidConfiguration)?;
+        if lane.cpus.is_empty() {
+            return Err(Error::InvalidConfiguration);
         }
-        groups.into_values().collect()
-    }
-    /// Lanes served by each helper thread, in `crypto_groups` order. Helpers
-    /// are identical workers of one NUMA share, so each serves every lane of
-    /// its share even when only some lanes run on its crypto CPU.
-    pub fn crypto_helper_lanes(&self) -> Vec<Vec<usize>> {
-        let mut by_node = BTreeMap::<Option<usize>, Vec<usize>>::new();
-        for (index, pair) in self.pairs.iter().enumerate() {
-            by_node
-                .entry(pair.crypto.numa_node)
-                .or_default()
-                .push(index);
-        }
-        self.crypto_groups()
-            .into_iter()
-            .map(|group| {
-                let node = self.pairs[group[0]].crypto.numa_node;
-                by_node[&node].clone()
-            })
-            .collect()
+        let maximum = lane.cpus.len().min((i32::MAX / 4) as usize);
+        let budget = lane.io_units.clamp(1, maximum) as u32;
+        racer_io::ring::IowqConfig::new(budget, lane.cpus.clone()).map_err(Into::into)
     }
     /// Representative worker lane and served lanes for each helper thread, in
-    /// `crypto_groups` order. The representative lane selects test placement
-    /// metadata; it does not restrict which lanes the helper may run.
+    /// plan order. The representative lane selects test placement metadata; it
+    /// does not restrict which lanes the helper may run.
     pub fn crypto_helpers(&self) -> Vec<(usize, Vec<usize>)> {
-        self.crypto_groups()
-            .into_iter()
-            .zip(self.crypto_helper_lanes())
-            .map(|(group, lanes)| (group[0], lanes))
+        self.helpers
+            .iter()
+            .map(|helper| {
+                (
+                    helper.lanes.first().copied().unwrap_or(0),
+                    helper.lanes.clone(),
+                )
+            })
             .collect()
     }
-    /// Drop unfunded shards and rebalance surviving local groups without adding
-    /// threads or moving an assignment across a known NUMA boundary.
+    /// Drop unfunded lanes and the helper pools of nodes that no longer have a
+    /// lane. Never moves a lane across a NUMA boundary.
     pub(crate) fn reduce_workers(&mut self, count: usize) {
         self.pairs.truncate(count);
-        let mut nodes = BTreeMap::<_, Vec<usize>>::new();
-        for (index, pair) in self.pairs.iter().enumerate() {
-            nodes.entry(pair.io.numa_node).or_default().push(index);
+        let mut nodes = BTreeMap::<Option<usize>, Vec<usize>>::new();
+        for (index, lane) in self.pairs.iter().enumerate() {
+            nodes.entry(lane.node).or_default().push(index);
         }
-        for indices in nodes.into_values() {
-            let mut crypto = BTreeMap::new();
-            for &index in &indices {
-                let cpu = &self.pairs[index].crypto;
-                crypto.entry(cpu.cpu).or_insert_with(|| cpu.clone());
-            }
-            let crypto = crypto
-                .into_values()
-                .take(indices.len().div_ceil(2))
-                .collect::<Vec<_>>();
-            for (offset, index) in indices.into_iter().enumerate() {
-                self.pairs[index].crypto = crypto[offset % crypto.len()].clone();
+        self.helpers
+            .retain(|helper| nodes.contains_key(&helper.node));
+        for helper in &mut self.helpers {
+            if let Some(lanes) = nodes.get(&helper.node) {
+                helper.lanes.clone_from(lanes);
             }
         }
     }
@@ -520,23 +490,22 @@ impl WorkerGroup {
             return Err(Error::InvalidConfiguration);
         }
         let mut workers = HashSet::new();
-        let mut crypto_locations = HashMap::new();
-        for pair in &self.plan.pairs {
-            if !workers.insert(pair.worker) {
+        for lane in &self.plan.pairs {
+            if !workers.insert(lane.worker) || lane.cpus.is_empty() {
                 return Err(Error::InvalidConfiguration);
             }
-            if matches!((pair.io.numa_node, pair.crypto.numa_node), (Some(io), Some(crypto)) if io != crypto)
-            {
+        }
+        for helper in &self.plan.helpers {
+            if helper.cpus.is_empty() {
                 return Err(Error::InvalidConfiguration);
             }
-            // Public plan literals bypass discovery. One execution CPU must have
-            // one consistent topology record across all of its shared shards.
-            let location = (pair.crypto.package, pair.crypto.core, pair.crypto.numa_node);
-            if crypto_locations
-                .insert(pair.crypto.cpu, location)
-                .is_some_and(|previous| previous != location)
-            {
-                return Err(Error::InvalidConfiguration);
+            for &lane in &helper.lanes {
+                let Some(lane) = self.plan.pairs.get(lane) else {
+                    return Err(Error::InvalidConfiguration);
+                };
+                if lane.node != helper.node {
+                    return Err(Error::InvalidConfiguration);
+                }
             }
         }
         self.runtime = Group::new(runtime_plan(&self.plan));
@@ -699,22 +668,19 @@ fn runtime_plan(plan: &AffinityPlan) -> Plan {
         lanes: plan
             .pairs
             .iter()
-            .map(|pair| Lane {
-                name: format!("racer-io-{}", pair.worker.0),
-                cpu: pair.io.cpu,
+            .map(|lane| Lane {
+                name: format!("racer-io-{}", lane.worker.0),
+                cpus: lane.cpus.clone(),
             })
             .collect(),
         helpers: plan
-            .crypto_groups()
-            .into_iter()
-            .zip(plan.crypto_helper_lanes())
-            .map(|(group, lanes)| {
-                let cpu = plan.pairs[group[0]].crypto.cpu;
-                Helper {
-                    name: format!("racer-crypto-{cpu}"),
-                    cpu,
-                    lanes,
-                }
+            .helpers
+            .iter()
+            .enumerate()
+            .map(|(index, helper)| Helper {
+                name: format!("racer-crypto-{index}"),
+                cpus: helper.cpus.clone(),
+                lanes: helper.lanes.clone(),
             })
             .collect(),
         max_threads: plan.max_threads,
@@ -1143,23 +1109,24 @@ impl Service<RequestScope> for IoService {
 
 #[cfg(test)]
 fn colocated_plan(max_threads: usize, workers: u16) -> AffinityPlan {
-    let location = crate::affinity::CpuLocation {
-        cpu: *current_cpus().unwrap().first().unwrap(),
-        package: 0,
-        core: 0,
-        numa_node: None,
-    };
+    let cpus = BTreeSet::from([*current_cpus().unwrap().first().unwrap()]);
     AffinityPlan {
         pairs: (0..workers)
             .map(|id| WorkerPair {
                 worker: WorkerId(id),
-                io: location.clone(),
-                crypto: location.clone(),
+                node: None,
+                cpus: cpus.clone(),
                 nic: None,
+                io_units: 1,
             })
             .collect(),
+        helpers: vec![HelperPlan {
+            node: None,
+            cpus: cpus.clone(),
+            lanes: (0..usize::from(workers)).collect(),
+        }],
         max_threads,
-        owner_cpu: None,
+        owner_cpus: None,
     }
 }
 
@@ -1175,30 +1142,31 @@ mod tests {
     use std::thread;
 
     #[test]
-    fn iowq_policy_uses_final_numa_local_io_cpus_and_one_cpu_per_lane() {
-        let mut plan = colocated_plan(12, 5);
-        for (pair, (cpu, node)) in plan.pairs.iter_mut().zip([
-            (3, Some(0)),
-            (65, Some(1)),
-            (1024, Some(0)),
-            (9, None),
-            (11, None),
+    fn iowq_policy_uses_each_lane_node_mask_and_capacity_budget() {
+        let mut plan = colocated_plan(12, 3);
+        for (lane, (cpus, node, units)) in plan.pairs.iter_mut().zip([
+            (BTreeSet::from([3, 1024]), Some(0), 4),
+            (BTreeSet::from([65]), Some(1), 1),
+            (BTreeSet::from([9, 11]), None, 2),
         ]) {
-            pair.io.cpu = cpu;
-            pair.io.numa_node = node;
-            pair.crypto.cpu = 127;
+            lane.cpus = cpus;
+            lane.node = node;
+            lane.io_units = units;
         }
         let policies = plan.iowq_configs().unwrap();
-        let expected = [vec![3, 1024], vec![65], vec![3, 1024], vec![9], vec![11]];
-        for (policy, expected) in policies.iter().zip(expected) {
-            assert_eq!(policy.cpu_budget(), 1);
-            assert_eq!(policy.cpus(), &expected.into_iter().collect());
-            assert!(!policy.cpus().contains(&127), "do not use crypto CPUs");
+        for (policy, (cpus, units)) in policies.iter().zip([
+            (BTreeSet::from([3, 1024]), 2),
+            (BTreeSet::from([65]), 1),
+            (BTreeSet::from([9, 11]), 2),
+        ]) {
+            assert_eq!(policy.cpu_budget(), units);
+            assert_eq!(policy.cpus(), &cpus);
         }
-        plan.reduce_workers(2);
+        plan.reduce_workers(1);
         let policies = plan.iowq_configs().unwrap();
-        assert_eq!(policies[0].cpus(), &std::collections::BTreeSet::from([3]));
-        assert_eq!(policies[1].cpus(), &std::collections::BTreeSet::from([65]));
+        assert_eq!(policies.len(), 1);
+        assert_eq!(policies[0].cpus(), &BTreeSet::from([3, 1024]));
+        assert_eq!(policies[0].cpu_budget(), 2);
     }
 
     #[test]
@@ -1236,7 +1204,7 @@ mod tests {
                 return;
             }
             let plan = colocated_plan(4, 1);
-            crate::affinity::pin_cpu(plan.pairs[0].io.cpu).unwrap();
+            crate::affinity::set_cpus(&plan.pairs[0].cpus).unwrap();
             let limits = crate::test_support::cluster::config(false).limits;
             let entries = limits.queue_entries.get() as u32;
             let resources = Resources::new(limits, vec![WorkerId(0)], 1, env.ctx)
@@ -1535,19 +1503,17 @@ mod tests {
         group.join().unwrap();
     }
     mod affinity {
-        //! Racer NIC-local role assignment using runtime-discovered topology.
+        //! Racer NIC-local lane and helper placement using runtime-discovered topology.
         //!
-        //! I/O shards share NUMA-local crypto threads at approximately a 2:1 ratio.
-        //! Use every eligible physical core unless CPU or resource budgets limit workers.
-        //! On a one-CPU cpuset, pin both roles to that CPU to preserve progress.
-        //! Quotas limit execution time, not CPU affinity. Keep rail selection deterministic
-        //! across nodes; local pair placement must not change the page's selected rail.
-        //! Opt-in SMT counts allowed logical CPUs. Reactors prefer distinct physical cores.
+        //! One I/O lane runs on each NUMA node with eligible CPUs. A per-node pool
+        //! of identical crypto helpers serves every lane of that node, so helper
+        //! count is independent of lane count. Every role uses the node's eligible
+        //! CPU mask instead of one pinned CPU. Opt-in SMT counts allowed logical
+        //! CPUs; otherwise SMT siblings are removed from the masks.
 
         #[cfg(test)]
         use crate::affinity::CpuQuota;
         use crate::affinity::current_cpus;
-        use crate::affinity::pin_cpu;
         use crate::affinity::set_cpus;
         use crate::worker::*;
 
@@ -1558,16 +1524,13 @@ mod tests {
             use std::collections::BTreeSet;
             use std::num::NonZeroU64;
 
-            fn topology(cores: usize, quota: Option<(u64, u64)>) -> EffectiveTopology {
+            fn config() -> Config {
+                crate::test_support::cluster::config(false)
+            }
+
+            fn topology(cpus: Vec<CpuLocation>, quota: Option<(u64, u64)>) -> EffectiveTopology {
                 EffectiveTopology {
-                    cpus: (0..cores)
-                        .map(|cpu| CpuLocation {
-                            cpu,
-                            package: 0,
-                            core: cpu,
-                            numa_node: Some(0),
-                        })
-                        .collect(),
+                    cpus,
                     quota: quota.map(|(quota, period)| CpuQuota {
                         quota: NonZeroU64::new(quota).unwrap(),
                         period: NonZeroU64::new(period).unwrap(),
@@ -1576,593 +1539,341 @@ mod tests {
                 }
             }
 
+            fn split_nodes(sizes: &[usize]) -> EffectiveTopology {
+                let mut cpus = Vec::new();
+                let mut offset = 0;
+                for (node, &size) in sizes.iter().enumerate() {
+                    for cpu in offset..offset + size {
+                        cpus.push(CpuLocation {
+                            cpu,
+                            package: node,
+                            core: cpu - offset,
+                            numa_node: Some(node),
+                        });
+                    }
+                    offset += size;
+                }
+                topology(cpus, None)
+            }
+
+            fn helper_counts(plan: &AffinityPlan) -> BTreeMap<Option<usize>, usize> {
+                let mut counts = BTreeMap::new();
+                for helper in &plan.helpers {
+                    *counts.entry(helper.node).or_default() += 1;
+                }
+                counts
+            }
+
+            /// The default plan places one lane per NUMA node and a bounded helper
+            /// pool per node, all on the node's full eligible CPU mask.
             #[test]
-            fn rdma_owner_gets_a_spare_cpu_off_busy_cores() {
-                let mut config = crate::test_support::cluster::config(false);
+            fn default_plan_places_one_lane_per_node_with_node_masks() {
+                let plan = AffinityPlan::place(usize::MAX, split_nodes(&[72, 72]), &[]).unwrap();
+                assert_eq!(plan.pairs.len(), 2);
+                assert_eq!(plan.helpers.len(), 16);
+                assert_eq!(
+                    helper_counts(&plan),
+                    BTreeMap::from([(Some(0), 8), (Some(1), 8)])
+                );
+                assert_eq!(plan.crypto_share_keys(), vec![Some(0), Some(1)]);
+                for (lane, (node, range)) in plan
+                    .pairs
+                    .iter()
+                    .zip([(0usize, 0usize..72), (1usize, 72usize..144)])
+                {
+                    assert_eq!(lane.node, Some(node));
+                    assert_eq!(lane.cpus, range.collect());
+                    assert_eq!(lane.io_units, 48);
+                }
+                assert_eq!(plan.capacity_units(), 96);
+                let runtime = runtime_plan(&plan);
+                assert_eq!(runtime.lanes.len(), 1 + 1);
+                assert_eq!(runtime.helpers.len(), 16);
+                assert_eq!(runtime.lanes[0].name, "racer-io-0");
+                assert_eq!(runtime.helpers[0].name, "racer-crypto-0");
+                assert_eq!(runtime.helpers[0].cpus, plan.pairs[0].cpus);
+                assert_eq!(runtime.helpers[0].lanes, vec![0]);
+            }
+
+            /// A small node still gets one lane and one helper.
+            #[test]
+            fn small_node_gets_one_lane_and_one_helper() {
+                let plan = AffinityPlan::place(usize::MAX, split_nodes(&[4]), &[]).unwrap();
+                assert_eq!(plan.pairs.len(), 1);
+                assert_eq!(plan.helpers.len(), 1);
+                assert_eq!(plan.pairs[0].cpus, BTreeSet::from([0, 1, 2, 3]));
+                assert_eq!(plan.helpers[0].cpus, plan.pairs[0].cpus);
+                assert_eq!(plan.pairs[0].io_units, 3);
+                assert_eq!(plan.capacity_units(), 3);
+            }
+
+            /// RDMA keeps a thread for the owner and gives it the first lane's
+            /// node mask instead of a single spare CPU.
+            #[test]
+            fn rdma_owner_uses_the_first_nic_local_node_mask() {
+                let mut config = config();
                 config.enable_rdma = true;
                 config.max_threads = 31;
-                let plan = AffinityPlan::from_topology(&config, topology(72, None), &[]).unwrap();
-                let owner = plan.owner_cpu().unwrap();
-                assert!(
-                    plan.pairs
-                        .iter()
-                        .all(|pair| pair.io.cpu != owner && pair.crypto.cpu != owner),
-                    "owner {owner} shares a worker CPU"
-                );
-                // Without RDMA no owner CPU is planned.
-                config.enable_rdma = false;
-                let plan = AffinityPlan::from_topology(&config, topology(72, None), &[]).unwrap();
-                assert!(plan.owner_cpu.is_none());
-            }
-
-            #[test]
-            fn spare_cpu_prefers_unused_core_then_local_node() {
-                let at = |cpu, core, numa| CpuLocation {
-                    cpu,
-                    package: 0,
-                    core,
-                    numa_node: Some(numa),
-                };
-                let pair = WorkerPair {
-                    worker: WorkerId(0),
-                    io: at(0, 0, 0),
-                    crypto: at(1, 1, 0),
-                    nic: None,
-                };
-                // CPU 2 is an SMT sibling of the busy core 0; CPU 3 is a free
-                // core on a remote node; CPU 4 is a free local core.
-                let cpus = [
-                    at(0, 0, 0),
-                    at(1, 1, 0),
-                    at(2, 0, 0),
-                    at(3, 5, 1),
-                    at(4, 6, 0),
-                ];
-                assert_eq!(
-                    spare_cpu(&cpus, std::slice::from_ref(&pair)).unwrap().cpu,
-                    4
-                );
-                assert_eq!(
-                    spare_cpu(&cpus[..4], std::slice::from_ref(&pair))
-                        .unwrap()
-                        .cpu,
-                    3
-                );
-                assert_eq!(
-                    spare_cpu(&cpus[..3], std::slice::from_ref(&pair))
-                        .unwrap()
-                        .cpu,
-                    2
-                );
-                assert!(spare_cpu(&cpus[..2], std::slice::from_ref(&pair)).is_none());
-                // With no spare, the owner falls back to the first helper.
-                let plan = AffinityPlan {
-                    pairs: vec![pair],
-                    max_threads: 2,
-                    owner_cpu: None,
-                };
-                assert_eq!(plan.owner_cpu(), Some(1));
-            }
-
-            #[test]
-            fn thirty_thread_baseline_preserves_twenty_io_and_ten_crypto_assignments() {
-                let plan = AffinityPlan::place(30, topology(72, None), &[]).unwrap();
+                let mut hardware = split_nodes(&[4, 4]);
+                hardware.nics.push(NicLocality {
+                    device: "mlx5_1".into(),
+                    numa_node: Some(1),
+                });
+                let plan = AffinityPlan::from_topology(&config, hardware.clone(), &[]).unwrap();
                 assert_eq!(plan.max_threads, 30);
-                assert_eq!(plan.pairs.len(), 20);
-                for (index, pair) in plan.pairs.iter().enumerate() {
-                    assert_eq!(pair.worker, WorkerId(index as u16));
-                    assert_eq!(pair.io.cpu, index);
-                    assert_eq!(pair.crypto.cpu, 20 + index % 10);
-                    assert_eq!(pair.io.numa_node, Some(0));
-                    assert_eq!(pair.crypto.numa_node, Some(0));
-                }
+                assert_eq!(plan.pairs[0].node, Some(1));
+                assert_eq!(plan.owner_cpus().unwrap(), &BTreeSet::from([4, 5, 6, 7]));
+                assert_eq!(plan.owner_cpus().unwrap(), &plan.pairs[0].cpus);
+                config.enable_rdma = false;
+                let plan = AffinityPlan::from_topology(&config, hardware, &[]).unwrap();
+                assert!(plan.owner_cpus().is_none());
+            }
+
+            /// SMT filtering removes siblings from the masks and from the old
+            /// layout's capacity count.
+            #[test]
+            fn smt_filtering_removes_siblings_from_masks() {
+                let cpus = (0..8)
+                    .map(|cpu| CpuLocation {
+                        cpu,
+                        package: 0,
+                        core: cpu % 4,
+                        numa_node: Some(0),
+                    })
+                    .collect();
+                let hardware = topology(cpus, None);
+                let physical =
+                    AffinityPlan::place_with_policy(8, hardware.clone(), &[], false).unwrap();
+                assert_eq!(physical.pairs.len(), 1);
+                assert_eq!(physical.helpers.len(), 1);
                 assert_eq!(
-                    plan.crypto_groups(),
-                    (0..10)
-                        .map(|index| vec![index, index + 10])
-                        .collect::<Vec<_>>()
+                    physical.pairs[0].cpus,
+                    BTreeSet::from([0, 1, 2, 3]),
+                    "one eligible CPU per physical core"
                 );
+                assert_eq!(physical.capacity_units(), 3);
+                let logical = AffinityPlan::place_with_policy(8, hardware, &[], true).unwrap();
+                assert_eq!(logical.pairs.len(), 1);
+                assert_eq!(logical.helpers.len(), 1);
+                assert_eq!(
+                    logical.pairs[0].cpus,
+                    BTreeSet::from([0, 1, 2, 3, 4, 5, 6, 7])
+                );
+                assert_eq!(logical.capacity_units(), 5);
+            }
+
+            /// Uneven nodes each get exactly one lane over their own CPUs.
+            #[test]
+            fn uneven_numa_nodes_get_one_lane_each_on_their_own_masks() {
+                for sizes in [vec![1], vec![1, 7], vec![2, 5, 9], vec![4, 4]] {
+                    let plan = AffinityPlan::place(usize::MAX, split_nodes(&sizes), &[]).unwrap();
+                    assert_eq!(plan.pairs.len(), sizes.len());
+                    assert_eq!(
+                        plan.helpers.len(),
+                        sizes
+                            .iter()
+                            .map(|size| size.div_ceil(crate::affinity::CPUS_PER_HELPER))
+                            .sum::<usize>()
+                    );
+                    let mut covered = BTreeSet::new();
+                    for (node, lane) in plan.pairs.iter().enumerate() {
+                        let expected = sizes[..node].iter().sum::<usize>();
+                        let mask = (expected..expected + sizes[node]).collect::<BTreeSet<_>>();
+                        assert_eq!(lane.node, Some(node));
+                        assert_eq!(lane.cpus, mask);
+                        covered.extend(mask);
+                    }
+                    assert_eq!(covered.len(), sizes.iter().sum::<usize>());
+                    assert!(plan.helpers.iter().all(|helper| !helper.lanes.is_empty()));
+                }
+            }
+
+            /// Quota and thread caps shrink helper pools first, then drop the
+            /// lowest-priority node with its lane and helpers.
+            #[test]
+            fn quota_and_thread_caps_shrink_helpers_then_nodes() {
+                let quota = topology(split_nodes(&[72, 72]).cpus, Some((5, 1)));
+                let plan = AffinityPlan::place(usize::MAX, quota, &[]).unwrap();
+                assert_eq!(plan.pairs.len(), 2);
+                assert_eq!(
+                    helper_counts(&plan),
+                    BTreeMap::from([(Some(0), 2), (Some(1), 1)])
+                );
+                let plan = AffinityPlan::place(3, split_nodes(&[72, 72]), &[]).unwrap();
+                assert_eq!(plan.pairs.len(), 1);
+                assert_eq!(plan.pairs[0].node, Some(0));
+                assert_eq!(plan.helpers.len(), 1);
+                assert_eq!(plan.helpers[0].node, Some(0));
+            }
+
+            /// Explicit counts allow more helpers than lanes and apportion the
+            /// pool by each node's lane count.
+            #[test]
+            fn explicit_counts_allow_more_helpers_than_lanes() {
+                let mut config = config();
+                config.io_workers = Some(2);
+                config.crypto_helpers = Some(5);
+                config.max_threads = 7;
+                let plan = AffinityPlan::from_topology(&config, split_nodes(&[4, 4]), &[]).unwrap();
+                assert_eq!(plan.pairs.len(), 2);
+                assert_eq!(plan.helpers.len(), 5);
+                assert_eq!(plan.max_threads, 7);
+                assert_eq!(
+                    helper_counts(&plan),
+                    BTreeMap::from([(Some(0), 3), (Some(1), 2)])
+                );
+                assert_eq!(plan.helpers[0].lanes, vec![0]);
+                assert_eq!(plan.helpers[3].lanes, vec![1]);
+            }
+
+            /// Every node with an explicit lane needs at least one helper.
+            #[test]
+            fn explicit_counts_reject_a_node_without_a_helper() {
+                let mut config = config();
+                config.io_workers = Some(2);
+                config.crypto_helpers = Some(1);
+                config.max_threads = 3;
+                assert!(AffinityPlan::from_topology(&config, split_nodes(&[4, 4]), &[]).is_err());
+            }
+
+            /// Reducing lanes drops helper pools only for nodes that no longer
+            /// have a lane, and never moves a lane.
+            #[test]
+            fn reduction_drops_helpers_with_their_node_only() {
+                let mut config = config();
+                config.io_workers = Some(4);
+                config.crypto_helpers = Some(4);
+                config.max_threads = 8;
+                let mut plan =
+                    AffinityPlan::from_topology(&config, split_nodes(&[4, 4]), &[]).unwrap();
+                assert_eq!(plan.pairs.len(), 4);
+                assert_eq!(
+                    helper_counts(&plan),
+                    BTreeMap::from([(Some(0), 2), (Some(1), 2)])
+                );
+                plan.reduce_workers(1);
+                assert_eq!(plan.pairs.len(), 1);
+                assert_eq!(plan.pairs[0].node, Some(0));
+                assert_eq!(helper_counts(&plan), BTreeMap::from([(Some(0), 2)]));
+                assert!(plan.helpers.iter().all(|helper| helper.lanes == vec![0]));
+                assert_eq!(plan.crypto_share_keys(), vec![Some(0)]);
+            }
+
+            /// io-wq uses the lane's node mask and the node's capacity units.
+            #[test]
+            fn iowq_config_uses_node_masks_and_capacity_budgets() {
+                let plan = AffinityPlan::place(usize::MAX, split_nodes(&[4]), &[]).unwrap();
+                let policy = plan.iowq_config(0).unwrap();
+                assert_eq!(policy.cpus(), &BTreeSet::from([0, 1, 2, 3]));
+                assert_eq!(policy.cpu_budget(), 3);
+                let plan = AffinityPlan::place(usize::MAX, split_nodes(&[72]), &[]).unwrap();
+                let policy = plan.iowq_config(0).unwrap();
+                assert_eq!(policy.cpus().len(), 72);
+                assert_eq!(policy.cpu_budget(), 48);
+            }
+
+            /// Capacity units keep the old lane count, so node-wide defaults do
+            /// not shrink to one lane's worth.
+            #[test]
+            fn capacity_units_match_the_previous_lane_count() {
+                let hardware = split_nodes(&[72, 72]);
+                let plan = AffinityPlan::place(usize::MAX, hardware.clone(), &[]).unwrap();
+                assert_eq!(plan.capacity_units(), 96);
+                assert_eq!(plan.budget_units(None), 96);
+                assert_eq!(plan.budget_units(Some(20)), 96);
+                assert_eq!(plan.budget_units(Some(200)), 200);
+                assert_eq!(
+                    AffinityPlan::place(usize::MAX, hardware.clone(), &[])
+                        .unwrap()
+                        .capacity_units(),
+                    96
+                );
+                assert_eq!(
+                    AffinityPlan::place(30, hardware.clone(), &[])
+                        .unwrap()
+                        .capacity_units(),
+                    20
+                );
+                let mut quota = hardware;
+                quota.quota = Some(CpuQuota {
+                    quota: NonZeroU64::new(16).unwrap(),
+                    period: NonZeroU64::new(1).unwrap(),
+                });
+                assert_eq!(
+                    AffinityPlan::place(usize::MAX, quota, &[])
+                        .unwrap()
+                        .capacity_units(),
+                    11
+                );
+            }
+
+            /// Default plans no longer fill every eligible CPU.
+            #[test]
+            fn default_plan_does_not_fill_every_cpu() {
+                let plan = AffinityPlan::place(30, split_nodes(&[72]), &[]).unwrap();
+                assert_eq!(plan.max_threads, 30);
+                assert_eq!(plan.pairs.len(), 1);
+                assert_eq!(plan.helpers.len(), 8);
+                assert_eq!(plan.capacity_units(), 20);
                 let runtime = runtime_plan(&plan);
-                assert_eq!(runtime.lanes.len(), 20);
-                assert_eq!(runtime.helpers.len(), 10);
+                assert_eq!(runtime.lanes.len(), 1);
+                assert_eq!(runtime.helpers.len(), 8);
                 assert_eq!(runtime.max_threads, 30);
             }
 
+            /// Pair counting follows lanes, not the old per-CPU shard count.
             #[test]
-            fn exact_splits_preserve_io_on_a_two_numa_host() {
-                let mut hardware = topology(144, None);
-                for cpu in &mut hardware.cpus {
-                    cpu.numa_node = Some(cpu.cpu / 72);
-                }
-                for helpers in [10, 20] {
-                    let mut config = Config::from_lookup(|name| {
-                        Ok(match name {
-                            "RACER_CLUSTER_ID" => {
-                                Some("00000000-0000-4000-8000-000000000001".into())
-                            }
-                            "RACER_CONTROL_ENDPOINT" => Some("https://control.example".into()),
-                            "RACER_ENABLE_RDMA" => Some("false".into()),
-                            _ => None,
-                        })
-                    })
-                    .unwrap();
-                    config.io_workers = Some(20);
-                    config.crypto_helpers = Some(helpers);
-                    config.max_threads = 20 + helpers;
-                    let plan = AffinityPlan::from_topology(&config, hardware.clone(), &[]).unwrap();
-                    assert_eq!(plan.pairs.len(), 20);
-                    assert_eq!(plan.crypto_groups().len(), helpers);
-                    for (index, pair) in plan.pairs.iter().enumerate() {
-                        assert_eq!(pair.worker, WorkerId(index as u16));
-                        assert_eq!(pair.io.cpu, index);
-                        assert_eq!(pair.crypto.cpu, 20 + index % helpers);
-                    }
-                    let runtime = runtime_plan(&plan);
-                    // Every helper serves all lanes of its NUMA share, so the
-                    // union covers each lane at least once.
-                    let lanes = runtime
-                        .helpers
-                        .iter()
-                        .flat_map(|h| h.lanes.iter().copied())
-                        .collect::<std::collections::BTreeSet<_>>();
-                    assert_eq!(lanes, (0..20).collect());
-                }
-            }
-
-            #[test]
-            fn exact_placement_rejects_insufficient_or_unknown_local_capacity() {
-                use crate::affinity::place_exact;
-                assert!(place_exact(topology(72, None), 30, 20, 20, false).is_err());
-                assert!(place_exact(topology(39, None), 40, 20, 20, false).is_err());
-                assert!(place_exact(topology(72, Some((39, 1))), 40, 20, 20, false).is_err());
-                let mut unknown = topology(72, None);
-                for cpu in &mut unknown.cpus {
-                    cpu.numa_node = None;
-                }
-                assert!(place_exact(unknown, 40, 20, 20, false).is_err());
-                let mut split = topology(100, None);
-                for cpu in &mut split.cpus {
-                    cpu.numa_node = Some(usize::from(cpu.cpu >= 20));
-                }
-                // Spilling to a second node keeps every helper local to its lanes.
-                let plan = place_exact(split, 40, 20, 20, false).unwrap();
-                assert_eq!(plan.len(), 20);
-                assert!(plan.iter().all(|p| p.lane.numa_node == p.helper.numa_node));
-                let mut duplicate = topology(72, None);
-                duplicate.cpus[1].cpu = 0;
-                assert!(place_exact(duplicate, 40, 20, 20, false).is_err());
-            }
-
-            #[test]
-            fn exact_smt_requires_opt_in_and_keeps_io_on_distinct_cores() {
-                use crate::affinity::place_exact;
-                let mut hardware = topology(8, None);
-                for cpu in &mut hardware.cpus {
-                    cpu.core = cpu.cpu % 4;
-                }
-                assert!(place_exact(hardware.clone(), 8, 4, 4, false).is_err());
-                let plan = place_exact(hardware, 8, 4, 4, true).unwrap();
-                for (index, pair) in plan.iter().enumerate() {
-                    assert_eq!(pair.lane.cpu, index);
-                    assert_eq!(pair.helper.cpu, index + 4);
-                }
-            }
-
-            #[test]
-            fn exact_nic_preference_selects_nic_node_then_spills_locally() {
-                use crate::affinity::place_exact;
-                let mut hardware = topology(16, None);
-                for cpu in &mut hardware.cpus {
-                    cpu.numa_node = Some(cpu.cpu / 8);
-                }
-                hardware.nics.push(NicLocality {
-                    device: "nic1".into(),
-                    numa_node: Some(1),
-                });
-                let plan = place_exact(hardware.clone(), 8, 4, 4, false).unwrap();
-                for (index, pair) in plan.iter().enumerate() {
-                    assert_eq!(pair.lane.cpu, index + 8);
-                    assert_eq!(pair.helper.cpu, index + 12);
-                    assert_eq!(pair.nic.as_ref().unwrap().device, "nic1");
-                }
-                // Too few NIC-local CPUs: spill to node 0, helpers stay local.
-                hardware.cpus.retain(|cpu| cpu.cpu < 12);
-                let plan = place_exact(hardware, 8, 4, 4, false).unwrap();
-                assert_eq!(plan.len(), 4);
-                assert!(plan.iter().all(|p| p.lane.numa_node == p.helper.numa_node));
-            }
-
-            #[test]
-            fn uneven_numa_nodes_never_borrow_crypto_and_quota_is_global() {
-                for sizes in [
-                    vec![1, 1],
-                    vec![1, 7],
-                    vec![2, 5, 9],
-                    vec![4, 4],
-                    vec![1, 1, 1],
-                ] {
-                    let mut hardware = topology(sizes.iter().sum(), None);
-                    let mut offset = 0;
-                    for (node, size) in sizes.iter().enumerate() {
-                        for cpu in &mut hardware.cpus[offset..offset + size] {
-                            cpu.numa_node = Some(node);
-                        }
-                        offset += size;
-                    }
-                    for quota in [None, Some((1, 2)), Some((3, 1)), Some((7, 1))] {
-                        let mut hardware = hardware.clone();
-                        hardware.quota = quota.map(|(q, p)| CpuQuota {
-                            quota: NonZeroU64::new(q).unwrap(),
-                            period: NonZeroU64::new(p).unwrap(),
-                        });
-                        let capacity = quota
-                            .map_or(offset, |(q, p)| (q / p).max(1) as usize)
-                            .min(offset);
-                        let plan = AffinityPlan::place(usize::MAX, hardware, &[]).unwrap();
-                        assert!(
-                            plan.pairs
-                                .iter()
-                                .all(|pair| pair.io.numa_node == pair.crypto.numa_node)
-                        );
-                        let assigned = plan
-                            .pairs
-                            .iter()
-                            .flat_map(|pair| [pair.io.cpu, pair.crypto.cpu])
-                            .collect::<BTreeSet<_>>();
-                        assert_eq!(assigned.len(), capacity);
-                        for group in plan.crypto_groups() {
-                            assert!(group.iter().all(|index| plan.pairs[*index].crypto.cpu
-                                == plan.pairs[group[0]].crypto.cpu));
-                        }
-                    }
-                }
-            }
-
-            #[test]
-            fn explicit_caps_bound_execution_threads_even_with_singleton_numa_nodes() {
-                for sizes in [vec![1, 1, 1], vec![1, 8], vec![4, 5], vec![8, 1]] {
-                    for cap in 2..=12 {
-                        let mut hardware = topology(sizes.iter().sum(), None);
-                        let mut offset = 0;
-                        for (node, size) in sizes.iter().enumerate() {
-                            for cpu in &mut hardware.cpus[offset..offset + size] {
-                                cpu.numa_node = Some(node);
-                            }
-                            offset += size;
-                        }
-                        let plan = AffinityPlan::place(cap, hardware, &[]).unwrap();
-                        assert!(!plan.pairs.is_empty());
-                        assert!(plan.pairs.len() + plan.crypto_groups().len() <= cap);
-                        assert!(
-                            plan.pairs
-                                .iter()
-                                .all(|pair| pair.io.numa_node == pair.crypto.numa_node)
-                        );
-                    }
-                }
-                let plan = AffinityPlan::place(usize::MAX, topology(300, None), &[]).unwrap();
-                assert_eq!(plan.pairs.len(), 200);
-                assert_eq!(plan.crypto_groups().len(), 100);
-            }
-
-            #[test]
-            fn crypto_groups_are_cpu_sorted_and_reduction_rebalances_locally() {
-                let mut hardware = topology(16, None);
-                for cpu in &mut hardware.cpus {
-                    cpu.numa_node = Some(cpu.cpu / 8);
-                }
-                let mut plan = AffinityPlan::place(usize::MAX, hardware, &[]).unwrap();
+            fn pair_count_bounds_lanes_and_rejects_impossible_plans() {
+                assert_eq!(pair_count(DEFAULT_MAX_THREADS, &split_nodes(&[64])), Ok(1));
+                assert_eq!(pair_count(2, &split_nodes(&[4])), Ok(1));
                 assert_eq!(
-                    plan.crypto_groups(),
-                    vec![
-                        vec![0, 3],
-                        vec![1, 4],
-                        vec![2],
-                        vec![5, 8],
-                        vec![6, 9],
-                        vec![7]
-                    ]
-                );
-                plan.reduce_workers(7);
-                assert_eq!(
-                    plan.crypto_groups(),
-                    vec![vec![0, 3], vec![1, 4], vec![2], vec![5, 6]]
-                );
-                assert!(
-                    plan.pairs
-                        .iter()
-                        .all(|pair| pair.io.numa_node == pair.crypto.numa_node)
-                );
-                plan.reduce_workers(2);
-                assert_eq!(plan.crypto_groups(), vec![vec![0, 1]]);
-                plan.pairs.reverse();
-                assert_eq!(plan.crypto_groups(), vec![vec![0, 1]]);
-            }
-
-            #[test]
-            fn sizing_always_budgets_full_pairs_including_single_cpu() {
-                for (cap, cores, expected) in [
-                    (8, 1, 1),
-                    (8, 2, 1),
-                    (8, 3, 2),
-                    (8, 7, 5),
-                    (7, 8, 5),
-                    (3, 8, 2),
-                    (2, 1, 1),
-                ] {
-                    assert_eq!(pair_count(cap, &topology(cores, None)), Ok(expected));
-                }
-                assert_eq!(pair_count(DEFAULT_MAX_THREADS, &topology(64, None)), Ok(43));
-                assert_eq!(
-                    pair_count(1, &topology(4, None)),
+                    pair_count(1, &split_nodes(&[4])),
                     Err(Error::InvalidConfiguration)
                 );
                 assert_eq!(
-                    pair_count(8, &topology(0, None)),
+                    pair_count(8, &topology(Vec::new(), None)),
                     Err(Error::InvalidConfiguration)
                 );
             }
 
+            /// Duplicate CPU identities and empty eligible sets fail before
+            /// placement.
             #[test]
-            fn effective_quota_and_physical_cores_limit_pairs() {
-                for (quota, period, expected) in
-                    [(1, 2, 1), (3, 1, 2), (7, 2, 2), (4, 1, 3), (9, 1, 5)]
-                {
-                    assert_eq!(
-                        pair_count(8, &topology(16, Some((quota, period)))),
-                        Ok(expected)
-                    );
-                }
-                let mut smt = topology(8, None);
-                for cpu in &mut smt.cpus {
-                    cpu.core /= 2;
-                }
-                assert_eq!(pair_count(8, &smt), Ok(3));
-                // Core zero on different packages is not an SMT sibling.
-                for cpu in &mut smt.cpus {
-                    cpu.package = cpu.cpu;
-                    cpu.core = 0;
-                }
-                assert_eq!(pair_count(8, &smt), Ok(5));
-            }
-
-            #[test]
-            fn smt_places_four_unique_pairs_and_preserves_default_physical_policy() {
-                let mut hardware = topology(8, None);
-                for cpu in &mut hardware.cpus {
-                    cpu.core %= 4;
-                }
-                let physical = AffinityPlan::place(
-                    8,
-                    EffectiveTopology {
-                        cpus: hardware.cpus.clone(),
-                        quota: None,
-                        nics: vec![],
-                    },
-                    &[],
-                )
-                .unwrap();
-                assert_eq!(
-                    physical
-                        .pairs
-                        .iter()
-                        .map(|p| (p.io.cpu, p.crypto.cpu))
-                        .collect::<Vec<_>>(),
-                    vec![(0, 3), (1, 3), (2, 3)]
-                );
-                let plan = AffinityPlan::place_with_policy(8, hardware, &[], true).unwrap();
-                assert_eq!(
-                    plan.pairs
-                        .iter()
-                        .map(|p| (p.io.cpu, p.crypto.cpu))
-                        .collect::<Vec<_>>(),
-                    vec![(0, 5), (1, 6), (2, 7), (3, 5), (4, 6)]
-                );
-                assert_eq!(plan.max_threads, 8);
-            }
-
-            #[test]
-            fn smt_sizing_honors_quotas_caps_and_complete_unique_pairs() {
-                for (cap, logical, quota, expected) in [
-                    (8, 8, None, 5),
-                    (8, 64, None, 5),
-                    (7, 8, None, 5),
-                    (8, 7, None, 5),
-                    (8, 3, None, 2),
-                    (2, 8, None, 1),
-                    (8, 8, Some((7, 2)), 2),
-                    (8, 8, Some((4, 1)), 3),
-                    (8, 8, Some((7, 1)), 5),
-                    (8, 8, Some((1, 2)), 1),
-                ] {
-                    let mut hardware = topology(logical, quota);
-                    for cpu in &mut hardware.cpus {
-                        cpu.core /= 2;
-                    }
-                    let plan = AffinityPlan::place_with_policy(cap, hardware, &[], true).unwrap();
-                    assert_eq!(plan.pairs.len(), expected);
-                    let assigned = plan
-                        .pairs
-                        .iter()
-                        .flat_map(|p| [p.io.cpu, p.crypto.cpu])
-                        .collect::<BTreeSet<_>>();
-                    let capacity = quota.map_or(logical, |(q, p)| (q / p).max(1) as usize);
-                    assert_eq!(assigned.len(), logical.min(cap).min(capacity));
-                    assert!(plan.pairs.len() + plan.crypto_groups().len() <= cap);
-                    assert!(assigned.iter().all(|cpu| *cpu < logical));
-                }
-                for (cap, logical) in [(1, 8), (8, 0)] {
-                    assert!(
-                        AffinityPlan::place_with_policy(cap, topology(logical, None), &[], true)
-                            .is_err()
-                    );
-                }
-                let mut duplicate = topology(8, None);
-                duplicate.cpus[7].cpu = 0;
-                assert!(AffinityPlan::place_with_policy(8, duplicate, &[], true).is_err());
-            }
-
-            #[test]
-            fn smt_irregular_cpuset_reserves_reactors_and_siblings_before_fallback() {
-                // Sparse allowed IDs, package-local core IDs, missing siblings, and a
-                // four-way SMT core. Only the online/affinity/cpuset intersection is input.
-                let cpus = [
-                    (2, 0, 0),
-                    (8, 1, 0),
-                    (10, 0, 2),
-                    (14, 1, 2),
-                    (18, 0, 2),
-                    (22, 0, 2),
-                    (26, 0, 2),
-                    (30, 1, 2),
-                ]
-                .map(|(cpu, package, core)| CpuLocation {
-                    cpu,
-                    package,
-                    core,
-                    numa_node: Some(package),
-                });
-                for reverse in [false, true] {
-                    let mut allowed = cpus.to_vec();
-                    if reverse {
-                        allowed.reverse();
-                    }
-                    let hardware = EffectiveTopology {
-                        cpus: allowed,
-                        quota: None,
-                        nics: vec![
-                            NicLocality {
-                                device: "eth1".into(),
-                                numa_node: Some(1),
-                            },
-                            NicLocality {
-                                device: "eth0".into(),
-                                numa_node: Some(0),
-                            },
-                        ],
-                    };
-                    let plan = AffinityPlan::place_with_policy(8, hardware, &[], true).unwrap();
-                    assert_eq!(
-                        plan.pairs
-                            .iter()
-                            .map(|p| (p.io.cpu, p.crypto.cpu))
-                            .collect::<Vec<_>>(),
-                        vec![(2, 22), (10, 26), (18, 22), (8, 30), (14, 30)]
-                    );
-                    for (index, pair) in plan.pairs.iter().enumerate() {
-                        assert_eq!(pair.worker, WorkerId(index as u16));
-                        assert!(pair.nic.is_some());
-                        assert_eq!(pair.io.numa_node, pair.crypto.numa_node);
-                    }
-                }
-                // All subsets model irregular allowed intersections, including SMT-only
-                // cpusets. No rejected/offline CPU may be introduced to complete a pair.
-                for mask in 0u16..256 {
-                    let allowed = cpus
-                        .iter()
-                        .enumerate()
-                        .filter(|(i, _)| mask & (1 << i) != 0)
-                        .map(|(_, cpu)| cpu.clone())
-                        .collect::<Vec<_>>();
-                    let ids = allowed.iter().map(|cpu| cpu.cpu).collect::<BTreeSet<_>>();
-                    let result = AffinityPlan::place_with_policy(
-                        8,
-                        EffectiveTopology {
-                            cpus: allowed,
-                            quota: None,
-                            nics: vec![],
-                        },
-                        &[],
-                        true,
-                    );
-                    if ids.is_empty() {
-                        assert!(result.is_err());
-                        continue;
-                    }
-                    let plan = result.unwrap();
-                    let assigned = plan
-                        .pairs
-                        .iter()
-                        .flat_map(|p| [p.io.cpu, p.crypto.cpu])
-                        .collect::<BTreeSet<_>>();
-                    assert_eq!(assigned.len(), ids.len());
-                    assert!(assigned.is_subset(&ids));
-                    let reactor_cores = plan
-                        .pairs
-                        .iter()
-                        .map(|p| (p.io.package, p.io.core))
-                        .collect::<HashSet<_>>();
-                    let cores = cpus
-                        .iter()
-                        .filter(|cpu| ids.contains(&cpu.cpu))
-                        .map(|cpu| (cpu.package, cpu.core))
-                        .collect::<HashSet<_>>();
-                    assert!(reactor_cores.len() <= cores.len());
-                    assert!(
-                        plan.pairs
-                            .iter()
-                            .all(|pair| pair.io.numa_node == pair.crypto.numa_node)
-                    );
-                    for node in [Some(0), Some(1)] {
-                        let local_cores = cores
-                            .iter()
-                            .filter(|(package, _)| Some(*package) == node)
-                            .count();
-                        let local_reactors = plan
-                            .pairs
-                            .iter()
-                            .filter(|pair| pair.io.numa_node == node)
-                            .count();
-                        let distinct = reactor_cores
-                            .iter()
-                            .filter(|(package, _)| Some(*package) == node)
-                            .count();
-                        assert_eq!(distinct, local_reactors.min(local_cores));
-                    }
-                }
-            }
-
-            #[test]
-            fn placement_prefers_distinct_nic_local_cores_and_rejects_duplicates() {
-                let mut hardware = topology(8, None);
-                for cpu in &mut hardware.cpus {
-                    cpu.numa_node = Some(cpu.cpu / 4);
-                }
-                hardware.nics.push(NicLocality {
-                    device: "eth0".into(),
-                    numa_node: Some(1),
-                });
-                let plan = AffinityPlan::place(4, hardware, &[]).unwrap();
-                assert_eq!(plan.pairs[0].io.cpu, 4);
-                assert_eq!(plan.pairs[0].crypto.cpu, 7);
-                assert_eq!(plan.pairs[1].io.cpu, 5);
-                assert_eq!(plan.pairs[1].crypto.cpu, 7);
-                let mut duplicate = topology(2, None);
+            fn invalid_topology_is_rejected() {
+                let mut duplicate = split_nodes(&[2]);
                 duplicate.cpus[1].cpu = 0;
-                assert!(AffinityPlan::place(4, duplicate, &[]).is_err());
-                let mut mismatch = topology(2, None);
-                mismatch.nics.push(NicLocality {
-                    device: "eth0".into(),
-                    numa_node: Some(1),
-                });
-                assert!(
-                    AffinityPlan::place(4, mismatch, &[]).unwrap().pairs[0]
-                        .nic
-                        .is_none()
-                );
+                assert!(AffinityPlan::place(8, duplicate, &[]).is_err());
+                assert!(AffinityPlan::place(8, topology(Vec::new(), None), &[]).is_err());
             }
 
+            /// A discovered node mask can be applied to a real thread and
+            /// restored without losing trailing CPUs.
             #[test]
-            fn actual_affinity_is_applied_on_the_calling_thread() {
+            fn actual_affinity_applies_a_full_node_mask() {
                 std::thread::spawn(|| {
                     let allowed = current_cpus().unwrap();
-                    let cpu = *allowed.first().unwrap();
-                    pin_cpu(cpu).unwrap();
-                    let discovered = EffectiveTopology::discover().unwrap();
-                    let plan = AffinityPlan::place_with_policy(8, discovered, &[], true).unwrap();
+                    let topology = EffectiveTopology {
+                        cpus: allowed
+                            .iter()
+                            .map(|&cpu| CpuLocation {
+                                cpu,
+                                package: 0,
+                                core: cpu,
+                                numa_node: None,
+                            })
+                            .collect(),
+                        quota: None,
+                        nics: vec![],
+                    };
+                    let plan = AffinityPlan::place(usize::MAX, topology, &[]).unwrap();
                     assert_eq!(plan.pairs.len(), 1);
-                    assert_eq!(plan.pairs[0].io.cpu, plan.pairs[0].crypto.cpu);
+                    assert_eq!(plan.pairs[0].cpus, allowed);
+                    set_cpus(&plan.pairs[0].cpus).unwrap();
+                    assert_eq!(current_cpus().unwrap(), allowed);
+                    set_cpus(&BTreeSet::from([*allowed.first().unwrap()])).unwrap();
+                    assert_eq!(current_cpus().unwrap().len(), 1);
                     set_cpus(&allowed).unwrap();
+                    assert_eq!(current_cpus().unwrap(), allowed);
                 })
                 .join()
                 .unwrap();
@@ -2221,14 +1932,13 @@ mod tests {
             failure: Failure,
             jobs: bool,
             roundtrip: bool,
-            cpu: usize,
-            second_crypto_cpu: usize,
+            cpus: BTreeSet<usize>,
             fail_worker: Option<u16>,
         }
 
         fn fixture(cap: usize, failure: Failure, jobs: bool) -> (AffinityPlan, Factory) {
             let plan = colocated_plan(cap, 2);
-            let cpu = plan.pairs[0].io.cpu;
+            let cpus = plan.pairs[0].cpus.clone();
             (
                 plan,
                 Factory {
@@ -2236,8 +1946,7 @@ mod tests {
                     failure,
                     jobs,
                     roundtrip: false,
-                    cpu,
-                    second_crypto_cpu: cpu,
+                    cpus,
                     fail_worker: Some(0),
                 },
             )
@@ -2254,10 +1963,7 @@ mod tests {
                 worker: WorkerId,
                 runtime: WorkerRuntime,
             ) -> Result<Box<dyn Service<RequestScope>>> {
-                assert_eq!(
-                    current_cpus().unwrap(),
-                    std::collections::BTreeSet::from([self.cpu])
-                );
+                assert_eq!(current_cpus().unwrap(), self.cpus);
                 self.observed.event(worker, "io-build");
                 if worker.0 == 1 && self.failure == Failure::BuildIo {
                     return Err(Error::InvalidRequest);
@@ -2277,15 +1983,7 @@ mod tests {
                 worker: WorkerId,
                 runtime: CryptoRuntime,
             ) -> Result<Box<dyn Service<RequestScope>>> {
-                let cpu = if worker.0 == 1 {
-                    self.second_crypto_cpu
-                } else {
-                    self.cpu
-                };
-                assert_eq!(
-                    current_cpus().unwrap(),
-                    std::collections::BTreeSet::from([cpu])
-                );
+                assert_eq!(current_cpus().unwrap(), self.cpus);
                 self.observed.event(worker, "crypto-build");
                 if self.fail_worker == Some(worker.0) && self.failure == Failure::BuildCrypto {
                     return Err(Error::Unauthorized);
@@ -2753,17 +2451,24 @@ mod tests {
         #[test]
         fn pending_shard_start_does_not_block_ready_sibling_crypto_work() {
             let env = racer_io::Env::host();
-            let allowed = current_cpus().unwrap();
-            let Some(&second_cpu) = allowed.iter().nth(1) else {
-                return;
-            };
             let (mut plan, mut factory) = fixture(5, Failure::PendingStart, false);
             // Keep the ready helper and the pending helper on separate NUMA
             // shares so lane 0 only waits for its own helper.
-            plan.pairs[0].crypto.numa_node = Some(0);
-            plan.pairs[1].crypto.numa_node = Some(1);
-            plan.pairs[1].crypto.cpu = second_cpu;
-            factory.second_crypto_cpu = second_cpu;
+            let cpus = plan.pairs[0].cpus.clone();
+            plan.pairs[0].node = Some(0);
+            plan.pairs[1].node = Some(1);
+            plan.helpers = vec![
+                HelperPlan {
+                    node: Some(0),
+                    cpus: cpus.clone(),
+                    lanes: vec![0],
+                },
+                HelperPlan {
+                    node: Some(1),
+                    cpus,
+                    lanes: vec![1],
+                },
+            ];
             factory.fail_worker = Some(1);
             factory.roundtrip = true;
             let observed = factory.observed.clone();
@@ -2806,16 +2511,11 @@ mod tests {
         fn later_crypto_group_allocation_failure_rolls_back_live_first_group() {
             let env = racer_io::Env::host();
             let allowed = current_cpus().unwrap();
-            let Some(&second_cpu) = allowed.iter().nth(1) else {
-                return;
-            };
             for borrowed in [false, true] {
-                // Allocation is transactional across every helper group: neither
+                // Allocation is transactional across every worker: neither
                 // owned nor borrowed entry points may build even the first service.
-                let (mut plan, mut factory) =
+                let (plan, factory) =
                     fixture(if borrowed { 4 } else { 5 }, Failure::BuildCrypto, false);
-                plan.pairs[1].crypto.cpu = second_cpu;
-                factory.second_crypto_cpu = second_cpu;
                 let observed = factory.observed.clone();
                 let mut group = WorkerGroup::new(plan, env.ctx.clone());
                 let scope = scope();
@@ -2842,15 +2542,15 @@ mod tests {
         }
 
         #[test]
-        fn distinct_crypto_cpus_create_distinct_execution_threads() {
+        fn multiple_helpers_create_distinct_execution_threads() {
             let env = racer_io::Env::host();
-            let allowed = current_cpus().unwrap();
-            let Some(&second_cpu) = allowed.iter().nth(1) else {
-                return;
-            };
-            let (mut plan, mut factory) = fixture(5, Failure::None, false);
-            plan.pairs[1].crypto.cpu = second_cpu;
-            factory.second_crypto_cpu = second_cpu;
+            let (mut plan, factory) = fixture(5, Failure::None, false);
+            let cpus = plan.pairs[0].cpus.clone();
+            plan.helpers.push(HelperPlan {
+                node: None,
+                cpus,
+                lanes: vec![0, 1],
+            });
             // Both helpers serve the same NUMA share, so each lists both lanes.
             let helpers = plan.crypto_helpers();
             assert_eq!(helpers.len(), 2);
@@ -2893,7 +2593,7 @@ mod tests {
             fail_crypto: bool,
             stop_on_poll: bool,
             start_delay: Duration,
-            cpu: usize,
+            cpus: BTreeSet<usize>,
         }
         struct TestIo {
             factory: TestFactory,
@@ -2916,10 +2616,7 @@ mod tests {
                 _: WorkerId,
                 _: WorkerRuntime,
             ) -> Result<Box<dyn Service<RequestScope>>> {
-                assert_eq!(
-                    current_cpus().unwrap(),
-                    std::collections::BTreeSet::from([self.cpu])
-                );
+                assert_eq!(current_cpus().unwrap(), self.cpus);
                 self.event("io-build");
                 if self.fail_io {
                     return Err(Error::InvalidRequest);
@@ -2936,10 +2633,7 @@ mod tests {
                 _: WorkerId,
                 runtime: CryptoRuntime,
             ) -> Result<Box<dyn Service<RequestScope>>> {
-                assert_eq!(
-                    current_cpus().unwrap(),
-                    std::collections::BTreeSet::from([self.cpu])
-                );
+                assert_eq!(current_cpus().unwrap(), self.cpus);
                 self.event("crypto-build");
                 if self.fail_crypto {
                     return Err(Error::Unauthorized);
@@ -3050,7 +2744,7 @@ mod tests {
         }
         fn fixture(env: &racer_io::Env, max_threads: usize) -> (WorkerGroup, TestFactory) {
             let plan = colocated_plan(max_threads, 1);
-            let cpu = plan.pairs[0].io.cpu;
+            let cpus = plan.pairs[0].cpus.clone();
             (
                 WorkerGroup::new(plan, env.ctx.clone()),
                 TestFactory {
@@ -3060,60 +2754,70 @@ mod tests {
                     fail_crypto: false,
                     stop_on_poll: false,
                     start_delay: Duration::ZERO,
-                    cpu,
+                    cpus,
                 },
             )
         }
 
         #[test]
-        fn prepare_rejects_known_numa_mismatch() {
+        fn prepare_rejects_helper_lane_node_mismatch() {
             let env = racer_io::Env::host();
             let (mut group, _) = fixture(&env, 3);
-            group.plan.pairs[0].io.numa_node = Some(0);
-            group.plan.pairs[0].crypto.numa_node = Some(1);
+            group.plan.pairs[0].node = Some(0);
+            group.plan.helpers[0].node = Some(1);
             assert_eq!(group.prepare(false), Err(Error::InvalidConfiguration));
             assert_eq!(group.generation, 0);
         }
 
         #[test]
-        fn prepare_rejects_contradictory_shared_crypto_metadata() {
+        fn prepare_rejects_invalid_lane_and_helper_sets() {
             let env = racer_io::Env::host();
-            for dimension in 0..3 {
+            for dimension in 0..4 {
                 let (mut group, _) = fixture(&env, 4);
-                let mut second = group.plan.pairs[0].clone();
-                second.worker = WorkerId(1);
                 match dimension {
-                    0 => second.crypto.package += 1,
-                    1 => second.crypto.core += 1,
-                    _ => second.crypto.numa_node = Some(1),
+                    0 => group.plan.pairs[0].cpus.clear(),
+                    1 => group.plan.helpers[0].cpus.clear(),
+                    2 => group.plan.helpers[0].lanes = vec![2],
+                    _ => group.plan.helpers[0].lanes = vec![0, 0],
                 }
-                group.plan.pairs.push(second);
                 assert_eq!(group.prepare(false), Err(Error::InvalidConfiguration));
                 assert_eq!(group.generation, 0);
             }
         }
 
         #[test]
-        fn prepare_accepts_colocated_io_and_unknown_numa() {
+        fn prepare_accepts_unknown_numa_and_shared_helpers() {
             let env = racer_io::Env::host();
-            for (io, crypto) in [
-                (None, None),
-                (Some(0), None),
-                (None, Some(0)),
-                (Some(0), Some(0)),
-            ] {
+            for node in [None, Some(0)] {
                 let (mut group, _) = fixture(&env, 4);
-                group.plan.pairs[0].io.numa_node = io;
-                group.plan.pairs[0].crypto.numa_node = crypto;
+                group.plan.pairs[0].node = node;
+                group.plan.helpers[0].node = node;
                 let mut second = group.plan.pairs[0].clone();
                 second.worker = WorkerId(1);
                 group.plan.pairs.push(second);
+                group.plan.helpers[0].lanes = vec![0, 1];
                 group.prepare(false).unwrap();
                 assert_eq!(
                     runtime_plan(&group.plan).lanes.len() + runtime_plan(&group.plan).helpers.len(),
                     3
                 );
             }
+        }
+
+        #[test]
+        fn lane_and_helper_threads_apply_the_full_node_mask() {
+            let env = racer_io::Env::host();
+            let (mut group, mut factory) = fixture(&env, 3);
+            let cpus = current_cpus().unwrap();
+            group.plan.pairs[0].cpus.clone_from(&cpus);
+            group.plan.helpers[0].cpus.clone_from(&cpus);
+            factory.cpus = cpus;
+            let scope = lifecycle_scope(&env.ctx.clock).unwrap();
+            group.start_recipe(Arc::new(factory), &scope).unwrap();
+            assert_eq!(group.runtime.stats().ready, 2);
+            group.drain(&scope).unwrap();
+            group.shutdown(&scope).unwrap();
+            group.join().unwrap();
         }
 
         #[test]
@@ -3169,8 +2873,9 @@ mod tests {
             // Reconstruct to infer the borrowed factory lifetime instead of 'static.
             let plan = AffinityPlan {
                 pairs: group.plan.pairs.clone(),
+                helpers: group.plan.helpers.clone(),
                 max_threads: 2,
-                owner_cpu: None,
+                owner_cpus: None,
             };
             factory.stop_on_poll = true;
             let before = current_cpus().unwrap();
@@ -3197,8 +2902,9 @@ mod tests {
                 let (group, mut factory) = fixture(&env, 2);
                 let plan = AffinityPlan {
                     pairs: group.plan.pairs.clone(),
+                    helpers: group.plan.helpers.clone(),
                     max_threads: 2,
-                    owner_cpu: None,
+                    owner_cpus: None,
                 };
                 factory.stop_on_poll = true;
                 factory.start_delay = Duration::from_millis(300);
@@ -3220,8 +2926,9 @@ mod tests {
             let mut scoped = WorkerGroup::new(
                 AffinityPlan {
                     pairs: group.plan.pairs.clone(),
+                    helpers: group.plan.helpers.clone(),
                     max_threads: 2,
-                    owner_cpu: None,
+                    owner_cpus: None,
                 },
                 env.ctx.clone(),
             );
@@ -3374,12 +3081,12 @@ mod tests {
                     lanes: (0..2)
                         .map(|i| Lane {
                             name: format!("failure-lane-{i}"),
-                            cpu,
+                            cpus: BTreeSet::from([cpu]),
                         })
                         .collect(),
                     helpers: vec![Helper {
                         name: "failure-helper".into(),
-                        cpu,
+                        cpus: BTreeSet::from([cpu]),
                         lanes: vec![0, 1],
                     }],
                     max_threads: 4,
@@ -3546,11 +3253,11 @@ mod tests {
                 let mut group = Group::new(Plan {
                     lanes: vec![Lane {
                         name: "pending-drain".into(),
-                        cpu,
+                        cpus: BTreeSet::from([cpu]),
                     }],
                     helpers: vec![Helper {
                         name: "pending-helper".into(),
-                        cpu,
+                        cpus: BTreeSet::from([cpu]),
                         lanes: vec![0],
                     }],
                     max_threads: 3,
@@ -3626,8 +3333,9 @@ mod tests {
             let (group, factory) = fixture(&env, 4);
             let mut plan = AffinityPlan {
                 pairs: group.plan.pairs.clone(),
+                helpers: group.plan.helpers.clone(),
                 max_threads: 4,
-                owner_cpu: None,
+                owner_cpus: None,
             };
             let mut second = plan.pairs[0].clone();
             second.worker = WorkerId(1);

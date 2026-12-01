@@ -1,5 +1,5 @@
-//! One RDMA owner per node on its own thread, pinned to the crypto CPU paired
-//! with the first I/O worker; every I/O worker gets a client
+//! One RDMA owner per node on its own thread, running on the CPU mask of the
+//! first I/O worker's NUMA node; every I/O worker gets a client
 //! (`designs/racer-rdma-sessions.md`, "Threading").
 
 use super::*;
@@ -28,11 +28,11 @@ pub(super) fn buffer_count(limits: &Limits) -> usize {
 impl NativeNode {
     pub(super) fn place(&self, plan: &AffinityPlan) -> Result<()> {
         let mut numa = self.numa.lock().map_err(|_| Error::Unavailable)?;
-        for pair in &plan.pairs {
+        for lane in &plan.pairs {
             numa.insert(
-                pair.worker,
+                lane.worker,
                 NativePlacement {
-                    numa_node: pair.crypto.numa_node,
+                    numa_node: lane.node,
                 },
             );
         }
@@ -77,9 +77,9 @@ impl NativeNode {
             .map_err(|_| Error::Unavailable)?
             .remove(&worker))
     }
-    /// The worker that drives activation. The owner thread runs on its paired
-    /// crypto CPU. Registered page pools do not follow it: each is first
-    /// touched under a policy preferring its device's NUMA node.
+    /// The worker that drives activation. The owner thread runs on the first
+    /// lane's NUMA node mask. Registered page pools do not follow it: each is
+    /// first touched under a policy preferring its device's NUMA node.
     pub(super) fn owner_worker(&self) -> Option<WorkerId> {
         *self
             .owner_worker
@@ -89,16 +89,16 @@ impl NativeNode {
     pub(super) fn link_node(&self) -> Arc<crate::rdma::LinkNode> {
         self.links.clone()
     }
-    /// Start the owner thread on `cpu`, once. `None` without RDMA funding.
+    /// Start the owner thread on `cpus`, once. `None` without RDMA funding.
     pub(super) fn start_owner(
         &self,
-        cpu: usize,
+        cpus: std::collections::BTreeSet<usize>,
         ctx: racer_io::WorkerCtx,
     ) -> Result<Option<OwnerThread>> {
         let Some(port) = self.owner.lock().map_err(|_| Error::Unavailable)?.take() else {
             return Ok(None);
         };
-        OwnerThread::spawn(port, cpu, ctx).map(Some)
+        OwnerThread::spawn(port, cpus, ctx).map(Some)
     }
 
     /// The owner, built on the calling thread, for tests that step it.
@@ -136,13 +136,17 @@ pub(super) struct OwnerThread {
 }
 
 impl OwnerThread {
-    /// Spawn `racer-rdma-owner`, pinned to `cpu`, and build the owner there.
-    fn spawn(port: rdma_verbs::OwnerPort, cpu: usize, ctx: racer_io::WorkerCtx) -> Result<Self> {
+    /// Spawn `racer-rdma-owner`, restricted to `cpus`, and build the owner there.
+    fn spawn(
+        port: rdma_verbs::OwnerPort,
+        cpus: std::collections::BTreeSet<usize>,
+        ctx: racer_io::WorkerCtx,
+    ) -> Result<Self> {
         let (sender, receiver) = std::sync::mpsc::sync_channel(1);
         let handle = std::thread::Builder::new()
             .name("racer-rdma-owner".into())
             .spawn(move || -> Result<()> {
-                let started = racer_io::pin::pin_cpu(cpu)
+                let started = racer_io::pin::set_cpus(&cpus)
                     .map_err(Error::from)
                     .and_then(|()| {
                         rdma_verbs::OwnerRole::new(rdma_verbs::Owner::new(port, ctx))
@@ -958,6 +962,7 @@ pub(super) fn rails_compatible(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
 
     #[test]
     fn owner_exit_before_stop_is_logged_not_fatal() {
@@ -1245,7 +1250,7 @@ mod tests {
         let mut plan = four_pair_plan(&config);
         config.scale_limits(plan.pairs.len()).unwrap();
         let limits = size_workers(&config.limits, &mut plan, config.enable_rdma).unwrap();
-        assert_eq!(plan.pairs.len(), 5);
+        assert_eq!(plan.pairs.len(), 4);
         let admission = flow_control::Quotas::new(AdmissionPolicy::new(limits.clone()));
         let page = crate::model::PAGE_BYTES as usize;
         // Progress floors hold one page more than the range window.
@@ -1327,20 +1332,25 @@ mod tests {
     }
 
     #[test]
-    fn operator_profile_funds_every_planned_worker_on_large_nodes() {
-        // A Standard_D64ds_v6 plans 21 I/O workers; fixed 256 MiB node-wide
-        // budgets could fund only five and crash-looped startup.
+    fn operator_profile_funds_every_planned_lane_on_large_nodes() {
+        // Node-wide defaults now scale by capacity units, so one lane per node
+        // remains funded while keeping the previous layout's total budget.
         for rdma in [false, true] {
             for cores in [2, 4, 8, 16, 32, 64, 96, 128, 192] {
                 let mut config = operator_profile_config();
                 config.enable_rdma = rdma;
                 let mut plan = core_plan(&config, cores);
                 let planned = plan.pairs.len();
-                assert!(
-                    cores < 64 || planned > 10,
-                    "cores={cores} planned={planned}"
-                );
-                config.scale_limits(planned).unwrap();
+                assert_eq!(planned, 1, "cores={cores}");
+                if cores >= 64 {
+                    assert!(
+                        plan.capacity_units() > 10,
+                        "cores={cores} units={}",
+                        plan.capacity_units()
+                    );
+                }
+                let units = plan.capacity_units();
+                config.scale_limits(units).unwrap();
                 size_workers(&config.limits, &mut plan, rdma)
                     .unwrap_or_else(|error| panic!("cores={cores} rdma={rdma}: {error:?}"));
                 assert_eq!(plan.pairs.len(), planned, "cores={cores} rdma={rdma}");
@@ -1349,30 +1359,21 @@ mod tests {
     }
 
     #[test]
-    fn explicit_small_node_budget_still_rejects_large_plan() {
-        // Explicit values remain authoritative node-wide budgets, so the old
-        // 256 MiB plaintext value must still fail below the half floor.
+    fn explicit_small_node_budget_still_rejects_a_large_explicit_plan() {
+        // Explicit values remain authoritative node-wide budgets. Twenty lanes
+        // still cannot be funded from a fixed 256 MiB plaintext budget.
         let mut config = operator_profile_config();
         config.enable_rdma = false;
+        config.io_workers = Some(20);
+        config.crypto_helpers = Some(10);
+        config.max_threads = 30;
         config.limits.plaintext_bytes = NonZeroUsize::new(256 * 1024 * 1024).unwrap();
         config.scaled_limits.plaintext_bytes = false;
-        let mut plan = core_plan(&config, 64);
-        assert!(plan.pairs.len() > 10);
-        config.scale_limits(plan.pairs.len()).unwrap();
-        assert_eq!(
-            size_workers(&config.limits, &mut plan, false).unwrap_err(),
-            Error::InvalidConfiguration
-        );
-    }
-
-    fn four_pair_plan(config: &Config) -> AffinityPlan {
-        use crate::affinity::CpuLocation;
-        use crate::affinity::EffectiveTopology;
         let plan = AffinityPlan::from_topology(
-            config,
-            EffectiveTopology {
-                cpus: (0..8)
-                    .map(|cpu| CpuLocation {
+            &config,
+            crate::affinity::EffectiveTopology {
+                cpus: (0..64)
+                    .map(|cpu| crate::affinity::CpuLocation {
                         cpu,
                         package: 0,
                         core: cpu,
@@ -1385,15 +1386,51 @@ mod tests {
             &[],
         )
         .unwrap();
-        assert_eq!(plan.pairs.len(), 5);
-        plan
+        assert_eq!(plan.pairs.len(), 20);
+        let mut plan = plan;
+        config.scale_limits(plan.capacity_units()).unwrap();
+        assert_eq!(
+            size_workers(&config.limits, &mut plan, false).unwrap_err(),
+            Error::InvalidConfiguration
+        );
+    }
+
+    fn four_pair_plan(config: &Config) -> AffinityPlan {
+        use crate::affinity::CpuLocation;
+        use crate::affinity::EffectiveTopology;
+        let max_threads = config
+            .max_threads
+            .saturating_sub(usize::from(config.enable_rdma));
+        let placements = crate::affinity::place_exact(
+            EffectiveTopology {
+                cpus: (0..8)
+                    .map(|cpu| CpuLocation {
+                        cpu,
+                        package: 0,
+                        core: cpu,
+                        numa_node: None,
+                    })
+                    .collect(),
+                quota: None,
+                nics: vec![],
+            },
+            max_threads,
+            4,
+            1,
+            false,
+        )
+        .unwrap();
+        AffinityPlan::from_placements(placements, max_threads).unwrap()
     }
 
     #[test]
-    fn smt_startup_final_count_partitions_live_budgets_and_obeys_memory_floors() {
+    fn smt_startup_final_count_obeys_masks_and_memory_floors() {
         use crate::affinity::CpuLocation;
         use crate::affinity::EffectiveTopology;
-        for (allow_smt, expected) in [(false, 3), (true, 5)] {
+        for (allow_smt, mask, units) in [
+            (false, BTreeSet::from([0, 1, 2, 3]), 3),
+            (true, BTreeSet::from([0, 1, 2, 3, 4, 5, 6, 7]), 5),
+        ] {
             let mut config = Config::from_lookup(|name| {
                 Ok(match name {
                     "RACER_CLUSTER_ID" => Some("00000000-0000-4000-8000-000000000001".into()),
@@ -1428,57 +1465,36 @@ mod tests {
                 .unwrap()
             };
             let mut plan = make_plan(&config);
-            config.scale_limits(plan.pairs.len()).unwrap();
-            let limits = size_workers(&config.limits, &mut plan, config.enable_rdma).unwrap();
-            assert_eq!(plan.pairs.len(), expected);
-            for (partition, node) in [
-                (limits.plaintext_bytes, 4usize * 1024 * 1024 * 1024),
-                (limits.ciphertext_bytes, 4usize * 1024 * 1024 * 1024),
-                (limits.relay_transfers, 256),
-                (limits.client_connections, 2048),
-                (limits.queue_entries, 1024),
-            ] {
-                assert_eq!(partition.get(), node / expected);
-            }
-            assert_eq!(limits.connections_per_neighbor.get(), 16);
+            assert_eq!(plan.pairs.len(), 1);
+            assert_eq!(plan.helpers.len(), 1);
+            assert_eq!(plan.pairs[0].cpus, mask);
+            assert_eq!(plan.helpers[0].cpus, mask);
+            assert_eq!(plan.capacity_units(), units);
+            config.scale_limits(plan.capacity_units()).unwrap();
+            size_workers(&config.limits, &mut plan, config.enable_rdma).unwrap();
+            assert_eq!(plan.pairs.len(), 1);
+            assert_eq!(plan.helpers.len(), 1);
+            assert_eq!(plan.helpers[0].node, Some(0));
             let floor =
                 (config.limits.range_window_pages.get() + 1) * crate::model::PAGE_BYTES as usize;
-            config.limits.plaintext_bytes = NonZeroUsize::new(2 * floor).unwrap();
+            config.limits.plaintext_bytes = NonZeroUsize::new(floor).unwrap();
             let mut plan = make_plan(&config);
-            let result = size_workers(&config.limits, &mut plan, false);
-            let limits = if allow_smt {
-                assert!(matches!(result, Err(Error::InvalidConfiguration)));
-                assert_eq!(plan.pairs.len(), expected);
-                super::super::partition_limits(&config.limits, 2, false).unwrap()
-            } else {
-                assert_eq!(plan.pairs.len(), 2);
-                assert_eq!(plan.crypto_groups(), vec![vec![0, 1]]);
-                result.unwrap()
-            };
+            let limits = size_workers(&config.limits, &mut plan, false).unwrap();
+            assert_eq!(plan.pairs.len(), 1);
             assert_eq!(limits.plaintext_bytes.get(), floor);
-            assert_eq!(limits.relay_transfers.get(), 128);
-            assert_eq!(plan.crypto_groups().len(), if allow_smt { 3 } else { 1 });
-            assert!(
-                plan.pairs
-                    .iter()
-                    .all(|pair| pair.io.numa_node == pair.crypto.numa_node)
-            );
-            assert_eq!(
-                plan.pairs.iter().map(|p| p.worker).collect::<Vec<_>>(),
-                (0..if allow_smt { expected } else { 2 })
-                    .map(|id| WorkerId(id as u16))
-                    .collect::<Vec<_>>()
-            );
             config.limits.plaintext_bytes = NonZeroUsize::new(floor - 1).unwrap();
             assert!(size_workers(&config.limits, &mut make_plan(&config), false).is_err());
         }
     }
 
     #[test]
-    fn resource_shortage_reduces_and_regroups_uneven_numa_workers() {
+    fn resource_shortage_reduces_uneven_numa_lanes_and_keeps_helpers_local() {
         use crate::affinity::CpuLocation;
         use crate::affinity::EffectiveTopology;
         let mut config = default_config(false);
+        config.io_workers = Some(11);
+        config.crypto_helpers = Some(5);
+        config.max_threads = 16;
         config.scale_limits(11).unwrap();
         let floor =
             (config.limits.range_window_pages.get() + 1) * crate::model::PAGE_BYTES as usize;
@@ -1505,6 +1521,7 @@ mod tests {
             )
             .unwrap();
             assert_eq!(plan.pairs.len(), 11);
+            assert_eq!(plan.helpers.len(), 5);
             let result = size_workers(&config.limits, &mut plan, false);
             let limits = if supported < 6 {
                 assert!(matches!(result, Err(Error::InvalidConfiguration)));
@@ -1521,28 +1538,25 @@ mod tests {
             };
             assert_eq!(plan.pairs.len(), supported);
             assert_eq!(limits.plaintext_bytes.get(), floor);
-            assert!(
-                plan.pairs
-                    .iter()
-                    .all(|pair| pair.io.numa_node == pair.crypto.numa_node)
-            );
-            for node in [Some(0), Some(1)] {
-                let io = plan
-                    .pairs
-                    .iter()
-                    .filter(|pair| pair.io.numa_node == node)
-                    .count();
-                let crypto = plan
-                    .crypto_groups()
-                    .iter()
-                    .filter(|group| plan.pairs[group[0]].crypto.numa_node == node)
-                    .count();
-                // The original seven-core node has two crypto CPUs; shrinking
-                // never invents more even when rounding five I/O shards upward.
-                assert_eq!(
-                    crypto,
-                    io.div_ceil(2).min(if node == Some(0) { 2 } else { 3 })
-                );
+            let lane_nodes = plan
+                .pairs
+                .iter()
+                .map(|lane| lane.node)
+                .collect::<BTreeSet<_>>();
+            let helper_nodes = plan
+                .helpers
+                .iter()
+                .map(|helper| helper.node)
+                .collect::<BTreeSet<_>>();
+            assert_eq!(helper_nodes, lane_nodes);
+            for helper in &plan.helpers {
+                for &lane in &helper.lanes {
+                    assert_eq!(plan.pairs[lane].node, helper.node);
+                }
+            }
+            for lane in &plan.pairs {
+                let node = lane.node;
+                assert!(plan.helpers.iter().any(|helper| helper.node == node));
             }
         }
     }
@@ -1553,7 +1567,7 @@ mod tests {
         let mut plan = four_pair_plan(&config);
         config.scale_limits(plan.pairs.len()).unwrap();
         let limits = size_workers(&config.limits, &mut plan, true).unwrap();
-        assert!(plan.crypto_groups().len() < plan.pairs.len());
+        assert!(plan.helpers.len() < plan.pairs.len());
         let native = NativeNode::default();
         native.place(&plan).unwrap();
         native
@@ -1566,7 +1580,7 @@ mod tests {
                     .numa(pair.worker)
                     .unwrap()
                     .map(|placement| placement.numa_node),
-                Some(pair.crypto.numa_node)
+                Some(pair.node)
             );
             assert!(native.client(pair.worker).unwrap().is_some());
             assert!(native.client(pair.worker).unwrap().is_none());
@@ -1585,14 +1599,14 @@ mod tests {
             .prepare(std::iter::once(WorkerId(0)), &limits)
             .unwrap();
         let client = native.client(WorkerId(0)).unwrap().unwrap();
-        let cpu = *racer_io::pin::current_cpus().unwrap().first().unwrap();
+        let cpus = racer_io::pin::current_cpus().unwrap();
         let owner = native
-            .start_owner(cpu, racer_io::WorkerCtx::host())
+            .start_owner(cpus.clone(), racer_io::WorkerCtx::host())
             .unwrap()
             .unwrap();
         assert!(
             native
-                .start_owner(cpu, racer_io::WorkerCtx::host())
+                .start_owner(cpus, racer_io::WorkerCtx::host())
                 .unwrap()
                 .is_none(),
             "one owner per node"
@@ -1659,7 +1673,7 @@ mod tests {
         let mut plan = four_pair_plan(&config);
         config.scale_limits(plan.pairs.len()).unwrap();
         let limits = size_workers(&config.limits, &mut plan, true).unwrap();
-        assert_eq!(plan.pairs.len(), 5);
+        assert_eq!(plan.pairs.len(), 4);
         // One thread of the budget is kept for the RDMA owner.
         assert_eq!(plan.max_threads, usize::MAX - 1);
         for (worker, pair) in plan.pairs.iter().enumerate() {
@@ -1698,7 +1712,7 @@ mod tests {
         assert_eq!(limits.registered_bytes, config.limits.registered_bytes);
         assert_eq!(
             buffer_count(&limits),
-            5 * 384 * 1024 * 1024 / crate::rdma::BUFFER_LEN
+            4 * 384 * 1024 * 1024 / crate::rdma::BUFFER_LEN
         );
         let native = NativeNode::default();
         native
@@ -1727,7 +1741,7 @@ mod tests {
             config.limits.registered_bytes = NonZeroUsize::new(budget).unwrap();
             let mut plan = four_pair_plan(&config);
             let result = size_workers(&config.limits, &mut plan, true);
-            assert_eq!(plan.pairs.len(), 5, "budget={budget}");
+            assert_eq!(plan.pairs.len(), 4, "budget={budget}");
             if expected == 0 {
                 assert!(
                     matches!(result, Err(Error::InvalidConfiguration)),
@@ -1761,11 +1775,11 @@ mod tests {
             config.limits.registered_bytes = NonZeroUsize::new(budget).unwrap();
             let mut plan = four_pair_plan(&config);
             let limits = size_workers(&config.limits, &mut plan, false).unwrap();
-            assert_eq!(plan.pairs.len(), 5);
+            assert_eq!(plan.pairs.len(), 4);
             assert_eq!(limits.registered_bytes, config.limits.registered_bytes);
             assert_eq!(
                 limits.plaintext_bytes.get(),
-                config.limits.plaintext_bytes.get() / 5
+                config.limits.plaintext_bytes.get() / 4
             );
             // Native sizing must still honor all the existing non-native floors.
             let relay_transfers = config.limits.relay_transfers;
@@ -1775,12 +1789,8 @@ mod tests {
                     continue;
                 }
                 let mut plan = four_pair_plan(&config);
-                assert!(matches!(
-                    size_workers(&config.limits, &mut plan, rdma),
-                    Err(Error::InvalidConfiguration)
-                ));
-                assert_eq!(plan.pairs.len(), 5);
-                let limits = super::super::partition_limits(&config.limits, 2, rdma).unwrap();
+                let limits = size_workers(&config.limits, &mut plan, rdma).unwrap();
+                assert_eq!(plan.pairs.len(), 2);
                 assert_eq!(limits.relay_transfers.get(), 1);
             }
             config.limits.relay_transfers = relay_transfers;
