@@ -325,7 +325,11 @@ spec:
 Every Site that enables the cluster-wide feature must specify the same
 selector. The node configurator records the previous containerd configuration,
 does not restart containerd on a no-op, and restores its previous value on
-graceful removal only when no other writer changed the managed files.
+graceful removal only when no other writer changed the managed files. The
+setting that selects the Gantry snapshotter lives under `/run/gantry-overlaybd`,
+so a reboot, or a restart of an nspawn or container node stack, clears it.
+containerd then starts with its previous snapshotter, the snapshotter's pod
+starts, and the configurator selects the Gantry snapshotter again.
 
 To roll back, drain active streaming workloads first. Operator-managed installs
 then set `spec.components.gantry.artifactStreaming.enabled` to `false`; the

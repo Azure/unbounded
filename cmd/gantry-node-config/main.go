@@ -22,7 +22,9 @@ func run(args []string) error {
 	fs := flag.NewFlagSet("gantry-node-config", flag.ContinueOnError)
 	action := fs.String("action", "apply", "configuration action: apply or restore")
 	configPath := fs.String("config", "/host/etc/containerd/config.toml", "host containerd config")
-	dropInPath := fs.String("drop-in", "/host/etc/containerd/conf.d/99-gantry-overlaybd.toml", "managed containerd drop-in")
+	dropInPath := fs.String("drop-in", "/host/etc/containerd/conf.d/99-gantry-overlaybd.toml", "managed containerd drop-in, which imports the activation")
+	activationPath := fs.String("activation", "/host/run/gantry-overlaybd/containerd.d/99-gantry-overlaybd.toml", "drop-in that selects the snapshotter, cleared at every boot")
+	activationImport := fs.String("activation-import", "/run/gantry-overlaybd/containerd.d/*.toml", "host path pattern of the activation")
 	stateDir := fs.String("state", "/host/var/lib/gantry/snapshotter-config", "configuration state directory")
 
 	address := fs.String("address", "/run/gantry-overlaybd/gantry-overlaybd.sock", "host snapshotter socket")
@@ -37,12 +39,14 @@ func run(args []string) error {
 	}
 
 	manager := containerdconfig.Manager{
-		ConfigPath:      *configPath,
-		DropInPath:      *dropInPath,
-		StateDir:        *stateDir,
-		Address:         *address,
-		SnapshotterName: "gantry-overlaybd",
-		SnapshotterRoot: *snapshotterRoot,
+		ConfigPath:       *configPath,
+		DropInPath:       *dropInPath,
+		ActivationPath:   *activationPath,
+		ActivationImport: *activationImport,
+		StateDir:         *stateDir,
+		Address:          *address,
+		SnapshotterName:  "gantry-overlaybd",
+		SnapshotterRoot:  *snapshotterRoot,
 	}
 
 	var (

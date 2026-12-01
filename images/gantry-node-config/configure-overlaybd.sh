@@ -16,6 +16,10 @@ set -eu
 : "${CURL_BIN:=curl}"
 : "${READY_MARKER:=/run/gantry-overlaybd/configured}"
 : "${HOST_STATE_DIR:=/var/lib/gantry/snapshotter-config}"
+# The activation selects the snapshotter for containerd. It lives on the host's
+# /run, which every boot empties, so containerd never starts routing this pod's
+# own sandbox through a snapshotter that is not running yet.
+: "${HOST_ACTIVATION_DIR:=/run/gantry-overlaybd/containerd.d}"
 
 STATE_DIR="$HOST_ROOT$HOST_STATE_DIR"
 HOST_SOCKET="$HOST_ROOT$GANTRY_SNAPSHOTTER_ADDRESS"
@@ -70,6 +74,8 @@ configure() {
 		--action "$1" \
 		--config "$HOST_ROOT/etc/containerd/config.toml" \
 		--drop-in "$HOST_ROOT/etc/containerd/conf.d/99-gantry-overlaybd.toml" \
+		--activation "$HOST_ROOT$HOST_ACTIVATION_DIR/99-gantry-overlaybd.toml" \
+		--activation-import "$HOST_ACTIVATION_DIR/*.toml" \
 		--state "$STATE_DIR" \
 		--address "$GANTRY_SNAPSHOTTER_ADDRESS" \
 		--snapshotter-root "$GANTRY_SNAPSHOTTER_ROOT"

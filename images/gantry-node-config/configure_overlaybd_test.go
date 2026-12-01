@@ -60,8 +60,24 @@ func TestConfiguratorPassesHostVisibleSnapshotterRoot(t *testing.T) {
 	}
 }
 
+// The tool writes the activation through the host root but imports it by the
+// path containerd sees, under /run, so a boot clears it.
+func TestConfiguratorKeepsActivationOnHostRun(t *testing.T) {
+	fixture := newConfiguratorFixture(t)
+	fixture.run(t, "apply", "unchanged")
+
+	calls := readLines(t, fixture.configToolLog)
+
+	want := "--activation " + fixture.hostRoot + "/run/gantry-overlaybd/containerd.d/99-gantry-overlaybd.toml " +
+		"--activation-import /run/gantry-overlaybd/containerd.d/*.toml "
+	if len(calls) != 1 || !strings.Contains(calls[0], want) {
+		t.Fatalf("config tool calls = %v, want %q", calls, want)
+	}
+}
+
 type configuratorFixture struct {
 	env               []string
+	hostRoot          string
 	systemctlLog      string
 	modprobeLog       string
 	listener          net.Listener
@@ -132,6 +148,7 @@ printf '%s\n' "$TEST_CONFIG_RESULT"
 `)
 
 	return configuratorFixture{
+		hostRoot:          hostRoot,
 		systemctlLog:      systemctlLog,
 		modprobeLog:       modprobeLog,
 		listener:          listener,
