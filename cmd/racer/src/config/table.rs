@@ -283,7 +283,7 @@ pub static TABLE: &[Var] = &[
         "RACER_IO_WORKERS",
         uint(1, 65_536, COUNT),
         Unset("automatic"),
-        "Exact I/O lane count. Requires `RACER_CRYPTO_HELPERS`; their sum, plus one RDMA owner thread when RDMA is enabled, must fit `RACER_MAX_THREADS`. Lanes are placed round-robin over NUMA nodes with eligible CPUs in priority order, NIC-local first; every lane and helper uses its node's eligible CPU mask.",
+        "Exact I/O lane count. Requires `RACER_CRYPTO_HELPERS`; their sum, plus one RDMA owner thread when RDMA is enabled, must fit `RACER_MAX_THREADS`. Lanes are placed round-robin over the highest-priority NUMA nodes that each receive a helper, NIC-local first; every lane and helper uses its node's eligible CPU mask.",
     ),
     var(
         "RACER_CRYPTO_HELPERS",

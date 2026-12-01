@@ -379,10 +379,12 @@ impl std::fmt::Display for PlacementError {
 
 impl std::error::Error for PlacementError {}
 
-/// Exact lane and helper counts, with lanes round-robin over NUMA nodes in
-/// priority order. Helpers are spread over the nodes that have lanes in
-/// proportion to their lane counts, with at least one helper per such node.
-/// Every role runs on its node's full eligible CPU mask.
+/// Exact lane and helper counts, with lanes round-robin over the
+/// highest-priority NUMA nodes that receive a helper. The number of active
+/// nodes is the smallest of the lane count, the helper count, and the node
+/// count, so fewer helpers than nodes never fails placement. Helpers are
+/// spread over those nodes in proportion to their lane counts, with at least
+/// one helper per node. Every role runs on its node's full eligible CPU mask.
 pub fn place_exact(
     topology: EffectiveTopology,
     max_threads: usize,
@@ -420,15 +422,9 @@ pub fn place_exact(
     let nodes = discover_nodes(topology, allow_smt)
         .map_err(|_| PlacementError("eligible CPU topology is invalid".into()))?;
     let eligible = nodes.iter().map(|node| node.cpus.len()).sum();
-    let active = lanes.min(nodes.len());
+    let active = lanes.min(helpers).min(nodes.len());
     if active == 0 {
         return fail("io_workers need at least one eligible CPU".into());
-    }
-    if helpers < active {
-        return fail(format!(
-            "crypto_helpers={helpers} cannot cover {active} NUMA nodes with I/O lanes; every \
-             node with a lane needs at least one helper"
-        ));
     }
     let nodes = &nodes[..active];
     let mut lane_nodes = Vec::with_capacity(lanes);
@@ -439,11 +435,8 @@ pub fn place_exact(
     for &node in &lane_nodes {
         lane_counts[node] += 1;
     }
-    let helper_counts = allocate_helpers(&lane_counts, helpers).ok_or_else(|| {
-        PlacementError(format!(
-            "crypto_helpers={helpers} cannot cover {active} NUMA nodes with I/O lanes"
-        ))
-    })?;
+    let helper_counts =
+        allocate_helpers(&lane_counts, helpers).expect("active nodes never outnumber helpers");
     let units = io_capacity_units(nodes, max_threads, quota, eligible);
     let mut per_node_lanes = vec![Vec::new(); active];
     for (lane, &node) in lane_nodes.iter().enumerate() {
@@ -782,8 +775,8 @@ mod placement_tests {
         );
     }
 
-    /// Explicit lanes go round-robin over nodes, and helpers are apportioned
-    /// by lane count with at least one per node.
+    /// Explicit lanes go round-robin over helper-backed nodes, and helpers are
+    /// apportioned by lane count with at least one per node.
     #[test]
     fn explicit_counts_spread_lanes_and_helpers_by_node_lane_count() {
         let cpus: Vec<CpuLocation> = node(0..4, 0).into_iter().chain(node(4..8, 1)).collect();
@@ -811,11 +804,76 @@ mod placement_tests {
             );
         }
         // Helpers may outnumber lanes now.
-        let many = place_exact(topology(cpus.clone(), None), 20, 2, 5, false).unwrap();
+        let many = place_exact(topology(cpus, None), 20, 2, 5, false).unwrap();
         assert_eq!(many.helpers.len(), 5);
-        // Every node with a lane needs one helper.
-        let error = place_exact(topology(cpus, None), 20, 2, 1, false).unwrap_err();
-        assert!(error.to_string().contains("at least one helper"));
+    }
+
+    /// Fewer helpers than NUMA nodes limit lanes to the highest-priority
+    /// nodes that can each receive a helper.
+    #[test]
+    fn explicit_counts_limit_lanes_to_helper_backed_nodes() {
+        let cpus: Vec<CpuLocation> = node(0..4, 0).into_iter().chain(node(4..8, 1)).collect();
+        let plan = place_exact(topology(cpus, None), 20, 2, 1, false).unwrap();
+        assert_eq!(
+            plan.lanes.iter().map(|lane| lane.node).collect::<Vec<_>>(),
+            vec![Some(0), Some(0)]
+        );
+        assert!(
+            plan.lanes
+                .iter()
+                .all(|lane| lane.cpus == BTreeSet::from([0, 1, 2, 3]))
+        );
+        assert_eq!(helper_counts(&plan), BTreeMap::from([(Some(0), 1)]));
+        assert_eq!(plan.helpers[0].lanes, vec![0, 1]);
+    }
+
+    /// Four lanes and two helpers on three nodes spread over the first two
+    /// nodes, one helper each; the third node receives nothing.
+    #[test]
+    fn explicit_counts_spread_lanes_over_helper_backed_nodes_only() {
+        let cpus: Vec<CpuLocation> = node(0..4, 0)
+            .into_iter()
+            .chain(node(4..8, 1))
+            .chain(node(8..12, 2))
+            .collect();
+        let plan = place_exact(topology(cpus, None), 20, 4, 2, false).unwrap();
+        assert_eq!(
+            plan.lanes.iter().map(|lane| lane.node).collect::<Vec<_>>(),
+            vec![Some(0), Some(1), Some(0), Some(1)]
+        );
+        assert_eq!(
+            helper_counts(&plan),
+            BTreeMap::from([(Some(0), 1), (Some(1), 1)])
+        );
+        assert_eq!(plan.helpers[0].lanes, vec![0, 2]);
+        assert_eq!(plan.helpers[1].lanes, vec![1, 3]);
+        assert!(!plan.lanes.iter().any(|lane| lane.node == Some(2)));
+    }
+
+    /// More helpers than lanes keep both nodes and apportion the pool by lane
+    /// count.
+    #[test]
+    fn explicit_counts_keep_both_nodes_when_helpers_outnumber_lanes() {
+        let cpus: Vec<CpuLocation> = node(0..4, 0).into_iter().chain(node(4..8, 1)).collect();
+        let plan = place_exact(topology(cpus, None), 20, 3, 5, false).unwrap();
+        assert_eq!(
+            plan.lanes.iter().map(|lane| lane.node).collect::<Vec<_>>(),
+            vec![Some(0), Some(1), Some(0)]
+        );
+        assert_eq!(
+            helper_counts(&plan),
+            BTreeMap::from([(Some(0), 3), (Some(1), 2)])
+        );
+        assert!(
+            plan.helpers[..3]
+                .iter()
+                .all(|helper| helper.node == Some(0) && helper.lanes == vec![0, 2])
+        );
+        assert!(
+            plan.helpers[3..]
+                .iter()
+                .all(|helper| helper.node == Some(1) && helper.lanes == vec![1])
+        );
     }
 
     /// Explicit placement keeps the thread and quota errors.

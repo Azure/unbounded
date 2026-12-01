@@ -1726,14 +1726,20 @@ mod tests {
                 assert_eq!(plan.helpers[3].lanes, vec![1]);
             }
 
-            /// Every node with an explicit lane needs at least one helper.
+            /// Fewer helpers than nodes limit explicit lanes to the
+            /// highest-priority nodes that receive a helper.
             #[test]
-            fn explicit_counts_reject_a_node_without_a_helper() {
+            fn explicit_counts_limit_lanes_to_helper_backed_nodes() {
                 let mut config = config();
                 config.io_workers = Some(2);
                 config.crypto_helpers = Some(1);
                 config.max_threads = 3;
-                assert!(AffinityPlan::from_topology(&config, split_nodes(&[4, 4]), &[]).is_err());
+                let plan = AffinityPlan::from_topology(&config, split_nodes(&[4, 4]), &[]).unwrap();
+                assert_eq!(plan.pairs.len(), 2);
+                assert!(plan.pairs.iter().all(|pair| pair.node == Some(0)));
+                assert_eq!(plan.helpers.len(), 1);
+                assert_eq!(plan.helpers[0].node, Some(0));
+                assert_eq!(plan.helpers[0].lanes, vec![0, 1]);
             }
 
             /// Reducing lanes drops helper pools only for nodes that no longer
