@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"sort"
 
 	"k8s.io/klog/v2"
@@ -51,6 +52,127 @@ func (state *wireGuardState) storeGatewayWireGuardManager(iface string, manager 
 	state.gatewayWireguardManagers[iface] = manager
 }
 
+type wireGuardDriftTarget struct {
+	manager   *unboundednetnetlink.WireGuardManager
+	link      *unboundednetnetlink.LinkManager
+	addresses []string
+	mtu       int
+}
+
+var (
+	ensureMeshWireGuardInterface = func(link *unboundednetnetlink.LinkManager) error { return link.EnsureWireGuardInterface() }
+	ensureMeshWireGuardMTU       = func(link *unboundednetnetlink.LinkManager, mtu int) error { return link.EnsureMTU(mtu) }
+	syncMeshWireGuardAddresses   = func(link *unboundednetnetlink.LinkManager, addresses []string) error {
+		_, _, err := link.SyncAddresses(addresses, false)
+		return err
+	}
+	bringMeshWireGuardLinkUp = func(link *unboundednetnetlink.LinkManager) error { return link.SetLinkUp() }
+
+	ensureGatewayWireGuardInterface = func(link *unboundednetnetlink.LinkManager) error { return link.EnsureWireGuardInterface() }
+	ensureGatewayWireGuardMTU       = func(link *unboundednetnetlink.LinkManager, mtu int) error { return link.EnsureMTU(mtu) }
+	newGatewayWireGuardManager      = unboundednetnetlink.NewWireGuardManager
+	syncGatewayWireGuardAddresses   = func(link *unboundednetnetlink.LinkManager, addresses []string) error {
+		_, _, err := link.SyncAddresses(addresses, false)
+		return err
+	}
+	bringGatewayWireGuardLinkUp = func(link *unboundednetnetlink.LinkManager) error { return link.SetLinkUp() }
+)
+
+var repairWireGuardLink = func(link *unboundednetnetlink.LinkManager, addresses []string, mtu int) error {
+	if mtu > 0 {
+		if err := link.EnsureMTU(mtu); err != nil {
+			return err
+		}
+	}
+
+	if _, _, err := link.SyncAddresses(addresses, false); err != nil {
+		return err
+	}
+
+	currentAddresses, err := link.GetAddresses()
+	if err != nil {
+		return err
+	}
+
+	for _, desired := range addresses {
+		if !slices.Contains(currentAddresses, desired) {
+			return fmt.Errorf("WireGuard address %s is not configured", desired)
+		}
+	}
+
+	return link.SetLinkUp()
+}
+
+func repairWireGuardDrift(state *wireGuardState) error {
+	state.mu.Lock()
+
+	desiredAddresses := wireGuardAddresses(state.nodePodCIDRs)
+
+	targets := make([]wireGuardDriftTarget, 0, 1+len(state.gatewayWireguardManagers))
+	if state.wireguardManager != nil {
+		targets = append(targets, wireGuardDriftTarget{
+			manager: state.wireguardManager, link: state.linkManager, addresses: desiredAddresses,
+			mtu: state.meshWireGuardMTU,
+		})
+	}
+
+	interfaces := make([]string, 0, len(state.gatewayWireguardManagers))
+	for iface := range state.gatewayWireguardManagers {
+		interfaces = append(interfaces, iface)
+	}
+
+	slices.Sort(interfaces)
+
+	for _, iface := range interfaces {
+		manager := state.gatewayWireguardManagers[iface]
+		if manager != nil {
+			targets = append(targets, wireGuardDriftTarget{
+				manager: manager, link: state.gatewayLinkManagers[iface], addresses: desiredAddresses,
+				mtu: state.wireGuardMTUs[iface],
+			})
+		}
+	}
+	state.mu.Unlock()
+
+	var repairErrors []error
+
+	for _, target := range targets {
+		if target.link == nil {
+			repairErrors = append(repairErrors, errors.New("managed WireGuard link is unavailable"))
+			continue
+		}
+
+		if err := target.manager.RepairDrift(); err != nil {
+			repairErrors = append(repairErrors, err)
+		}
+
+		if err := repairWireGuardLink(target.link, target.addresses, target.mtu); err != nil {
+			repairErrors = append(repairErrors, err)
+		}
+	}
+
+	return errors.Join(repairErrors...)
+}
+
+func wireGuardAddresses(nodePodCIDRs []string) []string {
+	var addresses []string
+
+	for _, cidr := range nodePodCIDRs {
+		gatewayIP := getGatewayIPFromCIDR(cidr)
+		if gatewayIP == nil {
+			continue
+		}
+
+		if gatewayIP.To4() != nil {
+			addresses = append(addresses, gatewayIP.String()+"/32")
+		} else {
+			addresses = append(addresses, gatewayIP.String()+"/128")
+		}
+	}
+
+	return addresses
+}
+
 func (state *wireGuardState) clearGatewayPeerMetadataLocked(iface string) {
 	delete(state.gatewayNames, iface)
 	delete(state.gatewaySiteNames, iface)
@@ -68,7 +190,22 @@ func (state *wireGuardState) removeGatewayInterfaceState(iface string) {
 
 	delete(state.gatewayLinkManagers, iface)
 	delete(state.gatewayWireguardManagers, iface)
+	delete(state.wireGuardMTUs, iface)
 	state.clearGatewayPeerMetadataLocked(iface)
+}
+
+func (state *wireGuardState) closeMeshWireGuardManager() error {
+	state.mu.Lock()
+	manager := state.wireguardManager
+	state.wireguardManager = nil
+	state.meshWireGuardMTU = 0
+	state.mu.Unlock()
+
+	if manager == nil {
+		return nil
+	}
+
+	return manager.Close()
 }
 
 // configureWireGuard sets up WireGuard interfaces and configures peers
@@ -198,20 +335,28 @@ func configureWireGuard(ctx context.Context, cfg *config, privKey string, peers 
 			}
 		}
 
+		if cleanupErr == nil {
+			cleanupErr = errors.Join(cleanupErr, state.closeMeshWireGuardManager())
+		}
+
 		return cleanupErr
 	}
 
 	// Ensure WireGuard interface exists using netlink
-	if err := state.linkManager.EnsureWireGuardInterface(); err != nil {
+	if err := ensureMeshWireGuardInterface(state.linkManager); err != nil {
 		return fmt.Errorf("failed to ensure WireGuard interface: %w", err)
 	}
 
 	// Set tunnel MTU so tunnel packets fit within the underlying network
 	// MTU without fragmentation. Also corrects stale MTUs on startup.
 	if tunnelMTU > 0 {
-		if err := state.linkManager.EnsureMTU(tunnelMTU); err != nil {
-			klog.Warningf("Failed to set MTU on %s: %v", iface, err)
+		if err := ensureMeshWireGuardMTU(state.linkManager, tunnelMTU); err != nil {
+			return fmt.Errorf("set mesh WireGuard MTU on %s: %w", iface, err)
 		}
+
+		state.mu.Lock()
+		state.meshWireGuardMTU = tunnelMTU
+		state.mu.Unlock()
 	}
 
 	// Initialize WireGuard manager if not already done (after interface exists)
@@ -296,28 +441,15 @@ func configureWireGuard(ctx context.Context, cfg *config, privKey string, peers 
 	}
 
 	// Calculate cbr0 gateway IPs for WireGuard address assignment
-	var wgAddresses []string
-
-	for _, cidr := range nodePodCIDRs {
-		gatewayIP := getGatewayIPFromCIDR(cidr)
-		if gatewayIP == nil {
-			continue
-		}
-
-		if gatewayIP.To4() != nil {
-			wgAddresses = append(wgAddresses, gatewayIP.String()+"/32")
-		} else {
-			wgAddresses = append(wgAddresses, gatewayIP.String()+"/128")
-		}
-	}
+	wgAddresses := wireGuardAddresses(nodePodCIDRs)
 
 	// Sync addresses on mesh interface
-	if _, _, err := state.linkManager.SyncAddresses(wgAddresses, false); err != nil {
+	if err := syncMeshWireGuardAddresses(state.linkManager, wgAddresses); err != nil {
 		return fmt.Errorf("failed to sync addresses on WireGuard interface: %w", err)
 	}
 
 	// Bring mesh interface up
-	if err := state.linkManager.SetLinkUp(); err != nil {
+	if err := bringMeshWireGuardLinkUp(state.linkManager); err != nil {
 		return fmt.Errorf("failed to bring up WireGuard interface: %w", err)
 	}
 
@@ -378,8 +510,11 @@ func configureWireGuard(ctx context.Context, cfg *config, privKey string, peers 
 
 		state.gatewayPolicyManager, err = unboundednetnetlink.NewGatewayPolicyManager(cfg.WireGuardPort)
 		if err != nil {
+			if cfg.EnablePolicyRouting {
+				return fmt.Errorf("create gateway policy manager: %w", err)
+			}
+
 			klog.Errorf("Failed to create gateway policy manager: %v", err)
-			// Continue without policy routing - it's not fatal
 		} else {
 			klog.V(2).Info("Initialized gateway policy manager for policy routing")
 		}
@@ -389,7 +524,10 @@ func configureWireGuard(ctx context.Context, cfg *config, privKey string, peers 
 	desiredGatewayIfaces := make(map[string]bool)
 	desiredGatewayPolicyTables := make(map[string]int)
 
-	var gatewayCIDRs []string
+	var (
+		gatewayCIDRs  []string
+		gatewayErrors []error
+	)
 
 	// Create/update a separate interface for each gateway peer
 	for _, gwPeer := range gatewayPeers {
@@ -398,7 +536,7 @@ func configureWireGuard(ctx context.Context, cfg *config, privKey string, peers 
 		// Always use the peer's advertised gateway port for stable interface naming.
 		// If missing, skip this peer to avoid creating an unstable interface.
 		if gwPeer.GatewayWireguardPort == 0 {
-			klog.Warningf("Skipping gateway peer %s: missing gatewayWireguardPort", gwPeer.Name)
+			gatewayErrors = append(gatewayErrors, fmt.Errorf("gateway peer %s has no WireGuard port", gwPeer.Name))
 			continue
 		}
 
@@ -424,8 +562,8 @@ func configureWireGuard(ctx context.Context, cfg *config, privKey string, peers 
 		state.mu.Unlock()
 
 		// Ensure gateway interface exists
-		if err := gwLinkManager.EnsureWireGuardInterface(); err != nil {
-			klog.Errorf("Failed to ensure gateway interface %s: %v", gwIfaceName, err)
+		if err := ensureGatewayWireGuardInterface(gwLinkManager); err != nil {
+			gatewayErrors = append(gatewayErrors, fmt.Errorf("ensure gateway interface %s: %w", gwIfaceName, err))
 			continue
 		}
 
@@ -435,8 +573,9 @@ func configureWireGuard(ctx context.Context, cfg *config, privKey string, peers 
 		}
 
 		if gatewayMTU > 0 {
-			if err := gwLinkManager.EnsureMTU(gatewayMTU); err != nil {
-				klog.Warningf("Failed to set MTU on %s: %v", gwIfaceName, err)
+			if err := ensureGatewayWireGuardMTU(gwLinkManager, gatewayMTU); err != nil {
+				gatewayErrors = append(gatewayErrors, fmt.Errorf("set gateway interface %s MTU: %w", gwIfaceName, err))
+				continue
 			}
 		}
 
@@ -445,9 +584,9 @@ func configureWireGuard(ctx context.Context, cfg *config, privKey string, peers 
 		if gwWgManager == nil {
 			var err error
 
-			gwWgManager, err = unboundednetnetlink.NewWireGuardManager(gwIfaceName)
+			gwWgManager, err = newGatewayWireGuardManager(gwIfaceName)
 			if err != nil {
-				klog.Errorf("Failed to create WireGuard manager for %s: %v", gwIfaceName, err)
+				gatewayErrors = append(gatewayErrors, fmt.Errorf("create WireGuard manager for %s: %w", gwIfaceName, err))
 				continue
 			}
 
@@ -514,18 +653,19 @@ func configureWireGuard(ctx context.Context, cfg *config, privKey string, peers 
 		}
 
 		if err := gwWgManager.Configure(privKey, gwPort, gwPeersCfg); err != nil {
-			klog.Errorf("Failed to configure gateway interface %s: %v", gwIfaceName, err)
+			gatewayErrors = append(gatewayErrors, fmt.Errorf("configure gateway interface %s: %w", gwIfaceName, err))
 			continue
 		}
 
 		// Add the same addresses to gateway interfaces for source IP selection
-		if _, _, err := gwLinkManager.SyncAddresses(wgAddresses, false); err != nil {
-			klog.Warningf("Failed to sync addresses on gateway interface %s: %v", gwIfaceName, err)
+		if err := syncGatewayWireGuardAddresses(gwLinkManager, wgAddresses); err != nil {
+			gatewayErrors = append(gatewayErrors, fmt.Errorf("sync addresses on gateway interface %s: %w", gwIfaceName, err))
+			continue
 		}
 
 		// Bring gateway interface up
-		if err := gwLinkManager.SetLinkUp(); err != nil {
-			klog.Errorf("Failed to bring up gateway interface %s: %v", gwIfaceName, err)
+		if err := bringGatewayWireGuardLinkUp(gwLinkManager); err != nil {
+			gatewayErrors = append(gatewayErrors, fmt.Errorf("bring up gateway interface %s: %w", gwIfaceName, err))
 			continue
 		}
 
@@ -549,6 +689,11 @@ func configureWireGuard(ctx context.Context, cfg *config, privKey string, peers 
 		}
 
 		state.mu.Lock()
+		if state.wireGuardMTUs == nil {
+			state.wireGuardMTUs = make(map[string]int)
+		}
+
+		state.wireGuardMTUs[gwIfaceName] = gatewayMTU
 		prevName, hadPrevName := state.gatewayNames[gwIfaceName]
 		prevSiteName := state.gatewaySiteNames[gwIfaceName]
 		prevRoutedCIDRs := state.gatewaySiteCIDRs[gwIfaceName]
@@ -588,6 +733,10 @@ func configureWireGuard(ctx context.Context, cfg *config, privKey string, peers 
 		}
 	}
 
+	if err := errors.Join(gatewayErrors...); err != nil {
+		return err
+	}
+
 	for assignmentPort, assignmentPeers := range assignmentWGPeers {
 		assignmentIface := wireGuardInterfaceName(cfg, assignmentPort)
 		desiredGatewayIfaces[assignmentIface] = true
@@ -596,6 +745,14 @@ func configureWireGuard(ctx context.Context, cfg *config, privKey string, peers 
 		if err := configureAssignmentWireGuard(cfg, state, assignmentIface, assignmentPort, privKey, assignmentPeers, wgAddresses, tunnelMTU); err != nil {
 			return err
 		}
+
+		state.mu.Lock()
+		if state.wireGuardMTUs == nil {
+			state.wireGuardMTUs = make(map[string]int)
+		}
+
+		state.wireGuardMTUs[assignmentIface] = tunnelMTU
+		state.mu.Unlock()
 	}
 
 	// Store gateway CIDRs for health monitoring.

@@ -66,6 +66,8 @@ type wireGuardState struct {
 	// Key is the interface name (wg<port>, e.g. wg51822)
 	gatewayLinkManagers      map[string]*unboundednetnetlink.LinkManager
 	gatewayWireguardManagers map[string]*unboundednetnetlink.WireGuardManager
+	meshWireGuardMTU         int
+	wireGuardMTUs            map[string]int
 	gatewayPolicyManager     *unboundednetnetlink.GatewayPolicyManager //nolint:staticcheck // intentional use of deprecated type for backward compat
 
 	// Gateway metadata for status
