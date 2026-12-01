@@ -872,10 +872,6 @@ impl WorkerEndpoint {
     pub fn is_drained(&self) -> bool {
         self.mailbox.outstanding() == 0
     }
-
-    pub(crate) fn has_runnable_work(&self) -> bool {
-        self.mailbox.has_queued() || self.active.has_runnable_work()
-    }
     /// Close admission and continue reaping every accepted command. An expired
     /// shutdown scope requests cancellation but never substitutes for completion.
     pub fn drain<'a>(&'a mut self, scope: &'a RequestScope) -> Operation<'a, ()> {

@@ -71,18 +71,6 @@ impl<V: 'static, B: 'static, S: ExecutionScope> Executor<V, B, S> {
         self.active.is_empty()
     }
 
-    /// Runnable accepted work, including cancellation that needs an owner poll.
-    /// Call outside `poll`, when all accepted entries are present.
-    pub fn has_runnable_work(&self) -> bool {
-        self.active.iter().any(|active| {
-            active.runnable.is_ready()
-                || active.cancellation.is_err()
-                || active.reply.is_abandoned()
-                || active.scope.check().is_err()
-                || active.caller.check().is_err()
-        })
-    }
-
     /// Poll a bounded round-robin turn, registering before observing queued work.
     pub fn poll<W: 'static>(
         &mut self,

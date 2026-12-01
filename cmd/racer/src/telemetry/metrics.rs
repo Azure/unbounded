@@ -305,9 +305,6 @@ metrics! { Event, EVENTS, EVENT_COUNT;
             Self::CryptoDecryptExecutionNs => "racer_crypto_decrypt_execution_nanoseconds_sum",
             Self::CryptoDecryptQueueCount => "racer_crypto_decrypt_queue_nanoseconds_count",
             Self::CryptoDecryptQueueNs => "racer_crypto_decrypt_queue_nanoseconds_sum",
-            // Count placement at completion reap, including failed/abandoned jobs.
-            Self::CryptoDecryptInline => "racer_crypto_decrypt_inline_total",
-            Self::CryptoDecryptOffloaded => "racer_crypto_decrypt_offloaded_total",
             Self::PlaintextLookupHit => "racer_plaintext_lookup_hits_total",
             Self::PlaintextLookupMiss => "racer_plaintext_lookup_misses_total",
             Self::PlaintextLookupError => "racer_plaintext_lookup_errors_total",

@@ -2559,9 +2559,8 @@ impl WorkerApplication {
                 self.node
                     .peer_ingress
                     .pop_batch::<64>(self.worker, cx.waker(), budget)?;
-            // A handoff's earlier publication wake can already be consumed.
-            // A full batch may leave accepted ingress unvisited this turn;
-            // preserve that readiness for the owner and the inline decision.
+            // Publication wakes may already be consumed. A full batch can
+            // leave accepted connections queued, so request another owner turn.
             let batch = budget.min(64);
             if batch != 0 && (clients[batch - 1].is_some() || peers[batch - 1].is_some()) {
                 cx.waker().wake_by_ref();
@@ -2895,28 +2894,6 @@ impl crate::lifecycle::Factory<RequestScope> for Application {
 }
 
 impl crate::lifecycle::Service<RequestScope> for WorkerApplication {
-    fn has_runnable_work(&self) -> bool {
-        // Raw tasks have all been polled by poll_services and propagate wakes
-        // to its context. Conservatively exclude schedulers with opaque ready
-        // queues and maintenance that may create an unpolled task at turn end.
-        self.control.is_some()
-            || self.writer_task.is_some()
-            || self.store.writer.pending_count() != 0
-            || self.cache_prepare_task.is_some()
-            || self.checkpoint_task.is_some()
-            || self.checkpoint_snapshot.is_some()
-            || self.native_task.is_some()
-            || !self.ingress_peers.is_empty()
-            || self.links.as_ref().is_some_and(|links| links.setups() != 0)
-            || self.drivers.has_runnable_work()
-            || self
-                .endpoint
-                .as_ref()
-                .is_some_and(WorkerEndpoint::has_runnable_work)
-            || self.clients.has_runnable_work()
-            || self.wait_timeout(Duration::MAX).is_zero()
-    }
-
     fn wait_timeout(&self, maximum: Duration) -> Duration {
         let maximum =
             self.ownership_maintenance

@@ -5,9 +5,8 @@
 //! Drain flights before changing the worker map; no live remapping is implied.
 //!
 //! Each worker is an I/O shard. The I/O thread owns the service graph,
-//! flights, storage shard, and admission. Page AEAD normally runs on a shared crypto
-//! thread; a quiescent I/O lane may run one small decrypt at its turn's tail.
-//! Bounded owned job/completion messages retain buffers and key leases
+//! flights, storage shard, and admission. Page AEAD runs on a shared crypto thread
+//! through bounded owned job/completion messages, retaining buffers and key leases
 //! until completion even after cancellation. Queue wakeups and completion capacity
 //! must permit progress when both threads share one CPU.
 
@@ -842,7 +841,6 @@ impl Resources {
             runtime,
             built,
             reporter: None,
-            activity: racer_io::exec::Runnable::new(),
         }))
     }
     pub fn build_helper(
@@ -899,20 +897,7 @@ struct IoService {
     runtime: WorkerRuntime,
     built: Result<Box<dyn Service<RequestScope>>>,
     reporter: Option<FailureReporter<Error>>,
-    activity: Arc<racer_io::exec::Runnable>,
 }
-
-/// Preserve one graph-facing waker identity through startup, steady state,
-/// and teardown, forwarding every wake to the current lifecycle driver.
-fn owner_operation<'a>(
-    activity: Arc<racer_io::exec::Runnable>,
-    mut operation: Operation<'a, ()>,
-) -> Operation<'a, ()> {
-    Box::pin(std::future::poll_fn(move |cx| {
-        activity.poll(operation.as_mut(), cx, true)
-    }))
-}
-
 impl Service<RequestScope> for IoService {
     fn set_failure_reporter(&mut self, reporter: FailureReporter<Error>) {
         if let Ok(service) = &mut self.built {
@@ -926,17 +911,12 @@ impl Service<RequestScope> for IoService {
     fn register_driver(&self, waker: &Waker) {
         self.runtime.crypto.register_driver(waker);
         if let Ok(service) = &self.built {
-            self.activity.register_owner(waker);
-            service.register_driver(&Waker::from(self.activity.clone()));
+            service.register_driver(waker);
         }
     }
     fn start<'a>(&'a mut self, scope: &'a RequestScope) -> Operation<'a, ()> {
         match &mut self.built {
-            Ok(service) => drive_local(
-                owner_operation(self.activity.clone(), service.start(scope)),
-                &self.runtime,
-                self.reporter.as_ref(),
-            ),
+            Ok(service) => drive_local(service.start(scope), &self.runtime, self.reporter.as_ref()),
             Err(error) => {
                 let error = *error;
                 Box::pin(async move { Err(error) })
@@ -947,22 +927,8 @@ impl Service<RequestScope> for IoService {
         self.runtime.crypto.register_driver(cx.waker());
         poll_runtime(&self.runtime).inspect_err(|error| log_fatal("io-runtime-poll", *error))?;
         if let Ok(service) = &mut self.built {
-            let turn = self.runtime.crypto.begin_turn();
-            {
-                let mut poll = std::pin::pin!(std::future::poll_fn(|cx| {
-                    Poll::Ready(service.poll_budgeted(cx, budget))
-                }));
-                let Poll::Ready(result) = self.activity.poll(poll.as_mut(), cx, true) else {
-                    unreachable!("synchronous service turn");
-                };
-                result?;
-            }
-            let idle = budget != 0
-                && turn.has_deferred_submission()
-                && !self.activity.is_ready()
-                && !self.runtime.reactor.has_runnable_work()
-                && !service.has_runnable_work();
-            turn.finish(idle, self.runtime.reactor.ctx())?;
+            let _turn = self.runtime.crypto.begin_turn();
+            service.poll_budgeted(cx, budget)?;
         }
         Ok(())
     }
@@ -986,11 +952,7 @@ impl Service<RequestScope> for IoService {
     }
     fn drain<'a>(&'a mut self, scope: &'a RequestScope) -> Operation<'a, ()> {
         match &mut self.built {
-            Ok(service) => drive_local(
-                owner_operation(self.activity.clone(), service.drain(scope)),
-                &self.runtime,
-                self.reporter.as_ref(),
-            ),
+            Ok(service) => drive_local(service.drain(scope), &self.runtime, self.reporter.as_ref()),
             Err(_) => Box::pin(async { Ok(()) }),
         }
     }
@@ -1024,7 +986,7 @@ impl Service<RequestScope> for IoService {
     fn shutdown<'a>(&'a mut self, scope: &'a RequestScope) -> Operation<'a, ()> {
         match &mut self.built {
             Ok(service) => drive_local(
-                owner_operation(self.activity.clone(), service.shutdown(scope)),
+                service.shutdown(scope),
                 &self.runtime,
                 self.reporter.as_ref(),
             ),
@@ -1060,7 +1022,7 @@ mod fence_tests;
 
 #[cfg(test)]
 mod tests {
-    mod demand;
+    mod batching;
 
     use super::*;
     use racer_wire::control::CacheId;
@@ -1340,7 +1302,6 @@ mod tests {
                 observed: observed.clone(),
             })),
             reporter: None,
-            activity: racer_io::exec::Runnable::new(),
         };
         assert_eq!(service.wait_timeout(IDLE_WAIT), IDLE_WAIT);
         assert_eq!(observed.get(), 1);

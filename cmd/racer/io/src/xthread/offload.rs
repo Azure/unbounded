@@ -484,9 +484,9 @@ impl<I: Identity, J: Reserved<I>, C: Reserved<I>> ClientPort<I, J, C> {
     }
 
     /// Publish accepted work without notifying the driver yet. The owner MUST
-    /// notify before ending its turn, including error and unwind paths, unless
-    /// it consumed the work locally. Use `poll_job_notified` on the worker to
-    /// avoid an independent channel wake. Capacity and validation are unchanged.
+    /// notify before ending its turn, including error and unwind paths. Use
+    /// `poll_job_notified` on the worker to avoid an independent channel wake.
+    /// Capacity and validation are unchanged.
     pub fn try_submit_deferred(
         &self,
         mut job: J,
@@ -1126,6 +1126,8 @@ mod tests {
         let (port, mut worker) = pair(7, 2);
         let drops = Arc::new(AtomicUsize::new(0));
         let (count, waker) = wake_counter();
+        let (driver, driver_waker) = wake_counter();
+        worker.register_driver(&driver_waker);
         let mut cx = Context::from_waker(&waker);
         assert!(worker.poll_job_notified(&mut cx).is_pending());
         for sequence in 1..=2 {
@@ -1135,9 +1137,11 @@ mod tests {
             );
         }
         assert_eq!(count.0.load(Ordering::SeqCst), 0);
+        assert_eq!(driver.0.load(Ordering::SeqCst), 0);
         assert_eq!(port.outstanding(), 2);
         port.notify_worker();
         assert_eq!(count.0.load(Ordering::SeqCst), 1);
+        assert_eq!(driver.0.load(Ordering::SeqCst), 1);
         let Poll::Ready(Ok(Some(first))) = worker.poll_job_notified(&mut cx) else {
             panic!("first job")
         };
@@ -1153,9 +1157,11 @@ mod tests {
         assert_eq!(port.outstanding(), 0);
         assert_eq!(drops.load(Ordering::SeqCst), 2);
         assert!(worker.poll_job_notified(&mut cx).is_pending());
+        worker.register_driver(&driver_waker);
         let before = count.0.load(Ordering::SeqCst);
         port.close_submissions();
         assert!(count.0.load(Ordering::SeqCst) > before);
+        assert_eq!(driver.0.load(Ordering::SeqCst), 2);
         assert!(matches!(
             worker.poll_job_notified(&mut cx),
             Poll::Ready(Ok(None))

@@ -2,56 +2,7 @@
 //! and rejection observation. Ring ownership is covered by `racer-io`.
 use super::*;
 use fixtures::{Limits, Reactor, RequestScope, host_env, reactor};
-use std::{
-    num::NonZeroUsize,
-    task::{Context, Waker},
-    time::Instant,
-};
-
-/// A pending operation is not runnable until its timer, completion, or external
-/// wake is ready. This signal is safe to query without advancing the reactor.
-#[test]
-fn owner_runnable_snapshot_includes_due_timers_and_external_wakes() {
-    let clock = crate::SimClock::new(218);
-    let env = crate::Env::new(crate::Driver::Sim(crate::sim::SimOs::new()), clock.ctx(0));
-    let r = reactor(limits(8), &env);
-    assert!(!r.has_runnable_work(), "lazy reactor has no work");
-    let wake = r.waker().unwrap();
-    r.poll_budgeted(8).unwrap();
-    assert!(!r.has_runnable_work());
-    // The scoped virtual sleep cooperatively self-wakes, which is covered by
-    // the owner's context signal. Exercise the ring timer heap here instead.
-    let mut timer = r
-        .io()
-        .unwrap()
-        .sleep_until(env.ctx.now() + Duration::from_millis(5));
-    assert!(
-        Pin::new(&mut timer)
-            .poll(&mut Context::from_waker(Waker::noop()))
-            .is_pending()
-    );
-    r.poll_budgeted(8).unwrap();
-    assert!(
-        !r.has_runnable_work(),
-        "a sleeping timer must not force offload"
-    );
-    clock.advance(Duration::from_millis(5));
-    assert!(
-        r.has_runnable_work(),
-        "due timer takes priority over inline CPU work"
-    );
-    r.poll_budgeted(8).unwrap();
-    assert!(
-        Pin::new(&mut timer)
-            .poll(&mut Context::from_waker(Waker::noop()))
-            .is_ready()
-    );
-    r.poll_budgeted(8).unwrap();
-    wake.wake().unwrap();
-    assert!(r.has_runnable_work());
-    r.poll_budgeted(8).unwrap();
-    assert!(!r.has_runnable_work());
-}
+use std::{num::NonZeroUsize, task::Context, time::Instant};
 
 pub(super) mod fixtures {
     //! A scoped adapter with an explicit backend for raw completion ownership tests.

@@ -4170,6 +4170,9 @@ fn a_full_ingress_batch_preserves_owner_readiness_for_unvisited_handoffs() {
     use std::task::Waker;
 
     let env = racer_io::Env::host();
+    if crate::test_support::enrollment::reactor(&env).is_none() {
+        return;
+    }
     let config = crate::test_support::cluster::config(false);
     let node = Arc::new(NodeState::on(env.ctx.clone()));
     let (mut app, runtime, _engine) = local_worker(&env, &config, &node, 0);
@@ -4189,6 +4192,10 @@ fn a_full_ingress_batch_preserves_owner_readiness_for_unvisited_handoffs() {
     let count = Arc::new(crate::test_support::WakeCounter::default());
     app.poll_ingress(&mut Context::from_waker(&Waker::from(count.clone())), 1)
         .unwrap();
+    assert!(
+        runtime.reactor.in_flight() > 0,
+        "accepted peer I/O must be armed"
+    );
     assert!(
         count.count() > 0,
         "an unvisited accepted connection is runnable backlog"

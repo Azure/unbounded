@@ -125,14 +125,6 @@ pub trait Service<S: Scope> {
     /// Perform at most the caller's budget of steady-state work.
     fn poll_budgeted(&mut self, cx: &mut Context<'_>, budget: usize) -> Result<(), S::Error>;
 
-    /// Conservative owner-lane backlog snapshot after a complete polling turn.
-    /// Return false only when every nested scheduler either has no runnable
-    /// work or has forwarded its readiness to this turn's context. Unknown
-    /// service graphs must keep CPU work on helpers.
-    fn has_runnable_work(&self) -> bool {
-        true
-    }
-
     /// Bound the next steady-state wait after polling. Due work returns zero.
     /// Work without a wake source must report its next poll time here.
     fn wait_timeout(&self, maximum: Duration) -> Duration {

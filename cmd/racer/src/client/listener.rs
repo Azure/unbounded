@@ -523,21 +523,6 @@ impl ClientListeners {
             Ok(prepared)
         })
     }
-    /// Owner-lane backlog, inspected only after polling all listener work.
-    /// Conservatively keep retirement and listener readiness on I/O.
-    pub(crate) fn has_runnable_work(&self) -> bool {
-        !self.cleanup.borrow().is_empty()
-            || !self.retiring.borrow().is_empty()
-            || self.active.borrow().iter().any(|active| {
-                active.runnable.is_ready()
-                    || active.cancellation.is_canceled()
-                    || (active.retired.load(std::sync::atomic::Ordering::Acquire)
-                        && active.idle.get())
-                    || self.io.reactor().ctx().now() >= active.deadline.get()
-            })
-            || self.readiness.borrow_mut().has_ready(self).unwrap_or(true)
-    }
-
     /// Called by the owning I/O worker alongside reactor completion polling.
     /// Work is bounded across accepts and futures; no background executor exists.
     /// Forward the driver's real context. The bounded worker tick covers deadlines,
