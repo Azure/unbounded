@@ -55,37 +55,26 @@ func TestDaemonSetRuntimeContract(t *testing.T) {
 		}
 	}
 
-	for name, value := range map[string]string{
-		"RACER_CONTROL_LISTEN":             "[$(RACER_POD_IP)]:8443",
-		"RACER_WEBHOOK_LISTEN":             "[$(RACER_POD_IP)]:9443",
-		"RACER_PEER_LISTEN":                "[$(RACER_POD_IP)]:8082",
-		"RACER_DIAGNOSTICS_LISTEN":         "[$(RACER_POD_IP)]:9090",
-		"RACER_OBJECT_IMAGE":               "registry.test/racer-object:v1",
-		"RACER_CONTROL_TOKEN":              "/var/run/racer-token/token",
-		"RACER_AZURE_FEDERATED_TOKEN_FILE": "/var/run/secrets/azure/tokens/azure-identity-token",
-	} {
-		if env[name].Value != value {
-			t.Fatalf("%s = %q, want %q", name, env[name].Value, value)
-		}
+	if env["RACER_OBJECT_IMAGE"].Value != "registry.test/racer-object:v1" {
+		t.Fatalf("RACER_OBJECT_IMAGE = %q", env["RACER_OBJECT_IMAGE"].Value)
 	}
 
 	// The runtime derives the cluster from the state Secret and discovers
-	// seats through Leases; no controller wiring may remain.
-	for _, name := range []string{ControlSeatsKey, "RACER_CLUSTER_ID", "RACER_CONTROL_ENDPOINT", "RACER_CONTROL_TRUST_BUNDLE"} {
+	// seats through Leases; no controller wiring may remain. Listeners and
+	// paths are fixed in the dataplane, so the Pod does not set them.
+	for _, name := range []string{
+		ControlSeatsKey, "RACER_CLUSTER_ID", "RACER_CONTROL_ENDPOINT", "RACER_CONTROL_TRUST_BUNDLE",
+		"RACER_PEER_LISTEN", "RACER_DIAGNOSTICS_LISTEN", "RACER_CONTROL_LISTEN", "RACER_WEBHOOK_LISTEN",
+		"RACER_CONTROL_TOKEN", "RACER_AZURE_FEDERATED_TOKEN_FILE", "RACER_IDENTITY_DIRECTORY",
+		"RACER_SLAB_DIRECTORY", "RACER_DEVICE_DIRECTORY",
+	} {
 		if _, ok := env[name]; ok {
 			t.Fatalf("obsolete env %s present", name)
 		}
 	}
 
-	// The Pod IP is defined before every listener that expands it.
-	for i, e := range pod.Containers[0].Env {
-		if e.Name == "RACER_POD_IP" {
-			break
-		}
-
-		if e.Value != "" {
-			t.Fatalf("env %d (%s) precedes RACER_POD_IP", i, e.Name)
-		}
+	if len(env) != 9 {
+		t.Fatalf("env = %v, want the 7 RACER_* wiring variables and 2 NVIDIA variables", env)
 	}
 
 	volumes := map[string]corev1.Volume{}
@@ -130,13 +119,18 @@ func TestDaemonSetRuntimeContract(t *testing.T) {
 		t.Fatalf("Azure federated token mount = %q", mounts["azure-identity-token"])
 	}
 
-	if mounts["kube-api-access"] != "/var/run/secrets/kubernetes.io/serviceaccount" || mounts["token"] != "/var/run/racer-token" {
-		t.Fatalf("mounts = %v", mounts)
-	}
-
-	for _, name := range []string{"identity", "slabs", "sockets", "devices", "infiniband"} {
-		if mounts[name] == "" {
-			t.Fatalf("missing mount %s", name)
+	// The dataplane reads these fixed paths, so the mounts must not move.
+	for name, path := range map[string]string{
+		"kube-api-access": "/var/run/secrets/kubernetes.io/serviceaccount",
+		"token":           "/var/run/racer-token",
+		"identity":        "/var/lib/racer/identity",
+		"slabs":           "/var/lib/racer/slabs",
+		"sockets":         "/run/racer",
+		"devices":         "/host/dev",
+		"infiniband":      "/dev/infiniband",
+	} {
+		if mounts[name] != path {
+			t.Fatalf("mount %s = %q, want %q", name, mounts[name], path)
 		}
 	}
 
@@ -148,37 +142,30 @@ func TestDaemonSetRuntimeContract(t *testing.T) {
 	if ports["peer"] != 8082 || ports["diagnostics"] != 9090 || ports["control"] != 8443 || ports["webhook"] != 9443 {
 		t.Fatalf("ports = %v", ports)
 	}
+
+	probe := pod.Containers[0].ReadinessProbe
+	if probe == nil || probe.HTTPGet == nil || probe.HTTPGet.Port.String() != "diagnostics" {
+		t.Fatalf("readiness probe = %+v", probe)
+	}
 }
 
-func TestDaemonSetHostNetworkAndDiagnosticsPort(t *testing.T) {
-	cfg := testConfig()
-	cfg.HostNetwork, cfg.PeerPort = true, 9090
-
-	ds, err := DaemonSet(cfg)
+func TestDaemonSetUsesPodNetwork(t *testing.T) {
+	ds, err := DaemonSet(testConfig())
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	if !ds.Spec.Template.Spec.HostNetwork || ds.Spec.Template.Spec.DNSPolicy != corev1.DNSClusterFirstWithHostNet {
-		t.Fatal("host network not applied")
-	}
-
-	if envMap(t, ds.Spec.Template.Spec.Containers[0])["RACER_DIAGNOSTICS_LISTEN"].Value != "[$(RACER_POD_IP)]:9091" {
-		t.Fatal("diagnostics port must move off a 9090 peer port")
+	// hostNetwork is an administrator override, not a workload setting.
+	if ds.Spec.Template.Spec.HostNetwork || ds.Spec.Template.Spec.DNSPolicy != corev1.DNSClusterFirst {
+		t.Fatalf("hostNetwork = %v, dnsPolicy = %s", ds.Spec.Template.Spec.HostNetwork, ds.Spec.Template.Spec.DNSPolicy)
 	}
 }
 
 func TestConfigValidation(t *testing.T) {
 	for name, mutate := range map[string]func(*Config){
-		"namespace":         func(c *Config) { c.Namespace = "Bad_NS" },
-		"dataplane image":   func(c *Config) { c.DataplaneImage = " " },
-		"object image":      func(c *Config) { c.ObjectImage = "" },
-		"privileged peer":   func(c *Config) { c.PeerPort = 80 },
-		"privileged diag":   func(c *Config) { c.DiagnosticsPort = 80 },
-		"peer is control":   func(c *Config) { c.PeerPort = ControlPort },
-		"diag is webhook":   func(c *Config) { c.DiagnosticsPort = WebhookPort },
-		"diag equals peer":  func(c *Config) { c.DiagnosticsPort = c.PeerPort },
-		"peer equals diag0": func(c *Config) { c.DiagnosticsPort = 9090; c.PeerPort = 9090 },
+		"namespace":       func(c *Config) { c.Namespace = "Bad_NS" },
+		"dataplane image": func(c *Config) { c.DataplaneImage = " " },
+		"object image":    func(c *Config) { c.ObjectImage = "" },
 	} {
 		t.Run(name, func(t *testing.T) {
 			cfg := testConfig()

@@ -19,11 +19,11 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 
-	"github.com/Azure/unbounded/internal/gantry/digest"
-	"github.com/Azure/unbounded/internal/gantry/ifaces"
-	"github.com/Azure/unbounded/internal/gantry/inflight"
-	"github.com/Azure/unbounded/internal/gantry/manifest"
-	"github.com/Azure/unbounded/internal/gantry/metrics"
+	"github.com/Azure/unbounded/cmd/gantry/internal/digest"
+	"github.com/Azure/unbounded/cmd/gantry/internal/ifaces"
+	"github.com/Azure/unbounded/cmd/gantry/internal/inflight"
+	"github.com/Azure/unbounded/cmd/gantry/internal/manifest"
+	"github.com/Azure/unbounded/cmd/gantry/internal/metrics"
 )
 
 // phase1Metrics groups the metric subset that emits.

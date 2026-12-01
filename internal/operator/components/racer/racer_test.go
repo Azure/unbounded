@@ -653,16 +653,15 @@ func TestDataplaneConfig(t *testing.T) {
 	config := &corev1.ConfigMap{}
 	require.NoError(t, env.Client.Get(t.Context(), objectKey(env, dataplaneConfigName), config))
 	require.Equal(t, component.FieldOwner, config.Annotations[managerAnnotation])
-	require.NotContains(t, config.Data, "RACER_MAX_THREADS")
+	require.Empty(t, config.Data, "the seeded ConfigMap sets nothing")
 
-	config.Data["RACER_SHARES"] = "8"
-	config.Data["RACER_MAX_THREADS"] = "4"
+	config.Data = map[string]string{"RACER_DISK_PERCENT": "80", "RACER_MAX_THREADS": "4"}
 	require.NoError(t, env.Client.Update(t.Context(), config))
 
 	plan := planPass(t, env)
 	persist(t, env, plan)
 	require.NoError(t, env.Client.Get(t.Context(), objectKey(env, dataplaneConfigName), config))
-	require.Equal(t, "8", config.Data["RACER_SHARES"], "administrator edits survive")
+	require.Equal(t, "80", config.Data["RACER_DISK_PERCENT"], "administrator edits survive")
 	require.NotEqual(t, before, liveDataplane(t, env).Spec.Template.Annotations[dataplaneConfigHash])
 
 	for _, value := range []string{"2", "3", "x", "-1"} {
@@ -692,7 +691,7 @@ func TestDataplaneNVIDIAConfig(t *testing.T) {
 
 	config := &corev1.ConfigMap{}
 	require.NoError(t, env.Client.Get(t.Context(), objectKey(env, dataplaneConfigName), config))
-	config.Data[workload.NVIDIAKey] = "cdi"
+	config.Data = map[string]string{workload.NVIDIAKey: "cdi"}
 	require.NoError(t, env.Client.Update(t.Context(), config))
 	persist(t, env, planPass(t, env))
 	require.Equal(t, workload.CDIAllGPUs, liveDataplane(t, env).Spec.Template.Annotations[workload.CDIAnnotation])
@@ -724,6 +723,12 @@ func TestValidateDataplaneOverride(t *testing.T) {
 		"extra env": {mutate: func(_, c map[string]any) {
 			c["env"] = append(c["env"].([]any), map[string]any{"name": "RUST_LOG", "value": "debug"})
 		}, ok: true},
+		"setting env": {mutate: func(_, c map[string]any) {
+			c["env"] = append(c["env"].([]any), map[string]any{"name": "RACER_MAX_THREADS", "value": "8"})
+		}, ok: true},
+		"invalid setting env": {mutate: func(_, c map[string]any) {
+			c["env"] = append(c["env"].([]any), map[string]any{"name": "RACER_DISK_PERCENT", "value": "99"})
+		}},
 		"owned env": {mutate: func(_, c map[string]any) {
 			c["env"].([]any)[0] = map[string]any{"name": "RACER_NAMESPACE", "value": "other"}
 		}},
@@ -884,13 +889,14 @@ func TestControlSeatsConfig(t *testing.T) {
 		})
 	}
 
+	// Unset means auto in the dataplane, so the seeded ConfigMap omits it.
 	t.Run("seeded default", func(t *testing.T) {
 		env := testEnv(t, cacheObject("cache"))
 		initialize(t, env)
 
 		cm := &corev1.ConfigMap{}
 		require.NoError(t, env.Client.Get(t.Context(), objectKey(env, dataplaneConfigName), cm))
-		require.Equal(t, "auto", cm.Data["RACER_CONTROL_SEATS"])
+		require.NotContains(t, cm.Data, "RACER_CONTROL_SEATS")
 	})
 }
 
@@ -910,10 +916,37 @@ func TestOverrideCannotShadowOrDuplicateEnv(t *testing.T) {
 		return candidate
 	}
 
-	require.NoError(t, ValidateDataplaneOverride(original, withEnv(map[string]any{"name": "RACER_EXTRA", "value": "1"})))
+	require.NoError(t, ValidateDataplaneOverride(original, withEnv(map[string]any{"name": "RUST_LOG", "value": "debug"})))
+	require.NoError(t, ValidateDataplaneOverride(original, withEnv(map[string]any{"name": "RACER_ENABLE_GPU", "value": "false"})))
+	require.NoError(t, ValidateDataplaneOverride(original, withEnv(
+		map[string]any{"name": "RACER_MAX_THREADS", "value": "3"}, map[string]any{"name": "RACER_ENABLE_RDMA", "value": "false"})))
+	// racer-settings may set RACER_ENABLE_RDMA=false, so a lone override
+	// is held only to the lower floor.
+	require.NoError(t, ValidateDataplaneOverride(original, withEnv(map[string]any{"name": "RACER_MAX_THREADS", "value": "3"})))
+	// An override left over from an earlier release names a retired setting,
+	// which the dataplane no longer reads, so it must be removed rather than
+	// silently ignored.
+	require.ErrorContains(t, ValidateDataplaneOverride(original, withEnv(map[string]any{"name": "RACER_PEER_LISTEN", "value": "[::]:1"})), "RACER_PEER_LISTEN is retired")
+	require.ErrorContains(t, ValidateDataplaneOverride(original, withEnv(map[string]any{"name": "RACER_PLAINTEXT_BYTES_PER_WORKER", "value": "1"})), "RACER_PLAINTEXT_BYTES_PER_WORKER is retired")
 	require.ErrorContains(t, ValidateDataplaneOverride(original, withEnv(map[string]any{"name": "RACER_CONTROL_SEATS", "value": "16"})), "shadow")
-	require.ErrorContains(t, ValidateDataplaneOverride(original, withEnv(map[string]any{"name": "RACER_PEER_LISTEN", "value": "[::]:1"})), "more than once")
-	require.ErrorContains(t, ValidateDataplaneOverride(original, withEnv(map[string]any{"name": "RACER_EXTRA", "value": "1"}, map[string]any{"name": "RACER_EXTRA", "value": "2"})), "more than once")
+	require.ErrorContains(t, ValidateDataplaneOverride(original, withEnv(map[string]any{"name": "RACER_NVIDIA", "value": "off"})), "shadow")
+	require.ErrorContains(t, ValidateDataplaneOverride(original, withEnv(map[string]any{"name": "RACER_POD_IP", "value": "10.0.0.1"})), "more than once")
+	require.ErrorContains(t, ValidateDataplaneOverride(original, withEnv(map[string]any{"name": "RUST_LOG", "value": "1"}, map[string]any{"name": "RUST_LOG", "value": "2"})), "more than once")
+
+	// RACER_* env must be a valid, current administrator setting.
+	for _, tc := range []struct {
+		entry map[string]any
+		want  string
+	}{
+		{map[string]any{"name": "RACER_EXTRA", "value": "1"}, "RACER_EXTRA is not a recognized setting"},
+		{map[string]any{"name": "RACER_SLAB_BYTES", "value": "1"}, "RACER_SLAB_BYTES is retired"},
+		{map[string]any{"name": "RACER_ENABLE_RDMA", "value": "yes"}, "RACER_ENABLE_RDMA must be one of"},
+		{map[string]any{"name": "RACER_MAX_THREADS", "value": "2"}, "RACER_MAX_THREADS must be an integer of at least 3"},
+		{map[string]any{"name": "RACER_DISK_PERCENT"}, "RACER_DISK_PERCENT must not be empty"},
+		{map[string]any{"name": "RACER_DISK_PERCENT", "valueFrom": map[string]any{"configMapKeyRef": map[string]any{"name": "x", "key": "y"}}}, "literal value"},
+	} {
+		require.ErrorContains(t, ValidateDataplaneOverride(original, withEnv(tc.entry)), tc.want)
+	}
 }
 
 func planAfterInit(t *testing.T, env *component.Env) *component.Plan {

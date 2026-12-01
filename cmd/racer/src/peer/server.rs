@@ -47,7 +47,6 @@ pub(crate) struct Settings {
     pub tcp_nodelay: bool,
     pub accept: AcceptMode,
     pub request_timeout: Duration,
-    pub opaque_relay: bool,
 }
 
 pub struct PeerServer {
@@ -62,8 +61,6 @@ pub struct PeerServer {
     )>,
     subscriptions: std::sync::Arc<super::subscriptions::Subscriptions>,
     placement: crate::topology::Placement,
-    opaque_relay: bool,
-    pipes: Rc<flow_control::PipePool<AdmissionPolicy>>,
     accept: AcceptMode,
     io: Rc<crate::http::HttpIo>,
     forwarding: Rc<Forwarding>,
@@ -218,10 +215,6 @@ impl PeerServer {
         wire: Rc<super::protocol::SecurityCodec>,
         signatures: Rc<crate::peer::protocol::Signatures>,
     ) -> Self {
-        let pipes = Rc::new(crate::http::new_pipe_pool(
-            admission.clone(),
-            io.reactor().sim_os(),
-        ));
         let transfers = Rc::new(super::transport::Transfers::new(
             Rc::new(crate::http::new_pool(
                 io.reactor().clone(),
@@ -244,13 +237,11 @@ impl PeerServer {
             std::sync::Arc::new(
                 super::subscriptions::Subscriptions::new(Default::default()).unwrap(),
             ),
-            pipes,
             transfers,
             Settings {
                 tcp_nodelay: false,
                 accept: AcceptMode::Local,
                 request_timeout: Duration::from_secs(30),
-                opaque_relay: false,
             },
             Rc::new(crate::drivers::DriverQueue::new(1024)),
         )
@@ -375,7 +366,6 @@ impl PeerServer {
         wire: Rc<super::protocol::SecurityCodec>,
         signatures: Rc<crate::peer::protocol::Signatures>,
         subscriptions: std::sync::Arc<super::subscriptions::Subscriptions>,
-        pipes: Rc<flow_control::PipePool<AdmissionPolicy>>,
         transfers: Rc<super::transport::Transfers>,
         settings: Settings,
         drivers: std::rc::Rc<crate::drivers::DriverQueue>,
@@ -387,8 +377,6 @@ impl PeerServer {
             tcp_nodelay: settings.tcp_nodelay,
             send_tag: None,
             placement: crate::topology::Placement::new(64),
-            opaque_relay: settings.opaque_relay,
-            pipes,
             accept: settings.accept,
             io,
             forwarding,
@@ -501,7 +489,6 @@ impl PeerServer {
     ) -> Operation<'a, crate::http::ConnectionLease> {
         Box::pin(async move {
             use super::protocol::decode_envelope;
-            use super::protocol::encode_envelope;
             scope.check()?;
             let codec = &self.wire;
             // One fixed budget for handshake reads, verification, signing, writes,
@@ -602,133 +589,6 @@ impl PeerServer {
                 .membership(request.request().route.membership);
             let hop = self.decide_hop(&request, membership.is_ok());
             let response = match &membership {
-                Ok(membership)
-                    if admitted.is_none()
-                        && self.opaque_relay()
-                        && matches!(hop, racer_core::route::Hop::Relay(_)) =>
-                {
-                    let network = &self.relay.network;
-                    let previous = request
-                        .forwarders()
-                        .last()
-                        .unwrap_or(request.origin())
-                        .node();
-                    network.endpoint(membership, previous)?;
-                    let binding = request.binding().clone();
-                    let ping = is_ping(&request);
-                    let result = match self
-                        .admission
-                        .reserve(None, ResourceClass::Relay, 1)
-                        .map_err(Error::from)
-                    {
-                        Ok(reservation) => {
-                            let reservation = Rc::new(reservation);
-                            received.connection.state_mut().relay.reservation =
-                                Some(reservation.clone());
-                            // Cancel only this downstream exchange on upstream FIN.
-                            // Fence its I/O and disconnect watch before streaming.
-                            let exchange = request_scope
-                                .child(request_scope.request, request_scope.deadline.0)?;
-                            disconnect_fenced_exchange(
-                                &self.io,
-                                &received.connection,
-                                &request_scope,
-                                &exchange,
-                                self.relay.forward_inner(
-                                    request,
-                                    membership.clone(),
-                                    Some(reservation),
-                                    &exchange,
-                                ),
-                            )
-                            .await
-                        }
-                        Err(error) => Err(error),
-                    };
-                    // Pipe pressure is a signed overload before any success head
-                    // is sent. No queue holds a downstream body waiting for quota.
-                    let result = result.and_then(|response| {
-                        let pipe = if matches!(&response, super::transport::RelayResponse::Http { length, .. } if *length != 0) {
-                            let mut pipe = self.pipes.acquire()?;
-                            pipe.prepare_transit();
-                            Some(pipe)
-                        } else {
-                            None
-                        };
-                        Ok((response, pipe))
-                    });
-                    let result = self.admission.policy().observer().result(
-                        crate::telemetry::Stage::PeerRelay,
-                        &request_scope,
-                        result,
-                    );
-                    match result {
-                        Ok((
-                            super::transport::RelayResponse::Http {
-                                authentication,
-                                connection,
-                                length,
-                                overflow,
-                            },
-                            pipe,
-                        )) => {
-                            let head = encode_envelope(&authentication, true, length)?;
-                            received
-                                .connection
-                                .state_mut()
-                                .relay
-                                .stage(connection, pipe);
-                            let mut connection = self
-                                .io
-                                .send_head(received.connection, head, &request_scope)
-                                .await?
-                                .connection;
-                            let (downstream, pipe) = connection.state_mut().relay.take_body()?;
-                            // Once the success head is sent, any body failure closes
-                            // both dirty connections. Never append an error envelope.
-                            let mut observation = self.metrics.opaque_relay_body(length);
-                            let result = super::transport::relay_body(
-                                &self.io,
-                                downstream,
-                                connection,
-                                pipe,
-                                &request_scope,
-                            )
-                            .await;
-                            if result.is_ok()
-                                && let Some(observation) = &mut observation
-                            {
-                                observation.complete();
-                            }
-                            // Only a relayed body is a page; signed outcomes
-                            // without one, such as overloads, carry none.
-                            super::transport::record_overflow(
-                                overflow.as_deref(),
-                                result.is_ok() && length != 0,
-                            );
-                            return result;
-                        }
-                        Ok((super::transport::RelayResponse::Complete(response), _)) => response,
-                        // A relay never asks for landing.
-                        Ok((super::transport::RelayResponse::Landed(_), _)) => {
-                            return Err(Error::Internal);
-                        }
-                        Err(error) => {
-                            use racer_core::route::{self, RelayFailure};
-                            match route::relay_failure(error.fault(), ping) {
-                                RelayFailure::Respond(response) => self
-                                    .forwarding
-                                    .sign_response(&binding, peer_response(response))?,
-                                RelayFailure::RespondIfLive(response) => {
-                                    request_scope.check()?;
-                                    self.forwarding
-                                        .sign_response(&binding, peer_response(response))?
-                                }
-                                RelayFailure::Propagate => return Err(error),
-                            }
-                        }
-                    }
-                }
                 Ok(membership) => {
                     if admitted.is_none() {
                         // A listener scope is shared by unrelated connections. Only
@@ -862,7 +722,6 @@ impl PeerServer {
             connection = sent.lease;
         }
         connection.finish_exchange()?;
-        connection.state_mut().relay.reservation = None;
         Ok(connection)
     }
     /// Verify the complete ingress envelope before service or relay. Sign a local
@@ -1120,15 +979,6 @@ impl PeerServer {
                 }
             }
         })
-    }
-    /// Enable experimental opaque HTTP transit without changing endpoint/native paths.
-    #[cfg(test)]
-    pub fn with_opaque_relay(mut self, enabled: bool) -> Self {
-        self.opaque_relay = enabled;
-        self
-    }
-    pub(crate) fn opaque_relay(&self) -> bool {
-        self.opaque_relay
     }
 }
 use http1::connection::next_accepted;

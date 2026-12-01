@@ -8,9 +8,9 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/Azure/unbounded/internal/gantry/config"
-	"github.com/Azure/unbounded/internal/gantry/digest"
-	streamingapi "github.com/Azure/unbounded/internal/gantry/streaming"
+	"github.com/Azure/unbounded/cmd/gantry/internal/config"
+	"github.com/Azure/unbounded/cmd/gantry/internal/digest"
+	streamingapi "github.com/Azure/unbounded/cmd/gantry/internal/streaming"
 )
 
 func TestRouteNodeLocalHandlersPreservesRawStreamingTarget(t *testing.T) {

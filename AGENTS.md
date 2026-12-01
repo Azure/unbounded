@@ -38,7 +38,7 @@ This section says what each top-level directory is for. Look in the directory to
 A component is one directory under `cmd/`, such as `cmd/machina` or `cmd/racer`. It can hold Go, Rust or both. The
 network binaries (`cmd/unbounded-net-*`, `cmd/unbounded-ipam`, `cmd/unping`, `cmd/unroute`) count as one component.
 
-Some component code still lives in `internal/` and `pkg/`. For example, `internal/gantry` belongs to `cmd/gantry`.
+Some component code still lives in `internal/` and `pkg/`. For example, `internal/net` belongs to the net component.
 #1175 moves it into `cmd/`.
 
 ## Go

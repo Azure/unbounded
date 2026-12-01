@@ -9,10 +9,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Azure/unbounded/internal/gantry/httprange"
-	"github.com/Azure/unbounded/internal/gantry/ifaces"
-	"github.com/Azure/unbounded/internal/gantry/manifest"
-	"github.com/Azure/unbounded/internal/gantry/rangecache"
+	"github.com/Azure/unbounded/cmd/gantry/internal/httprange"
+	"github.com/Azure/unbounded/cmd/gantry/internal/ifaces"
+	"github.com/Azure/unbounded/cmd/gantry/internal/manifest"
+	"github.com/Azure/unbounded/cmd/gantry/internal/rangecache"
 )
 
 func TestIndexPrefetchDeduplicatesOverlappingCallbacks(t *testing.T) {

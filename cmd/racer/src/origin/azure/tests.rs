@@ -163,7 +163,6 @@ fn harness() -> Harness {
         client_connections: n,
         peer_connections: n,
         outbound_connections: n,
-        pipes: n,
         range_window_pages: n,
         header_bytes: NonZeroUsize::new(32768).unwrap(),
         placement_cache_bytes: n,

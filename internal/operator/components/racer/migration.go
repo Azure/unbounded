@@ -503,7 +503,7 @@ func checkLegacyConfig(ctx context.Context, env *component.Env) error {
 
 	var unsupported []string
 
-	if value, ok := config.Data["RACER_PEER_PORT"]; ok && strings.TrimSpace(value) != strconv.Itoa(int(workload.DefaultConfig("", "", "").PeerPort)) {
+	if value, ok := config.Data["RACER_PEER_PORT"]; ok && strings.TrimSpace(value) != strconv.Itoa(workload.PeerPort) {
 		unsupported = append(unsupported, "RACER_PEER_PORT (the peer port is fixed at 8082)")
 	}
 

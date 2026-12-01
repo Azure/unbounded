@@ -64,7 +64,7 @@ help: ## Show benchmark targets
 
 test:
 	$(MAKE) operator-vm-check
-	cd "$(REPO_ROOT)" && GOTOOLCHAIN=auto go test ./hack/cmd/acr-origin-proxy ./hack/cmd/gantry-benchmark ./hack/cmd/gantry-benchmark-monitor
+	cd "$(REPO_ROOT)" && GOTOOLCHAIN=auto go test ./hack/cmd/acr-origin-proxy ./cmd/gantry/hack/gantry-benchmark ./hack/cmd/gantry-benchmark-monitor
 
 monitor:
 	set -a; \
@@ -241,27 +241,27 @@ image-pool-status:
 	set -a; \
 	[ ! -f "$(ENV_FILE)" ] || . "$(ENV_FILE)"; \
 	set +a; \
-	cd "$(REPO_ROOT)" && GOTOOLCHAIN=auto go run ./hack/cmd/gantry-benchmark image-pool-status
+	cd "$(REPO_ROOT)" && GOTOOLCHAIN=auto go run ./cmd/gantry/hack/gantry-benchmark image-pool-status
 
 prebuild-gantry:
 	@test -n "$(GANTRY_IMAGE_POOL_COUNT)" || { echo "GANTRY_IMAGE_POOL_COUNT is required" >&2; exit 2; }
 	set -a; \
 	[ ! -f "$(ENV_FILE)" ] || . "$(ENV_FILE)"; \
 	set +a; \
-	cd "$(REPO_ROOT)" && GOTOOLCHAIN=auto go run ./hack/cmd/gantry-benchmark prebuild-gantry "$(GANTRY_IMAGE_POOL_COUNT)"
+	cd "$(REPO_ROOT)" && GOTOOLCHAIN=auto go run ./cmd/gantry/hack/gantry-benchmark prebuild-gantry "$(GANTRY_IMAGE_POOL_COUNT)"
 
 enable prepare preflight run run-gantry status disable:
 	set -a; \
 	[ ! -f "$(ENV_FILE)" ] || . "$(ENV_FILE)"; \
 	set +a; \
-	cd "$(REPO_ROOT)" && GOTOOLCHAIN=auto go run ./hack/cmd/gantry-benchmark $@
+	cd "$(REPO_ROOT)" && GOTOOLCHAIN=auto go run ./cmd/gantry/hack/gantry-benchmark $@
 
 recover-direct-config:
 	@test -n "$(EXPECTED_GANTRY_CONFIG_SHA)" || { echo "EXPECTED_GANTRY_CONFIG_SHA is required" >&2; exit 2; }
 	set -a; \
 	[ ! -f "$(ENV_FILE)" ] || . "$(ENV_FILE)"; \
 	set +a; \
-	cd "$(REPO_ROOT)" && GOTOOLCHAIN=auto go run ./hack/cmd/gantry-benchmark recover-direct-config \
+	cd "$(REPO_ROOT)" && GOTOOLCHAIN=auto go run ./cmd/gantry/hack/gantry-benchmark recover-direct-config \
 		"$(EXPECTED_GANTRY_CONFIG_SHA)"
 
 prepare-adopt:
@@ -271,7 +271,7 @@ prepare-adopt:
 	set -a; \
 	[ ! -f "$(ENV_FILE)" ] || . "$(ENV_FILE)"; \
 	set +a; \
-	cd "$(REPO_ROOT)" && GOTOOLCHAIN=auto go run ./hack/cmd/gantry-benchmark prepare-adopt \
+	cd "$(REPO_ROOT)" && GOTOOLCHAIN=auto go run ./cmd/gantry/hack/gantry-benchmark prepare-adopt \
 		"$(ADOPT_BASELINE_IMAGE)" "$(ADOPT_GANTRY_IMAGE)" "$(ADOPT_PAYLOAD_SHA256)"
 
 prepare-gantry:
@@ -279,7 +279,7 @@ prepare-gantry:
 	set -a; \
 	[ ! -f "$(ENV_FILE)" ] || . "$(ENV_FILE)"; \
 	set +a; \
-	cd "$(REPO_ROOT)" && GOTOOLCHAIN=auto go run ./hack/cmd/gantry-benchmark prepare-gantry \
+	cd "$(REPO_ROOT)" && GOTOOLCHAIN=auto go run ./cmd/gantry/hack/gantry-benchmark prepare-gantry \
 		"$(GANTRY_ONLY_BASELINE_RUN_ID)" $(if $(GANTRY_ONLY_PREPARED_RUN_ID),"$(GANTRY_ONLY_PREPARED_RUN_ID)",)
 
 prepare-gantry-fresh:
@@ -287,14 +287,14 @@ prepare-gantry-fresh:
 	set -a; \
 	[ ! -f "$(ENV_FILE)" ] || . "$(ENV_FILE)"; \
 	set +a; \
-	cd "$(REPO_ROOT)" && GOTOOLCHAIN=auto go run ./hack/cmd/gantry-benchmark prepare-gantry-fresh \
+	cd "$(REPO_ROOT)" && GOTOOLCHAIN=auto go run ./cmd/gantry/hack/gantry-benchmark prepare-gantry-fresh \
 		"$(GANTRY_ONLY_BASELINE_RUN_ID)"
 
 prepare-gantry-standalone:
 	set -a; \
 	[ ! -f "$(ENV_FILE)" ] || . "$(ENV_FILE)"; \
 	set +a; \
-	cd "$(REPO_ROOT)" && GOTOOLCHAIN=auto go run ./hack/cmd/gantry-benchmark prepare-gantry-standalone
+	cd "$(REPO_ROOT)" && GOTOOLCHAIN=auto go run ./cmd/gantry/hack/gantry-benchmark prepare-gantry-standalone
 
 prepare-gantry-standalone-adopt:
 	@test -n "$(GANTRY_ONLY_STANDALONE_IMAGE)" || { echo "GANTRY_ONLY_STANDALONE_IMAGE is required" >&2; exit 2; }
@@ -303,7 +303,7 @@ prepare-gantry-standalone-adopt:
 	set -a; \
 	[ ! -f "$(ENV_FILE)" ] || . "$(ENV_FILE)"; \
 	set +a; \
-	cd "$(REPO_ROOT)" && GOTOOLCHAIN=auto go run ./hack/cmd/gantry-benchmark prepare-gantry-standalone-adopt \
+	cd "$(REPO_ROOT)" && GOTOOLCHAIN=auto go run ./cmd/gantry/hack/gantry-benchmark prepare-gantry-standalone-adopt \
 		"$(GANTRY_ONLY_STANDALONE_IMAGE)" "$(GANTRY_ONLY_STANDALONE_STREAMING_IMAGE)" \
 		"$(GANTRY_ONLY_STANDALONE_PAYLOAD_SHA256)"
 
@@ -314,7 +314,7 @@ prepare-gantry-adopt:
 	set -a; \
 	[ ! -f "$(ENV_FILE)" ] || . "$(ENV_FILE)"; \
 	set +a; \
-	cd "$(REPO_ROOT)" && GOTOOLCHAIN=auto go run ./hack/cmd/gantry-benchmark prepare-gantry-adopt \
+	cd "$(REPO_ROOT)" && GOTOOLCHAIN=auto go run ./cmd/gantry/hack/gantry-benchmark prepare-gantry-adopt \
 		"$(GANTRY_ONLY_BASELINE_RUN_ID)" "$(GANTRY_ONLY_ADOPT_IMAGE)" "$(GANTRY_ONLY_ADOPT_PAYLOAD_SHA256)"
 
 prepare-gantry-pool:
@@ -322,5 +322,5 @@ prepare-gantry-pool:
 	set -a; \
 	[ ! -f "$(ENV_FILE)" ] || . "$(ENV_FILE)"; \
 	set +a; \
-	cd "$(REPO_ROOT)" && GOTOOLCHAIN=auto go run ./hack/cmd/gantry-benchmark prepare-gantry-pool \
+	cd "$(REPO_ROOT)" && GOTOOLCHAIN=auto go run ./cmd/gantry/hack/gantry-benchmark prepare-gantry-pool \
 		"$(GANTRY_ONLY_BASELINE_RUN_ID)"

@@ -16,9 +16,9 @@ import (
 const (
 	// maxSeats is the number of precreated racer-seat-N Leases.
 	maxSeats = 16
-	// seatFloor is the default minimum seat count when enough eligible
+	// seatFloor is the automatic seat count for clusters of at most 64 members when enough eligible
 	// pods are ready.
-	seatFloor        = 3
+	seatFloor        = 2
 	primaryLease     = "racer-primary"
 	racerStateSecret = "racer-state"
 	webhookName      = "racer-webhook"

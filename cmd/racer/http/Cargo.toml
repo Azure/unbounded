@@ -11,7 +11,6 @@ test-util = []
 
 [dependencies]
 futures = "0.3"
-flow-control = { path = "../flow" }
 racer-io = { path = "../io" }
 racer-wire = { path = "../wire" }
 zeroize = "1"
@@ -19,6 +18,7 @@ libc = "0.2"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 
 [dev-dependencies]
+flow-control = { path = "../flow" }
 rcgen = { version = "0.13", features = ["pem", "ring"] }
 
 [[test]]

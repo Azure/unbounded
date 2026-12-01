@@ -36,7 +36,7 @@ func renamedObjects(ns string, annotations func() map[string]string) []client.Ob
 		&rbacv1.RoleBinding{ObjectMeta: meta(renamedDataplane)},
 		&rbacv1.ClusterRole{ObjectMeta: cluster(renamedDataplane)},
 		&rbacv1.ClusterRoleBinding{ObjectMeta: cluster(renamedDataplane)},
-		&corev1.ConfigMap{ObjectMeta: meta(renamedConfig), Data: map[string]string{"RACER_SHARES": "7", "RACER_DATAPLANE_NVIDIA": "off"}},
+		&corev1.ConfigMap{ObjectMeta: meta(renamedConfig), Data: map[string]string{"RACER_MAX_THREADS": "7", "RACER_DATAPLANE_NVIDIA": "off"}},
 	}
 
 	for _, policy := range renamedPolicies {
@@ -67,7 +67,7 @@ func TestRenamedObjectsAreRemoved(t *testing.T) {
 	// Administrator settings carry over, with renamed keys translated.
 	config := &corev1.ConfigMap{}
 	require.NoError(t, env.Client.Get(t.Context(), objectKey(env, dataplaneConfigName), config))
-	require.Equal(t, "7", config.Data["RACER_SHARES"])
+	require.Equal(t, "7", config.Data["RACER_MAX_THREADS"])
 	require.Equal(t, "off", config.Data["RACER_NVIDIA"])
 	require.NotContains(t, config.Data, "RACER_DATAPLANE_NVIDIA")
 
@@ -82,7 +82,7 @@ func TestRenamedInvalidConfigBlocksRollout(t *testing.T) {
 
 	for _, obj := range objects {
 		if config, ok := obj.(*corev1.ConfigMap); ok {
-			config.Data["RACER_DATAPLANE_GPU_STAGING_BYTES"] = "1048576"
+			config.Data["RACER_DATAPLANE_DISK_PERCENT"] = "96"
 		}
 	}
 
@@ -101,7 +101,7 @@ func TestRenamedInvalidConfigBlocksRollout(t *testing.T) {
 		persist(t, env, plan)
 	}
 
-	require.ErrorContains(t, err, "RACER_GPU_STAGING_BYTES")
+	require.ErrorContains(t, err, "RACER_DISK_PERCENT")
 	require.False(t, exists(t, env, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: dataplaneConfigName, Namespace: ns}}))
 	require.False(t, exists(t, env, &appsv1.DaemonSet{ObjectMeta: metav1.ObjectMeta{Name: dataplaneName, Namespace: ns}}))
 
@@ -155,7 +155,7 @@ func TestRenamedCleanupKeepsUnmanagedObjects(t *testing.T) {
 	// An unowned old ConfigMap does not seed the new one.
 	config := &corev1.ConfigMap{}
 	require.NoError(t, env.Client.Get(t.Context(), objectKey(env, dataplaneConfigName), config))
-	require.NotEqual(t, "7", config.Data["RACER_SHARES"])
+	require.NotEqual(t, "7", config.Data["RACER_MAX_THREADS"])
 }
 
 func TestRenamedCleanupKeepsUnboundLegacyStamp(t *testing.T) {

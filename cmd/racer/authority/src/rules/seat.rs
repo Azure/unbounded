@@ -446,7 +446,7 @@ mod tests {
             desired,
             seat_nodes: nodes.iter().map(|s| (*s).to_owned()).collect(),
             claim_window: 30,
-            endpoint: None,
+            ..Default::default()
         }
     }
 

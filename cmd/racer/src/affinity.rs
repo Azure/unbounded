@@ -631,82 +631,135 @@ impl EffectiveTopology {
             &fs::read_to_string("/sys/devices/system/cpu/online").map_err(|_| Error::Io)?,
         )?;
         allowed.retain(|cpu| online.contains(cpu));
-        let mut quota = None;
-        let memberships = fs::read_to_string("/proc/thread-self/cgroup").map_err(|_| Error::Io)?;
-        let mounts = fs::read_to_string("/proc/self/mountinfo").map_err(|_| Error::Io)?;
-        for (leaf, root, v2, cpu, cpuset) in cgroup_paths(&memberships, &mounts)? {
-            // Unresolved membership must never be interpreted as unlimited.
-            if !fs::metadata(&leaf).map_err(|_| Error::Io)?.is_dir() {
-                return Err(Error::InvalidConfiguration);
-            }
-            for directory in leaf.ancestors().take_while(|path| path.starts_with(&root)) {
-                if cpu {
-                    let candidate = if v2 {
-                        optional_text(&directory.join("cpu.max"))?
-                            .map(|value| parse_v2_quota(&value))
-                            .transpose()?
-                            .flatten()
-                    } else {
-                        match (
-                            optional_text(&directory.join("cpu.cfs_quota_us"))?,
-                            optional_text(&directory.join("cpu.cfs_period_us"))?,
-                        ) {
-                            (Some(q), Some(p)) => parse_v1_quota(&q, &p)?,
-                            (None, None) => None,
-                            _ => return Err(Error::InvalidConfiguration),
-                        }
-                    };
-                    tighten_quota(&mut quota, candidate);
-                }
-                if cpuset {
-                    let names: &[&str] = if v2 {
-                        &["cpuset.cpus.effective", "cpuset.cpus"]
-                    } else {
-                        &["cpuset.effective_cpus", "cpuset.cpus"]
-                    };
-                    for name in names {
-                        if let Some(value) = optional_text(&directory.join(name))?
-                            && !value.trim().is_empty()
-                        {
-                            let set = parse_cpu_list(&value)?;
-                            allowed.retain(|cpu| set.contains(cpu));
-                        }
-                    }
-                }
-            }
-        }
+        let memberships = fs::read_to_string("/proc/thread-self/cgroup").map_err(|_| Error::Io);
+        let mounts = fs::read_to_string("/proc/self/mountinfo").map_err(|_| Error::Io);
+        let (allowed, quota) = constrain(allowed, memberships, mounts);
         if allowed.is_empty() {
             return Err(Error::InvalidConfiguration);
         }
-        let cpus = allowed
-            .into_iter()
-            .map(|cpu| {
-                let path = PathBuf::from(format!("/sys/devices/system/cpu/cpu{cpu}"));
-                Ok(CpuLocation {
-                    cpu,
-                    package: read_number(&path.join("topology/physical_package_id"))?,
-                    core: read_number(&path.join("topology/core_id"))?,
-                    numa_node: fs::read_dir(&path)
-                        .map_err(|_| Error::Io)?
-                        .filter_map(|entry| entry.ok())
-                        .filter_map(|entry| {
-                            entry
-                                .file_name()
-                                .to_str()?
-                                .strip_prefix("node")?
-                                .parse()
-                                .ok()
-                        })
-                        .min(),
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let cpus = cpu_locations(Path::new("/sys/devices/system/cpu"), allowed)?;
         let mut nics = Vec::new();
         for directory in ["/sys/class/net", "/sys/class/infiniband"] {
             nics.extend(discover_nics(Path::new(directory))?);
         }
         Ok(Self { cpus, quota, nics })
     }
+}
+
+/// Apply cgroup cpusets and the tightest CPU quota to `allowed`. When the
+/// hierarchy cannot be resolved, warn and keep the affinity mask and online
+/// CPUs with no quota rather than refuse to start.
+fn constrain(
+    allowed: BTreeSet<usize>,
+    memberships: Result<String>,
+    mounts: Result<String>,
+) -> (BTreeSet<usize>, Option<CpuQuota>) {
+    let resolved = memberships.and_then(|memberships| {
+        let mut constrained = allowed.clone();
+        let quota = cgroup_constraints(&memberships, &mounts?, &mut constrained)?;
+        Ok((constrained, quota))
+    });
+    resolved.unwrap_or_else(|error| {
+        eprintln!(
+            "racer: stage=topology warning=cgroup_cpu_unresolved error={error:?} fallback=affinity_mask_without_quota"
+        );
+        (allowed, None)
+    })
+}
+
+/// Narrow `allowed` by every visible cpuset and return the tightest CPU quota.
+/// Walk every visible ancestor: leaf cpu.max alone misses parent restrictions.
+fn cgroup_constraints(
+    memberships: &str,
+    mounts: &str,
+    allowed: &mut BTreeSet<usize>,
+) -> Result<Option<CpuQuota>> {
+    let mut quota = None;
+    for (leaf, root, v2, cpu, cpuset) in cgroup_paths(memberships, mounts)? {
+        // The caller falls back to the affinity mask when membership is unresolved.
+        if !fs::metadata(&leaf).map_err(|_| Error::Io)?.is_dir() {
+            return Err(Error::InvalidConfiguration);
+        }
+        for directory in leaf.ancestors().take_while(|path| path.starts_with(&root)) {
+            if cpu {
+                let candidate = if v2 {
+                    optional_text(&directory.join("cpu.max"))?
+                        .map(|value| parse_v2_quota(&value))
+                        .transpose()?
+                        .flatten()
+                } else {
+                    match (
+                        optional_text(&directory.join("cpu.cfs_quota_us"))?,
+                        optional_text(&directory.join("cpu.cfs_period_us"))?,
+                    ) {
+                        (Some(q), Some(p)) => parse_v1_quota(&q, &p)?,
+                        (None, None) => None,
+                        _ => return Err(Error::InvalidConfiguration),
+                    }
+                };
+                tighten_quota(&mut quota, candidate);
+            }
+            if cpuset {
+                let names: &[&str] = if v2 {
+                    &["cpuset.cpus.effective", "cpuset.cpus"]
+                } else {
+                    &["cpuset.effective_cpus", "cpuset.cpus"]
+                };
+                for name in names {
+                    if let Some(value) = optional_text(&directory.join(name))?
+                        && !value.trim().is_empty()
+                    {
+                        let set = parse_cpu_list(&value)?;
+                        allowed.retain(|cpu| set.contains(cpu));
+                    }
+                }
+            }
+        }
+    }
+    Ok(quota)
+}
+
+/// Locate each CPU under the sysfs CPU directory `root`. When any package or
+/// core ID is unreadable, warn and treat every CPU as its own core, so SMT
+/// filtering never merges CPUs whose siblings are unknown.
+fn cpu_locations(root: &Path, allowed: BTreeSet<usize>) -> Result<Vec<CpuLocation>> {
+    let mut unknown = false;
+    let mut cpus = allowed
+        .into_iter()
+        .map(|cpu| {
+            let path = root.join(format!("cpu{cpu}"));
+            let package = read_number(&path.join("topology/physical_package_id"));
+            let core = read_number(&path.join("topology/core_id"));
+            unknown |= package.is_err() || core.is_err();
+            Ok(CpuLocation {
+                cpu,
+                package: package.unwrap_or(0),
+                core: core.unwrap_or(cpu),
+                numa_node: fs::read_dir(&path)
+                    .map_err(|_| Error::Io)?
+                    .filter_map(|entry| entry.ok())
+                    .filter_map(|entry| {
+                        entry
+                            .file_name()
+                            .to_str()?
+                            .strip_prefix("node")?
+                            .parse()
+                            .ok()
+                    })
+                    .min(),
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if unknown {
+        eprintln!(
+            "racer: stage=topology warning=cpu_topology_unreadable fallback=one_core_per_cpu"
+        );
+        for location in &mut cpus {
+            location.package = 0;
+            location.core = location.cpu;
+        }
+    }
+    Ok(cpus)
 }
 
 fn discover_nics(directory: &Path) -> Result<Vec<NicLocality>> {
@@ -835,19 +888,9 @@ fn cgroup_paths(memberships: &str, mounts: &str) -> Result<Vec<CgroupPath>> {
         .collect::<Result<Vec<_>>>()?;
     let mut covered = HashSet::new();
     for line in mounts.lines() {
-        let Some((before, after)) = line.split_once(" - ") else {
+        let Some((v2, controllers, mount_root, mount_point)) = cgroup_mount(line) else {
             continue;
         };
-        let before = before.split_whitespace().collect::<Vec<_>>();
-        let after = after.split_whitespace().collect::<Vec<_>>();
-        if before.len() < 5 || after.len() < 3 {
-            continue;
-        }
-        let v2 = after[0] == "cgroup2";
-        if !v2 && after[0] != "cgroup" {
-            continue;
-        }
-        let controllers = after[2].split(',').collect::<HashSet<_>>();
         let cpu = v2 || controllers.contains("cpu");
         let cpuset = v2 || controllers.contains("cpuset");
         if !cpu && !cpuset {
@@ -864,8 +907,8 @@ fn cgroup_paths(memberships: &str, mounts: &str) -> Result<Vec<CgroupPath>> {
             if !matches {
                 continue;
             }
-            let root = PathBuf::from(unescape_mount(before[4]));
-            let mount_root = PathBuf::from(unescape_mount(before[3]));
+            let root = PathBuf::from(unescape_mount(mount_point));
+            let mount_root = PathBuf::from(unescape_mount(mount_root));
             let membership = PathBuf::from(fields[2]);
             if !root.is_absolute() || !mount_root.is_absolute() {
                 return Err(Error::InvalidConfiguration);
@@ -898,6 +941,66 @@ fn cgroup_paths(memberships: &str, mounts: &str) -> Result<Vec<CgroupPath>> {
         }
     }
     Ok(paths)
+}
+
+/// One cgroup mount from a mountinfo line: unified flag, mounted controllers,
+/// hierarchy root, and mount point, with mount escapes still encoded.
+fn cgroup_mount(line: &str) -> Option<(bool, HashSet<&str>, &str, &str)> {
+    let (before, after) = line.split_once(" - ")?;
+    let before = before.split_whitespace().collect::<Vec<_>>();
+    let after = after.split_whitespace().collect::<Vec<_>>();
+    if before.len() < 5 || after.len() < 3 {
+        return None;
+    }
+    let v2 = after[0] == "cgroup2";
+    if !v2 && after[0] != "cgroup" {
+        return None;
+    }
+    Some((v2, after[2].split(',').collect(), before[3], before[4]))
+}
+
+/// Membership leaf, mount boundary, and unified flag of every visible memory
+/// hierarchy. Best effort: a membership no mount covers is skipped, since a
+/// memory limit only lowers defaults and its absence never fails startup.
+pub(crate) fn memory_cgroup_paths(
+    memberships: &str,
+    mounts: &str,
+) -> Vec<(PathBuf, PathBuf, bool)> {
+    let mut paths = Vec::new();
+    for line in mounts.lines() {
+        let Some((v2, controllers, mount_root, mount_point)) = cgroup_mount(line) else {
+            continue;
+        };
+        if !v2 && !controllers.contains("memory") {
+            continue;
+        }
+        for membership in memberships.lines() {
+            let mut fields = membership.splitn(3, ':');
+            let (Some(_), Some(names), Some(path)) = (fields.next(), fields.next(), fields.next())
+            else {
+                continue;
+            };
+            let matches = if v2 {
+                names.is_empty()
+            } else {
+                names.split(',').any(|name| name == "memory")
+            };
+            let path = Path::new(path);
+            if !matches
+                || !path.is_absolute()
+                || path
+                    .components()
+                    .any(|part| matches!(part, std::path::Component::ParentDir))
+            {
+                continue;
+            }
+            let root = PathBuf::from(unescape_mount(mount_point));
+            if let Ok(relative) = path.strip_prefix(unescape_mount(mount_root)) {
+                paths.push((root.join(relative), root, v2));
+            }
+        }
+    }
+    paths
 }
 
 /// Decode proc mountinfo escapes once, leaving escaped backslashes uninterpreted.
@@ -1159,5 +1262,125 @@ mod tests {
         assert_eq!(set_cpus(&BTreeSet::new()), Err(Error::InvalidConfiguration));
         assert_eq!(pin_cpu(1_048_576), Err(Error::InvalidConfiguration));
         assert_eq!(current_cpus().unwrap(), allowed);
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tmp/racer-affinity-tests")
+            .join(format!("{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A resolvable hierarchy narrows CPUs and sets the quota; an unresolvable
+    /// one keeps the affinity mask with no quota instead of failing.
+    #[test]
+    fn unresolved_cgroup_hierarchy_falls_back_to_the_affinity_mask() {
+        let root = scratch("constrain");
+        fs::create_dir_all(root.join("pod/leaf")).unwrap();
+        fs::write(root.join("pod/cpu.max"), "200000 100000\n").unwrap();
+        fs::write(root.join("pod/leaf/cpuset.cpus.effective"), "1-2\n").unwrap();
+        let mounts = format!("1 0 0:1 / {} rw - cgroup2 cgroup rw\n", root.display());
+        let allowed = BTreeSet::from([0, 1, 2, 3]);
+        let (cpus, quota) = constrain(
+            allowed.clone(),
+            Ok("0::/pod/leaf\n".into()),
+            Ok(mounts.clone()),
+        );
+        assert_eq!(cpus, BTreeSet::from([1, 2]));
+        assert_eq!(quota.map(|q| q.quota.get()), Some(200000));
+        for (memberships, mounts) in [
+            // A hidden cpu hierarchy, a missing leaf, and unreadable files.
+            (Ok("2:cpu:/pod/leaf\n".into()), Ok(mounts.clone())),
+            (Ok("0::/pod/absent\n".into()), Ok(mounts.clone())),
+            (Err(Error::Io), Ok(mounts.clone())),
+            (Ok("0::/pod/leaf\n".into()), Err(Error::Io)),
+        ] {
+            let (cpus, quota) = constrain(allowed.clone(), memberships, mounts);
+            assert_eq!(cpus, allowed);
+            assert!(quota.is_none());
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Readable topology is used as is; any unreadable ID makes every CPU its
+    /// own core; a missing CPU directory is still an error.
+    #[test]
+    fn unreadable_core_ids_treat_each_cpu_as_its_own_core() {
+        let root = scratch("topology");
+        for cpu in 0..4 {
+            let topology = root.join(format!("cpu{cpu}/topology"));
+            fs::create_dir_all(&topology).unwrap();
+            fs::create_dir_all(root.join(format!("cpu{cpu}/node{}", cpu / 2))).unwrap();
+            fs::write(topology.join("physical_package_id"), "1\n").unwrap();
+            fs::write(topology.join("core_id"), format!("{}\n", cpu % 2)).unwrap();
+        }
+        let ids = |cpus: Vec<CpuLocation>| {
+            cpus.into_iter()
+                .map(|c| (c.cpu, c.package, c.core, c.numa_node))
+                .collect::<Vec<_>>()
+        };
+        let all = BTreeSet::from([0, 1, 2, 3]);
+        assert_eq!(
+            ids(cpu_locations(&root, all.clone()).unwrap()),
+            vec![
+                (0, 1, 0, Some(0)),
+                (1, 1, 1, Some(0)),
+                (2, 1, 0, Some(1)),
+                (3, 1, 1, Some(1))
+            ]
+        );
+        fs::remove_file(root.join("cpu3/topology/core_id")).unwrap();
+        assert_eq!(
+            ids(cpu_locations(&root, all.clone()).unwrap()),
+            vec![
+                (0, 0, 0, Some(0)),
+                (1, 0, 1, Some(0)),
+                (2, 0, 2, Some(1)),
+                (3, 0, 3, Some(1))
+            ]
+        );
+        fs::write(root.join("cpu0/topology/physical_package_id"), "x\n").unwrap();
+        assert_eq!(
+            cpu_locations(&root, BTreeSet::from([0])).unwrap()[0].core,
+            0
+        );
+        assert_eq!(
+            cpu_locations(&root, BTreeSet::from([9])).err(),
+            Some(Error::Io)
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Memory hierarchies resolve on v1 and v2 mounts; uncovered, relative, or
+    /// escaping memberships are skipped rather than failing.
+    #[test]
+    fn memory_cgroup_paths_are_best_effort() {
+        let mounts = "1 0 0:1 / /sys/fs/cgroup rw - cgroup2 cgroup rw\n\
+            2 0 0:2 /tenant /mem rw - cgroup cgroup rw,memory\n\
+            3 0 0:3 / /cpu rw - cgroup cgroup rw,cpu\n";
+        assert_eq!(
+            memory_cgroup_paths(
+                "0::/tenant/leaf\n4:memory:/tenant/leaf\n3:cpu:/tenant/leaf\n",
+                mounts
+            ),
+            vec![
+                (
+                    "/sys/fs/cgroup/tenant/leaf".into(),
+                    "/sys/fs/cgroup".into(),
+                    true
+                ),
+                ("/mem/leaf".into(), "/mem".into(), false),
+            ]
+        );
+        assert!(memory_cgroup_paths("4:memory:/other\n", mounts).is_empty());
+        for membership in ["0::relative", "0::/a/../b", "malformed", ""] {
+            assert!(
+                memory_cgroup_paths(membership, mounts).is_empty(),
+                "{membership}"
+            );
+        }
+        assert!(memory_cgroup_paths("0::/a\n", "").is_empty());
     }
 }

@@ -490,9 +490,9 @@ impl Responses {
                     let reader = if let Some(reader) = first.take() {
                         reader
                     } else {
-                        // Pending acquisition and pipe admission live in the stream.
-                        // Drop only the borrowing future so duplex release_page can
-                        // update credits without discarding the pipe waiter's wake.
+                        // Pending acquisition lives in the stream. Drop only the
+                        // borrowing future so duplex release_page can update credits
+                        // without discarding the stream's pending wake.
                         let mut ready = None;
                         let boundary =
                             std::cell::Cell::new(crate::telemetry::ClientBoundary::Stream);
@@ -577,8 +577,8 @@ impl Responses {
                         .checked_mul(range.page_size().get())
                         .and_then(|n| n.checked_add(u64::from(slice.offset)))
                         .ok_or(Error::BadGateway)?;
-                    // Acquisition owns no delivery pipe and continues even while
-                    // the page frame or payload is blocked on this socket.
+                    // Acquisition continues even while the page frame or payload
+                    // is blocked on this socket.
                     let final_send = crate::http::FinalSend::default();
                     let mut write = Box::pin(async {
                         let connection = send_frame(

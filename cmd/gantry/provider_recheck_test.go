@@ -9,11 +9,11 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/Azure/unbounded/internal/gantry/digest"
-	"github.com/Azure/unbounded/internal/gantry/ifaces"
-	"github.com/Azure/unbounded/internal/gantry/ifaces/fakes"
-	"github.com/Azure/unbounded/internal/gantry/inflight"
-	"github.com/Azure/unbounded/internal/gantry/mirror"
+	"github.com/Azure/unbounded/cmd/gantry/internal/digest"
+	"github.com/Azure/unbounded/cmd/gantry/internal/ifaces"
+	"github.com/Azure/unbounded/cmd/gantry/internal/ifaces/fakes"
+	"github.com/Azure/unbounded/cmd/gantry/internal/inflight"
+	"github.com/Azure/unbounded/cmd/gantry/internal/mirror"
 )
 
 type recheckMetadataDialer struct {

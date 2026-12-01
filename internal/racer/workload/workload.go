@@ -9,7 +9,6 @@ package workload
 import (
 	"errors"
 	"fmt"
-	"strconv"
 	"strings"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -43,9 +42,11 @@ const (
 	// AzureTokenDirectory holds the Azure federated token file.
 	AzureTokenDirectory = "/var/run/secrets/azure/tokens"
 
-	// AzureTokenFile is the Azure federated token path, passed to the
-	// dataplane as RACER_AZURE_FEDERATED_TOKEN_FILE.
-	AzureTokenFile = AzureTokenDirectory + "/azure-identity-token"
+	// PeerPort serves peer traffic. The dataplane binds it on the Pod IP.
+	PeerPort = 8082
+
+	// DiagnosticsPort serves readiness, metrics, and debug endpoints.
+	DiagnosticsPort = 9090
 
 	// ControlPort serves the control API on seat holders.
 	ControlPort = 8443
@@ -112,20 +113,16 @@ type Config struct {
 	DataplaneImage string
 	// ObjectImage is the racer-object sidecar image the webhook injects.
 	ObjectImage string
-	PeerPort    uint16
-	HostNetwork bool
-	// Zero selects 9090, or 9091 when the peer port is 9090.
-	DiagnosticsPort uint16
 	// Empty selects NVIDIAEnv.
 	NVIDIA NVIDIAInjection
 }
 
 // DefaultConfig returns the managed defaults for a namespace and images.
 func DefaultConfig(namespace, dataplaneImage, objectImage string) Config {
-	return Config{Namespace: namespace, DataplaneImage: dataplaneImage, ObjectImage: objectImage, PeerPort: 8082}
+	return Config{Namespace: namespace, DataplaneImage: dataplaneImage, ObjectImage: objectImage}
 }
 
-// Validate checks names, images, and that every listener port is distinct.
+// Validate checks names, images, and the NVIDIA injection mode.
 func (c Config) Validate() error {
 	if len(validation.IsDNS1123Label(c.Namespace)) != 0 {
 		return fmt.Errorf("namespace %q: %w", c.Namespace, ErrInvalid)
@@ -135,21 +132,8 @@ func (c Config) Validate() error {
 		return fmt.Errorf("dataplane and object images are required: %w", ErrInvalid)
 	}
 
-	if c.PeerPort < 1024 || (c.DiagnosticsPort != 0 && c.DiagnosticsPort < 1024) {
-		return fmt.Errorf("ports must be 1024..65535: %w", ErrInvalid)
-	}
-
 	if mode := c.nvidiaMode(); mode != NVIDIAOff && mode != NVIDIAEnv && mode != NVIDIACDI {
 		return fmt.Errorf("NVIDIA injection must be off, env, or cdi: %w", ErrInvalid)
-	}
-
-	ports := map[int32]bool{}
-	for _, port := range []int32{int32(c.PeerPort), c.diagnosticsPort(), ControlPort, WebhookPort} {
-		if ports[port] {
-			return fmt.Errorf("peer, diagnostics, control, and webhook ports must be distinct: %w", ErrInvalid)
-		}
-
-		ports[port] = true
 	}
 
 	return nil
@@ -161,18 +145,6 @@ func (c Config) nvidiaMode() NVIDIAInjection {
 	}
 
 	return c.NVIDIA
-}
-
-func (c Config) diagnosticsPort() int32 {
-	if c.DiagnosticsPort != 0 {
-		return int32(c.DiagnosticsPort)
-	}
-
-	if c.PeerPort == 9090 {
-		return 9091
-	}
-
-	return 9090
 }
 
 // Labels are the immutable selector labels of the dataplane Pods.
@@ -211,7 +183,7 @@ func DaemonSet(c Config) (*appsv1.DaemonSet, error) {
 }
 
 func dataplanePod(c Config) corev1.PodSpec {
-	pod := corev1.PodSpec{
+	return corev1.PodSpec{
 		ServiceAccountName: DataplaneDaemonSetName,
 		// The API credentials are projected explicitly instead, see apiVolume.
 		AutomountServiceAccountToken:  ptr.To(false),
@@ -226,12 +198,6 @@ func dataplanePod(c Config) corev1.PodSpec {
 		Containers:                    []corev1.Container{dataplaneContainer(c)},
 		Volumes:                       dataplaneVolumes(c),
 	}
-	if c.HostNetwork {
-		pod.HostNetwork = true
-		pod.DNSPolicy = corev1.DNSClusterFirstWithHostNet
-	}
-
-	return pod
 }
 
 // DataplaneAffinity is the default node affinity of dataplane Pods. Workloads
@@ -360,8 +326,8 @@ func dataplaneContainer(c Config) corev1.Container {
 		TerminationMessagePolicy: corev1.TerminationMessageReadFile,
 		Env:                      dataplaneEnvironment(c),
 		Ports: []corev1.ContainerPort{
-			{Name: "peer", ContainerPort: int32(c.PeerPort), Protocol: corev1.ProtocolTCP},
-			{Name: "diagnostics", ContainerPort: c.diagnosticsPort(), Protocol: corev1.ProtocolTCP},
+			{Name: "peer", ContainerPort: PeerPort, Protocol: corev1.ProtocolTCP},
+			{Name: "diagnostics", ContainerPort: DiagnosticsPort, Protocol: corev1.ProtocolTCP},
 			{Name: "control", ContainerPort: ControlPort, Protocol: corev1.ProtocolTCP},
 			{Name: "webhook", ContainerPort: WebhookPort, Protocol: corev1.ProtocolTCP},
 		},
@@ -387,32 +353,21 @@ func fieldEnv(name, path string) corev1.EnvVar {
 	return corev1.EnvVar{Name: name, ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{APIVersion: "v1", FieldPath: path}}}
 }
 
+// dataplaneEnvironment sets the Pod's identity and addresses. The dataplane
+// binds its listeners on RACER_POD_IP at fixed ports and uses fixed paths
+// for the volumes mounted below.
 func dataplaneEnvironment(c Config) []corev1.EnvVar {
-	listen := func(port int32) string { return "[$(RACER_POD_IP)]:" + strconv.Itoa(int(port)) }
-
 	env := []corev1.EnvVar{
 		fieldEnv("RACER_NAMESPACE", "metadata.namespace"),
 		fieldEnv("RACER_POD_NAME", "metadata.name"),
 		fieldEnv("RACER_POD_UID", "metadata.uid"),
 		fieldEnv("RACER_NODE_NAME", "spec.nodeName"),
 		// This is only a bind address, never an authority for node identity.
-		// Define it before the listeners so kubelet expands either IP family.
 		fieldEnv("RACER_POD_IP", "status.podIP"),
 		// Every Pod IP. The webhook also serves the other family, since the
 		// racer-webhook Service primary family need not match status.podIP.
 		fieldEnv("RACER_POD_IPS", "status.podIPs"),
-		{Name: "RACER_PEER_LISTEN", Value: listen(int32(c.PeerPort))},
-		{Name: "RACER_DIAGNOSTICS_LISTEN", Value: listen(c.diagnosticsPort())},
-		{Name: "RACER_CONTROL_LISTEN", Value: listen(ControlPort)},
-		{Name: "RACER_WEBHOOK_LISTEN", Value: listen(WebhookPort)},
 		{Name: "RACER_OBJECT_IMAGE", Value: c.ObjectImage},
-		{Name: "RACER_CONTROL_TOKEN", Value: "/var/run/racer-token/token"},
-		{Name: "RACER_AZURE_FEDERATED_TOKEN_FILE", Value: AzureTokenFile},
-		// Kubelet creates the hostPath mount with mode 0755. Let the
-		// dataplane create its private 0700 directory beneath it.
-		{Name: "RACER_IDENTITY_DIRECTORY", Value: "/var/lib/racer/identity/private"},
-		{Name: "RACER_SLAB_DIRECTORY", Value: "/var/lib/racer/slabs"},
-		{Name: "RACER_DEVICE_DIRECTORY", Value: "/host/dev"},
 	}
 
 	// Ask the NVIDIA runtime for driver libraries only. The privileged
@@ -430,16 +385,13 @@ func dataplaneEnvironment(c Config) []corev1.EnvVar {
 }
 
 // DataplaneMemoryRequest is the default memory request for the dataplane
-// container. It covers the fixed overhead (a checkpoint working set of up to
-// 64 MiB by default, metadata, and runtime) plus the admission floors of a
-// handful of I/O workers (roughly 115 MiB of byte budgets per worker), so the
-// scheduler reserves a realistic baseline on every node.
+// container, a baseline the scheduler reserves on every node.
 const DataplaneMemoryRequest = "1Gi"
 
-// dataplaneResources requests memory but sets no limit. Admission budgets
-// scale with the node's I/O worker count, so any fixed limit would be too
-// small on large nodes and risk OOM kills. Operators can add a limit with a
-// DaemonSet override.
+// dataplaneResources requests memory but sets no limit. The dataplane sizes
+// its memory budgets from the node's memory limit at startup, so a fixed
+// limit here would be too small on large nodes. Operators can add a limit
+// with a DaemonSet override.
 func dataplaneResources() corev1.ResourceRequirements {
 	return corev1.ResourceRequirements{
 		Requests: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse(DataplaneMemoryRequest)},

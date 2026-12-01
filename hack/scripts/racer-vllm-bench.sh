@@ -36,17 +36,14 @@
 #   RACER_METRICS_URL   Dataplane metrics URL, such as
 #                       http://<dataplane-pod-ip>:9090/metrics. When set, rows
 #                       get deltas of dataplane counters.
-#   LABEL               Free-form label written to every row
-#   RANGE_WINDOW_PAGES  The dataplane's RACER_RANGE_WINDOW_PAGES, written to
-#                       every row. A label only; it changes nothing.
-#   GPU_STAGING_BYTES   The dataplane's RACER_GPU_STAGING_BYTES, written to
-#                       every row. A label only; it changes nothing.
+#   LABEL               Free-form label written to every row, such as the
+#                       racer-settings values of the run
 #
 # Dataplane settings cannot be changed from the vLLM pod. Change them in the
-# racer-settings ConfigMap between invocations and set the labels to match.
+# racer-settings ConfigMap between invocations and set LABEL to match.
 #
 # Example:
-#   TP=4 CONCURRENCY="2 4" RANGE_WINDOW_PAGES=4 \
+#   TP=4 CONCURRENCY="2 4" LABEL=baseline \
 #     racer-vllm-bench.sh /models/llama --max-model-len 4096
 
 set -euo pipefail
@@ -65,10 +62,8 @@ OUT="${OUT:-racer-vllm-bench.csv}"
 LOG_DIR="${LOG_DIR:-${OUT%.csv}-logs}"
 RACER_METRICS_URL="${RACER_METRICS_URL:-}"
 LABEL="${LABEL:-}"
-RANGE_WINDOW_PAGES="${RANGE_WINDOW_PAGES:-}"
-GPU_STAGING_BYTES="${GPU_STAGING_BYTES:-}"
 
-HEADER="started,label,phase,range_window_pages,gpu_staging_bytes,concurrency,staging_bytes,use_vmm,status,wall_s"
+HEADER="started,label,phase,concurrency,staging_bytes,use_vmm,status,wall_s"
 HEADER+=",ranks,load_s,total_gib,agg_gibps,min_rank_gibps,max_rank_gibps,reads,gpu_gib,host_gib,stream_gib"
 HEADER+=",peak_gpu_mib,peak_host_mib"
 HEADER+=",dp_host_reads,dp_host_read_ms,dp_host_first_page_ms,dp_gpu_reads,dp_gpu_read_ms,dp_gpu_first_page_ms"
@@ -309,7 +304,7 @@ run_one() { # phase concurrency staging_bytes use_vmm
     if [[ -n $metrics_ok ]]; then
         metrics=$(metrics_delta "$dir/metrics-before.txt" "$dir/metrics-after.txt")
     fi
-    printf '%s\n' "$started,$LABEL,$phase,$RANGE_WINDOW_PAGES,$GPU_STAGING_BYTES,$conc,$staging,$vmm,$status,$wall,$summary,$gpu,$host,$metrics,$dir" >>"$OUT"
+    printf '%s\n' "$started,$LABEL,$phase,$conc,$staging,$vmm,$status,$wall,$summary,$gpu,$host,$metrics,$dir" >>"$OUT"
 
     IFS=, read -r ranks load total agg lo hi _ <<<"$summary"
     if [[ $status == ok ]]; then
@@ -337,8 +332,6 @@ check_count WARMUP "$WARMUP" 0
 check_count TIMEOUT "$TIMEOUT" 1
 check_count PAUSE "$PAUSE" 0
 LABEL=${LABEL//,/;}
-RANGE_WINDOW_PAGES=${RANGE_WINDOW_PAGES//,/;}
-GPU_STAGING_BYTES=${GPU_STAGING_BYTES//,/;}
 
 read -r -a CONCURRENCY_LIST <<<"$CONCURRENCY"
 read -r -a STAGING_RAW <<<"$STAGING_BYTES"
@@ -360,9 +353,6 @@ loader_config 1 1 true >/dev/null || die "EXTRA_CONFIG must be a JSON object"
 if [[ ! -f $MODEL/racer-model.json ]]; then
     log "warning: no racer-model.json in $MODEL; run racer-vllm-fetch first, or set uri in EXTRA_CONFIG"
 fi
-if [[ -z $RANGE_WINDOW_PAGES || -z $GPU_STAGING_BYTES ]]; then
-    log "warning: RANGE_WINDOW_PAGES or GPU_STAGING_BYTES is not set, so rows do not record the dataplane settings"
-fi
 
 CGROUP_MEM=
 for f in /sys/fs/cgroup/memory.current /sys/fs/cgroup/memory/memory.usage_in_bytes; do
@@ -375,6 +365,8 @@ done
 mkdir -p "$LOG_DIR" "$(dirname "$OUT")"
 if [[ ! -s $OUT ]]; then
     echo "$HEADER" >"$OUT"
+elif [[ $(head -n 1 "$OUT") != "$HEADER" ]]; then
+    die "$OUT has other columns, perhaps from an older version of this script; set OUT to a new file"
 fi
 
 trap stop_run EXIT

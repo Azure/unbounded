@@ -15,7 +15,6 @@ use crate::model::ObjectId;
 use crate::model::ObjectMetadata;
 use crate::model::ObjectVersion;
 use crate::model::PageId;
-use crate::model::PageNumber;
 use crate::model::VersionMetadata;
 use crate::model::WorkerId;
 use crate::peer::forwarding::VerifiedRequest;
@@ -25,7 +24,6 @@ use crate::runtime::Cancellation;
 use crate::runtime::RequestScope;
 use crate::security::OriginContext;
 use crate::security::PeerOriginContext;
-use crate::store::holds::{HoldEpoch, HoldPages};
 use racer_io::xthread::command as mailbox;
 use std::cell::RefCell;
 #[cfg(test)]
@@ -122,26 +120,13 @@ impl std::ops::Deref for WorkerDirectory {
 pub struct NodeDirectory {
     /// Node-wide prefetch tickets, scheduler, and owner budget.
     pub prefetch: Arc<crate::prefetch::service::Prefetch>,
-    spill: std::sync::Mutex<super::spill::Config>,
     pub(crate) subscriptions: Arc<super::range_stream::Scheduler>,
     map: Arc<WorkerMap>,
-    /// Node-wide time and entropy.
-    ctx: racer_io::WorkerCtx,
     mailboxes: Vec<Arc<Mailbox>>,
     sequence: AtomicU64,
 }
 
 enum Work {
-    Hold(ObjectVersion, HoldPages, std::time::SystemTime),
-    /// Drop one holder from each page of this worker's hold for the version.
-    Release(ObjectVersion, HoldPages, HoldEpoch),
-    /// Fill a spilled page a read holds and persist it under that hold.
-    SpillFill(
-        PageId,
-        crate::model::VersionMetadata,
-        Arc<crate::topology::Membership>,
-        PeerOriginContext,
-    ),
     WarmLocal(PageId),
     /// Fill one prefetch page on its owning worker and persist it normally.
     PrefetchFill(
@@ -193,7 +178,6 @@ enum Work {
     Peer(VerifiedRequest, std::sync::Arc<crate::topology::Membership>),
 }
 enum Value {
-    Held(HoldEpoch),
     Metadata(ObjectMetadata),
     Page(PageResult),
     Fetched(super::sealed::Fetched),
@@ -400,12 +384,6 @@ impl WorkerDirectory {
         worker: WorkerId,
         local: Rc<Coordinator>,
     ) -> Result<WorkerEndpoint> {
-        local
-            .fill
-            .dependencies
-            .writer
-            .index()
-            .set_hold_capacity_percent(self.spill_config().retained_percent)?;
         let mailbox = self.mailbox(worker)?.clone();
         {
             let mut bound = self.local.borrow_mut();
@@ -454,114 +432,6 @@ impl WorkerDirectory {
         self.local()?
             .credentials
             .seal(context, AttemptId(attempt), scope)
-    }
-
-    /// Add one holder to `page` on its owning worker only, until `until`.
-    /// Pair every success with one `release_read_pages` of the same page and
-    /// the returned epoch.
-    pub(super) async fn hold_read_page(
-        &self,
-        page: &PageId,
-        until: std::time::SystemTime,
-        scope: &RequestScope,
-    ) -> Result<HoldEpoch> {
-        let owner = self.page_owner(page)?;
-        let pages = std::iter::once(page.number).collect::<HoldPages>();
-        let receipt = self.submit(
-            owner,
-            Work::Hold(page.version.clone(), pages, until),
-            scope,
-            None,
-        )?;
-        match std::future::poll_fn(|cx| receipt.poll_completion(cx))
-            .await?
-            .value?
-        {
-            Value::Held(epoch) => Ok(epoch),
-            _ => Err(Error::StaleFlight),
-        }
-    }
-
-    /// Drop one holder from each page without waiting. Releases run on their
-    /// owning workers under a fresh short scope, so a canceled read still
-    /// returns its holds; hold expiry is the backstop if this cannot submit.
-    pub(super) fn release_read_pages(
-        &self,
-        drivers: &std::rc::Rc<crate::drivers::DriverQueue>,
-        version: &ObjectVersion,
-        pages: impl IntoIterator<Item = (PageNumber, HoldEpoch)>,
-        request: crate::model::RequestId,
-    ) {
-        let mut owners: std::collections::BTreeMap<(WorkerId, HoldEpoch), HoldPages> =
-            std::collections::BTreeMap::new();
-        for (number, epoch) in pages {
-            let page = PageId {
-                version: version.clone(),
-                number,
-            };
-            if let Ok(owner) = self.page_owner(&page) {
-                owners.entry((owner, epoch)).or_default().insert(number);
-            }
-        }
-        for ((owner, epoch), held) in owners {
-            if self.is_local(owner) {
-                if let Ok(local) = self.local() {
-                    local
-                        .fill
-                        .dependencies
-                        .writer
-                        .index()
-                        .release_hold_pages(version, &held, epoch);
-                }
-                continue;
-            }
-            let Ok(permit) = drivers.reserve() else {
-                continue;
-            };
-            let clock = self.ctx.clock.clone();
-            let Ok(scope) = RequestScope::with_clock(
-                request,
-                clock.now() + std::time::Duration::from_secs(30),
-                clock,
-            ) else {
-                continue;
-            };
-            if let Ok(receipt) = self.submit(
-                owner,
-                Work::Release(version.clone(), held, epoch),
-                &scope,
-                None,
-            ) {
-                permit.submit_detached(Box::pin(async move {
-                    let _ = receipt.await;
-                    Ok::<(), Error>(())
-                }));
-            }
-        }
-    }
-
-    /// Start a fill of a page a read holds: the owner fills it and persists it
-    /// under the hold. The context is sealed before returning.
-    pub(super) fn start_spill_page(
-        &self,
-        page: PageId,
-        metadata: crate::model::VersionMetadata,
-        membership: Arc<crate::topology::Membership>,
-        context: &OriginContext,
-        scope: &RequestScope,
-    ) -> Result<Operation<'static, ()>> {
-        let owner = self.page_owner(&page)?;
-        let work = Work::SpillFill(page, metadata, membership, self.seal(context, scope)?);
-        let receipt = self.submit(owner, work, scope, Some(super::default_budget(scope)))?;
-        Ok(Box::pin(async move {
-            match std::future::poll_fn(|cx| receipt.poll_completion(cx))
-                .await?
-                .value?
-            {
-                Value::Published => Ok(()),
-                _ => Err(Error::StaleFlight),
-            }
-        }))
     }
 
     /// Read a page this node holds: memory first, then the held disk copy.
@@ -1083,33 +953,10 @@ async fn execute(
 ) -> Result<Value> {
     scope.check()?;
     match work {
-        // Holds and spill fills retain pages, which a passthrough cache never does.
-        Work::Hold(version, ..) if local.fill.passthrough(&version.object.cache) => {
-            Err(Error::Unavailable)
-        }
-        Work::SpillFill(page, ..) if local.fill.passthrough(&page.version.object.cache) => {
-            Err(Error::Unavailable)
-        }
         Work::PrefetchFill(page, ..) if local.fill.passthrough(&page.version.object.cache) => {
             Ok(Value::Prefetched(racer_core::prefetch::PageResult::Failed(
                 racer_core::prefetch::FailCode::Unavailable,
             )))
-        }
-        Work::Hold(version, pages, until) => local
-            .fill
-            .dependencies
-            .writer
-            .index()
-            .reserve_hold_pages(&version, &pages, until)
-            .map(Value::Held),
-        Work::Release(version, pages, epoch) => {
-            local
-                .fill
-                .dependencies
-                .writer
-                .index()
-                .release_hold_pages(&version, &pages, epoch);
-            Ok(Value::Published)
         }
         Work::WarmLocal(page) => local.fill.warm_local(&page, scope).await.map(Value::Page),
         Work::Probe(page) => probe(local, &page).map(Value::Resident),
@@ -1146,29 +993,6 @@ async fn execute(
             Ok(Value::Prefetched(
                 racer_core::prefetch::PageResult::Admitted,
             ))
-        }
-        Work::SpillFill(page, metadata, membership, envelope) => {
-            let context = local.open_context(envelope)?;
-            let result = local
-                .fill
-                .acquire_warm(
-                    page,
-                    membership,
-                    &context,
-                    scope,
-                    budget.ok_or(Error::StaleFlight)?,
-                )
-                .await?;
-            if !metadata.compatible(&result.metadata.immutable()) {
-                return Err(Error::CorruptRecord);
-            }
-            local
-                .fill
-                .dependencies
-                .writer
-                .persist_held(result.copy(), scope)
-                .await?;
-            Ok(Value::Published)
         }
         Work::Observed(page) => {
             local.fill.observe_verified_scoped(&page, scope).await;
@@ -1316,13 +1140,11 @@ impl NodeDirectory {
         }
         Ok(Self {
             prefetch: Arc::new(crate::prefetch::service::Prefetch::new(ctx.clone())),
-            spill: std::sync::Mutex::new(super::spill::Config::default()),
             subscriptions: super::range_stream::Scheduler::new(
                 capacity.saturating_mul(workers.len()),
-                ctx.clone(),
+                ctx,
             ),
             map,
-            ctx,
             mailboxes: workers
                 .into_iter()
                 .map(|worker| {
@@ -1343,17 +1165,6 @@ impl NodeDirectory {
     }
     pub fn page_owner(&self, page: &PageId) -> Result<WorkerId> {
         self.map.owner(page)
-    }
-
-    /// Apply read spill settings. Call before installing workers.
-    pub fn configure_spill(&self, config: super::spill::Config) -> Result<()> {
-        config.validate()?;
-        *self.spill.lock().unwrap() = config;
-        Ok(())
-    }
-
-    pub fn spill_config(&self) -> super::spill::Config {
-        *self.spill.lock().unwrap()
     }
 
     fn mailbox(&self, worker: WorkerId) -> Result<&Arc<Mailbox>> {

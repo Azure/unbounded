@@ -439,10 +439,8 @@ name = "flow-control"
 version = "0.1.0"
 dependencies = [
  "futures",
- "libc",
  "page-alloc",
  "racer-flow-core",
- "racer-io",
 ]
 
 [[package]]

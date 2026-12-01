@@ -15,7 +15,6 @@ use racer::error::Result;
 use racer::http::Codec;
 use racer::http::Delivery;
 use racer::http::HttpIo;
-use racer::http::new_pipe_pool;
 use racer::memory::BufferPool;
 use racer::memory::MemoryCache;
 use racer::model::PAGE_BYTES;
@@ -166,7 +165,6 @@ fn limits_for(pages: usize, page_size: PageSize) -> Limits {
         client_connections: n,
         peer_connections: n,
         outbound_connections: n,
-        pipes: nz(8),
         range_window_pages: nz(2),
         header_bytes: nz(32768),
         placement_cache_bytes: n,
@@ -445,7 +443,6 @@ struct Rig {
     coordinator: Rc<Coordinator>,
     io: Rc<HttpIo>,
     responses: Rc<Responses>,
-    pipes: Rc<flow_control::PipePool<AdmissionPolicy>>,
     writer_task: RefCell<Option<Operation<'static, ()>>>,
     adapter: Adapter,
     /// Page size this rig's publication announces and its readers enforce.
@@ -697,7 +694,6 @@ impl Rig {
                 owners: directory.clone(),
             },
         ));
-        let pipes = Rc::new(new_pipe_pool(admission.clone(), reactor.sim_os()));
         let delivery = Rc::new(Delivery::new(
             reactor.clone(),
             // This fixture polls real crypto inline rather than on its paired
@@ -742,7 +738,6 @@ impl Rig {
             coordinator,
             io: client_io,
             responses,
-            pipes,
             writer_task: RefCell::new(None),
             adapter,
             page_size,
@@ -2078,10 +2073,6 @@ fn cancel_backpressured_reader_preserves_fast_reader_and_releases_leases() {
                 rig.admission.used(ResourceClass::Plaintext) >= P as usize,
                 "slow reader must retain its page"
             );
-            assert_eq!(
-                rig.admission.used(ResourceClass::Pipe),
-                rig.pipes.idle_count()
-            );
             slow_scope.cancel().unwrap();
             Poll::Ready(())
         } else {
@@ -2100,9 +2091,7 @@ fn cancel_backpressured_reader_preserves_fast_reader_and_releases_leases() {
     drop(slow_reader.join().unwrap());
     check(&fast_reader.join().unwrap(), 1, 0, P, P);
     rig.drive(std::future::poll_fn(|_| {
-        if rig.reactor.in_flight() == 0
-            && rig.admission.used(ResourceClass::Pipe) == rig.pipes.idle_count()
-        {
+        if rig.reactor.in_flight() == 0 {
             Poll::Ready(())
         } else {
             Poll::Pending

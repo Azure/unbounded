@@ -13,12 +13,12 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	internalmachineops "github.com/Azure/unbounded/internal/machineops"
 	"github.com/Azure/unbounded/pkg/machineops"
+	"github.com/Azure/unbounded/pkg/machineops/controller/internal/reconcilers"
 )
 
 // ClusterInfo contains bootstrap data used by host replacement operations.
-type ClusterInfo = internalmachineops.ClusterInfo
+type ClusterInfo = reconcilers.ClusterInfo
 
 // Options scopes and tunes a MachineOperation provider controller.
 //
@@ -48,7 +48,7 @@ type Options struct {
 	ClusterInfo                 *ClusterInfo
 	// ExperimentalContainerIsolation enables the experimental container
 	// isolation mode for HostReplace. See
-	// internal/machineops.MachineOperationReconciler.
+	// reconcilers.MachineOperationReconciler.
 	ExperimentalContainerIsolation bool
 }
 
@@ -78,7 +78,7 @@ func AddToManager(mgr ctrl.Manager, providers []*machineops.Provider, options Op
 		return fmt.Errorf("create Kubernetes client: %w", err)
 	}
 
-	reconciler := &internalmachineops.MachineOperationReconciler{
+	reconciler := &reconcilers.MachineOperationReconciler{
 		Client:                      directClient,
 		RESTMapper:                  mgr.GetRESTMapper(),
 		Providers:                   providers,

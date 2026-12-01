@@ -325,7 +325,6 @@ trait FaultRecipe: Sync {
             client_connections: n(128),
             peer_connections: n(128),
             outbound_connections: n(128),
-            pipes: n(16),
             range_window_pages: n(2),
             header_bytes: n(32768),
             placement_cache_bytes: n(128 * crate::topology::RANKING_BYTES),

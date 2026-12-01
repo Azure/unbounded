@@ -16,56 +16,14 @@ import (
 
 func TestValidateDataplaneConfigAccepts(t *testing.T) {
 	for name, data := range map[string]map[string]string{
-		"empty": {},
-		"gpu": {
-			"RACER_ENABLE_GPU": "true", "RACER_GPU_STAGING_BYTES": "2097152",
-			"RACER_GPU_LANDING_BYTES": "0", "RACER_NVIDIA": "cdi",
-			"RACER_GPU_PCI_P2PDMA": "true",
-		},
-		"gpu pci p2pdma off":          {"RACER_GPU_PCI_P2PDMA": "false"},
-		"gpu pci p2pdma auto":         {"RACER_GPU_PCI_P2PDMA": "auto"},
-		"gpu auto with large landing": {"RACER_ENABLE_GPU": "auto", "RACER_GPU_LANDING_BYTES": "268435456"},
-		"booleans and enums": {
-			"RACER_ALLOW_SMT": "true", "RACER_PPROF_ENABLED": "false", "RACER_ENABLE_RDMA": "false",
-			"RACER_REPLICA_SELECTION": "primary", "RACER_ADMISSION_MODE": "disabled",
-		},
-		"leading zeros and bounds": {
-			"RACER_MAX_THREADS": "0004", "RACER_PREFETCH_MAX_TICKETS": "65536", "RACER_RETAINED_SEGMENT_PERCENT": "1",
-			"RACER_RANGE_SPILL_PAGES": "0", "RACER_SHARES": "4294967295",
-		},
-		"range minimums": {
-			"RACER_IO_WORKERS": "1", "RACER_CRYPTO_HELPERS": "1", "RACER_SHARES": "1",
-			"RACER_ADMISSION_HISTORY_BYTES": "32", "RACER_DEVICE_BUSY_WAIT_SECS": "0",
-			"RACER_PAGE_HEDGE_SLOTS": "0", "RACER_PEER_RECEIVE_MAX": "0",
-			"RACER_SLAB_BYTES_PER_WORKER": "1", "RACER_SEGMENT_BYTES": "16797712", "RACER_FREE_SEGMENT_RESERVE_PER_WORKER": "1",
-			"RACER_DIRTY_BYTES": "16777232", "RACER_REQUEST_CONTEXT_BYTES": "131072",
-			"RACER_QUEUE_ENTRIES": "2", "RACER_HEADER_BYTES": "1024", "RACER_PLACEMENT_CACHE_BYTES": "1024",
-			"RACER_RETAINED_SNAPSHOTS": "2", "RACER_RANGE_WINDOW_PAGES": "1", "RACER_REQUEST_TIMEOUT_MS": "1",
-			"RACER_PREFETCH_TICKET_RETENTION_SECS": "0", "RACER_PREFETCH_ORIGIN_BYTES_PER_SEC": "0",
-			"RACER_PREFETCH_DEFAULT_PENDING_BYTES": "16777216",
-		},
-		"range maximums": {
-			"RACER_IO_WORKERS": "65536", "RACER_CRYPTO_HELPERS": "65536", "RACER_DISK_PAGE_ENTRIES": "1048576",
-			"RACER_ADMISSION_HISTORY_BYTES": "536870912", "RACER_ADMISSION_PERIOD_SECS": "86400",
-			"RACER_CHECKPOINT_BYTES": "536870912", "RACER_DEVICE_BUSY_WAIT_SECS": "3600",
-			"RACER_RANGE_SPILL_PAGES": "1024", "RACER_PAGE_HEDGE_DELAY_MS": "30000", "RACER_PAGE_HEDGE_SLOTS": "32",
-			"RACER_PAGE_HEDGE_BYTES": "1073742336", "RACER_PEER_INFLIGHT_MAX": "65536",
-			"RACER_PEER_RECEIVE_MAX": "65536", "RACER_PEER_RECEIVE_QUEUE_MAX": "65536",
-			"RACER_PEER_RECEIVE_WAIT_MS": "30000", "RACER_SLAB_BYTES_PER_WORKER": "9223372036854775807",
-			"RACER_FREE_SEGMENT_RESERVE_PER_WORKER": "1048575", "RACER_PLAINTEXT_BYTES": "68719476736",
-			"RACER_FLIGHTS": "65536", "RACER_WAITERS_PER_FLIGHT": "4096", "RACER_QUEUE_ENTRIES": "65536",
-			"RACER_NEIGHBOR_CONNECTIONS_PER_WORKER": "1024", "RACER_PIPES": "65536", "RACER_RANGE_WINDOW_PAGES": "64",
-			"RACER_HEADER_BYTES": "32768", "RACER_PLACEMENT_CACHE_BYTES": "536870912",
-			"RACER_CACHED_PATHS": "1048576", "RACER_ACTIVE_PATH_SEARCHES_PER_WORKER": "64", "RACER_RETAINED_SNAPSHOTS": "64",
-			"RACER_CACHE_ORIGIN_CONNECTIONS_PER_WORKER": "1024", "RACER_REQUEST_TIMEOUT_MS": "86400000",
-			"RACER_SHUTDOWN_TIMEOUT_MS":     "3600000",
-			"RACER_PREFETCH_MAX_BODY_BYTES": "67108864", "RACER_PREFETCH_MAX_REFS": "1048576",
-			"RACER_PREFETCH_NODE_PENDING_BYTES": "4503599627370496", "RACER_PREFETCH_CONCURRENT_FILLS": "1024",
-		},
-		"thread split":               {"RACER_IO_WORKERS": "2", "RACER_CRYPTO_HELPERS": "1", "RACER_CONTROL_SEATS": "auto"},
-		"keys of others are ignored": {"OTHER_SETTING": "x", "DST_SEEDS": "1"},
-		"per-worker budgets":         {"RACER_FLIGHTS_PER_WORKER": "64", "RACER_PLAINTEXT_BYTES": "268435456"},
-		"empty means unset":          {"RACER_OBJECT_IMAGE": "", "RACER_AZURE_FEDERATED_TOKEN_FILE": ""},
+		"empty":                      {},
+		"gpu":                        {"RACER_ENABLE_GPU": "true", "RACER_NVIDIA": "cdi"},
+		"booleans and enums":         {"RACER_PPROF_ENABLED": "true", "RACER_ENABLE_RDMA": "false", "RACER_ENABLE_GPU": "auto", "RACER_NVIDIA": "off"},
+		"leading zeros":              {"RACER_MAX_THREADS": "0004", "RACER_DISK_PERCENT": "050"},
+		"disk percent bounds":        {"RACER_DISK_PERCENT": "1"},
+		"disk percent maximum":       {"RACER_DISK_PERCENT": "95"},
+		"every setting":              {"RACER_MAX_THREADS": "8", "RACER_DISK_PERCENT": "80", "RACER_ENABLE_RDMA": "true", "RACER_ENABLE_GPU": "false", "RACER_CONTROL_SEATS": "3", "RACER_NVIDIA": "env", "RACER_PPROF_ENABLED": "false"},
+		"keys of others are ignored": {"OTHER_SETTING": "x", "DST_SEEDS": "1", "KUBERNETES_SERVICE_HOST": "x"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			require.NoError(t, validateDataplaneConfig(data))
@@ -74,111 +32,45 @@ func TestValidateDataplaneConfigAccepts(t *testing.T) {
 }
 
 func TestValidateDataplaneConfigRejects(t *testing.T) {
-	for _, tc := range []struct{ key, value string }{
-		{"RACER_ENABLE_GPU", "TRUE"},
-		{"RACER_ENABLE_GPU", " auto"},
-		{"RACER_ENABLE_GPU", ""},
-		{"RACER_ENABLE_RDMA", "yes"},
-		{"RACER_GPU_STAGING_BYTES", "0"},
-		{"RACER_GPU_STAGING_BYTES", "1048576"},
-		{"RACER_GPU_STAGING_BYTES", "3145728"},
-		{"RACER_GPU_STAGING_BYTES", "2MiB"},
-		{"RACER_GPU_STAGING_BYTES", "18446744073709551616"},
-		{"RACER_GPU_LANDING_BYTES", "1048576"},
-		{"RACER_GPU_LANDING_BYTES", "-2097152"},
-		{"RACER_GPU_LANDING_BYTES", "+2097152"},
-		{"RACER_NVIDIA", "on"},
-		{"RACER_ALLOW_SMT", "1"},
-		{"RACER_GPU_PCI_P2PDMA", "TRUE"},
-		{"RACER_GPU_PCI_P2PDMA", "AUTO"},
-		{"RACER_GPU_PCI_P2PDMA", "1"},
-		{"RACER_GPU_PCI_P2PDMA", ""},
-		{"RACER_REPLICA_SELECTION", "random"},
-		{"RACER_ADMISSION_MODE", "on"},
-		{"RACER_SHARES", "0"},
-		{"RACER_SHARES", "4294967296"},
-		{"RACER_SHARES", "18446744073709551615"},
-		{"RACER_IO_WORKERS", "0"},
-		{"RACER_IO_WORKERS", "65537"},
-		{"RACER_CRYPTO_HELPERS", "0"},
-		{"RACER_DISK_PAGE_ENTRIES", "1048577"},
-		{"RACER_ADMISSION_HISTORY_BYTES", "31"},
-		{"RACER_ADMISSION_HISTORY_BYTES", "536870913"},
-		{"RACER_ADMISSION_PERIOD_SECS", "0"},
-		{"RACER_ADMISSION_PERIOD_SECS", "86401"},
-		{"RACER_CHECKPOINT_BYTES", "536870913"},
-		{"RACER_DEVICE_BUSY_WAIT_SECS", "3601"},
-		{"RACER_RANGE_SPILL_PAGES", "1025"},
-		{"RACER_PAGE_HEDGE_DELAY_MS", "0"},
-		{"RACER_PAGE_HEDGE_DELAY_MS", "30001"},
-		{"RACER_PAGE_HEDGE_SLOTS", "33"},
-		{"RACER_PAGE_HEDGE_BYTES", "1073742337"},
-		{"RACER_PEER_INFLIGHT_MAX", "0"},
-		{"RACER_PEER_INFLIGHT_MAX", "65537"},
-		{"RACER_PEER_PER_NEIGHBOR_MAX", "0"},
-		{"RACER_PEER_RECEIVE_MAX", "65537"},
-		{"RACER_PEER_RECEIVE_QUEUE_MAX", "0"},
-		{"RACER_PEER_RECEIVE_QUEUE_MAX", "65537"},
-		{"RACER_PEER_RECEIVE_WAIT_MS", "0"},
-		{"RACER_PEER_RECEIVE_WAIT_MS", "30001"},
-		{"RACER_SLAB_BYTES_PER_WORKER", "0"},
-		{"RACER_SLAB_BYTES_PER_WORKER", "9223372036854775808"},
-		{"RACER_SEGMENT_BYTES", "0"},
-		{"RACER_SEGMENT_BYTES", "16797711"},
-		{"RACER_FREE_SEGMENT_RESERVE_PER_WORKER", "0"},
-		{"RACER_FREE_SEGMENT_RESERVE_PER_WORKER", "1048576"},
-		{"RACER_PLAINTEXT_BYTES", "68719476737"},
-		{"RACER_DIRTY_BYTES", "16777231"},
-		{"RACER_REQUEST_CONTEXT_BYTES", "131071"},
-		{"RACER_FLIGHTS", "65537"},
-		{"RACER_WAITERS_PER_FLIGHT", "4097"},
-		{"RACER_QUEUE_ENTRIES", "1"},
-		{"RACER_NEIGHBOR_CONNECTIONS_PER_WORKER", "1025"},
-		{"RACER_CLIENT_CONNECTIONS", "65537"},
-		{"RACER_PIPES", "65537"},
-		{"RACER_RANGE_WINDOW_PAGES", "0"},
-		{"RACER_RANGE_WINDOW_PAGES", "65"},
-		{"RACER_HEADER_BYTES", "1023"},
-		{"RACER_HEADER_BYTES", "32769"},
-		{"RACER_PLACEMENT_CACHE_BYTES", "1023"},
-		{"RACER_PLACEMENT_CACHE_BYTES", "536870913"},
-		{"RACER_CACHED_PATHS", "1048577"},
-		{"RACER_PATH_CACHE_BYTES", "536870913"},
-		{"RACER_ACTIVE_PATH_SEARCHES_PER_WORKER", "65"},
-		{"RACER_RETAINED_SNAPSHOTS", "1"},
-		{"RACER_RETAINED_SNAPSHOTS", "65"},
-		{"RACER_METADATA_ENTRIES", "1048577"},
-		{"RACER_RELAY_TRANSFERS", "65537"},
-		{"RACER_CACHE_ORIGIN_CONNECTIONS_PER_WORKER", "1025"},
-		{"RACER_REQUEST_TIMEOUT_MS", "0"},
-		{"RACER_REQUEST_TIMEOUT_MS", "86400001"},
-		{"RACER_PEER_ATTEMPT_TIMEOUT_MS", "86400001"},
-		{"RACER_READER_STALL_TIMEOUT_MS", "0"},
-		{"RACER_SHUTDOWN_TIMEOUT_MS", "3600001"},
-		{"RACER_SLAB_BYTES_PER_WORKER", "1 GiB"},
-		{"RACER_PREFETCH_MAX_BODY_BYTES", "4095"},
-		{"RACER_PREFETCH_MAX_BODY_BYTES", "67108865"},
-		{"RACER_PREFETCH_MAX_WAIT_SECS", "0"},
-		{"RACER_PREFETCH_MAX_WAIT_SECS", "601"},
-		{"RACER_PREFETCH_MAX_PENDING_BYTES", "16777215"},
-		{"RACER_PREFETCH_NODE_PENDING_BYTES", "4503599627370497"},
-		{"RACER_PREFETCH_ORIGIN_BYTES_PER_SEC", "1099511627777"},
-		{"RACER_PREFETCH_MAX_ATTEMPTS", "33"},
-		{"RACER_RETAINED_SEGMENT_PERCENT", "101"},
-		{"RACER_MAX_THREADS", "2"},
-		{"RACER_CONTROL_SEATS", "17"},
-		{"RACER_CONTROL_SEATS", "01"},
-		{"RACER_SOMETHING_ELSE", "x"},
-		{"RACER_WARM_MAX_TTL_SECS", "0"},
-		{"RACER_SLAB_BYTES", "1073741824"},
-		{"RACER_SERVICE_ACCOUNT_TOKEN", "/var/run/racer-token/token"},
-		{"RACER_SLAB_DIRECTORY", ""},
-		{"RACER_SLAB_DIRECTORY", "/a\nb"},
-		{"RACER_SLAB_BYTES_PER_WORKER", strings.Repeat("1", 4097)},
+	for _, tc := range []struct{ key, value, want string }{
+		{"RACER_ENABLE_GPU", "TRUE", "must be one of"},
+		{"RACER_ENABLE_GPU", " auto", "must be one of"},
+		{"RACER_ENABLE_GPU", "", "must not be empty"},
+		{"RACER_ENABLE_RDMA", "yes", "must be one of"},
+		{"RACER_NVIDIA", "on", "must be one of"},
+		{"RACER_NVIDIA", "", "must not be empty"},
+		{"RACER_PPROF_ENABLED", "1", "must be true or false"},
+		{"RACER_DISK_PERCENT", "0", "from 1 to 95"},
+		{"RACER_DISK_PERCENT", "96", "from 1 to 95"},
+		{"RACER_DISK_PERCENT", "50%", "from 1 to 95"},
+		{"RACER_DISK_PERCENT", "", "must not be empty"},
+		{"RACER_MAX_THREADS", "2", "at least 4"},
+		{"RACER_MAX_THREADS", "x", "must be an integer"},
+		{"RACER_MAX_THREADS", strings.Repeat("1", 4097), "at most 4096 bytes"},
+		{"RACER_CONTROL_SEATS", "17", "auto or an integer"},
+		{"RACER_CONTROL_SEATS", "01", "auto or an integer"},
+		{"RACER_SOMETHING_ELSE", "x", "is not a recognized setting"},
+		{"RACER_CUDA", "true", "is not a recognized setting"},
+		{"RACER_NAMESPACE", "other", "is set by the operator"},
+		{"RACER_POD_IP", "", "is set by the operator"},
+		{"RACER_OBJECT_IMAGE", "x", "is set by the operator"},
+		{"RACER_SHARES", "4", "is retired"},
+		{"RACER_PLAINTEXT_BYTES", "268435456", "is retired"},
+		{"RACER_PEER_LISTEN", "[::]:8082", "is retired"},
+		{"RACER_SLAB_DIRECTORY", "/x", "is retired"},
+		{"RACER_SLAB_BYTES", "1073741824", "is retired"},
+		{"RACER_WARM_MAX_TTL_SECS", "0", "is retired"},
+		{"RACER_PIPES", "2", "is retired"},
+		{"RACER_OPAQUE_RELAY", "true", "is retired"},
+		{"RACER_PEER_RECEIVE_MAX", "8", "is retired"},
+		{"RACER_RDMA_BREAKER", "true", "is retired"},
+		{"RACER_RANGE_SPILL_PAGES", "4", "is retired"},
+		{"RACER_RETAINED_SEGMENT_PERCENT", "50", "is retired"},
 	} {
 		t.Run(tc.key+"="+tc.value, func(t *testing.T) {
 			err := validateDataplaneConfig(map[string]string{tc.key: tc.value})
-			require.ErrorContains(t, err, tc.key)
+			require.ErrorContains(t, err, tc.key+" ")
+			require.ErrorContains(t, err, tc.want)
 			require.ErrorContains(t, err, dataplaneConfigName)
 		})
 	}
@@ -222,11 +114,11 @@ func TestValidateDataplaneMaxThreadsRDMAOwner(t *testing.T) {
 
 func TestValidateDataplaneConfigReportsEveryProblem(t *testing.T) {
 	err := validateDataplaneConfig(map[string]string{
-		"RACER_ENABLE_GPU": "maybe", "RACER_GPU_STAGING_BYTES": "1", "RACER_IO_WORKERS": "4",
+		"RACER_ENABLE_GPU": "maybe", "RACER_DISK_PERCENT": "100", "RACER_CONTROL_SEATS": "0",
 	})
 	require.ErrorContains(t, err, "RACER_ENABLE_GPU")
-	require.ErrorContains(t, err, "RACER_GPU_STAGING_BYTES")
-	require.ErrorContains(t, err, "RACER_CRYPTO_HELPERS must be set together")
+	require.ErrorContains(t, err, "RACER_DISK_PERCENT")
+	require.ErrorContains(t, err, "RACER_CONTROL_SEATS")
 }
 
 // An invalid edit fails the plan, so the DaemonSet keeps its last good hash.
@@ -238,11 +130,11 @@ func TestInvalidDataplaneConfigKeepsDaemonSet(t *testing.T) {
 
 	config := &corev1.ConfigMap{}
 	require.NoError(t, env.Client.Get(t.Context(), objectKey(env, dataplaneConfigName), config))
-	config.Data["RACER_GPU_STAGING_BYTES"] = "1048576"
+	config.Data = map[string]string{"RACER_DISK_PERCENT": "96"}
 	require.NoError(t, env.Client.Update(t.Context(), config))
 
 	_, _, err := (Component{}).Plan(t.Context(), env, nil)
-	require.ErrorContains(t, err, "RACER_GPU_STAGING_BYTES")
+	require.ErrorContains(t, err, "RACER_DISK_PERCENT")
 	require.Equal(t, before, liveDataplane(t, env).Spec.Template.Annotations[dataplaneConfigHash])
 }
 
@@ -259,7 +151,7 @@ func TestDataplaneImage(t *testing.T) {
 	for _, value := range []string{"true", "false", "yes"} {
 		config := &corev1.ConfigMap{}
 		require.NoError(t, env.Client.Get(t.Context(), objectKey(env, dataplaneConfigName), config))
-		config.Data["RACER_CUDA"] = value
+		config.Data = map[string]string{"RACER_CUDA": value}
 		require.NoError(t, env.Client.Update(t.Context(), config))
 
 		_, _, err := (Component{}).Plan(t.Context(), env, nil)
@@ -272,8 +164,44 @@ func TestDataplaneSettingsTableIsEmbedded(t *testing.T) {
 	require.Contains(t, dataplaneSettings, workload.NVIDIAKey)
 	require.Contains(t, dataplaneSettings, workload.ControlSeatsKey)
 	require.Equal(t, "operator", dataplaneSettings[workload.NVIDIAKey].Owner)
-	require.Equal(t, "per-worker", dataplaneSettings["RACER_FLIGHTS_PER_WORKER"].Scope)
-	require.Equal(t, "node", dataplaneSettings["RACER_FLIGHTS"].Scope)
+	require.True(t, dataplaneSettings["RACER_POD_IP"].OperatorSet)
+	require.False(t, dataplaneSettings["RACER_MAX_THREADS"].OperatorSet)
+	require.True(t, dataplaneSettings["RACER_PEER_LISTEN"].Retired)
+	require.False(t, dataplaneSettings["RACER_MAX_THREADS"].Retired)
+}
+
+// The table lists exactly the administrator settings and the wiring the
+// operator sets on every Pod; every other RACER_* entry is retired.
+func TestDataplaneSettingsSurface(t *testing.T) {
+	var settings, wiring []string
+
+	for name, setting := range dataplaneSettings {
+		switch {
+		case setting.Retired || !strings.HasPrefix(name, "RACER_"):
+		case setting.OperatorSet:
+			wiring = append(wiring, name)
+		default:
+			settings = append(settings, name)
+		}
+	}
+
+	require.ElementsMatch(t, []string{
+		"RACER_MAX_THREADS", "RACER_DISK_PERCENT", "RACER_ENABLE_RDMA", "RACER_ENABLE_GPU",
+		"RACER_CONTROL_SEATS", "RACER_NVIDIA", "RACER_PPROF_ENABLED",
+	}, settings)
+
+	ds, err := workload.DaemonSet(workload.DefaultConfig("custom-system", "racer:v1", "racer-object:v1"))
+	require.NoError(t, err)
+
+	var podEnv []string
+
+	for _, e := range ds.Spec.Template.Spec.Containers[0].Env {
+		if strings.HasPrefix(e.Name, "RACER_") {
+			podEnv = append(podEnv, e.Name)
+		}
+	}
+
+	require.ElementsMatch(t, podEnv, wiring, "operator_set entries match the Pod's explicit env")
 }
 
 // Every default the dataplane would use passes the operator's checks.
@@ -288,10 +216,10 @@ func TestDataplaneSettingsDefaultsAreAccepted(t *testing.T) {
 }
 
 func TestDataplaneSettingsBoundsAndSteps(t *testing.T) {
-	staging := dataplaneSettings["RACER_GPU_STAGING_BYTES"]
-	require.Empty(t, checkDataplaneValue(staging, "4194304"))
-	require.Contains(t, checkDataplaneValue(staging, "3145728"), "multiple of 2097152")
-	require.Contains(t, checkDataplaneValue(staging, "0"), "from 2097152")
+	stepped := dataplaneSetting{Name: "RACER_TEST", Kind: "unsigned", Min: "2097152", Max: "18446744073709551615", Step: "2097152"}
+	require.Empty(t, checkDataplaneValue(stepped, "4194304"))
+	require.Contains(t, checkDataplaneValue(stepped, "3145728"), "multiple of 2097152")
+	require.Contains(t, checkDataplaneValue(stepped, "0"), "from 2097152")
 
 	for name, setting := range dataplaneSettings {
 		if setting.Kind != "unsigned" || setting.Max == "18446744073709551615" {
@@ -302,13 +230,6 @@ func TestDataplaneSettingsBoundsAndSteps(t *testing.T) {
 		require.NoError(t, err)
 		require.NotEmpty(t, checkDataplaneValue(setting, strconv.FormatUint(maximum+1, 10)), name)
 	}
-}
-
-func TestValidateDataplaneConfigRejectsBothBudgetForms(t *testing.T) {
-	err := validateDataplaneConfig(map[string]string{
-		"RACER_FLIGHTS": "128", "RACER_FLIGHTS_PER_WORKER": "64",
-	})
-	require.ErrorContains(t, err, "RACER_FLIGHTS and RACER_FLIGHTS_PER_WORKER must not both be set")
 }
 
 func TestCheckDataplaneValueUnsignedBounds(t *testing.T) {

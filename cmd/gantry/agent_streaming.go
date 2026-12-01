@@ -8,8 +8,8 @@ import (
 	"net/url"
 	"strings"
 
-	"github.com/Azure/unbounded/internal/gantry/config"
-	streamingapi "github.com/Azure/unbounded/internal/gantry/streaming"
+	"github.com/Azure/unbounded/cmd/gantry/internal/config"
+	streamingapi "github.com/Azure/unbounded/cmd/gantry/internal/streaming"
 )
 
 func newCanonicalOriginResolver(registries []config.UpstreamRegistry) func(streamingapi.OriginURL) (streamingapi.OriginURL, bool) {

@@ -528,7 +528,7 @@ Creating any ClusterCache makes the operator install Racer. When the `gantry`
 cache exists and Gantry is enabled, the operator changes the `gantry`
 DaemonSet in `unbounded-system`:
 
-- It sets `GANTRY_RACER_ENABLED=true`.
+- It sets `GANTRY_RACER_CACHE=gantry`, which tells Gantry which cache to serve.
 - It mounts the Racer sockets from `/run/racer/gantry/client` and
   `/run/racer/gantry/origin`.
 - It copies node affinity, node selector, and tolerations from the

@@ -47,9 +47,9 @@ impl ClusterControl for Embedded {
         self.0.endpoints()
     }
 
-    fn report(&self, shares: u32, rails: Vec<racer_wire::control::RailMapping>) {
+    fn report(&self, capacity_bytes: u64, rails: Vec<racer_wire::control::RailMapping>) {
         // Reports are retried by control; a refused enqueue is logged, never fatal.
-        if let Err(error) = self.0.report(shares, rails) {
+        if let Err(error) = self.0.report(capacity_bytes, rails) {
             eprintln!("racer: stage=cluster-report error={error}");
         }
     }

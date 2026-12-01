@@ -1346,33 +1346,6 @@ mod tests {
                 )
             }
             #[test]
-            fn simulated_pipe_splice_preserves_suffix_under_backpressure() {
-                let sim = SimOs::new();
-                let env = racer_io::Env::sim(&sim, racer_io::WorkerCtx::host());
-                let admission = Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(
-                    crate::test_support::cluster::config(false).limits,
-                )));
-                let pool = crate::http::new_pipe_pool(admission, env.sim_os().cloned());
-                let mut pipe = pool.acquire().unwrap();
-                let (a, b) = sim.socket_pair();
-                sim.set_stream_capacity(2).unwrap();
-                pipe.try_write(b"abc").unwrap();
-                assert_eq!(pipe.try_splice_descriptor(&a, 3).unwrap(), 2);
-                assert_eq!(pipe.buffered(), 1);
-                assert_eq!(
-                    pipe.try_splice_descriptor(&a, 3).unwrap_err().kind(),
-                    std::io::ErrorKind::WouldBlock
-                );
-                let b_owner = b;
-                let b = b_owner.as_sim().unwrap();
-                let mut bytes = [0; 2];
-                b.recv(&mut bytes).unwrap();
-                assert_eq!(&bytes, b"ab");
-                assert_eq!(pipe.try_splice_descriptor(&a, 3).unwrap(), 1);
-                assert_eq!(b.recv(&mut bytes).unwrap(), 1);
-                assert_eq!(bytes[0], b'c');
-            }
-            #[test]
             fn direct_io_faults_check_address_offset_and_length_independently() {
                 use page_alloc::AlignedBuffer;
                 use page_alloc::Alignment;

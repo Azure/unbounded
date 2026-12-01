@@ -117,8 +117,8 @@ document. They explain the changes this design will need.
 | Local dispatch only passes operation name, kind, and string parameters. | `pkg/agent/daemon/machineoperation.go:109-122` | Pass typed upgrade inputs and UIDs to the handler. |
 | The local watch excludes InProgress operations. | `pkg/agent/daemon/machineoperation.go:134-150` | Startup recovery and active-operation reconciliation are required. |
 | AgentUpgrade records a pending signal before restarting the daemon. | `cmd/agent/internal/daemon/controller_machineoperation.go:148-164` | Use a similar recovery principle, with a separate journal for OS updates. |
-| The external controller can fail an unsupported Host-prefixed kind. | `internal/machineops/controller.go:123-126`, `:382-384` | Define ownership before introducing HostUpgrade; external controllers must ignore it. |
-| External conflict ordering excludes kinds unsupported by that provider. | `internal/machineops/resumable.go:402-413` | Coordinate upgrades and power operations across controllers. |
+| The external controller can fail an unsupported Host-prefixed kind. | `pkg/machineops/controller/internal/reconcilers/controller.go:123-126`, `:382-384` | Define ownership before introducing HostUpgrade; external controllers must ignore it. |
+| External conflict ordering excludes kinds unsupported by that provider. | `pkg/machineops/controller/internal/reconcilers/resumable.go:402-413` | Coordinate upgrades and power operations across controllers. |
 | Local installation locks belong to a process. | `cmd/agent/internal/installstate/lock.go:20-37` | Keep other maintenance blocked even if the daemon exits while the updater continues. |
 | Existing status contains per-target input, attempts, stages, and conditions. | `api/machina/v1alpha3/machineoperation_types.go:285-343` | Extend per-target state instead of creating a separate operation lifecycle. |
 | Existing completion helpers set Completed=False on failure. | `pkg/agent/daemon/machineoperation.go:237-248` | Keep this convention; use phase to tell whether an operation has finished. |

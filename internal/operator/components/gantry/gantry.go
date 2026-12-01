@@ -212,7 +212,7 @@ func (c Component) Plan(ctx context.Context, env *component.Env, sites []unbound
 	}
 
 	if artifactStreaming.Enabled && racerRequested {
-		return nil, component.Result{}, fmt.Errorf("artifact streaming cannot be combined with the Racer backend selected by ClusterCache/%s", RacerCacheName)
+		return nil, component.Result{}, fmt.Errorf("artifact streaming cannot be combined with the Racer backend selected by ClusterCache/%s", racerCacheName)
 	}
 
 	objects, err := decodeManifests(env, applyMutator(

@@ -12,8 +12,8 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 
-	internalmachineops "github.com/Azure/unbounded/internal/machineops"
 	"github.com/Azure/unbounded/pkg/machineops"
+	"github.com/Azure/unbounded/pkg/machineops/controller/internal/reconcilers"
 )
 
 // CapacityOptions scopes and tunes the capacity controllers. Later capacity
@@ -109,7 +109,7 @@ func AddCapacityToManager(mgr ctrl.Manager, providers []*machineops.Provider, op
 		return fmt.Errorf("add provider-config ConfigMap cache: %w", err)
 	}
 
-	reconciler := &internalmachineops.MachineClassReconciler{
+	reconciler := &reconcilers.MachineClassReconciler{
 		Client:                    mgr.GetClient(),
 		ConfigMapReader:           configMaps,
 		SecretReader:              mgr.GetAPIReader(),
@@ -129,7 +129,7 @@ func AddCapacityToManager(mgr ctrl.Manager, providers []*machineops.Provider, op
 		return nil
 	}
 
-	allocations := &internalmachineops.MachineAllocationReconciler{
+	allocations := &reconcilers.MachineAllocationReconciler{
 		Client:          mgr.GetClient(),
 		ConfigMapReader: configMaps,
 		APIReader:       mgr.GetAPIReader(),
@@ -212,19 +212,19 @@ func validateCapacityOptions(options CapacityOptions) error {
 		return fmt.Errorf("CapacityOptions.MinRequeueInterval %s must not be negative", options.MinRequeueInterval)
 	}
 
-	if options.MinRequeueInterval > 0 && options.MinRequeueInterval < internalmachineops.ClassMinRequeueIntervalLowerBound {
+	if options.MinRequeueInterval > 0 && options.MinRequeueInterval < reconcilers.ClassMinRequeueIntervalLowerBound {
 		return fmt.Errorf("CapacityOptions.MinRequeueInterval %s must be at least %s",
-			options.MinRequeueInterval, internalmachineops.ClassMinRequeueIntervalLowerBound)
+			options.MinRequeueInterval, reconcilers.ClassMinRequeueIntervalLowerBound)
 	}
 
 	refresh := options.ClassRefreshInterval
 	if refresh == 0 {
-		refresh = internalmachineops.DefaultClassRefreshInterval
+		refresh = reconcilers.DefaultClassRefreshInterval
 	}
 
 	floor := options.MinRequeueInterval
 	if floor == 0 {
-		floor = internalmachineops.DefaultClassMinRequeueInterval
+		floor = reconcilers.DefaultClassMinRequeueInterval
 	}
 
 	if refresh < floor {

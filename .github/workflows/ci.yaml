@@ -786,6 +786,9 @@ jobs:
       - name: Build
         run: make build
 
+      - name: Check metalman version stamps
+        run: make metalman-stamp-check
+
       - name: Save Go caches
         if: success() && github.event_name == 'push'
         uses: ./.github/actions/setup-go-cached

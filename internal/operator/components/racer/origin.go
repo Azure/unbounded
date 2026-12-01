@@ -18,7 +18,6 @@ import (
 
 	racerv1 "github.com/Azure/unbounded/api/racer/v1alpha1"
 	"github.com/Azure/unbounded/internal/operator/component"
-	"github.com/Azure/unbounded/internal/racerobject"
 )
 
 // The Racer dataplane reads ClusterCache spec.origin itself. Earlier operator
@@ -59,7 +58,7 @@ func validateOrigin(cache *racerv1.ClusterCache) error {
 		}
 	}
 
-	if _, _, err := racerobject.ParseAzureContainerURL(origin.Azure.ContainerURL, credential); err != nil {
+	if _, _, err := parseAzureContainerURL(origin.Azure.ContainerURL, credential); err != nil {
 		return fmt.Errorf("spec.origin.azure.containerURL: %w", err)
 	}
 

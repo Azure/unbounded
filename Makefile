@@ -187,8 +187,8 @@ BUILD_TIME ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
 STAMP_LDFLAGS=-X github.com/Azure/unbounded/internal/version.Version=$(VERSION) \
               -X github.com/Azure/unbounded/internal/version.GitCommit=$(GIT_COMMIT) \
               -X github.com/Azure/unbounded/internal/version.BuildTime=$(BUILD_TIME)
-METALMAN_LDFLAGS=$(STAMP_LDFLAGS) -X github.com/Azure/unbounded/internal/metalman/commands.DefaultNetbootImage=$(NETBOOT_IMAGE) \
-                   -X github.com/Azure/unbounded/internal/metalman/commands.DefaultBootstrapArtifactsRef=$(BOOTSTRAP_ARTIFACTS_REF)
+METALMAN_LDFLAGS=$(STAMP_LDFLAGS) -X github.com/Azure/unbounded/cmd/metalman/internal/commands.DefaultNetbootImage=$(NETBOOT_IMAGE) \
+                   -X github.com/Azure/unbounded/cmd/metalman/internal/commands.DefaultBootstrapArtifactsRef=$(BOOTSTRAP_ARTIFACTS_REF)
 
 METALMAN_IMAGE=$(CONTAINER_REGISTRY)/metalman:$(VERSION_TAG)
 
@@ -318,6 +318,7 @@ help: ## Show this help
 	@echo "  machina | machina-build          Build machina controller (with/without lint/test)"
 	@echo "  azure-machine-ops-controller     Build azure-machine-ops-controller"
 	@echo "  metalman | metalman-build        Build metalman controller (with/without lint/test)"
+	@echo "  metalman-stamp-check             Check metalman's -X stamps reach the binary"
 	@echo "  unbounded-operator | unbounded-operator-build  Build the top-level Site operator"
 	@echo "  unbounded-net-controller         Build net controller"
 	@echo "  unbounded-net-node               Build net node agent"
@@ -623,10 +624,10 @@ e2e-gantry: $(HELM) $(KIND) ## Run the kind-based Gantry e2e suite
 		command -v systemd-run >/dev/null 2>&1 || { echo "rootless Podman requires systemd-run" >&2; exit 1; }; \
 		exec systemd-run --user --scope --quiet -p Delegate=yes \
 			env CONTAINER_ENGINE="$(CONTAINER_ENGINE)" KIND_EXPERIMENTAL_PROVIDER="$(CONTAINER_ENGINE)" PATH="$(CURDIR)/bin:$$PATH" \
-			$(GOTEST) -tags=e2e -count=1 -timeout=120m -run '$(GANTRY_E2E_RUN)' -v ./e2e/gantry; \
+			$(GOTEST) -tags=e2e -count=1 -timeout=120m -run '$(GANTRY_E2E_RUN)' -v ./cmd/gantry/e2e; \
 	fi; \
 	exec env CONTAINER_ENGINE="$(CONTAINER_ENGINE)" KIND_EXPERIMENTAL_PROVIDER="$(CONTAINER_ENGINE)" PATH="$(CURDIR)/bin:$$PATH" \
-		$(GOTEST) -tags=e2e -count=1 -timeout=120m -run '$(GANTRY_E2E_RUN)' -v ./e2e/gantry
+		$(GOTEST) -tags=e2e -count=1 -timeout=120m -run '$(GANTRY_E2E_RUN)' -v ./cmd/gantry/e2e
 
 e2e-racer: ## Run the kind-based Racer e2e suite (object caching and the Gantry Racer backend)
 	timeout --signal=TERM --kill-after=30s 7200s $(GOTEST) -tags=e2e -count=1 -timeout=110m -v ./e2e/racer
@@ -976,6 +977,25 @@ metalman-build: ## Build the metalman binary (no lint/test)
 	$(GOBUILD) -ldflags '$(METALMAN_LDFLAGS)' -o $(METALMAN_BIN) $(METALMAN_CMD)/main.go
 
 metalman: test metalman-build ## Build the metalman controller (implies test)
+
+# metalman-stamp-check builds metalman through metalman-build with marker
+# values and checks that each -X flag in METALMAN_LDFLAGS reached the binary.
+# Go ignores an -X flag whose package path the binary doesn't contain, so a
+# moved package would otherwise drop the stamp silently.
+# The marker values, in the order check-metalman-stamps.sh takes them: version,
+# commit, build time, netboot image and bootstrap artifacts reference.
+METALMAN_STAMP_CHECK_BIN := tmp/metalman-stamp-check/metalman
+METALMAN_STAMP_CHECK_VALUES := v0.0.0-stamp-check stampcheck 2001-02-03T04:05:06Z \
+	stamp-check.invalid/netboot:check stamp-check.invalid/artifacts:check
+
+.PHONY: metalman-stamp-check
+metalman-stamp-check: ## Check that metalman's version and image defaults are stamped into the binary
+	@mkdir -p $(dir $(METALMAN_STAMP_CHECK_BIN))
+	$(MAKE) metalman-build METALMAN_BIN=$(METALMAN_STAMP_CHECK_BIN) \
+		VERSION=$(word 1,$(METALMAN_STAMP_CHECK_VALUES)) GIT_COMMIT=$(word 2,$(METALMAN_STAMP_CHECK_VALUES)) \
+		BUILD_TIME=$(word 3,$(METALMAN_STAMP_CHECK_VALUES)) NETBOOT_IMAGE=$(word 4,$(METALMAN_STAMP_CHECK_VALUES)) \
+		BOOTSTRAP_ARTIFACTS_REF=$(word 5,$(METALMAN_STAMP_CHECK_VALUES))
+	./hack/scripts/check-metalman-stamps.sh $(METALMAN_STAMP_CHECK_BIN) $(METALMAN_STAMP_CHECK_VALUES)
 
 unbounded-operator-build: machina-manifests token-refresher-manifests net-manifests unbounded-operator-manifests gantry-manifests ## Build the unbounded-operator binary (no lint/test)
 	$(GOBUILD) -ldflags '$(STAMP_LDFLAGS)' -o $(UNBOUNDED_OPERATOR_BIN) $(UNBOUNDED_OPERATOR_CMD)

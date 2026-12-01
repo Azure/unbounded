@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 
@@ -377,6 +378,56 @@ func (lm *LinkManager) EnsureDummyInterface() error {
 	return nil
 }
 
+type addressSyncPlan struct {
+	add    []*netlink.Addr
+	remove []netlink.Addr
+}
+
+func buildAddressSyncPlan(current []netlink.Addr, desired []*netlink.Addr, removeAll bool) addressSyncPlan {
+	currentSet := make(map[string]netlink.Addr, len(current))
+	for _, addr := range current {
+		if addr.IP != nil && addr.IPNet != nil {
+			currentSet[addr.IPNet.String()] = addr
+		}
+	}
+
+	desiredSet := make(map[string]*netlink.Addr, len(desired))
+	for _, addr := range desired {
+		if addr != nil && addr.IPNet != nil {
+			desiredSet[addr.IPNet.String()] = addr
+		}
+	}
+
+	var plan addressSyncPlan
+
+	for key, addr := range currentSet {
+		if _, desired := desiredSet[key]; desired {
+			continue
+		}
+
+		if !removeAll && (addr.IP.IsLinkLocalUnicast() || addr.IP.IsLinkLocalMulticast()) {
+			continue
+		}
+
+		plan.remove = append(plan.remove, addr)
+	}
+
+	for key, addr := range desiredSet {
+		if _, current := currentSet[key]; !current {
+			plan.add = append(plan.add, addr)
+		}
+	}
+
+	slices.SortFunc(plan.remove, func(a, b netlink.Addr) int {
+		return strings.Compare(a.IPNet.String(), b.IPNet.String())
+	})
+	slices.SortFunc(plan.add, func(a, b *netlink.Addr) int {
+		return strings.Compare(a.IPNet.String(), b.IPNet.String())
+	})
+
+	return plan
+}
+
 // SyncAddresses performs a differential update of addresses on the interface.
 // It adds addresses that are in desired but not currently configured,
 // and removes addresses that are configured but not in desired.
@@ -395,17 +446,7 @@ func (lm *LinkManager) SyncAddresses(desiredAddrs []string, removeAll bool) (add
 		return 0, 0, fmt.Errorf("failed to list addresses: %w", err)
 	}
 
-	// Build set of current addresses (by IP string, not including prefix length for matching)
-	currentSet := make(map[string]netlink.Addr)
-
-	for _, addr := range currentAddrs {
-		if addr.IP != nil {
-			currentSet[addr.IP.String()] = addr
-		}
-	}
-
-	// Build set of desired addresses
-	desiredSet := make(map[string]*netlink.Addr)
+	desired := make([]*netlink.Addr, 0, len(desiredAddrs))
 
 	for _, addrStr := range desiredAddrs {
 		addr, err := parseAddress(addrStr)
@@ -414,47 +455,39 @@ func (lm *LinkManager) SyncAddresses(desiredAddrs []string, removeAll bool) (add
 			continue
 		}
 
-		desiredSet[addr.IP.String()] = addr
+		desired = append(desired, addr)
 	}
 
-	// Add addresses that are desired but not current
-	for ipStr, addr := range desiredSet {
-		if _, exists := currentSet[ipStr]; !exists {
-			if err := netlink.AddrAdd(link, addr); err != nil {
-				// Ignore "file exists" errors
-				if !strings.Contains(err.Error(), "file exists") {
-					klog.Errorf("Failed to add address %s: %v", addr.IPNet.String(), err)
-					continue
-				}
-			}
+	plan := buildAddressSyncPlan(currentAddrs, desired, removeAll)
 
-			added++
+	var syncErrors []error
 
-			klog.Infof("Added address %s to %s", addr.IPNet.String(), lm.ifaceName)
+	for i := range plan.remove {
+		addr := &plan.remove[i]
+		if err := netlink.AddrDel(link, addr); err != nil {
+			syncErrors = append(syncErrors, fmt.Errorf("remove address %s: %w", addr.IPNet.String(), err))
+			continue
 		}
+
+		removed++
+
+		klog.Infof("Removed address %s from %s", addr.IPNet.String(), lm.ifaceName)
 	}
 
-	// Remove addresses that are current but not desired
-	// Only remove addresses that look like WireGuard IPs (skip link-local, etc.)
-	for ipStr, addr := range currentSet {
-		if _, exists := desiredSet[ipStr]; !exists {
-			// Skip link-local addresses unless removeAll is set
-			if !removeAll && (addr.IP.IsLinkLocalUnicast() || addr.IP.IsLinkLocalMulticast()) {
+	for _, addr := range plan.add {
+		if err := netlink.AddrAdd(link, addr); err != nil {
+			if !strings.Contains(err.Error(), "file exists") {
+				syncErrors = append(syncErrors, fmt.Errorf("add address %s: %w", addr.IPNet.String(), err))
 				continue
 			}
-
-			if err := netlink.AddrDel(link, &addr); err != nil {
-				klog.Errorf("Failed to remove address %s: %v", addr.IPNet.String(), err)
-				continue
-			}
-
-			removed++
-
-			klog.Infof("Removed address %s from %s", addr.IPNet.String(), lm.ifaceName)
 		}
+
+		added++
+
+		klog.Infof("Added address %s to %s", addr.IPNet.String(), lm.ifaceName)
 	}
 
-	return added, removed, nil
+	return added, removed, errors.Join(syncErrors...)
 }
 
 // GetAddresses returns the current addresses on the interface

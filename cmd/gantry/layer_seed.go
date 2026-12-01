@@ -11,10 +11,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/Azure/unbounded/internal/gantry/coldstart"
-	"github.com/Azure/unbounded/internal/gantry/containerdstore"
-	"github.com/Azure/unbounded/internal/gantry/digest"
-	"github.com/Azure/unbounded/internal/gantry/ifaces"
+	"github.com/Azure/unbounded/cmd/gantry/internal/coldstart"
+	"github.com/Azure/unbounded/cmd/gantry/internal/containerdstore"
+	"github.com/Azure/unbounded/cmd/gantry/internal/digest"
+	"github.com/Azure/unbounded/cmd/gantry/internal/ifaces"
 )
 
 // errSeedNoProvider means no peer advertised the digest before the peer

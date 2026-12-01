@@ -58,16 +58,15 @@
 //! Read-ahead beyond message framing must be retained so exchange completion can
 //! reject pipelining. HEAD and 304 representation lengths do not allocate bodies.
 //!
-//! # Body transfer profiles
+//! # Body delivery
 //!
-//! [`delivery`] sends immutable backing through a staging pipe and owned sends;
-//! [`relay`] transfers opaque fixed-length bodies with bounded synchronous steps.
-//! Both adapt [`flow_control::PipeLease`] without selecting application
-//! authorization, telemetry, quotas, or scheduling policy. Callers retain exchange
-//! finalization and must keep complete transfer owners through completion fences.
+//! [`delivery`] sends immutable backing through direct and owned sends without
+//! selecting application authorization, telemetry, quotas, or scheduling policy.
+//! Callers retain exchange finalization and must keep complete transfer owners
+//! through completion fences.
 //!
-//! The optional `test-util` feature exposes connection framing, pool inspection,
-//! and deterministic relay fallback helpers without an application dependency.
+//! The optional `test-util` feature exposes connection framing and pool inspection
+//! helpers without an application dependency.
 
 #![warn(missing_docs)]
 
@@ -79,6 +78,6 @@ pub mod tls;
 
 mod transfer;
 
-pub use transfer::{delivery, relay};
+pub use transfer::delivery;
 
 pub use racer_wire::http::*;

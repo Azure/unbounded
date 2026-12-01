@@ -1,6 +1,6 @@
 //! Durable node-private enrollment, independent of transport and hardware inventory.
 //! The caller persists NIC reservations before preparing a request, supplies current
-//! NICs and shares, and exclusively owns this identity directory. Attempt fencing
+//! NICs, and exclusively owns this identity directory. Attempt fencing
 //! must remain bound to the same serving reactor for the lifetime of this owner.
 //!
 //! Prepare persists a retry-stable key before exposing its CSR. Accept validates
@@ -23,7 +23,6 @@ use racer_wire::control::{
 use serde::{Deserialize, Serialize};
 use std::{
     cell::{Cell, RefCell},
-    num::NonZeroU32,
     path::PathBuf,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -291,14 +290,14 @@ impl<H: Host> Enrollment<H> {
         &self,
         p: &PendingIdentity,
         rdma_nics: Vec<RailMapping>,
-        shares: NonZeroU32,
     ) -> Result<EnrollmentRequest, Error> {
         if p.cluster != self.cluster.0 {
             return Err(Error::Unauthorized);
         }
         let request = EnrollmentRequest {
             rdma_nics,
-            shares: shares.get(),
+            // Seats ignore it; older seats require it to be positive.
+            shares: wire::DEFAULT_SHARES,
             schema_version: wire::SCHEMA_VERSION,
             cluster: self.cluster.clone(),
             enrollment: EnrollmentId(p.enrollment.clone()),
@@ -316,11 +315,7 @@ impl<H: Host> Enrollment<H> {
         response: &EnrollmentResponse,
     ) -> Result<(LocalSigningIdentity, Zeroizing<Vec<u8>>), Error> {
         let pending = decode_pending(bytes)?;
-        self.request(
-            &pending,
-            Vec::new(),
-            NonZeroU32::new(wire::DEFAULT_SHARES).unwrap(),
-        )?;
+        self.request(&pending, Vec::new())?;
         let identity = self.validate(&pending, response)?;
         let persisted = PersistedIdentity {
             pending,
@@ -401,7 +396,6 @@ where
     pub fn prepare<'a>(
         &'a self,
         nics: Vec<RailMapping>,
-        shares: NonZeroU32,
         parent: &'a H::Scope,
     ) -> Operation<'a, EnrollmentRequest, <H::Scope as Scope>::Error> {
         Box::pin(async move {
@@ -421,7 +415,7 @@ where
                 Ok(bytes) => {
                     r.file_sync(dir.clone(), &scope).await?;
                     return self
-                        .request(&decode_pending(&bytes)?, nics, shares)
+                        .request(&decode_pending(&bytes)?, nics)
                         .map_err(Into::into);
                 }
                 Err(e) if H::is_missing(e) => (),
@@ -430,7 +424,7 @@ where
             let pending = self.generate()?;
             let encoded = encode_private(&pending, wire::MAX_ENROLLMENT_BYTES)?;
             secure::atomic_write(r, &dir, "pending.json", &encoded, &scope).await?;
-            self.request(&pending, nics, shares).map_err(Into::into)
+            self.request(&pending, nics).map_err(Into::into)
         })
     }
 
@@ -1063,11 +1057,7 @@ mod tests {
         let env = racer_io::Env::sim(&sim, racer_io::WorkerCtx::host());
         let (files, e, scope) = fixture(&env);
         assert!(drive(&files, e.load_identity(&scope)).unwrap().is_none());
-        let request = drive(
-            &files,
-            e.prepare(vec![], NonZeroU32::new(4).unwrap(), &scope),
-        )
-        .unwrap();
+        let request = drive(&files, e.prepare(vec![], &scope)).unwrap();
         sim.disk().crash().unwrap();
         let nics = vec![RailMapping {
             device: "nic-a".into(),
@@ -1076,14 +1066,10 @@ mod tests {
             gid: Some([1; 16]),
             numa_node: None,
         }];
-        let retry = drive(
-            &files,
-            e.prepare(nics.clone(), NonZeroU32::new(8).unwrap(), &scope),
-        )
-        .unwrap();
+        let retry = drive(&files, e.prepare(nics.clone(), &scope)).unwrap();
         assert_eq!(retry.enrollment, request.enrollment);
         assert_eq!(retry.csr_der, request.csr_der);
-        assert_eq!(retry.shares, 8);
+        assert_eq!(retry.shares, wire::DEFAULT_SHARES);
         assert_eq!(retry.rdma_nics, nics);
         use x509_parser::prelude::FromDer;
         let (_, csr) =
@@ -1136,11 +1122,7 @@ mod tests {
             .unwrap();
         drive(&files, e.load_identity(&scope)).unwrap().unwrap();
         assert!(sim.metadata(Path::new("/private/pending.json")).is_err());
-        let fresh = drive(
-            &files,
-            e.prepare(vec![], NonZeroU32::new(4).unwrap(), &scope),
-        )
-        .unwrap();
+        let fresh = drive(&files, e.prepare(vec![], &scope)).unwrap();
         assert_ne!(fresh.enrollment, request.enrollment);
         drive(&files, e.load_identity(&scope)).unwrap().unwrap();
         assert!(sim.metadata(Path::new("/private/pending.json")).is_ok());
@@ -1152,11 +1134,7 @@ mod tests {
         let sim = Simulation::new();
         let env = racer_io::Env::sim(&sim, racer_io::WorkerCtx::host());
         let (files, e, scope) = fixture(&env);
-        let request = drive(
-            &files,
-            e.prepare(vec![], NonZeroU32::new(4).unwrap(), &scope),
-        )
-        .unwrap();
+        let request = drive(&files, e.prepare(vec![], &scope)).unwrap();
         let (ca, key) = identity::test_util::ca();
         e.set_peer_trust_roots(vec![ca.der().to_vec()]).unwrap();
         let response = issue(&env, &request, &ca, &key, |_| {});
@@ -1178,7 +1156,7 @@ mod tests {
             sim.write_file(Path::new("/private/pending.json"), &corrupted)
                 .unwrap();
             assert!(matches!(
-                drive(&files, e.prepare(vec![], NonZeroU32::new(4).unwrap(), &scope)),
+                drive(&files, e.prepare(vec![], &scope)),
                 Err(error) if error == Error::CorruptRecord.into()
             ));
             assert!(matches!(
@@ -1233,11 +1211,7 @@ mod tests {
         let sim = Simulation::new();
         let env = racer_io::Env::sim(&sim, racer_io::WorkerCtx::host());
         let (files, e, scope) = fixture(&env);
-        let request = drive(
-            &files,
-            e.prepare(vec![], NonZeroU32::new(4).unwrap(), &scope),
-        )
-        .unwrap();
+        let request = drive(&files, e.prepare(vec![], &scope)).unwrap();
         let (ca, key) = identity::test_util::ca();
         e.set_peer_trust_roots(vec![ca.der().to_vec()]).unwrap();
         for case in ["san", "lifetime", "usage", "id", "key", "cluster", "trust"] {
@@ -1261,9 +1235,7 @@ mod tests {
                 response.cluster = ClusterId(NODE.into());
             }
             if case == "key" {
-                let other = e
-                    .request(&e.generate().unwrap(), vec![], NonZeroU32::new(4).unwrap())
-                    .unwrap();
+                let other = e.request(&e.generate().unwrap(), vec![]).unwrap();
                 response.certificate_chain =
                     issue(&env, &other, &ca, &key, |_| {}).certificate_chain;
             }
@@ -1280,7 +1252,7 @@ mod tests {
         sim.write_file(Path::new("/private/pending.json"), b"{}")
             .unwrap();
         assert!(
-            matches!(drive(&files, e.prepare(vec![], NonZeroU32::new(4).unwrap(), &scope)), Err(error) if error == Error::CorruptRecord.into())
+            matches!(drive(&files, e.prepare(vec![], &scope)), Err(error) if error == Error::CorruptRecord.into())
         );
         for invalid in [b"".as_slice(), b"a b", b"\xff", b"token\r\nheader"] {
             assert!(matches!(token(invalid), Err(Error::Unauthorized)));
@@ -1296,21 +1268,13 @@ mod tests {
         let (ca, key) = identity::test_util::ca();
         let roots = vec![ca.der().to_vec()];
         e.set_peer_trust_roots(roots.clone()).unwrap();
-        let first = drive(
-            &files,
-            e.prepare(vec![], NonZeroU32::new(4).unwrap(), &scope),
-        )
-        .unwrap();
+        let first = drive(&files, e.prepare(vec![], &scope)).unwrap();
         let prior = drive(
             &files,
             e.accept_response(issue(&env, &first, &ca, &key, |_| {}), &scope),
         )
         .unwrap();
-        let request = drive(
-            &files,
-            e.prepare(vec![], NonZeroU32::new(4).unwrap(), &scope),
-        )
-        .unwrap();
+        let request = drive(&files, e.prepare(vec![], &scope)).unwrap();
         let committed = sim.read_file(Path::new("/private/identity.json")).unwrap();
         let pending = sim.read_file(Path::new("/private/pending.json")).unwrap();
         for case in ["key-cert-sign", "ca", "missing-usage", "future", "expired"] {
@@ -1418,11 +1382,7 @@ mod tests {
             let (ca, key) = identity::test_util::ca();
             let roots = vec![ca.der().to_vec()];
             e.set_peer_trust_roots(roots.clone()).unwrap();
-            let first = drive(
-                &files,
-                e.prepare(vec![], NonZeroU32::new(4).unwrap(), &scope),
-            )
-            .unwrap();
+            let first = drive(&files, e.prepare(vec![], &scope)).unwrap();
             drive(
                 &files,
                 e.accept_response(issue(&env, &first, &ca, &key, |_| {}), &scope),
@@ -1454,11 +1414,7 @@ mod tests {
             );
 
             // Enrolling again replaces it with a current-schema identity.
-            let request = drive(
-                &files,
-                e.prepare(vec![], NonZeroU32::new(4).unwrap(), &scope),
-            )
-            .unwrap();
+            let request = drive(&files, e.prepare(vec![], &scope)).unwrap();
             let accepted = drive(
                 &files,
                 e.accept_response(issue(&env, &request, &ca, &key, |_| {}), &scope),
@@ -1504,11 +1460,7 @@ mod tests {
             let (files, e, scope) = fixture(&env);
             let (ca, key) = identity::test_util::ca();
             e.set_peer_trust_roots(vec![ca.der().to_vec()]).unwrap();
-            let first = drive(
-                &files,
-                e.prepare(vec![], NonZeroU32::new(4).unwrap(), &scope),
-            )
-            .unwrap();
+            let first = drive(&files, e.prepare(vec![], &scope)).unwrap();
             drive(
                 &files,
                 e.accept_response(issue(&env, &first, &ca, &key, |_| {}), &scope),
@@ -1532,11 +1484,7 @@ mod tests {
                 }
                 _ => unreachable!(),
             };
-            let request = drive(
-                &files,
-                e.prepare(vec![], NonZeroU32::new(4).unwrap(), &scope),
-            )
-            .unwrap();
+            let request = drive(&files, e.prepare(vec![], &scope)).unwrap();
             let expected: Failure = match case {
                 "invalid-node" => Error::Wire(wire::Error::InvalidRequest).into(),
                 "invalid-base64" => Error::CorruptRecord.into(),
@@ -1574,21 +1522,13 @@ mod tests {
         let (ca, key) = identity::test_util::ca();
         let good = vec![ca.der().to_vec()];
         e.set_peer_trust_roots(good.clone()).unwrap();
-        let first = drive(
-            &files,
-            e.prepare(vec![], NonZeroU32::new(4).unwrap(), &scope),
-        )
-        .unwrap();
+        let first = drive(&files, e.prepare(vec![], &scope)).unwrap();
         let prior = drive(
             &files,
             e.accept_response(issue(&env, &first, &ca, &key, |_| {}), &scope),
         )
         .unwrap();
-        let request = drive(
-            &files,
-            e.prepare(vec![], NonZeroU32::new(4).unwrap(), &scope),
-        )
-        .unwrap();
+        let request = drive(&files, e.prepare(vec![], &scope)).unwrap();
         let response = issue(&env, &request, &ca, &key, |_| {});
         let committed = sim.read_file(Path::new("/private/identity.json")).unwrap();
         let pending = sim.read_file(Path::new("/private/pending.json")).unwrap();
@@ -1674,21 +1614,13 @@ mod tests {
         let (ca, key) = identity::test_util::ca();
         let good = vec![ca.der().to_vec()];
         e.set_peer_trust_roots(good.clone()).unwrap();
-        let first = drive(
-            &files,
-            e.prepare(vec![], NonZeroU32::new(4).unwrap(), &scope),
-        )
-        .unwrap();
+        let first = drive(&files, e.prepare(vec![], &scope)).unwrap();
         let prior = drive(
             &files,
             e.accept_response(issue(&env, &first, &ca, &key, |_| {}), &scope),
         )
         .unwrap();
-        let request = drive(
-            &files,
-            e.prepare(vec![], NonZeroU32::new(4).unwrap(), &scope),
-        )
-        .unwrap();
+        let request = drive(&files, e.prepare(vec![], &scope)).unwrap();
         let committed = sim.read_file(Path::new("/private/identity.json")).unwrap();
         let pending = sim.read_file(Path::new("/private/pending.json")).unwrap();
         let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
@@ -1738,11 +1670,7 @@ mod tests {
             let sim = Simulation::new();
             let env = racer_io::Env::sim(&sim, racer_io::WorkerCtx::host());
             let (files, e, scope) = fixture(&env);
-            let request = drive(
-                &files,
-                e.prepare(vec![], NonZeroU32::new(4).unwrap(), &scope),
-            )
-            .unwrap();
+            let request = drive(&files, e.prepare(vec![], &scope)).unwrap();
             let (ca, key) = identity::test_util::ca();
             e.set_peer_trust_roots(vec![ca.der().to_vec()]).unwrap();
             match case {
@@ -1852,7 +1780,7 @@ mod tests {
         let env = racer_io::Env::sim(&sim, racer_io::WorkerCtx::host());
         let (files, e, scope) = fixture(&env);
         sim.inject("open", Fault::Delay(10)).unwrap();
-        let mut first = e.prepare(vec![], NonZeroU32::new(4).unwrap(), &scope);
+        let mut first = e.prepare(vec![], &scope);
         assert!(
             first
                 .as_mut()
@@ -1861,16 +1789,12 @@ mod tests {
         );
         assert_eq!(files.next.get(), 1);
         assert!(
-            matches!(drive(&files, e.prepare(vec![], NonZeroU32::new(4).unwrap(), &scope)), Err(error) if error == racer_io::Error::Overloaded.into())
+            matches!(drive(&files, e.prepare(vec![], &scope)), Err(error) if error == racer_io::Error::Overloaded.into())
         );
         assert_eq!(files.next.get(), 1);
         drop(first);
         assert!(files.reactor.in_flight() > 0);
-        drive(
-            &files,
-            e.prepare(vec![], NonZeroU32::new(4).unwrap(), &scope),
-        )
-        .unwrap();
+        drive(&files, e.prepare(vec![], &scope)).unwrap();
         assert_eq!(files.next.get(), 2);
         assert_eq!(files.reactor.in_flight(), 0);
         scope.cancellation.cancel().unwrap();
@@ -1891,11 +1815,7 @@ mod tests {
         let env = racer_io::Env::sim(&sim, sim_env.clone());
         let sim_ctx = sim_env.clone();
         let (files, e, scope) = fixture(&env);
-        let request = drive(
-            &files,
-            e.prepare(vec![], NonZeroU32::new(4).unwrap(), &scope),
-        )
-        .unwrap();
+        let request = drive(&files, e.prepare(vec![], &scope)).unwrap();
         let (ca, key) = identity::test_util::ca();
         e.set_peer_trust_roots(vec![ca.der().to_vec()]).unwrap();
         let identity = drive(
@@ -1926,11 +1846,7 @@ mod tests {
         let sim = Simulation::new();
         let env = racer_io::Env::sim(&sim, racer_io::WorkerCtx::host());
         let (files, e, scope) = fixture(&env);
-        drive(
-            &files,
-            e.prepare(vec![], NonZeroU32::new(4).unwrap(), &scope),
-        )
-        .unwrap();
+        drive(&files, e.prepare(vec![], &scope)).unwrap();
         sim.chmod(Path::new("/private"), 0o755).unwrap();
         assert!(
             matches!(drive(&files, e.load_identity(&scope)), Err(error) if error == secure::AccessError::PermissionDenied.into())

@@ -30,7 +30,6 @@ use crate::read::sealed::SealedReport;
 use crate::read::sealed::SealedTarget;
 use crate::runtime::RequestScope;
 use crate::security::OriginContext;
-use crate::store::holds::HoldEpoch;
 use flow_control::Window;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -492,7 +491,7 @@ pub(crate) enum DirectItem {
 
 /// One outstanding operation of the window, keyed by its [`EffectId`].
 enum Io {
-    /// Looking the page up in local memory (or its held disk copy).
+    /// Looking the page up in local memory.
     Probe(Operation<'static, Option<PageResult>>),
     /// A direct fill through the owning worker.
     Fetch(Operation<'static, PageResult>),
@@ -500,10 +499,6 @@ enum Io {
     FetchSealed(Operation<'static, Fetched>),
     /// A provider selection; its page arrives through the scheduler's fan-out.
     Select(Operation<'static, PageResult>),
-    /// Reserving this read's spill hold on a page.
-    Hold(PageNumber, Operation<'static, HoldEpoch>),
-    /// Filling a held page, which persists it under the hold.
-    SpillFill(Operation<'static, ()>),
 }
 
 /// A page the window holds under a handle until it is delivered or discarded.
@@ -542,7 +537,7 @@ pub struct RangeStreams {
     drivers: Rc<crate::drivers::DriverQueue>,
 }
 
-/// The body stays on the ingress reactor, including its delivery pipe leases.
+/// The body stays on the ingress reactor, including its delivery leases.
 /// ```compile_fail
 /// use racer::read::range_stream::RangeStream;
 /// fn send<T: Send>() {}
@@ -552,7 +547,7 @@ pub struct RangeStream {
     /// The opening worker's detached driver queue.
     drivers: Rc<crate::drivers::DriverQueue>,
 
-    /// The cache retains nothing: no peer selections and no spill holds.
+    /// The cache retains nothing: no peer selections.
     passthrough: bool,
 
     error: Option<Error>,
@@ -581,9 +576,6 @@ pub struct RangeStream {
 
     budget: PageBudget,
 
-    /// Spill pages past the window, 0 when the read does not spill.
-    spill: usize,
-
     /// The window machine, built on first use from the settings above.
     window: Option<win::ReadWindow>,
 
@@ -611,11 +603,6 @@ pub struct RangeStream {
     facts: win::Facts,
     /// The cursor and per-slot interest classes the latest exchange published.
     published: (u64, Vec<u8>),
-
-    /// Spill hold epochs by the window's epoch number.
-    epochs: BTreeMap<win::Epoch, HoldEpoch>,
-
-    next_epoch: win::Epoch,
 
     /// Failures without a core error, by page: the core sees them as `Internal`.
     failures: BTreeMap<u64, Error>,
@@ -691,7 +678,6 @@ impl RangeStreams {
             delivery: self.delivery.clone(),
             window_pages: self.window_pages,
             budget,
-            spill: 0,
             window: None,
             ids: EffectIds::new(),
             io: Vec::new(),
@@ -702,8 +688,6 @@ impl RangeStreams {
             filled: Vec::new(),
             facts: win::Facts::default(),
             published: (0, Vec::new()),
-            epochs: BTreeMap::new(),
-            next_epoch: 0,
             failures: BTreeMap::new(),
             sealed: None,
             terminated: false,
@@ -718,8 +702,8 @@ impl RangeStream {
     }
 
     /// Fetch every page directly through its owner's flight, for a cache that
-    /// retains nothing. Selections would ask providers for retained copies and
-    /// spill would hold pages on disk. Call before the subscription is configured.
+    /// retains nothing. Selections would ask providers for retained copies.
+    /// Call before the subscription is configured.
     pub(crate) fn set_passthrough(&mut self) {
         self.passthrough = true;
         self.window = None;
@@ -747,8 +731,6 @@ impl RangeStream {
         self.credits = Some(credits);
         self.lease = Some(lease);
         self.facts.leased = true;
-        let limit = self.directory.spill_config().range_spill_pages;
-        self.spill = if self.passthrough { 0 } else { limit };
         self.window = None;
         Ok(())
     }
@@ -777,7 +759,6 @@ impl RangeStream {
             window_pages: self.window_pages,
             sealed: self.sealed.is_some(),
             passthrough: self.passthrough,
-            spill: self.spill,
             budget: self.budget,
         };
         self.window
@@ -884,7 +865,7 @@ impl RangeStream {
     }
 
     /// Plan new work: refill the window within client credits, then direct
-    /// fills, selections and spill holds.
+    /// fills and selections.
     fn pump(&mut self, scope: &RequestScope) -> bool {
         let now = self.scope.clock().now();
         self.window();
@@ -915,7 +896,7 @@ impl RangeStream {
             return;
         };
         let mut effects = std::mem::take(&mut self.effects);
-        if window.on(input, live, &mut self.ids, &mut effects).is_err() {
+        if window.on(input, live, &mut effects).is_err() {
             // A completion the window no longer waits for: drop its page.
             if let win::Input::Probed { id, .. } | win::Input::Fetched { id, .. } = input {
                 self.pages.remove(&id);
@@ -929,8 +910,8 @@ impl RangeStream {
     fn apply(&mut self, effects: &mut Vec<win::Effect>, scope: &RequestScope) {
         for effect in effects.drain(..) {
             match effect {
-                win::Effect::Probe { id, page, from } => {
-                    let probe = self.start_probe(PageNumber(page), from, scope);
+                win::Effect::Probe { id, page } => {
+                    let probe = self.start_probe(PageNumber(page), scope);
                     self.io.push((id, Io::Probe(probe)));
                 }
                 win::Effect::Fetch {
@@ -946,27 +927,6 @@ impl RangeStream {
                     pages: _,
                     budget,
                 } => self.start_selection(id, intervals, budget.build(), scope),
-                win::Effect::Hold { id, page, hold } => self.start_hold(id, page, hold, scope),
-                win::Effect::SpillFill { id, page } => {
-                    let fill = self.start_spill_fill(PageNumber(page));
-                    self.io.push((id, Io::SpillFill(fill)));
-                }
-                win::Effect::Release(pages) => {
-                    let pages = pages
-                        .into_iter()
-                        .filter_map(|(number, epoch)| {
-                            Some((PageNumber(number), self.epochs.remove(&epoch)?))
-                        })
-                        .collect::<Vec<_>>();
-                    if !pages.is_empty() {
-                        self.directory.release_read_pages(
-                            &self.drivers,
-                            &self.metadata.version,
-                            pages,
-                            self.scope.request,
-                        );
-                    }
-                }
                 win::Effect::Discard(handle) => {
                     self.pages.remove(&handle);
                 }
@@ -991,44 +951,20 @@ impl RangeStream {
 
     /// Probe a page entering the window. A sealed read probes live plaintext
     /// only: cached or disk ciphertext is then fetched sealed, so the GPU
-    /// rather than the CPU decrypts it. A spilled page is read back from
-    /// memory or its held disk copy, after its spill fill when one is running;
-    /// if that fails the page is fetched normally.
+    /// rather than the CPU decrypts it.
     fn start_probe(
         &mut self,
         number: PageNumber,
-        from: win::ProbeFrom,
         scope: &RequestScope,
     ) -> Operation<'static, Option<PageResult>> {
         let page = self.page_id(number);
         let directory = self.directory.clone();
         let mut scope = scope.clone();
         scope.ahead = self.ahead(number);
-        match from {
-            win::ProbeFrom::Memory if self.sealed.is_some() => {
-                Box::pin(async move { directory.cached_page(page, &scope).await })
-            }
-            win::ProbeFrom::Memory => {
-                Box::pin(async move { directory.local_page(page, &scope).await })
-            }
-            win::ProbeFrom::Held { after } => {
-                let warming = after.and_then(|fill| {
-                    let index = self.io.iter().position(|(id, _)| *id == fill)?;
-                    let (_, Io::SpillFill(warming)) = self.io.swap_remove(index) else {
-                        unreachable!("a spill fill id names a spill fill");
-                    };
-                    // The window ignores the moved fill's completion; settle it now.
-                    self.inputs
-                        .push_back(win::Input::SpillFilled { id: fill, ok: true });
-                    Some(warming)
-                });
-                Box::pin(async move {
-                    if let Some(warming) = warming {
-                        warming.await?;
-                    }
-                    directory.held_page(page, &scope).await.map(Some)
-                })
-            }
+        if self.sealed.is_some() {
+            Box::pin(async move { directory.cached_page(page, &scope).await })
+        } else {
+            Box::pin(async move { directory.local_page(page, &scope).await })
         }
     }
 
@@ -1142,45 +1078,6 @@ impl RangeStream {
         }
     }
 
-    /// Reserve this read's spill hold on a page past the window, for at most
-    /// `hold` and never past the read's own deadline.
-    fn start_hold(&mut self, id: EffectId, number: u64, hold: Duration, scope: &RequestScope) {
-        let remaining = scope
-            .deadline
-            .0
-            .saturating_duration_since(scope.clock().now());
-        let Some(until) = scope.clock().wall_now().checked_add(hold.min(remaining)) else {
-            self.inputs.push_back(win::Input::Held {
-                id,
-                result: Err(read::Error::InvalidRequest),
-            });
-            return;
-        };
-        let directory = self.directory.clone();
-        let page = self.page_id(PageNumber(number));
-        let scope = scope.clone();
-        self.io.push((
-            id,
-            Io::Hold(
-                PageNumber(number),
-                Box::pin(async move { directory.hold_read_page(&page, until, &scope).await }),
-            ),
-        ));
-    }
-
-    fn start_spill_fill(&self, number: PageNumber) -> Operation<'static, ()> {
-        match self.directory.start_spill_page(
-            self.page_id(number),
-            self.metadata.immutable(),
-            self.membership.clone(),
-            &self.context,
-            &self.operation_scope(),
-        ) {
-            Ok(operation) => operation,
-            Err(error) => Box::pin(async move { Err(error) }),
-        }
-    }
-
     /// The core error for a page failure. Errors without a core counterpart
     /// reach the window as `Internal` and are restored when the page fails the
     /// read.
@@ -1241,29 +1138,6 @@ impl RangeStream {
                         id,
                         ok: result.is_ok(),
                         started: true,
-                    }),
-                },
-                Io::Hold(number, hold) => match hold.as_mut().poll(cx) {
-                    Poll::Pending => None,
-                    Poll::Ready(result) => {
-                        let _ = number;
-                        Some(win::Input::Held {
-                            id,
-                            result: result
-                                .map(|epoch| {
-                                    self.next_epoch += 1;
-                                    self.epochs.insert(self.next_epoch, epoch);
-                                    self.next_epoch
-                                })
-                                .map_err(|_| read::Error::Unavailable),
-                        })
-                    }
-                },
-                Io::SpillFill(fill) => match fill.as_mut().poll(cx) {
-                    Poll::Pending => None,
-                    Poll::Ready(result) => Some(win::Input::SpillFilled {
-                        id,
-                        ok: result.is_ok(),
                     }),
                 },
             };
@@ -1353,7 +1227,6 @@ impl RangeStream {
                     handle,
                 },
                 true,
-                &mut self.ids,
                 &mut effects,
             );
             let accepted = !effects[discarded..].contains(&win::Effect::Discard(handle));
@@ -1454,8 +1327,7 @@ impl RangeStream {
         })
     }
 
-    /// End the read: the window releases every hold it owns, pending holds are
-    /// released by detached tasks once applied, and all other work is dropped.
+    /// End the read and drop all its work.
     fn terminate(&mut self) {
         if let Some(window) = self.window.as_mut() {
             let mut effects = std::mem::take(&mut self.effects);
@@ -1464,25 +1336,7 @@ impl RangeStream {
             self.apply(&mut effects, &scope);
             self.effects = effects;
         }
-        for (_, operation) in self.io.drain(..) {
-            let Io::Hold(number, holding) = operation else {
-                continue;
-            };
-            // A pending hold may still be applied; its completion fence says so.
-            let Ok(permit) = self.drivers.reserve() else {
-                continue;
-            };
-            let drivers = self.drivers.clone();
-            let directory = self.directory.clone();
-            let version = self.metadata.version.clone();
-            let request = self.scope.request;
-            permit.submit_detached(Box::pin(async move {
-                if let Ok(epoch) = holding.await {
-                    directory.release_read_pages(&drivers, &version, [(number, epoch)], request);
-                }
-                Ok::<(), Error>(())
-            }));
-        }
+        self.io.clear();
         self.terminated = true;
         self.pages.clear();
         self.inputs.clear();
@@ -1555,8 +1409,7 @@ impl RangeStream {
         }
     }
 
-    /// Account one page as handed to the client. The window released its
-    /// spill hold.
+    /// Account one page as handed to the client.
     fn issue(&mut self, number: PageNumber) -> Result<()> {
         self.credits
             .as_mut()
@@ -1823,7 +1676,6 @@ pub(super) mod tests {
     use super::*;
     use crate::admission::AdmissionPolicy;
     use crate::admission::ResourceClass;
-    use crate::http::new_pipe_pool;
     use crate::model::ByteRange;
     use crate::model::CacheKey;
     use crate::model::ExpiresAt;
@@ -1840,7 +1692,6 @@ pub(super) mod tests {
 
     struct Fixture {
         admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
-        pipes: Rc<flow_control::PipePool<AdmissionPolicy>>,
         streams: RangeStreams,
     }
 
@@ -1848,7 +1699,6 @@ pub(super) mod tests {
         fn new(env: &racer_io::Env, limits: crate::config::Limits, capacity: usize) -> Self {
             let admission = Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(limits)));
             let reactor = Rc::new(Reactor::new(admission.clone(), env));
-            let pipes = Rc::new(new_pipe_pool(admission.clone(), reactor.sim_os()));
             let directory = std::rc::Rc::new(
                 WorkerDirectory::new(
                     Arc::new(WorkerMap::new(vec![WorkerId(0)]).unwrap()),
@@ -1864,11 +1714,7 @@ pub(super) mod tests {
                 capacity,
                 std::rc::Rc::new(crate::drivers::DriverQueue::new(1024)),
             );
-            Self {
-                admission,
-                pipes,
-                streams,
-            }
+            Self { admission, streams }
         }
 
         fn open(
@@ -2303,103 +2149,10 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn later_page_pipe_wait_survives_temporary_polls_and_cleans_up() {
-        use crate::test_support::WakeCounter;
-        let env = racer_io::Env::host();
-        {
-            for mode in ["release", "cancel", "drop"] {
-                let mut limits = crate::test_support::cluster::config(false).limits;
-                limits.pipes = std::num::NonZeroUsize::new(1).unwrap();
-                let f = Fixture::new(&env, limits, 2);
-                let admission = &f.admission;
-                let pipes = &f.pipes;
-                let metadata = metadata();
-                let scope = RequestScope::host(
-                    RequestId([8; 16]),
-                    Instant::now() + Duration::from_secs(60),
-                )
-                .unwrap();
-                let range = ByteRange::From(PAGE_BYTES - 1)
-                    .resolve(metadata.length)
-                    .unwrap();
-                let mut stream = f.open(&metadata, range, scope.clone());
-                stream.configure_subscription(2, PAGE_BYTES).unwrap();
-                for number in 0..2 {
-                    stream.inject(TestSlot::Ready(Ok(page_result(
-                        admission, &metadata, number,
-                    ))));
-                }
-                let first = futures::executor::block_on(stream.next_slice())
-                    .unwrap()
-                    .unwrap();
-                assert_eq!(first.slice().page, PageNumber(0));
-                drop(first);
-                let held = pipes.acquire().unwrap();
-                let baseline = admission.used(ResourceClass::RequestContext);
-                let wakes = Arc::new(WakeCounter::default());
-                let waker = std::task::Waker::from(wakes.clone());
-                let mut cx = Context::from_waker(&waker);
-                let mut next = stream.next_slice();
-                let Poll::Ready(Ok(Some(second))) = next.as_mut().poll(&mut cx) else {
-                    panic!("pipe exhaustion must not block page delivery")
-                };
-                assert_eq!(second.slice().page, PageNumber(1));
-                drop(next);
-                stream
-                    .release_page(PageNumber(1), second.slice().length)
-                    .unwrap();
-                let waiting = admission.used(ResourceClass::RequestContext);
-                assert!(
-                    waiting == baseline,
-                    "direct delivery needs no FIFO pipe admission"
-                );
-                stream.release_page(PageNumber(0), 1).unwrap();
-                for _ in 0..3 {
-                    assert!(matches!(
-                        stream.next_slice().as_mut().poll(&mut cx),
-                        Poll::Ready(Ok(None))
-                    ));
-                    assert_eq!(admission.used(ResourceClass::RequestContext), waiting);
-                }
-                let before = wakes.count();
-                match mode {
-                    "release" => {
-                        drop(held);
-                        assert!(
-                            wakes.count() == before,
-                            "direct delivery does not register a pipe waiter"
-                        );
-                        let reader = second;
-                        assert_eq!(reader.slice().page, PageNumber(1));
-                        drop(reader);
-                        assert_eq!(admission.used(ResourceClass::RequestContext), baseline);
-                        drop(stream);
-                    }
-                    "cancel" => {
-                        scope.cancel().unwrap();
-                        assert!(wakes.count() == before);
-                        assert!(matches!(
-                            stream.next_slice().as_mut().poll(&mut cx),
-                            Poll::Ready(Ok(None))
-                        ));
-                        assert!(stream.terminated);
-                        drop(second);
-                        drop((stream, held));
-                    }
-                    _ => drop((second, stream, held)),
-                }
-                assert_eq!(admission.used(ResourceClass::RequestContext), baseline);
-                assert_eq!(admission.used(ResourceClass::Plaintext), 0);
-                assert_eq!(admission.used(ResourceClass::Ciphertext), 0);
-            }
-        }
-    }
-    #[test]
-    fn credit_starved_stream_never_holds_pipe_and_cancel_detaches_demand() {
+    fn credit_starved_stream_cancel_detaches_demand() {
         let env = racer_io::Env::host();
         let f = Fixture::new(&env, crate::test_support::cluster::config(false).limits, 1);
         let admission = &f.admission;
-        let pipes = &f.pipes;
         let directory = &f.streams.directory;
         let metadata = metadata();
         let range = ByteRange::From(0).resolve(metadata.length).unwrap();
@@ -2417,7 +2170,6 @@ pub(super) mod tests {
         assert!(stream.next_slice().as_mut().poll(&mut cx).is_pending());
         assert_eq!(stream.slot_count(), 0, "no credit admits no window page");
         drop(first);
-        assert_eq!(pipes.idle_count(), 0, "no pipe was even allocated");
         assert!(matches!(
             directory.subscriptions.open(metadata.version.clone()),
             Err(Error::Overloaded)
@@ -3022,31 +2774,9 @@ pub(super) mod tests {
         }
     }
     #[test]
-    fn spill_stays_off_by_default() {
+    fn passthrough_stream_issues_no_selection() {
         let env = racer_io::Env::host();
         let f = Fixture::new(&env, crate::test_support::cluster::config(false).limits, 4);
-        let mut metadata = metadata();
-        metadata.length = 4 * PAGE_BYTES;
-        let mut stream = f.open(
-            &metadata,
-            ByteRange::From(0).resolve(metadata.length).unwrap(),
-            RequestScope::host(RequestId([2; 16]), Instant::now() + Duration::from_secs(60))
-                .unwrap(),
-        );
-        stream.configure_subscription(4, 4 * PAGE_BYTES).unwrap();
-        assert_eq!(stream.spill, 0);
-    }
-    #[test]
-    fn passthrough_stream_issues_no_selection_and_never_spills() {
-        let env = racer_io::Env::host();
-        let f = Fixture::new(&env, crate::test_support::cluster::config(false).limits, 4);
-        f.streams
-            .directory
-            .configure_spill(crate::read::spill::Config {
-                range_spill_pages: 4,
-                ..Default::default()
-            })
-            .unwrap();
         let mut metadata = metadata();
         metadata.length = 4 * PAGE_BYTES;
         for passthrough in [false, true] {
@@ -3060,7 +2790,6 @@ pub(super) mod tests {
                 stream.set_passthrough();
             }
             stream.configure_subscription(4, 4 * PAGE_BYTES).unwrap();
-            assert_eq!(stream.spill == 0, passthrough);
             for _ in 0..4 {
                 stream.inject(TestSlot::Missing { select: true });
             }
