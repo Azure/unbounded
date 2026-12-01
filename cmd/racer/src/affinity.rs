@@ -474,9 +474,8 @@ pub fn place_exact(
     Ok(placements)
 }
 
-/// Helpers per active node: one each, then the rest in proportion to lane
-/// counts using largest remainders. None when there are fewer helpers than
-/// nodes with lanes.
+/// Helpers per active node: proportional to lane counts, with at least one
+/// helper per node. None when there are fewer helpers than nodes with lanes.
 fn allocate_helpers(lanes: &[usize], helpers: usize) -> Option<Vec<usize>> {
     if lanes.is_empty() || helpers < lanes.len() {
         return None;
@@ -485,20 +484,36 @@ fn allocate_helpers(lanes: &[usize], helpers: usize) -> Option<Vec<usize>> {
     if total == 0 {
         return None;
     }
-    let extra = helpers - lanes.len();
-    let mut counts = vec![1usize; lanes.len()];
-    let mut added = 0usize;
-    let mut remainders = Vec::with_capacity(lanes.len());
-    for (index, &node_lanes) in lanes.iter().enumerate() {
-        let scaled = extra * node_lanes;
-        let share = scaled / total;
-        counts[index] += share;
-        added += share;
-        remainders.push((scaled % total, index));
+    let mut counts = lanes
+        .iter()
+        .map(|&node_lanes| helpers * node_lanes / total)
+        .collect::<Vec<_>>();
+    let mut assigned = counts.iter().sum::<usize>();
+    for count in &mut counts {
+        if *count == 0 {
+            *count = 1;
+            assigned += 1;
+        }
     }
-    remainders.sort_by_key(|&(remainder, index)| (std::cmp::Reverse(remainder), index));
-    for &(_, index) in remainders.iter().take(extra - added) {
-        counts[index] += 1;
+    // A one-helper floor can raise the total above the requested count. Take
+    // the excess back from the largest pools, preserving at least one each.
+    while assigned > helpers {
+        let index = (0..counts.len())
+            .filter(|&index| counts[index] > 1)
+            .max_by_key(|&index| counts[index])?;
+        counts[index] -= 1;
+        assigned -= 1;
+    }
+    if assigned < helpers {
+        let mut remainders = lanes
+            .iter()
+            .enumerate()
+            .map(|(index, &node_lanes)| ((helpers * node_lanes) % total, index))
+            .collect::<Vec<_>>();
+        remainders.sort_by_key(|&(remainder, index)| (std::cmp::Reverse(remainder), index));
+        for &(_, index) in remainders.iter().take(helpers - assigned) {
+            counts[index] += 1;
+        }
     }
     Some(counts)
 }
