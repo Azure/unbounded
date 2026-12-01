@@ -2756,7 +2756,7 @@ impl Application {
     /// Allocate paired worker resources once before building service lanes.
     /// With a plan, crypto helpers on one NUMA node share their queued jobs.
     fn prepare_workers(&self, plan: Option<&AffinityPlan>) -> Result<()> {
-        let resources = crate::worker::Resources::new(
+        let mut resources = crate::worker::Resources::new(
             self.limits.clone(),
             self.node
                 .metrics
@@ -2767,6 +2767,7 @@ impl Application {
             self.ctx.clone(),
         )?;
         if let Some(plan) = plan {
+            resources = resources.with_iowq(plan)?;
             resources.share_crypto(plan.crypto_share_keys())?;
         }
         self.resources

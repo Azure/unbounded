@@ -45,6 +45,8 @@ pub struct Reactor<S: Scope> {
 
     queue_entries: usize,
 
+    iowq: Option<crate::ring::IowqConfig>,
+
     io: OnceCell<crate::Reactor>,
 
     /// The kernel reactor runs on host time while scopes use a simulated
@@ -205,6 +207,7 @@ impl<S: Scope> Reactor<S> {
             rejection_observer: None,
             env: env.clone(),
             queue_entries,
+            iowq: None,
             io: OnceCell::new(),
             foreign_clock: Cell::new(false),
             stopped: Cell::new(false),
@@ -213,6 +216,22 @@ impl<S: Scope> Reactor<S> {
             parked: RefCell::new(Vec::new()),
             reserved: RefCell::default(),
         }
+    }
+
+    /// Configure this owning thread's shared io-wq pool at initialization.
+    /// Call before init; generic reactors leave the thread's policy unchanged.
+    pub fn with_iowq(mut self, config: crate::ring::IowqConfig) -> Self {
+        assert!(
+            self.io.get().is_none(),
+            "set io-wq policy before reactor init"
+        );
+        self.iowq = Some(config);
+        self
+    }
+
+    /// io-wq setup facts after init, absent for unconfigured or simulated rings.
+    pub fn iowq_state(&self) -> Option<crate::ring::IowqState> {
+        self.io.get().and_then(crate::Reactor::iowq_state)
     }
 
     /// Observe rejected submissions only, without changing the returned error.
@@ -255,12 +274,17 @@ impl<S: Scope> Reactor<S> {
         } else {
             ctx
         };
-        let io = crate::Reactor::new(driver, Config::new(entries), ctx).map_err(
-            |error| match error {
-                Error::InvalidConfiguration | Error::Overloaded => error,
-                _ => Error::Io,
-            },
-        )?;
+        let io = match &self.iowq {
+            Some(iowq) => crate::Reactor::new_with_iowq(driver, Config::new(entries), ctx, iowq),
+            None => crate::Reactor::new(driver, Config::new(entries), ctx),
+        }
+        .map_err(|error| match error {
+            Error::InvalidConfiguration | Error::Overloaded => error,
+            // Policy registration failures must retain their errno for startup
+            // diagnostics. Only EINVAL/EOPNOTSUPP were downgraded by io-wq setup.
+            Error::Os(_) if self.iowq.is_some() => error,
+            _ => Error::Io,
+        })?;
         Ok(self.io.get_or_init(|| io))
     }
 
