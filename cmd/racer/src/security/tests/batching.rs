@@ -564,6 +564,35 @@ fn idle_helpers_reuse_recent_helper_and_expand_only_one_wake_at_a_time() {
 }
 
 #[test]
+fn noop_poll_does_not_hide_idle_helper_from_registered_driver() {
+    let mut f = Fixture::new(1);
+    let driver = Arc::new(WakeCounter::default());
+    f.engine.register_driver(&Waker::from(driver.clone()));
+    f.engine
+        .poll_budgeted(&mut Context::from_waker(Waker::noop()), 1)
+        .unwrap();
+    assert_eq!(driver.count(), 0, "an empty poll leaves the driver asleep");
+    let mut cx = Context::from_waker(Waker::noop());
+    let turn = f.client.begin_turn();
+    let mut future = f.client.execute(f.input(5, "ok"), f.key(), &f.scope);
+    assert!(future.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(driver.count(), 0, "batching defers the wake to turn end");
+    drop(turn);
+    assert_eq!(
+        driver.count(),
+        1,
+        "one submission wakes the registered driver"
+    );
+    f.engine.poll_budgeted(&mut cx, 1).unwrap();
+    f.client.poll_budgeted(1).unwrap();
+    assert!(matches!(
+        future.as_mut().poll(&mut cx),
+        Poll::Ready(Ok(CryptoOutput::Decrypted(..)))
+    ));
+    assert_eq!(f.client.outstanding(), 0);
+}
+
+#[test]
 fn helper_direct_full_and_partial_ranges_keep_integrity_and_cancellation_semantics() {
     use std::os::unix::fs::FileExt;
     for full in [false, true] {

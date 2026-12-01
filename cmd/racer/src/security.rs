@@ -807,18 +807,38 @@ impl CryptoShare {
         self.drivers().retain(|(id, _)| *id != helper);
     }
     /// Wake one idle helper to help with backlog. Prefer the most recently
-    /// idle helper, keeping sparse demand on a smaller hot set. A dispatcher
-    /// wake (no `except`) may instead wake a registered driver when no helper
-    /// has advertised idleness yet; synthetic backlog expansion never does.
+    /// idle helper, keeping sparse demand on a smaller hot set. Wake its
+    /// registered driver as well as the waker of its last poll when they
+    /// differ, so a diagnostic or noop poll cannot hide the helper. A
+    /// dispatcher wake (no `except`) may instead wake a registered driver
+    /// when no helper has advertised idleness yet; synthetic backlog
+    /// expansion never does.
     fn wake_idle(&self, except: Option<usize>) {
-        let waker = {
+        let idle = {
             let mut idle = self.idle();
             idle.iter()
                 .rposition(|(idle, _)| Some(*idle) != except)
-                .map(|index| idle.swap_remove(index).1)
+                .map(|index| idle.swap_remove(index))
         };
-        if let Some(waker) = waker {
-            waker.wake();
+        if let Some((helper, waiter)) = idle {
+            // Clone the registered driver out before waking anything: never
+            // hold `idle` and `drivers` together, and never wake under a lock.
+            let driver = {
+                let drivers = self.drivers();
+                drivers
+                    .iter()
+                    .find(|(idle, _)| *idle == helper)
+                    .map(|(_, waker)| waker.clone())
+            };
+            match driver {
+                Some(driver) => {
+                    driver.wake_by_ref();
+                    if !driver.will_wake(&waiter) {
+                        waiter.wake();
+                    }
+                }
+                None => waiter.wake(),
+            }
             return;
         }
         if except.is_none() {
