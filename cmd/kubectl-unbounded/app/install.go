@@ -154,10 +154,9 @@ func (h *installHandler) execute(ctx context.Context) error {
 		return err
 	}
 
-	// CRDs are installed and upgraded by the operator itself at startup
-	// (cmd/unbounded-operator/internal/operator/bootstrap.go). install only
-	// bootstraps the operator; applying the operator manifests and waiting for
-	// its rollout is enough, because the operator becomes Ready only after it
+	// CRDs are installed and upgraded by the operator itself at startup. install
+	// only bootstraps the operator; applying the operator manifests and waiting
+	// for its rollout is enough, because the operator becomes Ready only after it
 	// has established the CRDs.
 	if err := h.prepareOperatorRepair(ctx); err != nil {
 		return err

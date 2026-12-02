@@ -524,9 +524,9 @@ func reconcile(t *testing.T, env *component.Env, sites []unboundedv1alpha3.Site)
 //
 // The metalman RBAC that also ships in the machina manifest set must not appear
 // here: the metalman component owns and applies it. The reaper gates its
-// migration on the controller Deployment's config-hash annotation
-// (cmd/unbounded-operator/internal/operator/migrate.go), so an object or annotation silently
-// appearing, disappearing or being renamed here breaks the upgrade path.
+// migration on the controller Deployment's config-hash annotation, so an
+// object or annotation silently appearing, disappearing or being renamed here
+// breaks the upgrade path.
 func TestPlanGolden(t *testing.T) {
 	env := &component.Env{
 		Client:    fake.NewClientBuilder().WithScheme(testScheme(t)).Build(),

@@ -10,8 +10,8 @@ installs the CRDs it owns. Its legacy reaper migrates state from the namespaces 
 - `main.go` - the `unbounded-operator` binary. It bootstraps the CRDs, then starts the CRD controller, gantry's
   registry auth reconciler, the Site reconciler and the legacy reaper. `--reap-legacy-resources=false`, or
   `UNBOUNDED_REAP_LEGACY_RESOURCES=false` without the flag, turns the reaper off.
-- `internal/operator/` - the Site reconciler and its component registry (`DefaultRegistry` in `reconciler.go`), the
-  CRD bootstrap and controller, and the legacy reaper (`migrate.go`).
+- `internal/operator/` - the Site reconciler and its component registry, the CRD bootstrap and controller, and the
+  legacy reaper.
 - `internal/component/` - the contract every component implements, `ClusterComponent` or `SiteComponent`, and the
   shared apply, status and watch machinery.
 - `internal/components/<name>/` - one package per component it installs. `internal/racer/workload` builds the racer
@@ -34,11 +34,11 @@ Other components and tests import these packages:
 
 - To add a component, implement `component.ClusterComponent` or `component.SiteComponent` under
   `internal/components/`, then add it to `DefaultRegistry`. Add its images to `componentImages` in
-  `internal/operator/imagecoverage_test.go`, which then checks that the deploy workflows build them and the release
+  `internal/operator`'s image coverage test, which then checks that the deploy workflows build them and the release
   BOM lists them. The nightly workflow's `component-images` job and its deploy job's rollout wait need entries too.
 - Write access to the overrides ConfigMap is equivalent to cluster-admin; see the `override` package comment.
 - The chart's startup probe must outlast `crds.BootstrapTimeout`, because the health server binds only after the CRD
-  bootstrap. `deploy/unbounded-operator/render_test.go` checks it.
+  bootstrap. `deploy/unbounded-operator`'s render test checks it.
 
 ## Building and testing
 

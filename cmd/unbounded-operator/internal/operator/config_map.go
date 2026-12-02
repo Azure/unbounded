@@ -15,7 +15,7 @@ import (
 // for the legacy reaper (see migrate.go).
 const deprecatedSiteLabelKey = component.DeprecatedSiteLabelKey
 
-// configMapPayloadHash forwards to confighash.Sum for the legacy
+// configMapPayloadHash hashes a ConfigMap's payload for the legacy
 // reaper (see migrate.go).
 func configMapPayloadHash(config *corev1.ConfigMap) string {
 	return confighash.Sum(config)

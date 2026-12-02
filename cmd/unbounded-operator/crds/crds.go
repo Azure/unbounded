@@ -11,8 +11,8 @@ import "time"
 
 // BootstrapTimeout bounds the complete CRD bootstrap, including manifest
 // applies and waiting for every CRD to be served by the apiserver. The operator
-// health server only binds after bootstrap, so the startupProbe budget in
-// deploy/unbounded-operator/chart/templates/04-deployment.yaml must exceed this timeout.
+// health server only binds after bootstrap, so the startupProbe budget in the
+// operator's Helm chart must exceed this timeout.
 const BootstrapTimeout = 4 * time.Minute
 
 // Names is the complete set of CRDs owned and bootstrapped by the

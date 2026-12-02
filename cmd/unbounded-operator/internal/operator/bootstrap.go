@@ -34,7 +34,7 @@ const (
 	crdEstablishedPoll = time.Second
 
 	// crdEstablishedTimeout preserves the full establishment window after the
-	// apply phase while crds.BootstrapTimeout bounds the complete operation.
+	// apply phase while the overall bootstrap timeout bounds the complete operation.
 	crdEstablishedTimeout = 2 * time.Minute
 )
 

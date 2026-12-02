@@ -71,6 +71,9 @@ Keep component code private by default. To share code, follow
   deliberate, it needs an exclusion in `.golangci.yaml` or the next `make fmt` will silently undo it.
   Exceptions are external contracts only, such as the GitHub Actions `cancelled()` expression and the
   `LICENCE` filename patterns in `hack/cmd/notice` that match upstream third-party files.
+- In comments and docs, say what code does, not where it lives. Don't cite file paths; they go stale when code moves.
+  Name another package's type or function only when the reader must act on it, such as adding a field or registering
+  a component. This covers committed text. When reporting findings, still cite `file:line`.
 
 ## Testing Standards
 

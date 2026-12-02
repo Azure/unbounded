@@ -19,7 +19,7 @@
 // publication, execution order) were tested only against a copy that could
 // drift from the original and did.
 //
-// Run via `go test -tags=e2e -run TestOverrides ./cmd/unbounded-operator/e2e/...`.
+// Run from this directory with `go test -tags=e2e -run TestOverrides .`.
 package operatore2e
 
 import (

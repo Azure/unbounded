@@ -10,7 +10,7 @@
 // real SiteController against a real API server, so it exercises informer sync,
 // RBAC, and list/get semantics the fake-client unit tests cannot.
 //
-// Run via `go test -tags=e2e -run TestSiteControllerPreservesSlicesDuringMigrationWindow ./cmd/unbounded-operator/e2e/...`.
+// Run from this directory with `go test -tags=e2e -run TestSiteControllerPreservesSlicesDuringMigrationWindow .`.
 package operatore2e
 
 import (

@@ -370,7 +370,7 @@ pub fn request<'a>(
     }
 }
 
-/// Match cmd/unbounded-operator/internal/components/racer/tls.go with fresh in-memory P-256 keys,
+/// Match the certificates the operator generates for racer, with fresh in-memory P-256 keys,
 /// distinct CA subjects, unconstrained signing CAs, and server-auth leaves.
 pub struct WeeklyCertificates {
     pub roots: Vec<rcgen::Certificate>,

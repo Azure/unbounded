@@ -46,7 +46,7 @@ REQUIRE_METALMAN="${REQUIRE_METALMAN:-true}"
 SITE_RESOURCE="sites.unbounded-cloud.io"
 KUBECTL=(kubectl --request-timeout=30s)
 
-# Deployment name pattern, from cmd/unbounded-operator/internal/components/metalman.
+# Deployment name pattern of the operator's metalman component.
 TARGET_PREFIX="deploy/metalman-controller-"
 
 # A Site with no components block, no spec, or `metalman: {}` is simply not

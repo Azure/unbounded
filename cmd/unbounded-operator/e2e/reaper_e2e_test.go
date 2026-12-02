@@ -7,7 +7,7 @@
 // unbounded-operator legacy reaper.
 //
 // It is guarded by `//go:build e2e` so the default `go test ./...` skips it.
-// Run via `go test -tags=e2e ./cmd/unbounded-operator/e2e/...`.
+// Run from this directory with `go test -tags=e2e .`.
 //
 // Rather than deploy the whole operator or net image (whose reconcilers would
 // apply workloads that cannot run in vanilla kind), the test drives the real
@@ -1177,7 +1177,7 @@ func repoRootFromWD(t *testing.T) string {
 		t.Fatalf("getwd: %v", err)
 	}
 
-	// cmd/unbounded-operator/e2e -> repo root
+	// The tests run three directories below the repository root.
 	return filepath.Dir(filepath.Dir(filepath.Dir(wd)))
 }
 
