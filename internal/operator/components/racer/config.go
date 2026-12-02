@@ -4,7 +4,6 @@
 package racer
 
 import (
-	_ "embed"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -15,16 +14,9 @@ import (
 	"strings"
 	"unicode"
 
+	manifests "github.com/Azure/unbounded/deploy/racer"
 	"github.com/Azure/unbounded/internal/racer/workload"
 )
-
-// dataplaneSettingsJSON is generated from the dataplane's configuration table
-// (cmd/racer/src/config/table.rs). Regenerate it with
-// `BLESS=1 cargo test -p racer config::tests::generated_reference_is_current`
-// in cmd/racer; that test fails when this file is stale.
-//
-//go:embed dataplane-settings.json
-var dataplaneSettingsJSON []byte
 
 // dataplaneSetting is one entry of the generated table.
 type dataplaneSetting struct {
@@ -51,15 +43,15 @@ type dataplaneSetting struct {
 	Retired bool `json:"retired"`
 }
 
-// dataplaneSettings indexes the generated table by name. The checks below
-// apply the same per-key rules the dataplane applies at startup, so a value
-// it would refuse fails the operator plan instead of rolling Pods into a
-// crash loop. Rules that need the node, such as whether its CPUs can run
+// dataplaneSettings indexes the generated table in deploy/racer by name. The
+// checks below apply the same per-key rules the dataplane applies at startup,
+// so a value it would refuse fails the operator plan instead of rolling Pods
+// into a crash loop. Rules that need the node, such as whether its CPUs can run
 // RACER_MAX_THREADS, are left to the dataplane.
 var dataplaneSettings = func() map[string]dataplaneSetting {
 	var list []dataplaneSetting
 
-	if err := json.Unmarshal(dataplaneSettingsJSON, &list); err != nil {
+	if err := json.Unmarshal(manifests.DataplaneSettingsJSON, &list); err != nil {
 		panic(fmt.Sprintf("parse dataplane-settings.json: %v", err))
 	}
 
