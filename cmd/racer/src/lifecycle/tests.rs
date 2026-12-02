@@ -401,13 +401,17 @@ fn helper_shutdown_deadline_is_diagnostic_not_detachment() {
     assert_eq!(control.result(), Err(Error::DeadlineExceeded));
 }
 
-/// Place one lane on an allowed CPU with a caller-selected thread budget.
+/// Place one lane on up to two allowed CPUs with a caller-selected thread budget.
 fn plan(max_threads: usize) -> Plan {
-    let cpu = *affinity::current_cpus().unwrap().first().unwrap();
+    let cpus = affinity::current_cpus()
+        .unwrap()
+        .into_iter()
+        .take(2)
+        .collect();
     Plan {
         lanes: vec![Lane {
             name: "generic-lane".into(),
-            cpu,
+            cpus,
         }],
         helpers: Vec::new(),
         max_threads,
@@ -416,7 +420,7 @@ fn plan(max_threads: usize) -> Plan {
 
 /// Construction policy and shared lifecycle instrumentation for a local service.
 struct Recipe {
-    cpu: usize,
+    cpus: BTreeSet<usize>,
 
     events: Arc<Mutex<Vec<&'static str>>>,
 
@@ -441,10 +445,7 @@ struct Local {
 impl Factory<TestScope> for Recipe {
     /// Verify affinity before constructing a thread-confined service.
     fn build_lane(&self, _: usize) -> Result<Box<dyn Service<TestScope>>> {
-        assert_eq!(
-            affinity::current_cpus().unwrap(),
-            BTreeSet::from([self.cpu])
-        );
+        assert_eq!(affinity::current_cpus().unwrap(), self.cpus);
         Ok(Box::new(Local {
             events: self.events.clone(),
             owner: Rc::new(thread::current().id()),
@@ -533,7 +534,7 @@ impl Service<TestScope> for Local {
 /// Create lifecycle instrumentation for the plan's coordinator lane.
 fn recipe(plan: &Plan) -> Recipe {
     Recipe {
-        cpu: plan.lanes[0].cpu,
+        cpus: plan.lanes[0].cpus.clone(),
         events: Arc::default(),
         stop: Arc::default(),
         drain_error: None,
@@ -586,7 +587,7 @@ fn plans_reject_invalid_links_and_count_external_caller() {
         invalid.max_threads = 3;
         invalid.helpers.push(Helper {
             name: "helper".into(),
-            cpu: plan.lanes[0].cpu,
+            cpus: plan.lanes[0].cpus.clone(),
             lanes,
         });
         assert_eq!(
@@ -600,7 +601,7 @@ fn plans_reject_invalid_links_and_count_external_caller() {
         if helper {
             invalid.helpers.push(Helper {
                 name: "bad\0helper".into(),
-                cpu: plan.lanes[0].cpu,
+                cpus: plan.lanes[0].cpus.clone(),
                 lanes: vec![0],
             });
         } else {
@@ -611,17 +612,38 @@ fn plans_reject_invalid_links_and_count_external_caller() {
             Err(Error::InvalidConfiguration)
         );
     }
-    let mut invalid = plan.clone();
-    invalid.lanes[0].cpu = usize::MAX;
-    assert_eq!(
-        Group::<TestScope>::new(invalid).validate(true),
-        Err(Error::InvalidConfiguration)
-    );
+    // Empty sets and CPUs outside the allowed set are rejected, even
+    // alongside allowed CPUs.
+    let outside = plan.lanes[0]
+        .cpus
+        .iter()
+        .copied()
+        .chain([usize::MAX])
+        .collect::<BTreeSet<_>>();
+    for cpus in [BTreeSet::new(), BTreeSet::from([usize::MAX]), outside] {
+        let mut invalid = plan.clone();
+        invalid.lanes[0].cpus = cpus.clone();
+        assert_eq!(
+            Group::<TestScope>::new(invalid).validate(true),
+            Err(Error::InvalidConfiguration)
+        );
+        let mut invalid = plan.clone();
+        invalid.max_threads = 3;
+        invalid.helpers.push(Helper {
+            name: "helper".into(),
+            cpus,
+            lanes: vec![0],
+        });
+        assert_eq!(
+            Group::<TestScope>::new(invalid).validate(true),
+            Err(Error::InvalidConfiguration)
+        );
+    }
     let mut invalid = plan.clone();
     invalid.max_threads = 3;
     let helper = Helper {
         name: "helper".into(),
-        cpu: plan.lanes[0].cpu,
+        cpus: plan.lanes[0].cpus.clone(),
         lanes: vec![0],
     };
     invalid.helpers = vec![helper.clone(), helper];
@@ -767,7 +789,7 @@ fn helper_independent_resources_fence_cooperatively_before_barrier_and_drop() {
     plan.lanes.push(plan.lanes[0].clone());
     plan.helpers.push(Helper {
         name: "independent-helpers".into(),
-        cpu: plan.lanes[0].cpu,
+        cpus: plan.lanes[0].cpus.clone(),
         lanes: vec![0, 1],
     });
     let mut group = Group::new(plan);
@@ -973,7 +995,7 @@ fn idle_group_sleeps_until_woken() {
     plan.lanes.push(plan.lanes[0].clone());
     plan.helpers.push(Helper {
         name: "idle-helpers".into(),
-        cpu: plan.lanes[0].cpu,
+        cpus: plan.lanes[0].cpus.clone(),
         lanes: vec![0, 1],
     });
     let polls = Arc::new(Polls::default());

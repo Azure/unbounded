@@ -47,11 +47,6 @@ pub fn set_cpus(cpus: &BTreeSet<usize>) -> Result<()> {
     Ok(())
 }
 
-/// Pin the calling thread to one logical CPU.
-pub fn pin_cpu(cpu: usize) -> Result<()> {
-    set_cpus(&BTreeSet::from([cpu]))
-}
-
 /// Encode a CPU set as a kernel affinity mask.
 fn mask_of(cpus: &BTreeSet<usize>) -> Result<Vec<usize>> {
     let max = *cpus.last().ok_or(Error::InvalidConfiguration)?;
@@ -95,12 +90,12 @@ mod tests {
     }
 
     #[test]
-    fn pinning_a_thread_restricts_and_restores_affinity() {
+    fn restricting_a_thread_to_a_set_applies_and_restores_affinity() {
         std::thread::spawn(|| {
             let original = current_cpus().unwrap();
-            let first = *original.first().unwrap();
-            pin_cpu(first).unwrap();
-            assert_eq!(current_cpus().unwrap(), BTreeSet::from([first]));
+            let subset = original.iter().take(2).copied().collect::<BTreeSet<_>>();
+            set_cpus(&subset).unwrap();
+            assert_eq!(current_cpus().unwrap(), subset);
             set_cpus(&original).unwrap();
             assert_eq!(current_cpus().unwrap(), original);
         })

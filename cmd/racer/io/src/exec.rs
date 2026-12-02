@@ -7,7 +7,7 @@
 //!
 //! Every thread is a [`Role`]: [`Role::step`] does a bounded amount of
 //! nonblocking work and reports when it next needs to run. Production runs a
-//! role on its own pinned thread with [`run`]; a deterministic test steps many
+//! role on its own thread with [`run`]; a deterministic test steps many
 //! roles on one thread and advances virtual time itself.
 use crate::{
     Result,

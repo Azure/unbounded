@@ -178,7 +178,7 @@ func TestConfigValidation(t *testing.T) {
 	}
 }
 
-func TestDaemonSetRequestsMemoryWithoutLimit(t *testing.T) {
+func TestDaemonSetRequestsMemoryAndCPUWithoutLimit(t *testing.T) {
 	ds, err := DaemonSet(testConfig())
 	if err != nil {
 		t.Fatal(err)
@@ -187,6 +187,10 @@ func TestDaemonSetRequestsMemoryWithoutLimit(t *testing.T) {
 	resources := ds.Spec.Template.Spec.Containers[0].Resources
 	if got := resources.Requests.Memory().String(); got != DataplaneMemoryRequest {
 		t.Fatalf("memory request = %q, want %q", got, DataplaneMemoryRequest)
+	}
+
+	if got := resources.Requests.Cpu().String(); got != DataplaneCPURequest {
+		t.Fatalf("cpu request = %q, want %q", got, DataplaneCPURequest)
 	}
 
 	if len(resources.Limits) != 0 {

@@ -53,6 +53,7 @@ func TestDataplaneDefaultResources(t *testing.T) {
 
 		c := dataplaneContainer(t, env)
 		requireQuantity(t, "1Gi", c.Resources.Requests, corev1.ResourceMemory)
+		requireQuantity(t, "100m", c.Resources.Requests, corev1.ResourceCPU)
 		require.Empty(t, c.Resources.Limits, "pass %d: dataplane must have no limits by default", pass)
 	}
 }
