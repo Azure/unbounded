@@ -6,11 +6,11 @@ package operator
 import (
 	"github.com/prometheus/client_golang/prometheus"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
-
-	"github.com/Azure/unbounded/internal/net/metrics"
 )
 
 const operatorNamespace = "unbounded_cni_controller"
+
+var crdEnsureDurationBuckets = prometheus.ExponentialBuckets(0.005, 3, 13)
 
 // CRD management metrics.
 var (
@@ -18,7 +18,7 @@ var (
 		Namespace: operatorNamespace,
 		Name:      "crd_ensure_duration_seconds",
 		Help:      "Duration of CRD ensure operations in seconds.",
-		Buckets:   metrics.DefaultDurationBuckets,
+		Buckets:   crdEnsureDurationBuckets,
 	}, []string{"crd"})
 
 	CRDEnsureErrors = prometheus.NewCounterVec(prometheus.CounterOpts{
