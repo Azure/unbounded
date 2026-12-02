@@ -149,8 +149,9 @@ func TestValidateKubeProxyImage(t *testing.T) {
 		{image: "myreg.example/kube-proxy:latest"},
 		{image: "myreg.example/kube-proxy@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"},
 		{image: `""`, want: "image is required"},
-		{image: "myreg.example/Kube-Proxy", want: "malformed name"},
-		{image: "myreg.example/kube-proxy:v1.34.2+k3s1", want: "malformed tag"},
+		{image: "myreg.example/Kube-Proxy", want: "repository name must be lowercase"},
+		{image: "myreg.example/kube-proxy:v1.34.2+k3s1", want: "invalid reference format"},
+		{image: "myreg.example/kube-proxy@sha256:0123456789abcdef0123456789abcdef", want: "invalid checksum digest length"},
 	}
 
 	for _, tc := range cases {

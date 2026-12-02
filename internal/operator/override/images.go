@@ -4,9 +4,12 @@
 package override
 
 import (
+	// reference.Parse accepts only digests whose hash is linked into the binary.
+	_ "crypto/sha256"
 	"fmt"
 	"strings"
 
+	"github.com/distribution/reference"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
 	netcontract "github.com/Azure/unbounded/cmd/net/contract"
@@ -48,15 +51,15 @@ func imageEntries(key string, doc Document) []SourcedEntry {
 }
 
 // validateKubeProxyImage checks the value images.kubeProxy passes to the
-// controller with the controller's own parser, so the two cannot disagree about
-// what a valid image is or whether it names a version.
+// controller with reference.Parse, the parser the controller uses, so the two
+// agree about what a valid image is.
 func validateKubeProxyImage(image string) []string {
 	if image == "" {
 		return []string{"image is required"}
 	}
 
-	if _, err := netcontract.ParseImageReference(image); err != nil {
-		return []string{err.Error()}
+	if _, err := reference.Parse(image); err != nil {
+		return []string{fmt.Sprintf("image reference %q: %v", image, err)}
 	}
 
 	return nil
