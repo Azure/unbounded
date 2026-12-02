@@ -142,13 +142,21 @@ func applyCRDsFromFS(ctx context.Context, logger logr.Logger, c client.Client, m
 				continue
 			}
 
+			name := obj.GetName()
+			start := time.Now()
+
 			applyCfg := client.ApplyConfigurationFromUnstructured(obj)
 			if err := c.Apply(ctx, applyCfg, client.FieldOwner(FieldOwner), client.ForceOwnership); err != nil {
-				return nil, fmt.Errorf("apply CRD %s: %w", obj.GetName(), err)
+				CRDEnsureDuration.WithLabelValues(name).Observe(time.Since(start).Seconds())
+				CRDEnsureErrors.WithLabelValues(name).Inc()
+
+				return nil, fmt.Errorf("apply CRD %s: %w", name, err)
 			}
 
-			logger.Info("applied CRD", "name", obj.GetName())
-			names = append(names, obj.GetName())
+			CRDEnsureDuration.WithLabelValues(name).Observe(time.Since(start).Seconds())
+
+			logger.Info("applied CRD", "name", name)
+			names = append(names, name)
 		}
 	}
 

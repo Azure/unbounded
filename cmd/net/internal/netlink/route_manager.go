@@ -217,7 +217,7 @@ func (m *UnifiedRouteManager) SyncRoutes(desired []DesiredRoute) error {
 
 		RoutesAdded.WithLabelValues("unified").Add(float64(added))
 		RoutesRemoved.WithLabelValues("unified").Add(float64(removed))
-		RoutesInstalled.WithLabelValues(m.linkName).Set(float64(len(m.installedRoutes)))
+		m.updateRouteMetrics()
 	}()
 
 	// Build desired route set keyed by table:prefix.
@@ -366,6 +366,7 @@ func (m *UnifiedRouteManager) RemoveAllRoutes() error {
 	m.nexthopIDs = make(map[uint32]string)
 	m.installedRoutes = make(map[string]*installedRouteState)
 	m.desiredRoutes = nil
+	m.updateRouteMetrics()
 
 	return lastErr
 }
@@ -572,12 +573,29 @@ func (m *UnifiedRouteManager) ValidateRoutes() int {
 		klog.V(4).Infof("ValidateRoutes: all routes consistent")
 	}
 
+	m.updateRouteMetrics()
+
 	return corrections
 }
 
 // ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
+
+// updateRouteMetrics publishes the current installed route counts.
+func (m *UnifiedRouteManager) updateRouteMetrics() {
+	RoutesInstalled.WithLabelValues(m.linkName).Set(float64(len(m.installedRoutes)))
+
+	ecmpRoutes := 0
+
+	for _, route := range m.installedRoutes {
+		if len(route.peerNexthops) > 1 {
+			ecmpRoutes++
+		}
+	}
+
+	ECMPRoutesInstalled.Set(float64(ecmpRoutes))
+}
 
 // routeKey generates a unique key for a route based on its table and prefix.
 // When the route's table is 0, the manager's defaultTable is used.

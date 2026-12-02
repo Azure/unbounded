@@ -90,19 +90,3 @@ var (
 		Help:      "Number of routes per gateway pool.",
 	}, []string{"pool"})
 )
-
-// CRD management metrics.
-var (
-	CRDEnsureDuration = promauto.NewHistogramVec(prometheus.HistogramOpts{
-		Namespace: controllerNamespace,
-		Name:      "crd_ensure_duration_seconds",
-		Help:      "Duration of CRD ensure operations in seconds.",
-		Buckets:   metrics.DefaultDurationBuckets,
-	}, []string{"crd"})
-
-	CRDEnsureErrors = promauto.NewCounterVec(prometheus.CounterOpts{
-		Namespace: controllerNamespace,
-		Name:      "crd_ensure_errors_total",
-		Help:      "Total CRD ensure errors by CRD name.",
-	}, []string{"crd"})
-)

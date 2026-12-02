@@ -292,6 +292,9 @@ func (pc *PeeringAggregationController) syncPool(ctx context.Context, poolName s
 	}
 
 	if !exists {
+		GatewayPoolRoutesGauge.DeleteLabelValues(poolName)
+		GatewayPoolReachableSitesGauge.DeleteLabelValues(poolName)
+
 		return nil
 	}
 
@@ -449,8 +452,8 @@ func (pc *PeeringAggregationController) syncPool(ctx context.Context, poolName s
 		}
 	}
 
-	reachableSites, _ := computeReachable(pool.Name, poolMap, siteMap, connectedSites, poolAdjacency)
-	GatewayPoolReachableSitesGauge.WithLabelValues(pool.Name).Set(float64(len(reachableSites.reachable)))
+	reachableSites, routes := computeReachable(pool.Name, poolMap, siteMap, connectedSites, poolAdjacency)
+	setGatewayPoolMetrics(pool.Name, len(reachableSites.reachable), len(routes))
 
 	// Reconcile SitePeering statuses alongside pool updates since we
 	// already have the site/peering data loaded.
@@ -541,6 +544,11 @@ func (pc *PeeringAggregationController) reconcileSitePeeringStatuses(ctx context
 	}
 
 	return nil
+}
+
+func setGatewayPoolMetrics(pool string, reachableSites, routes int) {
+	GatewayPoolReachableSitesGauge.WithLabelValues(pool).Set(float64(reachableSites))
+	GatewayPoolRoutesGauge.WithLabelValues(pool).Set(float64(routes))
 }
 
 func computeReachableRoutes(startPool string, pools map[string]*unboundednetv1alpha1.GatewayPool, sites map[string]*unboundedv1alpha3.Site, connectedSites, adjacency map[string]map[string]struct{}) []unboundednetv1alpha1.GatewayPoolRoute {

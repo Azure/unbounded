@@ -7,6 +7,8 @@ import (
 	"net"
 	"sort"
 	"testing"
+
+	"github.com/prometheus/client_golang/prometheus/testutil"
 )
 
 // ---------------------------------------------------------------------------
@@ -690,6 +692,40 @@ func TestBuildInstalledState(t *testing.T) {
 
 	if _, ok := state.peerNexthops["peer-b"]; !ok {
 		t.Error("peer-b not found in peerNexthops")
+	}
+}
+
+func TestUpdateRouteMetrics(t *testing.T) {
+	m := NewUnifiedRouteManager("metrics-test", 0, "wg", "unbounded0")
+	m.installedRoutes = map[string]*installedRouteState{
+		"single": {
+			peerNexthops: map[string]DesiredNexthop{
+				"peer-a": {PeerID: "peer-a"},
+			},
+		},
+		"multipath": {
+			peerNexthops: map[string]DesiredNexthop{
+				"peer-a": {PeerID: "peer-a"},
+				"peer-b": {PeerID: "peer-b"},
+			},
+		},
+	}
+
+	m.updateRouteMetrics()
+
+	if got := testutil.ToFloat64(RoutesInstalled.WithLabelValues("metrics-test")); got != 2 {
+		t.Fatalf("installed routes = %v, want 2", got)
+	}
+
+	if got := testutil.ToFloat64(ECMPRoutesInstalled); got != 1 {
+		t.Fatalf("ECMP routes = %v, want 1", got)
+	}
+
+	m.installedRoutes = nil
+	m.updateRouteMetrics()
+
+	if got := testutil.ToFloat64(ECMPRoutesInstalled); got != 0 {
+		t.Fatalf("ECMP routes after clearing state = %v, want 0", got)
 	}
 }
 

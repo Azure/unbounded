@@ -136,12 +136,14 @@ func (mm *MasqueradeManager) SyncRules(defaultIfaceV4, defaultIfaceV6 string, no
 
 	// Sync IPv4 rules
 	if err := mm.syncRulesForFamily(mm.ipt4, "IPv4", defaultIfaceV4, nonMasqCIDRsV4); err != nil {
+		MasqueradeSyncErrors.Inc()
 		return fmt.Errorf("failed to sync IPv4 masquerade rules: %w", err)
 	}
 
 	// Sync IPv6 rules
 	if mm.ipt6 != nil {
 		if err := mm.syncRulesForFamily(mm.ipt6, "IPv6", defaultIfaceV6, nonMasqCIDRsV6); err != nil {
+			MasqueradeSyncErrors.Inc()
 			klog.Warningf("Failed to sync IPv6 masquerade rules: %v", err)
 			// Continue - IPv4 rules are already applied
 		}
@@ -224,10 +226,10 @@ func (mm *MasqueradeManager) syncRulesForFamily(ipt *iptables.IPTables, family, 
 				consecutiveParseFailures = 0
 
 				if err := ipt.Delete("nat", masqueradeChain, ruleArgs...); err != nil {
-					klog.V(3).Infof("Failed to remove %s rule: %v (rule: %s)", family, err, rule)
-				} else {
-					removed++
+					return fmt.Errorf("failed to remove %s rule: %w", family, err)
 				}
+
+				removed++
 			} else {
 				consecutiveParseFailures++
 				if consecutiveParseFailures >= maxConsecutiveParseFailures {
@@ -246,16 +248,18 @@ func (mm *MasqueradeManager) syncRulesForFamily(ipt *iptables.IPTables, family, 
 		if !currentRuleSet[normalizeRuleString(ruleStr)] {
 			// This rule should exist but doesn't - add it
 			if err := ipt.Append("nat", masqueradeChain, rule...); err != nil {
-				klog.V(3).Infof("Failed to add %s rule: %v", family, err)
-			} else {
-				added++
+				return fmt.Errorf("failed to add %s rule: %w", family, err)
 			}
+
+			added++
 		}
 	}
 
 	if added > 0 || removed > 0 {
 		klog.V(3).Infof("Synced %s masquerade rules: %d added, %d removed", family, added, removed)
 	}
+
+	MasqueradeRules.WithLabelValues(family).Set(float64(len(desiredRules)))
 
 	return nil
 }
@@ -274,6 +278,7 @@ func (mm *MasqueradeManager) flushAndRebuildChain(ipt *iptables.IPTables, family
 		}
 	}
 
+	MasqueradeRules.WithLabelValues(family).Set(float64(len(desiredRules)))
 	klog.V(2).Infof("Rebuilt %s %s chain with %d rules after flush", family, masqueradeChain, len(desiredRules))
 
 	return nil
@@ -412,14 +417,16 @@ func (mm *MasqueradeManager) cleanupFamily(ipt *iptables.IPTables, family string
 	if exists {
 		// Flush the chain
 		if err := ipt.ClearChain("nat", masqueradeChain); err != nil {
-			klog.Warningf("Failed to flush %s chain: %v", family, err)
+			return fmt.Errorf("failed to flush %s chain: %w", family, err)
 		}
 
 		// Delete the chain
 		if err := ipt.DeleteChain("nat", masqueradeChain); err != nil {
-			klog.Warningf("Failed to delete %s chain: %v", family, err)
+			return fmt.Errorf("failed to delete %s chain: %w", family, err)
 		}
 	}
+
+	MasqueradeRules.WithLabelValues(family).Set(0)
 
 	return nil
 }
