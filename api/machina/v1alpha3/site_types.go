@@ -123,7 +123,7 @@ func (s SiteSpec) PodCIDRAssignmentEnabled(assignment unboundednetv1alpha1.PodCi
 // Each field corresponds to a component reconciler registered with the operator.
 // To add a new component, add a typed field here and implement
 // component.ClusterComponent or component.SiteComponent in a package under
-// internal/operator/components, then register it in operator.DefaultRegistry.
+// cmd/unbounded-operator/internal/components, then register it in operator.DefaultRegistry.
 type SiteComponents struct {
 	// Machina is a deprecated compatibility setting and is ignored.
 	// Machina is required and cannot be disabled.

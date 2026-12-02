@@ -22,7 +22,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	"github.com/Azure/unbounded/internal/operator/override"
+	"github.com/Azure/unbounded/cmd/unbounded-operator/override"
 	"github.com/Azure/unbounded/internal/systemns"
 )
 

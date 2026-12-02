@@ -31,8 +31,9 @@ import (
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	"github.com/Azure/unbounded/cmd/unbounded-operator/crds"
+	"github.com/Azure/unbounded/cmd/unbounded-operator/legacyns"
 	operatormanifests "github.com/Azure/unbounded/deploy/unbounded-operator"
-	"github.com/Azure/unbounded/internal/operator"
 	"github.com/Azure/unbounded/internal/systemns"
 )
 
@@ -128,7 +129,7 @@ func (h *installHandler) execute(ctx context.Context) error {
 	// Refuse to install into a legacy namespace: the operator's migration reaper
 	// drains and deletes these namespaces, so installing into one would delete
 	// the components we just bootstrapped.
-	if operator.IsLegacyNamespace(h.namespace) {
+	if legacyns.Is(h.namespace) {
 		return fmt.Errorf(
 			"refusing to install into legacy namespace %q: the operator's migration reaper drains and deletes this namespace; choose a different --namespace (default %q)",
 			h.namespace, systemns.Name(),
@@ -154,9 +155,10 @@ func (h *installHandler) execute(ctx context.Context) error {
 	}
 
 	// CRDs are installed and upgraded by the operator itself at startup
-	// (operator.BootstrapCRDs). install only bootstraps the operator; applying
-	// the operator manifests and waiting for its rollout is enough, because the
-	// operator becomes Ready only after it has established the CRDs.
+	// (cmd/unbounded-operator/internal/operator/bootstrap.go). install only
+	// bootstraps the operator; applying the operator manifests and waiting for
+	// its rollout is enough, because the operator becomes Ready only after it
+	// has established the CRDs.
 	if err := h.prepareOperatorRepair(ctx); err != nil {
 		return err
 	}
@@ -592,7 +594,7 @@ func (h *installHandler) embeddedImageRegistry() (string, error) {
 func (h *installHandler) prepareOperatorRepair(ctx context.Context) error {
 	allEstablished := true
 
-	for _, name := range operator.RequiredCRDNames {
+	for _, name := range crds.Names {
 		obj := &unstructured.Unstructured{}
 		obj.SetAPIVersion("apiextensions.k8s.io/v1")
 		obj.SetKind("CustomResourceDefinition")
@@ -702,7 +704,7 @@ func (h *installHandler) waitForCRDs(ctx context.Context) error {
 	for {
 		ready := true
 
-		for _, name := range operator.RequiredCRDNames {
+		for _, name := range crds.Names {
 			obj := &unstructured.Unstructured{}
 			obj.SetAPIVersion("apiextensions.k8s.io/v1")
 			obj.SetKind("CustomResourceDefinition")

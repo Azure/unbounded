@@ -67,11 +67,11 @@ spec:
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
           startupProbe:
-            # The operator applies and establishes CRDs at startup
-            # (operator.BootstrapCRDs, CRDBootstrapTimeout = 4m) before the
-            # manager starts and binds the health server, so /healthz is not
-            # served during bootstrap. Give startup up to 270s (54 x 5s), which
-            # exceeds the full bootstrap timeout, before liveness takes over.
+            # The operator applies and establishes CRDs at startup, within
+            # crds.BootstrapTimeout (4m), before the manager starts and binds
+            # the health server, so /healthz is not served during bootstrap.
+            # Give startup up to 270s (54 x 5s), which exceeds the full
+            # bootstrap timeout, before liveness takes over.
             httpGet:
               path: /healthz
               port: health

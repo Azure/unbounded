@@ -260,7 +260,7 @@ jobs:
       # input would turn an explicit 0 back into this default.
       MAX_NOTREADY_NODES: ${{ inputs.max_notready_nodes || '2' }}
       # The tag the operator resolves every component image at, since it is the
-      # version the operator itself was built from (internal/operator/component
+      # version the operator itself was built from (cmd/unbounded-operator/internal/component
       # /env.go). wait-rollouts.sh will not excuse a shortfall on a workload
       # that does not carry it yet.
       EXPECTED_IMAGE_TAG: ${{ needs.resolve.outputs.tag }}

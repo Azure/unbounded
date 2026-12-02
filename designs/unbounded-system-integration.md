@@ -48,7 +48,7 @@ The integration branch is periodically kept current by merging `main` into it
 | PR | Scope | Approx files | Source | Depends on |
 |----|-------|--------------|--------|------------|
 | **PR-B** | Namespace unification: `UNBOUNDED_NAMESPACE`, `internal/unbounded`, template defaults across machina/net/gantry/inventory/orca/machine-ops, `migrate-namespace.sh`, smoke test | ~194 | existing open PR #372 (`unify-namespace-unbounded-system`), re-targeted to this branch | - |
-| **PR-A** | Operator + Site redesign **and** operator-driven migration: the operator on `unbounded-system`, the Site API move to the machina group, the component-model redesign (net/machina cluster singletons, per-site metalman, components install at the operator version), kubectl install consolidation, net controller/webhook/client retargeting, and the reaper (`internal/operator/migrate.go`) with its RBAC and e2e | net-new + closed PR #353 (`shared-site`) | PR-B |
+| **PR-A** | Operator + Site redesign **and** operator-driven migration: the operator on `unbounded-system`, the Site API move to the machina group, the component-model redesign (net/machina cluster singletons, per-site metalman, components install at the operator version), kubectl install consolidation, net controller/webhook/client retargeting, and the reaper (`cmd/unbounded-operator/internal/operator/migrate.go`) with its RBAC and e2e | net-new + closed PR #353 (`shared-site`) | PR-B |
 
 PR-B and PR-A are independent to review (PR-B never touches the operator). PR-A
 lands as two logical commits: (1) the operator + component-model redesign, and
@@ -129,14 +129,14 @@ All PRs target `feature/unbounded-system` directly. Dependents are rebased
 reactively as their prerequisites merge (PR-A after PR-B). PRs are merged by
 reviewers after approval; the author does not self-merge. Each PR must be green
 on `make build`, `make lint`, `make test`; PR-A's migration commit must
-additionally pass the kind operator-reap e2e (`e2e/operator`, `//go:build e2e`),
-which the `operator-e2e-kind` GitHub workflow runs on changes under
-`internal/operator`, `cmd/unbounded-operator`, `deploy/unbounded-operator`,
-`deploy/machina/crd`, or `e2e/operator`.
+additionally pass the kind operator-reap e2e (`cmd/unbounded-operator/e2e`,
+`//go:build e2e`), which the `operator-e2e-kind` GitHub workflow runs on changes
+under `cmd/unbounded-operator`, `deploy/unbounded-operator` or
+`deploy/machina/crd`.
 
 Two complementary reaper e2e's exist:
 
-- **In-process simulation** (`e2e/operator`, Go, `//go:build e2e`, per-PR): drives
+- **In-process simulation** (`cmd/unbounded-operator/e2e`, Go, `//go:build e2e`, per-PR): drives
   the `LegacyReaper` library directly against a kind apiserver with staged inert
   legacy workloads and Ready targets. Fast; covers the reaper logic including
   metalman reaping.

@@ -16,7 +16,7 @@ import (
 	"github.com/Masterminds/sprig/v3"
 )
 
-// The dataplane DaemonSet is built in Go (internal/racer/workload), and so is
+// The dataplane DaemonSet is built in Go (cmd/unbounded-operator/internal/racer/workload), and so is
 // the racer-webhook EndpointSlice, whose address type follows the cluster.
 //
 //go:embed control.yaml.tmpl dataplane-config.yaml.tmpl mutating-webhook.yaml.tmpl policies.yaml.tmpl rbac.yaml.tmpl

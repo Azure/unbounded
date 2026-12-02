@@ -7,7 +7,7 @@ import (
 	"os"
 	"testing"
 
-	"github.com/Azure/unbounded/internal/manifesttest"
+	"github.com/Azure/unbounded/cmd/unbounded-operator/manifesttest"
 )
 
 // TestMain refuses to run this package's tests until the manifests they embed

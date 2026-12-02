@@ -24,7 +24,7 @@ import (
 	fakeclient "sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
-	"github.com/Azure/unbounded/internal/operator"
+	"github.com/Azure/unbounded/cmd/unbounded-operator/crds"
 )
 
 func TestInstallCommandFlags(t *testing.T) {
@@ -1119,7 +1119,7 @@ func TestWaitForCRDsChecksCompleteOperatorContract(t *testing.T) {
 	}
 	require.NoError(t, h.waitForCRDs(context.Background()))
 
-	want := append([]string(nil), operator.RequiredCRDNames[:]...)
+	want := append([]string(nil), crds.Names[:]...)
 
 	sort.Strings(names)
 	sort.Strings(want)
@@ -1129,7 +1129,7 @@ func TestWaitForCRDsChecksCompleteOperatorContract(t *testing.T) {
 func TestWaitForCRDsRejectsTerminatingEstablishedCRD(t *testing.T) {
 	t.Parallel()
 
-	terminatingName := operator.RequiredCRDNames[0]
+	terminatingName := crds.Names[0]
 	now := metav1.Now()
 	cli := fakeclient.NewClientBuilder().
 		WithInterceptorFuncs(interceptor.Funcs{
@@ -1176,7 +1176,7 @@ func TestInstallRepairsCRDsOnlyByRestartingExistingOperator(t *testing.T) {
 		{
 			name:             "missing CRD restarts existing operator",
 			existingDeploy:   true,
-			unhealthyCRDName: operator.RequiredCRDNames[0],
+			unhealthyCRDName: crds.Names[0],
 			rolloutComplete:  true,
 			wantRepairToken:  "fresh-repair-token",
 			wantTokenCalls:   1,
@@ -1184,7 +1184,7 @@ func TestInstallRepairsCRDsOnlyByRestartingExistingOperator(t *testing.T) {
 		{
 			name:             "unestablished CRD restarts existing operator",
 			existingDeploy:   true,
-			unhealthyCRDName: operator.RequiredCRDNames[1],
+			unhealthyCRDName: crds.Names[1],
 			unhealthyExists:  true,
 			rolloutComplete:  true,
 			wantRepairToken:  "fresh-repair-token",
@@ -1193,7 +1193,7 @@ func TestInstallRepairsCRDsOnlyByRestartingExistingOperator(t *testing.T) {
 		{
 			name:              "terminating established CRD restarts existing operator",
 			existingDeploy:    true,
-			unhealthyCRDName:  operator.RequiredCRDNames[2],
+			unhealthyCRDName:  crds.Names[2],
 			unhealthyExists:   true,
 			unhealthyDeleting: true,
 			rolloutComplete:   true,
@@ -1202,7 +1202,7 @@ func TestInstallRepairsCRDsOnlyByRestartingExistingOperator(t *testing.T) {
 		},
 		{
 			name:             "fresh install needs no repair token",
-			unhealthyCRDName: operator.RequiredCRDNames[0],
+			unhealthyCRDName: crds.Names[0],
 		},
 		{
 			name:            "healthy reinstall preserves existing token",
@@ -1213,14 +1213,14 @@ func TestInstallRepairsCRDsOnlyByRestartingExistingOperator(t *testing.T) {
 		{
 			name:             "in-progress repair preserves existing token",
 			existingDeploy:   true,
-			unhealthyCRDName: operator.RequiredCRDNames[0],
+			unhealthyCRDName: crds.Names[0],
 			oldRepairToken:   "existing-repair-token",
 			wantRepairToken:  "existing-repair-token",
 		},
 		{
 			name:             "in-progress repair preserves empty token",
 			existingDeploy:   true,
-			unhealthyCRDName: operator.RequiredCRDNames[0],
+			unhealthyCRDName: crds.Names[0],
 		},
 		{
 			name:           "healthy reinstall adds no token",
@@ -1232,8 +1232,8 @@ func TestInstallRepairsCRDsOnlyByRestartingExistingOperator(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			objects := make([]client.Object, 0, len(operator.RequiredCRDNames)+1)
-			for _, name := range operator.RequiredCRDNames {
+			objects := make([]client.Object, 0, len(crds.Names)+1)
+			for _, name := range crds.Names {
 				if name == tt.unhealthyCRDName && !tt.unhealthyExists {
 					continue
 				}
@@ -1332,8 +1332,8 @@ func TestInstallRepairsCRDsOnlyByRestartingExistingOperator(t *testing.T) {
 func TestPrepareOperatorRepairRapidRetryPreservesNewToken(t *testing.T) {
 	t.Parallel()
 
-	objects := make([]client.Object, 0, len(operator.RequiredCRDNames))
-	for _, name := range operator.RequiredCRDNames[1:] {
+	objects := make([]client.Object, 0, len(crds.Names))
+	for _, name := range crds.Names[1:] {
 		objects = append(objects, establishedCRD(name))
 	}
 

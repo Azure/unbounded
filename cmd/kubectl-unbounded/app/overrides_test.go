@@ -20,7 +20,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	v1alpha3 "github.com/Azure/unbounded/api/machina/v1alpha3"
-	"github.com/Azure/unbounded/internal/operator/override"
+	"github.com/Azure/unbounded/cmd/unbounded-operator/override"
 )
 
 const overridesNamespace = "unbounded-system"
