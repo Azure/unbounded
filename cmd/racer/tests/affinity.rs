@@ -2,7 +2,7 @@
 #[cfg(target_os = "linux")]
 mod affinity {
     //! Thread-local affinity and discovered topology checked against Linux.
-    use racer::affinity::{EffectiveTopology, current_cpus, pin_cpu, set_cpus};
+    use racer::affinity::{EffectiveTopology, current_cpus, set_cpus};
     use racer_io::Error;
     use std::{collections::BTreeSet, fs, path::Path, sync::mpsc, thread, time::Duration};
 
@@ -37,7 +37,7 @@ mod affinity {
         let worker = thread::spawn(move || {
             let allowed = proc_cpus();
             let cpu = *allowed.first().unwrap();
-            pin_cpu(cpu).unwrap();
+            set_cpus(&BTreeSet::from([cpu])).unwrap();
             assert_eq!(proc_cpus(), BTreeSet::from([cpu]));
             assert_eq!(current_cpus().unwrap(), proc_cpus());
             // SAFETY: sched_getcpu has no pointer arguments or preconditions.
@@ -89,7 +89,10 @@ mod affinity {
                 absent <= 1_048_575,
                 "host leaves no representable absent CPU"
             );
-            assert!(matches!(pin_cpu(absent), Err(Error::Os(_))));
+            assert!(matches!(
+                set_cpus(&BTreeSet::from([absent])),
+                Err(Error::Os(_))
+            ));
             assert_eq!(proc_cpus(), allowed);
             assert_eq!(current_cpus().unwrap(), allowed);
         })

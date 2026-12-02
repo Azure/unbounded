@@ -1,5 +1,5 @@
 //! Racer worker-local I/O: one concrete io_uring reactor, one local executor,
-//! cross-thread queues, CPU pinning, and secure filesystem primitives.
+//! cross-thread queues, CPU affinity, and secure filesystem primitives.
 //!
 //! The reactor drives either the Linux kernel (`Driver::Uring`) or a
 //! deterministic simulated operating system (`Driver::Sim`), chosen at

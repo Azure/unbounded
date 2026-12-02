@@ -1,9 +1,10 @@
-//! One RDMA owner per node on its own thread, pinned to the crypto CPU paired
-//! with the first I/O worker; every I/O worker gets a client
+//! One RDMA owner per node on its own thread, running on the NUMA node of the
+//! crypto helper paired with the first I/O worker; every I/O worker gets a client
 //! (`designs/racer-rdma-sessions.md`, "Threading").
 
 use super::*;
 use crate::runtime::HashMap;
+use std::collections::BTreeSet;
 
 #[derive(Default)]
 pub(super) struct NativeNode {
@@ -78,7 +79,7 @@ impl NativeNode {
             .remove(&worker))
     }
     /// The worker that drives activation. The owner thread runs on its paired
-    /// crypto CPU. Registered page pools do not follow it: each is first
+    /// crypto helper's NUMA node. Registered page pools do not follow it: each is first
     /// touched under a policy preferring its device's NUMA node.
     pub(super) fn owner_worker(&self) -> Option<WorkerId> {
         *self
@@ -89,16 +90,16 @@ impl NativeNode {
     pub(super) fn link_node(&self) -> Arc<crate::rdma::LinkNode> {
         self.links.clone()
     }
-    /// Start the owner thread on `cpu`, once. `None` without RDMA funding.
+    /// Start the owner thread on `cpus`, once. `None` without RDMA funding.
     pub(super) fn start_owner(
         &self,
-        cpu: usize,
+        cpus: BTreeSet<usize>,
         ctx: racer_io::WorkerCtx,
     ) -> Result<Option<OwnerThread>> {
         let Some(port) = self.owner.lock().map_err(|_| Error::Unavailable)?.take() else {
             return Ok(None);
         };
-        OwnerThread::spawn(port, cpu, ctx).map(Some)
+        OwnerThread::spawn(port, cpus, ctx).map(Some)
     }
 
     /// The owner, built on the calling thread, for tests that step it.
@@ -136,13 +137,17 @@ pub(super) struct OwnerThread {
 }
 
 impl OwnerThread {
-    /// Spawn `racer-rdma-owner`, pinned to `cpu`, and build the owner there.
-    fn spawn(port: rdma_verbs::OwnerPort, cpu: usize, ctx: racer_io::WorkerCtx) -> Result<Self> {
+    /// Spawn `racer-rdma-owner`, restricted to `cpus`, and build the owner there.
+    fn spawn(
+        port: rdma_verbs::OwnerPort,
+        cpus: BTreeSet<usize>,
+        ctx: racer_io::WorkerCtx,
+    ) -> Result<Self> {
         let (sender, receiver) = std::sync::mpsc::sync_channel(1);
         let handle = std::thread::Builder::new()
             .name("racer-rdma-owner".into())
             .spawn(move || -> Result<()> {
-                let started = racer_io::pin::pin_cpu(cpu)
+                let started = racer_io::pin::set_cpus(&cpus)
                     .map_err(Error::from)
                     .and_then(|()| {
                         rdma_verbs::OwnerRole::new(rdma_verbs::Owner::new(port, ctx))
@@ -158,6 +163,8 @@ impl OwnerThread {
                         return Err(error);
                     }
                 };
+                let _sched =
+                    crate::telemetry::sched::register(crate::telemetry::sched::Role::RdmaOwner);
                 let result = racer_io::exec::run(&mut role).map_err(Error::from);
                 owner_exit(result, stop.requested())
             })
@@ -1574,7 +1581,7 @@ mod tests {
     }
 
     #[test]
-    /// The owner runs on its own pinned thread: it sleeps without periodic
+    /// The owner runs on its own thread: it sleeps without periodic
     /// wakes while idle, a command wakes it and its op completes on the
     /// worker side without a timer, and shutdown drains and joins it.
     fn owner_thread_parks_idle_serves_commands_and_joins() {
@@ -1585,14 +1592,14 @@ mod tests {
             .prepare(std::iter::once(WorkerId(0)), &limits)
             .unwrap();
         let client = native.client(WorkerId(0)).unwrap().unwrap();
-        let cpu = *racer_io::pin::current_cpus().unwrap().first().unwrap();
+        let cpus = racer_io::pin::current_cpus().unwrap();
         let owner = native
-            .start_owner(cpu, racer_io::WorkerCtx::host())
+            .start_owner(cpus.clone(), racer_io::WorkerCtx::host())
             .unwrap()
             .unwrap();
         assert!(
             native
-                .start_owner(cpu, racer_io::WorkerCtx::host())
+                .start_owner(cpus, racer_io::WorkerCtx::host())
                 .unwrap()
                 .is_none(),
             "one owner per node"

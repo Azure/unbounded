@@ -1,7 +1,7 @@
 //! Linux CPU, cgroup, NUMA, and NIC discovery and calling-thread affinity.
 //! Placement policy belongs to the caller, not the runtime. Thread affinity
 //! itself is `racer_io::pin`.
-pub use racer_io::pin::{current_cpus, pin_cpu, set_cpus};
+pub use racer_io::pin::{current_cpus, set_cpus};
 use racer_io::{Error, Result};
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
@@ -60,7 +60,7 @@ pub struct EffectiveTopology {
 }
 
 /// NUMA node of the CPU the calling thread runs on. None when the kernel
-/// does not report it. Pinned threads get a stable answer.
+/// does not report it. Threads restricted to one node's CPUs get a stable answer.
 pub fn current_numa_node() -> Option<usize> {
     let (mut cpu, mut node) = (0u32, 0u32);
     // SAFETY: getcpu writes one u32 through each of the first two pointers;
@@ -231,8 +231,8 @@ impl std::error::Error for PlacementError {}
 /// Exact roles without sharing CPUs, spread over NIC-local NUMA nodes (the
 /// first node when no NIC locality is known, then further nodes in preference
 /// order while the roles do not fit) in proportion to each node's eligible CPUs. Every lane's helper is on the lane's node.
-/// No CPU is reserved for the RDMA owner; the caller picks a leftover CPU
-/// when one exists and otherwise shares a helper's CPU.
+/// No CPU is reserved for the RDMA owner; the caller runs it on the CPUs of
+/// the first helper's NUMA node.
 pub fn place_exact(
     mut topology: EffectiveTopology,
     max_threads: usize,
@@ -266,7 +266,7 @@ pub fn place_exact(
         && u128::from(q.quota.get()) / u128::from(q.period.get()) < total as u128
     {
         return fail(format!(
-            "{total} pinned threads exceed the cgroup CPU quota {}/{} ({} whole CPUs)",
+            "{total} Racer threads exceed the cgroup CPU quota {}/{} ({} whole CPUs)",
             q.quota,
             q.period,
             u128::from(q.quota.get()) / u128::from(q.period.get())
@@ -1106,13 +1106,13 @@ mod tests {
         assert!(cgroup_paths("0::/../escape", mounts).is_err());
     }
 
-    /// Pin only the calling thread and restore its complete original affinity.
+    /// Restrict only the calling thread and restore its complete original affinity.
     #[test]
     fn actual_affinity_is_applied_on_the_calling_thread() {
         std::thread::spawn(|| {
             let allowed = current_cpus().unwrap();
             let cpu = *allowed.first().unwrap();
-            pin_cpu(cpu).unwrap();
+            set_cpus(&BTreeSet::from([cpu])).unwrap();
             assert_eq!(current_cpus().unwrap(), BTreeSet::from([cpu]));
             let discovered = EffectiveTopology::discover().unwrap();
             assert_eq!(discovered.cpus.len(), 1);
@@ -1260,7 +1260,10 @@ mod tests {
     fn invalid_affinity_masks_return_generic_errors_without_changing_affinity() {
         let allowed = current_cpus().unwrap();
         assert_eq!(set_cpus(&BTreeSet::new()), Err(Error::InvalidConfiguration));
-        assert_eq!(pin_cpu(1_048_576), Err(Error::InvalidConfiguration));
+        assert_eq!(
+            set_cpus(&BTreeSet::from([1_048_576])),
+            Err(Error::InvalidConfiguration)
+        );
         assert_eq!(current_cpus().unwrap(), allowed);
     }
 

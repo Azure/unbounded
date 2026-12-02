@@ -1170,7 +1170,7 @@ pub(crate) struct Exposition<'a> {
 
 impl Exposition<'_> {
     /// Fixed sections before the per-cache series.
-    const HEAD: usize = 6;
+    const HEAD: usize = 7;
     /// Fixed sections after the per-cache series.
     const TAIL: usize = 3;
 
@@ -1190,6 +1190,7 @@ impl Exposition<'_> {
                 Metrics::write_host_read_mappings(out)?;
             }
             5 => metrics.write_worker_pools(out)?,
+            6 => crate::telemetry::sched::write(out)?,
             stage => {
                 let caches = self
                     .caches
@@ -1609,6 +1610,7 @@ mod tests {
 
         #[test]
         fn every_metric_family_has_exactly_one_type_line() {
+            let _sched = crate::telemetry::sched::register(crate::telemetry::sched::Role::Io);
             let mut output = String::new();
             Metrics::default().write_prometheus(&mut output).unwrap();
             let mut seen = std::collections::BTreeSet::new();
@@ -2038,7 +2040,10 @@ mod tests {
             let mut output = String::new();
             metrics.write_prometheus(&mut output).unwrap();
             assert_eq!(
-                output.lines().filter(|line| !line.starts_with('#')).count(),
+                output
+                    .lines()
+                    .filter(|line| !line.starts_with('#') && !is_thread_sched(line))
+                    .count(),
                 EVENT_COUNT
                     + GAUGE_COUNT
                     + RETENTION_METRICS.len()
@@ -2113,7 +2118,10 @@ mod tests {
                     let mut output = String::new();
                     reader.write_prometheus(&mut output).unwrap();
                     assert_eq!(
-                        output.lines().filter(|line| !line.starts_with('#')).count(),
+                        output
+                            .lines()
+                            .filter(|line| !line.starts_with('#') && !is_thread_sched(line))
+                            .count(),
                         EVENT_COUNT
                             + GAUGE_COUNT
                             + RETENTION_METRICS.len()
@@ -2144,11 +2152,18 @@ mod tests {
             }
         }
 
+        /// Scheduler series appear once any thread in this test binary
+        /// registered, which other tests do concurrently.
+        fn is_thread_sched(line: &str) -> bool {
+            line.starts_with("racer_thread_")
+        }
+
         fn assert_only_disk_class_labels(output: &str) {
             let labeled: Vec<_> = output
                 .lines()
                 .filter(|line| {
                     line.contains('{')
+                        && !is_thread_sched(line)
                         && !line.starts_with("racer_gpu_read_requests_total{")
                         && !line.starts_with("racer_rdma_link_breaks_total{")
                         && !line.starts_with("racer_peer_connection_closes_total{")

@@ -1,4 +1,4 @@
-//! Pinned local services with explicit startup, drain, and ownership fences.
+//! Placed local services with explicit startup, drain, and ownership fences.
 //!
 //! Fail closed: an unsuccessful ownership fence or an unexpected unwind of a
 //! live service aborts the process. Neither an error nor thread exit proves that
@@ -8,6 +8,7 @@ use racer_io::pin as affinity;
 use racer_io::{Error, Operation, Result, Scope};
 use std::{
     cell::Cell,
+    collections::BTreeSet,
     future::Future,
     pin::Pin,
     rc::Rc,
@@ -42,24 +43,24 @@ fn park_thread(timeout: Duration) {
 /// Work steps one service turn may run before the lane parks or yields.
 pub const WORK_BUDGET: usize = 64;
 
-/// One locally driven service and the CPU on which it is constructed.
+/// One locally driven service and the CPUs on which it is constructed.
 #[derive(Clone)]
 pub struct Lane {
     /// OS thread name, without embedded NUL bytes.
     pub name: String,
 
-    /// Allowed logical CPU ID.
-    pub cpu: usize,
+    /// Allowed logical CPU IDs, typically every eligible CPU on the lane's NUMA node.
+    pub cpus: BTreeSet<usize>,
 }
 
-/// A pinned thread that cooperatively drives helper services for several lanes.
+/// A thread that cooperatively drives helper services for several lanes.
 #[derive(Clone)]
 pub struct Helper {
     /// OS thread name, without embedded NUL bytes.
     pub name: String,
 
-    /// Allowed logical CPU ID.
-    pub cpu: usize,
+    /// Allowed logical CPU IDs, typically every eligible CPU on the helper's NUMA node.
+    pub cpus: BTreeSet<usize>,
 
     /// Lane indices in `Plan::lanes`. Each lane has at most one helper service.
     pub lanes: Vec<usize>,
@@ -79,10 +80,10 @@ pub struct Plan {
     pub max_threads: usize,
 }
 
-/// Builds run on the pinned owner. Local services and futures need not be Send.
+/// Builds run on the owner thread. Local services and futures need not be Send.
 /// A helper builds one service per associated lane and drives them cooperatively.
 pub trait Factory<S: Scope>: Sync {
-    /// Construct a lane service on its pinned owner thread.
+    /// Construct a lane service on its owner thread.
     fn build_lane(&self, lane: usize) -> Result<Box<dyn Service<S>>, S::Error>;
 
     /// Construct a helper shard on the lane's assigned helper thread.
@@ -270,17 +271,15 @@ impl<S: Scope + Send> Group<S> {
             return Err(invalid());
         }
         let allowed = affinity::current_cpus()?;
+        let placed = |cpus: &BTreeSet<usize>| !cpus.is_empty() && cpus.is_subset(&allowed);
         let mut assigned = vec![false; self.plan.lanes.len()];
         for lane in &self.plan.lanes {
-            if !allowed.contains(&lane.cpu) || lane.name.contains('\0') {
+            if !placed(&lane.cpus) || lane.name.contains('\0') {
                 return Err(invalid());
             }
         }
         for helper in &self.plan.helpers {
-            if helper.lanes.is_empty()
-                || !allowed.contains(&helper.cpu)
-                || helper.name.contains('\0')
-            {
+            if helper.lanes.is_empty() || !placed(&helper.cpus) || helper.name.contains('\0') {
                 return Err(invalid());
             }
             for &lane in &helper.lanes {
@@ -1243,7 +1242,7 @@ async fn drained<E: Copy + PartialEq + From<Error>>(control: &Control<E>) {
     .await;
 }
 
-/// Run a pinned lane through startup, steady-state work, and both teardown fences.
+/// Run a lane on its CPUs through startup, steady-state work, and both teardown fences.
 fn lane_thread<S: Scope>(
     factory: &dyn Factory<S>,
     lane: &Lane,
@@ -1251,11 +1250,12 @@ fn lane_thread<S: Scope>(
     startup: S,
     control: &Arc<Control<S::Error>>,
 ) -> Result<(), S::Error> {
+    let _sched = crate::telemetry::sched::register(crate::telemetry::sched::Role::Io);
     let _exit = Exit {
         control: control.clone(),
         lane: Some(index),
     };
-    if let Err(error) = affinity::pin_cpu(lane.cpu)
+    if let Err(error) = affinity::set_cpus(&lane.cpus)
         .map_err(Into::into)
         .and_then(|()| control.wait_for(&startup, |s| s.helper_ready[index]))
     {
@@ -1350,18 +1350,19 @@ async fn lane_lifecycle<'a, S: Scope>(
     service.release();
 }
 
-/// Construct and drive helper shards cooperatively on their shared pinned thread.
+/// Construct and drive helper shards cooperatively on their shared helper thread.
 fn helper_thread<S: Scope>(
     factory: &dyn Factory<S>,
     helper: &Helper,
     startup: S,
     control: &Arc<Control<S::Error>>,
 ) -> Result<(), S::Error> {
+    let _sched = crate::telemetry::sched::register(crate::telemetry::sched::Role::Crypto);
     let _exit = Exit {
         control: control.clone(),
         lane: None,
     };
-    if let Err(error) = affinity::pin_cpu(helper.cpu) {
+    if let Err(error) = affinity::set_cpus(&helper.cpus) {
         control.lock().stats.drained += 1;
         return Err(error.into());
     }

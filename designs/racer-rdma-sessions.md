@@ -34,14 +34,15 @@ The main source files are:
 ## Threading
 
 `rdma_verbs::node` creates one `Client` per I/O worker and one `OwnerPort`.
-The owner runs on its own thread, `racer-rdma-owner`, pinned to the crypto CPU
-paired with the first I/O worker so registered memory is first touched on that
-NUMA node. The thread counts against `max_threads`. It runs
-`rdma_verbs::OwnerRole`, which parks on an eventfd (commands, closes, returned
-buffers, stop) and on `Owner::poll_fds` (completion and connection manager
-channels) with a timeout from `Owner::next_wake`; an idle owner has no periodic
-tick. Page and device pool registrations run on short-lived helper threads
-so the owner keeps serving. Otherwise the verbs adapter spawns no threads: in
+The owner runs on its own thread, `racer-rdma-owner`, restricted to the CPUs of
+the NUMA node of the crypto helper paired with the first I/O worker so
+registered memory is first touched on that NUMA node. The thread counts against
+`max_threads`. It runs `rdma_verbs::OwnerRole`, which parks on an eventfd
+(commands, closes, returned buffers, stop) and on `Owner::poll_fds` (completion
+and connection manager channels) with a timeout from `Owner::next_wake`; an idle
+owner has no periodic tick. Page and device pool registrations run on
+short-lived helper threads so the owner keeps serving. Otherwise the verbs
+adapter spawns no threads: in
 registration mode the RDMA
 connection manager is an event-driven state machine the owner advances on each
 poll. The owner thread starts before the worker group and stops after it

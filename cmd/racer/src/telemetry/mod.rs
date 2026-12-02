@@ -39,6 +39,7 @@ mod health;
 mod metrics;
 pub mod primitives;
 mod samples;
+pub(crate) mod sched;
 
 pub use diagnostics::*;
 pub use forensics::*;

@@ -388,12 +388,21 @@ func dataplaneEnvironment(c Config) []corev1.EnvVar {
 // container, a baseline the scheduler reserves on every node.
 const DataplaneMemoryRequest = "1Gi"
 
-// dataplaneResources requests memory but sets no limit. The dataplane sizes
-// its memory budgets from the node's memory limit at startup, so a fixed
-// limit here would be too small on large nodes. Operators can add a limit
-// with a DaemonSet override.
+// DataplaneCPURequest is the default CPU request for the dataplane container.
+// The dataplane idles most of the time, so the request is small. It raises the
+// container's CPU weight above the minimum a pod without a CPU request gets, so
+// Racer threads are not starved on CPUs shared with busy neighbors.
+const DataplaneCPURequest = "100m"
+
+// dataplaneResources requests memory and a little CPU but sets no limit. The
+// dataplane sizes its memory budgets from the node's memory limit at startup,
+// so a fixed limit here would be too small on large nodes. Operators can add a
+// limit with a DaemonSet override.
 func dataplaneResources() corev1.ResourceRequirements {
 	return corev1.ResourceRequirements{
-		Requests: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse(DataplaneMemoryRequest)},
+		Requests: corev1.ResourceList{
+			corev1.ResourceCPU:    resource.MustParse(DataplaneCPURequest),
+			corev1.ResourceMemory: resource.MustParse(DataplaneMemoryRequest),
+		},
 	}
 }

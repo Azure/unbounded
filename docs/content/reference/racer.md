@@ -388,7 +388,13 @@ the submitting I/O worker's own on the same node, and
 another node.
 
 Automatic sizing considers CPU affinity, quota, NUMA locality, and progress reserves.
-Without `RACER_MAX_THREADS`, one unpinned control thread runs alongside the
+Sizing sets how many I/O and crypto threads run and which NUMA node each one
+serves; it does not tie a thread to one CPU. Every I/O worker and crypto helper
+may run on any CPU of its NUMA node that the process is allowed to use, SMT
+siblings included, so the kernel can run it on whichever of those CPUs is idle.
+The RDMA owner does the same on the first crypto helper's node, which is a NIC's
+node when one is known. A thread whose NUMA node is unknown may run on any
+allowed CPU. Without `RACER_MAX_THREADS`, one control thread runs alongside the
 automatically sized I/O and crypto workers. With a cap, it consumes one slot.
 Node-wide budgets divide by final I/O worker count, not crypto thread count.
 File-backed storage is sized from the slab filesystem and, like raw-device
@@ -1483,6 +1489,22 @@ hold time. Rising rejects mean idle buffers do not fit the `pool` class budget,
 which equals the worker's ciphertext budget. A rising
 `racer_buffer_pool_unpooled_total` means more buffer sizes are in use at
 once than a worker's pool has size classes.
+
+Each I/O lane, crypto helper, and RDMA owner thread reports the kernel's
+scheduler statistics (`/proc/self/task/<tid>/schedstat`), summed by `role`:
+`io`, `crypto`, or `rdma_owner`. They are read when `/metrics` is scraped.
+Threads that exit keep their time in the totals, so the counters never go down.
+The series are omitted when the kernel does not report scheduler statistics.
+
+| Metric | Type | Meaning |
+|--------|------|---------|
+| `racer_thread_cpu_nanoseconds_total` | counter | Time the role's threads ran on a CPU |
+| `racer_thread_runqueue_wait_nanoseconds_total` | counter | Time the role's threads were ready to run but waited for a CPU |
+| `racer_thread_timeslices_total` | counter | Times the role's threads were scheduled onto a CPU |
+
+The rate of waiting time divided by the rate of timeslices gives the average
+delay per wakeup. A rising delay shows the threads competing for CPUs, for
+example with workloads colocated on the node.
 
 A failed client request also counts in one of
 `racer_request_errors_overloaded_total`, `racer_request_errors_unavailable_total`,

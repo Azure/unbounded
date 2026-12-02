@@ -4,7 +4,7 @@
 //! by the scenario's node factory from a [`NodeEnv`]: the node's simulated
 //! operating system ([`SimOs`], disk and network), its virtual clock, the
 //! shared [`Choices`] stream and the trace. Production code runs each role on
-//! its own pinned thread with `racer_io::exec::run`; here one thread steps all
+//! its own thread with `racer_io::exec::run`; here one thread steps all
 //! roles of all nodes, and the scheduler, not the roles, moves time.
 //!
 //! # Scheduling

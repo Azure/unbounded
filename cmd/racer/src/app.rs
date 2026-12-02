@@ -617,10 +617,9 @@ impl Application {
         // The owner thread outlives the worker group: lanes and crypto jobs
         // return its page buffers while they drain, and dropping it after the
         // group joins waits for the owner to drain.
-        // A spare CPU keeps grant latency off busy crypto helpers.
-        let owner = match plan.owner_cpu() {
-            Some(cpu) if self.config.enable_rdma => {
-                self.node.native.start_owner(cpu, self.ctx.clone())?
+        let owner = match plan.owner_cpus() {
+            Some(cpus) if self.config.enable_rdma => {
+                self.node.native.start_owner(cpus, self.ctx.clone())?
             }
             _ => None,
         };
@@ -3699,18 +3698,15 @@ fn log_worker_plan(stage: &str, plan: &AffinityPlan) {
         plan.pairs.len() + groups.len(),
         plan.max_threads
     );
-    for indices in groups {
-        let crypto = &plan.pairs[indices[0]].crypto;
+    for (helper, indices) in groups.into_iter().enumerate() {
+        let numa = plan.pairs[indices[0]].crypto.numa_node;
         let io = indices
             .iter()
-            .map(|&index| {
-                let pair = &plan.pairs[index];
-                (pair.worker.0, pair.io.cpu, pair.io.numa_node)
-            })
+            .map(|&index| plan.pairs[index].worker.0)
             .collect::<Vec<_>>();
         eprintln!(
-            "racer: stage=worker-placement state={stage} crypto_cpu={} crypto_numa={:?} io_worker_cpu_numa={io:?}",
-            crypto.cpu, crypto.numa_node
+            "racer: stage=worker-placement state={stage} crypto_helper={helper} numa={numa:?} cpus={} io_worker_ids={io:?}",
+            plan.node_cpus(numa).len()
         );
     }
 }
@@ -4072,7 +4068,7 @@ mod lifecycle_policy_tests {
         let mut ordinary_plan = AffinityPlan {
             pairs: plan.pairs.clone(),
             max_threads: plan.max_threads,
-            owner_cpu: None,
+            cpus: plan.cpus.clone(),
         };
         config.scale_limits(plan.pairs.len()).unwrap();
         let limits = size_workers_configured(&config.limits, &mut plan, false, true).unwrap();
@@ -4131,7 +4127,7 @@ mod lifecycle_policy_tests {
         let mut disabled = AffinityPlan {
             pairs: enabled.pairs.clone(),
             max_threads: enabled.max_threads,
-            owner_cpu: None,
+            cpus: enabled.cpus.clone(),
         };
         config.scale_limits(enabled.pairs.len()).unwrap();
         size_workers_configured(&config.limits, &mut enabled, false, true).unwrap();

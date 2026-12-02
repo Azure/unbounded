@@ -295,7 +295,7 @@ pub static TABLE: &[Var] = &[
         "RACER_ALLOW_SMT",
         Kind::Bool,
         Value("false"),
-        "`true` sizes from logical CPUs instead of one eligible CPU per physical core.",
+        "`true` sizes from logical CPUs instead of one eligible CPU per physical core. This changes only the thread count: either way each thread may run on every eligible logical CPU of its NUMA node, SMT siblings included.",
     ),
     var(
         "RACER_RDMA_PAGE_TIMEOUT_MS",

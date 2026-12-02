@@ -824,25 +824,27 @@ fn queue_limited_plan(planned: usize, supported: usize) -> (Limits, AffinityPlan
     config.scale_limits(planned).unwrap();
     config.limits.queue_entries =
         NonZeroUsize::new((supported * (crate::telemetry::CONTROL_SLOTS + 2)).max(1)).unwrap();
+    let cpus = (0..planned)
+        .map(|id| crate::affinity::CpuLocation {
+            cpu: id,
+            package: 0,
+            core: id,
+            numa_node: Some(0),
+        })
+        .collect::<Vec<_>>();
     let plan = AffinityPlan {
         max_threads: planned * 2,
-        pairs: (0..planned)
-            .map(|id| {
-                let io = crate::affinity::CpuLocation {
-                    cpu: id,
-                    package: 0,
-                    core: id,
-                    numa_node: Some(0),
-                };
-                crate::worker::WorkerPair {
-                    worker: WorkerId(id as u16),
-                    crypto: io.clone(),
-                    io,
-                    nic: None,
-                }
+        pairs: cpus
+            .iter()
+            .enumerate()
+            .map(|(id, io)| crate::worker::WorkerPair {
+                worker: WorkerId(id as u16),
+                crypto: io.clone(),
+                io: io.clone(),
+                nic: None,
             })
             .collect(),
-        owner_cpu: None,
+        cpus,
     };
     (config.limits, plan)
 }
@@ -1090,7 +1092,7 @@ fn worker_sizing_funds_diagnostics_and_ordinary_progress() {
             let mut rejected_plan = AffinityPlan {
                 pairs: plan.pairs.clone(),
                 max_threads: plan.max_threads,
-                owner_cpu: None,
+                cpus: plan.cpus.clone(),
             };
             assert!(matches!(
                 size_workers(&node, &mut rejected_plan, false),
@@ -3011,7 +3013,7 @@ fn node_replacement_drains_all_workers_and_restart_converges() {
                         nic: None,
                     })
                     .collect(),
-                owner_cpu: None,
+                cpus: vec![cpu],
             },
             env.ctx.clone(),
         );
@@ -3127,7 +3129,7 @@ fn two_worker_real_control_key_lease_drain_and_checkpoint_cut() {
                 nic: None,
             })
             .collect(),
-        owner_cpu: None,
+        cpus: vec![cpu],
     };
     let mut group = WorkerGroup::new(plan, env.ctx.clone());
     app.prepare_workers(None).unwrap();
