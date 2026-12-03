@@ -151,7 +151,7 @@ Also not supported:
   the operator does emit, and resolves, merges and fails exactly like an entry
   targeting it.
 - Patching the operator's own Deployment, which is applied by
-  `cmd/kubectl-unbounded/app/install.go` under a different field manager and is
+  `kubectl unbounded install` under a different field manager and is
   not operator-managed.
 - Replacing the build-time `render-manifests` templating in `deploy/`. That
   remains how defaults are authored.

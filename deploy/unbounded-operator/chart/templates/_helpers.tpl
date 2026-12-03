@@ -22,7 +22,7 @@ app.kubernetes.io/component: controller
 
 {{/*
 sha256 of the canonical (sorted, compact) JSON of the ConfigMap data. Must match
-operatorConfigHash in cmd/kubectl-unbounded/app/install.go so a re-render or
+kubectl-unbounded's operatorConfigHash so a re-render or
 `kubectl unbounded install` with changed settings rolls the operator.
 */}}
 {{- define "unbounded-operator.configHash" -}}
