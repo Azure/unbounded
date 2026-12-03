@@ -64,14 +64,14 @@ help: ## Show benchmark targets
 
 test:
 	$(MAKE) operator-vm-check
-	cd "$(REPO_ROOT)" && GOTOOLCHAIN=auto go test ./hack/cmd/acr-origin-proxy ./cmd/gantry/hack/gantry-benchmark ./hack/cmd/gantry-benchmark-monitor
+	cd "$(REPO_ROOT)" && GOTOOLCHAIN=auto go test ./cmd/gantry/hack/acr-origin-proxy ./cmd/gantry/hack/gantry-benchmark ./cmd/gantry/hack/gantry-benchmark-monitor
 
 monitor:
 	set -a; \
 	. "$(DEPLOY_CONFIG)"; \
 	set +a; \
 	export KUBECONFIG="$${DEPLOY_KUBECONFIG:-$(REPO_ROOT)/tmp/$${DEPLOYMENT_NAME}/kubeconfig}"; \
-	cd "$(REPO_ROOT)" && GOTOOLCHAIN=auto go run ./hack/cmd/gantry-benchmark-monitor $(MONITOR_ARGS)
+	cd "$(REPO_ROOT)" && GOTOOLCHAIN=auto go run ./cmd/gantry/hack/gantry-benchmark-monitor $(MONITOR_ARGS)
 
 profile-gantry: operator-vm-check
 	set -a; \
