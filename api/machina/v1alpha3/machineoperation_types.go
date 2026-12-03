@@ -429,15 +429,20 @@ type MachineOperationTargetStatus struct {
 
 // MachineOperationBootMediaStatus persists media ownership before BMC changes.
 type MachineOperationBootMediaStatus struct {
-	ID              string    `json:"id"`
-	SourceServer    string    `json:"sourceServer,omitempty"`
-	SourceName      string    `json:"sourceName,omitempty"`
-	Phase           string    `json:"phase"`
-	MachineUID      types.UID `json:"machineUID"`
-	Netboot         *PXESpec  `json:"netboot"`
-	CertFingerprint string    `json:"certFingerprint,omitempty"`
-	ImageWritten    bool      `json:"imageWritten,omitempty"`
-	Cleaned         bool      `json:"cleaned,omitempty"`
+	ID           string    `json:"id"`
+	SourceServer string    `json:"sourceServer,omitempty"`
+	SourceName   string    `json:"sourceName,omitempty"`
+	Phase        string    `json:"phase"`
+	MachineUID   types.UID `json:"machineUID"`
+	Netboot      *PXESpec  `json:"netboot"`
+	// CertFingerprint is the legacy location for the trusted Redfish
+	// certificate fingerprint. New operations carry it in
+	// netboot.redfish.certFingerprint.
+	//
+	// Legacy: use Netboot.Redfish.CertFingerprint.
+	CertFingerprint string `json:"certFingerprint,omitempty"`
+	ImageWritten    bool   `json:"imageWritten,omitempty"`
+	Cleaned         bool   `json:"cleaned,omitempty"`
 	// StagedDeleted confirms rack media deletion after safe boot is restored.
 	StagedDeleted bool `json:"stagedDeleted,omitempty"`
 	// CleanedAt starts the bounded wait for installer reboot handoff.

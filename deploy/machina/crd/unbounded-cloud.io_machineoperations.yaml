@@ -359,6 +359,12 @@ spec:
                           format: int32
                           type: integer
                         certFingerprint:
+                          description: |-
+                            CertFingerprint is the legacy location for the trusted Redfish
+                            certificate fingerprint. New operations carry it in
+                            netboot.redfish.certFingerprint.
+
+                            Legacy: use Netboot.Redfish.CertFingerprint.
                           type: string
                         cleaned:
                           type: boolean
@@ -852,6 +858,13 @@ spec:
                               description: Redfish configures optional Redfish BMC
                                 access.
                               properties:
+                                certFingerprint:
+                                  description: |-
+                                    CertFingerprint is the trusted SHA-256 fingerprint of the Redfish
+                                    endpoint's TLS certificate, formatted as lowercase hex bytes separated
+                                    by colons. Metalman refuses to connect until an administrator sets it.
+                                  pattern: ^([0-9a-f]{2}:){31}[0-9a-f]{2}$
+                                  type: string
                                 deviceID:
                                   default: "1"
                                   description: |-

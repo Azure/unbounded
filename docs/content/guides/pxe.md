@@ -188,6 +188,47 @@ spec:
 
 Store BMC passwords in a Secret referenced by `passwordRef`. `passwordRef.key` names the Secret key that holds the password and defaults to `password`. See the [CRD Reference]({{< relref "/reference/machina-crd" >}}) for all fields.
 
+After the Machine is created, use `kubectl unbounded machine trust` to populate
+`redfish.certFingerprint`; see [Trust Anchors](#trust-anchors).
+
+## Trust Anchors
+
+Metalman does not use trust on first use for the Redfish certificate. The
+certificate fingerprint must be pinned into `spec.host.netboot` before
+provisioning can complete:
+
+| Trust anchor | Spec field | Observation |
+|--------------|------------|-------------|
+| Redfish certificate | `spec.host.netboot.redfish.certFingerprint` | `status.redfish.observedCertFingerprint` |
+
+### Redfish certificate
+
+When metalman first connects to a BMC, it records the certificate fingerprint
+in `status.redfish.observedCertFingerprint` and sets
+`RedfishReachable=False` with reason `CertificateNotTrusted`. Verify the
+fingerprint out of band, then run:
+
+```bash
+kubectl unbounded machine trust server-01
+```
+
+The command shows the observed values, asks for confirmation, and writes them
+to `spec.host.netboot`. It waits for `RedfishReachable=True` after pinning the
+Redfish certificate. It does not reboot the machine.
+
+To pin a value you already verified:
+
+```bash
+kubectl unbounded machine trust server-01 --redfish-cert-fingerprint aa:bb:cc:dd:ee:ff:00:11:22:33:44:55:66:77:88:99:aa:bb:cc:dd:ee:ff:00:11:22:33:44:55:66:77:88:99
+```
+
+`--yes` skips confirmation, `--replace` replaces an existing pin, and
+`--timeout` bounds the Redfish reachability wait (default `2m`; `0` waits
+indefinitely).
+
+The deprecated `status.redfish.certFingerprint` field is migrated into spec
+automatically and cleared.
+
 ## Bonds and VLANs
 
 Set `spec.host.netboot.network` to give a host bonds, VLANs, static addresses,
@@ -336,7 +377,7 @@ spec:
 
 ## Boot Flow
 
-1. **Repave requested.** A `HostReplace` `MachineOperation` targets the Machine. Metalman sets the boot override and force-restarts the server. For `bootProtocol: PXE`, it selects PXE boot. For `bootProtocol: HTTP`, it sets a Redfish UEFI HTTP boot URL from the netboot image metadata. For `bootProtocol: VirtualMedia`, it prepares an operation-owned bootstrap ISO and mounts it through Redfish.
+1. **Repave requested.** The Machine's Redfish certificate must already be trusted; otherwise metalman cannot connect to the BMC. A `HostReplace` `MachineOperation` targets the Machine. Metalman sets the boot override and force-restarts the server. For `bootProtocol: PXE`, it selects PXE boot. For `bootProtocol: HTTP`, it sets a Redfish UEFI HTTP boot URL from the netboot image metadata. For `bootProtocol: VirtualMedia`, it prepares an operation-owned bootstrap ISO and mounts it through Redfish.
 2. **Boot handoff.** In PXE mode, DHCP assigns the static IP by MAC, advertises the TFTP bootfile, and TFTP serves `shimx64.efi`. In HTTP mode, Metalman configures the first lease as a static Redfish EthernetInterface and the firmware downloads the Redfish-supplied URL from Metalman's HTTP server; DHCP is not required for this path. In VirtualMedia mode, the firmware boots the mounted ISO; Metalman suppresses DHCP/TFTP boot hints, although the BMC must still retrieve the staged media.
 3. **GRUB decision.** A rendered `grub.cfg` checks for an active `HostReplace` `MachineOperation` targeting the Machine. If a repave is requested, GRUB boots the PXE installer; otherwise it chainloads the local OS. VirtualMedia carries install intent in its operation-owned ISO. When a Machine has multiple DHCP leases, metalman renders the lease matching the request source IP and passes that lease's MAC as `unbounded.boot_mac`.
    With `network` set, the ISO's GRUB does not use the network. It boots the installer from the ISO. The installer sets up the bond and VLANs, then gets its install instructions from `/bootmedia/<id>/install`.
@@ -410,7 +451,7 @@ Running metalman's DHCP server on a network segment that already has an active D
 
 **DHCP not responding.** Confirm `--dhcp-interface` points to the correct NIC (broadcast mode) or that your relay agent forwards to metalman's DHCP port. Check that no other DHCP server is competing on the same segment.
 
-**BMC connection failures.** Metalman uses TLS TOFU for Redfish - the first connection captures the BMC certificate fingerprint in `status.redfish.certFingerprint`. If a BMC certificate rotates, clear the fingerprint from the Machine status. Verify HTTPS/443 connectivity from metalman to the BMC.
+**BMC connection failures.** Metalman connects only with the trusted fingerprint in `spec.host.netboot.redfish.certFingerprint`. Check the `RedfishReachable` condition. If the fingerprint is not set, verify `status.redfish.observedCertFingerprint` and run `kubectl unbounded machine trust NAME`. If the BMC certificate rotated, verify the new observation and run `kubectl unbounded machine trust NAME --replace`. Verify HTTPS/443 connectivity from metalman to the BMC.
 
 **TPM attestation rejected (403).** The EK public key has changed since the initial TOFU. If the TPM was legitimately replaced, clear `status.tpm.ekPublicKey` from the Machine CR to allow re-enrollment.
 

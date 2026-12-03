@@ -77,3 +77,94 @@ roleRef:
   kind: ClusterRole
   name: system:certificates.k8s.io:certificatesigningrequests:nodeclient
   apiGroup: rbac.authorization.k8s.io
+
+---
+# Daemon credentials may create a minimal Machine and update status for
+# reconciliation, but they must not write netboot configuration, the Redfish
+# certificate trust anchor, or the legacy Redfish trust-on-first-use field
+# that metalman migrates into spec.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: unbounded-daemon-machine-trust-restriction
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["unbounded-cloud.io"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["machines"]
+      - apiGroups: ["unbounded-cloud.io"]
+        apiVersions: ["*"]
+        operations: ["UPDATE"]
+        resources: ["machines/status"]
+      - apiGroups: ["unbounded-cloud.io"]
+        apiVersions: ["*"]
+        operations: ["UPDATE"]
+        resources: ["machineoperations/status"]
+  matchConditions:
+    - name: is-unbounded-agent-daemon
+      expression: "'unbounded-agent-daemons' in request.userInfo.groups"
+  validations:
+    - expression: >-
+        request.resource.resource != 'machines' ||
+        request.subResource != '' ||
+        !has(object.spec) ||
+        ((!has(object.spec.host) || !has(object.spec.host.netboot)) &&
+        !has(object.spec.pxe))
+      message: "unbounded-agent-daemons may not create or modify Machine netboot configuration"
+      reason: Forbidden
+    - expression: >-
+        request.resource.resource != 'machines' ||
+        request.subResource != 'status' ||
+        ((has(oldObject.status) && has(oldObject.status.redfish)) ?
+        (has(object.status) && has(object.status.redfish) && object.status.redfish == oldObject.status.redfish) :
+        !(has(object.status) && has(object.status.redfish)))
+      message: "unbounded-agent-daemons may not modify status.redfish"
+      reason: Forbidden
+    - expression: >-
+        request.resource.resource != 'machines' ||
+        request.subResource != 'status' ||
+        ((has(oldObject.status) && has(oldObject.status.bootstrap)) ?
+        (has(object.status) && has(object.status.bootstrap) && object.status.bootstrap == oldObject.status.bootstrap) :
+        !(has(object.status) && has(object.status.bootstrap)))
+      message: "unbounded-agent-daemons may not modify status.bootstrap"
+      reason: Forbidden
+    - expression: >-
+        request.resource.resource != 'machineoperations' ||
+        request.subResource != 'status' ||
+        object.spec.operationKind == 'HostSoftReboot' ||
+        ((object.spec.operationKind == 'NodeReboot' ||
+        object.spec.operationKind == 'AgentUpgrade' ||
+        object.spec.operationKind == 'AgentReset') &&
+        (has(object.status) && has(object.status.targets) ? object.status.targets : []) ==
+        (has(oldObject.status) && has(oldObject.status.targets) ? oldObject.status.targets : []))
+      message: "unbounded-agent-daemons may only update in-host MachineOperation status"
+      reason: Forbidden
+    - expression: >-
+        request.resource.resource != 'machineoperations' ||
+        request.subResource != 'status' ||
+        object.spec.operationKind != 'HostSoftReboot' ||
+        ((has(object.status) && has(object.status.targets) ? object.status.targets : []).all(t,
+        (has(oldObject.status) && has(oldObject.status.targets) ? oldObject.status.targets : []).exists(o,
+        o.machineRef == t.machineRef) ||
+        (!has(t.bootMedia) &&
+        (!has(object.spec.machineRef) || object.spec.machineRef == '' ||
+        object.spec.machineRef == t.machineRef))) &&
+        (has(oldObject.status) && has(oldObject.status.targets) ? oldObject.status.targets : []).all(o,
+        (has(object.status) && has(object.status.targets) ? object.status.targets : []).exists(t,
+        t.machineRef == o.machineRef &&
+        ((!has(o.bootMedia) && !has(t.bootMedia)) ||
+        (has(o.bootMedia) && has(t.bootMedia) && o.bootMedia == t.bootMedia)))))
+      message: "unbounded-agent-daemons may not modify MachineOperation boot media or inject targets"
+      reason: Forbidden
+
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: unbounded-daemon-machine-trust-restriction
+spec:
+  policyName: unbounded-daemon-machine-trust-restriction
+  validationActions: ["Deny"]

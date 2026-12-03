@@ -17,9 +17,11 @@ type Pool struct {
 }
 
 type entry struct {
-	client *Client
-	user   string
-	pass   string
+	client            *Client
+	certSHA           string
+	user              string
+	pass              string
+	requestedDeviceID string
 }
 
 // NewPool returns a new empty client pool.
@@ -27,20 +29,24 @@ func NewPool() *Pool {
 	return &Pool{clients: make(map[string]*entry)}
 }
 
-// Get returns a Client for the given BMC. If a cached Client exists with
-// matching credentials, it is returned. If credentials have changed or no
-// cached Client exists, a new one is created (closing the old one).
+// Get returns a Client for the given BMC. A cached Client is reused when the
+// URL, certificate, credentials and requested device ID all match. Rack
+// managers derive their effective device ID from the URL path and ignore the
+// requested device ID, so any request for the same rack URL can share one
+// client.
 func (p *Pool) Get(ctx context.Context, url, certSHA256, user, pass, deviceID string) (*Client, error) {
 	p.mu.Lock()
 
 	if e, ok := p.clients[url]; ok {
-		if e.user == user && e.pass == pass {
-			p.mu.Unlock()
-			return e.client, nil
+		if e.certSHA == certSHA256 && e.user == user && e.pass == pass {
+			if e.requestedDeviceID == deviceID || e.client.rack != nil {
+				p.mu.Unlock()
+				return e.client, nil
+			}
+		} else {
+			e.client.Close()
+			delete(p.clients, url)
 		}
-
-		e.client.Close()
-		delete(p.clients, url)
 	}
 
 	p.mu.Unlock()
@@ -54,22 +60,45 @@ func (p *Pool) Get(ctx context.Context, url, certSHA256, user, pass, deviceID st
 
 	// Another goroutine may have created an entry while we were dialing.
 	if e, ok := p.clients[url]; ok {
-		if e.user == user && e.pass == pass {
-			// Use the existing entry; close our redundant connection.
+		if e.certSHA == certSHA256 && e.user == user && e.pass == pass && canReuseExistingClient(e.client, c) {
+			// Keep the existing client and close our redundant connection.
 			p.mu.Unlock()
 			c.Close()
 
 			return e.client, nil
 		}
 
-		// Credentials changed; close the stale entry.
+		// The certificate, credentials, or effective device changed; close
+		// the stale entry.
 		e.client.Close()
 	}
 
-	p.clients[url] = &entry{client: c, user: user, pass: pass}
+	p.clients[url] = &entry{
+		client:            c,
+		certSHA:           certSHA256,
+		user:              user,
+		pass:              pass,
+		requestedDeviceID: deviceID,
+	}
 	p.mu.Unlock()
 
 	return c, nil
+}
+
+// canReuseExistingClient reports whether a cached client can serve a request
+// that just dialed. A rack manager client is authoritative for its URL and
+// ignores the requested device ID. A standard BMC client can only be reused
+// when the dialed client resolved to the same system.
+func canReuseExistingClient(existing, dialed *Client) bool {
+	if existing.rack != nil {
+		return true
+	}
+
+	if dialed.rack != nil {
+		return false
+	}
+
+	return existing.deviceID == dialed.deviceID
 }
 
 // Close closes all cached Clients.
