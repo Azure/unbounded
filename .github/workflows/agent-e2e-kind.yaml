@@ -16,7 +16,6 @@ on:
       - internal/fsutil/**
       - internal/executil/**
       - hack/agent/e2e-kind/**
-      - hack/cmd/agent-artifacts-builder/**
       - deploy/machina/crd/**
       - deploy/machina/*.yaml.tmpl
       - deploy/net/crd/**
@@ -46,7 +45,6 @@ on:
       - internal/fsutil/**
       - internal/executil/**
       - hack/agent/e2e-kind/**
-      - hack/cmd/agent-artifacts-builder/**
       - deploy/machina/crd/**
       - deploy/machina/*.yaml.tmpl
       - deploy/net/crd/**

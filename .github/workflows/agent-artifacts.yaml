@@ -49,11 +49,11 @@ on:
         required: false
         type: string
       kubernetes_versions:
-        description: "Kubernetes versions to publish. Accepts comma, space, or newline separated values. Defaults to hack/cmd/agent-artifacts-builder/kubernetes-versions.txt."
+        description: "Kubernetes versions to publish. Accepts comma, space, or newline separated values. Defaults to the builder's kubernetes-versions.txt."
         required: false
         type: string
       rootfs_images:
-        description: "Tagged rootfs OCI images to export. Accepts comma, space, or newline separated values. Defaults to hack/cmd/agent-artifacts-builder/rootfs-images.txt."
+        description: "Tagged rootfs OCI images to export. Accepts comma, space, or newline separated values. Defaults to the builder's rootfs-images.txt."
         required: false
         type: string
 
@@ -84,7 +84,7 @@ jobs:
           cache-dependency-path: go.sum
 
       - name: Build agent artifacts builder
-        run: go build -o bin/agent-artifacts-builder ./hack/cmd/agent-artifacts-builder/main.go
+        run: go build -o bin/agent-artifacts-builder ./cmd/agent/agent-artifacts-builder/main.go
 
       - name: Resolve publish inputs
         id: resolve

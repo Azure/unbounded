@@ -3427,7 +3427,7 @@ def build_agent_artifacts_builder() -> None:
     """Build the offline artifact builder binary."""
     log("Building agent-artifacts-builder...")
     run(["go", "build", "-o", AGENT_ARTIFACTS_BUILDER,
-         str(REPO_ROOT / "hack" / "cmd" / "agent-artifacts-builder" / "main.go")])
+         str(REPO_ROOT / "cmd" / "agent" / "agent-artifacts-builder" / "main.go")])
 
 
 def offline_artifact_manifest(kube_version: str, container_images: list[str] | None = None) -> dict[str, Any]:

@@ -46,7 +46,7 @@ RELCTL_BIN=bin/relctl
 RELCTL_CMD=./hack/cmd/relctl
 
 AGENT_ARTIFACTS_BUILDER_BIN=bin/agent-artifacts-builder
-AGENT_ARTIFACTS_BUILDER_CMD=./hack/cmd/agent-artifacts-builder
+AGENT_ARTIFACTS_BUILDER_CMD=./cmd/agent/agent-artifacts-builder
 
 INVENTORY_AGENT_BIN=bin/inventory-agent
 INVENTORY_AGENT_CMD=./cmd/inventory/inventory-agent
