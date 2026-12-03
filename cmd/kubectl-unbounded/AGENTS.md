@@ -19,8 +19,8 @@ network. `docs/content/reference/cli.md` documents the commands.
 
 ## Things to know
 
-- `install` hashes the operator's settings ConfigMap the same way as the operator chart's `configHash` helper, so
-  changing a setting rolls the operator either way. Change both together.
+- `install` re-stamps the operator's config hash after changing its settings, so the operator restarts. A test
+  checks that its hash matches the one the operator chart rendered.
 - Tests that read the embedded operator manifests fail at once, naming the `make *-manifests` targets to run, until
   those manifests are rendered. `make test` renders them first.
 
