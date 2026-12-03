@@ -1,26 +1,18 @@
 # kubectl-unbounded
 
-The `kubectl unbounded` plugin. `install` bootstraps the CRDs and the unbounded-operator. `site init` creates a Site
-with its net resources. `machine` registers and manages Machines: their configurations, MachineOperations such as
-reboots, repaves, agent upgrades and replacement, and manual bootstrap. `gantry attach-acr` configures Gantry's image
-acceleration, `overrides` lists, checks and reports component workload overrides, and `net` inspects and manages the
-network. `docs/content/reference/cli.md` documents the commands.
+The `kubectl unbounded` plugin: it installs the operator, sets up Sites, and manages Machines, Gantry, workload
+overrides and net. `docs/content/reference/cli.md` documents the commands.
 
 ## Layout
 
-- `main.go` - the `kubectl-unbounded` binary. It only calls `app.Run`.
+- `main.go` - the binary.
 - `internal/app/` - every command. `internal/app/assets/` holds the node bootstrap script and cloud-init, and the net
   manifests `site init` applies; they are embedded.
-- Other components supply some commands and checks:
-  - net's `kubectlplugin` package is the `net` subcommand.
-  - The operator's `override` package parses and validates the documents `overrides` handles.
-  - The operator's `crds` and `legacyns` packages tell `install` which CRDs to wait for and which namespaces to refuse.
-  - `install` applies the rendered operator manifests that `deploy/unbounded-operator` embeds.
+- Commands use net's `kubectlplugin` (`net`), the operator's `override`, `crds` and `legacyns` packages, and the
+  operator manifests `deploy/unbounded-operator` embeds.
 
 ## Things to know
 
-- `install` re-stamps the operator's config hash after changing its settings, so the operator restarts. A test
-  checks that its hash matches the one the operator chart rendered.
 - Tests that read the embedded operator manifests fail at once, naming the `make *-manifests` targets to run, until
   those manifests are rendered. `make test` renders them first.
 

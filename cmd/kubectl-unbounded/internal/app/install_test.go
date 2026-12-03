@@ -1014,12 +1014,9 @@ func TestWaitForOperatorSucceedsOnCompleteRollout(t *testing.T) {
 	require.NoError(t, h.waitForOperator(context.Background()))
 }
 
-// TestOperatorConfigHashMatchesChart ties install's hash to the operator chart's
-// configHash helper, which computes the same value in a Helm template: the hash
-// install stamps for the embedded ConfigMap data must equal the one the chart
-// rendered for it. Otherwise a Helm install and kubectl-unbounded's install
-// stamp different values for the same settings, and switching between them
-// restarts the operator for nothing.
+// TestOperatorConfigHashMatchesChart checks that install hashes the operator's
+// settings as the chart does, so a Helm install and kubectl-unbounded's install
+// of the same settings stamp the same value.
 func TestOperatorConfigHashMatchesChart(t *testing.T) {
 	t.Parallel()
 
