@@ -22,8 +22,8 @@ fetches content from peers and contacts the upstream registry only a small, fixe
 
 ## Things to know
 
-- The operator configures Gantry's Racer mode with `GANTRY_RACER_CACHE` and the socket mounts
-  (`internal/operator/components/gantry/racer.go`). Gantry does not hard-code the cache name.
+- The operator configures Gantry's Racer mode with `GANTRY_RACER_CACHE` and the socket mounts. Gantry does not
+  hard-code the cache name.
 
 ## Building and testing
 

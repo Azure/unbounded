@@ -34,5 +34,6 @@ If nothing fits, each component may keep a short private copy.
 
 ## Until #1175
 
-You may edit existing component packages such as `internal/operator`. Put new private packages in
-`cmd/<component>/internal/`. Export shared definitions from the owning component's existing package under `internal/`.
+You may edit the packages that remain here, such as `internal/racerobject`. Put new private packages in
+`cmd/<component>/internal/`. Export what other components need from a package under `cmd/<component>/`, such as
+`cmd/unbounded-operator/crds`.

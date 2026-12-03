@@ -14,7 +14,7 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 
 	racerv1 "github.com/Azure/unbounded/api/racer/v1alpha1"
-	"github.com/Azure/unbounded/internal/manifesttest"
+	"github.com/Azure/unbounded/cmd/unbounded-operator/manifesttest"
 )
 
 // TestMain requires the rendered manifests that the override example tests
