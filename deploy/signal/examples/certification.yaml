@@ -1,0 +1,54 @@
+apiVersion: signal.unbounded-cloud.io/v1alpha1
+kind: CertificationSuite
+metadata:
+  name: example-smoke
+spec:
+  scriptBundle:
+    name: example-scripts
+    digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+  checks:
+    - scriptKey: smoke.sh
+      backend: Pod
+      backendActiveDeadline: 5m
+---
+apiVersion: signal.unbounded-cloud.io/v1alpha1
+kind: CertificationProfile
+metadata:
+  name: example-smoke
+spec:
+  participants:
+    count: 1
+    selector:
+      matchLabels:
+        certification.example/eligible: "true"
+  suite:
+    name: example-smoke
+---
+apiVersion: signal.unbounded-cloud.io/v1alpha1
+kind: CertificationRun
+metadata:
+  name: example-smoke
+  namespace: default
+spec:
+  profile:
+    name: example-smoke
+    uid: 00000000-0000-0000-0000-000000000001
+    generation: 1
+  suite:
+    name: example-smoke
+    uid: 00000000-0000-0000-0000-000000000002
+    generation: 1
+  participants:
+    - nodeName: example-worker
+      nodeUID: 00000000-0000-0000-0000-000000000003
+  scriptBundle:
+    name: example-scripts
+    uid: 00000000-0000-0000-0000-000000000004
+    digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+  checks:
+    - script:
+        key: smoke.sh
+        digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+      runnerImage: example.invalid/certification-runner@sha256:0000000000000000000000000000000000000000000000000000000000000000
+      backend: Pod
+      backendActiveDeadline: 5m
