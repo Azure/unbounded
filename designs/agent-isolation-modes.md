@@ -172,8 +172,7 @@ so no RBAC beyond the existing `machines/status` permissions is needed.
 
 Add `Isolation` to `AgentConfig` (`pkg/agent/config/config.go`). Empty means
 `nspawn`. Validation rejects unknown values. Add `--isolation` to the agent
-bootstrap flags and to `kubectl unbounded` manual bootstrap
-(`cmd/kubectl-unbounded/app/machine_manual_bootstrap.go`).
+bootstrap flags and to `kubectl unbounded machine manual-bootstrap`.
 
 ### 6.3 Applied config
 
@@ -747,7 +746,7 @@ Acceptance:
   - `phases/host/os.go` and `isolation/isolation.go`: comments only.
   - `nspawnlifecycle/lifecycle.go`: the `nspawn-lifecycle` hook is untouched
     (invariant 6).
-  - `cmd/kubectl-unbounded/app/machine_soft_reboot.go`: help text that names
+  - `kubectl unbounded machine soft-reboot`: help text that names
     `machinectl shell kube1` for nspawn hosts.
 - `make lint` and `make test` pass.
 - The Python QEMU e2e for the default mode passes, if runnable. Otherwise

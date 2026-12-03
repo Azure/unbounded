@@ -122,7 +122,7 @@ document. They explain the changes this design will need.
 | Local installation locks belong to a process. | `cmd/agent/internal/installstate/lock.go:20-37` | Keep other maintenance blocked even if the daemon exits while the updater continues. |
 | Existing status contains per-target input, attempts, stages, and conditions. | `api/machina/v1alpha3/machineoperation_types.go:285-343` | Extend per-target state instead of creating a separate operation lifecycle. |
 | Existing completion helpers set Completed=False on failure. | `pkg/agent/daemon/machineoperation.go:237-248` | Keep this convention; use phase to tell whether an operation has finished. |
-| The CLI returns an error for a Failed operation. | `cmd/kubectl-unbounded/app/machine_operation_wait.go:53-55` | Extend progress presentation while retaining failure exit behavior. |
+| The CLI returns an error for a Failed operation. | The CLI's MachineOperation wait | Extend progress presentation while retaining failure exit behavior. |
 
 Tests check that a fresh read of terminal status prevents dispatch
 (`pkg/agent/daemon/machineoperation_test.go:93-121`) and that unsupported local

@@ -488,7 +488,7 @@ data:
 // The file is tracked, so a missing file means it moved and this path must
 // follow.
 func TestOverridesValidateShippedExample(t *testing.T) {
-	path := filepath.Join("..", "..", "..",
+	path := filepath.Join("..", "..", "..", "..",
 		"deploy", "unbounded-operator", "examples", "component-overrides.example.yaml")
 
 	if _, err := os.Stat(path); err != nil {
