@@ -849,6 +849,13 @@ spec:
                       redfish:
                         description: Redfish configures optional Redfish BMC access.
                         properties:
+                          certFingerprint:
+                            description: |-
+                              CertFingerprint is the trusted SHA-256 fingerprint of the Redfish
+                              endpoint's TLS certificate, formatted as lowercase hex bytes separated
+                              by colons. Metalman refuses to connect until an administrator sets it.
+                            pattern: ^([0-9a-f]{2}:){31}[0-9a-f]{2}$
+                            type: string
                           deviceID:
                             default: "1"
                             description: |-
@@ -893,6 +900,16 @@ spec:
                           Examples: /dev/nvme0n1, /dev/sda, /dev/disk/by-id/...
                           When omitted, the installer chooses a target disk automatically.
                         type: string
+                      tpm:
+                        description: TPM configures the trusted TPM identity used
+                          for node attestation.
+                        properties:
+                          ekPublicKey:
+                            description: |-
+                              EKPublicKey is the PEM-encoded TPM endorsement key public key. Metalman
+                              refuses attestation until an administrator sets it.
+                            type: string
+                        type: object
                     required:
                     - image
                     type: object
@@ -1480,6 +1497,13 @@ spec:
                   redfish:
                     description: Redfish configures optional Redfish BMC access.
                     properties:
+                      certFingerprint:
+                        description: |-
+                          CertFingerprint is the trusted SHA-256 fingerprint of the Redfish
+                          endpoint's TLS certificate, formatted as lowercase hex bytes separated
+                          by colons. Metalman refuses to connect until an administrator sets it.
+                        pattern: ^([0-9a-f]{2}:){31}[0-9a-f]{2}$
+                        type: string
                       deviceID:
                         default: "1"
                         description: |-
@@ -1524,6 +1548,16 @@ spec:
                       Examples: /dev/nvme0n1, /dev/sda, /dev/disk/by-id/...
                       When omitted, the installer chooses a target disk automatically.
                     type: string
+                  tpm:
+                    description: TPM configures the trusted TPM identity used for
+                      node attestation.
+                    properties:
+                      ekPublicKey:
+                        description: |-
+                          EKPublicKey is the PEM-encoded TPM endorsement key public key. Metalman
+                          refuses attestation until an administrator sets it.
+                        type: string
+                    type: object
                 required:
                 - image
                 type: object
@@ -1836,8 +1870,21 @@ spec:
                 properties:
                   certFingerprint:
                     description: |-
-                      CertFingerprint is the TLS certificate fingerprint for the
-                      Redfish endpoint, pinned on first connection.
+                      CertFingerprint is the legacy trust-on-first-use pin. Metalman copies
+                      it to spec.host.netboot.redfish.certFingerprint, then clears it.
+
+                      Legacy: use spec.host.netboot.redfish.certFingerprint.
+                    type: string
+                  observedAt:
+                    description: ObservedAt is when ObservedCertFingerprint was last
+                      observed.
+                    format: date-time
+                    type: string
+                  observedCertFingerprint:
+                    description: |-
+                      ObservedCertFingerprint is the certificate fingerprint metalman most
+                      recently observed. It is informational until an administrator copies
+                      it to spec.host.netboot.redfish.certFingerprint.
                     type: string
                 type: object
               ssh:
@@ -1854,8 +1901,25 @@ spec:
                 properties:
                   ekPublicKey:
                     description: |-
-                      EKPublicKey is the TPM endorsement key public key, written
-                      when the PXE boot image requests a bootstrap token.
+                      EKPublicKey is the legacy trust-on-first-use endorsement key. Metalman
+                      copies it to spec.host.netboot.tpm.ekPublicKey, then clears it.
+
+                      Legacy: use spec.host.netboot.tpm.ekPublicKey.
+                    type: string
+                  observedAt:
+                    description: ObservedAt is when ObservedEKPublicKey was last observed.
+                    format: date-time
+                    type: string
+                  observedEKPublicKey:
+                    description: |-
+                      ObservedEKPublicKey is the PEM-encoded endorsement key from the most
+                      recent attestation attempt. It is informational until an administrator
+                      copies it to spec.host.netboot.tpm.ekPublicKey.
+                    type: string
+                  observedFrom:
+                    description: |-
+                      ObservedFrom is the client IP of the attestation attempt that
+                      presented ObservedEKPublicKey.
                     type: string
                 type: object
             type: object

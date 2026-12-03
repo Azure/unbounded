@@ -74,6 +74,12 @@ func mediaMachine(target v1alpha3.MachineOperationTargetStatus) *v1alpha3.Machin
 	m.Spec.Host = &v1alpha3.HostSpec{Netboot: b.Netboot.DeepCopy()}
 	m.Status.Redfish = &v1alpha3.RedfishStatus{CertFingerprint: b.CertFingerprint}
 
+	// Operations written by older metalman versions stored the pin outside
+	// the netboot snapshot.
+	if rf := m.Spec.Netboot().Redfish; rf != nil && rf.CertFingerprint == "" {
+		rf.CertFingerprint = b.CertFingerprint
+	}
+
 	return m
 }
 
@@ -462,9 +468,22 @@ func (r *Reconciler) advanceVirtualMedia(ctx context.Context, op *v1alpha3.Machi
 			ID: id, Phase: "Preparing", MachineUID: machine.UID, Netboot: machine.Spec.Netboot().DeepCopy(),
 			Site: r.Site, NodeName: machine.NodeName(), PhaseStartedAt: &now,
 		}
-		if machine.Status.Redfish != nil {
-			target.BootMedia.CertFingerprint = machine.Status.Redfish.CertFingerprint
+		// Keep the deprecated field populated so an in-progress operation
+		// survives a metalman downgrade.
+		fingerprint := ""
+		if rf := target.BootMedia.Netboot.Redfish; rf != nil {
+			fingerprint = rf.CertFingerprint
 		}
+
+		if fingerprint == "" && machine.Status.Redfish != nil {
+			fingerprint = machine.Status.Redfish.CertFingerprint
+		}
+
+		if rf := target.BootMedia.Netboot.Redfish; rf != nil && rf.CertFingerprint == "" {
+			rf.CertFingerprint = fingerprint
+		}
+
+		target.BootMedia.CertFingerprint = fingerprint
 
 		return targetChange{target: target}
 	}

@@ -701,6 +701,116 @@ def machine_status() -> str | None:
     return result.stdout.strip() or None
 
 
+def machine_jsonpath(jsonpath: str, machine: str = NODE_NAME) -> str:
+    """Return a Machine jsonpath value, or an empty string when it is unset."""
+    result = subprocess.run(
+        [KUBECTL, "get", f"machines.{API_GROUP}", machine,
+         "-o", f"jsonpath={{{jsonpath}}}"],
+        capture_output=True, text=True,
+    )
+    if result.returncode != 0:
+        return ""
+    return result.stdout.strip()
+
+
+def wait_for_machine_value(
+    jsonpath: str,
+    description: str,
+    timeout: int = 600,
+    machine: str = NODE_NAME,
+) -> str:
+    """Wait for a non-empty Machine jsonpath value and return it."""
+    log(f"  Waiting for {description}...")
+    for elapsed in range(timeout):
+        check_procs()
+        value = machine_jsonpath(jsonpath, machine)
+        if value:
+            log(f"  Observed {description}")
+            return value
+        if elapsed > 0 and elapsed % 30 == 0:
+            log(f"    ({elapsed}s) {description} not recorded yet")
+        time.sleep(1)
+    die(f"Timed out waiting for {description}")
+
+
+def patch_machine_netboot(netboot: dict[str, Any], machine: str = NODE_NAME) -> None:
+    """Merge a patch into spec.host.netboot."""
+    patch = {"spec": {"host": {"netboot": netboot}}}
+    kubectl([
+        "patch", f"machines.{API_GROUP}", machine,
+        "--type=merge", "-p", json.dumps(patch),
+    ])
+
+
+def trust_observed_redfish_certificate(machine: str = NODE_NAME, timeout: int = 600) -> str:
+    """Simulate `kubectl unbounded machine trust` for the Redfish certificate."""
+    existing = machine_jsonpath(".spec.host.netboot.redfish.certFingerprint", machine)
+    if existing:
+        log("  Redfish certificate fingerprint is already trusted")
+        return existing
+    fingerprint = wait_for_machine_value(
+        ".status.redfish.observedCertFingerprint",
+        "observed Redfish certificate fingerprint",
+        timeout,
+        machine,
+    )
+    patch_machine_netboot({"redfish": {"certFingerprint": fingerprint}}, machine)
+    log(f"  Trusted Redfish certificate fingerprint {fingerprint}")
+    return fingerprint
+
+
+def trust_observed_tpm_ek(machine: str = NODE_NAME, timeout: int = 900) -> str:
+    """Simulate `kubectl unbounded machine trust` for the TPM EK."""
+    existing = machine_jsonpath(".spec.host.netboot.tpm.ekPublicKey", machine)
+    if existing:
+        log("  TPM EK public key is already trusted")
+        return existing
+    ek_public_key = wait_for_machine_value(
+        ".status.tpm.observedEKPublicKey",
+        "observed TPM EK public key",
+        timeout,
+        machine,
+    )
+    patch_machine_netboot({"tpm": {"ekPublicKey": ek_public_key}}, machine)
+    log("  Trusted observed TPM EK public key")
+    return ek_public_key
+
+
+def wait_machine_condition(
+    condition_type: str,
+    status: str = "True",
+    timeout: int = 300,
+    machine: str = NODE_NAME,
+) -> None:
+    """Wait for a Machine condition to reach the requested status."""
+    log(f"  Waiting for Machine condition {condition_type}={status}...")
+    for elapsed in range(timeout):
+        check_procs()
+        result = subprocess.run(
+            [KUBECTL, "get", f"machines.{API_GROUP}", machine, "-o", "json"],
+            capture_output=True, text=True,
+        )
+        if result.returncode == 0:
+            try:
+                conditions = json.loads(result.stdout).get("status", {}).get("conditions", [])
+            except json.JSONDecodeError:
+                conditions = []
+            for condition in conditions:
+                if condition.get("type") != condition_type:
+                    continue
+                if condition.get("status") == status:
+                    log(f"  Machine condition {condition_type}={status}")
+                    return
+                if elapsed > 0 and elapsed % 30 == 0:
+                    log(
+                        f"    ({elapsed}s) {condition_type} status={condition.get('status', '')}"
+                        f" reason={condition.get('reason', '')}"
+                    )
+                break
+        time.sleep(1)
+    die(f"Timed out waiting for Machine condition {condition_type}={status}")
+
+
 def wait_k8s_node(name: str, timeout: int = 1800) -> None:
     log(f"  Waiting for Kubernetes Node '{name}' to appear...")
     last_status: str | None = None
@@ -867,20 +977,28 @@ def operation_targets_node(op: dict[str, Any]) -> bool:
     return False
 
 
-def find_host_replace_operation(items: list[dict[str, Any]]) -> dict[str, Any] | None:
+def find_host_replace_operation(
+    items: list[dict[str, Any]],
+    exclude_names: set[str] | None = None,
+) -> dict[str, Any] | None:
+    exclude_names = exclude_names or set()
     candidates = [
         op for op in items
-        if op.get("spec", {}).get("operationKind") == "HostReplace" and operation_targets_node(op)
+        if op.get("spec", {}).get("operationKind") == "HostReplace"
+        and operation_targets_node(op)
+        and op.get("metadata", {}).get("name", "") not in exclude_names
     ]
     if not candidates:
         return None
+    # The smoke runs an enrollment repave before the real one. The newest
+    # operation is the one whose cloud-init result matters here.
     return sorted(candidates, key=lambda op: (
         op.get("metadata", {}).get("creationTimestamp", ""),
         op.get("metadata", {}).get("name", ""),
-    ))[0]
+    ), reverse=True)[0]
 
 
-def assert_cloud_init_done(timeout: int = 900) -> None:
+def assert_cloud_init_done(timeout: int = 900, exclude_names: set[str] | None = None) -> None:
     """Assert the HostReplace operation's CloudInitDone condition is True/Succeeded.
 
     Called before waiting for the Kubernetes Node to appear because
@@ -902,7 +1020,9 @@ def assert_cloud_init_done(timeout: int = 900) -> None:
         message = ""
         if result.returncode == 0:
             try:
-                op = find_host_replace_operation(json.loads(result.stdout).get("items", []))
+                op = find_host_replace_operation(
+                        json.loads(result.stdout).get("items", []), exclude_names
+                    )
                 if op is not None:
                     op_name = op.get("metadata", {}).get("name", "")
                     op_status = op.get("status", {})
@@ -965,6 +1085,35 @@ def wait_machine_operation_complete(name: str, timeout: int = 1800) -> None:
             log(f"    ({elapsed}s) MachineOperation '{name}' not found yet")
         time.sleep(1)
     die(f"Timed out waiting for MachineOperation '{name}'")
+
+
+def wait_machine_operation_terminal(name: str, timeout: int = 1800) -> str:
+    """Wait for a MachineOperation to finish and return its terminal phase.
+
+    Unlike wait_machine_operation_complete, a Failed phase is returned rather
+    than treated as a smoke failure. The enrollment repave is expected to fail
+    while the TPM EK is still untrusted.
+    """
+    log(f"  Waiting for MachineOperation '{name}' to reach a terminal phase...")
+    for elapsed in range(timeout):
+        check_procs()
+        result = subprocess.run(
+            [KUBECTL, "get", f"machineoperations.{API_GROUP}", name, "-o", "json"],
+            capture_output=True, text=True,
+        )
+        if result.returncode == 0:
+            status = json.loads(result.stdout).get("status", {})
+            phase = status.get("phase", "")
+            if phase in ("Complete", "Failed"):
+                log(f"  MachineOperation '{name}' reached phase {phase}")
+                return phase
+            if elapsed > 0 and elapsed % 30 == 0:
+                message = status.get("message", "")
+                log(f"    ({elapsed}s) MachineOperation phase={phase or 'empty'} message={message or 'empty'}")
+        elif elapsed > 0 and elapsed % 30 == 0:
+            log(f"    ({elapsed}s) MachineOperation '{name}' not found yet")
+        time.sleep(1)
+    die(f"Timed out waiting for MachineOperation '{name}' to finish")
 
 
 def create_machine_operation(
@@ -1330,21 +1479,23 @@ def main() -> None:
             "labels": {f"{API_GROUP}/site": SITE},
         },
         "spec": {
-            "pxe": {
-                "image": IMAGE_NAME,
-                "redfish": {
-                    "url": redfish_url,
-                    "username": "",
-                    "deviceID": VM_NAME,
-                    "passwordRef": {"name": "bmc-pass", "key": "password", "namespace": NODE_NS},
+            "host": {
+                "netboot": {
+                    "image": IMAGE_NAME,
+                    "redfish": {
+                        "url": redfish_url,
+                        "username": "",
+                        "deviceID": VM_NAME,
+                        "passwordRef": {"name": "bmc-pass", "key": "password", "namespace": NODE_NS},
+                    },
+                    "dhcpLeases": [{
+                        "mac": MAC_ADDRESS,
+                        "ipv4": NODE_IP,
+                        "subnetMask": "255.255.255.0",
+                        "gateway": GATEWAY,
+                        "dns": [DNS_SERVER],
+                    }],
                 },
-                "dhcpLeases": [{
-                    "mac": MAC_ADDRESS,
-                    "ipv4": NODE_IP,
-                    "subnetMask": "255.255.255.0",
-                    "gateway": GATEWAY,
-                    "dns": [DNS_SERVER],
-                }],
             },
             "agent": {
                 "image": AGENT_IMAGE_NAME_VM,
@@ -1383,6 +1534,21 @@ def main() -> None:
     time.sleep(2)
     check_procs()
 
+    log("Trusting the observed Redfish certificate")
+    trust_observed_redfish_certificate()
+    wait_machine_condition("RedfishReachable", "True", timeout=300)
+
+    # The first attestation cannot succeed until the TPM EK is trusted. Run an
+    # enrollment repave, which is expected to fail after recording the EK, then
+    # pin the observation and perform the real repave.
+    log("Running enrollment HostReplace to observe the TPM EK")
+    enrollment = create_machine_operation("smoke-host-enroll", "HostReplace")
+    enrollment_phase = wait_machine_operation_terminal(enrollment, timeout=1800)
+    log(f"Enrollment HostReplace finished with phase {enrollment_phase}")
+
+    log("Trusting the observed TPM EK")
+    trust_observed_tpm_ek()
+
     log("Triggering HostReplace through kubectl-unbounded")
     operation_log = TMPDIR / "kubectl-host-replace.log"
     operation_proc = run_kubectl_unbounded_operation(
@@ -1395,7 +1561,7 @@ def main() -> None:
     log(f"  Host disk after image builds:\n{df.stdout.strip()}")
 
     log("Waiting for cloud-init to complete...")
-    assert_cloud_init_done(timeout=900)
+    assert_cloud_init_done(timeout=900, exclude_names={"smoke-host-enroll"})
 
     wait_process_success(operation_proc, timeout=900)
     assert_log_contains(operation_log, "Cloud-init complete")

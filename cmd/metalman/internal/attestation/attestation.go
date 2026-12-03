@@ -81,6 +81,32 @@ func clientIP(r *http.Request) string {
 	return host
 }
 
+// recordObservedEK persists the presented EK for an administrator to
+// inspect. It is never used as a trust anchor.
+func (h *Handler) recordObservedEK(ctx context.Context, node *v1alpha3.Machine, ekPubPEM, sourceIP string, log *slog.Logger) bool {
+	if h.StatusUpdater == nil {
+		log.Error("attest: no status updater configured")
+		return false
+	}
+
+	now := metav1.Now()
+
+	if node.Status.TPM == nil {
+		node.Status.TPM = &v1alpha3.TPMStatus{}
+	}
+
+	node.Status.TPM.ObservedEKPublicKey = ekPubPEM
+	node.Status.TPM.ObservedAt = &now
+	node.Status.TPM.ObservedFrom = sourceIP
+
+	if err := h.StatusUpdater.Update(ctx, node); err != nil {
+		log.Error("attest: recording observed EK public key", "err", err)
+		return false
+	}
+
+	return true
+}
+
 // Attest handles the single-round-trip TPM attestation flow.
 // The node sends its EK and SRK public keys. The server wraps a random
 // AES-256 key via CreateCredential (bound to the EK and SRK), encrypts a
@@ -158,52 +184,61 @@ func (h *Handler) Attest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// TOFU: record or verify the EK public key. On first use the pin is
-	// only staged on the in-memory object here; it is persisted together
-	// with the bootstrap credential ID in a single status update after the
-	// token is minted (see below). A mismatched EK is rejected before any
-	// token is minted.
-	if node.Status.TPM == nil || node.Status.TPM.EKPublicKey == "" {
-		der, err := x509.MarshalPKIXPublicKey(ekKey)
-		if err != nil {
-			log.Error("attest: marshaling EK public key", "err", err)
+	// Marshal the presented EK once. It is either compared with the trusted
+	// key or recorded as an observation for an administrator to trust.
+	der, err := x509.MarshalPKIXPublicKey(ekKey)
+	if err != nil {
+		log.Error("attest: marshaling EK public key", "err", err)
+		http.Error(w, "internal error", http.StatusInternalServerError)
+
+		return
+	}
+
+	ekPubPEM := string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}))
+
+	trustedEK := ""
+	if netboot := node.Spec.Netboot(); netboot != nil && netboot.TPM != nil {
+		trustedEK = netboot.TPM.EKPublicKey
+	}
+
+	if trustedEK == "" {
+		if !h.recordObservedEK(ctx, node, ekPubPEM, ip, log) {
 			http.Error(w, "internal error", http.StatusInternalServerError)
-
 			return
 		}
 
-		ekPubPEM := string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}))
+		log.Warn("attest: EK public key is not trusted")
+		http.Error(w, "TPM endorsement key is not trusted; run: kubectl unbounded machine trust "+node.Name, http.StatusForbidden)
 
-		if node.Status.TPM == nil {
-			node.Status.TPM = &v1alpha3.TPMStatus{}
-		}
+		return
+	}
 
-		node.Status.TPM.EKPublicKey = ekPubPEM
+	trustedBlock, _ := pem.Decode([]byte(trustedEK))
+	if trustedBlock == nil {
+		log.Error("attest: invalid trusted EK public key PEM")
+		http.Error(w, "internal error", http.StatusInternalServerError)
 
-		log.Info("TOFU: staging EK public key")
-	} else {
-		block, _ := pem.Decode([]byte(node.Status.TPM.EKPublicKey))
-		if block == nil {
-			log.Error("attest: invalid stored EK public key PEM")
+		return
+	}
+
+	storedKey, err := x509.ParsePKIXPublicKey(trustedBlock.Bytes)
+	if err != nil {
+		log.Error("attest: parsing trusted EK public key", "err", err)
+		http.Error(w, "internal error", http.StatusInternalServerError)
+
+		return
+	}
+
+	if !publicKeysEqual(ekKey, storedKey) {
+		if !h.recordObservedEK(ctx, node, ekPubPEM, ip, log) {
 			http.Error(w, "internal error", http.StatusInternalServerError)
-
 			return
 		}
 
-		storedKey, err := x509.ParsePKIXPublicKey(block.Bytes)
-		if err != nil {
-			log.Error("attest: parsing stored EK public key", "err", err)
-			http.Error(w, "internal error", http.StatusInternalServerError)
+		log.Warn("attest: EK public key does not match trusted key")
+		http.Error(w, "TPM endorsement key does not match the trusted key; run: kubectl unbounded machine trust "+node.Name, http.StatusForbidden)
 
-			return
-		}
-
-		if !publicKeysEqual(ekKey, storedKey) {
-			log.Warn("attest: EK public key does not match stored key")
-			http.Error(w, "EK public key does not match stored key", http.StatusForbidden)
-
-			return
-		}
+		return
 	}
 
 	// Decode SRK TPM2B_PUBLIC and compute its Name for CreateCredential.
@@ -310,9 +345,8 @@ func (h *Handler) Attest(w http.ResponseWriter, r *http.Request) {
 		IssuedAt:     &issuedAt,
 	}
 
-	// Single status update: persists the TOFU EK pin (if staged above) and
-	// the bootstrap credential ID together. A conflict or any other error
-	// aborts without returning the token.
+	// The bootstrap credential ID is persisted before the token is handed
+	// out. A conflict or any other error aborts without returning the token.
 	if err := h.StatusUpdater.Update(ctx, node); err != nil {
 		log.Error("attest: recording bootstrap credential on Machine status", "err", err)
 		http.Error(w, "internal error", http.StatusInternalServerError)

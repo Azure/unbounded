@@ -93,6 +93,63 @@ func testEKKeyPair(t *testing.T) (*rsa.PrivateKey, []byte) {
 	return priv, rsaKeyToTPM2BPublicEK(t, &priv.PublicKey)
 }
 
+// testEKPublicKeyPEM returns the PEM-encoded PKIX public key for a
+// TPM2B_PUBLIC EK, in the format stored in spec.netboot.tpm.ekPublicKey.
+func testEKPublicKeyPEM(t *testing.T, ekPub []byte) string {
+	t.Helper()
+
+	ekTPM2B, err := tpm2.Unmarshal[tpm2.TPM2BPublic, *tpm2.TPM2BPublic](ekPub)
+	require.NoError(t, err)
+
+	ekTPMPub, err := ekTPM2B.Contents()
+	require.NoError(t, err)
+
+	ekKey, err := tpm2.Pub(*ekTPMPub)
+	require.NoError(t, err)
+
+	der, err := x509.MarshalPKIXPublicKey(ekKey)
+	require.NoError(t, err)
+
+	return string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}))
+}
+
+// setTrustedEK configures the trusted EK on the Machine's netboot config.
+func setTrustedEK(t *testing.T, node *v1alpha3.Machine, ekPub []byte) {
+	t.Helper()
+
+	netboot := node.Spec.Netboot()
+	require.NotNil(t, netboot)
+
+	netboot.TPM = &v1alpha3.TPMSpec{EKPublicKey: testEKPublicKeyPEM(t, ekPub)}
+}
+
+// requireObservedEK checks the informational EK observation recorded when an
+// attestation is rejected.
+func requireObservedEK(t *testing.T, c client.Client, name, wantEKPEM, wantIP string) {
+	t.Helper()
+
+	var m v1alpha3.Machine
+	require.NoError(t, c.Get(t.Context(), client.ObjectKey{Name: name}, &m))
+	require.NotNil(t, m.Status.TPM)
+	require.Equal(t, wantEKPEM, m.Status.TPM.ObservedEKPublicKey)
+	require.NotNil(t, m.Status.TPM.ObservedAt)
+	require.Equal(t, wantIP, m.Status.TPM.ObservedFrom)
+}
+
+// requireNoObservedEK checks that a successful attestation did not record an
+// informational EK observation.
+func requireNoObservedEK(t *testing.T, m *v1alpha3.Machine) {
+	t.Helper()
+
+	if m.Status.TPM == nil {
+		return
+	}
+
+	require.Empty(t, m.Status.TPM.ObservedEKPublicKey)
+	require.Nil(t, m.Status.TPM.ObservedAt)
+	require.Empty(t, m.Status.TPM.ObservedFrom)
+}
+
 // testSRKPub generates a random SRK-like TPM2B_PUBLIC and its TPM Name.
 func testSRKPub(t *testing.T) (srkPub, srkName []byte) {
 	t.Helper()
@@ -312,7 +369,7 @@ func activateCredential(t *testing.T, ekPriv *rsa.PrivateKey, credentialBlob, en
 	return decrypted[2 : 2+credSize]
 }
 
-func TestAttestTOFUStoresKey(t *testing.T) {
+func TestAttestUntrustedEKRecordsObservation(t *testing.T) {
 	_, ekPub := testEKKeyPair(t)
 	srkPub, _ := testSRKPub(t)
 
@@ -327,45 +384,20 @@ func TestAttestTOFUStoresKey(t *testing.T) {
 
 	handler := testHandler(t, node)
 
-	// First attest should TOFU-store the EK public key.
-	resp := doAttest(t, handler, "10.0.1.10", ekPub, srkPub)
+	// With no trusted EK configured, attestation is rejected and the
+	// presented EK is recorded for an administrator to inspect.
+	w := rawAttest(handler, "10.0.1.10", ekPub, srkPub)
+	require.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
+	require.Contains(t, w.Body.String(), "not trusted")
+	require.Contains(t, w.Body.String(), "kubectl unbounded machine trust")
 
-	if len(resp.CredentialBlob) == 0 {
-		t.Fatal("expected non-empty credential blob")
-	}
-
-	if len(resp.EncryptedSecret) == 0 {
-		t.Fatal("expected non-empty encrypted secret")
-	}
-
-	if len(resp.EncryptedToken) == 0 {
-		t.Fatal("expected non-empty encrypted token")
-	}
-
-	// Verify the EKPublicKey was stored on the Machine.
-	updated, err := handler.LookupNodeByIP(t.Context(), "10.0.1.10")
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if updated.Status.TPM == nil || updated.Status.TPM.EKPublicKey == "" {
-		t.Fatal("expected EKPublicKey to be stored after TOFU")
-	}
-
-	block, _ := pem.Decode([]byte(updated.Status.TPM.EKPublicKey))
-	if block == nil || block.Type != "PUBLIC KEY" {
-		t.Fatal("stored EKPub is not valid PEM PUBLIC KEY")
-	}
-
-	// Second attest with the same key should succeed.
-	resp2 := doAttest(t, handler, "10.0.1.10", ekPub, srkPub)
-	if len(resp2.CredentialBlob) == 0 {
-		t.Fatal("expected second attest to succeed")
-	}
+	c := handler.StatusUpdater.(*testStatusUpdater).client
+	requireObservedEK(t, c, "node-01", testEKPublicKeyPEM(t, ekPub), "10.0.1.10")
 }
 
-func TestAttestTOFURejectsNewKey(t *testing.T) {
-	_, ekPub := testEKKeyPair(t)
+func TestAttestMismatchedEKRecordsObservation(t *testing.T) {
+	_, trustedEKPub := testEKKeyPair(t)
+	_, presentedEKPub := testEKKeyPair(t)
 	srkPub, _ := testSRKPub(t)
 
 	node := &v1alpha3.Machine{
@@ -376,28 +408,19 @@ func TestAttestTOFURejectsNewKey(t *testing.T) {
 			},
 		},
 	}
+	setTrustedEK(t, node, trustedEKPub)
 
 	handler := testHandler(t, node)
 
-	// First attest TOFU-stores the key.
-	doAttest(t, handler, "10.0.1.11", ekPub, srkPub)
+	// A presented EK that differs from the trusted key is rejected and the
+	// presented EK is recorded for an administrator to inspect.
+	w := rawAttest(handler, "10.0.1.11", presentedEKPub, srkPub)
+	require.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
+	require.Contains(t, w.Body.String(), "does not match the trusted key")
+	require.Contains(t, w.Body.String(), "kubectl unbounded machine trust")
 
-	// Generate a different EK key pair.
-	_, differentEKPub := testEKKeyPair(t)
-
-	// Attest with a different key should be rejected.
-	body, _ := json.Marshal(AttestRequest{
-		EKPub:  differentEKPub,
-		SRKPub: srkPub,
-	})
-	req := httptest.NewRequest(http.MethodPost, "/attest", bytes.NewReader(body))
-	req.RemoteAddr = "10.0.1.11:12345"
-	w := httptest.NewRecorder()
-	handler.Attest(w, req)
-
-	if w.Code != http.StatusForbidden {
-		t.Fatalf("expected 403, got %d: %s", w.Code, w.Body.String())
-	}
+	c := handler.StatusUpdater.(*testStatusUpdater).client
+	requireObservedEK(t, c, "node-tofu-reject", testEKPublicKeyPEM(t, presentedEKPub), "10.0.1.11")
 }
 
 func TestAttestRetainedMediaAfterLeaseEdit(t *testing.T) {
@@ -410,6 +433,8 @@ func TestAttestRetainedMediaAfterLeaseEdit(t *testing.T) {
 			DHCPLeases:   []v1alpha3.DHCPLease{{MAC: "02:11:22:33:44:55", IPv4: "192.0.2.20", SubnetMask: "255.255.255.0", Gateway: "192.0.2.1"}},
 		}}},
 	}
+	setTrustedEK(t, node, ekPub)
+
 	now := metav1.Now()
 	op := &v1alpha3.MachineOperation{
 		ObjectMeta: metav1.ObjectMeta{Name: "replace", UID: "replace-uid"},
@@ -444,7 +469,7 @@ func TestAttestRetainedMediaAfterLeaseEdit(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, fakeJWT(t, map[string]any{"jti": "jti-1"}), string(token))
 	require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(node), node))
-	require.NotEmpty(t, node.Status.TPM.EKPublicKey)
+	requireNoObservedEK(t, node)
 	require.Equal(t, "192.0.2.99", node.Spec.Netboot().DHCPLeases[0].IPv4)
 
 	body, err := json.Marshal(AttestRequest{EKPub: ekPub, SRKPub: srkPub})
@@ -460,23 +485,12 @@ func TestAttestRetainedMediaAfterLeaseEdit(t *testing.T) {
 	require.Equal(t, http.StatusNotFound, w.Code, w.Body.String())
 }
 
-func TestAttestEKMismatch(t *testing.T) {
+func TestAttestLegacyStatusEKIsNotTrusted(t *testing.T) {
 	_, ekPub := testEKKeyPair(t)
 	srkPub, _ := testSRKPub(t)
 
-	// Generate a DIFFERENT key pair and store its public key as EKPub PEM.
-	otherPriv, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	der, err := x509.MarshalPKIXPublicKey(&otherPriv.PublicKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	otherPubPEM := string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}))
-
+	// The legacy status.tpm.ekPublicKey pin is no longer a trust anchor, even
+	// when it matches the presented EK.
 	node := &v1alpha3.Machine{
 		ObjectMeta: metav1.ObjectMeta{Name: "node-03"},
 		Spec: v1alpha3.MachineSpec{
@@ -485,24 +499,18 @@ func TestAttestEKMismatch(t *testing.T) {
 			},
 		},
 		Status: v1alpha3.MachineStatus{
-			TPM: &v1alpha3.TPMStatus{EKPublicKey: otherPubPEM},
+			TPM: &v1alpha3.TPMStatus{EKPublicKey: testEKPublicKeyPEM(t, ekPub)},
 		},
 	}
 
 	handler := testHandler(t, node)
 
-	body, _ := json.Marshal(AttestRequest{
-		EKPub:  ekPub,
-		SRKPub: srkPub,
-	})
-	req := httptest.NewRequest(http.MethodPost, "/attest", bytes.NewReader(body))
-	req.RemoteAddr = "10.0.1.12:12345"
-	w := httptest.NewRecorder()
-	handler.Attest(w, req)
+	w := rawAttest(handler, "10.0.1.12", ekPub, srkPub)
+	require.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
+	require.Contains(t, w.Body.String(), "not trusted")
 
-	if w.Code != http.StatusForbidden {
-		t.Fatalf("expected 403, got %d: %s", w.Code, w.Body.String())
-	}
+	c := handler.StatusUpdater.(*testStatusUpdater).client
+	requireObservedEK(t, c, "node-03", testEKPublicKeyPEM(t, ekPub), "10.0.1.12")
 }
 
 // TestAttestE2E tests the full attest + ActivateCredential + decrypt flow.
@@ -518,6 +526,7 @@ func TestAttestE2E(t *testing.T) {
 			},
 		},
 	}
+	setTrustedEK(t, node, ekPub)
 
 	handler := testHandler(t, node)
 	resp := doAttest(t, handler, "10.0.1.13", ekPub, srkPub)
@@ -731,10 +740,12 @@ func setTokenReactor(handler *Handler, token string, calls *int) {
 		})
 }
 
-func TestAttestRecordsCredentialIDWithEKInOneUpdate(t *testing.T) {
+func TestAttestRecordsCredentialIDInOneUpdate(t *testing.T) {
 	_, ekPub := testEKKeyPair(t)
 	srkPub, _ := testSRKPub(t)
-	handler := testHandler(t, newPXEMachine("bind-01", "aa:bb:cc:dd:ee:10", "10.0.2.10"))
+	node := newPXEMachine("bind-01", "aa:bb:cc:dd:ee:10", "10.0.2.10")
+	setTrustedEK(t, node, ekPub)
+	handler := testHandler(t, node)
 	inner := handler.StatusUpdater.(*testStatusUpdater)
 	counter := &countingStatusUpdater{inner: inner}
 	handler.StatusUpdater = counter
@@ -744,13 +755,12 @@ func TestAttestRecordsCredentialIDWithEKInOneUpdate(t *testing.T) {
 	doAttest(t, handler, "10.0.2.10", ekPub, srkPub)
 
 	require.Equal(t, 1, counter.calls)
-	require.NotNil(t, counter.seen[0].Status.TPM)
-	require.NotEmpty(t, counter.seen[0].Status.TPM.EKPublicKey)
+	requireNoObservedEK(t, counter.seen[0])
 	require.NotNil(t, counter.seen[0].Status.Bootstrap)
 
 	var m v1alpha3.Machine
 	require.NoError(t, inner.client.Get(t.Context(), client.ObjectKey{Name: "bind-01"}, &m))
-	require.NotEmpty(t, m.Status.TPM.EKPublicKey)
+	requireNoObservedEK(t, &m)
 	require.NotNil(t, m.Status.Bootstrap)
 	require.Equal(t, "JTI=jti-1", m.Status.Bootstrap.CredentialID)
 	require.Equal(t, "bind-01", m.Status.Bootstrap.NodeName)
@@ -761,7 +771,9 @@ func TestAttestRecordsCredentialIDWithEKInOneUpdate(t *testing.T) {
 func TestAttestReattestReplacesCredentialID(t *testing.T) {
 	_, ekPub := testEKKeyPair(t)
 	srkPub, _ := testSRKPub(t)
-	handler := testHandler(t, newPXEMachine("bind-02", "aa:bb:cc:dd:ee:11", "10.0.2.11"))
+	node := newPXEMachine("bind-02", "aa:bb:cc:dd:ee:11", "10.0.2.11")
+	setTrustedEK(t, node, ekPub)
+	handler := testHandler(t, node)
 	c := handler.StatusUpdater.(*testStatusUpdater).client
 
 	doAttest(t, handler, "10.0.2.11", ekPub, srkPub)
@@ -769,12 +781,12 @@ func TestAttestReattestReplacesCredentialID(t *testing.T) {
 	var m v1alpha3.Machine
 	require.NoError(t, c.Get(t.Context(), client.ObjectKey{Name: "bind-02"}, &m))
 	require.Equal(t, "JTI=jti-1", m.Status.Bootstrap.CredentialID)
-	firstEK := m.Status.TPM.EKPublicKey
+	requireNoObservedEK(t, &m)
 
 	doAttest(t, handler, "10.0.2.11", ekPub, srkPub)
 	require.NoError(t, c.Get(t.Context(), client.ObjectKey{Name: "bind-02"}, &m))
 	require.Equal(t, "JTI=jti-2", m.Status.Bootstrap.CredentialID)
-	require.Equal(t, firstEK, m.Status.TPM.EKPublicKey)
+	requireNoObservedEK(t, &m)
 }
 
 func TestAttestMissingJTIFailsClosed(t *testing.T) {
@@ -788,7 +800,9 @@ func TestAttestMissingJTIFailsClosed(t *testing.T) {
 		"bad base64": "a.!!!.c",
 	} {
 		t.Run(name, func(t *testing.T) {
-			handler := testHandler(t, newPXEMachine("bind-03", "aa:bb:cc:dd:ee:12", "10.0.2.12"))
+			node := newPXEMachine("bind-03", "aa:bb:cc:dd:ee:12", "10.0.2.12")
+			setTrustedEK(t, node, ekPub)
+			handler := testHandler(t, node)
 			c := handler.StatusUpdater.(*testStatusUpdater).client
 
 			var calls int
@@ -811,7 +825,9 @@ func TestAttestMissingJTIFailsClosed(t *testing.T) {
 func TestAttestStatusUpdateFailureWithholdsToken(t *testing.T) {
 	_, ekPub := testEKKeyPair(t)
 	srkPub, _ := testSRKPub(t)
-	handler := testHandler(t, newPXEMachine("bind-04", "aa:bb:cc:dd:ee:13", "10.0.2.13"))
+	node := newPXEMachine("bind-04", "aa:bb:cc:dd:ee:13", "10.0.2.13")
+	setTrustedEK(t, node, ekPub)
+	handler := testHandler(t, node)
 	handler.StatusUpdater = &countingStatusUpdater{
 		inner: handler.StatusUpdater,
 		err:   fmt.Errorf("conflict"),
@@ -825,7 +841,9 @@ func TestAttestStatusUpdateFailureWithholdsToken(t *testing.T) {
 func TestAttestStatusConflictWithholdsToken(t *testing.T) {
 	_, ekPub := testEKKeyPair(t)
 	srkPub, _ := testSRKPub(t)
-	handler := testHandler(t, newPXEMachine("bind-05", "aa:bb:cc:dd:ee:14", "10.0.2.14"))
+	node := newPXEMachine("bind-05", "aa:bb:cc:dd:ee:14", "10.0.2.14")
+	setTrustedEK(t, node, ekPub)
+	handler := testHandler(t, node)
 	c := handler.StatusUpdater.(*testStatusUpdater).client
 	lookup := handler.LookupNodeByIP
 	// Return a stale copy, then bump the stored object so the update conflicts.
@@ -851,7 +869,9 @@ func TestAttestEKMismatchMintsNoToken(t *testing.T) {
 	_, ekPub := testEKKeyPair(t)
 	_, otherEKPub := testEKKeyPair(t)
 	srkPub, _ := testSRKPub(t)
-	handler := testHandler(t, newPXEMachine("bind-06", "aa:bb:cc:dd:ee:15", "10.0.2.15"))
+	node := newPXEMachine("bind-06", "aa:bb:cc:dd:ee:15", "10.0.2.15")
+	setTrustedEK(t, node, ekPub)
+	handler := testHandler(t, node)
 	doAttest(t, handler, "10.0.2.15", ekPub, srkPub)
 
 	var calls int
@@ -859,11 +879,15 @@ func TestAttestEKMismatchMintsNoToken(t *testing.T) {
 
 	w := rawAttest(handler, "10.0.2.15", otherEKPub, srkPub)
 	require.Equal(t, http.StatusForbidden, w.Code)
+	require.Contains(t, w.Body.String(), "does not match the trusted key")
 	require.Equal(t, 0, calls)
 
+	c := handler.StatusUpdater.(*testStatusUpdater).client
+
 	var m v1alpha3.Machine
-	require.NoError(t, handler.StatusUpdater.(*testStatusUpdater).client.Get(t.Context(), client.ObjectKey{Name: "bind-06"}, &m))
+	require.NoError(t, c.Get(t.Context(), client.ObjectKey{Name: "bind-06"}, &m))
 	require.Equal(t, "JTI=jti-1", m.Status.Bootstrap.CredentialID)
+	requireObservedEK(t, c, "bind-06", testEKPublicKeyPEM(t, otherEKPub), "10.0.2.15")
 }
 
 func TestCredentialIDFromToken(t *testing.T) {
@@ -933,7 +957,9 @@ func TestAttestIgnoresForwardedHeaders(t *testing.T) {
 func TestAttestRecordsLookupNodeName(t *testing.T) {
 	_, ekPub := testEKKeyPair(t)
 	srkPub, _ := testSRKPub(t)
-	handler := testHandler(t, newPXEMachine("bind-ref", "aa:bb:cc:dd:ee:1f", "10.0.2.31"))
+	node := newPXEMachine("bind-ref", "aa:bb:cc:dd:ee:1f", "10.0.2.31")
+	setTrustedEK(t, node, ekPub)
+	handler := testHandler(t, node)
 	c := handler.StatusUpdater.(*testStatusUpdater).client
 
 	// The lookup may pin a node name (for example the name a virtual-media

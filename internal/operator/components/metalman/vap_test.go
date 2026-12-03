@@ -106,6 +106,7 @@ func TestBootstrapPolicyValidations(t *testing.T) {
 	policy := supportObject(t, "ValidatingAdmissionPolicy", bootstrapPolicyName)
 
 	tpm := map[string]any{"ekPublicKey": "pem-a"}
+	redfish := map[string]any{"certFingerprint": "fp-a"}
 	boot := map[string]any{"credentialID": "JTI=a", "issuedAt": "2026-01-01T00:00:00Z"}
 
 	machine := func(status map[string]any) map[string]any {
@@ -150,6 +151,30 @@ func TestBootstrapPolicyValidations(t *testing.T) {
 		{
 			name: "no tpm unchanged", operation: "UPDATE", subResource: "status", extra: extra("JTI=a"),
 			oldObject: machine(map[string]any{"bootstrap": boot}), object: machine(map[string]any{"bootstrap": boot}), want: true,
+		},
+		{
+			name: "changes redfish", operation: "UPDATE", subResource: "status", extra: extra("JTI=a"),
+			oldObject: machine(map[string]any{"redfish": redfish, "bootstrap": boot}),
+			object:    machine(map[string]any{"redfish": map[string]any{"certFingerprint": "fp-b"}, "bootstrap": boot}),
+		},
+		{
+			name: "removes redfish", operation: "UPDATE", subResource: "status", extra: extra("JTI=a"),
+			oldObject: machine(map[string]any{"redfish": redfish, "bootstrap": boot}),
+			object:    machine(map[string]any{"bootstrap": boot}),
+		},
+		{
+			name: "adds redfish", operation: "UPDATE", subResource: "status", extra: extra("JTI=a"),
+			oldObject: machine(map[string]any{"bootstrap": boot}),
+			object:    machine(map[string]any{"redfish": redfish, "bootstrap": boot}),
+		},
+		{
+			name: "redfish unchanged", operation: "UPDATE", subResource: "status", extra: extra("JTI=a"),
+			oldObject: machine(map[string]any{"redfish": redfish, "bootstrap": boot}),
+			object: machine(map[string]any{
+				"redfish": redfish, "bootstrap": boot,
+				"conditions": []any{map[string]any{"type": "AgentBootstrapped"}},
+			}),
+			want: true,
 		},
 		{
 			name: "changes bootstrap", operation: "UPDATE", subResource: "status", extra: extra("JTI=a"),

@@ -38,7 +38,14 @@ EOF
 # Store the BMC's Redfish password
 kubectl create secret generic bmc-node-01-pass --from-literal=password=example-password
 
+# Review the observed BMC certificate fingerprint and pin it
+kubectl unbounded machine trust node-01
+
 # Repave the node via PXE
+kubectl unbounded machine repave node-01
+
+# The first boot records the TPM EK and stops. Trust it, then repave again.
+kubectl unbounded machine trust node-01
 kubectl unbounded machine repave node-01
 ```
 
@@ -125,14 +132,18 @@ and `Forwarded` headers are ignored, so metalman is not supported behind an
 HTTP proxy.
 
 Bootstrap tokens are delivered using the standard TPM 2.0 credential encryption workflow.
-The client's endorsement key (EK) public key is stored in `status.tpm.ekPublicKey` when first seen.
-So it's possible to prove that the bootstrap token was delivered only to trusted hosts.
+Metalman records the client's endorsement key (EK) public key in
+`status.tpm.observedEKPublicKey`, but it does not trust it on first use. An
+administrator reviews the observation and pins it into
+`spec.host.netboot.tpm.ekPublicKey` with `kubectl unbounded machine trust`.
+Attestation is rejected until then, so the bootstrap token can only be
+delivered to a host whose TPM an administrator has trusted.
 
 Before returning the token, metalman records its credential ID (`JTI=<jti>`)
-in `status.bootstrap.credentialID` and `status.bootstrap.issuedAt`, in the
-same status update as the EK pin. Re-attesting replaces it. This requires
-Kubernetes 1.30+ (ServiceAccount tokens with a `jti`); otherwise attestation
-fails. The served agent config pins the node name to the Machine's node name
+in `status.bootstrap.credentialID` and `status.bootstrap.issuedAt`.
+Re-attesting replaces it. This requires Kubernetes 1.30+ (ServiceAccount
+tokens with a `jti`); otherwise attestation fails. The served agent config
+pins the node name to the Machine's node name
 (`spec.kubernetes.nodeRef.name`, else the Machine name).
 
 The token is scoped to its Machine:
@@ -287,9 +298,35 @@ spec:
 
 The BMC password is read from the Secret named by `passwordRef`. The key
 defaults to `password` when `passwordRef.key` is omitted.
-On first connection, the controller captures the BMC's TLS certificate
-fingerprint and pins it in `status.redfish.certFingerprint` for subsequent
-requests.
+
+When `spec.host.netboot.redfish.certFingerprint` is empty, metalman observes
+the BMC's TLS certificate, records it in
+`status.redfish.observedCertFingerprint`, and reports
+`RedfishReachable=False` with reason `CertificateNotTrusted`. Verify the
+fingerprint and run `kubectl unbounded machine trust node-01` to pin it into
+`spec.host.netboot.redfish.certFingerprint`. Metalman then connects only to a
+BMC that presents that certificate. After a legitimate certificate rotation,
+verify the new observation and run `kubectl unbounded machine trust node-01
+--redfish --replace`.
+
+#### Trusting a Machine
+
+`kubectl unbounded machine trust NAME` reviews the observed Redfish
+fingerprint and TPM EK and pins them into the Machine spec. It accepts:
+
+| Flag | Purpose |
+|------|---------|
+| `--yes` | Skip confirmation. |
+| `--redfish` | Trust only the Redfish certificate. Required to replace an existing Redfish pin. |
+| `--tpm` | Trust only the TPM endorsement key. Required to replace an existing TPM pin. |
+| `--replace` | Replace the selected existing pin. |
+| `--redfish-cert-fingerprint` | Supply a verified fingerprint instead of the observed value. |
+| `--ek-public-key-file` | Read the TPM EK public key from a PEM file instead of the observed value. |
+| `--timeout` | Bound the wait for the Redfish reachability check (default `2m`; `0` waits indefinitely). |
+
+The command does not reboot the machine. After the TPM EK is trusted, the next
+attestation uses it. After the Redfish fingerprint is pinned, the command waits
+for `RedfishReachable=True`.
 
 To repave a node with BMC access:
 

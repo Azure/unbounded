@@ -108,7 +108,7 @@ func standardMediaCleanupClient(t *testing.T, failure standardMediaDiscoveryFail
 		_ = json.NewEncoder(w).Encode(body)
 	}))
 	t.Cleanup(srv.Close)
-	bmc, err := redfish.Dial(t.Context(), srv.URL, "", "admin", "secret", "1")
+	bmc, err := redfish.Dial(t.Context(), srv.URL, "fp", "admin", "secret", "1")
 	require.NoError(t, err)
 	t.Cleanup(bmc.Close)
 	require.True(t, bmc.VirtualMediaStagingReadOnly())
@@ -303,7 +303,7 @@ func TestStandardVirtualMediaCleanupRetainsPendingInsertion(t *testing.T) {
 				_ = json.NewEncoder(w).Encode(body)
 			}))
 			t.Cleanup(srv.Close)
-			bmc, err := redfish.Dial(t.Context(), srv.URL, "", "admin", "secret", "1")
+			bmc, err := redfish.Dial(t.Context(), srv.URL, "fp", "admin", "secret", "1")
 			require.NoError(t, err)
 			t.Cleanup(bmc.Close)
 			r.PowerClients = standardMediaTestClient{Client: bmc}
@@ -361,7 +361,7 @@ func TestStandardVirtualMediaCleanupRetainsPendingInsertion(t *testing.T) {
 
 			// Neither client nor controller remembers the successful eject.
 			bmc.Close()
-			bmc, err = redfish.Dial(t.Context(), srv.URL, "", "admin", "secret", "1")
+			bmc, err = redfish.Dial(t.Context(), srv.URL, "fp", "admin", "secret", "1")
 			require.NoError(t, err)
 			t.Cleanup(bmc.Close)
 			r = testReconciler(base, standardMediaTestClient{Client: bmc}, r.Site)

@@ -28,13 +28,15 @@ func (f *RedfishPowerClientFactory) ForMachine(ctx context.Context, machine *v1a
 
 	rf := machine.Spec.Netboot().Redfish
 
-	fingerprint := ""
-	if machine.Status.Redfish != nil {
+	fingerprint := rf.CertFingerprint
+	if fingerprint == "" && machine.Status.Redfish != nil {
+		// Gracefully honor pins written by older metalman versions until the
+		// trust controller migrates them into spec.
 		fingerprint = machine.Status.Redfish.CertFingerprint
 	}
 
 	if fingerprint == "" {
-		return nil, fmt.Errorf("machine %s has no Redfish certificate fingerprint", machine.Name)
+		return nil, fmt.Errorf("machine %s has no trusted Redfish certificate fingerprint; run: kubectl unbounded machine trust %s", machine.Name, machine.Name)
 	}
 
 	password, err := redfishPassword(ctx, f.Reader, rf.PasswordRef)

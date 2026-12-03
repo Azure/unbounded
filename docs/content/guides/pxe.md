@@ -188,6 +188,69 @@ spec:
 
 Store BMC passwords in a Secret referenced by `passwordRef`. `passwordRef.key` names the Secret key that holds the password and defaults to `password`. See the [CRD Reference]({{< relref "/reference/machina-crd" >}}) for all fields.
 
+After the Machine is created, use `kubectl unbounded machine trust` to populate
+`redfish.certFingerprint` and `tpm.ekPublicKey`; see
+[Trust Anchors](#trust-anchors).
+
+## Trust Anchors
+
+Metalman does not use trust on first use. A Machine has two trust anchors, and
+both must be pinned into `spec.host.netboot` before provisioning can complete:
+
+| Trust anchor | Spec field | Observation |
+|--------------|------------|-------------|
+| Redfish certificate | `spec.host.netboot.redfish.certFingerprint` | `status.redfish.observedCertFingerprint` |
+| TPM endorsement key | `spec.host.netboot.tpm.ekPublicKey` | `status.tpm.observedEKPublicKey` |
+
+### Redfish certificate
+
+When metalman first connects to a BMC, it records the certificate fingerprint
+in `status.redfish.observedCertFingerprint` and sets
+`RedfishReachable=False` with reason `CertificateNotTrusted`. Verify the
+fingerprint out of band, then run:
+
+```bash
+kubectl unbounded machine trust server-01
+```
+
+The command shows the observed values, asks for confirmation, and writes them
+to `spec.host.netboot`. It waits for `RedfishReachable=True` after pinning the
+Redfish certificate. It does not reboot the machine.
+
+To pin a value you already verified:
+
+```bash
+kubectl unbounded machine trust server-01 --redfish-cert-fingerprint aa:bb:cc:dd:ee:ff:00:11:22:33:44:55:66:77:88:99:aa:bb:cc:dd:ee:ff:00:11:22:33:44:55:66:77:88:99
+```
+
+### TPM endorsement key
+
+The first attestation attempt records the EK in
+`status.tpm.observedEKPublicKey` (with `observedAt` and `observedFrom`) and
+fails with HTTP 403. Verify the key and run:
+
+```bash
+kubectl unbounded machine trust server-01
+```
+
+Or supply a PEM file:
+
+```bash
+kubectl unbounded machine trust server-01 --ek-public-key-file ek.pem
+```
+
+The command does not reboot the machine. The next attestation uses the trusted
+key; if the first boot already failed, retry provisioning so the machine
+attests again.
+
+`--yes` skips confirmation, `--redfish` or `--tpm` selects one anchor, and
+`--replace` replaces the selected pin,
+`--timeout` bounds the Redfish reachability wait (default `2m`; `0` waits
+indefinitely).
+
+The deprecated `status.redfish.certFingerprint` and `status.tpm.ekPublicKey`
+fields are migrated into spec automatically and cleared.
+
 ## Bonds and VLANs
 
 Set `spec.host.netboot.network` to give a host bonds, VLANs, static addresses,
@@ -336,7 +399,7 @@ spec:
 
 ## Boot Flow
 
-1. **Repave requested.** A `HostReplace` `MachineOperation` targets the Machine. Metalman sets the boot override and force-restarts the server. For `bootProtocol: PXE`, it selects PXE boot. For `bootProtocol: HTTP`, it sets a Redfish UEFI HTTP boot URL from the netboot image metadata. For `bootProtocol: VirtualMedia`, it prepares an operation-owned bootstrap ISO and mounts it through Redfish.
+1. **Repave requested.** The Machine's Redfish certificate must already be trusted; otherwise metalman cannot connect to the BMC. A `HostReplace` `MachineOperation` targets the Machine. Metalman sets the boot override and force-restarts the server. For `bootProtocol: PXE`, it selects PXE boot. For `bootProtocol: HTTP`, it sets a Redfish UEFI HTTP boot URL from the netboot image metadata. For `bootProtocol: VirtualMedia`, it prepares an operation-owned bootstrap ISO and mounts it through Redfish.
 2. **Boot handoff.** In PXE mode, DHCP assigns the static IP by MAC, advertises the TFTP bootfile, and TFTP serves `shimx64.efi`. In HTTP mode, Metalman configures the first lease as a static Redfish EthernetInterface and the firmware downloads the Redfish-supplied URL from Metalman's HTTP server; DHCP is not required for this path. In VirtualMedia mode, the firmware boots the mounted ISO; Metalman suppresses DHCP/TFTP boot hints, although the BMC must still retrieve the staged media.
 3. **GRUB decision.** A rendered `grub.cfg` checks for an active `HostReplace` `MachineOperation` targeting the Machine. If a repave is requested, GRUB boots the PXE installer; otherwise it chainloads the local OS. VirtualMedia carries install intent in its operation-owned ISO. When a Machine has multiple DHCP leases, metalman renders the lease matching the request source IP and passes that lease's MAC as `unbounded.boot_mac`.
    With `network` set, the ISO's GRUB does not use the network. It boots the installer from the ISO. The installer sets up the bond and VLANs, then gets its install instructions from `/bootmedia/<id>/install`.
@@ -348,21 +411,21 @@ spec:
    - Mounts the root filesystem and injects cloud-init config and the agent configuration.
    - Calls `/pxe/disable` on metalman to signal completion, then reboots.
 5. **First boot.** cloud-init downloads the `unbounded-agent` binary from metalman and runs `unbounded-agent start`.
-6. **Node join.** The agent installs containerd and kubelet, performs TPM attestation to obtain a bootstrap token (see below), configures kubelet, and starts it. The node TLS-bootstraps and reaches `Ready`.
+6. **Node join.** The agent installs containerd and kubelet, performs TPM attestation to obtain a bootstrap token (see below), configures kubelet, and starts it. The node TLS-bootstraps and reaches `Ready`. Attestation succeeds only after the Machine's TPM EK is trusted; if it was not trusted before first boot, trust it and retry provisioning.
 
 ## TPM Attestation
 
 Metalman uses TPM 2.0 to securely deliver a bootstrap token without embedding secrets in the image.
 
-1. On first boot, the `unbounded-agent` creates a TPM Endorsement Key (EK) and Storage Root Key (SRK), then POSTs them to metalman's `/attest` endpoint.
+1. On first boot, the `unbounded-agent` creates a TPM Endorsement Key (EK) and Storage Root Key (SRK), then POSTs them to metalman's `/attest` endpoint. Metalman records the presented EK in `status.tpm.observedEKPublicKey`. If `spec.host.netboot.tpm.ekPublicKey` is empty, it rejects the request with HTTP 403 and the bootstrap stops until an administrator trusts the key.
 {{< callout type="important" >}}
-Metalman uses trust-on-first-use (TOFU) for TPM attestation: once a machine's EK public key is stored in `status.tpm.ekPublicKey`, any attestation from a different EK is rejected (HTTP 403). If a TPM is legitimately replaced, you must clear `status.tpm.ekPublicKey` from the Machine CR before the machine can re-enroll.
+Metalman does not use trust on first use. Attestation succeeds only when the presented EK matches `spec.host.netboot.tpm.ekPublicKey`. Run `kubectl unbounded machine trust NAME` to review the observed EK and pin it. A different EK is rejected with HTTP 403 and recorded in `status.tpm.observedEKPublicKey`; use `--tpm --replace` after a legitimate TPM replacement.
 {{< /callout >}}
 
-3. Metalman wraps an AES-256 key via `tpm2.CreateCredential` (bound to the EK and SRK), then encrypts a 1-hour ServiceAccount token with AES-256-GCM and returns both to the client.
+3. Metalman wraps an AES-256 key via `tpm2.CreateCredential` (bound to the trusted EK and SRK), then encrypts a 1-hour ServiceAccount token with AES-256-GCM and returns both to the client.
 4. The agent uses the TPM `ActivateCredential` operation to recover the AES key, decrypts the token, and writes a bootstrap kubeconfig for kubelet to use during TLS bootstrapping.
 
-Before it returns the token, metalman stores the token's credential ID (`JTI=<jti>`) in the Machine's `status.bootstrap.credentialID` (with `issuedAt`), in the same status update that pins the EK. Attesting again replaces it. This needs Kubernetes 1.30 or later, where ServiceAccount tokens carry a `jti`. On older clusters attestation fails.
+Before it returns the token, metalman stores the token's credential ID (`JTI=<jti>`) in the Machine's `status.bootstrap.credentialID` (with `issuedAt`). Attesting again replaces it. This needs Kubernetes 1.30 or later, where ServiceAccount tokens carry a `jti`. On older clusters attestation fails.
 
 Metalman also sets the agent's node name to the Machine's node name (`spec.kubernetes.nodeRef.name`, or the Machine name if unset).
 
@@ -410,9 +473,9 @@ Running metalman's DHCP server on a network segment that already has an active D
 
 **DHCP not responding.** Confirm `--dhcp-interface` points to the correct NIC (broadcast mode) or that your relay agent forwards to metalman's DHCP port. Check that no other DHCP server is competing on the same segment.
 
-**BMC connection failures.** Metalman uses TLS TOFU for Redfish - the first connection captures the BMC certificate fingerprint in `status.redfish.certFingerprint`. If a BMC certificate rotates, clear the fingerprint from the Machine status. Verify HTTPS/443 connectivity from metalman to the BMC.
+**BMC connection failures.** Metalman connects only with the trusted fingerprint in `spec.host.netboot.redfish.certFingerprint`. Check the `RedfishReachable` condition. If the fingerprint is not set, verify `status.redfish.observedCertFingerprint` and run `kubectl unbounded machine trust NAME`. If the BMC certificate rotated, verify the new observation and run `kubectl unbounded machine trust NAME --redfish --replace`. Verify HTTPS/443 connectivity from metalman to the BMC.
 
-**TPM attestation rejected (403).** The EK public key has changed since the initial TOFU. If the TPM was legitimately replaced, clear `status.tpm.ekPublicKey` from the Machine CR to allow re-enrollment.
+**TPM attestation rejected (403).** The EK is not trusted yet, or it does not match `spec.host.netboot.tpm.ekPublicKey`. Inspect `status.tpm.observedEKPublicKey`, verify it, and run `kubectl unbounded machine trust NAME`. If the TPM was legitimately replaced, use `--tpm --replace` to pin the new key, then retry attestation.
 
 **Node not joining.** Verify the target machine can reach the Kubernetes API on TCP/6443. Check that the `metalman-bootstrap` ServiceAccount and RBAC are in place, that the Machine has `status.bootstrap.credentialID` set, and that the metalman controller for the Machine's Site is running to approve the kubelet CSR. Inspect kubelet logs on the target for certificate signing request errors.
 

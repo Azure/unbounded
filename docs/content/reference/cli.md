@@ -254,6 +254,10 @@ Manage Unbounded machines.
 This is a command group with no action of its own. Use one of the subcommands
 below.
 
+| Command | Description |
+|---------|-------------|
+| `kubectl unbounded machine trust NAME` | Reviews observed BMC/TPM identity and pins it into the Machine spec. |
+
 ---
 
 ### `kubectl unbounded machine register`
@@ -365,6 +369,57 @@ selects where the node stack runs is:
 | `--experimental-container-isolation` | bool | `false` | Opts the generated agent configuration in to the experimental `container` mode (`Experimental.ContainerIsolation`), for `--isolation container` or a later change to it. |
 
 See [Selecting a mode]({{< relref "reference/agent/isolation#selecting-a-mode" >}}).
+
+---
+
+### `kubectl unbounded machine trust NAME`
+
+Review the Redfish BMC certificate fingerprint and TPM endorsement key (EK)
+observed by metalman, then pin them into the Machine spec as trust anchors.
+Metalman no longer trusts first-seen values.
+
+```bash
+kubectl unbounded machine trust server-01
+```
+
+The command shows the observed values and asks for confirmation. Use `--yes` to
+skip the prompt. Values come from `status.redfish.observedCertFingerprint` and
+`status.tpm.observedEKPublicKey` when present.
+
+#### Optional Flags
+
+| Flag | Type | Default | Description |
+|------|------|---------|-------------|
+| `--redfish-cert-fingerprint` | string | none | Manually verified, colon-separated SHA-256 Redfish certificate fingerprint. |
+| `--ek-public-key-file` | string | none | Path to a PEM-encoded PKIX TPM endorsement public key. |
+| `--yes` | bool | `false` | Skip the confirmation prompt. |
+| `--redfish` | bool | `false` | Trust only the Redfish certificate. Required to replace an existing Redfish pin. |
+| `--tpm` | bool | `false` | Trust only the TPM endorsement key. Required to replace an existing TPM pin. |
+| `--replace` | bool | `false` | Replace a different trusted value for the selected anchor. |
+| `--timeout` | duration | `2m` | Time to wait for the `RedfishReachable` condition after pinning Redfish. `0` waits indefinitely. |
+| `--kubeconfig` | string | `$KUBECONFIG` or default | Path to kubeconfig file. |
+
+If a manual value differs from the observed value, the command fails. Without
+`--redfish` or `--tpm`, the command trusts only anchors that are new or already
+match. To replace a different trusted value, select the anchor explicitly:
+
+```bash
+kubectl unbounded machine trust server-01 --redfish --replace
+kubectl unbounded machine trust server-01 --tpm --replace
+```
+
+Trust anchors are written to `spec.host.netboot.redfish.certFingerprint` and
+`spec.host.netboot.tpm.ekPublicKey`. The legacy
+`status.redfish.certFingerprint` and `status.tpm.ekPublicKey` fields are
+auto-migrated and deprecated.
+
+This command does not reboot the machine. After trusting an EK, the next
+attestation attempt succeeds. If the machine already failed attestation, reboot
+it with the existing `reboot` command:
+
+```bash
+kubectl unbounded machine reboot server-01
+```
 
 ---
 

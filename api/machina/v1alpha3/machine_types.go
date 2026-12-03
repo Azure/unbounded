@@ -69,6 +69,12 @@ const (
 	// updated on probe results.
 	MachineConditionSSHReachable = "SSHReachable"
 
+	// MachineConditionRedfishReachable indicates whether metalman can reach
+	// the machine's Redfish BMC using the trusted certificate fingerprint.
+	// It is False with reason CertificateNotTrusted until an administrator
+	// trusts the observed fingerprint.
+	MachineConditionRedfishReachable = "RedfishReachable"
+
 	// MachineConditionProvisioning indicates that the machine is
 	// currently being provisioned. The lastTransitionTime records when
 	// provisioning started, which is used to detect stale provisioning
@@ -450,6 +456,21 @@ type RedfishSpec struct {
 	// defaults to "password".
 	// +kubebuilder:validation:Required
 	PasswordRef RedfishPasswordSelector `json:"passwordRef"`
+
+	// CertFingerprint is the trusted SHA-256 fingerprint of the Redfish
+	// endpoint's TLS certificate, formatted as lowercase hex bytes separated
+	// by colons. Metalman refuses to connect until an administrator sets it.
+	// +kubebuilder:validation:Pattern=`^([0-9a-f]{2}:){31}[0-9a-f]{2}$`
+	// +optional
+	CertFingerprint string `json:"certFingerprint,omitempty"`
+}
+
+// TPMSpec defines the trusted TPM identity for node attestation.
+type TPMSpec struct {
+	// EKPublicKey is the PEM-encoded TPM endorsement key public key. Metalman
+	// refuses attestation until an administrator sets it.
+	// +optional
+	EKPublicKey string `json:"ekPublicKey,omitempty"`
 }
 
 // PXESpec defines PXE boot configuration for a Machine.
@@ -519,6 +540,10 @@ type PXESpec struct {
 	// Redfish configures optional Redfish BMC access.
 	// +optional
 	Redfish *RedfishSpec `json:"redfish,omitempty"`
+
+	// TPM configures the trusted TPM identity used for node attestation.
+	// +optional
+	TPM *TPMSpec `json:"tpm,omitempty"`
 
 	// CloudInit contains optional cloud-init customization for PXE-booted
 	// machines.
@@ -1184,16 +1209,47 @@ type SSHStatus struct {
 
 // RedfishStatus holds observed Redfish state.
 type RedfishStatus struct {
-	// CertFingerprint is the TLS certificate fingerprint for the
-	// Redfish endpoint, pinned on first connection.
+	// CertFingerprint is the legacy trust-on-first-use pin. Metalman copies
+	// it to spec.host.netboot.redfish.certFingerprint, then clears it.
+	//
+	// Legacy: use spec.host.netboot.redfish.certFingerprint.
+	// +optional
 	CertFingerprint string `json:"certFingerprint,omitempty"`
+
+	// ObservedCertFingerprint is the certificate fingerprint metalman most
+	// recently observed. It is informational until an administrator copies
+	// it to spec.host.netboot.redfish.certFingerprint.
+	// +optional
+	ObservedCertFingerprint string `json:"observedCertFingerprint,omitempty"`
+
+	// ObservedAt is when ObservedCertFingerprint was last observed.
+	// +optional
+	ObservedAt *metav1.Time `json:"observedAt,omitempty"`
 }
 
 // TPMStatus holds observed TPM state.
 type TPMStatus struct {
-	// EKPublicKey is the TPM endorsement key public key, written
-	// when the PXE boot image requests a bootstrap token.
+	// EKPublicKey is the legacy trust-on-first-use endorsement key. Metalman
+	// copies it to spec.host.netboot.tpm.ekPublicKey, then clears it.
+	//
+	// Legacy: use spec.host.netboot.tpm.ekPublicKey.
+	// +optional
 	EKPublicKey string `json:"ekPublicKey,omitempty"`
+
+	// ObservedEKPublicKey is the PEM-encoded endorsement key from the most
+	// recent attestation attempt. It is informational until an administrator
+	// copies it to spec.host.netboot.tpm.ekPublicKey.
+	// +optional
+	ObservedEKPublicKey string `json:"observedEKPublicKey,omitempty"`
+
+	// ObservedAt is when ObservedEKPublicKey was last observed.
+	// +optional
+	ObservedAt *metav1.Time `json:"observedAt,omitempty"`
+
+	// ObservedFrom is the client IP of the attestation attempt that
+	// presented ObservedEKPublicKey.
+	// +optional
+	ObservedFrom string `json:"observedFrom,omitempty"`
 }
 
 // BootstrapStatus identifies the bootstrap credential issued to a Machine.

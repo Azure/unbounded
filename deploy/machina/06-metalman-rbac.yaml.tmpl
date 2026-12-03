@@ -222,12 +222,13 @@ roleRef:
 ---
 # Restrict tokens minted for the metalman-bootstrap SA to their own Machine.
 # RBAC cannot scope machines/status by name, so without this policy one
-# attested node's token could rewrite any Machine's status, including the TPM
-# endorsement key pinned on first attestation. Metalman records the token's
-# credential ID (KEP-4193, "JTI=<jti>") in status.bootstrap.credentialID of
-# the Machine it attested; only a request carrying that credential ID may
-# update that Machine's status, and it may not change status.tpm or
-# status.bootstrap. Writes to the main machines resource are denied outright.
+# attested node's token could rewrite any Machine's status, including legacy
+# trust-on-first-use pins that metalman migrates into spec. Metalman records
+# the token's credential ID (KEP-4193, "JTI=<jti>") in
+# status.bootstrap.credentialID of the Machine it attested; only a request
+# carrying that credential ID may update that Machine's status, and it may not
+# change status.tpm, status.redfish, or status.bootstrap. Writes to the main
+# machines resource are denied outright.
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
@@ -262,6 +263,13 @@ spec:
         (has(object.status) && has(object.status.tpm) && object.status.tpm == oldObject.status.tpm) :
         !(has(object.status) && has(object.status.tpm)))
       message: "metalman-bootstrap tokens may not modify status.tpm"
+      reason: Forbidden
+    - expression: >-
+        request.subResource != 'status' ||
+        ((has(oldObject.status) && has(oldObject.status.redfish)) ?
+        (has(object.status) && has(object.status.redfish) && object.status.redfish == oldObject.status.redfish) :
+        !(has(object.status) && has(object.status.redfish)))
+      message: "metalman-bootstrap tokens may not modify status.redfish"
       reason: Forbidden
     - expression: >-
         request.subResource != 'status' ||

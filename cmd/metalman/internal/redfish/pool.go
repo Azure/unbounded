@@ -17,9 +17,10 @@ type Pool struct {
 }
 
 type entry struct {
-	client *Client
-	user   string
-	pass   string
+	client  *Client
+	certSHA string
+	user    string
+	pass    string
 }
 
 // NewPool returns a new empty client pool.
@@ -34,7 +35,7 @@ func (p *Pool) Get(ctx context.Context, url, certSHA256, user, pass, deviceID st
 	p.mu.Lock()
 
 	if e, ok := p.clients[url]; ok {
-		if e.user == user && e.pass == pass {
+		if e.certSHA == certSHA256 && e.user == user && e.pass == pass {
 			p.mu.Unlock()
 			return e.client, nil
 		}
@@ -54,7 +55,7 @@ func (p *Pool) Get(ctx context.Context, url, certSHA256, user, pass, deviceID st
 
 	// Another goroutine may have created an entry while we were dialing.
 	if e, ok := p.clients[url]; ok {
-		if e.user == user && e.pass == pass {
+		if e.certSHA == certSHA256 && e.user == user && e.pass == pass {
 			// Use the existing entry; close our redundant connection.
 			p.mu.Unlock()
 			c.Close()
@@ -62,11 +63,11 @@ func (p *Pool) Get(ctx context.Context, url, certSHA256, user, pass, deviceID st
 			return e.client, nil
 		}
 
-		// Credentials changed; close the stale entry.
+		// The certificate or credentials changed; close the stale entry.
 		e.client.Close()
 	}
 
-	p.clients[url] = &entry{client: c, user: user, pass: pass}
+	p.clients[url] = &entry{client: c, certSHA: certSHA256, user: user, pass: pass}
 	p.mu.Unlock()
 
 	return c, nil

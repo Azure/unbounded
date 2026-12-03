@@ -50,7 +50,9 @@ permissions:
 jobs:
   pxe-smoke:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    # The smoke runs an enrollment repave first so the TPM EK can be trusted
+    # before the real repave.
+    timeout-minutes: 60
     steps:
       - name: Free disk space
         run: |

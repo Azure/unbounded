@@ -420,7 +420,10 @@ func TestVirtualMediaDeletionUsesSnapshot(t *testing.T) {
 	require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(op), &latest))
 	require.NoError(t, r.Delete(t.Context(), &latest))
 	mediaStep(t, r, op.Name)
-	require.Equal(t, m.Spec.Netboot(), d.seen.Spec.Netboot())
+
+	expectedNetboot := m.Spec.Netboot().DeepCopy()
+	expectedNetboot.Redfish.CertFingerprint = "fp"
+	require.Equal(t, expectedNetboot, d.seen.Spec.Netboot())
 	require.Equal(t, "fp", d.seen.Status.Redfish.CertFingerprint)
 	mediaStep(t, r, op.Name)
 	mediaStep(t, r, op.Name)
