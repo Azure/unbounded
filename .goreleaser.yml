@@ -45,7 +45,7 @@ builds:
       - arm64
 
   - id: agent-artifacts-builder
-    main: ./cmd/agent/agent-artifacts-builder
+    main: ./cmd/agent-artifacts-builder
     binary: agent-artifacts-builder
     env:
       - CGO_ENABLED=0

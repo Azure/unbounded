@@ -84,7 +84,7 @@ jobs:
           cache-dependency-path: go.sum
 
       - name: Build agent artifacts builder
-        run: go build -o bin/agent-artifacts-builder ./cmd/agent/agent-artifacts-builder/main.go
+        run: go build -o bin/agent-artifacts-builder ./cmd/agent-artifacts-builder/main.go
 
       - name: Resolve publish inputs
         id: resolve

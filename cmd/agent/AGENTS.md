@@ -16,9 +16,6 @@ the host (`none`), in an nspawn machine, or in a container. `docs/content/guides
 - `internal/bootstrap/` reapplies the stages of an owned installation, `internal/installstate/` owns the installation
   ownership record, `internal/migrate/` moves a live node to another isolation mode, `internal/attest/` gets a
   bootstrap token by TPM attestation against metalman, and `internal/nspawnops/` assembles the nspawn backend.
-- `agent-artifacts-builder/` - builds and publishes offline bootstrap bundles that air-gapped hosts install from.
-  Releases ship it. Its default Kubernetes versions and rootfs images are in `kubernetes-versions.txt` and
-  `rootfs-images.txt`.
 - `pkg/agent/` - the agent's public library, which holds most of its logic. It has its own `AGENTS.md`.
 - `hack/agent/` - the kind e2e harness, and scripts for QEMU and Azure GPU test VMs.
 
@@ -26,6 +23,8 @@ the host (`none`), in an nspawn machine, or in a container. `docs/content/guides
 
 - `pkg/agent` is public because the AKS Flex Node agent imports it. Put code only the unbounded agent needs in
   `cmd/agent/internal/`.
+- `cmd/agent-artifacts-builder` builds the offline bootstrap bundles the agent installs from. Their format is defined in
+  `pkg/agent/bootstrapartifacts`, so a change to it usually touches both.
 - The agent also uses `internal/provision`, `internal/hostroot`, `internal/agentartifacts`, `internal/executil` and
   `internal/fsutil`. They stay in the root `internal/` because `pkg/agent` imports them and may not import `cmd/`.
 
@@ -33,7 +32,5 @@ the host (`none`), in an nspawn machine, or in a container. `docs/content/guides
 
 - `go test ./cmd/agent/... ./pkg/agent/...` runs the unit tests.
 - `make unbounded-agent` builds the Linux binary after lint and tests.
-- `make agent-artifacts-builder` builds the bundle builder after lint and tests, and
-  `make agent-artifacts-builder-build` builds it without them.
 - `hack/agent/e2e-kind/README.md` describes the kind e2e suites. The `agent-e2e-kind` workflow runs them on pull
   requests that change the agent.

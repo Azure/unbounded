@@ -7,6 +7,7 @@ on:
   pull_request:
     paths:
       - cmd/agent/**
+      - cmd/agent-artifacts-builder/**
       - cmd/kubectl-unbounded/**
       - pkg/agent/**
       - internal/provision/**
@@ -36,6 +37,7 @@ on:
     branches: [main, release-*]
     paths:
       - cmd/agent/**
+      - cmd/agent-artifacts-builder/**
       - cmd/kubectl-unbounded/**
       - pkg/agent/**
       - internal/provision/**
