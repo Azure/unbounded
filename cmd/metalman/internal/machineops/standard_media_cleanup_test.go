@@ -56,7 +56,7 @@ func standardMediaCleanupClient(t *testing.T, failure standardMediaDiscoveryFail
 
 	var discovery, mutations atomic.Int32
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		if req.URL.Path == "/redfish/v1/SessionService/Sessions" {
 			http.NotFound(w, req)
 			return
@@ -108,7 +108,7 @@ func standardMediaCleanupClient(t *testing.T, failure standardMediaDiscoveryFail
 		_ = json.NewEncoder(w).Encode(body)
 	}))
 	t.Cleanup(srv.Close)
-	bmc, err := redfish.Dial(t.Context(), srv.URL, "", "admin", "secret", "1")
+	bmc, err := redfish.Dial(t.Context(), srv.URL, v1alpha3.SHA256Fingerprint(srv.Certificate().Raw), "admin", "secret", "1")
 	require.NoError(t, err)
 	t.Cleanup(bmc.Close)
 	require.True(t, bmc.VirtualMediaStagingReadOnly())
@@ -262,7 +262,7 @@ func TestStandardVirtualMediaCleanupRetainsPendingInsertion(t *testing.T) {
 			)
 			pendingEject.Store(true)
 
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 				var body any
 
 				switch req.URL.Path {
@@ -303,7 +303,7 @@ func TestStandardVirtualMediaCleanupRetainsPendingInsertion(t *testing.T) {
 				_ = json.NewEncoder(w).Encode(body)
 			}))
 			t.Cleanup(srv.Close)
-			bmc, err := redfish.Dial(t.Context(), srv.URL, "", "admin", "secret", "1")
+			bmc, err := redfish.Dial(t.Context(), srv.URL, v1alpha3.SHA256Fingerprint(srv.Certificate().Raw), "admin", "secret", "1")
 			require.NoError(t, err)
 			t.Cleanup(bmc.Close)
 			r.PowerClients = standardMediaTestClient{Client: bmc}
@@ -361,7 +361,7 @@ func TestStandardVirtualMediaCleanupRetainsPendingInsertion(t *testing.T) {
 
 			// Neither client nor controller remembers the successful eject.
 			bmc.Close()
-			bmc, err = redfish.Dial(t.Context(), srv.URL, "", "admin", "secret", "1")
+			bmc, err = redfish.Dial(t.Context(), srv.URL, v1alpha3.SHA256Fingerprint(srv.Certificate().Raw), "admin", "secret", "1")
 			require.NoError(t, err)
 			t.Cleanup(bmc.Close)
 			r = testReconciler(base, standardMediaTestClient{Client: bmc}, r.Site)

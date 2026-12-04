@@ -254,6 +254,10 @@ Manage Unbounded machines.
 This is a command group with no action of its own. Use one of the subcommands
 below.
 
+| Command | Description |
+|---------|-------------|
+| `kubectl unbounded machine trust NAME` | Reviews the observed BMC certificate and pins it into the Machine spec. |
+
 ---
 
 ### `kubectl unbounded machine register`
@@ -365,6 +369,45 @@ selects where the node stack runs is:
 | `--experimental-container-isolation` | bool | `false` | Opts the generated agent configuration in to the experimental `container` mode (`Experimental.ContainerIsolation`), for `--isolation container` or a later change to it. |
 
 See [Selecting a mode]({{< relref "reference/agent/isolation#selecting-a-mode" >}}).
+
+---
+
+### `kubectl unbounded machine trust NAME`
+
+Review the Redfish BMC certificate fingerprint observed by metalman, then pin
+it into the Machine spec as a trust anchor. Metalman no longer trusts a
+first-seen certificate.
+
+```bash
+kubectl unbounded machine trust server-01
+```
+
+The command shows the observed value and asks for confirmation. Use `--yes` to
+skip the prompt. The value comes from
+`status.redfish.observedCertFingerprint` when present.
+
+#### Optional Flags
+
+| Flag | Type | Default | Description |
+|------|------|---------|-------------|
+| `--redfish-cert-fingerprint` | string | none | Manually verified, colon-separated SHA-256 Redfish certificate fingerprint. |
+| `--yes` | bool | `false` | Skip the confirmation prompt. |
+| `--replace` | bool | `false` | Replace a different trusted fingerprint. |
+| `--timeout` | duration | `2m` | Time to wait for the `RedfishReachable` condition after pinning Redfish. `0` waits indefinitely. |
+| `--kubeconfig` | string | `$KUBECONFIG` or default | Path to kubeconfig file. |
+
+If a manual value differs from the observed value, the command fails. To
+replace a different trusted fingerprint:
+
+```bash
+kubectl unbounded machine trust server-01 --replace
+```
+
+The trust anchor is written to
+`spec.host.netboot.redfish.certFingerprint`. The legacy
+`status.redfish.certFingerprint` field is auto-migrated and deprecated.
+
+This command does not reboot the machine.
 
 ---
 

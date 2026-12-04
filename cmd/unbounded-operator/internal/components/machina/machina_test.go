@@ -13,8 +13,10 @@ import (
 	"testing"
 
 	"gopkg.in/yaml.v3"
+	admissionv1 "k8s.io/api/admissionregistration/v1"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -36,13 +38,46 @@ func testScheme(t *testing.T) *runtime.Scheme {
 	t.Helper()
 
 	scheme := runtime.NewScheme()
-	for _, add := range []func(*runtime.Scheme) error{appsv1.AddToScheme, corev1.AddToScheme, unboundedv1alpha3.AddToScheme} {
+	for _, add := range []func(*runtime.Scheme) error{
+		admissionv1.AddToScheme, appsv1.AddToScheme, corev1.AddToScheme, rbacv1.AddToScheme, unboundedv1alpha3.AddToScheme,
+	} {
 		if err := add(scheme); err != nil {
 			t.Fatalf("add to scheme: %v", err)
 		}
 	}
 
 	return scheme
+}
+
+func liveDaemonTrustRestriction(t *testing.T) []client.Object {
+	t.Helper()
+
+	env := &component.Env{
+		Client:    fake.NewClientBuilder().WithScheme(testScheme(t)).Build(),
+		Namespace: component.DefaultNamespace,
+	}
+
+	objects, err := env.DecodeManifestFS(machinamanifests.Manifests, func(obj *unstructured.Unstructured) error {
+		if !isDaemonTrustAdmission(obj) {
+			obj.Object = nil
+		}
+
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("decode daemon trust restriction: %v", err)
+	}
+
+	if len(objects) != 2 {
+		t.Fatalf("decoded %d daemon trust admission objects, want 2", len(objects))
+	}
+
+	live := make([]client.Object, 0, len(objects))
+	for _, obj := range objects {
+		live = append(live, obj.DeepCopy())
+	}
+
+	return live
 }
 
 func siteEnabling(name string) *unboundedv1alpha3.Site {
@@ -425,9 +460,107 @@ func TestPlanRequiredPropagatesConfigReadError(t *testing.T) {
 		}).
 		Build()
 
-	plan, _, err := (Component{}).Plan(t.Context(), env, []unboundedv1alpha3.Site{{}})
-	if !errors.Is(err, wantErr) || plan != nil {
-		t.Fatalf("Plan = %v, %v, want no plan and config read error", plan, err)
+	plan, res, err := (Component{}).Plan(t.Context(), env, []unboundedv1alpha3.Site{{}})
+	if err != nil {
+		t.Fatalf("Plan returned an error, which would discard the fail-closed plan: %v", err)
+	}
+
+	if res.Ready || !errors.Is(res.Err, wantErr) {
+		t.Fatalf("result = %+v, want config read error", res)
+	}
+
+	if plan == nil {
+		t.Fatal("Plan is nil, want daemon trust safety operations")
+	}
+
+	if op := daemonGrantOperation(t, plan); op.Kind != component.OpDelete {
+		t.Fatalf("daemon grant operation = %s, want delete after config read failure", op.Kind)
+	}
+}
+
+func TestPlanConfigErrorStillPlansDaemonTrust(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		liveRestriction bool
+		wantGrant       component.OpKind
+	}{
+		{
+			name:      "missing restriction revokes grant",
+			wantGrant: component.OpDelete,
+		},
+		{
+			name:            "live restriction keeps grant constrained",
+			liveRestriction: true,
+			wantGrant:       component.OpApply,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config := &corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{Namespace: component.DefaultNamespace, Name: configName},
+				Data:       map[string]string{"config.yaml": "not: [valid"},
+			}
+			grant := &rbacv1.ClusterRoleBinding{
+				ObjectMeta: metav1.ObjectMeta{Name: metalman.DaemonControllerMachineBindingName},
+			}
+			objects := []client.Object{config, grant}
+
+			if tc.liveRestriction {
+				objects = append(objects, liveDaemonTrustRestriction(t)...)
+			}
+
+			env := &component.Env{
+				Client:    fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(objects...).Build(),
+				Namespace: component.DefaultNamespace,
+				Config:    component.Config{APIServerEndpoint: "https://api.example:6443"},
+			}
+
+			plan, res, err := (Component{}).Plan(t.Context(), env, []unboundedv1alpha3.Site{*siteEnabling("edge")})
+			if err != nil {
+				t.Fatalf("Plan returned an error, which would discard the fail-closed plan: %v", err)
+			}
+
+			if res.Ready || res.Err == nil || !strings.Contains(res.Err.Error(), "parse machina config") {
+				t.Fatalf("result = %+v, want malformed config error", res)
+			}
+
+			grantOp := daemonGrantOperation(t, plan)
+			if grantOp.Kind != tc.wantGrant {
+				t.Fatalf("daemon grant operation = %s, want %s", grantOp.Kind, tc.wantGrant)
+			}
+
+			if len(plan.Operations) != 3 {
+				t.Fatalf("plan =\n%s\nwant only the daemon trust policy, binding, and grant", plan.Summary())
+			}
+
+			if tc.liveRestriction {
+				if len(grantOp.DependsOn) != 2 || !grantOp.RevokeOnDependencyFailure {
+					t.Fatalf("daemon grant dependencies = %v revoke=%v, want both admission objects and revocation", grantOp.DependsOn, grantOp.RevokeOnDependencyFailure)
+				}
+
+				return
+			}
+
+			var admissionOps int
+
+			for _, op := range plan.Operations {
+				if isDaemonTrustAdmission(op.Object) {
+					admissionOps++
+				}
+			}
+
+			if admissionOps != 2 {
+				t.Fatalf("admission operations = %d, want policy and binding repair", admissionOps)
+			}
+		})
+	}
+}
+
+func TestRevokeDaemonMachineGrantPlan(t *testing.T) {
+	plan := revokeDaemonMachineGrantPlan("machina")
+
+	want := "Delete ClusterRoleBinding/" + metalman.DaemonControllerMachineBindingName + "\n"
+	if got := plan.Summary(); got != want {
+		t.Fatalf("plan =\n%s\nwant\n%s", got, want)
 	}
 }
 
@@ -529,7 +662,8 @@ func reconcile(t *testing.T, env *component.Env, sites []unboundedv1alpha3.Site)
 // breaks the upgrade path.
 func TestPlanGolden(t *testing.T) {
 	env := &component.Env{
-		Client:    fake.NewClientBuilder().WithScheme(testScheme(t)).Build(),
+		Client: fake.NewClientBuilder().WithScheme(testScheme(t)).
+			WithObjects(liveDaemonTrustRestriction(t)...).Build(),
 		Namespace: component.DefaultNamespace,
 	}
 
@@ -551,9 +685,11 @@ Apply ClusterRoleBinding/machina-controller
 Apply Deployment/unbounded-system/machina-controller [overridable] [after ConfigMap/unbounded-system/machina-config]
 Apply Service/unbounded-system/machina-controller
 Apply ClusterRole/unbounded-daemon-controller-machine
-Apply ClusterRoleBinding/unbounded-daemon-controller-machine
+Apply ClusterRoleBinding/unbounded-daemon-controller-machine [after ValidatingAdmissionPolicy/unbounded-daemon-machine-trust-restriction ValidatingAdmissionPolicyBinding/unbounded-daemon-machine-trust-restriction] [revoke on dependency failure]
 Apply ClusterRoleBinding/unbounded-bootstrapper-node
 Apply ClusterRoleBinding/unbounded-bootstrapper-node-autoapprove
+Apply ValidatingAdmissionPolicy/unbounded-daemon-machine-trust-restriction
+Apply ValidatingAdmissionPolicyBinding/unbounded-daemon-machine-trust-restriction
 `
 
 	if got := plan.Summary(); got != want {
@@ -567,7 +703,8 @@ Apply ClusterRoleBinding/unbounded-bootstrapper-node-autoapprove
 // existed, and it was changed twice without a test noticing.
 func TestExecutionOrderGolden(t *testing.T) {
 	env := &component.Env{
-		Client:    fake.NewClientBuilder().WithScheme(testScheme(t)).Build(),
+		Client: fake.NewClientBuilder().WithScheme(testScheme(t)).
+			WithObjects(liveDaemonTrustRestriction(t)...).Build(),
 		Namespace: component.DefaultNamespace,
 	}
 
@@ -589,15 +726,130 @@ Apply RoleBinding/unbounded-system/machina-controller
 Apply ClusterRole/machina-controller
 Apply ClusterRoleBinding/machina-controller
 Apply ClusterRole/unbounded-daemon-controller-machine
-Apply ClusterRoleBinding/unbounded-daemon-controller-machine
 Apply ClusterRoleBinding/unbounded-bootstrapper-node
 Apply ClusterRoleBinding/unbounded-bootstrapper-node-autoapprove
 CreateIfAbsent ConfigMap/unbounded-system/machina-config
 Apply Service/unbounded-system/machina-controller
 Apply Deployment/unbounded-system/machina-controller
+Apply ValidatingAdmissionPolicy/unbounded-daemon-machine-trust-restriction
+Apply ValidatingAdmissionPolicyBinding/unbounded-daemon-machine-trust-restriction
+Apply ClusterRoleBinding/unbounded-daemon-controller-machine
 `
 
 	if got != want {
 		t.Fatalf("execution order =\n%s\nwant\n%s", got, want)
 	}
+}
+
+func TestDaemonGrantFailsClosedUntilRestrictionIsLive(t *testing.T) {
+	env := &component.Env{
+		Client:    fake.NewClientBuilder().WithScheme(testScheme(t)).Build(),
+		Namespace: component.DefaultNamespace,
+	}
+	sites := []unboundedv1alpha3.Site{*siteEnabling("edge")}
+
+	plan, _, err := (Component{}).Plan(t.Context(), env, sites)
+	if err != nil {
+		t.Fatalf("Plan: %v", err)
+	}
+
+	grant := daemonGrantOperation(t, plan)
+	if grant.Kind != component.OpDelete {
+		t.Fatalf("daemon grant operation = %s, want delete before the restriction is live", grant.Kind)
+	}
+
+	if res := reconcile(t, env, sites); !res.Ready || res.Err != nil {
+		t.Fatalf("first Reconcile = %+v, want ready", res)
+	}
+
+	plan, _, err = (Component{}).Plan(t.Context(), env, sites)
+	if err != nil {
+		t.Fatalf("Plan after restriction apply: %v", err)
+	}
+
+	grant = daemonGrantOperation(t, plan)
+	if grant.Kind != component.OpApply {
+		t.Fatalf("daemon grant operation = %s, want apply once the restriction is live", grant.Kind)
+	}
+
+	if len(grant.DependsOn) != 2 || !grant.RevokeOnDependencyFailure {
+		t.Fatalf("daemon grant dependencies = %v revoke=%v, want both admission objects and revocation", grant.DependsOn, grant.RevokeOnDependencyFailure)
+	}
+
+	if res := reconcile(t, env, sites); !res.Ready || res.Err != nil {
+		t.Fatalf("second Reconcile = %+v, want ready", res)
+	}
+
+	if err := env.Client.Get(t.Context(), client.ObjectKey{Name: metalman.DaemonControllerMachineBindingName}, &rbacv1.ClusterRoleBinding{}); err != nil {
+		t.Fatalf("get daemon grant after restriction became live: %v", err)
+	}
+}
+
+func TestDaemonGrantRevokedWhenRestrictionDrifts(t *testing.T) {
+	live := liveDaemonTrustRestriction(t)
+
+	for _, obj := range live {
+		if obj.GetObjectKind().GroupVersionKind().Kind != "ValidatingAdmissionPolicy" {
+			continue
+		}
+
+		policy := obj.(*unstructured.Unstructured)
+		if err := unstructured.SetNestedSlice(policy.Object, []any{}, "spec", "validations"); err != nil {
+			t.Fatalf("drift policy: %v", err)
+		}
+	}
+
+	grant := &rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: metalman.DaemonControllerMachineBindingName}}
+	objects := append(live, grant)
+
+	env := &component.Env{
+		Client:    fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(objects...).Build(),
+		Namespace: component.DefaultNamespace,
+	}
+	sites := []unboundedv1alpha3.Site{*siteEnabling("edge")}
+
+	plan, _, err := (Component{}).Plan(t.Context(), env, sites)
+	if err != nil {
+		t.Fatalf("Plan: %v", err)
+	}
+
+	var repairedPolicy bool
+
+	for _, op := range plan.Operations {
+		if op.Kind == component.OpMergePatch && op.Object.GetKind() == "ValidatingAdmissionPolicy" &&
+			op.Object.GetName() == metalman.DaemonTrustRestrictionPolicyName {
+			repairedPolicy = true
+		}
+	}
+
+	if !repairedPolicy {
+		t.Fatal("plan does not repair the drifted daemon trust policy")
+	}
+
+	if op := daemonGrantOperation(t, plan); op.Kind != component.OpDelete {
+		t.Fatalf("daemon grant operation = %s, want delete while the restriction is drifted", op.Kind)
+	}
+
+	if res := reconcile(t, env, sites); !res.Ready || res.Err != nil {
+		t.Fatalf("Reconcile = %+v, want ready", res)
+	}
+
+	err = env.Client.Get(t.Context(), client.ObjectKey{Name: metalman.DaemonControllerMachineBindingName}, &rbacv1.ClusterRoleBinding{})
+	if !apierrors.IsNotFound(err) {
+		t.Fatalf("daemon grant still exists after restriction drift: %v", err)
+	}
+}
+
+func daemonGrantOperation(t *testing.T, plan *component.Plan) component.Operation {
+	t.Helper()
+
+	for _, op := range plan.Operations {
+		if op.Object.GetKind() == "ClusterRoleBinding" && op.Object.GetName() == metalman.DaemonControllerMachineBindingName {
+			return op
+		}
+	}
+
+	t.Fatal("plan has no daemon Machine grant operation")
+
+	return component.Operation{}
 }

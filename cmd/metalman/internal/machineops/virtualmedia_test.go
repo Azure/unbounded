@@ -420,13 +420,48 @@ func TestVirtualMediaDeletionUsesSnapshot(t *testing.T) {
 	require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(op), &latest))
 	require.NoError(t, r.Delete(t.Context(), &latest))
 	mediaStep(t, r, op.Name)
-	require.Equal(t, m.Spec.Netboot(), d.seen.Spec.Netboot())
+
+	expectedNetboot := m.Spec.Netboot().DeepCopy()
+	expectedNetboot.Redfish.CertFingerprint = "fp"
+	require.Equal(t, expectedNetboot, d.seen.Spec.Netboot())
 	require.Equal(t, "fp", d.seen.Status.Redfish.CertFingerprint)
 	mediaStep(t, r, op.Name)
 	mediaStep(t, r, op.Name)
 	_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: types.NamespacedName{Name: op.Name}})
 	require.NoError(t, err)
 	require.True(t, apierrors.IsNotFound(r.Get(t.Context(), client.ObjectKeyFromObject(op), &latest)))
+}
+
+func TestVirtualMediaSnapshotTrustsSpecFingerprintOnly(t *testing.T) {
+	r, _, m, op := mediaFixture(t)
+	m.Spec.Netboot().Redfish.CertFingerprint = "spec-fp"
+	m.Status.Redfish = &v1alpha3.RedfishStatus{CertFingerprint: "status-fp"}
+	require.NoError(t, r.Update(t.Context(), m))
+
+	current := mediaStep(t, r, op.Name)
+	require.Equal(t, "spec-fp", current.Status.Targets[0].BootMedia.Netboot.Redfish.CertFingerprint)
+	require.Equal(t, "spec-fp", current.Status.Targets[0].BootMedia.CertFingerprint)
+}
+
+func TestLegacyMediaMachineWithoutNetbootFailsCleanupCleanly(t *testing.T) {
+	r, _, _, _ := mediaFixture(t)
+	r.PowerClients = &RedfishPowerClientFactory{Reader: r.Client, Pool: redfish.NewPool()}
+
+	target := v1alpha3.MachineOperationTargetStatus{
+		MachineRef: "legacy-machine",
+		BootMedia: &v1alpha3.MachineOperationBootMediaStatus{
+			ID:              "legacy-id",
+			Phase:           "Mounting",
+			CertFingerprint: "legacy-fp",
+		},
+	}
+
+	machine := mediaMachine(target)
+	require.Nil(t, machine.Spec.Netboot())
+	require.Equal(t, "legacy-fp", machine.Status.Redfish.CertFingerprint)
+
+	err := r.cleanupMedia(t.Context(), target, false)
+	require.ErrorContains(t, err, "machine legacy-machine has no Redfish config")
 }
 
 func TestVirtualMediaTerminalConflictAndCallbackMerge(t *testing.T) {

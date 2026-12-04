@@ -102,6 +102,7 @@ top-level `spec.pxe` remains a deprecated fallback for existing Machines.
 | `host.netboot.redfish.passwordRef.name` | string | Yes | - | Secret name. |
 | `host.netboot.redfish.passwordRef.namespace` | string | Yes | - | Secret namespace. |
 | `host.netboot.redfish.passwordRef.key` | string | No | `"password"` | Key within the Secret's `data` map. |
+| `host.netboot.redfish.certFingerprint` | string | No | - | Trusted SHA-256 fingerprint of the BMC TLS certificate, as lowercase hex bytes separated by colons. Metalman refuses Redfish connections until an administrator sets it. Use `kubectl unbounded machine trust NAME` to review the observed fingerprint and pin it. |
 | `host.netboot.cloudInit` | CloudInitSpec | No | - | Optional cloud-init customization for PXE-booted machines. |
 | `host.netboot.cloudInit.userDataConfigMapRef` | ConfigMapKeySelector | No | - | Reference to a ConfigMap containing custom cloud-init user-data. |
 | `host.netboot.cloudInit.userDataConfigMapRef.name` | string | Yes | - | ConfigMap name. |
@@ -114,6 +115,26 @@ top-level `spec.pxe` remains a deprecated fallback for existing Machines.
 > the key that was stored when they were created. New or replaced Machines
 > that omit `key` read the `password` key. If your Redfish password Secret
 > stores the password under `ssh-privatekey`, set `key: ssh-privatekey`.
+
+### Trust anchors
+
+Metalman does not use trust on first use for the Redfish certificate. It
+records the observed certificate and refuses to connect until an administrator
+pins it into the Machine spec:
+
+| Observation | Trusted spec field |
+|-------------|--------------------|
+| `status.redfish.observedCertFingerprint` | `spec.host.netboot.redfish.certFingerprint` |
+
+Run `kubectl unbounded machine trust NAME` to review the observed value and pin
+it. The command accepts `--yes` to skip confirmation, `--replace` to replace an
+existing pin, `--redfish-cert-fingerprint` to supply the value explicitly, and
+`--timeout` to bound the wait for the Redfish reachability check (default `2m`;
+`0` waits indefinitely). It does not reboot the machine. After the fingerprint
+is pinned, the command waits for the `RedfishReachable` condition.
+
+Metalman migrates the deprecated `status.redfish.certFingerprint` field into
+the corresponding spec field and clears it.
 
 ### spec.kubernetes
 
@@ -366,6 +387,11 @@ after a controller restart. Each entry includes:
 | `lastAttemptAt` | time | Most recent external action attempt timestamp. |
 | `providerOperation` | ProviderOperationStatus | Resumable external operation metadata, including provider, operation ID, and an opaque non-secret resume token. |
 
+`status.targets[].bootMedia.netboot` is the netboot snapshot for the
+operation. New operations carry the trusted Redfish certificate in
+`status.targets[].bootMedia.netboot.redfish.certFingerprint`. The older
+`status.targets[].bootMedia.certFingerprint` field is deprecated.
+
 ### status
 
 | Field | Type | Description |
@@ -373,7 +399,9 @@ after a controller restart. Each entry includes:
 | `phase` | string | Current lifecycle phase (see table below). |
 | `message` | string | Human-readable status message. |
 | `ssh.fingerprint` | string | SSH host key fingerprint (not yet implemented). |
-| `redfish.certFingerprint` | string | BMC TLS certificate SHA-256 fingerprint. Set by metalman using TOFU. |
+| `redfish.certFingerprint` | string | Deprecated legacy trust-on-first-use pin. Metalman migrates it to `spec.host.netboot.redfish.certFingerprint` and clears it. |
+| `redfish.observedCertFingerprint` | string | BMC TLS certificate SHA-256 fingerprint most recently observed by metalman. Informational until an administrator trusts it. |
+| `redfish.observedAt` | time | When `observedCertFingerprint` was last recorded. |
 | `tpm.ekPublicKey` | string | TPM endorsement key in PEM format. Set by metalman attestation using TOFU. |
 | `bootstrap.credentialID` | string | Credential ID (`JTI=<jti>`) of the last bootstrap token issued by metalman attestation. Used by metalman to approve the node's kubelet CSR. |
 | `bootstrap.nodeName` | string | Kubernetes Node name the bootstrap token was issued for. Metalman approves the kubelet CSR only for this name. During a virtual-media `HostReplace` it is the name captured when the replacement started. |
@@ -390,6 +418,7 @@ after a controller restart. Each entry includes:
 | `Provisioning` | machina | `True` while the install script is running over SSH. `lastTransitionTime` records when provisioning started, used to detect stale provisioning attempts (e.g. after a controller restart). |
 | `Provisioned` | machina | `True` after successful SSH provisioning. `ObservedGeneration` tracks the spec generation. |
 | `CloudInitDone` | metalman | Observed first-boot cloud-init result for PXE machines. Metalman also mirrors cloud-init progress to active `HostReplace` `MachineOperation` conditions. |
+| `RedfishReachable` | metalman | `True` when the BMC is reachable using the trusted certificate. `False` with reason `CertificateNotTrusted` until an administrator pins the observed fingerprint. Other reasons are `CertificateMismatch`, `AuthenticationFailed`, and `Unreachable`. |
 | `IsolationDrift` | machina | Compares `spec.isolation` with `status.isolation` and `status.isolationChange`. Absent until the agent has reported a mode. The reasons are listed under [Drift]({{< relref "reference/agent/isolation#drift" >}}). |
 
 ### Phase lifecycle

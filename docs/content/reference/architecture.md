@@ -55,7 +55,7 @@ Runs three reconcilers and four network servers:
 | Reconciler / Server     | Role                                                        |
 |-------------------------|-------------------------------------------------------------|
 | OCIReconciler           | Pulls and caches OCI netboot images from container registries. |
-| Redfish Reconciler      | TOFU TLS cert pinning for BMC Redfish endpoints. |
+| Redfish Reconciler      | Observes untrusted BMC certificates, verifies the trusted fingerprint from `spec.host.netboot.redfish.certFingerprint`, and maintains the `RedfishReachable` condition. |
 | MachineOperation Reconciler | BMC power control, boot override, reboot, and repave operations via Redfish REST. |
 | DHCP server (UDP/67)    | Static IP assignment by MAC address.                        |
 | TFTP server (UDP/69)    | Bootloader delivery.                                        |
@@ -108,22 +108,24 @@ Represents a host and drives its lifecycle.
 | Spec field            | Description |
 |-----------------------|-------------|
 | `spec.ssh`            | SSH connectivity (host, port, user, privateKeyRef) and optional bastion config. |
-| `spec.pxe`            | PXE config: machine image reference, optional netboot image override, dhcpLeases, redfish settings. |
+| `spec.host.netboot`   | PXE config: machine image reference, optional netboot image override, dhcpLeases, Redfish settings, and trust anchors. Legacy `spec.pxe` remains a fallback. |
 | `spec.kubernetes`     | Kubernetes version, bootstrapTokenRef, nodeRef, nodeLabels. |
 
-Status includes phase, message, conditions, SSH fingerprint, Redfish cert
-fingerprint, and TPM info. The API defines condition type constants including
-`Provisioned`, `SSHReachable`, `Provisioning`, `CloudInitDone`, and
-`RepavePending`. Day-2 reboot and repave progress is tracked on
-`MachineOperation` objects rather than on the Machine itself.
+Status includes phase, message, conditions, SSH fingerprint, observed Redfish
+certificate, and the bootstrap credential. The API defines condition type
+constants including `Provisioned`, `SSHReachable`, `RedfishReachable`,
+`Provisioning`, `CloudInitDone`, and `RepavePending`. Day-2 reboot and repave
+progress is tracked on `MachineOperation` objects rather than on the Machine
+itself.
 
 ### Netboot OCI Images
 
-Metalman uses two OCI images for PXE repaves. `Machine.spec.pxe.image` references
-the machine image containing `/disk/disk.img.gz`. `Machine.spec.pxe.netbootImage`
-optionally references the reusable PXE boot environment; when omitted, Metalman
-uses its configured default `netboot` image. `Machine.spec.pxe.architecture`
-selects the OCI platform manifest for both images and defaults to `amd64`.
+Metalman uses two OCI images for PXE repaves. `Machine.spec.host.netboot.image`
+references the machine image containing `/disk/disk.img.gz`.
+`Machine.spec.host.netboot.netbootImage` optionally references the reusable PXE
+boot environment; when omitted, Metalman uses its configured default `netboot`
+image. `Machine.spec.host.netboot.architecture` selects the OCI platform
+manifest for both images and defaults to `amd64`.
 
 Netboot images contain all files needed for PXE booting under `/disk/`. Files
 with a `.tmpl` suffix are Go templates rendered per-machine at serve time. A
@@ -169,18 +171,22 @@ For a walkthrough, see the [SSH Provisioning Guide]({{< ref "guides/ssh" >}}).
 
 ### PXE Path (metalman)
 
-1. `Machine` CR created with `spec.pxe`.
-2. A `HostReplace` `MachineOperation` requests a repave; metalman sets the PXE or HTTP boot override and force-restarts the host through Redfish.
-3. Host PXE-boots: DHCP (IP + boot filename) -> TFTP (bootloader) -> HTTP
+1. `Machine` CR created with `spec.host.netboot` (or legacy `spec.pxe`).
+2. Metalman observes the BMC certificate. An administrator verifies the
+   observed fingerprint and runs `kubectl unbounded machine trust` to pin it
+   in `spec.host.netboot.redfish.certFingerprint`; metalman then reports
+   `RedfishReachable=True`.
+3. A `HostReplace` `MachineOperation` requests a repave; metalman sets the PXE or HTTP boot override and force-restarts the host through Redfish.
+4. Host PXE-boots: DHCP (IP + boot filename) -> TFTP (bootloader) -> HTTP
    (kernel, initrd, configs).
-4. Init script: writes disk image, injects configs, calls `/pxe/disable`,
+5. Init script: writes disk image, injects configs, calls `/pxe/disable`,
    reboots.
-5. Cloud-init: installs containerd, kubelet, tpm2-tools.
-6. TPM attestation: TOFU Endorsement Key pinning,
+6. Cloud-init: installs containerd, kubelet, tpm2-tools.
+7. TPM attestation: TOFU Endorsement Key pinning,
    `MakeCredential`/`ActivateCredential` exchange, AES-256-GCM encrypted
    bootstrap token delivered via `/attest`.
-7. kubelet TLS-bootstraps into the cluster.
-8. Subsequent reboots: GRUB chainloads the local OS (no PXE).
+8. kubelet TLS-bootstraps into the cluster.
+9. Subsequent reboots: GRUB chainloads the local OS (no PXE).
 
 For a walkthrough, see the [PXE Provisioning Guide]({{< ref "guides/pxe" >}}).
 
@@ -192,8 +198,8 @@ For a walkthrough, see the [PXE Provisioning Guide]({{< ref "guides/pxe" >}}).
 | SSH host verification | Currently disabled (`InsecureIgnoreHostKey`). The `status.ssh.fingerprint` field exists in the CRD but host key verification is not yet enforced. |
 | Bootstrap tokens | Standard kubeadm tokens (`token-id` + `token-secret`). SSH path passes as env var; PXE path encrypts via TPM. |
 | TPM attestation | TOFU EK pinning. AES-256-GCM encrypted service-account tokens with 1-hour expiry. The token credential ID is recorded in `Machine.status.bootstrap`; metalman approves kubelet CSRs only for the matching Machine's node name. Clients are identified by TCP peer address only (no proxy headers). Requires Kubernetes 1.30+. |
-| Redfish TLS | TOFU cert fingerprint pinning stored in `status.redfish.certFingerprint`. |
-| RBAC | Separate ServiceAccounts, Roles, and ClusterRoles per controller. |
+| Redfish TLS | Trusted cert fingerprint from `spec.host.netboot.redfish.certFingerprint`. Untrusted observations are recorded in `status.redfish.observedCertFingerprint` and reported through `RedfishReachable`. Legacy status pins are migrated to spec. |
+| RBAC | Separate ServiceAccounts, Roles, and ClusterRoles per controller. Admission policies prevent node bootstrap tokens and agent daemon credentials from modifying the Redfish trust anchor, legacy status pins, or MachineOperation boot media. |
 | Secret access | Via Kubernetes API only; never mounted as volumes. |
 
 ## Deployment

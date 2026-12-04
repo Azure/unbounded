@@ -8,15 +8,19 @@ package machina
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
+	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	unboundedv1alpha3 "github.com/Azure/unbounded/api/machina/v1alpha3"
 	"github.com/Azure/unbounded/cmd/unbounded-operator/confighash"
@@ -28,6 +32,12 @@ import (
 const (
 	configName     = "machina-config"
 	controllerName = "machina-controller"
+
+	// daemonTrustPolicyFailureDomain isolates repair of the daemon admission
+	// restriction from a failed revocation of the grant it restricts. If the
+	// grant cannot be deleted, the policy must still be repaired so the grant
+	// that remains is constrained.
+	daemonTrustPolicyFailureDomain = "daemon-trust-policy"
 
 	ConfigHashAnnotation = "unbounded-cloud.io/machina-config-hash"
 )
@@ -61,16 +71,44 @@ func (c Component) Plan(ctx context.Context, env *component.Env, sites []unbound
 		}
 	}
 
-	configHash, configOp, err := planConfig(ctx, env)
-	if err != nil {
-		return nil, component.Result{}, err
+	configHash, configOp, configErr := planConfig(ctx, env)
+
+	var objects []*unstructured.Unstructured
+
+	if configErr == nil {
+		objects, configErr = env.DecodeManifestFS(machinamanifests.Manifests, applyMutator(env.Config, configHash))
 	}
 
-	objects, err := env.DecodeManifestFS(machinamanifests.Manifests, applyMutator(env.Config, configHash))
-	if err != nil {
-		return nil, component.Result{}, err
+	if configErr != nil {
+		// A configuration failure must not leave the daemon grant unrestricted.
+		// Re-plan the admission restriction and grant from a configuration-
+		// independent view of the manifests, and report the configuration error
+		// as a failed Result so the executor still applies the safety plan.
+		safety, safetyErr := decodeDaemonTrustObjects(env)
+		if safetyErr != nil {
+			// The embedded manifests cannot normally fail to decode, but if
+			// they do, the grant can still be revoked by name.
+			return revokeDaemonMachineGrantPlan(c.Name()),
+				component.Failed(errors.Join(configErr, safetyErr)), nil
+		}
+
+		return c.planObjects(ctx, env, safety, nil, configErr)
 	}
 
+	return c.planObjects(ctx, env, objects, configOp, nil)
+}
+
+// planObjects builds the machina plan. planningErr lets a caller keep the
+// safety-relevant portion of a plan when the rest could not be planned: the
+// caller returns it with a failed Result, not as a planning error, because a
+// planning error makes the driver discard the plan and its revocations.
+func (c Component) planObjects(
+	ctx context.Context,
+	env *component.Env,
+	objects []*unstructured.Unstructured,
+	configOp *component.Operation,
+	planningErr error,
+) (*component.Plan, component.Result, error) {
 	plan := component.NewPlan()
 
 	var dependsOn []component.ObjectRef
@@ -81,11 +119,55 @@ func (c Component) Plan(ctx context.Context, env *component.Env, sites []unbound
 		dependsOn = []component.ObjectRef{configOp.Ref()}
 	}
 
+	// The daemon's Machine grant is only safe while the admission policy that
+	// restricts it is live and matches the desired spec. Verify before planning
+	// the grant; a missing, drifted, or unreadable restriction revokes it.
+	daemonAdmission := daemonTrustAdmissionObjects(objects)
+	daemonRepairs, daemonVerified, verifyErr := metalman.VerifyDaemonTrustRestriction(ctx, env, daemonAdmission)
+
+	if len(daemonAdmission) != 2 {
+		daemonVerified = false
+
+		if verifyErr == nil {
+			verifyErr = fmt.Errorf("expected the daemon trust policy and binding in machina manifests, found %d admission objects", len(daemonAdmission))
+		}
+	}
+
+	result := component.Reconciled()
+	if err := errors.Join(planningErr, verifyErr); err != nil {
+		// Keep the plan: it can contain the revocation. Returning a planning
+		// error would discard it and leave the grant live.
+		result = component.Failed(err)
+	}
+
 	for _, obj := range objects {
+		if repair, ok := daemonRepairs[component.RefOf(obj)]; ok {
+			repair.Component = c.Name()
+			repair.FailureDomain = daemonTrustPolicyFailureDomain
+			plan.Add(repair)
+
+			continue
+		}
+
 		op := component.Operation{
 			Kind:      component.OpApply,
 			Object:    obj,
 			Component: c.Name(),
+		}
+
+		if isDaemonTrustAdmission(obj) {
+			op.FailureDomain = daemonTrustPolicyFailureDomain
+		}
+
+		if isDaemonMachineGrant(obj) {
+			if !daemonVerified {
+				plan.Add(component.DeleteOperation(obj.DeepCopy(), c.Name(), ""))
+
+				continue
+			}
+
+			op.DependsOn = daemonTrustAdmissionRefs(daemonAdmission)
+			op.RevokeOnDependencyFailure = true
 		}
 
 		if obj.GetKind() == "Deployment" && obj.GetName() == controllerName {
@@ -96,11 +178,93 @@ func (c Component) Plan(ctx context.Context, env *component.Env, sites []unbound
 		plan.Add(op)
 	}
 
-	return plan, component.Reconciled(), nil
+	return plan, result, nil
 }
 
-// SetupWatches reconciles machina on changes to its config payload and on
-// create/delete/generation changes of its controller Deployment.
+// revokeDaemonMachineGrantPlan is the last-resort safety plan when the daemon
+// trust manifests cannot be decoded. The grant is named by API type, so this
+// does not depend on manifest decoding.
+func revokeDaemonMachineGrantPlan(componentName string) *component.Plan {
+	plan := component.NewPlan()
+	plan.Add(component.DeleteOperation(&rbacv1.ClusterRoleBinding{
+		TypeMeta: metav1.TypeMeta{
+			APIVersion: "rbac.authorization.k8s.io/v1",
+			Kind:       "ClusterRoleBinding",
+		},
+		ObjectMeta: metav1.ObjectMeta{Name: metalman.DaemonControllerMachineBindingName},
+	}, componentName, ""))
+
+	return plan
+}
+
+// decodeDaemonTrustObjects decodes only the objects needed to keep the daemon
+// Machine grant fail-closed. It deliberately does not apply the config-dependent
+// mutator used for the workload plan, so malformed or unreadable configuration
+// cannot prevent admission repair and grant revocation.
+func decodeDaemonTrustObjects(env *component.Env) ([]*unstructured.Unstructured, error) {
+	objects, err := env.DecodeManifestFS(machinamanifests.Manifests, func(obj *unstructured.Unstructured) error {
+		if !isDaemonTrustAdmission(obj) && !isDaemonMachineGrant(obj) {
+			obj.Object = nil
+		}
+
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	for _, obj := range objects {
+		if isDaemonMachineGrant(obj) {
+			return objects, nil
+		}
+	}
+
+	return nil, fmt.Errorf("daemon trust manifests do not contain ClusterRoleBinding/%s", metalman.DaemonControllerMachineBindingName)
+}
+
+func isDaemonMachineGrant(obj *unstructured.Unstructured) bool {
+	return obj.GetKind() == "ClusterRoleBinding" && obj.GetName() == metalman.DaemonControllerMachineBindingName
+}
+
+// daemonTrustAdmissionObjects returns the daemon trust policy and binding from
+// the rendered machina manifests. The caller checks that both are present.
+func daemonTrustAdmissionObjects(objects []*unstructured.Unstructured) []*unstructured.Unstructured {
+	var admission []*unstructured.Unstructured
+
+	for _, obj := range objects {
+		if isDaemonTrustAdmission(obj) {
+			admission = append(admission, obj)
+		}
+	}
+
+	return admission
+}
+
+func isDaemonTrustAdmission(obj *unstructured.Unstructured) bool {
+	if obj.GetName() != metalman.DaemonTrustRestrictionPolicyName {
+		return false
+	}
+
+	switch obj.GetKind() {
+	case "ValidatingAdmissionPolicy", "ValidatingAdmissionPolicyBinding":
+		return true
+	default:
+		return false
+	}
+}
+
+func daemonTrustAdmissionRefs(objects []*unstructured.Unstructured) []component.ObjectRef {
+	refs := make([]component.ObjectRef, 0, len(objects))
+	for _, obj := range objects {
+		refs = append(refs, component.RefOf(obj))
+	}
+
+	return refs
+}
+
+// SetupWatches reconciles machina on changes to its config payload, on
+// create/delete/generation changes of its controller Deployment, and on drift
+// of the admission restriction that makes the daemon Machine grant safe.
 func (Component) SetupWatches(b *builder.Builder, env *component.Env) {
 	// The singleton request already fans out to every Site, so enqueuing
 	// the Sites as well would run one redundant pass per Site for a single
@@ -109,6 +273,18 @@ func (Component) SetupWatches(b *builder.Builder, env *component.Env) {
 		builder.WithPredicates(env.ManagedConfigPredicate(env.InNamespaceNamed(configName))))
 	b.Watches(&appsv1.Deployment{}, env.RequestSingleton(),
 		builder.WithPredicates(env.ManagedWorkloadPredicate(env.InNamespaceNamed(controllerName))))
+
+	daemonPolicy := predicate.NewPredicateFuncs(func(obj client.Object) bool {
+		return obj.GetName() == metalman.DaemonTrustRestrictionPolicyName
+	})
+	// The admission objects carry a generation, so status-only updates do not
+	// trigger a pass.
+	daemonPolicyDrift := predicate.And(daemonPolicy, predicate.GenerationChangedPredicate{})
+
+	b.Watches(&admissionregistrationv1.ValidatingAdmissionPolicy{}, env.RequestSingleton(),
+		builder.WithPredicates(daemonPolicyDrift), builder.OnlyMetadata)
+	b.Watches(&admissionregistrationv1.ValidatingAdmissionPolicyBinding{}, env.RequestSingleton(),
+		builder.WithPredicates(daemonPolicyDrift), builder.OnlyMetadata)
 }
 
 // EnabledFor reports whether a Site requires the machina component.

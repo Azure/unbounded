@@ -87,6 +87,18 @@ func restrictionRefs() []component.ObjectRef {
 // be applied until the admission policy restricting that access is in place.
 const BootstrapMachineBindingName = "metalman:bootstrap-machine"
 
+const (
+	// DaemonTrustRestrictionPolicyName names the admission policy and binding
+	// that keep daemon credentials from writing netboot trust configuration.
+	DaemonTrustRestrictionPolicyName = "unbounded-daemon-machine-trust-restriction"
+
+	// DaemonControllerMachineRoleName and DaemonControllerMachineBindingName
+	// identify the daemon's Machine grant. The binding is only safe while the
+	// daemon trust restriction is live.
+	DaemonControllerMachineRoleName    = "unbounded-daemon-controller-machine"
+	DaemonControllerMachineBindingName = "unbounded-daemon-controller-machine"
+)
+
 // addSupportOps adds the shared support RBAC, the admission restriction, and
 // the stale RBAC deletes to plan, and returns the admission refs that anything
 // relying on the restriction must depend on. BootstrapComponent calls it once
@@ -173,6 +185,18 @@ func addSupportOps(ctx context.Context, env *component.Env, plan *component.Plan
 // admission object watches re-trigger on. A verification that could not run
 // at all is also returned as an error, because nothing else retries it.
 func verifyRestriction(ctx context.Context, env *component.Env, support []*unstructured.Unstructured) (map[component.ObjectRef]component.Operation, bool, error) {
+	return verifyAdmissionRestriction(ctx, env, support, "metalman bootstrap restriction")
+}
+
+// VerifyDaemonTrustRestriction verifies the admission policy and binding that
+// restrict daemon credentials. Machina uses the verdict to keep the daemon
+// Machine grant fail-closed, just as BootstrapComponent does for the
+// metalman-bootstrap grant.
+func VerifyDaemonTrustRestriction(ctx context.Context, env *component.Env, support []*unstructured.Unstructured) (map[component.ObjectRef]component.Operation, bool, error) {
+	return verifyAdmissionRestriction(ctx, env, support, "unbounded daemon machine trust restriction")
+}
+
+func verifyAdmissionRestriction(ctx context.Context, env *component.Env, support []*unstructured.Unstructured, description string) (map[component.ObjectRef]component.Operation, bool, error) {
 	repairs := map[component.ObjectRef]component.Operation{}
 	verified := true
 
@@ -180,7 +204,7 @@ func verifyRestriction(ctx context.Context, env *component.Env, support []*unstr
 
 	reader := env.LiveReader()
 	if reader == nil {
-		return repairs, false, errors.New("verifying metalman bootstrap restriction: no reader configured")
+		return repairs, false, fmt.Errorf("verifying %s: no reader configured", description)
 	}
 
 	for _, obj := range support {
@@ -198,7 +222,7 @@ func verifyRestriction(ctx context.Context, env *component.Env, support []*unstr
 		if err := runtime.DefaultUnstructuredConverter.FromUnstructured(obj.Object, expected); err != nil {
 			verified = false
 
-			errs = append(errs, fmt.Errorf("verifying metalman bootstrap restriction: decode %s %s: %w", obj.GetKind(), obj.GetName(), err))
+			errs = append(errs, fmt.Errorf("verifying %s: decode %s %s: %w", description, obj.GetKind(), obj.GetName(), err))
 
 			continue
 		}
@@ -209,7 +233,7 @@ func verifyRestriction(ctx context.Context, env *component.Env, support []*unstr
 		case err != nil && !apierrors.IsNotFound(err):
 			verified = false
 
-			errs = append(errs, fmt.Errorf("verifying metalman bootstrap restriction: get %s %s: %w", obj.GetKind(), obj.GetName(), err))
+			errs = append(errs, fmt.Errorf("verifying %s: get %s %s: %w", description, obj.GetKind(), obj.GetName(), err))
 		case err != nil, current.GetDeletionTimestamp() != nil:
 			verified = false
 		case !equality.Semantic.DeepEqual(component.EffectiveAdmissionSpec(expected), component.EffectiveAdmissionSpec(current)):

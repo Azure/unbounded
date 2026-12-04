@@ -487,6 +487,21 @@ func TestRedfishPowerClientFactoryRejectsMissingSecretKey(t *testing.T) {
 	require.ErrorContains(t, err, "set passwordRef.key")
 }
 
+func TestRedfishPowerClientFactoryRejectsLegacyStatusOnlyFingerprint(t *testing.T) {
+	t.Parallel()
+
+	s := testScheme(t)
+	machine := testBareMetalMachine("machine-1", "rack-a")
+	machine.Spec.Netboot().Redfish.CertFingerprint = ""
+	machine.Status.Redfish = &v1alpha3.RedfishStatus{CertFingerprint: "legacy-fp"}
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(machine, testRedfishSecret()).Build()
+	factory := &RedfishPowerClientFactory{Reader: c, Pool: redfish.NewPool()}
+
+	_, err := factory.ForMachine(context.Background(), machine)
+	require.ErrorContains(t, err, "has no trusted Redfish certificate fingerprint")
+	require.ErrorContains(t, err, "kubectl unbounded machine trust machine-1")
+}
+
 func TestRedfishPassword(t *testing.T) {
 	t.Parallel()
 
@@ -2261,10 +2276,11 @@ func testBareMetalMachine(name, site string) *v1alpha3.Machine {
 			PXE: &v1alpha3.PXESpec{
 				Image: "ghcr.io/test/host:v1",
 				Redfish: &v1alpha3.RedfishSpec{
-					URL:         "https://bmc.example.com",
-					Username:    "admin",
-					DeviceID:    "1",
-					PasswordRef: v1alpha3.RedfishPasswordSelector{Name: "redfish", Namespace: "unbounded-system", Key: "password"},
+					URL:             "https://bmc.example.com",
+					Username:        "admin",
+					DeviceID:        "1",
+					CertFingerprint: "fp",
+					PasswordRef:     v1alpha3.RedfishPasswordSelector{Name: "redfish", Namespace: "unbounded-system", Key: "password"},
 				},
 			},
 		},

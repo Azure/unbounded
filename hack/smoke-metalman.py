@@ -701,6 +701,99 @@ def machine_status() -> str | None:
     return result.stdout.strip() or None
 
 
+def machine_jsonpath(jsonpath: str, machine: str = NODE_NAME) -> str:
+    """Return a Machine jsonpath value, or an empty string when it is unset."""
+    result = subprocess.run(
+        [KUBECTL, "get", f"machines.{API_GROUP}", machine,
+         "-o", f"jsonpath={{{jsonpath}}}"],
+        capture_output=True, text=True,
+    )
+    if result.returncode != 0:
+        return ""
+    return result.stdout.strip()
+
+
+def wait_for_machine_value(
+    jsonpath: str,
+    description: str,
+    timeout: int = 600,
+    machine: str = NODE_NAME,
+) -> str:
+    """Wait for a non-empty Machine jsonpath value and return it."""
+    log(f"  Waiting for {description}...")
+    for elapsed in range(timeout):
+        check_procs()
+        value = machine_jsonpath(jsonpath, machine)
+        if value:
+            log(f"  Observed {description}")
+            return value
+        if elapsed > 0 and elapsed % 30 == 0:
+            log(f"    ({elapsed}s) {description} not recorded yet")
+        time.sleep(1)
+    die(f"Timed out waiting for {description}")
+
+
+def patch_machine_netboot(netboot: dict[str, Any], machine: str = NODE_NAME) -> None:
+    """Merge a patch into spec.host.netboot."""
+    patch = {"spec": {"host": {"netboot": netboot}}}
+    kubectl([
+        "patch", f"machines.{API_GROUP}", machine,
+        "--type=merge", "-p", json.dumps(patch),
+    ])
+
+
+def trust_observed_redfish_certificate(machine: str = NODE_NAME, timeout: int = 600) -> str:
+    """Simulate `kubectl unbounded machine trust` for the Redfish certificate."""
+    existing = machine_jsonpath(".spec.host.netboot.redfish.certFingerprint", machine)
+    if existing:
+        log("  Redfish certificate fingerprint is already trusted")
+        return existing
+    fingerprint = wait_for_machine_value(
+        ".status.redfish.observedCertFingerprint",
+        "observed Redfish certificate fingerprint",
+        timeout,
+        machine,
+    )
+    patch_machine_netboot({"redfish": {"certFingerprint": fingerprint}}, machine)
+    log(f"  Trusted Redfish certificate fingerprint {fingerprint}")
+    return fingerprint
+
+
+def wait_machine_condition(
+    condition_type: str,
+    status: str = "True",
+    timeout: int = 300,
+    machine: str = NODE_NAME,
+) -> None:
+    """Wait for a Machine condition to reach the requested status."""
+    log(f"  Waiting for Machine condition {condition_type}={status}...")
+    for elapsed in range(timeout):
+        check_procs()
+        result = subprocess.run(
+            [KUBECTL, "get", f"machines.{API_GROUP}", machine, "-o", "json"],
+            capture_output=True, text=True,
+        )
+        if result.returncode == 0:
+            try:
+                conditions = json.loads(result.stdout).get("status", {}).get("conditions", [])
+            except json.JSONDecodeError:
+                conditions = []
+            for condition in conditions:
+                if condition.get("type") != condition_type:
+                    continue
+                if condition.get("status") == status:
+                    log(f"  Machine condition {condition_type}={status}")
+                    return
+                if elapsed > 0 and elapsed % 30 == 0:
+                    log(
+                        f"    ({elapsed}s) {condition_type} status={condition.get('status', '')}"
+                        f" reason={condition.get('reason', '')}"
+                    )
+                break
+        time.sleep(1)
+    die(f"Timed out waiting for Machine condition {condition_type}={status}")
+
+
 def wait_k8s_node(name: str, timeout: int = 1800) -> None:
     log(f"  Waiting for Kubernetes Node '{name}' to appear...")
     last_status: str | None = None
@@ -1330,21 +1423,23 @@ def main() -> None:
             "labels": {f"{API_GROUP}/site": SITE},
         },
         "spec": {
-            "pxe": {
-                "image": IMAGE_NAME,
-                "redfish": {
-                    "url": redfish_url,
-                    "username": "",
-                    "deviceID": VM_NAME,
-                    "passwordRef": {"name": "bmc-pass", "key": "password", "namespace": NODE_NS},
+            "host": {
+                "netboot": {
+                    "image": IMAGE_NAME,
+                    "redfish": {
+                        "url": redfish_url,
+                        "username": "",
+                        "deviceID": VM_NAME,
+                        "passwordRef": {"name": "bmc-pass", "key": "password", "namespace": NODE_NS},
+                    },
+                    "dhcpLeases": [{
+                        "mac": MAC_ADDRESS,
+                        "ipv4": NODE_IP,
+                        "subnetMask": "255.255.255.0",
+                        "gateway": GATEWAY,
+                        "dns": [DNS_SERVER],
+                    }],
                 },
-                "dhcpLeases": [{
-                    "mac": MAC_ADDRESS,
-                    "ipv4": NODE_IP,
-                    "subnetMask": "255.255.255.0",
-                    "gateway": GATEWAY,
-                    "dns": [DNS_SERVER],
-                }],
             },
             "agent": {
                 "image": AGENT_IMAGE_NAME_VM,
@@ -1382,6 +1477,10 @@ def main() -> None:
 
     time.sleep(2)
     check_procs()
+
+    log("Trusting the observed Redfish certificate")
+    trust_observed_redfish_certificate()
+    wait_machine_condition("RedfishReachable", "True", timeout=300)
 
     log("Triggering HostReplace through kubectl-unbounded")
     operation_log = TMPDIR / "kubectl-host-replace.log"
