@@ -49,6 +49,38 @@ func TestApplyQualificationEvidenceAttributesPodParticipants(t *testing.T) {
 	}
 }
 
+func TestDecodeQualificationMeasurementsRejectsTopLevelDeviceDisagreement(t *testing.T) {
+	t.Parallel()
+
+	for name, nestedDevices := range map[string]string{
+		"different device": `["gpu-index-0"]`,
+		"explicitly empty": `[]`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			measurements := `{
+				"visibleDevices":["gpu-index-1"],
+				"coveredDevices":["gpu-index-1"],
+				"qualification":{
+					"driverVersion":"580.1",
+					"gpuInventoryDigest":"sha256:b553224e314b1f8192da92db1febdbcd2bad39ab8bf106fb1da46cf148920cf8",
+					"visibleDevices":` + nestedDevices + `,
+					"coveredDevices":` + nestedDevices + `
+				}
+			}`
+
+			if _, err := decodeQualificationMeasurements(
+				measurements,
+				0,
+				string(signalv1.ExecutionBackendPod),
+			); err == nil || !strings.Contains(err.Error(), "disagrees with the top-level measurement") {
+				t.Fatalf("device disagreement error = %v", err)
+			}
+		})
+	}
+}
+
 func TestApplyQualificationEvidenceSeparatesMPIGroupAndParticipantObservation(t *testing.T) {
 	t.Parallel()
 

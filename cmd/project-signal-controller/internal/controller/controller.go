@@ -3703,6 +3703,64 @@ func (r *RunReconciler) completedStageSummaries(
 	return stages, runnerImages, nil
 }
 
+var errStageResultRead = errors.New("read stage result")
+
+func (r *RunReconciler) completedStageSummariesForCancellation(
+	ctx context.Context,
+	workflow *unstructured.Unstructured,
+	run *signalv1.CertificationRun,
+) ([]signalv1.StageEvidenceSummary, error) {
+	stages := make(
+		[]signalv1.StageEvidenceSummary,
+		0,
+		resolvedStageCount(*run.Spec.ResolvedPlan),
+	)
+	logger := log.FromContext(ctx)
+
+	for phaseIndex := range run.Spec.ResolvedPlan.Phases {
+		phase := &run.Spec.ResolvedPlan.Phases[phaseIndex]
+		for stageIndex := range phase.Stages {
+			stage := &phase.Stages[stageIndex]
+
+			summary, _, err := r.readStageResult(
+				ctx,
+				workflow,
+				run,
+				int32(phaseIndex),
+				int32(stageIndex),
+				phase.Role,
+				stage,
+			)
+			if apierrors.IsNotFound(err) {
+				continue
+			}
+
+			if errors.Is(err, errStageResultRead) {
+				return nil, err
+			}
+
+			if err != nil {
+				logger.Error(
+					err,
+					"Skipping invalid completed stage evidence during cancellation",
+					"run",
+					run.Name,
+					"phase",
+					phase.Name,
+					"stage",
+					stage.Name,
+				)
+
+				continue
+			}
+
+			stages = append(stages, *summary)
+		}
+	}
+
+	return stages, nil
+}
+
 func (r *RunReconciler) readStageResult(
 	ctx context.Context,
 	workflow *unstructured.Unstructured,
@@ -3721,7 +3779,11 @@ func (r *RunReconciler) readStageResult(
 
 	name := stageResultName(run.Name, phaseIndex, stageIndex)
 	if err := reader.Get(ctx, client.ObjectKey{Namespace: run.Namespace, Name: name}, &result); err != nil {
-		return nil, nil, fmt.Errorf("read immutable stage result ConfigMap: %w", err)
+		return nil, nil, fmt.Errorf(
+			"%w: immutable stage result ConfigMap: %w",
+			errStageResultRead,
+			err,
+		)
 	}
 
 	if result.Immutable == nil || !*result.Immutable ||
@@ -6210,7 +6272,7 @@ func (r *RunReconciler) cancel(ctx context.Context, run *signalv1.CertificationR
 		if run.Spec.ResolvedPlan != nil {
 			statuses = runningRunStatuses(workflow, run)
 
-			stageSummaries, _, err = r.completedStageSummaries(ctx, workflow, run)
+			stageSummaries, err = r.completedStageSummariesForCancellation(ctx, workflow, run)
 			if err != nil {
 				return ctrl.Result{}, fmt.Errorf("read completed stage evidence during cancellation: %w", err)
 			}

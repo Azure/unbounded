@@ -2095,6 +2095,214 @@ func TestCanceledRunStatusesPreservesCompletedResolvedStages(t *testing.T) {
 	}
 }
 
+func TestCancelSkipsMalformedCompletedStageEvidence(t *testing.T) {
+	t.Parallel()
+
+	node := qualificationNode("node", "node-uid", "boot-a")
+	run, summary, runnerImage := resolvedTerminalTestRun(
+		t,
+		node,
+		signalv1.StageVerdictPassed,
+		false,
+	)
+	run.Spec.Cancel = true
+	run.Spec.Release = true
+	run.Status.Phase = signalv1.RunPhaseRunning
+
+	workflow := &unstructured.Unstructured{}
+	workflow.SetGroupVersionKind(workflowGVK)
+	workflow.SetName(run.Name + "-a1")
+	workflow.SetNamespace(run.Namespace)
+	workflow.SetUID("workflow-uid")
+
+	controller := true
+	workflow.SetOwnerReferences([]metav1.OwnerReference{{
+		APIVersion: signalv1.GroupVersion.String(),
+		Kind:       "CertificationRun",
+		Name:       run.Name,
+		UID:        run.UID,
+		Controller: &controller,
+	}})
+	workflow.Object["status"] = map[string]any{
+		"phase": "Succeeded",
+		"nodes": map[string]any{
+			workflow.GetName() + "-1234567890": map[string]any{
+				"name": workflow.GetName() + "." +
+					stageTaskName(0, 0, summary.Name),
+				"displayName": stageTaskName(0, 0, summary.Name),
+				"phase":       "Succeeded",
+			},
+		},
+	}
+	run.Status.Workflow = signalv1.WorkflowStatus{
+		Name:  workflow.GetName(),
+		UID:   string(workflow.GetUID()),
+		Phase: "Succeeded",
+	}
+
+	summary.Participants[0].VisibleDevices = nil
+	summary.Participants[0].CoveredDevices = nil
+
+	content, err := json.Marshal(summary)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	immutable := true
+	result := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      stageResultName(run.Name, 0, 0),
+			Namespace: run.Namespace,
+			Labels: map[string]string{
+				SnapshotRunLabel: run.Name,
+			},
+			Annotations: map[string]string{
+				stageResultRunUID:       string(run.UID),
+				stageResultPlanDigest:   run.Spec.PlanDigest,
+				stageResultPhaseOrder:   "0",
+				stageResultStageOrder:   "0",
+				stageResultDigest:       digestBytes(content),
+				stageResultRunnerImages: `["` + runnerImage + `"]`,
+			},
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: workflow.GetAPIVersion(),
+				Kind:       workflow.GetKind(),
+				Name:       workflow.GetName(),
+				UID:        workflow.GetUID(),
+				Controller: &controller,
+			}},
+		},
+		Immutable:  &immutable,
+		BinaryData: map[string][]byte{checkResultDataKey: content},
+	}
+	store := staticEvidenceStore{
+		uri:    "kubernetes://signal-system/canceled-run-evidence/evidence.json.gz",
+		digest: "sha256:" + strings.Repeat("a", 64),
+	}
+	scheme := resolvedCleanupScheme(t)
+	kube := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&signalv1.CertificationRun{}).
+		WithObjects(node, run, workflow, result).
+		Build()
+	reconciler := &RunReconciler{
+		Client:    kube,
+		APIReader: kube,
+		Evidence:  store,
+	}
+
+	var current signalv1.CertificationRun
+	if err := kube.Get(
+		t.Context(),
+		client.ObjectKey{Namespace: run.Namespace, Name: run.Name},
+		&current,
+	); err != nil {
+		t.Fatalf("get Run before cancellation: %v", err)
+	}
+
+	if _, err := reconciler.cancel(t.Context(), &current); err != nil {
+		t.Fatalf("cancel() error = %v", err)
+	}
+
+	if err := kube.Get(
+		t.Context(),
+		client.ObjectKey{Namespace: run.Namespace, Name: run.Name},
+		&current,
+	); err != nil {
+		t.Fatalf("get Run after cancellation: %v", err)
+	}
+
+	if current.Status.Phase != signalv1.RunPhaseCancelled ||
+		current.Status.Evidence.URI != store.uri ||
+		current.Status.Evidence.Digest != store.digest {
+		t.Fatalf("canceled Run status = %#v", current.Status)
+	}
+}
+
+func TestCancelRetriesStageResultReadFailure(t *testing.T) {
+	t.Parallel()
+
+	node := qualificationNode("node", "node-uid", "boot-a")
+	run, _, _ := resolvedTerminalTestRun(
+		t,
+		node,
+		signalv1.StageVerdictPassed,
+		false,
+	)
+	run.Spec.Cancel = true
+	run.Status.Phase = signalv1.RunPhaseRunning
+
+	workflow := &unstructured.Unstructured{}
+	workflow.SetGroupVersionKind(workflowGVK)
+	workflow.SetName(run.Name + "-a1")
+	workflow.SetNamespace(run.Namespace)
+	workflow.SetUID("workflow-uid")
+
+	controller := true
+	workflow.SetOwnerReferences([]metav1.OwnerReference{{
+		APIVersion: signalv1.GroupVersion.String(),
+		Kind:       "CertificationRun",
+		Name:       run.Name,
+		UID:        run.UID,
+		Controller: &controller,
+	}})
+	workflow.Object["status"] = map[string]any{
+		"phase": "Succeeded",
+		"nodes": map[string]any{},
+	}
+	run.Status.Workflow = signalv1.WorkflowStatus{
+		Name:  workflow.GetName(),
+		UID:   string(workflow.GetUID()),
+		Phase: "Succeeded",
+	}
+
+	scheme := resolvedCleanupScheme(t)
+	kube := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&signalv1.CertificationRun{}).
+		WithObjects(node, run, workflow).
+		Build()
+	reconciler := &RunReconciler{
+		Client: kube,
+		APIReader: stageResultReadFailureReader{
+			Reader: kube,
+			name:   stageResultName(run.Name, 0, 0),
+		},
+		Evidence: staticEvidenceStore{
+			uri:    "kubernetes://signal-system/canceled-run-evidence/evidence.json.gz",
+			digest: "sha256:" + strings.Repeat("a", 64),
+		},
+	}
+
+	var current signalv1.CertificationRun
+	if err := kube.Get(
+		t.Context(),
+		client.ObjectKey{Namespace: run.Namespace, Name: run.Name},
+		&current,
+	); err != nil {
+		t.Fatalf("get Run before cancellation: %v", err)
+	}
+
+	if _, err := reconciler.cancel(t.Context(), &current); err == nil ||
+		!strings.Contains(err.Error(), "read completed stage evidence during cancellation") {
+		t.Fatalf("cancel() error = %v", err)
+	}
+
+	if err := kube.Get(
+		t.Context(),
+		client.ObjectKey{Namespace: run.Namespace, Name: run.Name},
+		&current,
+	); err != nil {
+		t.Fatalf("get Run after cancellation failure: %v", err)
+	}
+
+	if current.Status.Phase != signalv1.RunPhaseRunning ||
+		current.Status.Evidence.URI != "" ||
+		current.Status.Evidence.Digest != "" {
+		t.Fatalf("Run status changed after transient stage result read failure: %#v", current.Status)
+	}
+}
+
 func TestTerminalResolvedRunStatusesUsesStageEvidence(t *testing.T) {
 	t.Parallel()
 
@@ -2416,6 +2624,26 @@ type staticEvidenceStore struct {
 	data   []byte
 	uri    string
 	digest string
+}
+
+type stageResultReadFailureReader struct {
+	client.Reader
+	name string
+}
+
+func (r stageResultReadFailureReader) Get(
+	ctx context.Context,
+	key client.ObjectKey,
+	object client.Object,
+	options ...client.GetOption,
+) error {
+	if key.Name == r.name {
+		if _, ok := object.(*corev1.ConfigMap); ok {
+			return apierrors.NewInternalError(errors.New("transient stage result read failure"))
+		}
+	}
+
+	return r.Reader.Get(ctx, key, object, options...)
 }
 
 func (s staticEvidenceStore) Put(context.Context, string, []byte) (string, string, error) {

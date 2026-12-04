@@ -594,6 +594,11 @@ func decodeQualificationMeasurements(
 		return nil, errors.New("qualification measurements contain trailing JSON values")
 	}
 
+	var qualificationEnvelope map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &qualificationEnvelope); err != nil {
+		return nil, fmt.Errorf("decode qualification measurements: %w", err)
+	}
+
 	if backendKind == string(signalv1.ExecutionBackendMPIJob) {
 		var selected *participantQualificationMeasurement
 
@@ -628,6 +633,43 @@ func decodeQualificationMeasurements(
 		measurement = *returnMeasurement
 	} else if len(measurement.Participants) != 0 {
 		return nil, errors.New("pod qualification measurements must not contain participant groups")
+	}
+
+	if backendKind != string(signalv1.ExecutionBackendMPIJob) {
+		for _, evidence := range []struct {
+			name    string
+			current *[]string
+		}{
+			{name: "visibleDevices", current: &measurement.VisibleDevices},
+			{name: "coveredDevices", current: &measurement.CoveredDevices},
+		} {
+			rawDevices, exists := envelope[evidence.name]
+			if !exists {
+				continue
+			}
+
+			var devices []string
+			if err := json.Unmarshal(rawDevices, &devices); err != nil {
+				return nil, fmt.Errorf(
+					"decode qualification %s measurement: %w",
+					evidence.name,
+					err,
+				)
+			}
+
+			if _, nested := qualificationEnvelope[evidence.name]; !nested {
+				*evidence.current = devices
+
+				continue
+			}
+
+			if !sameStringSet(*evidence.current, devices) {
+				return nil, fmt.Errorf(
+					"qualification %s disagrees with the top-level measurement",
+					evidence.name,
+				)
+			}
+		}
 	}
 
 	for name, devices := range map[string][]string{

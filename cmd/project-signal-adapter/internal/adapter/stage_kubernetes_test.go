@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -1839,14 +1840,15 @@ func TestMaximumInlineArtifactFitsLinuxEnvironmentEntry(t *testing.T) {
 	}
 }
 
-func TestParseInvocationResultLogConvertsSimpleScriptResult(t *testing.T) {
+func TestParseInvocationResultLogRecoversCanonicalTopLevelQualificationDevices(t *testing.T) {
 	t.Parallel()
 
 	invocation := stageExecutionInvocation()
+	invocation.Stage.QualificationEligible = true
 	driverVersion := "580.1"
 	inventoryDigest := testStageDigest("inventory")
 	measurements := fmt.Sprintf(
-		`{"passed":true,"qualification":{"driverVersion":%q,"gpuInventoryDigest":%q,"visibleDevices":["gpu-index-0"],"coveredDevices":["gpu-index-0"]}}`,
+		`{"passed":true,"visibleDevices":["gpu-index-0"],"coveredDevices":["gpu-index-0"],"qualification":{"driverVersion":%q,"gpuInventoryDigest":%q}}`,
 		driverVersion,
 		inventoryDigest,
 	)
@@ -1866,10 +1868,16 @@ func TestParseInvocationResultLogConvertsSimpleScriptResult(t *testing.T) {
 		t.Fatalf("parseInvocationResultLog() error = %v", err)
 	}
 
+	if err := validateInvocationEnvelope(invocation, &envelope); err != nil {
+		t.Fatalf("validateInvocationEnvelope() error = %v", err)
+	}
+
 	if envelope.Outcome != signalv1.InvocationOutcomePassed ||
 		len(envelope.Participants) != 1 ||
 		envelope.Participants[0].Start.DriverVersion != driverVersion ||
 		envelope.Participants[0].Start.GPUInventoryDigest != inventoryDigest ||
+		!slices.Equal(envelope.Participants[0].VisibleDevices, []string{"gpu-index-0"}) ||
+		!slices.Equal(envelope.Participants[0].CoveredDevices, []string{"gpu-index-0"}) ||
 		len(envelope.Measurements) != 1 ||
 		envelope.Measurements[0].Name != "passed" {
 		t.Fatalf("converted simple result = %#v", envelope)
