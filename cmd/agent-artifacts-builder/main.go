@@ -18,7 +18,7 @@ import (
 	"golang.org/x/sync/errgroup"
 	"oras.land/oras-go/v2/registry"
 
-	"github.com/Azure/unbounded/hack/cmd/agent-artifacts-builder/artifacts"
+	"github.com/Azure/unbounded/cmd/agent-artifacts-builder/internal/artifacts"
 	"github.com/Azure/unbounded/internal/logger"
 )
 
