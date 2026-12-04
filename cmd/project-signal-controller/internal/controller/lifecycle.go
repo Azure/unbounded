@@ -168,9 +168,8 @@ func terminalEvidenceStatus(stages []signalv1.StageEvidenceSummary) *signalv1.Te
 			}
 
 			evidence := invocation.TerminalEvidence.DeepCopy()
-			evidence.ProtectedArtifacts = append(
-				[]signalv1.ResultArtifactReference(nil),
-				invocation.ProtectedArtifacts...,
+			evidence.ProtectedArtifacts = protectedArtifactStatusReferences(
+				invocation.ProtectedArtifacts,
 			)
 
 			status.Invocations = append(status.Invocations, *evidence)
@@ -181,6 +180,35 @@ func terminalEvidenceStatus(stages []signalv1.StageEvidenceSummary) *signalv1.Te
 	}
 
 	return status
+}
+
+func protectedArtifactStatusReferences(
+	artifacts []signalv1.ResultArtifactReference,
+) []signalv1.ResultArtifactReference {
+	result := make([]signalv1.ResultArtifactReference, len(artifacts))
+	for index := range artifacts {
+		result[index] = signalv1.ResultArtifactReference{
+			Name:   artifacts[index].Name,
+			Digest: artifacts[index].Digest,
+		}
+	}
+
+	return result
+}
+
+func compactQualificationEvidenceIdentity(
+	identity *signalv1.QualificationEvidenceIdentity,
+) *signalv1.QualificationEvidenceIdentity {
+	if identity == nil {
+		return nil
+	}
+
+	result := identity.DeepCopy()
+	for index := range result.Stages {
+		result.Stages[index].InvocationEvidence = nil
+	}
+
+	return result
 }
 
 func lifecycleClosedReason(

@@ -407,9 +407,8 @@ func (r *Runner) PersistStageResult(
 		},
 	}
 
-	if _, err := r.Kubernetes.CoreV1().ConfigMaps(request.Namespace).
-		Create(ctx, result, metav1.CreateOptions{}); err != nil {
-		return fmt.Errorf("create stage result ConfigMap: %w", err)
+	if err := r.createOrVerifyResultConfigMap(ctx, result); err != nil {
+		return fmt.Errorf("persist stage result ConfigMap: %w", err)
 	}
 
 	return nil
@@ -486,29 +485,8 @@ func (r *Runner) PersistInvocationEvidence(
 		BinaryData: map[string][]byte{resultDataKey: content},
 	}
 
-	_, err = r.Kubernetes.CoreV1().ConfigMaps(request.Namespace).Create(
-		ctx,
-		result,
-		metav1.CreateOptions{},
-	)
-	if apierrors.IsAlreadyExists(err) {
-		existing, getErr := r.Kubernetes.CoreV1().ConfigMaps(request.Namespace).
-			Get(ctx, result.Name, metav1.GetOptions{})
-		if getErr != nil {
-			return fmt.Errorf("read existing invocation evidence ConfigMap: %w", getErr)
-		}
-
-		if existing.Annotations[stageResultRunUIDAnnotation] == string(execution.RunUID) &&
-			existing.Annotations[stageResultPlanDigestAnnotation] == execution.PlanDigest &&
-			string(existing.BinaryData[resultDataKey]) == string(content) {
-			return nil
-		}
-
-		return errors.New("existing invocation evidence ConfigMap does not match this execution")
-	}
-
-	if err != nil {
-		return fmt.Errorf("create immutable invocation evidence ConfigMap: %w", err)
+	if err := r.createOrVerifyResultConfigMap(ctx, result); err != nil {
+		return fmt.Errorf("persist immutable invocation evidence ConfigMap: %w", err)
 	}
 
 	return nil

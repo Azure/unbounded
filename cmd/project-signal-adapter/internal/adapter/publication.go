@@ -4,11 +4,12 @@
 package adapter
 
 import (
+	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
+	"reflect"
 	"strconv"
 
 	corev1 "k8s.io/api/core/v1"
@@ -16,15 +17,18 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/retry"
+
+	signalv1 "github.com/Azure/unbounded/api/signal/v1alpha1"
 )
 
 const (
-	publicationOwnerPodNameAnnotation       = "signal.unbounded-cloud.io/publication-owner-pod"
-	publicationOwnerPodUIDAnnotation        = "signal.unbounded-cloud.io/publication-owner-pod-uid"
-	publicationRunUIDAnnotation             = "signal.unbounded-cloud.io/publication-run-uid"
-	publicationRunGenerationAnnotation      = "signal.unbounded-cloud.io/publication-run-generation"
-	publicationRunResourceVersionAnnotation = "signal.unbounded-cloud.io/publication-run-resource-version"
-	publicationWorkflowUIDAnnotation        = "signal.unbounded-cloud.io/publication-workflow-uid"
+	publicationOwnerPodNameAnnotation         = signalv1.PublicationOwnerPodNameAnnotation
+	publicationOwnerPodUIDAnnotation          = signalv1.PublicationOwnerPodUIDAnnotation
+	publicationRunUIDAnnotation               = signalv1.PublicationRunUIDAnnotation
+	publicationRunGenerationAnnotation        = signalv1.PublicationRunGenerationAnnotation
+	publicationRunResourceVersionAnnotation   = signalv1.PublicationRunResourceVersionAnnotation
+	publicationWorkflowUIDAnnotation          = signalv1.PublicationWorkflowUIDAnnotation
+	publicationClaimResourceVersionAnnotation = signalv1.PublicationClaimResourceVersionAnnotation
 )
 
 type PublicationClaim struct {
@@ -193,7 +197,86 @@ func (r *Runner) publicationAnnotations() map[string]string {
 		return nil
 	}
 
-	return publicationClaimAnnotations(*r.Publication)
+	annotations := publicationClaimAnnotations(*r.Publication)
+	annotations[publicationClaimResourceVersionAnnotation] = r.Publication.ResourceVersion
+
+	return annotations
+}
+
+func (r *Runner) createOrVerifyResultConfigMap(
+	ctx context.Context,
+	result *corev1.ConfigMap,
+) error {
+	if _, err := r.Kubernetes.CoreV1().ConfigMaps(result.Namespace).
+		Create(ctx, result, metav1.CreateOptions{}); err != nil {
+		if !apierrors.IsAlreadyExists(err) {
+			return fmt.Errorf("create immutable result ConfigMap %s: %w", result.Name, err)
+		}
+
+		existing, getErr := r.Kubernetes.CoreV1().ConfigMaps(result.Namespace).
+			Get(ctx, result.Name, metav1.GetOptions{})
+		if getErr != nil {
+			return fmt.Errorf("read existing result ConfigMap %s: %w", result.Name, getErr)
+		}
+
+		if existing.Immutable == nil || !*existing.Immutable ||
+			!maps.Equal(existing.Labels, result.Labels) ||
+			!maps.Equal(existing.Annotations, result.Annotations) ||
+			!reflect.DeepEqual(existing.OwnerReferences, result.OwnerReferences) ||
+			!maps.EqualFunc(existing.BinaryData, result.BinaryData, bytes.Equal) {
+			if err := r.replaceStaleResultConfigMap(ctx, existing, result); err == nil {
+				return nil
+			} else if !errors.Is(err, errResultNotStale) {
+				return err
+			}
+
+			return fmt.Errorf("existing result ConfigMap %s does not match this execution", result.Name)
+		}
+	}
+
+	return nil
+}
+
+var errResultNotStale = errors.New("result ConfigMap is not from a stale publication claim")
+
+func (r *Runner) replaceStaleResultConfigMap(
+	ctx context.Context,
+	existing *corev1.ConfigMap,
+	result *corev1.ConfigMap,
+) error {
+	if r.Publication == nil ||
+		existing.Annotations[publicationRunUIDAnnotation] !=
+			result.Annotations[publicationRunUIDAnnotation] ||
+		existing.Annotations[publicationWorkflowUIDAnnotation] !=
+			result.Annotations[publicationWorkflowUIDAnnotation] ||
+		existing.Annotations[publicationClaimResourceVersionAnnotation] == "" ||
+		existing.Annotations[publicationClaimResourceVersionAnnotation] ==
+			result.Annotations[publicationClaimResourceVersionAnnotation] {
+		return errResultNotStale
+	}
+
+	if err := r.verifyPublicationClaim(ctx); err != nil {
+		return fmt.Errorf("verify claim before replacing stale result ConfigMap: %w", err)
+	}
+
+	deleteOptions := metav1.DeleteOptions{}
+
+	if existing.UID != "" {
+		uid := existing.UID
+		deleteOptions.Preconditions = &metav1.Preconditions{UID: &uid}
+	}
+
+	if err := r.Kubernetes.CoreV1().ConfigMaps(existing.Namespace).
+		Delete(ctx, existing.Name, deleteOptions); err != nil {
+		return fmt.Errorf("delete stale result ConfigMap %s: %w", existing.Name, err)
+	}
+
+	if _, err := r.Kubernetes.CoreV1().ConfigMaps(result.Namespace).
+		Create(ctx, result, metav1.CreateOptions{}); err != nil {
+		return fmt.Errorf("replace stale result ConfigMap %s: %w", result.Name, err)
+	}
+
+	return nil
 }
 
 func publicationClaimAnnotations(claim PublicationClaim) map[string]string {
@@ -250,12 +333,5 @@ func publicationOwnerActive(
 }
 
 func publicationClaimName(resultName string) string {
-	const suffix = "-owner"
-	if len(resultName)+len(suffix) <= 63 {
-		return resultName + suffix
-	}
-
-	sum := sha256.Sum256([]byte(resultName))
-
-	return resultName[:46] + "-" + hex.EncodeToString(sum[:5])
+	return signalv1.PublicationClaimName(resultName)
 }

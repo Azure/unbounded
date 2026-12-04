@@ -1516,9 +1516,10 @@ func TestTerminalRunRecoversDurableEvidenceBeforeCleanup(t *testing.T) {
 		},
 	}
 	evidence := []byte(fmt.Sprintf(
-		`{"runID":%q,"runName":%q,"phase":"Canceled","verdict":"Inconclusive","reason":"Canceled","finishedAt":%q,"checkStatus":[]}`,
+		`{"runID":%q,"runName":%q,"phase":"Canceled","verdict":"Inconclusive","reason":"Canceled","startedAt":%q,"finishedAt":%q,"checkStatus":[]}`,
 		run.UID,
 		run.Name,
+		finishedAt.Add(-time.Minute).Format(time.RFC3339Nano),
 		finishedAt.Format(time.RFC3339Nano),
 	))
 	store := staticEvidenceStore{
@@ -1533,14 +1534,16 @@ func TestTerminalRunRecoversDurableEvidenceBeforeCleanup(t *testing.T) {
 		Build()
 	reconciler := &RunReconciler{Client: kube, APIReader: kube, Evidence: store}
 
-	if _, err := reconciler.Reconcile(
-		context.Background(),
-		ctrl.Request{NamespacedName: client.ObjectKey{
-			Namespace: run.Namespace,
-			Name:      run.Name,
-		}},
-	); err != nil {
-		t.Fatalf("Reconcile() error = %v", err)
+	for range 2 {
+		if _, err := reconciler.Reconcile(
+			context.Background(),
+			ctrl.Request{NamespacedName: client.ObjectKey{
+				Namespace: run.Namespace,
+				Name:      run.Name,
+			}},
+		); err != nil {
+			t.Fatalf("Reconcile() error = %v", err)
+		}
 	}
 
 	var current signalv1.CertificationRun
@@ -1622,14 +1625,16 @@ func TestTerminalRunWithExistingIdentityCleansUpFromImmutableEvidence(t *testing
 		Build()
 	reconciler := &RunReconciler{Client: kube, APIReader: kube, Evidence: store}
 
-	if _, err := reconciler.Reconcile(
-		context.Background(),
-		ctrl.Request{NamespacedName: client.ObjectKey{
-			Namespace: run.Namespace,
-			Name:      run.Name,
-		}},
-	); err != nil {
-		t.Fatalf("Reconcile() error = %v", err)
+	for range 2 {
+		if _, err := reconciler.Reconcile(
+			context.Background(),
+			ctrl.Request{NamespacedName: client.ObjectKey{
+				Namespace: run.Namespace,
+				Name:      run.Name,
+			}},
+		); err != nil {
+			t.Fatalf("Reconcile() error = %v", err)
+		}
 	}
 
 	var current signalv1.CertificationRun
@@ -2175,6 +2180,7 @@ func TestCancelSkipsMalformedCompletedStageEvidence(t *testing.T) {
 		Immutable:  &immutable,
 		BinaryData: map[string][]byte{checkResultDataKey: content},
 	}
+	claim := publicationClaimForResult(result, run, workflow)
 	store := staticEvidenceStore{
 		uri:    "kubernetes://signal-system/canceled-run-evidence/evidence.json.gz",
 		digest: "sha256:" + strings.Repeat("a", 64),
@@ -2183,7 +2189,7 @@ func TestCancelSkipsMalformedCompletedStageEvidence(t *testing.T) {
 	kube := fake.NewClientBuilder().
 		WithScheme(scheme).
 		WithStatusSubresource(&signalv1.CertificationRun{}).
-		WithObjects(node, run, workflow, result).
+		WithObjects(node, run, workflow, result, claim).
 		Build()
 	reconciler := &RunReconciler{
 		Client:    kube,
@@ -2408,6 +2414,7 @@ func TestCompletedStageSummariesReadsImmutableResultBeforeWorkflowTermination(t 
 		Immutable:  &immutable,
 		BinaryData: map[string][]byte{checkResultDataKey: content},
 	}
+	claim := publicationClaimForResult(result, run, workflow)
 
 	stage := run.Spec.ResolvedPlan.Phases[0].Stages[0]
 	test := &signalv1.CertificationTest{
@@ -2433,7 +2440,7 @@ func TestCompletedStageSummariesReadsImmutableResultBeforeWorkflowTermination(t 
 	scheme := qualificationScheme(t)
 	kube := fake.NewClientBuilder().
 		WithScheme(scheme).
-		WithObjects(node, result, test).
+		WithObjects(node, result, claim, test).
 		Build()
 	reconciler := &RunReconciler{Client: kube, APIReader: kube}
 
@@ -3238,13 +3245,14 @@ func TestReadCheckResultEnforcesBoundedImmutableIdentity(t *testing.T) {
 			checkResultDataKey: content,
 		},
 	}
+	claim := publicationClaimForResult(result, run, workflow)
 
 	scheme := runtime.NewScheme()
 	if err := corev1.AddToScheme(scheme); err != nil {
 		t.Fatalf("add core scheme: %v", err)
 	}
 
-	kube := fake.NewClientBuilder().WithScheme(scheme).WithObjects(result).Build()
+	kube := fake.NewClientBuilder().WithScheme(scheme).WithObjects(result, claim).Build()
 	reconciler := &RunReconciler{Client: kube, APIReader: kube}
 
 	if _, err := reconciler.readCheckResult(context.Background(), workflow, run, check); err != nil {
@@ -3253,7 +3261,7 @@ func TestReadCheckResultEnforcesBoundedImmutableIdentity(t *testing.T) {
 
 	mutable := result.DeepCopy()
 	mutable.Immutable = nil
-	mutableClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(mutable).Build()
+	mutableClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(mutable, claim.DeepCopy()).Build()
 	mutableReconciler := &RunReconciler{Client: mutableClient, APIReader: mutableClient}
 
 	if _, err := mutableReconciler.readCheckResult(context.Background(), workflow, run, check); err == nil {
@@ -3262,7 +3270,7 @@ func TestReadCheckResultEnforcesBoundedImmutableIdentity(t *testing.T) {
 
 	wrongDigest := result.DeepCopy()
 	wrongDigest.Annotations[checkResultDigest] = digestBytes([]byte("different"))
-	digestClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(wrongDigest).Build()
+	digestClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(wrongDigest, claim.DeepCopy()).Build()
 	digestReconciler := &RunReconciler{Client: digestClient, APIReader: digestClient}
 
 	if _, err := digestReconciler.readCheckResult(context.Background(), workflow, run, check); err == nil {
@@ -3271,7 +3279,7 @@ func TestReadCheckResultEnforcesBoundedImmutableIdentity(t *testing.T) {
 
 	wrongPlan := result.DeepCopy()
 	wrongPlan.Annotations[checkResultPlanDigest] = "sha256:" + strings.Repeat("f", 64)
-	planClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(wrongPlan).Build()
+	planClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(wrongPlan, claim.DeepCopy()).Build()
 	planReconciler := &RunReconciler{Client: planClient, APIReader: planClient}
 
 	if _, err := planReconciler.readCheckResult(context.Background(), workflow, run, check); err == nil {
@@ -3316,6 +3324,41 @@ func TestReadCheckResultEnforcesBoundedImmutableIdentity(t *testing.T) {
 
 	if _, err := decodeCheckResult(oversizedContent); err == nil {
 		t.Fatal("decodeCheckResult() accepted oversized measurements")
+	}
+}
+
+func publicationClaimForResult(
+	result *corev1.ConfigMap,
+	run *signalv1.CertificationRun,
+	workflow metav1.Object,
+) *corev1.ConfigMap {
+	const claimResourceVersion = "42"
+
+	if result.Annotations == nil {
+		result.Annotations = map[string]string{}
+	}
+
+	annotations := map[string]string{
+		signalv1.PublicationOwnerPodNameAnnotation:       "adapter",
+		signalv1.PublicationOwnerPodUIDAnnotation:        "adapter-pod-uid",
+		signalv1.PublicationRunUIDAnnotation:             string(run.UID),
+		signalv1.PublicationRunGenerationAnnotation:      strconv.FormatInt(run.Generation, 10),
+		signalv1.PublicationRunResourceVersionAnnotation: "run-resource-version",
+		signalv1.PublicationWorkflowUIDAnnotation:        string(workflow.GetUID()),
+	}
+	for key, value := range annotations {
+		result.Annotations[key] = value
+	}
+
+	result.Annotations[signalv1.PublicationClaimResourceVersionAnnotation] = claimResourceVersion
+
+	return &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            signalv1.PublicationClaimName(result.Name),
+			Namespace:       result.Namespace,
+			ResourceVersion: claimResourceVersion,
+			Annotations:     annotations,
+		},
 	}
 }
 

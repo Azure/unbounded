@@ -143,6 +143,10 @@ func TestPersistResultCreatesControllerContractConfigMap(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	if err := runner.PersistResult(t.Context(), request, check, output); err != nil {
+		t.Fatalf("idempotent PersistResult() error = %v", err)
+	}
+
 	result, err := kubernetesClient.CoreV1().ConfigMaps(request.Namespace).
 		Get(t.Context(), request.ResultConfigMap, metav1.GetOptions{})
 	if err != nil {

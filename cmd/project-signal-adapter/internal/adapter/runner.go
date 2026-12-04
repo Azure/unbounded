@@ -202,9 +202,8 @@ func (r *Runner) PersistResult(
 		},
 	}
 
-	if _, err := r.Kubernetes.CoreV1().ConfigMaps(request.Namespace).
-		Create(ctx, result, metav1.CreateOptions{}); err != nil {
-		return fmt.Errorf("create check result ConfigMap: %w", err)
+	if err := r.createOrVerifyResultConfigMap(ctx, result); err != nil {
+		return fmt.Errorf("persist check result ConfigMap: %w", err)
 	}
 
 	return nil

@@ -2628,8 +2628,7 @@ func (r *RunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.R
 	beforeLifecycle := run.DeepCopy()
 
 	lifecycleChanged := syncRunLifecycle(&run, r.now())
-	if lifecycleChanged &&
-		(!run.Status.Phase.Terminal() || !containsString(run.Finalizers, RunFinalizer)) {
+	if lifecycleChanged {
 		return ctrl.Result{}, r.Status().Patch(ctx, &run, client.MergeFrom(beforeLifecycle))
 	}
 
@@ -3473,6 +3472,7 @@ func (r *RunReconciler) finishGrouped(
 		startedAt,
 		finishedAt,
 	)
+	evidenceRun.Status.Evidence.Identity = compactQualificationEvidenceIdentity(identity)
 
 	before := run.DeepCopy()
 	run.Status = evidenceRun.Status
@@ -3534,6 +3534,7 @@ func (r *RunReconciler) finishResolved(
 		startedAt,
 		finishedAt,
 	)
+	evidenceRun.Status.Evidence.Identity = compactQualificationEvidenceIdentity(identity)
 
 	before := run.DeepCopy()
 	run.Status = evidenceRun.Status
@@ -3797,6 +3798,10 @@ func (r *RunReconciler) readStageResult(
 
 	if !metav1.IsControlledBy(&result, workflow) {
 		return nil, nil, errors.New("stage result is not owned by the Run Workflow")
+	}
+
+	if err := r.validateResultPublicationClaim(ctx, &result, run, workflow); err != nil {
+		return nil, nil, err
 	}
 
 	var summary signalv1.StageEvidenceSummary
@@ -4135,10 +4140,12 @@ func (r *RunReconciler) resumeGroupedEvidence(
 		RunName          string                                  `json:"runName"`
 		Workflow         signalv1.WorkflowStatus                 `json:"workflow"`
 		CheckStatus      []evidenceCheckStatus                   `json:"checkStatus"`
+		StageSummaries   []signalv1.StageEvidenceSummary         `json:"stageSummaries"`
 		ExecutionState   string                                  `json:"executionState"`
 		Verdict          string                                  `json:"verdict"`
 		Reason           string                                  `json:"reason"`
 		Phase            signalv1.RunPhase                       `json:"phase"`
+		StartedAt        string                                  `json:"startedAt"`
 		FinishedAt       string                                  `json:"finishedAt"`
 		EvidenceIdentity *signalv1.QualificationEvidenceIdentity `json:"qualificationIdentity,omitempty"`
 	}
@@ -4164,22 +4171,31 @@ func (r *RunReconciler) resumeGroupedEvidence(
 		}
 	}
 
-	if len(document.CheckStatus) != len(run.Spec.Checks) {
-		return ctrl.Result{}, false, fmt.Errorf(
-			"persisted grouped evidence contains %d check statuses, want %d",
-			len(document.CheckStatus),
-			len(run.Spec.Checks),
-		)
-	}
-
-	for index := range run.Spec.Checks {
-		if document.CheckStatus[index].ID != run.Spec.Checks[index].ID ||
-			document.CheckStatus[index].Order != run.Spec.Checks[index].Order {
+	if run.Spec.ResolvedPlan == nil {
+		if len(document.CheckStatus) != len(run.Spec.Checks) {
 			return ctrl.Result{}, false, fmt.Errorf(
-				"persisted grouped evidence check %d identity does not match run",
-				index,
+				"persisted grouped evidence contains %d check statuses, want %d",
+				len(document.CheckStatus),
+				len(run.Spec.Checks),
 			)
 		}
+
+		for index := range run.Spec.Checks {
+			if document.CheckStatus[index].ID != run.Spec.Checks[index].ID ||
+				document.CheckStatus[index].Order != run.Spec.Checks[index].Order {
+				return ctrl.Result{}, false, fmt.Errorf(
+					"persisted grouped evidence check %d identity does not match run",
+					index,
+				)
+			}
+		}
+	} else if len(document.StageSummaries) == 0 {
+		return ctrl.Result{}, false, errors.New("persisted resolved evidence contains no stage summaries")
+	}
+
+	startedAt, err := time.Parse(time.RFC3339Nano, document.StartedAt)
+	if err != nil {
+		return ctrl.Result{}, false, fmt.Errorf("parse persisted grouped evidence startedAt: %w", err)
 	}
 
 	finishedAt, err := time.Parse(time.RFC3339Nano, document.FinishedAt)
@@ -4188,13 +4204,18 @@ func (r *RunReconciler) resumeGroupedEvidence(
 	}
 
 	before := run.DeepCopy()
-	run.Status.Checks = compactEvidenceCheckStatuses(document.CheckStatus)
+	if run.Spec.ResolvedPlan == nil {
+		run.Status.Checks = compactEvidenceCheckStatuses(document.CheckStatus)
+	} else {
+		run.Status.Checks = terminalResolvedRunStatuses(nil, run, document.StageSummaries)
+	}
+
 	run.Status.Reason = boundedStatusText(document.Reason)
 	run.Status.Workflow = document.Workflow
 	run.Status.Evidence = signalv1.EvidenceStatus{
 		URI:      uri,
 		Digest:   digest,
-		Identity: document.EvidenceIdentity,
+		Identity: compactQualificationEvidenceIdentity(document.EvidenceIdentity),
 	}
 
 	if document.Phase == "" {
@@ -4206,6 +4227,15 @@ func (r *RunReconciler) resumeGroupedEvidence(
 
 		run.Status.Phase = document.Phase
 	}
+
+	prepareTerminalLifecycle(
+		run,
+		document.Reason,
+		metav1.NewTime(startedAt),
+		metav1.NewTime(finishedAt),
+		document.StageSummaries,
+	)
+	syncRunLifecycle(run, finishedAt)
 
 	if err := r.Status().Patch(ctx, run, client.MergeFrom(before)); err != nil {
 		return ctrl.Result{}, true, err
@@ -4572,7 +4602,10 @@ func terminalResolvedRunStatuses(
 	run *signalv1.CertificationRun,
 	stages []signalv1.StageEvidenceSummary,
 ) []signalv1.CheckStatus {
-	statuses := runningRunStatuses(workflow, run)
+	statuses := initialRunStatuses(run)
+	if workflow != nil {
+		statuses = runningRunStatuses(workflow, run)
+	}
 
 	for index := range stages {
 		stage := &stages[index]
@@ -4907,6 +4940,10 @@ func (r *RunReconciler) readCheckResult(
 
 	if !metav1.IsControlledBy(&result, workflow) {
 		return adapterCheckResult{}, errors.New("check result ConfigMap is not owned by the Workflow")
+	}
+
+	if err := r.validateResultPublicationClaim(ctx, &result, run, workflow); err != nil {
+		return adapterCheckResult{}, err
 	}
 
 	if result.Labels[SnapshotRunLabel] != run.Name ||

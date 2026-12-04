@@ -74,6 +74,117 @@ func TestPublicationClaimRejectsStaleOwnerPodLateWrite(t *testing.T) {
 	}
 }
 
+func TestCreateOrVerifyResultConfigMapIsRetryIdempotent(t *testing.T) {
+	t.Parallel()
+
+	immutable := true
+	result := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "stage-result",
+			Namespace:   "project-signal",
+			Labels:      map[string]string{"run": "run"},
+			Annotations: map[string]string{"digest": "sha256:value"},
+		},
+		Immutable:  &immutable,
+		BinaryData: map[string][]byte{"result.json": []byte(`{"verdict":"Pass"}`)},
+	}
+	runner := &Runner{Kubernetes: kubernetesfake.NewSimpleClientset()}
+
+	if err := runner.createOrVerifyResultConfigMap(t.Context(), result); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := runner.createOrVerifyResultConfigMap(t.Context(), result.DeepCopy()); err != nil {
+		t.Fatalf("identical retry error = %v", err)
+	}
+
+	changed := result.DeepCopy()
+
+	changed.BinaryData["result.json"] = []byte(`{"verdict":"Fail"}`)
+	if err := runner.createOrVerifyResultConfigMap(t.Context(), changed); err == nil ||
+		!strings.Contains(err.Error(), "does not match") {
+		t.Fatalf("conflicting retry error = %v", err)
+	}
+}
+
+func TestCreateOrVerifyResultConfigMapReplacesStaleClaimResult(t *testing.T) {
+	t.Parallel()
+
+	const namespace = "project-signal"
+
+	immutable := true
+	claim := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            publicationClaimName("stage-result"),
+			Namespace:       namespace,
+			ResourceVersion: "42",
+			Annotations: map[string]string{
+				publicationOwnerPodNameAnnotation:       "adapter-new",
+				publicationOwnerPodUIDAnnotation:        "new-pod-uid",
+				publicationRunUIDAnnotation:             "run-uid",
+				publicationRunGenerationAnnotation:      "3",
+				publicationRunResourceVersionAnnotation: "17",
+				publicationWorkflowUIDAnnotation:        "workflow-uid",
+			},
+		},
+	}
+	stale := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "stage-result",
+			Namespace: namespace,
+			Annotations: map[string]string{
+				publicationRunUIDAnnotation:               "run-uid",
+				publicationWorkflowUIDAnnotation:          "workflow-uid",
+				publicationClaimResourceVersionAnnotation: "41",
+			},
+		},
+		Immutable:  &immutable,
+		BinaryData: map[string][]byte{"result.json": []byte(`{"verdict":"Fail"}`)},
+	}
+	current := stale.DeepCopy()
+	current.Annotations = map[string]string{
+		publicationOwnerPodNameAnnotation:         "adapter-new",
+		publicationOwnerPodUIDAnnotation:          "new-pod-uid",
+		publicationRunUIDAnnotation:               "run-uid",
+		publicationRunGenerationAnnotation:        "3",
+		publicationRunResourceVersionAnnotation:   "17",
+		publicationWorkflowUIDAnnotation:          "workflow-uid",
+		publicationClaimResourceVersionAnnotation: "42",
+	}
+	current.BinaryData["result.json"] = []byte(`{"verdict":"Pass"}`)
+
+	kube := kubernetesfake.NewSimpleClientset(claim, stale)
+	runner := &Runner{
+		Kubernetes: kube,
+		Publication: &PublicationClaim{
+			Namespace:          namespace,
+			Name:               claim.Name,
+			PodName:            "adapter-new",
+			PodUID:             "new-pod-uid",
+			RunUID:             "run-uid",
+			RunGeneration:      3,
+			RunResourceVersion: "17",
+			WorkflowUID:        "workflow-uid",
+			ResourceVersion:    "42",
+		},
+	}
+
+	if err := runner.createOrVerifyResultConfigMap(t.Context(), current); err != nil {
+		t.Fatalf("replace stale result: %v", err)
+	}
+
+	replaced, err := kube.CoreV1().ConfigMaps(namespace).
+		Get(t.Context(), current.Name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if string(replaced.BinaryData["result.json"]) != `{"verdict":"Pass"}` ||
+		replaced.Annotations[publicationClaimResourceVersionAnnotation] != "42" {
+		t.Fatalf("replacement result = %#v", replaced)
+	}
+}
+
 func TestPublicationClaimPreservesGenerationProvenance(t *testing.T) {
 	t.Parallel()
 

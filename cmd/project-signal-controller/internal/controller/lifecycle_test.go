@@ -5,6 +5,7 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -122,6 +123,147 @@ func TestTerminalLifecycleReconstructsAfterFinalizerRemoval(t *testing.T) {
 		current.Status.Lifecycle.Stage != signalv1.AcceptanceLifecycleStageReleased ||
 		current.Status.Lifecycle.ClosedReason != signalv1.AcceptanceClosedReasonPassed {
 		t.Fatalf("reconstructed lifecycle = %#v", current.Status)
+	}
+}
+
+func TestTerminalLifecyclePersistsBeforeCleanup(t *testing.T) {
+	t.Parallel()
+
+	run := terminalLifecycleTestRun()
+	run.Generation = 4
+	run.Spec.Release = false
+
+	scheme := resolvedCleanupScheme(t)
+	kube := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&signalv1.CertificationRun{}).
+		WithObjects(run).
+		Build()
+	reconciler := &RunReconciler{Client: kube}
+
+	if _, err := reconciler.Reconcile(
+		t.Context(),
+		ctrl.Request{NamespacedName: client.ObjectKeyFromObject(run)},
+	); err != nil {
+		t.Fatalf("Reconcile() error = %v", err)
+	}
+
+	var current signalv1.CertificationRun
+	if err := kube.Get(t.Context(), client.ObjectKeyFromObject(run), &current); err != nil {
+		t.Fatal(err)
+	}
+
+	if current.Status.ObservedGeneration != run.Generation ||
+		current.Status.Lifecycle.Stage != signalv1.AcceptanceLifecycleStageHeld ||
+		current.Status.Lifecycle.Blocker != signalv1.AcceptanceBlockerRelease {
+		t.Fatalf("persisted terminal lifecycle = %#v", current.Status.Lifecycle)
+	}
+}
+
+func TestResolvedEvidenceRecoveryRestoresCompactStatusAndLifecycle(t *testing.T) {
+	t.Parallel()
+
+	run := resolvedWorkflowTestRun()
+	run.Generation = 3
+	run.Spec.Release = true
+
+	startedAt := metav1.NewTime(time.Date(2026, time.December, 2, 3, 0, 0, 0, time.UTC))
+	finishedAt := metav1.NewTime(startedAt.Add(time.Minute))
+	stages := []signalv1.StageEvidenceSummary{
+		{
+			Name:       "prepare",
+			PhaseOrder: 0,
+			StageOrder: 0,
+			Verdict:    signalv1.StageVerdictPassed,
+			StartedAt:  startedAt,
+			FinishedAt: finishedAt,
+			InvocationEvidence: []signalv1.InvocationEvidenceReference{{
+				InvocationID: "prepare-1",
+				Digest:       "sha256:" + strings.Repeat("a", 64),
+				TerminalEvidence: &signalv1.TerminalInvocationEvidence{
+					InvocationID: "prepare-1",
+					RawDigest:    "sha256:" + strings.Repeat("b", 64),
+				},
+			}},
+		},
+		{
+			Name:       "optional-observer",
+			PhaseOrder: 0,
+			StageOrder: 1,
+			Verdict:    signalv1.StageVerdictSkipped,
+			StartedAt:  startedAt,
+			FinishedAt: finishedAt,
+		},
+		{
+			Name:       "validate",
+			PhaseOrder: 1,
+			StageOrder: 0,
+			Verdict:    signalv1.StageVerdictFailed,
+			StartedAt:  startedAt,
+			FinishedAt: finishedAt,
+		},
+	}
+	identity := &signalv1.QualificationEvidenceIdentity{Stages: stages}
+
+	document, err := json.Marshal(map[string]any{
+		"runID":                 string(run.UID),
+		"runName":               run.Name,
+		"phase":                 signalv1.RunPhaseFailed,
+		"verdict":               "Fail",
+		"reason":                "RequiredStageFailed: validate",
+		"startedAt":             startedAt.Format(time.RFC3339Nano),
+		"finishedAt":            finishedAt.Format(time.RFC3339Nano),
+		"qualificationIdentity": identity,
+		"stageSummaries":        stages,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	scheme := resolvedCleanupScheme(t)
+	kube := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&signalv1.CertificationRun{}).
+		WithObjects(run).
+		Build()
+	reconciler := &RunReconciler{
+		Client:    kube,
+		APIReader: kube,
+		Evidence: qualificationEvidenceStore{
+			run.Name + ".json": {
+				data:   document,
+				uri:    "kubernetes://signal-system/configmaps/resolved-run/result.json.gz",
+				digest: "sha256:" + strings.Repeat("c", 64),
+			},
+		},
+	}
+
+	if _, recovered, err := reconciler.resumeGroupedEvidence(t.Context(), run); err != nil || !recovered {
+		t.Fatalf("resumeGroupedEvidence() recovered = %t, error = %v", recovered, err)
+	}
+
+	var current signalv1.CertificationRun
+	if err := kube.Get(t.Context(), client.ObjectKeyFromObject(run), &current); err != nil {
+		t.Fatal(err)
+	}
+
+	if len(current.Status.Checks) != 3 ||
+		current.Status.Checks[0].Phase != signalv1.CheckPhaseSucceeded ||
+		current.Status.Checks[1].Phase != signalv1.CheckPhaseSkipped ||
+		current.Status.Checks[2].Phase != signalv1.CheckPhaseFailed {
+		t.Fatalf("recovered resolved statuses = %#v", current.Status.Checks)
+	}
+
+	if current.Status.Evidence.Identity == nil ||
+		len(current.Status.Evidence.Identity.Stages) != 3 ||
+		len(current.Status.Evidence.Identity.Stages[0].InvocationEvidence) != 0 {
+		t.Fatalf("recovered compact evidence identity = %#v", current.Status.Evidence.Identity)
+	}
+
+	if current.Status.Lifecycle.Stage != signalv1.AcceptanceLifecycleStageCleaning ||
+		current.Status.Lifecycle.TerminalEvidence == nil ||
+		len(current.Status.Lifecycle.TerminalEvidence.Invocations) != 1 {
+		t.Fatalf("recovered lifecycle = %#v", current.Status.Lifecycle)
 	}
 }
 
@@ -279,6 +421,11 @@ func terminalLifecycleStage(
 		InvocationEvidence: []signalv1.InvocationEvidenceReference{{
 			InvocationID: "invocation-1",
 			Digest:       "sha256:" + strings.Repeat("a", 64),
+			ProtectedArtifacts: []signalv1.ResultArtifactReference{{
+				Name:   "protected-log",
+				URI:    "https://evidence.invalid/log?signature=secret",
+				Digest: "sha256:" + strings.Repeat("c", 64),
+			}},
 			TerminalEvidence: &signalv1.TerminalInvocationEvidence{
 				InvocationID: "invocation-1",
 				ByteCount:    12,
@@ -287,6 +434,25 @@ func terminalLifecycleStage(
 				RedactedTail: "failed safely",
 			},
 		}},
+	}
+}
+
+func TestTerminalEvidenceStatusOmitsProtectedArtifactURI(t *testing.T) {
+	t.Parallel()
+
+	stage := terminalLifecycleStage(metav1.Now(), metav1.Now())
+	status := terminalEvidenceStatus([]signalv1.StageEvidenceSummary{stage})
+
+	if len(status.Invocations) != 1 ||
+		len(status.Invocations[0].ProtectedArtifacts) != 1 {
+		t.Fatalf("terminal evidence status = %#v", status)
+	}
+
+	artifact := status.Invocations[0].ProtectedArtifacts[0]
+	if artifact.URI != "" ||
+		artifact.Name != "protected-log" ||
+		artifact.Digest != "sha256:"+strings.Repeat("c", 64) {
+		t.Fatalf("protected artifact status = %#v", artifact)
 	}
 }
 
