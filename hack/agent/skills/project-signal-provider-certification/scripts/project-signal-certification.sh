@@ -625,7 +625,7 @@ approve_test_manifest() {
   local manifest="$1"
   local name="$2"
   local output="$3"
-  local digest generation uid source_commit
+  local approval approval_generation approval_manifest approval_uid digest generation uid source_commit
 
   generation="$(kube get certificationtest "${name}" -o jsonpath='{.metadata.generation}')"
   uid="$(kube get certificationtest "${name}" -o jsonpath='{.metadata.uid}')"
@@ -648,12 +648,55 @@ approve_test_manifest() {
         --arg reason "repository plan approved at ${source_commit}" \
         '{status:{observedGeneration:$generation,trust:{state:"Approved",contentDigest:$digest,reason:$reason}}}'
     )"
+  approval="${name}-${source_commit:0:12}-${digest#sha256:}"
+  approval="${approval:0:253}"
+  approval_manifest="${WORK_DIR}/approval-${approval}.yaml"
+  jq -n \
+    --arg name "${approval}" \
+    --arg testName "${name}" \
+    --arg testUID "${uid}" \
+    --argjson testGeneration "${generation}" \
+    --arg contentDigest "${digest}" \
+    --arg reason "repository plan approved at ${source_commit}" \
+    '{
+      apiVersion:"signal.unbounded-cloud.io/v1alpha1",
+      kind:"CertificationTestApproval",
+      metadata:{name:$name},
+      spec:{
+        test:{
+          name:$testName,
+          uid:$testUID,
+          generation:$testGeneration,
+          contentDigest:$contentDigest
+        },
+        state:"Approved",
+        reason:$reason
+      }
+    }' | yq -P >"${approval_manifest}"
+  kube_apply_file "${approval_manifest}"
+  approval_uid="$(kube get certificationtestapproval "${approval}" -o jsonpath='{.metadata.uid}')"
+  approval_generation="$(
+    kube get certificationtestapproval "${approval}" -o jsonpath='{.metadata.generation}'
+  )"
   jq -n \
     --arg name "${name}" \
     --arg uid "${uid}" \
     --argjson generation "${generation}" \
     --arg contentDigest "${digest}" \
-    '{name:$name,uid:$uid,generation:$generation,contentDigest:$contentDigest}' >"${output}"
+    --arg approvalName "${approval}" \
+    --arg approvalUID "${approval_uid}" \
+    --argjson approvalGeneration "${approval_generation}" \
+    '{
+      name:$name,
+      uid:$uid,
+      generation:$generation,
+      contentDigest:$contentDigest,
+      approval:{
+        name:$approvalName,
+        uid:$approvalUID,
+        generation:$approvalGeneration
+      }
+    }' >"${output}"
 }
 
 compute_static_package_digest() {
@@ -897,6 +940,7 @@ render_run_package() {
   local mode="$1"
   local inputs
   local package="${WORK_DIR}/certification-package-${mode}.yaml"
+  local approval_name test_name
 
   case "${mode}" in
     smoke)
@@ -917,7 +961,170 @@ render_run_package() {
       --bindings "${WORK_DIR}/certification-bindings.yaml" \
       --inputs "${inputs}" >"${package}"
   )
+
+  for test_name in "${TEST_NAMES[@]}"; do
+    approval_name="$(jq -r '.approval.name' "${WORK_DIR}/test-${test_name}.json")"
+    TEST_NAME="${test_name}" APPROVAL_NAME="${approval_name}" yq -i '
+      (
+        select(.kind == "CertificationSuite") |
+        .spec.phases[].stages[] |
+        select(.test.name == strenv(TEST_NAME)) |
+        .test.approval
+      ) = strenv(APPROVAL_NAME)
+    ' "${package}"
+  done
+
   kube_apply_file "${package}" "${namespace}"
+  create_certification_release "${mode}" "${package}"
+}
+
+create_certification_release() {
+  local mode="$1"
+  local package="$2"
+  local release="${WORK_DIR}/certification-release-${mode}.yaml"
+  local release_name
+  local adapter_image authority_name container_image controller_image package_digest
+  local runner_image static_package_digest
+  local suite_name test_name workflow_digest
+  local approvals='[]'
+  local resolver_images='[]'
+  local runner_images='[]'
+  local suites='[]'
+
+  package_digest="$(
+    python3 - "${package}" <<'PY'
+import hashlib
+import pathlib
+import sys
+
+print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())
+PY
+  )"
+  release_name="project-signal-${INSTALLATION}-${mode}-${SOURCE_COMMIT:0:12}-${package_digest:0:12}"
+  release_name="${release_name:0:253}"
+  controller_image="$(config_value '.spec.images.controller')"
+  adapter_image="$(config_value '.spec.images.adapter')"
+  runner_image="$(
+    kube -n "${namespace}" get deployment project-signal-controller -o json |
+      jq -r '
+        .spec.template.spec.containers[0].args[] |
+        select(startswith("--runner-image=")) |
+        sub("^--runner-image="; "")
+      '
+  )"
+  workflow_digest="$(
+    kube -n "${namespace}" get deployment project-signal-controller -o json |
+      jq -r '
+        .spec.template.spec.containers[0].args[] |
+        select(startswith("--workflow-template-digest=")) |
+        sub("^--workflow-template-digest="; "")
+      '
+  )"
+  authority_name="$(
+    kube -n "${namespace}" get deployment project-signal-controller -o json |
+      jq -r '
+        .spec.template.spec.containers[0].args[] |
+        select(startswith("--authority-name=")) |
+        sub("^--authority-name="; "")
+      '
+  )"
+  resolver_images="$(
+    kube -n "${namespace}" get deployment project-signal-controller -o json |
+      jq -c '[
+        .spec.template.spec.containers[0].args[] |
+        select(startswith("--resolver-image=")) |
+        sub("^--resolver-image="; "")
+      ]'
+  )"
+  runner_images="$(jq -cn --arg image "${runner_image}" '[$image]')"
+  while IFS= read -r container_image; do
+    [[ -n "${container_image}" ]] || continue
+    runner_images="$(
+      jq -cn \
+        --argjson current "${runner_images}" \
+        --arg image "${container_image}" \
+        '$current + [$image] | unique'
+    )"
+  done < <(
+    yq eval-all -r '
+      select(
+        .kind == "CertificationTest" and
+        .spec.driver.type == "Container"
+      ) |
+      .spec.driver.container.image
+    ' "${WORK_DIR}/certification-tests.yaml"
+  )
+  static_package_digest="$(cat "${WORK_DIR}/static-package-digest")"
+
+  while IFS= read -r suite_name; do
+    [[ -n "${suite_name}" ]] || continue
+    suites="$(
+      kube get certificationsuite "${suite_name}" -o json |
+        jq --argjson current "${suites}" '
+          $current + [{
+            name:.metadata.name,
+            uid:.metadata.uid,
+            generation:.metadata.generation
+          }]
+        '
+    )"
+  done < <(
+    yq eval-all -r 'select(.kind == "CertificationSuite") | .metadata.name' "${package}"
+  )
+  [[ "$(jq 'length' <<<"${suites}")" -gt 0 ]] ||
+    fail "rendered certification package does not contain a CertificationSuite"
+
+  for test_name in "${TEST_NAMES[@]}"; do
+    approvals="$(
+      jq --argjson current "${approvals}" '
+        $current + [{
+          name:.approval.name,
+          uid:.approval.uid,
+          generation:.approval.generation
+        }]
+      ' "${WORK_DIR}/test-${test_name}.json"
+    )"
+  done
+
+  jq -n \
+    --arg name "${release_name}" \
+    --arg sourceCommit "${SOURCE_COMMIT}" \
+    --arg staticPackageDigest "${static_package_digest}" \
+    --arg authorityNamespace "${authority_namespace}" \
+    --arg authorityName "${authority_name}" \
+    --arg controllerImage "${controller_image}" \
+    --arg adapterImage "${adapter_image}" \
+    --arg workflowTemplateDigest "${workflow_digest}" \
+    --argjson runnerImages "${runner_images}" \
+    --argjson resolverImages "${resolver_images}" \
+    --argjson suites "${suites}" \
+    --argjson approvals "${approvals}" \
+    '{
+      apiVersion:"signal.unbounded-cloud.io/v1alpha1",
+      kind:"CertificationRelease",
+      metadata:{name:$name},
+      spec:{
+        sourceCommit:$sourceCommit,
+        staticPackageDigest:$staticPackageDigest,
+        authority:{namespace:$authorityNamespace,name:$authorityName},
+        provenance:{
+          controllerImage:$controllerImage,
+          adapterImage:$adapterImage,
+          workflowTemplateDigest:$workflowTemplateDigest,
+          runnerImages:$runnerImages,
+          resolverImages:$resolverImages
+        },
+        suites:$suites,
+        approvals:$approvals,
+        retention:{
+          unreferencedRunTTL:"168h",
+          completedCampaignTTL:"168h"
+        }
+      }
+    }' | yq -P >"${release}"
+  kube_apply_file "${release}"
+  kube wait --for=condition=Ready "certificationrelease/${release_name}" --timeout=2m
+  printf '%s\n' "${release_name}" >"${WORK_DIR}/certification-release-${mode}.name"
 }
 
 apply_profile_and_policy() {
@@ -925,11 +1132,14 @@ apply_profile_and_policy() {
   local mode="$2"
   local profile="${WORK_DIR}/profile.yaml"
   local policy="${WORK_DIR}/campaign-policy-${mode}.yaml"
-  local campaigns empty_campaigns profile_uid policy_name
+  local campaigns empty_campaigns profile_uid policy_name release_name
+
+  release_name="$(cat "${WORK_DIR}/certification-release-${mode}.name")"
 
   jq -n \
     --arg name "${PROFILE_NAME}" \
     --arg suite "${SUITE_NAME}" \
+    --arg release "${release_name}" \
     --arg installation "${INSTALLATION}" \
     --argjson labels "$(jq '.spec.nodeSelector' "${CONFIG_JSON}")" \
     '{
@@ -944,6 +1154,7 @@ apply_profile_and_policy() {
       },
       spec:{
         suite:{name:$suite},
+        certificationRelease:{name:$release},
         participants:{count:1,selector:{matchLabels:$labels}}
       }
     }' | yq -P >"${profile}"

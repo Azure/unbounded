@@ -303,6 +303,8 @@ type ExecutionPlanProvenance struct {
 
 // +kubebuilder:validation:XValidation:rule="self.profile == oldSelf.profile",message="profile is immutable"
 // +kubebuilder:validation:XValidation:rule="self.suite == oldSelf.suite",message="suite is immutable"
+// +kubebuilder:validation:XValidation:rule="has(self.certificationRelease) == has(oldSelf.certificationRelease) && (!has(self.certificationRelease) || self.certificationRelease == oldSelf.certificationRelease)",message="certificationRelease is immutable"
+// +kubebuilder:validation:XValidation:rule="has(self.retention) == has(oldSelf.retention) && (!has(self.retention) || self.retention == oldSelf.retention)",message="retention is immutable"
 // +kubebuilder:validation:XValidation:rule="has(self.campaign) == has(oldSelf.campaign) && (!has(self.campaign) || self.campaign == oldSelf.campaign)",message="campaign is immutable"
 // +kubebuilder:validation:XValidation:rule="self.participants == oldSelf.participants",message="participants are immutable"
 // +kubebuilder:validation:XValidation:rule="has(self.scriptBundle) == has(oldSelf.scriptBundle) && (!has(self.scriptBundle) || self.scriptBundle == oldSelf.scriptBundle)",message="scriptBundle is immutable"
@@ -324,6 +326,9 @@ type ExecutionPlanProvenance struct {
 type CertificationRunSpec struct {
 	Profile PinnedProfile `json:"profile"`
 	Suite   PinnedSuite   `json:"suite"`
+	// CertificationRelease pins the coherent package used for admission.
+	CertificationRelease *PinnedCertificationRelease   `json:"certificationRelease,omitempty"`
+	Retention            *CertificationRetentionPolicy `json:"retention,omitempty"`
 	// Campaign identifies the optional bounded campaign that requested this Run.
 	Campaign *CampaignRunIdentity `json:"campaign,omitempty"`
 	// +kubebuilder:validation:MinItems=1
@@ -441,8 +446,9 @@ type CheckStatus struct {
 }
 
 type CertificationRunStatus struct {
-	ObservedGeneration int64    `json:"observedGeneration,omitempty"`
-	Phase              RunPhase `json:"phase,omitempty"`
+	ObservedGeneration int64        `json:"observedGeneration,omitempty"`
+	Phase              RunPhase     `json:"phase,omitempty"`
+	FinishedAt         *metav1.Time `json:"finishedAt,omitempty"`
 	// +kubebuilder:validation:MaxLength=1024
 	Reason   string         `json:"reason,omitempty"`
 	Workflow WorkflowStatus `json:"workflow,omitempty"`

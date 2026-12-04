@@ -179,6 +179,25 @@ func run(ctx context.Context, cfg config) error {
 		return fmt.Errorf("register campaign reconciler: %w", err)
 	}
 
+	releases := &ReleaseReconciler{
+		Client:    mgr.GetClient(),
+		APIReader: mgr.GetAPIReader(),
+		Config: releaseConfiguration{
+			AuthorityNamespace:  cfg.authorityNamespace,
+			AuthorityName:       cfg.authorityName,
+			SourceCommit:        version.GitCommit,
+			StaticPackageDigest: cfg.staticPackageDigest,
+			ControllerImage:     cfg.controllerImage,
+			AdapterImage:        cfg.adapterImage,
+			RunnerImage:         cfg.runnerImage,
+			ResolverImages:      cfg.resolverImages,
+			WorkflowDigest:      cfg.workflowDigest,
+		},
+	}
+	if err := releases.SetupWithManager(mgr); err != nil {
+		return fmt.Errorf("register release reconciler: %w", err)
+	}
+
 	admission := &AdmissionReconciler{
 		Client:              mgr.GetClient(),
 		APIReader:           mgr.GetAPIReader(),
@@ -213,6 +232,22 @@ func run(ctx context.Context, cfg config) error {
 	}
 	if err := runs.SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("register run reconciler: %w", err)
+	}
+
+	runRetention := &RunRetentionReconciler{
+		Client:    mgr.GetClient(),
+		APIReader: mgr.GetAPIReader(),
+		Namespace: cfg.namespace,
+	}
+	if err := runRetention.SetupWithManager(mgr); err != nil {
+		return fmt.Errorf("register run retention reconciler: %w", err)
+	}
+
+	campaignRetention := &CampaignRetentionReconciler{
+		Client: mgr.GetClient(),
+	}
+	if err := campaignRetention.SetupWithManager(mgr); err != nil {
+		return fmt.Errorf("register campaign retention reconciler: %w", err)
 	}
 
 	qualification := &QualificationReconciler{

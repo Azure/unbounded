@@ -48,6 +48,18 @@ spec:
             type: object
           spec:
             properties:
+              certificationRelease:
+                description: |-
+                  CertificationRelease enables fail-closed coherence validation for new Profiles.
+                  Legacy Profiles may omit it.
+                properties:
+                  name:
+                    maxLength: 253
+                    minLength: 1
+                    type: string
+                required:
+                - name
+                type: object
               environment:
                 properties:
                   modelCaches:

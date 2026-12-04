@@ -138,6 +138,11 @@ func (r *CampaignEnrollmentReconciler) ensureCampaign(
 		return fmt.Errorf("get campaign Suite %s: %w", profile.Spec.Suite.Name, err)
 	}
 
+	release, err := campaignCertificationRelease(ctx, r.Client, &profile, &suite)
+	if err != nil {
+		return err
+	}
+
 	now := r.now()
 
 	intent := policy.Spec.Intent
@@ -173,12 +178,15 @@ func (r *CampaignEnrollmentReconciler) ensureCampaign(
 				UID:        suite.UID,
 				Generation: suite.Generation,
 			},
-			NodeName:      node.Name,
-			NodeUID:       node.UID,
-			StartedAt:     metav1.NewTime(now),
-			Deadline:      metav1.NewTime(now.Add(policy.Spec.Duration.Duration)),
-			StopOnFailure: policy.Spec.StopOnFailure,
-			Intent:        intent.DeepCopy(),
+			CertificationRelease: pinnedCertificationRelease(release),
+			Retention:            releaseRetention(release),
+			NodeName:             node.Name,
+			NodeUID:              node.UID,
+			StartedAt:            metav1.NewTime(now),
+			Deadline:             metav1.NewTime(now.Add(policy.Spec.Duration.Duration)),
+			DeadlineBehavior:     policy.Spec.DeadlineBehavior,
+			StopOnFailure:        policy.Spec.StopOnFailure,
+			Intent:               intent.DeepCopy(),
 		},
 	}
 
@@ -201,6 +209,45 @@ func (r *CampaignEnrollmentReconciler) ensureCampaign(
 	}
 
 	return nil
+}
+
+func campaignCertificationRelease(
+	ctx context.Context,
+	reader client.Reader,
+	profile *signalv1.CertificationProfile,
+	suite *signalv1.CertificationSuite,
+) (*signalv1.CertificationRelease, error) {
+	if profile.Spec.CertificationRelease == nil {
+		return nil, nil
+	}
+
+	var release signalv1.CertificationRelease
+	if err := reader.Get(
+		ctx,
+		client.ObjectKey{Name: profile.Spec.CertificationRelease.Name},
+		&release,
+	); err != nil {
+		return nil, fmt.Errorf(
+			"get campaign CertificationRelease %s: %w",
+			profile.Spec.CertificationRelease.Name,
+			err,
+		)
+	}
+
+	if !releaseReady(&release) {
+		return nil, fmt.Errorf("campaign CertificationRelease %s is not Ready", release.Name)
+	}
+
+	if !releaseIncludesSuite(&release, suite) {
+		return nil, fmt.Errorf(
+			"campaign CertificationRelease %s does not pin Suite %s generation %d",
+			release.Name,
+			suite.Name,
+			suite.Generation,
+		)
+	}
+
+	return &release, nil
 }
 
 func (r *CampaignEnrollmentReconciler) requestsForPolicy(
@@ -358,7 +405,32 @@ func (r *CampaignReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	}
 
 	if run != nil {
-		return r.reconcileRun(ctx, &campaign, run)
+		now := r.now()
+		if !now.Before(campaign.Spec.Deadline.Time) &&
+			campaign.Spec.DeadlineBehavior == signalv1.CampaignDeadlineCancelRun &&
+			!run.Status.Phase.Terminal() &&
+			!run.Spec.Cancel {
+			before := run.DeepCopy()
+			run.Spec.Cancel = true
+			if err := r.Patch(ctx, run, client.MergeFrom(before)); err != nil {
+				return ctrl.Result{}, fmt.Errorf("cancel campaign Run at deadline: %w", err)
+			}
+
+			return ctrl.Result{RequeueAfter: time.Second}, nil
+		}
+
+		result, reconcileErr := r.reconcileRun(ctx, &campaign, run)
+		if reconcileErr == nil &&
+			campaign.Spec.DeadlineBehavior == signalv1.CampaignDeadlineCancelRun &&
+			!run.Status.Phase.Terminal() &&
+			now.Before(campaign.Spec.Deadline.Time) {
+			untilDeadline := campaign.Spec.Deadline.Sub(now)
+			if result.RequeueAfter == 0 || untilDeadline < result.RequeueAfter {
+				result.RequeueAfter = untilDeadline
+			}
+		}
+
+		return result, reconcileErr
 	}
 
 	now := r.now()
@@ -449,6 +521,35 @@ func (r *CampaignReconciler) requirePinnedProfileAndSuite(
 	if suite.UID != campaign.Spec.Suite.UID ||
 		suite.Generation != campaign.Spec.Suite.Generation {
 		return errors.New("the campaign Suite no longer matches its pinned identity")
+	}
+
+	if campaign.Spec.CertificationRelease == nil {
+		if profile.Spec.CertificationRelease != nil {
+			return errors.New("the campaign Profile added a CertificationRelease after enrollment")
+		}
+
+		return nil
+	}
+
+	if profile.Spec.CertificationRelease == nil ||
+		profile.Spec.CertificationRelease.Name != campaign.Spec.CertificationRelease.Name {
+		return errors.New("the campaign Profile no longer matches its pinned CertificationRelease")
+	}
+
+	var release signalv1.CertificationRelease
+	if err := r.Get(
+		ctx,
+		client.ObjectKey{Name: campaign.Spec.CertificationRelease.Name},
+		&release,
+	); err != nil {
+		return fmt.Errorf("get pinned CertificationRelease: %w", err)
+	}
+
+	if release.UID != campaign.Spec.CertificationRelease.UID ||
+		release.Generation != campaign.Spec.CertificationRelease.Generation ||
+		!releaseReady(&release) ||
+		!releaseIncludesSuite(&release, &suite) {
+		return errors.New("the campaign CertificationRelease is no longer coherent")
 	}
 
 	return nil
@@ -555,6 +656,8 @@ func (r *CampaignReconciler) reconcileRun(
 
 	if run.Status.Phase == signalv1.RunPhaseFailed && campaign.Spec.StopOnFailure {
 		campaign.Status.Phase = signalv1.CampaignPhaseCompleted
+		completedAt := metav1.NewTime(r.now())
+		campaign.Status.CompletedAt = &completedAt
 		setCampaignCondition(
 			campaign,
 			metav1.ConditionTrue,
@@ -599,6 +702,8 @@ func (r *CampaignReconciler) completeCampaign(
 	campaign.Status.ObservedGeneration = campaign.Generation
 	campaign.Status.Phase = signalv1.CampaignPhaseCompleted
 	campaign.Status.CurrentRun = nil
+	completedAt := metav1.NewTime(r.now())
+	campaign.Status.CompletedAt = &completedAt
 	setCampaignCondition(campaign, metav1.ConditionTrue, reason, message)
 
 	if err := r.Status().Patch(ctx, campaign, client.MergeFrom(before)); err != nil {

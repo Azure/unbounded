@@ -26,12 +26,16 @@ var (
 			&CertificationProfileList{},
 			&CertificationPolicy{},
 			&CertificationPolicyList{},
+			&CertificationRelease{},
+			&CertificationReleaseList{},
 			&CertificationRun{},
 			&CertificationRunList{},
 			&CertificationSuite{},
 			&CertificationSuiteList{},
 			&NodeCertification{},
 			&NodeCertificationList{},
+			&CertificationTestApproval{},
+			&CertificationTestApprovalList{},
 		)
 		metav1.AddToGroupVersion(s, GroupVersion)
 

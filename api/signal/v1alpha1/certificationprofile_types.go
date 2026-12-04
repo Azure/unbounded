@@ -118,6 +118,9 @@ type CertificationEnvironmentBindings struct {
 type CertificationProfileSpec struct {
 	Participants ParticipantPolicy           `json:"participants"`
 	Suite        CertificationSuiteReference `json:"suite"`
+	// CertificationRelease enables fail-closed coherence validation for new Profiles.
+	// Legacy Profiles may omit it.
+	CertificationRelease *CertificationReleaseReference `json:"certificationRelease,omitempty"`
 	// +kubebuilder:validation:MaxItems=16
 	// +listType=map
 	// +listMapKey=role

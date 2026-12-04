@@ -1411,8 +1411,38 @@ func TestRenderedRBACCoversQualificationAndEvidence(t *testing.T) {
 		"",
 		"project-signal-controller",
 		"signal.unbounded-cloud.io",
+		"certificationtestapprovals",
+		[]string{"get", "list", "watch"},
+	)
+	assertRule(
+		t,
+		controllerDocuments,
+		"ClusterRole",
+		"",
+		"project-signal-controller",
+		"signal.unbounded-cloud.io",
+		"certificationreleases/status",
+		[]string{"get", "update", "patch"},
+	)
+	assertRule(
+		t,
+		controllerDocuments,
+		"ClusterRole",
+		"",
+		"project-signal-controller",
+		"signal.unbounded-cloud.io",
 		"certificationpolicies",
 		[]string{"get", "list", "watch", "update", "patch"},
+	)
+	assertRule(
+		t,
+		controllerDocuments,
+		"ClusterRole",
+		"",
+		"project-signal-controller",
+		"signal.unbounded-cloud.io",
+		"certificationpolicies/status",
+		[]string{"get", "update", "patch"},
 	)
 	assertRule(
 		t,
@@ -1422,6 +1452,16 @@ func TestRenderedRBACCoversQualificationAndEvidence(t *testing.T) {
 		"project-signal-controller",
 		"signal.unbounded-cloud.io",
 		"certificationruns",
+		[]string{"get", "list", "watch", "create", "update", "patch", "delete"},
+	)
+	assertRule(
+		t,
+		controllerDocuments,
+		"Role",
+		"signal-ns",
+		"project-signal-controller",
+		"signal.unbounded-cloud.io",
+		"certificationcampaigns",
 		[]string{"get", "list", "watch", "create", "update", "patch", "delete"},
 	)
 	assertRule(
@@ -1597,8 +1637,10 @@ func TestGeneratedCRDSetContainsAllCertificationResources(t *testing.T) {
 		"signal.unbounded-cloud.io_certificationcampaigns.yaml",
 		"signal.unbounded-cloud.io_certificationpolicies.yaml",
 		"signal.unbounded-cloud.io_certificationprofiles.yaml",
+		"signal.unbounded-cloud.io_certificationreleases.yaml",
 		"signal.unbounded-cloud.io_certificationruns.yaml",
 		"signal.unbounded-cloud.io_certificationsuites.yaml",
+		"signal.unbounded-cloud.io_certificationtestapprovals.yaml",
 		"signal.unbounded-cloud.io_certificationtests.yaml",
 		"signal.unbounded-cloud.io_nodecertifications.yaml",
 	}

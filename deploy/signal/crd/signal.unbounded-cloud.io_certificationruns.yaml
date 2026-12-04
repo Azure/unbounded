@@ -105,6 +105,32 @@ spec:
                 type: object
               cancel:
                 type: boolean
+              certificationRelease:
+                description: CertificationRelease pins the coherent package used for
+                  admission.
+                properties:
+                  generation:
+                    format: int64
+                    minimum: 1
+                    type: integer
+                  name:
+                    maxLength: 253
+                    minLength: 1
+                    type: string
+                  uid:
+                    description: |-
+                      UID is a type that holds unique ID values, including UUIDs.  Because we
+                      don't ONLY use UUIDs, this is an alias to string.  Being a type captures
+                      intent and helps make sure that UIDs and names do not get conflated.
+                    type: string
+                required:
+                - generation
+                - name
+                - uid
+                type: object
+                x-kubernetes-validations:
+                - message: uid is required
+                  rule: size(self.uid) > 0
               checks:
                 description: |-
                   Checks is the immutable ordered snapshot of the Suite. A check's position
@@ -1972,6 +1998,25 @@ spec:
                 x-kubernetes-validations:
                 - message: total stage count must not exceed 32
                   rule: self.phases.map(x, x.stages.size()).sum() <= 32
+              retention:
+                properties:
+                  completedCampaignTTL:
+                    description: CompletedCampaignTTL deletes completed Campaigns
+                      without cascading Runs.
+                    type: string
+                  unreferencedRunTTL:
+                    description: |-
+                      UnreferencedRunTTL deletes terminal, released Runs only after no
+                      NodeCertification references them.
+                    type: string
+                type: object
+                x-kubernetes-validations:
+                - message: unreferencedRunTTL must be positive
+                  rule: '!has(self.unreferencedRunTTL) || duration(self.unreferencedRunTTL)
+                    > duration(''0s'')'
+                - message: completedCampaignTTL must be positive
+                  rule: '!has(self.completedCampaignTTL) || duration(self.completedCampaignTTL)
+                    > duration(''0s'')'
               scriptBundle:
                 description: ScriptBundle is retained only for backward-compatible
                   legacy check Runs.
@@ -2032,6 +2077,13 @@ spec:
               rule: self.profile == oldSelf.profile
             - message: suite is immutable
               rule: self.suite == oldSelf.suite
+            - message: certificationRelease is immutable
+              rule: has(self.certificationRelease) == has(oldSelf.certificationRelease)
+                && (!has(self.certificationRelease) || self.certificationRelease ==
+                oldSelf.certificationRelease)
+            - message: retention is immutable
+              rule: has(self.retention) == has(oldSelf.retention) && (!has(self.retention)
+                || self.retention == oldSelf.retention)
             - message: campaign is immutable
               rule: has(self.campaign) == has(oldSelf.campaign) && (!has(self.campaign)
                 || self.campaign == oldSelf.campaign)
@@ -3209,6 +3261,9 @@ spec:
                 - message: evidence identity is write-once
                   rule: '!has(oldSelf.identity) || (has(self.identity) && self.identity
                     == oldSelf.identity)'
+              finishedAt:
+                format: date-time
+                type: string
               lifecycle:
                 description: Lifecycle is the controller-owned acceptance projection
                   consumed by CLI and metrics.

@@ -20,20 +20,29 @@ deferred.
   requirements, and one immutable Script, Container, or WorkflowTemplate
   driver. Trust is an explicit status decision: `Approved`, `Diagnostic`,
   `Rejected`, or `Revoked`.
+- `CertificationTestApproval` is the immutable trust record for one exact Test
+  UID, generation, and content digest. New release-bound Suites reference it;
+  legacy Suites may continue using Test status trust.
 - `CertificationSuite` is the cluster-scoped executable policy. New Suites
   define ordered Startup, Validation, and Terminal phases containing named
   stages. Stages within one phase execute concurrently.
 - `CertificationProfile` is cluster-scoped admission policy: it defines
-  participant selection and references one Suite.
+  participant selection, references one Suite, and may select one coherent
+  `CertificationRelease`.
+- `CertificationRelease` is the immutable coherence boundary for source and
+  static-package digests, execution authority, controller/adapter/runner
+  provenance, Suites, approvals, and retention.
 - `CertificationRun` is a namespaced, immutable execution snapshot.
 - `CertificationCampaignPolicy` is a cluster-scoped node selector, Profile
-  reference, trigger, and bounded campaign duration.
+  reference, trigger, bounded campaign duration, and explicit active-Run
+  deadline behavior.
 - `CertificationCampaign` is the namespaced, controller-owned execution state
   for one exact Node UID. It serializes full immutable Runs until its admission
   deadline.
 - `CertificationPolicy` is cluster-scoped qualification policy: it defines
   which terminal Runs count, how many are required, how qualification expires,
-  and how non-passing evidence affects prior credit.
+  how non-passing evidence affects prior credit, and reports whether its gate
+  projection prerequisites are ready.
 - `NodeCertification` is the namespaced, controller-owned qualification ledger
   for one exact Node UID and Policy identity.
 - `project-signal-controller` admits Nodes, owns reservations and cordons,
@@ -106,8 +115,9 @@ kubectl apply -f deploy/signal/rendered/
 
 The install creates:
 
-- the `CertificationTest`, `CertificationSuite`, `CertificationProfile`,
-  `CertificationRun`, `CertificationPolicy`, and `NodeCertification` CRDs;
+- the `CertificationTest`, `CertificationTestApproval`, `CertificationSuite`,
+  `CertificationProfile`, `CertificationRelease`, `CertificationRun`,
+  `CertificationPolicy`, and `NodeCertification` CRDs;
 - the `project-signal` namespace;
 - controller, adapter, and minimal child-workload service accounts and RBAC;
 - the fixed participant adapter WorkflowTemplate;

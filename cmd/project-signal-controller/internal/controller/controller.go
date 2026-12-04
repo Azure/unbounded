@@ -476,7 +476,7 @@ type AdmissionReconciler struct {
 	admissionMu         sync.Mutex
 }
 
-// +kubebuilder:rbac:groups=signal.unbounded-cloud.io,resources=certificationprofiles;certificationsuites;certificationtests,verbs=get;list;watch
+// +kubebuilder:rbac:groups=signal.unbounded-cloud.io,resources=certificationprofiles;certificationsuites;certificationtests;certificationtestapprovals;certificationreleases,verbs=get;list;watch
 
 type RunReconciler struct {
 	client.Client
@@ -521,11 +521,45 @@ func (r *AdmissionReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			handler.EnqueueRequestsFromMapFunc(r.requestsForTest),
 		).
 		Watches(
+			&signalv1.CertificationTestApproval{},
+			handler.EnqueueRequestsFromMapFunc(r.requestsForAllRequestedNodes),
+		).
+		Watches(
+			&signalv1.CertificationRelease{},
+			handler.EnqueueRequestsFromMapFunc(r.requestsForAllRequestedNodes),
+		).
+		Watches(
 			&corev1.ConfigMap{},
 			handler.EnqueueRequestsFromMapFunc(r.requestsForExecutionAuthority),
 		).
 		WithOptions(controller.Options{MaxConcurrentReconciles: 1}).
 		Complete(r)
+}
+
+func (r *AdmissionReconciler) requestsForAllRequestedNodes(
+	ctx context.Context,
+	_ client.Object,
+) []ctrl.Request {
+	var nodes corev1.NodeList
+	if err := r.List(ctx, &nodes); err != nil {
+		log.FromContext(ctx).Error(err, "failed to list Nodes after certification package change")
+
+		return nil
+	}
+
+	requests := make([]ctrl.Request, 0)
+	for index := range nodes.Items {
+		if nodes.Items[index].Labels[RequestLabel] == "" {
+			continue
+		}
+
+		requests = append(
+			requests,
+			ctrl.Request{NamespacedName: client.ObjectKey{Name: nodes.Items[index].Name}},
+		)
+	}
+
+	return requests
 }
 
 func profileSuiteIndex(object client.Object) []string {
@@ -774,6 +808,11 @@ func (r *AdmissionReconciler) admitNode(ctx context.Context, node *corev1.Node, 
 		return err
 	}
 
+	release, err := r.resolveCertificationRelease(ctx, &profile, suite)
+	if err != nil {
+		return err
+	}
+
 	campaignIdentity, err := campaignIdentityFromNode(
 		ctx,
 		r.APIReader,
@@ -945,6 +984,9 @@ func (r *AdmissionReconciler) admitNode(ctx context.Context, node *corev1.Node, 
 		return fmt.Errorf("build immutable CertificationRun execution plan: %w", err)
 	}
 
+	run.Spec.CertificationRelease = pinnedCertificationRelease(release)
+	run.Spec.Retention = releaseRetention(release)
+
 	if campaignIdentity != nil {
 		run.Spec.Campaign = campaignIdentity
 		run.Spec.Intent = campaignIdentity.Intent.DeepCopy()
@@ -1005,6 +1047,68 @@ func (r *AdmissionReconciler) admitNode(ctx context.Context, node *corev1.Node, 
 	}
 
 	return nil
+}
+
+func (r *AdmissionReconciler) resolveCertificationRelease(
+	ctx context.Context,
+	profile *signalv1.CertificationProfile,
+	suite *signalv1.CertificationSuite,
+) (*signalv1.CertificationRelease, error) {
+	if profile.Spec.CertificationRelease == nil {
+		return nil, nil
+	}
+
+	reader := r.APIReader
+	if reader == nil {
+		reader = r.Client
+	}
+
+	var release signalv1.CertificationRelease
+	if err := reader.Get(
+		ctx,
+		client.ObjectKey{Name: profile.Spec.CertificationRelease.Name},
+		&release,
+	); err != nil {
+		return nil, fmt.Errorf(
+			"get CertificationRelease %s: %w",
+			profile.Spec.CertificationRelease.Name,
+			err,
+		)
+	}
+
+	if !releaseReady(&release) {
+		return nil, fmt.Errorf("CertificationRelease %s is not Ready", release.Name)
+	}
+
+	if err := validateCertificationRelease(
+		ctx,
+		reader,
+		&release,
+		releaseConfiguration{
+			AuthorityNamespace:  r.AuthorityNamespace,
+			AuthorityName:       r.AuthorityName,
+			SourceCommit:        r.SourceCommit,
+			StaticPackageDigest: r.StaticPackageDigest,
+			ControllerImage:     r.ControllerImage,
+			AdapterImage:        r.AdapterImage,
+			RunnerImage:         r.RunnerImage,
+			ResolverImages:      r.ResolverImages,
+			WorkflowDigest:      r.WorkflowDigest,
+		},
+	); err != nil {
+		return nil, fmt.Errorf("CertificationRelease %s: %w", release.Name, err)
+	}
+
+	if !releaseIncludesSuite(&release, suite) {
+		return nil, fmt.Errorf(
+			"CertificationRelease %s does not pin Suite %s generation %d",
+			release.Name,
+			suite.Name,
+			suite.Generation,
+		)
+	}
+
+	return &release, nil
 }
 
 func (r *AdmissionReconciler) clearOrphanedCampaignRequest(
@@ -1330,20 +1434,9 @@ func (r *AdmissionReconciler) resolveStage(
 		return nil, errors.New("CertificationTest identity does not match the Suite reference")
 	}
 
-	if test.Status.Trust == nil ||
-		test.Status.ObservedGeneration != test.Generation ||
-		test.Status.Trust.ContentDigest != stage.Test.ContentDigest {
-		return nil, errors.New("CertificationTest trust decision is missing or stale")
-	}
-
-	if test.Status.Trust.State == signalv1.CertificationTestTrustRejected ||
-		test.Status.Trust.State == signalv1.CertificationTestTrustRevoked {
-		return nil, fmt.Errorf("CertificationTest trust state is %s", test.Status.Trust.State)
-	}
-
-	if test.Status.Trust.State != signalv1.CertificationTestTrustApproved &&
-		test.Status.Trust.State != signalv1.CertificationTestTrustDiagnostic {
-		return nil, fmt.Errorf("unsupported CertificationTest trust state %q", test.Status.Trust.State)
+	trust, err := r.resolveTestTrust(ctx, reader, &test, stage.Test)
+	if err != nil {
+		return nil, err
 	}
 
 	if err := signalv1.ValidateTestArtifacts(test.Spec); err != nil {
@@ -1388,7 +1481,7 @@ func (r *AdmissionReconciler) resolveStage(
 	completeInputs := slices.IndexFunc(inputs, func(input signalv1.ResolvedInputIdentity) bool {
 		return input.State != signalv1.ResolvedInputStateComplete
 	}) == -1
-	approved := test.Status.Trust.State == signalv1.CertificationTestTrustApproved
+	approved := trust == signalv1.CertificationTestTrustApproved
 
 	parameterSchemaDigest, err := canonicalDigest(test.Spec.Parameters)
 	if err != nil {
@@ -1414,7 +1507,7 @@ func (r *AdmissionReconciler) resolveStage(
 				UID:           test.UID,
 				Generation:    test.Generation,
 				ContentDigest: stage.Test.ContentDigest,
-				Trust:         test.Status.Trust.State,
+				Trust:         trust,
 			},
 			ParameterSchemaDigest:      parameterSchemaDigest,
 			MetricSchemaDigest:         metricSchemaDigest,
@@ -1450,6 +1543,48 @@ func (r *AdmissionReconciler) resolveStage(
 	}
 
 	return resolved, nil
+}
+
+func (r *AdmissionReconciler) resolveTestTrust(
+	ctx context.Context,
+	reader client.Reader,
+	test *signalv1.CertificationTest,
+	reference signalv1.CertificationTestReference,
+) (signalv1.CertificationTestTrustState, error) {
+	if reference.Approval != "" {
+		var approval signalv1.CertificationTestApproval
+		if err := reader.Get(ctx, client.ObjectKey{Name: reference.Approval}, &approval); err != nil {
+			return "", fmt.Errorf(
+				"get CertificationTestApproval %s: %w",
+				reference.Approval,
+				err,
+			)
+		}
+
+		if err := validateApprovalForTest(ctx, reader, &approval, reference); err != nil {
+			return "", err
+		}
+
+		return approval.Spec.State, nil
+	}
+
+	if test.Status.Trust == nil ||
+		test.Status.ObservedGeneration != test.Generation ||
+		test.Status.Trust.ContentDigest != reference.ContentDigest {
+		return "", errors.New("CertificationTest trust decision is missing or stale")
+	}
+
+	if test.Status.Trust.State == signalv1.CertificationTestTrustRejected ||
+		test.Status.Trust.State == signalv1.CertificationTestTrustRevoked {
+		return "", fmt.Errorf("CertificationTest trust state is %s", test.Status.Trust.State)
+	}
+
+	if test.Status.Trust.State != signalv1.CertificationTestTrustApproved &&
+		test.Status.Trust.State != signalv1.CertificationTestTrustDiagnostic {
+		return "", fmt.Errorf("unsupported CertificationTest trust state %q", test.Status.Trust.State)
+	}
+
+	return test.Status.Trust.State, nil
 }
 
 func (r *AdmissionReconciler) resolveWorkflowTemplateInput(
@@ -3059,6 +3194,7 @@ func (r *RunReconciler) finishInvalidExecutionPlan(
 	run.Status = evidenceRun.Status
 	run.Status.Checks = compactCheckStatuses(evidenceRun.Status.Checks)
 	run.Status.Reason = boundedStatusText(reason)
+	run.Status.FinishedAt = finishedAt.DeepCopy()
 
 	if err := r.Status().Patch(ctx, run, client.MergeFrom(before)); err != nil {
 		return ctrl.Result{}, err
@@ -3479,6 +3615,7 @@ func (r *RunReconciler) finishGrouped(
 	run.Status.Checks = compactCheckStatuses(checks)
 	run.Status.Phase = runPhaseForVerdict(verdict)
 	run.Status.Reason = boundedStatusText(reason)
+	run.Status.FinishedAt = finishedAt.DeepCopy()
 
 	if err := r.Status().Patch(ctx, run, client.MergeFrom(before)); err != nil {
 		return ctrl.Result{}, err
@@ -3540,6 +3677,7 @@ func (r *RunReconciler) finishResolved(
 	run.Status = evidenceRun.Status
 	run.Status.Phase = runPhaseForVerdict(verdict)
 	run.Status.Reason = boundedStatusText(reason)
+	run.Status.FinishedAt = finishedAt.DeepCopy()
 
 	if err := r.Status().Patch(ctx, run, client.MergeFrom(before)); err != nil {
 		return ctrl.Result{}, err
@@ -4227,6 +4365,8 @@ func (r *RunReconciler) resumeGroupedEvidence(
 
 		run.Status.Phase = document.Phase
 	}
+	finished := metav1.NewTime(finishedAt)
+	run.Status.FinishedAt = &finished
 
 	prepareTerminalLifecycle(
 		run,
@@ -5187,6 +5327,7 @@ func (r *RunReconciler) evidenceDocument(
 			"runName":               run.Name,
 			"profile":               run.Spec.Profile,
 			"suite":                 run.Spec.Suite,
+			"certificationRelease":  run.Spec.CertificationRelease,
 			"participants":          run.Spec.Participants,
 			"resolvedPlan":          run.Spec.ResolvedPlan,
 			"environment":           run.Spec.Environment,
@@ -5245,6 +5386,7 @@ func (r *RunReconciler) evidenceDocument(
 		"runName":               run.Name,
 		"profile":               run.Spec.Profile,
 		"suite":                 run.Spec.Suite,
+		"certificationRelease":  run.Spec.CertificationRelease,
 		"participants":          run.Spec.Participants,
 		"scriptBundle":          run.Spec.ScriptBundle,
 		"workflow":              run.Status.Workflow,
@@ -6329,6 +6471,7 @@ func (r *RunReconciler) cancel(ctx context.Context, run *signalv1.CertificationR
 	evidenceRun.Status.Checks = statuses
 
 	now := metav1.NewTime(r.now())
+	evidenceRun.Status.FinishedAt = now.DeepCopy()
 	startedAt := groupedStartedAt(workflow, run)
 	prepareTerminalLifecycle(
 		evidenceRun,

@@ -176,6 +176,11 @@ type CertificationTestReference struct {
 	// ContentDigest is the accepted canonical CertificationTest definition.
 	// +kubebuilder:validation:Pattern=`^sha256:[0-9a-f]{64}$`
 	ContentDigest string `json:"contentDigest"`
+	// Approval names an immutable CertificationTestApproval. Legacy Suites may
+	// omit it and continue using CertificationTest status trust.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	Approval string `json:"approval,omitempty"`
 }
 
 type StageParameterBinding struct {

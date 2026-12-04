@@ -57,8 +57,40 @@ spec:
             type: object
           spec:
             properties:
+              certificationRelease:
+                properties:
+                  generation:
+                    format: int64
+                    minimum: 1
+                    type: integer
+                  name:
+                    maxLength: 253
+                    minLength: 1
+                    type: string
+                  uid:
+                    description: |-
+                      UID is a type that holds unique ID values, including UUIDs.  Because we
+                      don't ONLY use UUIDs, this is an alias to string.  Being a type captures
+                      intent and helps make sure that UIDs and names do not get conflated.
+                    type: string
+                required:
+                - generation
+                - name
+                - uid
+                type: object
+                x-kubernetes-validations:
+                - message: uid is required
+                  rule: size(self.uid) > 0
               deadline:
+                description: |-
+                  Deadline is the admission deadline. Existing active Runs follow
+                  DeadlineBehavior.
                 format: date-time
+                type: string
+              deadlineBehavior:
+                enum:
+                - AllowToFinish
+                - CancelAtDeadline
                 type: string
               intent:
                 description: |-
@@ -138,6 +170,25 @@ spec:
                 x-kubernetes-validations:
                 - message: uid is required
                   rule: size(self.uid) > 0
+              retention:
+                properties:
+                  completedCampaignTTL:
+                    description: CompletedCampaignTTL deletes completed Campaigns
+                      without cascading Runs.
+                    type: string
+                  unreferencedRunTTL:
+                    description: |-
+                      UnreferencedRunTTL deletes terminal, released Runs only after no
+                      NodeCertification references them.
+                    type: string
+                type: object
+                x-kubernetes-validations:
+                - message: unreferencedRunTTL must be positive
+                  rule: '!has(self.unreferencedRunTTL) || duration(self.unreferencedRunTTL)
+                    > duration(''0s'')'
+                - message: completedCampaignTTL must be positive
+                  rule: '!has(self.completedCampaignTTL) || duration(self.completedCampaignTTL)
+                    > duration(''0s'')'
               startedAt:
                 format: date-time
                 type: string
@@ -189,6 +240,13 @@ spec:
               rule: self.profile == oldSelf.profile
             - message: suite is immutable
               rule: self.suite == oldSelf.suite
+            - message: certificationRelease is immutable
+              rule: has(self.certificationRelease) == has(oldSelf.certificationRelease)
+                && (!has(self.certificationRelease) || self.certificationRelease ==
+                oldSelf.certificationRelease)
+            - message: retention is immutable
+              rule: has(self.retention) == has(oldSelf.retention) && (!has(self.retention)
+                || self.retention == oldSelf.retention)
             - message: nodeName is immutable
               rule: self.nodeName == oldSelf.nodeName
             - message: nodeUID is immutable
@@ -197,6 +255,8 @@ spec:
               rule: self.startedAt == oldSelf.startedAt
             - message: deadline is immutable
               rule: self.deadline == oldSelf.deadline
+            - message: deadlineBehavior is immutable
+              rule: self.deadlineBehavior == oldSelf.deadlineBehavior
             - message: stopOnFailure is immutable
               rule: (has(self.stopOnFailure) && self.stopOnFailure) == (has(oldSelf.stopOnFailure)
                 && oldSelf.stopOnFailure)
@@ -210,6 +270,9 @@ spec:
               canceledRuns:
                 format: int32
                 type: integer
+              completedAt:
+                format: date-time
+                type: string
               conditions:
                 items:
                   description: Condition contains details for one aspect of the current

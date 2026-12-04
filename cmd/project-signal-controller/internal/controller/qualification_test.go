@@ -1065,7 +1065,7 @@ func TestQualificationReconcileIsolatesCorruptEvidenceAndListsRunsOnce(t *testin
 	scheme := qualificationScheme(t)
 	base := fake.NewClientBuilder().
 		WithScheme(scheme).
-		WithStatusSubresource(&signalv1.NodeCertification{}).
+		WithStatusSubresource(&signalv1.NodeCertification{}, &signalv1.CertificationPolicy{}).
 		WithObjects(policy, corruptNode, cleanupNode, corruptRun, corruptLedger, cleanupLedger).
 		Build()
 	kube := &countingClient{Client: base}
@@ -1215,7 +1215,7 @@ func TestUnrelatedProfileEvidenceErrorDoesNotDisqualifyPolicy(t *testing.T) {
 	scheme := qualificationScheme(t)
 	kube := fake.NewClientBuilder().
 		WithScheme(scheme).
-		WithStatusSubresource(&signalv1.NodeCertification{}).
+		WithStatusSubresource(&signalv1.NodeCertification{}, &signalv1.CertificationPolicy{}).
 		WithObjects(policy, node, corruptRun, ledger).
 		Build()
 	evidence := evidenceStoreForRuns(t, goodRun)
@@ -1921,7 +1921,7 @@ func TestProtectedQualificationLabelGateAndMultiplePolicies(t *testing.T) {
 	scheme := qualificationScheme(t)
 	kube := fake.NewClientBuilder().
 		WithScheme(scheme).
-		WithStatusSubresource(&signalv1.NodeCertification{}).
+		WithStatusSubresource(&signalv1.NodeCertification{}, &signalv1.CertificationPolicy{}).
 		WithObjects(node, policyA, policyB, ledgerA, ledgerB).
 		Build()
 	reconciler := &QualificationReconciler{
@@ -2045,7 +2045,7 @@ func TestNodeCertificationPolicyGenerationAdvancesMonotonically(t *testing.T) {
 	scheme := qualificationScheme(t)
 	kube := fake.NewClientBuilder().
 		WithScheme(scheme).
-		WithStatusSubresource(&signalv1.NodeCertification{}).
+		WithStatusSubresource(&signalv1.NodeCertification{}, &signalv1.CertificationPolicy{}).
 		WithObjects(node, policy, ledger).
 		Build()
 	reconciler := &QualificationReconciler{
@@ -2266,6 +2266,7 @@ func evidenceStoreForRuns(
 			RunID                 string                                     `json:"runID"`
 			Profile               signalv1.PinnedProfile                     `json:"profile"`
 			Suite                 signalv1.PinnedSuite                       `json:"suite"`
+			Release               *signalv1.PinnedCertificationRelease       `json:"certificationRelease"`
 			Participants          []signalv1.Participant                     `json:"participants"`
 			ScriptBundle          *signalv1.ScriptBundleReference            `json:"scriptBundle"`
 			Checks                []signalv1.CertificationCheckSnapshot      `json:"checks"`
@@ -2280,6 +2281,7 @@ func evidenceStoreForRuns(
 			RunID:                 string(run.UID),
 			Profile:               run.Spec.Profile,
 			Suite:                 run.Spec.Suite,
+			Release:               run.Spec.CertificationRelease,
 			Participants:          run.Spec.Participants,
 			ScriptBundle:          run.Spec.ScriptBundle,
 			Checks:                run.Spec.Checks,

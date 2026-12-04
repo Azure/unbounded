@@ -51,6 +51,7 @@ type QualificationReconciler struct {
 }
 
 // +kubebuilder:rbac:groups=signal.unbounded-cloud.io,resources=certificationpolicies,verbs=get;list;watch;update;patch
+// +kubebuilder:rbac:groups=signal.unbounded-cloud.io,resources=certificationpolicies/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=signal.unbounded-cloud.io,resources=certificationpolicies/finalizers,verbs=update
 // +kubebuilder:rbac:groups=signal.unbounded-cloud.io,resources=nodecertifications,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=signal.unbounded-cloud.io,resources=nodecertifications/status,verbs=get;update;patch
@@ -61,6 +62,7 @@ type qualificationRecord struct {
 	Reference      signalv1.ContributingRunReference
 	Profile        signalv1.PinnedProfile
 	Suite          signalv1.PinnedSuite
+	Release        *signalv1.PinnedCertificationRelease
 	Identity       signalv1.QualificationEvidenceIdentity
 	CreditEligible bool
 	Phase          signalv1.RunPhase
@@ -121,6 +123,7 @@ func (r *QualificationReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(&signalv1.NodeCertification{}, handler.EnqueueRequestsFromMapFunc(r.requestsForAllPolicies)).
 		Watches(&signalv1.CertificationProfile{}, handler.EnqueueRequestsFromMapFunc(r.requestsForAllPolicies)).
 		Watches(&signalv1.CertificationSuite{}, handler.EnqueueRequestsFromMapFunc(r.requestsForAllPolicies)).
+		Watches(&signalv1.CertificationRelease{}, handler.EnqueueRequestsFromMapFunc(r.requestsForAllPolicies)).
 		WithOptions(controller.Options{MaxConcurrentReconciles: 1}).
 		Complete(r)
 }
@@ -196,7 +199,43 @@ func (r *QualificationReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		}
 	}
 
+	if err := r.reconcilePolicyStatus(ctx, &policy); err != nil {
+		reconcileErrors = append(reconcileErrors, err)
+	}
+
 	return ctrl.Result{RequeueAfter: time.Minute}, errors.Join(reconcileErrors...)
+}
+
+func (r *QualificationReconciler) reconcilePolicyStatus(
+	ctx context.Context,
+	policy *signalv1.CertificationPolicy,
+) error {
+	condition := metav1.Condition{
+		Type:               signalv1.CertificationPolicyConditionGateReady,
+		Status:             metav1.ConditionTrue,
+		ObservedGeneration: policy.Generation,
+		Reason:             "NotRequired",
+		Message:            "This Policy does not project the shared protected label",
+	}
+
+	if policy.Spec.GateProjection.Mode == signalv1.GateProjectionProtectedLabel {
+		condition.Reason = "ProtectionVerified"
+		condition.Message = "Node authorizer and NodeRestriction protection are explicitly verified"
+		if !r.GateProtected {
+			condition.Status = metav1.ConditionFalse
+			condition.Reason = signalv1.NodeCertificationReasonProtectionUnverified
+			condition.Message = "Node authorizer and NodeRestriction protection are not explicitly verified"
+		}
+	}
+
+	before := policy.DeepCopy()
+	policy.Status.ObservedGeneration = policy.Generation
+	apimeta.SetStatusCondition(&policy.Status.Conditions, condition)
+	if reflect.DeepEqual(before.Status, policy.Status) {
+		return nil
+	}
+
+	return r.Status().Patch(ctx, policy, client.MergeFrom(before))
 }
 
 func (r *QualificationReconciler) finalizePolicy(
@@ -742,6 +781,7 @@ func (r *QualificationReconciler) buildQualificationRunIndex(
 				},
 				Profile:        run.Spec.Profile,
 				Suite:          run.Spec.Suite,
+				Release:        run.Spec.CertificationRelease.DeepCopy(),
 				Identity:       identity,
 				CreditEligible: false,
 				Phase:          run.Status.Phase,
@@ -774,6 +814,7 @@ func (r *QualificationReconciler) buildQualificationRunIndex(
 			Reference:      reference,
 			Profile:        run.Spec.Profile,
 			Suite:          run.Spec.Suite,
+			Release:        run.Spec.CertificationRelease.DeepCopy(),
 			Identity:       *run.Status.Evidence.Identity.DeepCopy(),
 			CreditEligible: false,
 			Phase:          run.Status.Phase,
@@ -881,6 +922,7 @@ func (r *QualificationReconciler) recordFromEvidence(
 		RunID                 string                                     `json:"runID"`
 		Profile               signalv1.PinnedProfile                     `json:"profile"`
 		Suite                 signalv1.PinnedSuite                       `json:"suite"`
+		Release               *signalv1.PinnedCertificationRelease       `json:"certificationRelease"`
 		Participants          []signalv1.Participant                     `json:"participants"`
 		ScriptBundle          *signalv1.ScriptBundleReference            `json:"scriptBundle"`
 		Checks                []signalv1.CertificationCheckSnapshot      `json:"checks"`
@@ -941,6 +983,7 @@ func (r *QualificationReconciler) recordFromEvidence(
 		Reference: reference,
 		Profile:   document.Profile,
 		Suite:     document.Suite,
+		Release:   document.Release,
 		Identity:  *document.QualificationIdentity,
 		CreditEligible: qualificationCreditEligible(
 			document.ResolvedPlan,
@@ -1089,6 +1132,7 @@ func (r *QualificationReconciler) acceptedRecords(
 	var currentProfile signalv1.CertificationProfile
 
 	var currentSuite signalv1.CertificationSuite
+	var currentRelease *signalv1.CertificationRelease
 
 	if requirement.AcceptedPlans.Mode == signalv1.AcceptedPlanModeCurrent {
 		if err := r.APIReader.Get(ctx, client.ObjectKey{Name: requirement.Profile.Name}, &currentProfile); err != nil {
@@ -1097,6 +1141,18 @@ func (r *QualificationReconciler) acceptedRecords(
 
 		if err := r.APIReader.Get(ctx, client.ObjectKey{Name: currentProfile.Spec.Suite.Name}, &currentSuite); err != nil {
 			return nil, client.IgnoreNotFound(err)
+		}
+
+		if currentProfile.Spec.CertificationRelease != nil {
+			var release signalv1.CertificationRelease
+			if err := r.APIReader.Get(
+				ctx,
+				client.ObjectKey{Name: currentProfile.Spec.CertificationRelease.Name},
+				&release,
+			); err != nil {
+				return nil, client.IgnoreNotFound(err)
+			}
+			currentRelease = &release
 		}
 	}
 
@@ -1122,7 +1178,8 @@ func (r *QualificationReconciler) acceptedRecords(
 			(record.Profile.UID != currentProfile.UID ||
 				record.Profile.Generation != currentProfile.Generation ||
 				record.Suite.UID != currentSuite.UID ||
-				record.Suite.Generation != currentSuite.Generation) {
+				record.Suite.Generation != currentSuite.Generation ||
+				!recordMatchesCurrentRelease(record.Release, currentRelease)) {
 			continue
 		}
 
@@ -1159,6 +1216,21 @@ func (r *QualificationReconciler) acceptedRecords(
 	}
 
 	return accepted, nil
+}
+
+func recordMatchesCurrentRelease(
+	record *signalv1.PinnedCertificationRelease,
+	current *signalv1.CertificationRelease,
+) bool {
+	if current == nil {
+		return record == nil
+	}
+
+	return record != nil &&
+		record.Name == current.Name &&
+		record.UID == current.UID &&
+		record.Generation == current.Generation &&
+		releaseReady(current)
 }
 
 func participantFingerprintMatches(

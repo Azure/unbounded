@@ -54,6 +54,14 @@ spec:
             type: object
           spec:
             properties:
+              deadlineBehavior:
+                description: |-
+                  DeadlineBehavior controls an active Run when the campaign admission
+                  deadline is reached. The default allows the active Run to finish.
+                enum:
+                - AllowToFinish
+                - CancelAtDeadline
+                type: string
               duration:
                 type: string
               intent:

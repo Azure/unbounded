@@ -11,6 +11,8 @@ import (
 const (
 	NodeQualificationLabel = "node-restriction.kubernetes.io/project-signal-qualified"
 	NodeQualificationValue = "true"
+
+	CertificationPolicyConditionGateReady = "GateReady"
 )
 
 const MaxContributingRuns = 64
@@ -140,16 +142,27 @@ type CertificationPolicySpec struct {
 	GateProjection                GateProjection     `json:"gateProjection"`
 }
 
+type CertificationPolicyStatus struct {
+	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
+	// +listType=map
+	// +listMapKey=type
+	// +kubebuilder:validation:MaxItems=8
+	Conditions []metav1.Condition `json:"conditions,omitempty"`
+}
+
 // +kubebuilder:object:root=true
 // +kubebuilder:resource:scope=Cluster,shortName=certpolicy
+// +kubebuilder:subresource:status
 // +kubebuilder:printcolumn:name="Requirements",type=integer,JSONPath=`.spec.requirements.size()`
 // +kubebuilder:printcolumn:name="Validity",type=string,JSONPath=`.spec.validity`
 // +kubebuilder:printcolumn:name="Gate",type=string,JSONPath=`.spec.gateProjection.mode`
+// +kubebuilder:printcolumn:name="GateReady",type=string,JSONPath=`.status.conditions[?(@.type=="GateReady")].status`
 type CertificationPolicy struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`
 
-	Spec CertificationPolicySpec `json:"spec"`
+	Spec   CertificationPolicySpec   `json:"spec"`
+	Status CertificationPolicyStatus `json:"status,omitempty"`
 }
 
 // +kubebuilder:object:root=true

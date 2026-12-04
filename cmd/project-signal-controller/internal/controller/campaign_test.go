@@ -364,6 +364,87 @@ func TestCampaignDeadlineStopsNewRuns(t *testing.T) {
 	}
 }
 
+func TestCampaignDeadlineBehaviorForActiveRun(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name       string
+		behavior   signalv1.CampaignDeadlineBehavior
+		wantCancel bool
+	}{
+		{name: "default allows finish"},
+		{
+			name:       "cancel at deadline",
+			behavior:   signalv1.CampaignDeadlineCancelRun,
+			wantCancel: true,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			now := time.Date(2026, time.November, 18, 22, 0, 0, 0, time.UTC)
+			node := readyCampaignNode()
+			campaign := campaignExecution(now.Add(-24 * time.Hour))
+			campaign.Spec.Deadline = metav1.NewTime(now)
+			campaign.Spec.DeadlineBehavior = tt.behavior
+			run := campaignRun(campaign, signalv1.RunPhaseRunning)
+			kube := campaignFakeClient(t, node, campaign, campaignProfile(), campaignSuite(), run)
+			reconciler := &CampaignReconciler{
+				Client:    kube,
+				Namespace: campaign.Namespace,
+				Now:       func() time.Time { return now },
+			}
+
+			if _, err := reconciler.Reconcile(
+				context.Background(),
+				ctrl.Request{NamespacedName: client.ObjectKeyFromObject(campaign)},
+			); err != nil {
+				t.Fatalf("Reconcile() error = %v", err)
+			}
+
+			var current signalv1.CertificationRun
+			if err := kube.Get(
+				context.Background(),
+				client.ObjectKeyFromObject(run),
+				&current,
+			); err != nil {
+				t.Fatal(err)
+			}
+			if current.Spec.Cancel != tt.wantCancel {
+				t.Fatalf("Run cancel = %t, want %t", current.Spec.Cancel, tt.wantCancel)
+			}
+		})
+	}
+}
+
+func TestCampaignCancelAtDeadlineSchedulesDeadlineReconcile(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, time.November, 18, 21, 0, 0, 0, time.UTC)
+	node := readyCampaignNode()
+	campaign := campaignExecution(now.Add(-23 * time.Hour))
+	campaign.Spec.Deadline = metav1.NewTime(now.Add(time.Hour))
+	campaign.Spec.DeadlineBehavior = signalv1.CampaignDeadlineCancelRun
+	run := campaignRun(campaign, signalv1.RunPhaseRunning)
+	kube := campaignFakeClient(t, node, campaign, campaignProfile(), campaignSuite(), run)
+	reconciler := &CampaignReconciler{
+		Client:    kube,
+		Namespace: campaign.Namespace,
+		Now:       func() time.Time { return now },
+	}
+
+	result, err := reconciler.Reconcile(
+		context.Background(),
+		ctrl.Request{NamespacedName: client.ObjectKeyFromObject(campaign)},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.RequeueAfter != time.Hour {
+		t.Fatalf("deadline requeue = %s, want 1h", result.RequeueAfter)
+	}
+}
+
 func TestCampaignStopsAfterFailedReleasedRunWhenConfigured(t *testing.T) {
 	t.Parallel()
 

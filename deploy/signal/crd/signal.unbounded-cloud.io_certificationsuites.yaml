@@ -859,6 +859,13 @@ spec:
                                 - 1) <= duration(self.coverageWindow).getMilliseconds()'
                           test:
                             properties:
+                              approval:
+                                description: |-
+                                  Approval names an immutable CertificationTestApproval. Legacy Suites may
+                                  omit it and continue using CertificationTest status trust.
+                                maxLength: 253
+                                minLength: 1
+                                type: string
                               contentDigest:
                                 description: ContentDigest is the accepted canonical
                                   CertificationTest definition.
