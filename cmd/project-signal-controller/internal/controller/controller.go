@@ -32,6 +32,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/rand"
+	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -868,14 +869,19 @@ func (r *AdmissionReconciler) admitNode(ctx context.Context, node *corev1.Node, 
 	}
 
 	runName := runName(node.Name, profile.Name, r.now())
-	if err := r.reserveParticipants(ctx, participants, runName); err != nil {
+	if err := r.reserveParticipants(ctx, participants, runName, profile.Name); err != nil {
 		return err
 	}
 
 	releaseOnFailure := true
 	defer func() {
 		if releaseOnFailure {
-			if err := r.releaseParticipants(context.WithoutCancel(ctx), participants, runName); err != nil {
+			if err := r.releaseParticipants(
+				context.WithoutCancel(ctx),
+				participants,
+				runName,
+				profile.Name,
+			); err != nil {
 				log.FromContext(ctx).Error(err, "failed to roll back participant reservations", "run", runName)
 			}
 		}
@@ -2232,7 +2238,7 @@ func (r *AdmissionReconciler) releaseOrphanedReservations(ctx context.Context, r
 		}
 	}
 
-	return r.releaseParticipants(ctx, participants, runName)
+	return r.releaseParticipants(ctx, participants, runName, "")
 }
 
 func participantSnapshot(node *corev1.Node, index int32) signalv1.Participant {
@@ -2303,42 +2309,47 @@ func nodeReady(node *corev1.Node) bool {
 	return false
 }
 
-func (r *AdmissionReconciler) reserveParticipants(ctx context.Context, participants []signalv1.Participant, runName string) error {
+func (r *AdmissionReconciler) reserveParticipants(
+	ctx context.Context,
+	participants []signalv1.Participant,
+	runName string,
+	profileName string,
+) error {
 	reserved := make([]signalv1.Participant, 0, len(participants))
 	for _, participant := range participants {
 		var node corev1.Node
 		if err := r.Get(ctx, client.ObjectKey{Name: participant.NodeName}, &node); err != nil {
 			return errors.Join(
 				fmt.Errorf("get participant %s: %w", participant.NodeName, err),
-				r.releaseParticipants(context.WithoutCancel(ctx), reserved, runName),
+				r.releaseParticipants(context.WithoutCancel(ctx), reserved, runName, profileName),
 			)
 		}
 
 		if node.UID != participant.NodeUID {
 			return errors.Join(
 				fmt.Errorf("participant %s identity changed", participant.NodeName),
-				r.releaseParticipants(context.WithoutCancel(ctx), reserved, runName),
+				r.releaseParticipants(context.WithoutCancel(ctx), reserved, runName, profileName),
 			)
 		}
 
 		if node.Spec.Unschedulable {
 			return errors.Join(
 				fmt.Errorf("participant %s became unschedulable before reservation", participant.NodeName),
-				r.releaseParticipants(context.WithoutCancel(ctx), reserved, runName),
+				r.releaseParticipants(context.WithoutCancel(ctx), reserved, runName, profileName),
 			)
 		}
 
 		if value := node.Annotations[ReservationLabel]; value != "" {
 			return errors.Join(
 				fmt.Errorf("participant %s is already reserved by %s", participant.NodeName, value),
-				r.releaseParticipants(context.WithoutCancel(ctx), reserved, runName),
+				r.releaseParticipants(context.WithoutCancel(ctx), reserved, runName, profileName),
 			)
 		}
 
 		if value := node.Labels[signalv1.ReservationNodeUIDLabel]; value != "" {
 			return errors.Join(
 				fmt.Errorf("participant %s has stale reservation identity %s", participant.NodeName, value),
-				r.releaseParticipants(context.WithoutCancel(ctx), reserved, runName),
+				r.releaseParticipants(context.WithoutCancel(ctx), reserved, runName, profileName),
 			)
 		}
 
@@ -2362,7 +2373,7 @@ func (r *AdmissionReconciler) reserveParticipants(ctx context.Context, participa
 		); err != nil {
 			return errors.Join(
 				fmt.Errorf("reserve participant %s: %w", participant.NodeName, err),
-				r.releaseParticipants(context.WithoutCancel(ctx), reserved, runName),
+				r.releaseParticipants(context.WithoutCancel(ctx), reserved, runName, profileName),
 			)
 		}
 
@@ -2372,43 +2383,90 @@ func (r *AdmissionReconciler) reserveParticipants(ctx context.Context, participa
 	return nil
 }
 
-func (r *AdmissionReconciler) releaseParticipants(ctx context.Context, participants []signalv1.Participant, runName string) error {
+func (r *AdmissionReconciler) releaseParticipants(
+	ctx context.Context,
+	participants []signalv1.Participant,
+	runName string,
+	profileName string,
+) error {
 	var errs []error
 
 	for _, participant := range participants {
-		var node corev1.Node
-		if err := r.Get(ctx, client.ObjectKey{Name: participant.NodeName}, &node); err != nil {
-			if !apierrors.IsNotFound(err) {
-				errs = append(errs, err)
-			}
+		if _, err := releaseNodeReservation(
+			ctx,
+			r.Client,
+			participant,
+			runName,
+			profileName,
+		); err != nil {
+			errs = append(errs, err)
+		}
+	}
 
-			continue
+	return errors.Join(errs...)
+}
+
+func releaseNodeReservation(
+	ctx context.Context,
+	kube client.Client,
+	participant signalv1.Participant,
+	runName string,
+	profileName string,
+) (bool, error) {
+	released := false
+
+	// A conflict means another actor changed the Node, so re-read ownership before retrying.
+	// Matching run or Node identity proves Signal owns the cordon; mismatched ownership fails closed.
+	// The patch removes only Signal reservation metadata and preserves concurrent unrelated changes.
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var node corev1.Node
+		if err := kube.Get(ctx, client.ObjectKey{Name: participant.NodeName}, &node); err != nil {
+			return client.IgnoreNotFound(err)
 		}
 
 		if participant.NodeUID != "" && node.UID != participant.NodeUID {
-			errs = append(errs, fmt.Errorf(
+			return fmt.Errorf(
 				"participant %s identity changed from %s to %s",
 				participant.NodeName,
 				participant.NodeUID,
 				node.UID,
-			))
-
-			continue
+			)
 		}
 
-		if node.Annotations[ReservationLabel] != runName {
-			continue
+		reservedBy := node.Annotations[ReservationLabel]
+		if reservedBy != "" && reservedBy != runName {
+			return fmt.Errorf(
+				"participant %s reservation owner changed from %s to %s",
+				participant.NodeName,
+				runName,
+				reservedBy,
+			)
 		}
 
-		if value := node.Labels[signalv1.ReservationNodeUIDLabel]; value != string(participant.NodeUID) {
-			errs = append(errs, fmt.Errorf(
+		reservedNodeUID := node.Labels[signalv1.ReservationNodeUIDLabel]
+		if reservedNodeUID != "" && reservedNodeUID != string(participant.NodeUID) {
+			return fmt.Errorf(
 				"participant %s reservation identity changed from %s to %s",
 				participant.NodeName,
 				participant.NodeUID,
-				value,
-			))
+				reservedNodeUID,
+			)
+		}
 
-			continue
+		ownsReservation := reservedBy == runName ||
+			(participant.NodeUID != "" && reservedNodeUID == string(participant.NodeUID))
+		if !ownsReservation {
+			return nil
+		}
+
+		requestProfile := node.Labels[RequestLabel]
+		if profileName != "" && requestProfile != "" && requestProfile != profileName {
+			return fmt.Errorf(
+				"participant %s certification request changed from %s to %s",
+				participant.NodeName,
+				profileName,
+				requestProfile,
+			)
 		}
 
 		before := node.DeepCopy()
@@ -2416,12 +2474,30 @@ func (r *AdmissionReconciler) releaseParticipants(ctx context.Context, participa
 		delete(node.Annotations, ReservationLabel)
 		delete(node.Labels, signalv1.ReservationNodeUIDLabel)
 
-		if err := r.Patch(ctx, &node, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
-			errs = append(errs, err)
+		if profileName != "" && requestProfile == profileName {
+			delete(node.Labels, RequestLabel)
+			delete(node.Annotations, CampaignRequestName)
+			delete(node.Annotations, CampaignRequestUID)
+			delete(node.Annotations, CampaignRequestSequence)
 		}
+
+		if err := kube.Patch(
+			ctx,
+			&node,
+			client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{}),
+		); err != nil {
+			return err
+		}
+
+		released = true
+
+		return nil
+	})
+	if err != nil {
+		return false, fmt.Errorf("release participant %s: %w", participant.NodeName, err)
 	}
 
-	return errors.Join(errs...)
+	return released, nil
 }
 
 func (r *AdmissionReconciler) loadScriptBundle(
@@ -6289,10 +6365,6 @@ func (r *RunReconciler) cleanup(ctx context.Context, run *signalv1.Certification
 		return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
 	}
 
-	if err := r.clearRequest(ctx, run); err != nil {
-		return ctrl.Result{}, err
-	}
-
 	if _, err := r.releaseRunReservations(ctx, run); err != nil {
 		return ctrl.Result{}, err
 	}
@@ -6393,10 +6465,6 @@ func (r *RunReconciler) reconcileDeleting(ctx context.Context, run *signalv1.Cer
 		return ctrl.Result{RequeueAfter: time.Second}, nil
 	}
 
-	if err := r.clearRequest(ctx, run); err != nil {
-		return ctrl.Result{}, err
-	}
-
 	if _, err := r.releaseRunReservations(ctx, run); err != nil {
 		return ctrl.Result{}, err
 	}
@@ -6413,67 +6481,18 @@ func (r *RunReconciler) reconcileDeleting(ctx context.Context, run *signalv1.Cer
 
 func (r *RunReconciler) releaseRunReservations(ctx context.Context, run *signalv1.CertificationRun) (bool, error) {
 	for _, participant := range run.Spec.Participants {
-		var node corev1.Node
-		if err := r.Get(ctx, client.ObjectKey{Name: participant.NodeName}, &node); err != nil {
-			if apierrors.IsNotFound(err) {
-				continue
-			}
-
-			return false, err
-		}
-
-		if participant.NodeUID != "" && node.UID != participant.NodeUID {
-			continue
-		}
-
-		if node.Annotations[ReservationLabel] != run.Name {
-			continue
-		}
-
-		if node.Labels[signalv1.ReservationNodeUIDLabel] != string(participant.NodeUID) {
-			continue
-		}
-
-		before := node.DeepCopy()
-		node.Spec.Unschedulable = false
-		delete(node.Annotations, ReservationLabel)
-		delete(node.Labels, signalv1.ReservationNodeUIDLabel)
-
-		if err := r.Patch(ctx, &node, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
+		if _, err := releaseNodeReservation(
+			ctx,
+			r.Client,
+			participant,
+			run.Name,
+			run.Spec.Profile.Name,
+		); err != nil {
 			return false, err
 		}
 	}
 
 	return true, nil
-}
-
-func (r *RunReconciler) clearRequest(ctx context.Context, run *signalv1.CertificationRun) error {
-	if len(run.Spec.Participants) == 0 {
-		return errors.New("run has no requesting participant")
-	}
-
-	requestNode := run.Spec.Participants[0]
-
-	var node corev1.Node
-	if err := r.Get(ctx, client.ObjectKey{Name: requestNode.NodeName}, &node); err != nil {
-		return client.IgnoreNotFound(err)
-	}
-
-	if node.UID != requestNode.NodeUID {
-		return nil
-	}
-
-	if node.Labels[RequestLabel] != run.Spec.Profile.Name || node.Annotations[ReservationLabel] != run.Name {
-		return nil
-	}
-
-	before := node.DeepCopy()
-	delete(node.Labels, RequestLabel)
-	delete(node.Annotations, CampaignRequestName)
-	delete(node.Annotations, CampaignRequestUID)
-	delete(node.Annotations, CampaignRequestSequence)
-
-	return r.Patch(ctx, &node, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{}))
 }
 
 func (r *RunReconciler) ensureWorkflowStopped(ctx context.Context, run *signalv1.CertificationRun) (bool, error) {

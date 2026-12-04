@@ -311,6 +311,277 @@ func TestClearOrphanedCampaignRequestFailsClosed(t *testing.T) {
 	}
 }
 
+func TestReleaseNodeReservationCleansOwnedPartialState(t *testing.T) {
+	t.Parallel()
+
+	scheme := runtime.NewScheme()
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+
+	node := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "worker",
+			UID:  "worker-uid",
+			Labels: map[string]string{
+				RequestLabel:                     "profile",
+				signalv1.ReservationNodeUIDLabel: "worker-uid",
+				"retained":                       "label",
+			},
+			Annotations: map[string]string{
+				CampaignRequestName:     "campaign",
+				CampaignRequestUID:      "campaign-uid",
+				CampaignRequestSequence: "1",
+				"retained":              "annotation",
+			},
+		},
+		Spec: corev1.NodeSpec{Unschedulable: true},
+	}
+	kube := fake.NewClientBuilder().WithScheme(scheme).WithObjects(node).Build()
+
+	released, err := releaseNodeReservation(
+		context.Background(),
+		kube,
+		signalv1.Participant{NodeName: node.Name, NodeUID: node.UID},
+		"run",
+		"profile",
+	)
+	if err != nil {
+		t.Fatalf("releaseNodeReservation() error = %v", err)
+	}
+
+	if !released {
+		t.Fatal("releaseNodeReservation() did not release owned partial state")
+	}
+
+	var current corev1.Node
+	if err := kube.Get(context.Background(), client.ObjectKeyFromObject(node), &current); err != nil {
+		t.Fatalf("get released Node: %v", err)
+	}
+
+	if current.Spec.Unschedulable ||
+		current.Labels[RequestLabel] != "" ||
+		current.Labels[signalv1.ReservationNodeUIDLabel] != "" ||
+		current.Annotations[ReservationLabel] != "" ||
+		current.Annotations[CampaignRequestName] != "" ||
+		current.Annotations[CampaignRequestUID] != "" ||
+		current.Annotations[CampaignRequestSequence] != "" {
+		t.Fatalf("owned reservation state was not cleared: %#v", current)
+	}
+
+	if current.Labels["retained"] != "label" || current.Annotations["retained"] != "annotation" {
+		t.Fatalf("unrelated metadata was changed: labels %#v annotations %#v", current.Labels, current.Annotations)
+	}
+}
+
+func TestReleaseNodeReservationRetriesConflict(t *testing.T) {
+	t.Parallel()
+
+	scheme := runtime.NewScheme()
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+
+	node := reservedTestNode()
+	base := fake.NewClientBuilder().WithScheme(scheme).WithObjects(node).Build()
+	kube := &conflictOnceNodePatchClient{Client: base}
+
+	released, err := releaseNodeReservation(
+		context.Background(),
+		kube,
+		signalv1.Participant{NodeName: node.Name, NodeUID: node.UID},
+		"run",
+		"profile",
+	)
+	if err != nil {
+		t.Fatalf("releaseNodeReservation() error = %v", err)
+	}
+
+	if !released {
+		t.Fatal("releaseNodeReservation() did not release after conflict")
+	}
+
+	if kube.patchCalls != 2 {
+		t.Fatalf("Patch calls = %d, want 2", kube.patchCalls)
+	}
+
+	var current corev1.Node
+	if err := base.Get(context.Background(), client.ObjectKeyFromObject(node), &current); err != nil {
+		t.Fatalf("get released Node: %v", err)
+	}
+
+	if current.Spec.Unschedulable ||
+		current.Labels[RequestLabel] != "" ||
+		current.Labels[signalv1.ReservationNodeUIDLabel] != "" ||
+		current.Annotations[ReservationLabel] != "" {
+		t.Fatalf("reservation state was not cleared after conflict: %#v", current)
+	}
+
+	if current.Labels["concurrent"] != "preserved" {
+		t.Fatalf("concurrent Node change was lost: labels %#v", current.Labels)
+	}
+}
+
+func TestReleaseNodeReservationFailsClosedOnOwnershipMismatch(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name   string
+		mutate func(*corev1.Node)
+	}{
+		{
+			name: "run owner",
+			mutate: func(node *corev1.Node) {
+				node.Annotations[ReservationLabel] = "other-run"
+			},
+		},
+		{
+			name: "request profile",
+			mutate: func(node *corev1.Node) {
+				node.Labels[RequestLabel] = "other-profile"
+			},
+		},
+		{
+			name: "node identity",
+			mutate: func(node *corev1.Node) {
+				node.Labels[signalv1.ReservationNodeUIDLabel] = "other-node-uid"
+			},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			scheme := runtime.NewScheme()
+			if err := corev1.AddToScheme(scheme); err != nil {
+				t.Fatal(err)
+			}
+
+			node := reservedTestNode()
+			tt.mutate(node)
+			kube := fake.NewClientBuilder().WithScheme(scheme).WithObjects(node).Build()
+
+			released, err := releaseNodeReservation(
+				context.Background(),
+				kube,
+				signalv1.Participant{NodeName: node.Name, NodeUID: node.UID},
+				"run",
+				"profile",
+			)
+			if err == nil {
+				t.Fatal("releaseNodeReservation() accepted ownership mismatch")
+			}
+
+			if released {
+				t.Fatal("releaseNodeReservation() released ownership mismatch")
+			}
+
+			var current corev1.Node
+			if err := kube.Get(context.Background(), client.ObjectKeyFromObject(node), &current); err != nil {
+				t.Fatalf("get unchanged Node: %v", err)
+			}
+
+			if !current.Spec.Unschedulable {
+				t.Fatal("ownership mismatch uncordoned Node")
+			}
+		})
+	}
+}
+
+func TestReleaseNodeReservationAlreadyClean(t *testing.T) {
+	t.Parallel()
+
+	scheme := runtime.NewScheme()
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+
+	node := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "worker",
+			UID:    "worker-uid",
+			Labels: map[string]string{"retained": "label"},
+		},
+	}
+	base := fake.NewClientBuilder().WithScheme(scheme).WithObjects(node).Build()
+	kube := &conflictOnceNodePatchClient{Client: base}
+
+	released, err := releaseNodeReservation(
+		context.Background(),
+		kube,
+		signalv1.Participant{NodeName: node.Name, NodeUID: node.UID},
+		"run",
+		"profile",
+	)
+	if err != nil {
+		t.Fatalf("releaseNodeReservation() error = %v", err)
+	}
+
+	if released {
+		t.Fatal("releaseNodeReservation() reported release for clean Node")
+	}
+
+	if kube.patchCalls != 0 {
+		t.Fatalf("Patch calls = %d, want 0", kube.patchCalls)
+	}
+}
+
+func reservedTestNode() *corev1.Node {
+	return &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "worker",
+			UID:  "worker-uid",
+			Labels: map[string]string{
+				RequestLabel:                     "profile",
+				signalv1.ReservationNodeUIDLabel: "worker-uid",
+			},
+			Annotations: map[string]string{ReservationLabel: "run"},
+		},
+		Spec: corev1.NodeSpec{Unschedulable: true},
+	}
+}
+
+type conflictOnceNodePatchClient struct {
+	client.Client
+	patchCalls int
+}
+
+func (c *conflictOnceNodePatchClient) Patch(
+	ctx context.Context,
+	obj client.Object,
+	patch client.Patch,
+	opts ...client.PatchOption,
+) error {
+	c.patchCalls++
+	if c.patchCalls == 1 {
+		node, ok := obj.(*corev1.Node)
+		if !ok {
+			return c.Client.Patch(ctx, obj, patch, opts...)
+		}
+
+		var current corev1.Node
+		if err := c.Get(ctx, client.ObjectKeyFromObject(node), &current); err != nil {
+			return err
+		}
+
+		if current.Labels == nil {
+			current.Labels = map[string]string{}
+		}
+
+		current.Labels["concurrent"] = "preserved"
+		if err := c.Update(ctx, &current); err != nil {
+			return err
+		}
+
+		return apierrors.NewConflict(
+			schema.GroupResource{Resource: "nodes"},
+			node.Name,
+			errors.New("injected conflict"),
+		)
+	}
+
+	return c.Client.Patch(ctx, obj, patch, opts...)
+}
+
 func TestBuildResolvedWorkflowOrdersPhasesAndConcurrentStages(t *testing.T) {
 	t.Parallel()
 
