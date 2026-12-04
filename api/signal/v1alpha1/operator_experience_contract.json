@@ -1,0 +1,107 @@
+{
+  "version": "v1",
+  "verdicts": ["Pending", "Running", "Passed", "Failed", "Inconclusive", "Canceled"],
+  "stages": ["Pending", "Executing", "PublishingEvidence", "Cleaning", "Held", "Released", "Blocked"],
+  "blockers": ["None", "Admission", "Ownership", "Execution", "Evidence", "Cleanup", "Release"],
+  "closedReasons": [
+    "None",
+    "Passed",
+    "RequiredStageFailed",
+    "WorkflowFailed",
+    "Canceled",
+    "ParticipantOwnershipLost",
+    "InvalidExecutionPlan",
+    "EvidenceInvalid",
+    "InfrastructureFailure"
+  ],
+  "secondaryReasons": ["EvidenceExportFailed", "EvidenceMalformed", "CleanupFailed"],
+  "reasonPrecedence": [
+    "ParticipantOwnershipLost",
+    "InvalidExecutionPlan",
+    "RequiredStageFailed",
+    "EvidenceInvalid",
+    "WorkflowFailed",
+    "InfrastructureFailure",
+    "Canceled",
+    "Passed",
+    "None"
+  ],
+  "metrics": [
+    {
+      "name": "project_signal_acceptance_lifecycle",
+      "type": "gauge",
+      "labels": ["namespace", "node", "profile", "suite", "purpose", "verdict", "stage", "blocker", "closed_reason"],
+      "maxSeriesPerIdentity": 1
+    },
+    {
+      "name": "project_signal_acceptance_current_stage",
+      "type": "gauge",
+      "labels": ["namespace", "node", "profile", "suite", "purpose"],
+      "maxSeriesPerIdentity": 1
+    },
+    {
+      "name": "project_signal_acceptance_stage_total",
+      "type": "gauge",
+      "labels": ["namespace", "node", "profile", "suite", "purpose"],
+      "maxSeriesPerIdentity": 1
+    },
+    {
+      "name": "project_signal_acceptance_started_timestamp_seconds",
+      "type": "gauge",
+      "labels": ["namespace", "node", "profile", "suite", "purpose"],
+      "maxSeriesPerIdentity": 1
+    },
+    {
+      "name": "project_signal_acceptance_finished_timestamp_seconds",
+      "type": "gauge",
+      "labels": ["namespace", "node", "profile", "suite", "purpose"],
+      "maxSeriesPerIdentity": 1
+    },
+    {
+      "name": "project_signal_acceptance_evidence_info",
+      "type": "gauge",
+      "labels": ["namespace", "node", "profile", "suite", "purpose", "digest"],
+      "maxSeriesPerIdentity": 1,
+      "replacesPreviousForInfo": true
+    },
+    {
+      "name": "project_signal_acceptance_campaign_generation",
+      "type": "gauge",
+      "labels": ["namespace", "campaign", "profile", "suite"],
+      "maxSeriesPerIdentity": 1
+    },
+    {
+      "name": "project_signal_acceptance_campaign_started_timestamp_seconds",
+      "type": "gauge",
+      "labels": ["namespace", "campaign", "profile", "suite"],
+      "maxSeriesPerIdentity": 1
+    }
+  ],
+  "seriesBudgetPerNode": 6,
+  "seriesBudgetPerCampaign": 2,
+  "redactedIdentities": [
+    "gpuUUID",
+    "hostname",
+    "ipAddress",
+    "networkInterface",
+    "infinibandGUID",
+    "infinibandGID",
+    "infinibandLID"
+  ],
+  "smokeRun": {
+    "intent": {
+      "purpose": "Smoke",
+      "executionPath": "Exact",
+      "qualificationEligible": false
+    },
+    "requiredFields": [
+      "spec.profile",
+      "spec.suite",
+      "spec.participants",
+      "spec.resolvedPlan",
+      "spec.planDigest",
+      "spec.planProvenance",
+      "spec.intent"
+    ]
+  }
+}
