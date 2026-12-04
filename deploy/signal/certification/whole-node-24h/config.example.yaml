@@ -6,7 +6,12 @@ spec:
   context: replace-with-kube-context
   cluster: replace-with-actual-cluster-identifier
   environment: certification
-  sourceCommit: replace-with-controller-image-source-commit
+  sourceCommit: replace-with-default-image-source-commit
+  # Optional when either image was built from a different source commit.
+  # Each value defaults to spec.sourceCommit.
+  # imageSourceCommits:
+  #   controller: replace-with-controller-image-source-commit
+  #   adapter: replace-with-adapter-image-source-commit
   # Every selected Node must be backed by a Machine whose status.isolation is
   # "none". Host-native kernel telemetry is part of the qualification contract.
   nodeSelector:

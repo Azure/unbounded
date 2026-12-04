@@ -84,7 +84,8 @@ Replace every placeholder.
 | `spec.context` | Exact kubeconfig context | `kubectl --context <context> cluster-info` succeeds |
 | `spec.cluster` | Stable identity used as the central `cluster` metric label | Must not be `cluster` or `default`; must exactly match the metrics overlay |
 | `spec.environment` | Bounded environment classification | Must not contain a placeholder |
-| `spec.sourceCommit` | Full 40-character controller and adapter source commit | Must identify the immutable images; install verifies the controller startup version before creating authority, and it does not need to equal the lifecycle checkout HEAD |
+| `spec.sourceCommit` | Default full 40-character image source commit | Used for both images unless an image-specific override is set; it does not need to equal the lifecycle checkout HEAD |
+| `spec.imageSourceCommits.controller`, `spec.imageSourceCommits.adapter` | Optional full 40-character image-specific source commits | Each defaults to `spec.sourceCommit`; install and release creation verify both images before creating authority or a release |
 | `spec.nodeSelector` | Smallest labels selecting all intended Nodes and no others | Review `kubectl get nodes -l '<selector>'` |
 | `spec.providerLabel` | Canonical provider label | Must remain `unbounded-cloud.io/site` |
 | `spec.expectedGPUCount` | GPUs per selected worker | Must remain `8` |
@@ -96,8 +97,8 @@ Replace every placeholder.
 | `spec.observability.grafanaDomain` | Grafana HTTPS origin | Selected before installation; do not include a path |
 | `spec.observability.metricsOverlay` | Prometheus remote-write Kustomize overlay | Must contain the endpoint, credential reference, and exact cluster label |
 | `spec.execution.ssh` | Jumpbox host, port, identity file, and optional existing control socket | Required only when the API is not directly reachable |
-| `spec.images.controller` | Immutable controller image | Must use `@sha256:<digest>` and match `spec.sourceCommit` |
-| `spec.images.adapter` | Immutable adapter image | Must use `@sha256:<digest>` and match `spec.sourceCommit` |
+| `spec.images.controller` | Immutable controller image | Must use `@sha256:<digest>` and match the effective controller source commit |
+| `spec.images.adapter` | Immutable adapter image | Must use `@sha256:<digest>` and match the effective adapter source commit |
 
 When `spec.execution.ssh` is configured, rendering and digest calculation stay
 local. The lifecycle sends manifests over standard input and runs only

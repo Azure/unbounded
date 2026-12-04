@@ -176,6 +176,16 @@ kube_delete_directory() {
   done
 }
 
+load_image_source_commits() {
+  SOURCE_COMMIT="$(jq -r '.spec.sourceCommit // ""' "${CONFIG_JSON}")"
+  CONTROLLER_SOURCE_COMMIT="$(
+    jq -r '.spec.imageSourceCommits.controller // .spec.sourceCommit // ""' "${CONFIG_JSON}"
+  )"
+  ADAPTER_SOURCE_COMMIT="$(
+    jq -r '.spec.imageSourceCommits.adapter // .spec.sourceCommit // ""' "${CONFIG_JSON}"
+  )"
+}
+
 load_config() {
   local config_path="$1"
 
@@ -195,7 +205,7 @@ load_config() {
   CONTEXT="$(jq -r '.spec.context // ""' "${CONFIG_JSON}")"
   CLUSTER="$(jq -r '.spec.cluster // ""' "${CONFIG_JSON}")"
   ENVIRONMENT="$(jq -r '.spec.environment // ""' "${CONFIG_JSON}")"
-  SOURCE_COMMIT="$(jq -r '.spec.sourceCommit // ""' "${CONFIG_JSON}")"
+  load_image_source_commits
   EXPECTED_NODES=0
   EXPECTED_GPUS="$(jq -r '.spec.expectedGPUCount // 0' "${CONFIG_JSON}")"
   PROVIDER_LABEL="$(jq -r '.spec.providerLabel // ""' "${CONFIG_JSON}")"
@@ -256,6 +266,24 @@ reject_placeholder() {
   [[ "${value}" != *replace-with* ]] || fail "${name} still contains a placeholder"
 }
 
+validate_source_commit() {
+  local name="$1"
+  local value="$2"
+
+  [[ "${value}" =~ ^[0-9a-f]{40}$ ]] ||
+    fail "${name} must be an exact 40-character source commit"
+}
+
+validate_image_source_commits() {
+  validate_source_commit "spec.sourceCommit" "${SOURCE_COMMIT}"
+  validate_source_commit \
+    "spec.imageSourceCommits.controller" \
+    "${CONTROLLER_SOURCE_COMMIT}"
+  validate_source_commit \
+    "spec.imageSourceCommits.adapter" \
+    "${ADAPTER_SOURCE_COMMIT}"
+}
+
 preflight_config() {
   reject_placeholder "spec.context" "${CONTEXT}"
   reject_placeholder "spec.cluster" "${CLUSTER}"
@@ -271,8 +299,7 @@ preflight_config() {
     fail "spec.cluster must be the actual cluster identifier"
   [[ "${EXPECTED_GPUS}" == "8" ]] ||
     fail "spec.expectedGPUCount must be exactly 8"
-  [[ "${SOURCE_COMMIT}" =~ ^[0-9a-f]{40}$ ]] ||
-    fail "spec.sourceCommit must be the exact 40-character controller image commit"
+  validate_image_source_commits
   [[ "${PROVIDER_LABEL}" == "unbounded-cloud.io/site" ]] ||
     fail "spec.providerLabel must be unbounded-cloud.io/site"
   [[ -n "${SELECTOR}" ]] || fail "spec.nodeSelector must not be empty"
@@ -522,7 +549,7 @@ render_signal_phase() {
   if [[ "${phase}" == "authority" ]]; then
     authority_enabled=true
     hard_abort=false
-    source_commit="${SOURCE_COMMIT}"
+    source_commit="${CONTROLLER_SOURCE_COMMIT}"
     static_package_digest="$(cat "${WORK_DIR}/static-package-digest")"
     baseline_profile_uid="$(jq -r '.uid' "${WORK_DIR}/baseline-profile.json")"
     authority_name="project-signal-execution-authority-${source_commit:0:12}-${static_package_digest#sha256:}"
@@ -592,9 +619,10 @@ install_signal_runtime() {
     deployment/project-signal-controller --timeout=10m
 }
 
-verify_controller_source_commit_value() {
-  local expected="$1"
-  local version="$2"
+verify_image_source_commit_value() {
+  local image_name="$1"
+  local expected="$2"
+  local version="$3"
   local actual
 
   actual="$(
@@ -603,22 +631,46 @@ verify_controller_source_commit_value() {
       tail -1 || true
   )"
   [[ -n "${actual}" ]] ||
-    fail "controller image did not report an exact source commit"
+    fail "${image_name} image did not report an exact source commit"
   [[ "${actual}" == "${expected}" ]] ||
-    fail "controller image source commit ${actual} does not match spec.sourceCommit ${expected}"
+    fail "${image_name} image source commit ${actual} does not match expected ${expected}"
+}
+
+verify_controller_source_commit_value() {
+  verify_image_source_commit_value "controller" "$1" "$2"
+}
+
+verify_adapter_source_commit_value() {
+  verify_image_source_commit_value "adapter" "$1" "$2"
 }
 
 verify_controller_source_commit() {
   local version
 
   version="$(
-    kube -n "${namespace}" logs deployment/project-signal-controller \
-      --since=10m --tail=200 |
-      jq -r \
-        'select(.msg == "starting Project Signal controller") | .version // empty' |
-      tail -1
+    kube -n "${namespace}" exec deployment/project-signal-controller \
+      -- /project-signal-controller --version
   )"
-  verify_controller_source_commit_value "${SOURCE_COMMIT}" "${version}"
+  verify_controller_source_commit_value "${CONTROLLER_SOURCE_COMMIT}" "${version}"
+}
+
+verify_adapter_source_commit() {
+  local adapter_image pod_name version
+
+  adapter_image="$(config_value '.spec.images.adapter')"
+  pod_name="project-signal-adapter-provenance-${ADAPTER_SOURCE_COMMIT:0:12}"
+  kube -n "${namespace}" delete pod "${pod_name}" --ignore-not-found --wait=true >/dev/null
+  version="$(
+    kube -n "${namespace}" run "${pod_name}" \
+      --image="${adapter_image}" \
+      --image-pull-policy=IfNotPresent \
+      --restart=Never \
+      --rm \
+      --attach \
+      --pod-running-timeout=2m \
+      --command -- /project-signal-adapter --version
+  )"
+  verify_adapter_source_commit_value "${ADAPTER_SOURCE_COMMIT}" "${version}"
 }
 
 approve_test_manifest() {
@@ -930,6 +982,7 @@ install_all() {
   install_argo
   install_signal_runtime
   verify_controller_source_commit
+  verify_adapter_source_commit
   install_execution_authority
   install_catalog
   install_metrics
@@ -991,6 +1044,9 @@ create_certification_release() {
   local runner_images='[]'
   local suites='[]'
 
+  verify_controller_source_commit
+  verify_adapter_source_commit
+
   package_digest="$(
     python3 - "${package}" <<'PY'
 import hashlib
@@ -1000,7 +1056,7 @@ import sys
 print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())
 PY
   )"
-  release_name="project-signal-${INSTALLATION}-${mode}-${SOURCE_COMMIT:0:12}-${package_digest:0:12}"
+  release_name="project-signal-${INSTALLATION}-${mode}-${CONTROLLER_SOURCE_COMMIT:0:12}-${package_digest:0:12}"
   release_name="${release_name:0:253}"
   controller_image="$(config_value '.spec.images.controller')"
   adapter_image="$(config_value '.spec.images.adapter')"
@@ -1088,7 +1144,7 @@ PY
 
   jq -n \
     --arg name "${release_name}" \
-    --arg sourceCommit "${SOURCE_COMMIT}" \
+    --arg sourceCommit "${CONTROLLER_SOURCE_COMMIT}" \
     --arg staticPackageDigest "${static_package_digest}" \
     --arg authorityNamespace "${authority_namespace}" \
     --arg authorityName "${authority_name}" \

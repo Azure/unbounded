@@ -158,6 +158,8 @@ func TestProviderCertificationRunbookDocumentsCompleteLifecycle(t *testing.T) {
 		"spec.cluster",
 		"spec.environment",
 		"spec.sourceCommit",
+		"spec.imageSourceCommits.controller",
+		"spec.imageSourceCommits.adapter",
 		"spec.nodeSelector",
 		"spec.providerLabel",
 		"spec.expectedGPUCount",
@@ -491,9 +493,9 @@ func TestProviderCertificationVerifiesControllerSourceCommit(t *testing.T) {
 
 	if !strings.Contains(
 		string(source),
-		"install_signal_runtime\n  verify_controller_source_commit\n  install_execution_authority",
+		"install_signal_runtime\n  verify_controller_source_commit\n  verify_adapter_source_commit\n  install_execution_authority",
 	) {
-		t.Fatal("install does not verify controller provenance before creating execution authority")
+		t.Fatal("install does not verify image provenance before creating execution authority")
 	}
 
 	expected := strings.Repeat("a", 40)
@@ -529,7 +531,7 @@ func TestProviderCertificationVerifiesControllerSourceCommit(t *testing.T) {
 		t.Fatalf("source commit mismatch was accepted:\n%s", output)
 	}
 
-	if !strings.Contains(string(output), "does not match spec.sourceCommit") {
+	if !strings.Contains(string(output), "does not match expected") {
 		t.Fatalf("source commit mismatch does not explain the authoritative values:\n%s", output)
 	}
 
@@ -551,6 +553,157 @@ func TestProviderCertificationVerifiesControllerSourceCommit(t *testing.T) {
 
 	if !strings.Contains(string(output), "did not report an exact source commit") {
 		t.Fatalf("missing controller source commit failure is unclear:\n%s", output)
+	}
+}
+
+func TestProviderCertificationMixedImageSourceCommits(t *testing.T) {
+	t.Parallel()
+
+	repoRoot, err := filepath.Abs("../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	script := filepath.Join(
+		repoRoot,
+		"hack/agent/skills/project-signal-provider-certification/scripts/project-signal-certification.sh",
+	)
+	defaultCommit := strings.Repeat("a", 40)
+	controllerCommit := strings.Repeat("b", 40)
+	configPath := filepath.Join(t.TempDir(), "config.json")
+	config := map[string]any{
+		"spec": map[string]any{
+			"sourceCommit": defaultCommit,
+			"imageSourceCommits": map[string]any{
+				"controller": controllerCommit,
+			},
+			"images": map[string]any{
+				"adapter": "example.invalid/adapter@sha256:" + strings.Repeat("c", 64),
+			},
+		},
+	}
+	configJSON, err := json.Marshal(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(configPath, configJSON, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	command := exec.Command(
+		"bash",
+		"-c",
+		`PROJECT_SIGNAL_LIB_ONLY=true source "$1"
+CONFIG_JSON="$2"
+load_image_source_commits
+validate_image_source_commits
+kube() {
+  case "$*" in
+    *"exec deployment/project-signal-controller -- /project-signal-controller --version"*)
+      printf 'project-signal-controller version dev (commit: %s)\n' "${CONTROLLER_SOURCE_COMMIT}"
+      ;;
+    *"delete pod project-signal-adapter-provenance-"*)
+      ;;
+    *"run project-signal-adapter-provenance-"*)
+      printf 'project-signal-adapter version dev (commit: %s)\n' "${ADAPTER_SOURCE_COMMIT}"
+      ;;
+    *)
+      printf 'unexpected kube invocation: %s\n' "$*" >&2
+      return 1
+      ;;
+  esac
+}
+verify_controller_source_commit
+verify_adapter_source_commit
+printf 'controller=%s\nadapter=%s\n' "${CONTROLLER_SOURCE_COMMIT}" "${ADAPTER_SOURCE_COMMIT}"`,
+		"provider-mixed-provenance-test",
+		script,
+		configPath,
+	)
+	command.Dir = repoRoot
+
+	output, err := command.CombinedOutput()
+	if err != nil {
+		t.Fatalf("verify mixed image source commits: %v\n%s", err, output)
+	}
+	if string(output) != "controller="+controllerCommit+"\nadapter="+defaultCommit+"\n" {
+		t.Fatalf("unexpected effective image source commits:\n%s", output)
+	}
+
+	source, err := os.ReadFile(script)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, required := range []string{
+		`source_commit="${CONTROLLER_SOURCE_COMMIT}"`,
+		`release_name="project-signal-${INSTALLATION}-${mode}-${CONTROLLER_SOURCE_COMMIT:0:12}-${package_digest:0:12}"`,
+		`--arg sourceCommit "${CONTROLLER_SOURCE_COMMIT}"`,
+	} {
+		if !strings.Contains(string(source), required) {
+			t.Fatalf("mixed image source commit propagation is missing %q", required)
+		}
+	}
+
+	releaseStart := strings.Index(string(source), "create_certification_release()")
+	releaseEnd := strings.Index(string(source), "\napply_profile_and_policy()")
+	if releaseStart == -1 || releaseEnd == -1 || releaseEnd <= releaseStart {
+		t.Fatal("CertificationRelease function boundaries not found")
+	}
+	releaseSource := string(source)[releaseStart:releaseEnd]
+	if !strings.Contains(
+		releaseSource,
+		"verify_controller_source_commit\n  verify_adapter_source_commit",
+	) {
+		t.Fatal("CertificationRelease creation does not reverify both image source commits")
+	}
+
+	for _, test := range []struct {
+		name  string
+		field string
+	}{
+		{name: "controller", field: "controller"},
+		{name: "adapter", field: "adapter"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			invalidConfig := map[string]any{
+				"spec": map[string]any{
+					"sourceCommit": defaultCommit,
+					"imageSourceCommits": map[string]any{
+						test.field: "not-a-commit",
+					},
+				},
+			}
+			invalidJSON, marshalErr := json.Marshal(invalidConfig)
+			if marshalErr != nil {
+				t.Fatal(marshalErr)
+			}
+			invalidPath := filepath.Join(t.TempDir(), "config.json")
+			if writeErr := os.WriteFile(invalidPath, invalidJSON, 0o600); writeErr != nil {
+				t.Fatal(writeErr)
+			}
+
+			invalid := exec.Command(
+				"bash",
+				"-c",
+				`PROJECT_SIGNAL_LIB_ONLY=true source "$1"
+CONFIG_JSON="$2"
+load_image_source_commits
+validate_image_source_commits`,
+				"provider-invalid-provenance-test",
+				script,
+				invalidPath,
+			)
+			invalid.Dir = repoRoot
+
+			invalidOutput, invalidErr := invalid.CombinedOutput()
+			if invalidErr == nil {
+				t.Fatalf("invalid %s source commit was accepted:\n%s", test.field, invalidOutput)
+			}
+			expected := "spec.imageSourceCommits." + test.field
+			if !strings.Contains(string(invalidOutput), expected) {
+				t.Fatalf("invalid %s source commit failure does not name %s:\n%s", test.field, expected, invalidOutput)
+			}
+		})
 	}
 }
 
@@ -1034,8 +1187,8 @@ func TestProviderCertificationAuthorityUsesImageSourceCommit(t *testing.T) {
 	}
 
 	authority := string(script)[authorityStart : authorityStart+authorityEnd]
-	if !strings.Contains(authority, `source_commit="${SOURCE_COMMIT}"`) {
-		t.Fatal("execution authority does not use the source commit embedded in the images")
+	if !strings.Contains(authority, `source_commit="${CONTROLLER_SOURCE_COMMIT}"`) {
+		t.Fatal("execution authority does not use the controller image source commit")
 	}
 
 	if strings.Contains(authority, "git -C") {
