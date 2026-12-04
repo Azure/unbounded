@@ -46,6 +46,7 @@ func (r *RunRetentionReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	}
 
 	return ctrl.NewControllerManagedBy(mgr).
+		Named("run-retention").
 		For(&signalv1.CertificationRun{}).
 		Watches(
 			&signalv1.NodeCertification{},
@@ -214,6 +215,7 @@ func (r *CampaignRetentionReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	}
 
 	return ctrl.NewControllerManagedBy(mgr).
+		Named("campaign-retention").
 		For(&signalv1.CertificationCampaign{}).
 		WithOptions(controller.Options{MaxConcurrentReconciles: 1}).
 		Complete(r)
