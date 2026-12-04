@@ -1031,12 +1031,37 @@ render_run_package() {
   create_certification_release "${mode}" "${package}"
 }
 
+certification_release_name() {
+  local installation="$1"
+  local mode="$2"
+  local digest max_prefix_length prefix
+
+  digest="$(
+    python3 -c '
+import hashlib
+import json
+import sys
+
+spec = json.load(sys.stdin)
+canonical = json.dumps(spec, sort_keys=True, separators=(",", ":")).encode()
+print(hashlib.sha256(canonical).hexdigest())
+'
+  )"
+  prefix="project-signal-${installation}-${mode}"
+  max_prefix_length=$((253 - 1 - ${#digest}))
+  prefix="${prefix:0:${max_prefix_length}}"
+  while [[ "${prefix}" == *- ]]; do
+    prefix="${prefix%-}"
+  done
+  printf '%s-%s\n' "${prefix}" "${digest}"
+}
+
 create_certification_release() {
   local mode="$1"
   local package="$2"
   local release="${WORK_DIR}/certification-release-${mode}.yaml"
-  local release_name
-  local adapter_image authority_name container_image controller_image package_digest
+  local release_name release_spec
+  local adapter_image authority_name container_image controller_image
   local runner_image static_package_digest
   local suite_name test_name workflow_digest
   local approvals='[]'
@@ -1047,17 +1072,6 @@ create_certification_release() {
   verify_controller_source_commit
   verify_adapter_source_commit
 
-  package_digest="$(
-    python3 - "${package}" <<'PY'
-import hashlib
-import pathlib
-import sys
-
-print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())
-PY
-  )"
-  release_name="project-signal-${INSTALLATION}-${mode}-${CONTROLLER_SOURCE_COMMIT:0:12}-${package_digest:0:12}"
-  release_name="${release_name:0:253}"
   controller_image="$(config_value '.spec.images.controller')"
   adapter_image="$(config_value '.spec.images.adapter')"
   runner_image="$(
@@ -1142,8 +1156,8 @@ PY
     )"
   done
 
-  jq -n \
-    --arg name "${release_name}" \
+  release_spec="$(
+    jq -cn \
     --arg sourceCommit "${CONTROLLER_SOURCE_COMMIT}" \
     --arg staticPackageDigest "${static_package_digest}" \
     --arg authorityNamespace "${authority_namespace}" \
@@ -1156,27 +1170,35 @@ PY
     --argjson suites "${suites}" \
     --argjson approvals "${approvals}" \
     '{
+      sourceCommit:$sourceCommit,
+      staticPackageDigest:$staticPackageDigest,
+      authority:{namespace:$authorityNamespace,name:$authorityName},
+      provenance:{
+        controllerImage:$controllerImage,
+        adapterImage:$adapterImage,
+        workflowTemplateDigest:$workflowTemplateDigest,
+        runnerImages:$runnerImages,
+        resolverImages:$resolverImages
+      },
+      suites:$suites,
+      approvals:$approvals,
+      retention:{
+        unreferencedRunTTL:"168h",
+        completedCampaignTTL:"168h"
+      }
+    }'
+  )"
+  release_name="$(
+    certification_release_name "${INSTALLATION}" "${mode}" <<<"${release_spec}"
+  )"
+  jq -n \
+    --arg name "${release_name}" \
+    --argjson spec "${release_spec}" \
+    '{
       apiVersion:"signal.unbounded-cloud.io/v1alpha1",
       kind:"CertificationRelease",
       metadata:{name:$name},
-      spec:{
-        sourceCommit:$sourceCommit,
-        staticPackageDigest:$staticPackageDigest,
-        authority:{namespace:$authorityNamespace,name:$authorityName},
-        provenance:{
-          controllerImage:$controllerImage,
-          adapterImage:$adapterImage,
-          workflowTemplateDigest:$workflowTemplateDigest,
-          runnerImages:$runnerImages,
-          resolverImages:$resolverImages
-        },
-        suites:$suites,
-        approvals:$approvals,
-        retention:{
-          unreferencedRunTTL:"168h",
-          completedCampaignTTL:"168h"
-        }
-      }
+      spec:$spec
     }' | yq -P >"${release}"
   kube_apply_file "${release}"
   kube wait --for=condition=Ready "certificationrelease/${release_name}" --timeout=2m

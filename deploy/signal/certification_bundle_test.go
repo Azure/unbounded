@@ -4,6 +4,7 @@
 package signal
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -636,7 +637,6 @@ printf 'controller=%s\nadapter=%s\n' "${CONTROLLER_SOURCE_COMMIT}" "${ADAPTER_SO
 	}
 	for _, required := range []string{
 		`source_commit="${CONTROLLER_SOURCE_COMMIT}"`,
-		`release_name="project-signal-${INSTALLATION}-${mode}-${CONTROLLER_SOURCE_COMMIT:0:12}-${package_digest:0:12}"`,
 		`--arg sourceCommit "${CONTROLLER_SOURCE_COMMIT}"`,
 	} {
 		if !strings.Contains(string(source), required) {
@@ -704,6 +704,98 @@ validate_image_source_commits`,
 				t.Fatalf("invalid %s source commit failure does not name %s:\n%s", test.field, expected, invalidOutput)
 			}
 		})
+	}
+}
+
+func TestProviderCertificationReleaseNameIncludesImmutableSpec(t *testing.T) {
+	t.Parallel()
+
+	repoRoot, err := filepath.Abs("../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	script := filepath.Join(
+		repoRoot,
+		"hack/agent/skills/project-signal-provider-certification/scripts/project-signal-certification.sh",
+	)
+	baseSpec := map[string]any{
+		"sourceCommit":        strings.Repeat("a", 40),
+		"staticPackageDigest": "sha256:" + strings.Repeat("b", 64),
+		"authority": map[string]any{
+			"namespace": "project-signal-authority",
+			"name":      "project-signal-execution-authority",
+		},
+		"provenance": map[string]any{
+			"controllerImage":        "example.invalid/controller@sha256:" + strings.Repeat("c", 64),
+			"adapterImage":           "example.invalid/adapter@sha256:" + strings.Repeat("d", 64),
+			"workflowTemplateDigest": "sha256:" + strings.Repeat("e", 64),
+			"runnerImages":           []string{"example.invalid/runner@sha256:" + strings.Repeat("f", 64)},
+			"resolverImages":         []string{},
+		},
+		"suites":    []any{},
+		"approvals": []any{},
+		"retention": map[string]any{
+			"unreferencedRunTTL":   "168h",
+			"completedCampaignTTL": "168h",
+		},
+	}
+	baseJSON, err := json.Marshal(baseSpec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var formatted bytes.Buffer
+	if err := json.Indent(&formatted, baseJSON, "", "  "); err != nil {
+		t.Fatal(err)
+	}
+
+	changedSpec := map[string]any{}
+	if err := json.Unmarshal(baseJSON, &changedSpec); err != nil {
+		t.Fatal(err)
+	}
+	provenance := changedSpec["provenance"].(map[string]any)
+	provenance["adapterImage"] = "example.invalid/adapter@sha256:" + strings.Repeat("1", 64)
+	changedJSON, err := json.Marshal(changedSpec)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	command := exec.Command(
+		"bash",
+		"-c",
+		`PROJECT_SIGNAL_LIB_ONLY=true source "$1"
+printf '%s' "$2" | certification_release_name provider full
+printf '%s' "$3" | certification_release_name provider full
+printf '%s' "$4" | certification_release_name provider full`,
+		"provider-release-name-test",
+		script,
+		string(baseJSON),
+		formatted.String(),
+		string(changedJSON),
+	)
+	command.Dir = repoRoot
+
+	output, err := command.CombinedOutput()
+	if err != nil {
+		t.Fatalf("derive CertificationRelease names: %v\n%s", err, output)
+	}
+	names := strings.Fields(string(output))
+	if len(names) != 3 {
+		t.Fatalf("expected three release names, got %d:\n%s", len(names), output)
+	}
+	if names[0] != names[1] {
+		t.Fatalf("identical immutable specs produced different names: %q != %q", names[0], names[1])
+	}
+	if names[0] == names[2] {
+		t.Fatalf("adapter-only provenance change reused release name %q", names[0])
+	}
+	for _, name := range names {
+		if len(name) > 253 {
+			t.Fatalf("release name exceeds Kubernetes limit: %d", len(name))
+		}
+		if !strings.HasPrefix(name, "project-signal-provider-full-") {
+			t.Fatalf("release name has unexpected prefix: %q", name)
+		}
 	}
 }
 
