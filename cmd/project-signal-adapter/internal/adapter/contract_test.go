@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -88,13 +89,24 @@ func TestPersistResultCreatesControllerContractConfigMap(t *testing.T) {
 	workflow.SetUID(types.UID("workflow-uid"))
 
 	run := certificationRun()
+	run.Generation = 3
+	run.ResourceVersion = "17"
 
 	runContent, err := runtime.DefaultUnstructuredConverter.ToUnstructured(run)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	kubernetesClient := kubernetesfake.NewSimpleClientset()
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "adapter",
+			Namespace: request.Namespace,
+			UID:       "adapter-pod-uid",
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	kubernetesClient := kubernetesfake.NewSimpleClientset(pod)
+
 	runner := Runner{
 		Dynamic: dynamicfake.NewSimpleDynamicClient(
 			runtime.NewScheme(),
@@ -103,6 +115,18 @@ func TestPersistResultCreatesControllerContractConfigMap(t *testing.T) {
 		),
 		Kubernetes: kubernetesClient,
 	}
+	if err := runner.AcquirePublicationClaim(
+		t.Context(),
+		request.Namespace,
+		request.ResultConfigMap,
+		request.WorkflowName,
+		request.RunName,
+		pod.Name,
+		pod.UID,
+	); err != nil {
+		t.Fatal(err)
+	}
+
 	check := *run.Spec.Checks[1].DeepCopy()
 	check.ID = "R02"
 	check.Order = 1
@@ -169,6 +193,10 @@ func TestPersistResultCreatesControllerContractConfigMap(t *testing.T) {
 		result.Annotations[resultCheckIDAnnotation] != string(check.ID) ||
 		result.Annotations[resultCheckOrderAnnotation] != "1" ||
 		result.Annotations[resultPlanDigestAnnotation] != run.Spec.PlanDigest ||
+		result.Annotations[publicationOwnerPodUIDAnnotation] != string(pod.UID) ||
+		result.Annotations[publicationRunGenerationAnnotation] != "3" ||
+		result.Annotations[publicationRunResourceVersionAnnotation] != "17" ||
+		result.Annotations[publicationWorkflowUIDAnnotation] != string(workflow.GetUID()) ||
 		result.Labels[runLabel] != request.RunName {
 		t.Fatalf("unexpected result identity metadata: labels=%v annotations=%v", result.Labels, result.Annotations)
 	}

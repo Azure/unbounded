@@ -198,6 +198,9 @@ type InvocationResultEnvelope struct {
 	// +listType=map
 	// +listMapKey=name
 	Artifacts []ResultArtifactReference `json:"artifacts,omitempty"`
-	Activity  WorkloadActivitySummary   `json:"activity,omitempty"`
-	Cleanup   InvocationCleanupResult   `json:"cleanup"`
+	// TerminalEvidence is a bounded sanitized diagnostic projection. Protected
+	// raw artifacts remain referenced by digest rather than copied here.
+	TerminalEvidence *TerminalInvocationEvidence `json:"terminalEvidence,omitempty"`
+	Activity         WorkloadActivitySummary     `json:"activity,omitempty"`
+	Cleanup          InvocationCleanupResult     `json:"cleanup"`
 }

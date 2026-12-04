@@ -58,6 +58,35 @@ spec:
                 description: Campaign identifies the optional bounded campaign that
                   requested this Run.
                 properties:
+                  intent:
+                    description: |-
+                      RunIntent distinguishes a qualification Run from a non-certifying smoke
+                      while requiring both to traverse the same controller and adapter path.
+                    properties:
+                      executionPath:
+                        enum:
+                        - Exact
+                        type: string
+                      purpose:
+                        enum:
+                        - Certification
+                        - Smoke
+                        type: string
+                      qualificationEligible:
+                        type: boolean
+                    required:
+                    - executionPath
+                    - purpose
+                    - qualificationEligible
+                    type: object
+                    x-kubernetes-validations:
+                    - message: Runs must use the exact controller and adapter execution
+                        path
+                      rule: self.executionPath == 'Exact'
+                    - message: smoke Runs must not grant qualification credit
+                      rule: self.purpose != 'Smoke' || !self.qualificationEligible
+                    - message: certification Runs must be qualification eligible
+                      rule: self.purpose != 'Certification' || self.qualificationEligible
                   name:
                     type: string
                   sequence:
@@ -612,6 +641,34 @@ spec:
                 - message: environment resource claims must not exceed 16 entries
                   rule: '!has(self.resources) || !has(self.resources.claims) || size(self.resources.claims)
                     <= 16'
+              intent:
+                description: Intent distinguishes an exact-path non-certifying smoke
+                  from a qualification Run.
+                properties:
+                  executionPath:
+                    enum:
+                    - Exact
+                    type: string
+                  purpose:
+                    enum:
+                    - Certification
+                    - Smoke
+                    type: string
+                  qualificationEligible:
+                    type: boolean
+                required:
+                - executionPath
+                - purpose
+                - qualificationEligible
+                type: object
+                x-kubernetes-validations:
+                - message: Runs must use the exact controller and adapter execution
+                    path
+                  rule: self.executionPath == 'Exact'
+                - message: smoke Runs must not grant qualification credit
+                  rule: self.purpose != 'Smoke' || !self.qualificationEligible
+                - message: certification Runs must be qualification eligible
+                  rule: self.purpose != 'Certification' || self.qualificationEligible
               participants:
                 items:
                   properties:
@@ -1998,6 +2055,9 @@ spec:
             - message: planProvenance is immutable
               rule: has(self.planProvenance) == has(oldSelf.planProvenance) && (!has(self.planProvenance)
                 || self.planProvenance == oldSelf.planProvenance)
+            - message: intent is immutable
+              rule: has(self.intent) == has(oldSelf.intent) && (!has(self.intent)
+                || self.intent == oldSelf.intent)
             - message: participants must use unique nodeName values
               rule: self.participants.all(x, self.participants.filter(y, y.nodeName
                 == x.nodeName).size() == 1)
@@ -2623,6 +2683,29 @@ spec:
                                     - Inconclusive
                                     - Canceled
                                     type: string
+                                  protectedArtifacts:
+                                    items:
+                                      properties:
+                                        digest:
+                                          pattern: ^sha256:[0-9a-f]{64}$
+                                          type: string
+                                        name:
+                                          maxLength: 63
+                                          minLength: 1
+                                          type: string
+                                        uri:
+                                          maxLength: 2048
+                                          type: string
+                                      required:
+                                      - digest
+                                      - name
+                                      - uri
+                                      type: object
+                                    maxItems: 16
+                                    type: array
+                                    x-kubernetes-list-map-keys:
+                                    - name
+                                    x-kubernetes-list-type: map
                                   reasonCode:
                                     enum:
                                     - Completed
@@ -2638,6 +2721,125 @@ spec:
                                   startedAt:
                                     format: date-time
                                     type: string
+                                  terminalEvidence:
+                                    properties:
+                                      byteCount:
+                                        format: int64
+                                        minimum: 0
+                                        type: integer
+                                      command:
+                                        items:
+                                          maxLength: 256
+                                          type: string
+                                        maxItems: 32
+                                        type: array
+                                        x-kubernetes-list-type: atomic
+                                      deviceCoverage:
+                                        items:
+                                          properties:
+                                            coveredDevices:
+                                              items:
+                                                maxLength: 128
+                                                type: string
+                                              maxItems: 64
+                                              type: array
+                                              x-kubernetes-list-type: set
+                                            participantIndex:
+                                              format: int32
+                                              maximum: 7
+                                              minimum: 0
+                                              type: integer
+                                            visibleDevices:
+                                              description: Device identities are sanitized
+                                                adapter-owned indexes, never raw GPU
+                                                UUIDs.
+                                              items:
+                                                maxLength: 128
+                                                type: string
+                                              maxItems: 64
+                                              type: array
+                                              x-kubernetes-list-type: set
+                                          required:
+                                          - participantIndex
+                                          type: object
+                                        maxItems: 8
+                                        type: array
+                                        x-kubernetes-list-map-keys:
+                                        - participantIndex
+                                        x-kubernetes-list-type: map
+                                      exitCode:
+                                        format: int32
+                                        type: integer
+                                      invocationID:
+                                        maxLength: 128
+                                        minLength: 1
+                                        type: string
+                                      lineCount:
+                                        format: int32
+                                        minimum: 0
+                                        type: integer
+                                      parsedRows:
+                                        items:
+                                          properties:
+                                            key:
+                                              maxLength: 63
+                                              minLength: 1
+                                              type: string
+                                            value:
+                                              maxLength: 256
+                                              type: string
+                                          required:
+                                          - key
+                                          - value
+                                          type: object
+                                        maxItems: 16
+                                        type: array
+                                        x-kubernetes-list-map-keys:
+                                        - key
+                                        x-kubernetes-list-type: map
+                                      protectedArtifacts:
+                                        description: ProtectedArtifacts reference
+                                          access-controlled evidence without copying
+                                          its content.
+                                        items:
+                                          properties:
+                                            digest:
+                                              pattern: ^sha256:[0-9a-f]{64}$
+                                              type: string
+                                            name:
+                                              maxLength: 63
+                                              minLength: 1
+                                              type: string
+                                            uri:
+                                              maxLength: 2048
+                                              type: string
+                                          required:
+                                          - digest
+                                          - name
+                                          - uri
+                                          type: object
+                                        maxItems: 16
+                                        type: array
+                                        x-kubernetes-list-map-keys:
+                                        - name
+                                        x-kubernetes-list-type: map
+                                      rawDigest:
+                                        pattern: ^sha256:[0-9a-f]{64}$
+                                        type: string
+                                      redactedHead:
+                                        maxLength: 512
+                                        type: string
+                                      redactedTail:
+                                        maxLength: 512
+                                        type: string
+                                      truncated:
+                                        type: boolean
+                                    required:
+                                    - byteCount
+                                    - invocationID
+                                    - lineCount
+                                    - rawDigest
+                                    type: object
                                 required:
                                 - digest
                                 - finishedAt
@@ -3007,6 +3209,215 @@ spec:
                 - message: evidence identity is write-once
                   rule: '!has(oldSelf.identity) || (has(self.identity) && self.identity
                     == oldSelf.identity)'
+              lifecycle:
+                description: Lifecycle is the controller-owned acceptance projection
+                  consumed by CLI and metrics.
+                properties:
+                  blocker:
+                    enum:
+                    - None
+                    - Admission
+                    - Ownership
+                    - Execution
+                    - Evidence
+                    - Cleanup
+                    - Release
+                    type: string
+                  closedReason:
+                    enum:
+                    - None
+                    - Passed
+                    - RequiredStageFailed
+                    - WorkflowFailed
+                    - Canceled
+                    - ParticipantOwnershipLost
+                    - InvalidExecutionPlan
+                    - EvidenceInvalid
+                    - InfrastructureFailure
+                    type: string
+                  currentStage:
+                    type: string
+                  currentStageIndex:
+                    format: int32
+                    minimum: 0
+                    type: integer
+                  currentStageTotal:
+                    format: int32
+                    minimum: 0
+                    type: integer
+                  finishedAt:
+                    format: date-time
+                    type: string
+                  stage:
+                    enum:
+                    - Pending
+                    - Executing
+                    - PublishingEvidence
+                    - Cleaning
+                    - Held
+                    - Released
+                    - Blocked
+                    type: string
+                  startedAt:
+                    format: date-time
+                    type: string
+                  terminalEvidence:
+                    properties:
+                      invocations:
+                        items:
+                          properties:
+                            byteCount:
+                              format: int64
+                              minimum: 0
+                              type: integer
+                            command:
+                              items:
+                                maxLength: 256
+                                type: string
+                              maxItems: 32
+                              type: array
+                              x-kubernetes-list-type: atomic
+                            deviceCoverage:
+                              items:
+                                properties:
+                                  coveredDevices:
+                                    items:
+                                      maxLength: 128
+                                      type: string
+                                    maxItems: 64
+                                    type: array
+                                    x-kubernetes-list-type: set
+                                  participantIndex:
+                                    format: int32
+                                    maximum: 7
+                                    minimum: 0
+                                    type: integer
+                                  visibleDevices:
+                                    description: Device identities are sanitized adapter-owned
+                                      indexes, never raw GPU UUIDs.
+                                    items:
+                                      maxLength: 128
+                                      type: string
+                                    maxItems: 64
+                                    type: array
+                                    x-kubernetes-list-type: set
+                                required:
+                                - participantIndex
+                                type: object
+                              maxItems: 8
+                              type: array
+                              x-kubernetes-list-map-keys:
+                              - participantIndex
+                              x-kubernetes-list-type: map
+                            exitCode:
+                              format: int32
+                              type: integer
+                            invocationID:
+                              maxLength: 128
+                              minLength: 1
+                              type: string
+                            lineCount:
+                              format: int32
+                              minimum: 0
+                              type: integer
+                            parsedRows:
+                              items:
+                                properties:
+                                  key:
+                                    maxLength: 63
+                                    minLength: 1
+                                    type: string
+                                  value:
+                                    maxLength: 256
+                                    type: string
+                                required:
+                                - key
+                                - value
+                                type: object
+                              maxItems: 16
+                              type: array
+                              x-kubernetes-list-map-keys:
+                              - key
+                              x-kubernetes-list-type: map
+                            protectedArtifacts:
+                              description: ProtectedArtifacts reference access-controlled
+                                evidence without copying its content.
+                              items:
+                                properties:
+                                  digest:
+                                    pattern: ^sha256:[0-9a-f]{64}$
+                                    type: string
+                                  name:
+                                    maxLength: 63
+                                    minLength: 1
+                                    type: string
+                                  uri:
+                                    maxLength: 2048
+                                    type: string
+                                required:
+                                - digest
+                                - name
+                                - uri
+                                type: object
+                              maxItems: 16
+                              type: array
+                              x-kubernetes-list-map-keys:
+                              - name
+                              x-kubernetes-list-type: map
+                            rawDigest:
+                              pattern: ^sha256:[0-9a-f]{64}$
+                              type: string
+                            redactedHead:
+                              maxLength: 512
+                              type: string
+                            redactedTail:
+                              maxLength: 512
+                              type: string
+                            truncated:
+                              type: boolean
+                          required:
+                          - byteCount
+                          - invocationID
+                          - lineCount
+                          - rawDigest
+                          type: object
+                        maxItems: 8
+                        type: array
+                        x-kubernetes-list-map-keys:
+                        - invocationID
+                        x-kubernetes-list-type: map
+                      secondaryReasons:
+                        items:
+                          enum:
+                          - EvidenceExportFailed
+                          - EvidenceMalformed
+                          - CleanupFailed
+                          type: string
+                        maxItems: 8
+                        type: array
+                        x-kubernetes-list-type: set
+                      version:
+                        enum:
+                        - v1
+                        type: string
+                    required:
+                    - version
+                    type: object
+                  verdict:
+                    enum:
+                    - Pending
+                    - Running
+                    - Passed
+                    - Failed
+                    - Inconclusive
+                    - Canceled
+                    type: string
+                required:
+                - blocker
+                - closedReason
+                - stage
+                - verdict
+                type: object
               observedGeneration:
                 format: int64
                 type: integer

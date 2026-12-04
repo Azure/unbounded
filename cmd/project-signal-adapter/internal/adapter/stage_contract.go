@@ -311,6 +311,10 @@ func (r *Runner) PersistStageResult(
 		return errors.New("kubernetes clients are required")
 	}
 
+	if err := r.verifyPublicationClaim(ctx); err != nil {
+		return err
+	}
+
 	runObject, err := r.Dynamic.Resource(certificationRunGVR).Namespace(request.Namespace).
 		Get(ctx, request.RunName, metav1.GetOptions{})
 	if err != nil {
@@ -368,6 +372,19 @@ func (r *Runner) PersistStageResult(
 	controller := true
 	immutable := true
 	digest := sha256.Sum256(content)
+
+	annotations := r.publicationAnnotations()
+	if annotations == nil {
+		annotations = map[string]string{}
+	}
+
+	annotations[stageResultDigestAnnotation] = "sha256:" + hex.EncodeToString(digest[:])
+	annotations[stageResultRunUIDAnnotation] = string(request.RunUID)
+	annotations[stageResultPlanDigestAnnotation] = execution.PlanDigest
+	annotations[stageResultPhaseOrderAnnotation] = strconv.Itoa(request.PhaseIndex)
+	annotations[stageResultStageOrderAnnotation] = strconv.Itoa(request.StageIndex)
+	annotations[stageResultRunnerImagesAnnotation] = string(runnerImagesJSON)
+
 	result := &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      request.ResultConfigMap,
@@ -375,14 +392,7 @@ func (r *Runner) PersistStageResult(
 			Labels: map[string]string{
 				runLabel: request.RunName,
 			},
-			Annotations: map[string]string{
-				stageResultDigestAnnotation:       "sha256:" + hex.EncodeToString(digest[:]),
-				stageResultRunUIDAnnotation:       string(request.RunUID),
-				stageResultPlanDigestAnnotation:   execution.PlanDigest,
-				stageResultPhaseOrderAnnotation:   strconv.Itoa(request.PhaseIndex),
-				stageResultStageOrderAnnotation:   strconv.Itoa(request.StageIndex),
-				stageResultRunnerImagesAnnotation: string(runnerImagesJSON),
-			},
+			Annotations: annotations,
 			OwnerReferences: []metav1.OwnerReference{{
 				APIVersion: workflow.GetAPIVersion(),
 				Kind:       workflow.GetKind(),
@@ -415,6 +425,10 @@ func (r *Runner) PersistInvocationEvidence(
 		return errors.New("kubernetes clients are required")
 	}
 
+	if err := r.verifyPublicationClaim(ctx); err != nil {
+		return err
+	}
+
 	content, err := json.Marshal(envelopes)
 	if err != nil {
 		return fmt.Errorf("encode invocation evidence: %w", err)
@@ -434,6 +448,17 @@ func (r *Runner) PersistInvocationEvidence(
 	immutable := true
 	digest := sha256.Sum256(content)
 
+	annotations := r.publicationAnnotations()
+	if annotations == nil {
+		annotations = map[string]string{}
+	}
+
+	annotations[stageResultRunUIDAnnotation] = string(execution.RunUID)
+	annotations[stageResultPlanDigestAnnotation] = execution.PlanDigest
+	annotations[stageResultPhaseOrderAnnotation] = strconv.Itoa(int(execution.PhaseOrder))
+	annotations[stageResultStageOrderAnnotation] = strconv.Itoa(int(execution.StageOrder))
+	annotations[stageResultDigestAnnotation] = "sha256:" + hex.EncodeToString(digest[:])
+
 	name := request.ResultConfigMap + "-evidence"
 	if len(envelopes) > 1 {
 		name += "-" + strconv.Itoa(len(envelopes))
@@ -448,13 +473,7 @@ func (r *Runner) PersistInvocationEvidence(
 				stageEvidencePhaseOrderLabel: strconv.Itoa(int(execution.PhaseOrder)),
 				stageEvidenceStageOrderLabel: strconv.Itoa(int(execution.StageOrder)),
 			},
-			Annotations: map[string]string{
-				stageResultRunUIDAnnotation:     string(execution.RunUID),
-				stageResultPlanDigestAnnotation: execution.PlanDigest,
-				stageResultPhaseOrderAnnotation: strconv.Itoa(int(execution.PhaseOrder)),
-				stageResultStageOrderAnnotation: strconv.Itoa(int(execution.StageOrder)),
-				stageResultDigestAnnotation:     "sha256:" + hex.EncodeToString(digest[:]),
-			},
+			Annotations: annotations,
 			OwnerReferences: []metav1.OwnerReference{{
 				APIVersion: workflow.GetAPIVersion(),
 				Kind:       workflow.GetKind(),

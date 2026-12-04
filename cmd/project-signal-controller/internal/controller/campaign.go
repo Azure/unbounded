@@ -139,6 +139,16 @@ func (r *CampaignEnrollmentReconciler) ensureCampaign(
 	}
 
 	now := r.now()
+
+	intent := policy.Spec.Intent
+	if intent == nil {
+		intent = &signalv1.RunIntent{
+			Purpose:               signalv1.RunPurposeCertification,
+			ExecutionPath:         signalv1.RunExecutionPathExact,
+			QualificationEligible: true,
+		}
+	}
+
 	campaign := &signalv1.CertificationCampaign{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      name,
@@ -168,6 +178,7 @@ func (r *CampaignEnrollmentReconciler) ensureCampaign(
 			StartedAt:     metav1.NewTime(now),
 			Deadline:      metav1.NewTime(now.Add(policy.Spec.Duration.Duration)),
 			StopOnFailure: policy.Spec.StopOnFailure,
+			Intent:        intent.DeepCopy(),
 		},
 	}
 
@@ -794,5 +805,6 @@ func campaignIdentityFromNode(
 		Name:     campaign.Name,
 		UID:      campaign.UID,
 		Sequence: int32(sequence),
+		Intent:   campaign.Spec.Intent.DeepCopy(),
 	}, nil
 }

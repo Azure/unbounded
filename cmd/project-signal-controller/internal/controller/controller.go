@@ -947,6 +947,7 @@ func (r *AdmissionReconciler) admitNode(ctx context.Context, node *corev1.Node, 
 
 	if campaignIdentity != nil {
 		run.Spec.Campaign = campaignIdentity
+		run.Spec.Intent = campaignIdentity.Intent.DeepCopy()
 		run.Labels[RunCampaignLabel] = campaignIdentity.Name
 		run.Labels[RunCampaignUIDLabel] = string(campaignIdentity.UID)
 		run.Annotations[RunTriggerAnnotation] = "campaign"
@@ -2624,12 +2625,29 @@ func (r *RunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.R
 		return r.reconcileDeleting(ctx, &run)
 	}
 
+	beforeLifecycle := run.DeepCopy()
+
+	lifecycleChanged := syncRunLifecycle(&run, r.now())
+	if lifecycleChanged &&
+		(!run.Status.Phase.Terminal() || !containsString(run.Finalizers, RunFinalizer)) {
+		return ctrl.Result{}, r.Status().Patch(ctx, &run, client.MergeFrom(beforeLifecycle))
+	}
+
 	if run.Status.Phase.Terminal() {
 		if !containsString(run.Finalizers, RunFinalizer) {
 			return ctrl.Result{}, nil
 		}
 
-		if run.Status.Evidence.URI == "" && run.Status.Evidence.Identity == nil {
+		if run.Status.Evidence.URI == "" &&
+			run.Status.Evidence.Identity == nil &&
+			!hasLifecycleSecondaryReason(
+				&run.Status.Lifecycle,
+				signalv1.AcceptanceSecondaryReasonEvidenceExportFailed,
+			) &&
+			!hasLifecycleSecondaryReason(
+				&run.Status.Lifecycle,
+				signalv1.AcceptanceSecondaryReasonEvidenceMalformed,
+			) {
 			result, recovered, err := r.resumeGroupedEvidence(ctx, &run)
 			if err != nil || recovered {
 				return result, err
@@ -3026,8 +3044,8 @@ func (r *RunReconciler) finishInvalidExecutionPlan(
 
 	startedAt := groupedStartedAt(nil, run)
 	finishedAt := metav1.NewTime(r.now())
-
-	evidence, err := r.evidenceDocument(
+	prepareTerminalLifecycle(evidenceRun, reason, startedAt, finishedAt, nil)
+	evidenceRun.Status.Evidence = r.publishTerminalEvidence(
 		ctx,
 		evidenceRun,
 		nil,
@@ -3037,19 +3055,10 @@ func (r *RunReconciler) finishInvalidExecutionPlan(
 		startedAt,
 		finishedAt,
 	)
-	if err != nil {
-		return ctrl.Result{}, err
-	}
-
-	uri, digest, err := r.Evidence.Put(ctx, evidencePath(run), evidence)
-	if err != nil {
-		return ctrl.Result{}, err
-	}
 
 	before := run.DeepCopy()
 	run.Status = evidenceRun.Status
 	run.Status.Checks = compactCheckStatuses(evidenceRun.Status.Checks)
-	run.Status.Evidence = signalv1.EvidenceStatus{URI: uri, Digest: digest}
 	run.Status.Reason = boundedStatusText(reason)
 
 	if err := r.Status().Patch(ctx, run, client.MergeFrom(before)); err != nil {
@@ -3453,8 +3462,8 @@ func (r *RunReconciler) finishGrouped(
 
 	startedAt := groupedStartedAt(workflow, run)
 	finishedAt := groupedFinishedAt(workflow, run)
-
-	evidence, err := r.evidenceDocument(
+	prepareTerminalLifecycle(evidenceRun, reason, startedAt, finishedAt, nil)
+	evidenceRun.Status.Evidence = r.publishTerminalEvidence(
 		ctx,
 		evidenceRun,
 		nil,
@@ -3464,19 +3473,10 @@ func (r *RunReconciler) finishGrouped(
 		startedAt,
 		finishedAt,
 	)
-	if err != nil {
-		return ctrl.Result{}, err
-	}
-
-	uri, digest, err := r.Evidence.Put(ctx, evidencePath(run), evidence)
-	if err != nil {
-		return ctrl.Result{}, err
-	}
 
 	before := run.DeepCopy()
 	run.Status = evidenceRun.Status
 	run.Status.Checks = compactCheckStatuses(checks)
-	run.Status.Evidence = signalv1.EvidenceStatus{URI: uri, Digest: digest, Identity: identity}
 	run.Status.Phase = runPhaseForVerdict(verdict)
 	run.Status.Reason = boundedStatusText(reason)
 
@@ -3523,8 +3523,8 @@ func (r *RunReconciler) finishResolved(
 
 	startedAt := groupedStartedAt(workflow, run)
 	finishedAt := groupedFinishedAt(workflow, run)
-
-	evidence, err := r.evidenceDocument(
+	prepareTerminalLifecycle(evidenceRun, reason, startedAt, finishedAt, stages)
+	evidenceRun.Status.Evidence = r.publishTerminalEvidence(
 		ctx,
 		evidenceRun,
 		stages,
@@ -3534,18 +3534,9 @@ func (r *RunReconciler) finishResolved(
 		startedAt,
 		finishedAt,
 	)
-	if err != nil {
-		return ctrl.Result{}, err
-	}
-
-	uri, digest, err := r.Evidence.Put(ctx, evidencePath(run), evidence)
-	if err != nil {
-		return ctrl.Result{}, err
-	}
 
 	before := run.DeepCopy()
 	run.Status = evidenceRun.Status
-	run.Status.Evidence = signalv1.EvidenceStatus{URI: uri, Digest: digest, Identity: identity}
 	run.Status.Phase = runPhaseForVerdict(verdict)
 	run.Status.Reason = boundedStatusText(reason)
 
@@ -6302,8 +6293,14 @@ func (r *RunReconciler) cancel(ctx context.Context, run *signalv1.CertificationR
 
 	now := metav1.NewTime(r.now())
 	startedAt := groupedStartedAt(workflow, run)
-
-	evidence, err := r.evidenceDocument(
+	prepareTerminalLifecycle(
+		evidenceRun,
+		evidenceRun.Status.Reason,
+		startedAt,
+		now,
+		stageSummaries,
+	)
+	evidenceRun.Status.Evidence = r.publishTerminalEvidence(
 		ctx,
 		evidenceRun,
 		stageSummaries,
@@ -6313,18 +6310,9 @@ func (r *RunReconciler) cancel(ctx context.Context, run *signalv1.CertificationR
 		startedAt,
 		now,
 	)
-	if err != nil {
-		return ctrl.Result{}, err
-	}
-
-	uri, digest, err := r.Evidence.Put(ctx, evidencePath(run), evidence)
-	if err != nil {
-		return ctrl.Result{}, err
-	}
 
 	before := run.DeepCopy()
 	run.Status = evidenceRun.Status
-	run.Status.Evidence = signalv1.EvidenceStatus{URI: uri, Digest: digest}
 
 	if err := r.Status().Patch(ctx, run, client.MergeFrom(before)); err != nil {
 		return ctrl.Result{}, err
@@ -6388,9 +6376,23 @@ func (r *RunReconciler) cleanup(ctx context.Context, run *signalv1.Certification
 		return ctrl.Result{RequeueAfter: time.Second}, nil
 	}
 
-	finishedAt, err := r.persistedEvidenceFinishedAt(ctx, run)
-	if err != nil {
-		return ctrl.Result{}, err
+	var finishedAt time.Time
+	if run.Status.Evidence.URI == "" &&
+		run.Status.Lifecycle.FinishedAt != nil &&
+		(hasLifecycleSecondaryReason(
+			&run.Status.Lifecycle,
+			signalv1.AcceptanceSecondaryReasonEvidenceExportFailed,
+		) ||
+			hasLifecycleSecondaryReason(
+				&run.Status.Lifecycle,
+				signalv1.AcceptanceSecondaryReasonEvidenceMalformed,
+			)) {
+		finishedAt = run.Status.Lifecycle.FinishedAt.Time
+	} else {
+		finishedAt, err = r.persistedEvidenceFinishedAt(ctx, run)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
 	}
 
 	if err := projectTerminal(ctx, r.Client, run, finishedAt); err != nil {
@@ -6507,7 +6509,16 @@ func (r *RunReconciler) reconcileDeleting(ctx context.Context, run *signalv1.Cer
 		return ctrl.Result{}, nil
 	}
 
-	if !run.Status.Phase.Terminal() && run.Status.Evidence.URI == "" {
+	if !run.Status.Phase.Terminal() &&
+		run.Status.Evidence.URI == "" &&
+		!hasLifecycleSecondaryReason(
+			&run.Status.Lifecycle,
+			signalv1.AcceptanceSecondaryReasonEvidenceExportFailed,
+		) &&
+		!hasLifecycleSecondaryReason(
+			&run.Status.Lifecycle,
+			signalv1.AcceptanceSecondaryReasonEvidenceMalformed,
+		) {
 		result, recovered, err := r.resumeGroupedEvidence(ctx, run)
 		if err != nil || recovered {
 			return result, err

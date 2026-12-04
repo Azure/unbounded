@@ -160,9 +160,14 @@ type InvocationEvidenceReference struct {
 	Outcome    InvocationOutcome `json:"outcome"`
 	ReasonCode ResultReasonCode  `json:"reasonCode"`
 	// +kubebuilder:validation:MaxLength=1024
-	Message    string      `json:"message,omitempty"`
-	StartedAt  metav1.Time `json:"startedAt"`
-	FinishedAt metav1.Time `json:"finishedAt"`
+	Message          string                      `json:"message,omitempty"`
+	StartedAt        metav1.Time                 `json:"startedAt"`
+	FinishedAt       metav1.Time                 `json:"finishedAt"`
+	TerminalEvidence *TerminalInvocationEvidence `json:"terminalEvidence,omitempty"`
+	// +kubebuilder:validation:MaxItems=16
+	// +listType=map
+	// +listMapKey=name
+	ProtectedArtifacts []ResultArtifactReference `json:"protectedArtifacts,omitempty"`
 }
 
 // +kubebuilder:validation:XValidation:rule="self.finishedAt >= self.startedAt",message="stage finishedAt must not precede startedAt"

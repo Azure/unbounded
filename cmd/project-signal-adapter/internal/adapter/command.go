@@ -32,6 +32,8 @@ type config struct {
 	PhaseIndex             int
 	StageIndex             int
 	WorkflowServiceAccount string
+	PodName                string
+	PodUID                 types.UID
 }
 
 func Execute() error {
@@ -68,6 +70,8 @@ func Execute() error {
 		"Required ServiceAccount for approved child WorkflowTemplate execution",
 	)
 	flags.StringVar(&cfg.ResultConfigMap, "result-configmap", "", "Immutable check result ConfigMap name")
+	flags.StringVar(&cfg.PodName, "pod-name", "", "Adapter Pod name")
+	flags.Var(uidValue{target: &cfg.PodUID}, "pod-uid", "Adapter Pod UID")
 
 	metricProxyCommand := &cobra.Command{
 		Use:    "metric-proxy",
@@ -121,6 +125,18 @@ func run(ctx context.Context, cfg config) error {
 		Kubernetes: kubernetesClient,
 	}
 
+	acquirePublicationClaim := func() error {
+		return runner.AcquirePublicationClaim(
+			ctx,
+			cfg.Namespace,
+			cfg.ResultConfigMap,
+			cfg.WorkflowName,
+			cfg.RunName,
+			cfg.PodName,
+			cfg.PodUID,
+		)
+	}
+
 	if cfg.PhaseIndex >= 0 || cfg.StageIndex >= 0 {
 		if cfg.CheckIndex >= 0 || cfg.PhaseIndex < 0 || cfg.StageIndex < 0 {
 			return errors.New("stage mode requires phase-index and stage-index and excludes check-index")
@@ -144,6 +160,10 @@ func run(ctx context.Context, cfg config) error {
 		execution, resolveErr := runner.ResolveStageRequest(ctx, request)
 		if resolveErr != nil {
 			return resolveErr
+		}
+
+		if err := acquirePublicationClaim(); err != nil {
+			return err
 		}
 
 		executor := &KubernetesStageExecutor{
@@ -183,6 +203,10 @@ func run(ctx context.Context, cfg config) error {
 
 	resolved, check, err := runner.ResolveRequest(ctx, cfg.Request)
 	if err != nil {
+		return err
+	}
+
+	if err := acquirePublicationClaim(); err != nil {
 		return err
 	}
 

@@ -76,6 +76,10 @@ spec:
 {{ end }}
           - --result-configmap
           - "{{`{{inputs.parameters.result-configmap}}`}}"
+          - --pod-name
+          - "$(POD_NAME)"
+          - --pod-uid
+          - "$(POD_UID)"
         env:
           - name: POD_NAMESPACE
             valueFrom:
@@ -85,3 +89,11 @@ spec:
             valueFrom:
               fieldRef:
                 fieldPath: metadata.labels['workflows.argoproj.io/workflow']
+          - name: POD_NAME
+            valueFrom:
+              fieldRef:
+                fieldPath: metadata.name
+          - name: POD_UID
+            valueFrom:
+              fieldRef:
+                fieldPath: metadata.uid

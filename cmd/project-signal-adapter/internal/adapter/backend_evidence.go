@@ -5,6 +5,8 @@ package adapter
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -40,11 +42,29 @@ var (
 	sensitiveAssignmentPattern = regexp.MustCompile(
 		`(?i)((?:token|password|passwd|secret|credential|api[_-]?key)\s*[=:]\s*)([^\s]+)`,
 	)
-	bearerPattern       = regexp.MustCompile(`(?i)(authorization:\s*bearer\s+)([^\s]+)`)
-	urlUserPattern      = regexp.MustCompile(`(https?://)[^/@\s]+@`)
+	sensitiveCommandFlagPattern = regexp.MustCompile(
+		`(?i)^--?(?:token|password|passwd|secret|credential|api[_-]?key)$`,
+	)
+	bearerPattern         = regexp.MustCompile(`(?i)(authorization:\s*bearer\s+)([^\s]+)`)
+	urlUserPattern        = regexp.MustCompile(`(https?://)[^/@\s]+@`)
+	gpuIdentityPattern    = regexp.MustCompile(`\b(?:GPU|MIG)-[0-9A-Fa-f-]{8,}\b`)
+	ipv4Pattern           = regexp.MustCompile(`\b(?:[0-9]{1,3}\.){3}[0-9]{1,3}\b`)
+	hostAssignmentPattern = regexp.MustCompile(
+		`(?i)\b((?:host(?:name)?|node(?:name)?)\s*[=:]\s*)([A-Za-z0-9._-]+)`,
+	)
+	interfaceAssignmentPattern = regexp.MustCompile(
+		`(?i)\b((?:interface|ifname|device)\s*[=:]\s*)([A-Za-z0-9._:-]+)`,
+	)
+	infinibandIdentityPattern = regexp.MustCompile(
+		`(?i)\b((?:guid|gid|lid)\s*[=:]\s*)([0-9a-fx:.-]+)`,
+	)
+	interfaceNamePattern = regexp.MustCompile(
+		`\b(?:ib[0-9]+|eth[0-9]+|en[opsx][A-Za-z0-9._-]*|mlx5_[0-9]+)\b`,
+	)
 	resultsFinalPattern = regexp.MustCompile(
 		`^verdict=(?:present|missing) reason=(?:present|missing) measurements=(?:present|missing)$`,
 	)
+	terminalRowPattern = regexp.MustCompile(`^([A-Za-z][A-Za-z0-9_.-]{0,62})=(.{0,256})$`)
 )
 
 type BackendEvidence struct {
@@ -1415,10 +1435,127 @@ func redactLog(content string) string {
 
 		line = bearerPattern.ReplaceAllString(line, `${1}[REDACTED]`)
 		line = sensitiveAssignmentPattern.ReplaceAllString(line, `${1}[REDACTED]`)
-		lines[index] = urlUserPattern.ReplaceAllString(line, `${1}[REDACTED]@`)
+		line = urlUserPattern.ReplaceAllString(line, `${1}[REDACTED]@`)
+		line = gpuIdentityPattern.ReplaceAllString(line, "[REDACTED GPU]")
+		line = ipv4Pattern.ReplaceAllString(line, "[REDACTED IP]")
+		line = hostAssignmentPattern.ReplaceAllString(line, `${1}[REDACTED HOST]`)
+		line = interfaceAssignmentPattern.ReplaceAllString(line, `${1}[REDACTED INTERFACE]`)
+		line = infinibandIdentityPattern.ReplaceAllString(line, `${1}[REDACTED INFINIBAND]`)
+		lines[index] = interfaceNamePattern.ReplaceAllString(line, "[REDACTED INTERFACE]")
 	}
 
 	return strings.Join(lines, "\n")
+}
+
+func terminalEvidenceFromOutput(
+	invocationID string,
+	command []string,
+	exitCode *int32,
+	content string,
+	envelope *signalv1.InvocationResultEnvelope,
+) *signalv1.TerminalInvocationEvidence {
+	sum := sha256.Sum256([]byte(content))
+	redacted := redactLog(content)
+	head, tail, truncated := terminalEvidenceHeadTail(redacted)
+
+	evidence := &signalv1.TerminalInvocationEvidence{
+		InvocationID:       invocationID,
+		Command:            boundedTerminalCommand(command),
+		ExitCode:           exitCode,
+		ByteCount:          int64(len(content)),
+		LineCount:          terminalLineCount(content),
+		RawDigest:          "sha256:" + hex.EncodeToString(sum[:]),
+		Truncated:          truncated,
+		RedactedHead:       head,
+		RedactedTail:       tail,
+		ParsedRows:         terminalEvidenceRows(redacted),
+		ProtectedArtifacts: append([]signalv1.ResultArtifactReference(nil), envelope.Artifacts...),
+	}
+
+	for _, participant := range envelope.Participants {
+		evidence.DeviceCoverage = append(
+			evidence.DeviceCoverage,
+			signalv1.TerminalDeviceCoverage{
+				ParticipantIndex: participant.Index,
+				VisibleDevices:   append([]string(nil), participant.VisibleDevices...),
+				CoveredDevices:   append([]string(nil), participant.CoveredDevices...),
+			},
+		)
+	}
+
+	return evidence
+}
+
+func terminalEvidenceHeadTail(content string) (string, string, bool) {
+	const limit = signalv1.MaxTerminalEvidenceTextBytes
+
+	if len(content) <= limit {
+		return content, "", false
+	}
+
+	head := content[:limit]
+	tail := content[len(content)-limit:]
+
+	return head, tail, true
+}
+
+func terminalLineCount(content string) int32 {
+	if content == "" {
+		return 0
+	}
+
+	return int32(strings.Count(content, "\n") + 1)
+}
+
+func boundedTerminalCommand(command []string) []string {
+	if len(command) > signalv1.MaxTerminalEvidenceCommand {
+		command = command[:signalv1.MaxTerminalEvidenceCommand]
+	}
+
+	result := make([]string, len(command))
+	redactNext := false
+
+	for index := range command {
+		if redactNext {
+			result[index] = "[REDACTED]"
+			redactNext = false
+
+			continue
+		}
+
+		result[index] = boundedRedactedText(command[index], 256)
+		redactNext = sensitiveCommandFlagPattern.MatchString(command[index])
+	}
+
+	return result
+}
+
+func terminalEvidenceRows(content string) []signalv1.TerminalEvidenceRow {
+	rows := make([]signalv1.TerminalEvidenceRow, 0, signalv1.MaxTerminalEvidenceRows)
+	seen := map[string]struct{}{}
+
+	for _, line := range strings.Split(content, "\n") {
+		matches := terminalRowPattern.FindStringSubmatch(strings.TrimSpace(line))
+		if len(matches) != 3 {
+			continue
+		}
+
+		if _, found := seen[matches[1]]; found {
+			continue
+		}
+
+		seen[matches[1]] = struct{}{}
+
+		rows = append(rows, signalv1.TerminalEvidenceRow{
+			Key:   matches[1],
+			Value: matches[2],
+		})
+		if len(rows) == signalv1.MaxTerminalEvidenceRows {
+			break
+		}
+	}
+
+	return rows
 }
 
 func resultDirectoryStatus(content string) string {

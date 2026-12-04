@@ -1488,7 +1488,7 @@ func TestRenderedRBACCoversQualificationAndEvidence(t *testing.T) {
 		"project-signal-adapter",
 		"",
 		"configmaps",
-		[]string{"get", "list", "create", "delete"},
+		[]string{"get", "list", "create", "update", "delete"},
 	)
 	assertRule(
 		t,

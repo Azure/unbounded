@@ -82,6 +82,7 @@ func TestProviderCertificationInitCreatesPortableWorkspace(t *testing.T) {
 	)
 
 	command.Dir = repoRoot
+
 	output, runErr := command.CombinedOutput()
 	if runErr != nil {
 		t.Fatalf("initialize provider certification workspace: %v\n%s", runErr, output)
@@ -99,9 +100,11 @@ func TestProviderCertificationInitCreatesPortableWorkspace(t *testing.T) {
 	if !strings.Contains(string(config), "metricsOverlay: metrics-overlay") {
 		t.Fatal("generated config does not reference its local metrics overlay")
 	}
+
 	if !strings.Contains(string(config), "grafanaDomain: https://replace-with-grafana-domain") {
 		t.Fatal("generated config does not require the Grafana domain up front")
 	}
+
 	for _, path := range []string{
 		"certification-plan.yaml",
 		"gpu-burn-canary.sh",
@@ -453,12 +456,15 @@ func TestProviderCertificationUsesConfiguredCertificationPlan(t *testing.T) {
 	if strings.Contains(source, `readonly plan="${repo_root}`) {
 		t.Fatal("provider lifecycle still hardcodes the repository certification plan")
 	}
+
 	if strings.Count(source, `--filename "${PLAN}"`) < 2 {
 		t.Fatal("catalog and run rendering do not both use the configured CertificationPlan")
 	}
+
 	if !strings.Contains(source, `for test_name in "${TEST_NAMES[@]}"`) {
 		t.Fatal("provider lifecycle does not approve every Test in the configured plan")
 	}
+
 	if !strings.Contains(source, `inputs="${SMOKE_INPUTS}"`) ||
 		!strings.Contains(source, `inputs="${RUN_INPUTS}"`) {
 		t.Fatal("provider lifecycle does not use the configured smoke and run inputs")
@@ -477,10 +483,12 @@ func TestProviderCertificationVerifiesControllerSourceCommit(t *testing.T) {
 		repoRoot,
 		"hack/agent/skills/project-signal-provider-certification/scripts/project-signal-certification.sh",
 	)
+
 	source, err := os.ReadFile(script)
 	if err != nil {
 		t.Fatal(err)
 	}
+
 	if !strings.Contains(
 		string(source),
 		"install_signal_runtime\n  verify_controller_source_commit\n  install_execution_authority",
@@ -499,6 +507,7 @@ func TestProviderCertificationVerifiesControllerSourceCommit(t *testing.T) {
 		expected,
 		`dev-aaaaaaaaaaaa (commit: `+expected+`, built: 2026-11-19T23:18:09Z)`,
 	)
+
 	command.Dir = repoRoot
 	if output, err := command.CombinedOutput(); err != nil {
 		t.Fatalf("verify matching controller source commit: %v\n%s", err, output)
@@ -514,10 +523,12 @@ func TestProviderCertificationVerifiesControllerSourceCommit(t *testing.T) {
 		`dev-bbbbbbbbbbbb (commit: `+strings.Repeat("b", 40)+`, built: 2026-11-19T23:18:09Z)`,
 	)
 	command.Dir = repoRoot
+
 	output, err := command.CombinedOutput()
 	if err == nil {
 		t.Fatalf("source commit mismatch was accepted:\n%s", output)
 	}
+
 	if !strings.Contains(string(output), "does not match spec.sourceCommit") {
 		t.Fatalf("source commit mismatch does not explain the authoritative values:\n%s", output)
 	}
@@ -532,10 +543,12 @@ func TestProviderCertificationVerifiesControllerSourceCommit(t *testing.T) {
 		"dev-without-provenance",
 	)
 	command.Dir = repoRoot
+
 	output, err = command.CombinedOutput()
 	if err == nil {
 		t.Fatalf("controller version without an exact commit was accepted:\n%s", output)
 	}
+
 	if !strings.Contains(string(output), "did not report an exact source commit") {
 		t.Fatalf("missing controller source commit failure is unclear:\n%s", output)
 	}
@@ -616,6 +629,7 @@ exit 1
 		t.TempDir(),
 	)
 	command.Dir = repoRoot
+
 	command.Env = append(
 		os.Environ(),
 		"PROJECT_SIGNAL_LIB_ONLY=true",
@@ -641,6 +655,7 @@ func TestProviderCertificationMetricsCleanUpFailedPortForward(t *testing.T) {
 	}
 
 	tempDir := t.TempDir()
+
 	binDir := filepath.Join(tempDir, "bin")
 	if err := os.MkdirAll(binDir, 0o700); err != nil {
 		t.Fatal(err)
@@ -684,6 +699,7 @@ printf '1\n'
 		tempDir,
 	)
 	command.Dir = repoRoot
+
 	command.Env = append(
 		os.Environ(),
 		"PROJECT_SIGNAL_LIB_ONLY=true",
@@ -725,6 +741,7 @@ func TestProviderCertificationStatusDoesNotRequireCleanSource(t *testing.T) {
 	}
 
 	source := string(script)
+
 	statusStart := strings.Index(source, "status() {")
 	if statusStart == -1 {
 		t.Fatal("status function not found")
@@ -790,6 +807,7 @@ func TestProviderCertificationUninstallStopsCampaignsBeforeRuns(t *testing.T) {
 	}
 
 	source := string(script)
+
 	uninstallStart := strings.Index(source, "uninstall_all() {")
 	if uninstallStart == -1 {
 		t.Fatal("uninstall function not found")
@@ -805,6 +823,7 @@ func TestProviderCertificationUninstallStopsCampaignsBeforeRuns(t *testing.T) {
 		uninstall,
 		`kube_delete_all_if_registered certificationcampaigns "${namespace}"`,
 	)
+
 	cancelRuns := strings.Index(uninstall, "cancel_and_release_runs")
 	if deleteCampaigns == -1 || cancelRuns == -1 {
 		t.Fatal("uninstall campaign or Run cleanup step not found")
@@ -816,6 +835,7 @@ func TestProviderCertificationUninstallStopsCampaignsBeforeRuns(t *testing.T) {
 
 	uninstallArgo := strings.Index(uninstall, "helm uninstall project-signal-argo")
 	deleteMetrics := strings.Index(uninstall, `kube_delete_file "${WORK_DIR}/metrics-overlay.yaml"`)
+
 	deleteRuntime := strings.Index(uninstall, `kube_delete_directory "${RENDERED_DIR}"`)
 	if uninstallArgo == -1 || deleteMetrics == -1 || deleteRuntime == -1 {
 		t.Fatal("uninstall Argo, metrics, or runtime cleanup step not found")
@@ -851,6 +871,7 @@ func TestProviderCertificationUninstallToleratesMissingSignalCRDs(t *testing.T) 
 			t.Fatalf("uninstall deletes %s without checking that its CRD is registered", resource)
 		}
 	}
+
 	if strings.Contains(source, `kube_delete_file "${manifest}"`) {
 		t.Fatal("uninstall retries generated manifests that may reference removed CRDs")
 	}
@@ -883,6 +904,7 @@ func TestProviderCertificationRegisteredResourceDeletion(t *testing.T) {
 		repoRoot,
 		"hack/agent/skills/project-signal-provider-certification/scripts/project-signal-certification.sh",
 	)
+
 	for _, test := range []struct {
 		name        string
 		mode        string
@@ -909,6 +931,7 @@ func TestProviderCertificationRegisteredResourceDeletion(t *testing.T) {
 			t.Parallel()
 
 			tempDir := t.TempDir()
+
 			binDir := filepath.Join(tempDir, "bin")
 			if err := os.MkdirAll(binDir, 0o700); err != nil {
 				t.Fatal(err)
@@ -949,6 +972,7 @@ esac
 				script,
 			)
 			command.Dir = repoRoot
+
 			command.Env = append(
 				os.Environ(),
 				"PROJECT_SIGNAL_LIB_ONLY=true",
@@ -962,11 +986,14 @@ esac
 				if err == nil {
 					t.Fatalf("resource discovery unexpectedly succeeded:\n%s", output)
 				}
+
 				if !strings.Contains(string(output), test.wantFailure) {
 					t.Fatalf("resource discovery failure is unclear:\n%s", output)
 				}
+
 				return
 			}
+
 			if err != nil {
 				t.Fatalf("registered-resource deletion failed: %v\n%s", err, output)
 			}
@@ -975,6 +1002,7 @@ esac
 			if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
 				t.Fatal(readErr)
 			}
+
 			deleted := strings.Contains(string(log), "delete")
 			if deleted != test.wantDelete {
 				t.Fatalf("delete called = %t, want %t", deleted, test.wantDelete)

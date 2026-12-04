@@ -47,6 +47,7 @@ type Runner struct {
 	Now                    func() time.Time
 	ReadPodLog             func(context.Context, string, string, string, bool) (string, error)
 	PersistBackendEvidence func(string) error
+	Publication            *PublicationClaim
 }
 
 type createdResource struct {
@@ -116,6 +117,10 @@ func (r *Runner) PersistResult(
 		return errors.New("kubernetes clients are required")
 	}
 
+	if err := r.verifyPublicationClaim(ctx); err != nil {
+		return err
+	}
+
 	if err := ValidateBackendEvidence(output.BackendEvidence); err != nil {
 		return err
 	}
@@ -163,6 +168,18 @@ func (r *Runner) PersistResult(
 	controller := true
 	immutable := true
 	digest := sha256.Sum256(content)
+
+	annotations := r.publicationAnnotations()
+	if annotations == nil {
+		annotations = map[string]string{}
+	}
+
+	annotations[resultDigestAnnotation] = "sha256:" + hex.EncodeToString(digest[:])
+	annotations[resultRunUIDAnnotation] = string(request.RunUID)
+	annotations[resultCheckIDAnnotation] = string(check.ID)
+	annotations[resultCheckOrderAnnotation] = strconv.FormatInt(int64(check.Order), 10)
+	annotations[resultPlanDigestAnnotation] = run.Spec.PlanDigest
+
 	result := &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      request.ResultConfigMap,
@@ -170,13 +187,7 @@ func (r *Runner) PersistResult(
 			Labels: map[string]string{
 				runLabel: request.RunName,
 			},
-			Annotations: map[string]string{
-				resultDigestAnnotation:     "sha256:" + hex.EncodeToString(digest[:]),
-				resultRunUIDAnnotation:     string(request.RunUID),
-				resultCheckIDAnnotation:    string(check.ID),
-				resultCheckOrderAnnotation: strconv.FormatInt(int64(check.Order), 10),
-				resultPlanDigestAnnotation: run.Spec.PlanDigest,
-			},
+			Annotations: annotations,
 			OwnerReferences: []metav1.OwnerReference{{
 				APIVersion: workflow.GetAPIVersion(),
 				Kind:       workflow.GetKind(),

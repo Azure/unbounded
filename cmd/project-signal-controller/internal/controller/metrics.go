@@ -31,6 +31,14 @@ type CertificationMetricsCollector struct {
 	campaignInfo         *prometheus.Desc
 	campaignRuns         *prometheus.Desc
 	campaignDeadline     *prometheus.Desc
+	acceptanceLifecycle  *prometheus.Desc
+	acceptanceStage      *prometheus.Desc
+	acceptanceStageTotal *prometheus.Desc
+	acceptanceStarted    *prometheus.Desc
+	acceptanceFinished   *prometheus.Desc
+	acceptanceEvidence   *prometheus.Desc
+	campaignGeneration   *prometheus.Desc
+	campaignStarted      *prometheus.Desc
 }
 
 func NewCertificationMetricsCollector(reader client.Reader) *CertificationMetricsCollector {
@@ -110,6 +118,64 @@ func NewCertificationMetricsCollector(reader client.Reader) *CertificationMetric
 			[]string{"namespace", "campaign"},
 			nil,
 		),
+		acceptanceLifecycle: prometheus.NewDesc(
+			signalv1.MetricAcceptanceLifecycle,
+			"Controller-owned Project Signal acceptance lifecycle.",
+			[]string{
+				"namespace",
+				"node",
+				"profile",
+				"suite",
+				"purpose",
+				"verdict",
+				"stage",
+				"blocker",
+				"closed_reason",
+			},
+			nil,
+		),
+		acceptanceStage: prometheus.NewDesc(
+			signalv1.MetricAcceptanceCurrentStage,
+			"One-based current stage position in the controller-owned acceptance lifecycle.",
+			[]string{"namespace", "node", "profile", "suite", "purpose"},
+			nil,
+		),
+		acceptanceStageTotal: prometheus.NewDesc(
+			signalv1.MetricAcceptanceStageTotal,
+			"Total stage count in the controller-owned acceptance lifecycle.",
+			[]string{"namespace", "node", "profile", "suite", "purpose"},
+			nil,
+		),
+		acceptanceStarted: prometheus.NewDesc(
+			signalv1.MetricAcceptanceStartedTimestamp,
+			"Unix timestamp when the controller-owned acceptance lifecycle started.",
+			[]string{"namespace", "node", "profile", "suite", "purpose"},
+			nil,
+		),
+		acceptanceFinished: prometheus.NewDesc(
+			signalv1.MetricAcceptanceFinishedTimestamp,
+			"Unix timestamp when the controller-owned acceptance lifecycle finished.",
+			[]string{"namespace", "node", "profile", "suite", "purpose"},
+			nil,
+		),
+		acceptanceEvidence: prometheus.NewDesc(
+			signalv1.MetricAcceptanceEvidenceInfo,
+			"Current durable evidence digest for the controller-owned acceptance lifecycle.",
+			[]string{"namespace", "node", "profile", "suite", "purpose", "digest"},
+			nil,
+		),
+		campaignGeneration: prometheus.NewDesc(
+			signalv1.MetricAcceptanceCampaignGeneration,
+			"Observed CertificationCampaign generation.",
+			[]string{"namespace", "campaign", "profile", "suite"},
+			nil,
+		),
+		campaignStarted: prometheus.NewDesc(
+			signalv1.MetricAcceptanceCampaignStartTimestamp,
+			"Unix timestamp when the CertificationCampaign admission window started.",
+			[]string{"namespace", "campaign", "profile", "suite"},
+			nil,
+		),
 	}
 }
 
@@ -131,6 +197,22 @@ func (c *CertificationMetricsCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- c.campaignRuns
 
 	ch <- c.campaignDeadline
+
+	ch <- c.acceptanceLifecycle
+
+	ch <- c.acceptanceStage
+
+	ch <- c.acceptanceStageTotal
+
+	ch <- c.acceptanceStarted
+
+	ch <- c.acceptanceFinished
+
+	ch <- c.acceptanceEvidence
+
+	ch <- c.campaignGeneration
+
+	ch <- c.campaignStarted
 }
 
 func (c *CertificationMetricsCollector) Collect(ch chan<- prometheus.Metric) {
@@ -174,6 +256,7 @@ func (c *CertificationMetricsCollector) Collect(ch chan<- prometheus.Metric) {
 
 	for _, status := range latestRuns {
 		c.collectNodeStatus(status.run, status.participantIndex, ch)
+		c.collectAcceptanceStatus(status.run, status.participantIndex, ch)
 	}
 
 	var campaigns signalv1.CertificationCampaignList
@@ -263,6 +346,110 @@ func (c *CertificationMetricsCollector) collectCampaign(
 		campaign.Namespace,
 		campaign.Name,
 	)
+
+	ch <- prometheus.MustNewConstMetric(
+		c.campaignGeneration,
+		prometheus.GaugeValue,
+		float64(campaign.Status.ObservedGeneration),
+		campaign.Namespace,
+		campaign.Name,
+		campaign.Spec.Profile.Name,
+		campaign.Spec.Suite.Name,
+	)
+
+	ch <- prometheus.MustNewConstMetric(
+		c.campaignStarted,
+		prometheus.GaugeValue,
+		float64(campaign.Spec.StartedAt.Unix()),
+		campaign.Namespace,
+		campaign.Name,
+		campaign.Spec.Profile.Name,
+		campaign.Spec.Suite.Name,
+	)
+}
+
+func (c *CertificationMetricsCollector) collectAcceptanceStatus(
+	run *signalv1.CertificationRun,
+	participantIndex int32,
+	ch chan<- prometheus.Metric,
+) {
+	if participantIndex < 0 || int(participantIndex) >= len(run.Spec.Participants) {
+		return
+	}
+
+	lifecycle := &run.Status.Lifecycle
+	if lifecycle.Verdict == "" || lifecycle.Stage == "" {
+		return
+	}
+
+	participant := &run.Spec.Participants[participantIndex]
+
+	purpose := signalv1.RunPurposeCertification
+	if run.Spec.Intent != nil {
+		purpose = run.Spec.Intent.Purpose
+	}
+
+	base := []string{
+		run.Namespace,
+		participant.NodeName,
+		run.Spec.Profile.Name,
+		run.Spec.Suite.Name,
+		string(purpose),
+	}
+
+	ch <- prometheus.MustNewConstMetric(
+		c.acceptanceLifecycle,
+		prometheus.GaugeValue,
+		1,
+		append(
+			append([]string(nil), base...),
+			string(lifecycle.Verdict),
+			string(lifecycle.Stage),
+			string(lifecycle.Blocker),
+			string(lifecycle.ClosedReason),
+		)...,
+	)
+
+	ch <- prometheus.MustNewConstMetric(
+		c.acceptanceStage,
+		prometheus.GaugeValue,
+		float64(lifecycle.CurrentStageIndex),
+		base...,
+	)
+
+	ch <- prometheus.MustNewConstMetric(
+		c.acceptanceStageTotal,
+		prometheus.GaugeValue,
+		float64(lifecycle.CurrentStageTotal),
+		base...,
+	)
+
+	if lifecycle.StartedAt != nil {
+		ch <- prometheus.MustNewConstMetric(
+			c.acceptanceStarted,
+			prometheus.GaugeValue,
+			float64(lifecycle.StartedAt.Unix()),
+			base...,
+		)
+	}
+
+	if lifecycle.FinishedAt != nil {
+		ch <- prometheus.MustNewConstMetric(
+			c.acceptanceFinished,
+			prometheus.GaugeValue,
+			float64(lifecycle.FinishedAt.Unix()),
+			base...,
+		)
+	}
+
+	if run.Status.Evidence.Digest != "" {
+		ch <- prometheus.MustNewConstMetric(
+			c.acceptanceEvidence,
+			prometheus.GaugeValue,
+			1,
+			append(append([]string(nil), base...), run.Status.Evidence.Digest)...,
+		)
+	}
 }
 
 func (c *CertificationMetricsCollector) collectRunFinishedTimestamp(

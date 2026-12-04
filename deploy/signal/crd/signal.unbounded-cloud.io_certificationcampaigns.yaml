@@ -60,6 +60,35 @@ spec:
               deadline:
                 format: date-time
                 type: string
+              intent:
+                description: |-
+                  RunIntent distinguishes a qualification Run from a non-certifying smoke
+                  while requiring both to traverse the same controller and adapter path.
+                properties:
+                  executionPath:
+                    enum:
+                    - Exact
+                    type: string
+                  purpose:
+                    enum:
+                    - Certification
+                    - Smoke
+                    type: string
+                  qualificationEligible:
+                    type: boolean
+                required:
+                - executionPath
+                - purpose
+                - qualificationEligible
+                type: object
+                x-kubernetes-validations:
+                - message: Runs must use the exact controller and adapter execution
+                    path
+                  rule: self.executionPath == 'Exact'
+                - message: smoke Runs must not grant qualification credit
+                  rule: self.purpose != 'Smoke' || !self.qualificationEligible
+                - message: certification Runs must be qualification eligible
+                  rule: self.purpose != 'Certification' || self.qualificationEligible
               nodeName:
                 type: string
               nodeUID:
@@ -171,6 +200,9 @@ spec:
             - message: stopOnFailure is immutable
               rule: (has(self.stopOnFailure) && self.stopOnFailure) == (has(oldSelf.stopOnFailure)
                 && oldSelf.stopOnFailure)
+            - message: intent is immutable
+              rule: has(self.intent) == has(oldSelf.intent) && (!has(self.intent)
+                || self.intent == oldSelf.intent)
             - message: stop cannot be cleared
               rule: '!has(oldSelf.stop) || !oldSelf.stop || (has(self.stop) && self.stop)'
           status:

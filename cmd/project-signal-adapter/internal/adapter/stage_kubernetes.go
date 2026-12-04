@@ -791,6 +791,15 @@ func (e *KubernetesStageExecutor) waitStagePod(
 					errors.New("failed stage Pod reported a passed invocation")
 			}
 
+			command, exitCode := terminalPodCommandAndExit(current)
+			envelope.TerminalEvidence = terminalEvidenceFromOutput(
+				envelope.InvocationID,
+				command,
+				exitCode,
+				logs,
+				&envelope,
+			)
+
 			return envelope, nil
 		}
 
@@ -1078,6 +1087,14 @@ func (e *KubernetesStageExecutor) executeWorkflowTemplate(
 				if err := appendRawWorkflowResultArtifact(&envelope, resultName, content); err != nil {
 					return signalv1.InvocationResultEnvelope{}, fmt.Errorf("%w: %w", errInvocationEvidenceIntegrity, err)
 				}
+
+				envelope.TerminalEvidence = terminalEvidenceFromOutput(
+					envelope.InvocationID,
+					[]string{"workflowtemplate", invocation.Stage.Test.Driver.WorkflowTemplate.Name},
+					envelope.ExitCode,
+					string(content),
+					&envelope,
+				)
 			}
 
 			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
@@ -1381,6 +1398,29 @@ func appendRawWorkflowResultArtifact(
 	})
 
 	return nil
+}
+
+func terminalPodCommandAndExit(pod *corev1.Pod) ([]string, *int32) {
+	for _, container := range pod.Spec.Containers {
+		if container.Name != "test" {
+			continue
+		}
+
+		command := append([]string(nil), container.Command...)
+		command = append(command, container.Args...)
+
+		for _, status := range pod.Status.ContainerStatuses {
+			if status.Name == container.Name && status.State.Terminated != nil {
+				exitCode := status.State.Terminated.ExitCode
+
+				return command, &exitCode
+			}
+		}
+
+		return command, nil
+	}
+
+	return nil, nil
 }
 
 func validateWorkflowServiceAccount(spec map[string]any, allowed string) error {

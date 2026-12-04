@@ -1199,13 +1199,18 @@ func boundedInvocationReferences(
 
 		digest := sha256.Sum256(content)
 		result = append(result, signalv1.InvocationEvidenceReference{
-			InvocationID: envelope.InvocationID,
-			Digest:       "sha256:" + hex.EncodeToString(digest[:]),
-			Outcome:      envelope.Outcome,
-			ReasonCode:   envelope.ReasonCode,
-			Message:      envelope.Message,
-			StartedAt:    envelope.StartedAt,
-			FinishedAt:   envelope.FinishedAt,
+			InvocationID:     envelope.InvocationID,
+			Digest:           "sha256:" + hex.EncodeToString(digest[:]),
+			Outcome:          envelope.Outcome,
+			ReasonCode:       envelope.ReasonCode,
+			Message:          envelope.Message,
+			StartedAt:        envelope.StartedAt,
+			FinishedAt:       envelope.FinishedAt,
+			TerminalEvidence: envelope.TerminalEvidence.DeepCopy(),
+			ProtectedArtifacts: append(
+				[]signalv1.ResultArtifactReference(nil),
+				envelope.Artifacts...,
+			),
 		})
 	}
 

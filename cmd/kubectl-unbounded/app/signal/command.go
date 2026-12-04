@@ -28,6 +28,7 @@ func Command() *cobra.Command {
 
 	cmd.AddCommand(newRenderCommand())
 	cmd.AddCommand(newBindingsCommand(configFlags))
+	cmd.AddCommand(newStatusCommand(configFlags))
 
 	return cmd
 }

@@ -135,6 +135,46 @@ func TestCampaignEnrollmentPinsStopOnFailure(t *testing.T) {
 	}
 }
 
+func TestCampaignEnrollmentPinsSmokeIntent(t *testing.T) {
+	t.Parallel()
+
+	node := readyCampaignNode()
+	policy := campaignPolicy()
+	policy.Spec.Intent = &signalv1.RunIntent{
+		Purpose:               signalv1.RunPurposeSmoke,
+		ExecutionPath:         signalv1.RunExecutionPathExact,
+		QualificationEligible: false,
+	}
+	kube := fake.NewClientBuilder().
+		WithScheme(campaignTestScheme(t)).
+		WithObjects(node, campaignProfile(), campaignSuite(), policy).
+		Build()
+	reconciler := &CampaignEnrollmentReconciler{
+		Client:    kube,
+		Namespace: "project-signal",
+	}
+
+	if _, err := reconciler.Reconcile(
+		context.Background(),
+		ctrl.Request{NamespacedName: client.ObjectKey{Name: node.Name}},
+	); err != nil {
+		t.Fatalf("Reconcile() error = %v", err)
+	}
+
+	var campaigns signalv1.CertificationCampaignList
+	if err := kube.List(context.Background(), &campaigns); err != nil {
+		t.Fatalf("list campaigns: %v", err)
+	}
+
+	if len(campaigns.Items) != 1 || campaigns.Items[0].Spec.Intent == nil {
+		t.Fatalf("campaigns = %#v, want one campaign with smoke intent", campaigns.Items)
+	}
+
+	if got := *campaigns.Items[0].Spec.Intent; got != *policy.Spec.Intent {
+		t.Fatalf("campaign intent = %#v, want %#v", got, *policy.Spec.Intent)
+	}
+}
+
 func TestCampaignEnrollmentKeepsExistingCampaignAfterProfileRemoval(t *testing.T) {
 	t.Parallel()
 
@@ -447,6 +487,43 @@ func TestCampaignIdentityRejectsUnexpectedSequence(t *testing.T) {
 		now,
 	); err == nil {
 		t.Fatal("campaignIdentityFromNode() accepted repeated sequence")
+	}
+}
+
+func TestCampaignIdentityPropagatesSmokeIntent(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, time.November, 17, 22, 0, 0, 0, time.UTC)
+	node := readyCampaignNode()
+	campaign := campaignExecution(now)
+	campaign.Spec.Intent = &signalv1.RunIntent{
+		Purpose:               signalv1.RunPurposeSmoke,
+		ExecutionPath:         signalv1.RunExecutionPathExact,
+		QualificationEligible: false,
+	}
+	node.Labels[RequestLabel] = campaign.Spec.Profile.Name
+	node.Annotations = map[string]string{
+		CampaignRequestName:     campaign.Name,
+		CampaignRequestUID:      string(campaign.UID),
+		CampaignRequestSequence: "1",
+	}
+	kube := campaignFakeClient(t, node, campaign)
+
+	identity, err := campaignIdentityFromNode(
+		context.Background(),
+		kube,
+		campaign.Namespace,
+		node,
+		campaignProfile(),
+		campaignSuite(),
+		now,
+	)
+	if err != nil {
+		t.Fatalf("campaignIdentityFromNode() error = %v", err)
+	}
+
+	if identity.Intent == nil || *identity.Intent != *campaign.Spec.Intent {
+		t.Fatalf("Run intent = %#v, want %#v", identity.Intent, campaign.Spec.Intent)
 	}
 }
 

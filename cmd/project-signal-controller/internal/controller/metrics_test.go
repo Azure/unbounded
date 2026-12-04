@@ -5,6 +5,9 @@ package controller
 
 import (
 	"fmt"
+	"reflect"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -214,22 +217,25 @@ func TestCertificationMetricsCollectorPublishesCampaignHistory(t *testing.T) {
 	deadline := metav1.NewTime(time.Date(2026, time.November, 18, 22, 0, 0, 0, time.UTC))
 	campaign := &signalv1.CertificationCampaign{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      "initial-validation",
-			Namespace: "project-signal",
+			Name:       "initial-validation",
+			Namespace:  "project-signal",
+			Generation: 7,
 		},
 		Spec: signalv1.CertificationCampaignSpec{
-			Profile:  signalv1.PinnedProfile{Name: "complete-profile"},
-			Suite:    signalv1.PinnedSuite{Name: "complete-suite"},
-			NodeName: "participant-0",
-			NodeUID:  types.UID("node-uid"),
-			Deadline: deadline,
+			Profile:   signalv1.PinnedProfile{Name: "complete-profile"},
+			Suite:     signalv1.PinnedSuite{Name: "complete-suite"},
+			NodeName:  "participant-0",
+			NodeUID:   types.UID("node-uid"),
+			StartedAt: metav1.NewTime(time.Date(2026, time.November, 18, 20, 0, 0, 0, time.UTC)),
+			Deadline:  deadline,
 		},
 		Status: signalv1.CertificationCampaignStatus{
-			Phase:            signalv1.CampaignPhaseRunning,
-			StartedRuns:      4,
-			SucceededRuns:    2,
-			FailedRuns:       1,
-			InconclusiveRuns: 1,
+			ObservedGeneration: 7,
+			Phase:              signalv1.CampaignPhaseRunning,
+			StartedRuns:        4,
+			SucceededRuns:      2,
+			FailedRuns:         1,
+			InconclusiveRuns:   1,
 		},
 	}
 
@@ -260,6 +266,20 @@ func TestCertificationMetricsCollectorPublishesCampaignHistory(t *testing.T) {
 		len(deadlineMetric.Metric) != 1 ||
 		deadlineMetric.Metric[0].Gauge.GetValue() != float64(deadline.Unix()) {
 		t.Fatalf("campaign deadline = %#v", deadlineMetric)
+	}
+
+	generationMetric := families[signalv1.MetricAcceptanceCampaignGeneration]
+	if generationMetric == nil ||
+		len(generationMetric.Metric) != 1 ||
+		generationMetric.Metric[0].Gauge.GetValue() != 7 {
+		t.Fatalf("campaign generation = %#v", generationMetric)
+	}
+
+	startedMetric := families[signalv1.MetricAcceptanceCampaignStartTimestamp]
+	if startedMetric == nil ||
+		len(startedMetric.Metric) != 1 ||
+		startedMetric.Metric[0].Gauge.GetValue() != float64(campaign.Spec.StartedAt.Unix()) {
+		t.Fatalf("campaign started timestamp = %#v", startedMetric)
 	}
 }
 
@@ -452,6 +472,261 @@ func TestCertificationMetricsCollectorPublishes5000NodeFleet(t *testing.T) {
 	status := families["project_signal_fleet_node_certification_status"]
 	if status == nil || len(status.Metric) != fleetSize {
 		t.Fatalf("node status metric count = %d, want %d", len(status.GetMetric()), fleetSize)
+	}
+}
+
+func TestAcceptanceMetricsMatchPersistedLifecycleContract(t *testing.T) {
+	t.Parallel()
+
+	startedAt := metav1.NewTime(time.Date(2026, time.December, 1, 1, 2, 3, 0, time.UTC))
+	finishedAt := metav1.NewTime(time.Date(2026, time.December, 1, 2, 3, 4, 0, time.UTC))
+	run := certificationStatusRun(
+		"contract-run",
+		"2026-12-01T01:00:00Z",
+		signalv1.RunPhaseFailed,
+		[]signalv1.CheckPhase{signalv1.CheckPhaseSucceeded, signalv1.CheckPhaseFailed},
+	)
+	run.Spec.Intent = &signalv1.RunIntent{
+		Purpose:               signalv1.RunPurposeSmoke,
+		ExecutionPath:         signalv1.RunExecutionPathExact,
+		QualificationEligible: false,
+	}
+	run.Status.Lifecycle = signalv1.RunLifecycleStatus{
+		Verdict:           signalv1.AcceptanceVerdictFailed,
+		Stage:             signalv1.AcceptanceLifecycleStageReleased,
+		Blocker:           signalv1.AcceptanceBlockerNone,
+		ClosedReason:      signalv1.AcceptanceClosedReasonRequiredStageFailed,
+		CurrentStage:      "r02-second",
+		CurrentStageIndex: 2,
+		CurrentStageTotal: 2,
+		StartedAt:         &startedAt,
+		FinishedAt:        &finishedAt,
+	}
+	run.Status.Evidence.Digest = "sha256:" + strings.Repeat("a", 64)
+
+	families := gatherCertificationMetrics(t, run)
+
+	lifecycle := families[signalv1.MetricAcceptanceLifecycle]
+	if lifecycle == nil || len(lifecycle.Metric) != 1 {
+		t.Fatalf("acceptance lifecycle = %#v", lifecycle)
+	}
+
+	assertMetricLabels(t, lifecycle.Metric[0], map[string]string{
+		"namespace":     "project-signal",
+		"node":          "participant-0",
+		"profile":       "profile-v1",
+		"suite":         "suite-v1",
+		"purpose":       "Smoke",
+		"verdict":       "Failed",
+		"stage":         "Released",
+		"blocker":       "None",
+		"closed_reason": "RequiredStageFailed",
+	})
+
+	if labels := metricLabels(lifecycle.Metric[0]); labels["run"] != "" || labels["run_uid"] != "" {
+		t.Fatalf("acceptance lifecycle exposed Run identity labels: %#v", labels)
+	}
+
+	if got := families[signalv1.MetricAcceptanceCurrentStage].Metric[0].Gauge.GetValue(); got != 2 {
+		t.Fatalf("current stage = %v, want 2", got)
+	}
+
+	if got := families[signalv1.MetricAcceptanceStartedTimestamp].Metric[0].Gauge.GetValue(); got != float64(startedAt.Unix()) {
+		t.Fatalf("started timestamp = %v, want %d", got, startedAt.Unix())
+	}
+
+	if got := families[signalv1.MetricAcceptanceFinishedTimestamp].Metric[0].Gauge.GetValue(); got != float64(finishedAt.Unix()) {
+		t.Fatalf("finished timestamp = %v, want %d", got, finishedAt.Unix())
+	}
+
+	evidence := families[signalv1.MetricAcceptanceEvidenceInfo]
+	assertMetricLabels(t, evidence.Metric[0], map[string]string{
+		"digest": run.Status.Evidence.Digest,
+	})
+}
+
+func TestAcceptanceMetricsReconstructFromStatusAfterCollectorRestart(t *testing.T) {
+	t.Parallel()
+
+	run := certificationStatusRun(
+		"restart-run",
+		"2026-12-01T01:00:00Z",
+		signalv1.RunPhaseRunning,
+		[]signalv1.CheckPhase{signalv1.CheckPhaseRunning, signalv1.CheckPhasePending},
+	)
+	run.Status.Lifecycle = signalv1.RunLifecycleStatus{
+		Verdict:           signalv1.AcceptanceVerdictRunning,
+		Stage:             signalv1.AcceptanceLifecycleStageExecuting,
+		Blocker:           signalv1.AcceptanceBlockerNone,
+		ClosedReason:      signalv1.AcceptanceClosedReasonNone,
+		CurrentStage:      "r01-first",
+		CurrentStageIndex: 1,
+		CurrentStageTotal: 2,
+	}
+
+	first := gatherCertificationMetrics(t, run)
+	second := gatherCertificationMetrics(t, run.DeepCopy())
+
+	firstMetric := first[signalv1.MetricAcceptanceLifecycle].Metric[0]
+
+	secondMetric := second[signalv1.MetricAcceptanceLifecycle].Metric[0]
+	if !reflect.DeepEqual(metricLabels(firstMetric), metricLabels(secondMetric)) ||
+		firstMetric.Gauge.GetValue() != secondMetric.Gauge.GetValue() {
+		t.Fatalf("reconstructed metric changed: first=%#v second=%#v", firstMetric, secondMetric)
+	}
+}
+
+func TestAcceptanceMetricLabelsMatchFrozenContract(t *testing.T) {
+	t.Parallel()
+
+	startedAt := metav1.NewTime(time.Date(2026, time.December, 1, 1, 2, 3, 0, time.UTC))
+	finishedAt := metav1.NewTime(time.Date(2026, time.December, 1, 2, 3, 4, 0, time.UTC))
+	run := certificationStatusRun(
+		"fixture-run",
+		"2026-12-01T01:00:00Z",
+		signalv1.RunPhaseSucceeded,
+		[]signalv1.CheckPhase{signalv1.CheckPhaseSucceeded},
+	)
+	run.Status.Lifecycle = signalv1.RunLifecycleStatus{
+		Verdict:           signalv1.AcceptanceVerdictPassed,
+		Stage:             signalv1.AcceptanceLifecycleStageReleased,
+		Blocker:           signalv1.AcceptanceBlockerNone,
+		ClosedReason:      signalv1.AcceptanceClosedReasonPassed,
+		CurrentStage:      "complete",
+		CurrentStageIndex: 1,
+		CurrentStageTotal: 1,
+		StartedAt:         &startedAt,
+		FinishedAt:        &finishedAt,
+	}
+	run.Status.Evidence.Digest = "sha256:" + strings.Repeat("c", 64)
+
+	campaign := &signalv1.CertificationCampaign{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "fixture-campaign",
+			Namespace: run.Namespace,
+		},
+		Spec: signalv1.CertificationCampaignSpec{
+			Profile:   run.Spec.Profile,
+			Suite:     run.Spec.Suite,
+			NodeName:  run.Spec.Participants[0].NodeName,
+			NodeUID:   run.Spec.Participants[0].NodeUID,
+			StartedAt: startedAt,
+			Deadline:  metav1.NewTime(startedAt.Add(time.Hour)),
+		},
+		Status: signalv1.CertificationCampaignStatus{
+			ObservedGeneration: 3,
+			Phase:              signalv1.CampaignPhaseRunning,
+		},
+	}
+
+	families := gatherCertificationMetricsObjects(t, run, campaign)
+
+	contract, err := signalv1.OperatorExperienceContractFixture()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, metricContract := range contract.Metrics {
+		family := families[metricContract.Name]
+		if family == nil || len(family.Metric) == 0 {
+			t.Fatalf("contract metric family %q is absent", metricContract.Name)
+		}
+
+		actual := make([]string, 0, len(family.Metric[0].Label))
+		for _, label := range family.Metric[0].Label {
+			actual = append(actual, label.GetName())
+		}
+
+		expected := append([]string(nil), metricContract.Labels...)
+
+		slices.Sort(actual)
+		slices.Sort(expected)
+
+		if !slices.Equal(actual, expected) {
+			t.Fatalf("metric %q labels = %#v, fixture = %#v", metricContract.Name, actual, expected)
+		}
+	}
+}
+
+func TestAcceptanceMetricFamiliesStayWithinFrozenSeriesBudget(t *testing.T) {
+	t.Parallel()
+
+	startedAt := metav1.NewTime(time.Date(2026, time.December, 1, 1, 2, 3, 0, time.UTC))
+	finishedAt := metav1.NewTime(time.Date(2026, time.December, 1, 2, 3, 4, 0, time.UTC))
+	run := certificationStatusRun(
+		"budget-run",
+		"2026-12-01T01:00:00Z",
+		signalv1.RunPhaseSucceeded,
+		[]signalv1.CheckPhase{signalv1.CheckPhaseSucceeded, signalv1.CheckPhaseSucceeded},
+	)
+	run.Status.Lifecycle = signalv1.RunLifecycleStatus{
+		Verdict:           signalv1.AcceptanceVerdictPassed,
+		Stage:             signalv1.AcceptanceLifecycleStageReleased,
+		Blocker:           signalv1.AcceptanceBlockerNone,
+		ClosedReason:      signalv1.AcceptanceClosedReasonPassed,
+		CurrentStage:      "complete",
+		CurrentStageIndex: 2,
+		CurrentStageTotal: 2,
+		StartedAt:         &startedAt,
+		FinishedAt:        &finishedAt,
+	}
+	run.Status.Evidence.Digest = "sha256:" + strings.Repeat("b", 64)
+
+	campaign := &signalv1.CertificationCampaign{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "budget-campaign",
+			Namespace: run.Namespace,
+		},
+		Spec: signalv1.CertificationCampaignSpec{
+			Profile:   run.Spec.Profile,
+			Suite:     run.Spec.Suite,
+			NodeName:  run.Spec.Participants[0].NodeName,
+			NodeUID:   run.Spec.Participants[0].NodeUID,
+			StartedAt: startedAt,
+			Deadline:  metav1.NewTime(startedAt.Add(time.Hour)),
+		},
+		Status: signalv1.CertificationCampaignStatus{
+			ObservedGeneration: 2,
+			Phase:              signalv1.CampaignPhaseRunning,
+		},
+	}
+
+	families := gatherCertificationMetricsObjects(t, run, campaign)
+
+	contract, err := signalv1.OperatorExperienceContractFixture()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	nodeSeries := 0
+	campaignSeries := 0
+
+	for _, metric := range contract.Metrics {
+		family := families[metric.Name]
+		if family == nil {
+			t.Fatalf("metric family %q is absent", metric.Name)
+		}
+
+		switch {
+		case slices.Contains(metric.Labels, "node"):
+			nodeSeries += len(family.Metric)
+		case slices.Contains(metric.Labels, "campaign"):
+			campaignSeries += len(family.Metric)
+		default:
+			continue
+		}
+	}
+
+	if nodeSeries != contract.SeriesBudgetPerNode {
+		t.Fatalf("acceptance node series = %d, budget = %d", nodeSeries, contract.SeriesBudgetPerNode)
+	}
+
+	if campaignSeries != contract.SeriesBudgetCampaign {
+		t.Fatalf(
+			"acceptance campaign series = %d, budget = %d",
+			campaignSeries,
+			contract.SeriesBudgetCampaign,
+		)
 	}
 }
 

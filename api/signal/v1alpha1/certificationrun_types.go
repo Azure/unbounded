@@ -311,6 +311,7 @@ type ExecutionPlanProvenance struct {
 // +kubebuilder:validation:XValidation:rule="has(self.resolvedPlan) == has(oldSelf.resolvedPlan) && (!has(self.resolvedPlan) || self.resolvedPlan == oldSelf.resolvedPlan)",message="resolvedPlan is immutable"
 // +kubebuilder:validation:XValidation:rule="has(self.planDigest) == has(oldSelf.planDigest) && (!has(self.planDigest) || self.planDigest == oldSelf.planDigest)",message="planDigest is immutable"
 // +kubebuilder:validation:XValidation:rule="has(self.planProvenance) == has(oldSelf.planProvenance) && (!has(self.planProvenance) || self.planProvenance == oldSelf.planProvenance)",message="planProvenance is immutable"
+// +kubebuilder:validation:XValidation:rule="has(self.intent) == has(oldSelf.intent) && (!has(self.intent) || self.intent == oldSelf.intent)",message="intent is immutable"
 // +kubebuilder:validation:XValidation:rule="self.participants.all(x, self.participants.filter(y, y.nodeName == x.nodeName).size() == 1)",message="participants must use unique nodeName values"
 // +kubebuilder:validation:XValidation:rule="(has(self.resolvedPlan) && size(self.resolvedPlan.phases) > 0) != (has(self.checks) && size(self.checks) > 0)",message="exactly one of resolvedPlan or legacy checks must be configured"
 // +kubebuilder:validation:XValidation:rule="!has(self.checks) || size(self.checks) == 0 || has(self.scriptBundle)",message="legacy checks require scriptBundle"
@@ -346,14 +347,17 @@ type CertificationRunSpec struct {
 	PlanDigest string `json:"planDigest,omitempty"`
 	// PlanProvenance pins shared execution inputs not carried by individual checks.
 	PlanProvenance *ExecutionPlanProvenance `json:"planProvenance,omitempty"`
-	Cancel         bool                     `json:"cancel,omitempty"`
-	Release        bool                     `json:"release,omitempty"`
+	// Intent distinguishes an exact-path non-certifying smoke from a qualification Run.
+	Intent  *RunIntent `json:"intent,omitempty"`
+	Cancel  bool       `json:"cancel,omitempty"`
+	Release bool       `json:"release,omitempty"`
 }
 
 type CampaignRunIdentity struct {
-	Name     string    `json:"name"`
-	UID      types.UID `json:"uid"`
-	Sequence int32     `json:"sequence"`
+	Name     string     `json:"name"`
+	UID      types.UID  `json:"uid"`
+	Sequence int32      `json:"sequence"`
+	Intent   *RunIntent `json:"intent,omitempty"`
 }
 
 type WorkflowStatus struct {
@@ -443,6 +447,8 @@ type CertificationRunStatus struct {
 	Reason   string         `json:"reason,omitempty"`
 	Workflow WorkflowStatus `json:"workflow,omitempty"`
 	Evidence EvidenceStatus `json:"evidence,omitempty"`
+	// Lifecycle is the controller-owned acceptance projection consumed by CLI and metrics.
+	Lifecycle RunLifecycleStatus `json:"lifecycle,omitempty"`
 	// Checks remains positionally aligned with spec.checks for legacy Runs or
 	// the flattened resolved plan stages for phase-based Runs.
 	// +kubebuilder:validation:MaxItems=256
