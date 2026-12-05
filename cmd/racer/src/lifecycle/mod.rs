@@ -1,4 +1,5 @@
-//! Pinned local services with explicit startup, drain, and ownership fences.
+//! Local services on NUMA node CPU masks with explicit startup, drain, and
+//! ownership fences.
 //!
 //! Fail closed: an unsuccessful ownership fence or an unexpected unwind of a
 //! live service aborts the process. Neither an error nor thread exit proves that
@@ -42,24 +43,25 @@ fn park_thread(timeout: Duration) {
 /// Work steps one service turn may run before the lane parks or yields.
 pub const WORK_BUDGET: usize = 64;
 
-/// One locally driven service and the CPU on which it is constructed.
+/// One locally driven service and the NUMA node CPU mask on which it is
+/// constructed.
 #[derive(Clone)]
 pub struct Lane {
     /// OS thread name, without embedded NUL bytes.
     pub name: String,
 
-    /// Allowed logical CPU ID.
-    pub cpu: usize,
+    /// Allowed logical CPUs on the lane's NUMA node.
+    pub cpus: std::collections::BTreeSet<usize>,
 }
 
-/// A pinned thread that drives one helper service for the lanes it serves.
+/// A thread that drives one helper service for the lanes it serves.
 #[derive(Clone)]
 pub struct Helper {
     /// OS thread name, without embedded NUL bytes.
     pub name: String,
 
-    /// Allowed logical CPU ID.
-    pub cpu: usize,
+    /// Allowed logical CPUs on the helper's NUMA node.
+    pub cpus: std::collections::BTreeSet<usize>,
 
     /// Lane indices in `Plan::lanes`. Several helpers may serve the same lane;
     /// duplicates within one helper are rejected. A lane starts only after
@@ -81,10 +83,10 @@ pub struct Plan {
     pub max_threads: usize,
 }
 
-/// Builds run on the pinned owner. Local services and futures need not be Send.
+/// Builds run on the node-masked owner. Local services and futures need not be Send.
 /// A helper thread builds exactly one service for the lanes it serves.
 pub trait Factory<S: Scope>: Sync {
-    /// Construct a lane service on its pinned owner thread.
+    /// Construct a lane service on its node-masked owner thread.
     fn build_lane(&self, lane: usize) -> Result<Box<dyn Service<S>>, S::Error>;
 
     /// Construct the one helper service driven by plan helper `helper`.
@@ -273,12 +275,15 @@ impl<S: Scope + Send> Group<S> {
         }
         let allowed = affinity::current_cpus()?;
         for lane in &self.plan.lanes {
-            if !allowed.contains(&lane.cpu) || lane.name.contains('\0') {
+            if lane.cpus.is_empty() || !lane.cpus.is_subset(&allowed) || lane.name.contains('\0') {
                 return Err(invalid());
             }
         }
         for helper in &self.plan.helpers {
-            if !allowed.contains(&helper.cpu) || helper.name.contains('\0') {
+            if helper.cpus.is_empty()
+                || !helper.cpus.is_subset(&allowed)
+                || helper.name.contains('\0')
+            {
                 return Err(invalid());
             }
             let mut served = vec![false; self.plan.lanes.len()];
@@ -1267,7 +1272,7 @@ fn lane_thread<S: Scope>(
         control: control.clone(),
         lane: Some(index),
     };
-    if let Err(error) = affinity::pin_cpu(lane.cpu)
+    if let Err(error) = affinity::set_cpus(&lane.cpus)
         .map_err(Into::into)
         .and_then(|()| {
             control.wait_for(&startup, |s| {
@@ -1385,7 +1390,7 @@ fn helper_thread<S: Scope>(
         control: control.clone(),
         lane: None,
     };
-    if let Err(error) = affinity::pin_cpu(helper.cpu) {
+    if let Err(error) = affinity::set_cpus(&helper.cpus) {
         control.lock().stats.drained += 1;
         return Err(error.into());
     }

@@ -39,8 +39,8 @@ impl IowqConfig {
         // Substitute the configured CPU budget. Unbounded work can block
         // indefinitely, so allow every admitted operation a worker rather than
         // imposing an unmeasured socket concurrency limit. SQ size is not an
-        // in-flight limit: ring shrinkage must not lower this second cap.
-        // Zero means "do not change", not "disable".
+        // in-flight limit: ring shrinkage or the kernel maximum clamp must not
+        // lower this second cap. Zero means "do not change", not "disable".
         [
             sq_entries.min(queue_entries).min(4 * self.cpu_budget),
             queue_entries,
@@ -275,6 +275,9 @@ mod tests {
             (2, 64, 32, [8, 32]),
             (2, 4, 64, [4, 64]),
             (1, 2, 1, [1, 1]),
+            // A clamped ring uses its actual SQ for the bounded cap and keeps
+            // the unclamped queue as the unbounded cap.
+            (1, 32768, 65536, [4, 65536]),
         ] {
             let config = IowqConfig::new(budget, cpus.clone()).unwrap();
             let mut ring = Fake::default();

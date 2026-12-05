@@ -41,7 +41,7 @@ fn default_plan() -> AffinityPlan {
     assert!(n > 0);
     println!(
         "host_default_io_shards={n} crypto_threads={} layout={:?}",
-        plan.crypto_groups().len(),
+        plan.helpers.len(),
         plan.pairs
     );
     plan
@@ -50,10 +50,11 @@ fn default_plan() -> AffinityPlan {
 fn owned_plan(plan: &AffinityPlan) -> AffinityPlan {
     AffinityPlan {
         pairs: plan.pairs.clone(),
+        helpers: plan.helpers.clone(),
         // Automatic mode already has room for the driver; finite caps need one
-        // extra slot without changing any I/O-to-crypto assignments.
+        // extra slot without changing any lane or helper placement.
         max_threads: plan.max_threads.saturating_add(1),
-        owner_cpu: None,
+        owner_cpus: None,
     }
 }
 
@@ -440,8 +441,9 @@ fn balanced_workload_covers_owners_without_multiplying_pages() {
 }
 
 #[test]
-fn automatic_and_capped_plans_preserve_shared_and_explicit_paired_crypto() {
+fn automatic_and_capped_plans_preserve_shared_and_explicit_crypto() {
     use racer::affinity::CpuLocation;
+    use racer::worker::HelperPlan;
     let mut config = default_config();
     let topology = EffectiveTopology {
         cpus: (0..12)
@@ -455,51 +457,57 @@ fn automatic_and_capped_plans_preserve_shared_and_explicit_paired_crypto() {
         quota: None,
         nics: vec![],
     };
-    for (cap, io, crypto) in [(usize::MAX, 8, 4), (8, 5, 3), (2, 1, 1)] {
+    for (cap, lanes, helpers, units) in [(usize::MAX, 1, 2, 8), (8, 1, 2, 5), (2, 1, 1, 1)] {
         config.max_threads = cap;
         let plan = AffinityPlan::from_topology(&config, topology.clone(), &[]).unwrap();
         let owned = owned_plan(&plan);
-        assert_eq!(owned.pairs.len(), io);
-        assert_eq!(owned.crypto_groups().len(), crypto);
+        assert_eq!(owned.pairs.len(), lanes);
+        assert_eq!(owned.helpers.len(), helpers);
+        assert_eq!(owned.capacity_units(), units);
         assert_eq!(owned.max_threads, cap.saturating_add(1));
-        assert!(io + crypto < owned.max_threads);
-        assert_eq!(owned.crypto_groups(), plan.crypto_groups());
+        assert!(lanes + helpers < owned.max_threads);
+        assert_eq!(owned.helpers, plan.helpers);
     }
     config.max_threads = 1;
     assert!(AffinityPlan::from_topology(&config, topology.clone(), &[]).is_err());
     config.max_threads = 2;
-    // Fixtures can explicitly assign a different crypto CPU to
-    // every I/O shard; shared execution is determined by CPU identity only.
     let mut paired = AffinityPlan::from_topology(&config, topology.clone(), &[]).unwrap();
+    assert_eq!((paired.pairs.len(), paired.helpers.len()), (1, 1));
+    // Fixtures can still construct several lanes on one NUMA share. Helpers are
+    // identical workers of that share, so one helper serves every lane.
     let first = paired.pairs[0].clone();
     paired.pairs = (0..4)
         .map(|worker| {
-            let mut pair = first.clone();
-            pair.worker = WorkerId(worker);
-            pair.io = topology.cpus[usize::from(worker) * 2].clone();
-            pair.crypto = topology.cpus[usize::from(worker) * 2 + 1].clone();
-            pair
+            let mut lane = first.clone();
+            lane.worker = WorkerId(worker);
+            lane
         })
         .collect();
+    paired.helpers = vec![HelperPlan {
+        node: first.node,
+        cpus: first.cpus.clone(),
+        lanes: (0..4).collect(),
+    }];
     paired.max_threads = 8;
-    assert_eq!(
-        owned_plan(&paired).crypto_groups(),
-        vec![vec![0], vec![1], vec![2], vec![3]]
-    );
+    assert_eq!(owned_plan(&paired).pairs.len(), 4);
+    assert_eq!(owned_plan(&paired).helpers.len(), 1);
     assert_eq!(owned_plan(&paired).max_threads, 9);
 }
 
 #[test]
 fn shared_directory_routes_cold_and_offline_reads_to_both_owners() {
     let mut plan = default_plan();
-    // Even a one-CPU host can execute two I/O shards sharing one crypto thread.
+    // Even a one-CPU host can execute two I/O shards sharing one crypto helper.
     // This is a routing test, not a benchmark sizing override.
     let mut second = plan.pairs[0].clone();
     second.worker = WorkerId(1);
     plan.pairs.truncate(1);
     plan.pairs.push(second);
-    plan.max_threads = 4; // Two I/O threads, one crypto thread, and the caller.
-    assert_eq!(plan.crypto_groups(), vec![vec![0, 1]]);
+    plan.helpers.truncate(1);
+    plan.helpers[0].lanes = vec![0, 1];
+    plan.max_threads = 4; // Two I/O threads, one crypto helper, and the caller.
+    assert_eq!(plan.helpers.len(), 1);
+    assert_eq!(plan.helpers[0].lanes, vec![0, 1]);
     let ids = vec![WorkerId(0), WorkerId(1)];
     let map = Arc::new(WorkerMap::new(ids.clone()).unwrap());
     let keys = balanced_keys(&map, 2, 2);
@@ -608,7 +616,9 @@ fn warm_page_allocations() {
     const KEYS: usize = 8;
     let mut plan = default_plan();
     plan.pairs.truncate(1);
-    plan.max_threads = 3; // One I/O thread, one crypto thread, and the caller.
+    plan.helpers.truncate(1);
+    plan.helpers[0].lanes = vec![0];
+    plan.max_threads = 3; // One I/O thread, one crypto helper, and the caller.
     let ids = vec![WorkerId(0)];
     let map = Arc::new(WorkerMap::new(ids.clone()).unwrap());
     let keys = balanced_keys(&map, 1, KEYS);
@@ -713,7 +723,7 @@ fn run_case(root: &std::path::Path, default: &AffinityPlan, mode: &str, concurre
     // Owned startup needs a slot for the benchmark driver (worker.rs::start).
     // Preserve the production-selected assignments/CPUs; this adds no worker.
     let plan = owned_plan(default);
-    let crypto_threads = plan.crypto_groups().len();
+    let crypto_threads = plan.helpers.len();
     let factory = Arc::new(Factory {
         resources: shared_resources(&plan, ids.clone()),
         root: root.into(),

@@ -1,6 +1,9 @@
 //! Linux CPU, cgroup, NUMA, and NIC discovery and calling-thread affinity.
-//! Placement policy belongs to the caller, not the runtime. Thread affinity
-//! itself is `racer_io::pin`.
+//! Placement puts one I/O lane on each eligible NUMA node and a per-node pool
+//! of crypto helpers beside it. Every lane, helper, and the RDMA owner receives
+//! its node's eligible CPU mask; no role is pinned to one CPU. Placement policy
+//! belongs to the caller, not the runtime. Thread affinity itself is
+//! `racer_io::pin`.
 pub use racer_io::pin::{current_cpus, pin_cpu, set_cpus};
 use racer_io::{Error, Result};
 use std::{
@@ -125,94 +128,256 @@ pub fn resident_numa_node(address: *const u8) -> Option<usize> {
     (result == 0 && status[0] >= 0).then_some(status[0] as usize)
 }
 
-/// One lane and its NUMA-local shared helper execution placement.
-pub struct Placement {
-    /// CPU that owns the lane's local graph.
-    pub lane: CpuLocation,
+/// Automatic helpers per NUMA node: one helper for each group of this many
+/// eligible CPUs.
+pub const CPUS_PER_HELPER: usize = 8;
 
-    /// CPU shared by the lane's helper service.
-    pub helper: CpuLocation,
+/// Cap on automatic helpers per NUMA node. Helpers park when idle and run on
+/// their node's full CPU mask, so this cap bounds wake fan-out rather than
+/// reserving cores.
+pub const MAX_HELPERS_PER_NODE: usize = 8;
+
+/// One planned I/O lane: its NUMA node, the node's eligible CPU mask, and the
+/// I/O capacity units the previous per-CPU placement gave that node.
+#[derive(Clone, Debug)]
+pub struct LanePlacement {
+    /// NUMA node, or none when the host has no usable NUMA information.
+    pub node: Option<usize>,
+
+    /// All eligible CPUs on the lane's node, sorted.
+    pub cpus: BTreeSet<usize>,
 
     /// Optional caller-filtered local device hint.
     pub nic: Option<NicLocality>,
+
+    /// Share of the node's I/O capacity units for this lane, used for its
+    /// bounded io-wq concurrency. Lanes on one node split the node total and
+    /// each gets at least one so it can make progress.
+    pub io_units: usize,
 }
 
-/// Place roughly two lanes per helper within effective CPU and thread budgets.
-/// Device filtering and lane identity limits remain caller policy.
+/// One planned crypto helper: its NUMA node mask and every lane it may serve.
+#[derive(Clone, Debug)]
+pub struct HelperPlacement {
+    /// NUMA node, or none when the host has no usable NUMA information.
+    pub node: Option<usize>,
+
+    /// All eligible CPUs on the helper's node, sorted.
+    pub cpus: BTreeSet<usize>,
+
+    /// Lane indices served by this helper. Several helpers may serve one lane.
+    pub lanes: Vec<usize>,
+}
+
+/// A complete lane and helper placement before worker identities are assigned.
+#[derive(Clone, Debug)]
+pub struct PlacementPlan {
+    /// One I/O lane per planned NUMA node.
+    pub lanes: Vec<LanePlacement>,
+
+    /// Per-node helper pools. Helpers are not paired with one lane.
+    pub helpers: Vec<HelperPlacement>,
+}
+
+impl PlacementPlan {
+    /// Number of I/O lanes the previous per-CPU placement would have created
+    /// for the same eligible CPUs, summed over planned NUMA nodes. Lanes on one
+    /// node carry apportioned shares, so summing them keeps that node's total.
+    /// Node-wide default budgets scale by this count, not by the smaller lane
+    /// count, so they stay equal to the previous layout's total.
+    pub fn capacity_units(&self) -> usize {
+        self.lanes.iter().map(|lane| lane.io_units).sum()
+    }
+}
+
+/// One discovered NUMA node and its automatic placement state.
+struct NodePlan {
+    node: Option<usize>,
+    cpus: Vec<CpuLocation>,
+    mask: BTreeSet<usize>,
+    nic: Option<NicLocality>,
+    lanes: usize,
+    helpers: usize,
+}
+
+/// Sort and filter eligible CPUs, group them by NUMA node, and order nodes by
+/// NIC locality then node ID.
+fn discover_nodes(mut topology: EffectiveTopology, allow_smt: bool) -> Result<Vec<NodePlan>> {
+    if topology.cpus.is_empty() {
+        return Err(Error::InvalidConfiguration);
+    }
+    topology.cpus.sort_by_key(|cpu| cpu.cpu);
+    if topology
+        .cpus
+        .windows(2)
+        .any(|pair| pair[0].cpu == pair[1].cpu)
+    {
+        return Err(Error::InvalidConfiguration);
+    }
+    if !allow_smt {
+        let mut cores = HashSet::new();
+        topology
+            .cpus
+            .retain(|cpu| cores.insert((cpu.package, cpu.core)));
+    }
+    topology.nics.sort_by(|a, b| a.device.cmp(&b.device));
+    topology.nics.retain(|nic| nic.numa_node.is_some());
+    let nics = topology.nics;
+    let mut grouped = BTreeMap::<Option<usize>, Vec<CpuLocation>>::new();
+    for cpu in topology.cpus {
+        grouped.entry(cpu.numa_node).or_default().push(cpu);
+    }
+    let mut nodes = grouped
+        .into_iter()
+        .map(|(node, cpus)| {
+            let mask = cpus.iter().map(|cpu| cpu.cpu).collect();
+            let nic = nics.iter().find(|nic| nic.numa_node == node).cloned();
+            NodePlan {
+                node,
+                cpus,
+                mask,
+                nic,
+                lanes: 0,
+                helpers: 0,
+            }
+        })
+        .collect::<Vec<_>>();
+    nodes.sort_by_key(|node| {
+        (
+            !nics.iter().any(|nic| nic.numa_node == node.node),
+            node.node,
+        )
+    });
+    Ok(nodes)
+}
+
+/// Whole CPUs the cgroup quota permits, at least one.
+fn quota_cpus(quota: Option<CpuQuota>) -> Option<usize> {
+    quota.map(|quota| {
+        usize::try_from(quota.quota.get() / quota.period.get())
+            .unwrap_or(usize::MAX)
+            .max(1)
+    })
+}
+
+/// I/O capacity units for each planned node, replaying how the previous
+/// per-CPU placement bounded its lanes by the quota and the thread budget.
+/// The first node in priority order consumes the shared budget, exactly as the
+/// old loop did, so later nodes can receive zero units.
+fn io_capacity_units(
+    nodes: &[NodePlan],
+    max_threads: usize,
+    quota: Option<usize>,
+    eligible: usize,
+) -> Vec<usize> {
+    let mut remaining = max_threads;
+    let mut available = quota.unwrap_or(eligible).min(eligible);
+    let mut units = vec![0; nodes.len()];
+    for (index, node) in nodes.iter().enumerate() {
+        if remaining < 2 || available == 0 {
+            break;
+        }
+        let count = node.cpus.len().min(remaining).min(available);
+        if count == 0 {
+            break;
+        }
+        // Nearest integral 2:1 split spends both remainder cores for n%3=2.
+        units[index] = count.saturating_sub(((count + 1) / 3).max(1)).max(1);
+        remaining -= count.max(2);
+        available -= count;
+    }
+    units
+}
+
+/// Split one node's I/O capacity units over the lanes placed on it. Each lane
+/// gets the integer quotient, the first `units % lanes` get one more, and every
+/// lane gets at least one so it can make progress. The progress floor makes the
+/// sum exceed `units` when there are more lanes than units.
+pub(crate) fn apportion_units(units: usize, lanes: usize) -> Vec<usize> {
+    if lanes == 0 {
+        return Vec::new();
+    }
+    let share = units / lanes;
+    let extra = units % lanes;
+    (0..lanes)
+        .map(|lane| (share + usize::from(lane < extra)).max(1))
+        .collect()
+}
+
+/// Place one I/O lane per NUMA node, with an automatic per-node helper pool,
+/// within effective CPU, quota, and thread budgets. Device filtering and lane
+/// identity limits remain caller policy.
 pub fn place(
     topology: EffectiveTopology,
     max_threads: usize,
     max_lanes: usize,
     allow_smt: bool,
-) -> Result<Vec<Placement>> {
-    if max_threads < 2 || topology.cpus.is_empty() {
+) -> Result<PlacementPlan> {
+    if max_threads < 2 || max_lanes == 0 {
         return Err(Error::InvalidConfiguration);
     }
-    // Fractional CPU capacity still permits two roles sharing one allowed CPU.
-    let quota = topology.quota.map(|quota| {
-        usize::try_from(quota.quota.get() / quota.period.get())
-            .unwrap_or(usize::MAX)
-            .max(1)
-    });
-    let mut cpus = topology.cpus;
-    cpus.sort_by_key(|cpu| cpu.cpu);
-    if cpus.windows(2).any(|pair| pair[0].cpu == pair[1].cpu) {
+    let quota = quota_cpus(topology.quota);
+    let mut nodes = discover_nodes(topology, allow_smt)?;
+    let eligible = nodes.iter().map(|node| node.cpus.len()).sum();
+    let thread_cap = quota.map_or(max_threads, |quota| max_threads.min(quota));
+    if thread_cap < 2 {
         return Err(Error::InvalidConfiguration);
     }
-    if !allow_smt {
-        let mut cores = HashSet::new();
-        cpus.retain(|cpu| cores.insert((cpu.package, cpu.core)));
+    nodes.truncate(max_lanes);
+    if nodes.is_empty() {
+        return Err(Error::InvalidConfiguration);
     }
-    let mut nics = topology.nics;
-    nics.sort_by(|a, b| a.device.cmp(&b.device));
-    nics.retain(|nic| nic.numa_node.is_some());
-    let capacity = quota.unwrap_or(cpus.len()).min(cpus.len());
-    let mut remaining = max_threads;
-    let mut available = capacity;
-    let mut nodes = BTreeMap::<_, Vec<_>>::new();
-    for cpu in cpus {
-        nodes.entry(cpu.numa_node).or_default().push(cpu);
+    for node in &mut nodes {
+        node.lanes = 1;
+        node.helpers = node
+            .cpus
+            .len()
+            .div_ceil(CPUS_PER_HELPER)
+            .clamp(1, MAX_HELPERS_PER_NODE);
     }
-    let mut nodes = nodes.into_iter().collect::<Vec<_>>();
-    nodes.sort_by_key(|(node, _)| (!nics.iter().any(|nic| nic.numa_node == *node), *node));
-    let mut pairs = Vec::new();
-    for (node, local) in nodes {
-        if remaining < 2 || available == 0 {
+    let mut total = nodes
+        .iter()
+        .map(|node| node.lanes + node.helpers)
+        .sum::<usize>();
+    // Shed helper threads on the lowest-priority nodes first. Helpers are not
+    // pinned, so one helper per node is still a working pool.
+    while total > thread_cap {
+        let Some(index) = nodes.iter().rposition(|node| node.helpers > 1) else {
             break;
-        }
-        // Prefer physical-core diversity among lanes even with SMT enabled.
-        let mut cores = HashSet::new();
-        let mut ordered = local
-            .into_iter()
-            .map(|cpu| (!cores.insert((cpu.package, cpu.core)), cpu))
-            .collect::<Vec<_>>();
-        ordered.sort_by_key(|(sibling, cpu)| (*sibling, cpu.cpu));
-        let mut local = ordered.into_iter().map(|(_, cpu)| cpu).collect::<Vec<_>>();
-        let count = local.len().min(remaining).min(available);
-        local.truncate(count);
-        // Nearest integral 2:1 split spends both remainder cores for n%3=2.
-        let helper_count = ((count + 1) / 3).max(1);
-        let lane_count = count.saturating_sub(helper_count).max(1);
-        let helpers = if count == 1 {
-            &local[..]
-        } else {
-            &local[lane_count..]
         };
-        let nic = nics.iter().find(|nic| nic.numa_node == node).cloned();
-        for (index, lane) in local[..lane_count].iter().enumerate() {
-            if pairs.len() >= max_lanes {
-                break;
-            }
-            pairs.push(Placement {
-                lane: lane.clone(),
-                helper: helpers[index % helpers.len()].clone(),
-                nic: nic.clone(),
+        nodes[index].helpers -= 1;
+        total -= 1;
+    }
+    // Drop whole nodes, lane and helpers together, only after every surviving
+    // node has one helper. Keep at least one lane and one helper.
+    while total > thread_cap && nodes.len() > 1 {
+        let removed = nodes.pop().ok_or(Error::InvalidConfiguration)?;
+        total -= removed.lanes + removed.helpers;
+    }
+    if total > thread_cap || nodes.is_empty() {
+        return Err(Error::InvalidConfiguration);
+    }
+    let units = io_capacity_units(&nodes, max_threads, quota, eligible);
+    let mut placements = PlacementPlan {
+        lanes: Vec::with_capacity(nodes.len()),
+        helpers: Vec::new(),
+    };
+    for (index, node) in nodes.iter().enumerate() {
+        placements.lanes.push(LanePlacement {
+            node: node.node,
+            cpus: node.mask.clone(),
+            nic: node.nic.clone(),
+            io_units: units[index],
+        });
+        for _ in 0..node.helpers {
+            placements.helpers.push(HelperPlacement {
+                node: node.node,
+                cpus: node.mask.clone(),
+                lanes: vec![index],
             });
         }
-        remaining -= count.max(2);
-        available -= count;
     }
-    Ok(pairs)
+    Ok(placements)
 }
 
 /// Why an explicit lane and helper count cannot be placed. The message names
@@ -228,18 +393,20 @@ impl std::fmt::Display for PlacementError {
 
 impl std::error::Error for PlacementError {}
 
-/// Exact roles without sharing CPUs, spread over NIC-local NUMA nodes (the
-/// first node when no NIC locality is known, then further nodes in preference
-/// order while the roles do not fit) in proportion to each node's eligible CPUs. Every lane's helper is on the lane's node.
-/// No CPU is reserved for the RDMA owner; the caller picks a leftover CPU
-/// when one exists and otherwise shares a helper's CPU.
+/// Exact lane and helper counts, with lanes round-robin over the
+/// highest-priority NUMA nodes that receive a helper. The number of active
+/// nodes is the smallest of the lane count, the helper count, and the node
+/// count, so fewer helpers than nodes never fails placement. Helpers are
+/// spread over those nodes in proportion to their lane counts, with at least
+/// one helper per node. Each node's I/O capacity units are divided among its
+/// lanes, and every role runs on its node's full eligible CPU mask.
 pub fn place_exact(
-    mut topology: EffectiveTopology,
+    topology: EffectiveTopology,
     max_threads: usize,
     lanes: usize,
     helpers: usize,
     allow_smt: bool,
-) -> std::result::Result<Vec<Placement>, PlacementError> {
+) -> std::result::Result<PlacementPlan, PlacementError> {
     let fail = |message: String| Err(PlacementError(message));
     let Some(total) = lanes.checked_add(helpers) else {
         return fail(format!(
@@ -251,135 +418,118 @@ pub fn place_exact(
             "io_workers={lanes} and crypto_helpers={helpers} must both be at least 1"
         ));
     }
-    if helpers > lanes {
-        return fail(format!(
-            "crypto_helpers={helpers} exceeds io_workers={lanes}; every helper needs a lane"
-        ));
-    }
     if total > max_threads {
         return fail(format!(
             "io_workers={lanes} + crypto_helpers={helpers} = {total} exceeds the worker thread \
              budget {max_threads} (max_threads minus the RDMA owner when RDMA is enabled)"
         ));
     }
-    if let Some(q) = topology.quota
-        && u128::from(q.quota.get()) / u128::from(q.period.get()) < total as u128
+    let quota = quota_cpus(topology.quota);
+    if let Some(q) = quota
+        && total > q
     {
+        let raw = topology.quota.expect("quota CPU count");
         return fail(format!(
-            "{total} pinned threads exceed the cgroup CPU quota {}/{} ({} whole CPUs)",
-            q.quota,
-            q.period,
-            u128::from(q.quota.get()) / u128::from(q.period.get())
+            "{total} threads exceed the cgroup CPU quota {}/{} ({q} whole CPUs)",
+            raw.quota, raw.period
         ));
     }
-    topology.cpus.sort_by_key(|cpu| cpu.cpu);
-    if let Some(pair) = topology
-        .cpus
-        .windows(2)
-        .find(|pair| pair[0].cpu == pair[1].cpu)
-    {
-        return fail(format!(
-            "CPU {} is listed twice in the topology",
-            pair[0].cpu
-        ));
+    let nodes = discover_nodes(topology, allow_smt)
+        .map_err(|_| PlacementError("eligible CPU topology is invalid".into()))?;
+    let eligible = nodes.iter().map(|node| node.cpus.len()).sum();
+    let active = lanes.min(helpers).min(nodes.len());
+    if active == 0 {
+        return fail("io_workers need at least one eligible CPU".into());
     }
-    let visible = topology.cpus.len();
-    if !allow_smt {
-        let mut cores = HashSet::new();
-        topology
-            .cpus
-            .retain(|cpu| cores.insert((cpu.package, cpu.core)));
+    let nodes = &nodes[..active];
+    let mut lane_nodes = Vec::with_capacity(lanes);
+    for lane in 0..lanes {
+        lane_nodes.push(lane % active);
     }
-    topology.nics.sort_by(|a, b| a.device.cmp(&b.device));
-    topology.nics.retain(|nic| nic.numa_node.is_some());
-    let mut nodes = BTreeMap::<_, Vec<_>>::new();
-    for cpu in topology.cpus {
-        nodes.entry(cpu.numa_node).or_default().push(cpu);
+    let mut lane_counts = vec![0usize; active];
+    for &node in &lane_nodes {
+        lane_counts[node] += 1;
     }
-    if nodes.contains_key(&None) {
-        return fail(
-            "NUMA node of some usable CPUs is unknown; exact placement needs NUMA locality".into(),
-        );
-    }
-    let has_nic = |node: &Option<usize>| topology.nics.iter().any(|nic| nic.numa_node == *node);
-    let mut nodes = nodes.into_iter().collect::<Vec<_>>();
-    nodes.sort_by_key(|(node, _)| (!has_nic(node), *node));
-    let eligible = nodes.iter().map(|(_, local)| local.len()).sum::<usize>();
-    let per_node = nodes
-        .iter()
-        .map(|(node, local)| format!("node{}={}", node.unwrap_or_default(), local.len()))
-        .collect::<Vec<_>>()
-        .join(" ");
-    // Spread over every NIC-local node (the first node when no NIC locality is
-    // known), then add further nodes in preference order until the roles fit.
-    let mut chosen = nodes
-        .iter()
-        .filter(|(node, _)| has_nic(node))
-        .count()
-        .max(1);
-    while chosen < nodes.len()
-        && nodes[..chosen].iter().map(|(_, l)| l.len()).sum::<usize>() < total
-    {
-        chosen += 1;
-    }
-    let nodes = nodes.into_iter().take(chosen).collect::<Vec<_>>();
-    let capacity = nodes
-        .iter()
-        .map(|(_, local)| local.len())
+    let helper_counts =
+        allocate_helpers(&lane_counts, helpers).expect("active nodes never outnumber helpers");
+    let units = io_capacity_units(nodes, max_threads, quota, eligible);
+    let shares = (0..active)
+        .map(|node| apportion_units(units[node], lane_counts[node]))
         .collect::<Vec<_>>();
-    let Some(split) = split_exact(&capacity, lanes, helpers) else {
-        return fail(format!(
-            "io_workers={lanes} + crypto_helpers={helpers} = {total} do not fit on distinct CPUs \
-             with each helper NUMA-local to its lanes: {eligible} of {visible} usable CPUs are \
-             eligible (RACER_ALLOW_SMT={allow_smt}); eligible CPUs per node: {}",
-            per_node
-        ));
+    let mut next_share = vec![0usize; active];
+    let mut per_node_lanes = vec![Vec::new(); active];
+    for (lane, &node) in lane_nodes.iter().enumerate() {
+        per_node_lanes[node].push(lane);
+    }
+    let mut placements = PlacementPlan {
+        lanes: Vec::with_capacity(lanes),
+        helpers: Vec::with_capacity(helpers),
     };
-    let mut placements = Vec::with_capacity(lanes);
-    for ((node, local), (node_lanes, node_helpers)) in nodes.into_iter().zip(split) {
-        if node_lanes == 0 {
-            continue;
+    for &node in &lane_nodes {
+        let plan = &nodes[node];
+        let share = shares[node][next_share[node]];
+        next_share[node] += 1;
+        placements.lanes.push(LanePlacement {
+            node: plan.node,
+            cpus: plan.mask.clone(),
+            nic: plan.nic.clone(),
+            io_units: share,
+        });
+    }
+    for (node, count) in helper_counts.into_iter().enumerate() {
+        for _ in 0..count {
+            placements.helpers.push(HelperPlacement {
+                node: nodes[node].node,
+                cpus: nodes[node].mask.clone(),
+                lanes: per_node_lanes[node].clone(),
+            });
         }
-        let mut cores = HashSet::new();
-        let mut ordered = local
-            .into_iter()
-            .map(|cpu| (!cores.insert((cpu.package, cpu.core)), cpu))
-            .collect::<Vec<_>>();
-        ordered.sort_by_key(|(sibling, cpu)| (*sibling, cpu.cpu));
-        let local = ordered.into_iter().map(|(_, cpu)| cpu).collect::<Vec<_>>();
-        let nic = topology.nics.iter().find(|nic| nic.numa_node == node);
-        placements.extend((0..node_lanes).map(|index| Placement {
-            lane: local[index].clone(),
-            helper: local[node_lanes + index % node_helpers].clone(),
-            nic: nic.cloned(),
-        }));
     }
     Ok(placements)
 }
 
-/// Split lanes and helpers over nodes with the given CPU capacities, roughly in
-/// proportion to capacity. Each node with lanes gets 1..=lanes helpers and no
-/// more roles than CPUs. None when no such split exists.
-fn split_exact(capacity: &[usize], lanes: usize, helpers: usize) -> Option<Vec<(usize, usize)>> {
-    let mut split = vec![(0usize, 0usize); capacity.len()];
-    // Helpers first: each needs one CPU plus at least one lane CPU.
-    for _ in 0..helpers {
-        let node = (0..capacity.len())
-            .filter(|&n| 2 * (split[n].1 + 1) <= capacity[n])
-            .min_by_key(|&n| ((split[n].1 + 1) * 1_000_000 / capacity[n], n))?;
-        split[node].1 += 1;
+/// Helpers per active node: proportional to lane counts, with at least one
+/// helper per node. None when there are fewer helpers than nodes with lanes.
+fn allocate_helpers(lanes: &[usize], helpers: usize) -> Option<Vec<usize>> {
+    if lanes.is_empty() || helpers < lanes.len() {
+        return None;
     }
-    // Every helper's node needs at least as many lanes as helpers.
-    for entry in &mut split {
-        entry.0 = entry.1;
+    let total = lanes.iter().sum::<usize>();
+    if total == 0 {
+        return None;
     }
-    for _ in 0..lanes - helpers {
-        let node = (0..capacity.len())
-            .filter(|&n| split[n].1 > 0 && split[n].0 + split[n].1 < capacity[n])
-            .min_by_key(|&n| ((split[n].0 + split[n].1 + 1) * 1_000_000 / capacity[n], n))?;
-        split[node].0 += 1;
+    let mut counts = lanes
+        .iter()
+        .map(|&node_lanes| helpers * node_lanes / total)
+        .collect::<Vec<_>>();
+    let mut assigned = counts.iter().sum::<usize>();
+    for count in &mut counts {
+        if *count == 0 {
+            *count = 1;
+            assigned += 1;
+        }
     }
-    Some(split)
+    // A one-helper floor can raise the total above the requested count. Take
+    // the excess back from the largest pools, preserving at least one each.
+    while assigned > helpers {
+        let index = (0..counts.len())
+            .filter(|&index| counts[index] > 1)
+            .max_by_key(|&index| counts[index])?;
+        counts[index] -= 1;
+        assigned -= 1;
+    }
+    if assigned < helpers {
+        let mut remainders = lanes
+            .iter()
+            .enumerate()
+            .map(|(index, &node_lanes)| ((helpers * node_lanes) % total, index))
+            .collect::<Vec<_>>();
+        remainders.sort_by_key(|&(remainder, index)| (std::cmp::Reverse(remainder), index));
+        for &(_, index) in remainders.iter().take(helpers - assigned) {
+            counts[index] += 1;
+        }
+    }
+    Some(counts)
 }
 
 /// Placement regressions independent of application worker IDs and rails.
@@ -387,53 +537,34 @@ fn split_exact(capacity: &[usize], lanes: usize, helpers: usize) -> Option<Vec<(
 mod placement_tests {
     use super::*;
 
-    /// Nearest integral 2:1 assignment uses every eligible core and keeps helpers local.
-    #[test]
-    fn one_through_nine_fill_eligible_cores_with_local_shared_crypto() {
-        for (cores, lanes, helpers) in [
-            (1, 1, 1),
-            (2, 1, 1),
-            (3, 2, 1),
-            (4, 3, 1),
-            (5, 3, 2),
-            (6, 4, 2),
-            (7, 5, 2),
-            (8, 5, 3),
-            (9, 6, 3),
-        ] {
-            for smt in [false, true] {
-                let topology = EffectiveTopology {
-                    cpus: (0..cores)
-                        .map(|cpu| CpuLocation {
-                            cpu,
-                            package: 0,
-                            core: cpu,
-                            numa_node: Some(0),
-                        })
-                        .collect(),
-                    quota: None,
-                    nics: vec![],
-                };
-                let plan = place(topology, usize::MAX, usize::MAX, smt).unwrap();
-                assert_eq!(plan.len(), lanes, "cores={cores}, smt={smt}");
-                assert_eq!(
-                    plan.iter()
-                        .map(|p| p.helper.cpu)
-                        .collect::<BTreeSet<_>>()
-                        .len(),
-                    helpers
-                );
-                let assigned = plan
-                    .iter()
-                    .flat_map(|p| [p.lane.cpu, p.helper.cpu])
-                    .collect::<BTreeSet<_>>();
-                assert_eq!(assigned, (0..cores).collect());
-                assert!(plan.iter().all(|p| p.lane.numa_node == p.helper.numa_node));
-                if cores > 1 {
-                    assert!(plan.iter().all(|p| p.lane.cpu != p.helper.cpu));
-                }
-            }
+    fn node(cpus: impl IntoIterator<Item = usize>, node: usize) -> Vec<CpuLocation> {
+        cpus.into_iter()
+            .map(|cpu| CpuLocation {
+                cpu,
+                package: node,
+                core: cpu % 72,
+                numa_node: Some(node),
+            })
+            .collect()
+    }
+
+    fn topology(cpus: Vec<CpuLocation>, quota: Option<(u64, u64)>) -> EffectiveTopology {
+        EffectiveTopology {
+            cpus,
+            quota: quota.map(|(quota, period)| CpuQuota {
+                quota: NonZeroU64::new(quota).unwrap(),
+                period: NonZeroU64::new(period).unwrap(),
+            }),
+            nics: vec![],
         }
+    }
+
+    fn helper_counts(plan: &PlacementPlan) -> BTreeMap<Option<usize>, usize> {
+        let mut counts = BTreeMap::new();
+        for helper in &plan.helpers {
+            *counts.entry(helper.node).or_default() += 1;
+        }
+        counts
     }
 
     /// The calling thread's node and a written page's node are reported on
@@ -477,132 +608,380 @@ mod placement_tests {
         unsafe { libc::munmap(untouched, 4096) };
     }
 
-    /// Two packages, one NUMA node each, `cores` cores per package, SMT pairs
-    /// numbered like Linux (sibling = cpu + 2 * cores), NICs on both nodes.
-    fn two_socket(cores: usize) -> EffectiveTopology {
-        EffectiveTopology {
-            cpus: (0..4 * cores)
-                .map(|cpu| {
-                    let package = (cpu % (2 * cores)) / cores;
-                    CpuLocation {
-                        cpu,
-                        package,
-                        core: cpu % cores,
-                        numa_node: Some(package),
-                    }
-                })
-                .collect(),
-            quota: None,
-            nics: (0..2)
-                .map(|node| NicLocality {
-                    device: format!("mlx5_{node}"),
-                    numa_node: Some(node),
-                })
-                .collect(),
-        }
-    }
-
-    fn check_exact(plan: &[Placement], lanes: usize, helpers: usize) {
-        assert_eq!(plan.len(), lanes);
-        let cpus = plan
-            .iter()
-            .flat_map(|p| [p.lane.cpu, p.helper.cpu])
-            .collect::<BTreeSet<_>>();
-        assert_eq!(cpus.len(), lanes + helpers, "roles share CPUs");
-        let lane_cpus = plan.iter().map(|p| p.lane.cpu).collect::<BTreeSet<_>>();
-        let helper_cpus = plan.iter().map(|p| p.helper.cpu).collect::<BTreeSet<_>>();
-        assert!(lane_cpus.is_disjoint(&helper_cpus));
-        for p in plan {
-            assert_eq!(p.lane.numa_node, p.helper.numa_node);
-            assert_eq!(p.nic.as_ref().unwrap().numa_node, p.lane.numa_node);
-        }
-    }
-
-    /// Explicit counts larger than one node spread proportionally over both
-    /// NIC-local nodes, with SMT on (64/64 of 256) and off (63/63 of 128).
+    /// A four-CPU node gets one I/O lane and one helper, both on the full mask.
     #[test]
-    fn exact_counts_spread_over_two_numa_nodes() {
-        for (smt, lanes, helpers) in [
-            (true, 64, 64),
-            (false, 63, 63),
-            (true, 170, 85),
-            (false, 64, 64),
-        ] {
-            let plan = place_exact(two_socket(64), 255, lanes, helpers, smt).unwrap();
-            check_exact(&plan, lanes, helpers);
-            let on = |node| {
-                plan.iter()
-                    .filter(|p| p.lane.numa_node == Some(node))
-                    .count()
-            };
-            assert!(
-                on(0).abs_diff(on(1)) <= 1,
-                "smt={smt}: {} vs {}",
-                on(0),
-                on(1)
-            );
-            if !smt {
-                // Lanes stay on distinct physical cores when SMT is disallowed.
-                let cores = plan
-                    .iter()
-                    .flat_map(|p| [&p.lane, &p.helper])
-                    .map(|c| (c.package, c.core))
-                    .collect::<BTreeSet<_>>();
-                assert_eq!(cores.len(), lanes + helpers);
-            }
-        }
-        // Small counts still use both rail nodes.
-        let plan = place_exact(two_socket(64), 255, 4, 2, false).unwrap();
-        check_exact(&plan, 4, 2);
+    fn small_node_gets_one_lane_and_one_helper_with_the_node_mask() {
+        let plan = place(topology(node(0..4, 0), None), usize::MAX, usize::MAX, false).unwrap();
+        assert_eq!(plan.lanes.len(), 1);
+        assert_eq!(plan.helpers.len(), 1);
+        assert_eq!(plan.lanes[0].node, Some(0));
+        assert_eq!(plan.lanes[0].cpus, BTreeSet::from([0, 1, 2, 3]));
+        assert_eq!(plan.helpers[0].node, Some(0));
+        assert_eq!(plan.helpers[0].cpus, BTreeSet::from([0, 1, 2, 3]));
+        assert_eq!(plan.helpers[0].lanes, vec![0]);
+        assert_eq!(plan.lanes[0].io_units, 3);
+        assert_eq!(plan.capacity_units(), 3);
+    }
+
+    /// Two 72-CPU nodes get two lanes and the per-node helper cap, with each
+    /// role restricted to its own node's mask.
+    #[test]
+    fn two_large_nodes_get_one_lane_and_eight_helpers_each() {
+        let cpus: Vec<CpuLocation> = node(0..72, 0).into_iter().chain(node(72..144, 1)).collect();
+        let plan = place(topology(cpus, None), usize::MAX, usize::MAX, false).unwrap();
+        assert_eq!(plan.lanes.len(), 2);
+        assert_eq!(plan.helpers.len(), CPUS_PER_HELPER * 2);
         assert_eq!(
-            plan.iter().filter(|p| p.lane.numa_node == Some(1)).count(),
-            2
+            helper_counts(&plan),
+            BTreeMap::from([(Some(0), CPUS_PER_HELPER), (Some(1), CPUS_PER_HELPER)])
+        );
+        for (lane, expected) in plan
+            .lanes
+            .iter()
+            .zip([(0usize, 0usize..72), (1usize, 72usize..144)])
+        {
+            assert_eq!(lane.node, Some(expected.0));
+            assert_eq!(lane.cpus, expected.1.collect());
+            assert_eq!(lane.io_units, 48);
+        }
+        for helper in &plan.helpers {
+            let (node, range) = match helper.node {
+                Some(0) => (0, 0usize..72),
+                Some(1) => (1, 72usize..144),
+                other => panic!("unexpected node {other:?}"),
+            };
+            assert_eq!(helper.cpus, range.collect());
+            assert_eq!(helper.lanes, vec![node]);
+        }
+        assert_eq!(plan.capacity_units(), 96);
+    }
+
+    /// NIC-local nodes come first even when their node ID is higher.
+    #[test]
+    fn nic_local_nodes_lead_placement_and_helpers() {
+        let mut topology = topology(
+            {
+                let cpus: Vec<CpuLocation> =
+                    node(0..8, 0).into_iter().chain(node(8..16, 1)).collect();
+                cpus
+            },
+            None,
+        );
+        topology.nics.push(NicLocality {
+            device: "mlx5_0".into(),
+            numa_node: Some(1),
+        });
+        let plan = place(topology, usize::MAX, usize::MAX, false).unwrap();
+        assert_eq!(plan.lanes[0].node, Some(1));
+        assert_eq!(plan.lanes[1].node, Some(0));
+        assert_eq!(plan.helpers[0].node, Some(1));
+        assert_eq!(plan.lanes[0].nic.as_ref().unwrap().device, "mlx5_0");
+    }
+
+    /// SMT filtering removes siblings from the lane and helper masks.
+    #[test]
+    fn smt_filtering_removes_siblings_from_masks() {
+        let cpus: Vec<CpuLocation> = (0..8)
+            .map(|cpu| CpuLocation {
+                cpu,
+                package: 0,
+                core: cpu % 4,
+                numa_node: Some(0),
+            })
+            .collect();
+        let physical = place(topology(cpus.clone(), None), usize::MAX, usize::MAX, false).unwrap();
+        assert_eq!(physical.lanes[0].cpus, BTreeSet::from([0, 1, 2, 3]));
+        assert_eq!(physical.helpers[0].cpus, BTreeSet::from([0, 1, 2, 3]));
+        let logical = place(topology(cpus, None), usize::MAX, usize::MAX, true).unwrap();
+        assert_eq!(
+            logical.lanes[0].cpus,
+            BTreeSet::from([0, 1, 2, 3, 4, 5, 6, 7])
+        );
+        assert_eq!(logical.helpers[0].cpus, logical.lanes[0].cpus);
+    }
+
+    /// A quota shrinks helper pools before it drops any node.
+    #[test]
+    fn quota_reduces_helpers_first_and_keeps_the_node_mask() {
+        let plan = place(
+            topology(node(0..72, 0), Some((5, 1))),
+            usize::MAX,
+            usize::MAX,
+            false,
+        )
+        .unwrap();
+        assert_eq!(plan.lanes.len(), 1);
+        assert_eq!(plan.helpers.len(), 4);
+        assert_eq!(plan.lanes[0].io_units, 3);
+        assert_eq!(plan.capacity_units(), 3);
+        let plan = place(
+            topology(node(0..72, 0), Some((2, 1))),
+            usize::MAX,
+            usize::MAX,
+            false,
+        )
+        .unwrap();
+        assert_eq!(plan.lanes.len(), 1);
+        assert_eq!(plan.helpers.len(), 1);
+        assert_eq!(plan.lanes[0].cpus, (0..72).collect::<BTreeSet<_>>());
+        assert!(
+            place(
+                topology(node(0..72, 0), Some((1, 1))),
+                usize::MAX,
+                usize::MAX,
+                false,
+            )
+            .is_err()
         );
     }
 
-    /// Failures name the constraint that does not fit.
+    /// The thread budget shrinks helpers before dropping the lowest-priority
+    /// node, lane and helper pool together.
     #[test]
-    fn exact_failures_explain_what_does_not_fit() {
-        let message = |lanes, helpers, threads, smt| {
-            place_exact(two_socket(64), threads, lanes, helpers, smt)
-                .err()
-                .unwrap()
-                .to_string()
-        };
-        assert!(message(65, 65, 255, false).contains("eligible CPUs per node: node0=64 node1=64"));
-        assert!(message(65, 65, 255, false).contains("RACER_ALLOW_SMT=false"));
-        assert!(message(64, 64, 100, true).contains("thread budget 100"));
-        assert!(message(4, 5, 100, true).contains("exceeds io_workers"));
-        assert!(message(0, 1, 100, true).contains("at least 1"));
-        // A 3-CPU node holds at most one helper; the rest go elsewhere.
-        assert_eq!(split_exact(&[3, 64], 10, 5), Some(vec![(0, 0), (10, 5)]));
-        assert_eq!(split_exact(&[3, 64], 33, 33), Some(vec![(1, 1), (32, 32)]));
-        assert_eq!(split_exact(&[3, 3], 2, 2), Some(vec![(1, 1), (1, 1)]));
-        assert_eq!(split_exact(&[3, 3], 3, 2), Some(vec![(2, 1), (1, 1)]));
-        assert_eq!(split_exact(&[3, 3], 3, 3), None);
+    fn thread_budget_shrinks_helpers_then_drops_nodes() {
+        let cpus: Vec<CpuLocation> = node(0..72, 0).into_iter().chain(node(72..144, 1)).collect();
+        let plan = place(topology(cpus.clone(), None), 10, usize::MAX, false).unwrap();
+        assert_eq!(plan.lanes.len(), 2);
+        assert_eq!(
+            helper_counts(&plan),
+            BTreeMap::from([(Some(0), 7), (Some(1), 1)])
+        );
+        let plan = place(topology(cpus.clone(), None), 3, usize::MAX, false).unwrap();
+        assert_eq!(plan.lanes.len(), 1);
+        assert_eq!(plan.lanes[0].node, Some(0));
+        assert_eq!(plan.helpers.len(), 1);
+        assert_eq!(plan.helpers[0].node, Some(0));
+        // A non-NIC-local higher node id is dropped before a lower one.
+        let mut with_nic = topology(cpus, None);
+        with_nic.nics.push(NicLocality {
+            device: "mlx5_0".into(),
+            numa_node: Some(1),
+        });
+        let plan = place(with_nic, 3, usize::MAX, false).unwrap();
+        assert_eq!(plan.lanes.len(), 1);
+        assert_eq!(plan.lanes[0].node, Some(1));
+        assert_eq!(plan.helpers[0].node, Some(1));
+        assert!(place(topology(node(0..4, 0), None), 1, usize::MAX, false).is_err());
     }
 
-    /// Caller identity limits do not overflow, and malformed CPU sets fail before placement.
+    /// Capacity units reproduce the old per-CPU lane count under quota and
+    /// thread budgets.
     #[test]
-    fn lane_caps_and_invalid_topology_are_explicit() {
-        let hardware = EffectiveTopology {
-            cpus: (0..9)
-                .map(|cpu| CpuLocation {
-                    cpu,
-                    package: 0,
-                    core: cpu,
-                    numa_node: Some(0),
-                })
-                .collect(),
-            quota: None,
-            nics: vec![],
-        };
-        for cap in 0..8 {
+    fn capacity_units_match_the_previous_lane_counts() {
+        let four = place(topology(node(0..4, 0), None), usize::MAX, usize::MAX, false).unwrap();
+        assert_eq!(four.capacity_units(), 3);
+        let large: Vec<CpuLocation> = node(0..72, 0).into_iter().chain(node(72..144, 1)).collect();
+        assert_eq!(
+            place(topology(large.clone(), None), usize::MAX, usize::MAX, false)
+                .unwrap()
+                .capacity_units(),
+            96
+        );
+        assert_eq!(
+            place(topology(large.clone(), None), 30, usize::MAX, false)
+                .unwrap()
+                .capacity_units(),
+            20
+        );
+        assert_eq!(
+            place(
+                topology(large, Some((16, 1))),
+                usize::MAX,
+                usize::MAX,
+                false
+            )
+            .unwrap()
+            .capacity_units(),
+            11
+        );
+    }
+
+    /// Explicit lanes go round-robin over helper-backed nodes, and helpers are
+    /// apportioned by lane count with at least one per node.
+    #[test]
+    fn explicit_counts_spread_lanes_and_helpers_by_node_lane_count() {
+        let cpus: Vec<CpuLocation> = node(0..4, 0).into_iter().chain(node(4..8, 1)).collect();
+        let plan = place_exact(topology(cpus.clone(), None), 20, 5, 3, false).unwrap();
+        assert_eq!(plan.lanes.len(), 5);
+        assert_eq!(
+            plan.lanes.iter().map(|lane| lane.node).collect::<Vec<_>>(),
+            vec![Some(0), Some(1), Some(0), Some(1), Some(0)]
+        );
+        assert_eq!(
+            helper_counts(&plan),
+            BTreeMap::from([(Some(0), 2), (Some(1), 1)])
+        );
+        assert_eq!(plan.helpers[0].lanes, vec![0, 2, 4]);
+        assert_eq!(plan.helpers[1].lanes, vec![0, 2, 4]);
+        assert_eq!(plan.helpers[2].lanes, vec![1, 3]);
+        for lane in &plan.lanes {
             assert_eq!(
-                place(hardware.clone(), 9, cap, false).unwrap().len(),
-                cap.min(6)
+                lane.cpus,
+                if lane.node == Some(0) {
+                    (0..4).collect()
+                } else {
+                    (4..8).collect()
+                }
             );
         }
+        assert_eq!(plan.capacity_units(), 6);
+        // Helpers may outnumber lanes now.
+        let many = place_exact(topology(cpus, None), 20, 2, 5, false).unwrap();
+        assert_eq!(many.helpers.len(), 5);
+    }
+
+    /// Fewer helpers than NUMA nodes limit lanes to the highest-priority
+    /// nodes that can each receive a helper.
+    #[test]
+    fn explicit_counts_limit_lanes_to_helper_backed_nodes() {
+        let cpus: Vec<CpuLocation> = node(0..4, 0).into_iter().chain(node(4..8, 1)).collect();
+        let plan = place_exact(topology(cpus, None), 20, 2, 1, false).unwrap();
+        assert_eq!(
+            plan.lanes.iter().map(|lane| lane.node).collect::<Vec<_>>(),
+            vec![Some(0), Some(0)]
+        );
+        assert!(
+            plan.lanes
+                .iter()
+                .all(|lane| lane.cpus == BTreeSet::from([0, 1, 2, 3]))
+        );
+        assert_eq!(helper_counts(&plan), BTreeMap::from([(Some(0), 1)]));
+        assert_eq!(plan.helpers[0].lanes, vec![0, 1]);
+    }
+
+    /// Four lanes and two helpers on three nodes spread over the first two
+    /// nodes, one helper each; the third node receives nothing.
+    #[test]
+    fn explicit_counts_spread_lanes_over_helper_backed_nodes_only() {
+        let cpus: Vec<CpuLocation> = node(0..4, 0)
+            .into_iter()
+            .chain(node(4..8, 1))
+            .chain(node(8..12, 2))
+            .collect();
+        let plan = place_exact(topology(cpus, None), 20, 4, 2, false).unwrap();
+        assert_eq!(
+            plan.lanes.iter().map(|lane| lane.node).collect::<Vec<_>>(),
+            vec![Some(0), Some(1), Some(0), Some(1)]
+        );
+        assert_eq!(
+            helper_counts(&plan),
+            BTreeMap::from([(Some(0), 1), (Some(1), 1)])
+        );
+        assert_eq!(plan.helpers[0].lanes, vec![0, 2]);
+        assert_eq!(plan.helpers[1].lanes, vec![1, 3]);
+        assert!(!plan.lanes.iter().any(|lane| lane.node == Some(2)));
+    }
+
+    /// More helpers than lanes keep both nodes and apportion the pool by lane
+    /// count.
+    #[test]
+    fn explicit_counts_keep_both_nodes_when_helpers_outnumber_lanes() {
+        let cpus: Vec<CpuLocation> = node(0..4, 0).into_iter().chain(node(4..8, 1)).collect();
+        let plan = place_exact(topology(cpus, None), 20, 3, 5, false).unwrap();
+        assert_eq!(
+            plan.lanes.iter().map(|lane| lane.node).collect::<Vec<_>>(),
+            vec![Some(0), Some(1), Some(0)]
+        );
+        assert_eq!(
+            helper_counts(&plan),
+            BTreeMap::from([(Some(0), 3), (Some(1), 2)])
+        );
+        assert!(
+            plan.helpers[..3]
+                .iter()
+                .all(|helper| helper.node == Some(0) && helper.lanes == vec![0, 2])
+        );
+        assert!(
+            plan.helpers[3..]
+                .iter()
+                .all(|helper| helper.node == Some(1) && helper.lanes == vec![1])
+        );
+    }
+
+    /// Explicit lanes on one node split that node's units instead of each
+    /// claiming the whole total. Automatic placement keeps one lane with the
+    /// full node total, and the progress floor covers nodes with more lanes
+    /// than units.
+    #[test]
+    fn explicit_lanes_split_node_units_with_a_progress_floor() {
+        let large = topology(node(0..72, 0), None);
+        let plan = place_exact(large.clone(), usize::MAX, 10, 10, false).unwrap();
+        assert_eq!(
+            plan.lanes
+                .iter()
+                .map(|lane| lane.io_units)
+                .collect::<Vec<_>>(),
+            vec![5, 5, 5, 5, 5, 5, 5, 5, 4, 4]
+        );
+        assert_eq!(
+            plan.lanes.iter().map(|lane| lane.io_units).sum::<usize>(),
+            48
+        );
+        assert_eq!(plan.capacity_units(), 48);
+        assert!(plan.lanes.iter().all(|lane| lane.cpus == (0..72).collect()));
+
+        let automatic = place(large, usize::MAX, usize::MAX, false).unwrap();
+        assert_eq!(automatic.lanes.len(), 1);
+        assert_eq!(automatic.lanes[0].io_units, 48);
+        assert_eq!(automatic.capacity_units(), 48);
+
+        let crowded = place_exact(topology(node(0..4, 0), None), 20, 5, 1, false).unwrap();
+        assert_eq!(
+            crowded
+                .lanes
+                .iter()
+                .map(|lane| lane.io_units)
+                .collect::<Vec<_>>(),
+            vec![1; 5]
+        );
+    }
+
+    /// Explicit placement keeps the thread and quota errors.
+    #[test]
+    fn explicit_counts_reject_thread_and_quota_overflow() {
+        let cpus = node(0..8, 0);
+        assert!(place_exact(topology(cpus.clone(), None), 5, 4, 2, false).is_err());
+        assert!(
+            place_exact(topology(cpus.clone(), Some((3, 1))), 100, 2, 2, false)
+                .unwrap_err()
+                .to_string()
+                .contains("quota")
+        );
+        assert!(place_exact(topology(cpus, None), 100, 0, 1, false).is_err());
+    }
+
+    /// Without NUMA information all eligible CPUs are one node.
+    #[test]
+    fn unknown_numa_is_one_node_with_the_full_mask() {
+        let cpus = (0..8)
+            .map(|cpu| CpuLocation {
+                cpu,
+                package: 0,
+                core: cpu,
+                numa_node: None,
+            })
+            .collect();
+        let plan = place_exact(topology(cpus, None), 20, 3, 2, false).unwrap();
+        assert_eq!(plan.lanes.len(), 3);
+        assert!(plan.lanes.iter().all(|lane| lane.node.is_none()));
+        assert!(plan.helpers.iter().all(|helper| helper.node.is_none()));
+        assert_eq!(plan.helpers[0].lanes, vec![0, 1, 2]);
+        assert_eq!(plan.lanes[0].cpus, (0..8).collect());
+    }
+
+    /// Caller identity limits do not overflow, and malformed CPU sets fail
+    /// before placement.
+    #[test]
+    fn lane_caps_and_invalid_topology_are_explicit() {
+        let hardware = topology(node(0..9, 0), None);
+        assert!(place(hardware.clone(), 9, 0, false).is_err());
+        for cap in 1..=2 {
+            assert_eq!(
+                place(hardware.clone(), 9, cap, false).unwrap().lanes.len(),
+                1
+            );
+        }
+        assert_eq!(place(hardware.clone(), 9, 9, false).unwrap().lanes.len(), 1);
         assert!(matches!(
             place(hardware.clone(), 1, 9, false),
             Err(Error::InvalidConfiguration)

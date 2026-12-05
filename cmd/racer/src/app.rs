@@ -94,6 +94,7 @@ use racer_crypto::identity::Keyring;
 use racer_wire::control::CacheDefinition;
 use racer_wire::control::NodeId;
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -482,15 +483,20 @@ impl Application {
         let mut plan = AffinityPlan::discover(&self.config)?;
         log_worker_plan("planned", &plan);
         // Defaulted limits are stated per worker. Scale them to node-wide totals
-        // before sizing partitions them back out, so lane budgets stay constant
-        // as cores are added instead of shrinking until workers are shed. Then
-        // fit the defaults to node memory and descriptors at the planned count;
-        // shedding workers afterwards only needs fewer descriptors.
+        // matching the previous per-CPU layout before sizing partitions them
+        // back out, so lane budgets stay constant as cores are added instead of
+        // shrinking until workers are shed. Then fit the defaults to node memory
+        // and descriptors at the planned count; shedding workers afterwards only
+        // needs fewer descriptors.
         let memory = crate::sizing::MemoryFacts::read();
         let nofile_hard = crate::fd_limit::hard_limit()?;
         let config = Arc::get_mut(&mut self.config).ok_or(Error::Internal)?;
         let unset = config.scaled_limits;
-        config.scale_limits(plan.pairs.len())?;
+        // Defaulted limits are per lane, but node-wide budgets must match the
+        // previous per-CPU layout. Scale by capacity units, not the smaller lane
+        // count. An explicit I/O worker count is likewise a floor.
+        let units = plan.budget_units(config.io_workers);
+        config.scale_limits(units)?;
         let floors = worker_floors(
             &config.limits,
             plan.pairs.len() as u64,
@@ -519,7 +525,7 @@ impl Application {
         let sizing = crate::sizing::Summary::new(
             &self.config.limits,
             plan.pairs.len(),
-            plan.crypto_groups().len(),
+            plan.helpers.len(),
             self.config.enable_rdma,
             &memory,
             nofile_hard,
@@ -631,11 +637,13 @@ impl Application {
         // The owner thread outlives the worker group: lanes and crypto jobs
         // return its page buffers while they drain, and dropping it after the
         // group joins waits for the owner to drain.
-        // A spare CPU keeps grant latency off busy crypto helpers.
-        let owner = match plan.owner_cpu() {
-            Some(cpu) if self.config.enable_rdma => {
-                self.node.native.start_owner(cpu, self.ctx.clone())?
-            }
+        // A node CPU mask keeps grant latency off the single busy core the
+        // previous placement would have chosen.
+        let owner = match plan.owner_cpus() {
+            Some(cpus) if self.config.enable_rdma => self
+                .node
+                .native
+                .start_owner(cpus.clone(), self.ctx.clone())?,
             _ => None,
         };
         let mut workers = WorkerGroup::new(plan, self.ctx.clone());
@@ -828,8 +836,8 @@ fn bootstrap(
     // caller (lifecycle::run_prepared), and closing the bootstrap ring does not
     // destroy its kernel io-wq pool. Affinity registration does not migrate old
     // helpers, so install the final policy before bootstrap can create any.
-    // Pinning here also keeps legacy per-NUMA pool creation on lane zero's node.
-    crate::affinity::pin_cpu(plan.pairs[0].io.cpu)?;
+    // Applying here also keeps legacy per-NUMA pool creation on lane zero's node.
+    crate::affinity::set_cpus(&plan.pairs[0].cpus)?;
     let result = bootstrap_on(config, node, limits, startup, ctx, Some(iowq));
     let restored = crate::affinity::set_cpus(&original).map_err(Error::from);
     result.and_then(|identity| restored.map(|()| identity))
@@ -3742,28 +3750,31 @@ fn worker_floors(limits: &Limits, workers: u64, profiling: bool) -> crate::sizin
     }
 }
 
-/// Report worker counts and CPU placement for one startup planning stage.
+/// Report lane and helper counts, per-node helper pools, and CPU masks for one
+/// startup planning stage.
 fn log_worker_plan(stage: &str, plan: &AffinityPlan) {
-    let groups = plan.crypto_groups();
+    let mut helpers_per_node = BTreeMap::<Option<usize>, usize>::new();
+    for helper in &plan.helpers {
+        *helpers_per_node.entry(helper.node).or_default() += 1;
+    }
     eprintln!(
-        "racer: stage=worker-plan state={stage} io_workers={} crypto_workers={} total_threads={} max_threads={}",
+        "racer: stage=worker-plan state={stage} io_workers={} crypto_workers={} helpers_per_node={helpers_per_node:?} capacity_units={} total_threads={} max_threads={}",
         plan.pairs.len(),
-        groups.len(),
-        plan.pairs.len() + groups.len(),
+        plan.helpers.len(),
+        plan.capacity_units(),
+        plan.pairs.len() + plan.helpers.len(),
         plan.max_threads
     );
-    for indices in groups {
-        let crypto = &plan.pairs[indices[0]].crypto;
-        let io = indices
-            .iter()
-            .map(|&index| {
-                let pair = &plan.pairs[index];
-                (pair.worker.0, pair.io.cpu, pair.io.numa_node)
-            })
-            .collect::<Vec<_>>();
+    for lane in &plan.pairs {
         eprintln!(
-            "racer: stage=worker-placement state={stage} crypto_cpu={} crypto_numa={:?} io_worker_cpu_numa={io:?}",
-            crypto.cpu, crypto.numa_node
+            "racer: stage=worker-placement state={stage} role=io worker={} node={:?} cpus={:?}",
+            lane.worker.0, lane.node, lane.cpus
+        );
+    }
+    for (index, helper) in plan.helpers.iter().enumerate() {
+        eprintln!(
+            "racer: stage=worker-placement state={stage} role=crypto helper={index} node={:?} cpus={:?} lanes={:?}",
+            helper.node, helper.cpus, helper.lanes
         );
     }
 }
@@ -4032,11 +4043,12 @@ mod lifecycle_policy_tests {
         limits.queue_entries = NonZeroUsize::new(1).unwrap();
         assert!(size_workers_policy(&limits, &mut plan, false, false, true).is_err());
         assert_eq!(plan.pairs.len(), 20);
-        assert_eq!(plan.crypto_groups().len(), 20);
-        for (index, pair) in plan.pairs.iter().enumerate() {
-            assert_eq!(pair.io.cpu, index);
-            assert_eq!(pair.crypto.cpu, 20 + index);
+        assert_eq!(plan.helpers.len(), 20);
+        for pair in &plan.pairs {
+            assert_eq!(pair.node, Some(0));
+            assert_eq!(pair.cpus, (0..72).collect());
         }
+        assert!(plan.helpers.iter().all(|helper| helper.node == Some(0)));
     }
 
     #[test]
@@ -4082,7 +4094,7 @@ mod lifecycle_policy_tests {
             .unwrap();
             let limits = size_workers_policy(&config.limits, &mut plan, false, true, true).unwrap();
             assert_eq!(plan.pairs.len(), 20);
-            assert_eq!(plan.crypto_groups().len(), helpers);
+            assert_eq!(plan.helpers.len(), helpers);
             assert_eq!(limits.plaintext_bytes.get(), 4294967296 / 20);
             assert_eq!(limits.ciphertext_bytes.get(), 8589934592 / 20);
             (
@@ -4105,6 +4117,8 @@ mod lifecycle_policy_tests {
             })
         })
         .unwrap();
+        config.io_workers = Some(10);
+        config.crypto_helpers = Some(1);
         let mut plan = AffinityPlan::from_topology(
             &config,
             crate::affinity::EffectiveTopology {
@@ -4124,8 +4138,9 @@ mod lifecycle_policy_tests {
         .unwrap();
         let mut ordinary_plan = AffinityPlan {
             pairs: plan.pairs.clone(),
+            helpers: plan.helpers.clone(),
             max_threads: plan.max_threads,
-            owner_cpu: None,
+            owner_cpus: None,
         };
         config.scale_limits(plan.pairs.len()).unwrap();
         let limits = size_workers_configured(&config.limits, &mut plan, false, true).unwrap();
@@ -4164,6 +4179,8 @@ mod lifecycle_policy_tests {
             })
         })
         .unwrap();
+        config.io_workers = Some(10);
+        config.crypto_helpers = Some(5);
         let mut enabled = AffinityPlan::from_topology(
             &config,
             crate::affinity::EffectiveTopology {
@@ -4183,19 +4200,17 @@ mod lifecycle_policy_tests {
         .unwrap();
         let mut disabled = AffinityPlan {
             pairs: enabled.pairs.clone(),
+            helpers: enabled.helpers.clone(),
             max_threads: enabled.max_threads,
-            owner_cpu: None,
+            owner_cpus: None,
         };
         config.scale_limits(enabled.pairs.len()).unwrap();
         size_workers_configured(&config.limits, &mut enabled, false, true).unwrap();
         size_workers_configured(&config.limits, &mut disabled, false, false).unwrap();
         assert_eq!(enabled.pairs.len(), 10);
-        assert_eq!(enabled.crypto_groups().len(), 5);
+        assert_eq!(enabled.helpers.len(), 5);
         assert_eq!(enabled.pairs.len(), disabled.pairs.len());
-        assert_eq!(
-            enabled.crypto_groups().len(),
-            disabled.crypto_groups().len()
-        );
+        assert_eq!(enabled.helpers.len(), disabled.helpers.len());
     }
 
     /// Only cancellation and deadline expiry become successful shutdown outcomes.

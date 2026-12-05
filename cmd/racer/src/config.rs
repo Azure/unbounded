@@ -606,23 +606,25 @@ impl Config {
         Ok(config)
     }
 
-    /// Multiply every per-worker shared limit by the planned I/O worker count.
+    /// Multiply every per-worker shared limit by the plan's I/O capacity units.
     ///
-    /// Worker sizing partitions shared limits across lanes, so a per-worker
-    /// amount has to be scaled up before that division or each lane receives
-    /// only a fraction of its intended budget. Node-wide totals are left alone.
+    /// Worker sizing partitions shared limits across final I/O lanes, so a
+    /// per-worker amount is first scaled to the node-wide total the previous
+    /// per-CPU placement would have used. With one lane per NUMA node, scaling
+    /// by the lane count alone would shrink every node-wide default. Node-wide
+    /// totals are left alone.
     ///
     /// A second call is a no-op: the scaling record is consumed, but only once
     /// every dimension has scaled successfully. Scaling is computed against a
-    /// copy and committed whole, so a rejected worker count or an overflow in
-    /// any one dimension leaves both the limits and the record untouched.
-    pub fn scale_limits(&mut self, io_workers: usize) -> Result<()> {
+    /// copy and committed whole, so a rejected count or an overflow in any one
+    /// dimension leaves both the limits and the record untouched.
+    pub fn scale_limits(&mut self, units: usize) -> Result<()> {
         let scaled = self.scaled_limits;
-        let workers = NonZeroUsize::new(io_workers).ok_or(Error::InvalidConfiguration)?;
+        let units = NonZeroUsize::new(units).ok_or(Error::InvalidConfiguration)?;
         let scale = |value: &mut NonZeroUsize, apply: bool| -> Result<()> {
             if apply {
                 *value = value
-                    .checked_mul(workers)
+                    .checked_mul(units)
                     .ok_or(Error::InvalidConfiguration)?;
             }
             Ok(())
@@ -681,12 +683,6 @@ impl Config {
                 );
             }
             (Some(io), Some(helpers)) => {
-                if helpers > io {
-                    return rule(
-                        "RACER_IO_WORKERS, RACER_CRYPTO_HELPERS",
-                        "crypto helpers must not outnumber I/O workers",
-                    );
-                }
                 // With RDMA on, one thread of the cap runs the RDMA owner.
                 if io
                     .checked_add(helpers)
@@ -1664,7 +1660,7 @@ mod tests {
             ("20", "20", "30", false),
             ("0", "1", "40", false),
             ("20", "0", "40", false),
-            ("10", "20", "40", false),
+            ("10", "20", "40", true),
             ("65537", "1", "99999", false),
             ("-1", "1", "40", false),
             ("18446744073709551615", "1", "40", false),
@@ -2553,6 +2549,38 @@ mod tests {
             }
             assert_eq!(config.scaled_limits, ScaledLimits::default());
         }
+    }
+
+    #[test]
+    fn scale_limits_accepts_plan_capacity_units() {
+        use crate::affinity::CpuLocation;
+        use crate::affinity::EffectiveTopology;
+        let config = parse(&[]).unwrap();
+        let plan = crate::worker::AffinityPlan::from_topology(
+            &config,
+            EffectiveTopology {
+                cpus: (0..72)
+                    .map(|cpu| CpuLocation {
+                        cpu,
+                        package: 0,
+                        core: cpu,
+                        numa_node: Some(0),
+                    })
+                    .collect(),
+                quota: None,
+                nics: vec![],
+            },
+            &[],
+        )
+        .unwrap();
+        assert_eq!(plan.pairs.len(), 1);
+        assert_eq!(plan.capacity_units(), 48);
+        assert_eq!(plan.budget_units(None), 48);
+        assert_eq!(plan.budget_units(Some(100)), 100);
+        let mut config = config;
+        let per_worker = config.limits.plaintext_bytes;
+        config.scale_limits(plan.budget_units(None)).unwrap();
+        assert_eq!(config.limits.plaintext_bytes.get(), per_worker.get() * 48);
     }
 
     #[test]
