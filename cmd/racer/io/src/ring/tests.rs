@@ -124,6 +124,29 @@ fn kernel_context_must_not_be_simulated() {
 }
 
 #[test]
+fn unconfigured_and_simulated_rings_do_not_register_iowq() {
+    let os = SimOs::new();
+    let clock = crate::ctx::VirtualClock::new();
+    let reactor = simulated(&os, &clock);
+    assert_eq!(reactor.iowq_state(), None);
+    let policy = IowqConfig::new(1, std::collections::BTreeSet::from([1024])).unwrap();
+    let reactor = Reactor::new_with_iowq(
+        Driver::Sim(os),
+        Config::new(8),
+        WorkerCtx::simulated(&clock, 1, 1),
+        &policy,
+    )
+    .unwrap();
+    assert_eq!(reactor.iowq_state(), None);
+    match Reactor::new(Driver::Uring, Config::new(8), WorkerCtx::host()) {
+        Ok(reactor) => assert_eq!(reactor.iowq_state(), None),
+        Err(Error::Os(libc::ENOSYS | libc::EPERM | libc::EACCES))
+            if std::env::var("RUNTIME_REQUIRE_IO_URING").as_deref() != Ok("1") => {}
+        Err(error) => panic!("io_uring setup failed: {error}"),
+    }
+}
+
+#[test]
 fn kernel_file_reads_writes_and_vectors() {
     let Some(reactor) = kernel(8) else {
         return;

@@ -17,6 +17,7 @@
 
 mod buffer;
 pub(crate) mod fd;
+mod iowq;
 #[doc(hidden)]
 pub mod op;
 pub mod ops;
@@ -25,6 +26,7 @@ pub(crate) mod uring;
 
 pub use buffer::{Completion, IoBuffer, SendBuffer, SharedWriteBuffer, VectoredCompletion};
 pub use fd::{Descriptor, SocketAddress};
+pub use iowq::{IowqConfig, IowqState};
 pub use owner::INLINE_BYTES;
 pub use uring::EnterStats;
 
@@ -657,6 +659,8 @@ impl State {
 struct Inner {
     ctx: WorkerCtx,
 
+    iowq: Option<IowqState>,
+
     wake: Arc<WakeHandle>,
 
     state: std::mem::ManuallyDrop<RefCell<State>>,
@@ -682,17 +686,46 @@ impl Reactor {
     /// [`Error::InvalidConfiguration`], so seeded entropy and virtual time can
     /// never back a kernel reactor.
     pub fn new(driver: Driver, config: Config, ctx: WorkerCtx) -> Result<Self> {
+        Self::new_configured(driver, config, ctx, None)
+    }
+
+    /// Configure the submitting thread's shared io-wq pool before application
+    /// I/O. Use only on its owning thread, with the same policy and budgets for
+    /// every ring configured there. Simulated reactors perform no registration.
+    /// Configure before any ring on the thread submits offloaded work. Affinity
+    /// registration updates the creation mask, not existing helpers' affinity.
+    /// Reused threads must retain the policy of their earlier offloaded work.
+    /// The setup NOP is not included in the lane's [`EnterStats`].
+    pub fn new_with_iowq(
+        driver: Driver,
+        config: Config,
+        ctx: WorkerCtx,
+        iowq: &IowqConfig,
+    ) -> Result<Self> {
+        Self::new_configured(driver, config, ctx, Some(iowq))
+    }
+
+    fn new_configured(
+        driver: Driver,
+        config: Config,
+        ctx: WorkerCtx,
+        iowq: Option<&IowqConfig>,
+    ) -> Result<Self> {
         let entries = config.queue_entries;
         if entries == 0 || entries > (1 << 20) || config.reserved_entries > entries {
             return Err(Error::InvalidConfiguration);
         }
+        let mut iowq_state = None;
         let (backend, wake) = match driver {
             Driver::Uring => {
                 if ctx.is_simulated() {
                     return Err(Error::InvalidConfiguration);
                 }
                 let sq = entries.checked_mul(2).ok_or(Error::InvalidConfiguration)?;
-                let ring = UringDriver::new(sq)?;
+                let mut ring = UringDriver::new(sq)?;
+                if let Some(config) = iowq {
+                    iowq_state = Some(ring.configure_iowq(entries, config)?);
+                }
                 // SAFETY: eventfd returns a fresh descriptor or fails.
                 let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
                 if fd < 0 {
@@ -709,6 +742,7 @@ impl Reactor {
         };
         let reactor = Self(Rc::new(Inner {
             ctx,
+            iowq: iowq_state,
             wake: Arc::new(wake),
             state: std::mem::ManuallyDrop::new(RefCell::new(State {
                 backend,
@@ -759,6 +793,11 @@ impl Reactor {
     /// This reactor's worker context.
     pub fn ctx(&self) -> &WorkerCtx {
         &self.0.ctx
+    }
+
+    /// io-wq setup facts, absent for unconfigured and simulated reactors.
+    pub fn iowq_state(&self) -> Option<IowqState> {
+        self.0.iowq
     }
 
     /// Current monotonic time from the worker clock.

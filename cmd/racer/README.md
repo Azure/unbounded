@@ -69,6 +69,80 @@ dashboards and alerts that use the old names:
 | `racer_peer_local_pressure_total` | Removed; `racer_peer_admission_limit` is now a fixed cap |
 
 
+## Lane io-wq helpers
+
+Production lane reactors explicitly constrain the kernel helpers that handle
+offloaded I/O. The policy uses the final, resource-funded affinity plan:
+
+- Both helper categories may run only on planned I/O CPUs on the lane's NUMA
+  node, excluding crypto-only CPUs and unused host CPUs. Unknown NUMA locality
+  falls back to the lane's own CPU. These CPUs already honor discovered process
+  affinity, effective cgroup cpusets, CPU quota, and SMT policy. A lane is pinned
+  to one CPU, but its helpers may use the other planned I/O CPUs on the same node.
+  The existing single-CPU fallback can colocate I/O and crypto on that CPU.
+- The bounded-worker maximum is the minimum of the actual kernel SQ entries,
+  admitted operation slots, and four times the lane's one-I/O-CPU budget. The
+  factor four follows Linux's existing bounded-worker default, replacing the
+  host-online CPU count with assigned CPU capacity. It is not a measured optimal
+  queue depth or a throughput guarantee.
+- The unbounded-worker maximum is the lane reactor's admitted-operation ceiling.
+  Unlike regular-file I/O, unbounded operations can wait indefinitely. Keeping
+  one possible helper per admitted operation avoids adding an unmeasured small
+  socket concurrency limit that could block dependent work. A smaller fallback
+  SQ does not reduce this ceiling because SQ size does not limit in-flight I/O.
+  Neither category uses zero, which would leave the kernel default unchanged.
+
+io-wq accounting is shared by rings submitted from the same thread, not a
+separate allowance per ring. Configured rings on a thread must use the same
+policy and ring budgets. Generic `racer-io` reactors do not register a policy
+and therefore leave any existing thread pool settings unchanged.
+
+Production enrollment installs the final lane-zero policy before its first
+offloaded operation. Lane zero runs on the bootstrap caller, not a fresh thread
+(see `src/lifecycle/mod.rs`, `run_prepared`). Closing the last bootstrap ring
+removes the ring's task-context membership but does not destroy the caller's
+io-wq pool or reset its caps. Existing helpers can survive too: Linux v6.12
+keeps the last idle helper in each category, whereas v7.0 marks all helpers for
+idle exit after the last ring closes. Neither version's affinity registration
+migrates existing helpers; it updates the mask used when creating new ones.
+
+`src/app.rs` (`bootstrap`) therefore temporarily pins enrollment to lane zero's
+final CPU and configures its ring with that lane's CPU mask and budgets before
+filesystem operations can create helpers. It restores the caller's affinity on
+success and failure. Bootstrap retries and the later lane-zero ring reapply the
+same policy, so retained bootstrap helpers already have the correct mask and
+never need migration. Other lanes initialize their own pools on their owning
+threads. On older kernels, maxima apply per NUMA node rather than to the entire
+thread pool; pinning bootstrap and lane zero to the same CPU also avoids
+creating bootstrap pools on other NUMA nodes. The process entry point starts
+embedded authority on a separate thread, not on this caller (`src/main.rs`).
+
+Setup submits a pointer-free, non-async NOP before registration to establish the
+thread's kernel io-wq context. Registering affinity before that can produce
+`EINVAL` even when the kernel supports the operation. `EINVAL` and `EOPNOTSUPP`
+from either registration are nonfatal and logged once per constraint per
+process; the other constraint is still attempted. Other failures stop reactor
+initialization and retain their errno. `iowq_state()` exposes the requested caps
+and which registrations succeeded, not live counts or a kernel readback.
+`RLIMIT_NPROC`, cgroup task limits, and kernel policy can further restrict helper
+creation. Kernel helpers are separate from Racer's user-thread budget; this
+policy is not a new process-wide `pids.max` guarantee.
+
+The kernel behavior above was checked against Linux v6.12
+[`tctx.c`](https://github.com/torvalds/linux/blob/v6.12/io_uring/tctx.c),
+[`register.c`](https://github.com/torvalds/linux/blob/v6.12/io_uring/register.c),
+and [`io-wq.c`](https://github.com/torvalds/linux/blob/v6.12/io_uring/io-wq.c).
+Legacy per-node accounting is visible in
+[Linux v6.1 `io-wq.c`](https://github.com/torvalds/linux/blob/v6.1/io_uring/io-wq.c).
+Pool lifetime and affinity behavior are explicit in
+[v6.12 `tctx.c:155-195`](https://github.com/torvalds/linux/blob/v6.12/io_uring/tctx.c#L155-L195),
+[v7.0 `tctx.c:181-224`](https://github.com/torvalds/linux/blob/v7.0/io_uring/tctx.c#L181-L224),
+[v6.12 `io-wq.c:1324-1349`](https://github.com/torvalds/linux/blob/v6.12/io_uring/io-wq.c#L1324-L1349),
+and [v7.0 `io-wq.c:1445-1469`](https://github.com/torvalds/linux/blob/v7.0/io_uring/io-wq.c#L1445-L1469).
+Representative-node tracing is still needed to evaluate helper queue delay,
+CPU contention with lanes, NUMA placement, and cold-cache throughput/tail latency.
+No disk-read splitting or evidence-gated offload changes are implied here.
+
 ## Origin HTTPS
 
 Origins reached over HTTPS (for example Azure Blob Storage) use rustls for the

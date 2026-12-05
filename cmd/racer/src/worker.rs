@@ -239,6 +239,29 @@ impl AffinityPlan {
             .map(|pair| pair.crypto.numa_node)
             .collect()
     }
+    /// Each lane owns one I/O CPU's helper budget. Its pool can use the planned
+    /// I/O CPUs on that NUMA node, never crypto-only, spare, or host-online-only
+    /// CPUs. Without NUMA information, stay on the lane's own CPU.
+    fn iowq_configs(&self) -> Result<Vec<racer_io::ring::IowqConfig>> {
+        (0..self.pairs.len())
+            .map(|lane| self.iowq_config(lane))
+            .collect()
+    }
+    /// Also used before enrollment: lane zero runs on the bootstrap caller, so
+    /// its existing helpers must already have this policy when workers start.
+    pub(crate) fn iowq_config(&self, lane: usize) -> Result<racer_io::ring::IowqConfig> {
+        let pair = self.pairs.get(lane).ok_or(Error::InvalidConfiguration)?;
+        let cpus = self
+            .pairs
+            .iter()
+            .filter(|other| {
+                other.io.cpu == pair.io.cpu
+                    || pair.io.numa_node.is_some() && other.io.numa_node == pair.io.numa_node
+            })
+            .map(|other| other.io.cpu)
+            .collect();
+        racer_io::ring::IowqConfig::new(1, cpus).map_err(Into::into)
+    }
     /// Deterministic execution groups ordered by crypto CPU, then pair index.
     pub fn crypto_groups(&self) -> Vec<Vec<usize>> {
         let mut groups = BTreeMap::<usize, Vec<usize>>::new();
@@ -671,6 +694,8 @@ pub struct Resources {
     ports: Vec<Mutex<(Option<IoCryptoPort>, Option<CryptoPort>)>>,
 
     ctx: racer_io::WorkerCtx,
+
+    iowq: Vec<racer_io::ring::IowqConfig>,
 }
 
 impl Resources {
@@ -713,7 +738,22 @@ impl Resources {
             workers,
             ports,
             ctx,
+            iowq: Vec::new(),
         })
+    }
+
+    /// Attach the final, resource-funded placement before any lane starts.
+    pub(crate) fn with_iowq(mut self, plan: &AffinityPlan) -> Result<Self> {
+        if self
+            .workers
+            .iter()
+            .copied()
+            .ne(plan.pairs.iter().map(|pair| pair.worker))
+        {
+            return Err(Error::InvalidConfiguration);
+        }
+        self.iowq = plan.iowq_configs()?;
+        Ok(self)
     }
 
     /// Let crypto helpers run queued jobs of other lanes with the same key,
@@ -776,11 +816,16 @@ impl Resources {
         let admission = Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(
             self.limits.clone(),
         )));
+        let reactor = Reactor::new(
+            admission.clone(),
+            &racer_io::Env::new(racer_io::Driver::Uring, self.ctx.clone()),
+        );
+        let reactor = match self.iowq.get(lane) {
+            Some(config) => reactor.with_iowq(config.clone()),
+            None => reactor,
+        };
         let runtime = WorkerRuntime {
-            reactor: Rc::new(Reactor::new(
-                admission.clone(),
-                &racer_io::Env::new(racer_io::Driver::Uring, self.ctx.clone()),
-            )),
+            reactor: Rc::new(reactor),
             admission,
             crypto: Rc::new(CryptoClient::new(port)),
         };
@@ -979,6 +1024,97 @@ mod tests {
     use super::*;
     use racer_wire::control::CacheId;
     use std::thread;
+
+    #[test]
+    fn iowq_policy_uses_final_numa_local_io_cpus_and_one_cpu_per_lane() {
+        let mut plan = colocated_plan(12, 5);
+        for (pair, (cpu, node)) in plan.pairs.iter_mut().zip([
+            (3, Some(0)),
+            (65, Some(1)),
+            (1024, Some(0)),
+            (9, None),
+            (11, None),
+        ]) {
+            pair.io.cpu = cpu;
+            pair.io.numa_node = node;
+            pair.crypto.cpu = 127;
+        }
+        let policies = plan.iowq_configs().unwrap();
+        let expected = [vec![3, 1024], vec![65], vec![3, 1024], vec![9], vec![11]];
+        for (policy, expected) in policies.iter().zip(expected) {
+            assert_eq!(policy.cpu_budget(), 1);
+            assert_eq!(policy.cpus(), &expected.into_iter().collect());
+            assert!(!policy.cpus().contains(&127), "do not use crypto CPUs");
+        }
+        plan.reduce_workers(2);
+        let policies = plan.iowq_configs().unwrap();
+        assert_eq!(policies[0].cpus(), &std::collections::BTreeSet::from([3]));
+        assert_eq!(policies[1].cpus(), &std::collections::BTreeSet::from([65]));
+    }
+
+    #[test]
+    fn iowq_resources_require_exact_worker_order_and_preserve_unplanned_users() {
+        let env = racer_io::Env::host();
+        let limits = crate::test_support::cluster::config(false).limits;
+        let plan = colocated_plan(4, 2);
+        let resources = Resources::new(
+            limits.clone(),
+            vec![WorkerId(0), WorkerId(1)],
+            1,
+            env.ctx.clone(),
+        )
+        .unwrap();
+        assert!(
+            resources.iowq.is_empty(),
+            "generic resources preserve kernel policy"
+        );
+        let resources = resources.with_iowq(&plan).unwrap();
+        assert_eq!(resources.iowq, plan.iowq_configs().unwrap());
+        for workers in [vec![WorkerId(0)], vec![WorkerId(1), WorkerId(0)]] {
+            let resources = Resources::new(limits.clone(), workers, 1, env.ctx.clone()).unwrap();
+            assert!(matches!(
+                resources.with_iowq(&plan),
+                Err(Error::InvalidConfiguration)
+            ));
+        }
+    }
+
+    #[test]
+    fn iowq_resources_pass_policy_to_the_owning_lane_reactor() {
+        thread::spawn(|| {
+            let env = racer_io::Env::host();
+            if crate::test_support::enrollment::reactor(&env).is_none() {
+                return;
+            }
+            let plan = colocated_plan(4, 1);
+            crate::affinity::pin_cpu(plan.pairs[0].io.cpu).unwrap();
+            let limits = crate::test_support::cluster::config(false).limits;
+            let entries = limits.queue_entries.get() as u32;
+            let resources = Resources::new(limits, vec![WorkerId(0)], 1, env.ctx)
+                .unwrap()
+                .with_iowq(&plan)
+                .unwrap();
+            let mut built = false;
+            let service = resources
+                .build_lane(0, |worker, runtime| {
+                    built = true;
+                    assert_eq!(worker, WorkerId(0));
+                    assert_eq!(runtime.reactor.iowq_state(), None);
+                    runtime.reactor.init().unwrap();
+                    let state = runtime
+                        .reactor
+                        .iowq_state()
+                        .expect("production lane policy");
+                    assert_eq!(state.max_workers, [entries.min(4), entries]);
+                    Err(Error::Unavailable)
+                })
+                .unwrap();
+            assert!(built);
+            drop(service);
+        })
+        .join()
+        .unwrap();
+    }
 
     /// Lanes with the same key share one crypto group with dense lane slots.
     #[test]

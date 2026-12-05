@@ -447,6 +447,11 @@ impl Reactor {
     pub fn init(&self) -> Result<()> {
         self.core.init().map_err(Into::into)
     }
+    /// Apply a production lane's shared io-wq policy on lazy initialization.
+    pub(crate) fn with_iowq(mut self, config: racer_io::ring::IowqConfig) -> Self {
+        self.core = self.core.with_iowq(config);
+        self
+    }
     pub fn poll_budgeted(&self, budget: usize) -> Result<usize> {
         self.core.poll_budgeted(budget).map_err(Into::into)
     }

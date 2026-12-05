@@ -86,6 +86,15 @@ impl UringDriver {
         })
     }
 
+    /// Configure helpers before the fresh ring receives application I/O.
+    pub(crate) fn configure_iowq(
+        &mut self,
+        queue_entries: u32,
+        config: &super::IowqConfig,
+    ) -> Result<super::IowqState> {
+        super::iowq::configure(&mut self.ring, queue_entries, config)
+    }
+
     /// Setup flags the kernel accepted.
     pub(crate) fn setup_flags(&self) -> u32 {
         self.flags

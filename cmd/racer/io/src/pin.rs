@@ -53,7 +53,7 @@ pub fn pin_cpu(cpu: usize) -> Result<()> {
 }
 
 /// Encode a CPU set as a kernel affinity mask.
-fn mask_of(cpus: &BTreeSet<usize>) -> Result<Vec<usize>> {
+pub(crate) fn mask_of(cpus: &BTreeSet<usize>) -> Result<Vec<usize>> {
     let max = *cpus.last().ok_or(Error::InvalidConfiguration)?;
     if max > MAX_CPU {
         return Err(Error::InvalidConfiguration);
@@ -85,8 +85,13 @@ mod tests {
 
     #[test]
     fn masks_round_trip_and_reject_bad_sets() {
-        let cpus = BTreeSet::from([0, 3, 64, 1000]);
+        let cpus = BTreeSet::from([0, 3, 63, 64, 1000, 1023, 1024, MAX_CPU]);
         assert_eq!(cpus_of(&mask_of(&cpus).unwrap()), cpus);
+        let words = mask_of(&BTreeSet::from([0, usize::BITS as usize, 1024])).unwrap();
+        assert_eq!(words[0], 1);
+        assert_eq!(words[1], 1);
+        assert_eq!(words[1024 / usize::BITS as usize], 1);
+        assert_eq!(words.iter().map(|word| word.count_ones()).sum::<u32>(), 3);
         assert_eq!(mask_of(&BTreeSet::new()), Err(Error::InvalidConfiguration));
         assert_eq!(
             mask_of(&BTreeSet::from([MAX_CPU + 1])),

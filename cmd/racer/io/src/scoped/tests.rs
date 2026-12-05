@@ -106,6 +106,41 @@ fn running_adapter_wakes_skip_waits_and_are_acknowledged_on_poll() {
     }
 }
 
+#[test]
+fn iowq_policy_is_lazy_and_setup_state_survives_scoped_initialization() {
+    std::thread::spawn(|| {
+        if kernel_reactor(2).is_none() {
+            return;
+        }
+        let cpus = crate::pin::current_cpus().unwrap();
+        let policy = crate::ring::IowqConfig::new(1, cpus).unwrap();
+        let reactor = Reactor::new(8, &host_env()).with_iowq(policy);
+        assert_eq!(reactor.iowq_state(), None);
+        reactor.init().unwrap();
+        let state = reactor.iowq_state().expect("configured kernel ring");
+        assert_eq!(state.max_workers, [4, 8]);
+        reactor.init().unwrap();
+        assert_eq!(
+            reactor.iowq_state(),
+            Some(state),
+            "init does not re-register"
+        );
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
+#[should_panic(expected = "set io-wq policy before reactor init")]
+fn iowq_policy_cannot_be_silently_changed_after_initialization() {
+    let os = crate::sim::SimOs::new();
+    let env = crate::Env::sim(&os, crate::WorkerCtx::host());
+    let reactor = Reactor::new(8, &env);
+    reactor.init().unwrap();
+    let policy = crate::ring::IowqConfig::new(1, std::collections::BTreeSet::from([0])).unwrap();
+    let _ = reactor.with_iowq(policy);
+}
+
 /// Create fresh cancellation state and a five-second deadline for a test operation.
 pub(super) fn scope() -> RequestScope {
     RequestScope::new(Instant::now() + Duration::from_secs(5))
