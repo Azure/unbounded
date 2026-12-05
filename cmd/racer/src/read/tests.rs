@@ -23,6 +23,95 @@ pub(super) fn admission_coordinator(env: &racer_io::Env) -> (Rc<Coordinator>, im
     );
     (local, (endpoint, f))
 }
+
+/// A read graph over a fixture whose page can retain only a held ciphertext.
+/// `Fill` keeps ciphertext after plaintext release, so an ordinary acquisition
+/// leaves `warm_local` to decrypt that held copy.
+pub(super) struct LocalCopyFixture {
+    pub(super) local: Rc<Coordinator>,
+    fixture: fill::Fixture,
+    _endpoint: crate::read::dispatch::WorkerEndpoint,
+}
+
+impl LocalCopyFixture {
+    pub(super) fn page(&self) -> crate::model::PageId {
+        self.fixture.page.clone()
+    }
+    pub(super) fn origin_calls(&self) -> u64 {
+        self.fixture.origin.calls.get() as u64
+    }
+    /// Acquire `page` once and release its plaintext, leaving the held
+    /// ciphertext that only `warm_local` can decrypt.
+    pub(super) fn seed_held(&mut self, page: crate::model::PageId) {
+        self.fixture.page = page.clone();
+        let mut budget = super::flight::AcquisitionBudget::new(self.fixture.scope.deadline.0, 8, 8);
+        let acquired = fill::acquire(&mut self.fixture, &mut budget).unwrap();
+        assert_eq!(acquired.plaintext.page(), &page);
+        drop(acquired);
+        assert!(
+            self.fixture
+                .fill
+                .dependencies
+                .memory
+                .get(&page)
+                .unwrap()
+                .is_none(),
+            "held-only probe must not have a cached plaintext"
+        );
+        assert!(
+            self.fixture
+                .fill
+                .dependencies
+                .memory
+                .unverified(&page)
+                .unwrap()
+                .is_some(),
+            "the acquisition must leave a held ciphertext"
+        );
+        self.fixture.origin.calls.set(0);
+    }
+    /// Hold all but one plaintext byte so the fallback cannot admit a decrypt.
+    pub(super) fn exhaust_plaintext(
+        &self,
+    ) -> flow_control::Charge<crate::admission::AdmissionPolicy> {
+        let admission = &self.fixture.fill.dependencies.admission;
+        let limit = admission.limit(ResourceClass::Plaintext);
+        admission
+            .reserve(None, ResourceClass::Plaintext, limit - 1)
+            .unwrap()
+    }
+    pub(super) fn drive<T>(&mut self, future: impl std::future::Future<Output = T>) -> T {
+        fill::drive(
+            future,
+            &mut self.fixture.engine,
+            &self.fixture.crypto,
+            self.fixture.fill.drivers(),
+        )
+    }
+}
+
+/// A read graph with no cached or held copy until [`LocalCopyFixture::seed_held`].
+pub(super) fn local_copy_fixture(env: &racer_io::Env) -> LocalCopyFixture {
+    let f = fill::fixture(env);
+    let (local, endpoint, _) = f.read_graph(
+        env,
+        Rc::new(f.fill.clone()),
+        &f.membership,
+        fill::ReadGraphSettings {
+            name: "local-copy-executor",
+            snapshots: 4,
+            metadata: 16,
+            window: 1,
+            stall: std::time::Duration::from_secs(10),
+            seed: None,
+        },
+    );
+    LocalCopyFixture {
+        local,
+        fixture: f,
+        _endpoint: endpoint,
+    }
+}
 mod hot_reads;
 mod passthrough;
 mod peer_copies;
