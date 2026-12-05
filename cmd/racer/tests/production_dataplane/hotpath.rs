@@ -114,6 +114,13 @@ struct Factory {
     directory: Arc<racer::read::dispatch::NodeDirectory>,
     slab_bytes: u64,
 }
+fn shared_resources(plan: &AffinityPlan, ids: Vec<racer::model::WorkerId>) -> Resources {
+    let resources = Resources::new(budgets(), ids, 1, racer_io::WorkerCtx::host()).unwrap();
+    resources.share_crypto(plan.crypto_share_keys()).unwrap();
+    resources.bind_helpers(plan.crypto_helpers()).unwrap();
+    resources
+}
+
 fn budgets() -> Limits {
     let mut limits = limits(16);
     limits.ciphertext_bytes = nz(512 << 20);
@@ -166,10 +173,10 @@ impl racer::lifecycle::Factory<RequestScope> for Factory {
     }
     fn build_helper(
         &self,
-        lane: usize,
+        helper: usize,
     ) -> Result<Box<dyn racer::lifecycle::Service<RequestScope>>> {
         self.resources
-            .build_helper(lane, |worker, runtime| self.build_crypto(worker, runtime))
+            .build_helper(helper, |worker, runtime| self.build_crypto(worker, runtime))
     }
     fn abandon_lane(&self, lane: usize) -> Result<()> {
         self.resources.abandon_lane(lane)
@@ -507,7 +514,7 @@ fn shared_directory_routes_cold_and_offline_reads_to_both_owners() {
         })
         .collect();
     let factory = Arc::new(Factory {
-        resources: Resources::new(budgets(), ids.clone(), 1, racer_io::WorkerCtx::host()).unwrap(),
+        resources: shared_resources(&plan, ids.clone()),
         root: scratch.path.clone(),
         commands: Mutex::new(receivers),
         directory: Arc::new(
@@ -609,7 +616,7 @@ fn warm_page_allocations() {
     let (send, receive) = mpsc::sync_channel(256);
     let commands = vec![send];
     let factory = Arc::new(Factory {
-        resources: Resources::new(budgets(), ids.clone(), 1, racer_io::WorkerCtx::host()).unwrap(),
+        resources: shared_resources(&plan, ids.clone()),
         root: scratch.path.clone(),
         commands: Mutex::new(BTreeMap::from([(0, receive)])),
         directory: Arc::new(
@@ -708,7 +715,7 @@ fn run_case(root: &std::path::Path, default: &AffinityPlan, mode: &str, concurre
     let plan = owned_plan(default);
     let crypto_threads = plan.crypto_groups().len();
     let factory = Arc::new(Factory {
-        resources: Resources::new(budgets(), ids.clone(), 1, racer_io::WorkerCtx::host()).unwrap(),
+        resources: shared_resources(&plan, ids.clone()),
         root: root.into(),
         commands: Mutex::new(receivers),
         directory,

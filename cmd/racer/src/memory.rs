@@ -130,7 +130,7 @@ unsafe impl racer_io::ring::IoBuffer for CiphertextBuffer {
 ///
 /// Cloned handles share one [`page_alloc::buf::Pool`], so buffers return to
 /// the worker that created them even when they are filled or dropped on a
-/// shared crypto thread.
+/// crypto helper thread.
 #[derive(Clone)]
 pub struct BufferPool {
     admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
@@ -2402,10 +2402,8 @@ pub(crate) mod tests {
                 client.clone(),
                 buffers.clone(),
             );
-            let mut engine = PageCryptoEngine::new(CryptoRuntime {
-                port: engine_port,
-                ctx: racer_io::WorkerCtx::host(),
-            });
+            let mut engine =
+                PageCryptoEngine::new(CryptoRuntime::new(engine_port, racer_io::WorkerCtx::host()));
             let scope = scope();
             let mut work = crypto.encrypt(
                 page_id(&descriptor(&cache, "v1", 3)),

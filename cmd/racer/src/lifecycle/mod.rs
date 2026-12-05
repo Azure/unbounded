@@ -52,7 +52,7 @@ pub struct Lane {
     pub cpu: usize,
 }
 
-/// A pinned thread that cooperatively drives helper services for several lanes.
+/// A pinned thread that drives one helper service for the lanes it serves.
 #[derive(Clone)]
 pub struct Helper {
     /// OS thread name, without embedded NUL bytes.
@@ -61,7 +61,9 @@ pub struct Helper {
     /// Allowed logical CPU ID.
     pub cpu: usize,
 
-    /// Lane indices in `Plan::lanes`. Each lane has at most one helper service.
+    /// Lane indices in `Plan::lanes`. Several helpers may serve the same lane;
+    /// duplicates within one helper are rejected. A lane starts only after
+    /// every helper that serves it is ready.
     pub lanes: Vec<usize>,
 }
 
@@ -80,13 +82,13 @@ pub struct Plan {
 }
 
 /// Builds run on the pinned owner. Local services and futures need not be Send.
-/// A helper builds one service per associated lane and drives them cooperatively.
+/// A helper thread builds exactly one service for the lanes it serves.
 pub trait Factory<S: Scope>: Sync {
     /// Construct a lane service on its pinned owner thread.
     fn build_lane(&self, lane: usize) -> Result<Box<dyn Service<S>>, S::Error>;
 
-    /// Construct a helper shard on the lane's assigned helper thread.
-    fn build_helper(&self, _lane: usize) -> Result<Box<dyn Service<S>>, S::Error> {
+    /// Construct the one helper service driven by plan helper `helper`.
+    fn build_helper(&self, _helper: usize) -> Result<Box<dyn Service<S>>, S::Error> {
         Err(Error::InvalidConfiguration.into())
     }
 
@@ -270,24 +272,21 @@ impl<S: Scope + Send> Group<S> {
             return Err(invalid());
         }
         let allowed = affinity::current_cpus()?;
-        let mut assigned = vec![false; self.plan.lanes.len()];
         for lane in &self.plan.lanes {
             if !allowed.contains(&lane.cpu) || lane.name.contains('\0') {
                 return Err(invalid());
             }
         }
         for helper in &self.plan.helpers {
-            if helper.lanes.is_empty()
-                || !allowed.contains(&helper.cpu)
-                || helper.name.contains('\0')
-            {
+            if !allowed.contains(&helper.cpu) || helper.name.contains('\0') {
                 return Err(invalid());
             }
+            let mut served = vec![false; self.plan.lanes.len()];
             for &lane in &helper.lanes {
-                if lane >= assigned.len() || assigned[lane] {
+                if lane >= served.len() || served[lane] {
                     return Err(invalid());
                 }
-                assigned[lane] = true;
+                served[lane] = true;
             }
         }
         Ok(())
@@ -309,10 +308,11 @@ impl<S: Scope + Send> Group<S> {
             .store(self.observe_signal, Ordering::Relaxed);
         let mut state = self.control.lock();
         state.check_scope = check_scope;
-        state.helper_ready.fill(true);
-        for helper in &self.plan.helpers {
+        state.helper_ready = vec![false; self.plan.helpers.len()];
+        state.lane_helpers = vec![Vec::new(); self.plan.lanes.len()];
+        for (helper_index, helper) in self.plan.helpers.iter().enumerate() {
             for &lane in &helper.lanes {
-                state.helper_ready[lane] = false;
+                state.lane_helpers[lane].push(helper_index);
             }
         }
         Ok(())
@@ -466,7 +466,11 @@ struct State<E> {
 
     stop: Option<StopReason>,
 
+    /// Per helper readiness; a lane waits for all helpers that serve it.
     helper_ready: Vec<bool>,
+
+    /// Helper indices that serve each lane, in plan order.
+    lane_helpers: Vec<Vec<usize>>,
 
     closed: Vec<bool>,
 
@@ -521,7 +525,8 @@ impl<E: Copy + PartialEq + From<Error>> Control<E> {
                 },
                 error: None,
                 stop: None,
-                helper_ready: vec![false; lanes],
+                helper_ready: vec![false; helpers],
+                lane_helpers: vec![Vec::new(); lanes],
                 closed: vec![false; lanes],
                 fenced: vec![false; lanes],
                 auto_shutdown,
@@ -1002,7 +1007,7 @@ fn run_prepared<S: Scope + Send>(
                     .spawn_scoped(threads, move || {
                         record(
                             &thread_control,
-                            helper_thread(factory, helper, startup, &thread_control),
+                            helper_thread(factory, helper, helper_index, startup, &thread_control),
                         );
                     });
                 match result {
@@ -1264,7 +1269,13 @@ fn lane_thread<S: Scope>(
     };
     if let Err(error) = affinity::pin_cpu(lane.cpu)
         .map_err(Into::into)
-        .and_then(|()| control.wait_for(&startup, |s| s.helper_ready[index]))
+        .and_then(|()| {
+            control.wait_for(&startup, |s| {
+                s.lane_helpers[index]
+                    .iter()
+                    .all(|&helper| s.helper_ready[helper])
+            })
+        })
     {
         abandon_lane(factory, index, control);
         control.lock().stats.drained += 1;
@@ -1362,10 +1373,11 @@ async fn lane_lifecycle<'a, S: Scope>(
     service.release();
 }
 
-/// Construct and drive helper shards cooperatively on their shared pinned thread.
+/// Construct and drive one helper service on its pinned thread.
 fn helper_thread<S: Scope>(
     factory: &dyn Factory<S>,
     helper: &Helper,
+    helper_index: usize,
     startup: S,
     control: &Arc<Control<S::Error>>,
 ) -> Result<(), S::Error> {
@@ -1378,78 +1390,75 @@ fn helper_thread<S: Scope>(
         return Err(error.into());
     }
     let waker = racer_io::exec::thread_waker();
-    let mut services = Vec::new();
-    for &index in &helper.lanes {
-        match factory.build_helper(index) {
-            Ok(service) => {
-                let mut service = ServiceOwner::new(service);
-                service.attach_reporter(control);
-                services.push((index, service));
-            }
-            Err(error) => {
-                control.fail(error);
-                break;
-            }
+    let mut service = match factory.build_helper(helper_index) {
+        Ok(service) => {
+            let mut service = ServiceOwner::new(service);
+            service.attach_reporter(control);
+            service
         }
-    }
+        Err(error) => {
+            control.fail(error);
+            control.lock().stats.drained += 1;
+            return Ok(());
+        }
+    };
     let registration = startup.cancel_wait();
     if let Some(registration) = &registration {
         registration.register(&waker);
     }
     control.subscribe(&waker);
     let turn = Turn::new();
-    let lifecycle = helper_lifecycle(services, factory, &startup, control, &waker, &turn);
+    let lifecycle = helper_lifecycle(
+        &mut service,
+        helper,
+        helper_index,
+        factory,
+        &startup,
+        control,
+        &waker,
+        &turn,
+    );
     run_role(lifecycle, &waker, Box::new(ThreadPark), &turn);
     Ok(())
 }
 
-/// The helper thread lifecycle: every shard through its lane's close and its
-/// own first fence, the drained barrier, then shutdown and second fences.
+/// The helper thread lifecycle: one identical helper service through every
+/// served lane's close, its own first fence, the drained barrier, then
+/// shutdown and the second fence.
+#[allow(clippy::too_many_arguments)] // Keep plan, scope, control, and driver state explicit.
 async fn helper_lifecycle<'a, S: Scope>(
-    mut services: Vec<(usize, ServiceOwner<S>)>,
+    service: &'a mut ServiceOwner<S>,
+    helper: &'a Helper,
+    helper_index: usize,
     factory: &'a dyn Factory<S>,
     startup: &'a S,
     control: &'a Arc<Control<S::Error>>,
     waker: &'a Waker,
     turn: &'a Turn<S::Error>,
 ) {
-    let indices: Vec<_> = services.iter().map(|(i, _)| *i).collect();
-    let mut ready = false;
-    let operations = services
-        .iter_mut()
-        .map(|(index, service)| {
-            helper_service(
-                *index, service, factory, startup, control, waker, &turn.wait,
-            )
-        })
-        .collect();
-    poll_helpers(operations, control, || {
-        if ready {
-            return;
-        }
-        let mut state = control.lock();
-        if !indices.is_empty() && indices.iter().all(|i| state.helper_ready[*i]) {
-            state.stats.ready += 1;
-            ready = true;
-            control.changed.notify_all();
-        }
-    })
-    .await;
+    let operations = vec![helper_service(
+        helper_index,
+        &helper.lanes,
+        service,
+        factory,
+        startup,
+        control,
+        waker,
+        &turn.wait,
+    )];
+    poll_helpers(operations, control, || {}).await;
     drained(control).await;
     let teardown = &factory.teardown_scope(startup);
-    let operations = services
-        .iter_mut()
-        .map(|(_, service)| service.shutdown_helper(teardown, control, waker))
-        .collect();
+    let operations = vec![service.shutdown_helper(teardown, control, waker)];
     poll_helpers(operations, control, || {}).await;
-    for (_, service) in &mut services {
-        service.release();
-    }
+    service.release();
 }
 
-/// Drive one helper shard until its lane and independent resources are fenced.
+/// Drive one helper service until every served lane is closed and fenced.
+#[allow(clippy::too_many_arguments)] // Keep the served set and lifecycle handles explicit.
 fn helper_service<'a, S: Scope>(
-    index: usize,
+    helper_index: usize,
+    served: &'a [usize],
     service: &'a mut ServiceOwner<S>,
     factory: &'a dyn Factory<S>,
     startup: &'a S,
@@ -1476,7 +1485,10 @@ fn helper_service<'a, S: Scope>(
         })
         .await;
         if started.is_ok() {
-            control.lock().helper_ready[index] = true;
+            let mut state = control.lock();
+            state.helper_ready[helper_index] = true;
+            state.stats.ready += 1;
+            drop(state);
             control.changed.notify_all();
         } else {
             record(control, started);
@@ -1489,11 +1501,13 @@ fn helper_service<'a, S: Scope>(
             });
             park.set(park.get().min(service.wait_timeout(FOREVER)));
             // Skip the coordinator lock until some lane has closed.
-            if control.closing.load(Ordering::Acquire) && control.lock().closed[index] {
-                Poll::Ready(())
-            } else {
-                Poll::Pending
+            if control.closing.load(Ordering::Acquire) {
+                let state = control.lock();
+                if served.iter().all(|&index| state.closed[index]) {
+                    return Poll::Ready(());
+                }
             }
+            Poll::Pending
         })
         .await;
         phase.set(false);
@@ -1518,7 +1532,8 @@ fn helper_service<'a, S: Scope>(
                 service.register_driver(waker);
                 service.poll_budgeted(cx, 1)
             });
-            if control.lock().fenced[index] {
+            let state = control.lock();
+            if served.iter().all(|&index| state.fenced[index]) {
                 Poll::Ready(())
             } else {
                 Poll::Pending

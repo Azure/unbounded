@@ -376,14 +376,15 @@ error that names the variable, the value, and the rule.
 
 <!-- END GENERATED: racer configuration table -->
 
-Each I/O worker submits crypto jobs to its assigned helper, but an idle helper
-runs jobs queued for other helpers on the same NUMA node, so one busy I/O worker
-does not leave its jobs waiting while other helpers on that node sit idle.
-Results always return to the submitting I/O worker. Jobs move to a helper on
-another NUMA node only when they ask for that node: a host-read decrypt into a
-destination resident on the other node runs there (see host reads below).
-`racer_crypto_stolen_jobs_total` counts crypto jobs run by a helper other than
-the submitting I/O worker's own on the same node, and
+I/O workers on one NUMA node share a crypto pool. Each helper is an identical
+worker of that pool: any helper runs a queued job from any I/O lane on the node,
+so the helper count is independent of the I/O lane count. A busy I/O worker
+therefore does not leave its jobs waiting while other helpers on that node sit
+idle. Results always return to the submitting I/O worker. Jobs move to a helper
+on another NUMA node only when they ask for that node: a host-read decrypt into
+a destination resident on the other node runs there (see host reads below).
+`racer_crypto_stolen_jobs_total` counts jobs a helper took from a lane other
+than the lane it served most recently, and
 `racer_crypto_numa_forwarded_jobs_total` counts jobs forwarded to a helper on
 another node.
 

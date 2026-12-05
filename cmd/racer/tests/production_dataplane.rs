@@ -649,10 +649,10 @@ impl Rig {
                 let (port, engine) = security::pair(WorkerId(0), 0, nz(64));
                 (
                     Rc::new(CryptoClient::new(port)),
-                    Some(RefCell::new(PageCryptoEngine::new(CryptoRuntime {
-                        port: engine,
-                        ctx: racer_io::WorkerCtx::host(),
-                    }))),
+                    Some(RefCell::new(PageCryptoEngine::new(CryptoRuntime::new(
+                        engine,
+                        racer_io::WorkerCtx::host(),
+                    )))),
                 )
             }
         };

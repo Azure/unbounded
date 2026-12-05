@@ -551,6 +551,17 @@ impl<I: Identity, J: Reserved<I>, C: Reserved<I>> WorkerPort<I, J, C> {
         self.handoff.worker_waker.register(waker);
     }
 
+    /// Replace the batched publication/closure polling waker. A share of
+    /// helpers registers one dispatcher here instead of one waker per helper.
+    pub fn register_notification(&self, waker: &Waker) {
+        self.handoff.worker_poll_waker.register(waker);
+    }
+
+    /// Whether the producer closed publication; accepted jobs may remain.
+    pub fn jobs_closed(&self) -> bool {
+        self.jobs.as_ref().is_none_or(|jobs| jobs.is_closed())
+    }
+
     /// None means closed and all accepted jobs consumed, not temporarily empty.
     pub fn poll_job(&mut self, cx: &mut Context<'_>) -> Poll<crate::Result<Option<J>>> {
         self.jobs

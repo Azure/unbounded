@@ -1932,10 +1932,7 @@ mod tests {
             .unwrap();
         (
             worker,
-            CryptoRuntime {
-                port: engine,
-                ctx: racer_io::WorkerCtx::host(),
-            },
+            CryptoRuntime::new(engine, racer_io::WorkerCtx::host()),
         )
     }
 

@@ -29,10 +29,7 @@ impl Fixture {
         )));
         let (io, port) = pair(WorkerId(0), 9, NonZeroUsize::new(capacity).unwrap());
         let client = CryptoClient::new(io);
-        let engine = PageCryptoEngine::new(CryptoRuntime {
-            port,
-            ctx: env.ctx.clone(),
-        });
+        let engine = PageCryptoEngine::new(CryptoRuntime::new(port, env.ctx.clone()));
         let metrics = Metrics::default();
         let failures = Failures::with_clock(env.ctx.clock.clone());
         client.set_metrics(metrics.clone());
@@ -183,14 +180,13 @@ impl Fixture {
 fn full_page_encrypt_decrypt_batches_wake_once_and_retain_completion_owners() {
     assert_eq!(PAGE_BYTES, 16 << 20);
     let mut f = Fixture::new(2);
-    let driver = Arc::new(WakeCounter::default());
-    let polling = Arc::new(WakeCounter::default());
-    f.engine.register_driver(&Waker::from(driver.clone()));
+    let helper = Arc::new(WakeCounter::default());
+    f.engine.register_driver(&Waker::from(helper.clone()));
     f.engine
-        .poll_budgeted(&mut Context::from_waker(&Waker::from(polling.clone())), 1)
+        .poll_budgeted(&mut Context::from_waker(&Waker::from(helper.clone())), 1)
         .unwrap();
     drop(f.client.begin_turn());
-    assert_eq!(driver.count(), 0, "empty turn needs no helper wake");
+    assert_eq!(helper.count(), 0, "empty turn needs no helper wake");
     let mut cx = Context::from_waker(Waker::noop());
     let pool = BufferPool::new(f.admission.clone());
     let mut futures = Vec::new();
@@ -227,10 +223,10 @@ fn full_page_encrypt_decrypt_batches_wake_once_and_retain_completion_owners() {
         assert!(future.as_mut().poll(&mut cx).is_pending());
         futures.push(future);
     }
-    assert_eq!((driver.count(), polling.count()), (0, 0));
+    assert_eq!(helper.count(), 0);
     assert_eq!(f.metrics.count(CryptoEncryptStarted), 0);
     drop(turn);
-    assert_eq!((driver.count(), polling.count()), (1, 1));
+    assert_eq!(helper.count(), 1, "one helper wake per owner turn");
     f.engine.poll_budgeted(&mut cx, 3).unwrap();
     assert_eq!(f.client.outstanding(), 2);
     assert_eq!(
@@ -255,7 +251,12 @@ fn full_page_encrypt_decrypt_batches_wake_once_and_retain_completion_owners() {
     assert_eq!(f.admission.used(ResourceClass::Plaintext), 0);
     assert_eq!(f.metrics.count(CryptoEncryptSuccess), 2);
 
-    f.engine.register_driver(&Waker::from(driver.clone()));
+    let helper_waker = Waker::from(helper.clone());
+    f.engine.register_driver(&helper_waker);
+    f.engine
+        .poll_budgeted(&mut Context::from_waker(&helper_waker), 1)
+        .unwrap();
+    let wakes = helper.count();
     let pointers: Vec<_> = ciphers
         .iter()
         .map(|cipher| cipher.bytes().as_ptr())
@@ -279,9 +280,9 @@ fn full_page_encrypt_decrypt_batches_wake_once_and_retain_completion_owners() {
         assert!(future.as_mut().poll(&mut cx).is_pending());
         futures.push(future);
     }
-    assert_eq!(driver.count(), 1, "no per-page helper wakes");
+    assert_eq!(helper.count(), wakes, "no per-page helper wakes");
     drop(turn);
-    assert_eq!(driver.count(), 2, "one helper wake per owner turn");
+    assert_eq!(helper.count(), wakes + 1, "one helper wake per owner turn");
     f.engine.poll_budgeted(&mut cx, 3).unwrap();
     f.client.poll_budgeted(0).unwrap();
     assert_eq!(f.metrics.count(CryptoDecryptStarted), 0);
@@ -546,20 +547,49 @@ fn idle_helpers_reuse_recent_helper_and_expand_only_one_wake_at_a_time() {
     for (lane, waker) in wakers.iter().enumerate() {
         share.set_idle(lane, waker);
     }
-    share.wake_idle(0);
+    share.wake_idle(Some(0));
     assert_eq!(counts.each_ref().map(|count| count.count()), [0, 0, 0, 1]);
     share.set_idle(3, &wakers[3]);
-    share.wake_idle(0);
+    share.wake_idle(Some(0));
     assert_eq!(counts.each_ref().map(|count| count.count()), [0, 0, 0, 2]);
-    share.wake_idle(0);
+    share.wake_idle(Some(0));
     assert_eq!(counts.each_ref().map(|count| count.count()), [0, 0, 1, 2]);
-    share.wake_idle(0);
-    share.wake_idle(0);
+    share.wake_idle(Some(0));
+    share.wake_idle(Some(0));
     assert_eq!(
         counts.each_ref().map(|count| count.count()),
         [0, 1, 1, 2],
         "never wake the submitting lane or broadcast"
     );
+}
+
+#[test]
+fn noop_poll_does_not_hide_idle_helper_from_registered_driver() {
+    let mut f = Fixture::new(1);
+    let driver = Arc::new(WakeCounter::default());
+    f.engine.register_driver(&Waker::from(driver.clone()));
+    f.engine
+        .poll_budgeted(&mut Context::from_waker(Waker::noop()), 1)
+        .unwrap();
+    assert_eq!(driver.count(), 0, "an empty poll leaves the driver asleep");
+    let mut cx = Context::from_waker(Waker::noop());
+    let turn = f.client.begin_turn();
+    let mut future = f.client.execute(f.input(5, "ok"), f.key(), &f.scope);
+    assert!(future.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(driver.count(), 0, "batching defers the wake to turn end");
+    drop(turn);
+    assert_eq!(
+        driver.count(),
+        1,
+        "one submission wakes the registered driver"
+    );
+    f.engine.poll_budgeted(&mut cx, 1).unwrap();
+    f.client.poll_budgeted(1).unwrap();
+    assert!(matches!(
+        future.as_mut().poll(&mut cx),
+        Poll::Ready(Ok(CryptoOutput::Decrypted(..)))
+    ));
+    assert_eq!(f.client.outstanding(), 0);
 }
 
 #[test]

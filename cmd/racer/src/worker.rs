@@ -5,10 +5,12 @@
 //! Drain flights before changing the worker map; no live remapping is implied.
 //!
 //! Each worker is an I/O shard. The I/O thread owns the service graph,
-//! flights, storage shard, and admission. Page AEAD runs on a shared crypto thread
-//! through bounded owned job/completion messages, retaining buffers and key leases
-//! until completion even after cancellation. Queue wakeups and completion capacity
-//! must permit progress when both threads share one CPU.
+//! flights, storage shard, and admission. Page AEAD runs on crypto helpers of a
+//! per-NUMA-node share through bounded owned job/completion messages. Helpers are
+//! identical workers: any helper runs any lane's jobs, so helper count is
+//! independent of I/O lane count. Buffers and key leases stay owned until
+//! completion even after cancellation. Queue wakeups and completion capacity
+//! must permit progress when I/O and helper threads share one CPU.
 
 use crate::admission::AdmissionPolicy;
 use crate::affinity::CpuLocation;
@@ -270,6 +272,35 @@ impl AffinityPlan {
         }
         groups.into_values().collect()
     }
+    /// Lanes served by each helper thread, in `crypto_groups` order. Helpers
+    /// are identical workers of one NUMA share, so each serves every lane of
+    /// its share even when only some lanes run on its crypto CPU.
+    pub fn crypto_helper_lanes(&self) -> Vec<Vec<usize>> {
+        let mut by_node = BTreeMap::<Option<usize>, Vec<usize>>::new();
+        for (index, pair) in self.pairs.iter().enumerate() {
+            by_node
+                .entry(pair.crypto.numa_node)
+                .or_default()
+                .push(index);
+        }
+        self.crypto_groups()
+            .into_iter()
+            .map(|group| {
+                let node = self.pairs[group[0]].crypto.numa_node;
+                by_node[&node].clone()
+            })
+            .collect()
+    }
+    /// Representative worker lane and served lanes for each helper thread, in
+    /// `crypto_groups` order. The representative lane selects test placement
+    /// metadata; it does not restrict which lanes the helper may run.
+    pub fn crypto_helpers(&self) -> Vec<(usize, Vec<usize>)> {
+        self.crypto_groups()
+            .into_iter()
+            .zip(self.crypto_helper_lanes())
+            .map(|(group, lanes)| (group[0], lanes))
+            .collect()
+    }
     /// Drop unfunded shards and rebalance surviving local groups without adding
     /// threads or moving an assignment across a known NUMA boundary.
     pub(crate) fn reduce_workers(&mut self, count: usize) {
@@ -527,13 +558,16 @@ impl WorkerGroup {
         mut allocate: impl FnMut(WorkerId, u64, NonZeroUsize) -> Result<(IoCryptoPort, CryptoPort)>,
     ) -> Result<Resources> {
         // Allocate every endpoint before spawning even the coordinator.
-        Resources::with_allocator(
+        let resources = Resources::with_allocator(
             factory.limits(),
             self.plan.pairs.iter().map(|pair| pair.worker).collect(),
             self.generation,
             self.ctx.clone(),
             &mut allocate,
-        )
+        )?;
+        resources.share_crypto(self.plan.crypto_share_keys())?;
+        resources.bind_helpers(self.plan.crypto_helpers())?;
+        Ok(resources)
     }
 
     #[cfg(test)]
@@ -673,8 +707,9 @@ fn runtime_plan(plan: &AffinityPlan) -> Plan {
         helpers: plan
             .crypto_groups()
             .into_iter()
-            .map(|lanes| {
-                let cpu = plan.pairs[lanes[0]].crypto.cpu;
+            .zip(plan.crypto_helper_lanes())
+            .map(|(group, lanes)| {
+                let cpu = plan.pairs[group[0]].crypto.cpu;
                 Helper {
                     name: format!("racer-crypto-{cpu}"),
                     cpu,
@@ -685,6 +720,27 @@ fn runtime_plan(plan: &AffinityPlan) -> Plan {
         max_threads: plan.max_threads,
     }
 }
+/// One helper's shared runtime binding, assigned before any thread starts.
+struct HelperBinding {
+    share: Arc<security::CryptoShare>,
+
+    /// Unique within `share`; keys the share's idle list.
+    id: usize,
+
+    /// Representative lane worker, used by test factories for placement checks.
+    worker: WorkerId,
+}
+
+/// Per-lane and per-helper ownership installed by `share_crypto`.
+struct Sharing {
+    shares: Vec<Arc<security::CryptoShare>>,
+
+    /// Lane -> (share index, slot in that share).
+    lanes: Vec<(usize, usize)>,
+
+    helpers: Vec<HelperBinding>,
+}
+
 /// One-shot paired endpoints retained until their owning services are constructed.
 pub struct Resources {
     limits: Limits,
@@ -692,6 +748,9 @@ pub struct Resources {
     workers: Vec<WorkerId>,
 
     ports: Vec<Mutex<(Option<IoCryptoPort>, Option<CryptoPort>)>>,
+
+    /// Installed once before helpers start; shares own lane worker endpoints.
+    sharing: Mutex<Option<Sharing>>,
 
     ctx: racer_io::WorkerCtx,
 
@@ -737,6 +796,7 @@ impl Resources {
             limits,
             workers,
             ports,
+            sharing: Mutex::new(None),
             ctx,
             iowq: Vec::new(),
         })
@@ -760,9 +820,16 @@ impl Resources {
     /// the NUMA node of the lane's crypto helper. `keys` holds one key per
     /// lane. Shares of different known nodes are linked, so a job for memory
     /// on another node can run on that node's helpers.
+    ///
+    /// Each lane's worker endpoint moves into its share here, before any
+    /// helper starts. The share keeps it until all lanes and helpers fence.
     pub fn share_crypto(&self, keys: impl IntoIterator<Item = Option<usize>>) -> Result<()> {
         let keys = keys.into_iter().collect::<Vec<_>>();
         if keys.len() != self.ports.len() {
+            return Err(Error::InvalidConfiguration);
+        }
+        let mut sharing = self.sharing.lock().map_err(|_| Error::Io)?;
+        if sharing.is_some() {
             return Err(Error::InvalidConfiguration);
         }
         let mut groups = BTreeMap::<Option<usize>, Vec<usize>>::new();
@@ -770,17 +837,82 @@ impl Resources {
             groups.entry(*key).or_default().push(lane);
         }
         let mut shares = Vec::new();
-        for (node, lanes) in groups {
-            let share = security::CryptoShare::on_node(lanes.len(), node);
-            for (index, lane) in lanes.into_iter().enumerate() {
-                if let Some(port) = self.ports[lane].lock().map_err(|_| Error::Io)?.1.as_mut() {
-                    port.share(share.clone(), index);
-                }
+        let mut lanes = vec![(0, 0); keys.len()];
+        for (node, grouped) in groups {
+            let share = security::CryptoShare::on_node(grouped.len(), node);
+            let share_index = shares.len();
+            for (slot, lane) in grouped.into_iter().enumerate() {
+                let port = self.ports[lane]
+                    .lock()
+                    .map_err(|_| Error::Io)?
+                    .1
+                    .take()
+                    .ok_or(Error::Io)?;
+                share.install(slot, port);
+                lanes[lane] = (share_index, slot);
             }
             shares.push(share);
         }
         security::CryptoShare::link(&shares);
+        *sharing = Some(Sharing {
+            shares,
+            lanes,
+            helpers: Vec::new(),
+        });
         Ok(())
+    }
+
+    /// Bind each helper index to its share and helper id, in plan order.
+    /// Helpers may serve lanes shared with other helpers; every lane a helper
+    /// lists must belong to the same share. An empty lane set gets an empty
+    /// share so a zero-lane helper can still start and fence.
+    pub fn bind_helpers(
+        &self,
+        helpers: impl IntoIterator<Item = (usize, Vec<usize>)>,
+    ) -> Result<()> {
+        let mut sharing = self.sharing.lock().map_err(|_| Error::Io)?;
+        let sharing = sharing.as_mut().ok_or(Error::InvalidConfiguration)?;
+        let mut next_id = vec![0usize; sharing.shares.len()];
+        let mut bindings = Vec::new();
+        for (worker, lanes) in helpers {
+            let worker = *self
+                .workers
+                .get(worker)
+                .ok_or(Error::InvalidConfiguration)?;
+            let Some(&first) = lanes.first() else {
+                let share = security::CryptoShare::new(0);
+                bindings.push(HelperBinding {
+                    share,
+                    id: 0,
+                    worker,
+                });
+                continue;
+            };
+            let share_index = sharing
+                .lanes
+                .get(first)
+                .ok_or(Error::InvalidConfiguration)?
+                .0;
+            for &other in &lanes[1..] {
+                if sharing.lanes.get(other).map(|binding| binding.0) != Some(share_index) {
+                    return Err(Error::InvalidConfiguration);
+                }
+            }
+            let share = sharing.shares[share_index].clone();
+            let id = next_id[share_index];
+            next_id[share_index] += 1;
+            bindings.push(HelperBinding { share, id, worker });
+        }
+        sharing.helpers = bindings;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn lane_share(&self, lane: usize) -> Option<(Arc<security::CryptoShare>, usize)> {
+        let sharing = self.sharing.lock().ok()?;
+        let sharing = sharing.as_ref()?;
+        let (share, slot) = *sharing.lanes.get(lane)?;
+        Some((sharing.shares[share].clone(), slot))
     }
 
     pub fn abandon_lane(&self, lane: usize) -> Result<()> {
@@ -843,14 +975,31 @@ impl Resources {
             reporter: None,
         }))
     }
+    /// Construct one helper service for `helper`. With a sharing plan the
+    /// service is an identical helper of its share and owns no lane endpoint.
+    /// Without one, fall back to the legacy one-lane endpoint at this index.
     pub fn build_helper(
         &self,
-        lane: usize,
+        helper: usize,
         build: impl FnOnce(WorkerId, CryptoRuntime) -> Result<Box<dyn Service<RequestScope>>>,
     ) -> Result<Box<dyn Service<RequestScope>>> {
+        let shared = {
+            let sharing = self.sharing.lock().map_err(|_| Error::Io)?;
+            sharing.as_ref().map(|sharing| {
+                sharing
+                    .helpers
+                    .get(helper)
+                    .map(|binding| (binding.share.clone(), binding.id, binding.worker))
+                    .ok_or(Error::InvalidConfiguration)
+            })
+        };
+        if let Some(shared) = shared {
+            let (share, id, worker) = shared?;
+            return build(worker, CryptoRuntime::shared(share, id, self.ctx.clone()));
+        }
         let port = self
             .ports
-            .get(lane)
+            .get(helper)
             .ok_or(Error::InvalidConfiguration)?
             .lock()
             .map_err(|_| Error::Io)?
@@ -858,11 +1007,8 @@ impl Resources {
             .take()
             .ok_or(Error::Io)?;
         build(
-            self.workers[lane],
-            CryptoRuntime {
-                port,
-                ctx: self.ctx.clone(),
-            },
+            self.workers[helper],
+            CryptoRuntime::new(port, self.ctx.clone()),
         )
     }
 }
@@ -884,8 +1030,8 @@ where
         self.resources
             .build_lane(lane, |worker, runtime| self.factory.build(worker, runtime))
     }
-    fn build_helper(&self, lane: usize) -> Result<Box<dyn Service<RequestScope>>> {
-        self.resources.build_helper(lane, |worker, runtime| {
+    fn build_helper(&self, helper: usize) -> Result<Box<dyn Service<RequestScope>>> {
+        self.resources.build_helper(helper, |worker, runtime| {
             self.factory.build_crypto(worker, runtime)
         })
     }
@@ -1133,18 +1279,12 @@ mod tests {
         resources
             .share_crypto([Some(0), Some(1), Some(0), None])
             .unwrap();
-        let ports = resources
-            .ports
-            .iter()
-            .map(|ports| ports.lock().unwrap().1.take().unwrap())
+        let shared = (0..4)
+            .map(|lane| resources.lane_share(lane).unwrap())
             .collect::<Vec<_>>();
-        let shared = ports
-            .iter()
-            .map(|port| port.shared().unwrap())
-            .collect::<Vec<_>>();
-        assert!(Arc::ptr_eq(shared[0].0, shared[2].0));
-        assert!(!Arc::ptr_eq(shared[0].0, shared[1].0));
-        assert!(!Arc::ptr_eq(shared[0].0, shared[3].0));
+        assert!(Arc::ptr_eq(&shared[0].0, &shared[2].0));
+        assert!(!Arc::ptr_eq(&shared[0].0, &shared[1].0));
+        assert!(!Arc::ptr_eq(&shared[0].0, &shared[3].0));
         assert_eq!(
             (shared[0].1, shared[2].1, shared[1].1, shared[3].1),
             (0, 1, 0, 0)
@@ -1558,13 +1698,14 @@ mod tests {
                         assert_eq!(pair.crypto.cpu, 20 + index % helpers);
                     }
                     let runtime = runtime_plan(&plan);
-                    let mut lanes = runtime
+                    // Every helper serves all lanes of its NUMA share, so the
+                    // union covers each lane at least once.
+                    let lanes = runtime
                         .helpers
                         .iter()
                         .flat_map(|h| h.lanes.iter().copied())
-                        .collect::<Vec<_>>();
-                    lanes.sort_unstable();
-                    assert_eq!(lanes, (0..20).collect::<Vec<_>>());
+                        .collect::<std::collections::BTreeSet<_>>();
+                    assert_eq!(lanes, (0..20).collect());
                 }
             }
 
@@ -2051,6 +2192,7 @@ mod tests {
             io_draining: AtomicUsize,
             shutdown: AtomicUsize,
             completed: AtomicUsize,
+            crypto_builds: AtomicUsize,
         }
         impl Observed {
             fn event(&self, worker: WorkerId, name: &'static str) {
@@ -2081,6 +2223,7 @@ mod tests {
             roundtrip: bool,
             cpu: usize,
             second_crypto_cpu: usize,
+            fail_worker: Option<u16>,
         }
 
         fn fixture(cap: usize, failure: Failure, jobs: bool) -> (AffinityPlan, Factory) {
@@ -2095,6 +2238,7 @@ mod tests {
                     roundtrip: false,
                     cpu,
                     second_crypto_cpu: cpu,
+                    fail_worker: Some(0),
                 },
             )
         }
@@ -2143,9 +2287,10 @@ mod tests {
                     std::collections::BTreeSet::from([cpu])
                 );
                 self.observed.event(worker, "crypto-build");
-                if worker.0 == 1 && self.failure == Failure::BuildCrypto {
+                if self.fail_worker == Some(worker.0) && self.failure == Failure::BuildCrypto {
                     return Err(Error::Unauthorized);
                 }
+                self.observed.crypto_builds.fetch_add(1, Ordering::SeqCst);
                 let engine: Box<dyn Service<RequestScope>> =
                     Box::new(PageCryptoEngine::new(runtime));
                 Ok(Box::new(Engine {
@@ -2153,6 +2298,7 @@ mod tests {
                     engine: Some(engine),
                     observed: self.observed.clone(),
                     failure: self.failure,
+                    fail_worker: self.fail_worker,
                     local: Rc::new(thread::current().id()),
                     steady: std::cell::Cell::new(true),
                 }))
@@ -2298,6 +2444,7 @@ mod tests {
             engine: Option<Box<dyn Service<RequestScope>>>,
             observed: Arc<Observed>,
             failure: Failure,
+            fail_worker: Option<u16>,
             local: Rc<thread::ThreadId>,
             // Fairness sampling covers steady-state passes only. The drain phase
             // does not poll the service and the fence phase polls it after a
@@ -2319,7 +2466,7 @@ mod tests {
             fn start<'a>(&'a mut self, scope: &'a RequestScope) -> Operation<'a, ()> {
                 Box::pin(async move {
                     std::future::poll_fn(|_| {
-                        if self.worker.0 == 1 {
+                        if self.fail_worker == Some(self.worker.0) {
                             if self.failure == Failure::StartCrypto {
                                 return Poll::Ready(Err(Error::Unauthorized));
                             }
@@ -2349,7 +2496,7 @@ mod tests {
                 {
                     self.engine.as_mut().unwrap().poll_budgeted(cx, budget)?;
                 }
-                if self.worker.0 == 1 && self.failure == Failure::PollCrypto {
+                if self.fail_worker == Some(self.worker.0) && self.failure == Failure::PollCrypto {
                     Err(Error::Io)
                 } else {
                     Ok(())
@@ -2361,33 +2508,10 @@ mod tests {
                 self.steady.set(false);
                 Box::pin(async move {
                     self.observed.event(self.worker, "crypto-drain");
-                    // A pending drain of one shard needs the other shard to drain. This
-                    // deadlocks if the shared thread blocks on lifecycle futures in order.
-                    // The sibling may run on another helper thread without a wake
-                    // source here, so ask to be polled again.
-                    std::future::poll_fn(|cx| {
-                        let sibling_entered =
-                            self.observed
-                                .events
-                                .lock()
-                                .unwrap()
-                                .iter()
-                                .any(|(worker, name, _)| {
-                                    *worker != self.worker.0 && *name == "crypto-drain"
-                                });
-                        if self.worker.0 == 0
-                            && self.failure != Failure::BuildCrypto
-                            && !sibling_entered
-                        {
-                            cx.waker().wake_by_ref();
-                            Poll::Pending
-                        } else {
-                            Poll::Ready(())
-                        }
-                    })
-                    .await;
                     self.engine.as_mut().unwrap().drain(scope).await?;
-                    if self.worker.0 == 1 && self.failure == Failure::DrainCrypto {
+                    if self.fail_worker == Some(self.worker.0)
+                        && self.failure == Failure::DrainCrypto
+                    {
                         Err(Error::Io)
                     } else {
                         Ok(())
@@ -2398,14 +2522,11 @@ mod tests {
                 Box::pin(async move {
                     self.observed.event(self.worker, "crypto-shutdown");
                     self.observed.shutdown.fetch_add(1, Ordering::SeqCst);
-                    // The sibling shard may be on another helper thread.
+                    // Independent helper threads may shut down in any order; wait
+                    // only for every helper service that was built.
                     std::future::poll_fn(|cx| {
-                        let expected = if self.failure == Failure::BuildCrypto {
-                            1
-                        } else {
-                            2
-                        };
-                        if self.observed.shutdown.load(Ordering::SeqCst) == expected {
+                        let expected = self.observed.crypto_builds.load(Ordering::SeqCst);
+                        if self.observed.shutdown.load(Ordering::SeqCst) >= expected {
                             Poll::Ready(())
                         } else {
                             cx.waker().wake_by_ref();
@@ -2414,7 +2535,9 @@ mod tests {
                     })
                     .await;
                     self.engine.as_mut().unwrap().shutdown(scope).await?;
-                    if self.worker.0 == 1 && self.failure == Failure::ShutdownCrypto {
+                    if self.fail_worker == Some(self.worker.0)
+                        && self.failure == Failure::ShutdownCrypto
+                    {
                         Err(Error::Io)
                     } else {
                         Ok(())
@@ -2456,39 +2579,41 @@ mod tests {
                     .unwrap()
                     .2
             };
+            // One identical crypto helper serves both lanes.
             let crypto = thread_for(0, "crypto-build");
-            assert_eq!(crypto, thread_for(1, "crypto-build"));
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|(_, event, _)| *event == "crypto-build")
+                    .count(),
+                1
+            );
             assert_ne!(crypto, thread_for(0, "io-build"));
             assert_ne!(crypto, thread_for(1, "io-build"));
             assert_ne!(thread_for(0, "io-build"), thread_for(1, "io-build"));
+            assert_eq!(crypto, thread_for(0, "crypto-drop"));
+            let crypto_position = |name| {
+                events
+                    .iter()
+                    .position(|(_, event, _)| *event == name)
+                    .unwrap()
+            };
+            let io_position = |worker, name| {
+                events
+                    .iter()
+                    .position(|(id, event, _)| *id == worker && *event == name)
+                    .unwrap()
+            };
+            assert!(crypto_position("crypto-start") < io_position(0, "io-build"));
             for worker in 0..2 {
-                assert_eq!(crypto, thread_for(worker, "crypto-drop"));
-                let position = |name| {
-                    events
-                        .iter()
-                        .position(|(id, event, _)| *id == worker && *event == name)
-                        .unwrap()
-                };
-                assert!(position("crypto-start") < position("io-build"));
-                assert!(position("io-drain") < position("crypto-drain"));
-                assert!(position("crypto-drain") < position("crypto-shutdown"));
-                assert!(position("crypto-shutdown") < position("crypto-drop"));
+                assert!(io_position(worker, "io-drain") < crypto_position("crypto-drain"));
             }
-            // While both shards remain active, every steady-state pass grants each a
-            // single page and reverses its starting order on the next pass, even with
-            // saturated queues. The sampler records steady-state passes only, so the
-            // drain and fence phases (which poll on a different schedule) cannot
-            // unbalance the pairs; passes after one shard leaves steady state still
-            // form the terminating pair.
-            let polls = observed.polls.lock().unwrap();
-            let pairs: Vec<_> = polls
-                .chunks_exact(2)
-                .take_while(|pair| pair[0] != pair[1])
-                .collect();
-            assert!(pairs.len() >= 2, "{polls:?}");
-            for (pass, pair) in pairs.iter().enumerate() {
-                assert_eq!(pair[0], (pass % 2) as u16, "{polls:?}");
-            }
+            assert!(crypto_position("crypto-drain") < crypto_position("crypto-shutdown"));
+            assert!(crypto_position("crypto-shutdown") < crypto_position("crypto-drop"));
+            assert!(
+                !observed.polls.lock().unwrap().is_empty(),
+                "the shared helper granted pages"
+            );
         }
 
         #[test]
@@ -2548,11 +2673,8 @@ mod tests {
                     assert_eq!(result, Err(expected));
                     assert_eq!(group.runtime.stats().done, 3);
                     let events = observed.events.lock().unwrap();
-                    for id in 0..if failure == Failure::BuildCrypto {
-                        1
-                    } else {
-                        2
-                    } {
+                    let built_helpers = u16::from(failure != Failure::BuildCrypto);
+                    for id in 0..built_helpers {
                         assert!(
                             events
                                 .iter()
@@ -2570,7 +2692,7 @@ mod tests {
         }
 
         #[test]
-        fn shared_crypto_errors_do_not_skip_sibling_drain_or_shutdown() {
+        fn crypto_errors_do_not_skip_lane_drain_or_shutdown() {
             let env = racer_io::Env::host();
             for failure in [
                 Failure::PollCrypto,
@@ -2592,7 +2714,7 @@ mod tests {
                 let _ = group.shutdown(&scope);
                 assert_eq!(group.join(), Err(Error::Io));
                 assert_eq!(group.runtime.stats().done, 3);
-                assert_eq!(observed.shutdown.load(Ordering::SeqCst), 2);
+                assert_eq!(observed.shutdown.load(Ordering::SeqCst), 1);
             }
         }
 
@@ -2631,7 +2753,18 @@ mod tests {
         #[test]
         fn pending_shard_start_does_not_block_ready_sibling_crypto_work() {
             let env = racer_io::Env::host();
-            let (plan, mut factory) = fixture(4, Failure::PendingStart, false);
+            let allowed = current_cpus().unwrap();
+            let Some(&second_cpu) = allowed.iter().nth(1) else {
+                return;
+            };
+            let (mut plan, mut factory) = fixture(5, Failure::PendingStart, false);
+            // Keep the ready helper and the pending helper on separate NUMA
+            // shares so lane 0 only waits for its own helper.
+            plan.pairs[0].crypto.numa_node = Some(0);
+            plan.pairs[1].crypto.numa_node = Some(1);
+            plan.pairs[1].crypto.cpu = second_cpu;
+            factory.second_crypto_cpu = second_cpu;
+            factory.fail_worker = Some(1);
             factory.roundtrip = true;
             let observed = factory.observed.clone();
             observed.release.store(true, Ordering::SeqCst);
@@ -2666,7 +2799,7 @@ mod tests {
             );
             expire.join().unwrap();
             assert_eq!(observed.completed.load(Ordering::SeqCst), 1);
-            assert_eq!(group.runtime.stats().done, 3);
+            assert_eq!(group.runtime.stats().done, 4);
         }
 
         #[test]
@@ -2718,6 +2851,10 @@ mod tests {
             let (mut plan, mut factory) = fixture(5, Failure::None, false);
             plan.pairs[1].crypto.cpu = second_cpu;
             factory.second_crypto_cpu = second_cpu;
+            // Both helpers serve the same NUMA share, so each lists both lanes.
+            let helpers = plan.crypto_helpers();
+            assert_eq!(helpers.len(), 2);
+            assert!(helpers.iter().all(|(_, lanes)| lanes.as_slice() == [0, 1]));
             let observed = factory.observed.clone();
             let mut group = WorkerGroup::new(plan, env.ctx.clone());
             let scope = scope();
@@ -2766,7 +2903,7 @@ mod tests {
         }
         struct TestCrypto {
             factory: TestFactory,
-            _port: CryptoPort,
+            _port: Option<CryptoPort>,
         }
         impl TestFactory {
             fn event(&self, event: &'static str) {
@@ -2877,7 +3014,9 @@ mod tests {
         }
         impl Service<RequestScope> for TestCrypto {
             fn register_driver(&self, waker: &Waker) {
-                self._port.register_driver(waker);
+                if let Some(port) = &self._port {
+                    port.register_driver(waker);
+                }
             }
             fn start<'a>(&'a mut self, _: &'a RequestScope) -> Operation<'a, ()> {
                 Box::pin(async move {
@@ -3104,13 +3243,15 @@ mod tests {
             let (io, port) = security::pair(WorkerId(0), 1, NonZeroUsize::new(1).unwrap());
             let mut engine = TestCrypto {
                 factory,
-                _port: port,
+                _port: Some(port),
             };
             let count = Arc::new(WakeCounter::default());
             engine.register_driver(&Waker::from(count.clone()));
             assert!(
                 engine
                     ._port
+                    .as_mut()
+                    .expect("standalone crypto endpoint")
                     .poll_job(&mut Context::from_waker(futures::task::noop_waker_ref()))
                     .is_pending()
             );
