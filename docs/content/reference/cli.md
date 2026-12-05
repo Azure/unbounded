@@ -98,6 +98,60 @@ change. A private or air-gapped install sets `--image-registry` (e.g.
 already), so a private or air-gapped setup runs `install --image-registry ...`
 first, then `site init`.
 
+The operator objects are defined once, as the Helm chart in
+`deploy/unbounded-operator/chart`. `install` applies manifests rendered from
+that chart at build time (`make unbounded-operator-manifests`), and the same
+render is published with each release as `unbounded-operator-<tag>.yaml`. Platforms
+that manage cluster add-ons with Helm, such as AKS cluster extensions, can
+install the chart directly; `imageRegistry`, `image.tag`,
+`apiServerEndpoint` and `reapLegacyResources` correspond to the flags above.
+Install it into the operator namespace:
+
+```bash
+helm install unbounded-operator deploy/unbounded-operator/chart \
+  --namespace unbounded-system --create-namespace \
+  --set image.tag=<release>
+```
+
+Use one method per cluster. Each refuses to take over the other: the chart
+won't install over an operator that `install` created, and `install` won't
+apply over an operator Deployment or ClusterRoleBinding owned by a Helm release
+(including the AKS flex operator extension). To switch methods, remove the
+existing install first, as below.
+
+The chart always runs the operator from `imageRegistry`, like its components;
+`image.reference` and `image.name` are fixed for Helm installs, the same way
+`--operator-image` can't carry a registry.
+
+#### Switching install methods
+
+From `install` to the chart, delete the operator objects but keep the
+namespace. Every component the operator deployed, including unbounded-net,
+runs in it, so `kubectl delete -f unbounded-operator-<tag>.yaml` (which
+includes the Namespace) would take networking down on attached nodes.
+
+```bash
+NS=unbounded-system
+# Carry UNBOUNDED_API_SERVER_ENDPOINT and UNBOUNDED_REAP_LEGACY_RESOURCES over
+# to the chart values (apiServerEndpoint, reapLegacyResources) first.
+kubectl -n "$NS" get configmap unbounded-operator-config -o yaml
+
+kubectl -n "$NS" delete deployment/unbounded-operator serviceaccount/unbounded-operator \
+  configmap/unbounded-operator-config \
+  role/unbounded-operator-registry-auth-migration \
+  rolebinding/unbounded-operator-registry-auth-migration
+kubectl delete clusterrolebinding/unbounded-operator clusterrole/unbounded-operator
+# Do not delete the namespace.
+```
+
+Then `helm install` into the same namespace. From the chart to `install`,
+`helm uninstall` is enough; it leaves the namespace alone.
+
+`helm uninstall` removes the operator, its RBAC and its ConfigMap. The chart
+never creates the release namespace (`--create-namespace` does), so Helm leaves
+the namespace alone, and the CRDs, Sites and the components the operator
+reconciled into it, including unbounded-net, keep running.
+
 > **Breaking change:** `--image-registry` is now a full image-repository prefix
 > (registry host plus org/namespace), not a bare host the operator appends
 > `/azure/` to. `--operator-image` is now a `name:tag` with no registry (the
@@ -199,6 +253,10 @@ Manage Unbounded machines.
 
 This is a command group with no action of its own. Use one of the subcommands
 below.
+
+| Command | Description |
+|---------|-------------|
+| `kubectl unbounded machine trust NAME` | Reviews the observed BMC certificate and pins it into the Machine spec. |
 
 ---
 
@@ -311,6 +369,45 @@ selects where the node stack runs is:
 | `--experimental-container-isolation` | bool | `false` | Opts the generated agent configuration in to the experimental `container` mode (`Experimental.ContainerIsolation`), for `--isolation container` or a later change to it. |
 
 See [Selecting a mode]({{< relref "reference/agent/isolation#selecting-a-mode" >}}).
+
+---
+
+### `kubectl unbounded machine trust NAME`
+
+Review the Redfish BMC certificate fingerprint observed by metalman, then pin
+it into the Machine spec as a trust anchor. Metalman no longer trusts a
+first-seen certificate.
+
+```bash
+kubectl unbounded machine trust server-01
+```
+
+The command shows the observed value and asks for confirmation. Use `--yes` to
+skip the prompt. The value comes from
+`status.redfish.observedCertFingerprint` when present.
+
+#### Optional Flags
+
+| Flag | Type | Default | Description |
+|------|------|---------|-------------|
+| `--redfish-cert-fingerprint` | string | none | Manually verified, colon-separated SHA-256 Redfish certificate fingerprint. |
+| `--yes` | bool | `false` | Skip the confirmation prompt. |
+| `--replace` | bool | `false` | Replace a different trusted fingerprint. |
+| `--timeout` | duration | `2m` | Time to wait for the `RedfishReachable` condition after pinning Redfish. `0` waits indefinitely. |
+| `--kubeconfig` | string | `$KUBECONFIG` or default | Path to kubeconfig file. |
+
+If a manual value differs from the observed value, the command fails. To
+replace a different trusted fingerprint:
+
+```bash
+kubectl unbounded machine trust server-01 --replace
+```
+
+The trust anchor is written to
+`spec.host.netboot.redfish.certFingerprint`. The legacy
+`status.redfish.certFingerprint` field is auto-migrated and deprecated.
+
+This command does not reboot the machine.
 
 ---
 

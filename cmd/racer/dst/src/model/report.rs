@@ -53,8 +53,6 @@ pub struct Counters {
     pub origin_5xx: u64,
     /// Window probes that found the page on disk.
     pub disk_reads: u64,
-    /// Spill holds taken by range reads.
-    pub spill_holds: u64,
     /// Metadata refreshes sent to origin.
     pub metadata_requests: u64,
     /// Stored pages lost to cache outages.
@@ -246,7 +244,6 @@ impl Report {
                     "read_retries": c.read_retries,
                     "outage_lost_pages": c.outage_lost_pages,
                     "disk_reads": c.disk_reads,
-                    "spill_holds": c.spill_holds,
                     "metadata_requests": c.metadata_requests,
                     "stored_pages_max": c.stored_pages_max,
                     "page_peak_fanin": c.page_peak_fanin,

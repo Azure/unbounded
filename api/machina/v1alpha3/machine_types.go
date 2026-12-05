@@ -4,6 +4,8 @@
 package v1alpha3
 
 import (
+	"time"
+
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 )
@@ -66,6 +68,12 @@ const (
 	// reachable via SSH. The lastTransitionTime and message fields are
 	// updated on probe results.
 	MachineConditionSSHReachable = "SSHReachable"
+
+	// MachineConditionRedfishReachable indicates whether metalman can reach
+	// the machine's Redfish BMC using the trusted certificate fingerprint.
+	// It is False with reason CertificateNotTrusted until an administrator
+	// trusts the observed fingerprint.
+	MachineConditionRedfishReachable = "RedfishReachable"
 
 	// MachineConditionProvisioning indicates that the machine is
 	// currently being provisioned. The lastTransitionTime records when
@@ -448,6 +456,13 @@ type RedfishSpec struct {
 	// defaults to "password".
 	// +kubebuilder:validation:Required
 	PasswordRef RedfishPasswordSelector `json:"passwordRef"`
+
+	// CertFingerprint is the trusted SHA-256 fingerprint of the Redfish
+	// endpoint's TLS certificate, formatted as lowercase hex bytes separated
+	// by colons. Metalman refuses to connect until an administrator sets it.
+	// +kubebuilder:validation:Pattern=`^([0-9a-f]{2}:){31}[0-9a-f]{2}$`
+	// +optional
+	CertFingerprint string `json:"certFingerprint,omitempty"`
 }
 
 // PXESpec defines PXE boot configuration for a Machine.
@@ -522,6 +537,15 @@ type PXESpec struct {
 	// machines.
 	// +optional
 	CloudInit *CloudInitSpec `json:"cloudInit,omitempty"`
+
+	// CloudInitTimeout bounds how long a HostReplace target may wait from the
+	// installer reboot handoff until first-boot cloud-init completes and the
+	// Node registers. It covers firmware POST. When omitted, metalman allows
+	// 20 minutes. Large GPU servers can spend most of the default budget in
+	// POST alone.
+	// +optional
+	// +kubebuilder:validation:XValidation:rule="duration(self) > duration('0s')",message="cloudInitTimeout must be positive"
+	CloudInitTimeout *metav1.Duration `json:"cloudInitTimeout,omitempty"`
 
 	// Network declares the host's static network topology: physical
 	// ethernets identified by MAC address, bonds, and VLANs. The installer
@@ -718,6 +742,8 @@ const (
 	DefaultPXEArchitecture = PXEArchitectureAMD64
 	// DefaultPXEBootProtocol is used when host.netboot.bootProtocol is omitted.
 	DefaultPXEBootProtocol = PXEBootProtocolPXE
+	// DefaultCloudInitTimeout is used when host.netboot.cloudInitTimeout is omitted.
+	DefaultCloudInitTimeout = 20 * time.Minute
 )
 
 // TargetArchitecture returns the effective PXE target architecture.
@@ -736,6 +762,15 @@ func (p *PXESpec) TargetBootProtocol() string {
 	}
 
 	return p.BootProtocol
+}
+
+// TargetCloudInitTimeout returns the effective first-boot cloud-init timeout.
+func (p *PXESpec) TargetCloudInitTimeout() time.Duration {
+	if p == nil || p.CloudInitTimeout == nil {
+		return DefaultCloudInitTimeout
+	}
+
+	return p.CloudInitTimeout.Duration
 }
 
 // CloudInitSpec defines cloud-init customization for PXE-booted machines.
@@ -1162,9 +1197,22 @@ type SSHStatus struct {
 
 // RedfishStatus holds observed Redfish state.
 type RedfishStatus struct {
-	// CertFingerprint is the TLS certificate fingerprint for the
-	// Redfish endpoint, pinned on first connection.
+	// CertFingerprint is the legacy trust-on-first-use pin. Metalman copies
+	// it to spec.host.netboot.redfish.certFingerprint, then clears it.
+	//
+	// Legacy: use spec.host.netboot.redfish.certFingerprint.
+	// +optional
 	CertFingerprint string `json:"certFingerprint,omitempty"`
+
+	// ObservedCertFingerprint is the certificate fingerprint metalman most
+	// recently observed. It is informational until an administrator copies
+	// it to spec.host.netboot.redfish.certFingerprint.
+	// +optional
+	ObservedCertFingerprint string `json:"observedCertFingerprint,omitempty"`
+
+	// ObservedAt is when ObservedCertFingerprint was last observed.
+	// +optional
+	ObservedAt *metav1.Time `json:"observedAt,omitempty"`
 }
 
 // TPMStatus holds observed TPM state.

@@ -75,7 +75,7 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: frontend-dist
-          path: internal/net/html/dist
+          path: cmd/net/internal/html/dist
 
       - name: Set up Go
         id: setup-go
@@ -114,6 +114,9 @@ jobs:
       - name: Lint
         run: make lint
 
+      - name: Lint Karpenter plugin
+        run: make karpenter-lint
+
       - name: Save Go caches
         if: success() && github.event_name == 'push'
         uses: ./.github/actions/setup-go-cached
@@ -139,7 +142,7 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: frontend-dist
-          path: internal/net/html/dist
+          path: cmd/net/internal/html/dist
 
       - name: Set up Go
         id: setup-go
@@ -162,6 +165,11 @@ jobs:
       - name: Summarize tests
         if: always() && hashFiles('tmp/go-test.json') != ''
         run: go run ./hack/cmd/test-summary tmp/go-test.json >> "$GITHUB_STEP_SUMMARY"
+
+      # The plugin's API-server tests skip without envtest assets, so
+      # provision them here.
+      - name: Test Karpenter plugin
+        run: make karpenter-test-ci
 
       - name: Upload coverage
         if: always()
@@ -352,6 +360,52 @@ jobs:
         env:
           RUSTC_BOOTSTRAP: "1"
         run: timeout --signal=TERM --kill-after=10s 900s cargo +1.96.0 test --locked --manifest-path cmd/racer/fuzz/Cargo.toml --test seeds
+
+  # sha2 picks its aarch64 acceleration at compile time behind the `asm`
+  # feature. Without it the software backend produces identical hashes, so a
+  # correctness-only test cannot catch a regression; assert the resolved
+  # feature graph and run the crypto suite on the architecture that needs it.
+  racer-rust-arm:
+    name: Racer Rust ARM64 Crypto
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/bin/racer-cargo-arm
+      # Make the pinned toolchain active so rust-cache keys on its rustc -vV.
+      RUSTUP_TOOLCHAIN: 1.96.0
+      RUST_TEST_THREADS: "4"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up pinned Rust
+        run: timeout --signal=TERM --kill-after=10s 300s rustup toolchain install 1.96.0 --profile minimal
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: cmd/racer -> ../../bin/racer-cargo-arm
+          shared-key: racer-arm
+          save-if: ${{ github.event_name == 'push' }}
+
+      - name: Require accelerated SHA-2
+        run: |
+          set -euo pipefail
+          for manifest in cmd/racer/Cargo.toml cmd/racer-object/Cargo.toml; do
+            features=$(cargo +1.96.0 tree --locked --manifest-path "$manifest" -e features -i sha2)
+            grep -F 'sha2 feature "asm"' <<<"$features"
+            if grep -Fq 'sha2 feature "force-soft"' <<<"$features"; then
+              echo "sha2 is forced to the software backend in $manifest" >&2
+              exit 1
+            fi
+          done
+
+      - name: Test crypto
+        run: timeout --signal=TERM --kill-after=10s 1500s cargo +1.96.0 test --locked --manifest-path cmd/racer/Cargo.toml -p racer-crypto
+
+      # Informational baseline; shared runners are too noisy for a threshold.
+      - name: Record crypto throughput
+        run: timeout --signal=TERM --kill-after=10s 900s cargo +1.96.0 test --locked --release --manifest-path cmd/racer/Cargo.toml -p racer-crypto --test throughput -- --ignored --nocapture
 
   racer-rust-gates:
     name: Racer Rust Production Gates
@@ -682,7 +736,7 @@ jobs:
 
   # ---------- Orca Integration Tests ----------
   # Spins up Garage and Azurite via testcontainers-go and runs the
-  # orca in-process integration suite (internal/orca/inttest). Docker
+  # orca in-process integration suite (cmd/orca/internal/inttest). Docker
   # is preinstalled on GitHub-hosted Ubuntu runners; no extra services:
   # block is required.
   orca-inttest:
@@ -697,7 +751,7 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: frontend-dist
-          path: internal/net/html/dist
+          path: cmd/net/internal/html/dist
 
       - name: Set up Go
         id: setup-go
@@ -721,7 +775,7 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: frontend-dist
-          path: internal/net/html/dist
+          path: cmd/net/internal/html/dist
 
       - name: Set up Go
         id: setup-go
@@ -731,6 +785,9 @@ jobs:
 
       - name: Build
         run: make build
+
+      - name: Check metalman version stamps
+        run: make metalman-stamp-check
 
       - name: Save Go caches
         if: success() && github.event_name == 'push'
@@ -817,7 +874,7 @@ jobs:
   #
   # Recompiles bpf/unbounded_encap.c via bpf2go using the pinned clang
   # version (bpf/clang-version) and diffs the result against the
-  # committed internal/net/ebpf/unboundedencap_bpfel.{go,o}. Catches any
+  # committed cmd/net/internal/ebpf/unboundedencap_bpfel.{go,o}. Catches any
   # PR that edits the BPF source (or its CO-RE inputs in bpf/vmlinux.h)
   # without re-running `make generate` and committing the updated
   # bindings.
@@ -857,14 +914,14 @@ jobs:
           cache-name: bpf-clang
 
       - name: Recompile BPF bindings via bpf2go
-        run: go generate ./internal/net/ebpf/...
+        run: go generate ./cmd/net/internal/ebpf/...
 
       - name: Check for drift in bpf2go output
         run: |
-          if ! git diff --exit-code -- internal/net/ebpf/ bpf/; then
+          if ! git diff --exit-code -- cmd/net/internal/ebpf/ bpf/; then
             echo "::error::Committed BPF bindings are out of date."
             echo "::error::Run 'make generate' locally (with $(grep -v '^#' bpf/clang-version | grep -v '^$' | head -n1) installed) and commit the updated"
-            echo "::error::internal/net/ebpf/unboundedencap_bpfel.{go,o}."
+            echo "::error::cmd/net/internal/ebpf/unboundedencap_bpfel.{go,o}."
             exit 1
           fi
 
@@ -963,7 +1020,7 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: frontend-dist
-          path: internal/net/html/dist
+          path: cmd/net/internal/html/dist
 
       - name: Cache CNI plugins
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

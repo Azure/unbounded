@@ -33,8 +33,8 @@ The boot flow in detail:
 
 3. **HTTP Artifacts** -- The bootloader fetches the kernel, initramfs, and
    configuration files from metalman's HTTP server. These are sourced from
-   the Machine's `spec.pxe.netbootImage`, or from Metalman's default netboot
-   image when that field is omitted.
+   the Machine's `spec.host.netboot.netbootImage`, or from Metalman's default
+   netboot image when that field is omitted.
 
 4. **Kernel Boot** -- The machine boots into the downloaded kernel and
    initramfs.
@@ -67,9 +67,10 @@ metalman supports two DHCP modes depending on your network topology:
 
 Metalman uses two OCI images during PXE provisioning:
 
-- The machine image, referenced by `spec.pxe.image`, contains `/disk/disk.img.gz`.
-- The netboot image, referenced by `spec.pxe.netbootImage` or by Metalman's
-  default, contains the reusable PXE boot environment.
+- The machine image, referenced by `spec.host.netboot.image`, contains
+  `/disk/disk.img.gz`.
+- The netboot image, referenced by `spec.host.netboot.netbootImage` or by
+  Metalman's default, contains the reusable PXE boot environment.
 
 Netboot images are built `FROM scratch` and contain all files needed for PXE
 booting a machine under `/disk/`. Files with a `.tmpl` suffix are Go templates
@@ -87,28 +88,51 @@ Machine and netboot images are pulled and cached locally by the OCI reconciler.
 
 ### Machine CRD (PXE Fields)
 
-For PXE-provisioned machines, the `Machine` resource includes:
+For PXE-provisioned machines, the `Machine` resource includes the following
+fields under `spec.host.netboot`. The top-level `spec.pxe` shape is a deprecated
+fallback for existing Machines.
 
-- **`spec.pxe.image`** -- OCI machine image reference containing `/disk/disk.img.gz`
+- **`image`** -- OCI machine image reference containing `/disk/disk.img.gz`
   (e.g. `"ghcr.io/azure/host-ubuntu2404:v1"`).
-- **`spec.pxe.architecture`** -- Optional target CPU architecture for PXE boot
+- **`architecture`** -- Optional target CPU architecture for PXE boot
   artifacts and machine images. Defaults to `amd64`; allowed values are `amd64`
   and `arm64`.
-- **`spec.pxe.netbootImage`** -- Optional OCI netboot image reference containing
-  PXE boot artifacts. When omitted, Metalman uses its configured default
-  `netboot` image.
-- **`spec.pxe.dhcpLeases`** -- NIC specifications: MAC address and IP
-  assignment for each interface. During install, the default netboot template
-  passes the matching lease MAC to the initrd so it can select the provisioning
-  NIC without relying on names such as `eth0`.
-- **`spec.pxe.targetDisk`** -- Optional block device path for the disk that
-  receives the machine image. Set this on hosts with multiple disks; when
-  omitted, the installer selects a disk automatically.
-- **`spec.pxe.redfish`** -- Optional BMC connection details (endpoint, username,
-  password secret) for remote power management.
-- **`spec.pxe.cloudInit`** -- Optional cloud-init customization. References a
-  ConfigMap containing user-data that is merged with the vendor-data managed by
+- **`netbootImage`** -- Optional OCI netboot image reference containing PXE
+  boot artifacts. When omitted, Metalman uses its configured default `netboot`
+  image.
+- **`dhcpLeases`** -- NIC specifications: MAC address and IP assignment for
+  each interface. During install, the default netboot template passes the
+  matching lease MAC to the initrd so it can select the provisioning NIC
+  without relying on names such as `eth0`.
+- **`targetDisk`** -- Optional block device path for the disk that receives the
+  machine image. Set this on hosts with multiple disks; when omitted, the
+  installer selects a disk automatically.
+- **`redfish`** -- Optional BMC connection details (endpoint, username,
+  password secret) for remote power management. Its `certFingerprint` is the
+  trusted BMC certificate fingerprint.
+- **`cloudInit`** -- Optional cloud-init customization. References a ConfigMap
+  containing user-data that is merged with the vendor-data managed by
   Unbounded.
+
+### Virtual Media
+
+Set `spec.host.netboot.bootProtocol: VirtualMedia` to use an operation-owned
+bootstrap ISO for `HostReplace` instead of PXE or UEFI HTTP boot.
+
+Standard Redfish BMCs fetch the ISO over HTTP from Metalman's `--serve-url`.
+The BMC must expose a CD/DVD virtual-media device on its ComputerSystem or
+linked Manager, support `InsertMedia`, and allow one-time `UsbCd` or `Cd` boot.
+Metalman prefers `UsbCd` when advertised, otherwise uses `Cd` if allowed or if
+the BMC omits the allowed targets. Some BMCs require a license for virtual media.
+Rack managers keep their TFTP staging and
+remote-drive flow; `--media-tftp-server` is only needed for that flow and
+defaults to the server IP.
+
+Both the BMC and the host must reach `--serve-url`. The ISO URL contains an
+unguessable operation capability, so keep it private on the management network.
+HTTP ISO downloads support range requests and `HEAD`; new requests recheck
+ownership at least every 10 seconds. Host configuration and callbacks still
+require the host's frozen provisioning IP.
 
 ### Site Isolation
 
@@ -133,6 +157,22 @@ metalman uses TPM 2.0 for secure bootstrap token delivery:
 
 This ensures that bootstrap tokens cannot be intercepted by other machines on
 the network.
+
+### Redfish Certificate Trust
+
+Metalman also requires an explicit trust anchor for each BMC:
+
+- When `spec.host.netboot.redfish.certFingerprint` is empty, metalman observes
+  the BMC certificate, records it in `status.redfish.observedCertFingerprint`,
+  and sets `RedfishReachable=False` with reason `CertificateNotTrusted`.
+- Verify the fingerprint out of band, then run
+  `kubectl unbounded machine trust NAME` to pin it into
+  `spec.host.netboot.redfish.certFingerprint`. The command waits for
+  `RedfishReachable=True`. Use `--replace` after a legitimate BMC certificate
+  rotation.
+
+The deprecated `status.redfish.certFingerprint` field is migrated into spec
+automatically and cleared.
 
 ### MachineOperation-Based Operations
 

@@ -91,7 +91,7 @@
 //!
 //! - At most 64 ports. Window mode uses GID index 0; registration mode uses
 //!   the port's IPv4-mapped RoCE GID, whose address the connection manager
-//!   listens on (port `RACER_RDMA_CM_PORT`, else 18515).
+//!   listens on (port 18515).
 //! - Poll budgets count steps, not time. A slow NIC call blocks the thread.
 //! - The caller owns auth, topology, admission sizing, retries, and timeouts.
 //!
@@ -104,6 +104,7 @@ mod node;
 mod pool;
 mod reaper;
 mod role;
+mod sizing;
 
 pub use channel::Op;
 pub use ffi::Endpoint;
@@ -115,6 +116,7 @@ pub use node::{
 };
 pub use pool::{BufferState, DevicePage, RegisteredPage};
 pub use role::{DRAIN_REPORT, OwnerRole, OwnerStop};
+pub use sizing::{BlockCharge, Growth, PoolSizing, PoolSizings};
 
 #[cfg(any(test, feature = "simulation"))]
 pub use ffi::simulation;

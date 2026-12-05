@@ -5,7 +5,6 @@ use crate::admission::AdmissionPolicy;
 use crate::config::Limits;
 use crate::http::Codec;
 use crate::http::Delivery;
-use crate::http::new_pipe_pool;
 use crate::model::ExpiresAt;
 use crate::model::ObjectMetadata;
 use crate::model::ObjectVersion;
@@ -52,7 +51,7 @@ mod acquisition {
     fn raw_uds_late_rust_acquisition_failure_never_appends_second_status() {
         use crate::model::PAGE_BYTES;
         let env = racer_io::Env::host();
-        let (fixture, pipes) = body_fixture_with_large_page(&env, 16, false, true);
+        let fixture = body_fixture_with_large_page(&env, 16, false, true);
         let metadata = body_metadata(3 * PAGE_BYTES + 13);
         let worker = fixture.worker.as_ref().unwrap();
         worker.origin.set_version(metadata.clone());
@@ -96,7 +95,7 @@ mod acquisition {
             raw.windows(8).filter(|part| *part == b"HTTP/1.1").count(),
             1
         );
-        assert_only_idle_pipes(&fixture, &pipes);
+        assert_no_body_leases(&fixture);
     }
 
     #[test]
@@ -109,7 +108,7 @@ mod acquisition {
             (4, "Range: bytes=4-\r\n", "416"),
             (0, "Range: bytes=0-\r\n", "416"),
         ] {
-            let (fixture, _pipes) = body_fixture(&env, 16, false);
+            let fixture = body_fixture(&env, 16, false);
             fixture
                 .worker
                 .as_ref()
@@ -957,7 +956,6 @@ fn limits() -> Limits {
         client_connections: n,
         peer_connections: n,
         outbound_connections: n,
-        pipes: n,
         range_window_pages: n,
         header_bytes: NonZeroUsize::new(32768).unwrap(),
         placement_cache_bytes: n,
@@ -1648,7 +1646,7 @@ fn subscription_retains_delivered_page_until_release_and_rejects_invalid_release
     use crate::admission::ResourceClass;
     let env = racer_io::Env::host();
     for release in [Some((0u64, 2u32)), Some((0, 1)), Some((1, 2)), None] {
-        let (mut fixture, pipes) = body_fixture_with_large_page(&env, 4, false, true);
+        let mut fixture = body_fixture_with_large_page(&env, 4, false, true);
         let failures = crate::telemetry::Failures::default();
         fixture.listeners.responses = Rc::new(
             Responses::new(
@@ -1695,7 +1693,7 @@ fn subscription_retains_delivered_page_until_release_and_rejects_invalid_release
             for _ in 0..64 {
                 fixture.pump(16);
             }
-            assert_only_idle_pipes(&fixture, &pipes);
+            assert_no_body_leases(&fixture);
             continue;
         };
         let mut bytes = [0; 12];
@@ -1716,15 +1714,11 @@ fn subscription_retains_delivered_page_until_release_and_rejects_invalid_release
         }
         // A valid release admits the unavailable next page; invalid releases
         // close immediately. Neither path can emit Complete or leak the lease.
-        assert_only_idle_pipes(&fixture, &pipes);
+        assert_no_body_leases(&fixture);
     }
 }
 
-fn body_fixture(
-    env: &racer_io::Env,
-    queue: usize,
-    fail_first: bool,
-) -> (Fixture, Rc<flow_control::PipePool<AdmissionPolicy>>) {
+fn body_fixture(env: &racer_io::Env, queue: usize, fail_first: bool) -> Fixture {
     body_fixture_with_large_page(env, queue, fail_first, false)
 }
 
@@ -1733,13 +1727,10 @@ fn body_fixture_with_large_page(
     queue: usize,
     fail_first: bool,
     large_page: bool,
-) -> (Fixture, Rc<flow_control::PipePool<AdmissionPolicy>>) {
+) -> Fixture {
     let mut limits = limits();
-    limits.pipes = NonZeroUsize::new(1).unwrap();
     limits.queue_entries = NonZeroUsize::new(queue).unwrap();
     let mut fixture = Fixture::with_limits(env, limits);
-    let admission = fixture.listeners.admission.clone();
-    let pipes = Rc::new(new_pipe_pool(admission.clone(), env.sim_os().cloned()));
     let delivery = Rc::new(Delivery::new(
         fixture.reactor.clone(),
         Duration::from_secs(2),
@@ -1750,7 +1741,7 @@ fn body_fixture_with_large_page(
     ));
     install_body_worker(env, &mut fixture, delivery, large_page, fail_first);
     fixture.reconcile(&[definition()]).unwrap();
-    (fixture, pipes)
+    fixture
 }
 
 fn start_body(fixture: &Fixture) -> UnixStream {
@@ -1778,23 +1769,6 @@ fn assert_no_body_leases(fixture: &Fixture) {
     use crate::admission::ResourceClass;
     assert_eq!(fixture.listeners.active_connections(), 0);
     for class in [
-        ResourceClass::Pipe,
-        ResourceClass::Plaintext,
-        ResourceClass::Ciphertext,
-        ResourceClass::Connection,
-    ] {
-        assert_eq!(fixture.listeners.admission.used(class), 0, "{class:?}");
-    }
-}
-
-fn assert_only_idle_pipes(fixture: &Fixture, pipes: &flow_control::PipePool<AdmissionPolicy>) {
-    use crate::admission::ResourceClass;
-    assert_eq!(fixture.listeners.active_connections(), 0);
-    assert_eq!(
-        fixture.listeners.admission.used(ResourceClass::Pipe),
-        pipes.idle_count()
-    );
-    for class in [
         ResourceClass::Plaintext,
         ResourceClass::Ciphertext,
         ResourceClass::Connection,
@@ -1806,7 +1780,7 @@ fn assert_only_idle_pipes(fixture: &Fixture, pipes: &flow_control::PipePool<Admi
 #[test]
 fn configured_timeout_is_not_renewed_by_response_or_stream_progress() {
     let (env, clock) = frozen_env();
-    let (mut fixture, _pipes) = body_fixture_with_large_page(&env, 16, false, true);
+    let mut fixture = body_fixture_with_large_page(&env, 16, false, true);
     let timeout = Duration::from_millis(800);
     fixture.listeners = fixture.listeners.with_request_timeout(timeout);
     fixture
@@ -1882,7 +1856,7 @@ fn configured_timeout_is_not_renewed_by_response_or_stream_progress() {
             .iter()
             .all(|byte| *byte == b'x')
     );
-    assert_only_idle_pipes(&fixture, &_pipes);
+    assert_no_body_leases(&fixture);
 }
 
 #[test]
@@ -1923,7 +1897,7 @@ fn client_disconnect_cancels_pending_metadata_before_acquisition_deadline() {
 #[test]
 fn delivery_watch_cancels_disconnected_body_and_releases_leases() {
     let env = racer_io::Env::host();
-    let (fixture, pipes) = body_fixture_with_large_page(&env, 16, false, true);
+    let fixture = body_fixture_with_large_page(&env, 16, false, true);
     let mut socket = fixture.connect();
     socket
         .write_all(&request(
@@ -1943,7 +1917,7 @@ fn delivery_watch_cancels_disconnected_body_and_releases_leases() {
         );
         fixture.pump(16);
     }
-    assert_only_idle_pipes(&fixture, &pipes);
+    assert_no_body_leases(&fixture);
 }
 
 #[test]
@@ -1966,16 +1940,15 @@ fn delivery_head_allows_request_write_half_close() {
 }
 
 #[test]
-fn actual_uds_pipe_waiters_progress_within_budget_and_overflow_before_206() {
+fn actual_uds_waiters_progress_within_budget_and_overflow_before_206() {
     let env = racer_io::Env::host();
     // Duplex completion frames and the next response head may be in flight
-    // together, in addition to listener readiness. Keep reactor headroom
-    // while proving that an exhausted relay pipe quota cannot block delivery.
+    // together, in addition to listener readiness. Keep reactor headroom.
     // The ring must cover every connection's sends at once: the kernel reaps
     // them asynchronously, so under CPU starvation all five connections can
     // hold entries together, and a full ring closes a connection with
-    // Overloaded and no response. Pipe quota, not ring size, is under test.
-    let (mut fixture, pipes) = body_fixture(&env, 16, false);
+    // Overloaded and no response.
+    let mut fixture = body_fixture(&env, 16, false);
     let failures = crate::telemetry::Failures::default();
     fixture.listeners.responses = Rc::new(
         Responses::new(
@@ -1987,7 +1960,6 @@ fn actual_uds_pipe_waiters_progress_within_budget_and_overflow_before_206() {
         )
         .with_observer(failures.observer(crate::model::WorkerId(0))),
     );
-    let held = pipes.acquire().unwrap();
     // Hold the shared page fill so no waiter can complete before the
     // overflow request is queued. Without this, whether a head arrives during
     // start_body depends on how fast the origin thread answers. These requests
@@ -2025,14 +1997,13 @@ fn actual_uds_pipe_waiters_progress_within_budget_and_overflow_before_206() {
         );
         assert_eq!(&output[output.len() - 26..output.len() - 21], b"hello");
     }
-    drop(held);
-    assert_only_idle_pipes(&fixture, &pipes);
+    assert_no_body_leases(&fixture);
 }
 
 #[test]
 fn actual_uds_first_page_failure_is_complete_503() {
     let env = racer_io::Env::host();
-    let (mut fixture, _pipes) = body_fixture(&env, 16, true);
+    let mut fixture = body_fixture(&env, 16, true);
     let failures = crate::telemetry::Failures::default();
     let delivery = Rc::new(Delivery::new(
         fixture.reactor.clone(),
@@ -2052,7 +2023,7 @@ fn actual_uds_first_page_failure_is_complete_503() {
     assert!(!text.contains("content-range:"));
     assert_eq!(text.matches("http/1.1").count(), 1);
     assert_eq!(text.find("\r\n\r\n").unwrap() + 4, text.len());
-    assert_only_idle_pipes(&fixture, &_pipes);
+    assert_no_body_leases(&fixture);
     fixture.assert_metrics(1, 1, 0);
     let mut diagnostics = String::new();
     failures.write(&mut diagnostics).unwrap();
@@ -2068,11 +2039,10 @@ fn actual_uds_first_page_failure_is_complete_503() {
 fn actual_uds_waiting_deadline_and_cache_shutdown_release_all_leases() {
     for cancel in [false, true] {
         let (env, clock) = frozen_env();
-        let (mut fixture, pipes) = body_fixture(&env, 16, false);
+        let mut fixture = body_fixture(&env, 16, false);
         fixture.listeners = fixture
             .listeners
             .with_request_timeout(Duration::from_millis(200));
-        let held = pipes.acquire().unwrap();
         let mut socket = start_body(&fixture);
         assert_no_head(&mut socket);
         fixture.assert_metrics(1, 0, 1);
@@ -2084,9 +2054,8 @@ fn actual_uds_waiting_deadline_and_cache_shutdown_release_all_leases() {
         let output = fixture.receive(&mut socket, true);
         assert!(output.starts_with(b"HTTP/1.1 503 "), "{output:?}");
         assert!(output.ends_with(b"\r\n\r\n"));
-        drop(held);
         futures::executor::block_on(fixture.listeners.drain(&scope())).unwrap();
-        assert_only_idle_pipes(&fixture, &pipes);
+        assert_no_body_leases(&fixture);
         fixture.assert_metrics(1, 1, 0);
     }
 }

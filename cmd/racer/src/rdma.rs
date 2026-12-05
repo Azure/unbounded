@@ -31,7 +31,6 @@ use std::path::Path;
 use std::rc::Rc;
 use std::task::Poll;
 
-pub(crate) mod breaker;
 mod discovery;
 pub(crate) mod link_setup;
 pub(crate) mod links;
@@ -48,6 +47,7 @@ pub use links::SETUP_DEADLINE;
 pub use links::SetupAdmission;
 pub use links::SetupAttempt;
 pub use links::SetupOutcome;
+pub use links::block_buffers;
 pub use links::buffer_count;
 pub use links::grants_per_link;
 pub use links::link_key;

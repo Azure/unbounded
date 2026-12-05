@@ -90,7 +90,6 @@ pub mod cluster {
     use crate::config::Limits;
     use racer_wire::control::ClusterId;
     use racer_wire::control::NodeId;
-    use std::num::NonZeroU32;
     use std::num::NonZeroUsize;
     use std::time::Duration;
 
@@ -98,20 +97,17 @@ pub mod cluster {
         let count = NonZeroUsize::new(16).unwrap();
         let bytes = NonZeroUsize::new(128 * 1024 * 1024).unwrap();
         Config {
-            spill: Default::default(),
             prefetch: Default::default(),
             writes: Default::default(),
             send_tag_pair: None,
             page_hedge: Default::default(),
             replica_selection: Default::default(),
             peer_admission: Default::default(),
-            peer_receive: Default::default(),
-            shares: NonZeroU32::new(4).unwrap(),
-            disk_page_entries: NonZeroUsize::new(65536).unwrap(),
+            disk_page_entries: NonZeroUsize::new(65536),
             admission_mode: crate::config::AdmissionMode::SecondSight,
             admission_history_bytes: NonZeroUsize::new(4 * 1024 * 1024).unwrap(),
             admission_period: Duration::from_secs(60),
-            checkpoint_bytes: NonZeroUsize::new(64 * 1024 * 1024).unwrap(),
+            checkpoint_bytes: NonZeroUsize::new(64 * 1024 * 1024),
             device_directory: "/host/dev".into(),
             device_busy_wait: Duration::ZERO,
             cluster: ClusterId("00000000-0000-4000-8000-000000000001".into()),
@@ -120,16 +116,15 @@ pub mod cluster {
             io_workers: None,
             crypto_helpers: None,
             allow_smt: false,
-            opaque_relay: false,
-            peer_tcp_nodelay: false,
+            peer_tcp_nodelay: true,
             memory_pressure: true,
             pprof_enabled: false,
             enable_rdma,
-            rdma_breaker: crate::rdma::breaker::BreakerConfig::default(),
+            rdma_page_timeout: Duration::from_secs(5),
             enable_gpu: crate::config::GpuMode::Disabled,
             gpu_staging_bytes: crate::config::DEFAULT_GPU_STAGING_BYTES,
             gpu_landing_bytes: crate::config::DEFAULT_GPU_LANDING_BYTES,
-            gpu_pci_p2pdma: false,
+            gpu_pci_p2pdma: Some(false),
             gpu_peer: true,
             control_endpoint: Some("https://control.invalid".into()),
             managed_control: None,
@@ -140,9 +135,10 @@ pub mod cluster {
             service_account_token: "unused/token".into(),
             identity_directory: "unused/identity".into(),
             slab_directory: "unused/slabs".into(),
-            slab_bytes: 1024 * 1024 * 1024,
-            segment_bytes: 64 * 1024 * 1024,
+            slab_bytes: Some(1024 * 1024 * 1024),
+            segment_bytes: Some(64 * 1024 * 1024),
             free_segment_reserve: 2,
+            disk_percent: None,
             origin_connections_per_cache: NonZeroUsize::new(8).unwrap(),
             request_timeout: Duration::from_secs(30),
             peer_attempt_timeout: Duration::from_secs(30),
@@ -161,7 +157,6 @@ pub mod cluster {
                 client_connections: count,
                 peer_connections: count,
                 outbound_connections: count,
-                pipes: count,
                 range_window_pages: count,
                 header_bytes: NonZeroUsize::new(16 * 1024).unwrap(),
                 placement_cache_bytes: NonZeroUsize::new(16 * crate::topology::RANKING_BYTES)
@@ -299,10 +294,8 @@ pub const SCENARIOS: &[&str] = &[
     "worker-subscriptions-contend",
     "completed-peer-dispatches-cancellation",
     "healthy-relayed-page-reads",
-    "healthy-relayed-page-reads-opaque",
     "listeners-survive-queue-pressure",
     "concurrent-relayed-layers",
-    "concurrent-relayed-layers-opaque",
     "writes",
     "writes-four-nodes",
     "writes-holder-loss",
@@ -362,17 +355,11 @@ pub fn run(name: &str, seed: u64, steps: usize) -> std::result::Result<Run, Stri
                 fixed(scenarios::completed_peer_dispatches_do_not_exhaust_worker_cancellation)
             }
             "healthy-relayed-page-reads" => fixed(scenarios::healthy_relayed_page_reads),
-            "healthy-relayed-page-reads-opaque" => {
-                fixed(scenarios::healthy_relayed_page_reads_opaque_opt_in)
-            }
             "listeners-survive-queue-pressure" => {
                 fixed(scenarios::listeners_survive_repeated_reactor_queue_pressure)
             }
             "concurrent-relayed-layers" => {
                 fixed(scenarios::concurrent_relayed_layers_diagnose_receive_pressure_and_recover)
-            }
-            "concurrent-relayed-layers-opaque" => {
-                fixed(scenarios::concurrent_relayed_layers_opaque_opt_in_pressure_and_recovery)
             }
             write if write.starts_with("writes") => {
                 FIXED_DIGEST.with(|d| *d.borrow_mut() = Some(Sha256::new()));
@@ -524,7 +511,7 @@ const WEIGHTED_ACTIONS: &[Action] = &[
     Action::NativeFault,
 ];
 
-const CLASSES: [ResourceClass; 11] = [
+const CLASSES: [ResourceClass; 10] = [
     ResourceClass::Plaintext,
     ResourceClass::Ciphertext,
     ResourceClass::DirtyCiphertext,
@@ -533,7 +520,6 @@ const CLASSES: [ResourceClass; 11] = [
     ResourceClass::Flight,
     ResourceClass::Waiter,
     ResourceClass::Connection,
-    ResourceClass::Pipe,
     ResourceClass::ControlProgress,
     ResourceClass::Relay,
 ];
@@ -952,7 +938,6 @@ struct Harness {
         rdma_verbs::simulation::Fault,
     )>,
     payload_regression: bool,
-    opaque_relay: bool,
     concurrent_layers: bool,
     /// Write settings published for the cache (`None`: writes disabled).
     writes: Option<racer_wire::control::WriteDefinition>,
@@ -1022,7 +1007,6 @@ impl Harness {
             security_faults: vec![],
             native_rules: vec![],
             payload_regression: false,
-            opaque_relay: false,
             concurrent_layers: false,
             writes: None,
             mode: racer_wire::control::CacheMode::Cached,
@@ -1090,7 +1074,6 @@ impl Harness {
             .unwrap();
         let _fabric = fabric.enter();
         let mut config = cluster::config(self.native);
-        config.opaque_relay = self.opaque_relay;
         // Memory pressure reads the real host cgroup and PSI files, which the
         // simulation does not control. Turn it off so replays stay deterministic.
         config.memory_pressure = false;
@@ -1098,7 +1081,7 @@ impl Harness {
         config.peer_listen = format!("127.0.0.1:{}", 20000 + id).parse().unwrap();
         config.diagnostics_listen = format!("127.0.0.1:{}", 30000 + id).parse().unwrap();
         config.slab_directory = format!("/dst/node-{id}/slabs").into();
-        config.slab_bytes = 256 * 1024 * 1024;
+        config.slab_bytes = Some(256 * 1024 * 1024);
         config.free_segment_reserve = 1;
         config.limits.queue_entries = NonZeroUsize::new(64).unwrap();
         config.limits.client_connections = NonZeroUsize::new(64).unwrap();

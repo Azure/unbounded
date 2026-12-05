@@ -22,6 +22,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -34,28 +35,29 @@ import (
 	"github.com/multiformats/go-multiaddr"
 	"k8s.io/client-go/kubernetes"
 
-	"github.com/Azure/unbounded/internal/gantry/advertise"
-	"github.com/Azure/unbounded/internal/gantry/cdsub"
-	"github.com/Azure/unbounded/internal/gantry/chairs"
-	"github.com/Azure/unbounded/internal/gantry/coldstart"
-	"github.com/Azure/unbounded/internal/gantry/config"
-	"github.com/Azure/unbounded/internal/gantry/containerdstore"
-	"github.com/Azure/unbounded/internal/gantry/coord"
-	"github.com/Azure/unbounded/internal/gantry/digest"
-	"github.com/Azure/unbounded/internal/gantry/discovery"
-	"github.com/Azure/unbounded/internal/gantry/ifaces"
-	"github.com/Azure/unbounded/internal/gantry/inflight"
-	gantrylog "github.com/Azure/unbounded/internal/gantry/log"
-	"github.com/Azure/unbounded/internal/gantry/manifest"
-	"github.com/Azure/unbounded/internal/gantry/metrics"
-	"github.com/Azure/unbounded/internal/gantry/mirror"
-	"github.com/Azure/unbounded/internal/gantry/negcache"
-	"github.com/Azure/unbounded/internal/gantry/providerprobe"
-	"github.com/Azure/unbounded/internal/gantry/rangecache"
-	"github.com/Azure/unbounded/internal/gantry/registryauth"
-	streamingapi "github.com/Azure/unbounded/internal/gantry/streaming"
-	"github.com/Azure/unbounded/internal/gantry/tracing"
-	"github.com/Azure/unbounded/internal/gantry/transfer"
+	"github.com/Azure/unbounded/cmd/gantry/internal/advertise"
+	"github.com/Azure/unbounded/cmd/gantry/internal/cdsub"
+	"github.com/Azure/unbounded/cmd/gantry/internal/chairs"
+	"github.com/Azure/unbounded/cmd/gantry/internal/coldstart"
+	"github.com/Azure/unbounded/cmd/gantry/internal/config"
+	"github.com/Azure/unbounded/cmd/gantry/internal/containerdstore"
+	"github.com/Azure/unbounded/cmd/gantry/internal/coord"
+	"github.com/Azure/unbounded/cmd/gantry/internal/digest"
+	"github.com/Azure/unbounded/cmd/gantry/internal/discovery"
+	"github.com/Azure/unbounded/cmd/gantry/internal/ifaces"
+	"github.com/Azure/unbounded/cmd/gantry/internal/inflight"
+	gantrylog "github.com/Azure/unbounded/cmd/gantry/internal/log"
+	"github.com/Azure/unbounded/cmd/gantry/internal/manifest"
+	"github.com/Azure/unbounded/cmd/gantry/internal/metrics"
+	"github.com/Azure/unbounded/cmd/gantry/internal/mirror"
+	"github.com/Azure/unbounded/cmd/gantry/internal/negcache"
+	"github.com/Azure/unbounded/cmd/gantry/internal/progress"
+	"github.com/Azure/unbounded/cmd/gantry/internal/providerprobe"
+	"github.com/Azure/unbounded/cmd/gantry/internal/rangecache"
+	"github.com/Azure/unbounded/cmd/gantry/internal/registryauth"
+	streamingapi "github.com/Azure/unbounded/cmd/gantry/internal/streaming"
+	"github.com/Azure/unbounded/cmd/gantry/internal/tracing"
+	"github.com/Azure/unbounded/cmd/gantry/internal/transfer"
 	"github.com/Azure/unbounded/internal/version"
 )
 
@@ -135,7 +137,7 @@ func runAgent(args []string) error {
 		logger.Info("tracing enabled", slog.String("service", tracing.ServiceName()))
 	}
 
-	if c.RacerEnabled {
+	if c.RacerEnabled() {
 		return runRacerAgent(c, logger)
 	}
 
@@ -191,6 +193,10 @@ func runAgent(args []string) error {
 	// SecondaryBlobSource hop.
 	peerClient := transfer.NewClient(
 		transfer.WithRequestTimeout(c.PeerFetchTimeout),
+		transfer.WithClientTransferMetrics(
+			func(kind string, bytes int64) { inst.transfers.bytes.WithLabelValues("peer", kind).Add(float64(bytes)) },
+			func(kind string, delta int) { inst.transfers.active.WithLabelValues("peer", kind).Add(float64(delta)) },
+		),
 		transfer.WithClientByteMetrics(func(kind string, bytes int64) {
 			p2.peerFetchBytes.WithLabelValues(kind).Add(float64(bytes))
 		}),
@@ -818,7 +824,12 @@ func runAgent(args []string) error {
 			}
 		}
 
-		artifactStreamingSrv, err = streamingapi.NewServer(cdstore, disco, peerClient, streamingapi.NewOriginClient(urlPolicy), streamingOpts)
+		streamingOrigin := streamingapi.NewOriginClient(urlPolicy, streamingapi.WithOriginTransferMetrics(
+			func(bytes int64) { inst.transfers.bytes.WithLabelValues("origin", "layer").Add(float64(bytes)) },
+			func(delta int) { inst.transfers.active.WithLabelValues("origin", "layer").Add(float64(delta)) },
+		))
+
+		artifactStreamingSrv, err = streamingapi.NewServer(cdstore, disco, peerClient, streamingOrigin, streamingOpts)
 		if err != nil {
 			return fmt.Errorf("artifact streaming server: %w", err)
 		}
@@ -1062,7 +1073,8 @@ func runAgent(args []string) error {
 
 	// - operations HTTP listener (/metrics + probes). See
 	// agent_readiness.go for the full handler wiring.
-	metricsHTTP, metricsErr := startOpsEndpoint(c.MetricsListen, reg, readyCheck, logger)
+	metricsHTTP, metricsErr := startOpsEndpoint(c.MetricsListen, reg, readyCheck, logger,
+		progress.NewHandler(cdstore, rangeCache, reg.PrometheusRegistry(), filepath.Dir(c.Libp2pIdentityPath)))
 
 	var pprofHTTP *http.Server
 

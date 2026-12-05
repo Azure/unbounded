@@ -259,8 +259,6 @@ pub fn operation_link_outcome(result: Result<(), Fault>) -> Option<LinkOutcome> 
 pub enum Exchange {
     /// A materialized response. `overloaded` is true for a signed overload.
     Complete { overloaded: bool },
-    /// An opaque HTTP relay response, still streaming.
-    Streaming,
     /// The exchange failed. `socket_failure` is true when the immediate socket failed.
     Failed { fault: Fault, socket_failure: bool },
 }
@@ -283,7 +281,6 @@ pub fn exchange_evidence(
         Exchange::Complete { overloaded: false } => {
             (Some(LinkOutcome::Success), Outcome::Verified, Some(true))
         }
-        Exchange::Streaming => (None, Outcome::Neutral, Some(true)),
         Exchange::Failed {
             fault,
             socket_failure,
@@ -666,7 +663,6 @@ mod tests {
         );
         assert_eq!(exchange_evidence(failed(Fault::Io, true), true).0, None);
         assert_eq!(exchange_evidence(failed(Fault::Io, false), false).0, None);
-        assert_eq!(exchange_evidence(Exchange::Streaming, false).0, None);
         assert!(matches!(
             exchange_evidence(Exchange::Complete { overloaded: true }, false).1,
             A::Neutral
@@ -678,10 +674,6 @@ mod tests {
         // Local quota refusals do not shrink node-wide peer admission.
         assert!(matches!(
             exchange_evidence(failed(Fault::Overloaded, false), false).1,
-            A::Neutral
-        ));
-        assert!(matches!(
-            exchange_evidence(Exchange::Streaming, false).1,
             A::Neutral
         ));
     }
@@ -696,7 +688,6 @@ mod tests {
         // A failed socket is link health's evidence, not silence.
         for (exchange, silence) in [
             (Exchange::Complete { overloaded: true }, Some(true)),
-            (Exchange::Streaming, Some(true)),
             (failed(DeadlineExceeded, false), Some(false)),
             (failed(Canceled, false), Some(false)),
             (failed(DeadlineExceeded, true), None),

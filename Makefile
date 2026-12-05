@@ -33,7 +33,7 @@ CONTAINER_REGISTRY ?= ghcr.io/azure
 # *_NAMESPACE var derives from this by default, so overriding UNBOUNDED_NAMESPACE
 # moves everything at once, while a component var can still be overridden
 # individually when needed. Components resolve their runtime namespace from the
-# POD_NAMESPACE Downward-API env (see internal/unbounded.SystemNamespace), so a
+# POD_NAMESPACE Downward-API env (see internal/systemns.Name), so a
 # non-default namespace lines up end to end; when installing to a non-default
 # namespace, pass `kubectl unbounded machine register --namespace <ns>` so the
 # SSH secret and its Machine ref land where machina runs.
@@ -46,7 +46,7 @@ RELCTL_BIN=bin/relctl
 RELCTL_CMD=./hack/cmd/relctl
 
 AGENT_ARTIFACTS_BUILDER_BIN=bin/agent-artifacts-builder
-AGENT_ARTIFACTS_BUILDER_CMD=./hack/cmd/agent-artifacts-builder
+AGENT_ARTIFACTS_BUILDER_CMD=./cmd/agent-artifacts-builder
 
 INVENTORY_AGENT_BIN=bin/inventory-agent
 INVENTORY_AGENT_CMD=./cmd/inventory/inventory-agent
@@ -90,19 +90,28 @@ TOKEN_REFRESHER_BIN=bin/token-refresher
 TOKEN_REFRESHER_CMD=./cmd/token-refresher
 TOKEN_REFRESHER_IMAGE ?= $(CONTAINER_REGISTRY)/token-refresher:$(VERSION_TAG)
 
-MACHINE_OPS_CONTROLLER_BIN=bin/machine-ops-controller
-MACHINE_OPS_CONTROLLER_CMD=./cmd/machine-ops-controller
-MACHINE_OPS_CONTROLLER_IMAGE ?= $(CONTAINER_REGISTRY)/machine-ops-controller:$(VERSION_TAG)
-MACHINE_OPS_CONTROLLER_NAME ?= machine-ops-controller
+MACHINE_OPS_CONTROLLER_BIN=bin/azure-machine-ops-controller
+MACHINE_OPS_CONTROLLER_CMD=./cmd/azure-machine-ops-controller
+MACHINE_OPS_CONTROLLER_IMAGE ?= $(CONTAINER_REGISTRY)/azure-machine-ops-controller:$(VERSION_TAG)
+
+# The Unbounded Karpenter plugin is a nested Go module (plugins/karpenter),
+# because upstream Karpenter pins older Kubernetes libraries than this module.
+# Its targets delegate to plugins/karpenter/Makefile.
+KARPENTER_IMAGE ?= $(CONTAINER_REGISTRY)/unbounded-karpenter:$(VERSION_TAG)
+KARPENTER_NAMESPACE ?= $(UNBOUNDED_NAMESPACE)
+KARPENTER_MAKE = $(MAKE) -C plugins/karpenter VERSION=$(VERSION) IMAGE=$(KARPENTER_IMAGE) \
+	NAMESPACE=$(KARPENTER_NAMESPACE) CONTAINER_ENGINE=$(CONTAINER_ENGINE)
+MACHINE_OPS_CONTROLLER_NAME ?= azure-machine-ops-controller
 MACHINE_OPS_PROVIDER ?=
 MACHINE_OPS_SITE ?=
 
 METALMAN_BIN=bin/metalman
 METALMAN_CMD=./cmd/metalman
 NETBOOT_IMAGE ?= $(CONTAINER_REGISTRY)/netboot:$(VERSION_TAG)
-
-PLAYPEN_TAG ?= $(VERSION_TAG)
-PLAYPEN_IMAGE ?= $(CONTAINER_REGISTRY)/playpen:$(PLAYPEN_TAG)
+# Offline agent bootstrap bundle pre-warmed by metalman for the cluster's
+# Kubernetes version. {{.KubernetesVersion}} is rendered by serve-pxe.
+BOOTSTRAP_ARTIFACTS_REPOSITORY ?= $(CONTAINER_REGISTRY)/unbounded/bootstrap-artifacts
+BOOTSTRAP_ARTIFACTS_REF ?= $(BOOTSTRAP_ARTIFACTS_REPOSITORY):$(VERSION_TAG)-k8s-{{.KubernetesVersion}}
 
 UNBOUNDED_OPERATOR_BIN=bin/unbounded-operator
 UNBOUNDED_OPERATOR_CMD=./cmd/unbounded-operator
@@ -116,8 +125,11 @@ UNBOUNDED_OPERATOR_API_SERVER_ENDPOINT ?=
 UNBOUNDED_OPERATOR_IMAGE_REGISTRY ?= $(CONTAINER_REGISTRY)
 UNBOUNDED_OPERATOR_REAP_LEGACY_RESOURCES ?= true
 export UNBOUNDED_OPERATOR_API_SERVER_ENDPOINT
-UNBOUNDED_OPERATOR_MANIFEST_TEMPLATES_DIR := deploy/unbounded-operator
 UNBOUNDED_OPERATOR_MANIFEST_RENDERED_DIR  := deploy/unbounded-operator/rendered
+UNBOUNDED_OPERATOR_CHART_DIR             := deploy/unbounded-operator/chart
+UNBOUNDED_OPERATOR_RENDER_DIR            := tmp/unbounded-operator-render
+UNBOUNDED_OPERATOR_CHART_VERSION         ?= 0.0.0-dev
+UNBOUNDED_OPERATOR_CHART_APP_VERSION     ?= $(VERSION_TAG)
 
 TOKEN_REFRESHER_NAMESPACE ?= $(UNBOUNDED_NAMESPACE)
 TOKEN_REFRESHER_MANIFEST_TEMPLATES_DIR := deploy/token-refresher
@@ -128,22 +140,22 @@ KUBECTL_UNBOUNDED_CMD=./cmd/kubectl-unbounded
 
 # Net binaries
 NET_CONTROLLER_BIN=bin/unbounded-net-controller
-NET_CONTROLLER_CMD=./cmd/unbounded-net-controller
+NET_CONTROLLER_CMD=./cmd/net/unbounded-net-controller
 
 NET_NODE_BIN=bin/unbounded-net-node
-NET_NODE_CMD=./cmd/unbounded-net-node
+NET_NODE_CMD=./cmd/net/unbounded-net-node
 
 IPAM_BIN=bin/unbounded-ipam
-IPAM_CMD=./cmd/unbounded-ipam
+IPAM_CMD=./cmd/net/unbounded-ipam
 
 NET_ROUTEPLAN_DEBUG_BIN=bin/unbounded-net-routeplan-debug
-NET_ROUTEPLAN_DEBUG_CMD=./cmd/unbounded-net-routeplan-debug
+NET_ROUTEPLAN_DEBUG_CMD=./cmd/net/unbounded-net-routeplan-debug
 
 UNPING_BIN=bin/unping
-UNPING_CMD=./cmd/unping
+UNPING_CMD=./cmd/net/unping
 
 UNROUTE_BIN=bin/unroute
-UNROUTE_CMD=./cmd/unroute
+UNROUTE_CMD=./cmd/net/unroute
 
 # Gantry (peer-to-peer OCI distribution)
 GANTRY_BIN=bin/gantry
@@ -175,7 +187,8 @@ BUILD_TIME ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
 STAMP_LDFLAGS=-X github.com/Azure/unbounded/internal/version.Version=$(VERSION) \
               -X github.com/Azure/unbounded/internal/version.GitCommit=$(GIT_COMMIT) \
               -X github.com/Azure/unbounded/internal/version.BuildTime=$(BUILD_TIME)
-METALMAN_LDFLAGS=$(STAMP_LDFLAGS) -X github.com/Azure/unbounded/internal/metalman/commands.DefaultNetbootImage=$(NETBOOT_IMAGE)
+METALMAN_LDFLAGS=$(STAMP_LDFLAGS) -X github.com/Azure/unbounded/cmd/metalman/internal/commands.DefaultNetbootImage=$(NETBOOT_IMAGE) \
+                   -X github.com/Azure/unbounded/cmd/metalman/internal/commands.DefaultBootstrapArtifactsRef=$(BOOTSTRAP_ARTIFACTS_REF)
 
 METALMAN_IMAGE=$(CONTAINER_REGISTRY)/metalman:$(VERSION_TAG)
 
@@ -233,20 +246,21 @@ NET_MANIFEST_TEMPLATES_DIR := deploy/net
 NET_MANIFEST_RENDERED_DIR  := deploy/net/rendered
 NET_CRD_DIR                := deploy/net/crd
 NET_FRONTEND_DIR           := frontend
-NET_FRONTEND_DIST_DIR      := internal/net/html/dist
+NET_FRONTEND_DIST_DIR      := cmd/net/internal/html/dist
 NET_FRONTEND_CACHE_FILE    := $(NET_FRONTEND_DIST_DIR)/.frontend-build-key
 
 # Frontend build toggle (dev builds produce unminified output with sourcemaps).
 REACT_DEV ?= false
 
-.PHONY: all help fmt lint lint-actions test build vulncheck check-deps kubectl-unbounded kubectl-unbounded-build install-tools install-protoc install-helm install-kind generate kubectl-unbounded forge relctl relctl-build agent-artifacts-builder agent-artifacts-builder-build orcadev unbounded-agent machina machina-build machina-oci machina-oci-push machina-manifests machine-ops-controller machine-ops-controller-build machine-ops-controller-oci machine-ops-controller-oci-push machine-ops-manifests metalman metalman-build metalman-oci metalman-oci-push unbounded-operator unbounded-operator-build unbounded-operator-manifests playpen-manifests e2e-gantry e2e-playpen e2e-racer gomod docs-serve unbounded-net-controller unbounded-net-controller-build unbounded-net-node unbounded-net-node-build unbounded-net-routeplan-debug unping unping-build unroute unroute-build license-check notice notice-check gantry gantry-build gantry-manifests inventory-manifests
-.PHONY: net-frontend net-frontend-clean net-ebpf-build net-ebpf-generate net-ebpf-verify net-manifests gantry-chart-lint gantry-chart-package release-bom release-manifests unbounded-operator-release-manifest
-.PHONY: image-machina-local image-token-refresher-local image-machine-ops-controller-local image-metalman-local image-unbounded-operator-local image-unbounded-operator-push image-playpen-local image-net-controller-local image-net-node-local image-gantry-local image-gantry-push images-local
+.PHONY: all help fmt lint lint-actions lint-layout test build vulncheck check-deps kubectl-unbounded kubectl-unbounded-build install-tools install-protoc install-helm install-kind generate kubectl-unbounded forge relctl relctl-build agent-artifacts-builder agent-artifacts-builder-build orcadev unbounded-agent machina machina-build machina-oci machina-oci-push machina-manifests azure-machine-ops-controller azure-machine-ops-controller-build azure-machine-ops-controller-oci azure-machine-ops-controller-oci-push machine-ops-manifests metalman metalman-build metalman-oci metalman-oci-push unbounded-operator unbounded-operator-build unbounded-operator-manifests e2e-gantry e2e-racer gomod docs-serve unbounded-net-controller unbounded-net-controller-build unbounded-net-node unbounded-net-node-build unbounded-net-routeplan-debug unping unping-build unroute unroute-build license-check notice notice-check gantry gantry-build gantry-manifests inventory-manifests
+.PHONY: net-frontend net-frontend-clean net-ebpf-build net-ebpf-generate net-ebpf-verify net-manifests gantry-chart-lint gantry-chart-package unbounded-operator-chart-lint unbounded-operator-chart-package release-bom release-manifests unbounded-operator-release-manifest
+.PHONY: karpenter karpenter-fmt karpenter-lint karpenter-test karpenter-test-ci karpenter-build karpenter-manifests image-karpenter-local
+.PHONY: image-machina-local image-token-refresher-local image-azure-machine-ops-controller-local image-metalman-local image-unbounded-operator-local image-unbounded-operator-push image-net-controller-local image-net-node-local image-gantry-local image-gantry-push images-local
 .PHONY: image-net-controller-push image-net-node-push images-net-all images-net-all-push
 
 ##@ General
 
-all: kubectl-unbounded forge relctl machina machine-ops-controller token-refresher unbounded-operator unbounded-net-controller unbounded-net-node unbounded-ipam unbounded-net-routeplan-debug unping unroute gantry ## Build all binaries (default)
+all: kubectl-unbounded forge relctl machina azure-machine-ops-controller token-refresher unbounded-operator unbounded-net-controller unbounded-net-node unbounded-ipam unbounded-net-routeplan-debug unping unroute gantry ## Build all binaries (default)
 
 help: ## Show this help
 	@echo ""
@@ -262,15 +276,19 @@ help: ## Show this help
 	@echo ""
 	@echo "Development:"
 	@echo "  fmt                              Format Go source (gofumpt + wsl_v5)"
-	@echo "  lint                             Run golangci-lint and actionlint"
+	@echo "  lint                             Run golangci-lint, actionlint and the layout checks"
 	@echo "  lint-actions                     Run actionlint over .github/workflows"
+	@echo "  lint-layout                      Check repository layout rules golangci-lint cannot express"
 	@echo "  test                             Run all tests"
+	@echo "  karpenter                        Lint, test and build the Karpenter plugin (nested module)"
+	@echo "  karpenter-fmt|lint|test|build    Individual Karpenter plugin steps"
+	@echo "  karpenter-manifests              Render the Karpenter plugin manifests"
+	@echo "  image-karpenter-local            Build the unbounded-karpenter image locally"
 	@echo "  build                            Compile all Go packages"
 	@echo "  generate                         Run go generate (deepcopy, CRDs, protobuf)"
 	@echo "  vulncheck                        Run govulncheck; fails only on vulnerabilities with final fixes"
 	@echo "  gomod                            go mod tidy"
 	@echo "  e2e-gantry                       Run the kind-based Gantry e2e suite"
-	@echo "  e2e-playpen                      Run the kind-based playpen e2e suite"
 	@echo "  e2e-racer                        Run the kind-based Racer object caching e2e suite"
 	@echo "  license-check                    Verify project-owned license declarations"
 	@echo "  notice                           Regenerate NOTICE from Go and npm dependencies"
@@ -298,8 +316,9 @@ help: ## Show this help
 	@echo "  inventory-viewer-build           Build inventory-viewer without test"
 	@echo "  unbounded-agent                  Build unbounded-agent (linux)"
 	@echo "  machina | machina-build          Build machina controller (with/without lint/test)"
-	@echo "  machine-ops-controller           Build machine-ops-controller"
+	@echo "  azure-machine-ops-controller     Build azure-machine-ops-controller"
 	@echo "  metalman | metalman-build        Build metalman controller (with/without lint/test)"
+	@echo "  metalman-stamp-check             Check metalman's -X stamps reach the binary"
 	@echo "  unbounded-operator | unbounded-operator-build  Build the top-level Site operator"
 	@echo "  unbounded-net-controller         Build net controller"
 	@echo "  unbounded-net-node               Build net node agent"
@@ -319,11 +338,10 @@ help: ## Show this help
 	@echo "  image-inventory-viewer-push      Build and push the inventory-viewer container image"
 	@echo "  image-machina-local              Build machina image with \$$(CONTAINER_ENGINE)"
 	@echo "  image-token-refresher-local      Build token-refresher image"
-	@echo "  image-machine-ops-controller-local Build machine-ops-controller image"
+	@echo "  image-azure-machine-ops-controller-local  Build azure-machine-ops-controller image"
 	@echo "  image-metalman-local             Build metalman image"
 	@echo "  image-unbounded-operator-local   Build unbounded-operator image"
 	@echo "  image-unbounded-operator-push    Build and push unbounded-operator image"
-	@echo "  image-playpen-local              Build playpen image"
 	@echo "  image-net-controller-local       Build unbounded-net-controller image"
 	@echo "  image-net-controller-push        Build and push unbounded-net-controller image"
 	@echo "  image-net-node-local             Build unbounded-net-node image"
@@ -332,7 +350,7 @@ help: ## Show this help
 	@echo "  images-net-all-push              Build and push all unbounded-net images"
 	@echo "  images-local                     Build all local images"
 	@echo "  machina-oci-push                 Build machina image and push"
-	@echo "  machine-ops-controller-oci-push  Build machine-ops-controller image and push"
+	@echo "  azure-machine-ops-controller-oci-push    Build azure-machine-ops-controller image and push"
 	@echo "  metalman-oci-push                Build metalman image and push"
 	@echo "  image-orca-local                 Build orca image"
 	@echo "  orca-oci-push                    Build orca image and push"
@@ -354,6 +372,8 @@ help: ## Show this help
 	@echo "  unbounded-operator-manifests     Render unbounded-operator manifests into deploy/unbounded-operator/rendered"
 	@echo "  gantry-chart-lint                Validate the standalone Gantry Helm chart"
 	@echo "  gantry-chart-package             Package the standalone Gantry Helm chart"
+	@echo "  unbounded-operator-chart-lint    Validate the unbounded-operator Helm chart"
+	@echo "  unbounded-operator-chart-package Package the unbounded-operator Helm chart"
 	@echo "  unbounded-operator-release-manifest Build a versioned, directly applicable operator manifest under build/"
 	@echo ""
 	@echo "Net Kubernetes (apply to current kubectl context):"
@@ -550,9 +570,10 @@ fmt: check-deps ## Format all Go source files (gofumpt + golangci-lint auto-fixe
 
 # lint runs the same checks locally and in CI and does NOT auto-fix. Run
 # `make fmt` to apply fixes. wsl_v5 is enforced via .golangci.yaml.
-lint: ## Run golangci-lint and actionlint (matches CI; run `make fmt` to auto-fix)
+lint: ## Run golangci-lint, actionlint and the layout checks (matches CI; run `make fmt` to auto-fix)
 	$(GOLINT) $(GO_PACKAGE_PATTERNS)
 	@$(MAKE) --no-print-directory lint-actions
+	@$(MAKE) --no-print-directory lint-layout
 
 # lint-actions is part of `lint` because a workflow file is only ever parsed
 # when it is dispatched. A duplicate `default:` key made release-prepare.yaml
@@ -570,19 +591,30 @@ lint-actions: ## Run actionlint over .github/workflows
 		  echo "  go install github.com/rhysd/actionlint/cmd/actionlint@$(ACTIONLINT_VERSION)"; exit 1; }
 	actionlint -shellcheck= -pyflakes=
 
+# lint-layout checks layout rules golangci-lint cannot express. internal/helpers/
+# holds helper packages only: a Go file directly in it would turn the directory
+# back into a catch-all package. See internal/helpers/AGENTS.md.
+lint-layout: ## Check repository layout rules golangci-lint cannot express
+	@files=$$(find internal/helpers -maxdepth 1 -name '*.go'); \
+	if [ -n "$$files" ]; then \
+		echo "error: internal/helpers/ holds packages only (see internal/helpers/AGENTS.md); move these into a package under it:"; \
+		echo "$$files"; \
+		exit 1; \
+	fi
+
 ifdef CI
 # In CI each job is independent; skip chained prerequisites.
 
-test: machina-manifests token-refresher-manifests machine-ops-manifests playpen-manifests net-manifests unbounded-operator-manifests gantry-manifests ## Run all tests with race detector
+test: machina-manifests token-refresher-manifests machine-ops-manifests net-manifests unbounded-operator-manifests gantry-manifests ## Run all tests with race detector
 	@mkdir -p $(dir $(GO_TEST_REPORT))
-	$(GOTESTSUM) -- -race ./...
+	HELM=$(HELM) $(GOTESTSUM) -- -race ./...
 
 else
 # Locally, chain test -> lint for convenience.
 
-test: lint machina-manifests token-refresher-manifests machine-ops-manifests playpen-manifests net-manifests unbounded-operator-manifests gantry-manifests ## Run all tests (implies lint)
+test: lint machina-manifests token-refresher-manifests machine-ops-manifests net-manifests unbounded-operator-manifests gantry-manifests ## Run all tests (implies lint)
 	@mkdir -p $(dir $(GO_TEST_REPORT))
-	$(GOTESTSUM) -- ./...
+	HELM=$(HELM) $(GOTESTSUM) -- ./...
 
 endif
 
@@ -592,21 +624,18 @@ e2e-gantry: $(HELM) $(KIND) ## Run the kind-based Gantry e2e suite
 		command -v systemd-run >/dev/null 2>&1 || { echo "rootless Podman requires systemd-run" >&2; exit 1; }; \
 		exec systemd-run --user --scope --quiet -p Delegate=yes \
 			env CONTAINER_ENGINE="$(CONTAINER_ENGINE)" KIND_EXPERIMENTAL_PROVIDER="$(CONTAINER_ENGINE)" PATH="$(CURDIR)/bin:$$PATH" \
-			$(GOTEST) -tags=e2e -count=1 -timeout=120m -run '$(GANTRY_E2E_RUN)' -v ./e2e/gantry; \
+			$(GOTEST) -tags=e2e -count=1 -timeout=120m -run '$(GANTRY_E2E_RUN)' -v ./cmd/gantry/e2e; \
 	fi; \
 	exec env CONTAINER_ENGINE="$(CONTAINER_ENGINE)" KIND_EXPERIMENTAL_PROVIDER="$(CONTAINER_ENGINE)" PATH="$(CURDIR)/bin:$$PATH" \
-		$(GOTEST) -tags=e2e -count=1 -timeout=120m -run '$(GANTRY_E2E_RUN)' -v ./e2e/gantry
+		$(GOTEST) -tags=e2e -count=1 -timeout=120m -run '$(GANTRY_E2E_RUN)' -v ./cmd/gantry/e2e
 
 e2e-racer: ## Run the kind-based Racer e2e suite (object caching and the Gantry Racer backend)
 	timeout --signal=TERM --kill-after=30s 7200s $(GOTEST) -tags=e2e -count=1 -timeout=110m -v ./e2e/racer
 
-e2e-playpen: ## Run the kind-based playpen e2e suite
-	$(GOTEST) -tags=e2e ./e2e/playpen -v -timeout=10m
-
 .PHONY: racer-test racer-go-test racer-rust-test racer-envtest racer-envtest-ci racer-generate
 racer-go-test: ## Lint and race-test the Go Racer API and workload packages
-	timeout --signal=TERM --kill-after=10s 300s $(GOLINT) ./api/racer/... ./internal/racer/...
-	timeout --signal=TERM --kill-after=10s 300s $(GOTEST) -timeout=5m -race ./api/racer/... ./internal/racer/...
+	timeout --signal=TERM --kill-after=10s 300s $(GOLINT) ./api/racer/... ./cmd/unbounded-operator/internal/racer/...
+	timeout --signal=TERM --kill-after=10s 300s $(GOTEST) -timeout=5m -race ./api/racer/... ./cmd/unbounded-operator/internal/racer/...
 
 racer-rust-test: ## Test the Rust Racer workspace, including the embedded cluster control plane
 	timeout --signal=TERM --kill-after=10s 1500s cargo test --locked --manifest-path cmd/racer/Cargo.toml --workspace
@@ -639,19 +668,25 @@ racer-fuzz: ## Run each Racer libFuzzer target for FUZZ_SECONDS (default 30)
 RACER_GPU_NATIVE ?= $(CURDIR)/bin/racer-gpu-native
 # 1 skips when no GPU is found; require fails instead (dedicated GPU runners).
 RACER_GPU_TESTS ?= require
+# The same for the Python tensor tests when torch with CUDA is missing.
+RACER_GPU_TORCH ?= $(RACER_GPU_TESTS)
+RACER_PY_GPU_VENV ?= $(CURDIR)/tmp/racer-python-gpu-venv
+# cu128 wheels need driver 570 or later and exist for x86_64 and aarch64.
+RACER_TORCH_INDEX ?= https://download.pytorch.org/whl/cu128
 
 .PHONY: racer-gpu-test
 racer-gpu-test: ## Build the CUDA shim with kernels (needs nvcc) and run GPU hardware tests (needs a GPU)
 	RACER_GPU_REQUIRE_PTX=1 timeout --signal=TERM --kill-after=10s 600s sh images/racer/build-native-cuda.sh cmd/racer/gpu/native "$(RACER_GPU_NATIVE)/libracer_gpu_cuda.so.1"
 	LD_LIBRARY_PATH="$(RACER_GPU_NATIVE)$${LD_LIBRARY_PATH:+:$$LD_LIBRARY_PATH}" timeout --signal=TERM --kill-after=10s 300s cargo test --locked --manifest-path cmd/racer/Cargo.toml -p racer-gpu --no-default-features --features native --lib ffi::tests::required_native_shim_loads_abi_and_symbols -- --exact --ignored
 	LD_LIBRARY_PATH="$(RACER_GPU_NATIVE)$${LD_LIBRARY_PATH:+:$$LD_LIBRARY_PATH}" RACER_GPU_TESTS=$(RACER_GPU_TESTS) timeout --signal=TERM --kill-after=10s 900s cargo test --locked --manifest-path cmd/racer/Cargo.toml -p racer-gpu --no-default-features --features native --test hardware -- --nocapture --test-threads=1
-	@if [ -n "$$RACER_GPU_E2E_SOCKET" ]; then \
-		test -x "$(RACER_PY_VENV)/bin/pytest" || { timeout --signal=TERM --kill-after=10s 120s python3 -m venv "$(RACER_PY_VENV)" && \
-			timeout --signal=TERM --kill-after=10s 300s "$(RACER_PY_VENV)/bin/pip" install -q pytest; }; \
-		cd clients/python/racer && PYTHONPATH=src timeout --signal=TERM --kill-after=10s 300s "$(RACER_PY_VENV)/bin/pytest" -q -p no:cacheprovider -m gpu -rs; \
-	elif [ "$$RACER_GPU_E2E" = require ]; then \
-		echo "RACER_GPU_E2E=require but RACER_GPU_E2E_SOCKET is unset" >&2; exit 1; \
-	else echo "RACER_GPU_E2E_SOCKET unset: skipping the Python gpu-read test against a live dataplane"; fi
+	LD_LIBRARY_PATH="$(RACER_GPU_NATIVE)$${LD_LIBRARY_PATH:+:$$LD_LIBRARY_PATH}" RACER_GPU_TESTS=$(RACER_GPU_TESTS) timeout --signal=TERM --kill-after=10s 1800s cargo test --locked --manifest-path cmd/racer/Cargo.toml -p racer --features cuda --lib gpu::hardware:: -- --nocapture --test-threads=1
+	@test -x "$(RACER_PY_GPU_VENV)/bin/pytest" || { timeout --signal=TERM --kill-after=10s 120s python3 -m venv "$(RACER_PY_GPU_VENV)" && \
+		timeout --signal=TERM --kill-after=10s 1200s "$(RACER_PY_GPU_VENV)/bin/pip" install -q torch --index-url "$(RACER_TORCH_INDEX)" && \
+		timeout --signal=TERM --kill-after=10s 300s "$(RACER_PY_GPU_VENV)/bin/pip" install -q pytest numpy; }
+	cd clients/python/racer && RACER_GPU_TESTS=$(RACER_GPU_TESTS) RACER_GPU_TORCH=$(RACER_GPU_TORCH) PYTHONPATH=src \
+		timeout --signal=TERM --kill-after=10s 600s "$(RACER_PY_GPU_VENV)/bin/pytest" -q -p no:cacheprovider -m gpu -rs
+	cd clients/python/racer-vllm && RACER_GPU_TESTS=$(RACER_GPU_TESTS) RACER_GPU_TORCH=$(RACER_GPU_TORCH) PYTHONPATH=src:../racer/src \
+		timeout --signal=TERM --kill-after=10s 600s "$(RACER_PY_GPU_VENV)/bin/pytest" -q -p no:cacheprovider -m gpu -rs
 
 RACER_PY_VENV ?= $(CURDIR)/tmp/racer-python-venv
 
@@ -698,7 +733,7 @@ racer-envtest-ci: $(SETUP_ENVTEST) ## Provision pinned local API-server assets a
 racer-envtest: ## Run real API-server tests for Racer APIs and operator restrictions
 	@test -n "$(KUBEBUILDER_ASSETS)" || { echo "Set KUBEBUILDER_ASSETS to repository-local envtest binaries"; exit 1; }
 	@mkdir -p tmp/racer-envtest
-	TMPDIR="$(CURDIR)/tmp/racer-envtest" KUBEBUILDER_ASSETS="$(KUBEBUILDER_ASSETS)" timeout --signal=TERM --kill-after=10s 300s $(GOTEST) -race ./api/racer/v1alpha1 ./internal/operator/components/racer -run '^TestEnvtest' -count=1 -v -timeout=5m
+	TMPDIR="$(CURDIR)/tmp/racer-envtest" KUBEBUILDER_ASSETS="$(KUBEBUILDER_ASSETS)" timeout --signal=TERM --kill-after=10s 300s $(GOTEST) -race ./api/racer/v1alpha1 ./cmd/unbounded-operator/internal/components/racer -run '^TestEnvtest' -count=1 -v -timeout=5m
 
 racer-generate: ## Generate Racer deepcopy and CRD artifacts
 	timeout --signal=TERM --kill-after=10s 300s $(GOCMD) generate ./api/racer/v1alpha1
@@ -761,13 +796,13 @@ image-racer-object-local: ## Build the racer-object container image locally (sin
 		-f ./images/racer-object/Containerfile .
 	$(call trivy-maybe,$(RACER_OBJECT_IMAGE))
 
-build: machina-manifests token-refresher-manifests machine-ops-manifests playpen-manifests net-manifests unbounded-operator-manifests gantry-manifests ## Build all Go packages
+build: machina-manifests token-refresher-manifests machine-ops-manifests net-manifests unbounded-operator-manifests gantry-manifests ## Build all Go packages
 	$(GOBUILD) ./...
 
 generate: install-protoc ## Run go generate for API types (deepcopy, CRDs) and protobuf
 	PATH="$(PROTOC_DIR)/bin:$$PATH" $(GOCMD) generate $(GO_PACKAGES)
 
-vulncheck: machina-manifests token-refresher-manifests machine-ops-manifests playpen-manifests net-manifests unbounded-operator-manifests gantry-manifests ## Run govulncheck; fails only on reachable vulnerabilities that have a final-release fix
+vulncheck: machina-manifests token-refresher-manifests machine-ops-manifests net-manifests unbounded-operator-manifests gantry-manifests ## Run govulncheck; fails only on reachable vulnerabilities that have a final-release fix
 	@# The JSON stream is the documented programmatic interface. The gate owns
 	@# the verdict, so govulncheck is not asked for one: in JSON mode it exits 0
 	@# whether or not it found anything, and a non-zero exit here means the scan
@@ -863,7 +898,7 @@ agent-artifacts-builder-build: ## Build the offline agent artifacts builder (no 
 agent-artifacts-builder: test agent-artifacts-builder-build ## Build the offline agent artifacts builder (implies test)
 
 ORCADEV_BIN=bin/orcadev
-ORCADEV_CMD=./hack/cmd/orcadev
+ORCADEV_CMD=./cmd/orca/hack/orcadev
 
 orcadev: test ## Build the orcadev dev/debug tool (implies test)
 	$(GOBUILD) -o $(ORCADEV_BIN) $(ORCADEV_CMD)/main.go
@@ -933,15 +968,34 @@ token-refresher-build: ## Build the token-refresher binary (no lint/test)
 .PHONY: token-refresher
 token-refresher: test token-refresher-build ## Build token-refresher (implies test)
 
-machine-ops-controller-build: machine-ops-manifests ## Build the machine-ops-controller binary (no lint/test)
+azure-machine-ops-controller-build: machine-ops-manifests ## Build the azure-machine-ops-controller binary (no lint/test)
 	$(GOBUILD) -ldflags '$(STAMP_LDFLAGS)' -o $(MACHINE_OPS_CONTROLLER_BIN) $(MACHINE_OPS_CONTROLLER_CMD)
 
-machine-ops-controller: test machine-ops-controller-build ## Build the machine-ops-controller (implies test)
+azure-machine-ops-controller: test azure-machine-ops-controller-build ## Build the azure-machine-ops-controller (implies test)
 
 metalman-build: ## Build the metalman binary (no lint/test)
 	$(GOBUILD) -ldflags '$(METALMAN_LDFLAGS)' -o $(METALMAN_BIN) $(METALMAN_CMD)/main.go
 
 metalman: test metalman-build ## Build the metalman controller (implies test)
+
+# metalman-stamp-check builds metalman through metalman-build with marker
+# values and checks that each -X flag in METALMAN_LDFLAGS reached the binary.
+# Go ignores an -X flag whose package path the binary doesn't contain, so a
+# moved package would otherwise drop the stamp silently.
+# The marker values, in the order check-metalman-stamps.sh takes them: version,
+# commit, build time, netboot image and bootstrap artifacts reference.
+METALMAN_STAMP_CHECK_BIN := tmp/metalman-stamp-check/metalman
+METALMAN_STAMP_CHECK_VALUES := v0.0.0-stamp-check stampcheck 2001-02-03T04:05:06Z \
+	stamp-check.invalid/netboot:check stamp-check.invalid/artifacts:check
+
+.PHONY: metalman-stamp-check
+metalman-stamp-check: ## Check that metalman's version and image defaults are stamped into the binary
+	@mkdir -p $(dir $(METALMAN_STAMP_CHECK_BIN))
+	$(MAKE) metalman-build METALMAN_BIN=$(METALMAN_STAMP_CHECK_BIN) \
+		VERSION=$(word 1,$(METALMAN_STAMP_CHECK_VALUES)) GIT_COMMIT=$(word 2,$(METALMAN_STAMP_CHECK_VALUES)) \
+		BUILD_TIME=$(word 3,$(METALMAN_STAMP_CHECK_VALUES)) NETBOOT_IMAGE=$(word 4,$(METALMAN_STAMP_CHECK_VALUES)) \
+		BOOTSTRAP_ARTIFACTS_REF=$(word 5,$(METALMAN_STAMP_CHECK_VALUES))
+	./hack/scripts/check-metalman-stamps.sh $(METALMAN_STAMP_CHECK_BIN) $(METALMAN_STAMP_CHECK_VALUES)
 
 unbounded-operator-build: machina-manifests token-refresher-manifests net-manifests unbounded-operator-manifests gantry-manifests ## Build the unbounded-operator binary (no lint/test)
 	$(GOBUILD) -ldflags '$(STAMP_LDFLAGS)' -o $(UNBOUNDED_OPERATOR_BIN) $(UNBOUNDED_OPERATOR_CMD)
@@ -979,6 +1033,33 @@ unroute-build: ## Build the unroute utility binary (no lint/test)
 
 unroute: test unroute-build ## Build the unroute utility (implies test)
 
+##@ Karpenter plugin (nested Go module in plugins/karpenter)
+
+karpenter-fmt: ## Format the Karpenter plugin module
+	$(KARPENTER_MAKE) fmt
+
+karpenter-lint: ## Lint the Karpenter plugin module
+	$(KARPENTER_MAKE) lint
+
+karpenter-test: ## Test the Karpenter plugin module
+	$(KARPENTER_MAKE) test
+
+karpenter-test-ci: $(SETUP_ENVTEST) ## Provision pinned API-server assets and test the Karpenter plugin module
+	@mkdir -p tmp/karpenter-envtest
+	@assets=$$(TMPDIR="$(CURDIR)/tmp/karpenter-envtest" timeout --signal=TERM --kill-after=10s 300s "$(SETUP_ENVTEST)" use $(ENVTEST_K8S_VERSION) --bin-dir "$(CURDIR)/bin/envtest" -p path) && \
+		$(MAKE) karpenter-test KUBEBUILDER_ASSETS="$$assets"
+
+karpenter-build: ## Build the unbounded-karpenter binary (no lint/test)
+	$(KARPENTER_MAKE) build
+
+karpenter: karpenter-lint karpenter-test karpenter-build ## Build the Karpenter plugin (implies lint and test)
+
+karpenter-manifests: ## Render the Karpenter plugin manifests into deploy/karpenter/rendered
+	$(KARPENTER_MAKE) manifests
+
+image-karpenter-local: ## Build the unbounded-karpenter container image locally (single-arch)
+	$(KARPENTER_MAKE) image
+
 ##@ Gantry (peer-to-peer OCI distribution)
 
 gantry-build: ## Build the gantry binary (no lint/test)
@@ -1013,7 +1094,7 @@ gantry-chart-package: gantry-chart-lint ## Package the standalone Gantry Helm ch
 	@mkdir -p $(GANTRY_CHART_PACKAGE_DIR)
 	@rm -f $(GANTRY_CHART_PACKAGE_DIR)/gantry-$(GANTRY_CHART_VERSION).tgz
 	@rm -rf $(GANTRY_CHART_STAGE_DIR)
-	$(GOCMD) run ./hack/cmd/gantry-chart-stage \
+	$(GOCMD) run ./cmd/gantry/hack/gantry-chart-stage \
 		--source $(GANTRY_CHART_DIR) \
 		--output $(GANTRY_CHART_STAGE_DIR) \
 		--image-repository $(GANTRY_CHART_IMAGE_REPOSITORY)
@@ -1099,6 +1180,9 @@ resources/cni-plugins-linux-%-$(CNI_PLUGINS_VERSION).tgz:
 		"https://github.com/containernetworking/plugins/releases/download/$(CNI_PLUGINS_VERSION)/cni-plugins-linux-$*-$(CNI_PLUGINS_VERSION).tgz" \
 		-o $@
 
+.PHONY: net-image-resources
+net-image-resources: net-frontend resources/cni-plugins-linux-amd64-$(CNI_PLUGINS_VERSION).tgz resources/cni-plugins-linux-arm64-$(CNI_PLUGINS_VERSION).tgz ## Prepare frontend and CNI plugins for multiarch net image builds
+
 .PHONY: image-inventory-all-local
 image-inventory-all-local: image-inventory-aggregator-local image-inventory-inspector-local image-inventory-viewer-local
 
@@ -1171,18 +1255,18 @@ image-token-refresher-local: ## Build the token-refresher container image locall
 		-f ./images/token-refresher/Containerfile .
 	$(call trivy-maybe,$(TOKEN_REFRESHER_IMAGE))
 
-image-machine-ops-controller-local: ## Build the machine-ops-controller container image locally (single-arch)
+image-azure-machine-ops-controller-local: ## Build the azure-machine-ops-controller container image locally (single-arch)
 	$(CONTAINER_ENGINE) build \
 		--build-arg VERSION=$(VERSION) \
 		--build-arg GIT_COMMIT=$(GIT_COMMIT) \
 		--build-arg BUILD_TIME=$(BUILD_TIME) \
-		-t machine-ops-controller:$(VERSION_TAG) -t $(MACHINE_OPS_CONTROLLER_IMAGE) \
-		-f ./images/machine-ops-controller/Containerfile .
+		-t azure-machine-ops-controller:$(VERSION_TAG) -t $(MACHINE_OPS_CONTROLLER_IMAGE) \
+		-f ./images/azure-machine-ops-controller/Containerfile .
 	$(call trivy-maybe,$(MACHINE_OPS_CONTROLLER_IMAGE))
 
-machine-ops-controller-oci: image-machine-ops-controller-local ## Alias for image-machine-ops-controller-local
+azure-machine-ops-controller-oci: image-azure-machine-ops-controller-local ## Alias for image-azure-machine-ops-controller-local
 
-machine-ops-controller-oci-push: machine-ops-controller-oci ## Build and push the machine-ops-controller image
+azure-machine-ops-controller-oci-push: azure-machine-ops-controller-oci ## Build and push the azure-machine-ops-controller image
 	$(CONTAINER_ENGINE) push $(MACHINE_OPS_CONTROLLER_IMAGE)
 
 MACHINA_NAMESPACE ?= $(UNBOUNDED_NAMESPACE)
@@ -1193,20 +1277,14 @@ MACHINA_MANIFEST_RENDERED_DIR  := deploy/machina/rendered
 MACHINE_OPS_NAMESPACE ?= $(UNBOUNDED_NAMESPACE)
 MACHINE_OPS_API_SERVER_ENDPOINT ?=
 MACHINE_OPS_EXPERIMENTAL_CONTAINER_ISOLATION ?= false
+# MACHINE_OPS_ENABLE_CAPACITY=true runs the MachineClass and MachineAllocation
+# controllers and binds their roles. The other three are optional.
+MACHINE_OPS_ENABLE_CAPACITY ?= false
+MACHINE_OPS_PROVIDER_CONFIG_NAMESPACE ?=
+MACHINE_OPS_ALLOCATION_CONSUMER_KINDS ?=
+MACHINE_OPS_WORKLOAD_IDENTITY_CLIENT_ID ?=
 MACHINE_OPS_MANIFEST_TEMPLATES_DIR := deploy/machine-ops
 MACHINE_OPS_MANIFEST_RENDERED_DIR  := deploy/machine-ops/rendered
-PLAYPEN_NAMESPACE ?= playpen
-PLAYPEN_AMD64_RUNNERS ?= 2
-PLAYPEN_ARM64_RUNNERS ?= 2
-PLAYPEN_RUNNER_WIREGUARD_HOST_PORT_START ?= 51820
-PLAYPEN_RUNNER_WIREGUARD_HOST_PORT_END ?= 51899
-PLAYPEN_CONTROL_PLANE_COUNT ?= 1
-PLAYPEN_CONTROL_PLANE_VERSIONS ?= v1.33.0
-PLAYPEN_CONTROL_PLANE_IMAGE ?= rancher/k3s:{version}-k3s1
-PLAYPEN_CONTROL_PLANE_API_SERVER_HOST_PORT_START ?= 16443
-PLAYPEN_CONTROL_PLANE_API_SERVER_HOST_PORT_END ?= 16499
-PLAYPEN_MANIFEST_TEMPLATES_DIR := deploy/playpen
-PLAYPEN_MANIFEST_RENDERED_DIR  := deploy/playpen/rendered
 
 machina-manifests: ## Render machina deployment manifests into deploy/machina/rendered
 	@mkdir -p $(MACHINA_MANIFEST_RENDERED_DIR)
@@ -1233,20 +1311,38 @@ token-refresher-manifests: ## Render token-refresher manifests into deploy/token
 		--set Image=$(TOKEN_REFRESHER_IMAGE)
 	@echo "Rendered token-refresher manifests into $(TOKEN_REFRESHER_MANIFEST_RENDERED_DIR) (image: $(TOKEN_REFRESHER_IMAGE))"
 
-unbounded-operator-manifests: ## Render unbounded-operator manifests into deploy/unbounded-operator/rendered
+unbounded-operator-manifests: $(HELM) ## Render unbounded-operator manifests into deploy/unbounded-operator/rendered
 	@mkdir -p $(UNBOUNDED_OPERATOR_MANIFEST_RENDERED_DIR)
 	@find $(UNBOUNDED_OPERATOR_MANIFEST_RENDERED_DIR) -mindepth 1 -not -name .gitignore -delete
-	$(GOCMD) run ./hack/cmd/render-manifests \
-		--templates-dir $(UNBOUNDED_OPERATOR_MANIFEST_TEMPLATES_DIR) \
-		--output-dir $(UNBOUNDED_OPERATOR_MANIFEST_RENDERED_DIR) \
-		--set Namespace=$(UNBOUNDED_OPERATOR_NAMESPACE) \
-		--set OperatorImage=$(UNBOUNDED_OPERATOR_IMAGE) \
-		--set ImageRegistry=$(UNBOUNDED_OPERATOR_IMAGE_REGISTRY) \
-		--set "APIServerEndpoint=$${UNBOUNDED_OPERATOR_API_SERVER_ENDPOINT}" \
-		--set ReapLegacyResources=$(UNBOUNDED_OPERATOR_REAP_LEGACY_RESOURCES)
+	@rm -rf $(UNBOUNDED_OPERATOR_RENDER_DIR)
+	@mkdir -p $(UNBOUNDED_OPERATOR_RENDER_DIR)
+	@# --set-file passes the endpoint verbatim; --set-string would split on commas.
+	@printf '%s' "$${UNBOUNDED_OPERATOR_API_SERVER_ENDPOINT}" > $(UNBOUNDED_OPERATOR_RENDER_DIR)/api-server-endpoint
+	$(HELM) template unbounded-operator $(UNBOUNDED_OPERATOR_CHART_DIR) \
+		--namespace $(UNBOUNDED_OPERATOR_NAMESPACE) \
+		--values $(UNBOUNDED_OPERATOR_CHART_DIR)/values-static.yaml \
+		--skip-schema-validation \
+		--set-string image.reference=$(UNBOUNDED_OPERATOR_IMAGE) \
+		--set-string imageRegistry=$(UNBOUNDED_OPERATOR_IMAGE_REGISTRY) \
+		--set-file apiServerEndpoint=$(UNBOUNDED_OPERATOR_RENDER_DIR)/api-server-endpoint \
+		--set reapLegacyResources=$(UNBOUNDED_OPERATOR_REAP_LEGACY_RESOURCES) \
+		--output-dir $(UNBOUNDED_OPERATOR_RENDER_DIR)/out
+	@cp $(UNBOUNDED_OPERATOR_RENDER_DIR)/out/unbounded-operator/templates/*.yaml $(UNBOUNDED_OPERATOR_MANIFEST_RENDERED_DIR)/
+	@rm -rf $(UNBOUNDED_OPERATOR_RENDER_DIR)
 	@echo "Rendered unbounded-operator manifests into $(UNBOUNDED_OPERATOR_MANIFEST_RENDERED_DIR) (image: $(UNBOUNDED_OPERATOR_IMAGE))"
 
-machine-ops-manifests: ## Render machine-ops-controller manifests into deploy/machine-ops/rendered
+unbounded-operator-chart-lint: $(HELM) ## Validate the unbounded-operator Helm chart
+	$(HELM) lint --strict $(UNBOUNDED_OPERATOR_CHART_DIR) --namespace $(UNBOUNDED_OPERATOR_NAMESPACE)
+
+unbounded-operator-chart-package: unbounded-operator-chart-lint ## Package the unbounded-operator Helm chart
+	@mkdir -p $(GANTRY_CHART_PACKAGE_DIR)
+	@rm -f $(GANTRY_CHART_PACKAGE_DIR)/unbounded-operator-$(UNBOUNDED_OPERATOR_CHART_VERSION).tgz
+	$(HELM) package $(UNBOUNDED_OPERATOR_CHART_DIR) \
+		--version $(UNBOUNDED_OPERATOR_CHART_VERSION) \
+		--app-version $(UNBOUNDED_OPERATOR_CHART_APP_VERSION) \
+		--destination $(GANTRY_CHART_PACKAGE_DIR)
+
+machine-ops-manifests: ## Render azure-machine-ops-controller manifests into deploy/machine-ops/rendered
 	@mkdir -p $(MACHINE_OPS_MANIFEST_RENDERED_DIR)
 	@find $(MACHINE_OPS_MANIFEST_RENDERED_DIR) -mindepth 1 -not -name .gitignore -delete
 	$(GOCMD) run ./hack/cmd/render-manifests \
@@ -1258,27 +1354,12 @@ machine-ops-manifests: ## Render machine-ops-controller manifests into deploy/ma
 		--set Provider=$(MACHINE_OPS_PROVIDER) \
 		--set Site=$(MACHINE_OPS_SITE) \
 		--set APIServerEndpoint=$(MACHINE_OPS_API_SERVER_ENDPOINT) \
-		--set ExperimentalContainerIsolation=$(MACHINE_OPS_EXPERIMENTAL_CONTAINER_ISOLATION)
+		--set ExperimentalContainerIsolation=$(MACHINE_OPS_EXPERIMENTAL_CONTAINER_ISOLATION) \
+		--set EnableCapacity=$(MACHINE_OPS_ENABLE_CAPACITY) \
+		--set ProviderConfigNamespace=$(MACHINE_OPS_PROVIDER_CONFIG_NAMESPACE) \
+		--set AllocationConsumerKinds=$(MACHINE_OPS_ALLOCATION_CONSUMER_KINDS) \
+		--set WorkloadIdentityClientID=$(MACHINE_OPS_WORKLOAD_IDENTITY_CLIENT_ID)
 	@echo "Rendered machine-ops manifests into $(MACHINE_OPS_MANIFEST_RENDERED_DIR) (image: $(MACHINE_OPS_CONTROLLER_IMAGE))"
-
-playpen-manifests: ## Render playpen operator and runner manifests into deploy/playpen/rendered
-	@mkdir -p $(PLAYPEN_MANIFEST_RENDERED_DIR)
-	@find $(PLAYPEN_MANIFEST_RENDERED_DIR) -mindepth 1 -not -name .gitignore -delete
-	$(GOCMD) run ./hack/cmd/render-manifests \
-		--templates-dir $(PLAYPEN_MANIFEST_TEMPLATES_DIR) \
-		--output-dir $(PLAYPEN_MANIFEST_RENDERED_DIR) \
-		--set Namespace=$(PLAYPEN_NAMESPACE) \
-		--set PlaypenImage=$(PLAYPEN_IMAGE) \
-		--set RunnerAMD64Count=$(PLAYPEN_AMD64_RUNNERS) \
-		--set RunnerARM64Count=$(PLAYPEN_ARM64_RUNNERS) \
-		--set RunnerWireGuardHostPortStart=$(PLAYPEN_RUNNER_WIREGUARD_HOST_PORT_START) \
-		--set RunnerWireGuardHostPortEnd=$(PLAYPEN_RUNNER_WIREGUARD_HOST_PORT_END) \
-		--set ControlPlaneCount=$(PLAYPEN_CONTROL_PLANE_COUNT) \
-		--set ControlPlaneVersions=$(PLAYPEN_CONTROL_PLANE_VERSIONS) \
-		--set ControlPlaneImage=$(PLAYPEN_CONTROL_PLANE_IMAGE) \
-		--set ControlPlaneAPIServerHostPortStart=$(PLAYPEN_CONTROL_PLANE_API_SERVER_HOST_PORT_START) \
-		--set ControlPlaneAPIServerHostPortEnd=$(PLAYPEN_CONTROL_PLANE_API_SERVER_HOST_PORT_END)
-	@echo "Rendered playpen manifests into $(PLAYPEN_MANIFEST_RENDERED_DIR) (image: $(PLAYPEN_IMAGE))"
 
 machina-run: machina ## Replace the in-cluster machina with a locally built binary
 	kubectl scale deployment/machina-controller --replicas=0 -n $(MACHINA_NAMESPACE)
@@ -1311,15 +1392,6 @@ image-unbounded-operator-local: ## Build the unbounded-operator container image 
 
 image-unbounded-operator-push: image-unbounded-operator-local ## Build and push the unbounded-operator image
 	$(CONTAINER_ENGINE) push $(UNBOUNDED_OPERATOR_IMAGE)
-
-image-playpen-local: ## Build the playpen container image locally (single-arch)
-	$(CONTAINER_ENGINE) build \
-		--build-arg VERSION=$(VERSION) \
-		--build-arg GIT_COMMIT=$(GIT_COMMIT) \
-		--build-arg BUILD_TIME=$(BUILD_TIME) \
-		-t playpen:$(PLAYPEN_TAG) -t $(PLAYPEN_IMAGE) \
-		-f ./images/playpen/Containerfile .
-	$(call trivy-maybe,$(PLAYPEN_IMAGE))
 
 image-gantry-local: ## Build the gantry container image locally (single-arch)
 	$(CONTAINER_ENGINE) build \
@@ -1430,10 +1502,10 @@ orca-reset: ## Rebuild orca image, side-load into kind, rolling-restart the depl
 # toolchain can still run integration tests.
 ifdef CI
 orca-inttest: ## Run orca integration tests (Garage + Azurite via testcontainers; requires Docker)
-	$(GOTEST) -tags=integrationtest -race -timeout 15m ./internal/orca/inttest/...
+	$(GOTEST) -tags=integrationtest -race -timeout 15m ./cmd/orca/internal/inttest/...
 else
 orca-inttest: ## Run orca integration tests (Garage + Azurite via testcontainers; requires Docker)
-	$(GOTEST) -tags=integrationtest -race -count=1 -timeout 15m ./internal/orca/inttest/...
+	$(GOTEST) -tags=integrationtest -race -count=1 -timeout 15m ./cmd/orca/internal/inttest/...
 endif
 
 image-net-controller-local: net-frontend resources/cni-plugins-linux-$(HOST_GOARCH)-$(CNI_PLUGINS_VERSION).tgz ## Build the unbounded-net-controller image locally (single-arch)
@@ -1472,7 +1544,7 @@ images-net-all: image-net-controller-local image-net-node-local ## Build all unb
 
 images-net-all-push: image-net-controller-push image-net-node-push ## Build and push all unbounded-net container images
 
-images-local: image-machina-local image-token-refresher-local image-machine-ops-controller-local image-metalman-local image-unbounded-operator-local image-net-controller-local image-net-node-local image-gantry-local image-gantry-node-config-local ## Build all container images locally
+images-local: image-machina-local image-token-refresher-local image-azure-machine-ops-controller-local image-metalman-local image-unbounded-operator-local image-net-controller-local image-net-node-local image-gantry-local image-gantry-node-config-local ## Build all container images locally
 
 ##@ Net Frontend
 
@@ -1506,12 +1578,12 @@ net-frontend-clean: ## Remove frontend node_modules and dist artifacts
 
 ##@ Net eBPF
 
-net-ebpf-build: ## Compile bpf/unbounded_encap.c to internal/net/ebpf/unbounded_encap_bpfel.o (requires clang-18; see bpf/clang-version)
+net-ebpf-build: ## Compile bpf/unbounded_encap.c to cmd/net/internal/ebpf/unbounded_encap_bpfel.o (requires clang-18; see bpf/clang-version)
 	@echo "Compiling eBPF programs..."
 	@clang-18 -O2 -g -target bpf \
 		-I/usr/include \
 		-c bpf/unbounded_encap.c \
-		-o internal/net/ebpf/unbounded_encap_bpfel.o
+		-o cmd/net/internal/ebpf/unbounded_encap_bpfel.o
 	@echo "eBPF programs compiled."
 
 net-ebpf-generate: ## Regenerate bpf/vmlinux.h from pinned kernel and run bpf2go (requires bpftool, curl, dpkg-deb, python3)

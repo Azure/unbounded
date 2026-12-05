@@ -74,14 +74,12 @@ pub struct Forwarding {
 enum EnvelopeInput {
     Request(SignedRequest),
     Response(SignedResponse, RequestBinding),
-    Opaque(ForwardedHead, usize, RequestBinding),
 }
 
 /// Verified owners returned through the bounded crypto completion queue.
 pub enum EnvelopeOutput {
     Request(VerifiedRequest),
     Response(VerifiedResponse),
-    Opaque(ForwardedHead),
 }
 
 /// Owned envelopes and shared epochs, with no worker-local Rc graph.
@@ -112,12 +110,6 @@ impl EnvelopeJob {
                 EnvelopeInput::Response(response, binding) => verifier
                     .verify_response_parts(response, binding)
                     .map(|(origin, forwarders)| (binding.clone(), origin, forwarders)),
-                EnvelopeInput::Opaque(auth, length, binding) => {
-                    let expected = protocol::opaque_response_head(&auth.original.head, *length)?;
-                    verifier
-                        .verify_response_head(auth, &expected, binding)
-                        .map(|(origin, forwarders)| (binding.clone(), origin, forwarders))
-                }
             })
             .and_then(|proof| {
                 scope.check()?;
@@ -135,7 +127,6 @@ impl EnvelopeJob {
                     EnvelopeInput::Response(response, _) => EnvelopeOutput::Response(
                         Forwarding::finish_response(response, &binding, origin, forwarders),
                     ),
-                    EnvelopeInput::Opaque(auth, ..) => EnvelopeOutput::Opaque(auth),
                 };
                 crate::security::CryptoOutcome::Completed(
                     crate::security::CryptoOutput::EnvelopeVerified(Box::new(output)),
@@ -294,23 +285,6 @@ impl VerifiedResponse {
     }
 }
 
-/// An opaque response head verified once against its request binding. Only
-/// [`Forwarding::verify_opaque_async`] constructs it, so relays append their
-/// reverse hop without verifying the same proofs again.
-pub struct VerifiedOpaque(ForwardedHead);
-
-impl VerifiedOpaque {
-    /// Borrow the verified original and reverse hops.
-    pub fn authentication(&self) -> &ForwardedHead {
-        &self.0
-    }
-
-    /// Release the verified proofs for re-encoding toward the requester.
-    pub fn into_authentication(self) -> ForwardedHead {
-        self.0
-    }
-}
-
 #[cfg(test)]
 thread_local! {
     /// Envelope verifications run on this thread, for verify-once regression tests.
@@ -331,17 +305,6 @@ impl Forwarding {
             deadline: route.deadline,
             path: route.0.visited,
         })
-    }
-    #[cfg(test)]
-    pub(crate) fn verify_opaque(
-        &self,
-        auth: &ForwardedHead,
-        length: usize,
-        request: &RequestBinding,
-    ) -> Result<()> {
-        let expected = crate::peer::protocol::opaque_response_head(&auth.original.head, length)?;
-        self.verify_response_head(auth, &expected, request)?;
-        Ok(())
     }
     /// Synchronous signing and verification facade. Async production use requires
     /// `with_crypto`; only unit fixtures may execute async work inline.
@@ -419,32 +382,6 @@ impl Forwarding {
             EnvelopeOutput::Response(response) => Ok(response),
             _ => Err(Error::Internal),
         }
-    }
-    pub(crate) async fn verify_opaque_async(
-        &self,
-        auth: ForwardedHead,
-        length: usize,
-        request: &RequestBinding,
-        scope: &crate::runtime::RequestScope,
-    ) -> Result<VerifiedOpaque> {
-        match self
-            .verify_envelope(EnvelopeInput::Opaque(auth, length, request.clone()), scope)
-            .await?
-        {
-            EnvelopeOutput::Opaque(auth) => Ok(VerifiedOpaque(auth)),
-            _ => Err(Error::Internal),
-        }
-    }
-    /// Append this relay's reverse hop to an opaque head verified by its exchange.
-    pub(crate) fn forward_opaque_verified(
-        &self,
-        auth: VerifiedOpaque,
-        request: &RequestBinding,
-        previous: &NodeId,
-    ) -> Result<ForwardedHead> {
-        let mut auth = auth.0;
-        self.append_response_head(&mut auth, request, previous)?;
-        Ok(auth)
     }
     /// Encode and sign a fresh local attempt, retaining request-binding context
     /// for its eventual response. Direct sends target the route destination.
@@ -772,20 +709,6 @@ impl Forwarding {
             return Err(Error::Unauthorized);
         }
         Ok((origin, forwarders))
-    }
-    /// Verify canonical metadata and the complete reverse chain before forwarding
-    /// an opaque fixed-length HTTP body. No ciphertext owner or decryptor is used.
-    #[cfg(test)]
-    pub(crate) fn forward_opaque(
-        &self,
-        mut auth: ForwardedHead,
-        length: usize,
-        request: &RequestBinding,
-        previous: &NodeId,
-    ) -> Result<ForwardedHead> {
-        self.verify_opaque(&auth, length, request)?;
-        self.append_response_head(&mut auth, request, previous)?;
-        Ok(auth)
     }
     /// Preserve the original and existing hops; append a separately signed header
     /// bound to that original signature, prior chain, next hop, and consumed route.
@@ -1150,7 +1073,6 @@ mod tests {
             client_connections: n,
             peer_connections: n,
             outbound_connections: n,
-            pipes: n,
             range_window_pages: n,
             header_bytes: n,
             placement_cache_bytes: n,
@@ -1413,34 +1335,6 @@ mod tests {
                     Some(expected)
                 );
             }
-            let opaque = run(
-                &env,
-                sender.verify_opaque_async(
-                    copy_response(&response).authentication,
-                    0,
-                    &outstanding,
-                    &scope,
-                ),
-                &client,
-                &mut port,
-            )
-            .unwrap();
-            assert_eq!(opaque.authentication().hops.len(), 7);
-            assert_eq!(
-                run(
-                    &env,
-                    sender.verify_opaque_async(
-                        copy_response(&response).authentication,
-                        1,
-                        &outstanding,
-                        &scope
-                    ),
-                    &client,
-                    &mut port
-                )
-                .err(),
-                Some(Error::InvalidRequest)
-            );
             let verified = run(
                 &env,
                 sender.verify_response_async(response, &outstanding, &scope),

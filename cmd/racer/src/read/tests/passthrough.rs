@@ -392,13 +392,13 @@ fn passthrough_metadata_is_revalidated_on_every_read() {
     }
 }
 
-/// Holds and prefetch fills retain pages, so a passthrough cache refuses them
-/// on the owner worker while a cached cache accepts the same hold.
+/// Prefetch fills retain pages, so a passthrough owner fails them as
+/// unavailable without contacting the origin.
 #[test]
-fn passthrough_refuses_holds_and_prefetch_fills() {
+fn passthrough_refuses_prefetch_fills() {
     use crate::test_support::security::network;
     let env = racer_io::Env::host();
-    for mode in [CacheMode::Cached, MODES[0], MODES[1]] {
+    for mode in MODES {
         let signers = network(&env, 1);
         let mut f = fixture_with(&env, PAGE_BYTES + 7, None);
         f.reactor.init().unwrap();
@@ -412,9 +412,14 @@ fn passthrough_refuses_holds_and_prefetch_fills() {
             NoPeer::requester(&env),
         );
         let directory = f.fill.dependencies.metadata_owner.clone();
-        let until = racer_io::Clock::host().wall_now() + Duration::from_secs(60);
         let mut cx = Context::from_waker(futures::task::noop_waker_ref());
-        let mut future = Box::pin(directory.hold_read_page(&f.page, until, &f.scope));
+        let mut future = Box::pin(directory.prefetch_page(
+            f.page.clone(),
+            f.origin.metadata.immutable(),
+            membership.clone(),
+            &f.context,
+            &f.scope,
+        ));
         let mut output = None;
         for _ in 0..4096 {
             if let Poll::Ready(result) = future.as_mut().poll(&mut cx) {
@@ -423,41 +428,12 @@ fn passthrough_refuses_holds_and_prefetch_fills() {
             }
             pump_worker(&mut endpoint, &mut f.engine, &f.crypto, &f.reactor);
         }
-        let result = output.expect("hold did not complete");
         drop(future);
-        let index = f.fill.dependencies.writer.index();
-        if mode.passthrough() {
-            assert_eq!(result.err(), Some(Error::Unavailable), "{mode:?}");
-            assert!(!index.is_held(&f.page), "{mode:?}");
-            // A prefetch fill on a passthrough owner fails the page as
-            // unavailable without contacting the origin.
-            let mut future = Box::pin(directory.prefetch_page(
-                f.page.clone(),
-                f.origin.metadata.immutable(),
-                membership.clone(),
-                &f.context,
-                &f.scope,
-            ));
-            let mut output = None;
-            for _ in 0..4096 {
-                if let Poll::Ready(result) = future.as_mut().poll(&mut cx) {
-                    output = Some(result);
-                    break;
-                }
-                pump_worker(&mut endpoint, &mut f.engine, &f.crypto, &f.reactor);
-            }
-            drop(future);
-            assert_eq!(
-                output.expect("prefetch did not complete").unwrap(),
-                racer_core::prefetch::PageResult::Failed(
-                    racer_core::prefetch::FailCode::Unavailable
-                ),
-                "{mode:?}"
-            );
-        } else {
-            result.unwrap();
-            assert!(index.is_held(&f.page));
-        }
+        assert_eq!(
+            output.expect("prefetch did not complete").unwrap(),
+            racer_core::prefetch::PageResult::Failed(racer_core::prefetch::FailCode::Unavailable),
+            "{mode:?}"
+        );
         endpoint.uninstall().unwrap();
     }
 }

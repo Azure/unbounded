@@ -58,13 +58,13 @@ func summarize(t *testing.T, input string) string {
 }
 
 // realSkip is a skipped test exactly as go1.27 `go test -json` reported it.
-const realSkip = `{"Action":"run","Package":"github.com/Azure/unbounded/internal/net/html","Test":"TestClusterStatusFS"}
-{"Action":"output","Package":"github.com/Azure/unbounded/internal/net/html","Test":"TestClusterStatusFS","Output":"=== RUN   TestClusterStatusFS\n","OutputType":"frame"}
-{"Action":"output","Package":"github.com/Azure/unbounded/internal/net/html","Test":"TestClusterStatusFS","Output":"    pages_test.go:21: frontend not built; run ` + "`make net-frontend`" + ` to enable this test\n"}
-{"Action":"output","Package":"github.com/Azure/unbounded/internal/net/html","Test":"TestClusterStatusFS","Output":"--- SKIP: TestClusterStatusFS (0.00s)\n","OutputType":"frame"}
-{"Action":"skip","Package":"github.com/Azure/unbounded/internal/net/html","Test":"TestClusterStatusFS","Elapsed":0}
-{"Action":"output","Package":"github.com/Azure/unbounded/internal/net/html","Output":"PASS\n"}
-{"Action":"pass","Package":"github.com/Azure/unbounded/internal/net/html","Elapsed":0.01}
+const realSkip = `{"Action":"run","Package":"github.com/Azure/unbounded/cmd/net/internal/html","Test":"TestClusterStatusFS"}
+{"Action":"output","Package":"github.com/Azure/unbounded/cmd/net/internal/html","Test":"TestClusterStatusFS","Output":"=== RUN   TestClusterStatusFS\n","OutputType":"frame"}
+{"Action":"output","Package":"github.com/Azure/unbounded/cmd/net/internal/html","Test":"TestClusterStatusFS","Output":"    pages_test.go:21: frontend not built; run ` + "`make net-frontend`" + ` to enable this test\n"}
+{"Action":"output","Package":"github.com/Azure/unbounded/cmd/net/internal/html","Test":"TestClusterStatusFS","Output":"--- SKIP: TestClusterStatusFS (0.00s)\n","OutputType":"frame"}
+{"Action":"skip","Package":"github.com/Azure/unbounded/cmd/net/internal/html","Test":"TestClusterStatusFS","Elapsed":0}
+{"Action":"output","Package":"github.com/Azure/unbounded/cmd/net/internal/html","Output":"PASS\n"}
+{"Action":"pass","Package":"github.com/Azure/unbounded/cmd/net/internal/html","Elapsed":0.01}
 `
 
 func TestSummaryListsARealSkipWithItsReason(t *testing.T) {
@@ -75,7 +75,7 @@ func TestSummaryListsARealSkipWithItsReason(t *testing.T) {
 	for _, want := range []string{
 		"0 passed, 1 skipped, 0 failed.",
 		"### Skipped (1)",
-		"| `internal/net/html` | `TestClusterStatusFS` | pages_test.go:21: frontend not built; run `make net-frontend` to enable this test |",
+		"| `cmd/net/internal/html` | `TestClusterStatusFS` | pages_test.go:21: frontend not built; run `make net-frontend` to enable this test |",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("summary does not contain %q:\n%s", want, got)

@@ -173,7 +173,6 @@ fn harness() -> Harness {
         client_connections: n,
         peer_connections: n,
         outbound_connections: n,
-        pipes: n,
         range_window_pages: n,
         header_bytes: NonZeroUsize::new(32768).unwrap(),
         placement_cache_bytes: n,
@@ -337,6 +336,23 @@ fn target(head: &MessageHead) -> (&str, &str) {
         http1::StartLine::Request { method, target } => (method, target),
         _ => panic!("request expected"),
     }
+}
+
+#[test]
+fn immutable_origin_metadata_never_expires() {
+    let mut h = harness();
+    h.definition.metadata_immutable = true;
+    h.blob(
+        206,
+        PAGE_BYTES,
+        Some(format!("bytes 0-{}/{PAGE_BYTES}", PAGE_BYTES - 1)),
+        &[],
+    );
+    let reply = h.bootstrap(&context("dir/model.bin", "")).unwrap();
+    assert_eq!(
+        reply.metadata.expires_at.to_unix_millis().unwrap(),
+        crate::model::MAX_WIRE_INTEGER
+    );
 }
 
 #[test]

@@ -86,7 +86,7 @@ impl From<&crate::pressure::MemorySample> for ProcessMemory {
 }
 
 /// Snake-case `class` label values for every admission class, in index order.
-const ADMISSION_CLASSES: [(crate::admission::ResourceClass, &str); 17] = {
+const ADMISSION_CLASSES: [(crate::admission::ResourceClass, &str); 16] = {
     use crate::admission::ResourceClass as C;
     [
         (C::Plaintext, "plaintext"),
@@ -97,7 +97,6 @@ const ADMISSION_CLASSES: [(crate::admission::ResourceClass, &str); 17] = {
         (C::Flight, "flight"),
         (C::Waiter, "waiter"),
         (C::Connection, "connection"),
-        (C::Pipe, "pipe"),
         (C::ControlProgress, "control_progress"),
         (C::Relay, "relay"),
         (C::IngressConnection, "ingress_connection"),
@@ -112,28 +111,37 @@ const ADMISSION_CLASSES: [(crate::admission::ResourceClass, &str); 17] = {
     ]
 };
 
+const POOL_SERIES: usize = 11;
+
 /// Node-wide idle pool series: name suffix, Prometheus kind, and value.
-/// `target` is a per-worker value, so its node-wide sum is the sum of the
-/// workers' caps.
-fn pool_series(stats: &flow_control::PoolStats) -> [(&'static str, &'static str, u64); 8] {
+/// `target` is the bytes in use plus idle that the pools' sizing aims to keep.
+fn pool_series(
+    stats: &flow_control::PoolStats,
+) -> [(&'static str, &'static str, u64); POOL_SERIES] {
     [
         ("entries", "gauge", stats.entries as u64),
         ("bytes", "gauge", stats.bytes as u64),
+        ("in_use_bytes", "gauge", stats.in_use as u64),
         ("target", "gauge", stats.target as u64),
+        ("cold_bytes", "gauge", stats.cold as u64),
         ("hits_total", "counter", stats.hits),
         ("misses_total", "counter", stats.misses),
+        ("cold_hits_total", "counter", stats.cold_hits),
         ("rejects_total", "counter", stats.rejects),
         ("trimmed_total", "counter", stats.trimmed),
         ("unpooled_total", "counter", stats.unpooled),
     ]
 }
 
-/// Whether `family` tracks the series `suffix`: the buffer pool does not
-/// count entries, and the staging pool has no size classes.
+/// Whether `family` tracks the series `suffix`: the staging pool has no size
+/// classes and frees what it trims instead of keeping it cold.
 fn pool_tracks(family: &str, suffix: &str) -> bool {
     !matches!(
         (family, suffix),
-        ("buffer_pool", "entries") | ("staging_pool", "unpooled_total")
+        (
+            "staging_pool",
+            "unpooled_total" | "cold_bytes" | "cold_hits_total"
+        )
     )
 }
 
@@ -148,7 +156,7 @@ fn write_pools(
     if samples.is_empty() {
         return Ok(());
     }
-    let mut totals = [0u64; 8];
+    let mut totals = [0u64; POOL_SERIES];
     for (_, stats) in samples {
         for (total, (_, _, value)) in totals.iter_mut().zip(pool_series(stats)) {
             *total = total.saturating_add(value);
@@ -243,11 +251,6 @@ const HOST_READ_MAPPING_LINES: usize = 5;
 
 // Declaration order is the counter index; names are the exported wire contract.
 metrics! { Event, EVENTS, EVENT_COUNT;
-            Self::PeerReceiveAdmitted => "racer_peer_receive_admitted_total",
-            Self::PeerReceiveFull => "racer_peer_receive_full_total",
-            Self::PeerReceiveTimeout => "racer_peer_receive_timeout_total",
-            Self::PeerReceiveCanceled => "racer_peer_receive_canceled_total",
-            Self::PeerReceiveWaitNs => "racer_peer_receive_wait_ns_total",
             Self::PageHedgeStarted => "racer_page_hedges_started_total",
             Self::PageHedgeWon => "racer_page_hedges_won_total",
             Self::PageHedgeSuppressed => "racer_page_hedges_suppressed_total",
@@ -286,7 +289,6 @@ metrics! { Event, EVENTS, EVENT_COUNT;
             Self::PageDecrypt => "racer_page_decrypts_total",
             Self::PeerBootstrap => "racer_peer_bootstraps_total",
             Self::DiagnosticFailures => "racer_diagnostic_failures_total",
-            Self::DeliveryPipeDrain => "racer_delivery_pipe_drains_total",
             Self::DeliveryDirectBytes => "racer_delivery_direct_bytes_total",
             Self::DeliveryBytes => "racer_delivery_bytes_total",
             Self::CryptoEncryptStarted => "racer_crypto_encrypt_started_total",
@@ -332,9 +334,6 @@ metrics! { Event, EVENTS, EVENT_COUNT;
             Self::FillDecryptDiskCorrupt => "racer_fill_decrypt_disk_corrupt_total",
             Self::FillDecryptRetainedCorrupt => "racer_fill_decrypt_retained_corrupt_total",
             Self::FillDecryptPeerCorrupt => "racer_fill_decrypt_peer_corrupt_total",
-            Self::OpaqueRelayBodyCompleted => "racer_opaque_relay_body_completed_total",
-            Self::OpaqueRelayBodyBytes => "racer_opaque_relay_body_completed_bytes_total",
-            Self::OpaqueRelayBodyFailed => "racer_opaque_relay_body_failed_total",
             // Published metric name; keeps the British "cancelled" spelling.
             Self::CryptoDecryptFailureCanceled => "racer_crypto_decrypt_failure_cancelled_total",
             Self::CryptoDecryptFailureDeadlineExceeded => "racer_crypto_decrypt_failure_deadline_exceeded_total",
@@ -365,19 +364,10 @@ metrics! { Event, EVENTS, EVENT_COUNT;
             Self::RdmaGrantAheadDeferred => "racer_rdma_grant_ahead_deferred_total",
             Self::RdmaOwnerPasses => "racer_rdma_owner_passes_total",
             Self::RdmaOwnerCommands => "racer_rdma_owner_commands_total",
+            Self::RdmaPoolRegistrations => "racer_rdma_pool_registrations_total",
+            Self::RdmaPoolDeregistrations => "racer_rdma_pool_deregistrations_total",
             Self::RdmaOwnerWakeCommands => "racer_rdma_owner_immediate_wakes_total" { "reason=\"commands\"" },
             Self::RdmaOwnerWakeCompletions => "racer_rdma_owner_immediate_wakes_total" { "reason=\"completions\"" },
-            Self::RdmaBreakerTripLinkDown => "racer_rdma_breaker_trips_total" { "reason=\"link_down\"" },
-            Self::RdmaBreakerTripGrant => "racer_rdma_breaker_trips_total" { "reason=\"grant\"" },
-            Self::RdmaBreakerTripSend => "racer_rdma_breaker_trips_total" { "reason=\"send\"" },
-            Self::RdmaBreakerTripTimeout => "racer_rdma_breaker_trips_total" { "reason=\"timeout\"" },
-            Self::RdmaBreakerTripSlowFallback => "racer_rdma_breaker_trips_total" { "reason=\"slow_fallback\"" },
-            Self::RdmaBreakerTripSetup => "racer_rdma_breaker_trips_total" { "reason=\"setup\"" },
-            Self::RdmaBreakerSoftTimeout => "racer_rdma_breaker_soft_failures_total" { "reason=\"timeout\"" },
-            Self::RdmaBreakerSoftSlowFallback => "racer_rdma_breaker_soft_failures_total" { "reason=\"slow_fallback\"" },
-            Self::RdmaBreakerSoftLoad => "racer_rdma_breaker_soft_failures_total" { "reason=\"load\"" },
-            Self::RdmaBreakerClose => "racer_rdma_breaker_closes_total",
-            Self::RdmaBreakerHttp => "racer_rdma_breaker_http_total",
             Self::RdmaPageTimeout => "racer_rdma_page_timeouts_total",
             Self::PeerConnectLocalExhausted => "racer_peer_connect_local_exhausted_total",
             Self::PeerReceiveCiphertextWaits => "racer_peer_receive_ciphertext_waits_total",
@@ -492,6 +482,10 @@ metrics! { Event, EVENTS, EVENT_COUNT;
             Self::GpuReadBusy => "racer_gpu_read_requests_total" { "outcome=\"busy\"" },
             Self::GpuReadInvalid => "racer_gpu_read_requests_total" { "outcome=\"invalid\"" },
             Self::GpuReadFailed => "racer_gpu_read_requests_total" { "outcome=\"failed\"" },
+            Self::GpuReadRequestCount => "racer_gpu_read_request_nanoseconds_count",
+            Self::GpuReadRequestNs => "racer_gpu_read_request_nanoseconds_sum",
+            Self::GpuReadFirstPageCount => "racer_gpu_read_first_page_nanoseconds_count",
+            Self::GpuReadFirstPageNs => "racer_gpu_read_first_page_nanoseconds_sum",
             Self::DirtyDiscardDisplaced => "racer_dirty_discard_reasons_total" { "reason=\"displaced\"" },
             Self::DirtyDiscardPressure => "racer_dirty_discard_reasons_total" { "reason=\"memory_pressure\"" },
             Self::DirtyDiscardOwnedReclaim => "racer_dirty_discard_reasons_total" { "reason=\"owned_reclaim\"" },
@@ -546,8 +540,6 @@ fn gpu_read_event(outcome: crate::gpu_telemetry::GpuReadOutcome) -> Event {
     }
 }
 metrics! { Gauge, GAUGES, GAUGE_COUNT;
-            Self::PeerReceiveActive => "racer_peer_receive_active",
-            Self::PeerReceiveQueued => "racer_peer_receive_queued",
             Self::PeerAdmissionLimit => "racer_peer_admission_limit",
             Self::PeerExchanges => "racer_peer_exchanges_active",
             Self::DiagnosticConnections => "racer_diagnostic_connections",
@@ -565,43 +557,23 @@ metrics! { Gauge, GAUGES, GAUGE_COUNT;
             Self::CheckpointSequence => "racer_checkpoint_sequence",
             Self::MemoryPressureLevel => "racer_memory_pressure_level",
             Self::RdmaFreeBuffers => "racer_rdma_free_buffers",
+            Self::RdmaPoolCapacityBytes => "racer_rdma_pool_capacity_bytes",
+            Self::RdmaPoolRegisteredBytes => "racer_rdma_pool_registered_bytes",
+            Self::RdmaPoolTargetBytes => "racer_rdma_pool_target_bytes",
+            Self::RdmaPoolInUseBytes => "racer_rdma_pool_in_use_bytes",
+            Self::RdmaPoolBlocks => "racer_rdma_pool_blocks",
+            Self::RdmaPoolDrainingBlocks => "racer_rdma_pool_draining_blocks",
+            Self::RdmaPoolRegisterNanoseconds => "racer_rdma_pool_register_nanoseconds",
+            Self::RdmaPoolHoldSeconds => "racer_rdma_pool_hold_seconds",
             Self::RdmaActive => "racer_rdma_active",
             Self::RdmaLinksReady => "racer_rdma_links_ready",
             Self::RdmaLinksConnecting => "racer_rdma_links_connecting",
             Self::RdmaLinksBackoff => "racer_rdma_links_backoff",
             Self::RdmaLinksBreaking => "racer_rdma_links_breaking",
-            Self::RdmaBreakerOpen => "racer_rdma_breaker_open",
             Self::RdmaGrantWaiters => "racer_rdma_grant_waiters",
             Self::RdmaOwnerStalled => "racer_rdma_owner_stalled",
             Self::RdmaWaitingDevice => "racer_rdma_reactivation_waiting_device",
             Self::RdmaWaitingDrain => "racer_rdma_reactivation_waiting_drain",
-}
-/// One nonempty intermediate HTTP relay_body call, after sending its response head.
-/// Success credits the entire ciphertext body only after both HTTP finish checks.
-/// Error or abandonment credits one failure and no bytes, even after partial writes.
-/// Head failures, empty bodies, materialized/native paths, and pre-body retries are
-/// excluded. Splice-to-copy fallback is still one attempt. These are per-hop transfer
-/// counts, not unique pages, endpoint AEAD acceptance, or confirmed client delivery.
-pub(crate) struct OpaqueRelayBody<'a> {
-    metrics: &'a Metrics,
-    bytes: usize,
-    completed: bool,
-}
-impl OpaqueRelayBody<'_> {
-    pub(crate) fn complete(&mut self) {
-        self.completed = true;
-    }
-}
-impl Drop for OpaqueRelayBody<'_> {
-    fn drop(&mut self) {
-        if self.completed {
-            self.metrics
-                .record(Event::OpaqueRelayBodyBytes, self.bytes as u64);
-            self.metrics.record(Event::OpaqueRelayBodyCompleted, 1);
-        } else {
-            self.metrics.record(Event::OpaqueRelayBodyFailed, 1);
-        }
-    }
 }
 /// One complete client head through final delivery, including cancellation/drop.
 /// Holds one worker-local lease, which is also its counter handle, so opening
@@ -829,13 +801,6 @@ impl Metrics {
         .write_labeled(out, "classification", ["nonowned", "owned"], classes)
     }
 
-    pub(crate) fn opaque_relay_body(&self, bytes: usize) -> Option<OpaqueRelayBody<'_>> {
-        (bytes != 0).then(|| OpaqueRelayBody {
-            metrics: self,
-            bytes,
-            completed: false,
-        })
-    }
     /// Replace this worker's slab staging pool statistics from its health tick.
     pub(crate) fn observe_staging_pool(&self, worker: WorkerId, stats: flow_control::PoolStats) {
         self.memory
@@ -1628,22 +1593,6 @@ mod tests {
         }
 
         #[test]
-        fn opaque_body_attempts_exclude_empty_and_count_abandonment_once() {
-            let metrics = Metrics::default();
-            assert!(metrics.opaque_relay_body(0).is_none());
-            assert_eq!(metrics.count(Event::OpaqueRelayBodyFailed), 0);
-            let mut completed = metrics.opaque_relay_body(17).unwrap();
-            assert_eq!(metrics.count(Event::OpaqueRelayBodyBytes), 0);
-            completed.complete();
-            completed.complete();
-            drop(completed);
-            drop(metrics.opaque_relay_body(19));
-            assert_eq!(metrics.count(Event::OpaqueRelayBodyCompleted), 1);
-            assert_eq!(metrics.count(Event::OpaqueRelayBodyBytes), 17);
-            assert_eq!(metrics.count(Event::OpaqueRelayBodyFailed), 1);
-        }
-
-        #[test]
         fn integrity_diagnostics_have_fixed_names_and_wrapping_sharded_counts() {
             let workers = Metrics::for_workers(2).unwrap();
             let events = [
@@ -1892,14 +1841,16 @@ mod tests {
             let staging = |entries, bytes, counter| flow_control::PoolStats {
                 entries,
                 bytes,
+                in_use: 7,
                 target: 3,
-                max_depth: 8,
+                cold: 9,
                 hits: counter,
                 misses: counter + 1,
+                cold_hits: counter + 5,
                 rejects: counter + 2,
                 trimmed: counter + 3,
-                constrained: false,
                 unpooled: counter + 4,
+                ..Default::default()
             };
             metrics[0].observe_staging_pool(WorkerId(3), staging(2, 4096, 5));
             metrics[1].observe_staging_pool(WorkerId(4), staging(1, 1024, 10));
@@ -1936,6 +1887,11 @@ mod tests {
                 "racer_worker_staging_pool_bytes{worker=\"3\"} 4096\n".to_string(),
                 "racer_worker_staging_pool_bytes{worker=\"4\"} 1024\n".to_string(),
                 "racer_buffer_pool_bytes 12288\n".to_string(),
+                "racer_buffer_pool_entries 0\n".to_string(),
+                "racer_buffer_pool_in_use_bytes 14\n".to_string(),
+                "racer_buffer_pool_cold_bytes 18\n".to_string(),
+                "# TYPE racer_buffer_pool_cold_hits_total counter\nracer_buffer_pool_cold_hits_total 310\n"
+                    .to_string(),
                 "# TYPE racer_buffer_pool_misses_total counter\nracer_buffer_pool_misses_total 302\n"
                     .to_string(),
                 "racer_buffer_pool_rejects_total 304\n".to_string(),
@@ -1949,8 +1905,8 @@ mod tests {
             }
             assert!(!output.contains("recycler"));
             // Series a family does not track are not exported.
-            assert!(!output.contains("racer_buffer_pool_entries"));
             assert!(!output.contains("racer_staging_pool_unpooled_total"));
+            assert!(!output.contains("racer_staging_pool_cold"));
             assert_eq!(
                 output
                     .lines()
@@ -2216,8 +2172,6 @@ mod tests {
                     line.contains('{')
                         && !line.starts_with("racer_gpu_read_requests_total{")
                         && !line.starts_with("racer_rdma_link_breaks_total{")
-                        && !line.starts_with("racer_rdma_breaker_trips_total{")
-                        && !line.starts_with("racer_rdma_breaker_soft_failures_total{")
                         && !line.starts_with("racer_peer_connection_closes_total{")
                         && !line.starts_with("racer_rdma_link_setups_total{")
                         && !line.starts_with("racer_rdma_plan_http_total{")

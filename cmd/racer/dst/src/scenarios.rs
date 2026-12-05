@@ -219,7 +219,6 @@ pub fn range_deadline() -> Scenario {
     const NODES: u32 = 32;
     let range = Some(RangeRead {
         window_pages: 4,
-        spill: 4,
         leased: true,
     });
     let spec = ModelSpec {
@@ -238,14 +237,13 @@ pub fn range_deadline() -> Scenario {
 }
 
 /// Range reads through `ReadWindow`: 32 nodes read one
-/// cold object as a range through windows of 4 pages with 4 spill pages, then read it again
+/// cold object as a range through windows of 4 pages, then read it again
 /// 1 s later from their local copies. Every page is delivered in order, origin traffic stays
 /// per owner, and the second pass reads from disk.
 pub fn range_readers() -> Scenario {
     const NODES: u32 = 32;
     let range = Some(RangeRead {
         window_pages: 4,
-        spill: 4,
         leased: true,
     });
     let spec = ModelSpec {
@@ -334,7 +332,6 @@ pub fn faults() -> Scenario {
     const NODES: u32 = 32;
     let range = Some(RangeRead {
         window_pages: 4,
-        spill: 0,
         leased: false,
     });
     let spec = ModelSpec {
@@ -1019,6 +1016,13 @@ pub fn catalog() -> Vec<Scenario> {
             .nodes(3)
             .sites(2)
             .roles(|env| lane_pair(env, 6))
+            // Drawn crashes start before 9 s, so the last restart still leaves
+            // a second to finish: six rounds of a 1-6 ms sleep plus at worst
+            // 15x disk operations and a 20% slow clock need well under 100 ms
+            // (`fixture::lane_pair`). With faults up to 10 s a crash at 9.99 s
+            // leaves the restarted writer mid-round at the end, which
+            // `expect_quiescent` reports as unfinished work.
+            .fault_window(9 * SECONDS)
             .fault(
                 3 * MILLIS,
                 Fault::ClockSkew {

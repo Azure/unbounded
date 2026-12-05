@@ -1,8 +1,9 @@
-//! Sparse file or device storage and completion-owned direct I/O.
+//! Preallocated file or device storage and completion-owned direct I/O.
 //!
 //! Startup is blocking and belongs outside the latency-sensitive worker path.
-//! Capacity bounds logical addresses, not reserved physical space: writes can
-//! still fail with ENOSPC. Recycling never truncates or erases disk bytes.
+//! New files reserve their blocks with `fallocate`; where that fails they stay
+//! sparse, and writes can still fail with ENOSPC. Recycling never truncates or
+//! erases disk bytes.
 //! Parent directories must be trusted against hostile rename and unlink, even
 //! though descriptor-relative traversal rejects symlinks and parent components.
 use crate::segments::TableIdentity;
@@ -73,7 +74,7 @@ pub struct Slab<C: Charge> {
 
     writes: Rc<WriteState>,
 
-    idle_buffer: Rc<RefCell<crate::BufferPool<C>>>,
+    idle_buffer: Rc<crate::StagingPool<C>>,
 }
 
 impl<C: Charge> Slab<C> {
@@ -93,7 +94,7 @@ impl<C: Charge> Slab<C> {
             sim: RefCell::new(None),
             opened: RefCell::new(None),
             writes: Rc::new(WriteState::default()),
-            idle_buffer: Rc::new(RefCell::new(crate::BufferPool::default())),
+            idle_buffer: Rc::new(crate::StagingPool::default()),
         }
     }
 
@@ -252,8 +253,10 @@ impl<C: Charge> Slab<C> {
         idle.iter().map(|b| b.allocation().layout.size()).sum()
     }
 
-    /// Run demand maintenance at `now`, freeing idle entries the controller
-    /// releases oldest first. Returns released bytes; O(1) between windows.
+    /// Run demand maintenance at `now`, freeing whole idle entries the
+    /// controller releases, oldest first, or every idle entry under critical
+    /// pressure. Without pressure an entry stays while freeing it would leave
+    /// less than the target. Returns released bytes.
     pub fn maintain_idle(&self, now: std::time::Instant) -> usize {
         let Ok(mut pool) = self.idle_buffer.try_borrow_mut() else {
             return 0;
@@ -263,9 +266,11 @@ impl<C: Charge> Slab<C> {
         released.iter().map(|b| b.allocation().layout.size()).sum()
     }
 
-    /// Hold the idle pool at its minimum depth and refuse returns while constrained.
-    pub fn constrain_idle(&self, constrained: bool) {
-        self.idle_buffer.borrow_mut().set_constrained(constrained);
+    /// Apply memory pressure to the idle pool. Elevated pressure keeps only
+    /// what the controller still targets, critical pressure keeps no returns,
+    /// and maintenance releases the rest, or all idle entries when critical.
+    pub fn set_idle_pressure(&self, pressure: crate::Pressure) {
+        self.idle_buffer.borrow_mut().set_pressure(pressure);
     }
 
     /// Current idle pool size, target, and cumulative counters.
@@ -514,9 +519,8 @@ impl<C: Charge> Slab<C> {
             size = 0;
         }
         let geometry = self.validate_layout(a, size)?;
-        if size == 0 {
-            file.set_len(self.capacity_bytes)
-                .map_err(|e| system_error("ftruncate", e))?;
+        if size == 0 || size == self.capacity_bytes {
+            preallocate(&file, path, self.capacity_bytes, size == 0)?;
         }
         self.publish(file.into(), geometry);
         Ok(a)
@@ -1120,6 +1124,34 @@ fn validate_file(mode: u32, owner: u32, expected_owner: u32, links: u64) -> Resu
         return Err(Error::InvalidConfiguration);
     }
     Ok(())
+}
+
+/// Extend a slab file to `bytes`, reserving its blocks so a full filesystem
+/// shows up now rather than as failed cache writes later. Filling the holes of
+/// an existing file keeps its data. A filesystem without `fallocate` support,
+/// or without room, keeps a sparse file; a new file that failed part way is
+/// truncated first so it does not keep the blocks it took.
+fn preallocate(file: &File, path: &Path, bytes: u64, new: bool) -> Result<()> {
+    static UNSUPPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let length = libc::off_t::try_from(bytes).map_err(|_| Error::InvalidConfiguration)?;
+    // SAFETY: fallocate synchronously borrows this live descriptor.
+    if unsafe { libc::fallocate(file.as_raw_fd(), 0, 0, length) } == 0 {
+        return Ok(());
+    }
+    let error = std::io::Error::last_os_error();
+    if error.raw_os_error() != Some(libc::EOPNOTSUPP) {
+        eprintln!(
+            "racer: cannot preallocate slab {}: {error}; it stays sparse and writes may fail when the filesystem fills",
+            path.display()
+        );
+    } else if !UNSUPPORTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        eprintln!("racer: slab filesystem does not support fallocate; slab files stay sparse");
+    }
+    if new {
+        file.set_len(0).map_err(|e| system_error("ftruncate", e))?;
+    }
+    file.set_len(bytes)
+        .map_err(|e| system_error("ftruncate", e))
 }
 
 /// Resolve each directory relative to its already-open predecessor. Unlike
@@ -1758,9 +1790,24 @@ mod tests {
         segments.recycle(SegmentId(0)).unwrap();
     }
 
-    /// The live descriptor is direct, sparse, exclusively locked, and aligned.
     #[test]
-    fn real_file_is_direct_aligned_and_sparse_without_reactor() {
+    fn preallocation_falls_back_to_a_sparse_file_and_reports_truncate_failures() {
+        let directory = Directory::new();
+        let path = directory.0.join("preallocated.dat");
+        let file = File::create(&path).unwrap();
+        preallocate(&file, &path, 1 << 20, true).unwrap();
+        assert_eq!(file.metadata().unwrap().len(), 1 << 20);
+        assert!(file.metadata().unwrap().blocks() * 512 >= 1 << 20);
+        // Neither fallocate nor ftruncate can extend a read-only descriptor.
+        let read_only = File::open(&path).unwrap();
+        assert!(preallocate(&read_only, &path, 2 << 20, false).is_err());
+        assert_eq!(read_only.metadata().unwrap().len(), 1 << 20);
+        assert!(preallocate(&file, &path, u64::MAX, true).is_err());
+    }
+
+    /// The live descriptor is direct, preallocated, exclusively locked, and aligned.
+    #[test]
+    fn real_file_is_direct_aligned_and_preallocated_without_reactor() {
         let directory = Directory::new();
         let path = directory.0.join("caller-chosen.dat");
         let make = || Slab::<()>::new(path.clone(), 64 * 1024 * 1024, 32 * 1024 * 1024, 1024);
@@ -1772,7 +1819,7 @@ mod tests {
         };
         let stat = std::fs::metadata(&path).unwrap();
         assert_eq!(stat.len(), slabs.capacity_bytes());
-        assert!(stat.blocks() * 512 < stat.len());
+        assert!(stat.blocks() * 512 >= stat.len());
         let opened = slabs.opened.borrow();
         let OpenBacking::File(file) = &opened.as_ref().unwrap().backing else {
             unreachable!()

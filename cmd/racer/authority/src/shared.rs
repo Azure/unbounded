@@ -79,6 +79,8 @@ pub struct PrimaryView {
     pub claim_window: u64,
     /// Control endpoint and pinned certificate of the primary.
     pub endpoint: Option<(String, Vec<u8>)>,
+    /// The holder reads `capacity_bytes` in Pod reports.
+    pub reads_capacity: bool,
 }
 
 /// Shared runtime state.

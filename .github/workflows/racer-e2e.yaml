@@ -12,16 +12,15 @@ on:
       - api/racer/**
       - cmd/racer/**
       - cmd/racer-object/**
-      - internal/racer/**
+      - cmd/unbounded-operator/internal/racer/**
       - internal/racerobject/**
-      - internal/operator/components/racer/**
+      - cmd/unbounded-operator/internal/components/racer/**
       - pkg/racersdk/**
       - deploy/racer/**
       - images/racer/**
       - images/racer-object/**
       - cmd/gantry/**
-      - internal/gantry/**
-      - internal/operator/components/gantry/**
+      - cmd/unbounded-operator/internal/components/gantry/**
       - deploy/gantry/**
       - images/gantry/**
       - e2e/racer/**
@@ -41,16 +40,15 @@ on:
       - api/racer/**
       - cmd/racer/**
       - cmd/racer-object/**
-      - internal/racer/**
+      - cmd/unbounded-operator/internal/racer/**
       - internal/racerobject/**
-      - internal/operator/components/racer/**
+      - cmd/unbounded-operator/internal/components/racer/**
       - pkg/racersdk/**
       - deploy/racer/**
       - images/racer/**
       - images/racer-object/**
       - cmd/gantry/**
-      - internal/gantry/**
-      - internal/operator/components/gantry/**
+      - cmd/unbounded-operator/internal/components/gantry/**
       - deploy/gantry/**
       - images/gantry/**
       - e2e/racer/**

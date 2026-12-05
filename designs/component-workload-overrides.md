@@ -70,8 +70,8 @@ Every item is a field inside a `Deployment` or `DaemonSet` the operator already
 emits. None of them requires creating, renaming, or deleting an object. That
 observation shapes the entire design.
 
-Because the operator applies with server-side apply and `ForceOwnership`
-(`internal/operator/component/env.go:242`), there is no workaround. A
+Because the operator applies with server-side apply and forces ownership,
+there is no workaround. A
 `kubectl edit` on a managed workload is reverted on the next reconcile, and a
 GitOps controller managing the same object will fight the operator indefinitely.
 Users currently have no supported and no unsupported path.
@@ -151,7 +151,7 @@ Also not supported:
   the operator does emit, and resolves, merges and fails exactly like an entry
   targeting it.
 - Patching the operator's own Deployment, which is applied by
-  `cmd/kubectl-unbounded/app/install.go` under a different field manager and is
+  `kubectl unbounded install` under a different field manager and is
   not operator-managed.
 - Replacing the build-time `render-manifests` templating in `deploy/`. That
   remains how defaults are authored.
@@ -161,7 +161,7 @@ Also not supported:
 Five properties of the existing operator bound what any solution can look like.
 
 **3.1 One server-side-apply chokepoint.** Every object the operator writes goes
-through `Env.ApplyObject` (`internal/operator/component/env.go:240`) with field
+through a single apply function with field
 manager `unbounded-operator` and `client.ForceOwnership`. The YAML-driven
 components reach it via `applyManifestData` (`env.go:202-237`); `metalman`
 calls it directly (`metalman.go:49`). It is the only point both paths share.
@@ -173,19 +173,19 @@ mutation of its output.
 **3.3 Version lockstep is an explicit invariant.** Component images resolve as
 `<ImageRegistry>/<repository>:<ImageTag>` (`env.go:83`) where `ImageTag` is the
 operator's own compiled version (`cmd/unbounded-operator/main.go:207`).
-`internal/operator/manifests_guard_test.go` enforces that no embedded manifest
+An operator test enforces that no embedded manifest
 carries a floating tag. Any mechanism that can set an image is an opt-out from
 this invariant and must be treated as such.
 
 **3.4 The operator does not prune.** Nothing reconciles away an object the
 operator has stopped emitting. Cluster singletons are deliberately retained even
-when no Sites remain (`internal/operator/components/machina/machina.go`). A mechanism that can rename or
+when no Sites remain. A mechanism that can rename or
 add resources therefore creates permanently orphaned objects.
 
 **3.5 Two different component scopes.** `net` and `machina` are required cluster
 singletons whenever at least one Site exists. `gantry` is a cluster singleton
-whose enablement is resolved as "any Site enables it"
-(`internal/operator/components/gantry/gantry.go`). `metalman` is per-Site,
+whose enablement is resolved as "any Site enables it".
+`metalman` is per-Site,
 producing objects named from the Site (`metalman.go:100`). Any
 configuration surface hung off an individual Site is ambiguous for the
 singletons.
@@ -201,7 +201,7 @@ YAML layer would not apply to `metalman`.
 `apiVersion` and `kind` (`env.go:241`) and performs no kind assertion. The
 operator's ClusterRole grants `escalate` and `bind` on `roles`, `rolebindings`,
 `clusterroles`, and `clusterrolebindings`
-(`deploy/unbounded-operator/02-rbac.yaml.tmpl:60-66`), deliberately, so it can
+(`deploy/unbounded-operator/chart/templates/02-rbac.yaml:85-92`), deliberately, so it can
 install component RBAC granting permissions it does not itself hold. Any
 mechanism that can influence the GVK of an applied object can therefore mint a
 cluster-admin binding. GVK containment is not optional.
@@ -328,7 +328,7 @@ not named `unbounded-net-serving-ca`. It cannot create the overrides ConfigMap.
 one ConfigMap API call in the entire codebase:
 
 ```
-cmd/machina/machina/controller/cluster_info.go:63
+cmd/machina/internal/controller/cluster_info.go:63
     k.CoreV1().ConfigMaps(metav1.NamespacePublic).Get(ctx, "kube-root-ca.crt", ...)
 ```
 
@@ -441,7 +441,7 @@ Neither is attractive.
 **Error attribution.** A failed `krusty` build yields a string. Turning that into
 a per-component Site condition that tells a user which entry was wrong is
 awkward, and the operator's status model
-(`internal/operator/component/result.go`) is built around per-component
+is built around per-component
 attribution.
 
 Adopting it would also promote `sigs.k8s.io/kustomize/api` from a transitive
@@ -1133,7 +1133,7 @@ Dropping the operations instead leaves those workloads exactly as they are. The
 cluster holds the last good state because the operator does not write, which
 makes the behavior **restart-safe by construction**. This matters concretely:
 the operator runs `replicas: 1` with `strategy: Recreate`
-(`deploy/unbounded-operator/04-deployment.yaml.tmpl:13-16`), so it restarts on
+(`deploy/unbounded-operator/chart/templates/04-deployment.yaml:11-13`), so it restarts on
 every upgrade. An earlier revision cached last-known-good in memory, which that
 restart discards; the next apply would then have stripped every override. There
 is now no in-memory state to lose.
@@ -1780,7 +1780,7 @@ images survive upgrades indefinitely and are the most likely cause of an install
 that behaves unlike its reported version.
 
 The operator restarts on every upgrade: it runs `replicas: 1` with
-`strategy: Recreate` (`deploy/unbounded-operator/04-deployment.yaml.tmpl:13-16`).
+`strategy: Recreate` (`deploy/unbounded-operator/chart/templates/04-deployment.yaml:11-13`).
 Because the failure model holds no in-memory state
 ([§9.3](#93-invalid-overrides-skip-they-do-not-revert)), that restart changes
 nothing about override behavior.
@@ -2009,10 +2009,10 @@ misreport.
 
 **Integration (real API server, kind).** There is no envtest in this repository
 and adding it would introduce a second real-API-server mechanism alongside the
-kind harness `e2e/operator/` already provides, so this coverage extends that
+operator's existing kind e2e harness, so this coverage extends that
 suite instead. It is guarded by `//go:build e2e` and runs in CI through the
 existing `operator-e2e-kind` workflow, whose path filters already cover
-`internal/operator` and `e2e/operator`.
+the operator.
 
 **It drives the real `SiteReconciler`.** The first implementation rebuilt a
 simplified copy of the reconcile pass, which meant the parts most likely to be
@@ -2044,7 +2044,7 @@ are real apiserver behavior:
 - The namespace is created by the operator rather than by the test, so every
   case above also depends on there being exactly one owner for it.
 
-**End to end (`e2e/operator/`).** A resources override rolls the target
+**End to end (kind).** A resources override rolls the target
 DaemonSet; removing it reverts; an image override sets `version-drift` and moves
 `SiteStatus.Overrides.Phase`.
 

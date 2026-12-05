@@ -602,38 +602,6 @@ impl Handle {
         std::io::Read::read_exact(&mut *input, &mut bytes[..count])?;
         Ok(count)
     }
-
-    /// Moves pipe bytes to a stream, consuming only the successfully sent prefix.
-    pub fn splice(&self, socket: &Handle, count: usize) -> io::Result<usize> {
-        let count = count.min(self.sim.0.borrow_mut().transfer_limit("splice")?);
-        if !Rc::ptr_eq(&self.sim.0, &socket.sim.0) {
-            return Err(errno(libc::EXDEV));
-        }
-        let bytes = {
-            let w = self.sim.0.borrow();
-            let Some(Resource::Pipe {
-                bytes,
-                write: false,
-                ..
-            }) = w.resources.get(&self.id)
-            else {
-                return Err(errno(libc::EBADF));
-            };
-            bytes.clone()
-        };
-        let mut input = bytes.borrow_mut();
-        if count != 0 && input.is_empty() {
-            let w = self.sim.0.borrow();
-            if w.pipe_endpoint_open(&bytes, true) {
-                return Err(errno(libc::EAGAIN));
-            }
-            return Ok(0);
-        }
-        let count = count.min(input.len());
-        let sent = socket.send(&input.make_contiguous()[..count])?;
-        input.drain(..sent);
-        Ok(sent)
-    }
 }
 
 impl World {

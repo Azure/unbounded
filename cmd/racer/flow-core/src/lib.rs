@@ -2,7 +2,7 @@
 //! endpoint circuits, hedges, FIFO bookkeeping, progress prediction, and subscription fanout.
 //!
 //! `racer-core` re-exports this crate as `racer_core::flow`; `flow-control` re-exports it and adds
-//! the IO-bound parts (charged buffers, quotas over `page-alloc`, kernel pipes).
+//! the IO-bound parts (charged buffers and quotas over `page-alloc`).
 //!
 //! The purity fence (`hack/scripts/racer-purity-graph.py`, `core/tests/purity.rs`) forbids pure
 //! crates such as `racer-core` from depending on IO crates such as `flow-control`, so these shared
@@ -35,7 +35,7 @@ pub use admission::{
     Outcome as AdaptiveOutcome, Permit as AdaptivePermit, Probe,
 };
 
-/// Admission and pipe-creation failures, independent of application error policy.
+/// Admission failures, independent of application error policy.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
     /// The requested geometry or state transition is invalid.
@@ -47,7 +47,7 @@ pub enum Error {
     /// Admission has stopped or its shared state is unavailable.
     Unavailable,
 
-    /// A kernel pipe operation failed during creation.
+    /// An I/O operation failed.
     Io,
 }
 

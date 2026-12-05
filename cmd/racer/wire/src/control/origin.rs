@@ -1,15 +1,13 @@
 //! Native object origin definitions carried in cache publications.
 //!
-//! `AzureContainerUrl` is a port of the Go `ParseAzureContainerURL` and
-//! `ValidateAzureAccountURL` checks in `internal/racerobject`. The credential
-//! check is split out: `OriginDefinition::validate` requires HTTPS for every
-//! credential other than `Anonymous`.
+//! `AzureContainerUrl` checks only the URL. `OriginDefinition::validate` checks
+//! the credential, requiring HTTPS for every credential other than `Anonymous`.
 
 use crate::control::{Error, Result};
 use std::time::Duration;
 
 /// Default for `OriginDefinition::metadata_ttl`.
-pub const DEFAULT_ORIGIN_METADATA_TTL: Duration = Duration::from_secs(30);
+pub const DEFAULT_ORIGIN_METADATA_TTL: Duration = Duration::from_secs(3600);
 
 /// Default for `OriginDefinition::request_timeout`.
 pub const DEFAULT_ORIGIN_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
@@ -29,7 +27,17 @@ pub struct OriginDefinition {
     pub azure: AzureOriginDefinition,
 
     /// How long object metadata is reused before revalidation. Millisecond precision.
+    ///
+    /// Ignored when `metadata_immutable` is set.
     pub metadata_ttl: Duration,
+
+    /// Reuse object metadata until the cache drops it instead of revalidating it
+    /// every `metadata_ttl`.
+    ///
+    /// Only for origins whose objects are immutable. Pages are keyed by version,
+    /// so metadata that outlives a content change keeps serving the old version
+    /// and reads fail with `VersionUnavailable` instead of mixing versions.
+    pub metadata_immutable: bool,
 
     /// Bound on each upstream request. Positive, millisecond precision.
     pub request_timeout: Duration,
@@ -184,9 +192,9 @@ struct Account<'a> {
     segment: Option<&'a str>,
 }
 
-/// Validate the part of an account URL after `scheme://`, mirroring Go's
-/// `ValidateAzureAccountURL`: a host with an optional port, then at most one
-/// simple path segment with an optional trailing slash.
+/// Validate the part of an account URL after `scheme://`: a host with an
+/// optional port, then at most one simple path segment with an optional
+/// trailing slash.
 fn parse_account(rest: &str) -> Result<Account<'_>> {
     let invalid = Err(Error::InvalidRequest);
     let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
@@ -204,7 +212,7 @@ fn parse_account(rest: &str) -> Result<Account<'_>> {
         let Some((host, after)) = bracketed.split_once(']') else {
             return invalid;
         };
-        // Stricter than Go: only IPv6 literals belong in brackets.
+        // Only IPv6 literals belong in brackets.
         if host.parse::<std::net::Ipv6Addr>().is_err() {
             return invalid;
         }
@@ -292,6 +300,7 @@ impl OriginDefinition {
                 credential,
             },
             metadata_ttl: DEFAULT_ORIGIN_METADATA_TTL,
+            metadata_immutable: false,
             request_timeout: DEFAULT_ORIGIN_REQUEST_TIMEOUT,
             max_concurrent_requests: DEFAULT_ORIGIN_MAX_CONCURRENT_REQUESTS,
         }
@@ -321,7 +330,7 @@ impl OriginDefinition {
 mod tests {
     use super::*;
 
-    /// Go-compatible account validation for tests, with "default" requiring HTTPS.
+    /// Account validation for tests, with "default" requiring HTTPS.
     fn account(value: &str, credential: &str) -> Result<()> {
         if credential != "default" && credential != "anonymous" {
             return Err(Error::InvalidRequest);
@@ -352,7 +361,6 @@ mod tests {
         Ok((account.into(), url.container().into()))
     }
 
-    /// Port of Go TestParseAzureContainerURL.
     #[test]
     fn parse_container_url() {
         let a63 = "a".repeat(63);
@@ -436,7 +444,6 @@ mod tests {
         assert!(container("https://host/models", "workload").is_err());
     }
 
-    /// Port of Go TestAzureAccountURLValidation.
     #[test]
     fn account_url_validation() {
         for value in [

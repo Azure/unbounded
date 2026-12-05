@@ -518,12 +518,22 @@ fn cold_start_elects_commits_serves_and_fails_closed() {
         assert_eq!(status, 409);
     });
 
-    // A report reaches this Pod's annotation and the next publication.
-    w.authority_mut(2).report(9, vec![]).unwrap();
+    // A report reaches this Pod's annotation and the next publication. The
+    // primary reads capacity, so the report carries it. The other Pod
+    // reports no capacity, so the NIC is what changes the publication.
+    let nic = wire::RailMapping {
+        device: "mlx5_0".into(),
+        port: 1,
+        rail: wire::RailId(0),
+        gid: None,
+        numa_node: None,
+    };
+    w.authority_mut(2).report(9, vec![nic]).unwrap();
     let pod = format!("/api/v1/namespaces/{NS}/pods/p2");
     assert!(w.run_until(Duration::from_secs(30), |w| {
         let pod = w.api.object(&pod).unwrap();
-        str_at(&pod, &["metadata", "annotations", annotations::REPORT]).contains("\"shares\":9")
+        str_at(&pod, &["metadata", "annotations", annotations::REPORT])
+            .contains("\"capacity_bytes\":9")
     }));
     assert!(w.run_until(Duration::from_secs(60), |w| {
         w.authority(1).diagnostics().sequence >= 2 && w.authority(2).diagnostics().sequence >= 2
@@ -768,8 +778,10 @@ fn racing_primaries_are_fenced_by_term_and_resource_version() {
 #[test]
 fn three_authorities_elect_one_primary_and_publish_on_one_thread() {
     let mut w = World::new(3);
+    // Automatic seats would run two for three members.
     for i in 1..=3 {
-        w.start(i);
+        let c = fixed(&w, i, 3);
+        w.start_with(i, c);
     }
     assert!(w.run_until(Duration::from_secs(120), |w| {
         w.primary_pods().len() == 1 && (1..=3).all(|i| w.ready(i) && w.endpoints(i) == 3)

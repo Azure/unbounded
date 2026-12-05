@@ -40,7 +40,7 @@ type ClientConfig struct {
 	MaxConnections int
 	// PageCredits is how many pages Racer may send ahead of the reader on
 	// each [Client.Get]. Racer's fetch window for a read is the smaller of
-	// this and its RACER_RANGE_WINDOW_PAGES, so it bounds single-read
+	// this and the dataplane's own range window, so it bounds single-read
 	// throughput. Zero means 2; the maximum is 64. Each credit lets Racer hold
 	// one more 16 MiB page for the read.
 	PageCredits int

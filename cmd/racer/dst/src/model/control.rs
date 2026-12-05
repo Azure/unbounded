@@ -176,6 +176,8 @@ pub struct Settings {
     /// Duration of a seat follower's state read; it answers the state as of
     /// its start, so a commit during the read is not in it.
     pub follow_read_ns: Nanos,
+    /// `RACER_CONTROL_SEATS`.
+    pub seats: SeatPolicy,
 }
 
 /// How seats authorize an enrolling client's bearer token.
@@ -213,6 +215,7 @@ impl Default for Settings {
             auth_burst: limits::AUTH_API_BURST,
             report_at_start: false,
             follow_read_ns: 20 * MILLIS,
+            seats: SeatPolicy::Auto,
         }
     }
 }
@@ -263,6 +266,12 @@ impl Settings {
                 "converge_ns" => self.converge_ns = u()?,
                 "node_monitor_grace_ns" => self.node_monitor_grace_ns = u()?,
                 "follow_read_ns" => self.follow_read_ns = u()?,
+                "seats" => {
+                    self.seats = match u()? {
+                        n @ 1..=16 => SeatPolicy::Fixed(n as usize),
+                        _ => return Err(format!("control.{k}: expected 1 to 16")),
+                    }
+                }
                 "auth" => {
                     self.auth = match v.as_str() {
                         Some("legacy") => AuthModel::Legacy,
@@ -1797,7 +1806,10 @@ impl ControlSim {
                 primary_changed_at: self.view_changed_at,
                 node: &node,
                 pod_uid: &uid,
-                initial_seats: limits::MIN_AUTO_SEATS,
+                initial_seats: match self.settings.seats {
+                    SeatPolicy::Fixed(n) => n,
+                    SeatPolicy::Auto => limits::MIN_AUTO_SEATS,
+                },
             },
             now,
             &mut self.rng,
@@ -1863,7 +1875,9 @@ impl ControlSim {
             .then(|| self.committed.as_ref().map(|r| r.sequence))
             .flatten();
         let inputs = rules::RenewInputs::from_view(
-            &self.view,
+            self.view
+                .live(self.view_changed_at, now)
+                .then_some(&self.view),
             index as usize,
             &format!("n{pod}"),
             p.primary.is_some(),
@@ -2144,7 +2158,7 @@ impl ControlSim {
             &PassInputs {
                 cluster: &self.cluster,
                 pod_uid: &uuid(u64::from(pod), 1),
-                seats: SeatPolicy::Auto,
+                seats: self.settings.seats,
                 peer_port: 8082,
                 policy: &self.policy,
                 inventory: &self.inventory,
@@ -2706,7 +2720,8 @@ mod tests {
     #[test]
     fn cached_authorization_cuts_api_calls_and_429s() {
         let storm = |auth: &str| {
-            let o = json!({"api_qps": 300.0, "api_burst": 300.0, "auth": auth});
+            // Three seats, so the comparison does not depend on seat sizing.
+            let o = json!({"api_qps": 300.0, "api_burst": 300.0, "auth": auth, "seats": 3});
             let r = tuned("enrollment-storm", 3000, 400, 1, o);
             assert_clean(&r);
             assert_eq!(r["control"]["enrolled"], 3000, "{auth}");
@@ -3022,12 +3037,12 @@ mod tests {
         assert!(sim.primary.holder.is_some());
         assert_eq!(
             holders(&sim).iter().flatten().count(),
-            3,
+            2,
             "{:?}",
             holders(&sim)
         );
         assert!(seq(&sim).is_some_and(|s| s >= 1));
-        assert_eq!(sim.ready_seats().count(), 3);
+        assert_eq!(sim.ready_seats().count(), 2);
         assert_eq!(sim.invariants.to_json()["hard_failures"], 0);
         assert!(r.get("ctl_client_replies") >= 50);
     }
@@ -3114,7 +3129,7 @@ mod tests {
         sim.advance_to(120 * S);
         assert_eq!(members(&sim), 0, "nobody serves yet");
         assert!(seq(&sim).is_some(), "an empty membership is published");
-        assert_eq!(sim.ready_seats().count(), 3);
+        assert_eq!(sim.ready_seats().count(), 2);
         assert!(sim.report_serving(0));
         assert!(!sim.report_serving(0), "reported once");
         // Woken by the watch: the first member joins after the debounce.

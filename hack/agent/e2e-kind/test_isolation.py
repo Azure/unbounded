@@ -53,7 +53,7 @@ class IsolationModeTests(unittest.TestCase):
     def test_the_strategy_follows_from_the_pair(self):
         """nspawn and container change in place in both directions; none has no
         slot, so every pair involving none is a reprovision
-        (pkg/agent/isolation/migrate.Plan). The harness does not choose it."""
+        (cmd/agent/internal/migrate.Plan). The harness does not choose it."""
         self.assertEqual(e2e.IN_PLACE_PAIRS, frozenset({("nspawn", "container"), ("container", "nspawn")}))
         for pair in (("nspawn", "container"), ("container", "nspawn")):
             self.assertEqual(e2e.expected_change_strategy(*pair), "inplace", pair)

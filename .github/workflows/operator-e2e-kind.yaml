@@ -6,13 +6,12 @@ name: unbounded-operator reaper e2e
 on:
   pull_request:
     paths:
-      - internal/operator/**
-      - internal/net/controller/**
+      - cmd/net/internal/controller/**
+      - cmd/net/nettest/**
       - cmd/unbounded-operator/**
       - deploy/unbounded-operator/**
       - deploy/machina/crd/**
       - deploy/net/crd/**
-      - e2e/operator/**
       - go.mod
       - go.sum
       - .github/workflows/operator-e2e-kind.yaml
@@ -23,13 +22,12 @@ on:
     # path-filtered with no branch filter, so it already covers release branches.
     branches: [main, release-*]
     paths:
-      - internal/operator/**
-      - internal/net/controller/**
+      - cmd/net/internal/controller/**
+      - cmd/net/nettest/**
       - cmd/unbounded-operator/**
       - deploy/unbounded-operator/**
       - deploy/machina/crd/**
       - deploy/net/crd/**
-      - e2e/operator/**
       - go.mod
       - go.sum
       - .github/workflows/operator-e2e-kind.yaml
@@ -88,7 +86,7 @@ jobs:
           docker info >/dev/null
 
       - name: Run operator reaper e2e
-        run: go test -tags=e2e -count=1 -timeout=900s -v ./e2e/operator/...
+        run: go test -tags=e2e -count=1 -timeout=900s -v ./cmd/unbounded-operator/e2e/...
 
       # Runs only when the steps above succeed; the action saves only on push.
       - name: Save Go build cache

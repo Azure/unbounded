@@ -40,6 +40,7 @@ pub mod remote;
 pub mod retention;
 pub mod runtime;
 pub mod security;
+pub mod sizing;
 pub mod store;
 pub mod telemetry;
 pub mod topology;

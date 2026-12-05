@@ -223,8 +223,7 @@ fn native_scope_within(scope: &RequestScope, limit: Duration) -> RequestScope {
     bounded
 }
 /// `scope` bounded by the RDMA page timeout of `links`, for one page's grant
-/// or write: past it the page goes over HTTP and the breaker counts a soft
-/// failure.
+/// or write: past it the page goes over HTTP.
 /// A native (RDMA) exchange the receiver granted: its binding, verified
 /// accept head, and grant. Dropped without [`Self::take`], it releases the
 /// grant, so a request that fails or answers over HTTP before
@@ -263,29 +262,11 @@ impl Drop for GrantRelease<'_> {
 fn page_scope(links: &crate::rdma::Links, scope: &RequestScope) -> RequestScope {
     native_scope_within(scope, links.page_timeout())
 }
-/// Feed the breaker a failed RDMA grant, write, or arrival whose page goes
-/// over HTTP instead. A page timeout is soft, running out of grant slots,
-/// flight room, or ciphertext budget is load, and any other error means the
-/// link is broken.
-fn trip_native(links: &crate::rdma::Links, peer: &NodeId, rail: RailId, error: Error, send: bool) {
-    links.breaker_trip(peer, rail, native_reason(links, error, send));
-}
-/// The breaker reason for a failed RDMA grant (`send` false) or write or
-/// arrival (`send` true), counting a page timeout.
-fn native_reason(
-    links: &crate::rdma::Links,
-    error: Error,
-    send: bool,
-) -> crate::rdma::breaker::TripReason {
-    use crate::rdma::breaker::TripReason;
-    match error {
-        Error::DeadlineExceeded => {
-            links.record_page_timeout();
-            TripReason::Timeout
-        }
-        Error::Overloaded | Error::FlightFull => TripReason::Load,
-        _ if send => TripReason::Send,
-        _ => TripReason::Grant,
+/// Count a failed RDMA grant, write, or arrival that ran out of the page
+/// timeout.
+fn count_page_timeout(links: &crate::rdma::Links, error: Error) {
+    if error == Error::DeadlineExceeded {
+        links.record_page_timeout();
     }
 }
 /// NUMA-`local` rails other than the chosen `rail` that a receiver may grant a
@@ -472,15 +453,6 @@ impl Transfers {
                 return Err(error);
             }
         };
-        // An open breaker sends the body over HTTP at once instead of
-        // writing over a link that recently failed.
-        if links.breaker_admit(peer, binding.rail) == crate::rdma::breaker::Admit::Http {
-            links.release(peer, &grant);
-            links.record_breaker_http();
-            return self
-                .send_fallback(connection, response, &binding, peer, previous, scope)
-                .await;
-        }
         // `Links::send` writes the page in place, or stages a copy without ODP.
         // The write gets the page timeout, not the whole request: a write the
         // link cannot finish by then goes over HTTP in this same exchange. The
@@ -493,7 +465,6 @@ impl Transfers {
         let sent = match sent {
             Ok(sent) => {
                 links.record_stage(Event::RdmaSendCount, Event::RdmaSendNs, sending);
-                links.breaker_success(peer, binding.rail);
                 sent
             }
             Err(error) => {
@@ -501,7 +472,7 @@ impl Transfers {
                 if !native_failure(error, scope) {
                     return Err(error);
                 }
-                trip_native(links, peer, binding.rail, error, true);
+                count_page_timeout(links, error);
                 return self
                     .send_fallback(connection, response, &binding, peer, previous, scope)
                     .await;
@@ -558,25 +529,13 @@ impl Transfers {
             .await?;
         Ok((written.lease, true))
     }
-    /// Feed the breaker the outcome of a page the sender reported written:
-    /// success closes a half-open breaker; a failed arrival while the request
-    /// is alive trips it.
-    fn native_outcome<T>(
-        &self,
-        peer: &NodeId,
-        rail: RailId,
-        outcome: &Result<T>,
-        scope: &RequestScope,
-    ) {
-        let Some(links) = &self.links else {
-            return;
-        };
-        match outcome {
-            Ok(_) => links.breaker_success(peer, rail),
-            Err(error) if native_failure(*error, scope) => {
-                trip_native(links, peer, rail, *error, true);
-            }
-            Err(_) => {}
+    /// Count a page the sender reported written whose arrival failed while
+    /// the request is alive.
+    fn native_outcome<T>(&self, outcome: &Result<T>, scope: &RequestScope) {
+        if let (Some(links), Err(error)) = (&self.links, outcome)
+            && native_failure(*error, scope)
+        {
+            count_page_timeout(links, *error);
         }
     }
     /// Whether a rail of this node has a landing buffer on GPU `ordinal`.
@@ -637,17 +596,7 @@ impl Transfers {
             rail
         };
         if links.ready(&peer, rail).is_none() {
-            // A link being torn down failed; the next one is probed before
-            // pages trust it again.
-            if matches!(links.state(&peer, rail), rdma_verbs::LinkState::Breaking) {
-                links.breaker_trip(&peer, rail, crate::rdma::breaker::TripReason::LinkDown);
-            }
             links.record_fallback_no_link();
-            return Ok(None);
-        }
-        if links.breaker_admit(&peer, rail) == crate::rdma::breaker::Admit::Http {
-            links.record_http_fallback();
-            links.record_breaker_http();
             return Ok(None);
         }
         let mut binding = Binding::request(
@@ -709,7 +658,6 @@ impl Transfers {
                 let spares = if landing.is_none() {
                     spare_rails(rail, &links.local_rails(&peer), |r| {
                         links.ready(&peer, r).is_some()
-                            && !links.breaker_open(&peer, r)
                             && crate::rdma::admits_rail(
                                 plan,
                                 membership,
@@ -763,7 +711,7 @@ impl Transfers {
                 }
                 GrantFailure::Fallback => {
                     links.record_fallback_grant(error);
-                    trip_native(links, &peer, rail, error, false);
+                    count_page_timeout(links, error);
                     return Ok(None);
                 }
                 GrantFailure::Fail => return Err(error),
@@ -872,7 +820,6 @@ impl Transfers {
         pending: PendingReceive,
         membership: &std::sync::Arc<crate::topology::Membership>,
         length: usize,
-        granted: std::time::Instant,
         scope: &RequestScope,
         watch: &CloseWatch,
     ) -> Result<RelayResponse> {
@@ -910,16 +857,6 @@ impl Transfers {
         if phase == Phase::Finish {
             if let Some(links) = &self.links {
                 links.record_http_fallback();
-                // An answer this slow most likely means the sender's write
-                // ran out of its page timeout: a soft failure, which trips
-                // only in a streak with no RDMA success in between.
-                if scope.clock().now().saturating_duration_since(granted) >= links.page_timeout() {
-                    links.breaker_trip(
-                        verified.peer.node(),
-                        binding.rail,
-                        crate::rdma::breaker::TripReason::SlowFallback,
-                    );
-                }
             }
             // The owner keeps the tag until the sender's release arrives.
             drop(pending);
@@ -940,7 +877,7 @@ impl Transfers {
             let landed = pending
                 .finish_landed(&verified, &envelope, &native_scope(scope))
                 .await;
-            self.native_outcome(verified.peer.node(), binding.rail, &landed, scope);
+            self.native_outcome(&landed, scope);
             let landed = landed?;
             #[cfg(test)]
             self.native_completions
@@ -999,7 +936,7 @@ impl Transfers {
                 &native_scope(scope),
             )
             .await;
-        self.native_outcome(verified.peer.node(), binding.rail, &page, scope);
+        self.native_outcome(&page, scope);
         let page = page?;
         #[cfg(test)]
         self.native_completions
@@ -1186,10 +1123,7 @@ pub(crate) async fn link_exchange(
             attempt.decline();
             crate::rdma::SetupOutcome::Declined
         }
-        Err(_) => {
-            links.breaker_trip(peer, rail, crate::rdma::breaker::TripReason::Setup);
-            crate::rdma::SetupOutcome::Failed
-        }
+        Err(_) => crate::rdma::SetupOutcome::Failed,
     };
     links.record_setup(outcome);
     result
@@ -1544,39 +1478,23 @@ pub struct LandedResponse {
     pub landed: crate::gpu::LandedCiphertext,
 }
 
-/// Internal transport result: native delivery stays materialized; HTTP relay
-/// delivery owns an unfinished connection and its exact opaque body framing.
+/// Internal transport result: a complete response, or a page landed in GPU memory.
 ///
-/// The type parameters carry the proof state: the transport returns signed,
+/// The type parameter carries the proof state: the transport returns signed,
 /// unverified owners, and the requester converts them exactly once into
 /// [`VerifiedExchange`] so no later stage verifies the same envelope again.
 #[allow(clippy::large_enum_variant)] // Keep completed delivery inline without another allocation.
-pub enum RelayResponse<C = SignedResponse, A = crate::peer::forwarding::ForwardedHead> {
+pub enum RelayResponse<C = SignedResponse> {
     Complete(C),
 
     /// A page in a GPU landing buffer. Only a requester that asked for
     /// landing gets this, and only that requester's sealed read uses it.
     /// The transport verifies it against the request binding before returning.
     Landed(Box<LandedResponse>),
-
-    Http {
-        authentication: A,
-
-        connection: Box<crate::http::ConnectionLease>,
-
-        length: usize,
-
-        /// Links to charge one overflow page once the opaque body is
-        /// relayed in full, set only when this hop is an overflow edge.
-        overflow: Option<Rc<crate::rdma::Links>>,
-    },
 }
 
 /// An exchange whose response proofs were verified once against the request binding.
-pub type VerifiedExchange = RelayResponse<
-    crate::peer::forwarding::VerifiedResponse,
-    crate::peer::forwarding::VerifiedOpaque,
->;
+pub type VerifiedExchange = RelayResponse<crate::peer::forwarding::VerifiedResponse>;
 
 /// Whether the hop from `local` to `peer` carries `operation` over HTTP only
 /// because the edge is an overflow edge (see [`crate::rdma::is_overflow`]).
@@ -1622,7 +1540,6 @@ pub(crate) fn record_overflow(overflow: Option<&crate::rdma::Links>, delivered: 
 }
 
 pub struct Transfers {
-    receive_gate: Option<Arc<super::receive::Gate>>,
     reclaim: Option<Rc<ReclaimCiphertext>>,
     signatures: Rc<crate::peer::protocol::Signatures>,
     #[cfg(test)]
@@ -1656,7 +1573,6 @@ impl Transfers {
     ) -> Self {
         Self {
             reclaim: None,
-            receive_gate: None,
             signatures,
             #[cfg(test)]
             native_completions: std::cell::Cell::new(0),
@@ -1685,34 +1601,6 @@ impl Transfers {
     pub fn with_links(mut self, links: Rc<crate::rdma::Links>) -> Self {
         self.links = Some(links);
         self
-    }
-    pub(crate) fn with_receive_gate(mut self, gate: Arc<super::receive::Gate>) -> Self {
-        self.receive_gate = Some(gate);
-        self
-    }
-    pub(crate) async fn admit_receive(
-        &self,
-        request: &super::protocol::PeerRequest,
-        scope: &RequestScope,
-    ) -> Result<Option<Arc<super::receive::Permit>>> {
-        // Metadata and the bodyless page modes (offer, ping) never receive a
-        // body, so they bypass the body gate. A ping queued behind local
-        // congestion would time out and count as silence from a healthy peer.
-        use super::protocol::{FetchMode, Operation};
-        if matches!(
-            request.operation,
-            Operation::Metadata { .. }
-                | Operation::Page {
-                    mode: FetchMode::Ping | FetchMode::Offer,
-                    ..
-                }
-        ) {
-            return Ok(None);
-        }
-        match &self.receive_gate {
-            Some(gate) => gate.acquire(&self.wire.0, scope).await,
-            None => Ok(None),
-        }
     }
     /// Reserve a keyed peer-receive body, reclaiming idle cache memory first.
     pub(crate) fn reserve_ciphertext(
@@ -1789,9 +1677,7 @@ impl Transfers {
         request: SignedRequest,
         plan: TransportPlan,
         membership: Option<std::sync::Arc<crate::topology::Membership>>,
-        relay: Option<Rc<flow_control::Charge<AdmissionPolicy>>>,
         peer_admission: Option<std::sync::Arc<super::Permit>>,
-        receive_permit: Option<Arc<super::receive::Permit>>,
         failure: Rc<std::cell::Cell<bool>>,
         mut timing: Option<&'a mut super::PageTiming<'_>>,
         landing: Option<i32>,
@@ -1830,7 +1716,7 @@ impl Transfers {
                 )?;
                 let observer = admission.policy().observer();
                 if let Some(timing) = timing.as_deref_mut() {
-                    timing.enable(&request.request, plan, relay.is_some());
+                    timing.enable(&request.request, plan);
                 }
                 let mut connection = observer
                     .result(
@@ -1840,10 +1726,8 @@ impl Transfers {
                             .checkout_with_state(
                                 &endpoint,
                                 crate::http::State {
-                                    relay: crate::http::RelayResources::admitted(relay.clone()),
                                     exchange: crate::http::PeerExchange::new(
                                         peer_admission.clone(),
-                                        receive_permit,
                                         Some(failure.clone()),
                                     ),
                                     ..Default::default()
@@ -1864,7 +1748,6 @@ impl Transfers {
                 if let Some(timing) = timing.as_deref_mut() {
                     timing.end(0);
                 }
-                connection.state_mut().relay.reservation = relay.clone();
                 // Connection and handshake get separate bounded idle allowances.
                 // No header byte can renew the request/head allowance.
                 scope.candidate_progress()?;
@@ -1971,19 +1854,6 @@ impl Transfers {
                     &mut received.value,
                     crate::peer::protocol::chains(&received.connection)?,
                 )?;
-                let relay_context = if relay.is_some() {
-                    let size = received.value.headers.iter().try_fold(0usize, |n, h| {
-                        n.checked_add(h.value.len() + h.name.len())
-                            .ok_or(Error::InvalidRequest)
-                    })?;
-                    Some(admission.reserve(
-                        None,
-                        ResourceClass::RequestContext,
-                        size.checked_mul(3).ok_or(Error::InvalidRequest)?.max(1),
-                    )?)
-                } else {
-                    None
-                };
                 let (authentication, length) = decode_envelope(
                     received.value,
                     true,
@@ -2003,7 +1873,6 @@ impl Transfers {
                             pending,
                             membership.as_ref().ok_or(Error::IncompatibleMembership)?,
                             length,
-                            granting,
                             scope,
                             &watch,
                         )
@@ -2016,17 +1885,6 @@ impl Transfers {
                         );
                     }
                     return received;
-                }
-                if relay.is_some() {
-                    received.connection.state_mut().relay.context = relay_context;
-                    // The relay owns the connection and finishes or closes it.
-                    watch.release();
-                    return Ok(RelayResponse::Http {
-                        authentication,
-                        connection: Box::new(received.connection),
-                        length,
-                        overflow,
-                    });
                 }
                 if let Some(timing) = timing.as_deref_mut() {
                     timing.begin();
@@ -2197,60 +2055,6 @@ fn validate_body_length(response: &PeerResponse, length: usize) -> Result<()> {
     }
     Ok(())
 }
-/// Both connections and all relay resources follow the readiness completion fence.
-type Transit =
-    http1::relay::Relay<crate::http::HttpContext, flow_control::PipeLease<AdmissionPolicy>>;
-pub(crate) async fn relay_body(
-    io: &HttpIo,
-    source: crate::http::ConnectionLease,
-    destination: crate::http::ConnectionLease,
-    pipe: Option<flow_control::PipeLease<AdmissionPolicy>>,
-    scope: &RequestScope,
-) -> Result<crate::http::ConnectionLease> {
-    if source.receive_remaining() != destination.send_remaining()
-        || source.receive_remaining().is_none()
-    {
-        return Err(Error::InvalidRequest);
-    }
-    if source.receive_remaining() == Some(0) {
-        let mut source = source;
-        let mut destination = destination;
-        http1::relay::finish(&mut source, &mut destination)?;
-        destination.state_mut().relay.reservation = None;
-        return Ok(destination);
-    }
-    #[cfg(test)]
-    let copied = destination.state().relay_fallback;
-    #[cfg(test)]
-    let fallback_at = destination.state().relay_fallback_at;
-    let state = Transit::new(source, destination, pipe.ok_or(Error::InvalidRequest)?)?;
-    #[cfg(test)]
-    let state = {
-        let mut state = state;
-        state.force_fallback(copied, fallback_at);
-        state
-    };
-    let mut state = state
-        .run(
-            io,
-            scope,
-            || {
-                let mut tick = scope.clone();
-                tick.deadline.0 = tick
-                    .deadline
-                    .0
-                    .min(scope.clock().now() + Duration::from_millis(10));
-                tick
-            },
-            |error| error == Error::DeadlineExceeded,
-        )
-        .await?;
-    let (source, destination) = state.connections_mut();
-    http1::relay::finish(source, destination)?;
-    destination.state_mut().relay.reservation = None;
-    Ok(state.into_destination())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3040,9 +2844,6 @@ mod tests {
             receiver_site: Option<&'static str>,
             /// The sender's link breaks before it writes.
             sender_down: bool,
-            /// The sender's breaker for the receiver is tripped first, with
-            /// this cooldown.
-            sender_breaker: Option<Duration>,
             /// The receiver grants a slot of a simulated GPU's landing buffer.
             landing: bool,
             /// The receiver's ciphertext share for the page's cache is held in full
@@ -3071,14 +2872,6 @@ mod tests {
             closed: bool,
             /// Receiver ciphertext budget waits.
             ciphertext_waits: u64,
-            /// The sender's breaker for the receiver is open after the exchange.
-            sender_open: bool,
-            /// Sender breaker trips because a write failed.
-            sender_trips: u64,
-            /// Sender pages sent over HTTP because its breaker was open.
-            sender_breaker_http: u64,
-            /// Sender breakers closed by a probe.
-            sender_closes: u64,
         }
 
         fn page_membership(
@@ -3274,20 +3067,6 @@ mod tests {
                 )
                 .unwrap();
             let accept_wire = p::encode_signed(&accept).unwrap();
-            if let Some(cooldown) = case.sender_breaker {
-                let links = sender.links.as_ref().unwrap();
-                links.configure_breaker(crate::rdma::breaker::BreakerConfig {
-                    base: cooldown,
-                    max: cooldown,
-                    ..Default::default()
-                });
-                links.breaker_trip(
-                    signers[0].node(),
-                    RailId(7),
-                    crate::rdma::breaker::TripReason::Setup,
-                );
-                std::thread::sleep(cooldown.min(Duration::from_millis(50)));
-            }
             if case.sender_down {
                 let links = sender.links.as_ref().unwrap();
                 let (epoch, _) = links.ready(signers[0].node(), RailId(7)).unwrap();
@@ -3366,7 +3145,6 @@ mod tests {
                             pending,
                             &receiver_membership,
                             length,
-                            scope.clock().now(),
                             &scope,
                             &watch,
                         )
@@ -3493,14 +3271,6 @@ mod tests {
                 closed,
                 ciphertext_waits: receiver_metrics
                     .count(crate::telemetry::Event::PeerReceiveCiphertextWaits),
-                sender_open: sender
-                    .links
-                    .as_ref()
-                    .unwrap()
-                    .breaker_open(signers[0].node(), RailId(7)),
-                sender_trips: sender_metrics.count(crate::telemetry::Event::RdmaBreakerTripSend),
-                sender_breaker_http: sender_metrics.count(crate::telemetry::Event::RdmaBreakerHttp),
-                sender_closes: sender_metrics.count(crate::telemetry::Event::RdmaBreakerClose),
             }
         }
 
@@ -3660,9 +3430,9 @@ mod tests {
         }
 
         /// A write that fails on a broken link goes over HTTP in the same
-        /// exchange (no page retry), and trips the sender's breaker.
+        /// exchange (no page retry).
         #[test]
-        fn failed_write_trips_the_breaker_and_finishes_over_http() {
+        fn failed_write_finishes_over_http() {
             let env = racer_io::Env::host();
             let outcome = page_roundtrip(
                 &env,
@@ -3673,115 +3443,6 @@ mod tests {
             );
             assert_eq!(page_bytes(&outcome.result), vec![0x5a; 144]);
             assert_eq!((outcome.completed, outcome.fallbacks), (0, 1));
-            assert!(outcome.sender_open);
-            assert_eq!(outcome.sender_trips, 1);
-        }
-
-        /// While the sender's breaker is open it answers a grant over HTTP at
-        /// once, without writing, and releases the receiver's grant.
-        #[test]
-        fn open_breaker_sends_over_http_without_writing() {
-            let env = racer_io::Env::host();
-            let outcome = page_roundtrip(
-                &env,
-                PageCase {
-                    sender_breaker: Some(Duration::from_secs(60)),
-                    ..PageCase::default()
-                },
-            );
-            assert_eq!(page_bytes(&outcome.result), vec![0x5a; 144]);
-            assert_eq!(outcome.sent, Ok(true));
-            assert_eq!((outcome.completed, outcome.fallbacks), (0, 1));
-            assert_eq!(outcome.sender_breaker_http, 1);
-            assert!(outcome.sender_open);
-            assert_eq!(outcome.free, (Some(2), Some(2)), "the grant is released");
-        }
-
-        /// After the cooldown one probe page goes over RDMA, and its success
-        /// closes the breaker.
-        #[test]
-        fn probe_after_cooldown_writes_and_closes_the_breaker() {
-            let env = racer_io::Env::host();
-            let outcome = page_roundtrip(
-                &env,
-                PageCase {
-                    sender_breaker: Some(Duration::from_millis(5)),
-                    ..PageCase::default()
-                },
-            );
-            assert_eq!(page_bytes(&outcome.result), vec![0x5a; 144]);
-            assert_eq!((outcome.completed, outcome.fallbacks), (1, 0));
-            assert_eq!(outcome.sender_breaker_http, 0);
-            assert_eq!(outcome.sender_closes, 1);
-            assert!(!outcome.sender_open);
-        }
-
-        /// The receiver plans HTTP for a peer whose breaker is open, without
-        /// taking a grant, and grants again once a probe succeeds.
-        #[test]
-        fn open_breaker_makes_the_receiver_plan_http_at_once() {
-            use crate::rdma::links::tests::link_up;
-            use crate::rdma::links::tests::world_for;
-            let env = racer_io::Env::host();
-            let signers = crate::peer::tests::signers(&env);
-            let mut w = world_for(
-                [signers[0].node().clone(), signers[2].node().clone()],
-                false,
-            );
-            let env = w.env.clone();
-            link_up(&env, &mut w);
-            let admission = Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(
-                crate::test_support::cluster::config(true).limits,
-            )));
-            let reactor = Rc::new(Reactor::new(admission.clone(), &env));
-            let receiver =
-                transfers(signers[0].clone(), &admission, &reactor).with_links(w.a.links.clone());
-            let membership = page_membership(&signers, None);
-            let (signed, _) = crate::peer::forwarding::Forwarding::new(signers[0].clone())
-                .sign_request(crate::peer::tests::request(&env, &admission, 0))
-                .unwrap();
-            let scope = signed.request.origin.scope().clone();
-            let peer = signers[2].node().clone();
-            let links = w.a.links.clone();
-            let plan = TransportPlan::Rdma { rail: RailId(7) };
-            let free = || links.buffers(RailId(7), rdma_verbs::BufferState::Free);
-            let accept = |w: &mut crate::rdma::links::tests::World| {
-                crate::rdma::links::tests::drive(&mut w.a.owner, &mut w.b.owner, async {
-                    receiver
-                        .accept_native(&signed, plan, &membership, None, &scope)
-                        .await
-                        .unwrap()
-                        .map(|(_, _, _, pending)| pending)
-                })
-            };
-            // Closed: the receiver grants.
-            let granted = accept(&mut w);
-            assert!(granted.is_some());
-            drop(granted);
-            crate::rdma::links::tests::pump(&mut w.a.owner, &mut w.b.owner);
-            links.configure_breaker(crate::rdma::breaker::BreakerConfig {
-                base: Duration::from_millis(20),
-                max: Duration::from_millis(20),
-                ..Default::default()
-            });
-            links.breaker_trip(&peer, RailId(7), crate::rdma::breaker::TripReason::Send);
-            // Open: HTTP at once, no grant taken.
-            let before = free();
-            assert!(accept(&mut w).is_none());
-            assert_eq!(free(), before);
-            std::thread::sleep(Duration::from_millis(25));
-            // Half-open: one probe grant, then HTTP until it reports.
-            let probe = accept(&mut w);
-            assert!(probe.is_some());
-            assert!(accept(&mut w).is_none());
-            drop(probe);
-            links.breaker_success(&peer, RailId(7));
-            // Closed again. (Both test buffers are now held by grants no
-            // sender released, so check the verdict rather than grant.)
-            assert_eq!(
-                links.breaker_admit(&peer, RailId(7)),
-                crate::rdma::breaker::Admit::Rdma
-            );
         }
 
         /// A host-read page ahead of its window's head takes no receive

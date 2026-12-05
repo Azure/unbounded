@@ -54,7 +54,7 @@ const P: u64 = PAGE_BYTES;
 const LENGTH: u64 = 2 * P + 113;
 const TIMEOUT: Duration = Duration::from_secs(30);
 
-#[path = "../../../internal/racer-test/control.rs"]
+#[path = "support/control.rs"]
 mod control;
 
 mod measurement {
@@ -811,6 +811,8 @@ impl Process {
                 command.env_remove(key);
             }
         }
+        // Release builds honor the hidden settings below only with this.
+        command.env("RACER_TEST_OVERRIDES", "1");
         command.envs([
             ("RACER_CLUSTER_ID", CLUSTER.to_owned()),
             ("RACER_CONTROL_ENDPOINT", control.endpoint.clone()),
@@ -846,7 +848,6 @@ impl Process {
                 ("RACER_CACHE_ORIGIN_CONNECTIONS_PER_WORKER", "2"),
                 ("RACER_METADATA_ENTRIES", "32"),
                 ("RACER_FLIGHTS", "8"),
-                ("RACER_PIPES", "2"),
                 ("RACER_RANGE_WINDOW_PAGES", "1"),
                 ("RACER_REQUEST_TIMEOUT_MS", "20000"),
                 ("RACER_READER_STALL_TIMEOUT_MS", "10000"),
@@ -1620,8 +1621,7 @@ fn idle_process_threads_sleep_instead_of_polling() {
             ("RACER_CLIENT_CONNECTIONS", "48"),
             ("RACER_METADATA_ENTRIES", "128"),
             ("RACER_FLIGHTS", "32"),
-            ("RACER_PIPES", "8"),
-            ("RACER_SLAB_BYTES_PER_WORKER", "134217728"),
+            ("RACER_SLAB_BYTES_PER_WORKER", "268435456"),
         ],
     );
     // Serve one page so the read, crypto, and disk paths are all initialized.

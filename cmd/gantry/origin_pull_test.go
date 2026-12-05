@@ -16,13 +16,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Azure/unbounded/internal/gantry/coord"
-	"github.com/Azure/unbounded/internal/gantry/digest"
-	"github.com/Azure/unbounded/internal/gantry/ifaces"
-	"github.com/Azure/unbounded/internal/gantry/ifaces/fakes"
-	"github.com/Azure/unbounded/internal/gantry/inflight"
-	"github.com/Azure/unbounded/internal/gantry/negcache"
-	"github.com/Azure/unbounded/internal/gantry/registryauth"
+	"github.com/Azure/unbounded/cmd/gantry/internal/coord"
+	"github.com/Azure/unbounded/cmd/gantry/internal/digest"
+	"github.com/Azure/unbounded/cmd/gantry/internal/ifaces"
+	"github.com/Azure/unbounded/cmd/gantry/internal/ifaces/fakes"
+	"github.com/Azure/unbounded/cmd/gantry/internal/inflight"
+	"github.com/Azure/unbounded/cmd/gantry/internal/negcache"
+	"github.com/Azure/unbounded/cmd/gantry/internal/registryauth"
 )
 
 type commitOnlyCache struct{}

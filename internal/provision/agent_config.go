@@ -9,7 +9,6 @@ import (
 	"strings"
 
 	v1alpha3 "github.com/Azure/unbounded/api/machina/v1alpha3"
-	"github.com/Azure/unbounded/internal/cloudprovider"
 	"github.com/Azure/unbounded/pkg/agent/config"
 	"github.com/Azure/unbounded/pkg/agent/goalstates"
 )
@@ -112,8 +111,8 @@ type BuildAgentConfigParams struct {
 	Cluster ClusterEndpoint
 
 	// ProviderLabels are cloud-provider-injected labels that override
-	// all other labels. These are typically resolved from
-	// cloudprovider.Provider.DefaultLabels().
+	// all other labels. These are typically the NodeLabels of the
+	// ClusterProvider that DetectClusterProvider returns.
 	ProviderLabels map[string]string
 
 	// BootstrapToken is the kubelet bootstrap token (e.g. "abc123.xyz789").
@@ -129,6 +128,15 @@ type BuildAgentConfigParams struct {
 	// the agent resolves the node name from the host hostname.
 	NodeName string
 
+	// RegistryMirror redirects every OCI pull the agent makes to a local
+	// registry (e.g. "http://10.0.0.1:8880"). Empty leaves pulls unchanged.
+	RegistryMirror string
+
+	// OfflineArtifactsSource is an OCI artifact holding the node bootstrap
+	// bundle. When set, the agent takes its binary and container image
+	// downloads from the bundle instead of the upstream locations.
+	OfflineArtifactsSource string
+
 	// ExperimentalContainerIsolation opts the agent in to the experimental
 	// container isolation mode (Experimental.ContainerIsolation). It is set
 	// for every Machine the caller provisions, not only for one that declares
@@ -143,8 +151,7 @@ type BuildAgentConfigParams struct {
 //
 // Label priority (lowest to highest):
 //  1. User-defined labels from Machine.Spec.Kubernetes.NodeLabels.
-//  2. Common labels applied unconditionally (e.g. cloud provider exclusion).
-//  3. Provider-injected labels from params.ProviderLabels.
+//  2. Provider-injected labels from params.ProviderLabels.
 func BuildAgentConfig(params BuildAgentConfigParams) UnboundedAgentConfig {
 	machine := params.Machine
 
@@ -164,10 +171,6 @@ func BuildAgentConfig(params BuildAgentConfigParams) UnboundedAgentConfig {
 	if machine.Spec.Kubernetes != nil {
 		maps.Copy(labels, machine.Spec.Kubernetes.NodeLabels)
 	}
-
-	// Common labels are applied unconditionally to every node provisioned
-	// by unbounded, regardless of the detected cloud provider.
-	maps.Copy(labels, cloudprovider.CommonDefaultLabels())
 
 	maps.Copy(labels, params.ProviderLabels)
 
@@ -216,11 +219,16 @@ func BuildAgentConfig(params BuildAgentConfigParams) UnboundedAgentConfig {
 				Labels:             labels,
 				RegisterWithTaints: taints,
 			},
-			OCIImage:  ociImage,
-			Isolation: string(machine.Spec.Isolation),
-			LocalDNS:  localDNS,
+			OCIImage:       ociImage,
+			Isolation:      string(machine.Spec.Isolation),
+			LocalDNS:       localDNS,
+			RegistryMirror: params.RegistryMirror,
 		},
 		Downloads: downloads,
+	}
+
+	if params.OfflineArtifactsSource != "" {
+		cfg.OfflineArtifacts = &AgentOfflineArtifacts{Source: params.OfflineArtifactsSource}
 	}
 
 	if params.AttestURL != "" {
@@ -313,12 +321,8 @@ func ResolveDownloadOverridesWithOfflineArtifacts(ctx context.Context, cfg *Unbo
 	return goalstates.ResolveDownloadOverridesWithOfflineArtifacts(ctx, &cfg.AgentConfig, resolveDownloadOverrides(cfg.Downloads))
 }
 
-// ResolveDownloadOverrides converts the provision AgentDownloads into the
+// resolveDownloadOverrides converts the provision AgentDownloads into the
 // goalstates.DownloadOverrides shape that rootfs phase tasks consume.
-func ResolveDownloadOverrides(d *AgentDownloads) *goalstates.DownloadOverrides {
-	return resolveDownloadOverrides(d)
-}
-
 func resolveDownloadOverrides(d *AgentDownloads) *goalstates.DownloadOverrides {
 	if d == nil {
 		return nil

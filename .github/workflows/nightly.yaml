@@ -153,12 +153,12 @@ jobs:
           set -euo pipefail
           npm ci --prefer-offline --no-audit
           npm run build
-          # internal/net/html/pages.go embeds internal/net/html/dist via
+          # cmd/net/internal/html/pages.go embeds cmd/net/internal/html/dist via
           # go:embed; the Containerfile copies the whole context, so the Go
           # build picks up exactly this snapshot's UI.
-          rm -rf ../internal/net/html/dist
-          mkdir -p ../internal/net/html/dist
-          cp -R dist/. ../internal/net/html/dist/
+          rm -rf ../cmd/net/internal/html/dist
+          mkdir -p ../cmd/net/internal/html/dist
+          cp -R dist/. ../cmd/net/internal/html/dist/
         working-directory: frontend
 
       - name: Cache CNI plugins
@@ -270,11 +270,11 @@ jobs:
   #   - racer-object                  : sidecars injected by the racer component
   #   - racer-vllm                    : vLLM with the Racer loader; not deployed
   #
-  # machine-ops-controller is omitted on purpose: the operator synthesizes
+  # azure-machine-ops-controller is omitted on purpose: the operator synthesizes
   # metalman per Site instead, so machine-ops is never rolled out here.
   #
-  # Anything added to internal/operator/reconciler.go's component list needs an
-  # entry here and in the deploy job's rollout wait.
+  # Anything added to the operator's component registry needs an entry here
+  # and in the deploy job's rollout wait.
   # ---------------------------------------------------------------------------
   component-images:
     needs: resolve
@@ -441,7 +441,7 @@ jobs:
         with:
           ref: ${{ needs.resolve.outputs.sha }}
 
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
 
@@ -671,7 +671,7 @@ jobs:
           ref: ${{ needs.resolve.outputs.sha }}
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
 

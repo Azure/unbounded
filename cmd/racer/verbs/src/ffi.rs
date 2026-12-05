@@ -950,7 +950,7 @@ fn discover_with_api(
         };
         device.comp = Some(comp);
         if mode == Mode::Registration && listen {
-            match Cm::start(&api, raw, device.caps.ipv4, registration::cm_port()) {
+            match Cm::start(&api, raw, device.caps.ipv4, registration::CM_PORT) {
                 Ok(Some(cm)) => device.cm = Some(cm),
                 Ok(None) => {
                     eprintln!(

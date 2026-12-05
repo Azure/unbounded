@@ -85,8 +85,9 @@ Use the current managed DaemonSet UID to identify its Pods. Pod selection needs
 `spec.nodeName`, `status.podIP`, phase, and owner references; a metadata-only Pod
 watch cannot supply these fields. Exclusion and Site labels come from Nodes.
 
-Nodes publish shares and RDMA NICs in their own Pod's
-`racer.unbounded-cloud.io/report` annotation. Administrator Node annotations take
+Nodes publish usable disk cache capacity and RDMA NICs in their own Pod's
+`racer.unbounded-cloud.io/report` annotation. The primary derives shares from
+capacity relative to the median when every member reports it. Administrator Node annotations take
 precedence. Seats do not write enrollment or recovery annotations to Nodes.
 Invalid input must not replace a valid admitted member with unvalidated data.
 

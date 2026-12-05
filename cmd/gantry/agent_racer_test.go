@@ -18,7 +18,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Azure/unbounded/internal/gantry/config"
+	"github.com/Azure/unbounded/cmd/gantry/internal/config"
 	"github.com/Azure/unbounded/pkg/racersdk"
 )
 
@@ -54,14 +54,15 @@ func TestRacerStartupSelection(t *testing.T) {
 	t.Cleanup(func() { slog.SetDefault(previousLogger) })
 
 	for _, test := range []struct {
-		enabled    string
+		name       string
+		cache      string
 		wantPrefix string
 	}{
-		{"true", "racer mirror listen:"},
-		{"false", "config:"},
+		{"racer", "gantry", "racer mirror listen:"},
+		{"default backend", "", "config:"},
 	} {
-		t.Run(test.enabled, func(t *testing.T) {
-			t.Setenv("GANTRY_RACER_ENABLED", test.enabled)
+		t.Run(test.name, func(t *testing.T) {
+			t.Setenv("GANTRY_RACER_CACHE", test.cache)
 
 			err := runAgent([]string{"--config", path})
 
@@ -76,7 +77,7 @@ func racerTestConfig(t *testing.T) *config.Config {
 	t.Helper()
 
 	return &config.Config{
-		RacerEnabled: true, MirrorListen: reserveLoopbackAddr(t), MetricsListen: reserveLoopbackAddr(t),
+		RacerCache: "gantry", MirrorListen: reserveLoopbackAddr(t), MetricsListen: reserveLoopbackAddr(t),
 		LogLevel: "info", LogFormat: "json",
 		UpstreamRegistries: []config.UpstreamRegistry{{Name: "registry.example.com", Endpoint: "https://registry.example.com"}},
 	}
@@ -336,8 +337,8 @@ func waitRacerStatus(t *testing.T, url string, status int) {
 
 func TestRacerSocketAvailability(t *testing.T) {
 	const (
-		originPath = "/run/racer/gantry/origin/socket"
-		clientPath = "/run/racer/gantry/client/socket"
+		originPath = "/run/racer/build-cache/origin/socket"
+		clientPath = "/run/racer/build-cache/client/socket"
 	)
 
 	for _, test := range []struct {
@@ -352,7 +353,7 @@ func TestRacerSocketAvailability(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			var paths []string
 
-			available := racerSocketsAvailable(t.Context(), func(ctx context.Context, path string) error {
+			available := racerSocketsAvailable(t.Context(), "build-cache", func(ctx context.Context, path string) error {
 				if _, ok := ctx.Deadline(); !ok {
 					t.Error("probe must have a deadline")
 				}

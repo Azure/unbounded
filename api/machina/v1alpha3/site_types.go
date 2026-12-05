@@ -122,8 +122,8 @@ func (s SiteSpec) PodCIDRAssignmentEnabled(assignment unboundednetv1alpha1.PodCi
 //
 // Each field corresponds to a component reconciler registered with the operator.
 // To add a new component, add a typed field here and implement
-// component.ClusterComponent or component.SiteComponent in a package under
-// internal/operator/components, then register it in operator.DefaultRegistry.
+// component.ClusterComponent or component.SiteComponent in the operator, then
+// register it in operator.DefaultRegistry.
 type SiteComponents struct {
 	// Machina is a deprecated compatibility setting and is ignored.
 	// Machina is required and cannot be disabled.
@@ -180,6 +180,14 @@ type MetalmanComponentSpec struct {
 	// DHCPAutoInterface lets Metalman choose the DHCP interface automatically.
 	// +optional
 	DHCPAutoInterface *bool `json:"dhcpAutoInterface,omitempty"`
+
+	// AgentBaseURL is the base URL Metalman downloads the unbounded-agent
+	// release tarball from before serving it to hosts. It must use the GitHub
+	// releases layout (<base>/latest/download/<asset> and
+	// <base>/download/<tag>/<asset>), so a mirror of the release assets works.
+	// Defaults to the upstream GitHub releases URL.
+	// +optional
+	AgentBaseURL string `json:"agentBaseURL,omitempty"`
 
 	// Replicas is the desired number of Metalman replicas. Defaults to 1 when
 	// omitted.

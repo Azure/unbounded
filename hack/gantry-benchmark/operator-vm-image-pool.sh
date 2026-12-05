@@ -117,10 +117,10 @@ case "$action" in
     (($# == 0)) || { usage >&2; exit 2; }
     local_repo_root=$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)
     fail_open_paths=(
-      hack/cmd/gantry-benchmark/config.go
-      hack/cmd/gantry-benchmark/enable.go
-      hack/cmd/gantry-benchmark/hosts_routing.go
-      hack/cmd/gantry-benchmark/state.go
+      cmd/gantry/hack/gantry-benchmark/config.go
+      cmd/gantry/hack/gantry-benchmark/enable.go
+      cmd/gantry/hack/gantry-benchmark/hosts_routing.go
+      cmd/gantry/hack/gantry-benchmark/state.go
     )
     fail_open_base_hashes_base64=$(base64 -w0 <<'HASHES'
 5294650c6c63f3b459fe5e7e6627706768a1aa7379c626efefccffbb101e3f2e  hack/cmd/gantry-benchmark/config.go
@@ -167,7 +167,7 @@ else
   exit 1
 fi
 sha256sum --check --strict "\$target_hashes" >/dev/null
-GOTOOLCHAIN=auto go test ./hack/cmd/gantry-benchmark
+GOTOOLCHAIN=auto go test ./cmd/gantry/hack/gantry-benchmark
 echo "validated fail-open benchmark source while operator remains active"
 SCRIPT
 )
@@ -295,15 +295,15 @@ SCRIPT
         fi
         local_repo_root=$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)
         standalone_paths=(
-          hack/cmd/gantry-benchmark/config.go
-          hack/cmd/gantry-benchmark/enable.go
-          hack/cmd/gantry-benchmark/gantry_only.go
-          hack/cmd/gantry-benchmark/hosts_routing.go
-          hack/cmd/gantry-benchmark/main.go
-          hack/cmd/gantry-benchmark/peer_telemetry.go
-          hack/cmd/gantry-benchmark/preflight.go
-          hack/cmd/gantry-benchmark/results.go
-          hack/cmd/gantry-benchmark/state.go
+          cmd/gantry/hack/gantry-benchmark/config.go
+          cmd/gantry/hack/gantry-benchmark/enable.go
+          cmd/gantry/hack/gantry-benchmark/gantry_only.go
+          cmd/gantry/hack/gantry-benchmark/hosts_routing.go
+          cmd/gantry/hack/gantry-benchmark/main.go
+          cmd/gantry/hack/gantry-benchmark/peer_telemetry.go
+          cmd/gantry/hack/gantry-benchmark/preflight.go
+          cmd/gantry/hack/gantry-benchmark/results.go
+          cmd/gantry/hack/gantry-benchmark/state.go
           hack/gantry-benchmark/manifests/monitoring.yaml.tmpl
           hack/gantry-benchmark/operator-vm-run.sh
         )
@@ -442,8 +442,8 @@ SCRIPT
   sync-benchmark-source)
     (($# == 0)) || { usage >&2; exit 2; }
     repo_root=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
-    job_go=$repo_root/hack/cmd/gantry-benchmark/job.go
-    job_test_go=$repo_root/hack/cmd/gantry-benchmark/job_test.go
+    job_go=$repo_root/cmd/gantry/hack/gantry-benchmark/job.go
+    job_test_go=$repo_root/cmd/gantry/hack/gantry-benchmark/job_test.go
     job_go_base64=$(base64 -w0 "$job_go")
     job_test_go_base64=$(base64 -w0 "$job_test_go")
     job_go_sha=$(sha256sum "$job_go" | cut -d' ' -f1)
@@ -463,7 +463,7 @@ for service in gantry-benchmark-operator.service gantry-benchmark-image-builder.
 done
 
 cd "$BENCHMARK_REPO_ROOT"
-paths=(hack/cmd/gantry-benchmark/job.go hack/cmd/gantry-benchmark/job_test.go)
+paths=(cmd/gantry/hack/gantry-benchmark/job.go cmd/gantry/hack/gantry-benchmark/job_test.go)
 backup=$(mktemp -d)
 restore_on_exit() {
   status=$?
@@ -486,7 +486,7 @@ install -m 0644 "${paths[1]}.tmp" "${paths[1]}"
 rm -f "${paths[0]}.tmp" "${paths[1]}.tmp"
 
 printf '%s  %s\n' '__JOB_GO_SHA__' "${paths[0]}" '__JOB_TEST_GO_SHA__' "${paths[1]}" | sha256sum --check --strict
-GOTOOLCHAIN=auto go test ./hack/cmd/gantry-benchmark
+GOTOOLCHAIN=auto go test ./cmd/gantry/hack/gantry-benchmark
 printf 'benchmark_source_job_go_sha=%s\nbenchmark_source_job_test_go_sha=%s\n' '__JOB_GO_SHA__' '__JOB_TEST_GO_SHA__'
 SCRIPT
 )

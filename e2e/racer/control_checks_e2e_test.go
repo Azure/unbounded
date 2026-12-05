@@ -18,7 +18,7 @@ func TestControlViewChecks(t *testing.T) {
 		healthy      bool
 		wantProblems int
 	}{
-		{name: "three distinct seats", healthy: true},
+		{name: "two distinct seats", healthy: true},
 		{
 			name: "expired primary",
 			mutate: func(v *controlView) {
@@ -34,7 +34,7 @@ func TestControlViewChecks(t *testing.T) {
 		{
 			name: "expired seat",
 			mutate: func(v *controlView) {
-				s := v.Seats["racer-seat-2"]
+				s := v.Seats["racer-seat-1"]
 				s.RenewTime = v.Now.Add(-time.Minute)
 				v.Seats[s.Name] = s
 			},
@@ -42,7 +42,7 @@ func TestControlViewChecks(t *testing.T) {
 		{
 			name: "replaced pod",
 			mutate: func(v *controlView) {
-				v.Pods[2].UID = "replacement-uid"
+				v.Pods[1].UID = "replacement-uid"
 			},
 		},
 		{
@@ -66,7 +66,7 @@ func TestControlViewChecks(t *testing.T) {
 		{
 			name: "unscheduled pod",
 			mutate: func(v *controlView) {
-				v.Pods[2].Node = ""
+				v.Pods[1].Node = ""
 			},
 		},
 		{
@@ -91,7 +91,6 @@ func TestControlViewChecks(t *testing.T) {
 			mutate: func(v *controlView) {
 				v.Pods = v.Pods[:1]
 				delete(v.Seats, "racer-seat-1")
-				delete(v.Seats, "racer-seat-2")
 			},
 			healthy: true,
 		},

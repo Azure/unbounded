@@ -46,6 +46,9 @@ pub const SETUP_INTERVAL: Duration = Duration::from_secs(1);
 /// Background setup deadline.
 pub const SETUP_DEADLINE: Duration = rdma_verbs::SETUP_TIMEOUT;
 
+/// Default for [`Links::page_timeout`], as `RACER_RDMA_PAGE_TIMEOUT_MS`.
+const DEFAULT_PAGE_TIMEOUT: Duration = Duration::from_secs(5);
+
 const GRANT_PREFIX: &[u8] = b"racer-rdma-grant-v2\0";
 const GRANT_LEN: usize = GRANT_PREFIX.len() + 8 + 4 + 4 + 2;
 const COMPLETE_PREFIX: &[u8] = b"racer-rdma-complete-v2\0";
@@ -54,6 +57,20 @@ const COMPLETE_LEN: usize = COMPLETE_PREFIX.len() + 8 + 4 + 4 + 16;
 /// Page buffers a node-wide registered budget funds.
 pub fn buffer_count(registered_bytes: usize) -> usize {
     registered_bytes / BUFFER_LEN
+}
+
+/// Fewest and most page buffers in one registered block. Each rail registers
+/// one block at activation and adds or drops blocks as its demand changes
+/// (see `designs/racer-pool-control.md`), so a block trades registration
+/// churn against memory held above demand.
+const BLOCK_BUFFERS: std::ops::RangeInclusive<usize> = 2..=32;
+
+/// Page buffers in one registered block of a rail funding `buffers_per_rail`:
+/// an eighth of the rail, within [`BLOCK_BUFFERS`] and never above the rail.
+pub fn block_buffers(buffers_per_rail: usize) -> usize {
+    (buffers_per_rail / 8)
+        .clamp(*BLOCK_BUFFERS.start(), *BLOCK_BUFFERS.end())
+        .min(buffers_per_rail)
 }
 
 /// RDMA devices a node-wide registered budget funds out of `devices`.
@@ -196,11 +213,9 @@ pub struct LinkNode {
     /// GPU landing state, owned by the GPU side; this node drives it.
     gpu_landing: Arc<crate::gpu_landing::GpuLandingRegistry>,
 
-    /// RDMA-to-HTTP circuit breakers per peer and rail.
-    breaker: Mutex<super::breaker::Breaker>,
-
-    /// When a breaker transition was last logged, to rate-limit the log.
-    breaker_logged: Mutex<Option<Instant>>,
+    /// Longest one page's RDMA grant or write may take; unset means
+    /// [`DEFAULT_PAGE_TIMEOUT`].
+    page_timeout: Mutex<Option<Duration>>,
 }
 
 /// Split each GPU's landing buffer of `slots` page slots across `rails`.
@@ -400,6 +415,15 @@ pub enum SetupOutcome {
     Failed,
 }
 
+/// Pool block counts already recorded for one activation round (see
+/// [`rdma_verbs::PoolSizings::round`]).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct PoolSeen {
+    round: u64,
+    registrations: u64,
+    deregistrations: u64,
+}
+
 /// Per-worker facade over the node owner.
 pub struct Links {
     client: Client,
@@ -421,6 +445,10 @@ pub struct Links {
     /// Owner loop counters last recorded, so [`Self::sync_link_metrics`]
     /// records only the growth.
     loop_seen: Cell<rdma_verbs::OwnerLoop>,
+
+    /// Block registrations and deregistrations last recorded, summed over
+    /// rails, so [`Self::sync_link_metrics`] records only the growth.
+    pool_seen: Cell<PoolSeen>,
 
     /// [`OWNER_STALL`], shorter in tests.
     owner_stall: Duration,
@@ -456,6 +484,7 @@ impl Links {
             draining: Cell::new(false),
             breaks_seen: Cell::new([0; rdma_verbs::BreakReason::ALL.len()]),
             loop_seen: Cell::new(rdma_verbs::OwnerLoop::default()),
+            pool_seen: Cell::new(PoolSeen::default()),
             owner_stall: OWNER_STALL,
             metrics: None,
             ctx,
@@ -520,123 +549,17 @@ impl Links {
         self.record(count, 1);
     }
 
-    /// Set the node-wide breaker tunables. Every worker passes the same
-    /// configuration, so the last write wins harmlessly.
-    pub fn with_breaker(self, config: super::breaker::BreakerConfig) -> Self {
-        self.configure_breaker(config);
+    /// Set the node-wide RDMA page timeout. Every worker passes the same
+    /// value, so the last write wins harmlessly.
+    pub fn with_page_timeout(self, timeout: Duration) -> Self {
+        *LinkNode::lock(&self.node.page_timeout) = Some(timeout);
         self
-    }
-
-    /// As [`Self::with_breaker`], on a shared handle.
-    pub fn configure_breaker(&self, config: super::breaker::BreakerConfig) {
-        LinkNode::lock(&self.node.breaker).configure(config);
     }
 
     /// Longest one page's RDMA grant or write may take before it goes over
     /// HTTP instead.
     pub fn page_timeout(&self) -> Duration {
-        LinkNode::lock(&self.node.breaker).config().page_timeout
-    }
-
-    /// Whether a page to or from `peer` on `rail` may use RDMA now.
-    pub fn breaker_admit(&self, peer: &NodeId, rail: RailId) -> super::breaker::Admit {
-        LinkNode::lock(&self.node.breaker).allow(peer, rail, self.ctx.clock.now())
-    }
-
-    /// Whether the breaker for `peer` on `rail` is open or half-open.
-    pub fn breaker_open(&self, peer: &NodeId, rail: RailId) -> bool {
-        LinkNode::lock(&self.node.breaker).is_open(peer, rail)
-    }
-
-    /// Record an RDMA failure signal for `peer` on `rail`: a hard failure
-    /// trips its breaker, a soft or load one is counted (see
-    /// [`super::breaker::Severity`]).
-    pub fn breaker_trip(&self, peer: &NodeId, rail: RailId, reason: super::breaker::TripReason) {
-        use super::breaker::{TripReason as R, Verdict};
-        use crate::telemetry::Event;
-        let now = self.ctx.clock.now();
-        let verdict = LinkNode::lock(&self.node.breaker).trip(peer, rail, reason, now);
-        match verdict {
-            Verdict::Tripped(transition) => {
-                self.record(
-                    match reason {
-                        R::LinkDown => Event::RdmaBreakerTripLinkDown,
-                        R::Grant => Event::RdmaBreakerTripGrant,
-                        R::Send => Event::RdmaBreakerTripSend,
-                        R::Timeout => Event::RdmaBreakerTripTimeout,
-                        R::SlowFallback => Event::RdmaBreakerTripSlowFallback,
-                        R::Setup => Event::RdmaBreakerTripSetup,
-                        // Load never trips.
-                        R::Load => return,
-                    },
-                    1,
-                );
-                self.log_breaker(peer, rail, transition, now);
-            }
-            Verdict::Counted => {
-                let event = match reason {
-                    R::Timeout => Event::RdmaBreakerSoftTimeout,
-                    R::SlowFallback => Event::RdmaBreakerSoftSlowFallback,
-                    R::Load => Event::RdmaBreakerSoftLoad,
-                    R::LinkDown | R::Grant | R::Send | R::Setup => return,
-                };
-                self.record(event, 1);
-            }
-            Verdict::Ignored => {}
-        }
-    }
-
-    /// Record an RDMA success for `peer` on `rail`, closing a half-open breaker.
-    pub fn breaker_success(&self, peer: &NodeId, rail: RailId) {
-        let closed = LinkNode::lock(&self.node.breaker).success(peer, rail);
-        if let Some(transition) = closed {
-            self.record(crate::telemetry::Event::RdmaBreakerClose, 1);
-            self.log_breaker(peer, rail, transition, self.ctx.clock.now());
-        }
-    }
-
-    /// Log a breaker transition, at most one line per second node-wide.
-    fn log_breaker(
-        &self,
-        peer: &NodeId,
-        rail: RailId,
-        transition: super::breaker::Transition,
-        now: Instant,
-    ) {
-        {
-            let mut logged = LinkNode::lock(&self.node.breaker_logged);
-            if logged.is_some_and(|at| now.saturating_duration_since(at) < Duration::from_secs(1)) {
-                return;
-            }
-            *logged = Some(now);
-        }
-        if self.ctx.is_simulated() {
-            return;
-        }
-        match transition {
-            super::breaker::Transition::Opened {
-                reason,
-                cooldown,
-                trips,
-            } => eprintln!(
-                "racer: RDMA breaker open for peer {} rail {}: {} (trip {trips}, HTTP for {} ms)",
-                peer.0,
-                rail.0,
-                reason.label(),
-                cooldown.as_millis()
-            ),
-            super::breaker::Transition::Closed => {
-                eprintln!(
-                    "racer: RDMA breaker closed for peer {} rail {}",
-                    peer.0, rail.0
-                )
-            }
-        }
-    }
-
-    /// Count a page that used HTTP because its breaker was open.
-    pub fn record_breaker_http(&self) {
-        self.record(crate::telemetry::Event::RdmaBreakerHttp, 1);
+        LinkNode::lock(&self.node.page_timeout).unwrap_or(DEFAULT_PAGE_TIMEOUT)
     }
 
     /// Count a page whose RDMA write or grant ran out of the page timeout.
@@ -696,12 +619,6 @@ impl Links {
             metrics.record(event, grown);
         }
         self.breaks_seen.set(seen);
-        let open = {
-            let mut breaker = LinkNode::lock(&self.node.breaker);
-            breaker.prune(self.ctx.clock.now());
-            breaker.open_count()
-        };
-        metrics.set_gauge(Gauge::RdmaBreakerOpen, open as u64);
         let owner = self.client.owner_loop();
         let last = self.loop_seen.replace(owner);
         for (event, now, before) in [
@@ -733,6 +650,105 @@ impl Links {
         ] {
             metrics.set_gauge(gauge, value as u64);
         }
+        self.sync_pool_metrics(metrics);
+    }
+
+    /// Publish how the registered pools are sized, summed over active rails.
+    fn sync_pool_metrics(&self, metrics: &crate::telemetry::Metrics) {
+        self.publish_pool_sizing(metrics, self.pool_sizing());
+    }
+
+    /// Publish `sample`, an activation round and its pools' sizing summed
+    /// over active rails. Without one (the owner was changing the pool
+    /// table), keep the last sample: a partial sum would read as a drop.
+    fn publish_pool_sizing(
+        &self,
+        metrics: &crate::telemetry::Metrics,
+        sample: Option<(u64, rdma_verbs::PoolSizing)>,
+    ) {
+        use crate::telemetry::{Event, Gauge};
+        let Some((round, sizing)) = sample else {
+            return;
+        };
+        let bytes = |buffers: usize| (buffers * BUFFER_LEN) as u64;
+        for (gauge, value) in [
+            (Gauge::RdmaPoolCapacityBytes, bytes(sizing.capacity)),
+            (Gauge::RdmaPoolRegisteredBytes, bytes(sizing.registered)),
+            (Gauge::RdmaPoolTargetBytes, bytes(sizing.target)),
+            (Gauge::RdmaPoolInUseBytes, bytes(sizing.in_use)),
+            (Gauge::RdmaPoolBlocks, sizing.blocks as u64),
+            (Gauge::RdmaPoolDrainingBlocks, sizing.draining as u64),
+            (
+                Gauge::RdmaPoolRegisterNanoseconds,
+                u64::try_from(sizing.register.as_nanos()).unwrap_or(u64::MAX),
+            ),
+            (Gauge::RdmaPoolHoldSeconds, sizing.hold.as_secs()),
+        ] {
+            metrics.set_gauge(gauge, value);
+        }
+        // Counts restart only with a new round. Within one they only grow,
+        // so a lower sum (rails leaving the active set) is not a reset.
+        let seen = self.pool_seen.get();
+        let before = if seen.round == round {
+            seen
+        } else {
+            PoolSeen {
+                round,
+                ..PoolSeen::default()
+            }
+        };
+        self.pool_seen.set(PoolSeen {
+            round,
+            registrations: before.registrations.max(sizing.registrations),
+            deregistrations: before.deregistrations.max(sizing.deregistrations),
+        });
+        for (event, now, before) in [
+            (
+                Event::RdmaPoolRegistrations,
+                sizing.registrations,
+                before.registrations,
+            ),
+            (
+                Event::RdmaPoolDeregistrations,
+                sizing.deregistrations,
+                before.deregistrations,
+            ),
+        ] {
+            let grown = now.saturating_sub(before);
+            if grown > 0 {
+                metrics.record(event, grown);
+            }
+        }
+    }
+
+    /// How the registered pools are sized, summed over active rails, and
+    /// the activation round they belong to; the register and hold times are
+    /// the slowest rail's. `None` while the owner is changing the pool
+    /// table, rather than a sum that misses some rails.
+    pub fn pool_sizing(&self) -> Option<(u64, rdma_verbs::PoolSizing)> {
+        let sizings = self.client.pool_sizings()?;
+        let mut total = rdma_verbs::PoolSizing::default();
+        for rail in self.active() {
+            let Some(sizing) = sizings.rails.get(&rail.rail.0) else {
+                continue;
+            };
+            total.capacity += sizing.capacity;
+            total.registered += sizing.registered;
+            total.target += sizing.target;
+            total.in_use += sizing.in_use;
+            total.blocks += sizing.blocks;
+            total.draining += sizing.draining;
+            total.registrations += sizing.registrations;
+            total.deregistrations += sizing.deregistrations;
+            total.register = total.register.max(sizing.register);
+            total.hold = total.hold.max(sizing.hold);
+        }
+        Some((sizings.round, total))
+    }
+
+    /// Memory pressure the registered pools size for.
+    pub fn set_pool_pressure(&self, pressure: page_alloc::Pressure) {
+        self.client.set_pool_pressure(pressure);
     }
 
     /// As [`Self::record_http_fallback`], because no ready link to the peer existed.
@@ -929,14 +945,26 @@ impl Links {
                 publication.len()
             );
         }
-        let pool_bytes = buffer_count(registered_bytes / publication.len()) * BUFFER_LEN;
+        let buffers = buffer_count(registered_bytes / publication.len());
+        let pool_bytes = buffers * BUFFER_LEN;
+        let block_bytes = block_buffers(buffers) * BUFFER_LEN;
+        // Activation registers one block per rail; later blocks reserve their
+        // own charge as the owner registers them, so the registered budget is
+        // a ceiling rather than memory pinned up front.
         let guard = admission
             .reserve(
                 None,
                 ResourceClass::Registered,
-                pool_bytes * publication.len(),
+                block_bytes * publication.len(),
             )
             .map(|q| Arc::new(q) as rdma_verbs::Guard)?;
+        let shared = admission.shared();
+        let charge = move |bytes| {
+            shared
+                .reserve(ResourceClass::Registered, bytes)
+                .ok()
+                .map(|q| Arc::new(q) as rdma_verbs::Guard)
+        };
         let requested = publication.clone();
         let selected = self
             .wait(
@@ -957,9 +985,13 @@ impl Links {
                     pool_bytes,
                     buffer_len: BUFFER_LEN,
                     max_links: crate::topology::RDMA_PEERS,
-                    grants_per_link: grants_per_link(pool_bytes / BUFFER_LEN),
+                    grants_per_link: grants_per_link(buffers),
                     idle: LINK_IDLE,
                     guard,
+                    growth: Some(rdma_verbs::Growth {
+                        block_bytes,
+                        charge: Box::new(charge),
+                    }),
                 }),
                 scope,
             )

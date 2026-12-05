@@ -31,8 +31,8 @@ always delivers in order.
   for earlier pages to be fetched.
 - Peers may send pages of the requested range in any order, with more than one
   page in flight per peer.
-- Pages that arrive ahead of the delivery cursor are buffered in memory and
-  spill to disk through the existing hold mechanism. No new caching mechanism.
+- Pages that arrive ahead of the delivery cursor are buffered in memory. No new
+  caching mechanism.
 
 ## Non-goals
 
@@ -111,23 +111,11 @@ reach the head. A failed selection,
 including its own child deadline, returns its pages to direct fills only. The
 stream's own cancellation and deadline are always fatal.
 
-#### Spill (optional)
+#### Spill (removed)
 
-`RACER_RANGE_SPILL_PAGES` (default 0, off; at most 1024) lets a read park
-pages beyond its window on local disk. For pages in
-`[window end, window end + range_spill_pages)`, with at most two in flight:
-
-- Reserve one holder on the page's owning worker only (`Work::Hold`, deadline
-  `min(60s, remaining request time)`).
-- Fill it through the spill path (`Work::SpillFill`), which persists it held.
-- When the window reaches the page, read it back from memory or the held disk
-  copy (`Work::WarmLocal`, the local held-copy read). If that fails, fetch it
-  normally.
-- Release the holder (`Work::Release`) once after delivery, and every remaining
-  holder on cancel or drop. A hold still pending at that point is released
-  once its completion shows it applied. Hold expiry is the backstop.
-- If a hold is refused or a spill fill fails, the read stops spilling and keeps
-  only its memory window; the failed page is fetched normally.
+Read spill (`RACER_RANGE_SPILL_PAGES`), which parked pages past the window on
+local disk under short holds, was removed with `RACER_RETAINED_SEGMENT_PERCENT`.
+Reads keep only their memory window.
 
 ### 4. Peer protocol: several pages in flight per subscription
 
@@ -174,8 +162,7 @@ SDK rejects out-of-order pages. Roll the dataplane before the SDK.
 - Read job: memory hits in the window are ready without fetching earlier
   pages first; an out-of-order completion is buffered and delivered in order;
   selection fan-out to multiple reads; a failed selection falls back to direct
-  fills; spill holds are released once each after delivery or cancel; a
-  refused hold falls back to the memory window.
+  fills.
 - Peer: multiple pending selections per subscription up to the granted
   limit; old-peer refusal falls back to one in flight; budgets and replay
   checks unchanged.

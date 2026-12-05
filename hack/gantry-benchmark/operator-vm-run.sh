@@ -268,11 +268,11 @@ fi
 
 if [[ "${GANTRY_ONLY_STANDALONE:-false}" == true ]]; then
   if ((standalone_adoption_values == 3)); then
-    GOTOOLCHAIN=auto go run ./hack/cmd/gantry-benchmark prepare-gantry-standalone-adopt \
+    GOTOOLCHAIN=auto go run ./cmd/gantry/hack/gantry-benchmark prepare-gantry-standalone-adopt \
       "$GANTRY_ONLY_STANDALONE_IMAGE" "$GANTRY_ONLY_STANDALONE_STREAMING_IMAGE" \
       "$GANTRY_ONLY_STANDALONE_PAYLOAD_SHA256"
   else
-    GOTOOLCHAIN=auto go run ./hack/cmd/gantry-benchmark prepare-gantry-standalone
+    GOTOOLCHAIN=auto go run ./cmd/gantry/hack/gantry-benchmark prepare-gantry-standalone
   fi
 elif [[ -n "${ADOPT_BASELINE_IMAGE:-}" ]]; then
   make -C hack/gantry-benchmark prepare-adopt \

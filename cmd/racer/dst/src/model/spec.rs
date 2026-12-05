@@ -142,8 +142,6 @@ pub struct RandomChurn {
 pub struct RangeRead {
     /// Pages admitted into memory at once (the client's credits).
     pub window_pages: usize,
-    /// Pages past the window that may be held on disk.
-    pub spill: usize,
     /// The read holds a scheduler lease, so the window may select providers.
     pub leased: bool,
 }

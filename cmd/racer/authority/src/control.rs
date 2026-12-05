@@ -16,7 +16,6 @@ use serde_json::json;
 use std::{
     cell::RefCell,
     net::SocketAddr,
-    num::NonZeroU32,
     rc::Rc,
     sync::{
         Arc, Condvar, Mutex,
@@ -56,7 +55,7 @@ pub struct Diagnostics {
 struct Outer {
     bootstrap: Mutex<Option<Result<Bootstrap, Error>>>,
     bootstrapped: Condvar,
-    report: Mutex<Option<String>>,
+    report: Mutex<Option<Report>>,
     report_generation: AtomicU64,
     stop: AtomicBool,
     diagnostics: Mutex<Diagnostics>,
@@ -331,13 +330,14 @@ impl Authority {
         self.ctl.endpoints.clone()
     }
 
-    /// Report shares and RDMA NICs in this Pod's report annotation.
+    /// Report usable disk cache bytes and RDMA NICs in this Pod's report
+    /// annotation.
     pub fn report(
         &mut self,
-        shares: u32,
+        capacity_bytes: u64,
         rdma_nics: Vec<racer_wire::control::RailMapping>,
     ) -> Result<(), Error> {
-        self.ctl.outer.set_report(shares, rdma_nics)?;
+        self.ctl.outer.set_report(capacity_bytes, rdma_nics)?;
         self.executor.notifier().notify();
         Ok(())
     }
@@ -402,15 +402,15 @@ impl Outer {
 
     fn set_report(
         &self,
-        shares: u32,
+        capacity_bytes: u64,
         rdma_nics: Vec<racer_wire::control::RailMapping>,
     ) -> Result<(), Error> {
         let report = Report {
-            shares: NonZeroU32::new(shares).ok_or(Error::InvalidConfiguration)?,
+            capacity_bytes,
             rdma_nics,
         };
-        let encoded = rails::encode_report(&report).map_err(|_| Error::InvalidConfiguration)?;
-        *self.report.lock().unwrap_or_else(|e| e.into_inner()) = Some(encoded);
+        rails::encode_report(&report).map_err(|_| Error::InvalidConfiguration)?;
+        *self.report.lock().unwrap_or_else(|e| e.into_inner()) = Some(report);
         self.report_generation.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
@@ -539,17 +539,27 @@ async fn bound_to_installation(shared: &Shared, uid: &str) -> Result<(), Error> 
     Ok(())
 }
 
-/// Patch this Pod's report annotation whenever a new report arrives.
+/// Patch this Pod's report annotation whenever a new report arrives, or the
+/// primary starts or stops reading capacity.
 async fn reporter(shared: Rc<Shared>, outer: Arc<Outer>, signal: Signal) {
     let mut written: Option<String> = None;
     let mut backoff = 1;
     while !shared.stopping.get() {
         let generation = signal.generation();
+        let lease = shared.primary_lease.generation();
+        let reads_capacity = shared.primary.borrow().reads_capacity;
         let wanted = outer
             .report
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .clone();
+            .as_ref()
+            .and_then(|r| {
+                rails::encode_report(&Report {
+                    capacity_bytes: if reads_capacity { r.capacity_bytes } else { 0 },
+                    rdma_nics: r.rdma_nics.clone(),
+                })
+                .ok()
+            });
         if wanted.is_some() && wanted != written {
             let patch = json!({"metadata": {"annotations": {annotations::REPORT: wanted}}});
             match shared
@@ -571,7 +581,13 @@ async fn reporter(shared: Rc<Shared>, outer: Arc<Outer>, signal: Signal) {
                 }
             }
         }
-        let _ = rt::timeout(Duration::from_secs(60), signal.changed(generation)).await;
+        let ours = std::pin::pin!(signal.changed(generation));
+        let primary = std::pin::pin!(shared.primary_lease.changed(lease));
+        let _ = rt::timeout(
+            Duration::from_secs(60),
+            futures::future::select(ours, primary),
+        )
+        .await;
     }
 }
 
@@ -610,13 +626,14 @@ impl Handle {
         self.endpoints.clone()
     }
 
-    /// Report shares and RDMA NICs in this Pod's report annotation.
+    /// Report usable disk cache bytes and RDMA NICs in this Pod's report
+    /// annotation.
     pub fn report(
         &self,
-        shares: u32,
+        capacity_bytes: u64,
         rdma_nics: Vec<racer_wire::control::RailMapping>,
     ) -> Result<(), Error> {
-        self.outer.set_report(shares, rdma_nics)?;
+        self.outer.set_report(capacity_bytes, rdma_nics)?;
         self.notifier.notify();
         Ok(())
     }

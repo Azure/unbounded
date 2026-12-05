@@ -49,7 +49,9 @@ scoping is inherent to the per-site component):
 | `--dhcp-interface` | *(none - relay mode)* | NIC for broadcast DHCP |
 | `--site` | *(none)* | Scope to machines with a specific site label |
 | `--http-port` | 8880 | HTTP server port |
-| `--cache-dir` | `~/.unbounded/metalman/cache` | Local cache for downloaded images |
+| `--cache-dir` | `/var/cache/metalman` (operator) or `~/.unbounded/metalman/cache` (standalone) | Cache for pre-warmed images and the agent tarball. The operator backs it with an emptyDir, so it survives container restarts and is cleared when the pod is deleted |
+| `--agent-base-url` | `https://github.com/Azure/unbounded/releases` | Release location metalman downloads `unbounded-agent` from. The operator passes `spec.components.metalman.agentBaseURL` from the Site when it is set |
+| `--bootstrap-artifacts-ref` | release-matched `bootstrap-artifacts` image | Bootstrap artifact bundle pre-warmed for the cluster's Kubernetes version. Empty disables the bundle and leaves the agent on its normal download sources |
 | `--health-port` | 8081 | Health/readiness probe port |
 | `--serve-url` | | External URL of this metalman instance |
 | `--default-netboot-image` | release-matched `netboot` image | Configured netboot OCI artifact used when `spec.host.netboot.netbootImage` is omitted |
@@ -98,6 +100,51 @@ Template context includes `.Machine`, `.ApiserverURL`, `.ServeURL`, `.Kubernetes
 
 See the [CRD Reference]({{< relref "/reference/machina-crd" >}}) for the full Machine spec.
 
+## Bootstrapping without internet access
+
+A netbooted Machine needs the machine image, the netboot image, the
+`unbounded-agent` tarball, its agent rootfs image, the Kubernetes binaries and
+container image archives, and the images of the DaemonSets that run on the node.
+Metalman pre-warms all of them and serves them from its own HTTP port, so the
+node only needs network routes to Metalman, the API server, and its NTP servers.
+
+Metalman derives what to warm from cluster state, not from a list:
+
+- the machine and netboot images of each Machine,
+- `spec.agent.image` when it is set, otherwise every default agent rootfs image
+  for the Machine's architecture, GPU and non-GPU,
+- the bootstrap artifact bundle for the cluster's Kubernetes version,
+- the `unbounded-agent` tarball for the Machine's architecture,
+- the images of DaemonSets whose `nodeSelector` matches the labels the node will
+  carry.
+
+It serves them through a read-only distribution endpoint on the same port as the
+file server (`/v2/`). Nothing outside the pre-warmed set is served; a request for
+any other image returns `404` rather than being fetched upstream. The agent
+configuration metalman renders sets the agent's registry mirror to Metalman, and
+containerd's `_default` hosts file lists Gantry and then Metalman, so the
+DaemonSet images resolve locally after the node joins.
+
+Metalman itself still needs outbound access to the registries and to the agent
+release location. To mirror the tarball from somewhere other than GitHub, set the
+Site field:
+
+```yaml
+apiVersion: unbounded-cloud.io/v1alpha3
+kind: Site
+metadata:
+  name: rack-a
+spec:
+  components:
+    metalman:
+      agentBaseURL: https://mirror.example.com/unbounded/releases
+```
+
+A Machine that sets `spec.agent.url` downloads the tarball from that URL instead of
+from Metalman. `spec.agent.baseURL` and `spec.agent.version` change where Metalman
+fetches the tarball, but Metalman still serves it. A Machine that sets
+`spec.agent.downloads` keeps its own artifact sources, so it is not LAN-only.
+
 ## Machine CRD
 
 A Machine represents a single bare-metal host. The
@@ -140,6 +187,47 @@ spec:
 ```
 
 Store BMC passwords in a Secret referenced by `passwordRef`. `passwordRef.key` names the Secret key that holds the password and defaults to `password`. See the [CRD Reference]({{< relref "/reference/machina-crd" >}}) for all fields.
+
+After the Machine is created, use `kubectl unbounded machine trust` to populate
+`redfish.certFingerprint`; see [Trust Anchors](#trust-anchors).
+
+## Trust Anchors
+
+Metalman does not use trust on first use for the Redfish certificate. The
+certificate fingerprint must be pinned into `spec.host.netboot` before
+provisioning can complete:
+
+| Trust anchor | Spec field | Observation |
+|--------------|------------|-------------|
+| Redfish certificate | `spec.host.netboot.redfish.certFingerprint` | `status.redfish.observedCertFingerprint` |
+
+### Redfish certificate
+
+When metalman first connects to a BMC, it records the certificate fingerprint
+in `status.redfish.observedCertFingerprint` and sets
+`RedfishReachable=False` with reason `CertificateNotTrusted`. Verify the
+fingerprint out of band, then run:
+
+```bash
+kubectl unbounded machine trust server-01
+```
+
+The command shows the observed values, asks for confirmation, and writes them
+to `spec.host.netboot`. It waits for `RedfishReachable=True` after pinning the
+Redfish certificate. It does not reboot the machine.
+
+To pin a value you already verified:
+
+```bash
+kubectl unbounded machine trust server-01 --redfish-cert-fingerprint aa:bb:cc:dd:ee:ff:00:11:22:33:44:55:66:77:88:99:aa:bb:cc:dd:ee:ff:00:11:22:33:44:55:66:77:88:99
+```
+
+`--yes` skips confirmation, `--replace` replaces an existing pin, and
+`--timeout` bounds the Redfish reachability wait (default `2m`; `0` waits
+indefinitely).
+
+The deprecated `status.redfish.certFingerprint` field is migrated into spec
+automatically and cleared.
 
 ## Bonds and VLANs
 
@@ -278,9 +366,18 @@ The `key` field defaults to `user-data` but can be overridden to select a differ
 
 If the referenced ConfigMap does not exist, metalman falls back to the default minimal cloud-config. If the ConfigMap exists but the referenced key is not found, metalman returns an error and the machine will not receive user-data.
 
+Metalman allows 20 minutes from the installer reboot handoff for first-boot cloud-init to complete and the Node to register. The budget includes firmware POST, which can consume most of it on large GPU servers. Set `spec.host.netboot.cloudInitTimeout` to a positive duration to override the default for a Machine:
+
+```yaml
+spec:
+  host:
+    netboot:
+      cloudInitTimeout: 30m
+```
+
 ## Boot Flow
 
-1. **Repave requested.** A `HostReplace` `MachineOperation` targets the Machine. Metalman sets the boot override and force-restarts the server. For `bootProtocol: PXE`, it selects PXE boot. For `bootProtocol: HTTP`, it sets a Redfish UEFI HTTP boot URL from the netboot image metadata. For `bootProtocol: VirtualMedia`, it prepares an operation-owned bootstrap ISO and mounts it through Redfish.
+1. **Repave requested.** The Machine's Redfish certificate must already be trusted; otherwise metalman cannot connect to the BMC. A `HostReplace` `MachineOperation` targets the Machine. Metalman sets the boot override and force-restarts the server. For `bootProtocol: PXE`, it selects PXE boot. For `bootProtocol: HTTP`, it sets a Redfish UEFI HTTP boot URL from the netboot image metadata. For `bootProtocol: VirtualMedia`, it prepares an operation-owned bootstrap ISO and mounts it through Redfish.
 2. **Boot handoff.** In PXE mode, DHCP assigns the static IP by MAC, advertises the TFTP bootfile, and TFTP serves `shimx64.efi`. In HTTP mode, Metalman configures the first lease as a static Redfish EthernetInterface and the firmware downloads the Redfish-supplied URL from Metalman's HTTP server; DHCP is not required for this path. In VirtualMedia mode, the firmware boots the mounted ISO; Metalman suppresses DHCP/TFTP boot hints, although the BMC must still retrieve the staged media.
 3. **GRUB decision.** A rendered `grub.cfg` checks for an active `HostReplace` `MachineOperation` targeting the Machine. If a repave is requested, GRUB boots the PXE installer; otherwise it chainloads the local OS. VirtualMedia carries install intent in its operation-owned ISO. When a Machine has multiple DHCP leases, metalman renders the lease matching the request source IP and passes that lease's MAC as `unbounded.boot_mac`.
    With `network` set, the ISO's GRUB does not use the network. It boots the installer from the ISO. The installer sets up the bond and VLANs, then gets its install instructions from `/bootmedia/<id>/install`.
@@ -354,7 +451,7 @@ Running metalman's DHCP server on a network segment that already has an active D
 
 **DHCP not responding.** Confirm `--dhcp-interface` points to the correct NIC (broadcast mode) or that your relay agent forwards to metalman's DHCP port. Check that no other DHCP server is competing on the same segment.
 
-**BMC connection failures.** Metalman uses TLS TOFU for Redfish - the first connection captures the BMC certificate fingerprint in `status.redfish.certFingerprint`. If a BMC certificate rotates, clear the fingerprint from the Machine status. Verify HTTPS/443 connectivity from metalman to the BMC.
+**BMC connection failures.** Metalman connects only with the trusted fingerprint in `spec.host.netboot.redfish.certFingerprint`. Check the `RedfishReachable` condition. If the fingerprint is not set, verify `status.redfish.observedCertFingerprint` and run `kubectl unbounded machine trust NAME`. If the BMC certificate rotated, verify the new observation and run `kubectl unbounded machine trust NAME --replace`. Verify HTTPS/443 connectivity from metalman to the BMC.
 
 **TPM attestation rejected (403).** The EK public key has changed since the initial TOFU. If the TPM was legitimately replaced, clear `status.tpm.ekPublicKey` from the Machine CR to allow re-enrollment.
 

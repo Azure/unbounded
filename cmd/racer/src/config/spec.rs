@@ -25,8 +25,7 @@ pub struct Var {
     pub default: Default,
     pub scope: Scope,
     pub owner: Owner,
-    /// Reference documentation section.
-    pub group: Group,
+    pub tier: Tier,
     pub doc: &'static str,
 }
 
@@ -106,47 +105,22 @@ pub enum Owner {
     Operator,
 }
 
-/// Documentation sections, in output order.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Group {
-    Control,
-    Threads,
-    Hardware,
-    Gpu,
-    Storage,
-    Admission,
-    Limits,
-    Network,
-    Origin,
-    Prefetch,
-    Writes,
-    Timeouts,
-    Diagnostics,
-    Kubernetes,
-    Operator,
+/// Who may set a variable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tier {
+    /// An administrator setting in `racer-settings`. Documented.
+    Setting,
+    /// Pod wiring the operator or kubelet sets. Documented as such.
+    Wiring,
+    /// A test and benchmark override. Not documented; the operator drops it as
+    /// retired. Honored only by debug builds or with [`TEST_OVERRIDES`] set to
+    /// `1`; otherwise a set value is logged and ignored.
+    Hidden,
 }
 
-impl Group {
-    pub fn title(self) -> &'static str {
-        match self {
-            Self::Control => "Control and identity",
-            Self::Threads => "Threads",
-            Self::Hardware => "RDMA and CPU",
-            Self::Gpu => "GPU reads",
-            Self::Storage => "Storage",
-            Self::Admission => "Disk retention",
-            Self::Limits => "Admission budgets",
-            Self::Network => "Listeners and peers",
-            Self::Origin => "Origins",
-            Self::Prefetch => "Prefetch",
-            Self::Writes => "Writes",
-            Self::Timeouts => "Timeouts",
-            Self::Diagnostics => "Diagnostics",
-            Self::Kubernetes => "Cluster control (managed mode)",
-            Self::Operator => "Operator",
-        }
-    }
-}
+/// Lets a release build honor [`Tier::Hidden`] variables when set to `1`.
+/// Not in the operator's table, so `racer-settings` cannot set it.
+pub const TEST_OVERRIDES: &str = "RACER_TEST_OVERRIDES";
 
 /// A configuration failure that names the variable, its value, and why it
 /// was refused.
@@ -284,20 +258,40 @@ impl Values {
     }
 }
 
-/// Reject variables with the owned prefix that the table does not list.
-pub fn reject_unknown<'a>(
+/// Check an environment's names before parsing. A `RACER_*` name that is
+/// neither in the table nor in `retired` fails. Retired names, and hidden ones
+/// unless `hidden` allows them, are logged and dropped, so a stale settings
+/// ConfigMap cannot stop a Pod from starting. Returns what remains.
+pub fn screen(
     table: &[Var],
-    names: impl IntoIterator<Item = &'a str>,
-) -> Result<(), ConfigError> {
-    for name in names {
-        if name.starts_with(PREFIX) && !table.iter().any(|var| var.name == name) {
-            return Err(ConfigError::new(
-                name,
-                "unknown variable; see the Racer configuration reference for accepted names",
-            ));
+    retired: &[&str],
+    environment: &BTreeMap<String, String>,
+    hidden: bool,
+) -> Result<BTreeMap<String, String>, ConfigError> {
+    let mut kept = BTreeMap::new();
+    for (name, value) in environment {
+        let ignored = match table.iter().find(|var| var.name == name) {
+            Some(var) => var.tier == Tier::Hidden && !hidden,
+            None if retired.contains(&name.as_str()) => true,
+            None if name.starts_with(PREFIX) => {
+                return Err(ConfigError::new(
+                    name,
+                    "unknown variable; see the Racer configuration reference for accepted names",
+                ));
+            }
+            None => continue,
+        };
+        if ignored && table.iter().any(|var| var.name == name) {
+            eprintln!(
+                "racer: ignoring internal setting {name}; set RACER_TEST_OVERRIDES=1 to honor it in tests and benchmarks"
+            );
+        } else if ignored {
+            eprintln!("racer: ignoring retired setting {name}");
+        } else {
+            kept.insert(name.clone(), value.clone());
         }
     }
-    Ok(())
+    Ok(kept)
 }
 
 /// Apply a variable's syntax and single-variable bounds to one value.
@@ -455,34 +449,32 @@ pub fn default_cell(var: &Var) -> String {
     }
 }
 
-/// The generated reference: one Markdown table per group, in group order.
+/// The generated reference: the settings, then the wiring the operator sets.
+/// Hidden variables are not listed.
 pub fn markdown(table: &[Var]) -> String {
-    let mut groups: Vec<Group> = table.iter().map(|var| var.group).collect();
-    groups.sort();
-    groups.dedup();
-    let mut out = String::new();
-    for group in groups {
-        out.push_str(&format!("#### {}\n\n", group.title()));
-        out.push_str("| Variable | Default | Scope | Accepted | Description |\n");
-        out.push_str("| --- | --- | --- | --- | --- |\n");
-        for var in table.iter().filter(|var| var.group == group) {
-            let scope = match (var.owner, var.scope) {
-                (Owner::Operator, _) => "Operator",
-                (Owner::Authority, _) => "Node",
-                (_, Scope::Node) => "Node",
-                (_, Scope::PerWorker) => "Per I/O worker",
-            };
-            out.push_str(&format!(
-                "| `{}` | {} | {} | {} | {} |\n",
-                var.name,
-                markdown_cell(&default_cell(var)),
-                scope,
-                markdown_cell(&accepted(var)),
-                markdown_cell(var.doc),
-            ));
-        }
-        out.push('\n');
+    let mut out = String::from("#### Settings\n\n");
+    out.push_str("| Variable | Default | Accepted | Description |\n");
+    out.push_str("| --- | --- | --- | --- |\n");
+    for var in table.iter().filter(|var| var.tier == Tier::Setting) {
+        out.push_str(&format!(
+            "| `{}` | {} | {} | {} |\n",
+            var.name,
+            markdown_cell(&default_cell(var)),
+            markdown_cell(&accepted(var)),
+            markdown_cell(var.doc),
+        ));
     }
+    out.push_str("\n#### Set by the operator\n\n");
+    out.push_str("| Variable | Description |\n");
+    out.push_str("| --- | --- |\n");
+    for var in table.iter().filter(|var| var.tier == Tier::Wiring) {
+        out.push_str(&format!(
+            "| `{}` | {} |\n",
+            var.name,
+            markdown_cell(var.doc)
+        ));
+    }
+    out.push('\n');
     out
 }
 
@@ -502,9 +494,12 @@ fn json_string(text: &str) -> String {
 }
 
 /// Machine-readable table for out-of-process validators such as the operator.
-pub fn json(table: &[Var], empty_unset: &dyn Fn(&str) -> bool) -> String {
-    let mut out = String::from("[\n");
-    for (index, var) in table.iter().enumerate() {
+/// Settings and wiring carry their rules; wiring is marked `operator_set`.
+/// Hidden variables and `retired` names carry only their name, marked
+/// `retired`, so the operator drops them from `racer-settings`.
+pub fn json(table: &[Var], retired: &[&str], empty_unset: &dyn Fn(&str) -> bool) -> String {
+    let mut entries = Vec::new();
+    for var in table.iter().filter(|var| var.tier != Tier::Hidden) {
         let owner = match var.owner {
             Owner::Dataplane => "dataplane",
             Owner::Authority => "authority",
@@ -536,19 +531,25 @@ pub fn json(table: &[Var], empty_unset: &dyn Fn(&str) -> bool) -> String {
             Default::Value(text) => json_string(text),
             Default::Unset(_) => "null".into(),
         };
-        out.push_str(&format!(
-            "  {{\"name\": {}, \"owner\": \"{owner}\", \"scope\": \"{scope}\", {kind}, \"default\": {default}, \"empty_unset\": {}}}",
+        let operator_set = if var.tier == Tier::Wiring && var.name.starts_with(PREFIX) {
+            ", \"operator_set\": true"
+        } else {
+            ""
+        };
+        entries.push(format!(
+            "  {{\"name\": {}, \"owner\": \"{owner}\", \"scope\": \"{scope}\", {kind}, \"default\": {default}, \"empty_unset\": {}{operator_set}}}",
             json_string(var.name),
             empty_unset(var.name)
         ));
-        out.push_str(if index + 1 == table.len() {
-            "\n"
-        } else {
-            ",\n"
-        });
     }
-    out.push_str("]\n");
-    out
+    let hidden = table.iter().filter(|var| var.tier == Tier::Hidden);
+    for name in hidden.map(|var| var.name).chain(retired.iter().copied()) {
+        entries.push(format!(
+            "  {{\"name\": {}, \"retired\": true}}",
+            json_string(name)
+        ));
+    }
+    format!("[\n{}\n]\n", entries.join(",\n"))
 }
 
 impl From<ConfigError> for crate::error::Error {

@@ -3,9 +3,9 @@
 //! Slot `i` is page `next + i`. Slots hold [`EffectId`]s, not futures: the interpreter keeps the
 //! probe, fill and selection operations and their page buffers keyed by those ids, and answers
 //! each with an [`Input`]. [`ReadWindow::pump`] plans new work (client credits, direct fills of
-//! the head plus `direct_ahead`, up to [`SELECTIONS`] provider selections, spill holds past the
-//! window) and [`ReadWindow::next`] delivers pages strictly in order; a failure waits in its slot
-//! until it reaches the head.
+//! the head plus `direct_ahead`, up to [`SELECTIONS`] provider selections) and
+//! [`ReadWindow::next`] delivers pages strictly in order; a failure waits in its slot until it
+//! reaches the head.
 //!
 //! The node-wide scheduler is outside: which pages other windows of the version are busy with
 //! and how many granted flights are spare arrive as [`Facts`]; pages other selections offer
@@ -43,15 +43,6 @@ pub fn retry_delay(retry: u8) -> Duration {
     }
 }
 
-/// Spill work (hold plus spill fill) a read keeps in flight.
-pub const SPILL_FILLS: usize = 2;
-
-/// Lifetime of a read's spill hold. A page whose hold expires before delivery is fetched again.
-pub const SPILL_HOLD: Duration = Duration::from_secs(60);
-
-/// A spill hold epoch: each held page owes exactly one release under it.
-pub type Epoch = u64;
-
 /// Fixed shape of one read.
 #[derive(Clone, Copy, Debug)]
 pub struct WindowConfig {
@@ -64,8 +55,6 @@ pub struct WindowConfig {
     pub sealed: bool,
     /// Never selects; fills its whole window directly.
     pub passthrough: bool,
-    /// Pages past the window that may be held on disk (0: no spill).
-    pub spill: usize,
     pub budget: PageBudget,
 }
 
@@ -110,24 +99,12 @@ impl Slot {
     }
 }
 
-/// What a probe of a page should read.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ProbeFrom {
-    /// Memory (plaintext; a sealed read probes live plaintext only).
-    Memory,
-    /// The page's held disk copy, after the spill fill `after` finishes when set.
-    Held { after: Option<EffectId> },
-}
-
 /// One external effect.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Effect {
-    /// Probe `page`; answer [`Input::Probed`].
-    Probe {
-        id: EffectId,
-        page: u64,
-        from: ProbeFrom,
-    },
+    /// Probe `page` in memory (live plaintext only for a sealed read); answer
+    /// [`Input::Probed`].
+    Probe { id: EffectId, page: u64 },
     /// Fill `page` through its owning worker; answer [`Input::Fetched`].
     Fetch {
         id: EffectId,
@@ -145,16 +122,6 @@ pub enum Effect {
         pages: BTreeSet<u64>,
         budget: AcquisitionBudgetSpec,
     },
-    /// Hold `page` on disk for `hold`; answer [`Input::Held`].
-    Hold {
-        id: EffectId,
-        page: u64,
-        hold: Duration,
-    },
-    /// Fill held `page`, persisting it under the hold; answer [`Input::SpillFilled`].
-    SpillFill { id: EffectId, page: u64 },
-    /// Release spill holds. Each `(page, epoch)` appears exactly once over the read.
-    Release(Vec<(u64, Epoch)>),
     /// Drop the interpreter's buffer for `handle` (a page that will never be delivered).
     Discard(EffectId),
 }
@@ -206,10 +173,7 @@ pub enum Fetched {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Input {
     /// `found`: a valid page is now held under `id`.
-    Probed {
-        id: EffectId,
-        found: bool,
-    },
+    Probed { id: EffectId, found: bool },
     Fetched {
         id: EffectId,
         result: Result<Fetched, Error>,
@@ -221,18 +185,7 @@ pub enum Input {
         started: bool,
     },
     /// Another selection of the version offered `page`, held under `handle`.
-    Offered {
-        page: u64,
-        handle: EffectId,
-    },
-    Held {
-        id: EffectId,
-        result: Result<Epoch, Error>,
-    },
-    SpillFilled {
-        id: EffectId,
-        ok: bool,
-    },
+    Offered { page: u64, handle: EffectId },
     /// The read's scope ended, or the client went away.
     Cancel(Error),
 }
@@ -254,21 +207,6 @@ pub enum Next {
     Fail(Error),
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Spilling {
-    Holding(EffectId),
-    Filling(EffectId),
-    Spilled,
-}
-
-#[derive(Debug, Default)]
-struct Spill {
-    limit: usize,
-    refused: bool,
-    pages: BTreeMap<u64, Spilling>,
-    held: BTreeMap<u64, Epoch>,
-}
-
 /// The window machine. See the module docs.
 pub struct ReadWindow {
     config: WindowConfig,
@@ -277,11 +215,6 @@ pub struct ReadWindow {
     selections: BTreeMap<EffectId, BTreeSet<u64>>,
     /// Per page: `Unavailable` restarts (capped by [`PAGE_RETRIES`]) and all restarts.
     retries: BTreeMap<u64, (u8, u8)>,
-    spill: Option<Spill>,
-    /// Spill fills moved into a probe; their completion is ignored.
-    moved: BTreeSet<EffectId>,
-    /// Holds still pending when the read ended, by page: released on completion.
-    orphans: BTreeMap<EffectId, u64>,
     error: Option<Error>,
     terminated: bool,
     /// Scratch slot kinds for planning, reused across pumps.
@@ -301,12 +234,6 @@ impl ReadWindow {
             slots: VecDeque::new(),
             selections: BTreeMap::new(),
             retries: BTreeMap::new(),
-            spill: (config.spill > 0).then(|| Spill {
-                limit: config.spill,
-                ..Spill::default()
-            }),
-            moved: BTreeSet::new(),
-            orphans: BTreeMap::new(),
             error: None,
             terminated: false,
             kinds: Vec::new(),
@@ -394,11 +321,6 @@ impl ReadWindow {
         }
     }
 
-    /// Spill pages held and not yet released.
-    pub fn held(&self) -> impl Iterator<Item = (&u64, &Epoch)> {
-        self.spill.iter().flat_map(|spill| spill.held.iter())
-    }
-
     fn page_at(&self, index: usize) -> u64 {
         self.next + index as u64
     }
@@ -450,9 +372,7 @@ impl ReadWindow {
         self.refill(&mut reserve, ids, out);
         if let Err(error) = self.admit(now, facts, ids, out) {
             self.error = Some(error);
-            return;
         }
-        self.admit_spill(now, ids, out);
     }
 
     fn refill(
@@ -468,40 +388,10 @@ impl ReadWindow {
             if !reserve(number) {
                 break;
             }
-            let from = match self
-                .spill
-                .as_mut()
-                .map(|spill| spill.pages.get(&number).copied())
-            {
-                Some(Some(Spilling::Spilled)) => {
-                    self.spill.as_mut().unwrap().pages.remove(&number);
-                    // A sealed read probes memory only; the GPU decrypts the disk copy.
-                    if self.config.sealed {
-                        ProbeFrom::Memory
-                    } else {
-                        ProbeFrom::Held { after: None }
-                    }
-                }
-                Some(Some(Spilling::Filling(fill))) => {
-                    self.spill.as_mut().unwrap().pages.remove(&number);
-                    self.moved.insert(fill);
-                    if self.config.sealed {
-                        ProbeFrom::Memory
-                    } else {
-                        ProbeFrom::Held { after: Some(fill) }
-                    }
-                }
-                // A pending hold stays with the spill state so it is released exactly once.
-                _ => ProbeFrom::Memory,
-            };
             let id = ids.allocate();
             self.issued.insert(id, number);
             self.slots.push_back(Slot::Probing(id));
-            out.push(Effect::Probe {
-                id,
-                page: number,
-                from,
-            });
+            out.push(Effect::Probe { id, page: number });
         }
     }
 
@@ -593,45 +483,6 @@ impl ReadWindow {
         Ok(AcquisitionBudgetSpec::from(&budget))
     }
 
-    fn admit_spill(&mut self, now: Instant, ids: &mut EffectIds, out: &mut Vec<Effect>) {
-        let start = self.page_at(self.slots.len());
-        let end_page = self.config.end;
-        let hold = match self.config.budget {
-            PageBudget::Client { deadline } => {
-                SPILL_HOLD.min(deadline.saturating_duration_since(now))
-            }
-            PageBudget::Progressing { .. } => SPILL_HOLD,
-        };
-        let Some(spill) = self.spill.as_mut() else {
-            return;
-        };
-        if spill.refused || hold.is_zero() {
-            return;
-        }
-        let mut active = spill
-            .pages
-            .values()
-            .filter(|state| !matches!(state, Spilling::Spilled))
-            .count();
-        let end = start.saturating_add(spill.limit as u64).min(end_page);
-        for number in start..end {
-            if active >= SPILL_FILLS {
-                break;
-            }
-            if spill.pages.contains_key(&number) || spill.held.contains_key(&number) {
-                continue;
-            }
-            let id = ids.allocate();
-            spill.pages.insert(number, Spilling::Holding(id));
-            out.push(Effect::Hold {
-                id,
-                page: number,
-                hold,
-            });
-            active += 1;
-        }
-    }
-
     /// Feed one completion. `scope_live` is false once the read's scope ended: transient failures
     /// are then not retried.
     ///
@@ -641,7 +492,6 @@ impl ReadWindow {
         &mut self,
         input: Input,
         scope_live: bool,
-        ids: &mut EffectIds,
         out: &mut Vec<Effect>,
     ) -> Result<(), Stale> {
         match input {
@@ -650,8 +500,6 @@ impl ReadWindow {
                 self.terminate(out);
                 Ok(())
             }
-            Input::Held { id, result } => self.on_held(id, result, ids, out),
-            Input::SpillFilled { id, ok } => self.on_spill_filled(id, ok, out),
             _ if self.terminated => {
                 if let Input::Probed { id, found: true }
                 | Input::Fetched { id, result: Ok(_) }
@@ -745,87 +593,7 @@ impl ReadWindow {
         true
     }
 
-    fn on_held(
-        &mut self,
-        id: EffectId,
-        result: Result<Epoch, Error>,
-        ids: &mut EffectIds,
-        out: &mut Vec<Effect>,
-    ) -> Result<(), Stale> {
-        if let Some(page) = self.orphans.remove(&id) {
-            if let Ok(epoch) = result {
-                out.push(Effect::Release(vec![(page, epoch)]));
-            }
-            return Ok(());
-        }
-        let horizon = self.page_at(self.slots.len());
-        let Some(spill) = self.spill.as_mut() else {
-            return Err(Stale(id));
-        };
-        let Some((&number, _)) = spill
-            .pages
-            .iter()
-            .find(|(_, state)| **state == Spilling::Holding(id))
-        else {
-            return Err(Stale(id));
-        };
-        match result {
-            Err(_) => {
-                // Hold limits, a missing key or no disk: keep the memory window.
-                spill.refused = true;
-                spill.pages.remove(&number);
-            }
-            // The window reached the page while its hold was pending.
-            Ok(epoch) if number < horizon => {
-                spill.pages.remove(&number);
-                out.push(Effect::Release(vec![(number, epoch)]));
-            }
-            Ok(epoch) => {
-                spill.held.insert(number, epoch);
-                let fill = ids.allocate();
-                spill.pages.insert(number, Spilling::Filling(fill));
-                out.push(Effect::SpillFill {
-                    id: fill,
-                    page: number,
-                });
-            }
-        }
-        Ok(())
-    }
-
-    fn on_spill_filled(
-        &mut self,
-        id: EffectId,
-        ok: bool,
-        out: &mut Vec<Effect>,
-    ) -> Result<(), Stale> {
-        if self.moved.remove(&id) {
-            return Ok(());
-        }
-        let Some(spill) = self.spill.as_mut() else {
-            return Err(Stale(id));
-        };
-        let Some((&number, _)) = spill
-            .pages
-            .iter()
-            .find(|(_, state)| **state == Spilling::Filling(id))
-        else {
-            return Err(Stale(id));
-        };
-        if ok {
-            spill.pages.insert(number, Spilling::Spilled);
-            return Ok(());
-        }
-        spill.pages.remove(&number);
-        if let Some(epoch) = spill.held.remove(&number) {
-            out.push(Effect::Release(vec![(number, epoch)]));
-        }
-        // A failed spill fill would likely fail again; stop spilling.
-        spill.refused = true;
-        Ok(())
-    }
-
-    /// Deliver the head page if it is ready. A delivered page's spill hold is released.
+    /// Deliver the head page if it is ready.
     pub fn next(&mut self, out: &mut Vec<Effect>) -> Next {
         if let Some(error) = self.error {
             self.terminate(out);
@@ -840,11 +608,6 @@ impl ReadWindow {
                 self.slots.pop_front();
                 let page = self.next;
                 self.next += 1;
-                if let Some(spill) = self.spill.as_mut()
-                    && let Some(epoch) = spill.held.remove(&page)
-                {
-                    out.push(Effect::Release(vec![(page, epoch)]));
-                }
                 Next::Page {
                     page,
                     handle,
@@ -860,7 +623,7 @@ impl ReadWindow {
         }
     }
 
-    /// End the read: release every hold it owns (pending holds on completion) and drop buffers.
+    /// End the read and drop its buffers.
     pub fn terminate(&mut self, out: &mut Vec<Effect>) {
         if self.terminated {
             return;
@@ -873,22 +636,6 @@ impl ReadWindow {
         }
         self.selections.clear();
         self.issued.clear();
-        if let Some(spill) = self.spill.take() {
-            for (page, state) in &spill.pages {
-                match state {
-                    Spilling::Holding(id) => {
-                        self.orphans.insert(*id, *page);
-                    }
-                    Spilling::Filling(id) => {
-                        self.moved.insert(*id);
-                    }
-                    Spilling::Spilled => {}
-                }
-            }
-            if !spill.held.is_empty() {
-                out.push(Effect::Release(spill.held.into_iter().collect()));
-            }
-        }
     }
 }
 
