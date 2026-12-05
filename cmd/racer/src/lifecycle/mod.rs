@@ -492,7 +492,7 @@ struct Control<E> {
 
     changed: Condvar,
 
-    /// Mirrors `State::phase != Running`, read once per lane turn without
+    /// Mirrors `State::phase != Running`, read around each lane poll without
     /// taking the coordinator lock.
     stopping: AtomicBool,
 
@@ -1166,6 +1166,19 @@ async fn drive<S: Scope>(
 ) -> Result<(), S::Error> {
     let registration = if startup { scope.cancel_wait() } else { None };
     let mut registered = false;
+    let check = || -> Result<(), S::Error> {
+        if startup {
+            scope.check()?;
+            control.poll_signal();
+            if control.lock().phase != Phase::Running {
+                return Err(Error::Canceled.into());
+            }
+        } else {
+            // Deadlines diagnose a stuck teardown, never cancel its ownership.
+            record(control, scope.check());
+        }
+        Ok(())
+    };
     std::future::poll_fn(|cx| {
         if let Some(registration) = &registration
             && !registered
@@ -1179,19 +1192,13 @@ async fn drive<S: Scope>(
             }
             record(control, Err(error));
         }
-        if startup {
-            scope.check()?;
-            control.poll_signal();
-            if control.lock().phase != Phase::Running {
-                return Poll::Ready(Err(Error::Canceled.into()));
-            }
-        } else {
-            // Deadlines diagnose a stuck teardown, never cancel its ownership.
-            record(control, scope.check());
-        }
+        check()?;
         if let Poll::Ready(result) = operation.as_mut().poll(cx) {
             return Poll::Ready(result);
         }
+        // Resource polling may acknowledge a stop/cancel wake in reap. Observe
+        // its predicate again before parking; later wakes remain pending.
+        check()?;
         // Park until a wake source fires: a completion, a cross-thread or
         // phase-change wake, cancellation, the parker's own deadline, or the
         // scope deadline. An expired teardown scope is only diagnosed, so it
@@ -1322,6 +1329,11 @@ async fn lane_lifecycle<'a, S: Scope>(
             match poll_turn(&mut *service, cx, &startup, check_scope) {
                 // Parks until a wake source fires or the service's own deadline.
                 Ok(wait) => {
+                    // poll_turn may reap and acknowledge a stop/scope wake that
+                    // arrived after the pre-poll check. Never park past it.
+                    if control.stopping(&startup) {
+                        return Poll::Ready(());
+                    }
                     turn.bound(wait);
                     Poll::Pending
                 }

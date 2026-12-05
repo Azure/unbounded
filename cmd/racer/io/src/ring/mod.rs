@@ -43,7 +43,7 @@ use std::{
     rc::Rc,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicU8, Ordering},
     },
     task::{Context, Poll, Waker},
     time::Instant,
@@ -224,28 +224,43 @@ impl Default for Config {
     }
 }
 
-/// Cross-thread wake endpoint of one lane: coalesced eventfd writes for the
-/// kernel driver, a flag for the simulated one.
+/// Cross-thread wake endpoint of one lane. Wakes only update memory while the
+/// lane runs; the first wake after it commits to parking writes its eventfd.
+/// The simulated driver uses the same handshake without an eventfd.
 #[derive(Debug)]
 pub struct WakeHandle {
     eventfd: Option<OwnedFd>,
 
-    pending: AtomicBool,
+    state: AtomicU8,
 }
 
 impl WakeHandle {
+    const RUNNING: u8 = 0;
+    const NOTIFIED: u8 = 1;
+    const PARKED: u8 = 2;
+
     fn new(eventfd: Option<OwnedFd>) -> Self {
         Self {
             eventfd,
-            pending: AtomicBool::new(false),
+            state: AtomicU8::new(Self::RUNNING),
         }
     }
 
-    /// Wake the lane. Coalesced: at most one eventfd write per lane turn.
+    /// Notify the lane, writing its eventfd only if it may be asleep.
+    /// Repeated notifications coalesce until the lane starts its next turn.
     pub fn wake(&self) {
-        if self.pending.swap(true, Ordering::AcqRel) {
+        // The RMW publishes the caller's work even when already notified.
+        // It races atomically with prepare_park: either the lane sees NOTIFIED
+        // and cannot sleep, or this wake sees PARKED and signals the kernel.
+        if self.state.swap(Self::NOTIFIED, Ordering::AcqRel) != Self::PARKED {
             return;
         }
+        self.signal();
+    }
+
+    /// Signal a wake that observed PARKED. This can finish after the lane has
+    /// resumed, so neither the write nor its eventual CQE acknowledges work.
+    fn signal(&self) {
         let Some(fd) = &self.eventfd else {
             return;
         };
@@ -262,21 +277,59 @@ impl WakeHandle {
 
     /// Whether a wake is pending (not yet observed by the lane).
     pub fn is_pending(&self) -> bool {
-        self.pending.load(Ordering::Acquire)
+        self.state.load(Ordering::Acquire) == Self::NOTIFIED
     }
 
-    /// Consume the pending wake.
-    fn clear(&self) -> bool {
-        self.pending.swap(false, Ordering::AcqRel)
+    /// Acknowledge previous notifications before the owner processes work.
+    /// Wakes during that work remain pending until the next turn.
+    fn begin_turn(&self) {
+        self.state.swap(Self::RUNNING, Ordering::AcqRel);
+    }
+
+    /// Commit to sleeping only if no notification preceded this point. The
+    /// guard restores RUNNING on every exit without erasing a racing wake.
+    fn prepare_park(&self) -> Option<ParkGuard<'_>> {
+        self.state
+            .compare_exchange(
+                Self::RUNNING,
+                Self::PARKED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .ok()
+            .map(|_| ParkGuard(self))
     }
 
     /// Drain the eventfd counter.
     fn drain(&self) {
         if let Some(fd) = &self.eventfd {
             let mut value = 0u64;
-            // SAFETY: nonblocking read into a local u64.
-            unsafe { libc::read(fd.as_raw_fd(), (&mut value as *mut u64).cast(), 8) };
+            loop {
+                // SAFETY: nonblocking read into a local u64.
+                let read =
+                    unsafe { libc::read(fd.as_raw_fd(), (&mut value as *mut u64).cast(), 8) };
+                if read == 8 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR)
+                {
+                    return;
+                }
+            }
         }
+    }
+}
+
+/// The owner is potentially asleep only while this guard exists.
+struct ParkGuard<'a>(&'a WakeHandle);
+
+impl Drop for ParkGuard<'_> {
+    fn drop(&mut self) {
+        // A wake changes PARKED to NOTIFIED. Preserve it even on a timeout,
+        // transient/fatal wait error, or panic before its eventfd write ends.
+        let _ = self.0.state.compare_exchange(
+            WakeHandle::PARKED,
+            WakeHandle::RUNNING,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
     }
 }
 
@@ -987,8 +1040,11 @@ impl Reactor {
 
     /// Process expired deadlines and timers, then up to `budget` CQEs, then
     /// submit queued SQEs (skipping the syscall when the SQ is empty).
+    /// Starts a lane turn: acknowledges wakes before the owner processes its
+    /// ready tasks and other work, including when `budget` is zero.
     /// Returns the number of CQEs processed.
     pub fn reap(&self, budget: usize) -> Result<usize> {
+        self.0.wake.begin_turn();
         let now = self.now();
         let mut wakers = std::mem::take(&mut self.state().wakers);
         let mut state = self.state();
@@ -1008,9 +1064,6 @@ impl Reactor {
             }
         }
         state.timers.expire(now, &mut wakers);
-        if self.0.wake.is_pending() && matches!(state.backend, Backend::Sim(_)) {
-            self.0.wake.clear();
-        }
         let backlog = std::mem::take(&mut state.cancel_backlog);
         for id in backlog {
             Self::cancel_locked(&mut state, id, Error::Canceled);
@@ -1034,7 +1087,8 @@ impl Reactor {
             }
             if user_data == WAKE_TAG {
                 self.0.wake.drain();
-                self.0.wake.clear();
+                // A delayed signal can belong to an earlier turn. Draining
+                // its counter must not acknowledge a newer notification.
                 if !uring::more(flags) {
                     state.wake_armed = false;
                 }
@@ -1046,7 +1100,7 @@ impl Reactor {
                 break;
             }
         }
-        if !state.wake_armed && !state.stopped {
+        if !state.wake_armed {
             drop(state);
             // A failed re-arm leaves `wake_armed` false so the next turn
             // retries; returning early here would drop the wakers of
@@ -1242,19 +1296,33 @@ impl Reactor {
     ///
     /// The kernel driver blocks in one `io_uring_enter` (the eventfd is a
     /// multishot poll on the ring, so cross-thread wakes are completions).
+    /// A notification since the last [`Self::reap`] skips the wait, but still
+    /// submits queued operations. All return paths leave the lane running.
     /// The simulated driver never blocks: with a virtual clock and nothing
     /// runnable it advances the clock to `until`.
     pub fn park(&self, until: Option<Instant>) -> Result<()> {
+        // Reaping can defer a failed re-arm. Never block without a wake poll,
+        // including while stopped and waiting for cancellation fences.
+        if !self.state().wake_armed {
+            self.arm_wake()?;
+        }
         let now = self.now();
+        let timeout = until.map(|until| until.saturating_duration_since(now));
         let mut state = self.state();
+        if timeout.is_some_and(|timeout| timeout.is_zero()) {
+            return match &mut state.backend {
+                Backend::Uring(ring) => ring.submit(),
+                Backend::Sim(_) => Ok(()),
+            };
+        }
+        let Some(_parked) = self.0.wake.prepare_park() else {
+            return match &mut state.backend {
+                Backend::Uring(ring) => ring.submit(),
+                Backend::Sim(_) => Ok(()),
+            };
+        };
         match &mut state.backend {
-            Backend::Uring(ring) => {
-                let timeout = until.map(|until| until.saturating_duration_since(now));
-                if timeout.is_some_and(|timeout| timeout.is_zero()) {
-                    return ring.submit();
-                }
-                ring.wait(timeout)
-            }
+            Backend::Uring(ring) => ring.wait(timeout),
             Backend::Sim(driver) => {
                 if driver.has_cqes() || driver.runnable(now) || self.0.wake.is_pending() {
                     return Ok(());
@@ -1796,3 +1864,6 @@ impl Drop for Sleep {
 
 #[cfg(test)]
 pub(crate) mod tests;
+
+#[cfg(test)]
+mod wake_tests;

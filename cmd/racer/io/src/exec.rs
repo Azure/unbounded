@@ -619,6 +619,76 @@ mod tests {
     }
 
     #[test]
+    fn lane_acknowledges_remote_notifications_before_polling_ready_tasks() {
+        let os = crate::sim::SimOs::new();
+        let clock = crate::ctx::VirtualClock::new();
+        let reactor = Reactor::new(
+            crate::Driver::Sim(os),
+            crate::ring::Config::new(8),
+            crate::WorkerCtx::simulated(&clock, 1, 1),
+        )
+        .unwrap();
+        let mut lane = Lane::new(reactor, ());
+        let saved = Rc::new(RefCell::new(None::<Waker>));
+        let slot = saved.clone();
+        let polls = Rc::new(Cell::new(0));
+        let count = polls.clone();
+        lane.executor
+            .spawn_detached(std::future::poll_fn(move |cx| {
+                count.set(count.get() + 1);
+                *slot.borrow_mut() = Some(cx.waker().clone());
+                Poll::Pending::<()>
+            }));
+        assert_eq!(lane.step().unwrap(), Next::Idle);
+        let waker = saved.borrow_mut().take().unwrap();
+        std::thread::spawn(move || {
+            waker.wake_by_ref();
+            waker.wake_by_ref();
+        })
+        .join()
+        .unwrap();
+        assert!(lane.reactor.wake_handle().is_pending());
+        assert!(lane.has_pending_wake());
+        assert_eq!(lane.step().unwrap(), Next::Idle);
+        assert_eq!(polls.get(), 2);
+        assert!(!lane.has_pending_wake());
+        let deadline = clock.now() + std::time::Duration::from_secs(1);
+        lane.park(Next::WaitUntil(deadline)).unwrap();
+        assert_eq!(
+            clock.now(),
+            deadline,
+            "no sticky notification may spin the lane"
+        );
+    }
+
+    #[test]
+    fn lane_self_wakes_after_reap_are_not_lost_before_park() {
+        struct Notify(Arc<WakeHandle>);
+        impl Tick for Notify {
+            fn tick(&mut self, _: Instant) -> Option<Instant> {
+                self.0.wake();
+                None
+            }
+        }
+        let clock = crate::ctx::VirtualClock::new();
+        let reactor = Reactor::new(
+            crate::Driver::Sim(crate::sim::SimOs::new()),
+            crate::ring::Config::new(8),
+            crate::WorkerCtx::simulated(&clock, 1, 1),
+        )
+        .unwrap();
+        let mut lane = Lane::new(reactor.clone(), Notify(reactor.wake_handle()));
+        assert_eq!(lane.step().unwrap(), Next::Ready);
+        // Even a caller with a stale idle decision cannot sleep over a wake.
+        let start = clock.now();
+        lane.park(Next::WaitUntil(start + std::time::Duration::from_secs(1)))
+            .unwrap();
+        assert_eq!(clock.now(), start);
+        reactor.reap(0).unwrap();
+        assert!(!lane.has_pending_wake());
+    }
+
+    #[test]
     fn duplicate_wakes_coalesce_and_budget_bounds_polls() {
         let executor = LocalExecutor::new(None);
         let polls = Rc::new(Cell::new(0));
