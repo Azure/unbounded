@@ -67,6 +67,7 @@ pub enum TextKind {
 pub enum Unit {
     None,
     Bytes,
+    Micros,
     Millis,
     Seconds,
     Percent,
@@ -389,6 +390,7 @@ pub fn accepted(var: &Var) -> String {
             let unit = match unit {
                 Unit::None => "",
                 Unit::Bytes => " bytes",
+                Unit::Micros => " us",
                 Unit::Millis => " ms",
                 Unit::Seconds => " s",
                 Unit::Percent => " %",
