@@ -927,6 +927,7 @@ impl Service<RequestScope> for IoService {
         self.runtime.crypto.register_driver(cx.waker());
         poll_runtime(&self.runtime).inspect_err(|error| log_fatal("io-runtime-poll", *error))?;
         if let Ok(service) = &mut self.built {
+            let _turn = self.runtime.crypto.begin_turn();
             service.poll_budgeted(cx, budget)?;
         }
         Ok(())
@@ -1021,6 +1022,8 @@ mod fence_tests;
 
 #[cfg(test)]
 mod tests {
+    mod batching;
+
     use super::*;
     use racer_wire::control::CacheId;
     use std::thread;

@@ -27,6 +27,7 @@ use racer_crypto::identity::Keyring;
 use racer_io::ring::IoBuffer;
 use racer_io::xthread::offload;
 use racer_wire::control::KeyId;
+use std::cell::Cell;
 use std::cell::RefCell;
 use std::fmt;
 use std::num::NonZeroUsize;
@@ -704,12 +705,13 @@ impl CryptoShare {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
-    /// Wake one idle sibling to help with `lane`'s backlog.
+    /// Wake one idle sibling to help with `lane`'s backlog. Prefer the most
+    /// recently idle helper, keeping sparse demand on a smaller hot set.
     fn wake_idle(&self, lane: usize) {
         let waker = {
             let mut idle = self.idle();
             idle.iter()
-                .position(|(idle, _)| *idle != lane)
+                .rposition(|(idle, _)| *idle != lane)
                 .map(|index| idle.swap_remove(index).1)
         };
         if let Some(waker) = waker {
@@ -1108,7 +1110,7 @@ impl PageCryptoEngine {
             let (own, backlog) = {
                 let mut slot = self.share.slot(self.lane);
                 let shared = slot.as_mut().ok_or(Error::Io)?;
-                match shared.port.poll_job(cx) {
+                match shared.port.poll_job_notified(cx) {
                     Poll::Pending => (None, false),
                     Poll::Ready(Err(error)) => return Err(error.into()),
                     Poll::Ready(Ok(None)) => {
@@ -1998,8 +2000,35 @@ pub struct CryptoClient {
     metrics: RefCell<Option<crate::telemetry::Metrics>>,
 
     executor: offload::Client<CryptoId, CryptoCompletion, RequestScope>,
+
+    /// Notification batching exists only during a complete steady-state owner
+    /// turn. Lifecycle and standalone callers retain immediate helper wakes.
+    batching: Cell<bool>,
+
+    /// Latest quietly published identity. Submission and completion callbacks
+    /// may reenter, so never overwrite a newer accepted identity with an older one.
+    notify: Cell<Option<CryptoId>>,
 }
+
+/// A whole owner turn, not a future poll. Drop always releases deferred wakes,
+/// including service errors and unwinds. It never abandons accepted work.
+pub(crate) struct CryptoTurn<'a>(&'a CryptoClient);
+
+impl Drop for CryptoTurn<'_> {
+    fn drop(&mut self) {
+        self.0.batching.set(false);
+        if self.0.notify.take().is_some() {
+            self.0.port.queue.notify_worker();
+        }
+    }
+}
+
 impl CryptoClient {
+    pub(crate) fn begin_turn(&self) -> CryptoTurn<'_> {
+        assert!(!self.batching.replace(true), "nested crypto owner turn");
+        CryptoTurn(self)
+    }
+
     pub(crate) fn verify_envelope<'a>(
         &'a self,
         job: Box<crate::peer::forwarding::EnvelopeJob>,
@@ -2029,6 +2058,8 @@ impl CryptoClient {
             port,
             metrics: RefCell::new(None),
             executor,
+            batching: Cell::new(false),
+            notify: Cell::new(None),
         }
     }
     /// Install the I/O writer before admission; crypto never writes this shard.
@@ -2067,7 +2098,7 @@ impl CryptoClient {
         Box::pin(async move {
             let completion = self
                 .executor
-                .execute(
+                .execute_with(
                     &self.port.queue,
                     scope,
                     scope.clock().now(),
@@ -2103,8 +2134,21 @@ impl CryptoClient {
                             }
                         }
                     },
+                    #[allow(clippy::result_large_err)]
+                    // Rejection must return the owned job without allocating.
                     |job| {
-                        job.permit.submitted(job.scope.clock().now());
+                        let before = |job: &mut CryptoJob| {
+                            job.permit.submitted(job.scope.clock().now());
+                        };
+                        if self.batching.get() {
+                            let id = job.id();
+                            self.port.queue.try_submit_deferred(job, before)?;
+                            self.notify
+                                .set(Some(self.notify.get().map_or(id, |last| last.max(id))));
+                            Ok(())
+                        } else {
+                            self.port.queue.try_submit(job, before)
+                        }
                     },
                 )
                 .await?;
@@ -2178,6 +2222,8 @@ impl CryptoClient {
 }
 #[cfg(test)]
 mod tests {
+    mod batching;
+
     use super::*;
     use crate::lifecycle::Service;
     use crate::model::*;

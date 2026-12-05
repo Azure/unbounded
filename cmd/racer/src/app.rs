@@ -2559,6 +2559,12 @@ impl WorkerApplication {
                 self.node
                     .peer_ingress
                     .pop_batch::<64>(self.worker, cx.waker(), budget)?;
+            // Publication wakes may already be consumed. A full batch can
+            // leave accepted connections queued, so request another owner turn.
+            let batch = budget.min(64);
+            if batch != 0 && (clients[batch - 1].is_some() || peers[batch - 1].is_some()) {
+                cx.waker().wake_by_ref();
+            }
             // Take items in place: moving whole batches through iterator adapters
             // copies both arrays on every poll, even when the queues are empty.
             for accepted in clients

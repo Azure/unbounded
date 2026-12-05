@@ -50,6 +50,23 @@ where
         build: impl FnOnce(Permit<I>) -> J,
         submitted: impl FnOnce(&mut J),
     ) -> crate::Result<C, S::Error> {
+        self.execute_with(port, scope, now, identify, build, |job| {
+            port.try_submit(job, submitted)
+        })
+        .await
+    }
+
+    /// Keep the same admission and delivery fences while the owner chooses when
+    /// to notify its worker. Dispatch must publish through the supplied port.
+    pub async fn execute_with<J: Reserved<I>>(
+        &self,
+        port: &ClientPort<I, J, C>,
+        scope: &S,
+        now: std::time::Instant,
+        identify: impl FnOnce(u64) -> I,
+        build: impl FnOnce(Permit<I>) -> J,
+        dispatch: impl FnOnce(J) -> Result<(), SendFailure<J>>,
+    ) -> crate::Result<C, S::Error> {
         scope.check()?;
         let cancellation = scope.cancel_wait();
         let capacity_waiter =
@@ -69,7 +86,7 @@ where
         let registration =
             std::future::poll_fn(|cx| Poll::Ready(self.waiters.register_guard(id, cx.waker())))
                 .await;
-        if let Err(failure) = port.try_submit(job, submitted) {
+        if let Err(failure) = dispatch(job) {
             self.waiters.remove(id);
             return Err(failure.error.into());
         }
@@ -368,6 +385,7 @@ pub fn try_pair<I: Identity, J: Reserved<I>, C: Reserved<I>>(
         closed: AtomicBool::new(false),
         capacity_waker: AtomicWaker::new(),
         worker_waker: AtomicWaker::new(),
+        worker_poll_waker: AtomicWaker::new(),
         client_waker: AtomicWaker::new(),
     });
     Ok((
@@ -457,6 +475,20 @@ impl<I: Identity, J: Reserved<I>, C: Reserved<I>> ClientPort<I, J, C> {
     /// publication attempt, so caller timing excludes reservation waits.
     pub fn try_submit(
         &self,
+        job: J,
+        before_publish: impl FnOnce(&mut J),
+    ) -> Result<(), SendFailure<J>> {
+        self.try_submit_deferred(job, before_publish)?;
+        self.notify_worker();
+        Ok(())
+    }
+
+    /// Publish accepted work without notifying the driver yet. The owner MUST
+    /// notify before ending its turn, including error and unwind paths. Use
+    /// `poll_job_notified` on the worker to avoid an independent channel wake.
+    /// Capacity and validation are unchanged.
+    pub fn try_submit_deferred(
+        &self,
         mut job: J,
         before_publish: impl FnOnce(&mut J),
     ) -> Result<(), SendFailure<J>> {
@@ -468,8 +500,13 @@ impl<I: Identity, J: Reserved<I>, C: Reserved<I>> ClientPort<I, J, C> {
         }
         before_publish(&mut job);
         self.jobs.try_send(job)?;
-        self.handoff.worker_waker.wake();
         Ok(())
+    }
+
+    /// Notify the worker after one or more deferred publications.
+    pub fn notify_worker(&self) {
+        self.handoff.worker_waker.wake();
+        self.handoff.worker_poll_waker.wake();
     }
 
     /// Poll the sole completion waiter; `None` means publication closed and drained.
@@ -496,6 +533,7 @@ impl<I, J, C> ClientPort<I, J, C> {
         self.handoff.closed.store(true, Ordering::Release);
         self.jobs.close();
         self.handoff.worker_waker.wake();
+        self.handoff.worker_poll_waker.wake();
         self.handoff.capacity_waker.wake();
     }
 }
@@ -519,6 +557,25 @@ impl<I: Identity, J: Reserved<I>, C: Reserved<I>> WorkerPort<I, J, C> {
             .as_mut()
             .expect("live worker endpoint")
             .poll_receive(cx)
+    }
+
+    /// Poll using batched driver notifications, with a separate polling waiter
+    /// that cannot replace the registered runtime driver. Do not mix this with
+    /// an outstanding `poll_job` channel waiter.
+    pub fn poll_job_notified(&mut self, cx: &mut Context<'_>) -> Poll<crate::Result<Option<J>>> {
+        // One wake path for both jobs and closure. In particular, do not also
+        // register the SPSC readable waker: deferred publication must be able
+        // to batch driver notifications without waking a second registration.
+        // Keep the worker-level driver independent of an operation poll. A
+        // diagnostic/noop polling context must never replace that driver.
+        self.handoff.worker_poll_waker.register(cx.waker());
+        let jobs = self.jobs.as_mut().expect("live worker endpoint");
+        match jobs.receive() {
+            Ok(None) if !jobs.is_closed() => Poll::Pending,
+            // Acquiring close also acquires the final publication.
+            Ok(None) => Poll::Ready(jobs.receive()),
+            result => Poll::Ready(result),
+        }
     }
 
     /// Take one job without registering a waker; `None` means currently empty or closed.
@@ -1032,6 +1089,8 @@ struct Handoff<I> {
 
     worker_waker: AtomicWaker,
 
+    worker_poll_waker: AtomicWaker,
+
     client_waker: AtomicWaker,
 }
 
@@ -1060,6 +1119,55 @@ struct Waiter<C> {
 /// Admission, delivery, reentry, and owner-lifetime state-space regressions.
 #[cfg(test)]
 mod tests {
+    /// Deferred sends retain admission and wake once when the owner finishes a
+    /// turn. Worker registration is checked before observing publication/close.
+    #[test]
+    fn deferred_notifications_preserve_capacity_job_and_close_wakes() {
+        let (port, mut worker) = pair(7, 2);
+        let drops = Arc::new(AtomicUsize::new(0));
+        let (count, waker) = wake_counter();
+        let (driver, driver_waker) = wake_counter();
+        worker.register_driver(&driver_waker);
+        let mut cx = Context::from_waker(&waker);
+        assert!(worker.poll_job_notified(&mut cx).is_pending());
+        for sequence in 1..=2 {
+            assert!(
+                port.try_submit_deferred(message(&port, sequence, &drops), |_| {})
+                    .is_ok()
+            );
+        }
+        assert_eq!(count.0.load(Ordering::SeqCst), 0);
+        assert_eq!(driver.0.load(Ordering::SeqCst), 0);
+        assert_eq!(port.outstanding(), 2);
+        port.notify_worker();
+        assert_eq!(count.0.load(Ordering::SeqCst), 1);
+        assert_eq!(driver.0.load(Ordering::SeqCst), 1);
+        let Poll::Ready(Ok(Some(first))) = worker.poll_job_notified(&mut cx) else {
+            panic!("first job")
+        };
+        assert_eq!(first.permit().id().2, 1);
+        let Poll::Ready(Ok(Some(second))) = worker.poll_job_notified(&mut cx) else {
+            panic!("second job")
+        };
+        assert_eq!(second.permit().id().2, 2);
+        assert!(worker.complete(first).is_ok());
+        assert!(worker.complete(second).is_ok());
+        drop(port.receive().unwrap());
+        drop(port.receive().unwrap());
+        assert_eq!(port.outstanding(), 0);
+        assert_eq!(drops.load(Ordering::SeqCst), 2);
+        assert!(worker.poll_job_notified(&mut cx).is_pending());
+        worker.register_driver(&driver_waker);
+        let before = count.0.load(Ordering::SeqCst);
+        port.close_submissions();
+        assert!(count.0.load(Ordering::SeqCst) > before);
+        assert_eq!(driver.0.load(Ordering::SeqCst), 2);
+        assert!(matches!(
+            worker.poll_job_notified(&mut cx),
+            Poll::Ready(Ok(None))
+        ));
+    }
+
     /// Cancellation policy for the generic client lifecycle tests.
     #[derive(Clone)]
     struct ClientScope(crate::cancel::Cancellation);

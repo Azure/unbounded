@@ -4165,6 +4165,63 @@ fn peer_tcp_nodelay_assembled_outbound_and_distributed_accept() {
     }
 }
 
+#[test]
+fn a_full_ingress_batch_preserves_owner_readiness_for_unvisited_handoffs() {
+    use std::task::Waker;
+
+    let env = racer_io::Env::host();
+    if crate::test_support::enrollment::reactor(&env).is_none() {
+        return;
+    }
+    let config = crate::test_support::cluster::config(false);
+    let node = Arc::new(NodeState::on(env.ctx.clone()));
+    let (mut app, runtime, _engine) = local_worker(&env, &config, &node, 0);
+    let scope = scope(&env.ctx.clock, Duration::from_secs(5)).unwrap();
+    app.task_scope = Some(scope.clone());
+    let mut peers = Vec::new();
+    for _ in 0..2 {
+        let (left, right) = std::os::unix::net::UnixStream::pair().unwrap();
+        left.set_nonblocking(true).unwrap();
+        peers.push(right);
+        node.peer_ingress
+            .reserve(Waker::noop())
+            .unwrap()
+            .deliver(left.into(), crate::admission::Kind::Peer)
+            .unwrap();
+    }
+    let count = Arc::new(crate::test_support::WakeCounter::default());
+    app.poll_ingress(&mut Context::from_waker(&Waker::from(count.clone())), 1)
+        .unwrap();
+    assert!(
+        runtime.reactor.in_flight() > 0,
+        "accepted peer I/O must be armed"
+    );
+    assert!(
+        count.count() > 0,
+        "an unvisited accepted connection is runnable backlog"
+    );
+    let remaining = node
+        .peer_ingress
+        .pop_batch::<1>(WorkerId(0), Waker::noop(), 1)
+        .unwrap()[0]
+        .take();
+    assert!(remaining.is_some());
+    drop(remaining);
+    scope.cancel().unwrap();
+    app.ingress_peers.clear();
+    drop(app);
+    let mut drain = runtime.reactor.drain();
+    let mut cx = Context::from_waker(Waker::noop());
+    for _ in 0..64 {
+        runtime.reactor.poll_budgeted(64).unwrap();
+        if drain.as_mut().poll(&mut cx).is_ready() {
+            return;
+        }
+        runtime.reactor.wait(Duration::from_millis(1)).unwrap();
+    }
+    panic!("accepted ingress I/O did not fence");
+}
+
 /// Peer ingress is sized by `peer_connections`, apart from client connections. With every slot
 /// in use the listener accepts a new connection only to answer the unsigned overload head and
 /// close it, rather than leave it in the kernel accept queue; once a slot frees it accepts again.
