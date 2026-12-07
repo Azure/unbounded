@@ -359,17 +359,6 @@ impl Kube {
         .await
     }
 
-    /// JSON patch (RFC 6902).
-    pub async fn json_patch(&self, path: &str, patch: &Value) -> Result<Value, KubeError> {
-        self.json(
-            "PATCH",
-            path,
-            Some("application/json-patch+json"),
-            Some(patch),
-        )
-        .await
-    }
-
     /// List all pages. Returns items and the list resourceVersion.
     ///
     /// Every page is bounded by [`limits::MAX_API_RESPONSE`] and the whole
@@ -641,20 +630,6 @@ pub mod paths {
     }
 
     pub const TOKEN_REVIEWS: &str = "/apis/authentication.k8s.io/v1/tokenreviews";
-
-    pub fn webhook_configuration() -> String {
-        format!(
-            "/apis/admissionregistration.k8s.io/v1/mutatingwebhookconfigurations/{}",
-            annotations::WEBHOOK_CONFIGURATION
-        )
-    }
-
-    pub fn endpoint_slice(ns: &str) -> String {
-        format!(
-            "/apis/discovery.k8s.io/v1/namespaces/{ns}/endpointslices/{}",
-            annotations::WEBHOOK_ENDPOINT_SLICE
-        )
-    }
 }
 
 // Outside tests only the simulation support uses part of it.

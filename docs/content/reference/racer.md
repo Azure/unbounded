@@ -373,8 +373,6 @@ error that names the variable, the value, and the rule.
 | `RACER_POD_UID` | Pod UID. |
 | `RACER_NODE_NAME` | Kubernetes Node name. |
 | `RACER_POD_IP` | Primary Pod IP (`status.podIP`). |
-| `RACER_POD_IPS` | Every Pod IP (`status.podIPs`), led by `RACER_POD_IP`, at most one per family. The webhook also serves the other family. |
-| `RACER_OBJECT_IMAGE` | Image injected as the object sidecar. |
 | `KUBERNETES_SERVICE_HOST` | Kubernetes API host, set by the kubelet. |
 | `KUBERNETES_SERVICE_PORT` | Kubernetes API port, set by the kubelet. |
 

@@ -146,6 +146,9 @@ pub(super) const RETIRED: &[&str] = &[
     "RACER_PAGE_HEDGE_DELAY_MS",
     "RACER_PAGE_HEDGE_SLOTS",
     "RACER_PAGE_HEDGE_BYTES",
+    "RACER_POD_IPS",
+    "RACER_OBJECT_IMAGE",
+    "RACER_WEBHOOK_LISTEN",
 ];
 
 /// Every accepted variable.
@@ -232,18 +235,6 @@ pub static TABLE: &[Var] = &[
         text(TextKind::Ip),
         Unset("required in managed mode"),
         "Primary Pod IP (`status.podIP`).",
-    )),
-    wiring(var(
-        "RACER_POD_IPS",
-        text(TextKind::IpList),
-        Unset("single stack"),
-        "Every Pod IP (`status.podIPs`), led by `RACER_POD_IP`, at most one per family. The webhook also serves the other family.",
-    )),
-    wiring(var(
-        "RACER_OBJECT_IMAGE",
-        text(TextKind::Image),
-        Unset("webhook serving off"),
-        "Image injected as the object sidecar.",
     )),
     wiring(var(
         "KUBERNETES_SERVICE_HOST",
@@ -535,12 +526,6 @@ pub static TABLE: &[Var] = &[
         text(TextKind::Address),
         Unset("`[RACER_POD_IP]:8443`"),
         "Control seat listener. `:port` binds every IPv4 address.",
-    )),
-    control(var(
-        "RACER_WEBHOOK_LISTEN",
-        text(TextKind::Address),
-        Unset("`[RACER_POD_IP]:9443`"),
-        "Object sidecar admission webhook listener. `:port` binds every IPv4 address.",
     )),
     control(var(
         "RACER_RETAINED_PAGE_KEYS",

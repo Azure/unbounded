@@ -7,14 +7,13 @@
 mod sim;
 
 use crate::{
-    Config, SeatPolicy, annotations,
+    Config, SeatPolicy,
     config::Rotation,
     conn::{self as http, Conn},
-    kube::{Kube, KubeConfig, fake},
+    kube::{KubeConfig, fake},
     rt::{self, Executor, Tcp},
     tls::TlsStream,
 };
-use base64::{Engine, engine::general_purpose::STANDARD};
 
 use std::{
     path::PathBuf,
@@ -86,9 +85,6 @@ impl FakeCluster {
             pod_ip: format!("127.0.0.{}", i + 1).parse().unwrap(),
             seats: SeatPolicy::Auto,
             control_listen: format!("127.0.0.{}:0", i + 1).parse().unwrap(),
-            webhook_listen: format!("127.0.0.{}:0", i + 1).parse().unwrap(),
-            webhook_alternate: None,
-            object_image: Some("example.com/racer-object:1".into()),
             api_server: self.kube.server.clone(),
             api_ca: self.kube.ca.clone(),
             api_token: self.kube.token.clone(),
@@ -99,13 +95,6 @@ impl FakeCluster {
             page_size: racer_wire::object::PageSize::DEFAULT,
             rotation: Rotation::default(),
         }
-    }
-
-    /// Run `f` with a fresh client to the fake API.
-    fn inspect<T>(&self, f: impl AsyncFnOnce(&Kube) -> T) -> T {
-        let mut ex = Executor::new(64).unwrap();
-        let kube = Kube::new(self.kube.clone()).unwrap();
-        ex.block_on(f(&kube))
     }
 }
 
@@ -121,17 +110,6 @@ impl Drop for FakeCluster {
         }
         let _ = std::fs::remove_dir_all(&self.dir);
     }
-}
-
-fn wait_for(limit: Duration, mut f: impl FnMut() -> bool) -> bool {
-    let end = Instant::now() + limit;
-    while Instant::now() < end {
-        if f() {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    false
 }
 
 /// One HTTPS request to a pinned endpoint.
@@ -255,94 +233,4 @@ fn start_and_shutdown_are_bounded_without_an_api() {
     let started = Instant::now();
     assert!(crate::start(config).is_err());
     assert!(started.elapsed() < Duration::from_secs(5));
-}
-
-/// `start` binds the webhook on both Pod IP families at one port, and each
-/// serves the seat's published webhook certificate under the Service DNS
-/// name, as the API server verifies it.
-#[test]
-fn start_serves_the_webhook_on_both_pod_ip_families() {
-    let cluster = FakeCluster::start(1);
-    let mut config = cluster.config(1);
-    config.webhook_alternate = Some("::1".parse().unwrap());
-    // Ephemeral ports differ per bind; use one port free on both families.
-    // The probe releases the port before `start` binds it, so a concurrent
-    // test (or the control listener's own ephemeral bind) can take it in
-    // between; that race surfaces as `Error::Io`, so probe again and retry.
-    let mut attempts = 0;
-    let h = loop {
-        let port = loop {
-            let v4 = std::net::TcpListener::bind("127.0.0.2:0").unwrap();
-            let port = v4.local_addr().unwrap().port();
-            if std::net::TcpListener::bind(("::1", port)).is_ok() {
-                break port;
-            }
-        };
-        config.webhook_listen = std::net::SocketAddr::new(config.pod_ip, port);
-        match crate::start(config.clone()) {
-            Ok(h) => break h,
-            Err(crate::Error::Io) if attempts < 20 => attempts += 1,
-            Err(e) => panic!("start: {e:?}"),
-        }
-    };
-    h.bootstrap(Duration::from_secs(20)).unwrap();
-    let mut published = None;
-    assert!(
-        wait_for(Duration::from_secs(60), || {
-            published = cluster.inspect(async |k| {
-                for seat in 0..annotations::MAX_SEATS {
-                    let path = format!(
-                        "/apis/coordination.k8s.io/v1/namespaces/{NS}/leases/{}",
-                        annotations::seat_lease(seat)
-                    );
-                    let Ok(lease) = k.get(&path).await else {
-                        continue;
-                    };
-                    let a = &lease["metadata"]["annotations"];
-                    if let (Some(ips), Some(ca)) = (
-                        a[annotations::WEBHOOK_ADDRESSES].as_str(),
-                        a[annotations::WEBHOOK_CERTIFICATE].as_str(),
-                    ) {
-                        return Some((ips.to_owned(), STANDARD.decode(ca).unwrap()));
-                    }
-                }
-                None
-            });
-            published.is_some()
-        }),
-        "{:?}",
-        h.diagnostics()
-    );
-    let (ips, ca) = published.unwrap();
-    assert_eq!(ips, "127.0.0.2,::1");
-    let mut roots = rustls::RootCertStore::empty();
-    roots
-        .add(rustls::pki_types::CertificateDer::from(ca))
-        .unwrap();
-    let tls = Arc::new(
-        rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_root_certificates(roots)
-        .with_no_client_auth(),
-    );
-    for ip in ips.split(',') {
-        let address = std::net::SocketAddr::new(ip.parse().unwrap(), config.webhook_listen.port());
-        let tls = tls.clone();
-        let status = Executor::new(64).unwrap().block_on(async move {
-            let name =
-                rustls::pki_types::ServerName::try_from(format!("racer-webhook.{NS}.svc")).unwrap();
-            let tcp = Tcp::connect(address).await.unwrap();
-            let mut conn = Conn::new(TlsStream::client(tcp, tls, name).await.unwrap());
-            conn.tls
-                .write_all(&http::request("POST", "x", "/other", &[], b""))
-                .await
-                .unwrap();
-            conn.read_head(false, 4096).await.unwrap().unwrap().status
-        });
-        assert_eq!(status, 404, "{address}");
-    }
-    h.shutdown();
 }

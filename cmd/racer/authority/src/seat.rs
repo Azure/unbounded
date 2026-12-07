@@ -224,7 +224,6 @@ pub async fn discovery(
 fn my_seat_annotations(shared: &Shared, seat: &Seat) -> BTreeMap<&'static str, Option<String>> {
     let issuer = seat.issuer.borrow();
     let control = seat.control.borrow();
-    let webhook = seat.webhook.borrow();
     let ready = shared
         .ready()
         .then(|| {
@@ -239,16 +238,8 @@ fn my_seat_annotations(shared: &Shared, seat: &Seat) -> BTreeMap<&'static str, O
     let mut a = BTreeMap::new();
     a.insert(annotations::ENDPOINT, Some(endpoint_url(shared)));
     a.insert(
-        annotations::WEBHOOK_ADDRESSES,
-        Some(webhook_addresses(shared)),
-    );
-    a.insert(
         annotations::SERVING_CERTIFICATE,
         Some(STANDARD.encode(&control.ca_der)),
-    );
-    a.insert(
-        annotations::WEBHOOK_CERTIFICATE,
-        Some(STANDARD.encode(&webhook.ca_der)),
     );
     let pending = seat.pending.borrow();
     let offered = pending.as_ref().map_or(issuer.der(), |p| p.der());
@@ -281,24 +272,6 @@ pub fn endpoint_url(shared: &Shared) -> String {
         "https://{}",
         SocketAddr::new(shared.config.pod_ip, shared.config.control_listen.port())
     )
-}
-
-/// IPs serving the webhook: the Pod IP and, on a dual-stack Pod, the Pod
-/// IP of the other family. The webhook certificate is verified by Service
-/// DNS name, so neither needs an IP SAN.
-pub fn webhook_addresses(shared: &Shared) -> String {
-    let c = &shared.config;
-    let mut ips = vec![c.pod_ip.to_string()];
-    ips.extend(c.webhook_alternate.map(|ip| ip.to_string()));
-    ips.join(",")
-}
-
-fn webhook_names(ns: &str) -> Vec<String> {
-    let s = annotations::WEBHOOK_ENDPOINT_SLICE;
-    vec![
-        format!("{s}.{ns}.svc"),
-        format!("{s}.{ns}.svc.cluster.local"),
-    ]
 }
 
 /// Whether a cached issuer may be offered by a new claim at `now`.
@@ -346,27 +319,21 @@ pub fn new_seat(shared: &Shared, index: usize) -> Result<Seat, Error> {
     let control = Rc::new(
         ServingIdentity::pinned(
             &[shared.config.pod_ip],
-            &webhook_names(&shared.config.namespace),
+            &[],
             now,
             pki::SERVING_LIFETIME,
         )
         .map_err(|_| Error::Unavailable)?,
     );
-    let webhook = control.clone();
     let control_tls = control
         .server_config(Some(shared.verifier.clone()))
-        .map_err(|_| Error::Unavailable)?;
-    let webhook_tls = webhook
-        .server_config(None)
         .map_err(|_| Error::Unavailable)?;
     Ok(Seat {
         index,
         issuer: RefCell::new(issuer),
         pending: RefCell::new(None),
         control: RefCell::new(control),
-        webhook: RefCell::new(webhook),
         control_tls: RefCell::new(control_tls),
-        webhook_tls: RefCell::new(webhook_tls),
         lease: std::cell::Cell::new(state::Freshness::none()),
         lease_uid: RefCell::new(String::new()),
     })

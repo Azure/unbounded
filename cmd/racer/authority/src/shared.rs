@@ -26,9 +26,7 @@ pub struct Seat {
     /// Next issuer, offered until its root is committed.
     pub pending: RefCell<Option<Rc<SeatIssuer>>>,
     pub control: RefCell<Rc<ServingIdentity>>,
-    pub webhook: RefCell<Rc<ServingIdentity>>,
     pub control_tls: RefCell<Arc<rustls::ServerConfig>>,
-    pub webhook_tls: RefCell<Arc<rustls::ServerConfig>>,
     /// Lease authority. Updated on every successful renew.
     pub lease: Cell<Freshness>,
     pub lease_uid: RefCell<String>,
@@ -232,9 +230,6 @@ pub(crate) mod tests {
             pod_ip: "127.0.0.2".parse().unwrap(),
             seats: crate::SeatPolicy::Auto,
             control_listen: "127.0.0.2:0".parse().unwrap(),
-            webhook_listen: "127.0.0.2:0".parse().unwrap(),
-            webhook_alternate: None,
-            object_image: None,
             api_server: String::new(),
             api_ca: Default::default(),
             api_token: Default::default(),

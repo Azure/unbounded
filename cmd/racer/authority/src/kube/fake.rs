@@ -575,13 +575,7 @@ impl Store {
                 let Some(mut current) = self.object(path).cloned() else {
                     return (404, json!({}));
                 };
-                if request.is_array() {
-                    if let Err(s) = json_patch(&mut current, request) {
-                        return (s, json!({}));
-                    }
-                } else {
-                    merge(&mut current, request);
-                }
+                merge(&mut current, request);
                 (200, self.put_object(path, current))
             }
             "DELETE" => match self.delete_object(path) {
@@ -654,43 +648,6 @@ pub fn merge(target: &mut Value, patch: &Value) {
     }
 }
 
-/// RFC 6902 subset: add, replace, remove, test.
-pub fn json_patch(target: &mut Value, ops: &Value) -> Result<(), u16> {
-    for op in ops.as_array().ok_or(400u16)? {
-        let pointer = op["path"].as_str().ok_or(400u16)?.to_owned();
-        match op["op"].as_str().ok_or(400u16)? {
-            "test" => {
-                if target.pointer(&pointer) != Some(&op["value"]) {
-                    return Err(422);
-                }
-            }
-            "replace" => *target.pointer_mut(&pointer).ok_or(422u16)? = op["value"].clone(),
-            "add" => {
-                let (parent, key) = pointer.rsplit_once('/').ok_or(400u16)?;
-                let key = key.replace("~1", "/").replace("~0", "~");
-                match target.pointer_mut(parent).ok_or(422u16)? {
-                    Value::Object(m) => {
-                        m.insert(key, op["value"].clone());
-                    }
-                    Value::Array(a) if key == "-" => a.push(op["value"].clone()),
-                    _ => return Err(422),
-                }
-            }
-            "remove" => {
-                let (parent, key) = pointer.rsplit_once('/').ok_or(400u16)?;
-                let key = key.replace("~1", "/").replace("~0", "~");
-                target
-                    .pointer_mut(parent)
-                    .and_then(Value::as_object_mut)
-                    .and_then(|m| m.remove(&key))
-                    .ok_or(422u16)?;
-            }
-            _ => return Err(400),
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod store_tests {
     use super::*;
@@ -755,11 +712,6 @@ mod store_tests {
         let p = format!("{LEASES}/a");
         assert_eq!(s.handle("PATCH", &p, br#"{"spec":{"x":1}}"#).0, 200);
         assert_eq!(s.object(&p).unwrap()["spec"]["x"], 1);
-        let ops = br#"[{"op":"test","path":"/spec/x","value":2}]"#;
-        assert_eq!(s.handle("PATCH", &p, ops).0, 422);
-        let ops = br#"[{"op":"test","path":"/spec/x","value":1},{"op":"remove","path":"/spec/x"}]"#;
-        assert_eq!(s.handle("PATCH", &p, ops).0, 200);
-        assert!(s.object(&p).unwrap()["spec"].get("x").is_none());
         assert_eq!(s.handle("DELETE", &p, b"").0, 200);
         assert_eq!(s.handle("DELETE", &p, b"").0, 404);
         assert!(matches!(&s.log.back().unwrap().kind, EventKind::Deleted));

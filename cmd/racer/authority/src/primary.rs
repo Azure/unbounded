@@ -1,5 +1,5 @@
 //! The primary: one seat holder that observes the cluster, commits durable
-//! state, and maintains discovery, webhook trust, and webhook endpoints.
+//! state, and maintains discovery.
 //!
 //! Holding the primary Lease does not authorize writes by itself. The first
 //! commit records this term in the state Secret. Every commit re-reads the
@@ -19,7 +19,7 @@ use crate::{
         keyring::Policy,
         members::{NodeInfo, Ownership, PodInfo},
         publication::Image,
-        shell::{self, Effect, Event, PutResult, Shell},
+        shell::{Effect, Event, PutResult, Shell},
         state::{self, StateError, StateRecord, Term},
     },
     seat::{self, install_record, state_markers_match},
@@ -30,7 +30,6 @@ use serde_json::{Value, json};
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
-    net::IpAddr,
     rc::Rc,
     time::{Duration, Instant, UNIX_EPOCH},
 };
@@ -132,7 +131,6 @@ struct Term_ {
     /// a full renew period.
     publish: Signal,
     seat_observer: RefCell<Observer>,
-    webhook_retired: RetiredTrust,
     /// After a commit: (committed sequence, replaced sequence, grace end).
     /// Seats still at the replaced sequence count as ready until then.
     ready_floor: Cell<Option<(u64, u64, Instant)>>,
@@ -143,7 +141,7 @@ struct Term_ {
 
 /// How long after a commit seats still READY at the replaced sequence count
 /// as ready. Covers seats' rate-limited READY updates and pass debouncing so
-/// discovery and the webhook EndpointSlice do not briefly empty.
+/// discovery does not briefly empty.
 const READY_FLOOR_GRACE: Duration = limits::LEASE_RENEW;
 
 /// The replaced sequence still accepted as ready, if the stored floor is for
@@ -175,7 +173,6 @@ async fn lead(shared: &Rc<Shared>, seat: &Rc<Seat>, object: Value, started: Inst
         extra: RefCell::new(BTreeMap::new()),
         publish: Signal::default(),
         seat_observer: RefCell::new(Observer::default()),
-        webhook_retired: RefCell::new(BTreeMap::new()),
         ready_floor: Cell::new(None),
         membership_changed: Cell::new(None),
     });
@@ -759,7 +756,7 @@ async fn reconcile(t: &Rc<Term_>) -> Result<(), StateError> {
                     install_record(shared, *record, confirmed)?;
                     install_image(shared, image);
                 }
-                update_discovery(t, &live, desired, eligible).await;
+                update_discovery(t, &live, desired, eligible);
                 return Ok(());
             }
             Effect::Done => return Ok(()),
@@ -781,9 +778,8 @@ fn install_image(shared: &Shared, image: Option<Image>) {
     }
 }
 
-/// Publish seat count, vacancies, and ready endpoints on the primary Lease,
-/// and keep webhook trust and endpoints in order.
-async fn update_discovery(
+/// Publish seat count, vacancies, and ready endpoints on the primary Lease.
+fn update_discovery(
     t: &Term_,
     live: &BTreeMap<usize, LeaseObservation>,
     desired: usize,
@@ -802,19 +798,6 @@ async fn update_discovery(
             t.publish.notify();
         }
     }
-    let webhooks = d.webhooks;
-    let fresh = || t.alive.get() && t.shell.borrow().fresh(crate::rt::now());
-    if let Err(e) = reconcile_webhook(
-        shared,
-        &webhooks,
-        &t.webhook_retired,
-        crate::rt::now(),
-        &fresh,
-    )
-    .await
-    {
-        eprintln!("racer: webhook reconcile failed: {e:?}");
-    }
 }
 
 /// Whether a seat's READY sequence counts as serving. A seat at the current
@@ -830,170 +813,8 @@ pub(crate) fn seat_ready(ready: Option<&str>, current: Option<u64>, previous: Op
     seat <= current && seat >= previous.unwrap_or(current).min(current)
 }
 
-/// Webhook IPs a seat published, one per family, falling back to its
-/// endpoint IP when the annotation is absent or malformed.
-pub(crate) fn webhook_ips(published: Option<&String>, endpoint: IpAddr) -> Vec<IpAddr> {
-    let parsed: Option<Vec<IpAddr>> =
-        published.and_then(|v| v.split(',').map(|s| s.parse().ok()).collect());
-    match parsed {
-        Some(ips)
-            if !ips.is_empty()
-                && ips.len() <= 2
-                && !(ips.len() == 2 && ips[0].is_ipv6() == ips[1].is_ipv6()) =>
-        {
-            ips
-        }
-        _ => vec![endpoint],
-    }
-}
-
-/// A ready seat serving the webhook.
-#[derive(Clone, Debug)]
-pub struct WebhookSeat {
-    pub pod: String,
-    pub uid: String,
-    /// At most one IP per address family.
-    pub ips: Vec<IpAddr>,
-    pub ca: Vec<u8>,
-}
-
-/// PEM encoding of DER certificates.
-pub fn pem(ders: &[Vec<u8>]) -> String {
-    let mut out = String::new();
-    for d in ders {
-        out.push_str("-----BEGIN CERTIFICATE-----\n");
-        let b = STANDARD.encode(d);
-        for chunk in b.as_bytes().chunks(64) {
-            out.push_str(std::str::from_utf8(chunk).unwrap_or_default());
-            out.push('\n');
-        }
-        out.push_str("-----END CERTIFICATE-----\n");
-    }
-    out
-}
-
-fn parse_pem(bundle: &[u8]) -> Vec<Vec<u8>> {
-    let mut r = bundle;
-    rustls_pemfile::certs(&mut r)
-        .filter_map(Result::ok)
-        .map(|c| c.to_vec())
-        .collect()
-}
-
-async fn patch_ca_bundle(shared: &Shared, mwc: &Value, cas: &[Vec<u8>]) -> Result<(), KubeError> {
-    let encoded = STANDARD.encode(pem(cas));
-    let mut ops = Vec::new();
-    for (i, w) in mwc["webhooks"].as_array().into_iter().flatten().enumerate() {
-        if w["clientConfig"]["caBundle"].as_str() != Some(encoded.as_str()) {
-            ops.push(
-                json!({"op": "test", "path": format!("/webhooks/{i}/name"), "value": w["name"]}),
-            );
-            let op = if w["clientConfig"].get("caBundle").is_some() {
-                "replace"
-            } else {
-                "add"
-            };
-            ops.push(json!({"op": op, "path": format!("/webhooks/{i}/clientConfig/caBundle"), "value": encoded}));
-        }
-    }
-    if ops.is_empty() {
-        return Ok(());
-    }
-    shared
-        .api
-        .json_patch(&paths::webhook_configuration(), &Value::Array(ops))
-        .await
-        .map(|_| ())
-}
-
-/// How long webhook trust outlives the endpoint that used it. EndpointSlice
-/// propagation to every API server is not atomic with the slice write.
-pub const WEBHOOK_TRUST_GRACE: Duration = Duration::from_secs(120);
-
 /// Set once the page size mismatch warning was logged.
 static PAGE_SIZE_WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Removed webhook CAs, by DER, with the time they left the endpoints.
-pub type RetiredTrust = RefCell<BTreeMap<Vec<u8>, Instant>>;
-
-/// Add trust, then set endpoints, then remove trust no longer used once it
-/// has been out of the endpoints for [`WEBHOOK_TRUST_GRACE`]. `fresh` is
-/// checked before every write so a stale primary stops mid-way.
-pub async fn reconcile_webhook(
-    shared: &Shared,
-    seats: &[WebhookSeat],
-    retired: &RetiredTrust,
-    now: Instant,
-    fresh: &dyn Fn() -> bool,
-) -> Result<(), KubeError> {
-    if !fresh() {
-        return Ok(());
-    }
-    let mwc = match shared.api.get(&paths::webhook_configuration()).await {
-        Ok(v) => v,
-        Err(KubeError::NotFound) => return Ok(()),
-        Err(e) => return Err(e),
-    };
-    let current: Vec<Vec<u8>> = mwc["webhooks"][0]["clientConfig"]["caBundle"]
-        .as_str()
-        .and_then(|b| STANDARD.decode(b).ok())
-        .map(|b| parse_pem(&b))
-        .unwrap_or_default();
-    let desired: Vec<Vec<u8>> = seats.iter().map(|s| s.ca.clone()).collect();
-    // Pure planning: the grace of a leaving CA starts only once the
-    // endpoints actually moved (see `retire_after` below).
-    let trust = shell::webhook_trust(&current, &desired);
-    let union = trust.before.clone();
-    if !fresh() {
-        return Ok(());
-    }
-    patch_ca_bundle(shared, &mwc, &union).await?;
-    if !fresh() {
-        return Ok(());
-    }
-    let mwc = shared.api.get(&paths::webhook_configuration()).await?;
-    let slice_path = paths::endpoint_slice(&shared.config.namespace);
-    match shared.api.get(&slice_path).await {
-        Ok(mut slice) => {
-            // The address type is immutable and follows the Service primary
-            // family, the family of its ClusterIP. Publish each seat's IP of
-            // that family; a seat without one cannot be reached and is skipped.
-            let v6 = slice["addressType"].as_str() == Some("IPv6");
-            let endpoints: Vec<Value> = seats
-                .iter()
-                .filter_map(|s| Some((s, s.ips.iter().find(|ip| ip.is_ipv6() == v6)?)))
-                .take(annotations::MAX_SEATS)
-                .map(|(s, ip)| {
-                    json!({
-                        "addresses": [ip.to_string()],
-                        "conditions": {"ready": true},
-                        "targetRef": {"kind": "Pod", "namespace": shared.config.namespace, "name": s.pod, "uid": s.uid},
-                    })
-                })
-                .collect();
-            if slice["endpoints"] != Value::Array(endpoints.clone()) {
-                if !fresh() {
-                    return Ok(());
-                }
-                slice["endpoints"] = Value::Array(endpoints);
-                shared.api.put(&slice_path, &slice).await?;
-            }
-        }
-        Err(KubeError::NotFound) => {}
-        Err(e) => return Err(e),
-    }
-    // The endpoints now match `desired` (written, unchanged, or no slice).
-    let target = trust.retire_after(
-        &mut retired.borrow_mut(),
-        now,
-        WEBHOOK_TRUST_GRACE,
-        annotations::MAX_SEATS,
-    );
-    if union != target && fresh() {
-        patch_ca_bundle(shared, &mwc, &target).await?;
-    }
-    Ok(())
-}
 
 #[cfg(test)]
 mod tests {
@@ -1028,292 +849,6 @@ mod tests {
     }
 
     use super::*;
-
-    #[test]
-    fn webhook_trust_added_before_endpoints_and_removed_after() {
-        crate::kube::fake::run(|api, kube| async move {
-            let shared = crate::shared::tests::shared(kube);
-            let mwc = paths::webhook_configuration();
-            let slice = paths::endpoint_slice(&shared.config.namespace);
-            api.put_object(&mwc, json!({"metadata":{"name":"racer-object-sidecar-injector"},"webhooks":[{"name":"a.racer","clientConfig":{"service":{"name":"racer-webhook"}}}]}));
-            api.put_object(&slice, json!({"metadata":{"name":"racer-webhook"},"addressType":"IPv4","ports":[{"port":9443}],"endpoints":[]}));
-            let seat = |n: u8, ip: &str| WebhookSeat {
-                pod: format!("racer-{n}"),
-                uid: format!("u{n}"),
-                ips: vec![ip.parse().unwrap()],
-                ca: crate::rules::keyring::tests::root(1),
-            };
-            let a = seat(1, "10.0.0.1");
-            let v6 = seat(3, "fd00::1");
-            let retired = RetiredTrust::default();
-            let t0 = crate::rt::now();
-            let yes = || true;
-            reconcile_webhook(&shared, &[a.clone(), v6], &retired, t0, &yes)
-                .await
-                .unwrap();
-            let bundle = |api: &crate::kube::fake::FakeApi| {
-                let v = api.object(&mwc).unwrap();
-                parse_pem(
-                    &STANDARD
-                        .decode(
-                            v["webhooks"][0]["clientConfig"]["caBundle"]
-                                .as_str()
-                                .unwrap(),
-                        )
-                        .unwrap(),
-                )
-            };
-            assert!(bundle(&api).contains(&a.ca));
-            let eps = api.object(&slice).unwrap()["endpoints"].clone();
-            assert_eq!(eps.as_array().unwrap().len(), 1, "other family skipped");
-            assert_eq!(eps[0]["targetRef"]["name"], "racer-1");
-            assert_eq!(api.object(&slice).unwrap()["ports"][0]["port"], 9443);
-
-            // Replace seat a with b. Order: add b trust, swap endpoints, drop a trust.
-            let b = seat(2, "10.0.0.2");
-            let start = api.requests().len();
-            reconcile_webhook(&shared, std::slice::from_ref(&b), &retired, t0, &yes)
-                .await
-                .unwrap();
-            let writes: Vec<String> = api.requests()[start..]
-                .iter()
-                .filter(|(m, _)| m != "GET")
-                .map(|(m, p)| {
-                    format!(
-                        "{m} {}",
-                        if p.contains("endpointslices") {
-                            "slice"
-                        } else {
-                            "mwc"
-                        }
-                    )
-                })
-                .collect();
-            // Old trust is kept for the grace after the endpoint swap.
-            assert_eq!(writes, ["PATCH mwc", "PUT slice"]);
-            assert!(bundle(&api).contains(&a.ca) && bundle(&api).contains(&b.ca));
-            // A stale primary writes nothing.
-            let start = api.requests().len();
-            let no = || false;
-            reconcile_webhook(&shared, &[], &retired, t0 + WEBHOOK_TRUST_GRACE, &no)
-                .await
-                .unwrap();
-            assert!(api.requests()[start..].iter().all(|(m, _)| m == "GET"));
-            // After the grace, old trust goes.
-            let later = t0 + WEBHOOK_TRUST_GRACE;
-            reconcile_webhook(&shared, std::slice::from_ref(&b), &retired, later, &yes)
-                .await
-                .unwrap();
-            assert_eq!(bundle(&api), vec![b.ca.clone()]);
-            // Steady state writes nothing.
-            let start = api.requests().len();
-            reconcile_webhook(&shared, &[b], &retired, later, &yes)
-                .await
-                .unwrap();
-            assert!(api.requests()[start..].iter().all(|(m, _)| m == "GET"));
-        });
-    }
-
-    #[test]
-    fn webhook_grace_starts_after_endpoints_move() {
-        // The endpoint update keeps failing for longer than the grace. The
-        // old CA must still be trusted right after it finally lands.
-        crate::kube::fake::run(|api, kube| async move {
-            let shared = crate::shared::tests::shared(kube);
-            let mwc = paths::webhook_configuration();
-            let slice = paths::endpoint_slice(&shared.config.namespace);
-            api.put_object(&mwc, json!({"metadata":{"name":"racer-object-sidecar-injector"},"webhooks":[{"name":"a.racer","clientConfig":{"service":{"name":"racer-webhook"}}}]}));
-            api.put_object(&slice, json!({"metadata":{"name":"racer-webhook"},"addressType":"IPv4","ports":[{"port":9443}],"endpoints":[]}));
-            let seat = |n: u8, ip: &str| WebhookSeat {
-                pod: format!("racer-{n}"),
-                uid: format!("u{n}"),
-                ips: vec![ip.parse().unwrap()],
-                ca: crate::rules::keyring::tests::root(n.into()),
-            };
-            let (a, b) = (seat(1, "10.0.0.1"), seat(2, "10.0.0.2"));
-            let retired = RetiredTrust::default();
-            let t0 = crate::rt::now();
-            let yes = || true;
-            reconcile_webhook(&shared, std::slice::from_ref(&a), &retired, t0, &yes)
-                .await
-                .unwrap();
-            // Replace a with b, but the first write fails.
-            api.fail_next_write(500);
-            assert!(
-                reconcile_webhook(&shared, std::slice::from_ref(&b), &retired, t0, &yes)
-                    .await
-                    .is_err()
-            );
-            assert_eq!(
-                api.object(&slice).unwrap()["endpoints"][0]["targetRef"]["name"],
-                "racer-1"
-            );
-            let later = t0 + WEBHOOK_TRUST_GRACE + Duration::from_secs(10);
-            reconcile_webhook(&shared, std::slice::from_ref(&b), &retired, later, &yes)
-                .await
-                .unwrap();
-            assert_eq!(
-                api.object(&slice).unwrap()["endpoints"][0]["targetRef"]["name"],
-                "racer-2"
-            );
-            let v = api.object(&mwc).unwrap();
-            let bundle = parse_pem(
-                &STANDARD
-                    .decode(
-                        v["webhooks"][0]["clientConfig"]["caBundle"]
-                            .as_str()
-                            .unwrap(),
-                    )
-                    .unwrap(),
-            );
-            assert!(bundle.contains(&a.ca), "old CA kept for the grace");
-            assert!(bundle.contains(&b.ca));
-        });
-    }
-
-    #[test]
-    fn webhook_trust_patched_into_every_webhook() {
-        crate::kube::fake::run(|api, kube| async move {
-            let shared = crate::shared::tests::shared(kube);
-            let mwc = paths::webhook_configuration();
-            let slice = paths::endpoint_slice(&shared.config.namespace);
-            api.put_object(&mwc, json!({"metadata":{"name":"racer-object-sidecar-injector"},"webhooks":[
-                {"name":"a.racer","clientConfig":{"service":{"name":"racer-webhook"}}},
-                {"name":"b.racer","clientConfig":{"service":{"name":"racer-webhook"},"caBundle":"c3RhbGU="}}]}));
-            api.put_object(&slice, json!({"metadata":{"name":"racer-webhook"},"addressType":"IPv4","ports":[{"port":9443}],"endpoints":[]}));
-            let seat = WebhookSeat {
-                pod: "racer-1".into(),
-                uid: "u1".into(),
-                ips: vec!["10.0.0.1".parse().unwrap()],
-                ca: crate::rules::keyring::tests::root(1),
-            };
-            let yes = || true;
-            reconcile_webhook(
-                &shared,
-                std::slice::from_ref(&seat),
-                &RetiredTrust::default(),
-                crate::rt::now(),
-                &yes,
-            )
-            .await
-            .unwrap();
-            let v = api.object(&mwc).unwrap();
-            let first = v["webhooks"][0]["clientConfig"]["caBundle"].clone();
-            assert_eq!(first, v["webhooks"][1]["clientConfig"]["caBundle"]);
-            let pem = parse_pem(&STANDARD.decode(first.as_str().unwrap()).unwrap());
-            assert!(pem.contains(&seat.ca));
-        });
-    }
-
-    #[test]
-    fn webhook_expiry_during_read_prevents_the_first_write() {
-        crate::kube::fake::run(|api, kube| async move {
-            let shared = crate::shared::tests::shared(kube);
-            let mwc = paths::webhook_configuration();
-            api.put_object(
-                &mwc,
-                json!({
-                    "metadata": {"name": "racer-object-sidecar-injector"},
-                    "webhooks": [{"name": "a.racer", "clientConfig": {"service": {"name": "racer-webhook"}}}],
-                }),
-            );
-            let seat = WebhookSeat {
-                pod: "racer-1".into(),
-                uid: "u1".into(),
-                ips: vec!["10.0.0.1".parse().unwrap()],
-                ca: crate::rules::keyring::tests::root(1),
-            };
-            let checks = Cell::new(0);
-            let fresh = || {
-                let before_read = checks.get() == 0;
-                checks.set(checks.get() + 1);
-                before_read
-            };
-            let start = api.requests().len();
-            reconcile_webhook(
-                &shared,
-                &[seat],
-                &RetiredTrust::default(),
-                crate::rt::now(),
-                &fresh,
-            )
-            .await
-            .unwrap();
-            assert_eq!(checks.get(), 2);
-            assert!(
-                api.requests()[start..]
-                    .iter()
-                    .all(|(method, _)| method == "GET"),
-                "authority must be rechecked after the read, before adding trust",
-            );
-        });
-    }
-
-    #[test]
-    fn webhook_endpoints_use_the_slice_family_of_dual_stack_seats() {
-        crate::kube::fake::run(|api, kube| async move {
-            let shared = crate::shared::tests::shared(kube);
-            let mwc = paths::webhook_configuration();
-            let slice = paths::endpoint_slice(&shared.config.namespace);
-            api.put_object(&mwc, json!({"metadata":{"name":"racer-object-sidecar-injector"},"webhooks":[{"name":"a.racer","clientConfig":{"service":{"name":"racer-webhook"}}}]}));
-            // IPv6-primary Service; status.podIP of the seats is IPv4.
-            api.put_object(&slice, json!({"metadata":{"name":"racer-webhook"},"addressType":"IPv6","ports":[{"port":9443}],"endpoints":[]}));
-            let seat = |n: u8, published: Option<&str>| WebhookSeat {
-                pod: format!("racer-{n}"),
-                uid: format!("u{n}"),
-                ips: webhook_ips(
-                    published.map(str::to_owned).as_ref(),
-                    format!("10.0.0.{n}").parse().unwrap(),
-                ),
-                ca: crate::rules::keyring::tests::root(1),
-            };
-            let seats = [
-                seat(1, Some("10.0.0.1,fd00::1")),
-                // An older seat publishes no webhook addresses.
-                seat(2, None),
-            ];
-            reconcile_webhook(
-                &shared,
-                &seats,
-                &RetiredTrust::default(),
-                crate::rt::now(),
-                &|| true,
-            )
-            .await
-            .unwrap();
-            let eps = api.object(&slice).unwrap()["endpoints"].clone();
-            assert_eq!(eps.as_array().unwrap().len(), 1);
-            assert_eq!(eps[0]["addresses"], json!(["fd00::1"]));
-            assert_eq!(eps[0]["targetRef"]["name"], "racer-1");
-        });
-    }
-
-    #[test]
-    fn webhook_ips_are_one_per_family_with_endpoint_fallback() {
-        let endpoint: IpAddr = "10.0.0.1".parse().unwrap();
-        let ips = |v: Option<&str>| webhook_ips(v.map(str::to_owned).as_ref(), endpoint);
-        let p = |v: &str| v.parse::<IpAddr>().unwrap();
-        assert_eq!(ips(Some("10.0.0.1,fd00::1")), [p("10.0.0.1"), p("fd00::1")]);
-        assert_eq!(ips(Some("fd00::1")), [p("fd00::1")]);
-        for bad in [
-            None,
-            Some(""),
-            Some("x"),
-            Some("10.0.0.1,10.0.0.2"),
-            Some("10.0.0.1,fd00::1,fd00::2"),
-        ] {
-            assert_eq!(ips(bad), [endpoint], "{bad:?}");
-        }
-    }
-
-    #[test]
-    fn pem_roundtrip() {
-        let a = crate::rules::keyring::tests::root(1);
-        let b = crate::rules::keyring::tests::root(1);
-        let p = pem(&[a.clone(), b.clone()]);
-        assert_eq!(parse_pem(p.as_bytes()), vec![a, b]);
-        assert!(parse_pem(b"").is_empty());
-    }
 
     #[test]
     fn renew_conflict_requires_same_term() {

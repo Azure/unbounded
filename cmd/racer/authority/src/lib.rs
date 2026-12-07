@@ -3,8 +3,8 @@
 //! There is no separate controller Deployment. Each dataplane Pod starts this
 //! runtime before dataplane enrollment. Pods compete for a small number of
 //! seat Leases (`racer-seat-0` to `racer-seat-15`). Seat holders serve the
-//! control API (`/v1/bootstrap`, `/v1/snapshot`, `/v1/keyring`) and the object
-//! sidecar admission webhook. One seat holder also holds the `racer-primary`
+//! control API (`/v1/bootstrap`, `/v1/snapshot`, `/v1/keyring`). One seat
+//! holder also holds the `racer-primary`
 //! Lease. Only the primary watches Nodes, Pods, ClusterCaches and seat Leases,
 //! builds publications, and writes the `racer-state` Secret.
 //!
@@ -60,7 +60,6 @@ mod sync;
 #[cfg(test)]
 mod tests;
 mod tls;
-pub mod webhook;
 
 pub use config::{Config, Rotation, SeatPolicy};
 pub use control::{Authority, Bootstrap, Diagnostics, Handle, Role, start};

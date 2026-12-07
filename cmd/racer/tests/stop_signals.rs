@@ -117,7 +117,6 @@ fn binary_exits_cleanly_on_signal_during_bootstrap() {
                 ("RACER_NODE_NAME", "node-0"),
                 ("RACER_POD_IP", "127.0.0.1"),
                 ("RACER_CONTROL_LISTEN", "127.0.0.1:0"),
-                ("RACER_WEBHOOK_LISTEN", "127.0.0.1:0"),
                 ("KUBERNETES_SERVICE_HOST", "127.0.0.1"),
             ])
             .env("KUBERNETES_SERVICE_PORT", api.port().to_string())

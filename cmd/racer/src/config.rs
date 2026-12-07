@@ -57,7 +57,6 @@ pub const AZURE_FEDERATED_TOKEN_FILE: &str = "/var/run/secrets/azure/tokens/azur
 pub const MANAGED_PEER_PORT: u16 = 8082;
 pub const MANAGED_DIAGNOSTICS_PORT: u16 = 9090;
 pub const CONTROL_PORT: u16 = 8443;
-pub const WEBHOOK_PORT: u16 = 9443;
 /// Smallest explicit thread cap in managed mode: I/O, crypto, the job
 /// thread, and cluster control.
 pub const MANAGED_MIN_THREADS: usize = 4;
@@ -852,23 +851,6 @@ fn authority(
     }
     let node_name = need("RACER_NODE_NAME")?;
     let pod_ip = ip("RACER_POD_IP", &need("RACER_POD_IP")?)?;
-    let mut pod_ips = Vec::new();
-    let listed = v.text("RACER_POD_IPS").unwrap_or_default();
-    for value in listed.split(',').filter(|v| !v.is_empty()) {
-        pod_ips.push(ip("RACER_POD_IPS", value)?);
-    }
-    // Kubernetes reports at most one Pod IP per family, primary first.
-    if !pod_ips.is_empty()
-        && (pod_ips[0] != pod_ip
-            || pod_ips.len() > 2
-            || (pod_ips.len() == 2 && pod_ips[0].is_ipv6() == pod_ips[1].is_ipv6()))
-    {
-        return Err(ConfigError::value(
-            "RACER_POD_IPS",
-            listed,
-            "must start with RACER_POD_IP and hold at most one address per family",
-        ));
-    }
     let seats = match v.text("RACER_CONTROL_SEATS").unwrap_or("auto") {
         "auto" => SeatPolicy::Auto,
         value => match spec::unsigned(value) {
@@ -895,21 +877,6 @@ fn authority(
             .ok_or_else(|| ConfigError::value(name, raw, "must be ip:port, [ip]:port, or :port"))
     };
     let control_listen = address("RACER_CONTROL_LISTEN", CONTROL_PORT)?;
-    let webhook_listen = address("RACER_WEBHOOK_LISTEN", WEBHOOK_PORT)?;
-    if control_listen.port() != 0 && control_listen.port() == webhook_listen.port() {
-        return Err(ConfigError::new(
-            "RACER_CONTROL_LISTEN, RACER_WEBHOOK_LISTEN",
-            "the listeners must use different ports",
-        ));
-    }
-    let webhook_alternate = (webhook_listen.ip() == pod_ip)
-        .then(|| {
-            pod_ips
-                .iter()
-                .copied()
-                .find(|ip| ip.is_ipv6() != pod_ip.is_ipv6())
-        })
-        .flatten();
     let host = need("KUBERNETES_SERVICE_HOST")?;
     let port = v.unsigned("KUBERNETES_SERVICE_PORT").expect("defaulted");
     let api_server = if host.contains(':') {
@@ -925,9 +892,6 @@ fn authority(
         pod_ip,
         seats,
         control_listen,
-        webhook_listen,
-        webhook_alternate,
-        object_image: v.text("RACER_OBJECT_IMAGE").map(str::to_owned),
         api_server,
         api_ca: v.text("RACER_KUBE_API_CA").expect("defaulted").into(),
         api_token: v.text("RACER_KUBE_API_TOKEN").expect("defaulted").into(),
@@ -1275,8 +1239,6 @@ mod tests {
                 "RACER_POD_UID",
                 "RACER_NODE_NAME",
                 "RACER_POD_IP",
-                "RACER_POD_IPS",
-                "RACER_OBJECT_IMAGE",
                 "KUBERNETES_SERVICE_HOST",
                 "KUBERNETES_SERVICE_PORT",
             ]
@@ -2819,7 +2781,6 @@ mod tests {
         // Every listener binds the Pod IP at its fixed port.
         let pod_ip: IpAddr = "10.0.0.5".parse().unwrap();
         assert_eq!(c.control_listen, SocketAddr::new(pod_ip, 8443));
-        assert_eq!(c.webhook_listen, SocketAddr::new(pod_ip, 9443));
         assert_eq!(config.peer_listen, SocketAddr::new(pod_ip, 8082));
         assert_eq!(config.diagnostics_listen, SocketAddr::new(pod_ip, 9090));
         assert_eq!(
@@ -2831,7 +2792,6 @@ mod tests {
             Some(PathBuf::from(AZURE_FEDERATED_TOKEN_FILE))
         );
         assert_eq!(c.api_server, "10.96.0.1:443");
-        assert!(c.object_image.is_none());
         assert_eq!(c.daemonset, "racer");
         // One control token serves the dataplane and control seats.
         assert_eq!(c.control_token, config.service_account_token);
@@ -2848,11 +2808,6 @@ mod tests {
         assert_eq!(v6.peer_listen, "[fd00::5]:8082".parse().unwrap());
         let c = v6.authority.unwrap();
         assert_eq!(c.control_listen, "[fd00::5]:8443".parse().unwrap());
-        assert_eq!(c.webhook_listen, "[fd00::5]:9443".parse().unwrap());
-        // Kubernetes may expand absent fields to empty strings.
-        let c = control(&[("RACER_OBJECT_IMAGE", ""), ("RACER_POD_IPS", "")]);
-        assert!(c.object_image.is_none());
-        assert!(c.webhook_alternate.is_none());
     }
 
     #[test]
@@ -2915,46 +2870,12 @@ mod tests {
     fn authority_listeners_accept_both_pod_ip_families() {
         for ip in ["10.244.2.3", "fd00:10:244::3"] {
             let control_listen = format!("[{ip}]:8443");
-            let webhook = format!("[{ip}]:9443");
             let c = control(&[
                 ("RACER_POD_IP", ip),
                 ("RACER_CONTROL_LISTEN", &control_listen),
-                ("RACER_WEBHOOK_LISTEN", &webhook),
             ]);
             let ip: IpAddr = ip.parse().unwrap();
             assert_eq!(c.control_listen, SocketAddr::new(ip, 8443));
-            assert_eq!(c.webhook_listen, SocketAddr::new(ip, 9443));
-        }
-    }
-
-    #[test]
-    fn authority_webhook_also_serves_the_other_pod_ip_family() {
-        let webhook = "[10.0.0.5]:9443";
-        let c = |ips: &str, listen: &str| {
-            managed_env(&[("RACER_POD_IPS", ips), ("RACER_WEBHOOK_LISTEN", listen)])
-        };
-        let alt = |ips, listen| c(ips, listen).unwrap().authority.unwrap().webhook_alternate;
-        assert_eq!(
-            alt("10.0.0.5,fd00::5", webhook),
-            Some("fd00::5".parse().unwrap())
-        );
-        // Single stack, absent, or not listening on the Pod IP: none.
-        assert_eq!(alt("10.0.0.5", webhook), None);
-        assert_eq!(alt("10.0.0.5,fd00::5", "127.0.0.1:9443"), None);
-        // Malformed, not led by status.podIP, duplicate, or same family: rejected.
-        for bad in [
-            "10.0.0.5,nope",
-            "10.0.0.6,fd00::5",
-            "fd00::5,10.0.0.5",
-            "10.0.0.5,10.0.0.5",
-            "10.0.0.5,10.0.0.6",
-            "10.0.0.5,fd00::5,fd00::6",
-        ] {
-            assert_eq!(
-                c(bad, webhook).err().unwrap().name,
-                "RACER_POD_IPS",
-                "{bad}"
-            );
         }
     }
 
@@ -2975,13 +2896,12 @@ mod tests {
             "[]:8443",
             "fd00:10:244::3:8443",
         ] {
-            for name in ["RACER_CONTROL_LISTEN", "RACER_WEBHOOK_LISTEN"] {
-                assert_eq!(
-                    managed_env(&[(name, bad)]).err().unwrap().name,
-                    name,
-                    "{name}={bad}"
-                );
-            }
+            let name = "RACER_CONTROL_LISTEN";
+            assert_eq!(
+                managed_env(&[(name, bad)]).err().unwrap().name,
+                name,
+                "{name}={bad}"
+            );
         }
     }
 

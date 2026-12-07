@@ -5,14 +5,14 @@
 //! committed record, the previous image) into the next record, the prepared
 //! image, the desired seat count, and whether a commit is needed.
 //! [`discovery`] computes the primary Lease annotations and the ready seats.
-//! Production performs the reads, the CAS write, and the Lease and webhook
-//! writes around these calls.
+//! Production performs the reads, the CAS write, and the Lease writes around
+//! these calls.
 
 use crate::{
     DiscoveredEndpoint, SeatPolicy, annotations,
     entropy::Entropy,
     limits, pki,
-    primary::{WebhookSeat, seat_ready, webhook_ips},
+    primary::seat_ready,
     rules::{
         catalog::{self, CacheInfo},
         election::{self, LeaseObservation, Observer},
@@ -357,7 +357,6 @@ pub struct Discovery {
     /// Ready seat indexes, ascending.
     pub ready: Vec<usize>,
     pub endpoints: Vec<DiscoveredEndpoint>,
-    pub webhooks: Vec<WebhookSeat>,
 }
 
 /// Compute discovery for the committed `sequence`. `previous` is the
@@ -418,30 +417,10 @@ pub fn discovery(
     extra.insert(annotations::ENDPOINTS, Some(encode_endpoints(&endpoints)));
     // Wakes seat followers on a commit (they watch this Lease).
     extra.insert(annotations::SEQUENCE, sequence.map(|s| s.to_string()));
-    let webhooks: Vec<WebhookSeat> = ready
-        .iter()
-        .filter_map(|(_, o)| {
-            let url = o.annotations.get(annotations::ENDPOINT)?;
-            let ip = url
-                .strip_prefix("https://")?
-                .parse::<core::net::SocketAddr>()
-                .ok()?
-                .ip();
-            Some(WebhookSeat {
-                pod: o.spec.holder.clone()?,
-                uid: o.annotations.get(annotations::HOLDER_UID)?.clone(),
-                ips: webhook_ips(o.annotations.get(annotations::WEBHOOK_ADDRESSES), ip),
-                ca: STANDARD
-                    .decode(o.annotations.get(annotations::WEBHOOK_CERTIFICATE)?)
-                    .ok()?,
-            })
-        })
-        .collect();
     Discovery {
         extra,
         ready: ready.iter().map(|(i, _)| *i).collect(),
         endpoints,
-        webhooks,
     }
 }
 
@@ -948,10 +927,6 @@ mod tests {
                 annotations::SERVING_CERTIFICATE.to_owned(),
                 STANDARD.encode([i as u8; 8]),
             ),
-            (
-                annotations::WEBHOOK_CERTIFICATE.to_owned(),
-                STANDARD.encode([i as u8; 4]),
-            ),
         ]);
         if let Some(r) = ready {
             a.insert(annotations::READY.to_owned(), r.to_owned());
@@ -978,7 +953,6 @@ mod tests {
         let d = discovery(&live, 3, 1000, Some(5), None);
         assert_eq!(d.ready, vec![0]);
         assert_eq!(d.endpoints.len(), 1);
-        assert_eq!(d.webhooks.len(), 1);
         assert_eq!(d.extra[annotations::SEATS].as_deref(), Some("3"));
         assert_eq!(
             d.extra[annotations::SEAT_NODES].as_deref(),

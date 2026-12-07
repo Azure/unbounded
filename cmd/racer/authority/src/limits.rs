@@ -66,21 +66,21 @@ pub const MAX_CONTROL_CONNECTIONS: usize = 16384;
 pub const MAX_HANDSHAKES: usize = 256;
 
 /// Descriptors kept back from [`MAX_CONTROL_CONNECTIONS`] for listeners,
-/// Kubernetes API clients, webhook connections, and the runtime.
+/// Kubernetes API clients, and the runtime.
 pub const RESERVED_FDS: usize = 256;
 
 /// Effective control connection cap for a descriptor limit.
 pub fn connection_capacity(nofile: u64) -> usize {
     let usable = usize::try_from(nofile)
         .unwrap_or(usize::MAX)
-        .saturating_sub(RESERVED_FDS + MAX_WEBHOOK_CONNECTIONS);
+        .saturating_sub(RESERVED_FDS);
     usable.clamp(1, MAX_CONTROL_CONNECTIONS)
 }
 
 /// Raise the soft `RLIMIT_NOFILE` toward what [`MAX_CONTROL_CONNECTIONS`]
 /// needs, within the hard limit, and return the resulting soft limit.
 pub fn raise_nofile() -> u64 {
-    let want = (MAX_CONTROL_CONNECTIONS + MAX_WEBHOOK_CONNECTIONS + RESERVED_FDS) as libc::rlim_t;
+    let want = (MAX_CONTROL_CONNECTIONS + RESERVED_FDS) as libc::rlim_t;
     let mut l = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,
@@ -103,9 +103,6 @@ pub fn raise_nofile() -> u64 {
     let soft = l.rlim_cur as u64;
     soft
 }
-
-/// Maximum concurrent inbound webhook connections.
-pub const MAX_WEBHOOK_CONNECTIONS: usize = 64;
 
 /// Maximum concurrent bootstrap requests, including TokenReview and API reads.
 pub const MAX_BOOTSTRAPS: usize = 32;
@@ -213,7 +210,7 @@ mod tests {
         const { assert!(MAX_HANDSHAKES < MAX_CONTROL_CONNECTIONS) };
         assert_eq!(
             connection_capacity(1024),
-            1024 - RESERVED_FDS - MAX_WEBHOOK_CONNECTIONS
+            1024 - RESERVED_FDS
         );
         assert_eq!(connection_capacity(1 << 20), MAX_CONTROL_CONNECTIONS);
         assert_eq!(connection_capacity(0), 1);
