@@ -9,6 +9,7 @@ description = "Worker-local aligned buffers and lease-fenced sparse slab storage
 [dependencies]
 libc = "0.2"
 zeroize = "1"
+crossbeam-queue = "0.3"
 racer-io = { path = "../io" }
 
 [dev-dependencies]

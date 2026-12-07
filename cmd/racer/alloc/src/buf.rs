@@ -13,8 +13,8 @@
 //!
 //! A [`Pool`] is owned by one worker (`take` needs `&mut`), but buffers return
 //! to it from any thread, including crypto threads and other workers: each
-//! size class has a lock-free multi-producer return stack that only the owner
-//! drains (it takes the whole stack at once, so the stack has no ABA hazard).
+//! size class has a lock-free multi-producer return queue that only the owner
+//! drains.
 //! Idle pooled bytes are charged to a dedicated accounting class through
 //! [`PoolAccount`] so admission sees them; the live charge of a returning
 //! buffer is dropped only after its idle charge is taken (a brief overcount,
@@ -48,7 +48,7 @@
 //! |---|---|
 //! | `AlignedBuffer<C>`, slab `BufferPool`, `Slab::allocate` free lists (except disk write staging) | [`Buf<C>`] from [`Pool::take`] |
 //! | `FrozenBuffer<C>` | `Arc<Buf<C>>` |
-//! | `WorkerBufferPool`, `SharedPool`, `DetachedBuffer`, `give_back` | [`Pool`] with its cross-thread return stacks; a `Buf` is already `Send` |
+//! | `WorkerBufferPool`, `SharedPool`, `DetachedBuffer`, `give_back` | [`Pool`] with its cross-thread return queues; a `Buf` is already `Send` |
 //! | flow `Recycler`/`Buffers`, `Charge::buffer`, `Charge::recycle`, `PoolDemand` sizing | [`Pool::take`] with the request's charge; [`Pool::maintain`] and [`Pool::shed`] for sizing |
 //! | `PoolCharge`, `AlignedBody`, `ChargedBytes`, `ChargedBuffer` (flow and `src`) | [`Buf<Charge<P>>`]; the charge rides in the buffer |
 //! | per-allocation `Charge::requires_wipe` | the `wipe` flag at [`Pool::take`] |
@@ -60,7 +60,7 @@
 //! pooled output), and the admission policy gains a `Pool` resource class whose
 //! [`PoolAccount`] adapter is `flow_control::QuotaPoolAccount`.
 //!
-use crate::sync::{Arc, AtomicBool, AtomicPtr, AtomicUsize, Ordering};
+use crate::sync::{Arc, AtomicBool, AtomicUsize, Ordering};
 use crate::{
     Charge, Error, Plan, PoolStats, Pressure, Provision, ProvisionConfig, Release, Result,
     allocate_zeroed,
@@ -183,8 +183,6 @@ struct Region {
 
     // When the owner discarded the pages of this idle mapping, so it is cold.
     cooled: Option<Instant>,
-
-    next: AtomicPtr<Region>,
 }
 
 impl Region {
@@ -202,7 +200,6 @@ impl Region {
             class,
             node: None,
             cooled: None,
-            next: AtomicPtr::new(std::ptr::null_mut()),
         }))
     }
 
@@ -283,13 +280,13 @@ impl Drop for Region {
     }
 }
 
-/// One capacity class: owner-assigned capacity plus a cross-thread return stack.
+/// One capacity class: owner-assigned capacity plus a cross-thread return queue.
 struct Class {
     capacity: AtomicUsize,
 
-    head: AtomicPtr<Region>,
+    returns: crossbeam_queue::SegQueue<Box<Region>>,
 
-    // Regions idle in this class, in the owner's lists or the return stack.
+    // Regions idle in this class, in the owner's lists or the return queue.
     idle: AtomicUsize,
 
     // Pooled buffers of this class checked out and not yet returned.
@@ -300,36 +297,19 @@ impl Class {
     fn new() -> Self {
         Self {
             capacity: AtomicUsize::new(0),
-            head: AtomicPtr::new(std::ptr::null_mut()),
+            returns: crossbeam_queue::SegQueue::new(),
             idle: AtomicUsize::new(0),
             out: AtomicUsize::new(0),
         }
     }
 
     fn push(&self, region: Box<Region>) {
-        let raw = Box::into_raw(region);
-        let mut head = self.head.load(Ordering::Relaxed);
-        loop {
-            // SAFETY: `raw` is exclusively ours until the CAS publishes it.
-            unsafe { (*raw).next.store(head, Ordering::Relaxed) };
-            match self
-                .head
-                .compare_exchange_weak(head, raw, Ordering::Release, Ordering::Relaxed)
-            {
-                Ok(_) => return,
-                Err(actual) => head = actual,
-            }
-        }
+        self.returns.push(region);
     }
 
-    /// Take the whole stack. Acquire pairs with each push's Release.
+    /// Take every returned region.
     fn take_all(&self, mut out: impl FnMut(Box<Region>)) {
-        let mut cursor = self.head.swap(std::ptr::null_mut(), Ordering::Acquire);
-        while !cursor.is_null() {
-            // SAFETY: every node was leaked by `push`; swapping the head out
-            // gives this thread exclusive ownership of the whole chain.
-            let region = unsafe { Box::from_raw(cursor) };
-            cursor = region.next.load(Ordering::Relaxed);
+        while let Some(region) = self.returns.pop() {
             out(region);
         }
     }
@@ -716,7 +696,7 @@ impl Pool {
         index as u8
     }
 
-    /// Move class `index`'s return stack to the owner's list, freeing regions
+    /// Move class `index`'s return queue to the owner's list, freeing regions
     /// of another capacity (returned around a reassignment of the class).
     fn drain_class(&mut self, index: usize) {
         let class = &self.shared.classes[index];
