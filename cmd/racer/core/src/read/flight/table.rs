@@ -12,8 +12,7 @@
 //!   rather than by pointer identity;
 //! - retained operations with payloads `Q`, capped at [`FlightLimits::operations_per_flight`] and
 //!   completed by handle in two phases (take the payload, then clear its fence);
-//! - quiescent removal (no waiters and no retained operations), a FIFO of callers waiting for
-//!   entry capacity, woken one per removed entry, and stop/drain/sweep for shutdown.
+//! - quiescent removal (no waiters and no retained operations), and stop/drain/sweep for shutdown.
 //!
 //! Payloads are generic: `C` is a complete result, `P` a reusable partial result, `O` what a leader
 //! publishes (split by `split`), `R` the admission charge each entry owns, and `W` the waiter
@@ -32,7 +31,7 @@ use crate::flow::coalesce::flight::state::{Phase, Published, State, WaiterPolicy
 use crate::read::{Error, FailureKind, Result};
 use std::cell::Cell;
 use std::collections::hash_map::RandomState;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 use std::hash::{BuildHasher, Hash};
 use std::rc::Rc;
 use std::time::Instant;
@@ -184,7 +183,6 @@ pub struct FlightTable<
     next_id: u64,
     next_incarnation: u64,
     next_operation: u64,
-    capacity: VecDeque<T>,
     /// Wake targets replaced or detached since the last [`Self::take_retired`], when retained.
     retired: Option<Vec<T>>,
     stopping: bool,
@@ -237,7 +235,6 @@ impl<
             next_id: 0,
             next_incarnation: 0,
             next_operation: 0,
-            capacity: VecDeque::new(),
             retired: None,
             stopping: false,
             drain: None,
@@ -362,36 +359,6 @@ impl<
         wakes: &mut Vec<T>,
     ) -> Option<&mut FlightEntry<C, P, O, R, T, W, X, Q>> {
         self.refreshed(key, wakes)
-    }
-
-    /// Whether a new entry may be created now. Otherwise `token` queues FIFO and is woken when an
-    /// entry is removed; call again on wake. Earlier queued callers keep priority.
-    pub fn wait_entry(&mut self, token: T) -> bool {
-        let front = self.capacity.front().is_none_or(|t| *t == token);
-        if front && self.entries.len() < self.limits.entries {
-            if !self.capacity.is_empty() {
-                self.capacity.pop_front();
-            }
-            return true;
-        }
-        if !self.capacity.contains(&token) {
-            self.capacity.push_back(token);
-        }
-        false
-    }
-
-    /// Withdraw `token` from the entry-capacity queue, passing a pending wake to the next caller.
-    pub fn cancel_entry_wait(&mut self, token: &T, wakes: &mut Vec<T>) {
-        let Some(at) = self.capacity.iter().position(|t| t == token) else {
-            return;
-        };
-        self.capacity.remove(at);
-        if at == 0
-            && self.entries.len() < self.limits.entries
-            && let Some(next) = self.capacity.front()
-        {
-            wakes.push(next.clone());
-        }
     }
 
     /// Gates of an existing refreshed entry: a settled result to share, or a rejection (waiter cap
@@ -756,8 +723,8 @@ impl<
         Ok(())
     }
 
-    /// Remove an entry with no waiters and no retained operations, waking one capacity waiter and
-    /// a drain waiter once empty.
+    /// Remove an entry with no waiters and no retained operations, notifying a drain waiter once
+    /// the table is empty.
     pub fn remove_quiescent(
         &mut self,
         key: &K,
@@ -768,9 +735,6 @@ impl<
         }
         let entry = self.entries.remove(key).expect("quiescent");
         self.sweep.remove(&entry.sweep_id);
-        if let Some(next) = self.capacity.front() {
-            wakes.push(next.clone());
-        }
         self.notify_drain(wakes);
         Some(entry)
     }
@@ -1177,43 +1141,6 @@ mod tests {
             f.t.complete_operation(&1, stale, &mut f.wakes),
             Err(Error::Internal)
         );
-    }
-
-    #[test]
-    fn entry_capacity_waiters_are_fifo() {
-        let mut f = fx::<u32, u32>(limits());
-        let (a, b) = (f.waiter(&1), f.waiter(&2));
-        assert_eq!(f.join(&3), Err(Error::Overloaded));
-        assert!(!f.t.wait_entry(100));
-        assert!(!f.t.wait_entry(101));
-        // A later caller cannot jump the queue even when polled again.
-        assert!(!f.t.wait_entry(101));
-        f.wakes.clear();
-        f.t.detach(&1, a, &mut f.wakes);
-        assert_eq!(f.wakes, vec![100]);
-        assert!(!f.t.wait_entry(101));
-        assert!(f.t.wait_entry(100));
-        f.waiter(&3);
-        // The withdrawn front passes nothing on while the table is full.
-        f.wakes.clear();
-        f.t.cancel_entry_wait(&101, &mut f.wakes);
-        assert!(f.wakes.is_empty());
-        f.t.detach(&2, b, &mut f.wakes);
-        assert!(f.wakes.is_empty());
-        assert!(f.t.wait_entry(102));
-    }
-
-    #[test]
-    fn canceled_front_passes_capacity_on() {
-        let mut f = fx::<u32, u32>(limits());
-        let (a, _) = (f.waiter(&1), f.waiter(&2));
-        assert!(!f.t.wait_entry(100));
-        assert!(!f.t.wait_entry(101));
-        f.t.detach(&1, a, &mut f.wakes);
-        f.wakes.clear();
-        f.t.cancel_entry_wait(&100, &mut f.wakes);
-        assert_eq!(f.wakes, vec![101]);
-        assert!(f.t.wait_entry(101));
     }
 
     /// Metadata-cohort-shaped use (see `read::cohort` for the real one): keyed by object, the first caller leads, every waiter
