@@ -1,7 +1,8 @@
 //! Pinned local services with explicit startup, drain, and ownership fences.
 //!
 //! Fail closed: an unsuccessful ownership fence or an unexpected unwind of a
-//! live service aborts the process. Neither an error nor thread exit proves that
+//! live service aborts the process, and a fence still pending at its teardown
+//! deadline exits it. Neither an error nor thread exit proves that
 //! external I/O stopped referencing storage. We never detach or drop such owners.
 use racer_io::exec::Next;
 use racer_io::pin as affinity;
@@ -762,6 +763,17 @@ fn require_fence<E: Copy + PartialEq + From<Error>>(control: &Control<E>, result
     }
 }
 
+/// Exit status of a process whose ownership fence outlived its teardown deadline.
+pub const FENCE_TIMEOUT_EXIT: i32 = 70;
+
+/// Exit without running destructors: a fence that outlives its teardown
+/// deadline may still have external I/O referencing live owners, and waiting
+/// longer would hang shutdown. Process exit lets the kernel tear down the I/O.
+fn fence_timeout() -> ! {
+    eprintln!("racer: an ownership fence missed its teardown deadline; exiting");
+    std::process::exit(FENCE_TIMEOUT_EXIT);
+}
+
 /// Ownership evidence, separate from group requests and thread-exit accounting.
 #[derive(Debug, PartialEq, Eq)]
 enum ReleaseStage {
@@ -809,7 +821,7 @@ impl<S: Scope> ServiceOwner<S> {
     async fn fence_lane(&mut self, scope: &S, control: &Control<S::Error>, turn: &Turn<S::Error>) {
         assert_eq!(self.stage, ReleaseStage::Live);
         let fenced = drive(
-            fence_operation(self.fence(scope), control),
+            fence_operation(self.fence(scope), scope, control),
             scope,
             control,
             false,
@@ -833,7 +845,7 @@ impl<S: Scope> ServiceOwner<S> {
             drive(self.shutdown(scope), scope, control, false, turn).await,
         );
         let fenced = drive(
-            fence_operation(self.fence(scope), control),
+            fence_operation(self.fence(scope), scope, control),
             scope,
             control,
             false,
@@ -874,6 +886,7 @@ impl<S: Scope> ServiceOwner<S> {
                     self.register_driver(waker);
                     self.fence(scope).await
                 }),
+                scope,
                 control,
             ),
             scope,
@@ -903,7 +916,7 @@ impl<S: Scope> ServiceOwner<S> {
                     .await,
                 );
                 self.register_driver(waker);
-                fence_operation(self.fence(scope), control).await?;
+                fence_operation(self.fence(scope), scope, control).await?;
                 self.stage = ReleaseStage::ShutdownFenced;
                 Ok(())
             }),
@@ -1530,13 +1543,19 @@ fn helper_service<'a, S: Scope>(
 }
 
 /// Abort immediately if a fence future fails or panics while being polled.
-fn fence_operation<'a, E: Copy + PartialEq + From<Error> + 'a>(
-    mut operation: Operation<'a, (), E>,
-    control: &'a Control<E>,
-) -> Operation<'a, (), E> {
+fn fence_operation<'a, S: Scope>(
+    mut operation: Operation<'a, (), S::Error>,
+    scope: &'a S,
+    control: &'a Control<S::Error>,
+) -> Operation<'a, (), S::Error> {
     Box::pin(std::future::poll_fn(move |cx| {
         match operation.as_mut().poll(cx) {
-            Poll::Pending => Poll::Pending,
+            Poll::Pending => {
+                if scope.check() == Err(Error::DeadlineExceeded.into()) {
+                    fence_timeout();
+                }
+                Poll::Pending
+            }
             Poll::Ready(result) => {
                 require_fence(control, result);
                 Poll::Ready(Ok(()))

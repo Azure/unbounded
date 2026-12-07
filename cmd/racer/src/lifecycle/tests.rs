@@ -360,6 +360,73 @@ fn fence_failure_aborts_before_service_drop() {
     }
 }
 
+/// A fence still pending at its teardown deadline exits the process
+/// without destroying the service.
+#[test]
+fn fence_timeout_exits_without_destructors() {
+    const CHILD: &str = "RUNTIME_FENCE_TIMEOUT_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        /// Teardown policy whose deadline has passed.
+        #[derive(Clone)]
+        struct Expired;
+
+        impl Scope for Expired {
+            type Error = Error;
+
+            fn check(&self) -> Result<()> {
+                Err(Error::DeadlineExceeded)
+            }
+        }
+
+        /// A service whose fence never completes.
+        struct Stuck;
+
+        impl Drop for Stuck {
+            fn drop(&mut self) {
+                std::process::exit(99);
+            }
+        }
+
+        impl Service<Expired> for Stuck {
+            fn start<'a>(&'a mut self, _: &'a Expired) -> Operation<'a, ()> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn poll_budgeted(&mut self, _: &mut Context<'_>, _: usize) -> Result<()> {
+                Ok(())
+            }
+
+            fn drain<'a>(&'a mut self, _: &'a Expired) -> Operation<'a, ()> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn shutdown<'a>(&'a mut self, _: &'a Expired) -> Operation<'a, ()> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn fence<'a>(&'a mut self, _: &'a Expired) -> Operation<'a, ()> {
+                Box::pin(std::future::pending())
+            }
+        }
+        let control = Control::new(1, 0, true);
+        let mut owner = ServiceOwner::new(Box::new(Stuck) as Box<dyn Service<Expired>>);
+        owner.fence_lane_blocking(&Expired, &control, &racer_io::exec::thread_waker());
+        std::process::exit(98);
+    }
+    let status = std::process::Command::new("timeout")
+        .args(["--signal=TERM", "--kill-after=1s", "10s"])
+        .arg(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "lifecycle::tests::fence_timeout_exits_without_destructors",
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(FENCE_TIMEOUT_EXIT), "{status}");
+}
+
 /// Expired teardown policy reports an error without dropping a pending helper future.
 #[test]
 fn helper_shutdown_deadline_is_diagnostic_not_detachment() {
