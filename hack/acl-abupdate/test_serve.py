@@ -120,6 +120,7 @@ class Nebraska(BaseHTTPRequestHandler):
         pass
 
     def answer(self) -> None:
+        getattr(self.server, "seen", []).append((self.command, self.path))
         body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
         reply = json.dumps({"method": self.command, "path": self.path, "body": body.decode(),
                             "forwardedFor": self.headers.get("X-Forwarded-For"),
@@ -131,7 +132,7 @@ class Nebraska(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(reply)
 
-    do_GET = do_POST = answer
+    do_GET = do_POST = do_PUT = do_DELETE = answer
 
 
 @unittest.skipIf(shutil.which("openssl") is None, "the openssl CLI isn't installed")
@@ -179,6 +180,7 @@ class LoopbackTests(unittest.TestCase):
 
     def test_round_trip(self) -> None:
         upstream = ThreadingHTTPServer(("127.0.0.1", 0), Nebraska)
+        upstream.seen = []  # type: ignore[attr-defined]
         threading.Thread(target=upstream.serve_forever, daemon=True).start()
         self.addCleanup(upstream.server_close)
         self.addCleanup(upstream.shutdown)
@@ -205,11 +207,28 @@ class LoopbackTests(unittest.TestCase):
             self.assertEqual(response.getheader("Set-Cookie"), "ASLBSA=kept")
             self.assertEqual([entry["request"] for entry in front.omaha], ["<request/>"])
 
-            # So does the admin API, which isn't logged.
-            connection.request("GET", "/api/apps")
+            # With or without the slash.
+            connection.request("POST", "/v1/update", body=b"<request/>", headers={"Content-Type": "application/xml"})
             response = connection.getresponse()
-            self.assertEqual(json.loads(response.read())["path"], "/api/apps")
-            self.assertEqual(len(front.omaha), 1)
+            self.assertEqual(json.loads(response.read())["path"], "/v1/update")
+            self.assertEqual(len(front.omaha), 2)
+            connection.close()
+
+            # Nothing else reaches Nebraska: its admin API runs without authentication. A refused
+            # request's body isn't read, so its connection closes.
+            for method, path in (("GET", "/api/apps"), ("POST", "/api/apps"), ("DELETE", "/api/apps/1"),
+                                 ("PUT", "/v1/update"), ("GET", "/v1/update")):
+                with self.subTest(method=method, path=path):
+                    refused = http.client.HTTPSConnection("127.0.0.1", front.port, context=self.client_context(), timeout=10)
+                    refused.request(method, path, body=b"{}" if method in ("POST", "PUT") else None)
+                    response = refused.getresponse()
+                    response.read()
+                    self.assertEqual(response.status, 404)
+                    self.assertEqual(response.getheader("Connection"), "close")
+                    refused.close()
+            self.assertEqual(upstream.seen, [("POST", "/v1/update/"), ("POST", "/v1/update")])  # type: ignore[attr-defined]
+            self.assertEqual(len(front.omaha), 2)
+            connection = http.client.HTTPSConnection("127.0.0.1", front.port, context=self.client_context(), timeout=10)
 
             # tridentd's HEAD, then its ranges.
             connection.request("HEAD", "/images/e2e.cosi")

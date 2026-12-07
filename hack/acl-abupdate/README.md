@@ -100,7 +100,7 @@ same joined VMs. `test --keep` leaves the environment up afterward.
 ```mermaid
 flowchart LR
   subgraph host["Host"]
-    front["serve.Front<br/>192.168.114.1:8443<br/>COSIs and Nebraska"]
+    front["serve.Front<br/>192.168.114.1:8443<br/>COSIs, and Omaha to Nebraska"]
     nebraska["Nebraska and Postgres<br/>Podman pod, 127.0.0.1:18000"]
     subgraph kind["kind node, 192.168.114.2"]
       api["API server"]
@@ -114,7 +114,7 @@ flowchart LR
       tridentd["tridentd"]
     end
   end
-  front --> nebraska
+  front -- "Omaha only" --> nebraska
   cp -- "update checks, ended grants" --> front
   cp -- "requests, taint, drain" --> api
   tacl -- "watches its Node" --> api

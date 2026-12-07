@@ -2,9 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """The harness's one HTTPS port, which the VMs and the cluster's pods reach on the bridge: the COSIs
-the harness serves, at /images/NAME, and everything else passed on to Nebraska, which speaks plain
-HTTP on the host's loopback. One port, one certificate, and one CA, which the VMs and centerpivot's
-Site trust.
+the harness serves, at /images/NAME, and Omaha's update requests, at /v1/update, passed on to
+Nebraska, which speaks plain HTTP on the host's loopback. Nothing else reaches Nebraska from the
+bridge: its admin API, which runs without authentication, is for the harness alone, on the loopback.
+One port, one certificate, and one CA, which the VMs and centerpivot's Site trust.
 
 TLS stops at 1.2, as Trident's storm proxies do: an OpenSSL client build trident-acl-agent and
 tridentd link mishandles TLS 1.3's post-handshake session tickets. Image ranges are served exactly:
@@ -616,31 +617,45 @@ class _Handler(BaseHTTPRequestHandler):
         path = urllib.parse.urlsplit(self.path).path
         return path[len(IMAGE_PATH):] if path.startswith(IMAGE_PATH) else None
 
+    def _is_update(self) -> bool:
+        return urllib.parse.urlsplit(self.path).path.rstrip("/") == UPDATE_PATH
+
     def do_GET(self) -> None:
         name = self._image_name()
         if name is None:
-            self._proxy()
+            self._refuse()
         else:
             self._serve_image(name)
 
     def do_HEAD(self) -> None:
-        name = self._image_name()
-        if name is None:
-            self._proxy()
-        else:
-            self._serve_image(name)
+        self.do_GET()
 
     def do_POST(self) -> None:
-        self._proxy()
+        if self._is_update():
+            self._proxy()
+        else:
+            self._refuse()
 
     def do_PUT(self) -> None:
-        self._proxy()
+        self._refuse()
 
     def do_PATCH(self) -> None:
-        self._proxy()
+        self._refuse()
 
     def do_DELETE(self) -> None:
-        self._proxy()
+        self._refuse()
+
+    def _refuse(self) -> None:
+        """Answer a request the front doesn't pass on, and close the connection. A body up to MAX_BODY
+        is read first, so the client sees the answer rather than a reset; past that, it isn't."""
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = MAX_BODY + 1
+        if 0 < length <= MAX_BODY:
+            self.rfile.read(length)
+        self.close_connection = True
+        self._send(404, b"the front serves only images and Omaha's update requests\n", headers=[("Connection", "close")])
 
     def _serve_image(self, name: str) -> None:
         path = self.owner._image(name)
@@ -679,7 +694,7 @@ class _Handler(BaseHTTPRequestHandler):
             self.owner._served_progress(name, sent)
 
     def _proxy(self) -> None:
-        """Pass the request on to Nebraska, and its answer back."""
+        """Pass an update request on to Nebraska, and its answer back, and record both."""
         try:
             length = int(self.headers.get("Content-Length") or 0)
         except ValueError:
@@ -702,12 +717,11 @@ class _Handler(BaseHTTPRequestHandler):
             return
         finally:
             upstream.close()
-        if urllib.parse.urlsplit(self.path).path.rstrip("/") == UPDATE_PATH.rstrip("/"):
-            self.owner._record_omaha({
-                "time": now_iso(), "client": self.client_address[0], "status": status,
-                "request": body[:OMAHA_LOG_BYTES].decode(errors="replace"),
-                "response": answer[:OMAHA_LOG_BYTES].decode(errors="replace"),
-            })
+        self.owner._record_omaha({
+            "time": now_iso(), "client": self.client_address[0], "status": status,
+            "request": body[:OMAHA_LOG_BYTES].decode(errors="replace"),
+            "response": answer[:OMAHA_LOG_BYTES].decode(errors="replace"),
+        })
         self.send_response(status)
         for name, value in reply_headers:
             if name.lower() not in HOP_HEADERS:
