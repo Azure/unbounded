@@ -1052,8 +1052,8 @@ bounded set of candidate pages, first by whether their cache is over share,
 then by score, then by age. Candidates come first from the most over-share
 caches, so an over-share page is normally evicted before any under-share page.
 An under-share page can still go first when the over-share candidates are held.
-An over-share page never replaces an under-share page in a full pending write
-queue. Segment reclamation favors
+The pending write queue is first in, first out: a full queue refuses new
+pages, and memory pressure discards the oldest queued writes first. Segment reclamation favors
 segments that hold mostly over-share data; under-share pages in a recycled
 segment are still lost. A non-owned page is not admitted when its cache is over
 share and the worker has no free segments beyond the reserve. Owned pages are
@@ -1130,9 +1130,7 @@ for the arithmetic and the startup warning.
 
 | Reason | Meaning |
 | --- | --- |
-| `displaced` | The writer queue was full, so a lower-ranked queued page made room for a new one |
 | `memory_pressure` | A queued page's ciphertext or staging memory was reclaimed for other work, such as new fills |
-| `owned_reclaim` | A queued optional page was dropped to make room for an owned page's persistence |
 | `write_failed_no_space` | The write failed because no free segment was available after reclamation, or the filesystem holding a sparse slab file was full |
 | `write_failed_index_full` | The write failed because no index entry was available after reclamation |
 | `write_failed_io` | The write failed with a device or OS I/O error |

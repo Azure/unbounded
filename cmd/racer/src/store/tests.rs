@@ -681,75 +681,10 @@ fn disk_observability_failed_write_and_read_do_not_credit_bytes() {
         "invalidation does not recycle record space"
     );
 }
-#[test]
-fn second_sight_queue_owned_bias_and_pressure_discard() {
-    let env = racer_io::Env::host();
-    // Pending pages carry no read heat: ownership alone orders the queue.
-    {
-        let f = Fixture::new(&env);
-        let _ = futures::executor::block_on(f.store.open()).unwrap();
-        f.reactor.init().expect("queue tests require io_uring");
-        let owned = f.copy(1, 113);
-        let other = f.copy(2, 113);
-        let owner = owned.ciphertext.envelope().page.clone();
-        let id = other.ciphertext.envelope().page.clone();
-        let classify = owner.clone();
-        let retention = f.store.writer.retention();
-        retention.set_ownership(Rc::new(move |page| page == &classify));
-        f.enqueue(other).unwrap();
-        f.enqueue(owned).unwrap();
-        drive(&f.reactor, f.store.writer.progress(1, &scope(&env))).unwrap();
-        assert!(f.store.writer.index().lookup(&owner).unwrap().is_some());
-        assert!(f.store.writer.index().lookup(&id).unwrap().is_none());
-        f.store.writer.discard_unsubmitted();
-    }
-    let f = Fixture::new(&env);
-    let _ = futures::executor::block_on(f.store.open()).unwrap();
-    let low = f.copy(1, 113);
-    let high = f.copy(2, 113);
-    let low_id = low.ciphertext.envelope().page.clone();
-    let high_id = high.ciphertext.envelope().page.clone();
-    let retention = f.store.writer.retention();
-    let owner = high_id.clone();
-    retention.set_ownership(Rc::new(move |page| page == &owner));
-    f.enqueue(high).unwrap();
-    f.enqueue(low).unwrap();
-    assert!(f.store.writer.reclaim_ciphertext(None, 1) > 0);
-    assert!(f.store.writer.copy_only(&low_id).unwrap().is_none());
-    assert!(f.store.writer.copy_only(&high_id).unwrap().is_some());
-}
 
+/// A refused enqueue on a full queue leaves every queued write in place.
 #[test]
-fn second_sight_full_queue_replaces_only_lower_value_unsubmitted_work() {
-    let env = racer_io::Env::host();
-    let f = Fixture::new(&env);
-    let _ = futures::executor::block_on(f.store.open()).unwrap();
-    let first = f.copy(1, 113);
-    let first_id = first.ciphertext.envelope().page.clone();
-    let second = f.copy(2, 113);
-    let second_id = second.ciphertext.envelope().page.clone();
-    let preferred = f.copy(3, 113);
-    let preferred_id = preferred.ciphertext.envelope().page.clone();
-    let owner = preferred_id.clone();
-    f.store
-        .writer
-        .retention()
-        .set_ownership(Rc::new(move |page| page == &owner));
-    f.enqueue(first).unwrap();
-    f.enqueue(second).unwrap();
-    f.enqueue(preferred).unwrap();
-    assert!(f.store.writer.copy_only(&first_id).unwrap().is_none());
-    assert!(f.store.writer.copy_only(&second_id).unwrap().is_some());
-    assert!(f.store.writer.copy_only(&preferred_id).unwrap().is_some());
-    assert_eq!(f.store.writer.pending_count(), 2);
-    assert_eq!(f.store.writer.discarded_count(), 1);
-    assert_eq!(f.enqueue(f.copy(4, 113)), Err(Error::Overloaded));
-}
-
-/// A full-queue replacement that fails after choosing its victim (here, the
-/// staging reservation) leaves the victim queued.
-#[test]
-fn failed_full_queue_replacement_keeps_the_victim() {
+fn refused_full_queue_enqueue_keeps_queued_writes() {
     let env = racer_io::Env::host();
     let f = Fixture::new(&env);
     let _ = futures::executor::block_on(f.store.open()).unwrap();
@@ -788,61 +723,6 @@ fn failed_full_queue_replacement_keeps_the_victim() {
     assert_eq!(f.store.writer.discarded_count(), 0);
 }
 
-/// A staging callback that reclaims a queued page (as production reclaim
-/// does) must not make the full-queue replacement remove the wrong queue
-/// entry: every pending page stays queued, and the queue still drains.
-#[test]
-fn full_queue_replacement_survives_callback_reclaim() {
-    let env = racer_io::Env::host();
-    let f = Fixture::new(&env);
-    let _ = futures::executor::block_on(f.store.open()).unwrap();
-    f.reactor.init().unwrap();
-    let first = f.copy(1, 113);
-    let first_id = first.ciphertext.envelope().page.clone();
-    let second = f.copy(2, 113);
-    let preferred = f.copy(3, 113);
-    let owner = preferred.ciphertext.envelope().page.clone();
-    f.store
-        .writer
-        .retention()
-        .set_ownership(Rc::new(move |page| page == &owner));
-    f.enqueue(first).unwrap();
-    f.enqueue(second).unwrap();
-    let cache = preferred.metadata.version.object.cache.clone();
-    let dirty = f
-        .admission
-        .reserve(
-            Some(&cache),
-            ResourceClass::DirtyCiphertext,
-            preferred.ciphertext.bytes().len(),
-        )
-        .unwrap();
-    let writer = &f.store.writer;
-    writer
-        .enqueue_reclaiming(preferred, dirty, |length| {
-            // Reclaim the head of the queue, ahead of or equal to the victim.
-            let head = writer.queue.borrow_mut().pop_front().unwrap();
-            assert_eq!(head, first_id);
-            writer.pending.borrow_mut().remove(&head);
-            f.admission
-                .reserve(Some(&cache), ResourceClass::Ciphertext, length)
-                .map_err(Into::into)
-        })
-        .unwrap();
-    {
-        let queue = writer.queue.borrow();
-        let pending = writer.pending.borrow();
-        assert_eq!(queue.len(), pending.len());
-        for page in pending.keys() {
-            assert!(queue.contains(page), "pending page missing from queue");
-        }
-    }
-    let request = scope(&env);
-    drive(&f.reactor, writer.drain(&request)).unwrap();
-    assert!(writer.is_idle());
-    assert_eq!(writer.pending_count(), 0);
-}
-
 #[test]
 fn second_sight_pressure_never_discards_submitted_owner() {
     let env = racer_io::Env::host();
@@ -872,7 +752,7 @@ fn second_sight_pressure_never_discards_submitted_owner() {
 }
 
 #[test]
-fn second_sight_reclaim_scans_only_a_fixed_queue_prefix_and_makes_progress() {
+fn reclaim_scans_only_a_fixed_queue_prefix_and_makes_progress() {
     let env = racer_io::Env::host();
     let f = Fixture::new(&env);
     let _ = futures::executor::block_on(f.store.open()).unwrap();
@@ -891,12 +771,6 @@ fn second_sight_reclaim_scans_only_a_fixed_queue_prefix_and_makes_progress() {
         0
     );
     assert_eq!(f.store.writer.queued_count(), 65);
-    let calls = Rc::new(Cell::new(0));
-    let counted = calls.clone();
-    f.store.writer.retention().set_ownership(Rc::new(move |_| {
-        counted.set(counted.get() + 1);
-        false
-    }));
     // A missing cache still cannot scan beyond the inspection prefix.
     assert_eq!(
         f.store
@@ -904,10 +778,8 @@ fn second_sight_reclaim_scans_only_a_fixed_queue_prefix_and_makes_progress() {
             .reclaim_ciphertext(Some(&CacheId("absent".into())), usize::MAX),
         0
     );
-    assert_eq!(calls.get(), 0);
     assert!(f.store.writer.reclaim_ciphertext(None, usize::MAX) > 0);
-    assert_eq!(calls.get(), QUEUE_RECLAIM_CANDIDATES);
-    assert_eq!(f.store.writer.queued_count(), 1);
+    assert_eq!(f.store.writer.queued_count(), 65 - QUEUE_RECLAIM_CANDIDATES);
     assert_eq!(f.store.writer.discarded_count(), 64);
     // Later calls reach the untouched suffix; no queued page becomes pinned.
     assert!(
@@ -921,18 +793,12 @@ fn second_sight_reclaim_scans_only_a_fixed_queue_prefix_and_makes_progress() {
 }
 
 #[test]
-fn optional_headroom_reclaim_preserves_owned_submitted_and_index_residency() {
+fn queued_reclaim_is_fifo_filters_by_cache_and_skips_submitted_writes() {
     let env = racer_io::Env::host();
     let f = Fixture::new(&env);
     let _ = futures::executor::block_on(f.store.open()).unwrap();
     f.store.configure(f.admission.clone(), 8, 16).unwrap();
     f.reactor.init().unwrap();
-    let incoming = f.copy(9, 3).ciphertext.envelope().page.clone();
-    let owner = incoming.clone();
-    f.store
-        .writer
-        .retention()
-        .set_ownership(Rc::new(move |id| id == &owner));
     let active = f.copy(1, 3);
     let active_id = active.ciphertext.envelope().page.clone();
     f.enqueue(active).unwrap();
@@ -944,88 +810,28 @@ fn optional_headroom_reclaim_preserves_owned_submitted_and_index_residency() {
             .poll(&mut Context::from_waker(futures::task::noop_waker_ref()))
             .is_pending()
     );
-    f.enqueue(f.copy(9, 3)).unwrap();
-    let optional = f.copy(2, 3);
-    let optional_id = optional.ciphertext.envelope().page.clone();
-    f.enqueue(optional).unwrap();
+    let oldest = f.copy(9, 3);
+    let oldest_id = oldest.ciphertext.envelope().page.clone();
+    f.enqueue(oldest).unwrap();
+    let newest = f.copy(2, 3);
+    let newest_id = newest.ciphertext.envelope().page.clone();
+    f.enqueue(newest).unwrap();
+    let writer = &f.store.writer;
     assert_eq!(
-        f.store
-            .writer
-            .reclaim_optional_for_owned(&active_id, None, usize::MAX, usize::MAX),
+        writer.reclaim_ciphertext(Some(&CacheId("other".into())), 1),
         0
     );
-    assert_eq!(
-        f.store
-            .writer
-            .reclaim_optional_for_owned(&incoming, Some(&CacheId("other".into())), 1, 1),
-        0
-    );
-    assert_eq!(
-        f.store
-            .writer
-            .reclaim_optional_for_owned(&incoming, None, 0, 0),
-        0
-    );
-    assert_eq!(
-        f.store
-            .writer
-            .reclaim_optional_for_owned(&incoming, None, 1, 1),
-        1
-    );
-    assert!(f.store.writer.copy_only(&optional_id).unwrap().is_none());
-    assert!(f.store.writer.copy_only(&incoming).unwrap().is_some());
-    assert!(f.store.writer.copy_only(&active_id).unwrap().is_some());
-    assert_eq!(
-        f.store
-            .writer
-            .reclaim_optional_for_owned(&incoming, None, usize::MAX, usize::MAX),
-        0
-    );
+    assert_eq!(writer.reclaim_ciphertext(None, 0), 0);
+    assert!(writer.reclaim_ciphertext(None, 1) > 0);
+    assert!(writer.copy_only(&oldest_id).unwrap().is_none());
+    assert!(writer.copy_only(&newest_id).unwrap().is_some());
+    assert!(writer.copy_only(&active_id).unwrap().is_some());
+    assert!(writer.reclaim_ciphertext(None, usize::MAX) > 0);
+    assert!(writer.copy_only(&newest_id).unwrap().is_none());
+    // The submitted write keeps its charges and still publishes.
+    assert_eq!(writer.reclaim_ciphertext(None, usize::MAX), 0);
     drive(&f.reactor, progress).unwrap();
     assert!(f.store.writer.index().lookup(&active_id).unwrap().is_some());
-}
-#[test]
-fn optional_headroom_reclaim_bounds_prefix_and_stops_only_after_both_deficits() {
-    let env = racer_io::Env::host();
-    let f = Fixture::new(&env);
-    let _ = futures::executor::block_on(f.store.open()).unwrap();
-    f.store.configure(f.admission.clone(), 128, 128).unwrap();
-    let incoming = f.copy(99, 3).ciphertext.envelope().page.clone();
-    let owner = incoming.clone();
-    f.store
-        .writer
-        .retention()
-        .set_ownership(Rc::new(move |page| page == &owner));
-    for number in 0..65 {
-        f.enqueue(f.copy(number, 3)).unwrap();
-    }
-    assert_eq!(
-        f.store
-            .writer
-            .reclaim_optional_for_owned(&incoming, None, 20, 1),
-        2
-    );
-    assert_eq!(f.store.writer.pending_count(), 63);
-    for number in 65..68 {
-        f.enqueue(f.copy(number, 3)).unwrap();
-    }
-    assert_eq!(f.store.writer.pending_count(), 66);
-    assert_eq!(
-        f.store
-            .writer
-            .reclaim_optional_for_owned(&incoming, None, usize::MAX, usize::MAX),
-        64
-    );
-    assert_eq!(f.store.writer.pending_count(), 2);
-    // Classification is current, not an immutable optional bit at enqueue.
-    f.store.writer.retention().set_ownership(Rc::new(|_| true));
-    assert_eq!(
-        f.store
-            .writer
-            .reclaim_optional_for_owned(&incoming, None, usize::MAX, usize::MAX),
-        0
-    );
-    assert_eq!(f.store.writer.pending_count(), 2);
 }
 pub(super) struct Directory(pub(super) PathBuf);
 impl Directory {
@@ -1820,11 +1626,6 @@ fn dirty_queue_is_bounded_and_cache_removal_discards_without_io() {
         f.metrics
             .count(crate::telemetry::Event::DirtyDiscardRemoved),
         2
-    );
-    assert_eq!(
-        f.metrics
-            .count(crate::telemetry::Event::DirtyDiscardDisplaced),
-        0
     );
 }
 
@@ -5523,46 +5324,45 @@ fn over_share_fixture(env: &racer_io::Env) -> (Fixture, CacheId, CacheId) {
 }
 
 #[test]
-fn full_queue_never_lets_over_share_page_displace_under_share_page() {
+fn full_queue_refuses_new_pages_without_displacing_queued_writes() {
     let env = racer_io::Env::host();
-    let (f, over, under) = over_share_fixture(&env);
-    let hot = f.copy_in(over.clone(), 1, 113);
-    let hot_id = hot.ciphertext.envelope().page.clone();
-    let kept = f.copy_in(under.clone(), 2, 113);
-    let kept_id = kept.ciphertext.envelope().page.clone();
-    f.enqueue(kept).unwrap();
-    f.enqueue(hot).unwrap();
-    // An over-share page cannot displace anything at equal or higher rank.
-    assert_eq!(
-        f.enqueue(f.copy_in(over.clone(), 3, 113)),
-        Err(Error::Overloaded)
-    );
-    // A cold under-share page displaces the hot over-share page.
-    let incoming = f.copy_in(under, 4, 113);
-    let incoming_id = incoming.ciphertext.envelope().page.clone();
-    f.enqueue(incoming).unwrap();
-    assert!(f.store.writer.copy_only(&hot_id).unwrap().is_none());
-    assert!(f.store.writer.copy_only(&kept_id).unwrap().is_some());
-    assert!(f.store.writer.copy_only(&incoming_id).unwrap().is_some());
-}
-
-#[test]
-fn write_order_and_ciphertext_reclaim_put_under_share_first() {
-    let env = racer_io::Env::host();
-    let (f, over, under) = over_share_fixture(&env);
-    f.reactor.init().expect("queue tests require io_uring");
-    let first = f.copy_in(over, 1, 113);
+    let f = Fixture::new(&env);
+    let _ = futures::executor::block_on(f.store.open()).unwrap();
+    f.store.configure(f.admission.clone(), 2, 16).unwrap();
+    let first = f.copy(1, 113);
     let first_id = first.ciphertext.envelope().page.clone();
-    let second = f.copy_in(under, 2, 113);
+    let second = f.copy(2, 113);
     let second_id = second.ciphertext.envelope().page.clone();
     f.enqueue(first).unwrap();
     f.enqueue(second).unwrap();
-    // Reclaim releases the over-share copy first.
-    assert!(f.store.writer.reclaim_ciphertext(None, 1) > 0);
-    assert!(f.store.writer.copy_only(&first_id).unwrap().is_none());
+    assert_eq!(f.enqueue(f.copy(3, 113)), Err(Error::Overloaded));
+    assert!(f.store.writer.copy_only(&first_id).unwrap().is_some());
     assert!(f.store.writer.copy_only(&second_id).unwrap().is_some());
+    assert_eq!(f.store.writer.discarded_count(), 0);
+}
+
+#[test]
+fn write_order_and_ciphertext_reclaim_are_first_in_first_out() {
+    let env = racer_io::Env::host();
+    let f = Fixture::new(&env);
+    let _ = futures::executor::block_on(f.store.open()).unwrap();
+    f.store.configure(f.admission.clone(), 8, 16).unwrap();
+    f.reactor.init().expect("queue tests require io_uring");
+    let ids: Vec<_> = (1..=3)
+        .map(|number| {
+            let copy = f.copy(number, 113);
+            let id = copy.ciphertext.envelope().page.clone();
+            f.enqueue(copy).unwrap();
+            id
+        })
+        .collect();
+    // Reclaim releases the oldest queued copy.
+    assert!(f.store.writer.reclaim_ciphertext(None, 1) > 0);
+    assert!(f.store.writer.copy_only(&ids[0]).unwrap().is_none());
+    // Progress persists the next oldest first.
     drive(&f.reactor, f.store.writer.progress(1, &scope(&env))).unwrap();
-    assert!(f.store.writer.index().lookup(&second_id).unwrap().is_some());
+    assert!(f.store.writer.index().lookup(&ids[1]).unwrap().is_some());
+    assert!(f.store.writer.index().lookup(&ids[2]).unwrap().is_none());
 }
 
 #[test]
@@ -5656,88 +5456,6 @@ fn cache_disk_samples_scale_to_large_catalogs() {
         assert_eq!(&*sample.cache, format!("cache-{i}"));
         assert_eq!(sample.resident, i as u64);
     }
-}
-
-/// Owned reservation reclaim follows the full-queue share rule: an unheld
-/// over-share incoming page only takes over-share optional writes. Held or
-/// under-share incoming pages may take any optional write, and the share
-/// classification is current, so a live reweight changes eligibility.
-#[test]
-fn owned_reclaim_never_lets_unheld_over_share_page_take_under_share_write() {
-    let env = racer_io::Env::host();
-    let (f, over, under) = over_share_fixture(&env);
-    let writer = &f.store.writer;
-    let incoming = f
-        .copy_in(over.clone(), 9, 113)
-        .ciphertext
-        .envelope()
-        .page
-        .clone();
-    let owner = incoming.clone();
-    writer
-        .retention()
-        .set_ownership(Rc::new(move |page| page == &owner));
-    let kept = f.copy_in(under.clone(), 1, 113);
-    let kept_id = kept.ciphertext.envelope().page.clone();
-    f.enqueue(kept).unwrap();
-    let dirty = f.admission.used(ResourceClass::DirtyCiphertext);
-    // Failure: the only optional write is under share, so nothing is freed.
-    assert_eq!(
-        writer.reclaim_optional_for_owned(&incoming, None, usize::MAX, usize::MAX),
-        0
-    );
-    assert!(writer.copy_only(&kept_id).unwrap().is_some());
-    assert_eq!(writer.discarded_count(), 0);
-    assert_eq!(f.admission.used(ResourceClass::DirtyCiphertext), dirty);
-    // Success: an over-share optional write is replaced, the under-share one stays.
-    let victim = f.copy_in(over.clone(), 2, 113);
-    let victim_id = victim.ciphertext.envelope().page.clone();
-    f.enqueue(victim).unwrap();
-    assert_eq!(
-        writer.reclaim_optional_for_owned(&incoming, None, usize::MAX, usize::MAX),
-        1
-    );
-    assert!(writer.copy_only(&victim_id).unwrap().is_none());
-    assert!(writer.copy_only(&kept_id).unwrap().is_some());
-    assert_eq!(writer.discarded_count(), 1);
-    assert_eq!(f.admission.used(ResourceClass::DirtyCiphertext), dirty);
-    // Clear the under-share survivor before exercising the reweighted case.
-    assert_eq!(writer.discard_unsubmitted(), 1);
-    // Live reweight: once the incoming cache is under share, it may take an
-    // under-share optional write.
-    let unheld = f
-        .copy_in(over.clone(), 10, 113)
-        .ciphertext
-        .envelope()
-        .page
-        .clone();
-    let owner = unheld.clone();
-    writer
-        .retention()
-        .set_ownership(Rc::new(move |page| page == &owner));
-    let other = f.copy_in(under.clone(), 3, 113);
-    let other_id = other.ciphertext.envelope().page.clone();
-    f.enqueue(other).unwrap();
-    assert_eq!(writer.reclaim_optional_for_owned(&unheld, None, 1, 0), 0);
-    let definition = |id: &CacheId, priority| racer_wire::control::CacheDefinition {
-        id: id.clone(),
-        name: id.0.clone(),
-        client_socket: "/c".into(),
-        origin_socket: "/o".into(),
-        priority,
-        mode: racer_wire::control::CacheMode::Cached,
-        origin: None,
-    };
-    writer
-        .retention()
-        .weights()
-        .update(&[definition(&over, 1000), definition(&under, 1)]);
-    let capacity = writer.index().disk_capacity();
-    assert!(!writer.retention().over_share(&over, capacity));
-    assert_eq!(writer.reclaim_optional_for_owned(&unheld, None, 1, 0), 1);
-    assert!(writer.copy_only(&other_id).unwrap().is_none());
-    assert_eq!(writer.pending_count(), 0);
-    assert_eq!(f.admission.used(ResourceClass::DirtyCiphertext), 0);
 }
 
 /// A fill can resume after the snapshot purge for a cache that switched to

@@ -492,13 +492,6 @@ impl StoreWriter {
     pub fn retention(&self) -> Rc<crate::retention::Retention> {
         self.index.retention()
     }
-    /// One ranking pass over this worker's disk shares.
-    pub(crate) fn scoring<'a>(
-        &self,
-        retention: &'a crate::retention::Retention,
-    ) -> crate::retention::Scoring<'a> {
-        retention.scoring_at(self.index.clock().now(), self.index.disk_capacity())
-    }
     /// Install before read engines capture the shared policy.
     pub fn set_retention(&self, retention: Rc<crate::retention::Retention>) {
         self.index.set_retention(retention);
@@ -811,29 +804,9 @@ impl StoreWriter {
             }
             page.ciphertext = page.ciphertext.rehome_aligned_to(reservation, alignment)?;
         }
-        let full = self.pending.borrow().len() >= self.capacity.get();
-        // A full queue picks its victim first, but discards it only once every
-        // fallible step below has succeeded: a refused page must not cost an
-        // accepted one.
-        let mut displace = None;
-        if full {
-            let retention = self.retention();
-            let scoring = self.scoring(&retention);
-            // An over-share page never displaces an under-share page.
-            let victim = self
-                .queue
-                .borrow()
-                .iter()
-                .take(QUEUE_RECLAIM_CANDIDATES)
-                .map(|page| (page.clone(), scoring.rank(page)))
-                .min_by_key(|(_, rank)| *rank);
-            let Some((victim, rank)) = victim else {
-                return Err(Error::Overloaded);
-            };
-            if scoring.rank(&id) <= rank {
-                return Err(Error::Overloaded);
-            }
-            displace = Some(victim);
+        // A full queue refuses new pages; accepted writes are never displaced.
+        if self.pending.borrow().len() >= self.capacity.get() {
+            return Err(Error::Overloaded);
         }
         // Reserve the staging persist will need before queue acceptance. Thus
         // accepted dirty copies never wait for ciphertext holders to release
@@ -862,23 +835,9 @@ impl StoreWriter {
             _reservation: Rc::new(dirty),
             staging: Some(staging),
         };
-        // Nothing below fails: commit the replacement.
-        // The staging callback may itself reclaim queued pages, shifting
-        // positions or freeing room: find the victim again by id, and displace
-        // it only while the queue is still full.
-        if let Some(victim) = displace
-            && self.pending.borrow().len() >= self.capacity.get()
-        {
-            let position = self
-                .queue
-                .borrow()
-                .iter()
-                .position(|queued| *queued == victim);
-            if let Some(position) = position {
-                self.queue.borrow_mut().remove(position);
-                self.pending.borrow_mut().remove(&victim);
-                self.note_discard(crate::telemetry::Event::DirtyDiscardDisplaced, 1);
-            }
+        // The staging callback may itself reclaim or fill queue room.
+        if self.pending.borrow().len() >= self.capacity.get() {
+            return Err(Error::Overloaded);
         }
         self.next.set(next);
         self.pending.borrow_mut().insert(id.clone(), entry);
@@ -1061,84 +1020,36 @@ impl StoreWriter {
         }
         0
     }
-    /// Release only enough queued ciphertext/staging charges to cover a deficit.
-    /// Ownership-only classification never inserts a sighting or touches heat.
-    pub fn reclaim_optional_for_owned(
-        &self,
-        incoming: &PageId,
-        cache: Option<&CacheId>,
-        dirty_bytes: usize,
-        staging_bytes: usize,
-    ) -> usize {
-        let retention = self.retention();
-        if (dirty_bytes == 0 && staging_bytes == 0) || !retention.is_owned(incoming) {
+    /// Release queued ciphertext and staging charges, oldest first, until
+    /// `bytes` are covered. Inspects at most the oldest
+    /// [`QUEUE_RECLAIM_CANDIDATES`] writes. Submitted writes are absent from
+    /// the queue and keep all completion-owned charges.
+    pub(crate) fn reclaim_ciphertext(&self, cache: Option<&CacheId>, bytes: usize) -> usize {
+        if bytes == 0 {
             return 0;
         }
-        let scoring = self.scoring(&retention);
-        // Mirror the full-queue rule in `enqueue`: an over-share page never
-        // displaces an under-share page, so it may only take over-share victims.
-        let over_share_only = scoring.over_share(&incoming.version.object.cache);
         let mut queue = self.queue.borrow_mut();
         let mut pending = self.pending.borrow_mut();
-        let mut candidates: Vec<_> = queue
-            .iter()
-            .take(QUEUE_RECLAIM_CANDIDATES)
-            .filter(|id| {
-                cache.is_none_or(|cache| cache == &id.version.object.cache)
-                    && (!over_share_only || scoring.over_share(&id.version.object.cache))
-                    && !retention.is_owned(id)
-            })
-            .cloned()
-            .collect();
-        // Release over-share pages first; the stable sort keeps queue order otherwise.
-        candidates.sort_by_cached_key(|id| !scoring.over_share(&id.version.object.cache));
-        let (mut dirty_released, mut staging_released, mut removed) = (0usize, 0usize, 0usize);
-        for id in candidates {
-            if dirty_released >= dirty_bytes && staging_released >= staging_bytes {
-                break;
-            }
-            if let Some(dirty) = pending.remove(&id) {
-                dirty_released = dirty_released.saturating_add(dirty._reservation.amount());
-                staging_released = staging_released.saturating_add(dirty.staging_bytes());
-                removed += 1;
-            }
-            if let Some(position) = queued_position(&queue, &id) {
-                queue.remove(position);
-            }
-        }
-        self.note_discard(crate::telemetry::Event::DirtyDiscardOwnedReclaim, removed);
-        removed
-    }
-    /// Release only enough queued ciphertext/staging charges to cover a deficit.
-    /// Submitted writes are absent from queue and keep all completion-owned charges.
-    pub(crate) fn reclaim_ciphertext(&self, cache: Option<&CacheId>, bytes: usize) -> usize {
-        let mut released = 0;
-        let mut removed = 0;
-        let mut pending = self.pending.borrow_mut();
-        let retention = self.retention();
-        let scoring = self.scoring(&retention);
-        let mut queue = self.queue.borrow_mut();
-        let mut candidates: Vec<_> = queue
+        let candidates: Vec<_> = queue
             .iter()
             .take(QUEUE_RECLAIM_CANDIDATES)
             .filter(|id| cache.is_none_or(|cache| cache == &id.version.object.cache))
-            .map(|id| (scoring.rank(id), id.clone()))
+            .cloned()
             .collect();
-        candidates.sort_by_key(|(rank, _)| *rank);
-        for (_, id) in candidates {
+        let (mut released, mut removed) = (0usize, 0usize);
+        for id in candidates {
             if released >= bytes {
                 break;
             }
             if let Some(dirty) = pending.remove(&id) {
                 released = released.saturating_add(dirty.staging_bytes());
-                if dirty.page.ciphertext.exclusive() {
-                    released =
-                        released.saturating_add(dirty.page.ciphertext.inner.reservation().amount());
+                let page = &dirty.page.ciphertext;
+                if page.exclusive() {
+                    released = released.saturating_add(page.inner.reservation().amount());
                 }
                 removed += 1;
             }
-            // Every candidate came from this prefix and removals only move it
-            // closer to the front. Never scan the unselected queue suffix.
+            // Removals only move the candidate prefix closer to the front.
             if let Some(position) = queued_position(&queue, &id) {
                 queue.remove(position);
             }
@@ -1192,25 +1103,8 @@ impl StoreWriter {
                         stopped = true;
                         break;
                     }
-                    let position = {
-                        let queue = self.queue.borrow();
-                        let retention = self.retention();
-                        let scoring = self.scoring(&retention);
-                        // Reverse the tie breaker to keep FIFO within equal value.
-                        queue
-                            .iter()
-                            .enumerate()
-                            .take(QUEUE_RECLAIM_CANDIDATES)
-                            .max_by_key(|(position, id)| {
-                                (scoring.rank(id), std::cmp::Reverse(*position))
-                            })
-                            .map(|(position, _)| position)
-                    };
-                    let id = match position
-                        .and_then(|position| self.queue.borrow_mut().remove(position))
-                    {
-                        Some(id) => id,
-                        None => break,
+                    let Some(id) = self.queue.borrow_mut().pop_front() else {
+                        break;
                     };
                     let page = match self.copy_only(&id)? {
                         Some(p) => p,

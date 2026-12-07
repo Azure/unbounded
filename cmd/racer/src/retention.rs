@@ -108,13 +108,6 @@ pub(crate) struct Scoring<'a> {
     any_over_share: OnceCell<bool>,
 }
 impl Scoring<'_> {
-    /// Combined rank of a pending (not yet stored) page: under-share pages
-    /// outrank every over-share page; ownership orders pages within one
-    /// class. Pending pages carry no read heat. Higher is kept longer.
-    pub(crate) fn rank(&self, page: &PageId) -> u64 {
-        let under = !self.over_share(&page.version.object.cache);
-        (u64::from(under) << 8) | u64::from(self.score(page, 0))
-    }
     /// Retention score of `page` stored in a segment with read `heat`.
     pub(crate) fn score(&self, page: &PageId, heat: u32) -> u8 {
         let heat = u8::try_from(heat).unwrap_or(MAX_HEAT).min(MAX_HEAT);
