@@ -1333,13 +1333,13 @@ fn a_minimum_funded_owner_fetches_at_most_once_and_only_with_authority() {
 
 // ---- Fill: the acquisition as one state machine ----
 
-fn fill(hedge: bool, features: Features) -> Fill {
+fn fill(hedge: bool, stale_wait: bool) -> Fill {
     Fill::new(FillConfig {
         operation: OperationKind::Page,
         hedge,
         walk_only: false,
         scope: Instant::now() + Duration::from_secs(60),
-        features,
+        stale_wait,
     })
 }
 
@@ -1454,10 +1454,10 @@ fn fills() {
             ),
         )
     };
-    let production = Features::PRODUCTION;
-    let no_wait = Features::PRODUCTION.with(Features::STALE_WAIT, false);
+    let production = true;
+    let no_wait = false;
     #[rustfmt::skip]
-    let rows: Vec<(&str, bool, Features, Vec<Event<'static>>, &str)> = vec![
+    let rows: Vec<(&str, bool, bool, Vec<Event<'static>>, &str)> = vec![
         ("local hit", true, production, vec![Event::Start { local_hit: true }], "Done(Ok(Local))\nv0 waits=0 handoff=[]"),
         // A plaintext fill offers a hedge before the walk; a winner is published.
         ("hedge won", true, production, reader(&[Event::Hedge(HedgeEnd::Won), Event::Published(Ok(()))]), "Rank { ranking: Current, version: None }\nHedge { eligible: true, first: 0, second: 1 }\nPublish(Hedge)\nDone(Ok(Hedge))\nv5 waits=0 handoff=[]"),
@@ -1527,15 +1527,15 @@ fn fills() {
 #[test]
 #[should_panic(expected = "out of order")]
 fn fill_origin_without_a_request_panics() {
-    fill(false, Features::PRODUCTION).on(Event::Origin(Ok(())), &mut budget(8, 16), Instant::now());
+    fill(false, true).on(Event::Origin(Ok(())), &mut budget(8, 16), Instant::now());
 }
 
 /// A delegated rank 0 holds only its origin credit, yet asks every previous owner on its own grant
 /// before origin, so a page that moved to newly joined owners is not fetched again.
 #[test]
 fn fill_rank0_asks_previous_owners_on_grants() {
-    let run = |features: Features, previous: &[u32], copy: bool| {
-        let mut f = fill(false, features);
+    let run = |stale_wait: bool, previous: &[u32], copy: bool| {
+        let mut f = fill(false, stale_wait);
         let mut events = vec![
             START,
             Event::Ranked(Ok(owners(5, Some(0)))),
@@ -1553,7 +1553,7 @@ fn fill_rank0_asks_previous_owners_on_grants() {
         };
         (trace, kinds, after)
     };
-    let production = Features::PRODUCTION;
+    let production = true;
     // Moved owners: one granted batch of every previous owner, still counted as handoff probes.
     let (trace, kinds, after) = run(production, &[20, 21, 22], false);
     assert!(trace.contains("Batch { first: 0, count: 3"), "{trace}");
@@ -1568,14 +1568,6 @@ fn fill_rank0_asks_previous_owners_on_grants() {
     assert!(!trace.contains("Batch"), "{trace}");
     assert!(trace.contains("Rank { ranking: Authority"), "{trace}");
     assert!(kinds.is_empty());
-    // Without grants, rank 0's one credit cannot fund a handoff probe: origin.
-    let (trace, _, _) = run(
-        production.with(Features::LINEAGE_GRANTS, false),
-        &[20, 21, 22],
-        false,
-    );
-    assert!(!trace.contains("Batch"), "{trace}");
-    assert!(trace.contains("Rank { ranking: Authority"), "{trace}");
 }
 
 /// Repeated relay overloads on rank 1's route to rank 0 feed the page's rank 0 watch entry:
@@ -1591,7 +1583,7 @@ fn rank0_route_overloads_advance_the_watch_to_origin() {
     for step in 0..6u32 {
         let now = start + Duration::from_secs(4) * step;
         let state = watch.state(&page, &rank0, now);
-        let mut f = fill(false, Features::PRODUCTION);
+        let mut f = fill(false, true);
         let mut b = budget(8, 32);
         let mut note = None;
         let mut origin = false;
@@ -1661,7 +1653,7 @@ fn rank0_overloads_never_reach_origin_while_rank0_answers() {
         watch.alive(rank0, now);
         let state = watch.state(&page, &rank0, now);
         assert_ne!(state, Rank0State::Overdue, "overdue at step {step}");
-        let mut f = fill(false, Features::PRODUCTION);
+        let mut f = fill(false, true);
         let mut b = budget(8, 32);
         for event in [
             START,
@@ -1696,7 +1688,7 @@ fn rank0_overloads_never_reach_origin_while_rank0_answers() {
     let now = now + HANG + Duration::from_secs(1);
     let state = watch.state(&page, &rank0, now);
     assert_eq!(state, Rank0State::Overdue);
-    let mut f = fill(false, Features::PRODUCTION);
+    let mut f = fill(false, true);
     let mut b = budget(8, 32);
     let mut origin = false;
     for event in [
@@ -1874,7 +1866,7 @@ fn a_failed_helper_detour_leaves_every_remaining_owner_funded() {
 /// Drive a reader fill over owners 10, 11, 12, answering every probe with
 /// `replies` in turn (the last repeats), until it is done.
 fn reader_done(replies: &[Event<'static>]) -> Action {
-    let mut f = fill(false, Features::PRODUCTION);
+    let mut f = fill(false, true);
     let mut b = budget(64, 64);
     let mut action = f.on(START, &mut b, Instant::now()).0;
     action = match action {

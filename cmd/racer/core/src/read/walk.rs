@@ -1378,68 +1378,6 @@ pub const NOT_MEMBER: u32 = u32::MAX;
 /// Members ranked just below the owners ([`Ranked::demoted`]).
 pub const DEMOTED: usize = topology::RETAINED_DEPTH - topology::REPLICAS;
 
-/// Optional rules: production runs [`Features::PRODUCTION`]; the simulator
-/// clears bits to ablate them.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Features {
-    bits: u32,
-    /// Most lineage targets per owner walk (at most [`MAX_LINEAGE`]).
-    lineage_cap: u8,
-}
-
-impl Features {
-    /// Lineage targets are asked on their own grant.
-    pub const LINEAGE_GRANTS: u32 = 1;
-    /// With [`Self::LINEAGE_GRANTS`], readers still fund lineage probes from
-    /// slack (`WalkConfig::lineage`).
-    pub const LINEAGE_SLACK: u32 = 1 << 1;
-    /// Granted probes go out at once (`WalkConfig::parallel_granted`).
-    pub const PARALLEL_GRANTED: u32 = 1 << 2;
-    /// A non-owner page walk may ask an overflow helper (`WalkConfig::helper`).
-    pub const HELPER: u32 = 1 << 3;
-    /// A non-owner walks the previous membership at a destination that is behind.
-    pub const STALE_FALLBACK: u32 = 1 << 4;
-    /// A non-owner waits for a destination that is behind.
-    pub const STALE_WAIT: u32 = 1 << 5;
-    /// Rank 0's own `Unavailable` is [`Outcome::Failed`].
-    pub const RANK0_FAILED: u32 = 1 << 6;
-
-    /// Every rule production runs.
-    pub const PRODUCTION: Self = Self {
-        bits: 0x7f,
-        lineage_cap: MAX_LINEAGE as u8,
-    };
-
-    /// `bits` with at most `lineage_cap` lineage targets per owner walk.
-    pub const fn new(bits: u32, lineage_cap: usize) -> Self {
-        Self {
-            bits,
-            lineage_cap: if lineage_cap < MAX_LINEAGE {
-                lineage_cap as u8
-            } else {
-                MAX_LINEAGE as u8
-            },
-        }
-    }
-
-    /// These features with `bit` set or cleared.
-    pub const fn with(self, bit: u32, on: bool) -> Self {
-        Self {
-            bits: if on {
-                self.bits | bit
-            } else {
-                self.bits & !bit
-            },
-            ..self
-        }
-    }
-
-    #[inline]
-    fn has(self, bit: u32) -> bool {
-        self.bits & bit != 0
-    }
-}
-
 /// Inputs fixed for one [`Fill`].
 #[derive(Clone, Copy, Debug)]
 pub struct FillConfig {
@@ -1451,7 +1389,8 @@ pub struct FillConfig {
     pub walk_only: bool,
     /// The request's deadline (a stale wait never outlasts it).
     pub scope: Instant,
-    pub features: Features,
+    /// Whether a non-owner may wait for a destination that is behind.
+    pub stale_wait: bool,
 }
 
 /// Which ranking of the page [`Action::Rank`] asks for.
@@ -1884,10 +1823,6 @@ impl Fill {
         self.config.operation == OperationKind::Page
     }
 
-    fn has(&self, bit: u32) -> bool {
-        self.config.features.has(bit)
-    }
-
     fn note(&mut self, note: u16) {
         self.out.notes |= note;
     }
@@ -2052,9 +1987,7 @@ impl Fill {
             ranked.order
         };
         // Owners may ask later owners that arrived before them.
-        self.lineage = if !page
-            || (self.has(Features::LINEAGE_GRANTS) && !self.has(Features::LINEAGE_SLACK))
-        {
+        self.lineage = if !page {
             [0; MAX_HANDOFF]
         } else {
             lineage_counts(since)
@@ -2077,9 +2010,7 @@ impl Fill {
                 ranked.oldest,
             );
             for n in self.demoted.iter() {
-                if !self.lineage_targets.contains(n)
-                    && self.lineage_targets.len() < usize::from(self.config.features.lineage_cap)
-                {
+                if !self.lineage_targets.contains(n) && self.lineage_targets.len() < MAX_LINEAGE {
                     let _ = self.lineage_targets.try_push(*n);
                 }
             }
@@ -2138,14 +2069,14 @@ impl Fill {
         let page = self.page();
         // Successor targets come first, then lineage targets, each on its own
         // grant; version - 1 targets after them spend the walk's credits, except at rank 0.
-        self.granted = if self.has(Features::LINEAGE_GRANTS) && self.rank == Some(0) && page {
+        self.granted = if self.rank == Some(0) && page {
             // Rank 0 fetches for every owner that delegated to it, and a delegation carries
             // only rank 0's origin credit: every previous owner is asked on its own grant, so a
             // page that moved to newly joined owners is copied before origin is asked again.
             self.handoff.len()
         } else {
             self.successors
-                + if self.has(Features::LINEAGE_GRANTS) && self.rank.is_some() {
+                + if self.rank.is_some() {
                     granted_prefix(&self.handoff[self.successors..], &self.lineage_targets)
                 } else {
                     0
@@ -2163,13 +2094,10 @@ impl Fill {
             previous: self.previous,
             // A non-owner page walk may ask the page's overflow helper, chosen when the walk asks
             // for it.
-            helper: self.rank.is_none()
-                && page
-                && self.has(Features::HELPER)
-                && self.members > self.owners.len() + 1,
+            helper: self.rank.is_none() && page && self.members > self.owners.len() + 1,
             lineage: self.lineage,
             granted: self.granted,
-            parallel_granted: self.has(Features::PARALLEL_GRANTED),
+            parallel_granted: true,
             rank0: self.rank0,
         }));
         self.next(budget)
@@ -2240,11 +2168,7 @@ impl Fill {
                     }
                     // Rank 0 itself answered that its own acquisition failed: leave the next
                     // attempt to it.
-                    ResponseKind::Unavailable
-                        if signed && self.out.rank0_probe && self.has(Features::RANK0_FAILED) =>
-                    {
-                        Outcome::Failed
-                    }
+                    ResponseKind::Unavailable if signed && self.out.rank0_probe => Outcome::Failed,
                     kind if kind.has_payload() => return Ok(Action::Validate),
                     kind => match classify(
                         kind,
@@ -2469,8 +2393,7 @@ impl Fill {
                 let owner = self.rank.is_some();
                 // Fall back to version - 1 once, ranking it first: a node that owns the page there
                 // may not walk it, and keeps its wait.
-                if self.has(Features::STALE_FALLBACK)
-                    && !self.fallback_denied
+                if !self.fallback_denied
                     && previous_fallback(
                         owner,
                         self.retried || self.fell_back,
@@ -2509,7 +2432,7 @@ impl Fill {
     /// A non-owner that cannot walk the previous membership waits for a destination that is behind,
     /// then asks it again. The outstanding probe's credits return to the read's budget.
     fn wait(&mut self, budget: &mut AcquisitionBudget, now: Instant) -> Result<Option<Duration>> {
-        if !self.has(Features::STALE_WAIT) {
+        if !self.config.stale_wait {
             return Ok(None);
         }
         let deadline = budget.deadline().min(self.config.scope);

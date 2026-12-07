@@ -57,7 +57,7 @@ use racer_core::{
         serve::{Body, Decision, ServeDecision, ServeRequest},
         visit_order,
         walk::{
-            AttemptInputs, Features, FillConfig, HedgeEnd, NOT_MEMBER, Ranked, Reply, SilenceNote,
+            AttemptInputs, FillConfig, HedgeEnd, NOT_MEMBER, Ranked, Reply, SilenceNote,
             plan_attempt,
         },
         window::{self, AcquisitionBudgetSpec, Facts, Next, WindowConfig},

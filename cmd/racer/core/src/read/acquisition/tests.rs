@@ -1,5 +1,4 @@
 use super::*;
-use crate::read::walk::Features;
 use crate::read::{OperationKind, ResponseKind};
 use std::time::Duration;
 
@@ -16,17 +15,17 @@ struct Harness {
 
 impl Harness {
     fn new(hedge: bool) -> Self {
-        Self::with(hedge, Features::PRODUCTION, 8, 16)
+        Self::with(hedge, true, 8, 16)
     }
 
-    fn with(hedge: bool, features: Features, attempts: u32, links: u8) -> Self {
+    fn with(hedge: bool, stale_wait: bool, attempts: u32, links: u8) -> Self {
         let now = Instant::now();
         let config = FillConfig {
             operation: OperationKind::Page,
             hedge,
             walk_only: false,
             scope: now + Duration::from_secs(60),
-            features,
+            stale_wait,
         };
         Self {
             acq: PageAcquisition::new(config, "initial", now),
@@ -438,7 +437,7 @@ fn origin_without_budget_fails_before_fetching() {
 
 #[test]
 fn origin_without_attempts_fails_before_fetching() {
-    let mut h = Harness::with(false, Features::PRODUCTION, 0, 16);
+    let mut h = Harness::with(false, true, 0, 16);
     owner_to_hints(&mut h, 0);
     let id = h.id();
     let effects = h.act(Input::Hints {
@@ -453,14 +452,14 @@ fn origin_without_attempts_fails_before_fetching() {
 
 #[test]
 fn a_walk_only_origin_leaves_the_attempt_to_its_caller() {
-    let mut h = Harness::with(false, Features::PRODUCTION, 0, 16);
+    let mut h = Harness::with(false, true, 0, 16);
     h.acq = PageAcquisition::new(
         FillConfig {
             operation: OperationKind::Page,
             hedge: false,
             walk_only: true,
             scope: h.now + Duration::from_secs(60),
-            features: Features::PRODUCTION,
+            stale_wait: true,
         },
         "initial",
         h.now,

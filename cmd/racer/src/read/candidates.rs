@@ -82,7 +82,7 @@ use racer_core::read::acquisition::{
 };
 use racer_core::read::effect::EffectIds;
 use racer_core::read::walk::{
-    ArrayVec, Features, FillConfig, HedgeEnd, MAX_HANDOFF, Mode as WalkMode, NOT_MEMBER, Notes,
+    ArrayVec, FillConfig, HedgeEnd, MAX_HANDOFF, Mode as WalkMode, NOT_MEMBER, Notes,
     Outcome as WalkOutcome, Probe, Rank0Note, Ranked, RemainingEnd, RemainingWalk,
     Reply as FillReply, RouteMode, SilenceNote,
 };
@@ -1159,13 +1159,12 @@ impl CandidatePolicy {
         walk_only: bool,
     ) -> Acquisition {
         // Without a timer, the walk skips a destination that is behind instead of waiting for it.
-        let features = Features::PRODUCTION.with(Features::STALE_WAIT, self.can_wait());
         let config = FillConfig {
             operation: operation_kind(operation),
             hedge,
             walk_only,
             scope: scope.deadline.0,
-            features,
+            stale_wait: self.can_wait(),
         };
         Acquisition {
             membership: candidates.membership.version.0,
