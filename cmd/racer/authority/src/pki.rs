@@ -22,7 +22,7 @@ use std::{
     sync::{Arc, RwLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use x509_parser::{extensions::GeneralName, prelude::FromDer};
+use x509_parser::prelude::FromDer;
 
 /// Backdate certificates for clock skew.
 pub const SKEW: Duration = Duration::from_secs(60);
@@ -183,107 +183,29 @@ fn webpki_verifier(roots: &[Vec<u8>]) -> Result<Arc<dyn ClientCertVerifier>, Pki
     .map_err(|_| PkiError::Unavailable)
 }
 
-/// Check a client chain against the committed roots, like the old controller.
+/// Check a client chain against the committed roots with the node
+/// certificate rule shared with the dataplane,
+/// [`racer_crypto::identity::verify_node_chain`].
 pub fn authenticate_client(
     chain: &[Vec<u8>],
     roots: &[Vec<u8>],
     cluster: &str,
     now: SystemTime,
 ) -> Result<NodeIdentity, PkiError> {
-    if chain.is_empty() || chain.len() > 8 {
-        return Err(PkiError::Unauthenticated);
-    }
+    use racer_crypto::identity::{ChainError, verify_node_chain};
     if roots.is_empty() {
         return Err(PkiError::Unavailable);
     }
-    let leaf_der = CertificateDer::from(chain[0].as_slice());
-    let intermediates: Vec<_> = chain[1..]
-        .iter()
-        .map(|c| CertificateDer::from(c.as_slice()))
-        .collect();
     let time = UnixTime::since_unix_epoch(now.duration_since(UNIX_EPOCH).unwrap_or_default());
-    webpki_verifier(roots)?
-        .verify_client_cert(&leaf_der, &intermediates, time)
-        .map_err(|_| PkiError::Unauthenticated)?;
-    let (rest, leaf) =
-        x509_parser::parse_x509_certificate(&chain[0]).map_err(|_| PkiError::Unauthenticated)?;
-    let ku = leaf
-        .key_usage()
-        .ok()
-        .flatten()
-        .ok_or(PkiError::Unauthenticated)?;
-    let eku = leaf
-        .extended_key_usage()
-        .ok()
-        .flatten()
-        .ok_or(PkiError::Unauthenticated)?;
-    if !rest.is_empty()
-        || leaf.is_ca()
-        || leaf.public_key().algorithm.algorithm.to_id_string() != "1.3.101.112"
-        || ku.value.flags != 1
-        || !eku.value.client_auth
-        || eku.value.server_auth
-        || eku.value.any
-        || !eku.value.other.is_empty()
-        || eku.value.code_signing
-        || eku.value.email_protection
-        || eku.value.time_stamping
-        || eku.value.ocsp_signing
-    {
-        return Err(PkiError::Unauthenticated);
+    match verify_node_chain(roots, chain, cluster, time) {
+        Ok(c) => Ok(NodeIdentity {
+            node: c.node,
+            expires: c.expires,
+        }),
+        Err(ChainError::WrongCluster) => Err(PkiError::Forbidden),
+        Err(ChainError::NoRoots) => Err(PkiError::Unavailable),
+        Err(ChainError::Invalid) => Err(PkiError::Unauthenticated),
     }
-    let san = leaf
-        .subject_alternative_name()
-        .ok()
-        .flatten()
-        .ok_or(PkiError::Unauthenticated)?;
-    let uris: Vec<&str> = san
-        .value
-        .general_names
-        .iter()
-        .filter_map(|n| {
-            if let GeneralName::URI(u) = n {
-                Some(*u)
-            } else {
-                None
-            }
-        })
-        .collect();
-    let [uri] = uris.as_slice() else {
-        return Err(PkiError::Unauthenticated);
-    };
-    let rest = uri
-        .strip_prefix("spiffe://")
-        .ok_or(PkiError::Unauthenticated)?;
-    let (host, node) = rest.split_once("/node/").ok_or(PkiError::Unauthenticated)?;
-    if !wire::valid_uuid(node) || !wire::valid_uuid(host) {
-        return Err(PkiError::Unauthenticated);
-    }
-    if host != cluster {
-        return Err(PkiError::Forbidden);
-    }
-    // Earliest expiry across the chain and the root that anchors it.
-    let mut expires = u64::MAX;
-    for der in chain {
-        let (_, c) =
-            x509_parser::parse_x509_certificate(der).map_err(|_| PkiError::Unauthenticated)?;
-        expires = expires.min(c.validity().not_after.timestamp().max(0) as u64);
-    }
-    let issuer = leaf.issuer().as_raw();
-    for r in roots {
-        if let Ok((_, c)) = x509_parser::parse_x509_certificate(r)
-            && c.subject().as_raw() == issuer
-        {
-            expires = expires.min(c.validity().not_after.timestamp().max(0) as u64);
-        }
-    }
-    if unix(now) >= expires {
-        return Err(PkiError::Unauthenticated);
-    }
-    Ok(NodeIdentity {
-        node: node.into(),
-        expires,
-    })
 }
 
 /// Client certificate verifier with swappable roots. Anonymous clients pass

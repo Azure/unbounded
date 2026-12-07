@@ -2111,76 +2111,138 @@ pub mod identity {
         (reference_group(reference), reference.id.0)
     }
 
-    /// Validate a node client-auth chain against roots at the clock's current time.
-    pub fn verify_chain(
-        clock: &WallClock,
+    /// Why [`verify_node_chain`] refused a chain.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum ChainError {
+        /// The chain breaks the node certificate rule.
+        Invalid,
+
+        /// No valid trust root was given.
+        NoRoots,
+
+        /// The chain is otherwise valid but names another cluster.
+        WrongCluster,
+    }
+
+    /// A node certificate chain accepted by [`verify_node_chain`].
+    #[derive(Clone, Debug)]
+    pub struct NodeCertificate {
+        /// Node UUID from the leaf SAN.
+        pub node: String,
+
+        /// The leaf's Ed25519 public key.
+        pub key: VerifyingKey,
+
+        /// Latest NotBefore across the chain and every root, Unix seconds.
+        pub valid_from: u64,
+
+        /// Earliest NotAfter across the chain and every root, Unix seconds.
+        pub expires: u64,
+    }
+
+    /// The one node certificate rule. The authority applies it to a node's
+    /// TLS client chain and the dataplane to its own issued chain and to
+    /// peer chains.
+    ///
+    /// A chain is accepted only when all of these hold at `now`:
+    ///
+    /// - It has 1 to 8 certificates, each 1 to 16 KiB, at most 64 KiB in total.
+    /// - `roots` has 1 to 32 entries, each a CA certificate valid at `now`.
+    /// - WebPKI path validation succeeds from the leaf to one of `roots` for
+    ///   clientAuth, with the rest of the chain as intermediates.
+    /// - The leaf is DER without trailing bytes, is not a CA, and holds an
+    ///   Ed25519 key without algorithm parameters.
+    /// - The leaf's key usage is present and is exactly digitalSignature.
+    /// - The leaf's extended key usage is present and is exactly clientAuth.
+    /// - The leaf's SANs hold exactly one URI, `spiffe://<cluster>/node/<node>`,
+    ///   with both IDs canonical UUIDs, and `<cluster>` equals `cluster`.
+    ///
+    /// The validity window is the intersection of every certificate in the
+    /// chain and every root, not only the anchor the path used, and `now`
+    /// must fall inside it. A cluster mismatch is reported apart as
+    /// [`ChainError::WrongCluster`], and empty or invalid roots as
+    /// [`ChainError::NoRoots`].
+    pub fn verify_node_chain(
         roots: &[Vec<u8>],
         chain: &[Vec<u8>],
-        cluster: &ClusterId,
-        node: &NodeId,
-    ) -> Result<ValidatedChain> {
+        cluster: &str,
+        now: rustls::pki_types::UnixTime,
+    ) -> std::result::Result<NodeCertificate, ChainError> {
+        use ChainError::Invalid;
         if chain.is_empty()
             || chain.len() > 8
             || chain.iter().any(|c| c.is_empty() || c.len() > 16384)
             || chain.iter().map(Vec::len).sum::<usize>() > 65536
         {
-            return Err(Error::Unauthorized);
+            return Err(Invalid);
         }
+        let store = root_store_at(now, roots).map_err(|_| ChainError::NoRoots)?;
         let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
-            Arc::new(root_store(clock, roots)?),
+            Arc::new(store),
             Arc::new(rustls::crypto::ring::default_provider()),
         )
         .build()
-        .map_err(|_| Error::Unauthorized)?;
+        .map_err(|_| ChainError::NoRoots)?;
         let leaf = CertificateDer::from(chain[0].as_slice());
         let intermediates: Vec<_> = chain[1..]
             .iter()
             .map(|c| CertificateDer::from(c.as_slice()))
             .collect();
         verifier
-            .verify_client_cert(&leaf, &intermediates, clock.unix_time())
-            .map_err(|_| Error::Unauthorized)?;
-        let (rest, cert) = parse_x509_certificate(&chain[0]).map_err(|_| Error::Unauthorized)?;
+            .verify_client_cert(&leaf, &intermediates, now)
+            .map_err(|_| Invalid)?;
+        let (rest, cert) = parse_x509_certificate(&chain[0]).map_err(|_| Invalid)?;
         if !rest.is_empty()
             || cert.is_ca()
             || cert.public_key().algorithm.algorithm.to_id_string() != "1.3.101.112"
             || cert.public_key().algorithm.parameters.is_some()
         {
-            return Err(Error::Unauthorized);
+            return Err(Invalid);
+        }
+        let usage = cert.key_usage().map_err(|_| Invalid)?.ok_or(Invalid)?;
+        let extended = cert
+            .extended_key_usage()
+            .map_err(|_| Invalid)?
+            .ok_or(Invalid)?;
+        let e = &extended.value;
+        // Bit 0 of the KeyUsage flags is digitalSignature.
+        if usage.value.flags != 1
+            || !e.client_auth
+            || e.any
+            || e.server_auth
+            || e.code_signing
+            || e.email_protection
+            || e.time_stamping
+            || e.ocsp_signing
+            || !e.other.is_empty()
+        {
+            return Err(Invalid);
         }
         let san = cert
             .subject_alternative_name()
-            .map_err(|_| Error::Unauthorized)?
-            .ok_or(Error::Unauthorized)?;
-        let usage = cert
-            .key_usage()
-            .map_err(|_| Error::Unauthorized)?
-            .ok_or(Error::Unauthorized)?;
-        let extended = cert
-            .extended_key_usage()
-            .map_err(|_| Error::Unauthorized)?
-            .ok_or(Error::Unauthorized)?;
-        if !usage.value.digital_signature()
-            || usage.value.key_cert_sign()
-            || !extended.value.client_auth
-        {
-            return Err(Error::Unauthorized);
-        }
-        let expected = spiffe(cluster, node)?;
-        let uris: Vec<_> = san
+            .map_err(|_| Invalid)?
+            .ok_or(Invalid)?;
+        let uris: Vec<&str> = san
             .value
             .general_names
             .iter()
-            .filter_map(|n| {
-                if let GeneralName::URI(s) = n {
-                    Some(*s)
-                } else {
-                    None
-                }
+            .filter_map(|n| match n {
+                GeneralName::URI(s) => Some(*s),
+                _ => None,
             })
             .collect();
-        if uris != [expected.as_str()] {
-            return Err(Error::Unauthorized);
+        let [uri] = uris.as_slice() else {
+            return Err(Invalid);
+        };
+        let (host, node) = uri
+            .strip_prefix("spiffe://")
+            .and_then(|r| r.split_once("/node/"))
+            .ok_or(Invalid)?;
+        if !canonical_uuid(host) || !canonical_uuid(node) {
+            return Err(Invalid);
+        }
+        if host != cluster {
+            return Err(ChainError::WrongCluster);
         }
         let key: &[u8; 32] = cert
             .public_key()
@@ -2188,18 +2250,50 @@ pub mod identity {
             .data
             .as_ref()
             .try_into()
-            .map_err(|_| Error::Unauthorized)?;
-        let key = VerifyingKey::from_bytes(key).map_err(|_| Error::Unauthorized)?;
-        let (valid_from, expires) = validity(chain.iter().chain(roots.iter()))?;
-        Ok(ValidatedChain {
+            .map_err(|_| Invalid)?;
+        let key = VerifyingKey::from_bytes(key).map_err(|_| Invalid)?;
+        let (valid_from, expires) =
+            validity(chain.iter().chain(roots.iter())).map_err(|_| Invalid)?;
+        let t = now.as_secs();
+        if t < valid_from || t >= expires {
+            return Err(Invalid);
+        }
+        Ok(NodeCertificate {
+            node: node.to_owned(),
             key,
             valid_from,
             expires,
         })
     }
 
+    /// Validate a node client-auth chain for `node` against roots at the
+    /// clock's current time, by [`verify_node_chain`].
+    pub fn verify_chain(
+        clock: &WallClock,
+        roots: &[Vec<u8>],
+        chain: &[Vec<u8>],
+        cluster: &ClusterId,
+        node: &NodeId,
+    ) -> Result<ValidatedChain> {
+        let verified = verify_node_chain(roots, chain, &cluster.0, clock.unix_time())
+            .map_err(|_| Error::Unauthorized)?;
+        if verified.node != node.0 {
+            return Err(Error::Unauthorized);
+        }
+        Ok(ValidatedChain {
+            key: verified.key,
+            valid_from: verified.valid_from,
+            expires: verified.expires,
+        })
+    }
+
     /// Parse bounded CA roots and require every configured root to be valid now.
     pub fn root_store(clock: &WallClock, roots: &[Vec<u8>]) -> Result<RootCertStore> {
+        root_store_at(clock.unix_time(), roots)
+    }
+
+    /// [`root_store`] at `now`.
+    fn root_store_at(now: rustls::pki_types::UnixTime, roots: &[Vec<u8>]) -> Result<RootCertStore> {
         if roots.is_empty() || roots.len() > 32 {
             return Err(Error::Unauthorized);
         }
@@ -2209,8 +2303,7 @@ pub mod identity {
                 return Err(Error::Unauthorized);
             }
             let (rest, cert) = parse_x509_certificate(root).map_err(|_| Error::Unauthorized)?;
-            let now = clock.unix_time().as_secs();
-            let now = i64::try_from(now).map_err(|_| Error::Unauthorized)?;
+            let now = i64::try_from(now.as_secs()).map_err(|_| Error::Unauthorized)?;
             let now = x509_parser::time::ASN1Time::from_timestamp(now)
                 .map_err(|_| Error::Unauthorized)?;
             if !rest.is_empty() || !cert.is_ca() || !cert.validity().is_valid_at(now) {
@@ -2236,14 +2329,6 @@ pub mod identity {
             );
         }
         Ok((start, end))
-    }
-
-    /// Build the single canonical URI permitted for this cluster and node.
-    fn spiffe(cluster: &ClusterId, node: &NodeId) -> Result<String> {
-        if !canonical_uuid(&cluster.0) || !canonical_uuid(&node.0) {
-            return Err(Error::Unauthorized);
-        }
-        Ok(format!("spiffe://{}/node/{}", cluster.0, node.0))
     }
 
     /// Opt-in Ed25519 certificate fixtures with explicit parameter customization.
@@ -2301,6 +2386,238 @@ pub mod identity {
             customize(&mut params);
             let cert = params.signed_by(&key, ca, ca_key).unwrap();
             (pending, vec![cert.der().to_vec()])
+        }
+    }
+
+    /// Every acceptance condition of [`verify_node_chain`], one rejection each.
+    #[cfg(test)]
+    mod node_chain_tests {
+        use super::test_util::*;
+        use super::*;
+        use rcgen::{
+            BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair,
+            KeyUsagePurpose, SanType,
+        };
+
+        const CLUSTER: &str = "11111111-1111-4111-8111-111111111111";
+        const NODE: &str = "22222222-2222-4222-8222-222222222222";
+
+        fn now() -> rustls::pki_types::UnixTime {
+            rustls::pki_types::UnixTime::since_unix_epoch(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap(),
+            )
+        }
+
+        fn ids() -> (ClusterId, NodeId) {
+            (ClusterId(CLUSTER.into()), NodeId(NODE.into()))
+        }
+
+        /// A chain issued by a fresh CA with `customize` applied to the leaf.
+        fn issued(
+            customize: impl FnOnce(&mut CertificateParams),
+        ) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+            let (ca, key) = ca();
+            let (cluster, node) = ids();
+            let (_, chain) = issue(&ca, &key, &cluster, &node, customize);
+            (vec![ca.der().to_vec()], chain)
+        }
+
+        fn verify(
+            roots: &[Vec<u8>],
+            chain: &[Vec<u8>],
+        ) -> std::result::Result<NodeCertificate, ChainError> {
+            verify_node_chain(roots, chain, CLUSTER, now())
+        }
+
+        fn rejected(customize: impl FnOnce(&mut CertificateParams)) {
+            let (roots, chain) = issued(customize);
+            assert_eq!(verify(&roots, &chain).err(), Some(ChainError::Invalid));
+        }
+
+        fn uri(value: &str) -> SanType {
+            SanType::URI(value.try_into().unwrap())
+        }
+
+        #[test]
+        fn accepts_a_conforming_chain() {
+            let (roots, chain) = issued(|_| {});
+            let got = verify(&roots, &chain).unwrap();
+            assert_eq!(got.node, NODE);
+            assert!(got.valid_from <= now().as_secs() && now().as_secs() < got.expires);
+            // The issuing CA may also travel in the chain.
+            let mut with_root = chain.clone();
+            with_root.push(roots[0].clone());
+            assert!(verify(&roots, &with_root).is_ok());
+        }
+
+        #[test]
+        fn rejects_bad_chain_shapes() {
+            let (roots, chain) = issued(|_| {});
+            assert_eq!(verify(&roots, &[]).err(), Some(ChainError::Invalid));
+            let long = vec![chain[0].clone(); 9];
+            assert_eq!(verify(&roots, &long).err(), Some(ChainError::Invalid));
+            let empty = vec![chain[0].clone(), Vec::new()];
+            assert_eq!(verify(&roots, &empty).err(), Some(ChainError::Invalid));
+            let huge = vec![chain[0].clone(), vec![0; 16385]];
+            assert_eq!(verify(&roots, &huge).err(), Some(ChainError::Invalid));
+            let total = vec![vec![0; 16384]; 5];
+            assert_eq!(verify(&roots, &total).err(), Some(ChainError::Invalid));
+            let mut trailing = chain[0].clone();
+            trailing.push(0);
+            assert_eq!(
+                verify(&roots, &[trailing]).err(),
+                Some(ChainError::Invalid)
+            );
+        }
+
+        #[test]
+        fn rejects_missing_invalid_or_foreign_roots() {
+            let (roots, chain) = issued(|_| {});
+            assert_eq!(verify(&[], &chain).err(), Some(ChainError::NoRoots));
+            assert_eq!(
+                verify(&[b"x".to_vec()], &chain).err(),
+                Some(ChainError::NoRoots)
+            );
+            // A root that is not a CA.
+            let leaf = chain[0].clone();
+            assert_eq!(
+                verify(&[leaf], &chain).err(),
+                Some(ChainError::NoRoots)
+            );
+            // A valid CA that did not issue the chain.
+            let (other, _) = ca();
+            assert_eq!(
+                verify(&[other.der().to_vec()], &chain).err(),
+                Some(ChainError::Invalid)
+            );
+            assert!(verify(&roots, &chain).is_ok());
+        }
+
+        #[test]
+        fn rejects_a_ca_leaf() {
+            rejected(|p| p.is_ca = IsCa::Ca(BasicConstraints::Unconstrained));
+        }
+
+        #[test]
+        fn rejects_a_non_ed25519_leaf() {
+            let (ca, ca_key) = ca();
+            let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+            let mut p = CertificateParams::new(Vec::<String>::new()).unwrap();
+            p.subject_alt_names = vec![uri(&format!("spiffe://{CLUSTER}/node/{NODE}"))];
+            p.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+            p.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+            let leaf = p.signed_by(&key, &ca, &ca_key).unwrap();
+            assert_eq!(
+                verify(&[ca.der().to_vec()], &[leaf.der().to_vec()]).err(),
+                Some(ChainError::Invalid)
+            );
+        }
+
+        #[test]
+        fn rejects_key_usage_other_than_exactly_digital_signature() {
+            rejected(|p| p.key_usages.clear());
+            rejected(|p| p.key_usages = vec![KeyUsagePurpose::KeyEncipherment]);
+            rejected(|p| p.key_usages.push(KeyUsagePurpose::KeyEncipherment));
+            rejected(|p| p.key_usages.push(KeyUsagePurpose::ContentCommitment));
+        }
+
+        #[test]
+        fn rejects_extended_key_usage_other_than_exactly_client_auth() {
+            rejected(|p| p.extended_key_usages.clear());
+            rejected(|p| p.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth]);
+            rejected(|p| p.extended_key_usages.push(ExtendedKeyUsagePurpose::ServerAuth));
+            rejected(|p| p.extended_key_usages.push(ExtendedKeyUsagePurpose::CodeSigning));
+            rejected(|p| {
+                p.extended_key_usages
+                    .push(ExtendedKeyUsagePurpose::Other(vec![1, 3, 6, 1, 4, 1, 99]))
+            });
+        }
+
+        #[test]
+        fn rejects_anything_but_one_canonical_node_uri() {
+            rejected(|p| p.subject_alt_names.clear());
+            rejected(|p| {
+                p.subject_alt_names = vec![SanType::DnsName("node.example".try_into().unwrap())]
+            });
+            rejected(|p| {
+                p.subject_alt_names
+                    .push(uri(&format!("spiffe://{CLUSTER}/node/{CLUSTER}")))
+            });
+            for bad in [
+                format!("https://{CLUSTER}/node/{NODE}"),
+                format!("spiffe://{CLUSTER}/nodes/{NODE}"),
+                format!("spiffe://{CLUSTER}/node/AAAAAAAA-2222-4222-8222-222222222222"),
+                format!("spiffe://{CLUSTER}/node/{}", NODE.replace('-', "")),
+                format!("spiffe://AAAAAAAA-1111-4111-8111-111111111111/node/{NODE}"),
+            ] {
+                rejected(|p| p.subject_alt_names = vec![uri(&bad)]);
+            }
+        }
+
+        #[test]
+        fn reports_another_cluster_apart() {
+            let (roots, chain) = issued(|p| {
+                p.subject_alt_names = vec![uri(&format!(
+                    "spiffe://33333333-3333-4333-8333-333333333333/node/{NODE}"
+                ))]
+            });
+            assert_eq!(
+                verify(&roots, &chain).err(),
+                Some(ChainError::WrongCluster)
+            );
+        }
+
+        #[test]
+        fn rejects_outside_the_leaf_validity() {
+            let t = std::time::SystemTime::now();
+            rejected(|p| {
+                p.not_before = (t - std::time::Duration::from_secs(7200)).into();
+                p.not_after = (t - std::time::Duration::from_secs(3600)).into();
+            });
+            rejected(|p| {
+                p.not_before = (t + std::time::Duration::from_secs(3600)).into();
+                p.not_after = (t + std::time::Duration::from_secs(7200)).into();
+            });
+        }
+
+        #[test]
+        fn expiry_is_the_earliest_across_chain_and_roots() {
+            let t = std::time::SystemTime::now();
+            let soon = t + std::time::Duration::from_secs(600);
+            let ca_key = KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+            let mut p = CertificateParams::new(Vec::<String>::new()).unwrap();
+            p.distinguished_name.push(DnType::CommonName, "short");
+            p.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+            p.key_usages = vec![KeyUsagePurpose::KeyCertSign];
+            p.not_after = soon.into();
+            let short = p.self_signed(&ca_key).unwrap();
+            let (cluster, node) = ids();
+            let (_, chain) = issue(&short, &ca_key, &cluster, &node, |_| {});
+            let (other, _) = ca();
+            let roots = vec![short.der().to_vec(), other.der().to_vec()];
+            let got = verify(&roots, &chain).unwrap();
+            let soon = soon.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+            assert_eq!(got.expires, soon);
+            // Past the root's NotAfter nothing verifies.
+            let late = rustls::pki_types::UnixTime::since_unix_epoch(std::time::Duration::from_secs(
+                soon + 1,
+            ));
+            assert!(verify_node_chain(&roots, &chain, CLUSTER, late).is_err());
+        }
+
+        #[test]
+        fn verify_chain_also_binds_the_node() {
+            let (roots, chain) = issued(|_| {});
+            let clock = WallClock::host();
+            let (cluster, node) = ids();
+            assert!(verify_chain(&clock, &roots, &chain, &cluster, &node).is_ok());
+            let other = NodeId("33333333-3333-4333-8333-333333333333".into());
+            assert_eq!(
+                verify_chain(&clock, &roots, &chain, &cluster, &other).err(),
+                Some(Error::Unauthorized)
+            );
         }
     }
 
@@ -2538,14 +2855,6 @@ pub mod identity {
                 "11111111-1111-4111-8111-11111111111/",
             ] {
                 assert!(!canonical_uuid(value));
-                assert_eq!(
-                    spiffe(&ClusterId(value.into()), &NodeId(NODE.into())),
-                    Err(Error::Unauthorized)
-                );
-                assert_eq!(
-                    spiffe(&ClusterId(CLUSTER.into()), &NodeId(value.into())),
-                    Err(Error::Unauthorized)
-                );
             }
         }
     }

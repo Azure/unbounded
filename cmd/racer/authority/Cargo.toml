@@ -13,6 +13,7 @@ dst = ["racer-io/dst"]
 
 [dependencies]
 racer-wire = { path = "../wire" }
+racer-crypto = { path = "../crypto" }
 racer-core = { path = "../core" }
 racer-io = { path = "../io" }
 topology = { path = "../topology" }
@@ -32,5 +33,5 @@ x509-parser = { version = "0.16", features = ["verify"] }
 zeroize = "1"
 
 [dev-dependencies]
-racer-crypto = { path = "../crypto" }
+racer-crypto = { path = "../crypto", features = ["test-util"] }
 racer-io = { path = "../io", features = ["dst"] }
