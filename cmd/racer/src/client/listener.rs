@@ -2,6 +2,7 @@
 //! Bind /run/racer/<cache name>/client/socket; mount its client directory separately
 //! from the origin directory so pods receive only their authorized endpoint.
 
+use super::DisconnectWatch;
 use super::RequestParser;
 use super::Responses;
 use super::handle_read_result;
@@ -1029,19 +1030,15 @@ async fn serve_connection(
         let object = request.origin.object.clone();
         let socket = connection.socket();
         let watch_scope = scope.child(scope.request, scope.deadline.0)?;
-        let mut disconnected = Some(io.disconnected(&connection, &watch_scope));
+        let mut disconnected = DisconnectWatch::new(io, &connection, &watch_scope);
         let mut disconnect_observed = false;
         #[cfg(test)]
         read_scopes.borrow_mut().push(scope.clone());
         let mut read = reads.read(request, scope);
         let read_result = std::future::poll_fn(|cx| {
-            let hangup = match disconnected.as_mut().map(|f| f.as_mut().poll(cx)) {
-                Some(Poll::Ready(result)) => {
-                    disconnected = None;
-                    result.is_ok_and(|events| events & libc::POLLHUP as u32 != 0)
-                }
-                _ => false,
-            };
+            let hangup = disconnected.poll(cx).is_some_and(|result| {
+                result.is_ok_and(|events| events & libc::POLLHUP as u32 != 0)
+            });
             if !disconnect_observed && (socket.peer_disconnected() || hangup) {
                 disconnect_observed = true;
                 let _ = scope.cancel();
@@ -1050,10 +1047,7 @@ async fn serve_connection(
         })
         .await;
         let _ = watch_scope.cancel();
-        if let Some(watch) = disconnected.take() {
-            let _ = watch.await;
-        }
-        drop(disconnected);
+        disconnected.finish().await;
         drop(read);
         connection = match handle_read_result(
             connection,
