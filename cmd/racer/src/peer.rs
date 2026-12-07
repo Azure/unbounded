@@ -169,9 +169,6 @@ impl flow_control::AdaptiveObserver for AdmissionObserver {
     }
 }
 impl AdaptivePeers {
-    pub(crate) fn hedge_available(&self, node: &NodeId) -> bool {
-        self.inner.hedge_available(node)
-    }
     pub(crate) fn new(
         config: Config,
         metrics: Metrics,
@@ -356,16 +353,6 @@ pub enum Requester {
     Scripted {
         #[expect(
             clippy::type_complexity,
-            reason = "Keep the concrete membership owner visible instead of restoring a lease alias"
-        )]
-        available: Box<
-            dyn Fn(
-                &std::sync::Arc<crate::topology::Membership>,
-                &racer_wire::control::NodeId,
-            ) -> bool,
-        >,
-        #[expect(
-            clippy::type_complexity,
             reason = "The scripted callback mirrors the owned production request without a facade"
         )]
         request: Box<
@@ -373,7 +360,6 @@ pub enum Requester {
                 PeerRequest,
                 std::sync::Arc<crate::topology::Membership>,
                 RequestScope,
-                bool,
             ) -> Operation<'static, VerifiedResponse>,
         >,
         /// Silence state the candidate policy keeps for scripted peers.
@@ -386,40 +372,21 @@ impl Requester {
     pub(crate) fn scripted<T: 'static>(
         clock: racer_io::Clock,
         state: Rc<T>,
-        available: fn(
-            &T,
-            &std::sync::Arc<crate::topology::Membership>,
-            &racer_wire::control::NodeId,
-        ) -> bool,
         request: for<'a> fn(
             &'a T,
             PeerRequest,
             std::sync::Arc<crate::topology::Membership>,
             &'a RequestScope,
         ) -> Operation<'a, VerifiedResponse>,
-        direct: for<'a> fn(
-            &'a T,
-            PeerRequest,
-            std::sync::Arc<crate::topology::Membership>,
-            &'a RequestScope,
-        ) -> Operation<'a, VerifiedResponse>,
     ) -> Rc<Self> {
-        let capability = state.clone();
         Rc::new(Self::Scripted {
             health: Rc::new(crate::topology::LinkHealth::new(
                 crate::topology::LINK_HEALTH_CAPACITY,
                 clock,
             )),
-            available: Box::new(move |m, n| available(&capability, m, n)),
-            request: Box::new(move |r, m, scope, is_direct| {
+            request: Box::new(move |r, m, scope| {
                 let state = state.clone();
-                Box::pin(async move {
-                    if is_direct {
-                        direct(&state, r, m, &scope).await
-                    } else {
-                        request(&state, r, m, &scope).await
-                    }
-                })
+                Box::pin(async move { request(&state, r, m, &scope).await })
             }),
         })
     }
@@ -469,43 +436,6 @@ impl Requester {
             _ => panic!("scripted requester has no network admission"),
         }
     }
-    pub fn direct_hedge_available(
-        &self,
-        membership: &std::sync::Arc<crate::topology::Membership>,
-        destination: &racer_wire::control::NodeId,
-    ) -> bool {
-        match self {
-            Self::Network {
-                network,
-                health,
-                paths,
-                ..
-            } => {
-                network.endpoint(membership, destination).is_ok()
-                    && health.available(destination).unwrap_or(false)
-                    && paths
-                        .peer_admission
-                        .as_ref()
-                        .is_some_and(|a| a.hedge_available(destination))
-            }
-            #[cfg(any(test, feature = "subscription-interop"))]
-            Self::Scripted { available, .. } => available(membership, destination),
-        }
-    }
-    pub fn request_direct<'a>(
-        &'a self,
-        request: PeerRequest,
-        membership: std::sync::Arc<crate::topology::Membership>,
-        scope: &'a RequestScope,
-    ) -> Operation<'a, VerifiedResponse> {
-        match self {
-            Self::Network { .. } => self.request_direct_network(request, membership, scope),
-            #[cfg(any(test, feature = "subscription-interop"))]
-            Self::Scripted {
-                request: script, ..
-            } => script(request, membership, scope.clone(), true),
-        }
-    }
     pub fn request<'a>(
         &'a self,
         request: PeerRequest,
@@ -517,7 +447,7 @@ impl Requester {
             #[cfg(any(test, feature = "subscription-interop"))]
             Self::Scripted {
                 request: script, ..
-            } => script(request, membership, scope.clone(), false),
+            } => script(request, membership, scope.clone()),
         }
     }
 }
@@ -542,44 +472,6 @@ impl Requester {
 /// }
 /// ```
 impl Requester {
-    fn request_direct_network<'a>(
-        &'a self,
-        request: PeerRequest,
-        membership: std::sync::Arc<crate::topology::Membership>,
-        scope: &'a RequestScope,
-    ) -> Operation<'a, VerifiedResponse> {
-        let (forwarding, metrics) = match self {
-            Self::Network {
-                forwarding,
-                metrics,
-                ..
-            } => (forwarding, metrics),
-            #[cfg(any(test, feature = "subscription-interop"))]
-            Self::Scripted { .. } => {
-                unreachable!("scripted requests are dispatched before network I/O")
-            }
-        };
-        Box::pin(async move {
-            if !matches!(request.operation, protocol::Operation::Page { .. }) {
-                return Err(Error::InvalidRequest);
-            }
-            let scope = request_scope(&request, scope)?;
-            let next = request.route.destination.clone();
-            if !self.direct_hedge_available(&membership, &next) {
-                return Err(Error::Overloaded);
-            }
-            let (signed, _binding) = forwarding.sign_request(request)?;
-            let mut timing = PageTiming::new(metrics, scope.clock().clone());
-            let response = self
-                .exchange_inner_mode(signed, membership, &scope, true, Some(&mut timing))
-                .await?;
-            let transport::RelayResponse::Complete(response) = response;
-            scope.check()?;
-            // Verified once by `exchange_inner_mode` against the binding from signing.
-            timing.success(&response);
-            Ok(response)
-        })
-    }
     /// Sign a fresh attempt, exchange the full envelope, then verify the response
     /// using the binding retained from signing. Logical callers retain the proof.
     fn request_network<'a>(
@@ -625,7 +517,7 @@ impl Requester {
             let (signed, _binding) = forwarding.sign_request(request)?;
             let mut timing = PageTiming::new(metrics, scope.clock().clone());
             let response = self
-                .exchange_inner_mode(signed, membership, &scope, false, Some(&mut timing))
+                .exchange_inner_mode(signed, membership, &scope, Some(&mut timing))
                 .await?;
             // Verified once by `exchange_inner_mode` against `binding`.
             let transport::RelayResponse::Complete(response) = response;
@@ -675,14 +567,13 @@ impl Requester {
         membership: std::sync::Arc<crate::topology::Membership>,
         scope: &'a RequestScope,
     ) -> Operation<'a, transport::VerifiedExchange> {
-        self.exchange_inner_mode(request, membership, scope, false, None)
+        self.exchange_inner_mode(request, membership, scope, None)
     }
     fn exchange_inner_mode<'a>(
         &'a self,
         request: SignedRequest,
         membership: std::sync::Arc<crate::topology::Membership>,
         scope: &'a RequestScope,
-        direct_http: bool,
         timing: Option<&'a mut PageTiming<'_>>,
     ) -> Operation<'a, transport::VerifiedExchange> {
         let (network, paths, health, forwarding, transfers) = match self {
@@ -719,9 +610,7 @@ impl Requester {
             // The sender validates the actual selected page against that rail and
             // falls back to HTTP before exporting a window when they disagree.
             let rail_hint = rail_hint(&request.request.operation);
-            let plan = if direct_http {
-                crate::rdma::TransportPlan::Http
-            } else if let Some(page) = &rail_hint {
+            let plan = if let Some(page) = &rail_hint {
                 // Routes are direct: the signed receiver is the only hop.
                 let route = crate::topology::Route {
                     membership: membership.clone(),
@@ -733,13 +622,8 @@ impl Requester {
             };
             if plan == crate::rdma::TransportPlan::Http
                 && let Some(page) = &rail_hint
-                && let Some(reason) = crate::rdma::http_plan_reason(
-                    &membership,
-                    page,
-                    &network.local,
-                    &next,
-                    direct_http,
-                )
+                && let Some(reason) =
+                    crate::rdma::http_plan_reason(&membership, page, &network.local, &next)
                 && let Self::Network { metrics, .. } = self
             {
                 metrics.record(reason.event(), 1);

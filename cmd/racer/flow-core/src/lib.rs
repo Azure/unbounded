@@ -1,5 +1,5 @@
 //! Pure flow-control mechanisms: keyed coalescing, flight lifecycle state, adaptive admission,
-//! endpoint circuits, hedges, progress prediction, and subscription fanout.
+//! endpoint circuits, progress prediction, and subscription fanout.
 //!
 //! `racer-core` re-exports this crate as `racer_core::flow`; `flow-control` re-exports it and adds
 //! the IO-bound parts (charged buffers and quotas over `page-alloc`).
@@ -28,8 +28,8 @@ pub mod subscriptions;
 
 pub use admission::{
     Adaptive, Admitted, Circuits, Config as AdaptiveConfig, Event as AdaptiveEvent, Handoff,
-    HandoffAdmission, HedgePermit, Hedges, Observer as AdaptiveObserver, Offer,
-    Outcome as AdaptiveOutcome, Permit as AdaptivePermit, Probe,
+    HandoffAdmission, Observer as AdaptiveObserver, Offer, Outcome as AdaptiveOutcome,
+    Permit as AdaptivePermit, Probe,
 };
 
 /// Admission failures, independent of application error policy.

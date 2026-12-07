@@ -260,25 +260,8 @@ impl NoPeers {
         crate::peer::Requester::scripted(
             env.ctx.clock.clone(),
             std::rc::Rc::new(Self),
-            Self::direct_hedge_available,
             Self::request,
-            Self::request_direct,
         )
-    }
-    fn direct_hedge_available(
-        &self,
-        _: &std::sync::Arc<crate::topology::Membership>,
-        _: &racer_wire::control::NodeId,
-    ) -> bool {
-        false
-    }
-    fn request_direct<'a>(
-        &'a self,
-        _: crate::peer::protocol::PeerRequest,
-        _: std::sync::Arc<crate::topology::Membership>,
-        _: &'a crate::runtime::RequestScope,
-    ) -> crate::error::Operation<'a, crate::peer::forwarding::VerifiedResponse> {
-        panic!("local origin scenario must not hedge to a peer")
     }
     fn request<'a>(
         &'a self,

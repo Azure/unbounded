@@ -2346,21 +2346,6 @@ mod timeouts {
     }
 
     impl Peers {
-        fn direct_hedge_available(
-            &self,
-            _: &std::sync::Arc<crate::topology::Membership>,
-            _: &NodeId,
-        ) -> bool {
-            false
-        }
-        fn request_direct<'a>(
-            &'a self,
-            _: PeerRequest,
-            _: std::sync::Arc<crate::topology::Membership>,
-            _: &'a RequestScope,
-        ) -> Operation<'a, VerifiedResponse> {
-            panic!("completion-fence fixture does not admit direct hedges")
-        }
         fn request<'a>(
             &'a self,
             request: PeerRequest,
@@ -2493,13 +2478,7 @@ mod timeouts {
             let policy = CandidatePolicy::new(
                 local,
                 placement,
-                Requester::scripted(
-                    env.ctx.clock.clone(),
-                    peers.clone(),
-                    Peers::direct_hedge_available,
-                    Peers::request,
-                    Peers::request_direct,
-                ),
+                Requester::scripted(env.ctx.clock.clone(), peers.clone(), Peers::request),
                 credentials,
                 Arc::new(crate::control::cell::PublicationCell::new(
                     crate::control::Snapshot::retention(2),

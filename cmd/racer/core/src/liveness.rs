@@ -81,7 +81,7 @@ impl<N: Eq + Hash + Clone, P: Clone> Silence<N, P> {
         }
     }
 
-    /// Shorter exchanges (hedge losers, canceled reads) are not evidence.
+    /// Shorter exchanges (canceled reads) are not evidence.
     pub fn min_wait(&self) -> Duration {
         self.hang_after / 10
     }

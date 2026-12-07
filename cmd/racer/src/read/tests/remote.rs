@@ -424,9 +424,7 @@ fn remote_candidate_with_churn(
                 crate::peer::Requester::scripted(
                     env.ctx.clock.clone(),
                     copies,
-                    CachedCopies::direct_hedge_available,
                     CachedCopies::request,
-                    CachedCopies::request_direct,
                 ),
                 origin_calls.clone(),
             )
@@ -477,9 +475,7 @@ fn remote_candidate_with_churn(
                     })
                     .collect(),
             }),
-            PinnedFallback::direct_hedge_available,
             PinnedFallback::request,
-            PinnedFallback::request_direct,
         )
     } else {
         requester
@@ -713,21 +709,6 @@ struct PinnedFallback {
     receivers: Vec<(NodeId, Forwarding)>,
 }
 impl PinnedFallback {
-    fn direct_hedge_available(
-        &self,
-        _: &std::sync::Arc<crate::topology::Membership>,
-        _: &NodeId,
-    ) -> bool {
-        false
-    }
-    fn request_direct<'a>(
-        &'a self,
-        _: protocol::PeerRequest,
-        _: std::sync::Arc<crate::topology::Membership>,
-        _: &'a RequestScope,
-    ) -> Operation<'a, crate::peer::forwarding::VerifiedResponse> {
-        panic!("pinned fallback fixture does not admit direct hedges")
-    }
     fn request<'a>(
         &'a self,
         request: protocol::PeerRequest,
@@ -811,21 +792,6 @@ struct CachedCopies {
     metadata: Option<ObjectMetadata>,
 }
 impl CachedCopies {
-    fn direct_hedge_available(
-        &self,
-        _: &std::sync::Arc<crate::topology::Membership>,
-        _: &NodeId,
-    ) -> bool {
-        false
-    }
-    fn request_direct<'a>(
-        &'a self,
-        _: protocol::PeerRequest,
-        _: std::sync::Arc<crate::topology::Membership>,
-        _: &'a RequestScope,
-    ) -> Operation<'a, crate::peer::forwarding::VerifiedResponse> {
-        panic!("metadata copy fixture does not admit direct hedges")
-    }
     fn request<'a>(
         &'a self,
         request: protocol::PeerRequest,

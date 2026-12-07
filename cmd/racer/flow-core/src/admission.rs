@@ -1,10 +1,9 @@
-//! Distinct admission mechanisms for peer recovery, handoff, and speculation.
+//! Distinct admission mechanisms for peer recovery and handoff.
 //!
 //! Adaptive permits retain shared capacity until their last owner leaves. Endpoint
 //! circuits instead own local half-open probes, whose exclusivity survives timeout
 //! and successful observation. Handoff envelopes retain target reservations while
-//! queued and after dequeue. Hedge alarms never release their capacity: owners
-//! retain permits through both contenders' completion fences.
+//! queued and after dequeue.
 use crate::{Error, Result};
 use std::{
     collections::BTreeMap,
@@ -14,7 +13,6 @@ use std::{
 
 pub use circuit::{Circuits, Probe};
 pub use handoff::{Admission as HandoffAdmission, Admitted, Handoff, Offer};
-pub use hedge::{Hedges, Permit as HedgePermit};
 
 /// A retry or timeout beyond the clock's range never expires.
 #[derive(Clone, Copy)]
@@ -186,20 +184,6 @@ impl<K: Ord + Clone, O: Observer> Adaptive<K, O> {
                 peers: BTreeMap::new(),
             }),
         }))
-    }
-
-    /// Hint whether the total cap and a fully recovered per-key limit leave
-    /// spare speculative capacity.
-    pub fn hedge_available(&self, key: &K) -> bool {
-        self.state.lock().is_ok_and(|s| {
-            s.active.saturating_add(1) < self.config.total
-                && s.peers.get(key).is_none_or(|p| {
-                    p.retry.is_none()
-                        && !p.probe
-                        && p.limit == self.config.per_key
-                        && p.active < p.limit
-                })
-        })
     }
 
     /// Hint whether peer backoff permits an attempt; this does not reserve capacity.
@@ -1409,505 +1393,6 @@ mod handoff {
     }
 }
 
-/// Shared speculative capacity and explicitly polled due-time registrations.
-mod hedge {
-    use crate::{Error, Result};
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::{
-        collections::BTreeMap,
-        sync::{Arc, Mutex},
-        task::{Context, Poll, Waker},
-        time::Instant,
-    };
-
-    /// One admitted speculation and its latest wake registration.
-    struct Alarm {
-        due: Instant,
-
-        cost: usize,
-
-        wake: Option<Waker>,
-    }
-
-    /// Mutex-protected capacity and monotonically assigned alarm identities.
-    #[derive(Default)]
-    struct State {
-        next: u64,
-
-        used: usize,
-
-        alarms: BTreeMap<u64, Alarm>,
-    }
-
-    /// Process-shared slot and cost limits, independent of worker registries.
-    pub struct Hedges {
-        slots: usize,
-
-        capacity: usize,
-
-        state: Mutex<State>,
-        alarms: AtomicUsize,
-    }
-
-    /// Owns speculative capacity until both contenders reach their fences.
-    #[must_use = "retain the permit until both contenders are fenced"]
-    pub struct Permit {
-        owner: Arc<Hedges>,
-
-        id: u64,
-    }
-
-    impl Hedges {
-        /// Create shared ceilings; zero slots disable speculative admission.
-        pub fn new(slots: usize, capacity: usize) -> Arc<Self> {
-            Arc::new(Self {
-                slots,
-                capacity,
-                state: Mutex::new(State::default()),
-                alarms: AtomicUsize::new(0),
-            })
-        }
-
-        /// Reserve one slot and caller-selected cost until permit drop.
-        pub fn acquire(self: &Arc<Self>, cost: usize, due: Instant) -> Result<Permit> {
-            let mut state = self.state.lock().map_err(|_| Error::Unavailable)?;
-            if state.alarms.len() >= self.slots || cost > self.capacity - state.used {
-                return Err(Error::Overloaded);
-            }
-            let id = state.next.checked_add(1).ok_or(Error::Unavailable)?;
-            state.next = id;
-            state.used += cost;
-            state.alarms.insert(
-                id,
-                Alarm {
-                    due,
-                    cost,
-                    wake: None,
-                },
-            );
-            self.alarms.store(state.alarms.len(), Ordering::Release);
-            Ok(Permit {
-                owner: self.clone(),
-                id,
-            })
-        }
-
-        /// Wake due registrations outside the shared lock, once per registration.
-        pub fn poll(&self, now: Instant) {
-            if self.alarms.load(Ordering::Acquire) == 0 {
-                return;
-            }
-            let wakes: Vec<_> = self
-                .state
-                .lock()
-                .map(|mut state| {
-                    state
-                        .alarms
-                        .values_mut()
-                        .filter(|a| now >= a.due)
-                        .filter_map(|a| a.wake.take())
-                        .collect()
-                })
-                .unwrap_or_default();
-            for wake in wakes {
-                wake.wake();
-            }
-        }
-    }
-
-    impl Permit {
-        /// Register the latest waiter until due, without releasing capacity.
-        pub fn delay(&self, now: Instant, cx: &mut Context<'_>) -> Poll<()> {
-            // Waker clone and drop callbacks may reenter the hedge registry.
-            let wake = cx.waker().clone();
-            // A poisoned registry hedges now, like the module's other degraded paths.
-            let Ok(mut state) = self.owner.state.lock() else {
-                return Poll::Ready(());
-            };
-            let alarm = state.alarms.get_mut(&self.id).expect("live hedge alarm");
-            let (result, previous) = if now >= alarm.due {
-                (Poll::Ready(()), alarm.wake.take())
-            } else {
-                (Poll::Pending, alarm.wake.replace(wake))
-            };
-            drop(state);
-            drop(previous);
-            result
-        }
-    }
-
-    impl Drop for Permit {
-        /// Remove the alarm and return its cost only at final ownership release.
-        fn drop(&mut self) {
-            let alarm = self.owner.state.lock().ok().and_then(|mut state| {
-                let alarm = state.alarms.remove(&self.id)?;
-                state.used -= alarm.cost;
-                self.owner
-                    .alarms
-                    .store(state.alarms.len(), Ordering::Release);
-                Some(alarm)
-            });
-            drop(alarm);
-        }
-    }
-
-    /// Shared capacity and alarm lifecycle contracts.
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-        use std::{
-            mem::ManuallyDrop,
-            sync::atomic::{AtomicUsize, Ordering},
-            task::{RawWaker, RawWakerVTable, Wake},
-            time::Duration,
-        };
-
-        #[test]
-        fn empty_poll_skips_lock_and_alarm_count_tracks_capacity() {
-            let owner = Hedges::new(1, 1);
-            let now = Instant::now();
-            let guard = owner.state.lock().unwrap();
-            owner.poll(now);
-            drop(guard);
-            let permit = owner.acquire(1, now).unwrap();
-            assert_eq!(owner.alarms.load(Ordering::Acquire), 1);
-            assert!(matches!(owner.acquire(1, now), Err(Error::Overloaded)));
-            assert_eq!(owner.alarms.load(Ordering::Acquire), 1);
-            owner.poll(now);
-            drop(permit);
-            assert_eq!(owner.alarms.load(Ordering::Acquire), 0);
-            let guard = owner.state.lock().unwrap();
-            owner.poll(now);
-            drop(guard);
-            assert_eq!(Hedges::new(0, 1).alarms.load(Ordering::Acquire), 0);
-        }
-
-        /// Count alarm notifications across threads.
-        #[derive(Default)]
-        struct Counter(AtomicUsize);
-
-        impl Wake for Counter {
-            /// Record one notification.
-            fn wake(self: Arc<Self>) {
-                self.0.fetch_add(1, Ordering::SeqCst);
-            }
-        }
-
-        struct DelayCallbacks {
-            owner: Arc<Hedges>,
-            now: Instant,
-            clones: AtomicUsize,
-            drops: AtomicUsize,
-            locked_clones: AtomicUsize,
-            locked_drops: AtomicUsize,
-        }
-
-        impl DelayCallbacks {
-            fn new(owner: &Arc<Hedges>, now: Instant) -> Arc<Self> {
-                Arc::new(Self {
-                    owner: owner.clone(),
-                    now,
-                    clones: AtomicUsize::new(0),
-                    drops: AtomicUsize::new(0),
-                    locked_clones: AtomicUsize::new(0),
-                    locked_drops: AtomicUsize::new(0),
-                })
-            }
-
-            fn reenter(&self, calls: &AtomicUsize, locked: &AtomicUsize) {
-                calls.fetch_add(1, Ordering::SeqCst);
-                // Record a deadlock risk without hanging or poisoning the mutex.
-                if self.owner.state.try_lock().is_err() {
-                    locked.fetch_add(1, Ordering::SeqCst);
-                    return;
-                }
-                self.owner.poll(self.now);
-            }
-
-            fn raw(this: Arc<Self>) -> RawWaker {
-                RawWaker::new(Arc::into_raw(this).cast(), &Self::VTABLE)
-            }
-
-            fn waker(this: &Arc<Self>) -> Waker {
-                // SAFETY: The vtable owns one Arc per raw waker and uses atomic state.
-                unsafe { Waker::from_raw(Self::raw(this.clone())) }
-            }
-
-            const VTABLE: RawWakerVTable =
-                RawWakerVTable::new(Self::clone_raw, Self::drop_raw, |_| {}, Self::drop_raw);
-
-            unsafe fn clone_raw(data: *const ()) -> RawWaker {
-                // SAFETY: Borrow the raw waker's Arc without consuming its reference.
-                let this = ManuallyDrop::new(unsafe { Arc::from_raw(data.cast::<Self>()) });
-                this.reenter(&this.clones, &this.locked_clones);
-                Self::raw(Arc::clone(&this))
-            }
-
-            unsafe fn drop_raw(data: *const ()) {
-                // SAFETY: Drop or consuming wake releases exactly one owned reference.
-                let this = unsafe { Arc::from_raw(data.cast::<Self>()) };
-                this.reenter(&this.drops, &this.locked_drops);
-            }
-        }
-
-        #[test]
-        fn hedge_delay_clones_waiter_outside_lock() {
-            let now = Instant::now();
-            let due = now + Duration::from_secs(1);
-            let owner = Hedges::new(1, 1);
-            let permit = owner.acquire(1, due).unwrap();
-            let callbacks = DelayCallbacks::new(&owner, now);
-            let waker = DelayCallbacks::waker(&callbacks);
-            assert!(
-                permit
-                    .delay(now, &mut Context::from_waker(&waker))
-                    .is_pending()
-            );
-            // Clear the registration so cleanup does not exercise Permit::drop.
-            assert!(
-                permit
-                    .delay(due, &mut Context::from_waker(Waker::noop()))
-                    .is_ready()
-            );
-            assert_eq!(callbacks.clones.load(Ordering::SeqCst), 1);
-            assert_eq!(callbacks.locked_clones.load(Ordering::SeqCst), 0);
-        }
-
-        #[test]
-        fn hedge_delay_replaces_waiter_outside_lock() {
-            let now = Instant::now();
-            let due = now + Duration::from_secs(1);
-            let owner = Hedges::new(1, 1);
-            let permit = owner.acquire(1, due).unwrap();
-            let callbacks = DelayCallbacks::new(&owner, now);
-            let waker = DelayCallbacks::waker(&callbacks);
-            assert!(
-                permit
-                    .delay(now, &mut Context::from_waker(&waker))
-                    .is_pending()
-            );
-            let latest = Arc::new(Counter::default());
-            assert!(
-                permit
-                    .delay(now, &mut Context::from_waker(&Waker::from(latest.clone())))
-                    .is_pending()
-            );
-            assert_eq!(callbacks.drops.load(Ordering::SeqCst), 1);
-            assert_eq!(callbacks.locked_drops.load(Ordering::SeqCst), 0);
-            owner.poll(due);
-            owner.poll(due);
-            assert_eq!(latest.0.load(Ordering::SeqCst), 1);
-            assert!(matches!(owner.acquire(1, due), Err(Error::Overloaded)));
-        }
-
-        #[test]
-        fn hedge_delay_clears_waiter_outside_lock() {
-            for elapsed in [Duration::ZERO, Duration::from_secs(1)] {
-                let now = Instant::now();
-                let due = now + Duration::from_secs(1);
-                let owner = Hedges::new(1, 1);
-                let permit = owner.acquire(1, due).unwrap();
-                let callbacks = DelayCallbacks::new(&owner, now);
-                let waker = DelayCallbacks::waker(&callbacks);
-                assert!(
-                    permit
-                        .delay(now, &mut Context::from_waker(&waker))
-                        .is_pending()
-                );
-                assert!(
-                    permit
-                        .delay(due + elapsed, &mut Context::from_waker(Waker::noop()))
-                        .is_ready()
-                );
-                assert_eq!(callbacks.drops.load(Ordering::SeqCst), 1);
-                assert_eq!(callbacks.locked_drops.load(Ordering::SeqCst), 0);
-                owner.poll(due + elapsed);
-                assert_eq!(callbacks.drops.load(Ordering::SeqCst), 1);
-                assert!(matches!(owner.acquire(1, due), Err(Error::Overloaded)));
-            }
-        }
-
-        /// Slots and bytes stay charged after an alarm fires and across threads.
-        /// A poisoned registry hedges at once instead of panicking.
-        #[test]
-        fn hedge_delay_poison_is_ready() {
-            let now = Instant::now();
-            let owner = Hedges::new(1, 1);
-            let permit = owner.acquire(1, now + Duration::from_secs(1)).unwrap();
-            let poisoner = owner.clone();
-            let _ = std::thread::spawn(move || {
-                let _guard = poisoner.state.lock().unwrap();
-                panic!("poison");
-            })
-            .join();
-            assert!(
-                permit
-                    .delay(now, &mut Context::from_waker(Waker::noop()))
-                    .is_ready()
-            );
-        }
-
-        #[test]
-        fn hedge_shared_slots_costs_and_release_are_independent_of_alarm() {
-            /// Require shared ownership at compile time.
-            fn shared<T: Send + Sync>() {}
-            shared::<Hedges>();
-            shared::<Permit>();
-            let now = Instant::now();
-            let owner = Hedges::new(2, 10);
-            let a = owner.acquire(7, now).unwrap();
-            assert!(matches!(owner.acquire(4, now), Err(Error::Overloaded)));
-            let b =
-                std::thread::scope(|s| s.spawn(|| owner.acquire(3, now)).join().unwrap().unwrap());
-            assert!(matches!(owner.acquire(0, now), Err(Error::Overloaded)));
-            owner.poll(now);
-            assert!(matches!(owner.acquire(1, now), Err(Error::Overloaded)));
-            drop(a);
-            let c = owner.acquire(7, now).unwrap();
-            drop((b, c));
-            assert!(owner.acquire(10, now).is_ok());
-            assert!(matches!(
-                Hedges::new(0, 10).acquire(0, now),
-                Err(Error::Overloaded)
-            ));
-            let max = Hedges::new(2, usize::MAX);
-            let _all = max.acquire(usize::MAX, now).unwrap();
-            assert!(matches!(max.acquire(1, now), Err(Error::Overloaded)));
-        }
-
-        /// Direct completion clears the waiter but retains speculative capacity.
-        #[test]
-        fn hedge_ready_delay_clears_registration_without_releasing_capacity() {
-            for elapsed in [Duration::ZERO, Duration::from_secs(1)] {
-                let now = Instant::now();
-                let due = now + Duration::from_secs(1);
-                let owner = Hedges::new(1, 1);
-                let permit = owner.acquire(1, due).unwrap();
-                let waiter = Arc::new(Counter::default());
-                assert!(
-                    permit
-                        .delay(now, &mut Context::from_waker(&Waker::from(waiter.clone())))
-                        .is_pending()
-                );
-                assert!(
-                    permit
-                        .delay(due + elapsed, &mut Context::from_waker(Waker::noop()))
-                        .is_ready()
-                );
-                assert_eq!(Arc::strong_count(&waiter), 1);
-                owner.poll(due + elapsed);
-                owner.poll(due + elapsed);
-                assert_eq!(waiter.0.load(Ordering::SeqCst), 0);
-                assert_eq!(Arc::strong_count(&waiter), 1);
-                assert!(matches!(owner.acquire(1, due), Err(Error::Overloaded)));
-                drop(permit);
-                assert!(owner.acquire(1, due).is_ok());
-            }
-        }
-
-        /// Only the latest registered waker fires and drop cancels notification.
-        #[test]
-        fn hedge_alarm_replaces_waker_and_drop_removes_registration() {
-            let now = Instant::now();
-            let due = now + Duration::from_secs(1);
-            let owner = Hedges::new(1, 1);
-            let permit = owner.acquire(1, due).unwrap();
-            let old = Arc::new(Counter::default());
-            let current = Arc::new(Counter::default());
-            assert!(
-                permit
-                    .delay(now, &mut Context::from_waker(&Waker::from(old.clone())))
-                    .is_pending()
-            );
-            assert!(
-                permit
-                    .delay(now, &mut Context::from_waker(&Waker::from(current.clone())))
-                    .is_pending()
-            );
-            owner.poll(now);
-            assert_eq!(current.0.load(Ordering::SeqCst), 0);
-            owner.poll(due);
-            owner.poll(due);
-            assert_eq!(old.0.load(Ordering::SeqCst), 0);
-            assert_eq!(current.0.load(Ordering::SeqCst), 1);
-            assert!(
-                permit
-                    .delay(due, &mut Context::from_waker(Waker::noop()))
-                    .is_ready()
-            );
-            drop(permit);
-            let permit = owner.acquire(1, due).unwrap();
-            assert!(
-                permit
-                    .delay(now, &mut Context::from_waker(&Waker::from(current.clone())))
-                    .is_pending()
-            );
-            drop(permit);
-            owner.poll(due);
-            assert_eq!(current.0.load(Ordering::SeqCst), 1);
-        }
-
-        #[test]
-        fn hedge_permit_drop_releases_waker_outside_lock() {
-            struct ReenterOnDrop {
-                owner: std::sync::Weak<Hedges>,
-                drops: Arc<AtomicUsize>,
-                wakes: Arc<AtomicUsize>,
-            }
-
-            impl Wake for ReenterOnDrop {
-                fn wake(self: Arc<Self>) {
-                    self.wakes.fetch_add(1, Ordering::SeqCst);
-                }
-            }
-
-            impl Drop for ReenterOnDrop {
-                fn drop(&mut self) {
-                    let owner = self.owner.upgrade().unwrap();
-                    let state = owner
-                        .state
-                        .try_lock()
-                        .expect("permit drop must unlock before dropping its waker");
-                    assert!(state.alarms.is_empty());
-                    assert_eq!(state.used, 0);
-                    drop(state);
-                    let now = Instant::now();
-                    owner.poll(now);
-                    let permit = owner.acquire(owner.capacity, now).unwrap();
-                    drop(permit);
-                    self.drops.fetch_add(1, Ordering::SeqCst);
-                }
-            }
-
-            for cost in [0, 7] {
-                let now = Instant::now();
-                let due = now + Duration::from_secs(1);
-                let owner = Hedges::new(1, 7);
-                let permit = owner.acquire(cost, due).unwrap();
-                let drops = Arc::new(AtomicUsize::new(0));
-                let wakes = Arc::new(AtomicUsize::new(0));
-                let waker = Waker::from(Arc::new(ReenterOnDrop {
-                    owner: Arc::downgrade(&owner),
-                    drops: drops.clone(),
-                    wakes: wakes.clone(),
-                }));
-                assert!(
-                    permit
-                        .delay(now, &mut Context::from_waker(&waker))
-                        .is_pending()
-                );
-                drop(waker);
-                assert_eq!(drops.load(Ordering::SeqCst), 0);
-                drop(permit);
-                assert_eq!(drops.load(Ordering::SeqCst), 1);
-                owner.poll(due);
-                assert_eq!(wakes.load(Ordering::SeqCst), 0);
-                assert!(owner.acquire(7, due).is_ok());
-            }
-        }
-    }
-}
-
 /// Adaptive state transitions, generation fencing, and shared ownership contracts.
 #[cfg(test)]
 mod tests {
@@ -1965,7 +1450,6 @@ mod tests {
         failed.observe(Outcome::PeerFailure);
         stale.observe(Outcome::Verified);
         assert!(!owner.available(&1));
-        assert!(!owner.hedge_available(&1));
         drop((stale, failed));
         assert_eq!(owner.state.lock().unwrap().active, 0);
         assert_eq!(*owner.observer.active.lock().unwrap(), 0);
@@ -2149,7 +1633,6 @@ mod tests {
     #[test]
     fn fences_generation_exclusivity() {
         let owner = Adaptive::new(config(), Counts::default(), Instant::now).unwrap();
-        assert!(owner.hedge_available(&1));
         let old = owner.acquire(&1).unwrap();
         let failed = owner.acquire(&1).unwrap();
         failed.observe(Outcome::PeerFailure);
@@ -2231,7 +1714,6 @@ mod tests {
         failed.observe(Outcome::PeerFailure);
         assert_eq!(owner.state.lock().unwrap().peers[&1].limit, 2);
         assert!(!owner.available(&1));
-        assert!(!owner.hedge_available(&1));
         drop(failed);
         drop(fence);
         assert_eq!(*owner.observer.active.lock().unwrap(), 1);
@@ -2506,7 +1988,6 @@ mod tests {
         let one = owner.acquire(&1).unwrap();
         assert!(matches!(owner.acquire(&1), Err(Error::Overloaded)));
         let two = owner.acquire(&2).unwrap();
-        assert!(!owner.hedge_available(&3));
         assert!(matches!(owner.acquire(&3), Err(Error::Overloaded)));
         one.observe(Outcome::Neutral);
         drop((one, two));

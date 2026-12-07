@@ -199,7 +199,7 @@ pub(crate) enum DriverStage {
     DecryptCall,
     /// Serial tag check call, including admission and completion delivery.
     TagCheckCall,
-    /// Composite candidate work, including concurrent hedges and nested validation.
+    /// Composite candidate work, including nested validation.
     CandidateCompositeCall,
     /// Plaintext reservation and bounded reclamation.
     PlaintextReclaim,

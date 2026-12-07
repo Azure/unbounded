@@ -559,14 +559,12 @@ pub(crate) struct CandidateAttempt {
 #[derive(Clone)]
 pub(crate) struct CandidateTrail {
     pub site: CandidateSite,
-    pub hedge_history_unavailable: bool,
     pub recent: Ring<CandidateAttempt, 4>,
 }
 impl Default for CandidateTrail {
     fn default() -> Self {
         Self {
             site: CandidateSite::Resolve,
-            hedge_history_unavailable: false,
             recent: Ring::default(),
         }
     }
@@ -773,7 +771,7 @@ impl Failures {
         let snapshot = self.candidates.snapshot();
         writeln!(
             out,
-            "schema_version=1 total={} retained={} overwritten={} capacity=16 coverage=candidate_operation_final operations=resolve,remaining_copy,origin_miss excluded=standalone_subscribe,hedge_errors origin_miss_trail=predecessors_only trail_capacity=4 trail_unit=events",
+            "schema_version=1 total={} retained={} overwritten={} capacity=16 coverage=candidate_operation_final operations=resolve,remaining_copy,origin_miss excluded=standalone_subscribe origin_miss_trail=predecessors_only trail_capacity=4 trail_unit=events",
             snapshot.total(),
             snapshot.len(),
             snapshot.total().saturating_sub(snapshot.len() as u64)
@@ -792,14 +790,13 @@ impl Failures {
             }
             writeln!(
                 out,
-                " operation={:?} page={} membership={} site={:?} error={:?} budget={:?} hedge_history_unavailable={} omitted={}",
+                " operation={:?} page={} membership={} site={:?} error={:?} budget={:?} omitted={}",
                 record.operation,
                 record.page,
                 record.membership,
                 record.trail.site,
                 f.error,
                 f.detail,
-                record.trail.hedge_history_unavailable,
                 record
                     .trail
                     .recent

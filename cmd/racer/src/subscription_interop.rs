@@ -116,21 +116,6 @@ impl origin::Origin for GeneratedOrigin {
 }
 struct NoPeer;
 impl NoPeer {
-    fn direct_hedge_available(
-        &self,
-        _: &std::sync::Arc<crate::topology::Membership>,
-        _: &racer_wire::control::NodeId,
-    ) -> bool {
-        false
-    }
-    fn request_direct<'a>(
-        &'a self,
-        _: peer::protocol::PeerRequest,
-        _: std::sync::Arc<crate::topology::Membership>,
-        _: &'a RequestScope,
-    ) -> Operation<'a, peer::forwarding::VerifiedResponse> {
-        panic!("single-node fixture must not hedge to a peer")
-    }
     fn request<'a>(
         &'a self,
         _: peer::protocol::PeerRequest,
@@ -299,9 +284,7 @@ impl SubscriptionFixture {
         let peers = peer::Requester::scripted(
             reactor.ctx().clock.clone(),
             Rc::new(NoPeer),
-            NoPeer::direct_hedge_available,
             NoPeer::request,
-            NoPeer::request_direct,
         );
         let drivers = Rc::new(crate::drivers::DriverQueue::new(1024));
         let candidates = Rc::new(CandidatePolicy::new(

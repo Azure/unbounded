@@ -24,16 +24,11 @@ pub enum RouteMode {
     SharedRoute,
     /// The probe owns a partitioned child budget and forwards all of it.
     FundedRoute,
-    /// A pinned single-link direct exchange used by hedging.
-    DirectHedge,
 }
 
-/// Carry-over from a completed hedge, or from a stale-membership retry.
+/// Carry-over from a stale-membership retry.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Continuation {
-    /// The first visited owner was already asked by the hedge primary.
-    pub primary_consumed: bool,
-    pub primary_outcome: Option<ProbeOutcome>,
     /// Every probe uses a bounded, partitioned route.
     pub bounded_routes: bool,
 }
@@ -466,7 +461,6 @@ impl CandidateWalk {
     fn start(&mut self, budget: &AcquisitionBudget) {
         if self.config.rank.is_none()
             && !self.config.continuation.bounded_routes
-            && !self.config.continuation.primary_consumed
             && self.order.get(0).is_some_and(|first| {
                 first > 0 && budget.remaining_attempts() < owner_funding_min(first)
             })
@@ -580,15 +574,6 @@ impl CandidateWalk {
                 && canonical == 0
                 && self.config.page_operation
                 && budget.remaining_attempts() >= left + 2;
-            if continuation.primary_consumed && index == 0 {
-                let outcome = continuation
-                    .primary_outcome
-                    .unwrap_or(ProbeOutcome::Unreachable);
-                self.saw_version |= outcome == ProbeOutcome::VersionUnavailable;
-                self.saw_transient |= transient(outcome);
-                self.index += 1;
-                continue;
-            }
             // With only the sender attempt left, a page Acquire would carry zero remote credits and
             // reject before checking disk/pending copies. Spend the last route on local copies,
             // never new acquisition.
@@ -1042,14 +1027,7 @@ pub fn plan_attempt(budget: &mut AcquisitionBudget, inputs: AttemptInputs) -> Re
     // Share bounds idle fallback. A separate nonrenewable local cap bounds every
     // exchange, even when no alternative is affordable.
     let share = now + (overall - now) / opportunities;
-    let attempt_end = now
-        + inputs
-            .attempt_timeout
-            .min(if inputs.route == RouteMode::DirectHedge {
-                (overall - now) / 3
-            } else {
-                overall - now
-            });
+    let attempt_end = now + inputs.attempt_timeout.min(overall - now);
     let idle = (share - now).min(attempt_end - now);
     let remote_attempts = if inputs.mode == Mode::Acquire {
         let credits = if inputs.route == RouteMode::FundedRoute {
@@ -1081,50 +1059,6 @@ pub fn plan_attempt(budget: &mut AcquisitionBudget, inputs: AttemptInputs) -> Re
         complete_by,
         observation,
     })
-}
-
-/// Whether to hedge before direct-link availability is checked: a reader's
-/// page fill with two distinct owners visited first, and credits to spare.
-fn hedge_eligible(
-    page: bool,
-    owner: bool,
-    owners: &[u32],
-    first: usize,
-    second: usize,
-    budget: &AcquisitionBudget,
-) -> bool {
-    page && !owner
-        && owners.len() >= 2
-        && first == 0
-        && owners[first] != owners[second]
-        && budget.remaining_attempts() >= 3 + owner_funding_min(second)
-}
-
-/// Split the hedge's pinned direct budgets: (secondary, primary).
-pub fn hedge_budgets(
-    budget: &mut AcquisitionBudget,
-) -> Result<(AcquisitionBudget, AcquisitionBudget)> {
-    let secondary = budget.partition(1)?;
-    let primary = budget.partition(2)?;
-    Ok((secondary, primary))
-}
-
-/// Hedge race errors that fall back to the serial walk.
-pub fn hedge_fallback(error: Error) -> bool {
-    matches!(
-        error,
-        Error::Unavailable
-            | Error::Io
-            | Error::Os(_)
-            | Error::Overloaded
-            | Error::FlightFull
-            | Error::CorruptRecord
-            | Error::MissingKey
-            | Error::InvalidRequest
-            | Error::HeaderTooLarge
-            | Error::Unauthorized
-            | Error::Internal
-    )
 }
 
 #[cfg(test)]
@@ -1176,8 +1110,6 @@ pub const DEMOTED: usize = topology::RETAINED_DEPTH - topology::REPLICAS;
 #[derive(Clone, Copy, Debug)]
 pub struct FillConfig {
     pub operation: OperationKind,
-    /// The fill races a hedge before its first walk (plaintext page fills).
-    pub hedge: bool,
     /// Stop after the walk: a copy is [`Action::Done`], origin authority is
     /// [`Action::Origin`], with no origin, remaining-copy or publish steps.
     pub walk_only: bool,
@@ -1244,22 +1176,6 @@ impl Ranked {
     }
 }
 
-/// How a speculative hedge ended ([`Event::Hedge`]).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum HedgeEnd {
-    /// Not raced (disabled, ineligible, or not admitted).
-    NotStarted,
-    /// A contender returned a validated page.
-    Won,
-    /// Neither won: whether a contender was stale, the primary's outcome,
-    /// and the terminal error, if any.
-    Lost {
-        stale: bool,
-        primary: Option<ProbeOutcome>,
-        error: Option<Error>,
-    },
-}
-
 /// A peer's answer to [`Action::Probe`], before payload validation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Reply {
@@ -1292,7 +1208,6 @@ pub enum Event<'a> {
         hints: &'a [u32],
         rank0: Rank0State,
     },
-    Hedge(HedgeEnd),
     Reply(Reply),
     /// [`Action::Validate`]: `Ok(None)` for a usable copy.
     Validated(Result<Option<ProbeOutcome>, Error>),
@@ -1324,12 +1239,6 @@ pub enum Action {
     },
     /// Answer [`Event::Hints`].
     Hints,
-    /// Race a hedge if enabled, `eligible`, and admitted.
-    Hedge {
-        eligible: bool,
-        first: usize,
-        second: usize,
-    },
     /// Report the newest adopted membership; answer [`Event::Membership`].
     Refresh,
     /// Send to [`Fill::dest`] with [`Fill::request_budget`].
@@ -1444,11 +1353,7 @@ enum Walking {
 /// Sans-IO state of one read's acquisition ([`Action`], [`Event`]).
 pub struct Fill {
     config: FillConfig,
-    /// The plan still races a hedge before the first walk.
-    hedge: bool,
     ranking: Ranking,
-    /// The pending [`Action::Refresh`] follows a lost hedge, not a probe.
-    hedge_refresh: bool,
     /// The walked ranking. Public fields are read-only to callers.
     pub version: u64,
     pub owners: ArrayVec<u32, MAX_HANDOFF>,
@@ -1500,9 +1405,7 @@ impl Fill {
     pub fn new(config: FillConfig) -> Self {
         Self {
             config,
-            hedge: config.hedge && !config.walk_only,
             ranking: Ranking::Current,
-            hedge_refresh: false,
             version: 0,
             owners: ArrayVec::new(),
             rank: None,
@@ -1669,39 +1572,7 @@ impl Fill {
                     }
                 }
                 self.rank0 = rank0;
-                self.walk_or_hedge(budget)
-            }
-            Event::Hedge(end) => {
-                self.hedge = false;
-                match end {
-                    HedgeEnd::NotStarted => self.start_walk(budget),
-                    HedgeEnd::Won => Ok(self.walked(Source::Hedge)),
-                    HedgeEnd::Lost {
-                        stale,
-                        primary,
-                        error,
-                    } => {
-                        if let Some(error) = error
-                            && !hedge_fallback(error)
-                        {
-                            return Err(error);
-                        }
-                        // The lost race is evidence about the peers it asked.
-                        self.other = self.other.saturating_add(1);
-                        self.continuation = Continuation {
-                            primary_consumed: !stale,
-                            primary_outcome: (!stale)
-                                .then(|| primary.unwrap_or(ProbeOutcome::Unreachable)),
-                            bounded_routes: true,
-                        };
-                        if stale {
-                            // Refresh, or walk this epoch with bounded routes.
-                            self.hedge_refresh = true;
-                            return Ok(Action::Refresh);
-                        }
-                        self.start_walk(budget)
-                    }
-                }
+                self.start_walk(budget)
             }
             Event::Reply(reply) => self.reply(reply, budget),
             Event::Validated(result) => match result {
@@ -1820,31 +1691,7 @@ impl Fill {
         if self.rank.is_some() && self.page() {
             return Ok(Action::Hints);
         }
-        self.walk_or_hedge(budget)
-    }
-
-    fn walk_or_hedge(&mut self, budget: &mut AcquisitionBudget) -> Result<Action> {
-        if !self.hedge {
-            return self.start_walk(budget);
-        }
-        // The hedge asks the walk's first two owners, so `primary_consumed`
-        // skips exactly that owner.
-        let (first, second) = (
-            self.order.get(0).unwrap_or(0),
-            self.order.get(1).unwrap_or(0),
-        );
-        Ok(Action::Hedge {
-            eligible: hedge_eligible(
-                self.page(),
-                self.rank.is_some(),
-                &self.owners,
-                first,
-                second,
-                budget,
-            ),
-            first,
-            second,
-        })
+        self.start_walk(budget)
     }
 
     fn start_walk(&mut self, budget: &mut AcquisitionBudget) -> Result<Action> {
@@ -1940,10 +1787,7 @@ impl Fill {
                     // A handoff target or a predecessor asked under the
                     // previous membership never refreshes.
                     ResponseKind::StaleMembership if no_refresh => Outcome::StaleMembership,
-                    ResponseKind::StaleMembership => {
-                        self.hedge_refresh = false;
-                        return Ok(Action::Refresh);
-                    }
+                    ResponseKind::StaleMembership => return Ok(Action::Refresh),
                     // Rank 0 itself answered that its own acquisition failed: leave the next
                     // attempt to it.
                     ResponseKind::Unavailable if signed && self.out.rank0_probe => Outcome::Failed,
@@ -2141,29 +1985,18 @@ impl Fill {
         let action = match stale_action(self.retried, self.version, latest) {
             Ok(action) => action,
             Err(error) => {
-                if !self.hedge_refresh {
-                    self.pending();
-                    self.out.outcome = Some(Err(error));
-                }
+                self.pending();
+                self.out.outcome = Some(Err(error));
                 return Err(error);
             }
         };
         let latest = latest.unwrap_or_default();
-        match (self.hedge_refresh, action) {
-            (true, StaleAction::Refresh) => {
-                self.note(Notes::REFRESH);
-                self.retried = true;
-                Ok(self.rank_next(Ranking::Current, Some(latest)))
-            }
-            (true, StaleAction::Skip) => {
-                self.note(Notes::STALE_SKIP);
-                self.start_walk(budget)
-            }
-            (false, StaleAction::Refresh) => {
+        match action {
+            StaleAction::Refresh => {
                 self.latest = latest;
                 self.complete(Outcome::StaleMembership, budget)
             }
-            (false, StaleAction::Skip) => {
+            StaleAction::Skip => {
                 let owner = self.rank.is_some();
                 // Fall back to version - 1 once, ranking it first: a node that owns the page there
                 // may not walk it, and keeps its wait.

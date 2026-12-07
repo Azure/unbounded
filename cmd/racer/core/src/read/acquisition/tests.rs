@@ -14,15 +14,14 @@ struct Harness {
 }
 
 impl Harness {
-    fn new(hedge: bool) -> Self {
-        Self::with(hedge, true, 8)
+    fn new() -> Self {
+        Self::with(true, 8)
     }
 
-    fn with(hedge: bool, stale_wait: bool, attempts: u32) -> Self {
+    fn with(stale_wait: bool, attempts: u32) -> Self {
         let now = Instant::now();
         let config = FillConfig {
             operation: OperationKind::Page,
-            hedge,
             walk_only: false,
             scope: now + Duration::from_secs(60),
             stale_wait,
@@ -95,7 +94,6 @@ fn kind(effect: &Fx) -> &'static str {
     match effect {
         Effect::Io(Io::Rank { .. }) => "Rank",
         Effect::Io(Io::Hints { .. }) => "Hints",
-        Effect::Io(Io::Hedge { .. }) => "Hedge",
         Effect::Io(Io::Refresh { .. }) => "Refresh",
         Effect::Io(Io::Send { .. }) => "Send",
         Effect::Io(Io::Validate { .. }) => "Validate",
@@ -133,10 +131,10 @@ fn owner_to_hints(h: &mut Harness, rank: usize) {
 
 #[test]
 fn split_separates_io_from_what_the_owner_consumes() {
-    let mut h = Harness::new(true);
+    let mut h = Harness::new();
     let done = h.act(Input::Start { local_hit: true }).remove(0);
     assert!(matches!(done.split(), Err(Terminal::Done(_))));
-    let mut h = Harness::new(true);
+    let mut h = Harness::new();
     let first = start(&mut h).remove(0);
     let io = first.clone().split().expect("a walk starts with I/O");
     assert_eq!(kind(&first), "Rank");
@@ -145,7 +143,7 @@ fn split_separates_io_from_what_the_owner_consumes() {
 
 #[test]
 fn local_hit_is_done_without_effects() {
-    let mut h = Harness::new(true);
+    let mut h = Harness::new();
     let effects = h.act(Input::Start { local_hit: true });
     assert!(matches!(
         &effects[..],
@@ -159,7 +157,7 @@ fn local_hit_is_done_without_effects() {
 
 #[test]
 fn first_ranking_verifies_the_callers_ranking() {
-    let mut h = Harness::new(false);
+    let mut h = Harness::new();
     let effects = start(&mut h);
     assert!(matches!(
         &effects[..],
@@ -172,55 +170,8 @@ fn first_ranking_verifies_the_callers_ranking() {
 }
 
 #[test]
-fn hedge_won_publishes_the_held_copy() {
-    let mut h = Harness::new(true);
-    start(&mut h);
-    let effects = h.ranked(5, None, "r5");
-    assert!(matches!(
-        effects[..],
-        [Effect::Io(Io::Hedge {
-            eligible: true,
-            first: 0,
-            second: 1,
-            ..
-        })]
-    ));
-    let id = h.id();
-    let effects = h.act(Input::Hedged {
-        id,
-        end: HedgeEnd::Won,
-        copy: true,
-    });
-    assert!(matches!(
-        effects[..],
-        [Effect::Io(Io::Publish {
-            source: Source::Hedge,
-            ..
-        })]
-    ));
-    let id = h.id();
-    h.act(Input::Published { id, result: Ok(()) });
-    assert_eq!(h.done().result, Ok(Source::Hedge));
-}
-
-#[test]
-fn a_win_without_a_held_copy_is_internal() {
-    let mut h = Harness::new(true);
-    start(&mut h);
-    h.ranked(5, None, "r5");
-    let id = h.id();
-    let effects = h.act(Input::Hedged {
-        id,
-        end: HedgeEnd::Won,
-        copy: false,
-    });
-    assert_eq!(kinds(&effects), ["Done"]);
-    assert_eq!(h.done().result, Err(Error::Internal));
-}
-
-#[test]
 fn reader_probe_validates_and_publishes_a_peer_copy() {
-    let mut h = Harness::new(false);
+    let mut h = Harness::new();
     start(&mut h);
     let effects = h.ranked(5, None, "r5");
     assert!(matches!(
@@ -259,7 +210,7 @@ fn reader_probe_validates_and_publishes_a_peer_copy() {
 
 #[test]
 fn an_answer_without_its_payload_fails_validation() {
-    let mut h = Harness::new(false);
+    let mut h = Harness::new();
     start(&mut h);
     h.ranked(5, None, "r5");
     let effects = h.reply(page(), None);
@@ -270,7 +221,7 @@ fn an_answer_without_its_payload_fails_validation() {
 
 #[test]
 fn evidence_reports_the_probed_destination() {
-    let mut h = Harness::new(false);
+    let mut h = Harness::new();
     start(&mut h);
     h.ranked(5, None, "r5");
     let id = h.id();
@@ -310,7 +261,7 @@ fn evidence_reports_the_probed_destination() {
 
 #[test]
 fn an_unsent_failure_still_moves_on() {
-    let mut h = Harness::new(false);
+    let mut h = Harness::new();
     start(&mut h);
     h.ranked(5, None, "r5");
     let effects = h.reply(
@@ -326,7 +277,7 @@ fn an_unsent_failure_still_moves_on() {
 
 #[test]
 fn owner_rank0_fetches_from_origin_with_authority() {
-    let mut h = Harness::new(false);
+    let mut h = Harness::new();
     owner_to_hints(&mut h, 0);
     let id = h.id();
     let effects = h.act(Input::Hints {
@@ -363,7 +314,7 @@ fn owner_rank0_fetches_from_origin_with_authority() {
 
 #[test]
 fn origin_failure_is_reported_and_terminal() {
-    let mut h = Harness::new(false);
+    let mut h = Harness::new();
     owner_to_hints(&mut h, 0);
     let id = h.id();
     h.act(Input::Hints {
@@ -388,7 +339,7 @@ fn origin_failure_is_reported_and_terminal() {
 
 #[test]
 fn origin_version_miss_starts_the_remaining_walk_without_a_failure_report() {
-    let mut h = Harness::new(false);
+    let mut h = Harness::new();
     owner_to_hints(&mut h, 0);
     let id = h.id();
     h.act(Input::Hints {
@@ -419,7 +370,7 @@ fn origin_version_miss_starts_the_remaining_walk_without_a_failure_report() {
 
 #[test]
 fn origin_without_budget_fails_before_fetching() {
-    let mut h = Harness::new(false);
+    let mut h = Harness::new();
     owner_to_hints(&mut h, 0);
     let id = h.id();
     // The read's deadline passes while the hints are computed.
@@ -437,7 +388,7 @@ fn origin_without_budget_fails_before_fetching() {
 
 #[test]
 fn origin_without_attempts_fails_before_fetching() {
-    let mut h = Harness::with(false, true, 0);
+    let mut h = Harness::with(true, 0);
     owner_to_hints(&mut h, 0);
     let id = h.id();
     let effects = h.act(Input::Hints {
@@ -452,11 +403,10 @@ fn origin_without_attempts_fails_before_fetching() {
 
 #[test]
 fn a_walk_only_origin_leaves_the_attempt_to_its_caller() {
-    let mut h = Harness::with(false, true, 0);
+    let mut h = Harness::with(true, 0);
     h.acq = PageAcquisition::new(
         FillConfig {
             operation: OperationKind::Page,
-            hedge: false,
             walk_only: true,
             scope: h.now + Duration::from_secs(60),
             stale_wait: true,
@@ -477,14 +427,14 @@ fn a_walk_only_origin_leaves_the_attempt_to_its_caller() {
 
 #[test]
 fn done_carries_the_final_notes() {
-    let mut h = Harness::new(false);
+    let mut h = Harness::new();
     exhaust(&mut h);
     assert_ne!(h.done().notes & Notes::EXHAUSTED, 0);
 }
 
 #[test]
 fn successors_become_a_granted_batch() {
-    let mut h = Harness::new(false);
+    let mut h = Harness::new();
     owner_to_hints(&mut h, 0);
     let id = h.id();
     let effects = h.act(Input::Hints {
@@ -511,7 +461,7 @@ fn successors_become_a_granted_batch() {
 
 #[test]
 fn a_failed_batch_aborts() {
-    let mut h = Harness::new(false);
+    let mut h = Harness::new();
     owner_to_hints(&mut h, 0);
     let id = h.id();
     h.act(Input::Hints {
@@ -536,7 +486,7 @@ fn stale_answer() -> Reply {
 
 #[test]
 fn refresh_ranks_the_adopted_membership() {
-    let mut h = Harness::new(false);
+    let mut h = Harness::new();
     start(&mut h);
     h.ranked(5, None, "r5");
     let effects = h.reply(stale_answer(), None);
@@ -568,7 +518,7 @@ fn refresh_ranks_the_adopted_membership() {
 
 #[test]
 fn a_failed_refresh_aborts() {
-    let mut h = Harness::new(false);
+    let mut h = Harness::new();
     start(&mut h);
     h.ranked(5, None, "r5");
     h.reply(stale_answer(), None);
@@ -583,7 +533,7 @@ fn a_failed_refresh_aborts() {
 
 #[test]
 fn fallback_walks_the_previous_membership_and_swaps_rankings() {
-    let mut h = Harness::new(false);
+    let mut h = Harness::new();
     start(&mut h);
     h.ranked(5, None, "r5");
     h.reply(stale_answer(), None);
@@ -610,7 +560,7 @@ fn fallback_walks_the_previous_membership_and_swaps_rankings() {
 }
 
 fn sleeping() -> Harness {
-    let mut h = Harness::new(false);
+    let mut h = Harness::new();
     start(&mut h);
     h.ranked(5, None, "r5");
     h.reply(stale_answer(), None);
@@ -643,7 +593,7 @@ fn a_stale_wait_sleeps_and_a_failed_sleep_is_terminal() {
 
 #[test]
 fn an_elapsed_wait_probes_again() {
-    let mut h = Harness::new(false);
+    let mut h = Harness::new();
     start(&mut h);
     h.ranked(5, None, "r5");
     h.reply(stale_answer(), None);
@@ -678,7 +628,7 @@ fn exhaust(h: &mut Harness) {
 
 #[test]
 fn an_exhausted_walk_is_unavailable() {
-    let mut h = Harness::new(false);
+    let mut h = Harness::new();
     exhaust(&mut h);
     let done = h.done();
     assert_eq!(done.result, Err(Error::Unavailable));
@@ -688,7 +638,7 @@ fn an_exhausted_walk_is_unavailable() {
 
 #[test]
 fn an_exhausted_walk_past_its_deadline_reports_the_deadline() {
-    let mut h = Harness::new(false);
+    let mut h = Harness::new();
     start(&mut h);
     h.ranked(5, None, "r5");
     let failed = Reply::Failed {
@@ -705,7 +655,7 @@ fn an_exhausted_walk_past_its_deadline_reports_the_deadline() {
 
 #[test]
 fn cancel_ends_an_outstanding_send_and_late_replies_are_stale() {
-    let mut h = Harness::new(false);
+    let mut h = Harness::new();
     start(&mut h);
     h.ranked(5, None, "r5");
     let id = h.id();
@@ -730,7 +680,7 @@ fn cancel_ends_an_outstanding_send_and_late_replies_are_stale() {
 
 #[test]
 fn mismatched_ids_and_kinds_are_refused_without_a_state_change() {
-    let mut h = Harness::new(false);
+    let mut h = Harness::new();
     start(&mut h);
     let id = h.id();
     let mut out = Vec::new();
@@ -778,7 +728,7 @@ fn mismatched_ids_and_kinds_are_refused_without_a_state_change() {
 
 #[test]
 fn empty_or_missing_rankings_are_incompatible_or_internal() {
-    let mut h = Harness::new(false);
+    let mut h = Harness::new();
     start(&mut h);
     let id = h.id();
     h.act(Input::Ranked {
@@ -791,7 +741,7 @@ fn empty_or_missing_rankings_are_incompatible_or_internal() {
     });
     assert_eq!(h.done().result, Err(Error::IncompatibleMembership));
 
-    let mut h = Harness::new(false);
+    let mut h = Harness::new();
     start(&mut h);
     let id = h.id();
     h.act(Input::Ranked {
@@ -807,7 +757,7 @@ fn empty_or_missing_rankings_are_incompatible_or_internal() {
 
 #[test]
 fn previous_ranking_keeps_the_recent_membership() {
-    let mut h = Harness::new(false);
+    let mut h = Harness::new();
     start(&mut h);
     h.ranked(5, Some(0), "r5");
     let id = h.id();
@@ -837,7 +787,7 @@ fn seeded_random_answers_always_terminate() {
         seed
     };
     for _ in 0..500 {
-        let mut h = Harness::new(rand() % 2 == 0);
+        let mut h = Harness::new();
         let mut effects = start(&mut h);
         for _ in 0..200 {
             let Some(effect) = effects.pop() else { break };
@@ -873,15 +823,6 @@ fn seeded_random_answers_always_terminate() {
                     id,
                     hints: if pick % 2 == 0 { vec![] } else { vec![12] },
                     rank0: Rank0State::Unknown,
-                },
-                Effect::Io(Io::Hedge { id, .. }) => Input::Hedged {
-                    id,
-                    end: if pick % 2 == 0 {
-                        HedgeEnd::Won
-                    } else {
-                        HedgeEnd::NotStarted
-                    },
-                    copy: pick % 2 == 0,
                 },
                 Effect::Io(Io::Refresh { id, .. }) => Input::Membership {
                     id,

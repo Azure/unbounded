@@ -15,7 +15,6 @@ enum Reply {
     Miss,
     Unauthorized,
     Stale,
-    VersionUnavailable,
     Deadline,
     Serve,
     Cancel(RequestScope),
@@ -26,14 +25,6 @@ struct ScriptedPeers {
     receiver: RefCell<Option<Rc<crate::read::Coordinator>>>,
 
     admission: Rc<flow_control::Quotas<crate::admission::AdmissionPolicy>>,
-
-    hedge: Cell<bool>,
-
-    primary_polls: Cell<usize>,
-
-    canceled_primary: Cell<bool>,
-
-    advance_primary: RefCell<Option<racer_io::SimClock>>,
 
     env: racer_io::Env,
 
@@ -59,28 +50,7 @@ impl ScriptedPeers {
         self.replies.borrow_mut().push_back((to.clone(), reply));
     }
     fn requester(self: &Rc<Self>) -> Rc<Requester> {
-        Requester::scripted(
-            self.env.ctx.clock.clone(),
-            self.clone(),
-            Self::direct_hedge_available,
-            Self::request,
-            Self::request_direct,
-        )
-    }
-    fn direct_hedge_available(
-        &self,
-        _: &std::sync::Arc<crate::topology::Membership>,
-        _: &NodeId,
-    ) -> bool {
-        self.hedge.get()
-    }
-    fn request_direct<'a>(
-        &'a self,
-        request: PeerRequest,
-        membership: std::sync::Arc<crate::topology::Membership>,
-        scope: &'a RequestScope,
-    ) -> Operation<'a, VerifiedResponse> {
-        self.request(request, membership, scope)
+        Requester::scripted(self.env.ctx.clock.clone(), self.clone(), Self::request)
     }
     fn request<'a>(
         &'a self,
@@ -121,25 +91,6 @@ impl ScriptedPeers {
                 .pop_front()
                 .expect("no repeated source");
             assert_eq!(destination, expected);
-            if self.hedge.get() && self.calls.borrow().len() == 1 {
-                std::future::poll_fn(|cx| {
-                    if scope.check().is_err() {
-                        self.canceled_primary.set(true);
-                        return std::task::Poll::Ready(());
-                    }
-                    if self.primary_polls.get() == 0 {
-                        return std::task::Poll::Ready(());
-                    }
-                    self.primary_polls.set(self.primary_polls.get() - 1);
-                    if let Some(clock) = self.advance_primary.borrow().as_ref() {
-                        clock.advance(Duration::from_secs(1));
-                    }
-                    cx.waker().wake_by_ref();
-                    std::task::Poll::Pending
-                })
-                .await;
-                scope.check()?;
-            }
             let response = match reply {
                 Reply::FencedCopy(copy, accepted, completed) => {
                     // Own the accepted receive buffer until its explicit completion
@@ -232,7 +183,6 @@ impl ScriptedPeers {
                 Reply::Miss => PeerResponse::Miss,
                 Reply::Unauthorized => return Err(Error::Unauthorized),
                 Reply::Stale => PeerResponse::StaleMembership,
-                Reply::VersionUnavailable => PeerResponse::VersionUnavailable,
             };
             let remote = (0..4).find(|i| node(*i) == destination).unwrap();
             let (signed, binding) = self.signing[self.local].sign_request(request)?;
@@ -274,10 +224,6 @@ fn install_peers(
         env: env.clone(),
         receiver: RefCell::new(None),
         admission: f.fill.dependencies.admission.clone(),
-        hedge: Cell::new(false),
-        primary_polls: Cell::new(0),
-        canceled_primary: Cell::new(false),
-        advance_primary: RefCell::new(None),
         local: (0..4).find(|i| node(*i) == local).unwrap(),
         signing: network(env, 4).into_iter().map(Forwarding::new).collect(),
         replies: RefCell::new(VecDeque::new()),
@@ -290,13 +236,7 @@ fn install_peers(
     dependencies.candidates = Rc::new(CandidatePolicy::new(
         local,
         placement,
-        Requester::scripted(
-            env.ctx.clock.clone(),
-            peers.clone(),
-            ScriptedPeers::direct_hedge_available,
-            ScriptedPeers::request,
-            ScriptedPeers::request_direct,
-        ),
+        Requester::scripted(env.ctx.clock.clone(), peers.clone(), ScriptedPeers::request),
         dependencies.credentials.clone(),
         Arc::new(crate::control::cell::PublicationCell::new(
             crate::control::Snapshot::retention(2),
@@ -978,169 +918,6 @@ fn open_subscription_selects_no_peers_after_switching_to_passthrough_local() {
     endpoint.uninstall().unwrap();
 }
 
-#[test]
-fn hedged_plaintext_validates_aead_and_preserves_singleflight_and_original_credits() {
-    let env = racer_io::Env::host();
-    for corrupt in [false, true] {
-        let mut f = fixture(&env);
-        let (peers, ordered) = install_peers(&env, &mut f, None);
-        let good = encrypted_copy(&mut f);
-        let alternative = if corrupt {
-            unusable_copy(&f, &good, false)
-        } else {
-            good.clone()
-        };
-        peers.replies.borrow_mut().extend([
-            (ordered[0].clone(), Reply::Copy(good.clone())),
-            (ordered[1].clone(), Reply::Copy(alternative)),
-        ]);
-        peers.primary_polls.set(40);
-        let metrics = enable_hedge(&env, &mut f, &peers);
-        let mut first_budget = AcquisitionBudget::new(f.scope.deadline.0, 10);
-        let mut second_budget = AcquisitionBudget::new(f.scope.deadline.0, 10);
-        let (first, second) = drive(
-            async {
-                futures::join!(
-                    f.fill.acquire(
-                        f.page.clone(),
-                        f.membership.clone(),
-                        &f.context,
-                        &f.scope,
-                        &mut first_budget
-                    ),
-                    f.fill.acquire(
-                        f.page.clone(),
-                        f.membership.clone(),
-                        &f.context,
-                        &f.scope,
-                        &mut second_budget
-                    )
-                )
-            },
-            &mut f.engine,
-            &f.crypto,
-            f.fill.drivers(),
-        );
-        let first = first.unwrap();
-        let second = second.unwrap();
-        assert_eq!(first.plaintext.bytes(), b"abc");
-        assert_eq!(second.plaintext.bytes(), b"abc");
-        assert_eq!(peers.calls.borrow().len(), 2);
-        assert!(!peers.calls.borrow()[0].1);
-        assert!(peers.calls.borrow()[1].1);
-        assert_eq!(metrics.count(Event::PageHedgeStarted), 1);
-        assert_eq!(metrics.count(Event::PageHedgeWon), u64::from(!corrupt));
-        assert_eq!(peers.canceled_primary.get(), !corrupt);
-        assert_eq!(first_budget.deadline(), f.scope.deadline.0);
-        assert_eq!(
-            first_budget.remaining_attempts() + second_budget.remaining_attempts(),
-            17
-        );
-        assert!(
-            peers
-                .calls
-                .borrow()
-                .iter()
-                .all(|call| call.4 == f.scope.deadline.0)
-        );
-        // The hedge itself is not a sighting; the two independent logical
-        // followers qualify second-sight persistence of the verified winner.
-        assert_published(&f, &first, true);
-        assert_eq!(
-            f.fill
-                .dependencies
-                .writer
-                .retention()
-                .snapshot()
-                .observations,
-            2
-        );
-    }
-}
-
-#[test]
-fn hedge_suppresses_without_independent_route_credits_or_local_memory() {
-    let env = racer_io::Env::host();
-    let drivers = Rc::new(crate::drivers::DriverQueue::new(1024));
-    for reason in ["route", "credits", "memory", "slots"] {
-        let mut f = fixture(&env);
-        let (peers, ordered) = install_peers(&env, &mut f, None);
-        peers.hedge.set(reason != "route");
-        let metrics = crate::telemetry::Metrics::default();
-        let hedges = crate::read::candidates::Hedges::new(
-            crate::read::candidates::HedgeConfig {
-                delay: Duration::from_millis(1),
-                slots: 1,
-                bytes: crate::read::candidates::DUPLICATE_BYTES,
-            },
-            metrics.clone(),
-            racer_io::Clock::host(),
-        )
-        .unwrap();
-        let _slot =
-            (reason == "slots").then(|| hedges.acquire(crate::model::PAGE_BYTES as usize).unwrap());
-        let mut deps = f.fill.dependencies.clone();
-        deps.candidates = Rc::new(
-            CandidatePolicy::new(
-                node(peers.local),
-                Rc::new(Placement::new(16)),
-                peers.requester(),
-                deps.credentials.clone(),
-                Arc::new(crate::control::cell::PublicationCell::new(
-                    crate::control::Snapshot::retention(2),
-                )),
-                racer_io::WorkerCtx::host(),
-                drivers.clone(),
-            )
-            .with_hedges(hedges),
-        );
-        f.fill = Fill::new(deps);
-        let admission = &f.fill.dependencies.admission;
-        let _pressure = (reason == "memory").then(|| {
-            admission
-                .reserve(
-                    None,
-                    ResourceClass::Plaintext,
-                    admission.limit(ResourceClass::Plaintext),
-                )
-                .unwrap()
-        });
-        let mut budget =
-            AcquisitionBudget::new(f.scope.deadline.0, if reason == "credits" { 5 } else { 10 });
-        let before = (budget.remaining_attempts(), budget.deadline());
-        let candidates = crate::topology::Candidates {
-            membership: f.membership.clone(),
-            ordered,
-        };
-        let operation = PeerOperation::Page {
-            page: f.page.clone(),
-            mode: FetchMode::Acquire,
-        };
-        // racer-core finds five attempts too few to hedge
-        // (`walk::tests::hedge_rules`).
-        let eligible = reason != "credits";
-        let result = futures::executor::block_on(f.fill.dependencies.candidates.hedge_page(
-            &candidates,
-            (0, 1, eligible),
-            &f.context,
-            &operation,
-            &f.scope,
-            &mut budget,
-            admission,
-            f.fill.page_plaintext_bytes().unwrap(),
-            |_, _| Box::pin(async { panic!("suppressed hedge validation") }),
-        ));
-        assert!(matches!(
-            result,
-            Ok((None, racer_core::read::walk::HedgeEnd::NotStarted))
-        ));
-        assert_eq!(before, (budget.remaining_attempts(), budget.deadline()));
-        assert!(peers.calls.borrow().is_empty());
-        assert_eq!(metrics.count(Event::PageHedgeSuppressed), 1);
-        assert_eq!(metrics.count(Event::PageHedgeStarted), 0);
-    }
-}
-
 fn encrypted_copy(f: &mut Fixture) -> CiphertextCopy {
     let admission = &f.fill.dependencies.admission;
     let plaintext = admission
@@ -1415,214 +1192,6 @@ fn known_copy_full_page_still_requires_full_plaintext_admission() {
     assert_eq!(reservation.amount(), PAGE_BYTES as usize);
 }
 
-fn enable_hedge(
-    env: &racer_io::Env,
-    f: &mut Fixture,
-    peers: &Rc<ScriptedPeers>,
-) -> crate::telemetry::Metrics {
-    peers.hedge.set(true);
-    let metrics = crate::telemetry::Metrics::default();
-    let hedges = crate::read::candidates::Hedges::new(
-        crate::read::candidates::HedgeConfig {
-            delay: Duration::from_nanos(1),
-            slots: 1,
-            bytes: crate::read::candidates::DUPLICATE_BYTES,
-        },
-        metrics.clone(),
-        env.ctx.clock.clone(),
-    )
-    .unwrap();
-    let mut deps = f.fill.dependencies.clone();
-    deps.candidates = Rc::new(
-        CandidatePolicy::new(
-            node(peers.local),
-            Rc::new(Placement::new(16)),
-            peers.requester(),
-            deps.credentials.clone(),
-            Arc::new(crate::control::cell::PublicationCell::new(
-                crate::control::Snapshot::retention(2),
-            )),
-            env.ctx.clone(),
-            deps.candidates.drivers().clone(),
-        )
-        .with_hedges(hedges),
-    );
-    f.fill = Fill::new(deps);
-    metrics
-}
-
-#[test]
-fn hedge_stalled_primary_copy_miss_keeps_time_and_credits_for_later_acquire() {
-    for third in [false, true] {
-        let clock = racer_io::SimClock::new(920);
-        let sim_env = clock.ctx(0);
-        let env = racer_io::Env::new(racer_io::Driver::Uring, sim_env.clone());
-        let sim_ctx = sim_env.clone();
-        let mut f = fixture(&env);
-        f.scope = RequestScope::on(
-            &sim_ctx.clock,
-            f.scope.request,
-            sim_ctx.clock.now() + Duration::from_secs(30),
-        )
-        .unwrap();
-        let (peers, ordered) = install_peers(&env, &mut f, None);
-        let good = encrypted_copy(&mut f);
-        let metrics = enable_hedge(&env, &mut f, &peers);
-        peers.primary_polls.set(100);
-        *peers.advance_primary.borrow_mut() = Some(clock.clone());
-        peers.replies.borrow_mut().extend([
-            (ordered[0].clone(), Reply::Miss),
-            (ordered[1].clone(), Reply::Miss),
-            (
-                ordered[1].clone(),
-                if third {
-                    Reply::Miss
-                } else {
-                    Reply::Copy(good.clone())
-                },
-            ),
-        ]);
-        if third {
-            peers.reply(&ordered[2], Reply::Copy(good));
-        }
-        let start = sim_ctx.clock.now();
-        let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 10);
-        let result = acquire(&mut f, &mut budget).unwrap();
-        assert_eq!(result.plaintext.bytes(), b"abc");
-        assert!(peers.canceled_primary.get());
-        assert!(sim_ctx.clock.now() < f.scope.deadline.0);
-        assert!(sim_ctx.clock.now().duration_since(start) <= Duration::from_secs(12));
-        let calls = peers.calls.borrow();
-        assert_eq!(calls.len(), if third { 4 } else { 3 });
-        assert!(calls[1].1);
-        assert!(!calls[2].1);
-        assert!(
-            calls[2..].iter().all(|c| c.2 >= 1),
-            "later Acquire keeps origin-attempt capacity"
-        );
-        assert!(calls.iter().all(|c| c.4 == f.scope.deadline.0));
-        assert_eq!(metrics.count(Event::PageHedgeStarted), 1);
-    }
-}
-
-#[test]
-fn hedge_stale_membership_refreshes_once_without_fresh_credits() {
-    let env = racer_io::Env::host();
-    let drivers = Rc::new(crate::drivers::DriverQueue::new(1024));
-    for stale_again in [false, true] {
-        for secondary_stale in [false, true] {
-            let mut f = fixture(&env);
-            let (peers, ordered) = install_peers(&env, &mut f, None);
-            let good = encrypted_copy(&mut f);
-            let metrics = enable_hedge(&env, &mut f, &peers);
-            let latest = Arc::new(
-                Membership::validate(
-                    racer_wire::control::MembershipVersion(2),
-                    f.membership.members().to_vec(),
-                )
-                .unwrap(),
-            );
-            let mut deps = f.fill.dependencies.clone();
-            deps.candidates = Rc::new(
-                CandidatePolicy::new(
-                    node(peers.local),
-                    Rc::new(Placement::new(16)),
-                    peers.requester(),
-                    deps.credentials.clone(),
-                    crate::test_support::published_membership(latest.clone()),
-                    racer_io::WorkerCtx::host(),
-                    drivers.clone(),
-                )
-                .with_hedges(deps.candidates.hedge_owner().unwrap().clone()),
-            );
-            f.fill = Fill::new(deps);
-            let next = f
-                .fill
-                .dependencies
-                .candidates
-                .candidates(latest, &f.context.object, f.page.number)
-                .ordered;
-            if secondary_stale {
-                peers.primary_polls.set(40);
-                peers.replies.borrow_mut().extend([
-                    (ordered[0].clone(), Reply::Miss),
-                    (ordered[1].clone(), Reply::Stale),
-                ]);
-            } else {
-                peers.reply(&ordered[0], Reply::Stale);
-            }
-            if stale_again {
-                // A second stale answer after the one refresh
-                // skips that owner and tries the next one.
-                peers.replies.borrow_mut().extend([
-                    (next[0].clone(), Reply::Stale),
-                    (next[1].clone(), Reply::Copy(good)),
-                ]);
-            } else {
-                peers.reply(&next[0], Reply::Copy(good));
-            }
-            let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 10);
-            let result = acquire(&mut f, &mut budget);
-            assert_eq!(result.unwrap().plaintext.bytes(), b"abc");
-            assert_eq!(
-                peers.calls.borrow().len(),
-                usize::from(secondary_stale) + usize::from(stale_again) + 2
-            );
-            assert!(budget.remaining_attempts() < 10);
-            assert_eq!(budget.deadline(), f.scope.deadline.0);
-            assert_eq!(
-                metrics.count(Event::PageHedgeStarted),
-                u64::from(secondary_stale)
-            );
-        }
-    }
-}
-
-#[test]
-fn hedge_continuation_preserves_version_failure_and_never_restarts_consumed_primary() {
-    let env = racer_io::Env::host();
-    let mut f = fixture(&env);
-    let (peers, ordered) = install_peers(&env, &mut f, None);
-    let metrics = enable_hedge(&env, &mut f, &peers);
-    peers.replies.borrow_mut().extend(
-        ordered
-            .iter()
-            .cloned()
-            .map(|node| (node, Reply::VersionUnavailable)),
-    );
-    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 10);
-    assert!(matches!(
-        acquire(&mut f, &mut budget),
-        Err(Error::VersionUnavailable)
-    ));
-    assert_eq!(peers.calls.borrow().len(), 3);
-    assert_eq!(metrics.count(Event::PageHedgeStarted), 0);
-    assert_eq!(budget.deadline(), f.scope.deadline.0);
-}
-
-#[test]
-fn hedge_default_budget_never_sends_underfunded_second_cold_fallback() {
-    let env = racer_io::Env::host();
-    let mut f = fixture(&env);
-    let (peers, ordered) = install_peers(&env, &mut f, None);
-    let metrics = enable_hedge(&env, &mut f, &peers);
-    peers.primary_polls.set(40);
-    peers.replies.borrow_mut().extend([
-        (ordered[0].clone(), Reply::Miss),
-        (ordered[1].clone(), Reply::Miss),
-        (ordered[1].clone(), Reply::Miss),
-    ]);
-    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8);
-    assert!(matches!(
-        acquire(&mut f, &mut budget),
-        Err(Error::Unavailable)
-    ));
-    assert_eq!(peers.calls.borrow().len(), 3);
-    assert_eq!(metrics.count(Event::PageHedgeStarted), 1);
-    assert_eq!(budget.remaining_attempts(), 2);
-    assert_eq!(budget.deadline(), f.scope.deadline.0);
-}
-
 /// In-process peer mesh recording source, destination, and route budgets.
 struct Mesh {
     signing: Vec<Forwarding>,
@@ -1642,21 +1211,6 @@ struct Peer {
     local: usize,
 }
 impl Peer {
-    fn direct_hedge_available(
-        &self,
-        _: &std::sync::Arc<crate::topology::Membership>,
-        _: &NodeId,
-    ) -> bool {
-        true
-    }
-    fn request_direct<'a>(
-        &'a self,
-        r: PeerRequest,
-        m: std::sync::Arc<crate::topology::Membership>,
-        s: &'a RequestScope,
-    ) -> Operation<'a, VerifiedResponse> {
-        self.request(r, m, s)
-    }
     fn request<'a>(
         &'a self,
         request: PeerRequest,
@@ -1741,11 +1295,10 @@ impl Peer {
 }
 
 #[test]
-fn hedge_cold_backup_coordinators_probe_predecessors_then_reach_origin_with_original_budget() {
+fn cold_backup_coordinators_probe_predecessors_then_reach_origin_with_original_budget() {
     let env = racer_io::Env::host();
     let drivers = Rc::new(crate::drivers::DriverQueue::new(1024));
     for target_rank in [1usize, 2] {
-        let hedge_metrics = crate::telemetry::Metrics::default();
         let mut fixtures: Vec<_> = (0..4).map(|_| fixture(&env)).collect();
         let (_, ordered) = install_peers(&env, &mut fixtures[0], None);
         let membership = fixtures[0].membership.clone();
@@ -1768,16 +1321,10 @@ fn hedge_cold_backup_coordinators_probe_predecessors_then_reach_origin_with_orig
                 mesh: mesh.clone(),
                 local: i,
             });
-            let mut policy = CandidatePolicy::new(
+            let policy = CandidatePolicy::new(
                 node(i),
                 Rc::new(Placement::new(16)),
-                Requester::scripted(
-                    env.ctx.clock.clone(),
-                    peers.clone(),
-                    Peer::direct_hedge_available,
-                    Peer::request,
-                    Peer::request_direct,
-                ),
+                Requester::scripted(env.ctx.clock.clone(), peers.clone(), Peer::request),
                 f.fill.dependencies.credentials.clone(),
                 Arc::new(crate::control::cell::PublicationCell::new(
                     crate::control::Snapshot::retention(2),
@@ -1785,20 +1332,6 @@ fn hedge_cold_backup_coordinators_probe_predecessors_then_reach_origin_with_orig
                 racer_io::WorkerCtx::host(),
                 drivers.clone(),
             );
-            if i == source {
-                policy = policy.with_hedges(
-                    crate::read::candidates::Hedges::new(
-                        crate::read::candidates::HedgeConfig {
-                            slots: 1,
-                            delay: Duration::from_nanos(1),
-                            bytes: crate::read::candidates::DUPLICATE_BYTES,
-                        },
-                        hedge_metrics.clone(),
-                        racer_io::Clock::host(),
-                    )
-                    .unwrap(),
-                );
-            }
             let mut deps = f.fill.dependencies.clone();
             deps.candidates = Rc::new(policy);
             f.fill = Fill::new(deps);
@@ -1818,7 +1351,7 @@ fn hedge_cold_backup_coordinators_probe_predecessors_then_reach_origin_with_orig
             endpoints.push(endpoint);
             mesh.nodes.borrow_mut().push(coordinator);
         }
-        let attempts = if target_rank == 1 { 8 } else { 10 };
+        let attempts = if target_rank == 1 { 8 } else { 20 };
         let mut budget = if target_rank == 1 {
             crate::read::range_stream::client_page_budget_for_test(
                 fixtures[source].scope.deadline.0,
@@ -1872,21 +1405,17 @@ fn hedge_cold_backup_coordinators_probe_predecessors_then_reach_origin_with_orig
         );
         drop(read);
         assert_eq!(fixtures[target].origin.calls.get(), 1);
-        assert_eq!(
-            hedge_metrics.count(Event::PageHedgeStarted),
-            1,
-            "real 8/16 rank1 read launches optional hedge"
-        );
         for (i, f) in fixtures.iter().enumerate() {
             if i != target {
                 assert_eq!(f.origin.calls.get(), 0);
             }
         }
         let calls = mesh.calls.borrow();
+        // The target asks each predecessor once before its origin fetch.
         assert_eq!(
             calls
                 .iter()
-                .filter(|(from, _, copy, _, _)| *from == node(target) && *copy)
+                .filter(|(from, _, _, _, _)| *from == node(target))
                 .count(),
             target_rank
         );
@@ -1896,347 +1425,11 @@ fn hedge_cold_backup_coordinators_probe_predecessors_then_reach_origin_with_orig
                 .any(|(from, to, copy, attempts, _)| *from == node(source)
                     && *to == node(target)
                     && !copy
-                    && *attempts == target_rank as u32 + 1)
+                    && *attempts >= target_rank as u32 + 1)
         );
         assert!(budget.remaining_attempts() <= attempts);
         drop(endpoints);
     }
-}
-
-#[test]
-fn hedge_full_page_exact_plaintext_quotas_suppress_before_spending_serial_credits() {
-    let env = racer_io::Env::host();
-    for pages in [2, 3, 4] {
-        let mut limits = crate::test_support::cluster::config(false).limits;
-        limits.plaintext_bytes = std::num::NonZeroUsize::new(PAGE_BYTES as usize * pages).unwrap();
-        let mut f = fixture_with(&env, PAGE_BYTES, Some(limits));
-        let (peers, ordered) = install_peers(&env, &mut f, None);
-        let plaintext = f
-            .fill
-            .reserve_origin_plaintext(&f.context.object.cache)
-            .unwrap();
-        let ciphertext = f
-            .fill
-            .dependencies
-            .admission
-            .reserve(
-                Some(&f.context.object.cache),
-                ResourceClass::Ciphertext,
-                PAGE_BYTES as usize + 16,
-            )
-            .unwrap();
-        let plaintext = f
-            .fill
-            .dependencies
-            .buffers
-            .plaintext(plaintext, PAGE_BYTES as usize)
-            .unwrap();
-        let (plain, ciphertext) = drive(
-            f.fill.dependencies.crypto.encrypt(
-                f.page.clone(),
-                racer_wire::object::PageSize::DEFAULT,
-                plaintext,
-                ciphertext,
-                &f.scope,
-            ),
-            &mut f.engine,
-            &f.crypto,
-            f.fill.drivers(),
-        )
-        .unwrap();
-        drop(plain);
-        let copy = CiphertextCopy {
-            metadata: f.origin.metadata.clone(),
-            ciphertext,
-        };
-        peers.reply(&ordered[0], Reply::Copy(copy.clone()));
-        let metrics = enable_hedge(&env, &mut f, &peers);
-        if pages == 4 {
-            peers.primary_polls.set(40);
-            peers.reply(&ordered[1], Reply::Copy(copy));
-        }
-        let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 10);
-        let result = acquire(&mut f, &mut budget).unwrap();
-        assert_eq!(result.plaintext.bytes().len(), PAGE_BYTES as usize);
-        assert_eq!(peers.calls.borrow().len(), if pages == 4 { 2 } else { 1 });
-        assert_eq!(
-            metrics.count(Event::PageHedgeStarted),
-            u64::from(pages == 4)
-        );
-        assert_eq!(
-            metrics.count(Event::PageHedgeSuppressed),
-            u64::from(pages != 4)
-        );
-    }
-}
-
-#[test]
-fn hedge_authenticated_metadata_conflict_cannot_win_over_retained_descriptor() {
-    let env = racer_io::Env::host();
-    for content_type in [false, true] {
-        let mut f = fixture_with(&env, PAGE_BYTES + 3, None);
-        let (peers, ordered) = install_peers(&env, &mut f, None);
-        f.page.number = crate::model::PageNumber(1);
-        let mut retained = encrypted_copy(&mut f);
-        retained.metadata.content_type =
-            Some(crate::model::ContentType::parse(b"application/expected").unwrap());
-        f.fill
-            .dependencies
-            .memory
-            .publish_ciphertext(UnverifiedPage {
-                copy: retained.clone(),
-                disk_token: None,
-            })
-            .unwrap();
-        f.page.number = crate::model::PageNumber(0);
-        let plaintext = f
-            .fill
-            .reserve_origin_plaintext(&f.context.object.cache)
-            .unwrap();
-        let ciphertext = f
-            .fill
-            .dependencies
-            .admission
-            .reserve(
-                Some(&f.context.object.cache),
-                ResourceClass::Ciphertext,
-                PAGE_BYTES as usize + 16,
-            )
-            .unwrap();
-        let plaintext = f
-            .fill
-            .dependencies
-            .buffers
-            .plaintext(plaintext, PAGE_BYTES as usize)
-            .unwrap();
-        let (plain, ciphertext) = drive(
-            f.fill.dependencies.crypto.encrypt(
-                f.page.clone(),
-                racer_wire::object::PageSize::DEFAULT,
-                plaintext,
-                ciphertext,
-                &f.scope,
-            ),
-            &mut f.engine,
-            &f.crypto,
-            f.fill.drivers(),
-        )
-        .unwrap();
-        drop(plain);
-        let good = CiphertextCopy {
-            metadata: retained.metadata.clone(),
-            ciphertext,
-        };
-        let mut bad = good.clone();
-        if content_type {
-            bad.metadata.content_type =
-                Some(crate::model::ContentType::parse(b"application/conflict").unwrap());
-        } else {
-            bad.metadata.length += 1;
-        }
-        let metrics = enable_hedge(&env, &mut f, &peers);
-        peers.primary_polls.set(40);
-        peers.replies.borrow_mut().extend([
-            (ordered[0].clone(), Reply::Copy(good)),
-            (ordered[1].clone(), Reply::Copy(bad)),
-        ]);
-        let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 10);
-        let result = acquire(&mut f, &mut budget).unwrap();
-        assert_eq!(result.metadata.length, PAGE_BYTES + 3);
-        assert_eq!(result.metadata.content_type, retained.metadata.content_type);
-        assert_eq!(metrics.count(Event::PageHedgeWon), 0);
-        assert!(!peers.canceled_primary.get());
-        assert_eq!(peers.calls.borrow().len(), 2);
-    }
-}
-
-#[test]
-fn hedge_loser_child_cancels_accepted_crypto_but_waits_for_completion_fence() {
-    let env = racer_io::Env::host();
-    let mut f = fixture(&env);
-    let (peers, ordered) = install_peers(&env, &mut f, None);
-    let good = encrypted_copy(&mut f);
-    let metrics = enable_hedge(&env, &mut f, &peers);
-    peers.replies.borrow_mut().extend([
-        (ordered[0].clone(), Reply::Copy(good.clone())),
-        (ordered[1].clone(), Reply::Copy(good)),
-    ]);
-    let candidates = crate::topology::Candidates {
-        membership: f.membership.clone(),
-        ordered,
-    };
-    let operation = PeerOperation::Page {
-        page: f.page.clone(),
-        mode: FetchMode::Acquire,
-    };
-    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 10);
-    let scopes = RefCell::new(Vec::<RequestScope>::new());
-    let primary_canceled = Cell::new(false);
-    let mut pair = Box::pin(f.fill.dependencies.candidates.hedge_page(
-        &candidates,
-        (0, 1, true),
-        &f.context,
-        &operation,
-        &f.scope,
-        &mut budget,
-        &f.fill.dependencies.admission,
-        f.fill.page_plaintext_bytes().unwrap(),
-        |response, child| {
-            let first = scopes.borrow().is_empty();
-            scopes.borrow_mut().push(child.clone());
-            let fill = &f.fill;
-            let page = &f.page;
-            let canceled = &primary_canceled;
-            Box::pin(async move {
-                if first {
-                    let result = fill.decrypt_response(page, response, None, &child).await;
-                    canceled.set(matches!(result, Err(Error::Canceled)));
-                    result
-                } else {
-                    Ok(crate::read::tests::page(2))
-                }
-            })
-        },
-    ));
-    let mut cx = Context::from_waker(futures::task::noop_waker_ref());
-    assert!(pair.as_mut().poll(&mut cx).is_pending());
-    assert_eq!(
-        f.crypto.outstanding(),
-        1,
-        "primary crypto accepted before winner"
-    );
-    assert_eq!(scopes.borrow().len(), 2);
-    assert!(scopes.borrow()[0].cancellation.is_canceled());
-    assert!(!f.scope.cancellation.is_canceled());
-    assert!(
-        pair.as_mut().poll(&mut cx).is_pending(),
-        "cancellation is not the crypto fence"
-    );
-    crate::lifecycle::Service::poll_budgeted(
-        &mut f.engine,
-        &mut std::task::Context::from_waker(futures::task::noop_waker_ref()),
-        8,
-    )
-    .unwrap();
-    assert!(
-        pair.as_mut().poll(&mut cx).is_pending(),
-        "engine completion must be consumed"
-    );
-    f.crypto.poll_budgeted(8).unwrap();
-    assert!(matches!(
-        pair.as_mut().poll(&mut cx),
-        Poll::Ready(Ok((Some(page), _))) if page.plaintext.bytes() == [2]
-    ));
-    assert!(primary_canceled.get());
-    assert_eq!(f.crypto.outstanding(), 0);
-    assert_eq!(metrics.count(Event::PageHedgeWon), 1);
-}
-
-/// Both hedge validations remain one composite driver call while crypto is parked.
-#[test]
-fn expiry_snapshot_overlapped_hedge_validation_stays_composite() {
-    let env = racer_io::Env::host();
-    let mut f = fixture(&env);
-    let (peers, ordered) = install_peers(&env, &mut f, None);
-    let good = encrypted_copy(&mut f);
-    enable_hedge(&env, &mut f, &peers);
-    peers.replies.borrow_mut().extend([
-        (ordered[0].clone(), Reply::Copy(good.clone())),
-        (ordered[1].clone(), Reply::Copy(good)),
-    ]);
-    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 10);
-    let mut acquire = f.fill.acquire(
-        f.page.clone(),
-        f.membership.clone(),
-        &f.context,
-        &f.scope,
-        &mut budget,
-    );
-    let mut cx = Context::from_waker(futures::task::noop_waker_ref());
-    for _ in 0..8 {
-        assert!(acquire.as_mut().poll(&mut cx).is_pending());
-        if f.crypto.outstanding() == 2 {
-            break;
-        }
-    }
-    assert_eq!(
-        f.crypto.outstanding(),
-        2,
-        "both validation jobs must be accepted"
-    );
-    let flights = &f.fill.dependencies.flights;
-    for _ in 0..2 {
-        let entry = flights
-            .expiry_snapshot_without_ticket(racer_io::Clock::host().now())
-            .entries[0]
-            .unwrap();
-        assert_eq!(
-            entry.stage,
-            Some(crate::read::flight::DriverStage::CandidateCompositeCall)
-        );
-        assert_eq!(entry.cancel_request_seen_age_us, None);
-        assert!(acquire.as_mut().poll(&mut cx).is_pending());
-    }
-    assert!(drive(acquire, &mut f.engine, &f.crypto, f.fill.drivers()).is_ok());
-    assert_eq!(f.crypto.outstanding(), 0);
-}
-
-#[test]
-fn hedge_child_cancellation_removes_crypto_admission_wait_without_canceling_accepted_job() {
-    let env = racer_io::Env::host();
-    let mut limits = crate::test_support::cluster::config(false).limits;
-    limits.queue_entries = std::num::NonZeroUsize::new(1).unwrap();
-    let mut f = fixture_with(&env, 3, Some(limits));
-    let copy = encrypted_copy(&mut f);
-    let child = RequestScope::host(f.scope.request, f.scope.deadline.0).unwrap();
-    let mut accepted = Box::pin(
-        f.fill.decrypt(
-            &f.page,
-            copy.clone(),
-            f.fill
-                .reserve_origin_plaintext(&f.context.object.cache)
-                .unwrap(),
-            &f.scope,
-            DecryptSource::Peer,
-        ),
-    );
-    let mut waiting = Box::pin(
-        f.fill.decrypt(
-            &f.page,
-            copy,
-            f.fill
-                .reserve_origin_plaintext(&f.context.object.cache)
-                .unwrap(),
-            &child,
-            DecryptSource::Peer,
-        ),
-    );
-    let mut cx = Context::from_waker(futures::task::noop_waker_ref());
-    assert!(accepted.as_mut().poll(&mut cx).is_pending());
-    assert_eq!(f.crypto.outstanding(), 1);
-    assert!(waiting.as_mut().poll(&mut cx).is_pending());
-    assert_eq!(f.crypto.outstanding(), 1);
-    child.cancel().unwrap();
-    assert!(matches!(
-        waiting.as_mut().poll(&mut cx),
-        Poll::Ready(Err(Error::Canceled))
-    ));
-    drop(waiting);
-    assert!(!f.scope.cancellation.is_canceled());
-    assert_eq!(f.crypto.outstanding(), 1);
-    crate::lifecycle::Service::poll_budgeted(
-        &mut f.engine,
-        &mut std::task::Context::from_waker(futures::task::noop_waker_ref()),
-        8,
-    )
-    .unwrap();
-    f.crypto.poll_budgeted(8).unwrap();
-    assert!(matches!(
-        accepted.as_mut().poll(&mut cx),
-        Poll::Ready(Ok(_))
-    ));
-    drop(accepted);
-    assert_eq!(f.crypto.outstanding(), 0);
 }
 
 fn unusable_copy(f: &Fixture, good: &CiphertextCopy, missing_key: bool) -> CiphertextCopy {
@@ -2720,13 +1913,7 @@ fn replica_selection_orders_first_acquire_and_non_primary_owner_fills() {
             let policy = CandidatePolicy::new(
                 node(i),
                 Rc::new(Placement::new(16)),
-                Requester::scripted(
-                    env.ctx.clock.clone(),
-                    peers.clone(),
-                    Peer::direct_hedge_available,
-                    Peer::request,
-                    Peer::request_direct,
-                ),
+                Requester::scripted(env.ctx.clock.clone(), peers.clone(), Peer::request),
                 f.fill.dependencies.credentials.clone(),
                 Arc::new(crate::control::cell::PublicationCell::new(
                     crate::control::Snapshot::retention(2),
@@ -5295,13 +4482,7 @@ fn passthrough_peers_coalesces_reads_from_distinct_nodes_on_the_owner() {
         let policy = CandidatePolicy::new(
             node(i),
             Rc::new(Placement::new(16)),
-            Requester::scripted(
-                env.ctx.clock.clone(),
-                peers,
-                Peer::direct_hedge_available,
-                Peer::request,
-                Peer::request_direct,
-            ),
+            Requester::scripted(env.ctx.clock.clone(), peers, Peer::request),
             f.fill.dependencies.credentials.clone(),
             Arc::new(crate::control::cell::PublicationCell::new(
                 crate::control::Snapshot::retention(2),

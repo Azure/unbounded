@@ -1416,8 +1416,6 @@ mod protocol_socket;
 mod server_fixture;
 mod requester_safety {
     //! Real socket exchange with the adaptive controller attached to routing/requester.
-    use crate::admission::AdmissionPolicy;
-    use crate::http::Codec;
     use crate::peer::AdaptivePeers;
     use crate::peer::Outcome;
     use crate::peer::protocol as connection;
@@ -1426,7 +1424,6 @@ mod requester_safety {
     use crate::peer::protocol::encode_envelope;
     use crate::peer::transport::RelayResponse;
     use crate::peer::*;
-    use crate::runtime::Reactor;
     use crate::telemetry::Event;
     use crate::telemetry::Gauge;
     use crate::telemetry::Metrics;
@@ -1446,97 +1443,6 @@ mod requester_safety {
         for case in ["overloaded", "corrupt", "miss"] {
             probe_exchange(&env, case);
         }
-    }
-
-    #[test]
-    fn direct_page_hedge_transport_pins_receiver_and_uses_shared_admission() {
-        let env = racer_io::Env::host();
-        probe_exchange(&env, "direct");
-    }
-
-    #[test]
-    fn page_hedge_requires_a_direct_link() {
-        let env = racer_io::Env::host();
-        let members = Arc::new(
-            Membership::validate_with_pools(
-                MembershipVersion(1),
-                (0..300)
-                    .map(|i| Member {
-                        node: racer_wire::control::NodeId(format!(
-                            "{i:08x}-1111-4111-8111-111111111111"
-                        )),
-                        shares: std::num::NonZeroU32::new(1).unwrap(),
-                        peer_endpoint: format!("127.0.0.1:{}", 8000 + i),
-                        rails: vec![],
-                        site: String::new(),
-                    })
-                    .collect(),
-                vec![
-                    racer_wire::control::Pool {
-                        id: racer_wire::control::PoolId("sel-left".into()),
-                        rank: 0,
-                        members: Some((0..200).collect()),
-                        caches: vec![],
-                    },
-                    racer_wire::control::Pool {
-                        id: racer_wire::control::PoolId("sel-right".into()),
-                        rank: 0,
-                        members: Some((150..300).collect()),
-                        caches: vec![],
-                    },
-                ],
-                None,
-            )
-            .unwrap(),
-        );
-        let local = members.members()[0].node.clone();
-        let network = Rc::new(
-            crate::peer::PeerNetwork::new(
-                local.clone(),
-                crate::test_support::published_membership(members.clone()),
-                racer_io::Clock::host(),
-            )
-            .unwrap(),
-        );
-        let nonneighbor = members
-            .members()
-            .iter()
-            .find(|m| m.node != local && network.endpoint(&members, &m.node).is_err())
-            .unwrap();
-        let admission = Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(
-            crate::test_support::cluster::config(false).limits,
-        )));
-        let reactor = Rc::new(Reactor::new(admission.clone(), &env));
-        let io = Rc::new(crate::http::new_io(
-            reactor.clone(),
-            Codec::new(crate::peer::protocol::MAX_ENVELOPE_HEAD),
-            admission.clone(),
-            0,
-        ));
-        let pool = Rc::new(crate::http::new_pool(reactor, admission.clone(), 2));
-        let adaptive = AdaptivePeers::new(
-            Default::default(),
-            Metrics::default(),
-            racer_io::Clock::host(),
-        )
-        .unwrap();
-        let signers = crate::peer::tests::signers(&env);
-        let requester = Requester::new(
-            Rc::new(
-                Paths::new(Rc::new(LinkHealth::on(env.ctx.clock.clone())))
-                    .with_peer_admission(adaptive),
-            ),
-            Rc::new(Forwarding::new(signers[0].clone())),
-            Rc::new(Transfers::new(
-                pool,
-                io,
-                admission.clone(),
-                Rc::new(crate::peer::tests::codec(&admission)),
-                signers[0].clone(),
-            )),
-            network,
-        );
-        assert!(!requester.direct_hedge_available(&members, &nonneighbor.node));
     }
 
     fn probe_exchange(env: &racer_io::Env, case: &str) {
@@ -1580,12 +1486,10 @@ mod requester_safety {
         )
         .unwrap();
         let node = signers[2].node().clone();
-        if case != "direct" {
-            let failed = adaptive.acquire(&node).unwrap();
-            failed.observe(Outcome::PeerFailure);
-            drop(failed);
-            std::thread::sleep(Duration::from_millis(260));
-        }
+        let failed = adaptive.acquire(&node).unwrap();
+        failed.observe(Outcome::PeerFailure);
+        drop(failed);
+        std::thread::sleep(Duration::from_millis(260));
         let paths = Rc::new(
             Paths::new(Rc::new(LinkHealth::on(env.ctx.clock.clone())))
                 .with_peer_admission(adaptive.clone()),
@@ -1617,27 +1521,7 @@ mod requester_safety {
             selector: crate::model::MetadataSelector::Fresh,
             mode: crate::peer::protocol::FetchMode::CopyOnly,
         };
-        if case == "direct" {
-            let held = adaptive.acquire(&node).unwrap();
-            assert!(!requester.direct_hedge_available(&membership, &node));
-            drop(held);
-            request.operation = crate::peer::protocol::Operation::Page {
-                page: crate::model::PageId {
-                    version: crate::model::ObjectVersion {
-                        object: request.origin.object.clone(),
-                        etag: crate::model::StrongEtag::test_value("hedge"),
-                    },
-                    number: crate::model::PageNumber(0),
-                },
-                mode: crate::peer::protocol::FetchMode::CopyOnly,
-            };
-            assert!(requester.direct_hedge_available(&membership, &node));
-        }
-        let (direct, signed) = if case == "direct" {
-            (Some(request), None)
-        } else {
-            (None, Some(forwarding.sign_request(request).unwrap().0))
-        };
+        let signed = forwarding.sign_request(request).unwrap().0;
         let server = async {
             let fd = reactor
                 .accept(Rc::new(racer_io::ring::Descriptor::from(listener)), &scope)
@@ -1677,17 +1561,10 @@ mod requester_safety {
             Ok::<_, Error>(())
         };
         let client = async {
-            if let Some(request) = direct {
-                requester
-                    .request_direct(request, membership, &scope)
-                    .await
-                    .map(RelayResponse::Complete)
-            } else {
-                requester
-                    .exchange(signed.unwrap(), membership, &scope)
-                    .await
-                    .map(RelayResponse::Complete)
-            }
+            requester
+                .exchange(signed, membership, &scope)
+                .await
+                .map(RelayResponse::Complete)
         };
         crate::peer::forwarding::ENVELOPE_VERIFICATIONS.with(|count| count.set(0));
         let mut work = Box::pin(async { futures::join!(client, server) });
@@ -1722,15 +1599,12 @@ mod requester_safety {
                 ),
             }
         }
-        assert_eq!(metrics.count(Event::PeerProbe), u64::from(case != "direct"));
+        assert_eq!(metrics.count(Event::PeerProbe), 1);
         assert_eq!(
             metrics.count(Event::PeerVerified),
-            u64::from(case == "miss" || case == "direct")
+            u64::from(case == "miss")
         );
-        assert_eq!(
-            adaptive.available(&node),
-            case == "miss" || case == "direct"
-        );
+        assert_eq!(adaptive.available(&node), case == "miss");
         assert_eq!(metrics.gauge(Gauge::PeerExchanges), 0);
     }
 }
@@ -2847,23 +2721,13 @@ mod timing {
             .unwrap();
         let client = async {
             for attempt in 0..3 {
-                let response = if attempt == 1 {
-                    requester
-                        .request_direct(
-                            page_request(&env, &admission, attempt),
-                            members.clone(),
-                            &scope,
-                        )
-                        .await
-                } else {
-                    requester
-                        .request(
-                            page_request(&env, &admission, attempt),
-                            members.clone(),
-                            &scope,
-                        )
-                        .await
-                };
+                let response = requester
+                    .request(
+                        page_request(&env, &admission, attempt),
+                        members.clone(),
+                        &scope,
+                    )
+                    .await;
                 if attempt < 2 {
                     assert!(matches!(
                         response.unwrap().response(),
@@ -3158,45 +3022,6 @@ fn page_timing_duration_conversion_saturates_and_reversed_clock_is_zero() {
 }
 mod adaptive {
     use crate::peer::*;
-    #[test]
-    fn hedges_require_spare_capacity_and_no_peer_pressure() {
-        let clock = racer_io::SimClock::new(905);
-        let sim_env = clock.ctx(0);
-        let sim_ctx = sim_env.clone();
-        let owner = AdaptivePeers::new(
-            Config {
-                total: 4,
-                per_peer: 2,
-                ..Default::default()
-            },
-            Metrics::default(),
-            sim_ctx.clock.clone(),
-        )
-        .unwrap();
-        let node = NodeId("a".into());
-        assert!(owner.hedge_available(&node));
-        let other = NodeId("b".into());
-        let held: Vec<_> = (0..2).map(|_| owner.acquire(&other).unwrap()).collect();
-        assert!(owner.hedge_available(&node));
-        let permit = owner.acquire(&node).unwrap();
-        // A hedge needs a slot beyond the next one under the total cap.
-        assert!(!owner.hedge_available(&node));
-        drop((permit, held));
-        assert!(owner.hedge_available(&node));
-        let owner = AdaptivePeers::new(
-            Config {
-                total: 4,
-                per_peer: 2,
-                ..Default::default()
-            },
-            Metrics::default(),
-            sim_ctx.clock.clone(),
-        )
-        .unwrap();
-        let permit = owner.acquire(&node).unwrap();
-        permit.observe(Outcome::PeerFailure);
-        assert!(!owner.hedge_available(&node));
-    }
     #[test]
     fn churn_cannot_evict_neutral_probe_backoff_with_old_update_time() {
         let clock = racer_io::SimClock::new(783);

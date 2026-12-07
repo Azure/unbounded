@@ -109,7 +109,6 @@ impl Default for OriginSettings {
 pub struct Config {
     pub prefetch: crate::prefetch::Config,
     pub send_tag_pair: Option<crate::telemetry::Pair>,
-    pub page_hedge: crate::read::candidates::HedgeConfig,
     /// Order in which a non-owner requester visits a page's ranked owners.
     pub replica_selection: crate::read::candidates::ReplicaSelection,
     pub peer_admission: crate::peer::Config,
@@ -370,11 +369,6 @@ impl Config {
                 max_attempts: u("RACER_PREFETCH_MAX_ATTEMPTS"),
             },
             send_tag_pair: None,
-            page_hedge: crate::read::candidates::HedgeConfig {
-                delay: millis("RACER_PAGE_HEDGE_DELAY_MS"),
-                slots: size("RACER_PAGE_HEDGE_SLOTS")?,
-                bytes: size("RACER_PAGE_HEDGE_BYTES")?,
-            },
             replica_selection: crate::read::candidates::ReplicaSelection::Spread,
             peer_admission: crate::peer::Config {
                 total: 4096,
@@ -508,14 +502,6 @@ impl Config {
                 "the default per-ticket bound must not exceed the maximum",
             );
         }
-        if self.page_hedge.slots > 0
-            && self.page_hedge.bytes < crate::read::candidates::DUPLICATE_BYTES
-        {
-            return rule(
-                "RACER_PAGE_HEDGE_SLOTS, RACER_PAGE_HEDGE_BYTES",
-                "hedging needs memory for at least one duplicate (two pages plus 16 bytes)",
-            );
-        }
         if self.peer_admission.per_peer > self.peer_admission.total {
             return rule(
                 "peer_admission.per_peer, peer_admission.total",
@@ -528,7 +514,6 @@ impl Config {
             result.map_err(|_| ConfigError::new(names, "rejected by its subsystem"))
         };
         backstop(self.prefetch.validate(), "RACER_PREFETCH_*")?;
-        backstop(self.page_hedge.validate(), "RACER_PAGE_HEDGE_*")?;
         backstop(self.peer_admission.validate(), "peer admission")?;
         if self.node.0 != UNRESOLVED_NODE_ID && !valid_uuid(&self.node.0) {
             return Err(ConfigError::value(
@@ -1141,10 +1126,6 @@ mod tests {
         let limits = Limits::default();
         assert_eq!(config.limits, limits);
         assert_eq!(config.prefetch, crate::prefetch::Config::default());
-        assert_eq!(
-            config.page_hedge.bytes,
-            crate::read::candidates::DUPLICATE_BYTES
-        );
         assert_eq!(config.origin, OriginSettings::default());
     }
 
@@ -2184,23 +2165,6 @@ mod tests {
             assert_eq!(config.peer_admission.recovery, Duration::from_secs(1));
         }
     }
-    #[test]
-    fn page_hedges_are_on_by_default_and_require_bounded_capacity() {
-        assert_eq!(parse(&[]).unwrap().page_hedge.slots, 1);
-        assert!(parse(&[("RACER_PAGE_HEDGE_SLOTS", "0")]).is_ok());
-        assert!(parse(&[("RACER_PAGE_HEDGE_SLOTS", "2")]).is_ok());
-        for pairs in [
-            vec![("RACER_PAGE_HEDGE_SLOTS", "33")],
-            vec![("RACER_PAGE_HEDGE_DELAY_MS", "0")],
-            vec![
-                ("RACER_PAGE_HEDGE_SLOTS", "1"),
-                ("RACER_PAGE_HEDGE_BYTES", "1"),
-            ],
-        ] {
-            assert!(parse(&pairs).is_err());
-        }
-    }
-
     #[test]
     fn replica_selection_defaults_to_spread() {
         use crate::read::candidates::ReplicaSelection;

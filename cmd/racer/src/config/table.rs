@@ -21,7 +21,6 @@ pub(super) const MAX_ENTRIES: u64 = 1_048_576;
 /// A stored record: one page, its AEAD tag, and the largest record header.
 pub(super) const RECORD_BYTES: u64 =
     crate::model::PAGE_BYTES + 16 + crate::store::MAX_HEADER_BYTES as u64;
-pub(super) const DUPLICATE_BYTES: u64 = crate::read::candidates::DUPLICATE_BYTES as u64;
 
 const fn uint(min: u64, max: u64, unit: Unit) -> Kind {
     Kind::Unsigned {
@@ -144,6 +143,9 @@ pub(super) const RETIRED: &[&str] = &[
     "RACER_SEND_TAG_PAIR",
     "RACER_DAEMONSET",
     "RACER_SERVICE_ACCOUNT",
+    "RACER_PAGE_HEDGE_DELAY_MS",
+    "RACER_PAGE_HEDGE_SLOTS",
+    "RACER_PAGE_HEDGE_BYTES",
 ];
 
 /// Every accepted variable.
@@ -407,24 +409,6 @@ pub static TABLE: &[Var] = &[
         text(TextKind::Address),
         Unset("`[RACER_POD_IP]:9090` in managed mode, `127.0.0.1:9090` otherwise"),
         "Diagnostics listener; must differ from the peer listener.",
-    ),
-    var(
-        "RACER_PAGE_HEDGE_DELAY_MS",
-        uint(1, 30_000, MS),
-        Value("100"),
-        "Delay before a hedged second page request.",
-    ),
-    var(
-        "RACER_PAGE_HEDGE_SLOTS",
-        uint(0, 32, COUNT),
-        Value("1"),
-        "Concurrent hedged page requests; `0` turns hedging off.",
-    ),
-    var(
-        "RACER_PAGE_HEDGE_BYTES",
-        uint(0, 32 * DUPLICATE_BYTES, BYTES),
-        Value("33554448"),
-        "Memory for hedged duplicates; with hedging on, at least one duplicate (two pages plus 16 bytes).",
     ),
     per_worker(var(
         "RACER_CACHE_ORIGIN_CONNECTIONS_PER_WORKER",

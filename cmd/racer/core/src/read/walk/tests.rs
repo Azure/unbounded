@@ -162,7 +162,6 @@ fn trace(cfg: WalkConfig, mut b: AcquisitionBudget, spend: Spend, script: &[Outc
         let route = match p.route {
             RouteMode::FundedRoute => 'F',
             RouteMode::SharedRoute => 'S',
-            RouteMode::DirectHedge => 'D',
         };
         let previous = if p.previous { "p" } else { "" };
         let (c, o) = (p.canonical, p.remaining_opportunities);
@@ -234,9 +233,6 @@ fn walks() {
         ("behind everywhere", reader(2), budget(32), nothing, &[BEHIND], "0A2S:32 1A1S:32 => Exhausted { funding: false } 32"),
         // An owner keeps its authority, with transient evidence.
         ("owner behind", config(Some(1), 2, VisitOrder::canonical(2)), budget(32), nothing, &[BEHIND], "0A2F:2 => Origin { rank: 1, evidence: [Unreachable] } 32"),
-        // A hedge continuation skips the primary and carries its outcome.
-        ("hedge continuation", with(reader(2), &|c| { c.continuation = Continuation { primary_consumed: true, primary_outcome: Some(ProbeOutcome::VersionUnavailable), bounded_routes: true } }), budget(32), nothing, &[VU], "1A1F:4 => VersionUnavailable 32"),
-        ("hedge continuation, no outcome", with(reader(2), &|c| c.continuation.primary_consumed = true), budget(32), nothing, &[VU], "1A1S:32 => Exhausted { funding: false } 32"),
         // Predecessors that held the same rank under the previous membership are asked under it;
         // handoff targets never are; a copy from one wins; readers and metadata ignore the bits.
         ("previous", with(owner(2), &|c| { c.previous = 0b01; c.handoff = 1; }), budget(8), nothing, &[OVL, MISS], "0A4Fp:5 1C3S:8 3C2Sh:8 => Exhausted { funding: false } 8 r0"),
@@ -252,8 +248,6 @@ fn walks() {
         ("first 2", first(2), budget(8), nothing, &[MISS], "2A3F:5 0A2S:8 1A1S:8 => Exhausted { funding: false } 8"),
         // A small budget visits rank 0 first instead of failing to fund rank 2.
         ("small budget", first(2), budget(3), nothing, &[COPY, MISS], "0A3S:3 => Copy 3"),
-        // A hedge reports only `Overloaded`, never a destination shed.
-        ("hedged overload", with(reader(3), &|c| { c.continuation.primary_consumed = true; c.continuation.primary_outcome = Some(ProbeOutcome::Overloaded); }), budget(8), nothing, &[COPY], "1A2S:8 => Copy 8"),
         // An owner whose probe of rank 0 (delegated or copy-only) is unanswered leaves the fetch to
         // rank 0; a later predecessor's copy still wins.
         ("rank 0 silent", owner(1), budget(8), nothing, &[TIMEOUT], "0A2F:2 => Exhausted { funding: false } 8 r0"),
@@ -441,31 +435,6 @@ fn pure_rules() {
     let first_wait = stale_wait(0, true, secs(10)).unwrap();
     let second = stale_wait(1, true, secs(10) - first_wait).unwrap();
     assert!(first_wait + second >= ms(5500));
-    // Hedge eligibility: (page, owner, owners, first, second, attempts).
-    for (page, owner, owners, first, second, attempts, eligible) in [
-        (true, false, &[1, 2, 3][..], 0, 1, 6, true),
-        (true, false, &[1, 2, 3], 0, 1, 5, false),
-        (true, false, &[1, 2, 3], 1, 1, 6, false),
-        (true, true, &[1, 2, 3], 0, 1, 6, false),
-        (true, false, &[1], 0, 0, 6, false),
-        (true, false, &[1, 1, 3], 0, 1, 6, false),
-        (false, false, &[1, 2, 3], 0, 1, 6, false),
-    ] {
-        let b = budget(attempts);
-        assert_eq!(
-            hedge_eligible(page, owner, owners, first, second, &b),
-            eligible
-        );
-    }
-    let mut b = budget(6);
-    let (secondary, primary) = hedge_budgets(&mut b).unwrap();
-    for (b, expected) in [(secondary, 1), (primary, 2), (b, 3)] {
-        assert_eq!(b.remaining_attempts(), expected);
-    }
-    assert!(hedge_fallback(Error::CorruptRecord));
-    // A hedge whose peer answer failed verification falls back to the serial walk.
-    assert!(hedge_fallback(Error::Unauthorized));
-    assert!(!hedge_fallback(Error::Canceled));
     // A local hop budget shortfall is evidence, not terminal.
     for (error, outcome) in [
         (Error::Os(1), Some(ProbeOutcome::Unreachable)),
@@ -679,21 +648,11 @@ fn attempt_plan_shares_deadline_and_reserves_credits() {
     // Reserve min(share, (overall - share) / 2) = 4s for fallback.
     assert_eq!(plan.complete_by, deadline - Duration::from_secs(4));
     assert_eq!(plan.observation, Duration::from_secs(4));
-    let hedge = AttemptInputs {
-        route: RouteMode::DirectHedge,
-        mode: Mode::CopyOnly,
-        remaining_opportunities: 1,
-        ..inputs
-    };
-    let hedge = plan_attempt(&mut b, hedge).unwrap();
-    assert_eq!(hedge.attempt_end, now + Duration::from_secs(4));
-    assert_eq!(hedge.remote_attempts, 0);
-    assert_eq!(hedge.complete_by, hedge.attempt_end);
     let funded = AttemptInputs {
         route: RouteMode::FundedRoute,
         ..inputs
     };
-    assert_eq!(plan_attempt(&mut b, funded).unwrap().remote_attempts, 3);
+    assert_eq!(plan_attempt(&mut b, funded).unwrap().remote_attempts, 4);
     assert_eq!(b.remaining_attempts(), 0);
     let mut empty = AcquisitionBudget::new(deadline, 0);
     assert_eq!(plan_attempt(&mut empty, inputs), Err(Error::Unavailable));
@@ -990,10 +949,9 @@ fn a_minimum_funded_owner_fetches_at_most_once_and_only_with_authority() {
 
 // ---- Fill: the acquisition as one state machine ----
 
-fn fill(hedge: bool, stale_wait: bool) -> Fill {
+fn fill(stale_wait: bool) -> Fill {
     Fill::new(FillConfig {
         operation: OperationKind::Page,
-        hedge,
         walk_only: false,
         scope: Instant::now() + Duration::from_secs(60),
         stale_wait,
@@ -1110,57 +1068,55 @@ fn fills() {
     let production = true;
     let no_wait = false;
     #[rustfmt::skip]
-    let rows: Vec<(&str, bool, bool, Vec<Event<'static>>, &str)> = vec![
-        ("local hit", true, production, vec![Event::Start { local_hit: true }], "Done(Ok(Local))\nv0 waits=0 handoff=[]"),
-        // A plaintext fill offers a hedge before the walk; a winner is published.
-        ("hedge won", true, production, reader(&[Event::Hedge(HedgeEnd::Won), Event::Published(Ok(()))]), "Rank { ranking: Current, version: None }\nHedge { eligible: true, first: 0, second: 1 }\nPublish(Hedge)\nDone(Ok(Hedge))\nv5 waits=0 handoff=[]"),
-        ("ciphertext walks at once", false, production, reader(&[]), "Rank { ranking: Current, version: None }\nProbe(Probe { index: 0, canonical: 0, mode: Acquire, remaining_opportunities: 3, route: SharedRoute, previous: false })\nv5 waits=0 handoff=[]"),
+    let rows: Vec<(&str, bool, Vec<Event<'static>>, &str)> = vec![
+        ("local hit", production, vec![Event::Start { local_hit: true }], "Done(Ok(Local))\nv0 waits=0 handoff=[]"),
+        ("ciphertext walks at once", production, reader(&[]), "Rank { ranking: Current, version: None }\nProbe(Probe { index: 0, canonical: 0, mode: Acquire, remaining_opportunities: 3, route: SharedRoute, previous: false })\nv5 waits=0 handoff=[]"),
         // Rank 0 has no predecessor: origin authority after ranking again, then publish or fail.
-        ("origin", false, production, origin(&[Event::Origin(Ok(())), Event::Published(Ok(()))]), "Rank { ranking: Current, version: None }\nRank { ranking: Previous, version: Some(4) }\nHints\nRank { ranking: Authority, version: Some(5) }\nOrigin { rank: 0 }\nPublish(Origin)\nDone(Ok(Origin))\nv5 waits=0 handoff=[]"),
-        ("publish fails", false, production, origin(&[Event::Origin(Ok(())), Event::Published(Err(Error::Overloaded))]), "Rank { ranking: Current, version: None }\nRank { ranking: Previous, version: Some(4) }\nHints\nRank { ranking: Authority, version: Some(5) }\nOrigin { rank: 0 }\nPublish(Origin)\nDone(Err(Overloaded))\nv5 waits=0 handoff=[]"),
-        ("origin fails", false, production, origin(&[Event::Origin(Err(Error::OriginForbidden))]), "Rank { ranking: Current, version: None }\nRank { ranking: Previous, version: Some(4) }\nHints\nRank { ranking: Authority, version: Some(5) }\nOrigin { rank: 0 }\nDone(Err(OriginForbidden))\nv5 waits=0 handoff=[]"),
+        ("origin", production, origin(&[Event::Origin(Ok(())), Event::Published(Ok(()))]), "Rank { ranking: Current, version: None }\nRank { ranking: Previous, version: Some(4) }\nHints\nRank { ranking: Authority, version: Some(5) }\nOrigin { rank: 0 }\nPublish(Origin)\nDone(Ok(Origin))\nv5 waits=0 handoff=[]"),
+        ("publish fails", production, origin(&[Event::Origin(Ok(())), Event::Published(Err(Error::Overloaded))]), "Rank { ranking: Current, version: None }\nRank { ranking: Previous, version: Some(4) }\nHints\nRank { ranking: Authority, version: Some(5) }\nOrigin { rank: 0 }\nPublish(Origin)\nDone(Err(Overloaded))\nv5 waits=0 handoff=[]"),
+        ("origin fails", production, origin(&[Event::Origin(Err(Error::OriginForbidden))]), "Rank { ranking: Current, version: None }\nRank { ranking: Previous, version: Some(4) }\nHints\nRank { ranking: Authority, version: Some(5) }\nOrigin { rank: 0 }\nDone(Err(OriginForbidden))\nv5 waits=0 handoff=[]"),
         // A ranking that changed before origin gives no authority.
-        ("ranking changed", false, production, then(owner_walk(0), &[Event::Ranked(Ok(Ranked::new(5, &[11, 10, 12], Some(1))))]), "Rank { ranking: Current, version: None }\nRank { ranking: Previous, version: Some(4) }\nHints\nRank { ranking: Authority, version: Some(5) }\nDone(Err(IncompatibleMembership))\nv5 waits=0 handoff=[]"),
-        ("remaining copy", false, production, remaining(UNAVAILABLE, &[answer(ResponseKind::Page), Event::Validated(Ok(None)), Event::Published(Ok(()))]), "Rank { ranking: Current, version: None }\nRank { ranking: Previous, version: Some(4) }\nHints\nProbe(Probe { index: 0, canonical: 0, mode: Acquire, remaining_opportunities: 2, route: FundedRoute, previous: false })\nRank { ranking: Authority, version: Some(5) } outcome=Ok(Transport(Unreachable)) rank0_probe\nOrigin { rank: 1 }\nProbe(Probe { index: 2, canonical: 2, mode: CopyOnly, remaining_opportunities: 1, route: SharedRoute, previous: false }) notes=0x1000\nValidate silence=Answered\nPublish(Peer) outcome=Ok(Copy)\nDone(Ok(Peer))\nv5 waits=0 handoff=[]"),
-        ("remaining miss", false, production, remaining(UNAVAILABLE, &[answer(ResponseKind::Miss)]), "Rank { ranking: Current, version: None }\nRank { ranking: Previous, version: Some(4) }\nHints\nProbe(Probe { index: 0, canonical: 0, mode: Acquire, remaining_opportunities: 2, route: FundedRoute, previous: false })\nRank { ranking: Authority, version: Some(5) } outcome=Ok(Transport(Unreachable)) rank0_probe\nOrigin { rank: 1 }\nProbe(Probe { index: 2, canonical: 2, mode: CopyOnly, remaining_opportunities: 1, route: SharedRoute, previous: false }) notes=0x1000\nDone(Err(Unavailable)) outcome=Ok(Probe(CopyMiss)) silence=Answered\nv5 waits=0 handoff=[]"),
-        ("remaining unreachable", false, production, remaining(UNAVAILABLE, &[UNAVAILABLE]), "Rank { ranking: Current, version: None }\nRank { ranking: Previous, version: Some(4) }\nHints\nProbe(Probe { index: 0, canonical: 0, mode: Acquire, remaining_opportunities: 2, route: FundedRoute, previous: false })\nRank { ranking: Authority, version: Some(5) } outcome=Ok(Transport(Unreachable)) rank0_probe\nOrigin { rank: 1 }\nProbe(Probe { index: 2, canonical: 2, mode: CopyOnly, remaining_opportunities: 1, route: SharedRoute, previous: false }) notes=0x1000\nDone(Err(Unavailable)) outcome=Ok(Transport(Unreachable))\nv5 waits=0 handoff=[]"),
-        ("remaining aborted", false, production, remaining(UNAVAILABLE, &[Event::Abort(Error::Canceled)]), "Rank { ranking: Current, version: None }\nRank { ranking: Previous, version: Some(4) }\nHints\nProbe(Probe { index: 0, canonical: 0, mode: Acquire, remaining_opportunities: 2, route: FundedRoute, previous: false })\nRank { ranking: Authority, version: Some(5) } outcome=Ok(Transport(Unreachable)) rank0_probe\nOrigin { rank: 1 }\nProbe(Probe { index: 2, canonical: 2, mode: CopyOnly, remaining_opportunities: 1, route: SharedRoute, previous: false }) notes=0x1000\nDone(Err(Canceled))\nv5 waits=0 handoff=[]"),
-        ("version unavailable", false, production, remaining(answer(ResponseKind::Miss), &[answer(ResponseKind::Miss)]), "Rank { ranking: Current, version: None }\nRank { ranking: Previous, version: Some(4) }\nHints\nProbe(Probe { index: 0, canonical: 0, mode: Acquire, remaining_opportunities: 2, route: FundedRoute, previous: false })\nRank { ranking: Authority, version: Some(5) } outcome=Ok(Probe(CopyMiss)) silence=Answered rank0=Answered rank0_probe\nOrigin { rank: 1 }\nProbe(Probe { index: 2, canonical: 2, mode: CopyOnly, remaining_opportunities: 1, route: SharedRoute, previous: false }) notes=0x1000\nDone(Err(VersionUnavailable)) outcome=Ok(Probe(CopyMiss)) silence=Answered\nv5 waits=0 handoff=[]"),
+        ("ranking changed", production, then(owner_walk(0), &[Event::Ranked(Ok(Ranked::new(5, &[11, 10, 12], Some(1))))]), "Rank { ranking: Current, version: None }\nRank { ranking: Previous, version: Some(4) }\nHints\nRank { ranking: Authority, version: Some(5) }\nDone(Err(IncompatibleMembership))\nv5 waits=0 handoff=[]"),
+        ("remaining copy", production, remaining(UNAVAILABLE, &[answer(ResponseKind::Page), Event::Validated(Ok(None)), Event::Published(Ok(()))]), "Rank { ranking: Current, version: None }\nRank { ranking: Previous, version: Some(4) }\nHints\nProbe(Probe { index: 0, canonical: 0, mode: Acquire, remaining_opportunities: 2, route: FundedRoute, previous: false })\nRank { ranking: Authority, version: Some(5) } outcome=Ok(Transport(Unreachable)) rank0_probe\nOrigin { rank: 1 }\nProbe(Probe { index: 2, canonical: 2, mode: CopyOnly, remaining_opportunities: 1, route: SharedRoute, previous: false }) notes=0x1000\nValidate silence=Answered\nPublish(Peer) outcome=Ok(Copy)\nDone(Ok(Peer))\nv5 waits=0 handoff=[]"),
+        ("remaining miss", production, remaining(UNAVAILABLE, &[answer(ResponseKind::Miss)]), "Rank { ranking: Current, version: None }\nRank { ranking: Previous, version: Some(4) }\nHints\nProbe(Probe { index: 0, canonical: 0, mode: Acquire, remaining_opportunities: 2, route: FundedRoute, previous: false })\nRank { ranking: Authority, version: Some(5) } outcome=Ok(Transport(Unreachable)) rank0_probe\nOrigin { rank: 1 }\nProbe(Probe { index: 2, canonical: 2, mode: CopyOnly, remaining_opportunities: 1, route: SharedRoute, previous: false }) notes=0x1000\nDone(Err(Unavailable)) outcome=Ok(Probe(CopyMiss)) silence=Answered\nv5 waits=0 handoff=[]"),
+        ("remaining unreachable", production, remaining(UNAVAILABLE, &[UNAVAILABLE]), "Rank { ranking: Current, version: None }\nRank { ranking: Previous, version: Some(4) }\nHints\nProbe(Probe { index: 0, canonical: 0, mode: Acquire, remaining_opportunities: 2, route: FundedRoute, previous: false })\nRank { ranking: Authority, version: Some(5) } outcome=Ok(Transport(Unreachable)) rank0_probe\nOrigin { rank: 1 }\nProbe(Probe { index: 2, canonical: 2, mode: CopyOnly, remaining_opportunities: 1, route: SharedRoute, previous: false }) notes=0x1000\nDone(Err(Unavailable)) outcome=Ok(Transport(Unreachable))\nv5 waits=0 handoff=[]"),
+        ("remaining aborted", production, remaining(UNAVAILABLE, &[Event::Abort(Error::Canceled)]), "Rank { ranking: Current, version: None }\nRank { ranking: Previous, version: Some(4) }\nHints\nProbe(Probe { index: 0, canonical: 0, mode: Acquire, remaining_opportunities: 2, route: FundedRoute, previous: false })\nRank { ranking: Authority, version: Some(5) } outcome=Ok(Transport(Unreachable)) rank0_probe\nOrigin { rank: 1 }\nProbe(Probe { index: 2, canonical: 2, mode: CopyOnly, remaining_opportunities: 1, route: SharedRoute, previous: false }) notes=0x1000\nDone(Err(Canceled))\nv5 waits=0 handoff=[]"),
+        ("version unavailable", production, remaining(answer(ResponseKind::Miss), &[answer(ResponseKind::Miss)]), "Rank { ranking: Current, version: None }\nRank { ranking: Previous, version: Some(4) }\nHints\nProbe(Probe { index: 0, canonical: 0, mode: Acquire, remaining_opportunities: 2, route: FundedRoute, previous: false })\nRank { ranking: Authority, version: Some(5) } outcome=Ok(Probe(CopyMiss)) silence=Answered rank0=Answered rank0_probe\nOrigin { rank: 1 }\nProbe(Probe { index: 2, canonical: 2, mode: CopyOnly, remaining_opportunities: 1, route: SharedRoute, previous: false }) notes=0x1000\nDone(Err(VersionUnavailable)) outcome=Ok(Probe(CopyMiss)) silence=Answered\nv5 waits=0 handoff=[]"),
         // A stale answer to the remaining-copy walk is terminal.
-        ("remaining stale", false, production, origin(&[Event::Origin(Err(Error::VersionUnavailable)), answer(ResponseKind::StaleMembership)]), "Rank { ranking: Current, version: None }\nRank { ranking: Previous, version: Some(4) }\nHints\nRank { ranking: Authority, version: Some(5) }\nOrigin { rank: 0 }\nProbe(Probe { index: 1, canonical: 1, mode: CopyOnly, remaining_opportunities: 2, route: SharedRoute, previous: false }) notes=0x1000\nDone(Err(IncompatibleMembership)) outcome=Err(IncompatibleMembership) silence=Answered\nv5 waits=0 handoff=[]"),
+        ("remaining stale", production, origin(&[Event::Origin(Err(Error::VersionUnavailable)), answer(ResponseKind::StaleMembership)]), "Rank { ranking: Current, version: None }\nRank { ranking: Previous, version: Some(4) }\nHints\nRank { ranking: Authority, version: Some(5) }\nOrigin { rank: 0 }\nProbe(Probe { index: 1, canonical: 1, mode: CopyOnly, remaining_opportunities: 2, route: SharedRoute, previous: false }) notes=0x1000\nDone(Err(IncompatibleMembership)) outcome=Err(IncompatibleMembership) silence=Answered\nv5 waits=0 handoff=[]"),
         // Every owner of a reader unreachable: exhausted. An empty ranking; a terminal error.
-        ("exhausted", false, production, reader(&[Event::Reply(Reply::Failed { error: Error::Io, sent: true, scope_live: true }), Event::Reply(Reply::Failed { error: Error::Io, sent: true, scope_live: true }), Event::Reply(Reply::Failed { error: Error::Io, sent: true, scope_live: true })]), "Rank { ranking: Current, version: None }\nProbe(Probe { index: 0, canonical: 0, mode: Acquire, remaining_opportunities: 3, route: SharedRoute, previous: false })\nProbe(Probe { index: 1, canonical: 1, mode: Acquire, remaining_opportunities: 2, route: SharedRoute, previous: false }) outcome=Ok(Transport(Unreachable))\nProbe(Probe { index: 2, canonical: 2, mode: Acquire, remaining_opportunities: 1, route: SharedRoute, previous: false }) outcome=Ok(Transport(Unreachable))\nDone(Err(Unavailable)) outcome=Ok(Transport(Unreachable)) notes=0x200\nv5 waits=0 handoff=[]"),
-        ("empty ranking", false, production, vec![START, Event::Ranked(Ok(Ranked::new(5, &[], None)))], "Rank { ranking: Current, version: None }\nDone(Err(Unavailable))\nv0 waits=0 handoff=[]"),
+        ("exhausted", production, reader(&[Event::Reply(Reply::Failed { error: Error::Io, sent: true, scope_live: true }), Event::Reply(Reply::Failed { error: Error::Io, sent: true, scope_live: true }), Event::Reply(Reply::Failed { error: Error::Io, sent: true, scope_live: true })]), "Rank { ranking: Current, version: None }\nProbe(Probe { index: 0, canonical: 0, mode: Acquire, remaining_opportunities: 3, route: SharedRoute, previous: false })\nProbe(Probe { index: 1, canonical: 1, mode: Acquire, remaining_opportunities: 2, route: SharedRoute, previous: false }) outcome=Ok(Transport(Unreachable))\nProbe(Probe { index: 2, canonical: 2, mode: Acquire, remaining_opportunities: 1, route: SharedRoute, previous: false }) outcome=Ok(Transport(Unreachable))\nDone(Err(Unavailable)) outcome=Ok(Transport(Unreachable)) notes=0x200\nv5 waits=0 handoff=[]"),
+        ("empty ranking", production, vec![START, Event::Ranked(Ok(Ranked::new(5, &[], None)))], "Rank { ranking: Current, version: None }\nDone(Err(Unavailable))\nv0 waits=0 handoff=[]"),
         // The caller's scope ending is terminal (a failed verification used to be, too; it now
         // moves to the next owner).
-        ("terminal", false, production, reader(&[Event::Reply(Reply::Failed { error: Error::Canceled, sent: true, scope_live: true })]), "Rank { ranking: Current, version: None }\nProbe(Probe { index: 0, canonical: 0, mode: Acquire, remaining_opportunities: 3, route: SharedRoute, previous: false })\nDone(Err(Canceled)) outcome=Err(Canceled)\nv5 waits=0 handoff=[]"),
-        ("unverified answer", false, production, reader(&[Event::Reply(Reply::Failed { error: Error::Unauthorized, sent: true, scope_live: true })]), "Rank { ranking: Current, version: None }\nProbe(Probe { index: 0, canonical: 0, mode: Acquire, remaining_opportunities: 3, route: SharedRoute, previous: false })\nProbe(Probe { index: 1, canonical: 1, mode: Acquire, remaining_opportunities: 2, route: SharedRoute, previous: false }) outcome=Ok(Transport(UnusableCopy))\nv5 waits=0 handoff=[]"),
+        ("terminal", production, reader(&[Event::Reply(Reply::Failed { error: Error::Canceled, sent: true, scope_live: true })]), "Rank { ranking: Current, version: None }\nProbe(Probe { index: 0, canonical: 0, mode: Acquire, remaining_opportunities: 3, route: SharedRoute, previous: false })\nDone(Err(Canceled)) outcome=Err(Canceled)\nv5 waits=0 handoff=[]"),
+        ("unverified answer", production, reader(&[Event::Reply(Reply::Failed { error: Error::Unauthorized, sent: true, scope_live: true })]), "Rank { ranking: Current, version: None }\nProbe(Probe { index: 0, canonical: 0, mode: Acquire, remaining_opportunities: 3, route: SharedRoute, previous: false })\nProbe(Probe { index: 1, canonical: 1, mode: Acquire, remaining_opportunities: 2, route: SharedRoute, previous: false }) outcome=Ok(Transport(UnusableCopy))\nv5 waits=0 handoff=[]"),
         // A stale reader refreshes to a newer membership; behind and a recent member of version
         // - 1 it walks there; owning the page there it waits instead; not a member it waits, and
         // without waits it skips.
-        ("refresh", false, production, stale(6, false, &[]), "Rank { ranking: Current, version: None }\nProbe(Probe { index: 0, canonical: 0, mode: Acquire, remaining_opportunities: 3, route: SharedRoute, previous: false })\nRefresh silence=Answered\nRank { ranking: Current, version: Some(6) } outcome=Ok(StaleMembership) notes=0x4\nv5 waits=0 handoff=[]"),
-        ("fallback", false, production, stale(5, true, &[Event::Ranked(Ok(owners(4, None)))]), "Rank { ranking: Current, version: None }\nProbe(Probe { index: 0, canonical: 0, mode: Acquire, remaining_opportunities: 3, route: SharedRoute, previous: false })\nRefresh silence=Answered\nRank { ranking: Fallback, version: Some(4) }\nProbe(Probe { index: 0, canonical: 0, mode: Acquire, remaining_opportunities: 3, route: SharedRoute, previous: false }) outcome=Ok(StaleDestination) notes=0x9\nv4 waits=0 handoff=[]"),
-        ("fallback denied", false, production, stale(5, true, &[Event::Ranked(Ok(owners(4, Some(2)))), Event::Timer]), "Rank { ranking: Current, version: None }\nProbe(Probe { index: 0, canonical: 0, mode: Acquire, remaining_opportunities: 3, route: SharedRoute, previous: false })\nRefresh silence=Answered\nRank { ranking: Fallback, version: Some(4) }\nWait(4s) notes=0x30\nProbe(Probe { index: 0, canonical: 0, mode: Acquire, remaining_opportunities: 3, route: SharedRoute, previous: false })\nv5 waits=1 handoff=[]"),
-        ("wait", false, production, stale(5, false, &[]), "Rank { ranking: Current, version: None }\nProbe(Probe { index: 0, canonical: 0, mode: Acquire, remaining_opportunities: 3, route: SharedRoute, previous: false })\nRefresh silence=Answered\nWait(4s)\nv5 waits=1 handoff=[]"),
-        ("skip", false, no_wait, stale(5, false, &[]), "Rank { ranking: Current, version: None }\nProbe(Probe { index: 0, canonical: 0, mode: Acquire, remaining_opportunities: 3, route: SharedRoute, previous: false })\nRefresh silence=Answered\nProbe(Probe { index: 1, canonical: 1, mode: Acquire, remaining_opportunities: 2, route: SharedRoute, previous: false }) outcome=Ok(StaleDestination) notes=0x41\nv5 waits=0 handoff=[]"),
+        ("refresh", production, stale(6, false, &[]), "Rank { ranking: Current, version: None }\nProbe(Probe { index: 0, canonical: 0, mode: Acquire, remaining_opportunities: 3, route: SharedRoute, previous: false })\nRefresh silence=Answered\nRank { ranking: Current, version: Some(6) } outcome=Ok(StaleMembership) notes=0x4\nv5 waits=0 handoff=[]"),
+        ("fallback", production, stale(5, true, &[Event::Ranked(Ok(owners(4, None)))]), "Rank { ranking: Current, version: None }\nProbe(Probe { index: 0, canonical: 0, mode: Acquire, remaining_opportunities: 3, route: SharedRoute, previous: false })\nRefresh silence=Answered\nRank { ranking: Fallback, version: Some(4) }\nProbe(Probe { index: 0, canonical: 0, mode: Acquire, remaining_opportunities: 3, route: SharedRoute, previous: false }) outcome=Ok(StaleDestination) notes=0x9\nv4 waits=0 handoff=[]"),
+        ("fallback denied", production, stale(5, true, &[Event::Ranked(Ok(owners(4, Some(2)))), Event::Timer]), "Rank { ranking: Current, version: None }\nProbe(Probe { index: 0, canonical: 0, mode: Acquire, remaining_opportunities: 3, route: SharedRoute, previous: false })\nRefresh silence=Answered\nRank { ranking: Fallback, version: Some(4) }\nWait(4s) notes=0x30\nProbe(Probe { index: 0, canonical: 0, mode: Acquire, remaining_opportunities: 3, route: SharedRoute, previous: false })\nv5 waits=1 handoff=[]"),
+        ("wait", production, stale(5, false, &[]), "Rank { ranking: Current, version: None }\nProbe(Probe { index: 0, canonical: 0, mode: Acquire, remaining_opportunities: 3, route: SharedRoute, previous: false })\nRefresh silence=Answered\nWait(4s)\nv5 waits=1 handoff=[]"),
+        ("skip", no_wait, stale(5, false, &[]), "Rank { ranking: Current, version: None }\nProbe(Probe { index: 0, canonical: 0, mode: Acquire, remaining_opportunities: 3, route: SharedRoute, previous: false })\nRefresh silence=Answered\nProbe(Probe { index: 1, canonical: 1, mode: Acquire, remaining_opportunities: 2, route: SharedRoute, previous: false }) outcome=Ok(StaleDestination) notes=0x41\nv5 waits=0 handoff=[]"),
         // A reader's probe of rank 0 timing out asks a ping; the next owner's own shed is busy,
         // not hung; a transport `Overloaded` is no silence evidence.
-        ("silence", false, production, reader(&[Event::Reply(Reply::TimedOut), answer(ResponseKind::Overloaded), Event::Reply(Reply::Answer { kind: ResponseKind::Overloaded, signed: false })]), "Rank { ranking: Current, version: None }\nProbe(Probe { index: 0, canonical: 0, mode: Acquire, remaining_opportunities: 3, route: SharedRoute, previous: false })\nProbe(Probe { index: 1, canonical: 1, mode: Acquire, remaining_opportunities: 2, route: SharedRoute, previous: false }) outcome=Ok(TimedOut) silence=TimedOut { needed: 1 }\nProbe(Probe { index: 2, canonical: 2, mode: Acquire, remaining_opportunities: 1, route: SharedRoute, previous: false }) outcome=Ok(Shed) silence=Shed\nDone(Err(Unavailable)) outcome=Ok(Probe(Overloaded)) notes=0x200\nv5 waits=0 handoff=[]"),
+        ("silence", production, reader(&[Event::Reply(Reply::TimedOut), answer(ResponseKind::Overloaded), Event::Reply(Reply::Answer { kind: ResponseKind::Overloaded, signed: false })]), "Rank { ranking: Current, version: None }\nProbe(Probe { index: 0, canonical: 0, mode: Acquire, remaining_opportunities: 3, route: SharedRoute, previous: false })\nProbe(Probe { index: 1, canonical: 1, mode: Acquire, remaining_opportunities: 2, route: SharedRoute, previous: false }) outcome=Ok(TimedOut) silence=TimedOut { needed: 1 }\nProbe(Probe { index: 2, canonical: 2, mode: Acquire, remaining_opportunities: 1, route: SharedRoute, previous: false }) outcome=Ok(Shed) silence=Shed\nDone(Err(Unavailable)) outcome=Ok(Probe(Overloaded)) notes=0x200\nv5 waits=0 handoff=[]"),
         // Rank 0 answers an owner's delegation that its own acquisition failed.
-        ("rank 0 failed", false, production, then(owner_walk(1), &[answer(ResponseKind::Unavailable)]), "Rank { ranking: Current, version: None }\nRank { ranking: Previous, version: Some(4) }\nHints\nProbe(Probe { index: 0, canonical: 0, mode: Acquire, remaining_opportunities: 2, route: FundedRoute, previous: false })\nRank { ranking: Authority, version: Some(5) } outcome=Ok(Failed) silence=Answered rank0=Failed rank0_probe\nv5 waits=0 handoff=[]"),
+        ("rank 0 failed", production, then(owner_walk(1), &[answer(ResponseKind::Unavailable)]), "Rank { ranking: Current, version: None }\nRank { ranking: Previous, version: Some(4) }\nHints\nProbe(Probe { index: 0, canonical: 0, mode: Acquire, remaining_opportunities: 2, route: FundedRoute, previous: false })\nRank { ranking: Authority, version: Some(5) } outcome=Ok(Failed) silence=Answered rank0=Failed rank0_probe\nv5 waits=0 handoff=[]"),
         // Successor hints become a granted batch.
-        ("successors", false, production, vec![START, Event::Ranked(Ok(owners(5, Some(0)))), Event::Ranked(Err(Error::Unavailable)), Event::Hints { hints: &[12, 99], rank0: Rank0State::Unknown }, Event::BatchDone { copy: true }], "Rank { ranking: Current, version: None }\nRank { ranking: Previous, version: Some(4) }\nHints\nBatch { first: 0, count: 1, remaining_opportunities: 6 }\nPublish(Peer) notes=0x100\nv5 waits=0 handoff=[12]"),
+        ("successors", production, vec![START, Event::Ranked(Ok(owners(5, Some(0)))), Event::Ranked(Err(Error::Unavailable)), Event::Hints { hints: &[12, 99], rank0: Rank0State::Unknown }, Event::BatchDone { copy: true }], "Rank { ranking: Current, version: None }\nRank { ranking: Previous, version: Some(4) }\nHints\nBatch { first: 0, count: 1, remaining_opportunities: 6 }\nPublish(Peer) notes=0x100\nv5 waits=0 handoff=[12]"),
     ];
     let mut wrong = String::new();
-    for (name, hedge, features, events, expected) in rows {
-        let actual = script(&mut fill(hedge, features), &mut budget(8), &events);
+    for (name, features, events, expected) in rows {
+        let actual = script(&mut fill(features), &mut budget(8), &events);
         if actual != expected {
             writeln!(wrong, "            // {name}\n            {actual:?},").unwrap();
         }
     }
     assert!(wrong.is_empty(), "\n{wrong}");
     // The batch is the successor target, remaining opportunities past rank 0's share.
-    let mut f = fill(false, production);
+    let mut f = fill(production);
     script(
         &mut f,
         &mut budget(8),
@@ -1180,7 +1136,7 @@ fn fills() {
 #[test]
 #[should_panic(expected = "out of order")]
 fn fill_origin_without_a_request_panics() {
-    fill(false, true).on(Event::Origin(Ok(())), &mut budget(8), Instant::now());
+    fill(true).on(Event::Origin(Ok(())), &mut budget(8), Instant::now());
 }
 
 /// A delegated rank 0 holds only its origin credit, yet asks every previous owner on its own grant
@@ -1188,7 +1144,7 @@ fn fill_origin_without_a_request_panics() {
 #[test]
 fn fill_rank0_asks_previous_owners_on_grants() {
     let run = |stale_wait: bool, previous: &[u32], copy: bool| {
-        let mut f = fill(false, stale_wait);
+        let mut f = fill(stale_wait);
         let mut events = vec![
             START,
             Event::Ranked(Ok(owners(5, Some(0)))),
@@ -1236,7 +1192,7 @@ fn rank0_route_overloads_advance_the_watch_to_origin() {
     for step in 0..6u32 {
         let now = start + Duration::from_secs(4) * step;
         let state = watch.state(&page, &rank0, now);
-        let mut f = fill(false, true);
+        let mut f = fill(true);
         let mut b = budget(8);
         let mut note = None;
         let mut origin = false;
@@ -1306,7 +1262,7 @@ fn rank0_overloads_never_reach_origin_while_rank0_answers() {
         watch.alive(rank0, now);
         let state = watch.state(&page, &rank0, now);
         assert_ne!(state, Rank0State::Overdue, "overdue at step {step}");
-        let mut f = fill(false, true);
+        let mut f = fill(true);
         let mut b = budget(8);
         for event in [
             START,
@@ -1341,7 +1297,7 @@ fn rank0_overloads_never_reach_origin_while_rank0_answers() {
     let now = now + HANG + Duration::from_secs(1);
     let state = watch.state(&page, &rank0, now);
     assert_eq!(state, Rank0State::Overdue);
-    let mut f = fill(false, true);
+    let mut f = fill(true);
     let mut b = budget(8);
     let mut origin = false;
     for event in [
@@ -1441,7 +1397,7 @@ fn origin_walks_report_why_they_had_authority() {
 /// Drive a reader fill over owners 10, 11, 12, answering every probe with
 /// `replies` in turn (the last repeats), until it is done.
 fn reader_done(replies: &[Event<'static>]) -> Action {
-    let mut f = fill(false, true);
+    let mut f = fill(true);
     let mut b = budget(64);
     let mut action = f.on(START, &mut b, Instant::now()).0;
     action = match action {

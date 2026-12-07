@@ -186,8 +186,6 @@ pub enum HttpPlanReason {
     Ineligible,
     /// The hop qualifies by Site and rail but is not an RDMA edge.
     Overflow,
-    /// The exchange was sent directly over HTTP by request.
-    DirectHttp,
 }
 
 impl HttpPlanReason {
@@ -198,7 +196,6 @@ impl HttpPlanReason {
             Self::NoRail => Event::RdmaPlanHttpNoRail,
             Self::Ineligible => Event::RdmaPlanHttpIneligible,
             Self::Overflow => Event::RdmaPlanHttpOverflow,
-            Self::DirectHttp => Event::RdmaPlanHttpDirect,
         }
     }
 }
@@ -211,16 +208,12 @@ pub fn http_plan_reason(
     page: &PageId,
     local: &racer_wire::control::NodeId,
     peer: &racer_wire::control::NodeId,
-    direct_http: bool,
 ) -> Option<HttpPlanReason> {
     let (Ok(a), Ok(b)) = (membership.member(local), membership.member(peer)) else {
         return None;
     };
     if a.rails.is_empty() {
         return None;
-    }
-    if direct_http {
-        return Some(HttpPlanReason::DirectHttp);
     }
     if a.site.is_empty() || a.site != b.site || b.rails.is_empty() {
         return Some(HttpPlanReason::Ineligible);
@@ -1186,7 +1179,7 @@ pub(crate) mod tests {
                         assert_eq!(plan, TransportPlan::Http);
                         assert!(is_overflow(&membership, &page(0), a, b));
                         assert_eq!(
-                            http_plan_reason(&membership, &page(0), a, b, false),
+                            http_plan_reason(&membership, &page(0), a, b),
                             Some(HttpPlanReason::Overflow)
                         );
                     }
@@ -1284,30 +1277,14 @@ pub(crate) mod tests {
             let partial = by_rails(1, "site1");
             let bare = by_rails(0, "site1");
             let remote = by_rails(2, "site2");
-            let reason = |a: &NodeId, b: &NodeId, direct| {
-                http_plan_reason(&membership, &page(0), a, b, direct)
-            };
+            let reason = |a: &NodeId, b: &NodeId| http_plan_reason(&membership, &page(0), a, b);
             assert_eq!(hop(&membership, &local, &partial), TransportPlan::Http);
-            assert_eq!(
-                reason(&local, &partial, false),
-                Some(HttpPlanReason::NoRail)
-            );
-            assert_eq!(
-                reason(&local, &bare, false),
-                Some(HttpPlanReason::Ineligible)
-            );
-            assert_eq!(
-                reason(&local, &remote, false),
-                Some(HttpPlanReason::Ineligible)
-            );
-            assert_eq!(
-                reason(&local, &partial, true),
-                Some(HttpPlanReason::DirectHttp)
-            );
+            assert_eq!(reason(&local, &partial), Some(HttpPlanReason::NoRail));
+            assert_eq!(reason(&local, &bare), Some(HttpPlanReason::Ineligible));
+            assert_eq!(reason(&local, &remote), Some(HttpPlanReason::Ineligible));
             // A node without rails expects HTTP and counts nothing.
-            assert_eq!(reason(&bare, &local, false), None);
-            assert_eq!(reason(&bare, &local, true), None);
-            assert_eq!(reason(&local, &NodeId("unknown".into()), false), None);
+            assert_eq!(reason(&bare, &local), None);
+            assert_eq!(reason(&local, &NodeId("unknown".into())), None);
             assert_eq!(
                 HttpPlanReason::NoRail.event(),
                 crate::telemetry::Event::RdmaPlanHttpNoRail

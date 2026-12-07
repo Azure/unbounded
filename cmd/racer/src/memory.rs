@@ -1621,7 +1621,7 @@ impl MemoryCache {
     /// Evict idle entries so `cache` can still admit one range window of
     /// ciphertext. Retained entries keep their Ciphertext charge, so a full
     /// cache would otherwise leave no room for in-flight fills, disk reads,
-    /// hedges, or relays, and admission sites that do not reclaim would fail
+    /// or relays, and admission sites that do not reclaim would fail
     /// `Overloaded`. Pinned entries are never evicted, so the reserve is best
     /// effort. Skipped when the window exceeds a quarter of the cache's fair
     /// share, where it would cost more retention than it protects.

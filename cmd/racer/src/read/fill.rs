@@ -478,10 +478,6 @@ impl Fill {
         result
     }
 
-    #[cfg(test)]
-    pub(crate) fn hedge_owner(&self) -> Option<&std::sync::Arc<super::candidates::Hedges>> {
-        self.dependencies.candidates.hedge_owner()
-    }
     pub(crate) fn cached_page(
         &self,
         page: &PageId,
@@ -736,7 +732,7 @@ impl Fill {
         })
     }
 
-    /// Observe mandatory acquisition only, never optional persistence or hedges.
+    /// Observe mandatory acquisition only, never optional persistence.
     pub(super) async fn reserve_network_plaintext(
         &self,
         scope: &RequestScope,
@@ -858,7 +854,7 @@ impl Fill {
         }
     }
 
-    /// Observe mandatory acquisition only, never optional persistence or hedges.
+    /// Observe mandatory acquisition only, never optional persistence.
     pub(super) fn observe_reservation<T>(
         &self,
         scope: &RequestScope,
@@ -961,7 +957,7 @@ impl Fill {
     }
 
     /// A received or retained copy already fixes the output length. Validate it
-    /// before reclaiming, without changing unknown-origin or hedge admission.
+    /// before reclaiming, without changing unknown-origin admission.
     pub(super) fn reserve_copy_plaintext(
         &self,
         page: &PageId,
@@ -1963,7 +1959,7 @@ impl Fill {
 
     /// Drive the read's racer-core acquisition
     /// ([`super::candidates::CandidatePolicy::drive`]): it decides each step,
-    /// and this loop performs the hedge, origin fetch, and publication.
+    /// and this loop performs the origin fetch and publication.
     /// Errors raised by the I/O itself return directly.
     pub(super) async fn acquire_once(
         &self,
@@ -2040,8 +2036,7 @@ impl Fill {
             }) as Operation<'_, AcquiredPage>
         };
         let policy = &self.dependencies.candidates;
-        let mut acquisition =
-            policy.acquisition(candidates, &operation, scope, want_plaintext, false);
+        let mut acquisition = policy.acquisition(candidates, &operation, scope, false);
         let mut acquired = None;
         acquisition.feed(
             AcqInput::Start { local_hit: false },
@@ -2066,9 +2061,7 @@ impl Fill {
                                             .record(crate::telemetry::origin_walk_event(reason), 1);
                                     }
                                 }
-                                Source::Hedge | Source::Peer => {
-                                    self.metrics.record(Event::PeerHit, 1)
-                                }
+                                Source::Peer => self.metrics.record(Event::PeerHit, 1),
                             }
                             Ok(acquired.expect("acquired page"))
                         }
@@ -2084,83 +2077,6 @@ impl Fill {
                             ))
                         }
                     };
-                }
-                Ok(AcqIo::Hedge {
-                    id,
-                    eligible,
-                    first,
-                    second,
-                }) => {
-                    let hedge_start = self.dependencies.flights.clock().now();
-                    let (result, end) = self
-                        .timed(
-                            Event::FillHedgeCount,
-                            Event::FillHedgeNs,
-                            self.call(
-                                DriverStage::CandidateCompositeCall,
-                                policy.hedge_page(
-                                    acquisition.candidates(),
-                                    (first, second, eligible),
-                                    context,
-                                    &operation,
-                                    scope,
-                                    budget,
-                                    &self.dependencies.admission,
-                                    self.page_plaintext_bytes()?,
-                                    |response, child| {
-                                        Box::pin(async move {
-                                            self.metrics.record_duration(
-                                                Event::FillPeerResponseCount,
-                                                Event::FillPeerResponseNs,
-                                                hedge_start,
-                                                self.dependencies.flights.clock().now(),
-                                            );
-                                            let copy = response_copy(
-                                                response.response(),
-                                                page,
-                                                self.page_size()?,
-                                            )?;
-                                            if let Some(existing) = self
-                                                .retained_metadata(&page.version, &child)
-                                                .await?
-                                                && !existing.compatible(&copy.metadata.immutable())
-                                            {
-                                                return Err(Error::CorruptRecord);
-                                            }
-                                            let result = self
-                                                .timed(
-                                                    Event::FillPeerDecryptCount,
-                                                    Event::FillPeerDecryptNs,
-                                                    self.decrypt_response(
-                                                        page, response, None, &child,
-                                                    ),
-                                                )
-                                                .await?;
-                                            // A sibling may publish while crypto runs. Recheck before
-                                            // election, not only after a winner has canceled its peer.
-                                            if let Some(existing) = self
-                                                .retained_metadata(&page.version, &child)
-                                                .await?
-                                                && !existing
-                                                    .compatible(&result.metadata.immutable())
-                                            {
-                                                return Err(Error::CorruptRecord);
-                                            }
-                                            Ok(result)
-                                        })
-                                    },
-                                ),
-                            ),
-                        )
-                        .await?;
-                    acquisition.trail.hedge_history_unavailable =
-                        !matches!(end, racer_core::read::walk::HedgeEnd::NotStarted);
-                    acquired = result.map(AcquiredPage::from);
-                    AcqInput::Hedged {
-                        id,
-                        end,
-                        copy: acquired.is_some(),
-                    }
                 }
                 Ok(AcqIo::Origin { id, authority }) => {
                     // The machine funded the attempt before planning the fetch.

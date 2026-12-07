@@ -3,7 +3,7 @@
 //! It wraps the candidate walk [`Fill`] with the state the dataplane kept beside it (the rankings
 //! the walk refers to, the memberships a refresh or fallback adopts, the answer awaiting
 //! validation, the outstanding probe's destination, the phase and the origin authority) and the
-//! outer hedge, origin and publish loop. The caller performs [`Effect`]s and answers each with an
+//! outer origin and publish loop. The caller performs [`Effect`]s and answers each with an
 //! [`Input`] carrying the same [`EffectId`]; at most one effect is outstanding at a time.
 //!
 //! Payloads stay with the interpreter: `R` is a ranking (the dataplane's candidate list), `M` a
@@ -12,8 +12,8 @@
 
 use super::effect::{EffectId, EffectIds, Stale};
 use super::walk::{
-    Action, ArrayVec, Event, Evidence, Fill, FillConfig, HedgeEnd, MAX_HANDOFF, Notes, Probe,
-    Rank0State, Ranked, Ranking, RemainingEnd, Reply,
+    Action, ArrayVec, Event, Evidence, Fill, FillConfig, MAX_HANDOFF, Notes, Probe, Rank0State,
+    Ranked, Ranking, RemainingEnd, Reply,
 };
 use super::{AcquisitionBudget, Error, ProbeOutcome, Source};
 use std::time::Instant;
@@ -21,7 +21,7 @@ use std::time::Instant;
 /// Which part of the acquisition runs.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Phase {
-    /// The candidate walk (and the hedge before it).
+    /// The candidate walk.
     Walk,
     /// This owner fetches from origin.
     Origin,
@@ -74,13 +74,6 @@ pub enum Io<R, M, A> {
     },
     /// Report successor hints and rank 0's state under `version`; answer [`Input::Hints`].
     Hints { id: EffectId, version: u64 },
-    /// Race a hedge if enabled, eligible and admitted; answer [`Input::Hedged`].
-    Hedge {
-        id: EffectId,
-        eligible: bool,
-        first: usize,
-        second: usize,
-    },
     /// Report the newest adopted membership and version - 1 of `version` when recent and listing
     /// this node; answer [`Input::Membership`].
     Refresh { id: EffectId, version: u64 },
@@ -185,12 +178,6 @@ pub enum Input<R, M, A> {
         hints: Vec<u32>,
         rank0: Rank0State,
     },
-    /// `copy`: the interpreter holds the hedge's validated page.
-    Hedged {
-        id: EffectId,
-        end: HedgeEnd,
-        copy: bool,
-    },
     Membership {
         id: EffectId,
         latest: Result<Option<(u64, M)>, Error>,
@@ -236,7 +223,6 @@ impl<R, M, A> Input<R, M, A> {
             Input::Start { .. } | Input::Cancel(_) => None,
             Input::Ranked { id, .. }
             | Input::Hints { id, .. }
-            | Input::Hedged { id, .. }
             | Input::Membership { id, .. }
             | Input::Replied { id, .. }
             | Input::Validated { id, .. }
@@ -261,7 +247,6 @@ struct Held<R> {
 enum Pending {
     Rank(Ranking),
     Hints,
-    Hedge,
     Refresh,
     Send,
     Validate,
@@ -277,7 +262,6 @@ fn answers<R, M, A>(kind: Pending, input: &Input<R, M, A>) -> bool {
         (kind, input),
         (Pending::Rank(_), Input::Ranked { .. })
             | (Pending::Hints, Input::Hints { .. })
-            | (Pending::Hedge, Input::Hedged { .. })
             | (Pending::Refresh, Input::Membership { .. })
             | (Pending::Send, Input::Replied { .. })
             | (Pending::Validate, Input::Validated { .. })
@@ -425,10 +409,6 @@ impl<R: Clone, M, A> PageAcquisition<R, M, A> {
                     rank0,
                 }
             }
-            Input::Hedged { end, copy, .. } => {
-                self.copy = copy;
-                Event::Hedge(end)
-            }
             Input::Membership {
                 latest,
                 recent_previous,
@@ -571,20 +551,6 @@ impl<R: Clone, M, A> PageAcquisition<R, M, A> {
                     let version = self.fill.version;
                     let id = self.expect(ids, Pending::Hints);
                     out.push(Effect::Io(Io::Hints { id, version }));
-                    return;
-                }
-                Action::Hedge {
-                    eligible,
-                    first,
-                    second,
-                } => {
-                    let id = self.expect(ids, Pending::Hedge);
-                    out.push(Effect::Io(Io::Hedge {
-                        id,
-                        eligible,
-                        first,
-                        second,
-                    }));
                     return;
                 }
                 Action::Refresh => {

@@ -154,8 +154,6 @@ pub struct NodeState {
 
     profiling: std::sync::OnceLock<Arc<crate::profiling::ProfilingController>>,
 
-    hedges: std::sync::OnceLock<Arc<crate::read::candidates::Hedges>>,
-
     peer_admission: Arc<crate::peer::AdaptivePeers>,
 
     subscriptions: Arc<crate::peer::subscriptions::Subscriptions>,
@@ -248,7 +246,6 @@ impl NodeState {
             sizing: Arc::from(""),
             send_tag: Default::default(),
             profiling: Default::default(),
-            hedges: std::sync::OnceLock::new(),
             ingress: Arc::new(crate::admission::Ingress::new(&workers)),
             peer_ingress: Arc::new(crate::admission::Ingress::for_peers(&workers)),
             subscriptions: Arc::new(crate::peer::subscriptions::Subscriptions::new(
@@ -1225,18 +1222,6 @@ impl WorkerApplication {
             .set_failure_observer(node.failures.observer(worker));
         let drivers = Rc::new(crate::drivers::DriverQueue::new(1024));
         let admission = runtime.admission.clone();
-        config.page_hedge.validate()?;
-        let hedges = node
-            .hedges
-            .get_or_init(|| {
-                crate::read::candidates::Hedges::new(
-                    config.page_hedge,
-                    node.metrics[0].1.clone(),
-                    node.clock.clone(),
-                )
-                .expect("validated hedge config")
-            })
-            .for_worker(metrics.clone());
         admission
             .policy()
             .set_observer(node.failures.observer(worker));
@@ -1424,7 +1409,6 @@ impl WorkerApplication {
                 reactor.ctx().clone(),
                 drivers.clone(),
             )
-            .with_hedges(hedges)
             .with_reactor(reactor.clone())
             .with_replica_selection(config.replica_selection)
             .with_attempt_timeout(config.peer_attempt_timeout)
@@ -2002,9 +1986,6 @@ impl WorkerApplication {
     fn poll_services(&mut self, cx: &mut Context<'_>, work_budget: usize) -> Result<()> {
         if work_budget == 0 {
             return Ok(());
-        }
-        if let Some(hedges) = self.node.hedges.get().filter(|hedges| hedges.enabled()) {
-            hedges.poll();
         }
         let worker = self.worker;
         let budget = work_budget.min(64);

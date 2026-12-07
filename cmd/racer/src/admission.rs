@@ -66,7 +66,7 @@ pub struct HolderSample {
 
 /// A worker's ciphertext usage split by holder. `other` is the aggregate use
 /// no sampled table accounts for: peer receives in flight, origin and disk
-/// fills, decrypts, hedges, and peer send bodies not retained by the cache.
+/// fills, decrypts, and peer send bodies not retained by the cache.
 /// Sampled holders may lag the aggregate by one sample interval.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HolderBytes {

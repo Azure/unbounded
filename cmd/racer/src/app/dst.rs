@@ -99,7 +99,6 @@ pub mod cluster {
         Config {
             prefetch: Default::default(),
             send_tag_pair: None,
-            page_hedge: Default::default(),
             replica_selection: Default::default(),
             peer_admission: Default::default(),
             disk_page_entries: NonZeroUsize::new(65536),

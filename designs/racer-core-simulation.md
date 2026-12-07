@@ -50,7 +50,7 @@ and `sha2`.
 | `subscriptions` | Sans-IO subscription scheduler |
 | `read` | Errors, worker map, peer responses, metadata refresh, serve and persist policy, range slots, candidate order and response classes |
 | `read::budget` | `AcquisitionBudget` and hot page shedding (`shed_hot_page`) |
-| `read::walk` | `Fill`: one read's acquisition as a sans-IO state machine (owner targets, the candidate walk, hedges, stale membership refresh, fallback and waits, origin, the post-412 walk, publication), driven by both the dataplane and racer-dst |
+| `read::walk` | `Fill`: one read's acquisition as a sans-IO state machine (owner targets, the candidate walk, stale membership refresh, fallback and waits, origin, the post-412 walk, publication), driven by both the dataplane and racer-dst |
 | `read::acquisition` | `PageAcquisition`: the walk plus the rankings, memberships and answers the dataplane keeps beside it, as effects (`Effect::Io`, `Report`, `Done`) and inputs |
 | `read::effect` | `EffectId`s that pair each machine effect with its answer |
 | `read::errors` | The retry/terminal table over the closed `Error` enum |

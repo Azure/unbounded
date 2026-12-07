@@ -241,10 +241,6 @@ const HOST_READ_MAPPING_LINES: usize = 5;
 
 // Declaration order is the counter index; names are the exported wire contract.
 metrics! { Event, EVENTS, EVENT_COUNT;
-            Self::PageHedgeStarted => "racer_page_hedges_started_total",
-            Self::PageHedgeWon => "racer_page_hedges_won_total",
-            Self::PageHedgeSuppressed => "racer_page_hedges_suppressed_total",
-            Self::PageHedgeDuplicateBytes => "racer_page_hedge_duplicate_reserved_bytes_total",
             Self::PeerAdmissionAccepted => "racer_peer_admission_accepted_total",
             Self::PeerAdmissionRejected => "racer_peer_admission_rejected_total",
             Self::PeerCircuitRejected => "racer_peer_circuit_rejected_total",
@@ -367,7 +363,6 @@ metrics! { Event, EVENTS, EVENT_COUNT;
             Self::RdmaPlanHttpNoRail => "racer_rdma_plan_http_total" { "reason=\"no_rail\"" },
             Self::RdmaPlanHttpIneligible => "racer_rdma_plan_http_total" { "reason=\"ineligible\"" },
             Self::RdmaPlanHttpOverflow => "racer_rdma_plan_http_total" { "reason=\"overflow\"" },
-            Self::RdmaPlanHttpDirect => "racer_rdma_plan_http_total" { "reason=\"direct_http\"" },
             Self::RdmaSendDeclinedNotPage => "racer_rdma_send_declined_total" { "reason=\"not_page\"" },
             Self::RdmaSendDeclinedPlan => "racer_rdma_send_declined_total" { "reason=\"plan_mismatch\"" },
             Self::RdmaActivationFailure => "racer_rdma_activation_failures_total",
@@ -406,8 +401,6 @@ metrics! { Event, EVENTS, EVENT_COUNT;
             Self::FillPeerResponseNs => "racer_fill_peer_response_nanoseconds_sum",
             Self::FillPeerDecryptCount => "racer_fill_peer_decrypt_nanoseconds_count",
             Self::FillPeerDecryptNs => "racer_fill_peer_decrypt_nanoseconds_sum",
-            Self::FillHedgeCount => "racer_fill_hedge_nanoseconds_count",
-            Self::FillHedgeNs => "racer_fill_hedge_nanoseconds_sum",
             Self::FillPublishCount => "racer_fill_publish_nanoseconds_count",
             Self::FillPublishNs => "racer_fill_publish_nanoseconds_sum",
             Self::FillDecryptCount => "racer_fill_decrypt_nanoseconds_count",

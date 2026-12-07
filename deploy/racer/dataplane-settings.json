@@ -41,9 +41,6 @@
   {"name": "RACER_METADATA_ENTRIES", "retired": true},
   {"name": "RACER_PEER_LISTEN", "retired": true},
   {"name": "RACER_DIAGNOSTICS_LISTEN", "retired": true},
-  {"name": "RACER_PAGE_HEDGE_DELAY_MS", "retired": true},
-  {"name": "RACER_PAGE_HEDGE_SLOTS", "retired": true},
-  {"name": "RACER_PAGE_HEDGE_BYTES", "retired": true},
   {"name": "RACER_CACHE_ORIGIN_CONNECTIONS_PER_WORKER", "retired": true},
   {"name": "RACER_ORIGIN_TRUST_BUNDLE", "retired": true},
   {"name": "RACER_AZURE_AUTHORITY_HOST", "retired": true},
@@ -127,5 +124,8 @@
   {"name": "RACER_PEER_ATTEMPT_TIMEOUT_MS", "retired": true},
   {"name": "RACER_SEND_TAG_PAIR", "retired": true},
   {"name": "RACER_DAEMONSET", "retired": true},
-  {"name": "RACER_SERVICE_ACCOUNT", "retired": true}
+  {"name": "RACER_SERVICE_ACCOUNT", "retired": true},
+  {"name": "RACER_PAGE_HEDGE_DELAY_MS", "retired": true},
+  {"name": "RACER_PAGE_HEDGE_SLOTS", "retired": true},
+  {"name": "RACER_PAGE_HEDGE_BYTES", "retired": true}
 ]

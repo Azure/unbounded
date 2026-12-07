@@ -594,21 +594,6 @@ struct LinkStats {
     flights: RefCell<Vec<Option<u16>>>,
 }
 impl Link {
-    fn direct_hedge_available(
-        &self,
-        _: &std::sync::Arc<crate::topology::Membership>,
-        _: &racer_wire::control::NodeId,
-    ) -> bool {
-        false
-    }
-    fn request_direct<'a>(
-        &'a self,
-        _: PeerRequest,
-        _: std::sync::Arc<crate::topology::Membership>,
-        _: &'a RequestScope,
-    ) -> Operation<'a, VerifiedResponse> {
-        panic!("hot-read demand fixture does not admit direct hedges")
-    }
     fn request<'a>(
         &'a self,
         request: PeerRequest,
@@ -1410,9 +1395,7 @@ fn production_range_windows(env: &racer_io::Env, old_provider: bool) -> Vec<Rc<L
                     demands: demands.clone(),
                     stats: stats[i].clone(),
                 }),
-                Link::direct_hedge_available,
                 Link::request,
-                Link::request_direct,
             )
         };
         let (local, endpoint, published) =

@@ -107,12 +107,6 @@ impl Coordinator {
         self.fill.dependencies.candidates.drivers()
     }
 
-    /// Expose the fill's hedge owner for coordinator tests.
-    #[cfg(test)]
-    pub(crate) fn hedge_owner(&self) -> Option<&std::sync::Arc<candidates::Hedges>> {
-        self.fill.hedge_owner()
-    }
-
     /// The coordinator's range streams, for tests.
     #[cfg(test)]
     pub(crate) fn streams(&self) -> &Rc<RangeStreams> {

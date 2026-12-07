@@ -4025,46 +4025,6 @@ fn disabled_rdma_turn_does_not_refresh_inventory() {
 }
 
 #[test]
-fn workers_share_configured_page_hedge_slots_and_bytes() {
-    let clock = racer_io::SimClock::new(907);
-    let env = racer_io::Env::new(racer_io::Driver::Uring, clock.ctx(0));
-    let mut config = crate::test_support::cluster::config(false);
-    config.page_hedge.slots = 1;
-    let node = Arc::new(NodeState::on(env.ctx.clone()));
-    let (first, _, _) = local_worker(&env, &config, &node, 0);
-    let owner = first.coordinator.hedge_owner().unwrap();
-    let (mut second, _, _) = local_worker(&env, &config, &node, 1);
-    let permit = owner.acquire(crate::model::PAGE_BYTES as usize).unwrap();
-    let wake = Arc::new(crate::test_support::WakeCounter::default());
-    let waker = std::task::Waker::from(wake.clone());
-    let mut cx = Context::from_waker(&waker);
-    assert!(permit.delay(&mut cx).is_pending());
-    clock.advance(config.page_hedge.delay);
-    // No listener/checkpoint startup in this composition-only fixture. Alarms
-    // must still wake before unrelated unstarted services report unavailable.
-    assert_eq!(second.poll_services(&mut cx, 1), Err(Error::Unavailable));
-    assert!(wake.count() > 0);
-    assert!(permit.delay(&mut cx).is_ready());
-    assert!(matches!(
-        second
-            .coordinator
-            .hedge_owner()
-            .unwrap()
-            .acquire(crate::model::PAGE_BYTES as usize),
-        Err(Error::Overloaded)
-    ));
-    drop(permit);
-    assert!(
-        second
-            .coordinator
-            .hedge_owner()
-            .unwrap()
-            .acquire(crate::model::PAGE_BYTES as usize)
-            .is_ok()
-    );
-}
-
-#[test]
 fn distributed_peer_listener_recovers_from_queue_pressure() {
     let env = racer_io::Env::host();
     let mut config = crate::test_support::cluster::config(false);

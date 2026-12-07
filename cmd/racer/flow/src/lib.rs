@@ -11,7 +11,7 @@
 //! Application authentication, error
 //! classification, request deadlines, and cancellation policy stay with callers.
 //!
-//! Endpoint circuits, adaptive admission, handoffs, and hedge alarms use distinct
+//! Endpoint circuits, adaptive admission, and handoffs use distinct
 //! ownership rules.
 //!
 //! [`coalesce`] provides worker-local flight state; the keyed table that drives it
@@ -27,8 +27,8 @@ pub use page_alloc::PoolStats;
 pub use pool_account::QuotaPoolAccount;
 pub use racer_flow_core::admission::{
     Adaptive, Admitted, Circuits, Config as AdaptiveConfig, Event as AdaptiveEvent, Handoff,
-    HandoffAdmission, HedgePermit, Hedges, Observer as AdaptiveObserver, Offer,
-    Outcome as AdaptiveOutcome, Permit as AdaptivePermit, Probe,
+    HandoffAdmission, Observer as AdaptiveObserver, Offer, Outcome as AdaptiveOutcome,
+    Permit as AdaptivePermit, Probe,
 };
 
 use std::{
