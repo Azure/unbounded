@@ -46,7 +46,7 @@ pub const SETUP_INTERVAL: Duration = Duration::from_secs(1);
 /// Background setup deadline.
 pub const SETUP_DEADLINE: Duration = rdma_verbs::SETUP_TIMEOUT;
 
-/// Default for [`Links::page_timeout`], as `RACER_RDMA_PAGE_TIMEOUT_MS`.
+/// Default for [`Links::page_timeout`].
 const DEFAULT_PAGE_TIMEOUT: Duration = Duration::from_secs(5);
 
 const GRANT_PREFIX: &[u8] = b"racer-rdma-grant-v2\0";

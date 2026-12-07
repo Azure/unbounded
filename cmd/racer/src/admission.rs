@@ -1454,9 +1454,7 @@ mod rules_equivalence_tests {
         let parsed = crate::config::Config::from_lookup(|_| Ok(None)).unwrap();
         assert_eq!(parsed.limits, Limits::default());
         check(parsed.limits.clone());
-        let mut scaled = parsed;
-        scaled.scale_limits(7).unwrap();
-        check(scaled.limits);
+        check(crate::sizing::scale(&parsed.limits, 7).unwrap());
         let one = NonZeroUsize::MIN;
         for connections in [1, 2, 3, 4, 7, 8, 11, 12, 13, 16, 65_536] {
             let connections = NonZeroUsize::new(connections).unwrap();

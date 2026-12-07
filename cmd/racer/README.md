@@ -48,9 +48,9 @@ Other rules:
 - Errors name the variable, its value, and the rule it broke, for example
   `RACER_RANGE_WINDOW_PAGES="65": must be from 1 to 64`.
 - A budget that I/O workers share, such as `RACER_PLAINTEXT_BYTES`, is a
-  node-wide total when set. Unset, its per-worker default is multiplied by the
-  final worker count and may be lowered to fit node memory or the open-file
-  limit.
+  per-worker value. Startup multiplies it by the planned worker count, lowers
+  the node-wide total to fit node memory or the open-file limit, and divides
+  it back across the final workers.
 
 Renamed and removed Prometheus metrics (no compatibility aliases). Update
 dashboards and alerts that use the old names:
