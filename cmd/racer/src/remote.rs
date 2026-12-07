@@ -123,7 +123,7 @@ impl RemoteEndpoint {
         Self::new(host, port, Some(tls))
     }
 
-    /// Use an explicit TLS policy (for example a forced [`http1::tls::TlsMode`]).
+    /// Use an explicit TLS policy.
     pub fn with_tls(host: &str, port: u16, tls: TlsClient) -> Result<Self> {
         Self::new(host, port, Some(tls))
     }

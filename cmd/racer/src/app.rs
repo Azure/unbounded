@@ -471,6 +471,7 @@ impl Application {
 
     /// Discover resources, enroll the node, and run its worker group until shutdown.
     pub fn run(mut self) -> Result<()> {
+        http1::tls::probe_kernel_tls();
         self.discovered_nics = crate::rdma::inventory();
         let mut plan = AffinityPlan::discover(&self.config)?;
         log_worker_plan("planned", &plan);

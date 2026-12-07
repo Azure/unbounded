@@ -1280,9 +1280,6 @@ impl<C: Context> ConnectionLease<C> {
     }
 
     /// Swap in a fresh socket for a reconnect.
-    pub(crate) fn replace_socket(&mut self, fd: Rc<Descriptor>) {
-        self.fd = fd;
-    }
 
     /// Retain a userspace TLS record layer with this connection.
     pub(crate) fn attach_userspace_tls(&mut self, tls: Box<crate::tls::Userspace<C>>) {
@@ -1889,46 +1886,22 @@ impl<C: Context> HttpPool<C> {
         let Some(address) = address else {
             return Ok(connection);
         };
-        let mut connection = self
+        let connection = self
             .connect_socket(connection, address.clone(), scope)
             .await?;
         let Some(tls) = endpoint.tls() else {
             return Ok(connection);
         };
-        let mut userspace = false;
-        loop {
-            match crate::tls::establish::<C>(
-                &self.reactor,
-                &self.context,
-                connection,
-                tls,
-                userspace,
-                scope,
-            )
-            .await?
-            {
-                crate::tls::Established::Ready(ready) => return Ok(ready),
-                crate::tls::Established::Retry(mut retry) if !userspace => {
-                    // The kernel rejected the negotiated keys after the socket
-                    // switched to the `tls` ULP. Close it and redo TCP and the
-                    // handshake on a fresh socket under the same scope.
-                    scope.check()?;
-                    let fd = racer_io::scoped::descriptor::socket(
-                        self.reactor.sim_os().as_ref(),
-                        socket_domain(&address),
-                    )?;
-                    if matches!(address, SocketAddress::Inet(_)) {
-                        fd.enable_tcp_nodelay(self.config.tcp_nodelay)
-                            .map_err(|_| racer_io::Error::Io)?;
-                    }
-                    retry.replace_socket(Rc::new(fd));
-                    connection = self.connect_socket(retry, address.clone(), scope).await?;
-                    userspace = true;
-                }
-                crate::tls::Established::Retry(_) => {
-                    return Err(racer_io::Error::Unavailable.into());
-                }
-            }
+        match crate::tls::establish::<C>(
+            &self.reactor,
+            &self.context,
+            connection,
+            tls,
+            scope,
+        )
+        .await?
+        {
+            crate::tls::Established::Ready(ready) => Ok(ready),
         }
     }
 
