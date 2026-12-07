@@ -1,5 +1,5 @@
 //! Pure flow-control mechanisms: keyed coalescing, flight lifecycle state, adaptive admission,
-//! endpoint circuits, hedges, FIFO bookkeeping, progress prediction, and subscription fanout.
+//! endpoint circuits, hedges, progress prediction, and subscription fanout.
 //!
 //! `racer-core` re-exports this crate as `racer_core::flow`; `flow-control` re-exports it and adds
 //! the IO-bound parts (charged buffers and quotas over `page-alloc`).
@@ -19,9 +19,6 @@ pub mod admission;
 
 /// Keyed cohorts and completion-owned flight tracking.
 pub mod coalesce;
-
-/// Deadline-aware FIFO admission bookkeeping.
-pub mod fifo;
 
 /// Progress prediction and bounded synchronous reclamation.
 pub mod progress;
