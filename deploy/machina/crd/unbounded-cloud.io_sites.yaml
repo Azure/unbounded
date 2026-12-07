@@ -88,8 +88,7 @@ spec:
                   centerPivot:
                     description: |-
                       CenterPivot updates the Site's Azure Container Linux nodes from
-                      Nebraska. It is disabled unless enabled is true. See
-                      designs/centerpivot.md.
+                      Nebraska. It is disabled unless enabled is true.
                     properties:
                       apps:
                         description: |-

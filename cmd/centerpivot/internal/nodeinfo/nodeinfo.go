@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Package nodeinfo publishes a node's agent-info annotation from the host's
-// files, until trident-acl-agent writes it itself (designs/centerpivot.md,
-// section 4.3). It runs in the centerpivot-node-info DaemonSet.
+// files, until trident-acl-agent writes it itself. It runs in the
+// centerpivot-node-info DaemonSet.
 package nodeinfo
 
 import (

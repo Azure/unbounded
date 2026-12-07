@@ -60,7 +60,7 @@ const (
 )
 
 // Reconciler takes each node with an update slot through its update, one
-// step per pass, without blocking (designs/centerpivot.md, section 4.4).
+// step per pass, without blocking.
 type Reconciler struct {
 	Client client.Client
 	// Reader reads CA ConfigMaps straight from the API server, so the
@@ -574,7 +574,7 @@ func waitForStatus(p *pass, status *contract.Status, deadline time.Duration, kee
 }
 
 // endGrant ends the grant the state has left to end, by telling Nebraska its
-// update failed, as the node (designs/centerpivot.md, section 4.7).
+// update failed, as the node.
 func (r *Reconciler) endGrant(ctx context.Context, p *pass) error {
 	grant := p.state.EndGrant
 	if grant == nil {

@@ -153,8 +153,7 @@ type SiteComponents struct {
 	TokenRefresher *TokenRefresherComponentSpec `json:"tokenRefresher,omitempty"`
 
 	// CenterPivot updates the Site's Azure Container Linux nodes from
-	// Nebraska. It is disabled unless enabled is true. See
-	// designs/centerpivot.md.
+	// Nebraska. It is disabled unless enabled is true.
 	// +optional
 	CenterPivot *CenterPivotComponentSpec `json:"centerPivot,omitempty"`
 }

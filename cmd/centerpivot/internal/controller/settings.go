@@ -146,8 +146,7 @@ func (s Settings) FinalizeDeadline() time.Duration {
 
 // Validate checks that every update can end its grant in time: staging, the
 // drain, finalizing, and the restart, each to its deadline, and grantMargin,
-// must fit in the update timeout (designs/centerpivot.md, section 4.8). The
-// Site's CRD checks the same.
+// must fit in the update timeout. The Site's CRD checks the same.
 func (s Settings) Validate() error {
 	if _, err := intstr.GetScaledValueFromIntOrPercent(&s.MaxUnavailable, 100, false); err != nil {
 		return fmt.Errorf("maxUnavailable: %w", err)
@@ -162,7 +161,7 @@ func (s Settings) Validate() error {
 
 // TimeLeftToFinalize reports whether a grant from grantedAt still has time
 // for the finalize and the restart, each to its deadline, with grantMargin to
-// spare (designs/centerpivot.md, section 4.8).
+// spare.
 func (s Settings) TimeLeftToFinalize(grantedAt, now time.Time) bool {
 	return now.Sub(grantedAt)+s.FinalizeDeadline()+s.RestartDeadline <= s.UpdateTimeout-grantMargin
 }

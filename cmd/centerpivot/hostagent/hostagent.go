@@ -88,7 +88,7 @@ type configureTridentACLAgent struct {
 // annotations with kubelet's credentials, and reports the version in
 // os-release's VERSION_ID. It runs only on an ACL host whose
 // MachineConfiguration labels the node managed, and undoes its configuration
-// when the label goes. See the appendix of designs/centerpivot.md.
+// when the label goes.
 func ConfigureTridentACLAgent(log *slog.Logger, goalState *goalstates.NodeStart) phases.Task {
 	return &configureTridentACLAgent{log: log, goalState: goalState}
 }

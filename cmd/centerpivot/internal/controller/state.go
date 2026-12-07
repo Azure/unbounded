@@ -19,8 +19,7 @@ import (
 	"github.com/Azure/unbounded/cmd/centerpivot/internal/omaha"
 )
 
-// Phase is where a node is in its update (designs/centerpivot.md, section
-// 4.5).
+// Phase is where a node is in its update.
 type Phase string
 
 // The phases. A node without a state is Idle.

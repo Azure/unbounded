@@ -20,9 +20,8 @@ import (
 	"github.com/Azure/unbounded/cmd/centerpivot/internal/names"
 )
 
-// Scheduler hands out update slots (designs/centerpivot.md, section 4.2). It
-// is the only writer of the Checking phase; the Reconciler takes the node from
-// there. It runs only on the leader.
+// Scheduler hands out update slots. It is the only writer of the Checking
+// phase; the Reconciler takes the node from there. It runs only on the leader.
 type Scheduler struct {
 	Client   client.Client
 	Clock    clock.PassiveClock

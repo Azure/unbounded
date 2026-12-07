@@ -3,7 +3,7 @@
 
 // Package controller is centerpivot's controller: a scheduler that hands out
 // update slots, and a node reconciler that takes each node with a slot
-// through its update, one step per pass. See designs/centerpivot.md.
+// through its update, one step per pass.
 package controller
 
 import (
