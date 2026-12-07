@@ -260,7 +260,7 @@ fn plain_http_reads_pages_and_classifies_errors_on_one_connection() {
         etag: "\"v1\"".into(),
     }));
     let state = blobs.clone();
-    let (address, accepted, server) = serve(None, 1, move |head, _| azure(head, &state));
+    let (address, accepted, server) = serve(None, 2, move |head, _| azure(head, &state));
     let url = format!("http://127.0.0.1:{}/account/models", address.port());
     let f = fixture(
         reactor,
@@ -324,8 +324,8 @@ fn plain_http_reads_pages_and_classifies_errors_on_one_connection() {
         "\"v2\""
     );
 
-    // Error bodies were drained, so every request reused one connection.
-    assert_eq!(accepted.load(Ordering::SeqCst), 1);
+    // Error bodies were drained; metadata and bulk each keep one connection.
+    assert_eq!(accepted.load(Ordering::SeqCst), 2);
     drop(f);
     server.join().unwrap();
 }
@@ -339,7 +339,7 @@ fn https_with_a_private_ca_by_name() {
         etag: "\"v1\"".into(),
     }));
     let state = blobs.clone();
-    let (address, accepted, server) = serve(Some(identity.server.clone()), 1, move |head, _| {
+    let (address, accepted, server) = serve(Some(identity.server.clone()), 2, move |head, _| {
         assert!(head.contains("\r\nHost: account.blob.example:"));
         azure(head, &state)
     });
@@ -365,7 +365,7 @@ fn https_with_a_private_ca_by_name() {
             .collect::<Vec<_>>()
     );
     assert_eq!(f.metadata("missing").err(), Some(Error::NotFound));
-    assert_eq!(accepted.load(Ordering::SeqCst), 1);
+    assert_eq!(accepted.load(Ordering::SeqCst), 2);
     drop(f);
     server.join().unwrap();
 }
@@ -449,7 +449,7 @@ fn workload_identity_uses_its_configured_tenant() {
     assert_eq!(f.metadata("small").unwrap().metadata.length, 5);
     assert_eq!(
         *seen.lock().unwrap(),
-vec![
+        vec![
             Some("Bearer wi-token".to_owned()),
             Some("Bearer wi-token".to_owned())
         ]
@@ -468,7 +468,7 @@ fn decoded_response_head_stays_charged_while_the_exchange_lives() {
         etag: "\"v1\"".into(),
     }));
     let state = blobs.clone();
-    let (address, accepted, server) = serve(None, 1, move |head, _| azure(head, &state));
+    let (address, accepted, server) = serve(None, 2, move |head, _| azure(head, &state));
     let url = format!("http://127.0.0.1:{}/account/models", address.port());
     let f = fixture(
         reactor.clone(),

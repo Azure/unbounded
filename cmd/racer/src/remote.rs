@@ -73,20 +73,8 @@ impl Resolver for DnsResolver {
 }
 
 /// Host, port, and optional TLS policy; equality and order ignore resolved state.
-///
-/// A clone made by [`Self::address_sequence`] shares the resolved addresses but
-/// walks them with its own cursor; it still compares equal to the original.
 #[derive(Clone)]
-pub struct RemoteEndpoint(Arc<Inner>, Option<Arc<Mutex<Option<Sequence>>>>);
-
-/// Per-exchange walk over the resolved addresses: the shared rotation picks
-/// `start` on the first connect, later connects take `start + 1`, `start + 2`, ...
-#[derive(Clone, Copy)]
-struct Sequence {
-    start: usize,
-
-    taken: usize,
-}
+pub struct RemoteEndpoint(Arc<Inner>);
 
 struct Inner {
     host: String,
@@ -132,16 +120,13 @@ impl RemoteEndpoint {
         if port == 0 {
             return Err(Error::InvalidConfiguration);
         }
-        Ok(Self(
-            Arc::new(Inner {
-                literal: host.parse().ok(),
-                host: host.to_ascii_lowercase(),
-                port,
-                tls,
-                cache: Mutex::default(),
-            }),
-            None,
-        ))
+        Ok(Self(Arc::new(Inner {
+            literal: host.parse().ok(),
+            host: host.to_ascii_lowercase(),
+            port,
+            tls,
+            cache: Mutex::default(),
+        })))
     }
 
     /// Host without IPv6 brackets.
@@ -230,19 +215,7 @@ impl RemoteEndpoint {
         if cache.addresses.is_empty() {
             return Err(Error::Unavailable);
         }
-        let index = match &self.1 {
-            None => Self::rotate(&mut cache),
-            Some(sequence) => {
-                let mut sequence = sequence.lock().unwrap_or_else(|e| e.into_inner());
-                let current = sequence.get_or_insert_with(|| Sequence {
-                    start: Self::rotate(&mut cache),
-                    taken: 0,
-                });
-                let index = current.start.wrapping_add(current.taken);
-                current.taken = current.taken.wrapping_add(1);
-                index
-            }
-        };
+        let index = Self::rotate(&mut cache);
         Ok(cache.addresses[index % cache.addresses.len()])
     }
 
@@ -250,26 +223,6 @@ impl RemoteEndpoint {
         let index = cache.next % cache.addresses.len();
         cache.next = cache.next.wrapping_add(1);
         index
-    }
-
-    /// Clone for one exchange's connect attempts. Its first connect takes the
-    /// shared rotation's next address; each retry takes the following resolved
-    /// address, so [`Self::address_count`] attempts try every address once even
-    /// while other exchanges rotate the shared cursor concurrently. Reused idle
-    /// connections take no address and leave the shared rotation untouched.
-    pub fn address_sequence(&self) -> Self {
-        Self(self.0.clone(), Some(Arc::default()))
-    }
-
-    /// Addresses this [`Self::address_sequence`] clone has handed to connects.
-    /// Always 0 for IP literals and for endpoints that are not sequences.
-    pub fn addresses_taken(&self) -> usize {
-        self.1.as_ref().map_or(0, |sequence| {
-            sequence
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .map_or(0, |current| current.taken)
-        })
     }
 
     /// Number of distinct addresses a connect may try: 1 for IP literals,
