@@ -89,9 +89,24 @@ pub async fn exchange_head(
             error,
         })
 }
+/// Take the saved request for a stale-connection retry. Returns `Ok(None)`
+/// when the failure is retryable but the one retry was already used, and
+/// `Err(failure.error)` for every non-retryable failure.
+pub fn stale_retry(
+    retry: &mut Option<MessageHead>,
+    failure: &ExchangeFailure,
+    scope: &RequestScope,
+) -> Result<Option<MessageHead>> {
+    if failure.stale && scope.check().is_ok() {
+        Ok(retry.take())
+    } else {
+        Err(failure.error)
+    }
+}
+
 pub struct RacerOpaque;
 impl http1::Opaque for RacerOpaque {
-    const NAMES: &'static [&'static str] = &["authorization", "racer-metadata"];
+    const NAMES: &'static [&'static str] = http1::OPAQUE_FIELDS;
 }
 pub type Codec = http1::Codec<RacerOpaque>;
 pub type ConnectionLease = http1::connection::ConnectionLease<HttpContext>;

@@ -109,7 +109,7 @@ impl From<racer_io::Error> for Error {
 pub struct Opaque;
 
 impl http1::Opaque for Opaque {
-    const NAMES: &'static [&'static str] = &["authorization", "racer-metadata"];
+    const NAMES: &'static [&'static str] = http1::OPAQUE_FIELDS;
 }
 
 type Codec = http1::Codec<Opaque>;

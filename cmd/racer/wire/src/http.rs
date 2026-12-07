@@ -104,6 +104,9 @@ pub trait Opaque: 'static {
     const NAMES: &'static [&'static str];
 }
 
+/// Opaque fields shared by the Racer origin and peer HTTP profiles.
+pub const OPAQUE_FIELDS: &[&str] = &["authorization", "racer-metadata"];
+
 impl Opaque for () {
     /// The default codec has no opaque field names.
     const NAMES: &'static [&'static str] = &[];

@@ -268,14 +268,14 @@ impl AzureTransport for PoolTransport {
                     .await?;
                 match exchange_head(&self.io, lease, head, scope, MAX_RESPONSE_HEAD).await {
                     Ok(response) => break response,
-                    Err(failure) if failure.stale && scope.check().is_ok() => {
-                        let Some(again) = retry.take() else {
-                            return Err(failure.error);
-                        };
-                        self.pool.discard_idle(&endpoint);
-                        head = again;
-                    }
-                    Err(failure) => return Err(failure.error),
+                    Err(failure) => match crate::http::stale_retry(&mut retry, &failure, scope) {
+                        Ok(Some(again)) => {
+                            self.pool.discard_idle(&endpoint);
+                            head = again;
+                        }
+                        Ok(None) => return Err(failure.error),
+                        Err(error) => return Err(error),
+                    },
                 }
             };
             Ok(PoolExchange {
