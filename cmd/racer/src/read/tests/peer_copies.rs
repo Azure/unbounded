@@ -446,7 +446,7 @@ fn bounded_admission_signed_remote_saturation_exits_without_request_expiry() {
         (ordered[1].clone(), Reply::Miss),
         (ordered[2].clone(), Reply::Miss),
     ]);
-    let mut budget = AcquisitionBudget::new(source.scope.deadline.0, 16, 32);
+    let mut budget = AcquisitionBudget::new(source.scope.deadline.0, 16);
     let result = acquire(&mut source, &mut budget);
     assert!(result.is_err());
     assert!(
@@ -472,7 +472,7 @@ fn serial_zero_grant_reaches_real_pending_and_disk_copy() {
         let mut target = fixture(&env);
         target.reactor.init().unwrap();
         let _ = futures::executor::block_on(target.fill.dependencies.writer.open()).unwrap();
-        let mut seed_budget = AcquisitionBudget::new(target.scope.deadline.0, 4, 8);
+        let mut seed_budget = AcquisitionBudget::new(target.scope.deadline.0, 4);
         let seeded = if missing {
             None
         } else {
@@ -580,10 +580,7 @@ fn serial_zero_grant_reaches_real_pending_and_disk_copy() {
             [false, false, true]
         );
         assert!(calls.iter().all(|c| c.4 == scope.deadline.0));
-        assert_eq!(
-            (budget.remaining_attempts(), budget.remaining_links()),
-            (0, 0)
-        );
+        assert_eq!(budget.remaining_attempts(), 0);
         assert_eq!(scope.check(), Ok(()));
         assert_eq!(source.origin.calls.get(), 0);
         assert_eq!(
@@ -604,7 +601,7 @@ fn serial_zero_grant_reaches_real_pending_and_disk_copy() {
         // Independent signed control with the SAME original ceiling and last-route
         // allowance, not a retry or a replenishment of the exhausted acquisition.
         peers.reply(&ordered[2], Reply::Serve);
-        let mut control_budget = AcquisitionBudget::new(scope.deadline.0, 1, 4);
+        let mut control_budget = AcquisitionBudget::new(scope.deadline.0, 1);
         let operation = PeerOperation::Page {
             page: source.page.clone(),
             mode: FetchMode::CopyOnly,
@@ -643,13 +640,7 @@ fn serial_zero_grant_reaches_real_pending_and_disk_copy() {
             };
             assert_eq!(ciphertext.bytes(), expected);
         }
-        assert_eq!(
-            (
-                control_budget.remaining_attempts(),
-                control_budget.remaining_links()
-            ),
-            (0, 0)
-        );
+        assert_eq!(control_budget.remaining_attempts(), 0);
         assert_eq!(scope.check(), Ok(()));
         drop(endpoint);
     }
@@ -696,7 +687,7 @@ fn serial_zero_grant_copy_failures_and_positive_grant_acquire() {
                 (ordered[2].clone(), last),
             ]);
             let deadline = f.scope.deadline.0;
-            let mut budget = AcquisitionBudget::new(deadline, attempts, 16);
+            let mut budget = AcquisitionBudget::new(deadline, attempts);
             let result = acquire(&mut f, &mut budget);
             match case {
                 "good" => {
@@ -727,10 +718,7 @@ fn serial_zero_grant_copy_failures_and_positive_grant_acquire() {
                 }
             );
             assert!(calls.iter().all(|c| c.4 == deadline));
-            assert_eq!(
-                (budget.remaining_attempts(), budget.remaining_links()),
-                (0, 0)
-            );
+            assert_eq!(budget.remaining_attempts(), 0);
             assert_eq!(budget.deadline(), deadline);
             assert_eq!(f.origin.calls.get(), 0);
             assert_eq!(f.crypto.outstanding(), 0);
@@ -813,10 +801,7 @@ fn serial_zero_grant_cancel_waits_for_accepted_copy_fence() {
     ));
     drop(resolve);
     assert!(allocation.upgrade().is_none());
-    assert_eq!(
-        (budget.remaining_attempts(), budget.remaining_links()),
-        (0, 0)
-    );
+    assert_eq!(budget.remaining_attempts(), 0);
     assert_eq!(budget.deadline(), deadline);
     assert_eq!(peers.calls.borrow().len(), 3);
     assert_eq!(f.origin.calls.get(), 0);
@@ -831,7 +816,7 @@ fn serial_zero_grant_predicate_matches_unpartitioned_remote_grant() {
         let mut f = fixture(&env);
         let (peers, ordered) = install_peers(&env, &mut f, None);
         peers.reply(&ordered[0], Reply::Copy(encrypted_copy(&mut f)));
-        let mut budget = AcquisitionBudget::new(f.scope.deadline.0, attempts, 16);
+        let mut budget = AcquisitionBudget::new(f.scope.deadline.0, attempts);
         let result = acquire(&mut f, &mut budget);
         let calls = peers.calls.borrow();
         if attempts == 0 {
@@ -845,7 +830,6 @@ fn serial_zero_grant_predicate_matches_unpartitioned_remote_grant() {
         assert_eq!(calls[0].2, grant);
         assert_eq!(calls[0].1, grant == 0);
         assert_eq!(budget.remaining_attempts() + 1 + grant, attempts);
-        assert_eq!(budget.remaining_links(), 12);
     }
 }
 
@@ -877,7 +861,7 @@ fn invalid_signed_selection_falls_back_without_resetting_acquisition_budget() {
                 &f.membership,
                 peers.requester(),
             );
-            let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 10, 18);
+            let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 10);
             let demand = racer_core::subscriptions::Demand::new(vec![
                 flow_control::subscriptions::Interval { start: 0, end: 1 },
             ])
@@ -923,7 +907,6 @@ fn invalid_signed_selection_falls_back_without_resetting_acquisition_budget() {
             assert_eq!(peers.calls.borrow().len(), 2);
             assert!(peers.replies.borrow().is_empty());
             assert!(budget.remaining_attempts() < 10);
-            assert!(budget.remaining_links() < 18);
             assert_eq!(budget.deadline(), f.scope.deadline.0);
             endpoint.uninstall().unwrap();
         }
@@ -954,7 +937,7 @@ fn open_subscription_selects_no_peers_after_switching_to_passthrough_local() {
     let selection =
         crate::read::range_stream::Selection::for_test(&scheduler, f.page.version.clone(), demand);
     f.set_mode(&env, racer_wire::control::CacheMode::PassthroughLocal);
-    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 10, 18);
+    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 10);
     let mut work = Box::pin(f.fill.select_subscription(
         &selection,
         f.membership.clone(),
@@ -1013,8 +996,8 @@ fn hedged_plaintext_validates_aead_and_preserves_singleflight_and_original_credi
         ]);
         peers.primary_polls.set(40);
         let metrics = enable_hedge(&env, &mut f, &peers);
-        let mut first_budget = AcquisitionBudget::new(f.scope.deadline.0, 10, 18);
-        let mut second_budget = AcquisitionBudget::new(f.scope.deadline.0, 10, 18);
+        let mut first_budget = AcquisitionBudget::new(f.scope.deadline.0, 10);
+        let mut second_budget = AcquisitionBudget::new(f.scope.deadline.0, 10);
         let (first, second) = drive(
             async {
                 futures::join!(
@@ -1052,10 +1035,6 @@ fn hedged_plaintext_validates_aead_and_preserves_singleflight_and_original_credi
         assert_eq!(
             first_budget.remaining_attempts() + second_budget.remaining_attempts(),
             17
-        );
-        assert_eq!(
-            first_budget.remaining_links() + second_budget.remaining_links(),
-            34
         );
         assert!(
             peers
@@ -1126,16 +1105,9 @@ fn hedge_suppresses_without_independent_route_credits_or_local_memory() {
                 )
                 .unwrap()
         });
-        let mut budget = AcquisitionBudget::new(
-            f.scope.deadline.0,
-            if reason == "credits" { 5 } else { 10 },
-            if reason == "credits" { 9 } else { 18 },
-        );
-        let before = (
-            budget.remaining_attempts(),
-            budget.remaining_links(),
-            budget.deadline(),
-        );
+        let mut budget =
+            AcquisitionBudget::new(f.scope.deadline.0, if reason == "credits" { 5 } else { 10 });
+        let before = (budget.remaining_attempts(), budget.deadline());
         let candidates = crate::topology::Candidates {
             membership: f.membership.clone(),
             ordered,
@@ -1144,7 +1116,7 @@ fn hedge_suppresses_without_independent_route_credits_or_local_memory() {
             page: f.page.clone(),
             mode: FetchMode::Acquire,
         };
-        // racer-core finds five attempts and nine links too few to hedge
+        // racer-core finds five attempts too few to hedge
         // (`walk::tests::hedge_rules`).
         let eligible = reason != "credits";
         let result = futures::executor::block_on(f.fill.dependencies.candidates.hedge_page(
@@ -1162,14 +1134,7 @@ fn hedge_suppresses_without_independent_route_credits_or_local_memory() {
             result,
             Ok((None, racer_core::read::walk::HedgeEnd::NotStarted))
         ));
-        assert_eq!(
-            before,
-            (
-                budget.remaining_attempts(),
-                budget.remaining_links(),
-                budget.deadline()
-            )
-        );
+        assert_eq!(before, (budget.remaining_attempts(), budget.deadline()));
         assert!(peers.calls.borrow().is_empty());
         assert_eq!(metrics.count(Event::PageHedgeSuppressed), 1);
         assert_eq!(metrics.count(Event::PageHedgeStarted), 0);
@@ -1228,7 +1193,7 @@ fn retained_small_copy_admits_actual_plaintext_with_live_pressure() {
                 disk_token: None,
             })
             .unwrap();
-        let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8, 16);
+        let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8);
         let result = drive(
             f.fill.acquire(
                 f.page.clone(),
@@ -1521,7 +1486,7 @@ fn hedge_stalled_primary_copy_miss_keeps_time_and_credits_for_later_acquire() {
             peers.reply(&ordered[2], Reply::Copy(good));
         }
         let start = sim_ctx.clock.now();
-        let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 10, 18);
+        let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 10);
         let result = acquire(&mut f, &mut budget).unwrap();
         assert_eq!(result.plaintext.bytes(), b"abc");
         assert!(peers.canceled_primary.get());
@@ -1596,14 +1561,14 @@ fn hedge_stale_membership_refreshes_once_without_fresh_credits() {
             } else {
                 peers.reply(&next[0], Reply::Copy(good));
             }
-            let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 10, 18);
+            let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 10);
             let result = acquire(&mut f, &mut budget);
             assert_eq!(result.unwrap().plaintext.bytes(), b"abc");
             assert_eq!(
                 peers.calls.borrow().len(),
                 usize::from(secondary_stale) + usize::from(stale_again) + 2
             );
-            assert!(budget.remaining_attempts() < 10 && budget.remaining_links() < 18);
+            assert!(budget.remaining_attempts() < 10);
             assert_eq!(budget.deadline(), f.scope.deadline.0);
             assert_eq!(
                 metrics.count(Event::PageHedgeStarted),
@@ -1625,7 +1590,7 @@ fn hedge_continuation_preserves_version_failure_and_never_restarts_consumed_prim
             .cloned()
             .map(|node| (node, Reply::VersionUnavailable)),
     );
-    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 10, 18);
+    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 10);
     assert!(matches!(
         acquire(&mut f, &mut budget),
         Err(Error::VersionUnavailable)
@@ -1647,17 +1612,14 @@ fn hedge_default_budget_never_sends_underfunded_second_cold_fallback() {
         (ordered[1].clone(), Reply::Miss),
         (ordered[1].clone(), Reply::Miss),
     ]);
-    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8, 16);
+    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8);
     assert!(matches!(
         acquire(&mut f, &mut budget),
         Err(Error::Unavailable)
     ));
     assert_eq!(peers.calls.borrow().len(), 3);
     assert_eq!(metrics.count(Event::PageHedgeStarted), 1);
-    assert_eq!(
-        (budget.remaining_attempts(), budget.remaining_links()),
-        (2, 6)
-    );
+    assert_eq!(budget.remaining_attempts(), 2);
     assert_eq!(budget.deadline(), f.scope.deadline.0);
 }
 
@@ -1856,18 +1818,15 @@ fn hedge_cold_backup_coordinators_probe_predecessors_then_reach_origin_with_orig
             endpoints.push(endpoint);
             mesh.nodes.borrow_mut().push(coordinator);
         }
-        let (attempts, links) = if target_rank == 1 { (8, 16) } else { (10, 18) };
+        let attempts = if target_rank == 1 { 8 } else { 10 };
         let mut budget = if target_rank == 1 {
             crate::read::range_stream::client_page_budget_for_test(
                 fixtures[source].scope.deadline.0,
             )
         } else {
-            AcquisitionBudget::new(fixtures[source].scope.deadline.0, attempts, links)
+            AcquisitionBudget::new(fixtures[source].scope.deadline.0, attempts)
         };
-        assert_eq!(
-            (budget.remaining_attempts(), budget.remaining_links()),
-            (attempts, links)
-        );
+        assert_eq!(budget.remaining_attempts(), attempts);
         let source_fill = fixtures[source].fill.clone();
         let page = fixtures[source].page.clone();
         let context = OriginContext {
@@ -1939,7 +1898,7 @@ fn hedge_cold_backup_coordinators_probe_predecessors_then_reach_origin_with_orig
                     && !copy
                     && *attempts == target_rank as u32 + 1)
         );
-        assert!(budget.remaining_attempts() <= attempts && budget.remaining_links() <= links);
+        assert!(budget.remaining_attempts() <= attempts);
         drop(endpoints);
     }
 }
@@ -1996,7 +1955,7 @@ fn hedge_full_page_exact_plaintext_quotas_suppress_before_spending_serial_credit
             peers.primary_polls.set(40);
             peers.reply(&ordered[1], Reply::Copy(copy));
         }
-        let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 10, 18);
+        let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 10);
         let result = acquire(&mut f, &mut budget).unwrap();
         assert_eq!(result.plaintext.bytes().len(), PAGE_BYTES as usize);
         assert_eq!(peers.calls.borrow().len(), if pages == 4 { 2 } else { 1 });
@@ -2081,7 +2040,7 @@ fn hedge_authenticated_metadata_conflict_cannot_win_over_retained_descriptor() {
             (ordered[0].clone(), Reply::Copy(good)),
             (ordered[1].clone(), Reply::Copy(bad)),
         ]);
-        let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 10, 18);
+        let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 10);
         let result = acquire(&mut f, &mut budget).unwrap();
         assert_eq!(result.metadata.length, PAGE_BYTES + 3);
         assert_eq!(result.metadata.content_type, retained.metadata.content_type);
@@ -2110,7 +2069,7 @@ fn hedge_loser_child_cancels_accepted_crypto_but_waits_for_completion_fence() {
         page: f.page.clone(),
         mode: FetchMode::Acquire,
     };
-    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 10, 18);
+    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 10);
     let scopes = RefCell::new(Vec::<RequestScope>::new());
     let primary_canceled = Cell::new(false);
     let mut pair = Box::pin(f.fill.dependencies.candidates.hedge_page(
@@ -2185,7 +2144,7 @@ fn expiry_snapshot_overlapped_hedge_validation_stays_composite() {
         (ordered[0].clone(), Reply::Copy(good.clone())),
         (ordered[1].clone(), Reply::Copy(good)),
     ]);
-    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 10, 18);
+    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 10);
     let mut acquire = f.fill.acquire(
         f.page.clone(),
         f.membership.clone(),
@@ -2422,7 +2381,7 @@ fn a_signed_rank0_answer_keeps_its_busy_pages_waiting() {
     assert_eq!(state(&f), Rank0State::Overdue);
     // Rank 0 answers this page's probe with a miss: this owner fetches it, and rank 0 is alive.
     peers.reply(&ordered[0], Reply::Miss);
-    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8, 16);
+    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8);
     acquire(&mut f, &mut budget).unwrap();
     assert_eq!(f.fill.metrics.count(Event::OriginWalkRank0Miss), 1);
     assert_eq!(state(&f), Rank0State::Fetching);
@@ -2444,7 +2403,7 @@ fn unusable_peer_copy_advances_to_alternate_or_authorized_origin() {
                     Reply::Copy(if use_origin { bad } else { good.clone() }),
                 ),
             ]);
-            let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8, 16);
+            let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8);
             let result = acquire(&mut f, &mut budget).unwrap();
             assert_published(&f, &result, rank.is_some());
             assert_eq!(f.origin.calls.get(), usize::from(use_origin));
@@ -2511,7 +2470,6 @@ fn unusable_peer_copy_advances_to_alternate_or_authorized_origin() {
                 budget.remaining_attempts(),
                 8 - spent - f.origin.calls.get() as u32
             );
-            assert_eq!(budget.remaining_links(), 8);
             assert_eq!(budget.deadline(), f.scope.deadline.0);
         }
     }
@@ -2556,7 +2514,7 @@ fn peer_ciphertext_from_another_version_cannot_be_published_under_the_pin() {
             ciphertext,
         }),
     );
-    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8, 16);
+    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8);
     let result = acquire(&mut f, &mut budget).unwrap();
     assert_published(&f, &result, true);
     assert_eq!(f.origin.calls.get(), 1);
@@ -2581,7 +2539,7 @@ fn origin_version_miss_checks_every_later_copy_without_claiming_false_absence() 
                 Reply::Copy(if healthy_last { good.clone() } else { bad }),
             ),
         ]);
-        let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8, 16);
+        let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8);
         let result = acquire(&mut f, &mut budget);
         if healthy_last {
             let result = result.unwrap();
@@ -2601,7 +2559,6 @@ fn origin_version_miss_checks_every_later_copy_without_claiming_false_absence() 
                 .all(|(_, copy, credits, _, _)| *copy && *credits == 0)
         );
         assert_eq!(budget.remaining_attempts(), 5);
-        assert_eq!(budget.remaining_links(), 8);
     }
 }
 
@@ -2617,7 +2574,7 @@ fn corrupt_predecessor_evidence_survives_origin_and_later_copy_misses() {
         (ordered[0].clone(), Reply::Copy(bad)),
         (ordered[2].clone(), Reply::Miss),
     ]);
-    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8, 16);
+    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8);
     assert!(matches!(
         acquire(&mut f, &mut budget),
         Err(Error::Unavailable)
@@ -2633,14 +2590,9 @@ fn corrupt_predecessor_evidence_survives_origin_and_later_copy_misses() {
 #[test]
 fn corrupt_copies_exhaust_sources_or_original_credits_without_origin_for_noncandidate() {
     let env = racer_io::Env::host();
-    for (attempts, links, expected_calls, expected_error) in [
-        (8, 16, 3, Error::Unavailable),
-        (1, 16, 1, Error::Unavailable),
-        // Once the links are spent, later owners fail
-        // locally before any send and the walk ends with a recoverable
-        // `Unavailable`, not `HopBudgetExhausted`.
-        (8, 4, 1, Error::Unavailable),
-    ] {
+    for (attempts, expected_calls, expected_error) in
+        [(8, 3, Error::Unavailable), (1, 1, Error::Unavailable)]
+    {
         let mut f = fixture(&env);
         let (peers, ordered) = install_peers(&env, &mut f, None);
         let good = encrypted_copy(&mut f);
@@ -2650,7 +2602,7 @@ fn corrupt_copies_exhaust_sources_or_original_credits_without_origin_for_noncand
                 .iter()
                 .map(|n| (n.clone(), Reply::Copy(bad.clone()))),
         );
-        let mut budget = AcquisitionBudget::new(f.scope.deadline.0, attempts, links);
+        let mut budget = AcquisitionBudget::new(f.scope.deadline.0, attempts);
         assert!(matches!(acquire(&mut f, &mut budget), Err(error) if error == expected_error));
         let calls = peers.calls.borrow();
         assert_eq!(calls.len(), expected_calls);
@@ -2678,7 +2630,7 @@ fn unauthorized_after_corrupt_copy_falls_through_to_local_origin() {
         (ordered[0].clone(), Reply::Copy(bad)),
         (ordered[1].clone(), Reply::Unauthorized),
     ]);
-    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8, 16);
+    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8);
     // Formerly terminal `Unauthorized`: a verification failure is rank 1's unusable copy, so
     // the local rank 2 owner fetches from origin. Both failures are transient evidence.
     assert!(acquire(&mut f, &mut budget).is_ok());
@@ -2700,7 +2652,7 @@ fn corrupt_copy_cannot_extend_original_budget_deadline() {
     let bad = unusable_copy(&f, &good, false);
     peers.reply(&ordered[0], Reply::Copy(bad));
     let deadline = sim_ctx.clock.now() + Duration::from_millis(100);
-    let mut budget = AcquisitionBudget::new(deadline, 8, 16);
+    let mut budget = AcquisitionBudget::new(deadline, 8);
     let mut future = Box::pin(f.fill.acquire_once(
         &f.page,
         f.membership.clone(),
@@ -2728,7 +2680,6 @@ fn corrupt_copy_cannot_extend_original_budget_deadline() {
     assert_eq!(peers.calls.borrow().len(), 1);
     // The Acquire to rank 0 spends its exchange and rank 0's origin credit.
     assert_eq!(budget.remaining_attempts(), 6);
-    assert_eq!(budget.remaining_links(), 12);
     assert_eq!(budget.deadline(), deadline);
     assert_eq!(f.origin.calls.get(), 0);
     assert_unpublished(&f);
@@ -2818,7 +2769,7 @@ fn replica_selection_orders_first_acquire_and_non_primary_owner_fills() {
             ReplicaSelection::Spread => assert_ne!(first_rank, 0),
         }
         let target = (0..4).find(|i| node(*i) == ordered[first_rank]).unwrap();
-        let mut budget = AcquisitionBudget::new(fixtures[source].scope.deadline.0, 32, 96);
+        let mut budget = AcquisitionBudget::new(fixtures[source].scope.deadline.0, 32);
         let source_fill = fixtures[source].fill.clone();
         let page = fixtures[source].page.clone();
         let context = OriginContext {
@@ -3531,7 +3482,7 @@ mod sealed_passthrough {
 
     fn fetch(f: &mut Fixture) -> Result<Fetched> {
         let target = SealedTarget::host();
-        let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 16, 32);
+        let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 16);
         drive(
             f.fill.acquire_sealed(
                 f.page.clone(),
@@ -3713,7 +3664,7 @@ fn stale_answers_without_a_newer_membership() {
             let good = encrypted_copy(&mut f);
             peers.reply(&ordered[stale], Reply::Copy(good));
         }
-        let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8, 16);
+        let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8);
         let result = acquire(&mut f, &mut budget);
         let case = format!("{rank:?} {published} {stale} {copy}");
         if copy {
@@ -3728,7 +3679,7 @@ fn stale_answers_without_a_newer_membership() {
         assert_eq!(peers.calls.borrow().len(), probes, "{case}");
         assert_eq!(f.origin.calls.get(), origin, "{case}");
         if copy {
-            assert!(budget.remaining_attempts() < 8 && budget.remaining_links() < 16);
+            assert!(budget.remaining_attempts() < 8);
         }
     }
 }
@@ -3791,7 +3742,7 @@ fn stale_owners_fall_back_to_the_recent_previous_membership() {
                 .borrow_mut()
                 .extend(ordered.iter().map(|n| (n.clone(), Reply::Stale)));
         }
-        let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8, 16);
+        let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8);
         let result = acquire(&mut f, &mut budget);
         let case = format!("age {age} member {member} copy {copy}");
         let memberships = peers.memberships.borrow().clone();
@@ -3823,26 +3774,23 @@ fn stale_owners_fall_back_to_the_recent_previous_membership() {
 #[test]
 fn readers_that_cannot_fall_back_wait_for_an_owner_that_is_behind() {
     let env = racer_io::Env::host();
-    // (wait available, read attempts and links, owners asked in order
-    // (indexes into the visit order), whether the last one answers with the
-    // copy)
-    let cases: [(bool, u32, u8, &[usize], bool); 6] = [
+    // (wait available, read attempts, owners asked in order (indexes into
+    // the visit order), whether the last one answers with the copy)
+    let cases: [(bool, u32, &[usize], bool); 6] = [
         // Adopts during the first wait.
-        (true, 8, 16, &[0, 0], true),
+        (true, 8, &[0, 0], true),
         // Adopts during the second wait, which a larger budget affords.
-        (true, 16, 32, &[0, 0, 0], true),
+        (true, 16, &[0, 0, 0], true),
         // Still behind after both waits: each owner once more as before.
-        (true, 16, 32, &[0, 0, 0, 1, 2], false),
-        // A default read (8 attempts, 16 links) cannot afford a second ask
-        // and still fund its later owners: one wait, then as before. At the
-        // last owner (rank 2 here) four attempts are left, one short of a
-        // further exchange plus its minimum.
-        (true, 8, 16, &[0, 0, 1, 2], false),
-        (true, 8, 16, &[0, 0, 1, 2], true),
+        (true, 16, &[0, 0, 0, 1, 2], false),
+        // A default read cannot afford a second ask and still fund its later
+        // owners: one wait, then as before.
+        (true, 8, &[0, 0, 1, 2], false),
+        (true, 8, &[0, 0, 1, 2], true),
         // No timer: as before the waits.
-        (false, 8, 16, &[0, 1, 2], false),
+        (false, 8, &[0, 1, 2], false),
     ];
-    for (wait, attempts, links, asked, adopts) in cases {
+    for (wait, attempts, asked, adopts) in cases {
         let mut f = fixture(&env);
         let (peers, ordered) = install_peers(&env, &mut f, None);
         let good = encrypted_copy(&mut f);
@@ -3860,11 +3808,9 @@ fn readers_that_cannot_fall_back_wait_for_an_owner_that_is_behind() {
             };
             peers.reply(n, reply);
         }
-        let mut budget = AcquisitionBudget::new(f.scope.deadline.0, attempts, links);
+        let mut budget = AcquisitionBudget::new(f.scope.deadline.0, attempts);
         let result = acquire(&mut f, &mut budget);
-        let case = format!(
-            "wait {wait} attempts {attempts} links {links} asked {asked:?} adopts {adopts}"
-        );
+        let case = format!("wait {wait} attempts {attempts} asked {asked:?} adopts {adopts}");
         let calls: Vec<_> = peers.calls.borrow().iter().map(|c| c.0.clone()).collect();
         let memberships = peers.memberships.borrow().clone();
         assert!(
@@ -3882,13 +3828,6 @@ fn readers_that_cannot_fall_back_wait_for_an_owner_that_is_behind() {
             assert_eq!(
                 budget.remaining_attempts(),
                 attempts - calls.len() as u32,
-                "{case}"
-            );
-            // And the links past each owner that answered directly: only
-            // the link that carried each request is spent.
-            assert_eq!(
-                budget.remaining_links(),
-                links - calls.len() as u8,
                 "{case}"
             );
         }
@@ -3943,7 +3882,7 @@ fn a_newer_owner_asks_older_later_owners_before_origin() {
             expected.push(other.clone());
             peers.replies.borrow_mut().push_back((other, Reply::Miss));
         }
-        let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8, 16);
+        let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8);
         let result = acquire(&mut f, &mut budget);
         let result = result.unwrap_or_else(|e| panic!("{case}: {e:?}"));
         assert_eq!(result.plaintext.bytes(), b"abc", "{case}");
@@ -3951,15 +3890,14 @@ fn a_newer_owner_asks_older_later_owners_before_origin() {
         assert_eq!(
             calls,
             expected,
-            "{case} {:?} {} {}",
+            "{case} {:?} {}",
             peers
                 .calls
                 .borrow()
                 .iter()
                 .map(|c| (c.2, c.3))
                 .collect::<Vec<_>>(),
-            budget.remaining_attempts(),
-            budget.remaining_links()
+            budget.remaining_attempts()
         );
         assert!(
             peers.calls.borrow().iter().all(|c| c.1),
@@ -4024,7 +3962,7 @@ fn a_delegated_rank_zero_asks_lineage_and_demoted_targets_on_their_own_grant() {
             }
         }
         // What a delegation carries: the origin credit and one link.
-        let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 1, 1);
+        let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 1);
         let result = acquire(&mut f, &mut budget);
         let result = result.unwrap_or_else(|e| panic!("{case}: {e:?}"));
         assert_eq!(result.plaintext.bytes(), b"abc", "{case}");
@@ -4096,16 +4034,15 @@ fn a_granted_batch_feeds_silence_evidence() {
     let replies = [
         (ordered[1].clone(), Reply::Deadline),
         (ordered[2].clone(), Reply::Miss),
-        // A verified `StaleMembership` refunds unused links and credits
-        // into the probe's own grant, never
-        // into the walk's budget.
+        // A verified `StaleMembership` refunds unused credits into the
+        // probe's own grant, never into the walk's budget.
         (demoted.clone(), Reply::Stale),
     ];
     peers.replies.borrow_mut().extend(replies);
-    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 1, 1);
+    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 1);
     let result = acquire(&mut f, &mut budget);
     assert!(result.is_ok(), "{:?}", result.err());
-    assert!(budget.remaining_attempts() <= 1 && budget.remaining_links() <= 1);
+    assert!(budget.remaining_attempts() <= 1);
     assert_eq!(f.origin.calls.get(), 1);
     assert_eq!(peers.calls.borrow().len(), 3);
     assert_eq!(health.answering(&ordered[1]), Answering::Unanswered);
@@ -4163,7 +4100,7 @@ fn stale_fallback_never_makes_a_previous_owner_fetch() {
                 (ordered[2].clone(), Reply::Copy(good)),
             ]);
         }
-        let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8, 16);
+        let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8);
         let result = acquire(&mut f, &mut budget).unwrap();
         assert_eq!(result.plaintext.bytes(), b"abc");
         let expected: &[u64] = if wait { &[2, 2] } else { &[2, 2, 2] };
@@ -4209,7 +4146,7 @@ fn owner_asks_previous_membership_owners_before_origin() {
             )
         });
         peers.replies.borrow_mut().extend(replies);
-        let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8, 16);
+        let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8);
         let result = acquire(&mut f, &mut budget).unwrap();
         assert_eq!(result.plaintext.bytes(), b"abc");
         let calls = peers.calls.borrow();
@@ -4279,7 +4216,7 @@ fn owner_asks_unchanged_predecessors_under_the_recent_previous_membership() {
         {
             peers.reply(node, Reply::Miss);
         }
-        let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8, 16);
+        let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8);
         let result = acquire(&mut f, &mut budget).unwrap();
         assert_eq!(result.plaintext.bytes(), b"abc");
         let calls = peers.calls.borrow();
@@ -4324,7 +4261,7 @@ fn owner_with_handoff_targets_delegates_with_spare_credits() {
                 .any(|n| !ordered.contains(n) && n != &ordered[0] && n != &ordered[1])
         );
         peers.reply(&ordered[0], Reply::Copy(good.clone()));
-        let mut budget = AcquisitionBudget::new(f.scope.deadline.0, attempts, 16);
+        let mut budget = AcquisitionBudget::new(f.scope.deadline.0, attempts);
         let result = acquire(&mut f, &mut budget).unwrap();
         assert_eq!(result.plaintext.bytes(), b"abc");
         let calls = peers.calls.borrow();
@@ -4862,7 +4799,7 @@ fn owner_after_rank_zero_offers_its_origin_fetch_later() {
     publish_same_membership(&mut f, &peers);
     own(&f, true);
     peers.reply(&ordered[0], Reply::Stale);
-    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8, 16);
+    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8);
     let result = acquire(&mut f, &mut budget);
     assert!(result.is_ok(), "{:?}", result.err());
     assert_eq!(f.origin.calls.get(), 1);
@@ -4920,7 +4857,7 @@ fn offers_wait_out_a_cut_toward_their_site() {
     publish_same_membership(&mut f, &peers);
     own(&f, true);
     peers.reply(&ordered[0], Reply::Stale);
-    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8, 16);
+    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8);
     assert!(acquire(&mut f, &mut budget).is_ok());
     let candidates = f.fill.dependencies.candidates.clone();
     let start = env.ctx.now();
@@ -5005,7 +4942,7 @@ fn rank_two_offers_its_origin_fetch_to_rank_one_too() {
                 Reply::Deadline
             },
         );
-        let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8, 16);
+        let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8);
         let result = acquire(&mut f, &mut budget);
         assert!(result.is_ok(), "{:?}", result.err());
         assert_eq!(f.origin.calls.get(), 1);
@@ -5062,7 +4999,7 @@ fn offers_need_a_held_copy_and_an_owner_after_rank_zero() {
     let (peers, ordered) = install_peers(&env, &mut f, Some(1));
     publish_same_membership(&mut f, &peers);
     peers.reply(&ordered[0], Reply::Stale);
-    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8, 16);
+    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8);
     assert!(acquire(&mut f, &mut budget).is_ok());
     let candidates = f.fill.dependencies.candidates.clone();
     assert_eq!(candidates.notices.borrow().len(), 1);
@@ -5075,7 +5012,7 @@ fn offers_need_a_held_copy_and_an_owner_after_rank_zero() {
     let mut f = fixture(&env);
     let (peers, _) = install_peers(&env, &mut f, Some(0));
     publish_same_membership(&mut f, &peers);
-    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8, 16);
+    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8);
     assert!(acquire(&mut f, &mut budget).is_ok());
     assert_eq!(f.origin.calls.get(), 1);
     assert_eq!(f.fill.metrics.count(Event::OrphanNotice), 0);
@@ -5107,7 +5044,7 @@ fn drive_pings(f: &mut Fixture, now: Instant, n: u64) {
 
 /// An owner above rank 0 whose
 /// probe of rank 0 went unanswered pings rank 0 (mode `ping`, on its own
-/// grant: no remote attempts, at most `NOTICE_LINKS` links). A ping left
+/// grant: one local exchange and no remote attempts). A ping left
 /// unanswered makes rank 0 silent: the owner's next walk fails it at once,
 /// without an exchange, and takes origin authority. A ping rank 0 answers
 /// clears it.
@@ -5123,7 +5060,7 @@ fn an_owner_pings_a_rank_zero_that_timed_out_and_skips_it_while_silent() {
     // No minimum wait, so the scripted timeout counts.
     health.set_silence(Duration::ZERO, Duration::from_secs(1));
     peers.reply(&ordered[0], Reply::Deadline);
-    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8, 16);
+    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8);
     let first = acquire(&mut f, &mut budget);
     assert!(first.is_err());
     assert_eq!(f.origin.calls.get(), 0);
@@ -5143,7 +5080,7 @@ fn an_owner_pings_a_rank_zero_that_timed_out_and_skips_it_while_silent() {
     assert_eq!(f.fill.metrics.count(Event::SilencePeerSilent), 1);
     let sent = peers.calls.borrow().len();
     // The next walk fails rank 0 at once and fetches.
-    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8, 16);
+    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8);
     let second = acquire(&mut f, &mut budget);
     assert!(second.is_ok(), "{:?}", second.err());
     assert_eq!(f.origin.calls.get(), 1);
@@ -5297,7 +5234,7 @@ fn refreshed_owner_order_keys_orphan_notice_and_failure_hold() {
             .replies
             .borrow_mut()
             .extend(next[..rank].iter().map(|n| (n.clone(), Reply::Miss)));
-        let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 16, 32);
+        let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 16);
         let result = acquire(&mut f, &mut budget);
         assert_eq!(result.is_err(), fail, "{:?}", result.err());
         assert_eq!(f.origin.calls.get(), 1);
@@ -5397,7 +5334,7 @@ fn passthrough_peers_coalesces_reads_from_distinct_nodes_on_the_owner() {
     // Every node reads: the owner locally, the other three through the mesh.
     let mut budgets: Vec<_> = fixtures
         .iter()
-        .map(|f| AcquisitionBudget::new(f.scope.deadline.0, 8, 16))
+        .map(|f| AcquisitionBudget::new(f.scope.deadline.0, 8))
         .collect();
     let contexts: Vec<_> = fixtures
         .iter()
@@ -5536,7 +5473,7 @@ fn a_peer_joining_a_waiter_capped_flight_hears_flight_full() {
         },
     );
     // The one waiter the flight admits.
-    let mut budget = AcquisitionBudget::new(target.scope.deadline.0, 4, 8);
+    let mut budget = AcquisitionBudget::new(target.scope.deadline.0, 4);
     let held = target
         .fill
         .dependencies

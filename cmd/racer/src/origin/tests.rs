@@ -184,10 +184,8 @@ fn client(
         outbound_connections: n,
         range_window_pages: n,
         header_bytes: NonZeroUsize::new(32768).unwrap(),
-        placement_cache_bytes: n,
         retained_snapshots: n,
         metadata_entries: n,
-        relay_transfers: n,
     };
     let admission = Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(limits)));
     let reactor = Rc::new(Reactor::new(admission.clone(), env));

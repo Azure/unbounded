@@ -1313,11 +1313,6 @@ impl Fill {
             }
             // Each independent follower observes before joining. Retries inside
             // this operation reuse this decision, never their own inserted bit.
-            let _ = self
-                .dependencies
-                .candidates
-                .refresh_ownership_scoped(&page, scope)
-                .await;
             scope.check()?;
             let observation = self.retention_observation(&page, &interest, observe);
             let joined = if plaintext {
@@ -2552,11 +2547,6 @@ impl Fill {
         if scope.check().is_err() {
             return;
         }
-        let _ = self
-            .dependencies
-            .candidates
-            .refresh_ownership_scoped(result.plaintext.page(), scope)
-            .await;
         if scope.check().is_ok() {
             self.observe_verified(result, scope);
         }
@@ -2598,11 +2588,6 @@ impl Fill {
             if scope.check().is_err() {
                 return Ok::<(), Error>(());
             }
-            let _ = fill
-                .dependencies
-                .candidates
-                .refresh_ownership_scoped(result.plaintext.page(), &scope)
-                .await;
             if scope.check().is_ok() {
                 // Never query/insert Bloom history twice for the same interest.
                 // Only a now-current owned classification can additionally grant

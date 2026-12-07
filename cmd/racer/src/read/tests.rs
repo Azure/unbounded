@@ -110,7 +110,7 @@ fn detached_operation_errors_release_capacity() {
     assert_eq!(queue.pending(), 0);
 }
 #[test]
-fn remote_budget_charges_final_incoming_link_and_never_restores_attempts() {
+fn remote_budget_uses_attempts_and_never_restores_them() {
     let now = racer_io::Clock::host().now();
     let scope = RequestScope::host(
         crate::model::RequestId([1; 16]),
@@ -133,10 +133,6 @@ fn remote_budget_charges_final_incoming_link_and_never_restores_attempts() {
     route.remaining_attempts = 3;
     route.deadline.0 = now + std::time::Duration::from_secs(5);
     let mut budget = inherited_budget(&route, &scope).unwrap();
-    assert_eq!(
-        budget.route_links(),
-        racer_core::read::budget::NORMAL_ROUTE_LINKS - 1
-    );
     assert_eq!(
         budget.begin_attempt(now, scope.deadline.0),
         Ok(route.deadline.0)
@@ -417,7 +413,7 @@ mod flight {
                 let mut cx = Context::from_waker(Waker::noop());
                 assert!(queued.as_mut().poll(&mut cx).is_pending());
                 assert!(scope.check().is_ok());
-                let mut expired = AcquisitionBudget::new(racer_io::Clock::host().now(), 0, 8);
+                let mut expired = AcquisitionBudget::new(racer_io::Clock::host().now(), 0);
                 assert!(matches!(
                     flights.join_for(
                         absent.clone(),
@@ -429,7 +425,7 @@ mod flight {
                     ),
                     Err(Error::DeadlineExceeded)
                 ));
-                let mut exhausted = AcquisitionBudget::new(scope.deadline.0, 0, 8);
+                let mut exhausted = AcquisitionBudget::new(scope.deadline.0, 0);
                 assert!(matches!(
                     flights.join_for(
                         absent.clone(),
@@ -755,7 +751,7 @@ mod flight {
                     now + Duration::from_secs(30),
                 )
                 .unwrap();
-                let mut first_budget = AcquisitionBudget::new(scope.deadline.0, 3, 8);
+                let mut first_budget = AcquisitionBudget::new(scope.deadline.0, 3);
                 let first = join(&flights, &context, &scope, &mut first_budget);
                 let original = now
                     + if original_expires {
@@ -763,7 +759,7 @@ mod flight {
                     } else {
                         Duration::from_secs(30)
                     };
-                let mut budget = AcquisitionBudget::new(original, 3, 8);
+                let mut budget = AcquisitionBudget::new(original, 3);
                 let mut page = test_page();
                 page.number = PageNumber(1);
                 let mut waiting = Box::pin(flights.join_wait(
@@ -799,7 +795,6 @@ mod flight {
                 drop(waiting);
                 assert_eq!(budget.deadline(), original);
                 assert_eq!(budget.remaining_attempts(), 3);
-                assert_eq!(budget.remaining_links(), 8);
                 let mut events = String::new();
                 failures.write_gate_events(&mut events).unwrap();
                 let reason = if original_expires {
@@ -1136,7 +1131,7 @@ mod flight {
             a.acquisition(&leader)
                 .unwrap()
                 .budget
-                .begin_peer_attempt(Instant::now(), scope_a.deadline.0, 3)
+                .begin_peer_attempt(Instant::now(), scope_a.deadline.0)
                 .unwrap();
             assert!(poll(b.wait()).is_pending());
             let operation = flights.retain_operation(&leader, metric_lease()).unwrap();
@@ -1176,7 +1171,6 @@ mod flight {
             failed(&mut b, Error::Io);
             drop(a);
             assert_eq!(a_budget.remaining_attempts(), 2);
-            assert_eq!(a_budget.remaining_links(), 5);
         }
 
         #[test]
@@ -1801,27 +1795,20 @@ mod flight {
     }
 
     #[test]
-    fn failure_ceiling_is_inherited_without_allocating_additional_links() {
+    fn partition_transfer_and_reunite_conserve_attempts() {
         let deadline = Instant::now() + std::time::Duration::from_secs(60);
-        let mut original = AcquisitionBudget::new(deadline, 16, 24);
-        assert_eq!(original.route_links(), 4);
+        let mut original = AcquisitionBudget::new(deadline, 16);
         original
-            .begin_peer_attempt(Instant::now(), deadline, 4)
+            .begin_peer_attempt(Instant::now(), deadline)
             .unwrap();
-        original.note_route_failure();
-        assert_eq!(original.route_links(), 8);
-        let mut child = original.partition(5, 8).unwrap();
-        assert_eq!(child.route_links(), 8);
-        child
-            .begin_peer_attempt(Instant::now(), deadline, 8)
-            .unwrap();
+        let mut child = original.partition(5).unwrap();
+        child.begin_peer_attempt(Instant::now(), deadline).unwrap();
         original.reunite(child).unwrap();
-        assert_eq!(original.remaining_links(), 12);
         assert_eq!(original.remaining_attempts(), 14);
         assert_eq!(original.deadline(), deadline);
         let moved = original.transfer();
-        assert_eq!(moved.route_links(), 8);
-        assert_eq!(original.remaining_links(), 0);
+        assert_eq!(moved.remaining_attempts(), 14);
+        assert_eq!(original.remaining_attempts(), 0);
     }
 
     fn flights(env: &racer_io::Env, limits: FlightLimits) -> Rc<Flights> {
@@ -1855,7 +1842,7 @@ mod flight {
         }
     }
     fn budget() -> AcquisitionBudget {
-        AcquisitionBudget::new(Instant::now() + Duration::from_secs(60), 3, 8)
+        AcquisitionBudget::new(Instant::now() + Duration::from_secs(60), 3)
     }
     fn join<'a>(
         flights: &Rc<Flights>,
@@ -1897,67 +1884,23 @@ mod flight {
         );
     }
     #[test]
-    fn link_refund_is_bounded_and_transfers_do_not_duplicate_refund_rights() {
-        let mut original = budget();
-        assert_eq!(
-            original.refund_links(1),
-            Err(racer_core::read::Error::InvalidRequest)
-        );
-        original.charge_links(6).unwrap();
-        let mut child = original.partition(1, 1).unwrap();
-        assert_eq!(
-            child.refund_links(1),
-            Err(racer_core::read::Error::InvalidRequest)
-        );
-        let mut moved = original.transfer();
-        assert_eq!(
-            original.refund_links(1),
-            Err(racer_core::read::Error::InvalidRequest)
-        );
-        moved.refund_links(2).unwrap();
-        assert_eq!(moved.remaining_links(), 3);
-        assert_eq!(
-            moved.refund_links(5),
-            Err(racer_core::read::Error::InvalidRequest)
-        );
-        assert_eq!(moved.remaining_links(), 3);
-    }
-
-    #[test]
     fn partition_transfer_and_peer_debits_conserve_original_credits() {
         let mut original = budget();
         let deadline = original.deadline();
         assert!(matches!(
-            original.partition(2, 9),
-            Err(racer_core::read::Error::HopBudgetExhausted)
+            original.partition(4),
+            Err(racer_core::read::Error::Unavailable)
         ));
         assert_eq!(original.remaining_attempts(), 3);
-        let mut child = original.partition(2, 5).unwrap();
+        let mut child = original.partition(2).unwrap();
+        assert_eq!(original.remaining_attempts(), 1);
         assert_eq!(
-            (original.remaining_attempts(), original.remaining_links()),
-            (1, 3)
-        );
-        assert_eq!(
-            child.begin_peer_attempt(Instant::now(), deadline, 6),
-            Err(racer_core::read::Error::HopBudgetExhausted)
-        );
-        assert_eq!(child.remaining_attempts(), 2);
-        assert_eq!(
-            child.begin_peer_attempt(Instant::now(), deadline, 4),
+            child.begin_peer_attempt(Instant::now(), deadline),
             Ok(deadline)
         );
         let transferred = child.transfer();
-        assert_eq!(
-            (child.remaining_attempts(), child.remaining_links()),
-            (0, 0)
-        );
-        assert_eq!(
-            (
-                transferred.remaining_attempts(),
-                transferred.remaining_links()
-            ),
-            (1, 1)
-        );
+        assert_eq!(child.remaining_attempts(), 0);
+        assert_eq!(transferred.remaining_attempts(), 1);
         assert_eq!(transferred.deadline(), deadline);
     }
 
@@ -2121,32 +2064,6 @@ mod flight {
     }
 
     #[test]
-    fn route_refunds_cannot_duplicate_partitioned_or_transferred_credits() {
-        let mut original = budget();
-        original.charge_links(6).unwrap();
-        let mut child = original.partition(1, 2).unwrap();
-        assert_eq!(
-            child.refund_links(1),
-            Err(racer_core::read::Error::InvalidRequest)
-        );
-        let mut moved = original.transfer();
-        assert_eq!(
-            original.refund_links(1),
-            Err(racer_core::read::Error::InvalidRequest)
-        );
-        assert_eq!(
-            moved.refund_links(7),
-            Err(racer_core::read::Error::InvalidRequest)
-        );
-        moved.refund_links(6).unwrap();
-        assert_eq!(
-            moved.refund_links(1),
-            Err(racer_core::read::Error::InvalidRequest)
-        );
-        assert_eq!(moved.remaining_links() + child.remaining_links(), 8);
-    }
-
-    #[test]
     fn forbidden_retries_but_peer_unauthorized_is_terminal() {
         let env = racer_io::Env::host();
         let flights = flights(&env, FlightLimits::default());
@@ -2269,35 +2186,26 @@ mod flight {
     }
 
     #[test]
-    fn retry_debits_original_attempts_and_links_without_extending_deadline() {
+    fn retry_debits_original_attempts_without_extending_deadline() {
         let now = Instant::now();
         let original = now + Duration::from_secs(5);
         let later = original + Duration::from_secs(10);
-        let mut budget = AcquisitionBudget::new(original, 2, 4);
+        let mut budget = AcquisitionBudget::new(original, 2);
         assert_eq!(budget.begin_attempt(now, later), Ok(original));
-        assert_eq!(budget.charge_links(3), Ok(()));
-        assert_eq!(
-            budget.charge_links(2),
-            Err(racer_core::read::Error::HopBudgetExhausted)
-        );
-        assert_eq!(budget.charge_links(1), Ok(()));
         assert_eq!(budget.begin_attempt(now, later), Ok(original));
         assert_eq!(
             budget.begin_attempt(now, later),
             Err(racer_core::read::Error::Unavailable)
         );
-        assert_eq!(
-            budget.charge_links(1),
-            Err(racer_core::read::Error::HopBudgetExhausted)
-        );
+        assert_eq!(budget.deadline(), original);
     }
 
     #[test]
     fn remaining_callers_keep_independent_budgets_and_inclusive_deadlines() {
         let now = Instant::now();
         let deadline = now + Duration::from_secs(5);
-        let mut first = AcquisitionBudget::new(deadline, 1, 0);
-        let mut remaining = AcquisitionBudget::new(deadline, 1, 4);
+        let mut first = AcquisitionBudget::new(deadline, 1);
+        let mut remaining = AcquisitionBudget::new(deadline, 1);
         assert_eq!(first.begin_attempt(now, deadline), Ok(deadline));
         assert_eq!(
             first.begin_attempt(now, deadline),
@@ -2307,9 +2215,7 @@ mod flight {
             remaining.begin_attempt(now, now),
             Err(racer_core::read::Error::DeadlineExceeded)
         );
-        // Expiry checks and failed charges do not consume unrelated credits.
-        assert_eq!(remaining.begin_attempt(now, deadline), Ok(deadline));
-        assert_eq!(remaining.charge_links(4), Ok(()));
+        // Expiry checks do not consume unrelated credits.
         assert_eq!(
             first.begin_attempt(deadline, deadline),
             Err(racer_core::read::Error::DeadlineExceeded)
@@ -2533,11 +2439,11 @@ mod timeouts {
     }
 
     impl Fixture {
-        fn bounded(mut self, env: &racer_io::Env, request: u8, seconds: u64, links: u8) -> Self {
+        fn bounded(mut self, env: &racer_io::Env, request: u8, seconds: u64, _links: u8) -> Self {
             let deadline = env.ctx.now() + Duration::from_secs(seconds);
             self.scope =
                 RequestScope::on(&env.ctx.clock, RequestId([request; 16]), deadline).unwrap();
-            self.budget = AcquisitionBudget::new(deadline, 16, links);
+            self.budget = AcquisitionBudget::new(deadline, 16);
             self
         }
         fn new(
@@ -2607,7 +2513,7 @@ mod timeouts {
                 Instant::now() + Duration::from_secs(1),
             )
             .unwrap();
-            let budget = AcquisitionBudget::new(scope.deadline.0, 16, 24);
+            let budget = AcquisitionBudget::new(scope.deadline.0, 16);
             Self {
                 policy,
                 peers,
@@ -2738,7 +2644,6 @@ mod timeouts {
             calls.iter().map(|call| call.attempts + 1).sum::<u32>() + f.budget.remaining_attempts(),
             16
         );
-        assert_eq!(f.budget.remaining_links(), 12);
         assert_eq!(f.budget.deadline(), original);
         assert!(sim_ctx.clock.now() < original);
     }
@@ -2790,7 +2695,6 @@ mod timeouts {
             ));
             drop(request);
             assert_eq!(f.peers.calls.borrow().len(), 1);
-            assert_eq!(f.budget.remaining_links(), links - 4);
             assert_eq!(
                 f.peers.calls.borrow()[0].attempts + 1 + f.budget.remaining_attempts(),
                 16
@@ -2881,7 +2785,6 @@ mod timeouts {
         ));
         drop(request);
         assert_eq!(f.peers.calls.borrow().len(), 1);
-        assert_eq!(f.budget.remaining_links(), 20);
         assert_eq!(f.budget.remaining_attempts(), 0);
         assert_eq!(f.budget.deadline(), original);
     }
@@ -2892,7 +2795,7 @@ mod timeouts {
             let clock = racer_io::SimClock::new(198);
             let env = racer_io::Env::new(racer_io::Driver::Uring, clock.ctx(0));
             let mut f = Fixture::new(&env, None, stalled, late).bounded(&env, 198, 60, 24);
-            f.budget = AcquisitionBudget::new(f.scope.deadline.0, credits, 24);
+            f.budget = AcquisitionBudget::new(f.scope.deadline.0, credits);
             let failures = crate::telemetry::Failures::default();
             f.policy = f
                 .policy
@@ -2926,11 +2829,9 @@ mod timeouts {
                     "{text}"
                 );
                 assert!(f.peers.calls.borrow().is_empty());
-                assert_eq!(f.budget.remaining_links(), 24);
             } else {
                 assert!(text.contains("total=0 retained=0"), "{text}");
                 assert_eq!(f.peers.calls.borrow().len(), 2);
-                assert_eq!(f.budget.remaining_links(), 12);
             }
             assert_eq!(f.scope.check(), Ok(()));
         }
@@ -2975,7 +2876,6 @@ mod timeouts {
             "{text}"
         );
         assert_eq!(f.budget.remaining_attempts(), 0);
-        assert_eq!(f.budget.remaining_links(), 4);
         assert_eq!(f.scope.check(), Ok(()));
     }
 
@@ -3267,7 +3167,7 @@ mod timeouts {
         assert!(text.contains("site=OriginMiss"), "{text}");
         assert!(text.contains("stop=Some(DeadlineExceeded)"), "{text}");
         assert!(!text.contains("secret-etag"));
-        f.budget = AcquisitionBudget::new(f.scope.deadline.0, 0, 24);
+        f.budget = AcquisitionBudget::new(f.scope.deadline.0, 0);
         let mut remaining = f.policy.remaining_copy(
             &f.candidates,
             &f.context,
@@ -3284,7 +3184,6 @@ mod timeouts {
         failures.write_candidate_final(&mut text).unwrap();
         assert!(text.contains("total=2 retained=2"), "{text}");
         assert!(text.contains("site=RemainingCopy"), "{text}");
-        assert_eq!(f.budget.remaining_links(), 24);
     }
 
     #[test]
@@ -3333,7 +3232,6 @@ mod timeouts {
             calls.iter().map(|call| call.attempts + 1).sum::<u32>() + f.budget.remaining_attempts(),
             16
         );
-        assert_eq!(f.budget.remaining_links(), 4);
         assert_eq!(f.budget.deadline(), original);
         assert!(!f.scope.cancellation.is_canceled());
     }
@@ -3649,7 +3547,6 @@ mod timeouts {
         ));
         drop(subscribe);
         assert_eq!(f.peers.calls.borrow().len(), 1);
-        assert_eq!(f.budget.remaining_links(), 20);
         assert_eq!(f.budget.remaining_attempts(), 7);
     }
 
@@ -3695,7 +3592,6 @@ mod timeouts {
             calls.iter().map(|c| c.attempts + 1).sum::<u32>() + f.budget.remaining_attempts(),
             16
         );
-        assert_eq!(f.budget.remaining_links(), 12);
         assert_eq!(f.budget.deadline(), f.scope.deadline.0);
     }
 
@@ -3734,7 +3630,6 @@ mod timeouts {
         );
         assert!(calls.iter().all(|c| c.copy && c.attempts == 0));
         assert_eq!(f.budget.remaining_attempts(), 14);
-        assert_eq!(f.budget.remaining_links(), 12);
         assert_eq!(f.scope.check(), Ok(()));
         assert_eq!(
             f.budget.begin_attempt(Instant::now(), f.scope.deadline.0),
@@ -3776,7 +3671,7 @@ mod timeouts {
         let env = racer_io::Env::host();
         let mut f = Fixture::new(&env, None, 3, false);
         let overall = Instant::now() + Duration::from_millis(120);
-        f.budget = AcquisitionBudget::new(overall, 16, 24);
+        f.budget = AcquisitionBudget::new(overall, 16);
         let operation = f.operation();
         let mut resolve = Box::pin(f.policy.resolve_with_budget(
             f.candidates,
@@ -3795,7 +3690,6 @@ mod timeouts {
         drop(resolve);
         assert_eq!(f.peers.calls.borrow().len(), 1);
         assert_eq!(f.budget.remaining_attempts(), 10);
-        assert_eq!(f.budget.remaining_links(), 20);
         assert_eq!(f.scope.check(), Ok(()));
     }
 
@@ -3829,7 +3723,6 @@ mod timeouts {
         drop(resolve);
         assert_eq!(f.peers.calls.borrow().len(), 3);
         assert_eq!(f.budget.remaining_attempts(), 0);
-        assert_eq!(f.budget.remaining_links(), 4);
         assert!(!f.scope.cancellation.is_canceled());
     }
 
@@ -3872,7 +3765,7 @@ mod timeouts {
     fn expired_budget_cannot_mint_local_origin_authority_or_spend_credits() {
         let env = racer_io::Env::host();
         let mut f = Fixture::new(&env, Some(0), 0, false);
-        f.budget = AcquisitionBudget::new(Instant::now(), 16, 24);
+        f.budget = AcquisitionBudget::new(Instant::now(), 16);
         let operation = f.operation();
         let result = futures::executor::block_on(f.policy.resolve_with_budget(
             f.candidates,
@@ -3884,7 +3777,6 @@ mod timeouts {
         assert!(matches!(result, Err(Error::DeadlineExceeded)));
         assert!(f.peers.calls.borrow().is_empty());
         assert_eq!(f.budget.remaining_attempts(), 16);
-        assert_eq!(f.budget.remaining_links(), 24);
     }
 
     #[test]

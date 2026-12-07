@@ -343,10 +343,8 @@ impl Config {
             outbound_connections: defaults.outbound_connections,
             range_window_pages: nonzero("RACER_RANGE_WINDOW_PAGES")?,
             header_bytes: defaults.header_bytes,
-            placement_cache_bytes: defaults.placement_cache_bytes,
             retained_snapshots: defaults.retained_snapshots,
             metadata_entries: budget("RACER_METADATA_ENTRIES", defaults.metadata_entries)?,
-            relay_transfers: defaults.relay_transfers,
         };
         let mut origin_connections_per_cache =
             nonzero("RACER_CACHE_ORIGIN_CONNECTIONS_PER_WORKER")?;
@@ -2158,9 +2156,7 @@ mod tests {
             ("client_connections", |l| l.client_connections),
             ("peer_connections", |l| l.peer_connections),
             ("outbound_connections", |l| l.outbound_connections),
-            ("placement_cache_bytes", |l| l.placement_cache_bytes),
             ("metadata_entries", |l| l.metadata_entries),
-            ("relay_transfers", |l| l.relay_transfers),
         ] {
             let workers = usize::MAX / field(&limits).get() + 1;
             assert_eq!(
@@ -2254,24 +2250,6 @@ mod tests {
     #[test]
     fn pprof_requires_exact_boolean_and_defaults_off() {
         exact_boolean("RACER_PPROF_ENABLED", |c| c.pprof_enabled);
-    }
-
-    #[test]
-    fn topology_cache_dimensions_are_independent_and_bounded() {
-        let defaults = parse(&[]).unwrap();
-        assert_eq!(
-            defaults.limits.placement_cache_bytes.get(),
-            16 * MIB as usize
-        );
-        for name in [
-            "RACER_PLACEMENT_CACHE_BYTES",
-            "RACER_CACHED_PATHS",
-            "RACER_PATH_CACHE_BYTES",
-            "RACER_ACTIVE_PATH_SEARCHES_PER_WORKER",
-        ] {
-            let config = parse(&[(name, "1")]).unwrap();
-            assert_eq!(config.limits.placement_cache_bytes.get(), 16 * MIB as usize);
-        }
     }
 
     #[test]

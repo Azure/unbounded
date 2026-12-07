@@ -25,7 +25,7 @@ fn bounded_admission_two_owners_peer_failfast_and_local_finite_exit() {
             sim_ctx.clock.now() + Duration::from_secs(30),
         )
         .unwrap();
-        let mut peer_budget = AcquisitionBudget::new(scope.deadline.0, 4, 8);
+        let mut peer_budget = AcquisitionBudget::new(scope.deadline.0, 4);
         let before = sim_ctx.clock.now();
         let peer = drive(
             f.fill.acquire_ciphertext(
@@ -42,7 +42,7 @@ fn bounded_admission_two_owners_peer_failfast_and_local_finite_exit() {
         assert!(matches!(peer, Err(Error::Overloaded)));
         assert_eq!(sim_ctx.clock.now(), before);
         assert_eq!(f.fill.dependencies.flights.admission_state(), (0, 0, false));
-        let mut local_budget = AcquisitionBudget::new(scope.deadline.0, 4, 8);
+        let mut local_budget = AcquisitionBudget::new(scope.deadline.0, 4);
         let mut local = f.fill.acquire(
             f.page.clone(),
             f.membership.clone(),
@@ -71,7 +71,7 @@ fn bounded_admission_two_owners_peer_failfast_and_local_finite_exit() {
         );
         drop(local);
         drop(held);
-        let mut fallback = AcquisitionBudget::new(scope.deadline.0, 4, 8);
+        let mut fallback = AcquisitionBudget::new(scope.deadline.0, 4);
         let result = drive(
             f.fill.acquire_ciphertext(
                 f.page.clone(),
@@ -182,7 +182,7 @@ fn optional_persistence_full_page_residency_above_half_budget_makes_progress() {
             version: f.page.version.clone(),
             number: PageNumber(number),
         };
-        let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 4, 8);
+        let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 4);
         last = Some(
             drive(
                 f.fill.acquire_unobserved(
@@ -394,10 +394,10 @@ fn optional_persistence_reclaims_completed_idle_slab_before_pressure_rejection()
 }
 
 #[test]
-fn ready_memory_precedes_cold_ownership_refresh_and_preserves_one_interest() {
+fn ready_memory_precedes_cold_ownership_scoring_and_preserves_one_interest() {
     let env = racer_io::Env::host();
     let mut f = fixture(&env);
-    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 4, 8);
+    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 4);
     let page = acquire(&mut f, &mut budget).unwrap();
     f.fill.dependencies.writer.discard_unsubmitted();
     let published = Arc::new(crate::control::cell::PublicationCell::new(
@@ -473,7 +473,7 @@ fn ready_memory_precedes_cold_ownership_refresh_and_preserves_one_interest() {
             .observations,
         before + 1
     );
-    // The detached refresh may yield over the cold 1000-member publication,
+    // The detached ownership scoring may yield over the cold 1000-member publication,
     // without extending delivery or recording another logical interest.
     f.fill.drivers().poll(&mut cx, 1);
     assert_eq!(
@@ -538,7 +538,7 @@ fn optional_persistence_minimum_dirty_budget_is_best_effort() {
             .writer
             .retention()
             .set_ownership(Rc::new(|_| false));
-        let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 4, 8);
+        let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 4);
         let first = acquire(&mut f, &mut budget).unwrap();
         let second = acquire(&mut f, &mut budget).unwrap();
         assert_eq!(first.ciphertext.bytes(), second.ciphertext.bytes());
@@ -560,7 +560,7 @@ fn optional_persistence_owned_dirty_pressure_reclaims_only_optional_queue() {
         let mut f = fixture_with(&env, 3, Some(limits));
         let policy = f.fill.dependencies.writer.retention();
         policy.set_ownership(Rc::new(|_| false));
-        let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 4, 8);
+        let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 4);
         let first = acquire(&mut f, &mut budget).unwrap();
         f.fill.observe_verified(&first, &f.scope);
         assert_eq!(f.fill.dependencies.writer.pending_count(), 1);
@@ -676,7 +676,7 @@ fn optional_persistence_staging_pressure_skips_without_read_failure() {
     let mut f = fixture(&env);
     let policy = f.fill.dependencies.writer.retention();
     policy.set_ownership(Rc::new(|_| false));
-    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 4, 8);
+    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 4);
     let first = acquire(&mut f, &mut budget).unwrap();
     let admission = &f.fill.dependencies.admission;
     let hold = admission
@@ -704,7 +704,7 @@ fn optional_persistence_owned_staging_pressure_reclaims_one_queued_optional() {
     let mut f = fixture(&env);
     let policy = f.fill.dependencies.writer.retention();
     policy.set_ownership(Rc::new(|_| false));
-    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 4, 8);
+    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 4);
     let first = acquire(&mut f, &mut budget).unwrap();
     f.fill.observe_verified(&first, &f.scope);
     let mut metadata = first.metadata.immutable();
@@ -750,7 +750,7 @@ fn optional_persistence_owned_staging_preserves_queued_owned_victim() {
     let mut f = fixture(&env);
     let policy = f.fill.dependencies.writer.retention();
     policy.set_ownership(Rc::new(|_| true));
-    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 4, 8);
+    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 4);
     let first = acquire(&mut f, &mut budget).unwrap();
     f.fill.observe_verified(&first, &f.scope);
     assert_eq!(f.fill.dependencies.writer.pending_count(), 1);
@@ -813,7 +813,7 @@ fn second_sight_subscription_probe_transfer_and_fanout_count_only_consumers() {
     let mut f = fixture(&env);
     let policy = f.fill.dependencies.writer.retention();
     policy.set_ownership(Rc::new(|_| false));
-    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 4, 8);
+    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 4);
     assert!(f.fill.cached_page(&f.page, &f.scope).unwrap().is_none());
     let page = drive(
         f.fill.acquire_unobserved(
@@ -860,7 +860,7 @@ fn second_sight_memory_hit_persists_original_ciphertext_and_retry_does_not() {
         .writer
         .retention()
         .set_ownership(Rc::new(|_| false));
-    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 4, 8);
+    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 4);
     let first = acquire(&mut f, &mut budget).unwrap();
     assert_eq!(f.fill.dependencies.writer.pending_count(), 0);
     let again = f.fill.cached_page(&f.page, &f.scope).unwrap().unwrap();
@@ -909,7 +909,7 @@ fn second_sight_selected_and_optional_pressure_preserve_read_success() {
             .writer
             .retention()
             .set_ownership(Rc::new(|_| false));
-        let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 4, 8);
+        let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 4);
         let first = acquire(&mut f, &mut budget).unwrap();
         let held = pressure.then(|| {
             f.fill
@@ -953,8 +953,8 @@ fn second_sight_simultaneous_followers_persist_without_second_acquisition() {
         .retention()
         .set_ownership(Rc::new(|_| false));
     let other = RequestScope::host(RequestId([2; 16]), f.scope.deadline.0).unwrap();
-    let mut one = AcquisitionBudget::new(f.scope.deadline.0, 4, 8);
-    let mut two = AcquisitionBudget::new(f.scope.deadline.0, 4, 8);
+    let mut one = AcquisitionBudget::new(f.scope.deadline.0, 4);
+    let mut two = AcquisitionBudget::new(f.scope.deadline.0, 4);
     let (a, b) = drive(
         async {
             futures::join!(
@@ -1005,10 +1005,10 @@ fn second_sight_completed_flight_and_current_ownership_promote_verified_copy() {
             .writer
             .retention()
             .set_ownership(Rc::new(move |_| current.get()));
-        let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 4, 8);
+        let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 4);
         // Retain a registered waiter; otherwise last-waiter cleanup removes the
         // completed flight and clearing memory correctly requires a fresh fill.
-        let mut held_budget = AcquisitionBudget::new(f.scope.deadline.0, 4, 8);
+        let mut held_budget = AcquisitionBudget::new(f.scope.deadline.0, 4);
         let held = f
             .fill
             .dependencies
@@ -1831,7 +1831,7 @@ fn final_fill_diagnostic_reports_exhaustion_not_recovered_or_optional_reserves()
     let mut text = String::new();
     failures.write_protected(true, &mut text).unwrap();
     assert!(text.contains("total=0 retained=0"));
-    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8, 16);
+    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8);
     assert!(matches!(
         acquire(&mut f, &mut budget),
         Err(Error::Overloaded)
@@ -1845,7 +1845,7 @@ fn final_fill_diagnostic_reports_exhaustion_not_recovered_or_optional_reserves()
     assert!(text.contains("requested: 16777216"));
     assert!(!text.contains("request=none"));
     drop(pressure);
-    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8, 16);
+    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8);
     acquire(&mut f, &mut budget).unwrap();
     text.clear();
     failures.write_protected(true, &mut text).unwrap();
@@ -2156,7 +2156,6 @@ mod metadata {
                     f.scope.deadline.0
                 },
                 4,
-                8,
             );
             let leader_polls = Cell::new(0);
             let follower_polls = Cell::new(0);
@@ -2286,7 +2285,7 @@ mod pressure {
                     version: f.page.version.clone(),
                     number: PageNumber(number),
                 };
-                let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 4, 8);
+                let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 4);
                 let result = drive(
                     f.fill.acquire(
                         page,
@@ -2685,7 +2684,7 @@ mod pressure {
                 deps.admission.limit(ResourceClass::DirtyCiphertext) - 19,
             )
             .unwrap();
-        let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 4, 8);
+        let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 4);
         let result = drive(
             f.fill.acquire(
                 f.page.clone(),
@@ -3452,7 +3451,7 @@ fn abandoned_acquisition_preserves_peer_scope(env: &racer_io::Env, metadata: boo
     {
         let mut f = fixture(env);
         let mut cx = Context::from_waker(futures::task::noop_waker_ref());
-        let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8, 16);
+        let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8);
         if metadata {
             let (send, receive) = futures::channel::oneshot::channel();
             let service = f.metadata_service(
@@ -3496,7 +3495,7 @@ fn abandoned_acquisition_preserves_peer_scope(env: &racer_io::Env, metadata: boo
             "abandoning metadata={metadata} must not poison worker peer ingress"
         );
         assert_eq!(f.fill.drivers().pending(), 0);
-        let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8, 16);
+        let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8);
         let result = acquire(&mut f, &mut budget).unwrap();
         assert_eq!(result.plaintext.bytes(), b"abc");
     }
@@ -3519,7 +3518,7 @@ fn completed_fill_waits_release_shared_cancellation_capacity() {
         )
         .unwrap();
     for round in 0..1100 {
-        let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8, 8);
+        let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8);
         let mut pending = FuturesUnordered::new();
         pending.push(f.fill.acquire(
             f.page.clone(),
@@ -3541,7 +3540,7 @@ fn completed_fill_waits_release_shared_cancellation_capacity() {
         assert_eq!(admission.used(ResourceClass::Waiter), 0);
     }
     drop(pressure);
-    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8, 8);
+    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8);
     let mut pending = FuturesUnordered::new();
     pending.push(f.fill.acquire(
         f.page.clone(),
@@ -3575,7 +3574,7 @@ fn selected_owner_reclaims_foreign_receive_charges_across_full_pages() {
             version: source.page.version.clone(),
             number: PageNumber(number),
         };
-        let mut budget = AcquisitionBudget::new(source.scope.deadline.0, 8, 16);
+        let mut budget = AcquisitionBudget::new(source.scope.deadline.0, 8);
         let received = drive(
             source.fill.acquire(
                 page.clone(),
@@ -3673,7 +3672,7 @@ fn ordinary_publication_rejects_foreign_worker_charges() {
     let env = racer_io::Env::host();
     let mut source = fixture(&env);
     let target = fixture(&env);
-    let mut budget = AcquisitionBudget::new(source.scope.deadline.0, 8, 16);
+    let mut budget = AcquisitionBudget::new(source.scope.deadline.0, 8);
     let page = acquire(&mut source, &mut budget).unwrap();
     assert!(matches!(
         target.fill.dependencies.memory.publish(page.clone()),
@@ -3710,7 +3709,7 @@ fn ordinary_publication_rejects_foreign_worker_charges() {
 fn cached_corrupt_ciphertext_falls_back_without_exposing_plaintext() {
     let env = racer_io::Env::host();
     let mut f = fixture(&env);
-    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8, 8);
+    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8);
     let result = acquire(&mut f, &mut budget).unwrap();
     let mut bytes = result.ciphertext.bytes().to_vec();
     bytes[0] ^= 1;
@@ -3751,7 +3750,7 @@ fn cached_corrupt_ciphertext_falls_back_without_exposing_plaintext() {
         .unwrap();
     let metrics = Metrics::default();
     f.fill.metrics = metrics.clone();
-    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8, 8);
+    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8);
     let result = acquire(&mut f, &mut budget).unwrap();
     assert_eq!(result.plaintext.bytes(), b"abc");
     assert_eq!(
@@ -3771,7 +3770,7 @@ fn ciphertext_ready_promotes_once_for_concurrent_plaintext_readers() {
     let mut f = fixture(&env);
     let metrics = Metrics::default();
     f.fill.metrics = metrics.clone();
-    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8, 8);
+    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8);
     let original = acquire(&mut f, &mut budget).unwrap();
     assert_eq!(f.origin.calls.get(), 1);
     let copy = original.copy();
@@ -3783,7 +3782,7 @@ fn ciphertext_ready_promotes_once_for_concurrent_plaintext_readers() {
         .remove_cache(&f.context.object.cache)
         .unwrap();
     let flights = f.fill.dependencies.flights.clone();
-    let mut holder_budget = AcquisitionBudget::new(f.scope.deadline.0, 8, 8);
+    let mut holder_budget = AcquisitionBudget::new(f.scope.deadline.0, 8);
     let JoinedFlight::Waiter(holder) = flights
         .join_for(
             f.page.clone(),
@@ -3797,7 +3796,7 @@ fn ciphertext_ready_promotes_once_for_concurrent_plaintext_readers() {
     else {
         panic!("registration")
     };
-    let mut cipher_budget = AcquisitionBudget::new(f.scope.deadline.0, 8, 8);
+    let mut cipher_budget = AcquisitionBudget::new(f.scope.deadline.0, 8);
     let result = drive(
         f.fill.acquire_ciphertext(
             f.page.clone(),
@@ -3813,8 +3812,8 @@ fn ciphertext_ready_promotes_once_for_concurrent_plaintext_readers() {
     .unwrap();
     assert_eq!(result.ciphertext.bytes(), copy.ciphertext.bytes());
     assert_eq!(metrics.count(Event::PageDecrypt), 0);
-    let mut first_budget = AcquisitionBudget::new(f.scope.deadline.0, 8, 8);
-    let mut second_budget = AcquisitionBudget::new(f.scope.deadline.0, 8, 8);
+    let mut first_budget = AcquisitionBudget::new(f.scope.deadline.0, 8);
+    let mut second_budget = AcquisitionBudget::new(f.scope.deadline.0, 8);
     let (a, b) = drive(
         async {
             futures::join!(
@@ -3847,7 +3846,6 @@ fn ciphertext_ready_promotes_once_for_concurrent_plaintext_readers() {
     // ciphertext-only reader nor a coalesced plaintext reader starts a new route.
     for budget in [&cipher_budget, &first_budget, &second_budget] {
         assert_eq!(budget.remaining_attempts(), 8);
-        assert_eq!(budget.remaining_links(), 8);
         assert_eq!(budget.deadline(), f.scope.deadline.0);
     }
     assert_eq!(metrics.gauge(Gauge::ActiveFills), 0);
@@ -3862,7 +3860,7 @@ fn retired_completed_flight_misses_new_callers_but_admitted_waiters_finish() {
     use racer_crypto::identity::KeyPurpose;
     let mut f = fixture_with(&env, 3, None);
     let flights = f.fill.dependencies.flights.clone();
-    let mut held_budget = AcquisitionBudget::new(f.scope.deadline.0, 8, 8);
+    let mut held_budget = AcquisitionBudget::new(f.scope.deadline.0, 8);
     let JoinedFlight::Waiter(mut held) = flights
         .join(
             f.page.clone(),
@@ -3878,7 +3876,7 @@ fn retired_completed_flight_misses_new_callers_but_admitted_waiters_finish() {
     let JoinedCopy::Waiter(mut old_copy) = flights.join_copy(&f.page, &f.scope).unwrap() else {
         panic!("expected copy registration")
     };
-    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8, 8);
+    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8);
     // The retained waiter borrows context/scope, so drive only the engine mutably.
     let original = drive(
         f.fill.acquire(
@@ -4125,8 +4123,8 @@ fn retired_completed_flight_misses_new_callers_but_admitted_waiters_finish() {
 fn concurrent_readers_share_origin_encryption_and_pending_original_ciphertext() {
     let env = racer_io::Env::host();
     let mut f = fixture(&env);
-    let mut a = AcquisitionBudget::new(f.scope.deadline.0, 4, 8);
-    let mut b = AcquisitionBudget::new(f.scope.deadline.0, 4, 8);
+    let mut a = AcquisitionBudget::new(f.scope.deadline.0, 4);
+    let mut b = AcquisitionBudget::new(f.scope.deadline.0, 4);
     let reads = futures::future::join(
         f.fill.acquire(
             f.page.clone(),
@@ -4188,7 +4186,7 @@ fn ciphertext_origin_fill_retains_verified_publication_without_a_plaintext_waite
     f.context.authorization =
         Some(crate::security::Authorization::from_header(b"test-supplier-credential").unwrap());
     let flights = f.fill.dependencies.flights.clone();
-    let mut holder_budget = AcquisitionBudget::new(f.scope.deadline.0, 8, 8);
+    let mut holder_budget = AcquisitionBudget::new(f.scope.deadline.0, 8);
     let JoinedFlight::Waiter(holder) = flights
         .join_for(
             f.page.clone(),
@@ -4202,7 +4200,7 @@ fn ciphertext_origin_fill_retains_verified_publication_without_a_plaintext_waite
     else {
         panic!("ciphertext registration")
     };
-    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8, 8);
+    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8);
     let copy = drive(
         f.fill.acquire_ciphertext(
             f.page.clone(),
@@ -4250,7 +4248,7 @@ fn ciphertext_origin_fill_retains_verified_publication_without_a_plaintext_waite
         metadata: None,
         authorization: None,
     };
-    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 0, 0);
+    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 0);
     let result = drive(
         f.fill.acquire(
             f.page.clone(),
@@ -4301,7 +4299,7 @@ fn cold_disk_fixture_from(mut f: Fixture) -> Fixture {
     f.scope.deadline.0 = Instant::now() + Duration::from_secs(30);
     f.reactor.init().unwrap();
     let _ = futures::executor::block_on(f.fill.dependencies.writer.open()).unwrap();
-    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 4, 8);
+    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 4);
     let original = acquire(&mut f, &mut budget).unwrap();
     assert_eq!(
         drive_disk(&f, f.fill.dependencies.writer.progress(1, &f.scope)).unwrap(),
@@ -4334,7 +4332,7 @@ fn local_tail_fixture(env: &racer_io::Env, length: u64, disk: bool) -> Fixture {
     f.page.number = PageNumber(3);
     f.reactor.init().unwrap();
     let _ = futures::executor::block_on(f.fill.dependencies.writer.open()).unwrap();
-    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 4, 8);
+    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 4);
     let original = acquire(&mut f, &mut budget).unwrap();
     if disk {
         assert_eq!(
@@ -4584,7 +4582,7 @@ fn copy_only_rejects_disk_payload_and_tag_corruption_before_retention() {
                 // A full ciphertext-only Acquire must fall through to origin, not
                 // publish the rejected disk copy through its flight.
                 f.origin.version_unavailable.set(true);
-                let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 4, 8);
+                let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 4);
                 assert!(matches!(
                     drive_io(
                         f.fill.acquire_ciphertext(
@@ -4671,7 +4669,7 @@ fn disk_tag_validation_preserves_replacement_and_intact_acquire() {
         writer.index().lookup(&f.page).unwrap().unwrap().location,
         new
     );
-    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 4, 8);
+    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 4);
     let intact = drive_io(
         f.fill.acquire_ciphertext(
             f.page.clone(),
@@ -4781,7 +4779,7 @@ fn concurrent_cold_disk_copy_only_shares_io_and_retains_original_ciphertext() {
     );
     // The retained disk token and original ciphertext also support a single
     // verified promotion, rather than another disk read or origin acquisition.
-    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 4, 8);
+    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 4);
     let promoted = drive(
         f.fill.acquire(
             f.page.clone(),
@@ -4879,7 +4877,7 @@ fn bounded_admission_private_copy_completion_wakes_queued_read() {
         .unwrap();
     let mut page = f.page.clone();
     page.number = crate::model::PageNumber(1);
-    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 4, 8);
+    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 4);
     let count = Arc::new(crate::test_support::WakeCounter::default());
     let waker = std::task::Waker::from(count.clone());
     let mut waiting = Box::pin(flights.join_wait(
@@ -4934,7 +4932,7 @@ fn bounded_admission_private_copy_completion_wakes_queued_read() {
 fn expiry_snapshot_disk_driver_stage_survives_caller_drop() {
     let env = racer_io::Env::host();
     let mut f = cold_disk_fixture(&env);
-    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 4, 8);
+    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 4);
     let mut acquire = f.fill.acquire(
         f.page.clone(),
         f.membership.clone(),
@@ -4997,8 +4995,8 @@ fn canceled_leader_fill_driver_continues_for_remaining_caller() {
     let env = racer_io::Env::host();
     let mut f = cold_disk_fixture(&env);
     let other = RequestScope::host(f.scope.request, f.scope.deadline.0).unwrap();
-    let mut a_budget = AcquisitionBudget::new(f.scope.deadline.0, 4, 8);
-    let mut b_budget = AcquisitionBudget::new(other.deadline.0, 4, 8);
+    let mut a_budget = AcquisitionBudget::new(f.scope.deadline.0, 4);
+    let mut b_budget = AcquisitionBudget::new(other.deadline.0, 4);
     let mut a = f.fill.acquire(
         f.page.clone(),
         f.membership.clone(),
@@ -5094,7 +5092,7 @@ fn lookup_plaintext_and_pending_hits_do_not_probe_disk() {
     let env = racer_io::Env::host();
     let mut f = fixture(&env);
     assert!(f.fill.cached_page(&f.page, &f.scope).unwrap().is_none());
-    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 4, 8);
+    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 4);
     let page = acquire(&mut f, &mut budget).unwrap();
     assert!(f.fill.cached_page(&f.page, &f.scope).unwrap().is_some());
     assert_eq!(f.fill.metrics.count(Event::PlaintextLookupHit), 1);
@@ -5198,7 +5196,7 @@ fn disk_copy_reclaims_idle_ciphertext(env: &racer_io::Env) {
     f.scope.deadline.0 = Instant::now() + Duration::from_secs(30);
     f.reactor.init().unwrap();
     let _ = futures::executor::block_on(f.fill.dependencies.writer.open()).unwrap();
-    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 4, 8);
+    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 4);
     let original = acquire(&mut f, &mut budget).unwrap();
     let expected = original.ciphertext.bytes().to_vec();
     let envelope = original.ciphertext.envelope().clone();
@@ -5371,7 +5369,7 @@ fn copy_only_miss_has_no_origin_side_effect_and_wrong_context_never_joins() {
     );
     assert_eq!(f.origin.calls.get(), 0);
     f.context.object.key = CacheKey([1; 32]);
-    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 4, 8);
+    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 4);
     assert!(matches!(
         acquire(&mut f, &mut budget),
         Err(Error::InvalidRequest)
@@ -5388,7 +5386,7 @@ fn copy_only_miss_has_no_origin_side_effect_and_wrong_context_never_joins() {
 fn copy_only_without_join_misses_a_running_acquisition_and_with_join_waits() {
     let env = racer_io::Env::host();
     let mut f = fixture(&env);
-    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 4, 8);
+    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 4);
     let mut running = f.fill.acquire(
         f.page.clone(),
         f.membership.clone(),
@@ -5438,8 +5436,8 @@ fn rejected_origin_supplier_does_not_fail_an_independent_coalesced_reader() {
     let env = racer_io::Env::host();
     let mut f = fixture(&env);
     f.origin.reject_once.set(true);
-    let mut a = AcquisitionBudget::new(f.scope.deadline.0, 4, 8);
-    let mut b = AcquisitionBudget::new(f.scope.deadline.0, 4, 8);
+    let mut a = AcquisitionBudget::new(f.scope.deadline.0, 4);
+    let mut b = AcquisitionBudget::new(f.scope.deadline.0, 4);
     let reads = futures::future::join(
         f.fill.acquire(
             f.page.clone(),
@@ -5468,9 +5466,9 @@ fn rejected_origin_supplier_does_not_fail_an_independent_coalesced_reader() {
 fn canceled_supplier_retains_crypto_fence_before_replacement_origin_work() {
     let env = racer_io::Env::host();
     let mut f = fixture(&env);
-    let mut a = AcquisitionBudget::new(f.scope.deadline.0, 4, 8);
+    let mut a = AcquisitionBudget::new(f.scope.deadline.0, 4);
     let second_scope = RequestScope::host(RequestId([2; 16]), f.scope.deadline.0).unwrap();
-    let mut b = AcquisitionBudget::new(second_scope.deadline.0, 4, 8);
+    let mut b = AcquisitionBudget::new(second_scope.deadline.0, 4);
     let mut first = f.fill.acquire(
         f.page.clone(),
         f.membership.clone(),
@@ -5620,7 +5618,7 @@ fn cached_memory_copy_authentication_failure_keeps_disk_record() {
 fn concurrent_warm_local_after_plaintext_release_shares_one_decrypt() {
     let env = racer_io::Env::host();
     let mut f = fixture(&env);
-    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8, 8);
+    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8);
     let original = acquire(&mut f, &mut budget).unwrap();
     drop(original);
     assert!(f.fill.dependencies.memory.get(&f.page).unwrap().is_none());
@@ -5678,7 +5676,7 @@ fn concurrent_warm_local_without_local_copy_fails_together_without_acquisition()
 
 /// Acquire and release `f.page`, leaving only its retained ciphertext cached.
 fn retained_ciphertext_only(f: &mut Fixture) -> Metrics {
-    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8, 8);
+    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8);
     drop(acquire(f, &mut budget).unwrap());
     assert!(f.fill.dependencies.memory.get(&f.page).unwrap().is_none());
     assert!(
@@ -5714,7 +5712,7 @@ fn range_probe_then_acquisition_share_one_retained_decrypt() {
     let mut probe = Box::pin(f.fill.warm_local(&f.page, &f.scope));
     assert!(probe.as_mut().poll(&mut cx).is_pending());
     assert_eq!(f.fill.local_plaintext.len(), 1, "probe leads the decrypt");
-    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8, 8);
+    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8);
     let acquisition = f.fill.acquire(
         f.page.clone(),
         f.membership.clone(),
@@ -5747,7 +5745,7 @@ fn acquisition_then_range_probe_share_one_retained_decrypt() {
     let metrics = retained_ciphertext_only(&mut f);
     let origin_calls = f.origin.calls.get();
     let mut cx = Context::from_waker(futures::task::noop_waker_ref());
-    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8, 8);
+    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8);
     let mut acquisition = f.fill.acquire(
         f.page.clone(),
         f.membership.clone(),
@@ -5791,7 +5789,7 @@ fn range_probe_without_local_copy_does_not_block_acquisition() {
     let env = racer_io::Env::host();
     let mut f = fixture(&env);
     let mut cx = Context::from_waker(futures::task::noop_waker_ref());
-    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8, 8);
+    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8);
     let mut acquisition = f.fill.acquire(
         f.page.clone(),
         f.membership.clone(),
@@ -5858,7 +5856,7 @@ fn canceled_acquisition_led_local_plaintext_retains_flight_until_job_completes()
     let metrics = retained_ciphertext_only(&mut f);
     let admission = f.fill.dependencies.admission.clone();
     let mut cx = Context::from_waker(futures::task::noop_waker_ref());
-    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8, 8);
+    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8);
     let mut acquisition = f.fill.acquire(
         f.page.clone(),
         f.membership.clone(),
@@ -6034,7 +6032,7 @@ fn acquisition_retries_after_joined_short_deadline_probe_expires() {
     let mut probe = Box::pin(f.fill.warm_local(&f.page, &short));
     assert!(probe.as_mut().poll(&mut cx).is_pending());
     assert_eq!(f.fill.local_plaintext.len(), 1, "probe leads the decrypt");
-    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8, 8);
+    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8);
     let mut acquisition = f.fill.acquire(
         f.page.clone(),
         f.membership.clone(),

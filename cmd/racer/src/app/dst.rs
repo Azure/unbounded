@@ -154,11 +154,8 @@ pub mod cluster {
                 outbound_connections: count,
                 range_window_pages: count,
                 header_bytes: NonZeroUsize::new(16 * 1024).unwrap(),
-                placement_cache_bytes: NonZeroUsize::new(16 * crate::topology::RANKING_BYTES)
-                    .unwrap(),
                 retained_snapshots: count,
                 metadata_entries: count,
-                relay_transfers: count,
             },
             origin: Default::default(),
             authority: None,
@@ -481,7 +478,7 @@ const WEIGHTED_ACTIONS: &[Action] = &[
     Action::NativeFault,
 ];
 
-const CLASSES: [ResourceClass; 10] = [
+const CLASSES: [ResourceClass; 9] = [
     ResourceClass::Plaintext,
     ResourceClass::Ciphertext,
     ResourceClass::DirtyCiphertext,
@@ -491,7 +488,6 @@ const CLASSES: [ResourceClass; 10] = [
     ResourceClass::Waiter,
     ResourceClass::Connection,
     ResourceClass::ControlProgress,
-    ResourceClass::Relay,
 ];
 
 /// SplitMix64 is local to action generation; cryptographic entropy is a separate stream.
@@ -1604,7 +1600,7 @@ impl Harness {
     }
 
     fn ranked_nodes(&self, object: &ObjectId) -> Vec<usize> {
-        // Use a separate placement cache for fixture setup, not the byte oracle.
+        // Use a separate on-demand placement scorer for fixture setup, not the byte oracle.
         Placement::new(1)
             .rank(
                 self.nodes[0].workers[0]

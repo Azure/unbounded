@@ -84,12 +84,12 @@ pub enum Io<R, M, A> {
     /// Report the newest adopted membership and version - 1 of `version` when recent and listing
     /// this node; answer [`Input::Membership`].
     Refresh { id: EffectId, version: u64 },
-    /// Send `probe` to member position `dest` of `version` (`None`: the overflow helper) on
-    /// [`PageAcquisition::request_budget`]; answer [`Input::Replied`] or [`Input::NoHelper`].
+    /// Send `probe` to member position `dest` of `version` on
+    /// [`PageAcquisition::request_budget`]; answer [`Input::Replied`].
     Send {
         id: EffectId,
         probe: Probe,
-        dest: Option<u32>,
+        dest: u32,
         version: u64,
     },
     /// Validate the payload of the answer; answer [`Input::Validated`]. A usable copy is kept by
@@ -144,10 +144,10 @@ pub enum Effect<R, M, A> {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Report {
     /// What one walk step showed about the probe it answered, sent to `dest` of `version` at
-    /// `sent` (`dest: None` for the helper). The remaining-copy walk reports none.
+    /// `sent`. The remaining-copy walk reports none.
     Evidence {
         evidence: Evidence,
-        dest: Option<u32>,
+        dest: u32,
         version: u64,
         sent: Instant,
     },
@@ -203,8 +203,6 @@ pub enum Input<R, M, A> {
         reply: Reply,
         answer: Option<A>,
     },
-    /// Every candidate helper is excluded.
-    NoHelper { id: EffectId },
     /// `Ok(None)`: the interpreter now holds a usable copy.
     Validated {
         id: EffectId,
@@ -241,7 +239,6 @@ impl<R, M, A> Input<R, M, A> {
             | Input::Hedged { id, .. }
             | Input::Membership { id, .. }
             | Input::Replied { id, .. }
-            | Input::NoHelper { id }
             | Input::Validated { id, .. }
             | Input::Batched { id, .. }
             | Input::Timer { id, .. }
@@ -282,10 +279,7 @@ fn answers<R, M, A>(kind: Pending, input: &Input<R, M, A>) -> bool {
             | (Pending::Hints, Input::Hints { .. })
             | (Pending::Hedge, Input::Hedged { .. })
             | (Pending::Refresh, Input::Membership { .. })
-            | (
-                Pending::Send,
-                Input::Replied { .. } | Input::NoHelper { .. }
-            )
+            | (Pending::Send, Input::Replied { .. })
             | (Pending::Validate, Input::Validated { .. })
             | (Pending::Batch, Input::Batched { .. })
             | (Pending::Sleep, Input::Timer { .. })
@@ -305,7 +299,7 @@ pub struct PageAcquisition<R, M, A> {
     previous: Option<M>,
     stale_previous: Option<M>,
     answer: Option<A>,
-    dest: Option<u32>,
+    dest: u32,
     sent: Instant,
     phase: Phase,
     authority: Option<Authority>,
@@ -330,7 +324,7 @@ impl<R: Clone, M, A> PageAcquisition<R, M, A> {
             previous: None,
             stale_previous: None,
             answer: None,
-            dest: None,
+            dest: 0,
             sent: now,
             phase: Phase::Walk,
             authority: None,
@@ -456,7 +450,6 @@ impl<R: Clone, M, A> PageAcquisition<R, M, A> {
                 self.answer = answer;
                 Event::Reply(reply)
             }
-            Input::NoHelper { .. } => Event::NoHelper,
             Input::Validated { result, .. } => {
                 if matches!(result, Ok(None)) {
                     self.copy = true;

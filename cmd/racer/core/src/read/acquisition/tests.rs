@@ -15,10 +15,10 @@ struct Harness {
 
 impl Harness {
     fn new(hedge: bool) -> Self {
-        Self::with(hedge, true, 8, 16)
+        Self::with(hedge, true, 8)
     }
 
-    fn with(hedge: bool, stale_wait: bool, attempts: u32, links: u8) -> Self {
+    fn with(hedge: bool, stale_wait: bool, attempts: u32) -> Self {
         let now = Instant::now();
         let config = FillConfig {
             operation: OperationKind::Page,
@@ -29,7 +29,7 @@ impl Harness {
         };
         Self {
             acq: PageAcquisition::new(config, "initial", now),
-            budget: AcquisitionBudget::new(now + Duration::from_secs(30), attempts, links),
+            budget: AcquisitionBudget::new(now + Duration::from_secs(30), attempts),
             ids: EffectIds::new(),
             now,
         }
@@ -226,7 +226,7 @@ fn reader_probe_validates_and_publishes_a_peer_copy() {
     assert!(matches!(
         effects[..],
         [Effect::Io(Io::Send {
-            dest: Some(10),
+            dest: 10,
             version: 5,
             ..
         })]
@@ -295,7 +295,7 @@ fn evidence_reports_the_probed_destination() {
     assert_eq!(
         report,
         Some((
-            Some(10),
+            10,
             5,
             Some(Ok(super::super::walk::Outcome::Transport(
                 ProbeOutcome::Unreachable
@@ -304,7 +304,7 @@ fn evidence_reports_the_probed_destination() {
     );
     assert!(matches!(
         effects.last(),
-        Some(Effect::Io(Io::Send { dest: Some(11), .. }))
+        Some(Effect::Io(Io::Send { dest: 11, .. }))
     ));
 }
 
@@ -404,7 +404,7 @@ fn origin_version_miss_starts_the_remaining_walk_without_a_failure_report() {
     assert!(!effects.iter().any(|e| matches!(e, Effect::Report(_))));
     assert!(matches!(
         effects[..],
-        [Effect::Io(Io::Send { dest: Some(11), .. })]
+        [Effect::Io(Io::Send { dest: 11, .. })]
     ));
     assert_eq!(h.acq.phase(), Phase::Remaining);
     let effects = h.reply(
@@ -437,7 +437,7 @@ fn origin_without_budget_fails_before_fetching() {
 
 #[test]
 fn origin_without_attempts_fails_before_fetching() {
-    let mut h = Harness::with(false, true, 0, 16);
+    let mut h = Harness::with(false, true, 0);
     owner_to_hints(&mut h, 0);
     let id = h.id();
     let effects = h.act(Input::Hints {
@@ -452,7 +452,7 @@ fn origin_without_attempts_fails_before_fetching() {
 
 #[test]
 fn a_walk_only_origin_leaves_the_attempt_to_its_caller() {
-    let mut h = Harness::with(false, true, 0, 16);
+    let mut h = Harness::with(false, true, 0);
     h.acq = PageAcquisition::new(
         FillConfig {
             operation: OperationKind::Page,
@@ -657,7 +657,7 @@ fn an_elapsed_wait_probes_again() {
     let effects = h.act(Input::Timer { id, result: Ok(()) });
     assert!(matches!(
         effects[..],
-        [Effect::Io(Io::Send { dest: Some(10), .. })]
+        [Effect::Io(Io::Send { dest: 10, .. })]
     ));
 }
 
@@ -888,8 +888,16 @@ fn seeded_random_answers_always_terminate() {
                     latest: Ok(Some((4 + pick % 3, 1))),
                     recent_previous: (pick % 2 == 0).then_some(2),
                 },
-                Effect::Io(Io::Send { id, .. }) => match pick % 6 {
-                    0 => Input::NoHelper { id },
+                Effect::Io(Io::Send { id, .. }) => match pick % 5 {
+                    0 => Input::Replied {
+                        id,
+                        reply: Reply::Failed {
+                            error: Error::Io,
+                            sent: pick % 4 != 0,
+                            scope_live: true,
+                        },
+                        answer: None,
+                    },
                     1 => Input::Replied {
                         id,
                         reply: page(),
@@ -905,22 +913,13 @@ fn seeded_random_answers_always_terminate() {
                         reply: Reply::TimedOut,
                         answer: None,
                     },
-                    4 => Input::Replied {
+                    _ => Input::Replied {
                         id,
                         reply: Reply::Answer {
                             kind: ResponseKind::Miss,
                             signed: true,
                         },
                         answer: Some("m"),
-                    },
-                    _ => Input::Replied {
-                        id,
-                        reply: Reply::Failed {
-                            error: Error::Io,
-                            sent: pick % 4 != 0,
-                            scope_live: true,
-                        },
-                        answer: None,
                     },
                 },
                 Effect::Io(Io::Validate { id, .. }) => Input::Validated {

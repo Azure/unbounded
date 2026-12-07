@@ -1663,11 +1663,10 @@ mod tests {
                 active: Executor::default(),
             };
             let caller = scope();
-            let mut budget = AcquisitionBudget::new(caller.deadline.0, 4, 8);
+            let mut budget = AcquisitionBudget::new(caller.deadline.0, 4);
             budget
                 .begin_attempt(Instant::now(), caller.deadline.0)
                 .unwrap();
-            budget.charge_links(3).unwrap();
             let mut receipt = directory
                 .submit(
                     WorkerId(0),
@@ -1692,7 +1691,6 @@ mod tests {
                 assert!(matches!(completion.value, Err(Error::Canceled)));
                 let budget = completion.budget.unwrap();
                 assert_eq!(budget.remaining_attempts(), 3);
-                assert_eq!(budget.remaining_links(), 5);
                 assert_eq!(budget.deadline(), caller.deadline.0);
                 assert_eq!(directory.mailboxes[0].outstanding(), 1);
                 drop(receipt);
@@ -1898,7 +1896,7 @@ mod tests {
                 WorkerId(0),
                 Work::AcquireUnobserved(page.clone(), membership, envelope),
                 &caller,
-                Some(AcquisitionBudget::new(caller.deadline.0, 4, 8)),
+                Some(AcquisitionBudget::new(caller.deadline.0, 4)),
             )
             .unwrap();
         let mut cx = Context::from_waker(Waker::noop());
@@ -1987,7 +1985,7 @@ mod tests {
                     WorkerId(0),
                     Work::Retained(version()),
                     &scope,
-                    Some(AcquisitionBudget::new(scope.deadline.0, 4, 8)),
+                    Some(AcquisitionBudget::new(scope.deadline.0, 4)),
                 )
                 .unwrap(),
         );
@@ -2009,7 +2007,6 @@ mod tests {
         budget
             .begin_attempt(Instant::now(), scope.deadline.0)
             .unwrap();
-        budget.charge_links(3).unwrap();
         command
             .reply
             .complete(
@@ -2041,12 +2038,8 @@ mod tests {
         };
         let budget = completion.budget.unwrap();
         assert_eq!(
-            (
-                budget.remaining_attempts(),
-                budget.remaining_links(),
-                budget.deadline()
-            ),
-            (3, 5, scope.deadline.0)
+            (budget.remaining_attempts(), budget.deadline()),
+            (3, scope.deadline.0)
         );
         assert!(matches!(completion.value, Ok(Value::Retained(None))));
         drop(receipt);

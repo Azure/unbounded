@@ -1157,16 +1157,6 @@ pub struct WorkerApplication {
 
     checkpoint_budget: usize,
 
-    placement: Rc<Placement>,
-
-    candidates: Rc<CandidatePolicy>,
-
-    ownership_maintenance: OwnershipMaintenance,
-
-    placement_retry: std::time::Instant,
-
-    placement_warning: Option<std::time::Instant>,
-
     diagnostic_task: Option<Operation<'static, ()>>,
 
     diagnostic_scope: Option<RequestScope>,
@@ -1211,164 +1201,6 @@ pub struct WorkerApplication {
     cache_preparing_generation: u64,
 
     control_scope: Option<RequestScope>,
-}
-
-/// Ownership is optional eviction guidance. Even Progress may mean the ranking
-/// cache is pinned, so do not self-wake continuously or retry within one turn.
-///
-/// After two consecutive idle passes under the same membership the retry backs
-/// off to [`OWNERSHIP_SETTLED_RETRY`]; a membership change runs the next turn
-/// at once and resets the backoff.
-struct OwnershipMaintenance {
-    next: std::time::Instant,
-
-    /// Membership identity observed at the last idle pass, if any.
-    settled: Option<usize>,
-}
-
-/// Retry after an idle pass while membership is unchanged or unknown.
-const OWNERSHIP_IDLE_RETRY: Duration = Duration::from_millis(100);
-
-/// Retry after repeated idle passes under one membership. Recovered and newly
-/// appended residents are still revisited, only less often.
-const OWNERSHIP_SETTLED_RETRY: Duration = Duration::from_secs(1);
-
-impl OwnershipMaintenance {
-    /// Maintenance starting at `next` with no settled membership.
-    fn new(next: std::time::Instant) -> Self {
-        Self {
-            next,
-            settled: None,
-        }
-    }
-
-    /// Advance eviction guidance at most once per scheduled maintenance turn.
-    /// `membership` identifies the current published membership, if any.
-    fn poll(
-        &mut self,
-        now: std::time::Instant,
-        stopping: bool,
-        membership: Option<usize>,
-        refresh: impl FnOnce() -> Result<crate::topology::Maintenance>,
-    ) {
-        if stopping {
-            return;
-        }
-        let changed = self.settled.is_some() && membership != self.settled;
-        if changed {
-            self.settled = None;
-        } else if now < self.next {
-            return;
-        }
-        let delay = match refresh() {
-            Ok(crate::topology::Maintenance::Progress) => Duration::from_millis(1),
-            // Missing publications and unavailable capacity must not fail reads
-            // or permanently prevent a later pass over idle/recovered residents.
-            Ok(crate::topology::Maintenance::Idle | crate::topology::Maintenance::Blocked) => {
-                let settled = membership.is_some() && self.settled == membership;
-                self.settled = membership;
-                if settled {
-                    OWNERSHIP_SETTLED_RETRY
-                } else {
-                    OWNERSHIP_IDLE_RETRY
-                }
-            }
-            Err(_) => OWNERSHIP_IDLE_RETRY,
-        };
-        self.next = now + delay;
-    }
-
-    /// Limit idle waiting by the next maintenance turn unless shutdown has begun.
-    fn wait_timeout(&self, now: std::time::Instant, stopping: bool, maximum: Duration) -> Duration {
-        if stopping {
-            maximum
-        } else {
-            maximum.min(self.next.saturating_duration_since(now))
-        }
-    }
-}
-
-#[cfg(test)]
-mod ownership_maintenance_tests {
-    //! Maintenance scheduling keeps progress bounded and shutdown idle.
-
-    use super::*;
-    use crate::topology::Maintenance;
-
-    #[test]
-    fn ownership_maintenance_backs_off_when_settled_and_resumes_on_membership_change() {
-        let start = std::time::Instant::now();
-        let mut maintenance = OwnershipMaintenance::new(start);
-        let idle = || Ok(Maintenance::Idle);
-        maintenance.poll(start, false, Some(1), idle);
-        assert_eq!(maintenance.next, start + OWNERSHIP_IDLE_RETRY);
-        let now = maintenance.next;
-        maintenance.poll(now, false, Some(1), idle);
-        assert_eq!(maintenance.next, now + OWNERSHIP_SETTLED_RETRY);
-        // Unchanged membership waits for the settled retry.
-        maintenance.poll(now, false, Some(1), || panic!("settled refresh"));
-        // A membership change refreshes at once and restarts the backoff.
-        let calls = std::cell::Cell::new(0);
-        maintenance.poll(now, false, Some(2), || {
-            calls.set(calls.get() + 1);
-            Ok(Maintenance::Idle)
-        });
-        assert_eq!(calls.get(), 1);
-        assert_eq!(maintenance.next, now + OWNERSHIP_IDLE_RETRY);
-        // Errors keep the short retry.
-        let now = maintenance.next;
-        maintenance.poll(now, false, Some(2), || Err(Error::Unavailable));
-        assert_eq!(maintenance.next, now + OWNERSHIP_IDLE_RETRY);
-    }
-
-    #[test]
-    fn ownership_maintenance_bounds_progress_and_retries_idle_and_errors() {
-        let start = std::time::Instant::now();
-        let mut maintenance = OwnershipMaintenance::new(start);
-        let calls = std::cell::Cell::new(0);
-        for status in [
-            Ok(Maintenance::Progress),
-            Ok(Maintenance::Idle),
-            Ok(Maintenance::Blocked),
-            Err(Error::Unavailable),
-            Err(Error::Overloaded),
-        ] {
-            let now = maintenance.next;
-            maintenance.poll(now, false, None, || {
-                calls.set(calls.get() + 1);
-                status
-            });
-            let expected = if status == Ok(Maintenance::Progress) {
-                Duration::from_millis(1)
-            } else {
-                Duration::from_millis(100)
-            };
-            assert_eq!(maintenance.next, now + expected);
-            assert_eq!(
-                maintenance.wait_timeout(now, false, Duration::from_secs(1)),
-                expected
-            );
-            maintenance.poll(now, false, None, || panic!("same-turn refresh"));
-            maintenance.poll(
-                maintenance.next - Duration::from_nanos(1),
-                false,
-                None,
-                || panic!("early refresh"),
-            );
-        }
-        assert_eq!(calls.get(), 5);
-        maintenance.poll(maintenance.next, true, None, || {
-            panic!("refresh during shutdown")
-        });
-        assert_eq!(
-            maintenance.wait_timeout(maintenance.next, true, Duration::from_secs(1)),
-            Duration::from_secs(1)
-        );
-        assert_eq!(
-            maintenance.wait_timeout(maintenance.next, false, Duration::from_secs(1)),
-            Duration::ZERO
-        );
-    }
 }
 
 /// Spacing of ciphertext holder samples; each walks the memory cache and
@@ -1576,9 +1408,7 @@ impl WorkerApplication {
             )
             .with_peer_admission(node.peer_admission.for_worker(&metrics)),
         );
-        let placement = Rc::new(Placement::with_memory_budget(
-            limits.placement_cache_bytes.get(),
-        ));
+        let placement = Rc::new(Placement::new(0));
         let network = Rc::new(crate::peer::PeerNetwork::new(
             config.node.clone(),
             node.publications.clone(),
@@ -1819,11 +1649,6 @@ impl WorkerApplication {
                 .checkpoint_bytes
                 .ok_or(Error::InvalidConfiguration)?
                 .get(),
-            placement,
-            candidates,
-            ownership_maintenance: OwnershipMaintenance::new(started),
-            placement_retry: started,
-            placement_warning: None,
             diagnostic_task: None,
             diagnostic_scope: None,
             diagnostics_address: config.diagnostics_listen,
@@ -2229,24 +2054,6 @@ impl WorkerApplication {
         let budget = work_budget.min(64);
         stage_result(worker, "native", self.poll_native(cx))?;
         let now = self.ctx().now();
-        if !self.stopping
-            && now >= self.placement_retry
-            && let Ok(snapshot) = self.snapshots.current()
-        {
-            let status = self.placement.maintain(&snapshot.membership);
-            self.observe_placement_maintenance(status, now, cx);
-        }
-        // Independent of placement.maintain being Idle: recovered residents and
-        // changed membership need periodic refresh even without foreground reads.
-        let membership = self
-            .snapshots
-            .current()
-            .ok()
-            .map(|snapshot| std::sync::Arc::as_ptr(&snapshot.membership) as usize);
-        self.ownership_maintenance
-            .poll(now, self.stopping, membership, || {
-                self.candidates.refresh_ownership(self.store.writer.index())
-            });
         if !self.stopping {
             self.coordinator.poll_offers(now);
         }
@@ -2427,34 +2234,6 @@ impl WorkerApplication {
     #[cfg(test)]
     pub(crate) fn buffer_pool_stats(&self) -> page_alloc::PoolStats {
         self.memory.buffers().pool_stats()
-    }
-
-    /// Schedule placement progress or back off pinned capacity with a bounded warning rate.
-    fn observe_placement_maintenance(
-        &mut self,
-        status: crate::topology::Maintenance,
-        now: std::time::Instant,
-        cx: &mut Context<'_>,
-    ) {
-        match status {
-            crate::topology::Maintenance::Progress => cx.waker().wake_by_ref(),
-            crate::topology::Maintenance::Idle => (),
-            crate::topology::Maintenance::Blocked => {
-                // Foreground requests release pinned rankings. Back off background
-                // work and rate-limit the capacity diagnostic, not request service.
-                self.placement_retry = now + Duration::from_millis(100);
-                if self
-                    .placement_warning
-                    .is_none_or(|last| now.duration_since(last) >= Duration::from_secs(60))
-                {
-                    eprintln!(
-                        "racer: worker={} stage=placement-maintenance status=blocked retry_ms=100 action=check-inflight-requests-or-increase-placement-cache-bytes",
-                        self.worker.0
-                    );
-                    self.placement_warning = Some(now);
-                }
-            }
-        }
     }
 
     /// Admit a bounded batch of handed-off connections and poll active peer work.
@@ -2796,9 +2575,6 @@ impl crate::lifecycle::Factory for Application {
 
 impl crate::lifecycle::Service for WorkerApplication {
     fn wait_timeout(&self, maximum: Duration) -> Duration {
-        let maximum =
-            self.ownership_maintenance
-                .wait_timeout(self.ctx().now(), self.stopping, maximum);
         self.flights
             .next_deadline()
             .into_iter()
@@ -3555,9 +3331,7 @@ fn partition_limits_with_cause(
         ("client_connections", &mut limits.client_connections),
         ("peer_connections", &mut limits.peer_connections),
         ("outbound_connections", &mut limits.outbound_connections),
-        ("placement_cache_bytes", &mut limits.placement_cache_bytes),
         ("metadata_entries", &mut limits.metadata_entries),
-        ("relay_transfers", &mut limits.relay_transfers),
     ] {
         *value = NonZeroUsize::new(value.get() / workers).ok_or_else(|| invalid(dimension))?;
     }
@@ -3575,10 +3349,6 @@ fn partition_limits_with_cause(
             below(limits.ciphertext_bytes, floors.ciphertext_bytes),
         ),
         ("dirty_bytes", below(limits.dirty_bytes, floors.dirty_bytes)),
-        (
-            "placement_cache_bytes",
-            below(limits.placement_cache_bytes, floors.placement_cache_bytes),
-        ),
         (
             "registered_bytes",
             rdma && native::buffer_count(&limits) == 0,
@@ -3633,7 +3403,6 @@ fn worker_floors(limits: &Limits, workers: u64, profiling: bool) -> crate::sizin
         ciphertext_bytes: per_worker(crate::config::min_ciphertext_bytes(window)),
         dirty_bytes: per_worker(page + 16),
         request_context_bytes: per_worker(request_context as u64),
-        placement_cache_bytes: per_worker(crate::topology::RANKING_BYTES as u64),
         registered_bytes: crate::rdma::BUFFER_LEN as u64,
         // A quarter of each worker's client share, up to three, is control.
         client_connections: per_worker(12),
@@ -3744,6 +3513,82 @@ fn size_workers_policy(
 
 #[cfg(test)]
 pub(crate) mod tests;
+
+/// Bound the per-cache origin pool by outbound admission so the pool's
+/// metadata reservation engages before page fetches hold every outbound slot.
+pub(crate) fn origin_pool_capacity(configured: usize, outbound: usize) -> usize {
+    configured.min(outbound).max(1)
+}
+
+/// Per-worker memory-pressure state. Every worker applies the shared level;
+/// only the sampling worker owns the cgroup monitor and trims the allocator.
+struct WorkerPressure {
+    /// None when memory-pressure monitoring is disabled.
+    shared: Option<crate::pressure::SharedPressure>,
+    responder: crate::pressure::PressureResponder,
+    monitor: Option<crate::pressure::PressureMonitor>,
+    trims: crate::pressure::TrimSchedule,
+    /// Whether this worker publishes process memory telemetry.
+    samples_memory: bool,
+    next_memory_sample: std::time::Instant,
+}
+
+impl WorkerPressure {
+    fn new(
+        enabled: bool,
+        shared: &crate::pressure::SharedPressure,
+        sampler: bool,
+        now: std::time::Instant,
+    ) -> Self {
+        Self {
+            shared: enabled.then(|| shared.clone()),
+            responder: Default::default(),
+            monitor: (enabled && sampler)
+                .then(|| crate::pressure::PressureMonitor::new(shared.clone())),
+            trims: Default::default(),
+            samples_memory: sampler,
+            next_memory_sample: now,
+        }
+    }
+}
+
+/// Resolve `RACER_ENABLE_GPU` into the process GPU slot. `built` says
+/// whether the binary has the `cuda` feature; `loader` loads the driver.
+///
+/// - `false`: off; nothing GPU-related runs.
+/// - `true`: an explicit request. Start the helper now and fail startup when
+///   no GPU is usable.
+/// - `auto` with `cuda`: touch no GPU now. The helper (driver load and
+///   contexts) starts on the first `gpu-read` request head, once per process;
+///   if that start fails or finds no usable GPU, GPU mode stays off (501) and
+///   is never retried.
+/// - `auto` without `cuda`: off, logged as `reason=not-built`.
+pub(crate) fn gpu_slot(
+    config: &Config,
+    built: bool,
+    telemetry: Arc<crate::gpu_telemetry::GpuTelemetry>,
+    _links: Option<Arc<crate::rdma::LinkNode>>,
+    loader: crate::gpu::Loader,
+) -> Result<Arc<crate::gpu_slot::GpuSlot>> {
+    use crate::config::GpuMode;
+    let on_start = move |gpu: &Arc<crate::gpu::GpuHelper>| {
+        telemetry.attach_helper(gpu.clone());
+    };
+    let mode = config.enable_gpu;
+    let options = crate::gpu::GpuOptions::default();
+    if mode == GpuMode::Auto && built {
+        eprintln!("racer: stage=gpu state=standby start=first-gpu-read");
+        return Ok(Arc::new(crate::gpu_slot::GpuSlot::lazy(
+            Box::new(move || crate::gpu::GpuHelper::start_built(mode, built, options, loader)),
+            Box::new(on_start),
+        )));
+    }
+    let gpu = crate::gpu::GpuHelper::start_built(mode, built, options, loader)?;
+    if let Some(gpu) = &gpu {
+        on_start(gpu);
+    }
+    Ok(Arc::new(crate::gpu_slot::GpuSlot::ready(gpu)))
+}
 
 #[cfg(test)]
 mod lifecycle_policy_tests {
@@ -3961,7 +3806,6 @@ mod lifecycle_policy_tests {
             config.io_workers = Some(20);
             config.crypto_helpers = Some(helpers);
             config.limits.outbound_connections = NonZeroUsize::new(1024).unwrap();
-            config.limits.relay_transfers = NonZeroUsize::new(64).unwrap();
             let mut plan = AffinityPlan::from_topology(
                 &config,
                 crate::affinity::EffectiveTopology {
@@ -4133,80 +3977,4 @@ mod lifecycle_policy_tests {
         assert!(poll_task(&mut task, &mut cx).is_none());
         assert!(task.is_some());
     }
-}
-
-/// Bound the per-cache origin pool by outbound admission so the pool's
-/// metadata reservation engages before page fetches hold every outbound slot.
-pub(crate) fn origin_pool_capacity(configured: usize, outbound: usize) -> usize {
-    configured.min(outbound).max(1)
-}
-
-/// Per-worker memory-pressure state. Every worker applies the shared level;
-/// only the sampling worker owns the cgroup monitor and trims the allocator.
-struct WorkerPressure {
-    /// None when memory-pressure monitoring is disabled.
-    shared: Option<crate::pressure::SharedPressure>,
-    responder: crate::pressure::PressureResponder,
-    monitor: Option<crate::pressure::PressureMonitor>,
-    trims: crate::pressure::TrimSchedule,
-    /// Whether this worker publishes process memory telemetry.
-    samples_memory: bool,
-    next_memory_sample: std::time::Instant,
-}
-
-impl WorkerPressure {
-    fn new(
-        enabled: bool,
-        shared: &crate::pressure::SharedPressure,
-        sampler: bool,
-        now: std::time::Instant,
-    ) -> Self {
-        Self {
-            shared: enabled.then(|| shared.clone()),
-            responder: Default::default(),
-            monitor: (enabled && sampler)
-                .then(|| crate::pressure::PressureMonitor::new(shared.clone())),
-            trims: Default::default(),
-            samples_memory: sampler,
-            next_memory_sample: now,
-        }
-    }
-}
-
-/// Resolve `RACER_ENABLE_GPU` into the process GPU slot. `built` says
-/// whether the binary has the `cuda` feature; `loader` loads the driver.
-///
-/// - `false`: off; nothing GPU-related runs.
-/// - `true`: an explicit request. Start the helper now and fail startup when
-///   no GPU is usable.
-/// - `auto` with `cuda`: touch no GPU now. The helper (driver load and
-///   contexts) starts on the first `gpu-read` request head, once per process;
-///   if that start fails or finds no usable GPU, GPU mode stays off (501) and
-///   is never retried.
-/// - `auto` without `cuda`: off, logged as `reason=not-built`.
-pub(crate) fn gpu_slot(
-    config: &Config,
-    built: bool,
-    telemetry: Arc<crate::gpu_telemetry::GpuTelemetry>,
-    _links: Option<Arc<crate::rdma::LinkNode>>,
-    loader: crate::gpu::Loader,
-) -> Result<Arc<crate::gpu_slot::GpuSlot>> {
-    use crate::config::GpuMode;
-    let on_start = move |gpu: &Arc<crate::gpu::GpuHelper>| {
-        telemetry.attach_helper(gpu.clone());
-    };
-    let mode = config.enable_gpu;
-    let options = crate::gpu::GpuOptions::default();
-    if mode == GpuMode::Auto && built {
-        eprintln!("racer: stage=gpu state=standby start=first-gpu-read");
-        return Ok(Arc::new(crate::gpu_slot::GpuSlot::lazy(
-            Box::new(move || crate::gpu::GpuHelper::start_built(mode, built, options, loader)),
-            Box::new(on_start),
-        )));
-    }
-    let gpu = crate::gpu::GpuHelper::start_built(mode, built, options, loader)?;
-    if let Some(gpu) = &gpu {
-        on_start(gpu);
-    }
-    Ok(Arc::new(crate::gpu_slot::GpuSlot::ready(gpu)))
 }

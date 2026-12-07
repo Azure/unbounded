@@ -157,10 +157,8 @@ fn limits_for(pages: usize, page_size: PageSize) -> Limits {
         outbound_connections: n,
         range_window_pages: nz(2),
         header_bytes: nz(32768),
-        placement_cache_bytes: n,
         retained_snapshots: n,
         metadata_entries: n,
-        relay_transfers: n,
     }
 }
 

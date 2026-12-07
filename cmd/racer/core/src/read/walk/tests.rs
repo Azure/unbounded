@@ -5,8 +5,8 @@
 // The attribute below also marks this file as test-only for tests/purity.rs.
 #[cfg(test)]
 use super::*;
-use crate::read::budget::{HELPER_ATTEMPTS, HELPER_LINKS, HELPER_MIN_ATTEMPTS, inherited_budget};
-use crate::read::{Answering, ReplicaSelection, demote_unanswered, visit_order};
+use crate::read::budget::inherited_budget;
+use crate::read::{ReplicaSelection, visit_order};
 use std::fmt::Write;
 
 fn config(rank: Option<usize>, owners: usize, order: VisitOrder) -> WalkConfig {
@@ -18,7 +18,6 @@ fn config(rank: Option<usize>, owners: usize, order: VisitOrder) -> WalkConfig {
         continuation: Continuation::default(),
         handoff: 0,
         previous: 0,
-        helper: false,
         lineage: [0; MAX_HANDOFF],
         granted: 0,
         parallel_granted: false,
@@ -50,18 +49,17 @@ fn order_120() -> VisitOrder {
     visit_order(ReplicaSelection::Spread, 3, |r| r != 0, |r| 3 - r as u64)
 }
 
-fn budget(attempts: u32, links: u8) -> AcquisitionBudget {
-    AcquisitionBudget::new(Instant::now() + Duration::from_secs(60), attempts, links)
+fn budget(attempts: u32) -> AcquisitionBudget {
+    AcquisitionBudget::new(Instant::now() + Duration::from_secs(60), attempts)
 }
 
-/// Drive a walk with scripted outcomes; return probes, with the request
-/// budget's attempts, links and route links and the pending handoff and
-/// granted flags, and the end.
+/// Drive a walk with scripted outcomes; return probes, the request budget's
+/// attempts and the pending handoff and granted flags, and the end.
 fn drive(
     walk: &mut CandidateWalk,
     budget: &mut AcquisitionBudget,
     mut outcome: impl FnMut(&Probe, &mut AcquisitionBudget) -> Outcome,
-) -> (Vec<(Probe, u32, u8, String)>, End) {
+) -> (Vec<(Probe, u32, String)>, End) {
     let mut probes = Vec::new();
     loop {
         match walk.next(budget).unwrap() {
@@ -73,12 +71,8 @@ fn drive(
                     if p.granted { "g" } else { "" }
                 );
                 let request = walk.request_budget(budget);
-                let (a, l, r) = (
-                    request.remaining_attempts(),
-                    request.remaining_links(),
-                    request.route_links(),
-                );
-                probes.push((probe, a, l, format!("{flags}:{a}/{l}/{r}")));
+                let a = request.remaining_attempts();
+                probes.push((probe, a, format!("{flags}:{a}")));
                 let result = outcome(&probe, request);
                 if let Some(end) = walk.complete(budget, result).unwrap() {
                     return (probes, end);
@@ -88,8 +82,8 @@ fn drive(
                 let mut copy = false;
                 for probe in batch {
                     let mut grant = granted_budget(budget.deadline());
-                    let (a, l) = (grant.remaining_attempts(), grant.remaining_links());
-                    probes.push((probe, a, l, format!("b:{a}/{l}/{}", grant.route_links())));
+                    let a = grant.remaining_attempts();
+                    probes.push((probe, a, format!("hg:{a}")));
                     copy |= outcome(&probe, &mut grant) == Outcome::Copy;
                 }
                 if let Some(end) = walk.complete_granted(copy) {
@@ -112,7 +106,6 @@ fn plan(request: &mut AcquisitionBudget, deadline: Instant, probe: &Probe) -> Re
             route: probe.route,
             mode: probe.mode,
             attempt_timeout: Duration::from_secs(1),
-            failure_links: 8,
         },
     )
 }
@@ -129,8 +122,6 @@ enum Spend {
     /// Every attempt, as a forwarded funded route does.
     All,
     One,
-    /// Every credit, as an exchange that forwards its whole budget.
-    Transfer,
 }
 
 const COPY: Outcome = Outcome::Copy;
@@ -157,9 +148,8 @@ fn trace(cfg: WalkConfig, mut b: AcquisitionBudget, spend: Spend, script: &[Outc
     let (probes, end) = drive(&mut walk, &mut b, |p, request| {
         match spend {
             Spend::Nothing => {}
-            Spend::All => drop(request.partition(request.remaining_attempts(), 0).unwrap()),
-            Spend::One => drop(request.partition(1, 0).unwrap()),
-            Spend::Transfer => drop(request.transfer()),
+            Spend::All => drop(request.partition(request.remaining_attempts()).unwrap()),
+            Spend::One => drop(request.partition(1).unwrap()),
         }
         *script
             .get(p.canonical)
@@ -167,7 +157,7 @@ fn trace(cfg: WalkConfig, mut b: AcquisitionBudget, spend: Spend, script: &[Outc
             .expect("no probe expected")
     });
     let mut s = String::new();
-    for (p, _, _, budget) in &probes {
+    for (p, _, budget) in &probes {
         let mode = if p.mode == Mode::Acquire { 'A' } else { 'C' };
         let route = match p.route {
             RouteMode::FundedRoute => 'F',
@@ -179,23 +169,13 @@ fn trace(cfg: WalkConfig, mut b: AcquisitionBudget, spend: Spend, script: &[Outc
         write!(s, "{c}{mode}{o}{route}{previous}{budget} ").unwrap();
     }
     let r0 = if walk.rank0_unanswered { " r0" } else { "" };
-    let (a, l, r) = (b.remaining_attempts(), b.remaining_links(), b.route_links());
-    write!(s, "=> {end:?} {a}/{l}/{r}{r0}").unwrap();
+    let a = b.remaining_attempts();
+    write!(s, "=> {end:?} {a}{r0}").unwrap();
     s
 }
 
 #[test]
 fn walks() {
-    let failure = |attempts, links| {
-        let mut b = budget(attempts, links);
-        b.note_route_failure();
-        b
-    };
-    let helper = |order| WalkConfig {
-        helper: true,
-        ..config(None, 3, order)
-    };
-    let canonical = VisitOrder::canonical(3);
     let with = |cfg: WalkConfig, f: &dyn Fn(&mut WalkConfig)| {
         let mut cfg = cfg;
         f(&mut cfg);
@@ -211,182 +191,158 @@ fn walks() {
     let rows: Vec<(&str, WalkConfig, AcquisitionBudget, Spend, &[Outcome], &str)> = vec![
         // An owner asks rank 0 to acquire, the rest copy-only, then gets origin. The Acquire
         // carries exactly the exchange and one origin credit.
-        ("owner", owner(2), budget(32, 96), nothing, &[MISS], "0A3F:2/4/4 1C2S:32/96/4 => Origin { rank: 2, evidence: [CopyMiss, CopyMiss] } 32/96/4"),
-        ("rank 0 owner: origin at once", owner(0), budget(1, 1), nothing, &[], "=> Origin { rank: 0, evidence: [] } 1/1/1"),
+        ("owner", owner(2), budget(32), nothing, &[MISS], "0A3F:2 1C2S:32 => Origin { rank: 2, evidence: [CopyMiss, CopyMiss] } 32"),
+        ("rank 0 owner: origin at once", owner(0), budget(1), nothing, &[], "=> Origin { rank: 0, evidence: [] } 1"),
         // An owner delegates only with credit left for its own origin: rank 1 needs three, rank 2
         // four (the Acquire, rank 1's probe, and its origin).
-        ("rank 1, 2 credits", owner(1), budget(2, 16), nothing, &[MISS], "0C2S:2/16/4 => Origin { rank: 1, evidence: [CopyMiss] } 2/16/4"),
-        ("rank 1, 3 credits", owner(1), budget(3, 16), nothing, &[MISS], "0A2F:2/4/4 => Origin { rank: 1, evidence: [CopyMiss] } 3/16/4"),
-        ("rank 2, 3 credits", owner(2), budget(3, 16), nothing, &[MISS], "0C3S:3/16/4 1C2S:3/16/4 => Origin { rank: 2, evidence: [CopyMiss, CopyMiss] } 3/16/4"),
-        ("rank 2, 4 credits", owner(2), budget(4, 16), nothing, &[MISS], "0A3F:2/4/4 1C2S:4/16/4 => Origin { rank: 2, evidence: [CopyMiss, CopyMiss] } 4/16/4"),
+        ("rank 1, 2 credits", owner(1), budget(2), nothing, &[MISS], "0C2S:2 => Origin { rank: 1, evidence: [CopyMiss] } 2"),
+        ("rank 1, 3 credits", owner(1), budget(3), nothing, &[MISS], "0A2F:2 => Origin { rank: 1, evidence: [CopyMiss] } 3"),
+        ("rank 2, 3 credits", owner(2), budget(3), nothing, &[MISS], "0C3S:3 1C2S:3 => Origin { rank: 2, evidence: [CopyMiss, CopyMiss] } 3"),
+        ("rank 2, 4 credits", owner(2), budget(4), nothing, &[MISS], "0A3F:2 1C2S:4 => Origin { rank: 2, evidence: [CopyMiss, CopyMiss] } 4"),
         // A non-owner visiting 1, 2, 0 funds rank 1 fully while rank 2's minimum still fits.
-        ("reader slack", config(None, 3, order_120()), budget(8, 16), Spend::All, &[MISS], "1A3F:4/8/8 2A2F:4/8/8 0A1S:0/16/8 => Exhausted { funding: false } 0/16/8"),
+        ("reader slack", config(None, 3, order_120()), budget(8), Spend::All, &[MISS], "1A3F:4 2A2F:4 0A1S:0 => Exhausted { funding: false } 0"),
         // A delegated version miss ends without origin; a copy-only one is only evidence.
-        ("delegated version miss", owner(2), budget(8, 16), nothing, &[VU], "0A3F:2/4/4 => VersionUnavailable 8/16/4"),
-        ("copy-only version miss", owner(2), budget(8, 16), nothing, &[MISS, VU], "0A3F:2/4/4 1C2S:8/16/4 => Origin { rank: 2, evidence: [CopyMiss, VersionUnavailable] } 8/16/4"),
-        ("metadata never delegates", with(owner(1), &|c| c.page_operation = false), budget(8, 16), nothing, &[MISS], "0C2S:8/16/4 => Origin { rank: 1, evidence: [CopyMiss] } 8/16/4"),
+        ("delegated version miss", owner(2), budget(8), nothing, &[VU], "0A3F:2 => VersionUnavailable 8"),
+        ("copy-only version miss", owner(2), budget(8), nothing, &[MISS, VU], "0A3F:2 1C2S:8 => Origin { rank: 2, evidence: [CopyMiss, VersionUnavailable] } 8"),
+        ("metadata never delegates", with(owner(1), &|c| c.page_operation = false), budget(8), nothing, &[MISS], "0C2S:8 => Origin { rank: 1, evidence: [CopyMiss] } 8"),
         // Handoff targets: copy-only after predecessors, never predecessor evidence; a stale one
         // is only a miss; a copy wins; non-page walks ignore them.
-        ("handoff", with(owner(1), &|c| c.handoff = 2), budget(8, 32), nothing, &[OVL, MISS], "0A4F:5/4/4 3C3Sh:8/32/8 4C2Sh:8/32/8 => Exhausted { funding: false } 8/32/8 r0"),
-        ("stale handoff", with(owner(0), &|c| c.handoff = 1), budget(8, 32), nothing, &[STALE], "3C2Sh:8/32/4 => Origin { rank: 0, evidence: [] } 8/32/4"),
-        ("handoff copy", with(owner(0), &|c| c.handoff = 3), budget(8, 32), nothing, &[MISS, MISS, MISS, MISS, COPY], "3C4Sh:8/32/4 4C3Sh:8/32/4 => Copy 8/32/4"),
-        ("metadata handoff", with(owner(0), &|c| { c.handoff = 3; c.page_operation = false; }), budget(8, 32), nothing, &[], "=> Origin { rank: 0, evidence: [] } 8/32/4"),
+        ("handoff", with(owner(1), &|c| c.handoff = 2), budget(8), nothing, &[OVL, MISS], "0A4F:5 3C3Sh:8 4C2Sh:8 => Exhausted { funding: false } 8 r0"),
+        ("stale handoff", with(owner(0), &|c| c.handoff = 1), budget(8), nothing, &[STALE], "3C2Sh:8 => Origin { rank: 0, evidence: [] } 8"),
+        ("handoff copy", with(owner(0), &|c| c.handoff = 3), budget(8), nothing, &[MISS, MISS, MISS, MISS, COPY], "3C4Sh:8 4C3Sh:8 => Copy 8"),
+        ("metadata handoff", with(owner(0), &|c| { c.handoff = 3; c.page_operation = false; }), budget(8), nothing, &[], "=> Origin { rank: 0, evidence: [] } 8"),
         // Handoff probes never spend the origin credit, nor go out without links.
-        ("handoff, 3 credits", with(owner(0), &|c| c.handoff = 3), budget(3, 32), Spend::One, &[MISS], "3C4Sh:3/32/4 4C3Sh:2/32/4 => Origin { rank: 0, evidence: [] } 1/32/4"),
-        ("handoff, 1 credit", with(owner(0), &|c| c.handoff = 3), budget(1, 32), nothing, &[], "=> Origin { rank: 0, evidence: [] } 1/32/4"),
-        ("handoff, no links", with(owner(0), &|c| c.handoff = 1), budget(8, 0), nothing, &[], "=> Origin { rank: 0, evidence: [] } 8/0/0"),
+        ("handoff, 3 credits", with(owner(0), &|c| c.handoff = 3), budget(3), Spend::One, &[MISS], "3C4Sh:3 4C3Sh:2 => Origin { rank: 0, evidence: [] } 1"),
+        ("handoff, 1 credit", with(owner(0), &|c| c.handoff = 3), budget(1), nothing, &[], "=> Origin { rank: 0, evidence: [] } 1"),
         // A stale handoff target is a miss, never walk evidence.
-        ("behind handoff", with(owner(1), &|c| c.handoff = 1), budget(8, 32), nothing, &[MISS, MISS, MISS, BEHIND], "0A3F:5/4/4 3C2Sh:8/32/4 => Origin { rank: 1, evidence: [CopyMiss] } 8/32/4"),
+        ("behind handoff", with(owner(1), &|c| c.handoff = 1), budget(8), nothing, &[MISS, MISS, MISS, BEHIND], "0A3F:5 3C2Sh:8 => Origin { rank: 1, evidence: [CopyMiss] } 8"),
         // Tight links: the first probe of rank 0 (Acquire or copy-only) gets a full failure route
         // and leaves one link for rank 1; the last predecessor may use the whole pool. Without a
         // failure route the first route is capped at four links.
-        ("tight links, delegated", owner(2), failure(4, 7), nothing, &[MISS], "0A3F:2/6/6 1C2S:4/7/7 => Origin { rank: 2, evidence: [CopyMiss, CopyMiss] } 4/7/7"),
-        ("tight links, copy-only", owner(2), failure(3, 7), nothing, &[MISS], "0C3S:1/6/6 1C2S:3/7/7 => Origin { rank: 2, evidence: [CopyMiss, CopyMiss] } 3/7/7"),
-        ("tight links, no failure", owner(2), budget(3, 4), nothing, &[MISS], "0C3S:1/3/3 1C2S:3/4/4 => Origin { rank: 2, evidence: [CopyMiss, CopyMiss] } 3/4/4"),
         // A non-owner funds an out-of-order owner (8 links), at least its minimum.
-        ("out of order", first(1), budget(32, 96), nothing, &[VU], "1A3F:4/8/8 0A2S:32/96/8 2A1S:32/96/8 => VersionUnavailable 32/96/8"),
-        ("out of order, minimum", first(1), budget(3, 96), nothing, &[VU], "1A3F:3/8/8 0A2S:3/96/8 2A1S:3/96/8 => VersionUnavailable 3/96/8"),
+        ("out of order", first(1), budget(32), nothing, &[VU], "1A3F:4 0A2S:32 2A1S:32 => VersionUnavailable 32"),
+        ("out of order, minimum", first(1), budget(3), nothing, &[VU], "1A3F:3 0A2S:3 2A1S:3 => VersionUnavailable 3"),
         // Transient evidence exhausts a reader and notes a route failure.
-        ("transient", reader(2), budget(32, 96), nothing, &[T_UNR, VU], "0A2S:32/96/4 1A1S:32/96/8 => Exhausted { funding: false } 32/96/8"),
-        ("last attempt is copy-only", reader(1), budget(1, 8), nothing, &[COPY], "0C1S:1/8/4 => Copy 1/8/4"),
+        ("transient", reader(2), budget(32), nothing, &[T_UNR, VU], "0A2S:32 1A1S:32 => Exhausted { funding: false } 32"),
+        ("last attempt is copy-only", reader(1), budget(1), nothing, &[COPY], "0C1S:1 => Copy 1"),
         // A bounded route that cannot be funded stops with the funding site.
-        ("unfundable bounded", with(reader(3), &|c| c.continuation.bounded_routes = true), budget(2, 16), nothing, &[MISS], "0A3F:2/8/8 => Exhausted { funding: true } 2/16/8"),
+        ("unfundable bounded", with(reader(3), &|c| c.continuation.bounded_routes = true), budget(2), nothing, &[MISS], "0A3F:2 => Exhausted { funding: true } 2"),
         // `StaleMembership` ends the epoch and returns the child's credits.
-        ("stale membership", first(2), budget(32, 96), nothing, &[STALE], "2A3F:5/8/8 => StaleMembership 32/96/8"),
+        ("stale membership", first(2), budget(32), nothing, &[STALE], "2A3F:5 => StaleMembership 32"),
         // A destination that is behind is skipped, without a route failure.
-        ("behind, next owner", reader(3), budget(32, 96), nothing, &[BEHIND, COPY], "0A3S:32/96/4 1A2S:32/96/4 => Copy 32/96/4"),
-        ("behind everywhere", reader(2), budget(32, 96), nothing, &[BEHIND], "0A2S:32/96/4 1A1S:32/96/4 => Exhausted { funding: false } 32/96/4"),
+        ("behind, next owner", reader(3), budget(32), nothing, &[BEHIND, COPY], "0A3S:32 1A2S:32 => Copy 32"),
+        ("behind everywhere", reader(2), budget(32), nothing, &[BEHIND], "0A2S:32 1A1S:32 => Exhausted { funding: false } 32"),
         // An owner keeps its authority, with transient evidence.
-        ("owner behind", config(Some(1), 2, VisitOrder::canonical(2)), budget(32, 96), nothing, &[BEHIND], "0A2F:2/4/4 => Origin { rank: 1, evidence: [Unreachable] } 32/96/4"),
+        ("owner behind", config(Some(1), 2, VisitOrder::canonical(2)), budget(32), nothing, &[BEHIND], "0A2F:2 => Origin { rank: 1, evidence: [Unreachable] } 32"),
         // A hedge continuation skips the primary and carries its outcome.
-        ("hedge continuation", with(reader(2), &|c| { c.continuation = Continuation { primary_consumed: true, primary_outcome: Some(ProbeOutcome::VersionUnavailable), bounded_routes: true } }), budget(32, 96), nothing, &[VU], "1A1F:4/8/8 => VersionUnavailable 32/96/8"),
-        ("hedge continuation, no outcome", with(reader(2), &|c| c.continuation.primary_consumed = true), budget(32, 96), nothing, &[VU], "1A1S:32/96/4 => Exhausted { funding: false } 32/96/4"),
+        ("hedge continuation", with(reader(2), &|c| { c.continuation = Continuation { primary_consumed: true, primary_outcome: Some(ProbeOutcome::VersionUnavailable), bounded_routes: true } }), budget(32), nothing, &[VU], "1A1F:4 => VersionUnavailable 32"),
+        ("hedge continuation, no outcome", with(reader(2), &|c| c.continuation.primary_consumed = true), budget(32), nothing, &[VU], "1A1S:32 => Exhausted { funding: false } 32"),
         // Predecessors that held the same rank under the previous membership are asked under it;
         // handoff targets never are; a copy from one wins; readers and metadata ignore the bits.
-        ("previous", with(owner(2), &|c| { c.previous = 0b01; c.handoff = 1; }), budget(8, 32), nothing, &[OVL, MISS], "0A4Fp:5/4/4 1C3S:8/32/8 3C2Sh:8/32/8 => Exhausted { funding: false } 8/32/8 r0"),
-        ("previous copy", with(owner(1), &|c| c.previous = 0b01), budget(8, 32), nothing, &[COPY], "0A2Fp:2/4/4 => Copy 8/32/4"),
-        ("previous, reader", with(reader(3), &|c| c.previous = 0b111), budget(8, 32), nothing, &[MISS], "0A3S:8/32/4 1A2S:8/32/4 2A1S:8/32/4 => Exhausted { funding: false } 8/32/4"),
-        ("previous, metadata", with(owner(1), &|c| { c.previous = 0b01; c.page_operation = false; }), budget(8, 32), nothing, &[MISS], "0C2S:8/32/4 => Origin { rank: 1, evidence: [CopyMiss] } 8/32/4"),
+        ("previous", with(owner(2), &|c| { c.previous = 0b01; c.handoff = 1; }), budget(8), nothing, &[OVL, MISS], "0A4Fp:5 1C3S:8 3C2Sh:8 => Exhausted { funding: false } 8 r0"),
+        ("previous copy", with(owner(1), &|c| c.previous = 0b01), budget(8), nothing, &[COPY], "0A2Fp:2 => Copy 8"),
+        ("previous, reader", with(reader(3), &|c| c.previous = 0b111), budget(8), nothing, &[MISS], "0A3S:8 1A2S:8 2A1S:8 => Exhausted { funding: false } 8"),
+        ("previous, metadata", with(owner(1), &|c| { c.previous = 0b01; c.page_operation = false; }), budget(8), nothing, &[MISS], "0C2S:8 => Origin { rank: 1, evidence: [CopyMiss] } 8"),
         // A stale answer under the previous membership is transient evidence, never a refresh.
-        ("previous stale", with(owner(2), &|c| c.previous = 0b11), budget(8, 32), nothing, &[STALE, MISS], "0A3Fp:2/4/4 1C2Sp:8/32/4 => Origin { rank: 2, evidence: [Unreachable, CopyMiss] } 8/32/4"),
-        ("previous behind", with(owner(2), &|c| c.previous = 0b11), budget(8, 32), nothing, &[BEHIND, MISS], "0A3Fp:2/4/4 1C2Sp:8/32/4 => Origin { rank: 2, evidence: [Unreachable, CopyMiss] } 8/32/4"),
-        // An owner that sheds the reader sends it to its helper once, funded from what is left,
-        // with the helper's full funded envelope; a helper miss falls back to the other owners.
-        ("helper copy", helper(canonical), budget(8, 16), nothing, &[SHED, SHED, SHED, COPY], "0A3S:8/16/4 3A3Fh:4/8/8 => Copy 8/16/4"),
-        ("helper, few links", helper(canonical), budget(8, 4), nothing, &[SHED, SHED, SHED, COPY], "0A3S:8/4/4 3A3Fh:4/8/8 => Copy 8/4/4"),
-        ("helper, helper links", helper(canonical), budget(8, HELPER_LINKS), nothing, &[SHED, SHED, SHED, COPY], "0A3S:8/8/4 3A3Fh:4/8/8 => Copy 8/8/4"),
-        ("helper miss", helper(canonical), budget(32, 64), nothing, &[SHED], "0A3S:32/64/4 3A3Fh:4/8/8 1A2S:32/64/4 2A1S:32/64/4 => Exhausted { funding: false } 32/64/4"),
-        // A destination's own shed, a relay's `Overloaded` and an unsigned overload (a holder
-        // that shed the request before verifying it) ask the helper; unreachable does not.
-        ("relay overload, helper", helper(canonical), budget(32, 64), nothing, &[OVL], "0A3S:32/64/4 3A3Fh:4/8/8 1A2S:32/64/8 2A1S:32/64/8 => Exhausted { funding: false } 32/64/8"),
-        ("transport overload, helper", helper(canonical), budget(32, 64), nothing, &[T_OVL], "0A3S:32/64/4 3A3Fh:4/8/8 1A2S:32/64/8 2A1S:32/64/8 => Exhausted { funding: false } 32/64/8"),
-        ("unreachable, no helper", helper(canonical), budget(32, 64), nothing, &[T_UNR], "0A3S:32/64/4 1A2S:32/64/8 2A1S:32/64/8 => Exhausted { funding: false } 32/64/8"),
-        ("miss, no helper", helper(canonical), budget(32, 64), nothing, &[MISS], "0A3S:32/64/4 1A2S:32/64/4 2A1S:32/64/4 => Exhausted { funding: false } 32/64/4"),
-        // Without overflow the helper changes nothing (same trace with and without).
-        ("first 0, helper", helper(first(0).order), budget(8, 16), nothing, &[MISS], "0A3S:8/16/4 1A2S:8/16/4 2A1S:8/16/4 => Exhausted { funding: false } 8/16/4"),
-        ("first 0", first(0), budget(8, 16), nothing, &[MISS], "0A3S:8/16/4 1A2S:8/16/4 2A1S:8/16/4 => Exhausted { funding: false } 8/16/4"),
-        ("first 1, helper", helper(first(1).order), budget(8, 16), nothing, &[MISS], "1A3F:4/8/8 0A2S:8/16/8 2A1S:8/16/8 => Exhausted { funding: false } 8/16/8"),
-        ("first 1", first(1), budget(8, 16), nothing, &[MISS], "1A3F:4/8/8 0A2S:8/16/8 2A1S:8/16/8 => Exhausted { funding: false } 8/16/8"),
-        ("first 2, helper", helper(first(2).order), budget(8, 16), nothing, &[MISS], "2A3F:5/8/8 0A2S:8/16/8 1A1S:8/16/8 => Exhausted { funding: false } 8/16/8"),
-        ("first 2", first(2), budget(8, 16), nothing, &[MISS], "2A3F:5/8/8 0A2S:8/16/8 1A1S:8/16/8 => Exhausted { funding: false } 8/16/8"),
-        // A helper never chains; owners never use helpers; a walk starting below
-        // `HELPER_MIN_ATTEMPTS` never asks one, and one that does spends the helper's own grant.
-        ("helper budget", helper(canonical), budget(HELPER_ATTEMPTS, 8), nothing, &[SHED], "0A3S:4/8/4 1A2S:4/8/4 2A1S:4/8/4 => Exhausted { funding: false } 4/8/4"),
-        ("owner ignores helper", with(owner(2), &|c| c.helper = true), budget(8, 16), nothing, &[SHED], "0A3F:2/4/4 1C2S:8/16/4 => Origin { rank: 2, evidence: [Overloaded, Overloaded] } 8/16/4"),
-        ("helper on its own grant", helper(first(2).order), budget(HELPER_MIN_ATTEMPTS + 1, 16), Spend::Transfer, &[SHED], "2A3F:5/8/8 3A3Fh:4/8/8 0C2S:1/8/8 1A1S:0/0/0 => Exhausted { funding: false } 0/0/0"),
+        ("previous stale", with(owner(2), &|c| c.previous = 0b11), budget(8), nothing, &[STALE, MISS], "0A3Fp:2 1C2Sp:8 => Origin { rank: 2, evidence: [Unreachable, CopyMiss] } 8"),
+        ("previous behind", with(owner(2), &|c| c.previous = 0b11), budget(8), nothing, &[BEHIND, MISS], "0A3Fp:2 1C2Sp:8 => Origin { rank: 2, evidence: [Unreachable, CopyMiss] } 8"),
+        // A destination's own shed, a transport `Overloaded` and an unsigned overload (a holder
+        ("first 0", first(0), budget(8), nothing, &[MISS], "0A3S:8 1A2S:8 2A1S:8 => Exhausted { funding: false } 8"),
+        ("first 1", first(1), budget(8), nothing, &[MISS], "1A3F:4 0A2S:8 2A1S:8 => Exhausted { funding: false } 8"),
+        ("first 2", first(2), budget(8), nothing, &[MISS], "2A3F:5 0A2S:8 1A1S:8 => Exhausted { funding: false } 8"),
         // A small budget visits rank 0 first instead of failing to fund rank 2.
-        ("small budget", first(2), budget(HELPER_ATTEMPTS - 1, 7), nothing, &[COPY, MISS], "0A3S:3/7/4 => Copy 3/7/4"),
+        ("small budget", first(2), budget(3), nothing, &[COPY, MISS], "0A3S:3 => Copy 3"),
         // A hedge reports only `Overloaded`, never a destination shed.
-        ("hedged overload", with(helper(canonical), &|c| { c.continuation.primary_consumed = true; c.continuation.primary_outcome = Some(ProbeOutcome::Overloaded); }), budget(8, 16), nothing, &[COPY], "1A2S:8/16/4 => Copy 8/16/4"),
+        ("hedged overload", with(reader(3), &|c| { c.continuation.primary_consumed = true; c.continuation.primary_outcome = Some(ProbeOutcome::Overloaded); }), budget(8), nothing, &[COPY], "1A2S:8 => Copy 8"),
         // An owner whose probe of rank 0 (delegated or copy-only) is unanswered leaves the fetch to
         // rank 0; a later predecessor's copy still wins.
-        ("rank 0 silent", owner(1), budget(8, 32), nothing, &[TIMEOUT], "0A2F:2/4/4 => Exhausted { funding: false } 8/32/8 r0"),
-        ("rank 0 silent, copy-only", owner(1), budget(2, 16), nothing, &[TIMEOUT], "0C2S:2/16/4 => Exhausted { funding: false } 2/16/8 r0"),
-        ("rank 0 silent, copy", owner(2), budget(8, 32), nothing, &[TIMEOUT, COPY], "0A3F:2/4/4 1C2S:8/32/8 => Copy 8/32/8 r0"),
-        ("rank 0 silent, miss", owner(2), budget(8, 32), nothing, &[TIMEOUT, MISS], "0A3F:2/4/4 1C2S:8/32/8 => Exhausted { funding: false } 8/32/8 r0"),
+        ("rank 0 silent", owner(1), budget(8), nothing, &[TIMEOUT], "0A2F:2 => Exhausted { funding: false } 8 r0"),
+        ("rank 0 silent, copy-only", owner(1), budget(2), nothing, &[TIMEOUT], "0C2S:2 => Exhausted { funding: false } 2 r0"),
+        ("rank 0 silent, copy", owner(2), budget(8), nothing, &[TIMEOUT, COPY], "0A3F:2 1C2S:8 => Copy 8 r0"),
+        ("rank 0 silent, miss", owner(2), budget(8), nothing, &[TIMEOUT, MISS], "0A3F:2 1C2S:8 => Exhausted { funding: false } 8 r0"),
         // Only an owner's probe of rank 0 timing out withholds origin.
-        ("rank 0 unreachable", owner(1), budget(8, 32), nothing, &[T_UNR], "0A2F:2/4/4 => Origin { rank: 1, evidence: [Unreachable] } 8/32/8"),
-        ("rank 0 overloaded", owner(1), budget(8, 32), nothing, &[OVL], "0A2F:2/4/4 => Exhausted { funding: false } 8/32/8 r0"),
-        ("rank 0 miss", owner(1), budget(8, 32), nothing, &[MISS], "0A2F:2/4/4 => Origin { rank: 1, evidence: [CopyMiss] } 8/32/4"),
-        ("rank 0 shed", owner(1), budget(8, 32), nothing, &[SHED], "0A2F:2/4/4 => Origin { rank: 1, evidence: [Overloaded] } 8/32/4"),
+        ("rank 0 unreachable", owner(1), budget(8), nothing, &[T_UNR], "0A2F:2 => Origin { rank: 1, evidence: [Unreachable] } 8"),
+        ("rank 0 overloaded", owner(1), budget(8), nothing, &[OVL], "0A2F:2 => Exhausted { funding: false } 8 r0"),
+        ("rank 0 miss", owner(1), budget(8), nothing, &[MISS], "0A2F:2 => Origin { rank: 1, evidence: [CopyMiss] } 8"),
+        ("rank 0 shed", owner(1), budget(8), nothing, &[SHED], "0A2F:2 => Origin { rank: 1, evidence: [Overloaded] } 8"),
         // Rank 0's flight is full: proof it is fetching, so origin is left to it in every watch
         // state; a later predecessor's copy still wins, and other owners' full flights are a shed.
-        ("rank 0 fetching", owner(1), budget(8, 32), nothing, &[FETCHING], "0A2F:2/4/4 => Exhausted { funding: false } 8/32/4 r0"),
-        ("rank 0 fetching, overdue", rank0(1, Rank0State::Overdue), budget(8, 32), nothing, &[FETCHING], "0A2F:2/4/4 => Exhausted { funding: false } 8/32/4 r0"),
-        ("rank 0 fetching, failed", rank0(1, Rank0State::Failed), budget(8, 32), nothing, &[FETCHING], "0A2F:2/4/4 => Exhausted { funding: false } 8/32/4 r0"),
-        ("rank 0 fetching, copy", owner(2), budget(8, 32), nothing, &[FETCHING, COPY], "0A3F:2/4/4 1C2S:8/32/4 => Copy 8/32/4 r0"),
-        ("rank 1 fetching", owner(2), budget(8, 32), nothing, &[MISS, FETCHING], "0A3F:2/4/4 1C2S:8/32/4 => Origin { rank: 2, evidence: [CopyMiss, Overloaded] } 8/32/4"),
-        ("reader, rank 0 fetching", reader(3), budget(8, 32), nothing, &[FETCHING], "0A3S:8/32/4 1A2S:8/32/4 2A1S:8/32/4 => Exhausted { funding: false } 8/32/4"),
-        ("rank 1 silent", owner(2), budget(8, 32), nothing, &[MISS, TIMEOUT], "0A3F:2/4/4 1C2S:8/32/4 => Origin { rank: 2, evidence: [CopyMiss, Unreachable] } 8/32/8"),
-        ("metadata silent", with(owner(1), &|c| c.page_operation = false), budget(8, 32), nothing, &[TIMEOUT], "0C2S:8/32/4 => Origin { rank: 1, evidence: [Unreachable] } 8/32/8"),
-        ("handoff silent", with(owner(0), &|c| c.handoff = 1), budget(8, 32), nothing, &[TIMEOUT], "3C2Sh:8/32/4 => Origin { rank: 0, evidence: [] } 8/32/8"),
+        ("rank 0 fetching", owner(1), budget(8), nothing, &[FETCHING], "0A2F:2 => Exhausted { funding: false } 8 r0"),
+        ("rank 0 fetching, overdue", rank0(1, Rank0State::Overdue), budget(8), nothing, &[FETCHING], "0A2F:2 => Exhausted { funding: false } 8 r0"),
+        ("rank 0 fetching, failed", rank0(1, Rank0State::Failed), budget(8), nothing, &[FETCHING], "0A2F:2 => Exhausted { funding: false } 8 r0"),
+        ("rank 0 fetching, copy", owner(2), budget(8), nothing, &[FETCHING, COPY], "0A3F:2 1C2S:8 => Copy 8 r0"),
+        ("rank 1 fetching", owner(2), budget(8), nothing, &[MISS, FETCHING], "0A3F:2 1C2S:8 => Origin { rank: 2, evidence: [CopyMiss, Overloaded] } 8"),
+        ("reader, rank 0 fetching", reader(3), budget(8), nothing, &[FETCHING], "0A3S:8 1A2S:8 2A1S:8 => Exhausted { funding: false } 8"),
+        ("rank 1 silent", owner(2), budget(8), nothing, &[MISS, TIMEOUT], "0A3F:2 1C2S:8 => Origin { rank: 2, evidence: [CopyMiss, Unreachable] } 8"),
+        ("metadata silent", with(owner(1), &|c| c.page_operation = false), budget(8), nothing, &[TIMEOUT], "0C2S:8 => Origin { rank: 1, evidence: [Unreachable] } 8"),
+        ("handoff silent", with(owner(0), &|c| c.handoff = 1), budget(8), nothing, &[TIMEOUT], "3C2Sh:8 => Origin { rank: 0, evidence: [] } 8"),
         // For a reader a timeout is `Transport(Unreachable)` (same trace).
-        ("reader silent", reader(2), budget(32, 96), nothing, &[TIMEOUT], "0A2S:32/96/4 1A1S:32/96/8 => Exhausted { funding: false } 32/96/8"),
-        ("reader unreachable", reader(2), budget(32, 96), nothing, &[T_UNR], "0A2S:32/96/4 1A1S:32/96/8 => Exhausted { funding: false } 32/96/8"),
+        ("reader silent", reader(2), budget(32), nothing, &[TIMEOUT], "0A2S:32 1A1S:32 => Exhausted { funding: false } 32"),
+        ("reader unreachable", reader(2), budget(32), nothing, &[T_UNR], "0A2S:32 1A1S:32 => Exhausted { funding: false } 32"),
         // The rank 0 watch: `Fetching` keeps the timeout rule and nothing else changes; `Overdue`
         // gives authority after a timeout. Probes are planned the same in every state, and
         // readers and rank 0 ignore it.
-        ("fetching, silent", rank0(1, Rank0State::Fetching), budget(8, 32), nothing, &[TIMEOUT], "0A2F:2/4/4 => Exhausted { funding: false } 8/32/8 r0"),
-        ("fetching, unreachable", rank0(1, Rank0State::Fetching), budget(8, 32), nothing, &[T_UNR], "0A2F:2/4/4 => Origin { rank: 1, evidence: [Unreachable] } 8/32/8"),
-        ("fetching, transport overload", rank0(1, Rank0State::Fetching), budget(8, 32), nothing, &[T_OVL], "0A2F:2/4/4 => Exhausted { funding: false } 8/32/8 r0"),
-        ("fetching, overloaded", rank0(1, Rank0State::Fetching), budget(8, 32), nothing, &[OVL], "0A2F:2/4/4 => Exhausted { funding: false } 8/32/8 r0"),
-        ("fetching, shed", rank0(1, Rank0State::Fetching), budget(8, 32), nothing, &[SHED], "0A2F:2/4/4 => Origin { rank: 1, evidence: [Overloaded] } 8/32/4"),
-        ("fetching, miss", rank0(1, Rank0State::Fetching), budget(8, 32), nothing, &[MISS], "0A2F:2/4/4 => Origin { rank: 1, evidence: [CopyMiss] } 8/32/4"),
-        ("fetching, relay unreachable", rank0(1, Rank0State::Fetching), budget(8, 32), nothing, &[UNR], "0A2F:2/4/4 => Origin { rank: 1, evidence: [Unreachable] } 8/32/8"),
-        ("overdue, silent", rank0(1, Rank0State::Overdue), budget(8, 32), nothing, &[TIMEOUT], "0A2F:2/4/4 => Origin { rank: 1, evidence: [Unreachable] } 8/32/8"),
-        ("overdue, rank 2", rank0(2, Rank0State::Overdue), budget(8, 32), nothing, &[TIMEOUT, MISS], "0A3F:2/4/4 1C2S:8/32/8 => Origin { rank: 2, evidence: [Unreachable, CopyMiss] } 8/32/8"),
-        ("reader, fetching", with(reader(3), &|c| c.rank0 = Rank0State::Fetching), budget(8, 32), nothing, &[TIMEOUT], "0A3S:8/32/4 1A2S:8/32/8 2A1S:8/32/8 => Exhausted { funding: false } 8/32/8"),
-        ("reader, overdue", with(reader(3), &|c| c.rank0 = Rank0State::Overdue), budget(8, 32), nothing, &[TIMEOUT], "0A3S:8/32/4 1A2S:8/32/8 2A1S:8/32/8 => Exhausted { funding: false } 8/32/8"),
-        ("reader, unknown", reader(3), budget(8, 32), nothing, &[TIMEOUT], "0A3S:8/32/4 1A2S:8/32/8 2A1S:8/32/8 => Exhausted { funding: false } 8/32/8"),
-        ("rank 0, fetching", rank0(0, Rank0State::Fetching), budget(8, 32), nothing, &[TIMEOUT], "=> Origin { rank: 0, evidence: [] } 8/32/4"),
-        ("rank 0, overdue", rank0(0, Rank0State::Overdue), budget(8, 32), nothing, &[TIMEOUT], "=> Origin { rank: 0, evidence: [] } 8/32/4"),
-        ("rank 0, unknown", owner(0), budget(8, 32), nothing, &[TIMEOUT], "=> Origin { rank: 0, evidence: [] } 8/32/4"),
+        ("fetching, silent", rank0(1, Rank0State::Fetching), budget(8), nothing, &[TIMEOUT], "0A2F:2 => Exhausted { funding: false } 8 r0"),
+        ("fetching, unreachable", rank0(1, Rank0State::Fetching), budget(8), nothing, &[T_UNR], "0A2F:2 => Origin { rank: 1, evidence: [Unreachable] } 8"),
+        ("fetching, transport overload", rank0(1, Rank0State::Fetching), budget(8), nothing, &[T_OVL], "0A2F:2 => Exhausted { funding: false } 8 r0"),
+        ("fetching, overloaded", rank0(1, Rank0State::Fetching), budget(8), nothing, &[OVL], "0A2F:2 => Exhausted { funding: false } 8 r0"),
+        ("fetching, shed", rank0(1, Rank0State::Fetching), budget(8), nothing, &[SHED], "0A2F:2 => Origin { rank: 1, evidence: [Overloaded] } 8"),
+        ("fetching, miss", rank0(1, Rank0State::Fetching), budget(8), nothing, &[MISS], "0A2F:2 => Origin { rank: 1, evidence: [CopyMiss] } 8"),
+        ("fetching, transport unreachable", rank0(1, Rank0State::Fetching), budget(8), nothing, &[UNR], "0A2F:2 => Origin { rank: 1, evidence: [Unreachable] } 8"),
+        ("overdue, silent", rank0(1, Rank0State::Overdue), budget(8), nothing, &[TIMEOUT], "0A2F:2 => Origin { rank: 1, evidence: [Unreachable] } 8"),
+        ("overdue, rank 2", rank0(2, Rank0State::Overdue), budget(8), nothing, &[TIMEOUT, MISS], "0A3F:2 1C2S:8 => Origin { rank: 2, evidence: [Unreachable, CopyMiss] } 8"),
+        ("reader, fetching", with(reader(3), &|c| c.rank0 = Rank0State::Fetching), budget(8), nothing, &[TIMEOUT], "0A3S:8 1A2S:8 2A1S:8 => Exhausted { funding: false } 8"),
+        ("reader, overdue", with(reader(3), &|c| c.rank0 = Rank0State::Overdue), budget(8), nothing, &[TIMEOUT], "0A3S:8 1A2S:8 2A1S:8 => Exhausted { funding: false } 8"),
+        ("reader, unknown", reader(3), budget(8), nothing, &[TIMEOUT], "0A3S:8 1A2S:8 2A1S:8 => Exhausted { funding: false } 8"),
+        ("rank 0, fetching", rank0(0, Rank0State::Fetching), budget(8), nothing, &[TIMEOUT], "=> Origin { rank: 0, evidence: [] } 8"),
+        ("rank 0, overdue", rank0(0, Rank0State::Overdue), budget(8), nothing, &[TIMEOUT], "=> Origin { rank: 0, evidence: [] } 8"),
+        ("rank 0, unknown", owner(0), budget(8), nothing, &[TIMEOUT], "=> Origin { rank: 0, evidence: [] } 8"),
         // Successors: on their own grant, before a delegated rank 0's origin; an unreachable one
         // is a miss without a route failure; a copy ends the walk; the walk's budget never grows.
-        ("successor", with(owner(0), &|c| { c.handoff = 2; c.granted = 1; }), budget(1, 1), nothing, &[MISS], "3C7Fhg:1/8/4 => Origin { rank: 0, evidence: [] } 1/1/1"),
-        ("successor copy", with(owner(0), &|c| { c.handoff = 1; c.granted = 1; }), budget(1, 1), nothing, &[COPY], "3C6Fhg:1/8/4 => Copy 1/1/1"),
-        ("successor unreachable", with(owner(0), &|c| { c.handoff = 2; c.granted = 2; }), budget(1, 10), nothing, &[STALE, STALE, STALE, T_UNR, STALE], "3C7Fhg:1/8/4 4C6Fhg:1/8/4 => Origin { rank: 0, evidence: [] } 1/10/4"),
-        ("successor after delegation", with(owner(1), &|c| { c.handoff = 1; c.granted = 1; }), budget(3, 8), nothing, &[UNR, MISS], "0A3F:2/4/4 3C6Fhg:1/8/4 => Origin { rank: 1, evidence: [Unreachable] } 3/8/8"),
-        ("reader, no successors", with(reader(3), &|c| c.granted = 1), budget(32, 96), nothing, &[MISS], "0A3S:32/96/4 1A2S:32/96/4 2A1S:32/96/4 => Exhausted { funding: false } 32/96/4"),
+        ("successor", with(owner(0), &|c| { c.handoff = 2; c.granted = 1; }), budget(1), nothing, &[MISS], "3C7Fhg:1 => Origin { rank: 0, evidence: [] } 1"),
+        ("successor copy", with(owner(0), &|c| { c.handoff = 1; c.granted = 1; }), budget(1), nothing, &[COPY], "3C6Fhg:1 => Copy 1"),
+        ("successor unreachable", with(owner(0), &|c| { c.handoff = 2; c.granted = 2; }), budget(1), nothing, &[STALE, STALE, STALE, T_UNR, STALE], "3C7Fhg:1 4C6Fhg:1 => Origin { rank: 0, evidence: [] } 1"),
+        ("successor after delegation", with(owner(1), &|c| { c.handoff = 1; c.granted = 1; }), budget(3), nothing, &[UNR, MISS], "0A3F:2 3C6Fhg:1 => Origin { rank: 1, evidence: [Unreachable] } 3"),
+        ("reader, no successors", with(reader(3), &|c| c.granted = 1), budget(32), nothing, &[MISS], "0A3S:32 1A2S:32 2A1S:32 => Exhausted { funding: false } 32"),
         // Granted lineage targets of a delegated rank 0 keep the origin credit.
-        ("granted lineage", with(owner(0), &|c| { c.handoff = 3; c.granted = 2; }), budget(1, 1), nothing, &[MISS], "3C8Fhg:1/8/4 4C7Fhg:1/8/4 => Origin { rank: 0, evidence: [] } 1/1/1"),
-        ("granted lineage copy", with(owner(0), &|c| { c.handoff = 3; c.granted = 2; }), budget(1, 1), nothing, &[MISS, MISS, MISS, MISS, COPY], "3C8Fhg:1/8/4 4C7Fhg:1/8/4 => Copy 1/1/1"),
+        ("granted lineage", with(owner(0), &|c| { c.handoff = 3; c.granted = 2; }), budget(1), nothing, &[MISS], "3C8Fhg:1 4C7Fhg:1 => Origin { rank: 0, evidence: [] } 1"),
+        ("granted lineage copy", with(owner(0), &|c| { c.handoff = 3; c.granted = 2; }), budget(1), nothing, &[MISS, MISS, MISS, MISS, COPY], "3C8Fhg:1 4C7Fhg:1 => Copy 1"),
         // Granted targets timing out never withhold origin; rank 0's timeout still does.
-        ("granted silent", with(owner(1), &|c| { c.handoff = 2; c.granted = 2; }), budget(8, 32), nothing, &[MISS, TIMEOUT], "0A4F:5/4/4 3C7Fhg:1/8/4 4C6Fhg:1/8/4 => Origin { rank: 1, evidence: [CopyMiss] } 8/32/4"),
-        ("granted silent, fetching", with(rank0(1, Rank0State::Fetching), &|c| { c.handoff = 2; c.granted = 2; }), budget(8, 32), nothing, &[MISS, TIMEOUT], "0A4F:5/4/4 3C7Fhg:1/8/4 4C6Fhg:1/8/4 => Origin { rank: 1, evidence: [CopyMiss] } 8/32/4"),
-        ("granted, rank 0 silent", with(owner(1), &|c| { c.handoff = 2; c.granted = 2; }), budget(8, 32), nothing, &[TIMEOUT, MISS], "0A4F:5/4/4 3C7Fhg:1/8/4 4C6Fhg:1/8/4 => Exhausted { funding: false } 8/32/8 r0"),
-        ("granted, rank 0 silent, fetching", with(rank0(1, Rank0State::Fetching), &|c| { c.handoff = 2; c.granted = 2; }), budget(8, 32), nothing, &[TIMEOUT, MISS], "0A4F:5/4/4 3C7Fhg:1/8/4 4C6Fhg:1/8/4 => Exhausted { funding: false } 8/32/8 r0"),
-        // A relay's `Overloaded` on an owner's route to rank 0 gives authority after one probe,
+        ("granted silent", with(owner(1), &|c| { c.handoff = 2; c.granted = 2; }), budget(8), nothing, &[MISS, TIMEOUT], "0A4F:5 3C7Fhg:1 4C6Fhg:1 => Origin { rank: 1, evidence: [CopyMiss] } 8"),
+        ("granted silent, fetching", with(rank0(1, Rank0State::Fetching), &|c| { c.handoff = 2; c.granted = 2; }), budget(8), nothing, &[MISS, TIMEOUT], "0A4F:5 3C7Fhg:1 4C6Fhg:1 => Origin { rank: 1, evidence: [CopyMiss] } 8"),
+        ("granted, rank 0 silent", with(owner(1), &|c| { c.handoff = 2; c.granted = 2; }), budget(8), nothing, &[TIMEOUT, MISS], "0A4F:5 3C7Fhg:1 4C6Fhg:1 => Exhausted { funding: false } 8 r0"),
+        ("granted, rank 0 silent, fetching", with(rank0(1, Rank0State::Fetching), &|c| { c.handoff = 2; c.granted = 2; }), budget(8), nothing, &[TIMEOUT, MISS], "0A4F:5 3C7Fhg:1 4C6Fhg:1 => Exhausted { funding: false } 8 r0"),
+        // A transport `Overloaded` on an owner's route to rank 0 gives authority after one probe,
         // without a retry; never a reader's.
-        ("relay overload, rank 1", owner(1), budget(owner_funding_min(1), 8), nothing, &[OVL, MISS], "0A2F:2/4/4 => Exhausted { funding: false } 3/8/8 r0"),
-        ("relay overload, rank 2", owner(2), budget(owner_funding_min(2), 8), nothing, &[OVL, MISS], "0A3F:2/4/4 1C2S:4/8/8 => Exhausted { funding: false } 4/8/8 r0"),
-        ("relay overload, rank 1, fetching", rank0(1, Rank0State::Fetching), budget(owner_funding_min(1), 8), nothing, &[OVL, MISS], "0A2F:2/4/4 => Exhausted { funding: false } 3/8/8 r0"),
-        ("relay overload, rank 2, fetching", rank0(2, Rank0State::Fetching), budget(owner_funding_min(2), 8), nothing, &[OVL, MISS], "0A3F:2/4/4 1C2S:4/8/8 => Exhausted { funding: false } 4/8/8 r0"),
-        // A relay that sheds the probe of rank 0 says nothing of rank 0's fetch: like a timeout,
+        ("transport overload, rank 1", owner(1), budget(owner_funding_min(1)), nothing, &[OVL, MISS], "0A2F:2 => Exhausted { funding: false } 3 r0"),
+        ("transport overload, rank 2", owner(2), budget(owner_funding_min(2)), nothing, &[OVL, MISS], "0A3F:2 1C2S:4 => Exhausted { funding: false } 4 r0"),
+        ("transport overload, rank 1, fetching", rank0(1, Rank0State::Fetching), budget(owner_funding_min(1)), nothing, &[OVL, MISS], "0A2F:2 => Exhausted { funding: false } 3 r0"),
+        ("transport overload, rank 2, fetching", rank0(2, Rank0State::Fetching), budget(owner_funding_min(2)), nothing, &[OVL, MISS], "0A3F:2 1C2S:4 => Exhausted { funding: false } 4 r0"),
+        // A transport overload on the probe of rank 0 says nothing of rank 0's fetch: like a timeout,
         // it withholds origin authority until rank 0 is overdue, so a dead rank 0 cannot hang.
-        ("relay overload, overdue", rank0(1, Rank0State::Overdue), budget(owner_funding_min(1), 8), nothing, &[OVL], "0A2F:2/4/4 => Origin { rank: 1, evidence: [Overloaded] } 3/8/8"),
-        ("transport overload, overdue", rank0(1, Rank0State::Overdue), budget(8, 32), nothing, &[T_OVL], "0A2F:2/4/4 => Origin { rank: 1, evidence: [Overloaded] } 8/32/8"),
-        ("relay overload, rank 2, overdue", rank0(2, Rank0State::Overdue), budget(owner_funding_min(2), 8), nothing, &[OVL, MISS], "0A3F:2/4/4 1C2S:4/8/8 => Origin { rank: 2, evidence: [Overloaded, CopyMiss] } 4/8/8"),
-        ("relay overload, failed", rank0(1, Rank0State::Failed), budget(8, 32), nothing, &[OVL], "0A2F:2/4/4 => Exhausted { funding: false } 8/32/8 r0"),
-        ("relay overload, rank 2 copy", rank0(2, Rank0State::Fetching), budget(8, 32), nothing, &[OVL, COPY], "0A3F:2/4/4 1C2S:8/32/8 => Copy 8/32/8 r0"),
-        ("relay overload, reader", reader(3), budget(8, 16), nothing, &[OVL], "0A3S:8/16/4 1A2S:8/16/8 2A1S:8/16/8 => Exhausted { funding: false } 8/16/8"),
+        ("transport overload, overdue", rank0(1, Rank0State::Overdue), budget(owner_funding_min(1)), nothing, &[OVL], "0A2F:2 => Origin { rank: 1, evidence: [Overloaded] } 3"),
+        ("transport overload, overdue", rank0(1, Rank0State::Overdue), budget(8), nothing, &[T_OVL], "0A2F:2 => Origin { rank: 1, evidence: [Overloaded] } 8"),
+        ("transport overload, rank 2, overdue", rank0(2, Rank0State::Overdue), budget(owner_funding_min(2)), nothing, &[OVL, MISS], "0A3F:2 1C2S:4 => Origin { rank: 2, evidence: [Overloaded, CopyMiss] } 4"),
+        ("transport overload, failed", rank0(1, Rank0State::Failed), budget(8), nothing, &[OVL], "0A2F:2 => Exhausted { funding: false } 8 r0"),
+        ("transport overload, rank 2 copy", rank0(2, Rank0State::Fetching), budget(8), nothing, &[OVL, COPY], "0A3F:2 1C2S:8 => Copy 8 r0"),
+        ("transport overload, reader", reader(3), budget(8), nothing, &[OVL], "0A3S:8 1A2S:8 2A1S:8 => Exhausted { funding: false } 8"),
         // Rank 0 answering that its own acquisition failed withholds origin only while this
         // owner's own origin request failed recently; probes match `Probe(Unreachable)`.
-        ("rank 0 failed", rank0(1, Rank0State::Failed), budget(8, 32), nothing, &[FAILED], "0A2F:2/4/4 => Exhausted { funding: false } 8/32/8 r0"),
-        ("rank 0 failed, copy", rank0(2, Rank0State::Failed), budget(8, 32), nothing, &[FAILED, COPY], "0A3F:2/4/4 1C2S:8/32/8 => Copy 8/32/8 r0"),
-        ("rank 0 failed, copy-only", rank0(1, Rank0State::Failed), budget(2, 16), nothing, &[FAILED], "0C2S:2/16/4 => Exhausted { funding: false } 2/16/8 r0"),
-        ("rank 0 failed, unknown", rank0(1, Rank0State::Unknown), budget(8, 32), nothing, &[FAILED], "0A2F:2/4/4 => Origin { rank: 1, evidence: [Unreachable] } 8/32/8"),
-        ("rank 0 failed, fetching", rank0(1, Rank0State::Fetching), budget(8, 32), nothing, &[FAILED], "0A2F:2/4/4 => Origin { rank: 1, evidence: [Unreachable] } 8/32/8"),
-        ("rank 0 failed, overdue", rank0(1, Rank0State::Overdue), budget(8, 32), nothing, &[FAILED], "0A2F:2/4/4 => Origin { rank: 1, evidence: [Unreachable] } 8/32/8"),
-        ("failed state, unreachable", rank0(1, Rank0State::Failed), budget(8, 32), nothing, &[T_UNR], "0A2F:2/4/4 => Origin { rank: 1, evidence: [Unreachable] } 8/32/8"),
-        ("failed state, relay unreachable", rank0(1, Rank0State::Failed), budget(8, 32), nothing, &[UNR], "0A2F:2/4/4 => Origin { rank: 1, evidence: [Unreachable] } 8/32/8"),
-        ("failed state, miss", rank0(1, Rank0State::Failed), budget(8, 32), nothing, &[MISS], "0A2F:2/4/4 => Origin { rank: 1, evidence: [CopyMiss] } 8/32/4"),
-        ("failed state, shed", rank0(1, Rank0State::Failed), budget(8, 32), nothing, &[SHED], "0A2F:2/4/4 => Origin { rank: 1, evidence: [Overloaded] } 8/32/4"),
-        ("rank 2 failed", rank0(2, Rank0State::Failed), budget(8, 32), nothing, &[FAILED, MISS], "0A3F:2/4/4 1C2S:8/32/8 => Exhausted { funding: false } 8/32/8 r0"),
-        ("rank 2 relay unreachable", rank0(2, Rank0State::Failed), budget(8, 32), nothing, &[UNR, MISS], "0A3F:2/4/4 1C2S:8/32/8 => Origin { rank: 2, evidence: [Unreachable, CopyMiss] } 8/32/8"),
-        ("reader failed", with(reader(3), &|c| c.rank0 = Rank0State::Failed), budget(16, 64), nothing, &[FAILED], "0A3S:16/64/4 1A2S:16/64/8 2A1S:16/64/8 => Exhausted { funding: false } 16/64/8"),
+        ("rank 0 failed", rank0(1, Rank0State::Failed), budget(8), nothing, &[FAILED], "0A2F:2 => Exhausted { funding: false } 8 r0"),
+        ("rank 0 failed, copy", rank0(2, Rank0State::Failed), budget(8), nothing, &[FAILED, COPY], "0A3F:2 1C2S:8 => Copy 8 r0"),
+        ("rank 0 failed, copy-only", rank0(1, Rank0State::Failed), budget(2), nothing, &[FAILED], "0C2S:2 => Exhausted { funding: false } 2 r0"),
+        ("rank 0 failed, unknown", rank0(1, Rank0State::Unknown), budget(8), nothing, &[FAILED], "0A2F:2 => Origin { rank: 1, evidence: [Unreachable] } 8"),
+        ("rank 0 failed, fetching", rank0(1, Rank0State::Fetching), budget(8), nothing, &[FAILED], "0A2F:2 => Origin { rank: 1, evidence: [Unreachable] } 8"),
+        ("rank 0 failed, overdue", rank0(1, Rank0State::Overdue), budget(8), nothing, &[FAILED], "0A2F:2 => Origin { rank: 1, evidence: [Unreachable] } 8"),
+        ("failed state, unreachable", rank0(1, Rank0State::Failed), budget(8), nothing, &[T_UNR], "0A2F:2 => Origin { rank: 1, evidence: [Unreachable] } 8"),
+        ("failed state, transport unreachable", rank0(1, Rank0State::Failed), budget(8), nothing, &[UNR], "0A2F:2 => Origin { rank: 1, evidence: [Unreachable] } 8"),
+        ("failed state, miss", rank0(1, Rank0State::Failed), budget(8), nothing, &[MISS], "0A2F:2 => Origin { rank: 1, evidence: [CopyMiss] } 8"),
+        ("failed state, shed", rank0(1, Rank0State::Failed), budget(8), nothing, &[SHED], "0A2F:2 => Origin { rank: 1, evidence: [Overloaded] } 8"),
+        ("rank 2 failed", rank0(2, Rank0State::Failed), budget(8), nothing, &[FAILED, MISS], "0A3F:2 1C2S:8 => Exhausted { funding: false } 8 r0"),
+        ("rank 2 transport unreachable", rank0(2, Rank0State::Failed), budget(8), nothing, &[UNR, MISS], "0A3F:2 1C2S:8 => Origin { rank: 2, evidence: [Unreachable, CopyMiss] } 8"),
+        ("reader failed", with(reader(3), &|c| c.rank0 = Rank0State::Failed), budget(16), nothing, &[FAILED], "0A3S:16 1A2S:16 2A1S:16 => Exhausted { funding: false } 16"),
         // Rank 2 with inherited credits: rank 0 behind, rank 1 misses; the origin credit is left.
-        ("inherited owner", owner(2), { let deadline = Instant::now() + Duration::from_secs(60); inherited_budget(deadline, deadline, 3, 7, 1).unwrap() }, nothing, &[BEHIND, MISS], "0C3S:1/5/5 1C2S:3/6/6 => Origin { rank: 2, evidence: [Unreachable, CopyMiss] } 3/6/6"),
+        ("inherited owner", owner(2), { let deadline = Instant::now() + Duration::from_secs(60); inherited_budget(deadline, deadline, 3).unwrap() }, nothing, &[BEHIND, MISS], "0C3S:3 1C2S:3 => Origin { rank: 2, evidence: [Unreachable, CopyMiss] } 3"),
     ];
     let mut wrong = String::new();
     for (name, cfg, b, spend, script, expected) in rows {
@@ -396,104 +352,6 @@ fn walks() {
         }
     }
     assert!(wrong.is_empty(), "\n{wrong}");
-}
-
-/// The first probe of a walk: `{canonical}{mode}{route}`, what the walk
-/// kept, and the probe's request budget.
-fn first_probe(cfg: WalkConfig, mut b: AcquisitionBudget) -> String {
-    let mut walk = CandidateWalk::new(cfg);
-    let Step::Probe(p) = walk.next(&mut b).unwrap() else {
-        panic!("expected a probe");
-    };
-    let kept = (b.remaining_attempts(), b.remaining_links());
-    let request = walk.request_budget(&mut b);
-    let (a, l) = (request.remaining_attempts(), request.remaining_links());
-    format!(
-        "{}{:?}{:?} kept {}/{} child {a}/{l}",
-        p.canonical, p.mode, p.route, kept.0, kept.1
-    )
-}
-
-#[test]
-fn first_probes() {
-    let with = |cfg: WalkConfig, handoff: usize, lineage: [u8; 3]| WalkConfig {
-        handoff,
-        lineage,
-        ..cfg
-    };
-    let failure = {
-        let mut b = budget(6, 5);
-        b.note_route_failure();
-        b
-    };
-    let deadline = Instant::now() + Duration::from_secs(60);
-    let inherited = inherited_budget(deadline, deadline, 4, 8, 1).unwrap();
-    assert_eq!(
-        (inherited.remaining_attempts(), inherited.remaining_links()),
-        (4, 7)
-    );
-    // Readers fund rank 1 visited first by `owner_funding(1) + 1` per lineage target with slack:
-    // 11 = 4 + 1 + 4 + 2 keeps the later visits' minimums.
-    assert_eq!(
-        owner_funding(1) + 1 + owner_funding_min(2) + owner_funding_min(0),
-        11
-    );
-    let slack = |lineage| with(config(None, 3, order_120()), 0, lineage);
-    #[rustfmt::skip]
-    let rows = [
-        // Handoff targets never block the delegation: the owner keeps one credit per later
-        // predecessor and one for its origin.
-        (with(owner(1), 0, [0; 3]), budget(3, 16), "0AcquireFundedRoute kept 1/12 child 2/4"),
-        (with(owner(1), 1, [0; 3]), budget(3, 16), "0AcquireFundedRoute kept 1/12 child 2/4"),
-        (with(owner(1), 2, [0; 3]), budget(3, 16), "0AcquireFundedRoute kept 1/12 child 2/4"),
-        (with(owner(1), 3, [0; 3]), budget(3, 16), "0AcquireFundedRoute kept 1/12 child 2/4"),
-        (with(owner(2), 0, [0; 3]), budget(4, 16), "0AcquireFundedRoute kept 2/12 child 2/4"),
-        (with(owner(2), 1, [0; 3]), budget(4, 16), "0AcquireFundedRoute kept 2/12 child 2/4"),
-        (with(owner(2), 2, [0; 3]), budget(4, 16), "0AcquireFundedRoute kept 2/12 child 2/4"),
-        (with(owner(2), 3, [0; 3]), budget(4, 16), "0AcquireFundedRoute kept 2/12 child 2/4"),
-        // A delegation forwards spare credits (up to `MAX_HANDOFF`) for rank 0's handoff or
-        // lineage targets, never this owner's origin credit.
-        (with(owner(1), 0, [0; 3]), budget(8, 16), "0AcquireFundedRoute kept 6/12 child 2/4"),
-        (with(owner(1), 1, [0; 3]), budget(4, 16), "0AcquireFundedRoute kept 1/12 child 3/4"),
-        (with(owner(1), 2, [0; 3]), budget(6, 16), "0AcquireFundedRoute kept 1/12 child 5/4"),
-        (with(owner(1), 3, [0; 3]), budget(16, 16), "0AcquireFundedRoute kept 11/12 child 5/4"),
-        (with(owner(1), 0, [1, 0, 0]), budget(3, 16), "0AcquireFundedRoute kept 1/12 child 2/4"),
-        (with(owner(1), 0, [1, 0, 0]), budget(4, 16), "0AcquireFundedRoute kept 1/12 child 3/4"),
-        (with(owner(1), 0, [2, 0, 0]), budget(8, 16), "0AcquireFundedRoute kept 4/12 child 4/4"),
-        (with(owner(1), 0, [2, 0, 0]), budget(4, 16), "0AcquireFundedRoute kept 1/12 child 3/4"),
-        // A reader's out-of-order Acquire carries one more credit per lineage target of the
-        // destination and of rank 0 (not of another later rank), only from slack.
-        (slack([0, 1, 0]), budget(32, 16), "1AcquireFundedRoute kept 27/8 child 5/8"),
-        (slack([2, 0, 1]), budget(32, 16), "1AcquireFundedRoute kept 26/8 child 6/8"),
-        (slack([1, 1, 0]), budget(32, 16), "1AcquireFundedRoute kept 26/8 child 6/8"),
-        (slack([0, 0, 1]), budget(32, 16), "1AcquireFundedRoute kept 28/8 child 4/8"),
-        (slack([0, 1, 0]), budget(11, 16), "1AcquireFundedRoute kept 6/8 child 5/8"),
-        (slack([0, 1, 0]), budget(10, 16), "1AcquireFundedRoute kept 6/8 child 4/8"),
-        (slack([0, 1, 0]), budget(8, 16), "1AcquireFundedRoute kept 4/8 child 4/8"),
-        (slack([0, 0, 0]), budget(8, 16), "1AcquireFundedRoute kept 4/8 child 4/8"),
-        // The delegation route comes first: four of five failure-route links, one for rank 1.
-        (owner(2), failure, "0AcquireFundedRoute kept 4/1 child 2/4"),
-        // Handoff targets take the remaining links in order.
-        (with(owner(0), 3, [0; 3]), budget(8, 3), "3CopyOnlySharedRoute kept 8/3 child 8/3"),
-        // A reader reached by a funded route funds an out-of-order rank 2 with the attempts it
-        // needs and a shared route's links; budgets never grow.
-        (first(2), inherited, "2AcquireFundedRoute kept 0/0 child 4/7"),
-    ];
-    let mut wrong = String::new();
-    for (cfg, b, expected) in rows {
-        let actual = first_probe(cfg, b);
-        if actual != expected {
-            writeln!(wrong, "        {actual:?},").unwrap();
-        }
-    }
-    assert!(wrong.is_empty(), "\n{wrong}");
-    let mut b = inherited_budget(deadline, deadline, 4, 8, 1).unwrap();
-    let mut walk = CandidateWalk::new(first(2));
-    let Step::Probe(probe) = walk.next(&mut b).unwrap() else {
-        panic!()
-    };
-    let plan = plan(walk.request_budget(&mut b), deadline, &probe).unwrap();
-    assert_eq!((plan.links, plan.remote_attempts), (7, 3));
 }
 
 #[test]
@@ -516,8 +374,6 @@ fn pure_rules() {
     assert_eq!(order_120().ranks().collect::<Vec<_>>(), [1, 2, 0]);
     assert_eq!(first(1).order.get(0), Some(1));
     assert_eq!(first(2).order.get(0), Some(2));
-    assert_eq!(budget(32, 96).route_links(), 4);
-    const { assert!(HELPER_ATTEMPTS < HELPER_MIN_ATTEMPTS) };
     // Handoff targets skip this node, its predecessors and unchanged sets.
     assert!(handoff_targets(&[1, 2, 3], &[2, 1, 3], 0).is_empty());
     assert_eq!(
@@ -585,27 +441,26 @@ fn pure_rules() {
     let first_wait = stale_wait(0, true, secs(10)).unwrap();
     let second = stale_wait(1, true, secs(10) - first_wait).unwrap();
     assert!(first_wait + second >= ms(5500));
-    // Hedge eligibility: (page, owner, owners, first, second, attempts, links).
-    for (page, owner, owners, first, second, attempts, links, eligible) in [
-        (true, false, &[1, 2, 3][..], 0, 1, 6, 10, true),
-        (true, false, &[1, 2, 3], 0, 1, 5, 10, false),
-        (true, false, &[1, 2, 3], 0, 1, 6, 9, false),
-        (true, false, &[1, 2, 3], 1, 1, 6, 10, false),
-        (true, true, &[1, 2, 3], 0, 1, 6, 10, false),
-        (true, false, &[1], 0, 0, 6, 10, false),
-        (true, false, &[1, 1, 3], 0, 1, 6, 10, false),
-        (false, false, &[1, 2, 3], 0, 1, 6, 10, false),
+    // Hedge eligibility: (page, owner, owners, first, second, attempts).
+    for (page, owner, owners, first, second, attempts, eligible) in [
+        (true, false, &[1, 2, 3][..], 0, 1, 6, true),
+        (true, false, &[1, 2, 3], 0, 1, 5, false),
+        (true, false, &[1, 2, 3], 1, 1, 6, false),
+        (true, true, &[1, 2, 3], 0, 1, 6, false),
+        (true, false, &[1], 0, 0, 6, false),
+        (true, false, &[1, 1, 3], 0, 1, 6, false),
+        (false, false, &[1, 2, 3], 0, 1, 6, false),
     ] {
-        let b = budget(attempts, links);
+        let b = budget(attempts);
         assert_eq!(
             hedge_eligible(page, owner, owners, first, second, &b),
             eligible
         );
     }
-    let mut b = budget(6, 10);
+    let mut b = budget(6);
     let (secondary, primary) = hedge_budgets(&mut b).unwrap();
-    for (b, expected) in [(secondary, (1, 1)), (primary, (2, 1)), (b, (3, 8))] {
-        assert_eq!((b.remaining_attempts(), b.remaining_links()), expected);
+    for (b, expected) in [(secondary, 1), (primary, 2), (b, 3)] {
+        assert_eq!(b.remaining_attempts(), expected);
     }
     assert!(hedge_fallback(Error::CorruptRecord));
     // A hedge whose peer answer failed verification falls back to the serial walk.
@@ -628,22 +483,6 @@ fn pure_rules() {
     ] {
         assert_eq!(transport_outcome(error), outcome);
     }
-    // Funded links: a full route, else a shared route's four, never the owner's last link;
-    // failure routing (inherited from a funded route) takes all.
-    for (links, funded) in [
-        (16, Some(MAX_ROUTE_LINKS)),
-        (8, Some(MAX_ROUTE_LINKS)),
-        (7, Some(4)),
-        (3, Some(3)),
-        (2, Some(2)),
-        (1, None),
-        (0, None),
-    ] {
-        assert_eq!(funded_links(&budget(4, links)), funded, "{links}");
-    }
-    let deadline = Instant::now() + Duration::from_secs(60);
-    let b = inherited_budget(deadline, deadline, 4, 8, 1).unwrap();
-    assert_eq!(funded_links(&b), Some(7));
     // A shared share is short only below an owner's minimum.
     for (attempts, canonical, visits, short) in [
         (2, 0, 3, false),
@@ -653,7 +492,7 @@ fn pure_rules() {
         (3, 2, 1, true),
     ] {
         assert_eq!(
-            shared_share_short(&budget(attempts, 8), canonical, visits),
+            shared_share_short(&budget(attempts), canonical, visits),
             short
         );
     }
@@ -787,36 +626,33 @@ fn target_rules() {
 
 #[test]
 fn remaining_walk() {
-    // (rank, owners, outcomes, probes `(canonical, opportunities)`, end, route links after)
-    for (rank, owners, outcomes, probes, end, route) in [
+    // (rank, owners, outcomes, probes `(canonical, opportunities)`, end)
+    for (rank, owners, outcomes, probes, end) in [
         (
             0,
             3,
             &[T_OVL, MISS][..],
             &[(1, 2), (2, 1)][..],
             RemainingEnd::Unavailable,
-            8,
         ),
-        (1, 3, &[VU], &[(2, 1)], RemainingEnd::None, 4),
-        (0, 2, &[COPY], &[(1, 1)], RemainingEnd::Copy, 4),
-        (2, 3, &[], &[], RemainingEnd::None, 4),
-        (0, 2, &[BEHIND], &[(1, 1)], RemainingEnd::Unavailable, 4),
-        (0, 2, &[TIMEOUT], &[(1, 1)], RemainingEnd::Unavailable, 8),
-        (0, 2, &[FAILED], &[(1, 1)], RemainingEnd::Unavailable, 4),
+        (1, 3, &[VU], &[(2, 1)], RemainingEnd::None),
+        (0, 2, &[COPY], &[(1, 1)], RemainingEnd::Copy),
+        (2, 3, &[], &[], RemainingEnd::None),
+        (0, 2, &[BEHIND], &[(1, 1)], RemainingEnd::Unavailable),
+        (0, 2, &[TIMEOUT], &[(1, 1)], RemainingEnd::Unavailable),
+        (0, 2, &[FAILED], &[(1, 1)], RemainingEnd::Unavailable),
     ] {
         let mut walk = RemainingWalk::new(rank, owners);
-        let mut b = budget(8, 16);
         let mut seen = Vec::new();
         let mut last = None;
         for outcome in outcomes {
             let p = walk.next_probe().unwrap();
             assert_eq!(p.mode, Mode::CopyOnly);
             seen.push((p.canonical, p.remaining_opportunities));
-            last = walk.complete(&mut b, *outcome);
+            last = walk.complete(*outcome);
         }
         assert_eq!(seen, probes);
         assert_eq!(last.unwrap_or_else(|| walk.next_probe().unwrap_err()), end);
-        assert_eq!(b.route_links(), route);
     }
 }
 
@@ -824,7 +660,7 @@ fn remaining_walk() {
 fn attempt_plan_shares_deadline_and_reserves_credits() {
     let now = Instant::now();
     let deadline = now + Duration::from_secs(12);
-    let mut b = AcquisitionBudget::new(deadline, 9, 16);
+    let mut b = AcquisitionBudget::new(deadline, 9);
     let inputs = AttemptInputs {
         now,
         caller_deadline: deadline,
@@ -832,16 +668,14 @@ fn attempt_plan_shares_deadline_and_reserves_credits() {
         route: RouteMode::SharedRoute,
         mode: Mode::Acquire,
         attempt_timeout: Duration::from_secs(60),
-        failure_links: 8,
     };
     let plan = plan_attempt(&mut b, inputs).unwrap();
-    assert_eq!(plan.links, 4);
     assert_eq!(plan.overall, deadline);
     assert_eq!(plan.share, now + Duration::from_secs(4));
     assert_eq!(plan.attempt_end, deadline);
     // 8 attempts after the sender's, ceil(8 / 3) = 3 forwarded.
     assert_eq!(plan.remote_attempts, 3);
-    assert_eq!((b.remaining_attempts(), b.remaining_links()), (5, 12));
+    assert_eq!(b.remaining_attempts(), 5);
     // Reserve min(share, (overall - share) / 2) = 4s for fallback.
     assert_eq!(plan.complete_by, deadline - Duration::from_secs(4));
     assert_eq!(plan.observation, Duration::from_secs(4));
@@ -861,57 +695,29 @@ fn attempt_plan_shares_deadline_and_reserves_credits() {
     };
     assert_eq!(plan_attempt(&mut b, funded).unwrap().remote_attempts, 3);
     assert_eq!(b.remaining_attempts(), 0);
-    let mut empty = AcquisitionBudget::new(deadline, 1, 0);
-    assert_eq!(
-        plan_attempt(&mut empty, inputs),
-        Err(Error::HopBudgetExhausted)
-    );
-    let mut late = AcquisitionBudget::new(now, 1, 8);
+    let mut empty = AcquisitionBudget::new(deadline, 0);
+    assert_eq!(plan_attempt(&mut empty, inputs), Err(Error::Unavailable));
+    let mut late = AcquisitionBudget::new(now, 1);
     assert_eq!(
         plan_attempt(&mut late, inputs),
         Err(Error::DeadlineExceeded)
     );
 }
 
-/// Once the links are spent, each later probe fails locally in `plan_attempt` and is recorded as
-/// unreachable; the walk ends `Exhausted` (recoverable) instead of abandoning.
-#[test]
-fn spent_links_end_the_walk_exhausted() {
-    let mut walk = CandidateWalk::new(reader(3));
-    let mut b = budget(32, 16);
-    b.note_route_failure();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let mut ends = Vec::new();
-    let (_, end) = drive(&mut walk, &mut b, |probe, request| {
-        Outcome::Transport(match plan(request, deadline, probe) {
-            // The route was spent on an overloaded relay.
-            Ok(_) => ProbeOutcome::Overloaded,
-            Err(error) => {
-                ends.push(error);
-                transport_outcome(error).expect("recoverable")
-            }
-        })
-    });
-    assert!(ends.contains(&Error::HopBudgetExhausted), "{ends:?}");
-    assert_eq!(end, End::Exhausted { funding: false });
-    assert_eq!(b.remaining_links(), 0);
-}
-
-/// Abandoning returns a pending child's credits, and drops a pending successor's grant.
 #[test]
 fn abandon_returns_credits() {
     let mut walk = CandidateWalk::new(first(2));
-    let mut b = budget(32, 96);
+    let mut b = budget(32);
     assert!(matches!(walk.next(&mut b).unwrap(), Step::Probe(_)));
     assert_eq!(b.remaining_attempts(), 32 - owner_funding(2));
     walk.abandon(&mut b).unwrap();
-    assert_eq!((b.remaining_attempts(), b.remaining_links()), (32, 96));
+    assert_eq!(b.remaining_attempts(), 32);
     let mut walk = CandidateWalk::new(WalkConfig {
         handoff: 1,
         granted: 1,
         ..owner(0)
     });
-    let mut b = budget(2, 3);
+    let mut b = budget(2);
     let Step::Probe(probe) = walk.next(&mut b).unwrap() else {
         panic!("expected a successor probe");
     };
@@ -922,30 +728,13 @@ fn abandon_returns_credits() {
     );
     assert_eq!(probe.canonical, 3);
     walk.abandon(&mut b).unwrap();
-    assert_eq!((b.remaining_attempts(), b.remaining_links()), (2, 3));
+    assert_eq!(b.remaining_attempts(), 2);
 }
 
-/// A destination's own shed is evidence but not a route failure; a transport overload is both.
-#[test]
-fn destination_shed_is_evidence_but_not_a_route_failure() {
-    for (outcome, route) in [(SHED, 4), (T_OVL, 8)] {
-        let mut walk = CandidateWalk::new(reader(3));
-        let mut b = budget(32, 64);
-        let Step::Probe(_) = walk.next(&mut b).unwrap() else {
-            panic!("probe")
-        };
-        assert_eq!(walk.complete(&mut b, outcome).unwrap(), None);
-        assert_eq!(&walk.evidence[..], &[ProbeOutcome::Overloaded]);
-        assert_eq!(b.route_links(), route, "{outcome:?}");
-    }
-}
-
-/// A reader waiting for a destination that is behind asks the same destination again, with the
-/// credits its verified `StaleMembership` returned, and then walks on.
 #[test]
 fn retry_pending_plans_the_same_destination_again() {
     let mut walk = CandidateWalk::new(config(None, 3, order_120()));
-    let mut b = budget(8, 16);
+    let mut b = budget(8);
     let Step::Probe(first) = walk.next(&mut b).unwrap() else {
         panic!("expected a probe");
     };
@@ -977,99 +766,6 @@ fn retry_pending_plans_the_same_destination_again() {
     assert_eq!(next.canonical, 2);
 }
 
-/// A further ask of a destination that is behind must leave attempts for every later visit's
-/// minimum and a full route share of links for each; the last visit needs nothing after it.
-#[test]
-fn retry_affordable_keeps_later_visits_funded() {
-    for (attempts, links, affordable) in [
-        (8, 16, false),
-        (16, 32, true),
-        (16, 8, false),
-        (6, 32, false),
-    ] {
-        let mut walk = CandidateWalk::new(config(None, 3, order_120()));
-        let mut b = budget(attempts, links);
-        let Step::Probe(_) = walk.next(&mut b).unwrap() else {
-            panic!("expected a probe");
-        };
-        assert_eq!(walk.retry_affordable(&b), affordable, "{attempts} {links}");
-    }
-    let mut walk = CandidateWalk::new(config(None, 3, order_120()));
-    let mut b = budget(8, 16);
-    for _ in 0..2 {
-        let Step::Probe(_) = walk.next(&mut b).unwrap() else {
-            panic!("expected a probe");
-        };
-        walk.complete(&mut b, BEHIND).unwrap();
-    }
-    let Step::Probe(last) = walk.next(&mut b).unwrap() else {
-        panic!("expected a probe");
-    };
-    assert_eq!(last.index, 2);
-    assert!(walk.retry_affordable(&b));
-}
-
-/// The bound on a read's second stale wait. Every exchange reserves its route's links and
-/// transport never returns them. With the `stale_unused_links` refund, a default read whose owners
-/// are all behind asks each of them and waits once at its first visit; the second wait (a fifth
-/// exchange) is affordable only at its last visit, and only when that visit is rank 0 or 1.
-#[test]
-fn a_default_read_reaches_every_owner_and_waits_again_at_its_last() {
-    use crate::read::{PAGE_ATTEMPTS, PAGE_LINKS};
-    // Per visit after the first wait, whether a second wait was affordable there.
-    let run_with = |owners: usize, attempts: u32, links: u8, hops: Option<usize>, rev: bool| {
-        let score = |r: usize| if rev { (owners - r) as u64 } else { r as u64 };
-        let order = visit_order(ReplicaSelection::Spread, owners, |_| true, score);
-        let mut walk = CandidateWalk::new(config(None, owners, order));
-        let mut b = budget(attempts, links);
-        let mut waited = false;
-        let mut affordable = Vec::new();
-        loop {
-            let Ok(Step::Probe(probe)) = walk.next(&mut b) else {
-                return affordable;
-            };
-            let deadline = b.deadline();
-            let request = walk.request_budget(&mut b);
-            let Ok(plan) = plan(request, deadline, &probe) else {
-                return affordable;
-            };
-            request.refund_remote(plan.remote_attempts).unwrap();
-            if let Some(hops) = hops {
-                let unused = crate::read::budget::stale_unused_links(plan.links, hops);
-                request.refund_links(unused).unwrap();
-            }
-            if !waited {
-                waited = true;
-                walk.retry_pending(&mut b).unwrap();
-                continue;
-            }
-            affordable.push(walk.retry_affordable(&b));
-            if walk.complete(&mut b, BEHIND).unwrap().is_some() {
-                return affordable;
-            }
-        }
-    };
-    let run = |owners, attempts, links, hops| run_with(owners, attempts, links, hops, false);
-    assert_eq!(run(3, PAGE_ATTEMPTS, PAGE_LINKS, None), [false]);
-    for hops in 1..=3 {
-        let h = Some(hops);
-        assert_eq!(run(3, PAGE_ATTEMPTS, PAGE_LINKS, h), [false, false, true]);
-        assert_eq!(run(2, PAGE_ATTEMPTS, PAGE_LINKS, h), [true, true]);
-        assert_eq!(run(1, PAGE_ATTEMPTS, PAGE_LINKS, h), [true]);
-        assert_eq!(
-            run_with(3, PAGE_ATTEMPTS, PAGE_LINKS, h, true),
-            [false, false, false]
-        );
-        assert_eq!(
-            run(3, 2 * PAGE_ATTEMPTS, 2 * PAGE_LINKS, h),
-            [true, true, true]
-        );
-    }
-}
-
-/// Rank 0 asks a successor (own grant), then a lineage target. A `StaleMembership` refund of the
-/// successor's remote credits lands in the dropped grant, so the walk's budget never grows; and
-/// neither timing out withholds origin.
 #[test]
 fn successor_and_lineage_probes_neither_grow_the_budget_nor_withhold_origin() {
     let mut walk = CandidateWalk::new(WalkConfig {
@@ -1078,8 +774,8 @@ fn successor_and_lineage_probes_neither_grow_the_budget_nor_withhold_origin() {
         lineage: [1, 0, 0],
         ..owner(0)
     });
-    let mut b = budget(4, 32);
-    let start = (b.remaining_attempts(), b.remaining_links());
+    let mut b = budget(4);
+    let start = b.remaining_attempts();
     let mut probes = Vec::new();
     let end = loop {
         match walk.next(&mut b).unwrap() {
@@ -1098,8 +794,8 @@ fn successor_and_lineage_probes_neither_grow_the_budget_nor_withhold_origin() {
                 if let Some(end) = walk.complete(&mut b, outcome).unwrap() {
                     break end;
                 }
-                let now = (b.remaining_attempts(), b.remaining_links());
-                assert!(now.0 <= start.0 && now.1 <= start.1, "{now:?} > {start:?}");
+                let now = b.remaining_attempts();
+                assert!(now <= start, "{now} > {start}");
             }
             Step::End(end) => break end,
         }
@@ -1127,34 +823,44 @@ fn parallel_granted_probes_go_out_at_once_and_match_the_sequential_walk() {
                     parallel_granted,
                     ..cfg
                 });
-                let mut b = budget(8, 16);
+                let mut b = budget(8);
                 let (probes, end) = drive(&mut walk, &mut b, script);
                 let canonical: Vec<_> = probes.iter().map(|(p, ..)| p.canonical).collect();
-                (
-                    end,
-                    canonical,
-                    b.remaining_attempts(),
-                    b.remaining_links(),
-                    probes,
-                )
+                (end, canonical, b.remaining_attempts(), probes)
             };
             let (seq, par) = (run(false), run(true));
+            let comparable = |probes: &[(Probe, u32, String)]| {
+                probes
+                    .iter()
+                    .map(|(p, a, flags)| {
+                        (
+                            p.index,
+                            p.canonical,
+                            p.mode,
+                            p.route,
+                            p.previous,
+                            *a,
+                            flags.clone(),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            };
             assert_eq!(
-                (&seq.0, &seq.1, seq.2, seq.3),
-                (&par.0, &par.1, par.2, par.3),
+                (&seq.0, &seq.1, seq.2, comparable(&seq.3)),
+                (&par.0, &par.1, par.2, comparable(&par.3)),
                 "rank {rank}, {granted} granted"
             );
             // The batch shares the first granted probe's time share; each has the grant's credits.
             let batch: Vec<_> = par
-                .4
+                .3
                 .iter()
                 .filter(|(p, ..)| p.canonical >= 3)
                 .take(granted)
                 .collect();
-            assert!(batch.iter().all(|(p, a, l, _)| {
+            assert!(batch.iter().all(|(p, a, _)| {
                 p.remaining_opportunities == batch[0].0.remaining_opportunities
                     && p.mode == Mode::CopyOnly
-                    && (*a, *l) == (SUCCESSOR_GRANT_ATTEMPTS, SUCCESSOR_GRANT_LINKS)
+                    && *a == SUCCESSOR_GRANT_ATTEMPTS
             }));
         }
     }
@@ -1164,7 +870,7 @@ fn parallel_granted_probes_go_out_at_once_and_match_the_sequential_walk() {
         parallel_granted: true,
         ..owner(0)
     });
-    let mut b = budget(1, 1);
+    let mut b = budget(1);
     let Step::Granted(batch) = walk.next(&mut b).unwrap() else {
         panic!("expected granted probes");
     };
@@ -1175,7 +881,7 @@ fn parallel_granted_probes_go_out_at_once_and_match_the_sequential_walk() {
     assert!(batch.iter().all(|p| p.mode == Mode::CopyOnly
         && p.remaining_opportunities == batch[0].remaining_opportunities));
     assert_eq!(walk.complete_granted(true), Some(End::Copy));
-    assert_eq!((b.remaining_attempts(), b.remaining_links()), (1, 1));
+    assert_eq!(b.remaining_attempts(), 1);
 }
 
 #[test]
@@ -1187,7 +893,7 @@ fn parallel_granted_probes_must_be_reported_before_the_next_step() {
         parallel_granted: true,
         ..owner(0)
     });
-    let mut b = budget(4, 8);
+    let mut b = budget(4);
     let Step::Granted(_) = walk.next(&mut b).unwrap() else {
         panic!("expected granted probes");
     };
@@ -1208,7 +914,7 @@ fn in_order_owner_funding_after_rank_zero() {
         (T_OVL, RouteMode::SharedRoute, 1),
     ] {
         let mut walk = CandidateWalk::new(reader(3));
-        let mut b = budget(6, 16);
+        let mut b = budget(6);
         let Step::Probe(first) = walk.next(&mut b).unwrap() else {
             panic!()
         };
@@ -1226,8 +932,6 @@ fn in_order_owner_funding_after_rank_zero() {
         assert_eq!(plan.remote_attempts, remote, "{outcome:?}");
         if outcome == UNR {
             assert_eq!(second.mode, Mode::Acquire);
-            // Failure routing after the route failure above.
-            assert_eq!(plan.links, 8);
             walk.complete(&mut b, UNR).unwrap();
             // Budgets never grow: nothing is left for rank 2.
             assert_eq!(b.remaining_attempts(), 0);
@@ -1239,53 +943,6 @@ fn in_order_owner_funding_after_rank_zero() {
     }
 }
 
-/// An owner that shed this node is visited after the others; no hop ever carries more than its
-/// sender had, and with enough attempts to fund rank 1 the demoted rank 0 is not asked first.
-#[test]
-fn a_shed_demoted_rank0_never_grows_budgets_per_hop() {
-    let answering = |r: usize| {
-        if r == 0 {
-            Answering::Unanswered
-        } else {
-            Answering::Answers
-        }
-    };
-    for links in [7, 16] {
-        for attempts in 1..=8 {
-            for outcome in [SHED, FAILED, TIMEOUT] {
-                let order = demote_unanswered(VisitOrder::canonical(3), answering);
-                let mut walk = CandidateWalk::new(config(None, 3, order));
-                let mut b = budget(attempts, links);
-                let mut visited = Vec::new();
-                loop {
-                    let before = (b.remaining_attempts(), b.remaining_links());
-                    let Ok(Step::Probe(probe)) = walk.next(&mut b) else {
-                        break;
-                    };
-                    let deadline = b.deadline();
-                    let Ok(plan) = plan(walk.request_budget(&mut b), deadline, &probe) else {
-                        break;
-                    };
-                    let what = format!("{attempts} {outcome:?}");
-                    assert!(plan.remote_attempts < before.0, "{what}");
-                    assert!(plan.links <= before.1, "{what}");
-                    assert!(b.remaining_attempts() < before.0);
-                    visited.push(probe.canonical);
-                    if walk.complete(&mut b, outcome).is_err() {
-                        break;
-                    }
-                }
-                if attempts >= owner_funding(1) {
-                    assert_ne!(visited.first(), Some(&0), "{attempts} {links} {outcome:?}");
-                }
-            }
-        }
-    }
-}
-
-/// An owner funded at its minimum asks each predecessor copy-only, never delegates, and ends with
-/// at most one origin attempt, only with authority: not after a copy, rank 0 left it unanswered,
-/// or rank 0 failed while this owner's own origin request failed recently.
 #[test]
 fn a_minimum_funded_owner_fetches_at_most_once_and_only_with_authority() {
     for rank in [1usize, 2] {
@@ -1303,7 +960,7 @@ fn a_minimum_funded_owner_fetches_at_most_once_and_only_with_authority() {
                 rank0: state,
                 ..owner(rank)
             });
-            let mut b = budget(owner_funding_min(rank) - 1, 7);
+            let mut b = budget(owner_funding_min(rank) - 1);
             let deadline = b.deadline();
             let (probes, end) = drive(&mut walk, &mut b, |p, request| {
                 // Spend each probe's exchange as the caller would.
@@ -1382,11 +1039,7 @@ fn script(f: &mut Fill, b: &mut AcquisitionBudget, events: &[Event<'_>]) -> Stri
         if let Some(rank0) = e.rank0 {
             write!(s, " rank0={rank0:?}").unwrap();
         }
-        for (set, flag) in [
-            (e.helper, "helper"),
-            (e.granted, "granted"),
-            (e.rank0_probe, "rank0_probe"),
-        ] {
+        for (set, flag) in [(e.granted, "granted"), (e.rank0_probe, "rank0_probe")] {
             if set {
                 write!(s, " {flag}").unwrap();
             }
@@ -1491,7 +1144,7 @@ fn fills() {
         ("wait", false, production, stale(5, false, &[]), "Rank { ranking: Current, version: None }\nProbe(Probe { index: 0, canonical: 0, mode: Acquire, remaining_opportunities: 3, route: SharedRoute, previous: false })\nRefresh silence=Answered\nWait(4s)\nv5 waits=1 handoff=[]"),
         ("skip", false, no_wait, stale(5, false, &[]), "Rank { ranking: Current, version: None }\nProbe(Probe { index: 0, canonical: 0, mode: Acquire, remaining_opportunities: 3, route: SharedRoute, previous: false })\nRefresh silence=Answered\nProbe(Probe { index: 1, canonical: 1, mode: Acquire, remaining_opportunities: 2, route: SharedRoute, previous: false }) outcome=Ok(StaleDestination) notes=0x41\nv5 waits=0 handoff=[]"),
         // A reader's probe of rank 0 timing out asks a ping; the next owner's own shed is busy,
-        // not hung; a relay's `Overloaded` is no silence evidence.
+        // not hung; a transport `Overloaded` is no silence evidence.
         ("silence", false, production, reader(&[Event::Reply(Reply::TimedOut), answer(ResponseKind::Overloaded), Event::Reply(Reply::Answer { kind: ResponseKind::Overloaded, signed: false })]), "Rank { ranking: Current, version: None }\nProbe(Probe { index: 0, canonical: 0, mode: Acquire, remaining_opportunities: 3, route: SharedRoute, previous: false })\nProbe(Probe { index: 1, canonical: 1, mode: Acquire, remaining_opportunities: 2, route: SharedRoute, previous: false }) outcome=Ok(TimedOut) silence=TimedOut { needed: 1 }\nProbe(Probe { index: 2, canonical: 2, mode: Acquire, remaining_opportunities: 1, route: SharedRoute, previous: false }) outcome=Ok(Shed) silence=Shed\nDone(Err(Unavailable)) outcome=Ok(Probe(Overloaded)) notes=0x200\nv5 waits=0 handoff=[]"),
         // Rank 0 answers an owner's delegation that its own acquisition failed.
         ("rank 0 failed", false, production, then(owner_walk(1), &[answer(ResponseKind::Unavailable)]), "Rank { ranking: Current, version: None }\nRank { ranking: Previous, version: Some(4) }\nHints\nProbe(Probe { index: 0, canonical: 0, mode: Acquire, remaining_opportunities: 2, route: FundedRoute, previous: false })\nRank { ranking: Authority, version: Some(5) } outcome=Ok(Failed) silence=Answered rank0=Failed rank0_probe\nv5 waits=0 handoff=[]"),
@@ -1500,7 +1153,7 @@ fn fills() {
     ];
     let mut wrong = String::new();
     for (name, hedge, features, events, expected) in rows {
-        let actual = script(&mut fill(hedge, features), &mut budget(8, 16), &events);
+        let actual = script(&mut fill(hedge, features), &mut budget(8), &events);
         if actual != expected {
             writeln!(wrong, "            // {name}\n            {actual:?},").unwrap();
         }
@@ -1510,7 +1163,7 @@ fn fills() {
     let mut f = fill(false, production);
     script(
         &mut f,
-        &mut budget(8, 16),
+        &mut budget(8),
         &[
             START,
             Event::Ranked(Ok(owners(5, Some(0)))),
@@ -1527,7 +1180,7 @@ fn fills() {
 #[test]
 #[should_panic(expected = "out of order")]
 fn fill_origin_without_a_request_panics() {
-    fill(false, true).on(Event::Origin(Ok(())), &mut budget(8, 16), Instant::now());
+    fill(false, true).on(Event::Origin(Ok(())), &mut budget(8), Instant::now());
 }
 
 /// A delegated rank 0 holds only its origin credit, yet asks every previous owner on its own grant
@@ -1542,12 +1195,12 @@ fn fill_rank0_asks_previous_owners_on_grants() {
             Event::Ranked(Ok(Ranked::new(4, previous, None))),
             NO_HINTS,
         ];
-        let trace = script(&mut f, &mut budget(1, 8), &events);
+        let trace = script(&mut f, &mut budget(1), &events);
         let kinds: Vec<TargetKind> = (0..f.handoff.len()).map(|i| f.target_kind(i)).collect();
         events.clear();
         events.push(Event::BatchDone { copy });
         let after = if trace.contains("Batch") {
-            script(&mut f, &mut budget(1, 8), &events)
+            script(&mut f, &mut budget(1), &events)
         } else {
             String::new()
         };
@@ -1570,7 +1223,7 @@ fn fill_rank0_asks_previous_owners_on_grants() {
     assert!(kinds.is_empty());
 }
 
-/// Repeated relay overloads on rank 1's route to rank 0 feed the page's rank 0 watch entry:
+/// Repeated transport overloads on rank 1's route to rank 0 feed the page's rank 0 watch entry:
 /// origin is withheld while rank 0 may be fetching, then used once the watch says `Overdue`.
 #[test]
 fn rank0_route_overloads_advance_the_watch_to_origin() {
@@ -1584,7 +1237,7 @@ fn rank0_route_overloads_advance_the_watch_to_origin() {
         let now = start + Duration::from_secs(4) * step;
         let state = watch.state(&page, &rank0, now);
         let mut f = fill(false, true);
-        let mut b = budget(8, 32);
+        let mut b = budget(8);
         let mut note = None;
         let mut origin = false;
         for event in [
@@ -1654,7 +1307,7 @@ fn rank0_overloads_never_reach_origin_while_rank0_answers() {
         let state = watch.state(&page, &rank0, now);
         assert_ne!(state, Rank0State::Overdue, "overdue at step {step}");
         let mut f = fill(false, true);
-        let mut b = budget(8, 32);
+        let mut b = budget(8);
         for event in [
             START,
             Event::Ranked(Ok(owners(5, Some(1)))),
@@ -1689,7 +1342,7 @@ fn rank0_overloads_never_reach_origin_while_rank0_answers() {
     let state = watch.state(&page, &rank0, now);
     assert_eq!(state, Rank0State::Overdue);
     let mut f = fill(false, true);
-    let mut b = budget(8, 32);
+    let mut b = budget(8);
     let mut origin = false;
     for event in [
         START,
@@ -1754,7 +1407,7 @@ fn origin_walks_report_why_they_had_authority() {
     ];
     for (cfg, script, expected) in cases {
         let mut walk = CandidateWalk::new(cfg);
-        let mut b = budget(8, 32);
+        let mut b = budget(8);
         let mut outcomes = script.iter().copied();
         let (_, end) = drive(&mut walk, &mut b, |_, _| outcomes.next().unwrap_or(MISS));
         let reason = matches!(end, End::Origin { .. }).then(|| walk.origin_reason());
@@ -1762,7 +1415,7 @@ fn origin_walks_report_why_they_had_authority() {
     }
     // A rank 2 owner reports rank 0's answer, not a later predecessor's.
     let mut walk = CandidateWalk::new(owner(2));
-    let mut b = budget(8, 32);
+    let mut b = budget(8);
     let mut outcomes = [SHED, MISS].into_iter();
     let (_, end) = drive(&mut walk, &mut b, |_, _| outcomes.next().unwrap());
     assert!(matches!(end, End::Origin { rank: 2, .. }), "{end:?}");
@@ -1785,89 +1438,11 @@ fn origin_walks_report_why_they_had_authority() {
     assert_eq!(labels.len(), 9);
 }
 
-/// An unsigned `Overloaded` (a relay's, or a holder's that shed the request before verifying
-/// it) asks the overflow helper next, as a signed shed does: the owner is behind a busy hop, and
-/// the helper is the way around it. A signed `Unavailable` does not.
-#[test]
-fn an_unsigned_overload_asks_the_helper_next() {
-    use crate::read::{PAGE_ATTEMPTS, PAGE_LINKS};
-    for (first, helper) in [
-        (SHED, true),
-        (OVL, true),
-        (T_OVL, true),
-        (UNR, false),
-        (MISS, false),
-    ] {
-        let mut walk = CandidateWalk::new(WalkConfig {
-            helper: true,
-            ..reader(3)
-        });
-        let mut b = budget(PAGE_ATTEMPTS, PAGE_LINKS);
-        let mut probed = Vec::new();
-        while let Ok(Step::Probe(probe)) = walk.next(&mut b) {
-            let deadline = b.deadline();
-            let request = walk.request_budget(&mut b);
-            plan(request, deadline, &probe).unwrap();
-            probed.push(probe.canonical);
-            let outcome = if probe.canonical == 0 { first } else { MISS };
-            if walk.complete(&mut b, outcome).unwrap().is_some() || probed.len() == 2 {
-                break;
-            }
-        }
-        assert_eq!(probed[0], 0, "{first:?}");
-        assert_eq!(probed.get(1) == Some(&3), helper, "{first:?} {probed:?}");
-    }
-}
-
-/// A page read whose rank 0 sheds it asks its overflow helper on the helper's own grant: a helper
-/// failing at once (often a reader failing the same way) still leaves every remaining owner
-/// probed, never ending `HopBudgetExhausted` or `Unavailable` before them.
-#[test]
-fn a_failed_helper_detour_leaves_every_remaining_owner_funded() {
-    use crate::read::{PAGE_ATTEMPTS, PAGE_LINKS};
-    for helper_outcome in [FAILED, UNR, T_UNR, OVL, T_OVL, TIMEOUT, MISS, SHED] {
-        let mut walk = CandidateWalk::new(WalkConfig {
-            helper: true,
-            ..reader(3)
-        });
-        let mut b = budget(PAGE_ATTEMPTS, PAGE_LINKS);
-        let mut probed = Vec::new();
-        let end = loop {
-            let probe = match walk.next(&mut b) {
-                Ok(Step::Probe(probe)) => probe,
-                Ok(Step::End(end)) => break Ok(end),
-                Ok(Step::Granted(_)) => panic!("no granted probes"),
-                Err(e) => break Err(e),
-            };
-            let deadline = b.deadline();
-            let request = walk.request_budget(&mut b);
-            if let Err(e) = plan(request, deadline, &probe) {
-                break Err(e);
-            }
-            probed.push(probe.canonical);
-            let outcome = match probe.canonical {
-                0 => SHED,
-                3 => helper_outcome,
-                _ => MISS,
-            };
-            if let Some(end) = walk.complete(&mut b, outcome).unwrap() {
-                break Ok(end);
-            }
-        };
-        assert_eq!(probed, [0, 3, 1, 2], "{helper_outcome:?} {end:?}");
-        assert_eq!(
-            end,
-            Ok(End::Exhausted { funding: false }),
-            "{helper_outcome:?}"
-        );
-    }
-}
-
 /// Drive a reader fill over owners 10, 11, 12, answering every probe with
 /// `replies` in turn (the last repeats), until it is done.
 fn reader_done(replies: &[Event<'static>]) -> Action {
     let mut f = fill(false, true);
-    let mut b = budget(64, 64);
+    let mut b = budget(64);
     let mut action = f.on(START, &mut b, Instant::now()).0;
     action = match action {
         Action::Rank { .. } => {
@@ -1917,18 +1492,18 @@ fn local_admission_saturation_is_overloaded_not_unavailable() {
 #[test]
 fn owners_that_only_shed_are_overloaded_not_unavailable() {
     let shed = answer(ResponseKind::Overloaded);
-    let relay = Event::Reply(Reply::Answer {
+    let overload = Event::Reply(Reply::Answer {
         kind: ResponseKind::Overloaded,
         signed: false,
     });
     let full = answer(ResponseKind::FlightFull);
-    // Every owner shed or had a full flight, or a relay refused for load, mixed with local
+    // Every owner shed or had a full flight, or a transport refused for load, mixed with local
     // refusals: busy.
     for replies in [
         &[shed.clone()][..],
-        std::slice::from_ref(&relay),
+        std::slice::from_ref(&overload),
         std::slice::from_ref(&full),
-        &[shed.clone(), LOCAL_BUSY, relay.clone(), full.clone()],
+        &[shed.clone(), LOCAL_BUSY, overload.clone(), full.clone()],
     ] {
         assert_eq!(
             format!("{:?}", reader_done(replies)),

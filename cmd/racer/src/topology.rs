@@ -15,7 +15,6 @@ use racer_wire::control::NodeId;
 use racer_wire::control::RailMapping;
 use sha2::Digest;
 use sha2::Sha256;
-use std::future::Future;
 use std::num::NonZeroU32;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -23,7 +22,7 @@ use std::time::Duration;
 use std::time::Instant;
 
 pub use ::topology::RDMA_PEERS;
-pub use ::topology::{Maintenance, SLOT_COUNT};
+pub use ::topology::SLOT_COUNT;
 
 // Application wire/hash schemas are independent of the topology implementation.
 pub(crate) use ::topology::hash::{finish as hash_finish, named_domain as hash_domain};
@@ -279,8 +278,6 @@ struct PoolView {
 /// The pool a cache uses: who owns its pages.
 #[derive(Clone, Copy)]
 pub(crate) struct CachePool<'a> {
-    /// Pool ID bytes; selects the per-pool placement cache.
-    pub(crate) id: &'a [u8],
     /// Placement membership: positions index its own members.
     pub(crate) members: &'a ::topology::Membership<Member>,
 }
@@ -431,8 +428,8 @@ impl Membership {
             let placement = match selected {
                 None => None,
                 Some(selected) => {
-                    // Chain to the same pool's previous placement members, so
-                    // placement maintenance warms its demanded slots.
+                    // Chain to the same pool's previous placement members so
+                    // lineage keeps arrival generations.
                     let previous = old.map(|old| {
                         old.pools
                             .iter()
@@ -497,21 +494,12 @@ impl Membership {
     pub(crate) fn cache_pool(&self, cache: &racer_wire::control::CacheId) -> CachePool<'_> {
         match self.cache_pools.get(cache).map(|&i| &self.pools[i]) {
             Some(view) => CachePool {
-                id: &view.id,
                 members: view.placement.as_ref().unwrap_or(&self.inner),
             },
             None => CachePool {
-                id: racer_wire::control::PoolId::DEFAULT.as_bytes(),
                 members: &self.inner,
             },
         }
-    }
-
-    /// Placement pools in publication order: ID and placement members.
-    fn placement_pools(&self) -> impl Iterator<Item = (&[u8], &::topology::Membership<Member>)> {
-        self.pools
-            .iter()
-            .map(|view| (&*view.id, view.placement.as_ref().unwrap_or(&self.inner)))
     }
 
     /// Whether `node` is a member of `cache`'s pool: it stores, serves, and
@@ -591,24 +579,8 @@ fn valid_identity(value: &str) -> bool {
 // Canonical slot encoding, placement, authenticated routing, and cancellation.
 // Graph/search/weighted selection live in the runtime-independent topology crate.
 
-/// Crate structural allocation estimate per cached ranking.
-pub const RANKING_BYTES: usize = ::topology::Placement::ENTRY_BYTES;
-
-/// Per-worker placement: one ranking cache per pool, with the memory budget
-/// split evenly between the pools of the newest membership. A page is ranked
-/// over its cache's pool members only.
-pub struct Placement {
-    capacity: usize,
-    pools: std::cell::RefCell<PoolPlacements>,
-}
-
-/// Ranking caches by pool ID, sized for the newest membership seen.
-#[derive(Default)]
-struct PoolPlacements {
-    version: u64,
-    split: usize,
-    by_pool: Vec<(Box<[u8]>, Rc<::topology::Placement>)>,
-}
+/// Per-worker placement: ranks every lookup on demand over the cache's pool.
+pub struct Placement;
 
 #[derive(Clone, Debug)]
 pub struct Candidates {
@@ -648,46 +620,12 @@ fn placement_error(error: ::topology::Error) -> Error {
 }
 
 impl Placement {
-    pub fn new(capacity: usize) -> Self {
-        Self {
-            capacity,
-            pools: Default::default(),
-        }
+    pub fn new(_capacity: usize) -> Self {
+        Self
     }
 
-    pub fn with_memory_budget(bytes: usize) -> Self {
-        Self::new(bytes / RANKING_BYTES)
-    }
-
-    /// The ranking cache of pool `id`. A newer membership resizes the split
-    /// when its pool count changes and drops caches of pools it no longer has.
-    fn pool(&self, membership: &Membership, id: &[u8]) -> Rc<::topology::Placement> {
-        let mut pools = self.pools.borrow_mut();
-        if pools.split == 0 || membership.version.0 > pools.version {
-            let split = membership.pools.len().max(1);
-            if split != pools.split {
-                pools.by_pool.clear();
-                pools.split = split;
-            } else {
-                // Caches no pool lists use the default pool's ID.
-                pools.by_pool.retain(|(pool, _)| {
-                    **pool == *racer_wire::control::PoolId::DEFAULT.as_bytes()
-                        || membership.pools.iter().any(|view| view.id == *pool)
-                });
-            }
-            pools.version = pools.version.max(membership.version.0);
-        }
-        if let Some((_, placement)) = pools.by_pool.iter().find(|(pool, _)| **pool == *id) {
-            return placement.clone();
-        }
-        let capacity = if self.capacity == 0 {
-            0
-        } else {
-            (self.capacity / pools.split).max(1)
-        };
-        let placement = Rc::new(::topology::Placement::new(capacity));
-        pools.by_pool.push((id.into(), placement.clone()));
-        placement
+    fn scorer() -> ::topology::Placement {
+        ::topology::Placement::new(0)
     }
 
     pub fn rank(
@@ -699,8 +637,7 @@ impl Placement {
         let pool = membership.cache_pool(&object.cache);
         let ordered = nodes(
             pool.members,
-            self.pool(&membership, pool.id)
-                .rank(pool.members, &encoded_key(object, page)),
+            Self::scorer().rank(pool.members, &encoded_key(object, page)),
         );
         Candidates {
             membership,
@@ -708,27 +645,7 @@ impl Placement {
         }
     }
 
-    /// Cache-only retention hint. Never starts or advances a cold ranking.
-    pub fn cached(
-        &self,
-        membership: Arc<Membership>,
-        object: &ObjectId,
-        page: PageNumber,
-    ) -> Option<Candidates> {
-        let pool = membership.cache_pool(&object.cache);
-        let ordered = nodes(
-            pool.members,
-            self.pool(&membership, pool.id)
-                .cached(pool.members, &encoded_key(object, page))?,
-        );
-        Some(Candidates {
-            membership,
-            ordered,
-        })
-    }
-
-    /// Cache-only: members ranked just below the page's owners, best first,
-    /// from a complete cached ranking. Never ranks.
+    /// Members ranked just below the page's owners, best first.
     pub fn demoted(
         &self,
         membership: &Membership,
@@ -738,9 +655,7 @@ impl Placement {
         let pool = membership.cache_pool(&object.cache);
         nodes(
             pool.members,
-            self.pool(membership, pool.id)
-                .demoted(pool.members, &encoded_key(object, page))
-                .unwrap_or_default(),
+            Self::scorer().demoted(pool.members, &encoded_key(object, page)),
         )
     }
 
@@ -752,34 +667,12 @@ impl Placement {
         node: &NodeId,
     ) -> bool {
         let pool = membership.cache_pool(&object.cache);
-        self.pool(membership, pool.id)
-            .is_owner(pool.members, &encoded_key(object, page), |index| {
-                &pool.members.members()[index].node == node
-            })
-    }
-
-    /// One bounded resident refresh turn: at most 256 scores and 64 CLOCK visits.
-    pub fn refresh(
-        &self,
-        membership: Arc<Membership>,
-        object: &ObjectId,
-        page: PageNumber,
-    ) -> Option<Candidates> {
-        let pool = membership.cache_pool(&object.cache);
-        let ordered = nodes(
-            pool.members,
-            self.pool(&membership, pool.id)
-                .refresh(pool.members, &encoded_key(object, page))?,
-        );
-        Some(Candidates {
-            membership,
-            ordered,
+        Self::scorer().is_owner(pool.members, &encoded_key(object, page), |index| {
+            &pool.members.members()[index].node == node
         })
     }
 
-    /// Reactor-friendly cold ranking. Concurrent requests for a resident slot
-    /// share progress; each poll hashes at most 256 members, with no held borrow
-    /// across the yield. Dropped operations release their active-cache admission.
+    /// Rank synchronously with the same on-demand scorer.
     #[cfg(test)]
     pub fn rank_async<'a>(
         &'a self,
@@ -803,54 +696,19 @@ impl Placement {
             if let Some(scope) = scope {
                 scope.check()?;
             }
-            let cancellation = scope
-                .map(|scope| scope.cancellation.subscribe())
-                .transpose()?;
             let pool = membership.cache_pool(&cache);
-            let placement = self.pool(&membership, pool.id);
-            let mut ranking = std::pin::pin!(placement.rank_async(pool.members, &key));
-            let ranked = std::future::poll_fn(|cx| {
-                if let Some(scope) = scope {
-                    if let Some(cancellation) = &cancellation {
-                        cancellation.register(cx.waker());
-                    }
-                    scope.check()?;
-                }
-                let result = ranking
-                    .as_mut()
-                    .poll(cx)
-                    .map(|result| result.map_err(placement_error));
-                if let Some(scope) = scope {
-                    scope.check()?;
-                }
-                result
-            })
-            .await?;
+            let ranked = Self::scorer()
+                .rank_async(pool.members, &key)
+                .await
+                .map_err(placement_error)?;
+            if let Some(scope) = scope {
+                scope.check()?;
+            }
             Ok(Candidates {
                 ordered: nodes(pool.members, ranked),
                 membership: membership.clone(),
             })
         })
-    }
-
-    /// Warm only already-demanded predecessor slots, one pool at a time.
-    /// Each turn hashes at most one cold quantum or visits one retained key
-    /// per pool, with no full-cache sweep.
-    pub fn maintain(
-        &self,
-        membership: &std::sync::Arc<crate::topology::Membership>,
-    ) -> Maintenance {
-        let mut result = Maintenance::Idle;
-        for (id, members) in membership.placement_pools() {
-            match self.pool(membership, id).maintain(members) {
-                Maintenance::Progress => result = Maintenance::Progress,
-                Maintenance::Blocked if result == Maintenance::Idle => {
-                    result = Maintenance::Blocked;
-                }
-                _ => {}
-            }
-        }
-        result
     }
 }
 
@@ -1413,7 +1271,6 @@ pub(crate) mod tests {
             let ranked = placement.rank(membership.clone(), &object(NARROW, 1), PageNumber(0));
             assert!(ranked.ordered.is_empty());
             assert!(!membership.serves(&cache(NARROW), &member(0, 4).node));
-            assert_eq!(placement.maintain(&membership), Maintenance::Idle);
         }
 
         #[test]
@@ -1747,7 +1604,6 @@ pub(crate) mod tests {
     pub(crate) mod routing_tests {
         use super::*;
         use crate::topology::Membership;
-        use crate::topology::scored_members;
         use crate::topology::tests::fixtures::member;
         use crate::topology::tests::fixtures::membership;
         use crate::topology::tests::fixtures::object;
@@ -1853,14 +1709,11 @@ pub(crate) mod tests {
         }
 
         #[test]
-        fn incremental_demand_maintenance_matches_cold_oracle_under_churn() {
-            let placement = Placement::with_memory_budget(512 * RANKING_BYTES);
+        fn on_demand_ranking_matches_a_fresh_scorer_under_churn() {
+            let placement = Placement::new(0);
             let oracle = Placement::new(0);
             let mut old = membership(80);
             for generation in 2..42 {
-                for page in 0..40 {
-                    placement.rank(old.clone(), &object(), PageNumber(page));
-                }
                 let mut members = old.members().to_vec();
                 members.remove(generation as usize % members.len());
                 members.push(member(100 + generation as usize, 4));
@@ -1886,112 +1739,68 @@ pub(crate) mod tests {
             }
         }
 
+        /// Owners of a fixed set of pages over 256 members with mixed shares,
+        /// pinned to the scores this implementation produces. Any change to
+        /// placement hashing, scoring, or tie-breaking moves pages between
+        /// owners and must fail here.
         #[test]
-        fn endpoint_epoch_reuses_completed_rank_and_returns_current_routing() {
-            use std::task::Poll;
-            let placement = Placement::with_memory_budget(RANKING_BYTES);
-            let old = membership(100_000);
-            let expected = placement.rank(old.clone(), &object(), PageNumber(0));
-            let mut nodes = old.members().to_vec();
-            for node in &mut nodes {
-                node.peer_endpoint = "[::1]:9090".into();
-                node.rails.clear();
-            }
-            let current = Arc::new(
-                Membership::validate_with_pools(MembershipVersion(2), nodes, vec![], None).unwrap(),
+        fn placement_scores_are_pinned_for_a_full_pool() {
+            use sha2::Digest;
+            let members = Arc::new(
+                Membership::validate(
+                    MembershipVersion(1),
+                    (0..256)
+                        .map(|i| crate::topology::tests::fixtures::member(i, [1, 2, 4, 7][i % 4]))
+                        .collect(),
+                )
+                .unwrap(),
             );
-            assert_eq!(old.placement_identity(), current.placement_identity());
-            let mut future = placement.rank_async(current.clone(), &object(), PageNumber(0));
-            let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
-            let before = scored_members();
-            let Poll::Ready(Ok(actual)) = future.as_mut().poll(&mut cx) else {
-                panic!("endpoint-only change must not perform another cold ranking");
-            };
-            assert_eq!(actual.ordered, expected.ordered);
-            assert!(Arc::ptr_eq(&actual.membership, &current));
-            assert_eq!(scored_members(), before);
-            drop(old);
-            drop(expected);
-            placement.rank(current, &object(), PageNumber(0));
-            assert_eq!(scored_members(), before);
+            let placement = Placement::new(0);
+            let mut digest = sha2::Sha256::new();
+            let mut first = Vec::new();
+            for page in 0..512u64 {
+                let ordered = placement
+                    .rank(members.clone(), &object(), PageNumber(page))
+                    .ordered;
+                assert_eq!(ordered.len(), 3);
+                for node in &ordered {
+                    let position = members.position(node).unwrap() as u32;
+                    digest.update(position.to_be_bytes());
+                    if page < 4 {
+                        first.push(position);
+                    }
+                }
+            }
+            let digest: [u8; 32] = digest.finalize().into();
+            assert_eq!(first, PINNED_FIRST);
+            assert_eq!(hex(&digest), PINNED_DIGEST);
+        }
+        const PINNED_FIRST: [u32; 12] = [59, 114, 248, 173, 87, 35, 223, 78, 57, 193, 155, 27];
+        const PINNED_DIGEST: &str =
+            "cacd7ca0b53a81fa9d92db85a6415ed8613452f841f6568ce01d693d00543846";
+        fn hex(bytes: &[u8]) -> String {
+            bytes.iter().map(|b| format!("{b:02x}")).collect()
         }
 
         #[test]
-        fn scoped_cold_rank_cancels_between_bounded_quanta() {
+        fn scoped_rank_checks_cancellation() {
             use crate::model::RequestId;
             use crate::runtime::RequestScope;
-            use std::task::Poll;
-            let placement = Placement::with_memory_budget(4 * RANKING_BYTES);
-            let members = membership(100_000);
+            let placement = Placement::new(0);
+            let members = membership(256);
             let scope = RequestScope::host(
                 RequestId([1; 16]),
                 racer_io::Clock::host().now() + std::time::Duration::from_secs(30),
             )
             .unwrap();
-            let mut future = placement.rank_scoped(members, &object(), PageNumber(0), Some(&scope));
-            let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
-            let before = scored_members();
-            assert!(future.as_mut().poll(&mut cx).is_pending());
             scope.cancel().unwrap();
-            assert!(matches!(
-                future.as_mut().poll(&mut cx),
-                Poll::Ready(Err(Error::Canceled))
+            let result = futures::executor::block_on(placement.rank_scoped(
+                members,
+                &object(),
+                PageNumber(0),
+                Some(&scope),
             ));
-            assert_eq!(scored_members(), before, "ranking uses frozen weights");
-        }
-
-        #[test]
-        fn cooperative_coalescing_bounded_cache_and_cancellation() {
-            use std::task::Context;
-            let placement = Placement::new(1);
-            let members = membership(100_000);
-            let mut first = placement.rank_async(members.clone(), &object(), PageNumber(0));
-            let mut second = placement.rank_async(members.clone(), &object(), PageNumber(0));
-            let mut cx = Context::from_waker(futures::task::noop_waker_ref());
-            let before = scored_members();
-            assert!(first.as_mut().poll(&mut cx).is_pending());
-            assert!(second.as_mut().poll(&mut cx).is_pending());
-            assert_eq!(scored_members(), before, "ranking uses frozen weights");
-            assert_eq!(
-                futures::executor::block_on(placement.rank_async(
-                    members.clone(),
-                    &object(),
-                    PageNumber(1)
-                ))
-                .unwrap_err(),
-                Error::Overloaded
-            );
-            // Synchronous callers can complete uncached despite pinned entries.
-            assert_eq!(
-                placement
-                    .rank(members.clone(), &object(), PageNumber(1))
-                    .ordered,
-                Placement::new(0)
-                    .rank(members.clone(), &object(), PageNumber(1))
-                    .ordered
-            );
-            drop(first);
-            let ranked = futures::executor::block_on(second).unwrap();
-            assert_eq!(
-                ranked.ordered,
-                placement
-                    .rank(members.clone(), &object(), PageNumber(0))
-                    .ordered
-            );
-            placement.rank(members.clone(), &object(), PageNumber(1));
-            let before = scored_members();
-            placement.rank(members.clone(), &object(), PageNumber(1));
-            assert_eq!(scored_members(), before);
-            assert_eq!(Arc::strong_count(&members), 2); // caller and returned Candidates only
-            let uncached = Placement::new(0);
-            uncached.rank(members.clone(), &object(), PageNumber(0));
-            let before = scored_members();
-            uncached.rank(members, &object(), PageNumber(0));
-            assert_eq!(
-                scored_members(),
-                before,
-                "uncached ranking uses frozen weights"
-            );
+            assert!(matches!(result, Err(Error::Canceled)));
         }
     }
 
@@ -2042,7 +1851,7 @@ pub(crate) mod tests {
             paths.shortest_probe(members.clone(), source, request, ping)
         }
         /// Every route is the direct link. A blocked link fails at once and is
-        /// never relayed around, whatever the link budget.
+        /// never relayed around.
         #[test]
         fn routes_are_direct_and_never_relayed() {
             let env = racer_io::Env::host();

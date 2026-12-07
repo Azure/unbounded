@@ -797,7 +797,7 @@ mod destination_disconnect {
                 metadata: None,
                 authorization: None,
             };
-            let mut budget = AcquisitionBudget::new(independent.deadline.0, 3, 8);
+            let mut budget = AcquisitionBudget::new(independent.deadline.0, 3);
             let JoinedFlight::Waiter(mut supplier) = flights
                 .join(page.clone(), membership, &origin, &independent, &mut budget)
                 .unwrap()
@@ -2184,10 +2184,6 @@ mod subscriptions {
                 break result.unwrap();
             }
         };
-        assert!(
-            polls > 20_000,
-            "must actually traverse large cold membership"
-        );
         assert_eq!(
             scored_members() - start,
             0,
@@ -2200,7 +2196,7 @@ mod subscriptions {
                 .response(),
             PeerResponse::Unavailable
         ));
-        // Persistent cache avoids another full membership traversal for later updates.
+        // A later update ranks the same membership on demand.
         drop(work);
         let mut request = subscribe(&env, &admission, 73, 0, FetchMode::Acquire);
         request.origin.scope = resume_scope.clone();

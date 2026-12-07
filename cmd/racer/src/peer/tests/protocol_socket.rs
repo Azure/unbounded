@@ -1213,7 +1213,7 @@ mod established_sessions {
 /// least half of all bodies it writes, serves other pool members until the
 /// exempt cap and then answers a signed `Overloaded` without calling the page
 /// service. Every pool is one full mesh, so every requester counts as the
-/// owner's column mate.
+/// owner's pool mate.
 #[test]
 fn hot_page_owner_serves_requesters_up_to_the_exempt_cap() {
     let env = racer_io::Env::host();
@@ -1263,7 +1263,7 @@ fn hot_page_shedding(env: &racer_io::Env, mate: bool) {
     )));
     // 80 members, so the pool has several columns. The requester is the
     // first neighbor of C past A, B, and C that is in C's column exactly
-    // when `mate` (column mates are never shed).
+    // when `mate` (pool mates are never shed).
     let nodes: Vec<String> = [A, B, C]
         .iter()
         .map(|n| (*n).to_owned())
@@ -1391,7 +1391,7 @@ fn hot_page_shedding(env: &racer_io::Env, mate: bool) {
     drop(held);
     assert_eq!(server.streaming(&page_id(shed_page)), (0, 0));
     // At the threshold a non-owner outside C's column is shed unserved, and
-    // a column mate is served.
+    // a pool mate is served.
     let held = server.hold_streaming(&page_id(shed_page), hot);
     assert_eq!(server.streaming(&page_id(shed_page)), (hot, hot));
     assert_eq!(ask(shed_page), !mate);
@@ -1407,7 +1407,7 @@ fn hot_page_shedding(env: &racer_io::Env, mate: bool) {
     assert!(!ask(foreign_page));
     assert_eq!(calls.get(), served + 2);
     drop(held);
-    // Past the exempt cap a column mate is shed too, so the column cannot pile onto C.
+    // Past the exempt cap a pool mate is shed too, so the pool cannot pile onto C.
     let cap = racer_core::read::budget::hot_page_exempt_bodies(hot);
     let held = server.hold_streaming(&page_id(shed_page), cap - 1);
     assert_eq!(ask(shed_page), !mate);

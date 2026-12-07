@@ -82,7 +82,7 @@ impl From<&crate::pressure::MemorySample> for ProcessMemory {
 }
 
 /// Snake-case `class` label values for every admission class, in index order.
-const ADMISSION_CLASSES: [(crate::admission::ResourceClass, &str); 16] = {
+const ADMISSION_CLASSES: [(crate::admission::ResourceClass, &str); 15] = {
     use crate::admission::ResourceClass as C;
     [
         (C::Plaintext, "plaintext"),
@@ -94,7 +94,6 @@ const ADMISSION_CLASSES: [(crate::admission::ResourceClass, &str); 16] = {
         (C::Waiter, "waiter"),
         (C::Connection, "connection"),
         (C::ControlProgress, "control_progress"),
-        (C::Relay, "relay"),
         (C::IngressConnection, "ingress_connection"),
         (C::OutboundConnection, "outbound_connection"),
         (C::ControlConnection, "control_connection"),
@@ -1060,11 +1059,9 @@ impl Metrics {
         // Quota labels use runtime worker IDs. Read the authority's actual charge,
         // including pooled ciphertext capacity, without sampling on worker polls.
         // A stalled worker therefore remains observable from another worker.
-        const QUOTAS: crate::telemetry::primitives::metrics::LabeledGauges<4> =
+        const QUOTAS: crate::telemetry::primitives::metrics::LabeledGauges<2> =
             crate::telemetry::primitives::metrics::LabeledGauges::new(
                 [
-                    "racer_worker_relay_used",
-                    "racer_worker_relay_limit",
                     "racer_worker_ciphertext_used_bytes",
                     "racer_worker_ciphertext_limit_bytes",
                 ],
@@ -1074,10 +1071,6 @@ impl Metrics {
             QUOTAS.write_types(out)?;
             for shard in self.admission.iter() {
                 if let Some((worker, usage)) = shard.get() {
-                    let (relay_used, relay_limit) = (
-                        usage.used(crate::admission::ResourceClass::Relay),
-                        usage.limit(crate::admission::ResourceClass::Relay),
-                    );
                     let (ciphertext_used, ciphertext_limit) = (
                         usage.used(crate::admission::ResourceClass::Ciphertext),
                         usage.limit(crate::admission::ResourceClass::Ciphertext),
@@ -1085,8 +1078,7 @@ impl Metrics {
                     QUOTAS.write_sample(
                         out,
                         u64::from(worker.0),
-                        [relay_used, relay_limit, ciphertext_used, ciphertext_limit]
-                            .map(|value| value as u64),
+                        [ciphertext_used, ciphertext_limit].map(|value| value as u64),
                     )?;
                 }
             }
@@ -1562,13 +1554,10 @@ mod tests {
                 workers[1].write_prometheus(&mut output).unwrap();
                 output
             };
-            let relay_limit = admission.limit(ResourceClass::Relay);
             let ciphertext_limit = admission.limit(ResourceClass::Ciphertext);
             let idle = scrape();
             for worker in [7, 19] {
                 for (name, value) in [
-                    ("relay_used", 0),
-                    ("relay_limit", relay_limit),
                     ("ciphertext_used_bytes", 0),
                     ("ciphertext_limit_bytes", ciphertext_limit),
                 ] {
@@ -1577,26 +1566,17 @@ mod tests {
                     )));
                 }
             }
-            let relay = admission
-                .reserve(None, ResourceClass::Relay, relay_limit)
-                .unwrap();
             let mut ciphertext = admission
                 .reserve(None, ResourceClass::Ciphertext, ciphertext_limit)
                 .unwrap();
             let full = scrape();
-            for (name, value) in [
-                ("relay_used", relay_limit),
-                ("ciphertext_used_bytes", ciphertext_limit),
-            ] {
-                assert!(full.contains(&format!("racer_worker_{name}{{worker=\"7\"}} {value}\n")));
-                assert!(full.contains(&format!("racer_worker_{name}{{worker=\"19\"}} 0\n")));
-            }
-            for class in [ResourceClass::Relay, ResourceClass::Ciphertext] {
-                assert!(matches!(
-                    admission.reserve(None, class, 1),
-                    Err(flow_control::Error::Overloaded)
-                ));
-            }
+            let (name, value) = ("ciphertext_used_bytes", ciphertext_limit);
+            assert!(full.contains(&format!("racer_worker_{name}{{worker=\"7\"}} {value}\n")));
+            assert!(full.contains(&format!("racer_worker_{name}{{worker=\"19\"}} 0\n")));
+            assert!(matches!(
+                admission.reserve(None, ResourceClass::Ciphertext, 1),
+                Err(flow_control::Error::Overloaded)
+            ));
             assert_eq!(scrape(), full, "rejection must not change quota gauges");
             let split = ciphertext.split(8).unwrap();
             assert_eq!(scrape(), full, "splitting retains the total charge");
@@ -1606,9 +1586,7 @@ mod tests {
             admission.stop();
             drop(admission);
             assert!(scrape().contains("racer_worker_ciphertext_used_bytes{worker=\"7\"} 16\n"));
-            std::thread::spawn(move || drop((relay, ciphertext)))
-                .join()
-                .unwrap();
+            std::thread::spawn(move || drop(ciphertext)).join().unwrap();
             assert_eq!(
                 scrape(),
                 idle,
@@ -1616,17 +1594,16 @@ mod tests {
             );
             assert_eq!(
                 idle.lines()
-                    .filter(|line| line.starts_with("racer_worker_relay_")
-                        || line.starts_with("racer_worker_ciphertext_"))
+                    .filter(|line| line.starts_with("racer_worker_ciphertext_"))
                     .count(),
-                8
+                4
             );
-            // Four compatibility series per worker.
+            // Two compatibility series per worker.
             assert_eq!(
                 idle.lines()
                     .filter(|line| line.contains("{worker="))
                     .count(),
-                2 * (4 + crate::admission::CIPHERTEXT_HOLDERS.len() + 1)
+                2 * (2 + crate::admission::CIPHERTEXT_HOLDERS.len() + 1)
             );
             assert!(!idle.contains("request="));
         }
@@ -1736,7 +1713,6 @@ mod tests {
             let _ciphertext = quotas[0]
                 .reserve(None, ResourceClass::Ciphertext, 1 << 20)
                 .unwrap();
-            let _relay = quotas[1].reserve(None, ResourceClass::Relay, 1).unwrap();
             let staging = |entries, bytes, counter| flow_control::PoolStats {
                 entries,
                 bytes,
@@ -1763,12 +1739,7 @@ mod tests {
                 "# TYPE racer_admission_used gauge\n".to_string(),
                 "# TYPE racer_admission_limit gauge\n".to_string(),
                 format!("racer_admission_used{{class=\"ciphertext\"}} {ciphertext_used}\n"),
-                "racer_admission_used{class=\"relay\"} 1\n".to_string(),
                 "racer_admission_used{class=\"plaintext\"} 0\n".to_string(),
-                format!(
-                    "racer_admission_limit{{class=\"relay\"}} {}\n",
-                    sum(ResourceClass::Relay)
-                ),
                 format!(
                     "racer_admission_limit{{class=\"plaintext\"}} {}\n",
                     sum(ResourceClass::Plaintext)
@@ -1797,8 +1768,6 @@ mod tests {
                 "# TYPE racer_buffer_pool_unpooled_total counter\nracer_buffer_pool_unpooled_total 308\n"
                     .to_string(),
                 "racer_worker_buffer_pool_bytes{worker=\"3\"} 8192\n".to_string(),
-                // Compatibility series remain per worker.
-                "racer_worker_relay_used{worker=\"4\"} 1\n".to_string(),
             ] {
                 assert!(output.contains(&expected), "missing {expected:?}");
             }

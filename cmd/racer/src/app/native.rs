@@ -1407,7 +1407,6 @@ mod tests {
             config.limits = crate::sizing::scale(&config.limits, plan.pairs.len()).unwrap();
             config.limits.plaintext_bytes = NonZeroUsize::new(4 * 1024 * 1024 * 1024).unwrap();
             config.limits.ciphertext_bytes = NonZeroUsize::new(4 * 1024 * 1024 * 1024).unwrap();
-            config.limits.relay_transfers = NonZeroUsize::new(256).unwrap();
             config.limits.client_connections = NonZeroUsize::new(2048).unwrap();
             config.limits.queue_entries = NonZeroUsize::new(1024).unwrap();
             let limits = size_workers(&config.limits, &mut plan, config.enable_rdma).unwrap();
@@ -1415,7 +1414,6 @@ mod tests {
             for (partition, node) in [
                 (limits.plaintext_bytes, 4usize * 1024 * 1024 * 1024),
                 (limits.ciphertext_bytes, 4usize * 1024 * 1024 * 1024),
-                (limits.relay_transfers, 256),
                 (limits.client_connections, 2048),
                 (limits.queue_entries, 1024),
             ] {
@@ -1437,7 +1435,6 @@ mod tests {
                 result.unwrap()
             };
             assert_eq!(limits.plaintext_bytes.get(), floor);
-            assert_eq!(limits.relay_transfers.get(), 128);
             assert_eq!(plan.crypto_groups().len(), if allow_smt { 3 } else { 1 });
             assert!(
                 plan.pairs
@@ -1657,12 +1654,7 @@ mod tests {
             (limits.flights, config.limits.flights),
             (limits.queue_entries, config.limits.queue_entries),
             (limits.client_connections, config.limits.client_connections),
-            (
-                limits.placement_cache_bytes,
-                config.limits.placement_cache_bytes,
-            ),
             (limits.metadata_entries, config.limits.metadata_entries),
-            (limits.relay_transfers, config.limits.relay_transfers),
         ] {
             assert_eq!(partition.get(), node.get() / plan.pairs.len());
             assert!(partition.get() * plan.pairs.len() <= node.get());
@@ -1745,8 +1737,8 @@ mod tests {
                 config.limits.plaintext_bytes.get() / 5
             );
             // Native sizing must still honor all the existing non-native floors.
-            let relay_transfers = config.limits.relay_transfers;
-            config.limits.relay_transfers = NonZeroUsize::new(2).unwrap();
+            let metadata_entries = config.limits.metadata_entries;
+            config.limits.metadata_entries = NonZeroUsize::new(2).unwrap();
             for rdma in [false, true] {
                 if rdma && budget == 1 {
                     continue;
@@ -1758,9 +1750,9 @@ mod tests {
                 ));
                 assert_eq!(plan.pairs.len(), 5);
                 let limits = super::super::partition_limits(&config.limits, 2, rdma).unwrap();
-                assert_eq!(limits.relay_transfers.get(), 1);
+                assert_eq!(limits.metadata_entries.get(), 1);
             }
-            config.limits.relay_transfers = relay_transfers;
+            config.limits.metadata_entries = metadata_entries;
         }
     }
 

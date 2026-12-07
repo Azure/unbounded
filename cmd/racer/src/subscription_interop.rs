@@ -465,10 +465,8 @@ fn interop_limits() -> Limits {
         outbound_connections: count,
         range_window_pages: count,
         header_bytes: NonZeroUsize::new(16 * 1024).unwrap(),
-        placement_cache_bytes: count,
         retained_snapshots: count,
         metadata_entries: count,
-        relay_transfers: count,
     }
 }
 

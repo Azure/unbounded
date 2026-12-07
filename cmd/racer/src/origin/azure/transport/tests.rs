@@ -127,10 +127,8 @@ fn reactor(env: &racer_io::Env) -> Option<Rc<Reactor>> {
             outbound_connections: n,
             range_window_pages: n,
             header_bytes: NonZeroUsize::new(64 * 1024).unwrap(),
-            placement_cache_bytes: n,
             retained_snapshots: n,
             metadata_entries: n,
-            relay_transfers: n,
         }))),
         env,
     ));

@@ -1873,7 +1873,6 @@ mod tests {
                 .enumerate()
                 .map(|(index, metrics)| {
                     let mut limits = crate::test_support::cluster::config(false).limits;
-                    limits.relay_transfers = std::num::NonZeroUsize::new(usize::MAX).unwrap();
                     limits.ciphertext_bytes = std::num::NonZeroUsize::new(usize::MAX).unwrap();
                     let admission = flow_control::Quotas::new(AdmissionPolicy::new(limits));
                     metrics
@@ -1921,14 +1920,9 @@ mod tests {
             let charges: Vec<_> = admissions
                 .iter()
                 .map(|admission| {
-                    (
-                        admission
-                            .reserve(None, ResourceClass::Relay, usize::MAX)
-                            .unwrap(),
-                        admission
-                            .reserve(None, ResourceClass::Ciphertext, usize::MAX)
-                            .unwrap(),
-                    )
+                    admission
+                        .reserve(None, ResourceClass::Ciphertext, usize::MAX)
+                        .unwrap()
                 })
                 .collect();
             let telemetry = Telemetry {
@@ -1997,12 +1991,7 @@ mod tests {
                 );
                 assert!(!text.contains(&format!("{name}{{")));
             }
-            for name in [
-                "relay_used",
-                "relay_limit",
-                "ciphertext_used_bytes",
-                "ciphertext_limit_bytes",
-            ] {
+            for name in ["ciphertext_used_bytes", "ciphertext_limit_bytes"] {
                 assert!(text.contains(&format!("# TYPE racer_worker_{name} gauge\n")));
                 assert!(text.contains(&format!(
                     "racer_worker_{name}{{worker=\"65535\"}} {}\n",
@@ -2014,7 +2003,7 @@ mod tests {
                     .filter(|line| line.contains("{worker="))
                     .count(),
                 // Quotas, staging pool, ciphertext holders, and receive waiters.
-                (5 + crate::admission::CIPHERTEXT_HOLDERS.len() + 1) * 64
+                (3 + crate::admission::CIPHERTEXT_HOLDERS.len() + 1) * 64
             );
             // Streaming has no fixed body cap: several times the largest
             // catalog still scrapes completely over HTTP.

@@ -1650,7 +1650,7 @@ fn production_range_windows(env: &racer_io::Env, old_provider: bool) -> Vec<Rc<L
 fn origin_fill_preserves_ciphertext_for_memory_and_pending_candidate_copy() {
     let env = racer_io::Env::host();
     let mut f = fixture(&env);
-    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8, 8);
+    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8);
     let result = acquire(&mut f, &mut budget).unwrap();
     assert_eq!(result.plaintext.bytes(), b"abc");
     assert_eq!(f.origin.calls.get(), 1);
@@ -1706,8 +1706,8 @@ fn origin_fill_preserves_ciphertext_for_memory_and_pending_candidate_copy() {
 
 /// Acquire `f.page` twice concurrently on the same worker.
 fn acquire_pair(f: &mut Fixture) -> (Result<PageResult>, Result<PageResult>) {
-    let mut first_budget = AcquisitionBudget::new(f.scope.deadline.0, 8, 8);
-    let mut second_budget = AcquisitionBudget::new(f.scope.deadline.0, 8, 8);
+    let mut first_budget = AcquisitionBudget::new(f.scope.deadline.0, 8);
+    let mut second_budget = AcquisitionBudget::new(f.scope.deadline.0, 8);
     drive(
         futures::future::join(
             f.fill.acquire(
@@ -1733,7 +1733,7 @@ fn acquire_pair(f: &mut Fixture) -> (Result<PageResult>, Result<PageResult>) {
 
 /// Fill one page from origin, then release every plaintext owner.
 fn fill_and_release(f: &mut Fixture) -> CiphertextPage {
-    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8, 8);
+    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8);
     let result = acquire(f, &mut budget).unwrap();
     assert_eq!(result.plaintext.bytes(), b"abc");
     let ciphertext = result.ciphertext.clone();
@@ -1762,7 +1762,7 @@ fn cached_ciphertext_hit_decrypts_without_refetching() {
     let ciphertext = fill_and_release(&mut f);
     let decrypts = f.fill.metrics.count(Event::FillDecryptCount);
     let hits = f.fill.metrics.count(Event::MemoryHit);
-    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8, 8);
+    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8);
     let again = acquire(&mut f, &mut budget).unwrap();
     assert_eq!(again.plaintext.bytes(), b"abc");
     // The decrypt used the cached allocation; no origin, disk, or peer work.
@@ -1801,7 +1801,7 @@ fn concurrent_cached_ciphertext_hits_coalesce_into_one_decrypt() {
 fn live_plaintext_is_reused_without_another_decrypt() {
     let env = racer_io::Env::host();
     let mut f = fixture(&env);
-    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8, 8);
+    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8);
     let held = acquire(&mut f, &mut budget).unwrap();
     f.fill.dependencies.flights.poll_budgeted(64).unwrap();
     let decrypts = f.fill.metrics.count(Event::FillDecryptCount);
@@ -1854,7 +1854,7 @@ fn cache_ciphertext_only(
     pages: &[u64],
 ) {
     for &number in pages {
-        let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8, 8);
+        let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8);
         let page = PageId {
             version: f.page.version.clone(),
             number: PageNumber(number),

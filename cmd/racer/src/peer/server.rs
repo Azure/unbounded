@@ -407,11 +407,10 @@ impl PeerServer {
 
     /// Whether to answer a page request with `Overloaded` because this node owns the page and is
     /// already writing `hot_page_threshold()` bodies of it to other requesters, at least half of
-    /// all the bodies it is writing. The page's other owners are never shed. This node's column
-    /// mates in the page's pool (the helpers shed readers ask) are shed only past
-    /// `hot_page_exempt_bodies`, so owner fan-in for one page stays near the threshold whatever
-    /// the column size. The ranking is only computed for a
-    /// page that is already hot, and stays in this server's placement cache.
+    /// all the bodies it is writing. The page's other owners are never shed. Other members of
+    /// this node's full-mesh pool are shed only past `hot_page_exempt_bodies`, so owner fan-in
+    /// stays near the threshold. The ranking is computed on demand only for a page that is
+    /// already hot.
     fn shed_hot_page(
         &self,
         page: &crate::model::PageId,
@@ -427,7 +426,7 @@ impl PeerServer {
         let (object, number) = (&page.version.object, page.number);
         let owners = self.placement.rank(membership.clone(), object, number);
         let local = &self.network.local;
-        // Every pool is one full-mesh column, so every requester is a column mate.
+        // Every requester in a full-mesh pool is a pool mate.
         self.serve
             .borrow()
             .shed(page, &owners.ordered, local, requester, || true)
@@ -1064,7 +1063,8 @@ mod tests {
                 let entered_body = Cell::new(false);
                 let completed = Cell::new(false);
                 let work = async {
-                    let _relay = admission.reserve(None, ResourceClass::Relay, 1)?;
+                    let _reservation =
+                        admission.reserve(None, ResourceClass::DirtyCiphertext, 1)?;
                     let result = async {
                         let received = io.receive_head(downstream_connection, &exchange).await?;
                         entered_body.set(true);
@@ -1102,7 +1102,7 @@ mod tests {
                         }
                     }),
                 );
-                assert_eq!(admission.used(ResourceClass::Relay), 1);
+                assert_eq!(admission.used(ResourceClass::DirtyCiphertext), 1);
                 let start = Instant::now();
                 if cancel_parent {
                     parent.cancel().unwrap();
@@ -1120,7 +1120,7 @@ mod tests {
                     "downstream future must run through cleanup"
                 );
                 assert_eq!(reactor.in_flight(), 0, "both IO and watch must be fenced");
-                assert_eq!(admission.used(ResourceClass::Relay), 0);
+                assert_eq!(admission.used(ResourceClass::DirtyCiphertext), 0);
                 assert_eq!(parent.cancellation.is_canceled(), cancel_parent);
                 drop(work);
                 downstream

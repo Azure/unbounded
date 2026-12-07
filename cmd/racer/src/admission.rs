@@ -922,7 +922,6 @@ mod tests {
             ResourceClass::Waiter,
             ResourceClass::Connection,
             ResourceClass::ControlProgress,
-            ResourceClass::Relay,
             ResourceClass::IngressConnection,
             ResourceClass::OutboundConnection,
             ResourceClass::ControlConnection,
@@ -1369,7 +1368,6 @@ mod rules_equivalence_tests {
                 .saturating_sub(reference_limit(limits, ResourceClass::ControlConnection)),
             ResourceClass::PeerIngressConnection => limits.peer_connections.get(),
             ResourceClass::ControlProgress => limits.queue_entries.get(),
-            ResourceClass::Relay => limits.relay_transfers.get(),
             ResourceClass::Pool => limits.ciphertext_bytes.get(),
         }
     }
@@ -1469,7 +1467,6 @@ mod rules_equivalence_tests {
             flights: NonZeroUsize::MAX,
             waiters_per_flight: NonZeroUsize::MAX,
             metadata_entries: one,
-            relay_transfers: one,
             queue_entries: one,
             ..Limits::default()
         });

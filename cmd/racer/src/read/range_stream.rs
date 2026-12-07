@@ -2181,19 +2181,17 @@ pub(super) mod tests {
         assert!(directory.subscriptions.open(metadata.version).is_ok());
     }
     #[test]
-    fn client_page_progress_outlives_attempt_and_link_totals_without_refilling_retries() {
+    fn client_page_progress_outlives_attempt_totals_without_refilling_retries() {
         let deadline = Instant::now() + std::time::Duration::from_secs(60);
         let budget = PageBudget::Client { deadline };
-        // Model a healthy remote page that spends a four-link route and transfers
-        // acquisition credits to its destination. Neither spend can accumulate
-        // into a range-length limit, and unused credits cannot grow later pages.
+        // A remote page transfers acquisition credits to its destination. The
+        // spend cannot accumulate into a range-length limit, and unused credits
+        // cannot grow later pages.
         for _ in 0..100 {
             let mut page = budget.next_page(racer_io::Clock::host().now()).unwrap();
             assert_eq!(page.remaining_attempts(), 8);
-            assert_eq!(page.remaining_links(), 16);
             assert_eq!(page.begin_attempt(Instant::now(), deadline), Ok(deadline));
-            page.charge_links(4).unwrap();
-            let mut remote = page.partition(4, 4).unwrap();
+            let mut remote = page.partition(4).unwrap();
             for _ in 0..4 {
                 remote.begin_attempt(Instant::now(), deadline).unwrap();
             }
@@ -2209,11 +2207,6 @@ pub(super) mod tests {
         assert_eq!(
             page.begin_attempt(Instant::now(), deadline),
             Err(racer_core::read::Error::Unavailable)
-        );
-        page.charge_links(16).unwrap();
-        assert_eq!(
-            page.charge_links(1),
-            Err(racer_core::read::Error::HopBudgetExhausted)
         );
         assert_eq!(
             page.begin_attempt(deadline, deadline),

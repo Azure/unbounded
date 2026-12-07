@@ -736,8 +736,6 @@ fn worker_sizing_reports_specific_resource_floor() {
         "client_connections",
         "outbound_connections",
         "registered_bytes",
-        "relay_transfers",
-        "placement_cache_bytes",
     ] {
         let mut limits = base.clone();
         let value = match dimension {
@@ -749,11 +747,10 @@ fn worker_sizing_reports_specific_resource_floor() {
             "client_connections" => &mut limits.client_connections,
             "outbound_connections" => &mut limits.outbound_connections,
             "registered_bytes" => &mut limits.registered_bytes,
-            "placement_cache_bytes" => &mut limits.placement_cache_bytes,
-            _ => &mut limits.relay_transfers,
+            _ => unreachable!(),
         };
         *value = NonZeroUsize::new(1).unwrap();
-        let workers = if dimension == "relay_transfers" { 2 } else { 1 };
+        let workers = 1;
         let rdma = dimension == "registered_bytes";
         // One client connection leaves no control slot.
         let cause = if dimension == "client_connections" {
@@ -770,29 +767,6 @@ fn worker_sizing_reports_specific_resource_floor() {
             assert!(partition_limits_with_cause(&limits, workers, false).is_ok());
         }
     }
-}
-
-#[test]
-fn topology_budget_partition_preserves_bytes_and_per_worker_search_limit() {
-    let mut config = Config::from_lookup(|name| {
-        Ok(match name {
-            "RACER_CLUSTER_ID" => Some("00000000-0000-4000-8000-000000000001".into()),
-            "RACER_CONTROL_ENDPOINT" => Some("https://control.example".into()),
-            "RACER_ENABLE_RDMA" => Some("false".into()),
-            _ => None,
-        })
-    })
-    .unwrap();
-    config.limits = crate::sizing::scale(&config.limits, 2).unwrap();
-    let mut limits = config.limits;
-    limits.placement_cache_bytes = NonZeroUsize::new(2049).unwrap();
-    let partition = partition_limits(&limits, 2, false).unwrap();
-    assert_eq!(partition.placement_cache_bytes.get(), 1024);
-    limits.placement_cache_bytes = NonZeroUsize::new(2047).unwrap();
-    assert_eq!(
-        partition_limits_with_cause(&limits, 2, false).err(),
-        Some(("placement_cache_bytes", Error::InvalidConfiguration))
-    );
 }
 
 fn queue_limited_plan(planned: usize, supported: usize) -> (Limits, AffinityPlan) {
@@ -878,7 +852,6 @@ fn worker_floors_match_partition_checks() {
     node.ciphertext_bytes = size(floors.ciphertext_bytes);
     node.dirty_bytes = size(floors.dirty_bytes);
     node.request_context_bytes = size(floors.request_context_bytes);
-    node.placement_cache_bytes = size(floors.placement_cache_bytes);
     node.registered_bytes = size(floors.registered_bytes);
     node.client_connections = size(floors.client_connections);
     node.peer_connections = size(floors.peer_connections);
@@ -903,11 +876,6 @@ fn worker_floors_match_partition_checks() {
         ("request_context_bytes", {
             let mut l = node.clone();
             l.request_context_bytes = size(floors.request_context_bytes - 1);
-            l
-        }),
-        ("placement_cache_bytes", {
-            let mut l = node.clone();
-            l.placement_cache_bytes = size(floors.placement_cache_bytes - 1);
             l
         }),
         ("registered_bytes", {
@@ -1277,11 +1245,6 @@ fn assembled_worker_exports_live_quota_gauges() {
     use crate::admission::ResourceClass;
     let env = racer_io::Env::host();
     let worker = wake_test_worker(&env);
-    let relay = worker
-        .runtime
-        .admission
-        .reserve(None, ResourceClass::Relay, 1)
-        .unwrap();
     let ciphertext = worker
         .runtime
         .admission
@@ -1293,18 +1256,13 @@ fn assembled_worker_exports_live_quota_gauges() {
         .metrics
         .write_prometheus(&mut output)
         .unwrap();
-    assert!(output.contains("racer_worker_relay_used{worker=\"0\"} 1\n"));
     assert!(output.contains("racer_worker_ciphertext_used_bytes{worker=\"0\"} 17\n"));
-    for (name, class) in [
-        ("relay_limit", ResourceClass::Relay),
-        ("ciphertext_limit_bytes", ResourceClass::Ciphertext),
-    ] {
-        assert!(output.contains(&format!(
-            "racer_worker_{name}{{worker=\"0\"}} {}\n",
-            worker.runtime.admission.limit(class)
-        )));
-    }
-    drop((relay, ciphertext));
+    let (name, class) = ("ciphertext_limit_bytes", ResourceClass::Ciphertext);
+    assert!(output.contains(&format!(
+        "racer_worker_{name}{{worker=\"0\"}} {}\n",
+        worker.runtime.admission.limit(class)
+    )));
+    drop(ciphertext);
 }
 
 #[test]
@@ -1385,34 +1343,6 @@ fn application_budget_poll_preserves_cooperative_and_completion_wakes() {
     worker.poll_budgeted(&mut cx, 1).unwrap();
     assert!(worker.peer_task.is_none());
     assert!(worker.diagnostic_task.is_none());
-}
-
-#[test]
-fn placement_maintenance_retries_pressure_without_spinning_or_log_floods() {
-    use crate::topology::Maintenance;
-    let env = racer_io::Env::host();
-    let mut worker = wake_test_worker(&env);
-    let count = Arc::new(crate::test_support::WakeCounter::default());
-    let waker = std::task::Waker::from(count.clone());
-    let mut cx = Context::from_waker(&waker);
-    let now = racer_io::Clock::host().now();
-    worker.observe_placement_maintenance(Maintenance::Idle, now, &mut cx);
-    assert_eq!(count.count(), 0);
-    worker.observe_placement_maintenance(Maintenance::Progress, now, &mut cx);
-    assert_eq!(count.count(), 1);
-    worker.observe_placement_maintenance(Maintenance::Blocked, now, &mut cx);
-    assert_eq!(worker.placement_retry, now + Duration::from_millis(100));
-    assert_eq!(worker.placement_warning, Some(now));
-    worker.observe_placement_maintenance(
-        Maintenance::Blocked,
-        now + Duration::from_secs(1),
-        &mut cx,
-    );
-    assert_eq!(worker.placement_warning, Some(now));
-    assert_eq!(count.count(), 1);
-    let later = now + Duration::from_secs(60);
-    worker.observe_placement_maintenance(Maintenance::Blocked, later, &mut cx);
-    assert_eq!(worker.placement_warning, Some(later));
 }
 
 #[test]

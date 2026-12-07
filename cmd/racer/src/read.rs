@@ -84,12 +84,10 @@ pub struct Coordinator {
 /// Metadata allowance. Normal pinned client ranges admit bounded page
 /// acquisitions separately; this is not a ceiling on successful pages delivered.
 pub(crate) fn default_budget(scope: &RequestScope) -> AcquisitionBudget {
-    AcquisitionBudget::new(scope.deadline.0, 32, 96)
+    AcquisitionBudget::new(scope.deadline.0, 32)
 }
 
-/// Inherit the peer's remaining attempts without extending its deadline. An
-/// exchange is one direct link, so the destination's own walk gets the normal
-/// link allowance.
+/// Inherit the peer's remaining attempts without extending its deadline.
 pub(crate) fn inherited_budget(
     route: &crate::topology::RouteBudget,
     scope: &RequestScope,
@@ -99,8 +97,6 @@ pub(crate) fn inherited_budget(
         scope.deadline.0,
         route.deadline.0,
         route.remaining_attempts,
-        racer_core::read::budget::NORMAL_ROUTE_LINKS,
-        1,
     )
     .map_err(Error::from)
 }
@@ -225,8 +221,7 @@ impl Coordinator {
         let candidates = &self.fill.dependencies.candidates;
         let local = &candidates.node;
         let owners = || {
-            candidates.owns_cached(membership, page, local)
-                && candidates.owns_cached(membership, page, requester)
+            candidates.owns(membership, page, local) && candidates.owns(membership, page, requester)
         };
         if local == requester || !(copy_only || owners()) {
             return;

@@ -103,11 +103,6 @@ impl LocalPageService for CandidateService {
                 inherited.remaining_attempts(),
                 logical.route.remaining_attempts
             );
-            assert_eq!(
-                inherited.remaining_links(),
-                3,
-                "the final incoming link is charged exactly once"
-            );
             self.calls.set(self.calls.get() + 1);
             if let Some(local) = &self.local {
                 return local.serve_peer(request, membership, scope).await;
@@ -524,7 +519,7 @@ fn remote_candidate_with_churn(
     };
     let scope =
         RequestScope::host(RequestId([9; 16]), Instant::now() + Duration::from_secs(30)).unwrap();
-    let mut budget = AcquisitionBudget::new(scope.deadline.0, 16, 24);
+    let mut budget = AcquisitionBudget::new(scope.deadline.0, 16);
     let operation = protocol::Operation::Metadata {
         object,
         selector: if matches!(absence, Some(Absence::Pinned | Absence::CachedPin)) {
@@ -637,14 +632,6 @@ fn remote_candidate_with_churn(
                 10
             },
             "candidate sends and delegated credits remain spent"
-        );
-        assert_eq!(
-            budget.remaining_links(),
-            if matches!(absence, Some(Absence::Pinned)) {
-                12
-            } else {
-                20
-            }
         );
     }
     assert_eq!(

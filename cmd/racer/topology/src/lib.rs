@@ -77,19 +77,13 @@
 //! When membership changes, build the new one with
 //! [`Membership::new_with_predecessor`] or
 //! [`Membership::with_pools_and_predecessor`]. They reuse old pool member
-//! lists when IDs and the pool's members are the same, and help
-//! [`Placement`] update its cache cheaply.
+//! lists when IDs and the pool's members are the same.
 //!
-//! # Threads and caches
+//! # Threads and scoring
 //!
 //! A [`Membership`] can be shared across threads. [`Placement`] cannot: make
-//! one per worker thread. Async placement scoring advances incrementally
-//! across polls. Cache admission and other synchronous work do not have a
-//! fixed per-poll latency bound: placement admission may scan the whole cache
-//! before scoring starts.
-//!
-//! Every cache has a size limit. Byte counts are estimates, not hard memory
-//! limits.
+//! one per worker thread. Placement scores each key on demand over at most
+//! [`FULL_MESH_MAX`] members and keeps no cross-request cache.
 //!
 //! # Compatibility
 //!
@@ -113,8 +107,8 @@ mod placement;
 pub use mesh::{FULL_MESH_MAX, Pool, PoolSpec, RDMA_PEERS};
 
 pub use placement::{
-    Maintenance, Placement, RANKED_DEPTH, REPLICAS, RETAINED_DEPTH, Ranking, SLOT_BITS, SLOT_COUNT,
-    rank_of, slot,
+    Placement, RANKED_DEPTH, REPLICAS, RETAINED_DEPTH, Ranking, SLOT_BITS, SLOT_COUNT, rank_of,
+    slot,
 };
 
 use sha2::Digest;
@@ -198,10 +192,6 @@ impl std::fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// Most member changes [`Membership::with_predecessor`] will track. Bigger
-/// changes are handled by recomputing from scratch.
-pub const MAX_INCREMENTAL_CHANGES: usize = 64;
-
 /// A fixed set of members, sorted by ID, and their pools.
 ///
 /// IDs, weights, and Sites are copied when it is built, so later changes to
@@ -227,11 +217,8 @@ pub struct Membership<M: Member> {
     /// predecessors.
     pools: Arc<[Pool]>,
 
-    /// Estimated bytes, measured once at build time. Excludes `delta`.
+    /// Estimated bytes, measured once at build time.
     owned_bytes: usize,
-
-    /// What changed since the previous membership, if known.
-    delta: Option<MembershipDelta>,
 
     /// Position in the chain of memberships built with
     /// [`Self::with_predecessor`]: 0 for one built without a predecessor,
@@ -244,56 +231,6 @@ pub struct Membership<M: Member> {
     /// a membership built without a predecessor all have 0 (unknown, at
     /// least as old as the chain).
     since: Vec<u32>,
-}
-
-/// One member that changed, with its position in the old and new lists.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum MemberChange {
-    /// The member left.
-    Removed { old: usize },
-
-    /// The member joined.
-    Added { new: usize },
-
-    /// The member stayed but its weight changed.
-    Reweighted {
-        /// Position in the old list.
-        old: usize,
-
-        /// Position in the new list.
-        new: usize,
-    },
-}
-
-impl MemberChange {
-    /// Position in the old list, if the member was there.
-    fn old_position(self) -> Option<usize> {
-        match self {
-            Self::Removed { old } | Self::Reweighted { old, .. } => Some(old),
-            Self::Added { .. } => None,
-        }
-    }
-
-    /// Position in the new list, if the member is there.
-    fn new_position(self) -> Option<usize> {
-        match self {
-            Self::Added { new } | Self::Reweighted { new, .. } => Some(new),
-            Self::Removed { .. } => None,
-        }
-    }
-}
-
-/// Changes from one previous membership, in ID order.
-#[derive(Debug)]
-struct MembershipDelta {
-    /// [`Membership::identity`] of the previous membership.
-    base: [u8; 32],
-
-    /// Member count of the previous membership.
-    old_count: usize,
-
-    /// The changes, in ID order.
-    changes: Vec<MemberChange>,
 }
 
 impl<M: Member> Membership<M> {
@@ -409,7 +346,6 @@ impl<M: Member> Membership<M> {
             identity: hash::finish(digest),
             pools: pools.into(),
             owned_bytes: 0,
-            delta: None,
             generation: 0,
             since: Vec::new(),
         };
@@ -470,56 +406,12 @@ impl<M: Member> Membership<M> {
         Ok(pools)
     }
 
-    /// Record what changed since `old`, so [`Placement`] can update cheaply.
-    ///
-    /// Only up to [`MAX_INCREMENTAL_CHANGES`] changes are recorded. With more,
-    /// nothing is recorded and placement recomputes from scratch. Replaces any
-    /// earlier record. Does not keep `old` alive or change the mesh.
-    ///
-    /// Also continues `old`'s lineage ([`Self::since`]): members that `old`
-    /// listed keep their arrival generation, the others arrive now.
+    /// Continue `old`'s lineage ([`Self::since`]): members that `old` listed
+    /// keep their arrival generation, the others arrive now. Does not keep
+    /// `old` alive or change the mesh.
     #[must_use]
     pub fn with_predecessor(mut self, old: &Self) -> Self {
-        // Identical or over-budget replacements must not retain a stale hint.
-        self.delta = None;
         self.inherit_lineage(old);
-        if self.identity == old.identity {
-            return self;
-        }
-        let mut changes = Vec::new();
-        let (mut a, mut b) = (0, 0);
-        while a < old.members.len() || b < self.members.len() {
-            let order = match (old.ids.get(a), self.ids.get(b)) {
-                (Some(a), Some(b)) => a.cmp(b),
-                (Some(_), None) => std::cmp::Ordering::Less,
-                _ => std::cmp::Ordering::Greater,
-            };
-            match order {
-                std::cmp::Ordering::Less => {
-                    changes.push(MemberChange::Removed { old: a });
-                    a += 1;
-                }
-                std::cmp::Ordering::Greater => {
-                    changes.push(MemberChange::Added { new: b });
-                    b += 1;
-                }
-                std::cmp::Ordering::Equal => {
-                    if old.weight(a) != self.weight(b) {
-                        changes.push(MemberChange::Reweighted { old: a, new: b });
-                    }
-                    a += 1;
-                    b += 1;
-                }
-            }
-            if changes.len() > MAX_INCREMENTAL_CHANGES {
-                return self;
-            }
-        }
-        self.delta = Some(MembershipDelta {
-            base: old.identity,
-            old_count: old.members.len(),
-            changes,
-        });
         self
     }
 
@@ -728,12 +620,6 @@ impl<M: Member> Membership<M> {
     #[must_use]
     pub fn retained_bytes(&self) -> usize {
         self.owned_bytes
-            .saturating_add(self.delta.as_ref().map_or(0, |delta| {
-                delta
-                    .changes
-                    .capacity()
-                    .saturating_mul(size_of::<MemberChange>())
-            }))
     }
 
     /// Measure the fixed part of [`Self::retained_bytes`].
@@ -1049,7 +935,6 @@ mod tests {
         assert_eq!(members.identity(), reordered.identity());
     }
 
-    /// Changes keep both positions and stop being tracked above 64.
     #[test]
     fn lineage_records_arrival_generations() {
         let since = |m: &Membership<BinaryMember>, id: &[u8]| m.since(m.position(id).unwrap());
@@ -1088,65 +973,6 @@ mod tests {
         assert_eq!(same.generation(), 4);
         assert_eq!(since(&same, b"a"), Some(3));
         assert_eq!(since(&same, b"c"), Some(0));
-        // More changes than the incremental budget still continue the chain.
-        let many: Vec<_> = (0..=MAX_INCREMENTAL_CHANGES as u32 + 1)
-            .map(|i| member(&i.to_be_bytes(), 1))
-            .chain([member(b"c", 3)])
-            .collect();
-        let big = Membership::new_with_predecessor(many, &same).unwrap();
-        assert!(big.delta.is_none());
-        assert_eq!(since(&big, b"c"), Some(0));
-        assert_eq!(since(&big, &0u32.to_be_bytes()), Some(5));
-    }
-
-    #[test]
-    fn predecessor_delta_preserves_indices_and_caps_changes() {
-        let old = Membership::new(vec![member(b"a", 1), member(b"c", 1), member(b"d", 1)]).unwrap();
-        let new = Membership::new(vec![member(b"b", 1), member(b"c", 2), member(b"d", 1)])
-            .unwrap()
-            .with_predecessor(&old);
-        let delta = new.delta.unwrap();
-        assert_eq!(delta.base, old.identity());
-        assert_eq!(delta.old_count, 3);
-        assert_eq!(
-            delta.changes,
-            vec![
-                MemberChange::Removed { old: 0 },
-                MemberChange::Added { new: 0 },
-                MemberChange::Reweighted { old: 1, new: 1 }
-            ]
-        );
-        let unchanged = Membership::new(old.members().to_vec())
-            .unwrap()
-            .with_predecessor(&old);
-        assert!(unchanged.delta.is_none());
-        let empty = Membership::new(vec![]).unwrap();
-        for count in [64, 65] {
-            let new = Membership::new((0..count).map(|i| member(&[i], 1)).collect())
-                .unwrap()
-                .with_predecessor(&empty);
-            assert_eq!(
-                new.delta.is_some(),
-                usize::from(count) == MAX_INCREMENTAL_CHANGES
-            );
-        }
-    }
-
-    /// Each change kind reports only the positions it has.
-    #[test]
-    fn member_changes_expose_only_present_positions() {
-        for (change, old, new) in [
-            (MemberChange::Removed { old: 7 }, Some(7), None),
-            (MemberChange::Added { new: 3 }, None, Some(3)),
-            (
-                MemberChange::Reweighted { old: 7, new: 3 },
-                Some(7),
-                Some(3),
-            ),
-        ] {
-            assert_eq!(change.old_position(), old);
-            assert_eq!(change.new_position(), new);
-        }
     }
 
     /// Changing a record after build does not change the membership.
@@ -1194,16 +1020,6 @@ mod tests {
         assert_eq!(frozen.position(b"z"), None);
         assert_eq!(frozen.identity(), placement_identity);
         assert!(Arc::ptr_eq(&graph, &frozen.graph()));
-        let replacement = Membership::new(vec![Mutable { id, weight }])
-            .unwrap()
-            .with_predecessor(&frozen);
-        assert_eq!(
-            replacement.delta.unwrap().changes,
-            vec![
-                MemberChange::Removed { old: 0 },
-                MemberChange::Added { new: 0 }
-            ]
-        );
     }
 
     /// Placement identity matches a fixed vector; links ignore weights.
@@ -1220,95 +1036,6 @@ mod tests {
         assert_eq!(old.adjacency(), changed.adjacency());
     }
 
-    /// An identical or too-different predecessor clears old change records.
-    #[test]
-    fn replacing_predecessor_clears_stale_delta() {
-        let old = Membership::new(vec![member(b"a", 1)]).unwrap();
-        let identical = Membership::new(vec![member(b"b", 1)]).unwrap();
-        let new = Membership::new(vec![member(b"b", 1)])
-            .unwrap()
-            .with_predecessor(&old)
-            .with_predecessor(&identical);
-        assert!(new.delta.is_none());
-        let large = Membership::new((0..100).map(|i| member(&[i], 1)).collect()).unwrap();
-        let new = Membership::new(vec![member(b"b", 1)])
-            .unwrap()
-            .with_predecessor(&old)
-            .with_predecessor(&large);
-        assert!(new.delta.is_none());
-    }
-
-    /// Random change lists match a simple map-based reference.
-    #[test]
-    fn randomized_diff_matches_independent_id_map() {
-        use std::collections::{BTreeMap, BTreeSet};
-        let mut state = 0x3d89_720a_481c_652fu64;
-        let mut draw = || {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state
-        };
-        let mut incremental_cases = 0;
-        let mut cold_cases = 0;
-        for iteration in 0..64 {
-            let mut make = || {
-                let mut values = Vec::new();
-                for id in 0..if iteration % 2 == 0 { 24u8 } else { 96u8 } {
-                    let sample = draw();
-                    if sample % 3 != 0 {
-                        values.push(member(&[id], (sample >> 32) as u32 | 1));
-                    }
-                }
-                Membership::new(values).unwrap()
-            };
-            let old = make();
-            let new = make();
-            let map =
-                |members: &Membership<BinaryMember>| -> BTreeMap<Vec<u8>, (usize, NonZeroU32)> {
-                    members
-                        .members()
-                        .iter()
-                        .enumerate()
-                        .map(|(position, value)| (value.id().to_vec(), (position, value.weight())))
-                        .collect()
-                };
-            let before = map(&old);
-            let after = map(&new);
-            let ids: BTreeSet<_> = before.keys().chain(after.keys()).collect();
-            let expected: Vec<_> = ids
-                .into_iter()
-                .filter_map(|id| {
-                    let a = before.get(id);
-                    let b = after.get(id);
-                    if a.map(|v| v.1) == b.map(|v| v.1) {
-                        None
-                    } else {
-                        Some((a.map(|v| v.0), b.map(|v| v.0)))
-                    }
-                })
-                .collect();
-            let new = new.with_predecessor(&old);
-            if expected.is_empty() || expected.len() > MAX_INCREMENTAL_CHANGES {
-                cold_cases += 1;
-                assert!(new.delta.is_none());
-            } else {
-                incremental_cases += 1;
-                let delta = new.delta.unwrap();
-                assert_eq!(delta.base, old.identity());
-                assert_eq!(delta.old_count, old.members().len());
-                let actual: Vec<_> = delta
-                    .changes
-                    .iter()
-                    .map(|change| (change.old_position(), change.new_position()))
-                    .collect();
-                assert_eq!(actual, expected);
-            }
-        }
-        assert!(incremental_cases > 0);
-        assert!(cold_cases > 0);
-    }
-
     /// Byte estimate matches a hand count, including the shared graph.
     #[test]
     fn retained_storage_counts_capacities_and_shared_graph_once() {
@@ -1322,7 +1049,6 @@ mod tests {
             + new.weights.capacity() * size_of::<NonZeroU32>()
             + new.sites.capacity() * size_of::<Box<[u8]>>()
             + new.since.capacity() * size_of::<u32>()
-            + new.delta.as_ref().unwrap().changes.capacity() * size_of::<MemberChange>()
             + 2 * size_of::<usize>()
             + size_of::<Pool>()
             + b"default".len()
@@ -1372,7 +1098,6 @@ mod tests {
             Membership::new_with_predecessor(vec![member(b"b", 9), member(b"a", 7)], &old).unwrap();
         assert!(Arc::ptr_eq(&old.graph(), &same.graph()));
         assert_ne!(old.identity(), same.identity());
-        assert_eq!(same.delta.as_ref().unwrap().changes.len(), 2);
         let changed =
             Membership::new_with_predecessor(vec![member(b"a", 1), member(b"c", 2)], &old).unwrap();
         assert!(!Arc::ptr_eq(&old.graph(), &changed.graph()));
@@ -1458,21 +1183,5 @@ mod tests {
         ));
         assert_ne!(old.identity(), moved.identity());
         assert_eq!(Error::InvalidPool.to_string(), "invalid pool");
-    }
-
-    /// `retained_bytes` uses the stored measure plus the change list.
-    #[test]
-    fn retained_bytes_uses_cached_storage_and_bounded_delta_capacity() {
-        let old = Membership::new(vec![member(b"a", 1)]).unwrap();
-        let mut current = Membership::new_with_predecessor(vec![member(b"a", 2)], &old).unwrap();
-        assert_eq!(current.owned_bytes, current.measure_owned_bytes());
-        let delta_bytes =
-            current.delta.as_ref().unwrap().changes.capacity() * size_of::<MemberChange>();
-        assert_eq!(current.retained_bytes(), current.owned_bytes + delta_bytes);
-        current.owned_bytes = 17;
-        assert_eq!(current.retained_bytes(), 17 + delta_bytes);
-        let identical = Membership::new(vec![member(b"a", 2)]).unwrap();
-        current = current.with_predecessor(&identical);
-        assert_eq!(current.retained_bytes(), 17);
     }
 }

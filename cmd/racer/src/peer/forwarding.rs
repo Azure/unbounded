@@ -788,10 +788,8 @@ mod tests {
             outbound_connections: n,
             range_window_pages: n,
             header_bytes: n,
-            placement_cache_bytes: n,
             retained_snapshots: n,
             metadata_entries: n,
-            relay_transfers: n,
         }));
         let object = ObjectId {
             cache: CacheId(node(88).0),

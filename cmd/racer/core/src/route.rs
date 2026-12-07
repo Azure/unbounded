@@ -89,7 +89,7 @@ pub enum Response {
 pub enum UnverifiedFailure {
     /// Answer the unsigned overload head (`peer_wire::overloaded_head`): no key work and nothing
     /// from the request, so it reveals only that this holder is busy. The sender reads it as
-    /// `Overloaded`: a relay signs its own `Overloaded`, a requester asks its helper.
+    /// `Overloaded`: the destination or local admission refused the exchange.
     Overloaded,
     /// Close the connection without an answer.
     Close,
