@@ -11,4 +11,6 @@ futures = "0.3"
 getrandom = "0.2"
 io-uring = "0.7"
 libc = "0.2"
+# Cross-thread channels and semaphores only; Racer runs no tokio runtime.
+tokio = { version = "1", default-features = false, features = ["sync"] }
 zeroize = "1"

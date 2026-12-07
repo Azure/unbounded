@@ -1521,14 +1521,6 @@ pub struct CryptoSendFailure<T> {
     pub command: T,
     pub error: Error,
 }
-impl<T> From<racer_io::xthread::spsc::SendFailure<T>> for CryptoSendFailure<T> {
-    fn from(failure: racer_io::xthread::spsc::SendFailure<T>) -> Self {
-        Self {
-            command: failure.command,
-            error: failure.error.into(),
-        }
-    }
-}
 impl From<offload::Error> for Error {
     fn from(error: offload::Error) -> Self {
         match error {
@@ -3889,37 +3881,6 @@ mod tests {
             }
         }
 
-        #[cfg(test)]
-        mod channel_tests {
-            #[cfg(test)]
-            mod tests {
-                use racer_io::Error;
-                use racer_io::xthread::spsc::*;
-                use std::task::Context;
-                use std::task::Poll;
-
-                #[test]
-                fn adapter_maps_errors_without_losing_command_ownership() {
-                    assert!(matches!(bounded::<u8>(0), Err(Error::InvalidConfiguration)));
-                    let (sender, mut receiver) = bounded(1).unwrap();
-                    assert!(sender.try_send(String::from("first")).is_ok());
-                    let failure = sender.try_send(String::from("second")).err().unwrap();
-                    assert_eq!(failure.error, Error::Overloaded);
-                    assert_eq!(failure.command, "second");
-                    assert_eq!(receiver.receive().unwrap().as_deref(), Some("first"));
-                    drop(receiver);
-                    let failure = sender.try_send(failure.command).err().unwrap();
-                    assert_eq!(failure.error, Error::Unavailable);
-                    assert_eq!(failure.command, "second");
-                    assert_eq!(
-                        sender
-                            .poll_ready(&mut Context::from_waker(futures::task::noop_waker_ref())),
-                        Poll::Ready(Err(Error::Unavailable))
-                    );
-                    assert!(sender.discard_closed());
-                }
-            }
-        }
         #[cfg(test)]
         mod tests {
             use super::*;

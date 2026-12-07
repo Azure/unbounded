@@ -4,19 +4,16 @@
 //! Dropping a waiter abandons delivery, not the accepted job or its credit.
 
 use crate::Scope;
-use crate::xthread::spsc::{self as channel, Receiver, Sender};
 use futures::task::AtomicWaker;
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, VecDeque, btree_map::Entry},
     num::NonZeroUsize,
     rc::Rc,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-    },
+    sync::Arc,
     task::{Context, Poll, Waker},
 };
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError, mpsc};
 
 /// Worker-local client state. Accepted operations wait for completion, not cancellation.
 pub struct Client<I: Identity, C, S: Scope> {
@@ -113,7 +110,6 @@ where
             port.handoff.client_waker.wake();
         }
         if port.completions_closed() {
-            port.discard_closed();
             self.waiters.worker_closed(budget, port.outstanding() == 0);
         }
         self.pending.wake_if(budget, |scope| {
@@ -290,20 +286,13 @@ pub struct SendFailure<T> {
     pub error: Error,
 }
 
-impl<T> From<channel::SendFailure<T>> for SendFailure<T> {
-    /// Translate the error without dropping or replacing the rejected payload.
-    fn from(failure: channel::SendFailure<T>) -> Self {
-        Self {
-            command: failure.command,
-            error: failure.error.into(),
-        }
-    }
-}
-
-/// Non-cloneable reservation of submission AND completion space.
+/// Non-cloneable reservation of submission AND completion space: an owned
+/// semaphore permit plus the ticket identity.
 /// Keep this after payload fields so their destructors run before credit release.
 pub struct Permit<I> {
     handoff: Arc<Handoff<I>>,
+
+    credit: Option<OwnedSemaphorePermit>,
 
     id: I,
 }
@@ -318,7 +307,7 @@ impl<I: Copy> Permit<I> {
 impl<I> Drop for Permit<I> {
     /// Release one admission credit and notify the sole capacity waiter.
     fn drop(&mut self) {
-        self.handoff.outstanding.fetch_sub(1, Ordering::AcqRel);
+        drop(self.credit.take());
         self.handoff.capacity_waker.wake();
     }
 }
@@ -334,9 +323,10 @@ pub trait Reserved<I> {
 pub struct ClientPort<I, J, C> {
     handoff: Arc<Handoff<I>>,
 
-    jobs: Sender<J>,
+    jobs: RefCell<Option<mpsc::UnboundedSender<J>>>,
 
-    completions: Receiver<C>,
+    /// Taken out while in use: tokio may run waker code that reenters this port.
+    completions: Cell<Option<mpsc::UnboundedReceiver<C>>>,
 
     last_sequence: Cell<Option<u64>>,
 }
@@ -345,27 +335,31 @@ pub struct ClientPort<I, J, C> {
 pub struct WorkerPort<I, J, C> {
     handoff: Arc<Handoff<I>>,
 
-    jobs: Option<Receiver<J>>,
+    jobs: mpsc::UnboundedReceiver<J>,
 
-    completions: Sender<C>,
+    completions: Option<mpsc::UnboundedSender<C>>,
 }
 
 /// Paired client and worker endpoints sharing fixed admission capacity.
 type PortPair<I, J, C> = (ClientPort<I, J, C>, WorkerPort<I, J, C>);
 
-/// Allocate both fixed-capacity queues without starting a service. The sequence
-/// in `identity` is ignored; the first reservation may use any sequence.
+/// Allocate both queues without starting a service. The semaphore bounds jobs
+/// and unconsumed completions together, so the channels themselves are
+/// unbounded. The sequence in `identity` is ignored; the first reservation may
+/// use any sequence.
 pub fn try_pair<I: Identity, J: Reserved<I>, C: Reserved<I>>(
     identity: I,
     capacity: NonZeroUsize,
 ) -> crate::Result<PortPair<I, J, C>> {
-    let (jobs_tx, jobs_rx) = channel::bounded(capacity.get())?;
-    let (results_tx, results_rx) = channel::bounded(capacity.get())?;
+    if capacity.get() > Semaphore::MAX_PERMITS {
+        return Err(crate::Error::InvalidConfiguration);
+    }
+    let (jobs_tx, jobs_rx) = mpsc::unbounded_channel();
+    let (results_tx, results_rx) = mpsc::unbounded_channel();
     let handoff = Arc::new(Handoff {
         identity,
         capacity,
-        outstanding: AtomicUsize::new(0),
-        closed: AtomicBool::new(false),
+        credits: Arc::new(Semaphore::new(capacity.get())),
         capacity_waker: AtomicWaker::new(),
         worker_waker: AtomicWaker::new(),
         client_waker: AtomicWaker::new(),
@@ -373,14 +367,14 @@ pub fn try_pair<I: Identity, J: Reserved<I>, C: Reserved<I>>(
     Ok((
         ClientPort {
             handoff: handoff.clone(),
-            jobs: jobs_tx,
-            completions: results_rx,
+            jobs: RefCell::new(Some(jobs_tx)),
+            completions: Cell::new(Some(results_rx)),
             last_sequence: Cell::new(None),
         },
         WorkerPort {
             handoff,
-            jobs: Some(jobs_rx),
-            completions: results_tx,
+            jobs: jobs_rx,
+            completions: Some(results_tx),
         },
     ))
 }
@@ -398,17 +392,18 @@ impl<I: Identity, J: Reserved<I>, C: Reserved<I>> ClientPort<I, J, C> {
 
     /// Count permits still retained by callers, accepted jobs, or completions.
     pub fn outstanding(&self) -> usize {
-        self.handoff.outstanding.load(Ordering::Acquire)
+        self.handoff.outstanding()
     }
 
     /// Whether reservations and submissions have permanently closed.
     pub fn submissions_closed(&self) -> bool {
-        self.handoff.closed.load(Ordering::Acquire)
+        self.handoff.credits.is_closed()
     }
 
     /// Whether the worker closed completion publication, not an ownership fence.
     pub fn completions_closed(&self) -> bool {
-        self.completions.is_closed()
+        self.with_completions(|completions| completions.is_closed())
+            .unwrap_or(false)
     }
 
     /// Replace the local driver's completion and worker-loss notification waker.
@@ -436,19 +431,17 @@ impl<I: Identity, J: Reserved<I>, C: Reserved<I>> ClientPort<I, J, C> {
         {
             return Poll::Ready(Err(Error::Stale));
         }
-        if self
-            .handoff
-            .outstanding
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                (n < self.capacity()).then_some(n + 1)
-            })
-            .is_err()
-        {
-            return Poll::Pending;
-        }
+        let credit = match self.handoff.credits.clone().try_acquire_owned() {
+            Ok(credit) => credit,
+            Err(TryAcquireError::NoPermits) => return Poll::Pending,
+            Err(TryAcquireError::Closed) => {
+                return Poll::Ready(Err(crate::Error::Unavailable.into()));
+            }
+        };
         self.last_sequence.set(Some(id.sequence()));
         Poll::Ready(Ok(Permit {
             handoff: self.handoff.clone(),
+            credit: Some(credit),
             id,
         }))
     }
@@ -460,41 +453,57 @@ impl<I: Identity, J: Reserved<I>, C: Reserved<I>> ClientPort<I, J, C> {
         mut job: J,
         before_publish: impl FnOnce(&mut J),
     ) -> Result<(), SendFailure<J>> {
-        if !Arc::ptr_eq(&self.handoff, &job.permit().handoff) || self.submissions_closed() {
+        let jobs = self.jobs.borrow();
+        let Some(jobs) = jobs
+            .as_ref()
+            .filter(|_| Arc::ptr_eq(&self.handoff, &job.permit().handoff))
+            .filter(|_| !self.submissions_closed())
+        else {
             return Err(SendFailure {
                 command: job,
                 error: crate::Error::Unavailable.into(),
             });
-        }
+        };
         before_publish(&mut job);
-        self.jobs.try_send(job)?;
+        jobs.send(job).map_err(|rejected| SendFailure {
+            command: rejected.0,
+            error: crate::Error::Unavailable.into(),
+        })?;
         self.handoff.worker_waker.wake();
         Ok(())
     }
 
     /// Poll the sole completion waiter; `None` means publication closed and drained.
     pub fn poll_completion(&self, cx: &mut Context<'_>) -> Poll<crate::Result<Option<C>>> {
-        self.completions.poll_receive_shared(cx)
+        self.with_completions(|completions| completions.poll_recv(cx).map(Ok))
+            .unwrap_or(Poll::Pending)
     }
 
     /// Take one completion without waiting; `None` may mean temporarily empty.
     pub fn receive(&self) -> crate::Result<Option<C>> {
-        self.completions.receive_shared()
+        Ok(self
+            .with_completions(|completions| completions.try_recv().ok())
+            .flatten())
     }
 
-    /// Discard orphaned jobs only after the unique worker receiver is destroyed.
-    pub fn discard_closed(&self) {
-        if self.completions_closed() {
-            self.jobs.discard_closed();
-        }
+    /// Run `f` on the completion receiver; `None` on reentry from waker code.
+    fn with_completions<T>(
+        &self,
+        f: impl FnOnce(&mut mpsc::UnboundedReceiver<C>) -> T,
+    ) -> Option<T> {
+        let mut completions = self.completions.take()?;
+        let result = f(&mut completions);
+        self.completions.set(Some(completions));
+        Some(result)
     }
 }
 
 impl<I, J, C> ClientPort<I, J, C> {
     /// Permanently reject new work while leaving accepted completions readable.
     pub fn close_submissions(&self) {
-        self.handoff.closed.store(true, Ordering::Release);
-        self.jobs.close();
+        self.handoff.credits.close();
+        let jobs = self.jobs.borrow_mut().take();
+        drop(jobs);
         self.handoff.worker_waker.wake();
         self.handoff.capacity_waker.wake();
     }
@@ -515,24 +524,18 @@ impl<I: Identity, J: Reserved<I>, C: Reserved<I>> WorkerPort<I, J, C> {
 
     /// None means closed and all accepted jobs consumed, not temporarily empty.
     pub fn poll_job(&mut self, cx: &mut Context<'_>) -> Poll<crate::Result<Option<J>>> {
-        self.jobs
-            .as_mut()
-            .expect("live worker endpoint")
-            .poll_receive(cx)
+        self.jobs.poll_recv(cx).map(Ok)
     }
 
     /// Take one job without registering a waker; `None` means currently empty or closed.
     /// For a cooperating helper that runs this endpoint's jobs on its owner's behalf.
     pub fn try_job(&mut self) -> crate::Result<Option<J>> {
-        match self.jobs.as_mut() {
-            Some(jobs) => jobs.receive(),
-            None => Ok(None),
-        }
+        Ok(self.jobs.try_recv().ok())
     }
 
     /// Whether at least one accepted job is waiting; may be stale at once.
     pub fn has_jobs(&self) -> bool {
-        self.jobs.as_ref().is_some_and(|jobs| !jobs.is_empty())
+        !self.jobs.is_empty()
     }
 
     /// Publish a completion retaining its original permit, or return it unchanged.
@@ -543,7 +546,18 @@ impl<I: Identity, J: Reserved<I>, C: Reserved<I>> WorkerPort<I, J, C> {
                 error: Error::Stale,
             });
         }
-        self.completions.try_send(completion)?;
+        let Some(completions) = &self.completions else {
+            return Err(SendFailure {
+                command: completion,
+                error: crate::Error::Unavailable.into(),
+            });
+        };
+        completions
+            .send(completion)
+            .map_err(|rejected| SendFailure {
+                command: rejected.0,
+                error: crate::Error::Unavailable.into(),
+            })?;
         self.handoff.client_waker.wake();
         Ok(())
     }
@@ -552,14 +566,14 @@ impl<I: Identity, J: Reserved<I>, C: Reserved<I>> WorkerPort<I, J, C> {
 impl<I, J, C> Drop for WorkerPort<I, J, C> {
     /// Close admission and reclaim queued jobs before announcing completion EOF.
     fn drop(&mut self) {
-        self.handoff.closed.store(true, Ordering::Release);
-        // Destroy queued payloads before announcing completion EOF.
-        if let Some(mut jobs) = self.jobs.take() {
-            while let Ok(Some(job)) = jobs.receive() {
-                drop(job);
-            }
+        self.handoff.credits.close();
+        // Closing first makes racing submissions fail and return their job, so
+        // the drain below leaves no orphan behind.
+        self.jobs.close();
+        while let Ok(job) = self.jobs.try_recv() {
+            drop(job);
         }
-        self.completions.close();
+        drop(self.completions.take());
         self.handoff.client_waker.wake();
         self.handoff.capacity_waker.wake();
     }
@@ -1024,15 +1038,21 @@ struct Handoff<I> {
 
     capacity: NonZeroUsize,
 
-    outstanding: AtomicUsize,
-
-    closed: AtomicBool,
+    /// One permit per job or unconsumed completion; closed with admission.
+    credits: Arc<Semaphore>,
 
     capacity_waker: AtomicWaker,
 
     worker_waker: AtomicWaker,
 
     client_waker: AtomicWaker,
+}
+
+impl<I> Handoff<I> {
+    /// Permits held by callers, accepted jobs, or unconsumed completions.
+    fn outstanding(&self) -> usize {
+        self.capacity.get() - self.credits.available_permits()
+    }
 }
 
 /// A pre-admission waiter whose callbacks are snapshotted outside queue borrows.
@@ -1236,6 +1256,7 @@ mod tests {
     }
 
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// Bulk abandonment detaches every completed owner before any destructor runs.
     #[test]
@@ -1441,8 +1462,6 @@ mod tests {
         for sequence in 1..=2 {
             assert!(worker.complete(message(&client, sequence, &drops)).is_ok());
         }
-        // Register a producer capacity callback directly to cover receive's wake.
-        let _ = worker.completions.poll_ready(&mut cx);
         drop(client.receive().unwrap());
         assert!(calls.get() > 0);
         assert_eq!(client.outstanding(), 0);
@@ -2034,7 +2053,6 @@ mod tests {
         let executing = dequeue(&mut worker);
         drop(worker);
         assert!(client.completions_closed());
-        client.discard_closed();
         assert_eq!(drops.load(Ordering::SeqCst), 1);
         assert_eq!(client.outstanding(), 1);
         drop(executing);
@@ -2064,17 +2082,17 @@ mod tests {
 
         drop(client);
 
-        assert!(permit.handoff.closed.load(Ordering::Acquire));
+        assert!(permit.handoff.credits.is_closed());
         assert_eq!(driver_count.0.load(Ordering::SeqCst), 1);
         assert_eq!(channel_count.0.load(Ordering::SeqCst), 1);
         assert_eq!(capacity_count.0.load(Ordering::SeqCst), 1);
-        assert_eq!(permit.handoff.outstanding.load(Ordering::Acquire), 1);
+        assert_eq!(permit.handoff.outstanding(), 1);
         assert!(matches!(
             worker.poll_job(&mut channel_cx),
             Poll::Ready(Ok(None))
         ));
         drop(permit);
-        assert_eq!(worker.handoff.outstanding.load(Ordering::Acquire), 0);
+        assert_eq!(worker.handoff.outstanding(), 0);
     }
 
     /// Client destruction closes publication without reclaiming accepted jobs.
@@ -2090,15 +2108,12 @@ mod tests {
             );
         }
         drop(client);
-        assert!(worker.handoff.closed.load(Ordering::Acquire));
+        assert!(worker.handoff.credits.is_closed());
         assert_eq!(drops.load(Ordering::SeqCst), 0);
         for sequence in 1..=2 {
             let job = dequeue(&mut worker);
             assert_eq!(job.permit.id(), Id(1, 7, sequence));
-            assert_eq!(
-                worker.handoff.outstanding.load(Ordering::Acquire),
-                3 - sequence as usize
-            );
+            assert_eq!(worker.handoff.outstanding(), 3 - sequence as usize);
             drop(job);
         }
         assert!(matches!(
@@ -2106,7 +2121,7 @@ mod tests {
             Poll::Ready(Ok(None))
         ));
         assert_eq!(drops.load(Ordering::SeqCst), 2);
-        assert_eq!(worker.handoff.outstanding.load(Ordering::Acquire), 0);
+        assert_eq!(worker.handoff.outstanding(), 0);
     }
 
     /// Closure rejects held permits and new reservations while accepted work drains.

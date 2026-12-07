@@ -1,9 +1,9 @@
-//! Cross-thread queues: a lock-free bounded SPSC ring ([`spsc`]), bounded
-//! owned command handoffs ([`command`]), and the shared job thread ([`job`]).
+//! Cross-thread handoffs built on tokio's synchronization primitives (no tokio
+//! runtime): owned command mailboxes ([`command`]), paired offload ports
+//! ([`offload`]), and the shared job thread ([`job`]).
 pub mod command;
 pub mod job;
 pub mod offload;
-pub mod spsc;
 
 #[cfg(test)]
 pub(crate) mod tests {
