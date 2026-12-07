@@ -132,11 +132,13 @@ flowchart TB
    host agent configures it (appendix, "Host agent").
 3. **`centerpivot-node-info`** is a temporary DaemonSet (section 4.3).
 
-This design covers ACL nodes that run kubelet in an nspawn machine, Unbounded's
-default and what its ACL tests run. Unbounded also documents `container`
-isolation for ACL. In that mode, the host's files in section 4.3 are mounted
-into the node stack's container instead, and graceful node shutdown
-(section 4.6) needs checking there too.
+Only managed ACL nodes that run kubelet in an nspawn machine, Unbounded's
+default and what its ACL tests run, are supported. Unbounded also documents
+`container` isolation for ACL, but there the host agent neither shows the node
+the host's machine ID nor configures `trident-acl-agent`, so don't label
+container-isolated nodes managed. Supporting it means mounting the host's
+files in section 4.3 into the node stack's container, and checking graceful
+node shutdown (section 4.6) there.
 
 | Who | Controls |
 |---|---|
@@ -158,7 +160,9 @@ into the node stack's container instead, and graceful node shutdown
    Machine has an unfinished MachineOperation or no Node, as while it's
    rebuilt. A Machine without its Node counts when the labels kubelet will
    register it with mark it managed: its MachineConfigurationVersion's, or its
-   own. An operation a selector rollout holds until its turn doesn't
+   own. Every node labeled managed counts toward the Site's managed nodes, and
+   so toward a percentage, and uses a slot while unavailable, even while it
+   can't be checked yet, as before node-info publishes its `agent-info`. An operation a selector rollout holds until its turn doesn't
    count, since it doesn't run until the rollout releases it.
 3. A node held after it restarted into a new version stops its app: no node of
    that app gets a slot, in any Site, until a person clears the hold. A node

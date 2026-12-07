@@ -65,8 +65,12 @@ hours, or when the registry refuses it. `unauthorized` after a login means the
 identity can't pull from the repository.
 
 Local files can stand in for the downloads: `ACL_AB_BASE_ISO`,
-`ACL_AB_BASE_COSI`, and `ACL_AB_UPDATE_COSI`. With all three, no registry is
-needed; the tags still name the builds.
+`ACL_AB_BASE_COSI`, and `ACL_AB_UPDATE_COSI`. With all three, `abupdate.py`
+needs no registry; the tags still name the builds. centerpivot's end-to-end
+test doesn't take local COSIs: it needs the registry settings, and finds the
+base's and the update's versions among the COSIs fetched from the registry
+into the cache. Unset `ACL_AB_BASE_COSI` and `ACL_AB_UPDATE_COSI` for it, or
+it may stage a cached COSI other than the file you named.
 
 The downloads, builds, and installed bases are kept in
 `.vm/acl-abupdate-cache`, or `ACL_AB_CACHE_DIR`, which both tools share. Each
