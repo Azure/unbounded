@@ -25,7 +25,7 @@ use futures::task::AtomicWaker;
 use page_alloc::{Pressure, SAMPLE_PERIOD};
 
 use crate::{
-    DeviceMemory, Endpoint, Error, Guard, GuardOwner, PortInfo, Result, Selection,
+    Endpoint, Error, Guard, GuardOwner, PortInfo, Result, Selection,
     channel::{self, Completer, Op, op},
     ffi::{self, Access, NativeDevice, NativeRegion, RegisterWake, Registering},
     link::{self, Break, Epoch, Granted, Limits, Link, Phase, Role, Source},
@@ -257,17 +257,9 @@ enum Command {
         done: Completer<()>,
     },
 
-    AttachDevice {
-        rail: u16,
-        id: u32,
-        memory: DeviceMemory,
-        done: Completer<usize>,
-    },
-
     Grant {
         key: LinkKey,
         epoch: Epoch,
-        device: Option<u32>,
         transfer: [u8; 16],
         length: u32,
         deadline: Instant,
@@ -405,9 +397,6 @@ struct NodeShared {
 
     /// [`Client::set_pool_pressure`] as `Pressure as u8`.
     pool_pressure: AtomicU8,
-
-    /// Device pools by rail and pool id, once attached.
-    device_pools: RwLock<BTreeMap<(u16, u32), Arc<PoolShared>>>,
 
     /// Write source prefetch by rail, for window-mode devices. The owner
     /// withdraws an entry under the write lock before dropping its implicit
@@ -628,7 +617,6 @@ pub fn node(workers: usize) -> Result<(Vec<Client>, OwnerPort)> {
         pools: RwLock::new(BTreeMap::new()),
         pools_round: AtomicU64::new(0),
         pool_pressure: AtomicU8::new(0),
-        device_pools: RwLock::new(BTreeMap::new()),
         prefetch: RwLock::new(BTreeMap::new()),
         breaks: Mutex::new(Vec::new()),
         break_counts: Default::default(),
@@ -821,7 +809,6 @@ impl Client {
         self.submit(|done| Command::Grant {
             key,
             epoch,
-            device: None,
             transfer,
             length,
             deadline,
@@ -852,7 +839,6 @@ impl Client {
         self.submit(|done| Command::Grant {
             key,
             epoch,
-            device: None,
             transfer,
             length,
             deadline,
@@ -895,52 +881,6 @@ impl Client {
             return true;
         }
         self.worker.is_pending() && stats.since_pass() >= threshold
-    }
-
-    /// Receiver: like [`Self::grant`], but over a free buffer of the rail's
-    /// device pool `id` (see [`Self::attach_device`]). The arrival is
-    /// [`crate::Arrival::Device`]. The fence is the same: the page is handed
-    /// out only after the peer's write completion and the window's signaled
-    /// invalidation, so the peer can no longer write it. Fails with
-    /// `Unavailable` if the rail has no device pool `id`, and `Overloaded`
-    /// if no buffer of it is free. Nothing falls back to host memory.
-    #[allow(clippy::too_many_arguments)]
-    pub fn grant_device(
-        &self,
-        key: LinkKey,
-        epoch: Epoch,
-        id: u32,
-        transfer: [u8; 16],
-        length: u32,
-        deadline: Instant,
-    ) -> Op<Granted> {
-        self.submit(|done| Command::Grant {
-            key,
-            epoch,
-            device: Some(id),
-            transfer,
-            length,
-            deadline,
-            park: None,
-            done,
-        })
-    }
-
-    /// Register `memory` (a dma-buf, such as GPU memory) on `rail` as its
-    /// device pool `id`, split into page buffers of the node's buffer
-    /// length. A rail may hold several device pools with different ids (one
-    /// per GPU, say); each id once per rail per round, after
-    /// [`Self::activate`]. Resolves to the number of device buffers. The
-    /// memory stays registered until the node drains, and the node holds
-    /// `memory` until then; it is never read or written by the CPU. The
-    /// registration runs on a helper thread; the owner keeps serving.
-    pub fn attach_device(&self, rail: u16, id: u32, memory: DeviceMemory) -> Op<usize> {
-        self.submit(|done| Command::AttachDevice {
-            rail,
-            id,
-            memory,
-            done,
-        })
     }
 
     /// Sender: write `source` into the peer's grant `tag` with immediate,
@@ -1092,13 +1032,6 @@ impl Client {
         }
     }
 
-    /// Page buffers of `rail`'s device pool `id` in `state`, for
-    /// diagnostics. `None` without that device pool.
-    pub fn device_buffers(&self, rail: u16, id: u32, state: BufferState) -> Option<usize> {
-        let pools = self.shared.device_pools.try_read().ok()?;
-        Some(pools.get(&(rail, id))?.count_in(state))
-    }
-
     /// Devices lost since the node started: each one broke every link on its
     /// rail with [`BreakReason::DeviceLost`]. A caller that sees this grow
     /// should [`Self::close`] the round and reactivate once the device is
@@ -1227,17 +1160,6 @@ struct Activation {
     done: Completer<Vec<Selection>>,
 }
 
-/// A device pool registration in flight.
-struct Attaching {
-    rail: u16,
-
-    id: u32,
-
-    registering: Option<Registering>,
-
-    done: Completer<usize>,
-}
-
 /// A link being destroyed.
 struct Dying {
     key: LinkKey,
@@ -1293,9 +1215,6 @@ pub struct Owner {
 
     /// An activation whose page pools are registering off this thread.
     activating: Option<Activation>,
-
-    /// Device pools registering off this thread.
-    attaching: Vec<Attaching>,
 
     backoff: BTreeMap<LinkKey, Backoff>,
 
@@ -1409,7 +1328,6 @@ impl Owner {
             quota: None,
             settings: None,
             activating: None,
-            attaching: Vec::new(),
             backoff: BTreeMap::new(),
             lost: std::collections::BTreeSet::new(),
             next_epoch: 1,
@@ -1587,7 +1505,7 @@ impl Owner {
             self.retain_links(&keep, now);
         }
 
-        self.advance_registrations();
+        self.advance_activation();
         self.progress(now);
         self.reap();
         self.serve_waiters(now);
@@ -1623,9 +1541,8 @@ impl Owner {
             || (self.closing && !self.leaked && !self.drained())
             || self.expiry.is_some()
             || !self.waiters.is_empty();
-        let external = self.activating.is_some()
-            || !self.attaching.is_empty()
-            || self.sizing.values().any(RailSizing::registering);
+        let external =
+            self.activating.is_some() || self.sizing.values().any(RailSizing::registering);
         assert!(
             !missing_wake(pending, self.next_wake(), external),
             "rdma owner has pending work and no armed wake source"
@@ -1676,30 +1593,17 @@ impl Owner {
             } => {
                 let _ = done.complete(self.connect(key, epoch, remote, link_id, now));
             }
-            Command::AttachDevice {
-                rail,
-                id,
-                memory,
-                done,
-            } => {
-                if let Err((error, done)) = self.attach_device(rail, id, memory, done) {
-                    let _ = done.complete(Err(error));
-                }
-            }
             Command::Grant {
                 key,
                 epoch,
-                device,
                 transfer,
                 length,
                 deadline,
                 park,
                 done,
             } => {
-                // Host grants may park; device (landing) grants fall back to
-                // host memory instead. Behind older waiters on the rail, park
-                // without trying, so a buffer freed since goes to them first.
-                let park = park.filter(|_| device.is_none());
+                // Behind older waiters on the rail, park without trying, so a
+                // buffer freed since goes to them first.
                 let queued = park.is_some()
                     && self
                         .waiters
@@ -1712,8 +1616,7 @@ impl Owner {
                     }
                     Some(_) if queued => done,
                     Some((link, pool)) => {
-                        match link.grant(pool, device, transfer, length, deadline, false, done, now)
-                        {
+                        match link.grant(pool, transfer, length, deadline, false, done, now) {
                             Some(done) => done,
                             None => return,
                         }
@@ -1840,7 +1743,6 @@ impl Owner {
                 } else {
                     link.grant(
                         pool,
-                        None,
                         waiter.transfer,
                         waiter.length,
                         waiter.deadline,
@@ -1923,83 +1825,6 @@ impl Owner {
         Arc::new(move || shared.owner.wake())
     }
 
-    /// Start registering `memory` as `rail`'s device pool `id`; `done`
-    /// completes once it is registered (see [`Self::advance_registrations`]).
-    #[allow(clippy::type_complexity)]
-    fn attach_device(
-        &mut self,
-        rail: u16,
-        id: u32,
-        memory: DeviceMemory,
-        done: Completer<usize>,
-    ) -> std::result::Result<(), (Error, Completer<usize>)> {
-        #[cfg(any(test, feature = "dst"))]
-        let _simulation = self
-            .simulation
-            .as_ref()
-            .map(crate::simulation::Simulation::enter);
-        let Some(quota) = self.quota.clone() else {
-            return Err((Error::InvalidRequest, done));
-        };
-        let wake = self.register_wake();
-        let Some(state) = self.devices.get(&rail) else {
-            return Err((Error::InvalidRequest, done));
-        };
-
-        if state.pool.device_shared(id).is_some()
-            || self.attaching.iter().any(|a| a.rail == rail && a.id == id)
-        {
-            return Err((Error::InvalidRequest, done));
-        }
-
-        match Registering::dmabuf(state.device.clone(), memory, quota, wake) {
-            Ok(registering) => {
-                self.attaching.push(Attaching {
-                    rail,
-                    id,
-                    registering: Some(registering),
-                    done,
-                });
-                Ok(())
-            }
-            Err(error) => Err((error, done)),
-        }
-    }
-
-    /// Finish registrations that completed off this thread: build the
-    /// activation's pools once all of them are in, and attach device pools.
-    fn advance_registrations(&mut self) {
-        if self.activating.is_none() && self.attaching.is_empty() {
-            return;
-        }
-
-        #[cfg(any(test, feature = "dst"))]
-        let _simulation = self
-            .simulation
-            .as_ref()
-            .map(crate::simulation::Simulation::enter);
-        self.advance_activation();
-
-        let mut index = 0;
-
-        while index < self.attaching.len() {
-            if !self.attaching[index]
-                .registering
-                .as_ref()
-                .is_some_and(Registering::ready)
-            {
-                index += 1;
-                continue;
-            }
-
-            let mut attaching = self.attaching.swap_remove(index);
-            let region = attaching.registering.take().expect("ready").finish();
-            let result =
-                region.and_then(|region| self.attach_region(attaching.rail, attaching.id, region));
-            let _ = attaching.done.complete(result);
-        }
-    }
-
     /// Size each rail's host pool to its demand (see [`RailSizing`]): finish
     /// block registrations, add or drain blocks, and deregister drained ones.
     /// True if a rail gained buffers.
@@ -2071,25 +1896,6 @@ impl Owner {
             grew |= device.pool.capacity() > capacity;
         }
         grew
-    }
-
-    /// Attach a registered dma-buf region as `rail`'s device pool `id`.
-    fn attach_region(&mut self, rail: u16, id: u32, region: Rc<NativeRegion>) -> Result<usize> {
-        if self.closing {
-            return Err(Error::Unavailable);
-        }
-
-        let state = self.devices.get_mut(&rail).ok_or(Error::Unavailable)?;
-        state.pool.attach_device(id, region)?;
-        // The driver waker reaches the device pool on its next registration.
-        let shared = state.pool.device_shared(id).expect("just attached").clone();
-        let count = shared.count();
-        self.shared
-            .device_pools
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert((rail, id), shared);
-        Ok(count)
     }
 
     /// Complete the activation once every page pool registration is done.
@@ -2790,10 +2596,7 @@ impl Owner {
             return;
         }
 
-        if self.activating.is_some()
-            || !self.attaching.is_empty()
-            || self.sizing.values().any(RailSizing::registering)
-        {
+        if self.activating.is_some() || self.sizing.values().any(RailSizing::registering) {
             self.block(DrainBlocker::Registering);
             return;
         }
@@ -2808,11 +2611,6 @@ impl Owner {
         // Readers hold these locks only to count buffers.
         self.shared
             .pools
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
-        self.shared
-            .device_pools
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
@@ -2964,11 +2762,6 @@ impl Drop for Owner {
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
-        self.shared
-            .device_pools
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
         // Before any implicit region can drop.
         self.shared
             .prefetch
@@ -3003,7 +2796,6 @@ fn fail(command: Command, error: Error) {
         | Command::Write { done, .. }
         | Command::Release { done, .. } => drop(done.complete(Err(error))),
         Command::Grant { done, .. } => drop(done.complete(Err(error))),
-        Command::AttachDevice { done, .. } => drop(done.complete(Err(error))),
         Command::Break(..) => {}
     }
 }

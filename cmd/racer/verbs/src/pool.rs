@@ -14,12 +14,6 @@
 //!   `Owned` only after the fence (receive completion, then a signaled
 //!   `LOCAL_INV` completion).
 //!
-//! A rail may also hold a device pool: page buffers in caller memory reached
-//! through a dma-buf (for example GPU memory). Its buffers use the same
-//! states and the same fence, but a fenced device buffer becomes a
-//! [`DevicePage`], which has no slice or pointer API: the CPU never reads or
-//! copies device memory.
-//!
 //! Page buffers only receive. Writes read caller memory in place through the
 //! device's implicit on-demand paging region, which every pool holds.
 //!
@@ -51,7 +45,7 @@ use std::{
 
 use futures::task::AtomicWaker;
 
-use crate::{DeviceMemory, Error, GuardOwner, Result, ffi::NativeRegion};
+use crate::{Error, GuardOwner, Result, ffi::NativeRegion};
 
 /// Ownership state of one page buffer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -141,15 +135,11 @@ impl Tally {
     }
 }
 
-/// State shared by the owner and every received page of one block or device
-/// pool.
+/// State shared by the owner and every received page of one block.
 pub(crate) struct PoolShared {
     /// Start of the registered memory. Valid while any `Arc` exists (see the
-    /// module docs). Null for a device pool.
+    /// module docs).
     base: *mut u8,
-
-    /// The dma-buf owner of a device pool.
-    memory: Option<DeviceMemory>,
 
     buffer_len: usize,
 
@@ -176,18 +166,11 @@ unsafe impl Sync for PoolShared {}
 
 impl PoolShared {
     /// `count` free buffers of `buffer_len` at `base`, counted in `tally`.
-    fn new(
-        base: *mut u8,
-        memory: Option<DeviceMemory>,
-        buffer_len: usize,
-        count: usize,
-        tally: Arc<Tally>,
-    ) -> Self {
+    fn new(base: *mut u8, buffer_len: usize, count: usize, tally: Arc<Tally>) -> Self {
         tally.free.fetch_add(count, Ordering::Relaxed);
         tally.total.fetch_add(count, Ordering::Relaxed);
         Self {
             base,
-            memory,
             buffer_len,
             states: (0..count)
                 .map(|_| AtomicU8::new(BufferState::Free.code()))
@@ -295,36 +278,15 @@ impl PoolShared {
 pub(crate) struct Buffer {
     index: u32,
 
-    /// The host block it is in. Zero for a device buffer.
+    /// The host block it is in.
     block: u32,
-
-    /// The device pool it is in, if any.
-    device: Option<u32>,
 }
 
 impl Buffer {
-    /// True for a device pool buffer.
-    pub(crate) fn is_device(&self) -> bool {
-        self.device.is_some()
-    }
-
-    /// The device pool it is in, if any.
-    pub(crate) fn device(&self) -> Option<u32> {
-        self.device
-    }
-
-    /// The host block it is in. Zero for a device buffer.
+    /// The host block it is in.
     pub(crate) fn block(&self) -> u32 {
         self.block
     }
-}
-
-/// A rail's device pool. See the module docs.
-struct DevicePool {
-    shared: Arc<PoolShared>,
-
-    /// `None` only during drop.
-    region: Option<Rc<NativeRegion>>,
 }
 
 /// One registered region of host page buffers. See the module docs.
@@ -378,9 +340,6 @@ pub(crate) struct Pool {
     /// every write source. `None` only during drop.
     implicit: Option<Rc<NativeRegion>>,
 
-    /// Device page buffers by caller id, once attached.
-    device: BTreeMap<u32, DevicePool>,
-
     quota: Arc<GuardOwner>,
 
     /// Host takes refused since [`Pool::take_missed`]: demand the active
@@ -414,7 +373,6 @@ impl Pool {
             buffer_len,
             tally: Arc::default(),
             implicit: Some(implicit),
-            device: BTreeMap::new(),
             quota,
             missed: Cell::new(0),
             waker: RefCell::new(None),
@@ -439,7 +397,7 @@ impl Pool {
         quota: Option<Arc<GuardOwner>>,
     ) -> Result<u32> {
         let count = region.length() / self.buffer_len;
-        if count == 0 || count > u32::MAX as usize || region.is_device() {
+        if count == 0 || count > u32::MAX as usize {
             return Err(Error::InvalidConfiguration);
         }
 
@@ -448,7 +406,7 @@ impl Pool {
             return Err(Error::Io);
         }
 
-        let shared = PoolShared::new(base, None, self.buffer_len, count, self.tally.clone());
+        let shared = PoolShared::new(base, self.buffer_len, count, self.tally.clone());
         if let Some(waker) = self.waker.borrow().as_ref() {
             shared.register_owner(waker);
         }
@@ -465,57 +423,11 @@ impl Pool {
         Ok(id)
     }
 
-    /// Split the dma-buf `region` (from [`NativeRegion::dmabuf`]) into
-    /// device page buffers of the host buffer length, as device pool `id`.
-    /// A rail may hold several device pools (one per GPU, say), each with
-    /// its own id.
-    pub(crate) fn attach_device(&mut self, id: u32, region: Rc<NativeRegion>) -> Result<()> {
-        if self.device.contains_key(&id) {
-            return Err(Error::InvalidRequest);
-        }
-
-        let Some(memory) = region.memory().cloned() else {
-            return Err(Error::InvalidConfiguration);
-        };
-
-        let count = region.length() / self.buffer_len;
-        if count == 0 || count > u32::MAX as usize {
-            return Err(Error::InvalidConfiguration);
-        }
-
-        let shared = PoolShared::new(
-            std::ptr::null_mut(),
-            Some(memory),
-            self.buffer_len,
-            count,
-            Arc::default(),
-        );
-        if let Some(waker) = self.waker.borrow().as_ref() {
-            shared.register_owner(waker);
-        }
-        self.device.insert(
-            id,
-            DevicePool {
-                shared: Arc::new(shared),
-                region: Some(region),
-            },
-        );
-        Ok(())
-    }
-
-    /// State shared with device pages of pool `id`, if attached.
-    pub(crate) fn device_shared(&self, id: u32) -> Option<&Arc<PoolShared>> {
-        self.device.get(&id).map(|d| &d.shared)
-    }
-
     /// Register the owner's waker for buffers returned to any block or
     /// device pool, including those added later.
     pub(crate) fn register_owner(&self, waker: &Waker) {
         for block in self.blocks.values() {
             block.shared.register_owner(waker);
-        }
-        for device in self.device.values() {
-            device.shared.register_owner(waker);
         }
         *self.waker.borrow_mut() = Some(waker.clone());
     }
@@ -526,58 +438,12 @@ impl Pool {
 
     /// State shared by `buffer`'s pool.
     fn shared_of(&self, buffer: &Buffer) -> &Arc<PoolShared> {
-        if let Some(id) = buffer.device {
-            &self
-                .device
-                .get(&id)
-                .expect("device buffer without pool")
-                .shared
-        } else {
-            &self.block(buffer.block).shared
-        }
+        &self.block(buffer.block).shared
     }
 
     /// The registered region `buffer` lives in.
     pub(crate) fn region_of(&self, buffer: &Buffer) -> &Rc<NativeRegion> {
-        if let Some(id) = buffer.device {
-            let device = self.device.get(&id).expect("device buffer without pool");
-            device.region.as_ref().unwrap()
-        } else {
-            self.block(buffer.block).region.as_ref().unwrap()
-        }
-    }
-
-    /// Take a free buffer of device pool `id` straight into an owner
-    /// `state`. `None` if that pool is not attached or none is free.
-    pub(crate) fn take_device(&self, id: u32, state: BufferState) -> Option<Buffer> {
-        assert!(state.owner_held() && state != BufferState::Quarantined);
-        let device = self.device.get(&id)?;
-        device.shared.pop(state).map(|index| Buffer {
-            index,
-            block: 0,
-            device: Some(id),
-        })
-    }
-
-    /// Fence done after a write into a device buffer: hand `len` bytes to
-    /// the caller as a [`DevicePage`].
-    pub(crate) fn own_device(
-        &self,
-        buffer: Buffer,
-        len: usize,
-    ) -> std::result::Result<DevicePage, Buffer> {
-        if buffer.device.is_none() || len == 0 || len > self.buffer_len {
-            return Err(buffer);
-        }
-
-        let shared = self.shared_of(&buffer).clone();
-        shared.set(buffer.index, BufferState::Owned);
-
-        Ok(DevicePage {
-            shared,
-            index: buffer.index,
-            len,
-        })
+        self.block(buffer.block).region.as_ref().unwrap()
     }
 
     /// State shared with pages of the first block.
@@ -621,13 +487,10 @@ impl Pool {
     /// oldest active block that has one. A refusal counts as missed demand.
     pub(crate) fn take(&self, state: BufferState) -> Option<Buffer> {
         assert!(state.owner_held() && state != BufferState::Quarantined);
-        let taken = self.blocks.iter().find_map(|(&block, b)| {
-            b.shared.pop(state).map(|index| Buffer {
-                index,
-                block,
-                device: None,
-            })
-        });
+        let taken = self
+            .blocks
+            .iter()
+            .find_map(|(&block, b)| b.shared.pop(state).map(|index| Buffer { index, block }));
         if taken.is_none() {
             self.missed.set(self.missed.get() + 1);
         }
@@ -739,7 +602,7 @@ impl Pool {
         buffer: Buffer,
         len: usize,
     ) -> std::result::Result<RegisteredPage, Buffer> {
-        if buffer.device.is_some() || len == 0 || len > self.buffer_len {
+        if len == 0 || len > self.buffer_len {
             return Err(buffer);
         }
 
@@ -762,7 +625,7 @@ impl Pool {
     /// True if the NIC can no longer touch any buffer: each one is free or
     /// held by a received page, which only the CPU reads.
     pub(crate) fn nic_quiet(&self) -> bool {
-        self.blocks.values().all(Block::nic_quiet) && self.device.values().all(|d| quiet(&d.shared))
+        self.blocks.values().all(Block::nic_quiet)
     }
 
     /// Received pages still alive outside the owner.
@@ -770,11 +633,6 @@ impl Pool {
         self.blocks
             .values()
             .map(|b| Arc::strong_count(&b.shared) - 1)
-            .chain(
-                self.device
-                    .values()
-                    .map(|d| Arc::strong_count(&d.shared) - 1),
-            )
             .sum()
     }
 
@@ -782,9 +640,7 @@ impl Pool {
     /// outside `Free`.
     pub(crate) fn idle(&self) -> bool {
         let free = |shared: &PoolShared| shared.count_in(BufferState::Free) == shared.count();
-        self.outstanding() == 0
-            && self.blocks.values().all(|b| free(&b.shared))
-            && self.device.values().all(|d| free(&d.shared))
+        self.outstanding() == 0 && self.blocks.values().all(|b| free(&b.shared))
     }
 }
 
@@ -802,9 +658,6 @@ impl Drop for Pool {
                     std::mem::forget(quota);
                 }
                 std::mem::forget(block.region.take());
-            }
-            for device in self.device.values_mut() {
-                std::mem::forget(device.region.take());
             }
         }
     }
@@ -859,59 +712,6 @@ impl std::fmt::Debug for RegisteredPage {
 }
 
 impl Drop for RegisteredPage {
-    fn drop(&mut self) {
-        self.shared.push(self.index);
-    }
-}
-
-/// A received device page: no window covers it and no work request uses it.
-///
-/// The bytes are `memory()[offset()..offset() + len()]`, in memory the CPU
-/// never maps. Read them with the owner of the memory, such as a GPU kernel,
-/// and keep this value alive until that work is done. `Send` and `Sync`.
-/// Dropping it, on any thread, returns the buffer to the device pool, after
-/// which the next peer write may land there.
-pub struct DevicePage {
-    shared: Arc<PoolShared>,
-
-    index: u32,
-
-    len: usize,
-}
-
-impl DevicePage {
-    /// The memory the peer wrote into.
-    pub fn memory(&self) -> &DeviceMemory {
-        self.shared.memory.as_ref().expect("device pool memory")
-    }
-
-    /// Offset of the first received byte from the start of
-    /// [`Self::memory`] (after [`crate::DmabufMemory::offset`]).
-    pub fn offset(&self) -> u64 {
-        self.index as u64 * self.shared.buffer_len as u64
-    }
-
-    /// Number of received bytes.
-    pub fn len(&self) -> usize {
-        self.len
-    }
-
-    /// True if no bytes were received. Never true for a delivered page.
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-}
-
-impl std::fmt::Debug for DevicePage {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("DevicePage")
-            .field("index", &self.index)
-            .field("len", &self.len)
-            .finish()
-    }
-}
-
-impl Drop for DevicePage {
     fn drop(&mut self) {
         self.shared.push(self.index);
     }
@@ -1094,106 +894,5 @@ mod tests {
             assert_eq!(charge.get(), 1);
             assert_eq!(sim.live_resources(), live);
         }
-    }
-
-    #[test]
-    /// A device pool shares the buffer states and fence, hands out
-    /// `DevicePage` instead of bytes, keeps host and device buffers apart,
-    /// and leaks its region with the host region when not idle.
-    fn device_pool_buffers_and_pages() {
-        let sim = Simulation::new();
-        let device = self::device(&sim);
-        let (quota, charge) = lifetime_tests::quota();
-        let region =
-            NativeRegion::with_access(device.clone(), LEN, Access::PAGES, quota.clone()).unwrap();
-        let implicit = NativeRegion::implicit(device.clone(), quota.clone()).unwrap();
-        let mut pool = Pool::new(region, implicit, LEN, quota).unwrap();
-        let memory = crate::simulation::MemfdMemory::new(2 * LEN + 1, 0x9000).unwrap();
-        let (quota, _observer) = lifetime_tests::quota();
-        assert!(pool.take_device(0, BufferState::Binding).is_none());
-        // Host regions are refused as device pools.
-        let host =
-            NativeRegion::with_access(device.clone(), LEN, Access::PAGES, quota.clone()).unwrap();
-        assert_eq!(
-            pool.attach_device(0, host),
-            Err(Error::InvalidConfiguration)
-        );
-        let region = NativeRegion::dmabuf(device.clone(), memory.clone(), quota.clone()).unwrap();
-        pool.attach_device(0, region.clone()).unwrap();
-        assert_eq!(pool.attach_device(0, region), Err(Error::InvalidRequest));
-        let shared = pool.device_shared(0).unwrap().clone();
-        assert_eq!(shared.count(), 2);
-        let buffer = pool.take_device(0, BufferState::Binding).unwrap();
-        assert!(buffer.is_device());
-        assert_eq!(buffer.device(), Some(0));
-        assert!(pool.region_of(&buffer).is_device());
-        assert_eq!(pool.region_of(&buffer).address(), 0x9000);
-        pool.set(&buffer, BufferState::Invalidating);
-        assert_eq!(shared.state(0), BufferState::Invalidating);
-        assert_eq!(pool.shared().state(0), BufferState::Free, "host untouched");
-        // A device buffer never becomes a host page with bytes.
-        let buffer = pool.own(buffer, 10).unwrap_err();
-        let page = pool.own_device(buffer, 10).unwrap();
-        assert_eq!((page.offset(), page.len()), (0, 10));
-        assert_eq!(shared.state(0), BufferState::Owned);
-        let second = pool.take_device(0, BufferState::Binding).unwrap();
-        let second = pool.own_device(second, LEN).unwrap();
-        assert_eq!(second.offset(), LEN as u64);
-        assert!(pool.take_device(0, BufferState::Binding).is_none());
-        assert!(pool.take_device(1, BufferState::Binding).is_none());
-        let host = pool.take(BufferState::Binding).unwrap();
-        let host = pool.own_device(host, 1).unwrap_err();
-        pool.release(host);
-        drop(second);
-        assert!(!pool.idle(), "a device page is outstanding");
-        drop(shared);
-        drop(pool);
-        // Dropped while a device page lives: both regions leak with the charge.
-        assert_eq!(page.memory().length(), 2 * LEN + 1);
-        drop(page);
-        assert_eq!(charge.get(), 1);
-        assert!(
-            Arc::strong_count(&memory) > 1,
-            "leaked region keeps the owner"
-        );
-    }
-
-    #[test]
-    /// Several device pools on one rail keep their buffers apart: each id
-    /// hands out its own buffers over its own memory, and the pool is idle
-    /// only when every device pool is.
-    fn device_pools_are_kept_apart_by_id() {
-        let sim = Simulation::new();
-        let device = self::device(&sim);
-        let (quota, _charge) = lifetime_tests::quota();
-        let region =
-            NativeRegion::with_access(device.clone(), LEN, Access::PAGES, quota.clone()).unwrap();
-        let implicit = NativeRegion::implicit(device.clone(), quota.clone()).unwrap();
-        let mut pool = Pool::new(region, implicit, LEN, quota).unwrap();
-        let (quota, _observer) = lifetime_tests::quota();
-        let first = crate::simulation::MemfdMemory::new(LEN, 0x9000).unwrap();
-        let second = crate::simulation::MemfdMemory::new(2 * LEN, 0xa000).unwrap();
-        let attach = |pool: &mut Pool, id, memory| {
-            let region = NativeRegion::dmabuf(device.clone(), memory, quota.clone()).unwrap();
-            pool.attach_device(id, region)
-        };
-        attach(&mut pool, 3, first.clone()).unwrap();
-        attach(&mut pool, 7, second.clone()).unwrap();
-        assert_eq!(attach(&mut pool, 7, second), Err(Error::InvalidRequest));
-        assert_eq!(pool.device_shared(3).unwrap().count(), 1);
-        assert_eq!(pool.device_shared(7).unwrap().count(), 2);
-        let a = pool.take_device(3, BufferState::Binding).unwrap();
-        assert!(pool.take_device(3, BufferState::Binding).is_none());
-        let b = pool.take_device(7, BufferState::Binding).unwrap();
-        assert_eq!((a.device(), b.device()), (Some(3), Some(7)));
-        assert_eq!(pool.region_of(&a).address(), 0x9000);
-        assert_eq!(pool.region_of(&b).address(), 0xa000);
-        let page = pool.own_device(b, 5).unwrap();
-        assert_eq!(page.memory().length(), 2 * LEN);
-        pool.release(a);
-        assert!(!pool.idle(), "a page of pool 7 is outstanding");
-        drop(page);
-        assert!(pool.idle());
-        drop(first);
     }
 }

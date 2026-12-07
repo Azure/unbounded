@@ -22,7 +22,7 @@ use crate::{
     ffi::{
         Access, MemoryWindow, NativeDevice, NativeQueuePair, NativeRegion, WorkCompletion, opcode,
     },
-    pool::{Buffer, BufferState, DevicePage, Pool, RegisteredPage},
+    pool::{Buffer, BufferState, Pool, RegisteredPage},
 };
 
 /// A link not `Ready` this long after creation breaks.
@@ -79,10 +79,6 @@ pub enum Arrival {
     /// Write with immediate observed and the window invalidated. Exclusive
     /// CPU access.
     Page(RegisteredPage),
-
-    /// Like [`Self::Page`], for a grant made with [`crate::Client::grant_device`]:
-    /// the bytes are in device memory and the CPU never touched them.
-    Device(DevicePage),
 
     /// The peer sent `Release`. The buffer is already back in the pool.
     Released,
@@ -460,7 +456,7 @@ pub(crate) struct Link {
 
     spare_windows: Vec<usize>,
 
-    /// The device, for windows over a device pool, made on first use.
+    /// The device, for memory windows.
     device: Rc<NativeDevice>,
 
     control: Rc<NativeRegion>,
@@ -498,11 +494,6 @@ pub(crate) struct Link {
     /// first use. A window stays tied to the first region it binds, so each
     /// block keeps its own; a draining block's windows are freed.
     free_block_windows: BTreeMap<u32, Vec<usize>>,
-
-    /// Free windows tied to each device pool, by pool id. A window stays
-    /// tied to the first region it binds, so device grants never reuse host
-    /// windows or another device pool's windows.
-    free_device_windows: BTreeMap<u32, Vec<usize>>,
 
     free_slots: Vec<u32>,
 
@@ -608,7 +599,6 @@ impl Link {
             spare_windows: Vec::new(),
             device: device.clone(),
             free_block_windows: BTreeMap::new(),
-            free_device_windows: BTreeMap::new(),
             control,
             epoch,
             role,
@@ -739,9 +729,7 @@ impl Link {
 
     /// Bind a window over a free buffer and queue a `Grant`. `done` gets the
     /// tag and arrival op once the `Grant` is posted; `waited` is reported
-    /// as [`Granted::waited`]. With `device`, the buffer comes from that
-    /// device pool and the arrival is [`Arrival::Device`]: fails with
-    /// [`Error::Unavailable`] if the rail has no such device pool.
+    /// as [`Granted::waited`].
     ///
     /// When every grant slot ([`Self::grants_full`]) or every buffer of the
     /// pool is held, `done` comes back uncompleted, so the caller can fail
@@ -751,7 +739,6 @@ impl Link {
     pub(crate) fn grant(
         &mut self,
         pool: &Pool,
-        device: Option<u32>,
         transfer: [u8; 16],
         length: u32,
         deadline: Instant,
@@ -773,32 +760,19 @@ impl Link {
             return Some(done);
         }
 
-        if device.is_some_and(|id| pool.device_shared(id).is_none()) {
-            let _ = done.complete(Err(Error::Unavailable));
-            return None;
-        }
-
-        let taken = if let Some(id) = device {
-            pool.take_device(id, BufferState::Binding)
-        } else {
-            pool.take(BufferState::Binding)
-        };
-        let Some(buffer) = taken else {
+        let Some(buffer) = pool.take(BufferState::Binding) else {
             return Some(done);
         };
 
-        let free = match device {
-            Some(id) => self.free_device_windows.get_mut(&id).and_then(Vec::pop),
-            None if buffer.block() == 0 => {
-                Some(self.free_windows.pop().expect("a window per grant"))
-            }
-            None => self
-                .free_block_windows
+        let free = if buffer.block() == 0 {
+            Some(self.free_windows.pop().expect("a window per grant"))
+        } else {
+            self.free_block_windows
                 .get_mut(&buffer.block())
-                .and_then(Vec::pop),
+                .and_then(Vec::pop)
         };
-        // At most one window per concurrent grant per block or device pool,
-        // so each one's windows never exceed the grant cap.
+        // At most one window per concurrent grant per block, so each one's
+        // windows never exceed the grant cap.
         let window = match free.map_or_else(|| self.new_window(), Ok) {
             Ok(window) => window,
             Err(error) => {
@@ -847,15 +821,15 @@ impl Link {
     /// Return `window`, used for `buffer`, to its free list. A window of a
     /// draining block is freed, releasing its hold on the block's region.
     fn free_window(&mut self, pool: &Pool, buffer: &Buffer, window: usize) {
-        match buffer.device() {
-            Some(id) => self.free_device_windows.entry(id).or_default().push(window),
-            None if buffer.block() == 0 => self.free_windows.push(window),
-            None if pool.block_active(buffer.block()) => self
-                .free_block_windows
+        if buffer.block() == 0 {
+            self.free_windows.push(window);
+        } else if pool.block_active(buffer.block()) {
+            self.free_block_windows
                 .entry(buffer.block())
                 .or_default()
-                .push(window),
-            None => self.drop_window(window),
+                .push(window);
+        } else {
+            self.drop_window(window);
         }
     }
 
@@ -1204,15 +1178,12 @@ impl Link {
 
                 match outcome {
                     Outcome::Written(len) => {
-                        let page = if buffer.is_device() {
-                            pool.own_device(buffer, len as usize).map(Arrival::Device)
-                        } else {
-                            pool.own(buffer, len as usize).map(Arrival::Page)
-                        }
-                        .map_err(|buffer| {
-                            self.quarantine.push(buffer);
-                            Break::Error
-                        })?;
+                        let page = pool.own(buffer, len as usize).map(Arrival::Page).map_err(
+                            |buffer| {
+                                self.quarantine.push(buffer);
+                                Break::Error
+                            },
+                        )?;
 
                         if let Some(arrival) = entry.arrival.take() {
                             // A dropped op hands the page back; dropping it frees the buffer.

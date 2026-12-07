@@ -168,9 +168,10 @@ fn poll<T>(op: &Op<T>) -> Option<Result<T>> {
 
 fn grant(side: &mut Side, length: u32, deadline: Instant, now: Instant) -> Op<Granted> {
     let (granted, done) = op();
-    if let Some(done) = side.link.grant(
-        &side.pool, None, [7; 16], length, deadline, false, done, now,
-    ) {
+    if let Some(done) = side
+        .link
+        .grant(&side.pool, [7; 16], length, deadline, false, done, now)
+    {
         let _ = done.complete(Err(Error::Overloaded));
     }
     granted
@@ -212,7 +213,7 @@ fn transfer(p: &mut Pair, to_a: bool, bytes: &[u8]) -> RegisteredPage {
     assert_eq!(poll(&written), Some(Ok(())));
     match poll(&arrival).unwrap().unwrap() {
         Arrival::Page(page) => page,
-        Arrival::Released | Arrival::Device(_) => panic!("expected a page"),
+        Arrival::Released => panic!("expected a page"),
     }
 }
 
@@ -1238,7 +1239,7 @@ fn direct_write_reads_in_place_and_holds_the_source_until_completion() {
         assert_eq!(Arc::strong_count(&source), 1, "released on completion");
         match poll(&arrival).unwrap().unwrap() {
             Arrival::Page(page) => assert_eq!(page.bytes(), &source[..]),
-            Arrival::Released | Arrival::Device(_) => panic!("expected a page"),
+            Arrival::Released => panic!("expected a page"),
         }
         finish(p);
     });
@@ -1270,7 +1271,7 @@ fn direct_writes_accept_boxed_and_static_sources() {
             assert_eq!(Arc::strong_count(&source), 1, "released on completion");
             match poll(&arrival).unwrap().unwrap() {
                 Arrival::Page(page) => assert_eq!(page.bytes(), &expected[..]),
-                Arrival::Released | Arrival::Device(_) => panic!("expected a page"),
+                Arrival::Released => panic!("expected a page"),
             }
         }
         finish(p);

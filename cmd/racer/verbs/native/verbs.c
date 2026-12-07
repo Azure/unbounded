@@ -134,20 +134,19 @@ _Static_assert(RDMA_CM_EVENT_ADDR_RESOLVED == 0 && RDMA_CM_EVENT_ADDR_ERROR == 1
 struct rdma_verbs_device { struct ibv_context *ctx; struct ibv_pd *pd; struct ibv_context **cm_list; };
 /* A QP. `id` is set when the connection manager created it. */
 struct rdma_verbs_qp { struct ibv_qp *qp; struct rdma_cm_id *id; };
-/* `bytes` is NULL for an implicit or dma-buf region. `addr` is the address
- * windows bind from: the buffer pointer, or the dma-buf iova. `device` is set
- * for a dma-buf region. `mapped` is the mmap length when the buffer came
+/* `bytes` is NULL for an implicit region. `addr` is the address windows bind
+ * from: the buffer pointer. `mapped` is the mmap length when the buffer came
  * from mmap. */
 struct rdma_verbs_mr {
-    struct ibv_mr *mr; void *bytes; size_t length; uint64_t addr; int device; size_t mapped;
+    struct ibv_mr *mr; void *bytes; size_t length; uint64_t addr; size_t mapped;
 };
 
 /* ABI version. Rust refuses to load any other value.
- * Version 5 added rdma_verbs_register_dmabuf. Version 6 added registration
- * mode in C. Version 7 moved registration mode, the connection manager state
- * machine, and the work request ledger to Rust; this file now only wraps
- * verbs and librdmacm calls. Version 8 added rdma_verbs_prefetch. */
-uint32_t rdma_verbs_abi(void) { return 10; }
+ * Version 6 added registration mode in C. Version 7 moved registration mode,
+ * the connection manager state machine, and the work request ledger to Rust;
+ * this file now only wraps verbs and librdmacm calls. Version 8 added
+ * rdma_verbs_prefetch. Version 11 removed dma-buf device pools. */
+uint32_t rdma_verbs_abi(void) { return 11; }
 
 /* Distinct from negative errno: cleanup leaked a resource. Rust must keep
  * the admission owner and adapter loaded. Stop before another resource leaks. */
@@ -498,23 +497,6 @@ void *rdma_verbs_register(struct rdma_verbs_device *d, uint64_t length, uint32_t
     m->addr = (uintptr_t)m->bytes;
     m->mr = ibv_reg_mr(d->pd, m->bytes, (size_t)length, flags);
     if (!m->mr) { free_buffer(m->bytes, m->mapped); free(m); return NULL; }
-    return m;
-}
-/* Register `length` bytes of a dma-buf, starting at `offset` in it, as page
- * buffers (LOCAL_WRITE | MW_BIND, so peers write only through windows).
- * Windows over it bind from `iova`. The caller keeps the memory behind the
- * dma-buf alive until deregister succeeds. The kernel holds its own reference
- * to the dma-buf, so `fd` may be closed after this returns. The CPU cannot
- * reach the memory: rdma_verbs_bytes returns NULL. Needs rdma-core 34 or later. */
-void *rdma_verbs_register_dmabuf(struct rdma_verbs_device *d, uint64_t offset, uint64_t length,
-                                 uint64_t iova, int fd) {
-    if (!length || length > SIZE_MAX || fd < 0) return NULL;
-    struct rdma_verbs_mr *m = calloc(1, sizeof(*m));
-    if (!m) return NULL;
-    m->length = (size_t)length; m->addr = iova; m->device = 1;
-    m->mr = ibv_reg_dmabuf_mr(d->pd, offset, (size_t)length, iova, fd,
-                              IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_MW_BIND);
-    if (!m->mr) { free(m); return NULL; }
     return m;
 }
 /* Deregister and free the buffer, if this side allocated one. */

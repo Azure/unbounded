@@ -6,11 +6,10 @@
 //! the native thread through bounded command queues.
 //!
 //! This crate runs no executor. Its only threads are short-lived helpers
-//! that pin and register page and device pools (`ibv_reg_mr`,
-//! `ibv_reg_dmabuf_mr`) so the owner keeps serving meanwhile, and a few
-//! reaper threads that destroy queue pairs and connection manager ids, paced,
-//! because those calls can hang in the kernel on a failing device (see
-//! `reaper.rs`); the RDMA
+//! that pin and register page pools (`ibv_reg_mr`) so the owner keeps serving
+//! meanwhile, and a few reaper threads that destroy queue pairs and
+//! connection manager ids, paced, because those calls can hang in the kernel
+//! on a failing device (see `reaper.rs`); the RDMA
 //! connection manager is an event-driven state machine the owner advances
 //! when polled. Time and randomness come from the explicit
 //! `racer_io::WorkerCtx` passed to `Owner::new`.
@@ -114,7 +113,7 @@ pub use node::{
     EXPOSED_GRACE, ImmediateWake, LinkCounts, LinkKey, LinkSelector, LinkState, NodeConfig, Opened,
     Owner, OwnerLoop, OwnerPort, SETUP_TIMEOUT, Setup, node,
 };
-pub use pool::{BufferState, DevicePage, RegisteredPage};
+pub use pool::{BufferState, RegisteredPage};
 pub use role::{DRAIN_REPORT, OwnerRole, OwnerStop};
 pub use sizing::{BlockCharge, Growth, PoolSizing, PoolSizings};
 
@@ -142,37 +141,6 @@ pub fn inventory() -> Result<Vec<PortInfo>> {
         })
         .collect())
 }
-
-/// Memory outside this crate that the NIC reaches through a Linux dma-buf,
-/// such as GPU memory exported with `cuMemGetHandleForAddressRange`.
-///
-/// A device pool built over it (see [`Client::attach_device`]) lets peers
-/// write pages straight into this memory. The CPU never maps or copies it:
-/// device pages can only receive, and their bytes are only reachable through
-/// the owner (for example a GPU kernel).
-///
-/// The crate keeps the owning [`DeviceMemory`] alive while the memory is
-/// registered. If deregistration fails, the owner is leaked on purpose, like a
-/// [`Guard`], so the memory is never freed while the NIC may still write it.
-pub trait DmabufMemory: Send + Sync {
-    /// The dma-buf descriptor. Read only on the native thread, during
-    /// registration. The kernel keeps its own reference after that.
-    fn fd(&self) -> std::os::fd::BorrowedFd<'_>;
-
-    /// Byte offset of this memory inside the dma-buf.
-    fn offset(&self) -> u64;
-
-    /// Usable bytes from [`Self::offset`]. Split into page buffers of the
-    /// node's buffer length.
-    fn length(&self) -> usize;
-
-    /// The address the NIC uses for the first byte. Windows over this memory
-    /// bind from it.
-    fn iova(&self) -> u64;
-}
-
-/// The owner of a device pool's memory. See [`DmabufMemory`].
-pub type DeviceMemory = Arc<dyn DmabufMemory>;
 
 /// Any value you want kept alive as long as a slot's RDMA resources live.
 ///

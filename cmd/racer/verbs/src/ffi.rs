@@ -8,7 +8,7 @@
 //! the device mode (window or registration, see `registration.rs`), the work
 //! request ledger in [`NativeQueuePair`], and the connection manager state
 //! machine.
-use crate::{DeviceMemory, Error, GuardOwner, Result};
+use crate::{Error, GuardOwner, Result};
 
 use std::{
     cell::{Cell, RefCell},
@@ -247,7 +247,8 @@ const WC_IMM: u32 = 1;
 
 /// Native adapter ABI version this crate speaks.
 #[cfg(any(test, all(feature = "native", target_os = "linux")))]
-const ABI_VERSION: u32 = 10;
+#[cfg(all(feature = "native", target_os = "linux"))]
+const ABI_VERSION: u32 = 11;
 
 /// Completions one [`NativeQueuePair::progress_with`] call reads. A full
 /// batch means more may be waiting without a new channel event.
@@ -311,10 +312,6 @@ impl Access {
     /// a registration-mode source region. Never passed to
     /// `rdma_verbs_register`; only a local write source.
     pub(crate) const IMPLICIT: Self = Self(8);
-
-    /// Marks a dma-buf page region from `rdma_verbs_register_dmabuf`. Never
-    /// passed to `rdma_verbs_register`; peers write it through windows only.
-    pub(crate) const DEVICE: Self = Self(1 | 16);
 
     /// The raw ABI value.
     pub(crate) fn bits(self) -> u32 {
@@ -439,8 +436,6 @@ native_api! {
     register_implicit: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
 
     prefetch: unsafe extern "C" fn(*mut c_void, u64, u32) -> c_int,
-
-    register_dmabuf: unsafe extern "C" fn(*mut c_void, u64, u64, u64, c_int) -> *mut c_void,
 
     deregister: unsafe extern "C" fn(*mut c_void) -> c_int,
 
@@ -978,9 +973,6 @@ fn discover_with_api(
 ///
 /// Posts do not track which ranges the NIC may touch; their caller must.
 /// Holds the node's guard and leaks it if deregister fails.
-///
-/// A dma-buf region (`memory` is set) has no CPU mapping. It can only be
-/// bound to windows for receives; sends, writes, and receives reject it.
 pub(crate) struct NativeRegion {
     device: Rc<NativeDevice>,
 
@@ -990,10 +982,6 @@ pub(crate) struct NativeRegion {
 
     /// The local key. 0 without `raw`.
     lkey: u32,
-
-    /// The dma-buf owner. Kept alive while registered, and leaked with the
-    /// region if deregister fails.
-    memory: Option<DeviceMemory>,
 
     /// Allocated size.
     length: usize,
@@ -1024,62 +1012,10 @@ impl NativeRegion {
             device,
             raw: Some(raw),
             lkey,
-            memory: None,
             length,
             quota: Some(quota),
             access,
         }))
-    }
-
-    /// Register all of `memory`'s dma-buf range as page buffers. `memory`
-    /// stays alive until deregister succeeds, or forever if it fails.
-    /// Window mode only. The owner registers through [`Registering::dmabuf`]
-    /// instead; tests build device pools with this synchronous form.
-    #[cfg(test)]
-    pub(crate) fn dmabuf(
-        device: Rc<NativeDevice>,
-        memory: DeviceMemory,
-        quota: Arc<GuardOwner>,
-    ) -> Result<Rc<Self>> {
-        use std::os::fd::AsRawFd;
-
-        let length = memory.length();
-        if length == 0 || u64::try_from(length).is_err() {
-            return Err(Error::InvalidRange);
-        }
-        if device.mode != Mode::Window {
-            return Err(Error::Unavailable);
-        }
-        let raw = NonNull::new(unsafe {
-            (device.api.register_dmabuf)(
-                device.raw.as_ptr(),
-                memory.offset(),
-                length as u64,
-                memory.iova(),
-                memory.fd().as_raw_fd(),
-            )
-        })
-        .ok_or(Error::Unavailable)?;
-        let lkey = unsafe { (device.api.lkey)(raw.as_ptr()) };
-        Ok(Rc::new(Self {
-            device,
-            raw: Some(raw),
-            lkey,
-            memory: Some(memory),
-            length,
-            quota: Some(quota),
-            access: Access::DEVICE,
-        }))
-    }
-
-    /// The dma-buf owner, if this is a dma-buf region.
-    pub(crate) fn memory(&self) -> Option<&DeviceMemory> {
-        self.memory.as_ref()
-    }
-
-    /// True for a dma-buf region from [`Self::dmabuf`].
-    pub(crate) fn is_device(&self) -> bool {
-        self.memory.is_some()
     }
 
     /// The zero-copy write source region over the whole process address
@@ -1110,7 +1046,6 @@ impl NativeRegion {
             device,
             raw,
             lkey,
-            memory: None,
             length: usize::MAX,
             quota: Some(quota),
             access: Access::IMPLICIT,
@@ -1147,11 +1082,11 @@ impl NativeRegion {
     /// The start of the registered buffer, valid while `self` lives.
     ///
     /// The caller must not read or write any range the NIC may still access.
-    /// Null for an implicit or dma-buf region.
+    /// Null for an implicit region.
     pub(crate) fn as_ptr(&self) -> *mut u8 {
         match self.raw {
-            Some(raw) if !self.is_device() => unsafe { (self.device.api.bytes)(raw.as_ptr()) },
-            _ => std::ptr::null_mut(),
+            Some(raw) => unsafe { (self.device.api.bytes)(raw.as_ptr()) },
+            None => std::ptr::null_mut(),
         }
     }
 
@@ -1165,9 +1100,6 @@ impl NativeRegion {
 
     /// The address peers use to write here.
     pub(crate) fn address(&self) -> u64 {
-        if let Some(memory) = &self.memory {
-            return memory.iova();
-        }
         let Some(raw) = self.raw else {
             return 0;
         };
@@ -1297,8 +1229,8 @@ fn prefer_node(node: Option<usize>) -> bool {
 
 /// A region registration running off the owner thread.
 ///
-/// Pinning and registering a large buffer (`ibv_reg_mr`, `ibv_reg_dmabuf_mr`)
-/// can block for a long time, so the native call runs on a short-lived
+/// Pinning and registering a large buffer (`ibv_reg_mr`) can block for a
+/// long time, so the native call runs on a short-lived
 /// helper thread while the owner keeps serving. Only that one call leaves
 /// the owner thread; the result becomes a [`NativeRegion`] on the owner in
 /// [`Self::finish`]. Under the simulation the call runs inline (the
@@ -1306,12 +1238,10 @@ fn prefer_node(node: Option<usize>) -> bool {
 /// keeps it pending.
 ///
 /// Dropped unfinished, it frees a finished registration, but leaks the
-/// device, the dma-buf owner, and the charge (quarantined) if the helper is
-/// still running, since the helper may still use them.
+/// device and the charge (quarantined) if the helper is still running, since
+/// the helper may still use them.
 pub(crate) struct Registering {
     device: Option<Rc<NativeDevice>>,
-
-    memory: Option<DeviceMemory>,
 
     length: usize,
 
@@ -1343,7 +1273,6 @@ impl Registering {
         let node = device.numa_node();
         Ok(Self::start(
             device,
-            None,
             length,
             access,
             quota,
@@ -1374,7 +1303,6 @@ impl Registering {
         let raw = device.raw.as_ptr() as usize;
         Ok(Some(Self::start(
             device,
-            None,
             usize::MAX,
             Access::IMPLICIT,
             quota,
@@ -1384,45 +1312,9 @@ impl Registering {
         )))
     }
 
-    /// Start registering all of `memory`'s dma-buf range, as
-    /// [`NativeRegion::dmabuf`] does. `wake` runs once it finishes.
-    pub(crate) fn dmabuf(
-        device: Rc<NativeDevice>,
-        memory: DeviceMemory,
-        quota: Arc<GuardOwner>,
-        wake: RegisterWake,
-    ) -> Result<Self> {
-        use std::os::fd::AsRawFd;
-
-        let length = memory.length();
-        if length == 0 || u64::try_from(length).is_err() {
-            return Err(Error::InvalidRange);
-        }
-        if device.mode != Mode::Window {
-            return Err(Error::Unavailable);
-        }
-        let register = device.api.register_dmabuf;
-        let raw = device.raw.as_ptr() as usize;
-        let (offset, iova, fd) = (memory.offset(), memory.iova(), memory.fd().as_raw_fd());
-        // `memory` (and so `fd`) lives in the returned value until the
-        // helper is done, or forever if it is dropped first.
-        Ok(Self::start(
-            device,
-            Some(memory),
-            length,
-            Access::DEVICE,
-            quota,
-            wake,
-            None,
-            move || unsafe { register(raw as *mut c_void, offset, length as u64, iova, fd) }
-                as usize,
-        ))
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn start(
         device: Rc<NativeDevice>,
-        memory: Option<DeviceMemory>,
         length: usize,
         access: Access,
         quota: Arc<GuardOwner>,
@@ -1474,7 +1366,6 @@ impl Registering {
         }
         Self {
             device: Some(device),
-            memory,
             length,
             access,
             quota: Some(quota),
@@ -1507,7 +1398,6 @@ impl Registering {
     fn take(&mut self) -> Option<Rc<NativeRegion>> {
         let raw = NonNull::new(self.slot.raw.swap(0, Ordering::AcqRel) as *mut c_void);
         let device = self.device.take()?;
-        let memory = self.memory.take();
         let quota = self.quota.take();
         let raw = raw?;
         let lkey = unsafe { (device.api.lkey)(raw.as_ptr()) };
@@ -1515,7 +1405,6 @@ impl Registering {
             device,
             raw: Some(raw),
             lkey,
-            memory,
             length: self.length,
             quota,
             access: self.access,
@@ -1533,10 +1422,9 @@ impl Drop for Registering {
             drop(self.take());
             return;
         }
-        // The helper may still use the device and the dma-buf: leak them
-        // with the charge, which can then never drain.
+        // The helper may still use the device: leak it with the charge,
+        // which can then never drain.
         std::mem::forget(self.device.take());
-        std::mem::forget(self.memory.take());
         if let Some(quota) = self.quota.take() {
             quota.quarantine();
             std::mem::forget(quota);
@@ -1545,14 +1433,13 @@ impl Drop for Registering {
 }
 
 impl Drop for NativeRegion {
-    /// Deregister. On failure, leak the device, guard, and dma-buf owner.
+    /// Deregister. On failure, leak the device and guard.
     fn drop(&mut self) {
         let Some(raw) = self.raw else {
             return;
         };
         if unsafe { (self.device.api.deregister)(raw.as_ptr()) } != 0 {
             std::mem::forget(self.device.clone());
-            std::mem::forget(self.memory.take());
             self.quota.as_ref().unwrap().quarantine();
             std::mem::forget(self.quota.take());
         }
@@ -2298,7 +2185,6 @@ impl<T> NativeQueuePair<T> {
         post: impl FnOnce(&mut Vec<NonNull<c_void>>) -> c_int,
     ) -> Result<()> {
         if (region.is_implicit() && (recv || opcode != opcode::RDMA_WRITE))
-            || (region.is_device() && !matches!(opcode, opcode::BIND_MW | opcode::LOCAL_INV))
             || !Rc::ptr_eq(&region.device, &self.device)
             || !region.contains(offset, length)
             || self.pending.borrow().contains_key(&id)
@@ -2726,20 +2612,6 @@ mod tests {
     }
 
     #[test]
-    /// The C adapter reports the ABI version Rust requires and exports the
-    /// dma-buf registration with the signature Rust calls.
-    fn c_adapter_abi_version_and_dmabuf_signature_match() {
-        let source = include_str!("../native/verbs.c");
-        assert!(source.contains(&format!(
-            "uint32_t rdma_verbs_abi(void) {{ return {ABI_VERSION}; }}"
-        )));
-        assert!(source.contains(
-            "void *rdma_verbs_register_dmabuf(struct rdma_verbs_device *d, uint64_t offset, \
-             uint64_t length,\n                                 uint64_t iova, int fd)"
-        ));
-    }
-
-    #[test]
     /// Reject queue pair numbers outside the native 24-bit field.
     fn endpoint_rejects_invalid_native_parameters() {
         let mut e = Endpoint {
@@ -2920,17 +2792,6 @@ pub(crate) mod lifetime_tests {
     /// Nothing to prefetch without implicit ODP.
     unsafe extern "C" fn prefetch(_: *mut c_void, _: u64, _: u32) -> c_int {
         libc::EOPNOTSUPP
-    }
-
-    /// The fixture device has no dma-buf support.
-    unsafe extern "C" fn register_dmabuf(
-        _: *mut c_void,
-        _: u64,
-        _: u64,
-        _: u64,
-        _: c_int,
-    ) -> *mut c_void {
-        std::ptr::null_mut()
     }
 
     /// Allocate a fixture queue pair with a fixed valid number.
@@ -3224,7 +3085,6 @@ pub(crate) mod lifetime_tests {
             register,
             register_implicit,
             prefetch,
-            register_dmabuf,
             deregister,
             bytes,
             lkey,
@@ -4056,7 +3916,6 @@ pub(crate) mod lifetime_tests {
         let owner = std::thread::current().id();
         let registering = Registering::start(
             region.device.clone(),
-            None,
             64,
             Access::PAGES,
             quota,
@@ -4097,7 +3956,6 @@ pub(crate) mod lifetime_tests {
                 let started = started.clone();
                 Registering::start(
                     region.device.clone(),
-                    None,
                     64,
                     Access::PAGES,
                     quota,
@@ -4131,7 +3989,6 @@ pub(crate) mod lifetime_tests {
         let (quota, charged) = quota();
         let registering = Registering::start(
             region.device.clone(),
-            None,
             64,
             Access::PAGES,
             quota,
@@ -4156,7 +4013,6 @@ pub(crate) mod lifetime_tests {
         let (finished, done) = std::sync::mpsc::channel::<()>();
         let registering = Registering::start(
             region.device.clone(),
-            None,
             64,
             Access::PAGES,
             charge,
@@ -4180,7 +4036,6 @@ pub(crate) mod lifetime_tests {
         let (quota, charged) = quota();
         let registering = Registering::start(
             region.device.clone(),
-            None,
             64,
             Access::PAGES,
             quota,

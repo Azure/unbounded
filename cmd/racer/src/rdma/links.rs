@@ -1507,7 +1507,7 @@ impl PendingReceive {
             .await;
         let page = match arrival {
             Ok(Arrival::Page(page)) => page,
-            Ok(Arrival::Released | Arrival::Device(_)) => return Err(Error::Io),
+            Ok(Arrival::Released) => return Err(Error::Io),
             Err(error @ Error::Canceled) => return Err(error),
             Err(_) => {
                 scope.check()?;
