@@ -97,7 +97,11 @@ REPAIR_CRD = "machineoperationcredentials.unbounded-cloud.io"
 NET_CONFIG_DATA_SENTINEL = "operator-upgrade-e2e-sentinel"
 NET_CONFIG_BINARY_SENTINEL = "operator-upgrade-e2e-sentinel.bin"
 
-PAUSE_IMAGE = "registry.k8s.io/pause:3.10"
+# The tag of every image the test builds. The operator runs each component image
+# from the install's registry at the operator's own version, so the operator is
+# built with this tag as its version.
+IMAGE_TAG = "e2e"
+OPERATOR_IMAGE_NAME = "unbounded-operator"
 
 # CIDRs for the Site spec. Because the old install uses --manage-cni-plugin=false
 # these are never applied to the kind node's CNI. The cluster Site's node CIDR is
@@ -249,10 +253,10 @@ def registry_host(port: int) -> str:
 def images(port: int) -> dict[str, str]:
     reg = registry_host(port)
     return {
-        "net_controller": f"{reg}/unbounded-net-controller:e2e",
-        "net_node": f"{reg}/unbounded-net-node:e2e",
-        "machina": f"{reg}/machina:e2e",
-        "operator": f"{reg}/unbounded-operator:e2e",
+        "net_controller": f"{reg}/unbounded-net-controller:{IMAGE_TAG}",
+        "net_node": f"{reg}/unbounded-net-node:{IMAGE_TAG}",
+        "machina": f"{reg}/machina:{IMAGE_TAG}",
+        "operator": f"{reg}/{OPERATOR_IMAGE_NAME}:{IMAGE_TAG}",
     }
 
 
@@ -424,15 +428,10 @@ def cmd_build_images(args: argparse.Namespace) -> None:
     make(["image-machina-local", f"MACHINA_IMAGE={imgs['machina']}", *eng])
     run([engine, "push", imgs["machina"]])
 
-    # The operator's embedded manifests must reference the registry-hosted
-    # component images (imagePullPolicy is Always and there is no runtime
-    # override), so bake those refs in at operator-build time.
     make([
         "image-unbounded-operator-local",
         f"UNBOUNDED_OPERATOR_IMAGE={imgs['operator']}",
-        f"NET_CONTROLLER_IMAGE={imgs['net_controller']}",
-        f"NET_NODE_IMAGE={imgs['net_node']}",
-        f"MACHINA_IMAGE={imgs['machina']}",
+        f"VERSION={IMAGE_TAG}",
         *eng,
     ])
     run([engine, "push", imgs["operator"]])
@@ -584,7 +583,6 @@ def cmd_install_old(args: argparse.Namespace) -> None:
 
 
 def _current_install_command(args: argparse.Namespace) -> list[str]:
-    imgs = images(args.registry_port)
     plugin = REPO_ROOT / "bin" / "kubectl-unbounded"
     if not plugin.exists():
         die(f"expected current plugin at {plugin}; run upgrade first")
@@ -592,8 +590,8 @@ def _current_install_command(args: argparse.Namespace) -> list[str]:
     return [
         str(plugin), "install",
         "--kubeconfig", str(KUBECONFIG),
-        "--operator-image", imgs["operator"],
-        "--metalman-image", PAUSE_IMAGE,
+        "--image-registry", registry_host(args.registry_port),
+        "--operator-image", f"{OPERATOR_IMAGE_NAME}:{IMAGE_TAG}",
         "--wait", "--timeout", "5m",
     ]
 
