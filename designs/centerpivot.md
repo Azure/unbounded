@@ -223,11 +223,15 @@ than reading it once.
 3. **Update check.** It sends Nebraska one check as the node: the instance ID
    and version from `agent-info`, the node's architecture (`arm64` sent as
    `aarch64`, as the agent does), and the server, the node's app ID, and the
-   track the request will name. It never sends pings or progress events; the
-   only event it sends is the one that ends a grant (section 4.7). Nebraska
-   records the service's IP address for the node until the agent's next check.
-   With no update, or a refusal, it gives the slot back. With "update in
-   progress", it ends that update (section 4.7) and gives the slot back.
+   track the request will name. Since the check may take a grant, the service
+   records it in the node's state, with the time, before sending it; if the
+   result is lost, it sends the same check again, which Nebraska answers with
+   the same grant, and keeps the recorded time. It never sends pings or
+   progress events; the only event it sends is the one that ends a grant
+   (section 4.7). Nebraska records the service's IP address for the node until
+   the agent's next check. With no update, or a refusal, it gives the slot
+   back. With "update in progress", it ends that update (section 4.7) and
+   gives the slot back.
 4. **Stage.** With a grant for version V, it writes a `stage` request at once.
    The agent's own check gets the same grant, and it downloads V into the
    unused copy while the node keeps running.
@@ -302,7 +306,7 @@ stateDiagram-v2
 | State | What the service does | Leaves when | Deadline, and what happens at it |
 |---|---|---|---|
 | Idle | Nothing. | The node is due and gets a slot. | |
-| Checking | The drain check, then the update check. | No update, a refusal, or a node it can't drain: back to Idle. A grant: Staging. "Update in progress": ends it, then Idle. | |
+| Checking | The drain check, then records the update check, then sends it. | No update, a refusal, or a node it can't drain: back to Idle. A grant: Staging. "Update in progress": ends it, then Idle. | |
 | Staging | Writes `stage`, and waits for its status. | `Success`: Draining. `AlreadyAtTarget`, or a failure: Idle. `InvalidRequest`: checks again, and stages the new version if the channel moved. | No status within the status deadline, or no final one within the stage deadline (section 4.8): holds the node. |
 | Draining | Taints the node, and evicts its pods. | All pods moved and time left: Finalizing. | At the drain deadline, or with too little time left: removes the taint, and goes back to Idle. |
 | Finalizing | Writes `finalize`. | `Success`: Restarting. `AlreadyAtTarget`: Recovering. `NotStaged`: Staging. A failure: Idle. | As in Staging, with the finalize deadline; holds the node, keeping the taint. |
@@ -424,7 +428,7 @@ that happens only if the service itself stopped for a while.
 |---|---|---|
 | `stage` reports `AlreadyAtTarget` | The node already runs V: back to Idle. The service's check took a grant with the older version `agent-info` showed, so it ends that grant. | |
 | `stage` reports `OperationFailed` or `AgentInternalError` | Back to Idle; counts an attempt. | The node, after 3 attempts |
-| `stage` reports `InvalidRequest` | Checks Nebraska again. If the channel moved, so the grant is now for another version, stages that, keeping the grant's time. Otherwise holds the node: the request is wrong. | The node |
+| `stage` reports `InvalidRequest` | Repeats the grant's own check. If the channel moved, so the grant is now for another version, stages that, keeping the grant's time. Otherwise holds the node: the request is wrong. | The node |
 | `finalize` reports `OperationFailed` | Removes the taint, back to Idle; counts an attempt. | The node, after 3 attempts |
 | `finalize` reports `AgentInternalError` or `InvalidRequest` | Holds the node and keeps the taint. After `AgentInternalError`, the node may be set to start from the new copy at its next restart. | The node |
 | `finalize` reports `NotStaged` | Stages again. | |
@@ -478,8 +482,10 @@ To make a stop visible:
    Machine's `state` survives, and `trident-acl-agent` waits for the Node to
    return. While the Node is gone, the Machine uses a slot. The service
    continues the update if the agent reports its commit, and otherwise ends the
-   grant and starts over at a later check. If the Node isn't back by the
-   restart deadline, the service holds the node. Labels the service reads
+   grant and starts over at a later check. It never writes the update's
+   request to the new Node, which wasn't drained, though it taints it while the
+   host may restart. If the Node isn't back by the restart deadline, the
+   service holds the node. Labels the service reads
    should be set through the MachineConfiguration's `nodeLabels`, so they
    survive too.
 3. **Other maintenance.** Unbounded has no shared way yet for components that

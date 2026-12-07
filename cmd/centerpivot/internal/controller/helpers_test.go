@@ -18,6 +18,7 @@ import (
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	unboundedv1alpha3 "github.com/Azure/unbounded/api/machina/v1alpha3"
 	"github.com/Azure/unbounded/cmd/centerpivot/internal/drain"
@@ -49,10 +50,18 @@ func testScheme(t *testing.T) *runtime.Scheme {
 func testClient(t *testing.T, objects ...client.Object) client.Client {
 	t.Helper()
 
+	return testClientWith(t, interceptor.Funcs{}, objects...)
+}
+
+// testClientWith returns a fake client whose calls go through funcs.
+func testClientWith(t *testing.T, funcs interceptor.Funcs, objects ...client.Object) client.Client {
+	t.Helper()
+
 	return fake.NewClientBuilder().
 		WithScheme(testScheme(t)).
 		WithObjects(objects...).
 		WithIndex(&unboundedv1alpha3.Machine{}, MachineNodeIndex, IndexMachineNode).
+		WithInterceptorFuncs(funcs).
 		Build()
 }
 
@@ -158,10 +167,11 @@ func (f *fakeNebraska) ReportFailure(_ context.Context, _ string, check omaha.Ch
 
 // fakeDrainer drains as told.
 type fakeDrainer struct {
-	blocked   error
-	left      int
-	workloads []drain.Workload
-	recovered bool
+	blocked      error
+	left         int
+	workloads    []drain.Workload
+	workloadsErr error
+	recovered    bool
 }
 
 func (f *fakeDrainer) Check(context.Context, string, drain.Options) error { return f.blocked }
@@ -169,7 +179,7 @@ func (f *fakeDrainer) Check(context.Context, string, drain.Options) error { retu
 func (f *fakeDrainer) Evict(context.Context, string, drain.Options) (int, error) { return f.left, nil }
 
 func (f *fakeDrainer) Workloads(context.Context, string, drain.Options) ([]drain.Workload, error) {
-	return f.workloads, nil
+	return f.workloads, f.workloadsErr
 }
 
 func (f *fakeDrainer) Recovered(context.Context, []drain.Workload) (bool, error) {

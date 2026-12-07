@@ -4,18 +4,23 @@
 package controller
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
 	clocktesting "k8s.io/utils/clock/testing"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	unboundedv1alpha3 "github.com/Azure/unbounded/api/machina/v1alpha3"
@@ -34,6 +39,9 @@ type harness struct {
 	nebraska *fakeNebraska
 	drainer  *fakeDrainer
 	r        *Reconciler
+	// patchErr, when set, fails the patches it returns an error for, as the
+	// API server or an admission policy would.
+	patchErr func(client.Object) error
 }
 
 func newHarness(t *testing.T) *harness {
@@ -41,11 +49,21 @@ func newHarness(t *testing.T) *harness {
 
 	h := &harness{
 		t:        t,
-		client:   testClient(t, testSite("edge", nil), testNode(t, "acl-1", "edge", running), testMachine(t, "acl-1", &State{Phase: PhaseChecking})),
 		clock:    clocktesting.NewFakePassiveClock(start),
 		nebraska: &fakeNebraska{result: omaha.Result{Kind: omaha.Granted, Version: newer}},
 		drainer:  &fakeDrainer{workloads: []drain.Workload{{Kind: "Deployment", Namespace: "apps", Name: "web", Available: 3}}},
 	}
+	h.client = testClientWith(t, interceptor.Funcs{
+		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if h.patchErr != nil {
+				if err := h.patchErr(obj); err != nil {
+					return err
+				}
+			}
+
+			return c.Patch(ctx, obj, patch, opts...)
+		},
+	}, testSite("edge", nil), testNode(t, "acl-1", "edge", running), testMachine(t, "acl-1", &State{Phase: PhaseChecking}))
 	h.r = &Reconciler{
 		Client: h.client, Reader: h.client, Namespace: "unbounded-system",
 		Nebraska: h.nebraska, Drainer: h.drainer, Clock: h.clock, Recorder: events.NewFakeRecorder(100),
@@ -131,7 +149,13 @@ func (h *harness) updateNode(change func(*corev1.Node)) {
 func (h *harness) agentAnswers(key string, code contract.Code) {
 	h.t.Helper()
 
-	request := h.request()
+	h.agentAnswersTo(h.request(), key, code)
+}
+
+// agentAnswersTo writes the agent's status for request under key.
+func (h *harness) agentAnswersTo(request contract.Request, key string, code contract.Code) {
+	h.t.Helper()
+
 	operation := request.Operation
 
 	if key == Keys.CommitStatus {
@@ -152,10 +176,31 @@ func (h *harness) agentAnswers(key string, code contract.Code) {
 func (h *harness) agentRestartsInto(version string, code contract.Code) {
 	h.t.Helper()
 
-	h.agentAnswers(Keys.CommitStatus, code)
+	h.agentRestartsAfter(h.request(), version, code)
+}
+
+// agentRestartsAfter makes the agent restart the node into version after the
+// finalize request, and report its commit with code.
+func (h *harness) agentRestartsAfter(finalize contract.Request, version string, code contract.Code) {
+	h.t.Helper()
+
+	h.agentAnswersTo(finalize, Keys.CommitStatus, code)
 	h.updateNode(func(node *corev1.Node) {
 		node.Annotations[names.AgentInfoAnnotation] = testNode(h.t, "acl-1", "edge", version).Annotations[names.AgentInfoAnnotation]
 	})
+}
+
+// recordCheck runs checking's first pass, which records the check without
+// sending it.
+func (h *harness) recordCheck() State {
+	h.t.Helper()
+
+	state := h.reconcile()
+	require.Equal(h.t, PhaseChecking, state.Phase, state.Reason)
+	require.NotNil(h.t, state.Grant, "the check is recorded")
+	require.Empty(h.t, h.nebraska.checks, "and not sent yet")
+
+	return state
 }
 
 // setUpdateTimeout changes the Site's Nebraska update timeout.
@@ -187,6 +232,8 @@ func (h *harness) runTo(phase Phase) State {
 		phase Phase
 		agent func()
 	}{
+		// Checking records its check, then sends it.
+		{PhaseChecking, func() {}},
 		{PhaseStaging, func() {}},
 		{PhaseDraining, func() { h.agentAnswers(Keys.Status, contract.CodeSuccess) }},
 		{PhaseFinalizing, func() {}},
@@ -194,10 +241,11 @@ func (h *harness) runTo(phase Phase) State {
 		{PhaseRecovering, func() { h.agentRestartsInto(newer, contract.CodeSuccess) }},
 	}
 
-	// Start from the step after the node's phase.
-	current := stateOf(h.t, h.client, "acl-1").Phase
+	// Start from the step after the node's phase. A node in Checking that
+	// hasn't recorded its check starts at that step.
+	current := stateOf(h.t, h.client, "acl-1")
 	for i, step := range steps {
-		if step.phase == current {
+		if step.phase == current.Phase && (current.Phase != PhaseChecking || current.Grant != nil) {
 			steps = steps[i+1:]
 
 			break
@@ -299,23 +347,31 @@ func TestCheckingGivesTheSlotBack(t *testing.T) {
 		assert.Empty(t, h.nebraska.checks, "no grant was taken")
 	})
 
-	t.Run("no update", func(t *testing.T) {
-		t.Parallel()
+	for name, result := range map[string]omaha.Result{
+		"no update":       {Kind: omaha.NoUpdate},
+		"a refused check": {Kind: omaha.Refused, Status: "error-rateLimited"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 
-		h := newHarness(t)
-		h.nebraska.result = omaha.Result{Kind: omaha.NoUpdate}
+			h := newHarness(t)
+			h.nebraska.result = result
+			h.recordCheck()
 
-		state := h.reconcile()
-		assert.Equal(t, PhaseIdle, state.Phase)
-		assert.Equal(t, start, state.LastCheck)
-		assert.NotContains(t, h.node().Annotations, Keys.Request)
-	})
+			state := h.reconcile()
+			assert.Equal(t, PhaseIdle, state.Phase)
+			assert.Equal(t, start, state.LastCheck)
+			assert.Nil(t, state.EndGrant, "Nebraska granted nothing")
+			assert.NotContains(t, h.node().Annotations, Keys.Request)
+		})
+	}
 
 	t.Run("a check whose answer is lost ends any grant it took", func(t *testing.T) {
 		t.Parallel()
 
 		h := newHarness(t)
 		h.nebraska.err = assert.AnError
+		h.recordCheck()
 
 		state := h.reconcile()
 		assert.Equal(t, PhaseIdle, state.Phase)
@@ -327,6 +383,7 @@ func TestCheckingGivesTheSlotBack(t *testing.T) {
 
 		h := newHarness(t)
 		h.nebraska.result = omaha.Result{Kind: omaha.InProgress}
+		h.recordCheck()
 
 		state := h.reconcile()
 		assert.Equal(t, PhaseIdle, state.Phase)
@@ -358,6 +415,17 @@ func TestFailures(t *testing.T) {
 			name: "stage fails",
 			at:   PhaseStaging,
 			fail: func(h *harness) { h.agentAnswers(Keys.Status, contract.CodeOperationFailed) },
+			want: PhaseIdle, attempts: 1, endsGrant: true,
+		},
+		{
+			name: "the workloads can't be listed by the stage deadline",
+			at:   PhaseStaging,
+			fail: func(h *harness) {
+				h.agentAnswers(Keys.Status, contract.CodeSuccess)
+				h.drainer.workloadsErr = assert.AnError
+				require.Error(h.t, h.tryReconcile(), "tried again until the deadline")
+				h.wait(h.settings().StageDeadline())
+			},
 			want: PhaseIdle, attempts: 1, endsGrant: true,
 		},
 		{
@@ -621,8 +689,11 @@ func TestRebuilds(t *testing.T) {
 		finalize := h.request()
 
 		h.rebuildNode()
-		h.updateNode(func(node *corev1.Node) { node.Annotations[Keys.Request] = mustMarshal(t, finalize) })
-		h.agentRestartsInto(newer, contract.CodeSuccess)
+		assert.Equal(t, PhaseFinalizing, h.reconcile().Phase, "waiting for a commit on the new Node")
+		assert.NotContains(t, h.node().Annotations, Keys.Request, "the new Node, never drained, isn't asked to finalize")
+		assert.True(t, h.tainted(), "the host may still restart into the new version")
+
+		h.agentRestartsAfter(finalize, newer, contract.CodeSuccess)
 
 		assert.Equal(t, PhaseRestarting, h.reconcile().Phase)
 		assert.Equal(t, PhaseRecovering, h.reconcile().Phase)
@@ -647,6 +718,22 @@ func TestARefusedStageChecksNebraskaAgain(t *testing.T) {
 		assert.Equal(t, "202607.13.0", state.TargetVersion)
 		assert.Equal(t, "202607.13.0", h.request().TargetVersion)
 		assert.Equal(t, start, state.Grant.At, "a repeat check doesn't restart Nebraska's clock for the grant")
+	})
+
+	t.Run("a node relabeled since repeats its grant's check", func(t *testing.T) {
+		t.Parallel()
+
+		h := newHarness(t)
+		h.runTo(PhaseStaging)
+		h.updateNode(func(node *corev1.Node) { node.Labels[names.TrackLabel] = "beta" })
+
+		h.nebraska.result = omaha.Result{Kind: omaha.Granted, Version: "202607.13.0"}
+		h.agentAnswers(Keys.Status, contract.CodeInvalidRequest)
+
+		assert.Equal(t, PhaseStaging, h.reconcile().Phase)
+		require.Len(t, h.nebraska.checks, 2)
+		assert.Equal(t, h.nebraska.checks[0], h.nebraska.checks[1], "a check for another track would take a second grant")
+		assert.Equal(t, "stable", h.request().Track)
 	})
 
 	t.Run("the request is wrong", func(t *testing.T) {
@@ -707,7 +794,8 @@ func TestTheNodesAppLabelChoosesItsApp(t *testing.T) {
 	nebraska := &fakeNebraska{result: omaha.Result{Kind: omaha.Granted, Version: newer}}
 	r := &Reconciler{Client: c, Reader: c, Nebraska: nebraska, Drainer: &fakeDrainer{}, Clock: clocktesting.NewFakePassiveClock(start)}
 
-	for _, name := range []string{"gpu-1", "unlabeled"} {
+	// Checking records the check, then sends it.
+	for _, name := range []string{"gpu-1", "gpu-1", "unlabeled"} {
 		_, err := r.Reconcile(t.Context(), reconcile.Request{NamespacedName: types.NamespacedName{Name: name}})
 		require.NoError(t, err)
 	}
@@ -734,11 +822,67 @@ func nodeOf(t *testing.T, c client.Client, name string) *corev1.Node {
 	return &node
 }
 
-func mustMarshal(t *testing.T, request contract.Request) string {
-	t.Helper()
+// TestACheckWhoseResultIsLostIsRepeated checks that a check sent in a pass
+// whose result wasn't written is sent again unchanged, as a repeat Nebraska
+// answers with the same grant, and keeps the time recorded before the first.
+func TestACheckWhoseResultIsLostIsRepeated(t *testing.T) {
+	t.Parallel()
 
-	value, err := request.Marshal()
-	require.NoError(t, err)
+	h := newHarness(t)
+	h.recordCheck()
+	h.wait(time.Minute)
 
-	return value
+	h.patchErr = func(obj client.Object) error {
+		if _, ok := obj.(*unboundedv1alpha3.Machine); ok {
+			return apierrors.NewConflict(schema.GroupResource{Group: "unbounded-cloud.io", Resource: "machines"}, obj.GetName(), errors.New("changed"))
+		}
+
+		return nil
+	}
+	require.Error(t, h.tryReconcile())
+	assert.Equal(t, PhaseChecking, stateOf(t, h.client, "acl-1").Phase)
+
+	// The drain is blocked now, but the check may already hold a grant.
+	h.patchErr = nil
+	h.drainer.blocked = assert.AnError
+
+	state := h.reconcile()
+	assert.Equal(t, PhaseStaging, state.Phase)
+	assert.Equal(t, start, state.Grant.At, "the time recorded before the first check")
+	require.Len(t, h.nebraska.checks, 2)
+	assert.Equal(t, h.nebraska.checks[0], h.nebraska.checks[1])
+}
+
+// TestARequestTheNodeRefusesIsHeldAtItsDeadline checks that a Node patch that
+// keeps failing, as when the admission policy refuses a request after its
+// Site's Nebraska source changed, doesn't stop the node's deadlines: the
+// update is held, and its grant ended, as when the agent doesn't answer.
+func TestARequestTheNodeRefusesIsHeldAtItsDeadline(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	h.runTo(PhaseDraining)
+
+	h.patchErr = func(obj client.Object) error {
+		if _, ok := obj.(*corev1.Node); ok {
+			return apierrors.NewForbidden(schema.GroupResource{Resource: "nodes"}, obj.GetName(), errors.New("denied by centerpivot-node-restriction"))
+		}
+
+		return nil
+	}
+	require.Error(t, h.tryReconcile())
+	require.Equal(t, PhaseFinalizing, stateOf(t, h.client, "acl-1").Phase)
+
+	h.wait(h.settings().StatusDeadline)
+	require.Error(t, h.tryReconcile(), "the held node's request can't be removed yet")
+
+	state := stateOf(t, h.client, "acl-1")
+	assert.Equal(t, PhaseHeld, state.Phase)
+	assert.Contains(t, state.Reason, "didn't answer the finalize request")
+	require.NotNil(t, state.EndGrant)
+
+	h.patchErr = nil
+	assert.Nil(t, h.reconcile().EndGrant)
+	assert.NotContains(t, h.node().Annotations, Keys.Request)
+	assert.True(t, h.tainted(), "the node may restart into the new version")
 }

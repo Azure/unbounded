@@ -14,6 +14,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/tools/events"
+	"k8s.io/client-go/util/workqueue"
 	"k8s.io/utils/clock"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -57,6 +58,10 @@ const (
 	pollInterval = 30 * time.Second
 	// drainInterval is how often a drain asks again to evict the pods left.
 	drainInterval = 10 * time.Second
+	// retryBase and retryMax bound how soon a failed pass is tried again. The
+	// default backoff reaches about 16 minutes, longer than grantMargin.
+	retryBase = time.Second
+	retryMax  = time.Minute
 )
 
 // Reconciler takes each node with an update slot through its update, one
@@ -76,7 +81,9 @@ type Reconciler struct {
 }
 
 // SetupWithManager runs the reconciler for every Node, and for the Node of
-// every Machine whose state changes. One node is reconciled at a time.
+// every Machine whose state changes. One node is reconciled at a time, and a
+// pass that fails is tried again within retryMax, so its deadlines still hold
+// inside the grant's margin.
 func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		Named("centerpivot").
@@ -91,7 +98,10 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 				return []reconcile.Request{{NamespacedName: client.ObjectKey{Name: machine.NodeName()}}}
 			},
 		)).
-		WithOptions(controller.Options{MaxConcurrentReconciles: 1}).
+		WithOptions(controller.Options{
+			MaxConcurrentReconciles: 1,
+			RateLimiter:             workqueue.NewTypedItemExponentialFailureRateLimiter[reconcile.Request](retryBase, retryMax),
+		}).
 		Complete(r)
 }
 
@@ -132,9 +142,11 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	p := &pass{node: node, machine: machine, state: before, settings: settings, now: r.now()}
 
 	// The Node catches up with the state first, in case the last pass ended
-	// before it did.
+	// before it did. A failure doesn't stop the pass, so the deadlines still
+	// apply: a request the Node refuses is then held like one the agent never
+	// answered. The end of the pass tries again.
 	if err := r.syncNode(ctx, p.node, p.state); err != nil {
-		return reconcile.Result{}, err
+		log.FromContext(ctx).Error(err, "Bringing the Node up to date failed; trying again after this pass")
 	}
 
 	// A grant left to end is ended first, and again at each pass until
@@ -238,9 +250,19 @@ func (r *Reconciler) advance(ctx context.Context, p *pass) (State, time.Duration
 }
 
 // checking checks that the node could be drained, then checks Nebraska for an
-// update as the node. Every outcome but a grant gives the slot back.
+// update as the node, in two passes. Nebraska may grant an update as soon as
+// it reads the check, so the first pass records the check, as the grant to
+// end if the update stops, before the second sends it. A pass that sends it
+// again, because its result wasn't written, repeats the same check, which
+// Nebraska answers with the same grant, and keeps the recorded time, which is
+// no later than Nebraska's. Every outcome but a grant gives the slot back.
 func (r *Reconciler) checking(ctx context.Context, p *pass) (State, time.Duration, error) {
 	s := p.state
+
+	if s.Grant != nil {
+		return r.sendCheck(ctx, p, s)
+	}
+
 	s.LastCheck = p.now
 
 	if p.node == nil {
@@ -259,33 +281,44 @@ func (r *Reconciler) checking(ctx context.Context, p *pass) (State, time.Duratio
 		return s.idle(p.now, reason), 0, nil
 	}
 
+	s.Grant = grantOf(check, p.now)
+
+	return s, 0, nil
+}
+
+// sendCheck sends the check the first pass of checking recorded.
+func (r *Reconciler) sendCheck(ctx context.Context, p *pass, s State) (State, time.Duration, error) {
+	if p.node == nil {
+		return s.idle(p.now, "the Node doesn't exist"), 0, nil
+	}
+
+	check := s.Grant.check()
+
 	result, err := r.updateCheck(ctx, p, check)
 	if err != nil {
 		// The check may have reached Nebraska and taken a grant, though its
 		// answer was lost. Ending a grant that wasn't taken does nothing.
-		s.Grant = grantOf(check, p.now)
-
 		return s.idle(p.now, "the update check failed: "+err.Error()), 0, nil
 	}
 
 	switch result.Kind {
 	case omaha.Granted:
 		if result.Version == check.Version {
-			s.Grant = grantOf(check, p.now)
-
 			return s.idle(p.now, "Nebraska offered the version the node runs"), 0, nil
 		}
 
-		return r.grant(p, s, check, result.Version, p.now), 0, nil
+		return r.grant(p, s, check, result.Version, s.Grant.At), 0, nil
 	case omaha.InProgress:
 		// An update that was interrupted, or that started before a hold
 		// was cleared.
-		s.Grant = grantOf(check, p.now)
-
 		return s.idle(p.now, "Nebraska had an update in progress for the node, which is ended"), 0, nil
 	case omaha.Refused:
+		s.Grant = nil
+
 		return s.idle(p.now, "Nebraska refused the update check: "+result.Status), 0, nil
 	default:
+		s.Grant = nil
+
 		return s.idle(p.now, ""), 0, nil
 	}
 }
@@ -328,6 +361,11 @@ func (r *Reconciler) staging(ctx context.Context, p *pass) (State, time.Duration
 	case contract.CodeSuccess:
 		workloads, err := r.Drainer.Workloads(ctx, p.node.Name, p.settings.Drain)
 		if err != nil {
+			// The grant is held meanwhile, so this can't wait past the stage.
+			if p.now.Sub(s.RequestedAt) >= p.settings.StageDeadline() {
+				return s.failed(p.now, "the workloads on the node couldn't be listed: "+err.Error()), 0, nil
+			}
+
 			return s, 0, err
 		}
 
@@ -341,11 +379,14 @@ func (r *Reconciler) staging(ctx context.Context, p *pass) (State, time.Duration
 
 		return s.idle(p.now, "the node already runs "+s.TargetVersion), 0, nil
 	case contract.CodeInvalidRequest:
-		// Nebraska's channel may have moved on since the grant.
-		check, err := r.checkFor(p)
-		if err != nil {
-			return s.held(p.now, err.Error(), false), 0, nil
+		// Nebraska's channel may have moved on since the grant. Only the
+		// grant's own check repeats it: a check built from today's settings
+		// or labels could take a second grant.
+		if s.Grant == nil {
+			return s.held(p.now, "the agent refused the stage request: "+status.Message, false), 0, nil
 		}
+
+		check := s.Grant.check()
 
 		result, err := r.updateCheck(ctx, p, check)
 		if err == nil && result.Kind == omaha.Granted && result.Version != s.TargetVersion && result.Version != check.Version {
@@ -660,7 +701,9 @@ func (r *Reconciler) ca(ctx context.Context, settings Settings) (string, error) 
 // syncNode gives the Node the taint and request its state calls for. An Idle
 // or Held node carries no request, so an agent that starts late can't act on
 // an old one, and take a grant nothing ends. Otherwise a request stays until
-// the next: the agent's statuses refer to it.
+// the next: the agent's statuses refer to it. A request goes only to the Node
+// its update started on: a Node rebuilt since may report the update's commit,
+// but must not be asked to carry out a step its predecessor was drained for.
 func (r *Reconciler) syncNode(ctx context.Context, node *corev1.Node, state State) error {
 	if node == nil {
 		return nil
@@ -670,6 +713,8 @@ func (r *Reconciler) syncNode(ctx context.Context, node *corev1.Node, state Stat
 	setTaint(patched, state.Tainted())
 
 	switch request := state.RequestToWrite(); {
+	case request != nil && state.NodeUID != "" && node.UID != state.NodeUID:
+		// Not this Node's update: leave its annotations alone.
 	case request != nil:
 		value, err := request.Marshal()
 		if err != nil {
