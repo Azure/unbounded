@@ -43,7 +43,6 @@ use std::rc::Rc;
 
 pub mod catalog;
 pub mod checkpoint;
-pub mod holds;
 pub mod layout;
 mod pages;
 
@@ -445,8 +444,6 @@ pub(crate) struct DirectRecord {
 }
 
 struct Dirty {
-    hold: Option<holds::HoldGuard>,
-
     _payload: crate::retention::Payload,
 
     _metric: crate::telemetry::primitives::Lease,
@@ -783,86 +780,10 @@ impl StoreWriter {
         self.enqueue_reclaiming(page, dirty, |length| self.reserve_staging(length, &cache))
     }
 
-    /// Force an encrypted copy to disk, regardless of ownership or second sight.
-    /// Reserve the version first. Success means a completed, published disk write,
-    /// not queue acceptance or fsync durability. Poll with the worker reactor.
-    /// Cancellation waits for accepted disk work to finish. Keep polling this
-    /// future and the background writer until completion, even after canceling.
-    pub fn persist_held<'a>(
-        &'a self,
-        page: CiphertextCopy,
-        scope: &'a RequestScope,
-    ) -> Operation<'a, ()> {
-        Box::pin(async move {
-            scope.check()?;
-            logical_length(&page)?;
-            let id = page.ciphertext.envelope().page.clone();
-            let _hold = self.index.protect_hold(&id.version)?;
-            if !self.index.is_held(&id) {
-                return Err(Error::Unavailable);
-            }
-            if let Some(entry) = self.index.lookup(&id)? {
-                if self.index.held_page_expiry(&id).is_none() {
-                    return Err(Error::Unavailable);
-                }
-                if !entry.metadata.compatible(&page.metadata.immutable()) {
-                    return Err(Error::CorruptRecord);
-                }
-                self.segments.validate(
-                    entry.location.segment,
-                    entry.location.generation,
-                    &entry.location.extent,
-                )?;
-                return Ok(());
-            }
-            let waiter = WriterWaiter::new(self)?;
-            let dirty = self.admission.reserve_completion(
-                Some(&id.version.object.cache),
-                ResourceClass::DirtyCiphertext,
-                page.ciphertext.bytes().len(),
-            )?;
-            let ticket = self.enqueue(page, dirty)?;
-            loop {
-                waiter.ready(true).await;
-                if let Err(error) = scope.check() {
-                    self.remove_queued_ticket(&id, ticket);
-                    self.slabs.fence_writes().await?;
-                    return Err(error);
-                }
-                if self
-                    .pending
-                    .borrow()
-                    .get(&id)
-                    .is_none_or(|dirty| dirty.ticket != ticket)
-                {
-                    break;
-                }
-                waiter.ready(false).await;
-                if let Err(error) = self.progress(8, scope).await {
-                    self.remove_queued_ticket(&id, ticket);
-                    self.slabs.fence_writes().await?;
-                    return Err(error);
-                }
-            }
-            self.slabs.fence_writes().await?;
-            scope.check()?;
-            let entry = self.index.lookup(&id)?.ok_or(Error::Io)?;
-            self.segments.validate(
-                entry.location.segment,
-                entry.location.generation,
-                &entry.location.extent,
-            )?;
-            if self.index.held_page_expiry(&id).is_none() {
-                return Err(Error::Unavailable);
-            }
-            Ok(())
-        })
-    }
-
-    /// Write a prefetched copy to disk without a hold, so it is evicted like
-    /// any other cached page. Success means a completed, published disk write.
-    /// An already indexed copy succeeds at once. Like [`Self::persist_held`],
-    /// keep polling until completion, even after canceling.
+    /// Write a prefetched copy to disk so it is evicted like any other cached
+    /// page. Success means a completed, published disk write. An already
+    /// indexed copy succeeds at once. Keep polling until completion, even
+    /// after canceling.
     pub fn persist_prefetched<'a>(
         &'a self,
         page: CiphertextCopy,
@@ -935,14 +856,6 @@ impl StoreWriter {
         }
     }
 
-    fn protected_pending(&self, page: &PageId) -> bool {
-        self.index.is_held(page)
-            || self
-                .pending
-                .borrow()
-                .get(page)
-                .is_some_and(|dirty| dirty.hold.is_some())
-    }
     /// Accepted fills may complete after request admission closes, within quota.
     fn reserve_staging(
         &self,
@@ -1016,9 +929,6 @@ impl StoreWriter {
         }
         let mut pending = self.pending.borrow_mut();
         if let Some(existing) = pending.get_mut(&id) {
-            if existing.hold.is_none() && self.index.is_held(&id) {
-                existing.hold = Some(self.index.protect_hold(&id.version)?);
-            }
             return Ok(existing.ticket);
         }
         drop(pending);
@@ -1056,19 +966,18 @@ impl StoreWriter {
         if full {
             let retention = self.retention();
             let scoring = self.scoring(&retention);
-            // An unheld over-share page never displaces an under-share page.
+            // An over-share page never displaces an under-share page.
             let victim = self
                 .queue
                 .borrow()
                 .iter()
                 .take(QUEUE_RECLAIM_CANDIDATES)
-                .filter(|page| !self.protected_pending(page))
                 .map(|page| (page.clone(), scoring.rank(page)))
                 .min_by_key(|(_, rank)| *rank);
             let Some((victim, rank)) = victim else {
                 return Err(Error::Overloaded);
             };
-            if !self.index.is_held(&id) && scoring.rank(&id) <= rank {
+            if scoring.rank(&id) <= rank {
                 return Err(Error::Overloaded);
             }
             displace = Some(victim);
@@ -1086,11 +995,6 @@ impl StoreWriter {
         let ticket = self.next.get();
         let next = ticket.checked_add(1).ok_or(Error::Unavailable)?;
         let entry = Dirty {
-            hold: if self.index.is_held(&id) {
-                Some(self.index.protect_hold(&id.version)?)
-            } else {
-                None
-            },
             _payload: self.retention().payload(
                 u64::from(page.ciphertext.envelope().plaintext_length),
                 false,
@@ -1242,12 +1146,6 @@ impl StoreWriter {
         let mut pending = self.pending.borrow_mut();
         let mut removed = 0;
         for page in queued {
-            if self.index.is_held(&page)
-                || pending.get(&page).is_some_and(|dirty| dirty.hold.is_some())
-            {
-                self.queue.borrow_mut().push_back(page);
-                continue;
-            }
             removed += usize::from(pending.remove(&page).is_some());
         }
         self.note_discard(crate::telemetry::Event::DirtyDiscardCanceled, removed);
@@ -1292,9 +1190,6 @@ impl StoreWriter {
         id: &PageId,
         ciphertext: &crate::memory::CiphertextPage,
     ) -> usize {
-        if self.protected_pending(id) {
-            return 0;
-        }
         let mut queue = self.queue.borrow_mut();
         let Some(position) = queued_position(&queue, id) else {
             return 0;
@@ -1325,11 +1220,9 @@ impl StoreWriter {
             return 0;
         }
         let scoring = self.scoring(&retention);
-        // Mirror the full-queue rule in `enqueue`: an unheld over-share page
-        // never displaces an under-share page, so it may only take over-share
-        // victims. A held incoming page is exempt there too.
-        let over_share_only =
-            !self.index.is_held(incoming) && scoring.over_share(&incoming.version.object.cache);
+        // Mirror the full-queue rule in `enqueue`: an over-share page never
+        // displaces an under-share page, so it may only take over-share victims.
+        let over_share_only = scoring.over_share(&incoming.version.object.cache);
         let mut queue = self.queue.borrow_mut();
         let mut pending = self.pending.borrow_mut();
         let mut candidates: Vec<_> = queue
@@ -1339,8 +1232,6 @@ impl StoreWriter {
                 cache.is_none_or(|cache| cache == &id.version.object.cache)
                     && (!over_share_only || scoring.over_share(&id.version.object.cache))
                     && !retention.is_owned(id)
-                    && !self.index.is_held(id)
-                    && pending.get(*id).is_none_or(|dirty| dirty.hold.is_none())
             })
             .cloned()
             .collect();
@@ -1380,8 +1271,6 @@ impl StoreWriter {
             .iter()
             .take(QUEUE_RECLAIM_CANDIDATES)
             .filter(|id| cache.is_none_or(|cache| cache == &id.version.object.cache))
-            .filter(|id| !self.index.is_held(id))
-            .filter(|id| pending.get(*id).is_none_or(|dirty| dirty.hold.is_none()))
             .map(|id| (scoring.rank(id), id.clone()))
             .collect();
         candidates.sort_by_key(|(rank, _)| *rank);

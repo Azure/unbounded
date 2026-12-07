@@ -366,134 +366,7 @@ mod index_pressure {
 }
 
 #[test]
-fn hard_hold_persist_confirms_publication_and_protects_pending() {
-    let simulation = racer_io::sim::SimOs::new();
-    let env = racer_io::Env::sim(&simulation, racer_io::WorkerCtx::host());
-    let f = Fixture::new(&env);
-    let _ = futures::executor::block_on(f.store.open()).unwrap();
-    f.reactor.init().unwrap();
-    let copy = f.copy(1, 113);
-    let id = copy.ciphertext.envelope().page.clone();
-    let until = racer_io::Clock::host().wall_now() + Duration::from_secs(60);
-    let index = f.store.writer.index();
-    index.reserve_hold(&id.version, 1, until).unwrap();
-    f.enqueue(copy.clone()).unwrap();
-    assert_eq!(f.store.writer.discard_unsubmitted(), 0);
-    assert_eq!(f.store.writer.reclaim_ciphertext(None, usize::MAX), 0);
-    assert_eq!(f.store.writer.pending_count(), 1);
-    assert!(index.lookup(&id).unwrap().is_none());
-    drive(
-        &f.reactor,
-        f.store.writer.persist_held(copy.clone(), &scope(&env)),
-    )
-    .unwrap();
-    assert!(index.lookup(&id).unwrap().is_some());
-    assert_eq!(f.store.writer.pending_count(), 0);
-    let first = index.lookup(&id).unwrap().unwrap().location;
-    drive(&f.reactor, f.store.writer.persist_held(copy, &scope(&env))).unwrap();
-    assert_eq!(index.lookup(&id).unwrap().unwrap().location, first);
-    index.release_hold(&id.version).unwrap();
-    assert_eq!(index.hold_expiry(&id.version), Some(until));
-}
-
-#[test]
-fn hard_hold_write_failure_is_not_success_and_unused_capacity_releases() {
-    use racer_io::sim::{Fault, SimOs};
-    let simulation = SimOs::new();
-    let env = racer_io::Env::sim(&simulation, racer_io::WorkerCtx::host());
-    let f = Fixture::new(&env);
-    let _ = futures::executor::block_on(f.store.open()).unwrap();
-    f.reactor.init().unwrap();
-    let copy = f.copy(1, 113);
-    let id = copy.ciphertext.envelope().page.clone();
-    let index = f.store.writer.index();
-    assert_eq!(
-        drive(
-            &f.reactor,
-            f.store.writer.persist_held(copy.clone(), &scope(&env))
-        ),
-        Err(Error::Unavailable)
-    );
-    index
-        .reserve_hold(
-            &id.version,
-            1,
-            racer_io::Clock::host().wall_now() + Duration::from_secs(60),
-        )
-        .unwrap();
-    simulation.inject("write", Fault::Errno(libc::EIO)).unwrap();
-    assert_eq!(
-        drive(&f.reactor, f.store.writer.persist_held(copy, &scope(&env))),
-        Err(Error::Io)
-    );
-    assert!(index.lookup(&id).unwrap().is_none());
-    index.release_hold(&id.version).unwrap();
-    assert_eq!(index.hold_expiry(&id.version), None);
-}
-
-#[test]
-fn hard_hold_checkpoint_roundtrip_restores_only_live_disk_reservations() {
-    use crate::store::checkpoint;
-    let simulation = racer_io::sim::SimOs::new();
-    let env = racer_io::Env::sim(&simulation, racer_io::WorkerCtx::host());
-    let f = Fixture::new(&env);
-    let _ = futures::executor::block_on(f.store.open()).unwrap();
-    f.reactor.init().unwrap();
-    let copy = f.copy(1, 113);
-    let id = copy.ciphertext.envelope().page.clone();
-    let index = f.store.writer.index();
-    let until = racer_io::Clock::host().wall_now() + Duration::from_secs(60);
-    index.reserve_hold(&id.version, 1, until).unwrap();
-    let before = index.hold_epoch(&id.version).unwrap();
-    drive(&f.reactor, f.store.writer.persist_held(copy, &scope(&env))).unwrap();
-    let shard = futures::executor::block_on(f.store.checkpoint.snapshot_shard()).unwrap();
-    f.store.checkpoint.finish_snapshot();
-    let bytes = checkpoint::encode(&checkpoint::CheckpointImage {
-        version: checkpoint::CHECKPOINT_VERSION,
-        page_size: racer_wire::object::PageSize::DEFAULT,
-        cluster: crate::store::checkpoint::test_cluster(),
-        sequence: 1,
-        shards: vec![shard],
-    })
-    .unwrap();
-    let image = checkpoint::decode(&bytes).unwrap();
-    futures::executor::block_on(
-        f.store
-            .recovery
-            .install_shard(image.shards.into_iter().next()),
-    )
-    .unwrap();
-    // Only the remaining duration survives; the wall deadline is recomputed.
-    let restored_until = index.hold_expiry(&id.version).unwrap();
-    assert!(restored_until <= until + Duration::from_secs(1));
-    assert!(restored_until + Duration::from_secs(5) > until);
-    // Holder identities are not persisted: a restored page has one holder.
-    assert_eq!(index.hold_holders(&id), 1);
-    // A restored hold is a new lifetime: releases issued before the restore
-    // cannot reach it, while its own epoch still releases the page.
-    let restored = index.hold_epoch(&id.version).unwrap();
-    assert_ne!(restored, before);
-    let page = std::iter::once(id.number).collect();
-    index.release_hold_pages(&id.version, &page, before);
-    assert_eq!(index.hold_holders(&id), 1);
-    index.release_hold_pages(&id.version, &page, restored);
-    assert_eq!(index.hold_holders(&id), 0);
-    assert_eq!(index.hold_expiry(&id.version), None);
-    let mut image = checkpoint::decode(&bytes).unwrap();
-    assert_eq!(image.shards[0].holds.len(), 1);
-    // A cut taken after the hold ended carries no hold record.
-    image.shards[0].holds.clear();
-    futures::executor::block_on(
-        f.store
-            .recovery
-            .install_shard(image.shards.into_iter().next()),
-    )
-    .unwrap();
-    assert_eq!(index.hold_expiry(&id.version), None);
-    assert!(index.lookup(&id).unwrap().is_some());
-}
-#[test]
-fn checkpoint_generation_tracks_content_mutations_and_holds() {
+fn checkpoint_generation_tracks_content_mutations() {
     let simulation = racer_io::sim::SimOs::new();
     let env = racer_io::Env::sim(&simulation, racer_io::WorkerCtx::host());
     let f = Fixture::new(&env);
@@ -501,139 +374,34 @@ fn checkpoint_generation_tracks_content_mutations_and_holds() {
     f.reactor.init().unwrap();
     let checkpoint = &f.store.checkpoint;
     let index = f.store.writer.index();
-    let start = checkpoint.generation().unwrap();
+    let start = checkpoint.generation();
     // Reads and checkpoint snapshots leave the generation unchanged.
     let shard = futures::executor::block_on(checkpoint.snapshot_incremental(1 << 30)).unwrap();
     checkpoint.finish_snapshot();
-    assert_eq!(checkpoint.generation(), Some(start));
+    assert_eq!(checkpoint.generation(), start);
     let copy = f.copy(1, 113);
     let id = copy.ciphertext.envelope().page.clone();
     index.touch(&id);
-    index.expire_holds(16);
-    assert_eq!(checkpoint.generation(), Some(start));
-    // A hold disables skipping until it ends; the hold itself is a mutation.
-    let until = racer_io::Clock::host().wall_now() + Duration::from_secs(60);
-    index.reserve_hold(&id.version, 1, until).unwrap();
-    assert_eq!(checkpoint.generation(), None);
-    drive(&f.reactor, f.store.writer.persist_held(copy, &scope(&env))).unwrap();
-    assert_eq!(checkpoint.generation(), None);
-    let epoch = index.hold_epoch(&id.version).unwrap();
-    index.release_hold_pages(&id.version, &std::iter::once(id.number).collect(), epoch);
-    let after = checkpoint.generation().unwrap();
-    assert_ne!(after, start);
+    assert_eq!(checkpoint.generation(), start);
     // A stored page changes the next cut, and the generation moved with it.
+    f.enqueue(copy).unwrap();
+    drive(&f.reactor, f.store.writer.progress(1, &scope(&env))).unwrap();
+    let after = checkpoint.generation();
+    assert_ne!(after, start);
     let next = futures::executor::block_on(checkpoint.snapshot_incremental(1 << 30)).unwrap();
     checkpoint.finish_snapshot();
     assert_ne!(next.index.entries.len(), shard.index.entries.len());
-    assert_eq!(checkpoint.generation(), Some(after));
+    assert_eq!(checkpoint.generation(), after);
     // Removing it is a mutation too.
     let location = index.lookup(&id).unwrap().unwrap().location;
     index.remove_if_matches(&id, &location);
-    assert_ne!(checkpoint.generation(), Some(after));
+    assert_ne!(checkpoint.generation(), after);
 }
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
 #[test]
-fn hard_hold_checkpoint_frozen_arrival_sleeps_until_thaw_without_discard() {
-    struct Wakes(std::sync::atomic::AtomicUsize);
-    impl futures::task::ArcWake for Wakes {
-        fn wake_by_ref(this: &std::sync::Arc<Self>) {
-            this.0.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-    let simulation = racer_io::sim::SimOs::new();
-    let env = racer_io::Env::sim(&simulation, racer_io::WorkerCtx::host());
-    let f = Fixture::new(&env);
-    let _ = futures::executor::block_on(f.store.open()).unwrap();
-    f.reactor.init().unwrap();
-    let cut = futures::executor::block_on(f.store.checkpoint.snapshot_shard()).unwrap();
-    assert!(cut.index.entries.is_empty());
-    let copy = f.copy(1, 113);
-    let id = copy.ciphertext.envelope().page.clone();
-    let until = racer_io::Clock::host().wall_now() + Duration::from_secs(60);
-    f.store
-        .writer
-        .index()
-        .reserve_hold(&id.version, 1, until)
-        .unwrap();
-    let request = scope(&env);
-    let mut held = f.store.writer.persist_held(copy, &request);
-    let wakes = std::sync::Arc::new(Wakes(std::sync::atomic::AtomicUsize::new(0)));
-    let waker = futures::task::waker(wakes.clone());
-    let mut cx = Context::from_waker(&waker);
-    for _ in 0..4 {
-        assert!(held.as_mut().poll(&mut cx).is_pending());
-    }
-    assert_eq!(wakes.0.load(Ordering::Relaxed), 0);
-    assert_eq!(f.store.writer.pending_count(), 1);
-    assert_eq!(f.store.writer.writes_in_flight(), 0);
-    assert_eq!(f.store.writer.discarded_count(), 0);
-    // Direct progress callers must also obey the pause, not just warming.
-    let background_scope = scope(&env);
-    let mut background = f.store.writer.progress(1, &background_scope);
-    assert!(background.as_mut().poll(&mut cx).is_pending());
-    drop(background);
-    f.store.checkpoint.finish_snapshot();
-    assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
-    drive(&f.reactor, held).unwrap();
-    assert_eq!(f.store.writer.index().held_page_expiry(&id), Some(until));
-    assert_eq!(f.store.writer.discarded_count(), 0);
-}
-
-#[test]
-fn hard_hold_checkpoint_fences_warm_owned_publication_and_restores_veto() {
-    use racer_io::sim::{Fault, SimOs};
-    let simulation = SimOs::new();
-    let env = racer_io::Env::sim(&simulation, racer_io::WorkerCtx::host());
-    let f = Fixture::new(&env);
-    let _ = futures::executor::block_on(f.store.open()).unwrap();
-    f.reactor.init().unwrap();
-    let copy = f.copy(1, 113);
-    let id = copy.ciphertext.envelope().page.clone();
-    let index = f.store.writer.index();
-    let until = racer_io::Clock::host().wall_now() + Duration::from_secs(60);
-    index.reserve_hold(&id.version, 1, until).unwrap();
-    simulation.inject("write", Fault::Delay(6)).unwrap();
-    let request = scope(&env);
-    let mut held = f.store.writer.persist_held(copy, &request);
-    let mut cx = Context::from_waker(futures::task::noop_waker_ref());
-    assert!(held.as_mut().poll(&mut cx).is_pending());
-    assert_eq!(f.store.writer.writes_in_flight(), 1);
-    let mut snapshot = f.store.checkpoint.snapshot_incremental(1024 * 1024);
-    assert!(snapshot.as_mut().poll(&mut cx).is_pending());
-    assert!(f.store.writer.paused.get());
-    drive(&f.reactor, held).unwrap();
-    let shard = drive(&f.reactor, snapshot).unwrap();
-    assert_eq!(shard.index.entries.len(), 1);
-    assert_eq!(shard.holds.len(), 1);
-    f.store.checkpoint.finish_snapshot();
-    let encoded = crate::store::checkpoint::encode(&crate::store::checkpoint::CheckpointImage {
-        version: crate::store::checkpoint::CHECKPOINT_VERSION,
-        page_size: racer_wire::object::PageSize::DEFAULT,
-        cluster: crate::store::checkpoint::test_cluster(),
-        sequence: 1,
-        shards: vec![shard],
-    })
-    .unwrap();
-    let restored = crate::store::checkpoint::decode(&encoded).unwrap();
-    futures::executor::block_on(
-        f.store
-            .recovery
-            .install_shard(restored.shards.into_iter().next()),
-    )
-    .unwrap();
-    let expiry = index.held_page_expiry(&id).unwrap();
-    assert!(expiry <= until + Duration::from_secs(1) && expiry + Duration::from_secs(5) > until);
-    let segment = index.lookup(&id).unwrap().unwrap().location.segment;
-    assert!(!index.can_reclaim(segment));
-    drop(f.segments.append(32 * 1024 * 1024).unwrap());
-    f.store.eviction.reclaim_now().unwrap();
-    assert!(index.lookup(&id).unwrap().is_some());
-}
-
-#[test]
-fn hard_hold_checkpoint_abandoned_pause_reopens_writer() {
+fn checkpoint_abandoned_pause_reopens_writer() {
     let simulation = racer_io::sim::SimOs::new();
     let env = racer_io::Env::sim(&simulation, racer_io::WorkerCtx::host());
     let f = Fixture::new(&env);
@@ -654,200 +422,6 @@ fn hard_hold_checkpoint_abandoned_pause_reopens_writer() {
     drop(busy);
 }
 
-#[test]
-fn hard_hold_checkpoint_captures_hold_added_during_index_traversal() {
-    let simulation = racer_io::sim::SimOs::new();
-    let env = racer_io::Env::sim(&simulation, racer_io::WorkerCtx::host());
-    let f = Fixture::new(&env);
-    let _ = futures::executor::block_on(f.store.open()).unwrap();
-    let index = f.store.writer.index();
-    index.set_page_capacity(256).unwrap();
-    let mut first = None;
-    for number in 0..129 {
-        let copy = f.copy(number, 113);
-        let id = copy.ciphertext.envelope().page.clone();
-        let (lease, extent) = f.segments.append(4096).unwrap();
-        index
-            .publish(
-                id.clone(),
-                catalog::IndexedPage {
-                    page_size: racer_wire::object::PageSize::DEFAULT,
-                    location: catalog::RecordLocation {
-                        segment: lease.id(),
-                        generation: lease.generation(),
-                        extent,
-                    },
-                    metadata: copy.metadata.immutable(),
-                    key_id: copy.ciphertext.envelope().key_id,
-                },
-            )
-            .unwrap();
-        first.get_or_insert(id);
-    }
-    let id = first.unwrap();
-    let mut snapshot = f.store.checkpoint.snapshot_incremental(1024 * 1024);
-    assert!(
-        snapshot
-            .as_mut()
-            .poll(&mut Context::from_waker(futures::task::noop_waker_ref()))
-            .is_pending()
-    );
-    let until = racer_io::Clock::host().wall_now() + Duration::from_secs(60);
-    index.reserve_hold(&id.version, 1, until).unwrap();
-    let shard = futures::executor::block_on(snapshot).unwrap();
-    assert_eq!(shard.holds.len(), 1);
-    f.store.checkpoint.finish_snapshot();
-    futures::executor::block_on(f.store.recovery.install_shard(Some(shard))).unwrap();
-    let expiry = index.held_page_expiry(&id).unwrap();
-    assert!(expiry <= until + Duration::from_secs(1) && expiry + Duration::from_secs(5) > until);
-}
-
-#[test]
-fn hard_hold_cancel_waits_for_stalled_background_writer_without_self_wakes() {
-    use racer_io::sim::{Fault, SimOs};
-    struct Wakes(std::sync::atomic::AtomicUsize);
-    impl futures::task::ArcWake for Wakes {
-        fn wake_by_ref(this: &std::sync::Arc<Self>) {
-            this.0.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-    let simulation = SimOs::new();
-    let env = racer_io::Env::sim(&simulation, racer_io::WorkerCtx::host());
-    let f = Fixture::new(&env);
-    let _ = futures::executor::block_on(f.store.open()).unwrap();
-    f.reactor.init().unwrap();
-    let copy = f.copy(1, 113);
-    let id = copy.ciphertext.envelope().page.clone();
-    let index = f.store.writer.index();
-    let until = racer_io::Clock::host().wall_now() + Duration::from_secs(60);
-    index.reserve_hold(&id.version, 1, until).unwrap();
-    f.enqueue(copy.clone()).unwrap();
-    assert_eq!(index.release_hold(&id.version), Err(Error::Overloaded));
-    simulation.inject("write", Fault::Delay(6)).unwrap();
-    let background_scope = scope(&env);
-    let mut background = f.store.writer.progress(1, &background_scope);
-    assert!(
-        background
-            .as_mut()
-            .poll(&mut Context::from_waker(futures::task::noop_waker_ref()))
-            .is_pending()
-    );
-    assert_eq!(f.store.writer.writes_in_flight(), 1);
-    let request = scope(&env);
-    let mut held = f.store.writer.persist_held(copy.clone(), &request);
-    let wakes = std::sync::Arc::new(Wakes(std::sync::atomic::AtomicUsize::new(0)));
-    let waker = futures::task::waker(wakes.clone());
-    let mut cx = Context::from_waker(&waker);
-    assert!(held.as_mut().poll(&mut cx).is_pending());
-    request.cancel().unwrap();
-    for _ in 0..4 {
-        assert!(held.as_mut().poll(&mut cx).is_pending());
-    }
-    assert_eq!(wakes.0.load(Ordering::Relaxed), 0);
-    assert_eq!(index.release_hold(&id.version), Err(Error::Overloaded));
-    assert_eq!(f.store.writer.waiters.borrow().len(), 1);
-
-    // Dropped followers unregister, and excess followers are bounded.
-    let follower_scope = scope(&env);
-    let mut follower = f.store.writer.persist_held(copy.clone(), &follower_scope);
-    assert!(follower.as_mut().poll(&mut cx).is_pending());
-    let excess_scope = scope(&env);
-    let mut excess = f.store.writer.persist_held(copy, &excess_scope);
-    assert_eq!(
-        excess.as_mut().poll(&mut cx),
-        Poll::Ready(Err(Error::Overloaded))
-    );
-    drop(excess);
-    drop(follower);
-    assert_eq!(f.store.writer.waiters.borrow().len(), 1);
-
-    drive(&f.reactor, background).unwrap();
-    assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
-    assert_eq!(f.store.writer.writes_in_flight(), 0);
-    assert_eq!(
-        held.as_mut().poll(&mut cx),
-        Poll::Ready(Err(Error::Canceled))
-    );
-    assert!(f.store.writer.waiters.borrow().is_empty());
-    index.release_hold(&id.version).unwrap();
-    assert_eq!(index.held_page_expiry(&id), Some(until));
-}
-
-#[test]
-fn hard_hold_cancel_removes_unsubmitted_ticket_after_background_fence() {
-    let simulation = racer_io::sim::SimOs::new();
-    let env = racer_io::Env::sim(&simulation, racer_io::WorkerCtx::host());
-    let f = Fixture::new(&env);
-    let _ = futures::executor::block_on(f.store.open()).unwrap();
-    f.reactor.init().unwrap();
-    let copy = f.copy(1, 113);
-    let id = copy.ciphertext.envelope().page.clone();
-    let index = f.store.writer.index();
-    index
-        .reserve_hold(
-            &id.version,
-            1,
-            racer_io::Clock::host().wall_now() + Duration::from_secs(60),
-        )
-        .unwrap();
-    f.store.writer.busy.set(true);
-    let busy = Busy(&f.store.writer);
-    let request = scope(&env);
-    let mut held = f.store.writer.persist_held(copy, &request);
-    let mut cx = Context::from_waker(futures::task::noop_waker_ref());
-    assert!(held.as_mut().poll(&mut cx).is_pending());
-    request.cancel().unwrap();
-    assert!(held.as_mut().poll(&mut cx).is_pending());
-    assert_eq!(f.store.writer.discard_unsubmitted(), 0);
-    drop(busy);
-    assert_eq!(
-        held.as_mut().poll(&mut cx),
-        Poll::Ready(Err(Error::Canceled))
-    );
-    assert_eq!(f.store.writer.pending_count(), 0);
-    index.release_hold(&id.version).unwrap();
-    assert_eq!(index.hold_expiry(&id.version), None);
-}
-
-#[test]
-fn hard_hold_cancel_fences_kernel_write_after_background_future_is_dropped() {
-    use racer_io::sim::{Fault, SimOs};
-    let simulation = SimOs::new();
-    let env = racer_io::Env::sim(&simulation, racer_io::WorkerCtx::host());
-    let f = Fixture::new(&env);
-    let _ = futures::executor::block_on(f.store.open()).unwrap();
-    f.reactor.init().unwrap();
-    let copy = f.copy(1, 113);
-    let id = copy.ciphertext.envelope().page.clone();
-    let index = f.store.writer.index();
-    index
-        .reserve_hold(
-            &id.version,
-            1,
-            racer_io::Clock::host().wall_now() + Duration::from_secs(60),
-        )
-        .unwrap();
-    f.enqueue(copy.clone()).unwrap();
-    simulation.inject("write", Fault::Delay(6)).unwrap();
-    let background_scope = scope(&env);
-    let mut background = f.store.writer.progress(1, &background_scope);
-    let mut cx = Context::from_waker(futures::task::noop_waker_ref());
-    assert!(background.as_mut().poll(&mut cx).is_pending());
-    let request = scope(&env);
-    let mut held = f.store.writer.persist_held(copy, &request);
-    assert!(held.as_mut().poll(&mut cx).is_pending());
-    request.cancel().unwrap();
-    drop(background);
-    assert_eq!(f.store.writer.pending_count(), 0);
-    assert_eq!(f.store.writer.writes_in_flight(), 1);
-    assert!(held.as_mut().poll(&mut cx).is_pending());
-    assert_eq!(index.release_hold(&id.version), Err(Error::Overloaded));
-    assert_eq!(drive(&f.reactor, held), Err(Error::Canceled));
-    assert_eq!(f.store.writer.writes_in_flight(), 0);
-    index.release_hold(&id.version).unwrap();
-    assert_eq!(index.hold_expiry(&id.version), None);
-    assert!(f.store.writer.waiters.borrow().is_empty());
-}
 fn assert_prefetch_released(f: &Fixture) {
     assert_eq!(f.store.writer.pending_count(), 0);
     assert_eq!(f.store.writer.queued_count(), 0);
@@ -1898,17 +1472,9 @@ fn checkpoint_infeasible_budget_does_not_pause_an_inflight_writer() {
     drive(&f.reactor, f.store.writer.progress(1, &scope(&env))).unwrap();
     let index = f.store.writer.index();
     index.publish_version(metadata.clone()).unwrap();
-    index
-        .reserve_hold(
-            &metadata.version,
-            1,
-            racer_io::Clock::host().wall_now() + Duration::from_secs(60),
-        )
-        .unwrap();
     let base = super::checkpoint::snapshot_base_bytes(f.segments.count()).unwrap();
     let pages = base + super::checkpoint::snapshot_entry_bytes(&metadata);
     let descriptors = pages + super::checkpoint::snapshot_metadata_bytes(&metadata);
-    let held = descriptors + super::checkpoint::HELD_RECORD_BYTES;
 
     let copy = f.copy(2, 113);
     let id = copy.ciphertext.envelope().page.clone();
@@ -1919,7 +1485,7 @@ fn checkpoint_infeasible_budget_does_not_pause_an_inflight_writer() {
     let mut cx = Context::from_waker(futures::task::noop_waker_ref());
     assert!(progress.as_mut().poll(&mut cx).is_pending());
     assert_eq!(f.store.writer.writes_in_flight(), 1);
-    for budget in [0, base - 1, pages - 1, descriptors - 1, held - 1] {
+    for budget in [0, base - 1, pages - 1, descriptors - 1] {
         let mut snapshot = f.store.checkpoint.snapshot_incremental(budget);
         assert!(matches!(
             snapshot.as_mut().poll(&mut cx),
@@ -1942,7 +1508,7 @@ fn checkpoint_infeasible_budget_does_not_pause_an_inflight_writer() {
 }
 
 #[test]
-fn checkpoint_exact_budget_matches_full_snapshot_with_holds() {
+fn checkpoint_exact_budget_matches_full_snapshot() {
     use super::checkpoint::{CHECKPOINT_VERSION, CheckpointImage, encode};
     let simulation = racer_io::sim::SimOs::new();
     let env = racer_io::Env::sim(&simulation, racer_io::WorkerCtx::host());
@@ -1953,17 +1519,9 @@ fn checkpoint_exact_budget_matches_full_snapshot_with_holds() {
     let index = f.store.writer.index();
     let metadata = index.snapshot().unwrap().entries[0].1.metadata.clone();
     index.publish_version(metadata.clone()).unwrap();
-    index
-        .reserve_hold(
-            &metadata.version,
-            1,
-            racer_io::Clock::host().wall_now() + Duration::from_secs(60),
-        )
-        .unwrap();
     let budget = super::checkpoint::snapshot_base_bytes(f.segments.count()).unwrap()
         + super::checkpoint::snapshot_entry_bytes(&metadata)
-        + super::checkpoint::snapshot_metadata_bytes(&metadata)
-        + super::checkpoint::HELD_RECORD_BYTES;
+        + super::checkpoint::snapshot_metadata_bytes(&metadata);
     assert!(matches!(
         drive(
             &f.reactor,
@@ -1988,15 +1546,8 @@ fn checkpoint_exact_budget_matches_full_snapshot_with_holds() {
         })
         .unwrap()
     };
-    // Remaining hold time differs between the two cuts by the time elapsed.
-    let normalize = |mut shard: super::checkpoint::ShardImage| {
-        for (_, ttl) in &mut shard.holds {
-            *ttl = Duration::from_secs(60);
-        }
-        shard
-    };
-    let full = bytes(normalize(full));
-    assert_eq!(bytes(normalize(incremental)), full);
+    let full = bytes(full);
+    assert_eq!(bytes(incremental), full);
     assert_eq!(full.len(), budget + 32 + 36 + 4 + 32);
     f.store.checkpoint.finish_snapshot();
     assert!(!f.store.writer.paused.get());
@@ -4928,7 +4479,6 @@ mod checkpoint {
             geometry: geometry(),
             index: index.snapshot().unwrap(),
             segments: segments.snapshot(),
-            holds: vec![],
         }
     }
 
@@ -5257,7 +4807,6 @@ mod checkpoint {
                 geometry: geometry(),
                 index: index.snapshot().unwrap(),
                 segments: segments.snapshot(),
-                holds: vec![],
             }],
         };
         let bytes = checkpoint_format::encode(&image).unwrap();
@@ -5299,6 +4848,22 @@ mod checkpoint {
             descriptor("v1", 17)
         );
         assert_eq!(checkpoint_format::encode(&decoded).unwrap(), bytes);
+    }
+
+    #[test]
+    fn nonzero_hold_count_is_rejected() {
+        let env = racer_io::Env::host();
+        let bytes = checkpoint_format::encode(&image(&env, 7)).unwrap();
+        let end = bytes.len() - 32;
+        assert_eq!(bytes[end - 4..end], [0; 4]);
+        let mut held = bytes[..end - 4].to_vec();
+        held.extend_from_slice(&1u32.to_le_bytes());
+        held.extend_from_slice(&[0; 12]);
+        let length = (held.len() + 32) as u64;
+        held[24..32].copy_from_slice(&length.to_le_bytes());
+        let digest = Sha256::digest(&held);
+        held.extend_from_slice(&digest);
+        assert!(checkpoint_format::decode(&held).is_err());
     }
 
     #[test]
@@ -6173,17 +5738,10 @@ fn owned_reclaim_never_lets_unheld_over_share_page_take_under_share_write() {
     assert!(writer.copy_only(&kept_id).unwrap().is_some());
     assert_eq!(writer.discarded_count(), 1);
     assert_eq!(f.admission.used(ResourceClass::DirtyCiphertext), dirty);
-    // A held incoming page is exempt, as in the full-queue path.
-    let until = racer_io::Clock::host().wall_now() + Duration::from_secs(60);
-    writer
-        .index()
-        .reserve_hold(&incoming.version, 1, until)
-        .unwrap();
-    assert_eq!(writer.reclaim_optional_for_owned(&incoming, None, 1, 0), 1);
-    assert!(writer.copy_only(&kept_id).unwrap().is_none());
-    assert_eq!(writer.pending_count(), 0);
+    // Clear the under-share survivor before exercising the reweighted case.
+    assert_eq!(writer.discard_unsubmitted(), 1);
     // Live reweight: once the incoming cache is under share, it may take an
-    // under-share optional write without being held.
+    // under-share optional write.
     let unheld = f
         .copy_in(over.clone(), 10, 113)
         .ciphertext

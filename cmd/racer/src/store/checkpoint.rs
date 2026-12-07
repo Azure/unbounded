@@ -125,19 +125,13 @@ impl Checkpointer {
         Ok(())
     }
 
-    /// Combined mutation generation of the index and segment table, or `None`
-    /// while any hold exists: hold TTLs shrink with time, so a cut with holds
-    /// always differs from the last one. Equal values mean an equal image.
-    pub fn generation(&self) -> Option<u64> {
-        if self.index.has_holds() {
-            return None;
-        }
+    /// Combined mutation generation of the index and segment table. Equal
+    /// values mean an equal image.
+    pub fn generation(&self) -> u64 {
         // Both counters only grow, so their sum changes whenever either does.
-        Some(
-            self.index
-                .generation()
-                .wrapping_add(self.segments.generation()),
-        )
+        self.index
+            .generation()
+            .wrapping_add(self.segments.generation())
     }
 
     pub fn snapshot_shard(&self) -> Operation<'_, ShardImage> {
@@ -150,15 +144,11 @@ impl Checkpointer {
             let frozen = self.segments.freeze()?;
             let snapshot = (|| {
                 let segments = self.segments.snapshot();
-                let mut remaining = MAX_CHECKPOINT_BYTES;
-                let mut holds = Vec::new();
-                self.index.snapshot_holds(&mut holds, &mut remaining)?;
                 let shard = ShardImage {
                     worker: self.index.worker(),
                     geometry,
                     index: self.index.snapshot()?,
                     segments,
-                    holds,
                 };
                 shard.validate()?;
                 Ok(shard)
@@ -185,16 +175,14 @@ impl Checkpointer {
             }
             let segment_bytes = snapshot_base_bytes(owner.segments.count())?;
             let mut remaining = budget.checked_sub(segment_bytes).ok_or(Error::Overloaded)?;
-            // Inspect borrowed index state before draining writes. Segments owns no
-            // live hold records; Index adds those deadlines to the snapshot.
+            // Inspect borrowed index state before draining writes.
             owner.index.preflight_snapshot(&mut remaining)?;
             remaining = budget - segment_bytes;
             // Keep ownership in the future until success so cancellation also thaws.
             let paused = owner.pause_writer().await?;
             let frozen = owner.segments.freeze()?;
             let result = async {
-                // Recheck while copying: draining writes can publish pages, and
-                // holds can be added during traversal yields.
+                // Recheck while copying: draining writes can publish pages.
                 let metadata = owner.index.snapshot_metadata_budgeted(&mut remaining)?;
                 let segments = owner.segments.snapshot();
                 let mut entries = Vec::new();
@@ -214,19 +202,12 @@ impl Checkpointer {
                     cursor = next;
                     yield_now().await;
                 }
-                // Publications are fenced. Capture deadlines after traversal so
-                // holds acquired or extended during its yields are included.
-                let mut holds = Vec::new();
-                owner.index.snapshot_holds(&mut holds, &mut remaining)?;
-                let mut shard = ShardImage {
+                Ok(ShardImage {
                     worker: owner.index.worker(),
                     geometry,
                     index: super::catalog::IndexSnapshot { entries, metadata },
                     segments,
-                    holds,
-                };
-                shard.prune_holds();
-                Ok(shard)
+                })
             }
             .await;
             if result.is_ok() {
@@ -482,7 +463,6 @@ fn snapshot_image_bytes(shards: &[ShardImage]) -> Result<usize> {
             .len()
             .checked_mul(SEGMENT_BYTES)
             .and_then(|n| n.checked_add(total))
-            .and_then(|n| n.checked_add(shard.holds.len().checked_mul(HELD_RECORD_BYTES)?))
             .ok_or(Error::Overloaded)?;
         for bytes in shard
             .index
@@ -525,7 +505,6 @@ impl Recovery {
                 .index
                 .metadata
                 .retain(|m| metadata_available(&m.version.object.cache));
-            shard.prune_holds();
         }
     }
     pub fn new(_directory: PathBuf, index: Rc<Index>, segments: Rc<Segments>) -> Self {
@@ -562,7 +541,6 @@ impl Recovery {
                             metadata: vec![],
                         },
                         segments: empty.snapshot(),
-                        holds: vec![],
                     }
                 }
             };
@@ -572,16 +550,13 @@ impl Recovery {
             image.validate()?;
             self.segments.validate_restore(&image.segments)?;
             self.index.validate_snapshot(&image.index)?;
-            self.index
-                .validate_restored_holds(&image.index, &image.holds, image.segments.len())?;
-            // Keep both preflights even though restore validates again: a frozen or
+            // Keep the preflight even though restore validates again: a frozen or
             // leased table must reject the cut before the index is mutated.
             // Index::restore checks its own standalone metadata capacity before
             // mutation. There is no await between validation and these installs.
             // The coordinator must fence admission for the complete operation.
             self.index.restore(image.index)?;
             self.segments.restore(image.segments)?;
-            self.index.restore_holds(&image.holds)?;
             Ok(())
         })
     }
@@ -721,8 +696,8 @@ pub(crate) fn read_candidates_with_budget(
 // descriptors. Counts and string lengths are u32. A descriptor is cache UTF-8
 // string, key[32], quoted ETag string, length:u64, and a counted ASCII MIME
 // string where zero length means absent. A segment is id:u64, generation:u64,
-// state:u8, used_bytes:u64, and counted record-offset hold deadlines
-// (offset:u64, seconds:u64, nanos:u32). A page entry is its descriptor,
+// state:u8, used_bytes:u64, and a counted legacy hold-deadline list that must
+// be empty. A page entry is its descriptor,
 // page:u64, key_id[16], segment:u64, generation:u64, offset:u64,
 // disk_length:u64. Encoder ordering is canonical by worker, segment, and full
 // version/page identity. No freshness or payload bytes are serialized.
@@ -746,10 +721,10 @@ const MAX_ITEMS: usize = 1_000_000;
 const MAX_STRING_BYTES: usize = 8192;
 
 // Shared with decode_with_budget/recovery_memory input.count calls for shards,
-// segments, page entries, standalone descriptors, and held pages.
+// segments, page entries, standalone descriptors, and the legacy hold list.
 const SHARD_BYTES: usize = 98; // worker + geometry + digest + four u32 counts.
 const SEGMENT_BYTES: usize = 25; // id + generation + state + used.
-/// Entry index + remaining hold nanoseconds.
+/// Entry index + remaining hold nanoseconds in the legacy hold list.
 pub(super) const HELD_RECORD_BYTES: usize = 12;
 const DESCRIPTOR_BYTES: usize = 52; // key + length + three u32 string lengths.
 const PAGE_ENTRY_BYTES: usize = DESCRIPTOR_BYTES + PAGE_FIELD_BYTES;
@@ -864,17 +839,8 @@ pub struct ShardImage {
     pub geometry: CheckpointGeometry,
     pub index: IndexSnapshot,
     pub segments: Vec<SegmentSnapshot>,
-    /// Published held pages and the hold time left when the cut was taken.
-    /// Only remaining durations are persisted: restart re-arms each hold on
-    /// the new process's monotonic clock and never mixes in wall time.
-    pub holds: Vec<(PageId, std::time::Duration)>,
 }
 impl ShardImage {
-    fn prune_holds(&mut self) {
-        let pages: HashSet<_> = self.index.entries.iter().map(|(page, _)| page).collect();
-        self.holds.retain(|(page, _)| pages.contains(page));
-    }
-
     /// Validate against an isolated allocation table, without touching live state.
     pub fn validate(&self) -> Result<()> {
         self.geometry.validate()?;
@@ -921,16 +887,6 @@ impl ShardImage {
                     .checked_add(extent.length() as u64)
                     .ok_or(Error::CorruptRecord)?,
             ));
-        }
-        let mut held = HashSet::default();
-        for (page, ttl) in &self.holds {
-            if !held.insert(page)
-                || !pages.contains(page)
-                || ttl.is_zero()
-                || *ttl > super::holds::MAX_HOLD_TTL
-            {
-                return Err(Error::CorruptRecord);
-            }
         }
         extents.sort_unstable();
         if extents.windows(2).any(|pair| pair[0].1 > pair[1].0) {
@@ -1018,12 +974,10 @@ pub async fn encode_incremental(image: &CheckpointImage) -> Result<Vec<u8>> {
                 .cmp(&version_key(&b.version))
                 .then(a.number.0.cmp(&b.number.0))
         });
-        let mut positions = HashMap::default();
         for (i, (page, entry)) in entries.into_iter().enumerate() {
             if i % 128 == 0 {
                 yield_now().await;
             }
-            positions.insert(page, u32::try_from(i).map_err(|_| Error::CorruptRecord)?);
             out.descriptor(&entry.metadata)?;
             out.u64(page.number.0)?;
             out.bytes(&entry.key_id.0)?;
@@ -1041,21 +995,8 @@ pub async fn encode_incremental(image: &CheckpointImage) -> Result<Vec<u8>> {
             }
             out.descriptor(metadata)?;
         }
-        out.count(shard.holds.len())?;
-        let mut holds = shard
-            .holds
-            .iter()
-            .map(|(page, ttl)| {
-                let position = *positions.get(page).ok_or(Error::CorruptRecord)?;
-                let nanos = u64::try_from(ttl.as_nanos()).map_err(|_| Error::CorruptRecord)?;
-                Ok((position, nanos))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        holds.sort_unstable();
-        for (position, nanos) in holds {
-            out.u32(position)?;
-            out.u64(nanos)?;
-        }
+        // The legacy hold list is always empty.
+        out.count(0)?;
     }
     let length = out
         .0
@@ -1170,19 +1111,14 @@ pub fn decode_with_budget(bytes: &[u8], budget: usize) -> Result<CheckpointImage
         for _ in 0..count {
             metadata.push(input.descriptor()?);
         }
-        let count = input.count(MAX_ITEMS, HELD_RECORD_BYTES)?;
-        let mut holds = Vec::with_capacity(count);
-        for _ in 0..count {
-            let position = usize::try_from(input.u32()?).map_err(|_| Error::CorruptRecord)?;
-            let (page, _) = entries.get(position).ok_or(Error::CorruptRecord)?;
-            holds.push((page.clone(), std::time::Duration::from_nanos(input.u64()?)));
+        if input.count(MAX_ITEMS, HELD_RECORD_BYTES)? != 0 {
+            return Err(Error::CorruptRecord);
         }
         shards.push(ShardImage {
             worker,
             geometry,
             index: IndexSnapshot { entries, metadata },
             segments,
-            holds,
         });
     }
     if !input.0.is_empty() {
@@ -1294,11 +1230,9 @@ pub(super) fn recovery_memory(bytes: &[u8], budget: usize) -> Result<usize> {
             charge(input.descriptor_bytes()?, 4)?;
         }
         let holds = input.count(MAX_ITEMS, HELD_RECORD_BYTES)?;
-        charge(
-            holds,
-            std::mem::size_of::<(PageId, std::time::Duration)>() + 128,
-        )?;
-        input.take(holds * HELD_RECORD_BYTES)?;
+        if holds != 0 {
+            return Err(Error::CorruptRecord);
+        }
     }
     if !input.0.is_empty() {
         return Err(Error::CorruptRecord);
@@ -1604,7 +1538,6 @@ mod budget_tests {
                     metadata: vec![metadata],
                 },
                 segments: store.snapshot(),
-                holds: Vec::new(),
             }],
         }
     }
@@ -1697,7 +1630,6 @@ mod budget_tests {
                     Segments::from_geometry(geometry.allocation_geometry().unwrap()).unwrap();
                 let metadata = metadata();
                 let mut entries = Vec::new();
-                let mut retained = Vec::new();
                 for number in 0..records {
                     let (lease, extent) = segments.append(record_bytes).unwrap();
                     let mut descriptor = metadata.clone();
@@ -1719,10 +1651,6 @@ mod budget_tests {
                             },
                         },
                     ));
-                    retained.push((
-                        entries.last().unwrap().0.clone(),
-                        std::time::Duration::from_secs(60),
-                    ));
                 }
                 let segments = segments.snapshot();
                 let image = CheckpointImage {
@@ -1738,31 +1666,12 @@ mod budget_tests {
                             metadata: vec![metadata],
                         },
                         segments,
-                        holds: retained,
                     }],
                 };
                 let encoded = encode(&image).unwrap();
                 assert_eq!(snapshot_image_bytes(&image.shards).unwrap(), encoded.len());
                 let decoded = decode(&encoded).unwrap();
-                assert_eq!(decoded.shards[0].holds.len(), records);
                 assert_eq!(encode(&decoded).unwrap(), encoded);
-                if records == 0 {
-                    continue;
-                }
-                // Holds must name a distinct entry with a positive, bounded
-                // remaining duration.
-                let page = decoded.shards[0].index.entries[0].0.clone();
-                for bad in [
-                    std::time::Duration::ZERO,
-                    super::super::holds::MAX_HOLD_TTL + std::time::Duration::from_nanos(1),
-                ] {
-                    let mut shard = decode(&encoded).unwrap().shards.remove(0);
-                    shard.holds[0].1 = bad;
-                    assert_eq!(shard.validate().err(), Some(Error::CorruptRecord));
-                }
-                let mut shard = decode(&encoded).unwrap().shards.remove(0);
-                shard.holds.push((page, std::time::Duration::from_secs(1)));
-                assert_eq!(shard.validate().err(), Some(Error::CorruptRecord));
             }
         }
     }
@@ -1799,7 +1708,6 @@ mod budget_tests {
         drop(segments.freeze().unwrap());
         let shard = futures::executor::block_on(checkpoint.snapshot_incremental(budget)).unwrap();
         assert!(shard.index.entries.is_empty());
-        assert!(shard.holds.is_empty());
         assert!(checkpoint.frozen.borrow().is_some());
         checkpoint.finish_snapshot();
         assert!(segments.append(4096).is_ok());

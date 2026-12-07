@@ -33,13 +33,9 @@ resubmits the same id and only missing pages are scheduled.
   (`WarmConfig.retained_percent` at `warm.rs:29`), and the warm peer operation
   in `cmd/racer/src/peer/protocol.rs:275-283`, `:518-550`, `:632-663`, with
   responses `held`, `warmed`, `released` (`protocol.rs:744-749`).
-- Warm hard holds: `HolderKind::Warm` (`cmd/racer/src/store/holds.rs:109-114`,
-  `cmd/racer/src/store/catalog.rs:251-258`, `:349`, `:494`).
-- Spill uses `HolderKind::Reader` holds (`cmd/racer/src/read/dispatch.rs:603`,
-  `:643`, `:659`), and the hold capacity cap comes from
-  `warm.config().retained_percent` (`dispatch.rs:426`), parsed from
-  `RACER_RETAINED_SEGMENT_PERCENT` (`cmd/racer/src/config.rs:228`).
-  Spill therefore still needs that cap; see [Removed](#removed).
+- Warm hard holds (`HolderKind::Warm`) and spill reader holds belonged to the
+  hold machinery, which has since been removed. Production never created hard
+  holds.
 - Go SDK `Warm` (`pkg/racersdk/client.go:233`); Python
   `stat(retain_seconds=...)` (`clients/python/racer/src/racer/client.py:371-378`).
 
@@ -426,12 +422,9 @@ response; the coordinator retries per the budget and then fails the ref
   `RACER_WARM_MAX_JOBS`, `RACER_WARM_WINDOW_PAGES` from server config, the
   deploy template, and the operator. Drop them from the known-key list
   (`config.rs:785-789`) so the loader treats them like any other unknown key.
-- Kept: `RACER_RETAINED_SEGMENT_PERCENT`. Spill holds use it via
-  `dispatch.rs:426`; it moves from `WarmConfig` to the store/read config.
-  (Spill and `RACER_RETAINED_SEGMENT_PERCENT` were later removed; the hold cap
-  is now a fixed 50%.)
-- Checkpoints: format unchanged. Warm hold records in an old checkpoint restore
-  as reader holds and expire on their recorded time.
+- Spill reader holds and `RACER_RETAINED_SEGMENT_PERCENT` were removed with the
+  hold machinery. Checkpoints no longer carry hold records; an old checkpoint
+  that contains them is discarded.
 - Go SDK `Warm`, `WarmOptions`, `WarmResult`; Python `stat(retain_seconds=...)`.
 - Tests that exercise only removed behavior are deleted (approved).
 
@@ -557,8 +550,7 @@ specified above. Where the server had to choose, it did the following.
   413.
 - Version resolution for one PUT is bounded at 60 s (16 concurrent lookups);
   one dispatch, including the owner's fills, at 120 s.
-- The former `racer_warm_held_*` gauges, which report spill holds, are
-  renamed `racer_held_*`.
+- The former `racer_warm_held_*` gauges were removed with the hold machinery.
 - 405 responses carry the error code `method_not_allowed` (not in the
   status-code table above) with the `Allow` header.
 - The payload hash covers the PUT body re-encoded as sent: whitespace and
@@ -583,7 +575,8 @@ specified above. Where the server had to choose, it did the following.
   set"), the warm interaction rules in the direct-fill section ("a direct fill
   waits on the warm job", "While a warm job runs for the version, reads start
   no selections", `Work::Warm`/`Work::WarmLocal`), and "No spill while a warm
-  job covers the version". Spill holds are unaffected.
+  job covers the version". Spill holds were later removed with the hold
+  machinery.
 - `api/racer/v1alpha1/clustercache_types.go:61`: "Warm and hold (pinning)
   requests are rejected" becomes "Prefetch requests are rejected with 409
   passthrough"; regenerate CRDs.

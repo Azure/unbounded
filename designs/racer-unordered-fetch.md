@@ -47,18 +47,12 @@ always delivers in order.
 This section described warm job progress. Warming is removed; see
 `designs/racer-prefetch.md`.
 
-### 2. Holds release individual pages
+### 2. (Removed) Holds release individual pages
 
-Holds (`store/holds.rs`, `store/catalog.rs`) are per version per worker and
-already hold an arbitrary page set (`HoldPages`, `reserve_hold_pages`).
-Releasing today frees only unused capacity; written pages stay held until
-expiry.
-
-Holds gain per-page holder counts. `reserve_hold_pages` increments the count
-for each member page and `release_hold_pages(version, pages)` decrements it.
-A page whose count reaches zero leaves the hold and becomes evictable like any
-other cached page. A read's spill pages can be released as soon as they are
-delivered without disturbing another read that holds the same page.
+This section described per-page release from read holds. The hold machinery was
+removed as dead code: production never created hard holds, and spill, its only
+reader-hold user, had already been removed. Delivered pages return to normal
+eviction without a hold release step.
 
 ### 3. Per-read fetch job
 
@@ -156,9 +150,6 @@ SDK rejects out-of-order pages. Roll the dataplane before the SDK.
 
 ## Testing
 
-- Holds: refcounted reserve/release, release to zero makes the page
-  evictable, one reader's release leaves another's holder, expiry still
-  applies.
 - Read job: memory hits in the window are ready without fetching earlier
   pages first; an out-of-order completion is buffered and delivered in order;
   selection fan-out to multiple reads; a failed selection falls back to direct

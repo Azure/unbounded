@@ -1915,11 +1915,6 @@ mod tests {
                             read_payload_bytes: u64::MAX,
                         }; 2],
                     });
-                    metrics.observe_held(crate::store::catalog::HeldSnapshot {
-                        pages: u64::MAX,
-                        payload_bytes: u64::MAX,
-                        segments: u64::MAX,
-                    });
                     admission
                 })
                 .collect();
@@ -1994,10 +1989,7 @@ mod tests {
             ] {
                 assert!(text.contains(name), "{name}");
             }
-            for (name, kind) in crate::telemetry::RETENTION_METRICS
-                .into_iter()
-                .chain(crate::telemetry::HELD_METRICS)
-            {
+            for (name, kind) in crate::telemetry::RETENTION_METRICS {
                 assert!(text.contains(&format!("# TYPE {name} {kind}\n{name} {}\n", u64::MAX)));
                 assert_eq!(
                     text.lines().filter(|line| line.starts_with(name)).count(),

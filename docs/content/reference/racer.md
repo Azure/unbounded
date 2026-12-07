@@ -519,11 +519,7 @@ When the tail is 10% or more, Racer logs a startup warning with the record
 size, the unused bytes per segment and across all segments, and the share
 1 GiB would leave. Changing the segment size starts the cache cold.
 
-Checkpoints store the remaining time of each completed-page hold, measured
-on the monotonic clock, so a restart re-arms holds without consulting wall
-time. Time between the checkpoint and the restart does not count against a
-hold, so a restored hold can outlast its original deadline by that gap. They
-bind each worker to
+Checkpoints bind each worker to
 file mode or its raw-device IDs, sizes, and segment offsets. The raw-layout
 digest also includes both guard sizes. Each checkpoint candidate is
 validated for the whole node: one mismatched worker rejects the entire candidate.
@@ -1012,24 +1008,6 @@ All prefetch metrics have a `priority` label.
 | `racer_prefetch_window_dropped_bytes_total` | counter | Bytes dropped from the wanted set by updates |
 | `racer_prefetch_tickets` | gauge | Tickets on the node |
 | `racer_prefetch_tickets_finished_total` | counter | Tickets that finished, by outcome |
-
-### Held pages
-
-Read spill, which kept pages on local disk under short hard holds, was removed.
-Holds restored from a checkpoint written before then still bypass second-sight
-and block eviction of the page and reclamation of its segment until they
-expire. Each held page is charged one whole segment, and each worker keeps its
-held pages within half of its segments and index entries, while keeping the
-free-segment reserve.
-
-These gauges refresh on worker health ticks (normally every 100 ms) and are
-summed across storage workers. They were named `racer_warm_held_*` before.
-
-| Metric | Meaning |
-| --- | --- |
-| `racer_held_pages` | Published indexed pages under live holds |
-| `racer_held_payload_bytes` | Logical payload bytes of those pages |
-| `racer_held_segments` | Distinct segments containing those pages |
 
 ### Second-sight disk retention
 

@@ -79,7 +79,6 @@ Rules:
 - Under pressure, eviction prefers over-share candidates within bounded scans.
 - Within the same class (over or under share), the existing retention score
   (heat 0 to 3, plus 1 if this node is the placement owner) decides, then age.
-- Hard holds (warm and spill) are never evicted, as today.
 - Against positive-priority competitors, priority 0 has no weighted share but
   can use idle capacity. Working-memory floors and allowances still apply.
 
@@ -226,7 +225,7 @@ that worker. The node sums can hide per-worker differences.
 - Share math: weighted shares, all-zero equal split, single cache, and removal.
 - Accounting: publish, evict, cache removal, and checkpoint rebuild.
 - Each tier: bounded scans prefer over-share victims; score and age still order
-  within a class; holds are never evicted; an unheld over-share page never
+  within a class; an unheld over-share page never
   displaces an under-share page in the queue; memory limits follow
   weights with floor and max; non-owned admission is rejected only when over
   share and free segments are at the reserve.

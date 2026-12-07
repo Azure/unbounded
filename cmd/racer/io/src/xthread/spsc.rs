@@ -470,7 +470,7 @@ mod tests {
         use std::mem::{align_of, offset_of, size_of};
         assert_eq!(align_of::<Sender<u8>>(), align_of::<usize>());
         assert_eq!(align_of::<Receiver<u8>>(), align_of::<usize>());
-        assert_eq!(size_of::<Sender<u8>>(), 4 * size_of::<usize>());
+        assert_eq!(size_of::<Sender<u8>>(), 2 * size_of::<usize>());
         assert_eq!(size_of::<Receiver<u8>>(), 2 * size_of::<usize>());
         assert_eq!(align_of::<Cursor>(), 64);
         assert_eq!(size_of::<Cursor>(), 64);

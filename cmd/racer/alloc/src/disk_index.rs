@@ -1,14 +1,14 @@
 //! Payload-agnostic disk index over interned page slots.
 //!
 //! [`DiskIndex`] owns everything a storage worker knows about records on
-//! disk: stored entries, per-cache bytes, hard holds, in-flight publications,
-//! and segment heat. It performs no I/O and reads no clock: time is passed in
-//! as [`Monotonic`] nanoseconds, so callers choose host or simulated time.
-//! The racer storage worker's page table is the production caller; the alloc
+//! disk: stored entries, per-cache bytes, in-flight publications, and segment
+//! heat. It performs no I/O and reads no clock: time is passed in as
+//! [`Monotonic`] nanoseconds, so callers choose host or simulated time. The
+//! racer storage worker's page table is the production caller; the alloc
 //! crate's own tests exercise the table directly. Pages are identified by
-//! [`PageSlot`] (a per-worker arena index
-//! interned by the caller) and caches by [`CacheIdx`] (at most
-//! [`MAX_CACHES`]) fenced by a generation in [`CacheKey`].
+//! [`PageSlot`] (a per-worker arena index interned by the caller) and caches
+//! by [`CacheIdx`] (at most [`MAX_CACHES`]) fenced by a generation in
+//! [`CacheKey`].
 //!
 //! # Invariants enforced by types
 //!
@@ -22,16 +22,12 @@
 //!
 //! # Costs
 //!
-//! Every per-segment question used by eviction is O(1): `held` (stored
-//! entries with a live holder) and `writes` (appends not yet completed) are
-//! counters kept incrementally. [`DiskIndex::holds_unused`] is O(1) too. Hold
-//! expiry is an explicit bounded sweep ([`DiskIndex::expire_holds`]) on the
-//! monotonic clock only; a hold counts until swept. Eviction is one scored
-//! segment clock ([`DiskIndex::reclaim`]) that ages heat as it visits.
-//! Removing a cache or a segment walks only that cache's or segment's
-//! intrusive list. An entry is at most 56 bytes: 48 for the record, segment
-//! and cache lists, plus 8 for the publish-order (age) list that
-//! [`AgeCursor`] walks.
+//! Per-segment eviction questions are O(1): `writes` (appends not yet
+//! completed) is a counter kept incrementally. Eviction is one scored segment
+//! clock ([`DiskIndex::reclaim`]) that ages heat as it visits. Removing a cache
+//! or a segment walks only that cache's or segment's intrusive list. An entry
+//! is at most 56 bytes: 48 for the record, segment and cache lists, plus 8 for
+//! the publish-order (age) list that [`AgeCursor`] walks.
 //!
 //! # Callers
 //!
@@ -39,12 +35,8 @@
 //! and cache IDs with [`crate::intern`], keeps `PageId` in records and
 //! checkpoints, and calls [`DiskIndex::reserve`], [`DiskIndex::append`],
 //! [`DiskIndex::write_complete`], and [`DiskIndex::publish`] around each write.
-//! Each object-version hold maps to one [`HoldId`] per reservation, so a stale
-//! release cannot drop a newer holder. Live hold expiry uses [`Monotonic`]
-//! deadlines only; restart recomputes them from persisted wall times.
 
 use crate::{Error, Extent, Generation, Result, SegmentId, SegmentLease, SegmentState, Segments};
-use std::collections::{BTreeMap, BTreeSet};
 
 /// Maximum caches a disk index tracks at once: the bound on live [`CacheIdx`] values.
 pub const MAX_CACHES: usize = 4096;
@@ -116,9 +108,6 @@ pub struct EntryView {
 
     /// Record location.
     pub location: RecordLocation,
-
-    /// Live holds covering the slot.
-    pub holders: u16,
 }
 
 /// An entry removed from the index.
@@ -178,11 +167,6 @@ pub struct Written {
     location: RecordLocation,
 }
 
-/// Identity of one hold reservation. Identities increase with every hold;
-/// the default is older than any issued hold.
-#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct HoldId(u64);
-
 /// Number of independent [`AgeCursor`]s per index.
 pub const AGE_CURSORS: usize = 4;
 
@@ -230,8 +214,6 @@ struct Entry {
 
     age_next: u32,
 
-    holders: u16,
-
     cache: u16,
 
     flags: u8,
@@ -249,7 +231,6 @@ impl Entry {
         cache_next: NIL,
         age_prev: NIL,
         age_next: NIL,
-        holders: 0,
         cache: 0,
         flags: 0,
     };
@@ -270,14 +251,9 @@ impl Entry {
         }
     }
 
-    /// (counts toward unused holds, held stored segment, occupies capacity)
-    fn contribution(&self) -> (bool, Option<u32>, bool) {
-        let held = self.holders != 0;
-        (
-            held && self.flags == 0,
-            (held && self.stored()).then_some(self.segment),
-            self.flags != 0,
-        )
+    /// Whether the slot counts toward occupied capacity.
+    fn occupied(&self) -> bool {
+        self.flags != 0
     }
 }
 
@@ -288,8 +264,6 @@ struct SegmentMeta {
     entries: u32,
 
     bytes: u64,
-
-    held: u32,
 
     writes: u32,
 
@@ -329,13 +303,6 @@ impl CacheMeta {
     };
 }
 
-#[derive(Clone, Debug)]
-struct Hold {
-    until: Monotonic,
-
-    slots: Vec<PageSlot>,
-}
-
 #[derive(Clone, Copy)]
 enum List {
     Segment,
@@ -354,14 +321,6 @@ pub struct DiskIndex {
     segments: Vec<SegmentMeta>,
 
     caches: Vec<CacheMeta>,
-
-    holds: BTreeMap<HoldId, Hold>,
-
-    expiry: BTreeSet<(Monotonic, HoldId)>,
-
-    next_hold: u64,
-
-    holds_unused: usize,
 
     hand: usize,
 
@@ -392,10 +351,6 @@ impl DiskIndex {
                 segments
             ],
             caches: Vec::new(),
-            holds: BTreeMap::new(),
-            expiry: BTreeSet::new(),
-            next_hold: 0,
-            holds_unused: 0,
             hand: 0,
             age_head: NIL,
             age_tail: NIL,
@@ -424,25 +379,12 @@ impl DiskIndex {
             .ok_or(Error::InvalidConfiguration)
     }
 
-    /// Apply `change` to a slot and keep the hold and capacity counters exact.
+    /// Apply `change` to a slot and keep the capacity counter exact.
     fn update<T>(&mut self, slot: PageSlot, change: impl FnOnce(&mut Self) -> T) -> T {
-        let before = self.entries[slot.0 as usize].contribution();
+        let before = self.entries[slot.0 as usize].occupied();
         let result = change(self);
-        let after = self.entries[slot.0 as usize].contribution();
-        match (before.0, after.0) {
-            (false, true) => self.holds_unused += 1,
-            (true, false) => self.holds_unused -= 1,
-            _ => {}
-        }
-        if before.1 != after.1 {
-            if let Some(segment) = before.1 {
-                self.segments[segment as usize].held -= 1;
-            }
-            if let Some(segment) = after.1 {
-                self.segments[segment as usize].held += 1;
-            }
-        }
-        match (before.2, after.2) {
+        let after = self.entries[slot.0 as usize].occupied();
+        match (before, after) {
             (false, true) => self.occupied += 1,
             (true, false) => self.occupied -= 1,
             _ => {}
@@ -705,7 +647,6 @@ impl DiskIndex {
         Some(EntryView {
             cache: CacheIdx(entry.cache),
             location: entry.location(),
-            holders: entry.holders,
         })
     }
 
@@ -714,11 +655,11 @@ impl DiskIndex {
         self.entry(slot).is_ok_and(Entry::inflight)
     }
 
-    /// Whether `slot` is stored (even in a draining cache), in flight, or held,
-    /// so its interned identity must be kept.
+    /// Whether `slot` is stored (even in a draining cache) or in flight, so
+    /// its interned identity must be kept.
     pub fn references(&self, slot: PageSlot) -> bool {
         self.entry(slot)
-            .is_ok_and(|entry| entry.stored() || entry.inflight() || entry.holders != 0)
+            .is_ok_and(|entry| entry.stored() || entry.inflight())
     }
 
     /// Every stored entry, in slot order (for checkpoints).
@@ -776,7 +717,7 @@ impl DiskIndex {
         victim: PageSlot,
     ) -> Result<(PageTicket, Removed)> {
         let entry = self.entry(victim)?;
-        if victim == slot || !entry.stored() || entry.inflight() || entry.holders != 0 {
+        if victim == slot || !entry.stored() || entry.inflight() {
             return Err(Error::Busy);
         }
         self.check_reserve(slot, cache, 1)?;
@@ -964,185 +905,6 @@ impl DiskIndex {
         Ok(previous)
     }
 
-    // ---- holds ----
-
-    /// Hold `slots` until `until`. Held stored records keep their segments
-    /// from eviction; held slots not stored or in flight count as unused.
-    pub fn hold(&mut self, slots: &[PageSlot], until: Monotonic, now: Monotonic) -> Result<HoldId> {
-        if until <= now {
-            return Err(Error::InvalidConfiguration);
-        }
-        let mut slots = slots.to_vec();
-        slots.sort_unstable();
-        slots.dedup();
-        for slot in &slots {
-            if self.entry(*slot)?.holders == u16::MAX {
-                return Err(Error::Busy);
-            }
-        }
-        for slot in &slots {
-            self.update(*slot, |this| this.entries[slot.0 as usize].holders += 1);
-        }
-        self.next_hold += 1;
-        let id = HoldId(self.next_hold);
-        self.expiry.insert((until, id));
-        self.holds.insert(id, Hold { until, slots });
-        Ok(id)
-    }
-
-    /// Move a hold's deadline.
-    pub fn extend_hold(&mut self, id: HoldId, until: Monotonic, now: Monotonic) -> Result<()> {
-        if until <= now {
-            return Err(Error::InvalidConfiguration);
-        }
-        let hold = self.holds.get_mut(&id).ok_or(Error::Stale)?;
-        self.expiry.remove(&(hold.until, id));
-        hold.until = until;
-        self.expiry.insert((until, id));
-        Ok(())
-    }
-
-    fn drop_slots(&mut self, slots: &[PageSlot]) {
-        for slot in slots {
-            self.update(*slot, |this| this.entries[slot.0 as usize].holders -= 1);
-        }
-    }
-
-    /// Release a whole hold.
-    pub fn release_hold(&mut self, id: HoldId) -> Result<()> {
-        let hold = self.holds.remove(&id).ok_or(Error::Stale)?;
-        self.expiry.remove(&(hold.until, id));
-        self.drop_slots(&hold.slots);
-        Ok(())
-    }
-
-    /// Release some slots of a hold; slots it does not cover are ignored.
-    /// An emptied hold is removed.
-    pub fn release_hold_slots(&mut self, id: HoldId, slots: &[PageSlot]) -> Result<()> {
-        let hold = self.holds.get_mut(&id).ok_or(Error::Stale)?;
-        // `hold.slots` is sorted and deduplicated; sort the request too so
-        // membership is a binary search instead of a linear scan per slot.
-        let sorted;
-        let slots = if slots.is_sorted() {
-            slots
-        } else {
-            sorted = {
-                let mut copy = slots.to_vec();
-                copy.sort_unstable();
-                copy
-            };
-            &sorted
-        };
-        let mut released = Vec::new();
-        if slots.len() < hold.slots.len() / 8 {
-            // Few slots: locate each one instead of scanning the whole hold.
-            for slot in slots {
-                if let Ok(at) = hold.slots.binary_search(slot) {
-                    released.push(hold.slots.remove(at));
-                }
-            }
-        } else {
-            hold.slots.retain(|slot| {
-                let keep = slots.binary_search(slot).is_err();
-                if !keep {
-                    released.push(*slot);
-                }
-                keep
-            });
-        }
-        if hold.slots.is_empty() {
-            let until = hold.until;
-            self.holds.remove(&id);
-            self.expiry.remove(&(until, id));
-        }
-        self.drop_slots(&released);
-        Ok(())
-    }
-
-    /// Release up to `budget` holds whose deadline is at or before `now`.
-    pub fn expire_holds(&mut self, now: Monotonic, budget: usize) -> usize {
-        self.expire_holds_with(now, budget, |_, _| {})
-    }
-
-    /// [`Self::expire_holds`], reporting each released hold and its slots.
-    pub fn expire_holds_with(
-        &mut self,
-        now: Monotonic,
-        budget: usize,
-        mut expired_hold: impl FnMut(HoldId, &[PageSlot]),
-    ) -> usize {
-        let mut expired = 0;
-        while expired < budget {
-            let Some(&(until, id)) = self.expiry.first() else {
-                break;
-            };
-            if until > now {
-                break;
-            }
-            let hold = self.holds.remove(&id).expect("expiry tracks live holds");
-            self.expiry.remove(&(until, id));
-            self.drop_slots(&hold.slots);
-            expired_hold(id, &hold.slots);
-            expired += 1;
-        }
-        expired
-    }
-
-    /// Earliest unswept hold deadline.
-    pub fn next_hold_expiry(&self) -> Option<Monotonic> {
-        self.expiry.first().map(|(until, _)| *until)
-    }
-
-    /// Held slots that are neither stored nor in flight.
-    pub fn holds_unused(&self) -> usize {
-        self.holds_unused
-    }
-
-    /// Whether any hold covers `slot`.
-    pub fn is_held(&self, slot: PageSlot) -> bool {
-        self.entry(slot).is_ok_and(|entry| entry.holders != 0)
-    }
-
-    /// The most recently issued hold identity, live or not.
-    pub fn last_hold_id(&self) -> HoldId {
-        HoldId(self.next_hold)
-    }
-
-    /// Issue only identities newer than `after` from now on, so identities
-    /// stay increasing across a rebuilt index.
-    pub fn continue_hold_ids(&mut self, after: HoldId) {
-        self.next_hold = self.next_hold.max(after.0);
-    }
-
-    /// Live holds.
-    pub fn hold_count(&self) -> usize {
-        self.holds.len()
-    }
-
-    /// Whether `slot` is held but neither stored nor in flight, so it counts
-    /// toward [`Self::holds_unused`].
-    pub fn is_unused_held(&self, slot: PageSlot) -> bool {
-        self.entry(slot)
-            .is_ok_and(|entry| entry.holders != 0 && entry.flags == 0)
-    }
-
-    /// Whether a held record is stored in `segment`.
-    pub fn segment_held(&self, segment: SegmentId) -> bool {
-        self.segments
-            .get(segment.0 as usize)
-            .is_some_and(|meta| meta.held != 0)
-    }
-
-    /// Slots a live hold covers.
-    pub fn hold_slots(&self, id: HoldId) -> Option<&[PageSlot]> {
-        self.holds.get(&id).map(|hold| hold.slots.as_slice())
-    }
-
-    /// A hold's deadline.
-    pub fn hold_deadline(&self, id: HoldId) -> Option<Monotonic> {
-        self.holds.get(&id).map(|hold| hold.until)
-    }
-
     // ---- segments and eviction ----
 
     /// Whether no in-flight write targets `segment`.
@@ -1152,11 +914,9 @@ impl DiskIndex {
             .is_some_and(|meta| meta.writes == 0)
     }
 
-    /// Whether `segment` may be evicted: no write in flight and no held record.
+    /// Whether `segment` may be evicted: no write is in flight.
     pub fn can_evict(&self, segment: SegmentId) -> bool {
-        self.segments
-            .get(segment.0 as usize)
-            .is_some_and(|meta| meta.writes == 0 && meta.held == 0)
+        self.can_reclaim(segment)
     }
 
     /// Stored entries in `segment`, most recently stored first. Callers bound
@@ -1181,7 +941,6 @@ impl DiskIndex {
                 EntryView {
                     cache: CacheIdx(entry.cache),
                     location: entry.location(),
-                    holders: entry.holders,
                 },
             ))
         })
@@ -1297,33 +1056,22 @@ impl DiskIndex {
     #[cfg(test)]
     pub(crate) fn check_invariants(&self) {
         let mut occupied = 0;
-        let mut unused = 0;
-        let mut segments = vec![(0u32, 0u64, 0u32); self.segments.len()];
+        let mut segments = vec![(0u32, 0u64); self.segments.len()];
         let mut caches = vec![(0u32, 0u64); self.caches.len()];
-        let mut holders = vec![0u16; self.entries.len()];
-        for hold in self.holds.values() {
-            for slot in &hold.slots {
-                holders[slot.0 as usize] += 1;
-            }
-        }
-        for (slot, entry) in self.entries.iter().enumerate() {
-            assert_eq!(entry.holders, holders[slot]);
+        for entry in &self.entries {
             occupied += usize::from(entry.flags != 0);
-            unused += usize::from(entry.holders != 0 && entry.flags == 0);
             if entry.stored() {
                 let s = &mut segments[entry.segment as usize];
                 s.0 += 1;
                 s.1 += u64::from(entry.length);
-                s.2 += u32::from(entry.holders != 0);
                 let c = &mut caches[usize::from(entry.cache)];
                 c.0 += 1;
                 c.1 += u64::from(entry.length);
             }
         }
         assert_eq!(occupied, self.occupied);
-        assert_eq!(unused, self.holds_unused);
         for (index, meta) in self.segments.iter().enumerate() {
-            assert_eq!((meta.entries, meta.bytes, meta.held), segments[index]);
+            assert_eq!((meta.entries, meta.bytes), segments[index]);
             let mut walked = 0;
             let mut cursor = meta.head;
             while cursor != NIL {
@@ -1344,7 +1092,6 @@ impl DiskIndex {
             }
             assert_eq!(walked, meta.entries);
         }
-        assert_eq!(self.expiry.len(), self.holds.len());
         let stored = self.entries.iter().filter(|entry| entry.stored()).count();
         let (mut walked, mut prev, mut cursor) = (0, NIL, self.age_head);
         while cursor != NIL {
@@ -1366,7 +1113,7 @@ impl DiskIndex {
 mod tests {
     use super::*;
     use crate::Alignment;
-    use std::collections::HashMap;
+    use std::collections::{BTreeSet, HashMap};
 
     const SEGMENT: u64 = 4096;
 
@@ -1552,17 +1299,6 @@ mod tests {
         let mut index = DiskIndex::new(8, 1, 4).unwrap();
         let cache = index.add_cache(CacheIdx(0)).unwrap();
         write(&mut index, &segments, 0, cache, 512).unwrap();
-        let hold = index
-            .hold(&[PageSlot(0)], Monotonic(10), Monotonic(0))
-            .unwrap();
-        assert_eq!(
-            index
-                .reserve_replacing(PageSlot(1), cache, PageSlot(0))
-                .unwrap_err(),
-            Error::Busy
-        );
-        assert!(index.get(PageSlot(0)).is_some(), "held victim untouched");
-        index.release_hold(hold).unwrap();
         let stale = CacheKey {
             idx: CacheIdx(0),
             generation: 7,
@@ -1630,147 +1366,6 @@ mod tests {
     }
 
     #[test]
-    fn holds_track_unused_and_block_eviction() {
-        let segments = segments(4);
-        let mut index = DiskIndex::new(8, 8, 4).unwrap();
-        let cache = index.add_cache(CacheIdx(0)).unwrap();
-        assert_eq!(
-            index.hold(&[PageSlot(0)], Monotonic(5), Monotonic(5)),
-            Err(Error::InvalidConfiguration)
-        );
-        let hold = index
-            .hold(
-                &[PageSlot(0), PageSlot(1), PageSlot(1), PageSlot(2)],
-                Monotonic(100),
-                Monotonic(0),
-            )
-            .unwrap();
-        assert_eq!(index.holds_unused(), 3);
-        let ticket = index.reserve(PageSlot(0), cache).unwrap();
-        assert_eq!(index.holds_unused(), 2, "in flight is not unused");
-        let (lease, writing) = index.append(&segments, ticket, 512).unwrap();
-        let segment = writing.location().segment();
-        assert!(!index.can_evict(segment) && !index.can_reclaim(segment));
-        let written = index.write_complete(writing);
-        drop(lease);
-        index.publish(written).unwrap();
-        assert!(!index.can_evict(segment), "held record");
-        assert!(index.can_reclaim(segment));
-        assert_eq!(index.get(PageSlot(0)).unwrap().holders, 1);
-        index
-            .release_hold_slots(hold, &[PageSlot(0), PageSlot(7)])
-            .unwrap();
-        assert!(index.can_evict(segment));
-        assert_eq!(index.holds_unused(), 2);
-        index
-            .extend_hold(hold, Monotonic(200), Monotonic(50))
-            .unwrap();
-        assert_eq!(
-            index.extend_hold(hold, Monotonic(50), Monotonic(50)),
-            Err(Error::InvalidConfiguration)
-        );
-        assert_eq!(index.next_hold_expiry(), Some(Monotonic(200)));
-        assert_eq!(index.expire_holds(Monotonic(199), 8), 0);
-        assert_eq!(index.expire_holds(Monotonic(200), 8), 1);
-        assert_eq!(index.holds_unused(), 0);
-        assert_eq!(index.release_hold(hold), Err(Error::Stale));
-        index.check_invariants();
-    }
-
-    #[test]
-    fn release_hold_slots_batches_unsorted_and_sparse_requests() {
-        let mut index = DiskIndex::new(64, 64, 4).unwrap();
-        let all: Vec<PageSlot> = (0..32).map(PageSlot).collect();
-        let hold = index.hold(&all, Monotonic(100), Monotonic(0)).unwrap();
-        assert_eq!(index.holds_unused(), 32);
-        // Sparse request (binary search path), unsorted, with duplicates and
-        // slots the hold does not cover.
-        index
-            .release_hold_slots(hold, &[PageSlot(9), PageSlot(2), PageSlot(9), PageSlot(40)])
-            .unwrap();
-        assert_eq!(index.holds_unused(), 30);
-        assert!(!index.is_held(PageSlot(2)));
-        assert!(!index.is_held(PageSlot(9)));
-        assert!(index.is_held(PageSlot(3)));
-        let left = index.hold_slots(hold).unwrap();
-        assert_eq!(left.len(), 30);
-        assert!(left.is_sorted());
-        // Dense unsorted request (retain path) leaves one slot.
-        let mut rest: Vec<PageSlot> = left.iter().copied().filter(|s| s.0 != 31).collect();
-        rest.reverse();
-        index.release_hold_slots(hold, &rest).unwrap();
-        assert_eq!(index.hold_slots(hold), Some(&[PageSlot(31)][..]));
-        assert_eq!(index.holds_unused(), 1);
-        // Emptying the hold removes it and its expiry entry.
-        index.release_hold_slots(hold, &[PageSlot(31)]).unwrap();
-        assert_eq!(index.hold_slots(hold), None);
-        assert_eq!(index.next_hold_expiry(), None);
-        assert_eq!(index.holds_unused(), 0);
-        assert_eq!(
-            index.release_hold_slots(hold, &[PageSlot(31)]),
-            Err(Error::Stale)
-        );
-        index.check_invariants();
-    }
-
-    #[test]
-    fn hold_queries_and_reported_expiry() {
-        let segments = segments(2);
-        let mut index = DiskIndex::new(8, 8, 2).unwrap();
-        let cache = index.add_cache(CacheIdx(0)).unwrap();
-        assert_eq!(index.last_hold_id(), HoldId::default());
-        let first = index
-            .hold(&[PageSlot(0), PageSlot(1)], Monotonic(10), Monotonic(0))
-            .unwrap();
-        assert!(first > HoldId::default());
-        assert_eq!(index.last_hold_id(), first);
-        assert!(index.is_unused_held(PageSlot(0)) && !index.is_unused_held(PageSlot(2)));
-        write(&mut index, &segments, 0, cache, 512).unwrap();
-        let segment = index.get(PageSlot(0)).unwrap().location.segment();
-        assert!(!index.is_unused_held(PageSlot(0)) && index.segment_held(segment));
-        assert_eq!(index.segment_heat(segment), 0);
-        index.touch(PageSlot(0));
-        index.touch(PageSlot(0));
-        assert_eq!(index.segment_heat(segment), 2);
-        let second = index
-            .hold(&[PageSlot(3)], Monotonic(20), Monotonic(0))
-            .unwrap();
-        assert!(second > first && index.hold_count() == 2);
-        assert_eq!(index.hold_slots(second), Some(&[PageSlot(3)][..]));
-        let mut expired = Vec::new();
-        assert_eq!(
-            index.expire_holds_with(Monotonic(15), 8, |id, slots| {
-                expired.push((id, slots.to_vec()));
-            }),
-            1
-        );
-        assert_eq!(expired, vec![(first, vec![PageSlot(0), PageSlot(1)])]);
-        assert!(!index.segment_held(segment) && index.hold_count() == 1);
-        assert_eq!(index.last_hold_id(), second);
-        index.continue_hold_ids(HoldId(100));
-        index.continue_hold_ids(HoldId(50));
-        let third = index
-            .hold(&[PageSlot(4)], Monotonic(30), Monotonic(0))
-            .unwrap();
-        assert_eq!(third, HoldId(101));
-        index.check_invariants();
-    }
-
-    #[test]
-    fn expiry_is_bounded() {
-        let mut index = DiskIndex::new(8, 8, 1).unwrap();
-        for at in 1..=5 {
-            index
-                .hold(&[PageSlot(at)], Monotonic(at.into()), Monotonic(0))
-                .unwrap();
-        }
-        assert_eq!(index.expire_holds(Monotonic(10), 2), 2);
-        assert_eq!(index.next_hold_expiry(), Some(Monotonic(3)));
-        assert_eq!(index.expire_holds(Monotonic(10), 10), 3);
-        index.check_invariants();
-    }
-
-    #[test]
     fn failed_write_releases_reservation() {
         let segments = segments(2);
         let mut index = DiskIndex::new(8, 8, 2).unwrap();
@@ -1803,7 +1398,7 @@ mod tests {
     }
 
     #[test]
-    fn clock_evicts_coldest_unheld_segment() {
+    fn clock_evicts_coldest_segment() {
         let segments = segments(4);
         let mut index = DiskIndex::new(16, 16, 4).unwrap();
         let cache = index.add_cache(CacheIdx(0)).unwrap();
@@ -1813,15 +1408,15 @@ mod tests {
         }
         let seg = |index: &DiskIndex, slot| index.get(PageSlot(slot)).unwrap().location.segment();
         let hot = seg(&index, 0);
-        let held = seg(&index, 2);
+        let middle = seg(&index, 2);
         let cold = seg(&index, 4);
-        assert!(hot != held && held != cold);
+        assert!(hot != middle && middle != cold);
         for _ in 0..10 {
             index.touch(PageSlot(0));
         }
-        index
-            .hold(&[PageSlot(2)], Monotonic(10), Monotonic(0))
-            .unwrap();
+        for _ in 0..5 {
+            index.touch(PageSlot(2));
+        }
         assert_eq!(segments.free_count(), 0);
         let mut removed = Vec::new();
         let budget = ReclaimBudget {
@@ -2010,20 +1605,12 @@ mod tests {
     struct Reference {
         stored: HashMap<u32, (u16, RecordLocation)>,
         inflight: HashMap<u32, u16>,
-        holds: BTreeMap<HoldId, (Monotonic, BTreeSet<u32>)>,
         writes: HashMap<u64, u32>,
         live: HashMap<u16, CacheKey>,
         draining: HashMap<u16, CacheKey>,
     }
 
     impl Reference {
-        fn held(&self, slot: u32) -> u16 {
-            self.holds
-                .values()
-                .filter(|(_, slots)| slots.contains(&slot))
-                .count() as u16
-        }
-
         fn check(&self, index: &DiskIndex, slots: u32, segments: u64) {
             index.check_invariants();
             for slot in 0..slots {
@@ -2034,7 +1621,6 @@ mod tests {
                     .map(|(cache, location)| EntryView {
                         cache: CacheIdx(*cache),
                         location: *location,
-                        holders: self.held(slot),
                     });
                 assert_eq!(index.get(PageSlot(slot)), expected, "slot {slot}");
                 assert_eq!(
@@ -2042,22 +1628,11 @@ mod tests {
                     self.inflight.contains_key(&slot)
                 );
             }
-            let unused = (0..slots)
-                .filter(|slot| {
-                    self.held(*slot) != 0
-                        && !self.stored.contains_key(slot)
-                        && !self.inflight.contains_key(slot)
-                })
-                .count();
-            assert_eq!(index.holds_unused(), unused);
             for segment in 0..segments {
-                let held = self.stored.iter().any(|(slot, (_, location))| {
-                    location.segment().0 == segment && self.held(*slot) != 0
-                });
                 let writing = self.writes.get(&segment).copied().unwrap_or(0) != 0;
                 assert_eq!(
                     index.can_evict(SegmentId(segment)),
-                    !held && !writing,
+                    !writing,
                     "segment {segment}"
                 );
             }
@@ -2080,7 +1655,7 @@ mod tests {
         }
     }
 
-    fn run_model(seed: u64, steps: usize, seen: &mut [usize; 6]) {
+    fn run_model(seed: u64, steps: usize, seen: &mut [usize; 5]) {
         const SLOTS: u32 = 24;
         const CAPACITY: usize = 16;
         const SEGMENTS: usize = 6;
@@ -2088,7 +1663,6 @@ mod tests {
         let mut index = DiskIndex::new(SLOTS, CAPACITY, SEGMENTS).unwrap();
         let mut model = Reference::default();
         let mut rng = Rng(seed | 1);
-        let mut now = Monotonic(0);
         let mut tickets: Vec<PageTicket> = Vec::new();
         let mut writing: Vec<(SegmentLease, Writing)> = Vec::new();
         for cache in 0..3u16 {
@@ -2097,7 +1671,7 @@ mod tests {
                 .insert(cache, index.add_cache(CacheIdx(cache)).unwrap());
         }
         for _ in 0..steps {
-            match rng.below(14) {
+            match rng.below(11) {
                 0 | 1 => {
                     let slot = rng.below(SLOTS as usize) as u32;
                     let cache = rng.below(4) as u16;
@@ -2161,7 +1735,7 @@ mod tests {
                             assert_eq!(previous.map(|r| (r.cache.0, r.location)), old);
                         }
                         Err(error) => {
-                            seen[5] += 1;
+                            seen[4] += 1;
                             assert_eq!(error, Error::Stale);
                             assert!(!model.live.contains_key(&cache));
                         }
@@ -2186,54 +1760,6 @@ mod tests {
                     assert_eq!(removed.map(|r| (r.cache.0, r.location)), expected);
                 }
                 8 => {
-                    let slots: Vec<PageSlot> = (0..1 + rng.below(4))
-                        .map(|_| PageSlot(rng.below(SLOTS as usize) as u32))
-                        .collect();
-                    let until = Monotonic(now.0 + 1 + rng.below(50) as u64);
-                    let id = index.hold(&slots, until, now).unwrap();
-                    model
-                        .holds
-                        .insert(id, (until, slots.iter().map(|s| s.0).collect()));
-                }
-                9 if !model.holds.is_empty() => {
-                    let id = *model
-                        .holds
-                        .keys()
-                        .nth(rng.below(model.holds.len()))
-                        .unwrap();
-                    if rng.below(2) == 0 {
-                        index.release_hold(id).unwrap();
-                        model.holds.remove(&id);
-                    } else {
-                        let slot = rng.below(SLOTS as usize) as u32;
-                        index.release_hold_slots(id, &[PageSlot(slot)]).unwrap();
-                        let slots = &mut model.holds.get_mut(&id).unwrap().1;
-                        slots.remove(&slot);
-                        if slots.is_empty() {
-                            model.holds.remove(&id);
-                        }
-                    }
-                }
-                10 => {
-                    now = Monotonic(now.0 + rng.below(20) as u64);
-                    let budget = 1 + rng.below(3);
-                    let expired = index.expire_holds(now, budget);
-                    let due: Vec<_> = model
-                        .holds
-                        .iter()
-                        .filter(|(_, (until, _))| *until <= now)
-                        .map(|(id, (until, _))| (*until, *id))
-                        .collect::<BTreeSet<_>>()
-                        .into_iter()
-                        .take(budget)
-                        .collect();
-                    assert_eq!(expired, due.len());
-                    seen[1] += expired;
-                    for (_, id) in due {
-                        model.holds.remove(&id);
-                    }
-                }
-                11 => {
                     index.touch(PageSlot(rng.below(SLOTS as usize) as u32));
                     let budget = ReclaimBudget {
                         free_reserve: 1 + rng.below(3),
@@ -2242,14 +1768,13 @@ mod tests {
                     };
                     let mut removed = Vec::new();
                     let _ = index.reclaim(&segments, budget, |slot, r| removed.push((slot, r)));
-                    seen[2] += removed.len();
+                    seen[1] += removed.len();
                     for (slot, r) in removed {
-                        assert_eq!(model.held(slot.0), 0, "held entry evicted");
                         let expected = model.stored.remove(&slot.0).unwrap();
                         assert_eq!((r.cache.0, r.location), expected);
                     }
                 }
-                12 => {
+                9 => {
                     let cache = rng.below(4) as u16;
                     if let Some(key) = model
                         .live
@@ -2270,7 +1795,7 @@ mod tests {
                         let remaining = model.stored.values().any(|(c, _)| *c == cache)
                             || model.inflight.values().any(|c| *c == cache);
                         assert_eq!(done, !remaining);
-                        seen[3] += usize::from(done);
+                        seen[2] += usize::from(done);
                         if !done {
                             model.draining.insert(cache, key);
                         }
@@ -2279,15 +1804,14 @@ mod tests {
                         model.live.insert(cache, key);
                     }
                 }
-                13 => {
+                10 => {
                     let slot = rng.below(SLOTS as usize) as u32;
                     let victim = rng.below(SLOTS as usize) as u32;
                     if let Some(&key) = model.live.get(&0)
                         && let Ok((ticket, removed)) =
                             index.reserve_replacing(PageSlot(slot), key, PageSlot(victim))
                     {
-                        seen[4] += 1;
-                        assert_eq!(model.held(victim), 0);
+                        seen[3] += 1;
                         assert!(!model.inflight.contains_key(&slot));
                         let expected = model.stored.remove(&victim).unwrap();
                         assert_eq!((removed.cache.0, removed.location), expected);
@@ -2318,11 +1842,11 @@ mod tests {
     fn randomized_against_reference() {
         let steps = if cfg!(miri) { 200 } else { 3000 };
         let seeds = if cfg!(miri) { 2 } else { 64 };
-        let mut seen = [0; 6];
+        let mut seen = [0; 5];
         for seed in 0..seeds {
             run_model(0x9E37_79B9_7F4A_7C15 ^ seed, steps, &mut seen);
         }
-        // Published, expired, evicted, caches removed, replaced, stale publications.
+        // Published, evicted, caches removed, replaced, stale publications.
         assert!(cfg!(miri) || seen.iter().all(|n| *n > 0), "{seen:?}");
     }
 }

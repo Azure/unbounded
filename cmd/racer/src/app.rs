@@ -2338,8 +2338,6 @@ impl WorkerApplication {
             .sweep_unavailable(racer_core::cache::EXPIRY_BATCH);
         let index = self.store.writer.index();
         index.sweep_unavailable(racer_core::cache::EXPIRY_BATCH);
-        // Release expired hard holds, a bounded batch per turn.
-        index.expire_holds(racer_core::cache::EXPIRY_BATCH);
         self.memory.buffers().maintain_idle_buffers(now);
     }
 
@@ -3361,9 +3359,6 @@ impl WorkerApplication {
     /// Report this worker's current resources and credential lifetime.
     fn observe_health(&self) -> Result<()> {
         let node = &self.node;
-        self.telemetry
-            .metrics
-            .observe_held(self.store.writer.index().held_snapshot());
         self.store.writer.observe_disks();
         self.store.writer.observe_cache_disks(&self.caches);
         self.telemetry

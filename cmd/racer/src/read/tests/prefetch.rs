@@ -84,7 +84,7 @@ fn put_fills_every_page_through_the_owner_and_reports_success() {
     assert_eq!(status["refs_succeeded"], 1);
     assert_eq!(status["bytes"]["admitted"], 3 * PAGE_BYTES);
     assert_eq!(status["bytes"]["fetched_from_origin"], 3 * PAGE_BYTES);
-    // Pages are persisted normally: on disk and not held.
+    // Pages are persisted normally.
     let index = f.fill.dependencies.writer.index().clone();
     for number in 0..3 {
         let page = PageId {
@@ -92,7 +92,6 @@ fn put_fills_every_page_through_the_owner_and_reports_success() {
             number: PageNumber(number),
         };
         assert!(index.lookup(&page).unwrap().is_some(), "page {number}");
-        assert!(!index.is_held(&page), "page {number}");
     }
     // A second ticket for the same pages finds them resident.
     let response = run(&mut f, &mut endpoint, &local, put("two"), body.as_bytes());
