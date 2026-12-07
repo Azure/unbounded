@@ -49,8 +49,8 @@ Non-goals:
 
 - Prefilling host buffers ahead of demand on helper threads. Host misses
   still map on the request path; the controller only makes them rarer.
-- Changing GPU device pools, which are registered once per round, or the
-  per-grant registration that registration-mode devices (MANA) already do.
+- Changing the per-grant registration that registration-mode devices (MANA)
+  already do.
 - New settings. Every constant is internal.
 
 ## Why not a plain PID controller

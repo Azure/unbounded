@@ -40,8 +40,8 @@ NUMA node. The thread counts against `max_threads`. It runs
 `rdma_verbs::OwnerRole`, which parks on an eventfd (commands, closes, returned
 buffers, stop) and on `Owner::poll_fds` (completion and connection manager
 channels) with a timeout from `Owner::next_wake`; an idle owner has no periodic
-tick. Page and device pool registrations run on short-lived helper threads
-so the owner keeps serving. Otherwise the verbs adapter spawns no threads: in
+tick. Page pool registrations run on short-lived helper threads so the owner
+keeps serving. Otherwise the verbs adapter spawns no threads: in
 registration mode the RDMA
 connection manager is an event-driven state machine the owner advances on each
 poll. The owner thread starts before the worker group and stops after it
@@ -212,8 +212,8 @@ The HTTP requester receives the page; the HTTP responder sends it.
    rail. When that rail's NIC is not on the requesting worker's NUMA node and
    a rail on that node has a ready link to the responder, the requester picks
    one of those rails by a second hash of the page instead. The NIC then
-   writes, and the worker copies and decrypts, memory on one node. A GPU
-   landing grant keeps the hashed rail. Each rail's page pool is registered
+   writes, and the worker copies and decrypts, memory on one node. Each
+   rail's page pool is registered
    under a memory policy preferring its device's NUMA node.
 
 2. The responder verifies the request and grant, then rechecks the response's

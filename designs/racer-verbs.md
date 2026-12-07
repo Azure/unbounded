@@ -120,14 +120,13 @@ without waiting on the fds still works.
 `OwnerRole::new` wraps it as a `racer_io::exec::Role` for a dedicated thread;
 `OwnerStop::stop` closes it, and the role finishes once the owner drained.
 
-Activation, block growth, and `attach_device` pin and register large buffers, which can
-block for a long time. The owner runs only that native call (`ibv_reg_mr` of
-a page pool, `ibv_reg_dmabuf_mr` of a device pool) on a short-lived helper
-thread (`Registering` in `src/ffi.rs`) and keeps serving commands and
-completions; the helper wakes the owner when done, and the op resolves then.
-Shutdown waits for registrations in flight. If the owner is dropped while a
-helper runs, the device, dma-buf owner, and charge leak (the charge is
-quarantined), so nothing the helper may still use is freed. The simulation
+Activation and block growth pin and register large buffers, which can block
+for a long time. The owner runs only that native call (`ibv_reg_mr` of a page
+pool) on a short-lived helper thread (`Registering` in `src/ffi.rs`) and keeps
+serving commands and completions; the helper wakes the owner when done, and
+the op resolves then. Shutdown waits for registrations in flight. If the
+owner is dropped while a helper runs, the device and charge leak (the charge
+is quarantined), so nothing the helper may still use is freed. The simulation
 runs registrations inline, and `Simulation::hold_registrations` keeps them
 pending.
 
@@ -228,38 +227,6 @@ thread and returns the buffer to the pool. Dropping a pool with held,
 quarantined, or leaked buffers keeps the region and charge alive rather than
 deregistering memory prematurely.
 
-## Device page pools
-
-A rail can also hold one device pool: caller memory that the NIC reaches
-through a Linux dma-buf, such as GPU memory. The caller passes an owner that
-implements `DmabufMemory` (descriptor, offset, length, and the NIC address of
-the first byte) to `Client::attach_device`, once per rail per round, after
-activation, in window mode only. A short-lived helper thread registers it with
-`ibv_reg_dmabuf_mr` (`LOCAL_WRITE | MW_BIND`) while the owner keeps serving;
-the owner then splits it into buffers of the node's buffer
-length. The crate does not depend on any GPU library.
-
-`Client::grant_device` grants a device buffer. It uses the same states, the
-same window bind, and the same fence as a host grant: the arrival resolves
-only after the peer's write completion and a successful `LOCAL_INV`, so the
-peer can no longer write the buffer. The arrival is `Arrival::Device` with a
-`DevicePage`, which names the memory owner, the offset, and the length, and
-holds the buffer until it is dropped. A device grant fails with `Unavailable`
-when the rail has no device pool and `Overloaded` when no device buffer is
-free; it never falls back to host memory. A window stays tied to the region
-it first binds, so a link makes device windows on first use and keeps them
-apart from host windows, at most one per concurrent grant. Host blocks after
-the first get their own window lists the same way, and a link frees a draining
-block's windows so they release its region.
-
-The CPU never maps or copies device memory. `DevicePage` has no byte API, the
-region reports a null pointer, and sends, writes, and receives that name a
-device region are rejected in Rust, in the C adapter, and in the simulation.
-If deregistration fails, the region leaks with its memory owner and the node
-guard, so the memory is never freed while the NIC might write it. The
-simulation maps a memfd in place of the dma-buf (`MemfdMemory`), and traces
-and faults the registration as `Operation::RegisterDmabuf`.
-
 ## Links
 
 For a configured local grant limit `g`:
@@ -342,13 +309,13 @@ this crate, remains the authoritative page outcome. There is no in-band
 
 ## Native ABI and completion checks
 
-The adapter ABI is version 7. Version 7 moved registration mode, the
-connection manager state machine, and the work request ledger from C to Rust;
-the adapter is now a set of thin wrappers: discovery facts, open and close,
-`query_caps`, completion channels (`comp_channel`, `req_notify`,
-`get_cq_event`, `ack_cq_events`), `cq_create` (separate from QP creation),
-QP creation, connect, `qp_error`, and `qp_free`, region registration
-(`register`, `register_implicit`, `register_dmabuf`, `reg_mr`, `dereg_mr`),
+The adapter ABI is version 11. Version 11 removed dma-buf device pools.
+Version 7 moved registration mode, the connection manager state machine, and
+the work request ledger from C to Rust; the adapter is now a set of thin
+wrappers: discovery facts, open and close, `query_caps`, completion channels
+(`comp_channel`, `req_notify`, `get_cq_event`, `ack_cq_events`), `cq_create`
+(separate from QP creation), QP creation, connect, `qp_error`, and `qp_free`,
+region registration (`register`, `register_implicit`, `reg_mr`, `dereg_mr`),
 windows, bind, invalidate, scatter-gather posts (`post_write` with up to four
 entries and immediate and signaled flags, `post_send`, `post_recv`), `poll`
 on a CQ, and connection manager primitives (`cm_channel`, `cm_listen`,

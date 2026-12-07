@@ -48,9 +48,8 @@ kubectl -n unbounded-system patch configmap racer-settings \
   --type merge -p '{"data":{"RACER_ENABLE_GPU":"true"}}'
 ```
 
-The image also has NVIDIA's cuFile library and a `cufile.json` for GPUDirect
-Storage. Without GPUDirect Storage on the host, disk reads go through host
-memory.
+GPU reads use the CUDA driver, which the dataplane loads at runtime. Disk
+reads always go through host memory; there is no GPUDirect Storage path.
 
 The dataplane gets the NVIDIA driver libraries without requesting a GPU. This
 is on by default (`RACER_NVIDIA: env` in `racer-settings`). See
@@ -266,8 +265,8 @@ Leave it unset if a network policy blocks the port.
 
 ### Change Dataplane Settings
 
-The dataplane sizes its read window, its memory budgets, and its GPU staging
-memory by itself. They are not settings, so there is nothing to tune for them.
+The dataplane sizes its read window and its memory budgets by itself. They are
+not settings, so there is nothing to tune for them.
 The settings in `racer-settings`, such as `RACER_ENABLE_GPU`, cannot be
 changed from the vLLM pod. Change them between invocations, wait for the
 dataplane to restart, and run the script again with a `LABEL` that matches:
@@ -298,17 +297,14 @@ also starts with an empty memory cache, so keep `WARMUP` at 1 or more.
 | `min_rank_gibps`, `max_rank_gibps` | The slowest and fastest rank's throughput: its data over its load time. |
 | `reads` | Range reads by all ranks. |
 | `gpu_gib`, `host_gib`, `stream_gib` | Data by delivery mode: the delivery mix. |
-| `peak_gpu_mib` | Highest `memory.used` that `nvidia-smi` reported for any one GPU of the pod, sampled every 500 ms until the last load line. It includes memory other processes hold, such as the dataplane's GPU staging. |
+| `peak_gpu_mib` | Highest `memory.used` that `nvidia-smi` reported for any one GPU of the pod, sampled every 500 ms until the last load line. It includes memory other processes hold. |
 | `peak_host_mib` | Highest memory use of the pod's container (cgroup `memory.current`), sampled every 500 ms until the last load line. It includes page cache, but not the dataplane pod's memory. |
 | `dp_host_reads` | Successful `host-read` requests (`racer_host_read_request_nanoseconds_count`). |
 | `dp_host_read_ms`, `dp_host_first_page_ms` | Mean `host-read` time to the final frame and to the first page, in milliseconds. |
 | `dp_gpu_reads` | `gpu-read` requests imported on a GPU (`racer_gpu_read_requests_total{outcome="gpu"}`). |
 | `dp_gpu_read_ms`, `dp_gpu_first_page_ms` | The same means for `gpu-read`. Empty when the dataplane has no `racer_gpu_read_request_nanoseconds_*` series. |
 | `dp_gpu_read_refused` | `gpu-read` requests with any other outcome, such as `not_enabled` or `busy`. |
-| `dp_gpu_pages_gpu_decrypt`, `dp_gpu_pages_cpu_decrypt` | Pages written to GPU memory that the GPU or the CPU decrypted. |
-| `dp_cufile_staged_pages` | Pages cuFile read from disk straight into GPU staging. |
-| `dp_cufile_failures` | cuFile reads or registrations that failed. Those pages went through host memory. |
-| `dp_gpu_staging_exhausted` | Disk reads that found no free GPU staging slot and went through host memory. |
+| `dp_gpu_pages_cpu_decrypt` | Verified pages copied into GPU memory after CPU decryption. |
 | `log_dir` | The run's directory, with `vllm.log`, the memory samples, and the metrics scrapes. |
 
 The `dp_*` columns are the change in dataplane counters between a scrape just
@@ -344,7 +340,7 @@ result yet.
   keeps `concurrency` requests in flight per rank. Small buffers mean many
   small reads, and each pays a fixed cost for the request and its first page
   (`dp_host_first_page_ms`, `dp_gpu_first_page_ms`). More of them in flight
-  share the same dataplane windows and GPU staging slots. Look for `reads`
+  share the same dataplane windows and GPU executor queues. Look for `reads`
   going up without `agg_gibps` following. Each rank also holds `concurrency`
   staging buffers of `staging_bytes` each, so 8 buffers of 1 GiB cost 8 GiB
   per rank (`peak_gpu_mib`, or `peak_host_mib` with `tensor_device` `cpu`).
@@ -355,10 +351,6 @@ result yet.
   `concurrency` pinned host buffers of `staging_bytes` (`peak_host_mib`). With
   `use_vmm` true the loader falls back to torch memory by itself, with a
   warning, when exportable GPU memory is not available, so leave it on.
-- **High `concurrency` against a fixed amount of GPU staging.** The dataplane
-  sizes its GPU staging memory by itself and splits it into slots of about one
-  page. Some slots are kept for GPU decryption, and the rest hold pages that
-  cuFile reads from local disk. Each GPU read fetches several pages ahead, so
-  more reads in flight need more free slots to keep every disk read on cuFile.
-  When slots run out, `dp_gpu_staging_exhausted` grows and pages go through
-  host memory. If it grows, lower `concurrency`.
+- **High `concurrency` against the dataplane's read windows.** Each GPU read
+  fetches several pages ahead. More reads in flight share the same dataplane
+  windows, so raising `concurrency` does not always raise throughput.
