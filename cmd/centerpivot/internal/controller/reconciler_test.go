@@ -5,8 +5,15 @@ package controller
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
+	"math/big"
 	"testing"
 	"time"
 
@@ -1039,4 +1046,94 @@ func TestTheDrainWaitsForTheTaint(t *testing.T) {
 	_ = h.tryReconcile() //nolint:errcheck // The Node still refuses the patch.
 	assert.Equal(t, PhaseIdle, stateOf(t, h.client, "acl-1").Phase, "the drain deadline still applies")
 	assert.Zero(t, h.drainer.evictions)
+}
+
+// testCA returns a self-signed certificate, in PEM.
+func testCA(t *testing.T) string {
+	t.Helper()
+
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "nebraska-ca"},
+		NotBefore: start, NotAfter: start.Add(time.Hour), IsCA: true, BasicConstraintsValid: true,
+	}
+
+	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	require.NoError(t, err)
+
+	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
+}
+
+// useCA has Site edge name the CA ConfigMap nebraska-ca, which holds data,
+// or, when data is nil, doesn't exist.
+func (h *harness) useCA(data map[string]string) {
+	h.t.Helper()
+
+	var site unboundedv1alpha3.Site
+	require.NoError(h.t, h.client.Get(h.t.Context(), client.ObjectKey{Name: "edge"}, &site))
+
+	site.Spec.Components.CenterPivot.CAConfigMap = "nebraska-ca"
+	require.NoError(h.t, h.client.Update(h.t.Context(), &site))
+
+	if data != nil {
+		require.NoError(h.t, h.client.Create(h.t.Context(), &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Namespace: h.r.Namespace, Name: "nebraska-ca"}, Data: data,
+		}))
+	}
+}
+
+func TestACheckNeedsTheSitesCA(t *testing.T) {
+	t.Parallel()
+
+	for name, tt := range map[string]struct {
+		data   map[string]string
+		reason string
+	}{
+		"the ConfigMap doesn't exist": {reason: "get CA ConfigMap unbounded-system/nebraska-ca"},
+		"no ca.crt":                   {data: map[string]string{"other": "x"}, reason: "holds no PEM certificate"},
+		"not a certificate":           {data: map[string]string{"ca.crt": "not PEM"}, reason: "holds no PEM certificate"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			h := newHarness(t)
+			h.useCA(tt.data)
+
+			state := h.reconcile()
+			assert.Equal(t, PhaseIdle, state.Phase)
+			assert.Contains(t, state.Reason, tt.reason)
+			assert.Nil(t, state.Grant, "no check is recorded")
+			assert.Nil(t, state.EndGrant, "nothing was sent, so there's no grant to end")
+			assert.Empty(t, h.nebraska.checks)
+		})
+	}
+
+	t.Run("a CA that works", func(t *testing.T) {
+		t.Parallel()
+
+		h := newHarness(t)
+		h.useCA(map[string]string{"ca.crt": testCA(t)})
+
+		h.recordCheck()
+		assert.Equal(t, PhaseStaging, h.reconcile().Phase)
+	})
+
+	t.Run("a CA gone once the check is recorded", func(t *testing.T) {
+		t.Parallel()
+
+		h := newHarness(t)
+		h.useCA(map[string]string{"ca.crt": testCA(t)})
+		h.recordCheck()
+
+		// The check may have been sent by a pass whose result was lost.
+		require.NoError(t, h.client.Delete(t.Context(), &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Namespace: h.r.Namespace, Name: "nebraska-ca"},
+		}))
+
+		state := h.reconcile()
+		assert.Equal(t, PhaseIdle, state.Phase)
+		assert.NotNil(t, state.EndGrant, "a recorded check's grant is still ended")
+	})
 }

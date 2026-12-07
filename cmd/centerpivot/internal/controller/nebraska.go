@@ -53,6 +53,16 @@ func (n *HTTPNebraska) ReportFailure(ctx context.Context, ca string, check omaha
 	return client.ReportFailure(ctx, check)
 }
 
+// certPool returns the PEM certificates in ca as a pool.
+func certPool(ca string) (*x509.CertPool, error) {
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM([]byte(ca)) {
+		return nil, errors.New("its ca.crt holds no PEM certificate")
+	}
+
+	return pool, nil
+}
+
 func (n *HTTPNebraska) client(ca string) (*omaha.Client, error) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -69,9 +79,9 @@ func (n *HTTPNebraska) client(ca string) (*omaha.Client, error) {
 	transport = transport.Clone()
 
 	if ca != "" {
-		pool := x509.NewCertPool()
-		if !pool.AppendCertsFromPEM([]byte(ca)) {
-			return nil, errors.New("the CA ConfigMap's ca.crt holds no PEM certificate")
+		pool, err := certPool(ca)
+		if err != nil {
+			return nil, err
 		}
 
 		transport.TLSClientConfig = &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}

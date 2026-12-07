@@ -723,7 +723,7 @@ From the Site's `spec.components.centerPivot`. The component is off unless
 |---|---|---|
 | `nebraskaURL` | none | Where to check. It must be `https`. |
 | `apps` | none | The Nebraska applications the Site's nodes run, one for each image flavor, such as ACL with NVIDIA drivers and ACL with AMD drivers. Each has a `name`, an `appID`, and an optional `defaultTrack` for its nodes without a track label. A node runs the app its `app` label names, or the only app when there is one. A node whose app can't be told isn't updated. |
-| `caConfigMap` | the image's certificates | A ConfigMap in Unbounded's namespace whose `ca.crt` signs Nebraska's certificate. |
+| `caConfigMap` | the image's certificates | A ConfigMap in Unbounded's namespace whose `ca.crt` signs Nebraska's certificate. While the ConfigMap it names, or its `ca.crt`, is missing, no node is checked, so no grant is taken that couldn't be ended. |
 | `maxUnavailable` | 1 | Update slots per Site: a number, or a percentage of its managed nodes that gives at least 1 unless it's `0%`. `0` and `0%` stop updates. |
 | `checkInterval` | 1 hour | How often each node is checked. |
 | `updateTimeout` | 2 hours | No longer than each group's update timeout, and long enough for every step's deadline (section 4.8). |

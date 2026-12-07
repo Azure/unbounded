@@ -281,6 +281,17 @@ func (r *Reconciler) checking(ctx context.Context, p *pass) (State, time.Duratio
 		return s.idle(p.now, reason), 0, nil
 	}
 
+	// No check can be sent without the certificates to reach Nebraska, so
+	// none is recorded: a recorded check leaves a grant to end, which would
+	// need them too. Once one is recorded, it may have been sent, and is
+	// ended whatever fails after.
+	if _, err := r.ca(ctx, p.settings); err != nil {
+		reason := "Nebraska can't be reached: " + err.Error()
+		r.event(p, corev1.EventTypeWarning, "NebraskaCAUnusable", reason)
+
+		return s.idle(p.now, reason), 0, nil
+	}
+
 	s.Grant = grantOf(check, p.now)
 
 	return s, 0, nil
@@ -780,7 +791,8 @@ func (r *Reconciler) updateCheck(ctx context.Context, p *pass, check omaha.Check
 }
 
 // ca returns the certificates that sign Nebraska's, from the Site's CA
-// ConfigMap, or none, for the system's.
+// ConfigMap, or none, for the system's. A ConfigMap the Site names must hold
+// them: leaving it out is how a Site asks for the system's.
 func (r *Reconciler) ca(ctx context.Context, settings Settings) (string, error) {
 	if settings.CAConfigMap == "" {
 		return "", nil
@@ -788,10 +800,15 @@ func (r *Reconciler) ca(ctx context.Context, settings Settings) (string, error) 
 
 	var configMap corev1.ConfigMap
 	if err := r.Reader.Get(ctx, client.ObjectKey{Namespace: r.Namespace, Name: settings.CAConfigMap}, &configMap); err != nil {
-		return "", fmt.Errorf("get CA ConfigMap %s: %w", settings.CAConfigMap, err)
+		return "", fmt.Errorf("get CA ConfigMap %s/%s: %w", r.Namespace, settings.CAConfigMap, err)
 	}
 
-	return configMap.Data["ca.crt"], nil
+	ca := configMap.Data["ca.crt"]
+	if _, err := certPool(ca); err != nil {
+		return "", fmt.Errorf("CA ConfigMap %s/%s: %w", r.Namespace, settings.CAConfigMap, err)
+	}
+
+	return ca, nil
 }
 
 // syncNode gives the Node the taint and request its state calls for. An Idle

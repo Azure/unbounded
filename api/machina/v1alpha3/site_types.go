@@ -265,7 +265,8 @@ type CenterPivotComponentSpec struct {
 	// CAConfigMap names a ConfigMap in the namespace Unbounded's components
 	// run in (unbounded-system by default) whose ca.crt key holds the
 	// certificates that sign Nebraska's. The image's certificates are used
-	// when it is empty.
+	// when it is empty. No node is checked for an update while the ConfigMap
+	// it names, or its ca.crt, is missing.
 	// +optional
 	CAConfigMap string `json:"caConfigMap,omitempty"`
 
