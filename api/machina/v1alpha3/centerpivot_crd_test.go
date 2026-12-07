@@ -74,6 +74,33 @@ func TestCenterPivotCRDValidation(t *testing.T) {
 			centerPivot: `{apps: [{name: acl}]}`,
 			want:        []string{"spec.components.centerPivot.apps[0].appID"},
 		},
+		// Go decodes every Site's durations, so one that doesn't parse would
+		// keep every reader of Sites from listing them, enabled or not.
+		{
+			name:        "a duration Go can't parse, while disabled",
+			centerPivot: `{enabled: false, checkInterval: "1 hour"}`,
+			want:        []string{"spec.components.centerPivot.checkInterval"},
+		},
+		{
+			name:        "a duration in days",
+			centerPivot: `{settleTime: 1d}`,
+			want:        []string{"spec.components.centerPivot.settleTime"},
+		},
+		{
+			name:        "a zero deadline",
+			centerPivot: `{statusDeadline: 0s}`,
+			want:        []string{"spec.components.centerPivot.statusDeadline", "must be a positive duration"},
+		},
+		{
+			name:        "a negative deadline",
+			centerPivot: `{recoveryDeadline: -5m}`,
+			want:        []string{"spec.components.centerPivot.recoveryDeadline", "must be a positive duration"},
+		},
+		{
+			name: "every duration, valid",
+			centerPivot: `{checkInterval: 90m, updateTimeout: 3h, statusDeadline: 2m30s, drainDeadline: 45m,
+        restartDeadline: 20m, recoveryDeadline: 1h, settleTime: 10m}`,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

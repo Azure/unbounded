@@ -140,6 +140,9 @@ spec:
                           CheckInterval is how often each node is checked for an update. Defaults
                           to 1h.
                         type: string
+                        x-kubernetes-validations:
+                        - message: must be a positive duration, such as 30m or 1h
+                          rule: duration(self) > duration('0s')
                       deleteEmptyDirData:
                         description: |-
                           DeleteEmptyDirData lets the drain move pods with emptyDir volumes,
@@ -150,6 +153,9 @@ spec:
                           DrainDeadline is how long moving a node's pods may take. Defaults to
                           30m.
                         type: string
+                        x-kubernetes-validations:
+                        - message: must be a positive duration, such as 30m or 1h
+                          rule: duration(self) > duration('0s')
                       enabled:
                         description: Enabled controls whether the component is reconciled.
                         type: boolean
@@ -179,16 +185,25 @@ spec:
                           RecoveryDeadline is how long the workloads moved off a node have to
                           recover after it comes back. Defaults to 30m.
                         type: string
+                        x-kubernetes-validations:
+                        - message: must be a positive duration, such as 30m or 1h
+                          rule: duration(self) > duration('0s')
                       restartDeadline:
                         description: |-
                           RestartDeadline is how long a node has to come back running the new
                           version. Defaults to 30m.
                         type: string
+                        x-kubernetes-validations:
+                        - message: must be a positive duration, such as 30m or 1h
+                          rule: duration(self) > duration('0s')
                       settleTime:
                         description: |-
                           SettleTime is how long to wait after the moved workloads recover
                           before the next node starts. Defaults to 5m.
                         type: string
+                        x-kubernetes-validations:
+                        - message: must be a positive duration, such as 30m or 1h
+                          rule: duration(self) > duration('0s')
                       statusDeadline:
                         description: |-
                           StatusDeadline is how long the node's agent has to answer a request.
@@ -196,6 +211,9 @@ spec:
                           10m for a finalize. A node whose agent misses either is held.
                           Defaults to 5m.
                         type: string
+                        x-kubernetes-validations:
+                        - message: must be a positive duration, such as 30m or 1h
+                          rule: duration(self) > duration('0s')
                       updateTimeout:
                         description: |-
                           UpdateTimeout must be no longer than the update timeout of the nodes'
@@ -203,6 +221,9 @@ spec:
                           before it, so staging, the drain, finalizing, and the restart, each
                           to its deadline, must fit in it, with 10m to spare. Defaults to 2h.
                         type: string
+                        x-kubernetes-validations:
+                        - message: must be a positive duration, such as 30m or 1h
+                          rule: duration(self) > duration('0s')
                     type: object
                     x-kubernetes-validations:
                     - message: nebraskaURL and apps are required when centerPivot

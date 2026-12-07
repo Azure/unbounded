@@ -279,6 +279,7 @@ type CenterPivotComponentSpec struct {
 
 	// CheckInterval is how often each node is checked for an update. Defaults
 	// to 1h.
+	// +kubebuilder:validation:XValidation:rule="duration(self) > duration('0s')",message="must be a positive duration, such as 30m or 1h"
 	// +optional
 	CheckInterval *metav1.Duration `json:"checkInterval,omitempty"`
 
@@ -286,6 +287,7 @@ type CenterPivotComponentSpec struct {
 	// Nebraska groups. Every update ends its Nebraska grant at least 10m
 	// before it, so staging, the drain, finalizing, and the restart, each
 	// to its deadline, must fit in it, with 10m to spare. Defaults to 2h.
+	// +kubebuilder:validation:XValidation:rule="duration(self) > duration('0s')",message="must be a positive duration, such as 30m or 1h"
 	// +optional
 	UpdateTimeout *metav1.Duration `json:"updateTimeout,omitempty"`
 
@@ -293,26 +295,31 @@ type CenterPivotComponentSpec struct {
 	// It has its own timeout plus this to finish it: 20m for a stage, and
 	// 10m for a finalize. A node whose agent misses either is held.
 	// Defaults to 5m.
+	// +kubebuilder:validation:XValidation:rule="duration(self) > duration('0s')",message="must be a positive duration, such as 30m or 1h"
 	// +optional
 	StatusDeadline *metav1.Duration `json:"statusDeadline,omitempty"`
 
 	// DrainDeadline is how long moving a node's pods may take. Defaults to
 	// 30m.
+	// +kubebuilder:validation:XValidation:rule="duration(self) > duration('0s')",message="must be a positive duration, such as 30m or 1h"
 	// +optional
 	DrainDeadline *metav1.Duration `json:"drainDeadline,omitempty"`
 
 	// RestartDeadline is how long a node has to come back running the new
 	// version. Defaults to 30m.
+	// +kubebuilder:validation:XValidation:rule="duration(self) > duration('0s')",message="must be a positive duration, such as 30m or 1h"
 	// +optional
 	RestartDeadline *metav1.Duration `json:"restartDeadline,omitempty"`
 
 	// RecoveryDeadline is how long the workloads moved off a node have to
 	// recover after it comes back. Defaults to 30m.
+	// +kubebuilder:validation:XValidation:rule="duration(self) > duration('0s')",message="must be a positive duration, such as 30m or 1h"
 	// +optional
 	RecoveryDeadline *metav1.Duration `json:"recoveryDeadline,omitempty"`
 
 	// SettleTime is how long to wait after the moved workloads recover
 	// before the next node starts. Defaults to 5m.
+	// +kubebuilder:validation:XValidation:rule="duration(self) > duration('0s')",message="must be a positive duration, such as 30m or 1h"
 	// +optional
 	SettleTime *metav1.Duration `json:"settleTime,omitempty"`
 
