@@ -111,6 +111,13 @@ func (s *Scheduler) Schedule(ctx context.Context) error {
 		return err
 	}
 
+	// The reconciler acts only on a Node with one Machine. Another Machine
+	// naming the same Node is a mistake, or a forgery, and gets no slot.
+	machinesOf := map[string]int{}
+	for i := range machines.Items {
+		machinesOf[machines.Items[i].NodeName()]++
+	}
+
 	held := 0
 	heldApps := map[string]string{}
 
@@ -140,6 +147,14 @@ func (s *Scheduler) Schedule(ctx context.Context) error {
 		node := nodes[machine.NodeName()]
 		state := StateOf(machine)
 		siteName := siteOf(node, machine)
+
+		// An update already under way still counts.
+		if machinesOf[machine.NodeName()] > 1 && !state.Phase.Updating() {
+			log.FromContext(ctx).V(1).Info("Not updating a Node that more than one Machine names",
+				"node", machine.NodeName(), "machine", machine.Name)
+
+			continue
+		}
 
 		slots := sites[siteName]
 		if slots == nil {

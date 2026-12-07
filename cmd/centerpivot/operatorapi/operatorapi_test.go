@@ -46,6 +46,14 @@ func TestHoldOfAgreesWithTheController(t *testing.T) {
 			want:     Hold{Reason: "3 attempts failed"},
 		},
 		{
+			name: "held, while its grant is ended",
+			annotations: map[string]string{StateAnnotation: marshal(controller.State{
+				Phase: controller.PhaseHeld, Reason: "the agent didn't answer", EndGrant: &controller.Grant{Server: "https://nebraska.example.com/v1/update"},
+			})},
+			wantHeld: true,
+			want:     Hold{Reason: "the agent didn't answer", EndingGrant: true},
+		},
+		{
 			name: "holding its app",
 			annotations: map[string]string{StateAnnotation: marshal(controller.State{
 				Phase: controller.PhaseHeld, Reason: "the node didn't boot 3.0.20261106", HeldApp: "acl-app",

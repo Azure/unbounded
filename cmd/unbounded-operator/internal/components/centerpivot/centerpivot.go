@@ -203,7 +203,12 @@ func heldResult(ctx context.Context, env *component.Env, sites []unboundedv1alph
 	})
 
 	first := holds[0]
+
 	clearHold := fmt.Sprintf("Remove its %s annotation to clear the hold", operatorapi.StateAnnotation)
+	if first.EndingGrant {
+		clearHold = fmt.Sprintf("Its Nebraska grant is still being ended; once it is, remove its %s annotation to clear the hold",
+			operatorapi.StateAnnotation)
+	}
 
 	if first.App != "" {
 		return component.NotReady(ReasonUpdatesHeld, fmt.Sprintf(
@@ -239,6 +244,8 @@ func cleanupPlan(namespace string) *component.Plan {
 		{kind: "ValidatingAdmissionPolicy", api: "admissionregistration.k8s.io/v1", name: operatorapi.NodePolicyName},
 		{kind: "ValidatingAdmissionPolicyBinding", api: "admissionregistration.k8s.io/v1", name: "centerpivot-machine-restriction"},
 		{kind: "ValidatingAdmissionPolicy", api: "admissionregistration.k8s.io/v1", name: "centerpivot-machine-restriction"},
+		{kind: "ValidatingAdmissionPolicyBinding", api: "admissionregistration.k8s.io/v1", name: "centerpivot-machine-state-protection"},
+		{kind: "ValidatingAdmissionPolicy", api: "admissionregistration.k8s.io/v1", name: "centerpivot-machine-state-protection"},
 		{kind: "ValidatingAdmissionPolicyBinding", api: "admissionregistration.k8s.io/v1", name: "centerpivot-node-info-restriction"},
 		{kind: "ValidatingAdmissionPolicy", api: "admissionregistration.k8s.io/v1", name: "centerpivot-node-info-restriction"},
 		{kind: "RoleBinding", api: "rbac.authorization.k8s.io/v1", name: name, namespace: namespace},
@@ -283,7 +290,7 @@ func heldChanged() predicate.Predicate {
 			return ""
 		}
 
-		return "held: " + h.App + ": " + h.Reason
+		return fmt.Sprintf("held: %s: %t: %s", h.App, h.EndingGrant, h.Reason)
 	}
 
 	return predicate.Funcs{

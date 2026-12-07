@@ -38,6 +38,11 @@ type Hold struct {
 	// node restarted into a version that may be bad. It is empty when the
 	// hold keeps only its node from updating.
 	App string
+	// EndingGrant is set while centerpivot is still ending the node's
+	// Nebraska grant, which the state records until Nebraska acknowledges
+	// it. Clearing the hold before then forgets the grant, which Nebraska
+	// then counts as timed out.
+	EndingGrant bool
 }
 
 // HoldOf returns the hold in a Machine's annotations, and whether the node is
@@ -49,15 +54,18 @@ func HoldOf(annotations map[string]string) (Hold, bool) {
 	}
 
 	var state struct {
-		Phase   string `json:"phase"`
-		Reason  string `json:"reason"`
-		HeldApp string `json:"heldApp"`
+		Phase    string          `json:"phase"`
+		Reason   string          `json:"reason"`
+		HeldApp  string          `json:"heldApp"`
+		EndGrant json.RawMessage `json:"endGrant"`
 	}
 	if err := json.Unmarshal([]byte(value), &state); err != nil || state.Phase == "" {
 		return Hold{Reason: "its state can't be read"}, true
 	}
 
-	return Hold{Reason: state.Reason, App: state.HeldApp}, state.Phase == "Held"
+	hold := Hold{Reason: state.Reason, App: state.HeldApp, EndingGrant: len(state.EndGrant) > 0 && string(state.EndGrant) != "null"}
+
+	return hold, state.Phase == "Held"
 }
 
 // Source is a Nebraska update URL and one of the app IDs served from it, which

@@ -108,6 +108,47 @@ spec:
   policyName: centerpivot-machine-restriction
   validationActions: ["Deny"]
 ---
+# Only centerpivot may set or change a Machine's state annotation: the service
+# acts on it, taking the node's slot, sending Nebraska what it records, and
+# draining the Node it names. Anyone else may only remove it, which clears a
+# hold. Without this, credentials that may create Machines, as the host
+# agent's can, could forge a state.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: centerpivot-machine-state-protection
+  labels:
+    app.kubernetes.io/name: centerpivot
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["unbounded-cloud.io"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["machines"]
+  matchConditions:
+    - name: is-not-centerpivot
+      expression: "request.userInfo.username != 'system:serviceaccount:{{ default "unbounded-system" .Namespace }}:centerpivot'"
+  validations:
+    - expression: >-
+        !('centerpivot.unbounded-cloud.io/state' in object.metadata.?annotations.orValue({})) ||
+        (request.operation == 'UPDATE' &&
+          'centerpivot.unbounded-cloud.io/state' in oldObject.metadata.?annotations.orValue({}) &&
+          object.metadata.annotations['centerpivot.unbounded-cloud.io/state'] ==
+            oldObject.metadata.annotations['centerpivot.unbounded-cloud.io/state'])
+      message: "only centerpivot may set or change a Machine's centerpivot.unbounded-cloud.io/state annotation; remove it to clear a hold"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: centerpivot-machine-state-protection
+  labels:
+    app.kubernetes.io/name: centerpivot
+spec:
+  policyName: centerpivot-machine-state-protection
+  validationActions: ["Deny"]
+---
 # centerpivot-node-info may change only the agent-info annotation, and only on
 # the Node its pod's token is bound to.
 apiVersion: admissionregistration.k8s.io/v1

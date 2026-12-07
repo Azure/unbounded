@@ -89,6 +89,7 @@ func TestPlanInstallsTheServiceAndNodeInfo(t *testing.T) {
 		"ClusterRole/centerpivot-node-info",
 		"ValidatingAdmissionPolicy/centerpivot-node-restriction",
 		"ValidatingAdmissionPolicy/centerpivot-machine-restriction",
+		"ValidatingAdmissionPolicy/centerpivot-machine-state-protection",
 		"ValidatingAdmissionPolicy/centerpivot-node-info-restriction",
 	} {
 		assert.Contains(t, refs, want)
@@ -145,6 +146,13 @@ func TestPlanReportsHolds(t *testing.T) {
 			site:      "edge",
 			wantReady: true,
 			want:      []string{"Machine acl-1 isn't updated", "3 attempts failed"},
+		},
+		{
+			name:      "a hold whose grant is still being ended",
+			state:     `{"phase":"Held","endGrant":{"server":"https://nebraska.example.com/v1/update"},"reason":"3 attempts failed"}`,
+			site:      "edge",
+			wantReady: true,
+			want:      []string{"Machine acl-1 isn't updated", "still being ended; once it is, remove"},
 		},
 		{
 			name:      "a state that can't be read",

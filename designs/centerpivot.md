@@ -456,7 +456,11 @@ A person clears a hold by removing the Machine's `state` annotation, and the
 service's next attempt uses new request IDs. It doesn't retry by itself: a
 node hold needs a person to fix what kept the update from running, and after a
 fallback, Nebraska may already list the update as finished and would offer the
-same version again.
+same version again. The state also records a grant the service is still
+ending, until Nebraska acknowledges it, so a hold cleared before then leaves
+that grant to time out; `CenterPivotReady` says when a held node's grant is
+still being ended. Only the service may set or change `state`; anyone else may
+only remove it.
 
 The agent reports a failed boot to Nebraska itself, so Nebraska's own safe
 mode and statistics see it across clusters.
@@ -788,6 +792,10 @@ is the app ID a hold stops.
    2. The DaemonSet's account may change only `agent-info`, on its own Node,
       checked with the node name and UID in the pod's token, as
       `unbounded-net-node`'s policy does (`deploy/net/controller/09-vap.yaml.tmpl`).
+   3. No one else may set or change a Machine's `state`, only remove it, so
+      credentials that can create Machines, as the host agent's can, can't
+      forge one. The service doesn't update a Node that more than one Machine
+      names.
 3. The agent writes its statuses with the node's own credentials, which can
    change only its own Node. It accepts only an `https` Nebraska URL, and checks
    each image against a checksum from Nebraska.

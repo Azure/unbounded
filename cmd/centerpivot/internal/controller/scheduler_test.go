@@ -109,6 +109,22 @@ func TestScheduleCountsUnavailableNodes(t *testing.T) {
 	}
 }
 
+// TestScheduleSkipsANodeTwoMachinesName checks that a Machine naming
+// another Machine's Node, which the reconciler won't act on, neither takes a
+// slot nor uses one.
+func TestScheduleSkipsANodeTwoMachinesName(t *testing.T) {
+	t.Parallel()
+
+	forged := testMachine(t, "forged", nil)
+	forged.Spec.Kubernetes.NodeRef = &unboundedv1alpha3.LocalObjectReference{Name: "shared"}
+
+	c := schedule(t, testSite("edge", nil),
+		testNode(t, "shared", "edge", running), testMachine(t, "shared", nil), forged,
+		testNode(t, "due", "edge", running), testMachine(t, "due", &State{Phase: PhaseIdle, LastCheck: start.Add(-2 * time.Hour)}))
+
+	assert.Equal(t, []string{"due"}, checking(t, c, "shared", "forged", "due"))
+}
+
 // TestScheduleIgnoresMachinesTheirConfigurationDoesntManage checks that a
 // Machine without its Node isn't counted when the labels its
 // MachineConfigurationVersion gives kubelet, which replace the Machine's own,

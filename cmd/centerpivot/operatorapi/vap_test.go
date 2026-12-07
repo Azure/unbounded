@@ -100,16 +100,27 @@ func evaluate(t *testing.T, expression string, activation map[string]any) ref.Va
 func admits(t *testing.T, policy *unstructured.Unstructured, user, nodeName string, oldObject, object map[string]any) bool {
 	t.Helper()
 
+	return admitsOperation(t, policy, "UPDATE", user, nodeName, oldObject, object)
+}
+
+// admitsOperation reports whether the policy lets user make operation, from
+// oldObject, which is nil for a CREATE, to object.
+func admitsOperation(t *testing.T, policy *unstructured.Unstructured, operation, user, nodeName string, oldObject, object map[string]any) bool {
+	t.Helper()
+
 	activation := map[string]any{
 		"object":    object,
 		"oldObject": oldObject,
-		"request": map[string]any{"userInfo": map[string]any{
-			"username": user,
-			"extra": map[string][]string{
-				"authentication.kubernetes.io/node-name": {nodeName},
-				"authentication.kubernetes.io/node-uid":  {nodeName + "-uid"},
+		"request": map[string]any{
+			"operation": operation,
+			"userInfo": map[string]any{
+				"username": user,
+				"extra": map[string][]string{
+					"authentication.kubernetes.io/node-name": {nodeName},
+					"authentication.kubernetes.io/node-uid":  {nodeName + "-uid"},
+				},
 			},
-		}},
+		},
 	}
 
 	variables := map[string]any{}
@@ -250,4 +261,44 @@ func TestNodeInfoPolicy(t *testing.T) {
 	assert.False(t, admits(t, policy, nodeInfoUser, "acl-2", before, withInfo), "another Node")
 	assert.False(t, admits(t, policy, nodeInfoUser, "acl-1", before, node(map[string]any{"other": "y"})), "another annotation")
 	assert.False(t, admits(t, policy, nodeInfoUser, "acl-1", before, node(map[string]any{"other": "x"}, updating("NoSchedule"))), "a taint")
+}
+
+func TestMachineStateProtection(t *testing.T) {
+	t.Parallel()
+
+	policy := renderedPolicy(t, "centerpivot-machine-state-protection")
+	daemon := "system:serviceaccount:unbounded-system:unbounded-agent-daemon"
+
+	machine := func(annotations map[string]any) map[string]any {
+		return map[string]any{"metadata": map[string]any{"name": "acl-1", "annotations": annotations}, "spec": map[string]any{}}
+	}
+	held := map[string]any{"owner": "machina", StateAnnotation: `{"phase":"Held","heldApp":"app"}`}
+	idle := map[string]any{"owner": "machina", StateAnnotation: `{"phase":"Idle"}`}
+	none := map[string]any{"owner": "machina"}
+
+	tests := []struct {
+		name          string
+		user          string
+		operation     string
+		before, after map[string]any
+		wantAdmitted  bool
+	}{
+		{name: "create a Machine", user: daemon, operation: "CREATE", after: machine(none), wantAdmitted: true},
+		{name: "create a Machine with a state", user: daemon, operation: "CREATE", after: machine(held)},
+		{name: "add a state", user: daemon, operation: "UPDATE", before: machine(none), after: machine(held)},
+		{name: "change a state", user: "admin", operation: "UPDATE", before: machine(idle), after: machine(held)},
+		{name: "clear a hold", user: "admin", operation: "UPDATE", before: machine(held), after: machine(none), wantAdmitted: true},
+		{
+			name: "change something else", user: "admin", operation: "UPDATE",
+			before: machine(held), after: machine(map[string]any{"owner": "someone", StateAnnotation: held[StateAnnotation]}), wantAdmitted: true,
+		},
+		{name: "centerpivot writes its state", user: serviceUser, operation: "UPDATE", before: machine(none), after: machine(held), wantAdmitted: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			assert.Equal(t, tt.wantAdmitted, admitsOperation(t, policy, tt.operation, tt.user, "", tt.before, tt.after))
+		})
+	}
 }
