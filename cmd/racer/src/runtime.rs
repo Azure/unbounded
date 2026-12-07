@@ -419,11 +419,11 @@ impl crate::control::rest::Scope for RequestScope {
 /// use racer::{memory::PlaintextBuffer, admission::AdmissionPolicy};
 /// use racer_io::ring::IoBuffer;
 /// use flow_control::Charge;
-/// use page_alloc::AlignedBuffer;
+/// use page_alloc::buf::Buf;
 /// fn independent<T: 'static>() {}
 /// fn completion_safe<B: IoBuffer>() { independent::<B>(); }
 /// completion_safe::<PlaintextBuffer>();
-/// completion_safe::<AlignedBuffer<Charge<AdmissionPolicy>>>();
+/// completion_safe::<Buf<Charge<AdmissionPolicy>>>();
 /// ```
 /// Immutable ciphertext cannot be used for receive:
 /// ```compile_fail
@@ -1421,21 +1421,21 @@ mod tests {
             }
             #[test]
             fn direct_io_faults_check_address_offset_and_length_independently() {
-                use page_alloc::AlignedBuffer;
                 use page_alloc::Alignment;
+                use page_alloc::buf::Buf;
                 use racer_io::ring::IoBuffer;
                 struct View {
-                    buffer: AlignedBuffer<crate::admission::Charge>,
+                    buffer: Buf<crate::admission::Charge>,
                     start: usize,
                     length: usize,
                 }
                 // SAFETY: fixed range retains independently allocated aligned storage.
                 unsafe impl IoBuffer for View {
                     fn bytes(&self) -> racer_io::Result<&[u8]> {
-                        Ok(&self.buffer.as_slice()[self.start..self.start + self.length])
+                        Ok(&self.buffer[self.start..self.start + self.length])
                     }
                     fn bytes_mut(&mut self) -> racer_io::Result<&mut [u8]> {
-                        Ok(&mut self.buffer.as_mut_slice()[self.start..self.start + self.length])
+                        Ok(&mut self.buffer[self.start..self.start + self.length])
                     }
                 }
                 let (sim, _env, r, scope) = setup();
@@ -1456,8 +1456,8 @@ mod tests {
                         .admission
                         .reserve(None, ResourceClass::Ciphertext, 8192)
                         .unwrap();
-                    let mut buffer = alignment.allocate(8192, quota).unwrap();
-                    buffer.bytes_mut().unwrap().fill(7);
+                    let mut buffer = Buf::unpooled(8192, alignment.memory(), quota, false).unwrap();
+                    buffer.fill(7);
                     let result = drive(
                         &r,
                         r.write_at(
@@ -1653,7 +1653,7 @@ mod tests {
                 let sim = SimOs::new();
                 let env = racer_io::Env::sim(&sim, racer_io::WorkerCtx::host());
                 let r = Rc::new(reactor(&env));
-                let slabs = Slab::<crate::admission::Charge>::new(
+                let slabs = Slab::new(
                     "/slabs/worker-0-slab-0.dat".into(),
                     64 * 1024 * 1024,
                     32 * 1024 * 1024,
@@ -1661,7 +1661,7 @@ mod tests {
                 );
                 slabs.simulate_in(sim.clone());
                 assert!(slabs.open_now().is_ok());
-                let other = Slab::<crate::admission::Charge>::new(
+                let other = Slab::new(
                     "/slabs/worker-0-slab-0.dat".into(),
                     64 * 1024 * 1024,
                     32 * 1024 * 1024,

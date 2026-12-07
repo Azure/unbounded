@@ -588,6 +588,16 @@ impl BufferPool {
         }
         Ok(self.disk.borrow_mut().take(length, reservation, false)?)
     }
+    /// Check out pooled disk write staging of exactly `length` bytes. The
+    /// charge must cover [`Self::disk_capacity`]; contents are unspecified
+    /// until the writer fills them.
+    pub(crate) fn staging<C: page_alloc::Charge>(
+        &self,
+        length: usize,
+        charge: C,
+    ) -> Result<page_alloc::buf::Buf<C>> {
+        Ok(self.disk.borrow_mut().take(length, charge, false)?)
+    }
     /// Capacity a pooled disk read of `length` bytes is charged for.
     pub(crate) fn disk_capacity(&self, length: usize) -> Result<usize> {
         Ok(self.disk.borrow().capacity_for(length)?)

@@ -25,7 +25,6 @@ use crate::model::VersionMetadata;
 use crate::runtime::HashMap;
 use crate::runtime::Reactor;
 use crate::runtime::RequestScope;
-use page_alloc::AlignedBuffer;
 use page_alloc::Alignment;
 use page_alloc::Extent;
 use page_alloc::Generation;
@@ -89,7 +88,7 @@ pub struct StoreReader {
     metrics: crate::telemetry::Metrics,
     index: Rc<Index>,
     segments: Rc<Segments>,
-    slabs: Rc<Slab<flow_control::Charge<AdmissionPolicy>>>,
+    slabs: Rc<Slab>,
     admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
     reactor: Rc<Reactor>,
     buffers: BufferPool,
@@ -124,7 +123,7 @@ impl StoreReader {
     pub fn new(
         index: Rc<Index>,
         segments: Rc<Segments>,
-        slabs: Rc<Slab<flow_control::Charge<AdmissionPolicy>>>,
+        slabs: Rc<Slab>,
         admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
         reactor: Rc<Reactor>,
         buffers: BufferPool,
@@ -209,13 +208,8 @@ impl StoreReader {
                 }
             };
             let length = entry.location.extent.length();
-            let amount = staging_capacity(length)?.max(self.buffers.disk_capacity(length)?);
-            let mut reserved = reserve(amount);
-            if matches!(reserved, Err(Error::Overloaded)) {
-                self.slabs.reclaim_idle();
-                reserved = reserve(amount);
-            }
-            let reservation = reserved?;
+            let amount = self.buffers.disk_capacity(length)?;
+            let reservation = reserve(amount)?;
             reservation.validate(ResourceClass::Ciphertext, amount)?;
             if !self.admission.owns(&reservation)
                 || reservation.key() != Some(&page.version.object.cache)
@@ -436,9 +430,10 @@ pub struct StoreWriter {
     disk_groups: Vec<(std::sync::Arc<str>, usize)>,
     index: Rc<Index>,
     segments: Rc<Segments>,
-    slabs: Rc<Slab<flow_control::Charge<AdmissionPolicy>>>,
+    slabs: Rc<Slab>,
     admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
     reactor: Rc<Reactor>,
+    buffers: BufferPool,
     clock: RefCell<Option<Rc<SegmentClock>>>,
     pending: RefCell<PendingWrites>,
     queue: RefCell<VecDeque<PageId>>,
@@ -511,9 +506,10 @@ impl StoreWriter {
     pub fn new(
         index: Rc<Index>,
         segments: Rc<Segments>,
-        slabs: Rc<Slab<flow_control::Charge<AdmissionPolicy>>>,
+        slabs: Rc<Slab>,
         admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
         reactor: Rc<Reactor>,
+        buffers: BufferPool,
         availability: Rc<crate::control::Availability>,
     ) -> Self {
         Self {
@@ -524,6 +520,7 @@ impl StoreWriter {
             slabs,
             admission,
             reactor,
+            buffers,
             clock: RefCell::new(None),
             pending: RefCell::default(),
             queue: RefCell::new(VecDeque::new()),
@@ -615,7 +612,7 @@ impl StoreWriter {
                 .retention()
                 .over_share(cache, self.index.disk_capacity())
     }
-    pub fn slabs(&self) -> &Rc<Slab<flow_control::Charge<AdmissionPolicy>>> {
+    pub fn slabs(&self) -> &Rc<Slab> {
         &self.slabs
     }
     pub fn index(&self) -> &Rc<Index> {
@@ -726,18 +723,10 @@ impl StoreWriter {
         length: usize,
         cache: &CacheId,
     ) -> Result<flow_control::Charge<AdmissionPolicy>> {
-        let reserve = || {
+        crate::admission::report_final(&self.admission, || {
             self.admission
                 .reserve_completion(Some(cache), ResourceClass::Ciphertext, length)
                 .map_err(Error::from)
-        };
-        crate::admission::report_final(&self.admission, || {
-            let result = reserve();
-            if matches!(result, Err(Error::Overloaded)) {
-                self.slabs.reclaim_idle();
-                return reserve();
-            }
-            result
         })
     }
     /// The fill owner may reclaim idle cached bytes for exact aligned staging.
@@ -850,7 +839,9 @@ impl StoreWriter {
         // accepted dirty copies never wait for ciphertext holders to release
         // memory. Computed after any rehome above, so a registered page that
         // became aligned only reserves its header block.
-        let capacity = staging_bytes(&page, self.slabs.alignment()?)?;
+        let capacity = self
+            .buffers
+            .disk_capacity(staging_bytes(&page, self.slabs.alignment()?)?)?;
         let staging = reserve_staging(capacity)?;
         staging.validate(ResourceClass::Ciphertext, capacity)?;
         if !self.admission.owns(&staging) || staging.key() != Some(&id.version.object.cache) {
@@ -1121,11 +1112,7 @@ impl StoreWriter {
     /// Release only enough queued ciphertext/staging charges to cover a deficit.
     /// Submitted writes are absent from queue and keep all completion-owned charges.
     pub(crate) fn reclaim_ciphertext(&self, cache: Option<&CacheId>, bytes: usize) -> usize {
-        let pooled = self.slabs.reclaim_idle();
-        if pooled >= bytes {
-            return pooled;
-        }
-        let mut released = pooled;
+        let mut released = 0;
         let mut removed = 0;
         let mut pending = self.pending.borrow_mut();
         let retention = self.retention();
@@ -1387,8 +1374,13 @@ impl StoreWriter {
         } else {
             disk_bytes
         };
-        let mut buffer = self.slabs.allocate(staged, staging)?;
-        buffer.retain(dirty);
+        let mut buffer = self.buffers.staging(
+            staged,
+            StagingCharge {
+                staging,
+                _dirty: dirty,
+            },
+        )?;
         // The appended record keeps its segment from eviction until the
         // ticket publishes or drops (including future cancellation).
         let extent = location.extent;
@@ -1397,7 +1389,7 @@ impl StoreWriter {
             if extent.length() != disk_bytes {
                 return Err(Error::InvalidConfiguration);
             }
-            write_header(page, location.generation, alignment, buffer.bytes_mut()?)?;
+            write_header(page, location.generation, alignment, &mut buffer)?;
             self.metrics
                 .record(crate::telemetry::Event::PersistZeroCopy, 1);
             let body = DiskBody {
@@ -1484,7 +1476,6 @@ impl StoreWriter {
                 self.progress(8, scope).await?;
             }
             self.slabs.fence_writes().await?;
-            self.slabs.reclaim_idle();
             Ok(())
         })
     }
@@ -1512,26 +1503,6 @@ impl StoreWriter {
     }
     pub fn is_idle(&self) -> bool {
         !self.busy.get() && self.pending_count() == 0 && self.writes_in_flight() == 0
-    }
-    /// Idle, zeroized staging remains charged until reuse, pressure, or drain.
-    pub fn retained_staging_bytes(&self) -> usize {
-        self.slabs.idle_bytes()
-    }
-    /// Size idle staging to its recent demand; cheap between samples.
-    pub fn maintain_staging(&self, now: std::time::Instant) -> usize {
-        self.slabs.maintain_idle(now)
-    }
-    /// Set the memory pressure idle staging sizing responds to.
-    pub fn set_staging_pressure(&self, pressure: page_alloc::Pressure) {
-        self.slabs.set_idle_pressure(pressure);
-    }
-    /// Idle staging size, demand target, and cumulative counters.
-    pub fn staging_pool_stats(&self) -> flow_control::PoolStats {
-        self.slabs.idle_pool_stats()
-    }
-    /// Release all idle staging at once and return its size in bytes.
-    pub fn reclaim_idle_buffer(&self) -> usize {
-        self.slabs.reclaim_idle()
     }
 
     fn notify_waiters(&self) {
@@ -1717,15 +1688,29 @@ fn disk_body_prefix(
         .filter(|body| body.len() >= length && length.is_multiple_of(alignment.length()))
         .map(|body| &body[..length])
 }
-/// Staging bytes reserved before queue acceptance and consumed by persist.
+/// Staging length persist writes from a pooled buffer.
 ///
 /// Zero-copy pages only need the padded header block because the page owns
 /// its aligned body; other pages need the full encoded record.
 pub(crate) fn staging_bytes(page: &CiphertextCopy, alignment: Alignment) -> Result<usize> {
     if zero_copy_body(page, alignment)?.is_some() {
-        staging_capacity(header_block_len(page, alignment)?)
+        header_block_len(page, alignment)
     } else {
-        staging_capacity(record_length(page, alignment)?)
+        record_length(page, alignment)
+    }
+}
+/// Write staging accounting: the staging reservation plus the queued page's
+/// dirty reservation, both held until the write completes.
+pub(crate) struct StagingCharge {
+    staging: flow_control::Charge<AdmissionPolicy>,
+    _dirty: Rc<flow_control::Charge<AdmissionPolicy>>,
+}
+impl page_alloc::Charge for StagingCharge {
+    fn covers(&self, bytes: usize) -> bool {
+        page_alloc::Charge::covers(&self.staging, bytes)
+    }
+    fn requires_wipe(&self) -> bool {
+        false
     }
 }
 /// Immutable, Arc-held page body handed to a vectored device write.
@@ -1741,13 +1726,6 @@ unsafe impl racer_io::ring::SharedWriteBuffer for DiskBody {
         disk_body_prefix(&self.page, self.alignment, self.length)
             .ok_or(racer_io::Error::InvalidConfiguration)
     }
-}
-/// Large records share capacity classes while their disk extents stay exact.
-fn staging_capacity(length: usize) -> Result<usize> {
-    if length < 2 * 1024 * 1024 {
-        return Ok(length);
-    }
-    page_alloc::buffer_capacity(length).ok_or(Error::Overloaded)
 }
 const MAGIC: &[u8; 8] = b"RCRPAGE1";
 const HEADER_PREFIX_BYTES: usize = 128;
@@ -1766,9 +1744,9 @@ pub struct RecordHeader {
     pub logical_bytes: u64,
     pub extent: Extent,
 }
-pub struct EncodedRecord {
+pub struct EncodedRecord<C: page_alloc::Charge> {
     pub header: RecordHeader,
-    pub buffer: AlignedBuffer<flow_control::Charge<AdmissionPolicy>>,
+    pub buffer: page_alloc::buf::Buf<C>,
 }
 pub struct DecodedRecord {
     pub header: RecordHeader,
@@ -1974,52 +1952,52 @@ pub fn logical_length(page: &CiphertextCopy) -> Result<usize> {
         .checked_add(page.ciphertext.bytes().len())
         .ok_or(Error::CorruptRecord)
 }
-pub fn encode(
+pub fn encode<C: page_alloc::Charge>(
     page: &CiphertextCopy,
     generation: Generation,
     alignment: Alignment,
-    buffer: AlignedBuffer<flow_control::Charge<AdmissionPolicy>>,
-) -> Result<EncodedRecord> {
+    buffer: page_alloc::buf::Buf<C>,
+) -> Result<EncodedRecord<C>> {
     encode_at(page, generation, alignment, 0, buffer)
 }
-pub fn encode_at(
+pub fn encode_at<C: page_alloc::Charge>(
     page: &CiphertextCopy,
     generation: Generation,
     alignment: Alignment,
     offset: u64,
-    buffer: AlignedBuffer<flow_control::Charge<AdmissionPolicy>>,
-) -> Result<EncodedRecord> {
+    buffer: page_alloc::buf::Buf<C>,
+) -> Result<EncodedRecord<C>> {
     let layout = layout(page, generation, alignment)?;
     encode_layout(page, generation, alignment, offset, buffer, layout)
 }
 /// Encode with the extent unit as the record unit, the layout written before
 /// the record unit had a 4 KiB floor. Readers must keep accepting it.
 #[cfg(test)]
-pub(crate) fn encode_unit_aligned_at(
+pub(crate) fn encode_unit_aligned_at<C: page_alloc::Charge>(
     page: &CiphertextCopy,
     generation: Generation,
     alignment: Alignment,
     offset: u64,
-    buffer: AlignedBuffer<flow_control::Charge<AdmissionPolicy>>,
-) -> Result<EncodedRecord> {
+    buffer: page_alloc::buf::Buf<C>,
+) -> Result<EncodedRecord<C>> {
     let layout = layout_with_unit(page, generation, alignment.extent(0, 1)?.length())?;
     encode_layout(page, generation, alignment, offset, buffer, layout)
 }
-fn encode_layout(
+fn encode_layout<C: page_alloc::Charge>(
     page: &CiphertextCopy,
     generation: Generation,
     alignment: Alignment,
     offset: u64,
-    mut buffer: AlignedBuffer<flow_control::Charge<AdmissionPolicy>>,
+    mut buffer: page_alloc::buf::Buf<C>,
     layout: RecordLayout,
-) -> Result<EncodedRecord> {
+) -> Result<EncodedRecord<C>> {
     let logical_bytes = layout.logical_bytes;
     let extent = alignment.extent(offset, layout.header_block + layout.body_bytes)?;
     if extent.length() != layout.header_block + layout.body_bytes {
         return Err(Error::InvalidConfiguration);
     }
     alignment.check(extent, &buffer)?;
-    let bytes = buffer.bytes_mut()?;
+    let bytes: &mut [u8] = &mut buffer;
     write_header_layout(page, generation, &layout, &mut bytes[..layout.header_block])?;
     bytes[layout.header_block..logical_bytes].copy_from_slice(page.ciphertext.bytes());
     bytes[logical_bytes..].fill(0);
@@ -2035,11 +2013,8 @@ fn encode_layout(
         buffer,
     })
 }
-pub fn parse(
-    buffer: &AlignedBuffer<flow_control::Charge<AdmissionPolicy>>,
-    extent: Extent,
-) -> Result<DecodedRecord> {
-    parse_bytes(buffer.bytes()?, extent)
+pub fn parse(buffer: &[u8], extent: Extent) -> Result<DecodedRecord> {
+    parse_bytes(buffer, extent)
 }
 /// Parse and validate a whole record of `extent`'s length.
 pub fn parse_bytes(bytes: &[u8], extent: Extent) -> Result<DecodedRecord> {
@@ -2183,10 +2158,7 @@ fn header_fields_len(r: &mut Decoder<'_>) -> Result<usize> {
     r.take(4 + 4)?;
     Ok(start - r.0.len())
 }
-pub fn decode(
-    buffer: &AlignedBuffer<flow_control::Charge<AdmissionPolicy>>,
-    expected: &RecordHeader,
-) -> Result<PageEnvelope> {
+pub fn decode(buffer: &[u8], expected: &RecordHeader) -> Result<PageEnvelope> {
     let actual = parse(buffer, expected.extent)?.header;
     if actual.format_version != expected.format_version
         || actual.generation != expected.generation

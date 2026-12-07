@@ -1856,7 +1856,7 @@ mod tests {
                     metrics
                         .observe_admission(WorkerId(u16::MAX - index as u16), admission.shared())
                         .unwrap();
-                    metrics.observe_staging_pool(
+                    metrics.observe_buffer_pool(
                         WorkerId(u16::MAX - index as u16),
                         flow_control::PoolStats {
                             entries: usize::MAX,
@@ -1955,8 +1955,8 @@ mod tests {
             assert!(text.ends_with("racer_live 1\n") || text.ends_with("racer_live 0\n"));
             for name in [
                 "racer_admission_used{class=\"ordinary_outbound_connection\"}",
-                "racer_staging_pool_trimmed_total ",
-                "racer_worker_staging_pool_bytes{worker=\"65535\"}",
+                "racer_buffer_pool_trimmed_total ",
+                "racer_worker_buffer_pool_bytes{worker=\"65535\"}",
                 "racer_cgroup_memory_pressure_some_avg10 100\n",
             ] {
                 assert!(text.contains(name), "{name}");
@@ -1980,8 +1980,8 @@ mod tests {
                 text.lines()
                     .filter(|line| line.contains("{worker="))
                     .count(),
-                // Quotas, staging pool, ciphertext holders, and receive waiters.
-                (3 + crate::admission::CIPHERTEXT_HOLDERS.len() + 1) * 64
+                // Quotas, buffer pool, ciphertext holders, and receive waiters.
+                (5 + crate::admission::CIPHERTEXT_HOLDERS.len() + 1) * 64
             );
             // Streaming has no fixed body cap: several times the largest
             // catalog still scrapes completely over HTTP.

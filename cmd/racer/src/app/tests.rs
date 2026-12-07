@@ -4825,7 +4825,7 @@ fn shared_pressure_constrains_pools_and_releases_retained_buffers() {
     );
     let pool = worker.buffer_pool_stats();
     assert!(pool.bytes >= length);
-    assert!(!pool.constrained && !worker.staging_pool_stats().constrained);
+    assert!(!pool.constrained);
     let now = racer_io::Clock::host().now();
     // Normal is the initial level: polling changes nothing.
     worker.poll_pressure(now);
@@ -4833,10 +4833,9 @@ fn shared_pressure_constrains_pools_and_releases_retained_buffers() {
 
     shared.store(PressureLevel::Elevated);
     worker.poll_pressure(now);
-    let (pool, staging) = (worker.buffer_pool_stats(), worker.staging_pool_stats());
-    assert!(pool.constrained && staging.constrained);
+    let pool = worker.buffer_pool_stats();
+    assert!(pool.constrained);
     assert_eq!(pool.bytes, 0);
-    assert_eq!(staging.bytes, 0);
     assert_eq!(admission.used(ResourceClass::Ciphertext), 0);
     // Repeated polls at the same level are idempotent.
     worker.poll_pressure(now);
@@ -4847,11 +4846,10 @@ fn shared_pressure_constrains_pools_and_releases_retained_buffers() {
     assert_eq!(worker.pressure.responder.level(), PressureLevel::Critical);
     // Critical cache reclaim on an empty cache is a no-op, not an error.
     worker.reclaim_cache_under_pressure();
-    assert!(worker.staging_pool_stats().constrained);
+    assert!(worker.buffer_pool_stats().constrained);
 
     shared.store(PressureLevel::Normal);
     worker.poll_pressure(now);
-    assert!(!worker.staging_pool_stats().constrained);
     assert!(!worker.buffer_pool_stats().constrained);
     assert_eq!(
         worker
@@ -4886,7 +4884,7 @@ fn disabled_pressure_ignores_shared_level_but_still_reports_resident_memory() {
         .metrics
         .write_prometheus(&mut output)
         .unwrap();
-    assert!(output.contains("racer_worker_staging_pool_bytes{worker=\"0\"}"));
+    assert!(output.contains("racer_worker_buffer_pool_bytes{worker=\"0\"}"));
     if cfg!(target_os = "linux") {
         assert!(output.contains("# TYPE racer_process_resident_bytes gauge\n"));
     }

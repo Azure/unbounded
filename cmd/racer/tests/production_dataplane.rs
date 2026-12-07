@@ -906,7 +906,7 @@ fn open_fixture_storage(
         slabs.clone(),
         admission.clone(),
         reactor.clone(),
-        buffers,
+        buffers.clone(),
     ));
     let writer = Rc::new(StoreWriter::new(
         index.clone(),
@@ -914,6 +914,7 @@ fn open_fixture_storage(
         slabs,
         admission.clone(),
         reactor.clone(),
+        buffers,
         availability,
     ));
     writer
@@ -1338,10 +1339,7 @@ fn zero_ttl_reads_reclaim_idle_versions_and_new_objects_beyond_byte_budget() {
         }
         rig.memory.evict_idle(usize::MAX).unwrap();
         assert_eq!(rig.admission.used(ResourceClass::Plaintext), 0);
-        assert_eq!(
-            rig.admission.used(ResourceClass::Ciphertext),
-            rig.writer.retained_staging_bytes()
-        );
+        assert_eq!(rig.admission.used(ResourceClass::Ciphertext), 0);
     }
 }
 
@@ -1454,39 +1452,7 @@ fn active_reader_and_inflight_admission_survive_until_cancellation() {
     drop((held, held_plaintext));
     rig.memory.evict_idle(usize::MAX).unwrap();
     assert_eq!(rig.admission.used(ResourceClass::Plaintext), 0);
-    assert_eq!(
-        rig.admission.used(ResourceClass::Ciphertext),
-        rig.writer.retained_staging_bytes()
-    );
-}
-
-#[test]
-fn idle_staging_is_sized_by_demand_and_released_when_constrained() {
-    let rig = Rig::new(113, true, 1);
-    check(&rig.subscribe_key(0xab, ""), 1, 0, 113, 113);
-    rig.flush();
-    let retained = rig.writer.retained_staging_bytes();
-    assert!(retained > 0, "writeback must leave idle staging");
-    let stats = rig.writer.staging_pool_stats();
-    assert_eq!(stats.bytes, retained);
-    assert_eq!(stats.in_use, 0);
-    let start = std::time::Instant::now();
-    assert_eq!(rig.writer.maintain_staging(start), 0);
-    let charged = rig.admission.used(ResourceClass::Ciphertext);
-    rig.writer
-        .set_staging_pressure(page_alloc::Pressure::Critical);
-    assert_eq!(rig.writer.maintain_staging(start), retained);
-    assert_eq!(rig.writer.retained_staging_bytes(), 0);
-    assert_eq!(
-        rig.admission.used(ResourceClass::Ciphertext),
-        charged - retained
-    );
-    let stats = rig.writer.staging_pool_stats();
-    assert!(stats.constrained);
-    assert!(stats.trimmed >= 1);
-    rig.writer
-        .set_staging_pressure(page_alloc::Pressure::Normal);
-    assert!(!rig.writer.staging_pool_stats().constrained);
+    assert_eq!(rig.admission.used(ResourceClass::Ciphertext), 0);
 }
 
 #[test]
@@ -1496,8 +1462,7 @@ fn failed_and_empty_reads_release_reclaimed_plaintext_reservations() {
     rig.flush();
     // Plaintext admission never needs to evict the cached ciphertext, which
     // keeps its own charge.
-    let cached =
-        rig.admission.used(ResourceClass::Ciphertext) - rig.writer.retained_staging_bytes();
+    let cached = rig.admission.used(ResourceClass::Ciphertext);
     assert!(rig.memory.ciphertext(&page(0xab, 1)).unwrap().is_some());
     rig.adapter.offline();
     for _ in 0..3 {
@@ -1511,10 +1476,7 @@ fn failed_and_empty_reads_release_reclaimed_plaintext_reservations() {
             "failure must reach origin"
         );
         assert_eq!(rig.admission.used(ResourceClass::Plaintext), 0);
-        assert_eq!(
-            rig.admission.used(ResourceClass::Ciphertext),
-            rig.writer.retained_staging_bytes() + cached
-        );
+        assert_eq!(rig.admission.used(ResourceClass::Ciphertext), cached);
         assert_eq!(rig.admission.used(ResourceClass::DirtyCiphertext), 0);
     }
     thread::sleep(Duration::from_secs(1));
@@ -1528,10 +1490,7 @@ fn failed_and_empty_reads_release_reclaimed_plaintext_reservations() {
     assert_eq!(empty.status, 200);
     assert!(empty.body.is_empty());
     assert_eq!(rig.admission.used(ResourceClass::Plaintext), 0);
-    assert_eq!(
-        rig.admission.used(ResourceClass::Ciphertext),
-        rig.writer.retained_staging_bytes() + cached
-    );
+    assert_eq!(rig.admission.used(ResourceClass::Ciphertext), cached);
     rig.adapter.state.lock().unwrap().length = 113;
     // Use another version because an immutable version's length cannot change.
     rig.adapter.state.lock().unwrap().version = 3;

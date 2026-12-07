@@ -42,12 +42,12 @@ worker-local state and cannot move to another worker. See `alloc/src/segments.rs
 `buf::Pool` (`alloc/src/buf.rs`) is owned by one worker, but its `Buf`
 buffers are `Send` and may be filled or dropped on any thread, such as a crypto
 thread. A dropped `Buf` returns to its pool through a lock-free per-class
-return stack that only the owner drains. `Arc<Buf<C>>` is the shared immutable
+return queue that only the owner drains. `Arc<Buf<C>>` is the shared immutable
 form. This does not transfer disk allocation or I/O authority.
 
 ## Buffers
 
-Buffers have the alignment that the file needs (see `Alignment::allocate` and
+Buffers have the alignment that the file needs (see `Pool::take` and
 `allocate_zeroed` in `alloc/src/lib.rs`). On Linux, allocations of at least
 2 MiB use anonymous mappings aligned to at least 2 MiB, with a huge-page hint.
 Smaller allocations and other targets use `alloc_zeroed`. Lengths are
@@ -60,33 +60,18 @@ Each buffer holds a caller-supplied `Charge`, so the caller can account for
 memory against its own budget. The charge must cover the backing capacity,
 not just the requested bytes.
 
-### Worker-local slab pool
+### Disk write staging
 
-The slab keeps a small list of idle buffers,
-oldest first, grouped in 64 KiB size classes and bounded by 128 MiB. After
-checking charge coverage, allocation reuses an idle buffer of the same size
-class and leaves mismatches pooled (see `Slab::allocate` in
-`alloc/src/slab.rs`). On drop, a buffer joins the pool only if the pool still
-exists, can be mutably borrowed, and admits it; otherwise its storage is freed
-(see the `Drop` implementations for `AlignedBuffer` and `Allocation` in
-`alloc/src/lib.rs`).
-
-The pool is sized by a `Provision` controller (`alloc/src/demand.rs`, see
-`designs/racer-pool-control.md`) over 64 KiB granules of checked-out plus idle
-storage. Returns are kept while idle storage fits the 128 MiB budget.
-`Slab::maintain_idle` ticks the controller and frees surplus idle buffers,
-oldest first, once demand has stayed below them for the hold time. Only whole
-buffers are freed; without pressure a buffer stays while freeing it would leave
-less than the target, and under pressure it goes anyway.
-`Slab::set_idle_pressure` caps idle storage under memory pressure: at
-`Elevated` one granule above what is in use, at `Critical` none, and then
-returns are refused. Workers drive it from `poll_services`. Idle slab buffers
-keep their admission charges.
+Disk write staging comes from the worker's `buf::Pool`, like disk reads, so
+there is one host buffer pool per worker. The staging `Buf` carries the
+write's staging charge and the queued page's dirty charge until the write
+completes.
 
 ### Cross-thread buffer pool
 
 `buf::Pool` groups storage into capacity classes and serves aligned
-ciphertext, pooled plaintext, copied ciphertext, and peer receives. Idle bytes
+ciphertext, pooled plaintext, copied ciphertext, disk reads and write staging,
+and peer receives. Idle bytes
 are charged to a dedicated admission class through `PoolAccount`
 (`flow_control::QuotaPoolAccount`), so admission sees them; a failed idle
 charge frees the storage instead. `Pool::maintain` sizes each capacity class
@@ -95,7 +80,7 @@ releases idle storage at once under memory pressure. A checkout must bring a cha
 and the charge rides in the `Buf`.
 
 Capacities round up to 4 KiB (or the alignment, if larger). A pool keeps up to
-`MAX_CLASSES` (16) capacities at once. Each class has a lock-free return stack
+`MAX_CLASSES` (16) capacities at once. Each class has a lock-free return queue
 that any thread pushes to and only the owner drains. When a new capacity
 arrives and every class is assigned, it takes over the least recently used
 class that holds no idle storage. Buffers of the old capacity that return
@@ -118,8 +103,7 @@ drop securely wipes the full dirty allocation, including padding, before
 pooling or freeing it. Clean allocations skip the wipe. See
 `Allocation::wipe` and the buffer `Drop` implementations in `alloc/src/lib.rs`.
 
-The worker-local slab pool also clears non-secret storage before reuse, using
-`MADV_DONTNEED` for mappings when possible and zero filling otherwise. `buf::Pool`
+`buf::Pool`
 deliberately does not clear non-secret storage. Its producers must overwrite
 every requested byte. Storage taken with the `wipe` flag is erased before it
 is pooled or freed. This rule allows ciphertext reuse without weakening

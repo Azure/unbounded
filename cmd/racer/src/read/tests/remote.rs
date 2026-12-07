@@ -953,6 +953,7 @@ fn metadata_coordinator_with_newer_publication(
         slabs,
         admission.clone(),
         reactor.clone(),
+        buffers.clone(),
         availability.clone(),
     ));
     let credentials = Rc::new(CredentialCrypto::new(

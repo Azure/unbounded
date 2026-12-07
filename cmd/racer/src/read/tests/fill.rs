@@ -347,53 +347,6 @@ fn optional_persistence_idle_reclaim_preserves_active_and_queued_owners() {
 }
 
 #[test]
-fn optional_persistence_reclaims_completed_idle_slab_before_pressure_rejection() {
-    let env = racer_io::Env::host();
-    for owned in [false, true] {
-        let f = cold_disk_fixture(&env);
-        let writer = &f.fill.dependencies.writer;
-        let idle = writer.retained_staging_bytes();
-        assert!(idle > 0);
-        let mut metadata = f.origin.metadata.immutable();
-        metadata.version.etag = StrongEtag::test_value("idle-staging-next");
-        let page = crate::memory::tests::bundle_for(&f.fill.dependencies.admission, metadata);
-        writer.retention().set_ownership(Rc::new(move |_| owned));
-        let admission = &f.fill.dependencies.admission;
-        let staging =
-            crate::store::staging_bytes(&page.copy(), writer.slabs().alignment().unwrap()).unwrap();
-        let ceiling = if owned {
-            admission.limit(ResourceClass::Ciphertext)
-        } else {
-            admission.limit(ResourceClass::Ciphertext).min(
-                (admission.limit(ResourceClass::Ciphertext) / 2)
-                    .max(PAGE_BYTES as usize + 16 + staging),
-            )
-        };
-        let held = admission
-            .reserve(
-                Some(&f.context.object.cache),
-                ResourceClass::Ciphertext,
-                ceiling - admission.used(ResourceClass::Ciphertext),
-            )
-            .unwrap();
-        assert_eq!(writer.pending_count(), 0);
-        if !owned {
-            f.fill.observe_verified(&page, &f.scope);
-        }
-        f.fill.observe_verified(&page, &f.scope);
-        assert_eq!(
-            writer.pending_count(),
-            1,
-            "idle staging should fund enqueue, owned={owned}"
-        );
-        assert_eq!(writer.retained_staging_bytes(), 0);
-        assert_eq!(writer.discarded_count(), 0);
-        assert_eq!(page.plaintext.bytes(), &[1; 3]);
-        drop(held);
-    }
-}
-
-#[test]
 fn ready_memory_precedes_cold_ownership_scoring_and_preserves_one_interest() {
     let env = racer_io::Env::host();
     let mut f = fixture(&env);
@@ -1656,7 +1609,7 @@ fn final_fill_reclaim_success_and_ignored_writeback_are_silent() {
 }
 
 #[test]
-fn final_fill_disk_outer_retry_emits_only_exhausted_last_rejection() {
+fn final_fill_disk_rejection_is_reported_once() {
     let env = racer_io::Env::host();
     for recover in [true, false] {
         let captured = crate::telemetry::capture();
@@ -1675,16 +1628,12 @@ fn final_fill_disk_outer_retry_emits_only_exhausted_last_rejection() {
                     .reserve(
                         Some(&f.context.object.cache),
                         ResourceClass::Ciphertext,
-                        if recover && calls.get() == 2 {
-                            amount
-                        } else {
-                            usize::MAX
-                        },
+                        if recover { amount } else { usize::MAX },
                     )
                     .map_err(Error::from)
             }),
         );
-        assert_eq!(calls.get(), 2);
+        assert_eq!(calls.get(), 1);
         let text = captured.text();
         if recover {
             assert!(result.unwrap().is_some());
@@ -3088,6 +3037,7 @@ fn fixture_with_flight_clock(
         slabs,
         admission.clone(),
         reactor.clone(),
+        buffers.clone(),
         availability.clone(),
     ));
     let context = OriginContext {
@@ -3985,7 +3935,6 @@ fn cold_copy_full_page_boundary_and_canceled_disk_read_release_staging() {
     for pending in [false, true] {
         let mut f = local_tail_fixture(&env, 63_440_896, true);
         let admission = f.fill.dependencies.admission.clone();
-        f.fill.dependencies.writer.slabs().reclaim_idle();
         let before = admission.used(ResourceClass::Ciphertext);
         let scope = RequestScope::host(f.scope.request, f.scope.deadline.0).unwrap();
         if !pending {
@@ -4004,7 +3953,6 @@ fn cold_copy_full_page_boundary_and_canceled_disk_read_release_staging() {
             Err(Error::Canceled)
         ));
         drive_disk(&f, f.reactor.drain()).unwrap();
-        f.fill.dependencies.writer.slabs().reclaim_idle();
         assert_eq!(f.reactor.in_flight(), 0);
         assert_eq!(admission.used(ResourceClass::Ciphertext), before);
         assert_eq!(admission.used(ResourceClass::Plaintext), 0);
@@ -4021,9 +3969,11 @@ fn copy_only_rejects_disk_payload_and_tag_corruption_before_retention() {
             let mut f = cold_disk_fixture(&env);
             let writer = &f.fill.dependencies.writer;
             let location = writer.index().lookup(&f.page).unwrap().unwrap().location;
-            let staging = writer
-                .slabs()
-                .allocate(
+            let staging = f
+                .fill
+                .dependencies
+                .buffers
+                .disk_buffer(
                     location.extent.length(),
                     f.fill
                         .dependencies
@@ -4037,7 +3987,7 @@ fn copy_only_rejects_disk_payload_and_tag_corruption_before_retention() {
                 &f,
                 writer
                     .slabs()
-                    .read(&f.reactor, location.extent, staging, lease, &f.scope),
+                    .read_buf(&f.reactor, location.extent, staging, lease, &f.scope),
             )
             .unwrap();
             let parsed = crate::store::parse(&stored, location.extent).unwrap();
@@ -4046,7 +3996,7 @@ fn copy_only_rejects_disk_payload_and_tag_corruption_before_retention() {
             } else {
                 parsed.ciphertext.start
             };
-            stored.bytes_mut().unwrap()[offset] ^= 1;
+            stored[offset] ^= 1;
             let lease = writer.lease(&location).unwrap();
             let _ = drive_disk(
                 &f,
@@ -4750,6 +4700,15 @@ fn disk_copy_reclaims_idle_ciphertext(env: &racer_io::Env) {
         deps.memory.ciphertext(&f.page).unwrap().is_none(),
         "target must be disk-only"
     );
+    let staging = deps
+        .writer
+        .index()
+        .lookup(&f.page)
+        .unwrap()
+        .unwrap()
+        .location
+        .extent
+        .length();
     let failures = crate::telemetry::Failures::default();
     deps.admission
         .policy()
@@ -4803,9 +4762,8 @@ fn disk_copy_reclaims_idle_ciphertext(env: &racer_io::Env) {
         deps.memory.publish_ciphertext(page.clone()).unwrap();
         retained.push(page);
     }
-    // Fill the remaining quota after reclaiming idle buffers: a single slab
-    // allocation fits without a separate staging copy.
-    deps.writer.slabs().reclaim_idle();
+    // Fill the remaining quota: a single disk read buffer fits without a
+    // separate staging copy.
     let pressure = deps
         .admission
         .reserve(
@@ -4861,15 +4819,13 @@ fn disk_copy_reclaims_idle_ciphertext(env: &racer_io::Env) {
     );
     let mut diagnostics = String::new();
     failures.write(&mut diagnostics).unwrap();
-    let staging =
-        page_alloc::buffer_capacity(expected.len() + crate::store::MAX_HEADER_BYTES).unwrap();
     assert!(
         diagnostics.contains(&format!("requested: {staging}")),
         "{diagnostics}"
     );
     drop((read, copy, busy, pressure));
     deps.memory.evict_idle(usize::MAX).unwrap();
-    deps.writer.slabs().reclaim_idle();
+    deps.buffers.reclaim_idle_buffers();
     assert_eq!(deps.admission.used(ResourceClass::Ciphertext), 0);
     assert_eq!(f.reactor.in_flight(), 0);
 }

@@ -242,7 +242,7 @@ fn disposable_loop_devices_read_only_bind_restart() {
         discover(&config, Some("cache-"), 2).is_none(),
         "second exclusive claim must fail"
     );
-    let slab = page_alloc::Slab::<()>::from_devices(
+    let slab = page_alloc::Slab::from_devices(
         worker
             .placements
             .iter()
@@ -272,8 +272,10 @@ fn disposable_loop_devices_read_only_bind_restart() {
     // One full extent per segment reaches both physical devices in worker zero.
     for index in 0..6 {
         let (lease, extent) = segments.append(segment as usize).unwrap();
-        let mut buffer = slab.allocate(segment as usize, ()).unwrap();
-        buffer.as_mut_slice().fill(index as u8 + 1);
+        let mut buffer =
+            page_alloc::buf::Buf::unpooled(segment as usize, worker.alignment.memory(), (), false)
+                .unwrap();
+        buffer.fill(index as u8 + 1);
         drop(drive(
             &reactor,
             slab.write(&reactor, extent, buffer, lease, &scope),
@@ -281,12 +283,17 @@ fn disposable_loop_devices_read_only_bind_restart() {
         let lease = segments
             .lease(page_alloc::SegmentId(index), page_alloc::Generation(1))
             .unwrap();
-        let buffer = slab.allocate(segment as usize, ()).unwrap();
-        let buffer = drive(&reactor, slab.read(&reactor, extent, buffer, lease, &scope));
-        assert!(buffer.as_slice().iter().all(|b| *b == index as u8 + 1));
+        let buffer =
+            page_alloc::buf::Buf::unpooled(segment as usize, worker.alignment.memory(), (), false)
+                .unwrap();
+        let buffer = drive(
+            &reactor,
+            slab.read_buf(&reactor, extent, buffer, lease, &scope),
+        );
+        assert!(buffer.iter().all(|b| *b == index as u8 + 1));
     }
     let other = &plan.workers[1];
-    let other_slab = page_alloc::Slab::<()>::from_devices(
+    let other_slab = page_alloc::Slab::from_devices(
         other
             .placements
             .iter()
@@ -305,8 +312,10 @@ fn disposable_loop_devices_read_only_bind_restart() {
     assert_eq!(other.placements.len(), 5);
     for index in 0..other.placements.len() {
         let (lease, extent) = other_segments.append(segment as usize).unwrap();
-        let mut buffer = other_slab.allocate(segment as usize, ()).unwrap();
-        buffer.as_mut_slice().fill(index as u8 + 32);
+        let mut buffer =
+            page_alloc::buf::Buf::unpooled(segment as usize, other.alignment.memory(), (), false)
+                .unwrap();
+        buffer.fill(index as u8 + 32);
         drop(drive(
             &reactor,
             other_slab.write(&reactor, extent, buffer, lease, &scope),
@@ -317,12 +326,14 @@ fn disposable_loop_devices_read_only_bind_restart() {
                 page_alloc::Generation(1),
             )
             .unwrap();
-        let buffer = other_slab.allocate(segment as usize, ()).unwrap();
+        let buffer =
+            page_alloc::buf::Buf::unpooled(segment as usize, other.alignment.memory(), (), false)
+                .unwrap();
         let buffer = drive(
             &reactor,
-            other_slab.read(&reactor, extent, buffer, lease, &scope),
+            other_slab.read_buf(&reactor, extent, buffer, lease, &scope),
         );
-        assert!(buffer.as_slice().iter().all(|b| *b == index as u8 + 32));
+        assert!(buffer.iter().all(|b| *b == index as u8 + 32));
     }
     drop(other_slab);
     for (file, bytes) in [(&first, 5 * segment), (&second, 6 * segment)] {

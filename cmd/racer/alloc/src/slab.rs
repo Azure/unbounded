@@ -6,11 +6,9 @@
 //! erases disk bytes.
 //! Parent directories must be trusted against hostile rename and unlink, even
 //! though descriptor-relative traversal rejects symlinks and parent components.
+use crate::buf::Buf;
 use crate::segments::TableIdentity;
-use crate::{
-    AlignedBuffer, Alignment, Charge, Error, Extent, Result, SegmentGeometry, SegmentLease,
-    Segments,
-};
+use crate::{Alignment, Charge, Error, Extent, Result, SegmentGeometry, SegmentLease, Segments};
 use racer_io::ring::SharedWriteBuffer;
 use racer_io::scoped::{Reactor, descriptor::Descriptor};
 use racer_io::{Operation, Scope};
@@ -55,7 +53,7 @@ enum Backing {
 /// `open_configured` binds submissions to one segment table; read/write require
 /// a successful binding, not merely an open file.
 #[repr(align(64))]
-pub struct Slab<C: Charge> {
+pub struct Slab {
     backing: Backing,
 
     capacity_bytes: u64,
@@ -73,11 +71,9 @@ pub struct Slab<C: Charge> {
     opened: RefCell<Option<OpenSlab>>,
 
     writes: Rc<WriteState>,
-
-    idle_buffer: Rc<crate::StagingPool<C>>,
 }
 
-impl<C: Charge> Slab<C> {
+impl Slab {
     /// Describe a worker's file; validation and blocking I/O happen at startup.
     pub fn new(
         path: PathBuf,
@@ -94,7 +90,6 @@ impl<C: Charge> Slab<C> {
             sim: RefCell::new(None),
             opened: RefCell::new(None),
             writes: Rc::new(WriteState::default()),
-            idle_buffer: Rc::new(crate::StagingPool::default()),
         }
     }
 
@@ -240,42 +235,6 @@ impl<C: Charge> Slab<C> {
     /// Accepted writes whose completion guards have not yet been released.
     pub fn writes_in_flight(&self) -> usize {
         self.writes.count.get()
-    }
-
-    /// Accounted backing capacity in the bounded idle free lists.
-    pub fn idle_bytes(&self) -> usize {
-        self.idle_buffer.borrow().bytes()
-    }
-
-    /// Release only idle memory, returning its size without touching live I/O.
-    pub fn reclaim_idle(&self) -> usize {
-        let idle = self.idle_buffer.borrow_mut().take_all();
-        idle.iter().map(|b| b.allocation().layout.size()).sum()
-    }
-
-    /// Run demand maintenance at `now`, freeing whole idle entries the
-    /// controller releases, oldest first, or every idle entry under critical
-    /// pressure. Without pressure an entry stays while freeing it would leave
-    /// less than the target. Returns released bytes.
-    pub fn maintain_idle(&self, now: std::time::Instant) -> usize {
-        let Ok(mut pool) = self.idle_buffer.try_borrow_mut() else {
-            return 0;
-        };
-        let released = pool.maintain(now);
-        drop(pool);
-        released.iter().map(|b| b.allocation().layout.size()).sum()
-    }
-
-    /// Apply memory pressure to the idle pool. Elevated pressure keeps only
-    /// what the controller still targets, critical pressure keeps no returns,
-    /// and maintenance releases the rest, or all idle entries when critical.
-    pub fn set_idle_pressure(&self, pressure: crate::Pressure) {
-        self.idle_buffer.borrow_mut().set_pressure(pressure);
-    }
-
-    /// Current idle pool size, target, and cumulative counters.
-    pub fn idle_pool_stats(&self) -> crate::PoolStats {
-        self.idle_buffer.borrow().stats()
     }
 
     /// Wait for accepted writes to release their runtime completion fences.
@@ -553,18 +512,6 @@ impl<C: Charge> Slab<C> {
         .map_err(|_| Error::InvalidConfiguration)
     }
 
-    /// Borrow-check a request before moving its resources into a submission.
-    fn submission(
-        &self,
-        extent: Extent,
-        buffer: &AlignedBuffer<C>,
-        lease: &SegmentLease,
-    ) -> Result<(Rc<Descriptor>, Extent)> {
-        self.locate_checked(extent, lease, |alignment, extent| {
-            alignment.check(extent, buffer)
-        })
-    }
-
     /// Translate a leased logical extent to the worker-local descriptor and the
     /// physical byte range on it, without submitting I/O or checking a buffer.
     /// File backings return the logical extent unchanged; device backings add
@@ -645,53 +592,15 @@ impl<C: Charge> Slab<C> {
         }
     }
 
-    /// Consume a checked request so its descriptor, buffer, and lease travel together.
-    fn prepare(
-        &self,
-        extent: Extent,
-        buffer: AlignedBuffer<C>,
-        lease: SegmentLease,
-    ) -> Result<Submission<C>> {
-        let (file, extent) = self.submission(extent, &buffer, &lease)?;
-        Ok(Submission {
-            file,
-            extent,
-            buffer,
-            lease,
-        })
-    }
-
-    /// Read exactly one checked extent, retaining its buffer and lease until completion.
-    /// Dropping the waiting future does not release kernel-owned resources.
-    /// Neither a lease nor a successful read proves initialization in this
-    /// generation. Append only reserves space; recycled bytes may come from an
-    /// earlier generation or a different cache. Before exposing a valid record,
-    /// the caller must check its integrity, authentication, and cache identity.
-    pub fn read<'a, S: Scope>(
-        &'a self,
-        reactor: &'a Reactor<S>,
-        extent: Extent,
-        buffer: AlignedBuffer<C>,
-        lease: SegmentLease,
-        scope: &'a S,
-    ) -> Operation<'a, AlignedBuffer<C>, S::Error>
-    where
-        S::Error: From<Error>,
-    {
-        Box::pin(async move {
-            self.prepare(extent, buffer, lease)?
-                .read(reactor, scope)
-                .await
-        })
-    }
-
     /// Read exactly one checked extent into a pooled [`crate::buf::Buf`].
     ///
-    /// Ownership rules match [`Self::read`]: the buffer and lease stay with the
-    /// kernel until completion, and the bytes prove nothing until the caller
-    /// validates them. The buffer's length must equal the extent length and its
-    /// first byte must meet the slab's memory alignment. Unlike [`Self::read`],
-    /// dropping the returned buffer returns its storage to the owning pool.
+    /// The buffer and lease stay with the kernel until completion, even when
+    /// the waiting future is dropped. Neither a lease nor a successful read
+    /// proves initialization in this generation: append only reserves space,
+    /// and recycled bytes may come from an earlier generation or a different
+    /// cache. The caller must check integrity, authentication, and cache
+    /// identity before exposing a record. The buffer's length must equal the
+    /// extent length and its first byte must meet the slab's memory alignment.
     pub fn read_buf<'a, D: Charge, S: Scope>(
         &'a self,
         reactor: &'a Reactor<S>,
@@ -730,21 +639,29 @@ impl<C: Charge> Slab<C> {
     /// [`Segments::lease`]; it does not grant exclusive record ownership. The trusted
     /// caller must write only reserved extents it owns, never overwrite published or
     /// readable records, and publish a mapping only after the write succeeds.
-    pub fn write<'a, S: Scope>(
+    pub fn write<'a, D: Charge, S: Scope>(
         &'a self,
         reactor: &'a Reactor<S>,
         extent: Extent,
-        buffer: AlignedBuffer<C>,
+        buffer: Buf<D>,
         lease: SegmentLease,
         scope: &'a S,
-    ) -> Operation<'a, AlignedBuffer<C>, S::Error>
+    ) -> Operation<'a, Buf<D>, S::Error>
     where
         S::Error: From<Error>,
     {
         Box::pin(async move {
-            let submission = self.prepare(extent, buffer, lease)?;
+            let (file, extent) = self.locate_checked(extent, &lease, |alignment, extent| {
+                alignment.check(extent, &buffer)
+            })?;
             let fence = self.writes.acquire()?;
-            submission.write(reactor, scope, fence).await
+            let completion = reactor
+                .write_at(file, extent.offset(), buffer, (lease, fence), scope)
+                .await?;
+            if completion.bytes != extent.length() {
+                return Err(Error::Io.into());
+            }
+            Ok(completion.buffer)
         })
     }
 
@@ -756,22 +673,22 @@ impl<C: Charge> Slab<C> {
     /// sum to the extent length. Fencing, lease ownership, and the caller
     /// obligations match [`Self::write`]. A short or failed completion is an
     /// error and drops both owners after completion; success returns them.
-    pub fn write_vectored<'a, S: Scope, T: SharedWriteBuffer>(
+    pub fn write_vectored<'a, D: Charge, S: Scope, T: SharedWriteBuffer>(
         &'a self,
         reactor: &'a Reactor<S>,
         extent: Extent,
-        header: AlignedBuffer<C>,
+        header: Buf<D>,
         body: T,
         lease: SegmentLease,
         scope: &'a S,
-    ) -> Operation<'a, (AlignedBuffer<C>, T), S::Error>
+    ) -> Operation<'a, (Buf<D>, T), S::Error>
     where
         S::Error: From<Error>,
     {
         Box::pin(async move {
             let (file, extent) = {
                 let body = body.write_bytes()?;
-                let header = header.as_slice();
+                let header: &[u8] = &header;
                 self.locate_checked(extent, &lease, |alignment, extent| {
                     check_vectored(alignment, extent, header, body)
                 })?
@@ -785,35 +702,6 @@ impl<C: Charge> Slab<C> {
             }
             Ok((completion.header, completion.body))
         })
-    }
-
-    /// Reuse charged capacity in the same size class without discarding mismatches.
-    pub fn allocate(&self, length: usize, charge: C) -> Result<AlignedBuffer<C>> {
-        let alignment = self.alignment()?;
-        if length == 0
-            || length > Alignment::MAX_TRANSFER_LENGTH
-            || !length.is_multiple_of(alignment.length())
-            || !charge.covers(length)
-        {
-            return Err(Error::InvalidConfiguration);
-        }
-        let idle = self.idle_buffer.borrow_mut().take_for(length, &charge);
-        if let Some(mut buffer) = idle {
-            buffer.rebind(charge)?;
-            buffer.length = length;
-            return Ok(buffer.pooled(&self.idle_buffer));
-        }
-        let capacity = crate::buffer_capacity(length)
-            .filter(|&n| {
-                length >= crate::HUGE_PAGE_BYTES
-                    && n <= Alignment::MAX_TRANSFER_LENGTH
-                    && n.is_multiple_of(alignment.length())
-                    && charge.covers(n)
-            })
-            .unwrap_or(length);
-        let mut buffer = alignment.allocate(capacity, charge)?;
-        buffer.length = length;
-        Ok(buffer.pooled(&self.idle_buffer))
     }
 
     /// Replace file-mode backing for fault tests; device mode is rejected.
@@ -874,75 +762,6 @@ enum OpenBacking {
 struct OpenPlacement {
     file: Rc<Descriptor>,
     offset: u64,
-}
-
-/// A validated transfer owns every resource needed to keep kernel access safe.
-/// Only Slab::prepare constructs this capability, and submission consumes it.
-struct Submission<C: Charge> {
-    file: Rc<Descriptor>,
-
-    extent: Extent,
-
-    buffer: AlignedBuffer<C>,
-
-    lease: SegmentLease,
-}
-
-impl<C: Charge> Submission<C> {
-    /// Move the complete read capability into the reactor's completion ownership.
-    async fn read<S: Scope>(
-        self,
-        reactor: &Reactor<S>,
-        scope: &S,
-    ) -> std::result::Result<AlignedBuffer<C>, S::Error>
-    where
-        S::Error: From<Error>,
-    {
-        let completion = reactor
-            .read_at(
-                self.file,
-                self.extent.offset(),
-                self.buffer,
-                self.lease,
-                scope,
-            )
-            .await?;
-        Self::complete(self.extent, completion.bytes, completion.buffer)
-    }
-
-    /// Move the write capability and its counter guard into completion ownership.
-    async fn write<S: Scope>(
-        self,
-        reactor: &Reactor<S>,
-        scope: &S,
-        fence: WriteFence,
-    ) -> std::result::Result<AlignedBuffer<C>, S::Error>
-    where
-        S::Error: From<Error>,
-    {
-        let completion = reactor
-            .write_at(
-                self.file,
-                self.extent.offset(),
-                self.buffer,
-                (self.lease, fence),
-                scope,
-            )
-            .await?;
-        Self::complete(self.extent, completion.bytes, completion.buffer)
-    }
-
-    /// Return storage only after an exact-length completion; short I/O drops it.
-    fn complete<E: From<Error>>(
-        extent: Extent,
-        bytes: usize,
-        buffer: AlignedBuffer<C>,
-    ) -> std::result::Result<AlignedBuffer<C>, E> {
-        if bytes != extent.length() {
-            return Err(Error::Io.into());
-        }
-        Ok(buffer)
-    }
 }
 
 /// Worker-local write counters and fence registrations, independent of slab lifetime.
@@ -1220,6 +1039,70 @@ fn open_private_file(path: &Path) -> Result<File> {
 mod tests {
     use super::*;
     use crate::{Generation, SegmentId};
+    use racer_io::ring::IoBuffer;
+
+    /// Unpooled transfer storage at the slab's or alignment's memory unit.
+    trait Allocate {
+        fn memory(&self) -> usize;
+
+        fn allocate<C: Charge>(&self, length: usize, charge: C) -> Result<Buf<C>> {
+            if length == 0 {
+                return Err(Error::InvalidConfiguration);
+            }
+            Buf::unpooled(length, self.memory(), charge, false)
+        }
+    }
+
+    impl Allocate for Slab {
+        fn memory(&self) -> usize {
+            self.alignment().map_or(1, |alignment| alignment.memory())
+        }
+    }
+
+    impl Allocate for Alignment {
+        fn memory(&self) -> usize {
+            Alignment::memory(*self)
+        }
+    }
+
+    trait Slices {
+        fn as_slice(&self) -> &[u8];
+    }
+
+    impl<C: Charge> Slices for Buf<C> {
+        fn as_slice(&self) -> &[u8] {
+            self
+        }
+    }
+
+    impl Slab {
+        /// Resolve a transfer without submitting it.
+        fn submission(
+            &self,
+            extent: Extent,
+            buffer: &[u8],
+            lease: &SegmentLease,
+        ) -> Result<(Rc<Descriptor>, Extent)> {
+            self.locate_checked(extent, lease, |alignment, extent| {
+                alignment.check(extent, buffer)
+            })
+        }
+
+        /// [`Slab::read_buf`] under the shorter name the tests use.
+        fn read<'a, D: Charge, S: Scope>(
+            &'a self,
+            reactor: &'a Reactor<S>,
+            extent: Extent,
+            buffer: Buf<D>,
+            lease: SegmentLease,
+            scope: &'a S,
+        ) -> Operation<'a, Buf<D>, S::Error>
+        where
+            S::Error: From<Error>,
+        {
+            self.read_buf(reactor, extent, buffer, lease, scope)
+        }
+    }
 
     /// Vectored layout accepts only aligned regions that exactly fill the extent.
     #[test]
@@ -1244,38 +1127,6 @@ mod tests {
             check_vectored(alignment, extent, &bytes[..512], &bytes[..512]),
             Err(Error::InvalidConfiguration)
         );
-    }
-
-    /// Counts retained bytes independently of buffer pooling.
-    struct CountingCharge {
-        used: Rc<Cell<usize>>,
-
-        bytes: usize,
-    }
-
-    impl CountingCharge {
-        /// Admit a fixed number of bytes.
-        fn new(used: &Rc<Cell<usize>>, bytes: usize) -> Self {
-            used.set(used.get() + bytes);
-            Self {
-                used: used.clone(),
-                bytes,
-            }
-        }
-    }
-
-    impl Charge for CountingCharge {
-        /// Cover only bytes actually admitted by this guard.
-        fn covers(&self, bytes: usize) -> bool {
-            self.bytes >= bytes
-        }
-    }
-
-    impl Drop for CountingCharge {
-        /// Release accounting exactly once on destruction.
-        fn drop(&mut self) {
-            self.used.set(self.used.get() - self.bytes);
-        }
     }
 
     /// Owns and cleans up an isolated directory inside the project build tree.
@@ -1376,7 +1227,7 @@ mod tests {
             (u64::MAX, vec![0, 4096], true),
         ] {
             let mut queries = 0;
-            let result = Slab::<()>::from_devices_with_capacity(
+            let result = Slab::from_devices_with_capacity(
                 offsets
                     .into_iter()
                     .map(|offset| DevicePlacement {
@@ -1426,7 +1277,7 @@ mod tests {
                 "ioctl-blkgetsize64",
                 std::io::Error::from_raw_os_error(errno),
             );
-            let result = Slab::<()>::from_devices_with_capacity(
+            let result = Slab::from_devices_with_capacity(
                 vec![DevicePlacement {
                     file: file.clone(),
                     offset: 0,
@@ -1460,7 +1311,7 @@ mod tests {
             let file_bytes = 4 * segment_bytes;
             file.set_len(file_bytes).unwrap();
             let build = |offsets: &[u64], segment, record| {
-                Slab::<()>::from_devices(
+                Slab::from_devices(
                     offsets
                         .iter()
                         .map(|&offset| DevicePlacement {
@@ -1504,12 +1355,11 @@ mod tests {
                 };
                 for offset in [0, unit as u64, segment_bytes] {
                     assert!(
-                        Slab::<()>::from_devices(vec![placement(offset)], segment_bytes, unit, a)
-                            .is_ok()
+                        Slab::from_devices(vec![placement(offset)], segment_bytes, unit, a).is_ok()
                     );
                 }
                 assert!(
-                    Slab::<()>::from_devices(
+                    Slab::from_devices(
                         vec![
                             DevicePlacement {
                                 file: file.clone(),
@@ -1525,7 +1375,7 @@ mod tests {
                 );
                 for offset in [0, unit as u64] {
                     assert!(matches!(
-                        Slab::<()>::from_devices(
+                        Slab::from_devices(
                             vec![
                                 DevicePlacement {
                                     file: file.clone(),
@@ -1549,7 +1399,7 @@ mod tests {
                     .open(directory.0.join("device"))
                     .unwrap();
                 assert!(matches!(
-                    Slab::<()>::from_devices(
+                    Slab::from_devices(
                         vec![DevicePlacement {
                             file: Arc::new(invalid),
                             offset: 0,
@@ -1567,7 +1417,7 @@ mod tests {
                 .open(directory.0.join("device"))
                 .unwrap();
             assert!(matches!(
-                Slab::<()>::from_devices(
+                Slab::from_devices(
                     vec![DevicePlacement {
                         file: Arc::new(readonly),
                         offset: 0,
@@ -1614,7 +1464,7 @@ mod tests {
         let Some(a) = real_alignment(probe(&file)) else {
             return;
         };
-        let slab = Slab::<()>::from_devices(
+        let slab = Slab::from_devices(
             vec![
                 DevicePlacement {
                     file: file.clone(),
@@ -1727,9 +1577,8 @@ mod tests {
         let Some(a) = real_alignment(probe(&file)) else {
             return;
         };
-        let slab =
-            Slab::<()>::from_devices(vec![DevicePlacement { file, offset: 4096 }], 4096, 4096, a)
-                .unwrap();
+        let slab = Slab::from_devices(vec![DevicePlacement { file, offset: 4096 }], 4096, 4096, a)
+            .unwrap();
         let segments = Segments::new(4096);
         let _ = slab.open_configured(&segments).unwrap();
         let (lease, extent) = segments.append(4096).unwrap();
@@ -1810,7 +1659,7 @@ mod tests {
     fn real_file_is_direct_aligned_and_preallocated_without_reactor() {
         let directory = Directory::new();
         let path = directory.0.join("caller-chosen.dat");
-        let make = || Slab::<()>::new(path.clone(), 64 * 1024 * 1024, 32 * 1024 * 1024, 1024);
+        let make = || Slab::new(path.clone(), 64 * 1024 * 1024, 32 * 1024 * 1024, 1024);
         let conflicting = make();
         let slabs = make();
         assert!(!path.exists());
@@ -1865,9 +1714,6 @@ mod tests {
             assert_eq!(misaligned, 31);
         }
         drop(buffer);
-        assert_eq!(slabs.idle_bytes(), extent.length());
-        assert_eq!(slabs.reclaim_idle(), extent.length());
-        assert_eq!(slabs.idle_bytes(), 0);
         assert_eq!(conflicting.open_now(), Err(Error::Unavailable));
     }
 
@@ -1891,7 +1737,7 @@ mod tests {
         ];
         for path in &paths {
             let segments = Segments::new(4096);
-            let slab = Slab::<()>::new(path.clone(), 4096 * (crate::MAX_SEGMENTS + 1), 4096, 512);
+            let slab = Slab::new(path.clone(), 4096 * (crate::MAX_SEGMENTS + 1), 4096, 512);
             assert_eq!(
                 slab.open_configured(&segments),
                 Err(Error::InvalidConfiguration)
@@ -1914,14 +1760,14 @@ mod tests {
         let retry_capacity = segment_bytes.checked_mul(2).unwrap();
         for path in &paths {
             let segments = Segments::new(segment_bytes);
-            let slab = Slab::<()>::new(path.clone(), capacity, segment_bytes, 512);
+            let slab = Slab::new(path.clone(), capacity, segment_bytes, 512);
             assert_eq!(
                 slab.open_configured(&segments),
                 Err(Error::InvalidConfiguration)
             );
             assert!(!segments.is_configured());
             assert_eq!(slab.geometry(), Err(Error::Unavailable));
-            let retry = Slab::<()>::new(path.clone(), retry_capacity, segment_bytes, 512);
+            let retry = Slab::new(path.clone(), retry_capacity, segment_bytes, 512);
             if real_alignment(retry.open_configured(&segments)).is_none() {
                 return;
             }
@@ -1950,7 +1796,7 @@ mod tests {
             (u64::MAX, u64::MAX, 512),
         ] {
             let path = directory.0.join("missing/data");
-            let slab = Slab::<()>::new(path.clone(), capacity, segment, record);
+            let slab = Slab::new(path.clone(), capacity, segment, record);
             let segments = Segments::new(segment);
             assert_eq!(
                 slab.open_configured(&segments),
@@ -1983,7 +1829,7 @@ mod tests {
         let segments = Segments::new(segment_bytes);
         segments.configure(capacity, 2, alignment).unwrap();
         let path = directory.0.join("partial");
-        let slab = Slab::<()>::new(path.clone(), capacity, segment_bytes, 512);
+        let slab = Slab::new(path.clone(), capacity, segment_bytes, 512);
         let Some(opened_alignment) = real_alignment(slab.open_configured(&segments)) else {
             return;
         };
@@ -2002,7 +1848,7 @@ mod tests {
     fn reset_mismatched_size_recreates_grown_or_shrunk_files() {
         use std::os::unix::fs::PermissionsExt;
         let directory = Directory::new();
-        let probe = Slab::<()>::new(directory.0.join("capability-probe"), 4096, 4096, 512);
+        let probe = Slab::new(directory.0.join("capability-probe"), 4096, 4096, 512);
         if real_alignment(probe.open_now()).is_none() {
             return;
         }
@@ -2011,11 +1857,11 @@ mod tests {
             std::fs::write(&path, vec![42u8; old as usize]).unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
             // Without opt-in the stale size is still rejected and preserved.
-            let strict = Slab::<()>::new(path.clone(), new, 4096, 512);
+            let strict = Slab::new(path.clone(), new, 4096, 512);
             assert_eq!(strict.open_now(), Err(Error::InvalidConfiguration));
             assert_eq!(std::fs::metadata(&path).unwrap().len(), old);
             drop(strict);
-            let slab = Slab::<()>::new(path.clone(), new, 4096, 512).reset_mismatched_size();
+            let slab = Slab::new(path.clone(), new, 4096, 512).reset_mismatched_size();
             assert!(real_alignment(slab.open_now()).is_some());
             assert_eq!(slab.capacity_bytes(), new);
             drop(slab);
@@ -2028,7 +1874,7 @@ mod tests {
         let path = directory.0.join("same");
         std::fs::write(&path, vec![7u8; 8192]).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let slab = Slab::<()>::new(path.clone(), 8192, 4096, 512).reset_mismatched_size();
+        let slab = Slab::new(path.clone(), 8192, 4096, 512).reset_mismatched_size();
         assert!(real_alignment(slab.open_now()).is_some());
         drop(slab);
         assert!(std::fs::read(&path).unwrap().iter().all(|b| *b == 7));
@@ -2044,7 +1890,7 @@ mod tests {
             (16384, 4096, 4097),
         ] {
             assert_eq!(
-                Slab::<()>::new(path.clone(), capacity, segment, record)
+                Slab::new(path.clone(), capacity, segment, record)
                     .reset_mismatched_size()
                     .open_now(),
                 Err(Error::InvalidConfiguration)
@@ -2058,14 +1904,14 @@ mod tests {
     fn open_rejects_bad_layout_and_existing_size_without_truncating() {
         use std::os::unix::fs::PermissionsExt;
         let directory = Directory::new();
-        let probe = Slab::<()>::new(directory.0.join("capability-probe"), 4096, 4096, 512);
+        let probe = Slab::new(directory.0.join("capability-probe"), 4096, 4096, 512);
         if real_alignment(probe.open_now()).is_none() {
             return;
         }
         let path = directory.0.join("data");
         std::fs::write(&path, [42; 7]).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let slab = Slab::<()>::new(path.clone(), 4096, 4096, 512);
+        let slab = Slab::new(path.clone(), 4096, 4096, 512);
         assert_eq!(slab.open_now(), Err(Error::InvalidConfiguration));
         assert_eq!(std::fs::read(&path).unwrap(), [42; 7]);
         for (capacity, segment, record) in [
@@ -2076,19 +1922,18 @@ mod tests {
             (4096, 4096, 4097),
         ] {
             assert_eq!(
-                Slab::<()>::new(directory.0.join("invalid"), capacity, segment, record).open_now(),
+                Slab::new(directory.0.join("invalid"), capacity, segment, record).open_now(),
                 Err(Error::InvalidConfiguration)
             );
         }
         assert_eq!(slab.alignment(), Err(Error::Unavailable));
-        assert!(matches!(slab.allocate(512, ()), Err(Error::Unavailable)));
     }
 
     /// Private validation rejects wrong ranges before any runtime admission.
     #[test]
     fn submission_checks_alignment_segment_and_capacity() {
         let directory = Directory::new();
-        let slab = Slab::<()>::new(directory.0.join("data"), 8192, 4096, 512);
+        let slab = Slab::new(directory.0.join("data"), 8192, 4096, 512);
         let segments = Segments::new(4096);
         let Some(a) = real_alignment(slab.open_configured(&segments)) else {
             return;
@@ -2142,7 +1987,7 @@ mod tests {
                 self.0.fetch_add(1, Ordering::Relaxed);
             }
         }
-        let slab = Slab::<()>::new(PathBuf::new(), 4096, 4096, 512);
+        let slab = Slab::new(PathBuf::new(), 4096, 4096, 512);
         let first_write = slab.writes.acquire().unwrap();
         let last_write = slab.writes.acquire().unwrap();
         let old = Arc::new(WakeCount::default());
@@ -2198,43 +2043,6 @@ mod tests {
         assert_eq!(state.count.get(), 1);
         drop(guard);
         assert_eq!(state.count.get(), 0);
-    }
-
-    /// Validation consumes rejected resources and successful preparation retains its lease.
-    #[test]
-    fn prepared_submission_owns_resources_and_failed_binding_is_recoverable() {
-        let directory = Directory::new();
-        let slab = Slab::<CountingCharge>::new(directory.0.join("prepared"), 8192, 4096, 512);
-        let Some(alignment) = real_alignment(slab.open_now()) else {
-            return;
-        };
-        let table = Segments::new(4096);
-        table.configure(8192, 2, alignment).unwrap();
-        let (lease, extent) = table.append(4096).unwrap();
-        let used = Rc::new(Cell::new(0));
-        let buffer = slab
-            .allocate(4096, CountingCharge::new(&used, 4096))
-            .unwrap();
-        assert!(matches!(
-            slab.prepare(extent, buffer, lease),
-            Err(Error::Unavailable)
-        ));
-        assert_eq!(slab.reclaim_idle(), 4096);
-        assert_eq!(used.get(), 0);
-        assert_eq!(slab.writes_in_flight(), 0);
-        slab.configure_segments(&table).unwrap();
-        let lease = table.lease(SegmentId(0), Generation(1)).unwrap();
-        let buffer = slab
-            .allocate(4096, CountingCharge::new(&used, 4096))
-            .unwrap();
-        let submission = slab.prepare(extent, buffer, lease).unwrap();
-        table.begin_evict(SegmentId(0)).unwrap();
-        assert_eq!(table.recycle(SegmentId(0)), Err(Error::Busy));
-        drop(submission);
-        table.recycle(SegmentId(0)).unwrap();
-        assert_eq!(used.get(), 4096);
-        slab.reclaim_idle();
-        assert_eq!(used.get(), 0);
     }
 
     /// System classification preserves errno and operation without hiding failures.
@@ -2329,7 +2137,7 @@ mod tests {
                 unsafe { libc::flock(prior.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
                 0
             );
-            let slab = Slab::<()>::new(path.clone(), 8192, 4096, 512);
+            let slab = Slab::new(path.clone(), 8192, 4096, 512);
             let mut called = false;
             let result = slab.open_file_with_lock_handoff(|_| {
                 called = true;
@@ -2376,7 +2184,7 @@ mod tests {
                 unsafe { libc::flock(prior.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
                 0
             );
-            let slab = Slab::<()>::new(path.clone(), capacity, segment_bytes, 512);
+            let slab = Slab::new(path.clone(), capacity, segment_bytes, 512);
             let result = slab.open_file_with_lock_handoff(|_| {
                 prior.set_len(size).unwrap();
                 drop(prior);
@@ -2394,7 +2202,7 @@ mod tests {
                 assert_eq!(slab.alignment(), Ok(alignment));
                 assert_eq!(std::fs::metadata(&path).unwrap().len(), capacity);
                 assert_eq!(
-                    Slab::<()>::new(path, capacity, segment_bytes, 512).open_now(),
+                    Slab::new(path, capacity, segment_bytes, 512).open_now(),
                     Err(Error::Unavailable)
                 );
             }
@@ -2406,7 +2214,7 @@ mod tests {
     fn descriptor_relative_open_rejects_symlinks_and_nonregular_files() {
         use std::os::unix::fs::{PermissionsExt, symlink};
         let directory = Directory::new();
-        let make = |path| Slab::<()>::new(path, 8192, 4096, 512);
+        let make = |path| Slab::new(path, 8192, 4096, 512);
         let target = directory.0.join("target");
         std::fs::create_dir(&target).unwrap();
         let alias = directory.0.join("alias");
@@ -2462,7 +2270,7 @@ mod tests {
     #[test]
     fn binding_validates_geometry_identity_and_used_extents() {
         let directory = Directory::new();
-        let slab = Slab::<()>::new(directory.0.join("data"), 8192, 4096, 512);
+        let slab = Slab::new(directory.0.join("data"), 8192, 4096, 512);
         let table = Segments::new(4096);
         let Some(a) = real_alignment(slab.open_configured(&table)) else {
             return;
@@ -2488,7 +2296,7 @@ mod tests {
             slab.submission(Extent::new(length as u64, length).unwrap(), &buffer, &lease),
             Err(Error::Corrupt)
         ));
-        let wrong = Slab::<()>::new(directory.0.join("wrong"), 8192, 4096, 512);
+        let wrong = Slab::new(directory.0.join("wrong"), 8192, 4096, 512);
         let _ = wrong.open_now().unwrap();
         assert_eq!(
             wrong.configure_segments(&Segments::new(8192)),
@@ -2519,67 +2327,5 @@ mod tests {
         assert_eq!(table.recycle(SegmentId(0)), Err(Error::Busy));
         drop(lease);
         table.recycle(SegmentId(0)).unwrap();
-    }
-
-    /// Invalid replacement preserves idle accounting until explicit reclamation.
-    #[test]
-    fn idle_size_mismatch_releases_retained_charge_even_on_invalid_replacement() {
-        let directory = Directory::new();
-        let slab = Slab::<CountingCharge>::new(directory.0.join("data"), 8192, 4096, 512);
-        let Some(a) = real_alignment(slab.open_now()) else {
-            return;
-        };
-        let length = a.extent(0, 512).unwrap().length();
-        let used = Rc::new(Cell::new(0));
-        drop(
-            slab.allocate(length, CountingCharge::new(&used, length))
-                .unwrap(),
-        );
-        assert_eq!(slab.idle_bytes(), length);
-        assert_eq!(used.get(), length);
-        assert!(matches!(
-            slab.allocate(0, CountingCharge::new(&used, 0)),
-            Err(Error::InvalidConfiguration)
-        ));
-        assert_eq!(used.get(), length);
-        assert_eq!(slab.idle_bytes(), length);
-        assert_eq!(slab.reclaim_idle(), length);
-        assert_eq!(used.get(), 0);
-        assert_eq!(slab.idle_bytes(), 0);
-    }
-
-    #[test]
-    fn slab_reuses_large_capacity_across_exact_io_lengths() {
-        let directory = Directory::new();
-        let slab =
-            Slab::<CountingCharge>::new(directory.0.join("data"), 16 << 20, 8 << 20, 4 << 20);
-        let Some(a) = real_alignment(slab.open_now()) else {
-            return;
-        };
-        let length = a.extent(0, (2 << 20) + 1).unwrap().length();
-        let next = a.extent(0, length + 1).unwrap().length();
-        let capacity = crate::buffer_capacity(length).unwrap();
-        let used = Rc::new(Cell::new(0));
-        let mut first = slab
-            .allocate(length, CountingCharge::new(&used, capacity))
-            .unwrap();
-        let pointer = first.as_slice().as_ptr();
-        first.as_mut_slice().fill(0xa5);
-        drop(first);
-        assert_eq!(slab.idle_bytes(), capacity);
-        let mismatch = slab
-            .allocate(4 << 20, CountingCharge::new(&used, 4 << 20))
-            .unwrap();
-        assert_eq!(slab.idle_bytes(), capacity);
-        let second = slab
-            .allocate(next, CountingCharge::new(&used, capacity))
-            .unwrap();
-        assert_eq!(second.len(), next);
-        assert_eq!(second.as_slice().as_ptr(), pointer);
-        assert!(second.as_slice().iter().all(|&b| b == 0));
-        a.check(Extent::new(0, next).unwrap(), &second).unwrap();
-        drop((second, mismatch));
-        assert_eq!(slab.reclaim_idle(), capacity + (4 << 20));
-        assert_eq!(used.get(), 0);
     }
 }

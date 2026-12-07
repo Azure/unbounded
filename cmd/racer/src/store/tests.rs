@@ -25,6 +25,7 @@ use page_alloc::SegmentId;
 use page_alloc::SegmentState;
 use page_alloc::Segments;
 use page_alloc::Slab;
+use racer_io::ring::IoBuffer;
 use racer_wire::control::CacheId;
 use std::future::Future;
 use std::path::PathBuf;
@@ -283,7 +284,7 @@ mod index_pressure {
         assert!(f.store.writer.index().lookup(&second).unwrap().is_none());
         assert!(f.store.writer.is_idle());
         assert_eq!(f.admission.used(ResourceClass::DirtyCiphertext), 0);
-        f.store.writer.reclaim_idle_buffer();
+        f.pool.reclaim_idle_buffers();
         assert_eq!(f.admission.used(ResourceClass::Ciphertext), 0);
         assert!(f.enqueue(f.copy(3, 113)).is_ok());
     }
@@ -428,7 +429,7 @@ fn assert_prefetch_released(f: &Fixture) {
     assert_eq!(f.store.writer.writes_in_flight(), 0);
     assert!(f.store.writer.waiters.borrow().is_empty());
     assert_eq!(f.admission.used(ResourceClass::DirtyCiphertext), 0);
-    f.store.writer.reclaim_idle_buffer();
+    f.pool.reclaim_idle_buffers();
     assert_eq!(f.admission.used(ResourceClass::Ciphertext), 0);
 }
 
@@ -1111,6 +1112,7 @@ impl Fixture {
                 slabs,
                 admission.clone(),
                 reactor.clone(),
+                pool.clone(),
                 availability,
             )
             .with_metrics(metrics.clone()),
@@ -1766,7 +1768,8 @@ fn record_round_trip_preserves_ciphertext_zeroes_padding_and_rejects_torn_header
             .admission
             .reserve(None, ResourceClass::Ciphertext, disk.length())
             .unwrap();
-        let buffer = a.allocate(disk.length(), reserve).unwrap();
+        let buffer =
+            page_alloc::buf::Buf::unpooled(disk.length(), a.memory(), reserve, false).unwrap();
         assert_eq!(buffer.bytes().unwrap().as_ptr() as usize % a.memory(), 0);
         let mut encoded = crate::store::encode(&page, Generation(7), a, buffer).unwrap();
         let parsed = crate::store::parse(&encoded.buffer, disk).unwrap();
@@ -2054,39 +2057,6 @@ fn allocator_integration_validates_reader_charges_before_submission() {
     assert_eq!(f.admission.used(ResourceClass::DirtyCiphertext), 0);
 }
 
-#[test]
-fn allocator_integration_reclaims_idle_charge_before_writer_admission_retry() {
-    let env = racer_io::Env::host();
-    let f = Fixture::new(&env);
-    let _ = futures::executor::block_on(f.store.open()).unwrap();
-    let page = f.copy(1, 64);
-    let cache = &page.metadata.version.object.cache;
-    let slab = f.store.writer.slabs();
-    let length = crate::store::record_length(&page, slab.alignment().unwrap()).unwrap();
-    let charge = f
-        .admission
-        .reserve(Some(cache), ResourceClass::Ciphertext, length)
-        .unwrap();
-    drop(slab.allocate(length, charge).unwrap());
-    assert_eq!(slab.idle_bytes(), length);
-    let pressure = f
-        .admission
-        .reserve(
-            None,
-            ResourceClass::Ciphertext,
-            f.admission.limit(ResourceClass::Ciphertext)
-                - f.admission.used(ResourceClass::Ciphertext),
-        )
-        .unwrap();
-    f.enqueue(page).unwrap();
-    assert_eq!(slab.idle_bytes(), 0);
-    assert_eq!(f.store.writer.pending_count(), 1);
-    assert_eq!(f.store.writer.discard_unsubmitted(), 1);
-    drop(pressure);
-    assert_eq!(f.admission.used(ResourceClass::Ciphertext), 0);
-    assert_eq!(f.admission.used(ResourceClass::DirtyCiphertext), 0);
-}
-
 fn segment_images(f: &Fixture) -> Vec<(SegmentId, Generation, SegmentState, u64)> {
     f.segments
         .snapshot()
@@ -2122,6 +2092,7 @@ fn index_capacity_rejection_preserves_segments_and_releases_all_charges_without_
         f.store.writer.slabs().clone(),
         f.admission.clone(),
         f.reactor.clone(),
+        f.pool.clone(),
         crate::test_support::availability(&env),
     ));
     let index = f.store.writer.index();
@@ -2176,7 +2147,7 @@ fn index_capacity_rejection_preserves_segments_and_releases_all_charges_without_
     assert_eq!(f.store.writer.writes_in_flight(), 0);
     assert_eq!(f.reactor.in_flight(), 0);
     assert_eq!(f.admission.used(ResourceClass::DirtyCiphertext), 0);
-    f.store.writer.reclaim_idle_buffer();
+    f.pool.reclaim_idle_buffers();
     assert_eq!(f.admission.used(ResourceClass::Ciphertext), 0);
 
     assert!(matches!(f.enqueue(f.copy(4, 64)), Err(Error::Overloaded)));
@@ -2247,7 +2218,7 @@ fn real_writer_rechecks_index_capacity_and_replaces_same_page_when_full() {
     assert_eq!(f.store.writer.writes_in_flight(), 0);
     assert_eq!(f.reactor.in_flight(), 0);
     assert_eq!(f.admission.used(ResourceClass::DirtyCiphertext), 0);
-    f.store.writer.reclaim_idle_buffer();
+    f.pool.reclaim_idle_buffers();
     assert_eq!(f.admission.used(ResourceClass::Ciphertext), 0);
 
     f.enqueue(f.copy(1, 64)).unwrap();
@@ -2305,7 +2276,7 @@ fn real_writer_rechecks_index_capacity_and_replaces_same_page_when_full() {
     assert!(f.store.writer.is_idle());
     assert_eq!(f.reactor.in_flight(), 0);
     assert_eq!(f.admission.used(ResourceClass::DirtyCiphertext), 0);
-    f.store.writer.reclaim_idle_buffer();
+    f.pool.reclaim_idle_buffers();
     assert_eq!(f.admission.used(ResourceClass::Ciphertext), 0);
 }
 
@@ -2439,17 +2410,16 @@ fn real_direct_slab_roundtrip_checkpoint_and_corruption_miss() {
         .unwrap()
         .unwrap()
         .location;
-    let damaged = f
-        .store
-        .writer
-        .slabs()
-        .allocate(
+    let mut damaged = f
+        .pool
+        .disk_buffer(
             location.extent.length(),
             f.admission
                 .reserve(None, ResourceClass::Ciphertext, location.extent.length())
                 .unwrap(),
         )
         .unwrap();
+    damaged.fill(0);
     let lease = f.store.writer.lease(&location).unwrap();
     let _ = drive(
         &f.reactor,
@@ -2496,10 +2466,8 @@ fn other_format_version_and_unknown_cipher_records_are_cache_misses() {
             .unwrap()
             .location;
         let staging = f
-            .store
-            .writer
-            .slabs()
-            .allocate(
+            .pool
+            .disk_buffer(
                 location.extent.length(),
                 f.admission
                     .reserve(None, ResourceClass::Ciphertext, location.extent.length())
@@ -2512,7 +2480,7 @@ fn other_format_version_and_unknown_cipher_records_are_cache_misses() {
             f.store
                 .writer
                 .slabs()
-                .read(&f.reactor, location.extent, staging, lease, &request),
+                .read_buf(&f.reactor, location.extent, staging, lease, &request),
         )
         .unwrap();
         let bytes = stored.bytes_mut().unwrap();
@@ -2574,10 +2542,8 @@ fn stored_payload_and_tag_corruption_reach_the_reader_for_tag_check() {
             .unwrap()
             .location;
         let staging = f
-            .store
-            .writer
-            .slabs()
-            .allocate(
+            .pool
+            .disk_buffer(
                 location.extent.length(),
                 f.admission
                     .reserve(None, ResourceClass::Ciphertext, location.extent.length())
@@ -2590,7 +2556,7 @@ fn stored_payload_and_tag_corruption_reach_the_reader_for_tag_check() {
             f.store
                 .writer
                 .slabs()
-                .read(&f.reactor, location.extent, staging, lease, &request),
+                .read_buf(&f.reactor, location.extent, staging, lease, &request),
         )
         .unwrap();
         let parsed = super::parse(&stored, location.extent).unwrap();
@@ -2658,7 +2624,7 @@ fn abandoned_write_retains_kernel_lease_and_cannot_publish() {
         f.reactor.poll_budgeted(32).unwrap();
         assert!(Instant::now() < deadline);
     }
-    f.store.writer.reclaim_idle_buffer();
+    f.pool.reclaim_idle_buffers();
     assert_eq!(f.admission.used(ResourceClass::Ciphertext), 0);
     assert!(f.store.writer.is_idle());
     assert!(f.store.writer.index().lookup(&id).unwrap().is_none());
@@ -3033,7 +2999,7 @@ fn incremental_ciphertext_reclamation_preserves_submitted_fence_and_remaining_qu
 }
 
 #[test]
-fn disk_read_reclaims_exact_staging_and_decode_charges_without_flushing_queue() {
+fn disk_read_reclaims_exact_staging_and_decode_charges_from_one_queued_write() {
     let env = racer_io::Env::host();
     let f = Fixture::new(&env);
     let _ = futures::executor::block_on(f.store.open()).unwrap();
@@ -3054,9 +3020,7 @@ fn disk_read_reclaims_exact_staging_and_decode_charges_without_flushing_queue() 
         .extent
         .length();
     f.enqueue(f.copy(2, 64)).unwrap();
-    let last = f.copy(3, 64);
-    let last_id = last.ciphertext.envelope().page.clone();
-    f.enqueue(last).unwrap();
+    f.enqueue(f.copy(3, 64)).unwrap();
     let _pressure = f
         .admission
         .reserve(
@@ -3108,9 +3072,10 @@ fn disk_read_reclaims_exact_staging_and_decode_charges_without_flushing_queue() 
     .unwrap();
     assert_eq!(*allocations.borrow(), [disk_bytes]);
     assert_eq!(read.ciphertext.bytes(), &[1; 80]);
-    assert_eq!(f.store.writer.discarded_count(), 0);
-    assert_eq!(f.store.writer.queued_count(), 2);
-    assert!(f.store.writer.copy_only(&last_id).unwrap().is_some());
+    // Idle staging holds no ciphertext charge, so the deficit is covered by
+    // discarding exactly one queued write.
+    assert_eq!(f.store.writer.discarded_count(), 1);
+    assert_eq!(f.store.writer.queued_count(), 1);
 }
 
 #[test]
@@ -3132,7 +3097,7 @@ fn unreclaimable_segment_pressure_discards_copies_without_fatal_progress_error()
     assert_eq!(f.store.writer.discarded_count(), 2);
     assert!(f.store.writer.is_idle());
     assert_eq!(f.admission.used(ResourceClass::DirtyCiphertext), 0);
-    f.store.writer.reclaim_idle_buffer();
+    f.pool.reclaim_idle_buffers();
     assert_eq!(f.admission.used(ResourceClass::Ciphertext), 0);
     assert!(segments.recycle(SegmentId(0)).is_err());
     drop((first, second));
@@ -3493,15 +3458,17 @@ mod records {
         admission: &flow_control::Quotas<AdmissionPolicy>,
         alignment: Alignment,
         length: usize,
-    ) -> AlignedBuffer<flow_control::Charge<AdmissionPolicy>> {
-        alignment
-            .allocate(
-                length,
-                admission
-                    .reserve(None, ResourceClass::Ciphertext, length)
-                    .unwrap(),
-            )
-            .unwrap()
+    ) -> page_alloc::buf::Buf<flow_control::Charge<AdmissionPolicy>> {
+        let capacity = length.next_multiple_of(alignment.memory().max(page_alloc::buf::GRANULE));
+        page_alloc::buf::Buf::unpooled(
+            length,
+            alignment.memory(),
+            admission
+                .reserve(None, ResourceClass::Ciphertext, capacity)
+                .unwrap(),
+            false,
+        )
+        .unwrap()
     }
 
     fn unhex(hex: &str) -> Vec<u8> {
@@ -3750,7 +3717,7 @@ mod records {
     }
 
     #[test]
-    fn geometry_failures_release_owned_and_retained_charges() {
+    fn geometry_failures_release_owned_charges() {
         let admission = admission();
         let page = page(&admission, 3, 0, "cache", "v1");
         let baseline = admission.used(ResourceClass::Ciphertext);
@@ -3774,11 +3741,6 @@ mod records {
         ] {
             let mut staging = buffer(&admission, normal, length);
             staging.bytes_mut().unwrap().fill(0xa5);
-            staging.retain(std::rc::Rc::new(
-                admission
-                    .reserve(None, ResourceClass::Ciphertext, 17)
-                    .unwrap(),
-            ));
             assert_eq!(
                 encode_at(&page, Generation(1), alignment, offset, staging).err(),
                 Some(expected)
@@ -5435,7 +5397,7 @@ fn unaligned_page_persists_through_copy_fallback_with_full_staging() {
     let alignment = f.store.writer.slabs().alignment().unwrap();
     let page = f.copy(9, 4096);
     assert!(zero_copy_body(&page, alignment).unwrap().is_none());
-    let full = staging_capacity(record_length(&page, alignment).unwrap()).unwrap();
+    let full = record_length(&page, alignment).unwrap();
     assert_eq!(staging_bytes(&page, alignment).unwrap(), full);
     let id = page.ciphertext.envelope().page.clone();
     assert_eq!(enqueue_staging(&f, page.clone()), full);
@@ -5499,7 +5461,7 @@ fn zero_copy_write_failure_releases_charges_and_does_not_publish() {
         assert_eq!(f.metrics.count(crate::telemetry::Event::DiskPublication), 0);
         assert_eq!(f.metrics.count(crate::telemetry::Event::PersistZeroCopy), 1);
         assert_eq!(f.admission.used(ResourceClass::DirtyCiphertext), 0);
-        f.store.writer.slabs().reclaim_idle();
+        f.pool.reclaim_idle_buffers();
         assert_eq!(f.admission.used(ResourceClass::Ciphertext), page_charge);
         assert_eq!(page.ciphertext.disk_body(alignment).unwrap(), &before[..]);
     }

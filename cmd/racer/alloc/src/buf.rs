@@ -36,23 +36,20 @@
 //! time of a class follows the cost of faulting in its capacity, so large
 //! buffers are kept longer than small ones. [`Pool::shed`] cools idle storage
 //! at once, and [`Pressure::Critical`] refuses returns.
-//! Disk reads should land in pooled buffers taken from the worker's pool so a
-//! hit reuses storage instead of mapping and unmapping a fresh page.
+//! Disk reads and disk write staging take pooled buffers from the worker's
+//! pool so I/O reuses storage instead of mapping and unmapping a fresh page.
 //!
 //! # Replaced types
 //!
-//! Every type in the left column except `AlignedBuffer` and the slab pool,
-//! which still back disk write staging, has been removed.
-//!
 //! | Old | New |
 //! |---|---|
-//! | `AlignedBuffer<C>`, slab `BufferPool`, `Slab::allocate` free lists (except disk write staging) | [`Buf<C>`] from [`Pool::take`] |
+//! | `AlignedBuffer<C>`, slab `BufferPool`, `Slab::allocate` free lists | [`Buf<C>`] from [`Pool::take`] |
 //! | `FrozenBuffer<C>` | `Arc<Buf<C>>` |
 //! | `WorkerBufferPool`, `SharedPool`, `DetachedBuffer`, `give_back` | [`Pool`] with its cross-thread return queues; a `Buf` is already `Send` |
 //! | flow `Recycler`/`Buffers`, `Charge::buffer`, `Charge::recycle`, `PoolDemand` sizing | [`Pool::take`] with the request's charge; [`Pool::maintain`] and [`Pool::shed`] for sizing |
 //! | `PoolCharge`, `AlignedBody`, `ChargedBytes`, `ChargedBuffer` (flow and `src`) | [`Buf<Charge<P>>`]; the charge rides in the buffer |
 //! | per-allocation `Charge::requires_wipe` | the `wipe` flag at [`Pool::take`] |
-//! | recycler bytes, shared budget | one [`PoolAccount`] class for idle bytes; idle write staging buffers (slab pool) still keep their primary admission charge |
+//! | recycler bytes, shared budget | one [`PoolAccount`] class for idle bytes |
 //!
 //! Wiring changes expected in `src`: `memory.rs` (`rehome` takes a pooled
 //! `Buf` at device alignment with padded capacity instead of copying twice),

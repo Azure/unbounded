@@ -511,6 +511,7 @@ impl ReadWorker {
             slabs.clone(),
             admission.clone(),
             reactor.clone(),
+            buffers.clone(),
             availability.clone(),
         ));
         let clock = Rc::new(SegmentClock::new(index.clone(), segments.clone(), 1));
@@ -976,10 +977,7 @@ pub(crate) mod security {
 }
 
 /// Bind a file-mode slab to `env`'s simulated world, if it has one.
-pub(crate) fn simulated_slab<C: page_alloc::Charge>(
-    slab: page_alloc::Slab<C>,
-    env: &racer_io::Env,
-) -> page_alloc::Slab<C> {
+pub(crate) fn simulated_slab(slab: page_alloc::Slab, env: &racer_io::Env) -> page_alloc::Slab {
     if let Some(sim) = env.sim_os() {
         slab.simulate_in(sim.clone());
     }

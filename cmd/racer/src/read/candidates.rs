@@ -2817,6 +2817,7 @@ pub(super) mod tests {
                 )),
                 admission.clone(),
                 reactor.clone(),
+                buffers.clone(),
                 availability,
             ));
             let retention = writer.retention();

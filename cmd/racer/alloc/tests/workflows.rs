@@ -1,5 +1,6 @@
 //! Public allocator workflows across restart, cancellation, accounting, and real I/O.
 
+use page_alloc::buf::Buf;
 use page_alloc::{Alignment, DevicePlacement, Error, Generation, SegmentId, Segments, Slab};
 use page_alloc::{Charge, SegmentState};
 use racer_io::scoped::Reactor;
@@ -15,6 +16,44 @@ use std::{
     sync::Arc,
     task::{Context, Poll, Waker},
 };
+
+/// Unpooled transfer storage at the slab's or alignment's memory unit.
+trait Allocate {
+    fn memory(&self) -> usize;
+
+    fn allocate<C: Charge>(&self, length: usize, charge: C) -> page_alloc::Result<Buf<C>> {
+        if length == 0 {
+            return Err(Error::InvalidConfiguration);
+        }
+        Buf::unpooled(length, self.memory(), charge, false)
+    }
+}
+
+impl Allocate for Slab {
+    fn memory(&self) -> usize {
+        self.alignment().map_or(1, |alignment| alignment.memory())
+    }
+}
+
+impl Allocate for Alignment {
+    fn memory(&self) -> usize {
+        Alignment::memory(*self)
+    }
+}
+
+trait Slices {
+    fn as_slice(&self) -> &[u8];
+    fn as_mut_slice(&mut self) -> &mut [u8];
+}
+
+impl<C: Charge> Slices for Buf<C> {
+    fn as_slice(&self) -> &[u8] {
+        self
+    }
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        self
+    }
+}
 
 /// Distinguishes allocator validation errors from runtime completion failures.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,7 +149,7 @@ fn reopen_snapshot_reads_old_record_and_appends_without_overwriting_it() {
     let simulation = racer_io::sim::SimOs::new();
     let env = racer_io::Env::sim(&simulation, racer_io::WorkerCtx::host());
     let reactor = Reactor::<TestScope>::new(16, &env);
-    let make_slab = || slab_new::<()>(&env, "/alloc-workflows/restart".into(), 16384, 8192, 1024);
+    let make_slab = || slab_new(&env, "/alloc-workflows/restart".into(), 16384, 8192, 1024);
     let slab = make_slab();
     let segments = Segments::new(slab.segment_bytes());
     let alignment = slab.open_configured(&segments).unwrap();
@@ -187,7 +226,7 @@ fn reopen_snapshot_reads_old_record_and_appends_without_overwriting_it() {
     segments.validate(id, generation, &extent).unwrap();
     let buffer = drive(
         &reactor,
-        slab.read(
+        slab.read_buf(
             &reactor,
             extent,
             slab.allocate(padded, ()).unwrap(),
@@ -215,7 +254,7 @@ fn reopen_snapshot_reads_old_record_and_appends_without_overwriting_it() {
     );
     let buffer = drive(
         &reactor,
-        slab.read(
+        slab.read_buf(
             &reactor,
             extent,
             slab.allocate(padded, ()).unwrap(),
@@ -230,152 +269,13 @@ fn reopen_snapshot_reads_old_record_and_appends_without_overwriting_it() {
     assert_eq!(reactor.in_flight(), 0);
 }
 
-/// Public pooling enforces admission, zeroization, exact-size reuse, and bounded retention.
-#[test]
-fn buffer_pool_keeps_only_zeroed_accounted_storage_and_rejects_undercharging() {
-    let simulation = racer_io::sim::SimOs::new();
-    let env = racer_io::Env::sim(&simulation, racer_io::WorkerCtx::host());
-    let slab = slab_new(&env, "/alloc-workflows/pool".into(), 8192, 4096, 1024);
-    let segments = Segments::new(slab.segment_bytes());
-    let alignment = slab.open_configured(&segments).unwrap();
-    let size = alignment.extent(0, 31).unwrap().length();
-    let live = Rc::new(Cell::new(0));
-    let charge = |bytes| CountingCharge::new(&live, bytes);
-    let mut buffer = slab.allocate(size, charge(size)).unwrap();
-    assert_eq!(buffer.len(), size);
-    assert!(!buffer.is_empty());
-    let pointer = buffer.bytes().unwrap().as_ptr();
-    assert_eq!(pointer as usize % alignment.memory(), 0);
-    assert!(buffer.bytes().unwrap().iter().all(|b| *b == 0));
-    buffer.bytes_mut().unwrap().fill(42);
-    let retained = Rc::new(charge(17));
-    let weak = Rc::downgrade(&retained);
-    buffer.retain(retained);
-    assert_eq!(live.get(), size + 17);
-    drop(buffer);
-    assert!(weak.upgrade().is_none());
-    assert_eq!(live.get(), size);
-    assert_eq!(slab.idle_bytes(), size);
-
-    // Denied admission must release its charge without consuming the idle buffer.
-    assert!(matches!(
-        slab.allocate(size, charge(size - 1)),
-        Err(Error::InvalidConfiguration)
-    ));
-    assert_eq!(live.get(), size);
-    assert_eq!(slab.idle_bytes(), size);
-    let reused = slab.allocate(size, charge(size)).unwrap();
-    assert_eq!(reused.bytes().unwrap().as_ptr(), pointer);
-    assert!(reused.bytes().unwrap().iter().all(|b| *b == 0));
-    assert_eq!(live.get(), size);
-    assert_eq!(slab.idle_bytes(), 0);
-    assert_eq!(slab.reclaim_idle(), 0);
-
-    // Independent buffers remain pooled, including mismatched capacities.
-    let overflow = slab.allocate(size, charge(size)).unwrap();
-    assert_eq!(live.get(), size * 2);
-    drop(reused);
-    drop(overflow);
-    assert_eq!(slab.idle_bytes(), size * 2);
-    assert_eq!(live.get(), size * 2);
-    let larger = slab.allocate(size * 2, charge(size * 2)).unwrap();
-    assert_eq!(larger.len(), size * 2);
-    assert_eq!(live.get(), size * 4);
-    // Returns within the idle budget are kept until maintenance trims them.
-    drop(larger);
-    assert_eq!(slab.idle_bytes(), size * 4);
-    assert_eq!(live.get(), size * 4);
-    let stats = slab.idle_pool_stats();
-    assert_eq!((stats.entries, stats.in_use), (3, 0));
-    assert_eq!(slab.reclaim_idle(), size * 4);
-    assert_eq!(slab.reclaim_idle(), 0);
-    assert_eq!(live.get(), 0);
-
-    let outstanding = slab.allocate(size, charge(size)).unwrap();
-    drop(slab.allocate(size, charge(size)).unwrap());
-    assert_eq!(live.get(), size * 2);
-    assert_eq!(slab.idle_bytes(), size);
-    drop(slab);
-    assert_eq!(live.get(), size);
-    assert!(outstanding.as_slice().iter().all(|b| *b == 0));
-    drop(outstanding);
-    assert_eq!(live.get(), 0);
-}
-
-/// Demand maintenance keeps a recent burst for the hold time, then releases it
-/// and its accounting, and pressure keeps returns out of the pool.
-#[test]
-fn idle_pool_adapts_to_demand_and_pressure() {
-    let simulation = racer_io::sim::SimOs::new();
-    let env = racer_io::Env::sim(&simulation, racer_io::WorkerCtx::host());
-    let slab = slab_new(&env, "/alloc-workflows/demand".into(), 8192, 4096, 1024);
-    let segments = Segments::new(slab.segment_bytes());
-    let alignment = slab.open_configured(&segments).unwrap();
-    let size = alignment.extent(0, 31).unwrap().length();
-    let live = Rc::new(Cell::new(0));
-    let charge = |bytes| CountingCharge::new(&live, bytes);
-    let tick = page_alloc::SAMPLE_PERIOD;
-    let mut now = std::time::Instant::now();
-    assert_eq!(slab.maintain_idle(now), 0);
-
-    // Four concurrent buffers miss, and every return is kept for reuse.
-    let burst = |slab: &Slab<CountingCharge>| {
-        let held: Vec<_> = (0..4)
-            .map(|_| slab.allocate(size, charge(size)).unwrap())
-            .collect();
-        drop(held);
-    };
-    burst(&slab);
-    let stats = slab.idle_pool_stats();
-    assert_eq!((stats.entries, stats.misses, stats.rejects), (4, 4, 0));
-    assert_eq!(stats.in_use, 0);
-    now += tick;
-    assert_eq!(slab.maintain_idle(now), 0);
-    assert!(slab.idle_pool_stats().target >= 4 * size);
-    burst(&slab);
-    let stats = slab.idle_pool_stats();
-    assert_eq!((stats.entries, stats.hits, stats.misses), (4, 4, 4));
-
-    // The burst is held for the hold time, then released with its accounting.
-    let hold = slab.idle_pool_stats().hold;
-    assert_eq!(hold, page_alloc::MIN_HOLD);
-    let mut released = 0;
-    let quiet = now;
-    while now - quiet < hold / 2 {
-        now += tick;
-        released += slab.maintain_idle(now);
-    }
-    assert_eq!(released, 0);
-    for _ in 0..100 {
-        now += tick;
-        released += slab.maintain_idle(now);
-    }
-    assert_eq!(released, size * 4);
-    assert_eq!(slab.idle_pool_stats().entries, 0);
-    assert_eq!(live.get(), 0);
-    assert_eq!(slab.idle_pool_stats().trimmed, 4);
-
-    burst(&slab);
-    slab.set_idle_pressure(page_alloc::Pressure::Critical);
-    now += tick;
-    assert_eq!(slab.maintain_idle(now), size * 4);
-    assert_eq!(live.get(), 0);
-    drop(slab.allocate(size, charge(size)).unwrap());
-    assert_eq!(slab.idle_bytes(), 0);
-    assert!(slab.idle_pool_stats().constrained);
-    slab.set_idle_pressure(page_alloc::Pressure::Normal);
-    drop(slab.allocate(size, charge(size)).unwrap());
-    assert_eq!(slab.idle_bytes(), size);
-    assert!(!slab.idle_pool_stats().constrained);
-}
-
 /// Bound submissions reject foreign identity and bytes beyond the captured prefix.
 #[test]
 fn bound_io_rejects_foreign_tables_and_ranges_appended_after_lease_acquisition() {
     let simulation = racer_io::sim::SimOs::new();
     let env = racer_io::Env::sim(&simulation, racer_io::WorkerCtx::host());
     let reactor = Reactor::<TestScope>::new(16, &env);
-    let slab = slab_new::<()>(&env, "/alloc-workflows/bound".into(), 16384, 8192, 512);
+    let slab = slab_new(&env, "/alloc-workflows/bound".into(), 16384, 8192, 512);
     let segments = Segments::new(slab.segment_bytes());
     let alignment = slab.open_configured(&segments).unwrap();
     let other = Segments::from_geometry(segments.geometry().unwrap()).unwrap();
@@ -391,7 +291,7 @@ fn bound_io_rejects_foreign_tables_and_ranges_appended_after_lease_acquisition()
         let operation = if write {
             slab.write(&reactor, extent, buffer, foreign, &TestScope)
         } else {
-            slab.read(&reactor, extent, buffer, foreign, &TestScope)
+            slab.read_buf(&reactor, extent, buffer, foreign, &TestScope)
         };
         assert!(matches!(
             drive(&reactor, operation),
@@ -411,7 +311,7 @@ fn bound_io_rejects_foreign_tables_and_ranges_appended_after_lease_acquisition()
         let operation = if write {
             slab.write(&reactor, second, buffer, lease, &TestScope)
         } else {
-            slab.read(&reactor, second, buffer, lease, &TestScope)
+            slab.read_buf(&reactor, second, buffer, lease, &TestScope)
         };
         assert!(matches!(
             drive(&reactor, operation),
@@ -437,7 +337,7 @@ fn bound_io_rejects_foreign_tables_and_ranges_appended_after_lease_acquisition()
     );
     let untouched = drive(
         &reactor,
-        slab.read(
+        slab.read_buf(
             &reactor,
             first,
             slab.allocate(size, ()).unwrap(),
@@ -450,7 +350,7 @@ fn bound_io_rejects_foreign_tables_and_ranges_appended_after_lease_acquisition()
     drop(untouched);
     let written = drive(
         &reactor,
-        slab.read(
+        slab.read_buf(
             &reactor,
             second,
             slab.allocate(size, ()).unwrap(),
@@ -472,7 +372,7 @@ fn restore_waits_for_freeze_guard_and_abandoned_write_completion_independently()
         simulation.set_cancel_first(cancel_first);
         let env = racer_io::Env::sim(&simulation, racer_io::WorkerCtx::host());
         let reactor = Reactor::<TestScope>::new(16, &env);
-        let slab = slab_new::<()>(&env, "/alloc-workflows/freeze".into(), 8192, 4096, 512);
+        let slab = slab_new(&env, "/alloc-workflows/freeze".into(), 8192, 4096, 512);
         let segments = Segments::new(slab.segment_bytes());
         let alignment = slab.open_configured(&segments).unwrap();
         let size = alignment.extent(0, 31).unwrap().length();
@@ -514,7 +414,7 @@ fn restore_waits_for_freeze_guard_and_abandoned_write_completion_independently()
 }
 
 /// Build and bind a deterministic simulated slab with two segments.
-fn setup<C: Charge>(env: &racer_io::Env) -> (Slab<C>, Segments) {
+fn setup(env: &racer_io::Env) -> (Slab, Segments) {
     let slab = slab_new(env, PathBuf::from("/virtual/slab.dat"), 8192, 4096, 512);
     let segments = Segments::new(4096);
     let _ = slab.open_configured(&segments).unwrap();
@@ -526,7 +426,7 @@ fn setup<C: Charge>(env: &racer_io::Env) -> (Slab<C>, Segments) {
 fn roundtrip_short_io_and_runtime_errors() {
     let sim = racer_io::sim::SimOs::new();
     let env = racer_io::Env::sim(&sim, racer_io::WorkerCtx::host());
-    let (slab, segments) = setup::<()>(&env);
+    let (slab, segments) = setup(&env);
     let reactor = Reactor::<TestScope>::new(16, &env);
     let (lease, extent) = segments.append(4096).unwrap();
     let mut buffer = slab.allocate(extent.length(), ()).unwrap();
@@ -539,7 +439,7 @@ fn roundtrip_short_io_and_runtime_errors() {
     assert_eq!(slab.writes_in_flight(), 0);
     drop(buffer);
     let read = || {
-        slab.read(
+        slab.read_buf(
             &reactor,
             extent,
             slab.allocate(extent.length(), ()).unwrap(),
@@ -592,7 +492,7 @@ fn abandoned_write_retains_lease_charges_and_counter_until_completion() {
         let sim = racer_io::sim::SimOs::new();
         sim.set_cancel_first(cancel_first);
         let env = racer_io::Env::sim(&sim, racer_io::WorkerCtx::host());
-        let (slab, segments) = setup::<CountingCharge>(&env);
+        let (slab, segments) = setup(&env);
         let reactor = Reactor::<TestScope>::new(16, &env);
         let used = Rc::new(Cell::new(0));
         let (lease, extent) = segments.append(4096).unwrap();
@@ -600,9 +500,6 @@ fn abandoned_write_retains_lease_charges_and_counter_until_completion() {
             .allocate(4096, CountingCharge::new(&used, 4096))
             .unwrap();
         buffer.as_mut_slice().fill(42);
-        let extra = Rc::new(CountingCharge::new(&used, 512));
-        let weak = Rc::downgrade(&extra);
-        buffer.retain(extra);
         sim.inject("write", Fault::HoldCompletion(8)).unwrap();
         let mut op = slab.write(&reactor, extent, buffer, lease, &TestScope);
         assert!(poll(&mut op).is_pending());
@@ -610,10 +507,7 @@ fn abandoned_write_retains_lease_charges_and_counter_until_completion() {
         reactor.poll_budgeted(1).unwrap();
         drop(op);
         assert_eq!(slab.writes_in_flight(), 1);
-        assert_eq!(slab.idle_bytes(), 0);
-        assert_eq!(slab.reclaim_idle(), 0);
-        assert!(weak.upgrade().is_some());
-        assert_eq!(used.get(), 4608);
+        assert_eq!(used.get(), 4096);
         segments.begin_evict(SegmentId(0)).unwrap();
         assert_eq!(segments.recycle(SegmentId(0)), Err(Error::Busy));
         let mut fence = slab.fence_writes();
@@ -621,15 +515,6 @@ fn abandoned_write_retains_lease_charges_and_counter_until_completion() {
         drive(&reactor, fence).unwrap();
         assert_eq!(slab.writes_in_flight(), 0);
         assert_eq!(reactor.in_flight(), 0);
-        assert!(weak.upgrade().is_none());
-        assert_eq!(used.get(), 4096);
-        assert_eq!(slab.idle_bytes(), 4096);
-        let reused = slab
-            .allocate(4096, CountingCharge::new(&used, 4096))
-            .unwrap();
-        assert!(reused.as_slice().iter().all(|b| *b == 0));
-        drop(reused);
-        assert_eq!(slab.reclaim_idle(), 4096);
         assert_eq!(used.get(), 0);
         segments.recycle(SegmentId(0)).unwrap();
     }
@@ -640,7 +525,7 @@ fn abandoned_write_retains_lease_charges_and_counter_until_completion() {
 fn abandoned_read_and_unpolled_write_release_at_the_correct_fence() {
     let sim = racer_io::sim::SimOs::new();
     let env = racer_io::Env::sim(&sim, racer_io::WorkerCtx::host());
-    let (slab, segments) = setup::<()>(&env);
+    let (slab, segments) = setup(&env);
     let reactor = Reactor::<TestScope>::new(16, &env);
     let (lease, extent) = segments.append(4096).unwrap();
     let op = slab.write(
@@ -671,7 +556,7 @@ fn abandoned_read_and_unpolled_write_release_at_the_correct_fence() {
         .unwrap(),
     );
     sim.inject("read", Fault::HoldCompletion(8)).unwrap();
-    let mut op = slab.read(
+    let mut op = slab.read_buf(
         &reactor,
         extent,
         slab.allocate(4096, ()).unwrap(),
@@ -681,8 +566,6 @@ fn abandoned_read_and_unpolled_write_release_at_the_correct_fence() {
     assert!(poll(&mut op).is_pending());
     reactor.poll_budgeted(1).unwrap();
     drop(op);
-    assert_eq!(slab.idle_bytes(), 0);
-    assert_eq!(slab.reclaim_idle(), 0);
     segments.begin_evict(SegmentId(0)).unwrap();
     assert_eq!(segments.recycle(SegmentId(0)), Err(Error::Busy));
     drive(&reactor, reactor.drain()).unwrap();
@@ -696,14 +579,14 @@ fn abandoned_read_and_unpolled_write_release_at_the_correct_fence() {
 fn simulation_open_lock_size_and_faults() {
     let sim = racer_io::sim::SimOs::new();
     let env = racer_io::Env::sim(&sim, racer_io::WorkerCtx::host());
-    let (slab, _) = setup::<()>(&env);
-    let conflicting = slab_new::<()>(&env, PathBuf::from("/virtual/slab.dat"), 8192, 4096, 512);
+    let (slab, _) = setup(&env);
+    let conflicting = slab_new(&env, PathBuf::from("/virtual/slab.dat"), 8192, 4096, 512);
     assert_eq!(conflicting.open_now(), Err(Error::Unavailable));
     assert_eq!(slab.open_now(), slab.alignment());
     drop(slab);
     let _ = conflicting.open_now().unwrap();
     drop(conflicting);
-    let wrong_size = slab_new::<()>(&env, PathBuf::from("/virtual/slab.dat"), 16384, 4096, 512);
+    let wrong_size = slab_new(&env, PathBuf::from("/virtual/slab.dat"), 16384, 4096, 512);
     assert_eq!(wrong_size.open_now(), Err(Error::InvalidConfiguration));
     sim.inject("open", Fault::Errno(libc::EOPNOTSUPP)).unwrap();
     assert_eq!(wrong_size.open_now(), Err(Error::Unsupported));
@@ -730,12 +613,12 @@ fn replacement_hooks_are_fallible_and_refuse_live_writes() {
         )
         .unwrap()
     };
-    let unopened = slab_new::<()>(&env, PathBuf::from("/unopened"), 8192, 4096, 512);
+    let unopened = slab_new(&env, PathBuf::from("/unopened"), 8192, 4096, 512);
     assert_eq!(
         unopened.replace_descriptor_for_test(replacement()),
         Err(Error::Unavailable)
     );
-    let (slab, segments) = setup::<()>(&env);
+    let (slab, segments) = setup(&env);
     let reactor = Reactor::<TestScope>::new(16, &env);
     let (lease, extent) = segments.append(4096).unwrap();
     sim.inject("write", Fault::HoldCompletion(8)).unwrap();
@@ -903,7 +786,7 @@ fn io_uring_roundtrip_and_completion_fence() {
         return;
     };
     let (_, segment_bytes) = device_placement_sizes(alignment);
-    let slab = slab_new::<()>(
+    let slab = slab_new(
         &racer_io::Env::host(),
         directory.0.join("uring.dat"),
         2 * segment_bytes,
@@ -929,7 +812,7 @@ fn io_uring_roundtrip_and_completion_fence() {
     assert_eq!(poll(&mut fence), Poll::Ready(Ok(())));
     let buffer = drive_real(
         &reactor,
-        slab.read(
+        slab.read_buf(
             &reactor,
             extent,
             slab.allocate(extent.length(), ()).unwrap(),
@@ -1054,7 +937,7 @@ fn device_placements_route_real_io_and_reject_short_reads() {
             Arc::new(file)
         })
         .collect();
-    let slab = Slab::<()>::from_devices(
+    let slab = Slab::from_devices(
         vec![
             DevicePlacement {
                 file: files[0].clone(),
@@ -1099,7 +982,7 @@ fn device_placements_route_real_io_and_reject_short_reads() {
             );
             let read = drive_real(
                 &reactor,
-                slab.read(
+                slab.read_buf(
                     &reactor,
                     extent,
                     slab.allocate(half_bytes, ()).unwrap(),
@@ -1138,7 +1021,7 @@ fn device_placements_route_real_io_and_reject_short_reads() {
     }
     // External truncation violates the startup contract but must still fail closed.
     files[1].set_len(segment_bytes).unwrap();
-    let read = slab.read(
+    let read = slab.read_buf(
         &reactor,
         page_alloc::Extent::new(segment_bytes, segment_bytes as usize).unwrap(),
         slab.allocate(segment_bytes as usize, ()).unwrap(),
@@ -1163,7 +1046,7 @@ fn unbound_and_failed_binding_reject_reads_and_writes_before_reactor_admission()
     let (_, segment_bytes) = device_placement_sizes(alignment);
     let failures = ["unbound", "wrong-geometry", "frozen-table"].as_slice();
     for &failure in failures {
-        let slab = slab_new::<()>(
+        let slab = slab_new(
             &racer_io::Env::host(),
             directory.0.join(failure),
             2 * segment_bytes,
@@ -1192,7 +1075,7 @@ fn unbound_and_failed_binding_reject_reads_and_writes_before_reactor_admission()
         let (lease, extent) = correct.append(segment_bytes as usize).unwrap();
         let buffer = slab.allocate(extent.length(), ()).unwrap();
         let reactor = Reactor::<TestScope>::new(16, &racer_io::Env::host());
-        let mut read = slab.read(&reactor, extent, buffer, lease, &TestScope);
+        let mut read = slab.read_buf(&reactor, extent, buffer, lease, &TestScope);
         assert!(matches!(
             poll(&mut read),
             Poll::Ready(Err(TestError::Alloc(Error::Unavailable)))
@@ -1225,7 +1108,7 @@ fn partial_table_reclamation_changes_authority_without_erasing_storage() {
     let simulation = racer_io::sim::SimOs::new();
     let env = racer_io::Env::sim(&simulation, racer_io::WorkerCtx::host());
     let reactor = Reactor::<TestScope>::new(16, &env);
-    let slab = slab_new::<()>(&env, "/alloc-workflows/partial".into(), 16384, 4096, 512);
+    let slab = slab_new(&env, "/alloc-workflows/partial".into(), 16384, 4096, 512);
     let alignment = slab.open_now().unwrap();
     let physical = slab.geometry().unwrap();
     let partial = page_alloc::SegmentGeometry::new(16384, 4096, 2, alignment).unwrap();
@@ -1287,7 +1170,7 @@ fn partial_table_reclamation_changes_authority_without_erasing_storage() {
     // Existing completion authority still reads bytes after caller index removal.
     let buffer = drive(
         &reactor,
-        slab.read(
+        slab.read_buf(
             &reactor,
             extent,
             slab.allocate(4096, ()).unwrap(),
@@ -1324,7 +1207,7 @@ fn partial_table_reclamation_changes_authority_without_erasing_storage() {
     );
     let buffer = drive(
         &reactor,
-        slab.read(
+        slab.read_buf(
             &reactor,
             replacement_extent,
             slab.allocate(4096, ()).unwrap(),
@@ -1351,7 +1234,7 @@ fn partial_table_reclamation_changes_authority_without_erasing_storage() {
 }
 
 /// Shared body with arbitrary bytes, for exercising vectored validation.
-struct SharedBody(Rc<page_alloc::AlignedBuffer<()>>, std::ops::Range<usize>);
+struct SharedBody(Rc<page_alloc::buf::Buf<()>>, std::ops::Range<usize>);
 
 // SAFETY: the Rc keeps the immutable allocation alive and unmoved; no alias
 // mutates it while the body is owned by a write.
@@ -1366,7 +1249,7 @@ unsafe impl racer_io::ring::SharedWriteBuffer for SharedBody {
 fn vectored_write_roundtrip_validation_and_faults() {
     let sim = racer_io::sim::SimOs::new();
     let env = racer_io::Env::sim(&sim, racer_io::WorkerCtx::host());
-    let slab = slab_new::<()>(
+    let slab = slab_new(
         &env,
         PathBuf::from("/virtual/vectored.dat"),
         65536,
@@ -1407,7 +1290,7 @@ fn vectored_write_roundtrip_validation_and_faults() {
     assert_eq!(slab.writes_in_flight(), 0);
     let read = drive(
         &reactor,
-        slab.read(
+        slab.read_buf(
             &reactor,
             extent,
             slab.allocate(total, ()).unwrap(),
@@ -1503,13 +1386,13 @@ fn vectored_write_roundtrip_validation_and_faults() {
 }
 
 /// Construct a file-mode slab in `env`'s simulated OS, if any.
-fn slab_new<C: page_alloc::Charge>(
+fn slab_new(
     env: &racer_io::Env,
     path: std::path::PathBuf,
     capacity_bytes: u64,
     segment_bytes: u64,
     max_record_bytes: usize,
-) -> Slab<C> {
+) -> Slab {
     let slab = Slab::new(path, capacity_bytes, segment_bytes, max_record_bytes);
     if let Some(sim) = env.sim_os() {
         slab.simulate_in(sim.clone());

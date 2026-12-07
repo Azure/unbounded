@@ -1819,7 +1819,7 @@ impl WorkerApplication {
                 slabs.clone(),
                 runtime.admission.clone(),
                 runtime.reactor.clone(),
-                buffers,
+                buffers.clone(),
             )
             .with_metrics(metrics.clone()),
         );
@@ -1830,6 +1830,7 @@ impl WorkerApplication {
                 slabs,
                 runtime.admission.clone(),
                 runtime.reactor.clone(),
+                buffers,
                 availability,
             )
             .with_metrics(metrics.clone())
@@ -2031,10 +2032,9 @@ impl WorkerApplication {
         Ok(())
     }
 
-    /// Advance demand sizing of the idle staging and aligned pools.
-    /// Each pool is O(1) until its observation window elapses.
+    /// Advance demand sizing of the idle buffer pool. O(1) until its
+    /// observation window elapses.
     fn maintain_pools(&self, now: std::time::Instant) {
-        self.store.writer.maintain_staging(now);
         // Under memory pressure, expire idle cache entries first so their
         // buffers reach the pools before those decay. At Normal, entries stay
         // until reservation, headroom, or pressure reclaim needs their space.
@@ -2096,7 +2096,6 @@ impl WorkerApplication {
         if transition.reclaim {
             if actions.reclaim_idle_buffers {
                 self.memory.buffers().reclaim_idle_buffers();
-                self.store.writer.reclaim_idle_buffer();
                 self.maintain_pools(now);
             }
             if actions.clear_idle_connections {
@@ -2139,11 +2138,10 @@ impl WorkerApplication {
         sample_ciphertext_holders(&self.runtime.admission, &self.memory, &self.store.writer);
     }
 
-    /// Publish this worker's staging and page buffer pools and, on the sampling worker, the
+    /// Publish this worker's buffer pool and, on the sampling worker, the
     /// process memory sample at most once per second.
     fn observe_memory(&mut self, now: std::time::Instant) {
         let metrics = &self.telemetry.metrics;
-        metrics.observe_staging_pool(self.worker, self.store.writer.staging_pool_stats());
         metrics.observe_buffer_pool(self.worker, self.memory.buffers().pool_stats());
         if !self.pressure.samples_memory || now < self.pressure.next_memory_sample {
             return;
@@ -2161,14 +2159,7 @@ impl WorkerApplication {
 
     /// Set the memory pressure every idle pool sizes for.
     pub(crate) fn set_pool_pressure(&self, pressure: page_alloc::Pressure) {
-        self.store.writer.set_staging_pressure(pressure);
         self.memory.buffers().set_idle_pressure(pressure);
-    }
-
-    /// Idle statistics of the staging slab pool.
-    #[cfg(test)]
-    pub(crate) fn staging_pool_stats(&self) -> flow_control::PoolStats {
-        self.store.writer.staging_pool_stats()
     }
 
     /// Idle and trimming counters of this worker's buffer pool.

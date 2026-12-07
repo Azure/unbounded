@@ -11,9 +11,10 @@
 //! consecutive seeds from `DST_START_SEED` (default zero). Tune with `DST_STEPS`.
 //! A failure prints the case, step, and operation.
 
+use page_alloc::buf::Buf;
 use page_alloc::{
-    AlignedBuffer, Alignment, Charge, Error, Extent, FreezeGuard, Generation, SegmentId,
-    SegmentLease, SegmentSnapshot, SegmentState, Segments, Slab,
+    Alignment, Charge, Error, Extent, FreezeGuard, Generation, SegmentId, SegmentLease,
+    SegmentSnapshot, SegmentState, Segments, Slab,
 };
 use racer_io::scoped::Reactor;
 use racer_io::sim::{Fault, SimOs};
@@ -32,6 +33,48 @@ use std::{
     },
     task::{Context, Poll, Wake, Waker},
 };
+
+/// Unpooled transfer storage checked against the slab's or alignment's units.
+trait Allocate {
+    fn units(&self) -> Alignment;
+
+    fn allocate<C: Charge>(&self, length: usize, charge: C) -> page_alloc::Result<Buf<C>> {
+        let units = self.units();
+        if length == 0
+            || length > Alignment::MAX_TRANSFER_LENGTH
+            || !length.is_multiple_of(units.length())
+        {
+            return Err(Error::InvalidConfiguration);
+        }
+        Buf::unpooled(length, units.memory(), charge, false)
+    }
+}
+
+impl Allocate for Slab {
+    fn units(&self) -> Alignment {
+        self.alignment().unwrap()
+    }
+}
+
+impl Allocate for Alignment {
+    fn units(&self) -> Alignment {
+        *self
+    }
+}
+
+trait Slices {
+    fn as_slice(&self) -> &[u8];
+    fn as_mut_slice(&mut self) -> &mut [u8];
+}
+
+impl<C: Charge> Slices for Buf<C> {
+    fn as_slice(&self) -> &[u8] {
+        self
+    }
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        self
+    }
+}
 
 const PAGE: u64 = 4096;
 const SEGMENT: u64 = 2 * PAGE;
@@ -306,7 +349,6 @@ enum Op {
     Recycle(u8),
     Buffer(u8),
     DropBuffer(u8),
-    ReclaimIdle,
     Quiesce,
     Recover,
 }
@@ -513,7 +555,7 @@ struct World {
 
 /// One table incarnation over the shared simulated file.
 struct Table {
-    slab: Slab<Counted>,
+    slab: Slab,
 
     segments: Rc<Segments>,
 
@@ -553,7 +595,7 @@ struct Pending<'t> {
 
     retained_read: bool,
 
-    operation: Operation<'t, AlignedBuffer<Counted>, TestError>,
+    operation: Operation<'t, Buf<Counted>, TestError>,
 }
 
 thread_local! {
@@ -1029,7 +1071,7 @@ struct Phase<'t, 'w> {
 
     leases: Vec<SegmentLease>,
 
-    buffers: Vec<AlignedBuffer<Counted>>,
+    buffers: Vec<Buf<Counted>>,
 
     frozen: Option<FreezeGuard>,
 
@@ -1093,7 +1135,6 @@ impl<'t, 'w> Phase<'t, 'w> {
         let before = self.snap();
         let a = self.t.slab.alignment().unwrap();
         let charge = self.w.charge.get();
-        let idle = self.t.slab.idle_bytes();
         match kind {
             0 => {
                 for length in [0, PAGE as usize - 1, SEGMENT as usize + PAGE as usize] {
@@ -1223,7 +1264,7 @@ impl<'t, 'w> Phase<'t, 'w> {
                 );
                 assert!(other.snapshot().is_empty());
                 assert!(!other.is_configured());
-                let huge = slab_new::<Counted>(
+                let huge = slab_new(
                     self.sim,
                     "/dst/huge".into(),
                     SEGMENT * (page_alloc::MAX_SEGMENTS + 1),
@@ -1236,7 +1277,7 @@ impl<'t, 'w> Phase<'t, 'w> {
                 );
             }
             6 => {
-                let slab = slab_new::<Counted>(
+                let slab = slab_new(
                     self.sim,
                     "/dst/config".into(),
                     CAPACITY,
@@ -1269,7 +1310,7 @@ impl<'t, 'w> Phase<'t, 'w> {
             }
             7 => {
                 {
-                    let slab = slab_new::<Counted>(
+                    let slab = slab_new(
                         self.sim,
                         "/dst/size".into(),
                         CAPACITY,
@@ -1278,7 +1319,7 @@ impl<'t, 'w> Phase<'t, 'w> {
                     );
                     let _ = slab.open_now().unwrap();
                 }
-                let slab = slab_new::<Counted>(
+                let slab = slab_new(
                     self.sim,
                     "/dst/size".into(),
                     CAPACITY + SEGMENT,
@@ -1288,22 +1329,9 @@ impl<'t, 'w> Phase<'t, 'w> {
                 assert_eq!(slab.open_now(), Err(Error::InvalidConfiguration));
             }
             _ => {
-                let charge = RebindCharge {
-                    remaining: Cell::new(usize::MAX),
-                };
-                let slab = slab_new::<RebindCharge>(
-                    self.sim,
-                    "/dst/rebind-pool".into(),
-                    CAPACITY,
-                    SEGMENT,
-                    PAGE as usize,
-                );
-                let _ = slab.open_now().unwrap();
-                drop(slab.allocate(PAGE as usize, charge).unwrap());
-                let idle = slab.idle_bytes();
-                assert_eq!(idle, PAGE as usize);
+                // A charge that cannot cover the capacity is rejected.
                 assert_eq!(
-                    slab.allocate(
+                    a.allocate(
                         PAGE as usize,
                         RebindCharge {
                             remaining: Cell::new(0)
@@ -1312,21 +1340,7 @@ impl<'t, 'w> Phase<'t, 'w> {
                     .err(),
                     Some(Error::InvalidConfiguration)
                 );
-                assert_eq!(slab.idle_bytes(), idle);
-                assert_eq!(
-                    slab.allocate(
-                        PAGE as usize,
-                        RebindCharge {
-                            remaining: Cell::new(1)
-                        }
-                    )
-                    .err(),
-                    Some(Error::InvalidConfiguration)
-                );
-                // A charge that cannot cover the idle capacity is rejected before
-                // the idle owner is taken, so pooled storage stays available.
-                assert_eq!(slab.idle_bytes(), idle);
-                let buffer = slab
+                let buffer = a
                     .allocate(
                         PAGE as usize,
                         RebindCharge {
@@ -1339,7 +1353,6 @@ impl<'t, 'w> Phase<'t, 'w> {
         }
         assert_eq!(self.snap(), before);
         assert_eq!(self.w.charge.get(), charge);
-        assert_eq!(self.t.slab.idle_bytes(), idle);
         self.w.coverage.invalid[kind] += 1;
     }
 
@@ -1531,11 +1544,6 @@ impl<'t, 'w> Phase<'t, 'w> {
                     buffer.as_mut_slice().fill(0xa5);
                 }
             }
-            Op::ReclaimIdle => {
-                let idle = self.t.slab.idle_bytes();
-                assert_eq!(self.t.slab.reclaim_idle(), idle);
-                assert_eq!(self.t.slab.idle_bytes(), 0);
-            }
             Op::Quiesce => self.quiesce(),
             Op::Recover => unreachable!("recover ends a phase"),
         }
@@ -1658,7 +1666,7 @@ impl<'t, 'w> Phase<'t, 'w> {
         record: usize,
         write: bool,
         fault: Option<FaultKind>,
-        operation: Operation<'t, AlignedBuffer<Counted>, TestError>,
+        operation: Operation<'t, Buf<Counted>, TestError>,
     ) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
@@ -1749,7 +1757,7 @@ impl<'t, 'w> Phase<'t, 'w> {
     fn complete(
         &mut self,
         pending: &Pending<'t>,
-        result: std::result::Result<AlignedBuffer<Counted>, TestError>,
+        result: std::result::Result<Buf<Counted>, TestError>,
     ) {
         let record = pending.record;
         let seg = self.w.records[record].seg;
@@ -1873,7 +1881,7 @@ impl<'t, 'w> Phase<'t, 'w> {
         let operation = self
             .t
             .slab
-            .read(&self.t.reactor, r.extent, buffer, lease, &SCOPE);
+            .read_buf(&self.t.reactor, r.extent, buffer, lease, &SCOPE);
         self.push(record, false, fault, operation)
     }
 
@@ -2197,8 +2205,8 @@ impl<'t, 'w> Phase<'t, 'w> {
             self.poll_fence(0);
         }
         self.maybe_held = false;
-        let live: usize = self.buffers.iter().map(AlignedBuffer::len).sum();
-        assert_eq!(self.w.charge.get(), live + self.t.slab.idle_bytes());
+        let live: usize = self.buffers.iter().map(|buffer| buffer.len()).sum();
+        assert_eq!(self.w.charge.get(), live);
     }
 
     /// Restore a recovery image into this fresh table.
@@ -2253,7 +2261,6 @@ impl<'t, 'w> Phase<'t, 'w> {
                 assert!(leased.is_err(), "superseded record {i} leases");
             }
         }
-        assert!(self.w.charge.get() >= self.t.slab.idle_bytes());
     }
 }
 
@@ -2434,8 +2441,7 @@ fn generate(seed: u64, steps: usize) -> (bool, Vec<Op>) {
             87..=88 => Op::Freeze,
             89..=93 => Op::Thaw,
             94 => Op::Buffer(rng.byte(2)),
-            95 => Op::DropBuffer(rng.byte(4)),
-            96 => Op::ReclaimIdle,
+            95..=96 => Op::DropBuffer(rng.byte(4)),
             97..=98 => Op::Quiesce,
             99 => Op::Recover,
             100..=109 => Op::GeometryStep {
@@ -3023,13 +3029,13 @@ fn restore_cross_product() {
 }
 
 /// Construct a file-mode slab in the given simulated world.
-fn slab_new<C: page_alloc::Charge>(
+fn slab_new(
     sim: &SimOs,
     path: std::path::PathBuf,
     capacity_bytes: u64,
     segment_bytes: u64,
     max_record_bytes: usize,
-) -> Slab<C> {
+) -> Slab {
     let slab = Slab::new(path, capacity_bytes, segment_bytes, max_record_bytes);
     slab.simulate_in(sim.clone());
     slab

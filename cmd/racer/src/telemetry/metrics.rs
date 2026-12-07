@@ -49,9 +49,6 @@ pub struct Metrics {
 
 /// Memory telemetry shared by every worker's handle, behind one pointer.
 struct MemoryShards {
-    staging:
-        crate::telemetry::primitives::SnapshotShards<Option<(WorkerId, flow_control::PoolStats)>>,
-
     // Each worker's page buffer pool (ciphertext, disk reads, plaintext).
     buffers:
         crate::telemetry::primitives::SnapshotShards<Option<(WorkerId, flow_control::PoolStats)>>,
@@ -128,18 +125,6 @@ fn pool_series(
     ]
 }
 
-/// Whether `family` tracks the series `suffix`: the staging pool has no size
-/// classes and frees what it trims instead of keeping it cold.
-fn pool_tracks(family: &str, suffix: &str) -> bool {
-    !matches!(
-        (family, suffix),
-        (
-            "staging_pool",
-            "unpooled_total" | "cold_bytes" | "cold_hits_total"
-        )
-    )
-}
-
 /// Write node-wide sums as `racer_{family}_*` and only retained bytes per
 /// worker as `racer_worker_{family}_bytes{worker="N"}`. Per-worker breakdowns of
 /// every series would not fit the bounded diagnostic response on large nodes.
@@ -158,9 +143,6 @@ fn write_pools(
         }
     }
     for ((suffix, kind, _), total) in pool_series(&Default::default()).into_iter().zip(totals) {
-        if !pool_tracks(family, suffix) {
-            continue;
-        }
         writeln!(
             out,
             "# TYPE racer_{family}_{suffix} {kind}\nracer_{family}_{suffix} {total}"
@@ -733,13 +715,6 @@ impl Metrics {
         .write_labeled(out, "classification", ["nonowned", "owned"], classes)
     }
 
-    /// Replace this worker's slab staging pool statistics from its health tick.
-    pub(crate) fn observe_staging_pool(&self, worker: WorkerId, stats: flow_control::PoolStats) {
-        self.memory
-            .staging
-            .replace(self.shard, Some((worker, stats)));
-    }
-
     /// Replace this worker's page buffer pool statistics from its health tick.
     pub(crate) fn observe_buffer_pool(&self, worker: WorkerId, stats: flow_control::PoolStats) {
         self.memory
@@ -804,7 +779,7 @@ impl Metrics {
         Ok(())
     }
 
-    /// Write node-wide admission for every class, plus staging pools.
+    /// Write node-wide admission for every class, plus the buffer pools.
     fn write_worker_pools(&self, out: &mut impl Write) -> std::fmt::Result {
         let installed: Vec<_> = self
             .admission
@@ -830,8 +805,6 @@ impl Metrics {
                 }
             }
         }
-        let staging: Vec<_> = self.memory.staging.snapshots().flatten().collect();
-        write_pools(out, "staging_pool", &staging)?;
         let buffers: Vec<_> = self.memory.buffers.snapshots().flatten().collect();
         write_pools(out, "buffer_pool", &buffers)
     }
@@ -892,7 +865,6 @@ impl Metrics {
         let retention = crate::telemetry::primitives::SnapshotShards::new(count);
         let disks = crate::telemetry::primitives::SnapshotShards::new(count);
         let memory = Arc::new(MemoryShards {
-            staging: crate::telemetry::primitives::SnapshotShards::new(count),
             buffers: crate::telemetry::primitives::SnapshotShards::new(count),
             process: crate::telemetry::primitives::SnapshotShards::new(1),
         });
@@ -1657,7 +1629,7 @@ mod tests {
             // Nothing installed: no admission, pool, or process memory series.
             for absent in [
                 "racer_admission_used",
-                "racer_staging_pool_entries",
+                "racer_buffer_pool_entries",
                 "racer_process_resident_bytes",
             ] {
                 assert!(!output.contains(absent), "{absent}");
@@ -1691,8 +1663,6 @@ mod tests {
                 unpooled: counter + 4,
                 ..Default::default()
             };
-            metrics[0].observe_staging_pool(WorkerId(3), staging(2, 4096, 5));
-            metrics[1].observe_staging_pool(WorkerId(4), staging(1, 1024, 10));
             metrics[0].observe_buffer_pool(WorkerId(3), staging(0, 8192, 100));
             metrics[1].observe_buffer_pool(WorkerId(4), staging(0, 4096, 200));
             output.clear();
@@ -1708,18 +1678,6 @@ mod tests {
                     "racer_admission_limit{{class=\"plaintext\"}} {}\n",
                     sum(ResourceClass::Plaintext)
                 ),
-                "# TYPE racer_staging_pool_entries gauge\nracer_staging_pool_entries 3\n"
-                    .to_string(),
-                "racer_staging_pool_bytes 5120\n".to_string(),
-                "racer_staging_pool_target 6\n".to_string(),
-                "# TYPE racer_staging_pool_hits_total counter\nracer_staging_pool_hits_total 15\n"
-                    .to_string(),
-                "racer_staging_pool_misses_total 17\n".to_string(),
-                "racer_staging_pool_rejects_total 19\n".to_string(),
-                "racer_staging_pool_trimmed_total 21\n".to_string(),
-                "# TYPE racer_worker_staging_pool_bytes gauge\n".to_string(),
-                "racer_worker_staging_pool_bytes{worker=\"3\"} 4096\n".to_string(),
-                "racer_worker_staging_pool_bytes{worker=\"4\"} 1024\n".to_string(),
                 "racer_buffer_pool_bytes 12288\n".to_string(),
                 "racer_buffer_pool_entries 0\n".to_string(),
                 "racer_buffer_pool_in_use_bytes 14\n".to_string(),
@@ -1736,9 +1694,7 @@ mod tests {
                 assert!(output.contains(&expected), "missing {expected:?}");
             }
             assert!(!output.contains("recycler"));
-            // Series a family does not track are not exported.
-            assert!(!output.contains("racer_staging_pool_unpooled_total"));
-            assert!(!output.contains("racer_staging_pool_cold"));
+            assert!(!output.contains("racer_staging_pool"));
             assert_eq!(
                 output
                     .lines()

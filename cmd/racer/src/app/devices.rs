@@ -369,19 +369,19 @@ fn validate_guards(
     mut read: impl FnMut(&mut [u8], u64) -> io::Result<usize>,
 ) -> io::Result<()> {
     guarded_capacity(bytes, GUARD_BYTES, alignment).map_err(io::Error::other)?;
-    let mut buffer = alignment
-        .allocate(GUARD_BYTES as usize, ())
-        .map_err(io::Error::other)?;
+    let mut buffer =
+        page_alloc::buf::Buf::unpooled(GUARD_BYTES as usize, alignment.memory(), (), false)
+            .map_err(io::Error::other)?;
     for offset in [0, bytes - GUARD_BYTES] {
-        buffer.as_mut_slice().fill(0xff);
-        let n = read(buffer.as_mut_slice(), offset)?;
+        buffer.fill(0xff);
+        let n = read(&mut buffer, offset)?;
         if n != GUARD_BYTES as usize {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "short guard read",
             ));
         }
-        if buffer.as_slice().iter().any(|b| *b != 0) {
+        if buffer.iter().any(|b| *b != 0) {
             return Err(io::Error::other("nonzero device guard"));
         }
     }

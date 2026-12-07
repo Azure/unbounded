@@ -258,6 +258,7 @@ impl SubscriptionFixture {
             slabs.clone(),
             admission.clone(),
             reactor.clone(),
+            buffers.clone(),
             availability.clone(),
         ));
         // Building the eviction clock binds hold accounting to the segments.
