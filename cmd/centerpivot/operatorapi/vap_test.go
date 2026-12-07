@@ -212,6 +212,16 @@ func TestNodePolicy(t *testing.T) {
 			name: "a label", before: node(info), after: node(info),
 			changeMetadata: func(metadata map[string]any) { metadata["labels"] = map[string]any{"kubernetes.io/arch": "arm64"} },
 		},
+		{
+			name: "a finalizer", before: node(info), after: node(info),
+			changeMetadata: func(metadata map[string]any) { metadata["finalizers"] = []any{"example.com/keep"} },
+		},
+		{
+			name: "an owner reference", before: node(info), after: node(info),
+			changeMetadata: func(metadata map[string]any) {
+				metadata["ownerReferences"] = []any{map[string]any{"apiVersion": "v1", "kind": "ConfigMap", "name": "owner", "uid": "1"}}
+			},
+		},
 		{name: "anyone else", user: "system:node:acl-1", before: node(info), after: node(withRequest("anything")), wantAdmitted: true},
 	}
 	for _, tt := range tests {
@@ -248,6 +258,10 @@ func TestMachinePolicy(t *testing.T) {
 	assert.True(t, admits(t, policy, serviceUser, "", before, machine(map[string]any{"owner": "machina", StateAnnotation: "{}"}, "acl")))
 	assert.False(t, admits(t, policy, serviceUser, "", before, machine(map[string]any{"owner": "centerpivot"}, "acl")))
 	assert.False(t, admits(t, policy, serviceUser, "", before, machine(map[string]any{"owner": "machina"}, "ubuntu")))
+
+	finalized := machine(map[string]any{"owner": "machina"}, "acl")
+	finalized["metadata"].(map[string]any)["finalizers"] = []any{"example.com/keep"} //nolint:errcheck
+	assert.False(t, admits(t, policy, serviceUser, "", before, finalized), "a finalizer")
 }
 
 func TestNodeInfoPolicy(t *testing.T) {
@@ -261,6 +275,10 @@ func TestNodeInfoPolicy(t *testing.T) {
 	assert.False(t, admits(t, policy, nodeInfoUser, "acl-2", before, withInfo), "another Node")
 	assert.False(t, admits(t, policy, nodeInfoUser, "acl-1", before, node(map[string]any{"other": "y"})), "another annotation")
 	assert.False(t, admits(t, policy, nodeInfoUser, "acl-1", before, node(map[string]any{"other": "x"}, updating("NoSchedule"))), "a taint")
+
+	finalized := node(map[string]any{"other": "x", names.AgentInfoAnnotation: "{}"})
+	finalized["metadata"].(map[string]any)["finalizers"] = []any{"example.com/keep"} //nolint:errcheck
+	assert.False(t, admits(t, policy, nodeInfoUser, "acl-1", before, finalized), "a finalizer")
 }
 
 func TestMachineStateProtection(t *testing.T) {

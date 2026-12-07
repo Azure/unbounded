@@ -34,6 +34,10 @@ spec:
     - expression: "object.metadata.?labels.orValue({}) == oldObject.metadata.?labels.orValue({})"
       message: "centerpivot may not change a Node's labels"
     - expression: >-
+        object.metadata.?finalizers.orValue([]) == oldObject.metadata.?finalizers.orValue([]) &&
+        object.metadata.?ownerReferences.orValue([]) == oldObject.metadata.?ownerReferences.orValue([])
+      message: "centerpivot may not change a Node's finalizers or owner references"
+    - expression: >-
         object.spec.all(k, k == 'taints' || (k in oldObject.spec && object.spec[k] == oldObject.spec[k])) &&
         oldObject.spec.all(k, k == 'taints' || (k in object.spec && oldObject.spec[k] == object.spec[k])) &&
         object.spec.?taints.orValue([]).filter(t, t.key != 'centerpivot.unbounded-cloud.io/updating') ==
@@ -91,6 +95,10 @@ spec:
         object.?status.orValue({}) == oldObject.?status.orValue({}) &&
         object.metadata.?labels.orValue({}) == oldObject.metadata.?labels.orValue({})
       message: "centerpivot may not change a Machine's spec, status, or labels"
+    - expression: >-
+        object.metadata.?finalizers.orValue([]) == oldObject.metadata.?finalizers.orValue([]) &&
+        object.metadata.?ownerReferences.orValue([]) == oldObject.metadata.?ownerReferences.orValue([])
+      message: "centerpivot may not change a Machine's finalizers or owner references"
     - expression: >-
         object.metadata.?annotations.orValue({}).all(k, k == 'centerpivot.unbounded-cloud.io/state' ||
           (k in oldObject.metadata.?annotations.orValue({}) && object.metadata.annotations[k] == oldObject.metadata.annotations[k])) &&
@@ -178,6 +186,10 @@ spec:
         object.status == oldObject.status &&
         object.metadata.?labels.orValue({}) == oldObject.metadata.?labels.orValue({})
       message: "centerpivot-node-info may not change a Node's spec, status, or labels"
+    - expression: >-
+        object.metadata.?finalizers.orValue([]) == oldObject.metadata.?finalizers.orValue([]) &&
+        object.metadata.?ownerReferences.orValue([]) == oldObject.metadata.?ownerReferences.orValue([])
+      message: "centerpivot-node-info may not change a Node's finalizers or owner references"
     - expression: >-
         object.metadata.?annotations.orValue({}).all(k, k == 'centerpivot.unbounded-cloud.io/agent-info' ||
           (k in oldObject.metadata.?annotations.orValue({}) && object.metadata.annotations[k] == oldObject.metadata.annotations[k])) &&
