@@ -265,13 +265,19 @@ pub struct AzureNode {
 impl AzureNode {
     /// Token endpoints come from configuration, and the trust bundle is
     /// loaded now (see [`transport::TrustRoots`]): call this at node
-    /// assembly, never on a worker reactor. Nothing touches the network until
-    /// a cache needs it.
-    pub fn new(settings: &crate::config::OriginSettings) -> Self {
-        Self::with_trust(
+    /// assembly, never on a worker reactor. Starts the node-wide token
+    /// refresher. Nothing touches the network until a cache needs a token.
+    pub fn new(
+        settings: &crate::config::OriginSettings,
+        limits: &crate::config::Limits,
+        ctx: racer_io::WorkerCtx,
+    ) -> Self {
+        let node = Self::with_trust(
             settings,
             transport::TrustRoots::load(settings.trust_bundle.clone()),
-        )
+        );
+        node.tokens.start_refresher(limits.clone(), ctx);
+        node
     }
 
     /// Default settings with no trust roots and no file I/O; HTTPS origins

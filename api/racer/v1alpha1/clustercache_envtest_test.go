@@ -150,12 +150,12 @@ func TestEnvtestClusterCacheOriginValidation(t *testing.T) {
 			o["azure"] = map[string]any{"containerURL": "https://" + strings.Repeat("a", 310) + "/models"}
 		})}, "containerURL"},
 		"empty credential": {map[string]any{"origin": azureCredential(map[string]any{})}, "exactly one of default or workloadIdentity is required"},
-		"two credentials":  {map[string]any{"origin": azureCredential(map[string]any{"default": map[string]any{}, "workloadIdentity": map[string]any{"clientID": testClientID}})}, "exactly one of default or workloadIdentity is required"},
+		"two credentials":  {map[string]any{"origin": azureCredential(map[string]any{"default": map[string]any{}, "workloadIdentity": map[string]any{"clientID": testClientID, "tenantID": testClientID}})}, "exactly one of default or workloadIdentity is required"},
 		"http default": {map[string]any{"origin": withOrigin(func(o map[string]any) {
 			o["azure"] = map[string]any{"containerURL": "http://account/models", "credential": map[string]any{"default": map[string]any{}}}
 		})}, "containerURL must use https"},
 		"http workload": {map[string]any{"origin": withOrigin(func(o map[string]any) {
-			o["azure"] = map[string]any{"containerURL": "http://account/models", "credential": map[string]any{"workloadIdentity": map[string]any{"clientID": testClientID}}}
+			o["azure"] = map[string]any{"containerURL": "http://account/models", "credential": map[string]any{"workloadIdentity": map[string]any{"clientID": testClientID, "tenantID": testClientID}}}
 		})}, "containerURL must use https"},
 		"bad default client":      {map[string]any{"origin": azureCredential(map[string]any{"default": map[string]any{"clientID": "not-a-uuid"}})}, "clientID"},
 		"named secretRef":         {map[string]any{"origin": azureCredential(map[string]any{"default": map[string]any{"secretRef": map[string]any{"name": "azure"}}})}, "secretRef is no longer supported; use clientID or workloadIdentity"},

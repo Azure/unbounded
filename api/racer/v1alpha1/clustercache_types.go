@@ -243,11 +243,9 @@ type AzureWorkloadIdentityCredential struct {
 	// +kubebuilder:validation:Pattern=`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`
 	ClientID string `json:"clientID"`
 
-	// TenantID is the identity's Microsoft Entra tenant. When unset, it is
-	// discovered from the storage account's bearer challenge.
+	// TenantID is the identity's Microsoft Entra tenant.
 	// +kubebuilder:validation:Pattern=`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`
-	// +optional
-	TenantID string `json:"tenantID,omitempty"`
+	TenantID string `json:"tenantID"`
 }
 
 // +kubebuilder:object:root=true

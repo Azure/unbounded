@@ -42,52 +42,22 @@ fn source(
     env: &racer_io::Env,
     cache: AzureTokenCache,
     resolver: MapResolver,
-) -> Option<AzureTokenSource> {
+) -> Option<AzureTokenFetcher> {
     let reactor = reactor(env)?;
-    Some(AzureTokenSource::with_resolver(
+    Some(AzureTokenFetcher::with_resolver(
         Arc::new(cache),
         reactor,
         Rc::new(resolver),
     ))
 }
 
-fn bearer(source: &AzureTokenSource) -> Result<Arc<str>, AuthError> {
+fn bearer(source: &AzureTokenFetcher) -> Result<Arc<str>, AuthError> {
     let scope = scope();
     drive(
         &source.reactor,
         Box::pin(async { Ok(source.bearer(&scope).await) }),
     )
     .unwrap()
-}
-
-#[test]
-fn challenge_parsing() {
-    let parsed = parse_bearer_challenge(
-        b"Bearer authorization_uri=https://login.microsoftonline.com/72f988bf-86f1-41af-91ab-2d7cd011db47/oauth2/authorize resource_id=https://storage.azure.com",
-    )
-    .unwrap();
-    assert_eq!(parsed.tenant_id, "72f988bf-86f1-41af-91ab-2d7cd011db47");
-    assert_eq!(
-        parsed.resource_id.as_deref(),
-        Some("https://storage.azure.com")
-    );
-    let quoted = parse_bearer_challenge(
-        b"bearer  authorization_uri=\"https://login.example/tenant-1/oauth2/authorize\", error=\"invalid_token\"",
-    )
-    .unwrap();
-    assert_eq!(quoted.tenant_id, "tenant-1");
-    assert_eq!(quoted.resource_id, None);
-    for bad in [
-        &b"Basic realm=x"[..],
-        b"Bearer resource_id=https://storage.azure.com",
-        b"Bearer authorization_uri=https://login.example/",
-        b"Bearer authorization_uri=https://login.example/a%20b/x",
-        b"Bearer authorization_uri=\"unterminated",
-        b"Bearer",
-        b"\xff",
-    ] {
-        assert_eq!(parse_bearer_challenge(bad), None, "{bad:?}");
-    }
 }
 
 #[test]
@@ -161,7 +131,7 @@ fn form_encoding_and_configuration_validation() {
         AzureTokenCache::new(
             AzureCredential::WorkloadIdentity {
                 client_id: "c".into(),
-                tenant_id: None
+                tenant_id: "t".into()
             },
             imds_endpoints(80)
         )
@@ -222,7 +192,7 @@ fn managed_identity_caches_refreshes_and_invalidates() {
     source.invalidate();
     assert_eq!(&*bearer(&source).unwrap(), "token-3");
     // A second worker shares the node-wide cache.
-    let other = AzureTokenSource::with_resolver(
+    let other = AzureTokenFetcher::with_resolver(
         source.cache().clone(),
         source.reactor.clone(),
         Rc::new(MapResolver::new(Vec::new())),
@@ -273,7 +243,7 @@ fn managed_identity_failures_and_stale_fallback() {
 }
 
 #[test]
-fn workload_identity_exchanges_federated_token_with_discovered_tenant() {
+fn workload_identity_exchanges_federated_token_for_its_tenant() {
     let env = racer_io::Env::host();
     let identity = test_identity(&["login.example"]);
     let directory = Directory::new();
@@ -292,7 +262,7 @@ fn workload_identity_exchanges_federated_token_with_discovered_tenant() {
     let cache = AzureTokenCache::new(
         AzureCredential::WorkloadIdentity {
             client_id: "app-id".into(),
-            tenant_id: None,
+            tenant_id: "tenant-1".into(),
         },
         AuthEndpoints {
             imds: RemoteEndpoint::http(IMDS_ADDRESS, 80).unwrap(),
@@ -305,12 +275,6 @@ fn workload_identity_exchanges_federated_token_with_discovered_tenant() {
     let Some(source) = source(&env, cache, MapResolver::new(vec![address])) else {
         return;
     };
-    assert_eq!(bearer(&source).err(), Some(AuthError::TenantUnknown));
-    assert!(!source.cache().learn_tenant(b"Basic realm=x"));
-    assert!(source.cache().learn_tenant(
-        b"Bearer authorization_uri=https://login.microsoftonline.com/tenant-1/oauth2/authorize resource_id=https://storage.azure.com"
-    ));
-    assert_eq!(source.cache().tenant().as_deref(), Some("tenant-1"));
     assert_eq!(&*bearer(&source).unwrap(), "wi-1");
     assert_eq!(&*bearer(&source).unwrap(), "wi-1");
     std::fs::write(&token_file, "assertion-2").unwrap();
@@ -333,7 +297,7 @@ fn workload_identity_exchanges_federated_token_with_discovered_tenant() {
     }
 }
 
-fn stalled_source(env: &racer_io::Env) -> Option<AzureTokenSource> {
+fn stalled_source(env: &racer_io::Env) -> Option<AzureTokenFetcher> {
     let cache = AzureTokenCache::new(
         AzureCredential::ManagedIdentity { client_id: None },
         // Port 9 is never contacted: every case below waits on the lock or
@@ -344,7 +308,7 @@ fn stalled_source(env: &racer_io::Env) -> Option<AzureTokenSource> {
     source(env, cache, MapResolver::new(Vec::new()))
 }
 
-fn bearer_in(source: &AzureTokenSource, scope: &RequestScope) -> Result<Arc<str>, AuthError> {
+fn bearer_in(source: &AzureTokenFetcher, scope: &RequestScope) -> Result<Arc<str>, AuthError> {
     drive(
         &source.reactor,
         Box::pin(async { Ok(source.bearer(scope).await) }),
@@ -436,7 +400,7 @@ fn concurrent_workers_share_one_refresh() {
                 let reactor = reactor(&env);
                 barrier.wait();
                 let reactor = reactor?;
-                let source = AzureTokenSource::with_resolver(
+                let source = AzureTokenFetcher::with_resolver(
                     cache,
                     reactor,
                     Rc::new(MapResolver::new(Vec::new())),

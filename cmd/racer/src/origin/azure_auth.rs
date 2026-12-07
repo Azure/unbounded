@@ -9,15 +9,15 @@
 //!   `RACER_AZURE_FEDERATED_TOKEN_FILE` (reread on every exchange) is exchanged at
 //!   `<authority><tenant>/oauth2/v2.0/token`, where the authority is
 //!   `RACER_AZURE_AUTHORITY_HOST` (default `https://login.microsoftonline.com/`),
-//!   with the client credentials grant and a JWT bearer client assertion. Without a
-//!   configured tenant, the tenant comes from a storage `WWW-Authenticate` challenge
-//!   (see [`parse_bearer_challenge`] and [`AzureTokenCache::learn_tenant`]).
+//!   with the client credentials grant and a JWT bearer client assertion. The
+//!   tenant is required in the cache publication.
 //!
-//! [`AzureTokenCache`] is node-wide (`Send + Sync`, share it in an `Arc`).
-//! [`AzureTokenSource`] is the worker-local handle: it fetches on the worker's
-//! reactor and allows one refresh at a time per worker. Tokens refresh ahead of
-//! expiry by the smaller of five minutes and half their lifetime; an expired
-//! cached token is never returned. Tokens are never logged or formatted.
+//! [`AzureTokenCache`] is node-wide (`Send + Sync`, share it in an `Arc`). One
+//! node-wide refresher fetches tokens; worker-local token sources only read the
+//! published token and request a refresh after a rejection.
+//! Tokens refresh ahead of expiry by the smaller of five minutes and half their
+//! lifetime; an expired cached token is never returned. Tokens are never logged
+//! or formatted.
 
 use crate::error::Error;
 use crate::remote::DnsResolver;
@@ -29,6 +29,7 @@ use crate::remote::exchange_small;
 use crate::runtime::Reactor;
 use crate::runtime::RequestScope;
 use http1::tls::rustls;
+use racer_wire::control::AzureCredential;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -55,25 +56,6 @@ pub const REFRESH_LEAD: Duration = Duration::from_secs(300);
 /// Largest federated token file accepted.
 const MAX_ASSERTION: u64 = 64 * 1024;
 
-/// Credential selection, mirroring the published origin credential.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum AzureCredential {
-    /// IMDS managed identity; `client_id` selects a user-assigned identity.
-    ManagedIdentity {
-        /// User-assigned identity client ID, or the system-assigned identity.
-        client_id: Option<String>,
-    },
-
-    /// Workload identity federation with an Entra application.
-    WorkloadIdentity {
-        /// Entra application (client) ID.
-        client_id: String,
-
-        /// Tenant ID; discovered from a storage challenge when absent.
-        tenant_id: Option<String>,
-    },
-}
-
 /// Token acquisition failure. Never carries token or assertion bytes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AuthError {
@@ -86,9 +68,6 @@ pub enum AuthError {
 
     /// The token service response could not be parsed or is already expired.
     Malformed,
-
-    /// Workload identity has no tenant yet; supply one from a storage challenge.
-    TenantUnknown,
 
     /// Invalid credential settings or an unreadable federated token file.
     Configuration,
@@ -106,7 +85,6 @@ impl std::fmt::Display for AuthError {
             Self::Unavailable => f.write_str("token service unavailable"),
             Self::Rejected(status) => write!(f, "token request rejected with status {status}"),
             Self::Malformed => f.write_str("malformed token response"),
-            Self::TenantUnknown => f.write_str("workload identity tenant unknown"),
             Self::Configuration => f.write_str("invalid Azure credential configuration"),
             Self::Canceled => f.write_str("canceled"),
             Self::DeadlineExceeded => f.write_str("deadline exceeded"),
@@ -133,7 +111,7 @@ impl From<AuthError> for Error {
             AuthError::Canceled => Self::Canceled,
             AuthError::DeadlineExceeded => Self::DeadlineExceeded,
             AuthError::Configuration => Self::InvalidConfiguration,
-            AuthError::Rejected(_) | AuthError::TenantUnknown => Self::OriginForbidden,
+            AuthError::Rejected(_) => Self::OriginForbidden,
             AuthError::Unavailable | AuthError::Malformed => Self::Unavailable,
         }
     }
@@ -192,12 +170,23 @@ pub struct AzureTokenCache {
 
     authority: Option<(RemoteEndpoint, String)>,
 
-    tenant: Mutex<Option<String>>,
-
     token: Mutex<Option<CachedToken>>,
 
-    /// Node-wide single-flight refresh shared by every worker's source.
+    /// Single-flight fetch state used by a fetcher.
     flight: Mutex<Flight>,
+
+    /// Publication state for the node-wide refresher.
+    refresh: Mutex<RefreshState>,
+}
+
+/// Token publication state shared with workers. The refresher updates the
+/// token in place and advances `generation`; workers wait on it.
+#[derive(Default)]
+struct RefreshState {
+    generation: u64,
+    refreshing: bool,
+    failure: Option<AuthError>,
+    waiters: Vec<std::task::Waker>,
 }
 
 /// State of the node-wide token refresh. At most one worker fetches at a
@@ -282,8 +271,8 @@ impl std::fmt::Debug for AzureTokenCache {
 impl AzureTokenCache {
     /// Validate settings and create an empty cache.
     pub fn new(credential: AzureCredential, endpoints: AuthEndpoints) -> Result<Self, AuthError> {
-        let mut tenant = None;
         match &credential {
+            AzureCredential::Anonymous => return Err(AuthError::Configuration),
             AzureCredential::ManagedIdentity { client_id } => {
                 if client_id.as_deref().is_some_and(|id| !valid_id(id)) {
                     return Err(AuthError::Configuration);
@@ -294,12 +283,11 @@ impl AzureTokenCache {
                 tenant_id,
             } => {
                 if !valid_id(client_id)
-                    || tenant_id.as_deref().is_some_and(|id| !valid_id(id))
+                    || !valid_id(tenant_id)
                     || endpoints.federated_token_file.is_none()
                 {
                     return Err(AuthError::Configuration);
                 }
-                tenant = tenant_id.clone();
             }
         }
         let authority = match &credential {
@@ -307,50 +295,21 @@ impl AzureTokenCache {
                 &endpoints.authority,
                 endpoints.tls.clone(),
             )?),
-            AzureCredential::ManagedIdentity { .. } => None,
+            AzureCredential::ManagedIdentity { .. } | AzureCredential::Anonymous => None,
         };
         Ok(Self {
             credential,
             endpoints,
             authority,
-            tenant: Mutex::new(tenant),
             token: Mutex::new(None),
             flight: Mutex::default(),
+            refresh: Mutex::default(),
         })
     }
 
     /// The configured credential.
     pub fn credential(&self) -> &AzureCredential {
         &self.credential
-    }
-
-    /// The tenant used for workload identity exchanges, if known.
-    pub fn tenant(&self) -> Option<String> {
-        self.tenant
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-    }
-
-    /// Adopt the tenant from a storage `WWW-Authenticate` challenge when none is
-    /// configured. Returns whether the challenge named a tenant now in use.
-    pub fn learn_tenant(&self, www_authenticate: &[u8]) -> bool {
-        let AzureCredential::WorkloadIdentity { tenant_id, .. } = &self.credential else {
-            return false;
-        };
-        let Some(challenge) = parse_bearer_challenge(www_authenticate) else {
-            return false;
-        };
-        if tenant_id.is_some() {
-            return tenant_id.as_deref() == Some(challenge.tenant_id.as_str());
-        }
-        let mut tenant = self.tenant.lock().unwrap_or_else(|e| e.into_inner());
-        if tenant.as_deref() != Some(challenge.tenant_id.as_str()) {
-            *tenant = Some(challenge.tenant_id);
-            // A token from another tenant must not be reused.
-            self.invalidate();
-        }
-        true
     }
 
     /// Drop the cached token (for example after a 401 from storage).
@@ -380,7 +339,7 @@ impl AzureTokenCache {
     }
 
     /// The cached token if it is not yet due for refresh.
-    fn fresh(&self, now: SystemTime) -> Option<Arc<str>> {
+    pub(crate) fn fresh(&self, now: SystemTime) -> Option<Arc<str>> {
         let token = self.token.lock().unwrap_or_else(|e| e.into_inner());
         token
             .as_ref()
@@ -389,12 +348,69 @@ impl AzureTokenCache {
     }
 
     /// The cached token if it has not expired (used when a refresh fails).
-    fn unexpired(&self, now: SystemTime) -> Option<Arc<str>> {
+    pub(crate) fn unexpired(&self, now: SystemTime) -> Option<Arc<str>> {
         let token = self.token.lock().unwrap_or_else(|e| e.into_inner());
         token
             .as_ref()
             .filter(|t| now + Duration::from_secs(10) < t.expires)
             .map(|t| t.token.clone())
+    }
+
+    /// Mark a refresh as queued. Returns false when one is already queued or
+    /// running, so concurrent readers share it.
+    pub(crate) fn request_refresh(&self) -> bool {
+        let mut refresh = self.refresh.lock().unwrap_or_else(|e| e.into_inner());
+        if refresh.refreshing {
+            return false;
+        }
+        refresh.refreshing = true;
+        true
+    }
+
+    /// Publish a completed refresh and wake every waiting reader.
+    pub(crate) fn complete_refresh(&self, failure: Option<AuthError>) {
+        let waiters = {
+            let mut refresh = self.refresh.lock().unwrap_or_else(|e| e.into_inner());
+            refresh.generation = refresh.generation.wrapping_add(1);
+            refresh.refreshing = false;
+            refresh.failure = failure;
+            std::mem::take(&mut refresh.waiters)
+        };
+        for waker in waiters {
+            waker.wake();
+        }
+    }
+
+    /// Current publication generation.
+    pub(crate) fn refresh_generation(&self) -> u64 {
+        self.refresh
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .generation
+    }
+
+    /// Failure of the latest completed refresh.
+    pub(crate) fn refresh_failure(&self) -> Option<AuthError> {
+        self.refresh
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .failure
+    }
+
+    /// Wait for `seen` to stop being the current generation.
+    pub(crate) fn poll_refresh(
+        &self,
+        seen: u64,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<()> {
+        let mut refresh = self.refresh.lock().unwrap_or_else(|e| e.into_inner());
+        if refresh.generation != seen {
+            return std::task::Poll::Ready(());
+        }
+        if !refresh.waiters.iter().any(|w| w.will_wake(cx.waker())) {
+            refresh.waiters.push(cx.waker().clone());
+        }
+        std::task::Poll::Pending
     }
 
     fn flight(&self) -> std::sync::MutexGuard<'_, Flight> {
@@ -422,8 +438,9 @@ impl AzureTokenCache {
     }
 }
 
-/// Worker-local token handle over a shared [`AzureTokenCache`].
-pub struct AzureTokenSource {
+/// Token fetch handle over a shared [`AzureTokenCache`], used by the node-wide
+/// refresher and by tests.
+pub struct AzureTokenFetcher {
     cache: Arc<AzureTokenCache>,
 
     reactor: Rc<Reactor>,
@@ -431,7 +448,7 @@ pub struct AzureTokenSource {
     resolver: Rc<dyn Resolver>,
 }
 
-impl AzureTokenSource {
+impl AzureTokenFetcher {
     /// Fetch on `reactor`, resolving names through bounded DNS.
     pub fn new(cache: Arc<AzureTokenCache>, reactor: Rc<Reactor>) -> Self {
         let resolver = Rc::new(DnsResolver::new(reactor.clone()));
@@ -573,8 +590,10 @@ impl AzureTokenSource {
                 )
                 .await?
             }
-            AzureCredential::WorkloadIdentity { client_id, .. } => {
-                let tenant = self.cache.tenant().ok_or(AuthError::TenantUnknown)?;
+            AzureCredential::WorkloadIdentity {
+                client_id,
+                tenant_id,
+            } => {
                 let (endpoint, prefix) = self
                     .cache
                     .authority
@@ -601,7 +620,7 @@ impl AzureTokenSource {
                 body.push_str(&form_encode(client_id));
                 body.push_str("&grant_type=client_credentials&scope=");
                 body.push_str(&form_encode(STORAGE_SCOPE));
-                let target = format!("{prefix}{tenant}/oauth2/v2.0/token");
+                let target = format!("{prefix}{tenant_id}/oauth2/v2.0/token");
                 exchange_small(
                     &self.reactor,
                     self.resolver.as_ref(),
@@ -620,6 +639,7 @@ impl AzureTokenSource {
                 )
                 .await?
             }
+            AzureCredential::Anonymous => return Err(AuthError::Configuration),
         };
         match response.status {
             200 => parse_token(&response.body, issued, self.wall_now()),
@@ -773,68 +793,6 @@ fn parse_token(body: &[u8], issued: SystemTime, now: SystemTime) -> Result<Cache
 /// Refresh at the smaller lead of [`REFRESH_LEAD`] and half the remaining lifetime.
 fn refresh_time(now: SystemTime, lifetime: Duration) -> SystemTime {
     now + lifetime - REFRESH_LEAD.min(lifetime / 2)
-}
-
-/// A storage bearer challenge.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct BearerChallenge {
-    /// `authorization_uri` parameter.
-    pub authorization_uri: String,
-
-    /// Tenant: the first path segment of `authorization_uri`.
-    pub tenant_id: String,
-
-    /// `resource_id` parameter, if present.
-    pub resource_id: Option<String>,
-}
-
-/// Parse `WWW-Authenticate: Bearer authorization_uri=https://login.microsoftonline.com/<tenant>/oauth2/authorize resource_id=...`.
-/// Parameters may be separated by spaces or commas, and values may be quoted.
-pub fn parse_bearer_challenge(header: &[u8]) -> Option<BearerChallenge> {
-    let text = std::str::from_utf8(header).ok()?.trim();
-    let (scheme, rest) = text.split_at(text.find(char::is_whitespace)?);
-    if !scheme.eq_ignore_ascii_case("bearer") {
-        return None;
-    }
-    let mut authorization_uri = None;
-    let mut resource_id = None;
-    let mut rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == ',');
-    while !rest.is_empty() {
-        let equals = rest.find('=')?;
-        let name = rest[..equals].trim();
-        rest = &rest[equals + 1..];
-        let value;
-        if let Some(quoted) = rest.strip_prefix('"') {
-            let end = quoted.find('"')?;
-            value = &quoted[..end];
-            rest = &quoted[end + 1..];
-        } else {
-            let end = rest
-                .find(|c: char| c.is_whitespace() || c == ',')
-                .unwrap_or(rest.len());
-            value = &rest[..end];
-            rest = &rest[end..];
-        }
-        rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == ',');
-        if name.eq_ignore_ascii_case("authorization_uri") {
-            authorization_uri = Some(value.to_owned());
-        } else if name.eq_ignore_ascii_case("resource_id") {
-            resource_id = Some(value.to_owned());
-        }
-    }
-    let authorization_uri = authorization_uri?;
-    let path = authorization_uri
-        .strip_prefix("https://")
-        .or_else(|| authorization_uri.strip_prefix("http://"))?;
-    let tenant = path.split('/').nth(1)?;
-    if !valid_id(tenant) {
-        return None;
-    }
-    Some(BearerChallenge {
-        tenant_id: tenant.to_owned(),
-        authorization_uri,
-        resource_id,
-    })
 }
 
 #[cfg(test)]

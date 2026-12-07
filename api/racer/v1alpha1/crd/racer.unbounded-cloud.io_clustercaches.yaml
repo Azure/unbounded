@@ -188,13 +188,13 @@ spec:
                                 pattern: ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$
                                 type: string
                               tenantID:
-                                description: |-
-                                  TenantID is the identity's Microsoft Entra tenant. When unset, it is
-                                  discovered from the storage account's bearer challenge.
+                                description: TenantID is the identity's Microsoft
+                                  Entra tenant.
                                 pattern: ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$
                                 type: string
                             required:
                             - clientID
+                            - tenantID
                             type: object
                         type: object
                         x-kubernetes-validations:

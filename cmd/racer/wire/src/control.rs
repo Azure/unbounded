@@ -1420,8 +1420,8 @@ mod codec {
             #[serde(rename = "clientID")]
             client_id: String,
 
-            #[serde(rename = "tenantID", default, skip_serializing_if = "Option::is_none")]
-            tenant_id: Option<String>,
+            #[serde(rename = "tenantID")]
+            tenant_id: String,
         },
     }
 
@@ -2462,7 +2462,7 @@ mod codec {
                 },
                 crate::control::AzureCredential::WorkloadIdentity {
                     client_id: guid.clone(),
-                    tenant_id: Some(guid.clone()),
+                    tenant_id: guid.clone(),
                 },
             ] {
                 let mut next = p.clone();
@@ -2486,12 +2486,12 @@ mod codec {
                 url.clone(),
                 crate::control::AzureCredential::WorkloadIdentity {
                     client_id: guid.clone(),
-                    tenant_id: None,
+                    tenant_id: guid.clone(),
                 },
             ));
             let text = String::from_utf8(encode_publication(&next).unwrap()).unwrap();
             let exact = format!(
-                "\"origin\":{{\"azure\":{{\"containerURL\":\"https://acct.blob.core.windows.net/models\",\"credential\":{{\"workloadIdentity\":{{\"clientID\":\"{guid}\"}}}}}},\"metadataTTLMillis\":3600000,\"requestTimeoutMillis\":60000,\"maxConcurrentRequests\":512}}"
+                "\"origin\":{{\"azure\":{{\"containerURL\":\"https://acct.blob.core.windows.net/models\",\"credential\":{{\"workloadIdentity\":{{\"clientID\":\"{guid}\",\"tenantID\":\"{guid}\"}}}}}},\"metadataTTLMillis\":3600000,\"requestTimeoutMillis\":60000,\"maxConcurrentRequests\":512}}"
             );
             assert!(text.contains(&exact), "{text}");
             // Not opted in: the flag is omitted and older parsers accept it.

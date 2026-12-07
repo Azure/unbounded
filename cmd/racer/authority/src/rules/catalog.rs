@@ -114,7 +114,7 @@ fn origin_definition(
             }
             (None, Some(w)) if w.is_object() => wire::AzureCredential::WorkloadIdentity {
                 client_id: string(&w, "clientID")?.ok_or(invalid)?,
-                tenant_id: string(&w, "tenantID")?,
+                tenant_id: string(&w, "tenantID")?.ok_or(invalid)?,
             },
             _ => return Err(invalid),
         },
@@ -602,17 +602,10 @@ mod tests {
                 },
             ),
             (
-                serde_json::json!({"workloadIdentity":{"clientID":g}}),
-                wire::AzureCredential::WorkloadIdentity {
-                    client_id: g.into(),
-                    tenant_id: None,
-                },
-            ),
-            (
                 serde_json::json!({"workloadIdentity":{"clientID":g,"tenantID":g}}),
                 wire::AzureCredential::WorkloadIdentity {
                     client_id: g.into(),
-                    tenant_id: Some(g.into()),
+                    tenant_id: g.into(),
                 },
             ),
         ] {
@@ -650,6 +643,7 @@ mod tests {
             azure(serde_json::json!({"default":{"secretRef":{"name":"s"}}})),
             azure(serde_json::json!({"default":{"clientID":"nope"}})),
             azure(serde_json::json!({"workloadIdentity":{}})),
+            azure(serde_json::json!({"workloadIdentity":{"clientID":g}})),
             azure(serde_json::json!({"workloadIdentity":{"clientID":g,"tenantID":"x"}})),
         ] {
             assert!(parse(bad.clone()).is_err(), "{bad}");

@@ -174,6 +174,7 @@ spec:
       credential:
         workloadIdentity:
           clientID: 00000000-0000-0000-0000-000000000000
+          tenantID: 00000000-0000-0000-0000-000000000000
 ```
 
 | Field | Meaning |
@@ -185,7 +186,7 @@ spec:
 | `azure.containerURL` | Required. The one blob container the cache may read, as `<account URL>/<container>`, for example `https://account.blob.core.windows.net/models`. `http` or `https`, no credentials, query, fragment, or trailing slash. The container name follows Azure rules: 3 to 63 lowercase letters, digits, and single hyphens. Azurite-style URLs may include one account path segment. Immutable |
 | `azure.credential` | Optional. Omit for anonymous reads. Set exactly one of `default` or `workloadIdentity`; either requires `https` |
 | `azure.credential.default` | The node's managed identity, through the Azure Instance Metadata Service (IMDS). Optional `clientID` selects a user-assigned identity |
-| `azure.credential.workloadIdentity` | Microsoft Entra Workload ID for the `racer` ServiceAccount. Requires `clientID`; optional `tenantID`, otherwise discovered from the storage account |
+| `azure.credential.workloadIdentity` | Microsoft Entra Workload ID for the `racer` ServiceAccount. Requires `clientID` and `tenantID` |
 
 All caches on a node share one dataplane pod, so every credential runs as that
 pod:

@@ -389,10 +389,10 @@ fn https_without_a_trust_bundle_fails_per_request() {
     assert_eq!(f.bootstrap("big").err(), Some(Error::Unavailable));
 }
 
-/// Workload identity without a tenant: the first request goes out anonymously,
-/// the storage challenge names the tenant, and the retry carries a token.
+/// Workload identity fetches its token for the configured tenant before the
+/// first storage request.
 #[test]
-fn workload_identity_learns_its_tenant_from_the_storage_challenge() {
+fn workload_identity_uses_its_configured_tenant() {
     let env = racer_io::Env::host();
     let Some(reactor) = reactor(&env) else { return };
     let identity = test_identity(&["login.example"]);
@@ -439,7 +439,7 @@ fn workload_identity_learns_its_tenant_from_the_storage_challenge() {
         &format!("http://127.0.0.1:{}/account/models", storage.port()),
         AzureCredential::WorkloadIdentity {
             client_id: "app-id".into(),
-            tenant_id: None,
+            tenant_id: "tenant-1".into(),
         },
         MapResolver::new(vec![]),
         TrustRoots::unavailable("/nonexistent/racer-bundle.pem".into()),
@@ -449,8 +449,7 @@ fn workload_identity_learns_its_tenant_from_the_storage_challenge() {
     assert_eq!(f.metadata("small").unwrap().metadata.length, 5);
     assert_eq!(
         *seen.lock().unwrap(),
-        vec![
-            None,
+vec![
             Some("Bearer wi-token".to_owned()),
             Some("Bearer wi-token".to_owned())
         ]

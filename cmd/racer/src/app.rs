@@ -523,7 +523,11 @@ impl Application {
             self.ctx.clone(),
         )?;
         node.sizing = Arc::from(sizing.json());
-        node.azure = crate::origin::azure::AzureNode::new(&self.config.origin);
+        node.azure = crate::origin::azure::AzureNode::new(
+            &self.config.origin,
+            &self.limits,
+            self.ctx.clone(),
+        );
         self.node = Arc::new(node);
         self.node.workers.prefetch.configure(self.config.prefetch)?;
         Arc::get_mut(&mut self.node)
