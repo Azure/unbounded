@@ -53,32 +53,36 @@ impl Drop for Lease {
 }
 
 #[test]
-fn fence_accounting_requires_both_cqes() {
-    let mut fence = Fence::Pending(CancelFence::NotSubmitted);
-    assert!(fence.needs_cancel());
-    assert_eq!(fence.complete(false, 5), Ok(Some(5)));
-    assert_eq!(fence, Fence::Retired);
-    assert_eq!(fence.complete(false, 5), Err(Error::Io));
-
-    for cancel_first in [true, false] {
-        let mut fence = Fence::Pending(CancelFence::Pending);
-        assert!(!fence.needs_cancel());
-        if cancel_first {
-            assert_eq!(fence.complete(true, 0), Ok(None));
-            assert_eq!(
-                fence.complete(false, -libc::ECANCELED),
-                Ok(Some(-libc::ECANCELED))
-            );
-        } else {
-            assert_eq!(fence.complete(false, 7), Ok(None));
-            assert_eq!(fence, Fence::AwaitingCancel(7));
-            assert_eq!(fence.complete(true, -libc::ENOENT), Ok(Some(7)));
-        }
-        assert_eq!(fence.complete(true, 0), Err(Error::Io));
+fn fence_accounting_retires_on_the_original_cqe() {
+    for canceled in [false, true] {
+        let mut fence = Fence::Pending { canceled };
+        assert_eq!(fence.needs_cancel(), !canceled);
+        assert_eq!(fence.complete(5), Ok(5));
+        assert_eq!(fence, Fence::Retired);
+        assert_eq!(fence.complete(5), Err(Error::Io));
     }
-    // A cancel CQE without a submitted cancel is a protocol violation.
-    let mut fence = Fence::Pending(CancelFence::NotSubmitted);
-    assert_eq!(fence.complete(true, 0), Err(Error::Io));
+}
+
+#[test]
+fn stale_cancel_cqes_are_ignored() {
+    let os = SimOs::new();
+    let clock = crate::ctx::VirtualClock::new();
+    let reactor = simulated(&os, &clock);
+    let mut state = reactor.state();
+    let mut wakers = Vec::new();
+    // Unknown, retired, and reused-generation targets never fail the reactor.
+    for user_data in [0, 7, u64::from(u32::MAX) << 32] {
+        Reactor::complete(&mut state, user_data | CANCEL_BIT, 0, &mut wakers).unwrap();
+        Reactor::complete(
+            &mut state,
+            user_data | CANCEL_BIT,
+            -libc::ENOENT,
+            &mut wakers,
+        )
+        .unwrap();
+    }
+    assert!(!state.stopped);
+    assert!(wakers.is_empty());
 }
 
 #[test]
@@ -419,7 +423,7 @@ fn kernel_cancel_token_and_abandonment_retain_owners_until_fenced() {
     assert_eq!(drops.get(), 1);
     assert_eq!(reactor.in_flight(), 0);
 
-    // Abandonment: the owner stays until both CQEs arrive.
+    // Abandonment: the owner stays until the original CQE arrives.
     let mut recv = reactor.recv(left, vec![0; 4], Lease(drops.clone()), &OpCtx::none());
     let waker = Waker::noop();
     assert!(

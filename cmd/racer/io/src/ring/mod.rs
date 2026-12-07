@@ -3,8 +3,8 @@
 //! Before submission the reactor owns the buffer, descriptor, and lease of an
 //! operation in a preallocated slot, independently of the waiting future.
 //! Dropping a future only abandons its result: the owners stay in the slot
-//! until the original completion and any cancel completion have both arrived
-//! (the two-fence model). Shutdown must fence kernel access before the slots
+//! until the original completion arrives; cancel completions are ignored
+//! because an async cancel holds no memory. Shutdown must fence kernel access before the slots
 //! are freed; a reactor dropped with work in flight leaks its slots and ring
 //! instead of freeing memory the kernel may still use.
 //!
@@ -284,52 +284,29 @@ impl IoId {
     }
 }
 
-/// Cancel accounting, independent of why cancellation was requested.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum CancelFence {
-    NotSubmitted,
-    Pending,
-    Complete,
-}
-
-/// Two-fence completion accounting for one attempt.
+/// Completion accounting for one attempt. Cancel CQEs are never awaited:
+/// an async cancel holds no memory, so only the original CQE fences the slot.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Fence {
-    /// The original CQE has not arrived.
-    Pending(CancelFence),
-    /// The original arrived; its cancel CQE is still outstanding.
-    AwaitingCancel(i32),
-    /// Every applicable CQE arrived.
+    /// The original CQE has not arrived; `canceled` once a cancel was queued.
+    Pending { canceled: bool },
+    /// The original CQE arrived.
     Retired,
 }
 
 impl Fence {
     fn needs_cancel(self) -> bool {
-        self == Self::Pending(CancelFence::NotSubmitted)
+        self == Self::Pending { canceled: false }
     }
 
-    /// Account one CQE, returning the original result once fully fenced.
-    fn complete(&mut self, cancel: bool, result: i32) -> Result<Option<i32>> {
+    /// Account the original CQE, returning its result.
+    fn complete(&mut self, result: i32) -> Result<i32> {
         match *self {
-            Self::Pending(CancelFence::Pending) if cancel => {
-                // Even ENOENT/EALREADY prove the cancel request finished.
-                *self = Self::Pending(CancelFence::Complete);
-                Ok(None)
-            }
-            Self::AwaitingCancel(original) if cancel => {
+            Self::Pending { .. } => {
                 *self = Self::Retired;
-                Ok(Some(original))
+                Ok(result)
             }
-            Self::Pending(fence) if !cancel => {
-                if fence == CancelFence::Pending {
-                    *self = Self::AwaitingCancel(result);
-                    Ok(None)
-                } else {
-                    *self = Self::Retired;
-                    Ok(Some(result))
-                }
-            }
-            _ => Err(Error::Io),
+            Self::Retired => Err(Error::Io),
         }
     }
 }
@@ -472,7 +449,7 @@ impl Slab {
         let slot = self.get(index as usize).expect("allocated slot");
         slot.generation = (slot.generation + 1) & 0x7FFF_FFFF;
         slot.live = true;
-        slot.fence = Fence::Pending(CancelFence::NotSubmitted);
+        slot.fence = Fence::Pending { canceled: false };
         slot.done = None;
         slot.cancel = None;
         slot.abandoned = false;
@@ -711,7 +688,7 @@ impl Reactor {
         }
     }
 
-    /// Operations awaiting their original or cancel CQE.
+    /// Operations awaiting their original CQE.
     pub fn in_flight(&self) -> usize {
         self.state().unfenced
     }
@@ -932,7 +909,7 @@ impl Reactor {
         let op = Op::Cancel { target: id.0 };
         if Self::push(state, id.0 | CANCEL_BIT, &op, false).is_ok() {
             if let Some(slot) = state.slab.lookup(id) {
-                slot.fence = Fence::Pending(CancelFence::Pending);
+                slot.fence = Fence::Pending { canceled: true };
             }
         } else {
             state.cancel_backlog.push(id);
@@ -1079,12 +1056,14 @@ impl Reactor {
         result: i32,
         wakers: &mut Vec<Waker>,
     ) -> Result<()> {
-        let cancel = user_data & CANCEL_BIT != 0;
-        let id = IoId(user_data & !CANCEL_BIT);
-        let slot = state.slab.lookup(id).ok_or(Error::Io)?;
-        let Some(original) = slot.fence.complete(cancel, result)? else {
+        // A cancel CQE may arrive before or after its target retired, or
+        // after the slot was reused under a new generation: ignore it.
+        if user_data & CANCEL_BIT != 0 {
             return Ok(());
-        };
+        }
+        let id = IoId(user_data);
+        let slot = state.slab.lookup(id).ok_or(Error::Io)?;
+        let original = slot.fence.complete(result)?;
         // A readiness poll's result is a mask, never the operation's result:
         // once canceled or abandoned, report cancellation instead of it.
         let mut original = original;
@@ -1119,7 +1098,7 @@ impl Reactor {
                     // SAFETY: the slot holds the owner this function was built for.
                     unsafe { prepare(slot.owner.raw(), &mut slot.scratch) }
                 };
-                slot.fence = Fence::Pending(CancelFence::NotSubmitted);
+                slot.fence = Fence::Pending { canceled: false };
                 let offload = slot.offload;
                 let pushed = op.and_then(|op| Self::push(state, id.0, &op, offload));
                 match pushed {

@@ -1441,7 +1441,8 @@ mod tests {
                 }
             }
             #[test]
-            fn candidate_total_cancels_pending_receive_without_bytes_and_retains_both_fences() {
+            fn candidate_total_cancels_pending_receive_without_bytes_and_retains_the_original_fence()
+             {
                 for cancel_first in [false, true] {
                     let clock = racer_io::SimClock::new(99);
                     let sim_env = clock.ctx(0);
@@ -1482,11 +1483,14 @@ mod tests {
                     assert_eq!(r.poll_budgeted(1), Ok(0));
                     assert!(!request.cancellation.is_canceled());
                     assert_eq!(request.deadline.0, start + Duration::from_secs(60));
-                    assert_eq!(r.poll_budgeted(1), Ok(1));
-                    assert!(poll(&mut recv).is_pending());
-                    assert_eq!(drops.get(), 0);
-                    assert!(weak.upgrade().is_some());
-                    assert_eq!(r.in_flight(), 1);
+                    if cancel_first {
+                        // The cancel CQE is ignored; the owners wait for the original.
+                        assert_eq!(r.poll_budgeted(1), Ok(1));
+                        assert!(poll(&mut recv).is_pending());
+                        assert_eq!(drops.get(), 0);
+                        assert!(weak.upgrade().is_some());
+                        assert_eq!(r.in_flight(), 1);
+                    }
                     assert_eq!(r.poll_budgeted(1), Ok(1));
                     assert!(matches!(
                         poll(&mut recv),
@@ -1502,7 +1506,8 @@ mod tests {
                 }
             }
             #[test]
-            fn immutable_ciphertext_send_shares_backing_and_retains_it_through_cancel_fences() {
+            fn immutable_ciphertext_send_shares_backing_and_retains_it_through_the_original_fence()
+            {
                 use crate::model::CacheKey;
                 use crate::model::ObjectId;
                 use crate::model::ObjectVersion;
@@ -1551,14 +1556,17 @@ mod tests {
                     sim.inject("send", Fault::Delay(20)).unwrap();
                     let mut send = r.send(fd, page, (), &scope);
                     assert!(poll(&mut send).is_pending());
-                    // Abandonment requests the cancel at once; both fences follow.
+                    // Abandonment requests the cancel at once; only the
+                    // original CQE releases the page.
                     drop(send);
-                    assert_eq!(r.poll_budgeted(1), Ok(1));
-                    assert!(weak.upgrade().is_some());
-                    assert_eq!(
-                        r.admission.used(ResourceClass::Ciphertext),
-                        page_alloc::buf::GRANULE
-                    );
+                    if cancel_first {
+                        assert_eq!(r.poll_budgeted(1), Ok(1));
+                        assert!(weak.upgrade().is_some());
+                        assert_eq!(
+                            r.admission.used(ResourceClass::Ciphertext),
+                            page_alloc::buf::GRANULE
+                        );
+                    }
                     assert_eq!(r.poll_budgeted(1), Ok(1));
                     assert!(weak.upgrade().is_none());
                     assert_eq!(r.admission.used(ResourceClass::Ciphertext), 0);

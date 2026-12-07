@@ -1,7 +1,7 @@
 //! Backend-neutral operation descriptions and their kernel lowering.
 //!
 //! Every pointer in an [`Op`] references memory owned by the operation's slot
-//! (its owner cell or scratch), which outlives the original and any cancel CQE.
+//! (its owner cell or scratch), which outlives the original CQE.
 use io_uring::{opcode, squeue, types};
 use std::os::fd::RawFd;
 

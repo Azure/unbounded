@@ -89,7 +89,7 @@ impl UringDriver {
     ) -> std::result::Result<(), ()> {
         let (sqe, offloaded) = op.issue(offload);
         let sqe = sqe.user_data(user_data);
-        // SAFETY: the slot owning every pointer in `op` outlives both CQEs.
+        // SAFETY: the slot owning every pointer in `op` outlives the original CQE.
         unsafe { self.ring.submission().push(&sqe) }.map_err(|_| ())?;
         self.stats.offloaded += u64::from(offloaded);
         Ok(())
