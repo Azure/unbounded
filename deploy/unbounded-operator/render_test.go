@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"testing"
@@ -109,17 +110,19 @@ func TestOperatorConfigEndpointAndHashRender(t *testing.T) {
 		t.Fatalf("deployment pod annotation kubernetes.azure.com/set-kube-service-host-fqdn = %q, want \"true\"", got)
 	}
 
-	if deploy.Spec.Replicas != 1 {
-		t.Fatalf("deployment replicas = %d, want 1", deploy.Spec.Replicas)
+	// Every replica serves the admission webhook.
+	if deploy.Spec.Replicas != 2 {
+		t.Fatalf("deployment replicas = %d, want 2", deploy.Spec.Replicas)
 	}
 
-	if got := deploy.Spec.Strategy["type"]; got != "Recreate" {
-		t.Fatalf("deployment strategy = %q, want Recreate", got)
+	// Host networking: a surge pod could not bind the ports where a replica
+	// already runs, so roll one at a time without surge.
+	if got := deploy.Spec.Strategy["type"]; got != "RollingUpdate" {
+		t.Fatalf("deployment strategy = %q, want RollingUpdate", got)
 	}
 
-	rollingUpdate, found := deploy.Spec.Strategy["rollingUpdate"]
-	if !found || rollingUpdate != nil {
-		t.Fatalf("deployment strategy rollingUpdate = %#v (present: %t), want explicit null", rollingUpdate, found)
+	if got := deploy.Spec.Strategy["rollingUpdate"]; !reflect.DeepEqual(got, map[string]any{"maxSurge": 0, "maxUnavailable": 1}) {
+		t.Fatalf("deployment strategy rollingUpdate = %#v, want maxSurge 0 and maxUnavailable 1", got)
 	}
 
 	if !deploy.Spec.Template.Spec.HostNetwork {

@@ -241,62 +241,20 @@ func (h *harness) waitStateSecret() (string, string) {
 	return uid, rv
 }
 
-// waitWebhook waits for the selectorless racer-webhook Service to route only
-// to valid seat holders on the webhook port, and for the injector to carry a
-// caBundle.
+// waitWebhook waits for the operator's webhook Service to route to a ready
+// operator replica, and for the injector to carry the operator's caBundle.
 func (h *harness) waitWebhook() {
 	h.t.Helper()
 
-	h.waitFor("racer-webhook endpoints on valid seats", 5*time.Minute, func() (bool, string) {
-		sel, err := h.exec(time.Minute, nil, "kubectl", "-n", operatorNamespace, "get", "service", webhookName,
-			"-o", "jsonpath={.spec.selector}")
+	h.waitFor(webhookService+" endpoints", 5*time.Minute, func() (bool, string) {
+		out, err := h.exec(time.Minute, nil, "kubectl", "-n", operatorNamespace, "get", "endpointslices",
+			"-l", "kubernetes.io/service-name="+webhookService,
+			"-o", "jsonpath={.items[*].endpoints[?(@.conditions.ready==true)].addresses[0]}")
 		if err != nil {
-			return false, "service not readable"
+			return false, "endpointslices not readable"
 		}
 
-		if strings.TrimSpace(sel) != "" {
-			h.t.Fatalf("service/%s must be selectorless, got selector %s", webhookName, sel)
-		}
-
-		var slice struct {
-			Ports []struct {
-				Port *int32
-			}
-			Endpoints []struct {
-				Addresses  []string
-				Conditions struct{ Ready *bool }
-			}
-		}
-		if !h.getJSON(&slice, "-n", operatorNamespace, "get", "endpointslice", webhookName) {
-			return false, "endpointslice not readable"
-		}
-
-		portOK := false
-
-		for _, p := range slice.Ports {
-			if p.Port != nil && *p.Port == webhookPort {
-				portOK = true
-			}
-		}
-
-		seats := h.controlView().seatIPs()
-		ready := 0
-
-		for _, ep := range slice.Endpoints {
-			if ep.Conditions.Ready != nil && !*ep.Conditions.Ready {
-				continue
-			}
-
-			for _, addr := range ep.Addresses {
-				if !seats[addr] {
-					return false, "ready endpoint " + addr + " is not a valid seat holder"
-				}
-
-				ready++
-			}
-		}
-
-		return portOK && ready > 0, fmt.Sprintf("port%d=%t readyEndpoints=%d", webhookPort, portOK, ready)
+		return strings.TrimSpace(out) != "", "no ready endpoint"
 	})
 	h.waitFor("sidecar injector caBundle", 5*time.Minute, func() (bool, string) {
 		out, err := h.exec(time.Minute, nil, "kubectl", "get", "mutatingwebhookconfiguration",

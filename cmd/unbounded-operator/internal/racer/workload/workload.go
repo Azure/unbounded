@@ -51,9 +51,6 @@ const (
 	// ControlPort serves the control API on seat holders.
 	ControlPort = 8443
 
-	// WebhookPort serves the object sidecar admission webhook on seat holders.
-	WebhookPort = 9443
-
 	// ControlSeatsKey is the administrator seat policy, read from
 	// racer-settings: auto picks 1 to 16 seats, or a fixed count of
 	// 1 to 16. It is never injected as explicit env so the ConfigMap wins.
@@ -101,15 +98,13 @@ var ErrInvalid = errors.New("invalid racer dataplane configuration")
 type Config struct {
 	Namespace      string
 	DataplaneImage string
-	// ObjectImage is the racer-object sidecar image the webhook injects.
-	ObjectImage string
 	// Empty selects NVIDIAEnv.
 	NVIDIA NVIDIAInjection
 }
 
 // DefaultConfig returns the managed defaults for a namespace and images.
-func DefaultConfig(namespace, dataplaneImage, objectImage string) Config {
-	return Config{Namespace: namespace, DataplaneImage: dataplaneImage, ObjectImage: objectImage}
+func DefaultConfig(namespace, dataplaneImage string) Config {
+	return Config{Namespace: namespace, DataplaneImage: dataplaneImage}
 }
 
 // Validate checks names, images, and the NVIDIA injection mode.
@@ -118,8 +113,8 @@ func (c Config) Validate() error {
 		return fmt.Errorf("namespace %q: %w", c.Namespace, ErrInvalid)
 	}
 
-	if strings.TrimSpace(c.DataplaneImage) == "" || strings.TrimSpace(c.ObjectImage) == "" {
-		return fmt.Errorf("dataplane and object images are required: %w", ErrInvalid)
+	if strings.TrimSpace(c.DataplaneImage) == "" {
+		return fmt.Errorf("dataplane image is required: %w", ErrInvalid)
 	}
 
 	if mode := c.nvidiaMode(); mode != NVIDIAOff && mode != NVIDIAEnv && mode != NVIDIACDI {
@@ -307,7 +302,6 @@ func dataplaneContainer(c Config) corev1.Container {
 			{Name: "peer", ContainerPort: PeerPort, Protocol: corev1.ProtocolTCP},
 			{Name: "diagnostics", ContainerPort: DiagnosticsPort, Protocol: corev1.ProtocolTCP},
 			{Name: "control", ContainerPort: ControlPort, Protocol: corev1.ProtocolTCP},
-			{Name: "webhook", ContainerPort: WebhookPort, Protocol: corev1.ProtocolTCP},
 		},
 		// Readiness may wait on enrollment/recovery indefinitely without probe
 		// restarts. Membership must continue to include unready Pods.
@@ -342,10 +336,6 @@ func dataplaneEnvironment(c Config) []corev1.EnvVar {
 		fieldEnv("RACER_NODE_NAME", "spec.nodeName"),
 		// This is only a bind address, never an authority for node identity.
 		fieldEnv("RACER_POD_IP", "status.podIP"),
-		// Every Pod IP. The webhook also serves the other family, since the
-		// racer-webhook Service primary family need not match status.podIP.
-		fieldEnv("RACER_POD_IPS", "status.podIPs"),
-		{Name: "RACER_OBJECT_IMAGE", Value: c.ObjectImage},
 	}
 
 	// Ask the NVIDIA runtime for driver libraries only. The privileged

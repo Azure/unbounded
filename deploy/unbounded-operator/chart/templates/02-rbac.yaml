@@ -61,13 +61,10 @@ rules:
   - apiGroups: ["discovery.k8s.io"]
     resources: ["endpointslices"]
     verbs: ["get"]
-  # Racer creates its empty racer-webhook EndpointSlice. The Racer runtime
-  # fills it; the operator never updates it. The address type is immutable,
-  # so when the racer-webhook Service changes primary IP family the operator
-  # deletes its slice and creates it again.
+  # Removes the racer-webhook EndpointSlice earlier releases created.
   - apiGroups: ["discovery.k8s.io"]
     resources: ["endpointslices"]
-    verbs: ["create", "delete"]
+    verbs: ["delete"]
   - apiGroups: ["apps"]
     resources: ["deployments", "daemonsets"]
     verbs: ["get", "list", "watch", "create", "patch", "update", "delete", "deletecollection"]

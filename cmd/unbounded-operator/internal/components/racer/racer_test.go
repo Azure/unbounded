@@ -203,20 +203,14 @@ func TestInstallCreatesStateBeforeDataplane(t *testing.T) {
 	require.Equal(t, string(state.UID), account.Annotations[stateUIDAnnotation])
 	require.False(t, *account.AutomountServiceAccountToken)
 
-	slice := &discoveryv1.EndpointSlice{}
-	require.NoError(t, env.Client.Get(t.Context(), objectKey(env, webhookName), slice))
-	require.Equal(t, discoveryv1.AddressTypeIPv4, slice.AddressType)
-	require.Empty(t, slice.Endpoints)
-	require.Equal(t, webhookName, slice.Labels[discoveryv1.LabelServiceName])
-
-	service := &corev1.Service{}
-	require.NoError(t, env.Client.Get(t.Context(), objectKey(env, webhookName), service))
-	require.Empty(t, service.Spec.Selector)
+	// The operator serves the webhook; no dataplane Service or EndpointSlice.
+	require.True(t, apierrors.IsNotFound(env.Client.Get(t.Context(), objectKey(env, retiredWebhookService), &discoveryv1.EndpointSlice{})))
+	require.True(t, apierrors.IsNotFound(env.Client.Get(t.Context(), objectKey(env, retiredWebhookService), &corev1.Service{})))
 
 	webhook := &admissionv1.MutatingWebhookConfiguration{}
-	require.NoError(t, env.Client.Get(t.Context(), client.ObjectKey{Name: webhookConfigName}, webhook))
+	require.NoError(t, env.Client.Get(t.Context(), client.ObjectKey{Name: WebhookConfiguration}, webhook))
 	require.Empty(t, webhook.Webhooks[0].ClientConfig.CABundle)
-	require.Equal(t, webhookName, webhook.Webhooks[0].ClientConfig.Service.Name)
+	require.Equal(t, "unbounded-operator-webhook", webhook.Webhooks[0].ClientConfig.Service.Name)
 	require.Equal(t, env.Namespace, webhook.Webhooks[0].ClientConfig.Service.Namespace)
 	// The client-socket webhook differs only in its label and match condition.
 	require.Len(t, webhook.Webhooks, 2)
@@ -249,7 +243,7 @@ func TestInstallCreatesStateBeforeDataplane(t *testing.T) {
 
 	policies := &admissionv1.ValidatingAdmissionPolicyList{}
 	require.NoError(t, env.Client.List(t.Context(), policies))
-	require.Len(t, policies.Items, 5)
+	require.Len(t, policies.Items, 3)
 
 	for _, policy := range policies.Items {
 		require.Contains(t, policy.Spec.MatchConditions[0].Expression, "system:serviceaccount:custom-system:racer")
@@ -271,7 +265,7 @@ func TestBindingsAndDataplaneWaitForPolicies(t *testing.T) {
 		}
 	}
 
-	require.Len(t, guards, 10)
+	require.Len(t, guards, 6)
 
 	for _, op := range plan.Operations {
 		switch op.Object.GetKind() {
@@ -331,7 +325,7 @@ func TestRuntimeOwnedStateIsNeverWritten(t *testing.T) {
 	require.NoError(t, env.Client.Update(t.Context(), lease))
 
 	webhook := &admissionv1.MutatingWebhookConfiguration{}
-	require.NoError(t, env.Client.Get(t.Context(), client.ObjectKey{Name: webhookConfigName}, webhook))
+	require.NoError(t, env.Client.Get(t.Context(), client.ObjectKey{Name: WebhookConfiguration}, webhook))
 	webhook.Webhooks[0].ClientConfig.CABundle = []byte("runtime-ca")
 	require.NoError(t, env.Client.Update(t.Context(), webhook))
 
@@ -396,8 +390,7 @@ func TestUnmanagedObjectsAreNotAdopted(t *testing.T) {
 		"account":      &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: dataplaneName, Namespace: ns}},
 		"config":       &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: dataplaneConfigName, Namespace: ns}},
 		"binding":      &rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Name: dataplaneName, Namespace: ns}},
-		"webhook":      &admissionv1.MutatingWebhookConfiguration{ObjectMeta: metav1.ObjectMeta{Name: webhookConfigName}},
-		"endpoints":    &discoveryv1.EndpointSlice{ObjectMeta: metav1.ObjectMeta{Name: webhookName, Namespace: ns}, AddressType: discoveryv1.AddressTypeIPv4},
+		"webhook":      &admissionv1.MutatingWebhookConfiguration{ObjectMeta: metav1.ObjectMeta{Name: WebhookConfiguration}},
 		"legacyDeploy": &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: legacyController, Namespace: ns}},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -438,7 +431,7 @@ func TestGuardContainment(t *testing.T) {
 		},
 		"audit only binding": func(t *testing.T, env *component.Env) {
 			binding := &admissionv1.ValidatingAdmissionPolicyBinding{}
-			require.NoError(t, env.Client.Get(t.Context(), client.ObjectKey{Name: "racer-webhook-configuration"}, binding))
+			require.NoError(t, env.Client.Get(t.Context(), client.ObjectKey{Name: "racer-lease"}, binding))
 			binding.Spec.ValidationActions = []admissionv1.ValidationAction{admissionv1.Audit}
 			require.NoError(t, env.Client.Update(t.Context(), binding))
 		},
@@ -533,7 +526,7 @@ func legacyObjects(ns string) []client.Object {
 		},
 		&corev1.ServiceAccount{ObjectMeta: meta(renamedDataplane)},
 		&admissionv1.MutatingWebhookConfiguration{
-			ObjectMeta: cluster(webhookConfigName),
+			ObjectMeta: cluster(WebhookConfiguration),
 			Webhooks: []admissionv1.MutatingWebhook{{Name: "racer-object-sidecar.racer.unbounded-cloud.io", ClientConfig: admissionv1.WebhookClientConfig{
 				CABundle: []byte("old-ca"), Service: &admissionv1.ServiceReference{Name: legacyController, Namespace: ns},
 			}}},
@@ -624,8 +617,8 @@ func TestLegacyControllerMigration(t *testing.T) {
 	require.Equal(t, string(state.UID), ds.Annotations[stateUIDAnnotation])
 
 	webhook := &admissionv1.MutatingWebhookConfiguration{}
-	require.NoError(t, env.Client.Get(t.Context(), client.ObjectKey{Name: webhookConfigName}, webhook))
-	require.Equal(t, webhookName, webhook.Webhooks[0].ClientConfig.Service.Name)
+	require.NoError(t, env.Client.Get(t.Context(), client.ObjectKey{Name: WebhookConfiguration}, webhook))
+	require.Equal(t, "unbounded-operator-webhook", webhook.Webhooks[0].ClientConfig.Service.Name)
 }
 
 func TestLegacyMigrationKeepsUnboundAndUnmanagedObjects(t *testing.T) {
@@ -1038,7 +1031,7 @@ func TestLegacyForeignStampIsNeverDeletedOrAdopted(t *testing.T) {
 	for name, obj := range map[string]client.Object{
 		"dataplane": &appsv1.DaemonSet{ObjectMeta: metav1.ObjectMeta{Name: dataplaneName, Namespace: ns}},
 		"account":   &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: dataplaneName, Namespace: ns}},
-		"webhook":   &admissionv1.MutatingWebhookConfiguration{ObjectMeta: metav1.ObjectMeta{Name: webhookConfigName}},
+		"webhook":   &admissionv1.MutatingWebhookConfiguration{ObjectMeta: metav1.ObjectMeta{Name: WebhookConfiguration}},
 		"config":    &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: dataplaneConfigName, Namespace: ns}},
 	} {
 		t.Run("adopt "+name, func(t *testing.T) {
@@ -1239,4 +1232,40 @@ func TestLegacyReplacedVersionIsPreserved(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Earlier releases installed a Service, an EndpointSlice and two admission
+// policies so seats could serve the webhook. Owned leftovers are removed;
+// objects someone else manages are kept.
+func TestRetiredWebhookObjectsAreRemoved(t *testing.T) {
+	ns := "custom-system"
+	owned := map[string]string{managerLabel: component.FieldOwner}
+	objects := []client.Object{
+		cacheObject("cache"),
+		&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: retiredWebhookService, Namespace: ns, Annotations: owned}},
+		&discoveryv1.EndpointSlice{ObjectMeta: metav1.ObjectMeta{Name: retiredWebhookService, Namespace: ns, Labels: owned}, AddressType: discoveryv1.AddressTypeIPv4},
+		&admissionv1.ValidatingAdmissionPolicy{ObjectMeta: metav1.ObjectMeta{Name: "racer-webhook-configuration", Annotations: owned}},
+		&admissionv1.ValidatingAdmissionPolicyBinding{ObjectMeta: metav1.ObjectMeta{Name: "racer-webhook-configuration", Annotations: owned}},
+		&admissionv1.ValidatingAdmissionPolicy{ObjectMeta: metav1.ObjectMeta{Name: "racer-webhook-endpoints", Annotations: owned}},
+		// Not the operator's: kept.
+		&admissionv1.ValidatingAdmissionPolicyBinding{ObjectMeta: metav1.ObjectMeta{Name: "racer-webhook-endpoints"}},
+	}
+
+	for _, obj := range objects {
+		obj.SetUID(types.UID(uuid.NewString()))
+	}
+
+	env := testEnv(t, objects...)
+	initialize(t, env)
+
+	gone := func(obj client.Object) bool {
+		return apierrors.IsNotFound(env.Client.Get(t.Context(), client.ObjectKeyFromObject(obj), obj))
+	}
+
+	require.True(t, gone(&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: retiredWebhookService, Namespace: ns}}))
+	require.True(t, gone(&discoveryv1.EndpointSlice{ObjectMeta: metav1.ObjectMeta{Name: retiredWebhookService, Namespace: ns}}))
+	require.True(t, gone(&admissionv1.ValidatingAdmissionPolicy{ObjectMeta: metav1.ObjectMeta{Name: "racer-webhook-configuration"}}))
+	require.True(t, gone(&admissionv1.ValidatingAdmissionPolicyBinding{ObjectMeta: metav1.ObjectMeta{Name: "racer-webhook-configuration"}}))
+	require.True(t, gone(&admissionv1.ValidatingAdmissionPolicy{ObjectMeta: metav1.ObjectMeta{Name: "racer-webhook-endpoints"}}))
+	require.False(t, gone(&admissionv1.ValidatingAdmissionPolicyBinding{ObjectMeta: metav1.ObjectMeta{Name: "racer-webhook-endpoints"}}))
 }

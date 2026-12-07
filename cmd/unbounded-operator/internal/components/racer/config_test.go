@@ -58,7 +58,7 @@ func TestValidateDataplaneConfigRejects(t *testing.T) {
 		{"RACER_CUDA", "true", "is not a recognized setting"},
 		{"RACER_NAMESPACE", "other", "is set by the operator"},
 		{"RACER_POD_IP", "", "is set by the operator"},
-		{"RACER_OBJECT_IMAGE", "x", "is set by the operator"},
+		{"RACER_OBJECT_IMAGE", "x", "is retired"},
 		{"RACER_SHARES", "4", "is retired"},
 		{"RACER_PLAINTEXT_BYTES", "268435456", "is retired"},
 		{"RACER_PEER_LISTEN", "[::]:8082", "is retired"},
@@ -282,7 +282,7 @@ func TestDataplaneSettingsSurface(t *testing.T) {
 		"RACER_CONTROL_SEATS", "RACER_NVIDIA", "RACER_LOG", "RACER_PPROF_ENABLED",
 	}, settings)
 
-	ds, err := workload.DaemonSet(workload.DefaultConfig("custom-system", "racer:v1", "racer-object:v1"))
+	ds, err := workload.DaemonSet(workload.DefaultConfig("custom-system", "racer:v1"))
 	require.NoError(t, err)
 
 	var podEnv []string

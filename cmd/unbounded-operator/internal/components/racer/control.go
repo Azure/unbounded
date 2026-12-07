@@ -7,11 +7,11 @@ import (
 	"context"
 	"fmt"
 
+	admissionv1 "k8s.io/api/admissionregistration/v1"
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/Azure/unbounded/cmd/unbounded-operator/internal/component"
@@ -19,8 +19,7 @@ import (
 )
 
 const (
-	stateName   = "racer-state"
-	webhookName = "racer-webhook"
+	stateName = "racer-state"
 
 	// stateUIDAnnotation records, on the dataplane DaemonSet and
 	// ServiceAccount, the racer-state Secret the installation runs on. A
@@ -37,10 +36,9 @@ type controlState struct {
 	uid string
 }
 
-// planControl adds the webhook Service and creates the state Secret, Leases,
-// and EndpointSlice when absent. Existing runtime-owned objects are never
-// written. It fails closed when racer-state is gone or replaced after the
-// installation recorded it.
+// planControl creates the state Secret and Leases when absent. Existing
+// runtime-owned objects are never written. It fails closed when racer-state
+// is gone or replaced after the installation recorded it.
 func planControl(ctx context.Context, env *component.Env, plan *component.Plan, recorded string) (controlState, error) {
 	objects, err := env.DecodeManifestFiles(manifests.Manifests, []string{"control.yaml"}, nil)
 	if err != nil {
@@ -50,17 +48,6 @@ func planControl(ctx context.Context, env *component.Env, plan *component.Plan, 
 	var state controlState
 
 	for _, obj := range objects {
-		if obj.GetKind() == "Service" {
-			op, err := ownedOperation(ctx, env, component.Operation{Kind: component.OpApply, Object: obj, Component: name})
-			if err != nil {
-				return controlState{}, err
-			}
-
-			plan.Add(op)
-
-			continue
-		}
-
 		current := obj.DeepCopy()
 
 		err := env.LiveReader().Get(ctx, client.ObjectKeyFromObject(obj), current)
@@ -90,96 +77,36 @@ func planControl(ctx context.Context, env *component.Env, plan *component.Plan, 
 		}
 	}
 
-	if err := planEndpointSlice(ctx, env, plan); err != nil {
-		return controlState{}, err
-	}
-
 	return state, nil
 }
 
-// planEndpointSlice creates the empty racer-webhook EndpointSlice. A slice
-// holds one address family, and the address type is immutable, so it follows
-// the primary family of the selector-less Service: the family of its
-// ClusterIP, which the API server dials for the webhook. That family may
-// differ from status.podIP, for example on dual-stack hostNetwork Pods, so
-// seats serve the webhook on each Pod IP family and the primary publishes the
-// one matching this slice. It waits for the Service to exist.
-//
-// When the Service was recreated with a different primary family, the
-// existing slice is replaced: the executor runs removals before writes, so
-// the delete and the create land in the same pass.
-func planEndpointSlice(ctx context.Context, env *component.Env, plan *component.Plan) error {
-	service := &corev1.Service{}
-
-	err := env.LiveReader().Get(ctx, objectKey(env, webhookName), service)
-	serviceFound := err == nil
-
-	if err != nil && !apierrors.IsNotFound(err) {
-		return err
+// retiredWebhookObjects are what earlier releases installed so that seats
+// could serve the webhook: the selectorless Service and its EndpointSlice,
+// and the policies that limited the dataplane's writes to them.
+func retiredWebhookObjects() []legacyObject {
+	core, admission := corev1.SchemeGroupVersion, admissionv1.SchemeGroupVersion
+	objects := []legacyObject{
+		legacy(&corev1.Service{ObjectMeta: objectMeta(retiredWebhookService)}, core.WithKind("Service")),
+		legacy(&discoveryv1.EndpointSlice{ObjectMeta: objectMeta(retiredWebhookService)}, discoveryv1.SchemeGroupVersion.WithKind("EndpointSlice")),
 	}
 
-	current := &discoveryv1.EndpointSlice{}
-
-	err = env.LiveReader().Get(ctx, objectKey(env, webhookName), current)
-	if err != nil && !apierrors.IsNotFound(err) {
-		return err
+	for _, policy := range retiredWebhookPolicies {
+		objects = append(objects,
+			legacy(&admissionv1.ValidatingAdmissionPolicyBinding{ObjectMeta: objectMeta(policy)}, admission.WithKind("ValidatingAdmissionPolicyBinding")),
+			legacy(&admissionv1.ValidatingAdmissionPolicy{ObjectMeta: objectMeta(policy)}, admission.WithKind("ValidatingAdmissionPolicy")))
 	}
 
-	if err == nil {
-		current.SetGroupVersionKind(discoveryv1.SchemeGroupVersion.WithKind("EndpointSlice"))
-
-		if err := validateAdoptable(ctx, env, current); err != nil {
-			return err
-		}
-
-		if !serviceFound || current.AddressType == serviceFamily(service) {
-			return nil
-		}
-
-		if current.Labels[managerLabel] != component.FieldOwner || current.Labels[discoveryv1.LabelManagedBy] != sliceManager {
-			return fmt.Errorf("EndpointSlice %s has address type %s but Service %s is %s, and the slice is not labeled as operator created; delete it to let the operator recreate it",
-				webhookName, current.AddressType, webhookName, serviceFamily(service))
-		}
-
-		stale := current.DeepCopy()
-		stale.SetManagedFields(nil)
-		plan.Add(component.Operation{Kind: component.OpDelete, Object: component.ToUnstructured(stale), Component: name})
-	}
-
-	if !serviceFound {
-		return nil
-	}
-
-	slice := &discoveryv1.EndpointSlice{
-		TypeMeta: metav1.TypeMeta{APIVersion: discoveryv1.SchemeGroupVersion.String(), Kind: "EndpointSlice"},
-		ObjectMeta: metav1.ObjectMeta{
-			Name: webhookName, Namespace: env.Namespace,
-			Labels: map[string]string{
-				discoveryv1.LabelServiceName: webhookName,
-				// Keeps the EndpointSlice controller and mirroring away.
-				discoveryv1.LabelManagedBy: sliceManager,
-				managerLabel:               component.FieldOwner,
-			},
-		},
-		AddressType: serviceFamily(service),
-		Ports:       []discoveryv1.EndpointPort{{Name: ptr.To("webhook"), Port: ptr.To(int32(9443)), Protocol: ptr.To(corev1.ProtocolTCP)}},
-		Endpoints:   []discoveryv1.Endpoint{},
-	}
-
-	plan.Add(component.Operation{Kind: component.OpCreateIfAbsent, Object: component.ToUnstructured(slice), Component: name})
-
-	return nil
+	return objects
 }
 
-// sliceManager is the EndpointSlice managed-by label value for racer-webhook.
-const sliceManager = "racer.unbounded-cloud.io"
+const retiredWebhookService = "racer-webhook"
 
-// serviceFamily returns the EndpointSlice address type matching the primary
-// IP family of a Service.
-func serviceFamily(service *corev1.Service) discoveryv1.AddressType {
-	if len(service.Spec.IPFamilies) != 0 && service.Spec.IPFamilies[0] == corev1.IPv6Protocol {
-		return discoveryv1.AddressTypeIPv6
-	}
+var retiredWebhookPolicies = []string{"racer-webhook-configuration", "racer-webhook-endpoints"}
 
-	return discoveryv1.AddressTypeIPv4
+// planRetiredWebhookCleanup deletes the retired webhook objects this operator
+// owns. Objects someone else manages are left alone.
+func planRetiredWebhookCleanup(ctx context.Context, env *component.Env, plan *component.Plan) error {
+	_, err := planRenamedDeletes(ctx, env, plan, retiredWebhookObjects())
+
+	return err
 }

@@ -97,8 +97,9 @@ func TestStaticAndHelmRenders(t *testing.T) {
 			"Role/unbounded-operator-registry-auth-migration",
 			"RoleBinding/unbounded-operator-registry-auth-migration",
 		},
-		"03-configmap.yaml":  {"ConfigMap/unbounded-operator-config"},
-		"04-deployment.yaml": {"Deployment/unbounded-operator"},
+		"03-configmap.yaml":       {"ConfigMap/unbounded-operator-config"},
+		"04-deployment.yaml":      {"Deployment/unbounded-operator"},
+		"05-webhook-service.yaml": {"Service/unbounded-operator-webhook"},
 	}
 
 	for _, tc := range []staticRender{

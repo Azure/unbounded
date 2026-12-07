@@ -5,7 +5,8 @@
 // Every dataplane Pod runs the Racer control plane, so the operator only
 // installs static objects: the DaemonSet, its identity, RBAC, admission
 // policies, the webhook configuration, and empty runtime state. It holds no
-// keys, certificates, or authority state.
+// Racer keys, certificates, or authority state. The operator itself serves
+// the object sidecar webhook.
 package racer
 
 import (
@@ -28,9 +29,15 @@ import (
 	manifests "github.com/Azure/unbounded/deploy/racer"
 )
 
+// WebhookConfiguration names the MutatingWebhookConfiguration this component
+// installs. The operator serves it and keeps its caBundle.
+const WebhookConfiguration = "racer-object-sidecar-injector"
+
+// ObjectImage is the racer-object sidecar image the webhook injects.
+func ObjectImage(cfg component.Config) string { return cfg.Image(objectImageName) }
+
 const (
 	name                = "racer"
-	webhookConfigName   = "racer-object-sidecar-injector"
 	pendingRequeue      = 5 * time.Second
 	reasonMigrating     = "MigratingController"
 	reasonGuards        = "AdmissionGuardUnavailable"
@@ -175,6 +182,10 @@ func planInstall(ctx context.Context, env *component.Env, plan *component.Plan, 
 		plan.Add(op)
 	}
 
+	if err := planRetiredWebhookCleanup(ctx, env, plan); err != nil {
+		return nil, component.Result{}, err
+	}
+
 	recorded, err := recordedStateUID(ctx, env)
 	if err != nil {
 		return nil, component.Result{}, err
@@ -261,7 +272,7 @@ func planInstall(ctx context.Context, env *component.Env, plan *component.Plan, 
 func (Component) SetupWatches(b *builder.Builder, env *component.Env) {
 	b.Watches(&admissionv1.ValidatingAdmissionPolicy{}, env.RequestSingleton(), builder.WithPredicates(guardPredicate()))
 	b.Watches(&admissionv1.ValidatingAdmissionPolicyBinding{}, env.RequestSingleton(), builder.WithPredicates(guardPredicate()))
-	b.Watches(&admissionv1.MutatingWebhookConfiguration{}, env.RequestSingleton(), builder.WithPredicates(predicate.NewPredicateFuncs(func(obj client.Object) bool { return obj.GetName() == webhookConfigName })))
+	b.Watches(&admissionv1.MutatingWebhookConfiguration{}, env.RequestSingleton(), builder.WithPredicates(predicate.NewPredicateFuncs(func(obj client.Object) bool { return obj.GetName() == WebhookConfiguration })))
 	b.Watches(&racerv1.ClusterCache{}, env.RequestSingleton(), builder.WithPredicates(clusterCachePredicate()))
 	b.Watches(&appsv1.Deployment{}, env.RequestSingleton(), builder.WithPredicates(env.ManagedWorkloadPredicate(env.InNamespaceNamed(legacyController))))
 	b.Watches(&appsv1.DaemonSet{}, env.RequestSingleton(), builder.WithPredicates(env.ManagedWorkloadPredicate(runtimeWorkload(env))))

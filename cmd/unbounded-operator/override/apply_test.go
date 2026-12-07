@@ -198,7 +198,7 @@ func TestApplyRacerEnvironmentParity(t *testing.T) {
 }
 
 func TestApplyRacerManifestEnvironmentParity(t *testing.T) {
-	ds, err := workload.DaemonSet(workload.DefaultConfig("unbounded-system", "racer:test", "racer-object:test"))
+	ds, err := workload.DaemonSet(workload.DefaultConfig("unbounded-system", "racer:test"))
 	if err != nil {
 		t.Fatal(err)
 	}

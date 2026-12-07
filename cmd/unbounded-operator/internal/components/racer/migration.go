@@ -285,7 +285,7 @@ func planLegacyRestamp(ctx context.Context, env *component.Env, plan *component.
 		legacy(&rbacv1.RoleBinding{ObjectMeta: objectMeta(dataplaneName)}, rbac.WithKind("RoleBinding")),
 		legacy(&rbacv1.ClusterRole{ObjectMeta: objectMeta(dataplaneName)}, rbac.WithKind("ClusterRole")),
 		legacy(&rbacv1.ClusterRoleBinding{ObjectMeta: objectMeta(dataplaneName)}, rbac.WithKind("ClusterRoleBinding")),
-		legacy(&admissionv1.MutatingWebhookConfiguration{ObjectMeta: objectMeta(webhookConfigName)}, admissionv1.SchemeGroupVersion.WithKind("MutatingWebhookConfiguration")),
+		legacy(&admissionv1.MutatingWebhookConfiguration{ObjectMeta: objectMeta(WebhookConfiguration)}, admissionv1.SchemeGroupVersion.WithKind("MutatingWebhookConfiguration")),
 	}
 
 	// The retired installation applied its dataplane under the pre-rename
