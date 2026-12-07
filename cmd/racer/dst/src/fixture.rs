@@ -1,7 +1,7 @@
 //! A minimal test node built from racer-io primitives only.
 //!
 //! A small, fast Full-fidelity workload that exercises real racer-io code
-//! without the whole application: two [`Lane`]s per node on `Driver::Sim`.
+//! without the whole application: two [`LaneRole`]s per node on `Driver::Sim`.
 //! The world tests and the `lane-pair` scenarios use it.
 //!
 //! - `writer`: opens `/state` on the node's simulated disk, recovers its
@@ -18,7 +18,6 @@
 use std::{path::Path, sync::Arc};
 
 use racer_io::{
-    exec::Lane,
     ring::OpCtx,
     xthread::command::{Completion, Mailbox},
 };
@@ -56,7 +55,7 @@ pub fn lane_pair(env: &NodeEnv, rounds: u64) -> racer_io::Result<Roles> {
     let writer_done = DoneFlag::default();
     let checker_done = DoneFlag::default();
 
-    let writer_lane = Lane::new(writer.clone(), writer_done.clone());
+    let writer_lane = LaneRole::new(writer.clone(), writer_done.clone());
     writer_lane.executor.spawn_detached(write_loop(
         writer,
         mailbox.clone(),
@@ -64,13 +63,13 @@ pub fn lane_pair(env: &NodeEnv, rounds: u64) -> racer_io::Result<Roles> {
         rounds,
         writer_done,
     ));
-    let checker_lane = Lane::new(checker, checker_done.clone());
+    let checker_lane = LaneRole::new(checker, checker_done.clone());
     checker_lane
         .executor
         .spawn_detached(serve(mailbox, env.clone(), checker_done));
     Ok(vec![
-        ("writer".into(), Box::new(LaneRole(writer_lane))),
-        ("checker".into(), Box::new(LaneRole(checker_lane))),
+        ("writer".into(), Box::new(writer_lane)),
+        ("checker".into(), Box::new(checker_lane)),
     ])
 }
 

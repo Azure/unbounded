@@ -43,7 +43,7 @@ use std::{
 use racer_io::{
     Driver, Reactor, Rng, WorkerCtx,
     ctx::VirtualClock,
-    exec::{Lane, Next, Role, Tick},
+    exec::{LocalExecutor, Next},
     ring::Config,
     sim::SimOs,
 };
@@ -57,10 +57,10 @@ use crate::{
 
 /// A role as the DST scheduler sees it.
 ///
-/// [`LaneRole`] adapts a `racer_io` [`Lane`]. Other roles (crypto helpers,
+/// [`LaneRole`] runs one reactor and executor. Other roles (crypto helpers,
 /// RDMA owners) implement this directly over their racer-io parts.
 pub trait SimRole {
-    /// One bounded nonblocking step (`racer_io::exec::Role::step`).
+    /// One bounded nonblocking step (one turn, like `racer_io::exec::Role::step`).
     fn step(&mut self) -> racer_io::Result<Next>;
 
     /// Whether a wake source fired since the last step: a completion is
@@ -72,24 +72,62 @@ pub trait SimRole {
     fn pending(&self) -> bool;
 }
 
-/// [`SimRole`] over a racer-io lane.
-pub struct LaneRole<T>(pub Lane<T>);
+/// [`SimRole`] over one reactor and executor, finishing when its
+/// [`DoneFlag`] is set.
+///
+/// Each step is `reap (budget) -> run ready tasks (budget)`.
+pub struct LaneRole {
+    /// The lane reactor.
+    pub reactor: Reactor,
 
-impl<T: Tick> SimRole for LaneRole<T> {
-    fn step(&mut self) -> racer_io::Result<Next> {
-        self.0.step()
-    }
+    /// The lane executor.
+    pub executor: LocalExecutor,
 
-    fn woken(&self) -> bool {
-        self.0.has_pending_wake()
-    }
+    /// Set by the lane's tasks when it should exit.
+    pub done: DoneFlag,
+}
 
-    fn pending(&self) -> bool {
-        self.0.has_pending_work()
+impl LaneRole {
+    /// CQEs reaped and tasks polled per step.
+    const BUDGET: usize = 256;
+
+    /// A lane over `reactor` that exits once `done` is set.
+    pub fn new(reactor: Reactor, done: DoneFlag) -> Self {
+        let executor = LocalExecutor::new(Some(reactor.wake_handle()));
+        Self {
+            reactor,
+            executor,
+            done,
+        }
     }
 }
 
-/// A lane [`Tick`] that finishes when its flag is set.
+impl SimRole for LaneRole {
+    fn step(&mut self) -> racer_io::Result<Next> {
+        self.reactor.reap(Self::BUDGET)?;
+        self.executor.run_ready(Self::BUDGET);
+        if self.done.0.get() {
+            return Ok(Next::Done);
+        }
+        if self.woken() {
+            return Ok(Next::Ready);
+        }
+        Ok(self
+            .reactor
+            .next_deadline()
+            .map_or(Next::Idle, Next::WaitUntil))
+    }
+
+    fn woken(&self) -> bool {
+        self.executor.has_ready() || self.reactor.has_ready()
+    }
+
+    fn pending(&self) -> bool {
+        !self.executor.is_empty() || self.reactor.in_flight() > 0
+    }
+}
+
+/// A flag that finishes a [`LaneRole`] when set.
 #[derive(Clone, Debug, Default)]
 pub struct DoneFlag(pub Rc<Cell<bool>>);
 
@@ -97,12 +135,6 @@ impl DoneFlag {
     /// Mark the lane finished.
     pub fn set(&self) {
         self.0.set(true);
-    }
-}
-
-impl Tick for DoneFlag {
-    fn done(&self) -> bool {
-        self.0.get()
     }
 }
 

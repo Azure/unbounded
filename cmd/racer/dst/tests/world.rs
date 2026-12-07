@@ -18,7 +18,7 @@ use racer_dst::{
     scenarios,
     world::{DoneFlag, Fault, LaneRole, SimRole, wall_nanos},
 };
-use racer_io::{ctx::VirtualClock, exec::Lane, exec::Next, sim::SimOs};
+use racer_io::{ctx::VirtualClock, exec::Next, sim::SimOs};
 
 fn counter(os: &SimOs) -> u64 {
     let bytes = os.read_file(Path::new("/state/counter")).unwrap();
@@ -192,9 +192,9 @@ fn os_operations_are_charged_from_the_cost_table() {
 fn pending_work_without_wake_is_a_liveness_failure() {
     let s = Scenario::new("t").roles(|env| {
         let mut roles: racer_dst::world::Roles = Vec::new();
-        let lane = Lane::new(env.reactor(1, 8)?, DoneFlag::default());
+        let lane = LaneRole::new(env.reactor(1, 8)?, DoneFlag::default());
         lane.executor.spawn_detached(pending::<()>());
-        roles.push(("stuck".into(), Box::new(LaneRole(lane))));
+        roles.push(("stuck".into(), Box::new(lane)));
         Ok(roles)
     });
     let out = s.run(Choices::seeded(1));
@@ -344,13 +344,10 @@ fn safety_invariants_and_role_reports_fail_the_run() {
     assert_eq!((failure.class, failure.step), (Class::Safety, 11));
     let s = Scenario::new("t").roles(|env| {
         let report = env.report.clone();
-        let lane = Lane::new(env.reactor(1, 8)?, DoneFlag::default());
+        let lane = LaneRole::new(env.reactor(1, 8)?, DoneFlag::default());
         lane.executor
             .spawn_detached(async move { report.violation("bytes differ") });
-        Ok(vec![(
-            "r".into(),
-            Box::new(LaneRole(lane)) as Box<dyn SimRole>,
-        )])
+        Ok(vec![("r".into(), Box::new(lane) as Box<dyn SimRole>)])
     });
     let failure = s.run(Choices::seeded(1)).failure.unwrap();
     assert_eq!(failure.name, "role-assert");
@@ -540,4 +537,35 @@ fn shared_network_partitions_and_board() {
         .end(10 * MILLIS);
     let out = run_twice(&s, &Source::Seed(3)).unwrap();
     assert_eq!(out.failure, None);
+}
+
+#[test]
+fn lane_role_reports_wake_and_pending_work() {
+    let os = SimOs::new();
+    let clock = VirtualClock::new();
+    let reactor = racer_io::Reactor::new(
+        racer_io::Driver::Sim(os.clone()),
+        racer_io::ring::Config::new(8),
+        racer_io::WorkerCtx::simulated(&clock, 1, 1),
+    )
+    .unwrap();
+    let mut lane = LaneRole::new(reactor, DoneFlag::default());
+    assert!(!lane.woken() && !lane.pending());
+    let (_left, right) = os.socket_pair();
+    let recv = lane.reactor.recv(
+        std::rc::Rc::new(right),
+        vec![0; 4],
+        (),
+        &racer_io::ring::OpCtx::none(),
+    );
+    lane.executor.spawn_detached(async move {
+        let _ = recv.await;
+    });
+    assert!(lane.woken() && lane.pending());
+    while lane.step().unwrap() == Next::Ready {}
+    // The receive waits for a peer: work is pending, nothing wakes it.
+    assert!(!lane.woken());
+    assert!(lane.pending());
+    lane.done.set();
+    assert_eq!(lane.step().unwrap(), Next::Done);
 }

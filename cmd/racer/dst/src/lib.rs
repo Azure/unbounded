@@ -33,24 +33,18 @@
 //! run), `DST_FILTER` (scenario name substring). A failure prints a shrunk
 //! `words=` entry; check it into `dst/seeds/regressions.txt`.
 //!
-//! # Plugging in the real application (Full fidelity)
+//! # Roles
 //!
 //! A scenario's node factory ([`Scenario::roles`]) receives a
-//! [`world::NodeEnv`] and returns the node's roles. For Full fidelity the
-//! factory assembles the real `racer` application through the same
-//! `Application` path as `main`, with:
-//!
-//! - every reactor built by [`world::NodeEnv::reactor`] (or on
-//!   `Driver::Sim(env.os.clone())` with [`world::NodeEnv::worker_ctx`]), so
-//!   disk, sockets and timers are simulated and time and entropy come from the
-//!   world;
-//! - every thread of the production process returned as one role: I/O lanes
-//!   wrap `racer_io::exec::Lane` in [`world::LaneRole`]; other roles
-//!   (crypto helpers, RDMA owner, GPU executors, authority shell) implement
-//!   [`world::SimRole`] over their racer-io parts;
-//! - per-node context for former process globals, so crash/restart
-//!   ([`world::Fault::Crash`], [`world::Fault::Restart`]) rebuilds a node
-//!   through the real startup path on the surviving simulated disk.
+//! [`world::NodeEnv`] and returns the node's roles. Reactors built by
+//! [`world::NodeEnv::reactor`] (or on `Driver::Sim(env.os.clone())` with
+//! [`world::NodeEnv::worker_ctx`]) simulate disk, sockets and timers and take
+//! time and entropy from the world. [`world::LaneRole`] runs one reactor and
+//! executor; other roles implement [`world::SimRole`] directly. App scenarios
+//! ([`app`]) run one `racer::app::dst` replay to completion inside a single
+//! role step: the application drives its own simulated lanes. Crash and
+//! restart ([`world::Fault::Crash`], [`world::Fault::Restart`]) rebuild a
+//! node's roles on the surviving simulated disk.
 //!
 //! Application observations become invariants: roles report violations via
 //! [`world::Reporter`] and fold observed data into the [`world::Trace`].
