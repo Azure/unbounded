@@ -106,6 +106,46 @@ func TestScheduleCountsUnavailableNodes(t *testing.T) {
 	}
 }
 
+// TestScheduleIgnoresOperationsThatDontRun checks that only a MachineOperation
+// that may run keeps its Machine from updating. A selector operation creates
+// a held operation for every Machine it targets, so counting held ones would
+// stop updates across a Site until its rollout finished.
+func TestScheduleIgnoresOperationsThatDontRun(t *testing.T) {
+	t.Parallel()
+
+	held := machineOperation("due")
+	held.Spec.Suspend = true
+	held.Status = unboundedv1alpha3.MachineOperationStatus{}
+
+	finished := machineOperation("due")
+	finished.Status.Phase = unboundedv1alpha3.OperationPhaseComplete
+
+	released := machineOperation("due")
+	released.Status = unboundedv1alpha3.MachineOperationStatus{}
+
+	for name, tt := range map[string]struct {
+		operation   *unboundedv1alpha3.MachineOperation
+		wantChecked bool
+	}{
+		"held until a rollout releases it": {operation: held, wantChecked: true},
+		"finished":                         {operation: finished, wantChecked: true},
+		"released, not yet started":        {operation: released},
+		"running":                          {operation: machineOperation("due")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			c := schedule(t, testSite("edge", nil), testNode(t, "due", "edge", running), testMachine(t, "due", nil), tt.operation)
+
+			if tt.wantChecked {
+				assert.Equal(t, []string{"due"}, checking(t, c, "due"))
+			} else {
+				assert.Empty(t, checking(t, c, "due"))
+			}
+		})
+	}
+}
+
 func TestHolds(t *testing.T) {
 	t.Parallel()
 

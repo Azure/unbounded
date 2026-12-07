@@ -151,7 +151,8 @@ into the node stack's container instead, and graceful node shutdown
 2. Nodes already unavailable for other reasons use slots too, each counted
    once: nodes that are not Ready, nodes someone else cordoned, and nodes whose
    Machine has an unfinished MachineOperation or no Node, as while it's
-   rebuilt.
+   rebuilt. An operation a selector rollout holds until its turn doesn't
+   count, since it doesn't run until the rollout releases it.
 3. A node held after it restarted into a new version stops its app: no node of
    that app gets a slot, in any Site, until a person clears the hold. A node
    held for any other reason keeps only itself from updating (section 4.9).
@@ -483,7 +484,8 @@ To make a stop visible:
    survive too.
 3. **Other maintenance.** Unbounded has no shared way yet for components that
    restart or replace nodes to claim a node. Until it does, the service skips
-   nodes whose Machine has an unfinished MachineOperation or is being rebuilt.
+   nodes whose Machine has an unfinished MachineOperation that isn't held, or
+   is being rebuilt.
    When Unbounded defines such a claim, the service takes it for each update,
    and Unbounded's Karpenter plugin should respect it.
 4. **Turning the component off.** Updates past `finalize` finish on the node.

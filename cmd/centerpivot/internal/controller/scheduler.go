@@ -294,7 +294,9 @@ func (s *Scheduler) nodesByName(ctx context.Context) (map[string]*corev1.Node, e
 }
 
 // busyMachines returns the Machines with an unfinished MachineOperation: other
-// maintenance may restart or replace them.
+// maintenance may restart or replace them. A held operation doesn't count: it
+// doesn't run until a rollout releases it, and doesn't make other work on its
+// Machine wait.
 func (s *Scheduler) busyMachines(ctx context.Context) (map[string]bool, error) {
 	var list unboundedv1alpha3.MachineOperationList
 	if err := s.Client.List(ctx, &list); err != nil {
@@ -303,8 +305,9 @@ func (s *Scheduler) busyMachines(ctx context.Context) (map[string]bool, error) {
 
 	busy := map[string]bool{}
 
-	for _, operation := range list.Items {
-		if operation.Spec.MachineRef != "" && !operation.Status.IsTerminal() {
+	for i := range list.Items {
+		operation := &list.Items[i]
+		if operation.Spec.MachineRef != "" && !operation.Status.IsTerminal() && !operation.IsHeld() {
 			busy[operation.Spec.MachineRef] = true
 		}
 	}
