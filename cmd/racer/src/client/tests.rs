@@ -546,7 +546,7 @@ mod recovery {
                 fs::read_dir(fixture.socket().parent().unwrap())
                     .unwrap()
                     .count(),
-                3
+                2
             );
             fixture.reconcile(&[]).unwrap();
             assert!(!fixture.socket().exists());
@@ -610,21 +610,33 @@ mod recovery {
             } else {
                 for mode in [0o755, 0o777] {
                     fs::set_permissions(&directory, fs::Permissions::from_mode(mode)).unwrap();
-                    assert_eq!(fixture.reconcile(&[definition()]), Err(Error::Io), "{kind}");
-                    assert_eq!(fs::metadata(&directory).unwrap().mode() & 0o7777, 0o755);
+                    if kind == "foreign-stale" && mode == 0o755 {
+                        // A dead canonical socket is recoverable now; the lock
+                        // and directory checks still apply.
+                        assert_eq!(fixture.reconcile(&[definition()]), Ok(()), "{kind}");
+                    } else {
+                        assert_eq!(fixture.reconcile(&[definition()]), Err(Error::Io), "{kind}");
+                    }
+                    if kind == "foreign-stale" {
+                        assert_eq!(fs::metadata(&directory).unwrap().mode() & 0o7777, mode);
+                    } else {
+                        assert_eq!(fs::metadata(&directory).unwrap().mode() & 0o7777, 0o755);
+                    }
                 }
             }
-            assert_eq!(
-                fs::symlink_metadata(fixture.socket()).ok().map(|m| m.ino()),
-                before
-            );
+            if kind != "foreign-stale" {
+                assert_eq!(
+                    fs::symlink_metadata(fixture.socket()).ok().map(|m| m.ino()),
+                    before
+                );
+            }
             assert_eq!(fs::read(&target).unwrap(), b"preserve");
             drop(foreign);
         }
     }
 
     #[test]
-    fn lock_replacement_and_live_witness_without_lock_are_refused() {
+    fn lock_replacement_and_live_socket_without_lock_are_refused() {
         let env = racer_io::Env::host();
         let fixture = Fixture::new(&env);
         fixture.reconcile(&[definition()]).unwrap();
@@ -647,34 +659,32 @@ mod recovery {
     }
 
     #[test]
-    fn recovery_preserves_stale_foreign_inode_and_recovers_unpublished_witness() {
+    fn recovery_preserves_foreign_canonical_and_recovers_temporary() {
         let env = racer_io::Env::host();
         let fixture = Fixture::new(&env);
         let directory = fixture.root.0.join("example/client");
         fs::create_dir_all(&directory).unwrap();
         fs::set_permissions(&directory, fs::Permissions::from_mode(0o755)).unwrap();
         let directory = File::open(directory).unwrap();
-        let witness =
-            file_path(&directory).join(".racer-owned-.racer-00000000000000000000000000000000");
-        let stale = UnixListener::bind(&witness).unwrap();
+        let staged = file_path(&directory).join(".racer-00000000000000000000000000000000");
+        let stale = UnixListener::bind(&staged).unwrap();
         // Parallel crash-owner tests spawn children. A concurrent fork can hold
         // this CLOEXEC descriptor until exec, so dropping our alias alone does
         // not guarantee a refused connection yet. Shut down the shared listener
-        // before dropping it to establish the stale-witness precondition.
+        // before dropping it to establish the stale-socket precondition.
         assert_eq!(
             unsafe { libc::shutdown(stale.as_raw_fd(), libc::SHUT_RDWR) },
             0
         );
         drop(stale);
         let socket = file_path(&directory).join("socket");
-        drop(UnixListener::bind(&socket).unwrap());
-        let inode = fs::metadata(&socket).unwrap().ino();
+        fs::write(&socket, b"foreign").unwrap();
         assert_eq!(fixture.reconcile(&[definition()]), Err(Error::Io));
-        assert_eq!(fs::metadata(&socket).unwrap().ino(), inode);
-        assert!(witness.exists());
+        assert_eq!(fs::read(&socket).unwrap(), b"foreign");
+        assert!(staged.exists());
         fs::remove_file(socket).unwrap();
         fixture.reconcile(&[definition()]).unwrap();
-        assert!(!witness.exists());
+        assert!(!staged.exists());
         let mut socket = fixture.connect();
         socket
             .write_all(&request("HEAD", "Connection: close\r\n"))
@@ -873,7 +883,8 @@ fn simulated_listener_preparation_rollback_and_real_http_exchange() {
     let mut changed = definition.clone();
     changed.id = CacheId("00000000-0000-4000-8000-000000000003".into());
     let prepared = futures::executor::block_on(listeners.prepare(&[changed], &scope())).unwrap();
-    assert_ne!(sim.metadata(&path).unwrap().0, inode);
+    // Preparation stages the temporary name; publication happens at commit.
+    assert_eq!(sim.metadata(&path).unwrap().0, inode);
     drop(prepared);
     assert_eq!(sim.metadata(&path).unwrap().0, inode);
     assert_eq!(sim.metadata(&path).unwrap().1 & 0o777, 0o666);
@@ -2597,11 +2608,7 @@ fn exchanged_listener_backlog_is_budgeted_routed_to_old_uid_and_released() {
         for entry in fs::read_dir(fixture.socket().parent().unwrap()).unwrap() {
             let metadata = entry.unwrap().metadata().unwrap();
             if metadata.ino() == old_inode {
-                assert_eq!(
-                    metadata.mode() & 0o777,
-                    0,
-                    "both old hard links are restricted"
-                );
+                assert_eq!(metadata.mode() & 0o777, 0, "the old socket is restricted");
             }
         }
         // A later publication must not clear an unfinished retirement backlog.
@@ -2655,7 +2662,7 @@ fn exchanged_listener_backlog_is_budgeted_routed_to_old_uid_and_released() {
             fs::read_dir(fixture.socket().parent().unwrap())
                 .unwrap()
                 .count(),
-            3
+            2
         );
     }
 }
@@ -2709,7 +2716,7 @@ fn retirement_accept_failure_and_retry_limit_release_the_listener() {
             fs::read_dir(fixture.socket().parent().unwrap())
                 .unwrap()
                 .count(),
-            3
+            2
         );
         assert_no_body_leases(&fixture);
     }
@@ -3140,7 +3147,7 @@ fn retirement_revocation_registry_bounds_queued_generations_after_fd_release() {
 }
 
 #[test]
-fn retirement_shutdown_overtaken_commit_defers_previous_socket_cleanup() {
+fn retirement_shutdown_overtaken_commit_cleans_up_without_publishing() {
     let env = racer_io::Env::host();
     let fixture = Fixture::new(&env);
     fixture.reconcile(&[definition()]).unwrap();
@@ -3160,17 +3167,9 @@ fn retirement_shutdown_overtaken_commit_defers_previous_socket_cleanup() {
     fixture.pump(1); // Consume stop_admission's old-owner cleanup before commit.
     assert!(
         old.upgrade().is_some(),
-        "the publication journal still owns it"
+        "the prepared transition still owns the previous listener"
     );
     prepared.commit();
-    assert!(
-        old.upgrade().is_some(),
-        "commit must defer the journal's previous owner"
-    );
-    assert!(
-        old_path.exists(),
-        "infallible commit must not unlink the old socket"
-    );
     fixture.pump(1);
     assert!(old.upgrade().is_none());
     assert!(!old_path.exists());
@@ -3217,7 +3216,7 @@ fn prepared_transition_rolls_back_bind_chmod_and_drop() {
     let prepared =
         futures::executor::block_on(fixture.listeners.prepare(&[changed.clone()], &scope()))
             .unwrap();
-    assert_ne!(fs::metadata(fixture.socket()).unwrap().ino(), inode);
+    assert_eq!(fs::metadata(fixture.socket()).unwrap().ino(), inode);
     assert_eq!(
         fs::metadata(fixture.socket()).unwrap().mode() & 0o777,
         0o666
@@ -3232,7 +3231,7 @@ fn prepared_transition_rolls_back_bind_chmod_and_drop() {
         fs::read_dir(fixture.socket().parent().unwrap())
             .unwrap()
             .count(),
-        3
+        2
     );
     let mut socket = fixture.connect();
     socket.write_all(&request("HEAD", "")).unwrap();
@@ -3274,7 +3273,7 @@ fn abandoned_prepare_future_removes_temporary_socket() {
         fs::read_dir(fixture.socket().parent().unwrap())
             .unwrap()
             .count(),
-        5
+        3
     );
     drop(future);
     assert_eq!(fs::metadata(fixture.socket()).unwrap().ino(), inode);
@@ -3282,13 +3281,13 @@ fn abandoned_prepare_future_removes_temporary_socket() {
         fs::read_dir(fixture.socket().parent().unwrap())
             .unwrap()
             .count(),
-        3
+        2
     );
     assert!(!fixture.listeners.preparing.get());
 }
 
 #[test]
-fn prepared_rename_failure_restores_already_exchanged_paths() {
+fn prepared_rename_failure_is_isolated_to_its_cache() {
     let env = racer_io::Env::host();
     let fixture = Fixture::new(&env);
     fixture.reconcile(&[definition()]).unwrap();
@@ -3300,37 +3299,36 @@ fn prepared_rename_failure_restores_already_exchanged_paths() {
     added.name = "added".into();
     added.client_socket = "/run/racer/added/client/socket".into();
     added.origin_socket = "/run/racer/added/origin/socket".into();
-    FAIL_RENAME_AFTER.with(|count| count.set(Some(1)));
-    assert!(
+    FAIL_RENAME_AFTER.with(|count| count.set(Some(0)));
+    let changed_id = changed.id.clone();
+    let added_id = added.id.clone();
+    let prepared =
         futures::executor::block_on(fixture.listeners.prepare(&[changed, added], &scope()))
-            .is_err()
-    );
-    assert_eq!(fs::metadata(fixture.socket()).unwrap().ino(), inode);
+            .unwrap();
+    prepared.commit();
+    // The first cache published; the second failed on its own and left the
+    // first one alone.
+    assert_ne!(fs::metadata(fixture.socket()).unwrap().ino(), inode);
     assert_eq!(
         fs::metadata(fixture.socket()).unwrap().mode() & 0o777,
         0o666
     );
-    assert_eq!(
-        fs::read_dir(fixture.socket().parent().unwrap())
-            .unwrap()
-            .count(),
-        3
+    assert!(
+        fixture
+            .listeners
+            .listeners
+            .borrow()
+            .contains_key(&changed_id)
     );
+    assert!(!fixture.listeners.listeners.borrow().contains_key(&added_id));
     assert_eq!(
         fs::read_dir(fixture.root.0.join("added/client"))
             .unwrap()
             .count(),
         1
     );
-    let mut socket = fixture.connect();
-    socket
-        .write_all(&request("HEAD", "Connection: close\r\n"))
-        .unwrap();
-    assert!(
-        fixture
-            .receive(&mut socket, true)
-            .starts_with(b"HTTP/1.1 200")
-    );
+    // The surviving listener accepts on the canonical path.
+    drop(fixture.connect());
 }
 
 #[test]
@@ -3366,7 +3364,7 @@ fn prepared_uid_reuse_and_foreign_replacement_are_inode_safe() {
     assert_eq!(fs::read(fixture.socket()).unwrap(), b"foreign");
     assert_eq!(fs::read(origin.join("socket")).unwrap(), b"origin");
     assert!(
-        fs::read_dir(fixture.socket().parent().unwrap())
+        !fs::read_dir(fixture.socket().parent().unwrap())
             .unwrap()
             .any(|entry| entry.unwrap().metadata().unwrap().ino() == inode)
     );
