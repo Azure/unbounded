@@ -17,6 +17,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	unboundedv1alpha3 "github.com/Azure/unbounded/api/machina/v1alpha3"
+	"github.com/Azure/unbounded/cmd/centerpivot/internal/drain"
 	"github.com/Azure/unbounded/cmd/centerpivot/internal/names"
 )
 
@@ -92,7 +93,13 @@ func TestScheduleCountsUnavailableNodes(t *testing.T) {
 		"cordoned":  {cordoned, testMachine(t, "cordoned", nil)},
 		"operation": {testNode(t, "busy", "edge", running), testMachine(t, "busy", nil), machineOperation("busy")},
 		// A Machine whose Node is gone, as while it's rebuilt.
-		"no Node":             {testMachine(t, "gone", nil)},
+		"no Node": {testMachine(t, "gone", nil)},
+		// An update that stopped after its drain began, before its moved
+		// workloads recovered.
+		"stopped, its workloads recovering": {
+			testNode(t, "busy", "edge", running),
+			testMachine(t, "busy", &State{Phase: PhaseIdle, Workloads: []drain.Workload{{Kind: "Deployment", Name: "web"}}}),
+		},
 		"no Node, mid-update": {testMachine(t, "gone", &State{Phase: PhaseDraining})},
 		"no Node, managed by its MachineConfiguration": {
 			configuredMachine(t, "gone", "acl-nodes"), configurationVersion("acl-nodes", 2, map[string]string{names.ManagedLabel: "true"}),
@@ -107,6 +114,22 @@ func TestScheduleCountsUnavailableNodes(t *testing.T) {
 			assert.Empty(t, checking(t, c, "due"), "the only slot is in use")
 		})
 	}
+}
+
+// TestAHeldNodeUsesNoSlot checks that a node held with its taint, as when it
+// may restart into the new version, keeps only itself from updating, once the
+// workloads it moved have recovered.
+func TestAHeldNodeUsesNoSlot(t *testing.T) {
+	t.Parallel()
+
+	held := &State{Phase: PhaseHeld, KeepTaint: true, Reason: "finalizing failed"}
+	heldNode := testNode(t, "held", "edge", running)
+	heldNode.Spec.Taints = []corev1.Taint{{Key: names.UpdatingTaint, Effect: corev1.TaintEffectNoSchedule}}
+
+	c := schedule(t, testSite("edge", nil), heldNode, testMachine(t, "held", held),
+		testNode(t, "due", "edge", running), testMachine(t, "due", nil))
+
+	assert.Equal(t, []string{"due"}, checking(t, c, "due"))
 }
 
 // TestScheduleSkipsANodeTwoMachinesName checks that a Machine naming

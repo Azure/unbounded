@@ -147,7 +147,12 @@ into the node stack's container instead, and graceful node shutdown
 
 1. Each Site has `maxUnavailable` update slots: a number or a percentage of its
    managed nodes, one by default. A node takes a slot just before its update
-   check, and keeps it until its update ends.
+   check, and keeps it until its update ends. An update that stops after its
+   drain began, whether it goes back to Idle or is held, keeps the slot until
+   the workloads it moved recover and the settle time passes, as one that
+   finishes does, so the next node's drain doesn't add to them. If they don't
+   recover by the recovery deadline, it gives the slot back anyway, without a
+   hold: the update didn't finish, so nothing points at its version.
 2. Nodes already unavailable for other reasons use slots too, each counted
    once: nodes that are not Ready, nodes someone else cordoned, and nodes whose
    Machine has an unfinished MachineOperation or no Node, as while it's
@@ -158,6 +163,8 @@ into the node stack's container instead, and graceful node shutdown
 3. A node held after it restarted into a new version stops its app: no node of
    that app gets a slot, in any Site, until a person clears the hold. A node
    held for any other reason keeps only itself from updating (section 4.9).
+   Once its moved workloads have recovered, a held node uses no slot, even
+   while it keeps its taint.
 4. A node whose last update left a grant to end gets no slot until it's ended
    (section 4.7).
 5. Among the nodes due for a check, nodes labeled canary go first, then the
@@ -250,7 +257,8 @@ than reading it once.
    StatefulSets, and ReplicaSets whose pods it moved have as many pods
    available as before the drain, or as many as they now want, if that's
    fewer, as after a scale-down. Then it waits a settle time, and gives the
-   slot back. Pods of other controllers aren't tracked.
+   slot back. Once they've recovered, they aren't checked again during the
+   settle time. Pods of other controllers aren't tracked.
 
 ```mermaid
 sequenceDiagram
@@ -307,14 +315,14 @@ stateDiagram-v2
 
 | State | What the service does | Leaves when | Deadline, and what happens at it |
 |---|---|---|---|
-| Idle | Nothing. | The node is due and gets a slot. | |
+| Idle | Nothing, unless its update stopped after its drain began: then it keeps the slot while the moved workloads recover, as Recovering does. | The node is due and gets a slot. | At the recovery deadline: gives the slot back. |
 | Checking | The drain check, then records the update check, then sends it. | No update, a refusal, or a node it can't drain: back to Idle. A grant: Staging. "Update in progress": ends it, then Idle. | |
 | Staging | Writes `stage`, and waits for its status. | `Success`: Draining. `AlreadyAtTarget`, or a failure: Idle. `InvalidRequest`: checks again, and stages the new version if the channel moved. | No status within the status deadline, or no final one within the stage deadline (section 4.8): holds the node. |
 | Draining | Taints the node, and evicts its pods. | All pods moved and time left: Finalizing. | At the drain deadline, or with too little time left: removes the taint, and goes back to Idle. |
 | Finalizing | Writes `finalize`. | `Success`: Restarting. `AlreadyAtTarget`: Recovering. `NotStaged`: Staging. A failure: Idle. | As in Staging, with the finalize deadline; holds the node, keeping the taint. |
 | Restarting | Waits for the commit, the version, and Ready. | All three: Recovering. | At the restart deadline: holds the node, and stops its app. |
 | Recovering | Removes its taint, and waits for the moved workloads, then the settle time. | Both: Idle, and the slot frees. | At the recovery deadline: holds the node, and stops its app. |
-| Held | Nothing. | A person clears the hold. | |
+| Held | As Idle. | A person clears the hold. | As Idle. |
 
 Every way back to Idle or Held, except a finished update, ends the node's
 grant (section 4.7). Every `stage` or `finalize` failure, every drain that
@@ -445,7 +453,8 @@ that happens only if the service itself stopped for a while.
 
 Holding a node means the service stops checking for it, removes its taint
 unless the node may be set to start from the new copy, ends its grant, and
-records the reason in the Machine's `state`.
+records the reason in the Machine's `state`. After a drain, the node keeps its
+slot until the moved workloads recover (section 4.2).
 
 1. **A hold after the node restarted into the new version stops its app.** No
    node of that app gets a slot, in any Site, since the version may be bad.

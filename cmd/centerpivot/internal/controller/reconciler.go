@@ -180,7 +180,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 		}
 	}
 
-	if before.Phase.Updating() && !next.Phase.Updating() {
+	if before.UsesSlot() && !next.UsesSlot() {
 		r.Wake.Signal()
 	}
 
@@ -245,7 +245,7 @@ func (r *Reconciler) advance(ctx context.Context, p *pass) (State, time.Duration
 	case PhaseRecovering:
 		return r.recovering(ctx, p)
 	default:
-		return p.state, 0, nil
+		return r.afterStop(ctx, p)
 	}
 }
 
@@ -554,30 +554,97 @@ func (r *Reconciler) restarting(p *pass) (State, time.Duration, error) {
 func (r *Reconciler) recovering(ctx context.Context, p *pass) (State, time.Duration, error) {
 	s := p.state
 
-	recovered, err := r.Drainer.Recovered(ctx, s.Workloads)
+	outcome, wait, err := r.settle(ctx, p, &s)
 	if err != nil {
 		return s, 0, err
 	}
 
-	if !recovered {
-		if p.now.Sub(s.Since) > p.settings.RecoveryDeadline {
-			return s.heldApp(p.now, "the workloads moved off the node didn't recover in time"), 0, nil
-		}
+	switch outcome {
+	case notRecovered:
+		s.Workloads = nil
 
-		return s, pollInterval, nil
-	}
-
-	if s.RecoveredAt.IsZero() {
-		s.RecoveredAt = p.now
-	}
-
-	if wait := p.settings.SettleTime - p.now.Sub(s.RecoveredAt); wait > 0 {
+		return s.heldApp(p.now, "the workloads moved off the node didn't recover in time"), 0, nil
+	case settling:
 		return s, wait, nil
 	}
 
 	s.Attempts = 0
+	s.Workloads = nil
+	s.RecoveredAt = time.Time{}
 
 	return s.idle(p.now, "updated to "+s.TargetVersion), 0, nil
+}
+
+// afterStop keeps the slot of an Idle or Held node whose update stopped after
+// its drain began, until the workloads the drain moved have recovered and the
+// settle time has passed, as after an update that finished. If they don't
+// recover in time, it gives the slot back anyway: the update didn't finish,
+// so nothing says its version is to blame.
+func (r *Reconciler) afterStop(ctx context.Context, p *pass) (State, time.Duration, error) {
+	s := p.state
+	if len(s.Workloads) == 0 {
+		return s, 0, nil
+	}
+
+	outcome, wait, err := r.settle(ctx, p, &s)
+	if err != nil {
+		return s, 0, err
+	}
+
+	switch outcome {
+	case notRecovered:
+		r.event(p, corev1.EventTypeWarning, "WorkloadsNotRecovered",
+			"the workloads moved off the node didn't recover in time; giving its update slot back")
+	case settling:
+		return s, wait, nil
+	}
+
+	s.Workloads = nil
+	s.RecoveredAt = time.Time{}
+
+	return s, 0, nil
+}
+
+// settleOutcome is where waiting for moved workloads stands.
+type settleOutcome int
+
+const (
+	// settling waits for the workloads to recover, or for the settle time.
+	settling settleOutcome = iota
+	// settled means they recovered, and the settle time has passed.
+	settled
+	// notRecovered means they missed the recovery deadline.
+	notRecovered
+)
+
+// settle waits for the workloads the drain moved to recover, by the recovery
+// deadline, which counts from when the node entered its phase, and then for
+// the settle time. While settling, it returns how long to wait. Once the
+// workloads have recovered they aren't looked at again: a dip during the
+// settle time isn't the update's doing.
+func (r *Reconciler) settle(ctx context.Context, p *pass, s *State) (settleOutcome, time.Duration, error) {
+	if s.RecoveredAt.IsZero() {
+		recovered, err := r.Drainer.Recovered(ctx, s.Workloads)
+		if err != nil {
+			return settling, 0, err
+		}
+
+		if !recovered {
+			if p.now.Sub(s.Since) > p.settings.RecoveryDeadline {
+				return notRecovered, 0, nil
+			}
+
+			return settling, pollInterval, nil
+		}
+
+		s.RecoveredAt = p.now
+	}
+
+	if wait := p.settings.SettleTime - p.now.Sub(s.RecoveredAt); wait > 0 {
+		return settling, wait, nil
+	}
+
+	return settled, 0, nil
 }
 
 // rebuilt ends an update whose Node was rebuilt before it restarted: the

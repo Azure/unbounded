@@ -179,8 +179,9 @@ func (s *Scheduler) Schedule(ctx context.Context) error {
 		}
 
 		// Each node unavailable for any reason uses one slot, including a
-		// Machine whose Node doesn't exist.
-		unavailable := node == nil || state.Phase.Updating() || state.Tainted() || !ready(node) || node.Spec.Unschedulable || busy[machine.Name]
+		// Machine whose Node doesn't exist. A held node doesn't, even with
+		// its taint, once the workloads it moved have recovered.
+		unavailable := node == nil || state.UsesSlot() || !ready(node) || node.Spec.Unschedulable || busy[machine.Name]
 		if unavailable {
 			slots.unavailable++
 		}
@@ -272,9 +273,9 @@ func (s *Scheduler) Schedule(ctx context.Context) error {
 
 // managed reports whether centerpivot updates the node: as its Node's label
 // says, or, while the Node doesn't exist, as the label kubelet will register
-// it with. A node with an update under way counts until the update ends.
+// it with. A node that uses a slot counts until it gives the slot back.
 func (s *Scheduler) managed(ctx context.Context, node *corev1.Node, machine *unboundedv1alpha3.Machine, state State) (bool, error) {
-	if state.Phase.Updating() {
+	if state.UsesSlot() {
 		return true, nil
 	}
 

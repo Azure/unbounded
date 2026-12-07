@@ -410,6 +410,10 @@ func TestFailures(t *testing.T) {
 		endsGrant bool
 		// holdsApp is set when the hold stops the node's app.
 		holdsApp bool
+		// waitsForWorkloads is set when the update stopped after its drain
+		// began, so the node keeps its slot until the moved workloads
+		// recover.
+		waitsForWorkloads bool
 	}{
 		{
 			name: "stage fails",
@@ -438,25 +442,25 @@ func TestFailures(t *testing.T) {
 			name: "the drain misses its deadline",
 			at:   PhaseDraining,
 			fail: func(h *harness) { h.drainer.left = 1; h.wait(DefaultDrainDeadline + time.Second) },
-			want: PhaseIdle, attempts: 1, endsGrant: true,
+			want: PhaseIdle, attempts: 1, endsGrant: true, waitsForWorkloads: true,
 		},
 		{
 			name: "too little of the grant's time is left",
 			at:   PhaseDraining,
 			fail: func(h *harness) { h.setUpdateTimeout(DefaultRestartDeadline) },
-			want: PhaseIdle, attempts: 1, endsGrant: true,
+			want: PhaseIdle, attempts: 1, endsGrant: true, waitsForWorkloads: true,
 		},
 		{
 			name: "finalize fails",
 			at:   PhaseFinalizing,
 			fail: func(h *harness) { h.agentAnswers(Keys.Status, contract.CodeOperationFailed) },
-			want: PhaseIdle, attempts: 1, endsGrant: true,
+			want: PhaseIdle, attempts: 1, endsGrant: true, waitsForWorkloads: true,
 		},
 		{
 			name: "finalize fails inside the agent",
 			at:   PhaseFinalizing,
 			fail: func(h *harness) { h.agentAnswers(Keys.Status, contract.CodeAgentInternalError) },
-			want: PhaseHeld, tainted: true, endsGrant: true,
+			want: PhaseHeld, tainted: true, endsGrant: true, waitsForWorkloads: true,
 		},
 		{
 			name: "finalize finds nothing staged",
@@ -474,7 +478,7 @@ func TestFailures(t *testing.T) {
 			name: "the new version doesn't boot",
 			at:   PhaseRestarting,
 			fail: func(h *harness) { h.agentRestartsInto(running, contract.CodeTargetBootFailed) },
-			want: PhaseHeld, endsGrant: true, holdsApp: true,
+			want: PhaseHeld, endsGrant: true, holdsApp: true, waitsForWorkloads: true,
 		},
 		{
 			name: "the node doesn't come back Ready",
@@ -486,7 +490,7 @@ func TestFailures(t *testing.T) {
 				require.NoError(h.t, h.client.Status().Update(h.t.Context(), node))
 				h.wait(DefaultRestartDeadline + time.Second)
 			},
-			want: PhaseHeld, endsGrant: true, holdsApp: true,
+			want: PhaseHeld, endsGrant: true, holdsApp: true, waitsForWorkloads: true,
 		},
 		{
 			name: "the workloads don't recover",
@@ -513,6 +517,10 @@ func TestFailures(t *testing.T) {
 				assert.Equal(t, aclApp, state.HeldApp)
 			} else {
 				assert.Empty(t, state.HeldApp, "only the node is held")
+			}
+
+			if state.Phase == PhaseIdle || state.Phase == PhaseHeld {
+				assert.Equal(t, tt.waitsForWorkloads, state.UsesSlot(), "keeps its slot for the moved workloads")
 			}
 
 			if !tt.endsGrant {
@@ -885,4 +893,79 @@ func TestARequestTheNodeRefusesIsHeldAtItsDeadline(t *testing.T) {
 	assert.Nil(t, h.reconcile().EndGrant)
 	assert.NotContains(t, h.node().Annotations, Keys.Request)
 	assert.True(t, h.tainted(), "the node may restart into the new version")
+}
+
+// TestAStoppedUpdateKeepsItsSlotUntilItsWorkloadsRecover checks that an
+// update that stops after its drain began gives its slot back only once the
+// workloads it moved have recovered and the settle time has passed, as one
+// that finishes does, so the next node's drain doesn't add to theirs.
+func TestAStoppedUpdateKeepsItsSlotUntilItsWorkloadsRecover(t *testing.T) {
+	t.Parallel()
+
+	for name, code := range map[string]contract.Code{
+		"back to Idle": contract.CodeOperationFailed,
+		"held":         contract.CodeAgentInternalError,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			h := newHarness(t)
+			h.runTo(PhaseFinalizing)
+			h.agentAnswers(Keys.Status, code)
+
+			state := h.reconcile()
+			require.True(t, state.UsesSlot(), state.Phase)
+			require.NotNil(t, state.EndGrant)
+
+			state = h.reconcile()
+			assert.Nil(t, state.EndGrant, "the grant ends without waiting for the workloads")
+			assert.True(t, state.UsesSlot(), "the workloads haven't recovered")
+			assert.Empty(t, h.r.Wake)
+
+			h.drainer.recovered = true
+			assert.True(t, h.reconcile().UsesSlot(), "the settle time hasn't passed")
+
+			h.wait(DefaultSettleTime)
+
+			state = h.reconcile()
+			assert.False(t, state.UsesSlot())
+			assert.Len(t, h.r.Wake, 1, "the freed slot wakes the scheduler")
+		})
+	}
+}
+
+func TestAStoppedUpdateGivesItsSlotBackWhenItsWorkloadsDontRecover(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	h.runTo(PhaseFinalizing)
+	h.agentAnswers(Keys.Status, contract.CodeOperationFailed)
+	require.True(t, h.reconcile().UsesSlot())
+
+	h.wait(DefaultRecoveryDeadline + time.Second)
+
+	state := h.reconcile()
+	assert.Equal(t, PhaseIdle, state.Phase, "the update didn't finish, so its version isn't held")
+	assert.Empty(t, state.HeldApp)
+	assert.False(t, state.UsesSlot())
+}
+
+func TestADipAfterTheWorkloadsRecoverIsntTheUpdates(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	h.runTo(PhaseRecovering)
+
+	h.wait(DefaultRecoveryDeadline - time.Minute)
+
+	h.drainer.recovered = true
+	require.Equal(t, PhaseRecovering, h.reconcile().Phase)
+
+	// Past the recovery deadline, during the settle time.
+	h.drainer.recovered = false
+	h.wait(2 * time.Minute)
+	assert.Equal(t, PhaseRecovering, h.reconcile().Phase, "the workloads recovered once")
+
+	h.wait(DefaultSettleTime)
+	assert.Equal(t, PhaseIdle, h.reconcile().Phase)
 }

@@ -34,7 +34,7 @@ const (
 	PhaseHeld       Phase = "Held"
 )
 
-// Updating reports whether a node in the phase holds an update slot.
+// Updating reports whether a node in the phase has an update under way.
 func (p Phase) Updating() bool {
 	return p != PhaseIdle && p != PhaseHeld
 }
@@ -68,7 +68,10 @@ type State struct {
 	Request *contract.Request `json:"request,omitempty"`
 	// RequestedAt is when Request was written, for the status deadlines.
 	RequestedAt time.Time `json:"requestedAt,omitzero"`
-	// Workloads are the workloads whose pods the drain moved.
+	// Workloads are the workloads whose pods the drain moved. An Idle or
+	// Held node keeps them, after an update that stopped once its drain
+	// began, until they recover or the recovery deadline passes, and the
+	// settle time ends.
 	Workloads []drain.Workload `json:"workloads,omitempty"`
 	// RecoveredAt is when the moved workloads recovered.
 	RecoveredAt time.Time `json:"recoveredAt,omitzero"`
@@ -124,6 +127,14 @@ func StateOf(machine *unboundedv1alpha3.Machine) State {
 	return state
 }
 
+// UsesSlot reports whether the node uses one of its Site's update slots: while
+// its update is under way, and afterwards, until the workloads its drain
+// moved have recovered. A held node otherwise uses none, even with its taint:
+// a hold keeps only its own node from updating.
+func (s State) UsesSlot() bool {
+	return s.Phase.Updating() || len(s.Workloads) > 0
+}
+
 // Tainted reports whether the node should have the updating taint.
 func (s State) Tainted() bool {
 	switch s.Phase {
@@ -146,8 +157,9 @@ func (s State) RequestToWrite() *contract.Request {
 	return nil
 }
 
-// idle returns the state with the node back in Idle, its slot given back. A
-// grant the update still holds is left to end.
+// idle returns the state with the node back in Idle. A grant the update
+// still holds is left to end, and workloads its drain moved are left to
+// recover before the slot is given back.
 func (s State) idle(now time.Time, reason string) State {
 	return State{
 		Phase:         PhaseIdle,
@@ -156,6 +168,7 @@ func (s State) idle(now time.Time, reason string) State {
 		TargetVersion: s.TargetVersion,
 		Attempts:      s.Attempts,
 		EndGrant:      s.grantToEnd(),
+		Workloads:     s.Workloads,
 		Reason:        reason,
 	}
 }
@@ -166,6 +179,7 @@ func (s State) idle(now time.Time, reason string) State {
 func (s State) held(now time.Time, reason string, keepTaint bool) State {
 	s.Phase = PhaseHeld
 	s.Since = now
+	s.RecoveredAt = time.Time{}
 	s.Reason = reason
 	s.KeepTaint = keepTaint
 	s.HeldApp = ""
