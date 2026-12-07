@@ -3950,7 +3950,7 @@ mod lifecycle_policy_tests {
         .unwrap();
         config.io_workers = Some(20);
         config.crypto_helpers = Some(20);
-        config.max_threads = 40;
+        config.max_threads = 41;
         let mut plan = AffinityPlan::from_topology(
             &config,
             crate::affinity::EffectiveTopology {
@@ -3987,7 +3987,7 @@ mod lifecycle_policy_tests {
                     "RACER_CLUSTER_ID" => Some("00000000-0000-4000-8000-000000000001".into()),
                     "RACER_CONTROL_ENDPOINT" => Some("https://control.example".into()),
                     "RACER_ENABLE_RDMA" => Some("false".into()),
-                    "RACER_MAX_THREADS" => Some((20 + helpers).to_string()),
+                    "RACER_MAX_THREADS" => Some((21 + helpers).to_string()),
                     "RACER_PLAINTEXT_BYTES" => Some("4294967296".into()),
                     "RACER_CIPHERTEXT_BYTES" => Some("8589934592".into()),
                     "RACER_DIRTY_BYTES" => Some("1073741824".into()),
@@ -4095,7 +4095,7 @@ mod lifecycle_policy_tests {
                 "RACER_CLUSTER_ID" => Some("00000000-0000-4000-8000-000000000001".into()),
                 "RACER_CONTROL_ENDPOINT" => Some("https://control.example".into()),
                 "RACER_ENABLE_RDMA" => Some("false".into()),
-                "RACER_MAX_THREADS" => Some("15".into()),
+                "RACER_MAX_THREADS" => Some("16".into()),
                 "RACER_PLAINTEXT_BYTES" | "RACER_CIPHERTEXT_BYTES" => Some("8589934592".into()),
                 "RACER_DIRTY_BYTES" => Some("1073741824".into()),
                 "RACER_REQUEST_CONTEXT_BYTES" => Some("268435456".into()),

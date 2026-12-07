@@ -352,7 +352,7 @@ error that names the variable, the value, and the rule.
 
 | Variable | Default | Accepted | Description |
 | --- | --- | --- | --- |
-| `RACER_MAX_THREADS` | Unset: no cap | 2..2^64-1 | Total I/O, crypto, RDMA owner (when RDMA is enabled), and managed control threads. Managed deployments need at least 4, or 3 when `RACER_ENABLE_RDMA` is `false`. Kernel io_uring workers are not counted. |
+| `RACER_MAX_THREADS` | Unset: no cap | 3..2^64-1 | Total I/O, crypto, job, RDMA owner (when RDMA is enabled), and managed control threads. The one job thread encodes checkpoints. Managed deployments need at least 5, or 4 when `RACER_ENABLE_RDMA` is `false`. Kernel io_uring workers are not counted. |
 | `RACER_DISK_PERCENT` | Unset: automatic | 1..95 % | Percentage of the slab directory's filesystem the file-mode cache may use, reduced so the filesystem stays at most 95% full. Unset sizes it automatically: a filesystem mounted at the slab directory itself may fill to 95%; on any other filesystem the cache takes at most 50% and keeps it at most 75% full, below the kubelet's default image garbage collection (85%) and eviction (90%) thresholds. A restart keeps the current slab size while it fits, unless the new size is at least 25% larger. Ignored in device mode. |
 | `RACER_ENABLE_RDMA` | `auto` | `auto`, `true`, `false` | `auto` uses native RDMA when built in and ports exist at startup; `true` reserves RDMA resources even without ports, for hotplug; `false` turns it off. |
 | `RACER_ENABLE_GPU` | `auto` | `auto`, `true`, `false` | `auto` turns GPU reads on at the first `gpu-read` if a usable GPU is found; `true` sets GPUs up at startup and fails without one; `false` turns them off. |

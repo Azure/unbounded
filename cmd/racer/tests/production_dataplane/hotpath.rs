@@ -448,19 +448,21 @@ fn automatic_and_capped_plans_preserve_shared_and_explicit_paired_crypto() {
         quota: None,
         nics: vec![],
     };
-    for (cap, io, crypto) in [(usize::MAX, 8, 4), (8, 5, 3), (2, 1, 1)] {
+    // The shared job thread takes one thread of each cap.
+    let job = racer_io::xthread::job::THREADS;
+    for (cap, io, crypto) in [(usize::MAX, 8, 4), (9, 5, 3), (3, 1, 1)] {
         config.max_threads = cap;
         let plan = AffinityPlan::from_topology(&config, topology.clone(), &[]).unwrap();
         let owned = owned_plan(&plan);
         assert_eq!(owned.pairs.len(), io);
         assert_eq!(owned.crypto_groups().len(), crypto);
-        assert_eq!(owned.max_threads, cap.saturating_add(1));
+        assert_eq!(owned.max_threads, (cap - job).saturating_add(1));
         assert!(io + crypto < owned.max_threads);
         assert_eq!(owned.crypto_groups(), plan.crypto_groups());
     }
-    config.max_threads = 1;
-    assert!(AffinityPlan::from_topology(&config, topology.clone(), &[]).is_err());
     config.max_threads = 2;
+    assert!(AffinityPlan::from_topology(&config, topology.clone(), &[]).is_err());
+    config.max_threads = 3;
     // Fixtures can explicitly assign a different crypto CPU to
     // every I/O shard; shared execution is determined by CPU identity only.
     let mut paired = AffinityPlan::from_topology(&config, topology.clone(), &[]).unwrap();

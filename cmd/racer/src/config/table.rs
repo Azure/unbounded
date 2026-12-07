@@ -147,9 +147,9 @@ pub static TABLE: &[Var] = &[
     // Administrator settings.
     setting(var(
         "RACER_MAX_THREADS",
-        uint(2, u64::MAX, COUNT),
+        uint(3, u64::MAX, COUNT),
         Unset("no cap"),
-        "Total I/O, crypto, RDMA owner (when RDMA is enabled), and managed control threads. Managed deployments need at least 4, or 3 when `RACER_ENABLE_RDMA` is `false`. Kernel io_uring workers are not counted.",
+        "Total I/O, crypto, job, RDMA owner (when RDMA is enabled), and managed control threads. The one job thread encodes checkpoints. Managed deployments need at least 5, or 4 when `RACER_ENABLE_RDMA` is `false`. Kernel io_uring workers are not counted.",
     )),
     setting(var(
         "RACER_DISK_PERCENT",

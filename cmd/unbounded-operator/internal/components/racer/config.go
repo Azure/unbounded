@@ -198,7 +198,7 @@ func dataplaneConfigProblems(data map[string]string, override bool) []string {
 		// RACER_ENABLE_RDMA defaults to auto, which reserves an RDMA owner
 		// thread on any node with RDMA hardware, so only an explicit false
 		// lowers the floor.
-		required, reason := uint64(minThreadsRDMA), "including the control plane thread and the RDMA owner thread (set RACER_ENABLE_RDMA=false to allow 3)"
+		required, reason := uint64(minThreadsRDMA), "including the control plane thread and the RDMA owner thread (set RACER_ENABLE_RDMA=false to allow 4)"
 		if rdma, ok := data["RACER_ENABLE_RDMA"]; rdma == "false" || override && !ok {
 			required, reason = minThreads, "including the control plane thread"
 		}

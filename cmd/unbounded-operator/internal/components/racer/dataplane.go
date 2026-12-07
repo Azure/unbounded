@@ -31,10 +31,10 @@ const (
 	dataplaneContainerName = workload.ContainerName
 	dataplaneConfigHash    = "unbounded-cloud.io/racer-settings-hash"
 
-	// minThreads covers one I/O worker, one crypto helper, and the
-	// dedicated control plane thread. It applies only when
+	// minThreads covers one I/O worker, one crypto helper, the job
+	// thread, and the dedicated control plane thread. It applies only when
 	// RACER_ENABLE_RDMA is false.
-	minThreads = 3
+	minThreads = 4
 
 	// minThreadsRDMA adds the RDMA owner thread, which the dataplane
 	// reserves whenever RACER_ENABLE_RDMA is auto (with hardware present)

@@ -376,28 +376,27 @@ fn encode_inline(image: &CheckpointImage, budget: usize) -> Encoded {
     }
 }
 
-/// Run [`encode_checked`] on a dedicated helper thread and await its result
+/// Run [`encode_checked`] on the shared job thread and await its result
 /// without blocking the calling reactor. Falls back to encoding inline only
-/// when the OS refuses a new thread.
+/// when the job thread cannot start.
 async fn encode_offloaded(image: CheckpointImage, budget: usize) -> Encoded {
     let (sender, receiver) = futures::channel::oneshot::channel();
     let image = std::sync::Arc::new(image);
     let shared = image.clone();
-    let spawned = std::thread::Builder::new()
-        .name("racer-checkpoint".into())
-        .spawn(move || {
-            let start = std::time::Instant::now();
-            let result = encode_checked(&shared, budget);
-            // Free the image here, not on the reactor.
-            drop(shared);
-            let _ = sender.send(Encoded {
-                result,
-                elapsed: start.elapsed(),
-                #[cfg(test)]
-                thread: std::thread::current().name().map(Into::into),
-            });
+    let submitted = racer_io::xthread::job::submit(Box::new(move || {
+        let start = std::time::Instant::now();
+        let result = encode_checked(&shared, budget);
+        // Free the image here, not on the reactor.
+        drop(shared);
+        let _ = sender.send(Encoded {
+            result,
+            elapsed: start.elapsed(),
+            #[cfg(test)]
+            thread: std::thread::current().name().map(Into::into),
         });
-    if spawned.is_err() {
+    }));
+    if let Err(job) = submitted {
+        drop(job);
         return encode_inline(&image, budget);
     }
     drop(image);
@@ -1570,7 +1569,10 @@ mod budget_tests {
         let budget = usize::MAX / 2;
         let inline = encode_checked(&image, budget).unwrap();
         let encoded = futures::executor::block_on(encode_offloaded(image, budget));
-        assert_eq!(encoded.thread.as_deref(), Some("racer-checkpoint"));
+        assert_eq!(
+            encoded.thread.as_deref(),
+            Some(racer_io::xthread::job::NAME)
+        );
         assert_eq!(encoded.result.unwrap(), inline);
         // Failures on the helper are reported, not lost.
         let mut bad = full_image(1, 1);

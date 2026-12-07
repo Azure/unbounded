@@ -1,6 +1,7 @@
-//! Cross-thread queues: a lock-free bounded SPSC ring ([`spsc`]) and bounded
-//! owned command handoffs ([`command`]).
+//! Cross-thread queues: a lock-free bounded SPSC ring ([`spsc`]), bounded
+//! owned command handoffs ([`command`]), and the shared job thread ([`job`]).
 pub mod command;
+pub mod job;
 pub mod offload;
 pub mod spsc;
 

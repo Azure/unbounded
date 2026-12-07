@@ -566,14 +566,14 @@ mod tests {
     fn start_retries_until_bootstrap_then_binds_endpoints_and_report() {
         let d = Directory::new("start");
         let mut config = managed_config(&d.0);
-        config.max_threads = 3;
+        config.max_threads = 4;
         let control = std::sync::Arc::new(Scripted::new(vec![
             Err(BootstrapError::Retry),
             Err(BootstrapError::Retry),
             bootstrapped(FIRST),
         ]));
         start(&mut config, control.clone(), &|| false).unwrap();
-        assert_eq!(config.max_threads, 2);
+        assert_eq!(config.max_threads, 3);
         assert_eq!(config.cluster.0, FIRST);
         let managed = config.managed_control.as_ref().unwrap();
         assert!(std::sync::Arc::ptr_eq(
@@ -601,7 +601,7 @@ mod tests {
             Err(Error::Canceled)
         );
         let mut config = managed_config(&d.0);
-        config.max_threads = 2;
+        config.max_threads = 3;
         assert_eq!(
             start(&mut config, never, &|| false),
             Err(Error::InvalidConfiguration)

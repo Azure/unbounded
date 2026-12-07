@@ -130,8 +130,9 @@ impl AffinityPlan {
     /// Plan from discovered constraints and accepted rails. NIC/NUMA compatibility
     /// never changes membership or page-to-rail selection; unavailable hardware
     /// preserves HTTP fallback. No extra control/diagnostic threads are created.
-    /// With RDMA enabled, one thread of `max_threads` is kept for the RDMA
-    /// owner, which runs outside the worker group.
+    /// Threads outside the worker group are kept from `max_threads`: the
+    /// shared job thread (checkpoint encoding) and, with
+    /// RDMA enabled, the RDMA owner.
     pub fn from_topology(
         config: &Config,
         topology: EffectiveTopology,
@@ -139,7 +140,7 @@ impl AffinityPlan {
     ) -> Result<Self> {
         let max_threads = config
             .max_threads
-            .checked_sub(usize::from(config.enable_rdma))
+            .checked_sub(racer_io::xthread::job::THREADS + usize::from(config.enable_rdma))
             .ok_or(Error::InvalidConfiguration)?;
         let cpus = topology.cpus.clone();
         let mut plan = Self::place_configured(config, max_threads, topology, rails)?;
@@ -1423,7 +1424,7 @@ mod tests {
                     .unwrap();
                     config.io_workers = Some(20);
                     config.crypto_helpers = Some(helpers);
-                    config.max_threads = 20 + helpers;
+                    config.max_threads = 21 + helpers;
                     let plan = AffinityPlan::from_topology(&config, hardware.clone(), &[]).unwrap();
                     assert_eq!(plan.pairs.len(), 20);
                     assert_eq!(plan.crypto_groups().len(), helpers);
