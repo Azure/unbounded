@@ -2267,25 +2267,10 @@ impl CandidatePolicy {
                 Ok(Delivered::Landed(_)) => CandidateOutcome::Success,
                 Ok(Delivered::Response(response)) => match response.response() {
                     PeerResponse::Miss => CandidateOutcome::Miss,
-                    PeerResponse::Unavailable => {
-                        CandidateOutcome::ResponseError(Error::Unavailable)
-                    }
-                    PeerResponse::Overloaded => CandidateOutcome::ResponseError(Error::Overloaded),
-                    PeerResponse::FlightFull => CandidateOutcome::ResponseError(Error::FlightFull),
-                    PeerResponse::VersionUnavailable => {
-                        CandidateOutcome::ResponseError(Error::VersionUnavailable)
-                    }
-                    PeerResponse::StaleMembership => {
-                        CandidateOutcome::ResponseError(Error::IncompatibleMembership)
-                    }
-                    PeerResponse::OriginRejected => {
-                        CandidateOutcome::ResponseError(Error::OriginRejected)
-                    }
-                    PeerResponse::OriginForbidden => {
-                        CandidateOutcome::ResponseError(Error::OriginForbidden)
-                    }
-                    PeerResponse::NotFound => CandidateOutcome::ResponseError(Error::NotFound),
-                    _ => CandidateOutcome::Success,
+                    response => match super::response_error(response) {
+                        Some(error) => CandidateOutcome::ResponseError(error),
+                        None => CandidateOutcome::Success,
+                    },
                 },
             });
             match &response {
@@ -2301,12 +2286,17 @@ impl CandidatePolicy {
                 Ok(Delivered::Landed(_)) => {}
                 Ok(Delivered::Response(response)) => {
                     let error = match response.response() {
-                        PeerResponse::Overloaded => Some(Error::Overloaded),
-                        PeerResponse::FlightFull => Some(Error::FlightFull),
-                        PeerResponse::Unavailable => Some(Error::Unavailable),
-                        PeerResponse::VersionUnavailable => Some(Error::VersionUnavailable),
-                        PeerResponse::StaleMembership => Some(Error::IncompatibleMembership),
-                        _ => None,
+                        PeerResponse::Miss => None,
+                        response => match super::response_error(response) {
+                            Some(
+                                error @ (Error::Overloaded
+                                | Error::FlightFull
+                                | Error::Unavailable
+                                | Error::VersionUnavailable
+                                | Error::IncompatibleMembership),
+                            ) => Some(error),
+                            _ => None,
+                        },
                     };
                     if let Some(error) = error {
                         self.observer.record(

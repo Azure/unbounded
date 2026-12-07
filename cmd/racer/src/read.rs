@@ -555,16 +555,13 @@ impl Coordinator {
             .await?;
         Ok(match response.response() {
             PeerResponse::Prefetch(results) => PeerResponse::Prefetch(results.clone()),
-            PeerResponse::Overloaded => PeerResponse::Overloaded,
-            PeerResponse::FlightFull => PeerResponse::FlightFull,
-            PeerResponse::Unavailable => PeerResponse::Unavailable,
             PeerResponse::Miss => PeerResponse::Miss,
             PeerResponse::StaleMembership => PeerResponse::StaleMembership,
-            PeerResponse::VersionUnavailable => PeerResponse::VersionUnavailable,
-            PeerResponse::NotFound => PeerResponse::NotFound,
-            PeerResponse::OriginRejected => PeerResponse::OriginRejected,
-            PeerResponse::OriginForbidden => PeerResponse::OriginForbidden,
-            _ => return Err(Error::CorruptRecord),
+            response => response_error(response)
+                .and_then(|error| racer_core::read::Error::try_from(error).ok())
+                .and_then(racer_core::read::peer_error)
+                .and_then(response_from_kind)
+                .ok_or(Error::CorruptRecord)?,
         })
     }
 
@@ -866,22 +863,39 @@ fn resolve_range(range: ByteRange, length: u64, page: PageSize) -> Result<Resolv
         })
 }
 
+/// The error a peer response reports, with stale membership kept distinct for
+/// candidate walks and metadata refreshes.
+pub(crate) fn response_error(response: &PeerResponse) -> Option<Error> {
+    match response {
+        PeerResponse::StaleMembership => Some(Error::IncompatibleMembership),
+        _ => racer_core::read::errors::response_error(response.kind()).map(Error::from),
+    }
+}
+
+/// The non-payload response a response kind names.
+fn response_from_kind(kind: racer_core::read::ResponseKind) -> Option<PeerResponse> {
+    use racer_core::read::ResponseKind;
+    Some(match kind {
+        ResponseKind::Miss => PeerResponse::Miss,
+        ResponseKind::NotFound => PeerResponse::NotFound,
+        ResponseKind::VersionUnavailable => PeerResponse::VersionUnavailable,
+        ResponseKind::Unavailable => PeerResponse::Unavailable,
+        ResponseKind::Overloaded => PeerResponse::Overloaded,
+        ResponseKind::FlightFull => PeerResponse::FlightFull,
+        ResponseKind::OriginRejected => PeerResponse::OriginRejected,
+        ResponseKind::OriginForbidden => PeerResponse::OriginForbidden,
+        ResponseKind::StaleMembership => PeerResponse::StaleMembership,
+        _ => return None,
+    })
+}
+
 /// Translate expected acquisition failures without masking internal peer errors.
 fn peer_error(error: Error) -> Result<PeerResponse> {
-    use racer_core::read::ResponseKind;
-    let kind = racer_core::read::Error::try_from(error)
+    racer_core::read::Error::try_from(error)
         .ok()
-        .and_then(racer_core::read::peer_error);
-    Ok(match kind {
-        Some(ResponseKind::NotFound) => PeerResponse::NotFound,
-        Some(ResponseKind::VersionUnavailable) => PeerResponse::VersionUnavailable,
-        Some(ResponseKind::Overloaded) => PeerResponse::Overloaded,
-        Some(ResponseKind::FlightFull) => PeerResponse::FlightFull,
-        Some(ResponseKind::OriginRejected) => PeerResponse::OriginRejected,
-        Some(ResponseKind::OriginForbidden) => PeerResponse::OriginForbidden,
-        Some(ResponseKind::Unavailable) => PeerResponse::Unavailable,
-        _ => return Err(error),
-    })
+        .and_then(racer_core::read::peer_error)
+        .and_then(response_from_kind)
+        .ok_or(error)
 }
 
 #[cfg(test)]
