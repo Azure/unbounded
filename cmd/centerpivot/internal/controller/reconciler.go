@@ -514,8 +514,11 @@ func (r *Reconciler) finalizing(_ context.Context, p *pass) (State, time.Duratio
 
 		return s, 0, nil
 	case contract.CodeNotStaged:
-		return s.request(PhaseStaging, p.now, contract.NewRequest(contract.OperationStage, "",
-			s.TargetVersion, requestSource(s.Request))), 0, nil
+		// The agent lost what it staged. Staging again within the grant
+		// would let pods back onto the drained node and drain it twice, and
+		// the grant's time covers one stage and one drain; the next check
+		// starts over instead.
+		return s.failed(p.now, fmt.Sprintf("finalizing %s found nothing staged: %s", s.TargetVersion, status.Message)), 0, nil
 	case contract.CodeOperationFailed:
 		return s.failed(p.now, fmt.Sprintf("finalizing %s failed: %s", s.TargetVersion, status.Message)), 0, nil
 	default:

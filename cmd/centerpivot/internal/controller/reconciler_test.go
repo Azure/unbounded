@@ -466,7 +466,7 @@ func TestFailures(t *testing.T) {
 			name: "finalize finds nothing staged",
 			at:   PhaseFinalizing,
 			fail: func(h *harness) { h.agentAnswers(Keys.Status, contract.CodeNotStaged) },
-			want: PhaseStaging,
+			want: PhaseIdle, attempts: 1, endsGrant: true, waitsForWorkloads: true,
 		},
 		{
 			name: "finalize finds the node already at the target",
@@ -521,6 +521,10 @@ func TestFailures(t *testing.T) {
 
 			if state.Phase == PhaseIdle || state.Phase == PhaseHeld {
 				assert.Equal(t, tt.waitsForWorkloads, state.UsesSlot(), "keeps its slot for the moved workloads")
+			}
+
+			if tt.waitsForWorkloads {
+				assert.Equal(t, before.Workloads, state.Workloads, "measured before the drain")
 			}
 
 			if !tt.endsGrant {

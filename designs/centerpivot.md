@@ -305,8 +305,7 @@ stateDiagram-v2
     Draining --> Idle: drain deadline, no time left, or Node rebuilt
     Finalizing --> Restarting: finalize Success
     Finalizing --> Recovering: already at V
-    Finalizing --> Staging: NotStaged
-    Finalizing --> Idle: finalize failed, or Node rebuilt
+    Finalizing --> Idle: finalize failed, nothing staged, or Node rebuilt
     Restarting --> Recovering: commit Success, runs V, Ready
     Recovering --> Idle: workloads recovered, settle time passed
     Staging --> Held: no status, too slow, wrong request, 3rd attempt, or Node gone
@@ -323,7 +322,7 @@ stateDiagram-v2
 | Checking | The drain check, then records the update check, then sends it. | No update, a refusal, or a node it can't drain: back to Idle. A grant: Staging. "Update in progress": ends it, then Idle. | |
 | Staging | Writes `stage`, and waits for its status. | `Success`: Draining. `AlreadyAtTarget`, or a failure: Idle. `InvalidRequest`: checks again, and stages the new version if the channel moved. | No status within the status deadline, or no final one within the stage deadline (section 4.8): holds the node. |
 | Draining | Taints the node, and evicts its pods. | All pods moved and time left: Finalizing. | At the drain deadline, or with too little time left: removes the taint, and goes back to Idle. |
-| Finalizing | Writes `finalize`. | `Success`: Restarting. `AlreadyAtTarget`: Recovering. `NotStaged`: Staging. A failure: Idle. | As in Staging, with the finalize deadline; holds the node, keeping the taint. |
+| Finalizing | Writes `finalize`. | `Success`: Restarting. `AlreadyAtTarget`: Recovering. A failure, including `NotStaged`: Idle. | As in Staging, with the finalize deadline; holds the node, keeping the taint. |
 | Restarting | Waits for the commit, the version, and Ready. | All three: Recovering. | At the restart deadline: holds the node, and stops its app. |
 | Recovering | Removes its taint, and waits for the moved workloads, then the settle time. | Both: Idle, and the slot frees. | At the recovery deadline: holds the node, and stops its app. |
 | Held | As Idle. | A person clears the hold. | As Idle. |
@@ -445,7 +444,7 @@ that happens only if the service itself stopped for a while.
 | `stage` reports `InvalidRequest` | Repeats the grant's own check. If the channel moved, so the grant is now for another version, stages that, keeping the grant's time. Otherwise holds the node: the request is wrong. | The node |
 | `finalize` reports `OperationFailed` | Removes the taint, back to Idle; counts an attempt. | The node, after 3 attempts |
 | `finalize` reports `AgentInternalError` or `InvalidRequest` | Holds the node and keeps the taint. After `AgentInternalError`, the node may be set to start from the new copy at its next restart. | The node |
-| `finalize` reports `NotStaged` | Stages again. | |
+| `finalize` reports `NotStaged` | The agent lost what it staged. Removes the taint, back to Idle; counts an attempt. Staging again within the grant would let pods back onto the drained node and drain it twice, and the grant's time covers one stage and one drain. | The node, after 3 attempts |
 | `finalize` reports `AlreadyAtTarget` | The node already runs V, so no restart follows: it removes the taint, and waits for the workloads, as after a restart. Nothing reports the update to Nebraska, so it ends the grant. | |
 | No status within the status deadline | The agent isn't answering: holds the node. | The node |
 | `InProgress` past the stage or finalize deadline | The agent is stuck, or keeps restarting, since it writes `InProgress` again each time it starts: holds the node. | The node |
