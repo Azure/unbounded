@@ -2524,9 +2524,9 @@ fn other_format_version_and_unknown_cipher_records_are_cache_misses() {
         } else {
             bytes[cipher_offset..cipher_offset + 4].copy_from_slice(&u32::MAX.to_le_bytes());
         }
-        let digest_end = header_len - 32;
-        let digest = Sha256::digest(&bytes[..digest_end]);
-        bytes[digest_end..digest_end + 32].copy_from_slice(&digest);
+        let digest_end = header_len - super::HEADER_DIGEST_BYTES;
+        let digest = super::header_digest(&bytes[..digest_end]);
+        bytes[digest_end..digest_end + super::HEADER_DIGEST_BYTES].copy_from_slice(&digest);
         assert!(matches!(
             super::parse(&stored, location.extent),
             Err(Error::CorruptRecord)
@@ -3511,38 +3511,37 @@ mod records {
             .collect()
     }
 
-    // Little-endian v5 record header for `page(3, 0, "cache", "v1")` at
+    // Little-endian v6 record header for `page(3, 0, "cache", "v1")` at
     // generation 7, including the header digest. The header is zero padded to
     // 512 bytes, the ciphertext follows at offset 512, and bytes past the
     // ciphertext are zero padding.
     const GOLDEN_HEADER: &str = concat!(
-        "5243525041474531050000000002000007000000000000000300000000000000",
+        "5243525041474531060000000002000007000000000000000300000000000000",
         "0000000000000000030000001300000001010101010101010101010101010101",
         "0202020202020202020202020202020202020202020202020303030303030303",
         "0303030303030303030303030303030303030303030303030500000004000000",
-        "6361636865227631220000000001000000000000015ee411e2bc3d065d34e43a",
-        "0c64935a2cd3e4e7c727f5a86a0aebaa8527b4aec2",
+        "636163686522763122000000000100000000000001e78f30a5",
     );
     const GOLDEN_CIPHERTEXT: &str = "02020202020202020202020202020202020202";
 
     #[test]
     fn current_wire_bytes_and_reused_padding_across_page_and_alignment_boundaries() {
         let admission = admission();
-        // Normal header is 177 bytes, plus a 16-byte tag. Straddle both units.
+        // Normal header is 149 bytes, plus a 16-byte tag. Straddle both units.
         for (length, number, maximum, geometry, offset) in [
             (1, 0, false, (512, 512, 512), 0),
-            (318, 0, false, (512, 512, 512), 512),
-            (319, 0, false, (512, 512, 512), 1024),
-            (320, 0, false, (512, 512, 512), 512),
-            (322, 0, false, (512, 512, 512), 512),
-            (323, 0, false, (512, 512, 512), 1024),
-            (324, 0, false, (512, 512, 512), 512),
-            (3902, 0, false, (4096, 4096, 4096), 4096),
-            (3903, 0, false, (4096, 4096, 4096), 8192),
-            (3904, 0, false, (4096, 4096, 4096), 4096),
-            (3906, 0, false, (4096, 4096, 4096), 4096),
-            (3907, 0, false, (4096, 4096, 4096), 8192),
-            (3908, 0, false, (4096, 4096, 4096), 4096),
+            (346, 0, false, (512, 512, 512), 512),
+            (347, 0, false, (512, 512, 512), 1024),
+            (348, 0, false, (512, 512, 512), 512),
+            (350, 0, false, (512, 512, 512), 512),
+            (351, 0, false, (512, 512, 512), 1024),
+            (352, 0, false, (512, 512, 512), 512),
+            (3930, 0, false, (4096, 4096, 4096), 4096),
+            (3931, 0, false, (4096, 4096, 4096), 8192),
+            (3932, 0, false, (4096, 4096, 4096), 4096),
+            (3934, 0, false, (4096, 4096, 4096), 4096),
+            (3935, 0, false, (4096, 4096, 4096), 8192),
+            (3936, 0, false, (4096, 4096, 4096), 4096),
             (PAGE_BYTES as usize, 0, false, (4096, 512, 4096), 512),
             (PAGE_BYTES as usize, 1, true, (512, 4096, 512), 4096),
             (3, 2, true, (4096, 512, 4096), 1536),
@@ -3563,7 +3562,7 @@ mod records {
             let logical = logical_length(&page).unwrap();
             assert_eq!(
                 logical,
-                128 + 12 + cache.len() + etag.len() + 2 + 32 + length + 16
+                128 + 12 + cache.len() + etag.len() + 2 + 4 + length + 16
             );
             let record = record_length(&page, alignment).unwrap();
             let extent = alignment.extent(offset, record).unwrap();
@@ -3721,7 +3720,7 @@ mod records {
             UNIX_EPOCH + std::time::Duration::from_millis(1),
         ] {
             page.metadata.expires_at = ExpiresAt::from_system_time(expiry).unwrap();
-            assert_eq!(logical_length(&page), Ok(200));
+            assert_eq!(logical_length(&page), Ok(172));
             let encoded = encode(
                 &page,
                 Generation(7),
@@ -3916,8 +3915,8 @@ mod records {
             .unwrap();
         corrupted[start] = b'\r';
         let end = real_header_end(&corrupted);
-        let digest = Sha256::digest(&corrupted[..end - 32]);
-        corrupted[end - 32..end].copy_from_slice(&digest);
+        let digest = super::header_digest(&corrupted[..end - super::HEADER_DIGEST_BYTES]);
+        corrupted[end - super::HEADER_DIGEST_BYTES..end].copy_from_slice(&digest);
         assert!(parse_bytes(&corrupted, encoded.header.extent).is_err());
     }
 
@@ -3942,8 +3941,8 @@ mod records {
         for version in [0, FORMAT_VERSION, FORMAT_VERSION + 1, u32::MAX] {
             let mut bytes = original.to_vec();
             bytes[8..12].copy_from_slice(&version.to_le_bytes());
-            let digest = Sha256::digest(&bytes[..header_len - 32]);
-            bytes[header_len - 32..header_len].copy_from_slice(&digest);
+            let digest = super::header_digest(&bytes[..header_len - super::HEADER_DIGEST_BYTES]);
+            bytes[header_len - super::HEADER_DIGEST_BYTES..header_len].copy_from_slice(&digest);
             let parsed = parse_bytes(&bytes, encoded.header.extent);
             if version == FORMAT_VERSION {
                 assert_eq!(parsed.unwrap().header.envelope, *page.ciphertext.envelope());
@@ -3961,8 +3960,10 @@ mod records {
         missing_field.drain(field_offset..field_offset + 4);
         missing_field.splice(header_len - 4..header_len - 4, [0; 4]);
         let shorter_header = header_len - 4;
-        let digest = Sha256::digest(&missing_field[..shorter_header - 32]);
-        missing_field[shorter_header - 32..shorter_header].copy_from_slice(&digest);
+        let digest =
+            super::header_digest(&missing_field[..shorter_header - super::HEADER_DIGEST_BYTES]);
+        missing_field[shorter_header - super::HEADER_DIGEST_BYTES..shorter_header]
+            .copy_from_slice(&digest);
         assert!(matches!(
             parse_bytes(&missing_field, encoded.header.extent),
             Err(Error::CorruptRecord)
@@ -4001,11 +4002,11 @@ mod records {
     #[test]
     fn ciphertext_starts_at_aligned_header_block_across_boundaries() {
         let admission = admission();
-        // The real header is 179 bytes plus the ETag length for "cache" IDs.
+        // The real header is 151 bytes plus the ETag length for "cache" IDs.
         for unit in [512, 4096] {
             let alignment = Alignment::new(unit, unit as u64, unit).unwrap();
             for real in [512 - 1, 512, 512 + 1, 4096 - 1, 4096, 4096 + 1] {
-                let etag = "x".repeat(real - 179);
+                let etag = "x".repeat(real - 151);
                 for content_type in [None, Some("text/plain")] {
                     let mut page = page(&admission, 3, 0, "cache", &etag);
                     page.metadata.content_type = content_type
@@ -4068,8 +4069,8 @@ mod records {
         for header_len in [513u32, 768, 256, real as u32, 0, 1024, 1536] {
             let mut bytes = original.clone();
             bytes[12..16].copy_from_slice(&header_len.to_le_bytes());
-            let digest = Sha256::digest(&bytes[..real - 32]);
-            bytes[real - 32..real].copy_from_slice(&digest);
+            let digest = super::header_digest(&bytes[..real - super::HEADER_DIGEST_BYTES]);
+            bytes[real - super::HEADER_DIGEST_BYTES..real].copy_from_slice(&digest);
             assert_eq!(
                 parse_bytes(&bytes, extent).err(),
                 Some(Error::CorruptRecord),
@@ -4079,8 +4080,8 @@ mod records {
         // A header block that leaves no room for the ciphertext.
         let mut bytes = original.clone();
         bytes[12..16].copy_from_slice(&1024u32.to_le_bytes());
-        let digest = Sha256::digest(&bytes[..real - 32]);
-        bytes[real - 32..real].copy_from_slice(&digest);
+        let digest = super::header_digest(&bytes[..real - super::HEADER_DIGEST_BYTES]);
+        bytes[real - super::HEADER_DIGEST_BYTES..real].copy_from_slice(&digest);
         bytes.resize(1536, 0);
         let moved: Vec<u8> = bytes[512..531].to_vec();
         bytes[1024..1043].copy_from_slice(&moved);
@@ -4103,16 +4104,16 @@ mod records {
         bytes[real..real + 19].copy_from_slice(&original[512..531]);
         bytes[8..12].copy_from_slice(&1u32.to_le_bytes());
         bytes[12..16].copy_from_slice(&(real as u32).to_le_bytes());
-        let digest = Sha256::digest(&bytes[..real - 32]);
-        bytes[real - 32..real].copy_from_slice(&digest);
+        let digest = super::header_digest(&bytes[..real - super::HEADER_DIGEST_BYTES]);
+        bytes[real - super::HEADER_DIGEST_BYTES..real].copy_from_slice(&digest);
         assert_eq!(
             parse_bytes(&bytes, extent).err(),
             Some(Error::CorruptRecord)
         );
         // Even claiming the current version, the unpadded header is rejected.
         bytes[8..12].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
-        let digest = Sha256::digest(&bytes[..real - 32]);
-        bytes[real - 32..real].copy_from_slice(&digest);
+        let digest = super::header_digest(&bytes[..real - super::HEADER_DIGEST_BYTES]);
+        bytes[real - super::HEADER_DIGEST_BYTES..real].copy_from_slice(&digest);
         assert_eq!(
             parse_bytes(&bytes, extent).err(),
             Some(Error::CorruptRecord)

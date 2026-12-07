@@ -1,5 +1,5 @@
 //! Worker-local encrypted slab storage. No HTTP, plaintext, or origin credentials.
-//! Versioned little-endian records protect framing with header SHA-256. Ciphertext
+//! Versioned little-endian records protect framing with a header CRC-32C. Ciphertext
 //! integrity is checked with its AEAD tag at the fill boundary; padding is never
 //! returned.
 use self::catalog::Index;
@@ -34,8 +34,6 @@ use page_alloc::Segments;
 use page_alloc::Slab;
 use racer_wire::control::CacheId;
 use racer_wire::control::KeyId;
-use sha2::Digest;
-use sha2::Sha256;
 use std::cell::Cell;
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -1671,20 +1669,17 @@ impl Drop for DirtyCleanup<'_> {
 // Page record format version, stored after the magic. Readers treat any other
 // version as a cold miss.
 //
-// Version 5 layout (version 3 plus the page size after the cipher, so a store
-// reopened under another published page size sees its pages as cut at the old
-// size). Version 5 has the version 4 layout; its ciphertext is sealed under
-// page AAD v2, which also binds the page size, so version 4 records are a cold
-// miss rather than an authentication failure:
-// - `[0, real)`: header fields followed by a SHA-256 digest of the preceding
-//   header bytes. `real` is at most `MAX_RAW_HEADER_BYTES`.
+// Version 6 layout (the page size follows the cipher; the ciphertext is sealed
+// under page AAD v2, which also binds the page size):
+// - `[0, real)`: header fields followed by a little-endian CRC-32C of the
+//   preceding header bytes. `real` is at most `MAX_RAW_HEADER_BYTES`.
 // - `[real, header_len)`: zero padding. `header_len` (stored at bytes 12..16)
 //   is `real` rounded up to the store's record unit, and the digest does not
 //   cover the padding; readers require it to be zero.
 // - `[header_len, header_len + ciphertext_length)`: ciphertext, so it starts at
 //   a disk-aligned offset and can be written from its own aligned buffer.
 // - The remainder up to the record extent is zero padding.
-pub const FORMAT_VERSION: u32 = 5;
+pub const FORMAT_VERSION: u32 = 6;
 pub const MAX_ID_BYTES: usize = 4096;
 pub const MAX_ETAG_BYTES: usize = 8192;
 /// Upper bound on the unpadded header, including its digest.
@@ -1756,7 +1751,12 @@ fn staging_capacity(length: usize) -> Result<usize> {
 }
 const MAGIC: &[u8; 8] = b"RCRPAGE1";
 const HEADER_PREFIX_BYTES: usize = 128;
-const HEADER_DIGEST_BYTES: usize = 32;
+const HEADER_DIGEST_BYTES: usize = 4;
+/// CRC-32C of the header fields. It only detects torn or damaged framing: the
+/// page AEAD authenticates the envelope and ciphertext.
+pub(crate) fn header_digest(bytes: &[u8]) -> [u8; HEADER_DIGEST_BYTES] {
+    crc32c::crc32c(bytes).to_le_bytes()
+}
 #[derive(Clone, Debug)]
 pub struct RecordHeader {
     pub format_version: u32,
@@ -1962,7 +1962,7 @@ fn header_bytes(page: &CiphertextCopy, generation: Generation, layout: &RecordLa
     // Every page size is at most 16 MiB, so it fits a u32.
     out.extend_from_slice(&(envelope.page_size.get() as u32).to_le_bytes());
     debug_assert_eq!(out.len() + HEADER_DIGEST_BYTES, layout.header_bytes);
-    let digest = Sha256::digest(&out);
+    let digest = header_digest(&out);
     out.extend_from_slice(&digest);
     out
 }
@@ -2082,7 +2082,7 @@ fn parse_header(bytes: &[u8], extent: Extent) -> Result<DecodedRecord> {
     if real > header_len || real > MAX_RAW_HEADER_BYTES {
         return Err(Error::CorruptRecord);
     }
-    let digest = Sha256::digest(&bytes[..real - HEADER_DIGEST_BYTES]);
+    let digest = header_digest(&bytes[..real - HEADER_DIGEST_BYTES]);
     if digest[..] != bytes[real - HEADER_DIGEST_BYTES..real]
         || bytes[real..header_len].iter().any(|&b| b != 0)
     {
