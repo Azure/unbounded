@@ -258,9 +258,9 @@ runs a privileged UID 0 container with these host paths:
 | Host path | Use |
 |-----------|-----|
 | `/var/lib/racer/identity` | Node identity state; keep it across restarts and upgrades |
-| `/var/lib/racer/slabs` | Slab files and checkpoints; must stay writable in device mode too |
+| `/var/lib/racer/slabs` | Slab files and checkpoints |
 | `/run/racer` | Client and origin sockets |
-| `/dev`, mounted read-only at `/host/dev` | Optional [raw cache devices](#raw-device-storage) |
+| `/dev`, mounted read-only at `/host/dev` | `disk/by-id` names for `/debug/hardware` |
 
 Every admitted connection is a file descriptor. At startup the
 dataplane computes the descriptors its final budgets need: 1,024, plus its
@@ -310,7 +310,6 @@ Keys below use the `racer.unbounded-cloud.io/` prefix unless shown in full.
 | Label `unbounded-cloud.io/site` | Canonical Site boundary for RDMA; absent or empty means HTTP-only |
 | Annotation `shares` | Positive decimal `uint32` placement weight, where 4 is one median node; overrides the weight from reported capacity |
 | Annotation `rdma-nics` | Administrator NIC/rail policy; see [RDMA](#rdma); explicit `[]` disables eligibility |
-| Annotation `block-devices` | Startup-only regex selecting raw cache devices by `disk/by-id` basename; see [raw-device storage](#raw-device-storage) |
 
 Each dataplane writes its usable disk cache capacity and NIC report to its own
 Pod's `racer.unbounded-cloud.io/report` annotation. When every member reports
@@ -322,7 +321,7 @@ multiplies `shares` annotations by 4. Otherwise every member weighs 4, or its
 are no longer runtime state.
 
 Malformed membership annotations retain admitted attributes; invalid new nodes are omitted.
-Site uses current labels. Invalid `block-devices` selectors instead fall back to slab files.
+Site uses current labels.
 
 ## Dataplane configuration
 
@@ -362,8 +361,8 @@ error that names the variable, the value, and the rule.
 
 | Variable | Default | Accepted | Description |
 | --- | --- | --- | --- |
-| `RACER_MAX_THREADS` | Unset: no cap | 3..2^64-1 | Total I/O, crypto, job, Azure token, RDMA owner (when RDMA is enabled), and managed control threads. The one job thread encodes checkpoints and the Azure token thread refreshes node-wide credentials. The table minimum is the lowest cap an earlier release accepted, so an old value passes validation; managed deployments raise a lower cap to 6, or 5 when `RACER_ENABLE_RDMA` is `false`, and log a warning. Kernel io_uring workers are not counted. |
-| `RACER_DISK_PERCENT` | Unset: automatic | 1..95 % | Percentage of the slab directory's filesystem the file-mode cache may use, reduced so the filesystem stays at most 95% full. Unset sizes it automatically: a filesystem mounted at the slab directory itself may fill to 95%; on any other filesystem the cache takes at most 50% and keeps it at most 75% full, below the kubelet's default image garbage collection (85%) and eviction (90%) thresholds. A restart keeps the current slab size while it fits, unless the new size is at least 25% larger. Ignored in device mode. |
+| `RACER_MAX_THREADS` | Unset: no cap | 4..2^64-1 | Total I/O, crypto, job, Azure token, RDMA owner (when RDMA is enabled), and managed control threads. The one job thread encodes checkpoints and the Azure token thread refreshes node-wide credentials. Managed deployments raise a lower cap to 7, or 6 when `RACER_ENABLE_RDMA` is `false`, and log a warning. Kernel io_uring workers are not counted. |
+| `RACER_DISK_PERCENT` | Unset: automatic | 1..95 % | Percentage of each slab directory's filesystem the cache may use, reduced so the filesystem stays at most 95% full. Unset sizes it automatically: a filesystem mounted at the slab directory itself may fill to 95%; on any other filesystem the cache takes at most 50% and keeps it at most 75% full, below the kubelet's default image garbage collection (85%) and eviction (90%) thresholds. A restart keeps the current slab size while it fits, unless the new size is at least 25% larger. |
 | `RACER_ENABLE_RDMA` | `auto` | `auto`, `true`, `false` | `auto` uses native RDMA when built in and ports exist at startup; `true` reserves RDMA resources even without ports; `false` turns it off. A device lost after startup stays disabled until the process restarts. |
 | `RACER_ENABLE_GPU` | `auto` | `auto`, `true`, `false` | `auto` turns GPU reads on at the first `gpu-read` if a usable GPU is found; `true` sets GPUs up at startup and fails without one; `false` turns them off. |
 | `RACER_CONTROL_SEATS` | `auto` | text | `auto` runs 2 seats up to 64 members, 3 up to 2,304, then `ceil(sqrt(members) / 16)` up to 16, and shrinks only once 25% more members would still need fewer; a decimal from 1 to 16 fixes the count. |
@@ -401,15 +400,17 @@ Without `RACER_MAX_THREADS`, one unpinned control thread, the checkpoint job
 thread, and the Azure token refresher run alongside the automatically sized
 I/O and crypto workers. With a cap, each consumes one slot. Node-wide budgets
 divide by final I/O worker count, not crypto thread count.
-File-backed storage is sized from the slab filesystem and, like raw-device
-capacity, divided among them. Admission budgets are not RSS limits: allocator,
+Slab storage is sized from the slab filesystems and divided among them. Admission budgets are not RSS limits: allocator,
 TLS, and filesystem cache are additional.
 
 ### File storage
 
-Without raw devices, each I/O worker keeps its cache in one slab file,
-`worker-<id>-slab-0.dat` in `/var/lib/racer/slabs`. Startup sizes the slabs
-from the filesystem that holds the directory. Space other files use counts against the
+Each I/O worker keeps its cache in one slab file, `worker-<id>-slab-0.dat`
+in `/var/lib/racer/slabs`. Racer does not use raw block devices; to cache on
+several local disks, mount a filesystem from each disk and list the mount
+points in `RACER_SLAB_DIRECTORIES`. I/O workers are spread over the
+directories in turn, and checkpoints stay in `/var/lib/racer/slabs`. Startup
+sizes the slabs from the filesystem that holds each directory. Space other files use counts against the
 budget; space Racer's own slab files already hold does not:
 
 - When a filesystem's root is mounted at the slab directory itself, such as a
@@ -421,7 +422,9 @@ budget; space Racer's own slab files already hold does not:
 - `RACER_DISK_PERCENT` replaces the automatic share, still keeping the
   filesystem at most 95% full.
 
-The budget is divided evenly among workers and rounded down to whole segments.
+Each directory's budget is divided evenly among its workers and rounded down
+to whole segments; every worker then uses the smallest slab size any directory
+fits.
 The segment size follows the slab size:
 64 MiB below 2 GiB per worker, 256 MiB below 32 GiB, and 1 GiB from 32 GiB. Each
 slab holds at least three segments, and more than the free-segment reserve,
@@ -432,70 +435,8 @@ the filesystem size and free space, whether the filesystem is dedicated, the
 budget, the chosen sizes, and the reason (`derived`, `override`, `sticky`,
 `minimum`, or `configured`).
 
-The disk page index and checkpoint budget are sized from the slabs as in
-raw-device mode below.
+The disk page index and checkpoint budget are sized from the slabs:
 
-New and resized slab files reserve their blocks with `fallocate`, so the space is
-taken at startup rather than as the cache fills. On a filesystem without
-`fallocate` support, or without room, the file stays sparse and startup logs
-why. A write to a sparse slab that finds the filesystem full is discarded and
-counted as `write_failed_no_space`.
-
-### Raw-device storage
-
-Set the Node annotation `racer.unbounded-cloud.io/block-devices` to a regex over
-basenames in `/host/dev/disk/by-id`, not full paths. On nodes without udev, where
-`/host/dev/disk/by-id` does not exist, the selector instead matches the kernel
-names in `/sys/block` (such as `nvme1n1`) and, for NVMe devices, the name udev
-would give them (`nvme-<model>_<serial>`, whitespace replaced by `_`), so the
-same selector works on both. The selector is limited to
-1 KiB (1,024 bytes) and compiled with Rust's `regex` crate. Invalid or oversized
-values fall back to file-backed slabs. Matching is **unanchored**:
-use `^` and `$` to avoid unintended substring and partition matches.
-
-Discovery runs once after startup enrollment. Changing or removing the annotation
-does not change a running layout or trigger a rollout; restart the affected
-dataplane to apply it. An absent/empty selector, Rust compile failure, discovery
-failure, no usable matches, or too few segments for all workers' reserves falls
-back to file-backed slabs. Rejected candidates are skipped with diagnostics;
-remaining usable devices can still be selected. Aliases for one device are
-deduplicated.
-
-**Selected devices are overwritten except for reserved guards. There is no
-general filesystem or data-signature check, formatting step, or preservation of
-cache-area contents.** Racer skips
-devices with child partitions, active holders, read-only state, or visible mounts.
-It opens devices with `O_RDWR | O_DIRECT | O_EXCL`. A device whose open fails
-with `EBUSY`, for example while a replaced dataplane is still releasing its
-claim, is retried every 250 ms for up to 120 seconds;
-all busy devices share that one deadline. Devices still busy at the deadline
-are skipped. Other rejections, including active holders, are not retried.
-These checks are not proof that a device is safe to erase. A partition itself is
-allowed: a broad selector can overwrite an unmounted OS or data partition.
-Select only dedicated disposable cache devices after checking each match.
-
-The first and last **1 MiB (1,048,576 bytes)** of each device are reserved and must
-already be entirely zero. Startup reads each full guard through the same held
-exclusive `O_DIRECT` descriptor, using one aligned 1 MiB buffer. Nonzero bytes,
-short reads, I/O errors, or unsupported alignment reject that device. Racer never
-zeros the guards or bypasses partition, holder, or mount checks. Clearing old
-contents is a separate operator-approved operation, not an automatic repair.
-Keeping cache records out of these ends prevents cache data from looking like a
-partition table or filesystem signature; it is not proof against every partition parser.
-
-The managed privileged container mounts host `/dev` read-only at `/host/dev`.
-This protects directory entries, **not device contents**: raw writes are
-intentional. `/var/lib/racer/slabs` still holds `checkpoint.0` and `checkpoint.1`
-and must remain writable and available.
-
-Device mode uses `floor((device_bytes - 2 MiB) / segment_bytes)` segments per
-device, at offsets `1 MiB + k * segment_bytes`. These are split among
-the final I/O workers with remainder segments assigned to workers. Each device's
-subsegment tail is unusable. The normal per-worker
-free-segment reserve, record headers, AEAD tags, alignment padding, and record
-packing reduce payload capacity. Hard limits can reduce it further:
-
-- At most 1,000,000 segments per worker, also bounded by signed 64-bit byte offsets.
 - Each worker's page index grows to the larger of its estimated full-page capacity
   after reserves and its share of 65536 node-wide entries, capped at
   1,000,000 entries. The estimate includes the largest record header, AEAD tag,
@@ -509,31 +450,34 @@ packing reduce payload capacity. Hard limits can reduce it further:
 Plan memory for the larger index, resident heat tracking, segment tables, and
 checkpoint scratch, not just the configured admission budgets. The automatic
 checkpoint budget is not an RSS limit or a guarantee that a full cache can be
-checkpointed. Limit warnings explain discarded capacity and checkpoint pressure.
+checkpointed.
+
+New and resized slab files reserve their blocks with `fallocate`, so the space is
+taken at startup rather than as the cache fills. On a filesystem without
+`fallocate` support, or without room, the file stays sparse and startup logs
+why. A write to a sparse slab that finds the filesystem full is discarded and
+counted as `write_failed_no_space`.
+
+### Segment tails
 
 Each segment holds only whole page records. A record is one 16 MiB page, the
 largest record header (20 KiB), and a 16-byte AEAD tag, rounded up to the
-devices' direct-I/O alignment: 16,801,792 bytes (16 MiB + 24 KiB) with 4 KiB
+direct-I/O alignment: 16,801,792 bytes (16 MiB + 24 KiB) with 4 KiB
 alignment. The remaining `segment_bytes mod record_bytes` of every segment is
 unused tail (`racer_segment_tail_bytes`):
 
-| Segment size | Records per segment | Tail per segment (4 KiB alignment) | Share of device |
+| Segment size | Records per segment | Tail per segment (4 KiB alignment) | Share of slab |
 | --- | --- | --- | --- |
 | 64 MiB | 3 | 16,703,488 bytes | about 24.9% |
 | 256 MiB | 15 | 16,408,576 bytes | about 6.1% |
-| 1 GiB (device default) | 63 | 15,228,928 bytes | about 1.4% |
+| 1 GiB | 63 | 15,228,928 bytes | about 1.4% |
 
 Only an exact multiple of the record size has no tail. That size is not a power
-of two and depends on device alignment, so Racer does not round the segment size.
-When the tail is 10% or more, Racer logs a startup warning with the record
-size, the unused bytes per segment and across all segments, and the share
-1 GiB would leave. Changing the segment size starts the cache cold.
+of two and depends on direct-I/O alignment, so Racer does not round the segment
+size. Changing the segment size starts the cache cold.
 
-Checkpoints bind each worker to
-file mode or its raw-device IDs, sizes, and segment offsets. The raw-layout
-digest also includes both guard sizes. Each checkpoint candidate is
-validated for the whole node: one mismatched worker rejects the entire candidate.
-A changed device layout, storage mode, worker count, or incompatible
+Each checkpoint candidate is validated for the whole node: one mismatched
+worker rejects the entire candidate. A changed worker count or incompatible
 geometry rejects recovery and starts cold when no compatible checkpoint remains.
 Racer does not scan payloads to rebuild the index or migrate cached data. Preserve
 cluster and node identity state; it is separate from disposable cache checkpoints.
@@ -1122,9 +1066,9 @@ one eighth of the worker's segments, because free segments hold no cached
 pages. Reclamation evicts whole low-value segments by metadata only: it copies,
 reads, and trims nothing.
 
-On raw devices, the part of each segment after its last whole page record is
-unused (`racer_segment_tail_bytes`). See [Raw-device storage](#raw-device-storage)
-for the arithmetic and the startup warning.
+The part of each segment after its last whole page record is unused
+(`racer_segment_tail_bytes`). See [Segment tails](#segment-tails) for the
+arithmetic.
 
 `reason` takes these values:
 
@@ -1145,10 +1089,8 @@ For per-disk utilization as a percentage, use:
 100 * racer_disk_used_bytes / racer_disk_size_bytes
 ```
 
-The `disk` label is `device:<by-id basename>` for raw devices and
-`file:worker-<id>-slab-0.dat` for file-backed slabs. Workers sharing a device
-contribute only their assigned segments. Size excludes device guards, unused
-tails outside assigned segments, and unassigned capacity. Used bytes include
+The `disk` label is `file:worker-<id>-slab-0.dat`. Size excludes unused tails.
+Used bytes include
 failed-write reservations and records whose index mappings were removed, until
 their segments are recycled. These gauges measure Racer's reserved record space,
 not filesystem allocation or whole-device fullness. Sealed segment tails and
@@ -1379,7 +1321,7 @@ the CA. Seats and dataplanes apply the same rule.
 | `/debug/failures` | Bounded failure diagnostics |
 | `/debug/aead`, `/debug/decrypt-failures`, `/debug/send-tag` | Bounded crypto and tag check failure details |
 | `/debug/terminal` | Bounded final-outcome records |
-| `/debug/hardware` | Live JSON report of block devices, RDMA devices, and Racer's claimed disks and RDMA rails |
+| `/debug/hardware` | Live JSON report of block devices, RDMA devices, and Racer's RDMA rails |
 | `/debug/config` | JSON of the effective startup sizing: I/O workers, crypto helpers, memory cap and its source, node-wide byte budgets, connection ceilings, and file descriptor limits |
 | `/debug/pprof/profile?seconds=30` | Opt-in native CPU profile |
 
@@ -1611,8 +1553,7 @@ upgrade. Quiesce traffic and let the operator retire the old authority before
 the new one starts. Do not run old and new controllers together. Checkpoint
 recovery rejects the previous format and a different cluster ID rather than
 restoring entries under unrelated keys. Origins must remain available while
-caches refill. Never clear raw-device guards or unrelated host files as part of
-this upgrade.
+caches refill. Never clear unrelated host files as part of this upgrade.
 
 ### Upgrading
 
@@ -2065,7 +2006,7 @@ independently of coordinated topology changes. Corruption fails enrollment inste
 Dataplanes run privileged as root with escalation allowed and a read-only root filesystem.
 HostPaths `/var/lib/racer/identity`, `/var/lib/racer/slabs`, and `/run/racer` are writable;
 host `/dev` at `/host/dev` and `/dev/infiniband` are read-only for directory entries,
-not device-I/O isolation. Raw cache writes through `/host/dev` are intentional. This is
+not device-I/O isolation. Racer only reads `disk/by-id` names there. This is
 hostPath access, not device-plugin/CDI allocation or a host security boundary. Kubelet may
 create an empty device directory on HTTP-only nodes; Racer does not provision drivers/devices.
 

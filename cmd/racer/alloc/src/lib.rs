@@ -30,19 +30,7 @@
 //! direct I/O. Parent directories still must be trusted against hostile rename
 //! and unlink; neither traversal nor flock stops noncooperating writers.
 //!
-//! [`Slab::from_devices`] instead accepts one [`DevicePlacement`] per logical
-//! segment. The caller opens devices with O_EXCL and O_DIRECT and supplies common
-//! alignment. Bounds use BLKGETSIZE64 for block devices and length for regular
-//! files. Placements can share an `Arc<File>` to use one
-//! runtime descriptor per device. Startup never creates, resizes, or locks these
-//! files. Logical extents still use segment-table offsets; submissions translate
-//! them to the placement's physical range after checking lease bounds. Overlap
-//! checks only compare the same inode or device identity within one slab. They
-//! cannot detect whole-disk, partition, or device-mapper aliases. The caller must
-//! guarantee disjoint physical storage across aliases and slabs, keep exclusive
-//! ownership, and not change file flags or sizes while in use.
-//!
-//! In file mode, empty files are extended to capacity with `fallocate`, or sparsely
+//! Empty files are extended to capacity with `fallocate`, or sparsely
 //! where the filesystem cannot reserve the space; nonempty size mismatches are
 //! rejected without truncation. A sparse file's capacity is a logical bound, not
 //! reserved disk space, so later writes can fail with ENOSPC. Recycling changes metadata only:
@@ -173,7 +161,7 @@ pub use demand::{
 pub use segments::{
     FreezeGuard, Generation, SegmentId, SegmentLease, SegmentSnapshot, SegmentState, Segments,
 };
-pub use slab::{DevicePlacement, Slab};
+pub use slab::Slab;
 use std::{
     alloc::{Layout, alloc_zeroed},
     fmt,

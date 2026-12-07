@@ -293,7 +293,7 @@ pub(crate) fn seed(api: &FakeApi, pods: usize) {
     for i in 1..=pods {
         api.put_object(
             &format!("/api/v1/nodes/n{i}"),
-            json!({"metadata":{"name":format!("n{i}"),"uid":node_uid(i),"annotations":{annotations::BLOCK_DEVICES:"nvme-.*"}}}),
+            json!({"metadata":{"name":format!("n{i}"),"uid":node_uid(i)}}),
         );
         api.put_object(
             &format!("/api/v1/namespaces/{NS}/pods/p{i}"),

@@ -17,7 +17,6 @@ racer-crypto = { path = "../crypto" }
 racer-core = { path = "../core" }
 racer-io = { path = "../io" }
 topology = { path = "../topology" }
-regex = "1"
 base64 = "0.22"
 futures = "0.3"
 getrandom = "0.2"

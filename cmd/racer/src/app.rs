@@ -103,7 +103,6 @@ use std::time::UNIX_EPOCH;
 
 use crate::drivers::poll_task;
 
-mod devices;
 /// Whole-application deterministic simulation harness: real worker graphs on
 /// `Driver::Sim`, driven by `racer-dst` (test support only, not a public API).
 #[cfg(any(test, feature = "dst"))]
@@ -135,17 +134,11 @@ pub struct Application {
 /// Shared immutable-publication and partitioned-admission roots. No Rc worker
 /// graph crosses a thread. Worker zero alone drives enrollment/control reloads.
 pub struct NodeState {
-    devices: Option<devices::Plan>,
     /// The process-wide GPU helper slot. In `RACER_ENABLE_GPU=auto` it
     /// starts on the first `gpu-read`; read it with `get()`, which never
     /// starts it.
     gpu: Arc<crate::gpu_slot::GpuSlot>,
     inventory: Arc<crate::rdma::Inventory>,
-
-    /// Startup-fixed selector and claimed disks for `/debug/hardware`.
-    /// Shared via `Arc` so each request clones a pointer, not the disk list;
-    /// the report's own copy is still charged against the walk budget.
-    hardware: Arc<crate::hardware::Context>,
 
     /// Startup-fixed effective sizing as JSON for `/debug/config`; empty until sized.
     sizing: Arc<str>,
@@ -242,10 +235,8 @@ impl NodeState {
         );
         Ok(Self {
             peer_limits: peer_config.per_worker(count),
-            devices: None,
             gpu: Default::default(),
             inventory: Arc::new(crate::rdma::Inventory::default()),
-            hardware: Default::default(),
             sizing: Arc::from(""),
             send_tag: Default::default(),
             profiling: Default::default(),
@@ -271,6 +262,11 @@ impl NodeState {
             pressure: Default::default(),
         })
     }
+}
+
+/// The slab file name of `worker` inside its slab directory.
+pub(crate) fn slab_file_name(worker: WorkerId) -> String {
+    format!("worker-{}-slab-0.dat", worker.0)
 }
 
 /// Remove slab files left by workers that no longer exist after a worker-count change.
@@ -553,7 +549,7 @@ impl Application {
             // Managed mode has no static endpoint; startup must attach control first.
             return Err(Error::InvalidConfiguration);
         }
-        let (identity, enrolled_selector) = if self.config.managed() {
+        let identity = if self.config.managed() {
             // Election and enrollment outlive any data request deadline; keep the
             // embedded control alive and retry bounded attempts until stopped.
             let enrolled = retry_enrollment(
@@ -574,38 +570,23 @@ impl Application {
             let scope = scope(&self.node.clock, self.config.request_timeout)?;
             bootstrap(&self.config, &self.node, &self.limits, &scope, &self.ctx)?
         };
-        let selector = self
-            .config
-            .managed_control
-            .as_ref()
-            .and_then(|managed| managed.block_devices.clone())
-            .or(enrolled_selector);
-        let devices = devices::discover(&self.config, selector.as_deref(), plan.pairs.len());
         let config = Arc::get_mut(&mut self.config).ok_or(Error::Internal)?;
-        if let Some(devices) = &devices {
-            config.segment_bytes = Some(devices::segment_bytes(config));
-            config.checkpoint_bytes =
-                Some(std::num::NonZeroUsize::new(devices.checkpoint_bytes).ok_or(Error::Internal)?);
-        } else {
-            let workers: Vec<_> = plan.pairs.iter().map(|p| p.worker).collect();
-            // Prune first, so sizing sees only the slab files this run keeps.
-            prune_stale_slab_files(&config.slab_directory, &workers);
-            let sizes = file_storage::size(config, &workers)?;
-            config.slab_bytes = Some(sizes.slab_bytes);
-            config.segment_bytes = Some(sizes.segment_bytes);
-            config.disk_page_entries =
-                std::num::NonZeroUsize::new(sizes.page_entries.saturating_mul(workers.len()));
-            config.checkpoint_bytes = std::num::NonZeroUsize::new(sizes.checkpoint_bytes);
+        let workers: Vec<_> = plan.pairs.iter().map(|p| p.worker).collect();
+        // Prune first, so sizing sees only the slab files this run keeps.
+        for directory in config.slab_directories() {
+            let placed: Vec<_> = workers
+                .iter()
+                .copied()
+                .filter(|&worker| config.slab_directory_for(worker) == directory.as_path())
+                .collect();
+            prune_stale_slab_files(directory, &placed);
         }
-        let node = Arc::get_mut(&mut self.node).ok_or(Error::Internal)?;
-        node.hardware = Arc::new(crate::hardware::Context {
-            block_device_selector: selector.clone(),
-            claimed_disks: devices
-                .as_ref()
-                .map(devices::Plan::claimed_disks)
-                .unwrap_or_default(),
-        });
-        node.devices = devices;
+        let sizes = file_storage::size(config, &workers)?;
+        config.slab_bytes = Some(sizes.slab_bytes);
+        config.segment_bytes = Some(sizes.segment_bytes);
+        config.disk_page_entries =
+            std::num::NonZeroUsize::new(sizes.page_entries.saturating_mul(workers.len()));
+        config.checkpoint_bytes = std::num::NonZeroUsize::new(sizes.checkpoint_bytes);
         Arc::get_mut(&mut self.config)
             .ok_or(Error::InvalidConfiguration)?
             .node = identity;
@@ -808,7 +789,7 @@ fn bootstrap(
     limits: &Limits,
     startup: &RequestScope,
     ctx: &racer_io::WorkerCtx,
-) -> Result<(NodeId, Option<String>)> {
+) -> Result<NodeId> {
     let admission = Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(
         limits.clone(),
     )));
@@ -840,7 +821,7 @@ fn bootstrap(
             node.keys.clone(),
         ));
         control.bind_keyring(keys)?;
-        Ok((identity.node().clone(), control.block_devices()))
+        Ok(identity.node().clone())
     });
     let result = drive_bootstrap(&reactor, Some(startup), true, operation.as_mut());
     drop(operation);
@@ -1306,18 +1287,10 @@ impl WorkerApplication {
             admission.clone(),
             crate::model::PAGE_BYTES + 16,
         ));
-        // Aligned ciphertext matches this worker's store records (device
-        // alignment padded to the record unit) so pages can be written without
-        // copying; file-backed slabs use the 4 KiB default.
-        let buffers = BufferPool::with_alignment(
-            admission.clone(),
-            match node.devices.as_ref() {
-                Some(plan) => {
-                    crate::store::record_alignment(plan.workers[worker.0 as usize].alignment)?
-                }
-                None => crate::memory::default_disk_alignment(),
-            },
-        );
+        // Aligned ciphertext matches the 4 KiB record unit of file-backed
+        // slabs, so pages can be written without copying.
+        let buffers =
+            BufferPool::with_alignment(admission.clone(), crate::memory::default_disk_alignment());
         let memory = Rc::new(MemoryCache::new(buffers.clone(), availability.clone()));
         let crypto = Rc::new(PageCrypto::new(
             keys.clone(),
@@ -1773,29 +1746,12 @@ impl WorkerApplication {
             config.free_segment_reserve,
             crate::store::catalog::FOREGROUND_RECLAIM_BUDGET,
         ));
-        let devices = node
-            .devices
-            .as_ref()
-            .map(|plan| &plan.workers[worker.0 as usize]);
-        let slabs = Rc::new(if let Some(devices) = devices {
-            page_alloc::Slab::from_devices(
-                devices
-                    .placements
-                    .iter()
-                    .map(|placement| page_alloc::DevicePlacement {
-                        file: placement.file.clone(),
-                        offset: placement.offset,
-                    })
-                    .collect(),
-                segment_bytes,
-                crate::model::PAGE_BYTES as usize + crate::store::MAX_HEADER_BYTES + 16,
-                devices.alignment,
-            )?
-        } else {
+        let slab_file = config
+            .slab_directory_for(worker)
+            .join(slab_file_name(worker));
+        let slabs = Rc::new(
             page_alloc::Slab::new(
-                config
-                    .slab_directory
-                    .join(format!("worker-{}-slab-0.dat", worker.0)),
+                slab_file.clone(),
                 slab_bytes?,
                 segment_bytes,
                 crate::model::PAGE_BYTES as usize + crate::store::MAX_HEADER_BYTES + 16,
@@ -1806,8 +1762,8 @@ impl WorkerApplication {
             // rollback, may still be accepted; record validation and AEAD then
             // turn its references to discarded pages into misses, as for any
             // checkpoint that outlives its payload.
-            .reset_mismatched_size()
-        });
+            .reset_mismatched_size(),
+        );
         #[cfg(any(test, feature = "dst"))]
         if let Some(sim) = runtime.reactor.sim_os() {
             slabs.simulate_in(sim);
@@ -1834,22 +1790,16 @@ impl WorkerApplication {
                 availability,
             )
             .with_metrics(metrics.clone())
-            .with_disk_groups(match devices {
-                Some(devices) => devices.disk_groups.clone(),
-                None => vec![(
-                    format!("file:worker-{}-slab-0.dat", worker.0).into(),
-                    (slab_bytes? / segment_bytes) as usize,
-                )],
-            }),
+            .with_disk_groups(vec![(
+                format!("file:{}", slab_file_name(worker)).into(),
+                (slab_bytes? / segment_bytes) as usize,
+            )]),
         );
-        let disk_page_entries = match devices {
-            Some(devices) => devices.page_entries,
-            None => {
-                let entries = config
-                    .disk_page_entries
-                    .ok_or(Error::InvalidConfiguration)?;
-                (entries.get() / node.count).max(1)
-            }
+        let disk_page_entries = {
+            let entries = config
+                .disk_page_entries
+                .ok_or(Error::InvalidConfiguration)?;
+            (entries.get() / node.count).max(1)
         };
         writer.configure(
             runtime.admission.clone(),
@@ -1873,16 +1823,11 @@ impl WorkerApplication {
         Ok(Store {
             reader,
             writer,
-            checkpoint: Rc::new(
-                Checkpointer::new(
-                    config.slab_directory.clone(),
-                    index.clone(),
-                    segments.clone(),
-                )
-                .with_layout(
-                    devices.map_or(crate::store::checkpoint::FILE_LAYOUT_DIGEST, |d| d.digest),
-                ),
-            ),
+            checkpoint: Rc::new(Checkpointer::new(
+                config.slab_directory.clone(),
+                index.clone(),
+                segments.clone(),
+            )),
             recovery: Recovery::new(config.slab_directory.clone(), index, segments),
             eviction,
         })
@@ -2989,8 +2934,7 @@ impl WorkerApplication {
         self.telemetry
             .hardware
             .set(Rc::new(move || -> crate::telemetry::HardwareJob {
-                // Capture the small Racer view here; the helper thread walks sysfs.
-                let context = Arc::clone(&node.hardware);
+                // Capture the rails here; the helper thread walks sysfs.
                 let snapshot = node
                     .inventory
                     .snapshot()
@@ -3001,7 +2945,6 @@ impl WorkerApplication {
                         walk,
                         std::path::Path::new("/sys"),
                         &device_directory,
-                        &context,
                         snapshot,
                     )
                 })

@@ -38,9 +38,6 @@ pub trait ClusterControl: Send + Sync + 'static {
 pub struct Bootstrapped {
     /// Cluster UID derived from the cluster state Secret.
     pub cluster: ClusterId,
-
-    /// Optional device selector for this node.
-    pub block_devices: Option<String>,
 }
 
 /// Whether bootstrap may still succeed on a later attempt.
@@ -130,7 +127,6 @@ fn start_with(
     let managed = Managed {
         endpoints: control.endpoints(),
         report: std::sync::Arc::new(move |capacity, rails| reporter.report(capacity, rails)),
-        block_devices: bootstrapped.block_devices,
     };
     adopt(config, bootstrapped.cluster, managed)
 }
@@ -281,7 +277,6 @@ mod tests {
         Managed {
             endpoints: Default::default(),
             report: std::sync::Arc::new(|_, _| {}),
-            block_devices: Some("nvme*".into()),
         }
     }
 
@@ -558,7 +553,6 @@ mod tests {
     fn bootstrapped(cluster: &str) -> std::result::Result<Bootstrapped, BootstrapError> {
         Ok(Bootstrapped {
             cluster: ClusterId(cluster.into()),
-            block_devices: Some("nvme*".into()),
         })
     }
 
@@ -580,7 +574,6 @@ mod tests {
             &managed.endpoints,
             &control.endpoints
         ));
-        assert_eq!(managed.block_devices.as_deref(), Some("nvme*"));
         (managed.report)(7, Vec::new());
         assert_eq!(*control.reports.lock().unwrap(), vec![(7, 0)]);
     }

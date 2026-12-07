@@ -20,6 +20,7 @@
   {"name": "RACER_CONTROL_TOKEN", "retired": true},
   {"name": "RACER_IDENTITY_DIRECTORY", "retired": true},
   {"name": "RACER_SLAB_DIRECTORY", "retired": true},
+  {"name": "RACER_SLAB_DIRECTORIES", "retired": true},
   {"name": "RACER_DEVICE_DIRECTORY", "retired": true},
   {"name": "RACER_SLAB_BYTES_PER_WORKER", "retired": true},
   {"name": "RACER_SEGMENT_BYTES", "retired": true},

@@ -6,8 +6,7 @@
 `cmd/racer/alloc/`. It gives one worker thread three things:
 
 1. Memory buffers aligned for direct I/O, with caller-selected wiping rules.
-2. A table of fixed-size segments in a sparse cache file or caller-opened files
-   or devices, with leases that stop reuse while I/O still points at a segment.
+2. A table of fixed-size segments in a preallocated cache file, with leases that stop reuse while I/O still points at a segment.
 3. Async read and write of that storage through the `racer-io` reactor.
 
 The crate stores bytes and payload-agnostic index state. It does not know
@@ -112,7 +111,7 @@ plaintext wiping.
 ## Segments
 
 Storage is split into fixed-size logical segments. Segment `n` starts at
-`n * segment_bytes`; device placements map it to a caller-supplied physical range.
+`n * segment_bytes` in the slab file.
 Each segment has a state and a generation number:
 
 ```
@@ -201,21 +200,8 @@ For this file-backed mode, it:
 See `Slab::open_file`, `Slab::validate_layout`, `open_private_file`,
 `validate_file`, and `probe_fd` in `alloc/src/slab.rs` for these checks.
 
-`Slab::from_devices` instead owns caller-opened file or block-device placements,
-one per logical segment, without creating, sizing, or locking them. Files must
-be read/write with `O_DIRECT` and without `O_APPEND`. The constructor checks
-geometry, offset alignment, regular-file length, and block-device capacity from
-`BLKGETSIZE64`. Overlap checks only compare the same inode or device identity
-within the slab; they cannot detect whole-disk, partition, or device-mapper
-aliases. The caller must guarantee disjoint physical storage across aliases and
-slabs, keep exclusive ownership, supply suitable alignment, and keep file flags
-and sizes unchanged while in use (see `Slab::from_devices` in `alloc/src/slab.rs`).
-
-For device placements, `open_configured` duplicates the owned files into
-worker-local descriptors and releases the original placement references
-(see `Slab::open_file` in `alloc/src/slab.rs`). In both modes, it then binds the
-slab to one segment table. I/O is refused until binding succeeds, and a slab cannot be
-rebound to a different table (see `Slab::bind` and `Slab::submission` in
+`open_configured` then binds the slab to one segment table. I/O is refused until binding succeeds, and a slab cannot be
+rebound to a different table (see `Slab::bind` and `Slab::locate` in
 `alloc/src/slab.rs`).
 
 `read` and `write` check the extent, alignment, and lease, then pass the buffer

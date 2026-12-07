@@ -47,7 +47,7 @@ pub use origin::*;
 use std::time::Duration;
 
 /// Current control record schema version.
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
 
 /// Keyring bundle schema version. Version 3 carried the compact key table and
 /// decrypt keys. Version 4 carries the cluster CA as the only peer trust
@@ -228,8 +228,6 @@ pub struct EnrollmentRequest {
 /// Assigned node identity and certificate chain correlated to an enrollment.
 #[derive(Clone)]
 pub struct EnrollmentResponse {
-    pub block_devices: Option<String>,
-
     pub schema_version: u32,
 
     pub cluster: ClusterId,
@@ -1197,13 +1195,6 @@ mod codec {
         enrollment: String,
 
         certificate_chain: Vec<String>,
-
-        #[serde(
-            default,
-            skip_serializing_if = "Option::is_none",
-            deserialize_with = "nonnull_gid"
-        )]
-        block_devices: Option<String>,
     }
 
     /// Decode enrollment correlation and certificate syntax without establishing trust.
@@ -1214,7 +1205,6 @@ mod codec {
         uuid(&r.enrollment)?;
         let chain = certificates(&r.certificate_chain)?;
         Ok(EnrollmentResponse {
-            block_devices: r.block_devices.filter(|s| !s.is_empty()),
             schema_version: r.schema_version,
             cluster: ClusterId(r.cluster),
             node: NodeId(r.node),
@@ -1227,7 +1217,6 @@ mod codec {
     pub fn encode_enrollment_response(r: &EnrollmentResponse) -> Result<Vec<u8>> {
         let b = encode(
             &Response {
-                block_devices: r.block_devices.clone().filter(|s| !s.is_empty()),
                 schema_version: r.schema_version,
                 cluster: r.cluster.0.clone(),
                 node: r.node.0.clone(),
@@ -2748,68 +2737,6 @@ mod codec {
             }
         }
 
-        #[test]
-        fn optional_block_device_selector_is_omitted_when_absent_and_rejects_non_strings() {
-            let without_selector = fixture("bootstrap-response.json");
-            let mut response = decode_enrollment_response(&without_selector).unwrap();
-            assert!(response.block_devices.is_none());
-            for selector in ["nvme.*cache", "[", ""] {
-                response.block_devices = Some(selector.into());
-                let encoded = encode_enrollment_response(&response).unwrap();
-                let decoded = decode_enrollment_response(&encoded).unwrap();
-                assert_eq!(
-                    decoded.block_devices.as_deref(),
-                    (!selector.is_empty()).then_some(selector)
-                );
-                if selector.is_empty() {
-                    assert_eq!(encoded, without_selector);
-                }
-            }
-            for value in [
-                Value::Null,
-                serde_json::json!(1),
-                serde_json::json!(true),
-                serde_json::json!([]),
-            ] {
-                let mut json: Value = serde_json::from_slice(&without_selector).unwrap();
-                json["block_devices"] = value;
-                assert!(decode_enrollment_response(&serde_json::to_vec(&json).unwrap()).is_err());
-            }
-        }
-
-        #[test]
-        fn shared_block_device_selector_vectors() {
-            let without_selector = String::from_utf8(fixture("bootstrap-response.json")).unwrap();
-            let vectors: Vec<Value> =
-                serde_json::from_slice(&fixture("bootstrap-block-devices.json")).unwrap();
-            for vector in vectors {
-                let bytes = format!(
-                    "{}{} }}",
-                    without_selector.trim_end().strip_suffix('}').unwrap(),
-                    vector["fields"].as_str().unwrap()
-                );
-                let decoded = decode_enrollment_response(bytes.as_bytes());
-                if vector["code"] == "" {
-                    let decoded = decoded.unwrap();
-                    assert_eq!(
-                        decoded.block_devices.as_deref().unwrap_or(""),
-                        vector["pattern"].as_str().unwrap()
-                    );
-                    let encoded = encode_enrollment_response(&decoded).unwrap();
-                    assert_eq!(
-                        decode_enrollment_response(&encoded).unwrap().block_devices,
-                        decoded.block_devices
-                    );
-                } else {
-                    assert!(
-                        matches!(decoded, Err(Error::InvalidRequest)),
-                        "{}",
-                        vector["name"]
-                    );
-                }
-            }
-        }
-
         /// NIC limits count physical ports, permit shared rails, and normalize order.
         #[test]
         fn physical_nic_bounds_repeated_rails_and_bootstrap_canonical_order() {
@@ -3530,7 +3457,7 @@ mod codec {
         /// The Go delta fixture applies exactly once and binds changed member content.
         #[test]
         fn go_delta_vector_applies_exactly_and_rejects_tampering() {
-            let base = decode_publication(br#"{"schema_version":2,"cluster":"11111111-1111-4111-8111-111111111111","sequence":"1","membership_version":"1","members":[{"node":"22222222-2222-4222-8222-222222222222","shares":4,"peer_endpoint":"127.0.0.1:7443","rdma_nics":[],"site":""},{"node":"33333333-3333-4333-8333-333333333333","shares":4,"peer_endpoint":"127.0.0.2:7443","rdma_nics":[],"site":""}],"caches":[],"pools":[],"page_bytes":16777216}"#).unwrap();
+            let base = decode_publication(br#"{"schema_version":3,"cluster":"11111111-1111-4111-8111-111111111111","sequence":"1","membership_version":"1","members":[{"node":"22222222-2222-4222-8222-222222222222","shares":4,"peer_endpoint":"127.0.0.1:7443","rdma_nics":[],"site":""},{"node":"33333333-3333-4333-8333-333333333333","shares":4,"peer_endpoint":"127.0.0.2:7443","rdma_nics":[],"site":""}],"caches":[],"pools":[],"page_bytes":16777216}"#).unwrap();
             let delta = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/delta.json"));
             let next = apply_delta(&base, delta.as_bytes()).unwrap();
             assert_eq!(next.sequence.0, 2);
@@ -3539,7 +3466,7 @@ mod codec {
             assert_eq!(next.members[1].shares.get(), 7);
             assert_eq!(
                 format!("{:x}", Sha256::digest(canonical_content(&next).unwrap().0)),
-                "11c9293a9cd1abf98844df94a5bc8f194a5358d6fbb08a5583ee32f32c7f4992"
+                "b01ebe168d7969e8c5020afd5d7cf36a36daf567b5f7b856268b44c6e9809cc4"
             );
             assert!(apply_delta(&next, delta.as_bytes()).is_err());
             assert!(
@@ -3556,15 +3483,15 @@ mod codec {
         fn strict_numbers_duplicates_unknowns_and_bounds() {
             for (old, new) in [
                 (
-                    "\"schema_version\":2",
-                    "\"schema_version\":2,\"schema_versi\\u006fn\":1",
+                    "\"schema_version\":3",
+                    "\"schema_version\":3,\"schema_versi\\u006fn\":1",
                 ),
                 (
-                    "\"schema_version\":2",
-                    "\"schema_version\":2,\"future\":{\"x\":1,\"x\":2}",
+                    "\"schema_version\":3",
+                    "\"schema_version\":3,\"future\":{\"x\":1,\"x\":2}",
                 ),
-                ("\"schema_version\":2", "\"schema_version\":1"),
-                ("\"schema_version\":2", "\"schema_version\":3"),
+                ("\"schema_version\":3", "\"schema_version\":2"),
+                ("\"schema_version\":3", "\"schema_version\":4"),
                 ("\"rail\":0", "\"rail\":-0"),
                 ("\"shares\":4,", "\"shares\":4.0,"),
                 ("\"numa_node\":4294967295", "\"numa_node\":null"),
@@ -3586,8 +3513,8 @@ mod codec {
                 decode_publication(
                     PUBLICATION
                         .replacen(
-                            "\"schema_version\":2",
-                            "\"schema_version\":2,\"SCHEMA_VERSION\":42",
+                            "\"schema_version\":3",
+                            "\"schema_version\":3,\"SCHEMA_VERSION\":42",
                             1
                         )
                         .as_bytes()

@@ -33,7 +33,6 @@ impl ClusterControl for Embedded {
         match self.0.bootstrap(timeout) {
             Ok(bootstrap) => Ok(Bootstrapped {
                 cluster: bootstrap.cluster,
-                block_devices: bootstrap.block_devices,
             }),
             Err(racer_authority::Error::Unavailable) => Err(BootstrapError::Retry),
             Err(racer_authority::Error::Timeout) => Err(BootstrapError::Pending),

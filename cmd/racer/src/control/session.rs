@@ -44,7 +44,6 @@ pub(crate) const STARTUP_UNAUTHORIZED_RETRIES: u32 = 5;
 
 /// Owner-local session. Only the two polls own cursors, retry, and preparation jobs.
 pub struct Session {
-    block_devices: RefCell<Option<String>>,
     rails: RailJournal,
 
     /// Usable disk cache bytes, reported with the rails; set by
@@ -429,7 +428,6 @@ impl Session {
             serving: std::cell::Cell::new(false),
             endpoint,
             enrollment_transport,
-            block_devices: RefCell::new(None),
             auth: Rc::new(Authentication {
                 enrollment,
                 keys: RefCell::new(keys),
@@ -744,13 +742,11 @@ impl Session {
         self.report_rails(&nics);
         let request = self.auth.enrollment.prepare(nics, scope).await?;
         let response = self.enroll(&request, scope).await?;
-        let block_devices = response.block_devices.clone();
         let identity = self
             .auth
             .enrollment
             .accept_response(response, scope)
             .await?;
-        *self.block_devices.borrow_mut() = block_devices;
         *self.auth.identity.borrow_mut() = Some(identity.clone());
         self.auth.started.set(true);
         self.renewal_next.set(None);
@@ -792,11 +788,6 @@ impl Session {
     /// Lease the current locally validated signing identity.
     pub fn identity(&self) -> Option<LocalSigningIdentity> {
         self.auth.identity.borrow().clone()
-    }
-
-    /// Startup selector only. Renewal never changes a live device layout.
-    pub fn block_devices(&self) -> Option<String> {
-        self.block_devices.borrow().clone()
     }
 
     /// One publication poll turn, concurrent with independent renewal policy.

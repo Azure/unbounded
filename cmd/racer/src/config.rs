@@ -168,17 +168,17 @@ pub struct Config {
     /// Managed mode binds it to a cluster-scoped subdirectory, leaving any
     /// legacy standalone identity untouched. Rail journals stay in the root.
     pub enrollment_directory: Option<PathBuf>,
+    /// Checkpoints, and slab files unless `slab_directories` is set.
     pub slab_directory: PathBuf,
+    /// Slab file directories, typically one per local disk. Empty places
+    /// every slab file in `slab_directory`.
+    pub slab_directories: Vec<PathBuf>,
+    /// Root holding `disk/by-id`, reported by `/debug/hardware`.
     pub device_directory: PathBuf,
-    /// Startup bound for retrying selected devices whose exclusive open reports
-    /// EBUSY, such as a predecessor process still releasing its claim. Zero
-    /// disables waiting.
-    pub device_busy_wait: Duration,
-    /// File-mode slab size per worker. Unset is sized from the slab
-    /// directory's filesystem at startup, which stores the result here.
+    /// Slab size per worker. Unset is sized from the slab directories'
+    /// filesystems at startup, which stores the result here.
     pub slab_bytes: Option<u64>,
-    /// Unset follows the slab size, or 1 GiB in device mode; startup stores
-    /// the result here.
+    /// Unset follows the slab size; startup stores the result here.
     pub segment_bytes: Option<u64>,
     pub free_segment_reserve: usize,
     /// Percentage of the slab filesystem the file-mode cache may use.
@@ -417,8 +417,24 @@ impl Config {
             service_account_token,
             identity_directory: path("RACER_IDENTITY_DIRECTORY")?,
             slab_directory: path("RACER_SLAB_DIRECTORY")?,
+            slab_directories: match v.text("RACER_SLAB_DIRECTORIES") {
+                None => Vec::new(),
+                Some(text) => text
+                    .split(',')
+                    .map(|part| {
+                        let part = part.trim();
+                        validate_path(Path::new(part)).map_err(|_| {
+                            ConfigError::value(
+                                "RACER_SLAB_DIRECTORIES",
+                                text,
+                                "must be comma-separated absolute, canonical paths",
+                            )
+                        })?;
+                        Ok(PathBuf::from(part))
+                    })
+                    .collect::<std::result::Result<_, ConfigError>>()?,
+            },
             device_directory: path("RACER_DEVICE_DIRECTORY")?,
-            device_busy_wait: Duration::from_secs(120),
             slab_bytes: v.unsigned("RACER_SLAB_BYTES_PER_WORKER"),
             segment_bytes: v.unsigned("RACER_SEGMENT_BYTES"),
             free_segment_reserve: size("RACER_FREE_SEGMENT_RESERVE_PER_WORKER")?,
@@ -574,6 +590,32 @@ impl Config {
             ("RACER_SLAB_DIRECTORY", &self.slab_directory),
             ("RACER_DEVICE_DIRECTORY", &self.device_directory),
         ];
+        // Slab directories may repeat the checkpoint directory, but must not
+        // nest inside each other or overlap any other configured path.
+        for (index, directory) in self.slab_directories.iter().enumerate() {
+            let others = paths
+                .iter()
+                .filter(|(name, _)| *name != "RACER_SLAB_DIRECTORY")
+                .map(|(_, path)| *path)
+                .chain(&self.slab_directories[index + 1..]);
+            for other in others {
+                if directory.starts_with(other) || other.starts_with(directory) {
+                    return rule(
+                        "RACER_SLAB_DIRECTORIES",
+                        "paths must not contain each other or other configured paths",
+                    );
+                }
+            }
+            if directory != &self.slab_directory
+                && (directory.starts_with(&self.slab_directory)
+                    || self.slab_directory.starts_with(directory))
+            {
+                return rule(
+                    "RACER_SLAB_DIRECTORIES, RACER_SLAB_DIRECTORY",
+                    "paths must not contain each other",
+                );
+            }
+        }
         // Writable state must not contain or live inside projected credentials.
         // Lexical checks cannot prove mounts/symlinks are distinct; open-time checks
         // remain mandatory and must allow Kubernetes projection symlinks.
@@ -682,6 +724,22 @@ impl Config {
             );
         }
         Ok(())
+    }
+
+    /// Every directory that holds slab files.
+    pub fn slab_directories(&self) -> &[PathBuf] {
+        if self.slab_directories.is_empty() {
+            std::slice::from_ref(&self.slab_directory)
+        } else {
+            &self.slab_directories
+        }
+    }
+
+    /// The directory holding `worker`'s slab file: workers are spread over
+    /// the slab directories in turn.
+    pub fn slab_directory_for(&self, worker: crate::model::WorkerId) -> &Path {
+        let directories = self.slab_directories();
+        &directories[usize::from(worker.0) % directories.len()]
     }
 
     /// Whether elected cluster control, not a static endpoint, provides the controller.
@@ -2051,22 +2109,6 @@ mod tests {
     }
 
     #[test]
-    fn device_busy_wait_defaults_to_two_minutes() {
-        assert_eq!(
-            parse(&[]).unwrap().device_busy_wait,
-            Duration::from_secs(120)
-        );
-        for value in ["0", "1", "3600", ""] {
-            assert_eq!(
-                parse(&[("RACER_DEVICE_BUSY_WAIT_SECS", value)])
-                    .unwrap()
-                    .device_busy_wait,
-                Duration::from_secs(120)
-            );
-        }
-    }
-
-    #[test]
     fn disk_admission_defaults_are_fixed() {
         let defaults = parse(&[]).unwrap();
         assert_eq!(defaults.admission_mode, AdmissionMode::SecondSight);
@@ -2623,6 +2665,46 @@ mod tests {
             )])
             .is_err()
         );
+    }
+
+    #[test]
+    fn slab_directories_are_separate_paths_spread_over_workers() {
+        let config = parse(&[]).unwrap();
+        assert!(config.slab_directories.is_empty());
+        assert_eq!(config.slab_directories().len(), 1);
+        assert_eq!(config.slab_directories()[0], config.slab_directory);
+        assert_eq!(
+            config.slab_directory_for(crate::model::WorkerId(7)),
+            config.slab_directory.as_path()
+        );
+        let config = parse(&[(
+            "RACER_SLAB_DIRECTORIES",
+            "/mnt/disk-a/racer, /mnt/disk-b/racer,/var/lib/racer/slabs",
+        )])
+        .unwrap();
+        assert_eq!(config.slab_directories().len(), 3);
+        assert_eq!(
+            config.slab_directory_for(crate::model::WorkerId(1)),
+            Path::new("/mnt/disk-b/racer")
+        );
+        assert_eq!(
+            config.slab_directory_for(crate::model::WorkerId(5)),
+            Path::new("/var/lib/racer/slabs")
+        );
+        for directories in [
+            "relative/slabs",
+            "/mnt/a,",
+            "/mnt/a,/mnt/a",
+            "/mnt/a,/mnt/a/b",
+            "/var/lib/racer/slabs/a",
+            "/var/lib/racer",
+            "/var/lib/racer/identity/private/slabs",
+        ] {
+            assert!(
+                parse(&[("RACER_SLAB_DIRECTORIES", directories)]).is_err(),
+                "{directories}"
+            );
+        }
     }
 
     #[test]

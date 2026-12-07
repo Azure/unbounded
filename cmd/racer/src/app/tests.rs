@@ -205,14 +205,13 @@ impl EnrollmentHandler {
         let not_before = std::time::SystemTime::now()
             - Duration::from_secs(self.age.load(Ordering::Acquire) as u64);
         self.issued.fetch_add(1, Ordering::Release);
-        let mut response = crate::test_support::enrollment::issue_at(
+        let response = crate::test_support::enrollment::issue_at(
             &request,
             &self.ca,
             &self.ca_key,
             &node.0,
             not_before,
         );
-        response.block_devices = Some("nvme-cache".into());
         (200, wire::encode_enrollment_response(&response).unwrap())
     }
 }
@@ -371,8 +370,7 @@ impl ControlFixture {
             &scope(&racer_io::Clock::host(), timeout).unwrap(),
             &env.ctx,
         )
-        .unwrap()
-        .0;
+        .unwrap();
         (config, node)
     }
 
@@ -2531,8 +2529,7 @@ fn removal_publication_finishes_locally_after_controller_disappears() {
         &scope(&racer_io::Clock::host(), Duration::from_secs(15)).unwrap(),
         &env.ctx,
     )
-    .unwrap()
-    .0;
+    .unwrap();
     let (mut worker, runtime, mut engine) = local_worker(&env, &config, &node, 0);
     Rc::get_mut(&mut worker.clients)
         .unwrap()
@@ -2769,8 +2766,7 @@ fn startup_reauthenticates_retained_identity_and_fails_closed() {
             &env.ctx,
         )
     };
-    let (old, selector) = start().unwrap();
-    assert_eq!(selector.as_deref(), Some("nvme-cache"));
+    let old = start().unwrap();
     let committed = std::fs::read(config.identity_directory.join("identity.json")).unwrap();
     let new = NodeId("99999999-9999-4999-8999-999999999999".into());
     *fixture.binding.lock().unwrap() = new.clone();
@@ -2783,10 +2779,10 @@ fn startup_reauthenticates_retained_identity_and_fails_closed() {
     assert!(config.identity_directory.join("pending.json").exists());
     assert_eq!(fixture.polls.load(Ordering::Acquire), 0);
     fixture.bootstrap_status.store(200, Ordering::Release);
-    assert_eq!(start().unwrap().0, new);
+    assert_eq!(start().unwrap(), new);
     assert_ne!(old, new);
     assert!(!config.identity_directory.join("pending.json").exists());
-    assert_eq!(start().unwrap().0, new);
+    assert_eq!(start().unwrap(), new);
     assert_eq!(fixture.enrollments.load(Ordering::Acquire), 3);
 }
 
@@ -2880,8 +2876,7 @@ fn node_replacement_drains_all_workers_and_restart_converges() {
             &scope(&racer_io::Clock::host(), Duration::from_secs(15)).unwrap(),
             &env.ctx,
         )
-        .unwrap()
-        .0;
+        .unwrap();
         assert_eq!(config.node, new);
         let (mut worker, runtime, mut engine) = local_worker(&env, &config, &fresh, 0);
         drive(
@@ -3226,8 +3221,7 @@ fn network_keyring_bootstrap_rotation_recovery_and_failure_retention() {
         &scope(&racer_io::Clock::host(), Duration::from_secs(15)).unwrap(),
         &env.ctx,
     )
-    .unwrap()
-    .0;
+    .unwrap();
     assert_eq!(
         *fixture.keyring_tokens.lock().unwrap(),
         vec!["fixture.token"]
@@ -3421,9 +3415,7 @@ fn real_control_bootstrap_recovery_publication_readiness_and_shutdown() {
     let node =
         Arc::new(NodeState::new(vec![WorkerId(0)], 64, racer_io::WorkerCtx::host()).unwrap());
     let startup = scope(&racer_io::Clock::host(), Duration::from_secs(15)).unwrap();
-    config.node = bootstrap(&config, &node, &config.limits, &startup, &env.ctx)
-        .unwrap()
-        .0;
+    config.node = bootstrap(&config, &node, &config.limits, &startup, &env.ctx).unwrap();
     assert_eq!(fixture.enrollments.load(Ordering::Acquire), 1);
     let (mut worker, runtime, mut engine) = local_worker(&env, &config, &node, 0);
     let startup = scope(&racer_io::Clock::host(), Duration::from_secs(15)).unwrap();

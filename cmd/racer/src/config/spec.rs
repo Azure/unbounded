@@ -57,6 +57,7 @@ pub enum TextKind {
     Url,
     Uuid,
     Ip,
+    PathList,
     Name,
     Other,
 }
@@ -416,6 +417,7 @@ pub fn accepted(var: &Var) -> String {
             TextKind::Url => "`https://` URL",
             TextKind::Uuid => "UUID",
             TextKind::Ip => "IP address",
+            TextKind::PathList => "comma-separated absolute paths",
             TextKind::Name => "DNS label",
             TextKind::Other => "text",
         }

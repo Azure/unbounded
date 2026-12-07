@@ -97,9 +97,6 @@ pub struct Managed {
 
     /// Background Pod report of capacity and discovered rails.
     pub report: Report,
-
-    /// Device selector from control bootstrap; preferred over the enrollment copy.
-    pub block_devices: Option<String>,
 }
 
 /// Reject overlapping owner-local operations without retaining a borrow.

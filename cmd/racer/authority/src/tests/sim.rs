@@ -353,7 +353,6 @@ fn cold_start_elects_commits_serves_and_fails_closed() {
     }));
     let b = w.authority(1).bootstrap().unwrap().unwrap();
     assert_eq!(b.cluster.0, SECRET_UID);
-    assert_eq!(b.block_devices.as_deref(), Some("nvme-.*"));
 
     // Both Pods take seats on distinct Nodes; one becomes primary; both get
     // ready and are published as endpoints.
@@ -407,7 +406,6 @@ fn cold_start_elects_commits_serves_and_fails_closed() {
         assert_eq!(status, 200, "{}", String::from_utf8_lossy(&out));
         let response = wire::decode_enrollment_response(&out).unwrap();
         assert_eq!(response.node.0, node_uid(1));
-        assert_eq!(response.block_devices.as_deref(), Some("nvme-.*"));
 
         // Bad token: unauthenticated.
         let bad = [("Authorization", "Bearer x")];

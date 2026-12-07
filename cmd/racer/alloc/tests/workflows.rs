@@ -1,7 +1,7 @@
 //! Public allocator workflows across restart, cancellation, accounting, and real I/O.
 
 use page_alloc::buf::Buf;
-use page_alloc::{Alignment, DevicePlacement, Error, Generation, SegmentId, Segments, Slab};
+use page_alloc::{Alignment, Error, Generation, SegmentId, Segments, Slab};
 use page_alloc::{Charge, SegmentState};
 use racer_io::scoped::Reactor;
 use racer_io::sim::Fault;
@@ -13,7 +13,6 @@ use std::{
     os::fd::FromRawFd,
     path::PathBuf,
     pin::Pin,
-    sync::Arc,
     task::{Context, Poll, Waker},
 };
 
@@ -785,7 +784,7 @@ fn io_uring_roundtrip_and_completion_fence() {
     let Some(alignment) = probe_alignment(&directory) else {
         return;
     };
-    let (_, segment_bytes) = device_placement_sizes(alignment);
+    let (_, segment_bytes) = two_record_segment(alignment);
     let slab = slab_new(
         &racer_io::Env::host(),
         directory.0.join("uring.dat"),
@@ -840,202 +839,6 @@ fn io_uring_roundtrip_and_completion_fence() {
         .unwrap();
 }
 
-/// Keep both halves aligned even when offset and length units differ.
-fn device_placement_sizes(alignment: Alignment) -> (usize, u64) {
-    let half_bytes = alignment.extent(0, 2048).unwrap().length();
-    let segment_bytes = 2 * half_bytes as u64;
-    (half_bytes, segment_bytes)
-}
-
-/// Placement test geometry must work without relying on the host's alignment.
-#[test]
-fn device_placement_sizes_support_4096_and_arbitrary_units() {
-    for (offset, length, expected_half) in [
-        (1, 1, 2048),
-        (512, 512, 2048),
-        (4096, 4096, 4096),
-        (4096, 512, 4096),
-        (512, 4096, 4096),
-        (8192, 8192, 8192),
-        (8192, 512, 8192),
-        (512, 8192, 8192),
-        (65536, 65536, 65536),
-        (768, 512, 3072),
-        (3, 5, 2055),
-    ] {
-        let alignment = Alignment::new(4096, offset, length).unwrap();
-        let (half_bytes, segment_bytes) = device_placement_sizes(alignment);
-        assert_eq!(half_bytes, expected_half);
-        assert_eq!(segment_bytes, 2 * expected_half as u64);
-        let geometry =
-            page_alloc::SegmentGeometry::new(3 * segment_bytes, segment_bytes, 3, alignment)
-                .unwrap();
-        let segments = Segments::from_geometry(geometry).unwrap();
-        let buffer = alignment.allocate(half_bytes, ()).unwrap();
-        if half_bytes != 2048 {
-            assert!(matches!(
-                segments.append(2048),
-                Err(Error::InvalidConfiguration)
-            ));
-        }
-        for (id, physical_start) in [2 * segment_bytes, segment_bytes, 0]
-            .into_iter()
-            .enumerate()
-        {
-            for half in 0..2 {
-                let (lease, extent) = segments.append(half_bytes).unwrap();
-                assert_eq!(lease.id(), SegmentId(id as u64));
-                assert_eq!(extent.length(), half_bytes);
-                assert_eq!(
-                    extent.offset(),
-                    id as u64 * segment_bytes + half * half_bytes as u64
-                );
-                alignment.check(extent, &buffer).unwrap();
-                let physical =
-                    page_alloc::Extent::new(physical_start + half * half_bytes as u64, half_bytes)
-                        .unwrap();
-                alignment.check(physical, &buffer).unwrap();
-            }
-        }
-        assert_eq!(segments.free_count(), 0);
-        let whole_segments = Segments::from_geometry(geometry).unwrap();
-        let buffer = alignment.allocate(segment_bytes as usize, ()).unwrap();
-        for id in 0..3 {
-            let (lease, extent) = whole_segments.append(segment_bytes as usize).unwrap();
-            assert_eq!(lease.id(), SegmentId(id));
-            assert_eq!(extent.offset(), id * segment_bytes);
-            alignment.check(extent, &buffer).unwrap();
-        }
-    }
-}
-
-/// Device placements translate whole segments and interior extents across real files.
-#[test]
-fn device_placements_route_real_io_and_reject_short_reads() {
-    use std::os::unix::fs::{FileExt, OpenOptionsExt};
-
-    if !kernel_available() {
-        return;
-    }
-    let directory = Directory::new();
-    let Some(alignment) = probe_alignment(&directory) else {
-        return;
-    };
-    let (half_bytes, segment_bytes) = device_placement_sizes(alignment);
-    let file_bytes = 4 * segment_bytes;
-    let files: Vec<_> = ["one", "two"]
-        .into_iter()
-        .map(|name| {
-            let file = std::fs::OpenOptions::new()
-                .create_new(true)
-                .read(true)
-                .write(true)
-                .custom_flags(libc::O_DIRECT)
-                .open(directory.0.join(name))
-                .unwrap();
-            file.set_len(file_bytes).unwrap();
-            Arc::new(file)
-        })
-        .collect();
-    let slab = Slab::from_devices(
-        vec![
-            DevicePlacement {
-                file: files[0].clone(),
-                offset: 2 * segment_bytes,
-            },
-            DevicePlacement {
-                file: files[1].clone(),
-                offset: segment_bytes,
-            },
-            DevicePlacement {
-                file: files[0].clone(),
-                offset: 0,
-            },
-        ],
-        segment_bytes,
-        segment_bytes as usize,
-        alignment,
-    )
-    .unwrap();
-    assert_eq!(slab.capacity_bytes(), 3 * segment_bytes);
-    assert_eq!(slab.alignment(), Err(Error::Unavailable));
-    let segments = Segments::new(segment_bytes);
-    assert_eq!(slab.open_configured(&segments), Ok(alignment));
-    let reactor = Reactor::<TestScope>::new(16, &racer_io::Env::host());
-    reactor.init().unwrap();
-    for id in 0..3 {
-        for half in 0..2 {
-            let (lease, extent) = segments.append(half_bytes).unwrap();
-            assert_eq!(lease.id(), SegmentId(id));
-            assert_eq!(
-                extent.offset(),
-                id * segment_bytes + half * half_bytes as u64
-            );
-            let mut buffer = slab.allocate(half_bytes, ()).unwrap();
-            buffer.as_mut_slice().fill((id * 2 + half + 1) as u8);
-            drop(
-                drive_real(
-                    &reactor,
-                    slab.write(&reactor, extent, buffer, lease, &TestScope),
-                )
-                .unwrap(),
-            );
-            let read = drive_real(
-                &reactor,
-                slab.read_buf(
-                    &reactor,
-                    extent,
-                    slab.allocate(half_bytes, ()).unwrap(),
-                    segments.lease(SegmentId(id), Generation(1)).unwrap(),
-                    &TestScope,
-                ),
-            )
-            .unwrap();
-            assert!(
-                read.as_slice()
-                    .iter()
-                    .all(|&byte| byte == (id * 2 + half + 1) as u8)
-            );
-        }
-    }
-    // Inspect physical addresses independently so symmetric read/write bugs cannot pass.
-    for (file, offset, value) in [
-        (0, 0, 5),
-        (0, half_bytes as u64, 6),
-        (0, segment_bytes, 0),
-        (0, 2 * segment_bytes, 1),
-        (0, 2 * segment_bytes + half_bytes as u64, 2),
-        (0, 3 * segment_bytes, 0),
-        (1, 0, 0),
-        (1, segment_bytes, 3),
-        (1, segment_bytes + half_bytes as u64, 4),
-        (1, 2 * segment_bytes, 0),
-    ] {
-        let mut buffer = alignment.allocate(half_bytes, ()).unwrap();
-        assert_eq!(
-            files[file].read_at(buffer.as_mut_slice(), offset).unwrap(),
-            half_bytes
-        );
-        assert!(buffer.as_slice().iter().all(|&byte| byte == value));
-        assert_eq!(files[file].metadata().unwrap().len(), file_bytes);
-    }
-    // External truncation violates the startup contract but must still fail closed.
-    files[1].set_len(segment_bytes).unwrap();
-    let read = slab.read_buf(
-        &reactor,
-        page_alloc::Extent::new(segment_bytes, segment_bytes as usize).unwrap(),
-        slab.allocate(segment_bytes as usize, ()).unwrap(),
-        segments.lease(SegmentId(1), Generation(1)).unwrap(),
-        &TestScope,
-    );
-    assert!(matches!(
-        drive_real(&reactor, read),
-        Err(TestError::Alloc(Error::Io))
-    ));
-    assert_eq!(reactor.in_flight(), 0);
-    assert_eq!(slab.writes_in_flight(), 0);
-}
-
 /// Failed binding retains the open file but never grants admission to the reactor.
 #[test]
 fn unbound_and_failed_binding_reject_reads_and_writes_before_reactor_admission() {
@@ -1043,7 +846,7 @@ fn unbound_and_failed_binding_reject_reads_and_writes_before_reactor_admission()
     let Some(alignment) = probe_alignment(&directory) else {
         return;
     };
-    let (_, segment_bytes) = device_placement_sizes(alignment);
+    let (_, segment_bytes) = two_record_segment(alignment);
     let failures = ["unbound", "wrong-geometry", "frozen-table"].as_slice();
     for &failure in failures {
         let slab = slab_new(
@@ -1398,4 +1201,11 @@ fn slab_new(
         slab.simulate_in(sim.clone());
     }
     slab
+}
+
+/// Half and whole sizes of a two-record segment for `alignment`.
+fn two_record_segment(alignment: Alignment) -> (usize, u64) {
+    let half_bytes = alignment.extent(0, 2048).unwrap().length();
+    let segment_bytes = 2 * half_bytes as u64;
+    (half_bytes, segment_bytes)
 }

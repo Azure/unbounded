@@ -624,24 +624,6 @@ impl WorkerApplication {
                                     .await
                             {
                                 newest.get_or_insert((slot, image.sequence));
-                                let fits = node.devices.as_ref().is_none_or(|plan| {
-                                    image.shards.iter().all(|shard| {
-                                        plan.workers.get(shard.worker.0 as usize).is_some_and(
-                                            |worker| {
-                                                shard
-                                                    .index
-                                                    .validate_capacity(
-                                                        worker.page_entries,
-                                                        capacity.1,
-                                                    )
-                                                    .is_ok()
-                                            },
-                                        )
-                                    })
-                                });
-                                if !fits {
-                                    continue;
-                                }
                                 let selected = select(
                                     std::iter::once(image),
                                     geometry,
@@ -1154,7 +1136,23 @@ mod tests {
         let node = NodeState::on(env.ctx.clone());
         let keys = crate::test_support::security::keys(&env);
         let ids = [WorkerId(0), WorkerId(1)];
-        let layouts = super::super::devices::recovery_layout_fixture();
+        let segment = crate::test_support::cluster::config(false)
+            .segment_bytes
+            .unwrap();
+        let layouts: Vec<_> = [[1; 32], [2; 32]]
+            .into_iter()
+            .map(|digest| {
+                let mut geometry = CheckpointGeometry::new(
+                    6 * segment,
+                    segment,
+                    6,
+                    page_alloc::Alignment::new(4096, 4096, 4096).unwrap(),
+                )
+                .unwrap();
+                geometry.layout_digest = digest;
+                geometry
+            })
+            .collect();
         let guarded = [layouts[0].layout_digest, layouts[1].layout_digest];
         let mismatched = [[0xa5; 32], [0x5a; 32]];
         assert_ne!(mismatched[0], guarded[0]);

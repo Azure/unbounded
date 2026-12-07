@@ -115,16 +115,17 @@ explicit thread budget. It must not add an unbounded thread pool or block data
 I/O on API requests. API operations, TLS handshakes, request bodies, active
 connections, long polls, and shutdown all need bounds.
 
-The control wire is at schema version 2 (`SCHEMA_VERSION`; version 1 is
-rejected) and delta version 2. The keyring bundle is at schema version 4 and the
-state record at version 2; earlier versions, which carried per-seat issuer
-roots, are rejected. Publications carry per-cache node pools, which
+The control wire is at schema version 3 (`SCHEMA_VERSION`; version 3 dropped
+the enrollment block device selector; older versions are rejected) and delta
+version 2. The keyring bundle is at schema version 4 and the state record at
+version 2; earlier versions, which carried per-seat issuer roots, are rejected.
+Publications carry per-cache node pools, which
 the primary computes from each ClusterCache's `spec.nodeSelector` and member
 Node labels; see `racer-mesh-v2.md`. The canonical membership bytes, and so the
 membership version, cover members and pools.
 
 Publications and deltas also carry `page_bytes`, the cluster-wide logical page
-size. Schema version 2 was changed in place to require it: a schema 2 document
+size. Schema version 2 was changed in place to require it: a document
 without `page_bytes` is rejected, so nodes and authorities must run matching
 builds. The size is fixed at cluster creation. The primary that makes the first
 publication takes it from its `RACER_PAGE_BYTES` and records it in the state
@@ -172,7 +173,7 @@ authority. Remove only resources whose ownership and UID have been verified.
 Do not adopt or delete unrelated resources with matching names.
 
 Keep source objects available while caches refill. Do not erase arbitrary host
-directories or raw-device guard areas. Old identity and checkpoint handling
+directories. Old identity and checkpoint handling
 must distinguish this explicit cutover from unexpected loss of established
 state. Never reuse old counters or encryption keys under a newly created
 cluster ID.

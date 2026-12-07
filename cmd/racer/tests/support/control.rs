@@ -231,7 +231,6 @@ impl Control {
                     (
                         200,
                         wire::encode_enrollment_response(&wire::EnrollmentResponse {
-                            block_devices: None,
                             schema_version: racer_wire::control::SCHEMA_VERSION,
                             cluster: request.cluster,
                             node: NodeId(node.into()),
