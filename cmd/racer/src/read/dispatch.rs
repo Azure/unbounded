@@ -9,7 +9,6 @@ use crate::error::Error;
 use crate::error::Operation;
 use crate::error::Result;
 use crate::memory::PageResult;
-use crate::model::AttemptId;
 use crate::model::MetadataSelector;
 use crate::model::ObjectId;
 use crate::model::ObjectMetadata;
@@ -22,11 +21,10 @@ use crate::peer::protocol::PeerResponse;
 use crate::peer::server::LocalPageService;
 use crate::runtime::Cancellation;
 use crate::runtime::RequestScope;
+use crate::security::ChargedOriginContext;
 use crate::security::OriginContext;
-use crate::security::PeerOriginContext;
 use racer_io::xthread::command as mailbox;
 use std::cell::RefCell;
-#[cfg(test)]
 use std::future::Future;
 #[cfg(test)]
 use std::pin::Pin;
@@ -133,7 +131,7 @@ enum Work {
         PageId,
         crate::model::VersionMetadata,
         Arc<crate::topology::Membership>,
-        PeerOriginContext,
+        ChargedOriginContext,
     ),
     /// Whether this worker's disk index holds the page.
     Probe(PageId),
@@ -141,7 +139,7 @@ enum Work {
         ObjectVersion,
         super::range_stream::Selection,
         std::sync::Arc<crate::topology::Membership>,
-        PeerOriginContext,
+        ChargedOriginContext,
     ),
     Selected(crate::memory::CiphertextCopy),
     Cached(PageId),
@@ -149,21 +147,25 @@ enum Work {
     Resolve(
         MetadataSelector,
         std::sync::Arc<crate::topology::Membership>,
-        PeerOriginContext,
+        ChargedOriginContext,
     ),
-    AcquireUnobserved(PageId, Arc<crate::topology::Membership>, PeerOriginContext),
+    AcquireUnobserved(
+        PageId,
+        Arc<crate::topology::Membership>,
+        ChargedOriginContext,
+    ),
     /// One read window page through ordinary Fill.
     Fetch(
         PageId,
         std::sync::Arc<crate::topology::Membership>,
-        PeerOriginContext,
+        ChargedOriginContext,
     ),
     /// One read window page for direct GPU delivery: like `Fetch`, but
     /// ciphertext the GPU can verify is returned sealed.
     FetchSealed(
         PageId,
         std::sync::Arc<crate::topology::Membership>,
-        PeerOriginContext,
+        ChargedOriginContext,
         super::sealed::SealedTarget,
     ),
     /// The GPU's verdict on a sealed page this worker supplied.
@@ -274,17 +276,19 @@ impl WorkerDirectory {
         scope: &RequestScope,
     ) -> Result<Option<PageResult>> {
         let owner = self.page_owner(&page)?;
-        if self.is_local(owner) {
-            return self.local()?.fill.cached_page(&page, scope);
-        }
-        match self
-            .submit(owner, Work::Cached(page), scope, None)?
-            .await?
-            .value?
-        {
-            Value::Cached(result) => Ok(result),
-            _ => Err(Error::StaleFlight),
-        }
+        let local_page = page.clone();
+        self.dispatch(
+            owner,
+            scope,
+            None,
+            || Ok(Work::Cached(page)),
+            move |local, _| Box::pin(async move { local.fill.cached_page(&local_page, scope) }),
+            |value| match value {
+                Value::Cached(result) => Ok(result),
+                _ => Err(Error::StaleFlight),
+            },
+        )
+        .await
     }
     pub(crate) fn start_selection(
         &self,
@@ -300,7 +304,12 @@ impl WorkerDirectory {
         let owner = self.metadata_owner(&version.object)?;
         let receipt = self.submit(
             owner,
-            Work::Select(version, selection, membership, self.seal(context, scope)?),
+            Work::Select(
+                version,
+                selection,
+                membership,
+                self.context(context, scope)?,
+            ),
             scope,
             Some(budget),
         )?;
@@ -417,32 +426,63 @@ impl WorkerDirectory {
             .as_ref()
             .is_some_and(|(worker, _)| *worker == owner)
     }
-    fn seal(&self, context: &OriginContext, scope: &RequestScope) -> Result<PeerOriginContext> {
-        let sequence = self
-            .sequence
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-            .map_err(|_| Error::Unavailable)?;
-        let mut attempt = [0; 16];
-        attempt[8..].copy_from_slice(&sequence.to_be_bytes());
-        self.local()?
-            .credentials
-            .seal(context, AttemptId(attempt), scope)
+    fn context(
+        &self,
+        context: &OriginContext,
+        scope: &RequestScope,
+    ) -> Result<ChargedOriginContext> {
+        self.local()?.credentials.local_context(context, scope)
+    }
+
+    /// Run one owner command locally, or submit it to the owner's mailbox. The
+    /// local closure uses the caller's borrowed context directly; the work
+    /// closure builds the owned command only when the owner is remote.
+    async fn dispatch<'a, T>(
+        &'a self,
+        owner: WorkerId,
+        scope: &'a RequestScope,
+        budget: Option<&'a mut AcquisitionBudget>,
+        work: impl FnOnce() -> Result<Work>,
+        local: impl FnOnce(
+            Rc<Coordinator>,
+            Option<&'a mut AcquisitionBudget>,
+        ) -> std::pin::Pin<Box<dyn Future<Output = Result<T>> + 'a>>,
+        extract: impl FnOnce(Value) -> Result<T>,
+    ) -> Result<T> {
+        if self.is_local(owner) {
+            return local(self.local()?, budget).await;
+        }
+        let work = work()?;
+        let completion = match budget {
+            Some(budget) => {
+                let owned = budget.transfer();
+                let mut completion = self.submit(owner, work, scope, Some(owned))?.await?;
+                *budget = completion.budget.take().ok_or(Error::StaleFlight)?;
+                completion
+            }
+            None => self.submit(owner, work, scope, None)?.await?,
+        };
+        extract(completion.value?)
     }
 
     /// Read a page this node holds: memory first, then the held disk copy.
     pub(super) async fn held_page(&self, page: PageId, scope: &RequestScope) -> Result<PageResult> {
         let owner = self.page_owner(&page)?;
-        if self.is_local(owner) {
-            return self.local()?.fill.warm_local(&page, scope).await;
-        }
-        match self
-            .submit(owner, Work::WarmLocal(page), scope, None)?
-            .await?
-            .value?
-        {
-            Value::Page(page) => Ok(page),
-            _ => Err(Error::StaleFlight),
-        }
+        let local_page = page.clone();
+        self.dispatch(
+            owner,
+            scope,
+            None,
+            || Ok(Work::WarmLocal(page)),
+            move |local, _| {
+                Box::pin(async move { local.fill.warm_local(&local_page, scope).await })
+            },
+            |value| match value {
+                Value::Page(page) => Ok(page),
+                _ => Err(Error::StaleFlight),
+            },
+        )
+        .await
     }
 
     /// Read a page this node holds without any network transfer: live
@@ -476,7 +516,7 @@ impl WorkerDirectory {
         scope: &RequestScope,
     ) -> Result<racer_core::prefetch::PageResult> {
         let owner = self.page_owner(&page)?;
-        let work = Work::PrefetchFill(page, metadata, membership, self.seal(context, scope)?);
+        let work = Work::PrefetchFill(page, metadata, membership, self.context(context, scope)?);
         let receipt = self.submit(owner, work, scope, Some(super::default_budget(scope)))?;
         match std::future::poll_fn(|cx| receipt.poll_completion(cx))
             .await?
@@ -490,32 +530,19 @@ impl WorkerDirectory {
     /// Whether the page's owning worker has it on disk.
     pub(crate) async fn probe_page(&self, page: PageId, scope: &RequestScope) -> Result<bool> {
         let owner = self.page_owner(&page)?;
-        if self.is_local(owner) {
-            return probe(&*self.local()?, &page);
-        }
-        match self
-            .submit(owner, Work::Probe(page), scope, None)?
-            .await?
-            .value?
-        {
-            Value::Resident(resident) => Ok(resident),
-            _ => Err(Error::StaleFlight),
-        }
-    }
-
-    async fn budgeted(
-        &self,
-        owner: WorkerId,
-        work: Work,
-        scope: &RequestScope,
-        budget: &mut AcquisitionBudget,
-    ) -> Result<Value> {
-        // Exclusive transfer, not a clone or reset. Cancellation leaves zero credits
-        // with the caller while accepted work retains the original until fenced.
-        let owned = budget.transfer();
-        let completion = self.submit(owner, work, scope, Some(owned))?.await?;
-        *budget = completion.budget.ok_or(Error::StaleFlight)?;
-        completion.value
+        let local_page = page.clone();
+        self.dispatch(
+            owner,
+            scope,
+            None,
+            || Ok(Work::Probe(page)),
+            move |local, _| Box::pin(async move { probe(&local, &local_page) }),
+            |value| match value {
+                Value::Resident(resident) => Ok(resident),
+                _ => Err(Error::StaleFlight),
+            },
+        )
+        .await
     }
 
     pub fn resolve_with_budget<'a>(
@@ -528,18 +555,41 @@ impl WorkerDirectory {
     ) -> Operation<'a, ObjectMetadata> {
         Box::pin(async move {
             let owner = self.metadata_owner(&context.object)?;
-            if self.is_local(owner) {
-                return self
-                    .local()?
-                    .metadata
-                    .resolve_with_budget(selector, membership, context, scope, budget)
-                    .await;
-            }
-            let work = Work::Resolve(selector, membership, self.seal(context, scope)?);
-            match self.budgeted(owner, work, scope, budget).await? {
-                Value::Metadata(value) => Ok(value),
-                _ => Err(Error::StaleFlight),
-            }
+            let work_selector = selector.clone();
+            let work_membership = membership.clone();
+            let local_selector = selector;
+            let local_membership = membership;
+            self.dispatch(
+                owner,
+                scope,
+                Some(budget),
+                move || {
+                    Ok(Work::Resolve(
+                        work_selector,
+                        work_membership,
+                        self.context(context, scope)?,
+                    ))
+                },
+                move |local, budget| {
+                    Box::pin(async move {
+                        local
+                            .metadata
+                            .resolve_with_budget(
+                                local_selector,
+                                local_membership,
+                                context,
+                                scope,
+                                budget.ok_or(Error::StaleFlight)?,
+                            )
+                            .await
+                    })
+                },
+                |value| match value {
+                    Value::Metadata(value) => Ok(value),
+                    _ => Err(Error::StaleFlight),
+                },
+            )
+            .await
         })
     }
     pub(crate) async fn acquire_unobserved(
@@ -551,18 +601,41 @@ impl WorkerDirectory {
         budget: &mut AcquisitionBudget,
     ) -> Result<PageResult> {
         let owner = self.page_owner(&page)?;
-        if self.is_local(owner) {
-            return self
-                .local()?
-                .fill
-                .acquire_unobserved(page, membership, context, scope, budget)
-                .await;
-        }
-        let work = Work::AcquireUnobserved(page, membership, self.seal(context, scope)?);
-        match self.budgeted(owner, work, scope, budget).await? {
-            Value::Page(page) => Ok(page),
-            _ => Err(Error::StaleFlight),
-        }
+        let work_page = page.clone();
+        let work_membership = membership.clone();
+        let local_page = page;
+        let local_membership = membership;
+        self.dispatch(
+            owner,
+            scope,
+            Some(budget),
+            move || {
+                Ok(Work::AcquireUnobserved(
+                    work_page,
+                    work_membership,
+                    self.context(context, scope)?,
+                ))
+            },
+            move |local, budget| {
+                Box::pin(async move {
+                    local
+                        .fill
+                        .acquire_unobserved(
+                            local_page,
+                            local_membership,
+                            context,
+                            scope,
+                            budget.ok_or(Error::StaleFlight)?,
+                        )
+                        .await
+                })
+            },
+            |value| match value {
+                Value::Page(page) => Ok(page),
+                _ => Err(Error::StaleFlight),
+            },
+        )
+        .await
     }
     /// Fetch one read window page on its owner. Always enqueue, including local
     /// ingress, so the owner's worker keeps accepted work fenced after the
@@ -581,7 +654,7 @@ impl WorkerDirectory {
         let owner = self.page_owner(&page)?;
         let receipt = self.submit(
             owner,
-            Work::Fetch(page, membership, self.seal(context, scope)?),
+            Work::Fetch(page, membership, self.context(context, scope)?),
             scope,
             Some(budget),
         )?;
@@ -609,7 +682,7 @@ impl WorkerDirectory {
         let owner = self.page_owner(&page)?;
         let receipt = self.submit(
             owner,
-            Work::FetchSealed(page, membership, self.seal(context, scope)?, target),
+            Work::FetchSealed(page, membership, self.context(context, scope)?, target),
             scope,
             Some(budget),
         )?;
@@ -681,17 +754,19 @@ impl WorkerDirectory {
         Box::pin(async move {
             scope.check()?;
             let owner = self.metadata_owner(&metadata.version.object)?;
-            if self.is_local(owner) {
-                return self.local()?.metadata.publish_version(metadata);
-            }
-            match self
-                .submit(owner, Work::Publish(metadata), scope, None)?
-                .await?
-                .value?
-            {
-                Value::Published => Ok(()),
-                _ => Err(Error::StaleFlight),
-            }
+            let work_metadata = metadata.clone();
+            self.dispatch(
+                owner,
+                scope,
+                None,
+                || Ok(Work::Publish(work_metadata)),
+                move |local, _| Box::pin(async move { local.metadata.publish_version(metadata) }),
+                |value| match value {
+                    Value::Published => Ok(()),
+                    _ => Err(Error::StaleFlight),
+                },
+            )
+            .await
         })
     }
     /// Run `f` as if this thread did not own its installed worker, so local
@@ -730,13 +805,28 @@ impl WorkerDirectory {
         Box::pin(async move {
             let mut found: Option<VersionMetadata> = None;
             for mailbox in &self.mailboxes {
-                let value = if self.is_local(mailbox.worker) {
-                    Value::Retained(self.local()?.fill.retained_metadata(version, scope).await?)
-                } else {
-                    self.submit(mailbox.worker, Work::Retained(version.clone()), scope, None)?
-                        .await?
-                        .value?
-                };
+                let work_version = version.clone();
+                let value = self
+                    .dispatch(
+                        mailbox.worker,
+                        scope,
+                        None,
+                        || Ok(Work::Retained(work_version)),
+                        move |local, _| {
+                            Box::pin(async move {
+                                local
+                                    .fill
+                                    .retained_metadata(version, scope)
+                                    .await
+                                    .map(Value::Retained)
+                            })
+                        },
+                        |value| match value {
+                            Value::Retained(_) => Ok(value),
+                            _ => Err(Error::StaleFlight),
+                        },
+                    )
+                    .await?;
                 match value {
                     Value::Retained(Some(value)) => {
                         super::merge_metadata(&mut found, value, version)?;
@@ -928,7 +1018,7 @@ async fn execute(
                     racer_core::prefetch::PageResult::Resident,
                 ));
             }
-            let context = local.open_context(envelope)?;
+            let context = envelope;
             let result = local
                 .fill
                 .acquire_warm(
@@ -964,7 +1054,7 @@ async fn execute(
             if selection.version != version {
                 return Err(Error::InvalidRequest);
             }
-            let context = local.open_context(envelope)?;
+            let context = envelope;
             let page = local
                 .fill
                 .select_subscription(
@@ -985,7 +1075,7 @@ async fn execute(
             .map(Value::Page),
         Work::Cached(page) => local.fill.cached_page(&page, scope).map(Value::Cached),
         Work::Resolve(selector, membership, envelope) => {
-            let context = local.open_context(envelope)?;
+            let context = envelope;
             local
                 .metadata
                 .resolve_with_budget(
@@ -999,7 +1089,7 @@ async fn execute(
                 .map(Value::Metadata)
         }
         Work::AcquireUnobserved(page, membership, envelope) => {
-            let context = local.open_context(envelope)?;
+            let context = envelope;
             local
                 .fill
                 .acquire_unobserved(
@@ -1015,7 +1105,7 @@ async fn execute(
         Work::Fetch(page, membership, envelope) => {
             // A demand read joining a prefetch flight promotes it.
             let _promoted = local.streams.directory().prefetch.promote(&page);
-            let context = local.open_context(envelope)?;
+            let context = envelope;
             local
                 .fill
                 .acquire(
@@ -1031,7 +1121,7 @@ async fn execute(
         Work::FetchSealed(page, membership, envelope, target) => {
             // A demand read joining a prefetch flight promotes it.
             let _promoted = local.streams.directory().prefetch.promote(&page);
-            let context = local.open_context(envelope)?;
+            let context = envelope;
             local
                 .fill
                 .acquire_sealed(
@@ -1851,10 +1941,7 @@ mod tests {
             metadata: None,
             authorization: None,
         };
-        let envelope = local
-            .credentials
-            .seal(&context, AttemptId([3; 16]), &caller)
-            .unwrap();
+        let envelope = local.credentials.local_context(&context, &caller).unwrap();
         let membership = Arc::new(
             crate::topology::Membership::validate(
                 racer_wire::control::MembershipVersion(1),

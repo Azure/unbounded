@@ -467,17 +467,7 @@ impl MetadataService {
                     return Err(Error::Unavailable);
                 }
                 let driver_permit = self.candidates.drivers().reserve().map_err(Error::from)?;
-                let mut nonce = [0; 16];
-                self.candidates
-                    .ctx()
-                    .rng
-                    .fill(&mut nonce)
-                    .map_err(|_| Error::Unavailable)?;
-                let attempt = crate::model::AttemptId(nonce);
-                let sealed = self.credentials.seal(context, attempt, scope)?;
-                let owned_context =
-                    self.credentials
-                        .open_charged(sealed, scope.request, attempt)?;
+                let owned_context = self.credentials.local_context(context, scope)?;
                 let service = self.clone();
                 let driver_registration = registration.clone();
                 // Detaching one refresh must not cancel the shared peer
@@ -593,28 +583,21 @@ impl MetadataService {
                 .await?
         };
         let metadata = match resolution {
-            CandidateResolution::Copy(response) => match response.response() {
-                PeerResponse::Metadata(metadata) => metadata.clone(),
-                PeerResponse::OriginRejected => {
-                    return Err(RefreshFailure::Rejected(Error::OriginRejected));
-                }
-                PeerResponse::OriginForbidden => {
-                    return Err(RefreshFailure::Rejected(Error::OriginForbidden));
-                }
-                PeerResponse::VersionUnavailable => return Err(Error::VersionUnavailable.into()),
-                PeerResponse::NotFound => return Err(Error::NotFound.into()),
-                PeerResponse::Overloaded => return Err(Error::Overloaded.into()),
-                PeerResponse::FlightFull => return Err(Error::FlightFull.into()),
-                PeerResponse::Miss | PeerResponse::Unavailable => {
-                    return Err(Error::Unavailable.into());
-                }
-                PeerResponse::Page { .. }
-                | PeerResponse::Selected { .. }
-                | PeerResponse::Prefetch(_) => {
+            CandidateResolution::Copy(response) => {
+                let response = response.response();
+                if let PeerResponse::Metadata(metadata) = response {
+                    metadata.clone()
+                } else if let Some(error) = super::response_error(response) {
+                    return Err(match error {
+                        Error::OriginRejected | Error::OriginForbidden => {
+                            RefreshFailure::Rejected(error)
+                        }
+                        _ => error.into(),
+                    });
+                } else {
                     return Err(Error::CorruptRecord.into());
                 }
-                PeerResponse::StaleMembership => return Err(Error::IncompatibleMembership.into()),
-            },
+            }
             CandidateResolution::Origin(authority) => {
                 self.refresh_origin(&authority, &purpose, membership, context, scope, budget)
                     .await?
