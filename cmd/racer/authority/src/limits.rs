@@ -208,10 +208,7 @@ mod tests {
         let per_seat = 100_000usize.div_ceil(crate::annotations::MAX_SEATS) * 2;
         assert!(MAX_CONTROL_CONNECTIONS >= per_seat + MAX_BOOTSTRAPS + MAX_HANDSHAKES);
         const { assert!(MAX_HANDSHAKES < MAX_CONTROL_CONNECTIONS) };
-        assert_eq!(
-            connection_capacity(1024),
-            1024 - RESERVED_FDS
-        );
+        assert_eq!(connection_capacity(1024), 1024 - RESERVED_FDS);
         assert_eq!(connection_capacity(1 << 20), MAX_CONTROL_CONNECTIONS);
         assert_eq!(connection_capacity(0), 1);
     }

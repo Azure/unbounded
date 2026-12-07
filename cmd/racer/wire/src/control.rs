@@ -65,6 +65,10 @@ pub const SNAPSHOT_PATH: &str = "/v1/snapshot";
 /// Key epoch distribution endpoint.
 pub const KEYRING_PATH: &str = "/v1/keyring";
 
+/// Snapshot request header carrying the content hash of the client's
+/// retained delta base.
+pub const DELTA_BASE_HEADER: &str = "X-Racer-Delta-Base";
+
 /// Projected bearer token audience used by control callers.
 pub const TOKEN_AUDIENCE: &str = "racer-control";
 

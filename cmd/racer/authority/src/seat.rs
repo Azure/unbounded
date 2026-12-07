@@ -317,13 +317,8 @@ pub fn new_seat(shared: &Shared, index: usize) -> Result<Seat, Error> {
     let now = crate::rt::wall_now();
     let issuer = seat_issuer(shared, now)?;
     let control = Rc::new(
-        ServingIdentity::pinned(
-            &[shared.config.pod_ip],
-            &[],
-            now,
-            pki::SERVING_LIFETIME,
-        )
-        .map_err(|_| Error::Unavailable)?,
+        ServingIdentity::pinned(&[shared.config.pod_ip], &[], now, pki::SERVING_LIFETIME)
+            .map_err(|_| Error::Unavailable)?,
     );
     let control_tls = control
         .server_config(Some(shared.verifier.clone()))

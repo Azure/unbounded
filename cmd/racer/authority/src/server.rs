@@ -28,9 +28,6 @@ use std::{
 /// Primary-only route that seats use to copy the committed image.
 pub const REPLICA_PATH: &str = "/internal/v1/replica";
 
-/// Header naming the client's delta base content hash.
-pub const DELTA_HEADER: &str = "X-Racer-Delta-Base";
-
 /// Plaintext written per step; authority is rechecked before each.
 const WRITE_CHUNK: usize = 64 * 1024;
 
@@ -679,7 +676,7 @@ impl Server {
                 }
                 // A newer image may have landed while queued.
                 let image = self.shared.image().filter(newer).unwrap_or(image);
-                let base = head.one(DELTA_HEADER).ok().flatten();
+                let base = head.one(wire::DELTA_BASE_HEADER).ok().flatten();
                 Reply::ok(image.for_base(after, base), write)
             }
         };

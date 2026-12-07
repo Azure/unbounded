@@ -232,7 +232,7 @@ impl Client {
                     method: rest::Method::Get,
                     path,
                     bearer,
-                    header: digest.map(|digest| (poll::DIGEST_HEADER, digest)),
+                    header: digest.map(|digest| (racer_wire::control::DELTA_BASE_HEADER, digest)),
                     body: &[],
                     limit,
                 },
