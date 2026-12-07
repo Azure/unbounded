@@ -269,7 +269,7 @@ impl OriginClient {
                 Ok(response) => return Ok(response),
                 Err(failure) => match crate::http::stale_retry(&mut retry, &failure, scope) {
                     Ok(Some(again)) => {
-                        self.pool.discard_idle(endpoint);
+                        self.pool.discard_idle_class(endpoint, metadata);
                         head = again;
                     }
                     Ok(None) => return Err(response_error(failure.error)),

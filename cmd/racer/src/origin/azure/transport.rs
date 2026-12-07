@@ -270,7 +270,7 @@ impl AzureTransport for PoolTransport {
                     Ok(response) => break response,
                     Err(failure) => match crate::http::stale_retry(&mut retry, &failure, scope) {
                         Ok(Some(again)) => {
-                            self.pool.discard_idle(&endpoint);
+                            self.pool.discard_idle_class(&endpoint, is_head);
                             head = again;
                         }
                         Ok(None) => return Err(failure.error),

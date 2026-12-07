@@ -164,15 +164,6 @@ pub trait Context: 'static {
         self.outbound_slot()
     }
 
-    /// Reclassify a reused idle reservation for the checkout's priority class.
-    /// Overloaded keeps the idle connection pooled and fails the checkout.
-    fn reclassify_slot(&self, _slot: &mut Self::Slot, _priority: bool) -> Result<Self, ()>
-    where
-        Self: Sized,
-    {
-        Ok(())
-    }
-
     /// Whether new work must be rejected.
     fn stopped(&self) -> bool;
 }
@@ -402,8 +393,12 @@ pub struct PoolSnapshot<E> {
     /// Number of registered checkout waiters.
     pub waiting: usize,
 
-    /// Active and idle connection counts keyed by endpoint.
+    /// Active and idle connection counts keyed by endpoint, summed over the
+    /// ordinary and metadata pool classes.
     pub entries: BTreeMap<E, (usize, usize)>,
+
+    /// Active and idle connection counts keyed by (endpoint, metadata).
+    pub classes: Vec<(E, bool, usize, usize)>,
 }
 
 impl Default for PoolConfig {
@@ -1279,8 +1274,6 @@ impl<C: Context> ConnectionLease<C> {
         self.userspace_tls.is_some()
     }
 
-    /// Swap in a fresh socket for a reconnect.
-
     /// Retain a userspace TLS record layer with this connection.
     pub(crate) fn attach_userspace_tls(&mut self, tls: Box<crate::tls::Userspace<C>>) {
         self.userspace_tls = Some(tls);
@@ -1507,7 +1500,8 @@ impl<C: Context> Drop for ConnectionLease<C> {
         {
             let mut state = state.borrow_mut();
             let closed = state.closed;
-            if let Some(entry) = state.entries.get_mut(&target.endpoint) {
+            let key = (target.endpoint.clone(), target.priority);
+            if let Some(entry) = state.entries.get_mut(&key) {
                 entry.active = entry.active.saturating_sub(1);
                 if !closed
                     && entry.generation == target.generation
@@ -1516,7 +1510,7 @@ impl<C: Context> Drop for ConnectionLease<C> {
                     entry.idle.push(idle);
                 }
                 if entry.active == 0 && entry.idle.is_empty() {
-                    state.entries.remove(&target.endpoint);
+                    state.entries.remove(&key);
                 }
             }
             state.wake_endpoint(&target.endpoint);
@@ -1669,11 +1663,13 @@ impl<C: Context> HttpPool<C> {
         if priority || cap <= 1 || endpoint.priority_headroom() == 0 {
             return true;
         }
-        self.state
-            .borrow()
-            .entries
-            .get(endpoint)
-            .is_none_or(|e| e.active < cap.saturating_sub(endpoint.priority_headroom()))
+        let state = self.state.borrow();
+        let active: usize = [false, true]
+            .into_iter()
+            .filter_map(|class| state.entries.get(&(endpoint.clone(), class)))
+            .map(|entry| entry.active)
+            .sum();
+        active < cap.saturating_sub(endpoint.priority_headroom())
     }
 
     /// Maintain at most `budget` endpoints and wake at most `budget` waiters.
@@ -1714,6 +1710,7 @@ impl<C: Context> HttpPool<C> {
         if self.context.stopped() {
             return Err(racer_io::Error::Unavailable.into());
         }
+        let key = (endpoint.clone(), priority);
         // All evicted policy and resource owners are dropped after releasing the borrow.
         let mut garbage = Vec::new();
         let prepared: Result<C, _> = (|| {
@@ -1721,8 +1718,19 @@ impl<C: Context> HttpPool<C> {
             if state.closed {
                 return Err(racer_io::Error::Unavailable.into());
             }
-            if !state.entries.contains_key(endpoint) {
-                if state.entries.len() >= self.config.max_endpoints {
+            if !state.entries.contains_key(&key) {
+                // The endpoint table cap counts endpoints, not their two
+                // independent classes.
+                let distinct = |entries: &BTreeMap<_, Entry<C>>| {
+                    entries
+                        .keys()
+                        .map(|(endpoint, _)| endpoint)
+                        .collect::<std::collections::BTreeSet<_>>()
+                        .len()
+                };
+                if distinct(&state.entries) >= self.config.max_endpoints
+                    && !state.entries.keys().any(|(e, _)| e == endpoint)
+                {
                     let keys: Vec<_> = state
                         .entries
                         .iter()
@@ -1735,7 +1743,9 @@ impl<C: Context> HttpPool<C> {
                         }
                     }
                 }
-                if state.entries.len() >= self.config.max_endpoints {
+                if distinct(&state.entries) >= self.config.max_endpoints
+                    && !state.entries.keys().any(|(e, _)| e == endpoint)
+                {
                     return Err(racer_io::Error::Overloaded.into());
                 }
                 state.next_generation = state
@@ -1744,95 +1754,57 @@ impl<C: Context> HttpPool<C> {
                     .ok_or(racer_io::Error::Unavailable)?;
                 let generation = state.next_generation;
                 state.entries.insert(
-                    endpoint.clone(),
+                    key.clone(),
                     Entry {
                         generation,
                         ..Entry::default()
                     },
                 );
             }
+            let capacity = endpoint.capacity(&self.config);
+            let active: usize = [false, true]
+                .into_iter()
+                .filter_map(|class| state.entries.get(&(endpoint.clone(), class)))
+                .map(|entry| entry.active)
+                .sum();
+            if active >= capacity {
+                return Err(racer_io::Error::Overloaded.into());
+            }
             let entry = state
                 .entries
-                .get_mut(endpoint)
+                .get_mut(&key)
                 .ok_or(racer_io::Error::Unavailable)?;
             let now = self.reactor.ctx().clock.now();
             entry.expire_idle(now, self.config.idle_timeout, &mut garbage);
-            if entry.active >= endpoint.capacity(&self.config) {
-                return Err(racer_io::Error::Overloaded.into());
-            }
             entry.active += 1;
-            Ok((entry.idle.pop(), entry.generation))
+            Ok(entry.generation)
         })();
         drop(garbage);
-        let (idle, generation) = prepared?;
+        let generation = prepared?;
         let target = ReturnToPool {
             state: Rc::downgrade(&self.state),
             endpoint: endpoint.clone(),
+            priority,
             generation,
         };
         let mut slot = ConnectingSlot(Some(target));
-        // Search the idle stack top-down for a healthy socket this class may reuse.
-        // Sockets that cannot be reclassified (metadata sockets while ordinary admission
-        // is full) stay pooled in their original order so reusable ordinary sockets
-        // below them are not shadowed.
-        let mut next = idle;
-        let mut skipped = Vec::new();
-        let mut rejected = None;
+        // Reuse only this class's idle sockets: metadata and bulk connections
+        // have separate pool keys, so a socket never changes class.
+        let mut discarded = Vec::new();
         let reused = loop {
-            let Some(mut idle) = next.take() else {
-                break None;
-            };
-            if idle.fd.idle_healthy() {
-                match self
-                    .context
-                    .reclassify_slot(&mut idle.reservation, priority)
-                {
-                    Ok(()) => break Some(idle),
-                    Err(e) => {
-                        skipped.push(idle);
-                        rejected = Some(e);
-                    }
-                }
-            }
-            // Unhealthy sockets are dropped outside the pool borrow.
-            next = self
+            let idle = self
                 .state
                 .borrow_mut()
                 .entries
-                .get_mut(endpoint)
+                .get_mut(&key)
                 .and_then(|entry| entry.idle.pop());
-        };
-        let mut reused = reused;
-        if reused.is_none()
-            && rejected
-                .as_ref()
-                .is_some_and(|e| *e == C::Error::from(racer_io::Error::Overloaded))
-        {
-            // Idle sockets elsewhere in the pool (for example another cache's pages)
-            // may hold the ordinary charges. Reclaim them like the fresh path does,
-            // then retry once. Skipped sockets are held here, so they survive.
-            self.clear_idle();
-            let mut idle = skipped.remove(0);
-            match self
-                .context
-                .reclassify_slot(&mut idle.reservation, priority)
-            {
-                Ok(()) => {
-                    reused = Some(idle);
-                    rejected = None;
-                }
-                Err(e) => {
-                    skipped.insert(0, idle);
-                    rejected = Some(e);
-                }
+            match idle {
+                Some(idle) if idle.fd.idle_healthy() => break Some(idle),
+                Some(idle) => discarded.push(idle),
+                None => break None,
             }
-        }
-        if !skipped.is_empty()
-            && let Some(entry) = self.state.borrow_mut().entries.get_mut(endpoint)
-        {
-            entry.idle.extend(skipped.drain(..).rev());
-        }
-        drop(skipped);
+        };
+        drop(discarded);
         if let Some(idle) = reused {
             let mut lease =
                 ConnectionLease::new(idle.fd, idle.reservation, idle.state, slot.0.take());
@@ -1840,10 +1812,6 @@ impl<C: Context> HttpPool<C> {
             lease.userspace_tls = idle.userspace_tls;
             lease.reused = true;
             return Ok((lease, None));
-        }
-        if let Some(e) = rejected {
-            // Ordinary admission is held by active connections; the slot guard releases `active`.
-            return Err(e);
         }
         let reserve = || {
             if priority {
@@ -1854,7 +1822,10 @@ impl<C: Context> HttpPool<C> {
         };
         let reservation = match reserve() {
             Err(e) if e == C::Error::from(racer_io::Error::Overloaded) => {
-                self.clear_idle();
+                // Idle sockets hold admission quota even though they are not
+                // active. Reclaim this class's idle owners before retrying;
+                // the other class's sockets stay pooled.
+                self.clear_idle_class(priority);
                 reserve()?
             }
             result => result?,
@@ -1892,14 +1863,8 @@ impl<C: Context> HttpPool<C> {
         let Some(tls) = endpoint.tls() else {
             return Ok(connection);
         };
-        match crate::tls::establish::<C>(
-            &self.reactor,
-            &self.context,
-            connection,
-            tls,
-            scope,
-        )
-        .await?
+        match crate::tls::establish::<C>(&self.reactor, &self.context, connection, tls, scope)
+            .await?
         {
             crate::tls::Established::Ready(ready) => Ok(ready),
         }
@@ -1954,6 +1919,19 @@ impl<C: Context> HttpPool<C> {
         drop(garbage);
     }
 
+    /// Evict one class's idle owners, leaving the other class pooled.
+    fn clear_idle_class(&self, priority: bool) {
+        let garbage: Vec<_> = self
+            .state
+            .borrow_mut()
+            .entries
+            .iter_mut()
+            .filter(|((_, class), _)| *class == priority)
+            .flat_map(|(_, entry)| std::mem::take(&mut entry.idle))
+            .collect();
+        drop(garbage);
+    }
+
     /// Scan at most `budget` endpoints, dropping expired owners outside pool borrows.
     fn expire_idle_budgeted(&self, budget: usize) {
         use std::ops::Bound::{Excluded, Unbounded};
@@ -1996,10 +1974,14 @@ impl<C: Context> HttpPool<C> {
                 return;
             };
             state.next_generation = generation;
-            state.entries.get_mut(endpoint).map(|e| {
-                e.generation = generation;
-                std::mem::take(&mut e.idle)
-            })
+            let mut idle = Vec::new();
+            for class in [false, true] {
+                if let Some(entry) = state.entries.get_mut(&(endpoint.clone(), class)) {
+                    entry.generation = generation;
+                    idle.extend(std::mem::take(&mut entry.idle));
+                }
+            }
+            (!idle.is_empty()).then_some(idle)
         };
         drop(garbage);
     }
@@ -2008,11 +1990,27 @@ impl<C: Context> HttpPool<C> {
     /// found closed by its peer, so the next checkout connects afresh. Active
     /// leases and other endpoints are unaffected.
     pub fn discard_idle(&self, endpoint: &C::Endpoint) {
+        let garbage: Vec<_> = [false, true]
+            .into_iter()
+            .filter_map(|class| {
+                self.state
+                    .borrow_mut()
+                    .entries
+                    .get_mut(&(endpoint.clone(), class))
+                    .map(|entry| std::mem::take(&mut entry.idle))
+            })
+            .flatten()
+            .collect();
+        drop(garbage);
+    }
+
+    /// Close one class's idle connections for `endpoint`.
+    pub fn discard_idle_class(&self, endpoint: &C::Endpoint, priority: bool) {
         let garbage = self
             .state
             .borrow_mut()
             .entries
-            .get_mut(endpoint)
+            .get_mut(&(endpoint.clone(), priority))
             .map(|entry| std::mem::take(&mut entry.idle));
         drop(garbage);
     }
@@ -2048,13 +2046,18 @@ impl<C: Context> HttpPool<C> {
     #[cfg(feature = "test-util")]
     pub fn snapshot(&self) -> PoolSnapshot<C::Endpoint> {
         let s = self.state.borrow();
+        let mut entries: BTreeMap<C::Endpoint, (usize, usize)> = BTreeMap::new();
+        let mut classes = Vec::new();
+        for ((endpoint, priority), entry) in &s.entries {
+            let total = entries.entry(endpoint.clone()).or_default();
+            total.0 += entry.active;
+            total.1 += entry.idle.len();
+            classes.push((endpoint.clone(), *priority, entry.active, entry.idle.len()));
+        }
         PoolSnapshot {
             waiting: s.waiting.len(),
-            entries: s
-                .entries
-                .iter()
-                .map(|(k, e)| (k.clone(), (e.active, e.idle.len())))
-                .collect(),
+            entries,
+            classes,
         }
     }
 }
@@ -2120,9 +2123,9 @@ struct PoolState<C: Context> {
     /// Clock of the pool's reactor, also read when leases return idle owners.
     clock: racer_io::Clock,
 
-    entries: BTreeMap<C::Endpoint, Entry<C>>,
+    entries: BTreeMap<(C::Endpoint, bool), Entry<C>>,
 
-    expiry_cursor: Option<C::Endpoint>,
+    expiry_cursor: Option<(C::Endpoint, bool)>,
 
     next_expiry: Instant,
 
@@ -2184,6 +2187,8 @@ struct ReturnToPool<C: Context> {
 
     endpoint: C::Endpoint,
 
+    priority: bool,
+
     generation: u64,
 }
 
@@ -2213,10 +2218,11 @@ impl<C: Context> Drop for ConnectingSlot<C> {
             && let Some(state) = target.state.upgrade()
         {
             let mut state = state.borrow_mut();
-            if let Some(entry) = state.entries.get_mut(&target.endpoint) {
+            let key = (target.endpoint.clone(), target.priority);
+            if let Some(entry) = state.entries.get_mut(&key) {
                 entry.active = entry.active.saturating_sub(1);
                 if entry.active == 0 && entry.idle.is_empty() {
-                    state.entries.remove(&target.endpoint);
+                    state.entries.remove(&key);
                 }
             }
         }

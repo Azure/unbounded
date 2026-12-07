@@ -136,9 +136,6 @@ impl http1::connection::Context for HttpContext {
     fn outbound_priority_slot(&self) -> Result<ConnectionReservation> {
         crate::admission::reserve_metadata_connection(&self.0)
     }
-    fn reclassify_slot(&self, slot: &mut ConnectionReservation, priority: bool) -> Result<()> {
-        slot.reclassify(&self.0, priority)
-    }
     fn stopped(&self) -> bool {
         self.0.is_stopped()
     }
@@ -1922,11 +1919,8 @@ pub(crate) mod tests {
                     ));
                 }
                 drop(lease);
-                let Poll::Ready(Ok(lease)) =
-                    pool.checkout_wait(&other, &scope).as_mut().poll(&mut cx)
-                else {
-                    panic!("unrelated endpoint blocked")
-                };
+                let lease = drive(&reactor, pool.checkout_wait(&other, &scope))
+                    .expect("unrelated endpoint blocked");
                 drop(lease);
             }
             let control = admission
@@ -1939,14 +1933,10 @@ pub(crate) mod tests {
                 newer.as_mut().poll(&mut cx).is_pending(),
                 "FIFO cannot be bypassed"
             );
-            let Poll::Ready(Ok(lease)) = older.as_mut().poll(&mut cx) else {
-                panic!("oldest must reuse released slot")
-            };
+            let lease = drive(&reactor, older).expect("oldest must reuse released slot");
             assert!(newer.as_mut().poll(&mut cx).is_pending());
             drop(second);
-            let Poll::Ready(Ok(next)) = newer.as_mut().poll(&mut cx) else {
-                panic!("second waiter must progress")
-            };
+            let next = drive(&reactor, newer).expect("second waiter must progress");
             assert_eq!(admission.used(ResourceClass::RequestContext), baseline);
             drop((lease, next, a, b));
             pool.close();
@@ -1999,14 +1989,30 @@ pub(crate) mod tests {
             drop(second);
             let (second, address) = pool.prepare_connection(&origin).unwrap();
             assert!(
-                address.is_none(),
-                "second origin slot available despite peer cap one"
+                address.is_some(),
+                "ordinary checkout must not reuse metadata's idle socket"
+            );
+            let classes = pool.snapshot().classes;
+            assert!(
+                classes
+                    .iter()
+                    .any(|(endpoint, metadata, active, _)| *endpoint == origin
+                        && !metadata
+                        && *active == 1)
+            );
+            assert!(
+                classes
+                    .iter()
+                    .any(|(endpoint, metadata, _, idle)| *endpoint == origin
+                        && *metadata
+                        && *idle == 1)
             );
             assert!(matches!(
                 pool.prepare_connection(&origin),
                 Err(Error::Overloaded)
             ));
             drop((first, second, a, b));
+            pool.release_idle();
             let quota = admission
                 .reserve(
                     None,
@@ -2199,7 +2205,7 @@ pub(crate) mod tests {
             let (lease, address) = pool
                 .prepare_connection(&a)
                 .expect("idle pages in another cache are reclaimed");
-            assert!(address.is_none(), "metadata socket reclassified and reused");
+            assert!(address.is_some(), "a fresh ordinary connection is used");
             assert_eq!(pool.snapshot().entries[&b].1, 0);
             assert_eq!(admission.used(ResourceClass::OrdinaryOutboundConnection), 1);
             drop((lease, peers));

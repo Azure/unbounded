@@ -893,21 +893,16 @@ fn waiter_fifo_capacity_and_independent_endpoint_progress() {
     let (other_listener, other) = self::listener();
     let (lease, other_peer) = held(&pool, &reactor, &admission, &other, &other_listener);
     drop(lease);
-    let Poll::Ready(Ok(lease)) = pool.checkout_wait(&other, &scope).as_mut().poll(&mut cx) else {
-        panic!("independent endpoint blocked")
-    };
+    let lease =
+        drive(&reactor, pool.checkout_wait(&other, &scope)).expect("independent endpoint blocked");
     drop(lease);
     drop(first);
     assert!(count.count() > 0);
     assert!(newer.as_mut().poll(&mut cx).is_pending());
-    let Poll::Ready(Ok(lease)) = older.as_mut().poll(&mut cx) else {
-        panic!("oldest did not progress")
-    };
+    let lease = drive(&reactor, older).expect("oldest did not progress");
     assert!(newer.as_mut().poll(&mut cx).is_pending());
     drop(second);
-    let Poll::Ready(Ok(next)) = newer.as_mut().poll(&mut cx) else {
-        panic!("second did not progress")
-    };
+    let next = drive(&reactor, newer).expect("second did not progress");
     assert_eq!(admission.used(Resource::Context), baseline);
     drop((lease, next, peer, second_peer, other_peer));
     pool.close();
