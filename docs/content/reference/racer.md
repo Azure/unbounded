@@ -1223,12 +1223,15 @@ that sent traffic renews the backoff.
 `racer` is both the cache daemon and the control-plane binary. There is
 no `racer-controller` Deployment, image, or control Service. Pods elect control
 seats with Leases named `racer-seat-0` through `racer-seat-15`. One seat also
-holds `racer-primary` and commits membership, catalog, keyring, and trust changes.
+holds `racer-primary` and commits membership, catalog, and keyring changes.
 
-Clients discover the seats through the Kubernetes API and verify their pinned
-TLS certificates before sending credentials. They try another seat if one is
-unavailable. They do not depend on a fixed controller DNS name or an
-operator-generated serving CA.
+The first primary creates one cluster CA and stores its certificate and key in
+the `racer-state` Secret. Every seat signs its control serving certificate and
+the node certificates it issues with that CA. The primary Lease publishes the
+CA certificate. Clients discover the seats through the Kubernetes API and
+verify that a seat's certificate chains to the CA and names the seat's IP before
+they send credentials. They try another seat if one is unavailable. The CA is
+never rotated; it is valid for ten years from cluster creation.
 
 During managed startup, election keeps running while enrollment and the first
 goal state retry with bounded control requests. The pod stays unready while
@@ -1238,14 +1241,13 @@ how long startup can wait for the control plane. SIGTERM stops startup.
 ```bash
 kubectl -n unbounded-system get leases -l racer.unbounded-cloud.io/control=true
 kubectl -n unbounded-system get daemonset racer
-kubectl -n unbounded-system get endpointslice racer-webhook
 ```
 
 The `racer-state` Secret holds durable control state. Its UID is the cluster ID.
 Do not delete, replace, or clear it to repair a running installation. The
 operator creates it only for a new installation; it does not generate keys or
 reconcile the runtime's state back to an empty manifest. Back it up securely.
-Never log its data: it contains cache encryption keys.
+Never log its data: it contains cache encryption keys and the cluster CA key.
 
 When a new installation uses a new cluster ID, nodes automatically re-enroll
 and delete their old managed enrollment state. This happens only after cluster
@@ -1255,8 +1257,11 @@ Replacing the Secret alone does not pass this check.
 Each cache has one active page key. Key rotation keeps the replaced page key as
 a decrypt-only key, so cached pages stay readable for six more rotations (seven
 readable page keys in total) before their key is dropped. Origin credential keys
-are replaced without a decrypt-only history. Upgrading to the keyring bundle
-format version 3 needs a cold restart of every seat and node.
+are replaced without a decrypt-only history. Upgrading to state record version
+2 and keyring bundle format version 4, which replaced per-seat issuer roots with
+the cluster CA, needs a cold cutover: stop the dataplane, delete both DaemonSet
+and ServiceAccount `racer` and the `racer-state` Secret, and let the operator
+install a new cluster identity. A version 1 record fails closed.
 
 Seats publish only committed state. A primary change preserves publication and
 keyring counters. Losing serving authority withdraws the seat rather than
@@ -1266,14 +1271,20 @@ reset state or mint a new cluster.
 
 Every dataplane pod can become a control seat and therefore has the Kubernetes
 permissions needed for that role. Lease ownership is a coordination rule, not
-an RBAC boundary. Treat compromise of a privileged dataplane node as compromise
-of Racer's cluster-wide control state and cache keys.
+an RBAC boundary. Every dataplane pod can read `racer-state`, and with it the
+cluster CA key, so it can issue a certificate for any node. Treat compromise of
+a privileged dataplane node as compromise of Racer's cluster-wide control state,
+node identities, and cache keys.
 
-Allow dataplane-to-seat HTTPS on port 8443 and API-server-to-seat webhook
-traffic on port 9443. Preserve peer traffic, diagnostics, DNS, and Kubernetes
-API access. The `racer-webhook` Service has no selector; the primary maintains
-its EndpointSlice and the injector's CA bundle. NetworkPolicy behavior depends
-on the CNI, especially with host-network Pods.
+Allow dataplane-to-seat HTTPS on port 8443. Preserve peer traffic, diagnostics,
+DNS, and Kubernetes API access. NetworkPolicy behavior depends on the CNI,
+especially with host-network Pods.
+
+The operator, not the dataplane, serves the object sidecar admission webhook,
+on every operator replica behind the `unbounded-operator-webhook` Service on
+port 443 (container port 9445). It keeps the webhook's serving CA in Secret
+`unbounded-operator-webhook-cert` and sets the configuration's caBundle. Allow
+API-server-to-operator traffic on port 9445.
 
 The control protocol keeps its existing byte limits: 64 KiB for bootstrap,
 768 KiB for keyring bundles, and 64 MiB for publications. These are document
@@ -1283,7 +1294,7 @@ limits, not process memory limits.
 
 When any `ClusterCache` exists, the operator installs DaemonSet `racer`
 with its ServiceAccount, restricted RBAC, election Leases, initial state Secret,
-webhook resources, and ConfigMap `racer-settings`. The ConfigMap is seeded
+the webhook configuration, and ConfigMap `racer-settings`. The ConfigMap is seeded
 only when absent. The DaemonSet uses the operator's registry and tag and imports
 the ConfigMap with `envFrom`. A pod-template annotation carries its payload hash,
 so edits roll out.
@@ -1328,7 +1339,7 @@ Automatic ServiceAccount token mounting remains disabled. Node identity comes
 from verified enrollment and local recovery, not a caller-supplied Node UID.
 
 Managed dataplanes bind every listener to the Pod IP at fixed ports: peer 8082,
-diagnostics 9090, control 8443, and webhook 9443. Standalone control with a
+diagnostics 9090, and control 8443. Standalone control with a
 static endpoint is for tests only.
 
 ### Membership and credential reconciliation
@@ -1339,10 +1350,16 @@ administrator Node annotation overrides them. ClusterCache UIDs remain cache ide
 the local socket paths.
 
 Seats authenticate enrollment with TokenReview and live Pod, ServiceAccount,
-DaemonSet, and Node checks. Node private keys stay on the node. Issuer roots and
-cache keys are rotated without resetting version counters. Retired roots stay
-in durable state until certificates they could have issued expire. Keep node
-clocks synchronized.
+DaemonSet, and Node checks. Node private keys stay on the node. Cache keys are
+rotated without resetting version counters. Seats renew their serving
+certificates in place, since clients trust the CA rather than a pinned
+certificate. Keep node clocks synchronized.
+
+A node certificate is accepted only when it is an Ed25519 leaf, not a CA, with
+key usage of exactly digitalSignature, extended key usage of exactly
+clientAuth, and exactly one URI SAN `spiffe://<cluster>/node/<node>`, chained to
+the cluster CA. Its lifetime is cut to the earliest NotAfter in the chain and
+the CA. Seats and dataplanes apply the same rule.
 
 ## Diagnostics and metrics
 

@@ -88,11 +88,10 @@ so the pod's namespace must allow hostPath volumes under Pod Security Admission.
 
 ### Automatic Injection
 
-Elected control seats in `racer` run a mutating admission webhook that
-adds the sidecar to opted-in pods. The unbounded operator installs the
-`MutatingWebhookConfiguration` named `racer-object-sidecar-injector`. The elected
-primary maintains its CA bundle and the `racer-webhook` Service's endpoints.
-The webhook:
+The unbounded operator runs a mutating admission webhook that adds the sidecar
+to opted-in pods. It installs the `MutatingWebhookConfiguration` named
+`racer-object-sidecar-injector`, serves it on every operator replica behind the
+`unbounded-operator-webhook` Service, and maintains its CA bundle. The webhook:
 
 - Handles only pod `CREATE`. Existing pods are not changed.
 - Matches only pods with the label
