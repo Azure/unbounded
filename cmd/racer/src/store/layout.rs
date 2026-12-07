@@ -8,8 +8,8 @@ const GIB: u64 = 1024 * MIB;
 /// Fewest segments a sized slab holds, when the free reserve allows.
 pub const MIN_SEGMENTS: u64 = 3;
 
-/// Most segments one slab may hold; the configuration limit.
-pub const MAX_SEGMENTS: u64 = 1_048_576;
+/// Most segments one slab may hold; the allocator's configuration limit.
+pub use page_alloc::MAX_SEGMENTS;
 
 /// The segment size for a slab of `slab_bytes` per worker. Larger segments
 /// waste less of each segment after whole 16 MiB pages, but need more space.
@@ -308,6 +308,12 @@ mod tests {
         f.dedicated = true;
         f.segment = Some(64 * MIB);
         assert_eq!(layout(&f).slab_bytes, MAX_SEGMENTS * 64 * MIB);
+        // A layout never sizes a slab that the allocator rejects.
+        for segment in [None, Some(64 * MIB), Some(256 * MIB), Some(GIB)] {
+            f.segment = segment;
+            let l = layout(&f);
+            assert!(l.slab_bytes / l.segment_bytes <= page_alloc::MAX_SEGMENTS);
+        }
         // Zero workers behave as one.
         assert_eq!(
             layout(&shared(100 * GIB, 100 * GIB, 0)).slab_bytes,

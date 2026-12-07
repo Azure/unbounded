@@ -17,7 +17,6 @@ use std::time::Duration;
 #[cfg(test)]
 mod loop_test;
 
-pub const MAX_SEGMENTS: u64 = 1_000_000;
 const MAX_PAGES: u64 = 1_000_000;
 /// Ceiling on the automatically sized checkpoint budget. The budget is a limit,
 /// not a reservation: recovery and snapshot memory scale with the cached pages.
@@ -568,7 +567,7 @@ fn plan(mut devices: Vec<Device>, config: &Config, workers: usize) -> Result<Pla
         n.checked_add(guarded_capacity(d.bytes, segment_bytes, d.alignment)?)
             .ok_or(Error::InvalidConfiguration)
     })?;
-    let worker_limit = MAX_SEGMENTS.min(i64::MAX as u64 / segment_bytes);
+    let worker_limit = page_alloc::MAX_SEGMENTS.min(i64::MAX as u64 / segment_bytes);
     let usable = total.min(
         worker_limit
             .checked_mul(workers as u64)

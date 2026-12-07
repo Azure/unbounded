@@ -3,8 +3,10 @@
 //! [`DiskIndex`] owns everything a storage worker knows about records on
 //! disk: stored entries, per-cache bytes, hard holds, in-flight publications,
 //! and segment heat. It performs no I/O and reads no clock: time is passed in
-//! as [`Monotonic`] nanoseconds, so production and the DST Model drive the
-//! same code. Pages are identified by [`PageSlot`] (a per-worker arena index
+//! as [`Monotonic`] nanoseconds, so callers choose host or simulated time.
+//! The racer storage worker's page table is the production caller; the alloc
+//! crate's own tests exercise the table directly. Pages are identified by
+//! [`PageSlot`] (a per-worker arena index
 //! interned by the caller) and caches by [`CacheIdx`] (at most
 //! [`MAX_CACHES`]) fenced by a generation in [`CacheKey`].
 //!
