@@ -151,11 +151,6 @@ enum Work {
         std::sync::Arc<crate::topology::Membership>,
         PeerOriginContext,
     ),
-    Acquire(
-        PageId,
-        std::sync::Arc<crate::topology::Membership>,
-        PeerOriginContext,
-    ),
     AcquireUnobserved(PageId, Arc<crate::topology::Membership>, PeerOriginContext),
     /// One read window page through ordinary Fill.
     Fetch(
@@ -543,36 +538,6 @@ impl WorkerDirectory {
             let work = Work::Resolve(selector, membership, self.seal(context, scope)?);
             match self.budgeted(owner, work, scope, budget).await? {
                 Value::Metadata(value) => Ok(value),
-                _ => Err(Error::StaleFlight),
-            }
-        })
-    }
-    pub fn acquire<'a>(
-        &'a self,
-        page: PageId,
-        membership: std::sync::Arc<crate::topology::Membership>,
-        context: &'a OriginContext,
-        scope: &'a RequestScope,
-        budget: &'a mut AcquisitionBudget,
-    ) -> Operation<'a, PageResult> {
-        Box::pin(async move {
-            if page.version.object != context.object {
-                return Err(Error::InvalidRequest);
-            }
-            let owner = self.page_owner(&page)?;
-            if self.is_local(owner) {
-                return self
-                    .local()?
-                    .fill
-                    .acquire(page, membership, context, scope, budget)
-                    .await;
-            }
-            let work = Work::Acquire(page.clone(), membership, self.seal(context, scope)?);
-            match self.budgeted(owner, work, scope, budget).await? {
-                Value::Page(value) => {
-                    value.validate_for(&page)?;
-                    Ok(value)
-                }
                 _ => Err(Error::StaleFlight),
             }
         })
@@ -1035,20 +1000,6 @@ async fn execute(
                 )
                 .await
                 .map(Value::Metadata)
-        }
-        Work::Acquire(page, membership, envelope) => {
-            let context = local.open_context(envelope)?;
-            local
-                .fill
-                .acquire(
-                    page,
-                    membership,
-                    &context,
-                    scope,
-                    budget.ok_or(Error::StaleFlight)?,
-                )
-                .await
-                .map(Value::Page)
         }
         Work::AcquireUnobserved(page, membership, envelope) => {
             let context = local.open_context(envelope)?;
@@ -1917,7 +1868,7 @@ mod tests {
         let mut waiting = directory
             .submit(
                 WorkerId(0),
-                Work::Acquire(page.clone(), membership, envelope),
+                Work::AcquireUnobserved(page.clone(), membership, envelope),
                 &caller,
                 Some(AcquisitionBudget::new(caller.deadline.0, 4, 8)),
             )
