@@ -223,6 +223,19 @@ pub mod origin {
 
 /// Minimal real control-plane state for storage and flight fixtures. Callers with
 /// rotating keys or publications should share their own Availability instead.
+/// A worker reactor on `env` with default admission, for timers of
+/// services built without one.
+pub fn timers(env: &racer_io::Env) -> std::rc::Rc<crate::runtime::Reactor> {
+    std::rc::Rc::new(crate::runtime::Reactor::new(
+        std::rc::Rc::new(flow_control::Quotas::new(
+            crate::admission::AdmissionPolicy::new(
+                crate::test_support::cluster::config(false).limits,
+            ),
+        )),
+        env,
+    ))
+}
+
 pub fn availability(env: &racer_io::Env) -> std::rc::Rc<crate::control::Availability> {
     availability_for(
         env,
@@ -571,6 +584,7 @@ impl ReadWorker {
                     availability.clone(),
                     reactor_ctx.clock.clone(),
                     drivers.clone(),
+                    worker_reactor.clone(),
                 )),
                 crypto: Rc::new(PageCrypto::new(
                     keys,
@@ -593,6 +607,7 @@ impl ReadWorker {
                 owners: directory.clone(),
                 fill: fill.clone(),
             },
+            worker_reactor.clone(),
         ));
         let streams = Rc::new(RangeStreams::new(
             directory.clone(),

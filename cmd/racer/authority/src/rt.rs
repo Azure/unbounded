@@ -110,7 +110,9 @@ impl Executor {
 
     /// A simulated executor: `os` is the simulated disk and network, shared
     /// by every node of one world, and `clock` is this node's clock. Nothing
-    /// blocks and time moves only through the clock.
+    /// blocks and time moves only through the clock. Available in test and
+    /// simulation builds.
+    #[cfg(any(test, feature = "sim"))]
     pub fn simulated(
         os: racer_io::sim::SimOs,
         clock: &racer_io::ctx::VirtualClock,

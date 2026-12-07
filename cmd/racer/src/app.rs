@@ -1053,8 +1053,6 @@ pub struct WorkerApplication {
 
     coordinator: Rc<Coordinator>,
 
-    metadata: Rc<MetadataService>,
-
     /// Same table as Fill; the worker drives abandoned work without user futures.
     flights: Rc<Flights>,
 
@@ -1692,8 +1690,9 @@ impl WorkerApplication {
             availability.clone(),
             reactor.ctx().clock.clone(),
             drivers.clone(),
+            reactor.clone(),
         ));
-        let (coordinator, metadata) = Self::assemble_reads(
+        let coordinator = Self::assemble_reads(
             config,
             snapshots.clone(),
             availability,
@@ -1791,7 +1790,6 @@ impl WorkerApplication {
             clients,
             peers,
             coordinator,
-            metadata,
             flights,
             links,
             discovered_nics,
@@ -1887,7 +1885,7 @@ impl WorkerApplication {
         delivery: Rc<Delivery>,
         metrics: &crate::telemetry::Metrics,
         dependencies: FillDependencies,
-    ) -> (Rc<Coordinator>, Rc<MetadataService>) {
+    ) -> Rc<Coordinator> {
         let directory = dependencies.metadata_owner.clone();
         let candidates = dependencies.candidates.clone();
         let drivers = candidates.drivers().clone();
@@ -1910,6 +1908,7 @@ impl WorkerApplication {
                 fill: fill.clone(),
                 owners: directory.clone(),
             },
+            delivery.reactor().clone(),
         ));
         let streams = Rc::new(RangeStreams::new(
             directory.clone(),
@@ -1917,15 +1916,14 @@ impl WorkerApplication {
             config.limits.range_window_pages.get(),
             drivers,
         ));
-        let coordinator = Rc::new(Coordinator::new(
+        Rc::new(Coordinator::new(
             snapshots.published.clone(),
-            metadata.clone(),
+            metadata,
             fill,
             streams,
             credentials,
             availability,
-        ));
-        (coordinator, metadata)
+        ))
     }
 
     /// Compose client framing and optional distributed ingress without binding sockets.
@@ -2295,8 +2293,6 @@ impl WorkerApplication {
         self.http.poll_waiters(budget);
         self.poll_pressure(now);
         self.maintain_pools(now);
-        // Expire metadata before advancing peer/listener tasks.
-        self.metadata.poll_deadlines(self.ctx().now(), budget);
         if !self.stopping {
             let prepared = self.poll_cache_preparation(cx);
             stage_result(worker, "cache-preparation", prepared)?;
@@ -2841,10 +2837,9 @@ impl crate::lifecycle::Service for WorkerApplication {
         let maximum =
             self.ownership_maintenance
                 .wait_timeout(self.ctx().now(), self.stopping, maximum);
-        self.metadata
+        self.flights
             .next_deadline()
             .into_iter()
-            .chain(self.flights.next_deadline())
             .chain(
                 self.endpoint
                     .as_ref()

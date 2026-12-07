@@ -45,7 +45,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     task::{Context, Poll, Waker},
-    time::Instant,
+    time::{Duration, Instant},
 };
 use uring::UringDriver;
 
@@ -524,6 +524,9 @@ impl State {
     }
 }
 
+/// Longest host-time block of a kernel reactor driven by a virtual clock.
+const VIRTUAL_PARK: Duration = Duration::from_millis(10);
+
 struct Inner {
     ctx: WorkerCtx,
 
@@ -546,11 +549,9 @@ impl std::fmt::Debug for Reactor {
 }
 
 impl Reactor {
-    /// Build a reactor over `driver`.
-    ///
-    /// Guard: [`Driver::Uring`] rejects a simulated `ctx` with
-    /// [`Error::InvalidConfiguration`], so seeded entropy and virtual time can
-    /// never back a kernel reactor.
+    /// Build a reactor over `driver`. Deadlines and timers follow `ctx`'s
+    /// clock on either driver, so a kernel reactor under a virtual clock only
+    /// expires them when the clock owner advances it.
     pub fn new(driver: Driver, config: Config, ctx: WorkerCtx) -> Result<Self> {
         let entries = config.queue_entries;
         if entries == 0 || entries > (1 << 20) || config.reserved_entries > entries {
@@ -558,9 +559,6 @@ impl Reactor {
         }
         let (backend, wake) = match driver {
             Driver::Uring => {
-                if ctx.is_simulated() {
-                    return Err(Error::InvalidConfiguration);
-                }
                 let sq = entries.checked_mul(2).ok_or(Error::InvalidConfiguration)?;
                 let ring = UringDriver::new(sq)?;
                 // SAFETY: eventfd returns a fresh descriptor or fails.
@@ -1085,14 +1083,18 @@ impl Reactor {
     ///
     /// The kernel driver blocks in one `io_uring_enter` (the eventfd is a
     /// multishot poll on the ring, so cross-thread wakes are completions).
-    /// The simulated driver never blocks: with a virtual clock and nothing
+    /// Under a virtual clock it blocks at most [`VIRTUAL_PARK`] of host time,
+    /// since only the clock owner moves `until` closer. The simulated driver never blocks: with a virtual clock and nothing
     /// runnable it advances the clock to `until`.
     pub fn park(&self, until: Option<Instant>) -> Result<()> {
         let now = self.now();
         let mut state = self.state();
         match &mut state.backend {
             Backend::Uring(ring) => {
-                let timeout = until.map(|until| until.saturating_duration_since(now));
+                let mut timeout = until.map(|until| until.saturating_duration_since(now));
+                if self.0.ctx.clock.is_virtual() {
+                    timeout = Some(timeout.map_or(VIRTUAL_PARK, |t| t.min(VIRTUAL_PARK)));
+                }
                 if timeout.is_some_and(|timeout| timeout.is_zero()) {
                     return ring.submit();
                 }
@@ -1108,6 +1110,11 @@ impl Reactor {
                 Ok(())
             }
         }
+    }
+
+    /// Count live timers: undropped [`Sleep`]s that have been polled.
+    pub fn timers(&self) -> usize {
+        self.state().timers.entries.len()
     }
 
     /// Sleep until `until` on this reactor's clock.

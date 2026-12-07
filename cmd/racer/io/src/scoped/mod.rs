@@ -16,7 +16,7 @@
 use crate::{Error, Operation, Result, Scope};
 use crate::{
     OpCtx,
-    ring::{Config, Driver, IoId, WakeHandle},
+    ring::{Config, IoId, WakeHandle},
 };
 use descriptor::Descriptor;
 
@@ -46,10 +46,6 @@ pub struct Reactor<S: Scope> {
     queue_entries: usize,
 
     io: OnceCell<crate::Reactor>,
-
-    /// The kernel reactor runs on host time while scopes use a simulated
-    /// clock: scope deadlines are then enforced by the scope scan only.
-    foreign_clock: Cell<bool>,
 
     stopped: Cell<bool>,
 
@@ -206,7 +202,6 @@ impl<S: Scope> Reactor<S> {
             env: env.clone(),
             queue_entries,
             io: OnceCell::new(),
-            foreign_clock: Cell::new(false),
             stopped: Cell::new(false),
             records: RefCell::new(Vec::new()),
             scan_cursor: Cell::new(0),
@@ -249,12 +244,6 @@ impl<S: Scope> Reactor<S> {
         }
         let ctx = self.ctx().clone();
         let driver = self.env.driver.clone();
-        let ctx = if matches!(driver, Driver::Uring) && ctx.is_simulated() {
-            self.foreign_clock.set(true);
-            crate::WorkerCtx::host()
-        } else {
-            ctx
-        };
         let io = crate::Reactor::new(driver, Config::new(entries), ctx).map_err(
             |error| match error {
                 Error::InvalidConfiguration | Error::Overloaded => error,
@@ -273,12 +262,8 @@ impl<S: Scope> Reactor<S> {
 
     /// Earliest instant, on [`Self::ctx`]'s clock, at which
     /// [`Self::poll_budgeted`] has timed work such as a timer or operation
-    /// deadline. `None` when idle, uninitialized, or when the kernel reactor
-    /// runs on host time under a simulated worker clock.
+    /// deadline. `None` when idle or uninitialized.
     pub fn next_deadline(&self) -> Option<Instant> {
-        if self.foreign_clock.get() {
-            return None;
-        }
         self.io.get().and_then(crate::Reactor::next_deadline)
     }
 
@@ -346,9 +331,6 @@ impl<S: Scope> Reactor<S> {
             }
         }
         let mut ctx = scope.op_ctx();
-        if self.foreign_clock.get() {
-            ctx.deadline = crate::Deadline::default();
-        }
         ctx.reserved = reserved;
         let record = Rc::new(Record {
             scope: scope.clone(),
@@ -810,11 +792,10 @@ impl<S: Scope> Reactor<S> {
 
     /// Drop finished records and cancel up to `budget` operations whose
     /// scope check fails. Only in-flight operations whose check is not
-    /// covered by the ring (polled checks or a foreign clock) are checked,
+    /// covered by the ring (polled checks) are checked,
     /// round-robin from where the previous scan stopped. Checks run outside
     /// the records borrow.
     fn scan(&self, io: &crate::Reactor, budget: usize) {
-        let foreign = self.foreign_clock.get();
         let mut checks = Vec::new();
         {
             let mut records = self.records.borrow_mut();
@@ -833,7 +814,7 @@ impl<S: Scope> Reactor<S> {
                 next = (index + 1) % len;
                 let record = &records[index];
                 let Some(id) = record.id.get() else { continue };
-                if !io.is_fenced(id) && (foreign || record.scope.polled_checks()) {
+                if !io.is_fenced(id) && record.scope.polled_checks() {
                     checks.push((id, record.clone()));
                 }
             }
@@ -899,11 +880,10 @@ impl<S: Scope> Reactor<S> {
     /// Whether some in-flight operation can fail its scope check without its
     /// operation context's cancel token or deadline firing.
     fn needs_scan(&self) -> bool {
-        let foreign = self.foreign_clock.get();
         self.records
             .borrow()
             .iter()
-            .any(|record| record.id.get().is_some() && (foreign || record.scope.polled_checks()))
+            .any(|record| record.id.get().is_some() && record.scope.polled_checks())
     }
 
     /// Close admission and cancel outstanding work. The worker must keep
@@ -1040,9 +1020,19 @@ pub mod timer {
     use super::*;
 
     impl<S: Scope> Reactor<S> {
-        /// Sleep until `until` under the caller's scope. On a simulated
-        /// worker clock the sleep polls that clock cooperatively (its owner
-        /// advances it); otherwise it waits on the reactor's timer heap.
+        /// A timer on the reactor's heap that wakes its poller at `until`.
+        /// Poll it again after [`Self::poll_budgeted`] to observe expiry.
+        pub fn timer(&self, until: Instant) -> Result<crate::ring::Sleep> {
+            Ok(self.io()?.sleep_until(until))
+        }
+
+        /// Count live timers on the reactor's heap.
+        pub fn timers(&self) -> usize {
+            self.io.get().map_or(0, crate::Reactor::timers)
+        }
+
+        /// Sleep until `until` under the caller's scope on the reactor's timer
+        /// heap, which follows the worker clock (virtual under simulation).
         pub fn sleep_until<'a>(
             &'a self,
             until: Instant,
@@ -1054,25 +1044,10 @@ pub mod timer {
                 if until <= clock.now() {
                     return Ok(());
                 }
-                if clock.is_virtual() {
-                    return std::future::poll_fn(|cx| {
-                        scope.check()?;
-                        if clock.now() >= until {
-                            Poll::Ready(Ok(()))
-                        } else {
-                            cx.waker().wake_by_ref();
-                            Poll::Pending
-                        }
-                    })
-                    .await;
-                }
-                if self.env.sim_os().is_some() {
-                    return Err(Error::InvalidConfiguration.into());
-                }
                 let io = self.io()?;
                 let ctx = scope.op_ctx();
                 let target = match ctx.deadline.instant() {
-                    Some(deadline) if !self.foreign_clock.get() => until.min(deadline),
+                    Some(deadline) => until.min(deadline),
                     _ => until,
                 };
                 let mut sleep = io.sleep_until(target);

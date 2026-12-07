@@ -109,17 +109,31 @@ fn slab_reuses_slots_with_new_generations() {
 }
 
 #[test]
-fn kernel_context_must_not_be_simulated() {
+fn kernel_timers_follow_a_virtual_clock() {
+    let Some(_) = kernel(8) else { return };
     let clock = crate::ctx::VirtualClock::new();
-    assert_eq!(
-        Reactor::new(
-            Driver::Uring,
-            Config::default(),
-            WorkerCtx::simulated(&clock, 1, 1)
-        )
-        .unwrap_err(),
-        Error::InvalidConfiguration
-    );
+    let reactor = Reactor::new(
+        Driver::Uring,
+        Config::default(),
+        WorkerCtx::simulated(&clock, 1, 1),
+    )
+    .unwrap();
+    let until = reactor.now() + Duration::from_secs(3600);
+    let mut sleep = reactor.sleep_until(until);
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(Pin::new(&mut sleep).poll(&mut cx).is_pending());
+    assert_eq!(reactor.next_deadline(), Some(until));
+    let started = std::time::Instant::now();
+    reactor.park(Some(until)).unwrap();
+    assert!(started.elapsed() < Duration::from_secs(60));
+    assert!(Pin::new(&mut sleep).poll(&mut cx).is_pending());
+    clock.advance_to(until).unwrap();
+    reactor.reap(8).unwrap();
+    assert!(Pin::new(&mut sleep).poll(&mut cx).is_ready());
+}
+
+#[test]
+fn kernel_queue_must_not_be_empty() {
     assert_eq!(
         Reactor::new(Driver::Uring, Config::new(0), WorkerCtx::host()).unwrap_err(),
         Error::InvalidConfiguration

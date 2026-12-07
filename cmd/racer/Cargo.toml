@@ -23,6 +23,7 @@ dst = [
     "peer-wire/test-util",
     "racer-wire/test-util",
     "racer-crypto/test-util",
+    "racer-io/dst",
     "rdma-verbs/simulation",
     "racer-gpu/simulation",
     "http1/test-util",
@@ -71,6 +72,7 @@ topology = { path = "topology", features = ["test-util"] }
 peer-wire = { path = "peer-wire", features = ["test-util"] }
 racer-wire = { path = "wire", features = ["test-util"] }
 racer-crypto = { path = "crypto", features = ["test-util"] }
+racer-io = { path = "io", features = ["dst"] }
 rdma-verbs = { path = "verbs", features = ["simulation"] }
 racer-gpu = { path = "gpu", features = ["simulation"] }
 http1 = { path = "http", features = ["test-util"] }

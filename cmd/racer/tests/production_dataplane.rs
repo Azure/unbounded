@@ -667,6 +667,7 @@ impl Rig {
             availability.clone(),
             racer_io::Clock::host(),
             drivers.clone(),
+            reactor.clone(),
         ));
         let fill = Rc::new(Fill::new(FillDependencies {
             memory: memory.clone(),
@@ -695,6 +696,7 @@ impl Rig {
                 fill: fill.clone(),
                 owners: directory.clone(),
             },
+            reactor.clone(),
         ));
         let delivery = Rc::new(Delivery::new(
             reactor.clone(),

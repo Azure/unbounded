@@ -1059,6 +1059,7 @@ fn metadata_coordinator_with_newer_publication(
                 availability.clone(),
                 racer_io::Clock::host(),
                 std::rc::Rc::new(crate::drivers::DriverQueue::new(1024)),
+                reactor.clone(),
             )),
             crypto: Rc::new(PageCrypto::new(
                 keys,
@@ -1080,6 +1081,7 @@ fn metadata_coordinator_with_newer_publication(
             fill: fill.clone(),
             owners: owners.clone(),
         },
+        reactor.clone(),
     ));
     let delivery = Rc::new(Delivery::new(reactor, Duration::from_secs(10)));
     let streams = Rc::new(super::range_stream::RangeStreams::new(

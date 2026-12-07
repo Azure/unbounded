@@ -17,3 +17,6 @@ libc = "0.2"
 page-alloc = { path = "../alloc" }
 racer-io = { path = "../io" }
 
+[dev-dependencies]
+racer-io = { path = "../io", features = ["dst"] }
+

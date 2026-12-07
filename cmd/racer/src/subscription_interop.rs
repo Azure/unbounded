@@ -330,6 +330,7 @@ impl SubscriptionFixture {
                 availability.clone(),
                 racer_io::Clock::host(),
                 drivers.clone(),
+                reactor.clone(),
             )),
             crypto: Rc::new(PageCrypto::new(
                 keys,
@@ -350,6 +351,7 @@ impl SubscriptionFixture {
                 owners: directory.clone(),
                 fill: fill.clone(),
             },
+            reactor.clone(),
         ));
         let delivery = Rc::new(Delivery::new(reactor.clone(), Duration::from_secs(10)));
         let streams = Rc::new(RangeStreams::new(

@@ -134,6 +134,20 @@ thread_local! {
     /// while released preparation runs on a real thread.
     static INSTALLERS: RefCell<Vec<(Arc<AtomicU64>, Arc<AtomicBool>)>> =
         const { RefCell::new(Vec::new()) };
+
+    /// Reactors on this test thread, reaped by [`drive`] so timers fire.
+    static REACTORS: RefCell<Vec<Rc<ReactorControlIo>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Expire due timers and reap completions on every reactor of this thread.
+fn reap() {
+    REACTORS.with_borrow(|reactors| {
+        for io in reactors {
+            racer_io::scoped::fs::secure::Host::reactor(&**io)
+                .poll_budgeted(64)
+                .unwrap();
+        }
+    });
 }
 
 /// Whether a released preparation is still running on its host thread.
@@ -225,7 +239,7 @@ fn scopeguard(outstanding: Arc<AtomicU64>) -> impl Drop {
 
 /// Real reactor adapter over the entered simulated environment.
 fn host(env: &racer_io::Env) -> Rc<ReactorControlIo> {
-    Rc::new(ReactorControlIo::new(Rc::new(
+    let io = Rc::new(ReactorControlIo::new(Rc::new(
         crate::runtime::Reactor::new(
             Rc::new(flow_control::Quotas::new(
                 crate::admission::AdmissionPolicy::new(
@@ -234,7 +248,9 @@ fn host(env: &racer_io::Env) -> Rc<ReactorControlIo> {
             )),
             env,
         ),
-    )))
+    )));
+    REACTORS.with_borrow_mut(|reactors| reactors.push(io.clone()));
+    io
 }
 
 /// A fresh five-second scope, as each former lifecycle turn used.
@@ -276,6 +292,7 @@ fn drive<T>(clock: &racer_io::SimClock, operation: impl Future<Output = T>) -> T
             continue;
         }
         clock.advance(Duration::from_millis(1));
+        reap();
         std::thread::sleep(Duration::from_micros(200));
     }
 }
@@ -284,8 +301,12 @@ fn drive<T>(clock: &racer_io::SimClock, operation: impl Future<Output = T>) -> T
 fn sim(seed: u64, body: impl FnOnce(&racer_io::SimClock, &racer_io::Env)) {
     INSTALLERS.with_borrow_mut(Vec::clear);
     let clock = racer_io::SimClock::new(seed);
-    let env = racer_io::Env::new(racer_io::Env::host().driver.clone(), clock.ctx(0));
+    let env = racer_io::Env::new(
+        racer_io::Driver::Sim(racer_io::sim::SimOs::new()),
+        clock.ctx(0),
+    );
     body(&clock, &env);
+    REACTORS.with_borrow_mut(Vec::clear);
 }
 
 fn bundle(generation: u64) -> wire::KeyringBundle {
