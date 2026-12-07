@@ -45,7 +45,7 @@ func TestValidateDataplaneConfigRejects(t *testing.T) {
 		{"RACER_ENABLE_RDMA", "yes", "must be one of"},
 		{"RACER_NVIDIA", "on", "must be one of"},
 		{"RACER_NVIDIA", "", "must not be empty"},
-		{"RACER_PPROF_ENABLED", "1", "is retired"},
+		{"RACER_PPROF_ENABLED", "1", "is not a recognized setting"},
 		{"RACER_DISK_PERCENT", "0", "from 1 to 95"},
 		{"RACER_DISK_PERCENT", "96", "from 1 to 95"},
 		{"RACER_DISK_PERCENT", "50%", "from 1 to 95"},
@@ -64,19 +64,19 @@ func TestValidateDataplaneConfigRejects(t *testing.T) {
 		{"RACER_CUDA", "true", "is not a recognized setting"},
 		{"RACER_NAMESPACE", "other", "is set by the operator"},
 		{"RACER_POD_IP", "", "is set by the operator"},
-		{"RACER_OBJECT_IMAGE", "x", "is retired"},
-		{"RACER_SHARES", "4", "is retired"},
-		{"RACER_PLAINTEXT_BYTES", "268435456", "is retired"},
-		{"RACER_PEER_LISTEN", "[::]:8082", "is retired"},
-		{"RACER_SLAB_DIRECTORY", "/x", "is retired"},
-		{"RACER_SLAB_BYTES", "1073741824", "is retired"},
-		{"RACER_WARM_MAX_TTL_SECS", "0", "is retired"},
-		{"RACER_PIPES", "2", "is retired"},
-		{"RACER_OPAQUE_RELAY", "true", "is retired"},
-		{"RACER_PEER_RECEIVE_MAX", "8", "is retired"},
-		{"RACER_RDMA_BREAKER", "true", "is retired"},
-		{"RACER_RANGE_SPILL_PAGES", "4", "is retired"},
-		{"RACER_RETAINED_SEGMENT_PERCENT", "50", "is retired"},
+		{"RACER_OBJECT_IMAGE", "x", "is not a recognized setting"},
+		{"RACER_SHARES", "4", "is not a recognized setting"},
+		{"RACER_PLAINTEXT_BYTES", "268435456", "is not a recognized setting"},
+		{"RACER_PEER_LISTEN", "[::]:8082", "is not a recognized setting"},
+		{"RACER_SLAB_DIRECTORY", "/x", "is not a recognized setting"},
+		{"RACER_SLAB_BYTES", "1073741824", "is not a recognized setting"},
+		{"RACER_WARM_MAX_TTL_SECS", "0", "is not a recognized setting"},
+		{"RACER_PIPES", "2", "is not a recognized setting"},
+		{"RACER_OPAQUE_RELAY", "true", "is not a recognized setting"},
+		{"RACER_PEER_RECEIVE_MAX", "8", "is not a recognized setting"},
+		{"RACER_RDMA_BREAKER", "true", "is not a recognized setting"},
+		{"RACER_RANGE_SPILL_PAGES", "4", "is not a recognized setting"},
+		{"RACER_RETAINED_SEGMENT_PERCENT", "50", "is not a recognized setting"},
 	} {
 		t.Run(tc.key+"="+tc.value, func(t *testing.T) {
 			err := validateDataplaneConfig(map[string]string{tc.key: tc.value})
@@ -340,18 +340,18 @@ func TestDataplaneSettingsTableIsEmbedded(t *testing.T) {
 	require.Equal(t, "operator", dataplaneSettings[workload.NVIDIAKey].Owner)
 	require.True(t, dataplaneSettings["RACER_POD_IP"].OperatorSet)
 	require.False(t, dataplaneSettings["RACER_MAX_THREADS"].OperatorSet)
-	require.True(t, dataplaneSettings["RACER_PEER_LISTEN"].Retired)
-	require.False(t, dataplaneSettings["RACER_MAX_THREADS"].Retired)
+	require.NotContains(t, dataplaneSettings, "RACER_PEER_LISTEN")
+	require.NotContains(t, dataplaneSettings, "RACER_SHARES")
 }
 
 // The table lists exactly the administrator settings and the wiring the
-// operator sets on every Pod; every other RACER_* entry is retired.
+// operator sets on every Pod.
 func TestDataplaneSettingsSurface(t *testing.T) {
 	var settings, wiring []string
 
 	for name, setting := range dataplaneSettings {
 		switch {
-		case setting.Retired || !strings.HasPrefix(name, "RACER_"):
+		case !strings.HasPrefix(name, "RACER_"):
 		case setting.OperatorSet:
 			wiring = append(wiring, name)
 		default:

@@ -1474,12 +1474,13 @@ credentials, and node identity state. Do not delete them to force a fresh start.
 Cached bytes are disposable; this installation state is not. Deleting and
 recreating a ClusterCache creates a new cache identity, even with the same name.
 
-The move from `racer-controller` to elected dataplane seats is a cold-cache alpha
-upgrade. Quiesce traffic and let the operator retire the old authority before
-the new one starts. Do not run old and new controllers together. Checkpoint
-recovery rejects the previous format and a different cluster ID rather than
-restoring entries under unrelated keys. Origins must remain available while
-caches refill. Never clear unrelated host files as part of this upgrade.
+The move from `racer-controller` to elected dataplane seats is a cold-cache
+upgrade with no in-place migration path. Quiesce traffic and install the current
+operator and dataplane together; do not run old and new controllers together.
+Checkpoint recovery rejects the previous format and a different cluster ID
+rather than restoring entries under unrelated keys. Origins must remain
+available while caches refill. Never clear unrelated host files as part of this
+upgrade.
 
 ### Upgrading
 
@@ -1508,27 +1509,18 @@ on Pods in its namespace for this.
 
 Expect a Racer outage from the old Pods' termination until the new primary is
 elected and seats are ready, usually under a minute (the old Leases last 30
-seconds when a Pod cannot release them). The cutover discards the control state of the
-earlier release: the new primary replaces the `racer-state` record with a
-fresh cluster CA and fresh cache keys under the same cluster ID, so cached
+seconds when a Pod cannot release them). The cutover discards the control state
+of the earlier release: the new primary replaces the `racer-state` record with
+a fresh cluster CA and fresh cache keys under the same cluster ID, so cached
 pages and checkpoints are lost and caches refill from origins. Nodes enroll
 again with the new CA.
 
-The operator refuses migration if the old `racer-config` requests a non-default
-peer port, a diagnostics port, host networking, a pod-network node split, or a
-non-default `RACER_NVIDIA`. Managed ports are now fixed at 8082 and
-9090. Review and remove these old settings before migration; use a DaemonSet
-override for host networking and set `RACER_NVIDIA` in
-`racer-config`. The operator does
-not silently discard them or stop the old controller first.
-
 The operator writes `racer-settings` only when it is absent, so upgrades keep
-existing values. It removes keys that earlier releases accepted, such as the
-slab, segment, budget, and listener keys, because the dataplane now sizes and
-places them itself. The DaemonSet rolls only after the cleaned ConfigMap is
-saved. Nodes whose slab or segment size changes as a result start cold; to
-limit how many nodes are cold at once, set the DaemonSet `updateStrategy` with
-a workload override first.
+existing values. It rejects names the current dataplane does not accept, such
+as the old slab, segment, budget, and listener keys. Remove them before the
+DaemonSet rolls. Nodes whose slab or segment size changes start cold; to limit
+how many nodes are cold at once, set the DaemonSet `updateStrategy` with a
+workload override first.
 
 Once every Pod runs this release, a cluster whose nodes have different amounts
 of cache storage switches from equal placement weights to weights that follow

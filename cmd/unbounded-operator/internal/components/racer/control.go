@@ -12,6 +12,7 @@ import (
 	discoveryv1 "k8s.io/api/discovery/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/Azure/unbounded/cmd/unbounded-operator/internal/component"
@@ -65,7 +66,7 @@ func planControl(ctx context.Context, env *component.Env, plan *component.Plan, 
 			return controlState{}, err
 		}
 
-		if err := validateAdoptable(ctx, env, current); err != nil {
+		if err := validateAdoptable(current); err != nil {
 			return controlState{}, err
 		}
 
@@ -80,20 +81,28 @@ func planControl(ctx context.Context, env *component.Env, plan *component.Plan, 
 	return state, nil
 }
 
+// retiredWebhookObject is a namespaced or cluster-scoped object that an
+// earlier release installed for the dataplane-served webhook.
+type retiredWebhookObject struct {
+	obj     client.Object
+	gvk     schema.GroupVersionKind
+	cluster bool
+}
+
 // retiredWebhookObjects are what earlier releases installed so that seats
 // could serve the webhook: the selectorless Service and its EndpointSlice,
 // and the policies that limited the dataplane's writes to them.
-func retiredWebhookObjects() []legacyObject {
+func retiredWebhookObjects() []retiredWebhookObject {
 	core, admission := corev1.SchemeGroupVersion, admissionv1.SchemeGroupVersion
-	objects := []legacyObject{
-		legacy(&corev1.Service{ObjectMeta: objectMeta(retiredWebhookService)}, core.WithKind("Service")),
-		legacy(&discoveryv1.EndpointSlice{ObjectMeta: objectMeta(retiredWebhookService)}, discoveryv1.SchemeGroupVersion.WithKind("EndpointSlice")),
+	objects := []retiredWebhookObject{
+		{obj: &corev1.Service{ObjectMeta: objectMeta(retiredWebhookService)}, gvk: core.WithKind("Service")},
+		{obj: &discoveryv1.EndpointSlice{ObjectMeta: objectMeta(retiredWebhookService)}, gvk: discoveryv1.SchemeGroupVersion.WithKind("EndpointSlice")},
 	}
 
 	for _, policy := range retiredWebhookPolicies {
 		objects = append(objects,
-			legacy(&admissionv1.ValidatingAdmissionPolicyBinding{ObjectMeta: objectMeta(policy)}, admission.WithKind("ValidatingAdmissionPolicyBinding")),
-			legacy(&admissionv1.ValidatingAdmissionPolicy{ObjectMeta: objectMeta(policy)}, admission.WithKind("ValidatingAdmissionPolicy")))
+			retiredWebhookObject{obj: &admissionv1.ValidatingAdmissionPolicyBinding{ObjectMeta: objectMeta(policy)}, gvk: admission.WithKind("ValidatingAdmissionPolicyBinding"), cluster: true},
+			retiredWebhookObject{obj: &admissionv1.ValidatingAdmissionPolicy{ObjectMeta: objectMeta(policy)}, gvk: admission.WithKind("ValidatingAdmissionPolicy"), cluster: true})
 	}
 
 	return objects
@@ -106,7 +115,28 @@ var retiredWebhookPolicies = []string{"racer-webhook-configuration", "racer-webh
 // planRetiredWebhookCleanup deletes the retired webhook objects this operator
 // owns. Objects someone else manages are left alone.
 func planRetiredWebhookCleanup(ctx context.Context, env *component.Env, plan *component.Plan) error {
-	_, err := planRenamedDeletes(ctx, env, plan, retiredWebhookObjects())
+	for _, candidate := range retiredWebhookObjects() {
+		obj := candidate.obj
+		if !candidate.cluster {
+			obj.SetNamespace(env.Namespace)
+		}
 
-	return err
+		err := env.LiveReader().Get(ctx, client.ObjectKeyFromObject(obj), obj)
+		if apierrors.IsNotFound(err) {
+			continue
+		}
+
+		if err != nil {
+			return err
+		}
+
+		if !owned(obj) {
+			continue
+		}
+
+		obj.GetObjectKind().SetGroupVersionKind(candidate.gvk)
+		plan.Add(component.Operation{Kind: component.OpDelete, Object: component.ToUnstructured(obj), Component: name})
+	}
+
+	return nil
 }

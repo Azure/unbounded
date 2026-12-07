@@ -6,7 +6,6 @@ package racer
 import (
 	"encoding/json"
 	"fmt"
-	"maps"
 	"math"
 	"slices"
 	"sort"
@@ -35,11 +34,8 @@ type dataplaneSetting struct {
 	// OperatorSet marks Pod wiring the operator sets as explicit env, so
 	// administrators must not set it.
 	OperatorSet bool `json:"operator_set"`
-	// Retired marks a key that is not an administrator setting: one an
-	// earlier release accepted, or a hidden test-only override. A release
-	// dataplane logs a warning and ignores it unless RACER_TEST_OVERRIDES=1
-	// is set, and the operator drops it from racer-settings. The entry
-	// carries only the name.
+	// Retired marks a name the dataplane no longer accepts as an
+	// administrator setting. Such entries are excluded from the settings map.
 	Retired bool `json:"retired"`
 }
 
@@ -57,6 +53,10 @@ var dataplaneSettings = func() map[string]dataplaneSetting {
 
 	settings := make(map[string]dataplaneSetting, len(list))
 	for _, setting := range list {
+		if setting.Retired {
+			continue
+		}
+
 		settings[setting.Name] = setting
 	}
 
@@ -186,8 +186,6 @@ func dataplaneConfigProblems(data map[string]string, override bool) []string {
 		setting, known := dataplaneSettings[key]
 
 		switch {
-		case isRetiredSetting(key):
-			add(key, "is retired and has no effect; remove it")
 		case !known:
 			add(key, "is not a recognized setting; unknown RACER_* variables fail dataplane startup")
 		case setting.OperatorSet:
@@ -262,72 +260,4 @@ func dataplaneDecimal(value string) (uint64, bool) {
 	n, err := strconv.ParseUint(trimmed, 10, 64)
 
 	return n, err == nil
-}
-
-// earlierRetiredSettings lists retired keys that an administrator or an
-// earlier template may have left in racer-settings and that the generated
-// table may not name: keys earlier releases renamed or retired, the
-// RACER_WARM_* keys earlier templates seeded but no released dataplane read,
-// and the settings of features removed from the dataplane.
-var earlierRetiredSettings = []string{
-	"RACER_SLAB_BYTES",
-	"RACER_FREE_SEGMENT_RESERVE",
-	"RACER_ACTIVE_PATH_SEARCHES",
-	"RACER_CONNECTIONS_PER_NEIGHBOR",
-	"RACER_ORIGIN_CONNECTIONS_PER_CACHE",
-	"RACER_SEND_CRC_PAIR",
-	"RACER_TRUST_BUNDLE",
-	"RACER_SERVICE_ACCOUNT_TOKEN",
-	"RACER_API_CA",
-	"RACER_API_TOKEN",
-	"RACER_PEER_PORT",
-
-	"RACER_WARM_MAX_TTL_SECS",
-	"RACER_WARM_FILL_TIMEOUT_SECS",
-	"RACER_WARM_MAX_JOBS",
-	"RACER_WARM_WINDOW_PAGES",
-
-	"RACER_SHARES",
-	"RACER_PIPES",
-	"RACER_PIPES_PER_WORKER",
-	"RACER_OPAQUE_RELAY",
-	"RACER_PEER_RECEIVE_MAX",
-	"RACER_PEER_RECEIVE_QUEUE_MAX",
-	"RACER_PEER_RECEIVE_WAIT_MS",
-	"RACER_RDMA_BREAKER",
-	"RACER_RDMA_BREAKER_COOLDOWN_MS",
-	"RACER_RDMA_BREAKER_MAX_COOLDOWN_MS",
-	"RACER_RANGE_SPILL_PAGES",
-	"RACER_RETAINED_SEGMENT_PERCENT",
-}
-
-// isRetiredSetting reports whether key is a RACER_* key that an earlier
-// release accepted and the current dataplane ignores.
-func isRetiredSetting(key string) bool {
-	return dataplaneSettings[key].Retired || slices.Contains(earlierRetiredSettings, key)
-}
-
-// migrateRetiredSettings returns data without retired keys, and whether it
-// dropped any. The input is not modified. Retired settings are sized
-// automatically or fixed now, so no value carries over to another key.
-func migrateRetiredSettings(data map[string]string) (map[string]string, bool) {
-	var out map[string]string
-
-	for key := range data {
-		if !isRetiredSetting(key) {
-			continue
-		}
-
-		if out == nil {
-			out = maps.Clone(data)
-		}
-
-		delete(out, key)
-	}
-
-	if out == nil {
-		return data, false
-	}
-
-	return out, true
 }
