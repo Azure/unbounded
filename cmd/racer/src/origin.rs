@@ -123,57 +123,6 @@ impl OriginClient {
         })
     }
 
-    #[cfg(test)]
-    async fn bootstrap_reserved_at(
-        &self,
-        endpoint: &Endpoint,
-        context: &OriginContext,
-        reservation: flow_control::Charge<AdmissionPolicy>,
-        scope: &RequestScope,
-    ) -> Result<MetadataReply> {
-        scope.check()?;
-        self.validate_reservation(&reservation, context)?;
-        let size = self.page_size()?;
-        let mut head = request(context, "GET")?;
-        // The first page, as the page fetch below would request it.
-        head.headers.push(Header::new(
-            "Range",
-            format!("bytes=0-{}", size.get() - 1).as_bytes(),
-        ));
-        let mut response = self.exchange_head(endpoint, false, head, scope).await?;
-        let (metadata, length) = validate_bootstrap(&response.value, &context.object, size)?;
-        if length == 0 {
-            scope.check()?;
-            response
-                .connection
-                .finish_exchange()
-                .map_err(|_| Error::BadGateway)?;
-            return Ok(MetadataReply {
-                metadata,
-                page_zero: None,
-            });
-        }
-        let buffer = self.buffers.plaintext(reservation, length as usize)?;
-        let mut body = self.read_page(response.connection, buffer, scope).await?;
-        let page = PageId {
-            version: metadata.version.clone(),
-            number: PageNumber(0),
-        };
-        validate_page(&response.value, &page, size, body.bytes)?;
-        scope.check()?;
-        body.lease
-            .finish_exchange()
-            .map_err(|_| Error::BadGateway)?;
-        Ok(MetadataReply {
-            page_zero: Some(OriginPage {
-                metadata: metadata.clone(),
-                plaintext: body.buffer,
-                page_size: size,
-            }),
-            metadata,
-        })
-    }
-
     /// The link-health key for `endpoint`: its `Debug` form, formatted once.
     fn health_key(&self, endpoint: &Endpoint) -> Rc<NodeIdKey> {
         let mut keys = self.health_keys.borrow_mut();
