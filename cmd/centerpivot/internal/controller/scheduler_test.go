@@ -4,6 +4,7 @@
 package controller
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -114,6 +115,27 @@ func TestScheduleCountsUnavailableNodes(t *testing.T) {
 			assert.Empty(t, checking(t, c, "due"), "the only slot is in use")
 		})
 	}
+}
+
+// TestAHoldMatchesAppIDsRegardlessOfCase checks that a hold stops its app
+// however a Site spells the app ID, as Nebraska matches app IDs.
+func TestAHoldMatchesAppIDsRegardlessOfCase(t *testing.T) {
+	t.Parallel()
+
+	const app = "e96281a6-d1af-4bde-9a0a-97b76e56dc57"
+
+	edge := testSite("edge", nil)
+	edge.Spec.Components.CenterPivot.Apps[0].AppID = app
+
+	core := testSite("core", nil)
+	core.Spec.Components.CenterPivot.Apps[0].AppID = strings.ToUpper(app)
+
+	c := schedule(t, edge, core,
+		testNode(t, "due", "edge", running), testMachine(t, "due", nil),
+		testNode(t, "held", "core", running),
+		testMachine(t, "held", &State{Phase: PhaseHeld, Reason: "the node didn't boot", HeldApp: strings.ToUpper(app)}))
+
+	assert.Empty(t, checking(t, c, "due"))
 }
 
 // TestAHeldNodeUsesNoSlot checks that a node held with its taint, as when it
@@ -240,6 +262,12 @@ func TestHolds(t *testing.T) {
 	// Each subtest builds its own Sites, since the fake client changes the
 	// objects it's given.
 	otherSite := func() *unboundedv1alpha3.Site { return testSite("core", nil) }
+	otherNebraska := func() *unboundedv1alpha3.Site {
+		site := testSite("core", nil)
+		site.Spec.Components.CenterPivot.NebraskaURL = "https://nebraska.other.example.com/v1/update"
+
+		return site
+	}
 	disabledSite := func() *unboundedv1alpha3.Site {
 		site := testSite("core", nil)
 		site.Spec.Components.CenterPivot.Enabled = ptr.To(false)
@@ -255,6 +283,9 @@ func TestHolds(t *testing.T) {
 		checked bool
 	}{
 		{name: "a hold on the app, in another Site", held: appHold, site: otherSite},
+		// Sites that name one app ID share its holds, whichever Nebraska
+		// serves it.
+		{name: "a hold on the app, in a Site with another Nebraska", held: appHold, site: otherNebraska},
 		{name: "a hold on the node only", held: &State{Phase: PhaseHeld, Reason: "3 attempts failed"}, checked: true},
 		{name: "a hold on another app", held: &State{Phase: PhaseHeld, HeldApp: nvidiaApp}, site: otherSite, checked: true},
 		{name: "a hold in a Site without centerpivot", held: appHold, site: disabledSite, checked: true},

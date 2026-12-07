@@ -461,6 +461,11 @@ slot until the moved workloads recover (section 4.2).
 
 1. **A hold after the node restarted into the new version stops its app.** No
    node of that app gets a slot, in any Site, since the version may be bad.
+   An app is its app ID, compared regardless of case, as Nebraska compares
+   it: Sites that name one app ID share its holds, even when they name
+   different Nebraska URLs, so a bad version found through one server stops
+   at the others too. Give rollouts that should fail independently their own
+   app IDs.
 2. **Any other hold keeps only its node from updating.** Its update stopped
    before the restart, so nothing points at the version.
 

@@ -8,6 +8,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -119,6 +120,8 @@ func (s *Scheduler) Schedule(ctx context.Context) error {
 	}
 
 	held := 0
+	// heldApps is keyed by app ID in lower case: Nebraska compares app IDs
+	// regardless of case, so a hold does too.
 	heldApps := map[string]string{}
 
 	for i := range machines.Items {
@@ -132,7 +135,7 @@ func (s *Scheduler) Schedule(ctx context.Context) error {
 		held++
 
 		if state.HeldApp != "" {
-			heldApps[state.HeldApp] = machine.Name
+			heldApps[strings.ToLower(state.HeldApp)] = machine.Name
 		}
 	}
 
@@ -203,7 +206,7 @@ func (s *Scheduler) Schedule(ctx context.Context) error {
 
 		// A node without an app gets its slot, and Checking says why it
 		// can't be checked.
-		if appErr == nil && heldApps[app.AppID] != "" {
+		if appErr == nil && heldApps[strings.ToLower(app.AppID)] != "" {
 			slots.heldBack = true
 
 			continue
