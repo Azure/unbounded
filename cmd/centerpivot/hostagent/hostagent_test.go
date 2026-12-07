@@ -17,7 +17,6 @@ import (
 	"k8s.io/client-go/tools/clientcmd"
 
 	"github.com/Azure/unbounded/cmd/centerpivot/internal/names"
-	"github.com/Azure/unbounded/pkg/agent/config"
 	"github.com/Azure/unbounded/pkg/agent/goalstates"
 )
 
@@ -226,13 +225,4 @@ func TestUnmanagingANodeUndoesTheConfiguration(t *testing.T) {
 			assert.Empty(t, systemctl.calls, "nothing left to undo")
 		})
 	}
-}
-
-func TestHostMountsBindTheMachineIDOnAzureContainerLinux(t *testing.T) {
-	t.Parallel()
-
-	assert.Equal(t, []config.AdditionalHostMount{{
-		Source: "/etc/machine-id", Target: "/run/unbounded/host/machine-id", ReadOnly: true,
-	}}, hostMounts(true))
-	assert.Empty(t, hostMounts(false))
 }

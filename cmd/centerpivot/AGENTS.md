@@ -7,12 +7,12 @@ the code is laid out, how to build and test it, and the rules for changing it.
 ## The boundary
 
 `cmd/centerpivot` keeps its code to itself. Only two packages are exported,
-because other binaries run them:
+because other components need them:
 
 | Package | Exports | Imported by |
 |---|---|---|
-| `operatorcomponent` | `New`: the operator component that installs centerpivot | `internal/operator`, for the operator's registry |
-| `hostagent` | `ConfigureTridentACLAgent`, `RemoveTridentACLAgentConfig`, `HostMounts` | `pkg/agent/phases/nodestart`, `pkg/agent/phases/rootfs`, and `cmd/agent/internal/daemon` for reset |
+| `operatorapi` | How to read a held node from a Machine's state, and the update request sources the node admission policy allows | The operator's centerpivot component |
+| `hostagent` | `ConfigureTridentACLAgent`, `RemoveTridentACLAgentConfig` | The host agent: its nspawn start and its reset |
 
 Everything else is under `internal/`, which Go lets only `cmd/centerpivot`
 import. When code outside needs something new, add it to one of these two
@@ -21,6 +21,11 @@ packages, as narrowly as you can, rather than exporting another package.
 `hostagent` is linked into the agent binary, so keep it small. It imports only
 the agent's own packages, `internal/names`, two small helpers from the repo's
 `internal/`, and client-go's kubeconfig types.
+
+The other components own what they write. The operator's centerpivot component
+installs centerpivot and reports holds. The host agent binds the host's
+`/etc/machine-id` into the node's nspawn machine on ACL hosts, and node-info
+reads it at the agent's `goalstates.HostMachineIDPath`.
 
 ## Layout
 
@@ -34,9 +39,9 @@ the agent's own packages, `internal/names`, two small helpers from the repo's
 | `internal/identity` | The agent's Nebraska instance ID, os-release parsing, and the `agent-info` annotation. |
 | `internal/nodeinfo` | The node-info DaemonSet, which publishes `agent-info` until Trident does. |
 | `internal/contract` | trident-acl-agent's annotation contract: requests and statuses. |
-| `internal/names` | The labels, taints, annotations, and paths the parts agree on. |
-| `operatorcomponent` | The operator component, and the tests of the admission policies it applies. |
-| `hostagent` | The host agent's part: the machine-ID bind, and trident-acl-agent's configuration. |
+| `internal/names` | The labels, taints, and annotations the parts agree on. |
+| `operatorapi` | What the operator reads from centerpivot, and the tests of the admission policies against the requests centerpivot writes. |
+| `hostagent` | The host agent's part: trident-acl-agent's configuration. |
 
 Outside `cmd/centerpivot` are the parts that aren't Go code, or that aren't
 centerpivot's alone:
@@ -46,17 +51,19 @@ centerpivot's alone:
 2. `images/centerpivot`: the image.
 3. `api/machina/v1alpha3/site_types.go`: the Site's `centerPivot` field
    (`CenterPivotComponentSpec`), and the CRD generated from it.
-4. Lists that name centerpivot: the operator's registry
-   (`internal/operator/reconciler.go`), the override allowlist
-   (`internal/operator/override/validate.go`), the release and nightly image
-   lists and their coverage test, the release BOM, the Makefile, and
-   `.goreleaser.yml`.
+4. `cmd/unbounded-operator/internal/components/centerpivot`: the operator
+   component.
+5. In the host agent: the machine-ID bind (`pkg/agent/goalstates`), and the
+   nspawn start that runs `ConfigureTridentACLAgent` (`cmd/agent/internal/nspawnops`).
+6. Lists that name centerpivot: the operator's registry, the override
+   allowlist, the release and nightly image lists and their coverage test, the
+   release BOM, the Makefile, and `.goreleaser.yml`.
 
 ## Build and test
 
 ```bash
-make centerpivot-manifests   # renders deploy/centerpivot; operatorcomponent's tests need it
-go test ./cmd/centerpivot/...
+make centerpivot-manifests   # renders deploy/centerpivot; operatorapi's and the operator component's tests need it
+go test ./cmd/centerpivot/... ./cmd/unbounded-operator/internal/components/centerpivot/...
 make centerpivot-build       # bin/centerpivot
 make image-centerpivot-local
 ```

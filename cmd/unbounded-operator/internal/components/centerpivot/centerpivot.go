@@ -1,11 +1,10 @@
 // Copyright (c) Microsoft Corporation.
 // SPDX-License-Identifier: Apache-2.0
 
-// Package operatorcomponent is centerpivot's component in the Unbounded
-// operator: it installs centerpivot while any Site enables it, and reports
-// held nodes in the Site's CenterPivotReady condition. It is one of the two
-// packages cmd/centerpivot exports; see ../AGENTS.md.
-package operatorcomponent
+// Package centerpivot installs centerpivot, which updates Azure Container Linux
+// nodes from Nebraska, while any Site enables it, and reports held nodes in the
+// CenterPivotReady condition.
+package centerpivot
 
 import (
 	"context"
@@ -14,7 +13,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
-	"strconv"
 	"strings"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -27,15 +25,14 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	unboundedv1alpha3 "github.com/Azure/unbounded/api/machina/v1alpha3"
-	"github.com/Azure/unbounded/cmd/centerpivot/internal/names"
+	"github.com/Azure/unbounded/cmd/centerpivot/operatorapi"
+	"github.com/Azure/unbounded/cmd/unbounded-operator/internal/component"
 	centerpivotmanifests "github.com/Azure/unbounded/deploy/centerpivot"
-	"github.com/Azure/unbounded/internal/operator/component"
 )
 
 const (
 	name                 = "centerpivot"
 	nodeInfoName         = "centerpivot-node-info"
-	nodePolicyName       = "centerpivot-node-restriction"
 	configHashAnnotation = "unbounded-cloud.io/centerpivot-config-hash"
 
 	// ReasonUpdatesHeld reports that no update of an app starts while a node
@@ -63,7 +60,7 @@ func EnabledFor(site *unboundedv1alpha3.Site) bool {
 // Plan applies the singleton while any Site enables it, and removes every
 // resource it owns otherwise.
 func (c Component) Plan(ctx context.Context, env *component.Env, sites []unboundedv1alpha3.Site) (*component.Plan, component.Result, error) {
-	var sources [][2]string
+	var sources []operatorapi.Source
 
 	for i := range sites {
 		if !EnabledFor(&sites[i]) {
@@ -72,22 +69,13 @@ func (c Component) Plan(ctx context.Context, env *component.Env, sites []unbound
 
 		spec := sites[i].Spec.Components.CenterPivot
 		for _, app := range spec.Apps {
-			source, err := allowedSource(spec.NebraskaURL, app.AppID)
-			if err != nil {
-				return nil, component.Result{}, err
-			}
-
-			if !slices.Contains(sources, source) {
-				sources = append(sources, source)
-			}
+			sources = append(sources, operatorapi.Source{NebraskaURL: spec.NebraskaURL, AppID: app.AppID})
 		}
 	}
 
 	if len(sources) == 0 {
 		return cleanupPlan(env.Namespace), component.Disabled("no Site enables centerpivot"), nil
 	}
-
-	slices.SortFunc(sources, func(a, b [2]string) int { return strings.Compare(a[0]+a[1], b[0]+b[1]) })
 
 	plan, err := c.installPlan(env, sources)
 	if err != nil {
@@ -102,7 +90,7 @@ func (c Component) Plan(ctx context.Context, env *component.Env, sites []unbound
 	return plan, result, nil
 }
 
-func (c Component) installPlan(env *component.Env, sources [][2]string) (*component.Plan, error) {
+func (c Component) installPlan(env *component.Env, sources []operatorapi.Source) (*component.Plan, error) {
 	var configHash string
 
 	image := env.Config.Image(name)
@@ -139,10 +127,9 @@ func (c Component) installPlan(env *component.Env, sources [][2]string) (*compon
 			if err := component.SetPodSpecImages(obj, image); err != nil {
 				return fmt.Errorf("set centerpivot-node-info image: %w", err)
 			}
-		case obj.GetKind() == "ValidatingAdmissionPolicy" && obj.GetName() == nodePolicyName:
-			variables := []any{map[string]any{"name": "allowedSources", "expression": sourcesExpression(sources)}}
-			if err := unstructured.SetNestedSlice(obj.Object, variables, "spec", "variables"); err != nil {
-				return fmt.Errorf("set the allowed Nebraska sources: %w", err)
+		case obj.GetKind() == "ValidatingAdmissionPolicy" && obj.GetName() == operatorapi.NodePolicyName:
+			if err := operatorapi.SetAllowedSources(obj, sources); err != nil {
+				return err
 			}
 		}
 
@@ -164,33 +151,6 @@ func (c Component) installPlan(env *component.Env, sources [][2]string) (*compon
 	}
 
 	return plan, nil
-}
-
-// allowedSource returns the JSON fragments that name a Site's Nebraska URL
-// and one of its app IDs in an update request, written as the service writes
-// them.
-func allowedSource(nebraskaURL, id string) ([2]string, error) {
-	server, err := json.Marshal(nebraskaURL)
-	if err != nil {
-		return [2]string{}, fmt.Errorf("encode Nebraska URL: %w", err)
-	}
-
-	appID, err := json.Marshal(id)
-	if err != nil {
-		return [2]string{}, fmt.Errorf("encode app ID: %w", err)
-	}
-
-	return [2]string{`"server":` + string(server), `"appId":` + string(appID)}, nil
-}
-
-// sourcesExpression returns the sources as a CEL list of string pairs.
-func sourcesExpression(sources [][2]string) string {
-	pairs := make([]string, 0, len(sources))
-	for _, source := range sources {
-		pairs = append(pairs, "["+strconv.Quote(source[0])+", "+strconv.Quote(source[1])+"]")
-	}
-
-	return "[" + strings.Join(pairs, ", ") + "]"
 }
 
 // heldResult reports the nodes held in Sites that enable centerpivot. A hold
@@ -220,9 +180,8 @@ func heldResult(ctx context.Context, env *component.Env, sites []unboundedv1alph
 			continue
 		}
 
-		if h, ok := holdOf(machine.Annotations); ok {
-			h.machine = machine.Name
-			holds = append(holds, h)
+		if h, ok := operatorapi.HoldOf(machine.Annotations); ok {
+			holds = append(holds, hold{Hold: h, machine: machine.Name})
 		}
 	}
 
@@ -232,8 +191,8 @@ func heldResult(ctx context.Context, env *component.Env, sites []unboundedv1alph
 
 	// App holds first, then by Machine.
 	slices.SortFunc(holds, func(a, b hold) int {
-		if (a.app == "") != (b.app == "") {
-			if a.app != "" {
+		if (a.App == "") != (b.App == "") {
+			if a.App != "" {
 				return -1
 			}
 
@@ -244,12 +203,12 @@ func heldResult(ctx context.Context, env *component.Env, sites []unboundedv1alph
 	})
 
 	first := holds[0]
-	clearHold := fmt.Sprintf("Remove its %s annotation to clear the hold", names.StateAnnotation)
+	clearHold := fmt.Sprintf("Remove its %s annotation to clear the hold", operatorapi.StateAnnotation)
 
-	if first.app != "" {
+	if first.App != "" {
 		return component.NotReady(ReasonUpdatesHeld, fmt.Sprintf(
 			"no update of app %s starts while Machine %s is held (%d held): %s. %s",
-			first.app, first.machine, len(holds), first.reason, clearHold,
+			first.App, first.machine, len(holds), first.Reason, clearHold,
 		)), nil
 	}
 
@@ -257,32 +216,14 @@ func heldResult(ctx context.Context, env *component.Env, sites []unboundedv1alph
 		Ready:  true,
 		Reason: component.ReasonReconciled,
 		Message: fmt.Sprintf("Machine %s isn't updated while it's held (%d held): %s. %s",
-			first.machine, len(holds), first.reason, clearHold),
+			first.machine, len(holds), first.Reason, clearHold),
 	}, nil
 }
 
-// hold is a held node: its Machine, why, and the app it stops, if any.
+// hold is a held node's Machine, and its hold.
 type hold struct {
-	machine, reason, app string
-}
-
-// holdOf returns the hold in a Machine's state annotation, if any.
-func holdOf(annotations map[string]string) (hold, bool) {
-	value, ok := annotations[names.StateAnnotation]
-	if !ok {
-		return hold{}, false
-	}
-
-	var state struct {
-		Phase   string `json:"phase"`
-		Reason  string `json:"reason"`
-		HeldApp string `json:"heldApp"`
-	}
-	if err := json.Unmarshal([]byte(value), &state); err != nil {
-		return hold{reason: "its state can't be read"}, true
-	}
-
-	return hold{reason: state.Reason, app: state.HeldApp}, state.Phase == "Held"
+	operatorapi.Hold
+	machine string
 }
 
 func cleanupPlan(namespace string) *component.Plan {
@@ -294,8 +235,8 @@ func cleanupPlan(namespace string) *component.Plan {
 		{kind: "Deployment", api: "apps/v1", name: name, namespace: namespace},
 		{kind: "DaemonSet", api: "apps/v1", name: nodeInfoName, namespace: namespace},
 		{kind: "ConfigMap", api: "v1", name: name, namespace: namespace},
-		{kind: "ValidatingAdmissionPolicyBinding", api: "admissionregistration.k8s.io/v1", name: nodePolicyName},
-		{kind: "ValidatingAdmissionPolicy", api: "admissionregistration.k8s.io/v1", name: nodePolicyName},
+		{kind: "ValidatingAdmissionPolicyBinding", api: "admissionregistration.k8s.io/v1", name: operatorapi.NodePolicyName},
+		{kind: "ValidatingAdmissionPolicy", api: "admissionregistration.k8s.io/v1", name: operatorapi.NodePolicyName},
 		{kind: "ValidatingAdmissionPolicyBinding", api: "admissionregistration.k8s.io/v1", name: "centerpivot-machine-restriction"},
 		{kind: "ValidatingAdmissionPolicy", api: "admissionregistration.k8s.io/v1", name: "centerpivot-machine-restriction"},
 		{kind: "ValidatingAdmissionPolicyBinding", api: "admissionregistration.k8s.io/v1", name: "centerpivot-node-info-restriction"},
@@ -337,12 +278,12 @@ func (Component) SetupWatches(b *builder.Builder, env *component.Env) {
 // held.
 func heldChanged() predicate.Predicate {
 	held := func(obj client.Object) string {
-		h, ok := holdOf(obj.GetAnnotations())
+		h, ok := operatorapi.HoldOf(obj.GetAnnotations())
 		if !ok {
 			return ""
 		}
 
-		return "held: " + h.app + ": " + h.reason
+		return "held: " + h.App + ": " + h.Reason
 	}
 
 	return predicate.Funcs{

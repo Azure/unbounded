@@ -1,9 +1,12 @@
 // Copyright (c) Microsoft Corporation.
 // SPDX-License-Identifier: Apache-2.0
 
-package operatorcomponent
+package operatorapi
 
 import (
+	"io/fs"
+	"os"
+	"strings"
 	"testing"
 
 	"github.com/google/cel-go/cel"
@@ -11,40 +14,60 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"sigs.k8s.io/yaml"
 
-	unboundedv1alpha3 "github.com/Azure/unbounded/api/machina/v1alpha3"
 	"github.com/Azure/unbounded/cmd/centerpivot/internal/contract"
 	"github.com/Azure/unbounded/cmd/centerpivot/internal/controller"
 	"github.com/Azure/unbounded/cmd/centerpivot/internal/names"
+	"github.com/Azure/unbounded/cmd/unbounded-operator/manifesttest"
+	centerpivotmanifests "github.com/Azure/unbounded/deploy/centerpivot"
 )
+
+// TestMain refuses to run this package's tests until the manifests they read
+// are rendered. See package manifesttest.
+func TestMain(m *testing.M) {
+	os.Exit(manifesttest.Main(m, manifesttest.CenterPivot))
+}
 
 const (
 	serviceUser  = "system:serviceaccount:unbounded-system:centerpivot"
 	nodeInfoUser = "system:serviceaccount:unbounded-system:centerpivot-node-info"
+	server       = "https://nebraska.example.com/v1/update"
+	otherServer  = "https://other.example.com/v1/update"
+	appID        = "11111111-2222-3333-4444-555555555555"
 	nvidiaAppID  = "22222222-2222-3333-4444-555555555555"
+	otherAppID   = "99999999-2222-3333-4444-555555555555"
 )
 
-func plannedPolicy(t *testing.T, name string) *unstructured.Unstructured {
+// renderedPolicy returns the rendered ValidatingAdmissionPolicy named name,
+// with the node policy's allowed sources set as the operator sets them for
+// two Sites: one with two apps, and one with another Nebraska.
+func renderedPolicy(t *testing.T, name string) *unstructured.Unstructured {
 	t.Helper()
 
-	other := site("core", true)
-	other.Spec.Components.CenterPivot.NebraskaURL = "https://other.example.com/v1/update"
-	other.Spec.Components.CenterPivot.Apps = []unboundedv1alpha3.CenterPivotApp{{Name: "acl", AppID: "99999999-2222-3333-4444-555555555555"}}
-
-	edge := site("edge", true)
-	edge.Spec.Components.CenterPivot.Apps = append(edge.Spec.Components.CenterPivot.Apps,
-		unboundedv1alpha3.CenterPivotApp{Name: "acl-nvidia", AppID: nvidiaAppID})
-
-	plan, _, err := (Component{}).Plan(t.Context(), testEnv(t), []unboundedv1alpha3.Site{edge, other})
+	data, err := fs.ReadFile(centerpivotmanifests.Manifests, "05-admission.yaml")
 	require.NoError(t, err)
 
-	for _, op := range plan.Operations {
-		if op.Object.GetKind() == "ValidatingAdmissionPolicy" && op.Object.GetName() == name {
-			return op.Object
+	for _, document := range strings.Split(string(data), "\n---") {
+		policy := &unstructured.Unstructured{}
+		require.NoError(t, yaml.Unmarshal([]byte(document), &policy.Object))
+
+		if policy.GetKind() != "ValidatingAdmissionPolicy" || policy.GetName() != name {
+			continue
 		}
+
+		if name == NodePolicyName {
+			require.NoError(t, SetAllowedSources(policy, []Source{
+				{NebraskaURL: server, AppID: appID},
+				{NebraskaURL: server, AppID: nvidiaAppID},
+				{NebraskaURL: otherServer, AppID: otherAppID},
+			}))
+		}
+
+		return policy
 	}
 
-	t.Fatalf("plan has no policy %s", name)
+	t.Fatalf("no rendered policy %s", name)
 
 	return nil
 }
@@ -130,6 +153,7 @@ func updating(effect string) map[string]any {
 	return map[string]any{"key": names.UpdatingTaint, "effect": effect}
 }
 
+// request returns a stage request as centerpivot writes it.
 func request(t *testing.T, server, appID string) string {
 	t.Helper()
 
@@ -143,7 +167,7 @@ func request(t *testing.T, server, appID string) string {
 func TestNodePolicy(t *testing.T) {
 	t.Parallel()
 
-	policy := plannedPolicy(t, nodePolicyName)
+	policy := renderedPolicy(t, NodePolicyName)
 	gpu := map[string]any{"key": "gpu", "effect": "NoSchedule"}
 	info := map[string]any{names.AgentInfoAnnotation: "{}"}
 
@@ -166,11 +190,11 @@ func TestNodePolicy(t *testing.T) {
 		{name: "a request for the Site's other app", before: node(info), after: node(withRequest(request(t, server, nvidiaAppID))), wantAdmitted: true},
 		{
 			name:   "a request to the other enabled Site's Nebraska",
-			before: node(info), after: node(withRequest(request(t, "https://other.example.com/v1/update", "99999999-2222-3333-4444-555555555555"))),
+			before: node(info), after: node(withRequest(request(t, otherServer, otherAppID))),
 			wantAdmitted: true,
 		},
 		{name: "a request to another Nebraska", before: node(info), after: node(withRequest(request(t, "https://evil.example.com/v1/update", appID)))},
-		{name: "a request mixing two Sites' Nebraska", before: node(info), after: node(withRequest(request(t, server, "99999999-2222-3333-4444-555555555555")))},
+		{name: "a request mixing two Sites' Nebraska", before: node(info), after: node(withRequest(request(t, server, otherAppID)))},
 		{name: "a request to a lookalike URL", before: node(info), after: node(withRequest(request(t, server+".evil.example.com", appID)))},
 		{name: "another annotation", before: node(info), after: node(map[string]any{names.AgentInfoAnnotation: "forged"})},
 		{
@@ -200,7 +224,7 @@ func TestNodePolicy(t *testing.T) {
 func TestMachinePolicy(t *testing.T) {
 	t.Parallel()
 
-	policy := plannedPolicy(t, "centerpivot-machine-restriction")
+	policy := renderedPolicy(t, "centerpivot-machine-restriction")
 
 	machine := func(annotations map[string]any, image string) map[string]any {
 		return map[string]any{
@@ -210,7 +234,7 @@ func TestMachinePolicy(t *testing.T) {
 	}
 	before := machine(map[string]any{"owner": "machina"}, "acl")
 
-	assert.True(t, admits(t, policy, serviceUser, "", before, machine(map[string]any{"owner": "machina", names.StateAnnotation: "{}"}, "acl")))
+	assert.True(t, admits(t, policy, serviceUser, "", before, machine(map[string]any{"owner": "machina", StateAnnotation: "{}"}, "acl")))
 	assert.False(t, admits(t, policy, serviceUser, "", before, machine(map[string]any{"owner": "centerpivot"}, "acl")))
 	assert.False(t, admits(t, policy, serviceUser, "", before, machine(map[string]any{"owner": "machina"}, "ubuntu")))
 }
@@ -218,7 +242,7 @@ func TestMachinePolicy(t *testing.T) {
 func TestNodeInfoPolicy(t *testing.T) {
 	t.Parallel()
 
-	policy := plannedPolicy(t, "centerpivot-node-info-restriction")
+	policy := renderedPolicy(t, "centerpivot-node-info-restriction")
 	before := node(map[string]any{"other": "x"})
 
 	withInfo := node(map[string]any{"other": "x", names.AgentInfoAnnotation: "{}"})

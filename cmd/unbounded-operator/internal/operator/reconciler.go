@@ -28,8 +28,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	unboundedv1alpha3 "github.com/Azure/unbounded/api/machina/v1alpha3"
-	"github.com/Azure/unbounded/cmd/centerpivot/operatorcomponent"
 	"github.com/Azure/unbounded/cmd/unbounded-operator/internal/component"
+	"github.com/Azure/unbounded/cmd/unbounded-operator/internal/components/centerpivot"
 	"github.com/Azure/unbounded/cmd/unbounded-operator/internal/components/gantry"
 	"github.com/Azure/unbounded/cmd/unbounded-operator/internal/components/machina"
 	"github.com/Azure/unbounded/cmd/unbounded-operator/internal/components/metalman"
@@ -100,7 +100,7 @@ func DefaultRegistry() *component.Registry {
 			gantry.New(),
 			tokenrefresher.New(),
 			racer.New(),
-			operatorcomponent.New(),
+			centerpivot.New(),
 			metalman.NewBootstrap(),
 		},
 		Site: []component.SiteComponent{

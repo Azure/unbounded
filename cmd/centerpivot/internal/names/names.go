@@ -57,13 +57,6 @@ const (
 	AgentFinalizeTimeout = 10 * time.Minute
 )
 
-// Where a pod on an ACL node finds the host's files.
-const (
-	// HostMachineIDPath is where Unbounded's host agent binds the host's
-	// /etc/machine-id, read-only, in the node's nspawn machine. The machine
-	// has its own /etc/machine-id.
-	HostMachineIDPath = "/run/unbounded/host/machine-id"
-	// HostOSReleasePath is where systemd-nspawn binds the host's os-release
-	// in every machine.
-	HostOSReleasePath = "/run/host/os-release"
-)
+// HostOSReleasePath is where systemd-nspawn binds the host's os-release in
+// every machine, so a pod on an ACL node can read the host's version.
+const HostOSReleasePath = "/run/host/os-release"

@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // SPDX-License-Identifier: Apache-2.0
 
-package operatorcomponent
+package centerpivot
 
 import (
 	"slices"
@@ -17,9 +17,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	unboundedv1alpha3 "github.com/Azure/unbounded/api/machina/v1alpha3"
-	"github.com/Azure/unbounded/cmd/centerpivot/internal/controller"
-	"github.com/Azure/unbounded/cmd/centerpivot/internal/names"
-	"github.com/Azure/unbounded/internal/operator/component"
+	"github.com/Azure/unbounded/cmd/centerpivot/operatorapi"
+	"github.com/Azure/unbounded/cmd/unbounded-operator/internal/component"
 )
 
 const (
@@ -125,29 +124,45 @@ func TestPlanRemovesEverythingWhenNoSiteEnablesIt(t *testing.T) {
 func TestPlanReportsHolds(t *testing.T) {
 	t.Parallel()
 
+	// centerpivot writes these states; operatorapi's tests check that
+	// HoldOf reads them as centerpivot does.
 	tests := []struct {
 		name      string
-		state     controller.State
+		state     string
 		site      string
 		wantReady bool
 		want      []string
 	}{
 		{
 			name:  "a hold on the app",
-			state: controller.State{Phase: controller.PhaseHeld, Reason: "the node didn't boot 3.0.20261106", HeldApp: "acl-app"},
+			state: `{"phase":"Held","heldApp":"acl-app","reason":"the node didn't boot 3.0.20261106"}`,
 			site:  "edge",
 			want:  []string{"no update of app acl-app starts", "acl-1", "didn't boot"},
 		},
 		{
 			name:      "a hold on the node only",
-			state:     controller.State{Phase: controller.PhaseHeld, Reason: "3 attempts failed"},
+			state:     `{"phase":"Held","reason":"3 attempts failed"}`,
 			site:      "edge",
 			wantReady: true,
 			want:      []string{"Machine acl-1 isn't updated", "3 attempts failed"},
 		},
 		{
+			name:      "a state that can't be read",
+			state:     `{`,
+			site:      "edge",
+			wantReady: true,
+			want:      []string{"Machine acl-1 isn't updated", "its state can't be read"},
+		},
+		{
+			name:      "an update in progress",
+			state:     `{"phase":"Draining"}`,
+			site:      "edge",
+			wantReady: true,
+			want:      []string{"component reconciled"},
+		},
+		{
 			name:      "a hold in a Site without centerpivot",
-			state:     controller.State{Phase: controller.PhaseHeld, Reason: "the node didn't boot", HeldApp: "acl-app"},
+			state:     `{"phase":"Held","heldApp":"acl-app","reason":"the node didn't boot"}`,
 			site:      "core",
 			wantReady: true,
 			want:      []string{"component reconciled"},
@@ -157,13 +172,10 @@ func TestPlanReportsHolds(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			state, err := tt.state.Marshal()
-			require.NoError(t, err)
-
 			machine := &unboundedv1alpha3.Machine{ObjectMeta: metav1.ObjectMeta{
 				Name:        "acl-1",
 				Labels:      map[string]string{unboundedv1alpha3.MachineSiteLabelKey: tt.site},
-				Annotations: map[string]string{names.StateAnnotation: state},
+				Annotations: map[string]string{operatorapi.StateAnnotation: tt.state},
 			}}
 
 			_, result, err := (Component{}).Plan(t.Context(), testEnv(t, machine), []unboundedv1alpha3.Site{site("edge", true), site("core", false)})
@@ -179,4 +191,38 @@ func TestPlanReportsHolds(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestPlanAllowsTheEnabledSitesSources checks that the node policy lets update
+// requests name the Nebraska URL and apps of each Site that enables
+// centerpivot, and of no other Site.
+func TestPlanAllowsTheEnabledSitesSources(t *testing.T) {
+	t.Parallel()
+
+	edge := site("edge", true)
+	edge.Spec.Components.CenterPivot.Apps = append(edge.Spec.Components.CenterPivot.Apps,
+		unboundedv1alpha3.CenterPivotApp{Name: "acl-nvidia", AppID: "22222222-2222-3333-4444-555555555555"})
+
+	core := site("core", false)
+	core.Spec.Components.CenterPivot.NebraskaURL = "https://core.example.com/v1/update"
+
+	plan, _, err := (Component{}).Plan(t.Context(), testEnv(t), []unboundedv1alpha3.Site{edge, core})
+	require.NoError(t, err)
+
+	var policy *unstructured.Unstructured
+
+	for _, op := range plan.Operations {
+		if op.Object.GetKind() == "ValidatingAdmissionPolicy" && op.Object.GetName() == operatorapi.NodePolicyName {
+			policy = op.Object
+		}
+	}
+
+	require.NotNil(t, policy)
+
+	want := policy.DeepCopy()
+	require.NoError(t, operatorapi.SetAllowedSources(want, []operatorapi.Source{
+		{NebraskaURL: server, AppID: appID},
+		{NebraskaURL: server, AppID: "22222222-2222-3333-4444-555555555555"},
+	}))
+	assert.Equal(t, want.Object, policy.Object)
 }

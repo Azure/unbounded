@@ -2,10 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Package hostagent is the part of centerpivot that runs in Unbounded's host
-// agent, on Azure Container Linux hosts. It binds the host's machine ID into
-// the node's nspawn machine, and configures trident-acl-agent, which performs
-// the A/B updates centerpivot asks for. The agent binary links it, so it stays
-// small. See ../AGENTS.md.
+// agent, on Azure Container Linux hosts. It configures trident-acl-agent, which
+// performs the A/B updates centerpivot asks for. The agent binary links it, so
+// it stays small.
 package hostagent
 
 import (
@@ -26,7 +25,6 @@ import (
 	"github.com/Azure/unbounded/cmd/centerpivot/internal/names"
 	"github.com/Azure/unbounded/internal/executil"
 	"github.com/Azure/unbounded/internal/fsutil"
-	"github.com/Azure/unbounded/pkg/agent/config"
 	"github.com/Azure/unbounded/pkg/agent/goalstates"
 	"github.com/Azure/unbounded/pkg/agent/phases"
 )
@@ -46,23 +44,6 @@ const (
 	// certificate.
 	kubeletClientCertPath = kubeletPKIDir + "/kubelet-client-current.pem"
 )
-
-// HostMounts returns the host paths centerpivot needs bound into this host's
-// nspawn machines: on Azure Container Linux, the host's /etc/machine-id,
-// read-only, from which centerpivot's node-info DaemonSet works out the host's
-// Nebraska instance ID. The machine has its own /etc/machine-id, and
-// systemd-nspawn already binds the host's os-release at /run/host/os-release.
-func HostMounts() []config.AdditionalHostMount {
-	return hostMounts(goalstates.HostIsAzureContainerLinux())
-}
-
-func hostMounts(isACL bool) []config.AdditionalHostMount {
-	if !isACL {
-		return nil
-	}
-
-	return []config.AdditionalHostMount{{Source: "/etc/machine-id", Target: names.HostMachineIDPath, ReadOnly: true}}
-}
 
 // tridentACLAgentHost is trident-acl-agent's configuration on an Azure
 // Container Linux host: a systemd drop-in and the kubeconfig it names.

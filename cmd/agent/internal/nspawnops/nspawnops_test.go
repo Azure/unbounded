@@ -6,6 +6,7 @@ package nspawnops
 import (
 	"errors"
 	"log/slog"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -77,4 +78,14 @@ func TestFailedResolveIsNotCached(t *testing.T) {
 
 	_, err = o.goalState("kube1")
 	require.NoError(t, err)
+}
+
+// TestStartNodeConfiguresTridentACLAgentLast checks that trident-acl-agent is
+// configured once kubelet runs in the slot it starts, so the agent reads that
+// slot's kubelet certificate.
+func TestStartNodeConfiguresTridentACLAgentLast(t *testing.T) {
+	name := StartNode(quiet(), &goalstates.NodeStart{MachineName: goalstates.NSpawnMachineKube1}).Name()
+
+	require.Contains(t, name, "start-kubelet")
+	require.True(t, strings.HasSuffix(name, ", configure-trident-acl-agent)"), name)
 }

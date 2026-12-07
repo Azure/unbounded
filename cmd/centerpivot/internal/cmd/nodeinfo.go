@@ -16,6 +16,7 @@ import (
 
 	"github.com/Azure/unbounded/cmd/centerpivot/internal/names"
 	"github.com/Azure/unbounded/cmd/centerpivot/internal/nodeinfo"
+	"github.com/Azure/unbounded/pkg/agent/goalstates"
 )
 
 func nodeInfoCommand() *cobra.Command {
@@ -47,7 +48,7 @@ func nodeInfoCommand() *cobra.Command {
 	}
 
 	cmd.Flags().StringVar(&publisher.NodeName, "node-name", os.Getenv("NODE_NAME"), "The node's name")
-	cmd.Flags().StringVar(&publisher.MachineIDPath, "machine-id-path", names.HostMachineIDPath,
+	cmd.Flags().StringVar(&publisher.MachineIDPath, "machine-id-path", goalstates.HostMachineIDPath,
 		"The host's /etc/machine-id, as the node sees it")
 	cmd.Flags().StringVar(&publisher.OSReleasePath, "os-release-path", names.HostOSReleasePath,
 		"The host's os-release, as the node sees it")
