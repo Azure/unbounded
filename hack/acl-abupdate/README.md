@@ -228,7 +228,7 @@ A failed `up` writes its diagnostics to `runs/<time>-up/`.
 
 | Variable | Default | |
 |---|---|---|
-| `CP_E2E_STATE_DIR` | `.vm/centerpivot-e2e` | The VMs, the kubeconfig, the build, the CA, and the runs |
+| `CP_E2E_STATE_DIR` | `.vm/centerpivot-e2e` | The VMs, the kubeconfig, the build, the CA, and the runs. `up` uses it only if it's new or empty but for `runs/`, and `down` removes only what `up` made there |
 | `CP_E2E_VM_MEMORY` | `4096` | Each VM's memory, in MiB |
 | `CP_E2E_SSH_PORT` | `2240` | VM *n*'s SSH is forwarded from this port plus *n* |
 | `CP_E2E_FRONT_PORT` | `8443` | The harness's HTTPS port, on the bridge |

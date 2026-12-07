@@ -753,10 +753,29 @@ def check_prerequisites() -> None:
         die(f"set {', '.join(unset)}; README.md explains them")
 
 
+def unclaimed(state: Path) -> str:
+    """Why up can't make an environment in state: it has one already, or holds files up didn't make.
+    "" if it can: state is new, or holds only the artifacts of earlier runs."""
+    if (state / STATE_FILE.name).exists():
+        return f"{state} has an environment already; `down` it first"
+    others = sorted(path.name for path in state.iterdir() if path.name != RUNS.name) if state.is_dir() else []
+    if others:
+        return (f"{state} holds {', '.join(others[:5])}, which up didn't make; set CP_E2E_STATE_DIR to a new or "
+                "empty directory")
+    return ""
+
+
+def made_by_up(state: Path, vms: int) -> list[Path]:
+    """What up makes in state, which down removes, the record last. The runs' artifacts stay."""
+    return [state / KUBECONFIG.name, state / BUILD.name, state / TLS_DIR.name, state / "cluster",
+            *(state / f"vm{number}" for number in range(1, vms + 1)), state / STATE_FILE.name]
+
+
 def cmd_up(_: argparse.Namespace) -> None:
     check_prerequisites()
-    if STATE_FILE.exists():
-        die(f"{STATE} has an environment already; `down` it first")
+    problem = unclaimed(STATE)
+    if problem:
+        die(problem)
     STATE.mkdir(parents=True, exist_ok=True)
     spec = cluster.ClusterSpec(user=getpass.getuser(), node_image=KIND_NODE_IMAGE)
     # Written first, so down can remove what a failed up made.
@@ -800,21 +819,22 @@ def up(e2e: E2E) -> None:
 
 
 def cmd_down(_: argparse.Namespace) -> None:
-    if not STATE.is_dir():
-        log(f"there's nothing in {STATE}")
+    # up records the environment first, so without the record there's nothing of up's to remove, and the
+    # directory may well be someone else's.
+    if not STATE_FILE.is_file():
+        log(f"there's no environment in {STATE}; nothing removed")
         return
-    spec = cluster.ClusterSpec.from_dict(json.loads(STATE_FILE.read_text())["cluster"]) if STATE_FILE.is_file() \
-        else cluster.ClusterSpec(user=getpass.getuser())
+    spec = cluster.ClusterSpec.from_dict(json.loads(STATE_FILE.read_text())["cluster"])
     e2e = E2E(spec, {})
     for vm in e2e.vms:
         if vm.state_dir.is_dir():
             vm.abupdate("down", check=False, timeout=300)
     e2e.nebraska.stop()
     failures = e2e.cluster.delete()
-    for path in STATE.iterdir():
-        if path.is_dir() and path.name != "runs":
+    for path in made_by_up(STATE, spec.vms):
+        if path.is_dir() and not path.is_symlink():
             shutil.rmtree(path)
-        elif not path.is_dir():
+        elif path.exists() or path.is_symlink():
             path.unlink()
     for failure in failures:
         log(f"warning: {failure}")
@@ -1233,6 +1253,10 @@ def cmd_run(args: argparse.Namespace) -> None:
 
 
 def cmd_test(args: argparse.Namespace) -> None:
+    # Checked before the teardown below can run: an environment this run didn't make stays.
+    problem = unclaimed(STATE)
+    if problem:
+        die(problem)
     try:
         cmd_up(args)
         code = run_scenarios(list(SCENARIOS))

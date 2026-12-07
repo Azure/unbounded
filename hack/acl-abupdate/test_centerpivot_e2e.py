@@ -8,11 +8,14 @@
 
 from __future__ import annotations
 
+import argparse
 import base64
 import json
 import subprocess
 import sys
+import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -204,6 +207,72 @@ class CommandTest(unittest.TestCase):
         vm = e2e.VM(2, e2e.cluster.ClusterSpec(user="tester"))
         self.assertEqual((vm.name, vm.address, vm.ssh_port), ("acl-e2e-2", "192.168.114.11", e2e.SSH_PORT + 2))
         self.assertEqual(vm.state_dir, e2e.STATE / "vm2")
+
+
+class StateDirTest(unittest.TestCase):
+    """up claims only a directory it can call its own, and down and test remove only what up made."""
+
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.state = Path(directory.name)
+        for name, path in {"STATE": self.state, "STATE_FILE": self.state / "e2e.json", "RUNS": self.state / "runs"}.items():
+            patcher = unittest.mock.patch.object(e2e, name, path)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_unclaimed(self) -> None:
+        self.assertEqual(e2e.unclaimed(self.state / "new"), "")
+        self.assertEqual(e2e.unclaimed(self.state), "")
+        (self.state / "runs").mkdir()
+        self.assertEqual(e2e.unclaimed(self.state), "", "an earlier run's artifacts")
+        (self.state / "notes.txt").write_text("mine\n")
+        self.assertIn("holds notes.txt, which up didn't make", e2e.unclaimed(self.state))
+        (self.state / "e2e.json").write_text("{}\n")
+        self.assertIn("has an environment already", e2e.unclaimed(self.state))
+
+    def test_made_by_up(self) -> None:
+        names = [path.name for path in e2e.made_by_up(self.state, 2)]
+        self.assertEqual(names, ["kubeconfig", "build", "tls", "cluster", "vm1", "vm2", "e2e.json"])
+        self.assertNotIn("runs", names)
+
+    def test_down_leaves_a_directory_without_an_environment(self) -> None:
+        (self.state / "notes.txt").write_text("mine\n")
+        (self.state / "build").mkdir()
+        e2e.cmd_down(argparse.Namespace())
+        self.assertTrue((self.state / "notes.txt").is_file())
+        self.assertTrue((self.state / "build").is_dir(), "without the record, nothing is up's to remove")
+
+    def test_down_removes_only_what_up_made(self) -> None:
+        (self.state / "e2e.json").write_text(json.dumps({"cluster": e2e.cluster.ClusterSpec(user="tester").to_dict()}))
+        for name in ("build", "tls", "runs"):
+            (self.state / name).mkdir()
+        (self.state / "kubeconfig").write_text("apiVersion: v1\n")
+        (self.state / "notes.txt").write_text("mine\n")
+        environment = unittest.mock.MagicMock()
+        environment.vms = []
+        environment.cluster.delete.return_value = []
+        with unittest.mock.patch.object(e2e, "E2E", return_value=environment):
+            e2e.cmd_down(argparse.Namespace())
+        self.assertEqual(sorted(path.name for path in self.state.iterdir()), ["notes.txt", "runs"])
+
+    def test_test_leaves_an_environment_it_didnt_make(self) -> None:
+        (self.state / "e2e.json").write_text("{}\n")
+        with unittest.mock.patch.object(e2e, "cmd_up") as up, unittest.mock.patch.object(e2e, "cmd_down") as down:
+            with self.assertRaises(SystemExit):
+                e2e.cmd_test(argparse.Namespace(keep=False))
+        up.assert_not_called()
+        down.assert_not_called()
+        self.assertTrue((self.state / "e2e.json").is_file())
+
+    def test_test_removes_the_environment_it_made(self) -> None:
+        with unittest.mock.patch.object(e2e, "cmd_up") as up, unittest.mock.patch.object(e2e, "cmd_down") as down, \
+                unittest.mock.patch.object(e2e, "run_scenarios", return_value=0):
+            with self.assertRaises(SystemExit) as exited:
+                e2e.cmd_test(argparse.Namespace(keep=False))
+        self.assertEqual(exited.exception.code, 0)
+        up.assert_called_once()
+        down.assert_called_once()
 
 
 class NebraskaPayloadTest(unittest.TestCase):
