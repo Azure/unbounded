@@ -520,11 +520,17 @@ fn pure_rules() {
     const { assert!(HELPER_ATTEMPTS < HELPER_MIN_ATTEMPTS) };
     // Handoff targets skip this node, its predecessors and unchanged sets.
     assert!(handoff_targets(&[1, 2, 3], &[2, 1, 3], 0).is_empty());
-    assert_eq!(handoff_targets(&[1, 2, 3], &[9, 1, 2], 0), [1, 2, 3]);
-    assert_eq!(handoff_targets(&[1, 2, 3], &[9, 1, 2], 1), [2, 3]);
-    assert_eq!(handoff_targets(&[1, 2, 3], &[2, 3, 4], 2), [1]);
-    assert_eq!(handoff_targets(&[1], &[1, 2], 1), Vec::<i32>::new());
-    assert_eq!(handoff_targets::<i32>(&[], &[1], 0), Vec::<i32>::new());
+    assert_eq!(
+        handoff_targets(&[1, 2, 3], &[9, 1, 2], 0).as_slice(),
+        [1, 2, 3]
+    );
+    assert_eq!(
+        handoff_targets(&[1, 2, 3], &[9, 1, 2], 1).as_slice(),
+        [2, 3]
+    );
+    assert_eq!(handoff_targets(&[1, 2, 3], &[2, 3, 4], 2).as_slice(), [1]);
+    assert!(handoff_targets(&[1], &[1, 2], 1).is_empty());
+    assert!(handoff_targets::<i32>(&[], &[1], 0).is_empty());
     // Predecessors that held the same rank.
     for (previous, current, rank, bits) in [
         (&[1, 2, 3][..], &[1, 2, 3][..], 2, 0b11),
@@ -698,7 +704,7 @@ fn target_rules() {
         assert_eq!(*merge_handoff(previous, lineage), *merged);
     }
     let handoff = merge_handoff(&["p1", "p2"], &["l1", "d3"]);
-    assert_eq!(handoff, ["l1", "d3", "p1"]);
+    assert_eq!(handoff.as_slice(), ["l1", "d3", "p1"]);
     for (handoff, granted, prefix) in [
         (&["s", "l", "p"][..], &["s", "l"][..], 2),
         (&["p", "l"], &["l"], 0),
@@ -744,28 +750,37 @@ fn target_rules() {
     let forward: Vec<_> = (0..7).map(Some).collect();
     let reverse: Vec<_> = (0..7).rev().map(Some).collect();
     assert_eq!(
-        demoted_targets(&since, &demoted[..7], &forward, 0, None),
+        demoted_targets(&since, &demoted[..7], &forward, 0, None).as_slice(),
         [3, 4, 5]
     );
     let targets = demoted_targets(&since, &demoted[..7], &reverse, 0, None);
     assert_eq!(*targets, demoted[..MAX_LINEAGE]);
     assert_eq!(*merge_handoff(&[90, 91], &targets), *targets);
-    assert_eq!(merge_handoff(&[90, 91], &[3]), [3, 90, 91]);
-    assert_eq!(merge_handoff(&[90, 91], &[3, 4, 5, 6]), [3, 4, 5, 6]);
+    assert_eq!(merge_handoff(&[90, 91], &[3]).as_slice(), [3, 90, 91]);
+    assert_eq!(
+        merge_handoff(&[90, 91], &[3, 4, 5, 6]).as_slice(),
+        [3, 4, 5, 6]
+    );
     // Unknown ages (the chain's start, 5) qualify in rank order when this owner arrived later,
     // within `MAX_LINEAGE`; a known arrival keeps the arrival rule; the chain start must match;
     // an owner as old as the chain displaced no one.
     let since = [Some(8), Some(5), Some(5)];
     let start = [Some(5); 9];
     let mixed = [Some(6), Some(6), Some(6), Some(5), Some(5)];
-    assert_eq!(demoted_targets(&since, &demoted, &start, 0, None), [3]);
+    assert_eq!(
+        demoted_targets(&since, &demoted, &start, 0, None).as_slice(),
+        [3]
+    );
     let targets = demoted_targets(&since, &demoted, &start, 0, Some(5));
     assert_eq!(*targets, demoted[..MAX_LINEAGE]);
     assert_eq!(
-        demoted_targets(&since, &demoted[..5], &mixed, 0, Some(5)),
+        demoted_targets(&since, &demoted[..5], &mixed, 0, Some(5)).as_slice(),
         [3, 6, 7]
     );
-    assert_eq!(demoted_targets(&since, &demoted, &start, 0, Some(4)), [3]);
+    assert_eq!(
+        demoted_targets(&since, &demoted, &start, 0, Some(4)).as_slice(),
+        [3]
+    );
     assert!(demoted_targets(&[Some(5); 3], &demoted, &start, 0, Some(5)).is_empty());
     assert!(demoted_targets(&since, &demoted, &start, 1, Some(5)).is_empty());
 }
@@ -1356,7 +1371,7 @@ const UNAVAILABLE: Event<'static> = Event::Reply(Reply::Failed {
 fn script(f: &mut Fill, b: &mut AcquisitionBudget, events: &[Event<'_>]) -> String {
     let mut s = String::new();
     for event in events {
-        let (action, e) = f.on(*event, b, Instant::now());
+        let (action, e) = f.on(event.clone(), b, Instant::now());
         write!(s, "{action:?}").unwrap();
         if let Some(outcome) = e.outcome {
             write!(s, " outcome={outcome:?}").unwrap();
@@ -1875,7 +1890,7 @@ fn reader_done(replies: &[Event<'static>]) -> Action {
             Action::Probe(_) => {}
             other => panic!("unexpected {other:?}"),
         }
-        let reply = replies[i.min(replies.len() - 1)];
+        let reply = replies[i.min(replies.len() - 1)].clone();
         action = f.on(reply, &mut b, Instant::now()).0;
     }
     panic!("fill never finished");
@@ -1918,10 +1933,10 @@ fn owners_that_only_shed_are_overloaded_not_unavailable() {
     // Every owner shed or had a full flight, or a relay refused for load, mixed with local
     // refusals: busy.
     for replies in [
-        &[shed][..],
-        &[relay],
-        &[full],
-        &[shed, LOCAL_BUSY, relay, full],
+        &[shed.clone()][..],
+        &[relay.clone()],
+        &[full.clone()],
+        &[shed.clone(), LOCAL_BUSY, relay.clone(), full.clone()],
     ] {
         assert_eq!(
             format!("{:?}", reader_done(replies)),
@@ -1931,8 +1946,8 @@ fn owners_that_only_shed_are_overloaded_not_unavailable() {
     }
     // Any other evidence still wins.
     for replies in [
-        &[shed, UNAVAILABLE][..],
-        &[Event::Reply(Reply::TimedOut), shed],
+        &[shed.clone(), UNAVAILABLE][..],
+        &[Event::Reply(Reply::TimedOut), shed.clone()],
     ] {
         assert_eq!(
             format!("{:?}", reader_done(replies)),

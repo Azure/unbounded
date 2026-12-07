@@ -82,7 +82,7 @@ use racer_core::read::acquisition::{
 };
 use racer_core::read::effect::EffectIds;
 use racer_core::read::walk::{
-    Features, FillConfig, HedgeEnd, List, MAX_HANDOFF, Mode as WalkMode, NOT_MEMBER, Notes,
+    ArrayVec, Features, FillConfig, HedgeEnd, MAX_HANDOFF, Mode as WalkMode, NOT_MEMBER, Notes,
     Outcome as WalkOutcome, Probe, Rank0Note, Ranked, RemainingEnd, RemainingWalk,
     Reply as FillReply, RouteMode, SilenceNote,
 };
@@ -172,7 +172,7 @@ impl Acquisition {
 }
 
 /// The owners of `candidates` as member positions.
-fn positions(candidates: &Candidates) -> List<u32, MAX_HANDOFF> {
+fn positions(candidates: &Candidates) -> ArrayVec<u32, MAX_HANDOFF> {
     candidates
         .ordered
         .iter()
@@ -182,6 +182,7 @@ fn positions(candidates: &Candidates) -> List<u32, MAX_HANDOFF> {
                 .position(node)
                 .map_or(NOT_MEMBER, |p| p as u32)
         })
+        .take(MAX_HANDOFF)
         .collect()
 }
 
@@ -1400,7 +1401,7 @@ impl CandidatePolicy {
                     .await?;
                 // Previous owners that are no longer members are not asked.
                 let current = a.candidates();
-                let owners: List<u32, MAX_HANDOFF> = previous
+                let owners: ArrayVec<u32, MAX_HANDOFF> = previous
                     .ordered
                     .iter()
                     .map(|node| {
@@ -1409,6 +1410,7 @@ impl CandidatePolicy {
                             .position(node)
                             .map_or(NOT_MEMBER, |p| p as u32)
                     })
+                    .take(MAX_HANDOFF)
                     .collect();
                 return Ok(RankAnswer {
                     ranked: Ranked {
@@ -1462,7 +1464,7 @@ impl CandidatePolicy {
                         continue;
                     };
                     let index = ranked.demoted.len();
-                    if ranked.demoted.push(p as u32) {
+                    if ranked.demoted.try_push(p as u32).is_ok() {
                         ranked.demoted_since[index] = membership.since(node);
                     }
                 }

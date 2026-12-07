@@ -8,6 +8,7 @@ use crate::read::{
     Error, OperationKind, ProbeOutcome, ResponseKind, Result, Source, VisitOrder, classify,
     origin_miss_error, unusable_copy,
 };
+pub use arrayvec::ArrayVec;
 use std::time::{Duration, Instant};
 
 /// Whether a probe may start acquisition at its destination.
@@ -152,72 +153,6 @@ pub fn shared_share_short(
 /// under it. Peers keep a superseded membership for 30 s.
 pub const PREVIOUS_MEMBERSHIP_WITHIN: Duration = Duration::from_secs(10);
 
-/// A short fixed-capacity list, so target lists never allocate.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct List<T, const N: usize> {
-    items: [T; N],
-    len: u8,
-}
-
-impl<T: Copy + Default, const N: usize> Default for List<T, N> {
-    fn default() -> Self {
-        Self {
-            items: [T::default(); N],
-            len: 0,
-        }
-    }
-}
-
-impl<T: Copy + Default, const N: usize> List<T, N> {
-    /// The first `N` of `items`.
-    pub fn from_slice(items: &[T]) -> Self {
-        items.iter().copied().collect()
-    }
-
-    /// Append `item`; `false` when the list is full.
-    pub fn push(&mut self, item: T) -> bool {
-        let len = usize::from(self.len);
-        if len >= N {
-            return false;
-        }
-        self.items[len] = item;
-        self.len += 1;
-        true
-    }
-}
-
-impl<T, const N: usize> std::ops::Deref for List<T, N> {
-    type Target = [T];
-
-    fn deref(&self) -> &[T] {
-        &self.items[..usize::from(self.len)]
-    }
-}
-
-impl<T: Copy + Default, const N: usize> FromIterator<T> for List<T, N> {
-    fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
-        let mut list = Self::default();
-        for item in iter {
-            if !list.push(item) {
-                break;
-            }
-        }
-        list
-    }
-}
-
-impl<T: PartialEq, const N: usize, const K: usize> PartialEq<[T; K]> for List<T, N> {
-    fn eq(&self, other: &[T; K]) -> bool {
-        **self == other[..]
-    }
-}
-
-impl<T: PartialEq, const N: usize> PartialEq<Vec<T>> for List<T, N> {
-    fn eq(&self, other: &Vec<T>) -> bool {
-        **self == other[..]
-    }
-}
-
 /// Predecessors an owner at `rank` may ask under the previous membership: bit `c` is set when rank
 /// `c` names the same node in both.
 fn same_rank_previous<N: PartialEq>(previous: &[N], current: &[N], rank: usize) -> u8 {
@@ -233,16 +168,17 @@ fn handoff_targets<N: PartialEq + Copy + Default>(
     previous: &[N],
     current: &[N],
     rank: usize,
-) -> List<N, MAX_HANDOFF> {
+) -> ArrayVec<N, MAX_HANDOFF> {
     let same = previous.len() == current.len() && previous.iter().all(|n| current.contains(n));
     if same {
-        return List::default();
+        return ArrayVec::new();
     }
     let me = current.get(rank);
     previous
         .iter()
         .filter(|n| Some(*n) != me && !current[..rank.min(current.len())].contains(n))
         .copied()
+        .take(MAX_HANDOFF)
         .collect()
 }
 
@@ -253,9 +189,9 @@ fn lineage_targets<N: Copy + Default>(
     owners: &[N],
     since: &[Option<u32>],
     rank: usize,
-) -> List<N, MAX_HANDOFF> {
+) -> ArrayVec<N, MAX_HANDOFF> {
     let Some(Some(mine)) = since.get(rank).copied() else {
-        return List::default();
+        return ArrayVec::new();
     };
     owners
         .iter()
@@ -263,6 +199,7 @@ fn lineage_targets<N: Copy + Default>(
         .skip(rank + 1)
         .filter(|(_, s)| s.is_some_and(|s| s < mine))
         .map(|(n, _)| *n)
+        .take(MAX_HANDOFF)
         .collect()
 }
 
@@ -275,9 +212,9 @@ fn demoted_targets<N: Copy + Default>(
     demoted_since: &[Option<u32>],
     rank: usize,
     oldest: Option<u32>,
-) -> List<N, MAX_LINEAGE> {
+) -> ArrayVec<N, MAX_LINEAGE> {
     let Some(Some(mine)) = since.get(rank).copied() else {
-        return List::default();
+        return ArrayVec::new();
     };
     let above = |k: usize, arrival: u32| {
         since
@@ -295,6 +232,7 @@ fn demoted_targets<N: Copy + Default>(
             let unknown = oldest == Some(arrival);
             (arrival < mine && (unknown || above(k, arrival) < MAX_HANDOFF)).then_some(*n)
         })
+        .take(MAX_LINEAGE)
         .collect()
 }
 
@@ -323,14 +261,14 @@ fn lineage_counts(since: &[Option<u32>]) -> [u8; MAX_HANDOFF] {
 fn merge_handoff<N: PartialEq + Copy + Default>(
     previous: &[N],
     lineage: &[N],
-) -> List<N, MAX_TARGETS> {
-    let mut targets: List<N, MAX_TARGETS> = lineage.iter().take(MAX_LINEAGE).copied().collect();
+) -> ArrayVec<N, MAX_TARGETS> {
+    let mut targets: ArrayVec<N, MAX_TARGETS> = lineage.iter().take(MAX_LINEAGE).copied().collect();
     for n in previous {
         if targets.len() >= MAX_HANDOFF {
             break;
         }
         if !targets.contains(n) {
-            targets.push(*n);
+            let _ = targets.try_push(*n);
         }
     }
     targets
@@ -1532,10 +1470,10 @@ pub enum Ranking {
 }
 
 /// One ranking of the page under `version`; the caller computes what needs its membership.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Ranked {
     pub version: u64,
-    pub owners: List<u32, MAX_HANDOFF>,
+    pub owners: ArrayVec<u32, MAX_HANDOFF>,
     /// This node's canonical rank among `owners`, if it is one.
     pub rank: Option<usize>,
     /// When each owner arrived in this node's membership chain.
@@ -1545,7 +1483,7 @@ pub struct Ranked {
     pub order: VisitOrder,
     /// For an owner: members ranked just below the owners, and their
     /// arrivals (empty without `demoted_targets`).
-    pub demoted: List<u32, DEMOTED>,
+    pub demoted: ArrayVec<u32, DEMOTED>,
     pub demoted_since: [Option<u32>; DEMOTED],
     /// The generation this node's membership chain began at (`demoted_targets`).
     pub oldest: Option<u32>,
@@ -1560,11 +1498,11 @@ impl Ranked {
     pub fn new(version: u64, owners: &[u32], rank: Option<usize>) -> Self {
         Self {
             version,
-            owners: List::from_slice(owners),
+            owners: owners.iter().copied().take(MAX_HANDOFF).collect(),
             rank,
             since: [None; MAX_HANDOFF],
             order: VisitOrder::canonical(owners.len()),
-            demoted: List::default(),
+            demoted: ArrayVec::new(),
             demoted_since: [None; DEMOTED],
             oldest: None,
             members: 0,
@@ -1607,7 +1545,7 @@ pub enum Reply {
 }
 
 /// What the caller learned, for [`Fill::on`].
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub enum Event<'a> {
     /// The local tiers were checked.
     Start {
@@ -1783,14 +1721,14 @@ pub struct Fill {
     hedge_refresh: bool,
     /// The walked ranking. Public fields are read-only to callers.
     pub version: u64,
-    pub owners: List<u32, MAX_HANDOFF>,
+    pub owners: ArrayVec<u32, MAX_HANDOFF>,
     pub rank: Option<usize>,
     order: VisitOrder,
     members: usize,
     lineage: [u8; MAX_HANDOFF],
-    lineage_targets: List<u32, MAX_LINEAGE>,
-    demoted: List<u32, MAX_LINEAGE>,
-    pub handoff: List<u32, MAX_TARGETS>,
+    lineage_targets: ArrayVec<u32, MAX_LINEAGE>,
+    demoted: ArrayVec<u32, MAX_LINEAGE>,
+    pub handoff: ArrayVec<u32, MAX_TARGETS>,
     successors: usize,
     granted: usize,
     previous: u8,
@@ -1836,14 +1774,14 @@ impl Fill {
             ranking: Ranking::Current,
             hedge_refresh: false,
             version: 0,
-            owners: List::default(),
+            owners: ArrayVec::new(),
             rank: None,
             order: VisitOrder::canonical(0),
             members: 0,
             lineage: [0; MAX_HANDOFF],
-            lineage_targets: List::default(),
-            demoted: List::default(),
-            handoff: List::default(),
+            lineage_targets: ArrayVec::new(),
+            demoted: ArrayVec::new(),
+            handoff: ArrayVec::new(),
             successors: 0,
             granted: 0,
             previous: 0,
@@ -1973,10 +1911,11 @@ impl Fill {
                 Ranking::Previous => {
                     if let (Ok(previous), Some(rank)) = (ranked, self.rank) {
                         let targets = handoff_targets(&previous.owners, &self.owners, rank);
-                        let targets: List<u32, MAX_HANDOFF> = targets
+                        let targets: ArrayVec<u32, MAX_HANDOFF> = targets
                             .iter()
                             .copied()
                             .filter(|n| *n != NOT_MEMBER)
+                            .take(MAX_HANDOFF)
                             .collect();
                         if previous.recent_member {
                             self.previous =
@@ -2104,7 +2043,7 @@ impl Fill {
         let page = self.page();
         let since = &ranked.since[..ranked.owners.len()];
         self.version = ranked.version;
-        self.owners = ranked.owners;
+        self.owners = ranked.owners.clone();
         self.rank = ranked.rank;
         self.members = ranked.members;
         self.order = if ranked.rank.is_some() {
@@ -2122,10 +2061,14 @@ impl Fill {
         };
         // Later owners that arrived earlier, then demoted members that were owners when they
         // arrived.
-        self.lineage_targets = List::default();
-        self.demoted = List::default();
+        self.lineage_targets = ArrayVec::new();
+        self.demoted = ArrayVec::new();
         if let (Some(rank), true) = (ranked.rank, page) {
-            self.lineage_targets = List::from_slice(&lineage_targets(&ranked.owners, since, rank));
+            self.lineage_targets = lineage_targets(&ranked.owners, since, rank)
+                .iter()
+                .copied()
+                .take(MAX_LINEAGE)
+                .collect();
             self.demoted = demoted_targets(
                 since,
                 &ranked.demoted,
@@ -2137,11 +2080,16 @@ impl Fill {
                 if !self.lineage_targets.contains(n)
                     && self.lineage_targets.len() < usize::from(self.config.features.lineage_cap)
                 {
-                    self.lineage_targets.push(*n);
+                    let _ = self.lineage_targets.try_push(*n);
                 }
             }
         }
-        self.handoff = List::from_slice(&self.lineage_targets);
+        self.handoff = self
+            .lineage_targets
+            .iter()
+            .copied()
+            .take(MAX_TARGETS)
+            .collect();
         self.successors = 0;
         self.previous = 0;
         self.stale = 0;

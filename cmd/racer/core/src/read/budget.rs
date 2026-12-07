@@ -1,8 +1,6 @@
 //! Acquisition credits: deadline, attempts, and route links.
 
 use crate::read::{Error, Result};
-use racer_wire::control::NodeId;
-use racer_wire::object::model::{ObjectId, PageNumber};
 use std::time::Instant;
 
 /// Original acquisition budget, owned by one metadata/bootstrap operation or page acquisition.
@@ -505,7 +503,6 @@ impl HotPageLimits {
             exempt_cap: hot_page_exempt_bodies(threshold),
         }
     }
-
 }
 
 /// Most bodies of one page an owner writes before it sheds its column mates too (the `exempt_cap`
@@ -552,19 +549,6 @@ pub fn helper_start(reader: &[u8]) -> usize {
 #[cfg(test)]
 mod fanout_tests {
     use super::*;
-    use racer_wire::control::CacheId;
-    use racer_wire::object::model::CacheKey;
-
-    fn object() -> ObjectId {
-        ObjectId {
-            cache: CacheId("cache".into()),
-            key: CacheKey([7; 32]),
-        }
-    }
-
-
-
-
     #[test]
     fn mesh_helper_is_the_first_eligible_owner_delegate() {
         // Reader 9; owner 1 shares its column (no helper), owner 2's delegate is 20.
@@ -698,8 +682,4 @@ mod fanout_tests {
             assert!(bodies * page <= HOT_PAGE_QUEUE_BYTES.max(page * HOT_PAGE_MIN_BODIES as u64));
         }
     }
-
-
-
-
 }

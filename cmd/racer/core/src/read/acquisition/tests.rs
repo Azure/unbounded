@@ -337,7 +337,7 @@ fn owner_rank0_fetches_from_origin_with_authority() {
     });
     let authority = Authority {
         version: 5,
-        owners: List::from_slice(&[10, 11, 12]),
+        owners: ArrayVec::from([10, 11, 12]),
         rank: 0,
     };
     assert!(
