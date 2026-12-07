@@ -713,6 +713,44 @@ func ParseRequestHead(head []byte, origin bool) (Request, error) {
 	return result, nil
 }
 
+// ParseOriginRequest validates a request that net/http already parsed for an
+// origin server. Header values are canonicalized by net/http, so opaque fields
+// are checked with ValidateOpaque rather than reparsed from raw bytes.
+func ParseOriginRequest(r *http.Request) (Request, error) {
+	var result Request
+
+	bad := failure(ErrorInvalidArgument, "request", nil)
+	if r == nil || r.Host != "racer" || r.ContentLength != 0 || len(r.TransferEncoding) != 0 || len(r.Trailer) != 0 {
+		return result, bad
+	}
+
+	h := r.Header
+	if ForbiddenHeaders(h) || hasAnyHeader(h, "Content-Range", "Etag", "Racer-Expires-At", "Racer-Content-Type") {
+		return result, bad
+	}
+
+	if len(r.RequestURI) != len(ObjectPrefix)+64 || !strings.HasPrefix(r.RequestURI, ObjectPrefix) {
+		return result, bad
+	}
+
+	key, err := ParseKey(r.RequestURI[len(ObjectPrefix):])
+	if err != nil {
+		return result, bad
+	}
+
+	result, err = requestFields(h)
+	if err != nil {
+		return Request{}, err
+	}
+
+	result.Key = key
+	if err := result.selectOperation(r.Method, true); err != nil {
+		return Request{}, err
+	}
+
+	return result, nil
+}
+
 func hasAnyHeader(h http.Header, names ...string) bool {
 	for _, name := range names {
 		if _, ok := h[name]; ok {
@@ -761,6 +799,10 @@ func requestFields(h http.Header) (Request, error) {
 		{"Racer-Cache", &result.CacheUID, ValidateOpaque},
 	} {
 		if values, ok := h[field.name]; ok {
+			if len(values) != 1 {
+				return Request{}, failure(ErrorInvalidArgument, "request", nil)
+			}
+
 			*field.dest = values[0]
 			if err := field.validate(values[0]); err != nil {
 				return Request{}, err
@@ -769,6 +811,10 @@ func requestFields(h http.Header) (Request, error) {
 	}
 
 	if values, ok := h["Range"]; ok {
+		if len(values) != 1 {
+			return Request{}, failure(ErrorInvalidArgument, "request", nil)
+		}
+
 		var err error
 
 		result.Range, err = ParseRange(values[0])

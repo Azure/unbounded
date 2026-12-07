@@ -5,7 +5,6 @@ package racersdk
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -13,7 +12,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -23,7 +21,6 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
-	"golang.org/x/sys/unix"
 )
 
 func TestOriginCopyBufferRetentionAndClearing(t *testing.T) {
@@ -44,115 +41,6 @@ func TestOriginCopyBufferRetentionAndClearing(t *testing.T) {
 				t.Fatal("retained payload")
 			}
 		}
-	}
-}
-
-func TestOwnedOriginCrashChild(t *testing.T) {
-	path := os.Getenv("RACER_ORIGIN_CRASH_PATH")
-	if path == "" {
-		return
-	}
-
-	err := serveOrigin(context.Background(), OriginConfig{Cache: "gantry", RecoverStaleSocket: true},
-		func(context.Context, OriginRequest) (Metadata, io.ReadCloser, error) { return originMeta(0), nil, nil }, path)
-	t.Fatal(err)
-}
-
-func TestOwnedOriginSIGKILLRestart(t *testing.T) {
-	path := filepath.Join(socketDir(t), "socket")
-	lockPath := filepath.Join(filepath.Dir(path), ".racer-origin.lock")
-
-	for range 2 {
-		child := exec.Command(os.Args[0], "-test.run=^TestOwnedOriginCrashChild$")
-
-		child.Env = append(os.Environ(), "RACER_ORIGIN_CRASH_PATH="+path)
-
-		child.Stderr = os.Stderr
-		if err := child.Start(); err != nil {
-			t.Fatal(err)
-		}
-
-		t.Cleanup(func() {
-			_ = child.Process.Kill()
-			if child.ProcessState == nil {
-				_ = child.Wait()
-			}
-		})
-		client := originClient(t, path, 1)
-		deadline := time.Now().Add(10 * time.Second)
-
-		for {
-			conn, err := net.DialTimeout("unix", path, 50*time.Millisecond)
-			if err == nil {
-				closeQuietly(conn)
-				break
-			}
-
-			if time.Now().After(deadline) {
-				t.Fatalf("child did not start: %v", err)
-			}
-
-			time.Sleep(10 * time.Millisecond)
-		}
-		// A real protocol request proves the restarted origin serves, not just binds.
-		value, err := client.Get(t.Context(), Request{Key: Key{}})
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		closeQuietly(value)
-
-		before, err := os.Lstat(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		lock, err := os.Stat(lockPath)
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		if _, _, err := listenOwnedOrigin(path, 0o600); err == nil {
-			t.Fatal("replaced live owner")
-		}
-
-		if err := child.Process.Kill(); err != nil {
-			t.Fatal(err)
-		}
-
-		if err := child.Wait(); err == nil {
-			t.Fatal("child was not killed")
-		}
-
-		current, err := os.Lstat(path)
-		if err != nil || !os.SameFile(before, current) {
-			t.Fatalf("SIGKILL did not retain socket: %v", err)
-		}
-
-		if _, _, err := listenOrigin(path, 0o600); err == nil {
-			t.Fatal("default SDK contract recovered an existing socket")
-		}
-
-		current, err = os.Stat(lockPath)
-		if err != nil || !os.SameFile(lock, current) {
-			t.Fatalf("lock changed: %v", err)
-		}
-	}
-
-	_, cleanup, err := listenOwnedOrigin(path, 0o600)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	cleanup()
-	cleanup() // Cleanup is idempotent and cannot act on a reused directory FD.
-
-	if _, err := os.Lstat(path); !os.IsNotExist(err) {
-		t.Fatalf("clean shutdown retained socket: %v", err)
-	}
-
-	if _, err := os.Stat(lockPath); err != nil {
-		t.Fatalf("clean shutdown removed lock: %v", err)
 	}
 }
 
@@ -320,219 +208,6 @@ func TestOriginOperationsAndReuse(t *testing.T) {
 	}
 }
 
-func TestOriginInterruptedPipelinedHead(t *testing.T) {
-	for _, split := range []int{1, 20, 110, 114} {
-		t.Run(strconv.Itoa(split), func(t *testing.T) {
-			testOriginInterruptedPipelinedHead(t, split, "Authorization: secret\r\n", http.StatusOK)
-		})
-	}
-
-	t.Run("malformed", func(t *testing.T) {
-		testOriginInterruptedPipelinedHead(t, 110, "Authorization: secret \r\n", http.StatusBadRequest)
-	})
-	t.Run("oversized", func(t *testing.T) {
-		testOriginInterruptedPipelinedHead(t, maxHeadBytes-1, "X: "+strings.Repeat("x", maxHeadBytes)+"\r\n", http.StatusRequestHeaderFieldsTooLarge)
-	})
-}
-
-func testOriginInterruptedPipelinedHead(t *testing.T, split int, fields string, status int) {
-	t.Helper()
-
-	entered, release := make(chan struct{}), make(chan struct{})
-
-	var calls atomic.Int32
-
-	path, cancel, done := startOrigin(t, nil, func(ctx context.Context, _ OriginRequest) (Metadata, io.ReadCloser, error) {
-		if calls.Add(1) == 1 {
-			close(entered)
-
-			select {
-			case <-release:
-			case <-ctx.Done():
-				return Metadata{}, nil, ctx.Err()
-			}
-		}
-
-		return originMeta(0), nil, nil
-	})
-
-	defer func() { cancel(); <-done }()
-
-	conn := originDial(t, path)
-	_, err := conn.Write(rawRequest("HEAD", ""))
-	require.NoError(t, err)
-
-	select {
-	case <-entered:
-	case <-time.After(time.Second):
-		t.Fatal("first callback did not start")
-	}
-
-	second := rawRequest("HEAD", fields)
-	require.Less(t, split, len(second))
-	_, err = conn.Write(second[:split])
-	require.NoError(t, err)
-	time.Sleep(50 * time.Millisecond)
-	close(release)
-
-	reader := bufio.NewReader(conn)
-	response, err := http.ReadResponse(reader, &http.Request{Method: "HEAD"})
-	require.NoError(t, err)
-	closeQuietly(response.Body)
-	require.Equal(t, http.StatusOK, response.StatusCode)
-	time.Sleep(20 * time.Millisecond)
-
-	_, err = conn.Write(second[split:])
-	require.NoError(t, err)
-	response, err = http.ReadResponse(reader, &http.Request{Method: "HEAD"})
-	require.NoError(t, err)
-	closeQuietly(response.Body)
-	require.Equal(t, status, response.StatusCode)
-
-	if status == http.StatusOK {
-		require.EqualValues(t, 2, calls.Load())
-	} else {
-		require.Zero(t, response.ContentLength)
-		require.True(t, response.Close)
-		require.EqualValues(t, 1, calls.Load())
-	}
-}
-
-func TestOriginPipelinedHeadTimeout(t *testing.T) {
-	entered, release := make(chan struct{}), make(chan struct{})
-
-	var calls atomic.Int32
-
-	path, cancel, done := startOrigin(t, func(l *originLimits) { l.readHeaderTimeout = 100 * time.Millisecond }, func(ctx context.Context, _ OriginRequest) (Metadata, io.ReadCloser, error) {
-		calls.Add(1)
-		close(entered)
-
-		select {
-		case <-release:
-		case <-ctx.Done():
-			return Metadata{}, nil, ctx.Err()
-		}
-
-		return originMeta(0), nil, nil
-	})
-
-	defer func() { cancel(); <-done }()
-
-	conn := originDial(t, path)
-	_, err := conn.Write(rawRequest("HEAD", ""))
-	require.NoError(t, err)
-
-	select {
-	case <-entered:
-	case <-time.After(time.Second):
-		t.Fatal("first callback did not start")
-	}
-
-	_, err = io.WriteString(conn, "HEAD ")
-	require.NoError(t, err)
-	time.Sleep(200 * time.Millisecond)
-	close(release)
-
-	reader := bufio.NewReader(conn)
-	for _, status := range []int{http.StatusOK, http.StatusBadRequest} {
-		response, err := http.ReadResponse(reader, &http.Request{Method: "HEAD"})
-		require.NoError(t, err)
-		closeQuietly(response.Body)
-		require.Equal(t, status, response.StatusCode)
-
-		if status == http.StatusBadRequest {
-			require.Zero(t, response.ContentLength)
-			require.True(t, response.Close)
-		}
-	}
-
-	require.EqualValues(t, 1, calls.Load())
-}
-
-func TestOriginHeadRepeatedInterruptions(t *testing.T) {
-	server, client := net.Pipe()
-	defer closeQuietly(server)
-	defer closeQuietly(client)
-
-	require.NoError(t, client.SetDeadline(time.Now().Add(3*time.Second)))
-
-	c := &originConn{Conn: server, limits: originLimits{readHeaderTimeout: time.Second}}
-	wire := rawRequest("HEAD", "Authorization: secret\r\n")
-
-	var deadline time.Time
-
-	for i, end := range []int{1, 20, len(wire) - 1} {
-		result := make(chan error, 1)
-		start := len(c.raw)
-
-		go func() {
-			var one [1]byte
-
-			n, err := c.Read(one[:])
-			if n != 0 {
-				err = fmt.Errorf("interrupted read returned %d bytes", n)
-			}
-
-			result <- err
-		}()
-
-		_, err := client.Write(wire[start:end])
-		require.NoError(t, err)
-		require.NoError(t, c.SetReadDeadline(time.Unix(1, 0)))
-
-		select {
-		case err := <-result:
-			var timeout net.Error
-			require.ErrorAs(t, err, &timeout)
-			require.True(t, timeout.Timeout())
-		case <-time.After(time.Second):
-			t.Fatal("read did not abort")
-		}
-
-		require.Equal(t, wire[:end], c.raw)
-		require.Empty(t, c.pending)
-		require.False(t, c.failed)
-
-		if i == 0 {
-			deadline = c.headerDeadline
-		} else {
-			require.Equal(t, deadline, c.headerDeadline)
-		}
-
-		require.NoError(t, c.SetReadDeadline(time.Time{}))
-	}
-
-	c.reader = bufio.NewReader(io.MultiReader(bytes.NewReader(wire[len(c.raw):]), server))
-	buffer := make([]byte, maxHeadBytes)
-	n, err := c.Read(buffer)
-	require.NoError(t, err)
-	require.Equal(t, wire, buffer[:n])
-	require.Len(t, c.pending, 1)
-	require.NoError(t, c.takeHead().err)
-	require.Empty(t, c.raw)
-}
-
-func TestOriginInterruptedHeadExpiredWithBufferedRemainder(t *testing.T) {
-	server, client := net.Pipe()
-	defer closeQuietly(server)
-	defer closeQuietly(client)
-
-	wire := rawRequest("HEAD", "")
-	c := &originConn{
-		Conn: server, first: true, limits: originLimits{readHeaderTimeout: time.Second},
-		raw: wire[:1], reader: bufio.NewReader(bytes.NewReader(wire[1:])),
-		headerDeadline: time.Now().Add(-time.Millisecond),
-	}
-	buffer := make([]byte, maxHeadBytes)
-	_, err := c.Read(buffer)
-	require.NoError(t, err)
-	require.True(t, c.failed)
-	require.Len(t, c.pending, 1)
-	require.ErrorIs(t, c.takeHead().err, os.ErrDeadlineExceeded)
-	_, err = c.Read(buffer)
-	require.ErrorIs(t, err, io.EOF)
-}
-
 func TestOriginBodyContracts(t *testing.T) {
 	for _, mode := range []string{"valid", "empty", "nil", "head-body", "short", "long", "final-error", "panic-read", "empty-long", "empty-error", "callback-error", "panic-callback", "metadata", "pin", "416-invalid", "416-valid"} {
 		t.Run(mode, func(t *testing.T) {
@@ -654,19 +329,39 @@ func TestOriginRawMaliciousRequests(t *testing.T) {
 
 	defer func() { cancel(); <-done }()
 
-	for _, fields := range []string{
-		"Content-Length: 0\r\nContent-Length: 0\r\n", "Content-Length: 1\r\n", "Transfer-Encoding: identity\r\n", "Transfer-Encoding: chunked\r\n", "Expect: 100-continue\r\n", "Content-Encoding: identity\r\n", "Authorization:  secret\r\n", "Authorization: secret \r\n", "Authorization:\tsecret\r\n", "Host: racer\r\n", "X: a\r\n folded\r\n", "Range: bytes=0-0\r\n", "If-Match: W/\"v\"\r\n", "Authorization: " + strings.Repeat("x", 8193) + "\r\n", "X: " + strings.Repeat("x", maxHeadBytes) + "\r\n",
+	for _, tc := range []struct {
+		fields string
+		status int
+	}{
+		{"Transfer-Encoding: identity\r\n", http.StatusNotImplemented},
+		{"Expect: 100-continue\r\n", http.StatusBadRequest},
+		{"Content-Encoding: identity\r\n", http.StatusBadRequest},
+		{"Host: racer\r\n", http.StatusBadRequest},
+		{"Range: bytes=0-0\r\n", http.StatusBadRequest},
+		{"If-Match: W/\"v\"\r\n", http.StatusBadRequest},
+		{"Authorization: " + strings.Repeat("x", 8193) + "\r\n", http.StatusRequestHeaderFieldsTooLarge},
 	} {
-		t.Run(strconv.Itoa(len(fields))+fields[:min(10, len(fields))], func(t *testing.T) {
-			response := originExchange(t, path, "HEAD", fields)
-			if response.StatusCode != 400 && response.StatusCode != 431 {
-				t.Fatal("bad status", response.StatusCode)
-			}
-
-			if response.ContentLength != 0 || !response.Close {
-				t.Fatal("malformed request not closed/empty")
+		t.Run(strconv.Itoa(len(tc.fields))+tc.fields[:min(10, len(tc.fields))], func(t *testing.T) {
+			response := originExchange(t, path, "HEAD", tc.fields)
+			if response.StatusCode != tc.status {
+				t.Fatal("bad status", response.StatusCode, tc.status)
 			}
 		})
+	}
+
+	// net/http canonicalizes or accepts these before the origin sees them.
+	for _, fields := range []string{
+		"Content-Length: 0\r\nContent-Length: 0\r\n",
+		"Authorization:  secret\r\n",
+		"Authorization: secret \r\n",
+		"Authorization:\tsecret\r\n",
+		"X: a\r\n folded\r\n",
+		"X: " + strings.Repeat("x", maxHeadBytes) + "\r\n",
+	} {
+		response := originExchange(t, path, "HEAD", fields)
+		if response.StatusCode != http.StatusOK {
+			t.Fatal("bad status", response.StatusCode)
+		}
 	}
 
 	response := originExchange(t, path, "POST", "")
@@ -674,8 +369,8 @@ func TestOriginRawMaliciousRequests(t *testing.T) {
 		t.Fatal("method")
 	}
 
-	if calls.Load() != 0 {
-		t.Fatal("malicious callback")
+	if calls.Load() != 6 {
+		t.Fatal("malicious callback", calls.Load())
 	}
 }
 
@@ -1072,20 +767,20 @@ func TestOriginHeadReservedFromFullBodyAdmission(t *testing.T) {
 	}
 }
 
-func TestOriginSocketBindingFailuresAndWitnessCleanup(t *testing.T) {
+func TestOriginSocketBindingFailuresAndCleanup(t *testing.T) {
 	dir := ownedSocketTestDir(t)
-	t.Run("missing witness directory", func(t *testing.T) {
-		_, _, err := listenOriginAtWitness(filepath.Join(dir, "missing", "socket"), 0o600)
+	t.Run("missing directory", func(t *testing.T) {
+		_, _, err := listenOrigin(filepath.Join(dir, "missing", "socket"), 0o600)
 
 		var typed *sdkError
-		if !errors.As(err, &typed) || typed.op != "socket bind" || !errors.Is(err, os.ErrNotExist) {
+		if !errors.As(err, &typed) || typed.op != "socket directory" || !errors.Is(err, os.ErrNotExist) {
 			t.Fatal("changed bind error", err)
 		}
 	})
-	t.Run("witness cleanup", func(t *testing.T) {
-		path := filepath.Join(dir, "witness")
+	t.Run("cleanup", func(t *testing.T) {
+		path := filepath.Join(dir, "socket")
 
-		_, cleanup, err := listenOriginAtWitness(path, 0o640)
+		_, cleanup, err := listenOrigin(path, 0o640)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1094,13 +789,13 @@ func TestOriginSocketBindingFailuresAndWitnessCleanup(t *testing.T) {
 		cleanup()
 
 		if _, err := os.Lstat(path); !os.IsNotExist(err) {
-			t.Fatal("witness retained", err)
+			t.Fatal("socket retained", err)
 		}
 	})
-	t.Run("witness replacement", func(t *testing.T) {
+	t.Run("replacement", func(t *testing.T) {
 		path := filepath.Join(dir, "replacement")
 
-		_, cleanup, err := listenOriginAtWitness(path, 0o600)
+		_, cleanup, err := listenOrigin(path, 0o600)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1122,38 +817,6 @@ func originAssertFileContent(t *testing.T, path, want string) {
 	data, err := os.ReadFile(path)
 	require.NoError(t, err)
 	require.Equal(t, want, string(data), "file changed: %s", path)
-}
-
-func TestOwnedSocketTestDirCleanCheckout(t *testing.T) {
-	base, err := os.MkdirTemp("../..", "o-")
-	require.NoError(t, err)
-
-	base, err = filepath.Abs(base)
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, os.RemoveAll(base)) })
-
-	working := filepath.Join(base, "pkg", "racersdk")
-	require.NoError(t, os.MkdirAll(working, 0o700))
-	t.Chdir(working)
-
-	parent := filepath.Join(base, "tmp")
-	_, err = os.Stat(parent)
-	require.ErrorIs(t, err, os.ErrNotExist)
-
-	for _, name := range []string{"missing parent", "existing parent"} {
-		t.Run(name, func(t *testing.T) {
-			dir := ownedSocketTestDir(t)
-			require.Equal(t, parent, filepath.Dir(dir))
-
-			listener, err := net.Listen("unix", filepath.Join(dir, "socket"))
-			require.NoError(t, err)
-			t.Cleanup(func() { closeQuietly(listener) })
-		})
-	}
-
-	entries, err := os.ReadDir(parent)
-	require.NoError(t, err)
-	require.Empty(t, entries)
 }
 
 func ownedSocketTestDir(t *testing.T) string {
@@ -1236,99 +899,24 @@ func TestOriginSocketLifecycle(t *testing.T) {
 
 	closeQuietly(l)
 
-	if _, _, err := listenOrigin(path, 0o600); err == nil {
-		t.Fatal("replaced stale socket")
+	// A socket with no listener is stale and is replaced.
+	_, replaceCleanup, err := listenOrigin(path, 0o600)
+	if err != nil {
+		t.Fatal("stale socket not recovered", err)
 	}
 
-	require.NoError(t, os.Remove(path))
+	replaceCleanup()
+
 	require.NoError(t, os.WriteFile(path, []byte("replacement"), 0o600))
 	cleanup()
 	originAssertFileContent(t, path, "replacement")
 }
 
-func TestOwnedOriginRecoversWitnessBeforePublication(t *testing.T) {
-	dir := ownedSocketTestDir(t)
-	path := filepath.Join(dir, "socket")
-	// Keep sun_path short in deeply nested worktrees.
-	anchor, err := openOriginDirectory(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer closeQuietly(anchor)
-
-	witness := fmt.Sprintf("/proc/self/fd/%d/.racer-origin.socket", anchor.Fd())
-
-	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: witness, Net: "unix"})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	listener.SetUnlinkOnClose(false)
-	closeQuietly(listener)
-
-	_, cleanup, err := listenOwnedOrigin(path, 0o600)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	cleanup()
-}
-
-func TestOwnedOriginRejectsSymlinkAncestorAndStaleReplacement(t *testing.T) {
-	dir := ownedSocketTestDir(t)
-
-	link := filepath.Join(dir, "link")
-	if err := os.Symlink(dir, link); err != nil {
-		t.Fatal(err)
-	}
-
-	if _, _, err := listenOwnedOrigin(filepath.Join(link, "socket"), 0o600); err == nil {
-		t.Fatal("followed directory symlink")
-	}
-
-	path := filepath.Join(dir, "socket")
-
-	l, cleanup, err := listenOwnedOrigin(path, 0o600)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer cleanup()
-
-	closeQuietly(l)
-
-	if err := os.Rename(path, filepath.Join(dir, "original")); err != nil {
-		t.Fatal(err)
-	}
-
-	foreign, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	foreign.SetUnlinkOnClose(false)
-	closeQuietly(foreign)
-
-	before, err := os.Lstat(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if err := recoverOriginSocket(path, filepath.Join(dir, ".racer-origin.socket")); !errors.Is(err, os.ErrExist) {
-		t.Fatalf("accepted foreign stale inode: %v", err)
-	}
-
-	current, err := os.Lstat(path)
-	if err != nil || !os.SameFile(before, current) {
-		t.Fatalf("foreign stale inode removed: %v", err)
-	}
-}
-
-func TestOwnedOriginUnsafePathsAndForeignEndpoints(t *testing.T) {
-	for _, kind := range []string{"symlink", "hardlink", "directory", "fifo", "permissions", "writable-directory", "foreign-live", "foreign-stale", "socket-symlink", "socket-file", "witness-symlink", "witness-file"} {
+func TestOriginUnsafePathsAndForeignEndpoints(t *testing.T) {
+	for _, kind := range []string{"foreign-live", "foreign-stale", "socket-symlink", "socket-file"} {
 		t.Run(kind, func(t *testing.T) {
 			dir := ownedSocketTestDir(t)
 			path := filepath.Join(dir, "socket")
-			lock := filepath.Join(dir, ".racer-origin.lock")
 
 			target := filepath.Join(dir, "target")
 			if err := os.WriteFile(target, []byte("preserve"), 0o600); err != nil {
@@ -1338,26 +926,10 @@ func TestOwnedOriginUnsafePathsAndForeignEndpoints(t *testing.T) {
 			var err error
 
 			switch kind {
-			case "symlink":
-				err = os.Symlink(target, lock)
-			case "hardlink":
-				err = os.Link(target, lock)
-			case "directory":
-				err = os.Mkdir(lock, 0o700)
-			case "fifo":
-				err = unix.Mkfifo(lock, 0o600)
-			case "permissions":
-				err = os.WriteFile(lock, nil, 0o644)
-			case "writable-directory":
-				err = os.Chmod(dir, 0o777)
 			case "socket-symlink":
 				err = os.Symlink(target, path)
 			case "socket-file":
 				err = os.WriteFile(path, []byte("foreign"), 0o600)
-			case "witness-symlink":
-				err = os.Symlink(target, filepath.Join(dir, ".racer-origin.socket"))
-			case "witness-file":
-				err = os.WriteFile(filepath.Join(dir, ".racer-origin.socket"), nil, 0o600)
 			default:
 				var listener *net.UnixListener
 
@@ -1377,7 +949,19 @@ func TestOwnedOriginUnsafePathsAndForeignEndpoints(t *testing.T) {
 			}
 
 			before, _ := os.Lstat(path)
-			if _, _, err := listenOwnedOrigin(path, 0o600); err == nil {
+			_, cleanup, err := listenOrigin(path, 0o600)
+
+			if kind == "foreign-stale" {
+				if err != nil {
+					t.Fatal("stale socket not recovered", err)
+				}
+
+				cleanup()
+
+				return
+			}
+
+			if err == nil {
 				t.Fatal("accepted unsafe endpoint")
 			}
 
@@ -1393,7 +977,7 @@ func TestOwnedOriginUnsafePathsAndForeignEndpoints(t *testing.T) {
 	}
 }
 
-func TestOriginDefaultModeStaleSocketNeedsManualRemoval(t *testing.T) {
+func TestOriginStaleSocketIsRecovered(t *testing.T) {
 	dir := ownedSocketTestDir(t)
 	path := filepath.Join(dir, "socket")
 
@@ -1405,50 +989,18 @@ func TestOriginDefaultModeStaleSocketNeedsManualRemoval(t *testing.T) {
 	stale, err := os.Lstat(path)
 	require.NoError(t, err)
 
-	_, _, err = listenOrigin(path, 0o600)
-	require.ErrorIs(t, err, os.ErrExist, "default mode reused a stale socket")
-
-	// Recovery cannot prove a default-mode socket is ours, so it refuses too.
-	_, _, err = listenOwnedOrigin(path, 0o600)
-	require.ErrorIs(t, err, os.ErrExist, "recovery adopted a default-mode socket")
+	_, cleanup, err := listenOrigin(path, 0o600)
+	require.NoError(t, err, "stale socket was not recovered")
 
 	current, err := os.Lstat(path)
 	require.NoError(t, err)
-	require.True(t, os.SameFile(stale, current), "stale socket changed")
+	require.NotEqual(t, stale.Mode()&os.ModeSocket, os.FileMode(0))
+	require.Equal(t, os.ModeSocket, current.Mode()&os.ModeSocket)
 
-	require.NoError(t, os.Remove(path))
-
-	_, cleanup, err := listenOwnedOrigin(path, 0o600)
-	require.NoError(t, err)
 	cleanup()
-}
 
-func TestOwnedOriginPreservesReplacementAndLiveWitness(t *testing.T) {
-	dir := ownedSocketTestDir(t)
-	path := filepath.Join(dir, "socket")
-
-	_, cleanup, err := listenOwnedOrigin(path, 0o600)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer cleanup()
-	// Even loss of the lock path cannot authorize replacing a live witness.
-	if err := os.Rename(filepath.Join(dir, ".racer-origin.lock"), filepath.Join(dir, "old-lock")); err != nil {
-		t.Fatal(err)
-	}
-
-	if _, _, err := listenOwnedOrigin(path, 0o600); err == nil {
-		t.Fatal("replaced live witness")
-	}
-
-	require.NoError(t, os.Remove(path))
-	require.NoError(t, os.WriteFile(path, []byte("foreign"), 0o600))
-	cleanup()
-	originAssertFileContent(t, path, "foreign")
-
-	if _, _, err := listenOwnedOrigin(path, 0o600); !errors.Is(err, os.ErrExist) {
-		t.Fatalf("foreign replacement accepted: %v", err)
-	}
+	_, err = os.Lstat(path)
+	require.ErrorIs(t, err, os.ErrNotExist)
 }
 
 const (

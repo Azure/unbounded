@@ -356,7 +356,7 @@ func runWithOriginStarter(parent context.Context, opts options, startOrigin orig
 				var stopOrigin func()
 
 				stopOrigin, err = startOrigin(ctx, startupCtx, racersdk.OriginConfig{
-					Cache: p.opts.Cache, RecoverStaleSocket: true,
+					Cache:                 p.opts.Cache,
 					MaxConcurrentRequests: max(64, limit),
 				}, adapter, probe, func(originErr error) { serveErrors <- originErr; cancel() })
 				if err == nil {

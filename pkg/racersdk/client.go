@@ -17,20 +17,19 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/Azure/unbounded/pkg/racersdk/internal/sdkhook"
 	"github.com/Azure/unbounded/pkg/racersdk/internal/wire"
 )
-
-func init() {
-	sdkhook.NewClientAt = newClient
-	sdkhook.ServeOriginAt = serveOrigin
-}
 
 // ClientConfig configures a [Client].
 type ClientConfig struct {
 	// Cache names the Racer cache, a DNS subdomain such as "blobs". The
-	// client connects to /run/racer/<Cache>/client/socket.
+	// client connects to /run/racer/<Cache>/client/socket unless SocketPath
+	// is set.
 	Cache string
+	// SocketPath optionally overrides the Unix socket path, for tests and
+	// embedders that place sockets elsewhere. Empty uses
+	// /run/racer/<Cache>/client/socket.
+	SocketPath string
 	// MaxConnections bounds concurrent [Client.Get] transfers without
 	// [ReadOptions.SmallObject]. Zero means 64. SmallObject transfers have a
 	// separate four-slot lane. [Client.Stat] and the prefetch calls share another
@@ -122,7 +121,12 @@ func NewClient(config ClientConfig) (*Client, error) {
 		return nil, err
 	}
 
-	return newClient(config, "/run/racer/"+name+"/client/socket")
+	path := config.SocketPath
+	if path == "" {
+		path = "/run/racer/" + name + "/client/socket"
+	}
+
+	return newClient(config, path)
 }
 
 func newClient(config ClientConfig, path string) (*Client, error) {

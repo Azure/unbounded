@@ -21,7 +21,6 @@ import (
 
 	"github.com/Azure/unbounded/pkg/racersdk"
 	"github.com/Azure/unbounded/pkg/racersdk/internal/fakeracer"
-	"github.com/Azure/unbounded/pkg/racersdk/internal/sdkhook"
 	"github.com/Azure/unbounded/pkg/racersdk/internal/wire"
 )
 
@@ -62,16 +61,6 @@ func start(origin racersdk.Origin) (*racersdk.Client, func(), error) {
 		return nil, nil, errors.New("nil origin")
 	}
 
-	newClient, ok := sdkhook.NewClientAt.(func(racersdk.ClientConfig, string) (*racersdk.Client, error))
-	if !ok {
-		panic("racersdktest: invalid NewClientAt hook")
-	}
-
-	serveOrigin, ok := sdkhook.ServeOriginAt.(func(context.Context, racersdk.OriginConfig, racersdk.Origin, string) error)
-	if !ok {
-		panic("racersdktest: invalid ServeOriginAt hook")
-	}
-
 	const cache = "sdk-fake"
 
 	dir, err := socketDir()
@@ -81,7 +70,7 @@ func start(origin racersdk.Origin) (*racersdk.Client, func(), error) {
 
 	originPath, clientPath := filepath.Join(dir, "o"), filepath.Join(dir, "c")
 
-	client, err := newClient(racersdk.ClientConfig{Cache: cache}, clientPath)
+	client, err := racersdk.NewClient(racersdk.ClientConfig{Cache: cache, SocketPath: clientPath})
 	if err != nil {
 		removeDir(dir)
 		return nil, nil, err
@@ -126,7 +115,7 @@ func start(origin racersdk.Origin) (*racersdk.Client, func(), error) {
 	originDone := make(chan error, 1)
 
 	serving.Go(func() {
-		originDone <- serveOrigin(ctx, racersdk.OriginConfig{Cache: cache}, origin, originPath)
+		originDone <- racersdk.ServeOrigin(ctx, racersdk.OriginConfig{Cache: cache, SocketPath: originPath}, origin)
 	})
 
 	if err := waitOrigin(originPath, originDone); err != nil {

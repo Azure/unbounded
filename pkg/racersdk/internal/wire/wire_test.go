@@ -1251,3 +1251,62 @@ func TestParseHostReadResponse(t *testing.T) {
 		t.Error("stream response with Racer-Delivery accepted")
 	}
 }
+
+func TestParseOriginRequest(t *testing.T) {
+	target := ObjectPrefix + strings.Repeat("0", 64)
+	request := func() *http.Request {
+		return &http.Request{
+			Method:     http.MethodHead,
+			RequestURI: target,
+			Host:       "racer",
+			Header:     make(http.Header),
+		}
+	}
+
+	r := request()
+	r.Header.Set("Racer-Metadata", "opaque,  bytes\xff")
+	r.Header.Set("Authorization", "secret\x80")
+	r.Header.Set("Racer-Cache", "00000000-0000-4000-8000-00000000000a")
+
+	parsed, err := ParseOriginRequest(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if parsed.Operation != OperationHead || parsed.AdapterMetadata != "opaque,  bytes\xff" || parsed.Authorization != "secret\x80" {
+		t.Fatalf("parsed request changed: %+v", parsed)
+	}
+
+	for name, mutate := range map[string]func(*http.Request){
+		"host":            func(r *http.Request) { r.Host = "other" },
+		"body":            func(r *http.Request) { r.ContentLength = 1 },
+		"transfer coding": func(r *http.Request) { r.TransferEncoding = []string{"chunked"} },
+		"trailer":         func(r *http.Request) { r.Trailer = http.Header{"X": nil} },
+		"forbidden":       func(r *http.Request) { r.Header.Set("Expect", "100-continue") },
+		"duplicate":       func(r *http.Request) { r.Header["Racer-Metadata"] = []string{"a", "b"} },
+		"opaque space":    func(r *http.Request) { r.Header.Set("Racer-Metadata", " secret") },
+		"opaque control":  func(r *http.Request) { r.Header.Set("Authorization", "secret\x7f") },
+		"target":          func(r *http.Request) { r.RequestURI += "?" },
+		"get without range": func(r *http.Request) {
+			r.Method = http.MethodGet
+		},
+		"post": func(r *http.Request) { r.Method = http.MethodPost },
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := request()
+			mutate(r)
+
+			_, err := ParseOriginRequest(r)
+			if err == nil {
+				t.Fatal("accepted invalid request")
+			}
+
+			if name == "post" {
+				var wireErr *Error
+				if !errors.As(err, &wireErr) || wireErr.Status != http.StatusMethodNotAllowed {
+					t.Fatalf("error = %v, want 405", err)
+				}
+			}
+		})
+	}
+}
