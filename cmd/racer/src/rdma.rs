@@ -46,7 +46,6 @@ pub use links::SETUP_DEADLINE;
 pub use links::SetupAdmission;
 pub use links::SetupAttempt;
 pub use links::SetupOutcome;
-pub use links::block_buffers;
 pub use links::buffer_count;
 pub use links::grants_per_link;
 pub use links::link_key;
@@ -111,10 +110,8 @@ fn validate_native_page_size(page_size: libc::c_long) -> Result<()> {
 #[cfg(test)]
 use discovery::inventory_at;
 pub use discovery::{
-    DEV_CHAR, Inventory, MAX_JOURNAL_BYTES, RailPresence, SYSFS_INFINIBAND, SYSFS_INFINIBAND_VERBS,
-    Snapshot, char_devices_present, device_active, device_discoverable, discoverable_devices,
-    inventory, match_publication, rail_devices, rail_presence, refresh_char_devices, select_worker,
-    verbs_char_devices,
+    Inventory, MAX_JOURNAL_BYTES, RailPresence, SYSFS_INFINIBAND, Snapshot, inventory,
+    match_publication, rail_devices, rail_presence, select_worker,
 };
 
 // RDMA requires compatible authenticated mappings; discovery can only veto.
@@ -498,7 +495,7 @@ pub(crate) mod tests {
             keys.install_signing_identity(Arc::new(identity)).unwrap();
             let certificates = Rc::new(Certificates::new(cluster, keys.clone()));
             let signatures = Signatures::new(keys, certificates, racer_io::WorkerCtx::host());
-            let setup = link_setup::Setup::new(RailId(9), [1; 32], 8, 2, &racer_io::Rng::os())
+            let setup = link_setup::Setup::new(RailId(9), [1; 32], 2, &racer_io::Rng::os())
                 .unwrap()
                 .encode();
             let value = STANDARD.encode(&setup).into_bytes();

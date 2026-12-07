@@ -168,32 +168,7 @@ pub(crate) fn receive_registered(
     drive!(w, w.b.links.send(&a, &grant, page, &scope)).unwrap();
     match drive!(w, poll_fn(|cx| pending.arrival.poll(cx))).unwrap() {
         Arrival::Page(page) => page,
-        Arrival::Released => panic!("expected a page"),
     }
-}
-
-/// Node A grants node B `transfer` on [`RAIL`]: the pending receive and the
-/// grant B holds.
-pub(crate) fn grant_to_b(
-    env: &racer_io::Env,
-    w: &mut World,
-    transfer: u8,
-) -> (PendingReceive, AuthenticatedGrant) {
-    let b = w.b.links.local().clone();
-    let scope = scope(env);
-    let transfer = TransferId([transfer; 16]);
-    let pending = drive!(w, w.a.links.grant(&b, RAIL, transfer, &scope)).unwrap();
-    let header = STANDARD.decode(pending.header_value()).unwrap();
-    let grant = AuthenticatedGrant::decode(&header, RAIL, transfer).unwrap();
-    (pending, grant)
-}
-
-/// Whether `pending` resolves as released once both owners run.
-pub(crate) fn was_released(w: &mut World, pending: &PendingReceive) -> bool {
-    matches!(
-        drive!(w, poll_fn(|cx| pending.arrival.poll(cx))),
-        Ok(Arrival::Released)
-    )
 }
 
 pub(crate) fn world() -> World {
@@ -295,13 +270,6 @@ fn constants_and_keys() {
     assert_eq!(grants_per_link(buffer_count(32 << 30) / 8), 227);
     assert_eq!(grants_per_link(usize::MAX), GRANTS_PER_LINK_CAP);
     const { assert!(GRANTS_PER_LINK_CAP <= crate::rdma::link_setup::MAX_GRANTS_PER_LINK) };
-    // Blocks are an eighth of the rail, within 2..=32 buffers and the rail.
-    assert_eq!(block_buffers(1), 1);
-    assert_eq!(block_buffers(2), 2);
-    assert_eq!(block_buffers(7), 2);
-    assert_eq!(block_buffers(56), 7);
-    assert_eq!(block_buffers(227), 28);
-    assert_eq!(block_buffers(1000), 32);
 
     let key = link_key(&node_id(1), RAIL);
     assert_eq!(key, link_key(&node_id(1), RAIL));
@@ -312,7 +280,7 @@ fn constants_and_keys() {
 #[test]
 fn grant_and_completion_values_round_trip_and_reject_malformed() {
     let transfer = TransferId([9; 16]);
-    let bytes = grant_value(5, 6, 7, RAIL);
+    let bytes = grant_value(5, 6, 7, RAIL, 8, 9);
     let grant = AuthenticatedGrant::decode(&bytes, RAIL, transfer).unwrap();
     assert_eq!(
         grant,
@@ -321,6 +289,8 @@ fn grant_and_completion_values_round_trip_and_reject_malformed() {
             tag: 6,
             length: 7,
             rail: RAIL,
+            rkey: 8,
+            addr: 9,
             transfer,
         }
     );
@@ -340,7 +310,7 @@ fn grant_and_completion_values_round_trip_and_reject_malformed() {
     );
     for length in [0, MAX_CIPHERTEXT as u32 + 1] {
         assert_eq!(
-            AuthenticatedGrant::decode(&grant_value(5, 6, length, RAIL), RAIL, transfer),
+            AuthenticatedGrant::decode(&grant_value(5, 6, length, RAIL, 8, 9), RAIL, transfer),
             Err(Error::InvalidRange)
         );
     }
@@ -434,7 +404,7 @@ fn local_rails_are_ready_rails_on_the_worker_numa_node() {
 }
 
 #[test]
-fn setup_page_both_directions_and_release() {
+fn setup_page_both_directions() {
     let mut w = world();
     let env = w.env.clone();
     let link = link_up(&env, &mut w);
@@ -460,17 +430,7 @@ fn setup_page_both_directions_and_release() {
         let arrival = drive!(w, poll_fn(|cx| pending.arrival.poll(cx))).unwrap();
         match arrival {
             Arrival::Page(page) => assert_eq!(page.bytes(), &[0x5a; 35]),
-            Arrival::Released => panic!("expected a page"),
         }
-        // Release path: the receiver sees `Released` and the buffer is free.
-        let pending = drive!(w, receiver.grant(from, RAIL, TransferId([4; 16]), &scope)).unwrap();
-        let header = STANDARD.decode(pending.header_value()).unwrap();
-        let grant = AuthenticatedGrant::decode(&header, RAIL, TransferId([4; 16])).unwrap();
-        sender.release(to, &grant);
-        assert!(matches!(
-            drive!(w, poll_fn(|cx| pending.arrival.poll(cx))),
-            Ok(Arrival::Released)
-        ));
         pump!(w);
         assert_eq!(receiver.buffers(RAIL, BufferState::Free), Some(2));
     }
@@ -490,10 +450,40 @@ fn setup_page_both_directions_and_release() {
         drive!(w, w.b.links.send(&a, &grant, &page, &scope)).err(),
         Some(Error::InvalidRange)
     );
-    w.b.links.release(&a, &grant);
+    drop(pending);
+}
+
+#[test]
+fn signed_grant_carries_the_rkey_and_remote_address() {
+    let mut w = world();
+    let env = w.env.clone();
+    link_up(&env, &mut w);
+    let scope = scope(&env);
+    let pending = drive!(
+        w,
+        w.a.links
+            .grant(&node_id(2), RAIL, TransferId([3; 16]), &scope)
+    )
+    .unwrap();
+    let header = STANDARD.decode(pending.header_value()).unwrap();
+    let grant = AuthenticatedGrant::decode(&header, RAIL, TransferId([3; 16])).unwrap();
+    assert_eq!(
+        header,
+        grant_value(
+            grant.link,
+            grant.tag,
+            grant.length,
+            grant.rail,
+            grant.rkey,
+            grant.addr,
+        )
+    );
+    // The values are usable: a write through the signed grant lands.
+    let page = page(&w.b.admission.clone(), 35, 0x5a);
+    drive!(w, w.b.links.send(&node_id(1), &grant, &page, &scope)).unwrap();
     assert!(matches!(
         drive!(w, poll_fn(|cx| pending.arrival.poll(cx))),
-        Ok(Arrival::Released)
+        Ok(Arrival::Page(_))
     ));
 }
 
@@ -759,12 +749,11 @@ mod send_failures {
     fn arrived(w: &mut World, pending: &PendingReceive) -> Vec<u8> {
         match drive!(w, poll_fn(|cx| pending.arrival.poll(cx))).unwrap() {
             Arrival::Page(page) => page.bytes().to_vec(),
-            Arrival::Released => panic!("expected a page"),
         }
     }
 
     /// A write canceled after the owner consumed its tag keeps the link:
-    /// the follow-up release completes at once for a consumed tag.
+    /// the receiver's grant is still valid until its deadline.
     #[test]
     fn canceled_after_the_write_lands_keeps_the_link() {
         let mut w = world();
@@ -785,8 +774,6 @@ mod send_failures {
             send.as_mut().poll(&mut cx),
             Poll::Ready(Err(Error::Canceled))
         ));
-        // The caller still releases, as `send_native` does; the tag is gone.
-        links.release(&to, &grant);
         pump!(w);
         assert!(
             links.ready(&to, RAIL).is_some(),
@@ -798,86 +785,6 @@ mod send_failures {
         let second = super::page(&w.b.admission.clone(), 17, 0x6b);
         drive!(w, links.send(&to, &grant, &second, &super::scope(&env))).unwrap();
         assert_eq!(arrived(&mut w, &pending), vec![0x6b; 17]);
-    }
-
-    #[test]
-    fn unadmitted_release_breaks_the_epoch() {
-        let mut w = world();
-        let env = w.env.clone();
-        link_up(&env, &mut w);
-        let (pending, grant) = granted(&env, &mut w, 3);
-        let to = node_id(1);
-        let (epoch, _) = w.b.links.ready(&to, RAIL).unwrap();
-        let key = link_key(&to, RAIL);
-        let mut cx = Context::from_waker(std::task::Waker::noop());
-        let mut held = Vec::new();
-        loop {
-            let op =
-                w.b.links
-                    .client
-                    .release(key, epoch, 1_000 + held.len() as u32);
-            match op.poll(&mut cx) {
-                Poll::Pending => held.push(op),
-                Poll::Ready(error) => {
-                    assert_eq!(error, Err(rdma_verbs::Error::Overloaded));
-                    break;
-                }
-            }
-        }
-        w.b.links.release(&to, &grant);
-        drop(held);
-        pump!(w);
-        assert!(
-            w.b.links.ready(&to, RAIL).is_none(),
-            "release fell back to a break"
-        );
-        drop(pending);
-    }
-
-    /// A stalled owner does not skip a release: the command is queued and
-    /// the peer's grant is released once the owner resumes.
-    #[test]
-    fn release_during_an_owner_stall_is_queued() {
-        let mut w = world();
-        let env = w.env.clone();
-        link_up(&env, &mut w);
-        let World {
-            _sim,
-            clock,
-            env,
-            a,
-            b,
-        } = w;
-        let b = Node {
-            links: Rc::new(
-                Rc::into_inner(b.links)
-                    .expect("unshared links")
-                    .with_owner_stall(Duration::ZERO),
-            ),
-            ..b
-        };
-        let mut w = World {
-            _sim,
-            clock,
-            env: env.clone(),
-            a,
-            b,
-        };
-        let (pending, grant) = granted(&env, &mut w, 3);
-        let to = node_id(1);
-        let (epoch, _) = w.b.links.ready(&to, RAIL).unwrap();
-        let key = link_key(&to, RAIL);
-        let mut cx = Context::from_waker(std::task::Waker::noop());
-        // One undrained command makes the owner read as stalled.
-        let held = w.b.links.client.release(key, epoch, 1_000);
-        assert!(held.poll(&mut cx).is_pending());
-        assert!(w.b.links.owner_stalled());
-        w.b.links.release(&to, &grant);
-        drop(held);
-        assert!(matches!(
-            drive!(w, poll_fn(|cx| pending.arrival.poll(cx))),
-            Ok(Arrival::Released)
-        ));
     }
 }
 
@@ -985,7 +892,6 @@ pub(crate) mod send_in_place {
         let arrival = drive!(w, poll_fn(|cx| pending.arrival.poll(cx))).unwrap();
         match arrival {
             Arrival::Page(page) => assert_eq!(page.bytes(), &[0xc3; 35][..]),
-            Arrival::Released => panic!("expected a page"),
         }
         pump!(w);
         assert!(
@@ -1037,102 +943,6 @@ pub(crate) mod send_in_place {
     }
 
     #[test]
-    /// The pool gauges sum the rails' sizing: one block registered at
-    /// activation is both the active and the registered size.
-    fn pool_sizing_is_published() {
-        let w = world();
-        let (w, ma, _) = metered(w);
-        w.a.links.sync_link_metrics();
-        let (_, sizing) = w.a.links.pool_sizing().unwrap();
-        assert_eq!(
-            (sizing.capacity, sizing.registered, sizing.blocks),
-            (2, 2, 1)
-        );
-        assert_eq!(
-            ma.gauge(Gauge::RdmaPoolCapacityBytes),
-            2 * BUFFER_LEN as u64
-        );
-        assert_eq!(
-            ma.gauge(Gauge::RdmaPoolRegisteredBytes),
-            2 * BUFFER_LEN as u64
-        );
-        assert_eq!(ma.gauge(Gauge::RdmaPoolInUseBytes), 0);
-        assert_eq!(ma.gauge(Gauge::RdmaPoolBlocks), 1);
-        assert_eq!(ma.gauge(Gauge::RdmaPoolDrainingBlocks), 0);
-        let mut out = String::new();
-        ma.write_prometheus(&mut out).unwrap();
-        let registered = format!("racer_rdma_pool_registered_bytes {}", 2 * BUFFER_LEN);
-        assert!(out.contains(&registered), "missing {registered}");
-    }
-
-    #[test]
-    /// Block counts are recorded once per activation round: a sample missing
-    /// while the pool table changes keeps the last gauges, a lower sum
-    /// within a round is not a reset, and a new round counts from zero.
-    fn pool_counts_survive_incomplete_samples() {
-        let w = world();
-        let (w, ma, _) = metered(w);
-        let links = &w.a.links;
-        let sample = |round, registrations, deregistrations, blocks| {
-            Some((
-                round,
-                rdma_verbs::PoolSizing {
-                    blocks,
-                    registrations,
-                    deregistrations,
-                    ..Default::default()
-                },
-            ))
-        };
-        let counts = || {
-            (
-                ma.count(Event::RdmaPoolRegistrations),
-                ma.count(Event::RdmaPoolDeregistrations),
-            )
-        };
-        links.publish_pool_sizing(&ma, sample(1, 5, 0, 6));
-        assert_eq!(counts(), (5, 0));
-        links.publish_pool_sizing(&ma, None);
-        assert_eq!(ma.gauge(Gauge::RdmaPoolBlocks), 6, "kept");
-        links.publish_pool_sizing(&ma, sample(1, 0, 0, 1));
-        assert_eq!(ma.gauge(Gauge::RdmaPoolBlocks), 1);
-        links.publish_pool_sizing(&ma, sample(1, 5, 0, 6));
-        assert_eq!(counts(), (5, 0), "not counted twice");
-        links.publish_pool_sizing(&ma, sample(1, 7, 3, 5));
-        assert_eq!(counts(), (7, 3));
-        links.publish_pool_sizing(&ma, sample(2, 2, 1, 2));
-        assert_eq!(counts(), (9, 4), "a new round counts from zero");
-        links.publish_pool_sizing(&ma, sample(2, 2, 1, 2));
-        assert_eq!(counts(), (9, 4));
-    }
-
-    #[test]
-    /// The pool sizing names its activation round: closing keeps the round
-    /// and reactivating starts the next one.
-    fn pool_sizing_round_follows_activation() {
-        let mut w = world();
-        let env = w.env.clone();
-        let (first, _) = w.a.links.pool_sizing().unwrap();
-        w.a.links.close();
-        pump!(w);
-        assert!(w.a.owner.drained());
-        let (closed, sizing) = w.a.links.pool_sizing().unwrap();
-        assert_eq!(closed, first);
-        assert_eq!(sizing, rdma_verbs::PoolSizing::default(), "no active rails");
-        let admission = w.a.admission.clone();
-        let rails = drive!(
-            w,
-            w.a.links
-                .activate(vec![mapping(1)], &admission, 2 * BUFFER_LEN, &scope(&env))
-        )
-        .unwrap();
-        assert_eq!(rails.len(), 1);
-        let (second, sizing) = w.a.links.pool_sizing().unwrap();
-        assert_eq!(second, first + 1);
-        assert_eq!((sizing.blocks, sizing.registrations), (1, 0));
-    }
-
-    #[test]
     /// Link breaks are published by reason, once each, and link states as
     /// gauges; both show up on `/metrics`.
     fn link_breaks_and_states_are_published() {
@@ -1164,7 +974,6 @@ pub(crate) mod send_in_place {
         ma.write_prometheus(&mut out).unwrap();
         for line in [
             "racer_rdma_link_breaks_total{reason=\"abandoned\"} 1",
-            "racer_rdma_link_breaks_total{reason=\"grant_expired\"} 0",
             "racer_rdma_link_setups_total{outcome=\"declined\"} 1",
             "racer_rdma_links_ready 0",
             "racer_rdma_links_backoff ",
@@ -1333,13 +1142,13 @@ pub(crate) mod send_in_place {
         drop(w);
     }
 
-    /// A receiver parked on an exhausted rail is woken by the release that
+    /// A receiver parked on an exhausted rail is woken by the write that
     /// frees a slot, with no polling: the request is pending until the sender
-    /// declines a grant, then granted and reported as waited. One whose wait
-    /// limit has passed fails `Overloaded`, and one that finds a slot free is
-    /// granted without waiting.
+    /// writes the granted page, then granted and reported as waited. One
+    /// whose wait limit has passed fails `Overloaded`, and one that finds a
+    /// slot free is granted without waiting.
     #[test]
-    fn parked_grant_wakes_when_a_grant_is_released() {
+    fn parked_grant_wakes_when_a_grant_is_written() {
         let mut w = world();
         let env = w.env.clone();
         let (a, b) = (w.a.links.local().clone(), w.b.links.local().clone());
@@ -1380,11 +1189,16 @@ pub(crate) mod send_in_place {
             pump!(w);
         }
         assert_eq!(w.a.links.grant_waiters(), 1);
-        // The sender declines the first grant: the parked request takes the
+        // The sender writes the first grant: the parked request takes the
         // freed buffer.
         let header = STANDARD.decode(first.header_value()).unwrap();
         let grant = AuthenticatedGrant::decode(&header, RAIL, TransferId([1; 16])).unwrap();
-        w.b.links.release(&a, &grant);
+        let page = page(&w.b.admission.clone(), 35, 0x5a);
+        drive!(w, w.b.links.send(&a, &grant, &page, &scope)).unwrap();
+        assert!(matches!(
+            drive!(w, poll_fn(|cx| first.arrival.poll(cx))),
+            Ok(Arrival::Page(_))
+        ));
         let (pending, waited) = drive!(w, parked).unwrap();
         assert!(waited);
         assert_eq!(pending.rail(), RAIL);
@@ -1609,29 +1423,6 @@ fn half_open_link_after_peer_restart_recovers_when_the_peer_initiates() {
     let (_, id_b) = w.b.links.ready(&a, RAIL).expect("restarted peer ready");
     assert_eq!(id_a, id_b);
     assert_ne!(id_a, old, "the stale link was replaced");
-}
-
-/// The survivor's first use of the half-open link fails at
-/// the transport and breaks it, so its own setups resume after the backoff.
-#[test]
-fn half_open_link_after_peer_restart_breaks_on_first_use() {
-    let mut w = world();
-    let env = w.env.clone();
-    let b = node_id(2);
-    link_up(&env, &mut w);
-    restart_b(&env, &mut w);
-    assert!(w.a.links.ready(&b, RAIL).is_some());
-    let scope = scope(&env);
-    // The grant itself may be posted before the transport reports the dead
-    // peer; either way the link must not stay ready.
-    let _ = drive!(w, w.a.links.grant(&b, RAIL, TransferId([6; 16]), &scope));
-    pump!(w);
-    assert!(w.a.links.ready(&b, RAIL).is_none(), "half-open link broke");
-    for _ in 0..8 {
-        w.clock.advance(SETUP_DEADLINE);
-        pump!(w);
-    }
-    assert!(w.a.links.wants(&b, RAIL));
 }
 
 /// Setup tasks hold an `Rc<Links>` (see `connect_link`), so `Links::tasks` is

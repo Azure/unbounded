@@ -1083,50 +1083,19 @@ pub struct WorkerApplication {
     /// `rdma_verbs::Client::device_losses`), so only new ones close the round.
     rdma_losses_seen: u64,
 
-    /// Rails lost to a removed device, as `(device, hardware key)`, until
-    /// RDMA reactivates. While set, activation waits for every key to be
-    /// back in sysfs and for the old round to drain.
+    /// Rails lost to a removed device, as `(device, hardware key)`. Once
+    /// set, RDMA stays disabled until the process restarts.
     rdma_lost: Option<Vec<(String, String)>>,
 
-    /// What reactivation after a device loss last waited for, as logged, so
-    /// each change logs once.
+    /// What a pending activation last waited for, as logged, so each change
+    /// logs once.
     rdma_waiting: Option<String>,
-    /// Since when, and as which names per lost device, sysfs has shown the
-    /// lost devices back unchanged (see `RAIL_SETTLE`).
-    rdma_settle: Option<(std::time::Instant, Vec<Vec<String>>)>,
-
-    /// Reactivation attempts that found the lost devices back but unusable.
-    rdma_attempts: u32,
-
-    /// `RAIL_SETTLE`, shortened by tests.
-    rail_settle: std::time::Duration,
-
-    /// Verbs character devices in sysfs and where to create fresh nodes for
-    /// them before reactivating (see `crate::rdma::refresh_char_devices`).
-    /// `None` in tests, which must not create device nodes on the host.
-    rdma_char_devices: Option<(std::path::PathBuf, std::path::PathBuf)>,
-
-    /// The sysfs `(major, minor)` numbers the nodes were last refreshed for
-    /// since the last device loss; `None` before the first refresh. A device
-    /// that comes back with other numbers, or whose node went missing, is
-    /// refreshed again. The flag records whether that refresh succeeded.
-    rdma_char_refreshed: Option<(Vec<(u32, u32)>, bool)>,
 
     /// Next sysfs presence probe of the active rails.
     rail_probe: std::time::Instant,
 
     /// Where the presence probe reads RDMA devices (sysfs, or a test tree).
     rdma_sysfs: std::path::PathBuf,
-
-    /// Next sysfs rescan for RDMA devices while none is discovered.
-    rdma_rescan: std::time::Instant,
-
-    /// Discoverable devices the last rescan saw, so each change logs once.
-    rdma_rescan_seen: Option<Vec<String>>,
-
-    /// When the rescan last saw the discoverable devices change; they are
-    /// opened only once unchanged for the settle time.
-    rdma_rescan_changed: std::time::Instant,
 
     telemetry: Rc<Telemetry>,
 
@@ -1617,21 +1586,8 @@ impl WorkerApplication {
             rdma_losses_seen: 0,
             rdma_lost: None,
             rdma_waiting: None,
-            rdma_settle: None,
-            rdma_attempts: 0,
-            rail_settle: native::RAIL_SETTLE,
-            rdma_char_devices: (!cfg!(test)).then(|| {
-                (
-                    crate::rdma::SYSFS_INFINIBAND_VERBS.into(),
-                    crate::rdma::DEV_CHAR.into(),
-                )
-            }),
-            rdma_char_refreshed: None,
             rail_probe: started,
             rdma_sysfs: crate::rdma::SYSFS_INFINIBAND.into(),
-            rdma_rescan: started,
-            rdma_rescan_seen: None,
-            rdma_rescan_changed: started,
             telemetry: Rc::new(telemetry),
             directory: directory.clone(),
             node,
@@ -2213,15 +2169,10 @@ impl WorkerApplication {
         metrics.observe_memory(memory);
     }
 
-    /// Set the memory pressure every idle pool sizes for. The registered RDMA
-    /// pools are node-wide; every worker sees the same level, so setting it
-    /// from each is idempotent.
+    /// Set the memory pressure every idle pool sizes for.
     pub(crate) fn set_pool_pressure(&self, pressure: page_alloc::Pressure) {
         self.store.writer.set_staging_pressure(pressure);
         self.memory.buffers().set_idle_pressure(pressure);
-        if let Some(links) = &self.links {
-            links.set_pool_pressure(pressure);
-        }
     }
 
     /// Idle statistics of the staging slab pool.

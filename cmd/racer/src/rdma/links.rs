@@ -23,7 +23,7 @@ use std::sync::PoisonError;
 use std::time::Duration;
 use std::time::Instant;
 
-/// Signed `Accept` extension naming the receiver's in-band grant.
+/// Signed `Accept` extension naming the receiver's RDMA window.
 pub const GRANT_HEADER: &str = "racer-rdma-grant";
 
 /// Page buffer length: `MAX_CIPHERTEXT` rounded up to 2 MiB.
@@ -37,7 +37,7 @@ pub const BUFFER_LEN: usize = (MAX_CIPHERTEXT + HUGE_PAGE - 1) & !(HUGE_PAGE - 1
 /// Huge page size buffers are aligned to.
 const HUGE_PAGE: usize = 2 << 20;
 
-/// A ready link with no grant, write, or release this long closes.
+/// A ready link with no grant or write this long closes.
 pub const LINK_IDLE: Duration = Duration::from_secs(120);
 
 /// Incoming setups accepted per (peer, rail) per this interval.
@@ -49,28 +49,14 @@ pub const SETUP_DEADLINE: Duration = rdma_verbs::SETUP_TIMEOUT;
 /// Default for [`Links::page_timeout`].
 const DEFAULT_PAGE_TIMEOUT: Duration = Duration::from_secs(5);
 
-const GRANT_PREFIX: &[u8] = b"racer-rdma-grant-v2\0";
-const GRANT_LEN: usize = GRANT_PREFIX.len() + 8 + 4 + 4 + 2;
+const GRANT_PREFIX: &[u8] = b"racer-rdma-grant-v3\0";
+const GRANT_LEN: usize = GRANT_PREFIX.len() + 8 + 4 + 4 + 2 + 4 + 8;
 const COMPLETE_PREFIX: &[u8] = b"racer-rdma-complete-v2\0";
 const COMPLETE_LEN: usize = COMPLETE_PREFIX.len() + 8 + 4 + 4 + 16;
 
 /// Page buffers a node-wide registered budget funds.
 pub fn buffer_count(registered_bytes: usize) -> usize {
     registered_bytes / BUFFER_LEN
-}
-
-/// Fewest and most page buffers in one registered block. Each rail registers
-/// one block at activation and adds or drops blocks as its demand changes
-/// (see `designs/racer-pool-control.md`), so a block trades registration
-/// churn against memory held above demand.
-const BLOCK_BUFFERS: std::ops::RangeInclusive<usize> = 2..=32;
-
-/// Page buffers in one registered block of a rail funding `buffers_per_rail`:
-/// an eighth of the rail, within [`BLOCK_BUFFERS`] and never above the rail.
-pub fn block_buffers(buffers_per_rail: usize) -> usize {
-    (buffers_per_rail / 8)
-        .clamp(*BLOCK_BUFFERS.start(), *BLOCK_BUFFERS.end())
-        .min(buffers_per_rail)
 }
 
 /// RDMA devices a node-wide registered budget funds out of `devices`.
@@ -109,8 +95,9 @@ pub fn grants_per_link(buffers_per_rail: usize) -> u32 {
 /// page buffer ([`Links::grant_parked`]). A grant is held from the request
 /// until the sender's page lands, so exhaustion usually means a slow sender
 /// (its disk), not a broken link, and the registered pool is the receiver's
-/// concurrency limit. A parked request costs no CPU until a release wakes it
-/// in arrival order, so the wait covers several grant lifetimes (each a
+/// concurrency limit. A parked request costs no CPU until a returning
+/// buffer wakes it in arrival order, so the wait covers several grant
+/// lifetimes (each a
 /// sender disk read under load, often hundreds of milliseconds) rather than
 /// failing the page into a full range-window retry. A request still parked
 /// at the limit fails `Overloaded` and its range window retries it, rather
@@ -324,15 +311,6 @@ pub enum SetupOutcome {
     Failed,
 }
 
-/// Pool block counts already recorded for one activation round (see
-/// [`rdma_verbs::PoolSizings::round`]).
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-struct PoolSeen {
-    round: u64,
-    registrations: u64,
-    deregistrations: u64,
-}
-
 /// Per-worker facade over the node owner.
 pub struct Links {
     client: Client,
@@ -348,16 +326,12 @@ pub struct Links {
     draining: Cell<bool>,
 
     /// Owner break counters last recorded, by [`rdma_verbs::BreakReason`]
-    /// index, so [`Self::sync_link_metrics`] records only the growth.
+    /// index, so [`Self::sync_link_metrics`] records only the increase.
     breaks_seen: Cell<[u64; rdma_verbs::BreakReason::ALL.len()]>,
 
     /// Owner loop counters last recorded, so [`Self::sync_link_metrics`]
-    /// records only the growth.
+    /// records only the increase.
     loop_seen: Cell<rdma_verbs::OwnerLoop>,
-
-    /// Block registrations and deregistrations last recorded, summed over
-    /// rails, so [`Self::sync_link_metrics`] records only the growth.
-    pool_seen: Cell<PoolSeen>,
 
     /// [`OWNER_STALL`], shorter in tests.
     owner_stall: Duration,
@@ -391,7 +365,6 @@ impl Links {
             draining: Cell::new(false),
             breaks_seen: Cell::new([0; rdma_verbs::BreakReason::ALL.len()]),
             loop_seen: Cell::new(rdma_verbs::OwnerLoop::default()),
-            pool_seen: Cell::new(PoolSeen::default()),
             owner_stall: OWNER_STALL,
             metrics: None,
             ctx,
@@ -520,7 +493,6 @@ impl Links {
                 BreakReason::Closed => Event::RdmaLinkBreakClosed,
                 BreakReason::Abandoned => Event::RdmaLinkBreakAbandoned,
                 BreakReason::Declined => Event::RdmaLinkBreakDeclined,
-                BreakReason::GrantExpired => Event::RdmaLinkBreakGrantExpired,
                 BreakReason::DeviceLost => Event::RdmaLinkBreakDeviceLost,
             };
             metrics.record(event, grown);
@@ -557,105 +529,6 @@ impl Links {
         ] {
             metrics.set_gauge(gauge, value as u64);
         }
-        self.sync_pool_metrics(metrics);
-    }
-
-    /// Publish how the registered pools are sized, summed over active rails.
-    fn sync_pool_metrics(&self, metrics: &crate::telemetry::Metrics) {
-        self.publish_pool_sizing(metrics, self.pool_sizing());
-    }
-
-    /// Publish `sample`, an activation round and its pools' sizing summed
-    /// over active rails. Without one (the owner was changing the pool
-    /// table), keep the last sample: a partial sum would read as a drop.
-    fn publish_pool_sizing(
-        &self,
-        metrics: &crate::telemetry::Metrics,
-        sample: Option<(u64, rdma_verbs::PoolSizing)>,
-    ) {
-        use crate::telemetry::{Event, Gauge};
-        let Some((round, sizing)) = sample else {
-            return;
-        };
-        let bytes = |buffers: usize| (buffers * BUFFER_LEN) as u64;
-        for (gauge, value) in [
-            (Gauge::RdmaPoolCapacityBytes, bytes(sizing.capacity)),
-            (Gauge::RdmaPoolRegisteredBytes, bytes(sizing.registered)),
-            (Gauge::RdmaPoolTargetBytes, bytes(sizing.target)),
-            (Gauge::RdmaPoolInUseBytes, bytes(sizing.in_use)),
-            (Gauge::RdmaPoolBlocks, sizing.blocks as u64),
-            (Gauge::RdmaPoolDrainingBlocks, sizing.draining as u64),
-            (
-                Gauge::RdmaPoolRegisterNanoseconds,
-                u64::try_from(sizing.register.as_nanos()).unwrap_or(u64::MAX),
-            ),
-            (Gauge::RdmaPoolHoldSeconds, sizing.hold.as_secs()),
-        ] {
-            metrics.set_gauge(gauge, value);
-        }
-        // Counts restart only with a new round. Within one they only grow,
-        // so a lower sum (rails leaving the active set) is not a reset.
-        let seen = self.pool_seen.get();
-        let before = if seen.round == round {
-            seen
-        } else {
-            PoolSeen {
-                round,
-                ..PoolSeen::default()
-            }
-        };
-        self.pool_seen.set(PoolSeen {
-            round,
-            registrations: before.registrations.max(sizing.registrations),
-            deregistrations: before.deregistrations.max(sizing.deregistrations),
-        });
-        for (event, now, before) in [
-            (
-                Event::RdmaPoolRegistrations,
-                sizing.registrations,
-                before.registrations,
-            ),
-            (
-                Event::RdmaPoolDeregistrations,
-                sizing.deregistrations,
-                before.deregistrations,
-            ),
-        ] {
-            let grown = now.saturating_sub(before);
-            if grown > 0 {
-                metrics.record(event, grown);
-            }
-        }
-    }
-
-    /// How the registered pools are sized, summed over active rails, and
-    /// the activation round they belong to; the register and hold times are
-    /// the slowest rail's. `None` while the owner is changing the pool
-    /// table, rather than a sum that misses some rails.
-    pub fn pool_sizing(&self) -> Option<(u64, rdma_verbs::PoolSizing)> {
-        let sizings = self.client.pool_sizings()?;
-        let mut total = rdma_verbs::PoolSizing::default();
-        for rail in self.active() {
-            let Some(sizing) = sizings.rails.get(&rail.rail.0) else {
-                continue;
-            };
-            total.capacity += sizing.capacity;
-            total.registered += sizing.registered;
-            total.target += sizing.target;
-            total.in_use += sizing.in_use;
-            total.blocks += sizing.blocks;
-            total.draining += sizing.draining;
-            total.registrations += sizing.registrations;
-            total.deregistrations += sizing.deregistrations;
-            total.register = total.register.max(sizing.register);
-            total.hold = total.hold.max(sizing.hold);
-        }
-        Some((sizings.round, total))
-    }
-
-    /// Memory pressure the registered pools size for.
-    pub fn set_pool_pressure(&self, pressure: page_alloc::Pressure) {
-        self.client.set_pool_pressure(pressure);
     }
 
     /// As [`Self::record_http_fallback`], because no ready link to the peer existed.
@@ -851,24 +724,13 @@ impl Links {
         }
         let buffers = buffer_count(registered_bytes / publication.len());
         let pool_bytes = buffers * BUFFER_LEN;
-        let block_bytes = block_buffers(buffers) * BUFFER_LEN;
-        // Activation registers one block per rail; later blocks reserve their
-        // own charge as the owner registers them, so the registered budget is
-        // a ceiling rather than memory pinned up front.
         let guard = admission
             .reserve(
                 None,
                 ResourceClass::Registered,
-                block_bytes * publication.len(),
+                pool_bytes * publication.len(),
             )
             .map(|q| Arc::new(q) as rdma_verbs::Guard)?;
-        let shared = admission.shared();
-        let charge = move |bytes| {
-            shared
-                .reserve(ResourceClass::Registered, bytes)
-                .ok()
-                .map(|q| Arc::new(q) as rdma_verbs::Guard)
-        };
         let requested = publication.clone();
         let selected = self
             .wait(
@@ -892,10 +754,6 @@ impl Links {
                     grants_per_link: grants_per_link(buffers),
                     idle: LINK_IDLE,
                     guard,
-                    growth: Some(rdma_verbs::Growth {
-                        block_bytes,
-                        charge: Box::new(charge),
-                    }),
                 }),
                 scope,
             )
@@ -947,8 +805,7 @@ impl Links {
         self.client.device_losses()
     }
 
-    /// True once the closed node freed every native object, so a new
-    /// activation can reopen it.
+    /// True once the closed node freed every native object.
     pub fn drained(&self) -> bool {
         self.client.drained()
     }
@@ -966,7 +823,7 @@ impl Links {
     }
 
     /// Close the node: every link breaks and the owner drains. A later
-    /// [`Self::activate`] reopens once drained.
+    /// [`Self::activate`] reopens once drained, unless a device was lost.
     pub fn close(&self) {
         self.node.reset();
         self.client.close();
@@ -1065,7 +922,6 @@ impl Links {
         let setup = link_setup::Setup::new(
             rail,
             opened.setup.endpoint.to_bytes(),
-            opened.setup.recv_credits,
             opened.setup.grants_per_link,
             &self.ctx.rng,
         );
@@ -1097,7 +953,6 @@ impl Links {
             let link_id = link_setup::LinkId::for_setup(ours, &remote.nonce);
             let remote = rdma_verbs::Setup {
                 endpoint: rdma_verbs::Endpoint::from_bytes(&remote.endpoint)?,
-                recv_credits: remote.recv_credits,
                 grants_per_link: remote.grants_per_link,
             };
             self.wait(self.client.connect(key, epoch, remote, link_id.0), scope)
@@ -1164,7 +1019,6 @@ impl Links {
                     key,
                     rdma_verbs::Setup {
                         endpoint: rdma_verbs::Endpoint::from_bytes(&decoded.endpoint)?,
-                        recv_credits: decoded.recv_credits,
                         grants_per_link: decoded.grants_per_link,
                     },
                     link_id.0,
@@ -1179,7 +1033,6 @@ impl Links {
             rail,
             nonce,
             endpoint: opened.setup.endpoint.to_bytes(),
-            recv_credits: opened.setup.recv_credits,
             grants_per_link: opened.setup.grants_per_link,
         };
         Ok(setup.encode())
@@ -1227,13 +1080,10 @@ impl Links {
         let length = MAX_CIPHERTEXT as u32;
         let key = link_key(peer, rail);
         let op = match park {
-            Some(until) => {
-                self.client
-                    .grant_parked(key, epoch, transfer.0, length, scope.deadline.0, until)
-            }
-            None => self
+            Some(until) => self
                 .client
-                .grant(key, epoch, transfer.0, length, scope.deadline.0),
+                .grant_parked(key, epoch, length, scope.deadline.0, until),
+            None => self.client.grant(key, epoch, length, scope.deadline.0),
         };
         let granted = match self.wait(op, scope).await {
             Ok(granted) => granted,
@@ -1255,6 +1105,8 @@ impl Links {
             tag: granted.tag,
             length,
             rail,
+            rkey: granted.rkey,
+            addr: granted.addr,
             transfer,
             arrival: granted.arrival,
         };
@@ -1297,70 +1149,25 @@ impl Links {
         let key = link_key(peer, grant.rail);
         let written = self
             .wait(
-                self.client
-                    .write(key, epoch, grant.tag, source, scope.deadline.0),
+                self.client.write(
+                    key,
+                    epoch,
+                    grant.tag,
+                    grant.rkey,
+                    grant.addr,
+                    grant.length,
+                    source,
+                    scope.deadline.0,
+                ),
                 scope,
             )
             .await;
-        if let Err(error) = written {
-            // Cancellation or the deadline can win before or after the owner
-            // consumed the tag. Release is idempotent per epoch: it frees a
-            // grant the write never used and completes at once for a tag
-            // already written, so the link survives either way.
-            if matches!(error, Error::Canceled | Error::DeadlineExceeded) {
-                self.release_epoch(key, epoch, grant.tag);
-            }
-            return Err(error);
-        }
+        written?;
         self.record(crate::telemetry::Event::RdmaPagesSent, 1);
         self.record(crate::telemetry::Event::RdmaSentBytes, length as u64);
         Ok(NativeSent {
             value: completion_value(grant.link, grant.tag, length as u32, grant.transfer),
         })
-    }
-
-    /// Sender: decline the peer's grant if its link is still the granted one.
-    ///
-    /// The owner matches the grant's link id against its own link table,
-    /// not the worker snapshot: a snapshot that lags a just-ready link would
-    /// otherwise skip the release and leave the peer's grant exposed until
-    /// its deadline, which breaks the peer's link. Release is idempotent on
-    /// the owner, and a grant whose link is gone has nothing to release.
-    ///
-    /// Unlike [`Self::rail_ready`], a stalled owner or a draining node does
-    /// not skip the release: the command is queued and runs when the owner
-    /// resumes, instead of letting the peer's grant expire.
-    pub fn release(&self, peer: &NodeId, grant: &AuthenticatedGrant) {
-        if self.client.closed()
-            || !LinkNode::lock(&self.node.active)
-                .iter()
-                .any(|m| m.rail == grant.rail)
-        {
-            return;
-        }
-        let key = link_key(peer, grant.rail);
-        let release = self.client.release_link(key, grant.link, grant.tag);
-        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-        // Refused before the owner saw it (full queue): break the link on
-        // the guaranteed path, as `release_epoch` does.
-        if let std::task::Poll::Ready(Err(rdma_verbs::Error::Overloaded)) = release.poll(&mut cx)
-            && let LinkState::Ready { epoch, link_id } = self.client.link(key)
-            && link_id == grant.link
-        {
-            self.client.break_link(key, epoch);
-        }
-    }
-
-    /// Send `Release` for `tag` on `key`'s link at `epoch`.
-    fn release_epoch(&self, key: LinkKey, epoch: Epoch, tag: u32) {
-        let release = self.client.release(key, epoch, tag);
-        // An op that failed before the owner saw it (full queue, owner
-        // gone) never sends `Release`; the peer would hold the window until
-        // its deadline. Break the epoch on the guaranteed path instead.
-        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-        if let std::task::Poll::Ready(Err(_)) = release.poll(&mut cx) {
-            self.client.break_link(key, epoch);
-        }
     }
 }
 
@@ -1386,13 +1193,15 @@ pub(crate) fn completion_value(link: u64, tag: u32, length: u32, transfer: Trans
     bytes
 }
 
-fn grant_value(link: u64, tag: u32, length: u32, rail: RailId) -> Vec<u8> {
+fn grant_value(link: u64, tag: u32, length: u32, rail: RailId, rkey: u32, addr: u64) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(GRANT_LEN);
     bytes.extend_from_slice(GRANT_PREFIX);
     bytes.extend_from_slice(&link.to_be_bytes());
     bytes.extend_from_slice(&tag.to_be_bytes());
     bytes.extend_from_slice(&length.to_be_bytes());
     bytes.extend_from_slice(&rail.0.to_be_bytes());
+    bytes.extend_from_slice(&rkey.to_be_bytes());
+    bytes.extend_from_slice(&addr.to_be_bytes());
     bytes
 }
 
@@ -1404,6 +1213,8 @@ pub struct PendingReceive {
     tag: u32,
     length: u32,
     rail: RailId,
+    rkey: u32,
+    addr: u64,
     transfer: TransferId,
     arrival: Op<Arrival>,
 
@@ -1433,7 +1244,14 @@ impl PendingReceive {
     /// Base64 value of the signed `GRANT_HEADER` extension.
     pub fn header_value(&self) -> Vec<u8> {
         STANDARD
-            .encode(grant_value(self.link, self.tag, self.length, self.rail))
+            .encode(grant_value(
+                self.link,
+                self.tag,
+                self.length,
+                self.rail,
+                self.rkey,
+                self.addr,
+            ))
             .into_bytes()
     }
 
@@ -1445,15 +1263,6 @@ impl PendingReceive {
     /// Per-link tag.
     pub fn tag(&self) -> u32 {
         self.tag
-    }
-
-    /// Poll the arrival directly (tests of the fallback path).
-    #[cfg(test)]
-    pub(crate) fn poll_arrival(
-        &self,
-        cx: &mut std::task::Context<'_>,
-    ) -> Poll<rdma_verbs::Result<Arrival>> {
-        self.arrival.poll(cx)
     }
 
     /// Requires the signed `COMPLETION_HEADER` to name this link, tag, transfer,
@@ -1507,7 +1316,6 @@ impl PendingReceive {
             .await;
         let page = match arrival {
             Ok(Arrival::Page(page)) => page,
-            Ok(Arrival::Released) => return Err(Error::Io),
             Err(error @ Error::Canceled) => return Err(error),
             Err(_) => {
                 scope.check()?;
@@ -1542,6 +1350,8 @@ pub struct AuthenticatedGrant {
     pub tag: u32,
     pub length: u32,
     pub rail: RailId,
+    pub rkey: u32,
+    pub addr: u64,
     pub transfer: TransferId,
 }
 
@@ -1555,7 +1365,7 @@ impl AuthenticatedGrant {
         )
     }
 
-    fn decode(bytes: &[u8], rail: RailId, transfer: TransferId) -> Result<Self> {
+    pub(crate) fn decode(bytes: &[u8], rail: RailId, transfer: TransferId) -> Result<Self> {
         if bytes.len() != GRANT_LEN || !bytes.starts_with(GRANT_PREFIX) {
             return Err(Error::InvalidRequest);
         }
@@ -1565,6 +1375,8 @@ impl AuthenticatedGrant {
             tag: u32::from_be_bytes(b[8..12].try_into().unwrap()),
             length: u32::from_be_bytes(b[12..16].try_into().unwrap()),
             rail: RailId(u16::from_be_bytes([b[16], b[17]])),
+            rkey: u32::from_be_bytes(b[18..22].try_into().unwrap()),
+            addr: u64::from_be_bytes(b[22..30].try_into().unwrap()),
             transfer,
         };
         if grant.rail != rail {

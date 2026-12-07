@@ -224,37 +224,17 @@ fn native_scope_within(scope: &RequestScope, limit: Duration) -> RequestScope {
 /// `scope` bounded by the RDMA page timeout of `links`, for one page's grant
 /// or write: past it the page goes over HTTP.
 /// A native (RDMA) exchange the receiver granted: its binding, verified
-/// accept head, and grant. Dropped without [`Self::take`], it releases the
-/// grant, so a request that fails or answers over HTTP before
-/// [`Transfers::send_native`] runs does not leave the receiver's grant to
-/// expire and break its link.
-pub(super) struct AdmittedNative<'a> {
+/// accept head, and the signed grant naming the receiver's window.
+pub(super) struct AdmittedNative {
     binding: Binding,
     accept: VerifiedHead,
-    grant: GrantRelease<'a>,
+    grant: AuthenticatedGrant,
 }
 
-impl AdmittedNative<'_> {
-    /// Hand the grant to [`Transfers::send_native`], which releases it.
+impl AdmittedNative {
+    /// Hand the grant to [`Transfers::send_native`].
     pub(super) fn take(self) -> (Binding, VerifiedHead, AuthenticatedGrant) {
-        let mut guard = self.grant;
-        let grant = guard.grant.take().expect("an admitted grant is taken once");
-        (self.binding, self.accept, grant)
-    }
-}
-
-/// Releases a peer's grant on drop unless taken.
-struct GrantRelease<'a> {
-    links: &'a crate::rdma::Links,
-    peer: NodeId,
-    grant: Option<AuthenticatedGrant>,
-}
-
-impl Drop for GrantRelease<'_> {
-    fn drop(&mut self) {
-        if let Some(grant) = self.grant.take() {
-            self.links.release(&self.peer, &grant);
-        }
+        (self.binding, self.accept, self.grant)
     }
 }
 
@@ -366,10 +346,9 @@ impl Transfers {
     }
 
     /// Sender side of one page: write into the receiver's signed grant with
-    /// immediate, then send one signed response head, `Complete`, or release
-    /// the grant and fall back to the HTTP body (`designs/racer-rdma-sessions.md`,
-    /// "Per-page protocol"). Every granted tag gets exactly one write or release
-    /// unless the link breaks, which fences everything.
+    /// immediate, then send one signed response head, `Complete`, or fall
+    /// back to the HTTP body. A receiver that sees no write revokes the
+    /// grant at its deadline; a late write may break the link.
     pub(super) async fn send_native(
         &self,
         connection: ConnectionLease,
@@ -387,7 +366,6 @@ impl Transfers {
         let (PeerResponse::Page { ciphertext, .. } | PeerResponse::Selected { ciphertext, .. }) =
             &response.response
         else {
-            links.release(peer, &grant);
             links.record_send_declined(true);
             return Ok((connection, false));
         };
@@ -413,15 +391,11 @@ impl Transfers {
         })();
         let (bounded, plan) = match checked {
             Ok(checked) => checked,
-            Err(error) => {
-                links.release(peer, &grant);
-                return Err(error);
-            }
+            Err(error) => return Err(error),
         };
         let scope = &bounded;
         // The receiver chose the rail; it must be one both ends publish.
         if !crate::rdma::admits_rail(plan, membership, self.signatures.node(), peer, binding.rail) {
-            links.release(peer, &grant);
             links.record_send_declined(false);
             return Ok((connection, false));
         }
@@ -432,16 +406,12 @@ impl Transfers {
                 binding.response = response;
                 previous
             }
-            Err(error) => {
-                links.release(peer, &grant);
-                return Err(error);
-            }
+            Err(error) => return Err(error),
         };
-        // `Links::send` writes the page in place, or stages a copy without ODP.
-        // The write gets the page timeout, not the whole request: a write the
-        // link cannot finish by then goes over HTTP in this same exchange. The
-        // receiver's grant stays held until our release (or the link break)
-        // reaches it, so a late write cannot land in a reused buffer.
+        // `Links::send` writes the page in place. The write gets the page
+        // timeout, not the whole request: a write the link cannot finish by
+        // then goes over HTTP in this same exchange. The receiver revokes
+        // the grant at its deadline; a later write may break the link.
         let sending = scope.clock().now();
         let sent = links
             .send(peer, &grant, ciphertext, &page_scope(links, scope))
@@ -452,7 +422,6 @@ impl Transfers {
                 sent
             }
             Err(error) => {
-                links.release(peer, &grant);
                 if !native_failure(error, scope) {
                     return Err(error);
                 }
@@ -582,9 +551,9 @@ impl Transfers {
         }
         // Take a free slot on the chosen rail, or else on another NUMA-local rail,
         // then park on the chosen rail until a slot frees (oldest request first).
-        // Waiting costs nothing until a release wakes it; other NUMA nodes' rails
-        // would land the page in remote memory, and when one rail is out of
-        // buffers the rest usually are too.
+        // Waiting costs nothing until a returned buffer wakes it; other NUMA
+        // nodes' rails would land the page in remote memory, and when one
+        // rail is out of buffers the rest usually are too.
         let spares = spare_rails(rail, &links.local_rails(&peer), |r| {
             links.ready(&peer, r).is_some()
                 && crate::rdma::admits_rail(plan, membership, self.signatures.node(), &peer, r)
@@ -649,10 +618,10 @@ impl Transfers {
         request: &SignedRequest,
         control: SignedHead,
         scope: &RequestScope,
-    ) -> Result<Option<AdmittedNative<'_>>> {
-        let Some(links) = &self.links else {
+    ) -> Result<Option<AdmittedNative>> {
+        if self.links.is_none() {
             return Ok(None);
-        };
+        }
         let signatures = &self.signatures;
         let binding = Binding::parse_accept(&control)?;
         if binding.request != envelope_digest(&request.authentication)?
@@ -681,13 +650,9 @@ impl Transfers {
         )?;
         let grant = AuthenticatedGrant::from_verified(&verified, binding.rail, binding.transfer)?;
         Ok(Some(AdmittedNative {
-            grant: GrantRelease {
-                links,
-                peer: verified.peer.node().clone(),
-                grant: Some(grant),
-            },
             binding,
             accept: verified,
+            grant,
         }))
     }
     async fn read_ciphertext(
@@ -766,7 +731,7 @@ impl Transfers {
             if let Some(links) = &self.links {
                 links.record_http_fallback();
             }
-            // The owner keeps the tag until the sender's release arrives.
+            // The owner keeps the grant until its deadline revokes it.
             drop(pending);
             return self
                 .receive_fallback(connection, authentication, length, scope, watch)
@@ -2581,24 +2546,6 @@ mod tests {
             assert_eq!(ours, theirs);
         }
 
-        /// An admitted grant dropped before `send_native` takes it (the
-        /// request failed, was shed, or answers over HTTP) is released, so
-        /// the receiver's grant does not expire and break its link.
-        #[test]
-        fn dropped_admitted_grant_is_released() {
-            use crate::rdma::links::tests::{grant_to_b, link_up, was_released, world};
-            let mut w = world();
-            let env = w.env.clone();
-            link_up(&env, &mut w);
-            let (pending, grant) = grant_to_b(&env, &mut w, 3);
-            drop(GrantRelease {
-                links: &w.b.links,
-                peer: w.a.links.local().clone(),
-                grant: Some(grant),
-            });
-            assert!(was_released(&mut w, &pending));
-        }
-
         #[test]
         fn native_subdeadline_preserves_parent_deadline_and_cancellation() {
             let scope =
@@ -2890,9 +2837,9 @@ mod tests {
                         crate::peer::protocol::chains(&received.connection)?,
                     )?;
                     let Some(control) = control else {
-                        // Plain HTTP: the sender released the grant.
-                        let arrival = std::future::poll_fn(|cx| pending.poll_arrival(cx)).await;
-                        released.set(matches!(arrival, Ok(rdma_verbs::Arrival::Released)));
+                        // Plain HTTP: there is no in-band release. The
+                        // receiver revokes the grant at its deadline.
+                        released.set(false);
                         let (mut connection, body) = receiver
                             .read_ciphertext(received.connection, None, length, &scope)
                             .await?;
@@ -3025,6 +2972,31 @@ mod tests {
             }
         }
 
+        /// Complete the receiver's grant with a real write so its buffer is
+        /// free for the next case. A failed `finish` consumes the pending
+        /// receive, so this uses the signed grant header directly.
+        fn release_grant(
+            w: &mut crate::rdma::links::tests::World,
+            peer: &NodeId,
+            pending: &crate::rdma::PendingReceive,
+            transfer: TransferId,
+            scope: &RequestScope,
+        ) {
+            use base64::Engine;
+            let header = base64::engine::general_purpose::STANDARD
+                .decode(pending.header_value())
+                .unwrap();
+            let grant = crate::rdma::AuthenticatedGrant::decode(&header, RailId(7), transfer)
+                .expect("grant header");
+            let page = crate::rdma::links::tests::page(&w.b.admission, 35, 1);
+            let _ = crate::rdma::links::tests::drive(
+                &mut w.a.owner,
+                &mut w.b.owner,
+                w.b.links.send(peer, &grant, &page, scope),
+            );
+            crate::rdma::links::tests::pump(&mut w.a.owner, &mut w.b.owner);
+        }
+
         fn page_bytes(result: &Result<Vec<u8>>) -> Vec<u8> {
             result.as_ref().expect("page").clone()
         }
@@ -3085,7 +3057,7 @@ mod tests {
         }
 
         #[test]
-        fn simulated_sender_rejects_cross_site_and_releases_the_grant() {
+        fn simulated_sender_rejects_cross_site_and_leaves_the_grant() {
             let env = racer_io::Env::host();
             for site in ["site2", ""] {
                 for reverse in [false, true] {
@@ -3100,12 +3072,16 @@ mod tests {
                     assert_eq!(page_bytes(&outcome.result), vec![0x5a; 144]);
                     assert_eq!(outcome.sent, Ok(false));
                     assert_eq!(outcome.declined, 1, "the declined send is counted");
-                    assert!(outcome.released, "the receiver's grant is released");
+                    assert!(!outcome.released, "there is no in-band release");
                     assert_eq!(
                         (outcome.completed, outcome.fallbacks, outcome.completions),
                         (0, 0, 0)
                     );
-                    assert_eq!(outcome.free, (Some(2), Some(2)));
+                    assert_eq!(
+                        outcome.free,
+                        (Some(1), Some(2)),
+                        "grant held until deadline"
+                    );
                 }
             }
         }
@@ -3398,14 +3374,8 @@ mod tests {
                         &scope,
                     )
                     .unwrap();
-                let grant = crate::rdma::AuthenticatedGrant {
-                    link: pending.link(),
-                    tag: pending.tag(),
-                    length: crate::rdma::MAX_CIPHERTEXT as u32,
-                    rail: RailId(7),
-                    transfer: binding.transfer,
-                };
                 if !reclaimed {
+                    release_grant(&mut w, &a, &pending, binding.transfer, &scope);
                     let result = drive(
                         &mut w.a.owner,
                         &mut w.b.owner,
@@ -3413,7 +3383,6 @@ mod tests {
                     );
                     assert!(matches!(result, Err(Error::Overloaded)));
                     assert_eq!(admission.used(ResourceClass::Ciphertext), used);
-                    w.b.links.release(&a, &grant);
                 } else {
                     // Admission passes; the lost arrival then fails `Io`.
                     let (epoch, _) = w.a.links.ready(&b, RailId(7)).unwrap();
@@ -3508,21 +3477,14 @@ mod tests {
                         &scope,
                     )
                     .unwrap();
-                let grant = crate::rdma::AuthenticatedGrant {
-                    link: pending.link(),
-                    tag: pending.tag(),
-                    length: crate::rdma::MAX_CIPHERTEXT as u32,
-                    rail: RailId(7),
-                    transfer: binding.transfer,
-                };
                 if mutation < 4 {
+                    release_grant(&mut w, &a, &pending, binding.transfer, &scope);
                     let result = drive(
                         &mut w.a.owner,
                         &mut w.b.owner,
                         pending.finish(&verified, envelope.clone(), &admission, None, &scope),
                     );
                     assert!(matches!(result, Err(Error::Unauthorized)), "{mutation}");
-                    w.b.links.release(&a, &grant);
                 } else {
                     // The link breaks after the sender's completion: the page is
                     // lost and the request fails with `Io`, never a fallback.

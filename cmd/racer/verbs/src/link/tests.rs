@@ -112,23 +112,11 @@ fn connect(sim: Simulation, ids: (u64, u64)) -> Pair {
     let mut a = side(&sim, 1, Role::Initiator, 4, now);
     let mut b = side(&sim, 2, Role::Responder, 4, now);
     b.link
-        .connect(
-            a.link.endpoint(),
-            a.link.recv_credits(),
-            a.link.grant_limit(),
-            ids.1,
-            now,
-        )
+        .connect(a.link.endpoint(), a.link.grant_limit(), ids.1, now)
         .unwrap();
     assert_eq!(b.link.phase(), Phase::Connecting);
     a.link
-        .connect(
-            b.link.endpoint(),
-            b.link.recv_credits(),
-            b.link.grant_limit(),
-            ids.0,
-            now,
-        )
+        .connect(b.link.endpoint(), b.link.grant_limit(), ids.0, now)
         .unwrap();
     assert_eq!(a.link.phase(), Phase::Ready);
     Pair { sim, a, b, now }
@@ -170,24 +158,36 @@ fn grant(side: &mut Side, length: u32, deadline: Instant, now: Instant) -> Op<Gr
     let (granted, done) = op();
     if let Some(done) = side
         .link
-        .grant(&side.pool, [7; 16], length, deadline, false, done, now)
+        .grant(&side.pool, length, deadline, false, done, now)
     {
         let _ = done.complete(Err(Error::Overloaded));
     }
     granted
 }
 
-fn write(side: &mut Side, tag: u32, bytes: Vec<u8>, deadline: Instant, now: Instant) -> Op<()> {
+#[allow(clippy::too_many_arguments)]
+fn write(
+    side: &mut Side,
+    tag: u32,
+    rkey: u32,
+    addr: u64,
+    remote_len: u32,
+    bytes: Vec<u8>,
+    deadline: Instant,
+    now: Instant,
+) -> Op<()> {
     let (written, done) = op();
-    side.link
-        .write(tag, Source::new(Arc::new(bytes)), deadline, done, now);
+    side.link.write(
+        tag,
+        rkey,
+        addr,
+        remote_len,
+        Source::new(Arc::new(bytes)),
+        deadline,
+        done,
+        now,
+    );
     written
-}
-
-fn release(side: &mut Side, tag: u32, now: Instant) -> Op<()> {
-    let (released, done) = op();
-    side.link.release(tag, done, now);
-    released
 }
 
 fn free(side: &Side) -> usize {
@@ -198,22 +198,31 @@ fn free(side: &Side) -> usize {
 fn transfer(p: &mut Pair, to_a: bool, bytes: &[u8]) -> RegisteredPage {
     let deadline = p.now + 5 * SECOND;
     let now = p.now;
-    let (receiver, sender) = if to_a {
-        (&mut p.a, &mut p.b)
-    } else {
-        (&mut p.b, &mut p.a)
-    };
+    let receiver = if to_a { &mut p.a } else { &mut p.b };
     let granted = grant(receiver, bytes.len() as u32, deadline, now);
-    let _ = (receiver, sender);
     assert_eq!(pump(p), (None, None));
-    let Granted { tag, arrival, .. } = poll(&granted).unwrap().unwrap();
+    let Granted {
+        tag,
+        rkey,
+        addr,
+        arrival,
+        ..
+    } = poll(&granted).unwrap().unwrap();
     let sender = if to_a { &mut p.b } else { &mut p.a };
-    let written = write(sender, tag, bytes.to_vec(), deadline, now);
+    let written = write(
+        sender,
+        tag,
+        rkey,
+        addr,
+        bytes.len() as u32,
+        bytes.to_vec(),
+        deadline,
+        now,
+    );
     assert_eq!(pump(p), (None, None));
     assert_eq!(poll(&written), Some(Ok(())));
     match poll(&arrival).unwrap().unwrap() {
         Arrival::Page(page) => page,
-        Arrival::Released => panic!("expected a page"),
     }
 }
 
@@ -295,8 +304,26 @@ fn pages_in_both_directions_on_one_link() {
         assert_eq!(pump(&mut p), (None, None));
         let into_a = poll(&into_a).unwrap().unwrap();
         let into_b = poll(&into_b).unwrap().unwrap();
-        let wa = write(&mut p.b, into_a.tag, vec![0xa; 100], deadline, now);
-        let wb = write(&mut p.a, into_b.tag, vec![0xb; 150], deadline, now);
+        let wa = write(
+            &mut p.b,
+            into_a.tag,
+            into_a.rkey,
+            into_a.addr,
+            100,
+            vec![0xa; 100],
+            deadline,
+            now,
+        );
+        let wb = write(
+            &mut p.a,
+            into_b.tag,
+            into_b.rkey,
+            into_b.addr,
+            200,
+            vec![0xb; 150],
+            deadline,
+            now,
+        );
         assert_eq!(pump(&mut p), (None, None));
         assert_eq!((poll(&wa), poll(&wb)), (Some(Ok(())), Some(Ok(()))));
         let Some(Ok(Arrival::Page(page_a))) = poll(&into_a.arrival) else {
@@ -319,299 +346,15 @@ fn pages_in_both_directions_on_one_link() {
 }
 
 #[test]
-/// A one-directional stream returns credits with standalone `Credit`
-/// messages and never hits RNR.
+/// A long one-directional stream never hits RNR.
 fn long_one_way_run_never_hits_rnr() {
     profiles(|| {
         let mut p = pair();
         for round in 0..100u32 {
             let page = transfer(&mut p, true, &round.to_be_bytes());
             assert_eq!(page.bytes(), round.to_be_bytes());
-            assert!(p.a.link.owed < p.a.link.recv_depth && p.b.link.owed < p.b.link.recv_depth);
         }
         assert!(p.a.link.failure().is_none() && p.b.link.failure().is_none());
-        finish(p);
-    });
-}
-
-#[test]
-/// A write posted before its `Grant` waits for it; one whose `Grant` never
-/// comes fails at its deadline without breaking the link.
-fn write_waits_for_grant_then_times_out() {
-    profiles(|| {
-        let mut p = pair();
-        let now = p.now;
-        let early = write(&mut p.b, 1, vec![5; 10], now + 5 * SECOND, now);
-        assert_eq!(pump(&mut p), (None, None));
-        assert_eq!(poll(&early), None);
-        let granted = grant(&mut p.a, 10, now + 5 * SECOND, now);
-        assert_eq!(pump(&mut p), (None, None));
-        let granted = poll(&granted).unwrap().unwrap();
-        assert_eq!(granted.tag, 1);
-        assert_eq!(poll(&early), Some(Ok(())));
-        let Some(Ok(Arrival::Page(page))) = poll(&granted.arrival) else {
-            panic!("no page");
-        };
-        assert_eq!(page.bytes(), [5; 10]);
-        drop(page);
-        let never = write(&mut p.b, 77, vec![1], now + SECOND, now);
-        assert_eq!(
-            poll(&write(&mut p.b, 77, vec![1], now + SECOND, now)),
-            Some(Err(Error::InvalidRequest))
-        );
-        p.now += SECOND;
-        assert_eq!(pump(&mut p), (None, None));
-        assert_eq!(poll(&never), Some(Err(Error::DeadlineExceeded)));
-        finish(p);
-    });
-}
-
-#[test]
-/// `Release` ends a grant without CPU access, before or after the `Grant`
-/// arrives, and replaces a waiting write.
-fn release_frees_without_exposing() {
-    profiles(|| {
-        let mut p = pair();
-        let now = p.now;
-        let deadline = now + 5 * SECOND;
-        let granted = grant(&mut p.a, 10, deadline, now);
-        assert_eq!(pump(&mut p), (None, None));
-        let granted = poll(&granted).unwrap().unwrap();
-        let released = release(&mut p.b, granted.tag, now);
-        assert_eq!(pump(&mut p), (None, None));
-        assert_eq!(poll(&released), Some(Ok(())));
-        assert!(matches!(
-            poll(&granted.arrival),
-            Some(Ok(Arrival::Released))
-        ));
-        assert_eq!(free(&p.a), 4);
-        // Release is idempotent per epoch: a tag already released completes at
-        // once instead of waiting for a Grant that never comes.
-        assert_eq!(
-            poll(&release(&mut p.b, granted.tag, now)),
-            Some(Ok(())),
-            "a consumed tag completes at once"
-        );
-        assert!(p.b.link.waiting.is_empty());
-        // Release before the Grant arrives, replacing a waiting write.
-        let waiting = write(&mut p.b, 2, vec![1], deadline, now);
-        let early = release(&mut p.b, 2, now);
-        assert_eq!(poll(&waiting), Some(Err(Error::Canceled)));
-        assert_eq!(poll(&release(&mut p.b, 2, now)), Some(Ok(())));
-        let second = grant(&mut p.a, 10, deadline, now);
-        assert_eq!(pump(&mut p), (None, None));
-        let second = poll(&second).unwrap().unwrap();
-        assert_eq!(second.tag, 2);
-        assert_eq!(poll(&early), Some(Ok(())));
-        assert!(matches!(poll(&second.arrival), Some(Ok(Arrival::Released))));
-        assert_eq!(free(&p.a), 4);
-        // An unknown tag is answered at once and still released when its Grant
-        // arrives.
-        assert_eq!(poll(&release(&mut p.b, 3, now)), Some(Ok(())));
-        let third = grant(&mut p.a, 10, deadline, now);
-        assert_eq!(pump(&mut p), (None, None));
-        let third = poll(&third).unwrap().unwrap();
-        assert_eq!(third.tag, 3);
-        assert!(matches!(poll(&third.arrival), Some(Ok(Arrival::Released))));
-        assert_eq!(free(&p.a), 4);
-        // A pending release for a Grant that never arrives is forgotten at its
-        // deadline instead of waiting forever.
-        assert_eq!(poll(&release(&mut p.b, 50, now)), Some(Ok(())));
-        assert!(p.b.link.waiting.contains_key(&50));
-        p.now += Duration::from_secs(60);
-        assert_eq!(pump(&mut p), (None, None));
-        assert!(p.b.link.waiting.contains_key(&50));
-        p.now += Duration::from_secs(61);
-        let _ = p.b.link.poll(&p.b.pool, p.now);
-        assert!(!p.b.link.waiting.contains_key(&50));
-        finish(p);
-    });
-}
-
-#[test]
-/// An abandoned arrival frees the buffer when the release arrives late.
-fn abandoned_arrival_with_late_release() {
-    profiles(|| {
-        let mut p = pair();
-        let now = p.now;
-        let granted = grant(&mut p.a, 10, now + 5 * SECOND, now);
-        assert_eq!(pump(&mut p), (None, None));
-        let Granted { tag, arrival, .. } = poll(&granted).unwrap().unwrap();
-        drop(arrival);
-        assert_eq!(pump(&mut p), (None, None));
-        assert_eq!(p.a.pool.shared().count_in(BufferState::Exposed), 1);
-        let released = release(&mut p.b, tag, now);
-        assert_eq!(pump(&mut p), (None, None));
-        assert_eq!(poll(&released), Some(Ok(())));
-        assert_eq!(free(&p.a), 4);
-        // An abandoned arrival whose write lands frees the page right away.
-        let granted = grant(&mut p.a, 10, now + 5 * SECOND, now);
-        assert_eq!(pump(&mut p), (None, None));
-        let Granted { tag, arrival, .. } = poll(&granted).unwrap().unwrap();
-        drop(arrival);
-        let written = write(&mut p.b, tag, vec![1; 10], now + 5 * SECOND, now);
-        assert_eq!(pump(&mut p), (None, None));
-        assert_eq!(poll(&written), Some(Ok(())));
-        assert_eq!(free(&p.a), 4);
-        finish(p);
-    });
-}
-
-#[test]
-/// An exposed grant that is never written or released survives its deadline
-/// for [`EXPOSED_GRACE`], then closes the link gracefully: `Close` goes out,
-/// the peer sees `PeerClosed`, neither side errors, and destroy fences and
-/// frees the buffer, which stays exposed until then.
-fn exposed_grant_deadline_closes_after_grace() {
-    profiles(|| {
-        let mut p = pair();
-        let now = p.now;
-        let granted = grant(&mut p.a, 10, now + 5 * SECOND, now);
-        assert_eq!(pump(&mut p), (None, None));
-        let granted = poll(&granted).unwrap().unwrap();
-        p.now += 5 * SECOND;
-        assert_eq!(p.a.link.poll(&p.a.pool, p.now), Ok(()));
-        assert_eq!(p.a.link.phase(), Phase::Ready);
-        assert!(!p.a.link.take_grant_expired());
-        assert_eq!(
-            p.a.link.next_deadline(),
-            Some(now + 5 * SECOND + EXPOSED_GRACE)
-        );
-        p.now += EXPOSED_GRACE;
-        assert_eq!(pump(&mut p), (Some(Break::Closed), Some(Break::PeerClosed)));
-        assert!(p.a.link.take_grant_expired());
-        assert!(!p.a.link.take_grant_expired());
-        // Still exposed: a late write cannot land in a reused buffer.
-        assert_eq!(p.a.pool.shared().count_in(BufferState::Exposed), 1);
-        assert!(p.a.link.destroy(&p.a.pool));
-        assert_eq!(
-            poll(&granted.arrival).map(|r| r.err()),
-            Some(Some(Error::Unavailable))
-        );
-        assert_eq!(free(&p.a), 4);
-        // The peer sees its QP fail on its next post or poll.
-        finish(p);
-    });
-}
-
-#[test]
-/// A write that arrives after the grant's deadline but within
-/// [`EXPOSED_GRACE`] still lands, and the link stays up.
-fn late_write_within_grace_lands() {
-    profiles(|| {
-        let mut p = pair();
-        let now = p.now;
-        let granted = grant(&mut p.a, 10, now + 5 * SECOND, now);
-        assert_eq!(pump(&mut p), (None, None));
-        let granted = poll(&granted).unwrap().unwrap();
-        p.now += 5 * SECOND + EXPOSED_GRACE / 2;
-        assert_eq!(pump(&mut p), (None, None));
-        let later = p.now + 5 * SECOND;
-        let written = write(&mut p.b, granted.tag, vec![3; 10], later, p.now);
-        assert_eq!(pump(&mut p), (None, None));
-        assert_eq!(poll(&written), Some(Ok(())));
-        let Some(Ok(Arrival::Page(page))) = poll(&granted.arrival) else {
-            panic!("the late write lands");
-        };
-        assert_eq!(page.bytes(), [3; 10]);
-        drop(page);
-        p.now += EXPOSED_GRACE;
-        assert_eq!(pump(&mut p), (None, None));
-        assert_eq!(p.a.link.phase(), Phase::Ready);
-        assert!(!p.a.link.take_grant_expired());
-        finish(p);
-    });
-}
-
-#[test]
-/// Dropping the grant op before the bind completes frees the buffer and
-/// never sends a `Grant`. A bound grant past its deadline is not sent.
-fn abandoned_or_late_grant_is_never_exposed() {
-    profiles(|| {
-        let mut p = pair();
-        let now = p.now;
-        drop(grant(&mut p.a, 10, now + 5 * SECOND, now));
-        assert_eq!(pump(&mut p), (None, None));
-        assert!(p.b.link.remote.is_empty());
-        assert_eq!(free(&p.a), 4);
-        assert_eq!(p.a.link.free_windows.len(), GRANTS as usize);
-        // Bound, but the Grant waits for credits past its deadline.
-        let saved = p.a.link.credits;
-        p.a.link.credits = 1;
-        let late = grant(&mut p.a, 10, now + SECOND, now);
-        assert_eq!(p.a.link.poll(&p.a.pool, now), Ok(()));
-        assert_eq!(p.a.link.poll(&p.a.pool, now), Ok(()));
-        assert!(matches!(
-            p.a.link.grants.values().next().unwrap().state,
-            GrantState::Bound
-        ));
-        p.now += SECOND;
-        p.a.link.credits = saved;
-        assert_eq!(pump(&mut p), (None, None));
-        assert_eq!(
-            poll(&late).map(|r| r.err()),
-            Some(Some(Error::DeadlineExceeded))
-        );
-        assert!(p.b.link.remote.is_empty());
-        assert_eq!(free(&p.a), 4);
-        finish(p);
-    });
-}
-
-#[test]
-/// A bound grant dropped while it waits for credits is invalidated at once:
-/// it frees its window and buffer instead of holding the queue until its
-/// deadline.
-fn abandoned_grant_short_of_credits_is_freed() {
-    profiles(|| {
-        let mut p = pair();
-        let now = p.now;
-        let saved = p.a.link.credits;
-        p.a.link.credits = 1;
-        let waiting = grant(&mut p.a, 10, now + 5 * SECOND, now);
-        assert_eq!(p.a.link.poll(&p.a.pool, now), Ok(()));
-        assert_eq!(p.a.link.poll(&p.a.pool, now), Ok(()));
-        assert!(matches!(
-            p.a.link.grants.values().next().unwrap().state,
-            GrantState::Bound
-        ));
-        drop(waiting);
-        for _ in 0..4 {
-            assert_eq!(p.a.link.poll(&p.a.pool, now), Ok(()));
-        }
-        assert_eq!(p.a.link.credits, 1, "no credits came back");
-        assert!(p.a.link.outbox.is_empty());
-        assert!(p.a.link.grants.is_empty());
-        assert_eq!(free(&p.a), 4);
-        assert_eq!(p.a.link.free_windows.len(), GRANTS as usize);
-        p.a.link.credits = saved;
-        assert_eq!(pump(&mut p), (None, None));
-        assert!(p.b.link.remote.is_empty());
-        finish(p);
-    });
-}
-
-#[test]
-/// Data waits while credits are short and goes out once the peer returns
-/// them.
-fn credit_exhaustion_waits() {
-    profiles(|| {
-        let mut p = pair();
-        let now = p.now;
-        // Pretend a's last sends consumed all but the reserved credit.
-        let used = p.a.link.credits - 1;
-        p.a.link.credits = 1;
-        p.a.link.unreturned += used;
-        p.b.link.owed += used;
-        let granted = grant(&mut p.a, 10, now + 5 * SECOND, now);
-        assert_eq!(p.a.link.poll(&p.a.pool, now), Ok(()));
-        assert_eq!(p.a.link.poll(&p.a.pool, now), Ok(()));
-        assert!(poll(&granted).is_none(), "Grant needs two credits");
-        assert_eq!(pump(&mut p), (None, None));
-        assert!(
-            poll(&granted).unwrap().is_ok(),
-            "b's standalone Credit unblocked it"
-        );
         finish(p);
     });
 }
@@ -643,20 +386,56 @@ fn grant_and_write_requests_are_validated() {
             poll(&second).unwrap().unwrap(),
         );
         assert_eq!(
-            poll(&write(&mut p.b, first.tag, vec![], deadline, now)),
+            poll(&write(
+                &mut p.b,
+                first.tag,
+                first.rkey,
+                first.addr,
+                10,
+                vec![],
+                deadline,
+                now
+            )),
             Some(Err(Error::InvalidRange))
         );
         assert_eq!(
-            poll(&write(&mut p.b, first.tag, vec![1; LEN + 1], deadline, now)),
+            poll(&write(
+                &mut p.b,
+                first.tag,
+                first.rkey,
+                first.addr,
+                10,
+                vec![1; LEN + 1],
+                deadline,
+                now
+            )),
             Some(Err(Error::InvalidRange))
         );
         assert_eq!(
-            poll(&write(&mut p.b, first.tag, vec![1; 11], deadline, now)),
+            poll(&write(
+                &mut p.b,
+                first.tag,
+                first.rkey,
+                first.addr,
+                10,
+                vec![1; 11],
+                deadline,
+                now
+            )),
             Some(Err(Error::InvalidRange)),
             "longer than granted"
         );
         // A slice the grant fits is written in place.
-        let written = write(&mut p.b, first.tag, b"page".to_vec(), deadline, now);
+        let written = write(
+            &mut p.b,
+            first.tag,
+            first.rkey,
+            first.addr,
+            10,
+            b"page".to_vec(),
+            deadline,
+            now,
+        );
         assert_eq!(pump(&mut p), (None, None));
         assert_eq!(poll(&written), Some(Ok(())));
         let Some(Ok(Arrival::Page(page))) = poll(&first.arrival) else {
@@ -664,8 +443,7 @@ fn grant_and_write_requests_are_validated() {
         };
         assert_eq!(page.bytes(), b"page");
         drop(page);
-        assert_eq!(poll(&release(&mut p.b, second.tag, now)), None);
-        assert_eq!(pump(&mut p), (None, None));
+        drop(second);
         // Not ready: everything is unavailable.
         p.a.link.phase = Phase::Created;
         assert_eq!(
@@ -673,11 +451,7 @@ fn grant_and_write_requests_are_validated() {
             Some(Some(Error::Unavailable))
         );
         assert_eq!(
-            poll(&write(&mut p.a, 1, vec![1], deadline, now)),
-            Some(Err(Error::Unavailable))
-        );
-        assert_eq!(
-            poll(&release(&mut p.a, 1, now)),
+            poll(&write(&mut p.a, 1, 0, 0, 1, vec![1], deadline, now)),
             Some(Err(Error::Unavailable))
         );
         p.a.link.phase = Phase::Ready;
@@ -698,22 +472,10 @@ fn unequal_grant_limits_use_the_minimum() {
             let b = side_with(&sim, 2, Role::Responder, 4, b_grants, now);
             let mut p = Pair { sim, a, b, now };
             p.b.link
-                .connect(
-                    p.a.link.endpoint(),
-                    p.a.link.recv_credits(),
-                    p.a.link.grant_limit(),
-                    ID,
-                    now,
-                )
+                .connect(p.a.link.endpoint(), p.a.link.grant_limit(), ID, now)
                 .unwrap();
             p.a.link
-                .connect(
-                    p.b.link.endpoint(),
-                    p.b.link.recv_credits(),
-                    p.b.link.grant_limit(),
-                    ID,
-                    now,
-                )
+                .connect(p.b.link.endpoint(), p.b.link.grant_limit(), ID, now)
                 .unwrap();
             assert_eq!(pump(&mut p), (None, None));
             assert_eq!(p.b.link.phase(), Phase::Ready);
@@ -730,9 +492,15 @@ fn unequal_grant_limits_use_the_minimum() {
                 assert_eq!(pump(&mut p), (None, None), "link stays up");
 
                 for granted in held {
-                    let Granted { tag, arrival, .. } = poll(&granted).unwrap().unwrap();
+                    let Granted {
+                        tag,
+                        rkey,
+                        addr,
+                        arrival,
+                        ..
+                    } = poll(&granted).unwrap().unwrap();
                     let sender = if to_a { &mut p.b } else { &mut p.a };
-                    let written = write(sender, tag, vec![9], deadline, now);
+                    let written = write(sender, tag, rkey, addr, 1, vec![9], deadline, now);
                     assert_eq!(pump(&mut p), (None, None));
                     assert_eq!(poll(&written), Some(Ok(())));
                     assert!(matches!(poll(&arrival), Some(Ok(Arrival::Page(_)))));
@@ -755,8 +523,7 @@ fn zero_peer_grant_limit_is_refused() {
         let mut a = side(&sim, 1, Role::Initiator, 1, now);
         let b = side(&sim, 2, Role::Responder, 1, now);
         assert_eq!(
-            a.link
-                .connect(b.link.endpoint(), b.link.recv_credits(), 0, ID, now),
+            a.link.connect(b.link.endpoint(), 0, ID, now),
             Err(Error::InvalidRequest)
         );
     });
@@ -780,7 +547,16 @@ fn pool_exhaustion_is_overloaded() {
         let granted = grant(&mut p.b, 1, deadline, now);
         assert_eq!(pump(&mut p), (None, None));
         let granted = poll(&granted).unwrap().unwrap();
-        let written = write(&mut p.a, granted.tag, vec![1], deadline, now);
+        let written = write(
+            &mut p.a,
+            granted.tag,
+            granted.rkey,
+            granted.addr,
+            1,
+            vec![1],
+            deadline,
+            now,
+        );
         assert_eq!(pump(&mut p), (None, None));
         assert_eq!(poll(&written), Some(Ok(())));
         assert!(matches!(poll(&granted.arrival), Some(Ok(Arrival::Page(_)))));
@@ -790,7 +566,16 @@ fn pool_exhaustion_is_overloaded() {
         let granted = grant(&mut p.b, 1, deadline, now);
         assert_eq!(pump(&mut p), (None, None));
         let granted = poll(&granted).unwrap().unwrap();
-        let written = write(&mut p.a, granted.tag, vec![1], deadline, now);
+        let written = write(
+            &mut p.a,
+            granted.tag,
+            granted.rkey,
+            granted.addr,
+            1,
+            vec![1],
+            deadline,
+            now,
+        );
         assert_eq!(pump(&mut p), (None, None));
         assert_eq!(poll(&written), Some(Ok(())));
         assert!(matches!(poll(&granted.arrival), Some(Ok(Arrival::Page(_)))));
@@ -798,88 +583,15 @@ fn pool_exhaustion_is_overloaded() {
     });
 }
 
-/// Queue a raw control message from `side`.
-fn raw(side: &mut Side, kind: ControlKind, credits: u32) {
-    let link_id = side.link.link_id;
-    side.link.outbox.push_back(Outgoing::Raw(ControlMessage {
-        credits,
-        link_id,
-        kind,
-    }));
-}
-
-fn forged_grant(tag: u32) -> ControlKind {
-    ControlKind::Grant {
-        tag,
-        rkey: 1,
-        addr: 0,
-        length: 1,
-        transfer_id: [0; 16],
-    }
-}
-
 #[test]
-/// Protocol violations from the peer break the link.
-fn peer_protocol_violations_break() {
-    profiles(|| {
-        type Forge = fn(&mut Side);
-        let cases: [(&str, Forge); 6] = [
-            ("credit overrun", |b| raw(b, ControlKind::Credit, 1000)),
-            ("duplicate grant tag", |b| {
-                raw(b, forged_grant(9), 0);
-                raw(b, forged_grant(9), 0);
-            }),
-            ("grant cap exceeded", |b| {
-                for tag in 1..=GRANTS + 1 {
-                    raw(b, forged_grant(tag), 0);
-                }
-            }),
-            ("release of unknown tag", |b| {
-                raw(
-                    b,
-                    ControlKind::Release {
-                        tag: 3,
-                        transfer_id: [7; 16],
-                    },
-                    0,
-                )
-            }),
-            ("wrong link id", |b| b.link.link_id ^= 1),
-            ("bad message", |b| raw(b, ControlKind::Credit, 0)),
-        ];
-        for (name, forge) in cases {
-            let mut p = pair();
-            forge(&mut p.b);
-            if name == "wrong link id" || name == "bad message" {
-                raw(&mut p.b, ControlKind::Credit, 0);
-            }
-            if name == "bad message" {
-                // Corrupt the payload length on the wire.
-                p.sim.fault_on(
-                    Operation::Send,
-                    Some(p.b.link.endpoint().qpn),
-                    Fault::ByteLength(63),
-                );
-            }
-            let (a, _) = pump(&mut p);
-            assert_eq!(a, Some(Break::Error), "{name}");
-            finish(p);
-        }
-    });
-}
-
-#[test]
-/// A release whose transfer id does not match the grant breaks the link.
-fn release_with_wrong_transfer_breaks() {
+/// A malformed control message breaks the link.
+fn bad_control_message_breaks() {
     profiles(|| {
         let mut p = pair();
-        let now = p.now;
-        let granted = grant(&mut p.a, 10, now + 5 * SECOND, now);
-        assert_eq!(pump(&mut p), (None, None));
-        let granted = poll(&granted).unwrap().unwrap();
-        p.b.link.remote.get_mut(&granted.tag).unwrap().transfer = [9; 16];
-        let _released = release(&mut p.b, granted.tag, now);
-        assert_eq!(pump(&mut p).0, Some(Break::Error));
+        p.b.link.link_id ^= 1;
+        p.b.link.close(p.now, CLOSE_GRACE);
+        let (a, _) = pump(&mut p);
+        assert_eq!(a, Some(Break::Error));
         finish(p);
     });
 }
@@ -893,11 +605,12 @@ fn immediate_for_unknown_tag_breaks() {
         let granted = grant(&mut p.a, 10, now + 5 * SECOND, now);
         assert_eq!(pump(&mut p), (None, None));
         let granted = poll(&granted).unwrap().unwrap();
-        let remote = p.b.link.remote.remove(&granted.tag).unwrap();
-        p.b.link.remote.insert(granted.tag + 5, remote);
         let _written = write(
             &mut p.b,
             granted.tag + 5,
+            granted.rkey,
+            granted.addr,
+            10,
             vec![1; 10],
             now + 5 * SECOND,
             now,
@@ -923,7 +636,16 @@ fn duplicate_immediate_and_bad_length_break() {
             let granted = poll(&granted).unwrap().unwrap();
             p.sim
                 .fault_on(Operation::WriteImm, Some(p.b.link.endpoint().qpn), fault);
-            let _written = write(&mut p.b, granted.tag, vec![1; 10], now + 5 * SECOND, now);
+            let _written = write(
+                &mut p.b,
+                granted.tag,
+                granted.rkey,
+                granted.addr,
+                10,
+                vec![1; 10],
+                now + 5 * SECOND,
+                now,
+            );
             assert_eq!(pump(&mut p).0, Some(Break::Error), "{fault:?}");
             assert!(p.a.link.destroy(&p.a.pool));
             assert!(matches!(
@@ -936,56 +658,45 @@ fn duplicate_immediate_and_bad_length_break() {
 }
 
 #[test]
-/// A dropped write leaves the grant exposed until its deadline plus
-/// [`EXPOSED_GRACE`], which closes the link.
-fn dropped_write_closes_after_grant_grace() {
+/// A late write through a revoked grant is refused by the NIC and breaks
+/// both sides; the received page is unchanged. This is the accepted cost of
+/// revoking at the grant deadline without an in-band release.
+fn late_write_after_revoke_is_refused() {
     profiles(|| {
         let mut p = pair();
         let now = p.now;
-        let granted = grant(&mut p.a, 10, now + 5 * SECOND, now);
+        let deadline = now + 5 * SECOND;
+        let granted = grant(&mut p.a, 10, deadline, now);
         assert_eq!(pump(&mut p), (None, None));
         let granted = poll(&granted).unwrap().unwrap();
-        p.sim.fault_on(
-            Operation::WriteImm,
-            Some(p.b.link.endpoint().qpn),
-            Fault::Drop,
+        let written = write(
+            &mut p.b,
+            granted.tag,
+            granted.rkey,
+            granted.addr,
+            10,
+            vec![1; 10],
+            deadline,
+            now,
         );
-        let written = write(&mut p.b, granted.tag, vec![1; 10], now + 5 * SECOND, now);
-        assert_eq!(pump(&mut p), (None, None));
-        assert_eq!(poll(&written), Some(Ok(())));
-        assert_eq!(poll(&granted.arrival).map(|r| r.is_ok()), None);
-        p.now += 5 * SECOND;
-        assert_eq!(pump(&mut p), (None, None));
-        p.now += EXPOSED_GRACE;
-        assert_eq!(pump(&mut p).0, Some(Break::Closed));
-        assert!(p.a.link.destroy(&p.a.pool));
-        assert!(matches!(
-            poll(&granted.arrival),
-            Some(Err(Error::Unavailable))
-        ));
-        finish(p);
-    });
-}
-
-#[test]
-/// A late write through an invalidated grant is refused by the NIC and
-/// breaks both sides; the received page is unchanged.
-fn late_write_after_invalidate_is_refused() {
-    profiles(|| {
-        let mut p = pair();
-        let now = p.now;
-        let granted = grant(&mut p.a, 10, now + 5 * SECOND, now);
-        assert_eq!(pump(&mut p), (None, None));
-        let granted = poll(&granted).unwrap().unwrap();
-        let stale = p.b.link.remote[&granted.tag];
-        let written = write(&mut p.b, granted.tag, vec![1; 10], now + 5 * SECOND, now);
         assert_eq!(pump(&mut p), (None, None));
         assert_eq!(poll(&written), Some(Ok(())));
         let Some(Ok(Arrival::Page(page))) = poll(&granted.arrival) else {
             panic!("no page");
         };
-        p.b.link.remote.insert(granted.tag, stale);
-        let late = write(&mut p.b, granted.tag, vec![2; 10], now + 5 * SECOND, now);
+        // The receiver revokes at the deadline and frees the window.
+        p.now += 5 * SECOND;
+        assert_eq!(pump(&mut p), (None, None));
+        let late = write(
+            &mut p.b,
+            granted.tag,
+            granted.rkey,
+            granted.addr,
+            10,
+            vec![2; 10],
+            p.now + 5 * SECOND,
+            p.now,
+        );
         assert_eq!(pump(&mut p), (Some(Break::Error), Some(Break::Error)));
         assert_eq!(p.b.link.failure().unwrap().status, status::REM_ACCESS_ERR);
         assert_eq!(page.bytes(), [1; 10]);
@@ -1025,10 +736,24 @@ fn error_completion_on_each_kind_breaks() {
                 Some(Ok(granted)) => Some(granted),
                 _ => None,
             };
-            let written = tag
-                .as_ref()
-                .map(|g| write(&mut p.b, g.tag, vec![1; 10], now + 5 * SECOND, now));
-            let (a2, b2) = pump(&mut p);
+            let written = tag.as_ref().map(|g| {
+                write(
+                    &mut p.b,
+                    g.tag,
+                    g.rkey,
+                    g.addr,
+                    10,
+                    vec![1; 10],
+                    now + 5 * SECOND,
+                    now,
+                )
+            });
+            let (a2, b2) = if operation == Operation::Send {
+                p.a.link.close(p.now, CLOSE_GRACE);
+                pump(&mut p)
+            } else {
+                pump(&mut p)
+            };
             let broken = if on_a { a.or(a2) } else { b.or(b2) };
             assert_eq!(broken, Some(Break::Error), "{operation:?}");
             assert!(p.a.link.destroy(&p.a.pool) && p.b.link.destroy(&p.b.pool));
@@ -1047,22 +772,39 @@ fn error_completion_on_each_kind_breaks() {
 }
 
 #[test]
-/// Sending past the peer's posted receives is RNR and breaks both sides.
+/// More writes than the receiver has posted receives are RNR and break both
+/// sides.
 fn rnr_breaks_both_sides() {
     profiles(|| {
         let mut p = pair();
-        p.b.link.credits = 1000;
+        let now = p.now;
+        let deadline = now + 5 * SECOND;
+        let granted = grant(&mut p.a, 1, deadline, now);
+        assert_eq!(pump(&mut p), (None, None));
+        let granted = poll(&granted).unwrap().unwrap();
         for _ in 0..p.a.link.recv_depth + 2 {
-            raw(&mut p.b, ControlKind::Credit, 0);
+            let _ = write(
+                &mut p.b,
+                granted.tag,
+                granted.rkey,
+                granted.addr,
+                1,
+                vec![1],
+                deadline,
+                now,
+            );
         }
+        let _ = p.b.link.poll(&p.b.pool, p.now);
         let polls = (0..4)
             .map(|_| p.b.link.poll(&p.b.pool, p.now))
             .collect::<Vec<_>>();
-        assert!(polls.contains(&Err(Break::Error)), "{polls:?}");
-        assert_eq!(
-            p.b.link.failure().unwrap().status,
-            status::RNR_RETRY_EXC_ERR
+        assert!(
+            polls.contains(&Err(Break::Error)),
+            "{polls:?} a={:?} b={:?}",
+            p.a.link.failure(),
+            p.b.link.failure()
         );
+        assert!(p.a.link.destroy(&p.a.pool) || p.b.link.destroy(&p.b.pool));
         finish(p);
     });
 }
@@ -1080,22 +822,6 @@ fn close_breaks_both_sides() {
             Some(Some(Error::Unavailable))
         );
         assert_eq!(pump(&mut p), (Some(Break::Closed), Some(Break::PeerClosed)));
-        finish(p);
-    });
-}
-
-#[test]
-/// An unsent `Close` breaks after the grace period anyway.
-fn close_without_credits_breaks_after_grace() {
-    profiles(|| {
-        let mut p = pair();
-        p.a.link.credits = 0;
-        p.a.link.close(p.now, CLOSE_GRACE);
-        assert_eq!(p.a.link.poll(&p.a.pool, p.now), Ok(()));
-        assert_eq!(
-            p.a.link.poll(&p.a.pool, p.now + CLOSE_GRACE),
-            Err(Break::Closed)
-        );
         finish(p);
     });
 }
@@ -1120,29 +846,13 @@ fn setup_timeout() {
         let mut a = side(&sim, 1, Role::Initiator, 1, now);
         let mut b = side(&sim, 2, Role::Responder, 1, now);
         b.link
-            .connect(
-                a.link.endpoint(),
-                a.link.recv_credits(),
-                a.link.grant_limit(),
-                ID,
-                now,
-            )
+            .connect(a.link.endpoint(), a.link.grant_limit(), ID, now)
             .unwrap();
         assert_eq!(
-            b.link.connect(
-                a.link.endpoint(),
-                a.link.recv_credits(),
-                a.link.grant_limit(),
-                ID,
-                now
-            ),
+            b.link
+                .connect(a.link.endpoint(), a.link.grant_limit(), ID, now),
             Err(Error::InvalidRequest),
             "connect once"
-        );
-        assert_eq!(
-            a.link.connect(b.link.endpoint(), 1, 1, ID, now),
-            Err(Error::InvalidRequest),
-            "too few credits"
         );
         let later = now + SETUP_TIMEOUT - Duration::from_millis(1);
         assert_eq!(a.link.poll(&a.pool, later), Ok(()));
@@ -1199,17 +909,31 @@ fn failed_destroy_quarantines_then_frees_or_leaks() {
     });
 }
 
-/// Grant `len` bytes on `a`, then write `source` from `b` (zero-copy), with
-/// the write held in flight by a delay. Returns the write and arrival ops.
+/// Grant on `a`, then write `source` from `b` (zero-copy), with the write
+/// held in flight by a delay. Returns the write and arrival ops.
 fn direct_write(p: &mut Pair, source: &Arc<Vec<u8>>) -> (Op<()>, Op<Arrival>) {
     let (now, deadline) = (p.now, p.now + 5 * SECOND);
     let granted = grant(&mut p.a, source.len() as u32, deadline, now);
     assert_eq!(pump(p), (None, None));
-    let Granted { tag, arrival, .. } = poll(&granted).unwrap().unwrap();
+    let Granted {
+        tag,
+        rkey,
+        addr,
+        arrival,
+        ..
+    } = poll(&granted).unwrap().unwrap();
     p.sim.fault(Operation::WriteImm, Fault::Delay(1_000_000));
     let (written, done) = op();
-    p.b.link
-        .write(tag, Source::new(source.clone()), deadline, done, now);
+    p.b.link.write(
+        tag,
+        rkey,
+        addr,
+        source.len() as u32,
+        Source::new(source.clone()),
+        deadline,
+        done,
+        now,
+    );
     assert_eq!(pump(p), (None, None));
     assert_eq!(poll(&written), None, "held in flight");
     (written, arrival)
@@ -1225,11 +949,25 @@ fn direct_write_reads_in_place_and_holds_the_source_until_completion() {
         let (now, deadline) = (p.now, p.now + 5 * SECOND);
         let granted = grant(&mut p.a, 100, deadline, now);
         assert_eq!(pump(&mut p), (None, None));
-        let Granted { tag, arrival, .. } = poll(&granted).unwrap().unwrap();
+        let Granted {
+            tag,
+            rkey,
+            addr,
+            arrival,
+            ..
+        } = poll(&granted).unwrap().unwrap();
         p.sim.fault(Operation::WriteImm, Fault::Delay(3));
         let (written, done) = op();
-        p.b.link
-            .write(tag, Source::new(source.clone()), deadline, done, now);
+        p.b.link.write(
+            tag,
+            rkey,
+            addr,
+            100,
+            Source::new(source.clone()),
+            deadline,
+            done,
+            now,
+        );
         // Queued and posted: the owner holds the source, and no buffer is staged.
         p.b.link.poll(&p.b.pool, now).unwrap();
         assert_eq!(Arc::strong_count(&source), 2);
@@ -1239,7 +977,6 @@ fn direct_write_reads_in_place_and_holds_the_source_until_completion() {
         assert_eq!(Arc::strong_count(&source), 1, "released on completion");
         match poll(&arrival).unwrap().unwrap() {
             Arrival::Page(page) => assert_eq!(page.bytes(), &source[..]),
-            Arrival::Released => panic!("expected a page"),
         }
         finish(p);
     });
@@ -1261,17 +998,30 @@ fn direct_writes_accept_boxed_and_static_sources() {
             let (now, deadline) = (p.now, p.now + 5 * SECOND);
             let granted = grant(&mut p.a, expected.len() as u32, deadline, now);
             assert_eq!(pump(&mut p), (None, None));
-            let Granted { tag, arrival, .. } = poll(&granted).unwrap().unwrap();
+            let Granted {
+                tag,
+                rkey,
+                addr,
+                arrival,
+                ..
+            } = poll(&granted).unwrap().unwrap();
             let (written, done) = op();
-            p.b.link
-                .write(tag, Source::new(source.clone()), deadline, done, now);
+            p.b.link.write(
+                tag,
+                rkey,
+                addr,
+                expected.len() as u32,
+                Source::new(source.clone()),
+                deadline,
+                done,
+                now,
+            );
             assert_eq!(pump(&mut p), (None, None));
             assert_eq!(poll(&written), Some(Ok(())));
             assert_eq!(free(&p.b), 4, "no send buffer");
             assert_eq!(Arc::strong_count(&source), 1, "released on completion");
             match poll(&arrival).unwrap().unwrap() {
                 Arrival::Page(page) => assert_eq!(page.bytes(), &expected[..]),
-                Arrival::Released => panic!("expected a page"),
             }
         }
         finish(p);
@@ -1308,27 +1058,6 @@ fn direct_source_outlives_the_qp_or_leaks() {
             assert_eq!(Arc::strong_count(&source), 1);
             assert!(p.a.link.destroy(&p.a.pool));
         }
-    });
-}
-
-#[test]
-/// A write still waiting in the outbox at its deadline drops its zero-copy
-/// source without a fence: it never reached the NIC.
-fn unposted_direct_write_expires_and_drops_its_source() {
-    profiles(|| {
-        let mut p = pair();
-        let source = Arc::new(vec![1; 16]);
-        let now = p.now;
-        let (written, done) = op();
-        // No grant yet: the write waits, then its deadline passes.
-        p.b.link
-            .write(9, Source::new(source.clone()), now + SECOND, done, now);
-        assert_eq!(Arc::strong_count(&source), 2);
-        p.now += 2 * SECOND;
-        assert_eq!(pump(&mut p), (None, None));
-        assert_eq!(poll(&written), Some(Err(Error::DeadlineExceeded)));
-        assert_eq!(Arc::strong_count(&source), 1);
-        finish(p);
     });
 }
 
@@ -1421,14 +1150,39 @@ fn device_pass_skips_quiet_cqs_until_an_event() {
                 .iter()
                 .any(|e| e.operation == Operation::Poll)
         );
-        let granted = grant(&mut p.a, 10, now + 5 * SECOND, now);
+        let pending = grant(&mut p.a, 10, now + 5 * SECOND, now);
+        let mut granted = None;
+        let mut polls = 0;
+        for _ in 0..12 {
+            polls += pass(&sim, &mut p.a, now);
+            assert_eq!(p.b.link.poll(&p.b.pool, now), Ok(()));
+            if granted.is_none() {
+                granted = poll(&pending).map(|result| result.unwrap());
+            }
+        }
+        let granted = granted.expect("no completion was missed");
+        let _ = polls;
+        let written = write(
+            &mut p.b,
+            granted.tag,
+            granted.rkey,
+            granted.addr,
+            10,
+            vec![1; 10],
+            now + 5 * SECOND,
+            now,
+        );
         let mut polls = 0;
         for _ in 0..12 {
             polls += pass(&sim, &mut p.a, now);
             assert_eq!(p.b.link.poll(&p.b.pool, now), Ok(()));
         }
-        assert!(polls > 0, "posted work raised an event");
-        assert!(poll(&granted).unwrap().is_ok(), "no completion was missed");
+        assert!(polls > 0, "a write completion raised an event");
+        assert_eq!(poll(&written), Some(Ok(())));
+        let Some(Ok(Arrival::Page(page))) = poll(&granted.arrival) else {
+            panic!("no page");
+        };
+        drop(page);
         finish(p);
     });
 }

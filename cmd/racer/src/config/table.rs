@@ -165,7 +165,7 @@ pub static TABLE: &[Var] = &[
         "RACER_ENABLE_RDMA",
         Kind::Enum(&["auto", "true", "false"]),
         Value("auto"),
-        "`auto` uses native RDMA when built in and ports exist at startup; `true` reserves RDMA resources even without ports, for hotplug; `false` turns it off.",
+        "`auto` uses native RDMA when built in and ports exist at startup; `true` reserves RDMA resources even without ports; `false` turns it off. A device lost after startup stays disabled until the process restarts.",
     )),
     setting(var(
         "RACER_ENABLE_GPU",

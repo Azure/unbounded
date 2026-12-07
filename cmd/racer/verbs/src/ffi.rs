@@ -607,8 +607,8 @@ pub(crate) struct NativeDevice {
     /// Wakes the owner when a reaper thread finishes a teardown.
     waker: RefCell<Option<std::task::Waker>>,
 
-    /// Destroy QPs and ids on a reaper thread (see `reaper.rs`) instead of
-    /// on the owner thread.
+    /// Destroy QPs and ids on a reaper thread instead of on the owner
+    /// thread.
     offload_teardown: bool,
 }
 
@@ -1622,7 +1622,7 @@ pub(crate) struct NativeQueuePair<T = ()> {
     terminating: Cell<bool>,
 
     /// The QP and id teardown running on a reaper thread (native devices
-    /// only; see `reaper.rs`). Until it finishes, nothing is released.
+    /// only). Until it finishes, nothing is released.
     teardown: RefCell<Option<crate::reaper::Ticket>>,
 
     connected: Cell<bool>,

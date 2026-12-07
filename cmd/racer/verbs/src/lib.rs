@@ -9,10 +9,9 @@
 //! that pin and register page pools (`ibv_reg_mr`) so the owner keeps serving
 //! meanwhile, and a few reaper threads that destroy queue pairs and
 //! connection manager ids, paced, because those calls can hang in the kernel
-//! on a failing device (see `reaper.rs`); the RDMA
-//! connection manager is an event-driven state machine the owner advances
-//! when polled. Time and randomness come from the explicit
-//! `racer_io::WorkerCtx` passed to `Owner::new`.
+//! on a failing device; the RDMA connection manager is an event-driven state
+//! machine the owner advances when polled. Time and randomness come from the
+//! explicit `racer_io::WorkerCtx` passed to `Owner::new`.
 //!
 //! # Basics
 //!
@@ -27,9 +26,10 @@
 //! 4. Set up a link with [`Client::open`] and [`Client::accept`], exchanging
 //!    [`Setup`] values with the peer over your own channel, then
 //!    [`Client::connect`].
-//! 5. Per page, the receiver calls [`Client::grant`], the sender
-//!    [`Client::write`] or [`Client::release`], and the receiver gets an
-//!    [`Arrival`] holding a [`RegisteredPage`].
+//! 5. Per page, the receiver calls [`Client::grant`] and names the returned
+//!    rkey and address in its signed HTTP grant; the sender calls
+//!    [`Client::write`], and the receiver gets an [`Arrival`] holding a
+//!    [`RegisteredPage`].
 //!
 //! See `designs/racer-verbs.md`.
 //!
@@ -67,16 +67,18 @@
 //!
 //! A connection manager `DEVICE_REMOVAL` event (registration mode) breaks
 //! every link on the device's rail with [`BreakReason::DeviceLost`], fails
-//! their ops at once, and refuses new links on the rail for the rest of the
-//! round. [`Client::device_losses`] and [`Client::lost_rails`] report it; the
-//! caller closes the round and activates again once the device is back.
+//! their ops at once, and refuses new links on the rail. The loss latches the
+//! node off for the life of the process: [`Client::reopen`] returns
+//! [`Error::Unavailable`], so the caller serves HTTP until it restarts.
+//! [`Client::device_losses`] and [`Client::lost_rails`] report the loss.
 //!
 //! # Shutdown and reuse
 //!
 //! [`Client::close`] breaks every link. The owner frees everything once no
 //! page is held. Once it has drained, [`Client::reopen`] can start a new
-//! round. [`OwnerRole`] runs the owner on a dedicated thread, parked on its
-//! wake sources, and finishes once [`OwnerStop::stop`] was called and the
+//! round unless a device was lost, which disables RDMA until the process
+//! restarts. [`OwnerRole`] runs the owner on a dedicated thread, parked on
+//! its wake sources, and finishes once [`OwnerStop::stop`] was called and the
 //! owner drained. Drain waits for every page buffer to come back, however
 //! long that takes: the NIC may still own memory that is freed early.
 //!
@@ -103,19 +105,17 @@ mod node;
 mod pool;
 mod reaper;
 mod role;
-mod sizing;
 
 pub use channel::Op;
 pub use ffi::Endpoint;
 pub use link::{Arrival, DirectBytes, Epoch, Granted, Source};
 pub use node::{
     BACKOFF_MAX, BACKOFF_MIN, BACKOFF_RESET, BreakReason, COMMAND_QUEUE, Client, DrainBlocker,
-    EXPOSED_GRACE, ImmediateWake, LinkCounts, LinkKey, LinkSelector, LinkState, NodeConfig, Opened,
-    Owner, OwnerLoop, OwnerPort, SETUP_TIMEOUT, Setup, node,
+    ImmediateWake, LinkCounts, LinkKey, LinkSelector, LinkState, NodeConfig, Opened, Owner,
+    OwnerLoop, OwnerPort, SETUP_TIMEOUT, Setup, node,
 };
 pub use pool::{BufferState, RegisteredPage};
 pub use role::{DRAIN_REPORT, OwnerRole, OwnerStop};
-pub use sizing::{BlockCharge, Growth, PoolSizing, PoolSizings};
 
 #[cfg(any(test, feature = "dst"))]
 pub use ffi::simulation;
