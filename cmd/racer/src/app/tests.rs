@@ -2165,7 +2165,6 @@ fn startup_finishes_local_snapshot_installation_while_next_long_poll_is_held() {
                 finished.wait();
                 let shutdown = scope(&racer_io::Clock::host(), Duration::from_secs(5)).unwrap();
                 drive(&runtime, &mut engine, worker.drain(&shutdown)).unwrap();
-                drive(&runtime, &mut engine, worker.shutdown(&shutdown)).unwrap();
                 result
             }));
         }
@@ -2861,7 +2860,6 @@ fn removal_publication_finishes_locally_after_controller_disappears() {
     let shutdown = scope(&racer_io::Clock::host(), Duration::from_secs(5)).unwrap();
     drive(&runtime, &mut engine, worker.drain(&shutdown)).unwrap();
     drive(&runtime, &mut engine, runtime.reactor.drain()).unwrap();
-    drive(&runtime, &mut engine, worker.shutdown(&shutdown)).unwrap();
 }
 
 #[test]
@@ -2886,7 +2884,6 @@ fn startup_retries_tls_internal_error_before_enrollment_and_worker_snapshot() {
     assert!(!fixture.poll_certificates.lock().unwrap().is_empty());
     let shutdown = scope(&racer_io::Clock::host(), Duration::from_secs(5)).unwrap();
     drive(&runtime, &mut engine, worker.drain(&shutdown)).unwrap();
-    drive(&runtime, &mut engine, worker.shutdown(&shutdown)).unwrap();
 }
 
 #[test]
@@ -3009,8 +3006,8 @@ fn node_replacement_drains_all_workers_and_restart_converges() {
             env.ctx.clone(),
         );
         app.prepare_workers(None).unwrap();
-        group
-            .start(
+        let mut running = group
+            .spawn(
                 app.clone(),
                 &scope(&racer_io::Clock::host(), Duration::from_secs(15)).unwrap(),
             )
@@ -3031,7 +3028,7 @@ fn node_replacement_drains_all_workers_and_restart_converges() {
             );
             thread::sleep(Duration::from_millis(1));
         }
-        assert_eq!(group.join(), Err(Error::NodeIdentityChanged));
+        assert_eq!(running.stop(), Err(Error::NodeIdentityChanged));
         assert!(!node.observations.health.ready(&env));
         // The old shared signing epoch was never rebound, even after committing
         // the replacement to disk. Both workers completed their checkpoint cut.
@@ -3124,8 +3121,8 @@ fn two_worker_real_control_key_lease_drain_and_checkpoint_cut() {
     };
     let mut group = WorkerGroup::new(plan, env.ctx.clone());
     app.prepare_workers(None).unwrap();
-    group
-        .start(
+    let mut running = group
+        .spawn(
             app.clone(),
             &scope(&racer_io::Clock::host(), Duration::from_secs(15)).unwrap(),
         )
@@ -3176,10 +3173,7 @@ fn two_worker_real_control_key_lease_drain_and_checkpoint_cut() {
         thread::sleep(Duration::from_millis(1));
     }
     assert!(keys.active(&cache, KeyPurpose::Page).is_err());
-    let shutdown = scope(&racer_io::Clock::host(), Duration::from_secs(10)).unwrap();
-    group.drain(&shutdown).unwrap();
-    group.shutdown(&shutdown).unwrap();
-    group.join().unwrap();
+    running.stop().unwrap();
     let bytes = std::fs::read(fixture.directory.join("slabs/checkpoint.0")).unwrap();
     let image = checkpoint::decode(&bytes).unwrap();
     let mut workers: Vec<_> = image.shards.iter().map(|shard| shard.worker.0).collect();
@@ -3190,7 +3184,7 @@ fn two_worker_real_control_key_lease_drain_and_checkpoint_cut() {
 fn stop_worker(
     worker: &mut WorkerApplication,
     runtime: &WorkerRuntime,
-    engine: &mut dyn crate::lifecycle::Service<RequestScope>,
+    engine: &mut dyn crate::lifecycle::Service,
 ) {
     drive(
         runtime,
@@ -3199,12 +3193,6 @@ fn stop_worker(
     )
     .unwrap();
     drive(runtime, engine, runtime.reactor.drain()).unwrap();
-    drive(
-        runtime,
-        engine,
-        worker.shutdown(&scope(&racer_io::Clock::host(), Duration::from_secs(5)).unwrap()),
-    )
-    .unwrap();
 }
 
 #[test]
@@ -3273,13 +3261,12 @@ fn oversized_populated_shutdown_cut_thaws_and_finishes_drain_without_publication
     let _ = futures::executor::block_on(worker.store.checkpoint.snapshot_shard()).unwrap();
     worker.store.checkpoint.finish_snapshot();
     drive(&runtime, &mut engine, runtime.reactor.drain()).unwrap();
-    drive(&runtime, &mut engine, worker.shutdown(&deadline)).unwrap();
     assert_eq!(runtime.reactor.in_flight(), 0);
 }
 
 fn drive<T>(
     runtime: &WorkerRuntime,
-    engine: &mut dyn crate::lifecycle::Service<RequestScope>,
+    engine: &mut dyn crate::lifecycle::Service,
     future: Operation<'_, T>,
 ) -> Result<T> {
     drive_advancing(runtime, engine, future, None)
@@ -3289,7 +3276,7 @@ fn drive<T>(
 /// turn so virtual timers awaited by the future fire.
 fn drive_advancing<T>(
     runtime: &WorkerRuntime,
-    engine: &mut dyn crate::lifecycle::Service<RequestScope>,
+    engine: &mut dyn crate::lifecycle::Service,
     future: Operation<'_, T>,
     clock: Option<&racer_io::SimClock>,
 ) -> Result<T> {
@@ -3831,7 +3818,6 @@ fn real_control_bootstrap_recovery_publication_readiness_and_shutdown() {
     drive(&runtime, &mut engine, worker.drain(&shutdown)).unwrap();
     assert!(!node.observations.health.ready(&env));
     drive(&runtime, &mut engine, runtime.reactor.drain()).unwrap();
-    drive(&runtime, &mut engine, worker.shutdown(&shutdown)).unwrap();
     assert_eq!(runtime.reactor.in_flight(), 0);
     assert_eq!(runtime.crypto.outstanding(), 0);
     assert!(fixture.directory.join("slabs/checkpoint.0").is_file());
@@ -3861,7 +3847,6 @@ fn profiling_enabled_without_capture_stops_and_drains_without_timer() {
     assert!(controller.start(Duration::from_secs(1)).is_err());
     drive(&runtime, &mut engine, worker.drain(&deadline)).unwrap();
     drive(&runtime, &mut engine, runtime.reactor.drain()).unwrap();
-    drive(&runtime, &mut engine, worker.shutdown(&deadline)).unwrap();
     assert_eq!(runtime.reactor.in_flight(), 0);
 }
 

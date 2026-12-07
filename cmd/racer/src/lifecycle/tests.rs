@@ -1,22 +1,19 @@
 use super::*;
+use crate::model::RequestId;
 use std::{
     collections::BTreeSet,
     rc::Rc,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
-/// Inert lifecycle policy for tests that control shutdown explicitly.
-#[derive(Clone)]
-struct TestScope;
+/// Untimed lifecycle policy for tests that control shutdown explicitly.
+fn test_scope() -> RequestScope {
+    RequestScope::untimed(RequestId([0; 16]), racer_io::Clock::host()).unwrap()
+}
 
-impl Scope for TestScope {
-    /// Use portable runtime failures for lifecycle assertions.
-    type Error = Error;
-
-    /// Leave all lifecycle phases authorized.
-    fn check(&self) -> Result<()> {
-        Ok(())
-    }
+/// Lifecycle policy whose deadline has already passed.
+fn expired() -> RequestScope {
+    RequestScope::host(RequestId([0; 16]), Instant::now()).unwrap()
 }
 
 /// Compute wait policy after polling.
@@ -29,9 +26,9 @@ fn steady_state_wait_is_post_poll_bounded() {
         wait: Duration,
     }
 
-    impl Service<TestScope> for Waiting {
+    impl Service for Waiting {
         /// Complete startup without external resources.
-        fn start<'a>(&'a mut self, _: &'a TestScope) -> Operation<'a, ()> {
+        fn start<'a>(&'a mut self, _: &'a RequestScope) -> Operation<'a, ()> {
             Box::pin(async { Ok(()) })
         }
 
@@ -50,96 +47,48 @@ fn steady_state_wait_is_post_poll_bounded() {
         }
 
         /// Complete drain without retaining any resources.
-        fn drain<'a>(&'a mut self, _: &'a TestScope) -> Operation<'a, ()> {
-            Box::pin(async { Ok(()) })
-        }
-
-        /// Complete shutdown without additional work.
-        fn shutdown<'a>(&'a mut self, _: &'a TestScope) -> Operation<'a, ()> {
+        fn drain<'a>(&'a mut self, _: &'a RequestScope) -> Operation<'a, ()> {
             Box::pin(async { Ok(()) })
         }
     }
     let mut cx = Context::from_waker(Waker::noop());
+    let distant = RequestScope::host(
+        RequestId([0; 16]),
+        Instant::now() + Duration::from_secs(3600),
+    )
+    .unwrap();
     for wait in [Duration::ZERO, IDLE_WAIT / 2, IDLE_WAIT, IDLE_WAIT * 2] {
-        let mut service = Waiting {
-            polled: false,
-            wait,
-        };
-        assert_eq!(
-            poll_turn(&mut service, &mut cx, &TestScope, false),
-            Ok(wait)
-        );
-        service.polled = false;
-        assert_eq!(
-            poll_turn(&mut service, &mut cx, &TestScope, true),
-            Ok(wait.min(IDLE_WAIT))
-        );
+        for (scope, check, expected) in [
+            (test_scope(), false, wait),
+            (test_scope(), true, wait),
+            (distant.clone(), true, wait),
+            (expired(), false, wait),
+            (expired(), true, Duration::ZERO),
+        ] {
+            let mut service = Waiting {
+                polled: false,
+                wait,
+            };
+            assert_eq!(
+                poll_turn(&mut service, &mut cx, &scope, check),
+                Ok(expected)
+            );
+        }
     }
 }
 
-/// Thread-exit accounting must not grant ownership-fence authority.
+/// Thread-exit accounting closes the lane but never grants fence authority.
 #[test]
 fn exit_is_not_a_fence() {
-    let control = Arc::new(Control::<Error>::new(1, 0, false));
-    drop(Exit {
-        control: control.clone(),
+    let control = Control::new(&plan(1));
+    drop(Finish {
+        control: &control,
         lane: Some(0),
     });
+    assert!(control.lock().closed[0]);
     assert!(!control.lock().fenced[0]);
     assert_eq!(control.lock().stats.done, 1);
-}
-
-/// Both drivers retain ownership through the second fence until explicit release.
-#[test]
-fn service_owner_requires_both_fences_and_explicit_release() {
-    for helper in [false, true] {
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let mut owner = ServiceOwner::new(Box::new(Local {
-            events: events.clone(),
-            owner: Rc::new(thread::current().id()),
-            stop: Arc::default(),
-            drain_error: None,
-            reporter: None,
-        }));
-        let control = Control::new(1, usize::from(helper), true);
-        let waker = racer_io::exec::thread_waker();
-        assert_eq!(owner.stage, ReleaseStage::Live);
-        if helper {
-            drive_helpers(
-                vec![Box::pin(owner.fence_helper(&TestScope, &control, &waker))],
-                &control,
-                &waker,
-                None,
-                || {},
-            );
-        } else {
-            owner.fence_lane_blocking(&TestScope, &control, &waker);
-        }
-        assert_eq!(owner.stage, ReleaseStage::Drained);
-        assert_eq!(*events.lock().unwrap(), ["fence"]);
-        if helper {
-            drive_helpers(
-                vec![owner.shutdown_helper(&TestScope, &control, &waker)],
-                &control,
-                &waker,
-                None,
-                || {},
-            );
-        } else {
-            owner.shutdown_lane_blocking(&TestScope, &control, &waker);
-        }
-        assert_eq!(owner.stage, ReleaseStage::ShutdownFenced);
-        assert_eq!(*events.lock().unwrap(), ["fence", "shutdown", "fence"]);
-        owner.release();
-        assert_eq!(owner.stage, ReleaseStage::Releasable);
-        assert_eq!(*events.lock().unwrap(), ["fence", "shutdown", "fence"]);
-        drop(owner);
-        assert_eq!(
-            *events.lock().unwrap(),
-            ["fence", "shutdown", "fence", "drop"]
-        );
-        assert_eq!(control.result(), Ok(()));
-    }
+    assert_eq!(control.lock().stats.drained, 0);
 }
 
 /// A requested stop is not a failure: it records a stop reason and leaves the
@@ -147,7 +96,7 @@ fn service_owner_requires_both_fences_and_explicit_release() {
 /// failures before or after it are reported and the first one is kept.
 #[test]
 fn stop_is_not_an_error_but_later_failures_are_kept() {
-    let control = Control::<Error>::new(1, 0, false);
+    let control = Control::new(&plan(1));
     control.request_stop(StopReason::Requested);
     control.fail(Error::Canceled);
     assert_eq!(control.result(), Ok(()));
@@ -161,7 +110,7 @@ fn stop_is_not_an_error_but_later_failures_are_kept() {
     control.fail(Error::Canceled);
     assert_eq!(control.result(), Err(Error::Io));
 
-    let control = Control::<Error>::new(1, 0, false);
+    let control = Control::new(&plan(1));
     control.fail(Error::DeadlineExceeded);
     control.request_stop(StopReason::Requested);
     control.fail(Error::Canceled);
@@ -174,296 +123,276 @@ fn stop_is_not_an_error_but_later_failures_are_kept() {
 #[test]
 fn canceled_without_a_stop_is_a_failure() {
     assert!(!racer_io::signal::stop_raised());
-    let control = Control::<Error>::new(1, 0, false);
+    let control = Control::new(&plan(1));
     control.fail(Error::Canceled);
     assert_eq!(control.result(), Err(Error::Canceled));
     assert_eq!(control.stop_reason(), None);
     assert_eq!(control.lock().interrupted(), Some(Error::Canceled));
 }
 
-/// Failed fences and incomplete ownership stages abort before service destruction.
+/// Run this test binary again as a child selecting `test` with `mode` in
+/// `variable`, and return its exit status.
+fn child(test: &str, variable: &str, mode: &str) -> std::process::ExitStatus {
+    std::process::Command::new("timeout")
+        .args(["--signal=TERM", "--kill-after=1s", "10s"])
+        .arg(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture"])
+        .env(variable, mode)
+        .status()
+        .unwrap()
+}
+
+/// Do not produce core files for a deliberately fatal child.
+fn disable_core_dumps() {
+    let limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: both calls only change this child process's own limits.
+    unsafe {
+        libc::setrlimit(libc::RLIMIT_CORE, &limit);
+        libc::prctl(libc::PR_SET_DUMPABLE, 0);
+    }
+}
+
+/// Failed fences and unwinds through a live service abort before the service
+/// is destroyed.
 #[test]
 fn fence_failure_aborts_before_service_drop() {
     use std::os::unix::process::ExitStatusExt;
 
     const CHILD: &str = "RUNTIME_FENCE_FAILURE_CHILD";
     if let Ok(mode) = std::env::var(CHILD) {
-        // Do not produce core files for the deliberately fatal child.
-        let limit = libc::rlimit {
-            rlim_cur: 0,
-            rlim_max: 0,
-        };
-        unsafe {
-            libc::setrlimit(libc::RLIMIT_CORE, &limit);
-            libc::prctl(libc::PR_SET_DUMPABLE, 0);
-        }
+        disable_core_dumps();
 
-        /// Service that injects a chosen fence failure and detects unsafe release.
+        /// Service that injects a chosen failure and detects unsafe release.
         struct Fatal {
             mode: String,
 
-            fences: usize,
+            /// Whether this service is the one the mode targets.
+            armed: bool,
+
+            reporter: Option<FailureReporter>,
         }
 
         impl Drop for Fatal {
-            /// Exit distinctly if the failed-fence service is ever destroyed.
+            /// Exit distinctly if the targeted service is ever destroyed.
             fn drop(&mut self) {
-                std::process::exit(99);
+                if self.armed {
+                    std::process::exit(99);
+                }
             }
         }
 
-        impl Service<TestScope> for Fatal {
-            /// Finish startup so the test can reach the selected fence.
-            fn start<'a>(&'a mut self, _: &'a TestScope) -> Operation<'a, ()> {
+        impl Service for Fatal {
+            fn set_failure_reporter(&mut self, reporter: FailureReporter) {
+                self.reporter = Some(reporter);
+            }
+
+            fn start<'a>(&'a mut self, _: &'a RequestScope) -> Operation<'a, ()> {
                 Box::pin(async { Ok(()) })
             }
 
-            /// Perform no steady-state work before the injected fence failure.
-            fn poll_budgeted(&mut self, _: &mut Context<'_>, _: usize) -> Result<()> {
-                Ok(())
-            }
-
-            /// Finish drain without masking the injected fence result.
-            fn drain<'a>(&'a mut self, _: &'a TestScope) -> Operation<'a, ()> {
-                Box::pin(async { Ok(()) })
-            }
-
-            /// Finish shutdown to reach the second fence when requested.
-            fn shutdown<'a>(&'a mut self, _: &'a TestScope) -> Operation<'a, ()> {
-                Box::pin(async { Ok(()) })
-            }
-
-            /// Inject construction, polling, or result failure at the chosen fence.
-            fn fence<'a>(&'a mut self, _: &'a TestScope) -> Operation<'a, ()> {
-                self.fences += 1;
-                if self.mode.contains("pending") && self.fences == 2 {
-                    return Box::pin(std::future::pending());
+            /// Stop on the first lane turn, or panic there when requested.
+            fn poll_budgeted(&mut self, _: &mut Context<'_>, budget: usize) -> Result<()> {
+                if budget != WORK_BUDGET {
+                    return Ok(());
                 }
-                let fail = !self.mode.starts_with("owner")
-                    && self.fences == if self.mode.contains("second") { 2 } else { 1 };
+                assert!(!(self.armed && self.mode.ends_with("panic")), "poll");
+                self.reporter.as_ref().unwrap().request_stop();
+                Err(Error::Canceled)
+            }
+
+            fn drain<'a>(&'a mut self, _: &'a RequestScope) -> Operation<'a, ()> {
+                Box::pin(async { Ok(()) })
+            }
+
+            /// Inject construction or result failure into the targeted fence.
+            fn fence<'a>(&'a mut self, _: &'a RequestScope) -> Operation<'a, ()> {
+                let armed = self.armed;
                 assert!(
-                    !(fail && self.mode.contains("construct")),
+                    !(armed && self.mode.ends_with("construct")),
                     "fence construction"
                 );
+                let fail = armed && self.mode.ends_with("error");
                 Box::pin(async move { if fail { Err(Error::Io) } else { Ok(()) } })
             }
         }
 
-        /// Construct a service configured for the child process's failure mode.
+        /// Build lane and helper services, arming the one `mode` targets.
         struct FatalFactory(String);
 
-        impl Factory<TestScope> for FatalFactory {
-            /// Create a fresh service with neither ownership fence completed.
-            fn build_lane(&self, _: usize) -> Result<Box<dyn Service<TestScope>>> {
+        impl Factory for FatalFactory {
+            fn build_lane(&self, _: usize) -> Result<Box<dyn Service>> {
                 Ok(Box::new(Fatal {
                     mode: self.0.clone(),
-                    fences: 0,
+                    armed: self.0.starts_with("lane"),
+                    reporter: None,
+                }))
+            }
+
+            fn build_helper(&self, _: usize) -> Result<Box<dyn Service>> {
+                Ok(Box::new(Fatal {
+                    mode: self.0.clone(),
+                    armed: self.0.starts_with("helper"),
+                    reporter: None,
                 }))
             }
         }
-        if mode.starts_with("owner") {
-            let control = Control::new(1, 0, true);
-            let factory = FatalFactory(mode.clone());
-            let mut owner = ServiceOwner::new(factory.build_lane(0).unwrap());
-            let waker = racer_io::exec::thread_waker();
-            if !mode.contains("live") {
-                owner.fence_lane_blocking(&TestScope, &control, &waker);
-            }
-            if mode.contains("shutdown-fenced") {
-                owner.shutdown_lane_blocking(&TestScope, &control, &waker);
-            }
-            if mode.contains("unpolled") || mode.contains("pending") {
-                let mut operation = owner.shutdown_helper(&TestScope, &control, &waker);
-                if mode.contains("pending") {
-                    let mut cx = Context::from_waker(&waker);
-                    assert!(operation.as_mut().poll(&mut cx).is_pending());
-                }
-                drop(operation);
-                assert_eq!(owner.stage, ReleaseStage::Drained);
-            }
-            if mode.ends_with("release") {
-                let released = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    owner.release();
-                }));
-                assert!(released.is_err());
-            }
-            drop(owner);
-        } else if mode.starts_with("helper") {
-            let control = Control::new(1, 1, true);
-            control.close(0);
-            control.fence(0);
-            let factory = FatalFactory(mode.clone());
-            let mut owner = ServiceOwner::new(factory.build_lane(0).unwrap());
-            let waker = racer_io::exec::thread_waker();
-            drive_helpers(
-                vec![helper_service(
-                    0,
-                    &mut owner,
-                    &factory,
-                    &TestScope,
-                    &control,
-                    &waker,
-                    &Cell::new(FOREVER),
-                )],
-                &control,
-                &waker,
-                None,
-                || {},
-            );
-            // Exercise the post-shutdown helper fence as a separate pass.
-            drive_helpers(
-                vec![owner.shutdown_helper(&TestScope, &control, &waker)],
-                &control,
-                &waker,
-                None,
-                || {},
-            );
-        } else {
-            let mut plan = plan(1);
-            plan.max_threads = 1;
-            let control = Arc::new(Control::new(1, 0, true));
-            control.lock().helper_ready[0] = true;
-            control.set_phase(Phase::Shutdown);
-            let _ = lane_thread(&FatalFactory(mode), &plan.lanes[0], 0, TestScope, &control);
+        let mut plan = plan(2);
+        if mode.starts_with("helper") {
+            plan.helpers.push(Helper {
+                name: "fatal-helper".into(),
+                cpu: plan.lanes[0].cpu,
+                lanes: vec![0],
+            });
         }
+        let _ = Group::new(plan).run(&FatalFactory(mode), &test_scope());
         std::process::exit(98);
     }
     for mode in [
         "lane-error",
         "lane-construct",
-        "lane-second-error",
-        "lane-second-construct",
+        "lane-panic",
         "helper-error",
         "helper-construct",
-        "helper-second-error",
-        "helper-second-construct",
-        "owner-live-drop",
-        "owner-drained-drop",
-        "owner-shutdown-fenced-drop",
-        "owner-live-release",
-        "owner-drained-release",
-        "owner-unpolled-release",
-        "owner-pending-release",
     ] {
-        let status = std::process::Command::new("timeout")
-            .args(["--signal=TERM", "--kill-after=1s", "10s"])
-            .arg(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "lifecycle::tests::fence_failure_aborts_before_service_drop",
-                "--nocapture",
-            ])
-            .env(CHILD, mode)
-            .status()
-            .unwrap();
+        let status = child(
+            "lifecycle::tests::fence_failure_aborts_before_service_drop",
+            CHILD,
+            mode,
+        );
         assert_eq!(status.signal(), Some(libc::SIGABRT), "{mode}: {status}");
     }
 }
 
-/// A fence still pending at its teardown deadline exits the process
-/// without destroying the service.
+/// A lane or helper fence still pending at its teardown deadline exits the
+/// process without destroying the service, whether the deadline has already
+/// passed when teardown starts or passes while the thread is parked.
 #[test]
 fn fence_timeout_exits_without_destructors() {
     const CHILD: &str = "RUNTIME_FENCE_TIMEOUT_CHILD";
-    if std::env::var_os(CHILD).is_some() {
-        /// Teardown policy whose deadline has passed.
-        #[derive(Clone)]
-        struct Expired;
-
-        impl Scope for Expired {
-            type Error = Error;
-
-            fn check(&self) -> Result<()> {
-                Err(Error::DeadlineExceeded)
-            }
+    if let Some(mode) = std::env::var_os(CHILD) {
+        let mode = mode.into_string().unwrap();
+        /// A service whose fence never completes when armed.
+        struct Stuck {
+            armed: bool,
+            reporter: Option<FailureReporter>,
         }
-
-        /// A service whose fence never completes.
-        struct Stuck;
 
         impl Drop for Stuck {
             fn drop(&mut self) {
-                std::process::exit(99);
+                if self.armed {
+                    std::process::exit(99);
+                }
             }
         }
 
-        impl Service<Expired> for Stuck {
-            fn start<'a>(&'a mut self, _: &'a Expired) -> Operation<'a, ()> {
+        impl Service for Stuck {
+            fn set_failure_reporter(&mut self, reporter: FailureReporter) {
+                self.reporter = Some(reporter);
+            }
+
+            fn start<'a>(&'a mut self, _: &'a RequestScope) -> Operation<'a, ()> {
                 Box::pin(async { Ok(()) })
             }
 
-            fn poll_budgeted(&mut self, _: &mut Context<'_>, _: usize) -> Result<()> {
-                Ok(())
+            /// Stop on the first lane turn.
+            fn poll_budgeted(&mut self, _: &mut Context<'_>, budget: usize) -> Result<()> {
+                if budget != WORK_BUDGET {
+                    return Ok(());
+                }
+                self.reporter.as_ref().unwrap().request_stop();
+                Err(Error::Canceled)
             }
 
-            fn drain<'a>(&'a mut self, _: &'a Expired) -> Operation<'a, ()> {
+            fn drain<'a>(&'a mut self, _: &'a RequestScope) -> Operation<'a, ()> {
                 Box::pin(async { Ok(()) })
             }
 
-            fn shutdown<'a>(&'a mut self, _: &'a Expired) -> Operation<'a, ()> {
-                Box::pin(async { Ok(()) })
-            }
-
-            fn fence<'a>(&'a mut self, _: &'a Expired) -> Operation<'a, ()> {
-                Box::pin(std::future::pending())
+            fn fence<'a>(&'a mut self, _: &'a RequestScope) -> Operation<'a, ()> {
+                if self.armed {
+                    Box::pin(std::future::pending())
+                } else {
+                    Box::pin(async { Ok(()) })
+                }
             }
         }
-        let control = Control::new(1, 0, true);
-        let mut owner = ServiceOwner::new(Box::new(Stuck) as Box<dyn Service<Expired>>);
-        owner.fence_lane_blocking(&Expired, &control, &racer_io::exec::thread_waker());
+
+        /// Arm the lane or helper fence; teardown runs under an expired or
+        /// short deadline.
+        struct StuckFactory(String);
+
+        impl Factory for StuckFactory {
+            fn build_lane(&self, _: usize) -> Result<Box<dyn Service>> {
+                Ok(Box::new(Stuck {
+                    armed: self.0.starts_with("lane"),
+                    reporter: None,
+                }))
+            }
+
+            fn build_helper(&self, _: usize) -> Result<Box<dyn Service>> {
+                Ok(Box::new(Stuck {
+                    armed: self.0.starts_with("helper"),
+                    reporter: None,
+                }))
+            }
+
+            fn teardown_scope(&self, _: &RequestScope) -> RequestScope {
+                if self.0.ends_with("expired") {
+                    expired()
+                } else {
+                    RequestScope::host(
+                        RequestId([0; 16]),
+                        Instant::now() + Duration::from_millis(200),
+                    )
+                    .unwrap()
+                }
+            }
+        }
+        let mut plan = plan(2);
+        if mode.starts_with("helper") {
+            plan.helpers.push(Helper {
+                name: "stuck-helper".into(),
+                cpu: plan.lanes[0].cpu,
+                lanes: vec![0],
+            });
+        }
+        let _ = Group::new(plan).run(&StuckFactory(mode), &test_scope());
         std::process::exit(98);
     }
-    let status = std::process::Command::new("timeout")
-        .args(["--signal=TERM", "--kill-after=1s", "10s"])
-        .arg(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
+    for mode in [
+        "lane-expired",
+        "lane-later",
+        "helper-expired",
+        "helper-later",
+    ] {
+        let status = child(
             "lifecycle::tests::fence_timeout_exits_without_destructors",
-            "--nocapture",
-        ])
-        .env(CHILD, "1")
-        .status()
-        .unwrap();
-    assert_eq!(status.code(), Some(FENCE_TIMEOUT_EXIT), "{status}");
+            CHILD,
+            mode,
+        );
+        assert_eq!(status.code(), Some(FENCE_TIMEOUT_EXIT), "{mode}: {status}");
+    }
 }
 
-/// Expired teardown policy reports an error without dropping a pending helper future.
+/// Expired teardown policy reports an error without dropping a pending future.
 #[test]
-fn helper_shutdown_deadline_is_diagnostic_not_detachment() {
-    /// Teardown policy that is expired on every check.
-    #[derive(Clone)]
-    struct Expired;
-
-    impl Scope for Expired {
-        /// Use runtime errors to preserve the deadline diagnosis.
-        type Error = Error;
-
-        /// Report expiry without granting permission to release live ownership.
-        fn check(&self) -> Result<()> {
-            Err(Error::DeadlineExceeded)
-        }
-    }
-    let control = Control::new(0, 1, true);
-    let polls = std::cell::Cell::new(0);
-    // The pending operation wakes itself, standing in for a completion source:
-    // helpers park between passes instead of spinning.
-    let operation = Box::pin(std::future::poll_fn(|cx| {
+fn teardown_deadline_is_diagnostic_not_detachment() {
+    let control = Control::new(&plan(1));
+    let polls = Cell::new(0);
+    let operation = Box::pin(std::future::poll_fn(|_| {
         polls.set(polls.get() + 1);
         if polls.get() == 4 {
             Poll::Ready(Ok(()))
         } else {
-            cx.waker().wake_by_ref();
             Poll::Pending
         }
     }));
-    let waker = racer_io::exec::thread_waker();
-    drive_helpers(
-        vec![diagnose_operation(operation, &Expired, &control)],
-        &control,
-        &waker,
-        None,
-        || {},
-    );
+    let scope = expired();
+    let mut operation = diagnose_operation(operation, &scope, &control);
+    let mut cx = Context::from_waker(Waker::noop());
+    while operation.as_mut().poll(&mut cx).is_pending() {}
     assert_eq!(polls.get(), 4);
     assert_eq!(control.result(), Err(Error::DeadlineExceeded));
 }
@@ -502,12 +431,12 @@ struct Local {
 
     drain_error: Option<Error>,
 
-    reporter: Option<FailureReporter<Error>>,
+    reporter: Option<FailureReporter>,
 }
 
-impl Factory<TestScope> for Recipe {
+impl Factory for Recipe {
     /// Verify affinity before constructing a thread-confined service.
-    fn build_lane(&self, _: usize) -> Result<Box<dyn Service<TestScope>>> {
+    fn build_lane(&self, _: usize) -> Result<Box<dyn Service>> {
         assert_eq!(
             affinity::current_cpus().unwrap(),
             BTreeSet::from([self.cpu])
@@ -520,11 +449,6 @@ impl Factory<TestScope> for Recipe {
             reporter: None,
         }))
     }
-
-    /// Reject helper construction because this fixture plans only lanes.
-    fn build_helper(&self, _: usize) -> Result<Box<dyn Service<TestScope>>> {
-        unreachable!()
-    }
 }
 
 impl Drop for Local {
@@ -535,14 +459,14 @@ impl Drop for Local {
     }
 }
 
-impl Service<TestScope> for Local {
+impl Service for Local {
     /// Keep the capability used to request an explicit stop.
-    fn set_failure_reporter(&mut self, reporter: FailureReporter<Error>) {
+    fn set_failure_reporter(&mut self, reporter: FailureReporter) {
         self.reporter = Some(reporter);
     }
 
     /// Record startup when its future is driven.
-    fn start<'a>(&'a mut self, _: &'a TestScope) -> Operation<'a, ()> {
+    fn start<'a>(&'a mut self, _: &'a RequestScope) -> Operation<'a, ()> {
         Box::pin(async {
             self.events.lock().unwrap().push("start");
             Ok(())
@@ -567,7 +491,7 @@ impl Service<TestScope> for Local {
     }
 
     /// Record completed draining of accepted work.
-    fn drain<'a>(&'a mut self, _: &'a TestScope) -> Operation<'a, ()> {
+    fn drain<'a>(&'a mut self, _: &'a RequestScope) -> Operation<'a, ()> {
         Box::pin(async {
             self.events.lock().unwrap().push("drain");
             self.drain_error.map_or(Ok(()), Err)
@@ -580,18 +504,10 @@ impl Service<TestScope> for Local {
         Ok(())
     }
 
-    /// Record each ownership fence in lifecycle order.
-    fn fence<'a>(&'a mut self, _: &'a TestScope) -> Operation<'a, ()> {
+    /// Record the ownership fence.
+    fn fence<'a>(&'a mut self, _: &'a RequestScope) -> Operation<'a, ()> {
         Box::pin(async {
             self.events.lock().unwrap().push("fence");
-            Ok(())
-        })
-    }
-
-    /// Record shutdown between the two ownership fences.
-    fn shutdown<'a>(&'a mut self, _: &'a TestScope) -> Operation<'a, ()> {
-        Box::pin(async {
-            self.events.lock().unwrap().push("shutdown");
             Ok(())
         })
     }
@@ -608,7 +524,8 @@ fn recipe(plan: &Plan) -> Recipe {
 }
 
 /// A stop requested while running is a clean exit, but a drain failure
-/// after that stop is reported instead of being swallowed.
+/// after that stop is reported instead of being swallowed. Either way the
+/// service runs one fence before it is dropped.
 #[test]
 fn drain_failure_after_stop_is_reported() {
     for (drain_error, expected) in [(None, Ok(())), (Some(Error::Io), Err(Error::Io))] {
@@ -617,27 +534,38 @@ fn drain_failure_after_stop_is_reported() {
         factory.drain_error = drain_error;
         factory.stop.store(true, Ordering::SeqCst);
         let mut group = Group::new(plan);
-        assert_eq!(group.run(&factory, &TestScope), expected);
+        assert_eq!(group.run(&factory, &test_scope()), expected);
         assert_eq!(group.stop_reason(), Some(StopReason::Requested));
-        assert!(factory.events.lock().unwrap().contains(&"drain"));
+        assert_eq!(
+            *factory.events.lock().unwrap(),
+            ["start", "stop", "drain", "close", "fence", "drop"]
+        );
+        assert_eq!(group.stats().drained, 1);
+        assert_eq!(group.stats().done, 1);
+        // A group runs once.
+        assert_eq!(
+            group.run(&factory, &test_scope()),
+            Err(Error::InvalidConfiguration)
+        );
     }
 }
 
-/// Dropping an owned group joins its lane after both fences and local destruction.
+/// Dropping a spawned group stops it, fences its lane once, and destroys the
+/// service on its owner thread.
 #[test]
-fn owned_drop_joins_local_service_without_helpers() {
+fn spawned_drop_stops_after_one_fence() {
     let plan = plan(2);
     let factory = Arc::new(recipe(&plan));
     {
-        let mut group = Group::new(plan);
-        group.start(factory.clone(), &TestScope).unwrap();
-        assert_eq!(group.stats().ready, 1);
+        let running = Group::new(plan)
+            .spawn(factory.clone(), &test_scope())
+            .unwrap();
+        assert_eq!(running.stats().ready, 1);
+        assert_eq!(running.stop_reason(), None);
     }
     assert_eq!(
         *factory.events.lock().unwrap(),
-        [
-            "start", "stop", "drain", "close", "fence", "shutdown", "fence", "drop"
-        ]
+        ["start", "stop", "drain", "close", "fence", "drop"]
     );
 }
 
@@ -645,9 +573,14 @@ fn owned_drop_joins_local_service_without_helpers() {
 #[test]
 fn plans_reject_invalid_links_and_count_external_caller() {
     let plan = plan(1);
-    let group = Group::<TestScope>::new(plan.clone());
-    assert_eq!(group.validate(true), Ok(()));
-    assert_eq!(group.validate(false), Err(Error::InvalidConfiguration));
+    let group = Group::new(plan.clone());
+    assert_eq!(group.validate(), Ok(()));
+    assert_eq!(
+        Group::new(plan.clone())
+            .spawn(Arc::new(recipe(&plan)), &test_scope())
+            .err(),
+        Some(Error::InvalidConfiguration)
+    );
     for lanes in [vec![], vec![1], vec![0, 0]] {
         let mut invalid = plan.clone();
         invalid.max_threads = 3;
@@ -657,7 +590,7 @@ fn plans_reject_invalid_links_and_count_external_caller() {
             lanes,
         });
         assert_eq!(
-            Group::<TestScope>::new(invalid).validate(true),
+            Group::new(invalid).validate(),
             Err(Error::InvalidConfiguration)
         );
     }
@@ -674,14 +607,14 @@ fn plans_reject_invalid_links_and_count_external_caller() {
             invalid.lanes[0].name = "bad\0lane".into();
         }
         assert_eq!(
-            Group::<TestScope>::new(invalid).validate(true),
+            Group::new(invalid).validate(),
             Err(Error::InvalidConfiguration)
         );
     }
     let mut invalid = plan.clone();
     invalid.lanes[0].cpu = usize::MAX;
     assert_eq!(
-        Group::<TestScope>::new(invalid).validate(true),
+        Group::new(invalid).validate(),
         Err(Error::InvalidConfiguration)
     );
     let mut invalid = plan.clone();
@@ -693,27 +626,27 @@ fn plans_reject_invalid_links_and_count_external_caller() {
     };
     invalid.helpers = vec![helper.clone(), helper];
     assert_eq!(
-        Group::<TestScope>::new(invalid).validate(true),
+        Group::new(invalid).validate(),
         Err(Error::InvalidConfiguration)
     );
     let mut empty = plan;
     empty.lanes.clear();
     assert_eq!(
-        Group::<TestScope>::new(empty).validate(true),
+        Group::new(empty).validate(),
         Err(Error::InvalidConfiguration)
     );
 }
 
-/// Sibling helper fences progress cooperatively before drain accounting and destruction.
+/// Sibling helper fences progress cooperatively, a drain failure does not
+/// skip them, and shards drop only after every sibling fenced.
 #[test]
-fn helper_independent_resources_fence_cooperatively_before_barrier_and_drop() {
-    use std::sync::atomic::AtomicUsize;
-
+fn helper_independent_resources_fence_cooperatively_before_drop() {
     /// Cross-helper fence-entry, completion, and destruction instrumentation.
+    #[derive(Default)]
     struct Shared {
-        entered: [AtomicUsize; 2],
+        entered: AtomicUsize,
 
-        completed: [AtomicUsize; 2],
+        completed: AtomicUsize,
 
         dropped: AtomicUsize,
     }
@@ -723,7 +656,7 @@ fn helper_independent_resources_fence_cooperatively_before_barrier_and_drop() {
         shared: Arc<Shared>,
     }
 
-    /// Thread-confined helper with independent resources requiring both fences.
+    /// Thread-confined helper with independent resources requiring a fence.
     struct Independent {
         shared: Arc<Shared>,
 
@@ -735,14 +668,12 @@ fn helper_independent_resources_fence_cooperatively_before_barrier_and_drop() {
     /// Resource-free lane used to isolate helper-owned fence behavior.
     struct Empty;
 
-    impl Factory<TestScope> for Helpers {
-        /// Construct a lane without independent resource dependencies.
-        fn build_lane(&self, _: usize) -> Result<Box<dyn Service<TestScope>>> {
+    impl Factory for Helpers {
+        fn build_lane(&self, _: usize) -> Result<Box<dyn Service>> {
             Ok(Box::new(Empty))
         }
 
-        /// Construct a local helper that must fence alongside its sibling.
-        fn build_helper(&self, _: usize) -> Result<Box<dyn Service<TestScope>>> {
+        fn build_helper(&self, _: usize) -> Result<Box<dyn Service>> {
             Ok(Box::new(Independent {
                 shared: self.shared.clone(),
                 owner: Rc::new(thread::current().id()),
@@ -751,31 +682,22 @@ fn helper_independent_resources_fence_cooperatively_before_barrier_and_drop() {
         }
     }
 
-    impl Service<TestScope> for Empty {
-        /// Complete the resource-free lane's startup.
-        fn start<'a>(&'a mut self, _: &'a TestScope) -> Operation<'a, ()> {
+    impl Service for Empty {
+        fn start<'a>(&'a mut self, _: &'a RequestScope) -> Operation<'a, ()> {
             Box::pin(async { Ok(()) })
         }
 
-        /// Keep the lane idle while helper lifecycles are exercised.
         fn poll_budgeted(&mut self, _: &mut Context<'_>, _: usize) -> Result<()> {
             Ok(())
         }
 
-        /// Finish draining so the helper can begin its independent fence.
-        fn drain<'a>(&'a mut self, _: &'a TestScope) -> Operation<'a, ()> {
-            Box::pin(async { Ok(()) })
-        }
-
-        /// Complete the resource-free lane's shutdown.
-        fn shutdown<'a>(&'a mut self, _: &'a TestScope) -> Operation<'a, ()> {
+        fn drain<'a>(&'a mut self, _: &'a RequestScope) -> Operation<'a, ()> {
             Box::pin(async { Ok(()) })
         }
     }
 
-    impl Service<TestScope> for Independent {
-        /// Finish helper startup before cooperative resource fencing.
-        fn start<'a>(&'a mut self, _: &'a TestScope) -> Operation<'a, ()> {
+    impl Service for Independent {
+        fn start<'a>(&'a mut self, _: &'a RequestScope) -> Operation<'a, ()> {
             Box::pin(async { Ok(()) })
         }
 
@@ -785,51 +707,37 @@ fn helper_independent_resources_fence_cooperatively_before_barrier_and_drop() {
             Ok(())
         }
 
-        /// Finish drain while retaining independently fenced helper resources.
-        fn drain<'a>(&'a mut self, _: &'a TestScope) -> Operation<'a, ()> {
-            Box::pin(async { Ok(()) })
+        /// Fail drain; the fence must still run.
+        fn drain<'a>(&'a mut self, _: &'a RequestScope) -> Operation<'a, ()> {
+            Box::pin(async { Err(Error::Io) })
         }
 
-        /// Require the sibling to enter the same fence before completing this one.
-        fn fence<'a>(&'a mut self, _: &'a TestScope) -> Operation<'a, ()> {
-            let phase = self.fences;
+        /// Require the sibling to enter the fence before completing this one.
+        fn fence<'a>(&'a mut self, _: &'a RequestScope) -> Operation<'a, ()> {
             self.fences += 1;
-            self.shared.entered[phase].fetch_add(1, Ordering::SeqCst);
+            self.shared.entered.fetch_add(1, Ordering::SeqCst);
             Box::pin(std::future::poll_fn(move |_| {
                 // Each independent owner needs its sibling's fence to run.
                 // Sequential helper fencing would deadlock this lifecycle.
-                if self.shared.entered[phase].load(Ordering::SeqCst) != 2 {
+                if self.shared.entered.load(Ordering::SeqCst) != 2 {
                     return Poll::Pending;
                 }
-                self.shared.completed[phase].fetch_add(1, Ordering::SeqCst);
+                self.shared.completed.fetch_add(1, Ordering::SeqCst);
                 Poll::Ready(Ok(()))
             }))
-        }
-
-        /// Verify the first fence barrier and inject an ordinary shutdown failure.
-        fn shutdown<'a>(&'a mut self, _: &'a TestScope) -> Operation<'a, ()> {
-            Box::pin(async move {
-                assert_eq!(self.shared.completed[0].load(Ordering::SeqCst), 2);
-                // A shutdown failure still requires the second ownership fence.
-                Err(Error::Io)
-            })
         }
     }
 
     impl Drop for Independent {
-        /// Verify owner-thread destruction only after both independent fences ran.
+        /// Verify owner-thread destruction only after both fences completed.
         fn drop(&mut self) {
             assert_eq!(*self.owner, thread::current().id());
-            assert_eq!(self.fences, 2);
-            assert_eq!(self.shared.completed[1].load(Ordering::SeqCst), 2);
+            assert_eq!(self.fences, 1);
+            assert_eq!(self.shared.completed.load(Ordering::SeqCst), 2);
             self.shared.dropped.fetch_add(1, Ordering::SeqCst);
         }
     }
-    let shared = Arc::new(Shared {
-        entered: Default::default(),
-        completed: Default::default(),
-        dropped: AtomicUsize::new(0),
-    });
+    let shared = Arc::new(Shared::default());
     let mut plan = plan(4);
     plan.lanes.push(plan.lanes[0].clone());
     plan.helpers.push(Helper {
@@ -837,33 +745,28 @@ fn helper_independent_resources_fence_cooperatively_before_barrier_and_drop() {
         cpu: plan.lanes[0].cpu,
         lanes: vec![0, 1],
     });
-    let mut group = Group::new(plan);
-    group
-        .start(
+    let mut running = Group::new(plan)
+        .spawn(
             Arc::new(Helpers {
                 shared: shared.clone(),
             }),
-            &TestScope,
+            &test_scope(),
         )
         .unwrap();
-    group.drain(&TestScope).unwrap();
-    assert_eq!(
-        shared.completed[0].load(Ordering::SeqCst),
-        2,
-        "drained must include independent helper fences"
-    );
-    assert_eq!(group.join(), Err(Error::Io));
-    assert_eq!(shared.completed[1].load(Ordering::SeqCst), 2);
+    assert_eq!(running.stop(), Err(Error::Io));
+    assert_eq!(running.stats().drained, 3);
+    assert_eq!(running.stats().done, 3);
+    assert_eq!(shared.completed.load(Ordering::SeqCst), 2);
     assert_eq!(shared.dropped.load(Ordering::SeqCst), 2);
 }
 
 /// Counts wakes for `drive_local_with` regressions.
 #[derive(Default)]
-struct DriveWakeCounter(std::sync::atomic::AtomicUsize);
+struct DriveWakeCounter(AtomicUsize);
 
 impl DriveWakeCounter {
     fn count(&self) -> usize {
-        self.0.load(std::sync::atomic::Ordering::SeqCst)
+        self.0.load(Ordering::SeqCst)
     }
 }
 
@@ -873,7 +776,7 @@ impl std::task::Wake for DriveWakeCounter {
     }
 
     fn wake_by_ref(self: &Arc<Self>) {
-        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.0.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -948,7 +851,7 @@ fn driver_preserves_ready_value_and_does_not_wait() {
 /// subscriber again; otherwise each poll rewakes all lanes and cores spin.
 #[test]
 fn repeated_failure_does_not_rewake_subscribers() {
-    let control = Control::<Error>::new(1, 1, false);
+    let control = Control::new(&plan(1));
     let counter = Arc::new(DriveWakeCounter::default());
     control.subscribe(&Waker::from(counter.clone()));
     control.fail(Error::DeadlineExceeded);
@@ -956,11 +859,10 @@ fn repeated_failure_does_not_rewake_subscribers() {
     assert_eq!(counter.count(), 2);
     for _ in 0..100 {
         control.fail(Error::DeadlineExceeded);
-        control.set_phase(Phase::Drain);
         control.request_stop(StopReason::Signal);
     }
     assert_eq!(counter.count(), 2, "unchanged state must not wake");
-    control.set_phase(Phase::Shutdown);
+    control.close(0);
     assert_eq!(counter.count(), 3);
     assert_eq!(control.result(), Err(Error::DeadlineExceeded));
 }
@@ -970,8 +872,6 @@ fn repeated_failure_does_not_rewake_subscribers() {
 /// millisecond, which kept a 144-CPU node about 15 cores busy while idle.
 #[test]
 fn idle_group_sleeps_until_woken() {
-    use std::sync::atomic::AtomicUsize;
-
     /// Poll counters shared by every service of the group.
     #[derive(Default)]
     struct Polls {
@@ -990,17 +890,15 @@ fn idle_group_sleeps_until_woken() {
         helper: bool,
     }
 
-    impl Factory<TestScope> for Idle {
-        /// Construct an idle lane.
-        fn build_lane(&self, _: usize) -> Result<Box<dyn Service<TestScope>>> {
+    impl Factory for Idle {
+        fn build_lane(&self, _: usize) -> Result<Box<dyn Service>> {
             Ok(Box::new(Counting {
                 polls: self.0.clone(),
                 helper: false,
             }))
         }
 
-        /// Construct an idle helper shard.
-        fn build_helper(&self, _: usize) -> Result<Box<dyn Service<TestScope>>> {
+        fn build_helper(&self, _: usize) -> Result<Box<dyn Service>> {
             Ok(Box::new(Counting {
                 polls: self.0.clone(),
                 helper: true,
@@ -1008,9 +906,8 @@ fn idle_group_sleeps_until_woken() {
         }
     }
 
-    impl Service<TestScope> for Counting {
-        /// Complete startup without external resources.
-        fn start<'a>(&'a mut self, _: &'a TestScope) -> Operation<'a, ()> {
+    impl Service for Counting {
+        fn start<'a>(&'a mut self, _: &'a RequestScope) -> Operation<'a, ()> {
             Box::pin(async { Ok(()) })
         }
 
@@ -1025,13 +922,7 @@ fn idle_group_sleeps_until_woken() {
             Ok(())
         }
 
-        /// Complete drain without retaining any resources.
-        fn drain<'a>(&'a mut self, _: &'a TestScope) -> Operation<'a, ()> {
-            Box::pin(async { Ok(()) })
-        }
-
-        /// Complete shutdown without additional work.
-        fn shutdown<'a>(&'a mut self, _: &'a TestScope) -> Operation<'a, ()> {
+        fn drain<'a>(&'a mut self, _: &'a RequestScope) -> Operation<'a, ()> {
             Box::pin(async { Ok(()) })
         }
     }
@@ -1044,9 +935,8 @@ fn idle_group_sleeps_until_woken() {
         lanes: vec![0, 1],
     });
     let polls = Arc::new(Polls::default());
-    let mut group = Group::new(plan);
-    group
-        .start(Arc::new(Idle(polls.clone())), &TestScope)
+    let mut running = Group::new(plan)
+        .spawn(Arc::new(Idle(polls.clone())), &test_scope())
         .unwrap();
     // Let startup wakes settle before measuring.
     thread::sleep(Duration::from_millis(50));
@@ -1058,6 +948,5 @@ fn idle_group_sleeps_until_woken() {
     // A 1ms polling cadence would show hundreds of polls per service here.
     assert!(lanes <= 4, "idle lanes polled {lanes} times");
     assert!(helpers <= 4, "idle helper shards polled {helpers} times");
-    group.drain(&TestScope).unwrap();
-    assert_eq!(group.join(), Ok(()));
+    assert_eq!(running.stop(), Ok(()));
 }

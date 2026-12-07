@@ -2694,8 +2694,10 @@ impl WorkerApplication {
         Ok(())
     }
 
-    /// Fence control preparation and release this worker's remaining service owners.
-    pub fn shutdown<'a>(&'a mut self, shutdown_scope: &'a RequestScope) -> Operation<'a, ()> {
+    /// Finish teardown after drain: stop profiling and control, uninstall the
+    /// endpoint, and mark the worker stopped. Runs before the ownership fence,
+    /// so any I/O it starts is fenced.
+    pub fn finish<'a>(&'a mut self, shutdown_scope: &'a RequestScope) -> Operation<'a, ()> {
         Box::pin(async move {
             self.stop_profiling(shutdown_scope).await?;
             self.control_task.take();
@@ -2775,7 +2777,7 @@ impl Application {
         &self,
         worker: WorkerId,
         runtime: WorkerRuntime,
-    ) -> Result<Box<dyn crate::lifecycle::Service<RequestScope>>> {
+    ) -> Result<Box<dyn crate::lifecycle::Service>> {
         let application = WorkerApplication::assemble(
             &self.config,
             self.node.clone(),
@@ -2791,30 +2793,27 @@ impl Application {
         &self,
         _worker: WorkerId,
         runtime: CryptoRuntime,
-    ) -> Result<Box<dyn crate::lifecycle::Service<RequestScope>>> {
+    ) -> Result<Box<dyn crate::lifecycle::Service>> {
         Ok(Box::new(PageCryptoEngine::new(runtime)))
     }
 }
 
-/// Teardown runs the configured drain, then control shutdown, fences, and
-/// the shutdown phase, so it gets the drain budget plus the fixed lifecycle
+/// Teardown runs the configured drain, the final checkpoint, control
+/// shutdown, and the ownership fence, so it gets the drain budget plus the fixed lifecycle
 /// budget. A shorter fixed deadline would fail a drain the operator allowed.
 fn teardown_budget(shutdown_timeout: Duration) -> Duration {
     shutdown_timeout.saturating_add(crate::worker::LIFECYCLE_TIMEOUT)
 }
 
-impl crate::lifecycle::Factory<RequestScope> for Application {
-    fn build_lane(&self, lane: usize) -> Result<Box<dyn crate::lifecycle::Service<RequestScope>>> {
+impl crate::lifecycle::Factory for Application {
+    fn build_lane(&self, lane: usize) -> Result<Box<dyn crate::lifecycle::Service>> {
         self.resources
             .get()
             .ok_or(Error::InvalidConfiguration)?
             .build_lane(lane, |worker, runtime| self.build(worker, runtime))
     }
 
-    fn build_helper(
-        &self,
-        lane: usize,
-    ) -> Result<Box<dyn crate::lifecycle::Service<RequestScope>>> {
+    fn build_helper(&self, lane: usize) -> Result<Box<dyn crate::lifecycle::Service>> {
         self.resources
             .get()
             .ok_or(Error::InvalidConfiguration)?
@@ -2837,7 +2836,7 @@ impl crate::lifecycle::Factory<RequestScope> for Application {
     }
 }
 
-impl crate::lifecycle::Service<RequestScope> for WorkerApplication {
+impl crate::lifecycle::Service for WorkerApplication {
     fn wait_timeout(&self, maximum: Duration) -> Duration {
         let maximum =
             self.ownership_maintenance
@@ -2904,9 +2903,20 @@ impl crate::lifecycle::Service<RequestScope> for WorkerApplication {
         Ok(())
     }
 
-    fn drain<'a>(&'a mut self, _scope: &'a RequestScope) -> Operation<'a, ()> {
+    fn drain<'a>(&'a mut self, scope: &'a RequestScope) -> Operation<'a, ()> {
         Box::pin(async move {
-            self.stop_admission()?;
+            let drained = self.drain_work().await;
+            let finished = self.finish(scope).await;
+            drained.and(finished)
+        })
+    }
+}
+
+impl WorkerApplication {
+    /// Drain accepted work, then take the final checkpoint.
+    fn drain_work(&mut self) -> Operation<'_, ()> {
+        Box::pin(async move {
+            crate::lifecycle::Service::stop_admission(self)?;
             let deadline = scope(&self.ctx().clock, self.shutdown_timeout)?;
             self.stop_profiling(&deadline).await?;
             if let Some(control) = &self.control {
@@ -2998,10 +3008,6 @@ impl crate::lifecycle::Service<RequestScope> for WorkerApplication {
             }
             Ok(())
         })
-    }
-
-    fn shutdown<'a>(&'a mut self, scope: &'a RequestScope) -> Operation<'a, ()> {
-        WorkerApplication::shutdown(self, scope)
     }
 }
 

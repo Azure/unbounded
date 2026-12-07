@@ -807,7 +807,7 @@ struct SteppedCrypto {
     owner: Option<rdma_verbs::Owner>,
 }
 
-impl crate::lifecycle::Service<RequestScope> for SteppedCrypto {
+impl crate::lifecycle::Service for SteppedCrypto {
     fn start<'a>(&'a mut self, scope: &'a RequestScope) -> Operation<'a, ()> {
         self.engine.start(scope)
     }
@@ -823,16 +823,12 @@ impl crate::lifecycle::Service<RequestScope> for SteppedCrypto {
     fn drain<'a>(&'a mut self, scope: &'a RequestScope) -> Operation<'a, ()> {
         self.engine.drain(scope)
     }
-
-    fn shutdown<'a>(&'a mut self, scope: &'a RequestScope) -> Operation<'a, ()> {
-        self.engine.shutdown(scope)
-    }
 }
 
 fn stepped_crypto(
     node: &NodeState,
     engine: crate::security::PageCryptoEngine,
-) -> Box<dyn crate::lifecycle::Service<RequestScope>> {
+) -> Box<dyn crate::lifecycle::Service> {
     let owner = node.native.take_owner(engine.ctx().clone());
     Box::new(SteppedCrypto { engine, owner })
 }
@@ -840,7 +836,7 @@ fn stepped_crypto(
 struct LocalWorker {
     app: WorkerApplication,
     runtime: WorkerRuntime,
-    crypto: Box<dyn crate::lifecycle::Service<RequestScope>>,
+    crypto: Box<dyn crate::lifecycle::Service>,
 }
 impl Node {
     /// Steps every worker once; returns the completions reaped.
@@ -1352,11 +1348,11 @@ impl Harness {
             }
             node.workers[0].app.directory.simulation_crash();
         } else {
+            // Drain takes the final checkpoint and finishes teardown. Production
+            // checkpoint publication promises an atomic logical cut, not fsync
+            // durability, so power-loss actions may lose it; never assert
+            // durability merely from shutdown.
             lifecycle(&mut node.workers, &shutdown, Lifecycle::Drain);
-            // Production checkpoint publication promises an atomic logical cut,
-            // not fsync durability (store/checkpoint.rs). Power-loss actions may
-            // therefore lose it; never assert durability merely from shutdown.
-            lifecycle(&mut node.workers, &shutdown, Lifecycle::Shutdown);
         }
         let id = node.id;
         let Node {
@@ -2310,7 +2306,6 @@ fn member(config: &Config) -> crate::topology::Member {
 enum Lifecycle {
     Start,
     Drain,
-    Shutdown,
 }
 fn lifecycle(workers: &mut [LocalWorker], scope: &RequestScope, phase: Lifecycle) {
     let mut pending: Vec<_> = workers
@@ -2323,7 +2318,6 @@ fn lifecycle(workers: &mut [LocalWorker], scope: &RequestScope, phase: Lifecycle
             let operation = match phase {
                 Lifecycle::Start => worker.app.start(scope),
                 Lifecycle::Drain => worker.app.drain(scope),
-                Lifecycle::Shutdown => worker.app.shutdown(scope),
             };
             let mut operation = operation;
             let operation: Operation<'_, ()> = Box::pin(std::future::poll_fn(move |cx| {
@@ -2363,7 +2357,7 @@ fn lifecycle(workers: &mut [LocalWorker], scope: &RequestScope, phase: Lifecycle
 }
 fn drive_local<T>(
     runtime: &WorkerRuntime,
-    crypto: &mut dyn crate::lifecycle::Service<RequestScope>,
+    crypto: &mut dyn crate::lifecycle::Service,
     mut operation: Operation<'_, T>,
 ) -> Result<T> {
     for _ in 0..MAX_TURNS {

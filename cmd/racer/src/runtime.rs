@@ -1,4 +1,8 @@
 //! Explicit execution ownership. No library may introduce an unbudgeted thread pool.
+//! Checkpoint encoding runs on one long-lived job thread counted in the thread
+//! plan. One exception remains: RDMA memory registration spawns a short-lived
+//! helper thread per registration, so activating many devices costs the
+//! slowest registration instead of their sum.
 
 use crate::admission::AdmissionPolicy;
 use crate::admission::ConnectionReservation;

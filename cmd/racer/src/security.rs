@@ -1206,7 +1206,7 @@ impl Drop for PageCryptoEngine {
         }
     }
 }
-impl crate::lifecycle::Service<RequestScope> for PageCryptoEngine {
+impl crate::lifecycle::Service for PageCryptoEngine {
     fn register_driver(&self, waker: &std::task::Waker) {
         if let Some(shared) = self.share.slot(self.lane).as_ref() {
             shared.port.register_driver(waker);
@@ -1237,9 +1237,6 @@ impl crate::lifecycle::Service<RequestScope> for PageCryptoEngine {
                 Poll::Pending
             }
         }))
-    }
-    fn shutdown<'a>(&'a mut self, scope: &'a RequestScope) -> Operation<'a, ()> {
-        self.drain(scope)
     }
 }
 /// Decrypted context remains charged for the complete local origin operation.
