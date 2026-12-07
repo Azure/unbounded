@@ -14,7 +14,7 @@
 //!
 //! # Enrollment and application ownership
 //!
-//! `racer_crypto::enrollment` owns durable node-private enrollment, certificate
+//! `racer::enrollment` owns durable node-private enrollment, certificate
 //! validation, projected token reads, and identity recovery. It uses
 //! `racer_io::scoped::fs::secure` for bounded descriptor-relative I/O,
 //! private access checks, durable replacement, and fencing abandoned attempts.
@@ -24,8 +24,8 @@
 //! and installation into its keyring; `racer::control::rest` owns reusable REST/TLS.
 //!
 //! In the full application, publication adapters bind these wire records to the
-//! `racer::control::plane` synchronization, immutable publication, retention,
-//! and generation-tagged rollout APIs. This crate does not depend on them. Application
+//! `racer::control` synchronization, immutable publication, retention, and
+//! generation-tagged rollout APIs. This crate does not depend on them. Application
 //! adapters own placement, cache/resource installation, credential policy, and
 //! error classification. Only owned preparation jobs and immutable shared
 //! generations cross threads, not worker-local I/O or credentials. Topology

@@ -1385,7 +1385,7 @@ encoding; metrics and health remain available during capture. Profiling uses one
 process-wide diagnostic memory reservation (192 MiB, including the output), not a
 16 MiB charge on every worker's request-context quota. This reservation is not a
 strict process RSS limit. Two extra diagnostic reactor slots and their bookkeeping
-are reserved. The enabled per-worker queue floor is nine slots instead of seven;
+are reserved. The enabled per-worker queue floor is ten slots instead of eight;
 small configured budgets can reduce worker count or fail startup. Profiling does
 not increase configured request or queue budgets automatically.
 Shutdown stops new captures, requests cancellation early, and waits for helper cleanup.

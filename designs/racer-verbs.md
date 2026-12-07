@@ -63,8 +63,8 @@ Registration mode needs no ODP. Its logic lives in `src/registration.rs`:
 ### Connection manager
 
 Each registration-mode device has a nonblocking connection manager event
-channel and a listener on its IPv4 address (port `RACER_RDMA_CM_PORT`, else
-18515). The endpoint's `qpn` is a random 24-bit token that names the QP in the
+channel and a listener on its IPv4 address at fixed port 18515. The endpoint's
+`qpn` is a random 24-bit token that names the QP in the
 setup exchange and the connection request. The adapter spawns no threads
 for connection management;
 `NativeDevice::progress` reads events without blocking, and the owner calls it

@@ -244,7 +244,8 @@ The read path is:
    limited set of neighbors, so a request may pass through a few other nodes on
    the way.
 4. If no owner has the page, an owner calls its local origin, encrypts the
-   page, and makes it available to readers.
+   page, and makes it available to readers. A cache in passthrough-local mode
+   instead lets any node call its own origin directly.
 5. The page streams back to the app. The SDK holds back the last byte until
    Racer confirms the whole range arrived intact.
 

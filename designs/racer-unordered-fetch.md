@@ -10,7 +10,7 @@ Today the dataplane exposes two ordering modes to clients through the
 `Racer-Ordered` request header:
 
 - Ordered mode (what the Go SDK always requests) fetches a small window of
-  pages (`range_window_pages`, default 2) one page per acquisition and
+  pages (`range_window_pages`, default 4) one page per acquisition and
   delivers them in order. One slow page blocks the pages behind it.
 - Unordered mode lets a peer choose which page of the range to send, one page
   per round trip, and only one such selection per object version can run on a
