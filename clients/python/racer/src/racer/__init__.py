@@ -10,7 +10,6 @@ from .client import (
     Client,
     Metadata,
     ReadResult,
-    forget_modes,
     socket_path_for,
 )
 from .errors import (
@@ -62,7 +61,6 @@ __all__ = [
     "UnsatisfiableRange",
     "VersionUnavailable",
     "canonical_json",
-    "forget_modes",
     "object_key",
     "object_request",
     "socket_path_for",

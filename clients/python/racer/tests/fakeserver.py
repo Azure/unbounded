@@ -42,8 +42,8 @@ class FakeRacer:
 
     Prefetch tickets live in self.prefetches (see fakeprefetch.FakePrefetches).
 
-    old=True mimics a dataplane that predates host-read/gpu-read: the new
-    paths fail key parsing and get 400. gpu_status is the answer to gpu-read
+    old=True mimics a dataplane that does not implement host-read/gpu-read: the
+    new paths get 501. gpu_status is the answer to gpu-read
     (501 by default, the "no usable GPU" case). gpu_write, when set, is
     called as gpu_write(fd, dest_offset, bytes, allocation_size) to emulate
     the GPU write.
@@ -172,7 +172,7 @@ class FakeRacer:
         tail = target[len(wire.OBJECT_PREFIX) :]
         key, _, mode = tail.partition("/")
         if mode and (self.old or mode not in ("host-read", "gpu-read")):
-            self._error(conn, 400)
+            self._error(conn, 501)
             return
         # Order follows the dataplane: RequestParser::parse
         # (wire/src/object/client.rs), then direct::open_sink and

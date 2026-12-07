@@ -185,12 +185,12 @@ def test_plain_buffer_uses_stream(server):
 def test_destination_too_small(server):
     req = add(server)
     with racer.HostBuffer(100) as buf:
-        # host-read answers 400, which looks like an old dataplane, so the
-        # stream fallback reports the size mismatch.
+        # host-read rejects this destination with 400. That is a request
+        # error, not a statement about mode support, so it is raised.
         c = client(server)
-        with pytest.raises(racer.RacerError, match="smaller"):
+        with pytest.raises(racer.StatusError) as exc:
             c.read_into_host(req, buf)
-        # The refusal was about this read, not about host-read support.
+        assert exc.value.status == 400
         assert c.mode_state(racer.HOST) is None
     out = bytearray(100)
     with pytest.raises(racer.RacerError):
@@ -306,14 +306,21 @@ def test_gpu_not_exportable_skips_without_memory(server):
         g.close()
 
 
-def test_modes_remembered_per_socket(server, tmp_path):
+def test_modes_remembered_per_client(server):
     req = add(server)
     server.old = True
+    first, second = client(server), client(server)
     with racer.HostBuffer(len(DATA)) as buf:
-        client(server).read_into_host(req, buf)
-    assert racer.client._mode_state[server.path][racer.HOST].state == "unsupported"
-    other = racer.Client(socket_path=str(tmp_path / "other"))
-    assert other.mode_state(racer.HOST) is None
+        assert first.read_into_host(req, buf).delivery == racer.STREAM
+        assert first.mode_state(racer.HOST) == "unsupported"
+        # A second Client on the same socket probes independently.
+        assert second.mode_state(racer.HOST) is None
+        assert second.read_into_host(req, buf).delivery == racer.STREAM
+        assert second.mode_state(racer.HOST) == "unsupported"
+        # Each Client goes straight to stream once it knows.
+        n = len(server.seen)
+        assert first.read_into_host(req, buf).delivery == racer.STREAM
+        assert len(server.seen) == n + 1
 
 
 def test_send_fd_with_head(server):
@@ -422,25 +429,6 @@ def test_negative_retry_rejected(server):
         client(server, mode_retry_seconds=-1)
 
 
-def test_mode_memory_reset_when_socket_replaced(server, tmp_path):
-    req = add(server)
-    server.old = True
-    c = client(server, mode_retry_seconds=None)
-    with racer.HostBuffer(len(DATA)) as buf:
-        c.read_into_host(req, buf)
-    assert c.mode_state(racer.HOST) == "unsupported"
-    # A restarted dataplane binds a new socket file at the same path.
-    os.rename(server.path, str(tmp_path / "moved"))
-    with open(server.path, "w"):
-        pass
-    try:
-        assert c.mode_state(racer.HOST) is None
-        assert server.path not in racer.client._mode_state
-    finally:
-        os.unlink(server.path)
-        os.rename(str(tmp_path / "moved"), server.path)
-
-
 def test_fallback_warns_once_per_transition(server, caplog):
     req = add(server)
     g = FakeGpu(len(DATA))
@@ -474,4 +462,4 @@ def test_host_to_stream_fallback_warns_with_reason(server, caplog):
         c.read_into_host(req, buf)
     warns = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
     assert len(warns) == 1
-    assert "host-read" in warns[0] and "status 400" in warns[0] and "stream mode" in warns[0]
+    assert "host-read" in warns[0] and "status 501" in warns[0] and "stream mode" in warns[0]

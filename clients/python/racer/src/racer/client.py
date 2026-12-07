@@ -33,10 +33,6 @@ GPU = "gpu"
 HOST = "host"
 STREAM = "stream"
 
-# Statuses that mean "this dataplane does not support the mode" on a first
-# attempt (designs/racer-gpudirect.md, Fallback).
-FALLBACK_STATUSES = frozenset({400, 404, 405, 501})
-
 DEFAULT_STAGING_BYTES = 4 * wire.PAGE_SIZE
 
 # Seconds before a mode remembered as unsupported is tried again.
@@ -52,22 +48,6 @@ log = logging.getLogger(__name__)
 class _ModeEntry:
     state: str
     since: float  # clock() when the state was recorded
-    socket_id: tuple | None  # (st_dev, st_ino) of the socket file then
-
-
-# Mode support per socket path. An entry is dropped when the socket file is
-# replaced (the dataplane restarted), and an unsupported entry also expires
-# after the client's mode_retry_seconds.
-_mode_lock = threading.Lock()
-_mode_state: dict[str, dict[str, _ModeEntry]] = {}
-
-
-def _socket_id(path: str) -> tuple | None:
-    try:
-        st = os.stat(path)
-    except OSError:
-        return None
-    return (st.st_dev, st.st_ino)
 
 
 def _dest_device(dest) -> int | None:
@@ -119,15 +99,6 @@ def socket_path_for(cache: str | None = None, socket_path: str | None = None) ->
     if "/" in cache or cache in (".", ".."):
         raise RacerError("invalid cache name")
     return f"/run/racer/{cache}/client/socket"
-
-
-def forget_modes(path: str | None = None) -> None:
-    """Clear remembered mode support (for tests, or after a dataplane upgrade)."""
-    with _mode_lock:
-        if path is None:
-            _mode_state.clear()
-        else:
-            _mode_state.pop(path, None)
 
 
 @dataclass(frozen=True)
@@ -249,9 +220,11 @@ class Client:
         self.pin_staging = pin_staging
         if mode_retry_seconds is not None and mode_retry_seconds < 0:
             raise RacerError("mode_retry_seconds must not be negative")
-        # None keeps an unsupported mode until the socket file changes.
+        # None keeps an unsupported mode for the life of this Client.
         self.mode_retry_seconds = mode_retry_seconds
         self._clock = clock
+        self._modes: dict[str, _ModeEntry] = {}
+        self._mode_lock = threading.Lock()
         self._pool: list = []
         self._pool_lock = threading.Lock()
 
@@ -260,19 +233,11 @@ class Client:
     def mode_state(self, mode: str) -> str | None:
         """Return "supported", "unsupported", or None when unknown.
 
-        Memory is dropped when the socket file was replaced since it was
-        recorded, and "unsupported" expires after mode_retry_seconds.
+        "Unsupported" expires after mode_retry_seconds. Memory belongs to this
+        Client, so another Client on the same socket probes independently.
         """
-        sid = _socket_id(self.socket_path)
-        with _mode_lock:
-            modes = _mode_state.get(self.socket_path)
-            if not modes:
-                return None
-            if any(e.socket_id != sid for e in modes.values()):
-                # The dataplane restarted (or the socket is gone): forget all.
-                _mode_state.pop(self.socket_path, None)
-                return None
-            e = modes.get(mode)
+        with self._mode_lock:
+            e = self._modes.get(mode)
             if e is None:
                 return None
             if (
@@ -280,16 +245,14 @@ class Client:
                 and self.mode_retry_seconds is not None
                 and self._clock() - e.since >= self.mode_retry_seconds
             ):
-                del modes[mode]
+                del self._modes[mode]
                 return None
             return e.state
 
     def _set_mode(self, mode: str, state: str, reason: str | None = None, next_mode: str | None = None) -> None:
-        sid = _socket_id(self.socket_path)
-        with _mode_lock:
-            modes = _mode_state.setdefault(self.socket_path, {})
-            prev = modes.get(mode)
-            modes[mode] = _ModeEntry(state, self._clock(), sid)
+        with self._mode_lock:
+            prev = self._modes.get(mode)
+            self._modes[mode] = _ModeEntry(state, self._clock())
         if state == _UNSUPPORTED and (prev is None or prev.state != _UNSUPPORTED):
             log.warning(
                 "racer: %s-read is not available from %s (%s); falling back to %s until %s",
@@ -297,9 +260,9 @@ class Client:
                 self.socket_path,
                 reason or "unsupported",
                 f"{next_mode} mode" if next_mode else "the next mode",
-                "the dataplane restarts"
+                "the life of this client"
                 if self.mode_retry_seconds is None
-                else f"a retry in {self.mode_retry_seconds:g}s or a dataplane restart",
+                else f"a retry in {self.mode_retry_seconds:g}s",
             )
         elif state == _SUPPORTED and prev is not None and prev.state == _UNSUPPORTED:
             log.info("racer: %s-read is available again from %s", mode, self.socket_path)
@@ -734,47 +697,29 @@ class Client:
     # Fallback driver -------------------------------------------------------
 
     def _run_modes(self, attempts: list[tuple[str, Callable[[Callable[[], None]], ReadResult]]]) -> ReadResult:
-        """Try modes in order.
+        """Try modes in order, falling back only on HTTP 501.
 
-        A mode with no remembered state that answers 400/404/405/501 is
-        skipped. 501 marks it unsupported at once. 400/404/405 mark it
-        unsupported only once a later mode gets a 200 head, so a missing
-        object (404 everywhere) does not disable a mode for good.
+        A 501 means the dataplane does not implement the mode, so this Client
+        remembers it as unsupported and tries the next one. Other statuses are
+        request or object errors and are raised without changing mode memory.
         """
-        pending: list[tuple[str, str]] = []
-        last: StatusError | None = None
-        current = [""]
-
-        def understood() -> None:
-            for m, why in pending:
-                self._set_mode(m, _UNSUPPORTED, why, current[0])
-            pending.clear()
-
         for i, (mode, run) in enumerate(attempts):
-            current[0] = mode
             state = self.mode_state(mode) if mode != STREAM else _SUPPORTED
             if state == _UNSUPPORTED:
                 continue
             try:
-                result = run(understood)
+                result = run(lambda: None)
             except _Skip:
                 continue
             except StatusError as exc:
-                if mode == STREAM or state is not None or exc.status not in FALLBACK_STATUSES:
+                if mode == STREAM or exc.status != 501:
                     raise
-                why = f"status {exc.status}: {exc}"
-                if exc.status == 501:
-                    nxt = attempts[i + 1][0] if i + 1 < len(attempts) else None
-                    self._set_mode(mode, _UNSUPPORTED, why, nxt)
-                else:
-                    pending.append((mode, why))
-                last = exc
+                nxt = attempts[i + 1][0] if i + 1 < len(attempts) else None
+                self._set_mode(mode, _UNSUPPORTED, f"status {exc.status}: {exc}", nxt)
                 continue
             if mode != STREAM and state != _SUPPORTED:
                 self._set_mode(mode, _SUPPORTED)
             return result
-        if last is not None:  # pragma: no cover - stream always runs last
-            raise last
         raise RacerError("no read mode available")
 
     # High level: host ------------------------------------------------------
