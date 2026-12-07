@@ -14,7 +14,15 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 
 	racerv1 "github.com/Azure/unbounded/api/racer/v1alpha1"
+	"github.com/Azure/unbounded/cmd/unbounded-operator/manifesttest"
 )
+
+// TestMain requires the rendered manifests that the override example tests
+// check patches against.
+func TestMain(m *testing.M) {
+	os.Exit(manifesttest.Main(m,
+		manifesttest.Gantry, manifesttest.Machina, manifesttest.Net, manifesttest.TokenRefresher))
+}
 
 func TestObsoleteRacerEnvironmentIgnored(t *testing.T) {
 	for _, tc := range []struct {

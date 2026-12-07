@@ -1,7 +1,7 @@
 //! Membership from Nodes and managed dataplane Pods.
 //!
 //! Follows the membership rules of the removed Go controller with one change: a Pod reports
-//! its own shares and NICs in the `racer.unbounded-cloud.io/report`
+//! its own usable cache capacity and NICs in the `racer.unbounded-cloud.io/report`
 //! annotation. Administrator Node annotations win over the report, and the
 //! report wins over defaults. Seats never write Nodes.
 
@@ -285,38 +285,128 @@ pub enum MembersError {
     TooLarge,
 }
 
+/// Where a member's placement weight comes from; see [`weigh`].
+#[derive(Clone, Copy, Debug)]
+enum Weight {
+    /// The Node annotation, relative to [`wire::DEFAULT_SHARES`].
+    Admin(NonZeroU32),
+    /// Reported usable cache bytes.
+    Capacity(u64),
+    /// No capacity known: an older Pod, or a new Node without a report.
+    Unknown,
+    /// No report yet from a member, as while its Pod restarts: keep its
+    /// published weight, so the restart does not move pages.
+    Keep(NonZeroU32),
+    /// An invalid report or annotation: keep the member's published weight
+    /// without holding the others back until someone fixes it.
+    Invalid(NonZeroU32),
+}
+
 struct Attributes {
-    shares: NonZeroU32,
+    weight: Weight,
     rails: Vec<RailMapping>,
 }
 
 fn attributes(
     node: &NodeInfo,
     report: Option<&str>,
+    previous: Option<&Member>,
 ) -> std::result::Result<Attributes, &'static str> {
     let mut out = Attributes {
-        shares: NonZeroU32::new(wire::DEFAULT_SHARES).expect("nonzero"),
+        weight: previous.map_or(Weight::Unknown, |p| Weight::Keep(p.shares)),
         rails: Vec::new(),
     };
     if let Some(r) = report {
         let r = rails::parse_report(r).map_err(|_| "report")?;
-        out.shares = r.shares;
+        out.weight = match r.capacity_bytes {
+            0 => Weight::Unknown,
+            c => Weight::Capacity(c),
+        };
         out.rails = r.rdma_nics;
     }
     if let Some(v) = node.annotations.get(annotations::SHARES) {
         if v.is_empty() || v.starts_with('+') || !v.bytes().all(|b| b.is_ascii_digit()) {
             return Err("shares");
         }
-        out.shares = v
-            .parse::<u32>()
-            .ok()
-            .and_then(NonZeroU32::new)
-            .ok_or("shares")?;
+        out.weight = Weight::Admin(
+            v.parse::<u32>()
+                .ok()
+                .and_then(NonZeroU32::new)
+                .ok_or("shares")?,
+        );
     }
     if let Some(v) = node.annotations.get(annotations::RDMA_NICS) {
         out.rails = rails::parse_nics_str(v).map_err(|_| "rdma_nics")?;
     }
     Ok(out)
+}
+
+/// Weight of the median-capacity member when weights follow capacity, so
+/// an annotation keeps its meaning: [`wire::DEFAULT_SHARES`] is one median node.
+const MEDIAN_SHARES: u32 = 16;
+
+/// `16 * 2^(q/4)` rounded, for quarter octaves `q` from -8 to 8 around the
+/// median capacity.
+const CAPACITY_SHARES: [u32; 17] = [
+    4, 5, 6, 7, 8, 10, 11, 13, 16, 19, 23, 27, 32, 38, 45, 54, 64,
+];
+
+/// Boundaries between adjacent [`CAPACITY_SHARES`]: `2^(n/8)` of the median
+/// for odd `n` from -15 to 15, in 1/65536 units.
+const CAPACITY_BOUNDS: [u64; 16] = [
+    17867, 21247, 25268, 30048, 35734, 42495, 50535, 60097, 71468, 84990, 101070, 120194, 142935,
+    169979, 202141, 240387,
+];
+
+/// Placement weight for `capacity` relative to the `median`: the nearest
+/// quarter octave, within a factor of 4 either way.
+fn capacity_shares(capacity: u64, median: u64) -> NonZeroU32 {
+    let step = CAPACITY_BOUNDS
+        .iter()
+        .filter(|b| u128::from(capacity) << 16 >= u128::from(median) * u128::from(**b))
+        .count();
+    NonZeroU32::new(CAPACITY_SHARES[step]).expect("nonzero")
+}
+
+/// Set each member's placement weight.
+///
+/// When every member with a usable report gives its capacity, weights follow
+/// capacity: [`MEDIAN_SHARES`] for the median, see [`capacity_shares`], and
+/// annotations scale to match. Otherwise, as in mixed-version clusters, they
+/// are [`wire::DEFAULT_SHARES`] or the annotation. Members without a usable
+/// report keep their weight either way, and while one has no report yet, so
+/// do the other `accepted` members: the median moving must not move pages
+/// during a Pod restart.
+fn weigh(members: &mut History, weights: &[(String, Weight)], accepted: &History) {
+    let mut capacities: Vec<u64> = weights
+        .iter()
+        .filter_map(|(_, w)| match w {
+            Weight::Capacity(c) => Some(*c),
+            _ => None,
+        })
+        .collect();
+    capacities.sort_unstable();
+    let median = capacities
+        .get(capacities.len().saturating_sub(1) / 2)
+        .copied()
+        .filter(|_| !weights.iter().any(|(_, w)| matches!(w, Weight::Unknown)));
+    let held = weights.iter().any(|(_, w)| matches!(w, Weight::Keep(_)));
+    let default = NonZeroU32::new(wire::DEFAULT_SHARES).expect("nonzero");
+    for (uid, weight) in weights {
+        let shares = match (*weight, median, accepted.get(uid)) {
+            (Weight::Keep(a) | Weight::Invalid(a), _, _) => a,
+            (_, _, Some(p)) if held => p.shares,
+            (Weight::Admin(a), Some(_), _) => a.saturating_mul(
+                NonZeroU32::new(MEDIAN_SHARES / wire::DEFAULT_SHARES).expect("nonzero"),
+            ),
+            (Weight::Admin(a), None, _) => a,
+            (Weight::Capacity(c), Some(median), _) => capacity_shares(c, median),
+            (Weight::Capacity(_) | Weight::Unknown, _, _) => default,
+        };
+        if let Some(m) = members.get_mut(uid) {
+            m.shares = shares;
+        }
+    }
 }
 
 /// Build membership. `pods_by_node` groups Pods by `spec.nodeName`.
@@ -342,6 +432,7 @@ pub fn reconcile(
     let mut nodes: Vec<&NodeInfo> = nodes.iter().collect();
     nodes.sort_by(|a, b| a.uid.cmp(&b.uid));
     let mut result = Result::default();
+    let mut weights = Vec::new();
     let (mut ids, mut names) = (HashSet::new(), HashSet::new());
     let empty = Vec::new();
     for node in nodes {
@@ -370,7 +461,7 @@ pub fn reconcile(
         let report = selected
             .and_then(|(p, _)| p.annotations.get(annotations::REPORT))
             .map(String::as_str);
-        let attrs = match attributes(node, report) {
+        let attrs = match attributes(node, report, previous) {
             Ok(a) => Some(a),
             Err(field) => {
                 result.diagnostics.push(Diagnostic {
@@ -378,7 +469,7 @@ pub fn reconcile(
                     field,
                 });
                 previous.map(|p| Attributes {
-                    shares: p.shares,
+                    weight: Weight::Invalid(p.shares),
                     rails: p.rails.clone(),
                 })
             }
@@ -426,6 +517,7 @@ pub fn reconcile(
             });
             if let Some(p) = previous {
                 result.members.insert(node.uid.clone(), p.clone());
+                weights.push((node.uid.clone(), Weight::Invalid(p.shares)));
             }
             continue;
         }
@@ -433,16 +525,18 @@ pub fn reconcile(
             node.uid.clone(),
             Member {
                 node: NodeId(node.uid.clone()),
-                shares: attrs.shares,
+                shares: NonZeroU32::MIN,
                 peer_endpoint: endpoint,
                 rails,
                 site,
             },
         );
+        weights.push((node.uid.clone(), attrs.weight));
     }
     if result.members.len() > wire::MAX_MEMBERS {
         return Err(MembersError::TooLarge);
     }
+    weigh(&mut result.members, &weights, accepted);
     Ok(result)
 }
 
@@ -542,12 +636,13 @@ mod tests {
         let mut pa = pod("n1", "10.0.0.1", "2024-01-01T00:00:00Z", "a");
         pa.annotations.insert(
             annotations::REPORT.into(),
-            r#"{"shares":7,"rdma_nics":[{"device":"d","port":1,"rail":3}]}"#.into(),
+            r#"{"shares":7,"rdma_nics":[{"device":"d","port":1,"rail":3}],"capacity_bytes":1000}"#
+                .into(),
         );
         let mut pb = pod("n2", "10.0.0.2", "2024-01-01T00:00:00Z", "b");
         pb.annotations.insert(
             annotations::REPORT.into(),
-            r#"{"shares":9,"rdma_nics":[]}"#.into(),
+            r#"{"shares":9,"rdma_nics":[],"capacity_bytes":4000}"#.into(),
         );
         a.annotations.insert(annotations::SHARES.into(), "2".into());
         a.labels.insert(annotations::SITE.into(), "west".into());
@@ -560,11 +655,13 @@ mod tests {
         )
         .unwrap();
         let ma = &r.members[&a.uid];
-        assert_eq!(ma.shares.get(), 2);
+        // The annotation scales to the median weight of 16: 2 is half a median node.
+        assert_eq!(ma.shares.get(), 8);
         assert_eq!(ma.rails.len(), 1);
         assert_eq!(ma.site, "west");
         assert_eq!(ma.peer_endpoint, "10.0.0.1:8082");
-        assert_eq!(r.members[&b.uid].shares.get(), 9);
+        // The only reported capacity is the median.
+        assert_eq!(r.members[&b.uid].shares.get(), 16);
         // Node 3 has no Pod and no history.
         assert_eq!(r.members.len(), 2);
         assert!(r.diagnostics.iter().any(|d| d.object == "n3"));
@@ -589,7 +686,7 @@ mod tests {
         .unwrap();
         assert!(r.diagnostics.iter().all(|d| d.field != "report"));
         let m = &r.members[&a.uid];
-        assert_eq!(m.shares, report.shares);
+        assert_eq!(m.shares.get(), 16);
         assert_eq!(m.rails, report.rdma_nics);
     }
 
@@ -883,7 +980,7 @@ mod tests {
         let nodes = [a.clone(), b.clone()];
         let r = gated(&nodes, &pods, &History::new(), None, gate).unwrap();
         assert_eq!(r.members.keys().collect::<Vec<_>>(), vec![&a.uid]);
-        assert_eq!(r.members[&a.uid].shares.get(), 3);
+        assert_eq!(r.members[&a.uid].shares.get(), wire::DEFAULT_SHARES);
         assert_eq!(r.pending, 1);
         assert!(
             r.diagnostics
@@ -933,5 +1030,204 @@ mod tests {
         });
         let r = gated(&[dead, b], &pods, &first.members, Some(1000), hold).unwrap();
         assert_eq!((r.members.len(), r.pending), (0, 1));
+    }
+
+    /// Members with `capacity_bytes` in `GiB`; `None` reports without it.
+    fn weighed(
+        capacities: &[Option<u64>],
+        annotated: &[(usize, &str)],
+        accepted: &History,
+    ) -> Vec<u32> {
+        let mut nodes: Vec<_> = (0..capacities.len()).map(|i| node(i as u8)).collect();
+        for (i, v) in annotated {
+            nodes[*i]
+                .annotations
+                .insert(annotations::SHARES.into(), (*v).into());
+        }
+        let pods = capacities
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let mut p = pod(
+                    &format!("n{i}"),
+                    &format!("10.0.0.{i}"),
+                    "t",
+                    &format!("p{i}"),
+                );
+                let report = match c {
+                    Some(gib) => format!(r#"{{"rdma_nics":[],"capacity_bytes":{}}}"#, gib << 30),
+                    None => r#"{"shares":4,"rdma_nics":[]}"#.into(),
+                };
+                p.annotations.insert(annotations::REPORT.into(), report);
+                p
+            })
+            .collect();
+        let r = plain(&nodes, &by_node(pods), &own(), 1, accepted).unwrap();
+        nodes
+            .iter()
+            .map(|n| r.members[&n.uid].shares.get())
+            .collect()
+    }
+
+    /// Weights follow capacity relative to the median, in quarter octaves
+    /// within a factor of 4 either way.
+    #[test]
+    fn capacity_weights_are_relative_quantized_and_clamped() {
+        let h = History::new();
+        // Equal and nearly equal capacities weigh the same.
+        assert_eq!(weighed(&[Some(1000); 3], &[], &h), vec![16; 3]);
+        assert_eq!(
+            weighed(&[Some(1000), Some(1080), Some(920)], &[], &h),
+            vec![16; 3]
+        );
+        // Double and half the median.
+        assert_eq!(
+            weighed(&[Some(500), Some(1000), Some(2000)], &[], &h),
+            vec![8, 16, 32]
+        );
+        // Clamped at a factor of 4.
+        assert_eq!(
+            weighed(&[Some(1), Some(1000), Some(1000), Some(1_000_000)], &[], &h),
+            vec![4, 16, 16, 64]
+        );
+        // The lower median of an even count.
+        assert_eq!(weighed(&[Some(1000), Some(2000)], &[], &h), vec![16, 32]);
+        // Every quarter octave has its own weight.
+        for (q, want) in CAPACITY_SHARES.iter().enumerate() {
+            let ratio = 2f64.powf((q as f64 - 8.0) / 4.0);
+            assert_eq!(
+                capacity_shares((ratio * 1e12) as u64, 1_000_000_000_000).get(),
+                *want,
+                "{q}"
+            );
+        }
+        // Boundaries sit at eighth octaves.
+        assert_eq!(capacity_shares(71_467, 65_536).get(), 16);
+        assert_eq!(capacity_shares(71_468, 65_536).get(), 19);
+        assert_eq!(capacity_shares(u64::MAX, 1).get(), 64);
+        assert_eq!(capacity_shares(1, u64::MAX).get(), 4);
+    }
+
+    /// One member without capacity, such as an older dataplane, makes every
+    /// weight the default.
+    #[test]
+    fn missing_capacity_weighs_uniformly() {
+        let h = History::new();
+        assert_eq!(
+            weighed(&[Some(500), None, Some(2000)], &[], &h),
+            vec![wire::DEFAULT_SHARES; 3]
+        );
+        assert_eq!(
+            weighed(&[None, None], &[], &h),
+            vec![wire::DEFAULT_SHARES; 2]
+        );
+        // The annotation keeps its meaning either way: 8 is twice a default node.
+        assert_eq!(
+            weighed(&[Some(500), None, Some(2000)], &[(0, "8")], &h),
+            vec![8, 4, 4]
+        );
+        assert_eq!(
+            weighed(&[Some(500), Some(1000), Some(2000)], &[(0, "8")], &h),
+            vec![32, 16, 32]
+        );
+        // An annotated Node needs no capacity.
+        assert_eq!(
+            weighed(&[None, Some(1000), Some(2000)], &[(0, "1")], &h),
+            vec![4, 16, 32]
+        );
+    }
+
+    /// While a member's Pod has not reported, as during a restart, every
+    /// member keeps its weight; a new member is weighed at once.
+    #[test]
+    fn unreported_member_keeps_its_weight() {
+        let first = {
+            let nodes: Vec<_> = (0..3).map(node).collect();
+            let pods = (0..3u64)
+                .map(|i| {
+                    let mut p = pod(
+                        &format!("n{i}"),
+                        &format!("10.0.0.{i}"),
+                        "t",
+                        &format!("p{i}"),
+                    );
+                    p.annotations.insert(
+                        annotations::REPORT.into(),
+                        format!(
+                            r#"{{"rdma_nics":[],"capacity_bytes":{}}}"#,
+                            (500u64 << i) << 30
+                        ),
+                    );
+                    p
+                })
+                .collect();
+            plain(&nodes, &by_node(pods), &own(), 1, &History::new()).unwrap()
+        };
+        let weights = |r: &Result| -> Vec<u32> {
+            (0..3)
+                .map(|i| r.members[&node(i).uid].shares.get())
+                .collect()
+        };
+        assert_eq!(weights(&first), vec![8, 16, 32]);
+        // Node 2 has a new Pod without a report.
+        let nodes: Vec<_> = (0..3).map(node).collect();
+        let mut pods = Vec::new();
+        for i in 0..2u64 {
+            let mut p = pod(
+                &format!("n{i}"),
+                &format!("10.0.0.{i}"),
+                "t",
+                &format!("p{i}"),
+            );
+            p.annotations.insert(
+                annotations::REPORT.into(),
+                format!(
+                    r#"{{"rdma_nics":[],"capacity_bytes":{}}}"#,
+                    (500u64 << i) << 30
+                ),
+            );
+            pods.push(p);
+        }
+        pods.push(pod("n2", "10.0.0.2", "t2", "q2"));
+        let r = plain(&nodes, &by_node(pods.clone()), &own(), 1, &first.members).unwrap();
+        assert_eq!(weights(&r), vec![8, 16, 32]);
+        // A new Node meanwhile is weighed against the reported median.
+        let mut nodes = nodes;
+        nodes.push(node(3));
+        let mut p = pod("n3", "10.0.0.3", "t", "p3");
+        p.annotations.insert(
+            annotations::REPORT.into(),
+            format!(r#"{{"rdma_nics":[],"capacity_bytes":{}}}"#, 2000u64 << 30),
+        );
+        pods.push(p);
+        let r = plain(&nodes, &by_node(pods), &own(), 1, &first.members).unwrap();
+        assert_eq!(weights(&r), vec![8, 16, 32]);
+        assert_eq!(r.members[&node(3).uid].shares.get(), 32);
+        // An invalid annotation keeps that member's weight without holding
+        // the others back.
+        let mut nodes: Vec<_> = (0..3).map(node).collect();
+        nodes[2]
+            .annotations
+            .insert(annotations::SHARES.into(), "x".into());
+        let pods = (0..3u64)
+            .map(|i| {
+                let mut p = pod(
+                    &format!("n{i}"),
+                    &format!("10.0.0.{i}"),
+                    "t",
+                    &format!("p{i}"),
+                );
+                p.annotations.insert(
+                    annotations::REPORT.into(),
+                    format!(
+                        r#"{{"rdma_nics":[],"capacity_bytes":{}}}"#,
+                        (500u64 << (3 * i)) << 30
+                    ),
+                );
+                p
+            })
+            .collect();
+        let r = plain(&nodes, &by_node(pods), &own(), 1, &first.members).unwrap();
+        assert_eq!(weights(&r), vec![16, 64, 32]);
     }
 }

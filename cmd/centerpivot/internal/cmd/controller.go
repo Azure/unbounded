@@ -24,7 +24,7 @@ import (
 	unboundedv1alpha3 "github.com/Azure/unbounded/api/machina/v1alpha3"
 	"github.com/Azure/unbounded/cmd/centerpivot/internal/controller"
 	"github.com/Azure/unbounded/cmd/centerpivot/internal/drain"
-	"github.com/Azure/unbounded/internal/unbounded"
+	"github.com/Azure/unbounded/internal/systemns"
 )
 
 // schedulerInterval is how often the scheduler hands out update slots, besides
@@ -113,7 +113,7 @@ func runController(ctx context.Context, cfg Config) error {
 	if err := (&controller.Reconciler{
 		Client:    mgr.GetClient(),
 		Reader:    mgr.GetAPIReader(),
-		Namespace: unbounded.SystemNamespace(),
+		Namespace: systemns.Name(),
 		Nebraska:  &controller.HTTPNebraska{},
 		Drainer:   &drain.Drainer{Client: clientset},
 		Clock:     clock.RealClock{},

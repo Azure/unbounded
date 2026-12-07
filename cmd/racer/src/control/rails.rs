@@ -89,7 +89,6 @@ mod tests {
     use crate::test_support::enrollment::drive;
     use racer_io::sim::{Fault, SimOs as Simulation};
     use std::{
-        num::NonZeroU32,
         path::Path,
         task::{Context, Poll},
         time::Duration,
@@ -121,13 +120,7 @@ mod tests {
             let scope = crate::test_support::enrollment::scope();
             let first = if renewal {
                 let nics = drive(&reactor, journal.persist(&scope)).unwrap();
-                Some(
-                    drive(
-                        &reactor,
-                        e.prepare(nics, NonZeroU32::new(4).unwrap(), &scope),
-                    )
-                    .unwrap(),
-                )
+                Some(drive(&reactor, e.prepare(nics, &scope)).unwrap())
             } else {
                 None
             };
@@ -136,7 +129,7 @@ mod tests {
                 &reactor,
                 Box::pin(async {
                     let nics = journal.persist(&scope).await?;
-                    e.prepare(nics, NonZeroU32::new(4).unwrap(), &scope).await
+                    e.prepare(nics, &scope).await
                 }),
             );
             assert!(matches!(
@@ -150,11 +143,7 @@ mod tests {
                 renewal
             );
             let nics = drive(&reactor, journal.persist(&scope)).unwrap();
-            let request = drive(
-                &reactor,
-                e.prepare(nics, NonZeroU32::new(4).unwrap(), &scope),
-            )
-            .unwrap();
+            let request = drive(&reactor, e.prepare(nics, &scope)).unwrap();
             if let Some(first) = first {
                 assert_eq!(first.csr_der, request.csr_der);
             }
@@ -212,11 +201,7 @@ mod tests {
         drop(pending);
         let retry = crate::test_support::enrollment::scope();
         let nics = drive(&reactor, journal.persist(&retry)).unwrap();
-        drive(
-            &reactor,
-            e.prepare(nics, NonZeroU32::new(4).unwrap(), &retry),
-        )
-        .unwrap();
+        drive(&reactor, e.prepare(nics, &retry)).unwrap();
         assert_eq!(reactor.in_flight(), 0);
         sim.disk().crash().unwrap();
         assert!(

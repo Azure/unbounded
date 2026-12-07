@@ -4,7 +4,7 @@
 // Package racerobject defines the Racer object identity: the canonical JSON
 // and SHA-256 Racer key for an object in an S3 or Azure Blob bucket. The Rust
 // racer-object sidecar (cmd/racer-object) computes the same identity byte for
-// byte. The package also validates bucket names and Azure Blob container URLs.
+// byte. The package also validates bucket names.
 package racerobject
 
 import (

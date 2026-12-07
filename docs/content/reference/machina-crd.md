@@ -102,6 +102,7 @@ top-level `spec.pxe` remains a deprecated fallback for existing Machines.
 | `host.netboot.redfish.passwordRef.name` | string | Yes | - | Secret name. |
 | `host.netboot.redfish.passwordRef.namespace` | string | Yes | - | Secret namespace. |
 | `host.netboot.redfish.passwordRef.key` | string | No | `"password"` | Key within the Secret's `data` map. |
+| `host.netboot.redfish.certFingerprint` | string | No | - | Trusted SHA-256 fingerprint of the BMC TLS certificate, as lowercase hex bytes separated by colons. Metalman refuses Redfish connections until an administrator sets it. Use `kubectl unbounded machine trust NAME` to review the observed fingerprint and pin it. |
 | `host.netboot.cloudInit` | CloudInitSpec | No | - | Optional cloud-init customization for PXE-booted machines. |
 | `host.netboot.cloudInit.userDataConfigMapRef` | ConfigMapKeySelector | No | - | Reference to a ConfigMap containing custom cloud-init user-data. |
 | `host.netboot.cloudInit.userDataConfigMapRef.name` | string | Yes | - | ConfigMap name. |
@@ -114,6 +115,26 @@ top-level `spec.pxe` remains a deprecated fallback for existing Machines.
 > the key that was stored when they were created. New or replaced Machines
 > that omit `key` read the `password` key. If your Redfish password Secret
 > stores the password under `ssh-privatekey`, set `key: ssh-privatekey`.
+
+### Trust anchors
+
+Metalman does not use trust on first use for the Redfish certificate. It
+records the observed certificate and refuses to connect until an administrator
+pins it into the Machine spec:
+
+| Observation | Trusted spec field |
+|-------------|--------------------|
+| `status.redfish.observedCertFingerprint` | `spec.host.netboot.redfish.certFingerprint` |
+
+Run `kubectl unbounded machine trust NAME` to review the observed value and pin
+it. The command accepts `--yes` to skip confirmation, `--replace` to replace an
+existing pin, `--redfish-cert-fingerprint` to supply the value explicitly, and
+`--timeout` to bound the wait for the Redfish reachability check (default `2m`;
+`0` waits indefinitely). It does not reboot the machine. After the fingerprint
+is pinned, the command waits for the `RedfishReachable` condition.
+
+Metalman migrates the deprecated `status.redfish.certFingerprint` field into
+the corresponding spec field and clears it.
 
 ### spec.kubernetes
 
@@ -306,7 +327,7 @@ stops new starts: a node that is already running is not stopped.
 | Scope | Cluster |
 | Status subresource | Yes |
 
-`MachineOperation` is a job-like CR for discrete operations. The in-host agent handles Kubernetes node operations such as `NodeReboot` and agent operations such as `AgentReset`; `machine-ops-controller` handles out-of-band VM operations such as Azure VM power actions. PXE/BMC operations remain owned by metalman for now.
+`MachineOperation` is a job-like CR for discrete operations. The in-host agent handles Kubernetes node operations such as `NodeReboot` and agent operations such as `AgentReset`; `azure-machine-ops-controller` handles out-of-band Azure VM operations such as power actions. PXE/BMC operations remain owned by metalman for now.
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
@@ -331,11 +352,11 @@ The Azure VM provider handles:
 | `HostHardReboot` | `VirtualMachinesClient.BeginRestart` |
 | `HostPowerOff` | `VirtualMachinesClient.BeginPowerOff` |
 | `HostPowerOn` | `VirtualMachinesClient.BeginStart` |
-| `HostReplace` | `VirtualMachinesClient.Get`, `BeginDelete`, then `BeginCreateOrUpdate` |
+| `HostReplace` | `VirtualMachinesClient.Get`, `BeginCreateOrUpdate` to prepare the VM, `BeginDelete`, then `BeginCreateOrUpdate` to create the replacement |
 
-`HostReplace` for `AzureVM` destructively replaces the VM: it reads the existing VM model, detaches NICs and data disks, deletes the VM resource, and recreates the same VM name with fresh cloud-init custom data that installs `unbounded-agent`. An explicit host image may be an Azure resource ID or a `publisher:offer:sku:version` reference; an omitted image preserves the existing image reference. The old OS disk is not reused. Operation completion means the replacement VM create operation completed; it does not mean the Kubernetes `Node` is Ready. The `Machine` controller continues tracking whether the Kubernetes `Node` disappears and rejoins. Configure `machine-ops-controller --api-server-endpoint` with an API server address reachable from replaced hosts; the generated agent bootstrap config uses that value.
+`HostReplace` for `AzureVM` destructively replaces the VM: it reads the existing VM model, detaches NICs and data disks, deletes the VM resource, and recreates the same VM name with fresh cloud-init custom data that installs `unbounded-agent`. An explicit host image may be an Azure resource ID or a `publisher:offer:sku:version` reference; an omitted image preserves the existing image reference. The old OS disk is not reused. Operation completion means the replacement VM create operation completed; it does not mean the Kubernetes `Node` is Ready. The `Machine` controller continues tracking whether the Kubernetes `Node` disappears and rejoins. Configure `azure-machine-ops-controller --api-server-endpoint` with an API server address reachable from replaced hosts; the generated agent bootstrap config uses that value.
 
-This replacement flow avoids Azure standalone VM `customData` immutability during native reimage. It intentionally destroys host-local state on the old OS disk. The initial implementation retains the existing blocking clone-delete-create flow; a controller crash after deletion can require manual recovery because the captured VM model is not yet durably checkpointed.
+This replacement flow avoids Azure standalone VM `customData` immutability during native reimage. It intentionally destroys host-local state on the old OS disk. The replacement is resumable. Before the VM is touched, the provider records the replacement VM model in the operation's handle, which is stored in the MachineOperation status. It then prepares the VM, deletes it and creates the replacement one step at a time, without waiting for Azure inside a step, and decides each step from what Azure reports. A controller that restarts at any point continues from the stored model and the state of the VM.
 
 Metalman handles bare-metal host operations for Machines with
 `spec.host.netboot.redfish` (or deprecated `spec.pxe.redfish`) and no external
@@ -366,6 +387,11 @@ after a controller restart. Each entry includes:
 | `lastAttemptAt` | time | Most recent external action attempt timestamp. |
 | `providerOperation` | ProviderOperationStatus | Resumable external operation metadata, including provider, operation ID, and an opaque non-secret resume token. |
 
+`status.targets[].bootMedia.netboot` is the netboot snapshot for the
+operation. New operations carry the trusted Redfish certificate in
+`status.targets[].bootMedia.netboot.redfish.certFingerprint`. The older
+`status.targets[].bootMedia.certFingerprint` field is deprecated.
+
 ### status
 
 | Field | Type | Description |
@@ -373,7 +399,9 @@ after a controller restart. Each entry includes:
 | `phase` | string | Current lifecycle phase (see table below). |
 | `message` | string | Human-readable status message. |
 | `ssh.fingerprint` | string | SSH host key fingerprint (not yet implemented). |
-| `redfish.certFingerprint` | string | BMC TLS certificate SHA-256 fingerprint. Set by metalman using TOFU. |
+| `redfish.certFingerprint` | string | Deprecated legacy trust-on-first-use pin. Metalman migrates it to `spec.host.netboot.redfish.certFingerprint` and clears it. |
+| `redfish.observedCertFingerprint` | string | BMC TLS certificate SHA-256 fingerprint most recently observed by metalman. Informational until an administrator trusts it. |
+| `redfish.observedAt` | time | When `observedCertFingerprint` was last recorded. |
 | `tpm.ekPublicKey` | string | TPM endorsement key in PEM format. Set by metalman attestation using TOFU. |
 | `bootstrap.credentialID` | string | Credential ID (`JTI=<jti>`) of the last bootstrap token issued by metalman attestation. Used by metalman to approve the node's kubelet CSR. |
 | `bootstrap.nodeName` | string | Kubernetes Node name the bootstrap token was issued for. Metalman approves the kubelet CSR only for this name. During a virtual-media `HostReplace` it is the name captured when the replacement started. |
@@ -390,6 +418,7 @@ after a controller restart. Each entry includes:
 | `Provisioning` | machina | `True` while the install script is running over SSH. `lastTransitionTime` records when provisioning started, used to detect stale provisioning attempts (e.g. after a controller restart). |
 | `Provisioned` | machina | `True` after successful SSH provisioning. `ObservedGeneration` tracks the spec generation. |
 | `CloudInitDone` | metalman | Observed first-boot cloud-init result for PXE machines. Metalman also mirrors cloud-init progress to active `HostReplace` `MachineOperation` conditions. |
+| `RedfishReachable` | metalman | `True` when the BMC is reachable using the trusted certificate. `False` with reason `CertificateNotTrusted` until an administrator pins the observed fingerprint. Other reasons are `CertificateMismatch`, `AuthenticationFailed`, and `Unreachable`. |
 | `IsolationDrift` | machina | Compares `spec.isolation` with `status.isolation` and `status.isolationChange`. Absent until the agent has reported a mode. The reasons are listed under [Drift]({{< relref "reference/agent/isolation#drift" >}}). |
 
 ### Phase lifecycle

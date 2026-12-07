@@ -480,6 +480,14 @@ pub(super) fn get(
         }
         "/metrics" => (Response::Metrics, "", Event::DiagnosticMetrics),
         "/debug/membership" => (Response::Text, "", Event::DiagnosticMetrics),
+        "/debug/config" => match telemetry.config.get().filter(|json| !json.is_empty()) {
+            Some(_) => (Response::Json, "", Event::DiagnosticMetrics),
+            None => (
+                Response::Unavailable,
+                "unavailable\n",
+                Event::DiagnosticMetrics,
+            ),
+        },
         "/debug/failures"
         | "/debug/aead"
         | "/debug/decrypt-failures"
@@ -500,6 +508,9 @@ pub(super) fn get(
             Some(state) => state.write(&mut output)?,
             None => output.write_str("unavailable fully_applied=0\n")?,
         }
+    } else if path == "/debug/config" {
+        let json = telemetry.config.get().filter(|json| !json.is_empty());
+        output.write_str(json.map_or(body, |json| json))?;
     } else if path == "/debug/send-tag" {
         telemetry.send_tag.write(&mut output)?;
     } else if path == "/debug/aead" {
@@ -881,6 +892,31 @@ mod tests {
             assert!(hardware_counter(&telemetry));
             // The finished helper released the single-flight slot.
             assert_eq!(telemetry.hardware_active.borrow().strong_count(), 0);
+        }
+
+        #[test]
+        fn config_endpoint_serves_the_startup_sizing() {
+            let env = racer_io::Env::host();
+            let telemetry = Telemetry::default();
+            let text = diagnostic_response(&env, &telemetry, "/debug/config");
+            assert_response(
+                text.as_bytes(),
+                "503 Service Unavailable",
+                Some("unavailable\n"),
+            );
+            assert!(
+                telemetry
+                    .config
+                    .set(Arc::from("{\"io_workers\":3}\n"))
+                    .is_ok()
+            );
+            let text = diagnostic_text(&env, &telemetry, "/debug/config");
+            let (head, body) = text.split_once("\r\n\r\n").unwrap();
+            assert!(head.contains("\r\nContent-Type: application/json\r\n"));
+            let value: serde_json::Value = serde_json::from_str(body).unwrap();
+            assert_eq!(value["io_workers"], 3);
+            let text = diagnostic_response(&env, &telemetry, "/debug/config/");
+            assert_response(text.as_bytes(), "404 Not Found", Some("not found\n"));
         }
 
         #[test]
@@ -1963,18 +1999,6 @@ mod tests {
                 .chain(crate::telemetry::HELD_METRICS)
             {
                 assert!(text.contains(&format!("# TYPE {name} {kind}\n{name} {}\n", u64::MAX)));
-                assert_eq!(
-                    text.lines().filter(|line| line.starts_with(name)).count(),
-                    1
-                );
-                assert!(!text.contains(&format!("{name}{{")));
-            }
-            for name in [
-                "racer_opaque_relay_body_completed_total",
-                "racer_opaque_relay_body_completed_bytes_total",
-                "racer_opaque_relay_body_failed_total",
-            ] {
-                assert!(text.contains(&format!("# TYPE {name} counter\n{name} {}\n", u64::MAX)));
                 assert_eq!(
                     text.lines().filter(|line| line.starts_with(name)).count(),
                     1

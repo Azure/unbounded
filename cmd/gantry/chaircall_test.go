@@ -15,8 +15,8 @@ import (
 
 	"github.com/libp2p/go-libp2p/core/crypto"
 
-	"github.com/Azure/unbounded/internal/gantry/digest"
-	"github.com/Azure/unbounded/internal/gantry/ifaces"
+	"github.com/Azure/unbounded/cmd/gantry/internal/digest"
+	"github.com/Azure/unbounded/cmd/gantry/internal/ifaces"
 )
 
 type nopChairPuller struct{}

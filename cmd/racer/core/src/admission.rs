@@ -15,7 +15,6 @@ pub enum ResourceClass {
     Flight,
     Waiter,
     Connection,
-    Pipe,
     ControlProgress,
     Relay,
     IngressConnection,
@@ -33,7 +32,7 @@ pub enum ResourceClass {
 }
 
 impl ResourceClass {
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 16] = [
         Self::Plaintext,
         Self::Ciphertext,
         Self::DirtyCiphertext,
@@ -42,7 +41,6 @@ impl ResourceClass {
         Self::Flight,
         Self::Waiter,
         Self::Connection,
-        Self::Pipe,
         Self::ControlProgress,
         Self::Relay,
         Self::IngressConnection,
@@ -64,7 +62,6 @@ impl ResourceClass {
             Self::Flight => "flight",
             Self::Waiter => "waiter",
             Self::Connection => "connection",
-            Self::Pipe => "pipe",
             Self::ControlProgress => "control_progress",
             Self::Relay => "relay",
             Self::IngressConnection => "ingress_connection",
@@ -78,7 +75,7 @@ impl ResourceClass {
 }
 
 impl crate::flow::Class for ResourceClass {
-    const COUNT: usize = 17;
+    const COUNT: usize = 16;
     fn index(self) -> usize {
         self as usize
     }
@@ -125,7 +122,6 @@ pub struct Limits {
     pub peer_connections: NonZeroUsize,
     /// Outbound peer and origin sockets (`ResourceClass::OutboundConnection`).
     pub outbound_connections: NonZeroUsize,
-    pub pipes: NonZeroUsize,
     pub range_window_pages: NonZeroUsize,
     pub header_bytes: NonZeroUsize,
     pub placement_cache_bytes: NonZeroUsize,
@@ -161,7 +157,6 @@ impl Default for Limits {
             client_connections: nz(64),
             peer_connections: nz(PEER_CONNECTIONS),
             outbound_connections: nz(OUTBOUND_CONNECTIONS),
-            pipes: nz(16),
             range_window_pages: nz(4),
             header_bytes: nz(32 * 1024),
             placement_cache_bytes: nz(16 * MIB),
@@ -269,7 +264,6 @@ impl Rules {
                 .get()
                 .saturating_sub(self.limit(ResourceClass::ControlConnection)),
             ResourceClass::PeerIngressConnection => limits.peer_connections.get(),
-            ResourceClass::Pipe => limits.pipes.get(),
             ResourceClass::ControlProgress => limits.queue_entries.get(),
             ResourceClass::Relay => limits.relay_transfers.get(),
             ResourceClass::Pool => limits.ciphertext_bytes.get(),

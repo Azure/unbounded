@@ -85,10 +85,11 @@ pub struct ControlEndpoint {
     pub discovered: Option<rest::DiscoveredEndpoints>,
 }
 
-/// Report this node's shares and RDMA rails to the embedded cluster control.
+/// Report this node's usable disk cache bytes and RDMA rails to the embedded
+/// cluster control.
 ///
 /// Called from the control reactor; implementations must only enqueue work.
-pub type Report = Arc<dyn Fn(u32, Vec<wire::RailMapping>) + Send + Sync>;
+pub type Report = Arc<dyn Fn(u64, Vec<wire::RailMapping>) + Send + Sync>;
 
 /// Managed-mode bindings from the embedded authority service.
 #[derive(Clone)]
@@ -96,7 +97,7 @@ pub struct Managed {
     /// Elected endpoints refreshed by discovery; read on every connection checkout.
     pub endpoints: rest::DiscoveredEndpoints,
 
-    /// Background Pod report of shares and discovered rails.
+    /// Background Pod report of capacity and discovered rails.
     pub report: Report,
 
     /// Device selector from control bootstrap; preferred over the enrollment copy.
@@ -240,6 +241,18 @@ impl Availability {
         self.mode(cache).passthrough()
     }
 
+    /// Freshness policy of this cache's published origin. Absent when the cache
+    /// has no published origin and a self-deployed origin process defines
+    /// freshness instead.
+    pub(crate) fn metadata_policy(&self, cache: &CacheId) -> Option<MetadataPolicy> {
+        self.with_cache(cache, |c| {
+            c.and_then(|c| c.origin.as_ref()).map(|o| MetadataPolicy {
+                immutable: o.metadata_immutable,
+                ttl: o.metadata_ttl,
+            })
+        })
+    }
+
     /// Require both cache admission and an active page key for metadata reads.
     pub fn metadata(&self, cache: &CacheId) -> bool {
         self.cache(cache) && self.keys.has_active(cache, KeyPurpose::Page)
@@ -255,6 +268,13 @@ impl Availability {
     pub fn page(&self, cache: &CacheId, key: KeyId) -> bool {
         self.cache(cache) && self.keys.admits(cache, key, KeyPurpose::Page)
     }
+}
+
+/// Origin freshness policy for one cache, copied out of the publication.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MetadataPolicy {
+    pub(crate) immutable: bool,
+    pub(crate) ttl: std::time::Duration,
 }
 
 /// Published cache definitions in publication order, with an id index built
@@ -344,6 +364,26 @@ pub(crate) fn for_cache_modes(
     availability
 }
 
+/// Single-node fixture definition for one cache, with an optional origin.
+#[cfg(test)]
+pub(crate) fn test_cache_definition(
+    id: CacheId,
+    name: &str,
+    mode: racer_wire::control::CacheMode,
+    origin: Option<racer_wire::control::OriginDefinition>,
+) -> CacheDefinition {
+    let (client_socket, origin_socket) = wire::canonical_socket_paths(name).unwrap();
+    CacheDefinition {
+        id,
+        name: name.to_owned(),
+        client_socket,
+        origin_socket,
+        priority: racer_wire::control::DEFAULT_PRIORITY,
+        mode,
+        origin,
+    }
+}
+
 #[cfg(test)]
 impl Availability {
     /// Publish the next single-node fixture with `caches` in their modes, as a
@@ -353,6 +393,16 @@ impl Availability {
         env: &racer_io::Env,
         caches: Vec<(CacheId, racer_wire::control::CacheMode)>,
     ) {
+        let definitions = caches
+            .into_iter()
+            .enumerate()
+            .map(|(i, (id, mode))| test_cache_definition(id, &format!("rotation-{i}"), mode, None))
+            .collect();
+        self.publish_definitions(env, definitions);
+    }
+
+    /// Publish the next single-node fixture with explicit definitions.
+    pub(crate) fn publish_definitions(&self, env: &racer_io::Env, caches: Vec<CacheDefinition>) {
         use racer_wire::control::SCHEMA_VERSION;
         let sequence = self
             .publications
@@ -378,24 +428,7 @@ impl Availability {
                     rails: vec![],
                     site: String::new(),
                 }],
-                caches: caches
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, (id, mode))| {
-                        let name = format!("rotation-{i}");
-                        let (client_socket, origin_socket) =
-                            wire::canonical_socket_paths(&name).unwrap();
-                        CacheDefinition {
-                            id,
-                            name,
-                            client_socket,
-                            origin_socket,
-                            priority: racer_wire::control::DEFAULT_PRIORITY,
-                            mode,
-                            origin: None,
-                        }
-                    })
-                    .collect(),
+                caches,
                 page_size: racer_wire::object::PageSize::DEFAULT,
             }
             .with_default_pool(),
@@ -583,7 +616,6 @@ pub(crate) mod tests {
     use racer_wire::control::encode_enrollment_request;
     use racer_wire::control::encode_publication;
     use racer_wire::control::validate_definitions;
-    use std::num::NonZeroU32;
 
     #[test]
     fn socket_readiness_errno_is_transient_but_file_errno_is_not() {
@@ -907,7 +939,6 @@ pub(crate) mod tests {
                     io.clone(),
                 )),
                 rails::RailJournal::new(Arc::new(Default::default()), d.0.join("identity"), io),
-                NonZeroU32::new(4).unwrap(),
                 keys.clone(),
                 BundleInstaller::new(keys),
                 Rc::new(PublicationTarget::new(
@@ -938,14 +969,8 @@ pub(crate) mod tests {
                     .set_peer_trust_roots(vec![ca.der().to_vec()])
                     .unwrap();
                 let scope = testing::scope();
-                let request = testing::drive(
-                    &r,
-                    client
-                        .auth
-                        .enrollment
-                        .prepare(vec![], NonZeroU32::new(4).unwrap(), &scope),
-                )
-                .unwrap();
+                let request =
+                    testing::drive(&r, client.auth.enrollment.prepare(vec![], &scope)).unwrap();
                 let old = testing::drive(
                     &r,
                     client.auth.enrollment.accept_response(
@@ -956,14 +981,8 @@ pub(crate) mod tests {
                 .unwrap();
                 *client.auth.identity.borrow_mut() = Some(old.clone());
                 client.auth.started.set(true);
-                let request = testing::drive(
-                    &r,
-                    client
-                        .auth
-                        .enrollment
-                        .prepare(vec![], NonZeroU32::new(4).unwrap(), &scope),
-                )
-                .unwrap();
+                let request =
+                    testing::drive(&r, client.auth.enrollment.prepare(vec![], &scope)).unwrap();
                 let response =
                     testing::issue(&request, &ca, &key, "33333333-3333-4333-8333-333333333333");
                 let committed = std::fs::read(d.0.join("identity/identity.json")).unwrap();
@@ -1937,11 +1956,7 @@ pub(crate) mod tests {
             enrollment
                 .set_peer_trust_roots(vec![ca.der().to_vec()])
                 .unwrap();
-            let request = testing::drive(
-                r,
-                enrollment.prepare(vec![], NonZeroU32::new(4).unwrap(), &scope),
-            )
-            .unwrap();
+            let request = testing::drive(r, enrollment.prepare(vec![], &scope)).unwrap();
             testing::drive(
                 r,
                 enrollment.accept_response(
@@ -2239,11 +2254,7 @@ pub(crate) mod tests {
                 d.0.join("identity"),
                 Rc::new(ReactorControlIo::new(r.clone())),
             );
-            let request = testing::drive(
-                &r,
-                enrollment.prepare(vec![], NonZeroU32::new(4).unwrap(), &scope),
-            )
-            .unwrap();
+            let request = testing::drive(&r, enrollment.prepare(vec![], &scope)).unwrap();
             let (ca, key) = testing::ca();
             enrollment
                 .set_peer_trust_roots(vec![ca.der().to_vec()])
@@ -2301,11 +2312,7 @@ pub(crate) mod tests {
                 d.0.join("identity"),
                 Rc::new(ReactorControlIo::new(r.clone())),
             );
-            let request = testing::drive(
-                &r,
-                enrollment.prepare(vec![], NonZeroU32::new(4).unwrap(), &scope),
-            )
-            .unwrap();
+            let request = testing::drive(&r, enrollment.prepare(vec![], &scope)).unwrap();
             let (old, _) = testing::ca();
             let (new, new_key) = testing::ca();
             enrollment
@@ -2362,11 +2369,7 @@ pub(crate) mod tests {
             let request = {
                 let _environment = first.enter();
                 let nics = testing::drive(&r, journal.persist(&scope)).unwrap();
-                testing::drive(
-                    &r,
-                    enrollment.prepare(nics, NonZeroU32::new(4).unwrap(), &scope),
-                )
-                .unwrap()
+                testing::drive(&r, enrollment.prepare(nics, &scope)).unwrap()
             };
             assert_eq!(request.rdma_nics.len(), 1);
             assert_eq!(request.rdma_nics[0].device, "nic-a");
@@ -2376,11 +2379,7 @@ pub(crate) mod tests {
                 .unwrap();
             let _environment = second.enter();
             let nics = testing::drive(&r, journal.persist(&scope)).unwrap();
-            let renewed = testing::drive(
-                &r,
-                enrollment.prepare(nics, NonZeroU32::new(4).unwrap(), &scope),
-            )
-            .unwrap();
+            let renewed = testing::drive(&r, enrollment.prepare(nics, &scope)).unwrap();
             assert_eq!(renewed.enrollment, request.enrollment);
             assert_eq!(renewed.csr_der, request.csr_der);
             assert_eq!(renewed.rdma_nics[0].device, "nic-b");
@@ -2388,13 +2387,10 @@ pub(crate) mod tests {
             let _environment = absent.enter();
             let nics = testing::drive(&r, journal.persist(&scope)).unwrap();
             assert!(
-                testing::drive(
-                    &r,
-                    enrollment.prepare(nics, NonZeroU32::new(4).unwrap(), &scope)
-                )
-                .unwrap()
-                .rdma_nics
-                .is_empty()
+                testing::drive(&r, enrollment.prepare(nics, &scope))
+                    .unwrap()
+                    .rdma_nics
+                    .is_empty()
             );
         }
         use super::*;
@@ -2417,9 +2413,7 @@ pub(crate) mod tests {
                     Rc::new(ReactorControlIo::new(r.clone())),
                 );
                 let scope = testing::scope();
-                let request =
-                    testing::drive(&r, e.prepare(vec![], NonZeroU32::new(4).unwrap(), &scope))
-                        .unwrap();
+                let request = testing::drive(&r, e.prepare(vec![], &scope)).unwrap();
                 let (ca, key) = testing::ca();
                 e.set_peer_trust_roots(vec![ca.der().to_vec()]).unwrap();
                 let start = SystemTime::now()
@@ -2477,9 +2471,7 @@ pub(crate) mod tests {
                 let (ca, key) = testing::ca();
                 e.set_peer_trust_roots(vec![ca.der().to_vec()]).unwrap();
                 let scope = testing::scope();
-                let request =
-                    testing::drive(&r, e.prepare(vec![], NonZeroU32::new(4).unwrap(), &scope))
-                        .unwrap();
+                let request = testing::drive(&r, e.prepare(vec![], &scope)).unwrap();
                 testing::drive(
                     &r,
                     e.accept_response(testing::issue(&request, &ca, &key, OLD_NODE), &scope),
@@ -2526,9 +2518,7 @@ pub(crate) mod tests {
                     testing::issue_at(request, ca, key, node, issued_at)
                 };
                 let old = std::fs::read(d.0.join("identity/identity.json")).unwrap();
-                let request =
-                    testing::drive(&r, e.prepare(vec![], NonZeroU32::new(4).unwrap(), &scope))
-                        .unwrap();
+                let request = testing::drive(&r, e.prepare(vec![], &scope)).unwrap();
                 let response = issue(&request, &ca, &key, NEW_NODE);
                 let mut wrong_san = response.clone();
                 wrong_san.node = NodeId(OLD_NODE.into());
@@ -2545,11 +2535,7 @@ pub(crate) mod tests {
                     d.0.join("other"),
                     Rc::new(ReactorControlIo::new(r.clone())),
                 );
-                let mut other_request = testing::drive(
-                    &r,
-                    other.prepare(vec![], NonZeroU32::new(4).unwrap(), &scope),
-                )
-                .unwrap();
+                let mut other_request = testing::drive(&r, other.prepare(vec![], &scope)).unwrap();
                 other_request.enrollment = request.enrollment.clone();
                 let wrong_key = issue(&other_request, &ca, &key, NEW_NODE);
                 for bad in [wrong_san, wrong_id, foreign, rogue, wrong_key] {
@@ -2586,11 +2572,7 @@ pub(crate) mod tests {
                 foreign
                     .set_peer_trust_roots(vec![ca.der().to_vec()])
                     .unwrap();
-                let request = testing::drive(
-                    &r,
-                    foreign.prepare(vec![], NonZeroU32::new(4).unwrap(), &scope),
-                )
-                .unwrap();
+                let request = testing::drive(&r, foreign.prepare(vec![], &scope)).unwrap();
                 assert!(matches!(
                     testing::drive(
                         &r,
@@ -2626,17 +2608,13 @@ pub(crate) mod tests {
                 };
                 let e = enrollment();
                 let scope = testing::scope();
-                let request =
-                    testing::drive(&r, e.prepare(vec![], NonZeroU32::new(4).unwrap(), &scope))
-                        .unwrap();
+                let request = testing::drive(&r, e.prepare(vec![], &scope)).unwrap();
                 testing::drive(
                     &r,
                     e.accept_response(testing::issue(&request, &ca, &key, OLD_NODE), &scope),
                 )
                 .unwrap();
-                let request =
-                    testing::drive(&r, e.prepare(vec![], NonZeroU32::new(4).unwrap(), &scope))
-                        .unwrap();
+                let request = testing::drive(&r, e.prepare(vec![], &scope)).unwrap();
                 let mut accept =
                     e.accept_response(testing::issue(&request, &ca, &key, NEW_NODE), &scope);
                 let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
@@ -2666,11 +2644,7 @@ pub(crate) mod tests {
                 saw_committed_pending |= recovered.node().0 == NEW_NODE && pending_exists;
                 assert!([OLD_NODE, NEW_NODE].contains(&recovered.node().0.as_str()));
                 // Startup must submit a request again, regardless of what survived.
-                let request = testing::drive(
-                    &r,
-                    restarted.prepare(vec![], NonZeroU32::new(4).unwrap(), &scope),
-                )
-                .unwrap();
+                let request = testing::drive(&r, restarted.prepare(vec![], &scope)).unwrap();
                 let current = testing::drive(
                     &r,
                     restarted
@@ -2702,11 +2676,7 @@ pub(crate) mod tests {
                 Rc::new(ReactorControlIo::new(r.clone())),
             );
             assert!(!directory.0.join("identity").exists());
-            let request = testing::drive(
-                &r,
-                enrollment.prepare(vec![], NonZeroU32::new(4).unwrap(), &scope),
-            )
-            .unwrap();
+            let request = testing::drive(&r, enrollment.prepare(vec![], &scope)).unwrap();
             let again = Enrollment::new(
                 cluster,
                 token.clone(),
@@ -2715,21 +2685,15 @@ pub(crate) mod tests {
             );
             assert_eq!(
                 request.csr_der,
-                testing::drive(
-                    &r,
-                    again.prepare(vec![], NonZeroU32::new(4).unwrap(), &scope)
-                )
-                .unwrap()
-                .csr_der
+                testing::drive(&r, again.prepare(vec![], &scope))
+                    .unwrap()
+                    .csr_der
             );
             assert_eq!(
                 request.enrollment,
-                testing::drive(
-                    &r,
-                    again.prepare(vec![], NonZeroU32::new(4).unwrap(), &scope)
-                )
-                .unwrap()
-                .enrollment
+                testing::drive(&r, again.prepare(vec![], &scope))
+                    .unwrap()
+                    .enrollment
             );
             assert_eq!(
                 &*testing::drive(&r, again.read_token(&scope)).unwrap(),
@@ -2759,11 +2723,7 @@ pub(crate) mod tests {
                 identity.node()
             );
             assert!(!directory.0.join("identity/pending.json").exists());
-            let fresh = testing::drive(
-                &r,
-                again.prepare(vec![], NonZeroU32::new(4).unwrap(), &scope),
-            )
-            .unwrap();
+            let fresh = testing::drive(&r, again.prepare(vec![], &scope)).unwrap();
             assert_ne!(fresh.enrollment, request.enrollment);
             assert_ne!(fresh.csr_der, request.csr_der);
             assert_eq!(
@@ -2774,13 +2734,7 @@ pub(crate) mod tests {
                 identity.node()
             );
             std::fs::write(directory.0.join("identity/pending.json"), b"{broken").unwrap();
-            assert!(
-                testing::drive(
-                    &r,
-                    again.prepare(vec![], NonZeroU32::new(4).unwrap(), &scope)
-                )
-                .is_err()
-            );
+            assert!(testing::drive(&r, again.prepare(vec![], &scope)).is_err());
         }
         #[test]
         fn durable_rail_journal_prevents_restart_renumbering_and_corruption_fails_closed() {
@@ -2814,7 +2768,7 @@ pub(crate) mod tests {
                 let _environment = all.enter();
                 let (e, journal) = make();
                 let nics = testing::drive(&r, journal.persist(&scope)).unwrap();
-                testing::drive(&r, e.prepare(nics, NonZeroU32::new(4).unwrap(), &scope)).unwrap()
+                testing::drive(&r, e.prepare(nics, &scope)).unwrap()
             };
             assert_eq!(first.rdma_nics[1].rail.0, 1);
             let only_b = Simulation::new()
@@ -2823,8 +2777,7 @@ pub(crate) mod tests {
             let _environment = only_b.enter();
             let (e, journal) = make();
             let nics = testing::drive(&r, journal.persist(&scope)).unwrap();
-            let restarted =
-                testing::drive(&r, e.prepare(nics, NonZeroU32::new(4).unwrap(), &scope)).unwrap();
+            let restarted = testing::drive(&r, e.prepare(nics, &scope)).unwrap();
             assert_eq!(restarted.rdma_nics.len(), 1);
             assert_eq!(restarted.rdma_nics[0].rail.0, 1);
             assert_eq!(restarted.rdma_nics[0].gid, Some([3; 16]));
@@ -2903,9 +2856,7 @@ pub(crate) mod tests {
             for _ in 0..2 {
                 let (e, journal) = make();
                 let nics = testing::drive(&r, journal.persist(&scope)).unwrap();
-                let request =
-                    testing::drive(&r, e.prepare(nics, NonZeroU32::new(4).unwrap(), &scope))
-                        .unwrap();
+                let request = testing::drive(&r, e.prepare(nics, &scope)).unwrap();
                 assert_eq!(request.rdma_nics.len(), 1);
                 assert_eq!(request.rdma_nics[0].device, name(0));
                 assert_eq!(request.rdma_nics[0].rail, RailId(0));
@@ -2934,13 +2885,7 @@ pub(crate) mod tests {
                 directory.0.join("link"),
                 Rc::new(ReactorControlIo::new(r.clone())),
             );
-            assert!(
-                testing::drive(
-                    &r,
-                    enrollment.prepare(vec![], NonZeroU32::new(4).unwrap(), &scope)
-                )
-                .is_err()
-            );
+            assert!(testing::drive(&r, enrollment.prepare(vec![], &scope)).is_err());
             std::fs::set_permissions(
                 directory.0.join("real"),
                 std::fs::Permissions::from_mode(0o755),
@@ -2952,13 +2897,7 @@ pub(crate) mod tests {
                 directory.0.join("real"),
                 Rc::new(ReactorControlIo::new(r.clone())),
             );
-            assert!(
-                testing::drive(
-                    &r,
-                    insecure.prepare(vec![], NonZeroU32::new(4).unwrap(), &scope)
-                )
-                .is_err()
-            );
+            assert!(testing::drive(&r, insecure.prepare(vec![], &scope)).is_err());
         }
     }
 
@@ -3075,8 +3014,7 @@ pub(crate) mod tests {
                     .unwrap()
                     .is_none()
             );
-            let request =
-                testing::drive(&r, e.prepare(vec![], NonZeroU32::new(4).unwrap(), &scope)).unwrap();
+            let request = testing::drive(&r, e.prepare(vec![], &scope)).unwrap();
             assert_eq!(
                 std::fs::metadata(&private).unwrap().permissions().mode() & 0o777,
                 0o700
@@ -3255,7 +3193,7 @@ pub(crate) mod tests {
                 d.0.join("identity"),
                 Rc::new(ReactorControlIo::new(r.clone())),
             );
-            let mut abandoned = e.prepare(vec![], NonZeroU32::new(4).unwrap(), &scope);
+            let mut abandoned = e.prepare(vec![], &scope);
             let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
             assert!(abandoned.as_mut().poll(&mut cx).is_pending());
             // Merely polling cannot perform the open/mkdir. No hidden executor drives it.
@@ -3265,11 +3203,10 @@ pub(crate) mod tests {
             assert!(!d.0.join("identity").exists());
             assert_eq!(r.in_flight(), 1);
             drop(abandoned);
-            let pending =
-                testing::drive(&r, e.prepare(vec![], NonZeroU32::new(4).unwrap(), &scope)).unwrap();
+            let pending = testing::drive(&r, e.prepare(vec![], &scope)).unwrap();
             assert_eq!(
                 pending.csr_der,
-                testing::drive(&r, e.prepare(vec![], NonZeroU32::new(4).unwrap(), &scope))
+                testing::drive(&r, e.prepare(vec![], &scope))
                     .unwrap()
                     .csr_der
             );

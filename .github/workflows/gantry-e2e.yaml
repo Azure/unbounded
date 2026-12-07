@@ -7,11 +7,9 @@ on:
   pull_request:
     paths:
       - cmd/gantry/**
-      - internal/gantry/**
       - deploy/gantry/**
       - images/gantry/**
       - images/gantry-node-config/**
-      - e2e/gantry/**
       - hack/cmd/render-manifests/**
       - go.mod
       - go.sum
@@ -24,11 +22,9 @@ on:
       - release-*
     paths:
       - cmd/gantry/**
-      - internal/gantry/**
       - deploy/gantry/**
       - images/gantry/**
       - images/gantry-node-config/**
-      - e2e/gantry/**
       - hack/cmd/render-manifests/**
       - go.mod
       - go.sum

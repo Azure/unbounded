@@ -105,20 +105,20 @@ Each DHT peer stores a provider record with its local receipt time. The
 dependency default is 48 hours (`amino/defaults.go:40-43`), but Gantry now
 overrides provider validity to six hours through
 `dht.ProviderManagerOpts(records.ProvideValidity(...))`
-(`internal/gantry/discovery/discovery.go:312-322`).
+(`cmd/gantry/internal/discovery/discovery.go:312-322`).
 
 The dependency's sweeping provider is separate from `dht.New`. Gantry
 constructs it explicitly with a 3-hour interval and 10-minute maximum delay
-(`internal/gantry/discovery/discovery.go:383-405`). A successful synchronous
+(`cmd/gantry/internal/discovery/discovery.go:383-405`). A successful synchronous
 `Provide` also registers the digest with the sweeper, and `Withdraw` removes it
-from the reprovide schedule (`internal/gantry/discovery/discovery.go:497-525`).
+from the reprovide schedule (`cmd/gantry/internal/discovery/discovery.go:497-525`).
 The sweeper uses in-memory key and schedule state; startup inventory reconcile
 rebuilds that state after a process restart.
 
 Provider records can outlive a departed provider while DHT peers that stored
 the records remain alive. Gantry does not configure a DHT datastore, so the
 dependency uses an in-memory datastore
-(`internal/gantry/discovery/discovery.go:303`,
+(`cmd/gantry/internal/discovery/discovery.go:303`,
 `internal/config/config.go:100,138-145`). Replacing a DHT process erases the
 provider records held only by that process. A complete process replacement
 therefore clears old records unless an old provider issued a fresh `Provide`
@@ -136,7 +136,7 @@ The mirror records recent failures in process-local maps:
 - An unreachable address is suppressed for 30 seconds.
 - A peer that returns invalid content is suppressed for five minutes.
 
-The defaults are in `internal/gantry/mirror/mirror.go:643-645`. Suppression keeps
+The defaults are in `cmd/gantry/internal/mirror/mirror.go:643-645`. Suppression keeps
 one requester from immediately retrying a failed candidate. It does not remove
 the provider record, affect another requester, or cause a subsequent DHT query
 to return different candidates.
@@ -145,7 +145,7 @@ to return different candidates.
 
 Chair cold-start polling treats DHT results as candidates. It sends bounded
 metadata `HEAD` requests and returns only a provider that currently reports the
-digest available (`internal/gantry/coldstart/chair.go`). Failed candidates are
+digest available (`cmd/gantry/internal/coldstart/chair.go`). Failed candidates are
 remembered by peer ID and address for that resolution, so repeated DHT results
 do not repeat the same probes. An accepted chair becomes eligible again after
 an authoritative chair progress recheck because it may have completed at the
@@ -287,14 +287,14 @@ is stale.
 ### 2. Walk every advertised provider before deciding
 
 Implemented. The warm path streams `FindProvidersAsync` with a count of zero
-(`StreamProviders` in `internal/gantry/discovery/discovery.go`). A zero count
+(`StreamProviders` in `cmd/gantry/internal/discovery/discovery.go`). A zero count
 removes kad-dht's early stop, including the shortcut that answers from the
 local provider store once it holds a full batch, so a requester that stores
 only stale records for a digest still queries the closest peers. The existing
 2-second peer lookup budget bounds the DHT query; providers it finds stay
 queued, so slow fetch attempts do not truncate it.
 
-The mirror (`walkProviders` in `internal/gantry/mirror/mirror.go`) tries each
+The mirror (`walkProviders` in `cmd/gantry/internal/mirror/mirror.go`) tries each
 provider the stream yields once, skipping this node and providers already in
 the stale, suspicious, or unavailable windows, and stops at the first that
 serves. A successful GET commits headers as it streams. A 429 instead triggers

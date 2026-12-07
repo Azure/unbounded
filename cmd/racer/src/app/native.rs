@@ -540,8 +540,8 @@ impl WorkerApplication {
             eprintln!(
                 "racer: stage=rdma-activation state=failed error={error:?}; withdrawing RDMA rails and retrying"
             );
-            if let Some((report, shares)) = &self.rdma_report {
-                report(*shares, Vec::new());
+            if let Some(report) = &self.rdma_report {
+                report(self.node.disk_capacity.load(Ordering::Acquire), Vec::new());
             }
             self.rdma_withdrawn = true;
         }
@@ -552,8 +552,11 @@ impl WorkerApplication {
         if std::mem::take(&mut self.rdma_withdrawn) {
             eprintln!("racer: stage=rdma-activation state=active; advertising RDMA rails again");
             self.rdma_readvertised = true;
-            if let Some((report, shares)) = &self.rdma_report {
-                report(*shares, self.discovered_nics.clone());
+            if let Some(report) = &self.rdma_report {
+                report(
+                    self.node.disk_capacity.load(Ordering::Acquire),
+                    self.discovered_nics.clone(),
+                );
             }
         }
     }
@@ -706,8 +709,8 @@ impl WorkerApplication {
         links.close();
         self.actual_rails.clear();
         if !self.rdma_withdrawn {
-            if let Some((report, shares)) = &self.rdma_report {
-                report(*shares, Vec::new());
+            if let Some(report) = &self.rdma_report {
+                report(self.node.disk_capacity.load(Ordering::Acquire), Vec::new());
             }
             self.rdma_withdrawn = true;
         }
@@ -1152,7 +1155,7 @@ mod tests {
     }
 
     fn default_config(rdma: bool) -> Config {
-        Config::from_lookup(|name| {
+        let mut config = Config::from_lookup(|name| {
             Ok(match name {
                 "RACER_CLUSTER_ID" => Some("00000000-0000-4000-8000-000000000001".into()),
                 "RACER_CONTROL_ENDPOINT" => Some("https://control.example".into()),
@@ -1160,7 +1163,18 @@ mod tests {
                 _ => None,
             })
         })
-        .unwrap()
+        .unwrap();
+        fixture_storage(&mut config);
+        config
+    }
+
+    /// Startup sizes storage from the slab filesystem; these tests skip startup.
+    fn fixture_storage(config: &mut Config) {
+        let fixture = crate::test_support::cluster::config(false);
+        config.slab_bytes = fixture.slab_bytes;
+        config.segment_bytes = fixture.segment_bytes;
+        config.disk_page_entries = fixture.disk_page_entries;
+        config.checkpoint_bytes = fixture.checkpoint_bytes;
     }
 
     #[test]
@@ -1173,11 +1187,17 @@ mod tests {
             .filter(|(key, _)| key.starts_with("RACER_"))
             .map(|(key, value)| (key, value.trim_end_matches('"')))
             .collect();
-        assert_eq!(
-            values.len(),
-            10 + usize::from(values.contains_key("RACER_MAX_THREADS"))
-        );
-        assert_eq!(values.get("RACER_CONTROL_SEATS"), Some(&"auto"));
+        // The operator seeds an empty ConfigMap. Anything it does seed must be
+        // an administrator setting, which the map parser below also checks.
+        assert!(manifest.contains("data: {}"), "{manifest}");
+        for key in values.keys() {
+            assert!(
+                crate::config::table::TABLE
+                    .iter()
+                    .any(|var| var.name == *key && var.tier == crate::config::spec::Tier::Setting),
+                "{key}"
+            );
+        }
         // Through the map parser, so a stale or misspelled key fails here.
         let mut environment: std::collections::BTreeMap<String, String> = values
             .iter()
@@ -1206,8 +1226,11 @@ mod tests {
                 .map(|value| value.parse::<usize>().unwrap())
                 .unwrap_or(crate::config::DEFAULT_MAX_THREADS)
         );
-        assert_eq!(config.slab_bytes, 4 * 1024 * 1024 * 1024);
-        assert_eq!(config.segment_bytes, 1024 * 1024 * 1024);
+        // Disk sizes stay unset so startup sizes them from the slab filesystem.
+        assert_eq!(config.slab_bytes, None);
+        assert_eq!(config.segment_bytes, None);
+        assert_eq!(config.disk_page_entries, None);
+        assert_eq!(config.checkpoint_bytes, None);
         // Byte budgets stay unset so the runtime scales them per I/O worker.
         for key in [
             "RACER_PLAINTEXT_BYTES",
@@ -1378,7 +1401,6 @@ mod tests {
                     "RACER_ALLOW_SMT" => Some(allow_smt.to_string()),
                     "RACER_PLAINTEXT_BYTES" | "RACER_CIPHERTEXT_BYTES" => Some("4294967296".into()),
                     "RACER_RELAY_TRANSFERS" => Some("256".into()),
-                    "RACER_PIPES" => Some("128".into()),
                     "RACER_CLIENT_CONNECTIONS" => Some("2048".into()),
                     "RACER_NEIGHBOR_CONNECTIONS_PER_WORKER" => Some("16".into()),
                     "RACER_QUEUE_ENTRIES" => Some("1024".into()),
@@ -1413,7 +1435,6 @@ mod tests {
                 (limits.plaintext_bytes, 4usize * 1024 * 1024 * 1024),
                 (limits.ciphertext_bytes, 4usize * 1024 * 1024 * 1024),
                 (limits.relay_transfers, 256),
-                (limits.pipes, 128),
                 (limits.client_connections, 2048),
                 (limits.queue_entries, 1024),
             ] {
@@ -1655,7 +1676,6 @@ mod tests {
             (limits.flights, config.limits.flights),
             (limits.queue_entries, config.limits.queue_entries),
             (limits.client_connections, config.limits.client_connections),
-            (limits.pipes, config.limits.pipes),
             (
                 limits.placement_cache_bytes,
                 config.limits.placement_cache_bytes,
@@ -1748,7 +1768,8 @@ mod tests {
                 config.limits.plaintext_bytes.get() / 5
             );
             // Native sizing must still honor all the existing non-native floors.
-            config.limits.pipes = NonZeroUsize::new(2).unwrap();
+            let relay_transfers = config.limits.relay_transfers;
+            config.limits.relay_transfers = NonZeroUsize::new(2).unwrap();
             for rdma in [false, true] {
                 if rdma && budget == 1 {
                     continue;
@@ -1760,9 +1781,9 @@ mod tests {
                 ));
                 assert_eq!(plan.pairs.len(), 5);
                 let limits = super::super::partition_limits(&config.limits, 2, rdma).unwrap();
-                assert_eq!(limits.pipes.get(), 1);
+                assert_eq!(limits.relay_transfers.get(), 1);
             }
-            config.limits.pipes = NonZeroUsize::new(16).unwrap();
+            config.limits.relay_transfers = relay_transfers;
         }
     }
 
@@ -1841,6 +1862,7 @@ mod tests {
         .unwrap();
         // Stand in only for the identity returned by authenticated enrollment.
         config.node = NodeId("00000000-0000-4000-8000-000000000002".into());
+        fixture_storage(&mut config);
         let mut app = Application::assemble(config).unwrap();
         app.discovered_nics = vec![racer_wire::control::RailMapping {
             device: "missing".into(),

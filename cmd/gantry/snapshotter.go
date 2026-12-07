@@ -20,7 +20,7 @@ import (
 	"github.com/containerd/containerd/v2/contrib/snapshotservice"
 	"google.golang.org/grpc"
 
-	gantryoverlaybd "github.com/Azure/unbounded/internal/gantry/overlaybd"
+	gantryoverlaybd "github.com/Azure/unbounded/cmd/gantry/internal/overlaybd"
 )
 
 type snapshotterOptions struct {

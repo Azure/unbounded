@@ -11,7 +11,9 @@ use std::{
 /// How many seats to run.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SeatPolicy {
-    /// `clamp(ceil(members / 2048), 3, 16)`, limited by eligible Pods.
+    /// Two seats up to 64 members, three up to 2,304, then `ceil(sqrt(members)
+    /// / 16)` up to 16, limited by eligible Pods. Shrinks only once 25% more
+    /// members would still need fewer seats.
     Auto,
 
     /// A fixed count from 1 to 16.

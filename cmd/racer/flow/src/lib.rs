@@ -12,9 +12,7 @@
 //! classification, request deadlines, and cancellation policy stay with callers.
 //!
 //! Endpoint circuits, adaptive admission, handoffs, and hedge alarms use distinct
-//! ownership rules. Pipes retain their charges while idle; socket-retained bytes
-//! are outside the pipe capacity budget. [`pipe::PipePool::simulated`] creates
-//! pipes in a simulated world without changing admission policy.
+//! ownership rules.
 //!
 //! [`coalesce`] provides worker-local flight state; the keyed table that drives it
 //! lives in racer-core. Callers retain execution, admission, and result policy;
@@ -23,12 +21,9 @@
 
 pub use racer_flow_core::{Class, Error, Result, coalesce, fifo, progress, subscriptions};
 
-/// Charged kernel pipes and worker-local reuse.
-mod pipe;
 mod pool_account;
 
 pub use page_alloc::PoolStats;
-pub use pipe::{MAX_PIPE_BYTES, PipeLease, PipePool, splice_unsupported};
 pub use pool_account::QuotaPoolAccount;
 pub use racer_flow_core::admission::{
     Adaptive, Admitted, Circuits, Config as AdaptiveConfig, Event as AdaptiveEvent, Handoff,

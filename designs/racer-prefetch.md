@@ -428,6 +428,8 @@ response; the coordinator retries per the budget and then fails the ref
   (`config.rs:785-789`) so the loader treats them like any other unknown key.
 - Kept: `RACER_RETAINED_SEGMENT_PERCENT`. Spill holds use it via
   `dispatch.rs:426`; it moves from `WarmConfig` to the store/read config.
+  (Spill and `RACER_RETAINED_SEGMENT_PERCENT` were later removed; the hold cap
+  is now a fixed 50%.)
 - Checkpoints: format unchanged. Warm hold records in an old checkpoint restore
   as reader holds and expire on their recorded time.
 - Go SDK `Warm`, `WarmOptions`, `WarmResult`; Python `stat(retain_seconds=...)`.

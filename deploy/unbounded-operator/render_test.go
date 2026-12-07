@@ -18,7 +18,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"github.com/Azure/unbounded/internal/operator"
+	"github.com/Azure/unbounded/cmd/unbounded-operator/crds"
 )
 
 // TestOperatorConfigEndpointAndHashRender asserts the make/GitOps render path
@@ -155,8 +155,8 @@ func TestOperatorConfigEndpointAndHashRender(t *testing.T) {
 
 		budget := time.Duration(container.StartupProbe.FailureThreshold) *
 			time.Duration(container.StartupProbe.PeriodSeconds) * time.Second
-		if budget <= operator.CRDBootstrapTimeout {
-			t.Fatalf("startup probe budget = %s, must exceed CRD bootstrap timeout %s", budget, operator.CRDBootstrapTimeout)
+		if budget <= crds.BootstrapTimeout {
+			t.Fatalf("startup probe budget = %s, must exceed CRD bootstrap timeout %s", budget, crds.BootstrapTimeout)
 		}
 
 		return

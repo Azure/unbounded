@@ -53,10 +53,19 @@ impl Observer {
         if lease.spec.holder.as_deref().is_none_or(str::is_empty) {
             return true;
         }
+        self.expires_at(lease).is_some_and(|at| now >= at)
+    }
+
+    /// When the observed version of a held `lease` becomes expired, or `None`
+    /// when it is vacant or was not observed at its current version.
+    pub fn expires_at(&self, lease: &LeaseObservation) -> Option<Instant> {
+        if lease.spec.holder.as_deref().is_none_or(str::is_empty) {
+            return None;
+        }
         let duration = Duration::from_secs(u64::from(lease.spec.duration_secs.max(1)));
         match self.seen.get(&lease.name) {
-            Some((rv, at)) if *rv == lease.resource_version => now.duration_since(*at) >= duration,
-            _ => false,
+            Some((rv, at)) if *rv == lease.resource_version => at.checked_add(duration),
+            _ => None,
         }
     }
 
@@ -130,15 +139,41 @@ pub fn now_micro(wall: std::time::SystemTime) -> String {
     )
 }
 
-/// Desired seat count.
-pub fn desired_seats(policy: SeatPolicy, members: usize, eligible_pods: usize) -> usize {
+/// Desired seat count. `previous` is the count last committed, 0 if none.
+///
+/// An automatic count grows as soon as the cluster does, but shrinks only
+/// once it would still be lower with 25% more members, so a cluster near a
+/// step does not move seats back and forth.
+pub fn desired_seats(
+    policy: SeatPolicy,
+    members: usize,
+    eligible_pods: usize,
+    previous: usize,
+) -> usize {
     let want = match policy {
-        SeatPolicy::Auto => members
-            .div_ceil(limits::MEMBERS_PER_SEAT)
-            .clamp(limits::MIN_AUTO_SEATS, crate::annotations::MAX_SEATS),
+        SeatPolicy::Auto => previous.clamp(
+            auto_seats(members),
+            auto_seats(members.saturating_mul(5) / 4),
+        ),
         SeatPolicy::Fixed(n) => n,
     };
     want.min(eligible_pods).max(1)
+}
+
+/// `clamp(max(base, ceil(sqrt(members) / 16)), 2, 16)` with a base of 2 up to
+/// 64 members and 3 above: two seats for small clusters, three up to 2,304
+/// members, then growing with the square root of the cluster size.
+fn auto_seats(members: usize) -> usize {
+    let base = if members <= 64 { 2 } else { 3 };
+    // ceil(sqrt(m) / 16) == ceil(ceil(sqrt(m)) / 16).
+    let root = members.isqrt();
+    let root = if root * root < members {
+        root + 1
+    } else {
+        root
+    };
+    base.max(root.div_ceil(16))
+        .clamp(limits::MIN_AUTO_SEATS, crate::annotations::MAX_SEATS)
 }
 
 /// What a candidate knows about one seat.
@@ -269,20 +304,51 @@ mod tests {
     #[test]
     fn seat_math() {
         for (members, eligible, want) in [
-            (0, 100, 3),
-            (6145, 100, 4),
+            (0, 100, 2),
+            (64, 100, 2),
+            (65, 100, 3),
+            (2304, 100, 3),
+            (2305, 100, 4),
+            (3000, 100, 4),
+            (4096, 100, 4),
+            (4097, 100, 5),
+            (10_000, 100, 7),
+            (57_600, 100, 15),
+            (57_601, 100, 16),
             (100_000, 100, 16),
             (5000, 2, 2),
             (0, 0, 1),
         ] {
             assert_eq!(
-                desired_seats(SeatPolicy::Auto, members, eligible),
+                desired_seats(SeatPolicy::Auto, members, eligible, 0),
                 want,
                 "{members}/{eligible}"
             );
         }
-        assert_eq!(desired_seats(SeatPolicy::Fixed(5), 0, 3), 3);
-        assert_eq!(desired_seats(SeatPolicy::Fixed(1), 100_000, 30), 1);
+        assert_eq!(desired_seats(SeatPolicy::Fixed(5), 0, 3, 0), 3);
+        assert_eq!(desired_seats(SeatPolicy::Fixed(1), 100_000, 30, 16), 1);
+    }
+
+    #[test]
+    fn auto_seats_shrink_with_hysteresis() {
+        let auto = |members, previous| desired_seats(SeatPolicy::Auto, members, 100, previous);
+        // Growth is immediate.
+        assert_eq!(auto(65, 2), 3);
+        assert_eq!(auto(16_384, 3), 8);
+        // 4 seats from 2305 members; keep them until 25% more would need fewer.
+        assert_eq!(auto(2305, 3), 4);
+        assert_eq!(auto(1844, 4), 4);
+        assert_eq!(auto(1843, 4), 3);
+        // A large drop lands where 25% more members would.
+        assert_eq!(auto(4096, 16), 5);
+        assert_eq!(auto(10, 16), 2);
+        // Small clusters settle at two seats from the old minimum of three.
+        assert_eq!(auto(51, 3), 2);
+        assert_eq!(auto(52, 3), 3);
+        // A higher count from another policy is not kept.
+        assert_eq!(auto(64, 16), 3);
+        // Eligible Pods still bound the count.
+        assert_eq!(desired_seats(SeatPolicy::Auto, 4096, 5, 8), 5);
     }
 
     #[test]

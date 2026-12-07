@@ -38,6 +38,9 @@ EOF
 # Store the BMC's Redfish password
 kubectl create secret generic bmc-node-01-pass --from-literal=password=example-password
 
+# Review the observed BMC certificate fingerprint and pin it
+kubectl unbounded machine trust node-01
+
 # Repave the node via PXE
 kubectl unbounded machine repave node-01
 ```
@@ -287,9 +290,31 @@ spec:
 
 The BMC password is read from the Secret named by `passwordRef`. The key
 defaults to `password` when `passwordRef.key` is omitted.
-On first connection, the controller captures the BMC's TLS certificate
-fingerprint and pins it in `status.redfish.certFingerprint` for subsequent
-requests.
+
+When `spec.host.netboot.redfish.certFingerprint` is empty, metalman observes
+the BMC's TLS certificate, records it in
+`status.redfish.observedCertFingerprint`, and reports
+`RedfishReachable=False` with reason `CertificateNotTrusted`. Verify the
+fingerprint and run `kubectl unbounded machine trust node-01` to pin it into
+`spec.host.netboot.redfish.certFingerprint`. Metalman then connects only to a
+BMC that presents that certificate. After a legitimate certificate rotation,
+verify the new observation and run `kubectl unbounded machine trust node-01
+--replace`.
+
+#### Trusting a Machine
+
+`kubectl unbounded machine trust NAME` reviews the observed Redfish
+fingerprint and pins it into the Machine spec. It accepts:
+
+| Flag | Purpose |
+|------|---------|
+| `--yes` | Skip confirmation. |
+| `--replace` | Replace an existing fingerprint. |
+| `--redfish-cert-fingerprint` | Supply a verified fingerprint instead of the observed value. |
+| `--timeout` | Bound the wait for the Redfish reachability check (default `2m`; `0` waits indefinitely). |
+
+The command does not reboot the machine. After the Redfish fingerprint is
+pinned, the command waits for `RedfishReachable=True`.
 
 To repave a node with BMC access:
 

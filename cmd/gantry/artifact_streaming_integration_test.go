@@ -20,16 +20,16 @@ import (
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/h2c" //nolint:staticcheck // h2c is Gantry's peer protocol
 
-	"github.com/Azure/unbounded/internal/gantry/advertise"
-	"github.com/Azure/unbounded/internal/gantry/chairs"
-	"github.com/Azure/unbounded/internal/gantry/coldstart"
-	"github.com/Azure/unbounded/internal/gantry/digest"
-	"github.com/Azure/unbounded/internal/gantry/httprange"
-	"github.com/Azure/unbounded/internal/gantry/ifaces"
-	"github.com/Azure/unbounded/internal/gantry/ifaces/fakes"
-	"github.com/Azure/unbounded/internal/gantry/inflight"
-	"github.com/Azure/unbounded/internal/gantry/streaming"
-	"github.com/Azure/unbounded/internal/gantry/transfer"
+	"github.com/Azure/unbounded/cmd/gantry/internal/advertise"
+	"github.com/Azure/unbounded/cmd/gantry/internal/chairs"
+	"github.com/Azure/unbounded/cmd/gantry/internal/coldstart"
+	"github.com/Azure/unbounded/cmd/gantry/internal/digest"
+	"github.com/Azure/unbounded/cmd/gantry/internal/httprange"
+	"github.com/Azure/unbounded/cmd/gantry/internal/ifaces"
+	"github.com/Azure/unbounded/cmd/gantry/internal/ifaces/fakes"
+	"github.com/Azure/unbounded/cmd/gantry/internal/inflight"
+	"github.com/Azure/unbounded/cmd/gantry/internal/streaming"
+	"github.com/Azure/unbounded/cmd/gantry/internal/transfer"
 )
 
 func TestArtifactStreamingManifestPullTransitionsOriginToPeer(t *testing.T) {

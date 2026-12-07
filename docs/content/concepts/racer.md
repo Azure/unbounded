@@ -95,13 +95,19 @@ scale with the cluster instead of running a separate cache tier.
 ### Planning Considerations
 
 - Racer uses some disk, memory, CPU, and network on each node in the cache.
-  The [dataplane settings]({{< relref "reference/racer#dataplane-configuration" >}})
-  size it on each node: the thread cap (`RACER_MAX_THREADS`), the
-  `RACER_*_BYTES` memory budgets, and the slab files or raw devices it is
-  given. The `exclude` label keeps Racer off a node: no dataplane runs there
-  and the node is not a cache member. The `shares` annotation and
-  `spec.priority` only weight which nodes hold pages and how capacity is split
-  between caches. They do not cap Racer's use of a node.
+  It sizes itself on each node: memory from the dataplane's cgroup memory
+  limit, or from the node's memory when there is none; disk from the free
+  space on the filesystem that holds its slab files; and threads from the
+  CPUs it may run on. `RACER_DISK_PERCENT` overrides the disk share and
+  `RACER_MAX_THREADS` caps the threads; see the
+  [dataplane settings]({{< relref "reference/racer#dataplane-configuration" >}}).
+  The `exclude` label keeps Racer off a node: no dataplane runs there and the
+  node is not a cache member.
+- Once every node reports its usable cache capacity, each node holds pages in
+  proportion to its capacity. The `racer.unbounded-cloud.io/shares` Node
+  annotation overrides this weight. Shares and `spec.priority` only weight
+  which nodes hold pages and how capacity is split between caches. They do
+  not cap Racer's use of a node.
 - Racer does not fall back to the source on errors, which keeps source load
   predictable. The caller decides what to do. Containerd moves to its next
   mirror host, and apps can retry or read the source directly.
@@ -196,8 +202,9 @@ An origin answers two kinds of requests:
 
 Origins do not push data into Racer. Any participating node can own a page, so
 Racer runs the origin on each such node, usually as a DaemonSet
-that mounts the cache's origin socket directory. For Azure Blob, the operator
-can run this DaemonSet for you; see the
+that mounts the cache's origin socket directory. For Azure Blob, the dataplane
+reads the container named in the ClusterCache's `spec.origin` itself, so no
+origin DaemonSet is needed; see the
 [Azure Blob cache guide]({{< relref "guides/azure-blob-cache" >}}).
 
 The client can pass `Metadata` and `Authorization` values with each read. Racer
@@ -213,8 +220,13 @@ the request reaches Racer.
 
 Each page has up to **three owner nodes**. Racer picks them
 with weighted rendezvous hashing over node IDs. Each node has a weight called
-**shares** (default `4`). A node with more shares owns more pages. Set it with
-the Node annotation `racer.unbounded-cloud.io/shares`.
+**shares**. A node with more shares owns more pages. When every node reports
+its usable disk cache capacity, shares follow it: a node with twice the median
+capacity owns about twice as many pages, rounded to quarter octaves and limited
+to between a quarter and four times the median node. Otherwise, as while
+dataplanes of an older version run, every node has the same shares. The Node
+annotation `racer.unbounded-cloud.io/shares` overrides this, in units where `4`
+is one median node.
 
 Owners do not depend on the version, so a new version of an object lands on the
 same nodes as the old one while membership and shares stay the same. Only

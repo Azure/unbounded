@@ -125,7 +125,6 @@ fn reactor(env: &racer_io::Env) -> Option<Rc<Reactor>> {
             client_connections: n,
             peer_connections: n,
             outbound_connections: n,
-            pipes: n,
             range_window_pages: n,
             header_bytes: NonZeroUsize::new(64 * 1024).unwrap(),
             placement_cache_bytes: n,

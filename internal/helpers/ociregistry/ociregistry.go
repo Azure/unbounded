@@ -1,0 +1,41 @@
+// Copyright (c) Microsoft Corporation.
+// SPDX-License-Identifier: Apache-2.0
+
+// Package ociregistry configures clients for OCI registries the way every
+// component that pulls or pushes images expects.
+package ociregistry
+
+import (
+	"net"
+
+	"oras.land/oras-go/v2/registry/remote"
+)
+
+// ConfigurePlainHTTP sets PlainHTTP on the repository when the registry host
+// is a loopback address (localhost, 127.0.0.1, [::1]) or a private IP
+// (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, fc00::/7). These registries
+// almost never serve TLS and defaulting to HTTPS causes "http: server gave
+// HTTP response to HTTPS client" errors.
+func ConfigurePlainHTTP(repo *remote.Repository) {
+	host := repo.Reference.Host()
+
+	// Strip the port if present so we can parse the bare IP/hostname.
+	hostname := host
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		hostname = h
+	}
+
+	if hostname == "localhost" {
+		repo.PlainHTTP = true
+		return
+	}
+
+	ip := net.ParseIP(hostname)
+	if ip == nil {
+		return
+	}
+
+	if ip.IsLoopback() || ip.IsPrivate() {
+		repo.PlainHTTP = true
+	}
+}

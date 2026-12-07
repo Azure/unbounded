@@ -49,8 +49,8 @@ const MAGIC: u32 = 0x5243_5231;
 /// Address and route resolution timeout.
 const RESOLVE_MS: c_int = 2000;
 
-/// Default connection manager port.
-const DEFAULT_PORT: u16 = 18515;
+/// Connection manager port; the same on every node.
+pub(crate) const CM_PORT: u16 = 18515;
 
 /// Connection manager event types (`enum rdma_cm_event_type`), pinned by C
 /// static asserts.
@@ -76,15 +76,6 @@ pub(crate) mod event {
     pub(crate) const DISCONNECTED: i32 = 10;
 
     pub(crate) const DEVICE_REMOVAL: i32 = 11;
-}
-
-/// The connection manager port: `RACER_RDMA_CM_PORT`, else 18515.
-pub(crate) fn cm_port() -> u16 {
-    std::env::var("RACER_RDMA_CM_PORT")
-        .ok()
-        .and_then(|v| v.parse::<u16>().ok())
-        .filter(|p| *p != 0)
-        .unwrap_or(DEFAULT_PORT)
 }
 
 /// The private data both sides exchange: magic, initiator token, responder
@@ -718,14 +709,8 @@ mod tests {
     }
 
     #[test]
-    /// The port comes from the environment when valid.
-    fn cm_port_defaults_and_overrides() {
-        // Other tests do not set the variable; read it as the process has it.
-        let expected = std::env::var("RACER_RDMA_CM_PORT")
-            .ok()
-            .and_then(|v| v.parse::<u16>().ok())
-            .filter(|p| *p != 0)
-            .unwrap_or(DEFAULT_PORT);
-        assert_eq!(cm_port(), expected);
+    /// Every node listens on the same port, whatever the environment says.
+    fn cm_port_is_fixed() {
+        assert_eq!(CM_PORT, 18515);
     }
 }

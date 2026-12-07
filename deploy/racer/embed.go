@@ -1,7 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // SPDX-License-Identifier: Apache-2.0
 
-// Package racer embeds the Racer dataplane templates applied by the operator.
+// Package racer embeds the Racer dataplane templates applied by the operator,
+// and the dataplane settings table the operator checks racer-settings against.
 // Manifests are rendered in memory with template defaults.
 package racer
 
@@ -15,11 +16,21 @@ import (
 	"github.com/Masterminds/sprig/v3"
 )
 
-// The dataplane DaemonSet is built in Go (internal/racer/workload), and so is
-// the racer-webhook EndpointSlice, whose address type follows the cluster.
+// The dataplane DaemonSet is built in Go by the operator, and so is the
+// racer-webhook EndpointSlice, whose address type follows the cluster.
 //
 //go:embed control.yaml.tmpl dataplane-config.yaml.tmpl mutating-webhook.yaml.tmpl policies.yaml.tmpl rbac.yaml.tmpl
 var sources embed.FS
+
+// DataplaneSettingsJSON is the dataplane's configuration table as JSON: each
+// environment variable it reads, with its kind, bounds and default, and the
+// retired names it ignores. It is generated from cmd/racer/src/config/table.rs.
+// Regenerate it with
+// `BLESS=1 cargo test -p racer config::tests::generated_reference_is_current`
+// in cmd/racer; that test fails when this file is stale.
+//
+//go:embed dataplane-settings.json
+var DataplaneSettingsJSON []byte
 
 // Manifests exposes the embedded templates as rendered flat *.yaml names. It
 // contains no DaemonSet or generated CRDs.

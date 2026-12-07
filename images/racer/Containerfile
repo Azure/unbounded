@@ -182,7 +182,7 @@ RUN set -eu; \
         *) echo "RACER_NATIVE_CUDA must be true or false" >&2; exit 1 ;; \
     esac
 # ca-certificates provides the default origin trust bundle
-# (/etc/ssl/certs/ca-certificates.crt, override with RACER_ORIGIN_TRUST_BUNDLE).
+# (/etc/ssl/certs/ca-certificates.crt).
 # Kernel TLS (the `tls` module) is optional: without it origin HTTPS falls back
 # to userspace rustls.
 RUN set -eu; \

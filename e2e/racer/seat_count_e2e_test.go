@@ -13,7 +13,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 
-	"github.com/Azure/unbounded/internal/operator/component"
+	"github.com/Azure/unbounded/cmd/unbounded-operator/confighash"
 )
 
 // TestControlPlaneConfiguredSeatCount checks that a node without a seat
@@ -100,7 +100,7 @@ func (h *harness) setSeatCount(count string) {
 		h.t.Fatal("dataplane configuration could not be read after changing the seat count")
 	}
 
-	expected := component.ConfigMapPayloadHash(&config)
+	expected := confighash.Sum(&config)
 
 	h.waitFor("DaemonSet to use seat count "+count, time.Minute, func() (bool, string) {
 		var ds appsv1.DaemonSet

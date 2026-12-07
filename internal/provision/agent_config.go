@@ -111,8 +111,8 @@ type BuildAgentConfigParams struct {
 	Cluster ClusterEndpoint
 
 	// ProviderLabels are cloud-provider-injected labels that override
-	// all other labels. These are typically resolved from
-	// cloudprovider.Provider.DefaultLabels().
+	// all other labels. These are typically the NodeLabels of the
+	// ClusterProvider that DetectClusterProvider returns.
 	ProviderLabels map[string]string
 
 	// BootstrapToken is the kubelet bootstrap token (e.g. "abc123.xyz789").
@@ -127,6 +127,15 @@ type BuildAgentConfigParams struct {
 	// NodeName overrides the Kubernetes Node name used by kubelet. When empty,
 	// the agent resolves the node name from the host hostname.
 	NodeName string
+
+	// RegistryMirror redirects every OCI pull the agent makes to a local
+	// registry (e.g. "http://10.0.0.1:8880"). Empty leaves pulls unchanged.
+	RegistryMirror string
+
+	// OfflineArtifactsSource is an OCI artifact holding the node bootstrap
+	// bundle. When set, the agent takes its binary and container image
+	// downloads from the bundle instead of the upstream locations.
+	OfflineArtifactsSource string
 
 	// ExperimentalContainerIsolation opts the agent in to the experimental
 	// container isolation mode (Experimental.ContainerIsolation). It is set
@@ -210,11 +219,16 @@ func BuildAgentConfig(params BuildAgentConfigParams) UnboundedAgentConfig {
 				Labels:             labels,
 				RegisterWithTaints: taints,
 			},
-			OCIImage:  ociImage,
-			Isolation: string(machine.Spec.Isolation),
-			LocalDNS:  localDNS,
+			OCIImage:       ociImage,
+			Isolation:      string(machine.Spec.Isolation),
+			LocalDNS:       localDNS,
+			RegistryMirror: params.RegistryMirror,
 		},
 		Downloads: downloads,
+	}
+
+	if params.OfflineArtifactsSource != "" {
+		cfg.OfflineArtifacts = &AgentOfflineArtifacts{Source: params.OfflineArtifactsSource}
 	}
 
 	if params.AttestURL != "" {

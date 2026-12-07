@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -23,8 +24,10 @@ import (
 	v1alpha3 "github.com/Azure/unbounded/api/machina/v1alpha3"
 	netv1alpha1 "github.com/Azure/unbounded/api/net/v1alpha1"
 	"github.com/Azure/unbounded/cmd/agent/internal/installstate"
+	"github.com/Azure/unbounded/internal/bootstraptoken"
 	"github.com/Azure/unbounded/internal/provision"
 	"github.com/Azure/unbounded/pkg/agent/config"
+	daemon "github.com/Azure/unbounded/pkg/agent/daemon"
 	"github.com/Azure/unbounded/pkg/agent/daemoncred"
 	"github.com/Azure/unbounded/pkg/agent/goalstates"
 )
@@ -191,7 +194,33 @@ func run(ctx context.Context, log *slog.Logger, opts runOptions) error {
 		log.Warn("failed to publish and clear AgentUpgrade daemon signals", "error", err)
 	}
 
-	if err := publishHostSoftReboots(ctx, log, kubeClient, active.Config.MachineName, runOpts.NodeOperator.BootID); err != nil {
+	// Ask once, with the uncached client, before the manager builds its cache:
+	// when the API server accepts spec.machineRef selection, the cache and
+	// every live list are narrowed to this machine's operations, so the
+	// traffic to one agent stays independent of the size of the fleet.
+	machineRefSelectable, err := daemon.MachineRefSelectable(ctx, kubeClient, active.Config.MachineName)
+	if err != nil {
+		return fmt.Errorf("check MachineOperation spec.machineRef selection: %w", err)
+	}
+
+	if !machineRefSelectable {
+		log.Warn("the API server does not support selecting MachineOperations by spec.machineRef; the agent is watching all of them, which does not scale")
+	}
+
+	rebootHandler, err := daemon.NewHostSoftRebootHandler(
+		kubeClient,
+		kubeClient,
+		log,
+		hostSoftRebootTarget{machineName: active.Config.MachineName},
+		runOpts.NodeOperator,
+		&atomic.Bool{},
+		machineRefSelectable,
+	)
+	if err == nil {
+		err = rebootHandler.PublishStartup(ctx)
+	}
+
+	if err != nil {
 		log.Warn("failed to report HostSoftReboot operations", "error", err)
 	}
 
@@ -203,7 +232,7 @@ func run(ctx context.Context, log *slog.Logger, opts runOptions) error {
 		return ErrRestartRequested
 	}
 
-	return runController(ctx, log, controllerCfg, active.Config.MachineName, active.Config.NodeName, runOpts.NodeOperator, runOpts.installation, handoff)
+	return runController(ctx, log, controllerCfg, active.Config.MachineName, active.Config.NodeName, runOpts.NodeOperator, runOpts.installation, handoff, machineRefSelectable)
 }
 
 // discoverAndMigrate finds the active node under installation ownership and
@@ -450,7 +479,7 @@ func buildMachineCR(cfg *provision.AgentConfig) v1alpha3.Machine {
 		Spec: v1alpha3.MachineSpec{
 			Kubernetes: &v1alpha3.KubernetesSpec{
 				BootstrapTokenRef: &v1alpha3.LocalObjectReference{
-					Name: "bootstrap-token-" + tokenID,
+					Name: bootstraptoken.SecretName(tokenID),
 				},
 				NodeLabels:         cfg.Kubelet.Labels,
 				RegisterWithTaints: cfg.Kubelet.RegisterWithTaints,

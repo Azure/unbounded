@@ -7,17 +7,16 @@ on:
   pull_request:
     paths:
       - cmd/agent/**
+      - cmd/agent-artifacts-builder/**
       - cmd/kubectl-unbounded/**
-      - internal/cloudprovider/**
       - pkg/agent/**
       - internal/provision/**
       - internal/agentartifacts/**
-      - internal/kube/**
+      - internal/bootstraptoken/**
       - internal/hostroot/**
       - internal/fsutil/**
       - internal/executil/**
       - hack/agent/e2e-kind/**
-      - hack/cmd/agent-artifacts-builder/**
       - deploy/machina/crd/**
       - deploy/machina/*.yaml.tmpl
       - deploy/net/crd/**
@@ -38,17 +37,16 @@ on:
     branches: [main, release-*]
     paths:
       - cmd/agent/**
+      - cmd/agent-artifacts-builder/**
       - cmd/kubectl-unbounded/**
-      - internal/cloudprovider/**
       - pkg/agent/**
       - internal/provision/**
       - internal/agentartifacts/**
-      - internal/kube/**
+      - internal/bootstraptoken/**
       - internal/hostroot/**
       - internal/fsutil/**
       - internal/executil/**
       - hack/agent/e2e-kind/**
-      - hack/cmd/agent-artifacts-builder/**
       - deploy/machina/crd/**
       - deploy/machina/*.yaml.tmpl
       - deploy/net/crd/**

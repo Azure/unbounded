@@ -12,8 +12,8 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/Azure/unbounded/internal/gantry/config"
-	gantrylog "github.com/Azure/unbounded/internal/gantry/log"
+	"github.com/Azure/unbounded/cmd/gantry/internal/config"
+	gantrylog "github.com/Azure/unbounded/cmd/gantry/internal/log"
 	"github.com/Azure/unbounded/internal/version"
 )
 

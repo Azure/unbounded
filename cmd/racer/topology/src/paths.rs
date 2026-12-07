@@ -12,10 +12,9 @@
 //! 5. With 3 links: `from -> m -> delegate(m, col(to)) -> to` for each
 //!    column mate `m` of `from`, in each pool that has both ends.
 //!
-//! Candidates in one group are equivalent; the seed and first-hop weights pick
-//! one. A route never passes a `visited` member, and never starts with a
-//! `blocked` first hop. Members that share no pool and are not linked are
-//! unreachable.
+//! Candidates in one group are equivalent; the seed picks one. A route never
+//! passes a `visited` member, and never starts with a `blocked` first hop.
+//! Members that share no pool and are not linked are unreachable.
 //!
 //! Retries: the seed only picks within a group, and the primary group usually
 //! has one route, so a retry with a new seed takes the same relay. To route
@@ -553,8 +552,8 @@ impl<S: Searches> Paths<S> {
     /// docs for the order candidates are tried in).
     ///
     /// Returns the positions along the route, including both ends. When
-    /// several candidates are equivalent, the seed and the first hop's weight
-    /// decide which one is returned.
+    /// several candidates are equivalent, the seed decides which one is
+    /// returned.
     ///
     /// A search takes three steps and yields between them. Dropping
     /// the future cancels the search unless another caller is still waiting
@@ -565,7 +564,7 @@ impl<S: Searches> Paths<S> {
     /// - [`Error::Unreachable`] if no route fits in `links` hops.
     /// - [`Error::Overloaded`] if every search slot is busy and the wait
     ///   queue ([`Paths::with_queue`]) is full.
-    /// - [`Error::SamplingExhausted`] if weighted picking gives up (very rare).
+    /// - [`Error::SamplingExhausted`] if picking gives up (very rare).
     pub async fn route<M: Member>(
         &self,
         membership: &Membership<M>,
@@ -652,7 +651,7 @@ impl<S: Searches> Paths<S> {
     }
 }
 
-/// Pick one route using the seed and first-hop weights.
+/// Pick one route using the seed.
 fn select_route<M: Member>(
     membership: &Membership<M>,
     alternatives: &[Vec<usize>],
@@ -661,22 +660,23 @@ fn select_route<M: Member>(
     let index = if alternatives.len() == 1 {
         0
     } else {
-        weighted_index(membership, alternatives, seed)?
+        route_index(membership, alternatives, seed)?
     };
     Ok(alternatives[index].clone())
 }
 
-/// Pick a route index, weighted by first-hop weight, using a hash of the seed
-/// and endpoints.
-fn weighted_index<M: Member>(
+/// Weight of every first hop. Placement weights do not apply to relaying, and
+/// equal weights of 4 pick the same routes as releases that used the default
+/// placement weight here.
+const ROUTE_WEIGHT: u64 = 4;
+
+/// Pick a route index uniformly, using a hash of the seed and endpoints.
+fn route_index<M: Member>(
     membership: &Membership<M>,
     alternatives: &[Vec<usize>],
     seed: &[u8],
 ) -> Result<usize> {
-    let weights: Vec<_> = alternatives
-        .iter()
-        .map(|path| u64::from(membership.weight(path[1]).get()))
-        .collect();
+    let weights = vec![ROUTE_WEIGHT; alternatives.len()];
     let total = weights.iter().sum();
     let mut digest = hash::domain::<M>(b"/next-hop/v1\0");
     hash::bytes(&mut digest, seed);
@@ -1165,10 +1165,8 @@ mod tests {
             bytes.extend_from_slice(&0u32.to_be_bytes());
             let digest = sha2::Sha256::digest(bytes);
             let sample = u64::from_be_bytes(digest[..8].try_into().unwrap());
-            let weights: Vec<_> = alternatives
-                .iter()
-                .map(|p| u64::from(members.weight(p[1]).get()))
-                .collect();
+            // Uniform: member weights are 1 and 4, and do not count.
+            let weights = vec![4u64; alternatives.len()];
             let total: u64 = weights.iter().sum();
             assert!(sample >= total.wrapping_neg() % total);
             let mut ticket = sample % total;
@@ -1188,10 +1186,6 @@ mod tests {
             assert_eq!(actual[1], expected);
             assert_eq!(actual, block_on(cold.route(&members, query)).unwrap());
         }
-        let mut changed = members.members().to_vec();
-        let favored = alternatives[0][1];
-        changed[favored].1 = NonZeroU32::new(u32::MAX).unwrap();
-        let changed = Membership::new(changed).unwrap();
         let mut seed = vec![1; 16];
         seed.extend_from_slice(&[2; 16]);
         let query = PathQuery {
@@ -1199,6 +1193,12 @@ mod tests {
             blocked: &blocked,
             ..query(0, 1499, 4)
         };
+        let picked = block_on(cold.route(&members, query)).unwrap()[1];
+        let mut changed = members.members().to_vec();
+        for (position, member) in changed.iter_mut().enumerate() {
+            member.1 = NonZeroU32::new(if position == picked { 1 } else { u32::MAX }).unwrap();
+        }
+        let changed = Membership::new(changed).unwrap();
         let previous = Rc::clone(
             &cached
                 .cache
@@ -1209,7 +1209,8 @@ mod tests {
                 .1
                 .alternatives,
         );
-        assert_eq!(block_on(cached.route(&changed, query)).unwrap()[1], favored);
+        // Weight-only changes pick the same relay.
+        assert_eq!(block_on(cached.route(&changed, query)).unwrap()[1], picked);
         assert!(Rc::ptr_eq(
             &previous,
             &cached
@@ -2080,9 +2081,10 @@ mod tests {
         assert_eq!(paths.cached_entries(), 1);
     }
 
-    /// Memberships with different weights share a search but pick separately.
+    /// Memberships with different weights share a search, and weights do not
+    /// change the pick.
     #[test]
-    fn concurrent_weight_snapshots_share_search_but_not_selection() {
+    fn concurrent_weight_snapshots_share_search_and_selection() {
         let members = membership(10_000);
         let blocked = common(&members, 0, 9999);
         let q = PathQuery {
@@ -2105,7 +2107,7 @@ mod tests {
         let expected_old = block_on(Paths::new(0).route(&members, q)).unwrap();
         assert_eq!(block_on(old).unwrap(), expected_old);
         assert_eq!(paths.active_searches(), 0);
-        assert_eq!(block_on(new).unwrap()[1], favored);
+        assert_eq!(block_on(new).unwrap(), expected_old);
     }
 
     /// Failed searches free their slot; cache hits work when slots are full.

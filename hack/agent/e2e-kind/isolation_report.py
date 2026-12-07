@@ -25,7 +25,7 @@ from typing import Any
 # The isolation modes the report has columns for. A new mode is added here and,
 # when it changes in place with another mode, its pairs to IN_PLACE_PAIRS.
 MODES = ("nspawn", "none", "container")
-# Ordered mode pairs changed in place (pkg/agent/isolation/migrate.Plan); every
+# Ordered mode pairs changed in place (cmd/agent/internal/migrate.Plan); every
 # other pair is a reprovision. none has no slot, so only nspawn and container
 # change in place, in both directions.
 IN_PLACE_PAIRS: frozenset[tuple[str, str]] = frozenset({("nspawn", "container"), ("container", "nspawn")})
@@ -94,7 +94,7 @@ def parse_change_step(step: str) -> str | None:
 def change_strategy(source: str, target: str) -> str:
     """Return the strategy a change from source to target uses: in place for
     the pairs in IN_PLACE_PAIRS, reprovision otherwise
-    (pkg/agent/isolation/migrate.Plan)."""
+    (cmd/agent/internal/migrate.Plan)."""
     return "inPlace" if (source, target) in IN_PLACE_PAIRS else "reprovision"
 
 

@@ -11,7 +11,7 @@
 #
 #   1. preflight       - check required tools are installed
 #   2. goreleaser check - validate .goreleaser.yml
-#   3. frontend        - build the React UI into internal/net/html/dist
+#   3. frontend        - build the React UI into cmd/net/internal/html/dist
 #   4. cni-plugins     - download CNI plugin tarballs into resources/
 #   5. release-manifests - render and tar the combined release manifests
 #   6. goreleaser snapshot - build kube binaries and stamped manifest archive

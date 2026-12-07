@@ -283,10 +283,6 @@ pub(super) fn completed_peer_dispatches_do_not_exhaust_worker_cancellation() {
     assert!(worker_scope.check().is_ok());
 }
 
-pub(super) fn healthy_relayed_page_reads() {
-    healthy_relayed_page_reads_with_mode(false);
-}
-
 pub(super) fn listeners_survive_repeated_reactor_queue_pressure() {
     let sim = SimOs::new();
     let clock = racer_io::SimClock::new(73);
@@ -395,10 +391,6 @@ pub(super) fn listeners_survive_repeated_reactor_queue_pressure() {
     assert_eq!(reactor.in_flight(), 0);
 }
 
-pub(super) fn healthy_relayed_page_reads_opaque_opt_in() {
-    healthy_relayed_page_reads_with_mode(true);
-}
-
 /// Full mesh limit of relayed read scenarios. Production meshes are full up
 /// to [`topology::FULL_MESH_MAX`] members; a smaller limit keeps these
 /// scenarios multi-column with few simulated nodes. Every node runs on the
@@ -412,24 +404,18 @@ const RELAY_NODES: usize = RELAY_FULL_MESH_MAX + 1;
 /// Nodes that read in the healthy relayed scenario.
 const READERS: usize = 40;
 
-fn healthy_relayed_page_reads_with_mode(opaque: bool) {
+pub(super) fn healthy_relayed_page_reads() {
     let sim = SimOs::new();
     let clock = racer_io::SimClock::new(71);
     let env = &racer_io::Env::sim(&sim, clock.ctx(0));
     let _mesh = ::topology::test_util::FullMeshMax::set(RELAY_FULL_MESH_MAX);
     let mut harness = Harness::new(71, sim, clock, false);
-    harness.opaque_relay = opaque;
     // Match the deployed 64 MiB per-worker payload budgets. A five-page layer
     // exceeds resident capacity and forces receive admission to reclaim idle data.
     harness.payload_regression = true;
     harness.update(1);
     for _ in 0..RELAY_NODES {
         harness.add(env, None);
-    }
-    for node in &harness.nodes {
-        for worker in &node.workers {
-            assert_eq!(worker.app.peers.opaque_relay(), opaque);
-        }
     }
     for node in 0..READERS {
         let mut client = harness.request_on(1, true, false, node);
@@ -450,21 +436,12 @@ fn healthy_relayed_page_reads_with_mode(opaque: bool) {
 }
 
 pub(super) fn concurrent_relayed_layers_diagnose_receive_pressure_and_recover() {
-    concurrent_relayed_layers_with_mode(false);
-}
-
-pub(super) fn concurrent_relayed_layers_opaque_opt_in_pressure_and_recovery() {
-    concurrent_relayed_layers_with_mode(true);
-}
-
-fn concurrent_relayed_layers_with_mode(opaque: bool) {
     let sim = SimOs::new();
     let clock = racer_io::SimClock::new(73);
     let env = &racer_io::Env::sim(&sim, clock.ctx(0));
     let _mesh = ::topology::test_util::FullMeshMax::set(RELAY_FULL_MESH_MAX);
     let mut harness = Harness::new(73, sim, clock, false);
     harness.concurrent_layers = true;
-    harness.opaque_relay = opaque;
     for object in 1..=4 {
         harness.update(object);
     }
@@ -559,5 +536,5 @@ fn concurrent_relayed_layers_with_mode(opaque: bool) {
     // replica selection, receive charge sizes, and memory probes change turn
     // ordering, so this pins the default `spread` selection with aligned TCP
     // receive, which charges each body's whole pooled size class.
-    assert_eq!(harness.coverage.success, 8, "opaque={opaque}");
+    assert_eq!(harness.coverage.success, 8);
 }

@@ -7,41 +7,50 @@ Racer's node-local read-through cache dataplane and its supporting Rust librarie
 Every environment variable the dataplane accepts is one entry in
 `src/config/table.rs`. That table drives parsing, defaults, per-variable bounds,
 and the generated reference in `docs/content/reference/racer.md`, and it is
-exported to `internal/operator/components/racer/dataplane-settings.json` for the
-operator's checks. After changing the table, regenerate both with
+exported to `deploy/racer/dataplane-settings.json` for the operator's checks.
+After changing the table, regenerate both with
 `BLESS=1 cargo test -p racer config::tests::generated_reference_is_current`;
 the same test fails when they are stale.
 
+The table puts every variable in one of three tiers:
+
+- **Settings**, which administrators set in `racer-settings`:
+  `RACER_MAX_THREADS`, `RACER_DISK_PERCENT`, `RACER_ENABLE_RDMA`,
+  `RACER_ENABLE_GPU`, `RACER_CONTROL_SEATS`, `RACER_NVIDIA` (read only by the
+  operator), and `RACER_PPROF_ENABLED`. Everything else is sized or detected on
+  each node; `/debug/config` on the diagnostics listener shows the result.
+- **Wiring**, which the operator and kubelet set on the Pod: `RACER_NAMESPACE`,
+  `RACER_POD_NAME`, `RACER_POD_UID`, `RACER_NODE_NAME`, `RACER_POD_IP`,
+  `RACER_POD_IPS`, `RACER_OBJECT_IMAGE`, and `KUBERNETES_SERVICE_HOST` and
+  `_PORT`. In managed mode the listeners bind `RACER_POD_IP` at fixed ports
+  (peer 8082, diagnostics 9090, control 8443, webhook 9443), and the token,
+  identity, slab, and device paths are the operator's mount points.
+- **Hidden** test and benchmark overrides: every other table entry, such as the
+  budgets, timeouts, listener addresses, and standalone control
+  (`RACER_CLUSTER_ID`, `RACER_CONTROL_ENDPOINT`). Debug builds honor them. A
+  release build honors them only when `RACER_TEST_OVERRIDES=1`; otherwise it
+  logs `racer: ignoring internal setting RACER_X` and uses the default. They are
+  not documented, and the operator's JSON marks them retired so it drops them
+  from `racer-settings`. `RACER_TEST_OVERRIDES` itself is not in that JSON, so
+  the operator rejects it in `racer-settings`.
+
+Other rules:
+
 - Only `main` reads the process environment (`Config::from_env`). Tests and
-  simulations build a `Config` from an explicit map (`Config::from_map`).
-- Any `RACER_*` variable that the table does not list fails startup. Test
-  harness knobs therefore use other prefixes (for example `DST_SEEDS`).
+  simulations build a `Config` from an explicit map (`Config::from_map`), which
+  honors hidden variables in every build.
+- Names that earlier releases accepted and nothing reads now are listed in
+  `RETIRED` in `src/config/table.rs`. Every build logs and ignores them, so an
+  `racer-settings` from the previous release never stops a Pod from starting.
+  Any other `RACER_*` name fails startup, including the names releases before
+  that renamed; the operator removes those from `racer-settings`. Test harness knobs therefore use other prefixes (for
+  example `DST_SEEDS`).
 - Errors name the variable, its value, and the rule it broke, for example
   `RACER_RANGE_WINDOW_PAGES="65": must be from 1 to 64`.
-- Budgets that I/O workers share have a `*_PER_WORKER` form (the default,
-  multiplied by the final worker count) and a plain node-wide form (divided
-  among workers). Setting both is an error.
-
-Renamed variables. The dataplane has no compatibility aliases, but the
-operator rewrites the renamed keys in `racer-settings` to their replacements
-with the same value (the old budget keys were already per-worker amounts). It
-removes the `RACER_WARM_*` keys, which never had an effect, and reports
-`RACER_PEER_PORT` for a manual change:
-
-| Old | New |
-| --- | --- |
-| `RACER_SLAB_BYTES` | `RACER_SLAB_BYTES_PER_WORKER` |
-| `RACER_FREE_SEGMENT_RESERVE` | `RACER_FREE_SEGMENT_RESERVE_PER_WORKER` |
-| `RACER_ACTIVE_PATH_SEARCHES` | `RACER_ACTIVE_PATH_SEARCHES_PER_WORKER` |
-| `RACER_CONNECTIONS_PER_NEIGHBOR` | `RACER_NEIGHBOR_CONNECTIONS_PER_WORKER` |
-| `RACER_ORIGIN_CONNECTIONS_PER_CACHE` | `RACER_CACHE_ORIGIN_CONNECTIONS_PER_WORKER` |
-| `RACER_TRUST_BUNDLE` | `RACER_CONTROL_TRUST_BUNDLE` |
-| `RACER_SERVICE_ACCOUNT_TOKEN` | `RACER_CONTROL_TOKEN` (also cluster control's token) |
-| `RACER_API_CA` | `RACER_KUBE_API_CA` |
-| `RACER_API_TOKEN` | `RACER_KUBE_API_TOKEN` |
-| `RACER_SEND_CRC_PAIR` | `RACER_SEND_TAG_PAIR` |
-| `RACER_PEER_PORT` | Removed; the port of `RACER_PEER_LISTEN` is published |
-| `RACER_DST_SEEDS`, `RACER_DST_STEPS`, `RACER_DST_FILTER` | `DST_SEEDS`, `DST_STEPS`, `DST_FILTER` |
+- A budget that I/O workers share, such as `RACER_PLAINTEXT_BYTES`, is a
+  node-wide total when set. Unset, its per-worker default is multiplied by the
+  final worker count and may be lowered to fit node memory or the open-file
+  limit.
 
 Renamed and removed Prometheus metrics (no compatibility aliases). Update
 dashboards and alerts that use the old names:
@@ -74,12 +83,16 @@ byte but no extra threads. A missing module is remembered per origin endpoint; a
 TLS, load the module on the node (`modprobe tls`) or list it in
 `/etc/modules-load.d`.
 
+Hidden settings, for tests:
+
 - `RACER_ORIGIN_TRUST_BUNDLE`: PEM trust roots for origin and token endpoint
   HTTPS. Defaults to `/etc/ssl/certs/ca-certificates.crt`, which the Racer image
   installs. Loaded once at startup and never reloaded. If it cannot be loaded,
   startup is unaffected but every HTTPS origin request fails as unavailable
   until the process restarts with a usable bundle.
 - `RACER_AZURE_FEDERATED_TOKEN_FILE`: projected service account token for Azure
-  workload identity; reread on every token exchange.
+  workload identity; reread on every token exchange. Defaults to
+  `/var/run/secrets/azure/tokens/azure-identity-token`, where the operator
+  projects it.
 - `RACER_AZURE_AUTHORITY_HOST`: Entra authority for workload identity. Defaults
   to `https://login.microsoftonline.com/`.

@@ -52,8 +52,6 @@ pub type Rename = IoFuture<owners::RenameOp>;
 pub type Unlink = IoFuture<owners::UnlinkOp>;
 /// `mkdirat` future.
 pub type Mkdir = IoFuture<owners::MkdirOp>;
-/// `splice` future.
-pub type Splice = IoFuture<owners::SpliceOp>;
 
 /// Most `SCM_RIGHTS` descriptors one receive accepts; more set `truncated`.
 pub const MAX_RECEIVED_DESCRIPTORS: usize = 8;
@@ -858,37 +856,6 @@ pub mod owners {
             value(result).map(|_| ())
         }
     }
-
-    /// Owners of [`super::Splice`].
-    pub struct SpliceOp {
-        pub(super) input: Rc<Descriptor>,
-        pub(super) input_offset: Option<u64>,
-        pub(super) output: Rc<Descriptor>,
-        pub(super) output_offset: Option<u64>,
-        pub(super) len: u32,
-    }
-
-    impl OpOwner for SpliceOp {
-        type Value = usize;
-
-        fn prepare(&mut self, _: &mut Scratch) -> Result<Op> {
-            let offset = |value: Option<u64>| -> Result<i64> {
-                value.map_or(Ok(-1), |v| offset_ok(v).map(|v| v as i64))
-            };
-            Ok(Op::Splice {
-                fd_in: self.input.raw(),
-                off_in: offset(self.input_offset)?,
-                fd_out: self.output.raw(),
-                off_out: offset(self.output_offset)?,
-                len: self.len,
-                flags: libc::SPLICE_F_MOVE,
-            })
-        }
-
-        fn finish(self, result: i32, _: &Reactor) -> Result<Self::Value> {
-            Ok(value(result)? as usize)
-        }
-    }
 }
 
 use owners::*;
@@ -1200,30 +1167,6 @@ impl Reactor {
             },
             ctx,
         ))
-    }
-
-    /// Move up to `len` bytes between descriptors without copying through
-    /// user space (one side must be a pipe). `None` offsets use file position.
-    pub fn splice(
-        &self,
-        input: Rc<Descriptor>,
-        input_offset: Option<u64>,
-        output: Rc<Descriptor>,
-        output_offset: Option<u64>,
-        len: u32,
-        ctx: &OpCtx,
-    ) -> Splice {
-        IoFuture::new(
-            self,
-            SpliceOp {
-                input,
-                input_offset,
-                output,
-                output_offset,
-                len,
-            },
-            ctx,
-        )
     }
 
     /// Wait until a host descriptor (for example a [`crate::signal::SignalFd`])

@@ -57,7 +57,7 @@ struct bpf_redir_neigh {
 // Maximum number of nexthops per CIDR prefix.
 #define MAX_NEXTHOPS 4
 
-// Protocol constants matching internal/net/ebpf.TunnelProto*.
+// Protocol constants matching cmd/net/internal/ebpf.TunnelProto*.
 #define PROTO_GENEVE    1
 #define PROTO_VXLAN     2
 #define PROTO_IPIP      3
@@ -85,7 +85,7 @@ struct tunnel_endpoint {
 };
 
 // trace_event is one record per packet processed by unbounded_encap. The
-// userspace consumer (cmd/unroute --trace) reads these from the unb_trace
+// userspace consumer (cmd/net/unroute --trace) reads these from the unb_trace
 // ringbuf via cilium/ebpf's ringbuf.Reader. Field layout is part of the
 // user-space ABI: keep it stable, append new fields at the end.
 struct unb_trace_event {

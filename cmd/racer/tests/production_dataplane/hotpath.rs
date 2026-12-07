@@ -121,7 +121,6 @@ fn budgets() -> Limits {
     limits.client_connections = nz(256);
     limits.request_context_bytes = nz(16 << 20);
     limits.queue_entries = nz(256);
-    limits.pipes = nz(16);
     limits
 }
 impl Factory {

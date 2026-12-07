@@ -510,7 +510,6 @@ fn interop_limits() -> Limits {
         client_connections: count,
         peer_connections: count,
         outbound_connections: count,
-        pipes: count,
         range_window_pages: count,
         header_bytes: NonZeroUsize::new(16 * 1024).unwrap(),
         placement_cache_bytes: count,

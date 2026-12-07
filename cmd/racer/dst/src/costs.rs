@@ -184,7 +184,7 @@ impl Costs {
             "read" | "readv" => disk + service_ns(bytes, self.disk_read_bytes_per_sec),
             "write" | "writev" => disk + service_ns(bytes, self.disk_write_bytes_per_sec),
             "fsync" | "open" | "stat" | "mkdir" | "rename" | "unlink" => disk,
-            "send" | "sendmsg" | "splice" => service_ns(bytes, self.nic_bytes_per_sec),
+            "send" | "sendmsg" => service_ns(bytes, self.nic_bytes_per_sec),
             _ => 0,
         }
     }

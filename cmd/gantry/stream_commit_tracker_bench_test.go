@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Azure/unbounded/internal/gantry/digest"
+	"github.com/Azure/unbounded/cmd/gantry/internal/digest"
 )
 
 type benchmarkCommitSource struct {

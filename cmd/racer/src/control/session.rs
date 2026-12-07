@@ -48,7 +48,9 @@ pub struct Session {
     block_devices: RefCell<Option<String>>,
     rails: RailJournal,
 
-    shares: std::num::NonZeroU32,
+    /// Usable disk cache bytes, reported with the rails; set by
+    /// [`Session::mark_serving`].
+    capacity: Cell<u64>,
 
     /// Managed-mode report sink and the last rails it accepted.
     report: RefCell<Option<(super::Report, Option<Vec<wire::RailMapping>>)>>,
@@ -415,7 +417,6 @@ impl Session {
         endpoint: ControlEndpoint,
         enrollment: Rc<Enrollment<Rc<ReactorControlIo>>>,
         rails: RailJournal,
-        shares: std::num::NonZeroU32,
         keys: Rc<Keyring>,
         secrets: BundleInstaller,
         snapshots: Rc<PublicationTarget>,
@@ -423,7 +424,7 @@ impl Session {
         let enrollment_transport = transport(&endpoint);
         Self {
             rails,
-            shares,
+            capacity: Cell::new(0),
             report: RefCell::new(None),
             unreported: RefCell::new(None),
             serving: std::cell::Cell::new(false),
@@ -502,15 +503,17 @@ impl Session {
         Ok(())
     }
 
-    /// Report shares and rails to managed cluster control whenever rails change.
+    /// Report capacity and rails to managed cluster control whenever rails change.
     pub fn set_report(&self, report: super::Report) {
         *self.report.borrow_mut() = Some((report, None));
     }
 
-    /// The peer listener is open: report the rails held back so far. A
-    /// managed primary admits a new member only after this report ("Joining
-    /// members" in designs/racer-core-simulation.md).
-    pub fn mark_serving(&self) {
+    /// The peer listener is open: report `capacity` usable disk cache bytes
+    /// and the rails held back so far. A managed primary admits a new member
+    /// only after this report ("Joining members" in
+    /// designs/racer-core-simulation.md).
+    pub fn mark_serving(&self, capacity: u64) {
+        self.capacity.set(capacity);
         self.serving.set(true);
         let held = self.unreported.borrow_mut().take();
         if let Some(nics) = held {
@@ -529,7 +532,7 @@ impl Session {
         if let Some((report, last)) = slot.as_mut()
             && last.as_deref() != Some(nics)
         {
-            report(self.shares.get(), nics.to_vec());
+            report(self.capacity.get(), nics.to_vec());
             *last = Some(nics.to_vec());
         }
     }
@@ -740,11 +743,7 @@ impl Session {
         self.auth.enrollment.load_identity(scope).await?;
         let nics = self.rails.persist(scope).await?;
         self.report_rails(&nics);
-        let request = self
-            .auth
-            .enrollment
-            .prepare(nics, self.shares, scope)
-            .await?;
+        let request = self.auth.enrollment.prepare(nics, scope).await?;
         let response = self.enroll(&request, scope).await?;
         let block_devices = response.block_devices.clone();
         let identity = self
@@ -961,11 +960,7 @@ impl Session {
             let result = async {
                 let nics = self.rails.persist(scope).await?;
                 self.report_rails(&nics);
-                let request = self
-                    .auth
-                    .enrollment
-                    .prepare(nics, self.shares, scope)
-                    .await?;
+                let request = self.auth.enrollment.prepare(nics, scope).await?;
                 self.accept_renewal(self.enroll(&request, scope).await?, scope)
                     .await
             }
@@ -1558,7 +1553,6 @@ pub(super) mod tests {
                 "missing-identity".into(),
                 host(env),
             ),
-            std::num::NonZeroU32::new(4).unwrap(),
             keys.clone(),
             BundleInstaller::new(keys),
             Rc::new(PublicationTarget::new(
@@ -1877,17 +1871,20 @@ pub(super) mod tests {
         drive(&clock, sync.shutdown(&scope)).unwrap();
     }
 
-    /// Managed reports carry configured shares and are sent only when rails change.
+    /// Usable disk cache bytes given to [`Session::mark_serving`] in tests.
+    const C: u64 = 1 << 40;
+
+    /// Managed reports carry the capacity given when serving and are sent only when rails change.
     #[test]
     fn managed_report_forwards_distinct_rails_only() {
         let env = racer_io::Env::host();
         let session = session(&env);
-        session.mark_serving();
+        session.mark_serving(C);
         session.report_rails(&[]);
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let sink = seen.clone();
-        session.set_report(Arc::new(move |shares, rails| {
-            sink.lock().unwrap().push((shares, rails))
+        session.set_report(Arc::new(move |capacity, rails| {
+            sink.lock().unwrap().push((capacity, rails))
         }));
         let rail = wire::RailMapping {
             rail: wire::RailId(0),
@@ -1900,7 +1897,7 @@ pub(super) mod tests {
         session.report_rails(&[]);
         session.report_rails(std::slice::from_ref(&rail));
         session.report_rails(std::slice::from_ref(&rail));
-        assert_eq!(*seen.lock().unwrap(), vec![(4, vec![]), (4, vec![rail])]);
+        assert_eq!(*seen.lock().unwrap(), vec![(C, vec![]), (C, vec![rail])]);
     }
 
     /// Nothing is reported before the peer listener is
@@ -1911,8 +1908,8 @@ pub(super) mod tests {
         let session = session(&env);
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let sink = seen.clone();
-        session.set_report(Arc::new(move |shares, rails| {
-            sink.lock().unwrap().push((shares, rails))
+        session.set_report(Arc::new(move |capacity, rails| {
+            sink.lock().unwrap().push((capacity, rails))
         }));
         let rail = wire::RailMapping {
             rail: wire::RailId(0),
@@ -1924,13 +1921,13 @@ pub(super) mod tests {
         session.report_rails(&[]);
         session.report_rails(std::slice::from_ref(&rail));
         assert!(seen.lock().unwrap().is_empty(), "reported before serving");
-        session.mark_serving();
-        assert_eq!(*seen.lock().unwrap(), vec![(4, vec![rail.clone()])]);
-        session.mark_serving();
+        session.mark_serving(C);
+        assert_eq!(*seen.lock().unwrap(), vec![(C, vec![rail.clone()])]);
+        session.mark_serving(C);
         session.report_rails(std::slice::from_ref(&rail));
         assert_eq!(seen.lock().unwrap().len(), 1, "same rails reported twice");
         session.report_rails(&[]);
-        assert_eq!(*seen.lock().unwrap(), vec![(4, vec![rail]), (4, vec![])]);
+        assert_eq!(*seen.lock().unwrap(), vec![(C, vec![rail]), (C, vec![])]);
     }
 
     /// The serving renewal loop sleeps until its scheduled retry within
@@ -1980,10 +1977,10 @@ pub(super) mod tests {
         let session = session(&env);
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let sink = seen.clone();
-        session.set_report(Arc::new(move |shares, rails| {
-            sink.lock().unwrap().push((shares, rails))
+        session.set_report(Arc::new(move |capacity, rails| {
+            sink.lock().unwrap().push((capacity, rails))
         }));
-        session.mark_serving();
+        session.mark_serving(C);
         assert!(seen.lock().unwrap().is_empty());
     }
 }

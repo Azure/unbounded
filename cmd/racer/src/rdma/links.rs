@@ -46,6 +46,9 @@ pub const SETUP_INTERVAL: Duration = Duration::from_secs(1);
 /// Background setup deadline.
 pub const SETUP_DEADLINE: Duration = rdma_verbs::SETUP_TIMEOUT;
 
+/// Default for [`Links::page_timeout`], as `RACER_RDMA_PAGE_TIMEOUT_MS`.
+const DEFAULT_PAGE_TIMEOUT: Duration = Duration::from_secs(5);
+
 const GRANT_PREFIX: &[u8] = b"racer-rdma-grant-v2\0";
 const GRANT_LEN: usize = GRANT_PREFIX.len() + 8 + 4 + 4 + 2;
 const COMPLETE_PREFIX: &[u8] = b"racer-rdma-complete-v2\0";
@@ -210,11 +213,9 @@ pub struct LinkNode {
     /// GPU landing state, owned by the GPU side; this node drives it.
     gpu_landing: Arc<crate::gpu_landing::GpuLandingRegistry>,
 
-    /// RDMA-to-HTTP circuit breakers per peer and rail.
-    breaker: Mutex<super::breaker::Breaker>,
-
-    /// When a breaker transition was last logged, to rate-limit the log.
-    breaker_logged: Mutex<Option<Instant>>,
+    /// Longest one page's RDMA grant or write may take; unset means
+    /// [`DEFAULT_PAGE_TIMEOUT`].
+    page_timeout: Mutex<Option<Duration>>,
 }
 
 /// Split each GPU's landing buffer of `slots` page slots across `rails`.
@@ -548,123 +549,17 @@ impl Links {
         self.record(count, 1);
     }
 
-    /// Set the node-wide breaker tunables. Every worker passes the same
-    /// configuration, so the last write wins harmlessly.
-    pub fn with_breaker(self, config: super::breaker::BreakerConfig) -> Self {
-        self.configure_breaker(config);
+    /// Set the node-wide RDMA page timeout. Every worker passes the same
+    /// value, so the last write wins harmlessly.
+    pub fn with_page_timeout(self, timeout: Duration) -> Self {
+        *LinkNode::lock(&self.node.page_timeout) = Some(timeout);
         self
-    }
-
-    /// As [`Self::with_breaker`], on a shared handle.
-    pub fn configure_breaker(&self, config: super::breaker::BreakerConfig) {
-        LinkNode::lock(&self.node.breaker).configure(config);
     }
 
     /// Longest one page's RDMA grant or write may take before it goes over
     /// HTTP instead.
     pub fn page_timeout(&self) -> Duration {
-        LinkNode::lock(&self.node.breaker).config().page_timeout
-    }
-
-    /// Whether a page to or from `peer` on `rail` may use RDMA now.
-    pub fn breaker_admit(&self, peer: &NodeId, rail: RailId) -> super::breaker::Admit {
-        LinkNode::lock(&self.node.breaker).allow(peer, rail, self.ctx.clock.now())
-    }
-
-    /// Whether the breaker for `peer` on `rail` is open or half-open.
-    pub fn breaker_open(&self, peer: &NodeId, rail: RailId) -> bool {
-        LinkNode::lock(&self.node.breaker).is_open(peer, rail)
-    }
-
-    /// Record an RDMA failure signal for `peer` on `rail`: a hard failure
-    /// trips its breaker, a soft or load one is counted (see
-    /// [`super::breaker::Severity`]).
-    pub fn breaker_trip(&self, peer: &NodeId, rail: RailId, reason: super::breaker::TripReason) {
-        use super::breaker::{TripReason as R, Verdict};
-        use crate::telemetry::Event;
-        let now = self.ctx.clock.now();
-        let verdict = LinkNode::lock(&self.node.breaker).trip(peer, rail, reason, now);
-        match verdict {
-            Verdict::Tripped(transition) => {
-                self.record(
-                    match reason {
-                        R::LinkDown => Event::RdmaBreakerTripLinkDown,
-                        R::Grant => Event::RdmaBreakerTripGrant,
-                        R::Send => Event::RdmaBreakerTripSend,
-                        R::Timeout => Event::RdmaBreakerTripTimeout,
-                        R::SlowFallback => Event::RdmaBreakerTripSlowFallback,
-                        R::Setup => Event::RdmaBreakerTripSetup,
-                        // Load never trips.
-                        R::Load => return,
-                    },
-                    1,
-                );
-                self.log_breaker(peer, rail, transition, now);
-            }
-            Verdict::Counted => {
-                let event = match reason {
-                    R::Timeout => Event::RdmaBreakerSoftTimeout,
-                    R::SlowFallback => Event::RdmaBreakerSoftSlowFallback,
-                    R::Load => Event::RdmaBreakerSoftLoad,
-                    R::LinkDown | R::Grant | R::Send | R::Setup => return,
-                };
-                self.record(event, 1);
-            }
-            Verdict::Ignored => {}
-        }
-    }
-
-    /// Record an RDMA success for `peer` on `rail`, closing a half-open breaker.
-    pub fn breaker_success(&self, peer: &NodeId, rail: RailId) {
-        let closed = LinkNode::lock(&self.node.breaker).success(peer, rail);
-        if let Some(transition) = closed {
-            self.record(crate::telemetry::Event::RdmaBreakerClose, 1);
-            self.log_breaker(peer, rail, transition, self.ctx.clock.now());
-        }
-    }
-
-    /// Log a breaker transition, at most one line per second node-wide.
-    fn log_breaker(
-        &self,
-        peer: &NodeId,
-        rail: RailId,
-        transition: super::breaker::Transition,
-        now: Instant,
-    ) {
-        {
-            let mut logged = LinkNode::lock(&self.node.breaker_logged);
-            if logged.is_some_and(|at| now.saturating_duration_since(at) < Duration::from_secs(1)) {
-                return;
-            }
-            *logged = Some(now);
-        }
-        if self.ctx.is_simulated() {
-            return;
-        }
-        match transition {
-            super::breaker::Transition::Opened {
-                reason,
-                cooldown,
-                trips,
-            } => eprintln!(
-                "racer: RDMA breaker open for peer {} rail {}: {} (trip {trips}, HTTP for {} ms)",
-                peer.0,
-                rail.0,
-                reason.label(),
-                cooldown.as_millis()
-            ),
-            super::breaker::Transition::Closed => {
-                eprintln!(
-                    "racer: RDMA breaker closed for peer {} rail {}",
-                    peer.0, rail.0
-                )
-            }
-        }
-    }
-
-    /// Count a page that used HTTP because its breaker was open.
-    pub fn record_breaker_http(&self) {
-        self.record(crate::telemetry::Event::RdmaBreakerHttp, 1);
+        LinkNode::lock(&self.node.page_timeout).unwrap_or(DEFAULT_PAGE_TIMEOUT)
     }
 
     /// Count a page whose RDMA write or grant ran out of the page timeout.
@@ -724,12 +619,6 @@ impl Links {
             metrics.record(event, grown);
         }
         self.breaks_seen.set(seen);
-        let open = {
-            let mut breaker = LinkNode::lock(&self.node.breaker);
-            breaker.prune(self.ctx.clock.now());
-            breaker.open_count()
-        };
-        metrics.set_gauge(Gauge::RdmaBreakerOpen, open as u64);
         let owner = self.client.owner_loop();
         let last = self.loop_seen.replace(owner);
         for (event, now, before) in [
