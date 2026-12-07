@@ -969,3 +969,70 @@ func TestADipAfterTheWorkloadsRecoverIsntTheUpdates(t *testing.T) {
 	h.wait(DefaultSettleTime)
 	assert.Equal(t, PhaseIdle, h.reconcile().Phase)
 }
+
+// TestAWorkloadThatArrivesDuringTheDrainIsRecordedFirst checks that the drain
+// records a workload whose pods came after the stage, at its availability
+// then, before it evicts any pod, and only once that's written.
+func TestAWorkloadThatArrivesDuringTheDrainIsRecordedFirst(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	h.drainer.left = 1
+	h.runTo(PhaseDraining)
+	require.Equal(t, PhaseDraining, h.reconcile().Phase)
+
+	evictions := h.drainer.evictions
+	late := drain.Workload{Kind: "StatefulSet", Namespace: "apps", Name: "db", Available: 2}
+	h.drainer.workloads = []drain.Workload{{Kind: "Deployment", Namespace: "apps", Name: "web", Available: 1}, late}
+
+	// The pass that finds it can't write it: nothing may move.
+	h.patchErr = func(obj client.Object) error {
+		if _, ok := obj.(*unboundedv1alpha3.Machine); ok {
+			return apierrors.NewConflict(schema.GroupResource{Group: "unbounded-cloud.io", Resource: "machines"}, obj.GetName(), errors.New("changed"))
+		}
+
+		return nil
+	}
+	require.Error(t, h.tryReconcile())
+	assert.Equal(t, evictions, h.drainer.evictions, "nothing moves before the record is written")
+
+	h.patchErr = nil
+	state := h.reconcile()
+	assert.Equal(t, evictions, h.drainer.evictions, "the pass that records it evicts nothing")
+	assert.Equal(t, []drain.Workload{{Kind: "Deployment", Namespace: "apps", Name: "web", Available: 3}, late}, state.Workloads,
+		"a workload already recorded keeps its availability from before the drain")
+
+	h.reconcile()
+	assert.Equal(t, evictions+1, h.drainer.evictions, "then the drain goes on")
+}
+
+// TestTheDrainWaitsForTheTaint checks that no pod is evicted from a node
+// without the taint, which would let it be scheduled straight back, while
+// the drain deadline still applies.
+func TestTheDrainWaitsForTheTaint(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	h.runTo(PhaseStaging)
+	h.agentAnswers(Keys.Status, contract.CodeSuccess)
+
+	h.patchErr = func(obj client.Object) error {
+		if _, ok := obj.(*corev1.Node); ok {
+			return apierrors.NewForbidden(schema.GroupResource{Resource: "nodes"}, obj.GetName(), errors.New("denied"))
+		}
+
+		return nil
+	}
+	require.Error(t, h.tryReconcile(), "the taint can't be written")
+	require.Equal(t, PhaseDraining, stateOf(t, h.client, "acl-1").Phase)
+	require.False(t, h.tainted())
+
+	require.Error(t, h.tryReconcile())
+	assert.Zero(t, h.drainer.evictions)
+	assert.Equal(t, "waiting for the node's taint", stateOf(t, h.client, "acl-1").Reason)
+
+	h.wait(DefaultDrainDeadline + time.Second)
+	_ = h.tryReconcile() //nolint:errcheck // The Node still refuses the patch.
+	assert.Equal(t, PhaseIdle, stateOf(t, h.client, "acl-1").Phase, "the drain deadline still applies")
+	assert.Zero(t, h.drainer.evictions)
+}

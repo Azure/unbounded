@@ -150,21 +150,91 @@ func TestEvictUntilTheNodeIsEmpty(t *testing.T) {
 	log := evictions(client, "db-0")
 	drainer := &Drainer{Client: client}
 
-	left, err := drainer.Evict(t.Context(), node, Options{})
-	require.NoError(t, err)
-	assert.Equal(t, 2, left, "pods count until they're gone")
+	evict := func() int {
+		t.Helper()
+
+		pods, err := drainer.Pods(t.Context(), node, Options{})
+		require.NoError(t, err)
+
+		left, err := drainer.Evict(t.Context(), pods)
+		require.NoError(t, err)
+
+		return left
+	}
+
+	assert.Equal(t, 2, evict(), "pods count until they're gone")
 	assert.Equal(t, []string{"web-1-a"}, log.evicted, "the budget refused db-0, and DaemonSet pods stay")
 
 	delete(log.blocked, "db-0")
 
-	left, err = drainer.Evict(t.Context(), node, Options{})
-	require.NoError(t, err)
-	assert.Equal(t, 1, left)
-
-	left, err = drainer.Evict(t.Context(), node, Options{})
-	require.NoError(t, err)
-	assert.Equal(t, 0, left)
+	assert.Equal(t, 1, evict())
+	assert.Equal(t, 0, evict())
 	assert.Equal(t, []string{"web-1-a", "db-0"}, log.evicted)
+}
+
+// TestEvictMovesOnlyThePodsLookedAt checks that a pod that lands on the node
+// after the look isn't evicted with it: its workload wasn't recorded.
+func TestEvictMovesOnlyThePodsLookedAt(t *testing.T) {
+	t.Parallel()
+
+	client := cluster()
+	log := evictions(client)
+	drainer := &Drainer{Client: client}
+
+	pods, err := drainer.Pods(t.Context(), node, Options{})
+	require.NoError(t, err)
+
+	_, err = client.CoreV1().Pods("apps").Create(t.Context(), pod("late", owned("StatefulSet", "db"), false), metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	left, err := drainer.Evict(t.Context(), pods)
+	require.NoError(t, err)
+	assert.Equal(t, 2, left)
+	assert.ElementsMatch(t, []string{"web-1-a", "db-0"}, log.evicted)
+}
+
+func TestEvictMovesNothingTheRulesRefuse(t *testing.T) {
+	t.Parallel()
+
+	client := cluster(pod("lonely", nil, false))
+	log := evictions(client)
+	drainer := &Drainer{Client: client}
+
+	pods, err := drainer.Pods(t.Context(), node, Options{})
+	require.NoError(t, err)
+	require.Error(t, pods.Refused)
+	assert.Len(t, pods.Workloads, 2, "the workloads the drain would move are still known")
+
+	_, err = drainer.Evict(t.Context(), pods)
+	require.ErrorContains(t, err, "lonely")
+	assert.Empty(t, log.evicted)
+}
+
+// TestPodsReadsEachWorkloadOnce checks that a workload with several pods on
+// the node is read once, not once for each.
+func TestPodsReadsEachWorkloadOnce(t *testing.T) {
+	t.Parallel()
+
+	client := cluster(pod("web-1-b", owned("ReplicaSet", "web-1"), false), pod("web-1-c", owned("ReplicaSet", "web-1"), false))
+	drainer := &Drainer{Client: client}
+
+	pods, err := drainer.Pods(t.Context(), node, Options{})
+	require.NoError(t, err)
+	assert.Len(t, pods.Workloads, 2)
+
+	gets := map[string]int{}
+
+	for _, action := range client.Actions() {
+		if action.GetVerb() == "get" {
+			get, ok := action.(k8stesting.GetAction)
+			require.True(t, ok)
+
+			gets[action.GetResource().Resource+"/"+get.GetName()]++
+		}
+	}
+
+	assert.Equal(t, 1, gets["replicasets/web-1"])
+	assert.Equal(t, 1, gets["deployments/web"])
 }
 
 func TestWorkloadsRecover(t *testing.T) {
@@ -173,8 +243,11 @@ func TestWorkloadsRecover(t *testing.T) {
 	client := cluster()
 	drainer := &Drainer{Client: client}
 
-	workloads, err := drainer.Workloads(t.Context(), node, Options{})
+	pods, err := drainer.Pods(t.Context(), node, Options{})
 	require.NoError(t, err)
+	require.NoError(t, pods.Refused)
+
+	workloads := pods.Workloads
 	assert.ElementsMatch(t, []Workload{
 		{Kind: "Deployment", Namespace: "apps", Name: "web", Available: 3},
 		{Kind: "StatefulSet", Namespace: "apps", Name: "db", Available: 2},

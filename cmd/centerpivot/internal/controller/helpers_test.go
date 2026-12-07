@@ -5,6 +5,7 @@ package controller
 
 import (
 	"context"
+	"slices"
 	"testing"
 	"time"
 
@@ -165,21 +166,32 @@ func (f *fakeNebraska) ReportFailure(_ context.Context, _ string, check omaha.Ch
 	return f.reportErr
 }
 
-// fakeDrainer drains as told.
+// fakeDrainer drains as told: its node's pods belong to workloads, and
+// left of them are still there after each eviction.
 type fakeDrainer struct {
 	blocked      error
 	left         int
 	workloads    []drain.Workload
 	workloadsErr error
 	recovered    bool
+	// evictions counts the calls to Evict.
+	evictions int
 }
 
 func (f *fakeDrainer) Check(context.Context, string, drain.Options) error { return f.blocked }
 
-func (f *fakeDrainer) Evict(context.Context, string, drain.Options) (int, error) { return f.left, nil }
+func (f *fakeDrainer) Pods(context.Context, string, drain.Options) (*drain.Pods, error) {
+	if f.workloadsErr != nil {
+		return nil, f.workloadsErr
+	}
 
-func (f *fakeDrainer) Workloads(context.Context, string, drain.Options) ([]drain.Workload, error) {
-	return f.workloads, f.workloadsErr
+	return &drain.Pods{Workloads: slices.Clone(f.workloads)}, nil
+}
+
+func (f *fakeDrainer) Evict(context.Context, *drain.Pods) (int, error) {
+	f.evictions++
+
+	return f.left, nil
 }
 
 func (f *fakeDrainer) Recovered(context.Context, []drain.Workload) (bool, error) {

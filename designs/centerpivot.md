@@ -245,7 +245,11 @@ than reading it once.
    The agent's own check gets the same grant, and it downloads V into the
    unused copy while the node keeps running.
 5. **Drain.** It taints the node with `centerpivot.unbounded-cloud.io/updating`
-   (`NoSchedule`) and evicts its pods (section 4.6).
+   (`NoSchedule`) and, once the taint is on, evicts its pods (section 4.6).
+   Each pass looks at the node's pods once and evicts only those. A pod of a
+   workload that wasn't on the node at the stage has its workload recorded
+   first, at its availability then; that pass evicts nothing, so a pod never
+   moves before its workload is recorded.
 6. **Finalize.** If enough of the grant's time is left for the finalize and
    the restart (section 4.8), it writes `finalize`. Otherwise it ends the
    grant instead.

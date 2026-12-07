@@ -47,8 +47,8 @@ func IndexMachineNode(obj client.Object) []string {
 // Drainer drains nodes; *drain.Drainer is the real one.
 type Drainer interface {
 	Check(ctx context.Context, node string, opts drain.Options) error
-	Evict(ctx context.Context, node string, opts drain.Options) (int, error)
-	Workloads(ctx context.Context, node string, opts drain.Options) ([]drain.Workload, error)
+	Pods(ctx context.Context, node string, opts drain.Options) (*drain.Pods, error)
+	Evict(ctx context.Context, pods *drain.Pods) (int, error)
 	Recovered(ctx context.Context, workloads []drain.Workload) (bool, error)
 }
 
@@ -359,7 +359,7 @@ func (r *Reconciler) staging(ctx context.Context, p *pass) (State, time.Duration
 
 	switch status.Code {
 	case contract.CodeSuccess:
-		workloads, err := r.Drainer.Workloads(ctx, p.node.Name, p.settings.Drain)
+		pods, err := r.Drainer.Pods(ctx, p.node.Name, p.settings.Drain)
 		if err != nil {
 			// The grant is held meanwhile, so this can't wait past the stage.
 			if p.now.Sub(s.RequestedAt) >= p.settings.StageDeadline() {
@@ -371,7 +371,7 @@ func (r *Reconciler) staging(ctx context.Context, p *pass) (State, time.Duration
 
 		s.Phase = PhaseDraining
 		s.Since = p.now
-		s.Workloads = workloads
+		s.Workloads = pods.Workloads
 
 		return s, 0, nil
 	case contract.CodeAlreadyAtTarget:
@@ -420,7 +420,33 @@ func (r *Reconciler) draining(ctx context.Context, p *pass) (State, time.Duratio
 		return s.failed(p.now, "too little of the grant's time was left to finalize and restart"), 0, nil
 	}
 
-	left, err := r.Drainer.Evict(ctx, p.node.Name, p.settings.Drain)
+	// Pods evicted from a node without the taint could be scheduled right
+	// back onto it. The deadlines above still apply while the taint can't be
+	// written.
+	if !hasTaint(p.node) {
+		s.Reason = "waiting for the node's taint"
+
+		return s, drainInterval, nil
+	}
+
+	pods, err := r.Drainer.Pods(ctx, p.node.Name, p.settings.Drain)
+	if err != nil {
+		s.Reason = err.Error()
+
+		return s, drainInterval, nil
+	}
+
+	// A workload whose pods weren't on the node when the update started is
+	// recorded before any of them move, so its recovery is judged against its
+	// availability before the drain. The pass that records it evicts
+	// nothing: a pass's evictions mustn't outrun what's written.
+	if s.recordWorkloads(pods.Workloads) {
+		s.Reason = "recorded the workloads of pods that came after the stage"
+
+		return s, 0, nil
+	}
+
+	left, err := r.Drainer.Evict(ctx, pods)
 	if err != nil {
 		s.Reason = err.Error()
 

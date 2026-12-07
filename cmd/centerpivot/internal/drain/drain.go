@@ -4,6 +4,10 @@
 // Package drain moves pods off a node with kubectl drain's rules
 // (k8s.io/kubectl/pkg/drain), one step at a time so a caller never blocks on
 // it, and tracks the workloads whose pods it moved until they recover.
+//
+// Each step looks at the node's pods once, with Pods, and evicts exactly
+// those, with Evict, so the workloads a caller records from a look cover
+// every pod evicted after it.
 package drain
 
 import (
@@ -11,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -39,9 +44,30 @@ type Workload struct {
 	Available int32  `json:"available"`
 }
 
+// Is reports whether w and other are the same workload, however many of
+// their pods were available when each was seen.
+func (w Workload) Is(other Workload) bool {
+	return w.Kind == other.Kind && w.Namespace == other.Namespace && w.Name == other.Name
+}
+
 // Drainer drains nodes.
 type Drainer struct {
 	Client kubernetes.Interface
+}
+
+// Pods are the pods a drain of a node moves, as one look at the node found
+// them.
+type Pods struct {
+	// Workloads are the Deployments, StatefulSets, and ReplicaSets the pods
+	// belong to, with how many of each's pods are available now. Pods of
+	// other controllers aren't tracked.
+	Workloads []Workload
+	// Refused says why the drain rules won't move some of the node's pods.
+	// Evict moves none while it's set.
+	Refused error
+
+	pods []corev1.Pod
+	opts Options
 }
 
 // helper returns kubectl drain's helper with the rules of
@@ -99,18 +125,58 @@ func (d *Drainer) Check(ctx context.Context, node string, opts Options) error {
 	return nil
 }
 
-// Evict asks once to evict each pod a drain moves, and returns how many are
-// still on the node, including those shutting down. Evictions a
-// PodDisruptionBudget refuses are asked again at the next call.
-func (d *Drainer) Evict(ctx context.Context, node string, opts Options) (int, error) {
-	h := d.helper(ctx, opts, false)
-
-	pods, err := d.podsToMove(h, node)
-	if err != nil {
-		return 0, err
+// Pods looks at the node's pods that a drain moves, and the workloads they
+// belong to. Each workload's availability is read once, however many of its
+// pods the node runs.
+func (d *Drainer) Pods(ctx context.Context, node string, opts Options) (*Pods, error) {
+	list, errs := d.helper(ctx, opts, true).GetPodsForDeletion(node)
+	if list == nil {
+		return nil, errors.Join(errs...)
 	}
 
-	for _, pod := range pods {
+	pods := &Pods{Refused: errors.Join(errs...), pods: list.Pods(), opts: opts}
+
+	type owner struct{ namespace, kind, name string }
+
+	seen := map[owner]bool{}
+
+	for i := range pods.pods {
+		ref := metav1.GetControllerOf(&pods.pods[i])
+		if ref == nil {
+			continue
+		}
+
+		key := owner{pods.pods[i].Namespace, ref.Kind, ref.Name}
+		if seen[key] {
+			continue
+		}
+
+		seen[key] = true
+
+		workload, ok, err := d.workloadOf(ctx, key.namespace, ref)
+		if err != nil {
+			return nil, err
+		}
+
+		if ok && !slices.ContainsFunc(pods.Workloads, workload.Is) {
+			pods.Workloads = append(pods.Workloads, workload)
+		}
+	}
+
+	return pods, nil
+}
+
+// Evict asks once to evict each of the pods, and returns how many were on the
+// node when they were looked at, including those shutting down. Evictions a
+// PodDisruptionBudget refuses are asked again at the next look.
+func (d *Drainer) Evict(ctx context.Context, pods *Pods) (int, error) {
+	if pods.Refused != nil {
+		return 0, pods.Refused
+	}
+
+	h := d.helper(ctx, pods.opts, false)
+
+	for _, pod := range pods.pods {
 		if pod.DeletionTimestamp != nil {
 			continue
 		}
@@ -121,45 +187,7 @@ func (d *Drainer) Evict(ctx context.Context, node string, opts Options) (int, er
 		}
 	}
 
-	return len(pods), nil
-}
-
-// Workloads returns the Deployments, StatefulSets, and ReplicaSets whose pods
-// a drain of the node would move, with how many of their pods are available
-// now. Pods of other controllers aren't tracked, nor are pods the drain rules
-// refuse to move: those stop the drain itself.
-func (d *Drainer) Workloads(ctx context.Context, node string, opts Options) ([]Workload, error) {
-	list, errs := d.helper(ctx, opts, true).GetPodsForDeletion(node)
-	if list == nil {
-		return nil, errors.Join(errs...)
-	}
-
-	var workloads []Workload
-
-	seen := map[Workload]bool{}
-
-	for _, pod := range list.Pods() {
-		owner := metav1.GetControllerOf(&pod)
-		if owner == nil {
-			continue
-		}
-
-		workload, ok, err := d.workloadOf(ctx, pod.Namespace, owner)
-		if err != nil {
-			return nil, err
-		}
-
-		key := Workload{Kind: workload.Kind, Namespace: workload.Namespace, Name: workload.Name}
-		if !ok || seen[key] {
-			continue
-		}
-
-		seen[key] = true
-
-		workloads = append(workloads, workload)
-	}
-
-	return workloads, nil
+	return len(pods.pods), nil
 }
 
 // workloadOf returns the workload a pod's controller belongs to: a

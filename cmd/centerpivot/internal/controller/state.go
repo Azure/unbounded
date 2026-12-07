@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"time"
 
 	"k8s.io/apimachinery/pkg/types"
@@ -125,6 +126,22 @@ func StateOf(machine *unboundedv1alpha3.Machine) State {
 	}
 
 	return state
+}
+
+// recordWorkloads adds the workloads not recorded yet, and reports whether it
+// added any. A workload already recorded keeps its first availability, from
+// before any of its pods moved.
+func (s *State) recordWorkloads(workloads []drain.Workload) bool {
+	added := false
+
+	for _, workload := range workloads {
+		if !slices.ContainsFunc(s.Workloads, workload.Is) {
+			s.Workloads = append(s.Workloads, workload)
+			added = true
+		}
+	}
+
+	return added
 }
 
 // UsesSlot reports whether the node uses one of its Site's update slots: while
