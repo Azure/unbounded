@@ -13,6 +13,7 @@ import (
 
 	unboundedv1alpha3 "github.com/Azure/unbounded/api/machina/v1alpha3"
 	"github.com/Azure/unbounded/cmd/centerpivot/internal/controller"
+	"github.com/Azure/unbounded/cmd/centerpivot/internal/drain"
 )
 
 // TestHoldOfAgreesWithTheController checks HoldOf against the state the
@@ -52,6 +53,14 @@ func TestHoldOfAgreesWithTheController(t *testing.T) {
 			})},
 			wantHeld: true,
 			want:     Hold{Reason: "the agent didn't answer", EndingGrant: true},
+		},
+		{
+			name: "held, while the workloads it moved recover",
+			annotations: map[string]string{StateAnnotation: marshal(controller.State{
+				Phase: controller.PhaseHeld, Reason: "finalizing failed", Workloads: []drain.Workload{{Kind: "Deployment", Name: "web"}},
+			})},
+			wantHeld: true,
+			want:     Hold{Reason: "finalizing failed", Recovering: true},
 		},
 		{
 			name: "holding its app",

@@ -152,7 +152,15 @@ func TestPlanReportsHolds(t *testing.T) {
 			state:     `{"phase":"Held","endGrant":{"server":"https://nebraska.example.com/v1/update"},"reason":"3 attempts failed"}`,
 			site:      "edge",
 			wantReady: true,
-			want:      []string{"Machine acl-1 isn't updated", "still being ended; once it is, remove"},
+			want:      []string{"Machine acl-1 isn't updated", "Once its Nebraska grant is ended, remove"},
+		},
+		{
+			name: "a hold whose grant is ended while its workloads recover",
+			state: `{"phase":"Held","endGrant":{"server":"https://nebraska.example.com/v1/update"},` +
+				`"workloads":[{"kind":"Deployment","namespace":"apps","name":"web","available":3}],"reason":"finalizing failed"}`,
+			site:      "edge",
+			wantReady: true,
+			want:      []string{"Once its Nebraska grant is ended and the workloads it moved recover, remove"},
 		},
 		{
 			name:      "a state that can't be read",

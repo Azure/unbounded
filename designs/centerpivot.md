@@ -474,9 +474,10 @@ service's next attempt uses new request IDs. It doesn't retry by itself: a
 node hold needs a person to fix what kept the update from running, and after a
 fallback, Nebraska may already list the update as finished and would offer the
 same version again. The state also records a grant the service is still
-ending, until Nebraska acknowledges it, so a hold cleared before then leaves
-that grant to time out; `CenterPivotReady` says when a held node's grant is
-still being ended. Only the service may set or change `state`; anyone else may
+ending, until Nebraska acknowledges it, and workloads the drain moved that
+haven't recovered. A hold cleared before then leaves that grant to time out,
+and gives the node's slot back before those workloads recover;
+`CenterPivotReady` says what a held node is still waiting for. Only the service may set or change `state`; anyone else may
 only remove it.
 
 The agent reports a failed boot to Nebraska itself, so Nebraska's own safe

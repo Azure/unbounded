@@ -204,10 +204,22 @@ func heldResult(ctx context.Context, env *component.Env, sites []unboundedv1alph
 
 	first := holds[0]
 
-	clearHold := fmt.Sprintf("Remove its %s annotation to clear the hold", operatorapi.StateAnnotation)
+	// Clearing the hold forgets the rest of the state: a grant still to end,
+	// which Nebraska then times out, and workloads still recovering, whose
+	// slot it gives back early.
+	var waiting []string
 	if first.EndingGrant {
-		clearHold = fmt.Sprintf("Its Nebraska grant is still being ended; once it is, remove its %s annotation to clear the hold",
-			operatorapi.StateAnnotation)
+		waiting = append(waiting, "its Nebraska grant is ended")
+	}
+
+	if first.Recovering {
+		waiting = append(waiting, "the workloads it moved recover")
+	}
+
+	clearHold := fmt.Sprintf("Remove its %s annotation to clear the hold", operatorapi.StateAnnotation)
+	if len(waiting) > 0 {
+		clearHold = fmt.Sprintf("Once %s, remove its %s annotation to clear the hold",
+			strings.Join(waiting, " and "), operatorapi.StateAnnotation)
 	}
 
 	if first.App != "" {
@@ -290,7 +302,7 @@ func heldChanged() predicate.Predicate {
 			return ""
 		}
 
-		return fmt.Sprintf("held: %s: %t: %s", h.App, h.EndingGrant, h.Reason)
+		return fmt.Sprintf("held: %s: %t: %t: %s", h.App, h.EndingGrant, h.Recovering, h.Reason)
 	}
 
 	return predicate.Funcs{

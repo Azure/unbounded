@@ -43,6 +43,10 @@ type Hold struct {
 	// it. Clearing the hold before then forgets the grant, which Nebraska
 	// then counts as timed out.
 	EndingGrant bool
+	// Recovering is set while the workloads the node's drain moved haven't
+	// recovered, which the state records too. Until then the node keeps its
+	// Site's update slot; clearing the hold before then gives it back early.
+	Recovering bool
 }
 
 // HoldOf returns the hold in a Machine's annotations, and whether the node is
@@ -54,16 +58,22 @@ func HoldOf(annotations map[string]string) (Hold, bool) {
 	}
 
 	var state struct {
-		Phase    string          `json:"phase"`
-		Reason   string          `json:"reason"`
-		HeldApp  string          `json:"heldApp"`
-		EndGrant json.RawMessage `json:"endGrant"`
+		Phase     string          `json:"phase"`
+		Reason    string          `json:"reason"`
+		HeldApp   string          `json:"heldApp"`
+		EndGrant  json.RawMessage `json:"endGrant"`
+		Workloads []any           `json:"workloads"`
 	}
 	if err := json.Unmarshal([]byte(value), &state); err != nil || state.Phase == "" {
 		return Hold{Reason: "its state can't be read"}, true
 	}
 
-	hold := Hold{Reason: state.Reason, App: state.HeldApp, EndingGrant: len(state.EndGrant) > 0 && string(state.EndGrant) != "null"}
+	hold := Hold{
+		Reason:      state.Reason,
+		App:         state.HeldApp,
+		EndingGrant: len(state.EndGrant) > 0 && string(state.EndGrant) != "null",
+		Recovering:  len(state.Workloads) > 0,
+	}
 
 	return hold, state.Phase == "Held"
 }
