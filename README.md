@@ -51,7 +51,7 @@ For a deeper dive, see the [Project Overview](https://unbounded-cloud.io/concept
 
 | Component | Description | Details |
 |-----------|-------------|---------|
-| **[unbounded-agent](https://unbounded-cloud.io/guides/agent/)** | Single binary delivered to hosts to bootstrap them as Kubernetes worker nodes using `systemd-nspawn`. | [Agent Guide](https://unbounded-cloud.io/guides/agent/) |
+| **[unbounded-agent](https://unbounded-cloud.io/guides/agent/)** | Single binary delivered to hosts to bootstrap them as Kubernetes worker nodes. The node stack runs on the host, in a `systemd-nspawn` machine, or in a container. | [Agent Guide](https://unbounded-cloud.io/guides/agent/) |
 | **[machina](https://unbounded-cloud.io/guides/ssh/)** | Kubernetes controller that provisions remote Linux machines over SSH. | [SSH Guide](https://unbounded-cloud.io/guides/ssh/), [CRD Reference](https://unbounded-cloud.io/reference/machina-crd/) |
 | **[metalman](https://unbounded-cloud.io/guides/pxe/)** | Controller for PXE-booting bare-metal servers with DHCP, TFTP, HTTP, Redfish BMC, and TPM 2.0. | [PXE Guide](https://unbounded-cloud.io/guides/pxe/), [Bare Metal Concepts](https://unbounded-cloud.io/concepts/bare-metal/) |
 | **[unbounded-net](https://unbounded-cloud.io/concepts/networking/)** | CNI plugin and multi-site networking system maintained in this repository for cross-site pod connectivity. | [Networking Concepts](https://unbounded-cloud.io/concepts/networking/) |
@@ -184,19 +184,32 @@ Project direction and stewardship are documented in the [roadmap](ROADMAP.md),
 ## Repository Structure
 
 ```
-api/          API definitions for custom resources
-bin/          Generated binary artifacts
-cmd/
-  agent/      unbounded-agent sources
-  inventory/  Inventory controller sources
-  kubectl-unbounded/  kubectl plugin sources
-  machina/    machina controller sources
-  metalman/   metalman controller sources
-deploy/       Kubernetes manifests for deployment
-docs/         Documentation site (Hugo)
-hack/         Development tools and scripts
-images/       OCI image definitions (Containerfiles)
-internal/     Shared internal packages
+api/                             API definitions for custom resources
+bin/                             Generated binary artifacts
+cmd/                             One directory per component
+  agent/                         unbounded-agent: turns a host into a worker node
+  agent-artifacts-builder/       Offline bootstrap bundles for the agent
+  azure-machine-ops-controller/  Machine operations for Azure virtual machines
+  gantry/                        In-cluster container image distribution
+  inventory/                     Hardware inventory for bare-metal nodes
+  kubectl-unbounded/             kubectl plugin
+  machina/                       Provisions machines over SSH
+  metalman/                      PXE boot and BMC control for bare-metal machines
+  net/                           unbounded-net multi-site networking
+  orca/                          Origin cache with an S3-compatible API
+  racer/                         Node-local read-through cache (Rust)
+  racer-loadgen/                 Load generator for Racer and Gantry
+  racer-object/                  S3 and Azure Blob APIs over Racer (Rust)
+  token-refresher/               Keeps Site bootstrap tokens valid
+  unbounded-operator/            Installs and runs the components for each Site
+deploy/                          Kubernetes manifests for deployment
+docs/                            Documentation site (Hugo)
+e2e/                             End-to-end suites that span components
+hack/                            Development tools and scripts
+images/                          OCI image definitions (Containerfiles)
+internal/                        Shared code that no single component owns
+pkg/                             Public Go libraries: agent, machineops and racersdk
+plugins/                         Integrations built as separate Go modules, such as Karpenter
 ```
 
 ## Building from Source
