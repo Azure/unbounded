@@ -38,7 +38,7 @@ pub struct Metrics {
     memory: Arc<MemoryShards>,
     cache_disks: crate::telemetry::primitives::SnapshotShards<Vec<CacheDiskUsage>>,
 
-    /// GPU, cuFile, and GPU landing sources, shared by every worker.
+    /// GPU sources, shared by every worker.
     gpu: Arc<crate::gpu_telemetry::GpuTelemetry>,
 
     /// This worker's handle on the prefetch registry.
@@ -341,7 +341,6 @@ metrics! { Event, EVENTS, EVENT_COUNT;
             Self::RdmaPrefetchFailed => "racer_rdma_prefetch_failures_total",
             Self::RdmaPagesReceived => "racer_rdma_pages_received_total",
             Self::RdmaReceivedBytes => "racer_rdma_received_bytes_total",
-            Self::RdmaPagesLanded => "racer_rdma_pages_landed_total",
             Self::RdmaHttpFallback => "racer_rdma_http_fallback_total",
             Self::RdmaFallbackNoLink => "racer_rdma_fallback_no_link_total",
             Self::RdmaFallbackGrant => "racer_rdma_fallback_grant_total",
@@ -427,8 +426,6 @@ metrics! { Event, EVENTS, EVENT_COUNT;
             Self::FillTagCheckCount => "racer_fill_tag_check_nanoseconds_count",
             Self::FillTagCheckNs => "racer_fill_tag_check_nanoseconds_sum",
             Self::DiagnosticHardware => "racer_diagnostic_hardware_total",
-            Self::GpuDirectDiskRead => "racer_gpu_direct_disk_reads_total",
-            Self::GpuDirectDiskReadBytes => "racer_gpu_direct_disk_read_bytes_total",
             Self::SuccessorHint => "racer_successor_hints_total",
             Self::SuccessorDeferral => "racer_successor_deferrals_total",
             Self::CopyJoinDeclined => "racer_copy_join_declined_total",
@@ -440,7 +437,6 @@ metrics! { Event, EVENTS, EVENT_COUNT;
             Self::SilencePingSent => "racer_silence_pings_sent_total",
             Self::SilencePingAnswered => "racer_silence_pings_answered_total",
             Self::SilencePeerSilent => "racer_silence_peers_silent_total",
-            Self::GpuDirectJoined => "racer_gpu_direct_joined_total",
             Self::PassthroughLocalOrigin => "racer_passthrough_local_origin_fills_total",
             Self::AheadPlaintextDeferred => "racer_ahead_plaintext_deferred_total",
             Self::HostReadDirectDecrypt => "racer_host_read_direct_decrypt_pages_total",

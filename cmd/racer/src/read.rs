@@ -35,7 +35,6 @@ pub mod candidates;
 pub mod dispatch;
 pub mod fill;
 pub mod flight;
-pub(crate) mod gpu_copies;
 pub mod metadata;
 pub mod range_stream;
 pub mod sealed;
@@ -120,12 +119,6 @@ impl Coordinator {
     #[cfg(test)]
     pub(crate) fn streams(&self) -> &Rc<RangeStreams> {
         &self.streams
-    }
-
-    /// In-flight GPU fetches and requests joined to them, for tests.
-    #[cfg(test)]
-    pub(crate) fn gpu_flights(&self) -> (usize, usize) {
-        self.fill.gpu_copies.flights()
     }
 
     /// Assemble worker-local services without transferring their reactor ownership.

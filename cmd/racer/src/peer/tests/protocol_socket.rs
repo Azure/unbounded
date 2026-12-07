@@ -1520,16 +1520,13 @@ fn real_http_ciphertext_fragmentation_pool_reuse_and_truncation() {
                     None,
                     Rc::new(std::cell::Cell::new(false)),
                     None,
-                    None,
                     &scope,
                 )
                 .await;
             if attempt == 2 {
                 assert!(result.is_err());
             } else {
-                let transport::RelayResponse::Complete(response) = result.unwrap() else {
-                    panic!("requester must receive a complete HTTP body")
-                };
+                let transport::RelayResponse::Complete(response) = result.unwrap();
                 match response.response {
                     PeerResponse::Page { ciphertext, .. } => {
                         assert_eq!(ciphertext.bytes(), expected)

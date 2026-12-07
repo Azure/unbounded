@@ -22,7 +22,6 @@ pub(super) const MAX_ENTRIES: u64 = 1_048_576;
 pub(super) const RECORD_BYTES: u64 =
     crate::model::PAGE_BYTES + 16 + crate::store::MAX_HEADER_BYTES as u64;
 pub(super) const DUPLICATE_BYTES: u64 = crate::read::candidates::DUPLICATE_BYTES as u64;
-const GPU_UNIT: u64 = super::GPU_STAGING_UNIT;
 
 const fn uint(min: u64, max: u64, unit: Unit) -> Kind {
     Kind::Unsigned {
@@ -86,6 +85,10 @@ const fn control(mut v: Var) -> Var {
 /// starting, and the operator drops them.
 pub(super) const RETIRED: &[&str] = &[
     "RACER_SHARES",
+    "RACER_GPU_STAGING_BYTES",
+    "RACER_GPU_LANDING_BYTES",
+    "RACER_GPU_PCI_P2PDMA",
+    "RACER_GPU_PEER",
     "RACER_RDMA_BREAKER",
     "RACER_RDMA_BREAKER_COOLDOWN_MS",
     "RACER_RDMA_BREAKER_MAX_COOLDOWN_MS",
@@ -277,40 +280,6 @@ pub static TABLE: &[Var] = &[
         text(TextKind::Path),
         Value("/var/lib/racer/identity/private"),
         "Node-private persistent keys. Must not overlap any other configured path.",
-    ),
-    var(
-        "RACER_GPU_STAGING_BYTES",
-        Kind::Unsigned {
-            min: GPU_UNIT,
-            max: u64::MAX,
-            step: GPU_UNIT,
-            unit: BYTES,
-        },
-        Value("268435456"),
-        "Ciphertext staging memory per GPU. Below about 34 MiB the GPU does not decrypt and the CPU does.",
-    ),
-    var(
-        "RACER_GPU_LANDING_BYTES",
-        Kind::Unsigned {
-            min: 0,
-            max: u64::MAX,
-            step: GPU_UNIT,
-            unit: BYTES,
-        },
-        Value("268435456"),
-        "GPU memory per GPU that peers' NICs write GPU-read pages into over RDMA; `0` turns landing off.",
-    ),
-    var(
-        "RACER_GPU_PCI_P2PDMA",
-        Kind::Enum(&["auto", "true", "false"]),
-        Value("auto"),
-        "`true` asks cuFile to read local NVMe into GPU memory over PCI P2PDMA instead of `nvidia-fs`; `auto` does so when `RACER_DEVICE_DIRECTORY` has no `nvidia-fs*` device. Needs cuFile 1.13 (CUDA 12.8) or later.",
-    ),
-    var(
-        "RACER_GPU_PEER",
-        Kind::Enum(&["auto", "off"]),
-        Value("auto"),
-        "`auto` lets one GPU copy another GPU's encrypted page over NVLink or PCIe peer-to-peer where the driver allows it; `off` moves such pages through host memory.",
     ),
     var(
         "RACER_SLAB_DIRECTORY",

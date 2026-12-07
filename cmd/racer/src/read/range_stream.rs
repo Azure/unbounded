@@ -495,7 +495,8 @@ enum Io {
     Probe(Operation<'static, Option<PageResult>>),
     /// A direct fill through the owning worker.
     Fetch(Operation<'static, PageResult>),
-    /// A direct fill in sealed mode, which may return ciphertext for the GPU.
+    /// A direct fill in sealed mode, which may return ciphertext for the
+    /// host-read sink.
     FetchSealed(Operation<'static, Fetched>),
     /// A provider selection; its page arrives through the scheduler's fan-out.
     Select(Operation<'static, PageResult>),
@@ -607,7 +608,8 @@ pub struct RangeStream {
     /// Failures without a core error, by page: the core sees them as `Internal`.
     failures: BTreeMap<u64, Error>,
 
-    /// Set for direct GPU reads: misses are fetched sealed for this GPU.
+    /// Set for host reads into a mapped file: misses are fetched sealed for
+    /// the CPU to decrypt into the mapping.
     sealed: Option<SealedTarget>,
 
     terminated: bool,
@@ -736,7 +738,7 @@ impl RangeStream {
     }
 
     /// Fetch pages that are not verified plaintext in memory as sealed pages
-    /// for `target`'s GPU. Call before the first delivery.
+    /// for `target`'s host-read destination. Call before the first delivery.
     pub(crate) fn set_sealed(&mut self, target: SealedTarget) -> Result<()> {
         if self.terminated
             || self
@@ -765,7 +767,7 @@ impl RangeStream {
             .get_or_insert_with(|| win::ReadWindow::new(config))
     }
 
-    /// Tell a sealed page's owner what the GPU decided.
+    /// Tell a sealed page's owner what the CPU decrypt decided.
     pub(crate) fn report_sealed(&self, report: SealedReport, passed: bool) {
         self.directory
             .report_sealed(&self.drivers, report, passed, &self.scope);
@@ -950,8 +952,8 @@ impl RangeStream {
     }
 
     /// Probe a page entering the window. A sealed read probes live plaintext
-    /// only: cached or disk ciphertext is then fetched sealed, so the GPU
-    /// rather than the CPU decrypts it.
+    /// only: cached or disk ciphertext is then fetched sealed for the
+    /// host-read sink's CPU decrypt.
     fn start_probe(
         &mut self,
         number: PageNumber,
@@ -983,7 +985,7 @@ impl RangeStream {
         // NUMA node when a page is resident there, else on this worker's
         // node, so the owning worker should land the page (and its fused
         // store) on that node.
-        if let Some(target) = self.sealed.as_ref().filter(|t| t.helper.is_none()) {
+        if let Some(target) = self.sealed.as_ref() {
             child_scope.holds_receive = true;
             child_scope.reader_numa = target.destination_node(&self.range, number).or_else(|| {
                 crate::affinity::current_numa_node().and_then(|n| u16::try_from(n).ok())
@@ -1289,7 +1291,7 @@ impl RangeStream {
             match self.next_direct().await? {
                 None => Ok(None),
                 Some(DirectItem::Plaintext(reader)) => Ok(Some(reader)),
-                // Only direct GPU reads set a sealed target.
+                // Only a host-read sealed target gets sealed pages.
                 Some(DirectItem::Sealed(..)) => {
                     self.terminate();
                     Err(Error::Internal)
@@ -1823,9 +1825,7 @@ pub(super) mod tests {
                     .unwrap();
             let mut stream = f.open(&metadata, range, scope);
             assert_eq!(stream.direct_ahead(), DIRECT_AHEAD);
-            stream
-                .set_sealed(SealedTarget::gpu(crate::gpu::testing::helper(&[None]), 0))
-                .unwrap();
+            stream.set_sealed(SealedTarget::host()).unwrap();
             assert_eq!(stream.direct_ahead(), sealed, "window {window}");
         }
     }
@@ -2351,7 +2351,7 @@ pub(super) mod tests {
         stream.budget = budget;
         stream
     }
-    /// Sealed (GPU) fills retry `Overloaded` and `Unavailable` like plaintext fills instead of
+    /// Sealed fills retry `Overloaded` and `Unavailable` like plaintext fills instead of
     /// ending the read on the first transient failure; only `Unavailable` is capped.
     #[test]
     fn transient_sealed_fill_failures_are_refetched_until_retries_run_out() {

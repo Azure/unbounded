@@ -713,11 +713,6 @@ impl ReadWorker {
             .map(|entry| entry.location)
     }
 
-    /// The slab file backing this worker's disk.
-    pub fn slab_path(&self) -> std::path::PathBuf {
-        Self::disk_root(&self.origin).join("slabs/worker-0-slab-0.dat")
-    }
-
     /// The origin's directory by its real path. The slab refuses to open
     /// through the `/proc` symlink that `root` is.
     fn disk_root(origin: &AdapterOrigin) -> std::path::PathBuf {

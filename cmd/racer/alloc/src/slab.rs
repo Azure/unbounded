@@ -569,7 +569,7 @@ impl<C: Charge> Slab<C> {
     /// physical byte range on it, without submitting I/O or checking a buffer.
     /// File backings return the logical extent unchanged; device backings add
     /// the segment's placement offset. Callers that bypass io_uring (for
-    /// example cuFile) must keep the lease alive for the whole transfer, as
+    /// example a direct transfer) must keep the lease alive for the whole transfer, as
     /// the leased generation is what keeps the bytes from being recycled.
     pub fn locate(&self, extent: Extent, lease: &SegmentLease) -> Result<(Rc<Descriptor>, Extent)> {
         self.locate_checked(extent, lease, |_, _| Ok(()))

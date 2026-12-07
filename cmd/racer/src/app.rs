@@ -1092,9 +1092,6 @@ pub struct WorkerApplication {
     /// What reactivation after a device loss last waited for, as logged, so
     /// each change logs once.
     rdma_waiting: Option<String>,
-    /// The native task attaches GPU landings, not activates.
-    attaching_landings: bool,
-
     /// Since when, and as which names per lost device, sysfs has shown the
     /// lost devices back unchanged (see `RAIL_SETTLE`).
     rdma_settle: Option<(std::time::Instant, Vec<Vec<String>>)>,
@@ -1804,7 +1801,6 @@ impl WorkerApplication {
             rdma_losses_seen: 0,
             rdma_lost: None,
             rdma_waiting: None,
-            attaching_landings: false,
             rdma_settle: None,
             rdma_attempts: 0,
             rail_settle: native::RAIL_SETTLE,
@@ -4200,40 +4196,24 @@ impl WorkerPressure {
 /// - `false`: off; nothing GPU-related runs.
 /// - `true`: an explicit request. Start the helper now and fail startup when
 ///   no GPU is usable.
-/// - `auto` with `cuda`: touch no GPU now. The helper (driver load, cuInit,
-///   contexts, decrypt probe, cuFile open) starts on the first `gpu-read`
-///   request head, once per process; if that start fails or finds no usable
-///   GPU, GPU mode stays off (501) and is never retried.
+/// - `auto` with `cuda`: touch no GPU now. The helper (driver load and
+///   contexts) starts on the first `gpu-read` request head, once per process;
+///   if that start fails or finds no usable GPU, GPU mode stays off (501) and
+///   is never retried.
 /// - `auto` without `cuda`: off, logged as `reason=not-built`.
-///
-/// Once a helper exists, metrics report it and, with RDMA on (`links`),
-/// peers' NICs may write `gpu-read` pages into GPU landing buffers
-/// (GPUDirect RDMA): activation registers them per rail, and rails already
-/// active when a lazy start finishes get them on the owner worker's next
-/// turn.
 pub(crate) fn gpu_slot(
     config: &Config,
     built: bool,
     telemetry: Arc<crate::gpu_telemetry::GpuTelemetry>,
-    links: Option<Arc<crate::rdma::LinkNode>>,
+    _links: Option<Arc<crate::rdma::LinkNode>>,
     loader: crate::gpu::Loader,
 ) -> Result<Arc<crate::gpu_slot::GpuSlot>> {
     use crate::config::GpuMode;
-    let landing_bytes = config.gpu_landing_bytes;
     let on_start = move |gpu: &Arc<crate::gpu::GpuHelper>| {
         telemetry.attach_helper(gpu.clone());
-        if let Some(links) = links {
-            links.set_gpu_landing(gpu.clone(), landing_bytes);
-            telemetry.attach_landing(links.gpu_landing().clone());
-        }
     };
     let mode = config.enable_gpu;
-    let options = crate::gpu::GpuOptions {
-        staging_bytes: config.gpu_staging_bytes,
-        pci_p2pdma: crate::gpu::pci_p2pdma(config.gpu_pci_p2pdma, &config.device_directory),
-        peer: config.gpu_peer,
-        ..crate::gpu::GpuOptions::default()
-    };
+    let options = crate::gpu::GpuOptions::default();
     if mode == GpuMode::Auto && built {
         eprintln!("racer: stage=gpu state=standby start=first-gpu-read");
         return Ok(Arc::new(crate::gpu_slot::GpuSlot::lazy(

@@ -301,13 +301,12 @@ impl WorkerApplication {
             // An activation that selected no rail is a failure too: counted,
             // logged, and retried, never a silent idle round.
             let result = match result {
-                Ok(rails) if rails.is_empty() && !self.attaching_landings => {
+                Ok(rails) if rails.is_empty() => {
                     eprintln!("racer: stage=rdma-activation step=settle reason=no_rail_selected");
                     Err(Error::Unavailable)
                 }
                 result => result,
             };
-            self.attaching_landings = false;
             match &result {
                 Err(error) => {
                     links.close();
@@ -363,23 +362,6 @@ impl WorkerApplication {
                 links.grant_waiters() as u64,
             );
             links.sync_link_metrics();
-        }
-        // The GPU helper started lazily after these rails activated: attach
-        // its landing buffers to them now. Only the owner registers memory.
-        if self.native_owner()
-            && self.native_task.is_none()
-            && !self.actual_rails.is_empty()
-            && links.node().take_landing_pending()
-        {
-            let rails = self.actual_rails.clone();
-            self.attaching_landings = true;
-            let turn = scope(&self.ctx().clock, Duration::from_secs(5))?;
-            self.native_task = Some(Box::pin(async move {
-                links.attach_landings(&rails, &turn).await;
-                Ok(rails)
-            }));
-            cx.waker().wake_by_ref();
-            return Ok(());
         }
         if !self.native_owner()
             || self.native_task.is_some()
@@ -3326,7 +3308,7 @@ mod tests {
 
     #[cfg(feature = "rdma")]
     #[test]
-    #[ignore = "requires actual ABI v10 libibverbs adapter and zero usable type-2B ports"]
+    #[ignore = "requires actual ABI v11 libibverbs adapter and zero usable type-2B ports"]
     fn configured_native_no_device_activation_keeps_http_available() {
         // Enforce the environment before testing app fallback; missing libraries
         // or a hardware-capable host must not masquerade as no-device coverage.
@@ -3342,7 +3324,7 @@ mod tests {
             let abi: unsafe extern "C" fn() -> u32 = std::mem::transmute(abi);
             let discover: unsafe extern "C" fn(*mut libc::c_void, u32) -> libc::c_int =
                 std::mem::transmute(discover);
-            assert_eq!(abi(), 10, "native adapter ABI");
+            assert_eq!(abi(), 11, "native adapter ABI");
             assert_eq!(
                 discover(std::ptr::null_mut(), 0),
                 0,

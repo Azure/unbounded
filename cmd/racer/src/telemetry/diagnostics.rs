@@ -1975,8 +1975,8 @@ mod tests {
                 max_caches - 1,
                 "a".repeat(249)
             )));
-            assert!(text.contains("racer_gpu_cufile_enabled "));
-            assert!(text.contains("racer_gpu_staging_slots_free{ordinal=\"1\"}"));
+            assert!(text.contains("racer_gpu_read_pages_total "));
+            assert!(text.contains("racer_gpu_executor_queued{ordinal=\"1\"}"));
             assert!(
                 text.contains("racer_prefetch_demand_wait_seconds_count{priority=\"high\"} 1\n")
             );

@@ -9,7 +9,6 @@ use crate::model::AttemptId;
 use crate::model::MetadataSelector;
 use crate::model::ObjectId;
 use crate::model::PageNumber;
-use crate::peer::Delivered;
 use crate::peer::Requester;
 use crate::peer::forwarding::VerifiedResponse;
 use crate::peer::protocol::FetchMode;
@@ -2046,69 +2045,23 @@ impl CandidatePolicy {
         trail: Option<(&mut CandidateTrail, u8)>,
         exchanged: &mut Exchanged,
     ) -> Result<VerifiedResponse> {
-        match self
-            .request_delivered(
-                membership,
-                destination,
-                context,
-                operation,
-                mode,
-                scope,
-                budget,
-                remaining_opportunities,
-                request_mode,
-                trail,
-                None,
-                exchanged,
-            )
-            .await?
-        {
-            Delivered::Response(response) => Ok(response),
-            Delivered::Landed(_) => Err(Error::Internal),
-        }
-    }
-
-    /// One CopyOnly page request for a `gpu-read` on GPU `ordinal`: the page
-    /// may land in a GPU landing buffer (see [`Requester::request_landing`]).
-    /// The caller sends it to one provider only.
-    #[allow(clippy::too_many_arguments)] // Same route inputs as a plain request.
-    pub(crate) async fn request_landing(
-        &self,
-        membership: &std::sync::Arc<crate::topology::Membership>,
-        destination: &NodeId,
-        context: &OriginContext,
-        page: &crate::model::PageId,
-        scope: &RequestScope,
-        budget: &mut AcquisitionBudget,
-        ordinal: i32,
-    ) -> Result<Delivered> {
-        let operation = PeerOperation::Page {
-            page: page.clone(),
-            mode: FetchMode::CopyOnly,
-        };
         self.request_delivered(
             membership,
             destination,
             context,
-            &operation,
-            FetchMode::CopyOnly,
+            operation,
+            mode,
             scope,
             budget,
-            2,
-            RequestMode::SharedRoute,
-            None,
-            Some(ordinal),
-            &mut Exchanged::default(),
+            remaining_opportunities,
+            request_mode,
+            trail,
+            exchanged,
         )
         .await
     }
 
-    /// Whether this node can land peer pages on GPU `ordinal`.
-    pub(crate) fn landing_ready(&self, ordinal: i32) -> bool {
-        self.peers.landing_ready(ordinal)
-    }
-
-    /// Request a peer copy, optionally into a GPU landing buffer.
+    /// Request a peer copy.
     #[allow(clippy::too_many_arguments)] // Keep the optional borrowed trace separate from route state.
     async fn request_delivered(
         &self,
@@ -2122,9 +2075,8 @@ impl CandidatePolicy {
         remaining_opportunities: u32,
         request_mode: RequestMode,
         trail: Option<(&mut CandidateTrail, u8)>,
-        landing: Option<i32>,
         exchanged: &mut Exchanged,
-    ) -> Result<Delivered> {
+    ) -> Result<VerifiedResponse> {
         *exchanged = Exchanged::default();
         let mut remote = [b'?'; 36];
         if trail.is_some() && racer_crypto::identity::canonical_uuid(&destination.0) {
@@ -2231,19 +2183,14 @@ impl CandidatePolicy {
                 },
             };
             let registration = scope.cancellation.subscribe()?;
-            let mut exchange: Operation<'_, Delivered> = if let Some(ordinal) = landing {
-                self.peers
-                    .request_landing(request, membership.clone(), ordinal, &attempt_scope)
-            } else {
-                let exchange = if matches!(request_mode, RequestMode::DirectHedge) {
+            let mut exchange: Operation<'_, VerifiedResponse> =
+                if matches!(request_mode, RequestMode::DirectHedge) {
                     self.peers
                         .request_direct(request, membership.clone(), &attempt_scope)
                 } else {
                     self.peers
                         .request(request, membership.clone(), &attempt_scope)
                 };
-                Box::pin(async move { exchange.await.map(Delivered::Response) })
-            };
             let mut stopped = None;
             facts.site = CandidateSite::Exchange;
             exchanged.sent = true;
@@ -2264,8 +2211,7 @@ impl CandidatePolicy {
             .await;
             facts.raw = Some(match &response {
                 Err(error) => CandidateOutcome::Error(*error),
-                Ok(Delivered::Landed(_)) => CandidateOutcome::Success,
-                Ok(Delivered::Response(response)) => match response.response() {
+                Ok(response) => match response.response() {
                     PeerResponse::Miss => CandidateOutcome::Miss,
                     response => match super::response_error(response) {
                         Some(error) => CandidateOutcome::ResponseError(error),
@@ -2283,8 +2229,7 @@ impl CandidatePolicy {
                             links: budget.remaining_links(),
                         }),
                 ),
-                Ok(Delivered::Landed(_)) => {}
-                Ok(Delivered::Response(response)) => {
+                Ok(response) => {
                     let error = match response.response() {
                         PeerResponse::Miss => None,
                         response => match super::response_error(response) {
@@ -2314,7 +2259,7 @@ impl CandidatePolicy {
             // A verified `StaleMembership` comes from a node that could not resolve this request's
             // membership, so the remote credits it carried were never used: return them, and the
             // links past the hops that carried it to that node.
-            if let Ok(Delivered::Response(response)) = &response
+            if let Ok(response) = &response
                 && matches!(response.response(), PeerResponse::StaleMembership)
             {
                 budget.refund_remote(attempts)?;

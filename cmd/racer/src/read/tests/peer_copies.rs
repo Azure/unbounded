@@ -3090,9 +3090,7 @@ fn sealing_registered_ciphertext_releases_the_buffer_before_decrypt_and_persist(
         )
         .unwrap();
     assert_eq!(crate::memory::registered_copy_outs(), copies + 1);
-    let crate::read::sealed::SealedSource::Host(host) = &sealed.source else {
-        panic!("host source");
-    };
+    let crate::read::sealed::SealedSource::Host(host) = &sealed.source;
     assert!(!host.copy.ciphertext.is_registered());
     assert_eq!(host.copy.ciphertext.bytes(), good.ciphertext.bytes());
     crate::rdma::links::tests::pump(&mut w.a.owner, &mut w.b.owner);
@@ -3141,9 +3139,7 @@ fn sealing_registered_ciphertext_for_a_host_sink_detaches_during_decrypt() {
         .unwrap();
     assert_eq!(crate::memory::registered_copy_outs(), copies);
     assert!(sealed.fused_store.is_some());
-    let crate::read::sealed::SealedSource::Host(host) = &sealed.source else {
-        panic!("host source");
-    };
+    let crate::read::sealed::SealedSource::Host(host) = &sealed.source;
     assert!(host.copy.ciphertext.is_registered());
     let length = sealed.plaintext_length() as u64;
     // SAFETY: plain syscalls on a descriptor this test owns.
@@ -3378,9 +3374,7 @@ fn ahead_host_read_page_leaves_its_receive_buffer_when_the_pool_is_low() {
     assert!(sealed.fused_store.is_none());
     assert_eq!(low(&host), 1);
     assert_eq!(crate::memory::registered_copy_outs(), copies + 1);
-    let crate::read::sealed::SealedSource::Host(copy) = &sealed.source else {
-        panic!("host source");
-    };
+    let crate::read::sealed::SealedSource::Host(copy) = &sealed.source;
     assert!(!copy.copy.ciphertext.is_registered());
     let probe = receive(&mut w);
     assert_eq!(
@@ -3545,156 +3539,16 @@ fn host_read_fused_store_refused_by_admission_is_counted() {
     drop(held);
 }
 
-/// GPU landing for `gpu-read` (GPUDirect RDMA) through `Fill::acquire_sealed`.
-mod landing {
+/// Sealed reads for host-read sinks after the GPU sealed-fetch path was
+/// removed. The CPU authenticates and decrypts them into the client mapping.
+mod sealed_passthrough {
     use super::*;
-    use crate::gpu::GpuHelper;
     use crate::read::sealed::Fetched;
-    use crate::read::sealed::SealedSource;
     use crate::read::sealed::SealedTarget;
 
-    struct Landing {
-        f: Fixture,
-        peers: Rc<ScriptedPeers>,
-        ordered: Vec<NodeId>,
-        helper: Arc<GpuHelper>,
-        copy: CiphertextCopy,
-        /// Requests the landing script saw.
-        asked: Rc<Cell<usize>>,
-    }
-
-    /// A non-owner whose first provider may land page 0 on GPU `ordinal`.
-    /// With `lands`, the script answers with the real ciphertext written into
-    /// the landing buffer, as a NIC would; otherwise the request goes to the
-    /// usual peer script.
-    fn landing(env: &racer_io::Env, ordinal: i32, lands: bool) -> Landing {
-        landing_on(env, ordinal, lands.then_some(1))
-    }
-
-    /// Like [`landing`], but only the `call`th landing request (1-based)
-    /// lands; the others go to the usual peer script.
-    fn landing_on(env: &racer_io::Env, ordinal: i32, call: Option<usize>) -> Landing {
-        landing_with(
-            env,
-            ordinal,
-            move |n| call == Some(n),
-            crate::gpu::testing::helper(&[None, None]),
-        )
-    }
-
-    /// Like [`landing`], but every landing request lands.
-    fn landing_every(env: &racer_io::Env, ordinal: i32) -> Landing {
-        landing_with(
-            env,
-            ordinal,
-            |_| true,
-            crate::gpu::testing::helper(&[None, None]),
-        )
-    }
-
-    /// Like [`landing_on`], on the GPUs of `helper`, which has at least two.
-    /// The `n`th landing request (1-based) lands when `lands(n)`.
-    fn landing_with(
-        env: &racer_io::Env,
-        ordinal: i32,
-        lands: impl Fn(usize) -> bool + 'static,
-        helper: Arc<GpuHelper>,
-    ) -> Landing {
-        landing_with_buffer(env, ordinal, 0, lands, helper)
-    }
-
-    /// Like [`landing_with`], with the landing buffer on GPU `buffer`.
-    fn landing_with_buffer(
-        env: &racer_io::Env,
-        ordinal: i32,
-        buffer: i32,
-        lands: impl Fn(usize) -> bool + 'static,
-        helper: Arc<GpuHelper>,
-    ) -> Landing {
-        let mut f = fixture(env);
-        let copy = encrypted_copy(&mut f);
-        let (peers, ordered) = install_peers(env, &mut f, None);
-        let buffer =
-            crate::gpu::testing::landing(&helper, buffer, 2 * crate::gpu::SLOT_BYTES).unwrap();
-        crate::gpu::testing::nic_write(&buffer, 0, copy.ciphertext.bytes());
-        let asked = Rc::new(Cell::new(0));
-        let envelope = copy.ciphertext.envelope().clone();
-        let metadata = copy.metadata.clone();
-        let length = copy.ciphertext.bytes().len() as u64;
-        let seen = asked.clone();
-        let land: crate::peer::ScriptedLanding = Box::new(move |request| {
-            seen.set(seen.get() + 1);
-            let lands = lands(seen.get());
-            assert!(matches!(
-                request.operation,
-                PeerOperation::Page {
-                    mode: FetchMode::CopyOnly,
-                    ..
-                }
-            ));
-            if !lands {
-                return None;
-            }
-            Some(crate::peer::transport::LandedResponse {
-                // The fill path never reads the head: the transport verified it.
-                authentication: crate::peer::forwarding::ForwardedHead {
-                    original: Arc::new(peer_wire::SignedHead {
-                        head: http1::MessageHead {
-                            start: http1::StartLine::Request {
-                                method: "POST".into(),
-                                target: "/test".into(),
-                            },
-                            headers: vec![],
-                        },
-                        signature: vec![],
-                        chain: None,
-                    }),
-                    hops: vec![],
-                },
-                metadata: metadata.clone(),
-                envelope: envelope.clone(),
-                landed: crate::gpu::LandedCiphertext::for_test(&buffer, 0, length),
-            })
-        });
-        let mut dependencies = f.fill.dependencies.clone();
-        dependencies.candidates = Rc::new(CandidatePolicy::new(
-            node(peers.local),
-            Rc::new(Placement::new(16)),
-            Requester::scripted(
-                env.ctx.clock.clone(),
-                peers.clone(),
-                ScriptedPeers::direct_hedge_available,
-                ScriptedPeers::request,
-                ScriptedPeers::request_direct,
-            )
-            .with_scripted_landing(ordinal, land),
-            dependencies.credentials.clone(),
-            Arc::new(crate::control::cell::PublicationCell::new(
-                crate::control::Snapshot::retention(2),
-            )),
-            racer_io::WorkerCtx::host(),
-            f.fill.drivers().clone(),
-        ));
-        f.fill = Fill::new(dependencies);
-        own(&f, false);
-        Landing {
-            f,
-            peers,
-            ordered,
-            helper,
-            copy,
-            asked,
-        }
-    }
-
-    fn acquire_sealed(l: &mut Landing) -> Result<Fetched> {
-        acquire_sealed_on(l, 0)
-    }
-
-    fn acquire_sealed_on(l: &mut Landing, ordinal: i32) -> Result<Fetched> {
-        let target = SealedTarget::gpu(l.helper.clone(), ordinal);
-        let mut budget = AcquisitionBudget::new(l.f.scope.deadline.0, 16, 32);
-        let f = &mut l.f;
+    fn fetch(f: &mut Fixture) -> Result<Fetched> {
+        let target = SealedTarget::host();
+        let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 16, 32);
         drive(
             f.fill.acquire_sealed(
                 f.page.clone(),
@@ -3710,607 +3564,23 @@ mod landing {
         )
     }
 
-    /// Sealed fetches of the page for each GPU in `ordinals`, run together.
-    fn acquire_sealed_together(l: &mut Landing, ordinals: &[i32]) -> Vec<Result<Fetched>> {
-        let f = &mut l.f;
-        let targets: Vec<SealedTarget> = ordinals
-            .iter()
-            .map(|&ordinal| SealedTarget::gpu(l.helper.clone(), ordinal))
-            .collect();
-        let deadline = f.scope.deadline.0;
-        let fill = f.fill.clone();
-        let (page, membership, context, scope) =
-            (f.page.clone(), f.membership.clone(), &f.context, &f.scope);
-        let fetches = targets.iter().map(|target| {
-            let fill = fill.clone();
-            let page = page.clone();
-            let membership = membership.clone();
-            async move {
-                let mut budget = AcquisitionBudget::new(deadline, 16, 32);
-                fill.acquire_sealed(page, membership, context, scope, &mut budget, target)
-                    .await
-            }
-        });
-        drive(
-            futures::future::join_all(fetches),
-            &mut f.engine,
-            &f.crypto,
-            f.fill.drivers(),
-        )
-    }
-
-    /// Ready on the second poll, so a concurrent future runs in between.
-    fn yield_once() -> impl std::future::Future<Output = ()> {
-        let mut yielded = false;
-        std::future::poll_fn(move |cx| {
-            if yielded {
-                std::task::Poll::Ready(())
-            } else {
-                yielded = true;
-                cx.waker().wake_by_ref();
-                std::task::Poll::Pending
-            }
-        })
-    }
-
-    fn sealed(fetched: Result<Fetched>) -> Box<crate::read::sealed::SealedPage> {
-        match fetched {
-            Ok(Fetched::Sealed(sealed)) => sealed,
-            Ok(Fetched::Page(_)) => panic!("expected a sealed page, got plaintext"),
-            Err(error) => panic!("expected a sealed page, got {error:?}"),
-        }
-    }
-
-    fn landed_arc(sealed: &crate::read::sealed::SealedPage) -> Arc<crate::gpu::LandedCiphertext> {
-        match &sealed.source {
-            SealedSource::Landed(landed) => landed.clone(),
-            _ => panic!("expected a landed page"),
-        }
-    }
-
-    fn joined_count(helper: &GpuHelper) -> u64 {
-        helper
-            .counters()
-            .joined
-            .load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    /// Decrypt `sealed` on GPU `ordinal` as request `id` and check the bytes.
-    fn assert_decrypts(
-        helper: &GpuHelper,
-        id: u64,
-        ordinal: i32,
-        sealed: Box<crate::read::sealed::SealedPage>,
-    ) {
-        let fd = crate::gpu::testing::import(helper, id, ordinal);
-        crate::gpu::testing::write(helper, id, sealed, 0..3).unwrap();
-        assert_eq!(racer_gpu::simulation::read_allocation(&fd, 0, 3), b"abc");
-    }
-
-    fn landed_count(helper: &GpuHelper) -> u64 {
-        helper
-            .counters()
-            .landed
-            .load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    #[test]
-    /// A landed page decrypts on the GPU and is private to this read: no
-    /// CPU decrypt, no memory publication, no persistence, no host
-    /// ciphertext charge, and a later plain read fetches it again.
-    fn landed_peer_page_decrypts_on_the_gpu_and_stays_private() {
-        let env = racer_io::Env::host();
-        let mut l = landing(&env, 0, true);
-        let ciphertext =
-            l.f.fill
-                .dependencies
-                .admission
-                .used(ResourceClass::Ciphertext);
-        let Fetched::Sealed(sealed) = acquire_sealed(&mut l).unwrap() else {
-            panic!("expected a sealed page");
-        };
-        assert!(matches!(sealed.source, SealedSource::Landed(_)));
-        // One landing request to the first provider, none through the script.
-        assert_eq!(l.asked.get(), 1);
-        assert!(l.peers.calls.borrow().is_empty());
-        assert_unpublished(&l.f);
-        assert_eq!(
-            l.f.fill
-                .dependencies
-                .admission
-                .used(ResourceClass::Ciphertext),
-            ciphertext
-        );
-        let report = sealed.report();
-        assert!(report.copy.is_none() && report.token.is_none());
-        let fd = crate::gpu::testing::import(&l.helper, 1, 0);
-        crate::gpu::testing::write(&l.helper, 1, sealed, 0..3).unwrap();
-        assert_eq!(racer_gpu::simulation::read_allocation(&fd, 0, 3), b"abc");
-        assert_eq!(landed_count(&l.helper), 1);
-        // A passed verdict persists nothing: there is no host copy.
-        l.f.fill.sealed_verdict(report, true);
-        assert_unpublished(&l.f);
-        // Nothing was shared: a later plain read fetches the page again.
-        let deadline = l.f.scope.deadline.0;
-        l.peers.reply(&l.ordered[0], Reply::Copy(l.copy.clone()));
-        let result = acquire(&mut l.f, &mut AcquisitionBudget::new(deadline, 16, 32)).unwrap();
-        assert_eq!(result.plaintext.bytes(), b"abc");
-        assert_eq!(l.peers.calls.borrow().len(), 1);
-        drop(fd);
-        assert_eq!(l.helper.leaked(), 0);
-    }
-
-    #[test]
-    /// No free landing slot at this node: the provider sends the page to
-    /// host memory, and that answer is used once rather than fetched again.
-    fn host_answer_to_a_landing_request_is_used_once_and_not_published() {
-        let env = racer_io::Env::host();
-        let mut l = landing(&env, 0, false);
-        l.peers.reply(&l.ordered[0], Reply::Copy(l.copy.clone()));
-        let Fetched::Sealed(sealed) = acquire_sealed(&mut l).unwrap() else {
-            panic!("expected a sealed page");
-        };
-        assert!(matches!(sealed.source, SealedSource::Host(_)));
-        assert_eq!(l.asked.get(), 1);
-        assert_eq!(l.peers.calls.borrow().len(), 1, "not fetched twice");
-        assert!(
-            l.f.fill
-                .dependencies
-                .memory
-                .get(&l.f.page)
-                .unwrap()
-                .is_none()
-        );
-        let fd = crate::gpu::testing::import(&l.helper, 1, 0);
-        crate::gpu::testing::write(&l.helper, 1, sealed, 0..3).unwrap();
-        assert_eq!(racer_gpu::simulation::read_allocation(&fd, 0, 3), b"abc");
-        assert_eq!(landed_count(&l.helper), 0);
-    }
-
-    #[test]
-    /// A landing buffer on another GPU is never used, and a failed landing
-    /// request falls back to the usual acquisition.
-    fn landing_falls_back_to_the_usual_path() {
-        let env = racer_io::Env::host();
-        let mut l = landing(&env, 1, true);
-        l.peers.reply(&l.ordered[0], Reply::Copy(l.copy.clone()));
-        let fetched = acquire_sealed(&mut l).unwrap();
-        assert!(!matches!(
-            fetched,
-            Fetched::Sealed(ref sealed) if matches!(sealed.source, SealedSource::Landed(_))
-        ));
-        assert_eq!(l.asked.get(), 0);
-        assert_eq!(l.peers.calls.borrow().len(), 1);
-        let mut l = landing(&env, 0, false);
-        {
-            let mut replies = l.peers.replies.borrow_mut();
-            replies.push_back((l.ordered[0].clone(), Reply::Unauthorized));
-            replies.push_back((l.ordered[1].clone(), Reply::Copy(l.copy.clone())));
-        }
-        let fetched = acquire_sealed(&mut l);
-        assert!(fetched.is_ok(), "{:?}", fetched.err());
-        // The failed first provider is followed by a landing request to the
-        // second, whose host answer is used once.
-        assert_eq!(l.asked.get(), 2);
-        assert_eq!(l.peers.calls.borrow().len(), 2);
-        assert_eq!(landed_count(&l.helper), 0);
-    }
-
-    #[test]
-    /// The first provider misses: the next provider in visit order is asked
-    /// to land the page, and its page lands in GPU memory.
-    fn next_provider_lands_after_a_miss() {
-        let env = racer_io::Env::host();
-        let mut l = landing_on(&env, 0, Some(2));
-        l.peers
-            .replies
-            .borrow_mut()
-            .push_back((l.ordered[0].clone(), Reply::Miss));
-        let Fetched::Sealed(sealed) = acquire_sealed(&mut l).unwrap() else {
-            panic!("expected a sealed page");
-        };
-        assert!(matches!(sealed.source, SealedSource::Landed(_)));
-        assert_eq!(l.asked.get(), 2);
-        assert_eq!(
-            l.peers.calls.borrow().len(),
-            1,
-            "only the miss went to the script"
-        );
-        let fd = crate::gpu::testing::import(&l.helper, 1, 0);
-        crate::gpu::testing::write(&l.helper, 1, sealed, 0..3).unwrap();
-        assert_eq!(racer_gpu::simulation::read_allocation(&fd, 0, 3), b"abc");
-        assert_eq!(landed_count(&l.helper), 1);
-    }
-
-    #[test]
-    /// Landing asks at most `LANDING_PROVIDERS` providers; after that the
-    /// usual path runs.
-    fn landing_stops_after_its_provider_limit() {
-        let env = racer_io::Env::host();
-        let mut l = landing_on(&env, 0, None);
-        {
-            let mut replies = l.peers.replies.borrow_mut();
-            replies.push_back((l.ordered[0].clone(), Reply::Miss));
-            replies.push_back((l.ordered[1].clone(), Reply::Miss));
-            for node in &l.ordered {
-                replies.push_back((node.clone(), Reply::Copy(l.copy.clone())));
-            }
-        }
-        let fetched = acquire_sealed(&mut l);
-        assert!(fetched.is_ok(), "{:?}", fetched.err());
-        assert_eq!(l.asked.get(), 2);
-        assert!(l.peers.calls.borrow().len() >= 3);
-        assert_eq!(landed_count(&l.helper), 0);
-    }
-
-    #[test]
-    /// Sealed fetches of one page for three GPUs that can copy from each
-    /// other make one landing request. The others reuse the landed
-    /// ciphertext, and each GPU still verifies and decrypts it itself.
-    fn concurrent_sealed_fetches_on_peer_gpus_share_one_landing() {
-        let env = racer_io::Env::host();
-        let mut l = landing_with(
-            &env,
-            0,
-            |n| n == 1,
-            crate::gpu::testing::helper(&[None, None, None]),
-        );
-        let fetched = acquire_sealed_together(&mut l, &[0, 1, 2]);
-        let pages: Vec<_> = fetched.into_iter().map(sealed).collect();
-        assert_eq!(l.asked.get(), 1, "one landing request");
-        assert!(l.peers.calls.borrow().is_empty());
-        let first = landed_arc(&pages[0]);
-        for page in &pages[1..] {
-            assert!(Arc::ptr_eq(&first, &landed_arc(page)));
-        }
-        drop(first);
-        assert_eq!(joined_count(&l.helper), 2);
-        assert_eq!(l.f.fill.metrics.count(Event::GpuDirectJoined), 2);
-        assert_eq!(l.f.fill.metrics.count(Event::PeerHit), 1);
-        assert_unpublished(&l.f);
-        for (id, (ordinal, page)) in [0, 1, 2].into_iter().zip(pages).enumerate() {
-            assert_decrypts(&l.helper, id as u64 + 1, ordinal, page);
-        }
-        // Each GPU decrypted the one landed ciphertext.
-        assert_eq!(landed_count(&l.helper), 3);
-        assert!(
-            l.helper
-                .counters()
-                .peer_copies
-                .load(std::sync::atomic::Ordering::Relaxed)
-                >= 2
-        );
-        assert_eq!(l.helper.leaked(), 0);
-    }
-
-    #[test]
-    /// Fetches for the same GPU share one landed page.
-    fn concurrent_sealed_fetches_on_one_gpu_share_one_landing() {
-        let env = racer_io::Env::host();
-        let mut l = landing(&env, 0, true);
-        let mut pages: Vec<_> = acquire_sealed_together(&mut l, &[0, 0])
-            .into_iter()
-            .map(sealed)
-            .collect();
-        assert_eq!(l.asked.get(), 1);
-        assert!(Arc::ptr_eq(&landed_arc(&pages[0]), &landed_arc(&pages[1])));
-        assert_eq!(joined_count(&l.helper), 1);
-        let second = pages.pop().unwrap();
-        assert_decrypts(&l.helper, 1, 0, pages.pop().unwrap());
-        assert_decrypts(&l.helper, 2, 0, second);
-    }
-
-    #[test]
-    /// A GPU that cannot copy from the GPU holding the page fetches for
-    /// itself rather than move the page through host memory.
-    fn gpu_without_a_peer_path_fetches_for_itself() {
-        let env = racer_io::Env::host();
-        let helper = crate::gpu::testing::helper_with(&[None, None], |simulation| {
-            simulation.set_peer(1, 0, false)
-        });
-        let mut l = landing_with(&env, 0, |n| n == 1, helper);
-        let first = sealed(acquire_sealed_on(&mut l, 0));
-        l.peers
-            .replies
-            .borrow_mut()
-            .push_back((l.ordered[0].clone(), Reply::Copy(l.copy.clone())));
-        // GPU 1 has no landing buffer, so it takes the host path.
-        let second = sealed(acquire_sealed_on(&mut l, 1));
-        assert!(matches!(second.source, SealedSource::Host(_)));
-        assert_eq!(l.asked.get(), 1);
-        assert_eq!(l.peers.calls.borrow().len(), 1);
-        assert_eq!(joined_count(&l.helper), 0);
-        assert_eq!(l.f.fill.metrics.count(Event::GpuDirectJoined), 0);
-        assert_decrypts(&l.helper, 1, 0, first);
-        assert_decrypts(&l.helper, 2, 1, second);
-    }
-
-    #[test]
-    /// While a fetch is in flight on GPU 0, concurrent fetches on GPU 1,
-    /// which has no peer path to it, lead a flight of their own: the first
-    /// lands the page on GPU 1 and the second joins it.
-    fn gpus_without_a_peer_path_share_among_themselves() {
-        let env = racer_io::Env::host();
-        let helper = crate::gpu::testing::helper_with(&[None, None], |simulation| {
-            simulation.set_peer(1, 0, false);
-            simulation.set_peer(0, 1, false);
-        });
-        let mut l = landing_with_buffer(&env, 1, 1, |n| n == 1, helper);
-        let crate::read::gpu_copies::Lookup::Lead(lead) =
-            l.f.fill.gpu_copies.lookup(&l.f.page, &l.helper, 0)
-        else {
-            panic!("expected to lead");
-        };
-        let mut pages: Vec<_> = acquire_sealed_together(&mut l, &[1, 1])
-            .into_iter()
-            .map(sealed)
-            .collect();
-        lead.finish(crate::read::gpu_copies::Outcome::Nothing);
-        assert_eq!(l.asked.get(), 1, "one landing request");
-        assert!(l.peers.calls.borrow().is_empty());
-        assert!(Arc::ptr_eq(&landed_arc(&pages[0]), &landed_arc(&pages[1])));
-        assert_eq!(landed_arc(&pages[0]).ordinal(), 1);
-        assert_eq!(joined_count(&l.helper), 1);
-        assert_eq!(l.f.fill.metrics.count(Event::GpuDirectJoined), 1);
-        let second = pages.pop().unwrap();
-        assert_decrypts(&l.helper, 1, 1, pages.pop().unwrap());
-        assert_decrypts(&l.helper, 2, 1, second);
-        assert_eq!(l.helper.leaked(), 0);
-    }
-
-    #[test]
-    /// A held copy is reused by a later fetch; once every holder dropped
-    /// it, the table keeps nothing alive and the page is fetched again.
-    fn shared_copy_lives_only_while_a_request_holds_it() {
-        let env = racer_io::Env::host();
-        let mut l = landing_every(&env, 0);
-        let first = sealed(acquire_sealed_on(&mut l, 0));
-        let second = sealed(acquire_sealed_on(&mut l, 1));
-        assert_eq!(l.asked.get(), 1);
-        assert_eq!(joined_count(&l.helper), 1);
-        let weak = Arc::downgrade(&landed_arc(&first));
-        drop(first);
-        drop(second);
-        assert_eq!(
-            weak.strong_count(),
-            0,
-            "the table holds no strong reference"
-        );
-        let third = sealed(acquire_sealed_on(&mut l, 0));
-        assert_eq!(l.asked.get(), 2, "fetched again");
-        assert_eq!(joined_count(&l.helper), 1);
-        assert_eq!(l.f.fill.gpu_copies.len(), 1);
-        drop(third);
-        assert_eq!(l.helper.leaked(), 0);
-    }
-
-    #[test]
-    /// A fetch waiting on another request's fetch gets its copy when it
-    /// finishes, without a request of its own.
-    fn waiting_fetch_gets_the_leaders_copy() {
-        let env = racer_io::Env::host();
-        let mut l = landing(&env, 0, true);
-        let copy = sealed(acquire_sealed_on(&mut l, 0));
-        // Forget the copy, then stand in for a leader still fetching it.
-        l.f.fill.gpu_copies.forget(&l.f.page);
-        let crate::read::gpu_copies::Lookup::Lead(lead) =
-            l.f.fill.gpu_copies.lookup(&l.f.page, &l.helper, 0)
-        else {
-            panic!("expected to lead");
-        };
-        let shared = crate::read::gpu_copies::SharedCopy::from_sealed(&copy).unwrap();
-        let target = SealedTarget::gpu(l.helper.clone(), 1);
-        let f = &mut l.f;
-        let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 16, 32);
-        let fetch = f.fill.acquire_sealed(
-            f.page.clone(),
-            f.membership.clone(),
-            &f.context,
-            &f.scope,
-            &mut budget,
-            &target,
-        );
-        let finish = async move {
-            yield_once().await;
-            lead.finish(crate::read::gpu_copies::Outcome::Copy(shared));
-        };
-        let (fetched, ()) = drive(
-            futures::future::join(fetch, finish),
-            &mut f.engine,
-            &f.crypto,
-            f.fill.drivers(),
-        );
-        let joined = sealed(fetched);
-        assert!(Arc::ptr_eq(&landed_arc(&copy), &landed_arc(&joined)));
-        assert_eq!(l.asked.get(), 1);
-        assert_eq!(joined_count(&l.helper), 1);
-        assert_decrypts(&l.helper, 1, 1, joined);
-    }
-
-    #[test]
-    /// A leader that finishes with nothing sends a waiting fetch straight to
-    /// the host path without a GPU attempt of its own.
-    fn finished_lead_without_a_copy_skips_the_waiters_gpu_fetch() {
-        let env = racer_io::Env::host();
-        let mut l = landing(&env, 0, true);
-        l.peers
-            .replies
-            .borrow_mut()
-            .push_back((l.ordered[0].clone(), Reply::Copy(l.copy.clone())));
-        let crate::read::gpu_copies::Lookup::Lead(lead) =
-            l.f.fill.gpu_copies.lookup(&l.f.page, &l.helper, 0)
-        else {
-            panic!("expected to lead");
-        };
-        let target = SealedTarget::gpu(l.helper.clone(), 0);
-        let f = &mut l.f;
-        let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 16, 32);
-        let fetch = f.fill.acquire_sealed(
-            f.page.clone(),
-            f.membership.clone(),
-            &f.context,
-            &f.scope,
-            &mut budget,
-            &target,
-        );
-        let finish = async move {
-            yield_once().await;
-            lead.finish(crate::read::gpu_copies::Outcome::Nothing);
-        };
-        let (fetched, ()) = drive(
-            futures::future::join(fetch, finish),
-            &mut f.engine,
-            &f.crypto,
-            f.fill.drivers(),
-        );
-        let fetched = fetched.unwrap();
-        assert!(!matches!(
-            fetched,
-            Fetched::Sealed(ref sealed) if matches!(sealed.source, SealedSource::Landed(_))
-        ));
-        assert_eq!(l.asked.get(), 0, "no landing attempt of its own");
-        assert_eq!(l.peers.calls.borrow().len(), 1, "one host fetch");
-        assert_eq!(joined_count(&l.helper), 0);
-    }
-
-    #[test]
-    /// When the leading request ends before its fetch does, a waiting
-    /// fetch looks again and fetches the page itself.
-    fn abandoned_lead_lets_the_waiting_fetch_fetch() {
-        let env = racer_io::Env::host();
-        let mut l = landing(&env, 0, true);
-        let crate::read::gpu_copies::Lookup::Lead(lead) =
-            l.f.fill.gpu_copies.lookup(&l.f.page, &l.helper, 0)
-        else {
-            panic!("expected to lead");
-        };
-        let target = SealedTarget::gpu(l.helper.clone(), 0);
-        let f = &mut l.f;
-        let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 16, 32);
-        let fetch = f.fill.acquire_sealed(
-            f.page.clone(),
-            f.membership.clone(),
-            &f.context,
-            &f.scope,
-            &mut budget,
-            &target,
-        );
-        let cancel = async move {
-            yield_once().await;
-            // The leading request was canceled: its future is dropped.
-            drop(lead);
-        };
-        let (fetched, ()) = drive(
-            futures::future::join(fetch, cancel),
-            &mut f.engine,
-            &f.crypto,
-            f.fill.drivers(),
-        );
-        let page = sealed(fetched);
-        assert!(matches!(page.source, SealedSource::Landed(_)));
-        assert_eq!(l.asked.get(), 1);
-        assert_eq!(joined_count(&l.helper), 0);
-        assert_decrypts(&l.helper, 1, 0, page);
-    }
-
-    #[test]
-    /// A canceled leading fetch abandons its lead, and the next fetch
-    /// leads instead of waiting forever.
-    fn canceled_leading_fetch_does_not_block_later_fetches() {
-        let env = racer_io::Env::host();
-        let mut l = landing(&env, 0, true);
-        l.f.scope.cancellation.cancel().unwrap();
-        assert!(matches!(acquire_sealed_on(&mut l, 0), Err(Error::Canceled)));
-        assert_eq!(l.f.fill.gpu_copies.len(), 0);
-        l.f.scope = RequestScope::host(l.f.scope.request, l.f.scope.deadline.0).unwrap();
-        let page = sealed(acquire_sealed_on(&mut l, 0));
-        assert_eq!(l.asked.get(), 1);
-        assert_decrypts(&l.helper, 1, 0, page);
-    }
-
-    #[test]
-    /// A GPU that rejects a shared copy makes the owner forget it, so the
-    /// next fetch does not reuse it even while another request holds it.
-    fn failed_verdict_forgets_the_shared_copy() {
-        let env = racer_io::Env::host();
-        let mut l = landing_every(&env, 0);
-        let first = sealed(acquire_sealed_on(&mut l, 0));
-        let report = first.report();
-        assert!(report.landed && report.has_owner_state(false) && !report.has_owner_state(true));
-        let misses = l.f.fill.metrics.count(Event::CorruptMiss);
-        l.f.fill.sealed_verdict(report, false);
-        assert_eq!(l.f.fill.metrics.count(Event::CorruptMiss), misses + 1);
-        let second = sealed(acquire_sealed_on(&mut l, 0));
-        assert_eq!(l.asked.get(), 2, "fetched again");
-        assert!(!Arc::ptr_eq(&landed_arc(&first), &landed_arc(&second)));
-        assert_eq!(joined_count(&l.helper), 0);
-        // A passed verdict keeps sharing.
-        l.f.fill.sealed_verdict(second.report(), true);
-        let third = sealed(acquire_sealed_on(&mut l, 0));
-        assert_eq!(l.asked.get(), 2);
-        assert!(Arc::ptr_eq(&landed_arc(&second), &landed_arc(&third)));
-    }
-
-    #[test]
-    /// A fetch in flight when a GPU rejects the page may carry the same
-    /// rejected ciphertext, so its copy is not shared once it finishes: the
-    /// next fetch fetches again.
-    fn failed_verdict_detaches_an_in_flight_fetch() {
-        let env = racer_io::Env::host();
-        let mut l = landing_every(&env, 0);
-        let first = sealed(acquire_sealed_on(&mut l, 0));
-        // Stand in for a fetch that started before the verdict and will
-        // finish with the same ciphertext.
-        l.f.fill.gpu_copies.forget(&l.f.page);
-        let crate::read::gpu_copies::Lookup::Lead(lead) =
-            l.f.fill.gpu_copies.lookup(&l.f.page, &l.helper, 0)
-        else {
-            panic!("expected to lead");
-        };
-        let crate::read::gpu_copies::Lookup::Join(waiter) =
-            l.f.fill.gpu_copies.lookup(&l.f.page, &l.helper, 1)
-        else {
-            panic!("expected to join");
-        };
-        l.f.fill.sealed_verdict(first.report(), false);
-        let shared = crate::read::gpu_copies::SharedCopy::from_sealed(&first).unwrap();
-        lead.finish(crate::read::gpu_copies::Outcome::Copy(shared));
-        // The existing waiter still gets the leader's copy to check itself.
-        assert!(matches!(
-            futures::executor::block_on(waiter),
-            crate::read::gpu_copies::Outcome::Copy(_)
-        ));
-        let second = sealed(acquire_sealed_on(&mut l, 0));
-        assert_eq!(l.asked.get(), 2, "fetched again");
-        assert!(!Arc::ptr_eq(&landed_arc(&first), &landed_arc(&second)));
-        assert_eq!(joined_count(&l.helper), 0);
-    }
-
     #[test]
     /// A local-route passthrough sealed read on a non-owner fills from this
-    /// node's origin without asking any peer to land the page.
+    /// node's origin without asking any peer.
     fn passthrough_local_sealed_read_never_asks_peers() {
         let env = racer_io::Env::host();
-        let mut l = landing(&env, 0, true);
-        l.f.set_mode(&env, racer_wire::control::CacheMode::PassthroughLocal);
-        let fetched = acquire_sealed(&mut l);
+        let mut f = fixture(&env);
+        let (peers, _) = install_peers(&env, &mut f, None);
+        f.set_mode(&env, racer_wire::control::CacheMode::PassthroughLocal);
+        let fetched = fetch(&mut f);
         assert!(fetched.is_ok(), "{:?}", fetched.err());
-        assert_eq!(l.asked.get(), 0);
-        assert!(l.peers.calls.borrow().is_empty());
-        assert_eq!(l.f.origin.calls.get(), 1);
-        assert_eq!(landed_count(&l.helper), 0);
-        assert!(
-            l.f.fill
-                .dependencies
-                .memory
-                .get(&l.f.page)
-                .unwrap()
-                .is_none()
-        );
+        assert!(peers.calls.borrow().is_empty());
+        assert_eq!(f.origin.calls.get(), 1);
+        assert!(f.fill.dependencies.memory.get(&f.page).unwrap().is_none());
     }
 
     #[test]
-    /// A disk copy written before a switch to passthrough is not staged for a
+    /// A disk copy written before a switch to passthrough is not used for a
     /// sealed read in either passthrough mode.
     fn passthrough_sealed_read_does_not_stage_a_residual_disk_copy() {
         let env = racer_io::Env::host();
@@ -4318,28 +3588,32 @@ mod landing {
             racer_wire::control::CacheMode::PassthroughPeers,
             racer_wire::control::CacheMode::PassthroughLocal,
         ] {
-            let mut l = landing(&env, 0, false);
-            let deps = l.f.fill.dependencies.clone();
+            let mut f = fixture(&env);
+            let copy = encrypted_copy(&mut f);
+            let (peers, ordered) = install_peers(&env, &mut f, None);
+            let deps = f.fill.dependencies.clone();
             let dirty = deps
                 .admission
                 .reserve(
-                    Some(&l.f.context.object.cache),
+                    Some(&f.context.object.cache),
                     ResourceClass::DirtyCiphertext,
-                    l.copy.ciphertext.bytes().len(),
+                    copy.ciphertext.bytes().len(),
                 )
                 .unwrap();
-            deps.writer.enqueue(l.copy.clone(), dirty).ok();
-            drive_disk(&l.f, deps.writer.progress(8, &l.f.scope)).unwrap();
+            deps.writer.enqueue(copy.clone(), dirty).ok();
+            drive_disk(&f, deps.writer.progress(8, &f.scope)).unwrap();
             assert!(
-                deps.writer.index().lookup(&l.f.page).unwrap().is_some(),
+                deps.writer.index().lookup(&f.page).unwrap().is_some(),
                 "{mode:?}"
             );
-            deps.memory.remove_cache(&l.f.context.object.cache).unwrap();
-            l.f.set_mode(&env, mode);
-            l.peers.reply(&l.ordered[0], Reply::Copy(l.copy.clone()));
-            let fetched = acquire_sealed(&mut l);
+            deps.memory.remove_cache(&f.context.object.cache).unwrap();
+            f.set_mode(&env, mode);
+            if mode == racer_wire::control::CacheMode::PassthroughPeers {
+                peers.reply(&ordered[0], Reply::Copy(copy));
+            }
+            let fetched = fetch(&mut f);
             assert!(fetched.is_ok(), "{mode:?}: {:?}", fetched.err());
-            assert_eq!(l.f.fill.metrics.count(Event::DiskHit), 0, "{mode:?}");
+            assert_eq!(f.fill.metrics.count(Event::DiskHit), 0, "{mode:?}");
         }
     }
 }

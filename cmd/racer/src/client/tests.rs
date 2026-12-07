@@ -1159,7 +1159,7 @@ impl Fixture {
     /// per pass, so connections that become ready together submit their I/O
     /// one at a time and the reactor reaps it before the next connection runs.
     ///
-    /// The deadline only catches hangs. Simulated GPU decrypts run the
+    /// The deadline only catches hangs. Simulated GPU copies run the
     /// bit-serial host GCM emulation on the GPU executor thread, roughly
     /// 0.4-0.7s per page on one CPU, so a multi-page exchange on a shared CI
     /// runner can legitimately take several seconds.

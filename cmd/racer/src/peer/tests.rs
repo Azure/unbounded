@@ -367,7 +367,6 @@ mod body_progress {
                 None,
                 Rc::new(Cell::new(false)),
                 Some(&mut timing),
-                None,
                 &scope,
             );
             let result = loop {
@@ -389,9 +388,7 @@ mod body_progress {
                 case,
                 "success" | "progress" | "reserved_progress" | "capped_progress"
             ) {
-                let transport::RelayResponse::Complete(response) = result.unwrap() else {
-                    panic!("requester must receive a complete HTTP body")
-                };
+                let transport::RelayResponse::Complete(response) = result.unwrap();
                 let response = auth.verify_response(response, &binding).unwrap();
                 timing.success(&response);
                 assert!(
@@ -1346,7 +1343,6 @@ mod encrypted_http {
                         None,
                         Rc::new(Cell::new(false)),
                         None,
-                        None,
                         turn,
                     )
                     .await;
@@ -1356,9 +1352,7 @@ mod encrypted_http {
                     assert_eq!(metrics.count(Event::CryptoDecryptStarted), 0);
                     continue;
                 }
-                let transport::RelayResponse::Complete(response) = response? else {
-                    panic!("HTTP requester must materialize ciphertext")
-                };
+                let transport::RelayResponse::Complete(response) = response?;
                 let response = auth.verify_response(response, &binding)?;
                 let PeerResponse::Page { ciphertext, .. } = response.response() else {
                     panic!("page required")
@@ -1720,7 +1714,6 @@ mod requester_safety {
                     matches!(response.response(), PeerResponse::Overloaded),
                     case == "overloaded"
                 ),
-                RelayResponse::Landed(_) => panic!("nothing asked for landing"),
             }
         }
         assert_eq!(metrics.count(Event::PeerProbe), u64::from(case != "direct"));

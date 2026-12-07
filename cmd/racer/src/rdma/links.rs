@@ -210,49 +210,9 @@ pub struct LinkNode {
     /// the first worker to see a new membership sends the request.
     retained: Mutex<std::sync::Weak<crate::topology::Membership>>,
 
-    /// GPU landing state, owned by the GPU side; this node drives it.
-    gpu_landing: Arc<crate::gpu_landing::GpuLandingRegistry>,
-
     /// Longest one page's RDMA grant or write may take; unset means
     /// [`DEFAULT_PAGE_TIMEOUT`].
     page_timeout: Mutex<Option<Duration>>,
-}
-
-/// Split each GPU's landing buffer of `slots` page slots across `rails`.
-/// Every GPU gets a slice on every rail when there are enough slots, so a
-/// read on any GPU can land over whichever rail its peer link uses. With
-/// fewer slots than rails, a GPU's rails on its own NUMA node come first,
-/// then the rest in rail order. Slots are shared out evenly; the first
-/// rails get the remainder. `rails` and `gpus` give each one's NUMA node,
-/// if known. PCI distance is not used: only NUMA locality is known on both
-/// sides. Returns `(ordinal, rail, slots)` for each slice.
-pub fn plan_landing(
-    rails: &[(RailId, Option<usize>)],
-    gpus: &[(i32, Option<usize>)],
-    slots: usize,
-) -> Vec<(i32, RailId, usize)> {
-    let mut plan = Vec::new();
-    for &(ordinal, gpu_numa) in gpus {
-        let local = |numa: Option<usize>| gpu_numa.is_some() && numa == gpu_numa;
-        let mut ordered: Vec<RailId> = rails
-            .iter()
-            .filter(|&&(_, numa)| local(numa))
-            .map(|&(rail, _)| rail)
-            .collect();
-        ordered.extend(
-            rails
-                .iter()
-                .filter(|&&(_, numa)| !local(numa))
-                .map(|&(rail, _)| rail),
-        );
-        ordered.truncate(slots);
-        let count = ordered.len();
-        for (index, rail) in ordered.into_iter().enumerate() {
-            let share = slots / count + usize::from(index < slots % count);
-            plan.push((ordinal, rail, share));
-        }
-    }
-    plan
 }
 
 /// Holds a [`super::setup::SetupState::Opening`] attempt while `open` waits
@@ -294,63 +254,12 @@ impl LinkNode {
     }
 
     fn settle(&self, rails: Vec<RailMapping>) {
-        self.gpu_landing
-            .set_rails(rails.iter().map(|mapping| mapping.rail.0).collect());
         *Self::lock(&self.active) = rails;
         self.settled
             .store(true, std::sync::atomic::Ordering::Release);
     }
 
-    /// Let `gpu-read` pages land in GPU memory: on each activation, give
-    /// each decrypting GPU a landing buffer of `bytes`, split across the
-    /// rails (see [`plan_landing`]). 0 bytes turns landing off.
-    ///
-    /// Configuring it while rails are already active (the GPU helper started
-    /// lazily on the first `gpu-read`) marks those rails pending; the owner
-    /// worker attaches them on its next turn (see [`Self::take_landing_pending`]).
-    pub fn set_gpu_landing(&self, helper: Arc<crate::gpu::GpuHelper>, bytes: u64) {
-        self.gpu_landing.configure(helper, bytes);
-    }
-
-    /// Whether landing still needs attaching on the rails already active.
-    /// Clears the mark; the caller must then attach them.
-    pub fn take_landing_pending(&self) -> bool {
-        self.gpu_landing.take_pending()
-    }
-
-    /// The GPU landing registry this node drives.
-    pub fn gpu_landing(&self) -> &Arc<crate::gpu_landing::GpuLandingRegistry> {
-        &self.gpu_landing
-    }
-
-    /// GPU `ordinal`'s landing slice on `rail` this round, if any.
-    pub fn landing(&self, rail: RailId, ordinal: i32) -> Option<Arc<crate::gpu::GpuLanding>> {
-        self.gpu_landing.landing(rail.0, ordinal)
-    }
-
-    /// Landing state of each active rail, for metrics.
-    pub fn landing_state(&self) -> Vec<(u16, Vec<(i32, usize)>)> {
-        self.gpu_landing.state()
-    }
-
-    /// Count one landing grant on `rail` for GPU `ordinal` that found no
-    /// free slot.
-    pub fn count_landing_exhausted(&self, rail: RailId, ordinal: i32) {
-        self.gpu_landing.count_exhausted(rail.0, ordinal);
-    }
-
-    /// Landing exhaustion counts for metrics.
-    pub fn landing_exhausted(&self) -> Vec<((u16, i32), u64)> {
-        self.gpu_landing.exhausted()
-    }
-
-    /// Whether GPU landing is configured (GPU decrypt and RDMA both on).
-    pub fn gpu_landing_configured(&self) -> bool {
-        self.gpu_landing.configured()
-    }
-
     fn reset(&self) {
-        self.gpu_landing.clear_round();
         Self::lock(&self.active).clear();
         self.settled
             .store(false, std::sync::atomic::Ordering::Release);
@@ -905,9 +814,6 @@ impl Links {
             let result = self
                 .activate_inner(publication, admission, registered_bytes, scope)
                 .await;
-            if let Ok(rails) = &result {
-                self.attach_landings(rails, scope).await;
-            }
             match &result {
                 Ok(rails) => self.node.settle(rails.clone()),
                 Err(Error::Canceled | Error::DeadlineExceeded) => {}
@@ -1012,84 +918,6 @@ impl Links {
             .collect())
     }
 
-    /// Register GPU landing buffers on the activated `rails`. Failures only
-    /// log: pages then land in host memory as usual. A GPU whose buffer no
-    /// rail registered drops it again, which frees the GPU memory.
-    pub(crate) async fn attach_landings(&self, rails: &[RailMapping], scope: &RequestScope) {
-        let Some((helper, bytes)) = self.node.gpu_landing.take_config() else {
-            return;
-        };
-        let slots = (bytes / BUFFER_LEN as u64) as usize;
-        if slots == 0 {
-            eprintln!("racer: stage=gpu-landing state=disabled reason=too-small bytes={bytes}");
-            return;
-        }
-        let gpus: Vec<(i32, Option<usize>)> = helper
-            .devices()
-            .iter()
-            .filter(|device| helper.decrypts(device.ordinal))
-            .map(|device| (device.ordinal, device.numa_node.map(|n| n as usize)))
-            .collect();
-        let rails: Vec<(RailId, Option<usize>)> =
-            rails.iter().map(|m| (m.rail, m.numa_node)).collect();
-        let plan = plan_landing(&rails, &gpus, slots);
-        for &(ordinal, _) in &gpus {
-            let mine: Vec<(RailId, usize)> = plan
-                .iter()
-                .filter(|&&(o, _, _)| o == ordinal)
-                .map(|&(_, rail, slots)| (rail, slots))
-                .collect();
-            if mine.is_empty() {
-                continue;
-            }
-            let landing = match helper.landing(ordinal, bytes, scope).await {
-                Ok(landing) => landing,
-                Err(error) => {
-                    eprintln!(
-                        "racer: stage=gpu-landing ordinal={ordinal} state=failed reason={error}"
-                    );
-                    continue;
-                }
-            };
-            let mut offset = 0u64;
-            for (rail, slots) in mine {
-                let length = (slots * BUFFER_LEN) as u64;
-                let slice = landing.slice(offset, length);
-                offset += length;
-                let Some(slice) = slice else {
-                    eprintln!(
-                        "racer: stage=gpu-landing rail={} ordinal={ordinal} state=failed reason=bad-slice",
-                        rail.0
-                    );
-                    continue;
-                };
-                let memory = slice.clone() as rdma_verbs::DeviceMemory;
-                match self
-                    .wait(
-                        self.client
-                            .attach_device(rail.0, landing_pool(ordinal), memory),
-                        scope,
-                    )
-                    .await
-                {
-                    Ok(slots) => {
-                        eprintln!(
-                            "racer: stage=gpu-landing rail={} ordinal={ordinal} state=enabled slots={slots}",
-                            rail.0
-                        );
-                        self.node
-                            .gpu_landing
-                            .register(rail.0, ordinal, slice, slots);
-                    }
-                    Err(error) => eprintln!(
-                        "racer: stage=gpu-landing rail={} ordinal={ordinal} state=failed reason={error}",
-                        rail.0
-                    ),
-                }
-            }
-        }
-    }
-
     /// Close links to peers that are no longer RDMA edges of `membership`,
     /// instead of leaving them until their idle timeout. Links on every
     /// active rail to the remaining edge peers are kept. Runs once per
@@ -1111,11 +939,6 @@ impl Links {
             .flat_map(|peer| rails.iter().map(move |m| link_key(peer, m.rail)))
             .collect();
         self.client.retain(keep);
-    }
-
-    /// Whether GPU `ordinal` has a landing slice on `rail` this round.
-    pub fn has_landing(&self, rail: RailId, ordinal: i32) -> bool {
-        self.node.landing(rail, ordinal).is_some()
     }
 
     /// Devices the owner lost since the node started (see
@@ -1434,7 +1257,6 @@ impl Links {
             rail,
             transfer,
             arrival: granted.arrival,
-            landing: None,
         };
         Ok((pending, waited))
     }
@@ -1442,57 +1264,6 @@ impl Links {
     /// Receiver grant requests parked for a free slot ([`Self::grant_parked`]).
     pub fn grant_waiters(&self) -> usize {
         self.client.grant_waiters()
-    }
-
-    /// Receiver: like [`Self::grant`], but the window is over a slot of GPU
-    /// `ordinal`'s landing slice on `rail`. Fails with `Unavailable` if the
-    /// rail has none, and `Overloaded` if no slot is free; the caller then
-    /// grants host memory.
-    pub async fn grant_landing(
-        &self,
-        peer: &NodeId,
-        rail: RailId,
-        transfer: TransferId,
-        ordinal: i32,
-        scope: &RequestScope,
-    ) -> Result<PendingReceive> {
-        scope.check()?;
-        let landing = self.node.landing(rail, ordinal).ok_or(Error::Unavailable)?;
-        let (epoch, link) = self.ready(peer, rail).ok_or(Error::Unavailable)?;
-        let length = MAX_CIPHERTEXT as u32;
-        let granted = match self
-            .wait(
-                self.client.grant_device(
-                    link_key(peer, rail),
-                    epoch,
-                    landing_pool(ordinal),
-                    transfer.0,
-                    length,
-                    scope.deadline.0,
-                ),
-                scope,
-            )
-            .await
-        {
-            Ok(granted) => granted,
-            Err(Error::Overloaded) => {
-                self.node.count_landing_exhausted(rail, ordinal);
-                return Err(Error::Overloaded);
-            }
-            Err(error) => return Err(error),
-        };
-        Ok(PendingReceive {
-            granted: (self.ctx.clock.clone(), self.ctx.clock.now()),
-            metrics: self.metrics.clone(),
-            retry: self.retry.clone(),
-            link,
-            tag: granted.tag,
-            length,
-            rail,
-            transfer,
-            arrival: granted.arrival,
-            landing: Some(landing),
-        })
     }
 
     /// Sender: write `page` into the peer's authenticated grant with immediate.
@@ -1593,11 +1364,6 @@ impl Links {
     }
 }
 
-/// The `rdma_verbs` device pool id of GPU `ordinal`'s landing slice.
-fn landing_pool(ordinal: i32) -> u32 {
-    ordinal as u32
-}
-
 /// Lends a ciphertext page to the owner as write source bytes.
 struct PageSource(CiphertextPage);
 
@@ -1643,20 +1409,12 @@ pub struct PendingReceive {
 
     /// When the owner granted the buffer, and the clock to time its hold.
     granted: (racer_io::Clock, Instant),
-
-    /// The GPU landing buffer the grant is over, for a landing grant.
-    landing: Option<Arc<crate::gpu::GpuLanding>>,
 }
 
 impl PendingReceive {
     /// The rail the window was granted on.
     pub fn rail(&self) -> RailId {
         self.rail
-    }
-
-    /// True for a grant over a GPU landing slot ([`Links::grant_landing`]).
-    pub fn is_landing(&self) -> bool {
-        self.landing.is_some()
     }
 
     /// Check the signed completion against this grant and the envelope.
@@ -1672,41 +1430,6 @@ impl PendingReceive {
         Ok(length)
     }
 
-    /// Like [`Self::finish`] for a landing grant: the ciphertext stays in GPU
-    /// memory and comes back as [`crate::gpu::LandedCiphertext`]. The CPU
-    /// never reads it; the GPU checks the tag before writing plaintext.
-    pub async fn finish_landed(
-        self,
-        head: &VerifiedHead,
-        envelope: &PageEnvelope,
-        scope: &RequestScope,
-    ) -> Result<crate::gpu::LandedCiphertext> {
-        scope.check()?;
-        let length = self.check_completion(head, envelope)?;
-        let landing = self.landing.clone().ok_or(Error::Internal)?;
-        let arrival = self
-            .retry
-            .wait(scope, poll_fn(|cx| self.arrival.poll(cx)))
-            .await;
-        let page = match arrival {
-            Ok(Arrival::Device(page)) => page,
-            Ok(Arrival::Released | Arrival::Page(_)) => return Err(Error::Io),
-            Err(error @ Error::Canceled) => return Err(error),
-            Err(_) => {
-                scope.check()?;
-                return Err(Error::Io);
-            }
-        };
-        if page.len() != length as usize {
-            return Err(Error::InvalidRange);
-        }
-        if let Some(metrics) = &self.metrics {
-            metrics.record(crate::telemetry::Event::RdmaPagesReceived, 1);
-            metrics.record(crate::telemetry::Event::RdmaReceivedBytes, length.into());
-            metrics.record(crate::telemetry::Event::RdmaPagesLanded, 1);
-        }
-        crate::gpu::LandedCiphertext::new(&landing, page)
-    }
     /// Base64 value of the signed `GRANT_HEADER` extension.
     pub fn header_value(&self) -> Vec<u8> {
         STANDARD
@@ -1784,7 +1507,6 @@ impl PendingReceive {
             .await;
         let page = match arrival {
             Ok(Arrival::Page(page)) => page,
-            // A landing grant finishes with `finish_landed`.
             Ok(Arrival::Released | Arrival::Device(_)) => return Err(Error::Io),
             Err(error @ Error::Canceled) => return Err(error),
             Err(_) => {

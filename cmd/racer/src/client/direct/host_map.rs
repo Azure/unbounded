@@ -700,9 +700,7 @@ impl DecryptInto {
     /// registered bytes are read from memory once. The filled storage is kept
     /// for [`Self::publish_store`] only when the page authenticates.
     pub(crate) fn run(&mut self) -> Result<()> {
-        let SealedSource::Host(copy) = &self.page.source else {
-            return Err(Error::Internal);
-        };
+        let SealedSource::Host(copy) = &self.page.source;
         let length = self.page.envelope.plaintext_length as usize;
         let bytes = copy.copy.ciphertext.bytes();
         if length.checked_add(racer_crypto::TAG_LEN) != Some(bytes.len()) {
@@ -785,9 +783,7 @@ impl DecryptInto {
         let Some(store) = self.stored.take() else {
             return;
         };
-        let SealedSource::Host(copy) = &self.page.source else {
-            return;
-        };
+        let SealedSource::Host(copy) = &self.page.source;
         let source = &copy.copy.ciphertext;
         let mut detached =
             crate::memory::CiphertextPage::from_aligned(store, source.envelope().clone());

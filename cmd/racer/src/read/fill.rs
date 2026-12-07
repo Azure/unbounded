@@ -122,16 +122,6 @@ pub(crate) fn ahead_registered_reserve(total: usize) -> usize {
     (total / 8).max(1)
 }
 
-/// A host descriptor to hand to cuFile, or None for simulated descriptors.
-fn host_descriptor(descriptor: &racer_io::ring::Descriptor) -> Option<std::os::fd::OwnedFd> {
-    use std::os::fd::AsFd;
-    #[cfg(any(test, feature = "dst"))]
-    if descriptor.as_sim().is_some() {
-        return None;
-    }
-    descriptor.as_fd().try_clone_to_owned().ok()
-}
-
 use racer_core::read::LeaderSource;
 pub(super) use racer_core::read::optional_headroom;
 #[derive(Clone)]
@@ -141,9 +131,6 @@ pub struct Fill {
     pub(super) local_copies: Rc<LocalCopies>,
     pub(super) local_plaintext: Rc<LocalPlaintext>,
     local_plaintext_keys: Rc<LocalPlaintextKeys>,
-    /// GPU copies of sealed ciphertext that concurrent sealed fetches share.
-    pub(super) gpu_copies: Rc<super::gpu_copies::GpuCopies>,
-
     diagnostic: Option<DriverDiagnostic>,
     fence_acquisition: bool,
     /// Set for a host-read sealed fetch. An elected driver that acquires a
@@ -203,16 +190,6 @@ fn stage_events(stage: DriverStage) -> Option<(Event, Event)> {
 /// Bound on retries after a joined local plaintext job fails under its
 /// starter's inherited scope.
 const LOCAL_PLAINTEXT_JOIN_RETRIES: usize = 2;
-/// Bound on looking again after a shared GPU fetch that this sealed fetch
-/// waited for was abandoned by the request that started it.
-const GPU_COPY_JOIN_RETRIES: usize = 2;
-
-/// Providers a `gpu-read` asks, in visit order, to land a page in GPU
-/// memory before it takes the usual path. Each is one CopyOnly request
-/// against the read's acquisition budget; more would add a round trip per
-/// miss before the usual path asks the same providers again.
-const LANDING_PROVIDERS: usize = 2;
-
 impl Fill {
     /// This worker's detached driver queue.
     #[cfg(test)]
@@ -1017,7 +994,6 @@ impl Fill {
             local_copies: Rc::new(LocalCopies::default()),
             local_plaintext: Rc::new(LocalPlaintext::default()),
             local_plaintext_keys: Rc::default(),
-            gpu_copies: Rc::default(),
             diagnostic: None,
             fence_acquisition: false,
             defer_registered_publish: false,
@@ -1101,24 +1077,9 @@ impl Fill {
         }
     }
 
-    /// Acquire one page for direct GPU delivery: verified plaintext when a
-    /// reader still holds it on the CPU, otherwise ciphertext for the GPU to
-    /// verify and decrypt.
-    ///
-    /// Ciphertext kept in memory is sealed from host memory. Otherwise the
-    /// page is read from local disk into GPU staging with cuFile, or landed
-    /// by a peer straight into GPU memory. Those GPU copies are shared among
-    /// concurrent sealed fetches of the page through `gpu_copies`: a fetch
-    /// for the same GPU, or for a GPU that can copy from it over a peer
-    /// path, reuses a live copy or waits for the fetch in progress instead
-    /// of reading the page again. GPU copies are never published to memory
-    /// or shared with plaintext readers. When no GPU copy can be made, the
-    /// page takes the usual path through host memory, which keeps the usual
-    /// single-flight sharing, memory publication and disk persistence; only
-    /// the CPU decrypt and the plaintext publication are skipped.
-    ///
-    /// A host target ([`super::sealed::SealedTarget::host`]) always takes
-    /// that host-memory path; its sink decrypts into the client's file.
+    /// Acquire one page for a host-read sink that verifies and decrypts it on
+    /// the CPU. GPU reads no longer use sealed pages: the read path verifies
+    /// them first and delivers plaintext, so only host targets call this.
     pub(crate) async fn acquire_sealed(
         &self,
         page: PageId,
@@ -1126,7 +1087,7 @@ impl Fill {
         context: &OriginContext,
         scope: &RequestScope,
         budget: &mut AcquisitionBudget,
-        target: &super::sealed::SealedTarget,
+        _target: &super::sealed::SealedTarget,
     ) -> Result<super::sealed::Fetched> {
         use super::sealed::Fetched;
         // Verified memory, and pages another reader already authenticates,
@@ -1137,28 +1098,10 @@ impl Fill {
                 .await
                 .map(Fetched::Page);
         }
-        // The memory cache keeps only ciphertext once readers drop the
-        // plaintext. A cached copy skips the disk and peer paths and is sealed
-        // for the GPU from host memory below.
-        let cached = self.dependencies.memory.unverified(&page)?.is_some();
-        // Passthrough never serves a retained copy, so a residual disk copy
-        // awaiting the worker purge is not staged, and a local-route read
-        // never contacts peers. A host target has no GPU copies: its pages
-        // always come through host memory.
-        let mode = self.mode(&page.version.object.cache);
-        if !cached
-            && target.helper.is_some()
-            && mode != racer_wire::control::CacheMode::PassthroughLocal
-            && let Some(fetched) = self
-                .shared_gpu_copy(&page, membership.clone(), context, scope, budget, target)
-                .await?
-        {
-            return Ok(fetched);
-        }
-        // A host sink copies a registered page out during its decrypt, so
-        // an elected driver must not copy it out first for the memory cache.
+        // A host sink copies a registered page out during its decrypt, so an
+        // elected driver must not copy it out first for the memory cache.
         let mut host = self.clone();
-        host.defer_registered_publish = target.helper.is_none();
+        host.defer_registered_publish = true;
         let acquired = host
             .acquire_with_prefetch(
                 page.clone(),
@@ -1172,331 +1115,37 @@ impl Fill {
             .await?;
         match acquired {
             AcquiredPage::Plaintext(result) => Ok(Fetched::Page(result)),
-            AcquiredPage::Ciphertext(copy) => match self.seal_for(
-                &page,
-                copy,
-                target.helper.is_none().then_some(scope.reader_numa),
-                scope.ahead,
-            ) {
-                Ok(sealed) => Ok(Fetched::Sealed(sealed)),
-                // An ahead page that could not leave its receive buffer: the
-                // window retries it later, by then possibly as its head.
-                Err(Error::Overloaded) => Err(Error::Overloaded),
-                // A key the GPU cannot use, or an AAD too long for it: the
-                // CPU authenticates the page as for a Get.
-                Err(_) => self
-                    .acquire(page, membership, context, scope, budget)
-                    .await
-                    .map(Fetched::Page),
-            },
-        }
-    }
-
-    /// A GPU copy of `page` for `target`, shared with concurrent sealed
-    /// fetches: a live copy on a reachable GPU, the result of a reachable
-    /// fetch in progress, or a fetch of our own that others may then share,
-    /// tracked alongside any fetch in progress on a GPU this one cannot reach.
-    /// None means use the path through host memory. A waiter whose leader
-    /// finished without a GPU copy returns None rather than retrying the
-    /// GPU fetch itself; a waiter whose leader was abandoned looks again.
-    async fn shared_gpu_copy(
-        &self,
-        page: &PageId,
-        membership: Arc<crate::topology::Membership>,
-        context: &OriginContext,
-        scope: &RequestScope,
-        budget: &mut AcquisitionBudget,
-        target: &super::sealed::SealedTarget,
-    ) -> Result<Option<super::sealed::Fetched>> {
-        use super::gpu_copies::Lookup;
-        use super::gpu_copies::Outcome;
-        let mut retries = GPU_COPY_JOIN_RETRIES;
-        loop {
-            scope.check()?;
-            match self
-                .gpu_copies
-                .lookup(page, target.helper()?, target.ordinal)
-            {
-                Lookup::Live(copy) => {
-                    if let Some(fetched) = self.joined_gpu_copy(page, &copy, target) {
-                        return Ok(Some(fetched));
-                    }
-                    return self
-                        .private_gpu_copy(page, membership, context, scope, budget, target)
-                        .await;
-                }
-                Lookup::Join(receive) => match self.await_gpu_copy(receive, scope).await? {
-                    Outcome::Copy(copy) => {
-                        if let Some(fetched) = self.joined_gpu_copy(page, &copy, target) {
-                            return Ok(Some(fetched));
-                        }
-                        return self
-                            .private_gpu_copy(page, membership, context, scope, budget, target)
-                            .await;
-                    }
-                    // The leader finished without a GPU copy: cuFile and the
-                    // landing failed or did not apply, its GPU had no free
-                    // slot, or the page came through host memory. Repeating
-                    // its attempt would likely fail the same way, once per
-                    // waiter, so take the host single flight instead. This
-                    // includes slot exhaustion on the leader's GPU even when
-                    // this request's GPU differs and might have a free slot:
-                    // the host path is always correct, and it is cheaper than
-                    // N repeated disk or landing attempts under load.
-                    Outcome::Nothing => return Ok(None),
-                    Outcome::Abandoned if retries > 0 => retries -= 1,
-                    Outcome::Abandoned => {
-                        return self
-                            .private_gpu_copy(page, membership, context, scope, budget, target)
-                            .await;
-                    }
-                },
-                Lookup::Lead(lead) => {
-                    // Dropping `lead` on cancellation tells waiters to look again.
-                    let result = self
-                        .private_gpu_copy(page, membership, context, scope, budget, target)
-                        .await;
-                    lead.finish(match &result {
-                        Ok(Some(super::sealed::Fetched::Sealed(sealed))) => {
-                            super::gpu_copies::SharedCopy::from_sealed(sealed)
-                                .map_or(Outcome::Nothing, Outcome::Copy)
-                        }
-                        Err(Error::Canceled | Error::DeadlineExceeded) => Outcome::Abandoned,
-                        _ => Outcome::Nothing,
-                    });
-                    return result;
-                }
-                Lookup::Private => {
-                    return self
-                        .private_gpu_copy(page, membership, context, scope, budget, target)
-                        .await;
+            AcquiredPage::Ciphertext(copy) => {
+                match self.seal_for(&page, copy, Some(scope.reader_numa), scope.ahead) {
+                    Ok(sealed) => Ok(Fetched::Sealed(sealed)),
+                    // An ahead page that could not leave its receive buffer: the
+                    // window retries it later, by then possibly as its head.
+                    Err(Error::Overloaded) => Err(Error::Overloaded),
+                    // A key or AAD the CPU path cannot use: authenticate the page
+                    // as for a Get.
+                    Err(_) => self
+                        .acquire(page, membership, context, scope, budget)
+                        .await
+                        .map(Fetched::Page),
                 }
             }
         }
     }
 
-    /// Wait for another request's GPU fetch, or for this request to end.
-    async fn await_gpu_copy(
-        &self,
-        mut receive: super::gpu_copies::Receiver,
-        scope: &RequestScope,
-    ) -> Result<super::gpu_copies::Outcome> {
-        use std::future::Future;
-        let cancellation = scope.cancellation.subscribe()?;
-        std::future::poll_fn(|cx| {
-            cancellation.register(cx.waker());
-            scope.check()?;
-            let outcome = std::task::ready!(std::pin::Pin::new(&mut receive).poll(cx));
-            std::task::Poll::Ready(Ok(outcome))
-        })
-        .await
-    }
-
-    /// A sealed page around a copy another request fetched, counted as joined.
-    /// None when the copy cannot be used here.
-    fn joined_gpu_copy(
-        &self,
-        page: &PageId,
-        copy: &super::gpu_copies::SharedCopy,
-        target: &super::sealed::SealedTarget,
-    ) -> Option<super::sealed::Fetched> {
-        let sealed = copy.sealed(&self.dependencies.crypto, page).ok()?;
-        if let Ok(helper) = target.helper() {
-            helper.record_joined();
-        }
-        self.metrics.record(Event::GpuDirectJoined, 1);
-        Some(super::sealed::Fetched::Sealed(sealed))
-    }
-
-    /// This request's own GPU fetch: cuFile from local disk, then a peer
-    /// landing. None means use the path through host memory.
-    async fn private_gpu_copy(
-        &self,
-        page: &PageId,
-        membership: Arc<crate::topology::Membership>,
-        context: &OriginContext,
-        scope: &RequestScope,
-        budget: &mut AcquisitionBudget,
-        target: &super::sealed::SealedTarget,
-    ) -> Result<Option<super::sealed::Fetched>> {
-        if !self.passthrough(&page.version.object.cache)
-            && target.helper()?.cufile()
-            && self
-                .dependencies
-                .writer
-                .copy_only(page)
-                .ok()
-                .flatten()
-                .is_none()
-        {
-            match self.stage_from_disk(page, scope, target).await {
-                Ok(Some(sealed)) => return Ok(Some(super::sealed::Fetched::Sealed(sealed))),
-                Ok(None) => {}
-                Err(error @ (Error::Canceled | Error::DeadlineExceeded)) => return Err(error),
-                // Any other failure reads the page through host memory.
-                Err(_) => {}
-            }
-        }
-        if self.mode(&page.version.object.cache) == racer_wire::control::CacheMode::PassthroughLocal
-        {
-            return Ok(None);
-        }
-        match self
-            .land_from_peer(page, membership, context, scope, budget, target)
-            .await
-        {
-            Ok(fetched) => Ok(fetched),
-            Err(error @ (Error::Canceled | Error::DeadlineExceeded)) => Err(error),
-            // Any other failure takes the usual path through host memory.
-            Err(_) => Ok(None),
-        }
-    }
-
-    /// Fetch a page from a peer straight into a GPU landing buffer (GPUDirect
-    /// RDMA). It does not join or create the host single flight, and a landed
-    /// page is never published to memory or persisted, because there are no
-    /// host bytes. Concurrent sealed fetches share the landed copy through
-    /// `gpu_copies` instead.
+    /// Package host ciphertext for a host-read decrypt.
     ///
-    /// Up to [`LANDING_PROVIDERS`] providers are asked in visit order, one
-    /// CopyOnly request each; a miss or failure moves on to the next. None
-    /// means use the usual path: no landing buffer on the request's GPU, a
-    /// local copy exists, this node owns the page, or every provider asked
-    /// missed or failed. A page a provider sent to host memory instead (no
-    /// free landing slot, or HTTP) is used privately in the same way, so it
-    /// is not fetched twice.
-    async fn land_from_peer(
-        &self,
-        page: &PageId,
-        membership: Arc<crate::topology::Membership>,
-        context: &OriginContext,
-        scope: &RequestScope,
-        budget: &mut AcquisitionBudget,
-        target: &super::sealed::SealedTarget,
-    ) -> Result<Option<super::sealed::Fetched>> {
-        let resolver = &self.dependencies.candidates;
-        if !resolver.landing_ready(target.ordinal)
-            || self
-                .dependencies
-                .writer
-                .copy_only(page)
-                .ok()
-                .flatten()
-                .is_some()
-        {
-            return Ok(None);
-        }
-        if let Some(local) = self.acquire_local_copy(page, scope, false).await? {
-            return Ok(Some(match local {
-                AcquiredPage::Plaintext(result) => super::sealed::Fetched::Page(result),
-                AcquiredPage::Ciphertext(copy) => match self.seal(page, copy, None) {
-                    Ok(sealed) => super::sealed::Fetched::Sealed(sealed),
-                    Err(_) => return Ok(None),
-                },
-            }));
-        }
-        let candidates = resolver
-            .candidates_scoped(membership.clone(), &page.version.object, page.number, scope)
-            .await?;
-        if resolver.is_candidate(&candidates) {
-            return Ok(None);
-        }
-        let order = resolver.visit_order(&candidates, &page.version.object, page.number);
-        let ranks: Vec<usize> = order.ranks().take(LANDING_PROVIDERS).collect();
-        let mut landed = None;
-        for rank in ranks {
-            let destination = candidates.ordered[rank].clone();
-            let delivered = match resolver
-                .request_landing(
-                    &membership,
-                    &destination,
-                    context,
-                    page,
-                    scope,
-                    budget,
-                    target.ordinal,
-                )
-                .await
-            {
-                Ok(delivered) => delivered,
-                Err(error @ (Error::Canceled | Error::DeadlineExceeded)) => return Err(error),
-                // A failed provider: ask the next one.
-                Err(_) => continue,
-            };
-            match delivered {
-                crate::peer::Delivered::Landed(answer) => {
-                    landed = Some(answer);
-                    break;
-                }
-                // The provider sent the page to host memory (no free landing
-                // slot, or HTTP): use it privately rather than fetch it again.
-                crate::peer::Delivered::Response(response) => {
-                    // A miss or unusable answer: ask the next provider.
-                    let Ok(copy) = response_copy(response.response(), page, self.page_size()?)
-                    else {
-                        continue;
-                    };
-                    return Ok(self
-                        .seal(
-                            page,
-                            UnverifiedPage {
-                                copy,
-                                disk_token: None,
-                            },
-                            None,
-                        )
-                        .ok()
-                        .map(super::sealed::Fetched::Sealed));
-                }
-            }
-        }
-        let Some(landed) = landed else {
-            return Ok(None);
-        };
-        let crate::peer::transport::LandedResponse {
-            metadata,
-            envelope,
-            landed,
-            ..
-        } = *landed;
-        if landed.ordinal() != target.ordinal || envelope.page != *page {
-            return Ok(None);
-        }
-        metadata
-            .immutable()
-            .validate_page_in(&envelope, self.page_size()?)?;
-        let sealed = Box::new(super::sealed::SealedPage {
-            fused_store: None,
-            aad: crate::security::page_aad(&envelope)?,
-            key: self.dependencies.crypto.derive_page_key(&envelope)?,
-            metadata,
-            envelope,
-            source: super::sealed::SealedSource::Landed(Arc::new(landed)),
-        });
-        sealed.validate_for(page)?;
-        self.metrics.record(Event::PeerHit, 1);
-        Ok(Some(super::sealed::Fetched::Sealed(sealed)))
-    }
-
-    /// Package host ciphertext for GPU verification or a host-read decrypt.
-    ///
-    /// For a GPU, a registered RDMA page is copied out first, as
-    /// [`Self::decrypt`] does: the sealed page lives until the GPU's decrypt
-    /// and the verdict's persist finish, and a registered buffer held that
-    /// long throttles RDMA receive to the client and disk rate.
-    ///
-    /// For a host-read sink (`host`), a registered page instead keeps its
-    /// buffer and gets empty aligned storage: the crypto worker copies and
-    /// decrypts it in one chunked pass (`DecryptInto::run`), so the page is
-    /// read from memory once instead of twice. The buffer is held only until
+    /// A registered RDMA page keeps its buffer and gets empty aligned storage:
+    /// the crypto worker copies and decrypts it in one chunked pass
+    /// (`DecryptInto::run`), so the page is read from memory once instead of
+    /// twice. The buffer is held only until
     /// that pass ends; the client loop then swaps the verdict's copy for the
-    /// detached one. When the storage cannot be reserved, it detaches as for
-    /// a GPU.
+    /// detached one. When the storage cannot be reserved, it detaches first.
     ///
     /// `host` is Some for a host-read sink, holding the NUMA node of the
     /// crypto helper expected to decrypt the page (the requester's
     /// `reader_numa`); the storage is bound to that node, since its write is
     /// the most NUMA-sensitive part of the fused pass.
+    #[cfg(test)]
     pub(super) fn seal(
         &self,
         page: &PageId,
@@ -1562,95 +1211,10 @@ impl Fill {
         Ok(sealed)
     }
 
-    /// Read a local v2 record's ciphertext straight into GPU staging with
-    /// cuFile. Only the header passes through host memory. None means the
-    /// page must be read through host memory: a miss, a v1 or unaligned
-    /// record, no free staging slot, or cuFile unavailable.
-    async fn stage_from_disk(
-        &self,
-        page: &PageId,
-        scope: &RequestScope,
-        target: &super::sealed::SealedTarget,
-    ) -> Result<Option<Box<super::sealed::SealedPage>>> {
-        let helper = target.helper()?;
-        if helper.free_slots(target.ordinal) == 0 {
-            helper
-                .counters()
-                .exhausted
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return Ok(None);
-        }
-        let Some(record) = self
-            .dependencies
-            .disk
-            .direct_read(page, scope, |amount| {
-                self.reserve_with_reclamation(
-                    &page.version.object.cache,
-                    ResourceClass::Ciphertext,
-                    amount,
-                )
-            })
-            .await?
-        else {
-            return Ok(None);
-        };
-        if !record.ciphertext.aligned {
-            return Ok(None);
-        }
-        let Some(fd) = host_descriptor(&record.ciphertext.descriptor) else {
-            return Ok(None);
-        };
-        let envelope = record.envelope.clone();
-        if record.ciphertext.length != envelope.ciphertext_length as usize {
-            return Ok(None);
-        }
-        let aad = crate::security::page_aad(&envelope)?;
-        let key = self.dependencies.crypto.derive_page_key(&envelope)?;
-        let read_length = record.read_length;
-        let staged = helper
-            .stage_file(
-                target.ordinal,
-                fd,
-                record.ciphertext.offset,
-                read_length as u64,
-                scope,
-            )
-            .await;
-        // The read finished (or was abandoned): the bytes may now be recycled.
-        let crate::store::DirectRecord {
-            token,
-            metadata,
-            lease,
-            ..
-        } = record;
-        drop(lease);
-        let staged = match staged {
-            Ok(staged) => staged,
-            Err(error @ (Error::Canceled | Error::DeadlineExceeded)) => return Err(error),
-            Err(_) => return Ok(None),
-        };
-        let sealed = Box::new(super::sealed::SealedPage {
-            fused_store: None,
-            metadata,
-            envelope,
-            aad,
-            key,
-            source: super::sealed::SealedSource::Staged {
-                staged: Arc::new(staged),
-                token,
-            },
-        });
-        sealed.validate_for(page)?;
-        self.metrics.record(Event::DiskHit, 1);
-        self.metrics.record(Event::GpuDirectDiskRead, 1);
-        self.metrics
-            .record(Event::GpuDirectDiskReadBytes, read_length as u64);
-        Ok(Some(sealed))
-    }
-
-    /// Act on the GPU's verdict for a sealed page this worker supplied: a
-    /// rejected copy is dropped from memory and disk, as a failed CPU decrypt
-    /// would drop it; an authenticated network copy may now be persisted.
+    /// Act on a host-read sink's verdict for a sealed page this worker
+    /// supplied: a rejected copy is dropped from memory and disk, as a failed
+    /// CPU decrypt would drop it; an authenticated network copy may now be
+    /// persisted.
     pub(crate) fn sealed_verdict(&self, report: super::sealed::SealedReport, passed: bool) {
         let super::sealed::SealedReport {
             page, copy, token, ..
@@ -1681,8 +1245,6 @@ impl Fill {
         if let Some(token) = &token {
             let _ = self.dependencies.disk.invalidate(token);
         }
-        // Later sealed fetches must not reuse the rejected GPU copy.
-        self.gpu_copies.forget(&page);
     }
 
     /// Warm gates own transfer exclusion until accepted acquisition work is fenced.

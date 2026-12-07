@@ -49,17 +49,18 @@ type Handoff = mailbox::Mailbox<Work, Result<Value>, AcquisitionBudget, RequestS
 struct Mailbox {
     worker: WorkerId,
     inner: Arc<Handoff>,
-    /// Failed GPU verdicts the mailbox could not carry. The owning endpoint
-    /// applies them on its next poll so a corrupt copy is never left eligible.
+    /// Failed host-read verdicts the mailbox could not carry. The owning
+    /// endpoint applies them on its next poll so a corrupt copy is never left
+    /// eligible.
     failed_verdicts: std::sync::Mutex<Vec<super::sealed::SealedReport>>,
     /// Failed verdicts lost because `failed_verdicts` was full; the owner
     /// counts them so a corrupt copy left eligible is visible.
     dropped_verdicts: std::sync::atomic::AtomicU64,
 }
 
-/// Bound on retained failed verdicts per worker. Each entry is one failed GPU
-/// verification; beyond this the owner is far behind: the oldest are kept and
-/// the rest are counted in `racer_failed_verdicts_dropped_total`.
+/// Bound on retained failed verdicts per worker. Each entry is one failed
+/// host-read verification; beyond this the owner is far behind: the oldest
+/// are kept and the rest are counted in `racer_failed_verdicts_dropped_total`.
 const FAILED_VERDICT_LIMIT: usize = 4096;
 
 impl Mailbox {
@@ -160,15 +161,16 @@ enum Work {
         std::sync::Arc<crate::topology::Membership>,
         ChargedOriginContext,
     ),
-    /// One read window page for direct GPU delivery: like `Fetch`, but
-    /// ciphertext the GPU can verify is returned sealed.
+    /// One read window page for direct host-read delivery: like `Fetch`,
+    /// but ciphertext the CPU verifies into the client's mapping is returned
+    /// sealed.
     FetchSealed(
         PageId,
         std::sync::Arc<crate::topology::Membership>,
         ChargedOriginContext,
         super::sealed::SealedTarget,
     ),
-    /// The GPU's verdict on a sealed page this worker supplied.
+    /// A host-read sink's verdict on a sealed page this worker supplied.
     SealedVerdict(super::sealed::SealedReport, bool),
     Publish(VersionMetadata),
     Retained(ObjectVersion),
@@ -665,8 +667,8 @@ impl WorkerDirectory {
             }
         }))
     }
-    /// Like [`Self::start_page`], but ciphertext the GPU behind `target`
-    /// can verify comes back sealed instead of decrypted on the CPU.
+    /// Like [`Self::start_page`], but ciphertext the host-read sink behind
+    /// `target` verifies comes back sealed instead of decrypted on the CPU.
     pub(crate) fn start_page_sealed(
         &self,
         page: PageId,
@@ -694,7 +696,8 @@ impl WorkerDirectory {
         }))
     }
 
-    /// Tell a sealed page's owner what the GPU decided, in the background.
+    /// Tell a sealed page's owner what the CPU decrypt decided, in the
+    /// background.
     pub(crate) fn report_sealed(
         &self,
         drivers: &std::rc::Rc<crate::drivers::DriverQueue>,
@@ -705,9 +708,6 @@ impl WorkerDirectory {
         let Ok(owner) = self.page_owner(&report.page) else {
             return;
         };
-        // A passed landed page has nothing for its owner to act on, so its
-        // verdict is settled here and never takes a retained slot. A failed
-        // one goes to the owner, which may be sharing the landed copy.
         if self.is_local(owner) || !report.has_owner_state(passed) {
             if let Ok(local) = self.local() {
                 local.fill.sealed_verdict(report, passed);
@@ -901,7 +901,8 @@ impl WorkerEndpoint {
         self.directory.simulation_crash();
         self.active.simulation_crash();
     }
-    /// Apply failed GPU verdicts other workers could not send through the mailbox.
+    /// Apply failed host-read verdicts other workers could not send through
+    /// the mailbox.
     fn apply_failed_verdicts(&self) {
         let dropped = self
             .mailbox
@@ -1300,17 +1301,6 @@ mod tests {
             page: page.clone(),
             copy: None,
             token: Some(crate::store::ReadToken::for_test(page)),
-            landed: false,
-        }
-    }
-    /// A landed page's report: nothing for the owner to persist or drop,
-    /// but a failure must reach the owner's shared GPU copies.
-    fn landed_report(page: PageId) -> super::super::sealed::SealedReport {
-        super::super::sealed::SealedReport {
-            page,
-            copy: None,
-            token: None,
-            landed: true,
         }
     }
     /// Deliver retained verdicts through the owner's endpoint and count them.
@@ -1382,53 +1372,6 @@ mod tests {
             directory.report_sealed(&queue, failed_report(page), false, &scope());
         }
         assert_eq!(directory.mailboxes[1].take_failed_verdicts().len(), 1);
-    }
-    /// Run `report_sealed` for a landed page owned by worker 1 from worker 0,
-    /// and return worker 0's new CorruptMiss count and worker 1's mailbox.
-    fn landed_verdict(env: &racer_io::Env, passed: bool) -> (u64, usize) {
-        let queue = Rc::new(crate::drivers::DriverQueue::new(64));
-        let workers = vec![WorkerId(0), WorkerId(1)];
-        let directory = std::rc::Rc::new(
-            WorkerDirectory::new(
-                Arc::new(WorkerMap::new(workers.clone()).unwrap()),
-                workers,
-                4,
-                racer_io::WorkerCtx::host(),
-            )
-            .unwrap(),
-        );
-        directory.mailboxes[1].install().unwrap();
-        let page = page_owned_by(&directory, WorkerId(1));
-        let (local, _fixture) = crate::read::tests::admission_coordinator(env);
-        let before = local
-            .fill
-            .metrics
-            .count(crate::telemetry::Event::CorruptMiss);
-        {
-            let _local = directory.simulation_scope(Some((WorkerId(0), local.clone())));
-            directory.report_sealed(&queue, landed_report(page), passed, &scope());
-        }
-        let local_misses = local
-            .fill
-            .metrics
-            .count(crate::telemetry::Event::CorruptMiss)
-            - before;
-        let outstanding = directory.mailboxes[1].outstanding();
-        assert!(directory.mailboxes[1].take_failed_verdicts().is_empty());
-        (local_misses, outstanding)
-    }
-    #[test]
-    /// The owner may share a landed copy with other sealed fetches, so a
-    /// failed verdict goes to it rather than settling on the reporter.
-    fn failed_landed_verdict_goes_to_the_owner() {
-        let env = racer_io::Env::host();
-        assert_eq!(landed_verdict(&env, false), (0, 1));
-    }
-    #[test]
-    /// A passed landed page leaves the owner nothing to do.
-    fn passed_landed_verdict_settles_locally() {
-        let env = racer_io::Env::host();
-        assert_eq!(landed_verdict(&env, true), (0, 0));
     }
     #[test]
     fn failed_sealed_verdicts_are_bounded() {

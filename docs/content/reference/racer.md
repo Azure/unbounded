@@ -1532,7 +1532,7 @@ Persist scrape configuration on workload templates or supported overrides, not o
 ### GPU metrics
 
 `/metrics` also reports `gpu-read` state. Labels have fixed values or come
-from the GPUs the dataplane found and the active RDMA rails.
+from the GPUs the dataplane found.
 
 | Metric | Type | Meaning |
 |--------|------|---------|
@@ -1546,36 +1546,12 @@ The rest are reported only when `racer_gpu_enabled` is 1:
 
 | Metric | Type | Meaning |
 |--------|------|---------|
-| `racer_gpu_decrypt_available{ordinal,uuid}` | gauge | 1 when the GPU can decrypt sealed pages. 0 means pages for it are decrypted by the CPU. |
-| `racer_gpu_staging_slots_free{ordinal}` | gauge | Free cuFile staging slots on the GPU. |
 | `racer_gpu_executor_queued{ordinal}` | gauge | Pages queued or running on the GPU's executor. |
-| `racer_gpu_cufile_enabled` | gauge | 1 while cuFile reads are on. A driver-level failure turns it off until restart. |
-| `racer_gpu_cufile_disabled_total{reason}` | counter | Times cuFile was turned off for the node: `driver_open`, `staging_register`, or `file_open` (a file registration error other than unsupported). |
-| `racer_gpu_cufile_unsupported_total` | counter | Devices (`st_dev`) whose files cuFile reported as unsupported. Files on such a device are read through host memory; cuFile stays on for other devices. |
-| `racer_gpu_read_pages_total{decrypt}` | counter | Pages written to GPU memory: `gpu` (decrypted on the GPU) or `cpu` (plaintext from host memory, decrypted by the CPU or already cached). |
-| `racer_gpu_pages_rejected_total` | counter | Sealed pages the GPU rejected for a tag mismatch. |
-| `racer_failed_verdicts_dropped_total` | counter | Failed GPU verdicts lost because the owner worker was far behind. The owner keeps serving the rejected copy, so a nonzero value means corrupt copies may stay eligible. |
-| `racer_gpu_cufile_staged_pages_total` | counter | Pages cuFile read from disk straight into GPU staging. |
-| `racer_gpu_cufile_failures_total` | counter | cuFile reads or registrations that failed. The page is read through host memory instead. |
-| `racer_gpu_staging_exhausted_total` | counter | Disk reads that found no free staging slot and went through host memory. |
-| `racer_gpu_landed_pages_decrypted_total` | counter | Pages decrypted on the GPU from an RDMA landing buffer. |
-| `racer_gpu_peer_copies_total` | counter | Encrypted pages copied from another GPU over NVLink or PCIe peer-to-peer. |
-| `racer_gpu_peer_copy_bytes_total` | counter | Encrypted bytes copied between GPUs over a peer path. |
-| `racer_gpu_peer_failures_total` | counter | Peer copies that failed. Each turns that GPU pair's peer path off until restart. |
-| `racer_gpu_peer_bounces_total` | counter | Encrypted pages moved from another GPU through host memory, because the pair has no peer path or it was turned off. |
+| `racer_gpu_read_pages_total` | counter | Verified pages copied from host memory into GPU memory. |
 | `racer_gpu_executor_queue_full_total` | counter | Pages refused because their GPU's executor queue was full. The read fails as overloaded. |
+| `racer_failed_verdicts_dropped_total` | counter | Failed host-read verdicts lost because the owner worker was far behind. The owner keeps serving the rejected copy, so a nonzero value means corrupt copies may stay eligible. |
 | `racer_gpu_open_requests` | gauge | `gpu-read` requests that hold GPU resources now. |
 | `racer_gpu_leaked_resources` | gauge | GPU resources leaked on purpose after a failed release. |
-
-When GPU landing is configured (GPU decrypt and RDMA both on), each active
-rail also reports the following. Each decrypting GPU's landing buffer is split
-into one slice per rail, so the `{rail,ordinal}` series are per slice.
-
-| Metric | Type | Meaning |
-|--------|------|---------|
-| `racer_gpu_landing_enabled{rail}` | gauge | 1 when at least one GPU landing slice is registered on the rail. |
-| `racer_gpu_landing_slots{rail,ordinal}` | gauge | NIC slots in GPU `ordinal`'s landing slice on the rail. |
-| `racer_gpu_landing_exhausted_total{rail,ordinal}` | counter | Landing grants for that slice that found no free slot. The page lands in host memory instead. |
 
 ## Upgrade and recovery
 
@@ -1740,94 +1716,34 @@ container already sets `RACER_SOCKET` or mounts that path.
 GPU reads let a client on the node read an object straight into its own NVIDIA
 GPU memory. They need:
 
-- A dataplane image built with CUDA. The released `racer` image is,
-  so no setup is needed. It runs on nodes without GPUs too. An image built with
-  `--build-arg RACER_NATIVE_CUDA=false` has no GPU reads.
+- A dataplane image built with the `cuda` feature. The released `racer` image
+  is, so no setup is needed. It runs on nodes without GPUs too. An image built
+  with `--build-arg RACER_NATIVE_CUDA=false` has no GPU reads.
 - An NVIDIA node set up by the unbounded agent, which installs the NVIDIA
   container runtime and a CDI spec.
 - `RACER_ENABLE_GPU` in `racer-settings`. `auto`, the default, does
   not touch any GPU until a client sends the first `gpu-read`. Only then does
-  the dataplane load CUDA, look for GPUs, and turn GPU mode on, or off if it
-  finds no usable GPU. It does not try again until the pod restarts. `true`
-  sets up the GPUs at startup and makes startup fail when there is no usable
-  GPU. `false` turns it off.
+  the dataplane load the CUDA driver, look for GPUs, and turn GPU mode on, or
+  off if it finds no usable GPU. It does not try again until the pod restarts.
+  `true` sets up the GPUs at startup and makes startup fail when there is no
+  usable GPU. `false` turns it off.
 
-When it sets up the GPUs, the dataplane logs each GPU it finds: ordinal, UUID, PCI address,
-NUMA node, compute mode, and whether it can use it. It skips GPUs in
-`EXCLUSIVE_PROCESS` or `PROHIBITED` mode. One helper thread does all GPU work
-for the process, except cuFile disk reads, which run on four reader threads. At most 256 GPU reads run at once; more get 503.
+When it sets up the GPUs, the dataplane logs each GPU it finds: ordinal, UUID,
+PCI address, NUMA node, compute mode, and whether it can use it. It skips GPUs
+in `EXCLUSIVE_PROCESS` or `PROHIBITED` mode. One coordinator thread loads the
+driver, discovers GPUs, and imports client allocations, and one executor
+thread per GPU copies pages into them. At most 256 GPU reads run at once; more
+get 503.
 
-Where the bytes come from decides who decrypts them:
+The CPU verifies and decrypts every page exactly as for a host read or a plain
+`GET`, then copies the verified plaintext into the client's GPU allocation.
+This covers pages already plaintext in memory, pages fetched from an origin or
+peer, and pages read from local disk. There is no GPU decryption, no direct
+disk-to-GPU path (GPUDirect Storage), and no GPU-to-GPU ciphertext sharing.
+The GPU sees only verified plaintext.
 
-- A page whose plaintext another read still holds in memory is copied to the
-  GPU. The memory cache itself keeps only encrypted pages.
-- A page fetched from the origin is encrypted on the CPU, so its plaintext is
-  copied to the GPU too.
-- Other pages reach the GPU still encrypted, and the GPU checks and decrypts
-  them. This covers pages kept encrypted in memory, pages on local disk, and
-  pages from peers. The CPU does not decrypt them.
-- A page on local disk is read straight from the disk into GPU memory with
-  cuFile when it can be. Otherwise the CPU reads it and copies it to the GPU.
-  This needs GPUDirect Storage on the host (`nvidia-fs`, or PCIe P2PDMA).
-  The dataplane asks cuFile for PCI P2PDMA when `/host/dev` has no
-  `nvidia-fs*` device. With P2PDMA on, cuFile does not fall
-  back to `nvidia-fs`. The `stage=gpu state=enabled` line reports the result
-  as `pci_p2pdma=<bool>`.
-  `racer_gpu_direct_disk_reads_total` and
-  `racer_gpu_direct_disk_read_bytes_total` count these reads. After a cuFile
-  driver or registration failure the dataplane logs
-  `stage=gpu state=cufile-disabled step=<step> reason=<error> hint=<text>`
-  once, where `<step>` is the `racer_gpu_cufile_disabled_total` reason, and
-  reads through host memory until it restarts. When cuFile only rejects a
-  file because its filesystem or device is not supported, the dataplane logs
-  `stage=gpu state=cufile-unsupported dev=<major>:<minor> reason=<error> hint=<text>` once
-  for that device, reads files on that device through host memory until it
-  restarts, and keeps cuFile on for other devices. See
-  [cuFile troubleshooting](#cufile-troubleshooting).
-- When several `gpu-read` requests want the same page at once, such as every
-  GPU loading the same model weights, the page is read from disk or a peer
-  only once. A request for the same GPU, or for a GPU that can copy from it
-  directly (peer access), reuses that encrypted copy. GPUs that cannot copy
-  from each other each read the page
-  once and share it among requests for that GPU. Each GPU still checks
-  and decrypts the page itself. The copy is reused only while some request
-  still holds it. `racer_gpu_direct_joined_total` counts reused copies.
-
-- With RDMA on, a page from a peer can be written by the peer's NIC straight
-  into GPU memory on this node (GPUDirect RDMA). See below.
-
-If the GPU finds a damaged page, the read fails and the dataplane drops that
-copy from memory or disk, as it does when the CPU finds one.
-
-When a shared GPU fetch finishes without putting the page in GPU memory, the
-requests waiting on it read the page through host memory rather than each
-trying cuFile or a landing again. If the fetching request is canceled, a
-waiting request tries the GPU fetch itself.
-
-When both GPU reads and RDMA are on, each GPU that can decrypt gets a landing
-buffer of 256 MiB (per GPU, not per rail), split into page
-slots. The buffer is divided across the RDMA rails, so every GPU can land
-pages over every rail. If the buffer has fewer slots than there are rails,
-the rails on the GPU's NUMA node come first. A GPU read that needs a page
-from a peer asks up to two providers, in turn, to write the encrypted page
-into a free slot of that GPU's share on the link's rail. The GPU then checks
-and decrypts it. Such a page is not kept in memory or written to disk,
-because the host never has its bytes, but concurrent GPU reads of the same
-page may share it while any of them still holds it. When no slot is free or
-anything fails, the page comes through host memory as before. Landing buffers are registered when GPU mode turns
-on and at each RDMA activation, and freed when the RDMA node closes or when no rail could register
-them. They are not resized at runtime. The dataplane logs `stage=gpu-landing` lines when it registers them, and
-`racer_rdma_pages_landed_total` counts pages that landed in GPU memory.
-
-The dataplane keeps 256 MiB of staging memory on each GPU for encrypted
-pages. It is split into slots of one page rounded up to whole 2 MiB pages (18 MiB). Two
-slots are needed for decryption, so a smaller cap means the CPU decrypts. The
-other slots hold pages read with cuFile. When all of them are in use, the
-dataplane reads the next page through host memory instead. If the image has no
-GPU decrypt support, the CPU decrypts every page.
-
-A GPU read fetches its whole range window directly, with cuFile where it can,
-so more reads in flight from the client keep more disk reads in flight.
+A GPU read fetches its whole range window directly, so more reads in flight
+from the client keep more page fetches in flight.
 
 The dataplane does not request `nvidia.com/gpu`. It is privileged, so it
 already sees `/dev/nvidia*`. It only needs the host driver libraries.
@@ -1835,79 +1751,34 @@ already sees `/dev/nvidia*`. It only needs the host driver libraries.
 The operator reads it and changes the DaemonSet:
 
 | `RACER_NVIDIA` | Behavior |
-|--------------------------|----------|
-| `env` (default) | Sets `NVIDIA_VISIBLE_DEVICES=all` and `NVIDIA_DRIVER_CAPABILITIES=compute,utility` on the dataplane container, mounts the host `/run/udev` read-only at `/run/udev` (cuFile reads each slab device's filesystem type from the udev database), and mounts a 64 MiB `emptyDir` at `/var/log/cufile` for the cuFile log. The NVIDIA runtime injects the libraries. Other runtimes ignore these variables, so nodes without NVIDIA are not affected |
+|----------------|----------|
+| `env` (default) | Sets `NVIDIA_VISIBLE_DEVICES=all` and `NVIDIA_DRIVER_CAPABILITIES=compute,utility` on the dataplane container. The NVIDIA runtime injects the driver libraries. Other runtimes ignore these variables, so nodes without NVIDIA are not affected |
 | `cdi` | Everything `env` adds, plus the Pod annotation `cdi.k8s.io/racer: nvidia.com/gpu=all`. containerd fails to create the container on any node that cannot resolve this CDI device, so use it only when every dataplane node has an NVIDIA CDI spec |
-| `off` | Adds none of these: no NVIDIA variables, no CDI annotation, no `/run/udev` mount, and no cuFile log volume. Without driver libraries there is no GPU, so cuFile is not used |
-
-The dataplane image ships `/etc/racer/cufile.json` and sets
-`CUFILE_ENV_PATH_JSON` to it. It turns off cuFile compatibility mode, so
-cuFile fails instead of copying through host memory and Racer uses its own
-host read path, and it logs errors to one file per process,
-`/var/log/cufile/cufile_<pid>_<date>.log`. Other
-cuFile settings keep their built-in defaults. To use your own file, build an
-image from the dataplane image that adds it, and set `CUFILE_ENV_PATH_JSON`
-in `racer-settings`. Setting `CUFILE_ALLOW_COMPAT_MODE=true`
-turns compatibility mode back on.
+| `off` | Adds neither the variables nor the CDI annotation. Without driver libraries there is no GPU |
 
 On nodes set up by the unbounded agent, the NVIDIA runtime is the default
 containerd runtime and runs in CDI mode, so `env` is enough there. These env
 entries are operator wiring: workload overrides cannot change them.
 
-### cuFile troubleshooting
-
-When cuFile is turned off, the `reason=` of the `stage=gpu` line names the
-cuFile status, for example
-`cuFile call failed with status 5001 (CU_FILE_DRIVER_NOT_INITIALIZED)`, and
-`hint=` says what to check. cuFile's own log for the dataplane process is in
-`/var/log/cufile/` in the dataplane container.
-
-GB200 and other Grace hosts usually have no `nvidia-fs`, so cuFile reads local
-NVMe over PCI P2PDMA. That needs:
-
-- Linux 6.2 or later and the NVIDIA open kernel module.
-- GPU persistence mode on (`nvidia-smi -pm 1`).
-- An ext4 cache filesystem mounted with an explicit `data=ordered` option.
-  ext4 journals in ordered mode by default, but cuFile only accepts the
-  filesystem when the option is in the mount table.
-- No RAID0 or NVMe multipath under the cache filesystem. P2PDMA supports
-  neither.
-
-| Status | Step | Meaning and fix |
-|--------|------|-----------------|
-| 5001 `CU_FILE_DRIVER_NOT_INITIALIZED` | `driver_open` | `nvidia-fs.ko` is not loaded and P2PDMA is off or did not start. Install `nvidia-fs`, or remove it so P2PDMA is used. If P2PDMA is already on, check the kernel version and the open kernel module. |
-| 5008 `CU_FILE_IO_NOT_SUPPORTED` | file registration (`cufile-unsupported`) | The filesystem is not eligible for GPUDirect Storage. Mount ext4 with `data=ordered`, and remove RAID0 or NVMe multipath. |
-| 5009 `CU_FILE_DEVICE_NOT_SUPPORTED`, 5018 `CU_FILE_INVALID_FILE_TYPE` | file registration (`cufile-unsupported`) | cuFile does not support the device or file type. Files on that device are read through host memory. |
-| 5011 `CU_FILE_CUDA_DRIVER_ERROR` | any | A CUDA call inside cuFile failed. See the cuFile log. |
-
 ### Testing on GPUs
 
-Regular CI has no GPU. It compiles the decrypt kernels with `nvcc` and runs
-them on the CPU through an emulation, but never loads them on a GPU. On a
-machine with an NVIDIA driver, `nvcc`, and Rust, run:
+Regular CI has no GPU. It compiles the GPU crate's native and simulation
+backends and runs the simulation tests. On a machine with an NVIDIA driver and
+Rust, run:
 
 ```sh
 make racer-gpu-test
 ```
 
-This builds `libracer_gpu_cuda.so.1` with its kernels and runs the hardware
-tests in `cmd/racer/gpu/tests/hardware.rs`: shim load, device
-discovery, import of an exported client allocation, copies, fences and
-callbacks, GPU decrypt checked against the CPU, staging dma-buf export,
-copies between two GPUs, and cuFile driver open and reads. It fails when no
-GPU is found; pass `RACER_GPU_TESTS=1` to skip instead. cuFile tests skip when
-cuFile cannot open or the directory does not support `O_DIRECT` (set
-`RACER_GPU_TEST_DIR`); set `RACER_GPU_TESTS_CUFILE=require` to make that a
-failure. One test reruns the cuFile tests with PCI P2PDMA on. The dma-buf and
-two-GPU tests skip without driver support or a second GPU unless
-`RACER_GPU_TESTS_DMABUF` or `RACER_GPU_TESTS_MULTI` is `require`.
+This runs the hardware tests in `cmd/racer/gpu/tests/hardware.rs`: driver
+load, device discovery, import of an exported client allocation, host-to-GPU
+copies, fences, callbacks, and pinned host memory. It fails when no GPU is
+found; pass `RACER_GPU_TESTS=1` to skip instead.
 
 Next it runs the dataplane's GPU tests (`gpu::hardware::` in the `racer`
-crate, built with the `cuda` feature) on the real shim: decrypting host and
-disk ciphertext into an exported allocation, requests sharing the executor
-streams, cuFile staging or the reason it is off, staged ciphertext crossing
-GPUs, and a `gpu-read` over the client socket from origin, memory, and disk,
-including its latency metrics. PCI P2PDMA is chosen as in the dataplane.
+crate, built with the `cuda` feature): CPU-verified plaintext copies into an
+exported allocation and a `gpu-read` over the client socket from origin,
+memory, and disk, including its latency metrics.
 
 It then runs the Python tests marked `gpu` in a separate virtual environment
 (`tmp/racer-python-gpu-venv`) with torch from `RACER_TORCH_INDEX` (CUDA 12.8
@@ -1924,9 +1795,7 @@ skipped; set `RACER_GPU_E2E=require` to make it a failure.
 The `racer gpu` workflow (`.github/workflows/racer-gpu.yaml`) runs this target
 nightly and on demand. It runs only when the repository variable
 `RACER_GPU_RUNNER` holds the GPU runner labels as a JSON array, for example
-`["self-hosted", "linux", "gpu"]`. Set `RACER_GPU_CUFILE=require` on runners
-with GPUDirect Storage and `RACER_GPU_MULTI=require` on runners with two or more
-GPUs so those tests cannot pass by skipping.
+`["self-hosted", "linux", "gpu"]`.
 
 See [Load vLLM models from Racer]({{< relref "guides/racer-vllm" >}}).
 

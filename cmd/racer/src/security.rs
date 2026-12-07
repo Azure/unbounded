@@ -432,8 +432,9 @@ impl PageCrypto {
         }
     }
     /// Derive the AES-256-GCM key and nonce that XAES-256-GCM uses for this
-    /// page, so a GPU can authenticate and decrypt it. Checks the cache, key ID
-    /// and purpose exactly as [`Self::decrypt`] does. The derived key is valid
+    /// page, so a host-read sink can authenticate and decrypt it on the CPU.
+    /// Checks the cache, key ID and purpose exactly as [`Self::decrypt`] does.
+    /// The derived key is valid
     /// for this one page nonce and is wiped on drop. Three AES blocks, so it
     /// runs on the I/O thread rather than queueing on the crypto worker.
     pub(crate) fn derive_page_key(

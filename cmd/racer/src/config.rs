@@ -143,25 +143,6 @@ pub struct Config {
     /// `gpu-read` support. Resolved against hardware at startup, on the GPU
     /// helper thread, because GPU handles cannot move between threads.
     pub enable_gpu: GpuMode,
-    /// Per-GPU size of the dataplane-owned staging buffer that `gpu-read`
-    /// decrypts sealed (ciphertext) pages through: two scratch slots plus
-    /// slots for cuFile reads. Allocated on a GPU's first sealed page; pages
-    /// that arrive as plaintext are copied straight to the client and never
-    /// touch it. Below two slots, GPU decrypt is off and the CPU decrypts.
-    pub gpu_staging_bytes: u64,
-    /// Per-GPU GPU memory that peers' NICs write `gpu-read` ciphertext into
-    /// over RDMA (GPUDirect RDMA landing). 0 turns landing off.
-    pub gpu_landing_bytes: u64,
-    /// `RACER_GPU_PCI_P2PDMA`: ask cuFile to read local NVMe into GPU memory
-    /// over PCI P2PDMA (`use_pci_p2pdma`) instead of nvidia-fs. `None` is
-    /// `auto`, the default: on when the device directory has no
-    /// `nvidia-fs*` device ([`crate::gpu::pci_p2pdma`]).
-    pub gpu_pci_p2pdma: Option<bool>,
-    /// `RACER_GPU_PEER`: `auto` (default) lets one GPU copy another GPU's
-    /// sealed ciphertext over NVLink or PCIe peer-to-peer when the driver
-    /// allows it; `off` never enables peer access and moves such ciphertext
-    /// through host memory instead.
-    pub gpu_peer: bool,
     /// Peer-only TCP_NODELAY. Peer exchanges are strictly request/response with
     /// multi-segment signed heads, so Nagle stalls every round on a delayed ACK.
     /// Defaults on; set false only to reproduce the pre-nodelay socket behavior.
@@ -427,14 +408,6 @@ impl Config {
             enable_rdma,
             rdma_page_timeout: Duration::from_millis(5000),
             enable_gpu,
-            gpu_staging_bytes: u("RACER_GPU_STAGING_BYTES"),
-            gpu_landing_bytes: u("RACER_GPU_LANDING_BYTES"),
-            gpu_pci_p2pdma: match word("RACER_GPU_PCI_P2PDMA") {
-                "true" => Some(true),
-                "false" => Some(false),
-                _ => None,
-            },
-            gpu_peer: word("RACER_GPU_PEER") == "auto",
             peer_tcp_nodelay: true,
             memory_pressure: true,
             pprof_enabled: flag("RACER_PPROF_ENABLED"),
@@ -803,16 +776,6 @@ pub enum GpuMode {
     /// Never serve `gpu-read`; answer 501.
     Disabled,
 }
-
-/// Default `RACER_GPU_STAGING_BYTES`: 256 MiB per GPU.
-pub const DEFAULT_GPU_STAGING_BYTES: u64 = 256 * 1024 * 1024;
-
-/// Default `RACER_GPU_LANDING_BYTES`: 256 MiB per GPU.
-pub const DEFAULT_GPU_LANDING_BYTES: u64 = 256 * 1024 * 1024;
-
-/// GPU staging is allocated in 2 MiB device granules, so the cap must be a
-/// whole number of them.
-pub const GPU_STAGING_UNIT: u64 = 2 * 1024 * 1024;
 
 /// Read every `RACER_*` variable and every other table name from the process
 /// environment. Non-Unicode names are skipped, since no table name can match
@@ -1183,8 +1146,6 @@ mod tests {
         let limits = Limits::default();
         assert_eq!(config.limits, limits);
         assert_eq!(config.prefetch, crate::prefetch::Config::default());
-        assert_eq!(config.gpu_staging_bytes, DEFAULT_GPU_STAGING_BYTES);
-        assert_eq!(config.gpu_landing_bytes, DEFAULT_GPU_LANDING_BYTES);
         assert_eq!(
             config.page_hedge.bytes,
             crate::read::candidates::DUPLICATE_BYTES
@@ -1808,10 +1769,9 @@ mod tests {
     }
 
     #[test]
-    fn gpu_mode_and_staging_bytes_parse_and_validate() {
+    fn gpu_mode_parses_and_validates() {
         let config = parse(&[]).unwrap();
         assert_eq!(config.enable_gpu, GpuMode::Auto);
-        assert_eq!(config.gpu_staging_bytes, 256 << 20);
         for (value, mode) in [
             ("auto", GpuMode::Auto),
             ("true", GpuMode::Required),
@@ -1825,71 +1785,20 @@ mod tests {
         for value in ["TRUE", "1", "yes", "", " auto"] {
             assert!(parse(&[("RACER_ENABLE_GPU", value)]).is_err(), "{value:?}");
         }
-        assert_eq!(
-            parse(&[("RACER_GPU_STAGING_BYTES", "4194304")])
-                .unwrap()
-                .gpu_staging_bytes,
-            4 << 20
-        );
-        for value in [
-            "0",
-            "1048576",
-            "3145728",
-            "-2097152",
-            "2MiB",
-            "18446744073709551616",
+    }
+
+    #[test]
+    fn gpu_direct_settings_are_retired() {
+        for name in [
+            "RACER_GPU_STAGING_BYTES",
+            "RACER_GPU_LANDING_BYTES",
+            "RACER_GPU_PCI_P2PDMA",
+            "RACER_GPU_PEER",
         ] {
-            assert!(
-                parse(&[("RACER_GPU_STAGING_BYTES", value)]).is_err(),
-                "{value:?}"
-            );
-        }
-        assert_eq!(
-            parse(&[]).unwrap().gpu_landing_bytes,
-            DEFAULT_GPU_LANDING_BYTES
-        );
-        for (value, bytes) in [("0", 0), ("4194304", 4 << 20)] {
-            assert_eq!(
-                parse(&[("RACER_GPU_LANDING_BYTES", value)])
-                    .unwrap()
-                    .gpu_landing_bytes,
-                bytes
-            );
-        }
-        for value in ["1048576", "3145728", "-2097152", "2MiB"] {
-            assert!(
-                parse(&[("RACER_GPU_LANDING_BYTES", value)]).is_err(),
-                "{value:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn gpu_pci_p2pdma_parses_and_validates() {
-        assert_eq!(parse(&[]).unwrap().gpu_pci_p2pdma, None);
-        for (value, setting) in [("auto", None), ("true", Some(true)), ("false", Some(false))] {
-            assert_eq!(
-                parse(&[("RACER_GPU_PCI_P2PDMA", value)])
-                    .unwrap()
-                    .gpu_pci_p2pdma,
-                setting
-            );
-        }
-        for value in ["TRUE", "AUTO", "1", "yes", "", " true"] {
-            assert!(
-                parse(&[("RACER_GPU_PCI_P2PDMA", value)]).is_err(),
-                "{value:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn gpu_peer_parses_auto_and_off() {
-        assert!(parse(&[]).unwrap().gpu_peer);
-        assert!(parse(&[("RACER_GPU_PEER", "auto")]).unwrap().gpu_peer);
-        assert!(!parse(&[("RACER_GPU_PEER", "off")]).unwrap().gpu_peer);
-        for value in ["", "on", "true", "false", "AUTO", "Off"] {
-            assert!(parse(&[("RACER_GPU_PEER", value)]).is_err(), "{value:?}");
+            assert!(RETIRED.contains(&name), "{name}");
+            assert!(!TABLE.iter().any(|var| var.name == name), "{name}");
+            // Ignored like any retired name, in debug and release builds.
+            parse(&[(name, "4194304")]).unwrap();
         }
     }
 
