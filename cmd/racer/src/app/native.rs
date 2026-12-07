@@ -3329,7 +3329,7 @@ mod tests {
 
     #[cfg(feature = "rdma")]
     #[test]
-    #[ignore = "requires actual ABI v1 libibverbs adapter and zero usable type-2B ports"]
+    #[ignore = "requires actual ABI v10 libibverbs adapter and zero usable type-2B ports"]
     fn configured_native_no_device_activation_keeps_http_available() {
         // Enforce the environment before testing app fallback; missing libraries
         // or a hardware-capable host must not masquerade as no-device coverage.
@@ -3345,7 +3345,7 @@ mod tests {
             let abi: unsafe extern "C" fn() -> u32 = std::mem::transmute(abi);
             let discover: unsafe extern "C" fn(*mut libc::c_void, u32) -> libc::c_int =
                 std::mem::transmute(discover);
-            assert_eq!(abi(), 1);
+            assert_eq!(abi(), 10, "native adapter ABI");
             assert_eq!(
                 discover(std::ptr::null_mut(), 0),
                 0,
