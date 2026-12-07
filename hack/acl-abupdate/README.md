@@ -157,21 +157,28 @@ system store, and centerpivot through the Site's `caConfigMap`.
    agent's config, binary, and bootstrap unit, with the label
    `centerpivot.unbounded-cloud.io/managed=true`. They go over SSH, since the
    VMs are provisioned already, and the bootstrap unit joins the node.
-7. It installs centerpivot from its rendered manifests, as the operator applies
+7. It gives the nodes' labels a MachineConfiguration, `centerpivot-e2e`, as the
+   design asks: its first version has the labels the nodes joined with, so
+   assigning it repaves nothing, and it's marked deployed, so later versions are
+   new ones. The managed label then leaves the Machines' own `nodeLabels`, so a
+   Machine whose Node is gone counts as managed only through its configuration.
+8. It installs centerpivot from its rendered manifests, as the operator applies
    them. centerpivot's image is imported into each node's containerd, for the
    node-info DaemonSet.
-8. It checks what centerpivot needs of each node: the host agent configured and
+9. It checks what centerpivot needs of each node: the host agent configured and
    started `trident-acl-agent`, which watches its Node, and node-info published
    the node's `agent-info`.
-9. It saves both VMs, memory included, as snapshot `joined`.
+10. It saves both VMs, memory included, as snapshot `joined`.
 
 ### How a scenario runs
 
-1. It turns centerpivot off, restores both VMs to `joined`, paused, and returns
-   their Nodes and Machines to how they were then: centerpivot's annotations,
-   its taint, its labels, and the Machine's `state`. Then it resumes the VMs,
-   and restarts `trident-acl-agent`, whose watch went stale while the snapshot
-   waited.
+1. It turns centerpivot off, removes the MachineOperations scenarios made, puts
+   the Machines back on the configuration's first version, restores both VMs to
+   `joined`, paused, and returns their Nodes and Machines to how they were then:
+   centerpivot's annotations, its taint, its labels, and the Machine's `state`.
+   Then it resumes the VMs, and restarts `trident-acl-agent`, whose watch went
+   stale while the snapshot waited. A Node a rebuild left gone is registered
+   again by restarting its kubelet.
 2. It makes a Nebraska app of the scenario's own, which offers the update COSI
    at its `VERSION_ID`, on track `e2e`. The group's update timeout is 120
    minutes, longer than the Site's `updateTimeout`, and safe mode is off
@@ -200,10 +207,12 @@ Nebraska starts empty at each `run`.
 
 | Scenario | What happens | What it checks |
 |---|---|---|
-| `rolling` | Both nodes update, with a Deployment of two pods on them and a PodDisruptionBudget that keeps one available. | No more than one node updates at once; the Deployment stays available; each node stages, drains, finalizes, restarts, and recovers, boots the new version, and ends with no taint and no grant; Nebraska has the update `Complete`, after the agent reported its download and install; each node is one Nebraska instance, the ID its `agent-info` shows; centerpivot's `centerpivot_phase_seconds` counts each phase of both updates. |
+| `rolling` | Both nodes update, with a Deployment of two pods on them and a PodDisruptionBudget that keeps one available. The first node has a held MachineOperation, as a selector rollout makes, and the second an unfinished one, until it's deleted. | No more than one node updates at once; the Deployment stays available; each node stages, drains, finalizes, restarts, and recovers, boots the new version, and ends with no taint and no grant; Nebraska has the update `Complete`, after the agent reported its download and install; each node is one Nebraska instance, the ID its `agent-info` shows; centerpivot's `centerpivot_phase_seconds` counts each phase of both updates. The held operation doesn't keep the first node from updating, and never runs; the unfinished one keeps the second waiting until it's deleted. |
 | `silent-agent` | The canary node's `trident-acl-agent` is stopped. | The canary is held because its agent didn't answer, alone, without its app; its grant is ended, and Nebraska has its update as failed; the other node waited for the canary, then updates. |
 | `blocked-drain` | Once the node stages, its PodDisruptionBudget lets no pod go. The other node is paused. | The drain misses its deadline, which fails the attempt, removes the taint, and ends the grant, which Nebraska has as failed; once the budget lets a pod go again, the next attempt updates the node; the paused node gets no slot. |
+| `finalize-hold` | Once the canary stages, its PodDisruptionBudget holds the drain up while its `trident-acl-agent` is stopped, then lets it go, so the finalize goes unanswered. The hold is cleared, as a person would, while the other node stages. | The canary is held, alone, keeping its taint, without a request, and its grant is ended; it keeps its slot until the workloads it moved recover, and then the other node gets one though the canary is still held; once cleared, the canary updates too; the Deployment stays available. |
 | `boot-failure` | The canary node's first boot of the new version fails, with `abupdate.py fail-next-boot`, and the firmware falls back to the old one. | The canary is held, which stops its app; it runs the old version; the other node gets no slot. |
+| `rebuild` | A new version of the nodes' MachineConfiguration differs in one label. The other node is assigned it, and its Node deleted, before centerpivot is on; the canary is assigned it, and its Node deleted, while it stages. Each repaves into a new nspawn machine. | While the other node's Machine has no Node, the canary gets no slot; the canary's update ends when its Node is rebuilt, its grant is ended, and its new Node never gets the old request; both nodes then update from their new machines, and `trident-acl-agent` reads each new machine's kubelet certificate. |
 
 With Trident 0.30.0, the fallback isn't detected (microsoft/trident#956):
 `trident-acl-agent` reports the commit a success. centerpivot then holds the

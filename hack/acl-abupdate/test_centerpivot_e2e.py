@@ -69,6 +69,13 @@ class SiteTest(unittest.TestCase):
         self.assertIn("shorter than the 111m", e2e.budget_problem({**defaults, "updateTimeout": "110m",
                                                                    "statusDeadline": "5m30s"}))
 
+    def test_rebuild_settings_fit(self) -> None:
+        self.assertEqual(e2e.budget_problem({**e2e.SETTINGS, **e2e.REBUILD_SETTINGS}), "")
+        self.assertLessEqual(e2e.parse_duration(e2e.REBUILD_SETTINGS["updateTimeout"]),
+                             e2e.GROUP_UPDATE_TIMEOUT_MINUTES * 60, "Nebraska's group timeout covers it")
+        self.assertGreaterEqual(e2e.parse_duration(e2e.REBUILD_SETTINGS["restartDeadline"]), e2e.REBUILD_SECONDS,
+                                "a repave fits in the restart deadline")
+
     def test_durations(self) -> None:
         for text, seconds in {"65m": 3900, "1h5m": 3900, "30s": 30, "2h": 7200, "5m30s": 330}.items():
             self.assertEqual(e2e.parse_duration(text), seconds, text)
@@ -110,6 +117,39 @@ class SiteTest(unittest.TestCase):
         self.assertEqual(budget["spec"], {"minAvailable": 1, "selector": deployment["spec"]["selector"]})
 
 
+class MachineTest(unittest.TestCase):
+    def test_machine_configuration(self) -> None:
+        labels = {e2e.MANAGED_LABEL: "true", "unbounded-cloud.io/site": "e2e"}
+        configuration = e2e.machine_configuration(labels)
+        self.assertEqual(configuration["metadata"]["name"], e2e.MACHINE_CONFIG)
+        self.assertEqual(configuration["spec"]["updateStrategy"], {"type": "OnDelete"})
+        self.assertEqual(configuration["spec"]["template"], {"kubernetes": {"nodeLabels": labels}},
+                         "only the labels, so a new version changes nothing else")
+        labels["other"] = "x"
+        self.assertNotIn("other", configuration["spec"]["template"]["kubernetes"]["nodeLabels"])
+
+    def test_configuration_version(self) -> None:
+        base = {e2e.MANAGED_LABEL: "true"}
+        rebuilt = {**base, e2e.CONFIG_VERSION_LABEL: "rebuilt"}
+
+        def version(number: int, labels: dict | None) -> dict:
+            kubernetes = {"nodeLabels": labels} if labels is not None else {}
+            return {"spec": {"version": number, "template": {"kubernetes": kubernetes}}}
+
+        versions = {"items": [version(1, base), version(2, rebuilt), version(3, base), version(4, None)]}
+        self.assertEqual(e2e.configuration_version(versions, base), 3)
+        self.assertEqual(e2e.configuration_version(versions, rebuilt), 2)
+        self.assertEqual(e2e.configuration_version(versions, {"other": "x"}), 0)
+        self.assertEqual(e2e.configuration_version({}, base), 0)
+
+    def test_machine_operation(self) -> None:
+        held = e2e.machine_operation("held", "acl-e2e-1", "NodeReboot", suspend=True)
+        self.assertEqual(held["spec"], {"machineRef": "acl-e2e-1", "operationKind": "NodeReboot", "suspend": True})
+        self.assertEqual(held["metadata"]["labels"], {e2e.E2E_LABEL: "true"}, "reset removes what's labeled")
+        unfinished = e2e.machine_operation("unfinished", "acl-e2e-2", "HostPowerOn")
+        self.assertNotIn("suspend", unfinished["spec"])
+
+
 class IgnitionTest(unittest.TestCase):
     def test_payload(self) -> None:
         payload = e2e.ignition_payload(ignition(), "https://127.0.0.1:40123", "https://192.168.114.2:6443")
@@ -142,6 +182,9 @@ class SampleTest(unittest.TestCase):
         self.assertEqual(view["targetVersion"], "3.0.2")
         self.assertTrue(view["tainted"] and view["ready"])
         self.assertEqual((view["version"], view["machineId"]), ("3.0.1", "id-acl-e2e-1"))
+        self.assertEqual(view["workloads"], 0)
+        held = e2e.node_view(node(tainted=True), machine({"phase": "Held", "workloads": [{"kind": "Deployment"}]}))
+        self.assertEqual(held["workloads"], 1, "held, it keeps its slot until they recover")
         idle = e2e.node_view(None, machine(None))
         self.assertEqual((idle["phase"], idle["exists"], idle["ready"], idle["version"]), ("Idle", False, False, ""))
         self.assertEqual(e2e.state_of({"metadata": {"annotations": {e2e.STATE_ANNOTATION: "{"}}})["phase"], "Unreadable")
@@ -186,6 +229,12 @@ class SampleTest(unittest.TestCase):
         self.assertEqual(e2e.phase_counts(text, "e2e"), {("Staging", "Draining"): 3, ("Draining", "Idle"): 1})
         self.assertEqual(e2e.phase_counts("", "e2e"), {})
 
+    def test_update_id(self) -> None:
+        self.assertEqual(e2e.update_id(json.dumps({"nodeUpdateId": "u-1", "operation": "stage"})), "u-1")
+        self.assertEqual(e2e.update_id(""), "")
+        self.assertEqual(e2e.update_id("not json"), "")
+        self.assertEqual(e2e.update_id("[]"), "")
+
     def test_operations_seen(self) -> None:
         def sample(request: str) -> dict:
             return {"nodes": {"acl-e2e-1": {"request": request}}}
@@ -201,7 +250,9 @@ class CommandTest(unittest.TestCase):
         self.assertEqual(parser.parse_args(["run"]).scenarios, [])
         self.assertEqual(parser.parse_args(["run", "rolling", "boot-failure"]).scenarios, ["rolling", "boot-failure"])
         self.assertTrue(parser.parse_args(["test", "--keep"]).keep)
-        self.assertEqual(list(e2e.SCENARIOS)[0], "rolling")
+        self.assertEqual(list(e2e.SCENARIOS),
+                         ["rolling", "silent-agent", "blocked-drain", "finalize-hold", "boot-failure", "rebuild"])
+        self.assertEqual(parser.parse_args(["run", "rebuild"]).scenarios, ["rebuild"])
 
     def test_vm(self) -> None:
         vm = e2e.VM(2, e2e.cluster.ClusterSpec(user="tester"))

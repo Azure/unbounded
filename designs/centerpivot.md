@@ -663,8 +663,18 @@ whether the first version needs it.
       and the other node updates.
    3. **Blocked drain:** a drain that misses its deadline fails the attempt,
       and the next attempt updates the node.
-   4. **Boot failure:** a node whose first boot of the new version fails is
+   4. **Finalize hold:** a node whose agent stops answering after it stages is
+      held with its taint, and keeps its slot until the workloads it moved
+      recover; the other node then updates, and the first once its hold is
+      cleared.
+   5. **Boot failure:** a node whose first boot of the new version fails is
       held, which stops its app.
+   6. **Rebuild:** a Machine whose Node is gone uses a slot, a node rebuilt
+      while it stages starts its update over, and both update from their new
+      machines.
+
+   Rolling also checks that a held MachineOperation doesn't keep a node from
+   updating, and an unfinished one does.
 
    Each also checks Nebraska: the service's check and the agent's are one
    instance per node, and a grant the service ends shows as a failure, not a

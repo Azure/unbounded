@@ -90,6 +90,12 @@ AGENT_INFO = f"{PREFIX}/agent-info"
 STATE_ANNOTATION = f"{PREFIX}/state"
 REQUEST_ANNOTATION = f"{PREFIX}/update-request"
 TRIDENT_AGENT = "trident-acl-agent.service"
+# The MachineConfiguration the VMs' labels come from, as the design asks, rather than the Machines'
+# own nodeLabels, and the label its later versions add, so a repave changes nothing else.
+MACHINE_CONFIG = "centerpivot-e2e"
+CONFIG_VERSION_LABEL = "e2e.unbounded-cloud.io/config-version"
+# Marks what the scenarios create, so reset removes it.
+E2E_LABEL = "e2e.unbounded-cloud.io/centerpivot"
 HOST_AGENT_DROP_IN = f"/etc/systemd/system/{TRIDENT_AGENT}.d/50-unbounded-centerpivot.conf"
 UPDATING_PHASES = frozenset({"Checking", "Staging", "Draining", "Finalizing", "Restarting", "Recovering"})
 # An update's phases, each with the one that follows it.
@@ -107,10 +113,17 @@ SETTINGS: dict[str, Any] = {
     "recoveryDeadline": "5m",
     "settleTime": "30s",
 }
+# The rebuild scenario's: a repave takes minutes, which the restart deadline, which allows for a Node
+# rebuilt during an update, has to cover; the update timeout grows to fit it.
+REBUILD_SETTINGS: dict[str, Any] = {"restartDeadline": "20m", "updateTimeout": "75m"}
 # Nebraska's group timeout must be at least the Site's updateTimeout.
 GROUP_UPDATE_TIMEOUT_MINUTES = 120
 # How long one node's update may take here, from its check to its slot given back.
 UPDATE_SECONDS = 40 * 60
+# How long a repave may take, from deleting the Node to its new Node's registration.
+REBUILD_SECONDS = 20 * 60
+# Long enough for the scheduler, every 30s, to give a free slot to a due node.
+SCHEDULE_SECONDS = 90
 SAMPLE_SECONDS = 5
 
 
@@ -215,6 +228,40 @@ def site_manifest(spec: cluster.ClusterSpec, center_pivot: dict[str, Any]) -> di
             "components": {"centerPivot": center_pivot},
         },
     }
+
+
+def machine_configuration(node_labels: dict[str, str]) -> dict[str, Any]:
+    """The VMs' MachineConfiguration: only the labels, so a new version changes nothing else, and it
+    takes effect when the Node is deleted."""
+    return {"apiVersion": "unbounded-cloud.io/v1alpha3", "kind": "MachineConfiguration",
+            "metadata": {"name": MACHINE_CONFIG, "labels": {E2E_LABEL: "true"}},
+            "spec": {"updateStrategy": {"type": "OnDelete"},
+                     "template": {"kubernetes": {"nodeLabels": dict(node_labels)}}}}
+
+
+def machine_operation(name: str, machine: str, kind: str, *, suspend: bool = False) -> dict[str, Any]:
+    """A MachineOperation on one Machine: suspended, it's held as a selector rollout holds the ones
+    whose turn hasn't come."""
+    spec: dict[str, Any] = {"machineRef": machine, "operationKind": kind}
+    if suspend:
+        spec["suspend"] = True
+    return {"apiVersion": "unbounded-cloud.io/v1alpha3", "kind": "MachineOperation",
+            "metadata": {"name": name, "labels": {E2E_LABEL: "true"}}, "spec": spec}
+
+
+def configuration_version(versions: dict[str, Any], node_labels: dict[str, str]) -> int:
+    """The highest number among the VMs' MachineConfigurationVersions whose labels are node_labels,
+    or 0 without one."""
+    numbers = [item["spec"]["version"] for item in versions.get("items", [])
+               if ((item.get("spec", {}).get("template") or {}).get("kubernetes") or {}).get("nodeLabels") == node_labels]
+    return max(numbers, default=0)
+
+
+def update_id(request: str) -> str:
+    """The nodeUpdateId of an update request annotation's value, or "" without one."""
+    with contextlib.suppress(json.JSONDecodeError, AttributeError):
+        return json.loads(request).get("nodeUpdateId", "") if request else ""
+    return ""
 
 
 def center_pivot(server: str, app_id: str, settings: dict[str, Any]) -> dict[str, Any]:
@@ -327,6 +374,7 @@ def node_view(node: dict[str, Any] | None, machine: dict[str, Any] | None) -> di
         "heldApp": state.get("heldApp", ""),
         "grant": bool(state.get("grant")),
         "endGrant": bool(state.get("endGrant")),
+        "workloads": len(state.get("workloads") or []),
         "uid": (node or {}).get("metadata", {}).get("uid", ""),
         "exists": node is not None,
         "ready": cluster.condition(node, "Ready").get("status") == "True",
@@ -473,10 +521,14 @@ class VM:
                  f"sudo install -m 0644 {anchor} /etc/pki/tls/certs/centerpivot-e2e.pem && "
                  "sudo openssl rehash /etc/pki/tls/certs", input=ca, timeout=180)
 
+    def machines(self) -> list[str]:
+        """The node's running nspawn machines, kube1 or kube2: both, while a repave switches."""
+        names = self.ssh("sudo machinectl list --no-legend", check=False).stdout.split()
+        return [name for name in names if re.fullmatch(r"kube\d", name)]
+
     def machine(self) -> str:
         """The node's nspawn machine, kube1 or kube2."""
-        names = self.ssh("sudo machinectl list --no-legend", check=False).stdout.split()
-        found = [name for name in names if re.fullmatch(r"kube\d", name)]
+        found = self.machines()
         if not found:
             raise StepError(f"{self.name} runs no node machine")
         return found[0]
@@ -615,17 +667,8 @@ class E2E:
     def install_centerpivot(self, ca: str) -> None:
         """centerpivot from its rendered manifests, as the operator would apply them, with its
         image loaded into kind and imported into each VM's containerd, for node-info."""
-        archive = BUILD / "centerpivot-image.tar"
-        must(["podman", "save", "-q", "-o", str(archive), CENTERPIVOT_IMAGE], timeout=600)
-
-        def load(vm: VM) -> None:
-            machine = vm.machine()
-            vm.copy(archive, f"/var/lib/machines/{machine}/var/tmp/centerpivot-image.tar")
-            vm.ssh("sudo /opt/unbounded/agent/bin/unbounded-agent exec -- "
-                   "ctr -n k8s.io images import /var/tmp/centerpivot-image.tar", timeout=600)
-            vm.ssh(f"sudo rm -f /var/lib/machines/{machine}/var/tmp/centerpivot-image.tar")
-
-        parallel(load, self.vms)
+        must(["podman", "save", "-q", "-o", str(BUILD / "centerpivot-image.tar"), CENTERPIVOT_IMAGE], timeout=600)
+        parallel(self.load_centerpivot, self.vms)
         self.apply({"apiVersion": "v1", "kind": "ConfigMap",
                     "metadata": {"name": CA_CONFIGMAP, "namespace": NAMESPACE}, "data": {"ca.crt": ca}})
         for name in ("01-rbac.yaml", "02-configmap.yaml", "03-deployment.yaml", "04-node-info.yaml", "05-admission.yaml"):
@@ -633,6 +676,40 @@ class E2E:
         self.kubectl("-n", NAMESPACE, "rollout", "status", "deployment/centerpivot", "--timeout=300s")
         self.kubectl("-n", NAMESPACE, "rollout", "status", "daemonset/centerpivot-node-info", "--timeout=300s")
         log("centerpivot is installed")
+
+    def load_centerpivot(self, vm: VM) -> None:
+        """Import centerpivot's image into the containerd of vm's node machine, which doesn't pull
+        it: once at up, and again into the new machine a rebuild makes."""
+        machine = vm.machine()
+        vm.copy(BUILD / "centerpivot-image.tar", f"/var/lib/machines/{machine}/var/tmp/centerpivot-image.tar")
+        vm.ssh("sudo /opt/unbounded/agent/bin/unbounded-agent exec -- "
+               "ctr -n k8s.io images import /var/tmp/centerpivot-image.tar", timeout=600)
+        vm.ssh(f"sudo rm -f /var/lib/machines/{machine}/var/tmp/centerpivot-image.tar")
+
+    def after_rebuild(self, vm: VM, before: str) -> None:
+        """Once vm runs only its new machine, give it centerpivot's image, and start its node-info
+        pod afresh rather than when its image pull's backoff ends. The repave removes the machine it
+        replaced, before, after its new Node is Ready."""
+        def switched() -> bool:
+            found = vm.machines()
+            return len(found) == 1 and found[0] != before
+
+        if not poll(600, switched, 10):
+            raise StepError(f"{vm.name} didn't switch from {before} to one new machine: it runs {vm.machines()}")
+        self.load_centerpivot(vm)
+        self.kubectl("-n", NAMESPACE, "delete", "pods", "-l", "app.kubernetes.io/name=centerpivot-node-info",
+                     "--field-selector", f"spec.nodeName={vm.name}", "--ignore-not-found")
+
+    def ensure_node(self, vm: VM) -> None:
+        """Register vm's Node again if it's gone, as after a rebuild that didn't finish: kubelet
+        registers only when it starts, and the snapshot's kubelet already had."""
+        if self.cluster.node(vm.name) is not None:
+            return
+        log(f"Node {vm.name} is gone; restarting its kubelet to register it")
+        vm.ssh("sudo /opt/unbounded/agent/bin/unbounded-agent exec -- systemctl restart kubelet", timeout=180)
+        if not poll(300, lambda: self.cluster.node(vm.name) is not None, 5):
+            raise StepError(f"Node {vm.name} didn't register again")
+        self.cluster.reset_to(vm.name, self.record["nodes"][vm.name], PREFIX)
 
     def phase_counts(self) -> dict[tuple[str, str], float]:
         """centerpivot_phase_seconds' counts for Site e2e, from each centerpivot pod's metrics: only
@@ -654,6 +731,84 @@ class E2E:
                   "value": [{"name": "allowedSources", "expression": allowed_sources(server, app_ids)}]}]
         self.kubectl("patch", "validatingadmissionpolicy", "centerpivot-node-restriction", "--type=json",
                      "-p", json.dumps(patch))
+
+    # The VMs' configuration, and rebuilds
+
+    def kubectl_unbounded(self, *args: str) -> str:
+        return must([str(BUILD / "bin" / "kubectl-unbounded"), *args], env={**os.environ, "KUBECONFIG": str(KUBECONFIG)},
+                    timeout=120)
+
+    def configure_machines(self) -> None:
+        """Give the VMs' labels a MachineConfiguration, as the design asks. Its first version has the
+        labels they joined with, so assigning it repaves nothing; it's locked, so later versions are
+        new ones. The managed label then leaves the Machines' own nodeLabels, so a Machine whose Node
+        is gone counts as managed only through its configuration."""
+        labels: dict[str, str] | None = None
+        for vm in self.vms:
+            machine: dict[str, Any] = {}
+
+            def registered() -> bool:
+                nonlocal machine
+                machine = self.kubectl_json("get", "machine", vm.name, "--ignore-not-found") or {}
+                return bool(machine)
+
+            if not poll(120, registered, 5):
+                raise StepError(f"the host agent didn't register Machine {vm.name}")
+            joined = ((machine.get("spec") or {}).get("kubernetes") or {}).get("nodeLabels") or {}
+            if joined.get(MANAGED_LABEL) != "true":
+                raise StepError(f"Machine {vm.name} didn't join with {MANAGED_LABEL}=true: {joined}")
+            if labels is not None and joined != labels:
+                raise StepError(f"the VMs joined with different labels: {labels} and {joined}")
+            labels = joined
+        assert labels is not None
+        self.apply(machine_configuration(labels))
+        number = self.configuration_version(labels)
+        self.kubectl("patch", "machineconfigurationversion", f"{MACHINE_CONFIG}-v{number}", "--subresource=status",
+                     "--type=merge", "-p", json.dumps({"status": {"deployed": True, "deployedMachines": len(self.vms)}}))
+        managed = "/spec/kubernetes/nodeLabels/" + MANAGED_LABEL.replace("~", "~0").replace("/", "~1")
+        for vm in self.vms:
+            self.assign_configuration(vm, number)
+            self.kubectl("patch", "machine", vm.name, "--type=json", "-p", json.dumps([{"op": "remove", "path": managed}]))
+        self.record["configuration"] = {"version": number, "nodeLabels": labels}
+        self.save()
+        log(f"the VMs' labels come from MachineConfiguration {MACHINE_CONFIG}, version {number}")
+
+    def configuration_version(self, node_labels: dict[str, str]) -> int:
+        """The number of the MachineConfigurationVersion machina made with node_labels."""
+        number = 0
+
+        def made() -> bool:
+            nonlocal number
+            number = configuration_version(self.kubectl_json(
+                "get", "machineconfigurationversions", "-l", f"unbounded-cloud.io/machine-configuration={MACHINE_CONFIG}"),
+                node_labels)
+            return number > 0
+
+        if not poll(120, made, 5):
+            raise StepError(f"machina made no MachineConfigurationVersion of {MACHINE_CONFIG} with {node_labels}")
+        return number
+
+    def assign_configuration(self, vm: VM, number: int) -> None:
+        self.kubectl_unbounded("machine", "config", "assign", vm.name, "--config", MACHINE_CONFIG,
+                               "--version", str(number))
+
+    def publish_rebuild(self) -> int:
+        """A version of the VMs' configuration that differs from the first only in a label, so a node
+        assigned it repaves into a new machine and nothing else changes."""
+        labels = {**self.record["configuration"]["nodeLabels"], CONFIG_VERSION_LABEL: "rebuilt"}
+        self.apply(machine_configuration(labels))
+        return self.configuration_version(labels)
+
+    def rebuild(self, vm: VM, number: int) -> str:
+        """Assign vm the configuration version number and delete its Node, which repaves its machine,
+        and return the deleted Node's UID."""
+        node = self.cluster.node(vm.name)
+        if node is None:
+            raise StepError(f"there's no Node {vm.name} to rebuild")
+        self.assign_configuration(vm, number)
+        self.kubectl("delete", "node", vm.name)
+        log(f"deleted Node {vm.name}, which rebuilds it")
+        return node["metadata"]["uid"]
 
     # Joining
 
@@ -810,6 +965,7 @@ def up(e2e: E2E) -> None:
             raise StepError(f"{vm.name} runs {vm.version()}, not the base's {base_version}")
         vm.trust(ca)
     parallel(e2e.join, e2e.vms)
+    e2e.configure_machines()
     e2e.install_centerpivot(ca)
     for vm in e2e.vms:
         e2e.check_joined(vm, base_version)
@@ -952,15 +1108,24 @@ class Context:
         e2e = self.e2e
         e2e.site({"enabled": False})
         e2e.kubectl("delete", "namespace", WORKLOAD_NAMESPACE, "--ignore-not-found", "--wait=false")
+        e2e.kubectl("delete", "machineoperations", "-l", f"{E2E_LABEL}=true", "--ignore-not-found")
+        # A rebuild leaves its node assigned a later version of the configuration, which the
+        # snapshot's node doesn't run.
+        configuration = e2e.record.get("configuration")
+        if configuration:
+            for vm in e2e.vms:
+                e2e.assign_configuration(vm, configuration["version"])
         parallel(lambda vm: vm.abupdate("snapshot", "restore", SNAPSHOT, "--hold", timeout=1800), e2e.vms)
         for vm in e2e.vms:
-            e2e.cluster.reset_to(vm.name, e2e.record["nodes"][vm.name], PREFIX)
-            e2e.kubectl("label", "node", vm.name, f"{CANARY_LABEL}-", f"{PAUSED_LABEL}-")
+            if e2e.cluster.node(vm.name) is not None:
+                e2e.cluster.reset_to(vm.name, e2e.record["nodes"][vm.name], PREFIX)
+                e2e.kubectl("label", "node", vm.name, f"{CANARY_LABEL}-", f"{PAUSED_LABEL}-", f"{CONFIG_VERSION_LABEL}-")
             e2e.kubectl("annotate", "machine", vm.name, f"{STATE_ANNOTATION}-")
         e2e.kubectl("-n", WORKLOAD_NAMESPACE, "delete", "pods", "--all", "--grace-period=0", "--force",
                     "--ignore-not-found", check=False)
         parallel(lambda vm: vm.abupdate("resume", "--restart", TRIDENT_AGENT, timeout=600), e2e.vms)
         for vm in e2e.vms:
+            e2e.ensure_node(vm)
             e2e.cluster.wait_ready(vm.name, 300)
         if not poll(300, lambda: e2e.kubectl("get", "namespace", WORKLOAD_NAMESPACE, "--ignore-not-found").stdout == ""):
             raise StepError(f"namespace {WORKLOAD_NAMESPACE} is still there")
@@ -1022,7 +1187,9 @@ class Context:
         view = self.monitor.latest()["nodes"][vm.name] if self.monitor else {}
         self.expect(vm.version() == self.target, f"{vm.name} booted {self.target}", f"it runs {vm.version()}")
         self.expect(view.get("version") == self.target, f"{vm.name}'s agent-info shows {self.target}", str(view))
-        self.expect(not view.get("tainted") and not view.get("grant") and not view.get("endGrant"),
+        # Its next check, a check interval after the update, records the check before sending it.
+        self.expect(not view.get("tainted") and not view.get("endGrant")
+                    and (not view.get("grant") or view.get("phase") == "Checking"),
                     f"{vm.name} has no taint and no grant left", str(view))
         instance = self.instances().get(view.get("machineId", ""), {})
         self.expect(instance.get("status") == nebraska.STATUS_COMPLETE and instance.get("version") == self.target,
@@ -1034,6 +1201,22 @@ class Context:
         self.expect(history[-len(progress):] == progress,
                     f"trident-acl-agent reported {vm.name}'s download, install, and completion to Nebraska",
                     str([nebraska.status_name(status) for status in instance.get("history", [])]))
+
+    def check_grant_ended(self, vm: VM, what: str) -> None:
+        """Nebraska recorded a failed update of vm: centerpivot ended a grant of vm's."""
+        view = self.monitor.latest()["nodes"][vm.name] if self.monitor else {}
+        history = self.instances().get(view.get("machineId", ""), {}).get("history", [])
+        self.expect(nebraska.STATUS_ERROR in history, f"centerpivot ended {vm.name}'s grant {what}, which Nebraska "
+                    "has as failed", str([nebraska.status_name(status) for status in history]))
+
+    def check_agent_follows(self, vm: VM, before: str) -> None:
+        """vm was rebuilt into a new machine, and the host agent pointed trident-acl-agent at its
+        kubelet's certificate."""
+        machine = vm.machine()
+        self.expect(machine != before, f"{vm.name} was rebuilt into a new machine", f"it still runs {before}")
+        drop_in = vm.ssh(f"sudo cat {HOST_AGENT_DROP_IN}", check=False).stdout
+        self.expect(f"BindReadOnlyPaths=/var/lib/machines/{machine}/var/lib/kubelet/pki:" in drop_in,
+                    f"{vm.name}'s trident-acl-agent reads the kubelet certificate in {machine}", drop_in)
 
     def check_not_updated(self, vm: VM) -> None:
         self.expect(vm.version() == self.base, f"{vm.name} still runs {self.base}", f"it runs {vm.version()}")
@@ -1070,15 +1253,31 @@ def scenario(name: str, description: str) -> Callable[[Scenario], Scenario]:
     return register
 
 
-@scenario("rolling", "Both nodes update, one at a time, and a workload with a PodDisruptionBudget stays available")
+@scenario("rolling", "Both nodes update, one at a time, a workload with a PodDisruptionBudget stays available, and "
+                     "an unfinished MachineOperation keeps a node waiting, but a held one doesn't")
 def rolling(ctx: Context) -> None:
     ctx.deploy_workload()
+    # A selector rollout holds the operations whose turn hasn't come, and nothing runs them, so one
+    # doesn't keep its node from updating. One that's released and unfinished does: nothing here
+    # runs HostPowerOn, which only a provider's controller does.
+    held, unfinished = "centerpivot-e2e-held", "centerpivot-e2e-unfinished"
+    ctx.e2e.apply(machine_operation(held, ctx.a.name, "NodeReboot", suspend=True),
+                  machine_operation(unfinished, ctx.b.name, "HostPowerOn"))
     # The metric counts since centerpivot started, so the scenario's are what it adds.
     counted = ctx.e2e.phase_counts()
     ctx.enable()
     with Monitor(ctx.e2e) as ctx.monitor:
-        ctx.wait("both nodes to update", lambda s: ctx.updated(ctx.a)(s) and ctx.updated(ctx.b)(s),
-                 2 * UPDATE_SECONDS)
+        ctx.wait(f"{ctx.a.name} to update, though a held MachineOperation names it", ctx.updated(ctx.a))
+        time.sleep(SCHEDULE_SECONDS)
+        seen = phases_seen(ctx.monitor.all(), ctx.b.name)
+        ctx.expect(not set(seen) & UPDATING_PHASES,
+                   f"{ctx.b.name} got no slot while a MachineOperation on it was unfinished", str(seen))
+        ctx.e2e.kubectl("delete", "machineoperation", unfinished)
+        log(f"deleted {ctx.b.name}'s unfinished MachineOperation")
+        ctx.wait(f"{ctx.b.name} to update", ctx.updated(ctx.b))
+    operation = ctx.e2e.kubectl_json("get", "machineoperation", held) or {}
+    ctx.expect(not (operation.get("status") or {}).get("phase"), f"{ctx.a.name}'s held MachineOperation never ran",
+               str(operation.get("status")))
     added = {step: count - counted.get(step, 0) for step, count in ctx.e2e.phase_counts().items()}
     ctx.expect(all(added.get(step) == 2 for step in UPDATE_PATH),
                "centerpivot_phase_seconds counted each phase of both updates",
@@ -1163,6 +1362,57 @@ def blocked_drain(ctx: Context) -> None:
     ctx.check_not_updated(ctx.b)
 
 
+@scenario("finalize-hold", "A node whose agent stops answering after it stages is held with its taint, the other "
+                           "node updates once the workloads it moved recover, and the first once its hold is cleared")
+def finalize_hold(ctx: Context) -> None:
+    ctx.label(ctx.a, CANARY_LABEL)
+    ctx.deploy_workload()
+    ctx.enable()
+    pdb = ["-n", WORKLOAD_NAMESPACE, "patch", "pdb", WORKLOAD, "--type=merge", "-p"]
+    with Monitor(ctx.e2e) as ctx.monitor:
+        # The budget holds the drain up until the agent is stopped, so the agent can't finalize first.
+        ctx.wait(f"{ctx.a.name} to stage", ctx.phase(ctx.a, "Staging"))
+        ctx.e2e.kubectl(*pdb, json.dumps({"spec": {"minAvailable": None, "maxUnavailable": 0}}))
+        ctx.wait(f"{ctx.a.name} to drain", ctx.phase(ctx.a, "Draining"))
+        ctx.a.ssh(f"sudo systemctl mask --runtime --now {TRIDENT_AGENT}")
+        ctx.e2e.kubectl(*pdb, json.dumps({"spec": {"maxUnavailable": None, "minAvailable": 1}}))
+        log(f"{ctx.a.name}'s agent is stopped, and its drain goes on")
+        held = ctx.wait(f"{ctx.a.name} to be held", ctx.phase(ctx.a, "Held"))
+        ctx.wait(f"{ctx.b.name} to stage", ctx.phase(ctx.b, "Staging"))
+        # Cleared as a person would, once the agent works again, while the other node stages: its
+        # drain needs a node without the taint for its pods.
+        ctx.a.ssh(f"sudo systemctl unmask --runtime {TRIDENT_AGENT} && sudo systemctl start {TRIDENT_AGENT}")
+        ctx.e2e.kubectl("annotate", "machine", ctx.a.name, f"{STATE_ANNOTATION}-")
+        log(f"cleared {ctx.a.name}'s hold")
+        ctx.wait(f"{ctx.b.name} to update", ctx.updated(ctx.b))
+        ctx.wait(f"{ctx.a.name} to update", ctx.updated(ctx.a))
+    samples = ctx.monitor.all()
+    view = held["nodes"][ctx.a.name]
+    ctx.expect("didn't answer the finalize request" in view["reason"],
+               f"{ctx.a.name} is held because its agent didn't answer the finalize", view["reason"])
+    ctx.expect(not view["heldApp"], f"the hold keeps only {ctx.a.name} from updating, not its app", view["heldApp"])
+    holding = [s["nodes"][ctx.a.name] for s in samples if s["nodes"][ctx.a.name]["phase"] == "Held"]
+    # The state is written a moment before the Node, so only the last sample is sure to show the
+    # request gone.
+    ctx.expect(bool(holding) and all(node["tainted"] for node in holding) and not holding[-1]["request"],
+               f"{ctx.a.name} kept its taint while held, since it may restart into the new version, and had no request",
+               str(holding[-1:]))
+    ctx.check_grant_ended(ctx.a, "when it was held")
+    first = next(i for i, s in enumerate(samples) if s["nodes"][ctx.b.name]["phase"] in UPDATING_PHASES)
+    ctx.expect(any(node["workloads"] for node in holding),
+               f"held, {ctx.a.name} kept its slot until the workloads it moved recovered", "")
+    ctx.expect(samples[first]["nodes"][ctx.a.name]["workloads"] == 0,
+               f"{ctx.b.name} got a slot once {ctx.a.name}'s moved workloads had recovered, though it was still held",
+               str(samples[first]["nodes"][ctx.a.name]))
+    unavailable = [s["time"] for s in samples if s["available"] is not None and s["available"] < 1]
+    ctx.expect(not unavailable, "the workload stayed available", f"no pod was available at {unavailable[:5]}")
+    ctx.expect(most_updating(samples) == 1, "no more than maxUnavailable, 1, node updated at once",
+               f"{most_updating(samples)} did")
+    ctx.check_updated(ctx.a)
+    ctx.check_updated(ctx.b)
+    ctx.check_one_instance_each([ctx.a, ctx.b])
+
+
 @scenario("boot-failure", "A node that can't boot the new version falls back and is held, which stops its app")
 def boot_failure(ctx: Context) -> None:
     ctx.label(ctx.a, CANARY_LABEL)
@@ -1200,6 +1450,46 @@ def boot_failure(ctx: Context) -> None:
         ctx.expect(instance.get("status") == nebraska.STATUS_ERROR, f"Nebraska has {ctx.a.name}'s update as failed",
                    nebraska.status_name(instance.get("status")))
     ctx.check_one_instance_each([ctx.a])
+
+
+@scenario("rebuild", "A Machine whose Node is gone uses a slot, and a node rebuilt while it stages starts its "
+                     "update over; both update from their new machines")
+def rebuild(ctx: Context) -> None:
+    if "configuration" not in ctx.e2e.record:
+        raise StepError("this environment's VMs have no MachineConfiguration; `down`, then `up` again")
+    ctx.label(ctx.a, CANARY_LABEL)
+    number = ctx.e2e.publish_rebuild()
+    machines = {vm.name: vm.machine() for vm in (ctx.a, ctx.b)}
+    # The other node's Node goes before centerpivot is on, so there's no pass in which its slot is
+    # free. Its Machine, without a Node, is managed only through its configuration's labels.
+    ctx.e2e.rebuild(ctx.b, number)
+    ctx.enable(**REBUILD_SETTINGS)
+    with Monitor(ctx.e2e) as ctx.monitor:
+        ctx.wait(f"{ctx.b.name} to be rebuilt", lambda s: s["nodes"][ctx.b.name]["ready"], REBUILD_SECONDS)
+        ctx.e2e.after_rebuild(ctx.b, machines[ctx.b.name])
+        gone = [s for s in ctx.monitor.all() if not s["nodes"][ctx.b.name]["exists"]]
+        ctx.expect(bool(gone) and not any(s["nodes"][ctx.a.name]["phase"] in UPDATING_PHASES for s in gone),
+                   f"{ctx.a.name} got no slot while {ctx.b.name}'s Machine had no Node",
+                   f"{len(gone)} samples without the Node; {ctx.a.name}'s phases {phases_seen(gone, ctx.a.name)}")
+        staging = ctx.wait(f"{ctx.a.name} to stage",
+                           lambda s: s["nodes"][ctx.a.name]["phase"] == "Staging" and update_id(s["nodes"][ctx.a.name]["request"]))
+        stage = update_id(staging["nodes"][ctx.a.name]["request"])
+        uid = ctx.e2e.rebuild(ctx.a, number)
+        ctx.wait(f"{ctx.a.name}'s update to end with its rebuild",
+                 lambda s: "rebuilt" in s["nodes"][ctx.a.name]["reason"], REBUILD_SECONDS)
+        ctx.e2e.after_rebuild(ctx.a, machines[ctx.a.name])
+        ctx.wait("both nodes to update", lambda s: ctx.updated(ctx.a)(s) and ctx.updated(ctx.b)(s), 2 * UPDATE_SECONDS)
+    samples = ctx.monitor.all()
+    rebuilt = [s["nodes"][ctx.a.name] for s in samples
+               if s["nodes"][ctx.a.name]["exists"] and s["nodes"][ctx.a.name]["uid"] != uid]
+    ctx.expect(bool(rebuilt) and all(update_id(node["request"]) != stage for node in rebuilt),
+               f"{ctx.a.name}'s new Node never got the request of the update its old Node started",
+               str([update_id(node["request"]) for node in rebuilt][:5]))
+    ctx.check_grant_ended(ctx.a, "when its Node was rebuilt")
+    for vm in (ctx.a, ctx.b):
+        ctx.check_updated(vm)
+        ctx.check_agent_follows(vm, machines[vm.name])
+    ctx.check_one_instance_each([ctx.a, ctx.b])
 
 
 # ---------------------------------------------------------------------------------------------
