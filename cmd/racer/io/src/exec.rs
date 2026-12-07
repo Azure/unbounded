@@ -77,6 +77,24 @@ struct Shared {
     owner: u64,
 
     notify: Option<Arc<WakeHandle>>,
+
+    /// Waker of the task that polls a nested executor, woken whenever a task
+    /// is queued. An `Arc` so cloning it never runs caller waker code.
+    poll_owner: Mutex<Option<Arc<Waker>>>,
+}
+
+impl Shared {
+    /// Wake the nested executor's polling owner, if any, outside the lock.
+    fn wake_poll_owner(&self) {
+        let owner = self
+            .poll_owner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(owner) = owner {
+            owner.wake_by_ref();
+        }
+    }
 }
 
 /// One task's waker.
@@ -109,6 +127,7 @@ impl Wake for TaskWaker {
         {
             notify.wake();
         }
+        self.shared.wake_poll_owner();
     }
 }
 
@@ -143,6 +162,7 @@ impl LocalExecutor {
                 queue: Mutex::new(VecDeque::new()),
                 owner: thread_token(),
                 notify: wake,
+                poll_owner: Mutex::new(None),
             }),
             tasks: RefCell::new(Vec::new()),
             free: RefCell::new(Vec::new()),
@@ -202,11 +222,56 @@ impl LocalExecutor {
             queued: AtomicBool::new(true),
         }));
         self.live.set(self.live.get() + 1);
+        drop(tasks);
         self.shared
             .queue
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push_back(id);
+        self.shared.wake_poll_owner();
+    }
+
+    /// Wake `waker` whenever a task is queued, for an executor polled from
+    /// inside another task. Replaces the previous owner, dropped outside any
+    /// executor borrow.
+    pub fn set_poll_owner(&self, waker: &Waker) {
+        let mut owner = self
+            .shared
+            .poll_owner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if owner.as_ref().is_some_and(|owner| owner.will_wake(waker)) {
+            return;
+        }
+        let old = owner.replace(Arc::new(waker.clone()));
+        drop(owner);
+        drop(old);
+    }
+
+    /// Drop every task without polling it, including tasks their destructors
+    /// spawn. Call outside [`Self::run_ready`].
+    pub fn abandon(&self) {
+        loop {
+            let tasks = std::mem::take(&mut *self.tasks.borrow_mut());
+            if tasks.iter().all(|task| task.future.is_none()) {
+                // Keep slot generations so stale wakers never match new tasks.
+                *self.tasks.borrow_mut() = tasks;
+                return;
+            }
+            let mut retained = Vec::with_capacity(tasks.len());
+            let mut futures = Vec::new();
+            for mut task in tasks {
+                if let Some(future) = task.future.take() {
+                    futures.push(future);
+                    task.waker = None;
+                    self.free.borrow_mut().push(retained.len() as u32);
+                    self.live.set(self.live.get() - 1);
+                }
+                retained.push(task);
+            }
+            *self.tasks.borrow_mut() = retained;
+            drop(futures);
+        }
     }
 
     /// Live tasks.
@@ -490,6 +555,61 @@ mod tests {
         assert!(executor.has_ready());
         executor.run_ready(16);
         assert!(handle.is_finished());
+    }
+
+    #[test]
+    fn poll_owner_is_woken_by_spawns_and_task_wakes() {
+        #[derive(Default)]
+        struct Count(std::sync::atomic::AtomicUsize);
+        impl Wake for Count {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let executor = LocalExecutor::new(None);
+        let count = Arc::new(Count::default());
+        executor.set_poll_owner(&Waker::from(count.clone()));
+        let slot: Rc<RefCell<Option<Waker>>> = Rc::default();
+        let task_slot = slot.clone();
+        executor.spawn_detached(std::future::poll_fn(move |cx| {
+            *task_slot.borrow_mut() = Some(cx.waker().clone());
+            Poll::<()>::Pending
+        }));
+        assert_eq!(count.0.load(Ordering::SeqCst), 1);
+        executor.run_ready(16);
+        let waker = slot.borrow_mut().take().unwrap();
+        std::thread::spawn(move || waker.wake()).join().unwrap();
+        assert_eq!(count.0.load(Ordering::SeqCst), 2);
+        assert!(executor.has_ready());
+    }
+
+    #[test]
+    fn abandon_drops_tasks_and_tasks_their_destructors_spawn() {
+        struct Respawn(Rc<LocalExecutor>, Rc<Cell<usize>>);
+        impl Drop for Respawn {
+            fn drop(&mut self) {
+                self.1.set(self.1.get() + 1);
+                if self.1.get() < 3 {
+                    let next = Respawn(self.0.clone(), self.1.clone());
+                    self.0.spawn_detached(async move {
+                        let _next = next;
+                        std::future::pending::<()>().await;
+                    });
+                }
+            }
+        }
+        let executor = Rc::new(LocalExecutor::new(None));
+        let drops = Rc::new(Cell::new(0));
+        let first = Respawn(executor.clone(), drops.clone());
+        executor.spawn_detached(async move {
+            let _first = first;
+            std::future::pending::<()>().await;
+        });
+        executor.run_ready(16);
+        executor.abandon();
+        assert_eq!(drops.get(), 3);
+        assert!(executor.is_empty());
+        assert_eq!(executor.run_ready(16), 0);
     }
 
     #[test]
