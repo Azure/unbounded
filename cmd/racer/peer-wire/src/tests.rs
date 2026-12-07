@@ -423,7 +423,6 @@ fn envelope_limits_and_canonical_fields_preserve_exact_bytes() {
     let encoded = encode_signed(&signed).unwrap();
     let auth = ForwardedHead {
         original: Arc::new(signed),
-        hops: vec![],
     };
     for length in [0, MAX_BODY] {
         let (decoded, actual) = decode_envelope(
@@ -466,7 +465,7 @@ fn envelope_limits_and_canonical_fields_preserve_exact_bytes() {
 
 #[test]
 fn unique_node_lists_roundtrip_preserving_order_and_framing() {
-    for length in [0, 1, 3, MAX_HOPS + 1] {
+    for length in [0, 1, MAX_PATH] {
         let input: Vec<_> = (0..length).rev().map(node).collect();
         let encoded = nodes(&input).unwrap();
         let mut expected = Vec::new();
@@ -508,17 +507,10 @@ fn node_list_decoding_rejects_truncated_and_empty_entries() {
 
 #[test]
 fn node_list_encoding_rejects_duplicates_invalid_ids_and_excess_hops() {
-    let mut maximum_duplicate: Vec<_> = (0..=MAX_HOPS).map(node).collect();
-    maximum_duplicate[MAX_HOPS] = node(0);
-    for input in [
-        vec![node(1), node(1)],
-        vec![node(1), node(2), node(1)],
-        maximum_duplicate,
-        vec![NodeId("not-a-uuid".into())],
-    ] {
+    for input in [vec![node(1), node(1)], vec![NodeId("not-a-uuid".into())]] {
         assert_eq!(nodes(&input), Err(Error::InvalidRequest));
     }
-    let too_many: Vec<_> = (0..MAX_HOPS + 2).map(node).collect();
+    let too_many: Vec<_> = (0..MAX_PATH + 1).map(node).collect();
     assert_eq!(nodes(&too_many), Err(Error::HopBudgetExhausted));
 }
 
@@ -612,48 +604,12 @@ fn control_chain_rejects_phase_previous_identity_and_extension_substitution() {
 }
 
 #[test]
-fn route_transition_consumes_one_link_without_refilling_authority() {
-    use crate::forwarding::RouteState;
-    let route = |links, attempts, deadline, visited: &[NodeId]| {
-        let mut h = head();
-        push(&mut h, "racer-route-membership", 1);
-        push_binary(&mut h, "racer-route-request", &[1; 16]);
-        push_binary(&mut h, "racer-route-attempt", &[2; 16]);
-        push(&mut h, "racer-route-destination", node(3).0);
-        push(&mut h, "racer-route-visited", nodes(visited).unwrap());
-        push(&mut h, "racer-route-links", links);
-        push(&mut h, "racer-route-attempts", attempts);
-        push(&mut h, "racer-route-deadline", deadline);
-        RouteState::from_head(&h).unwrap()
-    };
-    let old = route(4, 7, 100, &[node(0)]);
-    old.transition(&route(3, 4, 99, &[node(0), node(1)]), &node(1))
-        .unwrap();
-    for bad in [
-        route(4, 4, 99, &[node(0), node(1)]),
-        route(3, 8, 99, &[node(0), node(1)]),
-        route(3, 4, 101, &[node(0), node(1)]),
-        route(3, 4, 99, &[node(0), node(2)]),
-    ] {
-        assert_eq!(
-            old.transition(&bad, &node(1)),
-            Err(Error::HopBudgetExhausted)
-        );
-    }
-}
-
-#[test]
 fn request_builders_supply_host_for_strict_http_codec() {
     use crate::control::{Binding, Phase};
     let n = network(2, &racer_io::WorkerCtx::host());
     let original = n[0].sign(head()).unwrap();
-    let hop = forwarding::hop_head("request-hop", &original, &original).unwrap();
-    assert_eq!(hop.unique("host").unwrap(), Some(b"".as_slice()));
-    Codec::new(MAX_HEAD).encode_head(&hop).unwrap();
-
     let auth = ForwardedHead {
         original: Arc::new(original),
-        hops: vec![],
     };
     let envelope = encode_envelope(&auth, false, 0).unwrap();
     assert_eq!(envelope.unique("host").unwrap(), Some(b"".as_slice()));
@@ -882,33 +838,23 @@ fn rdma_link_request_and_response_roundtrip_and_reject_substitution() {
 }
 
 #[test]
-fn route_state_accepts_eight_links_and_rejects_nine() {
+fn route_state_parses_direct_fields_and_rejects_bad_identifiers() {
     use crate::forwarding::RouteState;
-    let route = |links: u64, visited: usize| {
+    let route = |membership: u64, request: &[u8]| {
         let mut h = head();
-        push(&mut h, "racer-route-membership", 1);
-        push_binary(&mut h, "racer-route-request", &[1; 16]);
+        push(&mut h, "racer-route-membership", membership);
+        push_binary(&mut h, "racer-route-request", request);
         push_binary(&mut h, "racer-route-attempt", &[2; 16]);
         push(&mut h, "racer-route-destination", node(20).0);
-        let nodes_list: Vec<_> = (0..visited).map(node).collect();
-        push(&mut h, "racer-route-visited", nodes(&nodes_list).unwrap());
-        push(&mut h, "racer-route-links", links);
         push(&mut h, "racer-route-attempts", 1);
         push(&mut h, "racer-route-deadline", 100);
         RouteState::from_head(&h)
     };
-    // Eight links: the origin alone in `visited` with eight to spend, or eight
-    // nodes already visited with the final link left.
-    assert!(route(8, 1).is_ok());
-    assert!(route(1, 8).is_ok());
-    // Nine links, however split, and links beyond the per-route cap.
-    for (links, visited) in [(9, 1), (8, 2), (1, 9), (2, 8)] {
-        assert_eq!(
-            route(links, visited).err(),
-            Some(Error::HopBudgetExhausted),
-            "{links} links, {visited} visited"
-        );
-    }
+    let state = route(1, &[1; 16]).unwrap();
+    assert_eq!(state.destination(), &node(20));
+    assert_eq!((state.attempts, state.deadline), (1, 100));
+    assert_eq!(route(0, &[1; 16]).err(), Some(Error::Unauthorized));
+    assert_eq!(route(1, &[1; 15]).err(), Some(Error::Unauthorized));
 }
 
 #[test]
@@ -1088,12 +1034,5 @@ fn signature_and_mac_bases_match_legacy_implementation_bytes() {
             assert!(signature_base(&dup).is_err() && legacy::signature_base(&dup).is_err());
             assert!(mac_base(&dup).is_err() && legacy::mac_base(&dup).is_err());
         }
-    }
-}
-
-#[test]
-fn hop_field_table_matches_hop_names() {
-    for (i, name) in HOP_FIELDS.iter().enumerate() {
-        assert_eq!(*name, format!("racer-hop-{i}"));
     }
 }

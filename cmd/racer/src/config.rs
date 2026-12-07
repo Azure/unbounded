@@ -344,9 +344,6 @@ impl Config {
             range_window_pages: nonzero("RACER_RANGE_WINDOW_PAGES")?,
             header_bytes: defaults.header_bytes,
             placement_cache_bytes: defaults.placement_cache_bytes,
-            cached_paths: defaults.cached_paths,
-            path_cache_bytes: defaults.path_cache_bytes,
-            active_path_searches: nonzero("RACER_ACTIVE_PATH_SEARCHES_PER_WORKER")?,
             retained_snapshots: defaults.retained_snapshots,
             metadata_entries: budget("RACER_METADATA_ENTRIES", defaults.metadata_entries)?,
             relay_transfers: defaults.relay_transfers,
@@ -2162,8 +2159,6 @@ mod tests {
             ("peer_connections", |l| l.peer_connections),
             ("outbound_connections", |l| l.outbound_connections),
             ("placement_cache_bytes", |l| l.placement_cache_bytes),
-            ("cached_paths", |l| l.cached_paths),
-            ("path_cache_bytes", |l| l.path_cache_bytes),
             ("metadata_entries", |l| l.metadata_entries),
             ("relay_transfers", |l| l.relay_transfers),
         ] {
@@ -2268,26 +2263,14 @@ mod tests {
             defaults.limits.placement_cache_bytes.get(),
             16 * MIB as usize
         );
-        assert_eq!(defaults.limits.cached_paths.get(), 128);
-        assert_eq!(defaults.limits.path_cache_bytes.get(), 8 * MIB as usize);
-        assert_eq!(defaults.limits.active_path_searches.get(), 8);
-        let config = parse(&[("RACER_ACTIVE_PATH_SEARCHES_PER_WORKER", "2")]).unwrap();
-        assert_eq!(config.limits.active_path_searches.get(), 2);
-        for (name, value) in [
-            ("RACER_ACTIVE_PATH_SEARCHES_PER_WORKER", "0"),
-            ("RACER_ACTIVE_PATH_SEARCHES_PER_WORKER", "65"),
-        ] {
-            assert!(parse(&[(name, value)]).is_err(), "{name}={value}");
-        }
         for name in [
             "RACER_PLACEMENT_CACHE_BYTES",
             "RACER_CACHED_PATHS",
             "RACER_PATH_CACHE_BYTES",
+            "RACER_ACTIVE_PATH_SEARCHES_PER_WORKER",
         ] {
             let config = parse(&[(name, "1")]).unwrap();
             assert_eq!(config.limits.placement_cache_bytes.get(), 16 * MIB as usize);
-            assert_eq!(config.limits.cached_paths.get(), 128);
-            assert_eq!(config.limits.path_cache_bytes.get(), 8 * MIB as usize);
         }
     }
 

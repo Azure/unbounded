@@ -823,7 +823,7 @@ mod tests {
 
     /// Build `count` members with equal weights.
     fn membership(count: usize) -> Membership<TestMember> {
-        Membership::new((0..count).map(|i| member(i, 4)).collect()).unwrap()
+        Membership::with_pools((0..count).map(|i| member(i, 4)).collect(), Vec::new()).unwrap()
     }
 
     /// Turn a number into a key.
@@ -951,7 +951,9 @@ mod tests {
         let mut nodes = old.members().to_vec();
         nodes[initial[0]].1 = NonZeroU32::new(1).unwrap();
         nodes[initial[1]].1 = NonZeroU32::new(u32::MAX).unwrap();
-        let next = Membership::new(nodes).unwrap().with_predecessor(&old);
+        let next = Membership::with_pools(nodes, Vec::new())
+            .unwrap()
+            .with_predecessor(&old);
         assert!(placement.cached(&next, &key(0)).is_none());
         let updated = placement.refresh(&next, &key(0)).unwrap();
         assert_ne!(initial, updated);
@@ -1030,7 +1032,9 @@ mod tests {
     /// First owners are spread in proportion to weight.
     #[test]
     fn weighted_distribution_without_share_expansion() {
-        let members = Membership::new(vec![member(0, 1), member(1, 3), member(2, 6)]).unwrap();
+        let members =
+            Membership::with_pools(vec![member(0, 1), member(1, 3), member(2, 6)], Vec::new())
+                .unwrap();
         let mut counts = [0usize; 3];
         for slot in 0..20_000 {
             let mut ranking = Ranking {
@@ -1045,7 +1049,8 @@ mod tests {
         for (actual, expected) in counts.into_iter().zip([2000, 6000, 12000]) {
             assert!(actual.abs_diff(expected) < 400, "{counts:?}");
         }
-        let huge = Membership::new(vec![member(0, u32::MAX), member(1, 1)]).unwrap();
+        let huge =
+            Membership::with_pools(vec![member(0, u32::MAX), member(1, 1)], Vec::new()).unwrap();
         assert_eq!(Placement::new(1).rank(&huge, &key(0))[0], 0);
     }
 
@@ -1122,7 +1127,9 @@ mod tests {
             }
         }
         let a = membership(30);
-        let b = Membership::new(a.members().iter().cloned().map(Other).collect()).unwrap();
+        let b =
+            Membership::with_pools(a.members().iter().cloned().map(Other).collect(), Vec::new())
+                .unwrap();
         assert_ne!(a.identity(), b.identity());
         assert_ne!(
             Membership::<TestMember>::new(vec![]).unwrap().identity(),
@@ -1163,7 +1170,9 @@ mod tests {
             members.push(member(100 + generation, 4));
             members[generation % 10].1 =
                 NonZeroU32::new(u32::try_from(generation % 7 + 1).unwrap()).unwrap();
-            let next = Membership::new(members).unwrap().with_predecessor(&old);
+            let next = Membership::with_pools(members, Vec::new())
+                .unwrap()
+                .with_predecessor(&old);
             for _ in 0..100 {
                 placement.maintain(&next);
             }
@@ -1216,7 +1225,9 @@ mod tests {
             } else {
                 values.push(member(9999, 4));
             }
-            let next = Membership::new(values).unwrap().with_predecessor(&old);
+            let next = Membership::with_pools(values, Vec::new())
+                .unwrap()
+                .with_predecessor(&old);
             warm_to_idle(&placement, &next, 200);
             let cache = placement.cache.borrow();
             assert_eq!(cache.entries.len(), slots.len());
@@ -1293,7 +1304,9 @@ mod tests {
         let winner = placement.rank(&old, &active_key)[0];
         let mut values = old.members().to_vec();
         values.remove(winner);
-        let next = Membership::new(values).unwrap().with_predecessor(&old);
+        let next = Membership::with_pools(values, Vec::new())
+            .unwrap()
+            .with_predecessor(&old);
         assert_eq!(placement.maintain(&next), Maintenance::Progress);
         assert_eq!(placement.maintain(&next), Maintenance::Progress);
         assert_eq!(
@@ -1343,7 +1356,9 @@ mod tests {
         assert!(pending.as_mut().poll(&mut cx).is_pending());
         let mut values = old.members().to_vec();
         values.push(member(9999, 4));
-        let next = Membership::new(values).unwrap().with_predecessor(&old);
+        let next = Membership::with_pools(values, Vec::new())
+            .unwrap()
+            .with_predecessor(&old);
         assert_eq!(placement.maintain(&next), Maintenance::Blocked);
         assert!(placement.maintenance.borrow().cursor.is_none());
         assert_eq!(
@@ -1373,7 +1388,9 @@ mod tests {
         let winner = placement.rank(&old, &key(0))[0];
         let mut values = old.members().to_vec();
         values.remove(winner);
-        let next = Membership::new(values).unwrap().with_predecessor(&old);
+        let next = Membership::with_pools(values, Vec::new())
+            .unwrap()
+            .with_predecessor(&old);
         assert_eq!(placement.maintain(&next), Maintenance::Progress);
         assert_eq!(placement.maintain(&next), Maintenance::Progress);
         let cache_key = (next.identity(), slot::<TestMember>(&key(0)));
@@ -1523,8 +1540,10 @@ mod tests {
                     ));
                 }
             }
-            let old = Membership::new(before).unwrap();
-            let next = Membership::new(after).unwrap().with_predecessor(&old);
+            let old = Membership::with_pools(before, Vec::new()).unwrap();
+            let next = Membership::with_pools(after, Vec::new())
+                .unwrap()
+                .with_predecessor(&old);
             for slot in 0..16 {
                 let mut previous = Ranking::default();
                 previous.advance(&old, slot, usize::MAX);
@@ -1604,7 +1623,9 @@ mod tests {
             values.remove(gone);
             (
                 gone,
-                Membership::new(values).unwrap().with_predecessor(&old),
+                Membership::with_pools(values, Vec::new())
+                    .unwrap()
+                    .with_predecessor(&old),
             )
         };
         // The worst exact rank leaving still rescores.

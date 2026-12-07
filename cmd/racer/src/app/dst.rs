@@ -156,9 +156,6 @@ pub mod cluster {
                 header_bytes: NonZeroUsize::new(16 * 1024).unwrap(),
                 placement_cache_bytes: NonZeroUsize::new(16 * crate::topology::RANKING_BYTES)
                     .unwrap(),
-                path_cache_bytes: NonZeroUsize::new(8 * 1024 * 1024).unwrap(),
-                active_path_searches: NonZeroUsize::new(8).unwrap(),
-                cached_paths: count,
                 retained_snapshots: count,
                 metadata_entries: count,
                 relay_transfers: count,
@@ -287,9 +284,9 @@ pub const SCENARIOS: &[&str] = &[
     "shutdown-checkpoint-async-io",
     "worker-subscriptions-contend",
     "completed-peer-dispatches-cancellation",
-    "healthy-relayed-page-reads",
+    "healthy-wide-page-reads",
     "listeners-survive-queue-pressure",
-    "concurrent-relayed-layers",
+    "concurrent-wide-layers",
 ];
 
 /// Runs app scenario `name` (see [`SCENARIOS`]) with `seed` and up to
@@ -339,12 +336,12 @@ pub fn run(name: &str, seed: u64, steps: usize) -> std::result::Result<Run, Stri
             "completed-peer-dispatches-cancellation" => {
                 fixed(scenarios::completed_peer_dispatches_do_not_exhaust_worker_cancellation)
             }
-            "healthy-relayed-page-reads" => fixed(scenarios::healthy_relayed_page_reads),
+            "healthy-wide-page-reads" => fixed(scenarios::healthy_wide_page_reads),
             "listeners-survive-queue-pressure" => {
                 fixed(scenarios::listeners_survive_repeated_reactor_queue_pressure)
             }
-            "concurrent-relayed-layers" => {
-                fixed(scenarios::concurrent_relayed_layers_diagnose_receive_pressure_and_recover)
+            "concurrent-wide-layers" => {
+                fixed(scenarios::concurrent_wide_layers_diagnose_receive_pressure_and_recover)
             }
             other => panic!("unknown app scenario {other}"),
         }
@@ -543,7 +540,6 @@ struct Coverage {
     failures: usize,
     bytes: usize,
     persisted: usize,
-    relay_turns: usize,
     secondary_worker_turns: usize,
     native_faults: BTreeMap<String, usize>,
     native_writes: usize,
@@ -1299,13 +1295,6 @@ impl Harness {
                         || w.app.store.writer.pending_count() != 0
                 })
                 .count();
-            self.coverage.relay_turns += usize::from(
-                self.nodes[index].workers[0]
-                    .runtime
-                    .admission
-                    .used(ResourceClass::Relay)
-                    > 0,
-            );
         }
         self.coverage.collect(&self.sim);
         self.coverage.collect_native(&self.fabric);
@@ -1935,11 +1924,6 @@ pub(super) fn dst_refused_peer_connect_preserves_candidate_fallback() {
         assert_eq!(harness.coverage.observed.get("connect"), Some(&1));
         assert_eq!(harness.coverage.success, 1);
         assert_eq!(harness.coverage.failures, 0);
-        // A refused owner is routed around through another candidate; an exhausted local port
-        // range retries the same owner later.
-        if errno == libc::ECONNREFUSED {
-            assert!(harness.coverage.relay_turns > 0);
-        }
         while !harness.nodes.is_empty() {
             harness.remove(&env, 0);
         }

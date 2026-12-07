@@ -212,13 +212,8 @@ impl Session {
         {
             return Err(Error::Replay);
         }
-        let mut last = head.unique("racer-original")?;
-        for name in HOP_FIELDS {
-            if let Some(hop) = head.unique(name)? {
-                last = Some(hop);
-            }
-        }
-        if let Some(proof) = last {
+        // Exchanges are direct: the proof's signer is the session peer.
+        if let Some(proof) = head.unique("racer-original")? {
             let proof = decode_signed(proof)?;
             if node_field(&proof.head, "racer-signer")? != self.state.peer
                 || receiver(&proof.head)? != *self.state.signatures.node()
@@ -774,12 +769,11 @@ mod tests {
 mod chain_tests {
     use super::*;
 
-    /// Envelope frame carrying `original` and optional hops.
-    fn envelope(original: SignedHead, hops: Vec<SignedHead>) -> MessageHead {
+    /// Envelope frame carrying `original`.
+    fn envelope(original: SignedHead) -> MessageHead {
         encode_envelope(
             &ForwardedHead {
                 original: Arc::new(original),
-                hops,
             },
             false,
             0,
@@ -802,11 +796,6 @@ mod chain_tests {
         signer.sign(head).unwrap()
     }
 
-    /// Node 0 originates, node 1 relays over this session, node 2 receives.
-    fn relayed(n: &[Rc<Signatures>]) -> MessageHead {
-        envelope(proof(&n[0], n[1].node()), vec![proof(&n[1], n[2].node())])
-    }
-
     fn pair(n: &[Rc<Signatures>]) -> (Session, Session) {
         let id = test_util::random().unwrap();
         (
@@ -815,71 +804,12 @@ mod chain_tests {
         )
     }
 
-    fn chains_field(head: &MessageHead) -> Option<usize> {
-        head.unique("racer-chains").unwrap().map(<[u8]>::len)
-    }
-
     #[test]
-    fn relay_attaches_a_foreign_chain_once_and_receiver_resolves_it() {
+    fn unknown_chain_attachments_fail_closed() {
         let n = crate::tests::network(3, &racer_io::WorkerCtx::host());
-        let (mut relay, mut receiver) = pair(&n);
-        let first = relay.sign(relayed(&n)).unwrap();
-        assert!(first.unique(crate::PROOF_SIGNERS).unwrap().is_none());
-        assert!(
-            chains_field(&first).is_some(),
-            "first use attaches the chain"
-        );
-        let first = receiver.admit(first).unwrap();
-        let (decoded, _) = decode_envelope(first, false, &receiver).unwrap();
-        n[2].verify_historical(&decoded.original).unwrap();
-        n[2].verify_proof(decoded.hops.into_iter().next().unwrap())
-            .unwrap();
-
-        let second = relay.sign(relayed(&n)).unwrap();
-        assert_eq!(
-            chains_field(&second),
-            None,
-            "chain is sent once per session"
-        );
-        let second = receiver.admit(second).unwrap();
-        decode_envelope(second, false, &receiver).unwrap();
-        assert_eq!(test_util::chain_counts(&relay), (2, 1));
-        assert_eq!(test_util::chain_counts(&receiver), (1, 2));
-
-        // Another session never received node 0's chain. A sender that omits it
-        // makes the receiver's lookup miss, which is a protocol error.
-        let (mut other_relay, mut other) = pair(&n);
-        let mut omitted = relayed(&n);
-        omitted
-            .headers
-            .retain(|h| !h.name.eq_ignore_ascii_case(crate::PROOF_SIGNERS));
-        let admitted = other.admit(other_relay.sign(omitted).unwrap()).unwrap();
-        assert_eq!(
-            decode_envelope(admitted, false, &other).err(),
-            Some(Error::InvalidRequest)
-        );
-    }
-
-    #[test]
-    fn tampered_or_unknown_chain_attachments_fail_closed() {
-        let n = crate::tests::network(3, &racer_io::WorkerCtx::host());
-        let (mut relay, mut receiver) = pair(&n);
-        let mut frame = relay.sign(relayed(&n)).unwrap();
-        let field = frame
-            .headers
-            .iter_mut()
-            .find(|h| h.name == "racer-chains")
-            .unwrap();
-        let mut bytes = STANDARD.decode(&field.value).unwrap();
-        *bytes.last_mut().unwrap() ^= 1;
-        field.value = binary(&bytes).into_bytes();
-        assert!(receiver.admit(frame).is_err());
-        assert_eq!(test_util::chain_counts(&receiver), (1, 1));
-        assert_eq!(receiver.state.rx, 0);
-
         // A sender cannot attach a chain no live proof holds.
         let (mut sender, _) = pair(&n);
-        let mut head = envelope(proof(&n[1], n[2].node()), vec![]);
+        let mut head = envelope(proof(&n[1], n[2].node()));
         head.headers
             .iter_mut()
             .find(|h| h.name == crate::PROOF_SIGNERS)
@@ -897,15 +827,10 @@ mod chain_tests {
     fn head_cost() {
         let n = crate::tests::network(3, &racer_io::WorkerCtx::host());
         let codec = Codec::new(MAX_ENVELOPE_HEAD);
-        for (name, hops) in [("direct", false), ("relayed", true)] {
+        {
+            let name = "direct";
             let (mut sender, mut receiver) = pair(&n);
-            let make = || {
-                if hops {
-                    relayed(&n)
-                } else {
-                    envelope(proof(&n[1], n[2].node()), vec![])
-                }
-            };
+            let make = || envelope(proof(&n[1], n[2].node()));
             let first = sender.sign(make()).unwrap();
             let first_bytes = codec.encode_head(&first).unwrap().len();
             receiver.admit(first).unwrap();
@@ -950,12 +875,10 @@ mod chain_tests {
         }
         assert!(!server.state.chains.can_receive());
         assert!(server.state.chains.can_send());
-        let request = client
-            .sign(envelope(proof(&n[1], n[2].node()), vec![]))
-            .unwrap();
+        let request = client.sign(envelope(proof(&n[1], n[2].node()))).unwrap();
         server.admit(request).unwrap();
         let response = server
-            .sign(envelope(proof(&n[2], n[1].node()), vec![]))
+            .sign(envelope(proof(&n[2], n[1].node())))
             .expect("a full received set must not block the response");
         client.admit(response).unwrap();
         assert!(server.check().is_err(), "pooled reuse still stops");

@@ -125,10 +125,7 @@ pub struct Limits {
     pub range_window_pages: NonZeroUsize,
     pub header_bytes: NonZeroUsize,
     pub placement_cache_bytes: NonZeroUsize,
-    pub cached_paths: NonZeroUsize,
-    pub path_cache_bytes: NonZeroUsize,
     /// Per-worker active searches, independent of cache retention and worker count.
-    pub active_path_searches: NonZeroUsize,
     /// Old live membership generations in addition to current; cache-only
     /// publications reuse a generation and do not consume another slot.
     pub retained_snapshots: NonZeroUsize,
@@ -160,9 +157,6 @@ impl Default for Limits {
             range_window_pages: nz(4),
             header_bytes: nz(32 * 1024),
             placement_cache_bytes: nz(16 * MIB),
-            cached_paths: nz(128),
-            path_cache_bytes: nz(8 * MIB),
-            active_path_searches: nz(8),
             retained_snapshots: nz(2),
             metadata_entries: nz(4096),
             relay_transfers: nz(16),

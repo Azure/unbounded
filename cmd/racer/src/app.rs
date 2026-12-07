@@ -39,7 +39,6 @@ use crate::model::RequestId;
 use crate::model::WorkerId;
 use crate::origin::Origin;
 use crate::origin::OriginClient;
-use crate::peer::Relay;
 use crate::peer::Requester;
 use crate::peer::forwarding::Forwarding;
 use crate::peer::protocol::Signatures;
@@ -1564,7 +1563,7 @@ impl WorkerApplication {
         };
 
         let paths = Rc::new(
-            Paths::with_limits(
+            Paths::new(
                 // Silence: the rank 0 watch's
                 // allowance, and one peer attempt per ping.
                 Rc::new(
@@ -1574,13 +1573,7 @@ impl WorkerApplication {
                     )
                     .with_silence(config.request_timeout / 2, config.peer_attempt_timeout),
                 ),
-                limits.cached_paths.get(),
-                limits.path_cache_bytes.get(),
-                limits.active_path_searches.get(),
             )
-            // A cold start bursts past the search slots; a short queue keeps those reads from
-            // failing `Overloaded`.
-            .with_queue(::topology::DEFAULT_SEARCH_QUEUE)
             .with_peer_admission(node.peer_admission.for_worker(&metrics)),
         );
         let placement = Rc::new(Placement::with_memory_budget(
@@ -1706,13 +1699,6 @@ impl WorkerApplication {
                 metadata_owner: directory.clone(),
             },
         );
-        let relay = Rc::new(Relay::new(
-            paths,
-            forwarding.clone(),
-            requester.clone(),
-            admission.clone(),
-            network.clone(),
-        ));
         #[cfg(not(any(test, feature = "dst")))]
         let distributed = true;
         #[cfg(any(test, feature = "dst"))]
@@ -1722,7 +1708,7 @@ impl WorkerApplication {
             forwarding,
             admission.clone(),
             Rc::new(directory.clone()),
-            relay,
+            network.clone(),
             wire,
             signatures,
             node.subscriptions.clone(),
@@ -3570,8 +3556,6 @@ fn partition_limits_with_cause(
         ("peer_connections", &mut limits.peer_connections),
         ("outbound_connections", &mut limits.outbound_connections),
         ("placement_cache_bytes", &mut limits.placement_cache_bytes),
-        ("cached_paths", &mut limits.cached_paths),
-        ("path_cache_bytes", &mut limits.path_cache_bytes),
         ("metadata_entries", &mut limits.metadata_entries),
         ("relay_transfers", &mut limits.relay_transfers),
     ] {
@@ -3650,7 +3634,6 @@ fn worker_floors(limits: &Limits, workers: u64, profiling: bool) -> crate::sizin
         dirty_bytes: per_worker(page + 16),
         request_context_bytes: per_worker(request_context as u64),
         placement_cache_bytes: per_worker(crate::topology::RANKING_BYTES as u64),
-        path_cache_bytes: per_worker(1),
         registered_bytes: crate::rdma::BUFFER_LEN as u64,
         // A quarter of each worker's client share, up to three, is control.
         client_connections: per_worker(12),

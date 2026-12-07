@@ -32,7 +32,6 @@ impl Coverage {
             ("origin-gets", self.origin_gets),
             ("persisted-records", self.persisted),
             ("secondary-worker-data-turns", self.secondary_worker_turns),
-            ("relay-turns", self.relay_turns),
         ] {
             counts.insert(name.into(), count);
         }

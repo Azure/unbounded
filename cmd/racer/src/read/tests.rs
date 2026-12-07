@@ -122,32 +122,26 @@ fn remote_budget_charges_final_incoming_link_and_never_restores_attempts() {
         request: scope.request,
         attempt: AttemptId([2; 16]),
         destination: racer_wire::control::NodeId("destination".into()),
-        visited: vec![racer_wire::control::NodeId("sender".into())],
-        remaining_links: 1,
         remaining_attempts: 0,
         deadline: scope.deadline,
     };
     let mut budget = inherited_budget(&route, &scope).unwrap();
-    assert_eq!(budget.remaining_links(), 0);
     assert_eq!(
         budget.begin_attempt(now, scope.deadline.0),
         Err(racer_core::read::Error::Unavailable)
     );
-    route.remaining_links = 8;
     route.remaining_attempts = 3;
     route.deadline.0 = now + std::time::Duration::from_secs(5);
     let mut budget = inherited_budget(&route, &scope).unwrap();
-    assert_eq!(budget.route_links(), 7);
+    assert_eq!(
+        budget.route_links(),
+        racer_core::read::budget::NORMAL_ROUTE_LINKS - 1
+    );
     assert_eq!(
         budget.begin_attempt(now, scope.deadline.0),
         Ok(route.deadline.0)
     );
     assert_eq!(budget.remaining_attempts(), 2);
-    route.remaining_links = 0;
-    assert!(matches!(
-        inherited_budget(&route, &scope),
-        Err(Error::HopBudgetExhausted)
-    ));
 }
 #[test]
 fn peer_failures_are_not_copy_misses() {
@@ -2372,10 +2366,11 @@ mod timeouts {
         destination: NodeId,
         copy: bool,
         attempts: u32,
-        links: u8,
     }
 
     struct Peers {
+        /// The requesting node.
+        local: NodeId,
         calls: RefCell<Vec<Call>>,
         signers: Vec<Rc<Signatures>>,
         stalled: usize,
@@ -2401,7 +2396,7 @@ mod timeouts {
             let sender = Forwarding::new(
                 self.signers
                     .iter()
-                    .find(|s| s.node() == &request.route.visited[0])
+                    .find(|s| s.node() == &self.local)
                     .unwrap()
                     .clone(),
             );
@@ -2491,7 +2486,6 @@ mod timeouts {
                 destination: request.route.destination.clone(),
                 copy,
                 attempts: request.route.remaining_attempts,
-                links: request.route.remaining_links,
             });
             let refused = (self.refuse_flights.get()
                 && matches!(
@@ -2578,6 +2572,7 @@ mod timeouts {
                 |r| candidates.ordered[r].clone(),
             );
             let peers = Rc::new(Peers {
+                local: local.clone(),
                 calls: RefCell::new(vec![]),
                 signers,
                 stalled,
@@ -2739,10 +2734,6 @@ mod timeouts {
         let calls = f.peers.calls.borrow();
         assert_eq!(calls.len(), 2);
         assert!(calls.iter().all(|call| call.signed_deadline == original));
-        assert_eq!(
-            calls.iter().map(|call| call.links).collect::<Vec<_>>(),
-            vec![4, 8]
-        );
         assert_eq!(
             calls.iter().map(|call| call.attempts + 1).sum::<u32>() + f.budget.remaining_attempts(),
             16
@@ -3469,11 +3460,6 @@ mod timeouts {
             calls.iter().map(|call| call.attempts + 1).sum::<u32>() + f.budget.remaining_attempts(),
             16
         );
-        assert_eq!(
-            calls.iter().map(|call| u32::from(call.links)).sum::<u32>()
-                + u32::from(f.budget.remaining_links()),
-            24
-        );
     }
 
     #[test]
@@ -3705,10 +3691,6 @@ mod timeouts {
         let calls = f.peers.calls.borrow();
         assert_eq!(calls.len(), 2, "late first success must be discarded");
         assert!(calls.iter().all(|c| !c.copy));
-        assert_eq!(
-            calls.iter().map(|c| c.links).collect::<Vec<_>>(),
-            vec![4, 8]
-        );
         assert_eq!(
             calls.iter().map(|c| c.attempts + 1).sum::<u32>() + f.budget.remaining_attempts(),
             16

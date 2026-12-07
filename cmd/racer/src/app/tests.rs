@@ -8,25 +8,12 @@ use crate::affinity::EffectiveTopology;
 use crate::http::Codec;
 #[cfg(test)]
 use crate::lifecycle::Service;
-use crate::model::ExpiresAt;
-use crate::model::MetadataSelector;
-use crate::model::ObjectMetadata;
 use crate::model::*;
 use crate::peer::protocol;
-use crate::peer::protocol as connection;
-use crate::peer::protocol::FetchMode;
-use crate::peer::protocol::Operation as PeerOperation;
-use crate::peer::protocol::PeerRequest;
-use crate::peer::protocol::PeerResponse;
-use crate::peer::protocol::decode_envelope;
-use crate::peer::protocol::encode_envelope;
 use crate::runtime::Reactor;
 use crate::security;
 use crate::security::CryptoClient;
-use crate::test_support::security::network;
-use crate::test_support::security::node;
 use crate::test_support::wake_test_worker;
-use crate::topology::RouteBudget;
 use http1::Header;
 use http1::MessageHead;
 use http1::StartLine;
@@ -799,11 +786,8 @@ fn topology_budget_partition_preserves_bytes_and_per_worker_search_limit() {
     config.limits = crate::sizing::scale(&config.limits, 2).unwrap();
     let mut limits = config.limits;
     limits.placement_cache_bytes = NonZeroUsize::new(2049).unwrap();
-    limits.path_cache_bytes = NonZeroUsize::new(8193).unwrap();
     let partition = partition_limits(&limits, 2, false).unwrap();
     assert_eq!(partition.placement_cache_bytes.get(), 1024);
-    assert_eq!(partition.path_cache_bytes.get(), 4096);
-    assert_eq!(partition.active_path_searches, limits.active_path_searches);
     limits.placement_cache_bytes = NonZeroUsize::new(2047).unwrap();
     assert_eq!(
         partition_limits_with_cause(&limits, 2, false).err(),
@@ -895,7 +879,6 @@ fn worker_floors_match_partition_checks() {
     node.dirty_bytes = size(floors.dirty_bytes);
     node.request_context_bytes = size(floors.request_context_bytes);
     node.placement_cache_bytes = size(floors.placement_cache_bytes);
-    node.path_cache_bytes = size(floors.path_cache_bytes);
     node.registered_bytes = size(floors.registered_bytes);
     node.client_connections = size(floors.client_connections);
     node.peer_connections = size(floors.peer_connections);
@@ -4253,222 +4236,6 @@ fn application(env: &racer_io::Env) -> (WorkerApplication, WorkerRuntime, PageCr
     .unwrap();
     partition_limits(&config.limits, 1, false).unwrap();
     local_worker(env, &config, &Arc::new(NodeState::on(env.ctx.clone())), 0)
-}
-
-#[test]
-fn assembled_peer_io_carries_maximum_client_context_over_eight_signed_links() {
-    let env = racer_io::Env::host();
-    let (app, runtime, _engine) = application(&env);
-    let io = app.peers.transport_io();
-    let admission = &runtime.admission;
-    let reactor = &runtime.reactor;
-    reactor.init().unwrap();
-    let baseline = admission.used(ResourceClass::RequestContext);
-    let signers = network(&env, protocol::MAX_HOPS + 1);
-    let forwarding: Vec<_> = signers.iter().map(|s| Forwarding::new(s.clone())).collect();
-    let codec = protocol::SecurityCodec::new(admission.clone(), BufferPool::new(admission.clone()));
-    let crypto = CredentialCrypto::new(
-        Rc::new(crate::test_support::security::keys(&env)),
-        admission.clone(),
-        racer_io::WorkerCtx::host().rng,
-    );
-    let scope = scope(&racer_io::Clock::host(), Duration::from_secs(30)).unwrap();
-    let cache = CacheId(crate::test_support::security::CACHE.into());
-    let metadata = vec![b'm'; 8192];
-    let authorization = vec![b'a'; 8192];
-    let etag = format!("\"{}\"", "v".repeat(8190));
-    let head = MessageHead {
-        start: StartLine::Request {
-            method: "HEAD".into(),
-            target: format!("/v1/objects/{}", "ab".repeat(32)),
-        },
-        headers: vec![
-            Header {
-                name: "Host".into(),
-                value: b"racer".to_vec(),
-            },
-            Header {
-                name: "If-Match".into(),
-                value: etag.as_bytes().to_vec(),
-            },
-            Header {
-                name: "Racer-Metadata".into(),
-                value: metadata.clone(),
-            },
-            Header {
-                name: "Authorization".into(),
-                value: authorization.clone(),
-            },
-        ],
-    };
-    let client_codec = Codec::new(32 * 1024);
-    let raw = client_codec.encode_head(&head).unwrap();
-    let parsed = RequestParser::new(32 * 1024)
-        .parse(&cache, client_codec.decode_head(&raw).unwrap().unwrap().0)
-        .unwrap();
-    let pin = parsed.kind.pin().unwrap().clone();
-    let object = parsed.origin.object.clone();
-    let attempt = AttemptId([2; 16]);
-    let origin = crypto.seal(&parsed.origin, attempt, &scope).unwrap();
-    assert_eq!(
-        origin.authorization.as_ref().unwrap().ciphertext.len(),
-        8208
-    );
-    let ciphertext = origin.authorization.as_ref().unwrap().ciphertext.clone();
-    let request = PeerRequest {
-        operation: PeerOperation::Metadata {
-            object: object.clone(),
-            selector: MetadataSelector::Pinned(pin.clone()),
-            mode: FetchMode::Acquire,
-        },
-        origin,
-        route: RouteBudget {
-            membership: MembershipVersion(1),
-            request: scope.request,
-            attempt,
-            destination: node(protocol::MAX_HOPS),
-            visited: vec![node(0)],
-            remaining_links: protocol::MAX_HOPS as u8,
-            remaining_attempts: 1,
-            deadline: scope.deadline,
-        },
-    };
-    let (mut request, binding) = forwarding[0].sign_request_to(request, &node(1)).unwrap();
-    assert!(
-        encode_envelope(&request.authentication, false, 0)
-            .unwrap()
-            .unique("racer-original")
-            .unwrap()
-            .unwrap()
-            .len()
-            > 32 * 1024
-    );
-    let mut bindings = vec![binding];
-    let mut sockets = Vec::new();
-    let mut destination = None;
-    for index in 1..=protocol::MAX_HOPS {
-        let (left, right) = UnixStream::pair().unwrap();
-        let left = crate::http::from_accepted(left.into(), admission).unwrap();
-        let right = crate::http::from_accepted(right.into(), admission).unwrap();
-        let next = node(index);
-        let (left, right) = drive_peer(reactor, async {
-            futures::try_join!(
-                connection::connect(io, left, signers[index - 1].clone(), &next, &scope),
-                connection::accept(io, right, signers[index].clone(), &scope)
-            )
-        })
-        .unwrap();
-        let head = encode_envelope(&request.authentication, false, 0).unwrap();
-        let (sent, received) = drive_peer(reactor, async {
-            futures::try_join!(
-                io.send_head(left, head, &scope),
-                io.receive_head(right, &scope)
-            )
-        })
-        .unwrap();
-        let (auth, length) = decode_envelope(
-            received.value,
-            false,
-            crate::peer::protocol::chains(&received.connection).unwrap(),
-        )
-        .unwrap();
-        sockets.push((sent.connection, received.connection));
-        assert_eq!(length, 0);
-        assert_eq!(auth.hops.len(), index - 1);
-        let decoded = codec.request(auth, &scope).unwrap();
-        assert_eq!(
-            decoded
-                .request
-                .origin
-                .authorization
-                .as_ref()
-                .unwrap()
-                .ciphertext,
-            ciphertext
-        );
-        let verified = forwarding[index].verify_request(decoded).unwrap();
-        bindings.push(verified.binding().clone());
-        drop(request);
-        if index == protocol::MAX_HOPS {
-            destination = Some(verified);
-            break;
-        }
-        let mut route = verified.request().route.clone();
-        route.visited.push(node(index));
-        route.remaining_links -= 1;
-        request = forwarding[index]
-            .append_request(verified, &node(index + 1), route)
-            .unwrap();
-    }
-    let destination = destination.unwrap();
-    let mut response = forwarding[protocol::MAX_HOPS]
-        .sign_response(
-            destination.binding(),
-            PeerResponse::Metadata(ObjectMetadata {
-                content_type: None,
-                version: ObjectVersion { object, etag: pin },
-                length: 42,
-                expires_at: ExpiresAt::test_time(std::time::SystemTime::now()),
-            }),
-        )
-        .unwrap();
-    let opened = crypto
-        .open_charged(
-            destination.into_signed().request.origin,
-            scope.request,
-            attempt,
-        )
-        .unwrap();
-    assert_eq!(opened.metadata.as_ref().unwrap().as_header(), metadata);
-    assert_eq!(
-        opened.authorization.as_ref().unwrap().expose_for_origin(),
-        authorization
-    );
-    drop(opened);
-    for index in (1..=protocol::MAX_HOPS).rev() {
-        let (left, right) = sockets.pop().unwrap();
-        let head = encode_envelope(&response.authentication, true, 0).unwrap();
-        let (sent, received) = drive_peer(reactor, async {
-            futures::try_join!(
-                io.send_head(right, head, &scope),
-                io.receive_head(left, &scope)
-            )
-        })
-        .unwrap();
-        let (auth, _) = decode_envelope(
-            received.value,
-            true,
-            crate::peer::protocol::chains(&received.connection).unwrap(),
-        )
-        .unwrap();
-        let verified = forwarding[index - 1]
-            .verify_response(
-                codec.response(auth, vec![], &scope).unwrap(),
-                &bindings[index - 1],
-            )
-            .unwrap();
-        assert_eq!(
-            verified.signed().authentication.hops.len(),
-            protocol::MAX_HOPS - index
-        );
-        let PeerResponse::Metadata(result) = verified.response() else {
-            panic!("expected metadata")
-        };
-        assert_eq!(result.version.etag.as_str(), etag);
-        let mut left = received.connection;
-        let mut right = sent.connection;
-        left.finish_exchange().unwrap();
-        right.finish_exchange().unwrap();
-        if index > 1 {
-            response = forwarding[index - 1]
-                .append_response(verified, &node(index - 2))
-                .unwrap();
-        }
-    }
-    drive_peer(reactor, reactor.drain()).unwrap();
-    io.reclaim_buffer();
-    assert_eq!(admission.used(ResourceClass::RequestContext), baseline);
-    assert_eq!(admission.used(ResourceClass::Connection), 0);
 }
 
 #[test]

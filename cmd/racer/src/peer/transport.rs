@@ -179,7 +179,6 @@ fn frame(signed: SignedHead) -> Result<MessageHead> {
     encode_envelope(
         &ForwardedHead {
             original: Arc::new(signed),
-            hops: vec![],
         },
         response,
         0,
@@ -191,7 +190,7 @@ fn unframe(
     chains: &dyn peer_wire::Chains,
 ) -> Result<SignedHead> {
     let (auth, len) = decode_envelope(head, response, chains)?;
-    if len != 0 || !auth.hops.is_empty() {
+    if len != 0 {
         return Err(Error::InvalidRequest);
     }
     Arc::try_unwrap(auth.original).map_err(|_| Error::InvalidRequest)
@@ -310,8 +309,8 @@ fn native_failure(error: Error, scope: &RequestScope) -> bool {
     scope.check().is_ok() && (recoverable(error) || error == Error::DeadlineExceeded)
 }
 impl Transfers {
-    /// Bind the upgrade to the actual authenticated reverse hop, not a planned
-    /// route or a peer's claimed Site. Run before either end prepares a native QP.
+    /// Bind the upgrade to the authenticated response's two ends, not a
+    /// peer's claimed Site. Run before either end prepares a native QP.
     fn response_plan(
         &self,
         connection: &ConnectionLease,
@@ -328,40 +327,25 @@ impl Transfers {
             crate::peer::protocol::field(&authentication.original.head, "racer-response-path")?
                 .as_bytes(),
         )?;
-        let receiver_index = path
-            .len()
-            .checked_sub(authentication.hops.len() + 2)
-            .ok_or(Error::Unauthorized)?;
         let local = self.signatures.node();
         let (sender, receiver) = if sending {
             (local, peer)
         } else {
             (peer, local)
         };
-        if &path[receiver_index] != receiver || &path[receiver_index + 1] != sender {
+        if path.len() != 2 || &path[0] != receiver || &path[1] != sender {
             return Err(Error::Unauthorized);
         }
-        for (i, signed) in std::iter::once(authentication.original.as_ref())
-            .chain(authentication.hops.iter())
-            .enumerate()
-        {
-            let index = path
-                .len()
-                .checked_sub(i + 1)
-                .filter(|i| *i > 0)
-                .ok_or(Error::Unauthorized)?;
-            // Outgoing responses were signed here or verified once by the exchange
-            // that returned them; only unverified ingress needs signature checks.
-            let signer = if sending {
-                crate::peer::protocol::node_field(&signed.head, "racer-signer")?
-            } else {
-                self.signatures.verify_historical(signed)?.node().clone()
-            };
-            if signer != path[index]
-                || crate::peer::protocol::receiver(&signed.head)? != path[index - 1]
-            {
-                return Err(Error::Unauthorized);
-            }
+        let signed = authentication.original.as_ref();
+        // Outgoing responses were signed here or verified once by the exchange
+        // that returned them; only unverified ingress needs signature checks.
+        let signer = if sending {
+            crate::peer::protocol::node_field(&signed.head, "racer-signer")?
+        } else {
+            self.signatures.verify_historical(signed)?.node().clone()
+        };
+        if &signer != sender || crate::peer::protocol::receiver(&signed.head)? != *receiver {
+            return Err(Error::Unauthorized);
         }
         crate::rdma::select_hop(
             &crate::topology::Route {
@@ -555,14 +539,7 @@ impl Transfers {
         let Some(links) = &self.links else {
             return Ok(None);
         };
-        let peer = crate::peer::protocol::receiver(
-            &request
-                .authentication
-                .hops
-                .last()
-                .unwrap_or(&request.authentication.original)
-                .head,
-        )?;
+        let peer = crate::peer::protocol::receiver(&request.authentication.original.head)?;
         // Land the page on a rail whose NIC shares the NUMA node of the
         // thread that reads it when one is ready, so the NIC writes and the
         // reader copies node-local memory. That is this worker, or for a host
@@ -690,12 +667,7 @@ impl Transfers {
             return Err(Error::Unauthorized);
         }
         let peer = crate::peer::protocol::node_field(
-            &request
-                .authentication
-                .hops
-                .last()
-                .unwrap_or(&request.authentication.original)
-                .head,
+            &request.authentication.original.head,
             "racer-signer",
         )?;
         let (verified, _) = binding.verify(
@@ -1559,13 +1531,15 @@ impl Transfers {
             let result = async {
                 scope.check()?;
                 let (admission, codec) = &self.wire;
-                let head_size = std::iter::once(request.authentication.original.as_ref())
-                    .chain(request.authentication.hops.iter())
-                    .try_fold(0usize, |total, signed| {
-                        signed.head.headers.iter().try_fold(total, |n, h| {
-                            n.checked_add(h.value.len() + h.name.len())
-                                .ok_or(Error::InvalidRequest)
-                        })
+                let head_size = request
+                    .authentication
+                    .original
+                    .head
+                    .headers
+                    .iter()
+                    .try_fold(0usize, |n, h| {
+                        n.checked_add(h.value.len() + h.name.len())
+                            .ok_or(Error::InvalidRequest)
                     })?;
                 let _head_reservation = admission.reserve(
                     None,
@@ -1577,14 +1551,7 @@ impl Transfers {
                 )?;
                 let mut head = encode_envelope(&request.authentication, false, 0)?;
                 let signatures = self.signatures.clone();
-                let peer = crate::peer::protocol::receiver(
-                    &request
-                        .authentication
-                        .hops
-                        .last()
-                        .unwrap_or(&request.authentication.original)
-                        .head,
-                )?;
+                let peer = crate::peer::protocol::receiver(&request.authentication.original.head)?;
                 let observer = admission.policy().observer();
                 if let Some(timing) = timing.as_deref_mut() {
                     timing.enable(&request.request, plan);
@@ -2701,7 +2668,6 @@ mod tests {
         #[derive(Clone, Copy, Default)]
         struct PageCase {
             reverse: bool,
-            relayed: bool,
             /// The sender's membership puts the sender in this Site.
             sender_site: Option<&'static str>,
             /// The receiver's membership puts the sender in this Site.
@@ -2833,55 +2799,12 @@ mod tests {
                 },
                 ciphertext: page,
             };
-            let path = if case.relayed {
-                vec![
-                    signers[0].node().clone(),
-                    signers[2].node().clone(),
-                    signers[1].node().clone(),
-                ]
-            } else {
-                vec![
-                    signers[1].node().clone(),
-                    signers[0].node().clone(),
-                    signers[2].node().clone(),
-                ]
-            };
+            let path = vec![signers[0].node().clone(), signers[2].node().clone()];
             let mut head = p::response_head(&response, &[4; 32], &path).unwrap();
-            p::push(&mut head, "racer-receiver", &path[1].0);
-            let original = Arc::new(
-                signers[if case.relayed { 1 } else { 2 }]
-                    .sign(head)
-                    .unwrap(),
-            );
-            let mut hops = vec![];
-            if case.relayed {
-                let mut hop = MessageHead {
-                    start: StartLine::Request {
-                        method: "POST".into(),
-                        target: "/racer/peer/v1/hop".into(),
-                    },
-                    headers: vec![],
-                };
-                p::push(&mut hop, "racer-kind", "response-hop");
-                p::push(&mut hop, "content-length", 0);
-                p::push_binary(
-                    &mut hop,
-                    "racer-original",
-                    &signed_digest(&original).unwrap(),
-                );
-                p::push_binary(
-                    &mut hop,
-                    "racer-previous",
-                    &signed_digest(&original).unwrap(),
-                );
-                p::push_binary(&mut hop, "racer-request-binding", &[4; 32]);
-                p::push(&mut hop, "racer-response-path", p::nodes(&path).unwrap());
-                p::push(&mut hop, "racer-reverse-index", 0);
-                p::push(&mut hop, "racer-receiver", &signers[0].node().0);
-                hops.push(signers[2].sign(hop).unwrap());
-            }
+            p::push(&mut head, "racer-receiver", &path[0].0);
+            let original = Arc::new(signers[2].sign(head).unwrap());
             let response = SignedResponse {
-                authentication: ForwardedHead { original, hops },
+                authentication: ForwardedHead { original },
                 response,
             };
             let binding = Binding {
@@ -3134,12 +3057,11 @@ mod tests {
         fn simulated_link_grant_in_request_and_complete_both_directions() {
             let env = racer_io::Env::host();
             for reverse in [false, true] {
-                for relayed in [false, true] {
+                {
                     let outcome = page_roundtrip(
                         &env,
                         PageCase {
                             reverse,
-                            relayed,
                             ..PageCase::default()
                         },
                     );
@@ -3166,12 +3088,11 @@ mod tests {
         fn simulated_sender_rejects_cross_site_and_releases_the_grant() {
             let env = racer_io::Env::host();
             for site in ["site2", ""] {
-                for (reverse, relayed) in [(false, false), (true, true)] {
+                for reverse in [false, true] {
                     let outcome = page_roundtrip(
                         &env,
                         PageCase {
                             reverse,
-                            relayed,
                             sender_site: Some(site),
                             ..PageCase::default()
                         },

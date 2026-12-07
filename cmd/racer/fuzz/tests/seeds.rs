@@ -137,11 +137,10 @@ fn generated() -> Vec<(&'static str, &'static str, Vec<u8>)> {
         ),
     ];
 
-    // Peer wire: a request and a response envelope with one hop, a bare signed
-    // proof, and an encoded certificate chain.
+    // Peer wire: a request and a response envelope, a bare signed proof, and
+    // an encoded certificate chain.
     let auth = ForwardedHead {
         original: Arc::new(proof("original")),
-        hops: vec![proof("hop")],
     };
     let codec = Codec::<()>::new(peer_wire::MAX_HEAD);
     let request = peer_wire::encode_envelope(&auth, false, 0).unwrap();

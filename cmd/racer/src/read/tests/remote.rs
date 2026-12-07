@@ -10,7 +10,6 @@ use crate::model::MetadataSelector;
 use crate::model::ObjectMetadata;
 use crate::model::*;
 use crate::peer::PeerNetwork;
-use crate::peer::Relay;
 use crate::peer::Requester;
 use crate::peer::forwarding::Forwarding;
 use crate::peer::forwarding::VerifiedRequest;
@@ -90,8 +89,7 @@ impl LocalPageService for CandidateService {
         Box::pin(async move {
             scope.check()?;
             let logical = request.request();
-            assert_eq!(logical.route.visited, vec![self.sender.clone()]);
-            assert_eq!(logical.route.remaining_links, 4);
+            assert_eq!(request.origin().node(), &self.sender);
             assert!(logical.route.remaining_attempts > 0);
             assert!(matches!(
                 logical.operation,
@@ -233,8 +231,6 @@ fn coordinator_copy_miss_is_not_origin_absence_and_pinned_missing_is_412() {
                 request: scope.request,
                 attempt,
                 destination: node(1),
-                visited: vec![node(0)],
-                remaining_links: 4,
                 remaining_attempts: if acquire { 4 } else { 0 },
                 deadline: scope.deadline,
             },
@@ -387,20 +383,9 @@ fn remote_candidate_with_churn(
         )
         .unwrap(),
     );
-    let paths = Rc::new(Paths::new(
-        Rc::new(LinkHealth::on(env.ctx.clock.clone())),
-        8,
-    ));
+    let paths = Rc::new(Paths::new(Rc::new(LinkHealth::on(env.ctx.clock.clone()))));
     let auth = Rc::new(Forwarding::new(b.signatures.clone()));
-    let outbound =
-        crate::peer::tests::NoOutbound::new(env, b.signatures.clone(), destination_network.clone());
-    let relay = Rc::new(Relay::new(
-        paths.clone(),
-        auth.clone(),
-        outbound.requester.clone(),
-        admission.clone(),
-        destination_network.clone(),
-    ));
+    let relay = destination_network.clone();
     let calls = Rc::new(Cell::new(0));
     let metadata = ObjectMetadata {
         content_type: Some(

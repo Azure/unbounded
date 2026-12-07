@@ -87,7 +87,9 @@ pub(crate) fn default_budget(scope: &RequestScope) -> AcquisitionBudget {
     AcquisitionBudget::new(scope.deadline.0, 32, 96)
 }
 
-/// Inherit the peer's remaining route allowance without extending its deadline.
+/// Inherit the peer's remaining attempts without extending its deadline. An
+/// exchange is one direct link, so the destination's own walk gets the normal
+/// link allowance.
 pub(crate) fn inherited_budget(
     route: &crate::topology::RouteBudget,
     scope: &RequestScope,
@@ -97,8 +99,8 @@ pub(crate) fn inherited_budget(
         scope.deadline.0,
         route.deadline.0,
         route.remaining_attempts,
-        route.remaining_links,
-        route.visited.len(),
+        racer_core::read::budget::NORMAL_ROUTE_LINKS,
+        1,
     )
     .map_err(Error::from)
 }

@@ -202,14 +202,10 @@ impl Binding {
     }
 }
 
-/// Bind the entire proof chain without hashing any payload bytes.
+/// Bind the envelope's proof without hashing any payload bytes.
 pub fn envelope_digest(auth: &ForwardedHead) -> Result<[u8; 32]> {
     let mut hash = Sha256::new();
-    hash.update(b"racer-peer-v1/payload-envelope\0");
-    hash.update((auth.hops.len() as u64).to_be_bytes());
+    hash.update(b"racer-peer-v4/payload-envelope\0");
     hash.update(signed_digest(&auth.original)?);
-    for h in &auth.hops {
-        hash.update(signed_digest(h)?);
-    }
     Ok(hash.finalize().into())
 }

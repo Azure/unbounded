@@ -1,6 +1,6 @@
-//! Authenticate, replay-check, authorize, and admit before local dispatch or relay.
+//! Authenticate, replay-check, authorize, and admit before local dispatch.
 
-use super::Relay;
+use super::PeerNetwork;
 use super::protocol::PeerResponse;
 use super::protocol::SignedRequest;
 use super::protocol::SignedResponse;
@@ -66,7 +66,7 @@ pub struct PeerServer {
     forwarding: Rc<Forwarding>,
     admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
     local: Rc<dyn LocalPageService>,
-    relay: Rc<Relay>,
+    network: Rc<PeerNetwork>,
     wire: Rc<super::protocol::SecurityCodec>,
     signatures: Rc<crate::peer::protocol::Signatures>,
     transfers: Rc<super::transport::Transfers>,
@@ -208,7 +208,7 @@ impl PeerServer {
         forwarding: Rc<Forwarding>,
         admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
         local: Rc<dyn LocalPageService>,
-        relay: Rc<Relay>,
+        network: Rc<PeerNetwork>,
         wire: Rc<super::protocol::SecurityCodec>,
         signatures: Rc<crate::peer::protocol::Signatures>,
     ) -> Self {
@@ -228,7 +228,7 @@ impl PeerServer {
             forwarding,
             admission,
             local,
-            relay,
+            network,
             wire,
             signatures,
             std::sync::Arc::new(
@@ -331,7 +331,7 @@ impl PeerServer {
         forwarding: Rc<Forwarding>,
         admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
         local: Rc<dyn LocalPageService>,
-        relay: Rc<Relay>,
+        network: Rc<PeerNetwork>,
         wire: Rc<super::protocol::SecurityCodec>,
         signatures: Rc<crate::peer::protocol::Signatures>,
         subscriptions: std::sync::Arc<super::subscriptions::Subscriptions>,
@@ -351,7 +351,7 @@ impl PeerServer {
             forwarding,
             admission,
             local,
-            relay,
+            network,
             wire,
             signatures,
             transfers,
@@ -426,11 +426,11 @@ impl PeerServer {
         }
         let (object, number) = (&page.version.object, page.number);
         let owners = self.placement.rank(membership.clone(), object, number);
-        let local = &self.relay.network.local;
-        let column_mate = || membership.same_column(&object.cache, local, requester);
+        let local = &self.network.local;
+        // Every pool is one full-mesh column, so every requester is a column mate.
         self.serve
             .borrow()
-            .shed(page, &owners.ordered, local, requester, column_mate)
+            .shed(page, &owners.ordered, local, requester, || true)
     }
     /// Bound incoming heads and the complete connection handshake, including writes.
     /// Authenticated page dispatch and transfer retain their signed request deadline.
@@ -496,7 +496,7 @@ impl PeerServer {
             if crate::peer::protocol::field(&authentication.original.head, "racer-kind")
                 .is_ok_and(|kind| kind == peer_wire::link::KIND)
             {
-                if native_control.is_some() || !authentication.hops.is_empty() {
+                if native_control.is_some() {
                     return Err(Error::InvalidRequest);
                 }
                 return self
@@ -504,7 +504,7 @@ impl PeerServer {
                     .serve_link(
                         received.connection,
                         authentication.original,
-                        self.relay.network.current_membership(),
+                        self.network.current_membership(),
                         &header_scope,
                     )
                     .await;
@@ -552,10 +552,7 @@ impl PeerServer {
                 }
                 Err(error) => return Err(error),
             };
-            let membership = self
-                .relay
-                .network
-                .membership(request.request().route.membership);
+            let membership = self.network.membership(request.request().route.membership);
             let hop = self.decide_hop(&request, membership.is_ok());
             let response = match &membership {
                 Ok(membership) => {
@@ -685,9 +682,8 @@ impl PeerServer {
         connection.finish_exchange()?;
         Ok(connection)
     }
-    /// Verify the complete ingress envelope before service or relay. Sign a local
-    /// result against its binding; return a relayed signed result without replacing
-    /// the responder's original signature or discarding forwarding headers.
+    /// Verify the complete ingress envelope before service. Sign the local result
+    /// against its binding.
     pub fn dispatch<'a>(
         &'a self,
         request: SignedRequest,
@@ -696,10 +692,7 @@ impl PeerServer {
         Box::pin(async move {
             scope.check()?;
             let request = self.forwarding.verify_request_async(request, scope).await?;
-            let membership = self
-                .relay
-                .network
-                .membership(request.request().route.membership);
+            let membership = self.network.membership(request.request().route.membership);
             let membership = match membership {
                 Ok(membership) => Some(membership),
                 Err(Error::IncompatibleMembership) => None,
@@ -722,12 +715,9 @@ impl PeerServer {
         request: &VerifiedRequest,
         membership_known: bool,
     ) -> racer_core::route::Hop {
-        let route = &request.request().route;
         racer_core::route::decide_hop(
-            &self.relay.network.local,
-            &route.visited,
-            &route.destination,
-            route.remaining_links,
+            &self.network.local,
+            &request.request().route.destination,
             membership_known,
         )
     }
@@ -740,39 +730,14 @@ impl PeerServer {
         scope: &'a RequestScope,
     ) -> Operation<'a, SignedResponse> {
         Box::pin(async move {
-            use racer_core::route::{self, Hop, RelayFailure};
+            use racer_core::route::{self, Hop};
             let scope = super::request_scope(request.request(), scope)?;
-            let network = &self.relay.network;
-            let previous = request
-                .forwarders()
-                .last()
-                .unwrap_or(request.origin())
-                .node();
-            network.endpoint(&membership, previous)?;
-            if let Hop::Relay(_) = hop {
-                let binding = request.binding().clone();
-                let ping = is_ping(&request);
-                let result = self.relay.forward(request, membership, &scope).await;
-                let result = self.admission.policy().observer().result(
-                    crate::telemetry::Stage::PeerRelay,
-                    &scope,
-                    result,
-                );
-                let error = match result {
-                    Ok(response) => return Ok(response),
-                    Err(error) => error,
-                };
-                return match route::relay_failure(error.fault(), ping) {
-                    RelayFailure::Respond(response) => self
-                        .forwarding
-                        .sign_response(&binding, peer_response(response)),
-                    RelayFailure::RespondIfLive(response) => {
-                        scope.check()?;
-                        self.forwarding
-                            .sign_response(&binding, peer_response(response))
-                    }
-                    RelayFailure::Propagate => Err(error),
-                };
+            self.network
+                .endpoint(&membership, request.origin().node())?;
+            if hop == Hop::Misdirected {
+                // Exchanges are direct; verification already requires this
+                // node to be the destination.
+                return Err(Error::Unauthorized);
             }
             let binding = request.binding().clone();
             // A copy offer or a silence ping carries no body, so hot-page
@@ -851,7 +816,7 @@ impl PeerServer {
                 return self.local.serve_peer(request, membership, scope).await;
             };
             membership.member(request.origin().node())?;
-            let local = &self.relay.network.local;
+            let local = &self.network.local;
             let selection = if matches!(mode, super::protocol::FetchMode::CopyOnly) {
                 self.subscriptions.schedule(
                     subscription.clone(),
@@ -979,17 +944,6 @@ fn header_scope(
     );
     Ok(header)
 }
-/// Whether `request` is a silence ping (`route::relay_failure`).
-fn is_ping(request: &VerifiedRequest) -> bool {
-    matches!(
-        request.request().operation,
-        super::protocol::Operation::Page {
-            mode: super::protocol::FetchMode::Ping,
-            ..
-        }
-    )
-}
-
 /// Signed response for a failure class chosen by `racer_core::route`.
 fn peer_response(response: racer_core::route::Response) -> PeerResponse {
     use racer_core::route::Response;
@@ -1512,8 +1466,6 @@ mod tests {
         use crate::peer::protocol::tests::sessions::finish;
         use crate::peer::protocol::tests::sessions::hello;
         use crate::runtime::Reactor;
-        use crate::topology::LinkHealth;
-        use crate::topology::Paths;
 
         struct Never;
         impl LocalPageService for Never {
@@ -1594,45 +1546,22 @@ mod tests {
                     0,
                 ));
                 let forwarding = Rc::new(Forwarding::new(signers[1].clone()));
-                let outbound = crate::peer::tests::NoOutbound::new(
-                    &env,
-                    signers[1].clone(),
-                    Rc::new(
-                        super::super::PeerNetwork::new(
-                            signers[1].node().clone(),
-                            std::sync::Arc::new(crate::control::cell::PublicationCell::new(
-                                crate::control::Snapshot::retention(2),
-                            )),
-                            env.ctx.clock.clone(),
-                        )
-                        .unwrap(),
-                    ),
+                let network = Rc::new(
+                    super::super::PeerNetwork::new(
+                        signers[1].node().clone(),
+                        std::sync::Arc::new(crate::control::cell::PublicationCell::new(
+                            crate::control::Snapshot::retention(2),
+                        )),
+                        env.ctx.clock.clone(),
+                    )
+                    .unwrap(),
                 );
-                let relay = Rc::new(Relay::new(
-                    Rc::new(Paths::new(
-                        Rc::new(LinkHealth::on(env.ctx.clock.clone())),
-                        4,
-                    )),
-                    forwarding.clone(),
-                    outbound.requester.clone(),
-                    admission.clone(),
-                    Rc::new(
-                        super::super::PeerNetwork::new(
-                            signers[1].node().clone(),
-                            std::sync::Arc::new(crate::control::cell::PublicationCell::new(
-                                crate::control::Snapshot::retention(2),
-                            )),
-                            env.ctx.clock.clone(),
-                        )
-                        .unwrap(),
-                    ),
-                ));
                 let server = PeerServer::for_test(
                     io,
                     forwarding,
                     admission.clone(),
                     Rc::new(Never),
-                    relay,
+                    network,
                     Rc::new(SecurityCodec::new(
                         admission.clone(),
                         BufferPool::new(admission.clone()),

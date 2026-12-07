@@ -1390,10 +1390,7 @@ fn production_range_windows(env: &racer_io::Env, old_provider: bool) -> Vec<Rc<L
                 signers[i].clone(),
             ));
             let requester = Rc::new(crate::peer::Requester::new(
-                Rc::new(Paths::new(
-                    Rc::new(LinkHealth::on(env.ctx.clock.clone())),
-                    4,
-                )),
+                Rc::new(Paths::new(Rc::new(LinkHealth::on(env.ctx.clock.clone())))),
                 Rc::new(Forwarding::new(signers[i].clone())),
                 transfers,
                 Rc::new(
@@ -1434,17 +1431,7 @@ fn production_range_windows(env: &racer_io::Env, old_provider: bool) -> Vec<Rc<L
     let network = Rc::new(
         PeerNetwork::new(node(2), publications[2].clone(), racer_io::Clock::host()).unwrap(),
     );
-    let outbound = crate::peer::tests::NoOutbound::new(env, signers[2].clone(), network.clone());
-    let relay = Rc::new(crate::peer::Relay::new(
-        Rc::new(Paths::new(
-            Rc::new(LinkHealth::on(env.ctx.clock.clone())),
-            4,
-        )),
-        auth.clone(),
-        outbound.requester.clone(),
-        admission.clone(),
-        network.clone(),
-    ));
+    let relay = network.clone();
     let codec = Rc::new(crate::peer::protocol::SecurityCodec::new(
         admission.clone(),
         BufferPool::new(admission.clone()),

@@ -10,7 +10,6 @@ use crate::model::PageId;
 use crate::model::TransferId;
 use crate::peer::protocol::VerifiedHead;
 use crate::runtime::RequestScope;
-use crate::topology::FAILURE_LINKS;
 use crate::topology::Route;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -344,7 +343,6 @@ pub fn rdma_edge_peers(
 
 fn validate_route(route: &Route) -> Result<()> {
     if route.nodes.is_empty()
-        || route.nodes.len() > usize::from(FAILURE_LINKS) + 1
         || route
             .nodes
             .iter()

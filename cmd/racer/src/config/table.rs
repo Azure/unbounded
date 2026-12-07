@@ -115,6 +115,7 @@ pub(super) const RETIRED: &[&str] = &[
     "RACER_PLACEMENT_CACHE_BYTES_PER_WORKER",
     "RACER_CACHED_PATHS_PER_WORKER",
     "RACER_PATH_CACHE_BYTES_PER_WORKER",
+    "RACER_ACTIVE_PATH_SEARCHES_PER_WORKER",
     "RACER_METADATA_ENTRIES_PER_WORKER",
     "RACER_RELAY_TRANSFERS_PER_WORKER",
     "RACER_IO_WORKERS",
@@ -335,12 +336,6 @@ pub static TABLE: &[Var] = &[
         Value("4"),
         "Pages each read fetches ahead of delivery, in any order.",
     ),
-    per_worker(var(
-        "RACER_ACTIVE_PATH_SEARCHES_PER_WORKER",
-        uint(1, 64, COUNT),
-        Value("8"),
-        "Distinct unfinished path searches in each I/O worker.",
-    )),
     per_worker(var(
         "RACER_PLAINTEXT_BYTES",
         uint(1, MAX_BYTES, BYTES),

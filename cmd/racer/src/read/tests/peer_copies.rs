@@ -45,7 +45,7 @@ struct ScriptedPeers {
 
     // Keep the recorded wire facts directly comparable in fixture assertions.
     #[allow(clippy::type_complexity)]
-    calls: RefCell<Vec<(NodeId, bool, u32, u8, Instant)>>,
+    calls: RefCell<Vec<(NodeId, bool, u32, (), Instant)>>,
 
     /// Membership version each request was routed under.
     memberships: RefCell<Vec<u64>>,
@@ -108,7 +108,8 @@ impl ScriptedPeers {
                     }
                 ),
                 request.route.remaining_attempts,
-                request.route.remaining_links,
+                // Exchanges carry no link budget.
+                (),
                 request.route.deadline.0,
             ));
             self.memberships
@@ -369,8 +370,6 @@ fn bounded_admission_reciprocal_signed_peers_reject_while_both_owners_are_full()
                 request: from.scope.request,
                 attempt,
                 destination: node(to),
-                visited: vec![node(signer.local)],
-                remaining_links: 4,
                 remaining_attempts: 4,
                 deadline: from.scope.deadline,
             },
@@ -576,7 +575,6 @@ fn serial_zero_grant_reaches_real_pending_and_disk_copy() {
         drop(read);
         let calls = peers.calls.borrow();
         assert_eq!(calls.iter().map(|c| c.2).collect::<Vec<_>>(), [3, 2, 0]);
-        assert_eq!(calls.iter().map(|c| c.3).collect::<Vec<_>>(), [4, 8, 4]);
         assert_eq!(
             calls.iter().map(|c| c.1).collect::<Vec<_>>(),
             [false, false, true]
@@ -728,7 +726,6 @@ fn serial_zero_grant_copy_failures_and_positive_grant_acquire() {
                     vec![5, 5, 3]
                 }
             );
-            assert_eq!(calls.iter().map(|c| c.3).collect::<Vec<_>>(), [4, 8, 4]);
             assert!(calls.iter().all(|c| c.4 == deadline));
             assert_eq!(
                 (budget.remaining_attempts(), budget.remaining_links()),
@@ -796,9 +793,9 @@ fn serial_zero_grant_cancel_waits_for_accepted_copy_fence() {
             .calls
             .borrow()
             .iter()
-            .map(|c| (c.1, c.2, c.3))
+            .map(|c| (c.1, c.2))
             .collect::<Vec<_>>(),
-        [(false, 3, 4), (false, 2, 8), (true, 0, 4)]
+        [(false, 3), (false, 2), (true, 0)]
     );
     f.scope.cancel().unwrap();
     assert!(
@@ -1534,9 +1531,6 @@ fn hedge_stalled_primary_copy_miss_keeps_time_and_credits_for_later_acquire() {
         assert_eq!(calls.len(), if third { 4 } else { 3 });
         assert!(calls[1].1);
         assert!(!calls[2].1);
-        assert_eq!(calls[0].3, 1);
-        assert_eq!(calls[1].3, 1);
-        assert!(calls[2..].iter().all(|c| c.3 == 8));
         assert!(
             calls[2..].iter().all(|c| c.2 >= 1),
             "later Acquire keeps origin-attempt capacity"
@@ -1675,7 +1669,7 @@ struct Mesh {
 
     // Keep the recorded wire facts directly comparable in fixture assertions.
     #[allow(clippy::type_complexity)]
-    calls: RefCell<Vec<(NodeId, NodeId, bool, u32, u8)>>,
+    calls: RefCell<Vec<(NodeId, NodeId, bool, u32, ())>>,
 
     unavailable: RefCell<Vec<NodeId>>,
 
@@ -1721,7 +1715,8 @@ impl Peer {
                 destination.clone(),
                 copy,
                 request.route.remaining_attempts,
-                request.route.remaining_links,
+                // Exchanges carry no link budget.
+                (),
             ));
             let remote = (0..4).find(|i| node(*i) == destination).unwrap();
             let (signed, binding) = self.mesh.signing[self.local].sign_request(request)?;
@@ -1939,11 +1934,10 @@ fn hedge_cold_backup_coordinators_probe_predecessors_then_reach_origin_with_orig
         assert!(
             calls
                 .iter()
-                .any(|(from, to, copy, attempts, links)| *from == node(source)
+                .any(|(from, to, copy, attempts, _)| *from == node(source)
                     && *to == node(target)
                     && !copy
-                    && *attempts == target_rank as u32 + 1
-                    && *links == 8)
+                    && *attempts == target_rank as u32 + 1)
         );
         assert!(budget.remaining_attempts() <= attempts && budget.remaining_links() <= links);
         drop(endpoints);
@@ -2006,11 +2000,6 @@ fn hedge_full_page_exact_plaintext_quotas_suppress_before_spending_serial_credit
         let result = acquire(&mut f, &mut budget).unwrap();
         assert_eq!(result.plaintext.bytes().len(), PAGE_BYTES as usize);
         assert_eq!(peers.calls.borrow().len(), if pages == 4 { 2 } else { 1 });
-        assert_eq!(
-            peers.calls.borrow()[0].3,
-            if pages == 4 { 1 } else { 4 },
-            "serial path keeps original credits"
-        );
         assert_eq!(
             metrics.count(Event::PageHedgeStarted),
             u64::from(pages == 4)
@@ -2504,11 +2493,10 @@ fn unusable_peer_copy_advances_to_alternate_or_authorized_origin() {
                 calls
                     .iter()
                     .enumerate()
-                    .all(|(i, (_, copy, credits, links, deadline))| {
+                    .all(|(i, (_, copy, credits, (), deadline))| {
                         let delegated = rank.is_some() && i == 0;
                         *copy == (rank.is_some() && !delegated)
                             && (!delegated || *credits == 1)
-                            && *links == 4
                             && *deadline == f.scope.deadline.0
                     })
             );
@@ -2673,10 +2661,6 @@ fn corrupt_copies_exhaust_sources_or_original_credits_without_origin_for_noncand
                     .map(|(_, _, credits, _, _)| 1 + credits)
                     .sum::<u32>(),
             attempts
-        );
-        assert_eq!(
-            budget.remaining_links() + calls.iter().map(|(_, _, _, links, _)| links).sum::<u8>(),
-            links
         );
         assert_eq!(f.origin.calls.get(), 0);
         assert_unpublished(&f);
@@ -2882,7 +2866,7 @@ fn replica_selection_orders_first_acquire_and_non_primary_owner_fills() {
             .collect();
         // Exactly one remote attempt: the first visited owner serves the page.
         assert_eq!(from_source.len(), 1, "{calls:?}");
-        let (_, to, copy, attempts, links) = from_source[0];
+        let (_, to, copy, attempts, _links) = from_source[0];
         assert_eq!(*to, ordered[first_rank]);
         assert!(!copy, "a non-owner sends Acquire");
         if first_rank > 0 {
@@ -2893,7 +2877,6 @@ fn replica_selection_orders_first_acquire_and_non_primary_owner_fills() {
                 *attempts,
                 racer_core::read::walk::owner_funding(first_rank) - 1
             );
-            assert_eq!(*links, 8);
         }
         // A non-primary serving owner asks rank 0 to acquire, which fills from
         // origin; the copy ends the walk. Rank 0 never forwards acquisition.
@@ -4374,8 +4357,6 @@ fn successor_request(
             request: f.scope.request,
             attempt,
             destination: node(peers.local),
-            visited: vec![node(from)],
-            remaining_links: 4,
             remaining_attempts: attempts,
             deadline: f.scope.deadline,
         },
@@ -4569,7 +4550,7 @@ fn a_reader_returning_from_an_offer_sender_is_not_deferred_again() {
 #[test]
 fn rank_zero_never_defers_owner_requesters() {
     use crate::telemetry::Event;
-    use racer_core::read::walk::{SUCCESSOR_GRANT_ATTEMPTS, SUCCESSOR_GRANT_LINKS};
+    use racer_core::read::walk::SUCCESSOR_GRANT_ATTEMPTS;
     let clock = racer_io::SimClock::new(931);
     let env = racer_io::Env::new(racer_io::Driver::Uring, clock.ctx(0));
     let mut s = SuccessorFixture::new(&env);
@@ -4585,12 +4566,11 @@ fn rank_zero_never_defers_owner_requesters() {
     assert_eq!(s.count(Event::SuccessorDeferral), 0);
     let calls = s.peers.calls.borrow();
     assert_eq!(calls.len(), 1);
-    let (dest, copy_only, attempts, links, _) = &calls[0];
+    let (dest, copy_only, attempts, _, _) = &calls[0];
     assert_eq!(dest, &s.ordered[1]);
     assert!(copy_only);
     // The grant, less this exchange and its first link.
     assert!(*attempts < SUCCESSOR_GRANT_ATTEMPTS + 1);
-    assert!(*links <= SUCCESSOR_GRANT_LINKS);
 }
 
 /// Rank 0 asks the owner it answered
@@ -4702,8 +4682,6 @@ fn page_request(
             request: f.scope.request,
             attempt,
             destination: node(peers.local),
-            visited: vec![node(from)],
-            remaining_links: 4,
             remaining_attempts: 0,
             deadline: f.scope.deadline,
         },
@@ -4806,8 +4784,6 @@ fn offer_encoding_is_restricted_to_credential_free_page_requests() {
             request: f.scope.request,
             attempt: crate::model::AttemptId([0x32; 16]),
             destination: node(peers.local),
-            visited: vec![node(from)],
-            remaining_links: 4,
             remaining_attempts: attempts,
             deadline: f.scope.deadline,
         },
@@ -4879,7 +4855,7 @@ fn drive_offers(f: &mut Fixture, now: Instant, n: u64, holds_all: bool) {
 #[test]
 fn owner_after_rank_zero_offers_its_origin_fetch_later() {
     use crate::telemetry::Event;
-    use racer_core::read::hints::{NOTICE_DELAYS, NOTICE_LINKS};
+    use racer_core::read::hints::NOTICE_DELAYS;
     let env = racer_io::Env::host();
     let mut f = fixture(&env);
     let (peers, ordered) = install_peers(&env, &mut f, Some(1));
@@ -4906,11 +4882,10 @@ fn owner_after_rank_zero_offers_its_origin_fetch_later() {
     {
         let calls = peers.calls.borrow();
         assert_eq!(calls.len(), 2);
-        let (dest, copy_only, attempts, links, _) = &calls[1];
+        let (dest, copy_only, attempts, _, _) = &calls[1];
         assert_eq!(dest, &ordered[0]);
         assert!(!copy_only);
         assert_eq!(*attempts, 0);
-        assert!(*links <= NOTICE_LINKS);
     }
     assert_eq!(candidates.notices.borrow().len(), 1);
     // Delivered on the next try: rank 0 answers `Miss` itself.
@@ -5139,7 +5114,7 @@ fn drive_pings(f: &mut Fixture, now: Instant, n: u64) {
 #[test]
 fn an_owner_pings_a_rank_zero_that_timed_out_and_skips_it_while_silent() {
     use crate::telemetry::Event;
-    use racer_core::read::hints::NOTICE_LINKS;
+
     let env = racer_io::Env::host();
     let mut f = fixture(&env);
     let (peers, ordered) = install_peers(&env, &mut f, Some(1));
@@ -5159,11 +5134,10 @@ fn an_owner_pings_a_rank_zero_that_timed_out_and_skips_it_while_silent() {
     drive_pings(&mut f, now, 1);
     {
         let calls = peers.calls.borrow();
-        let (dest, copy_only, attempts, links, _) = calls.last().unwrap();
+        let (dest, copy_only, attempts, _, _) = calls.last().unwrap();
         assert_eq!(dest, &ordered[0]);
         assert!(!copy_only);
         assert_eq!(*attempts, 0);
-        assert!(*links <= NOTICE_LINKS);
     }
     assert!(health.silent(&ordered[0]));
     assert_eq!(f.fill.metrics.count(Event::SilencePeerSilent), 1);
@@ -5235,8 +5209,6 @@ fn a_ping_is_answered_miss_at_once_without_a_body() {
             request: f.scope.request,
             attempt: crate::model::AttemptId([0x41; 16]),
             destination: node(0),
-            visited: vec![node(1)],
-            remaining_links: 4,
             remaining_attempts: attempts,
             deadline: f.scope.deadline,
         },
@@ -5589,8 +5561,6 @@ fn a_peer_joining_a_waiter_capped_flight_hears_flight_full() {
             request: target.scope.request,
             attempt,
             destination: node(peers.local),
-            visited: vec![node(requester)],
-            remaining_links: 4,
             remaining_attempts: 4,
             deadline: target.scope.deadline,
         },

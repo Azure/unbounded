@@ -181,13 +181,10 @@ impl VerifiedHead {
     }
 }
 
-/// An original proof and ordered forwarding proofs, with no body interpretation.
+/// The signed proof of one direct exchange, with no body interpretation.
 pub struct ForwardedHead {
     /// Shared exact original proof retained by outstanding operations.
     pub original: Arc<SignedHead>,
-
-    /// Ordered independently signed forwarding heads.
-    pub hops: Vec<SignedHead>,
 }
 
 impl Signatures {
@@ -584,23 +581,13 @@ pub fn signed_digest(head: &SignedHead) -> Result<[u8; 32]> {
     Ok(hash.finalize().into())
 }
 
-/// Current framing version.
-pub const VERSION: &str = "3";
+/// Current framing version. Version 4 carries direct exchanges only: no
+/// route budget fields and no forwarding proofs.
+pub const VERSION: &str = "4";
 /// Current exchange target.
 pub const REQUEST_TARGET: &str = "/racer/peer/v1/exchange";
-/// Maximum carried hop count (links on one route), shared with `racer_wire::route`.
-pub const MAX_HOPS: usize = racer_wire::route::MAX_LINKS as usize;
-/// Field names `racer-hop-{i}` for every carried hop index.
-pub(crate) const HOP_FIELDS: [&str; MAX_HOPS] = [
-    "racer-hop-0",
-    "racer-hop-1",
-    "racer-hop-2",
-    "racer-hop-3",
-    "racer-hop-4",
-    "racer-hop-5",
-    "racer-hop-6",
-    "racer-hop-7",
-];
+/// Nodes on an exchange path: the requester and the responder.
+pub const MAX_PATH: usize = 2;
 /// Maximum retained signed HTTP head (one proof).
 ///
 /// Proofs name their chain by fingerprint, so this bounds only logical fields.
@@ -613,11 +600,11 @@ const fn base64_len(n: usize) -> usize {
 }
 /// Outer session fields, framing, and the sender-local proof-signer hint.
 const OUTER_HEAD: usize = 16 * 1024;
-/// Maximum expanded envelope and its outer authentication head: every proof
-/// (original and hops) framed with its detached signature, the most chains one
-/// message can attach, and the outer session fields.
+/// Maximum expanded envelope and its outer authentication head: the proof
+/// framed with its detached signature, the most chains one message can
+/// attach, and the outer session fields.
 pub const MAX_ENVELOPE_HEAD: usize =
-    (MAX_HOPS + 1) * (base64_len(64 + MAX_SIGNED_HEAD) + 64) + MAX_CHAINS_FIELD + OUTER_HEAD;
+    base64_len(64 + MAX_SIGNED_HEAD) + 64 + MAX_CHAINS_FIELD + OUTER_HEAD;
 /// Canonical signature profile tag.
 pub const PROFILE: &str = "racer-peer-v2";
 /// Maximum ordinary canonical field or head.
@@ -690,7 +677,7 @@ pub fn decode_deadline(clock: &racer_io::Clock, value: u64) -> Result<Instant> {
 }
 /// Encode a bounded node list with big-endian length prefixes and padded base64.
 pub fn nodes(nodes: &[NodeId]) -> Result<String> {
-    if nodes.len() > MAX_HOPS + 1 {
+    if nodes.len() > MAX_PATH {
         return Err(Error::HopBudgetExhausted);
     }
     let mut bytes = Vec::new();
@@ -710,7 +697,7 @@ pub fn decode_nodes(value: &[u8]) -> Result<Vec<NodeId>> {
     let mut reader = racer_wire::codec::Reader::new(&bytes, racer_wire::codec::Endian::Big);
     let mut result = Vec::new();
     while !reader.remaining().is_empty() {
-        if result.len() > MAX_HOPS {
+        if result.len() >= MAX_PATH {
             return Err(Error::Unauthorized);
         }
         let node = reader
@@ -749,8 +736,6 @@ pub fn agrees(actual: &MessageHead, expected: &MessageHead, ignore_route: bool) 
                             | "racer-route-request"
                             | "racer-route-attempt"
                             | "racer-route-destination"
-                            | "racer-route-visited"
-                            | "racer-route-links"
                             | "racer-route-attempts"
                             | "racer-route-deadline"
                     ))
@@ -769,16 +754,13 @@ pub fn agrees(actual: &MessageHead, expected: &MessageHead, ignore_route: bool) 
     Ok(())
 }
 
-/// Encode framing only, retaining the exact original and all hop proofs.
+/// Encode framing only, retaining the exact original proof.
 pub fn encode_envelope(
     authentication: &ForwardedHead,
     response: bool,
     body_length: usize,
 ) -> Result<MessageHead> {
-    if authentication.hops.len() > MAX_HOPS
-        || body_length > MAX_BODY
-        || (!response && body_length != 0)
-    {
+    if body_length > MAX_BODY || (!response && body_length != 0) {
         return Err(Error::InvalidRequest);
     }
     let mut headers = vec![
@@ -795,29 +777,11 @@ pub fn encode_envelope(
             value: encode_signed(&authentication.original)?,
         },
     ];
-    for (index, head) in authentication.hops.iter().enumerate() {
-        headers.push(Header {
-            name: format!("racer-hop-{index}"),
-            value: encode_signed(head)?,
-        });
-    }
     // Sender-local hint: the carrying session replaces it with the chains this
     // session has not yet sent, so no proof is decoded again on the send path.
-    let mut signers: Vec<[u8; 32]> = Vec::with_capacity(authentication.hops.len() + 1);
-    for proof in std::iter::once(authentication.original.as_ref()).chain(&authentication.hops) {
-        let fingerprint = fingerprint(&proof.head)?;
-        if !signers.contains(&fingerprint) {
-            signers.push(fingerprint);
-        }
-    }
     headers.push(Header {
         name: PROOF_SIGNERS.into(),
-        value: signers
-            .iter()
-            .map(|f| binary(f))
-            .collect::<Vec<_>>()
-            .join(",")
-            .into_bytes(),
+        value: binary(&fingerprint(&authentication.original.head)?).into_bytes(),
     });
     if !response {
         headers.push(Header::new("host", b""));
@@ -904,7 +868,6 @@ pub fn decode_envelope(
     let mut original = None;
     let mut version = false;
     let mut length = None;
-    let mut hops = std::collections::BTreeMap::new();
     let mut seen = BTreeSet::new();
     let mut total = 0usize;
     for header in head.headers {
@@ -941,31 +904,16 @@ pub fn decode_envelope(
             }
             // Present only when no session consumed it, as in sessionless fixtures.
             "connection" | "host" | PROOF_SIGNERS => {}
-            _ => {
-                let suffix = name
-                    .strip_prefix("racer-hop-")
-                    .ok_or(Error::InvalidRequest)?;
-                let index = suffix.parse::<usize>().map_err(|_| Error::InvalidRequest)?;
-                if index >= MAX_HOPS || suffix != index.to_string() {
-                    return Err(Error::InvalidRequest);
-                }
-                let mut proof = decode_signed(&header.value)?;
-                resolve(&mut proof, chains)?;
-                hops.insert(index, proof);
-            }
+            _ => return Err(Error::InvalidRequest),
         }
     }
     let length = length.ok_or(Error::InvalidRequest)?;
     if !version || length > MAX_BODY || (!response && length != 0) {
         return Err(Error::InvalidRequest);
     }
-    if hops.keys().copied().ne(0..hops.len()) {
-        return Err(Error::InvalidRequest);
-    }
     Ok((
         ForwardedHead {
             original: original.ok_or(Error::InvalidRequest)?,
-            hops: hops.into_values().collect(),
         },
         length,
     ))

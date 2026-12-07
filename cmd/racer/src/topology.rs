@@ -5,7 +5,6 @@ use crate::model::AttemptId;
 use crate::model::ObjectId;
 use crate::model::PageNumber;
 use crate::model::RequestId;
-use crate::runtime::RequestScope;
 use racer_core::liveness::Silence;
 use racer_core::route::LinkOutcome;
 use racer_io::deadline::Deadline;
@@ -20,7 +19,6 @@ use std::future::Future;
 use std::num::NonZeroU32;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::task::Poll;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -37,9 +35,8 @@ pub(crate) fn hash_bytes(hash: &mut Sha256, value: &[u8]) {
 
 // Immutable placement, authenticated routing, and worker-local endpoint circuits.
 
-/// Default bound on tracked link failure records per worker. Mesh v2 degree
-/// grows with pool size (about 940 peers in a 100,000 member pool), so this
-/// is a generous fixed bound until capacities derive from the local peer count.
+/// Default bound on tracked link failure records per worker. A node links to
+/// every member of its pools, at most 255 per pool.
 pub const LINK_HEALTH_CAPACITY: usize = 4096;
 
 // Worker-local link circuits, distinct from process readiness and placement.
@@ -49,10 +46,7 @@ pub struct LinkHealth {
     /// (`racer_core::liveness`). A ping carries the
     /// page of the last unanswered exchange.
     silence: std::cell::RefCell<Silence<NodeId, crate::model::PageId>>,
-    /// Destinations whose routes skip relays that left an exchange
-    /// unanswered (`racer_core::liveness::Detours`).
-    detours: std::cell::RefCell<racer_core::liveness::Detours<NodeId>>,
-    /// Worker time for circuit, silence, and detour state.
+    /// Worker time for circuit and silence state.
     clock: racer_io::Clock,
 }
 pub type LinkProbe<'a> = flow_control::Probe<'a, NodeId>;
@@ -95,9 +89,6 @@ impl LinkHealth {
                 racer_core::liveness::HANG_AFTER,
                 SILENCE_PING_TIMEOUT,
             )),
-            detours: std::cell::RefCell::new(racer_core::liveness::Detours::new(
-                racer_core::liveness::SILENCE_CAPACITY,
-            )),
         }
     }
     /// Silence timing (`racer_core::liveness::Silence::new`):
@@ -116,9 +107,7 @@ impl LinkHealth {
         );
     }
     /// An exchange for `page` sent to `peer` at `sent` ended unanswered; see
-    /// `Silence::timed_out`. Returns whether a ping is wanted. Later routes
-    /// to `peer` also detour around the relay that may have eaten it
-    /// (`Detours::timed_out`).
+    /// `Silence::timed_out`. Returns whether a ping is wanted.
     pub fn silence_timed_out(
         &self,
         peer: &NodeId,
@@ -127,14 +116,9 @@ impl LinkHealth {
         needed: u32,
     ) -> bool {
         let now = self.clock.now();
-        self.detours.borrow_mut().timed_out(peer.clone(), sent, now);
         self.silence
             .borrow_mut()
             .timed_out(peer.clone(), page, sent, now, needed)
-    }
-    /// Detour level for routes to `peer` (`Detours::level`).
-    pub fn detour_level(&self, peer: &NodeId, now: Instant) -> u8 {
-        self.detours.borrow().level(peer, now)
     }
     /// `peer` answered an exchange: it is not hung.
     pub fn silence_answered(&self, peer: &NodeId) {
@@ -292,15 +276,13 @@ struct PoolView {
     placement: Option<::topology::Membership<Member>>,
 }
 
-/// The pool a cache uses: who owns its pages and the mesh between them.
+/// The pool a cache uses: who owns its pages.
 #[derive(Clone, Copy)]
 pub(crate) struct CachePool<'a> {
     /// Pool ID bytes; selects the per-pool placement cache.
     pub(crate) id: &'a [u8],
     /// Placement membership: positions index its own members.
     pub(crate) members: &'a ::topology::Membership<Member>,
-    /// The pool's mesh; positions index the full membership.
-    pub(crate) mesh: Option<&'a ::topology::Pool>,
 }
 
 impl From<racer_wire::control::Member> for Member {
@@ -420,6 +402,17 @@ impl Membership {
                         .collect::<Result<Vec<_>>>()?,
                 ),
             };
+            let size = selected.as_ref().map_or(members.len(), Vec::len);
+            if size > ::topology::FULL_MESH_MAX {
+                // Every pool is a full mesh. The authority leaves larger pools
+                // out, so a publication with one is rejected, never truncated.
+                eprintln!(
+                    "racer: stage=membership error=pool-too-large pool={} members={size} limit={}",
+                    pool.id.0,
+                    ::topology::FULL_MESH_MAX
+                );
+                return Err(Error::InvalidConfiguration);
+            }
             for cache in pool.caches {
                 if cache_pools.insert(cache, index).is_some() {
                     return Err(Error::InvalidConfiguration);
@@ -506,14 +499,10 @@ impl Membership {
             Some(view) => CachePool {
                 id: &view.id,
                 members: view.placement.as_ref().unwrap_or(&self.inner),
-                mesh: self.inner.pool(&view.id),
             },
             None => CachePool {
                 id: racer_wire::control::PoolId::DEFAULT.as_bytes(),
                 members: &self.inner,
-                mesh: self
-                    .inner
-                    .pool(racer_wire::control::PoolId::DEFAULT.as_bytes()),
             },
         }
     }
@@ -539,38 +528,6 @@ impl Membership {
         self.cache_pool(cache).members.members().len()
     }
 
-    /// Whether `a` and `b` are in the same column of `cache`'s pool mesh.
-    pub fn same_column(
-        &self,
-        cache: &racer_wire::control::CacheId,
-        a: &NodeId,
-        b: &NodeId,
-    ) -> bool {
-        let (Some(a), Some(b)) = (
-            self.inner.position(a.0.as_bytes()),
-            self.inner.position(b.0.as_bytes()),
-        ) else {
-            return false;
-        };
-        self.cache_pool(cache)
-            .mesh
-            .is_some_and(|pool| pool.same_column(a, b))
-    }
-
-    /// The hot-key helper of `reader` for `cache` pages owned by `owner`: the
-    /// middle node of the reader's primary path in the cache's pool. `None`
-    /// if they share a column or either is not in the pool.
-    pub fn helper(
-        &self,
-        cache: &racer_wire::control::CacheId,
-        reader: &NodeId,
-        owner: &NodeId,
-    ) -> Option<NodeId> {
-        let reader = self.inner.position(reader.0.as_bytes())?;
-        let owner = self.inner.position(owner.0.as_bytes())?;
-        let helper = self.cache_pool(cache).mesh?.helper(reader, owner)?;
-        Some(self.members()[helper].node.clone())
-    }
     /// Prepare bounded incremental ranking hints outside the publication lock.
     /// Larger changes use exact cooperative cold computation on demand.
     pub fn with_predecessor(mut self, old: &Membership) -> Self {
@@ -712,9 +669,11 @@ impl Placement {
                 pools.by_pool.clear();
                 pools.split = split;
             } else {
-                pools
-                    .by_pool
-                    .retain(|(pool, _)| membership.pools.iter().any(|view| view.id == *pool));
+                // Caches no pool lists use the default pool's ID.
+                pools.by_pool.retain(|(pool, _)| {
+                    **pool == *racer_wire::control::PoolId::DEFAULT.as_bytes()
+                        || membership.pools.iter().any(|view| view.id == *pool)
+                });
             }
             pools.version = pools.version.max(membership.version.0);
         }
@@ -900,15 +859,13 @@ pub struct Route {
     pub membership: std::sync::Arc<crate::topology::Membership>,
     pub nodes: Vec<NodeId>,
 }
-/// Signed forwarding state. Retries preserve deadline and consumed link budget.
+/// Signed state of one direct exchange. Retries preserve the deadline.
 #[derive(Clone, Debug)]
 pub struct RouteBudget {
     pub membership: racer_wire::control::MembershipVersion,
     pub request: RequestId,
     pub attempt: AttemptId,
     pub destination: NodeId,
-    pub visited: Vec<NodeId>,
-    pub remaining_links: u8,
     /// Acquisition credits transferred from the caller, never replenished by a hop.
     pub remaining_attempts: u32,
     pub deadline: Deadline,
@@ -918,7 +875,6 @@ impl From<racer_core::route::RouteFault> for Error {
         use racer_core::route::RouteFault;
         match fault {
             RouteFault::DeadlineExceeded => Self::DeadlineExceeded,
-            RouteFault::HopBudgetExhausted => Self::HopBudgetExhausted,
             RouteFault::Invalid => Self::InvalidRequest,
         }
     }
@@ -947,26 +903,18 @@ impl Error {
         }
     }
 }
-pub const NORMAL_LINKS: u8 = 4;
-pub const FAILURE_LINKS: u8 = 8;
 impl RouteBudget {
-    fn validate_at(&self, from: &NodeId, now: Instant) -> Result<()> {
-        racer_core::route::validate(
-            &self.visited,
-            from,
-            &self.destination,
-            self.remaining_links,
-            self.deadline.0,
-            now,
-        )
-        .map_err(Into::into)
+    fn validate_at(&self, now: Instant) -> Result<()> {
+        racer_core::route::validate(self.deadline.0, now).map_err(Into::into)
     }
 }
 
+/// Direct routes from this worker, filtered by link health and peer admission.
 pub struct Paths {
     pub(crate) peer_admission: Option<Arc<crate::peer::AdaptivePeers>>,
     health: Rc<LinkHealth>,
-    inner: ::topology::Paths,
+    /// Membership version whose neighbors last bounded the link records.
+    retained: std::cell::Cell<u64>,
 }
 impl Paths {
     pub(crate) fn with_peer_admission(
@@ -979,179 +927,93 @@ impl Paths {
     pub fn link_health(&self) -> Rc<LinkHealth> {
         self.health.clone()
     }
-    pub fn new(health: Rc<LinkHealth>, capacity: usize) -> Self {
+    pub fn new(health: Rc<LinkHealth>) -> Self {
         Self {
             peer_admission: None,
             health,
-            inner: ::topology::Paths::new(capacity),
+            retained: std::cell::Cell::new(0),
         }
     }
-    pub fn with_limits(
-        health: Rc<LinkHealth>,
-        cache_entries: usize,
-        cache_bytes: usize,
-        active_searches: usize,
-    ) -> Self {
-        Self {
-            peer_admission: None,
-            health,
-            inner: ::topology::Paths::with_limits(cache_entries, cache_bytes, active_searches),
-        }
-    }
-    /// Let up to `limit` searches wait for a slot instead of failing `Overloaded`
-    /// (`topology::Paths::with_queue`).
-    #[must_use]
-    pub fn with_queue(mut self, limit: usize) -> Self {
-        self.inner = self.inner.with_queue(limit);
-        self
-    }
-    #[cfg(test)]
+
+    /// The route from `from` to the budget's destination: the direct link
+    /// when both share a pool, or `[from]` to itself. A blocked link fails
+    /// with [`Error::Unavailable`]; nothing relays around it.
     pub fn shortest(
         &self,
-        env: &racer_io::Env,
         membership: std::sync::Arc<crate::topology::Membership>,
         from: &NodeId,
         budget: &RouteBudget,
     ) -> Result<Route> {
-        let scope = RequestScope::on(&env.ctx.clock, budget.request, budget.deadline.0)?;
-        futures::executor::block_on(self.shortest_async(membership, from, budget, &scope))
+        self.shortest_probe(membership, from, budget, false)
     }
 
-    /// Runtime checks surround every cooperative algorithm poll, including cache hits.
-    pub fn shortest_async<'a>(
-        &'a self,
-        membership: std::sync::Arc<crate::topology::Membership>,
-        from: &'a NodeId,
-        budget: &'a RouteBudget,
-        scope: &'a RequestScope,
-    ) -> Operation<'a, Route> {
-        self.shortest_probe_async(membership, from, budget, scope, false)
-    }
-
-    /// Like [`Self::shortest_async`]. With `ping`, the budget's destination
-    /// is not routed around for silence: an origin's recovery ping must be
-    /// able to reach the peer it holds silent. Circuit
-    /// health and peer admission still apply, and silent intermediate
-    /// neighbors are still routed around.
-    ///
-    /// Routes skip the relays from `Membership::detour` at this worker's
-    /// detour level for the destination (`LinkHealth::detour_level`); a ping
-    /// uses at least level 1, so it takes the alternate relay.
-    pub fn shortest_probe_async<'a>(
-        &'a self,
-        membership: std::sync::Arc<crate::topology::Membership>,
-        from: &'a NodeId,
-        budget: &'a RouteBudget,
-        scope: &'a RequestScope,
-        ping: bool,
-    ) -> Operation<'a, Route> {
-        Box::pin(async move {
-            scope.check()?;
-            budget.validate_at(from, self.health.clock.now())?;
-            if membership.version != budget.membership {
-                return Err(Error::IncompatibleMembership);
-            }
-            let source = membership.position(from)?;
-            let to = membership.position(&budget.destination)?;
-            if source != to && budget.remaining_links == 0 {
-                return Err(Error::HopBudgetExhausted);
-            }
-            let visited = budget
-                .visited
-                .iter()
-                .map(|node| membership.position(node))
-                .collect::<Result<Vec<_>>>()?;
-            let exempt = ping.then_some(&budget.destination);
-            let blocked = self.blocked(&membership, source, exempt)?;
-            // Skip relays that may have eaten earlier exchanges with the
-            // destination. A ping always detours: it must not cross the
-            // primary relay that may have eaten the exchanges it follows up.
-            let mut level = self
-                .health
-                .detour_level(&budget.destination, self.health.clock.now());
-            if ping {
-                level = level.max(1);
-            }
-            let mut hint = blocked.clone();
-            hint.extend(membership.inner.detour(source, to, level));
-            let mut seed = [0; 32];
-            seed[..16].copy_from_slice(&budget.request.0);
-            seed[16..].copy_from_slice(&budget.attempt.0);
-            let nodes = {
-                let query = ::topology::PathQuery {
-                    from: source,
-                    to,
-                    links: budget.remaining_links,
-                    visited: &visited,
-                    blocked: &hint,
-                    seed: &seed,
-                };
-                let mut operation = std::pin::pin!(self.inner.route(&membership.inner, query));
-                std::future::poll_fn(|cx| {
-                    if let Err(error) = scope
-                        .check()
-                        .and_then(|()| budget.validate_at(from, self.health.clock.now()))
-                    {
-                        return Poll::Ready(Err(error));
-                    }
-                    operation
-                        .as_mut()
-                        .poll(cx)
-                        .map(|result| result.map_err(map_error))
-                })
-                .await
-            };
-            scope.check()?;
-            budget.validate_at(from, self.health.clock.now())?;
-            // Health/admission may change while yielded. Retry under the same budget.
-            if self.blocked(&membership, source, exempt)? != blocked {
-                return Err(Error::Unavailable);
-            }
-            let nodes = nodes?
-                .into_iter()
-                .map(|index| membership.members()[index].node.clone())
-                .collect();
-            Ok(Route { membership, nodes })
-        })
-    }
-
-    fn blocked(
+    /// Like [`Self::shortest`]. With `ping`, the destination is not routed
+    /// around for silence: an origin's recovery ping must be able to reach
+    /// the peer it holds silent. Circuit health and peer admission still
+    /// apply.
+    pub fn shortest_probe(
         &self,
-        membership: &Membership,
-        source: usize,
-        exempt: Option<&NodeId>,
-    ) -> Result<Vec<usize>> {
+        membership: std::sync::Arc<crate::topology::Membership>,
+        from: &NodeId,
+        budget: &RouteBudget,
+        ping: bool,
+    ) -> Result<Route> {
         let now = self.health.clock.now();
-        let positions = membership.inner.neighbors(source);
-        let neighbors: Vec<_> = positions
-            .iter()
-            .map(|&i| membership.members()[i].node.clone())
+        budget.validate_at(now)?;
+        if membership.version != budget.membership {
+            return Err(Error::IncompatibleMembership);
+        }
+        let source = membership.position(from)?;
+        let to = membership.position(&budget.destination)?;
+        self.retain(&membership, source);
+        let destination = &budget.destination;
+        let mut blocked = false;
+        let nodes = membership
+            .inner
+            .route(source, to, |_| {
+                blocked = !self.available(destination, ping, now);
+                blocked
+            })
+            .map_err(map_error)?
+            .into_iter()
+            .map(|index| membership.members()[index].node.clone())
+            .collect();
+        Ok(Route { membership, nodes })
+    }
+
+    /// Whether the link to `node` may carry a new exchange.
+    fn available(&self, node: &NodeId, ping: bool, now: Instant) -> bool {
+        let healthy = if ping {
+            // Circuit state only: a ping may reach the silent neighbor it tests.
+            self.health.inner.available(node, now)
+        } else {
+            self.health.available_at(node, now).unwrap_or(false)
+        };
+        healthy
+            && self
+                .peer_admission
+                .as_ref()
+                .is_none_or(|admission| admission.available(node))
+    }
+
+    /// Drop link records of former neighbors, once per membership version.
+    fn retain(&self, membership: &Membership, source: usize) {
+        if self.retained.get() == membership.version.0 {
+            return;
+        }
+        self.retained.set(membership.version.0);
+        let neighbors: Vec<_> = membership
+            .inner
+            .neighbors(source)
+            .into_iter()
+            .map(|i| membership.members()[i].node.clone())
             .collect();
         self.health.retain_neighbors(&neighbors);
-        let mut blocked = Vec::new();
-        for (position, node) in positions.into_iter().zip(&neighbors) {
-            let available = if exempt == Some(node) {
-                // Circuit state only: a ping may reach the silent neighbor it tests.
-                self.health.inner.available(node, now)
-            } else {
-                self.health.available_at(node, now)?
-            };
-            if !available
-                || self
-                    .peer_admission
-                    .as_ref()
-                    .is_some_and(|admission| !admission.available(node))
-            {
-                blocked.push(position);
-            }
-        }
-        Ok(blocked)
     }
 }
 fn map_error(error: ::topology::Error) -> Error {
     match error {
         ::topology::Error::InvalidQuery => Error::InvalidRequest,
-        ::topology::Error::Overloaded => Error::Overloaded,
         ::topology::Error::Unreachable => Error::Unavailable,
         _ => Error::Internal,
     }
@@ -1224,12 +1086,6 @@ pub(crate) mod tests {
         use std::num::NonZeroU32;
         use std::sync::Arc;
 
-        // Fixed next-hop vectors for the mesh v2 default pool.
-        // N=1500, source=0, destination=1499, request=[1;16]; weights 1 at
-        // multiples of 3 and 4 elsewhere; attempts encoded as big-endian u128.
-        // The primary delegate is unique, so every attempt picks it.
-        pub(crate) const NEXT_HOPS: [(u128, usize); 4] = [(0, 350), (1, 350), (2, 350), (127, 350)];
-
         pub(crate) fn member(index: usize, shares: u32) -> Member {
             Member {
                 node: NodeId(format!("node-{index:06}")),
@@ -1239,12 +1095,16 @@ pub(crate) mod tests {
                 site: String::new(),
             }
         }
+        /// `count` members in one default pool. Above the full mesh limit
+        /// the publication has no pools: placement only, no links.
         pub(crate) fn membership(count: usize) -> std::sync::Arc<crate::topology::Membership> {
+            let members = (0..count).map(|i| member(i, 4)).collect();
             Arc::new(
-                Membership::validate(
-                    MembershipVersion(1),
-                    (0..count).map(|i| member(i, 4)).collect(),
-                )
+                if count > ::topology::FULL_MESH_MAX {
+                    Membership::validate_with_pools(MembershipVersion(1), members, vec![], None)
+                } else {
+                    Membership::validate(MembershipVersion(1), members)
+                }
                 .unwrap(),
             )
         }
@@ -1583,51 +1443,46 @@ pub(crate) mod tests {
             assert_eq!(membership.pool_size(&cache("other")), 10);
         }
 
+        /// Every pool is a full mesh of at most 256 members. A publication
+        /// with a larger pool, or more than 256 members and no pools, is
+        /// rejected rather than truncated.
         #[test]
-        fn helpers_are_primary_delegates_and_column_mates_are_exempt() {
-            // 300 members in one selector pool: more than one column.
-            let selected: Vec<u32> = (0..300).collect();
-            let membership = pooled(1, 320, selected, None);
-            let narrow = cache(NARROW);
-            let pool = membership.cache_pool(&narrow).mesh.unwrap();
-            assert!(pool.columns() > 1);
-            let node = |p: usize| membership.members()[p].node.clone();
-            let mut checked = 0;
-            for reader in 0..40 {
-                for owner in [100, 200, 299] {
-                    let (r, o) = (node(reader), node(owner));
-                    let r_pos = membership.position(&r).unwrap();
-                    let o_pos = membership.position(&o).unwrap();
-                    if pool.same_column(r_pos, o_pos) {
-                        assert!(membership.same_column(&narrow, &o, &r));
-                        assert_eq!(membership.helper(&narrow, &r, &o), None);
-                        continue;
-                    }
-                    assert!(!membership.same_column(&narrow, &o, &r));
-                    let helper = membership.helper(&narrow, &r, &o).unwrap();
-                    if helper == o {
-                        // The reader's delegate is the owner: they are linked.
-                        assert!(membership.is_neighbor(&r, &o));
-                        continue;
-                    }
-                    let h_pos = membership.position(&helper).unwrap();
-                    assert_eq!(
-                        Some(h_pos),
-                        pool.delegate(r_pos, pool.column(o_pos).unwrap())
-                    );
-                    // The helper is one hop from both and in the owner's column,
-                    // so the owner never sheds it.
-                    assert!(membership.is_neighbor(&r, &helper));
-                    assert!(membership.is_neighbor(&helper, &o));
-                    assert!(membership.same_column(&narrow, &o, &helper));
-                    checked += 1;
-                }
-            }
-            assert!(checked > 0);
-            // Members outside the pool have no helper and no column.
-            let outsider = node(310);
-            assert_eq!(membership.helper(&narrow, &outsider, &node(5)), None);
-            assert!(!membership.same_column(&narrow, &node(5), &outsider));
+        fn pools_over_the_full_mesh_limit_are_rejected() {
+            let limit = ::topology::FULL_MESH_MAX;
+            let wide = |count: usize, selected: Vec<u32>| {
+                Membership::validate_with_pools(
+                    MembershipVersion(1),
+                    (0..count).map(|i| member(i, 4)).collect(),
+                    vec![Pool {
+                        id: PoolId(SELECTED.into()),
+                        rank: 0,
+                        members: Some(selected),
+                        caches: vec![cache(NARROW)],
+                    }],
+                    None,
+                )
+            };
+            let fits = wide(limit + 20, (0..limit as u32).collect()).unwrap();
+            assert_eq!(fits.pool_size(&cache(NARROW)), limit);
+            assert_eq!(
+                wide(limit + 20, (0..=limit as u32).collect()).unwrap_err(),
+                Error::InvalidConfiguration
+            );
+            assert_eq!(
+                Membership::validate(
+                    MembershipVersion(1),
+                    (0..=limit).map(|i| member(i, 4)).collect()
+                )
+                .unwrap_err(),
+                Error::InvalidConfiguration
+            );
+            assert!(
+                Membership::validate(
+                    MembershipVersion(1),
+                    (0..limit).map(|i| member(i, 4)).collect()
+                )
+                .is_ok()
+            );
         }
     }
 
@@ -2033,6 +1888,7 @@ pub(crate) mod tests {
 
         #[test]
         fn endpoint_epoch_reuses_completed_rank_and_returns_current_routing() {
+            use std::task::Poll;
             let placement = Placement::with_memory_budget(RANKING_BYTES);
             let old = membership(100_000);
             let expected = placement.rank(old.clone(), &object(), PageNumber(0));
@@ -2041,7 +1897,9 @@ pub(crate) mod tests {
                 node.peer_endpoint = "[::1]:9090".into();
                 node.rails.clear();
             }
-            let current = Arc::new(Membership::validate(MembershipVersion(2), nodes).unwrap());
+            let current = Arc::new(
+                Membership::validate_with_pools(MembershipVersion(2), nodes, vec![], None).unwrap(),
+            );
             assert_eq!(old.placement_identity(), current.placement_identity());
             let mut future = placement.rank_async(current.clone(), &object(), PageNumber(0));
             let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
@@ -2062,6 +1920,7 @@ pub(crate) mod tests {
         fn scoped_cold_rank_cancels_between_bounded_quanta() {
             use crate::model::RequestId;
             use crate::runtime::RequestScope;
+            use std::task::Poll;
             let placement = Placement::with_memory_budget(4 * RANKING_BYTES);
             let members = membership(100_000);
             let scope = RequestScope::host(
@@ -2141,18 +2000,12 @@ pub(crate) mod tests {
         use crate::topology::tests::fixtures::membership;
         use racer_core::route::LinkOutcome;
         use std::time::Duration;
-        fn budget(
-            members: &std::sync::Arc<crate::topology::Membership>,
-            to: usize,
-            links: u8,
-        ) -> RouteBudget {
+        fn budget(members: &std::sync::Arc<crate::topology::Membership>, to: usize) -> RouteBudget {
             RouteBudget {
                 membership: members.version,
                 request: RequestId([1; 16]),
                 attempt: AttemptId([2; 16]),
                 destination: members.members()[to].node.clone(),
-                visited: vec![],
-                remaining_links: links,
                 remaining_attempts: 3,
                 deadline: Deadline(Instant::now() + Duration::from_secs(60)),
             }
@@ -2186,116 +2039,100 @@ pub(crate) mod tests {
             request: &RouteBudget,
             ping: bool,
         ) -> Result<Route> {
-            let scope = RequestScope::host(request.request, request.deadline.0).unwrap();
-            futures::executor::block_on(paths.shortest_probe_async(
-                members.clone(),
-                source,
-                request,
-                &scope,
-                ping,
-            ))
+            paths.shortest_probe(members.clone(), source, request, ping)
         }
-        /// A route to a non-neighbor takes the primary relay until an
-        /// exchange with the destination goes unanswered, then the disjoint
-        /// alternate relay, then neither. A ping always skips the primary
-        /// relay, and the destination is never marked silent by the detour.
+        /// Every route is the direct link. A blocked link fails at once and is
+        /// never relayed around, whatever the link budget.
         #[test]
-        fn timeouts_detour_routes_and_pings_around_the_primary_relay() {
+        fn routes_are_direct_and_never_relayed() {
             let env = racer_io::Env::host();
-            let members = membership(1500);
+            let members = membership(200);
             let source = &members.members()[0].node;
-            let to = 1499;
-            assert!(!members.inner.is_neighbor(0, to));
-            let pool = &members.inner.pools()[0];
-            let primary = &members.members()[pool.primary(0, to).unwrap()].node;
-            let alternate = &members.members()[pool.alternate(0, to).unwrap()].node;
-            assert_ne!(primary, alternate);
-            let destination = &members.members()[to].node;
             let health = Rc::new(LinkHealth::on(env.ctx.clock.clone()));
-            let paths = Paths::new(health.clone(), 8);
-            let request = budget(&members, to, NORMAL_LINKS);
-            let route = |ping| probe(&paths, &members, source, &request, ping).unwrap();
-            assert_eq!(route(false).nodes[1], *primary);
-            assert_eq!(route(true).nodes[1], *alternate);
-            assert_eq!(route(true).nodes.len(), 3);
-            let page = crate::model::PageId {
-                version: crate::model::ObjectVersion {
-                    object: crate::topology::tests::fixtures::object(),
-                    etag: crate::model::StrongEtag::test_value("v"),
-                },
-                number: PageNumber(0),
-            };
-            let sent = Instant::now() - Duration::from_secs(5);
-            health.silence_timed_out(
-                destination,
-                page.clone(),
-                sent,
-                racer_core::liveness::NO_PING,
-            );
-            assert_eq!(route(false).nodes[1], *alternate);
-            assert_eq!(route(true).nodes[1], *alternate);
-            assert!(!health.silent(destination));
-            // An exchange sent on the detour also went unanswered: skip both.
-            health.silence_timed_out(
-                destination,
-                page,
-                Instant::now(),
-                racer_core::liveness::NO_PING,
-            );
-            for ping in [false, true] {
-                let nodes = route(ping).nodes;
-                assert!(!nodes.contains(primary) && !nodes.contains(alternate));
-                assert!(nodes.len() <= 4);
-                assert_eq!(nodes.last(), Some(destination));
+            let paths = Paths::new(health.clone());
+            for to in [1, 57, 199] {
+                let route = paths
+                    .shortest(members.clone(), source, &budget(&members, to))
+                    .unwrap();
+                assert_eq!(
+                    route.nodes,
+                    vec![source.clone(), members.members()[to].node.clone()]
+                );
             }
+            let target = members.members()[57].node.clone();
+            health
+                .observe_at(
+                    &target,
+                    LinkOutcome::Timeout,
+                    Instant::now() + Duration::from_secs(60),
+                )
+                .unwrap();
+            assert_eq!(
+                paths
+                    .shortest(members.clone(), source, &budget(&members, 57))
+                    .unwrap_err(),
+                Error::Unavailable
+            );
+            // Members that share no pool cannot reach each other.
+            let pool = |id: &str, members: Vec<u32>| racer_wire::control::Pool {
+                id: racer_wire::control::PoolId(id.into()),
+                rank: 0,
+                members: Some(members),
+                caches: vec![],
+            };
+            let split = Arc::new(
+                Membership::validate_with_pools(
+                    racer_wire::control::MembershipVersion(1),
+                    (0..4)
+                        .map(|i| crate::topology::tests::fixtures::member(i, 1))
+                        .collect(),
+                    vec![pool("a", vec![0, 1]), pool("b", vec![2, 3])],
+                    None,
+                )
+                .unwrap(),
+            );
+            let from = &split.members()[0].node;
+            assert_eq!(
+                paths
+                    .shortest(split.clone(), from, &budget(&split, 3))
+                    .unwrap_err(),
+                Error::Unavailable
+            );
+            assert_eq!(
+                paths
+                    .shortest(split.clone(), from, &budget(&split, 1))
+                    .unwrap()
+                    .nodes
+                    .len(),
+                2
+            );
         }
-        /// An origin's recovery ping to a neighbor it holds
-        /// silent goes over the direct link; other requests route around it,
-        /// and an open circuit or a silent intermediate still blocks.
+        /// An origin's recovery ping to a neighbor it holds silent goes over
+        /// the direct link; other requests fail, and an open circuit still
+        /// blocks the ping.
         #[test]
         fn a_ping_reaches_the_silent_neighbor_it_tests() {
             let env = racer_io::Env::host();
-            // Above a 64 member full mesh, so a non-neighbor exists.
-            let _mesh = ::topology::test_util::FullMeshMax::set(64);
             let members = membership(200);
             let source = &members.members()[0].node;
-            let neighbors = members.neighbors(source).unwrap();
-            let target = neighbors[0].clone();
-            let to = members.position(&target).unwrap();
+            let target = members.members()[1].node.clone();
             let health = Rc::new(
                 LinkHealth::on(env.ctx.clock.clone())
                     .with_silence(Duration::from_secs(1), Duration::from_secs(1)),
             );
-            let paths = Paths::new(health.clone(), 0);
-            let request = budget(&members, to, 1);
-            // Healthy: both reach it directly.
+            let paths = Paths::new(health.clone());
+            let request = budget(&members, 1);
             for ping in [false, true] {
                 let route = probe(&paths, &members, source, &request, ping).unwrap();
                 assert_eq!(route.nodes[1], target);
             }
             silence(&health, &target);
-            // A one-link budget: only the direct link reaches it.
             assert_eq!(
                 probe(&paths, &members, source, &request, false).unwrap_err(),
                 Error::Unavailable
             );
             let route = probe(&paths, &members, source, &request, true).unwrap();
             assert_eq!(route.nodes, vec![source.clone(), target.clone()]);
-            // A silent intermediate is still routed around for a ping to a
-            // non-neighbor whose only short path crosses it.
-            let far = members
-                .members()
-                .iter()
-                .map(|m| m.node.clone())
-                .find(|n| n != source && !neighbors.contains(n))
-                .unwrap();
-            let far_request = budget(&members, members.position(&far).unwrap(), 4);
-            for ping in [false, true] {
-                if let Ok(route) = probe(&paths, &members, source, &far_request, ping) {
-                    assert_ne!(route.nodes[1], target);
-                }
-            }
-            // An open circuit blocks even a ping.
             health
                 .observe_at(
                     &target,
@@ -2309,28 +2146,34 @@ pub(crate) mod tests {
             );
         }
         #[test]
-        fn path_search_limit_is_independent_of_cache_and_released_on_drop() {
+        fn budget_deadline_and_membership_errors() {
             let env = racer_io::Env::host();
-            let members = membership(100_000);
+            let members = membership(200);
             let source = &members.members()[0].node;
-            let paths = Paths::with_limits(Rc::new(LinkHealth::on(env.ctx.clock.clone())), 0, 1, 1);
-            let request = budget(&members, 80_003, NORMAL_LINKS);
-            let scope = RequestScope::host(request.request, request.deadline.0).unwrap();
-            let mut first = paths.shortest_async(members.clone(), source, &request, &scope);
-            let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
-            assert!(first.as_mut().poll(&mut cx).is_pending());
-            let other = budget(&members, 80_004, NORMAL_LINKS);
+            let paths = Paths::new(Rc::new(LinkHealth::on(env.ctx.clock.clone())));
+            let request = budget(&members, 199);
+            for (case, expected) in [
+                (3, Error::DeadlineExceeded),
+                (4, Error::IncompatibleMembership),
+            ] {
+                let mut blocked = request.clone();
+                match case {
+                    3 => blocked.deadline = Deadline(Instant::now()),
+                    _ => blocked.membership = racer_wire::control::MembershipVersion(2),
+                }
+                assert_eq!(
+                    paths
+                        .shortest(members.clone(), source, &blocked)
+                        .unwrap_err(),
+                    expected
+                );
+            }
             assert_eq!(
                 paths
-                    .shortest(&env, members.clone(), source, &other)
-                    .unwrap_err(),
-                Error::Overloaded
-            );
-            drop(first);
-            assert!(
-                paths
-                    .shortest(&env, members.clone(), source, &other)
-                    .is_ok()
+                    .shortest(members.clone(), source, &budget(&members, 0))
+                    .unwrap()
+                    .nodes,
+                vec![source.clone()]
             );
             assert_eq!(
                 map_error(::topology::Error::SamplingExhausted),
@@ -2339,275 +2182,6 @@ pub(crate) mod tests {
             assert_eq!(
                 placement_error(::topology::Error::SamplingExhausted),
                 Error::Internal
-            );
-        }
-        /// The dataplane's `Paths` (`src/app.rs`) queues searches past its slots: with one slot
-        /// and a queue of one, a second search waits and a third fails `Overloaded`.
-        #[test]
-        fn with_queue_lets_searches_wait_up_to_the_queue_limit() {
-            let env = racer_io::Env::host();
-            let members = membership(100_000);
-            let source = &members.members()[0].node;
-            let paths = Paths::with_limits(Rc::new(LinkHealth::on(env.ctx.clock.clone())), 0, 1, 1)
-                .with_queue(1);
-            let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
-            let budgets: Vec<_> = (0..3)
-                .map(|i| budget(&members, 80_003 + i, NORMAL_LINKS))
-                .collect();
-            let scopes: Vec<_> = budgets
-                .iter()
-                .map(|b| RequestScope::host(b.request, b.deadline.0).unwrap())
-                .collect();
-            let mut first = paths.shortest_async(members.clone(), source, &budgets[0], &scopes[0]);
-            assert!(first.as_mut().poll(&mut cx).is_pending());
-            let mut second = paths.shortest_async(members.clone(), source, &budgets[1], &scopes[1]);
-            assert!(second.as_mut().poll(&mut cx).is_pending());
-            assert_eq!(
-                paths
-                    .shortest(&env, members.clone(), source, &budgets[2])
-                    .unwrap_err(),
-                Error::Overloaded
-            );
-            drop(first);
-            let route = loop {
-                if let std::task::Poll::Ready(route) = second.as_mut().poll(&mut cx) {
-                    break route;
-                }
-            };
-            assert!(route.is_ok());
-        }
-        /// Production `Paths::new` queues searches beyond its 8
-        /// slots instead of failing them with `Overloaded`; a queued search runs
-        /// when a slot frees, and a canceled one leaves the queue.
-        #[test]
-        fn searches_beyond_the_slot_limit_wait_for_a_slot() {
-            let env = racer_io::Env::host();
-            let members = membership(100_000);
-            let source = &members.members()[0].node;
-            let paths = Paths::new(Rc::new(LinkHealth::on(env.ctx.clock.clone())), 0);
-            let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
-            let budgets: Vec<_> = (0..10)
-                .map(|i| budget(&members, 80_003 + i, NORMAL_LINKS))
-                .collect();
-            let scopes: Vec<_> = budgets
-                .iter()
-                .map(|b| RequestScope::host(b.request, b.deadline.0).unwrap())
-                .collect();
-            let mut running: Vec<_> = budgets[..8]
-                .iter()
-                .zip(&scopes)
-                .map(|(b, scope)| paths.shortest_async(members.clone(), source, b, scope))
-                .collect();
-            for search in &mut running {
-                assert!(search.as_mut().poll(&mut cx).is_pending());
-            }
-            let mut canceled =
-                paths.shortest_async(members.clone(), source, &budgets[8], &scopes[8]);
-            assert!(canceled.as_mut().poll(&mut cx).is_pending());
-            let mut waiting =
-                paths.shortest_async(members.clone(), source, &budgets[9], &scopes[9]);
-            assert!(waiting.as_mut().poll(&mut cx).is_pending());
-            drop(canceled);
-            drop(running.pop());
-            let route = loop {
-                if let std::task::Poll::Ready(route) = waiting.as_mut().poll(&mut cx) {
-                    break route;
-                }
-            };
-            assert!(route.is_ok());
-        }
-        #[test]
-        fn independent_hash_vectors_cache_reselection_and_snapshot_weights() {
-            let env = racer_io::Env::host();
-            let mut input = membership(1500).members().to_vec();
-            for (i, member) in input.iter_mut().enumerate() {
-                member.shares = std::num::NonZeroU32::new(if i % 3 == 0 { 1 } else { 4 }).unwrap();
-            }
-            let members = Arc::new(
-                Membership::validate(racer_wire::control::MembershipVersion(1), input).unwrap(),
-            );
-            let cached = Paths::new(Rc::new(LinkHealth::on(env.ctx.clock.clone())), 1);
-            let cold = Paths::new(Rc::new(LinkHealth::on(env.ctx.clock.clone())), 0);
-            for (attempt, expected) in crate::topology::tests::fixtures::NEXT_HOPS {
-                let mut request = budget(&members, 1499, NORMAL_LINKS);
-                request.attempt = AttemptId(attempt.to_be_bytes());
-                let from = &members.members()[0].node;
-                let actual = cached
-                    .shortest(&env, members.clone(), from, &request)
-                    .unwrap();
-                assert_eq!(actual.nodes[1], members.members()[expected].node);
-                assert!(members.neighbors(from).unwrap().contains(&actual.nodes[1]));
-                let scope = RequestScope::host(request.request, request.deadline.0).unwrap();
-                assert_eq!(
-                    actual.nodes,
-                    futures::executor::block_on(cold.shortest_async(
-                        members.clone(),
-                        from,
-                        &request,
-                        &scope
-                    ))
-                    .unwrap()
-                    .nodes
-                );
-            }
-            let mut changed = members.members().to_vec();
-            let favored = cached
-                .shortest(
-                    &env,
-                    members.clone(),
-                    &members.members()[0].node,
-                    &budget(&members, 1499, 4),
-                )
-                .unwrap()
-                .nodes[1]
-                .clone();
-            let favored_index = members.position(&favored).unwrap();
-            changed[favored_index].shares = std::num::NonZeroU32::new(u32::MAX).unwrap();
-            let changed = Arc::new(
-                Membership::validate(racer_wire::control::MembershipVersion(2), changed).unwrap(),
-            );
-            let route = cached
-                .shortest(
-                    &env,
-                    changed.clone(),
-                    &changed.members()[0].node,
-                    &budget(&changed, 1499, 4),
-                )
-                .unwrap();
-            assert_eq!(route.nodes[1], favored);
-            // Private eviction assertions live in topology::paths tests.
-        }
-        #[test]
-        fn health_eviction_budget_deadline_and_cancellation() {
-            let env = racer_io::Env::host();
-            let members = membership(1500);
-            let source = &members.members()[0].node;
-            let health = Rc::new(LinkHealth::on(env.ctx.clock.clone()));
-            let paths = Paths::new(health.clone(), 1);
-            let request = budget(&members, 1499, NORMAL_LINKS);
-            let original = paths
-                .shortest(&env, members.clone(), source, &request)
-                .unwrap();
-            let mut blocked = request.clone();
-            blocked.visited.push(original.nodes[1].clone());
-            let alternate = paths
-                .shortest(&env, members.clone(), source, &blocked)
-                .unwrap();
-            assert_eq!(alternate.nodes.len(), original.nodes.len());
-            assert!(!alternate.nodes.contains(&original.nodes[1]));
-            health
-                .observe_at(
-                    &original.nodes[1],
-                    LinkOutcome::Timeout,
-                    Instant::now() + Duration::from_secs(60),
-                )
-                .unwrap();
-            assert_ne!(
-                paths
-                    .shortest(&env, members.clone(), source, &request)
-                    .unwrap()
-                    .nodes[1],
-                original.nodes[1]
-            );
-            for neighbor in members.neighbors(source).unwrap() {
-                health
-                    .observe_at(
-                        &neighbor,
-                        LinkOutcome::Timeout,
-                        Instant::now() + Duration::from_secs(60),
-                    )
-                    .unwrap();
-            }
-            for (case, expected) in [
-                (0, Error::Unavailable),
-                (1, Error::HopBudgetExhausted),
-                (2, Error::InvalidRequest),
-                (3, Error::DeadlineExceeded),
-            ] {
-                let mut blocked = request.clone();
-                match case {
-                    1 => blocked.remaining_links = 0,
-                    2 => blocked.visited.push(source.clone()),
-                    3 => blocked.deadline = Deadline(Instant::now()),
-                    _ => {}
-                }
-                assert_eq!(
-                    paths
-                        .shortest(&env, members.clone(), source, &blocked)
-                        .unwrap_err(),
-                    expected
-                );
-            }
-            let cold = Paths::new(Rc::new(LinkHealth::on(env.ctx.clock.clone())), 0);
-            assert_eq!(
-                cold.shortest(&env, members.clone(), source, &budget(&members, 0, 0))
-                    .unwrap()
-                    .nodes,
-                vec![source.clone()]
-            );
-            let request = budget(&members, 1499, 4);
-            let scope = RequestScope::host(request.request, request.deadline.0).unwrap();
-            let mut operation = cold.shortest_async(members.clone(), source, &request, &scope);
-            let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
-            let _ = operation.as_mut().poll(&mut cx);
-            drop(operation);
-            // A fresh cold search succeeds after dropping the previous operation.
-            assert!(
-                cold.shortest(&env, members.clone(), source, &request)
-                    .is_ok()
-            );
-        }
-        /// Forwarding a search-form budget goes through the one rule in
-        /// `racer_core::route`; the signed wire form is checked in peer-wire.
-        #[test]
-        fn forwarded_budget_is_monotonic_and_rejects_cycles() {
-            let members = membership(100);
-            let request = budget(&members, 99, 4);
-            let from = &members.members()[0].node;
-            let next = &members.members()[1].node;
-            let now = racer_io::Clock::host().now();
-            let forward = |visited: &[NodeId], holder: &NodeId, to: &NodeId, links: u8| {
-                racer_core::route::forward(
-                    visited,
-                    holder,
-                    to,
-                    &request.destination,
-                    links,
-                    request.deadline.0,
-                    now,
-                )
-            };
-            let links = forward(&request.visited, from, next, request.remaining_links).unwrap();
-            assert_eq!(links, 3);
-            let mut forwarded = request.clone();
-            forwarded.visited.push(from.clone());
-            forwarded.remaining_links = links;
-            forwarded.validate_at(next, now).unwrap();
-            assert_eq!(
-                forward(&forwarded.visited, next, from, links),
-                Err(racer_core::route::RouteFault::Invalid)
-            );
-            assert_eq!(
-                forward(&forwarded.visited, next, next, links),
-                Err(racer_core::route::RouteFault::Invalid)
-            );
-            assert_eq!(
-                forward(&forwarded.visited, next, &members.members()[2].node, 0),
-                Err(racer_core::route::RouteFault::HopBudgetExhausted)
-            );
-            // A holder that already appears in `visited` is a cycle.
-            assert!(forwarded.validate_at(from, now).is_err());
-            assert_eq!(
-                racer_core::route::forward(
-                    &request.visited,
-                    from,
-                    next,
-                    &request.destination,
-                    request.remaining_links,
-                    request.deadline.0,
-                    request.deadline.0,
-                ),
-                Err(racer_core::route::RouteFault::DeadlineExceeded)
             );
         }
         #[test]
@@ -2636,142 +2210,56 @@ pub(crate) mod tests {
             }
         }
 
+        /// Link records of former neighbors are dropped once per membership
+        /// version, not on every route.
         #[test]
-        fn yielded_search_rechecks_health_and_retains_only_current_neighbors() {
+        fn routes_retain_only_current_neighbors_once_per_version() {
             let env = racer_io::Env::host();
-            let members = membership(100_000);
+            let members = membership(100);
             let source = &members.members()[0].node;
             let health = Rc::new(LinkHealth::on(env.ctx.clock.clone()));
-            let paths = Paths::new(health.clone(), 1);
-            let request = budget(&members, 80_003, 4);
+            let paths = Paths::new(health.clone());
             health
                 .observe(&NodeId("retired".into()), LinkOutcome::Timeout)
                 .unwrap();
-            let scope = RequestScope::host(request.request, request.deadline.0).unwrap();
-            let mut operation = paths.shortest_async(members.clone(), source, &request, &scope);
-            let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
-            assert!(operation.as_mut().poll(&mut cx).is_pending());
+            paths
+                .shortest(members.clone(), source, &budget(&members, 5))
+                .unwrap();
             assert_eq!(health.tracked_links(), 0);
-            let neighbor = members.neighbors(source).unwrap()[0].clone();
             health
-                .observe_at(
-                    &neighbor,
-                    LinkOutcome::Timeout,
-                    Instant::now() + Duration::from_secs(60),
-                )
+                .observe(&NodeId("retired".into()), LinkOutcome::Timeout)
                 .unwrap();
-            assert_eq!(
-                futures::executor::block_on(operation).unwrap_err(),
-                Error::Unavailable
-            );
-            let retried = paths
-                .shortest(&env, members.clone(), source, &request)
+            paths
+                .shortest(members.clone(), source, &budget(&members, 5))
                 .unwrap();
-            assert_ne!(retried.nodes[1], neighbor);
+            assert_eq!(health.tracked_links(), 1);
         }
 
         #[test]
-        fn yielded_search_rechecks_adaptive_peer_admission() {
+        fn adaptive_peer_admission_blocks_the_link() {
             use crate::peer::AdaptivePeers;
             use crate::peer::Config;
             use crate::peer::Outcome;
-            let clock = racer_io::SimClock::new(110);
-            let sim_env = clock.ctx(0);
-            let env = racer_io::Env::new(racer_io::Driver::Uring, sim_env.clone());
-            let sim_ctx = sim_env.clone();
-            let members = membership(100_000);
+            let env = racer_io::Env::host();
+            let members = membership(100);
             let source = &members.members()[0].node;
             let admission =
-                AdaptivePeers::new(Config::default(), Default::default(), sim_ctx.clock.clone())
+                AdaptivePeers::new(Config::default(), Default::default(), env.ctx.clock.clone())
                     .unwrap();
-            let paths = Paths::new(Rc::new(LinkHealth::on(env.ctx.clock.clone())), 1)
+            let paths = Paths::new(Rc::new(LinkHealth::on(env.ctx.clock.clone())))
                 .with_peer_admission(admission.clone());
-            let mut request = budget(&members, 80_003, 4);
-            request.deadline = Deadline(sim_ctx.clock.now() + Duration::from_secs(60));
-            let scope =
-                RequestScope::on(&sim_ctx.clock, request.request, request.deadline.0).unwrap();
-            let mut operation = paths.shortest_async(members.clone(), source, &request, &scope);
-            let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
-            assert!(operation.as_mut().poll(&mut cx).is_pending());
-            let neighbor = members.neighbors(source).unwrap()[0].clone();
+            let request = budget(&members, 7);
+            assert!(paths.shortest(members.clone(), source, &request).is_ok());
+            let neighbor = members.members()[7].node.clone();
             let permit = admission.acquire(&neighbor).unwrap();
             permit.observe(Outcome::PeerFailure);
             drop(permit);
             assert_eq!(
-                futures::executor::block_on(operation).unwrap_err(),
+                paths
+                    .shortest(members.clone(), source, &request)
+                    .unwrap_err(),
                 Error::Unavailable
             );
-            assert_ne!(
-                paths
-                    .shortest(&env, members.clone(), source, &request)
-                    .unwrap()
-                    .nodes[1],
-                neighbor
-            );
-            assert_eq!(paths.link_health().tracked_links(), 0);
-        }
-
-        #[test]
-        fn yielded_and_cached_searches_enforce_scope_budget_and_membership() {
-            let clock = racer_io::SimClock::new(109);
-            let sim_env = clock.ctx(0);
-            let env = racer_io::Env::new(racer_io::Driver::Uring, sim_env.clone());
-            let sim_ctx = sim_env.clone();
-            let members = membership(100_000);
-            let source = &members.members()[0].node;
-            let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
-            for case in 0..3 {
-                let paths = Paths::new(Rc::new(LinkHealth::on(env.ctx.clock.clone())), 1);
-                let mut request = budget(&members, 80_003, 4);
-                let now = sim_ctx.clock.now();
-                request.deadline =
-                    Deadline(now + Duration::from_secs(if case == 1 { 1 } else { 60 }));
-                let scope = RequestScope::on(
-                    &sim_ctx.clock,
-                    request.request,
-                    now + Duration::from_secs(if case == 2 { 1 } else { 60 }),
-                )
-                .unwrap();
-                let mut operation = paths.shortest_async(members.clone(), source, &request, &scope);
-                assert!(operation.as_mut().poll(&mut cx).is_pending());
-                if case == 0 {
-                    scope.cancel().unwrap();
-                } else {
-                    clock.advance(Duration::from_secs(2));
-                }
-                let expected = if case == 0 {
-                    Error::Canceled
-                } else {
-                    Error::DeadlineExceeded
-                };
-                assert_eq!(
-                    futures::executor::block_on(operation).unwrap_err(),
-                    expected
-                );
-                // Failure drops the algorithm admission before a new request starts.
-                let mut fresh = request.clone();
-                fresh.deadline = Deadline(sim_ctx.clock.now() + Duration::from_secs(60));
-                paths
-                    .shortest(&env, members.clone(), source, &fresh)
-                    .unwrap();
-                assert_eq!(
-                    futures::executor::block_on(paths.shortest_async(
-                        members.clone(),
-                        source,
-                        &request,
-                        &scope
-                    ))
-                    .unwrap_err(),
-                    expected
-                );
-                fresh.membership = racer_wire::control::MembershipVersion(2);
-                assert_eq!(
-                    paths
-                        .shortest(&env, members.clone(), source, &fresh)
-                        .unwrap_err(),
-                    Error::IncompatibleMembership
-                );
-            }
         }
     }
 }
