@@ -267,6 +267,11 @@ impl<K: Hash + Eq + Clone> CacheTable<K> {
         self.live.is_empty()
     }
 
+    /// Every live cache and its key.
+    pub fn iter(&self) -> impl Iterator<Item = (&K, CacheKey)> + '_ {
+        self.live.iter().map(|(cache, key)| (cache, *key))
+    }
+
     /// Caches removed but not yet drained.
     pub fn draining(&self) -> usize {
         self.draining.len()

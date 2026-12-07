@@ -96,7 +96,7 @@
 //! never partially publish.
 //! Raw file opening, table configuration, and manual eviction are test-support
 //! escape hatches. Production startup binds with [`Slab::open_configured`], and
-//! [`disk_index::DiskIndex::reclaim_scored`] owns the ordering of mapping removal
+//! [`disk_index::DiskIndex::reclaim`] owns the ordering of mapping removal
 //! before physical reuse.
 //! The table and slab are cache-line aligned to isolate worker-local state;
 //! their Rc ownership prevents moving authority to a different worker thread.
@@ -110,16 +110,16 @@
 //!
 //! The disk index keeps one clock hand across bounded sweeps.
 //! Physical reclamation selects only Sealed/Evicting slots and recycles empty slots
-//! after leases drain. Scored reclamation visits at most
+//! after leases drain. Reclamation visits at most
 //! min(slot count, max_visits, 64) slots, including skipped slots, then ranks
-//! eligible candidates. For a nonzero reserve,
-//! [`disk_index::DiskIndex::reclaim_scored`] can succeed once the reserve (capped at the
+//! eligible candidates by read heat. For a nonzero reserve,
+//! [`disk_index::DiskIndex::reclaim`] can succeed once the reserve (capped at the
 //! slot count) is met, even with pending evictions. Success is not a drain guarantee.
 //! Busy means the bounded sweep could not meet the reserve, or table mutation was
 //! blocked. Use [`Segments::free_count`] to check capacity and retry bounded
 //! reclamation when more free slots are needed rather than spinning.
 //! A zero reserve is a no-op, not a drain request; a zero entry budget
-//! can recycle empty slots but cannot begin populated eviction. Scored
+//! can recycle empty slots but cannot begin populated eviction. Segment
 //! reclamation is the only eviction: there is no per-page victim selection and
 //! no second-chance read mark. To free index entries rather than space, ask for
 //! one more free slot than is free or evicting; [`Segments::seal_open`] makes

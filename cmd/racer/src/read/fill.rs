@@ -828,10 +828,6 @@ impl Fill {
             .writer
             .retention()
             .set_ownership(dependencies.candidates.ownership_callback());
-        dependencies
-            .writer
-            .retention()
-            .set_ownership_pass(dependencies.candidates.ownership_pass());
         Self {
             dependencies,
             metrics: Metrics::default(),
@@ -2408,14 +2404,6 @@ impl Fill {
         let owned = retention.owned_only(id).eligible();
         let admission = &self.dependencies.admission;
         let amount = copy.ciphertext.bytes().len();
-        // Optional pages of an over-share cache do not displace other caches'
-        // data once free segments reach the reserve. Owned pages compete
-        // through eviction instead.
-        if !owned && self.dependencies.writer.over_share_under_pressure(cache) {
-            retention.share_rejected();
-            retention.persistence_attempt(false);
-            return;
-        }
         // One sealed page at the published page size. Before a size is
         // adopted, fall back to the largest page, which only over-reserves.
         let sealed_page = self

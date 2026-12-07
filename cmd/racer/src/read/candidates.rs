@@ -386,28 +386,6 @@ impl CandidatePolicy {
                 .is_some_and(|policy| policy.owns_current(page))
         })
     }
-    pub(crate) fn ownership_pass(self: &Rc<Self>) -> crate::retention::OwnershipPass {
-        let policy = Rc::downgrade(self);
-        Rc::new(move || {
-            let policy = policy.upgrade();
-            let snapshot = policy
-                .as_ref()
-                .and_then(|p| p.published.current().ok().flatten());
-            Rc::new(move |page| {
-                policy
-                    .as_ref()
-                    .zip(snapshot.as_ref())
-                    .is_some_and(|(policy, snapshot)| {
-                        policy.placement.is_owner(
-                            &snapshot.membership,
-                            &page.version.object,
-                            page.number,
-                            &policy.node,
-                        )
-                    })
-            })
-        })
-    }
     /// Retention is a hint from CURRENT publication, not the read's leased route.
     /// Ownership is computed on demand and contributes no storage pin.
     pub(super) fn owns_current(&self, page: &crate::model::PageId) -> bool {
@@ -2887,8 +2865,6 @@ pub(super) mod tests {
             let weak_policy = Rc::downgrade(&policy);
             let callback = policy.ownership_callback();
             retention.set_ownership(callback.clone());
-            let prepare = policy.ownership_pass();
-            retention.set_ownership_pass(prepare.clone());
             let page = crate::model::PageId {
                 version: ObjectVersion {
                     object: object(),
@@ -2897,18 +2873,6 @@ pub(super) mod tests {
                 number: PageNumber(0),
             };
             assert!(callback(&page));
-            let snapshot = policy.published.current().unwrap().unwrap();
-            let snapshot_refs = Arc::strong_count(&snapshot);
-            let membership_refs = Arc::strong_count(&snapshot.membership);
-            let pinned = prepare();
-            assert_eq!(Arc::strong_count(&snapshot), snapshot_refs + 1);
-            for _ in 0..256 {
-                assert!(pinned(&page));
-            }
-            assert_eq!(Arc::strong_count(&snapshot), snapshot_refs + 1);
-            assert_eq!(Arc::strong_count(&snapshot.membership), membership_refs);
-            drop(pinned);
-            assert_eq!(Arc::strong_count(&snapshot), snapshot_refs);
             assert_eq!(Rc::strong_count(&policy), 1);
             drop(retention);
             assert!(weak_retention.upgrade().is_some());
@@ -2918,7 +2882,6 @@ pub(super) mod tests {
             assert!(weak_memory.upgrade().is_none());
             assert!(weak_retention.upgrade().is_none());
             assert!(!callback(&page));
-            assert!(!prepare()(&page));
         }
     }
     #[test]

@@ -5042,11 +5042,6 @@ fn snapshot_refresh_applies_priority_live_and_reweighs_memory() {
             .unwrap();
         worker.refresh_snapshot(&current_scope).unwrap();
         assert_eq!(admission.active_weight(), u64::from(priority));
-        // Disk retention shares the same live table.
-        assert_eq!(
-            worker.store.writer.retention().weights().weight(&cache.id),
-            u64::from(priority)
-        );
     }
 }
 

@@ -588,22 +588,11 @@ impl StoreWriter {
             .collect();
         self.metrics.observe_disks(samples);
     }
-    /// Sample per-cache resident bytes and fair shares for published caches.
+    /// Sample per-cache stored record bytes for published caches.
     pub(crate) fn observe_cache_disks(&self, caches: &[racer_wire::control::CacheDefinition]) {
-        let usage = self.retention().cache_disk(self.index.disk_capacity());
+        let usage = self.index.cache_disk_bytes();
         self.metrics
             .observe_cache_disks(cache_disk_samples(caches, usage));
-    }
-    /// Whether optional pages of `cache` should skip disk admission: the cache
-    /// is over its fair share and no free segment remains beyond the reserve.
-    pub(crate) fn over_share_under_pressure(&self, cache: &CacheId) -> bool {
-        let Some(reserve) = self.clock.borrow().as_ref().map(|clock| clock.reserve()) else {
-            return false;
-        };
-        self.segments.free_count() <= reserve
-            && self
-                .retention()
-                .over_share(cache, self.index.disk_capacity())
     }
     pub fn slabs(&self) -> &Rc<Slab> {
         &self.slabs
@@ -2092,26 +2081,19 @@ impl<'a> Decoder<'a> {
 
 /// Label per-cache disk usage with published cache names.
 ///
-/// Builds one id-to-name map per sample so the join stays linear in the
-/// catalog size and the usage list. Usage for caches that are no longer
-/// published is dropped.
+/// Builds one id-to-bytes map per sample so the join stays linear in the
+/// catalog size and the usage list. Every published cache gets a sample;
+/// usage for caches that are no longer published is dropped.
 fn cache_disk_samples(
     caches: &[racer_wire::control::CacheDefinition],
-    usage: Vec<crate::retention::CacheDisk>,
+    usage: Vec<(CacheId, u64)>,
 ) -> Vec<crate::telemetry::CacheDiskUsage> {
-    let names: std::collections::HashMap<&CacheId, &str> = caches
+    let resident: std::collections::HashMap<CacheId, u64> = usage.into_iter().collect();
+    caches
         .iter()
-        .map(|cache| (&cache.id, cache.name.as_str()))
-        .collect();
-    usage
-        .into_iter()
-        .filter_map(|usage| {
-            let name = names.get(&usage.cache)?;
-            Some(crate::telemetry::CacheDiskUsage {
-                cache: (*name).into(),
-                resident: usage.resident_bytes,
-                share: usage.share_bytes,
-            })
+        .map(|cache| crate::telemetry::CacheDiskUsage {
+            cache: cache.name.as_str().into(),
+            resident: resident.get(&cache.id).copied().unwrap_or(0),
         })
         .collect()
 }

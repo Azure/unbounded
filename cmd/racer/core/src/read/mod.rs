@@ -473,11 +473,6 @@ pub fn retention_eligible(owned: bool, enabled: bool, seen: bool) -> bool {
     owned || (enabled && seen)
 }
 
-/// Resident retention score: exact heat plus one for owned pages, zero when retention is disabled.
-pub fn retention_score(heat: u8, owned: bool, enabled: bool) -> u8 {
-    if enabled { heat + u8::from(owned) } else { 0 }
-}
-
 /// Why a verified page is or is not persisted to local disk.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Persist {
@@ -590,8 +585,6 @@ mod policy_tests {
         assert!(!retention_eligible(false, false, true));
         assert!(retention_eligible(false, true, true));
         assert!(!retention_eligible(false, true, false));
-        assert_eq!(retention_score(2, true, true), 3);
-        assert_eq!(retention_score(2, true, false), 0);
     }
 
     #[test]

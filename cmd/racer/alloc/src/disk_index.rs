@@ -23,8 +23,8 @@
 //! # Costs
 //!
 //! Per-segment eviction questions are O(1): `writes` (appends not yet
-//! completed) is a counter kept incrementally. Eviction is one scored segment
-//! clock ([`DiskIndex::reclaim`]) that ages heat as it visits. Removing a cache
+//! completed) is a counter kept incrementally. Eviction is one segment clock
+//! ([`DiskIndex::reclaim`]) that ages read heat as it visits. Removing a cache
 //! or a segment walks only that cache's or segment's intrusive list. An entry
 //! is at most 56 bytes: 48 for the record, segment and cache lists, plus 8 for
 //! the publish-order (age) list that [`AgeCursor`] walks.
@@ -960,29 +960,15 @@ impl DiskIndex {
             .map_or((0, 0), |meta| (meta.entries, meta.bytes))
     }
 
-    /// Run the scored segment clock until `free_reserve` segments are free or
-    /// the budget is spent. Evicting segments finish first, then sealed ones
-    /// with the lowest heat; visiting a segment halves its heat. Removed
+    /// Run the segment clock until `free_reserve` segments are free or the
+    /// budget is spent. Evicting segments finish first, then sealed ones
+    /// with the lowest read heat; visiting a segment halves its heat. Removed
     /// entries are reported to `removed`. Returns `Busy` if the reserve is not
     /// met yet (for example, leases still draining).
     pub fn reclaim(
         &mut self,
         segments: &Segments,
         budget: ReclaimBudget,
-        removed: impl FnMut(PageSlot, Removed),
-    ) -> Result<()> {
-        self.reclaim_scored(segments, budget, |_, _, heat| u64::from(heat), removed)
-    }
-
-    /// [`Self::reclaim`] with a caller-supplied retention score. `score` sees
-    /// the index, the visited segment, and its heat before this visit halves
-    /// it; sealed candidates with the lowest score are evicted first. Callers
-    /// use this to fold cache fairness into victim choice.
-    pub fn reclaim_scored(
-        &mut self,
-        segments: &Segments,
-        budget: ReclaimBudget,
-        mut score: impl FnMut(&Self, SegmentId, u32) -> u64,
         mut removed: impl FnMut(PageSlot, Removed),
     ) -> Result<()> {
         if budget.free_reserve == 0 {
@@ -1011,7 +997,7 @@ impl DiskIndex {
             if !evicting && !self.can_evict(id) {
                 continue;
             }
-            let value = if evicting { 0 } else { score(self, id, heat) };
+            let value = if evicting { 0 } else { heat };
             candidates.push((!evicting, value, visit, id));
         }
         candidates.sort_unstable_by_key(|(sealed, heat, visit, _)| (*sealed, *heat, *visit));
@@ -1447,22 +1433,16 @@ mod tests {
     }
 
     #[test]
-    fn scored_reclaim_follows_caller_score_and_walks_segments() {
+    fn segment_entries_walk_one_segment() {
         let segments = segments(4);
         let mut index = DiskIndex::new(16, 16, 4).unwrap();
-        let fair = index.add_cache(CacheIdx(0)).unwrap();
-        let over = index.add_cache(CacheIdx(1)).unwrap();
-        // Segment of slots 0,1 belongs to `over`; 2..5 to `fair`.
+        let first = index.add_cache(CacheIdx(0)).unwrap();
+        let second = index.add_cache(CacheIdx(1)).unwrap();
         for slot in 0..7 {
-            let cache = if slot < 2 { over } else { fair };
+            let cache = if slot < 2 { second } else { first };
             write(&mut index, &segments, slot, cache, 2048).unwrap();
         }
-        let seg = |index: &DiskIndex, slot| index.get(PageSlot(slot)).unwrap().location.segment();
-        let target = seg(&index, 0);
-        // The over-share segment is the hottest; heat alone would spare it.
-        for _ in 0..10 {
-            index.touch(PageSlot(0));
-        }
+        let target = index.get(PageSlot(0)).unwrap().location.segment();
         let mut walked: Vec<_> = index
             .segment_entries(target)
             .map(|(slot, view)| (slot, view.cache))
@@ -1474,31 +1454,6 @@ mod tests {
         );
         assert_eq!(index.segment_entries(target).take(1).count(), 1);
         assert_eq!(index.segment_entries(SegmentId(99)).count(), 0);
-        let budget = ReclaimBudget {
-            free_reserve: 1,
-            max_visits: 64,
-            max_entries: 64,
-        };
-        let mut scored = Vec::new();
-        let mut removed = Vec::new();
-        index
-            .reclaim_scored(
-                &segments,
-                budget,
-                |index, segment, heat| {
-                    scored.push((segment, heat));
-                    let over_share = index
-                        .segment_entries(segment)
-                        .any(|(_, view)| view.cache == CacheIdx(1));
-                    if over_share { 0 } else { 1 + u64::from(heat) }
-                },
-                |slot, _| removed.push(slot),
-            )
-            .unwrap();
-        removed.sort();
-        assert_eq!(removed, [PageSlot(0), PageSlot(1)]);
-        assert!(scored.contains(&(target, 10)), "score sees pre-visit heat");
-        assert_eq!(segments.state(target).unwrap(), SegmentState::Free);
         index.check_invariants();
     }
 

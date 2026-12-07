@@ -62,9 +62,9 @@ spec:
 
 Each cache's weighted share of a resource is `capacity * priority / sum of all
 priorities`. Memory shares count active caches. If all counted priorities are
-0, shares are equal. Shares apply to disk, the pending write queue, and memory:
-plaintext (working memory held by readers) and ciphertext (the only data the
-memory cache retains). Request-serving resources such as request context,
+0, shares are equal. Shares apply to memory: plaintext (working memory held by
+readers) and ciphertext (the only data the memory cache retains). Disk is not
+shared by priority: segment eviction is a plain CLOCK over read heat. Request-serving resources such as request context,
 connections, and in-flight fetches are split equally between active caches
 regardless of priority, so a priority 0 cache can still serve requests.
 Plaintext and ciphertext also keep a per-cache working allowance of one range
@@ -74,15 +74,15 @@ smaller, so a read can still be rejected with Overloaded. Each I/O worker
 computes shares on its own; pages are spread across workers by hash, so this
 is close to a node-wide share.
 
-A cache above its share is over share. Under pressure, eviction prefers data
-from over-share caches. Scans are bounded, so this is a preference, not a
+A cache above its memory share is over share. Under pressure, memory-cache
+eviction prefers data from over-share caches. Scans are bounded, so this is a preference, not a
 guarantee. Idle capacity is still used by any cache, so a cache can grow past
 its share while others do not need the space. Priority is not a quota or a
 reservation, and nodes do not coordinate.
 
-Priority 0 has no weighted share when competing with positive-priority caches.
-The cache keeps its working allowance, is preferred for eviction, and is still
-cached while capacity is idle.
+Priority 0 has no weighted memory share when competing with positive-priority
+caches. The cache keeps its working allowance, is preferred for memory-cache
+eviction, and is still cached while capacity is idle.
 
 Memory-cache entries do not expire with time at normal memory pressure. An
 entry leaves the memory cache only when its space is needed: a new read or
@@ -982,26 +982,17 @@ A budget too small for the final worker count fails startup rather than growing
 implicitly. Bloom false positives can retain extra pages but cannot suppress
 independent reader detection; history is never authorization or proof of integrity.
 
-Bounded exact resident heat entries use the worker's disk page-index capacity plus
-its pending-write queue capacity. Heat saturates at three and decays lazily by
-one per 60 seconds, independently of history rotation. Current ownership adds a
-soft eviction preference, not a pin; owned pages remain evictable. History and
-heat are process-local hints, not checkpoint state. `disabled` restores owned-only
-disk admission and neutral eviction scores; resource budgets, integrity checks,
-and authorization still apply. Configuration values are validated even when the
-policy is disabled.
+Each disk segment keeps a read heat. Disk eviction is a CLOCK: the hand visits
+at most 64 sealed segments per pass, halving each one's heat, and evicts the
+coldest. Ownership and ClusterCache priority do not affect disk eviction, and
+owned pages are evictable like any other. History and heat are process-local
+hints, not checkpoint state. `disabled` restores owned-only disk admission;
+resource budgets, integrity checks, and authorization still apply.
+Configuration values are validated even when the policy is disabled.
 
-[ClusterCache priority](#priority) runs before the score. Each eviction ranks a
-bounded set of candidate pages, first by whether their cache is over share,
-then by score, then by age. Candidates come first from the most over-share
-caches, so an over-share page is normally evicted before any under-share page.
-An under-share page can still go first when the over-share candidates are held.
 The pending write queue is first in, first out: a full queue refuses new
-pages, and memory pressure discards the oldest queued writes first. Segment reclamation favors
-segments that hold mostly over-share data; under-share pages in a recycled
-segment are still lost. A non-owned page is not admitted when its cache is over
-share and the worker has no free segments beyond the reserve. Owned pages are
-always admitted. Held pages are never evicted.
+pages, and memory pressure discards the oldest queued writes first. Held
+pages are never evicted.
 
 Ownership hints are computed on demand from the current accepted placement.
 Each lookup scores at most one pool of 256 members and keeps no cross-request
@@ -1031,9 +1022,7 @@ classification affects subsequent events only, never rewrites old counters.
 | `racer_disk_class_read_payload_bytes_total{classification}` | Logical page payload bytes returned successfully by StoreReader after framing and mapping checks |
 | `racer_disk_pending_payload_bytes` | Total logical payload bytes owned by pending writes, including submitted writes until cleanup |
 | `racer_disk_indexed_payload_bytes` | Total logical payload bytes in retained index mappings, including restored mappings |
-| `racer_cache_disk_resident_bytes{cache}` | Gauge of logical payload bytes in retained index mappings for one ClusterCache, summed over workers |
-| `racer_cache_disk_share_bytes{cache}` | Gauge of the ClusterCache's fair share of disk, summed over workers. Only published ClusterCaches have series; see [Priority](#priority) |
-| `racer_retention_share_rejected_total` | Optional (non-owned) pages not written to disk because their ClusterCache was over its share and free segments were at the reserve |
+| `racer_cache_disk_resident_bytes{cache}` | Gauge of stored record bytes (headers, tags, and padding included) in retained index mappings for one ClusterCache, summed over workers. Only published ClusterCaches have series |
 | `racer_disk_publications_total` | Queued page writes that completed and were published to the disk index |
 | `racer_dirty_discards_total` | Queued page writes (accepted persistence attempts) dropped without a publication, all reasons |
 | `racer_dirty_discard_reasons_total{reason}` | The same discards split by reason, listed below |

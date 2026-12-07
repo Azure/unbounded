@@ -206,16 +206,6 @@ impl IndexSnapshot {
         Ok(())
     }
 }
-/// Per-byte segment value of one page; see
-/// [`racer_core::cache::class_score`].
-fn page_value(scoring: &crate::retention::Scoring<'_>, page: &PageId, heat: u32) -> u8 {
-    let any = scoring.any_over_share();
-    racer_core::cache::class_score(
-        scoring.score(page, heat),
-        any,
-        any && scoring.over_share(&page.version.object.cache),
-    )
-}
 impl Index {
     pub fn new(
         worker: WorkerId,
@@ -409,9 +399,7 @@ impl Index {
         {
             return Err(Error::Overloaded);
         }
-        let payload = self
-            .retention()
-            .indexed_payload(&page.version.object.cache, payload_bytes);
+        let payload = self.retention().payload(payload_bytes, true);
         let inserted = match reservation.take() {
             Some(reservation) => state.pages.publish(reservation, &page, entry),
             None => state.pages.insert(page.clone(), entry).map(|()| true),
@@ -762,40 +750,12 @@ impl Index {
     ) -> Vec<(PageId, RecordLocation)> {
         self.state.borrow().pages.segment(segment, budget)
     }
+    /// Stored record bytes of every cache with stored pages.
+    pub fn cache_disk_bytes(&self) -> Vec<(racer_wire::control::CacheId, u64)> {
+        self.state.borrow().pages.cache_bytes()
+    }
     pub fn segment_empty(&self, segment: SegmentId) -> bool {
         self.state.borrow().pages.segment_empty(segment)
-    }
-    /// Sum live payload value, not padded disk size. At most 256 mappings are
-    /// inspected per segment. Larger segments use a conservative upper bound for
-    /// the unseen suffix; this is a preference, never an eviction exemption.
-    #[cfg(test)]
-    fn segment_score(&self, segment: SegmentId) -> u64 {
-        let retention = self.retention();
-        self.segment_score_with(
-            segment,
-            &retention.scoring_at(self.clock.now(), self.disk_capacity()),
-        )
-    }
-    #[cfg(test)]
-    fn segment_score_with(
-        &self,
-        segment: SegmentId,
-        scoring: &crate::retention::Scoring<'_>,
-    ) -> u64 {
-        let state = self.state.borrow();
-        let size = state.pages.page_size();
-        state.pages.segment_score(
-            segment,
-            racer_core::cache::SCAN_BUDGET,
-            racer_core::cache::unseen_value_for(size.get(), scoring.any_over_share()),
-            |page, metadata, heat| {
-                racer_core::cache::page_value(
-                    metadata.page_length_in(page, size).ok(),
-                    size.get() as u32,
-                    page_value(scoring, page, heat),
-                )
-            },
-        )
     }
     #[cfg(test)]
     pub fn remove_cache(&self, cache: &racer_wire::control::CacheId) {
@@ -1003,18 +963,14 @@ impl SegmentClock {
         self.target.set(next.clamp(self.free_reserve, ceiling));
     }
     /// Rank at most 64 slots before eviction. Busy segments remain Evicting until
-    /// a later poll; ownership and heat cannot prevent eventual reclamation.
+    /// a later poll; heat cannot prevent eventual reclamation.
     pub fn reclaim_now(&self) -> Result<()> {
-        self.reclaim_at(self.index.clock.now())
-    }
-    /// [`Self::reclaim_now`] with retention heat evaluated at an explicit time.
-    pub fn reclaim_at(&self, now: std::time::Instant) -> Result<()> {
         self.observe();
-        self.reclaim_to(now, self.target.get())
+        self.reclaim_to(self.target.get())
     }
     /// Free index entries when the index is full: evict at least one more
-    /// segment than is free or evicting now, chosen by the same score as
-    /// space reclaim (lowest value first, over-share caches first).
+    /// segment than is free or evicting now, chosen by the same clock as
+    /// space reclaim.
     /// When nothing sealed can be evicted, the open tail is sealed and
     /// reclaimed instead (its unused bytes are recycled with it).
     pub fn reclaim_entries(&self) -> Result<()> {
@@ -1029,13 +985,11 @@ impl SegmentClock {
         let segments = &self.segments;
         self.observe();
         let target = segments.free_count() + segments.evicting_count() + 1;
-        self.reclaim_to(self.index.clock.now(), target.max(self.target.get()))
+        self.reclaim_to(target.max(self.target.get()))
     }
-    fn reclaim_to(&self, now: std::time::Instant, free_reserve: usize) -> Result<()> {
+    fn reclaim_to(&self, free_reserve: usize) -> Result<()> {
         let retention = self.index.retention();
-        let scoring = retention.scoring_at(now, self.index.disk_capacity());
         let size = self.index.state.borrow().pages.page_size();
-        let unseen = racer_core::cache::unseen_value_for(size.get(), scoring.any_over_share());
         let mut evicted = Vec::new();
         let result = self.index.state_mut().pages.reclaim(
             &self.segments,
@@ -1043,15 +997,6 @@ impl SegmentClock {
                 free_reserve,
                 max_visits: self.budget.segment_visits,
                 max_entries: self.budget.mapping_removals,
-            },
-            racer_core::cache::SCAN_BUDGET,
-            unseen,
-            |page, metadata, heat| {
-                racer_core::cache::page_value(
-                    metadata.page_length_in(page, size).ok(),
-                    size.get() as u32,
-                    page_value(&scoring, page, heat),
-                )
             },
             |page, metadata| {
                 evicted.push((
@@ -1215,32 +1160,6 @@ mod tests {
             crate::test_support::availability(env),
             env.ctx.clock.clone(),
         )
-    }
-    #[test]
-    fn reclaim_prepares_one_scoring_pass() {
-        let env = racer_io::Env::host();
-        let index = Rc::new(index(&env, 8));
-        index.set_page_capacity(4).unwrap();
-        let segments = Rc::new(segments(1024, 2));
-        for i in 0..2 {
-            drop(segments.append(1024).unwrap());
-            for j in 0..2 {
-                let (page, entry) = indexed(descriptor(&format!("{i}-{j}"), 17), i);
-                index.publish(page, entry).unwrap();
-            }
-        }
-        let calls = Rc::new(Cell::new(0));
-        index.retention().set_ownership_pass(Rc::new({
-            let calls = calls.clone();
-            move || {
-                calls.set(calls.get() + 1);
-                Rc::new(|_| true)
-            }
-        }));
-        let clock = SegmentClock::new(index.clone(), segments, 1);
-        clock.reclaim_now().unwrap();
-        assert_eq!(calls.get(), 1);
-        assert_eq!(index.snapshot().unwrap().entries.len(), 2);
     }
     fn descriptor(etag: &str, length: u64) -> VersionMetadata {
         VersionMetadata {
@@ -1418,88 +1337,62 @@ mod tests {
         }
     }
     #[test]
-    fn second_sight_mixed_segments_use_live_payload_value_not_padding_or_last_read() {
+    fn segment_clock_evicts_the_coldest_segment_whatever_its_owner() {
         let env = racer_io::Env::host();
         let segments = Rc::new(segments(1024, 3));
         for _ in 0..3 {
             drop(segments.append(1024).unwrap());
         }
         let index = Rc::new(index(&env, 8));
-        let retention = index.retention();
         let (owned, owned_entry) = indexed(descriptor("owned", 100), 0);
-        let (cold, cold_entry) = indexed(descriptor("cold", 800), 0);
         let (hot, hot_entry) = indexed(descriptor("hot", 100), 1);
-        let (small, small_entry) = indexed(descriptor("small-hot", 10), 2);
+        let (warm, warm_entry) = indexed(descriptor("warm", 100), 2);
         let owner = owned.clone();
-        let small_owner = small.clone();
-        retention.set_ownership(Rc::new(move |page| page == &owner || page == &small_owner));
+        index
+            .retention()
+            .set_ownership(Rc::new(move |page| page == &owner));
         for (page, entry) in [
             (owned.clone(), owned_entry),
-            (cold, cold_entry),
             (hot.clone(), hot_entry),
-            (small.clone(), small_entry),
+            (warm.clone(), warm_entry),
         ] {
             index.publish(page, entry).unwrap();
         }
-        for _ in 0..3 {
+        for _ in 0..4 {
             index.touch(&hot);
         }
-        assert_eq!(index.segment_score(SegmentId(0)), 100);
-        assert_eq!(index.segment_score(SegmentId(1)), 300);
-        assert_eq!(index.segment_score(SegmentId(2)), 10);
+        index.touch(&warm);
+        // Ownership no longer protects a page: the coldest segment goes first.
         let clock = SegmentClock::new(index.clone(), segments.clone(), 1);
-        clock.reclaim_now().unwrap();
-        assert!(index.lookup(&small).unwrap().is_none());
-        assert!(index.lookup(&owned).unwrap().is_some());
-        let clock = SegmentClock::new(index.clone(), segments.clone(), 2);
         clock.reclaim_now().unwrap();
         assert!(index.lookup(&owned).unwrap().is_none());
         assert!(index.lookup(&hot).unwrap().is_some());
+        assert!(index.lookup(&warm).unwrap().is_some());
+        let clock = SegmentClock::new(index.clone(), segments.clone(), 2);
+        clock.reclaim_now().unwrap();
+        assert!(index.lookup(&warm).unwrap().is_none());
+        assert!(index.lookup(&hot).unwrap().is_some());
     }
     #[test]
-    fn second_sight_segment_equal_heat_owned_bias_and_bounded_large_segments() {
+    fn segment_clock_removes_at_most_its_mapping_budget_per_turn() {
         let env = racer_io::Env::host();
         let segments = Rc::new(segments(1024, 2));
         for _ in 0..2 {
             drop(segments.append(1024).unwrap());
         }
-        let index = Rc::new(index(&env, 1));
-        let (owned, first) = indexed(descriptor("owned", 17), 0);
-        let (other, second) = indexed(descriptor("other", 17), 1);
-        let owner = owned.clone();
-        let retention = index.retention();
-        retention.set_ownership(Rc::new(move |page| page == &owner));
-        index.publish(owned.clone(), first).unwrap();
-        index.publish(other.clone(), second).unwrap();
-        SegmentClock::new(index.clone(), segments.clone(), 1)
-            .reclaim_now()
-            .unwrap();
-        assert!(index.lookup(&owned).unwrap().is_some());
-        assert!(index.lookup(&other).unwrap().is_none());
-        for i in 0..256 {
+        let index = Rc::new(index(&env, 512));
+        for i in 0..257 {
             let (page, entry) = indexed(descriptor(&format!("extra{i}"), 17), 0);
             index.publish(page, entry).unwrap();
         }
-        let calls = Rc::new(Cell::new(0));
-        let counted = calls.clone();
-        retention.set_ownership(Rc::new(move |_| {
-            counted.set(counted.get() + 1);
-            true
-        }));
-        assert_eq!(
-            index.segment_score(SegmentId(0)),
-            256 * 17 + crate::model::PAGE_BYTES * 4
-        );
-        assert_eq!(calls.get(), 256);
-        // A conservative suffix is still evictable, and removal respects 256 per turn.
-        let clock = SegmentClock::new(index.clone(), segments.clone(), 2);
+        let clock = SegmentClock::new(index.clone(), segments.clone(), 1);
         assert_eq!(clock.reclaim_now(), Err(Error::Overloaded));
         assert_eq!(index.snapshot().unwrap().entries.len(), 1);
         clock.reclaim_now().unwrap();
         assert!(index.snapshot().unwrap().entries.is_empty());
     }
     #[test]
-    fn second_sight_sealed_unpublished_write_is_not_a_victim() {
+    fn sealed_unpublished_write_is_not_a_victim() {
         let env = racer_io::Env::host();
         let segments = Rc::new(segments(1024, 3));
         let index = Rc::new(index(&env, 4));
@@ -1764,10 +1657,10 @@ mod tests {
 }
 
 #[cfg(test)]
-mod priority_tests {
+mod accounting_tests {
     use super::*;
     use crate::model::{CacheKey, StrongEtag};
-    use racer_wire::control::{CacheDefinition, CacheId};
+    use racer_wire::control::CacheId;
 
     const PAGE: u64 = crate::model::PAGE_BYTES;
 
@@ -1784,38 +1677,30 @@ mod priority_tests {
         ))
     }
 
-    fn definition(name: &str, priority: u16) -> CacheDefinition {
-        CacheDefinition {
-            id: cache(name),
-            name: name.into(),
-            client_socket: "/client".into(),
-            origin_socket: "/origin".into(),
-            priority,
-            mode: racer_wire::control::CacheMode::Cached,
-            origin: None,
-        }
-    }
+    /// Record bytes of each test page.
+    const RECORD: u64 = 512;
 
-    fn index(env: &racer_io::Env, pages: usize, weights: &[(&str, u16)]) -> Rc<Index> {
+    fn index(env: &racer_io::Env, pages: usize, caches: &[&str]) -> Rc<Index> {
         let index = Rc::new(Index::new(
             WorkerId(0),
             64,
             crate::test_support::availability_for(
                 env,
-                weights.iter().map(|(name, _)| cache(name)).collect(),
+                caches.iter().map(|name| cache(name)).collect(),
             ),
             racer_io::Clock::host(),
         ));
         index.set_page_capacity(pages).unwrap();
-        let table = crate::priority::Weights::default();
-        table.update(
-            &weights
-                .iter()
-                .map(|(name, priority)| definition(name, *priority))
-                .collect::<Vec<_>>(),
-        );
-        index.retention().set_weights(table);
         index
+    }
+
+    /// Stored record bytes the index counts for `cache`.
+    fn resident(index: &Index, cache: &CacheId) -> u64 {
+        index
+            .cache_disk_bytes()
+            .into_iter()
+            .find(|(id, _)| id == cache)
+            .map_or(0, |(_, bytes)| bytes)
     }
 
     /// One full-size page of `cache` recorded in `segment`.
@@ -1843,7 +1728,7 @@ mod priority_tests {
                 location: RecordLocation {
                     segment: SegmentId(segment),
                     generation: Generation(1),
-                    extent: Extent::new(segment * 4 * PAGE, 512).unwrap(),
+                    extent: Extent::new(segment * 4 * PAGE, RECORD as usize).unwrap(),
                 },
             },
         )
@@ -1855,54 +1740,43 @@ mod priority_tests {
         page
     }
 
-    /// Per-cache counters must equal a recomputation from live mappings.
+    /// Per-cache record bytes, and the aggregate payload, must equal a
+    /// recomputation from live mappings.
     fn assert_accounting(index: &Index) {
         let mut expected = crate::runtime::HashMap::<CacheId, u64>::default();
         index.state.borrow().pages.check();
+        let pages = index.state.borrow().pages.len() as u64;
         for view in index.state.borrow().pages.iter() {
             *expected
                 .entry(view.page.version.object.cache.clone())
-                .or_default() += PAGE;
+                .or_default() += RECORD;
         }
-        let retention = index.retention();
         for (cache, bytes) in &expected {
-            assert_eq!(retention.cache_payload_bytes(cache), *bytes, "{cache:?}");
+            assert_eq!(resident(index, cache), *bytes, "{cache:?}");
         }
-        let charged: u64 = retention
-            .cache_disk(u64::MAX)
-            .iter()
-            .map(|c| c.resident_bytes)
-            .sum();
-        assert_eq!(charged, expected.values().sum::<u64>());
-        assert_eq!(retention.snapshot().indexed_payload_bytes, charged);
-    }
-
-    fn segments(count: usize) -> Rc<Segments> {
-        let s = Segments::new(4 * PAGE);
-        s.configure(
-            4 * PAGE * count as u64,
-            count,
-            page_alloc::Alignment::new(512, 512, 512).unwrap(),
-        )
-        .unwrap();
-        Rc::new(s)
+        let counted: u64 = index.cache_disk_bytes().iter().map(|(_, b)| b).sum();
+        assert_eq!(counted, expected.values().sum::<u64>());
+        assert_eq!(
+            index.retention().snapshot().indexed_payload_bytes,
+            pages * PAGE
+        );
     }
 
     #[test]
     fn accounting_tracks_publish_replace_evict_remove_and_restore() {
         let env = racer_io::Env::host();
-        let index = index(&env, 4, &[("a", 500), ("b", 500)]);
+        let index = index(&env, 4, &["a", "b"]);
         let a0 = publish(&index, "a", "0", 0);
         publish(&index, "b", "0", 0);
         publish(&index, "b", "1", 0);
         assert_accounting(&index);
-        assert_eq!(index.retention().cache_payload_bytes(&cache("a")), PAGE);
-        assert_eq!(index.retention().cache_payload_bytes(&cache("b")), 2 * PAGE);
+        assert_eq!(resident(&index, &cache("a")), RECORD);
+        assert_eq!(resident(&index, &cache("b")), 2 * RECORD);
         // Replacement charges once.
         let (_, entry) = page("a", "0", 1);
         index.publish(a0, entry).unwrap();
         assert_accounting(&index);
-        assert_eq!(index.retention().cache_payload_bytes(&cache("a")), PAGE);
+        assert_eq!(resident(&index, &cache("a")), RECORD);
         publish(&index, "a", "1", 0);
         assert_accounting(&index);
         assert_eq!(index.state.borrow().pages.len(), 4);
@@ -1910,20 +1784,23 @@ mod priority_tests {
         index.remove_bounded(SegmentId(1), 8);
         assert_accounting(&index);
         let snapshot = index.snapshot().unwrap();
-        let before = index.retention().cache_disk(u64::MAX);
+        let mut before = index.cache_disk_bytes();
+        before.sort();
         // Restore rebuilds accounting from recovered mappings.
         index.restore(snapshot).unwrap();
         assert_accounting(&index);
-        assert_eq!(index.retention().cache_disk(u64::MAX), before);
+        let mut after = index.cache_disk_bytes();
+        after.sort();
+        assert_eq!(after, before);
         index.remove_cache(&cache("b"));
         assert_accounting(&index);
-        assert_eq!(index.retention().cache_payload_bytes(&cache("b")), 0);
+        assert_eq!(resident(&index, &cache("b")), 0);
     }
 
     #[test]
     fn remove_caches_removes_only_listed_caches_in_one_call() {
         let env = racer_io::Env::host();
-        let index = index(&env, 8, &[("a", 1), ("b", 1), ("c", 1)]);
+        let index = index(&env, 8, &["a", "b", "c"]);
         publish(&index, "a", "0", 0);
         publish(&index, "b", "0", 0);
         publish(&index, "c", "0", 0);
@@ -1931,9 +1808,9 @@ mod priority_tests {
         assert_eq!(index.state.borrow().pages.len(), 3);
         index.remove_caches(&std::collections::HashSet::from([cache("a"), cache("c")]));
         assert_accounting(&index);
-        assert_eq!(index.retention().cache_payload_bytes(&cache("a")), 0);
-        assert_eq!(index.retention().cache_payload_bytes(&cache("c")), 0);
-        assert_eq!(index.retention().cache_payload_bytes(&cache("b")), PAGE);
+        assert_eq!(resident(&index, &cache("a")), 0);
+        assert_eq!(resident(&index, &cache("c")), 0);
+        assert_eq!(resident(&index, &cache("b")), RECORD);
         let s = index.state.borrow();
         assert_eq!(s.pages.len(), 1);
         assert!(
@@ -1942,252 +1819,5 @@ mod priority_tests {
                 .all(|view| view.page.version.object.cache == cache("b"))
         );
         assert!(s.metadata.keys().all(|v| v.object.cache == cache("b")));
-    }
-
-    #[test]
-    fn segment_reclaim_prefers_segment_dominated_by_over_share_pages() {
-        let env = racer_io::Env::host();
-        let segments = segments(2);
-        let index = index(&env, 8, &[("a", 900), ("b", 100)]);
-        let clock = SegmentClock::new(index.clone(), segments.clone(), 1);
-        drop(segments.append(4 * PAGE as usize).unwrap());
-        drop(segments.append(4 * PAGE as usize).unwrap());
-        let a: Vec<_> = (0..2)
-            .map(|n| publish(&index, "a", &n.to_string(), 0))
-            .collect();
-        let b: Vec<_> = (0..3)
-            .map(|n| publish(&index, "b", &n.to_string(), 1))
-            .collect();
-        for page in &b {
-            for _ in 0..8 {
-                index.touch(page);
-            }
-        }
-        let retention = index.retention();
-        let scoring = retention.scoring_at(racer_io::Clock::host().now(), index.disk_capacity());
-        assert!(scoring.over_share(&cache("b")));
-        assert!(!scoring.over_share(&cache("a")));
-        assert!(
-            index.segment_score_with(SegmentId(1), &scoring)
-                < index.segment_score_with(SegmentId(0), &scoring)
-        );
-        drop(scoring);
-        clock.reclaim_now().unwrap();
-        for page in &a {
-            assert!(index.lookup(page).unwrap().is_some());
-        }
-        for page in &b {
-            assert!(index.lookup(page).unwrap().is_none());
-        }
-        assert_accounting(&index);
-    }
-
-    #[test]
-    fn live_priority_change_flips_over_share() {
-        let env = racer_io::Env::host();
-        let index = index(&env, 4, &[("a", 900), ("b", 100)]);
-        publish(&index, "a", "0", 0);
-        publish(&index, "b", "0", 0);
-        let retention = index.retention();
-        let capacity = index.disk_capacity();
-        assert!(retention.over_share(&cache("b"), capacity));
-        assert!(!retention.over_share(&cache("a"), capacity));
-        assert!(
-            retention
-                .weights()
-                .update(&[definition("a", 100), definition("b", 900)])
-        );
-        assert!(retention.over_share(&cache("a"), capacity));
-        assert!(!retention.over_share(&cache("b"), capacity));
-    }
-
-    /// Publish four `name` pages into one fresh full segment, freeing index
-    /// entries first by segment reclaim, as the store does when the index is
-    /// full. Returns the pages.
-    fn fill_segment(
-        index: &Rc<Index>,
-        clock: &SegmentClock,
-        segments: &Segments,
-        name: &str,
-        round: usize,
-    ) -> Vec<PageId> {
-        for _ in 0..8 {
-            if index.page_capacity() - index.state.borrow().pages.len() >= 4 {
-                break;
-            }
-            let _ = clock.reclaim_entries();
-        }
-        let (id, generation) = (0..8)
-            .find_map(|_| match segments.append(4 * PAGE as usize) {
-                Ok((lease, _)) => Some((lease.id(), lease.generation())),
-                Err(_) => {
-                    let _ = clock.reclaim_now();
-                    None
-                }
-            })
-            .expect("segment space");
-        (0..4)
-            .map(|n| {
-                let (page, mut entry) = page(name, &format!("{round}-{n}"), id.0);
-                entry.location.generation = generation;
-                index
-                    .reserve_page_for(&page)
-                    .unwrap()
-                    .publish(page.clone(), entry)
-                    .unwrap();
-                page
-            })
-            .collect()
-    }
-
-    /// Deterministic churn: both caches insert one full segment per round
-    /// into a full index. Returns resident pages of ("a", "b") after `rounds`.
-    fn churn(index: &Rc<Index>, clock: &SegmentClock, rounds: usize, start: usize) -> (u64, u64) {
-        let segments = clock.segments.clone();
-        for round in start..start + rounds {
-            for name in ["a", "b"] {
-                fill_segment(index, clock, &segments, name, round);
-            }
-            assert_accounting(index);
-        }
-        let retention = index.retention();
-        (
-            retention.cache_payload_bytes(&cache("a")) / PAGE,
-            retention.cache_payload_bytes(&cache("b")) / PAGE,
-        )
-    }
-
-    #[test]
-    fn index_full_reclaims_over_share_segment_first() {
-        let env = racer_io::Env::host();
-        // 8 index pages, 4 per segment: "a" (900) is under share, "b" over.
-        let index = index(&env, 8, &[("a", 900), ("b", 100)]);
-        let clock = SegmentClock::new(index.clone(), segments(8), 1);
-        let segments = clock.segments.clone();
-        let b = fill_segment(&index, &clock, &segments, "b", 0);
-        let a = fill_segment(&index, &clock, &segments, "a", 0);
-        // Make the over-share cache hotter: heat alone would evict "a".
-        for page in &b {
-            for _ in 0..8 {
-                index.touch(page);
-            }
-        }
-        assert!(matches!(
-            index.reserve_page_for(&page("a", "probe", 0).0),
-            Err(Error::Overloaded)
-        ));
-        clock.reclaim_entries().unwrap();
-        assert!(b.iter().all(|page| index.lookup(page).unwrap().is_none()));
-        assert!(a.iter().all(|page| index.lookup(page).unwrap().is_some()));
-        assert_accounting(&index);
-    }
-
-    #[test]
-    fn index_full_reclaim_work_is_bounded_with_many_resident_caches() {
-        let env = racer_io::Env::host();
-        const PHANTOMS: usize = 3000;
-        let index = index(&env, 32, &[("a", 1), ("z", 1)]);
-        let clock = SegmentClock::new(index.clone(), segments(16), 1);
-        let segments = clock.segments.clone();
-        // Many resident caches without index pages, each with weight 1, so
-        // "a" stays under share. Every tenth one is over share.
-        let mut definitions = vec![definition("a", 60000), definition("z", 0)];
-        let phantom = |n: usize| CacheId(format!("phantom-{n}"));
-        definitions.extend((0..PHANTOMS).map(|n| CacheDefinition {
-            id: phantom(n),
-            ..definition("a", 1)
-        }));
-        let table = crate::priority::Weights::default();
-        table.update(&definitions);
-        let retention = index.retention();
-        retention.set_weights(table);
-        let _phantoms: Vec<_> = (0..PHANTOMS)
-            .map(|n| retention.indexed_payload(&phantom(n), if n % 10 == 0 { PAGE } else { 1 }))
-            .collect();
-        let z = fill_segment(&index, &clock, &segments, "z", 0);
-        let a: Vec<_> = (0..7)
-            .flat_map(|round| fill_segment(&index, &clock, &segments, "a", round))
-            .collect();
-        let (rebuilds, visits) = retention.pressure_counters();
-        clock.reclaim_entries().unwrap();
-        let (after_rebuilds, after_visits) = retention.pressure_counters();
-        // One scoring pass: at most one pressure-order rebuild and a constant
-        // number of candidates, independent of the number of caches.
-        assert!(
-            after_rebuilds - rebuilds <= 1,
-            "{rebuilds} -> {after_rebuilds}"
-        );
-        assert!(after_visits - visits <= 2, "{visits} -> {after_visits}");
-        assert!(z.iter().all(|page| index.lookup(page).unwrap().is_none()));
-        assert!(a.iter().all(|page| index.lookup(page).unwrap().is_some()));
-    }
-
-    #[test]
-    fn index_full_reclaim_follows_live_reweight() {
-        let env = racer_io::Env::host();
-        let index = index(&env, 8, &[("a", 900), ("b", 100)]);
-        let clock = SegmentClock::new(index.clone(), segments(4), 1);
-        let segments = clock.segments.clone();
-        let a = fill_segment(&index, &clock, &segments, "a", 0);
-        let b = fill_segment(&index, &clock, &segments, "b", 0);
-        index
-            .retention()
-            .weights()
-            .update(&[definition("a", 100), definition("b", 900)]);
-        clock.reclaim_entries().unwrap();
-        assert!(a.iter().all(|page| index.lookup(page).unwrap().is_none()));
-        assert!(b.iter().all(|page| index.lookup(page).unwrap().is_some()));
-    }
-
-    #[test]
-    fn priority_zero_keeps_idle_space_but_goes_first_under_pressure() {
-        let env = racer_io::Env::host();
-        let index = index(&env, 16, &[("a", 1000), ("z", 0)]);
-        let clock = SegmentClock::new(index.clone(), segments(8), 1);
-        let segments = clock.segments.clone();
-        for round in 0..3 {
-            fill_segment(&index, &clock, &segments, "z", round);
-        }
-        // Idle capacity: priority 0 data is still cached.
-        assert_eq!(
-            index.retention().cache_payload_bytes(&cache("z")),
-            12 * PAGE
-        );
-        for page in fill_segment(&index, &clock, &segments, "a", 0) {
-            for _ in 0..8 {
-                index.touch(&page);
-            }
-        }
-        for round in 1..4 {
-            fill_segment(&index, &clock, &segments, "a", round);
-            assert_accounting(&index);
-        }
-        assert_eq!(index.retention().cache_payload_bytes(&cache("z")), 0);
-        assert_eq!(
-            index.retention().cache_payload_bytes(&cache("a")),
-            16 * PAGE
-        );
-    }
-
-    #[test]
-    fn simulated_churn_converges_to_priority_ratio_and_follows_live_change() {
-        let env = racer_io::Env::host();
-        let clock = |index: &Rc<Index>| SegmentClock::new(index.clone(), segments(32), 1);
-        let index = index(&env, 100, &[("a", 900), ("b", 100)]);
-        let eviction = clock(&index);
-        let (a, b) = churn(&index, &eviction, 100, 0);
-        assert_eq!(a + b, 100);
-        assert!((6 * b..=14 * b).contains(&a), "{a}:{b}");
-        // Live change: the ratio moves toward the new weights without restart.
-        index
-            .retention()
-            .weights()
-            .update(&[definition("a", 100), definition("b", 900)]);
-        let (a, b) = churn(&index, &eviction, 100, 100);
-        assert!((6 * a..=14 * a).contains(&b), "{a}:{b}");
-        let even = self::index(&env, 100, &[("a", 500), ("b", 500)]);
-        let eviction = clock(&even);
-        let (a, b) = churn(&even, &eviction, 100, 0);
-        assert!(a.abs_diff(b) <= 8, "{a}:{b}");
     }
 }

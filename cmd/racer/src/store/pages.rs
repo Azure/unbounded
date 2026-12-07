@@ -182,6 +182,19 @@ impl Pages {
         self.page_size
     }
 
+    /// Stored record bytes of every live cache.
+    pub fn cache_bytes(&self) -> Vec<(CacheId, u64)> {
+        let Some(inner) = self.inner.as_ref() else {
+            return Vec::new();
+        };
+        let disk = inner.disk.borrow();
+        inner
+            .caches
+            .iter()
+            .map(|(cache, key)| (cache.clone(), disk.cache_bytes(key.idx())))
+            .collect()
+    }
+
     /// Stored pages, excluding in-flight reservations.
     pub fn len(&self) -> usize {
         self.stored
@@ -615,19 +628,15 @@ impl Pages {
         (token.saturating_add(out.len() as u64).max(1), out)
     }
 
-    /// Run the scored segment clock ([`DiskIndex::reclaim_scored`]) until
-    /// `budget.free_reserve` segments are free or the budget is spent. A
-    /// segment's score sums `value` over its newest `scan` pages and charges
-    /// `unseen` for each page beyond; the lowest score is evicted first. A
-    /// segment with a write in flight is never evicted. `evicted` sees each
-    /// removed page before it is forgotten.
+    /// Run the segment clock ([`DiskIndex::reclaim`]) until
+    /// `budget.free_reserve` segments are free or the budget is spent. The
+    /// coldest visited segment is evicted first. A segment with a write in
+    /// flight is never evicted. `evicted` sees each removed page before it is
+    /// forgotten.
     pub fn reclaim(
         &mut self,
         segments: &Segments,
         budget: page_alloc::disk_index::ReclaimBudget,
-        scan: usize,
-        unseen: u64,
-        mut value: impl FnMut(&PageId, &VersionMetadata, u32) -> u64,
         mut evicted: impl FnMut(&PageId, &VersionMetadata),
     ) -> Result<()> {
         self.inner_mut()?;
@@ -640,24 +649,8 @@ impl Pages {
         let inner = inner.as_mut().expect("initialized page table");
         let mut disk = inner.disk.borrow_mut();
         disk.ensure_segments(segments.count())?;
-        let slots = &inner.slots;
         let mut removed = Vec::new();
-        let result = disk.reclaim_scored(
-            segments,
-            budget,
-            |disk, segment, heat| {
-                let count = disk.segment_usage(segment).0 as usize;
-                let known =
-                    disk.segment_entries(segment)
-                        .take(scan)
-                        .fold(0u64, |sum, (slot, _)| {
-                            let page = slots.key(slot).expect("interned page");
-                            sum.saturating_add(value(page, &versions[&page.version].0, heat))
-                        });
-                known.saturating_add((count.saturating_sub(scan) as u64).saturating_mul(unseen))
-            },
-            |slot, _| removed.push(slot),
-        );
+        let result = disk.reclaim(segments, budget, |slot, _| removed.push(slot));
         *stored -= removed.len();
         for slot in removed {
             let page = inner.slots.key(slot).expect("interned page");
@@ -692,31 +685,6 @@ impl Pages {
         self.inner
             .as_ref()
             .is_none_or(|inner| inner.disk.borrow().segment_usage(segment).0 == 0)
-    }
-
-    #[cfg(test)]
-    /// Sum a bounded prefix and conservatively charge the unseen suffix.
-    pub fn segment_score(
-        &self,
-        segment: SegmentId,
-        budget: usize,
-        unseen_value: u64,
-        mut score: impl FnMut(&PageId, &VersionMetadata, u32) -> u64,
-    ) -> u64 {
-        let Some(inner) = self.inner.as_ref() else {
-            return 0;
-        };
-        let disk = inner.disk.borrow();
-        let heat = disk.segment_heat(segment);
-        let count = disk.segment_usage(segment).0 as usize;
-        let known = disk
-            .segment_entries(segment)
-            .take(budget)
-            .fold(0u64, |sum, (slot, _)| {
-                let page = inner.slots.key(slot).expect("interned page");
-                sum.saturating_add(score(page, &self.versions[&page.version].0, heat))
-            });
-        known.saturating_add((count.saturating_sub(budget) as u64).saturating_mul(unseen_value))
     }
 
     #[cfg(test)]

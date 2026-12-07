@@ -5268,61 +5268,6 @@ fn zero_copy_write_failure_releases_charges_and_does_not_publish() {
     }
 }
 
-const OTHER_CACHE: &str = "44444444-4444-4444-8444-444444444444";
-
-/// Fixture cache at priority 1 next to `OTHER_CACHE` at 1000, with one
-/// indexed page so the fixture cache is over its share.
-fn over_share_fixture(env: &racer_io::Env) -> (Fixture, CacheId, CacheId) {
-    let over = CacheId(crate::test_support::security::CACHE.into());
-    let under = CacheId(OTHER_CACHE.into());
-    let f = Fixture::assemble(
-        env,
-        Directory::new(),
-        crate::test_support::availability_for(env, vec![over.clone(), under.clone()]),
-    );
-    let _ = futures::executor::block_on(f.store.open()).unwrap();
-    let definition = |id: &CacheId, priority| racer_wire::control::CacheDefinition {
-        id: id.clone(),
-        name: id.0.clone(),
-        client_socket: "/c".into(),
-        origin_socket: "/o".into(),
-        priority,
-        mode: racer_wire::control::CacheMode::Cached,
-        origin: None,
-    };
-    f.store
-        .writer
-        .retention()
-        .weights()
-        .update(&[definition(&over, 1), definition(&under, 1000)]);
-    let resident = f.copy_in(over.clone(), 200, crate::model::PAGE_BYTES as usize);
-    f.store
-        .writer
-        .index()
-        .publish(
-            resident.ciphertext.envelope().page.clone(),
-            catalog::IndexedPage {
-                page_size: racer_wire::object::PageSize::DEFAULT,
-                metadata: crate::model::VersionMetadata {
-                    content_type: None,
-                    version: resident.metadata.version.clone(),
-                    length: resident.metadata.length,
-                },
-                key_id: resident.ciphertext.envelope().key_id,
-                location: RecordLocation {
-                    segment: SegmentId(0),
-                    generation: Generation(1),
-                    extent: page_alloc::Extent::new(0, 512).unwrap(),
-                },
-            },
-        )
-        .unwrap();
-    let capacity = f.store.writer.index().disk_capacity();
-    assert!(f.store.writer.retention().over_share(&over, capacity));
-    assert!(!f.store.writer.retention().over_share(&under, capacity));
-    (f, over, under)
-}
-
 #[test]
 fn full_queue_refuses_new_pages_without_displacing_queued_writes() {
     let env = racer_io::Env::host();
@@ -5365,21 +5310,6 @@ fn write_order_and_ciphertext_reclaim_are_first_in_first_out() {
     assert!(f.store.writer.index().lookup(&ids[2]).unwrap().is_none());
 }
 
-#[test]
-fn optional_admission_pressure_requires_over_share_and_reserved_free_segments() {
-    let env = racer_io::Env::host();
-    let (f, over, under) = over_share_fixture(&env);
-    let writer = &f.store.writer;
-    assert!(f.segments.free_count() > 1);
-    assert!(!writer.over_share_under_pressure(&over));
-    let _filled = f.segments.append(512).unwrap();
-    while f.segments.free_count() > 1 {
-        drop(f.segments.append(32 * 1024 * 1024).unwrap());
-    }
-    assert!(writer.over_share_under_pressure(&over));
-    assert!(!writer.over_share_under_pressure(&under));
-}
-
 fn cache_definition(id: &str, name: &str) -> racer_wire::control::CacheDefinition {
     racer_wire::control::CacheDefinition {
         id: CacheId(id.into()),
@@ -5392,16 +5322,12 @@ fn cache_definition(id: &str, name: &str) -> racer_wire::control::CacheDefinitio
     }
 }
 
-fn cache_disk(id: &str, resident: u64, share: u64) -> crate::retention::CacheDisk {
-    crate::retention::CacheDisk {
-        cache: CacheId(id.into()),
-        resident_bytes: resident,
-        share_bytes: share,
-    }
+fn cache_disk(id: &str, resident: u64) -> (CacheId, u64) {
+    (CacheId(id.into()), resident)
 }
 
 #[test]
-fn cache_disk_samples_label_by_name_and_drop_unpublished_caches() {
+fn cache_disk_samples_follow_published_caches_and_drop_unpublished_usage() {
     let caches = [
         cache_definition("uid-b", "logs"),
         cache_definition("uid-a", "models"),
@@ -5410,30 +5336,31 @@ fn cache_disk_samples_label_by_name_and_drop_unpublished_caches() {
     let samples = super::cache_disk_samples(
         &caches,
         vec![
-            cache_disk("uid-a", 900, 800),
-            cache_disk("uid-b", 50, 200),
-            cache_disk("uid-c", 0, 300),
-            cache_disk("uid-removed", 70, 0),
+            cache_disk("uid-a", 900),
+            cache_disk("uid-b", 50),
+            cache_disk("uid-removed", 70),
         ],
     );
     let got: Vec<_> = samples
         .iter()
-        .map(|s| (s.cache.to_string(), s.resident, s.share))
+        .map(|s| (s.cache.to_string(), s.resident))
         .collect();
     assert_eq!(
         got,
         vec![
-            ("models".to_string(), 900, 800),
-            ("logs".to_string(), 50, 200),
-            ("empty".to_string(), 0, 300),
+            ("logs".to_string(), 50),
+            ("models".to_string(), 900),
+            ("empty".to_string(), 0),
         ]
     );
 }
 
 #[test]
 fn cache_disk_samples_handle_empty_inputs() {
-    assert!(super::cache_disk_samples(&[], vec![cache_disk("uid-a", 1, 2)]).is_empty());
-    assert!(super::cache_disk_samples(&[cache_definition("uid-a", "a")], vec![]).is_empty());
+    assert!(super::cache_disk_samples(&[], vec![cache_disk("uid-a", 1)]).is_empty());
+    let empty = super::cache_disk_samples(&[cache_definition("uid-a", "a")], vec![]);
+    assert_eq!(empty.len(), 1);
+    assert_eq!(empty[0].resident, 0);
 }
 
 #[test]
@@ -5448,11 +5375,11 @@ fn cache_disk_samples_scale_to_large_catalogs() {
         .collect();
     let usage: Vec<_> = (0..CACHES)
         .rev()
-        .map(|i| cache_disk(&format!("uid-{i:05}"), i as u64, 1))
+        .map(|i| cache_disk(&format!("uid-{i:05}"), i as u64))
         .collect();
     let samples = super::cache_disk_samples(&caches, usage);
     assert_eq!(samples.len(), CACHES);
-    for (sample, i) in samples.iter().zip((0..CACHES).rev()) {
+    for (sample, i) in samples.iter().zip(0..CACHES) {
         assert_eq!(&*sample.cache, format!("cache-{i}"));
         assert_eq!(sample.resident, i as u64);
     }

@@ -1879,7 +1879,6 @@ mod tests {
                         qualified: u64::MAX,
                         persistence_attempts: u64::MAX,
                         persistence_accepted: u64::MAX,
-                        share_rejected: u64::MAX,
                         filter_set_bits: usize::MAX,
                         filter_bits: usize::MAX,
                         pending_payload_bytes: u64::MAX,
@@ -1935,7 +1934,6 @@ mod tests {
                 .map(|index| crate::telemetry::CacheDiskUsage {
                     cache: format!("{index:04}{}", "a".repeat(249)).into(),
                     resident: u64::MAX,
-                    share: u64::MAX,
                 })
                 .collect();
             for metrics in &workers {
@@ -1943,7 +1941,7 @@ mod tests {
             }
             let text = diagnostic_text(&env, &telemetry, "/metrics");
             assert!(text.contains(&format!(
-                "racer_cache_disk_share_bytes{{cache=\"{:04}{}\"}}",
+                "racer_cache_disk_resident_bytes{{cache=\"{:04}{}\"}}",
                 max_caches - 1,
                 "a".repeat(249)
             )));
@@ -1989,7 +1987,6 @@ mod tests {
                 .map(|index| crate::telemetry::CacheDiskUsage {
                     cache: format!("{index:05}{}", "b".repeat(248)).into(),
                     resident: u64::MAX,
-                    share: u64::MAX,
                 })
                 .collect();
             workers[0].observe_cache_disks(caches);

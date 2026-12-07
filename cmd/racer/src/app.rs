@@ -1815,10 +1815,6 @@ impl WorkerApplication {
             config.admission_mode == crate::config::AdmissionMode::SecondSight,
             runtime.reactor.ctx().clock.clone(),
         )?));
-        // Disk shares use the same priority table as memory flow control.
-        writer
-            .retention()
-            .set_weights(runtime.admission.policy().weights().clone());
         metrics.observe_retention(writer.retention().snapshot());
         Ok(Store {
             reader,

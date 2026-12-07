@@ -160,11 +160,10 @@ fn write_pools(
 }
 
 #[derive(Clone)]
-/// One worker's indexed payload and fair disk share for a published cache.
+/// One worker's stored record bytes for a published cache.
 pub(crate) struct CacheDiskUsage {
     pub cache: Arc<str>,
     pub resident: u64,
-    pub share: u64,
 }
 
 #[derive(Clone)]
@@ -186,7 +185,7 @@ fn write_disk_label(out: &mut impl Write, disk: &str) -> std::fmt::Result {
     }
     Ok(())
 }
-pub(super) const RETENTION_METRICS: [(&str, &str); 9] = [
+pub(super) const RETENTION_METRICS: [(&str, &str); 8] = [
     ("racer_retention_observations_total", "counter"),
     ("racer_retention_qualified_total", "counter"),
     ("racer_retention_persistence_attempts_total", "counter"),
@@ -195,12 +194,8 @@ pub(super) const RETENTION_METRICS: [(&str, &str); 9] = [
     ("racer_retention_filter_bits", "gauge"),
     ("racer_disk_pending_payload_bytes", "gauge"),
     ("racer_disk_indexed_payload_bytes", "gauge"),
-    ("racer_retention_share_rejected_total", "counter"),
 ];
-const CACHE_DISK_METRICS: [&str; 2] = [
-    "racer_cache_disk_resident_bytes",
-    "racer_cache_disk_share_bytes",
-];
+const CACHE_DISK_METRIC: &str = "racer_cache_disk_resident_bytes";
 const DISK_CLASS_METRICS: [&str; 5] = [
     "racer_disk_class_publications_total",
     "racer_disk_class_published_payload_bytes_total",
@@ -630,28 +625,22 @@ impl Metrics {
     }
 
     /// Per-cache disk totals across workers, sorted by cache name.
-    fn cache_disk_totals(&self) -> Vec<(Arc<str>, u64, u64)> {
-        let mut totals = std::collections::BTreeMap::<Arc<str>, (u64, u64)>::new();
+    fn cache_disk_totals(&self) -> Vec<(Arc<str>, u64)> {
+        let mut totals = std::collections::BTreeMap::<Arc<str>, u64>::new();
         for shard in self.cache_disks.snapshots() {
             for sample in shard {
                 let total = totals.entry(sample.cache).or_default();
-                total.0 = total.0.saturating_add(sample.resident);
-                total.1 = total.1.saturating_add(sample.share);
+                *total = total.saturating_add(sample.resident);
             }
         }
-        totals
-            .into_iter()
-            .map(|(cache, (resident, share))| (cache, resident, share))
-            .collect()
+        totals.into_iter().collect()
     }
 
     #[cfg(test)]
     fn write_cache_disks(&self, out: &mut impl Write) -> std::fmt::Result {
         let totals = self.cache_disk_totals();
         if !totals.is_empty() {
-            for metric in CACHE_DISK_METRICS {
-                writeln!(out, "# TYPE {metric} gauge")?;
-            }
+            writeln!(out, "# TYPE {CACHE_DISK_METRIC} gauge")?;
         }
         totals
             .iter()
@@ -660,14 +649,11 @@ impl Metrics {
 
     fn write_cache_disk(
         out: &mut impl Write,
-        (cache, resident, share): &(Arc<str>, u64, u64),
+        (cache, resident): &(Arc<str>, u64),
     ) -> std::fmt::Result {
-        for (metric, value) in CACHE_DISK_METRICS.into_iter().zip([*resident, *share]) {
-            write!(out, "{metric}{{cache=\"")?;
-            write_disk_label(out, cache)?;
-            writeln!(out, "\"}} {value}")?;
-        }
-        Ok(())
+        write!(out, "{CACHE_DISK_METRIC}{{cache=\"")?;
+        write_disk_label(out, cache)?;
+        writeln!(out, "\"}} {resident}")
     }
 
     /// Sample on the owning worker's health tick, never on a request hot path.
@@ -689,7 +675,6 @@ impl Metrics {
                 snapshot.filter_bits as u64,
                 snapshot.pending_payload_bytes,
                 snapshot.indexed_payload_bytes,
-                snapshot.share_rejected,
             ]) {
                 *total = total.saturating_add(value);
             }
@@ -1059,7 +1044,7 @@ pub(crate) struct Exposition<'a> {
     metrics: &'a Metrics,
     stage: usize,
     /// Per-cache totals, captured once when the cache section starts.
-    caches: Option<Vec<(Arc<str>, u64, u64)>>,
+    caches: Option<Vec<(Arc<str>, u64)>>,
 }
 
 impl Exposition<'_> {
@@ -1091,9 +1076,7 @@ impl Exposition<'_> {
                 let cache = stage - Self::HEAD;
                 if cache == 0 {
                     if !caches.is_empty() {
-                        for metric in CACHE_DISK_METRICS {
-                            writeln!(out, "# TYPE {metric} gauge")?;
-                        }
+                        writeln!(out, "# TYPE {CACHE_DISK_METRIC} gauge")?;
                     }
                 } else if let Some(item) = caches.get(cache - 1) {
                     Metrics::write_cache_disk(out, item)?;
@@ -1190,26 +1173,24 @@ mod retention_metric_tests {
         let mut output = String::new();
         workers[0].write_cache_disks(&mut output).unwrap();
         assert!(output.is_empty());
-        let sample = |cache: &str, resident, share| CacheDiskUsage {
+        let sample = |cache: &str, resident| CacheDiskUsage {
             cache: cache.into(),
             resident,
-            share,
         };
-        workers[0].observe_cache_disks(vec![sample("models", 900, 800), sample("logs", 50, 200)]);
-        workers[1].observe_cache_disks(vec![sample("models", 100, 800), sample("x\"\n", 1, 2)]);
+        workers[0].observe_cache_disks(vec![sample("models", 900), sample("logs", 50)]);
+        workers[1].observe_cache_disks(vec![sample("models", 100), sample("x\"\n", 1)]);
         workers[1].write_prometheus(&mut output).unwrap();
         assert!(output.contains("# TYPE racer_cache_disk_resident_bytes gauge\n"));
-        assert!(output.contains("# TYPE racer_cache_disk_share_bytes gauge\n"));
+        assert!(!output.contains("racer_cache_disk_share_bytes"));
         assert!(output.contains("racer_cache_disk_resident_bytes{cache=\"models\"} 1000\n"));
-        assert!(output.contains("racer_cache_disk_share_bytes{cache=\"models\"} 1600\n"));
         assert!(output.contains("racer_cache_disk_resident_bytes{cache=\"logs\"} 50\n"));
-        assert!(output.contains("racer_cache_disk_share_bytes{cache=\"x\\\"\\n\"} 2\n"));
-        workers[0].observe_cache_disks(vec![sample("models", 0, 1000)]);
+        assert!(output.contains("racer_cache_disk_resident_bytes{cache=\"x\\\"\\n\"} 1\n"));
+        workers[0].observe_cache_disks(vec![sample("models", 0)]);
         workers[1].observe_cache_disks(vec![]);
         output.clear();
         workers[0].write_cache_disks(&mut output).unwrap();
         assert!(!output.contains("logs"));
-        assert!(output.contains("racer_cache_disk_share_bytes{cache=\"models\"} 1000\n"));
+        assert!(output.contains("racer_cache_disk_resident_bytes{cache=\"models\"} 0\n"));
     }
 
     #[test]
