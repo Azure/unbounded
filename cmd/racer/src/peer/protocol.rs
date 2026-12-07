@@ -99,12 +99,7 @@ impl Signatures {
         Self {
             keys: keys.clone(),
             certificates: certificates.clone(),
-            inner: Rc::new(peer_wire::Signatures::new(
-                keys,
-                certificates,
-                Rc::new(RequestMac),
-                ctx,
-            )),
+            inner: Rc::new(peer_wire::Signatures::new(keys, certificates, ctx)),
         }
     }
     pub fn node(&self) -> &NodeId {
@@ -144,49 +139,6 @@ impl Signatures {
             .map_err(Into::into)
     }
 }
-/// Racer credential key selection remains outside the wire mechanism.
-struct RequestMac;
-
-impl peer_wire::RequestMac for RequestMac {
-    fn sign(&self, keys: &Keyring, head: &mut MessageHead) -> peer_wire::Result<()> {
-        use peer_wire::{field, mac_base, push_binary};
-        if head.unique("racer-kind")? == Some(b"request".as_slice()) {
-            let cache = CacheId(field(head, "racer-cache")?);
-            let key = keys.active(
-                &cache,
-                racer_crypto::identity::KeyPurpose::OriginCredentials,
-            )?;
-            push_binary(head, "racer-mac-key", &key.id().0);
-            let mut tag = [0; 32];
-            key.request_mac(&cache, &mac_base(head)?, &mut tag)?;
-            push_binary(head, "racer-request-mac", &tag);
-        }
-        Ok(())
-    }
-
-    fn verify(&self, keys: &Keyring, head: &MessageHead) -> peer_wire::Result<()> {
-        use peer_wire::{Error, decode_binary, field, mac_base};
-        if head.unique("racer-kind")? == Some(b"request".as_slice()) {
-            let cache = CacheId(field(head, "racer-cache")?);
-            let id = decode_binary(field(head, "racer-mac-key")?.as_bytes())?
-                .try_into()
-                .map_err(|_| Error::Unauthorized)?;
-            let key = keys.lease(
-                Some(&cache),
-                KeyId(id),
-                racer_crypto::identity::KeyPurpose::OriginCredentials,
-            )?;
-            key.verify_request_mac(
-                &cache,
-                key.id(),
-                &mac_base(head)?,
-                &decode_binary(field(head, "racer-request-mac")?.as_bytes())?,
-            )?;
-        }
-        Ok(())
-    }
-}
-
 impl From<peer_wire::Error> for Error {
     fn from(error: peer_wire::Error) -> Self {
         match error {
@@ -2374,7 +2326,7 @@ pub(crate) mod tests {
     mod signature_tests {
         use super::*;
         use crate::test_support::security::clone_head;
-        use crate::test_support::security::mac_test_keys;
+
         use crate::test_support::security::network;
         use crate::test_support::security::node;
         use std::time::SystemTime;
@@ -2409,6 +2361,37 @@ pub(crate) mod tests {
             push(&mut head, "signature-input", format!("racer={input}"));
             push(&mut head, "signature", "racer=:fixture:");
             head
+        }
+        /// Peer requests carry no cache-key MAC: a signed request verifies on
+        /// its node certificate alone, also after every cache key is retired.
+        #[test]
+        fn requests_carry_no_cache_key_mac() {
+            use racer_wire::control::*;
+            let env = racer_io::Env::host();
+            let network = network(&env, 2);
+            let mut request = head(1);
+            request
+                .headers
+                .iter_mut()
+                .find(|h| h.name == "racer-kind")
+                .unwrap()
+                .value = b"request".to_vec();
+            push(&mut request, "racer-cache", node(88).0);
+            let signed = network[0].sign(request).unwrap();
+            for name in ["racer-request-mac", "racer-mac-key"] {
+                assert!(signed.head.unique(name).unwrap().is_none(), "{name}");
+            }
+            network[1]
+                .keys
+                .install(KeyringBundle {
+                    schema_version: racer_wire::control::KEYRING_SCHEMA_VERSION,
+                    cluster: network[1].keys.cluster().clone(),
+                    generation: BundleGeneration(2),
+                    peer_trust_roots: (*network[1].keys.peer_trust_roots().unwrap()).clone(),
+                    cache_keys: vec![],
+                })
+                .unwrap();
+            assert!(network[1].verify_proof(signed).is_ok());
         }
         #[test]
         fn signature_base_preserves_order_case_and_rejects_invalid_components() {
@@ -2504,65 +2487,6 @@ pub(crate) mod tests {
                     }
                 }
             }
-        }
-        #[test]
-        fn request_mac_rotates_and_rejects_missing_retired_or_mutated_tags() {
-            use racer_wire::control::*;
-            let env = racer_io::Env::host();
-            let network = network(&env, 2);
-            let make = || {
-                let mut request = head(1);
-                request
-                    .headers
-                    .iter_mut()
-                    .find(|h| h.name == "racer-kind")
-                    .unwrap()
-                    .value = b"request".to_vec();
-                push(&mut request, "racer-cache", node(88).0);
-                request
-            };
-            let old = network[0].sign(make()).unwrap();
-            assert!(network[1].verify_proof(clone_head(&old)).is_ok());
-            let mut tampered = clone_head(&old);
-            tampered
-                .head
-                .headers
-                .iter_mut()
-                .find(|h| h.name == "racer-request-mac")
-                .unwrap()
-                .value[0] ^= 1;
-            assert!(network[1].verify_proof(tampered).is_err());
-            let mut missing = clone_head(&old);
-            missing
-                .head
-                .headers
-                .retain(|h| h.name != "racer-request-mac");
-            assert!(network[1].verify_proof(missing).is_err());
-            for signer in &network {
-                let mut keys = mac_test_keys();
-                for key in &mut keys {
-                    key.key.id.0[4..12].copy_from_slice(&2u64.to_be_bytes());
-                    let (reference, state, mut material) = key.clone().into_installation();
-                    material[0] ^= 1;
-                    *key = racer_wire::control::CacheEncryptionKey::new(reference, state, material);
-                }
-                signer
-                    .keys
-                    .install(KeyringBundle {
-                        schema_version: racer_wire::control::KEYRING_SCHEMA_VERSION,
-                        cluster: signer.keys.cluster().clone(),
-                        generation: BundleGeneration(2),
-                        peer_trust_roots: (*signer.keys.peer_trust_roots().unwrap()).clone(),
-                        cache_keys: keys,
-                    })
-                    .unwrap();
-            }
-            assert!(
-                network[1].verify_proof(clone_head(&old)).is_err(),
-                "removed epoch closes new admission"
-            );
-            let current = network[0].sign(make()).unwrap();
-            assert!(network[1].verify_proof(current).is_ok());
         }
         #[test]
         pub(crate) fn malformed_fields_unknown_algorithm_and_historical_expiry() {

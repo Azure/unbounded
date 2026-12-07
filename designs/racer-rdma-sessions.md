@@ -164,13 +164,49 @@ compatibility with v1.
   - A proof head is at most 32 KiB. The largest request proof, with 8 KiB
     of metadata, 8 KiB plus a tag of sealed authorization, and 256 prefetch
     pages, is over 22 KiB.
-  - `MAX_ENVELOPE_HEAD` covers nine proofs, the ten chains one message can
-    attach, and 16 KiB of outer fields. That is about 615 KiB, down from
-    1.125 MiB in v1.
+  - `MAX_ENVELOPE_HEAD` covers one proof, the two chains one message can
+    attach, and 16 KiB of outer fields: about 103 KiB. Peer wire version 4
+    carries direct exchanges only, so an envelope has no hop proofs.
   - `MIN_REQUEST_CONTEXT_BYTES` is eight times `MAX_ENVELOPE_HEAD`.
 - The crypto layer still caches chain validation, keyed by fingerprint. That
   cache is only an optimization. The session cache is the authority for
   which chain a fingerprint names.
+
+## Peer request authentication (peer wire 4)
+
+A peer request is authenticated by its Ed25519 proof, signed with the
+requester's node certificate, and by the session that carries it. It no longer
+carries a cache-key MAC (`racer-mac-key`, `racer-request-mac`). The MAC was an
+HMAC under a key derived from the cache's origin-credentials key, and it only
+proved that the requester held the cluster keyring. Every enrolled node holds
+the same keyring bundle: the control plane builds one bundle per generation and
+serves it to any node that presents a valid certificate or bearer token, with no
+per-cache or per-pool filtering. So the MAC added no authorization that the
+certificate does not.
+
+What is still checked for every request:
+
+- the Ed25519 signature over the canonical head, by a certificate that chains to
+  the cluster's current peer trust roots, for this cluster and profile;
+- the signer is the session peer, and the signed receiver and route destination
+  are this node;
+- the timestamp is fresh (60 s window) and the session sequence admits the head
+  once;
+- the requester is a member of the signed membership version (its endpoint
+  resolves), so a node that left the cluster is refused even while its
+  certificate is valid;
+- the origin credentials (`Authorization`, `Metadata`) stay sealed under the
+  cache key, so only a keyring holder can open them.
+
+What is lost:
+
+- Retiring a cache's origin-credentials key no longer invalidates outstanding
+  or retained requests for that cache. A retained subscription now stays valid
+  until its signed deadline, or until the trust roots rotate, instead of ending
+  at key retirement.
+- A node whose certificate is still valid but which has not installed the
+  current keyring can issue peer requests. It still cannot open sealed
+  credentials, and it must be a current member.
 
 ## Link table and state machine
 

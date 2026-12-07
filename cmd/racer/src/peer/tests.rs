@@ -1750,8 +1750,7 @@ mod subscriptions {
     use crate::topology::Paths;
     use flow_control::subscriptions::Interval;
     use racer_core::subscriptions::Demand;
-    use racer_wire::control::BundleGeneration;
-    use racer_wire::control::KeyringBundle;
+
     use std::cell::Cell;
     use std::task::Context;
     use std::task::Poll;
@@ -2556,41 +2555,6 @@ mod subscriptions {
         assert_eq!(grant.page.number.0, 8);
         assert_eq!(ciphertext.bytes(), &[3; 19]);
         assert_eq!(grant.remaining_page_budget, 1);
-    }
-    #[test]
-    fn retained_subscription_cannot_complete_after_request_mac_key_retirement() {
-        let env = racer_io::Env::host();
-        let (signers, discovery) = identities(&env);
-        let sender = Forwarding::new(signers[0].clone());
-        let destination = Forwarding::new(signers[2].clone());
-        let admission = Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(
-            crate::test_support::cluster::config(false).limits,
-        )));
-        let (request, _) = sender
-            .sign_request(subscribe(&env, &admission, 1, 0, FetchMode::CopyOnly))
-            .unwrap();
-        let admitted = destination.verify_request(request).unwrap();
-        let keys = &discovery[2].0;
-        let mut replacement = crate::test_support::security::mac_test_key(CACHE);
-        for key in &mut replacement {
-            key.key.id.0[4..12].copy_from_slice(&2u64.to_be_bytes());
-            let (reference, state, mut material) = key.clone().into_installation();
-            material[0] ^= 1;
-            *key = racer_wire::control::CacheEncryptionKey::new(reference, state, material);
-        }
-        keys.install(KeyringBundle {
-            schema_version: racer_wire::control::KEYRING_SCHEMA_VERSION,
-            cluster: ClusterId(CLUSTER.into()),
-            generation: BundleGeneration(2),
-            peer_trust_roots: (*keys.peer_trust_roots().unwrap()).clone(),
-            cache_keys: replacement,
-        })
-        .unwrap();
-        assert!(
-            destination
-                .sign_response(admitted.binding(), PeerResponse::Miss)
-                .is_err()
-        );
     }
 }
 mod timing {

@@ -1061,43 +1061,6 @@ mod identity_workflows {
         assert_eq!(&out, b"abc");
     }
 
-    /// Request MAC derivation is domain-separated and enforces the credential epoch.
-    #[test]
-    fn request_mac_derives_internally_and_rejects_wrong_purpose_or_message() {
-        let (_, _, roots) = issued_with(|_| {});
-        let keys = keyring(roots);
-        let cache = CacheId(CACHE.into());
-        let page = keys.active(&cache, KeyPurpose::Page).unwrap();
-        let key = keys.active(&cache, KeyPurpose::OriginCredentials).unwrap();
-        let mut tag = [0; 32];
-        assert_eq!(
-            page.request_mac(&cache, b"message", &mut tag),
-            Err(Error::MissingKey)
-        );
-        assert_eq!(tag, [0; 32]);
-        key.request_mac(&cache, b"message", &mut tag).unwrap();
-        let mut domain = b"racer/request-mac/key/v1\0".to_vec();
-        domain.extend_from_slice(&(cache.0.len() as u32).to_be_bytes());
-        domain.extend_from_slice(cache.0.as_bytes());
-        domain.extend_from_slice(&key.id().0);
-        let derived = Zeroizing::new(racer_crypto::hmac_sha256(&[8; 32], &domain));
-        assert_eq!(tag, racer_crypto::hmac_sha256(&derived, b"message"));
-        key.verify_request_mac(&cache, key.id(), b"message", &tag)
-            .unwrap();
-        assert_eq!(
-            key.verify_request_mac(&cache, key.id(), b"changed", &tag),
-            Err(Error::Unauthorized)
-        );
-        assert_eq!(
-            key.verify_request_mac(&cache, page.id(), b"message", &tag),
-            Err(Error::MissingKey)
-        );
-        assert_eq!(
-            key.verify_request_mac(&cache, key.id(), b"message", &tag[..31]),
-            Err(Error::Unauthorized)
-        );
-    }
-
     /// Shuffled groups and prepared keys use the same ordering for all admission paths.
     #[test]
     fn shuffled_epoch_groups_preserve_exact_and_active_admission() {

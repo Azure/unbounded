@@ -17,17 +17,6 @@ pub(crate) fn node(n: usize) -> NodeId {
     NodeId(format!("{n:08x}-1111-4111-8111-111111111111"))
 }
 
-struct NoMac;
-impl RequestMac for NoMac {
-    fn sign(&self, _: &Keyring, _: &mut MessageHead) -> Result<()> {
-        Ok(())
-    }
-
-    fn verify(&self, _: &Keyring, _: &MessageHead) -> Result<()> {
-        Ok(())
-    }
-}
-
 /// Independent certificate network without application credential policy.
 /// Signing identities whose wall clocks and signatures read `ctx`.
 pub(crate) fn network(count: usize, ctx: &racer_io::WorkerCtx) -> Vec<Rc<Signatures>> {
@@ -62,12 +51,7 @@ pub(crate) fn network(count: usize, ctx: &racer_io::WorkerCtx) -> Vec<Rc<Signatu
             .unwrap();
             keys.install_signing_identity(Arc::new(identity)).unwrap();
             let certificates = Rc::new(Certificates::new(cluster.clone(), keys.clone()));
-            Rc::new(Signatures::new(
-                keys,
-                certificates,
-                Rc::new(NoMac),
-                ctx.clone(),
-            ))
+            Rc::new(Signatures::new(keys, certificates, ctx.clone()))
         })
         .collect()
 }
@@ -121,8 +105,6 @@ fn auth_field_recognizes_reserved_names_in_any_ascii_case() {
         "racer-direction",
         "racer-sequence",
         "racer-timestamp",
-        "racer-mac-key",
-        "racer-request-mac",
     ] {
         let mixed: String = name
             .chars()
@@ -643,51 +625,6 @@ fn request_builders_supply_host_for_strict_http_codec() {
 }
 
 #[test]
-fn credential_policy_runs_after_profile_checks_before_signature_verification() {
-    struct Reject(std::cell::Cell<usize>);
-
-    impl RequestMac for Reject {
-        fn sign(&self, _: &Keyring, _: &mut MessageHead) -> Result<()> {
-            Err(Error::Unavailable)
-        }
-
-        fn verify(&self, _: &Keyring, _: &MessageHead) -> Result<()> {
-            self.0.set(self.0.get() + 1);
-            Err(Error::Unavailable)
-        }
-    }
-
-    let n = network(2, &racer_io::WorkerCtx::host());
-    let policy = Rc::new(Reject(std::cell::Cell::new(0)));
-    let verifier = Signatures::new(
-        n[1].keys.clone(),
-        n[1].certificates.clone(),
-        policy.clone(),
-        racer_io::WorkerCtx::host(),
-    );
-    let mut signed = n[0].sign(head()).unwrap();
-    signed.signature[0] ^= 1;
-    assert!(matches!(
-        verifier.verify_historical(&signed),
-        Err(Error::Unavailable)
-    ));
-    assert_eq!(policy.0.get(), 1);
-    signed
-        .head
-        .headers
-        .iter_mut()
-        .find(|h| h.name == "racer-profile")
-        .unwrap()
-        .value = b"other-profile".to_vec();
-    assert!(matches!(
-        verifier.verify_historical(&signed),
-        Err(Error::Unauthorized)
-    ));
-    assert_eq!(policy.0.get(), 1);
-    assert!(matches!(verifier.sign(head()), Err(Error::Unavailable)));
-}
-
-#[test]
 fn rdma_link_request_and_response_roundtrip_and_reject_substitution() {
     use crate::link::{BINDING_FIELD, KIND, MAX_SETUP, RdmaLink, SETUP_FIELD, TARGET};
     let n = network(3, &racer_io::WorkerCtx::host());
@@ -951,29 +888,6 @@ mod legacy {
         base.extend_from_slice(format!("\"@signature-params\": {input}").as_bytes());
         Ok(base)
     }
-
-    pub(super) fn mac_base(head: &MessageHead) -> Result<Vec<u8>> {
-        fn append(out: &mut Vec<u8>, value: &[u8]) -> Result<()> {
-            let length = u32::try_from(value.len()).map_err(|_| Error::InvalidRequest)?;
-            out.extend_from_slice(&length.to_be_bytes());
-            out.extend_from_slice(value);
-            Ok(())
-        }
-        let mut out = b"racer/request-mac/message/v1\0".to_vec();
-        let start = match &head.start {
-            StartLine::Request { method, target } => format!("{method} {target}"),
-            _ => return Err(Error::Unauthorized),
-        };
-        append(&mut out, start.as_bytes())?;
-        for name in components(head)? {
-            if name.starts_with('@') || name == "racer-request-mac" {
-                continue;
-            }
-            append(&mut out, name.as_bytes())?;
-            append(&mut out, head.unique(&name)?.ok_or(Error::Unauthorized)?)?;
-        }
-        Ok(out)
-    }
 }
 
 fn copy(head: &MessageHead) -> MessageHead {
@@ -997,11 +911,10 @@ fn copy(head: &MessageHead) -> MessageHead {
 }
 
 #[test]
-fn signature_and_mac_bases_match_legacy_implementation_bytes() {
+fn signature_bases_match_legacy_implementation_bytes() {
     for response in [false, true] {
         for (fields, value_bytes) in [(0, 0), (1, 1), (8, 16), (40, 3)] {
             let mut head = canonical_fixture(response, fields, value_bytes);
-            push(&mut head, "Racer-Request-Mac", "racer=:abc:");
             head.headers.push(Header {
                 name: "X-Obs".into(),
                 value: vec![b'a', 0x80, b'z'],
@@ -1024,15 +937,10 @@ fn signature_and_mac_bases_match_legacy_implementation_bytes() {
                     signature_base(&head).unwrap(),
                     legacy::signature_base(&head).unwrap()
                 );
-                assert_eq!(mac_base(&head).is_ok(), legacy::mac_base(&head).is_ok());
-                if !response {
-                    assert_eq!(mac_base(&head).unwrap(), legacy::mac_base(&head).unwrap());
-                }
             }
             let mut dup = copy(&head);
             push(&mut dup, "x-obs", "again");
             assert!(signature_base(&dup).is_err() && legacy::signature_base(&dup).is_err());
-            assert!(mac_base(&dup).is_err() && legacy::mac_base(&dup).is_err());
         }
     }
 }

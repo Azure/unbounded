@@ -1626,41 +1626,6 @@ pub mod identity {
             .map_err(|_| Error::Unauthorized)
         }
 
-        /// Derive and use the request-only MAC key internally; never export it.
-        pub fn request_mac(
-            &self,
-            cache: &CacheId,
-            message: &[u8],
-            out: &mut [u8; 32],
-        ) -> Result<()> {
-            let material = self.bound_material(cache, self.id(), KeyPurpose::OriginCredentials)?;
-            let mut domain = b"racer/request-mac/key/v1\0".to_vec();
-            let length = u32::try_from(cache.0.len()).map_err(|_| Error::InvalidRequest)?;
-            domain.extend_from_slice(&length.to_be_bytes());
-            domain.extend_from_slice(cache.0.as_bytes());
-            domain.extend_from_slice(&self.id().0);
-            let derived = Zeroizing::new(crate::hmac_sha256(material, &domain));
-            *out = crate::hmac_sha256(&derived, message);
-            Ok(())
-        }
-
-        /// Authenticate a request MAC in constant time after checking its binding.
-        pub fn verify_request_mac(
-            &self,
-            cache: &CacheId,
-            id: KeyId,
-            message: &[u8],
-            tag: &[u8],
-        ) -> Result<()> {
-            self.bound_material(cache, id, KeyPurpose::OriginCredentials)?;
-            let mut expected = [0; 32];
-            self.request_mac(cache, message, &mut expected)?;
-            if !crate::ct_eq(&expected, tag) {
-                return Err(Error::Unauthorized);
-            }
-            Ok(())
-        }
-
         /// Return the immutable generation-bound key ID.
         pub fn id(&self) -> KeyId {
             self.entry.reference.id

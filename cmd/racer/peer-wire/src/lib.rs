@@ -119,22 +119,11 @@ impl http1::Opaque for Opaque {
 
 type Codec = http1::Codec<Opaque>;
 
-/// Application credential policy invoked at its original authentication boundary.
-pub trait RequestMac {
-    /// Add any request MAC fields before signature components are constructed.
-    fn sign(&self, keys: &Keyring, head: &mut MessageHead) -> Result<()>;
-
-    /// Check request credentials before certificate and signature verification.
-    fn verify(&self, keys: &Keyring, head: &MessageHead) -> Result<()>;
-}
-
-/// Retained HTTP provenance signed with caller-owned identities and MAC policy.
+/// Retained HTTP provenance signed with caller-owned identities.
 pub struct Signatures {
     keys: Rc<Keyring>,
 
     certificates: Rc<Certificates>,
-
-    request_mac: Rc<dyn RequestMac>,
 
     /// Worker clock and entropy for timestamps, deadlines, and challenges.
     ctx: racer_io::WorkerCtx,
@@ -188,17 +177,15 @@ pub struct ForwardedHead {
 }
 
 impl Signatures {
-    /// Bind worker-local identity owners and application credential policy.
+    /// Bind worker-local identity owners.
     pub fn new(
         keys: Rc<Keyring>,
         certificates: Rc<Certificates>,
-        request_mac: Rc<dyn RequestMac>,
         ctx: racer_io::WorkerCtx,
     ) -> Self {
         Self {
             keys,
             certificates,
-            request_mac,
             ctx,
             local: Default::default(),
         }
@@ -278,7 +265,6 @@ impl Signatures {
             "racer-timestamp",
             millis(self.ctx.clock.wall_now())?,
         );
-        self.request_mac.sign(&self.keys, &mut head)?;
         let input = signature_input(&head)?;
         push(&mut head, "signature-input", format!("racer={input}"));
         let signature = identity.sign(&signature_base(&head)?)?;
@@ -353,7 +339,6 @@ impl Signatures {
             return Err(Error::Unauthorized);
         }
         uuid(&self.keys.cluster().0)?;
-        self.request_mac.verify(&self.keys, head)?;
         let base = signature_base(head)?;
         if signature.len() != 64
             || field(head, "signature")? != format!("racer=:{}:", binary(signature))
@@ -403,41 +388,11 @@ pub fn is_auth_field(name: &str) -> bool {
         "racer-direction",
         "racer-sequence",
         "racer-timestamp",
-        "racer-mac-key",
-        "racer-request-mac",
     ]
     .iter()
     .any(|reserved| name.eq_ignore_ascii_case(reserved))
 }
 
-/// Canonical domain-separated request-MAC message, excluding the MAC itself.
-pub fn mac_base(head: &MessageHead) -> Result<Vec<u8>> {
-    fn append(out: &mut Vec<u8>, value: &[u8]) -> Result<()> {
-        let length = u32::try_from(value.len()).map_err(|_| Error::InvalidRequest)?;
-        out.extend_from_slice(&length.to_be_bytes());
-        out.extend_from_slice(value);
-        Ok(())
-    }
-    let StartLine::Request { method, target } = &head.start else {
-        return Err(Error::Unauthorized);
-    };
-    let components = Components::new(head)?;
-    let mut out = b"racer/request-mac/message/v1\0".to_vec();
-    let start_len =
-        u32::try_from(method.len() + 1 + target.len()).map_err(|_| Error::InvalidRequest)?;
-    out.extend_from_slice(&start_len.to_be_bytes());
-    out.extend_from_slice(method.as_bytes());
-    out.push(b' ');
-    out.extend_from_slice(target.as_bytes());
-    for (name, value) in &components.fields {
-        if name.starts_with('@') || name == "racer-request-mac" {
-            continue;
-        }
-        append(&mut out, name.as_bytes())?;
-        append(&mut out, value)?;
-    }
-    Ok(out)
-}
 /// Parse a canonical UUID node field.
 pub fn node_field(head: &MessageHead, name: &str) -> Result<NodeId> {
     let node = field(head, name)?;

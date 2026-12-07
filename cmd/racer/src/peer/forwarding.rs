@@ -1048,7 +1048,10 @@ mod tests {
             use crate::test_support::security::{ca, identities, mac_test_keys};
             use racer_wire::control::{BundleGeneration, ClusterId, KeyringBundle};
             let env = racer_io::Env::host();
-            for retire_roots in [false, true] {
+            // Peer requests carry no cache-key MAC, so only trust root
+            // rotation invalidates a submitted verification.
+            {
+                let retire_roots = true;
                 let identities = identities(
                     &env,
                     ClusterId(node(99).0),
@@ -1089,11 +1092,7 @@ mod tests {
                     })
                     .unwrap();
                 complete(&env, &client, &mut port);
-                let expected = if retire_roots {
-                    Error::Unauthorized
-                } else {
-                    Error::MissingKey
-                };
+                let expected = Error::Unauthorized;
                 assert!(
                     matches!(future.as_mut().poll(&mut cx), Poll::Ready(Err(error)) if error == expected)
                 );
@@ -1130,19 +1129,19 @@ mod tests {
                 .verify_response(copy_response(&response), &forged)
                 .is_err()
         );
-        let mut forged_mac = binding.clone();
-        let mut proof = clone_head(&forged_mac.original);
+        let mut forged_field = binding.clone();
+        let mut proof = clone_head(&forged_field.original);
         proof
             .head
             .headers
             .iter_mut()
-            .find(|h| h.name == "racer-request-mac")
+            .find(|h| h.name == "racer-attempt")
             .unwrap()
             .value[0] ^= 1;
-        forged_mac.original = Arc::new(proof);
+        forged_field.original = Arc::new(proof);
         assert!(
             sender
-                .verify_response(copy_response(&response), &forged_mac)
+                .verify_response(copy_response(&response), &forged_field)
                 .is_err()
         );
         let wall = env.ctx.clock.wall_now();
