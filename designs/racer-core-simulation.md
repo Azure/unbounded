@@ -46,7 +46,7 @@ and `sha2`.
 | `prefetch` | Prefetch priorities, owner peer-operation pages and result records, the owner fill budget (`OwnerBudget`), retry backoff |
 | `rng` | `SplitMix64`, the explicit deterministic RNG |
 | `liveness` | `Silence` (silent next hops and pings) and `Rank0Watch` (rank 0 owners that hang or fail) |
-| `route` | Route budget rules shared by app and wire (`forward`, `relay`, `search_budget`, `validate`), `decide_hop`, relay plans, exchange outcomes, and response validity rules |
+| `route` | Direct-route rules shared by app and wire (`validate`, `decide_hop`), failure tables, exchange outcomes, and response validity rules |
 | `subscriptions` | Sans-IO subscription scheduler |
 | `read` | Errors, worker map, peer responses, metadata refresh, serve and persist policy, range slots, candidate order and response classes |
 | `read::budget` | `AcquisitionBudget`, route link limits, hot page shedding (`shed_hot_page`) and helper fanout |
@@ -72,8 +72,6 @@ and `sha2`.
   `racer_core::read::serve::ServeDecision` (`src/peer/server.rs`).
 - Production uses the ping and copy offer caps (`MAX_PINGS_IN_FLIGHT`,
   `MAX_OFFERS_IN_FLIGHT` in `racer_core::liveness`).
-- The wire hop limit and the route budget share one constant: `peer-wire/src/lib.rs` sets
-  `MAX_HOPS = racer_wire::route::MAX_LINKS`.
 - `racer-authority` exposes pure rule functions in `authority/src/rules/` (seat
   lottery and renewal, primary contention and plan pass, seat admission, authorization). Wall
   time and entropy are inputs: `now_micro` takes a
@@ -107,11 +105,6 @@ feature), its fault model and invariants.
 is `dst/src/scenarios.rs`. `DST_SEEDS` takes a seed file path or a count of seeds per non-app
 scenario, and `DST_FILTER` selects scenarios by name.
 
-### Mesh v2 metrics
-
-Topology-only mesh measurements (peers per node, route links by transport, edges changed by
-churn, selector pools, failover rebuilds) are `topology/tests/mesh_scenarios.rs`.
-
 ## Determinism and replay
 
 - All time comes from simulated clocks and all randomness from a seed. World scenarios draw every
@@ -144,15 +137,15 @@ during large enrollments instead of falling back to full images.
 ### Hot page fanout
 
 An owner with more than `HOT_PAGE_QUEUE_BYTES` of queued egress for one page sheds further readers
-with `Overloaded`, and readers fetch from the page's helpers instead
+with `Overloaded`, and readers return to the page's other owners
 (`core/src/read/budget.rs`). The limit is in bytes so it means the same backlog for 1 MiB
-simulated pages and 16 MiB production pages. A page is sent by at most `REPLICAS` owners plus
-their mesh helpers.
+simulated pages and 16 MiB production pages. A page is sent by at most `REPLICAS` owners.
 
-### Route budget
+### Direct routes
 
-App and wire share one rule: a route carries at most 8 links (`racer_wire::route::MAX_LINKS`,
-also `MAX_ROUTE_LINKS` in `core/src/read/budget.rs`).
+Every exchange is one direct link inside a pool of at most 256 members. The read walk still meters
+link credits internally (`MAX_ROUTE_LINKS` in `core/src/read/budget.rs`), but no link budget is on
+the wire.
 
 ## Known limitations
 
@@ -160,8 +153,6 @@ These are bounded behaviors, not bugs, and are covered by tests or the invariant
 
 - Origin requests per page can exceed one when rank 0 changes, a copy is lost, or origin returns
   5xx and the client retries.
-- A relay-signed `Overloaded` on the route to rank 0 can give an owner above rank 0 origin
-  authority, allowing at most one overlapping origin request per such walk.
 - A helper probe spends its own grant (`walk::helper_grant`: `HELPER_ATTEMPTS`, `HELPER_LINKS`),
   never the walk's, once per walk, so a helper that fails still leaves the remaining owners
   funded. A page read that asks a helper may therefore send up to `HELPER_ATTEMPTS` attempts and

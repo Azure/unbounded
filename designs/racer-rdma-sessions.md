@@ -81,7 +81,7 @@ nonempty Site and at least one rail. Each node ranks its eligible mesh edges
 (256). An edge is an RDMA edge only when both ends took it. Each membership
 caches these peer sets, computed on first use per node. A hop that qualifies
 by Site and rail but is not an RDMA edge sends its page over HTTP. The node
-that receives the page body on that hop, the requester or a relay, counts
+that receives the page body on that hop counts
 `racer_rdma_fallback_overflow_total` once the body arrives in full. Misses,
 signed overloads, and failed exchanges deliver no body and do not count.
 
@@ -151,10 +151,9 @@ compatibility with v1.
   error. A retained request binding keeps its resolved chain so it can be
   verified again later.
 - The sender keeps a sent-set of fingerprints per session. A chain the peer
-  has not yet seen, for the outer signer or any proof signer (original or
-  hop), rides once in a signed `racer-chains` field on the outer head. A
-  relay therefore forwards the chains of signers that are new to its
-  outbound session.
+  has not yet seen, for the outer signer or the proof signer, rides once in a
+  signed `racer-chains` field on the outer head. Exchanges are direct, so the
+  proof signer is the session peer.
 - A chain counts as sent once the head is signed for sending, as the
   sequence number does. A send that fails after signing leaves the
   connection unusable, so it is never reused. A session that could overflow
@@ -277,8 +276,7 @@ abandoned when a request deadline expires.
 
 Direct sends hold a stable, immutable source until the NIC completes the
 write or the QP is successfully destroyed. Failed destruction keeps the source
-and registration alive. This also lets a relay send from a received page
-without an intermediate RDMA staging buffer.
+and registration alive.
 
 `CiphertextStorage::Registered` holds the completed receive buffer and its
 ciphertext admission charge. Decryption reads that storage directly, but
