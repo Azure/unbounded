@@ -1,9 +1,9 @@
 //! The cost table: how long every modeled operation takes.
 //!
-//! Values live in the checked-in `costs.toml` (crate root), so Full and Model
-//! fidelity price the same operation the same way and recalibration is a data
-//! change. The file documents the source of every constant. The format is a
-//! strict TOML subset parsed here by hand (no TOML crate is in the lockfile):
+//! Values live in the checked-in `costs.toml` (crate root), so every scenario
+//! prices the same operation the same way and recalibration is a data change.
+//! The file documents the source of every constant. The format is a strict
+//! TOML subset parsed here by hand (no TOML crate is in the lockfile):
 //! `[section]` headers, `key = <unsigned integer>` lines with optional `_`
 //! separators, and `#` comments. Unknown, duplicate or missing keys are errors.
 use crate::engine::{Nanos, SECONDS};
@@ -16,106 +16,27 @@ pub const COSTS_TOML: &str = include_str!("../costs.toml");
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[allow(missing_docs)]
 pub struct Costs {
-    pub crypto_seal_bytes_per_sec: u64,
-    pub crypto_open_bytes_per_sec: u64,
-    pub crypto_tag_check_bytes_per_sec: u64,
-    pub crypto_memcpy_bytes_per_sec: u64,
-    pub crypto_sign_ns: Nanos,
-    pub crypto_sign_hop_ns: Nanos,
-    pub crypto_sign_response_ns: Nanos,
-    pub crypto_verify_ns: Nanos,
-    pub crypto_verify_hop_ns: Nanos,
-    pub cpu_workers: u64,
-    pub cpu_request_ns: Nanos,
-    pub cpu_ranking_chunk_ns: Nanos,
-    pub cpu_path_expand_ns_per_node: Nanos,
-    pub cpu_control_handshake_ns: Nanos,
     pub nic_bytes_per_sec: u64,
-    pub nic_chunk_bytes: u64,
     pub disk_read_bytes_per_sec: u64,
     pub disk_write_bytes_per_sec: u64,
     pub disk_latency_ns: Nanos,
-    pub origin_caches: u64,
-    pub origin_concurrency: u64,
-    pub origin_bytes_per_sec: u64,
-    pub origin_latency_ns: Nanos,
-    pub origin_retry_ns: Nanos,
-    pub rtt_local_ns: Nanos,
-    pub rtt_remote_ns: Nanos,
-    pub rtt_jitter_ns: Nanos,
 }
 
 impl Costs {
-    /// Signing a peer request carrying `proofs` proofs (1 for the requester's own head).
-    pub fn sign_request(&self, proofs: usize) -> Nanos {
-        self.crypto_sign_ns + self.crypto_sign_hop_ns * proofs.saturating_sub(1) as Nanos
-    }
-
-    /// Verifying a peer head carrying `proofs` proofs.
-    pub fn verify(&self, proofs: usize) -> Nanos {
-        self.crypto_verify_ns + self.crypto_verify_hop_ns * proofs.saturating_sub(1) as Nanos
-    }
-
     /// Every `(section, key)` the table must contain.
     pub const KEYS: &[(&str, &str)] = &[
-        ("crypto", "seal_bytes_per_sec"),
-        ("crypto", "open_bytes_per_sec"),
-        ("crypto", "tag_check_bytes_per_sec"),
-        ("crypto", "memcpy_bytes_per_sec"),
-        ("crypto", "sign_ns"),
-        ("crypto", "sign_hop_ns"),
-        ("crypto", "sign_response_ns"),
-        ("crypto", "verify_ns"),
-        ("crypto", "verify_hop_ns"),
-        ("cpu", "workers"),
-        ("cpu", "request_ns"),
-        ("cpu", "ranking_chunk_ns"),
-        ("cpu", "path_expand_ns_per_node"),
-        ("cpu", "control_handshake_ns"),
         ("nic", "bytes_per_sec"),
-        ("nic", "chunk_bytes"),
         ("disk", "read_bytes_per_sec"),
         ("disk", "write_bytes_per_sec"),
         ("disk", "latency_ns"),
-        ("origin", "caches"),
-        ("origin", "concurrency"),
-        ("origin", "bytes_per_sec"),
-        ("origin", "latency_ns"),
-        ("origin", "retry_ns"),
-        ("rtt", "local_ns"),
-        ("rtt", "remote_ns"),
-        ("rtt", "jitter_ns"),
     ];
 
     fn slot(&mut self, section: &str, key: &str) -> Option<&mut u64> {
         Some(match (section, key) {
-            ("crypto", "seal_bytes_per_sec") => &mut self.crypto_seal_bytes_per_sec,
-            ("crypto", "open_bytes_per_sec") => &mut self.crypto_open_bytes_per_sec,
-            ("crypto", "tag_check_bytes_per_sec") => &mut self.crypto_tag_check_bytes_per_sec,
-            ("crypto", "memcpy_bytes_per_sec") => &mut self.crypto_memcpy_bytes_per_sec,
-            ("crypto", "sign_ns") => &mut self.crypto_sign_ns,
-            ("crypto", "sign_hop_ns") => &mut self.crypto_sign_hop_ns,
-            ("crypto", "sign_response_ns") => &mut self.crypto_sign_response_ns,
-            ("crypto", "verify_ns") => &mut self.crypto_verify_ns,
-            ("crypto", "verify_hop_ns") => &mut self.crypto_verify_hop_ns,
-            ("cpu", "workers") => &mut self.cpu_workers,
-            ("cpu", "request_ns") => &mut self.cpu_request_ns,
-            ("cpu", "ranking_chunk_ns") => &mut self.cpu_ranking_chunk_ns,
-            ("cpu", "path_expand_ns_per_node") => &mut self.cpu_path_expand_ns_per_node,
-            ("cpu", "control_handshake_ns") => &mut self.cpu_control_handshake_ns,
             ("nic", "bytes_per_sec") => &mut self.nic_bytes_per_sec,
-            ("nic", "chunk_bytes") => &mut self.nic_chunk_bytes,
             ("disk", "read_bytes_per_sec") => &mut self.disk_read_bytes_per_sec,
             ("disk", "write_bytes_per_sec") => &mut self.disk_write_bytes_per_sec,
             ("disk", "latency_ns") => &mut self.disk_latency_ns,
-            ("origin", "caches") => &mut self.origin_caches,
-            ("origin", "concurrency") => &mut self.origin_concurrency,
-            ("origin", "bytes_per_sec") => &mut self.origin_bytes_per_sec,
-            ("origin", "latency_ns") => &mut self.origin_latency_ns,
-            ("origin", "retry_ns") => &mut self.origin_retry_ns,
-            ("rtt", "local_ns") => &mut self.rtt_local_ns,
-            ("rtt", "remote_ns") => &mut self.rtt_remote_ns,
-            ("rtt", "jitter_ns") => &mut self.rtt_jitter_ns,
             _ => return None,
         })
     }
@@ -168,11 +89,6 @@ impl Costs {
         Self::parse(COSTS_TOML).expect("checked-in costs.toml parses")
     }
 
-    /// AEAD seal time for `bytes` on one core.
-    pub fn seal(&self, bytes: u64) -> Nanos {
-        service_ns(bytes, self.crypto_seal_bytes_per_sec)
-    }
-
     /// Simulated OS operation latency for `kind` (a racer-io operation name,
     /// see `racer_io::sim::OpDesc`) moving `bytes`. Disk operations pay the
     /// disk latency plus transfer time; sends pay NIC serialization; waits
@@ -187,11 +103,6 @@ impl Costs {
             "send" | "sendmsg" => service_ns(bytes, self.nic_bytes_per_sec),
             _ => 0,
         }
-    }
-
-    /// AEAD open time for `bytes` on one core.
-    pub fn open(&self, bytes: u64) -> Nanos {
-        service_ns(bytes, self.crypto_open_bytes_per_sec)
     }
 }
 
@@ -219,21 +130,6 @@ mod tests {
         for (s, k) in Costs::KEYS {
             assert!(*probe.slot(s, k).unwrap() > 0, "[{s}] {k} is zero");
         }
-        // 16 MiB at the measured ~3.57 GiB/s is about 4.4 ms.
-        let page = costs.seal(16 << 20);
-        assert!((4_300_000..4_500_000).contains(&page), "{page}");
-        assert!(costs.open(16 << 20) <= page);
-        assert_eq!(costs.cpu_workers, 2);
-    }
-
-    #[test]
-    fn peer_crypto_costs_match_checked_in_table() {
-        let costs = Costs::checked_in();
-        assert_eq!(costs.sign_request(1), 64_000);
-        assert_eq!(costs.sign_request(2), 76_000);
-        assert_eq!(costs.verify(1), 73_000);
-        assert_eq!(costs.verify(2), 160_000);
-        assert_eq!(costs.crypto_sign_response_ns, 114_000);
     }
 
     #[test]
@@ -241,14 +137,29 @@ mod tests {
         let good = COSTS_TOML;
         let cases = [
             (good.replace("[nic]", "[nic"), "unterminated"),
-            (good.replace("workers = 2", "workers = two"), "unsigned"),
-            (good.replace("workers = 2", "workers 2"), "key = value"),
-            (good.replace("workers = 2", "worker = 2"), "unknown"),
             (
-                good.replace("workers = 2", "workers = 2\nworkers = 3"),
+                good.replace("bytes_per_sec = 1_250_000_000", "bytes_per_sec = fast"),
+                "unsigned",
+            ),
+            (
+                good.replace("bytes_per_sec = 1_250_000_000", "bytes_per_sec 1"),
+                "key = value",
+            ),
+            (
+                good.replace("bytes_per_sec = 1_250_000_000", "byte_per_sec = 1"),
+                "unknown",
+            ),
+            (
+                good.replace(
+                    "bytes_per_sec = 1_250_000_000",
+                    "bytes_per_sec = 1\nbytes_per_sec = 2",
+                ),
                 "duplicate",
             ),
-            (good.replace("workers = 2", ""), "missing [cpu] workers"),
+            (
+                good.replace("bytes_per_sec = 1_250_000_000", ""),
+                "missing [nic] bytes_per_sec",
+            ),
         ];
         for (text, needle) in cases {
             let err = Costs::parse(&text).unwrap_err();
