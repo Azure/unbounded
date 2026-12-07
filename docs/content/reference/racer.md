@@ -270,8 +270,8 @@ per-worker defaults, multiplied by the planned I/O worker count, add up to more
 than half of the tightest cgroup memory limit (or a quarter of host memory when
 no limit applies), the dataplane lowers them proportionally, never below what
 each worker needs (`stage=memory-sizing`). The plaintext, ciphertext, dirty,
-request-context, placement-cache, and path-cache budgets count, plus the
-registered pool when RDMA is enabled. The effective sizing is logged once at
+and request-context budgets count, plus the registered pool when RDMA is
+enabled. The effective sizing is logged once at
 startup (`stage=sizing`) and served as JSON at `/debug/config` on the
 diagnostics listener.
 
@@ -357,7 +357,7 @@ error that names the variable, the value, and the rule.
 | --- | --- | --- | --- |
 | `RACER_MAX_THREADS` | Unset: no cap | 3..2^64-1 | Total I/O, crypto, job, RDMA owner (when RDMA is enabled), and managed control threads. The one job thread encodes checkpoints. Managed deployments raise a lower cap to 5, or 4 when `RACER_ENABLE_RDMA` is `false`, and log a warning. Kernel io_uring workers are not counted. |
 | `RACER_DISK_PERCENT` | Unset: automatic | 1..95 % | Percentage of the slab directory's filesystem the file-mode cache may use, reduced so the filesystem stays at most 95% full. Unset sizes it automatically: a filesystem mounted at the slab directory itself may fill to 95%; on any other filesystem the cache takes at most 50% and keeps it at most 75% full, below the kubelet's default image garbage collection (85%) and eviction (90%) thresholds. A restart keeps the current slab size while it fits, unless the new size is at least 25% larger. Ignored in device mode. |
-| `RACER_ENABLE_RDMA` | `auto` | `auto`, `true`, `false` | `auto` uses native RDMA when built in and ports exist at startup; `true` reserves RDMA resources even without ports, for hotplug; `false` turns it off. |
+| `RACER_ENABLE_RDMA` | `auto` | `auto`, `true`, `false` | `auto` uses native RDMA when built in and ports exist at startup; `true` reserves RDMA resources even without ports; `false` turns it off. A device lost after startup stays disabled until the process restarts. |
 | `RACER_ENABLE_GPU` | `auto` | `auto`, `true`, `false` | `auto` turns GPU reads on at the first `gpu-read` if a usable GPU is found; `true` sets GPUs up at startup and fails without one; `false` turns them off. |
 | `RACER_CONTROL_SEATS` | `auto` | text | `auto` runs 2 seats up to 64 members, 3 up to 2,304, then `ceil(sqrt(members) / 16)` up to 16, and shrinks only once 25% more members would still need fewer; a decimal from 1 to 16 fixes the count. |
 | `RACER_NVIDIA` | Unset: `env` | `off`, `env`, `cdi` | How the operator asks the container runtime for NVIDIA driver libraries. Read by the operator from `racer-settings`; the dataplane ignores it. |
@@ -1052,14 +1052,9 @@ segment are still lost. A non-owned page is not admitted when its cache is over
 share and the worker has no free segments beyond the reserve. Owned pages are
 always admitted. Held pages are never evicted.
 
-Ownership hints use completed rankings for the current accepted placement.
-Missing or obsolete hints provide no bonus until refreshed. Each worker also
-refreshes indexed residents, including recovered idle pages, without requiring
-foreground reads. A background step visits at most one resident, scores at most
-256 members, and visits at most 64 ranking-cache CLOCK entries. Steps are spaced
-at least 1 ms apart; completed passes and errors retry after 100 ms. Refresh is
-independent of other placement maintenance and stops during shutdown. These
-bounds limit background work, not the time to refresh every resident.
+Ownership hints are computed on demand from the current accepted placement.
+Each lookup scores at most one pool of 256 members and keeps no cross-request
+ranking cache.
 
 Low-cardinality `racer_retention_*` metrics aggregate all I/O workers without page,
 cache, or reader labels. Counters report logical observations, qualified
@@ -1069,11 +1064,10 @@ for that. Gauges report set/total Bloom bits and tracked heat entries. Samples
 refresh on each worker's health tick (normally every 100 ms), so a stalled worker
 leaves its last sample visible. The aggregate is not an atomic node-wide snapshot.
 Storage metrics use the same health-tick snapshots. `classification` has exactly
-two values, `owned` and `nonowned`, sampled from the current cache-only ownership
-hint at each event. Missing or stale rankings classify as `nonowned`; the event
-does not initiate a ranking. This is an event-time classification, not the class
-at insertion, proof of nonownership, or an exact current resident-class aggregate.
-Ownership refresh affects subsequent events only, never rewrites old counters.
+two values, `owned` and `nonowned`, sampled from the current ownership hint at
+each event. This is an event-time classification, not the class at insertion,
+proof of nonownership, or an exact current resident-class aggregate. Ownership
+classification affects subsequent events only, never rewrites old counters.
 
 | Metric | Meaning |
 | --- | --- |
@@ -1171,23 +1165,23 @@ remain a separate measurement; persistence acceptance does not measure eviction.
 
 ### Topology capacity and version compatibility
 
-Placement capacity uses a conservative 1,024-byte structural estimate per cached
-ranking, rounding each worker's byte share down to whole entries. It is not an
-allocator hard bound. Path-cache accounting includes retained buffer capacities
-and reference-count headers, but excludes active search scratch, caller-held
-results, membership graphs, and allocator overhead. A result larger than the
-worker's path-cache budget is returned without retention. Cache entry and byte
-limits do not determine search concurrency: identical canonical queries share
-one active search, while distinct searches can report overload. The node's total
-distinct-search concurrency can reach eight times the I/O worker count.
+Placement scores each lookup on demand over the cache's pool, which has at most
+256 members. It keeps no cross-request ranking cache and has no cache-sized
+memory budget.
 
-The overlay is a mesh per pool over stable node IDs and is independent of
-shares. A pool of up to 256 members is a full mesh: every member is a neighbor
-of every other, so a reader fetches each page directly from an owner. A larger
-pool is a grid of columns, with about `2.83 * sqrt(k)` neighbors per member,
-and some reads take one relay. Neighbors are computed on demand from the
-per-pool columns and hash rings. These allocations are not covered by the
-path-cache byte limit.
+Every pool is a full mesh over stable node IDs, independent of shares: every
+member is a neighbor of every other, so a reader fetches each page directly
+from an owner. **A pool holds at most 256 Racer nodes.** The default pool holds
+every Racer node, meaning every Node that runs a Racer dataplane, so a cluster
+with more than 256 Racer nodes must give its ClusterCaches a
+`spec.nodeSelector` that selects at most 256 Racer nodes. The control plane
+leaves a cache whose pool is larger out of the publication and logs
+`ClusterCache <name> left out`; the operator counts selected Nodes that run a
+Racer dataplane Pod and reports `PoolTooLarge` on its `RacerReady` condition;
+and a dataplane that receives such a publication rejects it and logs
+`stage=membership error=pool-too-large`. Nodes that share no pool do
+not exchange pages. There are no relays: when the link to an owner is down,
+the reader moves on to the page's next owner or the origin.
 
 Publications with unchanged validated membership version and content reuse the
 whole membership. New versions with identical node IDs share immutable graph
@@ -1206,11 +1200,10 @@ the owned job rather than detaching it, so cleanup may wait beyond the request
 deadline: the join has no independent timeout. Bounded input and job count are
 not a hard wall-clock shutdown guarantee.
 
-Routing selection uses `/next-hop/v1`, which independently length-prefixes the
-seed, source ID, and destination ID. All participating dataplanes must use the
-same routing implementation. Matching membership version numbers do not
-negotiate the algorithm, and mixed-version routing is not safe. **When upgrading,
-quiesce traffic until all dataplanes run the same version.**
+Peer exchanges use peer wire version 4, which carries direct exchanges only.
+Dataplanes do not negotiate the version and refuse other versions, so mixed
+versions cannot exchange pages. **When upgrading, quiesce traffic until all
+dataplanes run the same version.**
 
 ## Elected control plane
 
@@ -1819,43 +1812,21 @@ Release images include native verbs support; discovery/provider failures retain 
 
 A page whose grant or write fails or does not finish within
 5 s goes over HTTP in the same exchange, so it does
-not use up one of the page's retries. The sender releases the receiver's grant, and
-the receiver keeps the buffer reserved until that release arrives or the link breaks.
-A write that lands late can never land in a reused buffer.
+not use up one of the page's retries. There is no in-band release: the
+receiver revokes the grant at its deadline, so a write that lands after
+revocation may break the link.
 `racer_rdma_page_timeouts_total` counts grants and writes that ran out of
 that time.
 
-Native activation registers the page-buffer pool within 5 s plus 1 s per GiB of
-the pool. When it fails, the dataplane logs
+Native activation registers the fixed page-buffer pool within 5 s plus 1 s per
+GiB of the pool. When it fails, the dataplane logs
 `stage=rdma-activation state=failed`, counts `racer_rdma_activation_failures_total`,
 reports no RDMA rails (so peers stop planning RDMA to it), and retries; it
 advertises its rails again once activation succeeds. `racer_rdma_active` is 1
 while rails are active, and `racer_rdma_free_buffers` counts free page buffers
-registered now, in blocks that still hand out buffers; it does not count the
-buffers the pool may still register.
-
-Activation registers only the first block of each rail's pool (an eighth of the
-rail's share of the pool, 2 to 32 buffers). The native thread
-then sizes each rail to its recent receive demand, in whole blocks: it registers
-another block on a helper thread as soon as a grant finds the rail empty or
-demand climbs, and stops handing out buffers from the newest block once demand
-has stayed below it for the hold time, deregistering the block when its last
-buffer returns. The hold time is 1000 times the measured time to register one
-block, between 1 s and 300 s, so slow registration is repaid before a block is
-dropped. Under memory pressure a rail keeps at most one block above use
-(`Elevated`) or none (`Critical`). `racer_rdma_pool_registered_bytes` shows
-the bytes registered across rails, draining blocks included: a draining block
-stays registered and charged until it is deregistered.
-`racer_rdma_pool_capacity_bytes` shows the bytes in blocks still handing out
-buffers, which sizing compares with `racer_rdma_pool_target_bytes`, the bytes
-wanted; `racer_rdma_pool_in_use_bytes` shows the bytes in use, draining blocks
-included. `racer_rdma_pool_blocks` and `racer_rdma_pool_draining_blocks` count
-blocks; `racer_rdma_pool_registrations_total`
-and `racer_rdma_pool_deregistrations_total` count blocks added and dropped after
-activation; `racer_rdma_pool_register_nanoseconds` and
-`racer_rdma_pool_hold_seconds` report the slowest rail's registration time and
-hold time. Registrations that rise with every burst mean bursts come further
-apart than the hold time.
+across the active rails. The pool is sized once at activation from
+`RACER_REGISTERED_BYTES`; it never grows, shrinks, or reaps blocks while the
+process runs.
 
 `racer_rdma_receive_buffer_hold_nanoseconds_sum` and `_count` time each received
 page's buffer from its grant until it returns to the pool. A received page is
@@ -1871,8 +1842,8 @@ link, in use; for page requests it should stay near 0, since those push back
 instead. A receiver whose grant finds no free slot on its chosen rail first tries
 the peer's other ready rails on the same NUMA node, then waits in line on the
 chosen rail for up to 1 s (at most half the time left in the request). Waiting
-requests are queued in the native thread and use no CPU: each released buffer or
-grant slot goes to the oldest waiting request on its rail. Nothing is reserved
+requests are queued in the native thread and use no CPU: each returned buffer
+or grant slot goes to the oldest waiting request on its rail. Nothing is reserved
 while a request waits. A grant is held from the request until the sender's page
 lands, so exhaustion on a healthy link usually means a slow sender, and the
 registered pool sets how many pages a node receives at once. If no slot frees in
@@ -1891,8 +1862,8 @@ reported `max_qp_wr` and `max_cqe` (and, with memory windows, `max_mw`), and by
 the peer's advertised limit. Registration mode posts up to 4 send work requests
 per send, so a device that reports 2048 for both, as MANA does, allows 111
 grants per link. A device that cannot fit even one grant fails RDMA activation.
-A single native thread per node (the RDMA owner) handles every grant, write,
-and release. If the owner spends 2 s inside one pass, or leaves a worker's
+A single native thread per node (the RDMA owner) handles every grant and
+write. If the owner spends 2 s inside one pass, or leaves a worker's
 commands queued for 2 s, `racer_rdma_owner_stalled` reads 1 and no rail counts as
 ready: new exchanges go over HTTP until the owner catches up. A grant whose command
 finds the worker's queue to the owner full also goes over HTTP at once, instead of
@@ -1909,10 +1880,8 @@ and `racer_rdma_links_breaking` count the node's links by state.
 `racer_rdma_link_breaks_total{reason}` counts links torn down, by `reason`:
 `error` and `timeout` (back off), `abandoned` (a failed setup exchange; backs off),
 `declined` (the peer refused the setup with `409`, `429`, or `503`; retries after
-1 s), `peer_closed` and `closed` (no backoff), and `grant_expired` (an exposed grant
-was neither written nor released within 10 s of its deadline, so the link closed;
-also counted as `closed`), and `device_lost` (the link's RDMA device was removed;
-no backoff). `racer_rdma_link_setups_total{outcome}` counts link
+1 s), `peer_closed` and `closed` (no backoff), and `device_lost` (the link's RDMA
+device was removed; no backoff). `racer_rdma_link_setups_total{outcome}` counts link
 setups this node initiated as `success`, `declined`, or `failed`.
 `racer_rdma_prefetch_failures_total` counts sends whose source page could not
 be mapped into the NIC ahead of the write (window mode prefetches each page
@@ -1929,84 +1898,25 @@ missing Site, or the peer publishes no rails), `overflow` (the hop qualified but
 among the RDMA peers both nodes chose), or `direct_http` (the exchange was sent directly
 over HTTP). Nodes that publish no rails count nothing.
 `racer_rdma_send_declined_total{reason}` counts granted pages the sending node declined
-to write, so the body went over HTTP and the receiver's grant was released: `not_page`
-(the response carried no page body) or `plan_mismatch` (the sender's plan for the page
-and hop disagreed with the granted rail, for example across a Site or rail change).
+to write, so the body went over HTTP: `not_page` (the response carried no page body)
+or `plan_mismatch` (the sender's plan for the page and hop disagreed with the granted
+rail, for example across a Site or rail change). There is no in-band release: the
+receiver revokes the unused grant at its deadline.
 
 An RDMA device can disappear while the dataplane runs, for example when an
-Azure host hot-unplugs and later replugs a MANA VF (`hv_netvsc ... VF slot 0
-removed` in `dmesg`), sometimes bringing it back under a new name such as
-`roceP30832p0s0`. The dataplane notices in either of two ways: the RDMA
-connection manager reports the device removed, or the device's PCI address is
-no longer at its activated name under `/sys/class/infiniband` (checked every
-2 s for rails whose PCI address is known). It then breaks every link on the
-device at once, so pending RDMA transfers fail and their reads fall back to
-HTTP without waiting for their deadlines. It also deactivates RDMA, so
-`racer_rdma_active` drops to 0 and new reads plan HTTP, and it stops
-advertising its rails, the same way as after a failed activation. Each loss
-logs `stage=rdma-device state=lost` and counts `racer_rdma_device_losses_total`.
-While the device is missing, the dataplane does not retry activation. Once
-every lost PCI address is back in sysfs and the old links are gone, it
-reactivates RDMA. It does not wait for received pages that are still held, for
-example by a read in progress: no NIC can reach them once their device is gone,
-so their page buffers are freed later, when the pages are released. Until then
-they stay counted against the pool, so a reactivation that
-cannot fund its pool yet fails and retries. While it waits, the dataplane logs
-`stage=rdma-device state=waiting reason=...` each time the reason changes:
-`device_missing:<device>` (nothing at its PCI address that discovery would
-keep: a device whose ports have no GID table or only a null GID, such as the
-`rdmaP...` twin that stays while a MANA VF's RoCE device is unbound, does not
-count, and the
-dataplane waits for as long as it takes), `device_inactive:<device>` (back, but
-no port is ACTIVE yet), `device_settling`, `drain_<blocker>` (the old round is still
-releasing its `links`, its `buffers` that a NIC may still use, its
-`registering` pools, or never releases a `leaked` native object),
-`inventory_refresh:<error>`, or `device_undiscovered`.
-Device names at each lost PCI address must hold still for 5 seconds before
-the dataplane lists devices again, so a udev rename of a replugged VF (for
-example `mana_0` to `roceP30832p0s0`) lands first: libibverbs keeps the name it
-first saw for the life of the process. Before reopening after a loss, the
-dataplane creates fresh `/dev/char/<major>:<minor>` nodes for every verbs
-character device in `/sys/class/infiniband_verbs`, because a container's
-bind-mounted `/dev/infiniband/uverbsN` keeps reaching the removed device and
-rdma-core falls back to `/dev/char`. It refreshes them again whenever the
-numbers sysfs lists change or one of their nodes is missing, including after
-an attempt that could not discover the device, so a device that returns with
-a new minor number after any outage is reopened without a restart. After a loss, activation retries every
-2 seconds instead of backing off. Once the device is back with an ACTIVE port
-and a non-null GID, 6 consecutive attempts that cannot use it (activation
-failures or `device_undiscovered`; waiting while the device is missing,
-inactive, or settling never counts) log `stage=rdma-device
-state=restarting reason=device_unusable` and fail the worker, so the process
-restarts with a fresh verbs device list. Reads use HTTP until then.
-`racer_rdma_reactivation_waiting_device` is 1 while it waits for a device and
-`racer_rdma_reactivation_waiting_drain` is 1 while it waits for the old round.
-A failed activation logs `stage=rdma-activation state=failed` when it withdraws
-the rails, and again on the 1st, 2nd, 4th, 8th, and so on consecutive failed
-retry. A device that came back under a new name
-refreshes the device inventory first; rails are keyed by PCI address, so it
-keeps its rail. Only ports with a non-null GID are inventoried, so a VF that
-comes back as two devices at one PCI address (for example `rdmaP30832p0s0`
-with a null GID and `roceP30832p0s0` with the RoCE GID) uses the RoCE one.
-While its rails are withdrawn, the membership lists none for this node, so
-reactivation (like the retry after a failed activation) uses the discovered
-rails and then advertises them again. A successful reactivation logs
-`stage=rdma-device state=reactivated` and counts
-`racer_rdma_device_reactivations_total`.
-
-A dataplane with RDMA enabled that discovered no usable rail (it logs
-`stage=rdma-activation state=waiting reason=publication_empty:discovered=0`),
-for example because it started while a device was unbound, rescans every 10
-seconds. The rescan first reads `/sys/class/infiniband` only, listing devices
-with an ACTIVE port and a non-null GID, and logs `stage=rdma-rescan
-state=sysfs devices=[...]` each time that list changes. The list must then hold
-still for 5 seconds, so a returning device is opened under its final udev name.
-Only when it lists a
-device the inventory lacks does the dataplane refresh `/dev/char` nodes and
-rediscover ports (without starting a connection manager listener). Once that
-finds rails, it logs `stage=rdma-rescan state=discovered`, activates them, and
-advertises them on success. A node without RDMA hardware therefore costs one
-directory read per rescan and logs once.
+Azure host hot-unplugs a MANA VF (`hv_netvsc ... VF slot 0 removed` in
+`dmesg`). The dataplane notices in either of two ways: the RDMA connection
+manager reports the device removed, or the device's PCI address is no longer
+at its activated name under `/sys/class/infiniband` (checked every 2 s for
+rails whose PCI address is known). It then breaks every link on the device at
+once, so pending RDMA transfers fail and their reads fall back to HTTP without
+waiting for their deadlines. RDMA stays disabled until the process restarts:
+`racer_rdma_active` drops to 0, new reads plan HTTP, and the dataplane stops
+advertising its rails. Each loss logs
+`stage=rdma-device state=lost ...; RDMA disabled until process restart, using HTTP`
+and counts `racer_rdma_device_losses_total`. There is no reactivation attempt,
+no device rescan, and no refresh of `/dev/char` nodes; a container restart is
+the supported way to pick a device up again.
 
 The RDMA owner thread hands queue pair and connection manager teardowns to
 helper threads named `racer-rdma-reaper`, at most one teardown every 2 ms per
@@ -2014,8 +1924,8 @@ helper. A burst of link closes, such as every link going idle at once or a node
 close, therefore reaches the device spread out. A teardown that hangs in the
 kernel also cannot stall the owner. The dataplane keeps every buffer the queue
 pair may still use until the teardown returns, so a teardown that never returns
-leaks that memory instead of freeing it early. Such a hang also keeps RDMA from
-reactivating until the dataplane restarts. Restarting may not help either: a
+leaks that memory instead of freeing it early. Such a hang also keeps the
+owner from draining until the dataplane restarts. Restarting may not help either: a
 thread in uninterruptible sleep can keep the process from exiting, and that
 takes a node reboot.
 
