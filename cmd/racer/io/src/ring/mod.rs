@@ -65,12 +65,7 @@ const DATA_RETRIES: u8 = 8;
 /// Slots per lazily allocated slab chunk.
 const CHUNK: usize = 16;
 
-/// A tag carried by every operation, used to fence one class of work
-/// (for example all file I/O of a request) without scanning scopes.
-#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct IoClass(pub u8);
-
-/// Per-operation cancellation, deadline, and class.
+/// Per-operation cancellation and deadline.
 #[derive(Clone, Debug, Default)]
 pub struct OpCtx {
     /// Cancels the operation when canceled.
@@ -78,9 +73,6 @@ pub struct OpCtx {
 
     /// Cancels the operation with [`Error::DeadlineExceeded`] when reached.
     pub deadline: Deadline,
-
-    /// Class used by [`Reactor::fence_class`].
-    pub class: IoClass,
 
     /// Draw from the reserved partition ([`Config::reserved_entries`]) so
     /// control traffic is never starved by data operations.
@@ -94,7 +86,7 @@ pub struct OpCtx {
 }
 
 impl OpCtx {
-    /// No cancellation, no deadline, class 0.
+    /// No cancellation and no deadline.
     pub fn none() -> Self {
         Self::default()
     }
@@ -110,12 +102,6 @@ impl OpCtx {
     /// Replace the deadline.
     pub fn deadline(mut self, deadline: Deadline) -> Self {
         self.deadline = deadline;
-        self
-    }
-
-    /// Replace the class.
-    pub fn class(mut self, class: IoClass) -> Self {
-        self.class = class;
         self
     }
 
@@ -376,8 +362,6 @@ struct Slot {
 
     waker: Option<Waker>,
 
-    class: IoClass,
-
     deadline: Option<Instant>,
 
     returns_fd: bool,
@@ -416,7 +400,6 @@ impl Slot {
             cancel: None,
             abandoned: false,
             waker: None,
-            class: IoClass(0),
             deadline: None,
             returns_fd: false,
             reserved: false,
@@ -551,10 +534,8 @@ struct State {
     /// Cancels that did not fit in the SQ; retried every turn.
     cancel_backlog: Vec<IoId>,
 
-    /// Live operations per class.
-    classes: Box<[u32; 256]>,
-
-    fence_waiters: Vec<(Option<IoClass>, Waker)>,
+    /// Waiters of [`Reactor::fence_all`].
+    fence_waiters: Vec<Waker>,
 
     /// Waiters of [`Reactor::fence_ids`], keyed by one unfenced operation.
     id_waiters: Vec<(IoId, Waker)>,
@@ -663,7 +644,6 @@ impl Reactor {
                 deadlines: BinaryHeap::new(),
                 timers: Timers::default(),
                 cancel_backlog: Vec::new(),
-                classes: Box::new([0; 256]),
                 fence_waiters: Vec::new(),
                 id_waiters: Vec::new(),
                 stopped: false,
@@ -823,7 +803,6 @@ impl Reactor {
         slot.reserved = ctx.reserved;
         slot.offload = ctx.offload;
         slot.owner.put(owner);
-        slot.class = ctx.class;
         slot.deadline = ctx.deadline.instant();
         slot.returns_fd = O::RETURNS_FD;
         slot.retry_interest = O::RETRY_INTEREST;
@@ -858,7 +837,6 @@ impl Reactor {
         } else {
             state.ordinary_live += 1;
         }
-        state.classes[ctx.class.0 as usize] += 1;
         state.unfenced += 1;
         if let Some(deadline) = ctx.deadline.instant() {
             Self::compact_deadlines(&mut state);
@@ -1061,25 +1039,8 @@ impl Reactor {
         if submitted.is_err() {
             state.stopped = true;
         }
-        if !state.fence_waiters.is_empty() {
-            let State {
-                classes,
-                fence_waiters,
-                unfenced,
-                ..
-            } = &mut *state;
-            let mut index = 0;
-            while index < fence_waiters.len() {
-                let done = match fence_waiters[index].0 {
-                    None => *unfenced == 0,
-                    Some(class) => classes[class.0 as usize] == 0,
-                };
-                if done {
-                    wakers.push(fence_waiters.swap_remove(index).1);
-                } else {
-                    index += 1;
-                }
-            }
+        if state.unfenced == 0 && !state.fence_waiters.is_empty() {
+            wakers.append(&mut state.fence_waiters);
         }
         if !state.id_waiters.is_empty() {
             let mut index = 0;
@@ -1179,10 +1140,7 @@ impl Reactor {
     /// Deliver a fully fenced result or release an abandoned slot.
     fn finish(state: &mut State, id: IoId, result: i32, wakers: &mut Vec<Waker>) -> Result<()> {
         let slot = state.slab.lookup(id).expect("finished slot");
-        let class = slot.class;
-        state.classes[class.0 as usize] -= 1;
         state.unfenced -= 1;
-        let slot = state.slab.lookup(id).expect("finished slot");
         if slot.abandoned {
             let returns_fd = slot.returns_fd;
             if let Some(release) = discard_slot(slot, result) {
@@ -1292,31 +1250,6 @@ impl Reactor {
         self.state().stopped
     }
 
-    /// Cancel every in-flight operation of `class` and wait until all of them
-    /// have fenced. Work submitted later in the same class extends the wait.
-    pub fn fence_class(&self, class: IoClass) -> FenceWait {
-        {
-            let mut state = self.state();
-            let ids: Vec<IoId> = live_ids(&mut state.slab)
-                .into_iter()
-                .filter(|id| {
-                    state
-                        .slab
-                        .lookup(*id)
-                        .is_some_and(|slot| slot.class == class && slot.done.is_none())
-                })
-                .collect();
-            for id in ids {
-                Self::cancel_locked(&mut state, id, Error::Canceled);
-            }
-        }
-        FenceWait {
-            reactor: self.clone(),
-            class: Some(class),
-            registered: None,
-        }
-    }
-
     /// Whether every kernel completion of `id` has arrived (or `id` is no
     /// longer live). A delivered but untaken result counts as fenced.
     pub fn is_fenced(&self, id: IoId) -> bool {
@@ -1365,7 +1298,6 @@ impl Reactor {
         self.stop();
         FenceWait {
             reactor: self.clone(),
-            class: None,
             registered: None,
         }
     }
@@ -1581,13 +1513,10 @@ impl<O: sealed::OpOwner> Drop for IoFuture<O> {
     }
 }
 
-/// Waits for a fence requested by [`Reactor::fence_class`] or
-/// [`Reactor::fence_all`].
+/// Waits for a fence requested by [`Reactor::fence_all`].
 #[must_use = "fences do nothing until polled"]
 pub struct FenceWait {
     reactor: Reactor,
-
-    class: Option<IoClass>,
 
     /// Waker last registered in `fence_waiters`, replaced on each poll and
     /// removed on drop so repeated polls and abandoned waits stay bounded.
@@ -1602,17 +1531,13 @@ impl Future for FenceWait {
         let this = &mut *self;
         let mut state = this.reactor.state();
         if let Some(old) = this.registered.take() {
-            unregister(&mut state.fence_waiters, &this.class, &old);
+            unregister_waker(&mut state.fence_waiters, &old);
         }
-        let done = match this.class {
-            None => state.unfenced == 0,
-            Some(class) => state.classes[class.0 as usize] == 0,
-        };
-        if done {
+        if state.unfenced == 0 {
             return Poll::Ready(());
         }
         let waker = cx.waker().clone();
-        state.fence_waiters.push((this.class, waker.clone()));
+        state.fence_waiters.push(waker.clone());
         this.registered = Some(waker);
         Poll::Pending
     }
@@ -1622,8 +1547,15 @@ impl Drop for FenceWait {
     /// Remove a still-registered waker.
     fn drop(&mut self) {
         if let Some(old) = self.registered.take() {
-            unregister(&mut self.reactor.state().fence_waiters, &self.class, &old);
+            unregister_waker(&mut self.reactor.state().fence_waiters, &old);
         }
+    }
+}
+
+/// Remove one fence waiter, if still present.
+fn unregister_waker(waiters: &mut Vec<Waker>, waker: &Waker) {
+    if let Some(index) = waiters.iter().position(|w| w.will_wake(waker)) {
+        waiters.swap_remove(index);
     }
 }
 

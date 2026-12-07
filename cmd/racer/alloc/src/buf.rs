@@ -1127,10 +1127,12 @@ mod tests {
                 let Some(next) = used.checked_add(bytes).filter(|n| *n <= self.limit) else {
                     return false;
                 };
-                match self
-                    .used
-                    .compare_exchange_weak(used, next, Ordering::AcqRel, Ordering::Relaxed)
-                {
+                match self.used.compare_exchange_weak(
+                    used,
+                    next,
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                ) {
                     Ok(_) => return true,
                     Err(actual) => used = actual,
                 }

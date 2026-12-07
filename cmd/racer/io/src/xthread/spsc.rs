@@ -40,7 +40,6 @@
 //! fn assert_send<T: Send>() {}
 //! assert_send::<Receiver<Rc<u8>>>();
 //! ```
-use super::Notify;
 use crate::{Error, Result};
 use futures::task::AtomicWaker;
 use std::{
@@ -56,9 +55,6 @@ use std::{
 /// The unique producer. Non-Sync also prevents concurrent calls through `&self`.
 pub struct Sender<T> {
     shared: Arc<Shared<T>>,
-
-    /// Wakes a consumer parked outside this queue (for example a lane eventfd).
-    notify: Option<Arc<dyn Notify>>,
 
     // A stale head only overestimates occupancy. Refresh at cached full, before
     // tail could move more than capacity ahead of this acquired head.
@@ -105,7 +101,6 @@ pub fn bounded<T>(capacity: usize) -> Result<(Sender<T>, Receiver<T>)> {
     Ok((
         Sender {
             shared: shared.clone(),
-            notify: None,
             cached_head: Cell::new(0),
         },
         Receiver {
@@ -116,11 +111,6 @@ pub fn bounded<T>(capacity: usize) -> Result<(Sender<T>, Receiver<T>)> {
 }
 
 impl<T> Sender<T> {
-    /// Also call `notify` after each publication and on close, so a consumer
-    /// parked in its ring wakes through its eventfd.
-    pub fn set_notify(&mut self, notify: Arc<dyn Notify>) {
-        self.notify = Some(notify);
-    }
     /// Reclaim orphaned messages only after the sole receiver has been destroyed.
     /// Returns false without dropping anything while the receiver is alive.
     ///
@@ -194,9 +184,6 @@ impl<T> Sender<T> {
             .0
             .store(advance(tail, capacity), Ordering::Release);
         self.shared.readable.wake();
-        if let Some(notify) = &self.notify {
-            notify.notify();
-        }
         Ok(())
     }
 
@@ -205,9 +192,6 @@ impl<T> Sender<T> {
         self.shared.sender_closed.store(true, Ordering::Release);
         self.shared.readable.wake();
         self.shared.writable.wake();
-        if let Some(notify) = &self.notify {
-            notify.notify();
-        }
     }
 
     /// Wait for capacity or closure with exclusive access to this endpoint.
