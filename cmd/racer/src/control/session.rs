@@ -35,9 +35,8 @@ const RENEWAL_MAX_WAIT: Duration = Duration::from_secs(30);
 /// seat that is up but has not yet loaded current credentials can answer a
 /// valid bootstrap token or identity with 401/403. Each retry demotes the seats
 /// involved and backs off with the issuance policy (about 1s, 2s, 4s, 8s, 16s).
-/// Likewise a newly ready seat issues under its own issuer root while the key
-/// feed seat may still serve a keyring without it; that retry also refetches the
-/// keyring.
+/// Likewise a newly ready seat can issue under a cluster CA the key feed
+/// seat has not observed yet; that retry also refetches the keyring.
 /// Nothing rejected is accepted. Local and TLS-level authentication failures are
 /// not retried, and a persistent seat rejection still ends startup once this
 /// bound is spent.

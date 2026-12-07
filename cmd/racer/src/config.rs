@@ -149,7 +149,7 @@ pub struct Config {
     pub memory_pressure: bool,
     pub pprof_enabled: bool,
     /// Static standalone controller URL. `None` selects managed mode, where
-    /// elected endpoints and their pinned certificates come from cluster control.
+    /// elected endpoints and their cluster CA come from cluster control.
     pub control_endpoint: Option<String>,
     /// Managed-mode endpoints and report sink, attached after control bootstrap.
     pub managed_control: Option<crate::control::Managed>,

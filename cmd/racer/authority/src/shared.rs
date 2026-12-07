@@ -4,7 +4,7 @@ use crate::{
     Config,
     kube::Kube,
     limits,
-    pki::{DynamicClientVerifier, SeatIssuer, ServingIdentity},
+    pki::{ClusterIssuer, DynamicClientVerifier, ServingIdentity},
     rt::Signal,
     rules::{
         publication::Image,
@@ -22,11 +22,10 @@ use std::{
 /// A seat this process holds.
 pub struct Seat {
     pub index: usize,
-    pub issuer: RefCell<Rc<SeatIssuer>>,
-    /// Next issuer, offered until its root is committed.
-    pub pending: RefCell<Option<Rc<SeatIssuer>>>,
-    pub control: RefCell<Rc<ServingIdentity>>,
-    pub control_tls: RefCell<Arc<rustls::ServerConfig>>,
+    /// Serving identity issued by the cluster CA, once the CA is known.
+    pub control: RefCell<Option<Rc<ServingIdentity>>>,
+    /// TLS configuration for [`Seat::control`].
+    pub control_tls: RefCell<Option<Arc<rustls::ServerConfig>>>,
     /// Lease authority. Updated on every successful renew.
     pub lease: Cell<Freshness>,
     pub lease_uid: RefCell<String>,
@@ -51,15 +50,6 @@ pub struct Serving {
     pub installs: u64,
 }
 
-/// The issuer this process offers, reused across seat claims so that
-/// reclaims, drains, and index changes do not mint new keyring roots.
-pub struct CachedIssuer {
-    pub cluster: String,
-    pub issuer: Rc<SeatIssuer>,
-    /// Last time the root was offered through a seat Lease.
-    pub offered: std::time::SystemTime,
-}
-
 /// A live seat holder, as last observed by the primary.
 #[derive(Clone, Debug, Default)]
 pub struct SeatHolder {
@@ -75,8 +65,8 @@ pub struct PrimaryView {
     /// Node of each seat, empty when vacant.
     pub seat_nodes: Vec<String>,
     pub claim_window: u64,
-    /// Control endpoint and pinned certificate of the primary.
-    pub endpoint: Option<(String, Vec<u8>)>,
+    /// Control endpoint of the primary.
+    pub endpoint: Option<String>,
     /// The holder reads `capacity_bytes` in Pod reports.
     pub reads_capacity: bool,
 }
@@ -90,8 +80,8 @@ pub struct Shared {
     /// TokenReview, lists, watches, and other bulk calls.
     pub api: Rc<Kube>,
     pub seat: RefCell<Option<Rc<Seat>>>,
-    /// Issuer reused by the next seat claim, see [`crate::seat::new_seat`].
-    pub issuer: RefCell<Option<CachedIssuer>>,
+    /// The cluster CA from the committed record.
+    pub issuer: RefCell<Option<Rc<ClusterIssuer>>>,
     pub serving: RefCell<Serving>,
     /// Notified when the image, bundle, or authority changes.
     pub changed: Signal,
@@ -146,7 +136,7 @@ impl Shared {
     }
 
     /// Ready to serve: authority, an image matching the committed record, a
-    /// bundle, and this seat's issuer root committed.
+    /// bundle, the cluster CA, and a serving identity issued by it.
     pub fn ready(&self) -> bool {
         if !self.has_authority() {
             return false;
@@ -161,7 +151,8 @@ impl Shared {
         image.record.sequence == record.sequence
             && image.record.content_hash == record.content_hash
             && serving.bundle.is_some()
-            && record.keyring.root_committed(seat.issuer.borrow().der())
+            && self.issuer.borrow().is_some()
+            && seat.control_tls.borrow().is_some()
     }
 
     /// Current image when ready.

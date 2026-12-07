@@ -112,10 +112,10 @@ impl Drop for FakeCluster {
     }
 }
 
-/// One HTTPS request to a pinned endpoint.
+/// One HTTPS request to an endpoint whose certificate chains to `ca`.
 async fn call(
     url: &str,
-    pin: &[u8],
+    ca: &[u8],
     client_cert: Option<(Vec<Vec<u8>>, Vec<u8>)>,
     method: &str,
     target: &str,
@@ -123,13 +123,17 @@ async fn call(
     body: &[u8],
 ) -> (u16, Vec<u8>) {
     let address: std::net::SocketAddr = url.strip_prefix("https://").unwrap().parse().unwrap();
-    let builder = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(rustls::pki_types::CertificateDer::from(ca.to_vec()))
+        .unwrap();
+    let builder = rustls::ClientConfig::builder_with_details(
+        Arc::new(rustls::crypto::ring::default_provider()),
+        crate::rt::time_provider(),
+    )
     .with_protocol_versions(&[&rustls::version::TLS13])
     .unwrap()
-    .dangerous()
-    .with_custom_certificate_verifier(pin_verifier(pin));
+    .with_root_certificates(roots);
     let config = match client_cert {
         Some((chain, key)) => builder
             .with_client_auth_cert(
@@ -160,50 +164,6 @@ async fn call(
     let head = conn.read_head(false, 1 << 16).await.unwrap().unwrap();
     let body = conn.read_response_body(&head, 64 << 20).await.unwrap();
     (head.status, body)
-}
-
-fn pin_verifier(pin: &[u8]) -> Arc<dyn rustls::client::danger::ServerCertVerifier> {
-    #[derive(Debug)]
-    struct V(Vec<u8>, rustls::crypto::WebPkiSupportedAlgorithms);
-    impl rustls::client::danger::ServerCertVerifier for V {
-        fn verify_server_cert(
-            &self,
-            e: &rustls::pki_types::CertificateDer<'_>,
-            _: &[rustls::pki_types::CertificateDer<'_>],
-            _: &rustls::pki_types::ServerName<'_>,
-            _: &[u8],
-            _: rustls::pki_types::UnixTime,
-        ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-            if e.as_ref() == self.0.as_slice() {
-                Ok(rustls::client::danger::ServerCertVerified::assertion())
-            } else {
-                Err(rustls::Error::General("pin".into()))
-            }
-        }
-        fn verify_tls12_signature(
-            &self,
-            m: &[u8],
-            c: &rustls::pki_types::CertificateDer<'_>,
-            d: &rustls::DigitallySignedStruct,
-        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-            rustls::crypto::verify_tls12_signature(m, c, d, &self.1)
-        }
-        fn verify_tls13_signature(
-            &self,
-            m: &[u8],
-            c: &rustls::pki_types::CertificateDer<'_>,
-            d: &rustls::DigitallySignedStruct,
-        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-            rustls::crypto::verify_tls13_signature(m, c, d, &self.1)
-        }
-        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-            self.1.supported_schemes()
-        }
-    }
-    Arc::new(V(
-        pin.to_vec(),
-        rustls::crypto::ring::default_provider().signature_verification_algorithms,
-    ))
 }
 
 #[test]

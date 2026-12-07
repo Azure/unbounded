@@ -10,8 +10,7 @@ use crate::{
     DiscoveredEndpoint, DiscoveredEndpoints, Error, annotations,
     conn::{self as http, Conn},
     kube::{KubeError, escape, paths, str_at},
-    lease, limits,
-    pki::{self, SeatIssuer, ServingIdentity},
+    lease, limits, pki,
     rt::{self, Tcp},
     rules::{
         election::{self, LeaseObservation},
@@ -19,18 +18,17 @@ use crate::{
         state::{self, lease_authority},
     },
     server,
-    shared::{CachedIssuer, PrimaryView, Seat, Shared},
+    shared::{PrimaryView, Seat, Shared},
     tls::TlsStream,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
-use racer_wire::control as wire;
 use std::{
     cell::RefCell,
     collections::BTreeMap,
     net::SocketAddr,
     rc::Rc,
     sync::Arc,
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant},
 };
 
 impl PrimaryView {
@@ -48,9 +46,13 @@ impl PrimaryView {
     }
 }
 
-/// Parse the endpoints annotation.
-pub fn parse_endpoints(value: Option<&String>) -> Vec<DiscoveredEndpoint> {
+/// Parse the endpoints annotation. Every endpoint trusts `ca`, the cluster
+/// CA annotation; without it there are no endpoints.
+pub fn parse_endpoints(value: Option<&String>, ca: Option<&String>) -> Vec<DiscoveredEndpoint> {
     let Some(v) = value else { return Vec::new() };
+    let Some(ca) = ca.and_then(|c| STANDARD.decode(c).ok()) else {
+        return Vec::new();
+    };
     let Ok(serde_json::Value::Array(items)) = serde_json::from_str::<serde_json::Value>(v) else {
         return Vec::new();
     };
@@ -59,7 +61,7 @@ pub fn parse_endpoints(value: Option<&String>) -> Vec<DiscoveredEndpoint> {
         .filter_map(|i| {
             Some(DiscoveredEndpoint {
                 url: i["url"].as_str()?.to_owned(),
-                certificate: STANDARD.decode(i["certificate"].as_str()?).ok()?,
+                ca: ca.clone(),
                 generation: i["generation"].as_str()?.to_owned(),
             })
         })
@@ -67,11 +69,11 @@ pub fn parse_endpoints(value: Option<&String>) -> Vec<DiscoveredEndpoint> {
         .collect()
 }
 
-/// Encode the endpoints annotation.
+/// Encode the endpoints annotation. The CA travels in its own annotation.
 pub fn encode_endpoints(endpoints: &[DiscoveredEndpoint]) -> String {
     let v: Vec<_> = endpoints
         .iter()
-        .map(|e| serde_json::json!({"url": e.url, "certificate": STANDARD.encode(&e.certificate), "generation": e.generation}))
+        .map(|e| serde_json::json!({"url": e.url, "generation": e.generation}))
         .collect();
     serde_json::Value::Array(v).to_string()
 }
@@ -95,13 +97,7 @@ pub fn apply_primary(
         .get(annotations::SEATS)
         .and_then(|v| v.parse().ok())
         .filter(|n| (1..=annotations::MAX_SEATS).contains(n));
-    let endpoint = match (
-        a.get(annotations::ENDPOINT),
-        a.get(annotations::SERVING_CERTIFICATE),
-    ) {
-        (Some(u), Some(c)) => STANDARD.decode(c).ok().map(|c| (u.clone(), c)),
-        _ => None,
-    };
+    let endpoint = a.get(annotations::ENDPOINT).cloned();
     let view = PrimaryView {
         holder: obs.spec.holder.clone(),
         desired: desired.unwrap_or_else(|| initial_seats(shared)),
@@ -117,7 +113,10 @@ pub fn apply_primary(
         reads_capacity: reads_capacity(obs, shared.primary.borrow().reads_capacity),
     };
     *shared.primary.borrow_mut() = view;
-    let list = parse_endpoints(a.get(annotations::ENDPOINTS));
+    let list = parse_endpoints(
+        a.get(annotations::ENDPOINTS),
+        a.get(annotations::CLUSTER_CA),
+    );
     let mut current = endpoints.write().unwrap_or_else(|e| e.into_inner());
     if *current != list {
         *current = list;
@@ -221,9 +220,7 @@ pub async fn discovery(
     }
 }
 
-fn my_seat_annotations(shared: &Shared, seat: &Seat) -> BTreeMap<&'static str, Option<String>> {
-    let issuer = seat.issuer.borrow();
-    let control = seat.control.borrow();
+fn my_seat_annotations(shared: &Shared) -> BTreeMap<&'static str, Option<String>> {
     let ready = shared
         .ready()
         .then(|| {
@@ -237,21 +234,6 @@ fn my_seat_annotations(shared: &Shared, seat: &Seat) -> BTreeMap<&'static str, O
         .flatten();
     let mut a = BTreeMap::new();
     a.insert(annotations::ENDPOINT, Some(endpoint_url(shared)));
-    a.insert(
-        annotations::SERVING_CERTIFICATE,
-        Some(STANDARD.encode(&control.ca_der)),
-    );
-    let pending = seat.pending.borrow();
-    let offered = pending.as_ref().map_or(issuer.der(), |p| p.der());
-    if let Some(c) = shared.issuer.borrow_mut().as_mut()
-        && Rc::ptr_eq(&c.issuer, &issuer)
-    {
-        c.offered = crate::rt::wall_now();
-    }
-    a.insert(
-        annotations::ISSUER_CERTIFICATE,
-        Some(STANDARD.encode(offered)),
-    );
     a.insert(annotations::READY, ready);
     a.insert(annotations::HOLDER_UID, Some(shared.config.pod_uid.clone()));
     a.insert(annotations::HOLDER_NONCE, Some(shared.nonce.clone()));
@@ -274,64 +256,45 @@ pub fn endpoint_url(shared: &Shared) -> String {
     )
 }
 
-/// Whether a cached issuer may be offered by a new claim at `now`.
-///
-/// The keyring keeps a root at most one Lease duration plus one certificate
-/// lifetime after its last offer and then retires it for good, so a root not
-/// offered for a certificate lifetime is replaced. A root with less than half
-/// its lifetime left is replaced too, well before the keyring refuses it.
-pub fn issuer_reusable(cached: &CachedIssuer, cluster: &str, now: SystemTime) -> bool {
-    cached.cluster == cluster
-        && cached.issuer.not_after() >= now + pki::ROOT_LIFETIME / 2
-        && now
-            .duration_since(cached.offered)
-            .is_ok_and(|idle| idle < wire::CERTIFICATE_LIFETIME)
-}
-
-/// The issuer for a new claim: the cached one when reusable, else a new one.
-/// One issuer per process ties the number of keyring roots to process starts
-/// instead of claims. Restarts still add roots, so the primary evicts roots no
-/// seat offers once the keyring is full.
-fn seat_issuer(shared: &Shared, now: SystemTime) -> Result<Rc<SeatIssuer>, Error> {
-    let cluster = shared.cluster.borrow().clone();
-    let mut cache = shared.issuer.borrow_mut();
-    if let Some(c) = cache.as_ref()
-        && issuer_reusable(c, &cluster, now)
-    {
-        return Ok(c.issuer.clone());
-    }
-    let issuer = Rc::new(
-        SeatIssuer::generate(&cluster, now, pki::ROOT_LIFETIME).map_err(|_| Error::Unavailable)?,
-    );
-    *cache = Some(CachedIssuer {
-        cluster,
-        issuer: issuer.clone(),
-        offered: now,
-    });
-    Ok(issuer)
-}
-
-/// Build seat material. The issuer is shared with earlier seats of this
-/// process, see [`seat_issuer`]; serving identities are always fresh.
+/// Build seat material. The serving identity follows once the cluster CA
+/// is known, see [`refresh_serving`].
 pub fn new_seat(shared: &Shared, index: usize) -> Result<Seat, Error> {
-    let now = crate::rt::wall_now();
-    let issuer = seat_issuer(shared, now)?;
-    let control = Rc::new(
-        ServingIdentity::pinned(&[shared.config.pod_ip], &[], now, pki::SERVING_LIFETIME)
-            .map_err(|_| Error::Unavailable)?,
-    );
-    let control_tls = control
-        .server_config(Some(shared.verifier.clone()))
-        .map_err(|_| Error::Unavailable)?;
-    Ok(Seat {
+    let seat = Seat {
         index,
-        issuer: RefCell::new(issuer),
-        pending: RefCell::new(None),
-        control: RefCell::new(control),
-        control_tls: RefCell::new(control_tls),
+        control: RefCell::new(None),
+        control_tls: RefCell::new(None),
         lease: std::cell::Cell::new(state::Freshness::none()),
         lease_uid: RefCell::new(String::new()),
-    })
+    };
+    refresh_serving(shared, &seat);
+    Ok(seat)
+}
+
+/// Issue the seat a serving identity from the cluster CA when it has none,
+/// when the CA changed, or when less than half its lifetime is left.
+/// Clients trust the CA, not the leaf, so a new identity takes effect for
+/// new connections at once. Returns whether the identity changed.
+pub fn refresh_serving(shared: &Shared, seat: &Seat) -> bool {
+    let Some(issuer) = shared.issuer.borrow().clone() else {
+        return false;
+    };
+    let now = crate::rt::wall_now();
+    let due =
+        seat.control.borrow().as_ref().is_none_or(|c| {
+            c.ca_der != issuer.der() || c.not_after < now + pki::SERVING_LIFETIME / 2
+        });
+    if !due {
+        return false;
+    }
+    let Ok(identity) = issuer.serving(&[shared.config.pod_ip], now, pki::SERVING_LIFETIME) else {
+        return false;
+    };
+    let Ok(tls) = identity.server_config(Some(shared.verifier.clone())) else {
+        return false;
+    };
+    *seat.control.borrow_mut() = Some(Rc::new(identity));
+    *seat.control_tls.borrow_mut() = Some(tls);
+    true
 }
 
 /// Compete for a seat when one is vacant. Paced to keep API load low.
@@ -390,7 +353,7 @@ pub async fn lottery(shared: Rc<Shared>, primary_changed: Rc<RefCell<(String, Op
             &election::now_micro(crate::rt::wall_now()),
         );
         let started = crate::rt::now();
-        let body = lease::with(&object, &spec, &my_seat_annotations(&shared, &seat));
+        let body = lease::with(&object, &spec, &my_seat_annotations(&shared));
         match lease::put(&shared.lease_api, &ns, &body).await {
             Ok(v) => {
                 seat.lease.set(lease_authority(started));
@@ -414,44 +377,6 @@ pub async fn lottery(shared: Rc<Shared>, primary_changed: Rc<RefCell<(String, Op
     }
 }
 
-/// Rotate the issuer root when due. The root is staged: offered, committed,
-/// and only then used.
-///
-/// Serving identities are not rotated in place. Clients pin the control
-/// certificate byte for byte and the webhook trusts it as its CA bundle, so
-/// swapping it while the seat is advertised breaks every pinned client until
-/// discovery catches up. Instead a seat whose serving identity is due drains
-/// (see [`serving_rotation_due`]): it releases its Lease, the primary removes
-/// its endpoint before its trust, and a fresh claim publishes new material
-/// before it is ready.
-fn rotate(shared: &Shared, seat: &Seat) {
-    let now = crate::rt::wall_now();
-    if seat.issuer.borrow().should_rotate(now) && seat.pending.borrow().is_none() {
-        let cluster = shared.cluster.borrow().clone();
-        if let Ok(p) = SeatIssuer::generate(&cluster, now, pki::ROOT_LIFETIME) {
-            *seat.pending.borrow_mut() = Some(Rc::new(p));
-        }
-    }
-    // Switch issuers only after the new root is committed.
-    let committed = {
-        let serving = shared.serving.borrow();
-        let pending = seat.pending.borrow();
-        match (&serving.record, pending.as_ref()) {
-            (Some(r), Some(p)) => r.keyring.root_committed(p.der()),
-            _ => false,
-        }
-    };
-    if committed && let Some(p) = seat.pending.borrow_mut().take() {
-        // Later claims of this process reuse the rotated issuer.
-        *shared.issuer.borrow_mut() = Some(CachedIssuer {
-            cluster: shared.cluster.borrow().clone(),
-            issuer: p.clone(),
-            offered: now,
-        });
-        *seat.issuer.borrow_mut() = p;
-    }
-}
-
 fn seat_still_mine(shared: &Shared, seat: &Rc<Seat>) -> bool {
     shared
         .seat
@@ -460,24 +385,14 @@ fn seat_still_mine(shared: &Shared, seat: &Rc<Seat>) -> bool {
         .is_some_and(|s| Rc::ptr_eq(s, seat))
 }
 
-/// Whether the seat must drain to replace its serving identity. Seats are
-/// staggered by index so they do not all drain together; the last one still
-/// drains well before expiry.
-pub fn serving_rotation_due(identity: &ServingIdentity, index: usize, now: SystemTime) -> bool {
-    let half = pki::SERVING_LIFETIME / 2;
-    let step = half / (annotations::MAX_SEATS as u32 + 1);
-    let remaining = half - step * (index.min(annotations::MAX_SEATS) as u32);
-    identity.not_after < now + remaining
-}
-
 /// Whether the ready annotation in `object` differs from what this seat would
 /// write now.
-fn ready_changed(shared: &Shared, seat: &Seat, object: &serde_json::Value) -> bool {
+fn ready_changed(shared: &Shared, object: &serde_json::Value) -> bool {
     let written = lease::observe(object)
         .annotations
         .get(annotations::READY)
         .cloned();
-    my_seat_annotations(shared, seat)
+    my_seat_annotations(shared)
         .remove(annotations::READY)
         .flatten()
         != written
@@ -507,14 +422,13 @@ pub async fn seat_task(
             &shared.config.node_name,
             shared.is_primary.get(),
             shared.stopping.get(),
-            serving_rotation_due(&seat.control.borrow(), seat.index, crate::rt::wall_now()),
-            ready_changed(&shared, &seat, &object),
+            ready_changed(&shared, &object),
         );
         match schedule.decide(now, inputs) {
             rules::Action::Wait => continue,
             rules::Action::Release => {
                 let spec = election::release(&lease::observe(&object).spec);
-                let a: BTreeMap<_, _> = my_seat_annotations(&shared, &seat)
+                let a: BTreeMap<_, _> = my_seat_annotations(&shared)
                     .into_keys()
                     .map(|k| (k, None))
                     .collect();
@@ -530,10 +444,12 @@ pub async fn seat_task(
             }
             rules::Action::Renew => {}
         }
-        rotate(&shared, &seat);
+        if refresh_serving(&shared, &seat) {
+            shared.changed.notify();
+        }
         let obs = lease::observe(&object);
         let spec = election::renew(&obs.spec, &election::now_micro(crate::rt::wall_now()));
-        let body = lease::with(&object, &spec, &my_seat_annotations(&shared, &seat));
+        let body = lease::with(&object, &spec, &my_seat_annotations(&shared));
         let started = crate::rt::now();
         schedule.put_started(started);
         match rt::timeout(
@@ -721,24 +637,35 @@ pub fn install_record(
             .map(|bytes| (generation, Arc::new(bytes)));
         s.roots = record.keyring.root_ders();
         shared.verifier.set_roots(&s.roots);
+        let issuer = record
+            .keyring
+            .ca
+            .as_ref()
+            .and_then(|ca| pki::ClusterIssuer::new(ca).ok())
+            .map(Rc::new);
+        *shared.issuer.borrow_mut() = issuer;
     }
     s.high_water = Some(record.clone());
     s.record = Some(record);
     s.confirmed = Some(confirmed);
     s.installs += 1;
     drop(s);
+    if let Some(seat) = shared.seat.borrow().clone() {
+        refresh_serving(shared, &seat);
+    }
     shared.changed.notify();
     Ok(())
 }
 
 /// Copy the committed image from the primary and verify it.
 async fn fetch_image(shared: &Shared) -> Result<(), Error> {
-    let (url, cert) = shared
+    let url = shared
         .primary
         .borrow()
         .endpoint
         .clone()
         .ok_or(Error::Unavailable)?;
+    let roots = shared.roots();
     let address: SocketAddr = url
         .strip_prefix("https://")
         .ok_or(Error::Unavailable)?
@@ -751,7 +678,7 @@ async fn fetch_image(shared: &Shared) -> Result<(), Error> {
     );
     let token = std::str::from_utf8(&token).map_err(|_| Error::Unavailable)?;
     let token = zeroize::Zeroizing::new(token.trim().to_owned());
-    let tls = server::pinned_client(&cert)?;
+    let tls = server::ca_client(&roots)?;
     let body = rt::timeout(Duration::from_secs(60), async {
         let tcp = Tcp::connect(address)
             .await
@@ -819,112 +746,33 @@ async fn fetch_image(shared: &Shared) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        kube::fake,
-        rules::keyring::{self, Durable, MAX_ROOTS, Offer},
-    };
+    use crate::kube::fake;
     use crate::{rules::election::Observer, rules::seat::claim_views};
-
-    fn unix(t: SystemTime) -> u64 {
-        t.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
-    }
-
-    /// Plan the keyring with one offer of `der` at `now`.
-    fn offer(d: &Durable, der: &[u8], seat: usize, now: SystemTime) -> Durable {
-        let offers = [Offer {
-            der: der.to_vec(),
-            seat: seat as u8,
-            holder: "p1".into(),
-        }];
-        let p = keyring::plan(&keyring::tests::policy(), d, &[], &offers, unix(now)).unwrap();
-        assert_eq!(p.refused_roots, 0);
-        p.durable
-    }
+    use std::time::SystemTime;
 
     #[test]
-    fn reclaims_reuse_the_issuer_root() {
+    fn serving_identity_follows_the_cluster_ca() {
         fake::run(|_, kube| async move {
             let shared = crate::shared::tests::shared(kube);
-            let first = new_seat(&shared, 0).unwrap();
-            let der = first.issuer.borrow().der().to_vec();
-            let mut d = offer(&Durable::default(), &der, 0, SystemTime::now());
-            drop(first);
-            // Reclaim of the same and of another index offers the same root.
-            for index in [0, 3] {
-                let seat = new_seat(&shared, index).unwrap();
-                assert_eq!(seat.issuer.borrow().der(), der.as_slice());
-                // The cached issuer is the one in use.
-                assert!(Rc::ptr_eq(
-                    &shared.issuer.borrow().as_ref().unwrap().issuer,
-                    &seat.issuer.borrow()
-                ));
-                d = offer(&d, seat.issuer.borrow().der(), index, SystemTime::now());
-            }
-            assert_eq!(d.roots.len(), 1);
-            assert!(d.root_committed(&der));
-        });
-    }
-
-    #[test]
-    fn issuer_is_replaced_near_expiry_idle_or_on_cluster_change() {
-        let now = SystemTime::now();
-        let cluster = "c1c1c1c1-0000-4000-8000-000000000001";
-        let cached = |at: SystemTime, offered: SystemTime| CachedIssuer {
-            cluster: cluster.into(),
-            issuer: Rc::new(SeatIssuer::generate(cluster, at, pki::ROOT_LIFETIME).unwrap()),
-            offered,
-        };
-        let fresh = cached(now, now);
-        assert!(issuer_reusable(&fresh, cluster, now));
-        assert!(!issuer_reusable(
-            &fresh,
-            "c2c2c2c2-0000-4000-8000-000000000002",
-            now
-        ));
-        // Less than half the root lifetime left.
-        let old = cached(now - pki::ROOT_LIFETIME / 2 - Duration::from_secs(60), now);
-        assert!(!issuer_reusable(&old, cluster, now));
-        // Not offered for a certificate lifetime: the keyring may retire it.
-        let idle = cached(now, now - wire::CERTIFICATE_LIFETIME);
-        assert!(!issuer_reusable(&idle, cluster, now));
-
-        fake::run(|_, kube| async move {
-            let shared = crate::shared::tests::shared(kube);
-            let der = new_seat(&shared, 0).unwrap().issuer.borrow().der().to_vec();
-            shared.issuer.borrow_mut().as_mut().unwrap().issuer = Rc::new(
-                SeatIssuer::generate(
-                    &shared.cluster.borrow(),
-                    SystemTime::now() - pki::ROOT_LIFETIME,
-                    pki::ROOT_LIFETIME + Duration::from_secs(3600),
-                )
-                .unwrap(),
-            );
+            // No CA yet: the seat has no serving identity and is not ready.
             let seat = new_seat(&shared, 0).unwrap();
-            let renewed = seat.issuer.borrow().der().to_vec();
-            assert_ne!(renewed, der);
-            assert!(issuer_reusable(
-                shared.issuer.borrow().as_ref().unwrap(),
-                &shared.cluster.borrow(),
-                SystemTime::now()
-            ));
-        });
-    }
-
-    #[test]
-    fn claim_churn_does_not_exhaust_roots() {
-        fake::run(|_, kube| async move {
-            let shared = crate::shared::tests::shared(kube);
-            let mut d = Durable::default();
-            let start = SystemTime::now();
-            for i in 0..(MAX_ROOTS * 3) {
-                let seat = new_seat(&shared, i % annotations::MAX_SEATS).unwrap();
-                // Offered while held, as the Lease annotation would.
-                let _ = my_seat_annotations(&shared, &seat);
-                let at = start + Duration::from_secs(60 * i as u64);
-                d = offer(&d, seat.issuer.borrow().der(), seat.index, at);
-                assert!(d.root_committed(seat.issuer.borrow().der()));
-            }
-            assert_eq!(d.roots.len(), 1);
+            assert!(seat.control.borrow().is_none());
+            assert!(!refresh_serving(&shared, &seat));
+            let issuer = Rc::new(crate::pki::tests::cluster_issuer(SystemTime::now()));
+            *shared.issuer.borrow_mut() = Some(issuer.clone());
+            assert!(refresh_serving(&shared, &seat));
+            let first = seat.control.borrow().clone().unwrap();
+            assert_eq!(first.ca_der, issuer.der());
+            assert!(seat.control_tls.borrow().is_some());
+            // A fresh identity is kept.
+            assert!(!refresh_serving(&shared, &seat));
+            // A new claim gets one at once.
+            assert!(new_seat(&shared, 1).unwrap().control.borrow().is_some());
+            // Another CA replaces it in place, without draining the seat.
+            let other = Rc::new(crate::pki::tests::cluster_issuer(SystemTime::now()));
+            *shared.issuer.borrow_mut() = Some(other.clone());
+            assert!(refresh_serving(&shared, &seat));
+            assert_eq!(seat.control.borrow().as_ref().unwrap().ca_der, other.der());
         });
     }
 
@@ -1032,13 +880,16 @@ mod tests {
     fn endpoints_annotation_roundtrip() {
         let e = vec![DiscoveredEndpoint {
             url: "https://10.0.0.1:8443".into(),
-            certificate: vec![1, 2, 3],
-            generation: "0-1-ab".into(),
+            ca: vec![1, 2, 3],
+            generation: "0-1".into(),
         }];
         let s = encode_endpoints(&e);
-        assert_eq!(parse_endpoints(Some(&s)), e);
-        assert!(parse_endpoints(Some(&"x".to_owned())).is_empty());
-        assert!(parse_endpoints(None).is_empty());
+        let ca = STANDARD.encode([1, 2, 3]);
+        assert_eq!(parse_endpoints(Some(&s), Some(&ca)), e);
+        // Without the CA annotation nothing can be trusted.
+        assert!(parse_endpoints(Some(&s), None).is_empty());
+        assert!(parse_endpoints(Some(&"x".to_owned()), Some(&ca)).is_empty());
+        assert!(parse_endpoints(None, Some(&ca)).is_empty());
     }
 
     #[test]
@@ -1123,27 +974,6 @@ mod tests {
             assert!(follow_once(&shared, crate::rt::now()).await.is_err());
             assert!(shared.serving.borrow().record.is_none());
         });
-    }
-
-    #[test]
-    fn serving_rotation_drains_staggered_before_expiry() {
-        let t = SystemTime::now();
-        let id = ServingIdentity::pinned(
-            &["127.0.0.1".parse().unwrap()],
-            &[],
-            t,
-            pki::SERVING_LIFETIME,
-        )
-        .unwrap();
-        assert!(!serving_rotation_due(&id, 0, t));
-        let mid = t + pki::SERVING_LIFETIME / 2 + Duration::from_secs(60);
-        assert!(serving_rotation_due(&id, 0, mid));
-        assert!(
-            !serving_rotation_due(&id, 3, mid),
-            "later seats drain later"
-        );
-        let late = t + pki::SERVING_LIFETIME - Duration::from_secs(3600);
-        assert!((0..annotations::MAX_SEATS).all(|i| serving_rotation_due(&id, i, late)));
     }
 
     #[test]

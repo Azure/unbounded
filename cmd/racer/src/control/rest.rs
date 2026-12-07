@@ -560,7 +560,7 @@ impl<I: Io + ?Sized> Transport<I> {
         }
     }
 
-    /// Use a discovered, pinned endpoint set instead of the static URL and trust.
+    /// Use a discovered endpoint set instead of the static URL and trust.
     ///
     /// Replaces the generation as well as idle connections, so a connection
     /// checked out under the previous set can never be recycled afterward.
@@ -696,7 +696,7 @@ impl<I: Io + ?Sized> Transport<I> {
     /// Reuse a connection to any current endpoint, else try each in ranked order.
     ///
     /// Every endpoint receives a share of the remaining deadline. Failures,
-    /// including pin mismatches against a stale endpoint, move on to the next
+    /// including certificate failures against a stale endpoint, move on to the next
     /// endpoint and finally report `Unavailable` so callers retry with backoff
     /// after discovery refreshes the set.
     async fn connect_discovered(
@@ -735,7 +735,7 @@ impl<I: Io + ?Sized> Transport<I> {
             let Ok(parsed) = endpoint(&candidate.url) else {
                 continue;
             };
-            let Ok(config) = pinned_tls_config(&candidate.certificate, identity) else {
+            let Ok(config) = ca_tls_config(&candidate.ca, identity) else {
                 continue;
             };
             let now = io.ctx().clock.now();
@@ -1251,14 +1251,14 @@ fn trust_epoch(trust: &[u8], identity: Option<Identity<'_>>) -> [u8; 32] {
     epoch.finalize().into()
 }
 
-/// Bind pooled reuse to one endpoint's URL, pin, election generation, and identity.
+/// Bind pooled reuse to one endpoint's URL, CA, election generation, and identity.
 fn discovered_epoch(endpoint: &DiscoveredEndpoint, identity: Option<Identity<'_>>) -> [u8; 32] {
     use sha2::Digest;
     let mut epoch = sha2::Sha256::new();
     epoch.update(b"racer-discovered-endpoint\0");
     for field in [
         endpoint.url.as_bytes(),
-        &endpoint.certificate,
+        &endpoint.ca,
         endpoint.generation.as_bytes(),
     ] {
         epoch.update((field.len() as u64).to_be_bytes());
@@ -1302,87 +1302,18 @@ fn rank(
     order
 }
 
-/// Accept exactly the pinned certificate, after full WebPKI verification against it.
-#[derive(Debug)]
-struct PinnedVerifier {
-    /// Exact DER end-entity certificate the server must present.
-    pinned: Vec<u8>,
-
-    /// Hostname, validity, usage, and signature checks rooted at the pin.
-    inner: Arc<rustls::client::WebPkiServerVerifier>,
-}
-
-impl rustls::client::danger::ServerCertVerifier for PinnedVerifier {
-    /// Require the exact pinned leaf with no chain, then delegate WebPKI checks.
-    fn verify_server_cert(
-        &self,
-        end_entity: &rustls::pki_types::CertificateDer<'_>,
-        intermediates: &[rustls::pki_types::CertificateDer<'_>],
-        server_name: &rustls::pki_types::ServerName<'_>,
-        ocsp: &[u8],
-        now: rustls::pki_types::UnixTime,
-    ) -> std::result::Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        if end_entity.as_ref() != self.pinned.as_slice() || !intermediates.is_empty() {
-            return Err(rustls::Error::InvalidCertificate(
-                rustls::CertificateError::UnknownIssuer,
-            ));
-        }
-        self.inner
-            .verify_server_cert(end_entity, intermediates, server_name, ocsp, now)
-    }
-
-    /// TLS 1.2 is never negotiated; delegate for completeness.
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &rustls::pki_types::CertificateDer<'_>,
-        dss: &rustls::DigitallySignedStruct,
-    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        self.inner.verify_tls12_signature(message, cert, dss)
-    }
-
-    /// Verify the handshake signature with the pinned key.
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &rustls::pki_types::CertificateDer<'_>,
-        dss: &rustls::DigitallySignedStruct,
-    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        self.inner.verify_tls13_signature(message, cert, dss)
-    }
-
-    /// Offer the provider's supported signature schemes.
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        self.inner.supported_verify_schemes()
-    }
-}
-
-/// Build TLS 1.3 configuration trusting only one pinned self-signed certificate.
-fn pinned_tls_config(
-    certificate: &[u8],
-    identity: Option<Identity<'_>>,
-) -> Result<rustls::ClientConfig> {
-    let provider = Arc::new(http1::tls::kernel_provider());
+/// Build TLS 1.3 configuration that verifies the server with WebPKI against
+/// the cluster CA `ca` as the only trust anchor.
+fn ca_tls_config(ca: &[u8], identity: Option<Identity<'_>>) -> Result<rustls::ClientConfig> {
     let mut roots = rustls::RootCertStore::empty();
     roots
-        .add(rustls::pki_types::CertificateDer::from(
-            certificate.to_vec(),
-        ))
+        .add(rustls::pki_types::CertificateDer::from(ca.to_vec()))
         .map_err(|_| Error::Unauthorized)?;
-    let inner = rustls::client::WebPkiServerVerifier::builder_with_provider(
-        Arc::new(roots),
-        provider.clone(),
-    )
-    .build()
-    .map_err(|_| Error::Unauthorized)?;
-    let builder = rustls::ClientConfig::builder_with_provider(provider)
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .map_err(|_| Error::Unauthorized)?
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(PinnedVerifier {
-            pinned: certificate.to_vec(),
-            inner,
-        }));
+    let builder =
+        rustls::ClientConfig::builder_with_provider(Arc::new(http1::tls::kernel_provider()))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(|_| Error::Unauthorized)?
+            .with_root_certificates(roots);
     finish_tls_config(builder, identity)
 }
 
@@ -1486,18 +1417,18 @@ mod discovery_tests {
         assert_eq!(health.avoid, Some([1; 32]));
     }
 
-    /// Endpoint epochs separate URL, pin, generation, and client identity.
+    /// Endpoint epochs separate URL, CA, generation, and client identity.
     #[test]
     fn discovered_epoch_binds_every_field() {
         let base = DiscoveredEndpoint {
             url: "https://10.0.0.1:8443".into(),
-            certificate: vec![1, 2],
+            ca: vec![1, 2],
             generation: "g".into(),
         };
         let mut url = base.clone();
         url.url = "https://10.0.0.2:8443".into();
-        let mut pin = base.clone();
-        pin.certificate = vec![1, 3];
+        let mut ca = base.clone();
+        ca.ca = vec![1, 3];
         let mut generation = base.clone();
         generation.generation = "h".into();
         let chain = vec![vec![9]];
@@ -1509,7 +1440,7 @@ mod discovery_tests {
         let epochs = [
             discovered_epoch(&base, None),
             discovered_epoch(&url, None),
-            discovered_epoch(&pin, None),
+            discovered_epoch(&ca, None),
             discovered_epoch(&generation, None),
             discovered_epoch(&base, Some(identity)),
         ];

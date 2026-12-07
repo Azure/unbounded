@@ -2415,9 +2415,7 @@ pub mod identity {
         }
 
         /// A chain issued by a fresh CA with `customize` applied to the leaf.
-        fn issued(
-            customize: impl FnOnce(&mut CertificateParams),
-        ) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+        fn issued(customize: impl FnOnce(&mut CertificateParams)) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
             let (ca, key) = ca();
             let (cluster, node) = ids();
             let (_, chain) = issue(&ca, &key, &cluster, &node, customize);
@@ -2466,10 +2464,7 @@ pub mod identity {
             assert_eq!(verify(&roots, &total).err(), Some(ChainError::Invalid));
             let mut trailing = chain[0].clone();
             trailing.push(0);
-            assert_eq!(
-                verify(&roots, &[trailing]).err(),
-                Some(ChainError::Invalid)
-            );
+            assert_eq!(verify(&roots, &[trailing]).err(), Some(ChainError::Invalid));
         }
 
         #[test]
@@ -2482,10 +2477,7 @@ pub mod identity {
             );
             // A root that is not a CA.
             let leaf = chain[0].clone();
-            assert_eq!(
-                verify(&[leaf], &chain).err(),
-                Some(ChainError::NoRoots)
-            );
+            assert_eq!(verify(&[leaf], &chain).err(), Some(ChainError::NoRoots));
             // A valid CA that did not issue the chain.
             let (other, _) = ca();
             assert_eq!(
@@ -2527,8 +2519,14 @@ pub mod identity {
         fn rejects_extended_key_usage_other_than_exactly_client_auth() {
             rejected(|p| p.extended_key_usages.clear());
             rejected(|p| p.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth]);
-            rejected(|p| p.extended_key_usages.push(ExtendedKeyUsagePurpose::ServerAuth));
-            rejected(|p| p.extended_key_usages.push(ExtendedKeyUsagePurpose::CodeSigning));
+            rejected(|p| {
+                p.extended_key_usages
+                    .push(ExtendedKeyUsagePurpose::ServerAuth)
+            });
+            rejected(|p| {
+                p.extended_key_usages
+                    .push(ExtendedKeyUsagePurpose::CodeSigning)
+            });
             rejected(|p| {
                 p.extended_key_usages
                     .push(ExtendedKeyUsagePurpose::Other(vec![1, 3, 6, 1, 4, 1, 99]))
@@ -2563,10 +2561,7 @@ pub mod identity {
                     "spiffe://33333333-3333-4333-8333-333333333333/node/{NODE}"
                 ))]
             });
-            assert_eq!(
-                verify(&roots, &chain).err(),
-                Some(ChainError::WrongCluster)
-            );
+            assert_eq!(verify(&roots, &chain).err(), Some(ChainError::WrongCluster));
         }
 
         #[test]
@@ -2598,12 +2593,15 @@ pub mod identity {
             let (other, _) = ca();
             let roots = vec![short.der().to_vec(), other.der().to_vec()];
             let got = verify(&roots, &chain).unwrap();
-            let soon = soon.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+            let soon = soon
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
             assert_eq!(got.expires, soon);
             // Past the root's NotAfter nothing verifies.
-            let late = rustls::pki_types::UnixTime::since_unix_epoch(std::time::Duration::from_secs(
-                soon + 1,
-            ));
+            let late = rustls::pki_types::UnixTime::since_unix_epoch(
+                std::time::Duration::from_secs(soon + 1),
+            );
             assert!(verify_node_chain(&roots, &chain, CLUSTER, late).is_err());
         }
 

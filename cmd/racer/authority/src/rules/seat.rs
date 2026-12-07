@@ -212,8 +212,6 @@ pub struct RenewInputs {
     pub stopping: bool,
     /// Another live seat on this Node with a lower index.
     pub duplicate: bool,
-    /// The serving identity is due, see `seat::serving_rotation_due`.
-    pub rotation: bool,
     /// The seat is at or beyond the desired count and this Pod is not primary.
     pub shrink: bool,
     /// The READY annotation would change.
@@ -232,7 +230,6 @@ impl RenewInputs {
         node: &str,
         is_primary: bool,
         stopping: bool,
-        rotation: bool,
         ready_changed: bool,
     ) -> Self {
         let duplicate = live.is_some_and(|view| {
@@ -247,7 +244,6 @@ impl RenewInputs {
         Self {
             stopping,
             duplicate,
-            rotation,
             shrink,
             ready_changed,
         }
@@ -294,7 +290,7 @@ impl SeatRenew {
 
     /// Decide on wake at `now`.
     pub fn decide(&mut self, now: Instant, i: RenewInputs) -> Action {
-        if i.stopping || i.duplicate || i.shrink || i.rotation {
+        if i.stopping || i.duplicate || i.shrink {
             return Action::Release;
         }
         if now < self.next {
@@ -636,10 +632,6 @@ mod tests {
                 ..Default::default()
             },
             RenewInputs {
-                rotation: true,
-                ..Default::default()
-            },
-            RenewInputs {
                 shrink: true,
                 ..Default::default()
             },
@@ -691,21 +683,21 @@ mod tests {
             seat_nodes: vec!["n1".into(), "n2".into(), "n1".into()],
             ..Default::default()
         };
-        let i = RenewInputs::from_view(Some(&v), 2, "n1", false, false, false, false);
+        let i = RenewInputs::from_view(Some(&v), 2, "n1", false, false, false);
         assert!(i.duplicate && i.shrink);
-        let i = RenewInputs::from_view(Some(&v), 2, "n1", true, false, false, false);
+        let i = RenewInputs::from_view(Some(&v), 2, "n1", true, false, false);
         assert!(!i.shrink, "the primary keeps its seat");
-        let i = RenewInputs::from_view(Some(&v), 1, "n2", false, false, false, false);
+        let i = RenewInputs::from_view(Some(&v), 1, "n2", false, false, false);
         assert!(!i.duplicate && !i.shrink);
         // A stale (not live) primary view releases nothing: its annotations
         // describe seats that may no longer exist.
-        let stale = RenewInputs::from_view(None, 2, "n1", false, false, false, false);
+        let stale = RenewInputs::from_view(None, 2, "n1", false, false, false);
         assert!(!stale.duplicate && !stale.shrink);
         let none = PrimaryView {
             holder: None,
             ..v.clone()
         };
-        assert!(!RenewInputs::from_view(Some(&none), 5, "x", false, false, false, false).shrink);
+        assert!(!RenewInputs::from_view(Some(&none), 5, "x", false, false, false).shrink);
     }
 
     const C: &str = "c1c1c1c1-0000-4000-8000-000000000001";

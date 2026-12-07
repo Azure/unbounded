@@ -11,10 +11,19 @@
 //! # Durable state
 //!
 //! The operator creates the `racer-state` Secret empty. Its UID is the cluster
-//! ID. The primary stores counters, content hashes, the cache keyring, trust
-//! roots, retired roots, and a writer fence in it. Publications do not fit in
-//! a Secret, so seats copy the current image from the primary and accept it
-//! only when its hash matches the committed record.
+//! ID. The primary stores counters, content hashes, the cache keyring, the
+//! cluster CA certificate and key, and a writer fence in it. Publications do
+//! not fit in a Secret, so seats copy the current image from the primary and
+//! accept it only when its hash matches the committed record.
+//!
+//! # Trust
+//!
+//! The first primary creates one cluster CA and commits it with its first
+//! record, under the same term fencing as every other write. Every seat
+//! loads it from the committed record and signs its serving certificate and
+//! node certificates with it. Clients read the CA from the primary Lease and
+//! verify seats with WebPKI; nodes get it as the only peer trust root in the
+//! keyring bundle.
 //!
 //! # Fencing
 //!

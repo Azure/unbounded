@@ -21,11 +21,9 @@ pub const MAX_SEATS: usize = 16;
 /// Lease annotation: control API URL, `https://<pod-ip>:<port>`.
 pub const ENDPOINT: &str = "racer.unbounded-cloud.io/endpoint";
 
-/// Lease annotation: base64 DER self-signed control serving certificate.
-pub const SERVING_CERTIFICATE: &str = "racer.unbounded-cloud.io/serving-certificate";
-
-/// Lease annotation: base64 DER issuer root of this seat.
-pub const ISSUER_CERTIFICATE: &str = "racer.unbounded-cloud.io/issuer-certificate";
+/// Primary Lease annotation: base64 DER of the cluster CA certificate,
+/// which every endpoint's serving certificate chains to.
+pub const CLUSTER_CA: &str = "racer.unbounded-cloud.io/cluster-ca";
 
 /// Lease annotation: decimal publication sequence served, present only when ready.
 pub const READY: &str = "racer.unbounded-cloud.io/ready";
@@ -52,7 +50,8 @@ pub const SEATS: &str = "racer.unbounded-cloud.io/seats";
 
 /// Primary Lease annotation: JSON list of ready endpoints for all Pods.
 ///
-/// Each item is `{"url": "...", "certificate": "<base64 DER>", "generation": "..."}`.
+/// Each item is `{"url": "...", "generation": "..."}`. Clients trust
+/// [`CLUSTER_CA`] for all of them.
 pub const ENDPOINTS: &str = "racer.unbounded-cloud.io/endpoints";
 
 /// Pod annotation: JSON `{"shares": 4, "rdma_nics": [...], "capacity_bytes": N}`

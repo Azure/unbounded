@@ -369,7 +369,7 @@ impl Server {
                 .seat
                 .borrow()
                 .as_ref()
-                .map(|s| s.control_tls.borrow().clone())
+                .and_then(|s| s.control_tls.borrow().clone())
             else {
                 continue;
             };
@@ -563,16 +563,14 @@ impl Server {
         if !self.shared.ready() {
             return Err(ProtocolFailure::Unavailable.into());
         }
-        let seat = self
+        let write = self.write_slot()?;
+        let issuer = self
             .shared
-            .seat
+            .issuer
             .borrow()
             .clone()
             .ok_or(ProtocolFailure::Unavailable)?;
-        let write = self.write_slot()?;
-        let chain = seat
-            .issuer
-            .borrow()
+        let chain = issuer
             .issue(
                 &cluster,
                 &caller.node.uid,
@@ -854,123 +852,26 @@ pub fn block_devices(annotations: &std::collections::BTreeMap<String, String>) -
     (!v.is_empty() && v.len() <= 1024 && regex::Regex::new(v).is_ok()).then(|| v.clone())
 }
 
-/// Check a server certificate against a pin before any credential is sent.
-///
-/// The presented end entity must equal the pin byte for byte, arrive without
-/// intermediates, be within validity, carry a valid self-signature, not be a
-/// CA, allow serverAuth, and name `name` in its SANs. The pin alone proves
-/// key possession through the handshake; the rest refuses a mis-issued or
-/// repurposed certificate even if it was advertised.
-pub fn check_pinned(
-    pin: &[u8],
-    end_entity: &[u8],
-    intermediates: usize,
-    name: &rustls::pki_types::ServerName<'_>,
-    now: u64,
-) -> Result<(), rustls::Error> {
-    use rustls::{CertificateError, Error};
-    use x509_parser::extensions::GeneralName;
-    let bad = |e: CertificateError| Error::InvalidCertificate(e);
-    if end_entity != pin || intermediates != 0 {
-        return Err(bad(CertificateError::UnknownIssuer));
+/// TLS 1.3 client config that verifies the server with WebPKI against the
+/// cluster CA in `roots`, before any credential is sent.
+pub fn ca_client(roots: &[Vec<u8>]) -> Result<Arc<rustls::ClientConfig>, crate::Error> {
+    let mut store = rustls::RootCertStore::empty();
+    for r in roots {
+        store
+            .add(rustls::pki_types::CertificateDer::from(r.clone()))
+            .map_err(|_| crate::Error::Unavailable)?;
     }
-    let (rest, c) =
-        x509_parser::parse_x509_certificate(pin).map_err(|_| bad(CertificateError::BadEncoding))?;
-    if !rest.is_empty() {
-        return Err(bad(CertificateError::BadEncoding));
+    if store.is_empty() {
+        return Err(crate::Error::Unavailable);
     }
-    let t = i64::try_from(now).unwrap_or(i64::MAX);
-    if t < c.validity().not_before.timestamp() {
-        return Err(bad(CertificateError::NotValidYet));
-    }
-    if t >= c.validity().not_after.timestamp() {
-        return Err(bad(CertificateError::Expired));
-    }
-    if c.issuer() != c.subject() || c.verify_signature(None).is_err() {
-        return Err(bad(CertificateError::BadSignature));
-    }
-    match c.basic_constraints() {
-        Ok(None) => {}
-        Ok(Some(b)) if !b.value.ca => {}
-        _ => return Err(bad(CertificateError::InvalidPurpose)),
-    }
-    match c.extended_key_usage() {
-        Ok(Some(e)) if e.value.server_auth => {}
-        _ => return Err(bad(CertificateError::InvalidPurpose)),
-    }
-    let names = match c.subject_alternative_name() {
-        Ok(Some(san)) => san.value.general_names.clone(),
-        _ => return Err(bad(CertificateError::NotValidForName)),
-    };
-    let matches = names.iter().any(|n| match (n, name) {
-        (GeneralName::IPAddress(b), rustls::pki_types::ServerName::IpAddress(ip)) => {
-            match std::net::IpAddr::from(*ip) {
-                std::net::IpAddr::V4(v) => *b == v.octets().as_slice(),
-                std::net::IpAddr::V6(v) => *b == v.octets().as_slice(),
-            }
-        }
-        (GeneralName::DNSName(d), rustls::pki_types::ServerName::DnsName(n)) => {
-            d.eq_ignore_ascii_case(n.as_ref())
-        }
-        _ => false,
-    });
-    if !matches {
-        return Err(bad(CertificateError::NotValidForName));
-    }
-    Ok(())
-}
-
-/// TLS client config pinning one exact self-signed certificate. See
-/// [`check_pinned`].
-pub fn pinned_client(certificate: &[u8]) -> Result<Arc<rustls::ClientConfig>, crate::Error> {
-    #[derive(Debug)]
-    struct Pin(Vec<u8>, rustls::crypto::WebPkiSupportedAlgorithms);
-    impl rustls::client::danger::ServerCertVerifier for Pin {
-        fn verify_server_cert(
-            &self,
-            end_entity: &rustls::pki_types::CertificateDer<'_>,
-            intermediates: &[rustls::pki_types::CertificateDer<'_>],
-            name: &rustls::pki_types::ServerName<'_>,
-            _: &[u8],
-            now: rustls::pki_types::UnixTime,
-        ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-            check_pinned(
-                &self.0,
-                end_entity.as_ref(),
-                intermediates.len(),
-                name,
-                now.as_secs(),
-            )?;
-            Ok(rustls::client::danger::ServerCertVerified::assertion())
-        }
-        fn verify_tls12_signature(
-            &self,
-            m: &[u8],
-            c: &rustls::pki_types::CertificateDer<'_>,
-            d: &rustls::DigitallySignedStruct,
-        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-            rustls::crypto::verify_tls12_signature(m, c, d, &self.1)
-        }
-        fn verify_tls13_signature(
-            &self,
-            m: &[u8],
-            c: &rustls::pki_types::CertificateDer<'_>,
-            d: &rustls::DigitallySignedStruct,
-        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-            rustls::crypto::verify_tls13_signature(m, c, d, &self.1)
-        }
-        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-            self.1.supported_schemes()
-        }
-    }
-    let provider = rustls::crypto::ring::default_provider();
-    let algorithms = provider.signature_verification_algorithms;
-    let config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .map_err(|_| crate::Error::InvalidConfiguration)?
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(Pin(certificate.to_vec(), algorithms)))
-        .with_no_client_auth();
+    let config = rustls::ClientConfig::builder_with_details(
+        Arc::new(rustls::crypto::ring::default_provider()),
+        crate::rt::time_provider(),
+    )
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .map_err(|_| crate::Error::InvalidConfiguration)?
+    .with_root_certificates(store)
+    .with_no_client_auth();
     Ok(Arc::new(config))
 }
 
@@ -989,7 +890,6 @@ mod tests {
     use super::*;
     use crate::{
         kube::fake,
-        pki::ServingIdentity,
         rt::{Executor, Tcp},
     };
     use rustls::pki_types::ServerName;
@@ -999,60 +899,6 @@ mod tests {
 
     fn ip_name(ip: &str) -> ServerName<'static> {
         ServerName::IpAddress(ip.parse::<std::net::IpAddr>().unwrap().into())
-    }
-
-    fn now() -> u64 {
-        unix_now()
-    }
-
-    #[test]
-    fn pinned_accepts_only_a_valid_self_signed_server_leaf() {
-        let t = SystemTime::now();
-        let ip: std::net::IpAddr = POD_IP.parse().unwrap();
-        let names = vec!["racer-webhook.racer-system.svc".to_owned()];
-        let good = ServingIdentity::pinned(&[ip], &names, t, Duration::from_secs(3600)).unwrap();
-        let pin = &good.leaf_der;
-        check_pinned(pin, pin, 0, &ip_name(POD_IP), now()).unwrap();
-        check_pinned(
-            pin,
-            pin,
-            0,
-            &ServerName::try_from("RACER-webhook.racer-system.svc").unwrap(),
-            now(),
-        )
-        .unwrap();
-        // Wrong name, intermediates, other bytes, time.
-        assert!(check_pinned(pin, pin, 0, &ip_name("127.0.0.9"), now()).is_err());
-        assert!(
-            check_pinned(
-                pin,
-                pin,
-                0,
-                &ServerName::try_from("x.example").unwrap(),
-                now()
-            )
-            .is_err()
-        );
-        assert!(check_pinned(pin, pin, 1, &ip_name(POD_IP), now()).is_err());
-        let other = ServingIdentity::pinned(&[ip], &names, t, Duration::from_secs(3600)).unwrap();
-        assert!(check_pinned(pin, &other.leaf_der, 0, &ip_name(POD_IP), now()).is_err());
-        assert!(check_pinned(pin, pin, 0, &ip_name(POD_IP), now() + 7200).is_err());
-        assert!(check_pinned(pin, pin, 0, &ip_name(POD_IP), now() - 3600).is_err());
-        // A pinned CA, or a leaf signed by someone else, is refused.
-        let issued =
-            ServingIdentity::generate(&[ip], &names, t, Duration::from_secs(3600)).unwrap();
-        let (ca, leaf) = (&issued.ca_der, &issued.leaf_der);
-        assert!(check_pinned(ca, ca, 0, &ip_name(POD_IP), now()).is_err());
-        assert!(check_pinned(leaf, leaf, 0, &ip_name(POD_IP), now()).is_err());
-        // No serverAuth EKU.
-        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
-        let mut p = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
-        p.subject_alt_names.push(rcgen::SanType::IpAddress(ip));
-        p.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
-        let client_only = p.self_signed(&key).unwrap().der().to_vec();
-        assert!(check_pinned(&client_only, &client_only, 0, &ip_name(POD_IP), now()).is_err());
-        // Garbage pin.
-        assert!(check_pinned(b"x", b"x", 0, &ip_name(POD_IP), now()).is_err());
     }
 
     #[test]
@@ -1076,20 +922,46 @@ mod tests {
     }
 
     /// A shared state holding a seat, but not ready to serve.
+    /// Returns the cluster CA the seat's serving certificate chains to.
     fn seated(kube: Rc<crate::kube::Kube>) -> (Rc<Shared>, Vec<u8>) {
         let shared = crate::shared::tests::shared(kube);
+        let issuer = crate::pki::tests::cluster_issuer(SystemTime::now());
+        let ca = issuer.der().to_vec();
+        *shared.issuer.borrow_mut() = Some(Rc::new(issuer));
         let seat = crate::seat::new_seat(&shared, 0).unwrap();
-        let pin = seat.control.borrow().leaf_der.clone();
         *shared.seat.borrow_mut() = Some(Rc::new(seat));
-        (shared, pin)
+        (shared, ca)
     }
 
-    async fn connect(address: std::net::SocketAddr, pin: &[u8]) -> std::io::Result<Conn> {
+    async fn connect(address: std::net::SocketAddr, ca: &[u8]) -> std::io::Result<Conn> {
+        connect_as(address, ca, POD_IP).await
+    }
+
+    async fn connect_as(
+        address: std::net::SocketAddr,
+        ca: &[u8],
+        name: &str,
+    ) -> std::io::Result<Conn> {
         let tcp = Tcp::connect(address).await?;
-        let tls = pinned_client(pin).unwrap();
-        Ok(Conn::new(
-            TlsStream::client(tcp, tls, ip_name(POD_IP)).await?,
-        ))
+        let tls = ca_client(&[ca.to_vec()]).unwrap();
+        Ok(Conn::new(TlsStream::client(tcp, tls, ip_name(name)).await?))
+    }
+
+    #[test]
+    fn clients_verify_the_cluster_ca_and_the_seat_address() {
+        fake::run(|_, kube| async move {
+            let (shared, ca) = seated(kube);
+            let listener = Listener::bind(format!("{POD_IP}:0").parse().unwrap()).unwrap();
+            let address = listener.local_addr().unwrap();
+            rt::spawn(Server::with_budget(shared.clone(), budget()).run(listener)).unwrap();
+            assert!(connect(address, &ca).await.is_ok());
+            // Another CA, or another address than the certificate names.
+            let other = crate::pki::tests::cluster_issuer(SystemTime::now());
+            assert!(connect(address, other.der()).await.is_err());
+            assert!(connect_as(address, &ca, "127.0.0.9").await.is_err());
+            assert!(ca_client(&[]).is_err());
+            shared.stopping.set(true);
+        });
     }
 
     /// The server ends the connection without a response, promptly.
@@ -1113,24 +985,24 @@ mod tests {
     #[test]
     fn slow_and_stalled_requests_are_cut_and_capacity_is_bounded() {
         fake::run(|_, kube| async move {
-            let (shared, pin) = seated(kube);
+            let (shared, ca) = seated(kube);
             let listener = Listener::bind(format!("{POD_IP}:0").parse().unwrap()).unwrap();
             let address = listener.local_addr().unwrap();
             rt::spawn(Server::with_budget(shared.clone(), budget()).run(listener)).unwrap();
 
             // Idle: no request byte at all.
             let started = crate::rt::now();
-            let mut idle = connect(address, &pin).await.unwrap();
+            let mut idle = connect(address, &ca).await.unwrap();
             assert!(closed_without_reply(&mut idle).await);
             assert!(started.elapsed() < Duration::from_secs(2));
 
             // Slowloris head: the first byte arrives, the rest never does.
-            let mut slow = connect(address, &pin).await.unwrap();
+            let mut slow = connect(address, &ca).await.unwrap();
             slow.tls.write_all(b"GET /v1/snap").await.unwrap();
             assert!(closed_without_reply(&mut slow).await);
 
             // Stalled bootstrap body.
-            let mut body = connect(address, &pin).await.unwrap();
+            let mut body = connect(address, &ca).await.unwrap();
             body.tls
                 .write_all(
                     format!(
@@ -1144,7 +1016,7 @@ mod tests {
             assert!(closed_without_reply(&mut body).await);
 
             // Not ready: 503 with Retry-After, and the connection is reusable.
-            let mut ok = connect(address, &pin).await.unwrap();
+            let mut ok = connect(address, &ca).await.unwrap();
             for _ in 0..2 {
                 ok.tls
                     .write_all(&http::request("GET", "x", wire::KEYRING_PATH, &[], &[]))
@@ -1164,10 +1036,10 @@ mod tests {
             // Connection cap of 3: the fourth is refused during handshake.
             let mut held = Vec::new();
             for _ in 0..3 {
-                held.push(connect(address, &pin).await.unwrap());
+                held.push(connect(address, &ca).await.unwrap());
             }
             assert!(
-                rt::timeout(Duration::from_secs(3), connect(address, &pin))
+                rt::timeout(Duration::from_secs(3), connect(address, &ca))
                     .await
                     .unwrap()
                     .is_err()
@@ -1175,7 +1047,7 @@ mod tests {
             drop(held);
             rt::sleep(Duration::from_millis(50)).await;
             // Capacity returns once connections end.
-            let mut again = connect(address, &pin).await.unwrap();
+            let mut again = connect(address, &ca).await.unwrap();
             again
                 .tls
                 .write_all(&http::request("GET", "x", "/v1/x", &[], &[]))
@@ -1189,7 +1061,7 @@ mod tests {
     #[test]
     fn stalled_handshakes_are_bounded_separately() {
         fake::run(|_, kube| async move {
-            let (shared, pin) = seated(kube);
+            let (shared, ca) = seated(kube);
             let listener = Listener::bind(format!("{POD_IP}:0").parse().unwrap()).unwrap();
             let address = listener.local_addr().unwrap();
             rt::spawn(Server::with_budget(shared.clone(), budget()).run(listener)).unwrap();
@@ -1199,14 +1071,14 @@ mod tests {
             let b = Tcp::connect(address).await.unwrap();
             rt::sleep(Duration::from_millis(50)).await;
             assert!(
-                rt::timeout(Duration::from_secs(3), connect(address, &pin))
+                rt::timeout(Duration::from_secs(3), connect(address, &ca))
                     .await
                     .unwrap()
                     .is_err()
             );
             // The handshake deadline frees them.
             rt::sleep(Duration::from_millis(500)).await;
-            assert!(connect(address, &pin).await.is_ok());
+            assert!(connect(address, &ca).await.is_ok());
             drop((a, b));
             shared.stopping.set(true);
         });
@@ -1338,7 +1210,7 @@ mod tests {
     fn unread_error_bodies_are_never_parsed_as_requests() {
         type Pipelined<'a> = (&'a str, &'a str, &'a [(&'a str, &'a str)], u16);
         fake::run(|_, kube| async move {
-            let (shared, pin) = seated(kube);
+            let (shared, ca) = seated(kube);
             let listener = Listener::bind(format!("{POD_IP}:0").parse().unwrap()).unwrap();
             let address = listener.local_addr().unwrap();
             rt::spawn(Server::with_budget(shared.clone(), budget()).run(listener)).unwrap();
@@ -1352,7 +1224,7 @@ mod tests {
                 ("GET", wire::SNAPSHOT_PATH, &[], 400),
             ];
             for (method, target, headers, want) in cases {
-                let mut c = connect(address, &pin).await.unwrap();
+                let mut c = connect(address, &ca).await.unwrap();
                 let mut out = http::request(method, "x", target, headers, &smuggled);
                 // And a pipelined request after the body.
                 out.extend_from_slice(&smuggled);
@@ -1362,7 +1234,7 @@ mod tests {
             }
             // Control: a bodiless error keeps the connection, so the
             // pipelined request is answered.
-            let mut c = connect(address, &pin).await.unwrap();
+            let mut c = connect(address, &ca).await.unwrap();
             let mut out = http::request("GET", "x", "/nope", &[], &[]);
             out.extend_from_slice(&smuggled);
             c.tls.write_all(&out).await.unwrap();
@@ -1382,7 +1254,7 @@ mod tests {
     #[test]
     fn bootstrap_admission_is_held_across_the_body_read() {
         fake::run(|_, kube| async move {
-            let (shared, pin) = seated(kube);
+            let (shared, ca) = seated(kube);
             let listener = Listener::bind(format!("{POD_IP}:0").parse().unwrap()).unwrap();
             let address = listener.local_addr().unwrap();
             // One bootstrap slot; a long body deadline.
@@ -1392,7 +1264,7 @@ mod tests {
                 ..budget()
             };
             rt::spawn(Server::with_budget(shared.clone(), budget).run(listener)).unwrap();
-            let mut a = connect(address, &pin).await.unwrap();
+            let mut a = connect(address, &ca).await.unwrap();
             a.tls
                 .write_all(&post_head(wire::BOOTSTRAP_PATH, 100))
                 .await
@@ -1400,7 +1272,7 @@ mod tests {
             a.tls.write_all(b"{").await.unwrap();
             rt::sleep(Duration::from_millis(100)).await;
             // A second enrollment is refused before its body is buffered.
-            let mut b = connect(address, &pin).await.unwrap();
+            let mut b = connect(address, &ca).await.unwrap();
             let mut req = post_head(wire::BOOTSTRAP_PATH, 2);
             req.extend_from_slice(b"{}");
             b.tls.write_all(&req).await.unwrap();
@@ -1410,7 +1282,7 @@ mod tests {
             drop(b);
             // The stalled body times out and frees the slot.
             assert!(closed_without_reply(&mut a).await);
-            let mut c = connect(address, &pin).await.unwrap();
+            let mut c = connect(address, &ca).await.unwrap();
             c.tls.write_all(&req).await.unwrap();
             // Admitted; the seat is not ready.
             assert_eq!(response(&mut c).await.0, 503);

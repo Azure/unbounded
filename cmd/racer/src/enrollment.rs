@@ -71,10 +71,10 @@ pub struct Enrollment<H: Host> {
 
     roots: RefCell<Vec<Vec<u8>>>,
 
-    /// Set when the last issued chain did not verify against `roots`. Each
-    /// seat signs with its own issuer root, and a key feed served by another
-    /// seat can lag the record that committed it, so startup may retry this
-    /// with fresh trust. Nothing that failed verification is ever accepted.
+    /// Set when the last issued chain did not verify against `roots`. A key
+    /// feed served by another seat can lag the record that committed the
+    /// cluster CA, so startup may retry this with fresh trust. Nothing that
+    /// failed verification is ever accepted.
     untrusted_chain: Cell<bool>,
 
     host: H,

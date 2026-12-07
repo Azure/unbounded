@@ -2,7 +2,8 @@
 //!
 //! Connect failures are covered in `transport.rs`. These tests cover a live
 //! seat that returns an error status, a stale 200 seen by the caller, and the
-//! rule that no request bytes reach a seat whose certificate does not match.
+//! rule that no request bytes reach a seat whose certificate does not chain
+//! to the endpoint's CA.
 
 use racer::control::rest::{DiscoveredEndpoint, Method, Transport};
 use std::{
@@ -26,7 +27,8 @@ use testing::{FixtureIo, TestIdentity, TestTransport as _};
 struct Seat {
     port: u16,
 
-    certificate: Vec<u8>,
+    /// CA that issued this seat's serving certificate.
+    ca: Vec<u8>,
 
     status: Arc<AtomicU16>,
 
@@ -42,11 +44,15 @@ struct Seat {
 impl Seat {
     /// Serve `name` in each body. A `wrong_name` certificate fails hostname checks.
     fn new(name: &'static str, status: u16) -> Self {
+        let ca_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+        let mut ca = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Constrained(0));
+        let ca = ca.self_signed(&ca_key).unwrap();
         let mut params = rcgen::CertificateParams::new(vec!["127.0.0.1".into()]).unwrap();
         params.is_ca = rcgen::IsCa::ExplicitNoCa;
         params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
         let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
-        let cert = params.self_signed(&key).unwrap();
+        let cert = params.signed_by(&key, &ca, &ca_key).unwrap();
         let config = Arc::new(
             rustls::ServerConfig::builder_with_provider(Arc::new(
                 rustls::crypto::ring::default_provider(),
@@ -55,7 +61,7 @@ impl Seat {
             .unwrap()
             .with_client_cert_verifier(Arc::new(AnyClient))
             .with_single_cert(
-                vec![cert.der().clone()],
+                vec![cert.der().clone(), ca.der().clone()],
                 rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
             )
             .unwrap(),
@@ -128,7 +134,7 @@ impl Seat {
         });
         Self {
             port,
-            certificate: cert.der().to_vec(),
+            ca: ca.der().to_vec(),
             status,
             requests,
             heads,
@@ -137,16 +143,16 @@ impl Seat {
         }
     }
 
-    fn endpoint(&self, pin: &[u8]) -> DiscoveredEndpoint {
+    fn endpoint(&self, ca: &[u8]) -> DiscoveredEndpoint {
         DiscoveredEndpoint {
             url: format!("https://127.0.0.1:{}", self.port),
-            certificate: pin.to_vec(),
+            ca: ca.to_vec(),
             generation: "g".into(),
         }
     }
 
-    fn pinned(&self) -> DiscoveredEndpoint {
-        self.endpoint(&self.certificate)
+    fn trusted(&self) -> DiscoveredEndpoint {
+        self.endpoint(&self.ca)
     }
 
     fn requests(&self) -> usize {
@@ -253,7 +259,7 @@ fn live_seat_error_status_fails_over_and_stays_away() {
     for identity in [None, Some(&identity)] {
         let bad = Seat::new("bad", 503);
         let good = Seat::new("good", 200);
-        let transport = transport(vec![bad.pinned(), good.pinned()]);
+        let transport = transport(vec![bad.trusted(), good.trusted()]);
         let mut previous = 0;
         for _ in 0..12 {
             let (status, body) = get(&transport, identity, None).unwrap();
@@ -277,7 +283,7 @@ fn live_seat_auth_rejection_fails_over() {
     for status in [401, 403] {
         let bad = Seat::new("bad", status);
         let good = Seat::new("good", 200);
-        let transport = transport(vec![bad.pinned(), good.pinned()]);
+        let transport = transport(vec![bad.trusted(), good.trusted()]);
         for _ in 0..6 {
             let _ = get(&transport, None, None).unwrap();
         }
@@ -294,7 +300,7 @@ fn preferred_seat_is_demoted_by_status_and_by_caller() {
     let identity = TestIdentity::new(&ca, &ca_key);
     let a = Seat::new("a", 200);
     let b = Seat::new("b", 200);
-    let transport = transport(vec![a.pinned(), b.pinned()]);
+    let transport = transport(vec![a.trusted(), b.trusted()]);
     let first = get(&transport, Some(&identity), None).unwrap().1;
     for _ in 0..4 {
         assert_eq!(get(&transport, Some(&identity), None).unwrap().1, first);
@@ -320,12 +326,12 @@ fn preferred_seat_is_demoted_by_status_and_by_caller() {
     assert!(current.requests() >= 6);
 }
 
-/// A bearer token reaches only a seat whose certificate matches its pin.
+/// A bearer token reaches only a seat whose certificate chains to its CA.
 #[test]
 fn bearer_is_sent_only_after_pin_validation() {
     let impostor = Seat::new("impostor", 200);
     let good = Seat::new("good", 200);
-    let transport = transport(vec![impostor.endpoint(&good.certificate), good.pinned()]);
+    let transport = transport(vec![impostor.endpoint(&good.ca), good.trusted()]);
     for _ in 0..6 {
         assert_eq!(get(&transport, None, Some("secret-token")).unwrap().0, 200);
     }

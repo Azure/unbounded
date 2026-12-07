@@ -372,7 +372,7 @@ fn cold_start_elects_commits_serves_and_fails_closed() {
     let record = w.record();
     assert_eq!(record["cluster"], SECRET_UID);
     assert_eq!(record["sequence"], 1);
-    assert!(record["keyring"]["roots"].as_array().unwrap().len() >= 2);
+    assert!(record["keyring"]["ca"]["certificate"].is_string());
     let primary = w
         .api
         .object(&lease_path(annotations::PRIMARY_LEASE))
@@ -401,7 +401,7 @@ fn cold_start_elects_commits_serves_and_fails_closed() {
         };
         let body = wire::encode_enrollment_request(&request).unwrap();
         let bearer = format!("Bearer {}", token(1));
-        let (url, pin) = (&endpoint.url, &endpoint.certificate);
+        let (url, pin) = (&endpoint.url, &endpoint.ca);
         let auth = [("Authorization", bearer.as_str())];
         let (status, out) = call(url, pin, None, "POST", wire::BOOTSTRAP_PATH, &auth, &body).await;
         assert_eq!(status, 200, "{}", String::from_utf8_lossy(&out));
@@ -426,7 +426,7 @@ fn cold_start_elects_commits_serves_and_fails_closed() {
         let (status, out) = call(url, pin, cert.clone(), "GET", wire::KEYRING_PATH, &[], &[]).await;
         assert_eq!(status, 200);
         let bundle = wire::decode_bundle(&out).unwrap();
-        assert!(bundle.peer_trust_roots.len() >= 2);
+        assert_eq!(bundle.peer_trust_roots, std::slice::from_ref(&endpoint.ca));
         let (status, _) = call(url, pin, None, "GET", wire::KEYRING_PATH, &auth, &[]).await;
         assert_eq!(status, 200);
         let (status, _) = call(

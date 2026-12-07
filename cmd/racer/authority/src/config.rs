@@ -20,7 +20,7 @@ pub enum SeatPolicy {
     Fixed(usize),
 }
 
-/// Cache key and issuer root rotation timing, and page key retention.
+/// Cache key rotation timing and page key retention.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Rotation {
     pub interval: Duration,

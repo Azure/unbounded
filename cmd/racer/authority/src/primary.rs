@@ -29,7 +29,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::{
     cell::{Cell, RefCell},
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     rc::Rc,
     time::{Duration, Instant, UNIX_EPOCH},
 };
@@ -72,7 +72,7 @@ pub async fn contend(shared: Rc<Shared>, seat: Rc<Seat>) {
                 let body = lease::with(
                     &object,
                     &spec,
-                    &primary_annotations(&shared, &seat, &BTreeMap::new()),
+                    &primary_annotations(&shared, &BTreeMap::new()),
                 );
                 if let Ok(v) = lease::put(&shared.lease_api, &ns, &body).await {
                     lead(&shared, &seat, v, started).await;
@@ -87,7 +87,6 @@ pub async fn contend(shared: Rc<Shared>, seat: Rc<Seat>) {
 
 fn primary_annotations(
     shared: &Shared,
-    seat: &Seat,
     extra: &BTreeMap<&'static str, Option<String>>,
 ) -> BTreeMap<&'static str, Option<String>> {
     let mut a = BTreeMap::new();
@@ -106,10 +105,6 @@ fn primary_annotations(
         Some(shared.cluster.borrow().clone()),
     );
     a.insert(annotations::ENDPOINT, Some(seat::endpoint_url(shared)));
-    a.insert(
-        annotations::SERVING_CERTIFICATE,
-        Some(STANDARD.encode(&seat.control.borrow().ca_der)),
-    );
     for (k, v) in extra {
         a.insert(k, v.clone());
     }
@@ -222,7 +217,7 @@ async fn lead(shared: &Rc<Shared>, seat: &Rc<Seat>, object: Value, started: Inst
 async fn release(t: &Term_) {
     let shared = &t.shared;
     let ns = &shared.config.namespace;
-    let a: BTreeMap<_, _> = primary_annotations(shared, &t.seat, &t.extra.borrow())
+    let a: BTreeMap<_, _> = primary_annotations(shared, &t.extra.borrow())
         .into_keys()
         .map(|k| (k, None))
         .collect();
@@ -279,7 +274,7 @@ async fn renew(t: Rc<Term_>) {
         let body = lease::with(
             &object,
             &spec,
-            &primary_annotations(&t.shared, &t.seat, &t.extra.borrow()),
+            &primary_annotations(&t.shared, &t.extra.borrow()),
         );
         match rt::timeout(
             limits::LEASE_RENEW,
@@ -515,34 +510,20 @@ async fn read_state(shared: &Shared) -> Result<(Value, Option<StateRecord>), Sta
 /// Seats as seen by the primary.
 struct SeatSnapshot {
     holders: BTreeMap<usize, (LeaseObservation, Value)>,
-    /// Seats whose Lease GET failed with anything but NotFound.
-    unread: BTreeSet<usize>,
 }
 
 async fn read_seats(t: &Term_) -> SeatSnapshot {
     let ns = &t.shared.config.namespace;
     let mut holders = BTreeMap::new();
-    let mut unread = BTreeSet::new();
     for i in 0..annotations::MAX_SEATS {
-        let v = match lease::get(&t.shared.lease_api, ns, &annotations::seat_lease(i)).await {
-            Ok(v) => v,
-            Err(e) if seat_read_complete(&e) => continue,
-            Err(_) => {
-                unread.insert(i);
-                continue;
-            }
+        let Ok(v) = lease::get(&t.shared.lease_api, ns, &annotations::seat_lease(i)).await else {
+            continue;
         };
         let o = lease::observe(&v);
         t.seat_observer.borrow_mut().observe(&o, crate::rt::now());
         holders.insert(i, (o, v));
     }
-    SeatSnapshot { holders, unread }
-}
-
-/// A failed seat Lease read still counts as read only when the Lease does
-/// not exist.
-fn seat_read_complete(e: &KubeError) -> bool {
-    matches!(e, KubeError::NotFound)
+    SeatSnapshot { holders }
 }
 
 fn live_seats(t: &Term_, s: &SeatSnapshot) -> BTreeMap<usize, LeaseObservation> {
@@ -661,7 +642,6 @@ async fn reconcile(t: &Rc<Term_>) -> Result<(), StateError> {
                             current: shell.current(),
                             previous_image: previous_image.as_ref(),
                             live: &live,
-                            unread: &seats.unread,
                             writer: shell.writer(),
                             wall_unix: unix_now(),
                             membership_changed_unix: t.membership_changed.get(),
@@ -678,19 +658,6 @@ async fn reconcile(t: &Rc<Term_>) -> Result<(), StateError> {
                         shared.config.page_size.get(),
                         plan.page_size.get()
                     );
-                }
-                if plan.evicted_roots > 0 {
-                    eprintln!(
-                        "racer: keyring root slots full; evicted {} root(s) no seat offers",
-                        plan.evicted_roots
-                    );
-                }
-                log_refused_roots(plan.refused_roots);
-                if plan.refused_roots > 0 {
-                    // Offered roots fill every slot, or eviction waits for
-                    // every seat Lease to be read. Those seats stay unready
-                    // until slots free up.
-                    shared.last_error.set(Some(crate::Error::Unavailable));
                 }
                 let PassPlan {
                     next,
@@ -788,7 +755,8 @@ fn update_discovery(
     let shared = &t.shared;
     let sequence = shared.serving.borrow().record.as_ref().map(|r| r.sequence);
     let previous = ready_floor(t.ready_floor.get(), sequence, crate::rt::now());
-    let d = discovery(live, desired, eligible, sequence, previous);
+    let ca = shared.roots().into_iter().next();
+    let d = discovery(live, desired, eligible, sequence, previous, ca.as_deref());
     {
         let mut extra = t.extra.borrow_mut();
         let before = extra.clone();
@@ -818,24 +786,6 @@ static PAGE_SIZE_WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::Atom
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn only_not_found_seat_reads_are_complete() {
-        use super::seat_read_complete;
-        use crate::kube::KubeError;
-        assert!(seat_read_complete(&KubeError::NotFound));
-        for e in [
-            KubeError::Conflict,
-            KubeError::Gone,
-            KubeError::Unauthorized,
-            KubeError::Forbidden,
-            KubeError::Invalid,
-            KubeError::TooLarge,
-            KubeError::Throttled,
-            KubeError::Unavailable,
-        ] {
-            assert!(!seat_read_complete(&e));
-        }
-    }
 
     #[test]
     fn ready_floor_grace() {
@@ -902,20 +852,9 @@ mod seat_ready_tests {
     }
 }
 
-/// Logs refused roots when the count changes; refusal persists across passes
-/// while every slot is offered.
-fn log_refused_roots(refused: usize) {
-    thread_local! {
-        static LAST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    }
-    if LAST.replace(refused) != refused && refused > 0 {
-        eprintln!("racer: keyring root slots full; refused {refused} offered root(s)");
-    }
-}
-
 /// Report ClusterCaches left out for an invalid `spec.nodeSelector` or an
-/// oversized pool, once per
-/// change of the set so a steady state does not repeat on every pass.
+/// oversized pool, once per change of the set so a steady state does not
+/// repeat on every pass.
 fn log_rejected_caches(rejected: &[String]) {
     thread_local! {
         static LAST: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };

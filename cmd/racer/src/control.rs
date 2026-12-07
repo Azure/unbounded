@@ -78,7 +78,7 @@ pub struct ControlEndpoint {
     /// Deployment-provided trust, independent of rotating peer trust roots.
     pub trust_bundle: PathBuf,
 
-    /// Elected, certificate-pinned endpoints that replace `url` and
+    /// Elected endpoints and their cluster CA that replace `url` and
     /// `trust_bundle` in managed mode. Discovery refreshes the shared set.
     pub discovered: Option<rest::DiscoveredEndpoints>,
 }
