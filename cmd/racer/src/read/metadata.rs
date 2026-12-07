@@ -90,7 +90,7 @@ struct RefreshOutput {
 type RefreshHashState = std::collections::hash_map::RandomState;
 #[cfg(any(test, feature = "dst"))]
 type RefreshHashState = crate::runtime::HashState;
-type Cohorts = MetadataCohort<ObjectId, Result<RefreshOutput>, (), RefreshHashState, WakeTarget>;
+type Cohorts = MetadataCohort<ObjectId, Result<RefreshOutput>, RefreshHashState, WakeTarget>;
 
 /// An event of one cohort registration.
 #[derive(Clone, Debug)]
@@ -149,7 +149,7 @@ impl RefreshTable {
     fn join(self: &Rc<Self>, key: RefreshKey) -> Result<Registration> {
         let (at, deadline) = (self.at, self.deadline());
         let joined =
-            self.update(|cohorts, wakes| cohorts.join(&key, at, deadline, 1, |_| Ok(()), wakes));
+            self.update(|cohorts, wakes| cohorts.join(&key, at, deadline, 1, wakes));
         let member = joined.map_err(|error| match error {
             racer_core::read::Error::FlightFull | racer_core::read::Error::Overloaded => {
                 Error::Overloaded

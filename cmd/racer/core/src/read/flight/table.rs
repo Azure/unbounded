@@ -15,16 +15,16 @@
 //! - quiescent removal (no waiters and no retained operations), and stop/drain/sweep for shutdown.
 //!
 //! Payloads are generic: `C` is a complete result, `P` a reusable partial result, `O` what a leader
-//! publishes (split by `split`), `R` the admission charge each entry owns, and `W` the waiter
-//! policy (by default [`Waiter`], whose deadline is read against the table's clock and which owns
-//! an `R` charge). Errors are `W::Error`; table-level stale capabilities are [`Error::Internal`].
+//! publishes (split by `split`), and `W` the waiter policy (by default [`Waiter`], whose deadline
+//! is read against the table's clock). Errors are `W::Error`; table-level stale capabilities are
+//! [`Error::Internal`].
 
 // Entry types carry every table parameter; aliases would only rename them.
 #![allow(clippy::type_complexity)]
 
 use super::{
-    CopyJoin, FlightLimits, JoinReject, Reserve, Settled, Token, Wait, copy_wait, fail,
-    join_budget_gate, join_copy_existing, join_existing, publish, refresh, settle, wait,
+    CopyJoin, FlightLimits, JoinReject, Settled, Token, Wait, copy_wait, fail, join_budget_gate,
+    join_copy_existing, join_existing, publish, refresh, settle, wait,
 };
 use crate::flow::coalesce::flight::Identity;
 use crate::flow::coalesce::flight::state::{Phase, Published, State, WaiterPolicy};
@@ -71,14 +71,13 @@ pub enum Joined<C, P> {
 }
 
 /// Default table waiter: its deadline is both the request scope's and the budget's, read against
-/// the table's current time. It owns its admission charge `R`.
-pub struct Waiter<R> {
+/// the table's current time.
+pub struct Waiter {
     pub(super) deadline: Instant,
     pub(super) now: Rc<Cell<Instant>>,
-    pub(super) _charge: R,
 }
 
-impl<R> WaiterPolicy for Waiter<R> {
+impl WaiterPolicy for Waiter {
     type Error = Error;
     fn check(&self) -> Option<Error> {
         (self.now.get() >= self.deadline).then_some(Error::DeadlineExceeded)
@@ -96,7 +95,7 @@ enum Slot<Q> {
 
 /// One keyed flight. Removed entries are returned to the caller so payloads whose destructors run
 /// code (wakers, admission charges) can be dropped after releasing a borrow of the table.
-pub struct FlightEntry<C, P, O, R, T, W: WaiterPolicy, X, Q> {
+pub struct FlightEntry<C, P, O, T, W: WaiterPolicy, X, Q> {
     state: State<C, P, O, W, T>,
     identity: Identity,
     incarnation: u64,
@@ -106,10 +105,9 @@ pub struct FlightEntry<C, P, O, R, T, W: WaiterPolicy, X, Q> {
     completing: usize,
     sweep_id: u64,
     ext: X,
-    _charge: R,
 }
 
-impl<C, P, O, R, T, W: WaiterPolicy, X, Q> FlightEntry<C, P, O, R, T, W, X, Q> {
+impl<C, P, O, T, W: WaiterPolicy, X, Q> FlightEntry<C, P, O, T, W, X, Q> {
     fn idle(&self) -> bool {
         self.operations.is_empty()
     }
@@ -162,14 +160,13 @@ pub struct FlightTable<
     C,
     P,
     O,
-    R,
     S = RandomState,
     T = Token,
-    W: WaiterPolicy = Waiter<R>,
+    W: WaiterPolicy = Waiter,
     X = (),
     Q = (),
 > {
-    entries: HashMap<K, FlightEntry<C, P, O, R, T, W, X, Q>, S>,
+    entries: HashMap<K, FlightEntry<C, P, O, T, W, X, Q>, S>,
     /// Entries in insertion order for bounded sweeps and samples.
     sweep: BTreeMap<u64, K>,
     next_sweep: u64,
@@ -190,21 +187,20 @@ pub struct FlightTable<
 }
 
 /// A removed entry, to drop outside any borrow of the table.
-pub type Removed<C, P, O, R, T, W, X, Q> = FlightEntry<C, P, O, R, T, W, X, Q>;
+pub type Removed<C, P, O, T, W, X, Q> = FlightEntry<C, P, O, T, W, X, Q>;
 
 impl<
     K: Eq + Hash + Clone,
     C: Clone,
     P: Clone,
     O,
-    R,
     S: BuildHasher,
     T: Clone + PartialEq,
     W: WaiterPolicy<Error = E>,
     X,
     Q,
     E: Copy + PartialEq + From<Error>,
-> FlightTable<K, C, P, O, R, S, T, W, X, Q>
+> FlightTable<K, C, P, O, S, T, W, X, Q>
 {
     pub fn new(
         limits: FlightLimits,
@@ -283,20 +279,20 @@ impl<
         self.entries.contains_key(key)
     }
 
-    pub fn entry(&self, key: &K) -> Option<&FlightEntry<C, P, O, R, T, W, X, Q>> {
+    pub fn entry(&self, key: &K) -> Option<&FlightEntry<C, P, O, T, W, X, Q>> {
         self.entries.get(key)
     }
 
-    pub fn entry_mut(&mut self, key: &K) -> Option<&mut FlightEntry<C, P, O, R, T, W, X, Q>> {
+    pub fn entry_mut(&mut self, key: &K) -> Option<&mut FlightEntry<C, P, O, T, W, X, Q>> {
         self.entries.get_mut(key)
     }
 
-    pub fn entries(&self) -> impl Iterator<Item = &FlightEntry<C, P, O, R, T, W, X, Q>> {
+    pub fn entries(&self) -> impl Iterator<Item = &FlightEntry<C, P, O, T, W, X, Q>> {
         self.entries.values()
     }
 
     /// At most `N` entries in insertion order, without moving the sweep cursor.
-    pub fn sample<const N: usize>(&self) -> [Option<&FlightEntry<C, P, O, R, T, W, X, Q>>; N] {
+    pub fn sample<const N: usize>(&self) -> [Option<&FlightEntry<C, P, O, T, W, X, Q>>; N] {
         let mut keys = self.sweep.values();
         std::array::from_fn(|_| keys.next().and_then(|key| self.entries.get(key)))
     }
@@ -344,7 +340,7 @@ impl<
         &mut self,
         key: &K,
         wakes: &mut Vec<T>,
-    ) -> Option<&mut FlightEntry<C, P, O, R, T, W, X, Q>> {
+    ) -> Option<&mut FlightEntry<C, P, O, T, W, X, Q>> {
         let now = self.now.get();
         let entry = self.entries.get_mut(key)?;
         let idle = entry.idle();
@@ -357,7 +353,7 @@ impl<
         &mut self,
         key: &K,
         wakes: &mut Vec<T>,
-    ) -> Option<&mut FlightEntry<C, P, O, R, T, W, X, Q>> {
+    ) -> Option<&mut FlightEntry<C, P, O, T, W, X, Q>> {
         self.refreshed(key, wakes)
     }
 
@@ -394,9 +390,9 @@ impl<
         super::entry_cap_gate(self.entries.len(), &self.limits)
     }
 
-    /// Create the entry for `key` with extension `ext` and entry charge `charge`. The caller has
-    /// checked [`Self::entry_capacity`]; returns the new incarnation, or `None` if `key` exists.
-    pub fn insert(&mut self, key: K, ext: X, charge: R) -> Option<u64> {
+    /// Create the entry for `key` with extension `ext`. The caller has checked
+    /// [`Self::entry_capacity`]; returns the new incarnation, or `None` if `key` exists.
+    pub fn insert(&mut self, key: K, ext: X) -> Option<u64> {
         if self.entries.contains_key(&key) {
             return None;
         }
@@ -419,7 +415,6 @@ impl<
                 completing: 0,
                 sweep_id,
                 ext,
-                _charge: charge,
             },
         );
         Some(incarnation)
@@ -554,7 +549,7 @@ impl<
         key: &K,
         id: u64,
         wakes: &mut Vec<T>,
-    ) -> Result<&mut FlightEntry<C, P, O, R, T, W, X, Q>> {
+    ) -> Result<&mut FlightEntry<C, P, O, T, W, X, Q>> {
         let entry = self.refreshed(key, wakes).ok_or(Error::Internal)?;
         entry
             .state
@@ -569,7 +564,7 @@ impl<
         key: &K,
         ticket: &Ticket,
         wakes: &mut Vec<T>,
-    ) -> Result<&mut FlightEntry<C, P, O, R, T, W, X, Q>> {
+    ) -> Result<&mut FlightEntry<C, P, O, T, W, X, Q>> {
         if ticket.fence != self.fence {
             return Err(Error::Internal);
         }
@@ -694,7 +689,7 @@ impl<
         key: &K,
         operation: Operation,
         wakes: &mut Vec<T>,
-    ) -> Result<Option<Removed<C, P, O, R, T, W, X, Q>>> {
+    ) -> Result<Option<Removed<C, P, O, T, W, X, Q>>> {
         if !self.owns(key, &operation) {
             return Err(Error::Internal);
         }
@@ -729,7 +724,7 @@ impl<
         &mut self,
         key: &K,
         wakes: &mut Vec<T>,
-    ) -> Option<Removed<C, P, O, R, T, W, X, Q>> {
+    ) -> Option<Removed<C, P, O, T, W, X, Q>> {
         if !self.entries.get(key).is_some_and(|e| e.quiescent()) {
             return None;
         }
@@ -770,7 +765,7 @@ impl<
         key: &K,
         id: u64,
         wakes: &mut Vec<T>,
-    ) -> Option<Removed<C, P, O, R, T, W, X, Q>> {
+    ) -> Option<Removed<C, P, O, T, W, X, Q>> {
         let entry = self.entries.get_mut(key)?;
         if let (Some(retired), Some(waiter)) = (&mut self.retired, entry.state.waiters.get_mut(&id))
         {
@@ -822,7 +817,7 @@ impl<
         &mut self,
         budget: usize,
         wakes: &mut Vec<T>,
-    ) -> Vec<Removed<C, P, O, R, T, W, X, Q>> {
+    ) -> Vec<Removed<C, P, O, T, W, X, Q>> {
         let mut removed = Vec::new();
         for _ in 0..budget.min(self.sweep.len()) {
             let next = self
@@ -848,21 +843,19 @@ impl<
     }
 }
 
-/// The default-waiter API: joins reserve their own charges and the table's clock decides
-/// deadlines.
-impl<K: Eq + Hash + Clone, C: Clone, P: Clone, O, R, S: BuildHasher, T: Clone + PartialEq, Q>
-    FlightTable<K, C, P, O, R, S, T, Waiter<R>, (), Q>
+/// The default-waiter API: joins register their waiter and the table's clock decides deadlines.
+impl<K: Eq + Hash + Clone, C: Clone, P: Clone, O, S: BuildHasher, T: Clone + PartialEq, Q>
+    FlightTable<K, C, P, O, S, T, Waiter, (), Q>
 {
-    fn waiter(&self, deadline: Instant, charge: R) -> Waiter<R> {
+    fn waiter(&self, deadline: Instant) -> Waiter {
         Waiter {
             deadline,
             now: self.now.clone(),
-            _charge: charge,
         }
     }
 
-    /// Acquisition join: the existing entry's gates, the budget gate, the waiter reservation, then
-    /// for a new entry the entry cap and the entry reservation.
+    /// Acquisition join: the existing entry's gates, the budget gate, then for a new entry the
+    /// entry cap.
     #[allow(clippy::too_many_arguments)] // Mirrors production join inputs.
     pub fn join(
         &mut self,
@@ -871,7 +864,6 @@ impl<K: Eq + Hash + Clone, C: Clone, P: Clone, O, R, S: BuildHasher, T: Clone + 
         deadline: Instant,
         attempts: u32,
         plaintext: bool,
-        mut reserve: impl FnMut(Reserve) -> Result<R>,
         wakes: &mut Vec<T>,
     ) -> Result<Joined<C, P>> {
         self.now.set(now);
@@ -883,13 +875,11 @@ impl<K: Eq + Hash + Clone, C: Clone, P: Clone, O, R, S: BuildHasher, T: Clone + 
             .get(key)
             .is_some_and(|e| e.state.partial.is_some());
         join_budget_gate(now, deadline, attempts, partial)?;
-        let charge = reserve(Reserve::Waiter)?;
-        let waiter = self.waiter(deadline, charge);
+        let waiter = self.waiter(deadline);
         let id = self.next_waiter_id();
         if !self.entries.contains_key(key) {
             self.entry_capacity()?;
-            let charge = reserve(Reserve::Flight)?;
-            self.insert(key.clone(), (), charge);
+            self.insert(key.clone(), ());
         }
         self.register_as(key, id, waiter, true, plaintext);
         Ok(Joined::Waiter(id))
@@ -901,7 +891,6 @@ impl<K: Eq + Hash + Clone, C: Clone, P: Clone, O, R, S: BuildHasher, T: Clone + 
         key: &K,
         now: Instant,
         deadline: Instant,
-        reserve: impl FnOnce(Reserve) -> Result<R>,
         wakes: &mut Vec<T>,
     ) -> Result<Joined<C, P>> {
         self.now.set(now);
@@ -910,8 +899,7 @@ impl<K: Eq + Hash + Clone, C: Clone, P: Clone, O, R, S: BuildHasher, T: Clone + 
             CopyJoin::Settled(settled) => return Ok(Joined::Settled(settled)),
             CopyJoin::Register => {}
         }
-        let charge = reserve(Reserve::Waiter)?;
-        let waiter = self.waiter(deadline, charge);
+        let waiter = self.waiter(deadline);
         let id = self.register(key, waiter, false, false).expect("present");
         Ok(Joined::Waiter(id))
     }
@@ -977,7 +965,7 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
-    type Table<K, V> = FlightTable<K, V, V, V, (), RandomState, Token>;
+    type Table<K, V> = FlightTable<K, V, V, V, RandomState, Token>;
 
     fn complete<V>(v: V) -> Published<V, V> {
         Published::Complete(v)
@@ -1002,7 +990,7 @@ mod tests {
         fn join(&mut self, k: &K) -> Result<Joined<V, V>> {
             let deadline = self.at + Duration::from_secs(10);
             self.t
-                .join(k, self.at, deadline, 2, true, |_| Ok(()), &mut self.wakes)
+                .join(k, self.at, deadline, 2, true, &mut self.wakes)
         }
         fn waiter(&mut self, k: &K) -> u64 {
             match self.join(k) {
@@ -1187,7 +1175,7 @@ mod tests {
         let mut f = fx::<u64, Rc<[u8]>>(limits());
         let deadline = f.at + Duration::from_secs(1);
         let copy =
-            |f: &mut Fx<u64, Rc<[u8]>>| f.t.join_copy(&5, f.at, deadline, |_| Ok(()), &mut f.wakes);
+            |f: &mut Fx<u64, Rc<[u8]>>| f.t.join_copy(&5, f.at, deadline, &mut f.wakes);
         assert_eq!(copy(&mut f), Ok(Joined::Miss));
         let owner = f.waiter(&5);
         assert_eq!(f.poll(&5, owner), Ok(Wait::Lead));
@@ -1209,25 +1197,14 @@ mod tests {
     #[test]
     fn two_phase_completion_keeps_fence_and_returns_removed_entry() {
         let at = Instant::now();
-        let mut t: FlightTable<
-            u32,
-            u32,
-            u32,
-            u32,
-            (),
-            RandomState,
-            Token,
-            Waiter<()>,
-            &str,
-            String,
-        > = FlightTable::with_fence(Fence(1), limits(), complete, at, RandomState::new());
+        let mut t: FlightTable<u32, u32, u32, u32, RandomState, Token, Waiter, &str, String> =
+            FlightTable::with_fence(Fence(1), limits(), complete, at, RandomState::new());
         let mut wakes = Vec::new();
-        assert_eq!(t.insert(1, "ext", ()), Some(0));
-        assert_eq!(t.insert(1, "dup", ()), None);
+        assert_eq!(t.insert(1, "ext"), Some(0));
+        assert_eq!(t.insert(1, "dup"), None);
         let w = Waiter {
             deadline: at + Duration::from_secs(1),
             now: Rc::new(Cell::new(at)),
-            _charge: (),
         };
         let a = t.register(&1, w, true, true).unwrap();
         assert_eq!(

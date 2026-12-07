@@ -23,7 +23,7 @@
 //! carry them in `M` (for example `Result<Observation, DriverError>`) and settle with
 //! [`MetadataCohort::finish`] and [`MetadataCohort::retry`] instead of [`MetadataCohort::settle`].
 
-use super::flight::{FlightLimits, FlightTable, Joined, Reserve, Settled, Ticket, Token, Wait};
+use super::flight::{FlightLimits, FlightTable, Joined, Settled, Ticket, Token, Wait};
 use super::{
     Error, FailureKind, MAX_REFRESH_ATTEMPTS, MAX_WAITERS, RefreshPurpose, Result, Settlement,
     refresh_settlement,
@@ -101,10 +101,9 @@ pub fn cohort_limits(entries: usize) -> FlightLimits {
 
 type Key<Obj> = (CohortKey<Obj>, u64);
 
-/// Worker-local metadata refresh cohorts. `M` is the shared observation and `R` each waiter's and
-/// cohort's admission charge.
-pub struct MetadataCohort<Obj, M, R = (), S = RandomState, T = Token> {
-    table: FlightTable<Key<Obj>, M, M, M, R, S, T>,
+/// Worker-local metadata refresh cohorts. `M` is the shared observation.
+pub struct MetadataCohort<Obj, M, S = RandomState, T = Token> {
+    table: FlightTable<Key<Obj>, M, M, M, S, T>,
     /// The cohort still admitting callers for each key.
     open: HashMap<CohortKey<Obj>, u64, S>,
     /// Maximum keys admitting at once.
@@ -115,7 +114,7 @@ pub struct MetadataCohort<Obj, M, R = (), S = RandomState, T = Token> {
     epoch: u64,
 }
 
-impl<Obj, M, R, S, T> MetadataCohort<Obj, M, R, S, T>
+impl<Obj, M, S, T> MetadataCohort<Obj, M, S, T>
 where
     Obj: Eq + Hash + Clone,
     M: Clone,
@@ -147,7 +146,7 @@ where
         self.table.take_retired()
     }
 
-    pub fn table(&self) -> &FlightTable<Key<Obj>, M, M, M, R, S, T> {
+    pub fn table(&self) -> &FlightTable<Key<Obj>, M, M, M, S, T> {
         &self.table
     }
 
@@ -196,7 +195,6 @@ where
         now: Instant,
         deadline: Instant,
         attempts: u32,
-        reserve: impl FnMut(Reserve) -> Result<R>,
         wakes: &mut Vec<T>,
     ) -> Result<Member> {
         if self.attached >= self.cohorts.saturating_mul(MAX_WAITERS) {
@@ -224,7 +222,6 @@ where
             deadline,
             attempts,
             true,
-            reserve,
             wakes,
         );
         self.sync(key, cohort);
@@ -401,7 +398,7 @@ mod tests {
         fn join(&mut self, k: &CohortKey<u32>, attempts: u32) -> Result<Member> {
             let deadline = self.at + Duration::from_secs(10);
             self.c
-                .join(k, self.at, deadline, attempts, |_| Ok(()), &mut self.wakes)
+                .join(k, self.at, deadline, attempts, &mut self.wakes)
         }
         fn waiter(&mut self, k: &CohortKey<u32>) -> Member {
             self.join(k, 2).expect("waiter")
@@ -578,7 +575,7 @@ mod tests {
         let k = key(RefreshPurpose::Current);
         let deadline = at + Duration::from_secs(10);
         let mut join = |c: &mut MetadataCohort<_, _>| {
-            c.join(&k, at, deadline, 2, |_| Ok(()), &mut wakes).unwrap()
+            c.join(&k, at, deadline, 2, &mut wakes).unwrap()
         };
         let (a, b) = (join(&mut c), join(&mut c));
         let mut wakes = Vec::new();
@@ -619,22 +616,22 @@ mod tests {
         let other = key(RefreshPurpose::Bootstrap);
         let mut members = Vec::new();
         for _ in 0..MAX_WAITERS {
-            members.push(c.join(&k, at, deadline, 1, |_| Ok(()), &mut wakes).unwrap());
+            members.push(c.join(&k, at, deadline, 1, &mut wakes).unwrap());
         }
         assert_eq!(
-            c.join(&other, at, deadline, 1, |_| Ok(()), &mut wakes),
+            c.join(&other, at, deadline, 1, &mut wakes),
             Err(Error::Overloaded)
         );
         assert_eq!(
-            c.join(&k, at, deadline, 1, |_| Ok(()), &mut wakes),
+            c.join(&k, at, deadline, 1, &mut wakes),
             Err(Error::Overloaded)
         );
         c.detach(&k, members.pop().unwrap(), &mut wakes);
         assert_eq!(
-            c.join(&other, at, deadline, 1, |_| Ok(()), &mut wakes),
+            c.join(&other, at, deadline, 1, &mut wakes),
             Err(Error::Overloaded)
         );
-        assert!(c.join(&k, at, deadline, 1, |_| Ok(()), &mut wakes).is_ok());
+        assert!(c.join(&k, at, deadline, 1, &mut wakes).is_ok());
     }
 
     #[test]
@@ -645,8 +642,8 @@ mod tests {
             MetadataCohort::with_limits(1, at, RandomState::new()).retain_retired();
         let mut wakes = Vec::new();
         let k = key(RefreshPurpose::Current);
-        let a = c.join(&k, at, deadline, 1, |_| Ok(()), &mut wakes).unwrap();
-        let b = c.join(&k, at, deadline, 1, |_| Ok(()), &mut wakes).unwrap();
+        let a = c.join(&k, at, deadline, 1, &mut wakes).unwrap();
+        let b = c.join(&k, at, deadline, 1, &mut wakes).unwrap();
         assert!(matches!(
             c.poll(&k, a, at, 1, 10, &mut wakes),
             Ok(Step::Lead(_))

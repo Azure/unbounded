@@ -127,7 +127,6 @@ impl flight::PageFlightTypes for ProductionFlights {
     type Complete = PageResult;
     type Partial = UnverifiedPage;
     type Outcome = AcquiredPage;
-    type Result = ();
     type Hash = FlightHashState;
     type Wake = WakeTarget;
     type Waiter = WaiterRecord;
@@ -136,16 +135,8 @@ impl flight::PageFlightTypes for ProductionFlights {
 }
 
 pub(super) type Table = flight::PageFlightTable<ProductionFlights>;
-type Entry = flight::FlightEntry<
-    PageResult,
-    UnverifiedPage,
-    AcquiredPage,
-    (),
-    WakeTarget,
-    WaiterRecord,
-    EntryExt,
-    Retained,
->;
+type Entry =
+    flight::FlightEntry<PageResult, UnverifiedPage, AcquiredPage, WakeTarget, WaiterRecord, EntryExt, Retained>;
 
 /// What production keeps per page flight beyond the shared table state.
 pub(super) struct EntryExt {
@@ -955,7 +946,7 @@ impl Flights {
                     driver_waker: None,
                     _reservation: flight,
                 };
-                table.insert(page.clone(), ext, ());
+                table.insert(page.clone(), ext);
             }
             table.register_as(
                 &page,
