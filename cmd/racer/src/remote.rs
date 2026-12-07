@@ -21,7 +21,6 @@ use crate::error::Result;
 use crate::runtime::Reactor;
 use crate::runtime::RequestScope;
 use http1::tls::TlsClient;
-use std::io::Write as _;
 use std::net::IpAddr;
 use std::net::SocketAddr;
 use std::rc::Rc;
@@ -431,28 +430,33 @@ pub async fn exchange_small(
         return Err(Error::InvalidRequest);
     }
     endpoint.resolve(resolver, scope).await?;
-    let mut wire = Zeroizing::new(Vec::with_capacity(256 + request.body.len()));
-    write!(
-        wire,
-        "{} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nContent-Length: {}\r\n",
-        request.method,
-        request.target,
-        endpoint.authority(),
-        request.body.len()
-    )
-    .map_err(|_| Error::Internal)?;
+    let mut fields = Vec::with_capacity(request.headers.len() + 3);
+    fields.push(http1::Header::new("Host", endpoint.authority()));
+    fields.push(http1::Header::new("Connection", "close"));
+    fields.push(http1::Header::new(
+        "Content-Length",
+        request.body.len().to_string(),
+    ));
     for (name, value) in request.headers {
         if !name.bytes().all(http1::is_token)
             || value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
         {
             return Err(Error::InvalidRequest);
         }
-        wire.extend_from_slice(name.as_bytes());
-        wire.extend_from_slice(b": ");
-        wire.extend_from_slice(value.as_bytes());
-        wire.extend_from_slice(b"\r\n");
+        fields.push(http1::Header::new(*name, value.as_bytes()));
     }
-    wire.extend_from_slice(b"\r\n");
+    let head = http1::MessageHead {
+        start: http1::StartLine::Request {
+            method: request.method.to_owned(),
+            target: request.target.to_owned(),
+        },
+        headers: fields,
+    };
+    let mut wire = Zeroizing::new(
+        http1::Codec::<()>::new(MAX_SMALL_HEAD)
+            .encode_head(&head)
+            .map_err(|_| Error::InvalidRequest)?,
+    );
     wire.extend_from_slice(request.body);
     let context = Rc::new(SmallContext(reactor.clone()));
     let pool = http1::connection::HttpPool::new(

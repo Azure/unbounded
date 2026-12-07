@@ -1214,27 +1214,41 @@ fn request_head(
     .try_fold(256usize, |total, len| total.checked_add(len))
     .filter(|size| *size <= MAX_HEAD)
     .ok_or(Error::Overloaded)?;
-    let mut request = zeroize::Zeroizing::new(String::with_capacity(capacity));
-    use std::fmt::Write;
+    let _ = capacity;
     let method = match method {
         Method::Get => "GET",
         Method::Post => "POST",
     };
-    write!(request, "{method} {path} HTTP/1.1\r\nHost: {host}\r\nAccept: application/json\r\nContent-Type: application/json\r\nContent-Length: {body_length}\r\nConnection: keep-alive\r\n")
-    .map_err(|_| Error::Internal)?;
+    let mut fields = Vec::with_capacity(7);
+    fields.push(http1::Header::new("Host", host));
+    fields.push(http1::Header::new("Accept", "application/json"));
+    fields.push(http1::Header::new("Content-Type", "application/json"));
+    fields.push(http1::Header::new(
+        "Content-Length",
+        body_length.to_string(),
+    ));
+    fields.push(http1::Header::new("Connection", "keep-alive"));
     if let Some(token) = token {
-        request.push_str("Authorization: Bearer ");
-        request.push_str(token);
-        request.push_str("\r\n");
+        fields.push(http1::Header::new(
+            "Authorization",
+            format!("Bearer {token}"),
+        ));
     }
     if let Some((name, value)) = header {
-        request.push_str(name);
-        request.push_str(": ");
-        request.push_str(value);
-        request.push_str("\r\n");
+        fields.push(http1::Header::new(name, value.as_bytes()));
     }
-    request.push_str("\r\n");
-    Ok(request)
+    let head = http1::MessageHead {
+        start: http1::StartLine::Request {
+            method: method.to_owned(),
+            target: path.to_owned(),
+        },
+        headers: fields,
+    };
+    let bytes = http1::Codec::<()>::new(MAX_HEAD)
+        .encode_head(&head)
+        .map_err(|_| Error::InvalidRequest)?;
+    let request = String::from_utf8(bytes).map_err(|_| Error::Internal)?;
+    Ok(zeroize::Zeroizing::new(request))
 }
 
 /// Hash trust bytes and length-delimited certificates without copying key material.

@@ -141,6 +141,7 @@ impl Drop for BoundListener {
 }
 
 impl BoundListener {
+    #[cfg(any(test, feature = "dst"))]
     fn set_mode(&self, mode: u32) -> std::io::Result<()> {
         #[cfg(test)]
         if FAIL_CHMOD.with(|fail| fail.replace(false)) {
@@ -1508,9 +1509,7 @@ impl BoundListener {
                 socket.publish(Some(previous)).map_err(directory_error)
             }
             #[cfg(any(test, feature = "dst"))]
-            (Listener::Sim(socket), None) => {
-                socket.publish(None, canonical).map_err(|_| Error::Io)
-            }
+            (Listener::Sim(socket), None) => socket.publish(None, canonical).map_err(|_| Error::Io),
             #[cfg(any(test, feature = "dst"))]
             (Listener::Sim(socket), Some(Listener::Sim(previous))) => socket
                 .publish(Some(previous), canonical)
