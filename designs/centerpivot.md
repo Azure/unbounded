@@ -151,7 +151,9 @@ into the node stack's container instead, and graceful node shutdown
 2. Nodes already unavailable for other reasons use slots too, each counted
    once: nodes that are not Ready, nodes someone else cordoned, and nodes whose
    Machine has an unfinished MachineOperation or no Node, as while it's
-   rebuilt. An operation a selector rollout holds until its turn doesn't
+   rebuilt. A Machine without its Node counts when the labels kubelet will
+   register it with mark it managed: its MachineConfigurationVersion's, or its
+   own. An operation a selector rollout holds until its turn doesn't
    count, since it doesn't run until the rollout releases it.
 3. A node held after it restarted into a new version stops its app: no node of
    that app gets a slot, in any Site, until a person clears the hold. A node
@@ -774,7 +776,8 @@ is the app ID a hold stops.
 ### Permissions
 
 1. The service's account can get, list, watch, and patch Nodes and Machines;
-   list and watch Sites and MachineOperations; list Pods and evict them,
+   list and watch Sites, MachineOperations, and MachineConfigurationVersions;
+   list Pods and evict them,
    including dry-run evictions; get DaemonSets, ReplicaSets, Deployments, and
    StatefulSets; create Events; get ConfigMaps and use a Lease in its own
    namespace. The DaemonSet's account can get and patch Nodes.

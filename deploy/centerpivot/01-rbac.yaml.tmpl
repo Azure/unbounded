@@ -21,8 +21,10 @@ rules:
   - apiGroups: ["unbounded-cloud.io"]
     resources: ["machines"]
     verbs: ["get", "list", "watch", "patch"]
+  # MachineConfigurationVersions give the labels a Machine's Node registers
+  # with, while the Node doesn't exist.
   - apiGroups: ["unbounded-cloud.io"]
-    resources: ["sites", "machineoperations"]
+    resources: ["sites", "machineoperations", "machineconfigurationversions"]
     verbs: ["get", "list", "watch"]
   # The drain, with kubectl drain's rules.
   - apiGroups: [""]

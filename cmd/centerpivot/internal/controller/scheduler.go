@@ -18,6 +18,7 @@ import (
 
 	unboundedv1alpha3 "github.com/Azure/unbounded/api/machina/v1alpha3"
 	"github.com/Azure/unbounded/cmd/centerpivot/internal/names"
+	"github.com/Azure/unbounded/internal/machineconfigs"
 )
 
 // Scheduler hands out update slots. It is the only writer of the Checking
@@ -141,7 +142,16 @@ func (s *Scheduler) Schedule(ctx context.Context) error {
 		siteName := siteOf(node, machine)
 
 		slots := sites[siteName]
-		if slots == nil || !managed(node, machine, state) {
+		if slots == nil {
+			continue
+		}
+
+		managed, err := s.managed(ctx, node, machine, state)
+		if err != nil {
+			return err
+		}
+
+		if !managed {
 			continue
 		}
 
@@ -246,18 +256,53 @@ func (s *Scheduler) Schedule(ctx context.Context) error {
 }
 
 // managed reports whether centerpivot updates the node: as its Node's label
-// says, or, while the Node doesn't exist, the label the Machine gives
-// kubelet. A node with an update under way counts until the update ends.
-func managed(node *corev1.Node, machine *unboundedv1alpha3.Machine, state State) bool {
+// says, or, while the Node doesn't exist, as the label kubelet will register
+// it with. A node with an update under way counts until the update ends.
+func (s *Scheduler) managed(ctx context.Context, node *corev1.Node, machine *unboundedv1alpha3.Machine, state State) (bool, error) {
 	if state.Phase.Updating() {
-		return true
+		return true, nil
 	}
 
 	if node != nil {
-		return node.Labels[names.ManagedLabel] == "true"
+		return node.Labels[names.ManagedLabel] == "true", nil
 	}
 
-	return machine.Spec.Kubernetes != nil && machine.Spec.Kubernetes.NodeLabels[names.ManagedLabel] == "true"
+	labels, err := s.nodeLabels(ctx, machine)
+	if err != nil {
+		return false, err
+	}
+
+	return labels[names.ManagedLabel] == "true", nil
+}
+
+// nodeLabels returns the labels kubelet registers the Machine's Node with, as
+// the host agent works them out: its MachineConfigurationVersion's, when it
+// names a configuration whose template sets them, and otherwise the
+// Machine's own.
+func (s *Scheduler) nodeLabels(ctx context.Context, machine *unboundedv1alpha3.Machine) (map[string]string, error) {
+	var labels map[string]string
+	if machine.Spec.Kubernetes != nil {
+		labels = machine.Spec.Kubernetes.NodeLabels
+	}
+
+	if machine.Spec.ConfigurationRef == nil {
+		return labels, nil
+	}
+
+	version, err := machineconfigs.ResolveVersionFromRef(ctx, s.Client, machine.Spec.ConfigurationRef)
+	if apierrors.IsNotFound(err) {
+		return labels, nil
+	}
+
+	if err != nil {
+		return nil, fmt.Errorf("the configuration of Machine %s: %w", machine.Name, err)
+	}
+
+	if template := version.Spec.Template.Kubernetes; template != nil && template.NodeLabels != nil {
+		return template.NodeLabels, nil
+	}
+
+	return labels, nil
 }
 
 // sites returns the slots of every Site that enables centerpivot.

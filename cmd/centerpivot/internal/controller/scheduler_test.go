@@ -94,6 +94,9 @@ func TestScheduleCountsUnavailableNodes(t *testing.T) {
 		// A Machine whose Node is gone, as while it's rebuilt.
 		"no Node":             {testMachine(t, "gone", nil)},
 		"no Node, mid-update": {testMachine(t, "gone", &State{Phase: PhaseDraining})},
+		"no Node, managed by its MachineConfiguration": {
+			configuredMachine(t, "gone", "acl-nodes"), configurationVersion("acl-nodes", 2, map[string]string{names.ManagedLabel: "true"}),
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -103,6 +106,50 @@ func TestScheduleCountsUnavailableNodes(t *testing.T) {
 
 			assert.Empty(t, checking(t, c, "due"), "the only slot is in use")
 		})
+	}
+}
+
+// TestScheduleIgnoresMachinesTheirConfigurationDoesntManage checks that a
+// Machine without its Node isn't counted when the labels its
+// MachineConfigurationVersion gives kubelet, which replace the Machine's own,
+// don't mark it managed.
+func TestScheduleIgnoresMachinesTheirConfigurationDoesntManage(t *testing.T) {
+	t.Parallel()
+
+	gone := configuredMachine(t, "gone", "ubuntu-nodes")
+	gone.Spec.Kubernetes = &unboundedv1alpha3.KubernetesSpec{NodeLabels: map[string]string{names.ManagedLabel: "true"}}
+
+	c := schedule(t, testSite("edge", nil),
+		gone, configurationVersion("ubuntu-nodes", 1, map[string]string{"pool": "ubuntu"}),
+		testNode(t, "due", "edge", running), testMachine(t, "due", nil))
+
+	assert.Equal(t, []string{"due"}, checking(t, c, "due"))
+}
+
+// configuredMachine returns a Machine in Site edge whose labels come from the
+// latest version of MachineConfiguration configuration.
+func configuredMachine(t *testing.T, name, configuration string) *unboundedv1alpha3.Machine {
+	t.Helper()
+
+	machine := testMachine(t, name, nil)
+	machine.Spec.Kubernetes = nil
+	machine.Spec.ConfigurationRef = &unboundedv1alpha3.MachineConfigurationRef{Name: configuration}
+
+	return machine
+}
+
+func configurationVersion(configuration string, version int32, nodeLabels map[string]string) *unboundedv1alpha3.MachineConfigurationVersion {
+	return &unboundedv1alpha3.MachineConfigurationVersion{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   unboundedv1alpha3.MachineConfigurationVersionName(configuration, version),
+			Labels: map[string]string{unboundedv1alpha3.MCVConfigurationLabelKey: configuration},
+		},
+		Spec: unboundedv1alpha3.MachineConfigurationVersionSpec{
+			Version: version,
+			Template: unboundedv1alpha3.MachineConfigurationTemplate{
+				Kubernetes: &unboundedv1alpha3.MachineConfigurationKubernetes{NodeLabels: nodeLabels},
+			},
+		},
 	}
 }
 

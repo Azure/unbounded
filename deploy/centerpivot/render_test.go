@@ -45,7 +45,7 @@ func TestRenderedRBAC(t *testing.T) {
 		"centerpivot": {
 			{APIGroups: []string{""}, Resources: []string{"nodes"}, Verbs: []string{"get", "list", "watch", "patch"}},
 			{APIGroups: []string{"unbounded-cloud.io"}, Resources: []string{"machines"}, Verbs: []string{"get", "list", "watch", "patch"}},
-			{APIGroups: []string{"unbounded-cloud.io"}, Resources: []string{"sites", "machineoperations"}, Verbs: []string{"get", "list", "watch"}},
+			{APIGroups: []string{"unbounded-cloud.io"}, Resources: []string{"sites", "machineoperations", "machineconfigurationversions"}, Verbs: []string{"get", "list", "watch"}},
 			{APIGroups: []string{""}, Resources: []string{"pods"}, Verbs: []string{"get", "list"}},
 			{APIGroups: []string{""}, Resources: []string{"pods/eviction"}, Verbs: []string{"create"}},
 			{APIGroups: []string{"apps"}, Resources: []string{"daemonsets", "deployments", "replicasets", "statefulsets"}, Verbs: []string{"get"}},
