@@ -99,8 +99,8 @@ impl std::ops::Deref for Mailbox {
 /// plus this worker's own coordinator, bound by [`WorkerDirectory::install`].
 /// Each worker thread builds its own view from the node graph, so no Rc
 /// enters the shared directory and no thread-local lookup is needed. Tests that
-/// model several workers on one thread may share one view and select the
-/// current worker with `simulation_scope`.
+/// run several workers on one thread may share one view and select the current
+/// worker with `simulation_scope`.
 pub struct WorkerDirectory {
     shared: Arc<NodeDirectory>,
     local: RefCell<Option<(WorkerId, Weak<Coordinator>)>>,

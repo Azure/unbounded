@@ -118,8 +118,8 @@ pub use flight::FlightLimits;
 type FlightHashState = std::collections::hash_map::RandomState;
 #[cfg(any(test, feature = "dst"))]
 type FlightHashState = crate::runtime::HashState;
-/// Production page flight payloads; the same [`flight::PageFlightTable`] family the core
-/// `WorkerCore` owns, instantiated with real pages, wakers, and admission charges.
+/// Production page flight payloads: the [`flight::PageFlightTable`] family instantiated with
+/// real pages, wakers, and admission charges.
 pub(super) struct ProductionFlights;
 
 impl flight::PageFlightTypes for ProductionFlights {

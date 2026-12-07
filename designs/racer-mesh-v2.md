@@ -289,22 +289,15 @@ New metrics: owner peak fan-in and egress per hot page, peers per node, hops by 
 edges changed per join or leave.
 
 Scenarios: default pools of 512, 4k, and 20k nodes; a 256 node selector pool in a 20k cluster;
-a hot page storm (v1 numbers are in the old reports); churn; and a primary failover that must
-give the same mesh.
+churn; and a primary failover that must give the same mesh.
 
-These are in `cmd/racer/topology/tests/mesh_scenarios.rs`; the hot page storm is racer-dst's
-`model-hot-page-storm-512` (see `designs/racer-core-simulation.md`). Findings (one Site):
+These are in `cmd/racer/topology/tests/mesh_scenarios.rs`. Findings (one Site):
 
 - Peers per node match the table: 61 at 512, 189 at 4,096, 408 at 20,000. Every sampled route
   without failures takes at most 2 links. Selector pool routes never leave the pool, and nearly
   all their links are RDMA.
 - A join or leave changes about `T + 3C` edges (82 at 512, 271 at 4,000, 630 at 20,000).
   Leaving a pool of exactly a power of four rebuilds most of the mesh.
-- Hot page storm, 512 nodes on 32 MiB/s NICs: with an uncapped column and every reader using
-  rank 0's column, peak bodies of the page at one node were 54 (37 with v1). With the cap and
-  hashed owner choice they are 36, every read completes, and origin is hit once. At 2,048 nodes:
-  35 (v1 50, 10 failed reads). At 4,096 nodes, still too many readers for a 2 level tree on these
-  NICs: 41 (v1 61), 0 to 10 failed reads by seed (v1 253).
 - Every route takes the same primary delegate. A hung delegate keeps failing the same reader,
   and the reader's ping of the healthy owner crosses it too. Owners also send every probe of
   rank 0 through one delegate, so relay limits are reached sooner. Both are open questions.

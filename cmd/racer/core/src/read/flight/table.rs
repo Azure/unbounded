@@ -2,8 +2,8 @@
 //!
 //! It drives `crate::flow::coalesce::flight::state::State` through the step functions in
 //! [`super`], so join gates, election, handover, settlement, and retry are shared by every
-//! instance: production page flights, metadata cohorts, the simulator, and the DST model. It adds
-//! what a whole table owns:
+//! instance: production page flights, metadata cohorts, and the simulator. It adds what a whole
+//! table owns:
 //!
 //! - entries keyed by any `K` (pages, object metadata, local copies), each with a fresh
 //!   incarnation and a caller-defined extension `X`;

@@ -14,7 +14,3 @@ path = "src/main.rs"
 racer = { path = "..", features = ["dst"] }
 racer-authority = { path = "../authority", features = ["sim"] }
 racer-io = { path = "../io" }
-racer-core = { path = "../core" }
-racer-wire = { path = "../wire" }
-topology = { path = "../topology" }
-serde_json = "1"

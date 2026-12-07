@@ -1587,7 +1587,7 @@ impl WorkerApplication {
                 limits.active_path_searches.get(),
             )
             // A cold start bursts past the search slots; a short queue keeps those reads from
-            // failing `Overloaded` (dst/MODEL.md, "Peer connection slots").
+            // failing `Overloaded`.
             .with_queue(::topology::DEFAULT_SEARCH_QUEUE)
             .with_peer_admission(node.peer_admission.for_worker(&metrics)),
         );

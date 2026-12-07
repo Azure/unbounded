@@ -96,7 +96,7 @@ const MIB: usize = 1024 * 1024;
 /// Default inbound peer connections per worker. A cold start where every node reads one object
 /// at once concentrates thousands of connections on each page's owners and relays; with 45
 /// slots per worker (the old share of `client_connections`) a 50,000-node cold start failed 74%
-/// of reads in both simulators (`dst/MODEL.md`, "Peer connection slots").
+/// of reads in simulation.
 pub const PEER_CONNECTIONS: usize = 2048;
 /// Default outbound peer and origin connections per worker, one slot of which is kept for origin
 /// metadata (`METADATA_OUTBOUND_RESERVE`).

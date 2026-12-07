@@ -22,21 +22,8 @@ use crate::{
     costs::Costs,
     engine::{MILLIS, Nanos, SECONDS},
     invariants::{Class, Invariant, Probe},
-    model::ModelSpec,
     world::{Fault, NodeFactory, Outcome, World},
 };
-
-/// Which interpreter runs the nodes. Both share the choice stream, engine,
-/// cost table and determinism checks.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Fidelity {
-    /// Real application roles on `Driver::Sim`.
-    #[default]
-    Full,
-    /// Byte-free interpreter over `WorkerCore` on the FIFO cost model
-    /// ([`crate::model`]); needs a [`Scenario::model`] spec.
-    Model,
-}
 
 /// Random fault generation drawn from [`Choices`]. Each kind's weight is
 /// relative; `max_faults` bounds how many are drawn (the count itself is a
@@ -75,10 +62,6 @@ pub struct Scenario {
     pub name: String,
     /// Node count.
     pub nodes: u32,
-    /// Sites for the RTT matrix.
-    pub sites: u32,
-    /// Fidelity.
-    pub fidelity: Fidelity,
     /// Builds every node incarnation.
     pub factory: NodeFactory,
     /// Fixed faults.
@@ -102,9 +85,9 @@ pub struct Scenario {
     /// Whether exhausting `max_steps` fails the run (on by default). Off
     /// lets ad-hoc short runs (`DST_STEPS`) stop early without failing.
     pub step_budget_fails: bool,
-    /// Whether a Full-fidelity run must go quiescent before `end`. Implied
-    /// by any [`Class::Resource`](crate::invariants::Class) invariant, since
-    /// those only run at quiescence.
+    /// Whether a run must go quiescent before `end`. Implied by any
+    /// [`Class::Resource`](crate::invariants::Class) invariant, since those only run at
+    /// quiescence.
     pub expect_quiescent: bool,
     /// Whether node operating systems draw operation delays, completion
     /// order and cancel order from [`Choices`] (on by default). Off keeps
@@ -115,8 +98,6 @@ pub struct Scenario {
     /// for roles whose message sizes carry host entropy (TLS handshakes
     /// with randomized signatures) so sizes must not move time.
     pub charge_bytes: bool,
-    /// The Model fidelity workload ([`Fidelity::Model`] only).
-    pub model: Option<Rc<ModelSpec>>,
     /// One simulated OS (network and disk) shared by every node, with each
     /// node's endpoint label for [`Fault::Partition`]; `None` gives every
     /// node its own OS.
@@ -131,7 +112,6 @@ impl std::fmt::Debug for Scenario {
         f.debug_struct("Scenario")
             .field("name", &self.name)
             .field("nodes", &self.nodes)
-            .field("fidelity", &self.fidelity)
             .field("faults", &self.faults)
             .field("fault_mix", &self.fault_mix)
             .field("fault_window", &self.fault_window)
@@ -147,8 +127,6 @@ impl Scenario {
         Self {
             name: name.into(),
             nodes: 1,
-            sites: 1,
-            fidelity: Fidelity::Full,
             factory: Rc::new(|_| Ok(Vec::new())),
             faults: Vec::new(),
             fault_mix: FaultMix::default(),
@@ -162,33 +140,13 @@ impl Scenario {
             expect_quiescent: false,
             seeded_os: true,
             charge_bytes: true,
-            model: None,
             network: None,
         }
-    }
-
-    /// Run at Model fidelity with `spec`.
-    pub fn model(mut self, spec: ModelSpec) -> Self {
-        self.fidelity = Fidelity::Model;
-        self.model = Some(Rc::new(spec));
-        self
     }
 
     /// Node count.
     pub fn nodes(mut self, nodes: u32) -> Self {
         self.nodes = nodes;
-        self
-    }
-
-    /// Site count.
-    pub fn sites(mut self, sites: u32) -> Self {
-        self.sites = sites;
-        self
-    }
-
-    /// Fidelity.
-    pub fn fidelity(mut self, fidelity: Fidelity) -> Self {
-        self.fidelity = fidelity;
         self
     }
 
@@ -265,7 +223,7 @@ impl Scenario {
         self
     }
 
-    /// Fail a Full-fidelity run that reaches `end` without going quiescent.
+    /// Fail a run that reaches `end` without going quiescent.
     pub fn expect_quiescent(mut self) -> Self {
         self.expect_quiescent = true;
         self
@@ -371,9 +329,6 @@ impl Scenario {
 
     /// Run once over `choices`.
     pub fn run(&self, choices: Choices) -> Outcome {
-        if self.fidelity == Fidelity::Model {
-            return crate::model::run(self, choices).0;
-        }
         match World::new(self, choices.clone()) {
             Ok(world) => world.run(),
             Err(failure) => Outcome {

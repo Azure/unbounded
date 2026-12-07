@@ -52,7 +52,6 @@ use crate::{
     choices::Choices,
     engine::{Engine, Nanos, TraceHash},
     invariants::{Class, Probe, RoleState},
-    resources::Fabric,
     scenario::Scenario,
 };
 
@@ -384,10 +383,6 @@ pub struct World<'s> {
     nodes: Vec<Node>,
     trace: Trace,
     report: Reporter,
-    /// The FIFO cost model (Model fidelity charges it). Full fidelity charges
-    /// node OS operations from the same cost table through
-    /// `SimOs::set_op_cost` ([`crate::costs::Costs::op`]).
-    pub fabric: Fabric,
     steps: u64,
     steps_here: u64,
     board: Board,
@@ -403,7 +398,6 @@ impl<'s> World<'s> {
         let wall = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
         let trace = Trace::default();
         let report = Reporter::default();
-        let fabric = Fabric::new(scenario.nodes, scenario.sites, &scenario.costs, &choices);
         let mut engine = Engine::new();
         for (at, fault) in scenario.fault_schedule(&choices) {
             engine.at(at, fault);
@@ -415,7 +409,6 @@ impl<'s> World<'s> {
             nodes: Vec::new(),
             trace,
             report,
-            fabric,
             steps: 0,
             steps_here: 0,
             board: Board::default(),
@@ -538,7 +531,6 @@ impl<'s> World<'s> {
                 }
             }
             Fault::SlowPeer { node, factor } if valid(node) => {
-                self.fabric.slow[node as usize] = factor.max(1);
                 self.nodes[node as usize].env.slow.set(factor.max(1));
             }
             Fault::ClockSkew { node, offset_ns } if valid(node) => {

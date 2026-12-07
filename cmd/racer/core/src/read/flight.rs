@@ -14,9 +14,8 @@ pub use table::{Fence, FlightEntry, FlightTable, Joined, Operation, Removed, Tic
 
 /// Names one instantiation of the page [`FlightTable`].
 ///
-/// [`crate::read::worker::WorkerCore`] and the production `Flights` both name their page table
-/// through [`PageFlightTable`], so the two drivers share one table type family and one set of step
-/// functions; only the payload types differ.
+/// The production `Flights` names its page table through [`PageFlightTable`], so the table and
+/// its step functions share one type family; only the payload types differ.
 pub trait PageFlightTypes: 'static {
     type Page;
     /// Completed value published to joiners.

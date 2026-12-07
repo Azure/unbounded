@@ -1356,7 +1356,7 @@ mod rules_equivalence_tests {
                 .saturating_add(limits.outbound_connections.get()),
             ResourceClass::ControlConnection => (limits.client_connections.get() / 4).min(3),
             // Peer and outbound sockets have their own limits since peer ingress was sized
-            // apart from client connections (`dst/MODEL.md`, "Peer connection slots").
+            // apart from client connections.
             ResourceClass::OutboundConnection => limits.outbound_connections.get(),
             ResourceClass::OrdinaryOutboundConnection => {
                 let outbound = reference_limit(limits, ResourceClass::OutboundConnection);

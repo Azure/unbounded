@@ -14,7 +14,7 @@ use racer_dst::{
     engine::{MILLIS, SECONDS},
     fixture::lane_pair,
     invariants::{Class, all_roles_settled},
-    scenario::{FaultMix, Fidelity},
+    scenario::FaultMix,
     scenarios,
     world::{DoneFlag, Fault, LaneRole, SimRole, wall_nanos},
 };
@@ -454,11 +454,9 @@ fn fault_window_bounds_drawn_fault_starts() {
 }
 
 #[test]
-fn faults_naming_missing_nodes_and_model_fidelity_without_a_spec_are_rejected() {
+fn faults_naming_missing_nodes_are_rejected() {
     let s = Scenario::new("t").fault(0, Fault::Crash { node: 9 });
     assert_eq!(s.run(Choices::seeded(1)).failure.unwrap().name, "fault");
-    let s = Scenario::new("t").fidelity(Fidelity::Model);
-    assert_eq!(s.run(Choices::seeded(1)).failure.unwrap().name, "fidelity");
 }
 
 #[test]
@@ -471,17 +469,6 @@ fn catalog_ci_seeds_pass_twice() {
             assert!(out.quiescent, "{entry}");
         }
     }
-}
-
-#[test]
-fn default_seed_set_covers_every_model_variant() {
-    let coverage = racer_dst::seeds::coverage(&racer_dst::seeds::default_set().unwrap());
-    assert!(
-        coverage.missing.is_empty() && coverage.stale.is_empty(),
-        "missing {:?}, exercised but exempt {:?}",
-        coverage.missing,
-        coverage.stale
-    );
 }
 
 /// Regression for a racer-io bug found by this harness: with `SimOs::seeded`,
