@@ -67,6 +67,10 @@ dashboards and alerts that use the old names:
 | `racer_disk_class_index_evicted_payload_bytes_total` | Removed |
 | `racer_retention_heat_entries` | Removed |
 | `racer_peer_local_pressure_total` | Removed; `racer_peer_admission_limit` is now a fixed cap |
+| `racer_worker_relay_used` | Removed with relay admission |
+| `racer_worker_relay_limit` | Removed with relay admission |
+| `racer_admission_used{class="relay"}` | Removed; the `relay` resource class no longer exists |
+| `racer_admission_limit{class="relay"}` | Removed; the `relay` resource class no longer exists |
 
 
 ## Origin HTTPS

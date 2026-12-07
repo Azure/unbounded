@@ -139,8 +139,8 @@ read can still be rejected with Overloaded.
 
 Only the memory classes plaintext (reader working memory), ciphertext, and
 dirty ciphertext are weighted. Request-serving classes (request context,
-registered buffers, flights, waiters, connections, pipes, control progress,
-and relays) keep the equal split across active caches. Priority describes
+registered buffers, flights, waiters, connections, and control progress) keep
+the equal split across active caches. Priority describes
 retention, not request service, and a priority 0 cache must still be able to
 reserve the full request context needed to read a request while a
 higher-priority cache is busy.

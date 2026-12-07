@@ -49,7 +49,7 @@ and `sha2`.
 | `route` | Direct-route rules shared by app and wire (`validate`, `decide_hop`), failure tables, exchange outcomes, and response validity rules |
 | `subscriptions` | Sans-IO subscription scheduler |
 | `read` | Errors, worker map, peer responses, metadata refresh, serve and persist policy, range slots, candidate order and response classes |
-| `read::budget` | `AcquisitionBudget`, route link limits, hot page shedding (`shed_hot_page`) and helper fanout |
+| `read::budget` | `AcquisitionBudget` and hot page shedding (`shed_hot_page`) |
 | `read::walk` | `Fill`: one read's acquisition as a sans-IO state machine (owner targets, the candidate walk, hedges, stale membership refresh, fallback and waits, origin, the post-412 walk, publication), driven by both the dataplane and racer-dst |
 | `read::acquisition` | `PageAcquisition`: the walk plus the rankings, memberships and answers the dataplane keeps beside it, as effects (`Effect::Io`, `Report`, `Done`) and inputs |
 | `read::effect` | `EffectId`s that pair each machine effect with its answer |
@@ -143,9 +143,8 @@ simulated pages and 16 MiB production pages. A page is sent by at most `REPLICAS
 
 ### Direct routes
 
-Every exchange is one direct link inside a pool of at most 256 members. The read walk still meters
-link credits internally (`MAX_ROUTE_LINKS` in `core/src/read/budget.rs`), but no link budget is on
-the wire.
+Every exchange is one direct link inside a pool of at most 256 members. The signed route carries
+remaining attempts and a deadline, not a link budget. The read walk spends attempts only.
 
 ## Known limitations
 
@@ -153,10 +152,6 @@ These are bounded behaviors, not bugs, and are covered by tests or the invariant
 
 - Origin requests per page can exceed one when rank 0 changes, a copy is lost, or origin returns
   5xx and the client retries.
-- A helper probe spends its own grant (`walk::helper_grant`: `HELPER_ATTEMPTS`, `HELPER_LINKS`),
-  never the walk's, once per walk, so a helper that fails still leaves the remaining owners
-  funded. A page read that asks a helper may therefore send up to `HELPER_ATTEMPTS` attempts and
-  `HELPER_LINKS` links beyond its page budget.
 - Silence pings add peer messages under many probe timeouts. Each ping follows a timeout or a
   recheck, and a node has at most `MAX_PINGS_IN_FLIGHT` pings and `MAX_OFFERS_IN_FLIGHT` copy
   offers in flight, as in production.
