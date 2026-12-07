@@ -52,10 +52,8 @@ verbs operations.
 Each worker has a `Links` facade and a bounded command queue. Results return
 through one-shot `Op` cells. The owner publishes link snapshots by swapping
 an `Arc` with a generation counter; a worker read never reports `Idle`
-because of a concurrent publish, though it may lag the owner. A sender
-releases a peer's grant by link id, which the owner resolves, so a lagging
-snapshot never skips a `Release`. `LinkNode` holds the shared rail
-publication and the setup state machine.
+because of a concurrent publish, though it may lag the owner. `LinkNode`
+holds the shared rail publication and the setup state machine.
 
 Activation selects rails once for the node, using the owner's NUMA location.
 The registered-memory budget is split across the funded devices and rounded
@@ -91,15 +89,16 @@ background. That page uses HTTP instead of waiting for setup.
 The setup request is `POST /racer/v1/rdma/link`, kind `rdma-link-v1`, with an
 empty body. Both signed heads carry `racer-rdma-setup`. A successful response
 also carries `racer-rdma-setup-binding`, the SHA-256 of the initiator's setup.
-The binary setup is 78 bytes:
+The binary setup is 74 bytes:
 
 ```text
-"racer-rdma-setup-v2\0" | rail u16 | nonce [16] | endpoint [32]
-                      | recv_credits u32 | grants_per_link u32
+"racer-rdma-setup-v3\0" | rail u16 | nonce [16] | endpoint [32]
+                      | grants_per_link u32
 ```
 
 Integers use network byte order. Decoding checks the exact version and length,
-the expected rail, a nonzero nonce and credits, and a grant limit in 1..4096.
+the expected rail, a nonzero nonce, and a grant limit in 1..4096. The link's
+receive depth is derived from the grant limit, so there is no credit field.
 The link id is the first eight bytes of:
 
 ```text
@@ -211,9 +210,9 @@ What is lost:
 ## Link table and state machine
 
 The owner reports `Idle`, `Connecting`, `Ready`, `Breaking`, and `Backoff`.
-The initiator becomes ready after connecting and queuing its credit hello.
-The responder becomes ready on its first receive completion. Receives are
-posted before either side can send.
+The initiator becomes ready after connecting and queuing its hello. The
+responder becomes ready on its first receive completion. Receives are posted
+before either side can send.
 
 - Setup times out after 5 seconds.
 - Error and timeout breaks back off from 1 second to 5 seconds, doubling
@@ -231,13 +230,13 @@ posted before either side can send.
 The HTTP requester receives the page; the HTTP responder sends it.
 
 1. The requester checks the membership lease, RDMA plan, and ready link. It
-   grants a receive window for `MAX_CIPHERTEXT`, with a native deadline capped
-   at 5 seconds and bounded by the request deadline. After the in-band `Grant`
-   is posted, the request carries a signed `Accept` control with:
+   binds a receive window for `MAX_CIPHERTEXT`, with a native deadline capped
+   at 5 seconds and bounded by the request deadline. The signed `Accept`
+   control then carries the bound window's rkey and remote address:
 
    ```text
-   racer-rdma-grant = "racer-rdma-grant-v2\0" | link_id u64
-                     | tag u32 | length u32 | rail u16
+   racer-rdma-grant = "racer-rdma-grant-v3\0" | link_id u64
+                     | tag u32 | length u32 | rail u16 | rkey u32 | addr u64
    ```
 
    The signed request already binds the transfer id. If no grant is available,
@@ -253,9 +252,10 @@ The HTTP requester receives the page; the HTTP responder sends it.
 
 2. The responder verifies the request and grant, then rechecks the response's
    membership and transport plan. The plan must be RDMA and both nodes must
-   publish the granted rail. It need not be the page's hashed rail. It writes the immutable page with
-   `WRITE_WITH_IMM`, using the grant tag as the immediate. A write may wait for
-   the in-band grant if the HTTP request arrives first.
+   publish the granted rail. It need not be the page's hashed rail. It writes
+   the immutable page with `WRITE_WITH_IMM`, using the grant tag as the
+   immediate and the signed rkey and address as the destination. The write
+   does not wait for any in-band grant.
 
 3. After a successful send completion, the responder sends a signed,
    header-only `Complete` response:
@@ -282,22 +282,27 @@ to plaintext or encryption keys.
 
 ## Failure and cancellation
 
-The sender must write or release each grant unless the link breaks. A
-non-page response or changed transport plan releases the grant before taking
-the normal HTTP path. Signature, membership, or expired-request errors remain
-errors; they are not silently converted to successful HTTP responses.
+The sender writes each usable grant. A non-page response or changed transport
+plan takes the normal HTTP path without an in-band release; the receiver
+revokes the unused grant at its deadline. Signature, membership, or
+expired-request errors remain errors; they are not silently converted to
+successful HTTP responses.
 
 Before a grant is exposed, cancellation can invalidate it locally. Once it
 is exposed, dropping the arrival does not make its memory reusable. The owner
-waits for the peer's ordered write or release, followed by invalidation. An
-exposed grant that is still exposed 10 seconds past its deadline closes the
-link gracefully, without error backoff.
+waits for the peer's ordered write followed by invalidation, or revokes the
+grant at its deadline. A write that arrives after revocation may fail with a
+remote access error and break the link; that is the accepted cost of not
+keeping grants alive until the peer acknowledges them.
 
 If cancellation or a deadline wins after a write was submitted, `Links::send`
-breaks that epoch: the remote tag might already be consumed, so a later
-release cannot safely be assumed to complete. If a release cannot enter the
-worker queue, `Links::release` also breaks the epoch. Break requests have a
-separate shared path when the command queue is full.
+returns the error. The receiver's grant remains until its deadline, and the
+link is not deliberately broken. Break requests have a separate shared path
+when the command queue is full.
+
+A lost device disables RDMA for the rest of the process. The owner latches the
+lost state, so `Client::reopen` returns `Unavailable`; the node serves HTTP
+until the pod restarts.
 
 A signed `Complete` followed by a failed or lost arrival fails the request
 with `Io`. No HTTP body was sent, so that exchange cannot fall back in place.
@@ -363,8 +368,8 @@ binding, replay, and malformed input. Link and transport tests cover both
 directions, setup races, stale guards and epochs, HTTP outcomes, bad completion
 metadata, cancellation, timeouts, and drain. Verbs tests cover required ODP,
 registration mode and its connection manager (both device profiles run the
-link contract tests), direct-source lifetimes, credits, revocation, faults,
-and failed destruction.
+link contract tests), direct-source lifetimes, fixed pools, revocation,
+faults, and failed destruction.
 Memory, read, and store tests cover copy-out sharing and admission failure.
 
 Simulation and the native fault adapter do not model hardware ODP page faults
