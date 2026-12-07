@@ -324,7 +324,7 @@ impl Server {
                 return Err(Error::InvalidConfiguration.into());
             }
             let _serving = Serving(&self.serving);
-            listener.set_nonblocking()?;
+            listener.set_blocking()?;
             let listener = Rc::new(listener);
             let mut accepting = None;
             let mut connections: Vec<Operation<'_, (), S::Error>> =

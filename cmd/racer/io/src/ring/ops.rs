@@ -143,7 +143,7 @@ pub(crate) fn open_flags(flags: i32) -> Result<(i32, u64)> {
     } else {
         0
     };
-    Ok((flags | libc::O_CLOEXEC | libc::O_NONBLOCK, mode))
+    Ok((flags | libc::O_CLOEXEC, mode))
 }
 
 pub mod owners {
@@ -161,8 +161,6 @@ pub mod owners {
 
     impl<B: IoBuffer, L: 'static> OpOwner for ReadAt<B, L> {
         type Value = Completion<B, L>;
-
-        const RETRY_INTEREST: u32 = libc::POLLIN as u32;
 
         fn prepare(&mut self, _: &mut Scratch) -> Result<Op> {
             let bytes = self.buffer.bytes_mut()?;
@@ -195,8 +193,6 @@ pub mod owners {
     impl<B: SharedWriteBuffer, L: 'static> OpOwner for WriteAt<B, L> {
         type Value = Completion<B, L>;
 
-        const RETRY_INTEREST: u32 = libc::POLLOUT as u32;
-
         fn prepare(&mut self, _: &mut Scratch) -> Result<Op> {
             let bytes = self.buffer.write_bytes()?;
             Ok(Op::Write {
@@ -228,8 +224,6 @@ pub mod owners {
 
     impl<H: IoBuffer, B: IoBuffer, L: 'static> OpOwner for ReadVectoredAt<H, B, L> {
         type Value = VectoredCompletion<H, B, L>;
-
-        const RETRY_INTEREST: u32 = libc::POLLIN as u32;
 
         fn prepare(&mut self, scratch: &mut Scratch) -> Result<Op> {
             let header = self.header.bytes_mut()?;
@@ -276,8 +270,6 @@ pub mod owners {
 
     impl<H: SharedWriteBuffer, B: SharedWriteBuffer, L: 'static> OpOwner for WriteVectoredAt<H, B, L> {
         type Value = VectoredCompletion<H, B, L>;
-
-        const RETRY_INTEREST: u32 = libc::POLLOUT as u32;
 
         fn prepare(&mut self, scratch: &mut Scratch) -> Result<Op> {
             let header = self.header.write_bytes()?;
@@ -327,8 +319,6 @@ pub mod owners {
     impl<B: IoBuffer, L: 'static> OpOwner for RecvOp<B, L> {
         type Value = Completion<B, L>;
 
-        const RETRY_INTEREST: u32 = libc::POLLIN as u32;
-
         fn prepare(&mut self, _: &mut Scratch) -> Result<Op> {
             let bytes = self.buffer.bytes_mut()?;
             Ok(Op::Recv {
@@ -357,8 +347,6 @@ pub mod owners {
 
     impl<B: SendBuffer, L: 'static> OpOwner for SendOp<B, L> {
         type Value = Completion<B, L>;
-
-        const RETRY_INTEREST: u32 = libc::POLLOUT as u32;
 
         fn prepare(&mut self, _: &mut Scratch) -> Result<Op> {
             let bytes = self.buffer.send_bytes()?;
@@ -476,8 +464,6 @@ pub mod owners {
     impl<B: IoBuffer, L: 'static> OpOwner for RecvMsgOp<B, L> {
         type Value = MessageCompletion<B, L>;
 
-        const RETRY_INTEREST: u32 = libc::POLLIN as u32;
-
         fn prepare(&mut self, _: &mut Scratch) -> Result<Op> {
             // Close anything left by an earlier attempt before reuse.
             drop(self.take_descriptors());
@@ -536,8 +522,6 @@ pub mod owners {
 
     impl<B: SendBuffer, L: 'static> OpOwner for SendMsgOp<B, L> {
         type Value = Completion<B, L>;
-
-        const RETRY_INTEREST: u32 = libc::POLLOUT as u32;
 
         fn prepare(&mut self, _: &mut Scratch) -> Result<Op> {
             if self.fds.len() > MAX_SENT_DESCRIPTORS {
@@ -1032,7 +1016,7 @@ impl Reactor {
         )
     }
 
-    /// Accept one nonblocking, close-on-exec connection.
+    /// Accept one blocking, close-on-exec connection.
     pub fn accept(&self, fd: Rc<Descriptor>, ctx: &OpCtx) -> Accept {
         IoFuture::new(self, AcceptOp { fd }, ctx)
     }
@@ -1070,7 +1054,7 @@ impl Reactor {
     }
 
     /// `openat2` relative to `dir` (or the working directory). Created files
-    /// are owner-only (0600 before umask). Data descriptors are nonblocking.
+    /// are owner-only (0600 before umask). Data descriptors are blocking.
     pub fn open(
         &self,
         dir: Option<Rc<Descriptor>>,

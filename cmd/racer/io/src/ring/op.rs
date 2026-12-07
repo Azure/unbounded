@@ -193,7 +193,7 @@ impl Op {
                 .build(),
             Self::Accept { fd: f } => {
                 opcode::Accept::new(fd(f), std::ptr::null_mut(), std::ptr::null_mut())
-                    .flags(libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK)
+                    .flags(libc::SOCK_CLOEXEC)
                     .build()
             }
             Self::Connect { fd: f, addr, len } => opcode::Connect::new(fd(f), addr, len).build(),

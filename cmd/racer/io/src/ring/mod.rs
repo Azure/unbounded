@@ -10,10 +10,9 @@
 //!
 //! The reactor is driven explicitly by its lane: [`Reactor::reap`] processes
 //! completions and expired deadlines, and [`Reactor::park`] submits and waits
-//! for the next completion, cross-thread wake, or deadline. Data operations
-//! retry zero-progress `EINTR`/`EAGAIN` at most eight times inside the reactor
-//! (waiting for readiness on `EAGAIN`); positive partial progress is returned
-//! as is and never replayed.
+//! for the next completion, cross-thread wake, or deadline. Sockets and files
+//! are blocking, so io_uring waits for readiness itself and data operations
+//! never see `EAGAIN`.
 
 mod buffer;
 pub(crate) mod fd;
@@ -58,9 +57,6 @@ const WAKE_TAG: u64 = u64::MAX;
 
 /// `user_data` of the one-shot poll on the process stop eventfd.
 const STOP_TAG: u64 = u64::MAX - 1;
-
-/// Zero-progress `EINTR`/`EAGAIN` retries per data operation.
-const DATA_RETRIES: u8 = 8;
 
 /// Slots per lazily allocated slab chunk.
 const CHUNK: usize = 16;
@@ -311,9 +307,6 @@ impl Fence {
     }
 }
 
-/// Erased re-preparation for retries.
-type Prepare = unsafe fn(*mut InlineBytes, *mut Scratch) -> Result<Op>;
-
 /// Erased [`sealed::OpOwner::discard`]; empties the owner cell and returns
 /// the release to run once the state borrow is gone.
 type Discard = unsafe fn(&mut OwnerCell, i32) -> Deferred;
@@ -345,20 +338,7 @@ struct Slot {
 
     reserved: bool,
 
-    retry_interest: u32,
-
     offload: bool,
-
-    retry_fd: RawFd,
-
-    attempts: u8,
-
-    polling: bool,
-
-    /// Error from a failed in-reactor resubmission, delivered as-is.
-    retry_error: Option<Error>,
-
-    prepare: Option<Prepare>,
 
     discard: Option<Discard>,
 
@@ -380,13 +360,7 @@ impl Slot {
             deadline: None,
             returns_fd: false,
             reserved: false,
-            retry_interest: 0,
             offload: false,
-            retry_fd: -1,
-            attempts: 0,
-            polling: false,
-            retry_error: None,
-            prepare: None,
             discard: None,
             scratch: Scratch::new(),
             owner: OwnerCell::new(),
@@ -454,9 +428,6 @@ impl Slab {
         slot.cancel = None;
         slot.abandoned = false;
         slot.waker = None;
-        slot.attempts = 0;
-        slot.polling = false;
-        slot.retry_error = None;
         let generation = slot.generation;
         self.live += 1;
         Some(IoId::new(index, generation))
@@ -467,7 +438,6 @@ impl Slab {
         let slot = self.get(id.index()).expect("released slot");
         debug_assert!(!slot.owner.is_occupied());
         slot.live = false;
-        slot.prepare = None;
         slot.discard = None;
         slot.waker = None;
         self.live -= 1;
@@ -487,9 +457,6 @@ enum Backend {
 pub struct Stats {
     /// Kernel entry counters (zero for the simulated driver).
     pub enters: EnterStats,
-
-    /// Original CQEs that triggered an internal retry.
-    pub retries: u64,
 
     /// Submissions rejected for lack of slots or SQ space.
     pub rejected: u64,
@@ -523,8 +490,6 @@ struct State {
     unfenced: usize,
 
     wake_armed: bool,
-
-    retries: u64,
 
     rejected: u64,
 
@@ -626,7 +591,6 @@ impl Reactor {
                 stopped: false,
                 unfenced: 0,
                 wake_armed: false,
-                retries: 0,
                 rejected: 0,
                 expired: 0,
                 ordinary_limit: (entries - config.reserved_entries) as usize,
@@ -701,7 +665,6 @@ impl Reactor {
                 Backend::Uring(ring) => ring.stats,
                 Backend::Sim(_) => EnterStats::default(),
             },
-            retries: state.retries,
             rejected: state.rejected,
             expired: state.expired,
         }
@@ -782,8 +745,6 @@ impl Reactor {
         slot.owner.put(owner);
         slot.deadline = ctx.deadline.instant();
         slot.returns_fd = O::RETURNS_FD;
-        slot.retry_interest = O::RETRY_INTEREST;
-        slot.prepare = Some(prepare_erased::<O>);
         slot.discard = Some(discard_erased::<O>);
         // SAFETY: the cell holds the O stored above; scratch belongs to this slot.
         let prepared = unsafe { prepare_erased::<O>(slot.owner.raw(), &mut slot.scratch) };
@@ -798,7 +759,6 @@ impl Reactor {
                 return Err(error);
             }
         };
-        slot_retry_fd(slot, &op);
         if let Err(error) = Self::push(&mut state, id.0, &op, ctx.offload) {
             let slot = state.slab.lookup(id).expect("fresh slot");
             // SAFETY: the cell holds the O stored above.
@@ -875,7 +835,6 @@ impl Reactor {
         // SAFETY: the slot holds the O submitted under this id.
         let owner = unsafe { slot.owner.take::<O>() };
         let cancel = slot.cancel;
-        let retry_error = slot.retry_error.take();
         state.release_slot(id);
         drop(state);
         // A success that already completed is delivered even if the future
@@ -887,10 +846,6 @@ impl Reactor {
         {
             owner.discard(result);
             return Poll::Ready(Err(reason));
-        }
-        if let Some(error) = retry_error {
-            owner.discard(result);
-            return Poll::Ready(Err(error));
         }
         Poll::Ready(owner.finish(result, self))
     }
@@ -1064,55 +1019,6 @@ impl Reactor {
         let id = IoId(user_data);
         let slot = state.slab.lookup(id).ok_or(Error::Io)?;
         let original = slot.fence.complete(result)?;
-        // A readiness poll's result is a mask, never the operation's result:
-        // once canceled or abandoned, report cancellation instead of it.
-        let mut original = original;
-        let polled = std::mem::take(&mut slot.polling);
-        if polled && original >= 0 && (slot.cancel.is_some() || slot.abandoned) {
-            original = -libc::ECANCELED;
-        }
-        // Zero-progress retry inside the reactor, never after cancellation.
-        if slot.cancel.is_none() && !slot.abandoned {
-            let retry = if polled {
-                (original >= 0).then_some(false)
-            } else if slot.retry_interest != 0
-                && (original == -libc::EINTR || original == -libc::EAGAIN)
-                && slot.attempts < DATA_RETRIES
-            {
-                slot.attempts += 1;
-                Some(original == -libc::EAGAIN)
-            } else {
-                None
-            };
-            if let Some(poll_first) = retry {
-                state.retries += 1;
-                let op = if poll_first {
-                    slot.polling = true;
-                    Ok(Op::Poll {
-                        fd: slot.retry_fd,
-                        mask: slot.retry_interest,
-                        multi: false,
-                    })
-                } else {
-                    let prepare = slot.prepare.expect("retryable operation");
-                    // SAFETY: the slot holds the owner this function was built for.
-                    unsafe { prepare(slot.owner.raw(), &mut slot.scratch) }
-                };
-                slot.fence = Fence::Pending { canceled: false };
-                let offload = slot.offload;
-                let pushed = op.and_then(|op| Self::push(state, id.0, &op, offload));
-                match pushed {
-                    Ok(()) => return Ok(()),
-                    Err(error) => {
-                        let slot = state.slab.lookup(id).expect("retried slot");
-                        slot.fence = Fence::Retired;
-                        let errno = -error.errno().unwrap_or(libc::EBUSY);
-                        slot.retry_error = Some(error);
-                        return Self::finish(state, id, errno, wakers);
-                    }
-                }
-            }
-        }
         Self::finish(state, id, original, wakers)
     }
 
@@ -1315,21 +1221,6 @@ fn live_ids(slab: &mut Slab) -> Vec<IoId> {
     ids
 }
 
-/// Remember the descriptor a data retry polls on `EAGAIN`.
-fn slot_retry_fd(slot: &mut Slot, op: &Op) {
-    slot.retry_fd = match *op {
-        Op::Read { fd, .. }
-        | Op::Write { fd, .. }
-        | Op::Readv { fd, .. }
-        | Op::Writev { fd, .. }
-        | Op::Recv { fd, .. }
-        | Op::Send { fd, .. }
-        | Op::RecvMsg { fd, .. }
-        | Op::SendMsg { fd, .. } => fd,
-        _ => -1,
-    };
-}
-
 /// Erased [`sealed::OpOwner::discard`].
 unsafe fn discard_erased<O: sealed::OpOwner>(cell: &mut OwnerCell, result: i32) -> Deferred {
     // SAFETY: the caller passes the cell holding an O.
@@ -1377,9 +1268,6 @@ pub mod sealed {
     pub trait OpOwner: 'static {
         /// The successful result.
         type Value;
-
-        /// Poll mask for bounded zero-progress retries; zero disables them.
-        const RETRY_INTEREST: u32 = 0;
 
         /// Whether a nonnegative result is a new descriptor.
         const RETURNS_FD: bool = false;

@@ -378,6 +378,7 @@ fn kernel_accept_connect_and_poll() {
     let client = Rc::new(Descriptor::socket(libc::AF_INET).unwrap());
     let ctx = OpCtx::none();
     let executor = LocalExecutor::new(Some(reactor.wake_handle()));
+    let listener_check = listener.clone();
     let accept = executor.spawn(reactor.accept(listener, &ctx));
     let connect = reactor.connect(client.clone(), SocketAddress::Inet(address), 9u8, &ctx);
     let lease = executor.block_on(&reactor, connect).unwrap();
@@ -385,6 +386,19 @@ fn kernel_accept_connect_and_poll() {
     assert_eq!(lease.unwrap(), 9);
     let server = Rc::new(server.unwrap());
     server.enable_tcp_nodelay(true).unwrap();
+    for fd in [&listener_check, &server, &client] {
+        // SAFETY: F_GETFL reads the flags of a live descriptor.
+        let flags = unsafe { libc::fcntl(fd.host().unwrap().as_raw_fd(), libc::F_GETFL) };
+        assert_eq!(flags & libc::O_NONBLOCK, 0, "ring descriptors are blocking");
+    }
+    // A receive on an empty blocking socket waits in the ring, not in EAGAIN.
+    let recv = executor.spawn(reactor.recv(server.clone(), vec![0; 4], (), &ctx));
+    reactor.reap(16).unwrap();
+    executor.run_ready(16);
+    assert!(!recv.is_finished());
+    client.try_send(b"r").unwrap();
+    let got = executor.block_on(&reactor, recv).unwrap().unwrap();
+    assert_eq!(&got.buffer[..got.bytes], b"r");
     client.try_send(b"x").unwrap();
     let ready = block_on(
         &reactor,
@@ -535,7 +549,7 @@ fn kernel_timers() {
 }
 
 #[test]
-fn sim_socket_round_trip_and_eagain_retry() {
+fn sim_socket_round_trip_and_errors_are_not_replayed() {
     let os = SimOs::new();
     let clock = crate::ctx::VirtualClock::new();
     let reactor = simulated(&os, &clock);
@@ -558,24 +572,13 @@ fn sim_socket_round_trip_and_eagain_retry() {
     let got = executor.block_on(&reactor, recv).unwrap().unwrap();
     assert_eq!(&got.buffer[..got.bytes], b"abc");
 
-    // Zero-progress EAGAIN and EINTR are retried inside the reactor.
-    os.inject("recv", Fault::Errno(libc::EAGAIN)).unwrap();
+    // The reactor does not retry: an operation error reaches the caller as is.
     os.inject("recv", Fault::Errno(libc::EINTR)).unwrap();
     left.try_send(b"z").unwrap();
-    let got = block_on(&reactor, reactor.recv(right.clone(), vec![0; 8], (), &ctx)).unwrap();
-    assert_eq!(&got.buffer[..got.bytes], b"z");
-    assert_eq!(
-        reactor.stats().retries,
-        3,
-        "EAGAIN poll, EAGAIN reissue, EINTR"
-    );
-
-    // The retry bound returns the last errno.
-    for _ in 0..9 {
-        os.inject("recv", Fault::Errno(libc::EINTR)).unwrap();
-    }
-    let error = block_on(&reactor, reactor.recv(right, vec![0; 8], (), &ctx)).unwrap_err();
+    let error = block_on(&reactor, reactor.recv(right.clone(), vec![0; 8], (), &ctx)).unwrap_err();
     assert_eq!(error, Error::Os(libc::EINTR));
+    let got = block_on(&reactor, reactor.recv(right, vec![0; 8], (), &ctx)).unwrap();
+    assert_eq!(&got.buffer[..got.bytes], b"z");
 }
 
 #[test]
@@ -943,9 +946,9 @@ mod reactor_edge_cases {
     use std::os::fd::{AsRawFd, OwnedFd};
 
     #[test]
-    /// Positive short progress returns once without a retry; a zero-progress
-    /// `EINTR` on a positioned read reissues the same buffer and offset.
-    fn sim_short_progress_returns_once_and_positioned_retry_keeps_offset() {
+    /// Positive short progress returns once; a positioned read error is
+    /// returned rather than reissued.
+    fn sim_short_progress_returns_once_and_positioned_errors_are_returned() {
         let os = SimOs::new();
         let clock = crate::ctx::VirtualClock::new();
         let reactor = simulated(&os, &clock);
@@ -960,7 +963,6 @@ mod reactor_edge_cases {
         )
         .unwrap();
         assert_eq!((sent.bytes, &sent.buffer[..]), (2, &b"hello"[..]));
-        assert_eq!(reactor.stats().retries, 0);
         drop(sent);
         assert_eq!(drops.get(), 1);
         let got = block_on(&reactor, reactor.recv(right, vec![0; 8], (), &ctx)).unwrap();
@@ -973,13 +975,18 @@ mod reactor_edge_cases {
         )
         .unwrap();
         os.inject("read", Fault::Errno(libc::EINTR)).unwrap();
+        let error = block_on(
+            &reactor,
+            reactor.read_at(file.clone(), 6, vec![0; 5], (), &ctx),
+        )
+        .unwrap_err();
+        assert_eq!(error, Error::Os(libc::EINTR));
         let read = block_on(
             &reactor,
             reactor.read_at(file.clone(), 6, vec![0; 5], (), &ctx),
         )
         .unwrap();
         assert_eq!(&read.buffer[..read.bytes], b"world");
-        assert_eq!(reactor.stats().retries, 1);
 
         // Offsets the kernel would read as "current position" are rejected
         // before publication.
@@ -1032,7 +1039,6 @@ mod reactor_edge_cases {
             (&done.header[..], &done.body[..]),
             (&b"HEAD"[..], &b"BODY"[..])
         );
-        assert_eq!(reactor.stats().retries, 0);
         assert_eq!(os.read_file(std::path::Path::new("/v")).unwrap(), b"HEA");
     }
 
@@ -1070,9 +1076,9 @@ mod reactor_edge_cases {
     }
 
     #[test]
-    /// Cancellation that lands before a transient CQE is reaped prevents the
-    /// retry: the operation fences as canceled and owners drop once.
-    fn sim_cancel_before_transient_completion_prevents_resubmission() {
+    /// Cancellation that lands before a failed CQE is reaped takes precedence:
+    /// the operation fences as canceled and owners drop once.
+    fn sim_cancel_before_failed_completion_reports_canceled() {
         let os = SimOs::new();
         let clock = crate::ctx::VirtualClock::new();
         let reactor = simulated(&os, &clock);
@@ -1091,7 +1097,6 @@ mod reactor_edge_cases {
         let executor = LocalExecutor::new(Some(reactor.wake_handle()));
         let result = executor.block_on(&reactor, recv).unwrap();
         assert_eq!(result.unwrap_err(), Error::Canceled);
-        assert_eq!(reactor.stats().retries, 0);
         assert_eq!(drops.get(), 1);
         assert_eq!(reactor.in_flight(), 0);
     }
@@ -1481,75 +1486,4 @@ fn kernel_wake_rearm_on_full_sq_keeps_wakers_and_submits() {
     assert!(reactor.state().wake_armed, "wake poll re-armed");
     // Everything queued was submitted: the next idle turn has nothing to do.
     reactor.reap(64).unwrap();
-}
-
-/// A readiness poll that completes after cancellation must not report its
-/// mask as transferred bytes.
-#[test]
-fn sim_cancel_during_eagain_poll_reports_canceled_not_mask() {
-    for op in ["recv", "send"] {
-        let os = SimOs::new();
-        let clock = crate::ctx::VirtualClock::new();
-        let reactor = simulated(&os, &clock);
-        let (left, right) = os.socket_pair();
-        let (left, right) = (Rc::new(left), Rc::new(right));
-        let ctx = OpCtx::none();
-        if op == "recv" {
-            left.try_send(b"abc").unwrap();
-        }
-        os.inject(op, Fault::Errno(libc::EAGAIN)).unwrap();
-        os.inject("poll", Fault::HoldCompletion(4)).unwrap();
-        let mut cx = Context::from_waker(Waker::noop());
-        let result = if op == "recv" {
-            let mut fut = reactor.recv(right.clone(), vec![0; 8], (), &ctx);
-            assert!(Pin::new(&mut fut).poll(&mut cx).is_pending());
-            let id = fut.id().unwrap();
-            for _ in 0..2 {
-                reactor.reap(16).unwrap();
-            }
-            reactor.cancel_op(id, Error::Canceled);
-            let executor = LocalExecutor::new(Some(reactor.wake_handle()));
-            executor.block_on(&reactor, fut).unwrap().map(|r| r.bytes)
-        } else {
-            let mut fut = reactor.send(left.clone(), b"xyz".to_vec(), (), &ctx);
-            assert!(Pin::new(&mut fut).poll(&mut cx).is_pending());
-            let id = fut.id().unwrap();
-            for _ in 0..2 {
-                reactor.reap(16).unwrap();
-            }
-            reactor.cancel_op(id, Error::Canceled);
-            let executor = LocalExecutor::new(Some(reactor.wake_handle()));
-            executor.block_on(&reactor, fut).unwrap().map(|r| r.bytes)
-        };
-        assert_eq!(result.unwrap_err(), Error::Canceled, "{op}");
-        assert_eq!(reactor.stats().retries, 1, "{op}: one EAGAIN poll");
-        assert_eq!(reactor.in_flight(), 0);
-    }
-}
-
-/// A failed in-reactor resubmission surfaces the push error itself, not an
-/// errno substitute.
-#[test]
-fn sim_failed_retry_resubmission_reports_overloaded() {
-    let os = SimOs::new();
-    let clock = crate::ctx::VirtualClock::new();
-    let reactor = simulated(&os, &clock);
-    let (_left, right) = os.socket_pair();
-    let drops = Rc::new(Cell::new(0));
-    os.inject("recv", Fault::Errno(libc::EAGAIN)).unwrap();
-    let mut recv = reactor.recv(
-        Rc::new(right),
-        vec![0; 8],
-        Lease(drops.clone()),
-        &OpCtx::none(),
-    );
-    let mut cx = Context::from_waker(Waker::noop());
-    assert!(Pin::new(&mut recv).poll(&mut cx).is_pending());
-    // The recv is published; reject the readiness poll that retries it.
-    os.reject_submissions(1).unwrap();
-    let executor = LocalExecutor::new(Some(reactor.wake_handle()));
-    let result = executor.block_on(&reactor, recv).unwrap();
-    assert_eq!(result.unwrap_err(), Error::Overloaded);
-    assert_eq!(drops.get(), 1);
-    assert_eq!(reactor.in_flight(), 0);
 }

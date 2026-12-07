@@ -724,7 +724,7 @@ impl<S: Scope> Reactor<S> {
         )
     }
 
-    /// Accept one nonblocking, close-on-exec socket into a typed owner.
+    /// Accept one blocking, close-on-exec socket into a typed owner.
     pub fn accept<'a>(
         &'a self,
         fd: Rc<Descriptor>,

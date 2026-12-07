@@ -489,7 +489,6 @@ impl Listener {
             });
         }
         let listener = std::net::TcpListener::bind(address)?;
-        listener.set_nonblocking(true)?;
         let address = listener.local_addr()?;
         Ok(Self {
             fd: Rc::new(Descriptor::from(listener)),

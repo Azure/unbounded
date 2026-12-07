@@ -440,7 +440,7 @@ fn open_flags(flags: i32) -> Result<(i32, u64)> {
         return Err(Error::InvalidInput);
     }
     Ok((
-        flags | libc::O_CLOEXEC | libc::O_NONBLOCK,
+        flags | libc::O_CLOEXEC,
         if flags & libc::O_CREAT != 0 || tmpfile {
             0o600
         } else {

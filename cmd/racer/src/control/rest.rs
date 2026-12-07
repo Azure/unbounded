@@ -1839,7 +1839,6 @@ pub mod dns {
             "[::]:0"
         })
         .map_err(|_| Error::Io)?;
-        socket.set_nonblocking(true).map_err(|_| Error::Io)?;
         socket.connect(server).map_err(|_| Error::Io)?;
         Ok(Rc::new(Descriptor::from(socket)))
     }
