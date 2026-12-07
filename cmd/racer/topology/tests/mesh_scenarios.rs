@@ -2,7 +2,6 @@
 //! RDMA links and edges changed by churn, measured on the production mesh and route search
 //! ([`Paths`]) for memberships of up to 20k members without traffic.
 //!
-//! The hot page storm with mesh helpers is the `model-hot-page-storm-512` scenario in racer-dst.
 
 use std::collections::HashMap;
 use std::num::NonZeroU32;
