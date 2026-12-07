@@ -1926,8 +1926,8 @@ fn owners_that_only_shed_are_overloaded_not_unavailable() {
     // refusals: busy.
     for replies in [
         &[shed.clone()][..],
-        &[relay.clone()],
-        &[full.clone()],
+        std::slice::from_ref(&relay),
+        std::slice::from_ref(&full),
         &[shed.clone(), LOCAL_BUSY, relay.clone(), full.clone()],
     ] {
         assert_eq!(

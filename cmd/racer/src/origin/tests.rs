@@ -1052,10 +1052,6 @@ fn public_operations_reject_wrong_authority_before_io() {
             )
             .unwrap()
     };
-    assert!(matches!(
-        block_on(client.bootstrap_reserved(&authority, &wrong, reserve(), &scope)),
-        Err(Error::Unauthorized)
-    ));
     assert_eq!(admission.used(ResourceClass::Plaintext), 0);
     let page = PageId {
         version: crate::model::ObjectVersion {

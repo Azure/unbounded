@@ -989,8 +989,7 @@ mod tests {
     impl<K: Eq + Hash + Clone, V: Clone> Fx<K, V> {
         fn join(&mut self, k: &K) -> Result<Joined<V, V>> {
             let deadline = self.at + Duration::from_secs(10);
-            self.t
-                .join(k, self.at, deadline, 2, true, &mut self.wakes)
+            self.t.join(k, self.at, deadline, 2, true, &mut self.wakes)
         }
         fn waiter(&mut self, k: &K) -> u64 {
             match self.join(k) {
@@ -1174,8 +1173,7 @@ mod tests {
     fn shared_copy_instance() {
         let mut f = fx::<u64, Rc<[u8]>>(limits());
         let deadline = f.at + Duration::from_secs(1);
-        let copy =
-            |f: &mut Fx<u64, Rc<[u8]>>| f.t.join_copy(&5, f.at, deadline, &mut f.wakes);
+        let copy = |f: &mut Fx<u64, Rc<[u8]>>| f.t.join_copy(&5, f.at, deadline, &mut f.wakes);
         assert_eq!(copy(&mut f), Ok(Joined::Miss));
         let owner = f.waiter(&5);
         assert_eq!(f.poll(&5, owner), Ok(Wait::Lead));

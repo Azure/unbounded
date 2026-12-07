@@ -303,7 +303,6 @@ pub fn exchange_evidence(
 pub enum Outcome {
     Page,
     Metadata,
-    Bootstrap,
     Selected,
     NotFound,
     /// Per-page results of a `prefetch` operation.
@@ -317,7 +316,6 @@ impl Outcome {
         match value {
             "page" => Self::Page,
             "metadata" => Self::Metadata,
-            "bootstrap" => Self::Bootstrap,
             "selected" => Self::Selected,
             "not-found" => Self::NotFound,
             "prefetch" => Self::Prefetch,
@@ -338,13 +336,13 @@ impl Outcome {
 
     /// Outcomes that must echo the requested operation name.
     pub fn echoes_operation(self) -> bool {
-        matches!(self, Self::Page | Self::Metadata | Self::Bootstrap)
+        matches!(self, Self::Page | Self::Metadata)
     }
 }
 
-/// `not-found` answers only a fresh acquire for metadata or bootstrap.
+/// `not-found` answers only a fresh acquire for metadata.
 pub fn not_found_ok(operation: &str, mode: &str, selector: &str) -> bool {
-    matches!(operation, "metadata" | "bootstrap") && mode == "acquire" && selector == "fresh"
+    operation == "metadata" && mode == "acquire" && selector == "fresh"
 }
 
 /// A grant is issued for the route's membership.
@@ -376,11 +374,6 @@ pub fn byte_budget_ok(granted: u64, ciphertext: u64, requested: u64) -> bool {
 /// never exceeds what was asked.
 pub fn flights_ok(granted: Option<u16>, requested: Option<u16>) -> bool {
     granted.is_some() == requested.is_some() && granted <= requested
-}
-
-/// A bootstrap carries page zero exactly when the object is nonempty.
-pub fn bootstrap_presence_ok(length: u64, present: u64) -> bool {
-    present == u64::from(length != 0)
 }
 
 #[cfg(test)]
@@ -701,7 +694,6 @@ mod tests {
         for (wire, success) in [
             ("page", true),
             ("metadata", true),
-            ("bootstrap", true),
             ("selected", true),
             ("not-found", true),
             ("prefetch", true),
@@ -717,10 +709,8 @@ mod tests {
         }
         assert!(Outcome::Prefetch.is_prefetch());
         assert!(!Outcome::Page.is_prefetch());
-        assert!(Outcome::Bootstrap.echoes_operation());
         assert!(!Outcome::Selected.echoes_operation());
         assert!(not_found_ok("metadata", "acquire", "fresh"));
-        assert!(not_found_ok("bootstrap", "acquire", "fresh"));
         assert!(!not_found_ok("page", "acquire", "fresh"));
         assert!(!not_found_ok("metadata", "copy-only", "fresh"));
         assert!(!not_found_ok("metadata", "acquire", "pinned"));
@@ -745,7 +735,5 @@ mod tests {
         assert!(flights_ok(None, None));
         assert!(!flights_ok(Some(1), None));
         assert!(!grant_receiver_ok::<u32>(&[], &1));
-        assert!(bootstrap_presence_ok(0, 0) && bootstrap_presence_ok(9, 1));
-        assert!(!bootstrap_presence_ok(0, 1) && !bootstrap_presence_ok(9, 0));
     }
 }

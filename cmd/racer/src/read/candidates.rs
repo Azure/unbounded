@@ -2680,7 +2680,6 @@ impl CandidatePolicy {
     ) {
         let kind = match operation {
             PeerOperation::Page { .. } => CandidateOperation::Page,
-            PeerOperation::Bootstrap { .. } => CandidateOperation::Bootstrap,
             PeerOperation::Metadata { .. } => CandidateOperation::Metadata,
             PeerOperation::Subscribe { .. } => CandidateOperation::Subscribe,
             PeerOperation::Prefetch { .. } => CandidateOperation::Page,
@@ -2858,7 +2857,6 @@ fn operation_identity(operation: &PeerOperation) -> (&ObjectId, PageNumber) {
         ),
         PeerOperation::Page { page, .. } => (&page.version.object, page.number),
         PeerOperation::Metadata { object, .. } => (object, PageNumber(0)),
-        PeerOperation::Bootstrap { object, .. } => (object, PageNumber(0)),
         PeerOperation::Prefetch { version, action } => (
             &version.object,
             PageNumber(action.pages().first().copied().unwrap_or(0)),
@@ -2869,10 +2867,6 @@ fn copy_operation(operation: &PeerOperation, mode: FetchMode) -> PeerOperation {
     match operation {
         PeerOperation::Subscribe { subscription, .. } => PeerOperation::Subscribe {
             subscription: subscription.clone(),
-            mode,
-        },
-        PeerOperation::Bootstrap { object, .. } => PeerOperation::Bootstrap {
-            object: object.clone(),
             mode,
         },
         PeerOperation::Page { page, .. } => PeerOperation::Page {
@@ -2902,7 +2896,6 @@ pub(crate) fn operation_kind(operation: &PeerOperation) -> racer_core::read::Ope
         PeerOperation::Metadata { selector, .. } => OperationKind::Metadata {
             fresh: matches!(selector, MetadataSelector::Fresh),
         },
-        PeerOperation::Bootstrap { .. } => OperationKind::Bootstrap,
         PeerOperation::Prefetch { .. } => OperationKind::Prefetch,
     }
 }
@@ -2940,24 +2933,6 @@ fn validate_payload(response: &PeerResponse, operation: &PeerOperation) -> Resul
                 .immutable()
                 .validate_page(ciphertext.envelope())
                 .map_err(Error::from)
-        }
-        (
-            PeerResponse::Bootstrap {
-                metadata,
-                page_zero,
-            },
-            PeerOperation::Bootstrap { object, .. },
-        ) if &metadata.version.object == object => {
-            if let Some(page) = page_zero {
-                metadata.immutable().validate_page(page.envelope())?;
-                if page.envelope().page.number.0 != 0 {
-                    return Err(Error::CorruptRecord);
-                }
-            }
-            if page_zero.is_some() != (metadata.length != 0) {
-                return Err(Error::CorruptRecord);
-            }
-            Ok(())
         }
         (
             PeerResponse::Page {
@@ -4320,7 +4295,6 @@ pub(super) mod tests {
             Box::pin(async move {
                 let copy = match request.operation {
                     PeerOperation::Subscribe { mode, .. }
-                    | PeerOperation::Bootstrap { mode, .. }
                     | PeerOperation::Page { mode, .. }
                     | PeerOperation::Metadata { mode, .. } => {
                         matches!(mode, FetchMode::CopyOnly)

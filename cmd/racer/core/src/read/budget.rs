@@ -3,7 +3,7 @@
 use crate::read::{Error, Result};
 use std::time::Instant;
 
-/// Original acquisition budget, owned by one metadata/bootstrap operation or page acquisition.
+/// Original acquisition budget, owned by one metadata operation or page acquisition.
 /// Retry never rebuilds one from defaults; fanout partitions credits, and route attempts charge
 /// actual forwarded links. No Clone: a replacement caller uses its own remaining credits.
 /// ```compile_fail

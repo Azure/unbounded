@@ -1,5 +1,5 @@
-//! Shared client/peer coordinator. Fresh admission, explicit version pins, and
-//! page-zero bootstrap use the same metadata owner and Fill flights.
+//! Shared client/peer coordinator. Fresh admission and explicit version pins use the same
+//! metadata owner and Fill flights.
 
 use self::fill::Fill;
 use self::flight::AcquisitionBudget;
@@ -82,7 +82,7 @@ pub struct Coordinator {
     availability: Rc<crate::control::Availability>,
 }
 
-/// Metadata/bootstrap allowance. Normal pinned client ranges admit bounded page
+/// Metadata allowance. Normal pinned client ranges admit bounded page
 /// acquisitions separately; this is not a ceiling on successful pages delivered.
 pub(crate) fn default_budget(scope: &RequestScope) -> AcquisitionBudget {
     AcquisitionBudget::new(scope.deadline.0, 32, 96)
@@ -586,7 +586,7 @@ impl Coordinator {
         Ok(metadata.immutable())
     }
 
-    /// Admit a client read using the default metadata/bootstrap allowance.
+    /// Admit a client read using the default metadata allowance.
     pub fn read<'a>(
         &'a self,
         request: ClientRequest,
@@ -641,7 +641,6 @@ impl LocalPageService for Coordinator {
             }
             let object = match &request.operation {
                 PeerOperation::Subscribe { .. } => None,
-                PeerOperation::Bootstrap { object, .. } => Some(object),
                 PeerOperation::Page { page, .. } => Some(&page.version.object),
                 PeerOperation::Metadata { object, .. } => Some(object),
                 PeerOperation::Prefetch { version, .. } => Some(&version.object),
@@ -652,10 +651,7 @@ impl LocalPageService for Coordinator {
                 operation: candidates::operation_kind(&request.operation),
                 copy_only: matches!(
                     request.operation,
-                    PeerOperation::Bootstrap {
-                        mode: FetchMode::CopyOnly,
-                        ..
-                    } | PeerOperation::Page {
+                    PeerOperation::Page {
                         mode: FetchMode::CopyOnly,
                         ..
                     } | PeerOperation::Metadata {
@@ -711,17 +707,6 @@ impl LocalPageService for Coordinator {
             // Copy-only never opens credentials and never invokes acquisition.
             // The ingress lease is still retained while serving those bytes.
             let result = match request.operation {
-                PeerOperation::Bootstrap {
-                    object,
-                    mode: FetchMode::CopyOnly,
-                } => {
-                    let context = OriginContext {
-                        object,
-                        metadata: None,
-                        authorization: None,
-                    };
-                    self.metadata.bootstrap_copy(&context, &effective).await
-                }
                 PeerOperation::Page {
                     page,
                     mode: FetchMode::CopyOnly,
@@ -757,17 +742,6 @@ impl LocalPageService for Coordinator {
                     let mut budget = inherited_budget(&request.route, &effective)?;
                     let context = self.open_context(request.origin)?;
                     match operation {
-                        PeerOperation::Bootstrap {
-                            mode: FetchMode::Acquire,
-                            ..
-                        } => {
-                            self.fill
-                                .metrics
-                                .record(crate::telemetry::Event::PeerBootstrap, 1);
-                            self.metadata
-                                .bootstrap_peer(membership, &context, &effective, &mut budget)
-                                .await
-                        }
                         PeerOperation::Page {
                             page,
                             mode: FetchMode::Acquire,

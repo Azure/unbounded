@@ -522,9 +522,7 @@ impl<T: Types> WorkerCore<T> {
         out: &mut Vec<Effect<T>>,
     ) -> Option<RequestId> {
         let mut wakes = Vec::new();
-        let joined = self
-            .flights
-            .join_copy(&page, now, deadline, &mut wakes);
+        let joined = self.flights.join_copy(&page, now, deadline, &mut wakes);
         let reply = ReplyTo::Client;
         let request = match joined {
             Ok(Joined::Miss) => None,

@@ -119,7 +119,6 @@ pub const fn fail_code(error: Error) -> FailCode {
 pub const fn response_error(kind: ResponseKind) -> Option<Error> {
     Some(match kind {
         ResponseKind::Selected
-        | ResponseKind::Bootstrap
         | ResponseKind::Page
         | ResponseKind::Metadata
         | ResponseKind::Prefetch => return None,
@@ -304,7 +303,6 @@ mod tests {
         }
         for kind in [
             ResponseKind::Selected,
-            ResponseKind::Bootstrap,
             ResponseKind::Page,
             ResponseKind::Metadata,
             ResponseKind::Prefetch,

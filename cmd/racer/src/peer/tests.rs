@@ -1611,8 +1611,9 @@ mod requester_safety {
         .unwrap();
         request.route.deadline = scope.deadline;
         request.origin.scope = scope.clone();
-        request.operation = crate::peer::protocol::Operation::Bootstrap {
+        request.operation = crate::peer::protocol::Operation::Metadata {
             object: request.origin.object.clone(),
+            selector: crate::model::MetadataSelector::Fresh,
             mode: crate::peer::protocol::FetchMode::CopyOnly,
         };
         if case == "direct" {
@@ -2785,16 +2786,10 @@ mod timing {
             crate::test_support::cluster::config(false).limits,
         ));
         let metrics = Metrics::default();
-        for case in ["metadata", "bootstrap", "transit", "native"] {
+        for case in ["metadata", "transit", "native"] {
             let mut local = page_request(&env, &admission, 1);
             if case == "metadata" {
                 local = request(&env, &admission, 1);
-            }
-            if case == "bootstrap" {
-                local.operation = Operation::Bootstrap {
-                    object: local.origin.object.clone(),
-                    mode: FetchMode::CopyOnly,
-                };
             }
             if case == "transit" {
                 local.route.visited.push(NodeId(B.into()));

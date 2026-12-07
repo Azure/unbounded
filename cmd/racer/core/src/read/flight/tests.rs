@@ -89,8 +89,7 @@ impl Fx {
     ) -> Result<Joined<u32, u32>> {
         let (at, deadline) = (self.at(at), self.at(deadline));
         let wakes = &mut self.wakes;
-        self.t
-            .join(&page(p), at, deadline, attempts, plain, wakes)
+        self.t.join(&page(p), at, deadline, attempts, plain, wakes)
     }
 
     fn join(&mut self, p: u64, attempts: u32, plain: bool) -> Result<Joined<u32, u32>> {
@@ -99,8 +98,7 @@ impl Fx {
 
     fn copy(&mut self, p: u64) -> Result<Joined<u32, u32>> {
         let (at, deadline) = (self.now, self.at(10));
-        self.t
-            .join_copy(&page(p), at, deadline, &mut self.wakes)
+        self.t.join_copy(&page(p), at, deadline, &mut self.wakes)
     }
 
     /// A registered waiter on `p` with deadline `deadline`, joined at `at`.

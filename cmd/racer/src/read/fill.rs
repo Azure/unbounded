@@ -955,9 +955,8 @@ impl Fill {
         result
     }
 
-    /// Fresh metadata has no page identity yet. Admit its page-zero plaintext
-    /// before origin I/O using the same bounded reclamation as ordinary fills.
-    pub(crate) fn reserve_bootstrap(
+    /// Admit one page's plaintext before origin I/O, while reclamation can run.
+    pub(crate) fn reserve_origin_plaintext(
         &self,
         cache: &racer_wire::control::CacheId,
     ) -> Result<flow_control::Charge<AdmissionPolicy>> {
@@ -965,8 +964,8 @@ impl Fill {
         self.reserve_with_reclamation(cache, ResourceClass::Plaintext, amount)
     }
 
-    /// One page's plaintext at the published cluster page size: what an origin fill or
-    /// bootstrap reserves before the page length is known.
+    /// One page's plaintext at the published cluster page size, reserved before the page length is
+    /// known.
     pub(crate) fn page_plaintext_bytes(&self) -> Result<usize> {
         Ok(self.page_size()?.get() as usize)
     }
@@ -1076,7 +1075,7 @@ impl Fill {
     ) -> Operation<'a, PageResult> {
         Box::pin(async move {
             match self
-                .acquire_with_prefetch(page, membership, context, scope, budget, None, true, true)
+                .acquire_with_prefetch(page, membership, context, scope, budget, true, true)
                 .await?
             {
                 AcquiredPage::Plaintext(page) => Ok(page),
@@ -1094,7 +1093,7 @@ impl Fill {
         budget: &mut AcquisitionBudget,
     ) -> Result<PageResult> {
         match self
-            .acquire_with_prefetch(page, membership, context, scope, budget, None, true, false)
+            .acquire_with_prefetch(page, membership, context, scope, budget, true, false)
             .await?
         {
             AcquiredPage::Plaintext(page) => Ok(page),
@@ -1167,7 +1166,6 @@ impl Fill {
                 context,
                 scope,
                 budget,
-                None,
                 false,
                 true,
             )
@@ -1712,48 +1710,13 @@ impl Fill {
     ) -> Operation<'a, crate::memory::CiphertextCopy> {
         Box::pin(async move {
             Ok(self
-                .acquire_with_prefetch(page, membership, context, scope, budget, None, false, true)
+                .acquire_with_prefetch(page, membership, context, scope, budget, false, true)
                 .await?
                 .copy())
         })
     }
 
-    /// An initial GET discovers the identity before its body can enter a page
-    /// flight. Join that exact flight; an existing leader wins and this redundant
-    /// plaintext is dropped. Only the elected supplier encrypts/publishes it.
-    pub fn publish_bootstrap_with_context<'a>(
-        &'a self,
-        origin: crate::origin::OriginPage,
-        membership: std::sync::Arc<crate::topology::Membership>,
-        context: &'a OriginContext,
-        scope: &'a RequestScope,
-        budget: &'a mut AcquisitionBudget,
-    ) -> Operation<'a, PageResult> {
-        let page = PageId {
-            version: origin.metadata.version.clone(),
-            number: crate::model::PageNumber(0),
-        };
-        Box::pin(async move {
-            match self
-                .acquire_with_prefetch(
-                    page,
-                    membership,
-                    context,
-                    scope,
-                    budget,
-                    Some(origin),
-                    true,
-                    false,
-                )
-                .await?
-            {
-                AcquiredPage::Plaintext(page) => Ok(page),
-                AcquiredPage::Ciphertext(_) => Err(Error::CorruptRecord),
-            }
-        })
-    }
-
-    /// Acquire one page with the caller's prefetch, budget, and observation policy.
+    /// Acquire one page with the caller's budget and observation policy.
     #[allow(clippy::too_many_arguments)] // Keep acquisition inputs and borrowed budget explicit.
     fn acquire_with_prefetch<'a>(
         &'a self,
@@ -1762,7 +1725,6 @@ impl Fill {
         context: &'a OriginContext,
         scope: &'a RequestScope,
         budget: &'a mut AcquisitionBudget,
-        mut prefetch: Option<crate::origin::OriginPage>,
         plaintext: bool,
         observe: bool,
     ) -> Operation<'a, AcquiredPage> {
@@ -1796,7 +1758,7 @@ impl Fill {
                 .await;
             scope.check()?;
             let observation = self.retention_observation(&page, &interest, observe);
-            let joined = if plaintext && prefetch.is_none() {
+            let joined = if plaintext {
                 self.dependencies
                     .flights
                     .join_wait(page.clone(), membership, context, scope, budget)
@@ -1844,7 +1806,6 @@ impl Fill {
                             &page,
                             leader,
                             &mut waiter,
-                            &mut prefetch,
                             plaintext,
                             observation,
                         )
@@ -1866,7 +1827,6 @@ impl Fill {
         page: &PageId,
         leader: FlightLeader,
         waiter: &mut AcquisitionWaiter<'_>,
-        prefetch: &mut Option<crate::origin::OriginPage>,
         plaintext: bool,
         observation: crate::retention::Observation,
     ) -> Result<()> {
@@ -1946,7 +1906,6 @@ impl Fill {
         let mut owned_budget = acquisition.budget.transfer();
         let owned_membership = acquisition.membership.clone();
         let owned_page = page.clone();
-        let prefetched = prefetch.take();
         let mut fill = self.clone();
         fill.diagnostic = self.dependencies.flights.driver_diagnostic(&leader);
         let diagnostic_lifetime = DriverDiagnostic::lifetime(fill.diagnostic.clone());
@@ -2018,21 +1977,15 @@ impl Fill {
                         Err(error) => return Err(error),
                     }
                 }
-                if let Some(origin) = prefetched {
-                    fill.admit_bootstrap(origin, &owned_page, owned_membership, &owned_scope)
-                        .await
-                        .map(AcquiredPage::from)
-                } else {
-                    fill.acquire_once(
-                        &owned_page,
-                        owned_membership,
-                        &owned_context,
-                        &owned_scope,
-                        &mut owned_budget,
-                        plaintext,
-                    )
-                    .await
-                }
+                fill.acquire_once(
+                    &owned_page,
+                    owned_membership,
+                    &owned_context,
+                    &owned_scope,
+                    &mut owned_budget,
+                    plaintext,
+                )
+                .await
             });
             let result = std::future::poll_fn(|cx| {
                 if !caller_scope.cancellation.is_canceled() {
@@ -2106,85 +2059,6 @@ impl Fill {
         Ok(())
     }
 
-    async fn admit_bootstrap(
-        &self,
-        origin: crate::origin::OriginPage,
-        page: &PageId,
-        membership: std::sync::Arc<crate::topology::Membership>,
-        scope: &RequestScope,
-    ) -> Result<PageResult> {
-        scope.check()?;
-        if origin.metadata.version != page.version {
-            return Err(Error::CorruptRecord);
-        }
-        use crate::admission::ResourceClass;
-        if origin.plaintext.bytes()?.len()
-            != origin
-                .metadata
-                .immutable()
-                .page_length_in(page, origin.page_size)? as usize
-        {
-            return Err(Error::CorruptRecord);
-        }
-        let mode = self.mode(&page.version.object.cache);
-        if mode == racer_wire::control::CacheMode::PassthroughLocal {
-            // A local-route bootstrap comes from this node's own origin.
-            self.dependencies.candidates.local_authority(
-                membership,
-                &page.version.object,
-                page.number,
-                mode,
-            )?;
-        } else {
-            let candidates = self
-                .call(
-                    DriverStage::CandidateCompositeCall,
-                    self.dependencies.candidates.candidates_scoped(
-                        membership,
-                        &page.version.object,
-                        page.number,
-                        scope,
-                    ),
-                )
-                .await?;
-            if !self.dependencies.candidates.is_candidate(&candidates) {
-                return Err(Error::Unauthorized);
-            }
-        }
-        let ciphertext =
-            self.observe_reservation(scope, page, FillAdmissionSite::OriginCiphertext, || {
-                self.reserve_with_reclamation(
-                    &page.version.object.cache,
-                    ResourceClass::Ciphertext,
-                    self.encryption_capacity(origin.page_size.get() as usize)?,
-                )
-            })?;
-        let (plaintext, ciphertext) = self
-            .call(
-                DriverStage::EncryptCall,
-                self.dependencies.crypto.encrypt(
-                    page.clone(),
-                    origin.page_size,
-                    origin.plaintext,
-                    ciphertext,
-                    scope,
-                ),
-            )
-            .await?;
-        let result = PageResult {
-            metadata: origin.metadata,
-            plaintext,
-            ciphertext,
-        };
-        result.validate_for(page)?;
-        self.call(
-            DriverStage::PublishCall,
-            self.publish(result.clone(), None, scope),
-        )
-        .await?;
-        self.metrics.record(Event::OriginFill, 1);
-        Ok(result)
-    }
     /// Whether this node holds a copy of `page` in memory, pending write, or
     /// the disk index, without reading it (orphan notices and copy offers).
     /// Lookup errors count as not held.
@@ -2756,7 +2630,7 @@ impl Fill {
                             scope,
                             page,
                             FillAdmissionSite::OriginPlaintext,
-                            || self.reserve_bootstrap(&context.object.cache),
+                            || self.reserve_origin_plaintext(&context.object.cache),
                         )?,
                     };
                     match self
@@ -2868,7 +2742,7 @@ impl Fill {
             .await?
         } else {
             self.observe_reservation(scope, page, FillAdmissionSite::OriginPlaintext, || {
-                self.reserve_bootstrap(&context.object.cache)
+                self.reserve_origin_plaintext(&context.object.cache)
             })?
         };
         budget.begin_attempt(scope.clock().now(), scope.deadline.0)?;
@@ -2905,7 +2779,6 @@ impl Fill {
         ciphertext: flow_control::Charge<AdmissionPolicy>,
         scope: &RequestScope,
     ) -> Result<PageResult> {
-        use racer_io::ring::IoBuffer;
         if origin.metadata.version != page.version {
             return Err(Error::CorruptRecord);
         }

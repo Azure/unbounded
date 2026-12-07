@@ -135,8 +135,15 @@ impl flight::PageFlightTypes for ProductionFlights {
 }
 
 pub(super) type Table = flight::PageFlightTable<ProductionFlights>;
-type Entry =
-    flight::FlightEntry<PageResult, UnverifiedPage, AcquiredPage, WakeTarget, WaiterRecord, EntryExt, Retained>;
+type Entry = flight::FlightEntry<
+    PageResult,
+    UnverifiedPage,
+    AcquiredPage,
+    WakeTarget,
+    WaiterRecord,
+    EntryExt,
+    Retained,
+>;
 
 /// What production keeps per page flight beyond the shared table state.
 pub(super) struct EntryExt {

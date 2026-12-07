@@ -2471,7 +2471,6 @@ mod timeouts {
             assert!(original >= share);
             let copy = match &request.operation {
                 PeerOperation::Subscribe { mode, .. }
-                | PeerOperation::Bootstrap { mode, .. }
                 | PeerOperation::Metadata { mode, .. }
                 | PeerOperation::Page { mode, .. } => {
                     matches!(mode, FetchMode::CopyOnly)

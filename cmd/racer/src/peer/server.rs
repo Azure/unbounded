@@ -165,12 +165,9 @@ impl PeerServer {
     ) -> Option<crate::telemetry::Ticket> {
         let (pair, samples, crypto) = self.send_tag.as_ref()?;
         let ciphertext = match &response.response {
-            PeerResponse::Page { ciphertext, .. }
-            | PeerResponse::Selected { ciphertext, .. }
-            | PeerResponse::Bootstrap {
-                page_zero: Some(ciphertext),
-                ..
-            } => ciphertext,
+            PeerResponse::Page { ciphertext, .. } | PeerResponse::Selected { ciphertext, .. } => {
+                ciphertext
+            }
             _ => return None,
         };
         ciphertext.provenance?;
@@ -691,10 +688,6 @@ impl PeerServer {
             PeerResponse::Page { ciphertext, .. } | PeerResponse::Selected { ciphertext, .. } => {
                 ciphertext.bytes()
             }
-            PeerResponse::Bootstrap {
-                page_zero: Some(ciphertext),
-                ..
-            } => ciphertext.bytes(),
             _ => &[],
         };
         let head = super::protocol::encode_envelope(&response.authentication, true, body.len())?;
@@ -705,11 +698,7 @@ impl PeerServer {
         if !body.is_empty() {
             let ciphertext = match &response.response {
                 PeerResponse::Page { ciphertext, .. }
-                | PeerResponse::Selected { ciphertext, .. }
-                | PeerResponse::Bootstrap {
-                    page_zero: Some(ciphertext),
-                    ..
-                } => ciphertext,
+                | PeerResponse::Selected { ciphertext, .. } => ciphertext,
                 _ => return Err(Error::InvalidRequest),
             };
             let sent = self

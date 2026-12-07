@@ -760,9 +760,6 @@ impl WorkerDirectory {
                 crate::peer::protocol::Operation::Subscribe { .. } => {
                     return Err(Error::InvalidRequest);
                 }
-                crate::peer::protocol::Operation::Bootstrap { object, .. } => {
-                    self.metadata_owner(object)?
-                }
                 crate::peer::protocol::Operation::Page { page, .. } => self.page_owner(page)?,
                 crate::peer::protocol::Operation::Metadata { object, .. } => {
                     self.metadata_owner(object)?

@@ -278,7 +278,6 @@ metrics! { Event, EVENTS, EVENT_COUNT;
             Self::DiagnosticIoError => "racer_diagnostic_io_errors_total",
             Self::DiagnosticTimeout => "racer_diagnostic_timeouts_total",
             Self::PageDecrypt => "racer_page_decrypts_total",
-            Self::PeerBootstrap => "racer_peer_bootstraps_total",
             Self::DiagnosticFailures => "racer_diagnostic_failures_total",
             Self::DeliveryDirectBytes => "racer_delivery_direct_bytes_total",
             Self::DeliveryBytes => "racer_delivery_bytes_total",

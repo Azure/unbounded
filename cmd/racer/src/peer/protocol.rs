@@ -268,10 +268,6 @@ pub enum Operation {
         subscription: super::subscriptions::Subscription,
         mode: FetchMode,
     },
-    Bootstrap {
-        object: ObjectId,
-        mode: FetchMode,
-    },
     Page {
         page: PageId,
         mode: FetchMode,
@@ -522,12 +518,6 @@ pub fn request_head(clock: &racer_io::Clock, request: &PeerRequest) -> Result<Me
             }
             (&subscription.version.object, mode)
         }
-        Operation::Bootstrap { object: id, mode } => {
-            object_fields(&mut head, id)?;
-            push(&mut head, "racer-operation", "bootstrap");
-            push(&mut head, "racer-selector", "fresh");
-            (id, mode)
-        }
         Operation::Page { page, mode } => {
             push(&mut head, "racer-operation", "page");
             version_fields(&mut head, &page.version)?;
@@ -707,27 +697,6 @@ pub fn response_head(
                 u64::from(ciphertext.envelope().ciphertext_length),
             )
         }
-        PeerResponse::Bootstrap {
-            metadata: m,
-            page_zero,
-        } => match page_zero {
-            Some(page) => {
-                if m.length == 0 || page.envelope().page.number.0 != 0 {
-                    return Err(Error::InvalidRequest);
-                }
-                ciphertext_fields(&mut head, m, page)?;
-                push(&mut head, "racer-page-present", 1);
-                ("bootstrap", u64::from(page.envelope().ciphertext_length))
-            }
-            None => {
-                if m.length != 0 {
-                    return Err(Error::InvalidRequest);
-                }
-                metadata_fields(&mut head, m)?;
-                push(&mut head, "racer-page-present", 0);
-                ("bootstrap", 0)
-            }
-        },
         PeerResponse::Page {
             metadata: m,
             ciphertext,
@@ -1079,12 +1048,9 @@ fn present(head: &MessageHead, name: &str) -> Result<bool> {
         _ => Err(Error::InvalidRequest),
     }
 }
+
 fn bodyless_response(head: &MessageHead, outcome: &str) -> Result<PeerResponse> {
     Ok(match outcome {
-        "bootstrap" => PeerResponse::Bootstrap {
-            metadata: metadata(head)?,
-            page_zero: None,
-        },
         "metadata" => PeerResponse::Metadata(metadata(head)?),
         "miss" => PeerResponse::Miss,
         "not-found" => PeerResponse::NotFound,
@@ -1168,10 +1134,6 @@ impl SecurityCodec {
                     byte_budget: number(head, "racer-byte-budget")?,
                     flights: subscription_flights(head)?,
                 },
-                mode,
-            },
-            "bootstrap" => Operation::Bootstrap {
-                object: object.clone(),
                 mode,
             },
             "page" => Operation::Page {
@@ -1291,9 +1253,7 @@ impl SecurityCodec {
         let head = &authentication.original.head;
         let outcome = field(head, "racer-outcome")?;
         let response = match outcome.as_str() {
-            "page" | "selected" | "bootstrap"
-                if outcome != "bootstrap" || present(head, "racer-page-present")? =>
-            {
+            "page" | "selected" => {
                 let (metadata, envelope) = page_descriptor(head)?;
                 if body.len() != envelope.ciphertext_length as usize {
                     return Err(Error::InvalidRequest);
@@ -1329,14 +1289,6 @@ impl SecurityCodec {
                         metadata,
                         ciphertext,
                         grant: grant(head)?,
-                    }
-                } else if outcome == "bootstrap" {
-                    if ciphertext.envelope().page.number.0 != 0 {
-                        return Err(Error::InvalidRequest);
-                    }
-                    PeerResponse::Bootstrap {
-                        metadata,
-                        page_zero: Some(ciphertext),
                     }
                 } else {
                     PeerResponse::Page {
@@ -1507,56 +1459,25 @@ pub(crate) mod tests {
             ("racer-page-budget", "4"),
             ("racer-byte-budget", "80"),
         ];
-        for outcome in ["page", "bootstrap", "selected", "empty"] {
+        for outcome in ["page", "selected"] {
             let mut expected = prefix.clone();
             let response = match outcome {
                 "page" => PeerResponse::Page {
                     metadata: metadata.clone(),
                     ciphertext: page.clone(),
                 },
-                "bootstrap" => PeerResponse::Bootstrap {
-                    metadata: metadata.clone(),
-                    page_zero: Some(page.clone()),
-                },
-                "selected" => PeerResponse::Selected {
+                _ => PeerResponse::Selected {
                     metadata: metadata.clone(),
                     ciphertext: page.clone(),
                     grant: grant.clone(),
                 },
-                _ => {
-                    let mut empty = metadata.clone();
-                    empty.length = 0;
-                    expected[6].1 = "0";
-                    PeerResponse::Bootstrap {
-                        metadata: empty,
-                        page_zero: None,
-                    }
-                }
             };
-            if outcome != "empty" {
-                expected.extend(page_fields);
-            }
+            expected.extend(page_fields);
             if outcome == "selected" {
                 expected.extend(grant_fields);
             }
-            if matches!(outcome, "bootstrap" | "empty") {
-                expected.push((
-                    "racer-page-present",
-                    if outcome == "empty" { "0" } else { "1" },
-                ));
-            }
-            expected.push((
-                "racer-outcome",
-                if outcome == "empty" {
-                    "bootstrap"
-                } else {
-                    outcome
-                },
-            ));
-            expected.push((
-                "content-length",
-                if outcome == "empty" { "0" } else { "19" },
-            ));
+            expected.push(("racer-outcome", outcome));
+            expected.push(("content-length", "19"));
             let head = response_head(&response, &[0; 32], &[]).unwrap();
             assert!(matches!(head.start, StartLine::Response { status: 200 }));
             let fields = |head: &MessageHead| {
@@ -1573,30 +1494,6 @@ pub(crate) mod tests {
             };
             assert_eq!(fields(&head), owned(expected), "{outcome}");
         }
-        let mut invalid = metadata.clone();
-        invalid.length = 0;
-        assert!(matches!(
-            response_head(
-                &PeerResponse::Bootstrap {
-                    metadata: invalid,
-                    page_zero: Some(page.clone())
-                },
-                &[0; 32],
-                &[]
-            ),
-            Err(Error::InvalidRequest)
-        ));
-        assert!(matches!(
-            response_head(
-                &PeerResponse::Bootstrap {
-                    metadata: metadata.clone(),
-                    page_zero: None
-                },
-                &[0; 32],
-                &[]
-            ),
-            Err(Error::InvalidRequest)
-        ));
         assert_eq!(
             admission.used(ResourceClass::Ciphertext),
             page_alloc::buf::GRANULE
@@ -1626,9 +1523,9 @@ pub(crate) mod tests {
         Arc::get_mut(&mut page.inner).unwrap().fixture_pop();
         assert!(matches!(
             response_head(
-                &PeerResponse::Bootstrap {
+                &PeerResponse::Page {
                     metadata,
-                    page_zero: Some(page)
+                    ciphertext: page,
                 },
                 &[0; 32],
                 &[]
@@ -1955,7 +1852,7 @@ pub(crate) mod tests {
         }
         #[test]
         fn rejects_versions_duplicates_holes_and_request_bodies() {
-            for version in ["0", "1", "3", "10"] {
+            for version in ["0", "1", "2", "10"] {
                 let mut head = encode_envelope(&envelope(), false, 0).unwrap();
                 head.headers[0].value = version.as_bytes().to_vec();
                 assert!(decode_envelope(head, false, &peer_wire::test_util::AnyChain).is_err());

@@ -1,45 +1,5 @@
 use crate::read::dispatch::WorkerMap;
 
-/// Prefetched plaintext must never park behind Flight capacity.
-#[test]
-fn bounded_admission_prefetched_bootstrap_fails_without_waiting() {
-    let env = racer_io::Env::host();
-    let mut f = fixture(&env);
-    let admission = f.fill.dependencies.admission.clone();
-    let held = admission
-        .reserve(
-            None,
-            ResourceClass::Flight,
-            admission.limit(ResourceClass::Flight),
-        )
-        .unwrap();
-    let plain = f.fill.reserve_bootstrap(&f.context.object.cache).unwrap();
-    let plaintext = f.fill.dependencies.buffers.plaintext(plain, 3).unwrap();
-    let origin = OriginPage {
-        page_size: racer_wire::object::PageSize::DEFAULT,
-        metadata: f.origin.metadata.clone(),
-        plaintext,
-    };
-    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 4, 8);
-    let result = drive(
-        f.fill.publish_bootstrap_with_context(
-            origin,
-            f.membership.clone(),
-            &f.context,
-            &f.scope,
-            &mut budget,
-        ),
-        &mut f.engine,
-        &f.crypto,
-        f.fill.drivers(),
-    );
-    assert!(matches!(result, Err(Error::Overloaded)));
-    assert_eq!(f.fill.dependencies.flights.admission_state(), (0, 0, false));
-    assert_eq!(f.origin.calls.get(), 0);
-    assert_eq!(admission.used(ResourceClass::Waiter), 0);
-    drop(held);
-}
-
 /// Both saturated owners reject peer acquisition promptly while local reads park.
 #[test]
 fn bounded_admission_two_owners_peer_failfast_and_local_finite_exit() {
@@ -1865,7 +1825,7 @@ fn final_fill_diagnostic_reports_exhaustion_not_recovered_or_optional_reserves()
         .unwrap();
     // This helper is unobserved; it serves optional writeback and test preflights.
     assert!(matches!(
-        f.fill.reserve_bootstrap(&f.context.object.cache),
+        f.fill.reserve_origin_plaintext(&f.context.object.cache),
         Err(Error::Overloaded)
     ));
     let mut text = String::new();
@@ -1930,12 +1890,11 @@ pub(super) use crate::telemetry::Metrics;
 pub(super) use std::rc::Rc;
 pub(super) use std::sync::Arc;
 mod metadata {
-    //! Metadata refresh, bootstrap publication, and independently timed callers.
+    //! Metadata refresh and independently timed callers.
     use super::*;
     use crate::read::candidates::OriginAuthority;
 
     pub(super) struct GatedMetadataOrigin {
-        pub(super) buffers: BufferPool,
         pub(super) receive: RefCell<Option<futures::channel::oneshot::Receiver<MetadataReply>>>,
         pub(super) calls: Cell<usize>,
     }
@@ -2037,151 +1996,7 @@ mod metadata {
         }
     }
 
-    #[test]
-    fn bootstrap_rejection_re_elects_and_version_changes_never_mix_pages() {
-        let env = racer_io::Env::host();
-        let mut f = fixture(&env);
-        use crate::test_support::origin::AdapterOrigin;
-        use crate::test_support::origin::RequestKind;
-        let adapter = AdapterOrigin::new("fixture", f.origin.metadata.clone());
-        adapter.set_body(vec![1; 3]);
-        adapter.reject_next(RequestKind::InitialGet, 403);
-        let origin = adapter_client(&env, &f, &adapter);
-        let service = f.metadata_service_with_index(origin, 8, f.metadata_index(&env, 8));
-        let second_scope = RequestScope::host(RequestId([93; 16]), f.scope.deadline.0).unwrap();
-        let second_context = OriginContext {
-            object: f.context.object.clone(),
-            metadata: None,
-            authorization: None,
-        };
-        let (a, b) = drive_io(
-            async {
-                let mut first_budget = AcquisitionBudget::new(f.scope.deadline.0, 32, 96);
-                let mut second_budget = AcquisitionBudget::new(f.scope.deadline.0, 32, 96);
-                futures::join!(
-                    service.bootstrap_peer(
-                        f.membership.clone(),
-                        &f.context,
-                        &f.scope,
-                        &mut first_budget
-                    ),
-                    service.bootstrap_peer(
-                        f.membership.clone(),
-                        &second_context,
-                        &second_scope,
-                        &mut second_budget
-                    )
-                )
-            },
-            &f.reactor,
-            &mut f.engine,
-            &f.crypto,
-            f.fill.drivers(),
-        );
-        assert!(matches!(a, Err(Error::OriginForbidden)));
-        let PeerResponse::Bootstrap {
-            metadata: first_metadata,
-            page_zero: Some(first),
-        } = b.unwrap()
-        else {
-            panic!("page")
-        };
-        assert_eq!(first.envelope().page.version, first_metadata.version);
-        // The cache keeps only ciphertext; a local read decrypts it again.
-        let first_bytes = drive(
-            f.fill.warm_local(&first.envelope().page, &f.scope),
-            &mut f.engine,
-            &f.crypto,
-            f.fill.drivers(),
-        )
-        .unwrap();
-        assert_eq!(first_bytes.plaintext.bytes(), &[1; 3]);
-        assert_eq!(first_bytes.ciphertext.bytes(), first.bytes());
-        assert_eq!(adapter.count(RequestKind::InitialGet), 2);
-        let mut metadata = f.origin.metadata.clone();
-        metadata.version.etag = StrongEtag::test_value("v2");
-        adapter.set_version(metadata);
-        adapter.set_body(vec![2; 3]);
-        let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 32, 96);
-        let result = drive_io(
-            service.bootstrap_peer(
-                f.membership.clone(),
-                &second_context,
-                &second_scope,
-                &mut budget,
-            ),
-            &f.reactor,
-            &mut f.engine,
-            &f.crypto,
-            f.fill.drivers(),
-        )
-        .unwrap();
-        let PeerResponse::Bootstrap {
-            metadata: second_metadata,
-            page_zero: Some(second),
-        } = result
-        else {
-            panic!("page")
-        };
-        assert_eq!(second.envelope().page.version, second_metadata.version);
-        let second_bytes = drive(
-            f.fill.warm_local(&second.envelope().page, &f.scope),
-            &mut f.engine,
-            &f.crypto,
-            f.fill.drivers(),
-        )
-        .unwrap();
-        assert_eq!(second_bytes.plaintext.bytes(), &[2; 3]);
-        assert_eq!(second_metadata.version.etag, StrongEtag::test_value("v2"));
-        assert_eq!(first_bytes.plaintext.bytes(), &[1; 3]);
-        assert_eq!(first_metadata.version.etag, StrongEtag::test_value("v1"));
-        assert_eq!(
-            adapter.count(RequestKind::InitialGet),
-            3,
-            "rejection was not negative-cached"
-        );
-        assert_eq!(
-            adapter.count(RequestKind::Head),
-            0,
-            "bootstrap must not HEAD"
-        );
-        assert_eq!(
-            adapter.count(RequestKind::PinnedGet),
-            0,
-            "bootstrap must not refetch page"
-        );
-    }
     impl Origin for GatedMetadataOrigin {
-        fn bootstrap_reserved<'a>(
-            &'a self,
-            authority: &'a OriginAuthority,
-            context: &'a OriginContext,
-            reservation: flow_control::Charge<AdmissionPolicy>,
-            scope: &'a RequestScope,
-        ) -> Operation<'a, MetadataReply> {
-            Box::pin(async move {
-                let mut reply = self
-                    .metadata(
-                        authority,
-                        context,
-                        crate::model::MetadataSelector::Fresh,
-                        scope,
-                    )
-                    .await?;
-                if let Some(page) = reply.page_zero.take() {
-                    let bytes = page.plaintext.bytes()?.to_vec();
-                    drop(page.plaintext);
-                    let mut plaintext = self.buffers.plaintext(reservation, bytes.len())?;
-                    plaintext.bytes_mut()?.copy_from_slice(&bytes);
-                    reply.page_zero = Some(OriginPage {
-                        page_size: racer_wire::object::PageSize::DEFAULT,
-                        metadata: page.metadata,
-                        plaintext,
-                    });
-                }
-                Ok(reply)
-            })
-        }
         fn page_reserved<'a>(
             &'a self,
             _: &'a OriginAuthority,
@@ -2206,141 +2021,6 @@ mod metadata {
     }
 
     #[test]
-    fn bootstrap_after_catalog_eviction_checks_cached_content_type_and_preserves_fresh_expiry() {
-        let env = racer_io::Env::host();
-        use crate::model::ContentType;
-        for with_origin_page in [false, true] {
-            for (cached_type, fresh_type, conflict) in [
-                (Some("text/plain"), Some("text/html"), true),
-                (Some("text/html"), Some("text/plain"), true),
-                (Some("text/plain"), None, true),
-                (None, Some("text/plain"), true),
-                (Some("text/plain"), Some("text/plain"), false),
-                (None, None, false),
-            ] {
-                let mut f = fixture(&env);
-                let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8, 16);
-                let mut cached = acquire(&mut f, &mut budget).unwrap();
-                // Retain real authenticated buffers with a historical descriptor in
-                // memory, independently of the evictable page-zero catalog.
-                cached.metadata.content_type =
-                    cached_type.map(|v| ContentType::parse(v.as_bytes()).unwrap());
-                f.fill
-                    .dependencies
-                    .memory
-                    .remove_cache(&f.context.object.cache)
-                    .unwrap();
-                f.fill.dependencies.memory.publish(cached.clone()).unwrap();
-                let index = f.metadata_index(&env, 4);
-                index.publish_version(cached.metadata.immutable()).unwrap();
-                assert_eq!(index.evict_metadata(1).unwrap(), 1);
-                assert!(index.version(&f.page.version).unwrap().is_none());
-                assert!(
-                    f.fill
-                        .dependencies
-                        .memory
-                        .ciphertext(&f.page)
-                        .unwrap()
-                        .is_some()
-                );
-                let mut fresh = cached.metadata.clone();
-                fresh.content_type = fresh_type.map(|v| ContentType::parse(v.as_bytes()).unwrap());
-                fresh.expires_at = ExpiresAt::from_unix_millis(1_900_000_000_000).unwrap();
-                let page_zero = if with_origin_page {
-                    let reservation = f
-                        .fill
-                        .dependencies
-                        .admission
-                        .reserve(Some(&f.context.object.cache), ResourceClass::Plaintext, 3)
-                        .unwrap();
-                    let mut plaintext = f.origin.buffers.plaintext(reservation, 3).unwrap();
-                    plaintext.bytes_mut().unwrap().copy_from_slice(b"abc");
-                    Some(OriginPage {
-                        page_size: racer_wire::object::PageSize::DEFAULT,
-                        metadata: fresh.clone(),
-                        plaintext,
-                    })
-                } else {
-                    None
-                };
-                let (send, receive) = futures::channel::oneshot::channel();
-                let origin = Rc::new(GatedMetadataOrigin {
-                    buffers: f.origin.buffers.clone(),
-                    receive: RefCell::new(Some(receive)),
-                    calls: Cell::new(0),
-                });
-                let service = f.metadata_service_with_index(origin.clone(), 4, index.clone());
-                send.send(MetadataReply {
-                    metadata: fresh.clone(),
-                    page_zero,
-                })
-                .ok()
-                .unwrap();
-                let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 32, 96);
-                let result = drive(
-                    service.bootstrap_peer(f.membership.clone(), &f.context, &f.scope, &mut budget),
-                    &mut f.engine,
-                    &f.crypto,
-                    f.fill.drivers(),
-                );
-                if conflict {
-                    assert!(
-                        matches!(result, Err(Error::CorruptRecord)),
-                        "{cached_type:?} -> {fresh_type:?}, origin page={with_origin_page}"
-                    );
-                    if with_origin_page {
-                        assert!(
-                            index.version(&f.page.version).unwrap().is_none(),
-                            "conflicting bootstrap must fail before catalog publication"
-                        );
-                    }
-                } else {
-                    let PeerResponse::Bootstrap {
-                        metadata,
-                        page_zero: Some(ciphertext),
-                    } = result.unwrap()
-                    else {
-                        panic!("nonempty bootstrap")
-                    };
-                    let expected = fresh.content_type.clone();
-                    assert_eq!(metadata.content_type, expected);
-                    assert_eq!(metadata.expires_at, fresh.expires_at);
-                    assert_eq!(ciphertext.envelope().page.version, metadata.version);
-                    assert_eq!(cached.plaintext.bytes(), b"abc");
-                    if with_origin_page {
-                        assert_eq!(
-                            index
-                                .version(&f.page.version)
-                                .unwrap()
-                                .unwrap()
-                                .content_type,
-                            expected
-                        );
-                    }
-                }
-                assert_eq!(origin.calls.get(), 1);
-                assert_eq!(
-                    f.origin.calls.get(),
-                    1,
-                    "cached page must not be reacquired"
-                );
-                assert_eq!(
-                    f.fill
-                        .dependencies
-                        .memory
-                        .get(&f.page)
-                        .unwrap()
-                        .unwrap()
-                        .metadata,
-                    cached.metadata,
-                    "refresh must not rewrite historical page metadata"
-                );
-                assert_eq!(f.fill.drivers().pending(), 0);
-            }
-        }
-    }
-
-    #[test]
     fn blocked_metadata_leader_and_follower_notify_without_spinning() {
         let env = racer_io::Env::host();
         use crate::model::MetadataSelector;
@@ -2352,7 +2032,6 @@ mod metadata {
             let service = f.metadata_service(
                 &env,
                 Rc::new(GatedMetadataOrigin {
-                    buffers: f.origin.buffers.clone(),
                     receive: RefCell::new(Some(receive)),
                     calls: Cell::new(0),
                 }),
@@ -2449,7 +2128,6 @@ mod metadata {
             let baseline = admission.used(ResourceClass::RequestContext);
             let (send, receive) = futures::channel::oneshot::channel();
             let origin = Rc::new(GatedMetadataOrigin {
-                buffers: f.origin.buffers.clone(),
                 receive: RefCell::new(Some(receive)),
                 calls: Cell::new(0),
             });
@@ -2671,64 +2349,6 @@ mod pressure {
                 assert_eq!(f.fill.dependencies.admission.used(class), 0);
             }
         }
-    }
-
-    #[test]
-    fn bootstrap_admission_discards_queued_copy_before_evicting_idle_bundle() {
-        let env = racer_io::Env::host();
-        let mut limits = crate::test_support::cluster::config(false).limits;
-        limits.plaintext_bytes = std::num::NonZeroUsize::new(PAGE_BYTES as usize).unwrap();
-        let mut f = fixture_with(&env, 3, Some(limits));
-        let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 4, 8);
-        let result = drive(
-            f.fill.acquire(
-                f.page.clone(),
-                f.membership.clone(),
-                &f.context,
-                &f.scope,
-                &mut budget,
-            ),
-            &mut f.engine,
-            &f.crypto,
-            f.fill.drivers(),
-        )
-        .unwrap();
-        drop(result);
-        let dependencies = &f.fill.dependencies;
-        assert_eq!(dependencies.writer.queued_count(), 1);
-        assert_eq!(dependencies.memory.evict_idle(usize::MAX), Ok(0));
-        use crate::test_support::origin::AdapterOrigin;
-        use crate::test_support::origin::RequestKind;
-        let mut metadata = f.origin.metadata.clone();
-        metadata.version.etag = StrongEtag::test_value("empty");
-        metadata.length = 0;
-        let adapter = AdapterOrigin::new("fixture", metadata.clone());
-        let service = f.metadata_service_with_index(
-            adapter_client(&env, &f, &adapter),
-            8,
-            f.metadata_index(&env, 8),
-        );
-        let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 4, 8);
-        let response = drive_io(
-            service.bootstrap_peer(f.membership.clone(), &f.context, &f.scope, &mut budget),
-            &f.reactor,
-            &mut f.engine,
-            &f.crypto,
-            f.fill.drivers(),
-        )
-        .unwrap();
-        assert!(
-            matches!(response, PeerResponse::Bootstrap { metadata: actual, page_zero: None } if actual == metadata)
-        );
-        assert_eq!(adapter.count(RequestKind::InitialGet), 1);
-        assert_eq!(adapter.count(RequestKind::Head), 0);
-        // The cached page holds no plaintext, so the one-page plaintext budget
-        // admits the bootstrap without discarding queued work or evicting.
-        assert_eq!(dependencies.writer.discarded_count(), 0);
-        assert_eq!(dependencies.writer.pending_count(), 1);
-        assert!(dependencies.memory.ciphertext(&f.page).unwrap().is_some());
-        // The empty reply releases the bootstrap plaintext reservation after I/O.
-        assert_eq!(dependencies.admission.used(ResourceClass::Plaintext), 0);
     }
 
     fn retained_page(
@@ -3029,7 +2649,7 @@ mod pressure {
         );
         // A full-page deficit cannot be remedied by evicting cached pages.
         assert!(matches!(
-            f.fill.reserve_bootstrap(cache),
+            f.fill.reserve_origin_plaintext(cache),
             Err(Error::Overloaded)
         ));
         for page in [&first, &second, &third] {
@@ -3100,7 +2720,7 @@ mod pressure {
             )
             .unwrap();
         assert!(matches!(
-            f.fill.reserve_bootstrap(cache),
+            f.fill.reserve_origin_plaintext(cache),
             Err(Error::Overloaded)
         ));
         assert_eq!(deps.writer.discarded_count(), 0);
@@ -3194,15 +2814,6 @@ pub(super) struct TestOrigin {
     pub(super) serve_metadata: Cell<bool>,
 }
 impl Origin for TestOrigin {
-    fn bootstrap_reserved<'a>(
-        &'a self,
-        _: &'a super::super::candidates::OriginAuthority,
-        _: &'a OriginContext,
-        _: flow_control::Charge<AdmissionPolicy>,
-        _: &'a RequestScope,
-    ) -> Operation<'a, MetadataReply> {
-        Box::pin(async { panic!("pinned page fill must not bootstrap metadata") })
-    }
     fn metadata<'a>(
         &'a self,
         _: &'a super::super::candidates::OriginAuthority,
@@ -3857,7 +3468,6 @@ fn abandoned_acquisition_preserves_peer_scope(env: &racer_io::Env, metadata: boo
             let service = f.metadata_service(
                 env,
                 Rc::new(metadata::GatedMetadataOrigin {
-                    buffers: f.origin.buffers.clone(),
                     receive: RefCell::new(Some(receive)),
                     calls: Cell::new(0),
                 }),
@@ -4051,7 +3661,7 @@ fn selected_owner_reclaims_foreign_receive_charges_across_full_pages() {
         assert!(
             source
                 .fill
-                .reserve_bootstrap(&source.context.object.cache)
+                .reserve_origin_plaintext(&source.context.object.cache)
                 .is_ok()
         );
         assert!(
@@ -5586,16 +5196,10 @@ fn copy_only_local_state_admission_failure_releases_all_reservations() {
 #[test]
 fn copy_only_disk_read_reclaims_idle_ciphertext_without_revoking_live_copies() {
     let env = racer_io::Env::host();
-    disk_copy_reclaims_idle_ciphertext(&env, false);
+    disk_copy_reclaims_idle_ciphertext(&env);
 }
 
-#[test]
-fn peer_bootstrap_disk_copy_reclaims_idle_ciphertext_before_fresh_acquisition() {
-    let env = racer_io::Env::host();
-    disk_copy_reclaims_idle_ciphertext(&env, true);
-}
-
-fn disk_copy_reclaims_idle_ciphertext(env: &racer_io::Env, bootstrap: bool) {
+fn disk_copy_reclaims_idle_ciphertext(env: &racer_io::Env) {
     let mut limits = crate::test_support::cluster::config(false).limits;
     limits.plaintext_bytes = std::num::NonZeroUsize::new(512 * 1024 * 1024).unwrap();
     limits.ciphertext_bytes = limits.plaintext_bytes;
@@ -5652,33 +5256,12 @@ fn disk_copy_reclaims_idle_ciphertext(env: &racer_io::Env, bootstrap: bool) {
     )
     .unwrap();
     index.publish_current(fresh).unwrap();
-    let service = f.metadata_service_with_index(deps.origin.clone(), 64, index);
     let read_copy = || -> crate::error::Operation<'_, (ObjectMetadata, CiphertextPage)> {
         Box::pin(async {
-            if bootstrap {
-                let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 4, 8);
-                let response = service
-                    .bootstrap_peer(f.membership.clone(), &f.context, &f.scope, &mut budget)
-                    .await?;
-                let PeerResponse::Bootstrap {
-                    metadata,
-                    page_zero: Some(ciphertext),
-                } = response
-                else {
-                    panic!("expected retained bootstrap page")
-                };
-                assert_eq!(
-                    budget.remaining_attempts(),
-                    4,
-                    "copy needs no acquisition attempt"
-                );
-                Ok((metadata, ciphertext))
-            } else {
-                f.fill
-                    .copy_only(&f.page, &f.scope)
-                    .await
-                    .map(|copy| copy.expect("persisted page"))
-            }
+            f.fill
+                .copy_only(&f.page, &f.scope)
+                .await
+                .map(|copy| copy.expect("persisted page"))
         })
     };
     let mut retained = Vec::new();
@@ -6534,15 +6117,6 @@ fn expired_follower_of_expired_probe_reports_its_own_deadline() {
 /// An origin that only answers the published cluster page size.
 struct SizedOrigin(racer_wire::object::PageSize);
 impl Origin for SizedOrigin {
-    fn bootstrap_reserved<'a>(
-        &'a self,
-        _: &'a super::super::candidates::OriginAuthority,
-        _: &'a OriginContext,
-        _: flow_control::Charge<AdmissionPolicy>,
-        _: &'a RequestScope,
-    ) -> Operation<'a, MetadataReply> {
-        unreachable!("the reservation test does not fetch")
-    }
     fn metadata<'a>(
         &'a self,
         _: &'a super::super::candidates::OriginAuthority,
@@ -6567,7 +6141,7 @@ impl Origin for SizedOrigin {
     }
 }
 
-/// A small-page cluster reserves one small page of plaintext per origin fill and bootstrap,
+/// A small-page cluster reserves one small page of plaintext per origin fill,
 /// not the 16 MiB maximum.
 #[test]
 fn small_page_cluster_reserves_page_sized_plaintext() {
@@ -6576,14 +6150,20 @@ fn small_page_cluster_reserves_page_sized_plaintext() {
     let mut f = fixture(&env);
     f.fill.dependencies.origin = Rc::new(SizedOrigin(small));
     assert_eq!(f.fill.page_plaintext_bytes(), Ok(64 << 10));
-    let bootstrap = f.fill.reserve_bootstrap(&f.context.object.cache).unwrap();
-    assert_eq!(bootstrap.amount(), 64 << 10);
+    let reservation = f
+        .fill
+        .reserve_origin_plaintext(&f.context.object.cache)
+        .unwrap();
+    assert_eq!(reservation.amount(), 64 << 10);
     let network =
         futures::executor::block_on(f.fill.reserve_network_plaintext(&f.scope, &f.page)).unwrap();
     assert_eq!(network.amount(), 64 << 10);
 
     // The default cluster still reserves a full default page.
     f.fill.dependencies.origin = Rc::new(SizedOrigin(racer_wire::object::PageSize::DEFAULT));
-    let full = f.fill.reserve_bootstrap(&f.context.object.cache).unwrap();
+    let full = f
+        .fill
+        .reserve_origin_plaintext(&f.context.object.cache)
+        .unwrap();
     assert_eq!(full.amount(), PAGE_BYTES as usize);
 }

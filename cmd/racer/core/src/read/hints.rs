@@ -1073,10 +1073,8 @@ pub(crate) fn successor_targets<N: PartialEq + Copy + Default>(
     let mut out = crate::read::walk::ArrayVec::new();
     for n in hints.iter().rev() {
         let later = owners.iter().position(|o| o == n).is_some_and(|r| r > rank);
-        if later && !out.contains(n) {
-            if out.try_push(*n).is_err() {
-                break;
-            }
+        if later && !out.contains(n) && out.try_push(*n).is_err() {
+            break;
         }
     }
     out

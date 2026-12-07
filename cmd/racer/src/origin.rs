@@ -48,14 +48,6 @@ use std::rc::Rc;
 /// remain for poll-exact cancellation, wake ordering, and reservation-fence tests;
 /// ordinary adapter scenarios should use the shared test_support UDS fixture.
 pub trait Origin {
-    /// Consume the read owner's reclaimed and admitted bootstrap plaintext budget.
-    fn bootstrap_reserved<'a>(
-        &'a self,
-        authority: &'a OriginAuthority,
-        context: &'a OriginContext,
-        reservation: flow_control::Charge<AdmissionPolicy>,
-        scope: &'a RequestScope,
-    ) -> Operation<'a, MetadataReply>;
     /// Consume the fill's atomically admitted plaintext budget.
     fn page_reserved<'a>(
         &'a self,
@@ -131,6 +123,7 @@ impl OriginClient {
         })
     }
 
+    #[cfg(test)]
     async fn bootstrap_reserved_at(
         &self,
         endpoint: &Endpoint,
@@ -376,25 +369,6 @@ impl Origin for OriginClient {
             .map_or(PageSize::DEFAULT, |snapshot| snapshot.page_size))
     }
 
-    fn bootstrap_reserved<'a>(
-        &'a self,
-        authority: &'a OriginAuthority,
-        context: &'a OriginContext,
-        reservation: flow_control::Charge<AdmissionPolicy>,
-        scope: &'a RequestScope,
-    ) -> Operation<'a, MetadataReply> {
-        Box::pin(async move {
-            scope.check()?;
-            authority.validate(&context.object, PageNumber(0))?;
-            let endpoint = self.endpoint(context)?;
-            self.health
-                .run(
-                    &self.health_key(&endpoint),
-                    self.bootstrap_reserved_at(&endpoint, context, reservation, scope),
-                )
-                .await
-        })
-    }
     fn page_reserved<'a>(
         &'a self,
         authority: &'a OriginAuthority,
