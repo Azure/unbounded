@@ -7,34 +7,25 @@
 //!
 //! Callers must protect and erase their input seeds, key buffers, and imported
 //! DER. Secret-key ownership and explicit PKCS#8 export retain upstream
-//! zeroization. The explicit `cipher/zeroize` and `poly1305/zeroize` dependency
-//! features are required in addition to `chacha20poly1305/zeroize`.
+//! secret erasure on drop.
 //!
 //! Public workflows and standard vectors live in `tests/primitives.rs`; private
 //! epoch/cache state-space tests remain here. Tests do not establish timing or
 //! secret-erasure guarantees. Run `cargo test -p racer-crypto` from the workspace.
 
-// `deny` rather than `forbid` so the SIMD GHASH module and the aws-lc EVP FFI
-// in `fused` can opt in with a scoped `allow`; every other module still
-// rejects `unsafe`.
+// `deny` rather than `forbid` so the aws-lc EVP FFI in `fused` can opt in with
+// a scoped `allow`; every other module still rejects `unsafe`.
 #![deny(unsafe_code)]
 #![deny(missing_docs)]
 
 mod fused;
-#[cfg(target_arch = "x86_64")]
-mod ghash_x86;
 
 pub use fused::{FUSED_CHUNK, FusedOutput};
 
-use chacha20poly1305::{
-    KeyInit, Tag, XChaCha20Poly1305,
-    aead::{AeadInOut, inout::InOutBuf},
-};
 use ed25519_dalek::{
     Signature, Signer,
     pkcs8::{DecodePrivateKey, EncodePrivateKey},
 };
-use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 /// Opaque failure of a cryptographic operation or input validation.
@@ -370,42 +361,23 @@ impl PageCipher {
     }
 }
 
-/// GHASH with an aggregated carry-less-multiply path on x86_64, and the
-/// RustCrypto `ghash` crate everywhere else. The fallback is not scalar: it
-/// runtime-dispatches to PMULL on aarch64 and PCLMULQDQ on x86, but keeps the
-/// crate's four-block aggregation. The custom path exists because wider
-/// aggregation keeps tag-only page verification closer to memory bandwidth.
-enum PageGhash {
-    #[cfg(target_arch = "x86_64")]
-    Fast(ghash_x86::Ghash),
-    RustCrypto(ghash::GHash),
-}
+/// GHASH through the RustCrypto `ghash` crate, which runtime-dispatches to
+/// PMULL on aarch64 and PCLMULQDQ on x86.
+struct PageGhash(ghash::GHash);
 
 impl PageGhash {
     fn new(h: &[u8; 16]) -> Self {
-        #[cfg(target_arch = "x86_64")]
-        if let Some(fast) = ghash_x86::Ghash::new(h) {
-            return Self::Fast(fast);
-        }
-        Self::RustCrypto(ghash::GHash::new(h.into()))
+        Self(ghash::GHash::new(h.into()))
     }
 
     fn update_padded(&mut self, data: &[u8]) {
         use ghash::universal_hash::UniversalHash;
-        match self {
-            #[cfg(target_arch = "x86_64")]
-            Self::Fast(g) => g.update_padded(data),
-            Self::RustCrypto(g) => g.update_padded(data),
-        }
+        self.0.update_padded(data);
     }
 
     fn finalize(self) -> [u8; 16] {
         use ghash::universal_hash::UniversalHash;
-        match self {
-            #[cfg(target_arch = "x86_64")]
-            Self::Fast(g) => g.finalize(),
-            Self::RustCrypto(g) => g.finalize().into(),
-        }
+        self.0.finalize().into()
     }
 }
 
@@ -423,28 +395,6 @@ pub fn verify_tag(
     PageCipher::new(key).verify_tag(nonce, aad, ciphertext, tag)
 }
 
-fn seal_with<C>(
-    cipher: &C,
-    nonce: &[u8; 24],
-    aad: &[u8],
-    plaintext: &[u8],
-    out: &mut [u8],
-) -> Result<(), Error>
-where
-    C: AeadInOut<NonceSize = cipher::consts::U24, TagSize = cipher::consts::U16>,
-{
-    if plaintext.len().checked_add(TAG_LEN) != Some(out.len()) {
-        return Err(Error(()));
-    }
-    let (ciphertext, tag_out) = out.split_at_mut(plaintext.len());
-    let buffer = InOutBuf::new(plaintext, ciphertext).map_err(|_| Error(()))?;
-    let tag = cipher
-        .encrypt_inout_detached(nonce.into(), aad, buffer)
-        .map_err(|_| Error(()))?;
-    tag_out.copy_from_slice(&tag);
-    Ok(())
-}
-
 /// Open ciphertext followed by tag into exactly `sealed.len() - TAG_LEN` bytes.
 /// Malformed input/output lengths return an error with output untouched.
 /// Every other error, including authentication failure, zeroes the whole output:
@@ -459,30 +409,6 @@ pub fn open(
     out: &mut [u8],
 ) -> Result<(), Error> {
     PageCipher::new(key).open(nonce, aad, sealed, out)
-}
-
-fn open_with<C>(
-    cipher: &C,
-    nonce: &[u8; 24],
-    aad: &[u8],
-    sealed: &[u8],
-    out: &mut [u8],
-) -> Result<(), Error>
-where
-    C: AeadInOut<NonceSize = cipher::consts::U24, TagSize = cipher::consts::U16>,
-{
-    let length = sealed.len().checked_sub(TAG_LEN).ok_or(Error(()))?;
-    if out.len() != length {
-        return Err(Error(()));
-    }
-    let (ciphertext, tag) = sealed.split_at(length);
-    let tag = Tag::try_from(tag).map_err(|_| Error(()))?;
-    let buffer = InOutBuf::new(ciphertext, out).map_err(|_| Error(()))?;
-    // Upstream detached decryption validates length and authenticates the input
-    // before applying the keystream to output. Keep that ordering on upgrades.
-    cipher
-        .decrypt_inout_detached(nonce.into(), aad, buffer, &tag)
-        .map_err(|_| Error(()))
 }
 
 /// The AES-256-GCM key and 96-bit nonce that XAES-256-GCM uses for one
@@ -594,8 +520,10 @@ pub fn xaes_derive(key: &[u8; 32], nonce: &[u8; 24]) -> DerivedPageKey {
     }
 }
 
-/// Seal the unchanged XChaCha20-Poly1305 credential format, not the page format.
-/// The caller must never reuse a nonce with the same key.
+/// Seal the credential format with XAES-256-GCM. The 192-bit nonce and the
+/// ciphertext-plus-tag layout match the page format; the domain separation in
+/// the caller's AAD keeps the two formats distinct. The caller must never
+/// reuse a nonce with the same key.
 pub fn seal_credentials(
     key: &[u8; 32],
     nonce: &[u8; 24],
@@ -603,13 +531,15 @@ pub fn seal_credentials(
     plaintext: &[u8],
     out: &mut [u8],
 ) -> Result<(), Error> {
-    seal_with(
-        &XChaCha20Poly1305::new(key.into()),
-        nonce,
-        aad,
-        plaintext,
-        out,
-    )
+    if plaintext.len().checked_add(TAG_LEN) != Some(out.len()) {
+        return Err(Error(()));
+    }
+    // Credential callers require output untouched on every error, while the
+    // page primitive wipes on authentication failure.
+    let mut sealed = Zeroizing::new(vec![0u8; out.len()]);
+    seal(key, nonce, aad, plaintext, &mut sealed)?;
+    out.copy_from_slice(&sealed);
+    Ok(())
 }
 
 /// Open the credential format, leaving output untouched on every error.
@@ -620,34 +550,29 @@ pub fn open_credentials(
     sealed: &[u8],
     out: &mut [u8],
 ) -> Result<(), Error> {
-    open_with(&XChaCha20Poly1305::new(key.into()), nonce, aad, sealed, out)
+    let length = sealed.len().checked_sub(TAG_LEN).ok_or(Error(()))?;
+    if out.len() != length {
+        return Err(Error(()));
+    }
+    let mut plaintext = Zeroizing::new(vec![0u8; out.len()]);
+    open(key, nonce, aad, sealed, &mut plaintext)?;
+    out.copy_from_slice(&plaintext);
+    Ok(())
 }
 
 /// HMAC-SHA256 with a fixed 32-byte key. Domain separation belongs to the caller.
 pub fn hmac_sha256(key: &[u8; 32], msg: &[u8]) -> [u8; 32] {
-    let mut inner = Zeroizing::new([0x36; 64]);
-    let mut outer = Zeroizing::new([0x5c; 64]);
-    for i in 0..32 {
-        inner[i] ^= key[i];
-        outer[i] ^= key[i];
-    }
-    let mut hash = Sha256::new();
-    hash.update(inner.as_slice());
-    hash.update(msg);
-    let digest = hash.finalize();
-    let mut hash = Sha256::new();
-    hash.update(outer.as_slice());
-    hash.update(digest);
-    hash.finalize().into()
+    let key = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, key);
+    let tag = aws_lc_rs::hmac::sign(&key, msg);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(tag.as_ref());
+    out
 }
 
 /// Compare equal-length slices without data-dependent early exits.
 /// Lengths are not secret: unequal lengths return immediately.
 pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    a.iter().zip(b).fold(0u8, |diff, (a, b)| diff | (a ^ b)) == 0
+    aws_lc_rs::constant_time::verify_slices_are_equal(a, b).is_ok()
 }
 
 pub mod identity {
@@ -2179,7 +2104,7 @@ pub mod identity {
         let store = root_store_at(now, roots).map_err(|_| ChainError::NoRoots)?;
         let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
             Arc::new(store),
-            Arc::new(rustls::crypto::ring::default_provider()),
+            Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
         )
         .build()
         .map_err(|_| ChainError::NoRoots)?;

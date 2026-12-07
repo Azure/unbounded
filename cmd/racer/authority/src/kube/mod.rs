@@ -120,7 +120,7 @@ pub fn tls_config(ca_pem: &[u8]) -> Result<Arc<rustls::ClientConfig>, KubeError>
         return Err(KubeError::Invalid);
     }
     let config = rustls::ClientConfig::builder_with_details(
-        Arc::new(rustls::crypto::ring::default_provider()),
+        Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
         rt::time_provider(),
     )
     .with_safe_default_protocol_versions()

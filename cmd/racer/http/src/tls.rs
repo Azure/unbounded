@@ -189,7 +189,7 @@ pub fn trust_store_from_pem(pem: &[u8]) -> std::io::Result<RootCertStore> {
 pub fn client_config(roots: RootCertStore) -> Arc<ClientConfig> {
     let mut config = ClientConfig::builder_with_provider(Arc::new(kernel_provider()))
         .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
-        .expect("ring supports TLS 1.2 and 1.3")
+        .expect("aws-lc-rs supports TLS 1.2 and 1.3")
         .with_root_certificates(roots)
         .with_no_client_auth();
     prepare_client_config(&mut config);
@@ -207,9 +207,9 @@ pub fn prepare_client_config(config: &mut ClientConfig) {
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
 }
 
-/// The ring provider restricted to cipher suites Linux kernel TLS supports.
+/// The aws-lc-rs provider restricted to cipher suites Linux kernel TLS supports.
 pub fn kernel_provider() -> rustls::crypto::CryptoProvider {
-    let mut provider = rustls::crypto::ring::default_provider();
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
     provider.cipher_suites.retain(|suite| {
         use rustls::CipherSuite::*;
         matches!(

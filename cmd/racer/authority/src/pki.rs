@@ -205,7 +205,7 @@ fn webpki_verifier(roots: &[Vec<u8>]) -> Result<Arc<dyn ClientCertVerifier>, Pki
     }
     rustls::server::WebPkiClientVerifier::builder_with_provider(
         Arc::new(store),
-        Arc::new(rustls::crypto::ring::default_provider()),
+        Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
     )
     .allow_unauthenticated()
     .build()
@@ -249,7 +249,8 @@ impl DynamicClientVerifier {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             inner: RwLock::new(None),
-            algorithms: rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            algorithms: rustls::crypto::aws_lc_rs::default_provider()
+                .signature_verification_algorithms,
         })
     }
 
@@ -331,7 +332,7 @@ impl ServingIdentity {
         clients: Option<Arc<dyn ClientCertVerifier>>,
     ) -> Result<Arc<rustls::ServerConfig>, PkiError> {
         let builder = rustls::ServerConfig::builder_with_details(
-            Arc::new(rustls::crypto::ring::default_provider()),
+            Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
             crate::rt::time_provider(),
         )
         .with_safe_default_protocol_versions()
@@ -519,7 +520,7 @@ pub(crate) mod tests {
                 .add(CertificateDer::from(serving.ca_der.clone()))
                 .unwrap();
             let b = rustls::ClientConfig::builder_with_provider(Arc::new(
-                rustls::crypto::ring::default_provider(),
+                rustls::crypto::aws_lc_rs::default_provider(),
             ))
             .with_safe_default_protocol_versions()
             .unwrap()
