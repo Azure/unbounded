@@ -2,9 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Object keys for racer-object (S3) objects.
 
-Replicates NewRequest in internal/racerobject/racerobject.go: the key is the
-SHA-256 of the canonical schema-1 JSON produced by Go's encoding/json, and
-that JSON is sent as Racer-Metadata.
+The Rust racer-object identity module is the reference: the key is the
+SHA-256 of its canonical schema-1 JSON, and that JSON is sent as
+Racer-Metadata.
 """
 
 from __future__ import annotations

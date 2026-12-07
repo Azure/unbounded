@@ -1,12 +1,10 @@
 //! Schema-1 object identity carried in `Racer-Metadata`.
 //!
-//! Port of `NewRequest`, `validBucket`, and `validObject` in
-//! `internal/racerobject/racerobject.go`. The canonical bytes are exactly what Go
-//! `encoding/json` produces for
-//! `{"schema":1,"bucket":..,"key":..,"versionId":..}` (`versionId` omitted when
-//! empty), including its HTML-safe escaping. The SHA-256 of those bytes is the
-//! cache key, so alternate JSON spellings cannot give the same upstream object a
-//! second cache identity.
+//! The racer-object sidecar's identity module is the canonical reference. The
+//! bytes are `{"schema":1,"bucket":..,"key":..,"versionId":..}` (`versionId`
+//! omitted when empty) with HTML-safe escaping. The SHA-256 of those bytes is
+//! the cache key, so alternate JSON spellings cannot give the same upstream
+//! object a second cache identity.
 
 use crate::error::{Error, Result};
 use crate::model::CacheKey;
@@ -27,7 +25,7 @@ pub struct AzureObject {
     pub version_id: String,
 }
 
-/// Port of Go `validBucket`: legacy S3-compatible names, never paths or URLs.
+/// Legacy S3-compatible bucket names, never paths or URLs.
 pub fn valid_bucket(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 255
@@ -38,7 +36,7 @@ pub fn valid_bucket(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
 }
 
-/// Port of Go `validObject`. Rust strings are always valid UTF-8.
+/// Rust strings are always valid UTF-8.
 fn valid_object(bucket: &str, key: &str, version_id: &str) -> bool {
     valid_bucket(bucket)
         && !key.is_empty()
@@ -46,19 +44,19 @@ fn valid_object(bucket: &str, key: &str, version_id: &str) -> bool {
         && version_id.len() <= MAX_NAME_BYTES
 }
 
-/// Port of Go `NewRequest`: canonical identity bytes and their cache key.
+/// Canonical identity bytes and their cache key.
 pub fn canonical(bucket: &str, key: &str, version_id: &str) -> Result<(Vec<u8>, CacheKey)> {
     if !valid_object(bucket, key, version_id) {
         return Err(Error::InvalidRequest);
     }
     let mut out = Vec::with_capacity(48 + bucket.len() + key.len() + version_id.len());
     out.extend_from_slice(br#"{"schema":1,"bucket":"#);
-    append_go_string(&mut out, bucket);
+    append_canonical_string(&mut out, bucket);
     out.extend_from_slice(br#","key":"#);
-    append_go_string(&mut out, key);
+    append_canonical_string(&mut out, key);
     if !version_id.is_empty() {
         out.extend_from_slice(br#","versionId":"#);
-        append_go_string(&mut out, version_id);
+        append_canonical_string(&mut out, version_id);
     }
     out.push(b'}');
     if out.len() > MAX_IDENTITY_BYTES {
@@ -68,13 +66,11 @@ pub fn canonical(bucket: &str, key: &str, version_id: &str) -> Result<(Vec<u8>, 
     Ok((out, key))
 }
 
-/// Accept only the canonical spelling whose hash is the request key. Objects
-/// outside `container` are forbidden.
+/// Accept only the canonical spelling whose hash is
+/// the request key. Objects outside `container` are forbidden.
 ///
-/// Any byte string in the canonical JSON shape equals `canonical(object)` for
-/// a valid object, so it has the exact shape parsed here. Conversely, the
-/// re-encoding check below accepts only canonical bytes, which decode back to
-/// the same object.
+/// A canonical identity has exactly the shape parsed here. The re-encoding
+/// check below accepts only the canonical bytes for the same object.
 pub fn decode(raw: &[u8], key: &CacheKey, container: &str) -> Result<AzureObject> {
     let object = parse(raw).ok_or(Error::InvalidRequest)?;
     let (bytes, hash) = canonical(&object.bucket, &object.key, &object.version_id)?;
@@ -159,9 +155,8 @@ fn hex4(chars: &mut std::str::CharIndices<'_>) -> Option<u32> {
     Some(value)
 }
 
-/// Go `encoding/json` string encoding with `SetEscapeHTML(true)`, the
-/// `json.Marshal` default, for valid UTF-8 input.
-fn append_go_string(out: &mut Vec<u8>, value: &str) {
+/// Canonical JSON string encoding with HTML escaping, for valid UTF-8 input.
+fn append_canonical_string(out: &mut Vec<u8>, value: &str) {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     out.push(b'"');
     for c in value.chars() {
@@ -202,7 +197,7 @@ mod tests {
         CacheKey(sha2::Sha256::digest(bytes).into())
     }
 
-    /// Port of Go `TestNewRequestCanonicalIdentity`.
+    /// Canonical identity golden vector shared with the other implementations.
     #[test]
     fn canonical_identity_matches_go_golden() {
         let want = r#"{"schema":1,"bucket":"bucket","key":"a/../b%2Fc +雪","versionId":"v+/="}"#;
@@ -221,7 +216,7 @@ mod tests {
         assert_eq!(plain, br#"{"schema":1,"bucket":"bucket","key":"key"}"#);
     }
 
-    /// Bytes produced by Go 1.26 `json.Marshal(Object{...})`.
+    /// Canonical escaping, including HTML-safe escapes and U+2028/U+2029.
     #[test]
     fn escaping_matches_go_encoding_json() {
         for (key, want) in [
@@ -234,12 +229,12 @@ mod tests {
             ("雪😀", "\"雪😀\""),
         ] {
             let mut out = Vec::new();
-            append_go_string(&mut out, key);
+            append_canonical_string(&mut out, key);
             assert_eq!(String::from_utf8(out).unwrap(), want, "{key:?}");
         }
     }
 
-    /// Port of Go `TestNewRequestValidation`. Invalid UTF-8 cases are
+    /// Validation boundaries shared with the other implementations. Invalid UTF-8 cases are
     /// unrepresentable in `&str`; `decode` covers them on raw bytes.
     #[test]
     fn validation_matches_go() {
@@ -303,7 +298,7 @@ mod tests {
         }
     }
 
-    /// Port of Go `TestOriginStrictIdentityBridge`.
+    /// Strict identity decoding rejects non-canonical encodings.
     #[test]
     fn decode_rejects_alternate_spellings() {
         let (canonical, key) = canonical("bucket", "key", "").unwrap();

@@ -8,10 +8,9 @@ See the [Azure Blob guide](../../docs/content/guides/azure-blob-cache.md) for se
 [reference](../../docs/content/reference/racer-object.md) for flags, deployment
 requirements, request limits, and the security model.
 
-This directory is a standalone Rust crate (its own Cargo workspace). The
-object identity (canonical JSON and its SHA-256 Racer key) matches the
-in-tree library [`internal/racerobject`](../../internal/racerobject) byte for
-byte, so both compute the same keys.
+This directory is a standalone Rust crate (its own Cargo workspace). Its
+object identity module defines the canonical JSON and SHA-256 Racer key that
+the dataplane and clients reproduce byte for byte.
 
 ## Example
 
@@ -55,8 +54,8 @@ shutdown. Reads through a real Racer are covered by the kind-based suite in
 ## Design
 
 - `src/object.rs`: request rules. Paths, queries, headers, conditions, ranges,
-  error codes, and the object identity (canonical JSON, byte for byte the same
-  as `internal/racerobject`, and its SHA-256 key).
+  error codes, and the reference object identity (canonical JSON and its
+  SHA-256 key).
 - `src/racer.rs`: Racer client socket protocol. Metadata `HEAD` requests reuse
   at most four idle connections in total, shared by all workers. Reads are credit-paced
   subscriptions on their own connection, with frame checks.
