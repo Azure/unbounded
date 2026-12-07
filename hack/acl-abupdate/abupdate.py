@@ -2402,10 +2402,14 @@ class Context:
 # Install
 
 
-def install_dir(tag: str) -> Path:
+def install_dir(tag: str, fresh: bool = False) -> Path:
     """Where the base installed from tag's ISO, with the current seed, is kept. The image reads the
     seed on its first boot only, so each seed has its own install: a harness with another seed,
-    sharing the cache, never replaces the base under a VM that runs on it."""
+    sharing the cache, never replaces the base under a VM that runs on it. A fresh install is the
+    VM's own, in its state directory, which down removes: another VM, with this seed, may run on
+    the cached base, and its disk reads that base by path."""
+    if fresh:
+        return STATE / "installed"
     return INSTALLED / f"{f'local-{Path(BASE_ISO).name}' if BASE_ISO else tag}-{seed_digest()[:12]}"
 
 
@@ -2756,7 +2760,7 @@ def cmd_up(args: argparse.Namespace) -> None:
         use_port(state.ssh_port)
         ctx = Context("up", state)
         try:
-            installed = install_dir(state.base_tag)
+            installed = install_dir(state.base_tag, args.fresh_install)
             reason = install_needed(installed, args.fresh_install)
             if reason:
                 log(f"installing the base: {reason}")
@@ -3114,7 +3118,8 @@ def build_parser() -> argparse.ArgumentParser:
                                "earlier, check it (B1), and save snapshot base")
     up.add_argument("--base-tag", default=BASE_TAG, metavar="TAG", help="image installed (or ACL_AB_BASE_TAG)")
     up.add_argument("--update-tag", default=UPDATE_TAG, metavar="TAG", help="target `update` (or ACL_AB_UPDATE_TAG)")
-    up.add_argument("--fresh-install", action="store_true", help="install from the ISO even if the cache has the base")
+    up.add_argument("--fresh-install", action="store_true",
+                    help="install from the ISO into this VM's state, leaving the cache's base, which other VMs may run on")
     up.add_argument("--memory", type=positive, default=VM_MEMORY, metavar="MIB", help=f"VM memory (default {VM_MEMORY})")
     up.add_argument("--cpus", type=positive, default=VM_CPUS, metavar="N", help=f"VM CPUs (default {VM_CPUS})")
     up.add_argument("--ssh-port", type=positive, default=SSH_PORT, metavar="PORT",

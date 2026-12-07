@@ -365,6 +365,12 @@ class BookkeepingTest(unittest.TestCase):
             self.assertEqual(abupdate.install_needed(installed, False), "")
             self.assertIn("--fresh-install", abupdate.install_needed(installed, True))
 
+    def test_a_fresh_install_is_the_vms_own(self) -> None:
+        # Another VM, with this seed, may run on the cached base: a fresh install mustn't replace it.
+        fresh = abupdate.install_dir("20261105.1", fresh=True)
+        self.assertEqual(fresh, abupdate.STATE / "installed")
+        self.assertNotEqual(fresh.parent, abupdate.INSTALLED)
+
     def test_state_round_trip(self) -> None:
         state = abupdate.State(base_tag="1", update_tag="2", markers=["1-aa"])
         data = {**abupdate.dataclasses.asdict(state), "unknown": True}

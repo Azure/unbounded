@@ -269,7 +269,9 @@ hack/acl-abupdate/abupdate.py down          # remove the VM
 
 `up` remembers the settings, so later commands don't need them. The first `up`
 downloads the images and runs the installer; later ones start from the
-installed base it keeps (`--fresh-install` installs again).
+installed base it keeps. `--fresh-install` installs again, into the VM's own
+state directory, which `down` removes: other VMs sharing the cache may run on
+its base, so it's never replaced.
 
 How it works: the installer ISO streams the base image to the VM's disk, and an
 Ignition config on a volume labelled `ACLSEED` provisions SSH access on its
