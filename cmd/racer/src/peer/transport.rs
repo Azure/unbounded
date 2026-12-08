@@ -363,9 +363,7 @@ impl Transfers {
         };
         let serving = scope.clock().now();
         let peer = accept.peer.node();
-        let (PeerResponse::Page { ciphertext, .. } | PeerResponse::Selected { ciphertext, .. }) =
-            &response.response
-        else {
+        let PeerResponse::Page { ciphertext, .. } = &response.response else {
             links.record_send_declined(true);
             return Ok((connection, false));
         };
@@ -460,9 +458,7 @@ impl Transfers {
         self.native_fallbacks.set(self.native_fallbacks.get() + 1);
         scope.check()?;
         let signatures = &self.signatures;
-        let (PeerResponse::Page { ciphertext, .. } | PeerResponse::Selected { ciphertext, .. }) =
-            &response.response
-        else {
+        let PeerResponse::Page { ciphertext, .. } = &response.response else {
             return Err(Error::InvalidRequest);
         };
         let finish = binding.sign(
@@ -774,21 +770,10 @@ impl Transfers {
             .set(self.native_completions.get() + 1);
         // The original envelope is verified by the requester/relay's outstanding
         // binding after this transport returns. No plaintext is published here.
-        let response =
-            if crate::peer::protocol::field(&authentication.original.head, "racer-outcome")?
-                == "selected"
-            {
-                PeerResponse::Selected {
-                    metadata,
-                    ciphertext: page,
-                    grant: super::protocol::grant(&authentication.original.head)?,
-                }
-            } else {
-                PeerResponse::Page {
-                    metadata,
-                    ciphertext: page,
-                }
-            };
+        let response = PeerResponse::Page {
+            metadata,
+            ciphertext: page,
+        };
         let original = &authentication.original.head;
         let request_digest = crate::peer::protocol::decode_binary(
             crate::peer::protocol::field(original, "racer-request-binding")?.as_bytes(),
@@ -1329,16 +1314,12 @@ pub(crate) fn overflow_hop(
 
 /// Whether a validated HTTP response of `length` body bytes delivered a page.
 /// Misses, signed overloads, and other bodiless outcomes deliver none.
-pub(crate) fn delivers_page_body<P, G>(
-    response: &racer_core::read::PeerResponse<P, G>,
+pub(crate) fn delivers_page_body<P>(
+    response: &racer_core::read::PeerResponse<P>,
     length: usize,
 ) -> bool {
     use racer_core::read::PeerResponse;
-    length != 0
-        && matches!(
-            response,
-            PeerResponse::Page { .. } | PeerResponse::Selected { .. }
-        )
+    length != 0 && matches!(response, PeerResponse::Page { .. })
 }
 
 /// Count one page body delivered over HTTP on an overflow edge.
@@ -1841,9 +1822,8 @@ impl Transfers {
 /// Logical decoding must account for every body byte before pooling.
 fn validate_body_length(response: &PeerResponse, length: usize) -> Result<()> {
     match response {
-        PeerResponse::Page { ciphertext, .. } | PeerResponse::Selected { ciphertext, .. }
-            if ciphertext.bytes().len() == length => {}
-        PeerResponse::Page { .. } | PeerResponse::Selected { .. } => {
+        PeerResponse::Page { ciphertext, .. } if ciphertext.bytes().len() == length => {}
+        PeerResponse::Page { .. } => {
             return Err(Error::InvalidRequest);
         }
         _ if length == 0 => {}
@@ -1951,7 +1931,7 @@ mod tests {
         use crate::rdma::tests::rails_tests::{mesh_with_budget, page};
         use crate::telemetry::Event;
         use racer_core::read::PeerResponse;
-        type Response = PeerResponse<(), ()>;
+        type Response = PeerResponse<()>;
 
         let membership = mesh_with_budget(40, 16);
         let nodes: Vec<_> = membership
@@ -2019,14 +1999,6 @@ mod tests {
             ciphertext: (),
         };
         assert!(delivers_page_body(&body, 8));
-        assert!(delivers_page_body(
-            &Response::Selected {
-                metadata: metadata(),
-                ciphertext: (),
-                grant: (),
-            },
-            8
-        ));
         for bodiless in [Response::Miss, Response::Overloaded, Response::NotFound] {
             assert!(!delivers_page_body(&bodiless, 0));
         }

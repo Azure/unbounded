@@ -42,8 +42,6 @@ struct ScriptedPeers {
     memberships: RefCell<Vec<u64>>,
 
     local_deadlines: RefCell<Vec<(Instant, Instant)>>,
-
-    demands: RefCell<Vec<racer_core::subscriptions::Demand>>,
 }
 impl ScriptedPeers {
     fn reply(&self, to: &NodeId, reply: Reply) {
@@ -65,9 +63,6 @@ impl ScriptedPeers {
             assert_eq!(overall, request.origin.scope().deadline.0);
             self.local_deadlines.borrow_mut().push((overall, share));
             let destination = request.route.destination.clone();
-            if let PeerOperation::Subscribe { subscription, .. } = &request.operation {
-                self.demands.borrow_mut().push(subscription.demand.clone());
-            }
             self.calls.borrow_mut().push((
                 destination.clone(),
                 matches!(
@@ -147,35 +142,6 @@ impl ScriptedPeers {
                     let response = self.signing[remote].sign_response(&reply_binding, response)?;
                     return self.signing[self.local].verify_response(response, &binding);
                 }
-                Reply::Copy(copy)
-                    if matches!(request.operation, PeerOperation::Subscribe { .. }) =>
-                {
-                    let PeerOperation::Subscribe { subscription, .. } = &request.operation else {
-                        unreachable!()
-                    };
-                    PeerResponse::Selected {
-                        grant: crate::peer::subscriptions::TransferGrant {
-                            subscription_id: subscription.id,
-                            sequence: subscription.sequence,
-                            page: copy.ciphertext.envelope().page.clone(),
-                            membership: request.route.membership,
-                            receiver: node(self.local),
-                            deadline: crate::peer::protocol::number(
-                                &crate::peer::protocol::request_head(
-                                    &self.env.ctx.clock,
-                                    &request,
-                                )?,
-                                "racer-route-deadline",
-                            )?,
-                            remaining_page_budget: subscription.page_budget - 1,
-                            remaining_byte_budget: subscription.byte_budget
-                                - copy.ciphertext.bytes().len() as u64,
-                            flights: subscription.flights,
-                        },
-                        metadata: copy.metadata,
-                        ciphertext: copy.ciphertext,
-                    }
-                }
                 Reply::Copy(copy) => PeerResponse::Page {
                     metadata: copy.metadata,
                     ciphertext: copy.ciphertext,
@@ -230,7 +196,6 @@ fn install_peers(
         calls: RefCell::new(Vec::new()),
         memberships: RefCell::new(Vec::new()),
         local_deadlines: RefCell::new(Vec::new()),
-        demands: RefCell::new(Vec::new()),
     });
     let mut dependencies = f.fill.dependencies.clone();
     dependencies.candidates = Rc::new(CandidatePolicy::new(
@@ -773,151 +738,6 @@ fn serial_zero_grant_predicate_matches_unpartitioned_remote_grant() {
     }
 }
 
-#[test]
-fn invalid_signed_selection_falls_back_without_resetting_acquisition_budget() {
-    let env = racer_io::Env::host();
-    for missing_key in [false, true] {
-        for origin in [false, true] {
-            let mut f = fixture(&env);
-            let (peers, ordered) = install_peers(&env, &mut f, Some(1));
-            let good = encrypted_copy(&mut f);
-            let bad = unusable_copy(&f, &good, missing_key);
-            peers.replies.borrow_mut().extend([
-                (ordered[0].clone(), Reply::Copy(bad)),
-                (
-                    ordered[0].clone(),
-                    if origin {
-                        Reply::Miss
-                    } else {
-                        Reply::Copy(good)
-                    },
-                ),
-            ]);
-            let signers = network(&env, 4);
-            let (_local, mut endpoint, _published) = super::hot_reads::coordinator(
-                &env,
-                &f,
-                &signers[peers.local],
-                &f.membership,
-                peers.requester(),
-            );
-            let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 10);
-            let demand = racer_core::subscriptions::Demand::new(vec![
-                flow_control::subscriptions::Interval { start: 0, end: 1 },
-            ])
-            .unwrap();
-            let scheduler =
-                crate::read::range_stream::Scheduler::new(1, racer_io::WorkerCtx::host());
-            let selection = crate::read::range_stream::Selection::for_test(
-                &scheduler,
-                f.page.version.clone(),
-                demand,
-            );
-            let mut work = Box::pin(f.fill.select_subscription(
-                &selection,
-                f.membership.clone(),
-                &f.context,
-                &f.scope,
-                &mut budget,
-            ));
-            let mut cx = Context::from_waker(futures::task::noop_waker_ref());
-            let mut result = None;
-            for _ in 0..4096 {
-                if let Poll::Ready(value) = work.as_mut().poll(&mut cx) {
-                    result = Some(value);
-                    break;
-                }
-                endpoint.poll(&mut cx, 64).unwrap();
-                f.fill.drivers().poll(&mut cx, 64);
-                crate::lifecycle::Service::poll_budgeted(
-                    &mut f.engine,
-                    &mut std::task::Context::from_waker(futures::task::noop_waker_ref()),
-                    64,
-                )
-                .unwrap();
-                f.crypto.poll_budgeted(64).unwrap();
-                f.reactor.poll_budgeted(64).unwrap();
-            }
-            drop(work);
-            assert_eq!(
-                result.expect("bounded fallback").unwrap().plaintext.bytes(),
-                b"abc"
-            );
-            assert_eq!(f.origin.calls.get(), usize::from(origin));
-            assert_eq!(peers.calls.borrow().len(), 2);
-            assert!(peers.replies.borrow().is_empty());
-            assert!(budget.remaining_attempts() < 10);
-            assert_eq!(budget.deadline(), f.scope.deadline.0);
-            endpoint.uninstall().unwrap();
-        }
-    }
-}
-
-#[test]
-fn open_subscription_selects_no_peers_after_switching_to_passthrough_local() {
-    let env = racer_io::Env::host();
-    let mut f = fixture(&env);
-    let (peers, _ordered) = install_peers(&env, &mut f, None);
-    let signers = network(&env, 4);
-    let (_local, mut endpoint, _published) = super::hot_reads::coordinator(
-        &env,
-        &f,
-        &signers[peers.local],
-        &f.membership,
-        peers.requester(),
-    );
-    let demand =
-        racer_core::subscriptions::Demand::new(vec![flow_control::subscriptions::Interval {
-            start: 0,
-            end: 4,
-        }])
-        .unwrap();
-    // The subscription and its selection exist before the switch.
-    let scheduler = crate::read::range_stream::Scheduler::new(1, racer_io::WorkerCtx::host());
-    let selection =
-        crate::read::range_stream::Selection::for_test(&scheduler, f.page.version.clone(), demand);
-    f.set_mode(&env, racer_wire::control::CacheMode::PassthroughLocal);
-    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 10);
-    let mut work = Box::pin(f.fill.select_subscription(
-        &selection,
-        f.membership.clone(),
-        &f.context,
-        &f.scope,
-        &mut budget,
-    ));
-    let mut cx = Context::from_waker(futures::task::noop_waker_ref());
-    let mut result = None;
-    for _ in 0..4096 {
-        if let Poll::Ready(value) = work.as_mut().poll(&mut cx) {
-            result = Some(value);
-            break;
-        }
-        endpoint.poll(&mut cx, 64).unwrap();
-        f.fill.drivers().poll(&mut cx, 64);
-        crate::lifecycle::Service::poll_budgeted(
-            &mut f.engine,
-            &mut std::task::Context::from_waker(futures::task::noop_waker_ref()),
-            64,
-        )
-        .unwrap();
-        f.crypto.poll_budgeted(64).unwrap();
-        f.reactor.poll_budgeted(64).unwrap();
-    }
-    drop(work);
-    let page = result.expect("passthrough selection").unwrap();
-    assert_eq!(page.plaintext.bytes(), b"abc");
-    drop(page);
-    assert!(peers.calls.borrow().is_empty(), "no peer is contacted");
-    assert!(peers.demands.borrow().is_empty(), "no selection is offered");
-    assert_eq!(f.origin.calls.get(), 1);
-    let deps = &f.fill.dependencies;
-    assert!(deps.memory.get(&f.page).unwrap().is_none());
-    assert!(deps.memory.ciphertext(&f.page).unwrap().is_none());
-    assert_eq!(deps.writer.pending_count(), 0);
-    assert!(deps.writer.index().lookup(&f.page).unwrap().is_none());
-    endpoint.uninstall().unwrap();
-}
-
 fn encrypted_copy(f: &mut Fixture) -> CiphertextCopy {
     let admission = &f.fill.dependencies.admission;
     let plaintext = admission
@@ -1006,9 +826,7 @@ fn retained_small_copy_admits_actual_plaintext_with_live_pressure() {
 #[test]
 fn known_copy_admission_validates_before_reclaim_and_preserves_failures() {
     let env = racer_io::Env::host();
-    for case in [
-        "success", "short", "canceled", "metadata", "identity", "corrupt",
-    ] {
+    for case in ["success", "short", "metadata", "identity"] {
         let mut f = fixture(&env);
         let mut copy = encrypted_copy(&mut f);
         let admission = f.fill.dependencies.admission.clone();
@@ -1017,10 +835,6 @@ fn known_copy_admission_validates_before_reclaim_and_preserves_failures() {
         }
         if case == "identity" {
             f.page.number = PageNumber(1);
-        }
-        if case == "corrupt" {
-            let inner = Arc::get_mut(&mut copy.ciphertext.inner).unwrap();
-            inner.fixture_bytes_mut()[0] ^= 1;
         }
         let free = if case == "short" { 4095 } else { 4096 };
         let pressure = admission
@@ -1031,26 +845,10 @@ fn known_copy_admission_validates_before_reclaim_and_preserves_failures() {
             )
             .unwrap();
         let before = pressure.amount();
-        if case == "canceled" {
-            f.scope.cancel().unwrap();
-        }
-        let result = if case == "identity" {
-            f.fill.reserve_copy_plaintext(&f.page, &copy).map(|_| ())
-        } else {
-            drive(
-                f.fill.accept_selected(copy, &f.scope),
-                &mut f.engine,
-                &f.crypto,
-                f.fill.drivers(),
-            )
-            .map(|p| {
-                assert_eq!(p.plaintext.bytes(), b"abc");
-            })
-        };
+        let result = f.fill.reserve_copy_plaintext(&f.page, &copy).map(|_| ());
         match case {
             "success" => assert!(result.is_ok(), "{result:?}"),
             "short" => assert_eq!(result, Err(Error::Overloaded)),
-            "canceled" => assert_eq!(result, Err(Error::Canceled)),
             _ => assert_eq!(result, Err(Error::CorruptRecord)),
         }
         assert_eq!(pressure.amount(), before);

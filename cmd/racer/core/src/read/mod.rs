@@ -7,8 +7,6 @@ use racer_wire::object::model::{
     MetadataSelector, ObjectId, ObjectMetadata, PageNumber, StrongEtag, WorkerId,
 };
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
-use std::ops::Range;
 use std::time::{Duration, Instant};
 
 pub mod acquisition;
@@ -140,12 +138,7 @@ mod worker_tests {
 // Peer responses generic over their page payload.
 
 /// Unsigned local result. Transport must sign it against the admitted request.
-pub enum PeerResponse<P, G> {
-    Selected {
-        metadata: ObjectMetadata,
-        ciphertext: P,
-        grant: G,
-    },
+pub enum PeerResponse<P> {
     Page {
         metadata: ObjectMetadata,
         ciphertext: P,
@@ -167,11 +160,10 @@ pub enum PeerResponse<P, G> {
     Prefetch(Vec<crate::prefetch::PageResult>),
 }
 
-impl<P, G> PeerResponse<P, G> {
+impl<P> PeerResponse<P> {
     /// Payload-free shape used by racer-core decisions.
     pub fn kind(&self) -> ResponseKind {
         match self {
-            Self::Selected { .. } => ResponseKind::Selected,
             Self::Page { .. } => ResponseKind::Page,
             Self::Metadata(_) => ResponseKind::Metadata,
             Self::Miss => ResponseKind::Miss,
@@ -194,9 +186,9 @@ mod response_tests {
 
     #[test]
     fn kind_matches_variant() {
-        let miss: PeerResponse<(), ()> = PeerResponse::Miss;
+        let miss: PeerResponse<()> = PeerResponse::Miss;
         assert_eq!(miss.kind(), ResponseKind::Miss);
-        let prefetch: PeerResponse<(), ()> =
+        let prefetch: PeerResponse<()> =
             PeerResponse::Prefetch(vec![crate::prefetch::PageResult::Resident]);
         assert_eq!(prefetch.kind(), ResponseKind::Prefetch);
     }
@@ -326,11 +318,8 @@ pub enum ServeAction {
     Acquire,
 }
 
-/// Dispatch rule. Subscriptions never arrive here; prefetch fills always acquire.
+/// Dispatch rule. Prefetch fills always acquire.
 pub fn serve_action(facts: ServeFacts) -> ServeAction {
-    if facts.operation == OperationKind::Subscribe {
-        return ServeAction::Reject(Error::InvalidRequest);
-    }
     if !facts.object_matches {
         return ServeAction::Reject(Error::InvalidRequest);
     }
@@ -381,10 +370,6 @@ mod serve_tests {
 
     #[test]
     fn dispatch_table() {
-        assert_eq!(
-            serve_action(facts(OperationKind::Subscribe, false)),
-            ServeAction::Reject(Error::InvalidRequest)
-        );
         assert_eq!(
             serve_action(facts(OperationKind::Page, true)),
             ServeAction::CopyOnly
@@ -663,16 +648,11 @@ mod policy_tests {
     }
 }
 
-// Sans-IO range stream scheduling: which window slots to fill directly, whether to start another
-// provider selection, how many holes it demands, and the per-page acquisition budget.
+// Sans-IO range stream scheduling: which window slots to fill directly and the per-page
+// acquisition budget.
 
-/// Direct fills a read keeps in flight beyond its head page.
+/// Direct fills a read keeps in flight beyond its head page, at least.
 pub const DIRECT_AHEAD: usize = 1;
-
-/// Provider selections a read keeps in flight. Beyond the first, a read only starts another while
-/// some contract of its version has an unused granted flight. Each selection demands a disjoint
-/// share of the selectable holes.
-pub const SELECTIONS: usize = 4;
 
 /// Attempts each independently admitted page receives.
 pub const PAGE_ATTEMPTS: u32 = 8;
@@ -681,42 +661,28 @@ pub const PAGE_ATTEMPTS: u32 = 8;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SlotKind {
     Probing,
-    /// Not in memory and not requested; `select` is false once a selection
-    /// covering the page failed.
-    Missing {
-        select: bool,
-    },
+    /// Not in memory and not requested.
+    Missing,
     Fetching,
-    Selecting,
     Ready,
     Failed,
 }
 
-/// Slots to start direct fills for, in order: the head when it is a hole or only selected, then up
-/// to `direct_ahead` (normally [`DIRECT_AHEAD`]) more missing holes that no other window is busy
-/// with. Nothing at or after the first failed slot is planned; the driver stops at the first fill
-/// the budget refuses.
-pub fn direct_fills(
-    slots: &[SlotKind],
-    direct_ahead: usize,
-    elsewhere: impl Fn(usize) -> bool,
-) -> Vec<usize> {
+/// Slots to start direct fills for, in order: the head when it is missing, then up to
+/// `direct_ahead` (at least [`DIRECT_AHEAD`]) more missing pages. Nothing at or after the first
+/// failed slot is planned; the driver stops at the first fill the budget refuses.
+pub fn direct_fills(slots: &[SlotKind], direct_ahead: usize) -> Vec<usize> {
     let mut plan = Vec::new();
-    direct_fills_into(slots, direct_ahead, elsewhere, &mut plan);
+    direct_fills_into(slots, direct_ahead, &mut plan);
     plan
 }
 
 /// [`direct_fills`] into a caller-owned buffer, which is cleared first, so a hot caller can reuse
 /// its allocation.
-pub fn direct_fills_into(
-    slots: &[SlotKind],
-    direct_ahead: usize,
-    elsewhere: impl Fn(usize) -> bool,
-    plan: &mut Vec<usize>,
-) {
+pub fn direct_fills_into(slots: &[SlotKind], direct_ahead: usize, plan: &mut Vec<usize>) {
     plan.clear();
     let limit = first_failure(slots).unwrap_or(slots.len());
-    if limit > 0 && matches!(slots[0], SlotKind::Missing { .. } | SlotKind::Selecting) {
+    if limit > 0 && slots[0] == SlotKind::Missing {
         plan.push(0);
     }
     let mut ahead = slots
@@ -726,7 +692,7 @@ pub fn direct_fills_into(
         .count();
     let mut index = 1;
     while ahead < direct_ahead && index < limit {
-        if matches!(slots[index], SlotKind::Missing { .. }) && !elsewhere(index) {
+        if slots[index] == SlotKind::Missing {
             plan.push(index);
             ahead += 1;
         }
@@ -737,55 +703,6 @@ pub fn direct_fills_into(
 /// Position of the first failed slot; admission stops there.
 pub fn first_failure(slots: &[SlotKind]) -> Option<usize> {
     slots.iter().position(|slot| *slot == SlotKind::Failed)
-}
-
-/// Whether a read may start another selection: its first always, more only
-/// while a contract of the version has an unused granted flight.
-pub fn may_select(selections: usize, spare: usize) -> bool {
-    selections < SELECTIONS && (selections == 0 || spare > 0)
-}
-
-/// Holes the next selection may demand: an even share of the selectable holes
-/// over the selections the read can start now.
-pub fn share(holes: usize, selections: usize, spare: usize) -> usize {
-    let free = SELECTIONS.saturating_sub(selections);
-    // The read's first selection may run before any spare flight exists.
-    let startable = if selections == 0 {
-        free.min(spare + 1)
-    } else {
-        free.min(spare)
-    };
-    holes.div_ceil(startable.max(1)).max(1)
-}
-
-/// Up to `limit` selectable holes starting at page `next`, excluding pages another window is busy
-/// with, as at most `max_intervals - 1` contiguous page intervals plus the page set.
-pub fn selection_demand(
-    slots: &[SlotKind],
-    next: u64,
-    elsewhere: impl Fn(u64) -> bool,
-    limit: usize,
-    max_intervals: usize,
-) -> Option<(Vec<Range<u64>>, BTreeSet<u64>)> {
-    let mut intervals: Vec<Range<u64>> = Vec::new();
-    let mut pages = BTreeSet::new();
-    for (index, slot) in slots.iter().enumerate() {
-        if pages.len() >= limit {
-            break;
-        }
-        let number = next + index as u64;
-        if *slot != (SlotKind::Missing { select: true }) || elsewhere(number) {
-            continue;
-        }
-        let full = intervals.len() == max_intervals - 1;
-        match intervals.last_mut() {
-            Some(last) if last.end == number => last.end += 1,
-            _ if full => break,
-            _ => intervals.push(number..number + 1),
-        }
-        pages.insert(number);
-    }
-    (!pages.is_empty()).then_some((intervals, pages))
 }
 
 /// How each admitted page of a range is budgeted.
@@ -820,83 +737,27 @@ mod range_tests {
     use super::*;
     use SlotKind::*;
 
-    const HOLE: SlotKind = Missing { select: true };
+    const HOLE: SlotKind = Missing;
 
     #[test]
-    fn head_and_one_ahead() {
-        assert_eq!(
-            direct_fills(&[HOLE, HOLE, HOLE], DIRECT_AHEAD, |_| false),
-            [0, 1]
-        );
-        assert_eq!(
-            direct_fills(&[Selecting, HOLE], DIRECT_AHEAD, |_| false),
-            [0, 1]
-        );
-        assert_eq!(
-            direct_fills(&[Ready, HOLE, HOLE], DIRECT_AHEAD, |_| false),
-            [1]
-        );
-        assert_eq!(
-            direct_fills(&[HOLE, Fetching, HOLE], DIRECT_AHEAD, |_| false),
-            [0]
-        );
-        assert_eq!(
-            direct_fills(&[HOLE, HOLE, HOLE], DIRECT_AHEAD, |i| i == 1),
-            [0, 2]
-        );
-        assert_eq!(
-            direct_fills(&[Probing, Missing { select: false }], DIRECT_AHEAD, |_| {
-                false
-            }),
-            [1]
-        );
-        assert!(direct_fills(&[], DIRECT_AHEAD, |_| false).is_empty());
+    fn head_and_ahead() {
+        assert_eq!(direct_fills(&[HOLE, HOLE, HOLE], DIRECT_AHEAD), [0, 1]);
+        assert_eq!(direct_fills(&[Ready, HOLE, HOLE], DIRECT_AHEAD), [1]);
+        assert_eq!(direct_fills(&[HOLE, Fetching, HOLE], DIRECT_AHEAD), [0]);
+        assert_eq!(direct_fills(&[Probing, HOLE], DIRECT_AHEAD), [1]);
+        assert!(direct_fills(&[], DIRECT_AHEAD).is_empty());
         // The buffer form clears stale contents and matches the allocating form.
         let mut plan = vec![7, 8, 9];
-        direct_fills_into(&[HOLE, HOLE, HOLE], DIRECT_AHEAD, |i| i == 1, &mut plan);
-        assert_eq!(
-            plan,
-            direct_fills(&[HOLE, HOLE, HOLE], DIRECT_AHEAD, |i| i == 1)
-        );
-        assert_eq!(direct_fills(&[HOLE, HOLE, HOLE], 2, |_| false), [0, 1, 2]);
+        direct_fills_into(&[HOLE, HOLE, HOLE], DIRECT_AHEAD, &mut plan);
+        assert_eq!(plan, direct_fills(&[HOLE, HOLE, HOLE], DIRECT_AHEAD));
+        assert_eq!(direct_fills(&[HOLE, HOLE, HOLE], 2), [0, 1, 2]);
     }
 
     #[test]
     fn failure_stops_admission() {
-        assert_eq!(
-            direct_fills(&[HOLE, Failed, HOLE], DIRECT_AHEAD, |_| false),
-            [0]
-        );
-        assert!(direct_fills(&[Failed, HOLE], DIRECT_AHEAD, |_| false).is_empty());
+        assert_eq!(direct_fills(&[HOLE, Failed, HOLE], DIRECT_AHEAD), [0]);
+        assert!(direct_fills(&[Failed, HOLE], DIRECT_AHEAD).is_empty());
         assert_eq!(first_failure(&[Ready, Failed]), Some(1));
-    }
-
-    #[test]
-    fn selection_counts() {
-        assert!(may_select(0, 0));
-        assert!(!may_select(1, 0));
-        assert!(may_select(1, 1));
-        assert!(!may_select(SELECTIONS, 9));
-        assert_eq!(share(10, 0, 0), 10);
-        assert_eq!(share(10, 0, 9), 3);
-        assert_eq!(share(10, 1, 1), 10);
-        assert_eq!(share(10, 1, 3), 4);
-        assert_eq!(share(0, 0, 0), 1);
-        assert_eq!(share(5, 4, 9), 5);
-    }
-
-    #[test]
-    fn demand_intervals() {
-        let slots = [HOLE, HOLE, Fetching, HOLE, Missing { select: false }, HOLE];
-        let (intervals, pages) = selection_demand(&slots, 10, |_| false, 99, 64).unwrap();
-        assert_eq!(intervals, [10..12, 13..14, 15..16]);
-        assert_eq!(pages.into_iter().collect::<Vec<_>>(), [10, 11, 13, 15]);
-        let (intervals, _) = selection_demand(&slots, 10, |n| n == 11, 2, 64).unwrap();
-        assert_eq!(intervals, [10..11, 13..14]);
-        let (intervals, _) = selection_demand(&slots, 10, |_| false, 99, 2).unwrap();
-        assert_eq!(intervals.len(), 1);
-        assert_eq!(intervals[0], 10..12);
-        assert!(selection_demand(&[Ready], 0, |_| false, 9, 64).is_none());
     }
 
     #[test]
@@ -1203,7 +1064,6 @@ pub fn replica_score(
 /// Payload-free shape of a peer operation, as far as classification cares.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OperationKind {
-    Subscribe,
     Page,
     /// `fresh` is true for `MetadataSelector::Fresh`.
     Metadata {
@@ -1215,7 +1075,6 @@ pub enum OperationKind {
 /// Payload-free shape of a peer response.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ResponseKind {
-    Selected,
     Page,
     Metadata,
     Miss,
@@ -1234,16 +1093,14 @@ pub enum ResponseKind {
 impl ResponseKind {
     /// Whether this response carries a page or metadata payload.
     pub fn has_payload(self) -> bool {
-        matches!(self, Self::Selected | Self::Page | Self::Metadata)
+        matches!(self, Self::Page | Self::Metadata)
     }
 
     /// The operation a payload response must answer, if any.
     fn answers(self, operation: OperationKind) -> bool {
         matches!(
             (self, operation),
-            (Self::Selected, OperationKind::Subscribe)
-                | (Self::Page, OperationKind::Page)
-                | (Self::Metadata, OperationKind::Metadata { .. })
+            (Self::Page, OperationKind::Page) | (Self::Metadata, OperationKind::Metadata { .. })
         )
     }
 }
@@ -1551,7 +1408,6 @@ mod candidates_tests {
             Ok(Some(ProbeOutcome::VersionUnavailable))
         );
         assert_eq!(classify(R::Page, O::Page, true, ok), Ok(None));
-        assert_eq!(classify(R::Selected, O::Subscribe, false, ok), Ok(None));
         assert_eq!(
             classify(R::Metadata, O::Metadata { fresh: false }, false, ok),
             Ok(None)
@@ -1603,7 +1459,7 @@ mod candidates_tests {
             None
         );
         assert_eq!(
-            unusable_copy(Error::CorruptRecord, OperationKind::Subscribe),
+            unusable_copy(Error::CorruptRecord, OperationKind::Prefetch),
             None
         );
     }

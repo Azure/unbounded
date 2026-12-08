@@ -188,26 +188,6 @@ pub struct VerifiedRequest {
     origin: VerifiedPeer,
 }
 impl VerifiedRequest {
-    /// A provider may project its authenticated compact demand onto one selected
-    /// page for the existing Fill implementation. This value must never be relayed
-    /// or reverified: its immutable binding still names the full subscription.
-    pub(crate) fn select_page(mut self, page: crate::model::PageId) -> Result<Self> {
-        use crate::peer::protocol::FetchMode;
-        use crate::peer::protocol::Operation;
-        let Operation::Subscribe { subscription, mode } = &self.signed.request.operation else {
-            return Err(Error::InvalidRequest);
-        };
-        if page.version != subscription.version || !subscription.demand.contains(page.number.0) {
-            return Err(Error::Unauthorized);
-        }
-        let mode = match mode {
-            FetchMode::Acquire => FetchMode::Acquire,
-            FetchMode::CopyOnly => FetchMode::CopyOnly,
-            FetchMode::Offer | FetchMode::Ping => return Err(Error::InvalidRequest),
-        };
-        self.signed.request.operation = Operation::Page { page, mode };
-        Ok(self)
-    }
     pub fn request(&self) -> &PeerRequest {
         &self.signed.request
     }
@@ -439,15 +419,14 @@ impl Forwarding {
         response: PeerResponse,
     ) -> Result<SignedResponse> {
         check_request_deadline(request, &self.signatures.ctx().clock)?;
-        // A retained subscription must not outlive retired request keys/trust.
+        // A retained request must not outlive retired request keys/trust.
         self.signatures.verify_retained_request(request)?;
         if request.path[1] != *self.signatures.node() {
             return Err(Error::Unauthorized);
         }
         let mut head =
             protocol::response_head(&response, &signed_digest(&request.original)?, &request.path)?;
-        check_grant_deadline(&head, request)?;
-        response_matches(&head, &request.original.head, &self.signatures.ctx().clock)?;
+        response_matches(&head, &request.original.head)?;
         response_authority(&head, &request.original.head, self.signatures.node())?;
         push(&mut head, "racer-receiver", &request.path[0].0);
         let original = Arc::new(self.signatures.sign(head)?);
@@ -525,7 +504,7 @@ impl Forwarding {
         })()
         .ok();
         match &mut response.response {
-            PeerResponse::Page { ciphertext, .. } | PeerResponse::Selected { ciphertext, .. } => {
+            PeerResponse::Page { ciphertext, .. } => {
                 ciphertext.provenance = provenance;
             }
             _ => {}
@@ -545,7 +524,6 @@ impl Forwarding {
     ) -> Result<VerifiedPeer> {
         check_request_deadline(request, &self.signatures.ctx().clock)?;
         self.signatures.verify_retained_request(request)?;
-        check_grant_deadline(&auth.original.head, request)?;
         let origin = self.signatures.verify_historical(&auth.original)?;
         let path =
             protocol::decode_nodes(field(&auth.original.head, "racer-response-path")?.as_bytes())?;
@@ -562,11 +540,7 @@ impl Forwarding {
         {
             return Err(Error::Unauthorized);
         }
-        response_matches(
-            &auth.original.head,
-            &request.original.head,
-            &self.signatures.ctx().clock,
-        )?;
+        response_matches(&auth.original.head, &request.original.head)?;
         response_authority(&auth.original.head, &request.original.head, origin.node())?;
         Ok(origin)
     }
@@ -597,67 +571,8 @@ impl RouteState {
     }
 }
 use racer_core::route;
-fn response_matches(
-    response: &MessageHead,
-    request: &MessageHead,
-    clock: &racer_io::Clock,
-) -> Result<()> {
+fn response_matches(response: &MessageHead, request: &MessageHead) -> Result<()> {
     let outcome = field(response, "racer-outcome")?;
-    if outcome == "selected" {
-        if field(request, "racer-operation")? != "subscribe" {
-            return Err(Error::Unauthorized);
-        }
-        for name in [
-            "racer-cache",
-            "racer-key",
-            "racer-etag",
-            "racer-subscription",
-            "racer-subscription-sequence",
-        ] {
-            if field(response, name)? != field(request, name)? {
-                return Err(Error::Unauthorized);
-            }
-        }
-        let requester = node_field(request, "racer-signer")?;
-        if !crate::peer::protocol::demand(request)?.contains(number(response, "racer-page")?)
-            || !route::grant_membership_ok(
-                number(response, "racer-grant-membership")?,
-                number(request, "racer-route-membership")?,
-            )
-            || !route::grant_receiver_ok(&requester, &node_field(response, "racer-grant-receiver")?)
-            || !route::grant_deadline_ok(
-                number(response, "racer-grant-deadline")?,
-                number(request, "racer-route-deadline")?,
-                // Read the clock only when the route bound holds, as before.
-                if number(response, "racer-grant-deadline")?
-                    > number(request, "racer-route-deadline")?
-                {
-                    u64::MAX
-                } else {
-                    protocol::millis(clock.wall_now())?
-                },
-            )
-            || !route::page_budget_ok(
-                number(response, "racer-page-budget")?,
-                number(request, "racer-page-budget")?,
-            )
-            || !route::byte_budget_ok(
-                number(response, "racer-byte-budget")?,
-                number(response, "racer-ciphertext-length")?,
-                number(request, "racer-byte-budget")?,
-            )
-        {
-            return Err(Error::Unauthorized);
-        }
-        // A granted flight count answers exactly a request that asked for one,
-        // and never exceeds what was asked.
-        let granted = protocol::subscription_flights(response)?;
-        let requested = protocol::subscription_flights(request)?;
-        if !route::flights_ok(granted, requested) {
-            return Err(Error::Unauthorized);
-        }
-        return Ok(());
-    }
     if outcome == "not-found"
         && !route::not_found_ok(
             &field(request, "racer-operation")?,
@@ -722,14 +637,6 @@ fn response_authority(
 fn check_request_deadline(request: &RequestBinding, clock: &racer_io::Clock) -> Result<()> {
     if request.deadline <= protocol::millis(clock.wall_now())? {
         return Err(Error::DeadlineExceeded);
-    }
-    Ok(())
-}
-fn check_grant_deadline(head: &MessageHead, request: &RequestBinding) -> Result<()> {
-    if field(head, "racer-outcome")? == "selected"
-        && number(head, "racer-grant-deadline")? > request.deadline
-    {
-        return Err(Error::Unauthorized);
     }
     Ok(())
 }

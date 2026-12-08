@@ -493,168 +493,6 @@ impl Fill {
         }
         Ok(result)
     }
-    pub(crate) async fn select_subscription(
-        &self,
-        selection: &super::range_stream::Selection,
-        membership: std::sync::Arc<crate::topology::Membership>,
-        context: &OriginContext,
-        scope: &RequestScope,
-        budget: &mut AcquisitionBudget,
-    ) -> Result<PageResult> {
-        let version = selection.version.clone();
-        let first = crate::model::PageNumber(
-            selection
-                .demand
-                .intervals()
-                .first()
-                .ok_or(Error::InvalidRequest)?
-                .start,
-        );
-        let head = PageId {
-            version: version.clone(),
-            number: first,
-        };
-        if version.object != context.object {
-            return Err(Error::InvalidRequest);
-        }
-        // A subscription opened while the cache was cached can outlive a
-        // switch to passthrough. Passthrough caches retain nothing, so a
-        // provider cannot hold a usable copy, and the local route must
-        // never contact peers. Fill only the head through the ordinary page
-        // flight, which applies the current mode.
-        if self.passthrough(&version.object.cache) {
-            return self
-                .dependencies
-                .metadata_owner
-                .acquire_unobserved(head, membership, context, scope, budget)
-                .await;
-        }
-        // A new or credit-starved subscriber can lag behind provider completion.
-        // Reuse its verified local head before asking for another node transfer.
-        // The stable page owner rechecks current cache/key admission.
-        if let Some(result) = self
-            .dependencies
-            .metadata_owner
-            .local_page(head, scope)
-            .await?
-        {
-            return Ok(result);
-        }
-        if let Some(response) = self
-            .dependencies
-            .candidates
-            .subscribe(
-                selection,
-                super::range_stream::REQUESTED_FLIGHTS,
-                membership.clone(),
-                context,
-                scope,
-                budget,
-            )
-            .await?
-        {
-            let PeerResponse::Selected { grant, .. } = response.response() else {
-                return Err(Error::CorruptRecord);
-            };
-            let page = grant.page.clone();
-            let accepted = async {
-                let copy = response_copy(response.response(), &page, self.page_size()?)?;
-                drop(response);
-                // Allocate and authenticate on the stable owner, which can reclaim
-                // every payload charge retained by its page cache.
-                self.dependencies
-                    .metadata_owner
-                    .accept_selected(copy, scope)
-                    .await
-            }
-            .await;
-            match accepted {
-                Ok(page) => return Ok(page),
-                // A signed selection is not evidence of usable ciphertext. Fall
-                // through once to ordinary ranked acquisition with the SAME
-                // context and remaining budget; never recursively resubscribe.
-                Err(Error::CorruptRecord | Error::MissingKey) => {}
-                Err(error) => return Err(error),
-            }
-        }
-        self.dependencies
-            .metadata_owner
-            .acquire_unobserved(
-                crate::model::PageId {
-                    version,
-                    number: first,
-                },
-                membership,
-                context,
-                scope,
-                budget,
-            )
-            .await
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn accept_selected(
-        &self,
-        copy: crate::memory::CiphertextCopy,
-        scope: &RequestScope,
-    ) -> Result<PageResult> {
-        self.accept_selected_inner(copy, scope, true).await
-    }
-    pub(crate) async fn accept_selected_unobserved(
-        &self,
-        copy: crate::memory::CiphertextCopy,
-        scope: &RequestScope,
-    ) -> Result<PageResult> {
-        self.accept_selected_inner(copy, scope, false).await
-    }
-    async fn accept_selected_inner(
-        &self,
-        mut copy: crate::memory::CiphertextCopy,
-        scope: &RequestScope,
-        observe: bool,
-    ) -> Result<PageResult> {
-        scope.check()?;
-        copy.validate_metadata()?;
-        let page = copy.ciphertext.envelope().page.clone();
-        let interest = crate::retention::Interest::default();
-        let observation = self.retention_observation(&page, &interest, observe);
-        if !self
-            .dependencies
-            .admission
-            .owns(copy.ciphertext.inner.reservation())
-        {
-            let reservation = self.observe_reservation(
-                scope,
-                &page,
-                FillAdmissionSite::SelectedCiphertext,
-                || {
-                    self.reserve_with_reclamation(
-                        &page.version.object.cache,
-                        ResourceClass::Ciphertext,
-                        self.selected_capacity(&copy.ciphertext),
-                    )
-                },
-            )?;
-            copy.ciphertext = self
-                .dependencies
-                .buffers
-                .rehome_aligned(copy.ciphertext, reservation)?;
-        }
-        let reservation =
-            self.observe_reservation(scope, &page, FillAdmissionSite::SelectedPlaintext, || {
-                self.reserve_copy_plaintext(&page, &copy)
-            })?;
-        let result = self
-            .decrypt(&page, copy, reservation, scope, DecryptSource::Peer)
-            .await?;
-        self.publish(result.clone(), None, scope).await?;
-        self.persist_verified(&result, observation);
-        self.refresh_verified_background(&result, observation, scope);
-        // Selected subscription pages bypass acquire_inner's source accounting.
-        // Count only authenticated, published reception on the stable owner.
-        self.metrics.record(Event::PeerHit, 1);
-        Ok(result)
-    }
     pub(crate) fn observe_peer_error(
         &self,
         scope: &RequestScope,
@@ -2312,21 +2150,6 @@ impl Fill {
             })
     }
 
-    /// Charge for rehoming selected ciphertext. Pages that must be copied
-    /// (registered or shared) are charged the pooled aligned size class so the
-    /// copy lands in this worker's pool; exclusive pages move in place under a
-    /// charge for their current capacity.
-    fn selected_capacity(&self, ciphertext: &crate::memory::CiphertextPage) -> usize {
-        let capacity = ciphertext.inner.capacity();
-        if !ciphertext.is_registered() && ciphertext.exclusive() {
-            return capacity;
-        }
-        self.dependencies
-            .buffers
-            .aligned_capacity(ciphertext.bytes().len())
-            .map_or(capacity, |aligned| aligned.max(capacity))
-    }
-
     /// Publish an elected acquisition's ciphertext to the memory cache. A
     /// host-read sealed fetch skips a registered page: publishing copies it
     /// out of the RDMA buffer, which would leave the sink's fused pass
@@ -2459,15 +2282,7 @@ impl Fill {
 
     /// Only verified results reach this boundary. Publication never re-queries
     /// Bloom history, and optional write admission cannot change read success.
-    pub(crate) async fn observe_verified_scoped(&self, result: &PageResult, scope: &RequestScope) {
-        if scope.check().is_err() {
-            return;
-        }
-        if scope.check().is_ok() {
-            self.observe_verified(result, scope);
-        }
-    }
-
+    #[cfg(test)]
     pub(crate) fn observe_verified(&self, result: &PageResult, _scope: &RequestScope) {
         let observation = self.retention_observation(
             result.plaintext.page(),
@@ -2808,11 +2623,6 @@ fn response_copy(
         PeerResponse::Page {
             metadata,
             ciphertext,
-        }
-        | PeerResponse::Selected {
-            metadata,
-            ciphertext,
-            ..
         } => {
             let copy = crate::memory::CiphertextCopy {
                 metadata: metadata.clone(),

@@ -156,8 +156,6 @@ pub struct NodeState {
 
     peer_admission: Arc<crate::peer::AdaptivePeers>,
 
-    subscriptions: Arc<crate::peer::subscriptions::Subscriptions>,
-
     ingress: Arc<crate::admission::Ingress>,
 
     /// Inbound peer sockets, admitted against `PeerIngressConnection`.
@@ -248,9 +246,6 @@ impl NodeState {
             profiling: Default::default(),
             ingress: Arc::new(crate::admission::Ingress::new(&workers)),
             peer_ingress: Arc::new(crate::admission::Ingress::for_peers(&workers)),
-            subscriptions: Arc::new(crate::peer::subscriptions::Subscriptions::new(
-                Default::default(),
-            )?),
             publications: Arc::new(PublicationCell::new(Snapshot::retention(2))),
             metrics: workers.iter().copied().zip(metrics).collect(),
             failures: crate::telemetry::Failures::with_clock(clock.clone()),
@@ -1494,7 +1489,6 @@ impl WorkerApplication {
             network.clone(),
             wire,
             signatures,
-            node.subscriptions.clone(),
             transfers,
             crate::peer::server::Settings {
                 tcp_nodelay: config.peer_tcp_nodelay,

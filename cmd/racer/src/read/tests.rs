@@ -2250,7 +2250,6 @@ mod timeouts {
     use crate::topology::Candidates;
     use crate::topology::Member;
     use crate::topology::Membership;
-    use racer_io::deadline::Deadline;
     use racer_wire::control::MembershipVersion;
     use racer_wire::control::NodeId;
     use std::cell::Cell;
@@ -2268,7 +2267,6 @@ mod timeouts {
     struct Call {
         scope: RequestScope,
         signed_deadline: Instant,
-        subscription: Option<crate::peer::subscriptions::Subscription>,
         destination: NodeId,
         copy: bool,
         attempts: u32,
@@ -2282,11 +2280,6 @@ mod timeouts {
         stalled: usize,
         fenced: Cell<bool>,
         late_success: bool,
-        /// Drop multi-flight Subscribes unanswered, as an older provider does.
-        refuse_flights: Cell<bool>,
-        /// Answer Subscribes with a signed `Unavailable`, as a relay does
-        /// when the provider behind it drops the exchange.
-        relay_unavailable: Cell<bool>,
         /// Page requests fail at once with a transport error (`Io`).
         fail_pages: Cell<bool>,
         /// The destination answers page requests with a signed
@@ -2325,9 +2318,6 @@ mod timeouts {
                 ),
             };
             let response = match &request.operation {
-                PeerOperation::Subscribe { .. } if self.relay_unavailable.get() => {
-                    PeerResponse::Unavailable
-                }
                 PeerOperation::Page { .. } if self.pages_unavailable.get() => {
                     PeerResponse::Unavailable
                 }
@@ -2335,7 +2325,7 @@ mod timeouts {
                     self.shed_pages.set(self.shed_pages.get() - 1);
                     PeerResponse::Overloaded
                 }
-                PeerOperation::Subscribe { .. } | PeerOperation::Page { .. } => PeerResponse::Miss,
+                PeerOperation::Page { .. } => PeerResponse::Miss,
                 _ => PeerResponse::Metadata(metadata),
             };
             let (signed, binding) = sender.sign_request(request)?;
@@ -2359,9 +2349,7 @@ mod timeouts {
             assert_eq!(original, scope.deadline.0);
             assert!(original >= share);
             let copy = match &request.operation {
-                PeerOperation::Subscribe { mode, .. }
-                | PeerOperation::Metadata { mode, .. }
-                | PeerOperation::Page { mode, .. } => {
+                PeerOperation::Metadata { mode, .. } | PeerOperation::Page { mode, .. } => {
                     matches!(mode, FetchMode::CopyOnly)
                 }
                 PeerOperation::Prefetch { .. } => false,
@@ -2370,21 +2358,12 @@ mod timeouts {
             self.calls.borrow_mut().push(Call {
                 scope: scope.clone(),
                 signed_deadline: request.route.deadline.0,
-                subscription: match &request.operation {
-                    PeerOperation::Subscribe { subscription, .. } => Some(subscription.clone()),
-                    _ => None,
-                },
                 destination: request.route.destination.clone(),
                 copy,
                 attempts: request.route.remaining_attempts,
             });
-            let refused = (self.refuse_flights.get()
-                && matches!(
-                    &request.operation,
-                    PeerOperation::Subscribe { subscription, .. } if subscription.flights.is_some()
-                ))
-                || (self.fail_pages.get()
-                    && matches!(&request.operation, PeerOperation::Page { .. }));
+            let refused =
+                self.fail_pages.get() && matches!(&request.operation, PeerOperation::Page { .. });
             Box::pin(async move {
                 let _membership = membership;
                 if refused {
@@ -2469,8 +2448,6 @@ mod timeouts {
                 stalled,
                 fenced: Cell::new(true),
                 late_success,
-                refuse_flights: Cell::new(false),
-                relay_unavailable: Cell::new(false),
                 fail_pages: Cell::new(false),
                 pages_unavailable: Cell::new(false),
                 shed_pages: Cell::new(0),
@@ -3213,320 +3190,6 @@ mod timeouts {
         );
         assert_eq!(f.budget.deadline(), original);
         assert!(!f.scope.cancellation.is_canceled());
-    }
-
-    #[test]
-    fn subscription_stall_must_leave_time_for_fixed_page_fallback() {
-        let env = racer_io::Env::host();
-        let mut f = Fixture::new(&env, Some(1), 1, false);
-        f.peers.fenced.set(false);
-        let scheduler = crate::read::range_stream::Scheduler::new(1, racer_io::WorkerCtx::host());
-        let demand =
-            racer_core::subscriptions::Demand::new(vec![flow_control::subscriptions::Interval {
-                start: 0,
-                end: 1,
-            }])
-            .unwrap();
-        let version = ObjectVersion {
-            object: f.context.object.clone(),
-            etag: StrongEtag::test_value("v1"),
-        };
-        let selection = crate::read::range_stream::Selection::for_test(
-            &scheduler,
-            version.clone(),
-            demand.clone(),
-        );
-        let mut subscribe = Box::pin(f.policy.subscribe(
-            &selection,
-            1,
-            f.candidates.membership.clone(),
-            &f.context,
-            &f.scope,
-            &mut f.budget,
-        ));
-        assert!(poll(subscribe.as_mut()).is_pending());
-        let deadline = f.peers.calls.borrow()[0].scope.body_deadlines.unwrap().1;
-        assert!(deadline < f.scope.deadline.0);
-        assert_eq!(
-            f.peers.calls.borrow()[0].signed_deadline,
-            f.scope.deadline.0
-        );
-        expire(deadline);
-        assert!(
-            poll(subscribe.as_mut()).is_pending(),
-            "accepted exchange is not fenced"
-        );
-        assert!(f.peers.calls.borrow()[0].scope.cancellation.is_canceled());
-        assert!(f.scope.check().is_ok());
-        f.peers.fenced.set(true);
-        assert!(matches!(poll(subscribe.as_mut()), Poll::Ready(Ok(None))));
-        drop(subscribe);
-        let operation = PeerOperation::Page {
-            page: crate::model::PageId {
-                version: version.clone(),
-                number: PageNumber(0),
-            },
-            mode: FetchMode::Acquire,
-        };
-        let result = futures::executor::block_on(f.policy.resolve_with_budget(
-            f.candidates.clone(),
-            &f.context,
-            operation,
-            &f.scope,
-            &mut f.budget,
-        ))
-        .unwrap();
-        let CandidateResolution::Origin(authority) = result else {
-            panic!("fallback authority")
-        };
-        authority
-            .validate(&f.context.object, PageNumber(0))
-            .unwrap();
-        // Another selection keeps the original signed deadline and spent ceilings,
-        // even though its local attempt starts later. Dropping the first
-        // selection frees the provider contract for it.
-        drop(selection);
-        let selection = crate::read::range_stream::Selection::for_test(&scheduler, version, demand);
-        assert!(
-            futures::executor::block_on(f.policy.subscribe(
-                &selection,
-                1,
-                f.candidates.membership.clone(),
-                &f.context,
-                &f.scope,
-                &mut f.budget,
-            ))
-            .unwrap()
-            .is_none()
-        );
-        let calls = f.peers.calls.borrow();
-        let first = calls[0].subscription.as_ref().unwrap();
-        let next = calls[2].subscription.as_ref().unwrap();
-        assert_eq!(first.id, next.id);
-        assert_eq!(first.sequence + 1, next.sequence);
-        assert_eq!(first.page_budget - 1, next.page_budget);
-        assert_eq!(
-            first.byte_budget - crate::model::PAGE_BYTES - 16,
-            next.byte_budget
-        );
-        assert_eq!(calls[0].signed_deadline, calls[2].signed_deadline);
-        let provider = std::sync::Arc::new(
-            crate::peer::subscriptions::Subscriptions::new(Default::default()).unwrap(),
-        );
-        for (subscription, call) in [(first, &calls[0]), (next, &calls[2])] {
-            let selected = provider
-                .schedule(
-                    subscription.clone(),
-                    f.candidates.membership.version,
-                    f.policy.node.clone(),
-                    crate::peer::protocol::encode_deadline(
-                        &env.ctx.clock,
-                        Deadline(call.signed_deadline),
-                    )
-                    .unwrap(),
-                    crate::peer::protocol::millis(racer_io::Clock::host().wall_now()).unwrap(),
-                )
-                .expect("later exchange must not renew the provider contract");
-            let crate::peer::subscriptions::Selection::Leader { work, waiter } = selected else {
-                panic!("independent completed attempts")
-            };
-            work.fail(Error::Unavailable);
-            drop(waiter);
-        }
-        assert_eq!(
-            calls.iter().map(|call| call.attempts + 1).sum::<u32>() + f.budget.remaining_attempts(),
-            16
-        );
-    }
-
-    #[test]
-    fn multi_flight_subscribe_falls_back_to_single_flight_after_refusal() {
-        use crate::read::candidates::ProviderSelection;
-        let env = racer_io::Env::host();
-        let mut f = Fixture::new(&env, Some(1), 0, false);
-        f.peers.refuse_flights.set(true);
-        let scheduler = crate::read::range_stream::Scheduler::new(1, racer_io::WorkerCtx::host());
-        let demand =
-            racer_core::subscriptions::Demand::new(vec![flow_control::subscriptions::Interval {
-                start: 0,
-                end: 1,
-            }])
-            .unwrap();
-        let version = ObjectVersion {
-            object: f.context.object.clone(),
-            etag: StrongEtag::test_value("v1"),
-        };
-        let select = |f: &mut Fixture, flights: u16| {
-            let asked = Cell::new(None);
-            let selection = crate::read::range_stream::Selection::for_test(
-                &scheduler,
-                version.clone(),
-                demand.clone(),
-            );
-            let result = futures::executor::block_on(f.policy.subscribe_provider(
-                &version.object,
-                PageNumber(0),
-                flights,
-                |provider, requested| {
-                    asked.set(Some(requested));
-                    scheduler.contract(
-                        &selection,
-                        f.candidates.membership.version,
-                        provider.clone(),
-                        requested,
-                        f.scope.deadline.0,
-                    )
-                },
-                f.candidates.membership.clone(),
-                &f.context,
-                &f.scope,
-                &mut f.budget,
-            ))
-            .unwrap();
-            // Each request has finished; free the contract for the next.
-            drop(selection);
-            let sent = f.peers.calls.borrow().last().unwrap().subscription.clone();
-            (result, asked.get().unwrap(), sent.unwrap().flights)
-        };
-        // A single flight never sends the field.
-        let (result, asked, sent) = select(&mut f, 1);
-        assert!(matches!(result, ProviderSelection::Skipped));
-        assert_eq!((asked, sent), (None, None));
-        let (result, asked, sent) = select(&mut f, 4);
-        let ProviderSelection::Refused { provider } = result else {
-            panic!("an unanswered multi-flight request is a refusal")
-        };
-        assert_eq!(provider, f.peers.calls.borrow().last().unwrap().destination);
-        assert_eq!((asked, sent), (Some(4), Some(4)));
-        // The provider is now single-flight: the retry omits the field.
-        let (result, asked, sent) = select(&mut f, 4);
-        assert!(matches!(result, ProviderSelection::Skipped));
-        assert_eq!((asked, sent), (None, None));
-        let calls = f.peers.calls.borrow();
-        assert!(
-            calls
-                .windows(2)
-                .all(|pair| pair[0].subscription.as_ref().unwrap().sequence
-                    < pair[1].subscription.as_ref().unwrap().sequence),
-            "every request, refused or not, uses a new sequence"
-        );
-    }
-
-    #[test]
-    fn multi_flight_subscribe_falls_back_to_single_flight_after_relayed_refusal() {
-        use crate::read::candidates::ProviderSelection;
-        let env = racer_io::Env::host();
-        let mut f = Fixture::new(&env, Some(1), 0, false);
-        // Every Subscribe reaches the provider through a relay that signs
-        // `Unavailable` for the dropped exchange.
-        f.peers.relay_unavailable.set(true);
-        let scheduler = crate::read::range_stream::Scheduler::new(1, racer_io::WorkerCtx::host());
-        let demand =
-            racer_core::subscriptions::Demand::new(vec![flow_control::subscriptions::Interval {
-                start: 0,
-                end: 1,
-            }])
-            .unwrap();
-        let version = ObjectVersion {
-            object: f.context.object.clone(),
-            etag: StrongEtag::test_value("v1"),
-        };
-        let select = |f: &mut Fixture, flights: u16| {
-            let asked = Cell::new(None);
-            let selection = crate::read::range_stream::Selection::for_test(
-                &scheduler,
-                version.clone(),
-                demand.clone(),
-            );
-            let result = futures::executor::block_on(f.policy.subscribe_provider(
-                &version.object,
-                PageNumber(0),
-                flights,
-                |provider, requested| {
-                    asked.set(Some(requested));
-                    scheduler.contract(
-                        &selection,
-                        f.candidates.membership.version,
-                        provider.clone(),
-                        requested,
-                        f.scope.deadline.0,
-                    )
-                },
-                f.candidates.membership.clone(),
-                &f.context,
-                &f.scope,
-                &mut f.budget,
-            ))
-            .unwrap();
-            // Each request has finished; free the contract for the next.
-            drop(selection);
-            let sent = f.peers.calls.borrow().last().unwrap().subscription.clone();
-            (result, asked.get().unwrap(), sent.unwrap().flights)
-        };
-        // A single flight never sends the field and is merely skipped.
-        let (result, asked, sent) = select(&mut f, 1);
-        assert!(matches!(result, ProviderSelection::Skipped));
-        assert_eq!((asked, sent), (None, None));
-        let (result, asked, sent) = select(&mut f, 4);
-        let ProviderSelection::Refused { provider } = result else {
-            panic!("a relayed unavailable multi-flight request is a refusal")
-        };
-        assert_eq!(provider, f.peers.calls.borrow().last().unwrap().destination);
-        assert_eq!((asked, sent), (Some(4), Some(4)));
-        // The provider is now single-flight: the retry omits the field.
-        let (result, asked, sent) = select(&mut f, 4);
-        assert!(matches!(result, ProviderSelection::Skipped));
-        assert_eq!((asked, sent), (None, None));
-        let calls = f.peers.calls.borrow();
-        assert!(
-            calls
-                .windows(2)
-                .all(|pair| pair[0].subscription.as_ref().unwrap().sequence
-                    < pair[1].subscription.as_ref().unwrap().sequence),
-            "every request, refused or not, uses a new sequence"
-        );
-    }
-
-    #[test]
-    fn subscription_parent_cancellation_waits_for_fence_without_fallback() {
-        let env = racer_io::Env::host();
-        let mut f = Fixture::new(&env, Some(1), 1, false);
-        f.peers.fenced.set(false);
-        let scheduler = crate::read::range_stream::Scheduler::new(1, racer_io::WorkerCtx::host());
-        let demand =
-            racer_core::subscriptions::Demand::new(vec![flow_control::subscriptions::Interval {
-                start: 0,
-                end: 1,
-            }])
-            .unwrap();
-        let selection = crate::read::range_stream::Selection::for_test(
-            &scheduler,
-            ObjectVersion {
-                object: f.context.object.clone(),
-                etag: StrongEtag::test_value("v1"),
-            },
-            demand,
-        );
-        let mut subscribe = Box::pin(f.policy.subscribe(
-            &selection,
-            1,
-            f.candidates.membership.clone(),
-            &f.context,
-            &f.scope,
-            &mut f.budget,
-        ));
-        assert!(poll(subscribe.as_mut()).is_pending());
-        f.scope.cancel().unwrap();
-        assert!(poll(subscribe.as_mut()).is_pending());
-        assert!(f.peers.calls.borrow()[0].scope.cancellation.is_canceled());
-        f.peers.fenced.set(true);
-        assert!(matches!(
-            poll(subscribe.as_mut()),
-            Poll::Ready(Err(Error::Canceled))
-        ));
-        drop(subscribe);
-        assert_eq!(f.peers.calls.borrow().len(), 1);
-        assert_eq!(f.budget.remaining_attempts(), 7);
     }
 
     #[test]

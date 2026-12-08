@@ -580,18 +580,8 @@ struct Link {
     client: Rc<Requester>,
     /// The only node with a reachable peer endpoint.
     provider: racer_wire::control::NodeId,
-    demands: Rc<RefCell<Vec<u64>>>,
-    stats: Rc<LinkStats>,
-}
-/// Subscribe traffic one requester node sent.
-#[derive(Default)]
-struct LinkStats {
-    /// Drop multi-flight Subscribes without a response, as a provider
-    /// predating `Subscription::flights` does.
-    old_provider: bool,
-    outstanding: Cell<usize>,
-    max_outstanding: Cell<usize>,
-    flights: RefCell<Vec<Option<u16>>>,
+    /// Page numbers of the page requests sent to the provider.
+    pages: Rc<RefCell<Vec<u64>>>,
 }
 impl Link {
     fn request<'a>(
@@ -604,34 +594,13 @@ impl Link {
             // Requester endpoints are unbound, so a request to one cannot
             // succeed. Refuse it here as the closed port would: otherwise the
             // health of the refused direct path decides whether the requester
-            // retries through the provider's relay, whose outbound stack is a
-            // stub, and the read then stalls on wall-clock timing.
+            // retries, and the read then stalls on wall-clock timing.
             if request.route.destination != self.provider {
                 return Err(Error::Os(libc::ECONNREFUSED));
             }
-            // Direct window fills send page requests; selections send Subscribe.
-            let PeerOperation::Subscribe { subscription, .. } = &request.operation else {
-                return self.client.request(request, membership, scope).await;
-            };
-            self.demands
-                .borrow_mut()
-                .push(subscription.demand.page_count());
-            self.stats.flights.borrow_mut().push(subscription.flights);
-            if self.stats.old_provider && subscription.flights.is_some() {
-                return Err(Error::Io);
+            if let PeerOperation::Page { page, .. } = &request.operation {
+                self.pages.borrow_mut().push(page.number.0);
             }
-            struct Outstanding<'a>(&'a Cell<usize>);
-            impl Drop for Outstanding<'_> {
-                fn drop(&mut self) {
-                    self.0.set(self.0.get() - 1);
-                }
-            }
-            let outstanding = self.stats.outstanding.get() + 1;
-            self.stats.outstanding.set(outstanding);
-            let _outstanding = Outstanding(&self.stats.outstanding);
-            self.stats
-                .max_outstanding
-                .set(self.stats.max_outstanding.get().max(outstanding));
             self.client.request(request, membership, scope).await
         })
     }
@@ -1039,7 +1008,10 @@ fn zero_priority_read_beside_active_cache_progresses_while_first_page_is_held() 
     // Keep one delivered page held while the next one arrives; each page must succeed.
     for number in 0..4 {
         let mut reader = None;
-        for _ in 0..2048 {
+        // Window fills that meet admission pressure retry after a short timer backoff, so
+        // pump for a span of time rather than a fixed number of turns.
+        let until = env.ctx.clock.now() + Duration::from_secs(5);
+        while env.ctx.clock.now() < until {
             if let Poll::Ready(result) = stream.next_slice().as_mut().poll(&mut cx) {
                 reader = Some(result);
                 break;
@@ -1269,53 +1241,20 @@ fn later_page_completes_before_head_and_cancellation_keeps_completion_fence() {
     }
 }
 
+/// Range windows fill every window page with a fixed page request to its
+/// owner, share node work, and deliver in order.
 #[test]
-fn production_range_windows_select_from_provider_share_node_work_and_deliver_in_order() {
+fn production_range_windows_fill_pages_directly_share_node_work_and_deliver_in_order() {
     let env = racer_io::Env::host();
-    let stats = production_range_windows(&env, false);
-    assert!(
-        stats
-            .iter()
-            .flat_map(|stats| stats.flights.borrow().clone())
-            .any(|flights| flights == Some(crate::read::range_stream::REQUESTED_FLIGHTS))
-    );
-}
-#[test]
-fn production_range_windows_fall_back_to_single_flight_for_old_providers() {
-    let env = racer_io::Env::host();
-    let stats = production_range_windows(&env, true);
-    assert!(!stats[0].flights.borrow().is_empty());
-    for stats in &stats {
-        let flights = stats.flights.borrow();
-        if flights.is_empty() {
-            continue;
-        }
-        // The first Subscribe asks for several flights and is dropped; every
-        // later one omits the field, and at most one is outstanding at a time.
-        assert_eq!(
-            flights[0],
-            Some(crate::read::range_stream::REQUESTED_FLIGHTS)
-        );
-        assert!(flights[1..].iter().all(Option::is_none), "{flights:?}");
-        assert!(stats.max_outstanding.get() <= 1);
-    }
+    production_range_windows(&env);
 }
 /// Run three range windows on two requester nodes against provider node 2.
 /// The object and windows stay small: node 2's outbound stack is a stub, so
 /// larger windows that overload it and fall back to relayed fetches stall.
-/// Asserts in-order delivery and shared node work; returns each requester's
-/// Subscribe traffic.
-fn production_range_windows(env: &racer_io::Env, old_provider: bool) -> Vec<Rc<LinkStats>> {
+/// Asserts in-order delivery, direct page fills and shared node work.
+fn production_range_windows(env: &racer_io::Env) {
     const PAGES: u64 = 4;
     const WINDOW: usize = 4;
-    let stats: Vec<Rc<LinkStats>> = (0..2)
-        .map(|_| {
-            Rc::new(LinkStats {
-                old_provider,
-                ..Default::default()
-            })
-        })
-        .collect();
     let signers = network(env, 3);
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
@@ -1347,7 +1286,7 @@ fn production_range_windows(env: &racer_io::Env, old_provider: bool) -> Vec<Rc<L
     for fixture in &fixtures {
         fixture.reactor.init().unwrap();
     }
-    let demands = Rc::new(RefCell::new(Vec::new()));
+    let pages = Rc::new(RefCell::new(Vec::new()));
     let mut locals = Vec::new();
     let mut endpoints = Vec::new();
     let mut publications = Vec::new();
@@ -1392,8 +1331,7 @@ fn production_range_windows(env: &racer_io::Env, old_provider: bool) -> Vec<Rc<L
                 Rc::new(Link {
                     client: requester,
                     provider: node(2),
-                    demands: demands.clone(),
-                    stats: stats[i].clone(),
+                    pages: pages.clone(),
                 }),
                 Link::request,
             )
@@ -1545,10 +1483,10 @@ fn production_range_windows(env: &racer_io::Env, old_provider: bool) -> Vec<Rc<L
     assert_eq!(delivered[0], (0..PAGES).collect::<Vec<_>>());
     assert_eq!(delivered[1], (0..PAGES).collect::<Vec<_>>());
     assert_eq!(delivered[2], (2..PAGES).collect::<Vec<_>>());
-    assert!(
-        demands.borrow().iter().any(|count| *count > 1),
-        "the window selects holes from the provider, not fixed pages"
-    );
+    // Each window page is a fixed page request to its owner, and no page is
+    // asked for before the windows want it.
+    assert!(!pages.borrow().is_empty());
+    assert!(pages.borrow().iter().all(|page| *page < PAGES));
     // The provider fills each page from origin once; receiving nodes and the
     // second local reader share its transfers rather than the origin.
     assert_eq!(
@@ -1566,7 +1504,7 @@ fn production_range_windows(env: &racer_io::Env, old_provider: bool) -> Vec<Rc<L
                 .is_none()
         );
     }
-    // A selection the windows outran still completes on its worker.
+    // A fill the windows outran still completes on its worker.
     drop((a, a2, b));
     for _ in 0..4096 {
         if endpoints.iter().all(|endpoint| endpoint.is_drained()) {
@@ -1574,9 +1512,9 @@ fn production_range_windows(env: &racer_io::Env, old_provider: bool) -> Vec<Rc<L
         }
         pump(&mut endpoints);
     }
-    // A later local subscriber must reuse already verified pages without asking
-    // the provider to transfer pages excluded by its completed-page ledger.
-    let transfers = demands.borrow().len();
+    // A later local subscriber reuses already verified pages without asking
+    // the provider again.
+    let transfers = pages.borrow().len();
     let mut warm = match futures::executor::block_on(locals[0].read(warm_request, &warm_scope))
         .unwrap()
         .payload
@@ -1594,11 +1532,11 @@ fn production_range_windows(env: &racer_io::Env, old_provider: bool) -> Vec<Rc<L
             }
             pump(&mut endpoints);
         }
-        result.expect("warm local selection")
+        result.expect("warm local read")
     };
     assert_eq!(cached.slice().page.0, 0);
     assert_eq!(
-        demands.borrow().len(),
+        pages.borrow().len(),
         transfers,
         "warm read sent a peer request"
     );
@@ -1627,7 +1565,6 @@ fn production_range_windows(env: &racer_io::Env, old_provider: bool) -> Vec<Rc<L
     for endpoint in &mut endpoints {
         endpoint.uninstall().unwrap();
     }
-    stats
 }
 #[test]
 fn origin_fill_preserves_ciphertext_for_memory_and_pending_candidate_copy() {

@@ -278,7 +278,6 @@ pub const SCENARIOS: &[&str] = &[
     "native-faults-warmed-peers",
     "refused-peer-connect-fallback",
     "shutdown-checkpoint-async-io",
-    "worker-subscriptions-contend",
     "completed-peer-dispatches-cancellation",
     "healthy-wide-page-reads",
     "listeners-survive-queue-pressure",
@@ -326,9 +325,6 @@ pub fn run(name: &str, seed: u64, steps: usize) -> std::result::Result<Run, Stri
             "shutdown-checkpoint-async-io" => {
                 fixed(dst_shutdown_checkpoint_uses_async_io_and_releases_all_shards)
             }
-            "worker-subscriptions-contend" => fixed(
-                scenarios::worker_subscriptions_contend_across_servers_and_recover_after_release,
-            ),
             "completed-peer-dispatches-cancellation" => {
                 fixed(scenarios::completed_peer_dispatches_do_not_exhaust_worker_cancellation)
             }

@@ -37,7 +37,6 @@ use racer_wire::control::NodeId;
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
 #[cfg(test)]
 use std::time::Instant;
 
@@ -178,7 +177,6 @@ pub struct CandidatePolicy {
     peers: Rc<Requester>,
     credentials: Rc<CredentialCrypto>,
     published: Arc<crate::control::cell::PublicationCell<crate::control::Snapshot>>,
-    single_flight: RefCell<SingleFlightPeers>,
     /// Timer for waiting on a destination that is behind. Without one, the walk skips it as before.
     reactor: Option<Rc<crate::runtime::Reactor>>,
     /// Test only: wait without a timer, returning at once.
@@ -228,283 +226,12 @@ pub(crate) type Rank0Watch = racer_core::liveness::Rank0Watch<crate::model::Page
 
 pub(crate) type Successors = racer_core::read::hints::SuccessorHints<crate::model::PageId, NodeId>;
 
-/// How long a provider stays single-flight after a refused multi-flight
-/// Subscribe. An upgraded provider is asked again after this.
-const SINGLE_FLIGHT_TTL: Duration = Duration::from_secs(300);
-
-/// Most providers remembered as single-flight. The oldest is forgotten first.
-const MAX_SINGLE_FLIGHT_PEERS: usize = 1024;
-
-/// Providers that refused `Subscription::flights`, presumably because they
-/// predate it, with when to try the field again.
-#[derive(Default)]
-struct SingleFlightPeers(std::collections::HashMap<NodeId, std::time::Instant>);
-
-impl SingleFlightPeers {
-    fn contains(&mut self, peer: &NodeId, now: std::time::Instant) -> bool {
-        match self.0.get(peer) {
-            Some(until) if *until > now => true,
-            Some(_) => {
-                self.0.remove(peer);
-                false
-            }
-            None => false,
-        }
-    }
-
-    fn insert(&mut self, peer: NodeId, now: std::time::Instant) {
-        if !self.0.contains_key(&peer) && self.0.len() >= MAX_SINGLE_FLIGHT_PEERS {
-            self.0.retain(|_, until| *until > now);
-            if self.0.len() >= MAX_SINGLE_FLIGHT_PEERS
-                && let Some(oldest) = self
-                    .0
-                    .iter()
-                    .min_by_key(|(_, until)| **until)
-                    .map(|(peer, _)| peer.clone())
-            {
-                self.0.remove(&oldest);
-            }
-        }
-        self.0.insert(peer, now + SINGLE_FLIGHT_TTL);
-    }
-}
-
-/// Result of one provider selection request.
-pub(crate) enum ProviderSelection {
-    /// This node is the provider for the first demanded page; fetch locally.
-    Local,
-    /// No page this time: the provider missed, was overloaded or unreachable.
-    /// The caller may retry with a new sequence.
-    Skipped,
-    /// The provider refused a multi-flight request without a signed response,
-    /// as a provider predating `Subscription::flights` does. It is now
-    /// single-flight for `SINGLE_FLIGHT_TTL`, so retrying with a new sequence
-    /// omits the field. A transport failure on a multi-flight request looks the
-    /// same and is treated the same; it only costs concurrency, never pages.
-    Refused { provider: NodeId },
-    /// One verified page. `flights` is how many selections the caller may keep
-    /// pending on this contract from now on (the provider's grant, or 1).
-    Selected {
-        provider: NodeId,
-        response: Box<VerifiedResponse>,
-        flights: u16,
-    },
-}
-
 #[derive(Clone, Copy)]
 enum RequestMode {
     SharedRoute,
     FundedRoute,
 }
 impl CandidatePolicy {
-    /// One admitted selection, one transfer grant. Routing chooses the primary of
-    /// the oldest demanded page; the provider can choose any demanded page for
-    /// which it is also primary. Backups are not speculatively contacted.
-    /// Subscribe to candidate copies under the caller's demand and route budget.
-    #[allow(clippy::too_many_arguments)] // Keep demand, validation, and budget inputs explicit.
-    pub(crate) async fn subscribe(
-        &self,
-        selection: &super::range_stream::Selection,
-        flights: u16,
-        membership: std::sync::Arc<crate::topology::Membership>,
-        context: &OriginContext,
-        scope: &RequestScope,
-        budget: &mut AcquisitionBudget,
-    ) -> Result<Option<VerifiedResponse>> {
-        let first = selection
-            .demand
-            .intervals()
-            .first()
-            .ok_or(Error::InvalidRequest)?
-            .start;
-        let deadline = scope.deadline.0.min(budget.deadline());
-        let scheduler = &selection.scheduler;
-        let result = self
-            .subscribe_provider(
-                &selection.version.object,
-                PageNumber(first),
-                flights,
-                |provider, requested| {
-                    scheduler.contract(
-                        selection,
-                        membership.version,
-                        provider.clone(),
-                        requested,
-                        deadline,
-                    )
-                },
-                membership.clone(),
-                context,
-                scope,
-                budget,
-            )
-            .await?;
-        Ok(match result {
-            ProviderSelection::Selected {
-                provider,
-                response,
-                flights,
-            } => {
-                scheduler.granted(selection, &provider, flights);
-                Some(*response)
-            }
-            ProviderSelection::Refused { provider } => {
-                scheduler.refused(selection, &provider);
-                None
-            }
-            ProviderSelection::Local | ProviderSelection::Skipped => None,
-        })
-    }
-
-    /// Request one selection from the provider of `first`, asking it to allow
-    /// up to `flights` selections pending at once on the caller's contract.
-    ///
-    /// `contract(provider, flights)` builds the Subscribe for the chosen
-    /// provider; `flights` is what to put in `Subscription::flights` (`None`
-    /// when `flights <= 1` or the provider is known to be single-flight). It
-    /// returns the subscription and the deadline to sign.
-    ///
-    /// Sequencing contract for concurrent selections. The provider keys one
-    /// contract by (membership, receiver node, subscription id) and allows only
-    /// one live contract per (membership, receiver node, version). Callers must:
-    ///
-    /// 1. Use one subscription id per (version, membership, provider) and run
-    ///    every concurrent selection on that contract through this method.
-    /// 2. Allocate each request's sequence and budgets atomically inside
-    ///    `contract`: the sequence strictly greater than every sequence sent
-    ///    on the contract, never reused even if the request fails, and the
-    ///    page and byte budgets debited by one page (`PAGE_BYTES + 16`) per
-    ///    allocation, never raised. The deadline never increases either.
-    /// 3. Keep at most `granted` requests outstanding on the contract, where
-    ///    `granted` starts at 1 and becomes the `flights` of the last
-    ///    `Selected` result. With more outstanding, the provider supersedes
-    ///    the oldest unselected request (a skipped selection) or refuses with
-    ///    Overloaded. Sequences may reach the provider out of order; it accepts
-    ///    a lower one once while it is within `granted` of the highest.
-    /// 4. Send the full current demand on every request. Each request selects
-    ///    only from its own demand, and the provider never selects a page the
-    ///    contract already has in flight or completed, so concurrent requests
-    ///    return distinct pages.
-    /// 5. On `Refused`, drop back to one outstanding request on that provider
-    ///    and retry with a new sequence. The provider may keep the old
-    ///    contract's budgets, so continuing the same contract is valid.
-    #[allow(clippy::too_many_arguments)] // Keep demand, validation, and budget inputs explicit.
-    pub(crate) async fn subscribe_provider(
-        &self,
-        object: &ObjectId,
-        first: PageNumber,
-        flights: u16,
-        contract: impl FnOnce(
-            &NodeId,
-            Option<u16>,
-        )
-            -> Result<(crate::peer::subscriptions::Subscription, std::time::Instant)>,
-        membership: std::sync::Arc<crate::topology::Membership>,
-        context: &OriginContext,
-        scope: &RequestScope,
-        budget: &mut AcquisitionBudget,
-    ) -> Result<ProviderSelection> {
-        let rank = self
-            .candidates_scoped(membership.clone(), object, first, scope)
-            .await?;
-        let destination = rank.ordered.first().ok_or(Error::Unavailable)?;
-        if destination == &self.node {
-            return Ok(ProviderSelection::Local);
-        }
-        let requested = self.requested_flights(destination, flights);
-        let (mut subscription, deadline) = contract(destination, requested)?;
-        subscription.flights = requested;
-        let mut selected_scope = scope.clone();
-        selected_scope.deadline.0 = deadline;
-        let operation = PeerOperation::Subscribe {
-            subscription,
-            mode: FetchMode::Acquire,
-        };
-        let skipped = || ProviderSelection::Skipped;
-        let response = match self
-            .request(
-                &membership,
-                destination,
-                context,
-                &operation,
-                FetchMode::Acquire,
-                &selected_scope,
-                budget,
-                2,
-            )
-            .await
-        {
-            Ok(response) => response,
-            Err(error @ (Error::Unavailable | Error::Io | Error::Os(_) | Error::Overloaded)) => {
-                // A provider predating the field drops the exchange without a
-                // signed response; it cannot answer in a way we can tell apart.
-                if requested.is_some() && !matches!(error, Error::Overloaded) {
-                    self.single_flight
-                        .borrow_mut()
-                        .insert(destination.clone(), self.ctx.now());
-                    return Ok(ProviderSelection::Refused {
-                        provider: destination.clone(),
-                    });
-                }
-                return Ok(skipped());
-            }
-            Err(error) => return Err(error),
-        };
-        match classify(response.response(), &operation, true)? {
-            None => {
-                let PeerResponse::Selected { grant, .. } = response.response() else {
-                    return Err(Error::CorruptRecord);
-                };
-                let actual = self
-                    .candidates_scoped(
-                        membership,
-                        &grant.page.version.object,
-                        grant.page.number,
-                        scope,
-                    )
-                    .await?;
-                if actual.ordered.first() != Some(destination) {
-                    return Err(Error::Unauthorized);
-                }
-                let flights = grant.flights.unwrap_or(1);
-                Ok(ProviderSelection::Selected {
-                    provider: destination.clone(),
-                    response: Box::new(response),
-                    flights,
-                })
-            }
-            // A relay signs `Unavailable` when the next hop drops the
-            // exchange, which is how an older provider behind a relay refuses
-            // the field. Downgrade exactly as for a direct transport failure.
-            Some(_)
-                if requested.is_some()
-                    && matches!(response.response(), PeerResponse::Unavailable) =>
-            {
-                self.single_flight
-                    .borrow_mut()
-                    .insert(destination.clone(), self.ctx.now());
-                Ok(ProviderSelection::Refused {
-                    provider: destination.clone(),
-                })
-            }
-            Some(_) => Ok(skipped()),
-        }
-    }
-
-    /// The flight count to request from `provider`, or `None` to send the
-    /// original single-flight Subscribe.
-    fn requested_flights(&self, provider: &NodeId, flights: u16) -> Option<u16> {
-        if flights <= 1
-            || self
-                .single_flight
-                .borrow_mut()
-                .contains(provider, self.ctx.now())
-        {
-            return None;
-        }
-        Some(flights.min(crate::peer::subscriptions::MAX_SUBSCRIPTION_FLIGHTS))
-    }
-
     pub fn new(
         node: NodeId,
         placement: Rc<Placement>,
@@ -527,7 +254,6 @@ impl CandidatePolicy {
             peers,
             credentials,
             published,
-            single_flight: RefCell::default(),
             reactor: None,
             #[cfg(test)]
             instant_stale_wait: std::cell::Cell::new(false),
@@ -2258,7 +1984,6 @@ impl CandidatePolicy {
         let kind = match operation {
             PeerOperation::Page { .. } => CandidateOperation::Page,
             PeerOperation::Metadata { .. } => CandidateOperation::Metadata,
-            PeerOperation::Subscribe { .. } => CandidateOperation::Subscribe,
             PeerOperation::Prefetch { .. } => CandidateOperation::Page,
         };
         self.observer.candidate_final(CandidateFinal {
@@ -2420,16 +2145,6 @@ impl OriginAuthority {
 
 fn operation_identity(operation: &PeerOperation) -> (&ObjectId, PageNumber) {
     match operation {
-        PeerOperation::Subscribe { subscription, .. } => (
-            &subscription.version.object,
-            PageNumber(
-                subscription
-                    .demand
-                    .intervals()
-                    .first()
-                    .map_or(0, |i| i.start),
-            ),
-        ),
         PeerOperation::Page { page, .. } => (&page.version.object, page.number),
         PeerOperation::Metadata { object, .. } => (object, PageNumber(0)),
         PeerOperation::Prefetch { version, action } => (
@@ -2440,10 +2155,6 @@ fn operation_identity(operation: &PeerOperation) -> (&ObjectId, PageNumber) {
 }
 fn copy_operation(operation: &PeerOperation, mode: FetchMode) -> PeerOperation {
     match operation {
-        PeerOperation::Subscribe { subscription, .. } => PeerOperation::Subscribe {
-            subscription: subscription.clone(),
-            mode,
-        },
         PeerOperation::Page { page, .. } => PeerOperation::Page {
             page: page.clone(),
             mode,
@@ -2466,7 +2177,6 @@ fn copy_operation(operation: &PeerOperation, mode: FetchMode) -> PeerOperation {
 pub(crate) fn operation_kind(operation: &PeerOperation) -> racer_core::read::OperationKind {
     use racer_core::read::OperationKind;
     match operation {
-        PeerOperation::Subscribe { .. } => OperationKind::Subscribe,
         PeerOperation::Page { .. } => OperationKind::Page,
         PeerOperation::Metadata { selector, .. } => OperationKind::Metadata {
             fresh: matches!(selector, MetadataSelector::Fresh),
@@ -2492,23 +2202,6 @@ fn classify(
 /// operation's kind. Mismatches are corrupt records.
 fn validate_payload(response: &PeerResponse, operation: &PeerOperation) -> Result<()> {
     match (response, operation) {
-        (
-            PeerResponse::Selected {
-                metadata,
-                ciphertext,
-                grant,
-            },
-            PeerOperation::Subscribe { subscription, .. },
-        ) if grant.page.version == subscription.version
-            && subscription.demand.contains(grant.page.number.0)
-            && ciphertext.envelope().page == grant.page
-            && metadata.version == subscription.version =>
-        {
-            metadata
-                .immutable()
-                .validate_page(ciphertext.envelope())
-                .map_err(Error::from)
-        }
         (
             PeerResponse::Page {
                 metadata,
@@ -3370,9 +3063,7 @@ pub(super) mod tests {
         ) -> Operation<'a, VerifiedResponse> {
             Box::pin(async move {
                 let copy = match request.operation {
-                    PeerOperation::Subscribe { mode, .. }
-                    | PeerOperation::Page { mode, .. }
-                    | PeerOperation::Metadata { mode, .. } => {
+                    PeerOperation::Page { mode, .. } | PeerOperation::Metadata { mode, .. } => {
                         matches!(mode, FetchMode::CopyOnly)
                     }
                     PeerOperation::Prefetch { .. } => false,
@@ -3714,24 +3405,5 @@ pub(super) mod tests {
             policy.origin_miss_error(&authority),
             Error::VersionUnavailable
         );
-    }
-
-    #[test]
-    fn single_flight_peers_expire_and_stay_bounded() {
-        let mut peers = super::SingleFlightPeers::default();
-        let now = std::time::Instant::now();
-        let a = NodeId("a".into());
-        assert!(!peers.contains(&a, now));
-        peers.insert(a.clone(), now);
-        assert!(peers.contains(&a, now + super::SINGLE_FLIGHT_TTL / 2));
-        assert!(!peers.contains(&a, now + super::SINGLE_FLIGHT_TTL));
-        assert!(peers.0.is_empty(), "expired entries are forgotten");
-        for i in 0..super::MAX_SINGLE_FLIGHT_PEERS + 10 {
-            let at = now + std::time::Duration::from_millis(i as u64);
-            peers.insert(NodeId(i.to_string()), at);
-        }
-        assert_eq!(peers.0.len(), super::MAX_SINGLE_FLIGHT_PEERS);
-        assert!(!peers.0.contains_key(&NodeId("0".into())), "oldest evicted");
-        assert!(peers.contains(&NodeId("1033".into()), now));
     }
 }

@@ -467,7 +467,6 @@ impl Coordinator {
                         metadata.length,
                         snapshot.page_size,
                     )?;
-                    let passthrough = self.fill.passthrough(&origin.object.cache);
                     let mut body = self.streams.open(
                         metadata.clone(),
                         range,
@@ -475,9 +474,6 @@ impl Coordinator {
                         membership,
                         scope.clone(),
                     )?;
-                    if passthrough {
-                        body.set_passthrough();
-                    }
                     body.configure_subscription(page_credits, byte_credits)?;
                     Ok(ReadResponse {
                         metadata,
@@ -670,12 +666,11 @@ impl LocalPageService for Coordinator {
                 return Ok(PeerResponse::Miss);
             }
             let object = match &request.operation {
-                PeerOperation::Subscribe { .. } => None,
-                PeerOperation::Page { page, .. } => Some(&page.version.object),
-                PeerOperation::Metadata { object, .. } => Some(object),
-                PeerOperation::Prefetch { version, .. } => Some(&version.object),
+                PeerOperation::Page { page, .. } => &page.version.object,
+                PeerOperation::Metadata { object, .. } => object,
+                PeerOperation::Prefetch { version, .. } => &version.object,
             };
-            let object_matches = object.is_some_and(|object| object == &request.origin.object);
+            let object_matches = object == &request.origin.object;
             use racer_core::read::{ServeAction, ServeFacts, serve_action};
             let facts = |cache_available| ServeFacts {
                 operation: candidates::operation_kind(&request.operation),
@@ -685,9 +680,6 @@ impl LocalPageService for Coordinator {
                         mode: FetchMode::CopyOnly,
                         ..
                     } | PeerOperation::Metadata {
-                        mode: FetchMode::CopyOnly,
-                        ..
-                    } | PeerOperation::Subscribe {
                         mode: FetchMode::CopyOnly,
                         ..
                     }
@@ -700,7 +692,6 @@ impl LocalPageService for Coordinator {
             if let ServeAction::Reject(error) = serve_action(facts(true)) {
                 return Err(error.into());
             }
-            let object = object.ok_or(Error::InvalidRequest)?;
             // `metadata` checks cache admission against the current publication.
             let cache_available = self.availability.metadata(&object.cache);
             let action = serve_action(facts(cache_available));

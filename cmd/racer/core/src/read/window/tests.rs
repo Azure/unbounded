@@ -1,11 +1,10 @@
 use super::*;
-use crate::read::{PAGE_ATTEMPTS, SELECTIONS};
+use crate::read::PAGE_ATTEMPTS;
 
 struct Harness {
     window: ReadWindow,
     ids: EffectIds,
     now: Instant,
-    facts: Facts,
     credits: usize,
 }
 
@@ -15,7 +14,6 @@ fn config(end: u64, window_pages: usize) -> WindowConfig {
         end,
         window_pages,
         sealed: false,
-        passthrough: false,
         budget: PageBudget::Client {
             deadline: Instant::now() + Duration::from_secs(60),
         },
@@ -28,11 +26,6 @@ impl Harness {
             window: ReadWindow::new(config),
             ids: EffectIds::new(),
             now: Instant::now(),
-            facts: Facts {
-                leased: true,
-                spare: 0,
-                ..Facts::default()
-            },
             credits: usize::MAX,
         }
     }
@@ -42,7 +35,6 @@ impl Harness {
         let credits = &mut self.credits;
         self.window.pump(
             self.now,
-            &self.facts,
             |_| {
                 if *credits == 0 {
                     return false;
@@ -108,16 +100,6 @@ fn fetches(effects: &[Effect]) -> Vec<(u64, EffectId)> {
         .collect()
 }
 
-fn selects(effects: &[Effect]) -> Vec<(EffectId, BTreeSet<u64>)> {
-    effects
-        .iter()
-        .filter_map(|e| match e {
-            Effect::Select { id, pages, .. } => Some((*id, pages.clone())),
-            _ => None,
-        })
-        .collect()
-}
-
 #[test]
 fn refill_takes_one_credit_per_page_and_stops_at_the_window() {
     let mut h = Harness::new(config(10, 4));
@@ -177,23 +159,16 @@ fn found_pages_deliver_in_order() {
 }
 
 #[test]
-fn misses_fill_the_head_directly_and_select_the_rest() {
+fn misses_fill_every_window_page_directly() {
     let mut h = Harness::new(config(8, 6));
     let effects = h.pump();
     h.miss_all(&effects);
     let effects = h.pump();
     assert_eq!(
         fetches(&effects).iter().map(|f| f.0).collect::<Vec<_>>(),
-        [0, 1],
-        "head plus DIRECT_AHEAD"
+        (0..6).collect::<Vec<_>>(),
+        "the head and every other window page"
     );
-    let selections = selects(&effects);
-    assert_eq!(
-        selections.len(),
-        1,
-        "only the first selection without spare flights"
-    );
-    assert_eq!(selections[0].1, (2..6).collect());
     let budget = effects.iter().find_map(|e| match e {
         Effect::Fetch { budget, .. } => Some(*budget),
         _ => None,
@@ -203,63 +178,29 @@ fn misses_fill_the_head_directly_and_select_the_rest() {
 }
 
 #[test]
-fn spare_flights_split_the_selection_demand() {
-    let mut h = Harness::new(config(10, 10));
-    h.facts.spare = 3;
+fn a_one_page_window_still_fills_one_page_ahead() {
+    let mut h = Harness::new(config(4, 1));
+    assert_eq!(h.window.direct_ahead(), DIRECT_AHEAD);
     let effects = h.pump();
     h.miss_all(&effects);
-    let effects = h.pump();
-    let selections = selects(&effects);
-    assert_eq!(selections.len(), SELECTIONS);
-    let all: BTreeSet<u64> = selections.iter().flat_map(|s| s.1.clone()).collect();
-    assert_eq!(all, (2..10).collect(), "disjoint shares cover every hole");
+    assert_eq!(fetches(&h.pump()).len(), 1);
 }
 
 #[test]
-fn pages_busy_elsewhere_are_left_to_the_other_window_except_the_head() {
-    let mut h = Harness::new(config(4, 4));
-    h.facts.elsewhere = [0, 1, 2].into();
+fn sealed_reads_fill_sealed() {
+    let mut h = Harness::new(WindowConfig {
+        sealed: true,
+        ..config(4, 4)
+    });
     let effects = h.pump();
     h.miss_all(&effects);
     let effects = h.pump();
-    assert_eq!(
-        fetches(&effects).iter().map(|f| f.0).collect::<Vec<_>>(),
-        [0, 3]
+    assert_eq!(fetches(&effects).len(), 4);
+    assert!(
+        effects
+            .iter()
+            .all(|e| !matches!(e, Effect::Fetch { sealed: false, .. }))
     );
-    assert!(selects(&effects).is_empty());
-}
-
-#[test]
-fn without_a_lease_or_in_passthrough_and_sealed_modes_nothing_is_selected() {
-    let mut h = Harness::new(config(4, 4));
-    h.facts.leased = false;
-    let effects = h.pump();
-    h.miss_all(&effects);
-    let effects = h.pump();
-    assert_eq!(fetches(&effects).len(), 2);
-    assert!(selects(&effects).is_empty());
-
-    for (sealed, passthrough) in [(true, false), (false, true)] {
-        let mut h = Harness::new(WindowConfig {
-            sealed,
-            passthrough,
-            ..config(4, 4)
-        });
-        let effects = h.pump();
-        h.miss_all(&effects);
-        let effects = h.pump();
-        assert_eq!(
-            fetches(&effects).len(),
-            4,
-            "the whole window is filled directly"
-        );
-        assert!(selects(&effects).is_empty());
-        assert!(
-            effects
-                .iter()
-                .all(|e| !matches!(e, Effect::Fetch { sealed: s, .. } if *s != sealed))
-        );
-    }
 }
 
 /// The fill restart number and its backoff, from the fetch for page 0.
@@ -320,7 +261,7 @@ fn local_pressure_retries_without_the_page_limit() {
             id,
             result: Err(error),
         });
-        assert_eq!(h.kinds(), [SlotKind::Missing { select: false }]);
+        assert_eq!(h.kinds(), [SlotKind::Missing]);
     }
     // `Unavailable` keeps its own full allowance after local pressure.
     for _ in 0..PAGE_RETRIES {
@@ -329,7 +270,7 @@ fn local_pressure_retries_without_the_page_limit() {
             id,
             result: Err(Error::Unavailable),
         });
-        assert_eq!(h.kinds(), [SlotKind::Missing { select: false }]);
+        assert_eq!(h.kinds(), [SlotKind::Missing]);
     }
     let (id, _) = retry_of(&h.pump()).expect("restarted");
     h.on(Input::Fetched {
@@ -390,10 +331,7 @@ fn sealed_fills_share_the_retry_policy_and_other_errors_are_final() {
         id: f[1].1,
         result: Err(Error::CorruptRecord),
     });
-    assert_eq!(
-        h.kinds(),
-        [SlotKind::Missing { select: false }, SlotKind::Failed]
-    );
+    assert_eq!(h.kinds(), [SlotKind::Missing, SlotKind::Failed]);
     // An ended scope does not retry.
     let effects = h.pump();
     let f = fetches(&effects);
@@ -415,20 +353,17 @@ fn an_error_reaches_the_client_only_at_the_head() {
     h.miss_all(&effects);
     let effects = h.pump();
     let f = fetches(&effects);
-    let (_, selection) = selects(&effects)[0].clone();
     // Page 1 fails while page 0 is still being fetched.
     h.on(Input::Fetched {
         id: f[1].1,
         result: Err(Error::CorruptRecord),
     });
     assert_eq!(h.next().0, Next::Wait);
-    // Admission stops at the failure: the selection's pages do not come back as new work.
-    h.on(Input::Selected {
-        id: selects(&effects)[0].0,
-        ok: false,
-        started: true,
+    // Admission stops at the failure: later pages that fail are not refetched.
+    h.on(Input::Fetched {
+        id: f[2].1,
+        result: Err(Error::Overloaded),
     });
-    assert!(selection.iter().all(|p| *p > 1));
     assert!(h.pump().is_empty());
     h.on(Input::Fetched {
         id: f[0].1,
@@ -439,63 +374,6 @@ fn an_error_reaches_the_client_only_at_the_head() {
     assert_eq!(next, Next::Fail(Error::CorruptRecord));
     // Terminal: it stays failed.
     assert_eq!(h.next().0, Next::Fail(Error::CorruptRecord));
-}
-
-#[test]
-fn selection_outcomes_decide_how_pages_are_filled_again() {
-    for (ok, started, select) in [
-        (true, true, true),
-        (false, true, false),
-        (true, false, false),
-    ] {
-        let mut h = Harness::new(config(4, 4));
-        let effects = h.pump();
-        h.miss_all(&effects);
-        let effects = h.pump();
-        let (id, _) = selects(&effects)[0].clone();
-        h.on(Input::Selected { id, ok, started });
-        assert_eq!(
-            h.kinds()[2..],
-            [SlotKind::Missing { select }, SlotKind::Missing { select }]
-        );
-    }
-}
-
-#[test]
-fn offered_pages_fill_wanted_slots_and_extras_are_discarded() {
-    let mut h = Harness::new(config(4, 4));
-    let effects = h.pump();
-    h.miss_all(&effects);
-    let effects = h.pump();
-    let f = fetches(&effects);
-    let offer = EffectId(1000);
-    assert!(
-        h.on(Input::Offered {
-            page: 3,
-            handle: offer
-        })
-        .is_empty()
-    );
-    assert_eq!(h.kinds()[3], SlotKind::Ready);
-    // Page 0 is being fetched directly: the offer is not taken.
-    let extra = EffectId(1001);
-    assert_eq!(
-        h.on(Input::Offered {
-            page: 0,
-            handle: extra
-        }),
-        [Effect::Discard(extra)]
-    );
-    // Out of the window.
-    let far = EffectId(1002);
-    assert_eq!(
-        h.on(Input::Offered {
-            page: 9,
-            handle: far
-        }),
-        [Effect::Discard(far)]
-    );
-    let _ = f;
 }
 
 #[test]
@@ -512,11 +390,6 @@ fn stale_completions_are_refused() {
         Input::Fetched {
             id: bogus,
             result: Ok(Fetched::Page),
-        },
-        Input::Selected {
-            id: bogus,
-            ok: true,
-            started: true,
         },
     ] {
         assert_eq!(h.window.on(input, true, &mut out), Err(Stale(bogus)));
@@ -638,7 +511,6 @@ fn seeded_reads_deliver_in_order() {
             sealed: rand() % 5 == 0,
             ..config(end, 1 + (rand() % 4) as usize)
         });
-        h.facts.spare = (rand() % 3) as usize;
         let mut outstanding: Vec<Effect> = Vec::new();
         let mut delivered = Vec::new();
         let mut ended = false;
@@ -675,11 +547,6 @@ fn seeded_reads_deliver_in_order() {
                         1 if pick % 7 == 0 => Err(Error::Io),
                         _ => Ok(Fetched::Page),
                     },
-                },
-                Effect::Select { id, .. } => Input::Selected {
-                    id,
-                    ok: pick % 2 == 0,
-                    started: pick % 3 != 0,
                 },
                 Effect::Discard(_) => unreachable!(),
             };

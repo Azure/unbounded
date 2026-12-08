@@ -118,10 +118,7 @@ pub const fn fail_code(error: Error) -> FailCode {
 /// candidate-local and read as `Unavailable`.
 pub const fn response_error(kind: ResponseKind) -> Option<Error> {
     Some(match kind {
-        ResponseKind::Selected
-        | ResponseKind::Page
-        | ResponseKind::Metadata
-        | ResponseKind::Prefetch => return None,
+        ResponseKind::Page | ResponseKind::Metadata | ResponseKind::Prefetch => return None,
         ResponseKind::Miss | ResponseKind::StaleMembership | ResponseKind::Unavailable => {
             Error::Unavailable
         }
@@ -302,7 +299,6 @@ mod tests {
             assert_eq!(response_error(kind), Some(Error::Unavailable));
         }
         for kind in [
-            ResponseKind::Selected,
             ResponseKind::Page,
             ResponseKind::Metadata,
             ResponseKind::Prefetch,

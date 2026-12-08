@@ -498,8 +498,6 @@ pub(crate) struct FlightExpiry {
 /// Operation-local recent facts, not a client outcome or a transport diagnosis.
 /// Resolve and remaining-copy failures are recorded only after fallback ends.
 /// Origin-miss records retain predecessor events, not later copy-miss events.
-/// Standalone subscription attempts and errors returned directly by hedging are
-/// outside coverage. A resolution after hedging marks its missing prior history.
 /// Four recent events travel with each final record; validation can add a second
 /// event for one attempt. No global ring lookup is needed to reconstruct this tail.
 #[derive(Clone, Copy, Debug)]
@@ -517,7 +515,6 @@ pub(crate) enum CandidateSite {
 pub(crate) enum CandidateOperation {
     Page,
     Metadata,
-    Subscribe,
 }
 #[derive(Clone, Copy)]
 pub(crate) enum CandidateOutcome {
@@ -584,8 +581,6 @@ pub(crate) struct CandidateFinal {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum FillAdmissionSite {
     RetainedPlaintext,
-    SelectedCiphertext,
-    SelectedPlaintext,
     LocalPlaintext,
     DiskCiphertext,
     NetworkPlaintext,
@@ -599,7 +594,6 @@ impl FillAdmissionSite {
         matches!(
             self,
             Self::RetainedPlaintext
-                | Self::SelectedPlaintext
                 | Self::LocalPlaintext
                 | Self::NetworkPlaintext
                 | Self::OriginPlaintext
@@ -771,7 +765,7 @@ impl Failures {
         let snapshot = self.candidates.snapshot();
         writeln!(
             out,
-            "schema_version=1 total={} retained={} overwritten={} capacity=16 coverage=candidate_operation_final operations=resolve,remaining_copy,origin_miss excluded=standalone_subscribe origin_miss_trail=predecessors_only trail_capacity=4 trail_unit=events",
+            "schema_version=1 total={} retained={} overwritten={} capacity=16 coverage=candidate_operation_final operations=resolve,remaining_copy,origin_miss origin_miss_trail=predecessors_only trail_capacity=4 trail_unit=events",
             snapshot.total(),
             snapshot.len(),
             snapshot.total().saturating_sub(snapshot.len() as u64)

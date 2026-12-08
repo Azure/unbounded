@@ -194,7 +194,6 @@ pub fn exchange_evidence(
 pub enum Outcome {
     Page,
     Metadata,
-    Selected,
     NotFound,
     /// Per-page results of a `prefetch` operation.
     Prefetch,
@@ -207,7 +206,6 @@ impl Outcome {
         match value {
             "page" => Self::Page,
             "metadata" => Self::Metadata,
-            "selected" => Self::Selected,
             "not-found" => Self::NotFound,
             "prefetch" => Self::Prefetch,
             _ => Self::Other,
@@ -234,37 +232,6 @@ impl Outcome {
 /// `not-found` answers only a fresh acquire for metadata.
 pub fn not_found_ok(operation: &str, mode: &str, selector: &str) -> bool {
     operation == "metadata" && mode == "acquire" && selector == "fresh"
-}
-
-/// A grant is issued for the route's membership.
-pub fn grant_membership_ok(grant: u64, route: u64) -> bool {
-    grant == route
-}
-
-/// A grant names the requester of the exchange as its receiver.
-pub fn grant_receiver_ok<N: PartialEq>(requester: &N, receiver: &N) -> bool {
-    requester == receiver
-}
-
-/// A grant never outlives the signed route and is not already expired.
-pub fn grant_deadline_ok(grant_ms: u64, route_ms: u64, now_ms: u64) -> bool {
-    grant_ms <= route_ms && grant_ms > now_ms
-}
-
-/// A selected page spends exactly one page of the requested page budget.
-pub fn page_budget_ok(granted: u64, requested: u64) -> bool {
-    granted.checked_add(1) == Some(requested)
-}
-
-/// A selected page spends exactly its ciphertext length of the byte budget.
-pub fn byte_budget_ok(granted: u64, ciphertext: u64, requested: u64) -> bool {
-    granted.checked_add(ciphertext) == Some(requested)
-}
-
-/// A granted flight count answers exactly a request that asked for one, and
-/// never exceeds what was asked.
-pub fn flights_ok(granted: Option<u16>, requested: Option<u16>) -> bool {
-    granted.is_some() == requested.is_some() && granted <= requested
 }
 
 #[cfg(test)]
@@ -414,7 +381,7 @@ mod tests {
         for (wire, success) in [
             ("page", true),
             ("metadata", true),
-            ("selected", true),
+            ("selected", false),
             ("not-found", true),
             ("prefetch", true),
             ("held", false),
@@ -429,29 +396,9 @@ mod tests {
         }
         assert!(Outcome::Prefetch.is_prefetch());
         assert!(!Outcome::Page.is_prefetch());
-        assert!(!Outcome::Selected.echoes_operation());
         assert!(not_found_ok("metadata", "acquire", "fresh"));
         assert!(!not_found_ok("page", "acquire", "fresh"));
         assert!(!not_found_ok("metadata", "copy-only", "fresh"));
         assert!(!not_found_ok("metadata", "acquire", "pinned"));
-    }
-
-    #[test]
-    fn grant_arithmetic() {
-        // A grant valid against membership 7, receiver 1, deadline 1000, page
-        // budget 4, byte budget 100, and 3 flights, then each field broken.
-        assert!(grant_membership_ok(7, 7) && !grant_membership_ok(8, 7));
-        assert!(grant_receiver_ok(&1, &1) && !grant_receiver_ok(&1, &2));
-        assert!(grant_deadline_ok(1000, 1000, 999));
-        assert!(!grant_deadline_ok(1000, 1000, 1000), "expired grant");
-        assert!(!grant_deadline_ok(1001, 1000, 0));
-        assert!(page_budget_ok(3, 4) && !page_budget_ok(4, 4));
-        assert!(byte_budget_ok(60, 40, 100) && !byte_budget_ok(61, 40, 100));
-        assert!(flights_ok(Some(2), Some(3)));
-        assert!(!flights_ok(Some(4), Some(3)) && !flights_ok(None, Some(3)));
-        assert!(!page_budget_ok(u64::MAX, 0));
-        assert!(!byte_budget_ok(u64::MAX, 1, 0));
-        assert!(flights_ok(None, None));
-        assert!(!flights_ok(Some(1), None));
     }
 }

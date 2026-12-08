@@ -216,10 +216,6 @@ pub async fn accept(
     peer_wire::accept(io, connection, signatures.inner.clone(), parent).await
 }
 pub enum Operation {
-    Subscribe {
-        subscription: super::subscriptions::Subscription,
-        mode: FetchMode,
-    },
     Page {
         page: PageId,
         mode: FetchMode,
@@ -290,8 +286,7 @@ pub struct PeerRequest {
 }
 /// Unsigned local result. Transport must sign it against the admitted request.
 /// The payload-generic shape and its `kind` live in racer-core.
-pub type PeerResponse =
-    racer_core::read::PeerResponse<CiphertextPage, super::subscriptions::TransferGrant>;
+pub type PeerResponse = racer_core::read::PeerResponse<CiphertextPage>;
 
 /// Owned, unverified wire input/output. The original and all forwarding signatures
 /// travel with the operation, including opaque encrypted origin credentials.
@@ -439,35 +434,6 @@ pub fn request_head(clock: &racer_io::Clock, request: &PeerRequest) -> Result<Me
     push(&mut head, "racer-kind", "request");
     push(&mut head, "content-length", 0);
     let (op_object, mode) = match &request.operation {
-        Operation::Subscribe { subscription, mode } => {
-            version_fields(&mut head, &subscription.version)?;
-            push(&mut head, "racer-operation", "subscribe");
-            push_binary(&mut head, "racer-subscription", &subscription.id);
-            push(
-                &mut head,
-                "racer-subscription-sequence",
-                subscription.sequence,
-            );
-            push(&mut head, "racer-page-budget", subscription.page_budget);
-            push(&mut head, "racer-byte-budget", subscription.byte_budget);
-            // Optional, so the single-flight request stays byte-identical to the
-            // encoding older providers accept. They refuse a request carrying it.
-            if let Some(flights) = subscription.flights {
-                push(&mut head, SUBSCRIPTION_FLIGHTS, flights);
-            }
-            let mut intervals = Vec::new();
-            for interval in subscription.demand.intervals() {
-                intervals.extend_from_slice(&interval.start.to_be_bytes());
-                intervals.extend_from_slice(&interval.end.to_be_bytes());
-            }
-            push_binary(&mut head, "racer-demand", &intervals);
-            if matches!(mode, FetchMode::CopyOnly)
-                && (request.origin.authorization.is_some() || request.origin.metadata.is_some())
-            {
-                return Err(Error::Unauthorized);
-            }
-            (&subscription.version.object, mode)
-        }
         Operation::Page { page, mode } => {
             push(&mut head, "racer-operation", "page");
             version_fields(&mut head, &page.version)?;
@@ -630,23 +596,6 @@ pub fn response_head(
 ) -> Result<MessageHead> {
     let mut head = response_prefix(request_digest, path)?;
     let (outcome, length) = match response {
-        PeerResponse::Selected {
-            metadata: m,
-            ciphertext,
-            grant,
-        } => {
-            if grant.page != ciphertext.envelope().page
-                || ciphertext.bytes().len() != ciphertext.envelope().ciphertext_length as usize
-            {
-                return Err(Error::InvalidRequest);
-            }
-            page_fields(&mut head, m, ciphertext.envelope())?;
-            grant_fields(&mut head, grant)?;
-            (
-                "selected",
-                u64::from(ciphertext.envelope().ciphertext_length),
-            )
-        }
         PeerResponse::Page {
             metadata: m,
             ciphertext,
@@ -737,26 +686,6 @@ fn ciphertext_fields(
     page_fields(head, metadata, envelope)
 }
 
-pub(crate) fn grant_fields(
-    head: &mut MessageHead,
-    grant: &crate::peer::subscriptions::TransferGrant,
-) -> Result<()> {
-    uuid(&grant.receiver.0)?;
-    if grant.membership.0 == 0 {
-        return Err(Error::InvalidRequest);
-    }
-    push_binary(head, "racer-subscription", &grant.subscription_id);
-    push(head, "racer-subscription-sequence", grant.sequence);
-    push(head, "racer-grant-membership", grant.membership.0);
-    push(head, "racer-grant-receiver", &grant.receiver.0);
-    push(head, "racer-grant-deadline", grant.deadline);
-    push(head, "racer-page-budget", grant.remaining_page_budget);
-    push(head, "racer-byte-budget", grant.remaining_byte_budget);
-    if let Some(flights) = grant.flights {
-        push(head, SUBSCRIPTION_FLIGHTS, flights);
-    }
-    Ok(())
-}
 fn page_fields(
     head: &mut MessageHead,
     m: &ObjectMetadata,
@@ -894,58 +823,6 @@ fn version(head: &MessageHead) -> Result<ObjectVersion> {
         etag: etag(head)?,
     })
 }
-pub(crate) fn demand(head: &MessageHead) -> Result<racer_core::subscriptions::Demand> {
-    use flow_control::subscriptions::Interval;
-    use racer_core::subscriptions::Demand;
-    use racer_core::subscriptions::MAX_DEMAND_INTERVALS;
-    let encoded = bytes(head, "racer-demand")?;
-    if encoded.len() % 16 != 0 || encoded.len() / 16 > MAX_DEMAND_INTERVALS {
-        return Err(Error::InvalidRequest);
-    }
-    Demand::new(
-        encoded
-            .chunks_exact(16)
-            .map(|chunk| Interval {
-                start: u64::from_be_bytes(chunk[..8].try_into().unwrap()),
-                end: u64::from_be_bytes(chunk[8..].try_into().unwrap()),
-            })
-            .collect(),
-    )
-    .ok_or(Error::InvalidRequest)
-}
-pub(crate) fn grant(head: &MessageHead) -> Result<super::subscriptions::TransferGrant> {
-    Ok(super::subscriptions::TransferGrant {
-        subscription_id: array(head, "racer-subscription")?,
-        sequence: number(head, "racer-subscription-sequence")?,
-        page: PageId {
-            version: version(head)?,
-            number: PageNumber(number(head, "racer-page")?),
-        },
-        membership: MembershipVersion(number(head, "racer-grant-membership")?),
-        receiver: node_field(head, "racer-grant-receiver")?,
-        deadline: number(head, "racer-grant-deadline")?,
-        remaining_page_budget: number(head, "racer-page-budget")?
-            .try_into()
-            .map_err(|_| Error::InvalidRequest)?,
-        remaining_byte_budget: number(head, "racer-byte-budget")?,
-        flights: subscription_flights(head)?,
-    })
-}
-
-/// Header carrying `Subscription::flights` and `TransferGrant::flights`.
-pub(crate) const SUBSCRIPTION_FLIGHTS: &str = "racer-subscription-flights";
-
-/// Decode the optional flight count, refusing zero and values above the cap.
-pub(crate) fn subscription_flights(head: &MessageHead) -> Result<Option<u16>> {
-    use super::subscriptions::MAX_SUBSCRIPTION_FLIGHTS;
-    if head.unique(SUBSCRIPTION_FLIGHTS)?.is_none() {
-        return Ok(None);
-    }
-    match u16::try_from(number(head, SUBSCRIPTION_FLIGHTS)?) {
-        Ok(flights) if (1..=MAX_SUBSCRIPTION_FLIGHTS).contains(&flights) => Ok(Some(flights)),
-        _ => Err(Error::InvalidRequest),
-    }
-}
 fn metadata(head: &MessageHead) -> Result<ObjectMetadata> {
     let content_type = match head.unique("racer-metadata-version")? {
         Some(b"1") => head
@@ -1062,20 +939,6 @@ impl SecurityCodec {
             length.checked_add(512).ok_or(Error::InvalidRequest)?,
         )?;
         let operation = match field(head, "racer-operation")?.as_str() {
-            "subscribe" => Operation::Subscribe {
-                subscription: super::subscriptions::Subscription {
-                    id: array(head, "racer-subscription")?,
-                    version: version(head)?,
-                    demand: demand(head)?,
-                    sequence: number(head, "racer-subscription-sequence")?,
-                    page_budget: number(head, "racer-page-budget")?
-                        .try_into()
-                        .map_err(|_| Error::InvalidRequest)?,
-                    byte_budget: number(head, "racer-byte-budget")?,
-                    flights: subscription_flights(head)?,
-                },
-                mode,
-            },
             "page" => Operation::Page {
                 page: PageId {
                     version: version(head)?,
@@ -1188,7 +1051,7 @@ impl SecurityCodec {
         let head = &authentication.original.head;
         let outcome = field(head, "racer-outcome")?;
         let response = match outcome.as_str() {
-            "page" | "selected" => {
+            "page" => {
                 let (metadata, envelope) = page_descriptor(head)?;
                 if body.len() != envelope.ciphertext_length as usize {
                     return Err(Error::InvalidRequest);
@@ -1219,17 +1082,9 @@ impl SecurityCodec {
                         self.buffers.aligned_ciphertext_page(buffer, envelope)?
                     }
                 };
-                if outcome == "selected" {
-                    PeerResponse::Selected {
-                        metadata,
-                        ciphertext,
-                        grant: grant(head)?,
-                    }
-                } else {
-                    PeerResponse::Page {
-                        metadata,
-                        ciphertext,
-                    }
+                PeerResponse::Page {
+                    metadata,
+                    ciphertext,
                 }
             }
             outcome => {
@@ -1344,17 +1199,6 @@ pub(crate) mod tests {
                 vec![9; 19],
             )
             .unwrap();
-        let grant = super::super::subscriptions::TransferGrant {
-            subscription_id: [0; 16],
-            sequence: 2,
-            page: envelope.page.clone(),
-            membership: MembershipVersion(1),
-            receiver: NodeId("00000000-0000-4000-8000-000000000002".into()),
-            deadline: 7,
-            remaining_page_budget: 4,
-            remaining_byte_budget: 80,
-            flights: None,
-        };
         let prefix = vec![
             ("racer-kind", "response"),
             (
@@ -1382,35 +1226,13 @@ pub(crate) mod tests {
             ("racer-ciphertext-length", "19"),
             ("content-range", "bytes 0-2/3"),
         ];
-        let grant_fields = [
-            ("racer-subscription", "AAAAAAAAAAAAAAAAAAAAAA=="),
-            ("racer-subscription-sequence", "2"),
-            ("racer-grant-membership", "1"),
-            (
-                "racer-grant-receiver",
-                "00000000-0000-4000-8000-000000000002",
-            ),
-            ("racer-grant-deadline", "7"),
-            ("racer-page-budget", "4"),
-            ("racer-byte-budget", "80"),
-        ];
-        for outcome in ["page", "selected"] {
+        for outcome in ["page"] {
             let mut expected = prefix.clone();
-            let response = match outcome {
-                "page" => PeerResponse::Page {
-                    metadata: metadata.clone(),
-                    ciphertext: page.clone(),
-                },
-                _ => PeerResponse::Selected {
-                    metadata: metadata.clone(),
-                    ciphertext: page.clone(),
-                    grant: grant.clone(),
-                },
+            let response = PeerResponse::Page {
+                metadata: metadata.clone(),
+                ciphertext: page.clone(),
             };
             expected.extend(page_fields);
-            if outcome == "selected" {
-                expected.extend(grant_fields);
-            }
             expected.push(("racer-outcome", outcome));
             expected.push(("content-length", "19"));
             let head = response_head(&response, &[0; 32], &[]).unwrap();
@@ -2624,26 +2446,6 @@ pub(crate) mod tests {
             assert_eq!(encode_deadline(&env.ctx.clock, decoded).unwrap(), encoded);
             assert!(decoded.0 <= deadline.0);
             const { assert!(MAX_SIGNED_HEAD <= MAX_HEAD) };
-        }
-    }
-
-    #[test]
-    fn subscription_flights_are_optional_and_bounded() {
-        let head = |value: Option<&str>| {
-            let mut head = MessageHead {
-                start: StartLine::Response { status: 200 },
-                headers: Vec::new(),
-            };
-            if let Some(value) = value {
-                push(&mut head, SUBSCRIPTION_FLIGHTS, value);
-            }
-            head
-        };
-        assert_eq!(subscription_flights(&head(None)).unwrap(), None);
-        assert_eq!(subscription_flights(&head(Some("1"))).unwrap(), Some(1));
-        assert_eq!(subscription_flights(&head(Some("64"))).unwrap(), Some(64));
-        for bad in ["0", "65", "70000", "01", "x"] {
-            assert!(subscription_flights(&head(Some(bad))).is_err(), "{bad}");
         }
     }
 }

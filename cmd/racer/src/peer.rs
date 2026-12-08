@@ -26,7 +26,6 @@ use std::time::Instant;
 pub mod forwarding;
 pub mod protocol;
 pub mod server;
-pub mod subscriptions;
 pub mod transport;
 
 const STAGES: [(Event, Event); 4] = [
@@ -284,14 +283,6 @@ pub(crate) fn rail_hint(operation: &protocol::Operation) -> Option<crate::model:
             ..
         } => None,
         protocol::Operation::Page { page, .. } => Some(page.clone()),
-        protocol::Operation::Subscribe { subscription, .. } => subscription
-            .demand
-            .intervals()
-            .first()
-            .map(|interval| crate::model::PageId {
-                version: subscription.version.clone(),
-                number: crate::model::PageNumber(interval.start),
-            }),
         _ => None,
     }
 }

@@ -59,7 +59,6 @@ pub struct PeerServer {
         crate::telemetry::Samples,
         Rc<crate::security::PageCrypto>,
     )>,
-    subscriptions: std::sync::Arc<super::subscriptions::Subscriptions>,
     placement: crate::topology::Placement,
     accept: AcceptMode,
     io: Rc<crate::http::HttpIo>,
@@ -165,9 +164,7 @@ impl PeerServer {
     ) -> Option<crate::telemetry::Ticket> {
         let (pair, samples, crypto) = self.send_tag.as_ref()?;
         let ciphertext = match &response.response {
-            PeerResponse::Page { ciphertext, .. } | PeerResponse::Selected { ciphertext, .. } => {
-                ciphertext
-            }
+            PeerResponse::Page { ciphertext, .. } => ciphertext,
             _ => return None,
         };
         ciphertext.provenance?;
@@ -231,9 +228,6 @@ impl PeerServer {
             network,
             wire,
             signatures,
-            std::sync::Arc::new(
-                super::subscriptions::Subscriptions::new(Default::default()).unwrap(),
-            ),
             transfers,
             Settings {
                 tcp_nodelay: false,
@@ -242,12 +236,6 @@ impl PeerServer {
             },
             Rc::new(crate::drivers::DriverQueue::new(1024)),
         )
-    }
-    #[cfg(test)]
-    pub(crate) fn subscription_owner(
-        &self,
-    ) -> &std::sync::Arc<super::subscriptions::Subscriptions> {
-        &self.subscriptions
     }
     #[cfg(test)]
     pub(crate) fn transport_io(&self) -> &Rc<crate::http::HttpIo> {
@@ -334,14 +322,12 @@ impl PeerServer {
         network: Rc<PeerNetwork>,
         wire: Rc<super::protocol::SecurityCodec>,
         signatures: Rc<crate::peer::protocol::Signatures>,
-        subscriptions: std::sync::Arc<super::subscriptions::Subscriptions>,
         transfers: Rc<super::transport::Transfers>,
         settings: Settings,
         drivers: std::rc::Rc<crate::drivers::DriverQueue>,
     ) -> Self {
         Self {
             drivers,
-            subscriptions,
             metrics: crate::telemetry::Metrics::default(),
             tcp_nodelay: settings.tcp_nodelay,
             send_tag: None,
@@ -653,9 +639,7 @@ impl PeerServer {
         scope: &RequestScope,
     ) -> crate::error::Result<crate::http::ConnectionLease> {
         let body = match &response.response {
-            PeerResponse::Page { ciphertext, .. } | PeerResponse::Selected { ciphertext, .. } => {
-                ciphertext.bytes()
-            }
+            PeerResponse::Page { ciphertext, .. } => ciphertext.bytes(),
             _ => &[],
         };
         let head = super::protocol::encode_envelope(&response.authentication, true, body.len())?;
@@ -665,8 +649,7 @@ impl PeerServer {
         let mut connection = sent.connection;
         if !body.is_empty() {
             let ciphertext = match &response.response {
-                PeerResponse::Page { ciphertext, .. }
-                | PeerResponse::Selected { ciphertext, .. } => ciphertext,
+                PeerResponse::Page { ciphertext, .. } => ciphertext,
                 _ => return Err(Error::InvalidRequest),
             };
             let sent = self
@@ -782,7 +765,7 @@ impl PeerServer {
                     };
                 }
             };
-            let result = self.serve_selected(request, membership, &scope).await;
+            let result = self.local.serve_peer(request, membership, &scope).await;
             let result = self.admission.policy().observer().result(
                 crate::telemetry::Stage::PeerLocal,
                 &scope,
@@ -797,112 +780,6 @@ impl PeerServer {
             };
             scope.check()?;
             self.forwarding.sign_response(&binding, response)
-        })
-    }
-    fn serve_selected<'a>(
-        &'a self,
-        request: VerifiedRequest,
-        membership: std::sync::Arc<crate::topology::Membership>,
-        scope: &'a RequestScope,
-    ) -> Operation<'a, PeerResponse> {
-        Box::pin(async move {
-            use super::subscriptions::Selection;
-            use crate::peer::protocol::encode_deadline;
-            use crate::peer::protocol::millis;
-            let super::protocol::Operation::Subscribe { subscription, mode } =
-                &request.request().operation
-            else {
-                return self.local.serve_peer(request, membership, scope).await;
-            };
-            membership.member(request.origin().node())?;
-            let local = &self.network.local;
-            let selection = if matches!(mode, super::protocol::FetchMode::CopyOnly) {
-                self.subscriptions.schedule(
-                    subscription.clone(),
-                    membership.version,
-                    request.origin().node().clone(),
-                    encode_deadline(scope.clock(), scope.deadline)?,
-                    millis(scope.clock().wall_now())?,
-                )?
-            } else {
-                self.subscriptions
-                    .schedule_scoped(
-                        subscription.clone(),
-                        membership.clone(),
-                        request.origin().node().clone(),
-                        local,
-                        &self.placement,
-                        scope,
-                    )
-                    .await?
-            };
-            let (mut work, mut waiter) = match selection {
-                Selection::Leader { work, waiter } => (Some(work), waiter),
-                Selection::Follower(waiter) => (None, waiter),
-            };
-            let mut request = Some(request);
-            let cancellation = scope.cancellation.subscribe()?;
-            loop {
-                if let Some(owner) = work.take() {
-                    let selected = request
-                        .take()
-                        .ok_or(Error::StaleFlight)?
-                        .select_page(owner.page().clone())?;
-                    match self
-                        .local
-                        .serve_peer(selected, membership.clone(), scope)
-                        .await
-                    {
-                        Ok(PeerResponse::Page {
-                            metadata,
-                            ciphertext,
-                        }) => {
-                            owner.complete(
-                                crate::memory::CiphertextCopy {
-                                    metadata,
-                                    ciphertext,
-                                },
-                                millis(scope.clock().wall_now())?,
-                            )?;
-                        }
-                        Ok(other) => {
-                            owner.fail(match other {
-                                PeerResponse::OriginRejected => Error::OriginRejected,
-                                PeerResponse::OriginForbidden => Error::OriginForbidden,
-                                _ => Error::Unavailable,
-                            });
-                            return Ok(other);
-                        }
-                        Err(error) => {
-                            owner.fail(error);
-                            return Err(error);
-                        }
-                    }
-                }
-                let completion = std::future::poll_fn(|cx| {
-                    cancellation.register(cx.waker());
-                    if let Err(error) = scope.check() {
-                        return std::task::Poll::Ready(Err(error));
-                    }
-                    let now = match millis(scope.clock().wall_now()) {
-                        Ok(now) => now,
-                        Err(error) => return std::task::Poll::Ready(Err(error)),
-                    };
-                    if let Some(promoted) = waiter.take_work(now) {
-                        work = Some(promoted);
-                        return std::task::Poll::Ready(Ok(None));
-                    }
-                    waiter.poll_result(cx, now).map(|result| result.map(Some))
-                })
-                .await?;
-                if let Some(completion) = completion {
-                    return Ok(PeerResponse::Selected {
-                        metadata: completion.metadata,
-                        ciphertext: completion.ciphertext,
-                        grant: completion.grant,
-                    });
-                }
-            }
         })
     }
 }
