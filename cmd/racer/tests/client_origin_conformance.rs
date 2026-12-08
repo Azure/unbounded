@@ -821,7 +821,7 @@ mod sdk {
     // worktree. The Rust client-facing peer scripts data through production HTTP;
     // the origin-facing peer invokes the built production SDK server.
     #[test]
-    #[ignore = "set RACER_SDK_ROOT to the Go repository and run --ignored sdk_client"]
+    #[ignore = "needs Go; run make racer-sdk-conformance"]
     fn sdk_client_to_rust_http_and_request_parser_over_uds() {
         let root =
             PathBuf::from(std::env::var_os("RACER_SDK_ROOT").expect("RACER_SDK_ROOT required"));
