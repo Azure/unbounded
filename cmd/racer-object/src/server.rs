@@ -13,8 +13,8 @@ use crate::object::{
     AZURE_VERSION, Api, Condition, Failure, Identity, RangeSpec, Selection, azure_version,
     bucket_key, identity, parse_condition, parse_range, s3_version, split_target, supported_header,
 };
-use crate::racer::{Client, Frame, Meta, Scratch, Subscription};
-use crate::splice::{ClientWatch, Pipe, forward, send_more};
+use crate::racer::{Body, Client, Meta, Scratch};
+use crate::splice::{ClientWatch, Pipe, forward, send, send_more};
 use std::io::IoSlice;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -482,10 +482,10 @@ impl Conn {
             && !conditional
             && let Ok(range) = plan.range
         {
-            // Unconditional GET: one subscription, no Stat. Racer resolves
-            // the forwarded range exactly as the sidecar would, and the
-            // result is cross-checked below.
-            let sub = client.subscribe(&plan.id, None, range, &mut self.scratch);
+            // Unconditional GET: one Racer GET, no Stat. Racer resolves the
+            // forwarded range exactly as the sidecar would, and the result is
+            // cross-checked below.
+            let sub = client.get(&plan.id, None, range, &mut self.scratch);
             let Some(sub) = ClientWatch::new(&self.stream, &mut self.rbuf, MAX_REQUEST_HEAD)
                 .guard(sub)
                 .await
@@ -536,7 +536,7 @@ impl Conn {
         }
         // Pin the version Stat selected, with the exact resolved range.
         let range = pinned_range(selection);
-        let sub = client.subscribe(&plan.id, Some(&meta.etag), range, &mut self.scratch);
+        let sub = client.get(&plan.id, Some(&meta.etag), range, &mut self.scratch);
         let Some(sub) = ClientWatch::new(&self.stream, &mut self.rbuf, MAX_REQUEST_HEAD)
             .guard(sub)
             .await
@@ -553,12 +553,12 @@ impl Conn {
             .await
     }
 
-    /// Deliver the subscription payload. Errors returned here happen before
-    /// anything was committed and become error responses; failures after the
-    /// head was sent return `Next::Abort`.
+    /// Deliver the body. Errors returned here happen before anything was
+    /// committed and become error responses; failures after the head was
+    /// sent return `Next::Abort`.
     async fn stream_body(
         &mut self,
-        mut sub: Subscription,
+        mut sub: Body,
         plan: &Plan,
         selection: Selection,
         connection: Connection,
@@ -568,8 +568,8 @@ impl Conn {
         let etag = std::mem::take(&mut sub.meta.etag);
         let length = selection.length;
         if length <= SMALL_BODY {
-            // Small: validate the whole transfer, including completion,
-            // before committing anything, then send head and body together.
+            // Small: read the whole body before committing anything, then
+            // send head and body together.
             self.body.clear();
             self.body.resize(length as usize, 0);
             let read = read_all(&mut sub, &mut self.body);
@@ -592,16 +592,8 @@ impl Conn {
             );
             return Ok(self.write_response(next).await);
         }
-        // Validate the first frame before committing so a broken stream
-        // still gets a proper error status.
-        let first = sub.next_frame();
-        let Some(first) = ClientWatch::new(&self.stream, &mut self.rbuf, MAX_REQUEST_HEAD)
-            .guard(first)
-            .await
-        else {
-            return Ok(Next::Abort);
-        };
-        let first = first?;
+        // Racer sends its head only once the first page is ready, so the
+        // body can be committed now.
         success_head(
             &mut self.out,
             self.shared.api,
@@ -618,15 +610,14 @@ impl Conn {
         if self.pipe.is_none() {
             self.pipe = Pipe::new().ok();
         }
-        let ok = self.forward_pages(&mut sub, first).await;
+        let ok = self.forward_body(&mut sub).await;
         sub.recycle(&mut self.scratch);
         Ok(if ok { next } else { Next::Abort })
     }
 
-    async fn forward_pages(&mut self, sub: &mut Subscription, first: Frame) -> bool {
-        forward_pages(
+    async fn forward_body(&mut self, sub: &mut Body) -> bool {
+        forward_body(
             sub,
-            first,
             &mut self.stream,
             &mut self.rbuf,
             self.pipe.as_ref(),
@@ -636,76 +627,43 @@ impl Conn {
     }
 }
 
-/// Forward every page of `sub` to `stream`, withholding the final byte until
-/// Racer confirms completion so truncation is never mistaken for a complete body.
-/// `rbuf` buffers client bytes read while watching for a disconnect.
-async fn forward_pages(
-    sub: &mut Subscription,
-    first: Frame,
+/// Forward the rest of `sub` to `stream`. Racer sends only authenticated
+/// bytes and closes short of the length on failure, which aborts the client
+/// connection short of its Content-Length. `rbuf` buffers client bytes read
+/// while watching for a disconnect.
+async fn forward_body(
+    sub: &mut Body,
     stream: &mut TcpStream,
     rbuf: &mut Vec<u8>,
     pipe: Option<&Pipe>,
     body: &mut Vec<u8>,
 ) -> bool {
-    // One watch for the whole body: after a half-close it stays off.
-    let out = stream;
-    let stream = &*out;
+    let stream = &*stream;
     let mut watch = ClientWatch::new(stream, rbuf, MAX_REQUEST_HEAD);
-    let mut pending = Some(first);
-    loop {
-        let frame = match pending.take() {
-            Some(frame) => frame,
-            None => match watch.guard(sub.next_frame()).await {
-                Some(Ok(frame)) => frame,
-                _ => return false,
-            },
-        };
-        let last = sub.last_page();
-        let mut remaining = u64::from(frame.length) - u64::from(last);
-        // Bytes that arrived with the frame header are written from
-        // userspace; the rest is spliced.
-        if sub.buffered() > 0 && remaining > 0 {
-            let chunk = sub.take_buffered(remaining as usize);
-            remaining -= chunk.len() as u64;
-            if write_all_more(stream, chunk).await.is_err() {
-                return false;
-            }
-        }
-        if remaining > 0 {
-            let ok = match pipe {
-                Some(pipe) => forward(&sub.stream, pipe, stream, remaining, true, &mut watch)
-                    .await
-                    .is_ok(),
-                None => copy(sub, stream, remaining, body, &mut watch).await,
-            };
-            if !ok {
-                return false;
-            }
-        }
-        if !last {
-            if !matches!(watch.guard(sub.credit(&frame)).await, Some(Ok(()))) {
-                return false;
-            }
-            continue;
-        }
-        let mut final_byte = [0u8; 1];
-        if !matches!(
-            watch.guard(sub.read_exact(&mut final_byte)).await,
-            Some(Ok(()))
-        ) {
+    // Bytes that arrived with the response head are written from userspace;
+    // the rest is spliced.
+    if sub.buffered() > 0 {
+        let more = sub.remaining() > sub.buffered() as u64;
+        let chunk = sub.take_buffered(usize::MAX);
+        if send(stream, chunk, more).await.is_err() {
             return false;
         }
-        // Racer may wait for the final credit before completing, or
-        // complete without reading it; a 12-byte write never blocks on
-        // an open socket, so sending it first cannot deadlock.
-        let done = async {
-            sub.credit(&frame).await?;
-            sub.complete().await
-        };
-        if !matches!(watch.guard(done).await, Some(Ok(()))) {
-            return false;
+    }
+    let remaining = sub.remaining();
+    if remaining == 0 {
+        return true;
+    }
+    match pipe {
+        Some(pipe) => {
+            let ok = forward(&sub.stream, pipe, stream, remaining, false, &mut watch)
+                .await
+                .is_ok();
+            if ok {
+                sub.consumed(remaining);
+            }
+            ok
         }
-        return out.write_all(&final_byte).await.is_ok();
+        None => copy(sub, stream, remaining, body, &mut watch).await,
     }
 }
 
@@ -840,7 +798,7 @@ pub(crate) fn not_modified_head(
     h.finish(connection);
 }
 
-/// Cross-check an unconditional subscription: Racer must have selected
+/// Cross-check an unconditional GET: Racer must have selected
 /// exactly what the sidecar resolves for the forwarded range.
 fn unpinned_selection(
     range: RangeSpec,
@@ -864,7 +822,7 @@ fn pinned_range(selection: Selection) -> RangeSpec {
     }
 }
 
-/// Cross-check a pinned subscription against the Stat that chose the pin.
+/// Cross-check a pinned GET against the Stat that chose the pin.
 fn check_pinned(
     stat: &Meta,
     sub: &Meta,
@@ -939,14 +897,9 @@ fn plan(api: Api, req: &httparse::Request<'_, '_>, head: bool) -> Result<Plan, F
     })
 }
 
-/// Write without pushing a partial segment: more payload follows.
-async fn write_all_more(stream: &TcpStream, data: &[u8]) -> std::io::Result<()> {
-    send_more(stream, data).await
-}
-
 /// Userspace fallback when no pipe could be created.
 async fn copy(
-    sub: &mut Subscription,
+    sub: &mut Body,
     dst: &TcpStream,
     mut len: u64,
     buf: &mut Vec<u8>,
@@ -958,35 +911,20 @@ async fn copy(
         let Some(Ok(n)) = watch.guard(sub.read_some(&mut buf[..want])).await else {
             return false;
         };
-        if send_more(dst, &buf[..n]).await.is_err() {
+        len -= n as u64;
+        if send(dst, &buf[..n], len > 0).await.is_err() {
             return false;
         }
-        len -= n as u64;
     }
     true
 }
 
-/// Read a whole (small) selection into `out`, which has the exact length,
-/// and validate completion.
-async fn read_all(sub: &mut Subscription, out: &mut [u8]) -> Result<(), Failure> {
-    let mut at = 0usize;
-    loop {
-        let frame = sub.next_frame().await?;
-        if frame.kind != 1 {
-            // Completion: only valid once every byte arrived (checked by the
-            // sequence), which here means the selection was empty.
-            return Ok(());
-        }
-        let len = frame.length as usize;
-        let page = out.get_mut(at..at + len).ok_or(Failure::BadGateway)?;
-        sub.read_exact(page).await?;
-        at += len;
-        if sub.last_page() {
-            sub.credit(&frame).await?;
-            return sub.complete().await;
-        }
-        sub.credit(&frame).await?;
+/// Read a whole (small) body into `out`, which has the exact length.
+async fn read_all(sub: &mut Body, out: &mut [u8]) -> Result<(), Failure> {
+    if out.len() as u64 != sub.remaining() {
+        return Err(Failure::BadGateway);
     }
+    sub.read_exact(out).await
 }
 
 /// Request-derived decisions.
@@ -1316,7 +1254,7 @@ mod tests {
     }
 
     #[test]
-    fn subscription_cross_checks() {
+    fn get_cross_checks() {
         // Unconditional reads trust Racer only when it agrees with the
         // sidecar's own resolution.
         assert_eq!(
@@ -1374,52 +1312,21 @@ mod tests {
     }
 }
 
-/// Function-level tests for `forward_pages`: the test plays Racer on one end
-/// of a Unix socket pair, writing raw frame bytes inline, and plays the
-/// client on a loopback TCP connection.
+/// Function-level tests for `forward_body`: the test plays Racer on one end
+/// of a Unix socket pair, writing raw body bytes, and plays the client on a
+/// loopback TCP connection.
 #[cfg(test)]
-mod page_tests {
+mod body_tests {
     use super::*;
-    use crate::racer::{FRAME_SIZE, PAGE_SIZE};
     use tokio::net::{TcpSocket, UnixStream};
     use tokio::task::JoinHandle;
 
-    const PAGE: u8 = 1;
-    const COMPLETE: u8 = 2;
-
-    fn frame(kind: u8, number: u64, offset: u64, length: u32) -> [u8; FRAME_SIZE] {
-        let mut b = [0; FRAME_SIZE];
-        b[0] = kind;
-        b[1..9].copy_from_slice(&number.to_be_bytes());
-        b[9..17].copy_from_slice(&offset.to_be_bytes());
-        b[17..].copy_from_slice(&length.to_be_bytes());
-        b
-    }
-
-    fn credit(number: u64, length: u32) -> [u8; 12] {
-        let mut b = [0; 12];
-        b[..8].copy_from_slice(&number.to_be_bytes());
-        b[8..].copy_from_slice(&length.to_be_bytes());
-        b
-    }
+    const PAGE_SIZE: u64 = 16 << 20;
 
     /// Object bytes at absolute offsets `[first, end)`; a prime modulus keeps
     /// the pattern from lining up with page or pipe sizes.
     fn object(first: u64, end: u64) -> Vec<u8> {
         (first..end).map(|i| (i % 251) as u8).collect()
-    }
-
-    /// The page frames covering `[first, end)`.
-    fn pages(first: u64, end: u64) -> Vec<(u64, u64, u32)> {
-        let mut out = Vec::new();
-        let mut at = first;
-        while at < end {
-            let number = at / PAGE_SIZE;
-            let stop = end.min((number + 1) * PAGE_SIZE);
-            out.push((number, at, (stop - at) as u32));
-            at = stop;
-        }
-        out
     }
 
     /// Server and client ends of a loopback TCP connection. `rcvbuf` shrinks
@@ -1457,105 +1364,51 @@ mod page_tests {
         })
     }
 
-    /// How Racer misbehaves, if at all.
-    #[derive(Clone, Copy)]
-    enum Fault {
-        None,
-        /// Close after this many payload bytes of the last page.
-        Truncate(usize),
-        /// Close after the payload without a completion frame.
-        NoCompletion,
-        /// Send this completion frame instead of the right one.
-        Completion([u8; FRAME_SIZE]),
-        /// Send this header instead of the second page's.
-        SecondFrame([u8; FRAME_SIZE]),
-    }
-
-    /// Play Racer for `[first, end)`: frame headers and payload, collecting
-    /// the credits received. The first page's header (and, if `split`, the
-    /// first 1000 payload bytes) are assumed already buffered by the caller.
+    /// Play Racer for `[first, end)`: send the body after the `buffered`
+    /// prefix the caller already holds, cut to `keep` bytes in total if set,
+    /// followed by `extra` bytes.
     fn racer(
         mut racer: UnixStream,
         first: u64,
         end: u64,
-        split: bool,
-        fault: Fault,
-    ) -> JoinHandle<Vec<[u8; 12]>> {
+        buffered: usize,
+        keep: Option<usize>,
+        extra: &'static [u8],
+    ) -> JoinHandle<()> {
         tokio::spawn(async move {
-            let pages = pages(first, end);
-            let mut credits = Vec::new();
-            for (i, &(number, offset, length)) in pages.iter().enumerate() {
-                let last = i + 1 == pages.len();
-                let mut data = object(offset, offset + u64::from(length));
-                if i == 0 {
-                    if split {
-                        data.drain(..1000);
-                    }
-                } else {
-                    let header = match fault {
-                        Fault::SecondFrame(h) if i == 1 => h,
-                        _ => frame(PAGE, number, offset, length),
-                    };
-                    if racer.write_all(&header).await.is_err() {
-                        return credits;
-                    }
-                }
-                if let (true, Fault::Truncate(keep)) = (last, fault) {
-                    let keep = keep - if i == 0 && split { 1000 } else { 0 };
-                    let _ = racer.write_all(&data[..keep]).await;
-                    return credits;
-                }
-                if racer.write_all(&data).await.is_err() {
-                    return credits;
-                }
-                let mut c = [0u8; 12];
-                if racer.read_exact(&mut c).await.is_err() {
-                    return credits;
-                }
-                credits.push(c);
+            let data = object(first, end);
+            let stop = keep.unwrap_or(data.len());
+            if racer.write_all(&data[buffered..stop]).await.is_err() {
+                return;
             }
-            let completion = match fault {
-                Fault::NoCompletion => return credits,
-                Fault::Completion(f) => f,
-                _ => frame(COMPLETE, pages.len() as u64, end - first, 0),
-            };
-            let _ = racer.write_all(&completion).await;
-            credits
+            let _ = racer.write_all(extra).await;
         })
     }
 
     struct Outcome {
         ok: bool,
         got: Vec<u8>,
-        credits: Vec<[u8; 12]>,
     }
 
-    /// Drive `forward_pages` over `[first, end)` the way `stream_body` does:
-    /// validate the first frame, then forward.
+    /// Drive `forward_body` over `[first, end)` the way `stream_body` does.
     async fn run(
         first: u64,
         end: u64,
         use_pipe: bool,
-        split: bool,
-        fault: Fault,
+        buffered: usize,
+        keep: Option<usize>,
         rcvbuf: Option<u32>,
     ) -> Outcome {
         let (ours, theirs) = UnixStream::pair().unwrap();
-        let (number, offset, length) = pages(first, end)[0];
-        let mut buffered = frame(PAGE, number, offset, length).to_vec();
-        if split {
-            buffered.extend_from_slice(&object(first, first + 1000));
-        }
-        let racer = racer(theirs, first, end, split, fault);
-        let mut sub = Subscription::for_test(ours, first, end, buffered);
+        let racer = racer(theirs, first, end, buffered, keep, b"");
+        let prefix = object(first, first + buffered as u64);
+        let mut sub = Body::for_test(ours, first, end, prefix);
         let (mut server, client) = tcp_pair(rcvbuf).await;
         let reader = client_reader(client, rcvbuf.is_some());
         let pipe = use_pipe.then(|| Pipe::new().unwrap());
-        let head = sub.next_frame().await.unwrap();
         let mut body = Vec::new();
-        let ok = forward_pages(
+        let ok = forward_body(
             &mut sub,
-            head,
             &mut server,
             &mut Vec::new(),
             pipe.as_ref(),
@@ -1565,64 +1418,77 @@ mod page_tests {
         drop(server);
         drop(sub);
         let got = reader.await.unwrap();
-        let credits = racer.await.unwrap();
-        Outcome { ok, got, credits }
-    }
-
-    fn expected_credits(first: u64, end: u64) -> Vec<[u8; 12]> {
-        pages(first, end)
-            .into_iter()
-            .map(|(number, _, length)| credit(number, length))
-            .collect()
+        racer.await.unwrap();
+        Outcome { ok, got }
     }
 
     #[tokio::test]
-    async fn forwards_multiple_pages_exactly() {
+    async fn forwards_large_body_exactly() {
         let (first, end) = (0, PAGE_SIZE + 100_000);
         for use_pipe in [true, false] {
-            let out = run(first, end, use_pipe, false, Fault::None, None).await;
+            let out = run(first, end, use_pipe, 0, None, None).await;
             assert!(out.ok, "pipe={use_pipe}");
             assert!(out.got == object(first, end), "pipe={use_pipe}");
-            assert_eq!(out.credits, expected_credits(first, end));
         }
     }
 
     #[tokio::test]
-    async fn forwards_unaligned_range_across_page_boundary() {
-        // Starts mid-page with payload already buffered past the header.
+    async fn forwards_unaligned_range_with_buffered_prefix() {
         let (first, end) = (PAGE_SIZE - 70_000, PAGE_SIZE + 70_001);
         for use_pipe in [true, false] {
-            let out = run(first, end, use_pipe, true, Fault::None, None).await;
+            let out = run(first, end, use_pipe, 1000, None, None).await;
             assert!(out.ok, "pipe={use_pipe}");
             assert!(out.got == object(first, end), "pipe={use_pipe}");
-            assert_eq!(out.credits, expected_credits(first, end));
-            assert_eq!(out.credits[0], credit(0, 70_000));
-            assert_eq!(out.credits[1], credit(1, 70_001));
         }
+        // A body that arrived entirely with the head.
+        let out = run(first, first + 1000, true, 1000, None, None).await;
+        assert!(out.ok);
+        assert!(out.got == object(first, first + 1000));
     }
 
     #[tokio::test]
     async fn forwards_exactly_under_backpressure() {
         let (first, end) = (5, 600_005);
-        let out = run(first, end, true, true, Fault::None, Some(4096)).await;
+        let out = run(first, end, true, 1000, None, Some(4096)).await;
         assert!(out.ok);
         assert!(out.got == object(first, end));
-        assert_eq!(out.credits, expected_credits(first, end));
+    }
+
+    #[tokio::test]
+    async fn never_forwards_bytes_past_the_body() {
+        for use_pipe in [true, false] {
+            let (ours, theirs) = UnixStream::pair().unwrap();
+            let racer = racer(theirs, 0, 300_000, 0, None, b"extra");
+            let mut sub = Body::for_test(ours, 0, 300_000, Vec::new());
+            let (mut server, client) = tcp_pair(None).await;
+            let reader = client_reader(client, false);
+            let pipe = use_pipe.then(|| Pipe::new().unwrap());
+            let ok = forward_body(
+                &mut sub,
+                &mut server,
+                &mut Vec::new(),
+                pipe.as_ref(),
+                &mut Vec::new(),
+            )
+            .await;
+            assert!(ok);
+            drop(server);
+            assert!(reader.await.unwrap() == object(0, 300_000));
+            racer.await.unwrap();
+        }
     }
 
     #[tokio::test]
     async fn fails_when_client_closes() {
         let (ours, theirs) = UnixStream::pair().unwrap();
         let end = 4 << 20;
-        let racer = racer(theirs, 0, end, false, Fault::None);
-        let mut sub = Subscription::for_test(ours, 0, end, frame(PAGE, 0, 0, end as u32).to_vec());
+        let racer = racer(theirs, 0, end, 0, None, b"");
+        let mut sub = Body::for_test(ours, 0, end, Vec::new());
         let (mut server, client) = tcp_pair(None).await;
         drop(client);
         let pipe = Pipe::new().unwrap();
-        let head = sub.next_frame().await.unwrap();
-        let ok = forward_pages(
+        let ok = forward_body(
             &mut sub,
-            head,
             &mut server,
             &mut Vec::new(),
             Some(&pipe),
@@ -1631,8 +1497,7 @@ mod page_tests {
         .await;
         assert!(!ok);
         drop(sub);
-        // Racer never got the page's credit.
-        assert!(racer.await.unwrap().is_empty());
+        racer.await.unwrap();
     }
 
     /// A failed transfer must never deliver the full Content-Length.
@@ -1647,70 +1512,17 @@ mod page_tests {
     }
 
     #[tokio::test]
-    async fn fails_on_truncated_payload() {
+    async fn fails_on_truncated_body() {
         let (first, end) = (0, PAGE_SIZE + 100_000);
-        let last = (end - PAGE_SIZE) as usize;
-        for keep in [0, 1, last / 2, last - 1] {
+        let total = (end - first) as usize;
+        for keep in [0, 1, total / 2, total - 1] {
             for use_pipe in [true, false] {
-                let out = run(first, end, use_pipe, false, Fault::Truncate(keep), None).await;
+                let out = run(first, end, use_pipe, 0, Some(keep), None).await;
                 assert_incomplete(&out, first, end);
-                assert_eq!(out.credits, expected_credits(first, end)[..1]);
+                assert!(out.got.len() <= keep, "pipe={use_pipe}");
             }
         }
-    }
-
-    #[tokio::test]
-    async fn fails_on_truncated_single_page() {
-        let (first, end) = (0, 200_000);
-        for keep in [1000, 150_000, 199_999] {
-            let out = run(first, end, true, true, Fault::Truncate(keep), None).await;
-            assert_incomplete(&out, first, end);
-            assert!(out.credits.is_empty());
-        }
-    }
-
-    #[tokio::test]
-    async fn withholds_final_byte_without_completion() {
-        let (first, end) = (0, PAGE_SIZE + 100_000);
-        let out = run(first, end, true, false, Fault::NoCompletion, None).await;
-        assert_incomplete(&out, first, end);
-        assert_eq!(out.got.len() as u64, end - first - 1);
-        // The final credit is still sent before waiting for completion.
-        assert_eq!(out.credits, expected_credits(first, end));
-    }
-
-    #[tokio::test]
-    async fn withholds_final_byte_on_invalid_completion() {
-        let (first, end) = (0, PAGE_SIZE + 100_000);
-        let bytes = end - first;
-        for bad in [
-            frame(COMPLETE, 1, bytes, 0),
-            frame(COMPLETE, 2, bytes - 1, 0),
-            frame(COMPLETE, 2, bytes, 1),
-            frame(PAGE, 2, bytes, 0),
-            frame(9, 2, bytes, 0),
-        ] {
-            let out = run(first, end, true, false, Fault::Completion(bad), None).await;
-            assert_incomplete(&out, first, end);
-            assert_eq!(out.got.len() as u64, bytes - 1);
-        }
-    }
-
-    #[tokio::test]
-    async fn fails_on_wrong_page_frame() {
-        let (first, end) = (0, PAGE_SIZE + 100_000);
-        let len = 100_000;
-        for bad in [
-            frame(PAGE, 2, PAGE_SIZE, len),
-            frame(PAGE, 0, PAGE_SIZE, len),
-            frame(PAGE, 1, PAGE_SIZE + 1, len),
-            frame(PAGE, 1, PAGE_SIZE, len - 1),
-            frame(COMPLETE, 1, PAGE_SIZE, 0),
-        ] {
-            let out = run(first, end, true, false, Fault::SecondFrame(bad), None).await;
-            assert_incomplete(&out, first, end);
-            // Only the first page was delivered.
-            assert_eq!(out.got.len() as u64, PAGE_SIZE);
-        }
+        let out = run(0, 200_000, true, 1000, Some(150_000), None).await;
+        assert_incomplete(&out, 0, 200_000);
     }
 }

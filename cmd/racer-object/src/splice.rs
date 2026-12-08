@@ -234,20 +234,20 @@ impl<'a> ClientWatch<'a> {
 
 /// Send `data` on `dst`, hinting with MSG_MORE that payload follows so the
 /// head and the first payload bytes share segments.
-pub async fn send_more(dst: &TcpStream, mut data: &[u8]) -> io::Result<()> {
+pub async fn send_more(dst: &TcpStream, data: &[u8]) -> io::Result<()> {
+    send(dst, data, true).await
+}
+
+/// Write all of `data`, with `MSG_MORE` when more payload follows so a
+/// partial segment is not pushed.
+pub async fn send(dst: &TcpStream, mut data: &[u8], more: bool) -> io::Result<()> {
+    let flags = libc::MSG_NOSIGNAL | if more { libc::MSG_MORE } else { 0 };
     let fd = dst.as_raw_fd();
     while !data.is_empty() {
         let sent = dst.try_io(Interest::WRITABLE, || {
             // SAFETY: `data` is a valid readable buffer for its length and
             // `fd` stays open while `dst` is borrowed.
-            let n = unsafe {
-                libc::send(
-                    fd,
-                    data.as_ptr().cast(),
-                    data.len(),
-                    libc::MSG_MORE | libc::MSG_NOSIGNAL,
-                )
-            };
+            let n = unsafe { libc::send(fd, data.as_ptr().cast(), data.len(), flags) };
             if n < 0 {
                 Err(io::Error::last_os_error())
             } else {
