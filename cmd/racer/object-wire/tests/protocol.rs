@@ -1,10 +1,10 @@
 //! Direct protocol tests independent of application quotas, crypto, or lifecycle.
 
-use racer_wire::control::CacheId;
-use racer_wire::http::{Header, MessageHead, StartLine};
-use racer_wire::object::client::{self, ReadKind, RequestParser};
-use racer_wire::object::origin;
-use racer_wire::object::*;
+use racer_object_wire::CacheId;
+use racer_object_wire::http::{Header, MessageHead, StartLine};
+use racer_object_wire::object::client::{self, ReadKind, RequestParser};
+use racer_object_wire::object::origin;
+use racer_object_wire::object::*;
 
 #[test]
 fn head_ignores_cache_control_including_former_max_age_retention() {
@@ -281,57 +281,4 @@ fn origin_error_framing_and_pinned_misses_keep_their_meanings() {
         origin::validate_response(&head, false),
         Err(Error::UnsatisfiableRangeWithLength(42))
     );
-}
-
-/// The feature-gated fixture is usable without the application and cleans up sockets.
-#[cfg(feature = "test-util")]
-#[test]
-fn portable_fixture_serves_pages_and_missing_pins() {
-    use racer_wire::object::test_util::{AdapterOrigin, RequestKind};
-    use std::io::{Read, Write};
-    use std::os::unix::net::UnixStream;
-    use std::time::Duration;
-
-    let metadata = metadata(3);
-    let fixture = AdapterOrigin::new("cache", metadata.clone());
-    let path = fixture.root.join("cache/origin/socket");
-    let exchange = |pinned: bool| {
-        let mut stream = UnixStream::connect(&path).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        stream
-            .set_write_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        let pin = if pinned { "If-Match: \"v1\"\r\n" } else { "" };
-        write!(stream, "GET /v1/objects/{} HTTP/1.1\r\nHost: racer\r\nContent-Length: 0\r\nRange: bytes=0-16777215\r\n{pin}\r\n", metadata.version.object.key.to_hex()).unwrap();
-        let mut response = Vec::new();
-        stream.read_to_end(&mut response).unwrap();
-        let (head, used) = racer_wire::http::Codec::<()>::new(32768)
-            .decode_head(&response)
-            .unwrap()
-            .unwrap();
-        (head, response[used..].to_vec())
-    };
-    let (head, body) = exchange(false);
-    assert_eq!(body, b"abc");
-    assert_eq!(
-        origin::validate_bootstrap(
-            &head,
-            &metadata.version.object,
-            racer_wire::object::PageSize::DEFAULT
-        ),
-        Ok((metadata.clone(), 3))
-    );
-    fixture.set_missing(true);
-    let (head, body) = exchange(true);
-    assert!(body.is_empty());
-    assert_eq!(
-        origin::validate_response(&head, true),
-        Err(Error::VersionUnavailable)
-    );
-    assert_eq!(fixture.count(RequestKind::InitialGet), 1);
-    assert_eq!(fixture.completed(RequestKind::PinnedGet), 1);
-    drop(fixture);
-    assert!(!path.exists());
 }

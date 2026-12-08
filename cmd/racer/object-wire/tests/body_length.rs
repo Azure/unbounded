@@ -1,7 +1,7 @@
-use racer_wire::control::CacheId;
-use racer_wire::http::StartLine;
-use racer_wire::object::client;
-use racer_wire::object::{
+use racer_object_wire::CacheId;
+use racer_object_wire::http::StartLine;
+use racer_object_wire::object::client;
+use racer_object_wire::object::{
     ByteRange, CacheKey, Error, ExpiresAt, MAX_WIRE_INTEGER, ObjectId, ObjectMetadata,
     ObjectVersion, PAGE_BYTES, StrongEtag, parse_decimal,
 };

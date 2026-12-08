@@ -1,6 +1,6 @@
 //! Shared semantic values. This layer imports neither I/O nor read policy.
 
-use crate::control::CacheId;
+use crate::CacheId;
 use crate::object::Error;
 use crate::object::Result;
 use std::time::Duration;
@@ -46,14 +46,14 @@ pub struct CacheKey(pub [u8; 32]);
 impl CacheKey {
     /// Decode exactly 64 lowercase hexadecimal bytes without normalization.
     pub fn parse_hex(value: &[u8]) -> Result<Self> {
-        crate::codec::decode_hex(value)
+        crate::hex::decode(value)
             .map(Self)
-            .map_err(|_| Error::InvalidRequest)
+            .ok_or(Error::InvalidRequest)
     }
 
     /// Encode the key in the canonical lowercase SDK representation.
     pub fn to_hex(&self) -> String {
-        crate::codec::encode_hex(&self.0)
+        crate::hex::encode(&self.0)
     }
 }
 

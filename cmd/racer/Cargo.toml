@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "io", "alloc", "crypto", "verbs", "gpu", "http", "topology", "flow", "peer-wire", "wire", "authority", "core", "dst"]
+members = [".", "io", "alloc", "crypto", "verbs", "gpu", "http", "topology", "flow", "peer-wire", "object-wire", "wire", "authority", "core", "dst"]
 resolver = "3"
 
 [package]

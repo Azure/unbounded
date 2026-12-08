@@ -52,6 +52,8 @@ COPY cmd/racer/Cargo.toml cmd/racer/Cargo.lock ./
 COPY cmd/racer/src ./src
 COPY cmd/racer/wire/Cargo.toml ./wire/Cargo.toml
 COPY cmd/racer/wire/src ./wire/src
+COPY cmd/racer/object-wire/Cargo.toml ./object-wire/Cargo.toml
+COPY cmd/racer/object-wire/src ./object-wire/src
 COPY cmd/racer/authority/Cargo.toml ./authority/Cargo.toml
 COPY cmd/racer/authority/src ./authority/src
 COPY cmd/racer/core/Cargo.toml ./core/Cargo.toml

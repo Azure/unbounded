@@ -1,6 +1,6 @@
-use racer_wire::http::{Codec, Header, MessageHead, StartLine};
-use racer_wire::object::client::{MAX_HEAD_BYTES, RequestParser};
-use racer_wire::object::{CacheKey, Error};
+use racer_object_wire::http::{Codec, Header, MessageHead, StartLine};
+use racer_object_wire::object::client::{MAX_HEAD_BYTES, RequestParser};
+use racer_object_wire::object::{CacheKey, Error};
 
 fn request(method: &str, host: &str) -> MessageHead {
     MessageHead {

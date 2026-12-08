@@ -1,9 +1,11 @@
 //! Direct-read (`host-read`, `gpu-read`) request parsing and response heads.
 
-use racer_wire::control::CacheId;
-use racer_wire::http::{Header, MessageHead, StartLine};
-use racer_wire::object::client::{self, Destination, DirectDelivery, ReadKind, RequestParser};
-use racer_wire::object::*;
+use racer_object_wire::CacheId;
+use racer_object_wire::http::{Header, MessageHead, StartLine};
+use racer_object_wire::object::client::{
+    self, Destination, DirectDelivery, ReadKind, RequestParser,
+};
+use racer_object_wire::object::*;
 
 fn key() -> String {
     CacheKey([0xab; 32]).to_hex()

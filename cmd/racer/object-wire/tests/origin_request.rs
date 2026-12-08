@@ -1,5 +1,5 @@
-use racer_wire::http::StartLine;
-use racer_wire::object::{CacheKey, Error, origin};
+use racer_object_wire::http::StartLine;
+use racer_object_wire::object::{CacheKey, Error, origin};
 
 #[test]
 fn head_and_get_preserve_request_fields() {

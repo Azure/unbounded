@@ -1252,11 +1252,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "racer-object-wire"
+version = "0.1.0"
+dependencies = [
+ "httparse",
+ "zeroize",
+]
+
+[[package]]
 name = "racer-wire"
 version = "0.1.0"
 dependencies = [
  "base64",
- "httparse",
+ "racer-object-wire",
  "serde",
  "serde_json",
  "sha2",

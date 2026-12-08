@@ -533,9 +533,7 @@ mod definitions {
     #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
     pub struct ClusterId(pub String);
 
-    /// Kubernetes ClusterCache UID, not its reusable resource name.
-    #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-    pub struct CacheId(pub String);
+    pub use racer_object_wire::CacheId;
 
     /// Kubernetes Node UID, not its reusable resource name.
     #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
