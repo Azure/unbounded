@@ -892,14 +892,14 @@ pub(crate) mod security {
     }
     /// Re-encodes a proof so tests can mutate a private copy.
     pub(crate) fn clone_head(
-        head: &crate::peer::protocol::SignedHead,
-    ) -> crate::peer::protocol::SignedHead {
+        head: &crate::peer::protocol::AuthenticatedHead,
+    ) -> crate::peer::protocol::AuthenticatedHead {
         use crate::http::Codec;
         use crate::peer::protocol;
-        use crate::peer::protocol::SignedHead;
+        use crate::peer::protocol::AuthenticatedHead;
         let codec = Codec::new(protocol::MAX_HEAD);
         let encoded = codec.encode_head(&head.head).unwrap();
-        SignedHead {
+        AuthenticatedHead {
             head: codec.decode_head(&encoded).unwrap().unwrap().0,
             peer: head.peer.clone(),
         }

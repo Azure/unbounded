@@ -1,9 +1,9 @@
 //! Authenticate, replay-check, authorize, and admit before local dispatch.
 
 use super::PeerNetwork;
+use super::protocol::AuthenticatedRequest;
+use super::protocol::AuthenticatedResponse;
 use super::protocol::PeerResponse;
-use super::protocol::SignedRequest;
-use super::protocol::SignedResponse;
 use crate::admission::AdmissionPolicy;
 use crate::admission::ResourceClass;
 use crate::error::Error;
@@ -17,8 +17,8 @@ use std::time::Duration;
 use std::time::Instant;
 
 /// Implemented by the existing read coordinator, never a second acquisition graph.
-/// Ingress must be verified; the local result is unsigned until the server signs
-/// it with a retained clone of the request binding.
+/// Ingress must be verified; the local result is unsigned until the server
+/// authenticates it with a retained clone of the request binding.
 ///
 /// ```compile_fail
 /// use racer::{peer::{server::LocalPageService, protocol::PeerRequest},
@@ -159,7 +159,7 @@ impl PeerServer {
     fn begin_send_sample(
         &self,
         connection: &crate::http::ConnectionLease,
-        response: &SignedResponse,
+        response: &AuthenticatedResponse,
         scope: &RequestScope,
     ) -> Option<crate::telemetry::Ticket> {
         let (pair, samples, crypto) = self.send_tag.as_ref()?;
@@ -418,7 +418,7 @@ impl PeerServer {
             .shed(page, &owners.ordered, local, requester, || true)
     }
     /// Bound incoming heads and the complete connection handshake, including writes.
-    /// Authenticated page dispatch and transfer retain their signed request deadline.
+    /// Authenticated page dispatch and transfer retain their authenticated request deadline.
     #[cfg(test)]
     pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
         self.request_timeout = timeout;
@@ -445,9 +445,9 @@ impl PeerServer {
             use peer_wire::decode_envelope;
             scope.check()?;
             let codec = &self.wire;
-            // One fixed budget for handshake reads, verification, signing, writes,
+            // One fixed budget for handshake reads, verification, authentication, writes,
             // and the incoming application head. Partial progress never renews it.
-            // Only application dispatch/response I/O use the signed deadline below.
+            // Only application dispatch/response I/O use the authenticated deadline below.
             let header_scope = header_scope(scope, self.request_timeout, scope.clock().now())?;
             let connection = self
                 .authenticate_connection(connection, &header_scope)
@@ -495,7 +495,7 @@ impl PeerServer {
                     .await;
             }
             let request = codec.request(authentication, scope)?;
-            // Listener scopes bound connection lifetime, while the signed request
+            // Listener scopes bound connection lifetime, while the authenticated request
             // supplies correlation and can only shorten the deadline.
             let mut request_scope = scope.clone();
             request_scope.request = request.request.route.request;
@@ -509,13 +509,12 @@ impl PeerServer {
                     .admit_native(&request, control, &request_scope)?,
                 _ => None,
             };
-            let request = match self
-                .forwarding
-                .verify_request_async(request, &request_scope)
-                .await
+            let request = match request_scope
+                .check()
+                .and_then(|()| self.forwarding.verify_request(request))
             {
                 Ok(request) => request,
-                // Shed before verification (for example, the crypto queue is full): answer the
+                // Shed an unverified request when local admission refuses it: answer the
                 // unsigned overload head, which costs no key work and carries nothing from the
                 // request, so the sender asks elsewhere instead of reading a dead link.
                 Err(error)
@@ -537,6 +536,7 @@ impl PeerServer {
                 }
                 Err(error) => return Err(error),
             };
+            request_scope.check()?;
             let membership = self.network.membership(request.request().route.membership);
             let hop = self.decide_hop(&request, membership.is_ok());
             let response = match &membership {
@@ -562,7 +562,7 @@ impl PeerServer {
                 }
                 Err(Error::IncompatibleMembership) => self
                     .forwarding
-                    .sign_response(request.binding(), PeerResponse::StaleMembership)?,
+                    .authenticate_response(request.binding(), PeerResponse::StaleMembership)?,
                 Err(error) => return Err(*error),
             };
             let mut connection = received.connection;
@@ -619,7 +619,7 @@ impl PeerServer {
     pub(crate) async fn send_http_response(
         &self,
         connection: crate::http::ConnectionLease,
-        response: &SignedResponse,
+        response: &AuthenticatedResponse,
         scope: &RequestScope,
     ) -> crate::error::Result<crate::http::ConnectionLease> {
         let ticket = self.begin_send_sample(&connection, response, scope);
@@ -634,7 +634,7 @@ impl PeerServer {
     async fn send_http_response_inner(
         &self,
         connection: crate::http::ConnectionLease,
-        response: &SignedResponse,
+        response: &AuthenticatedResponse,
         scope: &RequestScope,
     ) -> crate::error::Result<crate::http::ConnectionLease> {
         let body = match &response.response {
@@ -663,16 +663,17 @@ impl PeerServer {
         connection.finish_exchange()?;
         Ok(connection)
     }
-    /// Verify the complete ingress envelope before service. Sign the local result
+    /// Verify the complete ingress envelope before service. Authenticate the local result
     /// against its binding.
     pub fn dispatch<'a>(
         &'a self,
-        request: SignedRequest,
+        request: AuthenticatedRequest,
         scope: &'a RequestScope,
-    ) -> Operation<'a, SignedResponse> {
+    ) -> Operation<'a, AuthenticatedResponse> {
         Box::pin(async move {
             scope.check()?;
-            let request = self.forwarding.verify_request_async(request, scope).await?;
+            let request = self.forwarding.verify_request(request)?;
+            scope.check()?;
             let membership = self.network.membership(request.request().route.membership);
             let membership = match membership {
                 Ok(membership) => Some(membership),
@@ -683,7 +684,7 @@ impl PeerServer {
             let Some(membership) = membership else {
                 return self
                     .forwarding
-                    .sign_response(request.binding(), PeerResponse::StaleMembership);
+                    .authenticate_response(request.binding(), PeerResponse::StaleMembership);
             };
             self.dispatch_verified(request, membership, hop, scope)
                 .await
@@ -709,7 +710,7 @@ impl PeerServer {
         membership: std::sync::Arc<crate::topology::Membership>,
         hop: racer_core::route::Hop,
         scope: &'a RequestScope,
-    ) -> Operation<'a, SignedResponse> {
+    ) -> Operation<'a, AuthenticatedResponse> {
         Box::pin(async move {
             use racer_core::route::{self, Hop};
             let scope = super::request_scope(request.request(), scope)?;
@@ -736,7 +737,7 @@ impl PeerServer {
                 self.metrics.record(crate::telemetry::Event::Overload, 1);
                 return self
                     .forwarding
-                    .sign_response(&binding, PeerResponse::Overloaded);
+                    .authenticate_response(&binding, PeerResponse::Overloaded);
             }
             // An admitted body request counts toward the page's hot-page fan-in while it waits
             // (for example on the running fill), not only once its body is written: otherwise
@@ -755,7 +756,7 @@ impl PeerServer {
                     return match route::waiter_failure(error.fault()) {
                         Some(response) => self
                             .forwarding
-                            .sign_response(&binding, peer_response(response)),
+                            .authenticate_response(&binding, peer_response(response)),
                         None => Err(error),
                     };
                 }
@@ -774,7 +775,7 @@ impl PeerServer {
                 },
             };
             scope.check()?;
-            self.forwarding.sign_response(&binding, response)
+            self.forwarding.authenticate_response(&binding, response)
         })
     }
 }
@@ -815,7 +816,7 @@ fn header_scope(
     );
     Ok(header)
 }
-/// Signed response for a failure class chosen by `racer_core::route`.
+/// Authenticated response for a failure class chosen by `racer_core::route`.
 fn peer_response(response: racer_core::route::Response) -> PeerResponse {
     use racer_core::route::Response;
     match response {
@@ -947,7 +948,7 @@ mod tests {
                             connection = read.lease;
                             buffer = read.buffer;
                         }
-                        Ok(crate::peer::tests::signed_fixture_response(&env))
+                        Ok(crate::peer::tests::authenticated_fixture_response(&env))
                     }
                     .await;
                     completed.set(true);
@@ -1032,9 +1033,9 @@ mod tests {
             connection = received.connection;
             let exchange = RequestScope::host(RequestId([7; 16]), parent.deadline.0).unwrap();
             let mut pending_once = true;
-            let mut signed = Some(crate::peer::tests::signed_fixture_response(&env));
+            let mut authenticated = Some(crate::peer::tests::authenticated_fixture_response(&env));
             let digest =
-                peer_wire::signed_digest(&signed.as_ref().unwrap().authentication.original)
+                peer_wire::proof_digest(&authenticated.as_ref().unwrap().authentication.original)
                     .unwrap();
             let work = std::future::poll_fn(|cx| {
                 if pending_once {
@@ -1042,7 +1043,7 @@ mod tests {
                     cx.waker().wake_by_ref();
                     Poll::Pending
                 } else {
-                    Poll::Ready(Ok(signed.take().unwrap()))
+                    Poll::Ready(Ok(authenticated.take().unwrap()))
                 }
             });
             let response = drive(
@@ -1052,7 +1053,7 @@ mod tests {
             .unwrap();
             assert!(matches!(response.response, PeerResponse::Miss));
             assert_eq!(
-                peer_wire::signed_digest(&response.authentication.original).unwrap(),
+                peer_wire::proof_digest(&response.authentication.original).unwrap(),
                 digest
             );
             assert_eq!(reactor.in_flight(), 0);

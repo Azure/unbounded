@@ -487,7 +487,6 @@ impl PageCrypto {
                 CryptoOutput::Decrypted(page, _original_ciphertext) => Ok(page),
                 CryptoOutput::Encrypted(..)
                 | CryptoOutput::TagVerified(_)
-                | CryptoOutput::EnvelopeVerified(_)
                 | CryptoOutput::DecryptedInto(_) => Err(Error::CorruptRecord),
             }
         })
@@ -531,7 +530,6 @@ impl PageCrypto {
                 CryptoOutput::Encrypted(plaintext, ciphertext) => Ok((plaintext, ciphertext)),
                 CryptoOutput::Decrypted(..)
                 | CryptoOutput::TagVerified(_)
-                | CryptoOutput::EnvelopeVerified(_)
                 | CryptoOutput::DecryptedInto(_) => Err(Error::CorruptRecord),
             }
         })
@@ -841,15 +839,6 @@ impl PageCryptoEngine {
             scope,
         } = job;
         let input = match input {
-            CryptoInput::VerifyEnvelope(job) => {
-                let outcome = job.verify(&scope);
-                permit.executed(ctx.clock.now(), measurement_start);
-                return CryptoCompletion {
-                    permit,
-                    outcome,
-                    _key: key,
-                };
-            }
             CryptoInput::DecryptInto(mut job) => {
                 let outcome = match scope.check().and_then(|()| job.run()) {
                     Ok(()) => CryptoOutcome::Completed(CryptoOutput::DecryptedInto(job)),
@@ -933,7 +922,6 @@ impl PageCryptoEngine {
         }
         key.require_purpose(KeyPurpose::Page)?;
         let envelope = match input {
-            CryptoInput::VerifyEnvelope(_) => unreachable!("envelope handled above"),
             CryptoInput::DecryptInto(_) => unreachable!("decrypt-into handled above"),
             CryptoInput::VerifyTag { .. } => unreachable!("tag check handled above"),
             CryptoInput::Encrypt {
@@ -1050,7 +1038,6 @@ impl PageCryptoEngine {
     /// Infallible ownership transfer after preparation; failures never consume input.
     fn complete(input: CryptoInput, envelope: PageEnvelope) -> CryptoOutcome {
         match input {
-            CryptoInput::VerifyEnvelope(_) => unreachable!("envelope handled above"),
             CryptoInput::DecryptInto(_) => unreachable!("decrypt-into handled above"),
             CryptoInput::VerifyTag { ciphertext } => {
                 CryptoOutcome::Completed(CryptoOutput::TagVerified(ciphertext))
@@ -1574,8 +1561,6 @@ impl PartialOrd for CryptoId {
 /// Output capacity was admitted on I/O. The engine cannot reach Admission,
 /// flights, metadata catalogs, storage services, or any I/O-owned Rc service graph.
 pub enum CryptoInput {
-    /// Authenticate owned headers and hops without touching page body bytes.
-    VerifyEnvelope(Box<crate::peer::forwarding::EnvelopeJob>),
     /// Check the stored AEAD tag without allocating plaintext or decrypting.
     VerifyTag { ciphertext: CiphertextPage },
     /// Authenticate a sealed page and decrypt it straight into a host-read
@@ -1598,7 +1583,6 @@ pub enum CryptoInput {
     },
 }
 pub enum CryptoOutput {
-    EnvelopeVerified(Box<crate::peer::forwarding::EnvelopeOutput>),
     TagVerified(CiphertextPage),
     /// Retain original ciphertext through completion too; I/O decides whether to
     /// retain it for peer copies/persistence after consuming the completion.
@@ -1787,13 +1771,9 @@ pub struct CryptoJob {
 impl CryptoPermit {
     pub fn job(mut self, input: CryptoInput, key: KeyLease, scope: RequestScope) -> CryptoJob {
         use racer_io::ring::IoBuffer;
-        self.measurement.verify_only = matches!(
-            input,
-            CryptoInput::VerifyTag { .. } | CryptoInput::VerifyEnvelope(_)
-        );
+        self.measurement.verify_only = matches!(input, CryptoInput::VerifyTag { .. });
         self.measurement.decrypt = matches!(input, CryptoInput::Decrypt { .. });
         self.measurement.bytes = match &input {
-            CryptoInput::VerifyEnvelope(_) => 0,
             CryptoInput::DecryptInto(job) => job.len(),
             CryptoInput::Encrypt { plaintext, .. } => {
                 plaintext.bytes().map_or(0, |b| b.len() as u64)
@@ -1989,13 +1969,6 @@ pub struct CryptoClient {
     executor: offload::Client<CryptoId, CryptoCompletion, RequestScope>,
 }
 impl CryptoClient {
-    pub(crate) fn verify_envelope<'a>(
-        &'a self,
-        job: Box<crate::peer::forwarding::EnvelopeJob>,
-        scope: &'a RequestScope,
-    ) -> Operation<'a, CryptoOutput> {
-        self.execute_inner(CryptoInput::VerifyEnvelope(job), None, scope, None)
-    }
     /// Decrypt a sealed page into a host-read destination on the crypto
     /// worker. Returns the job once the page is authenticated and written.
     pub(crate) async fn decrypt_into(

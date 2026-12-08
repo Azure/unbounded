@@ -13,7 +13,7 @@ pub struct RouteState {
 
     destination: NodeId,
 
-    /// Remaining signed origin-attempt ceiling.
+    /// Remaining authenticated origin-attempt ceiling.
     pub attempts: u32,
 
     /// Original absolute authority deadline in milliseconds.

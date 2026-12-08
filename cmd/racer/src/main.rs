@@ -13,6 +13,7 @@ use std::time::Duration;
 
 fn main() -> std::process::ExitCode {
     tune_allocator();
+    racer::telemetry::init_tracing();
 
     match run() {
         Ok(()) => std::process::ExitCode::SUCCESS,

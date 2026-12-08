@@ -298,7 +298,7 @@ pub struct ServeFacts {
     pub operation: OperationKind,
     /// The request's fetch mode is CopyOnly.
     pub copy_only: bool,
-    /// The operation's object equals the signed origin context's object.
+    /// The operation's object equals the authenticated origin context's object.
     pub object_matches: bool,
     /// The cache is configured locally and its metadata is available.
     pub cache_available: bool,
@@ -331,7 +331,7 @@ pub fn serve_action(facts: ServeFacts) -> ServeAction {
     }
 }
 
-/// Effective serve deadline: never later than the route's signed deadline.
+/// Effective serve deadline: never later than the route's authenticated deadline.
 pub fn serve_deadline(scope: Instant, route: Instant) -> Instant {
     scope.min(route)
 }

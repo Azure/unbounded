@@ -1,9 +1,9 @@
 //! Transport-neutral ciphertext lifecycle, selecting HTTP or authenticated RDMA.
 
+use super::protocol::AuthenticatedRequest;
+use super::protocol::AuthenticatedResponse;
 use super::protocol::PeerResponse;
 use super::protocol::SecurityCodec;
-use super::protocol::SignedRequest;
-use super::protocol::SignedResponse;
 use crate::admission::AdmissionPolicy;
 use crate::admission::ResourceClass;
 use crate::error::Error;
@@ -33,12 +33,12 @@ use crate::telemetry::timestamp;
 use http1::Header;
 use http1::MessageHead;
 use http1::StartLine;
-use peer_wire::SignedHead;
+use peer_wire::AuthenticatedHead;
 use peer_wire::VerifiedHead;
 use peer_wire::decode_envelope;
 use peer_wire::encode_envelope;
 use peer_wire::field;
-use peer_wire::signed_digest;
+use peer_wire::proof_digest;
 use racer_io::ring::IoBuffer;
 #[cfg(test)]
 use racer_wire::control::CacheId;
@@ -54,7 +54,7 @@ const HEADER: &str = "racer-payload-control";
 pub(crate) use peer_wire::control::Binding;
 pub(crate) use peer_wire::control::Phase;
 
-/// Bind a fresh transfer identifier and the request's signed deadline.
+/// Bind a fresh transfer identifier and the request's authenticated deadline.
 fn new_binding(
     auth: &ForwardedHead,
     membership: u64,
@@ -74,10 +74,10 @@ fn new_binding(
     })
 }
 
-fn attach(head: &mut MessageHead, signed: &SignedHead) -> Result<()> {
+fn attach(head: &mut MessageHead, authenticated: &AuthenticatedHead) -> Result<()> {
     head.headers.push(Header {
         name: HEADER.into(),
-        value: peer_wire::encode_signed(signed)?,
+        value: peer_wire::encode_proof(authenticated)?,
     });
     Ok(())
 }
@@ -85,23 +85,23 @@ fn attach(head: &mut MessageHead, signed: &SignedHead) -> Result<()> {
 pub(super) fn detach(
     head: &mut MessageHead,
     carrier: &dyn peer_wire::Carrier,
-) -> Result<Option<SignedHead>> {
+) -> Result<Option<AuthenticatedHead>> {
     let value = head.unique(HEADER)?.map(|v| v.to_vec());
     head.headers
         .retain(|h| !h.name.eq_ignore_ascii_case(HEADER));
     value
         .map(|v| {
-            let mut signed = peer_wire::decode_signed(&v)?;
-            peer_wire::resolve(&mut signed, carrier)?;
-            Ok(signed)
+            let mut authenticated = peer_wire::decode_proof(&v)?;
+            peer_wire::resolve(&mut authenticated, carrier)?;
+            Ok(authenticated)
         })
         .transpose()
 }
-fn frame(signed: SignedHead) -> Result<MessageHead> {
-    let response = matches!(signed.head.start, StartLine::Response { .. });
+fn frame(authenticated: AuthenticatedHead) -> Result<MessageHead> {
+    let response = matches!(authenticated.head.start, StartLine::Response { .. });
     Ok(encode_envelope(
         &ForwardedHead {
-            original: Arc::new(signed),
+            original: Arc::new(authenticated),
         },
         response,
         0,
@@ -111,7 +111,7 @@ fn unframe(
     head: MessageHead,
     response: bool,
     carrier: &dyn peer_wire::Carrier,
-) -> Result<SignedHead> {
+) -> Result<AuthenticatedHead> {
     let (auth, len) = decode_envelope(head, response, carrier)?;
     if len != 0 {
         return Err(Error::InvalidRequest);
@@ -147,7 +147,7 @@ fn native_scope_within(scope: &RequestScope, limit: Duration) -> RequestScope {
 /// `scope` bounded by the RDMA page timeout of `links`, for one page's grant
 /// or write: past it the page goes over HTTP.
 /// A native (RDMA) exchange the receiver granted: its binding, verified
-/// accept head, and the signed grant naming the receiver's window.
+/// accept head, and the authenticated grant naming the receiver's window.
 pub(super) struct AdmittedNative {
     binding: Binding,
     accept: VerifiedHead,
@@ -238,15 +238,18 @@ impl Transfers {
         if path.len() != 2 || &path[0] != receiver || &path[1] != sender {
             return Err(Error::Unauthorized);
         }
-        let signed = authentication.original.as_ref();
-        // Outgoing responses were signed here or verified once by the exchange
+        let authenticated = authentication.original.as_ref();
+        // Outgoing responses were authenticated here or verified once by the exchange
         // that returned them; only unverified ingress needs signature checks.
         let signer = if sending {
-            peer_wire::node_field(&signed.head, "racer-signer")?
+            peer_wire::node_field(&authenticated.head, "racer-signer")?
         } else {
-            self.signatures.verify_historical(signed)?.node().clone()
+            self.signatures
+                .verify_historical(authenticated)?
+                .node()
+                .clone()
         };
-        if &signer != sender || peer_wire::receiver(&signed.head)? != *receiver {
+        if &signer != sender || peer_wire::receiver(&authenticated.head)? != *receiver {
             return Err(Error::Unauthorized);
         }
         crate::rdma::select_hop(
@@ -267,14 +270,14 @@ impl Transfers {
         }
     }
 
-    /// Sender side of one page: write into the receiver's signed grant with
-    /// immediate, then send one signed response head, `Complete`, or fall
+    /// Sender side of one page: write into the receiver's authenticated grant with
+    /// immediate, then send one authenticated response head, `Complete`, or fall
     /// back to the HTTP body. A receiver that sees no write revokes the
     /// grant at its deadline; a late write may break the link.
     pub(super) async fn send_native(
         &self,
         connection: ConnectionLease,
-        response: &SignedResponse,
+        response: &AuthenticatedResponse,
         admitted: (Binding, VerifiedHead, AuthenticatedGrant),
         membership: &std::sync::Arc<crate::topology::Membership>,
         scope: &RequestScope,
@@ -320,7 +323,7 @@ impl Transfers {
             return Ok((connection, false));
         }
         let response_digest = peer_wire::control::envelope_digest(&response.authentication)?;
-        let previous = signed_digest(accept.signed())?;
+        let previous = proof_digest(accept.authenticated())?;
         binding.response = response_digest;
         // `Links::send` writes the page in place. The write gets the page
         // timeout, not the whole request: a write the link cannot finish by
@@ -345,7 +348,7 @@ impl Transfers {
                     .await;
             }
         };
-        let complete = binding.sign(
+        let complete = binding.authenticate(
             &self.signatures,
             peer,
             Phase::Complete,
@@ -364,7 +367,7 @@ impl Transfers {
     async fn send_fallback(
         &self,
         connection: ConnectionLease,
-        response: &SignedResponse,
+        response: &AuthenticatedResponse,
         binding: &Binding,
         peer: &NodeId,
         previous: [u8; 32],
@@ -377,7 +380,7 @@ impl Transfers {
         let PeerResponse::Page { ciphertext, .. } = &response.response else {
             return Err(Error::InvalidRequest);
         };
-        let finish = binding.sign(
+        let finish = binding.authenticate(
             signatures,
             peer,
             Phase::Finish,
@@ -404,16 +407,16 @@ impl Transfers {
         }
     }
     /// Receiver: when the hop plan is RDMA and the link is ready, grant a page
-    /// window in-band and sign it into the request's `Accept` control. Any
+    /// window in-band and authenticate it into the request's `Accept` control. Any
     /// recoverable failure means a plain HTTP request.
     ///
     pub(super) async fn accept_native(
         &self,
-        request: &SignedRequest,
+        request: &AuthenticatedRequest,
         plan: TransportPlan,
         membership: &crate::topology::Membership,
         scope: &RequestScope,
-    ) -> Result<Option<(Binding, SignedHead, NodeId, PendingReceive)>> {
+    ) -> Result<Option<(Binding, AuthenticatedHead, NodeId, PendingReceive)>> {
         let TransportPlan::Rdma { rail } = plan else {
             return Ok(None);
         };
@@ -514,7 +517,7 @@ impl Transfers {
             },
         };
         binding.rail = pending.rail();
-        let accept = binding.sign(
+        let accept = binding.authenticate(
             &self.signatures,
             &peer,
             Phase::Accept,
@@ -524,11 +527,11 @@ impl Transfers {
         )?;
         Ok(Some((binding, accept, peer, pending)))
     }
-    /// Sender: verify the requester's signed `Accept` and the grant it names.
+    /// Sender: verify the requester's authenticated `Accept` and the grant it names.
     pub(super) fn admit_native(
         &self,
-        request: &SignedRequest,
-        control: SignedHead,
+        request: &AuthenticatedRequest,
+        control: AuthenticatedHead,
         scope: &RequestScope,
     ) -> Result<Option<AdmittedNative>> {
         if self.links.is_none() {
@@ -584,7 +587,7 @@ impl Transfers {
         let read = self.io.read_body_exact(connection, buffer, scope).await?;
         Ok((read.lease, read.buffer))
     }
-    /// Receiver: read the sender's one signed outcome. `Complete` means the
+    /// Receiver: read the sender's one authenticated outcome. `Complete` means the
     /// page is in the granted window; anything after that is `Io`, because
     /// the HTTP body was never sent. `Finish` carries the HTTP body. A page
     /// the sender wrote over RDMA comes back as [`RelayResponse::Complete`].
@@ -594,9 +597,9 @@ impl Transfers {
         connection: ConnectionLease,
         authentication: ForwardedHead,
         mut binding: Binding,
-        accept: SignedHead,
+        accept: AuthenticatedHead,
         peer: NodeId,
-        control: SignedHead,
+        control: AuthenticatedHead,
         pending: PendingReceive,
         membership: &std::sync::Arc<crate::topology::Membership>,
         length: usize,
@@ -610,7 +613,7 @@ impl Transfers {
             &peer,
             control,
             &[Phase::Complete, Phase::Finish],
-            &signed_digest(&accept)?,
+            &proof_digest(&accept)?,
             length,
         )?;
         let (metadata, envelope) = super::protocol::page_descriptor(&authentication.original.head)?;
@@ -645,7 +648,7 @@ impl Transfers {
                 .await
                 .map(RelayResponse::Complete);
         }
-        // A signed `Complete` ends the HTTP exchange: its head carries no body, and the
+        // A authenticated `Complete` ends the HTTP exchange: its head carries no body, and the
         // page arrives over the link. Finish it now so a failure while the page lands
         // (ciphertext budget, a lost arrival, a canceled read) returns the socket to
         // the pool instead of closing it. The lease is held to the end so its peer and
@@ -697,7 +700,7 @@ impl Transfers {
             false,
         )?;
         drop(connection);
-        Ok(RelayResponse::Complete(SignedResponse {
+        Ok(RelayResponse::Complete(AuthenticatedResponse {
             authentication,
             response,
         }))
@@ -709,7 +712,7 @@ impl Transfers {
         length: usize,
         scope: &RequestScope,
         watch: &CloseWatch,
-    ) -> Result<SignedResponse> {
+    ) -> Result<AuthenticatedResponse> {
         scope.check()?;
         let cache = super::protocol::page_descriptor(&authentication.original.head)
             .ok()
@@ -772,7 +775,7 @@ pub(crate) fn link_refusal(
 }
 
 /// Initiator side of one link setup on an authenticated connection: open the
-/// link, send the signed `RdmaLink` request, verify the signed response, and
+/// link, send the authenticated `RdmaLink` request, verify the authenticated response, and
 /// connect. Any failure breaks the attempt, which backs the link off.
 pub(crate) async fn link_exchange(
     io: &HttpIo,
@@ -788,13 +791,13 @@ pub(crate) async fn link_exchange(
     let attempt = crate::rdma::SetupAttempt::new(links, peer, rail, epoch);
     let declined = std::cell::Cell::new(false);
     let result = async {
-        let signed = peer_wire::link::RdmaLink {
+        let authenticated = peer_wire::link::RdmaLink {
             setup: ours.clone(),
             binding: None,
         }
-        .sign(signatures, peer)?;
+        .authenticate(signatures, peer)?;
         let connection = io
-            .send_head(connection, frame(signed)?, scope)
+            .send_head(connection, frame(authenticated)?, scope)
             .await?
             .connection;
         let received = io.receive_head(connection, scope).await?;
@@ -825,8 +828,8 @@ pub(crate) async fn link_exchange(
             true,
         )?;
         let theirs =
-            crate::rdma::signed_value(&verified, SETUP_HEADER, peer_wire::link::MAX_SETUP)?;
-        let binding = crate::rdma::signed_value(&verified, SETUP_BINDING_HEADER, 32)?;
+            crate::rdma::verified_value(&verified, SETUP_HEADER, peer_wire::link::MAX_SETUP)?;
+        let binding = crate::rdma::verified_value(&verified, SETUP_BINDING_HEADER, 32)?;
         connection.finish_exchange()?;
         links
             .connect(peer, rail, epoch, &ours, &theirs, &binding, scope)
@@ -906,27 +909,31 @@ impl Transfers {
         }));
     }
 
-    /// Responder side of an `RdmaLink` setup: verify the signed offer, check
-    /// membership, rate limit and tie-break, accept, and answer signed. Declined
+    /// Responder side of an `RdmaLink` setup: verify the authenticated offer, check
+    /// membership, rate limit and tie-break, accept, and answer authenticated. Declined
     /// offers get `403` (the edge is not an RDMA edge), `409` (our concurrent
     /// offer wins), `429` (rate limit or
     /// overload), or `503` (no RDMA here) and never reach the owner.
     pub(crate) async fn serve_link(
         &self,
         connection: ConnectionLease,
-        original: Arc<SignedHead>,
+        original: Arc<AuthenticatedHead>,
         membership: Result<Arc<crate::topology::Membership>>,
         scope: &RequestScope,
     ) -> Result<ConnectionLease> {
-        let signed = Arc::try_unwrap(original).map_err(|_| Error::InvalidRequest)?;
-        let (verified, _) =
-            peer_wire::link::RdmaLink::verify(self.signatures.as_ref(), None, signed, false)?;
+        let authenticated = Arc::try_unwrap(original).map_err(|_| Error::InvalidRequest)?;
+        let (verified, _) = peer_wire::link::RdmaLink::verify(
+            self.signatures.as_ref(),
+            None,
+            authenticated,
+            false,
+        )?;
         let peer = verified.peer().node().clone();
         if connection.state().session.as_ref().map(|s| s.peer()) != Some(&peer) {
             return Err(Error::Unauthorized);
         }
         let theirs =
-            crate::rdma::signed_value(&verified, SETUP_HEADER, peer_wire::link::MAX_SETUP)?;
+            crate::rdma::verified_value(&verified, SETUP_HEADER, peer_wire::link::MAX_SETUP)?;
         let rail = crate::rdma::link_setup::rail_of(&theirs)?;
         let local = self.signatures.node();
         let reply = match &self.links {
@@ -947,7 +954,7 @@ impl Transfers {
                                 setup: ours,
                                 binding: Some(crate::rdma::link_setup::binding(&theirs)),
                             }
-                            .sign(self.signatures.as_ref(), &peer)?,
+                            .authenticate(self.signatures.as_ref(), &peer)?,
                         )?,
                         Err(Error::Overloaded) => link_status(429),
                         Err(error) if recoverable(error) => link_status(503),
@@ -1183,11 +1190,11 @@ fn observe_read(
 
 /// Internal transport result.
 ///
-/// The type parameter carries the proof state: the transport returns signed,
+/// The type parameter carries the proof state: the transport returns authenticated,
 /// unverified owners, and the requester converts them exactly once into
 /// [`VerifiedExchange`] so no later stage verifies the same envelope again.
 #[allow(clippy::large_enum_variant)] // Keep completed delivery inline without another allocation.
-pub enum RelayResponse<C = SignedResponse> {
+pub enum RelayResponse<C = AuthenticatedResponse> {
     Complete(C),
 }
 
@@ -1212,7 +1219,7 @@ pub(crate) fn overflow_hop(
 }
 
 /// Whether a validated HTTP response of `length` body bytes delivered a page.
-/// Misses, signed overloads, and other bodiless outcomes deliver none.
+/// Misses, authenticated overloads, and other bodiless outcomes deliver none.
 pub(crate) fn delivers_page_body<P>(
     response: &racer_core::read::PeerResponse<P>,
     length: usize,
@@ -1354,16 +1361,16 @@ impl Transfers {
         self.reclaim = Some(Rc::new(reclaim));
         self
     }
-    /// The signed envelope and HTTP ciphertext share one exclusive pooled socket.
+    /// The authenticated envelope and HTTP ciphertext share one exclusive pooled socket.
     /// An exchange that fails or is abandoned after its head is sent and before its
     /// response completes is never marked reusable; one that fails before the head is
     /// sent, or after a bodiless answer completes, returns the socket to the pool.
-    /// Exchange a signed request while recording the caller's transfer timing.
+    /// Exchange a authenticated request while recording the caller's transfer timing.
     #[allow(clippy::too_many_arguments)] // Keep transport, security, and timing inputs explicit.
     pub(super) fn exchange_timed<'a>(
         &'a self,
         endpoint: crate::http::Endpoint,
-        request: SignedRequest,
+        request: AuthenticatedRequest,
         plan: TransportPlan,
         membership: Option<std::sync::Arc<crate::topology::Membership>>,
         peer_admission: Option<Rc<super::Permit>>,
@@ -1399,7 +1406,7 @@ impl Transfers {
     async fn exchange_steps<'a>(
         &'a self,
         endpoint: crate::http::Endpoint,
-        request: SignedRequest,
+        request: AuthenticatedRequest,
         plan: TransportPlan,
         membership: Option<std::sync::Arc<crate::topology::Membership>>,
         peer_admission: Option<Rc<super::Permit>>,
@@ -1458,11 +1465,10 @@ impl Transfers {
             .await?;
         if peer_wire::is_overloaded(&received) {
             // The next holder shed the request before verifying it
-            // (`racer_core::route::unverified_failure`): a relay signs its own `Overloaded`,
-            // a requester's walk asks its helper. The answer is complete (no body) and the
-            // holder keeps the connection open (`PeerServer` finishes the exchange), so pool it:
-            // closing it here would park an ephemeral port in `TIME_WAIT` for every shed, and
-            // a hot holder's sheds would run this node out of ports for that holder.
+            // (`racer_core::route::unverified_failure`). The answer is complete (no body)
+            // and the holder keeps the connection open (`PeerServer` finishes the exchange),
+            // so pool it: closing it here would park an ephemeral port in `TIME_WAIT` for
+            // every shed, and a hot holder's sheds would run this node out of ports.
             return Err(Self::overloaded(connection, watch));
         }
         let control = detach(&mut received, crate::peer::protocol::carrier(&connection)?)?;
@@ -1512,7 +1518,7 @@ impl Transfers {
     fn reserve_request_head(
         &self,
         admission: &flow_control::Quotas<AdmissionPolicy>,
-        request: &SignedRequest,
+        request: &AuthenticatedRequest,
     ) -> Result<flow_control::Charge<AdmissionPolicy>> {
         let head_size = request
             .authentication
@@ -1539,7 +1545,7 @@ impl Transfers {
     async fn checkout_exchange<'a>(
         &'a self,
         endpoint: &crate::http::Endpoint,
-        request: &SignedRequest,
+        request: &AuthenticatedRequest,
         plan: TransportPlan,
         peer_admission: &Option<Rc<super::Permit>>,
         failure: &Rc<std::cell::Cell<bool>>,
@@ -1626,11 +1632,11 @@ impl Transfers {
     /// Obtain the receiver's native grant when the plan and membership allow it.
     async fn grant_native(
         &self,
-        request: &SignedRequest,
+        request: &AuthenticatedRequest,
         plan: TransportPlan,
         membership: Option<&crate::topology::Membership>,
         scope: &RequestScope,
-    ) -> Result<Option<(Binding, SignedHead, NodeId, PendingReceive)>> {
+    ) -> Result<Option<(Binding, AuthenticatedHead, NodeId, PendingReceive)>> {
         let granting = scope.clock().now();
         let native = match membership {
             Some(membership) => self.accept_native(request, plan, membership, scope).await?,
@@ -1668,7 +1674,7 @@ impl Transfers {
         overflow
     }
 
-    /// Send the signed request head and read the peer's response head.
+    /// Send the authenticated request head and read the peer's response head.
     async fn exchange_heads<'a>(
         &'a self,
         connection: ConnectionLease,
@@ -1703,7 +1709,7 @@ impl Transfers {
         Ok((received.value, received.connection))
     }
 
-    /// Finish a pooled connection after a peer's signed overload refusal.
+    /// Finish a pooled connection after a peer's authenticated overload refusal.
     fn overloaded(mut connection: ConnectionLease, watch: &CloseWatch) -> Error {
         match connection.finish_exchange() {
             Ok(()) => watch.settle(&connection),
@@ -1721,7 +1727,7 @@ impl Transfers {
         connection: ConnectionLease,
         authentication: ForwardedHead,
         length: usize,
-        request: &SignedRequest,
+        request: &AuthenticatedRequest,
         peer: &NodeId,
         peer_admission: &Option<Rc<super::Permit>>,
         failure: &Rc<std::cell::Cell<bool>>,
@@ -1771,7 +1777,7 @@ impl Transfers {
         &self,
         mut connection: ConnectionLease,
         length: usize,
-        request: &SignedRequest,
+        request: &AuthenticatedRequest,
         peer: &NodeId,
         peer_admission: &Option<Rc<super::Permit>>,
         failure: &Rc<std::cell::Cell<bool>>,
@@ -2069,7 +2075,7 @@ mod tests {
             delivers_page_body(&body, 8),
         );
         assert_eq!(count(), 1);
-        // Overflow edge, copy miss or signed overload: none.
+        // Overflow edge, copy miss or authenticated overload: none.
         record_overflow(
             links.filter(|_| hop(0, overflow)),
             delivers_page_body(&Response::Miss, 0),
@@ -2162,7 +2168,7 @@ mod tests {
         assert!(!failed.get());
     }
     mod native_exchange_tests {
-        //! Signed native offer/fallback exchanges over real sockets and optional hardware.
+        //! Authenticated native offer/fallback exchanges over real sockets and optional hardware.
         use super::*;
         use crate::admission::ResourceClass;
         use crate::http::Codec;
@@ -2389,7 +2395,7 @@ mod tests {
         }
 
         #[test]
-        fn signed_link_setup_connects_both_sides() {
+        fn authenticated_link_setup_connects_both_sides() {
             let env = racer_io::Env::host();
             for initiator in [0, 2] {
                 let (w, client, serve, local, peer) = link_setup(
@@ -2411,7 +2417,7 @@ mod tests {
         }
 
         #[test]
-        fn signed_link_setup_tie_break_rejects_the_higher_offer() {
+        fn authenticated_link_setup_tie_break_rejects_the_higher_offer() {
             let env = racer_io::Env::host();
             let signers = crate::peer::tests::signers(&env);
             // The initiator has the higher NodeId and the responder is also
@@ -2457,7 +2463,7 @@ mod tests {
         }
 
         #[test]
-        fn signed_link_setup_declines_without_rdma_or_across_sites() {
+        fn authenticated_link_setup_declines_without_rdma_or_across_sites() {
             let env = racer_io::Env::host();
             let (mut w, client, serve, _, peer) = link_setup(
                 &env,
@@ -2521,7 +2527,7 @@ mod tests {
         }
 
         #[test]
-        fn signed_link_setup_refuses_a_qualifying_non_rdma_edge() {
+        fn authenticated_link_setup_refuses_a_qualifying_non_rdma_edge() {
             let env = racer_io::Env::host();
             let signers = crate::peer::tests::signers(&env);
             let (a, b) = (signers[0].node(), signers[2].node());
@@ -2775,8 +2781,8 @@ mod tests {
             let path = vec![signers[0].node().clone(), signers[2].node().clone()];
             let mut head = p::response_head(&response, &[4; 32], &path).unwrap();
             p::push(&mut head, "racer-receiver", &path[0].0);
-            let original = Arc::new(signers[2].sign(head).unwrap());
-            let response = SignedResponse {
+            let original = Arc::new(signers[2].authenticate(head).unwrap());
+            let response = AuthenticatedResponse {
                 authentication: ForwardedHead { original },
                 response,
             };
@@ -2790,7 +2796,7 @@ mod tests {
             };
             let sender_membership = page_membership(&signers, case.sender_site);
             let receiver_membership = page_membership(&signers, case.receiver_site);
-            // The receiver grants in-band and names the grant in its signed Accept.
+            // The receiver grants in-band and names the grant in its authenticated Accept.
             let links = receiver.links.as_ref().unwrap();
             let pending = crate::rdma::links::tests::drive(&mut w.a.owner, &mut w.b.owner, async {
                 links
@@ -2804,7 +2810,7 @@ mod tests {
             })
             .unwrap();
             let accept = binding
-                .sign(
+                .authenticate(
                     &signers[0],
                     signers[2].node(),
                     Phase::Accept,
@@ -2813,7 +2819,7 @@ mod tests {
                     vec![extension(GRANT_HEADER, pending.header_value())],
                 )
                 .unwrap();
-            let accept_wire = peer_wire::encode_signed(&accept).unwrap();
+            let accept_wire = peer_wire::encode_proof(&accept).unwrap();
             if case.sender_down {
                 let links = sender.links.as_ref().unwrap();
                 let (epoch, _) = links.ready(signers[0].node(), RailId(7)).unwrap();
@@ -2854,7 +2860,7 @@ mod tests {
                         },
                         headers: vec![extension("content-length", b"0".to_vec())],
                     };
-                    attach(&mut initial, &peer_wire::decode_signed(&accept_wire)?)?;
+                    attach(&mut initial, &peer_wire::decode_proof(&accept_wire)?)?;
                     watch.hold();
                     let sent = receiver.io.send_head(a, initial, &scope).await?;
                     let mut received = receiver.io.receive_head(sent.connection, &scope).await?;
@@ -2886,7 +2892,7 @@ mod tests {
                             received.connection,
                             auth,
                             binding.clone(),
-                            peer_wire::decode_signed(&accept_wire)?,
+                            peer_wire::decode_proof(&accept_wire)?,
                             signers[2].node().clone(),
                             control,
                             pending,
@@ -2973,13 +2979,13 @@ mod tests {
             let held = free(&w);
             let registered = matches!(
                 &result,
-                Ok(RelayResponse::Complete(SignedResponse {
+                Ok(RelayResponse::Complete(AuthenticatedResponse {
                     response: PeerResponse::Page { ciphertext, .. },
                     ..
                 })) if ciphertext.is_registered()
             );
             let result = result.map(|response| match response {
-                RelayResponse::Complete(SignedResponse {
+                RelayResponse::Complete(AuthenticatedResponse {
                     response: PeerResponse::Page { ciphertext, .. },
                     ..
                 }) => ciphertext.bytes().to_vec(),
@@ -3005,7 +3011,7 @@ mod tests {
 
         /// Complete the receiver's grant with a real write so its buffer is
         /// free for the next case. A failed `finish` consumes the pending
-        /// receive, so this uses the signed grant header directly.
+        /// receive, so this uses the authenticated grant header directly.
         fn release_grant(
             w: &mut crate::rdma::links::tests::World,
             peer: &NodeId,
@@ -3118,7 +3124,7 @@ mod tests {
         }
 
         #[test]
-        fn simulated_sender_link_down_falls_back_to_signed_http_body() {
+        fn simulated_sender_link_down_falls_back_to_authenticated_http_body() {
             let env = racer_io::Env::host();
             let outcome = page_roundtrip(
                 &env,
@@ -3187,10 +3193,10 @@ mod tests {
                 },
                 mode: crate::peer::protocol::FetchMode::CopyOnly,
             };
-            let (signed, _) = crate::peer::forwarding::Forwarding::new(signers[0].clone())
-                .sign_request(request)
+            let (authenticated, _) = crate::peer::forwarding::Forwarding::new(signers[0].clone())
+                .authenticate_request(request)
                 .unwrap();
-            let head = signed.request.origin.scope().clone();
+            let head = authenticated.request.origin.scope().clone();
             let mut ahead = head.clone();
             ahead.ahead = true;
             ahead.holds_receive = true;
@@ -3203,7 +3209,7 @@ mod tests {
             let accept = |w: &mut crate::rdma::links::tests::World, scope: &RequestScope| {
                 crate::rdma::links::tests::drive(&mut w.a.owner, &mut w.b.owner, async {
                     receiver
-                        .accept_native(&signed, plan, &membership, scope)
+                        .accept_native(&authenticated, plan, &membership, scope)
                         .await
                         .map(|native| native.map(|(_, _, _, pending)| pending))
                 })
@@ -3219,7 +3225,7 @@ mod tests {
             // None free: deferred without parking or taking a buffer.
             let mut cx = Context::from_waker(futures::task::noop_waker_ref());
             let mut deferred_accept =
-                Box::pin(receiver.accept_native(&signed, plan, &membership, &ahead));
+                Box::pin(receiver.accept_native(&authenticated, plan, &membership, &ahead));
             let Poll::Ready(result) = deferred_accept.as_mut().poll(&mut cx) else {
                 panic!("an ahead page must not park while the pool is low");
             };
@@ -3228,12 +3234,13 @@ mod tests {
             assert_eq!(deferred(), 1);
             assert_eq!(links.grant_waiters(), 0);
             // A head parks for a buffer instead.
-            let mut parked = Box::pin(receiver.accept_native(&signed, plan, &membership, &head));
+            let mut parked =
+                Box::pin(receiver.accept_native(&authenticated, plan, &membership, &head));
             assert!(parked.as_mut().poll(&mut cx).is_pending());
             drop(parked);
             // So does an ahead page that would not hold its buffer.
             let mut plain =
-                Box::pin(receiver.accept_native(&signed, plan, &membership, &ahead_plain));
+                Box::pin(receiver.accept_native(&authenticated, plan, &membership, &ahead_plain));
             assert!(plain.as_mut().poll(&mut cx).is_pending());
             drop(plain);
             assert_eq!(deferred(), 1);
@@ -3264,10 +3271,10 @@ mod tests {
             let receiver =
                 transfers(signers[0].clone(), &admission, &reactor).with_links(w.a.links.clone());
             let membership = page_membership(&signers, None);
-            let (signed, _) = crate::peer::forwarding::Forwarding::new(signers[0].clone())
-                .sign_request(crate::peer::tests::request(&env, &admission, 0))
+            let (authenticated, _) = crate::peer::forwarding::Forwarding::new(signers[0].clone())
+                .authenticate_request(crate::peer::tests::request(&env, &admission, 0))
                 .unwrap();
-            let scope = signed.request.origin.scope().clone();
+            let scope = authenticated.request.origin.scope().clone();
             let peer = signers[2].node().clone();
             let links = w.a.links.clone();
             let mut cx = Context::from_waker(futures::task::noop_waker_ref());
@@ -3280,7 +3287,8 @@ mod tests {
                 queued.push(grant);
             }
             let plan = TransportPlan::Rdma { rail: RailId(7) };
-            let mut accept = Box::pin(receiver.accept_native(&signed, plan, &membership, &scope));
+            let mut accept =
+                Box::pin(receiver.accept_native(&authenticated, plan, &membership, &scope));
             let Poll::Ready(accepted) = accept.as_mut().poll(&mut cx) else {
                 panic!("a backed-up owner must not make the receiver wait");
             };
@@ -3381,7 +3389,7 @@ mod tests {
                     TransferId(binding.transfer),
                 );
                 let complete = binding
-                    .sign(
+                    .authenticate(
                         &signers[2],
                         &a,
                         Phase::Complete,
@@ -3478,7 +3486,7 @@ mod tests {
                 }
                 let value = crate::rdma::links::completion_value(link, tag, length, transfer);
                 let complete = binding
-                    .sign(
+                    .authenticate(
                         &signers[2],
                         &a,
                         Phase::Complete,
@@ -3835,9 +3843,9 @@ mod tests {
                 rail: RailId(7),
             }
         }
-        fn copy(control: &SignedHead) -> SignedHead {
+        fn copy(control: &AuthenticatedHead) -> AuthenticatedHead {
             let mut copy =
-                peer_wire::decode_signed(&peer_wire::encode_signed(control).unwrap()).unwrap();
+                peer_wire::decode_proof(&peer_wire::encode_proof(control).unwrap()).unwrap();
             peer_wire::resolve(&mut copy, &peer_wire::test_util::AnyPeer).unwrap();
             copy
         }
@@ -3858,10 +3866,10 @@ mod tests {
                     .map(|name| extension(name, p::binary(&[1; 32]).into_bytes()))
                     .collect();
                 let control = original
-                    .sign(&a, b.node(), phase, &[9; 32], 0, extensions)
+                    .authenticate(&a, b.node(), phase, &[9; 32], 0, extensions)
                     .unwrap();
-                let signed = sender.sign(frame(control).unwrap()).unwrap();
-                let admitted = receiver.admit(signed).unwrap();
+                let authenticated = sender.authenticate(frame(control).unwrap()).unwrap();
+                let admitted = receiver.admit(authenticated).unwrap();
                 let control =
                     unframe(admitted, phase.response(), &peer_wire::test_util::AnyPeer).unwrap();
                 let mut wrong = original.clone();
@@ -3893,14 +3901,14 @@ mod tests {
             }
         }
         #[test]
-        fn exact_signed_controls_reject_every_binding_substitution_and_unknown_field() {
+        fn exact_authenticated_controls_reject_every_binding_substitution_and_unknown_field() {
             let env = racer_io::Env::host();
             let nodes = crate::peer::tests::signers(&env);
             let scope = scope();
             let original = binding(&scope);
-            let signed = || {
+            let authenticated = || {
                 original
-                    .sign(
+                    .authenticate(
                         &nodes[0],
                         nodes[1].node(),
                         Phase::Finish,
@@ -3934,7 +3942,7 @@ mod tests {
                 };
                 assert!(
                     expected
-                        .verify(&nodes[1], peer, signed(), &[phase], &previous, 0)
+                        .verify(&nodes[1], peer, authenticated(), &[phase], &previous, 0)
                         .is_err()
                 );
             }
@@ -3948,16 +3956,16 @@ mod tests {
                     .verify(
                         &nodes[1],
                         nodes[0].node(),
-                        nodes[0].sign(head).unwrap(),
+                        nodes[0].authenticate(head).unwrap(),
                         &[Phase::Finish],
                         &[9; 32],
                         0,
                     )
                     .is_err()
             );
-            let signed = signed();
-            let copied = copy(&signed);
-            for control in [signed, copied] {
+            let authenticated = authenticated();
+            let copied = copy(&authenticated);
+            for control in [authenticated, copied] {
                 original
                     .verify(
                         &nodes[1],

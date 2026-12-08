@@ -43,7 +43,7 @@ impl Limits {
 pub enum Outcome {
     /// Authenticated successful work: closes the circuit and recovers the limit.
     Verified,
-    /// The peer answered without doing the work (a signed overload): closes the circuit only.
+    /// The peer answered without doing the work (a authenticated overload): closes the circuit only.
     Answered,
     /// A failure attributable to the peer itself.
     PeerFailure,
@@ -328,7 +328,7 @@ impl<K: Eq + Hash + Clone, P: Clone> PeerHealth<K, P> {
         }
     }
 
-    /// `peer` signed an `Overloaded`: alive but busy, so readers visit it last for the quiet
+    /// `peer` authenticated an `Overloaded`: alive but busy, so readers visit it last for the quiet
     /// time. Otherwise a retried read repeats the same deterministic walk and is shed again.
     pub fn shed(&mut self, peer: &K, subject: P, now: Instant) {
         let timing = self.timing;

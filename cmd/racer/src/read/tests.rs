@@ -456,6 +456,7 @@ mod flight {
                 waiters_per_flight: 2,
             },
         );
+        let captured = crate::telemetry::capture();
         let failures = crate::telemetry::Failures::default();
         flights
             .admission
@@ -472,8 +473,7 @@ mod flight {
             flights.join_copy(&test_page(), &scope),
             Err(Error::FlightFull)
         ));
-        let mut text = String::new();
-        failures.write_gate_events(&mut text).unwrap();
+        let text = captured.text();
         assert!(text.contains("gate=WaiterCap"), "{text}");
         drop(second);
         drop(follow(&flights, test_page(), &scope));
@@ -700,6 +700,7 @@ mod flight {
                 waiters_per_flight: 8,
             },
         );
+        let captured = crate::telemetry::capture();
         let failures = crate::telemetry::Failures::default();
         flights
             .admission
@@ -723,12 +724,9 @@ mod flight {
             waiting.as_mut().poll(&mut cx),
             Poll::Ready(Err(Error::DeadlineExceeded))
         ));
-        let mut text = String::new();
-        failures.write_flight_expiry(&mut text).unwrap();
-        assert!(text.contains("total=0 retained=0"));
-        text.clear();
-        failures.write_gate_events(&mut text).unwrap();
-        assert!(text.contains("reason=ScopeDeadline kind=Join events=1"));
+        let text = captured.text();
+        assert!(!text.contains("stage=flight-expiry"), "{text}");
+        assert!(text.contains("reason=ScopeDeadline"), "{text}");
         drop(active);
     }
 
@@ -837,6 +835,7 @@ mod flight {
             )
             .unwrap(),
         );
+        let captured = crate::telemetry::capture();
         let failures = crate::telemetry::Failures::default();
         flights
             .admission
@@ -854,9 +853,8 @@ mod flight {
             Poll::Ready(Err(Error::Overloaded))
         ));
         drop(overflow);
-        let mut output = String::new();
-        failures.write_gate_events(&mut output).unwrap();
-        assert!(output.contains("reason=QueueFull kind=Join events=1"));
+        let output = captured.text();
+        assert!(output.contains("reason=QueueFull"), "{output}");
         head_scope.cancel().unwrap();
         assert!(matches!(
             head.as_mut().poll(&mut cx),
@@ -942,6 +940,7 @@ mod flight {
     #[test]
     fn bounded_admission_original_deadline_and_allowance_are_distinct() {
         for original_expires in [false, true] {
+            let captured = crate::telemetry::capture();
             let clock = racer_io::SimClock::new(741);
             let env = racer_io::Env::new(racer_io::Driver::Uring, clock.ctx(0));
             let now = env.ctx.clock.now();
@@ -999,31 +998,25 @@ mod flight {
             drop(waiting);
             assert_eq!(budget.deadline(), original);
             assert_eq!(budget.remaining_attempts(), 3);
-            let mut events = String::new();
-            failures.write_gate_events(&mut events).unwrap();
+            let events = captured.text();
             let reason = if original_expires {
                 "BudgetDeadline"
             } else {
                 "AllowanceExpired"
             };
-            assert!(
-                events.contains(&format!("reason={reason} kind=Join events=1")),
-                "{events}"
-            );
+            assert!(events.contains(&format!("reason={reason}")), "{events}");
             assert!(events.contains("last_observed_cause=Some(FlightQuota) cause_time=prior_observation_not_terminal_capacity"), "{events}");
-            let mut expiry = String::new();
-            failures.write_flight_expiry(&mut expiry).unwrap();
             if original_expires {
-                assert!(expiry.contains("total=0 retained=0"), "{expiry}");
+                assert!(!events.contains("stage=flight-expiry"), "{events}");
             } else {
-                assert!(expiry.contains("total=1 retained=1"), "{expiry}");
+                assert!(events.contains("stage=flight-expiry"), "{events}");
                 assert!(
-                    expiry.contains("total_entries=1 sampled=1 omitted=0 truncated=false"),
-                    "{expiry}"
+                    events.contains("total_entries=1 sampled=1 omitted=0 truncated=false"),
+                    "{events}"
                 );
-                assert!(expiry.contains("overshoot_us=0"), "{expiry}");
-                assert!(expiry.contains("caller_head=Some(true)"), "{expiry}");
-                assert!(expiry.contains("caller_age_us=Some(100000)"), "{expiry}");
+                assert!(events.contains("overshoot_us=0"), "{events}");
+                assert!(events.contains("caller_head=Some(true)"), "{events}");
+                assert!(events.contains("caller_age_us=Some(100000)"), "{events}");
             }
             drop(first);
             assert_eq!(flights.admission.used(ResourceClass::Waiter), 0);
@@ -1339,9 +1332,9 @@ mod timeouts {
                 PeerOperation::Page { .. } => PeerResponse::Miss,
                 _ => PeerResponse::Metadata(metadata),
             };
-            let (signed, binding) = sender.sign_request(request)?;
+            let (signed, binding) = sender.authenticate_request(request)?;
             let admitted = receiver.verify_request(signed)?;
-            let signed = receiver.sign_response(admitted.binding(), response)?;
+            let signed = receiver.authenticate_response(admitted.binding(), response)?;
             sender.verify_response(signed, &binding)
         }
     }
@@ -1761,6 +1754,7 @@ mod timeouts {
         for (credits, stalled, late, fails) in [(0, 0, false, true), (16, 1, true, false)] {
             let clock = racer_io::SimClock::new(198);
             let env = racer_io::Env::new(racer_io::Driver::Uring, clock.ctx(0));
+            let captured = crate::telemetry::capture();
             let mut f = Fixture::new(&env, None, stalled, late).bounded(&env, 198, 60, 24);
             f.budget = AcquisitionBudget::new(f.scope.deadline.0, credits);
             let failures = crate::telemetry::Failures::default();
@@ -1785,11 +1779,10 @@ mod timeouts {
             };
             assert_eq!(result.is_err(), fails);
             drop(resolve);
-            let mut text = String::new();
-            failures.write_candidate_final(&mut text).unwrap();
+            let text = captured.text();
             if fails {
                 assert!(matches!(result, Err(Error::Unavailable)));
-                assert!(text.contains("total=1 retained=1"), "{text}");
+                assert_eq!(text.matches("stage=candidate-final").count(), 1, "{text}");
                 assert!(text.contains("site=Exhausted"), "{text}");
                 assert!(
                     text.contains("attempt=none site=Prepare raw=None effective=Some(Unavailable)"),
@@ -1797,7 +1790,7 @@ mod timeouts {
                 );
                 assert!(f.peers.calls.borrow().is_empty());
             } else {
-                assert!(text.contains("total=0 retained=0"), "{text}");
+                assert!(!text.contains("stage=candidate-final"), "{text}");
                 assert_eq!(f.peers.calls.borrow().len(), 2);
             }
             assert_eq!(f.scope.check(), Ok(()));
@@ -1808,6 +1801,7 @@ mod timeouts {
     fn candidate_final_preserves_late_success_and_effective_deadline_error() {
         let clock = racer_io::SimClock::new(199);
         let env = racer_io::Env::new(racer_io::Driver::Uring, clock.ctx(0));
+        let captured = crate::telemetry::capture();
         let mut f = Fixture::new(&env, None, 3, true).bounded(&env, 199, 60, 24);
         let failures = crate::telemetry::Failures::default();
         f.policy = f
@@ -1831,9 +1825,8 @@ mod timeouts {
             Poll::Ready(Err(Error::Unavailable))
         ));
         drop(resolve);
-        let mut text = String::new();
-        failures.write_candidate_final(&mut text).unwrap();
-        assert!(text.contains("total=1 retained=1"), "{text}");
+        let text = captured.text();
+        assert_eq!(text.matches("stage=candidate-final").count(), 1, "{text}");
         assert_eq!(
             text.matches(
                 "raw=Some(Success) effective=Some(Unavailable) stop=Some(DeadlineExceeded)"
@@ -2048,6 +2041,7 @@ mod timeouts {
     fn candidate_final_remaining_copy_and_origin_miss_only_at_final_boundary() {
         let clock = racer_io::SimClock::new(200);
         let env = racer_io::Env::new(racer_io::Driver::Uring, clock.ctx(0));
+        let captured = crate::telemetry::capture();
         let mut f = Fixture::new(&env, Some(1), 1, true).bounded(&env, 200, 60, 24);
         let failures = crate::telemetry::Failures::default();
         f.policy = f
@@ -2083,17 +2077,15 @@ mod timeouts {
             panic!("origin authority")
         };
         drop(resolve);
-        let mut text = String::new();
-        failures.write_candidate_final(&mut text).unwrap();
-        assert!(text.contains("total=0 retained=0"));
+        let mut text = captured.text();
+        assert!(!text.contains("stage=candidate-final"), "{text}");
         assert_eq!(f.policy.origin_miss_error(&authority), Error::Unavailable);
         assert_eq!(
             f.policy
                 .final_origin_miss(&authority, &operation, &f.scope, &f.budget),
             Error::Unavailable
         );
-        text.clear();
-        failures.write_candidate_final(&mut text).unwrap();
+        text = captured.text();
         assert!(text.contains("site=OriginMiss"), "{text}");
         assert!(text.contains("stop=Some(DeadlineExceeded)"), "{text}");
         assert!(!text.contains("secret-etag"));
@@ -2110,9 +2102,8 @@ mod timeouts {
             Poll::Ready(Err(Error::Unavailable))
         ));
         drop(remaining);
-        text.clear();
-        failures.write_candidate_final(&mut text).unwrap();
-        assert!(text.contains("total=2 retained=2"), "{text}");
+        text = captured.text();
+        assert_eq!(text.matches("stage=candidate-final").count(), 2, "{text}");
         assert!(text.contains("site=RemainingCopy"), "{text}");
     }
 

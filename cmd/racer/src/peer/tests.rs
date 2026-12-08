@@ -1,4 +1,4 @@
-//! Shared signed peer fixtures and scenario suites.
+//! Shared authenticated peer fixtures and scenario suites.
 use super::*;
 use crate::admission::AdmissionPolicy;
 use crate::admission::ResourceClass;
@@ -34,7 +34,7 @@ use std::time::Duration;
 use std::time::Instant;
 
 /// Point a response at another request.
-fn unbind(response: &mut crate::peer::protocol::SignedResponse) {
+fn unbind(response: &mut crate::peer::protocol::AuthenticatedResponse) {
     std::sync::Arc::get_mut(&mut response.authentication.original)
         .unwrap()
         .head
@@ -108,7 +108,7 @@ mod body_progress {
         scope: RequestScope,
         server_scope: RequestScope,
         auth: Forwarding,
-        signed: protocol::SignedRequest,
+        signed: protocol::AuthenticatedRequest,
         binding: crate::peer::forwarding::RequestBinding,
     }
 
@@ -199,7 +199,7 @@ mod body_progress {
                 // Other cases retain their original idle/projection policy.
             }
             let auth = Forwarding::new(signers[0].clone());
-            let (signed, binding) = auth.sign_request(local).unwrap();
+            let (signed, binding) = auth.authenticate_request(local).unwrap();
             // The requester owns the deadline under test. Keep the fixture server
             // alive until the outer watchdog so crossing that deadline between
             // client and server polls cannot fail an otherwise valid assertion.
@@ -307,7 +307,7 @@ mod body_progress {
                     },
                     bytes,
                 )?;
-                let response = remote_auth.sign_response(
+                let response = remote_auth.authenticate_response(
                     req.binding(),
                     PeerResponse::Page {
                         metadata: ObjectMetadata {
@@ -844,7 +844,7 @@ mod destination_disconnect {
                 page: page.clone(),
                 mode: FetchMode::CopyOnly,
             };
-            let (signed, binding) = sender.sign_request(request).unwrap();
+            let (signed, binding) = sender.authenticate_request(request).unwrap();
             let head = encode_envelope(&signed.authentication, false, 0).unwrap();
             let client = drive(&reactor, async {
                 let sending = async {
@@ -1032,7 +1032,7 @@ mod destination_disconnect {
     }
 }
 mod encrypted_http {
-    //! Production page AEAD across independent keyrings and the signed HTTP transport.
+    //! Production page AEAD across independent keyrings and the authenticated HTTP transport.
     use super::*;
     use crate::http::Codec;
     use crate::http::Endpoint;
@@ -1248,7 +1248,7 @@ mod encrypted_http {
                 let request = auth.verify_request(codec(&admissions[1]).request(head, &scope)?)?;
                 let index = usize::from(attempt == 2 || attempt == 4);
                 let ciphertext = &pages[index];
-                let response = auth.sign_response(
+                let response = auth.authenticate_response(
                     request.binding(),
                     PeerResponse::Page {
                         metadata: ObjectMetadata {
@@ -1323,7 +1323,7 @@ mod encrypted_http {
                 request.route.deadline = turn.deadline;
                 request.origin.request = turn.request;
                 request.origin.scope = turn.clone();
-                let (signed, binding) = auth.sign_request(request)?;
+                let (signed, binding) = auth.authenticate_request(request)?;
                 let response = transfers
                     .exchange_timed(
                         endpoint.clone(),
@@ -1517,7 +1517,7 @@ mod requester_safety {
             selector: crate::model::MetadataSelector::Fresh,
             mode: crate::peer::protocol::FetchMode::CopyOnly,
         };
-        let signed = forwarding.sign_request(request).unwrap().0;
+        let signed = forwarding.authenticate_request(request).unwrap().0;
         let server = async {
             let fd = reactor
                 .accept(Rc::new(racer_io::ring::Descriptor::from(listener)), &scope)
@@ -1538,7 +1538,7 @@ mod requester_safety {
             } else {
                 PeerResponse::Miss
             };
-            let mut response = auth.sign_response(request.binding(), outcome)?;
+            let mut response = auth.authenticate_response(request.binding(), outcome)?;
             if case == "corrupt" {
                 // The session authenticates the outer frame, but the proof
                 // answers another request.
@@ -1555,7 +1555,6 @@ mod requester_safety {
                 .await
                 .map(RelayResponse::Complete)
         };
-        crate::peer::forwarding::ENVELOPE_VERIFICATIONS.with(|count| count.set(0));
         let mut work = Box::pin(async { futures::join!(client, server) });
         let mut cx = Context::from_waker(futures::task::noop_waker_ref());
         let (result, served) = loop {
@@ -1571,13 +1570,6 @@ mod requester_safety {
         };
         served.unwrap();
         drop(work);
-        // Each direct and materialized response is verified exactly once,
-        // including the tampered response, which still fails.
-        assert_eq!(
-            crate::peer::forwarding::ENVELOPE_VERIFICATIONS.with(std::cell::Cell::get),
-            1,
-            "{case} response verifications"
-        );
         if case == "corrupt" {
             assert!(result.is_err());
         } else {
@@ -1593,7 +1585,7 @@ mod requester_safety {
             metrics.count(Event::PeerVerified),
             u64::from(case == "miss")
         );
-        // A signed overload proves the peer answers: it closes the circuit
+        // An authenticated overload proves the peer answers: it closes the circuit
         // without raising the limit.
         assert_eq!(health.available(&node).unwrap(), case != "corrupt");
         assert_eq!(metrics.gauge(Gauge::PeerExchanges), 0);
@@ -1697,10 +1689,10 @@ mod timing {
                 assert_eq!(metrics.count(sum), 0);
             }
         }
-        let (signed, binding) = sender.sign_request(local).unwrap();
+        let (signed, binding) = sender.authenticate_request(local).unwrap();
         let admitted = receiver.verify_request(signed).unwrap();
         let response = receiver
-            .sign_response(
+            .authenticate_response(
                 admitted.binding(),
                 page_response(&env, &admission, admitted.request()),
             )
@@ -1800,7 +1792,7 @@ mod timing {
                 timing.begin();
                 timing.end(stage);
             }
-            let (signed, binding) = sender.sign_request(local).unwrap();
+            let (signed, binding) = sender.authenticate_request(local).unwrap();
             let admitted = receiver.verify_request(signed).unwrap();
             let response = if case == "miss" {
                 PeerResponse::Miss
@@ -1808,7 +1800,7 @@ mod timing {
                 page_response(&env, &admission, admitted.request())
             };
             let mut response = receiver
-                .sign_response(admitted.binding(), response)
+                .authenticate_response(admitted.binding(), response)
                 .unwrap();
             if case == "invalid" {
                 super::unbind(&mut response);
@@ -1924,7 +1916,7 @@ mod timing {
                     crate::peer::protocol::carrier(&received.connection)?,
                 )?;
                 let request = auth.verify_request(codec(&admission).request(head, &scope)?)?;
-                let mut response = auth.sign_response(
+                let mut response = auth.authenticate_response(
                     request.binding(),
                     page_response(&env, &admission, request.request()),
                 )?;
@@ -2057,7 +2049,7 @@ pub(super) fn codec(admission: &Rc<flow_control::Quotas<AdmissionPolicy>>) -> Se
     SecurityCodec::new(admission.clone(), BufferPool::new(admission.clone()))
 }
 
-/// Common signed HTTP plumbing. Scenarios retain their own membership and service.
+/// Common authenticated HTTP plumbing. Scenarios retain their own membership and service.
 pub(crate) struct SocketFixture {
     pub admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
     pub reactor: Rc<crate::runtime::Reactor>,
@@ -2111,17 +2103,21 @@ pub(crate) struct NoOutbound {
     pub requester: Rc<Requester>,
     _socket: SocketFixture,
 }
-pub(crate) fn signed_fixture_response(env: &racer_io::Env) -> protocol::SignedResponse {
+pub(crate) fn authenticated_fixture_response(
+    env: &racer_io::Env,
+) -> protocol::AuthenticatedResponse {
     let admission = flow_control::Quotas::new(AdmissionPolicy::new(
         crate::test_support::cluster::config(false).limits,
     ));
     let signers = signers(env);
     let sender = Forwarding::new(signers[0].clone());
     let receiver = Forwarding::new(signers[2].clone());
-    let (signed, _) = sender.sign_request(request(env, &admission, 42)).unwrap();
+    let (signed, _) = sender
+        .authenticate_request(request(env, &admission, 42))
+        .unwrap();
     let admitted = receiver.verify_request(signed).unwrap();
     receiver
-        .sign_response(admitted.binding(), PeerResponse::Miss)
+        .authenticate_response(admitted.binding(), PeerResponse::Miss)
         .unwrap()
 }
 impl NoOutbound {

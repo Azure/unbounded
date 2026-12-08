@@ -1,4 +1,4 @@
-//! Signed envelopes, routing contracts, and real socket/session exchanges.
+//! Authenticated envelopes, routing contracts, and real socket/session exchanges.
 
 use super::*;
 use racer_io::ring::IoBuffer;
@@ -16,7 +16,7 @@ fn changed_operation_credentials_replay_and_deadlines_fail() {
     let codec = codec(&admission);
     let local = request(&env, &admission, 1);
     let scope = local.origin.scope().clone();
-    let (mut signed, _) = sender.sign_request(local).unwrap();
+    let (mut signed, _) = sender.authenticate_request(local).unwrap();
     signed
         .request
         .origin
@@ -25,7 +25,9 @@ fn changed_operation_credentials_replay_and_deadlines_fail() {
         .unwrap()
         .ciphertext[0] ^= 1;
     assert!(receiver.verify_request(signed).is_err());
-    let (signed, _) = sender.sign_request(request(&env, &admission, 2)).unwrap();
+    let (signed, _) = sender
+        .authenticate_request(request(&env, &admission, 2))
+        .unwrap();
     let (envelope, _) = decode_envelope(
         encode_envelope(&signed.authentication, false, 0).unwrap(),
         false,
@@ -131,12 +133,14 @@ fn server_authenticates_before_copy_only_service_and_signs_failures() {
     );
     let local = request(&env, &admission, 1);
     let scope = local.origin.scope().clone();
-    let (mut forged, _) = sender.sign_request(local).unwrap();
+    let (mut forged, _) = sender.authenticate_request(local).unwrap();
     // Logical fields that disagree with the proof are rejected.
     forged.request.route.destination = NodeId(B.into());
     assert!(futures::executor::block_on(server.dispatch(forged, &scope)).is_err());
     assert_eq!(calls.get(), 0);
-    let (valid, binding) = sender.sign_request(request(&env, &admission, 2)).unwrap();
+    let (valid, binding) = sender
+        .authenticate_request(request(&env, &admission, 2))
+        .unwrap();
     let response = futures::executor::block_on(server.dispatch(valid, &scope)).unwrap();
     assert_eq!(calls.get(), 1);
     assert!(matches!(
@@ -159,11 +163,11 @@ fn requester_and_server_negotiate_and_exchange_over_real_tcp() {
         "cancel",
         "deadline",
     ] {
-        signed_tcp_case(&env, case);
+        authenticated_tcp_case(&env, case);
     }
 }
 
-fn signed_tcp_case(env: &racer_io::Env, case: &str) {
+fn authenticated_tcp_case(env: &racer_io::Env, case: &str) {
     use crate::topology::LinkHealth;
     use crate::topology::Member;
     use crate::topology::Membership;
@@ -617,7 +621,7 @@ fn real_http_ciphertext_fragmentation_pool_reuse_and_truncation() {
             .unwrap();
     protocol::push(&mut head, "racer-receiver", A);
     let authentication = ForwardedHead {
-        original: Arc::new(signers[2].sign(head).unwrap()),
+        original: Arc::new(signers[2].authenticate(head).unwrap()),
     };
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = Endpoint::Peer(listener.local_addr().unwrap().to_string());
@@ -700,7 +704,7 @@ fn real_http_ciphertext_fragmentation_pool_reuse_and_truncation() {
             };
             let scope = local.origin.scope().clone();
             let (signed, _) = Forwarding::new(signers[0].clone())
-                .sign_request(local)
+                .authenticate_request(local)
                 .unwrap();
             // A proposed native route without native capability must complete the
             // real signed exchange over HTTP, not merely pass a selector test.
@@ -960,7 +964,7 @@ mod established_sessions {
                 request.origin.authorization.as_mut().unwrap().ciphertext = vec![5; 8208];
             }
             let (signed, _) = Forwarding::new(self.signers[0].clone())
-                .sign_request(request)
+                .authenticate_request(request)
                 .unwrap();
             encode_envelope(&signed.authentication, false, 0).unwrap()
         }
@@ -992,60 +996,6 @@ mod established_sessions {
     }
 
     #[test]
-    fn crypto_queue_full_answers_unsigned_overload_before_verification() {
-        use std::num::NonZeroUsize;
-        let env = racer_io::Env::host();
-        let (crypto_io, _port) =
-            crate::security::pair(crate::model::WorkerId(0), 1, NonZeroUsize::new(1).unwrap());
-        let client = Rc::new(crate::security::CryptoClient::new(crypto_io));
-        let f = Fixture::with_forwarding(&env, |signers| {
-            Forwarding::with_crypto(signers[2].clone(), client.clone())
-        });
-        // Fill the one port slot and the one admission waiter; nothing completes them.
-        let forwarding = Forwarding::with_crypto(f.signers[2].clone(), client.clone());
-        let signed = |n| {
-            Forwarding::new(f.signers[0].clone())
-                .sign_request(request(&env, &f.admission, n))
-                .unwrap()
-                .0
-        };
-        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
-        let mut held = Vec::new();
-        for n in 2..4 {
-            let mut verify = Box::pin(forwarding.verify_request_async(signed(n), &f.scope));
-            assert!(verify.as_mut().poll(&mut cx).is_pending());
-            held.push(verify);
-        }
-        let (a, b) = f.sockets();
-        let (response, served) = f.drive(async {
-            let client = async {
-                let a = connection::connect(
-                    &f.io,
-                    a,
-                    f.signers[0].clone(),
-                    f.signers[2].node(),
-                    &f.scope,
-                )
-                .await?;
-                f.io.exchange_head(a, f.frame(&env, false), &f.scope).await
-            };
-            futures::join!(client, f.server.serve_connection(b, &f.scope))
-        });
-        let response = response.unwrap();
-        // The answer is the bare unsigned overload head: no envelope, no body.
-        assert!(peer_wire::is_overloaded(&response.value));
-        assert_eq!(response.connection.remaining_body(), Some(0));
-        // The holder keeps the connection, so the sender pools it (`Transfers::exchange`) rather
-        // than closing it into `TIME_WAIT` on every shed.
-        let mut connection = response.connection;
-        connection.finish_exchange().unwrap();
-        assert!(connection.is_reusable());
-        assert!(served.is_ok(), "{:?}", served.err());
-        assert_eq!(f.calls.get(), 0, "an unverified request reached service");
-        drop(held);
-    }
-
-    #[test]
     fn established_server_rejects_replayed_unbound_and_corrupted_heads_before_dispatch() {
         let env = racer_io::Env::host();
         for attack in ["duplicate", "unbound", "mac", "field"] {
@@ -1061,7 +1011,7 @@ mod established_sessions {
                 "unbound" => session.received = [0; 32],
                 _ => (),
             }
-            let mut head = session.sign(f.frame(&env, false)).unwrap();
+            let mut head = session.authenticate(f.frame(&env, false)).unwrap();
             let name = match attack {
                 "mac" => Some("racer-mac"),
                 "field" => Some("racer-peer-version"),
@@ -1104,7 +1054,7 @@ mod established_sessions {
     }
 
     #[test]
-    fn partial_signed_head_cancel_closes_socket_and_fresh_handshake_dispatches() {
+    fn partial_authenticated_head_cancel_closes_socket_and_fresh_handshake_dispatches() {
         use std::os::fd::AsRawFd;
         let env = racer_io::Env::host();
         let f = Fixture::new(&env);
@@ -1335,7 +1285,7 @@ fn hot_page_shedding(env: &racer_io::Env, mate: bool) {
             mode: FetchMode::CopyOnly,
         };
         let scope = request.origin.scope().clone();
-        let (signed, binding) = sender.sign_request(request).unwrap();
+        let (signed, binding) = sender.authenticate_request(request).unwrap();
         let response = futures::executor::block_on(server.dispatch(signed, &scope)).unwrap();
         matches!(
             sender

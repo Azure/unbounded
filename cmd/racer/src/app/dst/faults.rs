@@ -170,7 +170,7 @@ impl Harness {
         );
         p::push(&mut head, "racer-membership", self.generation);
         p::push(&mut head, "racer-receiver", &peer.0);
-        let signed = signatures.sign(head).unwrap();
+        let signed = signatures.authenticate(head).unwrap();
         let envelope = crate::peer::forwarding::ForwardedHead {
             original: Arc::new(signed),
         };

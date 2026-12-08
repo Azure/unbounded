@@ -5,6 +5,7 @@
   {"name": "RACER_ENABLE_GPU", "owner": "dataplane", "scope": "node", "kind": "enum", "values": ["auto", "true", "false"], "default": "auto", "empty_unset": false},
   {"name": "RACER_CONTROL_SEATS", "owner": "authority", "scope": "node", "kind": "text", "default": "auto", "empty_unset": true},
   {"name": "RACER_NVIDIA", "owner": "operator", "scope": "node", "kind": "enum", "values": ["off", "env", "cdi"], "default": null, "empty_unset": false},
+  {"name": "RACER_LOG", "owner": "dataplane", "scope": "node", "kind": "enum", "values": ["off", "error", "warn", "info", "debug", "trace"], "default": "info", "empty_unset": false},
   {"name": "RACER_PPROF_ENABLED", "owner": "dataplane", "scope": "node", "kind": "bool", "default": "false", "empty_unset": false},
   {"name": "RACER_NAMESPACE", "owner": "authority", "scope": "node", "kind": "text", "default": null, "empty_unset": true, "operator_set": true},
   {"name": "RACER_POD_NAME", "owner": "authority", "scope": "node", "kind": "text", "default": null, "empty_unset": true, "operator_set": true},

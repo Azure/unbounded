@@ -1263,6 +1263,7 @@ mod tests {
                 "RACER_ENABLE_GPU",
                 "RACER_CONTROL_SEATS",
                 "RACER_NVIDIA",
+                "RACER_LOG",
                 "RACER_PPROF_ENABLED",
             ]
         );

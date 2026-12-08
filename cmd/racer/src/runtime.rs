@@ -1190,6 +1190,7 @@ mod tests {
             }
             #[test]
             fn gate_events_use_late_observer_and_actual_readiness_rejection() {
+                let captured = crate::telemetry::capture();
                 let sim = simulation::SimOs::new();
                 let env = racer_io::Env::sim(&sim, racer_io::WorkerCtx::host());
                 let admission = Rc::new(flow_control::Quotas::new(
@@ -1211,14 +1212,11 @@ mod tests {
                     Poll::Ready(Err(Error::Overloaded))
                 ));
                 assert_eq!(reactor.in_flight(), 1);
-                let mut output = String::new();
-                failures.write_gate_events(&mut output).unwrap();
-                assert!(
-                    output.contains("reason=OrdinaryFull kind=Readiness events=1"),
-                    "{output}"
-                );
-                assert!(output.contains("worker=7"));
-                assert!(output.contains("used: Some(1), limit: Some(1)"));
+                let output = captured.text();
+                assert!(output.contains("reason: OrdinaryFull"), "{output}");
+                assert!(output.contains("kind: Readiness"), "{output}");
+                assert!(output.contains("worker=7"), "{output}");
+                assert!(output.contains("used: Some(1), limit: Some(1)"), "{output}");
                 drop((first, second));
                 drive(&reactor, reactor.drain()).unwrap();
                 assert_eq!(reactor.in_flight(), 0);
@@ -1286,6 +1284,7 @@ mod tests {
                 }
                 #[test]
                 fn provenance_capacity_and_completion_ownership() {
+                    let captured = crate::telemetry::capture();
                     let env = racer_io::Env::host();
                     let reactor =
                         kernel_reactor(&env, 2).expect("real io_uring reserved submissions");
@@ -1338,16 +1337,11 @@ mod tests {
                         Poll::Ready(Err(Error::Overloaded))
                     ));
                     assert!(matches!(poll(&mut send), Poll::Ready(Ok(_))));
-                    let mut events = String::new();
-                    failures.write_gate_events(&mut events).unwrap();
-                    assert!(
-                        events.contains("reason=OrdinaryFull kind=Readiness events=1"),
-                        "{events}"
-                    );
-                    assert!(
-                        events.contains("reason=ReservedFull kind=OtherIo events=1"),
-                        "{events}"
-                    );
+                    let events = captured.text();
+                    assert!(events.contains("reason: OrdinaryFull"), "{events}");
+                    assert!(events.contains("kind: Readiness"), "{events}");
+                    assert!(events.contains("reason: ReservedFull"), "{events}");
+                    assert!(events.contains("kind: OtherIo"), "{events}");
                     drop(send);
                     // Successful admission below asserts the previous reply released its slot.
                     let mut receive =

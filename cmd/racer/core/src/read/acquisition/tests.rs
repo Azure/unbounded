@@ -87,7 +87,7 @@ fn owners(version: u64, rank: Option<usize>) -> Ranked {
 fn page() -> Reply {
     Reply::Answer {
         kind: ResponseKind::Page,
-        signed: true,
+        authenticated: true,
     }
 }
 
@@ -337,7 +337,7 @@ fn origin_version_miss_starts_the_remaining_walk_without_a_failure_report() {
     let effects = h.reply(
         Reply::Answer {
             kind: ResponseKind::Miss,
-            signed: true,
+            authenticated: true,
         },
         None,
     );
@@ -443,7 +443,7 @@ fn a_failed_batch_aborts() {
 fn stale_answer() -> Reply {
     Reply::Answer {
         kind: ResponseKind::StaleMembership,
-        signed: true,
+        authenticated: true,
     }
 }
 
@@ -816,7 +816,7 @@ fn seeded_random_answers_always_terminate() {
                         id,
                         reply: Reply::Answer {
                             kind: ResponseKind::Miss,
-                            signed: true,
+                            authenticated: true,
                         },
                         answer: Some("m"),
                     },

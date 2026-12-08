@@ -83,7 +83,7 @@ pub(super) fn completed_peer_dispatches_do_not_exhaust_worker_cancellation() {
                 deadline: scope.deadline,
             },
         };
-        let (request, binding) = forwarding.sign_request(request).unwrap();
+        let (request, binding) = forwarding.authenticate_request(request).unwrap();
         let mut effective = worker_scope.clone();
         effective.request = scope.request;
         effective.deadline = scope.deadline;

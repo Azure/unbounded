@@ -1,8 +1,8 @@
 //! Correlated logical requests with monotonic budgets, attempts, and cancellation.
 use self::forwarding::Forwarding;
 use self::forwarding::VerifiedResponse;
+use self::protocol::AuthenticatedRequest;
 use self::protocol::PeerRequest;
-use self::protocol::SignedRequest;
 use self::transport::Transfers;
 use crate::error::Error;
 use crate::error::Operation;
@@ -200,7 +200,7 @@ impl PeerNetwork {
     }
 }
 
-/// Narrow a caller's scope to the signed route without creating a new cancellation
+/// Narrow a caller's scope to the authenticated route without creating a new cancellation
 /// domain or extending the original deadline.
 /// The page that selects an RDMA rail for `operation`, if any. Bodyless page
 /// pings have none: they take HTTP and never wait for an RDMA
@@ -359,10 +359,10 @@ impl Requester {
             } => script(request, membership, scope.clone()),
         }
     }
-    /// Use this exact lease for the signed route; never resolve its version again.
+    /// Use this exact lease for the authenticated route; never resolve its version again.
     pub fn exchange<'a>(
         &'a self,
-        request: SignedRequest,
+        request: AuthenticatedRequest,
         membership: std::sync::Arc<crate::topology::Membership>,
         scope: &'a RequestScope,
     ) -> Operation<'a, VerifiedResponse> {
@@ -389,28 +389,28 @@ impl Requester {
     }
 }
 
-/// Owned signed-envelope exchange. Receiving a signed response does not
+/// Owned authenticated-envelope exchange. Receiving a authenticated response does not
 /// authenticate it: callers must verify it against their retained request
 /// binding before use.
 ///
 /// ```no_run
 /// use racer::{error::Result, peer::{Requester, server::PeerServer,
-///     protocol::{PeerRequest, SignedRequest, SignedResponse}, forwarding::VerifiedResponse},
+///     protocol::{PeerRequest, AuthenticatedRequest, AuthenticatedResponse}, forwarding::VerifiedResponse},
 ///     runtime::RequestScope, topology::Membership};
 /// async fn interfaces(
 ///     client: &Requester, transport: &Requester, server: &PeerServer,
-///     local: PeerRequest, outbound: SignedRequest,
-///     inbound: SignedRequest, membership: std::sync::Arc<Membership>, scope: &RequestScope,
+///     local: PeerRequest, outbound: AuthenticatedRequest,
+///     inbound: AuthenticatedRequest, membership: std::sync::Arc<Membership>, scope: &RequestScope,
 /// ) -> Result<()> {
 ///     let verified: VerifiedResponse = client.request(local, membership.clone(), scope).await?;
-///     let _wire_response: SignedResponse = verified.into_signed();
+///     let _wire_response: AuthenticatedResponse = verified.into_authenticated();
 ///     let _exchange: VerifiedResponse = transport.exchange(outbound, membership, scope).await?;
-///     let _dispatch: SignedResponse = server.dispatch(inbound, scope).await?;
+///     let _dispatch: AuthenticatedResponse = server.dispatch(inbound, scope).await?;
 ///     Ok(())
 /// }
 /// ```
 impl NetworkRequester {
-    /// Sign a fresh attempt, exchange the full envelope, then verify the response
+    /// Authenticate a fresh attempt, exchange the full envelope, then verify the response
     /// using the binding retained from signing. Logical callers retain the proof.
     fn request<'a>(
         &'a self,
@@ -443,12 +443,12 @@ impl NetworkRequester {
             if route.nodes.len() != 2 {
                 return Err(Error::Unavailable);
             }
-            let (signed, _binding) = self.forwarding.sign_request(request)?;
+            let (authenticated, _binding) = self.forwarding.authenticate_request(request)?;
             let mut timing = PageTiming::new(&self.metrics, scope.clock().clone());
             let response = self
-                .exchange_signed(signed, membership, &scope, Some(&mut timing))
+                .exchange_authenticated(authenticated, membership, &scope, Some(&mut timing))
                 .await?;
-            // Verified once by `exchange_signed` against `binding`.
+            // Verified once by `exchange_authenticated` against `binding`.
             let transport::RelayResponse::Complete(response) = response;
             scope.check()?;
             timing.success(&response);
@@ -456,16 +456,16 @@ impl NetworkRequester {
         })
     }
 
-    /// Use this exact lease for the signed route; never resolve its version again.
+    /// Use this exact lease for the authenticated route; never resolve its version again.
     pub fn exchange<'a>(
         &'a self,
-        request: SignedRequest,
+        request: AuthenticatedRequest,
         membership: std::sync::Arc<crate::topology::Membership>,
         scope: &'a RequestScope,
     ) -> Operation<'a, VerifiedResponse> {
         Box::pin(async move {
             match self
-                .exchange_signed(request, membership, scope, None)
+                .exchange_authenticated(request, membership, scope, None)
                 .await?
             {
                 transport::RelayResponse::Complete(response) => Ok(response),
@@ -473,11 +473,11 @@ impl NetworkRequester {
         })
     }
 
-    /// Exchange one signed envelope, verify its response against the retained
+    /// Exchange one authenticated envelope, verify its response against the retained
     /// request binding, and attribute link, admission, and silence evidence.
-    fn exchange_signed<'a>(
+    fn exchange_authenticated<'a>(
         &'a self,
-        request: SignedRequest,
+        request: AuthenticatedRequest,
         membership: std::sync::Arc<crate::topology::Membership>,
         scope: &'a RequestScope,
         timing: Option<&'a mut PageTiming<'_>>,
@@ -500,7 +500,7 @@ impl NetworkRequester {
             // falls back to HTTP before exporting a window when they disagree.
             let rail_hint = rail_hint(&request.request.operation);
             let plan = if let Some(page) = &rail_hint {
-                // Routes are direct: the signed receiver is the only hop.
+                // Routes are direct: the authenticated receiver is the only hop.
                 let route = crate::topology::Route {
                     membership: membership.clone(),
                     nodes: vec![self.network.local.clone(), next.clone()],
@@ -538,14 +538,17 @@ impl NetworkRequester {
                     &scope,
                 )
                 .await;
-            // Receiving a signed envelope is not proof. Recover only after the
+            // Receiving a authenticated envelope is not proof. Recover only after the
             // complete reverse chain and original request binding are verified.
             let response = match response {
                 Ok(transport::RelayResponse::Complete(response)) => {
-                    let verified = self
-                        .forwarding
-                        .verify_response_async(response, &binding, &scope)
-                        .await
+                    let verified = scope
+                        .check()
+                        .and_then(|()| self.forwarding.verify_response(response, &binding))
+                        .and_then(|verified| {
+                            scope.check()?;
+                            Ok(verified)
+                        })
                         .map(transport::RelayResponse::Complete);
                     self.observer.result(Stage::PeerVerify, &scope, verified)
                 }

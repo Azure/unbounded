@@ -957,24 +957,6 @@ pub mod identity {
         cache: Arc<Mutex<PeerCache>>,
     }
 
-    /// Sendable verifier state. Current epochs remain shared, not snapshotted.
-    pub struct CertificateVerifier {
-        cluster: ClusterId,
-        keys: Keyring,
-        cache: Arc<Mutex<PeerCache>>,
-    }
-
-    impl CertificateVerifier {
-        /// Rebuild local ownership on the destination thread.
-        pub fn into_local(self) -> Certificates {
-            Certificates {
-                cluster: self.cluster,
-                keys: Rc::new(self.keys),
-                cache: self.cache,
-            }
-        }
-    }
-
     /// Only successful certificate validation can construct a verified peer.
     /// ```compile_fail
     /// let peer = racer_crypto::identity::VerifiedPeer { node: racer_wire::control::NodeId("forged".into()) };
@@ -1262,15 +1244,6 @@ pub mod identity {
                 cluster,
                 keys,
                 cache: Arc::new(Mutex::new(PeerCache::default())),
-            }
-        }
-
-        /// Share the bounded chain cache without sending an Rc across threads.
-        pub fn for_offload(&self) -> CertificateVerifier {
-            CertificateVerifier {
-                cluster: self.cluster.clone(),
-                keys: (*self.keys).clone(),
-                cache: self.cache.clone(),
             }
         }
 

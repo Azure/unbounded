@@ -267,27 +267,35 @@ fn object_context_signature_base_vector_and_proof_preserve_opaque_bytes() {
     head.headers.retain(|h| !is_auth_field(&h.name));
     push(&mut head, "racer-receiver", node(1).0);
     let n = network(2, &racer_io::WorkerCtx::host());
-    let signed = n[0].sign(head).unwrap();
-    let digest = signed_digest(&signed).unwrap();
-    let encoded = encode_signed(&signed).unwrap();
-    let mut decoded = decode_signed(&encoded).unwrap();
+    let signed = n[0].authenticate(head).unwrap();
+    let digest = proof_digest(&signed).unwrap();
+    let encoded = encode_proof(&signed).unwrap();
+    let mut decoded = decode_proof(&encoded).unwrap();
     assert!(
-        n[1].verify_proof(decode_signed(&encoded).unwrap()).is_err(),
+        n[1].verify_proof(decode_proof(&encoded).unwrap()).is_err(),
         "unattributed proof"
     );
     resolve(&mut decoded, &test_util::AnyPeer).unwrap();
-    assert_eq!(signed_digest(&decoded).unwrap(), digest);
+    assert_eq!(proof_digest(&decoded).unwrap(), digest);
     let verified = n[1].verify_proof(decoded).unwrap();
     assert_eq!(
-        verified.signed().head.unique("racer-metadata").unwrap(),
+        verified
+            .authenticated()
+            .head
+            .unique("racer-metadata")
+            .unwrap(),
         Some(metadata.as_slice())
     );
     assert_eq!(
-        verified.signed().head.unique("authorization").unwrap(),
+        verified
+            .authenticated()
+            .head
+            .unique("authorization")
+            .unwrap(),
         Some(authorization.as_slice())
     );
     for name in ["racer-metadata", "authorization"] {
-        let mut tampered = decode_signed(&encoded).unwrap();
+        let mut tampered = decode_proof(&encoded).unwrap();
         resolve(&mut tampered, &test_util::AnyPeer).unwrap();
         let value = &mut tampered
             .head
@@ -297,7 +305,7 @@ fn object_context_signature_base_vector_and_proof_preserve_opaque_bytes() {
             .unwrap()
             .value;
         *value.last_mut().unwrap() ^= 1;
-        assert_ne!(signed_digest(&tampered).unwrap(), digest);
+        assert_ne!(proof_digest(&tampered).unwrap(), digest);
     }
 }
 
@@ -386,15 +394,15 @@ fn handshake_signature_rejects_any_field_mutation() {
 fn proofs_are_attributed_to_their_carrier_and_addressed_receiver() {
     struct Only(NodeId);
     impl Carrier for Only {
-        fn authenticate(&self, signer: &NodeId) -> Option<Peer> {
+        fn attribute(&self, signer: &NodeId) -> Option<Peer> {
             (signer == &self.0).then(|| Peer::new(signer.clone()))
         }
     }
     let n = network(3, &racer_io::WorkerCtx::host());
-    let original = n[0].sign(head()).unwrap();
+    let original = n[0].authenticate(head()).unwrap();
     assert_eq!(original.peer.as_ref().unwrap().node(), n[0].node());
-    let encoded = encode_signed(&original).unwrap();
-    let decode = || decode_signed(&encoded).unwrap();
+    let encoded = encode_proof(&original).unwrap();
+    let decode = || decode_proof(&encoded).unwrap();
     // A carrier whose peer is not the proof's signer rejects it.
     assert_eq!(
         resolve(&mut decode(), &Only(n[2].node().clone())),
@@ -420,7 +428,7 @@ fn proofs_are_attributed_to_their_carrier_and_addressed_receiver() {
     // Callers may not stamp authentication fields themselves.
     let mut forged = head();
     push(&mut forged, "racer-signer", &n[2].node().0);
-    assert_eq!(n[0].sign(forged).err(), Some(Error::InvalidRequest));
+    assert_eq!(n[0].authenticate(forged).err(), Some(Error::InvalidRequest));
 }
 
 #[test]
@@ -433,7 +441,7 @@ fn retained_request_deadline_bounds_authority() {
     push(&mut head, "racer-kind", "request");
     let deadline = millis(sim_ctx.clock.wall_now()).unwrap() + 120_000;
     push(&mut head, "racer-route-deadline", deadline);
-    let signed = n[0].sign(head).unwrap();
+    let signed = n[0].authenticate(head).unwrap();
     clock.advance(Duration::from_secs(60));
     n[1].verify_retained_request(&signed, deadline).unwrap();
     assert!(matches!(
@@ -450,8 +458,8 @@ fn retained_request_deadline_bounds_authority() {
 #[test]
 fn envelope_limits_and_canonical_fields_preserve_exact_bytes() {
     let n = network(2, &racer_io::WorkerCtx::host());
-    let signed = n[0].sign(head()).unwrap();
-    let encoded = encode_signed(&signed).unwrap();
+    let signed = n[0].authenticate(head()).unwrap();
+    let encoded = encode_proof(&signed).unwrap();
     let auth = ForwardedHead {
         original: Arc::new(signed),
     };
@@ -463,7 +471,7 @@ fn envelope_limits_and_canonical_fields_preserve_exact_bytes() {
         )
         .unwrap();
         assert_eq!(actual, length);
-        assert_eq!(encode_signed(&decoded.original).unwrap(), encoded);
+        assert_eq!(encode_proof(&decoded.original).unwrap(), encoded);
     }
     assert!(encode_envelope(&auth, true, MAX_BODY + 1).is_err());
     assert!(encode_envelope(&auth, false, 1).is_err());
@@ -482,7 +490,7 @@ fn envelope_limits_and_canonical_fields_preserve_exact_bytes() {
     assert!(decode_envelope(duplicate, false, &test_util::AnyPeer).is_err());
     let mut trailing = STANDARD.decode(&encoded).unwrap();
     trailing.extend_from_slice(b"extra");
-    assert!(decode_signed(STANDARD.encode(trailing).as_bytes()).is_err());
+    assert!(decode_proof(STANDARD.encode(trailing).as_bytes()).is_err());
     for value in [b"YQ".as_slice(), b"YR=="] {
         assert_eq!(decode_binary(value), Err(Error::Unauthorized));
     }
@@ -569,21 +577,21 @@ fn control_chain_rejects_phase_previous_identity_and_extension_substitution() {
     };
     assert!(
         binding
-            .sign(&n[0], n[1].node(), Phase::Accept, &[0; 32], 0, vec![])
+            .authenticate(&n[0], n[1].node(), Phase::Accept, &[0; 32], 0, vec![])
             .is_err(),
         "accept names a grant"
     );
     let accept = binding
-        .sign(&n[0], n[1].node(), Phase::Accept, &[0; 32], 0, grant())
+        .authenticate(&n[0], n[1].node(), Phase::Accept, &[0; 32], 0, grant())
         .unwrap();
     assert_eq!(Binding::parse_accept(&accept).unwrap(), binding);
-    let previous = signed_digest(&accept).unwrap();
+    let previous = proof_digest(&accept).unwrap();
     binding
         .verify(&n[1], n[0].node(), accept, &[Phase::Accept], &[0; 32], 0)
         .unwrap();
     for fault in 0..4 {
         let signed = binding
-            .sign(&n[0], n[1].node(), Phase::Finish, &previous, 0, vec![])
+            .authenticate(&n[0], n[1].node(), Phase::Finish, &previous, 0, vec![])
             .unwrap();
         let allowed = if fault == 0 {
             Phase::Complete
@@ -638,7 +646,7 @@ fn control_chain_rejects_phase_previous_identity_and_extension_substitution() {
 fn request_builders_supply_host_for_strict_http_codec() {
     use crate::control::{Binding, Phase};
     let n = network(2, &racer_io::WorkerCtx::host());
-    let original = n[0].sign(head()).unwrap();
+    let original = n[0].authenticate(head()).unwrap();
     let auth = ForwardedHead {
         original: Arc::new(original),
     };
@@ -670,7 +678,7 @@ fn request_builders_supply_host_for_strict_http_codec() {
 
     let mut duplicate = head();
     push(&mut duplicate, "Host", "");
-    assert!(n[0].sign(duplicate).is_err());
+    assert!(n[0].authenticate(duplicate).is_err());
 }
 
 #[test]
@@ -697,22 +705,22 @@ fn rdma_link_request_and_response_roundtrip_and_reject_substitution() {
     ));
 
     // Success: both directions, with and without a known signer.
-    let signed = request.sign(&n[0], n[1].node()).unwrap();
+    let signed = request.authenticate(&n[0], n[1].node()).unwrap();
     let (verified, parsed) = RdmaLink::verify(
         &n[1],
         None,
-        request.sign(&n[0], n[1].node()).unwrap(),
+        request.authenticate(&n[0], n[1].node()).unwrap(),
         false,
     )
     .unwrap();
     assert_eq!(parsed, request);
     assert_eq!(verified.peer().node(), n[0].node());
     assert!(signed.head.unique(SETUP_FIELD).unwrap().is_some());
-    let signed = response.sign(&n[1], n[0].node()).unwrap();
+    let signed = response.authenticate(&n[1], n[0].node()).unwrap();
     let (_, parsed) = RdmaLink::verify(
         &n[0],
         Some(n[1].node()),
-        response.sign(&n[1], n[0].node()).unwrap(),
+        response.authenticate(&n[1], n[0].node()).unwrap(),
         true,
     )
     .unwrap();
@@ -725,7 +733,7 @@ fn rdma_link_request_and_response_roundtrip_and_reject_substitution() {
         RdmaLink::verify(
             &n[0],
             None,
-            response.sign(&n[1], n[0].node()).unwrap(),
+            response.authenticate(&n[1], n[0].node()).unwrap(),
             false
         )
         .is_err()
@@ -734,7 +742,7 @@ fn rdma_link_request_and_response_roundtrip_and_reject_substitution() {
         RdmaLink::verify(
             &n[0],
             Some(n[2].node()),
-            response.sign(&n[1], n[0].node()).unwrap(),
+            response.authenticate(&n[1], n[0].node()).unwrap(),
             true
         )
         .is_err()
@@ -743,7 +751,7 @@ fn rdma_link_request_and_response_roundtrip_and_reject_substitution() {
         RdmaLink::verify(
             &n[2],
             None,
-            response.sign(&n[1], n[0].node()).unwrap(),
+            response.authenticate(&n[1], n[0].node()).unwrap(),
             true
         )
         .is_err()
@@ -795,7 +803,7 @@ fn rdma_link_request_and_response_roundtrip_and_reject_substitution() {
     let mut extra = request.head().unwrap();
     push(&mut extra, "racer-extra", "1");
     push(&mut extra, "racer-receiver", &n[1].node().0);
-    let signed = n[0].sign(extra).unwrap();
+    let signed = n[0].authenticate(extra).unwrap();
     assert!(RdmaLink::verify(&n[1], None, signed, false).is_err());
 }
 

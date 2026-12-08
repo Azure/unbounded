@@ -1395,9 +1395,9 @@ fn composes_http_and_optional_rdma_without_operational_side_effects() {
         );
         assert_eq!(
             Rc::strong_count(&crypto),
-            5,
-            "runtime, page facade, forwarding, and host-read delivery share one local crypto \
-             client; RDMA holds none"
+            4,
+            "runtime, page facade, and host-read delivery share one local crypto client; \
+             forwarding and RDMA hold none"
         );
         let second_admission = Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(
             config.limits.clone(),

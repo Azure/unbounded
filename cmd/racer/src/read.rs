@@ -494,7 +494,7 @@ impl LocalPageService for Coordinator {
         Box::pin(async move {
             scope.check()?;
             let requester = verified.origin().node().clone();
-            let request = verified.into_signed().request;
+            let request = verified.into_authenticated().request;
             crate::peer::check_membership(&request, &membership)?;
             if request.route.request != scope.request
                 || request.origin.request != request.route.request

@@ -795,7 +795,10 @@ fn owners(version: u64, rank: Option<usize>) -> Ranked {
 }
 
 fn answer(kind: ResponseKind) -> Event {
-    Event::Reply(Reply::Answer { kind, signed: true })
+    Event::Reply(Reply::Answer {
+        kind,
+        authenticated: true,
+    })
 }
 
 const START: Event = Event::Start { local_hit: false };
@@ -920,7 +923,7 @@ fn fills() {
         ("skip", no_wait, stale(5, false, &[]), "Rank { ranking: Current, version: None }\nProbe(Probe { index: 0, canonical: 0, mode: Acquire, remaining_opportunities: 3, route: SharedRoute, previous: false })\nRefresh silence=Answered\nProbe(Probe { index: 1, canonical: 1, mode: Acquire, remaining_opportunities: 2, route: SharedRoute, previous: false }) outcome=Ok(StaleDestination) notes=0x41\nv5 waits=0 handoff=[]"),
         // A reader's probe of rank 0 timing out asks a ping; the next owner's own shed is busy,
         // not hung; a transport `Overloaded` is no silence evidence.
-        ("silence", production, reader(&[Event::Reply(Reply::TimedOut), answer(ResponseKind::Overloaded), Event::Reply(Reply::Answer { kind: ResponseKind::Overloaded, signed: false })]), "Rank { ranking: Current, version: None }\nProbe(Probe { index: 0, canonical: 0, mode: Acquire, remaining_opportunities: 3, route: SharedRoute, previous: false })\nProbe(Probe { index: 1, canonical: 1, mode: Acquire, remaining_opportunities: 2, route: SharedRoute, previous: false }) outcome=Ok(TimedOut) silence=TimedOut { needed: 1 }\nProbe(Probe { index: 2, canonical: 2, mode: Acquire, remaining_opportunities: 1, route: SharedRoute, previous: false }) outcome=Ok(Shed) silence=Shed\nDone(Err(Unavailable)) outcome=Ok(Probe(Overloaded)) notes=0x200\nv5 waits=0 handoff=[]"),
+        ("silence", production, reader(&[Event::Reply(Reply::TimedOut), answer(ResponseKind::Overloaded), Event::Reply(Reply::Answer { kind: ResponseKind::Overloaded, authenticated: false })]), "Rank { ranking: Current, version: None }\nProbe(Probe { index: 0, canonical: 0, mode: Acquire, remaining_opportunities: 3, route: SharedRoute, previous: false })\nProbe(Probe { index: 1, canonical: 1, mode: Acquire, remaining_opportunities: 2, route: SharedRoute, previous: false }) outcome=Ok(TimedOut) silence=TimedOut { needed: 1 }\nProbe(Probe { index: 2, canonical: 2, mode: Acquire, remaining_opportunities: 1, route: SharedRoute, previous: false }) outcome=Ok(Shed) silence=Shed\nDone(Err(Unavailable)) outcome=Ok(Probe(Overloaded)) notes=0x200\nv5 waits=0 handoff=[]"),
         // Rank 0 answers an owner's delegation that its own acquisition failed.
         ("rank 0 failed", production, then(owner_walk(1), &[answer(ResponseKind::Unavailable)]), "Rank { ranking: Current, version: None }\nRank { ranking: Previous, version: Some(4) }\nProbe(Probe { index: 0, canonical: 0, mode: Acquire, remaining_opportunities: 2, route: FundedRoute, previous: false })\nRank { ranking: Authority, version: Some(5) } outcome=Ok(Failed) silence=Answered rank0_probe\nv5 waits=0 handoff=[]"),
     ];
@@ -1008,11 +1011,11 @@ fn a_busy_or_silent_rank0_withholds_origin_until_it_is_held_silent() {
             Reply::TimedOut,
             Reply::Answer {
                 kind: ResponseKind::Overloaded,
-                signed: false,
+                authenticated: false,
             },
             Reply::Answer {
                 kind: ResponseKind::FlightFull,
-                signed: true,
+                authenticated: true,
             },
         ] {
             assert_eq!(walk(reply), (false, None), "{reply:?} at step {step}");
@@ -1139,7 +1142,7 @@ fn owners_that_only_shed_are_overloaded_not_unavailable() {
     let shed = answer(ResponseKind::Overloaded);
     let overload = Event::Reply(Reply::Answer {
         kind: ResponseKind::Overloaded,
-        signed: false,
+        authenticated: false,
     });
     let full = answer(ResponseKind::FlightFull);
     // Every owner shed or had a full flight, or a transport refused for load, mixed with local

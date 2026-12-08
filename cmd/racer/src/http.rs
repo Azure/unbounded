@@ -180,7 +180,7 @@ impl http1::connection::State<Error> for State {
 
     fn sign(&mut self, head: MessageHead) -> Result<MessageHead> {
         match &mut self.session {
-            Some(session) => session.sign(head).map_err(Into::into),
+            Some(session) => session.authenticate(head).map_err(Into::into),
             None => Ok(head),
         }
     }

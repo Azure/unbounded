@@ -1057,9 +1057,12 @@ impl Ranked {
 /// A peer's answer to [`Action::Probe`], before payload validation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Reply {
-    /// An authenticated response; `signed` when the destination itself, not
-    /// the destination itself signed it.
-    Answer { kind: ResponseKind, signed: bool },
+    /// An authenticated response; `authenticated` when the destination itself, not
+    /// the destination itself authenticated it.
+    Answer {
+        kind: ResponseKind,
+        authenticated: bool,
+    },
     /// Sent, but unanswered within the attempt's own time bound while the
     /// request's scope still runs.
     TimedOut,
@@ -1221,8 +1224,8 @@ pub struct Fill<R = (), M = (), A = ()> {
     continuation: Continuation,
     walk: Walking,
     probe: Option<Probe>,
-    /// The last answer was signed by its destination.
-    signed: bool,
+    /// The last answer was authenticated by its destination.
+    authenticated: bool,
     /// Across epochs. `funding`: the last walk could not fund a probe.
     pub retried: bool,
     pub fell_back: bool,
@@ -1291,7 +1294,7 @@ impl<R, M, A> Fill<R, M, A> {
             continuation: Continuation::default(),
             walk: Walking::None,
             probe: None,
-            signed: false,
+            authenticated: false,
             retried: false,
             fell_back: false,
             fallback_denied: false,
@@ -1567,11 +1570,14 @@ impl<R, M, A> Fill<R, M, A> {
         let page = self.page();
         let no_refresh = self.pending_probe();
         let remaining = matches!(self.walk, Walking::Remaining(_));
-        self.signed = false;
+        self.authenticated = false;
         let outcome = match reply {
-            Reply::Answer { kind, signed } => {
-                self.signed = signed;
-                if signed {
+            Reply::Answer {
+                kind,
+                authenticated,
+            } => {
+                self.authenticated = authenticated;
+                if authenticated {
                     // The destination answered this node: it is not hung. One that shed the request
                     // is busy.
                     let busy = matches!(kind, ResponseKind::Overloaded | ResponseKind::FlightFull);
@@ -1583,9 +1589,9 @@ impl<R, M, A> Fill<R, M, A> {
                 }
                 match kind {
                     // The destination itself shed the request (for example a hot-page owner).
-                    ResponseKind::Overloaded if signed => Outcome::Shed,
+                    ResponseKind::Overloaded if authenticated => Outcome::Shed,
                     // The destination is fetching the page and its flight is full.
-                    ResponseKind::FlightFull if signed => Outcome::Fetching,
+                    ResponseKind::FlightFull if authenticated => Outcome::Fetching,
                     ResponseKind::StaleMembership if remaining => {
                         self.out.outcome = Some(Err(Error::IncompatibleMembership));
                         return Err(Error::IncompatibleMembership);
@@ -1596,7 +1602,9 @@ impl<R, M, A> Fill<R, M, A> {
                     ResponseKind::StaleMembership => return Ok(Action::Refresh),
                     // Rank 0 itself answered that its own acquisition failed: leave the next
                     // attempt to it.
-                    ResponseKind::Unavailable if signed && self.out.rank0_probe => Outcome::Failed,
+                    ResponseKind::Unavailable if authenticated && self.out.rank0_probe => {
+                        Outcome::Failed
+                    }
                     kind if kind.has_payload() => return Ok(Action::Validate),
                     kind => match classify(
                         kind,

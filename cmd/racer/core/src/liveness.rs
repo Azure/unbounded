@@ -3,7 +3,7 @@
 //! A timeout cannot tell a hung peer from a busy one, so it only raises a question that a ping
 //! (answered `Miss` at once) settles. The sender over the last link asks, so no relay is blamed. A
 //! silent peer fails its requests at once and is routed around until it answers anything; it is
-//! pinged again every [`Timing::hold`]. Any answer, or a signed shed, quiets it for
+//! pinged again every [`Timing::hold`]. Any answer, or a authenticated shed, quiets it for
 //! [`Timing::quiet`]. Each peer's [`Watch`] lives in its
 //! [`PeerHealth`](crate::peer_health::PeerHealth) entry.
 
@@ -30,7 +30,7 @@ pub const RANK0_TIMEOUTS: u32 = 1;
 /// only demotes it ([`Watch::unanswered`]).
 pub const NO_PING: u32 = u32::MAX;
 
-/// Classify a ping: `Ok((by_peer, unavailable))` for a signed answer, `Err(timed_out)` for none.
+/// Classify a ping: `Ok((by_peer, unavailable))` for a authenticated answer, `Err(timed_out)` for none.
 /// `Some(true)` alive, `Some(false)` silent (a relay's `Unavailable` or a timeout), `None` proves
 /// nothing.
 pub fn ping_verdict(answer: Result<(bool, bool), bool>) -> Option<bool> {
@@ -140,7 +140,7 @@ impl<P: Clone> Watch<P> {
         want
     }
 
-    /// The peer signed an `Overloaded`: answered, and busy for the quiet time.
+    /// The peer authenticated an `Overloaded`: answered, and busy for the quiet time.
     pub(crate) fn shed(&mut self, timing: Timing, now: Instant) {
         self.answered(timing, now);
         self.busy_until = Some(now + timing.quiet());

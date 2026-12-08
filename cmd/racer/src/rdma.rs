@@ -63,9 +63,9 @@ pub const SETUP_BINDING_HEADER: &str = "racer-rdma-setup-binding";
 pub const COMPLETION_HEADER: &str = "racer-rdma-complete";
 /// One bounded base64 extension of an attributed proof. The carrying session
 /// MAC authenticates every field of the head and admits it exactly once.
-pub(crate) fn signed_value(head: &VerifiedHead, name: &str, bound: usize) -> Result<Vec<u8>> {
+pub(crate) fn verified_value(head: &VerifiedHead, name: &str, bound: usize) -> Result<Vec<u8>> {
     let value = head
-        .signed()
+        .authenticated()
         .head
         .unique(name)?
         .ok_or(Error::Unauthorized)?;
@@ -380,7 +380,7 @@ fn rail_plan(
 }
 
 /// Whether a hop planned as `plan` may carry its page on `chosen`, the rail
-/// the receiver named in its signed `Accept`: the plan is RDMA and both ends
+/// the receiver named in its authenticated `Accept`: the plan is RDMA and both ends
 /// publish `chosen` in the membership's rail domain. The receiver picks the
 /// rail (see [`receiver_rail`]), so `chosen` need not be the page's hashed
 /// rail.
@@ -435,8 +435,8 @@ pub(crate) mod tests {
         use super::*;
         #[test]
         fn setup_proof_values_are_bounded_and_attributed() {
+            use crate::peer::protocol::AuthenticatedHead;
             use crate::peer::protocol::Signatures;
-            use crate::peer::protocol::SignedHead;
             use crate::test_support::security::CLUSTER;
             use crate::test_support::security::NODE;
             use crate::test_support::security::issued;
@@ -506,32 +506,32 @@ pub(crate) mod tests {
                 ],
             };
             let verified = signatures
-                .verify_proof(signatures.sign(head()).unwrap())
+                .verify_proof(signatures.authenticate(head()).unwrap())
                 .unwrap();
-            let signed = signed_value(&verified, SETUP_HEADER, 128).unwrap();
-            assert_eq!(signed, setup);
-            assert_eq!(link_setup::rail_of(&signed).unwrap(), RailId(9));
-            assert!(link_setup::Setup::decode(&signed, RailId(8)).is_err());
+            let authenticated = verified_value(&verified, SETUP_HEADER, 128).unwrap();
+            assert_eq!(authenticated, setup);
+            assert_eq!(link_setup::rail_of(&authenticated).unwrap(), RailId(9));
+            assert!(link_setup::Setup::decode(&authenticated, RailId(8)).is_err());
             assert_eq!(
-                signed_value(&verified, SETUP_BINDING_HEADER, 32).unwrap(),
+                verified_value(&verified, SETUP_BINDING_HEADER, 32).unwrap(),
                 Sha256::digest(&setup).as_slice()
             );
             // An absent extension is refused.
             assert_eq!(
-                signed_value(&verified, "racer-unsigned", 32),
+                verified_value(&verified, "racer-unsigned", 32),
                 Err(Error::Unauthorized)
             );
             assert_eq!(
-                signed_value(&verified, SETUP_HEADER, 8),
+                verified_value(&verified, SETUP_HEADER, 8),
                 Err(Error::InvalidRequest)
             );
-            let (signed, _) = verified.into_parts();
-            let mut copy = SignedHead {
-                head: signed.head,
+            let (authenticated, _) = verified.into_parts();
+            let mut copy = AuthenticatedHead {
+                head: authenticated.head,
                 peer: None,
             };
             assert!(signatures.verify_historical(&copy).is_err(), "unattributed");
-            copy.peer = signed.peer;
+            copy.peer = authenticated.peer;
             signatures.verify_proof(copy).unwrap();
         }
     }

@@ -57,7 +57,7 @@ struct Policy {
 impl State<Error> for Policy {
     fn sign(&mut self, head: MessageHead) -> Result<MessageHead> {
         match &mut self.session {
-            Some(session) => session.sign(head),
+            Some(session) => session.authenticate(head),
             None => Ok(head),
         }
     }

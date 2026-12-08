@@ -76,7 +76,7 @@ pub const fn disposition(error: Error) -> Disposition {
             F::Overloaded,
         ),
         // Busy like `Overloaded`, but the destination proved it is fetching the page; the walk
-        // tells the two apart only on a signed peer response (`ResponseKind::FlightFull`).
+        // tells the two apart only on a authenticated peer response (`ResponseKind::FlightFull`).
         Error::FlightFull => row(
             SameCandidateLater,
             Some(P::Overloaded),

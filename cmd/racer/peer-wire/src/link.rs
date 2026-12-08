@@ -67,10 +67,10 @@ impl RdmaLink {
     }
 
     /// Stamp this message for `to`.
-    pub fn sign(&self, signatures: &Signatures, to: &NodeId) -> Result<SignedHead> {
+    pub fn authenticate(&self, signatures: &Signatures, to: &NodeId) -> Result<AuthenticatedHead> {
         let mut h = self.head()?;
         push(&mut h, "racer-receiver", &to.0);
-        signatures.sign(h)
+        signatures.authenticate(h)
     }
 
     /// Parse unverified fields; parsing alone grants no authority.
@@ -98,19 +98,19 @@ impl RdmaLink {
     pub fn verify(
         signatures: &Signatures,
         from: Option<&NodeId>,
-        signed: SignedHead,
+        authenticated: AuthenticatedHead,
         response: bool,
     ) -> Result<(VerifiedHead, Self)> {
-        let link = Self::parse(&signed.head)?;
+        let link = Self::parse(&authenticated.head)?;
         if link.response() != response {
             return Err(Error::Unauthorized);
         }
-        agrees(&signed.head, &link.head()?, false)?;
+        agrees(&authenticated.head, &link.head()?, false)?;
         if let Some(from) = from
-            && node_field(&signed.head, "racer-signer")? != *from
+            && node_field(&authenticated.head, "racer-signer")? != *from
         {
             return Err(Error::Unauthorized);
         }
-        Ok((signatures.verify_proof(signed)?, link))
+        Ok((signatures.verify_proof(authenticated)?, link))
     }
 }

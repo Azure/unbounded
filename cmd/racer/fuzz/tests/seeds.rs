@@ -9,7 +9,7 @@
 
 use http1::{Codec, Header, MessageHead, StartLine};
 use page_alloc::Extent;
-use peer_wire::{Chain, ForwardedHead, SignedHead};
+use peer_wire::{Chain, ForwardedHead, AuthenticatedHead};
 use racer_wire::control;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -45,8 +45,8 @@ fn seeds(target: &str) -> Vec<(String, Vec<u8>)> {
 }
 
 /// One proof head naming its producer.
-fn proof(kind: &str) -> SignedHead {
-    SignedHead {
+fn proof(kind: &str) -> AuthenticatedHead {
+    AuthenticatedHead {
         head: MessageHead {
             start: StartLine::Request {
                 method: "GET".into(),
@@ -125,7 +125,7 @@ fn generated() -> Vec<(&'static str, &'static str, Vec<u8>)> {
     out.push((
         "peer_envelope",
         "seed-signed",
-        peer_wire::encode_signed(&auth.original).unwrap(),
+        peer_wire::encode_proof(&auth.original).unwrap(),
     ));
     let chain = Chain::new(&[vec![0x30, 0x03, 0x02, 0x01, 0x01]]).unwrap();
     out.push(("peer_envelope", "seed-chain", chain.encoded().to_vec()));
@@ -211,7 +211,7 @@ fn seeds_decode() {
     assert!(control::decode_bundle(&read("control_documents", "seed-bundle")).is_ok());
 
     for (name, data) in seeds("peer_envelope") {
-        let ok = peer_wire::decode_signed(&data).is_ok()
+        let ok = peer_wire::decode_proof(&data).is_ok()
             || Chain::decode(&data).is_ok()
             || match Codec::<()>::new(64 * 1024).decode_head(&data) {
                 Ok(Some((head, _))) => {

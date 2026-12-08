@@ -191,6 +191,12 @@ pub static TABLE: &[Var] = &[
         doc: "How the operator asks the container runtime for NVIDIA driver libraries. Read by the operator from `racer-settings`; the dataplane ignores it.",
     },
     setting(var(
+        "RACER_LOG",
+        Kind::Enum(&["off", "error", "warn", "info", "debug", "trace"]),
+        Value("info"),
+        "Maximum level for diagnostic events on stderr. `debug` adds flight, candidate and admission forensics; `trace` also adds per-gate events. Operational logs are always written.",
+    )),
+    setting(var(
         "RACER_PPROF_ENABLED",
         Kind::Bool,
         Value("false"),

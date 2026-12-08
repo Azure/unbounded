@@ -183,7 +183,7 @@ impl Session {
     /// peer, so a response is bound to the request it answers. Like the
     /// sequence number, a send that fails after this point leaves the
     /// connection unusable, never reused.
-    pub fn sign(&mut self, mut head: MessageHead) -> Result<MessageHead> {
+    pub fn authenticate(&mut self, mut head: MessageHead) -> Result<MessageHead> {
         self.check()?;
         if head.headers.iter().any(|h| is_auth_field(&h.name)) {
             return Err(Error::Unauthorized);
@@ -225,7 +225,7 @@ impl Session {
 }
 
 impl Carrier for Session {
-    fn authenticate(&self, signer: &NodeId) -> Option<Peer> {
+    fn attribute(&self, signer: &NodeId) -> Option<Peer> {
         (signer == self.state.peer.node()).then(|| self.state.peer.clone())
     }
 }

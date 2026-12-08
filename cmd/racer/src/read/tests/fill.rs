@@ -963,6 +963,7 @@ fn second_sight_completed_flight_and_current_ownership_promote_verified_copy() {
 fn network_plaintext_rechecks_pressure_cleared_after_rejection() {
     let env = racer_io::Env::host();
     for (shrink, exhausted) in [(true, false), (false, false), (true, true), (false, true)] {
+        let captured = crate::telemetry::capture();
         let mut limits = crate::test_support::cluster::config(false).limits;
         limits.plaintext_bytes = std::num::NonZeroUsize::new(858_993_459).unwrap();
         let f = fixture_with(&env, 3, Some(limits));
@@ -1024,9 +1025,8 @@ fn network_plaintext_rechecks_pressure_cleared_after_rejection() {
         );
         drop((result, page, base));
         assert_eq!(admission.used(ResourceClass::Plaintext), 0);
-        let mut out = String::new();
-        failures.write_protected(true, &mut out).unwrap();
-        assert!(out.contains("total=0 retained=0"), "{out}");
+        let out = captured.text();
+        assert!(!out.contains("stage=admission-final"), "{out}");
         assert_eq!(f.origin.calls.get(), 0);
     }
 }
@@ -1034,6 +1034,7 @@ fn network_plaintext_rechecks_pressure_cleared_after_rejection() {
 #[test]
 fn network_plaintext_cleared_pressure_retry_is_bounded_and_reports_latest_failure() {
     let env = racer_io::Env::host();
+    let captured = crate::telemetry::capture();
     let mut limits = crate::test_support::cluster::config(false).limits;
     limits.plaintext_bytes = std::num::NonZeroUsize::new(2 * PAGE_BYTES as usize).unwrap();
     let f = fixture_with(&env, 3, Some(limits));
@@ -1092,9 +1093,8 @@ fn network_plaintext_cleared_pressure_retry_is_bounded_and_reports_latest_failur
     drop(reserve);
     assert_eq!(attempts, 2);
     assert_eq!(admission.used(ResourceClass::Plaintext), 0);
-    let mut out = String::new();
-    failures.write_protected(true, &mut out).unwrap();
-    assert!(out.contains("total=1 retained=1"), "{out}");
+    let out = captured.text();
+    assert_eq!(out.matches("stage=admission-final").count(), 1, "{out}");
     assert!(out.contains("used: 33554432"), "{out}");
     assert!(out.contains("cache_used: Some(33554432)"), "{out}");
     assert!(!out.contains("16777217"), "{out}");
@@ -1103,6 +1103,7 @@ fn network_plaintext_cleared_pressure_retry_is_bounded_and_reports_latest_failur
 #[test]
 fn network_plaintext_cleared_pressure_retry_checks_original_scope() {
     for deadline in [false, true] {
+        let captured = crate::telemetry::capture();
         let clock = racer_io::SimClock::new(913);
         let sim_env = clock.ctx(0);
         let env = racer_io::Env::new(racer_io::Driver::Uring, sim_env.clone());
@@ -1153,9 +1154,8 @@ fn network_plaintext_cleared_pressure_retry_checks_original_scope() {
             matches!(result, Err(error) if error == if deadline { Error::DeadlineExceeded } else { Error::Canceled })
         );
         assert_eq!(admission.used(ResourceClass::Plaintext), 0);
-        let mut out = String::new();
-        failures.write_protected(true, &mut out).unwrap();
-        assert!(out.contains("total=0 retained=0"), "{out}");
+        let out = captured.text();
+        assert!(!out.contains("stage=admission-final"), "{out}");
     }
 }
 
@@ -1287,6 +1287,7 @@ fn idle_tiny_prefix_must_not_hide_reclaimable_full_page() {
 #[test]
 fn cooperative_reclaim_bounds_busy_cycle_and_preserves_cancellation() {
     for mode in ["busy", "cancel", "deadline"] {
+        let captured = crate::telemetry::capture();
         let cancel = mode != "busy";
         let clock = racer_io::SimClock::new(912);
         let sim_env = clock.ctx(0);
@@ -1348,14 +1349,10 @@ fn cooperative_reclaim_bounds_busy_cycle_and_preserves_cancellation() {
         for page in held {
             assert_eq!(page.plaintext.bytes(), &[1; 3]);
         }
-        let mut out = String::new();
-        failures.write_protected(true, &mut out).unwrap();
-        assert!(
-            out.contains(if cancel {
-                "total=0 retained=0"
-            } else {
-                "total=1 retained=1"
-            }),
+        let out = captured.text();
+        assert_eq!(
+            out.matches("stage=admission-final").count(),
+            usize::from(!cancel),
             "{out}"
         );
     }
@@ -1474,6 +1471,7 @@ fn ahead_plaintext_keeps_a_page_free_for_heads_and_never_waits() {
 #[test]
 fn network_plaintext_waits_for_a_release_until_its_scope_ends() {
     for mode in ["release", "deadline", "cancel"] {
+        let captured = crate::telemetry::capture();
         let clock = racer_io::SimClock::new(913);
         let sim_env = clock.ctx(0);
         let env = racer_io::Env::new(racer_io::Driver::Uring, sim_env.clone());
@@ -1530,9 +1528,8 @@ fn network_plaintext_waits_for_a_release_until_its_scope_ends() {
             }
         }
         // A wait is not a final rejection.
-        let mut out = String::new();
-        failures.write_protected(true, &mut out).unwrap();
-        assert!(out.contains("total=0 retained=0"), "{mode}: {out}");
+        let out = captured.text();
+        assert!(!out.contains("stage=admission-final"), "{mode}: {out}");
     }
 }
 
@@ -1600,6 +1597,7 @@ fn cooperative_plaintext_reclaim_keeps_cached_ciphertext() {
 #[test]
 fn final_fill_reclaim_success_and_ignored_writeback_are_silent() {
     let env = racer_io::Env::host();
+    let captured = crate::telemetry::capture();
     let f = fixture(&env);
     let admission = &f.fill.dependencies.admission;
     let failures = crate::telemetry::Failures::default();
@@ -1631,9 +1629,8 @@ fn final_fill_reclaim_success_and_ignored_writeback_are_silent() {
         )
         .unwrap();
     assert_eq!(reserved.amount(), 3);
-    let mut text = String::new();
-    failures.write_protected(true, &mut text).unwrap();
-    assert!(text.contains("total=0 retained=0"));
+    let text = captured.text();
+    assert!(!text.contains("stage=admission-final"), "{text}");
     drop((reserved, pressure));
     // No idle entry may fund the writeback's staging once Ciphertext is full.
     f.fill.dependencies.memory.evict_idle(usize::MAX).unwrap();
@@ -1654,15 +1651,15 @@ fn final_fill_reclaim_success_and_ignored_writeback_are_silent() {
         .unwrap();
     futures::executor::block_on(f.fill.publish(page, Some(dirty), &f.scope)).unwrap();
     assert_eq!(f.fill.dependencies.writer.pending_count(), 0);
-    text.clear();
-    failures.write_protected(true, &mut text).unwrap();
-    assert!(text.contains("total=0 retained=0"));
+    let text = captured.text();
+    assert!(!text.contains("stage=admission-final"), "{text}");
 }
 
 #[test]
 fn final_fill_disk_outer_retry_emits_only_exhausted_last_rejection() {
     let env = racer_io::Env::host();
     for recover in [true, false] {
+        let captured = crate::telemetry::capture();
         let f = cold_disk_fixture(&env);
         let admission = &f.fill.dependencies.admission;
         let failures = crate::telemetry::Failures::default();
@@ -1688,16 +1685,18 @@ fn final_fill_disk_outer_retry_emits_only_exhausted_last_rejection() {
             }),
         );
         assert_eq!(calls.get(), 2);
-        let mut text = String::new();
-        failures.write_protected(true, &mut text).unwrap();
+        let text = captured.text();
         if recover {
             assert!(result.unwrap().is_some());
-            assert!(text.contains("total=0 retained=0"), "{text}");
+            assert!(!text.contains("stage=admission-final"), "{text}");
         } else {
             assert!(matches!(result, Err(Error::Overloaded)));
-            assert!(text.contains("total=1 retained=1"), "{text}");
-            assert!(text.contains("site=Some(DiskCiphertext) page=Some(0)"));
-            assert!(text.contains(&format!("requested: {}", usize::MAX)));
+            assert_eq!(text.matches("stage=admission-final").count(), 1, "{text}");
+            assert!(text.contains("site=DiskCiphertext page=Some(0)"), "{text}");
+            assert!(
+                text.contains(&format!("requested: {}", usize::MAX)),
+                "{text}"
+            );
         }
         assert_eq!(f.reactor.in_flight(), 0);
         assert_eq!(f.origin.calls.get(), 0);
@@ -1707,6 +1706,7 @@ fn final_fill_disk_outer_retry_emits_only_exhausted_last_rejection() {
 #[test]
 fn final_fill_diagnostic_reports_exhaustion_not_recovered_or_optional_reserves() {
     let env = racer_io::Env::host();
+    let captured = crate::telemetry::capture();
     let mut f = fixture(&env);
     let admission = f.fill.dependencies.admission.clone();
     let failures = crate::telemetry::Failures::default();
@@ -1725,28 +1725,28 @@ fn final_fill_diagnostic_reports_exhaustion_not_recovered_or_optional_reserves()
         f.fill.reserve_origin_plaintext(&f.context.object.cache),
         Err(Error::Overloaded)
     ));
-    let mut text = String::new();
-    failures.write_protected(true, &mut text).unwrap();
-    assert!(text.contains("total=0 retained=0"));
+    let mut text = captured.text();
+    assert!(!text.contains("stage=admission-final"), "{text}");
     let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8);
     assert!(matches!(
         acquire(&mut f, &mut budget),
         Err(Error::Overloaded)
     ));
-    text.clear();
-    failures.write_protected(true, &mut text).unwrap();
-    assert!(text.contains("total=1 retained=1"), "{text}");
-    assert!(text.contains("worker=7"));
-    assert!(text.contains("site=Some(NetworkPlaintext) page=Some(0)"));
-    assert!(text.contains("class: Plaintext"));
-    assert!(text.contains("requested: 16777216"));
-    assert!(!text.contains("request=none"));
+    text = captured.text();
+    assert_eq!(text.matches("stage=admission-final").count(), 1, "{text}");
+    assert!(text.contains("worker=7"), "{text}");
+    assert!(
+        text.contains("site=NetworkPlaintext page=Some(0)"),
+        "{text}"
+    );
+    assert!(text.contains("class: Plaintext"), "{text}");
+    assert!(text.contains("requested: 16777216"), "{text}");
+    assert!(!text.contains("request=none"), "{text}");
     drop(pressure);
     let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8);
     acquire(&mut f, &mut budget).unwrap();
-    text.clear();
-    failures.write_protected(true, &mut text).unwrap();
-    assert!(text.contains("total=1 retained=1"));
+    text = captured.text();
+    assert_eq!(text.matches("stage=admission-final").count(), 1, "{text}");
 }
 pub(super) use racer_io::ring::IoBuffer;
 

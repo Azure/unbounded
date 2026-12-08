@@ -1250,10 +1250,7 @@ impl WorkerApplication {
             certificates.clone(),
             reactor.ctx().clone(),
         ));
-        let forwarding = Rc::new(Forwarding::with_crypto(
-            signatures.clone(),
-            runtime.crypto.clone(),
-        ));
+        let forwarding = Rc::new(Forwarding::new(signatures.clone()));
         let credentials = Rc::new(CredentialCrypto::new(
             keys.clone(),
             admission.clone(),

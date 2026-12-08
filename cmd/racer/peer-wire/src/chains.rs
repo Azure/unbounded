@@ -103,7 +103,7 @@ impl Chain {
 /// The authenticated session that carried a decoded proof.
 pub trait Carrier {
     /// Return the carrier's authenticated peer when it is `signer`.
-    fn authenticate(&self, signer: &NodeId) -> Option<Peer>;
+    fn attribute(&self, signer: &NodeId) -> Option<Peer>;
 }
 
 /// Read the signed chain fingerprint of a handshake head.
@@ -115,10 +115,10 @@ pub fn fingerprint(head: &MessageHead) -> Result<[u8; 32]> {
 
 /// Attribute a decoded proof to its carrier's peer. A proof whose signer is
 /// not that peer is rejected.
-pub fn resolve(signed: &mut SignedHead, carrier: &dyn Carrier) -> Result<()> {
-    signed.peer = Some(
+pub fn resolve(authenticated: &mut AuthenticatedHead, carrier: &dyn Carrier) -> Result<()> {
+    authenticated.peer = Some(
         carrier
-            .authenticate(&node_field(&signed.head, "racer-signer")?)
+            .attribute(&node_field(&authenticated.head, "racer-signer")?)
             .ok_or(Error::Unauthorized)?,
     );
     Ok(())
@@ -180,7 +180,7 @@ pub mod test_util {
     pub struct AnyPeer;
 
     impl Carrier for AnyPeer {
-        fn authenticate(&self, signer: &NodeId) -> Option<Peer> {
+        fn attribute(&self, signer: &NodeId) -> Option<Peer> {
             Some(Peer::new(signer.clone()))
         }
     }

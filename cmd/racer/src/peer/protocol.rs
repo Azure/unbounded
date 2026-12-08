@@ -1,6 +1,6 @@
-//! Signed peer operations and canonical encoding/decoding with charged ownership.
+//! Authenticated peer operations and canonical encoding/decoding with charged ownership.
 //! Binary fields use padded standard base64, integers minimal decimal, and keys
-//! lowercase hex. Encoders never include page bytes; transports preserve signed heads.
+//! lowercase hex. Encoders never include page bytes; transports preserve authenticated heads.
 
 use crate::admission::AdmissionPolicy;
 use crate::admission::ResourceClass;
@@ -39,11 +39,11 @@ use peer_wire::decode_binary;
 use peer_wire::decode_envelope;
 use peer_wire::decode_nodes;
 #[cfg(test)]
-use peer_wire::decode_signed;
+use peer_wire::decode_proof;
 #[cfg(test)]
 use peer_wire::encode_envelope;
 #[cfg(test)]
-use peer_wire::encode_signed;
+use peer_wire::encode_proof;
 use peer_wire::field;
 use peer_wire::node_field;
 use peer_wire::nodes;
@@ -75,9 +75,9 @@ pub enum FetchMode {
     Ping,
 }
 
+pub use peer_wire::AuthenticatedHead;
 /// Retained HTTP provenance and exclusively socket-owned ordered sessions.
 pub use peer_wire::Signatures;
-pub use peer_wire::SignedHead;
 pub use peer_wire::VerifiedHead;
 
 impl From<peer_wire::Error> for Error {
@@ -169,28 +169,28 @@ pub struct PeerRequest {
     pub origin: PeerOriginContext,
     pub route: RouteBudget,
 }
-/// Unsigned local result. Transport must sign it against the admitted request.
+/// Unsigned local result. Transport must authenticate it against the admitted request.
 /// The payload-generic shape and its `kind` live in racer-core.
 pub type PeerResponse = racer_core::read::PeerResponse<CiphertextPage>;
 
 /// Owned, unverified wire input/output. The original and all forwarding signatures
 /// travel with the operation, including opaque encrypted origin credentials.
 /// Verification must check that the operation and effective route agree with the
-/// original signed fields and the complete forwarding chain before admitting work.
-pub struct SignedRequest {
+/// original authenticated fields and the complete forwarding chain before admitting work.
+pub struct AuthenticatedRequest {
     pub authentication: ForwardedHead,
     pub request: PeerRequest,
 }
-/// Owned, unverified wire response, including signed misses and errors. A relay
+/// Owned, unverified wire response, including authenticated misses and errors. A relay
 /// preserves both the original head and ciphertext; it never decrypts the body.
-/// Verification checks logical response fields against the signed head and binds
-/// them to the outstanding request. Page bodies are neither signed nor hashed.
-pub struct SignedResponse {
+/// Verification checks logical response fields against the authenticated head and binds
+/// them to the outstanding request. Page bodies are neither authenticated nor hashed.
+pub struct AuthenticatedResponse {
     pub authentication: ForwardedHead,
     pub response: PeerResponse,
 }
 pub use peer_wire::{
-    MAX_ENVELOPE_HEAD, MAX_HEAD, MAX_SIGNED_HEAD, PROFILE, REQUEST_TARGET, VERSION,
+    MAX_ENVELOPE_HEAD, MAX_HEAD, MAX_PROOF_HEAD, PROFILE, REQUEST_TARGET, VERSION,
 };
 /// Per-worker progress floor: retained inbound/outbound envelopes, decoded context,
 /// signing/encoding scratch and simultaneous receive/send staging during an exchange.
@@ -442,7 +442,7 @@ fn metadata_fields(head: &mut MessageHead, metadata: &ObjectMetadata) -> Result<
     }
     Ok(())
 }
-/// Encode all response outcomes against SHA-256 of the exact original signed
+/// Encode all response outcomes against SHA-256 of the exact original authenticated
 /// request. `path` is the verified forward path including the responder.
 pub fn response_head(
     response: &PeerResponse,
@@ -740,7 +740,7 @@ impl SecurityCodec {
         &self,
         authentication: ForwardedHead,
         scope: &RequestScope,
-    ) -> Result<SignedRequest> {
+    ) -> Result<AuthenticatedRequest> {
         scope.check()?;
         let head = &authentication.original.head;
         // Reserve the complete encoded context before allocating decoded fields.
@@ -828,7 +828,7 @@ impl SecurityCodec {
             route,
         };
         peer_wire::agrees(head, &request_head(clock, &request)?, false)?;
-        Ok(SignedRequest {
+        Ok(AuthenticatedRequest {
             authentication,
             request,
         })
@@ -838,7 +838,7 @@ impl SecurityCodec {
         authentication: ForwardedHead,
         body: Vec<u8>,
         scope: &RequestScope,
-    ) -> Result<SignedResponse> {
+    ) -> Result<AuthenticatedResponse> {
         let body = if body.is_empty() {
             ResponseBody::Empty
         } else {
@@ -862,7 +862,7 @@ impl SecurityCodec {
         body: Vec<u8>,
         reservation: flow_control::Charge<AdmissionPolicy>,
         scope: &RequestScope,
-    ) -> Result<SignedResponse> {
+    ) -> Result<AuthenticatedResponse> {
         let mut buffer = self.buffers.encryption_output(reservation, body.len())?;
         buffer.as_mut_slice().copy_from_slice(&body);
         self.response_body(authentication, ResponseBody::Aligned(buffer), scope)
@@ -873,7 +873,7 @@ impl SecurityCodec {
         authentication: ForwardedHead,
         body: ResponseBody,
         scope: &RequestScope,
-    ) -> Result<SignedResponse> {
+    ) -> Result<AuthenticatedResponse> {
         scope.check()?;
         let head = &authentication.original.head;
         let outcome = field(head, "racer-outcome")?;
@@ -924,7 +924,7 @@ impl SecurityCodec {
         let binding = array(head, "racer-request-binding")?;
         let path = decode_nodes(field(head, "racer-response-path")?.as_bytes())?;
         peer_wire::agrees(head, &response_head(&response, &binding, &path)?, false)?;
-        Ok(SignedResponse {
+        Ok(AuthenticatedResponse {
             authentication,
             response,
         })
@@ -1179,7 +1179,7 @@ pub(crate) mod tests {
             .unwrap();
             push(&mut head, "racer-receiver", &signers[0].node().0);
             let authentication = ForwardedHead {
-                original: std::sync::Arc::new(signers[2].sign(head).unwrap()),
+                original: std::sync::Arc::new(signers[2].authenticate(head).unwrap()),
             };
             drop(response);
             let scope = RequestScope::host(
@@ -1282,7 +1282,7 @@ pub(crate) mod tests {
             )
             .unwrap();
             push(&mut head, "racer-receiver", &signers[0].node().0);
-            let original = std::sync::Arc::new(signers[2].sign(head).unwrap());
+            let original = std::sync::Arc::new(signers[2].authenticate(head).unwrap());
             drop(response);
             let scope = RequestScope::host(
                 RequestId([1; 16]),
@@ -1395,7 +1395,7 @@ pub(crate) mod tests {
         use super::*;
         fn envelope() -> ForwardedHead {
             ForwardedHead {
-                original: Arc::new(SignedHead {
+                original: Arc::new(AuthenticatedHead {
                     head: MessageHead {
                         start: StartLine::Response { status: 404 },
                         headers: vec![
@@ -1424,8 +1424,8 @@ pub(crate) mod tests {
             .unwrap();
             assert_eq!(length, 27);
             assert_eq!(
-                peer_wire::signed_digest(&decoded.original).unwrap(),
-                peer_wire::signed_digest(&original.original).unwrap()
+                peer_wire::proof_digest(&decoded.original).unwrap(),
+                peer_wire::proof_digest(&original.original).unwrap()
             );
             assert_eq!(decoded.original.head.headers[0].value, b"AAEC/w==");
         }
@@ -1445,7 +1445,7 @@ pub(crate) mod tests {
             let mut head = encode_envelope(&envelope(), false, 0).unwrap();
             head.headers.push(Header {
                 name: "racer-hop-1".into(),
-                value: encode_signed(&envelope().original).unwrap(),
+                value: encode_proof(&envelope().original).unwrap(),
             });
             assert!(decode_envelope(head, false, &peer_wire::test_util::AnyPeer).is_err());
             assert!(encode_envelope(&envelope(), false, 1).is_err());
@@ -1454,11 +1454,11 @@ pub(crate) mod tests {
         #[test]
         fn rejects_trailing_or_oversized_embedded_head() {
             let mut encoded = STANDARD
-                .decode(encode_signed(&envelope().original).unwrap())
+                .decode(encode_proof(&envelope().original).unwrap())
                 .unwrap();
             encoded.extend_from_slice(b"extra");
-            assert!(decode_signed(STANDARD.encode(encoded).as_bytes()).is_err());
-            assert!(decode_signed(&vec![b'A'; MAX_SIGNED_HEAD * 2]).is_err());
+            assert!(decode_proof(STANDARD.encode(encoded).as_bytes()).is_err());
+            assert!(decode_proof(&vec![b'A'; MAX_PROOF_HEAD * 2]).is_err());
         }
         #[test]
         fn maximum_proof_heads_fit_the_outer_session_head() {
@@ -1477,8 +1477,8 @@ pub(crate) mod tests {
                     },
                 ],
             };
-            let small = signers[0].sign(head).unwrap();
-            let codec = Codec::new(MAX_SIGNED_HEAD);
+            let small = signers[0].authenticate(head).unwrap();
+            let codec = Codec::new(MAX_PROOF_HEAD);
             let length = codec.encode_head(&small.head).unwrap().len();
             head = small.head;
             head.headers
@@ -1488,14 +1488,14 @@ pub(crate) mod tests {
                 .find(|h| h.name == "padding")
                 .unwrap()
                 .value
-                .resize(1 + MAX_SIGNED_HEAD - length, b'x');
-            let maximum = signers[0].sign(head).unwrap();
+                .resize(1 + MAX_PROOF_HEAD - length, b'x');
+            let maximum = signers[0].authenticate(head).unwrap();
             assert_eq!(
                 codec.encode_head(&maximum.head).unwrap().len(),
-                MAX_SIGNED_HEAD
+                MAX_PROOF_HEAD
             );
-            let encoded = encode_signed(&maximum).unwrap();
-            assert!(encoded.len() > MAX_SIGNED_HEAD);
+            let encoded = encode_proof(&maximum).unwrap();
+            assert!(encoded.len() > MAX_PROOF_HEAD);
             let envelope = ForwardedHead {
                 original: Arc::new(maximum),
             };
@@ -1503,7 +1503,7 @@ pub(crate) mod tests {
             push(&mut outer, "racer-sequence", u64::MAX);
             push(&mut outer, "racer-mac", binary(&[0; 32]));
             assert!(Codec::new(MAX_ENVELOPE_HEAD).encode_head(&outer).is_ok());
-            let mut too_large = decode_signed(&encoded).unwrap();
+            let mut too_large = decode_proof(&encoded).unwrap();
             too_large
                 .head
                 .headers
@@ -1513,12 +1513,12 @@ pub(crate) mod tests {
                 .value
                 .push(b'x');
             assert!(matches!(
-                encode_signed(&too_large),
+                encode_proof(&too_large),
                 Err(peer_wire::Error::HeaderTooLarge)
             ));
             let mut decoded = STANDARD.decode(&encoded).unwrap();
             decoded.insert(decoded.len() - 4, b'x');
-            assert!(decode_signed(STANDARD.encode(decoded).as_bytes()).is_err());
+            assert!(decode_proof(STANDARD.encode(decoded).as_bytes()).is_err());
         }
     }
 
@@ -1603,20 +1603,22 @@ pub(crate) mod tests {
             let (mut a, mut b) = pair(&env);
             let mut original = frame();
             push(&mut original, "racer-receiver", &a.peer.node().0);
-            let proof = std::sync::Arc::new(a.signatures.sign(original).unwrap());
+            let proof = std::sync::Arc::new(a.signatures.authenticate(original).unwrap());
             let auth = ForwardedHead {
                 original: proof.clone(),
             };
             let mut previous = None;
             for sequence in 1..=2 {
-                let wire = a.sign(encode_envelope(&auth, false, 0).unwrap()).unwrap();
+                let wire = a
+                    .authenticate(encode_envelope(&auth, false, 0).unwrap())
+                    .unwrap();
                 let copy = clone_head(&wire);
                 let decoded = b.admit(wire).unwrap();
                 let (retained, _) =
                     decode_envelope(decoded, false, &peer_wire::test_util::AnyPeer).unwrap();
                 assert_eq!(
-                    peer_wire::signed_digest(&retained.original).unwrap(),
-                    peer_wire::signed_digest(&proof).unwrap()
+                    peer_wire::proof_digest(&retained.original).unwrap(),
+                    peer_wire::proof_digest(&proof).unwrap()
                 );
                 assert_eq!(b.rx, sequence);
                 if let Some(old) = previous {
@@ -1648,16 +1650,18 @@ pub(crate) mod tests {
                 peer_wire::test_util::session(a.signatures.clone(), &b.signatures, id, 0);
             let mut other_b =
                 peer_wire::test_util::session(b.signatures.clone(), &a.signatures, id, 1);
-            let old = a.sign(frame()).unwrap();
+            let old = a.authenticate(frame()).unwrap();
             b.admit(clone_head(&old)).unwrap();
             assert!(other_b.admit(clone_head(&old)).is_err());
             assert_eq!(other_b.rx, 0);
-            other_b.admit(other_a.sign(frame()).unwrap()).unwrap();
+            other_b
+                .admit(other_a.authenticate(frame()).unwrap())
+                .unwrap();
             clock.advance(Duration::from_secs(61));
             clock.set_wall_time(env.ctx.clock.wall_now() - Duration::from_secs(61));
             assert!(b.admit(old).is_err());
             assert_eq!(b.rx, 1);
-            b.admit(a.sign(frame()).unwrap()).unwrap();
+            b.admit(a.authenticate(frame()).unwrap()).unwrap();
             assert_eq!(other_b.rx, 1);
         }
         #[test]
@@ -1669,7 +1673,7 @@ pub(crate) mod tests {
             let (mut a, mut b) = pair(&env);
             let bytes = std::mem::size_of_val(&a) + std::mem::size_of_val(&b);
             for sequence in 1..=5000 {
-                let h = a.sign(frame()).unwrap();
+                let h = a.authenticate(frame()).unwrap();
                 assert_eq!(number(&h, "racer-sequence").unwrap(), sequence);
                 b.admit(h).unwrap();
                 assert_eq!(b.rx, sequence);
@@ -1906,7 +1910,7 @@ pub(crate) mod tests {
                 .session
                 .as_mut()
                 .unwrap()
-                .sign(frame())
+                .authenticate(frame())
                 .unwrap();
             let bytes = Codec::new(65536).encode_head(&valid).unwrap();
             let mut dispatches = 0;
@@ -2048,7 +2052,7 @@ pub(crate) mod tests {
             push(&mut head, "signature", "racer=:fixture:");
             head
         }
-        /// Peer requests carry no cache-key MAC: a signed request verifies on
+        /// Peer requests carry no cache-key MAC: a authenticated request verifies on
         /// its node certificate alone, also after every cache key is retired.
         #[test]
         fn requests_carry_no_cache_key_mac() {
@@ -2063,9 +2067,9 @@ pub(crate) mod tests {
                 .unwrap()
                 .value = b"request".to_vec();
             push(&mut request, "racer-cache", node(88).0);
-            let signed = network[0].sign(request).unwrap();
+            let authenticated = network[0].authenticate(request).unwrap();
             for name in ["racer-request-mac", "racer-mac-key"] {
-                assert!(signed.head.unique(name).unwrap().is_none(), "{name}");
+                assert!(authenticated.head.unique(name).unwrap().is_none(), "{name}");
             }
             let keys = peer_wire::test_util::keys(&network[1]);
             keys.install(KeyringBundle {
@@ -2076,7 +2080,7 @@ pub(crate) mod tests {
                 cache_keys: vec![],
             })
             .unwrap();
-            assert!(network[1].verify_proof(signed).is_ok());
+            assert!(network[1].verify_proof(authenticated).is_ok());
         }
         #[test]
         fn signature_base_preserves_order_case_and_rejects_invalid_components() {
@@ -2177,7 +2181,7 @@ pub(crate) mod tests {
         pub(crate) fn malformed_proof_fields_are_rejected() {
             let env = racer_io::Env::host();
             let n = network(&env, 2);
-            let original = n[0].sign(head(1)).unwrap();
+            let original = n[0].authenticate(head(1)).unwrap();
             let mut duplicate = clone_head(&original);
             push(&mut duplicate.head, "Racer-Kind", "test");
             assert!(n[1].verify_historical(&duplicate).is_err());
@@ -2276,7 +2280,7 @@ pub(crate) mod tests {
             let decoded = Deadline(peer_wire::decode_deadline(&env.ctx.clock, encoded).unwrap());
             assert_eq!(encode_deadline(&env.ctx.clock, decoded).unwrap(), encoded);
             assert!(decoded.0 <= deadline.0);
-            const { assert!(MAX_SIGNED_HEAD <= MAX_HEAD) };
+            const { assert!(MAX_PROOF_HEAD <= MAX_HEAD) };
         }
     }
 }

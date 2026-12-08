@@ -354,7 +354,7 @@ impl CandidatePolicy {
         racer_core::read::demote_unanswered(order, |rank| health.answering(&ordered[rank]))
     }
 
-    /// Bound each local peer exchange independently of the signed operation ceiling.
+    /// Bound each local peer exchange independently of the authenticated operation ceiling.
     pub(crate) fn with_attempt_timeout(mut self, timeout: std::time::Duration) -> Self {
         self.attempt_timeout = timeout;
         self
@@ -843,12 +843,15 @@ impl CandidatePolicy {
         let mut answer = None;
         let reply = match response {
             Ok(response) => {
-                let signed = response.origin().node() == &destination;
+                let authenticated = response.origin().node() == &destination;
                 let kind = response.response().kind();
                 if kind.has_payload() {
                     answer = Some(response);
                 }
-                FillReply::Answer { kind, signed }
+                FillReply::Answer {
+                    kind,
+                    authenticated,
+                }
             }
             // Sent but unanswered within the attempt's own bound.
             Err(_) if exchanged.timed_out && !remaining => FillReply::TimedOut,
@@ -1363,7 +1366,7 @@ impl CandidatePolicy {
             let overall = plan.overall;
             let attempt_end = plan.attempt_end;
             let attempts = plan.remote_attempts;
-            // The local exchange may time out before the signed contract. Shortening
+            // The local exchange may time out before the authenticated contract. Shortening
             // the latter per attempt would make a later update renew provider authority.
             let signed_deadline = overall;
             if trail.is_some() {

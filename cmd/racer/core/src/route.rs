@@ -6,7 +6,7 @@ use std::time::Instant;
 /// Why a route is rejected.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RouteFault {
-    /// The signed deadline has passed.
+    /// The authenticated deadline has passed.
     DeadlineExceeded,
     /// The route is malformed: it starts at its own destination.
     Invalid,
@@ -44,7 +44,7 @@ pub enum Fault {
 /// What a node does with a verified request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Hop {
-    /// The signed membership is not one this node can resolve.
+    /// The authenticated membership is not one this node can resolve.
     StaleMembership,
     /// This node is the destination.
     Serve,
@@ -137,7 +137,7 @@ pub fn operation_link_outcome(result: Result<(), Fault>) -> Option<crate::peer_h
 /// Result of one outbound exchange, as the requester sees it after verifying the reverse chain.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Exchange {
-    /// A materialized response. `overloaded` is true for a signed overload.
+    /// A materialized response. `overloaded` is true for a authenticated overload.
     Complete { overloaded: bool },
     /// The exchange failed. `socket_failure` is true when the immediate socket failed.
     Failed { fault: Fault, socket_failure: bool },

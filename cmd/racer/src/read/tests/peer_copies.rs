@@ -112,7 +112,8 @@ impl ScriptedPeers {
                 Reply::Serve => {
                     use crate::peer::server::LocalPageService;
                     let remote = (0..4).find(|i| node(*i) == destination).unwrap();
-                    let (signed, binding) = self.signing[self.local].sign_request(request)?;
+                    let (signed, binding) =
+                        self.signing[self.local].authenticate_request(request)?;
                     let admitted = self.signing[remote].verify_request(signed)?;
                     let reply_binding = admitted.binding().clone();
                     let receiver = self.receiver.borrow().as_ref().unwrap().clone();
@@ -139,7 +140,8 @@ impl ScriptedPeers {
                         }
                         other => other,
                     };
-                    let response = self.signing[remote].sign_response(&reply_binding, response)?;
+                    let response =
+                        self.signing[remote].authenticate_response(&reply_binding, response)?;
                     return self.signing[self.local].verify_response(response, &binding);
                 }
                 Reply::Copy(copy) => PeerResponse::Page {
@@ -151,9 +153,10 @@ impl ScriptedPeers {
                 Reply::Stale => PeerResponse::StaleMembership,
             };
             let remote = (0..4).find(|i| node(*i) == destination).unwrap();
-            let (signed, binding) = self.signing[self.local].sign_request(request)?;
+            let (signed, binding) = self.signing[self.local].authenticate_request(request)?;
             let admitted = self.signing[remote].verify_request(signed)?;
-            let response = self.signing[remote].sign_response(admitted.binding(), response)?;
+            let response =
+                self.signing[remote].authenticate_response(admitted.binding(), response)?;
             self.signing[self.local].verify_response(response, &binding)
         })
     }
@@ -219,7 +222,7 @@ fn install_peers(
 }
 
 #[test]
-fn bounded_admission_reciprocal_signed_peers_reject_while_both_owners_are_full() {
+fn bounded_admission_reciprocal_authenticated_peers_reject_while_both_owners_are_full() {
     use crate::peer::server::LocalPageService;
     let env = racer_io::Env::host();
     let mut a = fixture(&env);
@@ -285,7 +288,9 @@ fn bounded_admission_reciprocal_signed_peers_reject_while_both_owners_are_full()
                 .seal(&from.context, attempt, &from.scope)
                 .unwrap(),
         };
-        let (signed, _) = signer.signing[signer.local].sign_request(request).unwrap();
+        let (signed, _) = signer.signing[signer.local]
+            .authenticate_request(request)
+            .unwrap();
         signer.signing[to].verify_request(signed).unwrap()
     };
     let mut ab = cb.serve_peer(make(&a, &pa, pb.local, 71), a.membership.clone(), &a.scope);
@@ -318,7 +323,7 @@ fn bounded_admission_reciprocal_signed_peers_reject_while_both_owners_are_full()
 }
 
 #[test]
-fn bounded_admission_signed_remote_saturation_exits_without_request_expiry() {
+fn bounded_admission_authenticated_remote_saturation_exits_without_request_expiry() {
     let env = racer_io::Env::host();
     let mut target = fixture(&env);
     install_peers(&env, &mut target, Some(0));
@@ -557,6 +562,7 @@ fn serial_zero_grant_copy_failures_and_positive_grant_acquire() {
     let drivers = Rc::new(crate::drivers::DriverQueue::new(1024));
     for attempts in [8, 16] {
         for case in ["good", "corrupt", "missing", "auth", "cancel"] {
+            let captured = crate::telemetry::capture();
             let mut f = fixture(&env);
             let (peers, ordered) = install_peers(&env, &mut f, None);
             let failures = crate::telemetry::Failures::default();
@@ -627,12 +633,18 @@ fn serial_zero_grant_copy_failures_and_positive_grant_acquire() {
             assert_eq!(budget.deadline(), deadline);
             assert_eq!(f.origin.calls.get(), 0);
             assert_eq!(f.crypto.outstanding(), 0);
-            let mut diagnostics = String::new();
-            failures.write_candidate_final(&mut diagnostics).unwrap();
+            let diagnostics = captured.text();
             if case == "good" {
-                assert!(diagnostics.contains("total=0 retained=0"));
+                assert!(
+                    !diagnostics.contains("stage=candidate-final"),
+                    "{diagnostics}"
+                );
             } else {
-                assert!(diagnostics.contains("total=1 retained=1"), "{diagnostics}");
+                assert_eq!(
+                    diagnostics.matches("stage=candidate-final").count(),
+                    1,
+                    "{diagnostics}"
+                );
                 let last = diagnostics
                     .lines()
                     .rfind(|line| line.contains("rank=2"))
@@ -1033,7 +1045,7 @@ impl Peer {
                 (),
             ));
             let remote = (0..4).find(|i| node(*i) == destination).unwrap();
-            let (signed, binding) = self.mesh.signing[self.local].sign_request(request)?;
+            let (signed, binding) = self.mesh.signing[self.local].authenticate_request(request)?;
             let admitted = self.mesh.signing[remote].verify_request(signed)?;
             let reply_binding = admitted.binding().clone();
             if self.mesh.calls.borrow().len() == 1 {
@@ -1085,7 +1097,8 @@ impl Peer {
                 }
                 other => other,
             };
-            let response = self.mesh.signing[remote].sign_response(&reply_binding, response);
+            let response =
+                self.mesh.signing[remote].authenticate_response(&reply_binding, response);
             let response = response?;
             self.mesh.signing[self.local].verify_response(response, &binding)
         })
@@ -3240,7 +3253,7 @@ fn serving_request(
             .seal(&f.context, attempt, &f.scope)
             .unwrap(),
     };
-    let (signed, _) = peers.signing[from].sign_request(request).unwrap();
+    let (signed, _) = peers.signing[from].authenticate_request(request).unwrap();
     peers.signing[peers.local].verify_request(signed).unwrap()
 }
 
@@ -3352,7 +3365,7 @@ fn page_request(
             .seal(&context, attempt, &f.scope)
             .unwrap(),
     };
-    let (signed, _) = peers.signing[from].sign_request(request).unwrap();
+    let (signed, _) = peers.signing[from].authenticate_request(request).unwrap();
     peers.signing[peers.local].verify_request(signed).unwrap()
 }
 
@@ -3734,7 +3747,9 @@ fn a_peer_joining_a_waiter_capped_flight_hears_flight_full() {
             .seal(&target.context, attempt, &target.scope)
             .unwrap(),
     };
-    let (signed, _) = peers.signing[requester].sign_request(request).unwrap();
+    let (signed, _) = peers.signing[requester]
+        .authenticate_request(request)
+        .unwrap();
     let verified = peers.signing[peers.local].verify_request(signed).unwrap();
     let response = drive(
         receiver.serve_peer(verified, target.membership.clone(), &target.scope),
