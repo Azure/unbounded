@@ -16,6 +16,28 @@ spec:
         app.kubernetes.io/name: token-refresher
     spec:
       serviceAccountName: token-refresher
+      # Prefer system pool or control-plane nodes. A singleton on a remote node
+      # is unavailable for as long as that node can't reach the API server.
+      affinity:
+        nodeAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              preference:
+                matchExpressions:
+                  - key: kubernetes.azure.com/mode
+                    operator: In
+                    values:
+                      - system
+            - weight: 100
+              preference:
+                matchExpressions:
+                  - key: node-role.kubernetes.io/control-plane
+                    operator: Exists
+      tolerations:
+        - key: CriticalAddonsOnly
+          operator: Equal
+          value: "true"
+          effect: NoSchedule
       containers:
         - name: token-refresher
           image: {{ default "ghcr.io/azure/token-refresher:dev" .Image }}
