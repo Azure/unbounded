@@ -175,8 +175,7 @@ mod flight {
     use crate::admission::AdmissionPolicy;
     use crate::admission::ResourceClass;
     use crate::error::Error;
-    use crate::error::Operation;
-    use crate::error::Result;
+    use crate::memory::AcquiredPage;
     use crate::memory::PageResult;
     use crate::model::CacheKey;
     use crate::model::ObjectId;
@@ -188,1651 +187,59 @@ mod flight {
     use crate::runtime::RequestScope;
     use crate::security::OriginContext;
     use racer_wire::control::CacheId;
+    use std::future::Future;
     use std::rc::Rc;
     use std::task::Context;
     use std::task::Poll;
     use std::task::Waker;
     use std::time::Duration;
     use std::time::Instant;
+
     fn metric_lease() -> crate::telemetry::primitives::Lease {
         crate::telemetry::Metrics::default()
             .lease(crate::telemetry::Gauge::ActiveFills)
             .unwrap()
     }
-    mod lifecycle_tests {
-        //! Waiter election, cancellation, and actual-completion fencing scenarios.
-        use super::*;
-        use crate::model::PageNumber;
 
-        /// Expiry sampling is bounded and does not confuse table and quota ownership.
-        #[test]
-        fn expiry_snapshot_coverage_completion_and_external_credit() {
-            let env = racer_io::Env::host();
-            for count in [0, 6, 9] {
-                let flights = flights(
-                    &env,
-                    FlightLimits {
-                        entries: 16,
-                        ..FlightLimits::default()
-                    },
-                );
-                let (context, scope) = (origin(), scope(&env));
-                let mut budgets: Vec<_> = (0..count).map(|_| budget()).collect();
-                let membership = std::sync::Arc::new(
-                    crate::topology::Membership::validate(
-                        racer_wire::control::MembershipVersion(1),
-                        vec![],
-                    )
-                    .unwrap(),
-                );
-                let mut waiters = Vec::new();
-                for (number, budget) in budgets.iter_mut().enumerate() {
-                    let mut page = test_page();
-                    page.number = PageNumber(number as u64);
-                    let JoinedFlight::Waiter(waiter) = flights
-                        .join(page, membership.clone(), &context, &scope, budget)
-                        .unwrap()
-                    else {
-                        panic!("waiter");
-                    };
-                    waiters.push(waiter);
-                }
-                let held = flights.reserve_copy_flight(&test_page(), &scope).unwrap();
-                let now = racer_io::Clock::host().now();
-                let facts = flights.expiry_snapshot_without_ticket(now);
-                assert_eq!(facts.total, count);
-                assert_eq!(facts.entries.iter().flatten().count(), count.min(6));
-                assert_eq!(facts.flight_used, count + 1);
-                assert_eq!(facts.caller_head, None);
-                assert_eq!(facts.caller_age_us, None);
-                assert!(
-                    facts
-                        .entries
-                        .iter()
-                        .flatten()
-                        .all(|entry| entry.stage.is_none())
-                );
-                if let Some(waiter) = waiters.first_mut() {
-                    let leader = lead(waiter);
-                    let diagnostic = flights.driver_diagnostic(&leader).unwrap();
-                    diagnostic.set(DriverStage::CandidateCompositeCall);
-                    let operation = flights.retain_operation(&leader, metric_lease()).unwrap();
-                    let entry = flights.expiry_snapshot_without_ticket(now).entries[0].unwrap();
-                    assert_eq!(entry.operations, 1);
-                    assert_eq!(entry.completing, 0);
-                    assert_eq!(entry.stage, Some(DriverStage::CandidateCompositeCall));
-                    operation.complete().unwrap();
-                    flights
-                        .publish(leader, result(&flights, test_page()))
-                        .unwrap();
-                    let entry = flights.expiry_snapshot_without_ticket(now).entries[0].unwrap();
-                    assert_eq!(entry.lifecycle, FlightState::Complete);
-                    assert_eq!(entry.waiters, 1);
-                    assert_eq!(entry.operations, 0);
-                    assert_eq!(flights.admission.used(ResourceClass::Flight), count + 1);
-                }
-                drop((held, waiters));
-                assert_eq!(flights.admission.used(ResourceClass::Flight), 0);
-            }
-        }
-
-        /// A prior cap observation is not fresh evidence when expiry is finally polled.
-        #[test]
-        fn expiry_snapshot_prior_cap_can_be_free_at_expiry() {
-            use std::future::Future;
-            let clock = racer_io::SimClock::new(742);
-            let env = racer_io::Env::new(racer_io::Driver::Uring, clock.ctx(0));
-            let flights = flights(
-                &env,
-                FlightLimits {
-                    entries: 1,
-                    ..FlightLimits::default()
-                },
-            );
-            let failures = crate::telemetry::Failures::default();
-            flights
-                .admission
-                .policy()
-                .set_observer(failures.observer(crate::model::WorkerId(0)));
-            let (context, scope) = (origin(), scope(&env));
-            let (mut first_budget, mut next_budget) = (budget(), budget());
-            let first = join(&flights, &context, &scope, &mut first_budget);
-            let mut page = test_page();
-            page.number = PageNumber(1);
-            let mut waiting = Box::pin(flights.join_wait(
-                page,
-                first.membership.clone(),
-                &context,
-                &scope,
-                &mut next_budget,
-            ));
-            let mut cx = Context::from_waker(Waker::noop());
-            assert!(waiting.as_mut().poll(&mut cx).is_pending());
-            drop(first);
-            clock.advance(Duration::from_millis(101));
-            assert!(matches!(
-                waiting.as_mut().poll(&mut cx),
-                Poll::Ready(Err(Error::Overloaded))
-            ));
-            let mut text = String::new();
-            failures.write_flight_expiry(&mut text).unwrap();
-            assert!(
-                text.contains("total_entries=0 sampled=0 omitted=0"),
-                "{text}"
-            );
-            assert!(text.contains("overshoot_us=1000"), "{text}");
-            assert!(text.contains("queue_len=1"), "{text}");
-            assert!(text.contains("flight_used=0"), "{text}");
-            text.clear();
-            failures.write_gate_events(&mut text).unwrap();
-            assert!(
-                text.contains("last_observed_cause=Some(EntryCap)"),
-                "{text}"
-            );
-        }
-
-        /// Original scope expiry wins over the allowance and emits no expiry snapshot.
-        #[test]
-        fn expiry_snapshot_scope_deadline_is_excluded() {
-            use std::future::Future;
-            let clock = racer_io::SimClock::new(743);
-            let sim_env = clock.ctx(0);
-            let env = racer_io::Env::new(racer_io::Driver::Uring, sim_env.clone());
-            let sim_ctx = sim_env.clone();
-            let flights = flights(
-                &env,
-                FlightLimits {
-                    entries: 1,
-                    ..FlightLimits::default()
-                },
-            );
-            let failures = crate::telemetry::Failures::default();
-            flights
-                .admission
-                .policy()
-                .set_observer(failures.observer(crate::model::WorkerId(0)));
-            let (context, owner_scope) = (origin(), scope(&env));
-            let short = RequestScope::on(
-                &sim_ctx.clock,
-                crate::model::RequestId([3; 16]),
-                sim_ctx.clock.now() + Duration::from_millis(50),
-            )
-            .unwrap();
-            let (mut active_budget, mut next_budget) = (budget(), budget());
-            let active = join(&flights, &context, &owner_scope, &mut active_budget);
-            let mut page = test_page();
-            page.number = PageNumber(1);
-            let mut waiting = Box::pin(flights.join_wait(
-                page,
-                active.membership.clone(),
-                &context,
-                &short,
-                &mut next_budget,
-            ));
-            let mut cx = Context::from_waker(Waker::noop());
-            assert!(waiting.as_mut().poll(&mut cx).is_pending());
-            clock.advance(Duration::from_millis(101));
-            assert!(matches!(
-                waiting.as_mut().poll(&mut cx),
-                Poll::Ready(Err(Error::DeadlineExceeded))
-            ));
-            let mut text = String::new();
-            failures.write_flight_expiry(&mut text).unwrap();
-            assert!(text.contains("total=0 retained=0"));
-            text.clear();
-            failures.write_gate_events(&mut text).unwrap();
-            assert!(text.contains("reason=ScopeDeadline kind=Join events=1"));
-        }
-
-        /// Queue fairness cannot mask original budget errors or block ready copies.
-        #[test]
-        fn bounded_admission_absent_budget_precedes_fifo_with_existing_ready_control() {
-            use std::future::Future;
-            let env = racer_io::Env::host();
-            for partial in [false, true] {
-                let flights = flights(
-                    &env,
-                    FlightLimits {
-                        entries: 1,
-                        ..FlightLimits::default()
-                    },
-                );
-                let (context, scope) = (origin(), scope(&env));
-                let (mut active_budget, mut queued_budget) = (budget(), budget());
-                let mut active = join(&flights, &context, &scope, &mut active_budget);
-                let membership = active.membership.clone();
-                let mut absent = test_page();
-                absent.number = PageNumber(1);
-                let mut queued = Box::pin(flights.join_wait(
-                    absent.clone(),
-                    membership.clone(),
-                    &context,
-                    &scope,
-                    &mut queued_budget,
-                ));
-                let mut cx = Context::from_waker(Waker::noop());
-                assert!(queued.as_mut().poll(&mut cx).is_pending());
-                assert!(scope.check().is_ok());
-                let mut expired = AcquisitionBudget::new(racer_io::Clock::host().now(), 0);
-                assert!(matches!(
-                    flights.join_for(
-                        absent.clone(),
-                        membership.clone(),
-                        &context,
-                        &scope,
-                        &mut expired,
-                        true
-                    ),
-                    Err(Error::DeadlineExceeded)
-                ));
-                let mut exhausted = AcquisitionBudget::new(scope.deadline.0, 0);
-                assert!(matches!(
-                    flights.join_for(
-                        absent.clone(),
-                        membership.clone(),
-                        &context,
-                        &scope,
-                        &mut exhausted,
-                        true
-                    ),
-                    Err(Error::Unavailable)
-                ));
-                let mut live = budget();
-                assert!(matches!(
-                    flights.join_for(
-                        absent,
-                        membership.clone(),
-                        &context,
-                        &scope,
-                        &mut live,
-                        true
-                    ),
-                    Err(Error::Overloaded)
-                ));
-                let leader = lead(&mut active);
-                let page = result(&flights, test_page());
-                if partial {
-                    flights
-                        .publish_acquired(
-                            leader,
-                            crate::memory::AcquiredPage::Ciphertext(
-                                crate::memory::UnverifiedPage {
-                                    copy: page.copy(),
-                                    disk_token: None,
-                                },
-                            ),
-                        )
-                        .unwrap();
-                    assert!(matches!(
-                        flights.join_for(
-                            test_page(),
-                            membership,
-                            &context,
-                            &scope,
-                            &mut expired,
-                            false
-                        ),
-                        Ok(JoinedFlight::Ciphertext(_))
-                    ));
-                } else {
-                    flights.publish(leader, page).unwrap();
-                    assert!(matches!(
-                        flights.join_for(
-                            test_page(),
-                            membership,
-                            &context,
-                            &scope,
-                            &mut expired,
-                            true
-                        ),
-                        Ok(JoinedFlight::Complete(_))
-                    ));
-                }
-                assert_eq!(flights.admission_state().0, 1);
-                drop((queued, active));
-                assert_eq!(flights.admission_state(), (0, 0, false));
-            }
-        }
-
-        /// Canceling the parked head notifies an already registered successor.
-        #[test]
-        fn bounded_admission_head_cancel_wakes_queued_successor() {
-            use std::future::Future;
-            let env = racer_io::Env::host();
-            let flights = flights(
-                &env,
-                FlightLimits {
-                    entries: 1,
-                    ..FlightLimits::default()
-                },
-            );
-            let (context, scope, canceled) = (origin(), scope(&env), scope(&env));
-            let (mut active_budget, mut head_budget, mut tail_budget) =
-                (budget(), budget(), budget());
-            let active = join(&flights, &context, &scope, &mut active_budget);
-            let membership = active.membership.clone();
-            let mut page = test_page();
-            page.number = PageNumber(1);
-            let mut head = Box::pin(flights.join_wait(
-                page.clone(),
-                membership.clone(),
-                &context,
-                &canceled,
-                &mut head_budget,
-            ));
-            page.number = PageNumber(2);
-            let mut tail =
-                Box::pin(flights.join_wait(page, membership, &context, &scope, &mut tail_budget));
-            let mut cx = Context::from_waker(Waker::noop());
-            assert!(head.as_mut().poll(&mut cx).is_pending());
-            let count = std::sync::Arc::new(crate::test_support::WakeCounter::default());
-            let wake = Waker::from(count.clone());
-            let mut tail_cx = Context::from_waker(&wake);
-            assert!(tail.as_mut().poll(&mut tail_cx).is_pending());
-            let before = count.count();
-            canceled.cancel().unwrap();
-            assert!(matches!(
-                head.as_mut().poll(&mut cx),
-                Poll::Ready(Err(Error::Canceled))
-            ));
-            drop(head);
-            assert!(count.count() > before);
-            assert!(tail.as_mut().poll(&mut tail_cx).is_pending());
-            let before = count.count();
-            drop(active);
-            assert!(
-                count.count() > before,
-                "successor retains capacity notification"
-            );
-            let Poll::Ready(Ok(JoinedFlight::Waiter(joined))) = tail.as_mut().poll(&mut tail_cx)
-            else {
-                panic!("successor admission");
-            };
-            drop((tail, joined));
-            assert_eq!(flights.admission_state(), (0, 0, false));
-        }
-
-        /// Real queue capacity rejects one caller and cancellation advances the head.
-        #[test]
-        fn bounded_admission_queue_overflow_and_head_cancel() {
-            use std::future::Future;
-            let env = racer_io::Env::host();
-            let mut limits = crate::test_support::cluster::config(false).limits;
-            limits.queue_entries = std::num::NonZeroUsize::new(1).unwrap();
-            let flights = Rc::new(
-                Flights::with_limits(
-                    Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(limits))),
-                    crate::test_support::availability(&env),
-                    FlightLimits {
-                        entries: 1,
-                        ..FlightLimits::default()
-                    },
-                    racer_io::Clock::host(),
-                    std::rc::Rc::new(crate::drivers::DriverQueue::new(1024)),
-                    crate::test_support::timers(&env),
-                )
-                .unwrap(),
-            );
-            let failures = crate::telemetry::Failures::default();
-            flights
-                .admission
-                .policy()
-                .set_observer(failures.observer(crate::model::WorkerId(0)));
-            let (context, scope, head_scope) = (origin(), scope(&env), scope(&env));
-            let (mut active_budget, mut head_budget, mut next_budget) =
-                (budget(), budget(), budget());
-            let active = join(&flights, &context, &scope, &mut active_budget);
-            let membership = active.membership.clone();
-            let mut page = test_page();
-            page.number = PageNumber(1);
-            let mut head = Box::pin(flights.join_wait(
-                page.clone(),
-                membership.clone(),
-                &context,
-                &head_scope,
-                &mut head_budget,
-            ));
-            let mut cx = Context::from_waker(Waker::noop());
-            assert!(head.as_mut().poll(&mut cx).is_pending());
-            let mut overflow = Box::pin(flights.join_wait(
-                page.clone(),
-                membership.clone(),
-                &context,
-                &scope,
-                &mut next_budget,
-            ));
-            assert!(matches!(
-                overflow.as_mut().poll(&mut cx),
-                Poll::Ready(Err(Error::Overloaded))
-            ));
-            drop(overflow);
-            let mut output = String::new();
-            failures.write_gate_events(&mut output).unwrap();
-            assert!(output.contains("reason=QueueFull kind=Join events=1"));
-            head_scope.cancel().unwrap();
-            assert!(matches!(
-                head.as_mut().poll(&mut cx),
-                Poll::Ready(Err(Error::Canceled))
-            ));
-            drop(head);
-            let mut next =
-                Box::pin(flights.join_wait(page, membership, &context, &scope, &mut next_budget));
-            assert!(next.as_mut().poll(&mut cx).is_pending());
-            drop(active);
-            let Poll::Ready(Ok(JoinedFlight::Waiter(joined))) = next.as_mut().poll(&mut cx) else {
-                panic!("successor after cancellation");
-            };
-            drop((next, joined));
-            assert_eq!(flights.admission_state(), (0, 0, false));
-        }
-
-        /// Immediate success creates no admission ticket, deadline, or capacity wake.
-        #[test]
-        fn bounded_admission_fast_path_and_cancel_cleanup() {
-            use std::future::Future;
-            let env = racer_io::Env::host();
-            let flights = flights(
-                &env,
-                FlightLimits {
-                    entries: 1,
-                    ..FlightLimits::default()
-                },
-            );
-            let (context, scope, canceled) = (origin(), scope(&env), scope(&env));
-            let (mut first_budget, mut second_budget) = (budget(), budget());
-            let membership = std::sync::Arc::new(
-                crate::topology::Membership::validate(
-                    racer_wire::control::MembershipVersion(1),
-                    vec![],
-                )
-                .unwrap(),
-            );
-            let mut first = Box::pin(flights.join_wait(
-                test_page(),
-                membership.clone(),
-                &context,
-                &scope,
-                &mut first_budget,
-            ));
-            let mut cx = Context::from_waker(Waker::noop());
-            let Poll::Ready(Ok(JoinedFlight::Waiter(active))) = first.as_mut().poll(&mut cx) else {
-                panic!("immediate admission");
-            };
-            assert_eq!(flights.admission_state(), (0, 0, false));
-            let mut page = test_page();
-            page.number = PageNumber(1);
-            let mut waiting = Box::pin(flights.join_wait(
-                page.clone(),
-                membership.clone(),
-                &context,
-                &canceled,
-                &mut second_budget,
-            ));
-            assert!(waiting.as_mut().poll(&mut cx).is_pending());
-            assert_eq!(flights.admission_state(), (1, 1, true));
-            canceled.cancel().unwrap();
-            assert!(matches!(
-                flights.join(page, membership, &context, &canceled, &mut budget()),
-                Err(Error::Canceled)
-            ));
-            assert!(matches!(
-                waiting.as_mut().poll(&mut cx),
-                Poll::Ready(Err(Error::Canceled))
-            ));
-            drop(waiting);
-            assert_eq!(flights.admission_state(), (0, 0, false));
-            drop((first, active));
-        }
-
-        /// Shutdown cannot report drained while a queued caller still owns admission.
-        #[test]
-        fn bounded_admission_drain_waits_for_ticket_retirement() {
-            use std::future::Future;
-            let env = racer_io::Env::host();
-            let flights = flights(
-                &env,
-                FlightLimits {
-                    entries: 1,
-                    ..FlightLimits::default()
-                },
-            );
-            let (context, scope) = (origin(), scope(&env));
-            let (mut first_budget, mut next_budget) = (budget(), budget());
-            let active = join(&flights, &context, &scope, &mut first_budget);
-            let mut page = test_page();
-            page.number = PageNumber(1);
-            let mut waiting = Box::pin(flights.join_wait(
-                page,
-                active.membership.clone(),
-                &context,
-                &scope,
-                &mut next_budget,
-            ));
-            let mut cx = Context::from_waker(Waker::noop());
-            assert!(waiting.as_mut().poll(&mut cx).is_pending());
-            drop(active);
-            let mut drain = flights.drain(&scope);
-            assert!(drain.as_mut().poll(&mut cx).is_pending());
-            assert!(matches!(
-                waiting.as_mut().poll(&mut cx),
-                Poll::Ready(Err(Error::Canceled))
-            ));
-            drop(waiting);
-            assert!(matches!(drain.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
-            assert_eq!(flights.admission_state(), (0, 0, false));
-        }
-
-        /// Admission expiry is finite, wakes without I/O, and never renews the budget.
-        #[test]
-        fn bounded_admission_original_deadline_and_allowance_are_distinct() {
-            use std::future::Future;
-            for original_expires in [false, true] {
-                let clock = racer_io::SimClock::new(741);
-                let sim_env = clock.ctx(0);
-                let env = racer_io::Env::new(racer_io::Driver::Uring, sim_env.clone());
-                let sim_ctx = sim_env.clone();
-                let now = sim_ctx.clock.now();
-                let flights = flights(
-                    &env,
-                    FlightLimits {
-                        entries: 1,
-                        ..FlightLimits::default()
-                    },
-                );
-                let failures = crate::telemetry::Failures::default();
-                flights
-                    .admission
-                    .policy()
-                    .set_observer(failures.observer(crate::model::WorkerId(0)));
-                let context = origin();
-                let scope = RequestScope::on(
-                    &sim_ctx.clock,
-                    crate::model::RequestId([0; 16]),
-                    now + Duration::from_secs(30),
-                )
-                .unwrap();
-                let mut first_budget = AcquisitionBudget::new(scope.deadline.0, 3);
-                let first = join(&flights, &context, &scope, &mut first_budget);
-                let original = now
-                    + if original_expires {
-                        Duration::from_millis(50)
-                    } else {
-                        Duration::from_secs(30)
-                    };
-                let mut budget = AcquisitionBudget::new(original, 3);
-                let mut page = test_page();
-                page.number = PageNumber(1);
-                let mut waiting = Box::pin(flights.join_wait(
-                    page,
-                    first.membership.clone(),
-                    &context,
-                    &scope,
-                    &mut budget,
-                ));
-                let count = std::sync::Arc::new(crate::test_support::WakeCounter::default());
-                let waker = Waker::from(count.clone());
-                let mut cx = Context::from_waker(&waker);
-                assert!(waiting.as_mut().poll(&mut cx).is_pending());
-                clock.advance(Duration::from_millis(40));
-                assert!(waiting.as_mut().poll(&mut cx).is_pending());
-                if !original_expires {
-                    clock.advance(Duration::from_millis(59));
-                    assert!(waiting.as_mut().poll(&mut cx).is_pending());
-                }
-                let before = count.count();
-                clock.advance(Duration::from_millis(if original_expires { 61 } else { 1 }));
-                flights.poll_with_context(&mut cx, 8).unwrap();
-                flights.timers().poll_budgeted(8).unwrap();
-                assert!(count.count() > before);
-                let expected = if original_expires {
-                    Error::DeadlineExceeded
-                } else {
-                    Error::Overloaded
-                };
-                assert!(
-                    matches!(waiting.as_mut().poll(&mut cx), Poll::Ready(Err(error)) if error == expected)
-                );
-                drop(waiting);
-                assert_eq!(budget.deadline(), original);
-                assert_eq!(budget.remaining_attempts(), 3);
-                let mut events = String::new();
-                failures.write_gate_events(&mut events).unwrap();
-                let reason = if original_expires {
-                    "BudgetDeadline"
-                } else {
-                    "AllowanceExpired"
-                };
-                assert!(
-                    events.contains(&format!("reason={reason} kind=Join events=1")),
-                    "{events}"
-                );
-                assert!(events.contains("last_observed_cause=Some(EntryCap) cause_time=prior_observation_not_terminal_capacity"));
-                assert!(events.contains("total=1 retained=1 overwritten=0"));
-                let mut expiry = String::new();
-                failures.write_flight_expiry(&mut expiry).unwrap();
-                if original_expires {
-                    assert!(expiry.contains("total=0 retained=0"), "{expiry}");
-                } else {
-                    assert!(expiry.contains("total=1 retained=1"), "{expiry}");
-                    assert!(
-                        expiry.contains("total_entries=1 sampled=1 omitted=0 truncated=false"),
-                        "{expiry}"
-                    );
-                    assert!(expiry.contains("overshoot_us=0"), "{expiry}");
-                    assert!(expiry.contains("caller_head=Some(true)"), "{expiry}");
-                    assert!(expiry.contains("caller_age_us=Some(100000)"), "{expiry}");
-                }
-                drop(first);
-                assert_eq!(flights.admission.used(ResourceClass::Waiter), 0);
-                assert_eq!(flights.admission.used(ResourceClass::Flight), 0);
-            }
-        }
-
-        /// A queued follower joins its page without waiting behind a different page.
-        #[test]
-        fn bounded_admission_queued_same_page_bypasses_unrelated_head() {
-            use std::future::Future;
-            let env = racer_io::Env::host();
-            let flights = flights(
-                &env,
-                FlightLimits {
-                    entries: 1,
-                    ..FlightLimits::default()
-                },
-            );
-            let (context, scope) = (origin(), scope(&env));
-            let (mut active_budget, mut first_budget, mut other_budget, mut same_budget) =
-                (budget(), budget(), budget(), budget());
-            let active = join(&flights, &context, &scope, &mut active_budget);
-            let membership = active.membership.clone();
-            let mut page = test_page();
-            page.number = PageNumber(1);
-            let mut other_page = page.clone();
-            other_page.number = PageNumber(2);
-            let mut first = Box::pin(flights.join_wait(
-                page.clone(),
-                membership.clone(),
-                &context,
-                &scope,
-                &mut first_budget,
-            ));
-            let mut other = Box::pin(flights.join_wait(
-                other_page,
-                membership.clone(),
-                &context,
-                &scope,
-                &mut other_budget,
-            ));
-            let mut same =
-                Box::pin(flights.join_wait(page, membership, &context, &scope, &mut same_budget));
-            let mut cx = Context::from_waker(Waker::noop());
-            assert!(first.as_mut().poll(&mut cx).is_pending());
-            assert!(other.as_mut().poll(&mut cx).is_pending());
-            assert!(same.as_mut().poll(&mut cx).is_pending());
-            drop(active);
-            let Poll::Ready(Ok(JoinedFlight::Waiter(one))) = first.as_mut().poll(&mut cx) else {
-                panic!("FIFO head");
-            };
-            assert!(other.as_mut().poll(&mut cx).is_pending());
-            let Poll::Ready(Ok(JoinedFlight::Waiter(two))) = same.as_mut().poll(&mut cx) else {
-                panic!("same page must coalesce");
-            };
-            assert_eq!(flights.admission.used(ResourceClass::Flight), 1);
-            assert_eq!(flights.table.borrow().len(), 1);
-            drop((first, same, other, one, two));
-            assert_eq!(flights.admission_state(), (0, 0, false));
-        }
-
-        /// A parked admission cannot release a leader's accepted completion fence.
-        #[test]
-        fn bounded_admission_waits_for_actual_completion_and_transfers_waiter() {
-            use std::future::Future;
-            let env = racer_io::Env::host();
-            let flights = flights(
-                &env,
-                FlightLimits {
-                    entries: 1,
-                    ..FlightLimits::default()
-                },
-            );
-            let (context, scope) = (origin(), scope(&env));
-            let (mut first_budget, mut next_budget) = (budget(), budget());
-            let mut first = join(&flights, &context, &scope, &mut first_budget);
-            let membership = first.membership.clone();
-            let leader = lead(&mut first);
-            let operation = flights.retain_operation(&leader, metric_lease()).unwrap();
-            let mut page = test_page();
-            page.number = PageNumber(1);
-            let count = std::sync::Arc::new(crate::test_support::WakeCounter::default());
-            let waker = Waker::from(count.clone());
-            let mut cx = Context::from_waker(&waker);
-            let mut waiting =
-                Box::pin(flights.join_wait(page, membership, &context, &scope, &mut next_budget));
-            assert!(waiting.as_mut().poll(&mut cx).is_pending());
-            assert_eq!(flights.admission.used(ResourceClass::Waiter), 2);
-            drop((leader, first));
-            assert!(waiting.as_mut().poll(&mut cx).is_pending());
-            assert_eq!(flights.admission.used(ResourceClass::Flight), 1);
-            let before = count.count();
-            operation.complete().unwrap();
-            assert!(count.count() > before);
-            let Poll::Ready(Ok(JoinedFlight::Waiter(next))) = waiting.as_mut().poll(&mut cx) else {
-                panic!("completion must admit the queued page");
-            };
-            assert_eq!(flights.admission.used(ResourceClass::Waiter), 1);
-            drop((waiting, next));
-            assert_eq!(flights.admission.used(ResourceClass::Waiter), 0);
-            assert_eq!(flights.admission.used(ResourceClass::Flight), 0);
-        }
-
-        /// New reads cannot barge, but callers for an existing page still coalesce.
-        #[test]
-        fn bounded_admission_fifo_drop_and_existing_page_bypass() {
-            use std::future::Future;
-            let env = racer_io::Env::host();
-            let flights = flights(
-                &env,
-                FlightLimits {
-                    entries: 1,
-                    ..FlightLimits::default()
-                },
-            );
-            let (context, scope) = (origin(), scope(&env));
-            let (mut active_budget, mut head_budget, mut tail_budget, mut joined_budget) =
-                (budget(), budget(), budget(), budget());
-            let active = join(&flights, &context, &scope, &mut active_budget);
-            let membership = active.membership.clone();
-            let mut page = test_page();
-            page.number = PageNumber(1);
-            let mut head = Box::pin(flights.join_wait(
-                page.clone(),
-                membership.clone(),
-                &context,
-                &scope,
-                &mut head_budget,
-            ));
-            page.number = PageNumber(2);
-            let mut tail = Box::pin(flights.join_wait(
-                page.clone(),
-                membership.clone(),
-                &context,
-                &scope,
-                &mut tail_budget,
-            ));
-            let mut cx = Context::from_waker(Waker::noop());
-            assert!(head.as_mut().poll(&mut cx).is_pending());
-            assert!(tail.as_mut().poll(&mut cx).is_pending());
-            let joined = join(&flights, &context, &scope, &mut joined_budget);
-            drop((joined, active));
-            assert!(tail.as_mut().poll(&mut cx).is_pending());
-            assert!(matches!(
-                flights.join(page, membership, &context, &scope, &mut joined_budget),
-                Err(Error::Overloaded)
-            ));
-            drop(head);
-            let Poll::Ready(Ok(JoinedFlight::Waiter(next))) = tail.as_mut().poll(&mut cx) else {
-                panic!("dropping the head must admit its successor");
-            };
-            drop((tail, next));
-            assert_eq!(flights.admission.used(ResourceClass::Waiter), 0);
-            assert_eq!(flights.admission.used(ResourceClass::Flight), 0);
-        }
-
-        #[test]
-        fn detached_copy_waiters_release_notifications_without_losing_live_wake() {
-            use futures::Stream;
-            use futures::stream::FuturesUnordered;
-            let env = racer_io::Env::host();
-            let flights = flights(&env, FlightLimits::default());
-            let (context, supplier, readers) = (origin(), scope(&env), scope(&env));
-            let mut budget = budget();
-            let mut supplier = join(&flights, &context, &supplier, &mut budget);
-            let leader = lead(&mut supplier);
-            let operation = flights.retain_operation(&leader, metric_lease()).unwrap();
-            for _ in 0..1100 {
-                let mut copy = match flights.join_copy(&test_page(), &readers).unwrap() {
-                    JoinedCopy::Waiter(waiter) => waiter,
-                    _ => panic!("expected live flight"),
-                };
-                let mut tasks = FuturesUnordered::new();
-                tasks.push(copy.wait());
-                assert!(
-                    std::pin::Pin::new(&mut tasks)
-                        .poll_next(&mut Context::from_waker(futures::task::noop_waker_ref()))
-                        .is_pending()
-                );
-                drop(tasks);
-                drop(copy);
-            }
-            let mut first = match flights.join_copy(&test_page(), &readers).unwrap() {
-                JoinedCopy::Waiter(waiter) => waiter,
-                _ => panic!("expected live flight"),
-            };
-            let mut second = match flights.join_copy(&test_page(), &readers).unwrap() {
-                JoinedCopy::Waiter(waiter) => waiter,
-                _ => panic!("expected live flight"),
-            };
-            let count = std::sync::Arc::new(crate::test_support::WakeCounter::default());
-            let waker = Waker::from(count.clone());
-            let mut cx = Context::from_waker(&waker);
-            assert!(first.wait().as_mut().poll(&mut cx).is_pending());
-            assert!(second.wait().as_mut().poll(&mut cx).is_pending());
-            drop(first);
-            readers.cancel().unwrap();
-            assert_eq!(
-                count.count(),
-                1,
-                "dropping a sibling must not remove the shared executor wake"
-            );
-            assert!(matches!(
-                second.wait().as_mut().poll(&mut cx),
-                Poll::Ready(Err(Error::Canceled))
-            ));
-            drop(second);
-            assert_eq!(flights.admission.used(ResourceClass::ControlProgress), 1);
-            operation.complete().unwrap();
-            flights
-                .fail(leader, AcquisitionFailure::Terminal(Error::Io))
-                .unwrap();
-            drop(supplier);
-            assert_eq!(flights.admission.used(ResourceClass::Flight), 0);
-            assert_eq!(flights.admission.used(ResourceClass::Waiter), 0);
-        }
-
-        #[test]
-        fn worker_poll_drives_owned_completion_after_waiter_disappears() {
-            let env = racer_io::Env::host();
-            let flights = flights(&env, FlightLimits::default());
-            let (context, scope) = (origin(), scope(&env));
-            let mut a_budget = budget();
-            let mut a = join(&flights, &context, &scope, &mut a_budget);
-            let leader = lead(&mut a);
-            let operation = flights.retain_operation(&leader, metric_lease()).unwrap();
-            let (send, receive) = futures::channel::oneshot::channel::<()>();
-            let worker = flights.clone();
-            flights
-                .drivers()
-                .reserve()
-                .unwrap()
-                .submit_detached(Box::pin(async move {
-                    receive.await.map_err(|_| Error::Io)?;
-                    operation.complete()?;
-                    assert_eq!(
-                        worker.fail(leader, AcquisitionFailure::Terminal(Error::Io)),
-                        Err(Error::StaleFlight)
-                    );
-                    Ok::<_, Error>(())
-                }));
-            drop(a);
-            flights.poll_budgeted(1).unwrap();
-            assert_eq!(flights.table.borrow().len(), 1);
-            send.send(()).unwrap();
-            flights.poll_budgeted(1).unwrap();
-            assert!(flights.table.borrow().is_empty());
-            assert_eq!(flights.drivers().pending(), 0);
-        }
-
-        #[test]
-        fn deadline_sweep_wakes_waiter_without_io_and_does_not_expire_other_callers() {
-            use std::sync::Arc;
-            let env = racer_io::Env::host();
-            let flights = flights(&env, FlightLimits::default());
-            let (context, scope_a, scope_b) = (origin(), scope(&env), scope(&env));
-            let (mut a_budget, mut b_budget) = (budget(), budget());
-            let mut a = join(&flights, &context, &scope_a, &mut a_budget);
-            let mut b = join(&flights, &context, &scope_b, &mut b_budget);
-            let leader = lead(&mut a);
-            let count = Arc::new(crate::test_support::WakeCounter::default());
-            let waker = Waker::from(count.clone());
-            assert!(
-                b.wait()
-                    .as_mut()
-                    .poll(&mut Context::from_waker(&waker))
-                    .is_pending()
-            );
-            assert!(flights.next_deadline().is_some());
-            // Advance just this registration's effective deadline without sleeping.
-            flights
-                .table
-                .borrow_mut()
-                .entry_mut(&test_page())
-                .unwrap()
-                .state_mut()
-                .waiters
-                .get_mut(&b.registration.id)
-                .unwrap()
-                .budget_deadline = Instant::now();
-            {
-                let mut table = flights.table.borrow_mut();
-                let entry = table.entry_mut(&test_page()).unwrap().state_mut();
-                entry
-                    .deadlines
-                    .retain(|(_, id), _| *id != b.registration.id);
-                entry
-                    .deadlines
-                    .insert((Instant::now(), b.registration.id), ());
-            }
-            flights.poll_budgeted(1).unwrap();
-            assert!(count.count() > 0);
-            failed(&mut b, Error::DeadlineExceeded);
-            assert!(a.acquisition(&leader).is_ok());
-        }
-
-        #[test]
-        fn rejected_credentials_retry_only_after_completion_with_independent_budget() {
-            let env = racer_io::Env::host();
-            let flights = flights(&env, FlightLimits::default());
-            let (context, scope_a, scope_b) = (origin(), scope(&env), scope(&env));
-            let (mut a_budget, mut b_budget) = (budget(), budget());
-            let mut a = join(&flights, &context, &scope_a, &mut a_budget);
-            let mut b = join(&flights, &context, &scope_b, &mut b_budget);
-            let leader = lead(&mut a);
-            let old_ticket = leader.ticket;
-            a.acquisition(&leader)
-                .unwrap()
-                .budget
-                .begin_peer_attempt(Instant::now(), scope_a.deadline.0)
-                .unwrap();
-            assert!(poll(b.wait()).is_pending());
-            let operation = flights.retain_operation(&leader, metric_lease()).unwrap();
-            let id = operation.operation;
-            assert_eq!(
-                flights.fail(leader, AcquisitionFailure::OriginRejected),
-                Ok(FlightState::Draining)
-            );
-            failed(&mut a, Error::OriginRejected);
-            assert!(poll(b.wait()).is_pending());
-            assert!(operation.cancellation_requested());
-            operation.complete().unwrap();
-            let retry = lead(&mut b);
-            assert!(retry.ticket.generation > old_ticket.generation);
-            assert_eq!(
-                b.acquisition(&retry).unwrap().budget.remaining_attempts(),
-                3
-            );
-            assert_eq!(
-                flights.complete_operation(&test_page(), id),
-                Err(Error::StaleFlight)
-            );
-            let stale = FlightLeader {
-                flights: flights.clone(),
-                page: test_page(),
-                ticket: old_ticket,
-                active: true,
-            };
-            assert_eq!(
-                flights.fail(stale, AcquisitionFailure::Terminal(Error::Io)),
-                Err(Error::StaleFlight)
-            );
-            assert!(b.acquisition(&retry).is_ok());
-            flights
-                .fail(retry, AcquisitionFailure::Terminal(Error::Io))
-                .unwrap();
-            failed(&mut b, Error::Io);
-            drop(a);
-            assert_eq!(a_budget.remaining_attempts(), 2);
-        }
-
-        #[test]
-        fn drop_leader_retains_resources_until_actual_completion_without_ticket() {
-            use crate::telemetry::Gauge;
-            use crate::telemetry::Metrics;
-            let env = racer_io::Env::host();
-            let flights = flights(&env, FlightLimits::default());
-            let (context, scope_a, scope_b) = (origin(), scope(&env), scope(&env));
-            let (mut a_budget, mut b_budget) = (budget(), budget());
-            let mut a = join(&flights, &context, &scope_a, &mut a_budget);
-            let mut b = join(&flights, &context, &scope_b, &mut b_budget);
-            let leader = lead(&mut a);
-            let old_diagnostic = flights.driver_diagnostic(&leader).unwrap();
-            old_diagnostic.set(DriverStage::CandidateCompositeCall);
-            let metrics = Metrics::default();
-            let operation = flights
-                .retain_operation(&leader, metrics.lease(Gauge::ActiveFills).unwrap())
-                .unwrap();
-            drop(leader);
-            drop(a);
-            flights.poll_budgeted(1).unwrap();
-            assert_eq!(metrics.gauge(Gauge::ActiveFills), 1);
-            assert_eq!(
-                flights
-                    .table
-                    .borrow()
-                    .entry(&test_page())
-                    .unwrap()
-                    .state()
-                    .phase
-                    .state(),
-                FlightState::Draining
-            );
-            assert!(poll(b.wait()).is_pending());
-            operation.complete().unwrap();
-            assert_eq!(metrics.gauge(Gauge::ActiveFills), 0);
-            let retry = lead(&mut b);
-            let new_diagnostic = flights.driver_diagnostic(&retry).unwrap();
-            new_diagnostic.set(DriverStage::DiskReadCall);
-            old_diagnostic.set(DriverStage::WorkReturned);
-            assert_eq!(
-                flights
-                    .expiry_snapshot_without_ticket(racer_io::Clock::host().now())
-                    .entries[0]
-                    .unwrap()
-                    .stage,
-                Some(DriverStage::DiskReadCall)
-            );
-            drop(retry);
-        }
-
-        #[test]
-        fn cancellation_reaps_independently_and_copy_never_elects() {
-            let env = racer_io::Env::host();
-            let flights = flights(&env, FlightLimits::default());
-            let (context, scope_a, copy_scope) = (origin(), scope(&env), scope(&env));
-            let mut a_budget = budget();
-            assert!(matches!(
-                flights.join_copy(&test_page(), &copy_scope),
-                Ok(JoinedCopy::Miss)
-            ));
-            let mut a = join(&flights, &context, &scope_a, &mut a_budget);
-            let leader = lead(&mut a);
-            let operation = flights.retain_operation(&leader, metric_lease()).unwrap();
-            let mut copy = match flights.join_copy(&test_page(), &copy_scope).unwrap() {
-                JoinedCopy::Waiter(waiter) => waiter,
-                _ => panic!("expected copy waiter"),
-            };
-            assert!(poll(copy.wait()).is_pending());
-            scope_a.cancel().unwrap();
-            flights.poll_budgeted(1).unwrap();
-            assert!(operation.cancellation_requested());
-            failed(&mut a, Error::Canceled);
-            assert!(poll(copy.wait()).is_pending());
-            operation.complete().unwrap();
-            assert!(matches!(
-                poll(copy.wait()),
-                Poll::Ready(Err(Error::Unavailable))
-            ));
-            assert_eq!(
-                flights.fail(leader, AcquisitionFailure::OriginRejected),
-                Err(Error::StaleFlight)
-            );
-        }
-
-        /// `acquiring` is true only while a leader runs.
-        #[test]
-        fn acquiring_only_while_a_leader_runs() {
-            let env = racer_io::Env::host();
-            let flights = flights(&env, FlightLimits::default());
-            let (context, scope_a) = (origin(), scope(&env));
-            let mut a_budget = budget();
-            let page = test_page();
-            assert!(!flights.acquiring(&page));
-            let mut a = join(&flights, &context, &scope_a, &mut a_budget);
-            let leader = lead(&mut a);
-            assert!(flights.acquiring(&page));
-            let result = result(&flights, test_page());
-            assert_eq!(flights.publish(leader, result), Ok(FlightState::Complete));
-            assert!(!flights.acquiring(&page));
-        }
-
-        /// A canceled leader's running operation continues for
-        /// the remaining acquisition waiter instead of being canceled; the
-        /// elected capability publishes and the adopter completes without
-        /// leading a second fill or spending its budget.
-        #[test]
-        fn canceled_leader_hands_running_operation_to_live_waiter() {
-            let env = racer_io::Env::host();
-            let flights = flights(&env, FlightLimits::default());
-            let (context, scope_a, scope_b) = (origin(), scope(&env), scope(&env));
-            let (mut a_budget, mut b_budget) = (budget(), budget());
-            let mut a = join(&flights, &context, &scope_a, &mut a_budget);
-            let mut b = join(&flights, &context, &scope_b, &mut b_budget);
-            let leader = lead(&mut a);
-            let mut operation = flights.retain_operation(&leader, metric_lease()).unwrap();
-            flights.allow_handover(&leader).unwrap();
-            assert!(poll(b.wait()).is_pending());
-            let cx = &mut Context::from_waker(futures::task::noop_waker_ref());
-            assert!(!operation.poll_cancellation(cx));
-            scope_a.cancel().unwrap();
-            flights.poll_budgeted(1).unwrap();
-            assert!(!operation.cancellation_requested(), "b adopts the work");
-            assert!(!operation.poll_cancellation(cx));
-            failed(&mut a, Error::Canceled);
-            drop(a);
-            assert!(poll(b.wait()).is_pending(), "no second election");
-            operation.complete().unwrap();
-            let page = result(&flights, test_page());
-            assert_eq!(flights.publish(leader, page), Ok(FlightState::Complete));
-            assert!(matches!(
-                poll(b.wait()),
-                Poll::Ready(Ok(AcquisitionEvent::Complete(_)))
-            ));
-            drop(b);
-            assert_eq!(b_budget.remaining_attempts(), 3);
-        }
-
-        /// The handed-over operation is canceled once its last adopter is gone,
-        /// copy waiters never adopt, and an elected caller's own deadline or
-        /// cancellation reported by the driver retries for an eligible waiter.
-        #[test]
-        fn handover_ends_with_last_adopter_and_caller_scope_failure_retries() {
-            let env = racer_io::Env::host();
-            let flights = flights(&env, FlightLimits::default());
-            let (context, scope_a, scope_b, scope_c) =
-                (origin(), scope(&env), scope(&env), scope(&env));
-            let (mut a_budget, mut b_budget, mut c_budget) = (budget(), budget(), budget());
-            let mut a = join(&flights, &context, &scope_a, &mut a_budget);
-            let mut b = join(&flights, &context, &scope_b, &mut b_budget);
-            let leader = lead(&mut a);
-            let mut copy = match flights.join_copy(&test_page(), &scope_c).unwrap() {
-                JoinedCopy::Waiter(waiter) => waiter,
-                _ => panic!("expected copy waiter"),
-            };
-            let operation = flights.retain_operation(&leader, metric_lease()).unwrap();
-            flights.allow_handover(&leader).unwrap();
-            scope_a.cancel().unwrap();
-            assert!(!operation.cancellation_requested());
-            scope_b.cancel().unwrap();
-            assert!(
-                operation.cancellation_requested(),
-                "copy waiters cannot adopt"
-            );
-            failed(&mut b, Error::Canceled);
-            operation.complete().unwrap();
-            assert!(matches!(
-                poll(copy.wait()),
-                Poll::Ready(Err(Error::Unavailable))
-            ));
-            drop((a, b, copy, leader));
-
-            let (scope_d, scope_e) = (scope(&env), scope(&env));
-            let mut d = join(&flights, &context, &scope_d, &mut c_budget);
-            let mut e_budget = budget();
-            let mut e = join(&flights, &context, &scope_e, &mut e_budget);
-            let leader = lead(&mut d);
-            let operation = flights.retain_operation(&leader, metric_lease()).unwrap();
-            flights.allow_handover(&leader).unwrap();
-            scope_d.cancel().unwrap();
-            assert!(!operation.cancellation_requested());
-            operation.complete().unwrap();
-            assert_eq!(
-                flights.fail(leader, AcquisitionFailure::Terminal(Error::Canceled)),
-                Ok(FlightState::RetryPending)
-            );
-            let retry = lead(&mut e);
-            assert_eq!(
-                e.acquisition(&retry).unwrap().budget.remaining_attempts(),
-                3
-            );
-            flights
-                .fail(retry, AcquisitionFailure::Terminal(Error::Io))
-                .unwrap();
-            failed(&mut e, Error::Io);
-        }
-
-        /// Dropping or canceling the last adopter wakes the driver polling the
-        /// handed-over operation so it cancels its fetch and releases its
-        /// charges promptly, while a remaining adopter keeps the work running.
-        #[test]
-        fn last_adopter_gone_wakes_driver_promptly() {
-            use std::sync::atomic::{AtomicUsize, Ordering};
-            let env = racer_io::Env::host();
-            struct Wakes(AtomicUsize);
-            impl futures::task::ArcWake for Wakes {
-                fn wake_by_ref(arc_self: &std::sync::Arc<Self>) {
-                    arc_self.0.fetch_add(1, Ordering::SeqCst);
-                }
-            }
-            let wakes = std::sync::Arc::new(Wakes(AtomicUsize::new(0)));
-            let waker = futures::task::waker(wakes.clone());
-            let cx = &mut Context::from_waker(&waker);
-            let flights = flights(&env, FlightLimits::default());
-            let (context, scope_a, scope_b, scope_c) =
-                (origin(), scope(&env), scope(&env), scope(&env));
-            let (mut a_budget, mut b_budget, mut c_budget) = (budget(), budget(), budget());
-            let mut a = join(&flights, &context, &scope_a, &mut a_budget);
-            let b = join(&flights, &context, &scope_b, &mut b_budget);
-            let mut c = join(&flights, &context, &scope_c, &mut c_budget);
-            let leader = lead(&mut a);
-            let page = test_page();
-            let mut operation = flights.retain_operation(&leader, metric_lease()).unwrap();
-            flights.allow_handover(&leader).unwrap();
-            assert!(!operation.poll_cancellation(cx));
-            scope_a.cancel().unwrap();
-            failed(&mut a, Error::Canceled);
-            drop(a);
-            assert!(!operation.poll_cancellation(cx), "b and c adopt");
-            let before = wakes.0.load(Ordering::SeqCst);
-            drop(b);
-            assert!(wakes.0.load(Ordering::SeqCst) > before, "driver re-checks");
-            assert!(!operation.poll_cancellation(cx), "c keeps the fill running");
-            let before = wakes.0.load(Ordering::SeqCst);
-            scope_c.cancel().unwrap();
-            assert!(poll(c.wait()).is_ready());
-            assert!(
-                wakes.0.load(Ordering::SeqCst) > before,
-                "canceling the last adopter wakes the driver"
-            );
-            assert!(operation.poll_cancellation(cx));
-            drop(c);
-            operation.complete().unwrap();
-            let _ = flights.fail(leader, AcquisitionFailure::Terminal(Error::Canceled));
-            assert!(!flights.acquiring(&page));
-            let drain_scope = scope(&env);
-            assert!(
-                matches!(poll(flights.drain(&drain_scope)), Poll::Ready(Ok(()))),
-                "no flight charges remain"
-            );
-        }
-
-        /// Without handover (warm gates fence on the operation) the old
-        /// cancellation stands even when another waiter remains.
-        #[test]
-        fn without_handover_canceled_leader_revokes_running_operation() {
-            let env = racer_io::Env::host();
-            let flights = flights(&env, FlightLimits::default());
-            let (context, scope_a, scope_b) = (origin(), scope(&env), scope(&env));
-            let (mut a_budget, mut b_budget) = (budget(), budget());
-            let mut a = join(&flights, &context, &scope_a, &mut a_budget);
-            let mut b = join(&flights, &context, &scope_b, &mut b_budget);
-            let leader = lead(&mut a);
-            let operation = flights.retain_operation(&leader, metric_lease()).unwrap();
-            scope_a.cancel().unwrap();
-            assert!(operation.cancellation_requested());
-            assert!(poll(b.wait()).is_pending());
-            operation.complete().unwrap();
-            assert!(lead(&mut b).ticket.generation > leader.ticket.generation);
-        }
-
-        #[test]
-        fn join_preserves_occupied_flight_until_operation_drains() {
-            let env = racer_io::Env::host();
-            let flights = flights(&env, FlightLimits::default());
-            let (context, first_scope, next_scope) = (origin(), scope(&env), scope(&env));
-            let (mut first_budget, mut next_budget) = (budget(), budget());
-            let mut first = join(&flights, &context, &first_scope, &mut first_budget);
-            let leader = lead(&mut first);
-            let incarnation = leader.ticket.incarnation;
-            let operation = flights.retain_operation(&leader, metric_lease()).unwrap();
-            drop(leader);
-            drop(first);
-            let mut next = join(&flights, &context, &next_scope, &mut next_budget);
-            assert!(poll(next.wait()).is_pending());
-            assert_eq!(flights.admission.used(ResourceClass::Flight), 1);
-            assert_eq!(flights.admission.used(ResourceClass::ControlProgress), 1);
-            operation.complete().unwrap();
-            assert_eq!(flights.admission.used(ResourceClass::ControlProgress), 0);
-            let replacement = lead(&mut next);
-            assert_eq!(replacement.ticket.incarnation, incarnation);
-            drop(replacement);
-            drop(next);
-            assert!(flights.table.borrow().is_empty());
-            assert_eq!(flights.admission.used(ResourceClass::Flight), 0);
-            assert_eq!(flights.admission.used(ResourceClass::Waiter), 0);
-        }
-
-        #[test]
-        fn waiter_replacement_drops_waker_outside_flight_borrow() {
-            let env = racer_io::Env::host();
-            thread_local! {
-                static ON_DROP: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
-                    std::cell::RefCell::new(None);
-            }
-            struct Reenter;
-            // This waker exercises its Drop callback, not notification behavior.
-            #[allow(clippy::manual_noop_waker)]
-            impl std::task::Wake for Reenter {
-                fn wake(self: std::sync::Arc<Self>) {}
-            }
-            impl Drop for Reenter {
-                fn drop(&mut self) {
-                    let callback = ON_DROP.with(|slot| slot.borrow_mut().take());
-                    if let Some(callback) = callback {
-                        callback();
-                    }
-                }
-            }
-            for copy in [false, true] {
-                let flights = flights(&env, FlightLimits::default());
-                let (context, first_scope, next_scope) = (origin(), scope(&env), scope(&env));
-                let (mut first_budget, mut next_budget) = (budget(), budget());
-                let mut first = join(&flights, &context, &first_scope, &mut first_budget);
-                let leader = lead(&mut first);
-                let mut next = join(&flights, &context, &next_scope, &mut next_budget);
-                let JoinedCopy::Waiter(mut copy_waiter) =
-                    flights.join_copy(&test_page(), &next_scope).unwrap()
-                else {
-                    panic!("expected copy waiter");
-                };
-                let mut wait: Operation<'_, ()> = if copy {
-                    Box::pin(async { copy_waiter.wait().await.map(|_| ()) })
-                } else {
-                    Box::pin(async { next.wait().await.map(|_| ()) })
-                };
-                let waker = Waker::from(std::sync::Arc::new(Reenter));
-                assert!(
-                    wait.as_mut()
-                        .poll(&mut Context::from_waker(&waker))
-                        .is_pending()
-                );
-                drop(waker);
-                let called = Rc::new(std::cell::Cell::new(false));
-                ON_DROP.with(|slot| {
-                    let flights = flights.clone();
-                    let called = called.clone();
-                    *slot.borrow_mut() = Some(Box::new(move || {
-                        assert!(flights.table.try_borrow_mut().is_ok());
-                        called.set(true);
-                    }));
-                });
-                assert!(
-                    wait.as_mut()
-                        .poll(&mut Context::from_waker(Waker::noop()))
-                        .is_pending()
-                );
-                assert!(called.get());
-                drop(wait);
-                drop((copy_waiter, next, leader, first));
-                assert!(flights.table.borrow().is_empty());
-            }
-        }
-
-        #[test]
-        fn table_and_incarnation_fences_prevent_replacement_corruption() {
-            let env = racer_io::Env::host();
-            let first = flights(&env, FlightLimits::default());
-            let other = flights(&env, FlightLimits::default());
-            let (context, scope) = (origin(), scope(&env));
-            let (mut a_budget, mut b_budget) = (budget(), budget());
-            let mut a = join(&first, &context, &scope, &mut a_budget);
-            let leader = lead(&mut a);
-            let old = leader.ticket;
-            assert_eq!(
-                other.fail(leader, AcquisitionFailure::OriginRejected),
-                Err(Error::StaleFlight)
-            );
-            a.detach().unwrap();
-            let mut b = join(&first, &context, &scope, &mut b_budget);
-            let leader = lead(&mut b);
-            assert_ne!(old.incarnation, leader.ticket.incarnation);
-            let stale = FlightLeader {
-                flights: first.clone(),
-                page: test_page(),
-                ticket: old,
-                active: true,
-            };
-            assert_eq!(
-                first.fail(stale, AcquisitionFailure::Terminal(Error::Io)),
-                Err(Error::StaleFlight)
-            );
-            assert!(b.acquisition(&leader).is_ok());
-        }
-
-        #[test]
-        fn entry_waiter_operation_and_generation_caps_are_enforced() {
-            let env = racer_io::Env::host();
-            let flights = flights(
-                &env,
-                FlightLimits {
-                    entries: 1,
-                    waiters_per_flight: 2,
-                    operations_per_flight: 1,
-                    generations_per_flight: 1,
-                },
-            );
-            let (context, scope) = (origin(), scope(&env));
-            let failures = crate::telemetry::Failures::default();
-            flights
-                .admission
-                .policy()
-                .set_observer(failures.observer(crate::model::WorkerId(3)));
-            let (mut a_budget, mut b_budget, mut extra_budget) = (budget(), budget(), budget());
-            let mut a = join(&flights, &context, &scope, &mut a_budget);
-            let mut b = join(&flights, &context, &scope, &mut b_budget);
-            // A full flight proves the fetch; a full table below does not.
-            assert!(matches!(
-                flights.join_copy(&test_page(), &scope),
-                Err(Error::FlightFull)
-            ));
-            let mut another_page = test_page();
-            another_page.number = PageNumber(1);
-            assert!(matches!(
-                flights.join(
-                    another_page,
-                    a.membership.clone(),
-                    &context,
-                    &scope,
-                    &mut extra_budget
-                ),
-                Err(Error::Overloaded)
-            ));
-            let leader = lead(&mut a);
-            let operation = flights.retain_operation(&leader, metric_lease()).unwrap();
-            assert!(matches!(
-                flights.retain_operation(&leader, metric_lease()),
-                Err(Error::Overloaded)
-            ));
-            flights
-                .fail(leader, AcquisitionFailure::OriginRejected)
-                .unwrap();
-            operation.complete().unwrap();
-            failed(&mut b, Error::Unavailable);
-            drop(a);
-            drop(b);
-            assert!(flights.table.borrow().is_empty());
-            assert_eq!(flights.admission.used(ResourceClass::Flight), 0);
-            assert_eq!(flights.admission.used(ResourceClass::Waiter), 0);
-            assert_eq!(flights.admission.used(ResourceClass::ControlProgress), 0);
-            let mut events = String::new();
-            failures.write_gate_events(&mut events).unwrap();
-            assert!(
-                events.contains("reason=EntryCap kind=Join events=1"),
-                "{events}"
-            );
-            assert!(
-                events.contains("reason=WaiterCap kind=JoinCopy events=1"),
-                "{events}"
-            );
-            assert!(events.contains("worker=3"));
-            assert!(events.contains("gate=EntryCap copy=false used=Some(1) limit=Some(1)"));
-        }
-
-        #[test]
-        fn gate_join_quota_facts_and_existing_failure_are_distinct() {
-            let env = racer_io::Env::host();
-            let flights = flights(&env, FlightLimits::default());
-            let failures = crate::telemetry::Failures::default();
-            flights
-                .admission
-                .policy()
-                .set_observer(failures.observer(crate::model::WorkerId(4)));
-            let (context, scope) = (origin(), scope(&env));
-            let mut first_budget = budget();
-            let mut first = join(&flights, &context, &scope, &mut first_budget);
-            let used = flights.admission.used(ResourceClass::Waiter);
-            let held = flights
-                .admission
-                .reserve(
-                    None,
-                    ResourceClass::Waiter,
-                    flights.admission.limit(ResourceClass::Waiter) - used,
-                )
-                .unwrap();
-            assert!(matches!(
-                flights.join_copy(&test_page(), &scope),
-                Err(Error::Overloaded)
-            ));
-            let mut extra_budget = budget();
-            assert!(matches!(
-                flights.join(
-                    test_page(),
-                    first.membership.clone(),
-                    &context,
-                    &scope,
-                    &mut extra_budget
-                ),
-                Err(Error::Overloaded)
-            ));
-            drop(held);
-            let held = flights
-                .admission
-                .reserve(
-                    None,
-                    ResourceClass::Flight,
-                    flights.admission.limit(ResourceClass::Flight)
-                        - flights.admission.used(ResourceClass::Flight),
-                )
-                .unwrap();
-            let mut other = test_page();
-            other.number = PageNumber(1);
-            assert!(matches!(
-                flights.join(
-                    other,
-                    first.membership.clone(),
-                    &context,
-                    &scope,
-                    &mut extra_budget
-                ),
-                Err(Error::Overloaded)
-            ));
-            drop(held);
-            let leader = lead(&mut first);
-            flights
-                .fail(leader, AcquisitionFailure::Terminal(Error::Overloaded))
-                .unwrap();
-            let mut second_budget = budget();
-            assert!(matches!(
-                flights.join(
-                    test_page(),
-                    first.membership.clone(),
-                    &context,
-                    &scope,
-                    &mut second_budget
-                ),
-                Err(Error::Overloaded)
-            ));
-            let mut output = String::new();
-            failures.write_gate_events(&mut output).unwrap();
-            assert!(
-                output.contains("reason=WaiterQuota kind=JoinCopy events=1"),
-                "{output}"
-            );
-            assert!(
-                output.contains("quota=Some(Resource { class: Waiter"),
-                "{output}"
-            );
-            assert!(
-                output.contains("reason=ExistingFailed kind=Join events=1"),
-                "{output}"
-            );
-            assert!(output.contains("reason=EntryCap kind=Join events=0"));
-            assert!(
-                output.contains("reason=WaiterQuota kind=Join events=1"),
-                "{output}"
-            );
-            assert!(
-                output.contains("reason=FlightQuota kind=Join events=1"),
-                "{output}"
-            );
-            assert!(output.contains("quota=Some(Resource { class: Flight"));
-        }
-
-        #[test]
-        fn abandoned_drain_observer_and_expired_shutdown_cannot_release_work() {
-            let env = racer_io::Env::host();
-            let flights = flights(&env, FlightLimits::default());
-            let (context, scope) = (origin(), scope(&env));
-            let mut a_budget = budget();
-            let mut a = join(&flights, &context, &scope, &mut a_budget);
-            let leader = lead(&mut a);
-            let operation = flights.retain_operation(&leader, metric_lease()).unwrap();
-            drop(leader);
-            assert!(operation.cancellation_requested());
-            assert!(matches!(
-                flights
-                    .table
-                    .borrow()
-                    .entry(&test_page())
-                    .unwrap()
-                    .state()
-                    .phase,
-                Phase::Draining(_)
-            ));
-            let expired =
-                RequestScope::host(crate::model::RequestId([1; 16]), Instant::now()).unwrap();
-            assert!(matches!(
-                poll(flights.drain(&expired)),
-                Poll::Ready(Err(Error::DeadlineExceeded))
-            ));
-            assert_eq!(flights.table.borrow().len(), 1);
-            assert!(matches!(
-                flights.join_copy(&test_page(), &scope),
-                Err(Error::Canceled)
-            ));
-            operation.complete().unwrap();
-            assert!(matches!(poll(flights.drain(&scope)), Poll::Ready(Ok(()))));
-        }
-
-        #[test]
-        fn dropped_completion_token_does_not_claim_completion() {
-            let env = racer_io::Env::host();
-            let flights = flights(&env, FlightLimits::default());
-            let (context, scope) = (origin(), scope(&env));
-            let mut a_budget = budget();
-            let mut a = join(&flights, &context, &scope, &mut a_budget);
-            let leader = lead(&mut a);
-            let operation = flights.retain_operation(&leader, metric_lease()).unwrap();
-            let (page, id) = (operation.page.clone(), operation.operation);
-            drop(operation);
-            drop(leader);
-            drop(a);
-            flights.poll_budgeted(100).unwrap();
-            assert_eq!(flights.table.borrow().len(), 1);
-            // Simulate the worker reaping the actual completion, not request drop.
-            flights.complete_operation(&page, id).unwrap();
-            assert!(flights.table.borrow().is_empty());
-        }
-    }
-
-    #[test]
-    fn partition_transfer_and_reunite_conserve_attempts() {
-        let deadline = Instant::now() + std::time::Duration::from_secs(60);
-        let mut original = AcquisitionBudget::new(deadline, 16);
-        original
-            .begin_peer_attempt(Instant::now(), deadline)
-            .unwrap();
-        let mut child = original.partition(5).unwrap();
-        child.begin_peer_attempt(Instant::now(), deadline).unwrap();
-        original.reunite(child).unwrap();
-        assert_eq!(original.remaining_attempts(), 14);
-        assert_eq!(original.deadline(), deadline);
-        let moved = original.transfer();
-        assert_eq!(moved.remaining_attempts(), 14);
-        assert_eq!(original.remaining_attempts(), 0);
-    }
-
-    fn flights(env: &racer_io::Env, limits: FlightLimits) -> Rc<Flights> {
+    /// Flights whose admission allows `flights` concurrent flights.
+    fn flights_with(env: &racer_io::Env, flights: usize, limits: FlightLimits) -> Rc<Flights> {
+        let mut admission = crate::test_support::cluster::config(false).limits;
+        admission.flights = std::num::NonZeroUsize::new(flights).unwrap();
         Rc::new(
             Flights::with_limits(
-                Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(
-                    crate::test_support::cluster::config(false).limits,
-                ))),
+                Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(admission))),
                 crate::test_support::availability(env),
                 limits,
                 env.ctx.clock.clone(),
-                std::rc::Rc::new(crate::drivers::DriverQueue::new(1024)),
+                Rc::new(crate::drivers::DriverQueue::new(1024)),
                 crate::test_support::timers(env),
             )
             .unwrap(),
         )
     }
+
+    fn flights(env: &racer_io::Env) -> Rc<Flights> {
+        flights_with(
+            env,
+            crate::test_support::cluster::config(false)
+                .limits
+                .flights
+                .get(),
+            FlightLimits {
+                waiters_per_flight: 64,
+            },
+        )
+    }
+
     fn scope(env: &racer_io::Env) -> RequestScope {
         RequestScope::on(
             &env.ctx.clock,
             crate::model::RequestId([0; 16]),
-            Instant::now() + Duration::from_secs(60),
+            env.ctx.clock.now() + Duration::from_secs(60),
         )
         .unwrap()
     }
+
     fn origin() -> OriginContext {
         OriginContext {
             object: test_page().version.object,
@@ -1840,67 +247,56 @@ mod flight {
             authorization: None,
         }
     }
+
     fn budget() -> AcquisitionBudget {
         AcquisitionBudget::new(Instant::now() + Duration::from_secs(60), 3)
     }
-    fn join<'a>(
+
+    fn page(number: u64) -> PageId {
+        let mut page = test_page();
+        page.number = PageNumber(number);
+        page
+    }
+
+    fn test_page() -> PageId {
+        PageId {
+            version: ObjectVersion {
+                object: ObjectId {
+                    cache: CacheId(crate::test_support::security::CACHE.into()),
+                    key: CacheKey([0; 32]),
+                },
+                etag: StrongEtag::test_value("v1"),
+            },
+            number: PageNumber(0),
+        }
+    }
+
+    /// Start a new flight for `page`.
+    fn start(
         flights: &Rc<Flights>,
-        context: &'a OriginContext,
-        scope: &'a RequestScope,
-        budget: &'a mut AcquisitionBudget,
-    ) -> AcquisitionWaiter<'a> {
-        let membership = std::sync::Arc::new(
-            crate::topology::Membership::validate(
-                racer_wire::control::MembershipVersion(1),
-                vec![],
-            )
-            .unwrap(),
-        );
-        match flights
-            .join(test_page(), membership, context, scope, budget)
-            .unwrap()
-        {
-            JoinedFlight::Waiter(waiter) => waiter,
-            JoinedFlight::Complete(_) | JoinedFlight::Ciphertext(_) => {
-                panic!("unexpected completed entry")
-            }
+        page: PageId,
+        scope: &RequestScope,
+    ) -> (FlightLeader, FlightWaiter) {
+        match flights.join(page, &origin(), scope, &budget()).unwrap() {
+            Joined::Lead(leader, waiter) => (leader, waiter),
+            Joined::Waiter(_) => panic!("expected a new flight"),
         }
     }
-    fn poll<T>(mut future: Operation<'_, T>) -> Poll<Result<T>> {
-        future
-            .as_mut()
-            .poll(&mut Context::from_waker(futures::task::noop_waker_ref()))
-    }
-    fn lead(waiter: &mut AcquisitionWaiter<'_>) -> FlightLeader {
-        match poll(waiter.wait()) {
-            Poll::Ready(Ok(AcquisitionEvent::Lead(leader))) => leader,
-            _ => panic!("expected election"),
+
+    /// Join the running flight for `page`.
+    fn follow(flights: &Rc<Flights>, page: PageId, scope: &RequestScope) -> FlightWaiter {
+        match flights.join(page, &origin(), scope, &budget()).unwrap() {
+            Joined::Waiter(waiter) => waiter,
+            Joined::Lead(..) => panic!("expected the running flight"),
         }
     }
-    fn failed(waiter: &mut AcquisitionWaiter<'_>, expected: Error) {
-        assert!(
-            matches!(poll(waiter.wait()), Poll::Ready(Ok(AcquisitionEvent::Failed(error))) if error == expected)
-        );
+
+    fn poll<F: Future + ?Sized>(future: std::pin::Pin<&mut F>) -> Poll<F::Output> {
+        future.poll(&mut Context::from_waker(Waker::noop()))
     }
-    #[test]
-    fn partition_transfer_and_peer_debits_conserve_original_credits() {
-        let mut original = budget();
-        let deadline = original.deadline();
-        assert!(matches!(
-            original.partition(4),
-            Err(racer_core::read::Error::Unavailable)
-        ));
-        assert_eq!(original.remaining_attempts(), 3);
-        let mut child = original.partition(2).unwrap();
-        assert_eq!(original.remaining_attempts(), 1);
-        assert_eq!(
-            child.begin_peer_attempt(Instant::now(), deadline),
-            Ok(deadline)
-        );
-        let transferred = child.transfer();
-        assert_eq!(child.remaining_attempts(), 0);
-        assert_eq!(transferred.remaining_attempts(), 1);
-        assert_eq!(transferred.deadline(), deadline);
+
+    fn wait(waiter: &mut FlightWaiter) -> Poll<FlightResult> {
+        poll(std::pin::pin!(waiter.wait()))
     }
 
     fn result(flights: &Flights, page: PageId) -> PageResult {
@@ -1950,216 +346,832 @@ mod flight {
         }
     }
 
+    /// Every caller of a page shares one flight and its original bundle; finishing removes the
+    /// entry before waiters are notified, so a later caller starts a new flight.
     #[test]
-    fn validated_publication_waits_for_fences_and_shares_original_bundle() {
+    fn concurrent_callers_share_one_flight_and_its_bundle() {
         let env = racer_io::Env::host();
-        let flights = flights(&env, FlightLimits::default());
-        let (context, scope) = (origin(), scope(&env));
-        let (mut a_budget, mut b_budget) = (budget(), budget());
-        let mut a = join(&flights, &context, &scope, &mut a_budget);
-        let mut b = join(&flights, &context, &scope, &mut b_budget);
-        let mut copy = match flights.join_copy(&test_page(), &scope).unwrap() {
-            JoinedCopy::Waiter(waiter) => waiter,
-            _ => panic!("expected copy"),
-        };
-        let leader = lead(&mut a);
-        let operation = flights.retain_operation(&leader, metric_lease()).unwrap();
+        let flights = flights(&env);
+        let scope = scope(&env);
+        let (mut leader, mut first) = start(&flights, test_page(), &scope);
+        let mut second = follow(&flights, test_page(), &scope);
+        let mut copy = flights.join_copy(&test_page(), &scope).unwrap().unwrap();
+        leader.retain(metric_lease()).unwrap();
+        assert_eq!(flights.admission.used(ResourceClass::Flight), 1);
+        assert_eq!(flights.admission.used(ResourceClass::Waiter), 3);
+        assert_eq!(flights.admission.used(ResourceClass::ControlProgress), 1);
+        assert!(wait(&mut first).is_pending());
+        assert!(wait(&mut second).is_pending());
         let page = result(&flights, test_page());
-        assert_eq!(
-            flights.publish(leader, page.clone()),
-            Ok(FlightState::Draining)
-        );
-        assert!(poll(b.wait()).is_pending());
-        assert!(poll(copy.wait()).is_pending());
-        operation.complete().unwrap();
-        let shared = match poll(b.wait()) {
-            Poll::Ready(Ok(AcquisitionEvent::Complete(page))) => page,
-            _ => panic!("expected complete"),
-        };
-        assert!(std::sync::Arc::ptr_eq(
-            &shared.plaintext.inner,
-            &page.plaintext.inner
-        ));
-        assert!(std::sync::Arc::ptr_eq(
-            &shared.ciphertext.inner,
-            &page.ciphertext.inner
-        ));
-        let Poll::Ready(Ok(copy_result)) = poll(copy.wait()) else {
-            panic!("copy completion")
-        };
-        let copy_result = copy_result.verified();
-        assert!(std::sync::Arc::ptr_eq(
-            &copy_result.plaintext.inner,
-            &page.plaintext.inner
-        ));
-        assert!(std::sync::Arc::ptr_eq(
-            &copy_result.ciphertext.inner,
-            &page.ciphertext.inner
-        ));
-        let Poll::Ready(Ok(AcquisitionEvent::Complete(leader_result))) = poll(a.wait()) else {
-            panic!("leader completion")
-        };
-        assert!(std::sync::Arc::ptr_eq(
-            &leader_result.plaintext.inner,
-            &page.plaintext.inner
-        ));
-        assert!(std::sync::Arc::ptr_eq(
-            &leader_result.ciphertext.inner,
-            &page.ciphertext.inner
-        ));
-        assert!(matches!(
-            flights.join_copy(&test_page(), &scope),
-            Ok(JoinedCopy::Complete(_))
-        ));
-        assert!(matches!(
-            flights.join(
-                test_page(),
-                a.membership.clone(),
-                &context,
-                &scope,
-                &mut budget()
-            ),
-            Ok(JoinedFlight::Complete(_))
-        ));
-        drop(a);
-        drop(b);
-        drop(copy);
-        assert!(flights.table.borrow().is_empty());
-        assert!(matches!(
-            flights.join_copy(&test_page(), &scope),
-            Ok(JoinedCopy::Miss)
-        ));
-        // Readers own their bundles independently of the flight entry.
-        assert_eq!(shared.plaintext.bytes(), &[1, 2, 3]);
+        leader.publish(page.clone().into()).unwrap();
+        assert!(!flights.acquiring(&test_page()));
+        assert_eq!(flights.admission.used(ResourceClass::Flight), 0);
+        assert_eq!(flights.admission.used(ResourceClass::ControlProgress), 0);
+        for waiter in [&mut first, &mut second, &mut copy] {
+            let Poll::Ready(Ok(AcquiredPage::Plaintext(shared))) = wait(waiter) else {
+                panic!("shared publication");
+            };
+            assert!(std::sync::Arc::ptr_eq(
+                &shared.plaintext.inner,
+                &page.plaintext.inner
+            ));
+            assert!(std::sync::Arc::ptr_eq(
+                &shared.ciphertext.inner,
+                &page.ciphertext.inner
+            ));
+        }
+        drop(start(&flights, test_page(), &scope));
+        drop((first, second, copy));
+        assert_eq!(flights.admission.used(ResourceClass::Waiter), 0);
     }
 
+    /// A rejected or canceled leader fails its flight for everyone, and each waiter may retry
+    /// with its own rights; other failures are about the page and are final.
     #[test]
-    fn invalid_publication_abandons_supplier_and_forbidden_retries_independently() {
+    fn leader_failures_reach_waiters_who_may_retry() {
         let env = racer_io::Env::host();
-        let flights = flights(&env, FlightLimits::default());
-        let (context, scope) = (origin(), scope(&env));
-        let (mut a_budget, mut b_budget, mut c_budget) = (budget(), budget(), budget());
-        let mut a = join(&flights, &context, &scope, &mut a_budget);
-        let mut b = join(&flights, &context, &scope, &mut b_budget);
-        let mut c = join(&flights, &context, &scope, &mut c_budget);
-        let leader = lead(&mut a);
-        let generation = leader.ticket.generation;
+        let flights = flights(&env);
+        let scope = scope(&env);
+        for (error, retry) in [
+            (Error::OriginRejected, true),
+            (Error::OriginForbidden, true),
+            (Error::Canceled, true),
+            (Error::DeadlineExceeded, true),
+            (Error::Unauthorized, false),
+            (Error::NotFound, false),
+            (Error::Io, false),
+        ] {
+            let (leader, mut first) = start(&flights, test_page(), &scope);
+            let mut second = follow(&flights, test_page(), &scope);
+            leader.fail(error);
+            assert!(matches!(wait(&mut first), Poll::Ready(Err(e)) if e == error));
+            assert!(matches!(wait(&mut second), Poll::Ready(Err(e)) if e == error));
+            assert_eq!(leader_failure(error), retry, "{error:?}");
+            // The retrying waiter starts its own flight.
+            drop(start(&flights, test_page(), &scope));
+        }
+    }
+
+    /// Dropping the leader without an outcome fails the flight `Canceled`, a leader failure.
+    #[test]
+    fn dropped_leader_fails_its_waiters_canceled() {
+        let env = racer_io::Env::host();
+        let flights = flights(&env);
+        let scope = scope(&env);
+        let (leader, mut waiter) = start(&flights, test_page(), &scope);
+        drop(leader);
+        assert!(matches!(
+            wait(&mut waiter),
+            Poll::Ready(Err(Error::Canceled))
+        ));
+        assert!(!flights.acquiring(&test_page()));
+        assert_eq!(flights.admission.used(ResourceClass::Flight), 0);
+    }
+
+    /// A publication for another page is rejected and fails the flight.
+    #[test]
+    fn invalid_publication_fails_the_flight() {
+        let env = racer_io::Env::host();
+        let flights = flights(&env);
+        let scope = scope(&env);
+        let (leader, mut waiter) = start(&flights, test_page(), &scope);
         let mut bad = result(&flights, test_page());
         bad.metadata.length = 4;
-        assert_eq!(flights.publish(leader, bad), Err(Error::CorruptRecord));
-        failed(&mut a, Error::Canceled);
-        let retry = lead(&mut b);
-        assert!(retry.ticket.generation > generation);
-        assert_eq!(
-            flights.fail(retry, AcquisitionFailure::OriginForbidden),
-            Ok(FlightState::RetryPending)
+        assert_eq!(leader.publish(bad.into()), Err(Error::CorruptRecord));
+        assert!(matches!(
+            wait(&mut waiter),
+            Poll::Ready(Err(Error::CorruptRecord))
+        ));
+    }
+
+    /// A flight admits `waiters_per_flight` waiters; another join, copy or not, fails `FlightFull`
+    /// until one detaches.
+    #[test]
+    fn waiter_cap_is_flight_full() {
+        let env = racer_io::Env::host();
+        let flights = flights_with(
+            &env,
+            8,
+            FlightLimits {
+                waiters_per_flight: 2,
+            },
         );
-        failed(&mut b, Error::OriginForbidden);
-        let retry = lead(&mut c);
+        let failures = crate::telemetry::Failures::default();
         flights
-            .fail(retry, AcquisitionFailure::Terminal(Error::Unauthorized))
+            .admission
+            .policy()
+            .set_observer(failures.observer(crate::model::WorkerId(0)));
+        let scope = scope(&env);
+        let (leader, first) = start(&flights, test_page(), &scope);
+        let second = follow(&flights, test_page(), &scope);
+        assert!(matches!(
+            flights.join(test_page(), &origin(), &scope, &budget()),
+            Err(Error::FlightFull)
+        ));
+        assert!(matches!(
+            flights.join_copy(&test_page(), &scope),
+            Err(Error::FlightFull)
+        ));
+        let mut text = String::new();
+        failures.write_gate_events(&mut text).unwrap();
+        assert!(text.contains("gate=WaiterCap"), "{text}");
+        drop(second);
+        drop(follow(&flights, test_page(), &scope));
+        drop((leader, first));
+        assert_eq!(flights.admission.used(ResourceClass::Waiter), 0);
+    }
+
+    /// A copy join never starts a flight.
+    #[test]
+    fn copy_join_never_starts_a_flight() {
+        let env = racer_io::Env::host();
+        let flights = flights(&env);
+        let scope = scope(&env);
+        assert!(flights.join_copy(&test_page(), &scope).unwrap().is_none());
+        assert!(!flights.acquiring(&test_page()));
+        let (leader, _waiter) = start(&flights, test_page(), &scope);
+        assert!(flights.acquiring(&test_page()));
+        assert!(flights.join_copy(&test_page(), &scope).unwrap().is_some());
+        drop(leader);
+    }
+
+    /// A new flight needs a budget that can act; joining a running one does not.
+    #[test]
+    fn starting_needs_a_live_budget_but_joining_does_not() {
+        let env = racer_io::Env::host();
+        let flights = flights(&env);
+        let scope = scope(&env);
+        let expired = AcquisitionBudget::new(env.ctx.clock.now(), 3);
+        let exhausted = AcquisitionBudget::new(scope.deadline.0, 0);
+        assert!(matches!(
+            flights.join(test_page(), &origin(), &scope, &expired),
+            Err(Error::DeadlineExceeded)
+        ));
+        assert!(matches!(
+            flights.join(test_page(), &origin(), &scope, &exhausted),
+            Err(Error::Unavailable)
+        ));
+        let (leader, _waiter) = start(&flights, test_page(), &scope);
+        assert!(matches!(
+            flights.join(test_page(), &origin(), &scope, &exhausted),
+            Ok(Joined::Waiter(_))
+        ));
+        drop(leader);
+    }
+
+    /// The driver learns once the last waiter detached; the entry stays until it finishes.
+    #[test]
+    fn last_waiter_gone_wakes_the_driver_and_keeps_the_entry() {
+        let env = racer_io::Env::host();
+        let flights = flights(&env);
+        let (scope_a, scope_b) = (scope(&env), scope(&env));
+        let (leader, a) = start(&flights, test_page(), &scope_a);
+        let b = follow(&flights, test_page(), &scope_b);
+        let count = std::sync::Arc::new(crate::test_support::WakeCounter::default());
+        let waker = Waker::from(count.clone());
+        let mut cx = Context::from_waker(&waker);
+        assert!(!leader.poll_unwanted(&mut cx));
+        drop(a);
+        assert_eq!(count.count(), 0);
+        assert!(!leader.poll_unwanted(&mut cx));
+        drop(b);
+        assert_eq!(count.count(), 1);
+        assert!(leader.poll_unwanted(&mut cx));
+        assert!(flights.acquiring(&test_page()));
+        assert!(matches!(
+            flights.join(test_page(), &origin(), &scope_a, &budget()),
+            Ok(Joined::Waiter(_))
+        ));
+        drop(leader);
+        assert!(!flights.acquiring(&test_page()));
+    }
+
+    /// A waiter's own cancellation or deadline ends only its wait, woken without I/O.
+    #[test]
+    fn waiter_scope_ends_only_its_own_wait() {
+        let clock = racer_io::SimClock::new(744);
+        let env = racer_io::Env::new(racer_io::Driver::Uring, clock.ctx(0));
+        let flights = flights(&env);
+        let long = scope(&env);
+        let short = RequestScope::on(
+            &env.ctx.clock,
+            crate::model::RequestId([1; 16]),
+            env.ctx.clock.now() + Duration::from_millis(50),
+        )
+        .unwrap();
+        let canceled = scope(&env);
+        let (leader, mut first) = start(&flights, test_page(), &long);
+        let mut expiring = follow(&flights, test_page(), &short);
+        let mut leaving = follow(&flights, test_page(), &canceled);
+        let count = std::sync::Arc::new(crate::test_support::WakeCounter::default());
+        let waker = Waker::from(count.clone());
+        let mut cx = Context::from_waker(&waker);
+        let mut waiting = Box::pin(expiring.wait());
+        assert!(waiting.as_mut().poll(&mut cx).is_pending());
+        assert!(flights.timers().timers() > 0);
+        clock.advance(Duration::from_millis(60));
+        flights.poll_with_context(&mut cx, 8).unwrap();
+        flights.timers().poll_budgeted(8).unwrap();
+        assert!(count.count() > 0);
+        assert!(matches!(
+            waiting.as_mut().poll(&mut cx),
+            Poll::Ready(Err(Error::DeadlineExceeded))
+        ));
+        drop(waiting);
+        canceled.cancel().unwrap();
+        assert!(matches!(
+            wait(&mut leaving),
+            Poll::Ready(Err(Error::Canceled))
+        ));
+        assert!(wait(&mut first).is_pending());
+        leader
+            .publish(result(&flights, test_page()).into())
             .unwrap();
-        failed(&mut c, Error::Unauthorized);
+        assert!(matches!(wait(&mut first), Poll::Ready(Ok(_))));
+        // A waiter that settled its own scope can still observe the shared result.
+        assert!(matches!(
+            poll(std::pin::pin!(expiring.settled())),
+            Poll::Ready(Ok(_))
+        ));
     }
 
+    /// Shutdown stops joins, tells drivers to stop, and waits for them to finish.
     #[test]
-    fn forbidden_retries_but_peer_unauthorized_is_terminal() {
+    fn drain_stops_joins_and_waits_for_running_drivers() {
         let env = racer_io::Env::host();
-        let flights = flights(&env, FlightLimits::default());
-        let (context, scope) = (origin(), scope(&env));
-        let (mut a_budget, mut b_budget) = (budget(), budget());
-        let mut a = join(&flights, &context, &scope, &mut a_budget);
-        let mut b = join(&flights, &context, &scope, &mut b_budget);
-        let leader = lead(&mut a);
-        assert_eq!(
-            flights.fail(leader, AcquisitionFailure::OriginForbidden),
-            Ok(FlightState::RetryPending)
-        );
-        failed(&mut a, Error::OriginForbidden);
-        let leader = lead(&mut b);
-        assert_eq!(
-            flights.fail(leader, AcquisitionFailure::Terminal(Error::Unauthorized)),
-            Ok(FlightState::Failed)
-        );
-        failed(&mut b, Error::Unauthorized);
-        failed(&mut a, Error::OriginForbidden);
+        let flights = flights(&env);
+        let scope = scope(&env);
+        let (leader, mut waiter) = start(&flights, test_page(), &scope);
+        let count = std::sync::Arc::new(crate::test_support::WakeCounter::default());
+        let waker = Waker::from(count.clone());
+        let mut cx = Context::from_waker(&waker);
+        assert!(!leader.poll_unwanted(&mut cx));
+        let mut drain = flights.drain(&scope);
+        assert_eq!(count.count(), 1);
+        assert!(leader.poll_unwanted(&mut cx));
+        assert!(matches!(
+            flights.join(page(1), &origin(), &scope, &budget()),
+            Err(Error::Canceled)
+        ));
+        assert!(matches!(
+            flights.join_copy(&test_page(), &scope),
+            Err(Error::Canceled)
+        ));
+        assert!(drain.as_mut().poll(&mut cx).is_pending());
+        leader.fail(Error::Canceled);
+        assert!(matches!(
+            wait(&mut waiter),
+            Poll::Ready(Err(Error::Canceled))
+        ));
+        assert!(matches!(drain.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
     }
 
+    /// The worker drives a detached driver after every caller is gone.
     #[test]
-    fn worker_poll_drives_parent_owned_queue_after_caller_drop() {
+    fn worker_poll_drives_a_driver_after_its_callers_leave() {
         let env = racer_io::Env::host();
-        let flights = flights(&env, FlightLimits::default());
-        let (context, scope) = (origin(), scope(&env));
-        let mut budget = budget();
-        let mut a = join(&flights, &context, &scope, &mut budget);
-        let leader = lead(&mut a);
-        let operation = flights.retain_operation(&leader, metric_lease()).unwrap();
-        let (send, recv) = futures::channel::oneshot::channel::<()>();
+        let flights = flights(&env);
+        let scope = scope(&env);
+        let (leader, waiter) = start(&flights, test_page(), &scope);
+        let (send, receive) = futures::channel::oneshot::channel::<()>();
         flights
             .drivers()
             .reserve()
             .unwrap()
             .submit_detached(Box::pin(async move {
-                recv.await.map_err(|_| Error::Io)?;
-                operation.complete()?;
-                drop(leader);
+                receive.await.map_err(|_| Error::Io)?;
+                leader.fail(Error::Io);
                 Ok::<_, Error>(())
             }));
-        drop(a);
+        drop(waiter);
         flights.poll_budgeted(1).unwrap();
-        assert_eq!(flights.table.borrow().len(), 1);
+        assert_eq!(flights.len(), 1);
         send.send(()).unwrap();
-        assert!(matches!(poll(flights.drain(&scope)), Poll::Ready(Ok(()))));
+        assert!(matches!(
+            poll(flights.drain(&scope).as_mut()),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(flights.len(), 0);
         assert_eq!(flights.drivers().pending(), 0);
     }
 
-    fn test_page() -> PageId {
-        PageId {
-            version: ObjectVersion {
-                object: ObjectId {
-                    cache: CacheId(crate::test_support::security::CACHE.into()),
-                    key: CacheKey([0; 32]),
-                },
-                etag: StrongEtag::test_value("v1"),
-            },
-            number: PageNumber(0),
+    /// Expiry sampling is bounded and reports each running driver's stage.
+    #[test]
+    fn expiry_snapshot_samples_running_flights() {
+        let env = racer_io::Env::host();
+        for count in [0, 6, 9] {
+            let flights = flights(&env);
+            let scope = scope(&env);
+            let mut running: Vec<_> = (0..count)
+                .map(|number| start(&flights, page(number), &scope))
+                .collect();
+            let held = flights.reserve_copy_flight(&page(99), &scope).unwrap();
+            let now = env.ctx.clock.now();
+            let facts = flights.expiry_snapshot_without_ticket(now);
+            assert_eq!(facts.total, count as usize);
+            assert_eq!(
+                facts.entries.iter().flatten().count(),
+                (count as usize).min(6)
+            );
+            assert_eq!(facts.flight_used, count as usize + 1);
+            assert!(facts.entries.iter().flatten().all(|e| e.stage.is_none()));
+            if let Some((leader, _)) = running.first_mut() {
+                let diagnostic = leader.diagnostic();
+                diagnostic.set(DriverStage::CandidateCompositeCall);
+                let entry = flights.expiry_snapshot_without_ticket(now).entries[0].unwrap();
+                assert_eq!(entry.stage, Some(DriverStage::CandidateCompositeCall));
+                assert_eq!(entry.lifecycle, FlightState::Acquiring);
+                assert_eq!(entry.waiters, 1);
+            }
+            drop((held, running));
+            assert_eq!(flights.admission.used(ResourceClass::Flight), 0);
         }
     }
 
+    /// Original scope expiry wins over the allowance and emits no expiry snapshot.
     #[test]
-    fn fences_reject_other_tables_pages_recreated_entries_and_late_retries() {
-        let env = racer_io::Env::host();
-        let flights = flights(&env, FlightLimits::default());
-        let (context, scope_a) = (origin(), scope(&env));
-        let mut a_budget = budget();
-        let mut a = join(&flights, &context, &scope_a, &mut a_budget);
-        let leader = lead(&mut a);
-        let forged = |edit: &dyn Fn(&mut FlightLeader)| {
-            let mut stale = FlightLeader {
-                flights: flights.clone(),
-                page: leader.page.clone(),
-                ticket: leader.ticket,
-                active: true,
-            };
-            edit(&mut stale);
-            stale
-        };
-        let stale: [&dyn Fn(&mut FlightLeader); 4] = [
-            &|l| l.ticket.fence.0 += 1,
-            &|l| l.page.number = PageNumber(1),
-            &|l| l.ticket.incarnation += 1,
-            &|l| l.ticket.generation += 1,
-        ];
-        for edit in stale {
-            assert_eq!(
-                flights.fail(forged(edit), AcquisitionFailure::Terminal(Error::Io)),
-                Err(Error::StaleFlight)
-            );
-        }
-        assert!(a.acquisition(&leader).is_ok());
+    fn expiry_snapshot_scope_deadline_is_excluded() {
+        let clock = racer_io::SimClock::new(743);
+        let env = racer_io::Env::new(racer_io::Driver::Uring, clock.ctx(0));
+        let flights = flights_with(
+            &env,
+            1,
+            FlightLimits {
+                waiters_per_flight: 8,
+            },
+        );
+        let failures = crate::telemetry::Failures::default();
         flights
-            .fail(leader, AcquisitionFailure::Terminal(Error::Io))
+            .admission
+            .policy()
+            .set_observer(failures.observer(crate::model::WorkerId(0)));
+        let owner_scope = scope(&env);
+        let short = RequestScope::on(
+            &env.ctx.clock,
+            crate::model::RequestId([3; 16]),
+            env.ctx.clock.now() + Duration::from_millis(50),
+        )
+        .unwrap();
+        let active = start(&flights, test_page(), &owner_scope);
+        let context = origin();
+        let next_budget = budget();
+        let mut waiting = Box::pin(flights.join_wait(page(1), &context, &short, &next_budget));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(waiting.as_mut().poll(&mut cx).is_pending());
+        clock.advance(Duration::from_millis(101));
+        assert!(matches!(
+            waiting.as_mut().poll(&mut cx),
+            Poll::Ready(Err(Error::DeadlineExceeded))
+        ));
+        let mut text = String::new();
+        failures.write_flight_expiry(&mut text).unwrap();
+        assert!(text.contains("total=0 retained=0"));
+        text.clear();
+        failures.write_gate_events(&mut text).unwrap();
+        assert!(text.contains("reason=ScopeDeadline kind=Join events=1"));
+        drop(active);
+    }
+
+    /// Queue fairness cannot mask original budget errors.
+    #[test]
+    fn bounded_admission_absent_budget_precedes_fifo() {
+        let env = racer_io::Env::host();
+        let flights = flights_with(
+            &env,
+            1,
+            FlightLimits {
+                waiters_per_flight: 8,
+            },
+        );
+        let (context, scope) = (origin(), scope(&env));
+        let active = start(&flights, test_page(), &scope);
+        let queued_budget = budget();
+        let mut queued = Box::pin(flights.join_wait(page(1), &context, &scope, &queued_budget));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(queued.as_mut().poll(&mut cx).is_pending());
+        let expired = AcquisitionBudget::new(env.ctx.clock.now(), 0);
+        assert!(matches!(
+            flights.join(page(1), &context, &scope, &expired),
+            Err(Error::DeadlineExceeded)
+        ));
+        let exhausted = AcquisitionBudget::new(scope.deadline.0, 0);
+        assert!(matches!(
+            flights.join(page(1), &context, &scope, &exhausted),
+            Err(Error::Unavailable)
+        ));
+        assert!(matches!(
+            flights.join(page(1), &context, &scope, &budget()),
+            Err(Error::Overloaded)
+        ));
+        // Callers for a running page still join it.
+        assert!(matches!(
+            flights.join(test_page(), &context, &scope, &exhausted),
+            Ok(Joined::Waiter(_))
+        ));
+        assert_eq!(flights.admission_state().0, 1);
+        drop((queued, active));
+        assert_eq!(flights.admission_state(), (0, 0, false));
+    }
+
+    /// Canceling the parked head notifies an already registered successor.
+    #[test]
+    fn bounded_admission_head_cancel_wakes_queued_successor() {
+        let env = racer_io::Env::host();
+        let flights = flights_with(
+            &env,
+            1,
+            FlightLimits {
+                waiters_per_flight: 8,
+            },
+        );
+        let (context, scope, canceled) = (origin(), scope(&env), scope(&env));
+        let (head_budget, tail_budget) = (budget(), budget());
+        let active = start(&flights, test_page(), &scope);
+        let mut head = Box::pin(flights.join_wait(page(1), &context, &canceled, &head_budget));
+        let mut tail = Box::pin(flights.join_wait(page(2), &context, &scope, &tail_budget));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(head.as_mut().poll(&mut cx).is_pending());
+        let count = std::sync::Arc::new(crate::test_support::WakeCounter::default());
+        let wake = Waker::from(count.clone());
+        let mut tail_cx = Context::from_waker(&wake);
+        assert!(tail.as_mut().poll(&mut tail_cx).is_pending());
+        let before = count.count();
+        canceled.cancel().unwrap();
+        assert!(matches!(
+            head.as_mut().poll(&mut cx),
+            Poll::Ready(Err(Error::Canceled))
+        ));
+        drop(head);
+        assert!(count.count() > before);
+        assert!(tail.as_mut().poll(&mut tail_cx).is_pending());
+        let before = count.count();
+        drop(active);
+        assert!(
+            count.count() > before,
+            "successor retains capacity notification"
+        );
+        let Poll::Ready(Ok(Joined::Lead(leader, waiter))) = tail.as_mut().poll(&mut tail_cx) else {
+            panic!("successor admission");
+        };
+        drop((tail, leader, waiter));
+        assert_eq!(flights.admission_state(), (0, 0, false));
+    }
+
+    /// Real queue capacity rejects one caller and cancellation advances the head.
+    #[test]
+    fn bounded_admission_queue_overflow_and_head_cancel() {
+        let env = racer_io::Env::host();
+        let mut limits = crate::test_support::cluster::config(false).limits;
+        limits.queue_entries = std::num::NonZeroUsize::new(1).unwrap();
+        limits.flights = std::num::NonZeroUsize::new(1).unwrap();
+        let flights = Rc::new(
+            Flights::with_limits(
+                Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(limits))),
+                crate::test_support::availability(&env),
+                FlightLimits {
+                    waiters_per_flight: 8,
+                },
+                racer_io::Clock::host(),
+                Rc::new(crate::drivers::DriverQueue::new(1024)),
+                crate::test_support::timers(&env),
+            )
+            .unwrap(),
+        );
+        let failures = crate::telemetry::Failures::default();
+        flights
+            .admission
+            .policy()
+            .set_observer(failures.observer(crate::model::WorkerId(0)));
+        let (context, scope, head_scope) = (origin(), scope(&env), scope(&env));
+        let (head_budget, next_budget) = (budget(), budget());
+        let active = start(&flights, test_page(), &scope);
+        let mut head = Box::pin(flights.join_wait(page(1), &context, &head_scope, &head_budget));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(head.as_mut().poll(&mut cx).is_pending());
+        let mut overflow = Box::pin(flights.join_wait(page(1), &context, &scope, &next_budget));
+        assert!(matches!(
+            overflow.as_mut().poll(&mut cx),
+            Poll::Ready(Err(Error::Overloaded))
+        ));
+        drop(overflow);
+        let mut output = String::new();
+        failures.write_gate_events(&mut output).unwrap();
+        assert!(output.contains("reason=QueueFull kind=Join events=1"));
+        head_scope.cancel().unwrap();
+        assert!(matches!(
+            head.as_mut().poll(&mut cx),
+            Poll::Ready(Err(Error::Canceled))
+        ));
+        drop(head);
+        let mut next = Box::pin(flights.join_wait(page(1), &context, &scope, &next_budget));
+        assert!(next.as_mut().poll(&mut cx).is_pending());
+        drop(active);
+        let Poll::Ready(Ok(Joined::Lead(leader, waiter))) = next.as_mut().poll(&mut cx) else {
+            panic!("successor after cancellation");
+        };
+        drop((next, leader, waiter));
+        assert_eq!(flights.admission_state(), (0, 0, false));
+    }
+
+    /// Immediate success creates no admission ticket, deadline, or capacity wake.
+    #[test]
+    fn bounded_admission_fast_path_and_cancel_cleanup() {
+        let env = racer_io::Env::host();
+        let flights = flights_with(
+            &env,
+            1,
+            FlightLimits {
+                waiters_per_flight: 8,
+            },
+        );
+        let (context, scope, canceled) = (origin(), scope(&env), scope(&env));
+        let (first_budget, second_budget) = (budget(), budget());
+        let mut first = Box::pin(flights.join_wait(test_page(), &context, &scope, &first_budget));
+        let mut cx = Context::from_waker(Waker::noop());
+        let Poll::Ready(Ok(Joined::Lead(leader, active))) = first.as_mut().poll(&mut cx) else {
+            panic!("immediate admission");
+        };
+        assert_eq!(flights.admission_state(), (0, 0, false));
+        let mut waiting = Box::pin(flights.join_wait(page(1), &context, &canceled, &second_budget));
+        assert!(waiting.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(flights.admission_state(), (1, 1, true));
+        canceled.cancel().unwrap();
+        assert!(matches!(
+            flights.join(page(1), &context, &canceled, &budget()),
+            Err(Error::Canceled)
+        ));
+        assert!(matches!(
+            waiting.as_mut().poll(&mut cx),
+            Poll::Ready(Err(Error::Canceled))
+        ));
+        drop(waiting);
+        assert_eq!(flights.admission_state(), (0, 0, false));
+        drop((first, leader, active));
+    }
+
+    /// Shutdown cannot report drained while a queued caller still owns admission.
+    #[test]
+    fn bounded_admission_drain_waits_for_ticket_retirement() {
+        let env = racer_io::Env::host();
+        let flights = flights_with(
+            &env,
+            1,
+            FlightLimits {
+                waiters_per_flight: 8,
+            },
+        );
+        let (context, scope) = (origin(), scope(&env));
+        let next_budget = budget();
+        let active = start(&flights, test_page(), &scope);
+        let mut waiting = Box::pin(flights.join_wait(page(1), &context, &scope, &next_budget));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(waiting.as_mut().poll(&mut cx).is_pending());
+        drop(active);
+        let mut drain = flights.drain(&scope);
+        assert!(drain.as_mut().poll(&mut cx).is_pending());
+        assert!(matches!(
+            waiting.as_mut().poll(&mut cx),
+            Poll::Ready(Err(Error::Canceled))
+        ));
+        drop(waiting);
+        assert!(matches!(drain.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
+        assert_eq!(flights.admission_state(), (0, 0, false));
+    }
+
+    /// Admission expiry is finite, wakes without I/O, and never renews the budget.
+    #[test]
+    fn bounded_admission_original_deadline_and_allowance_are_distinct() {
+        for original_expires in [false, true] {
+            let clock = racer_io::SimClock::new(741);
+            let env = racer_io::Env::new(racer_io::Driver::Uring, clock.ctx(0));
+            let now = env.ctx.clock.now();
+            let flights = flights_with(
+                &env,
+                1,
+                FlightLimits {
+                    waiters_per_flight: 8,
+                },
+            );
+            let failures = crate::telemetry::Failures::default();
+            flights
+                .admission
+                .policy()
+                .set_observer(failures.observer(crate::model::WorkerId(0)));
+            let context = origin();
+            let scope = RequestScope::on(
+                &env.ctx.clock,
+                crate::model::RequestId([0; 16]),
+                now + Duration::from_secs(30),
+            )
             .unwrap();
+            let first = start(&flights, test_page(), &scope);
+            let original = now
+                + if original_expires {
+                    Duration::from_millis(50)
+                } else {
+                    Duration::from_secs(30)
+                };
+            let budget = AcquisitionBudget::new(original, 3);
+            let mut waiting = Box::pin(flights.join_wait(page(1), &context, &scope, &budget));
+            let count = std::sync::Arc::new(crate::test_support::WakeCounter::default());
+            let waker = Waker::from(count.clone());
+            let mut cx = Context::from_waker(&waker);
+            assert!(waiting.as_mut().poll(&mut cx).is_pending());
+            clock.advance(Duration::from_millis(40));
+            assert!(waiting.as_mut().poll(&mut cx).is_pending());
+            if !original_expires {
+                clock.advance(Duration::from_millis(59));
+                assert!(waiting.as_mut().poll(&mut cx).is_pending());
+            }
+            let before = count.count();
+            clock.advance(Duration::from_millis(if original_expires { 61 } else { 1 }));
+            flights.poll_with_context(&mut cx, 8).unwrap();
+            flights.timers().poll_budgeted(8).unwrap();
+            assert!(count.count() > before);
+            let expected = if original_expires {
+                Error::DeadlineExceeded
+            } else {
+                Error::Overloaded
+            };
+            assert!(
+                matches!(waiting.as_mut().poll(&mut cx), Poll::Ready(Err(error)) if error == expected)
+            );
+            drop(waiting);
+            assert_eq!(budget.deadline(), original);
+            assert_eq!(budget.remaining_attempts(), 3);
+            let mut events = String::new();
+            failures.write_gate_events(&mut events).unwrap();
+            let reason = if original_expires {
+                "BudgetDeadline"
+            } else {
+                "AllowanceExpired"
+            };
+            assert!(
+                events.contains(&format!("reason={reason} kind=Join events=1")),
+                "{events}"
+            );
+            assert!(events.contains("last_observed_cause=Some(FlightQuota) cause_time=prior_observation_not_terminal_capacity"), "{events}");
+            let mut expiry = String::new();
+            failures.write_flight_expiry(&mut expiry).unwrap();
+            if original_expires {
+                assert!(expiry.contains("total=0 retained=0"), "{expiry}");
+            } else {
+                assert!(expiry.contains("total=1 retained=1"), "{expiry}");
+                assert!(
+                    expiry.contains("total_entries=1 sampled=1 omitted=0 truncated=false"),
+                    "{expiry}"
+                );
+                assert!(expiry.contains("overshoot_us=0"), "{expiry}");
+                assert!(expiry.contains("caller_head=Some(true)"), "{expiry}");
+                assert!(expiry.contains("caller_age_us=Some(100000)"), "{expiry}");
+            }
+            drop(first);
+            assert_eq!(flights.admission.used(ResourceClass::Waiter), 0);
+            assert_eq!(flights.admission.used(ResourceClass::Flight), 0);
+        }
+    }
+
+    /// A queued follower joins its page without waiting behind a different page.
+    #[test]
+    fn bounded_admission_queued_same_page_bypasses_unrelated_head() {
+        let env = racer_io::Env::host();
+        let flights = flights_with(
+            &env,
+            1,
+            FlightLimits {
+                waiters_per_flight: 8,
+            },
+        );
+        let (context, scope) = (origin(), scope(&env));
+        let (first_budget, other_budget, same_budget) = (budget(), budget(), budget());
+        let active = start(&flights, test_page(), &scope);
+        let mut first = Box::pin(flights.join_wait(page(1), &context, &scope, &first_budget));
+        let mut other = Box::pin(flights.join_wait(page(2), &context, &scope, &other_budget));
+        let mut same = Box::pin(flights.join_wait(page(1), &context, &scope, &same_budget));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(first.as_mut().poll(&mut cx).is_pending());
+        assert!(other.as_mut().poll(&mut cx).is_pending());
+        assert!(same.as_mut().poll(&mut cx).is_pending());
+        drop(active);
+        let Poll::Ready(Ok(Joined::Lead(leader, one))) = first.as_mut().poll(&mut cx) else {
+            panic!("FIFO head");
+        };
+        assert!(other.as_mut().poll(&mut cx).is_pending());
+        let Poll::Ready(Ok(Joined::Waiter(two))) = same.as_mut().poll(&mut cx) else {
+            panic!("same page must coalesce");
+        };
+        assert_eq!(flights.admission.used(ResourceClass::Flight), 1);
+        assert_eq!(flights.len(), 1);
+        drop((first, same, other, leader, one, two));
+        assert_eq!(flights.admission_state(), (0, 0, false));
+    }
+
+    /// A queued caller is admitted once the running flight finishes, not when its callers leave.
+    #[test]
+    fn bounded_admission_waits_for_the_running_flight_to_finish() {
+        let env = racer_io::Env::host();
+        let flights = flights_with(
+            &env,
+            1,
+            FlightLimits {
+                waiters_per_flight: 8,
+            },
+        );
+        let (context, scope) = (origin(), scope(&env));
+        let next_budget = budget();
+        let (leader, first) = start(&flights, test_page(), &scope);
+        let count = std::sync::Arc::new(crate::test_support::WakeCounter::default());
+        let waker = Waker::from(count.clone());
+        let mut cx = Context::from_waker(&waker);
+        let mut waiting = Box::pin(flights.join_wait(page(1), &context, &scope, &next_budget));
+        assert!(waiting.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(flights.admission.used(ResourceClass::Waiter), 2);
+        drop(first);
+        assert!(waiting.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(flights.admission.used(ResourceClass::Flight), 1);
+        let before = count.count();
+        leader.fail(Error::Canceled);
+        assert!(count.count() > before);
+        let Poll::Ready(Ok(Joined::Lead(next, waiter))) = waiting.as_mut().poll(&mut cx) else {
+            panic!("completion must admit the queued page");
+        };
+        assert_eq!(flights.admission.used(ResourceClass::Waiter), 1);
+        drop((waiting, next, waiter));
+        assert_eq!(flights.admission.used(ResourceClass::Waiter), 0);
+        assert_eq!(flights.admission.used(ResourceClass::Flight), 0);
+    }
+
+    /// New reads cannot barge, but callers for a running page still coalesce.
+    #[test]
+    fn bounded_admission_fifo_drop_and_existing_page_bypass() {
+        let env = racer_io::Env::host();
+        let flights = flights_with(
+            &env,
+            1,
+            FlightLimits {
+                waiters_per_flight: 8,
+            },
+        );
+        let (context, scope) = (origin(), scope(&env));
+        let (head_budget, tail_budget) = (budget(), budget());
+        let active = start(&flights, test_page(), &scope);
+        let mut head = Box::pin(flights.join_wait(page(1), &context, &scope, &head_budget));
+        let mut tail = Box::pin(flights.join_wait(page(2), &context, &scope, &tail_budget));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(head.as_mut().poll(&mut cx).is_pending());
+        assert!(tail.as_mut().poll(&mut cx).is_pending());
+        let joined = follow(&flights, test_page(), &scope);
+        drop((joined, active));
+        assert!(tail.as_mut().poll(&mut cx).is_pending());
+        assert!(matches!(
+            flights.join(page(2), &context, &scope, &budget()),
+            Err(Error::Overloaded)
+        ));
+        drop(head);
+        let Poll::Ready(Ok(Joined::Lead(leader, next))) = tail.as_mut().poll(&mut cx) else {
+            panic!("dropping the head must admit its successor");
+        };
+        drop((tail, leader, next));
+        assert_eq!(flights.admission.used(ResourceClass::Waiter), 0);
+        assert_eq!(flights.admission.used(ResourceClass::Flight), 0);
+    }
+
+    #[test]
+    fn partition_transfer_and_reunite_conserve_attempts() {
+        let deadline = Instant::now() + std::time::Duration::from_secs(60);
+        let mut original = AcquisitionBudget::new(deadline, 16);
+        original
+            .begin_peer_attempt(Instant::now(), deadline)
+            .unwrap();
+        let mut child = original.partition(5).unwrap();
+        child.begin_peer_attempt(Instant::now(), deadline).unwrap();
+        original.reunite(child).unwrap();
+        assert_eq!(original.remaining_attempts(), 14);
+        assert_eq!(original.deadline(), deadline);
+        let moved = original.transfer();
+        assert_eq!(moved.remaining_attempts(), 14);
+        assert_eq!(original.remaining_attempts(), 0);
+    }
+
+    #[test]
+    fn partition_transfer_and_peer_debits_conserve_original_credits() {
+        let mut original = budget();
+        let deadline = original.deadline();
+        assert!(matches!(
+            original.partition(4),
+            Err(racer_core::read::Error::Unavailable)
+        ));
+        assert_eq!(original.remaining_attempts(), 3);
+        let mut child = original.partition(2).unwrap();
+        assert_eq!(original.remaining_attempts(), 1);
+        assert_eq!(
+            child.begin_peer_attempt(Instant::now(), deadline),
+            Ok(deadline)
+        );
+        let transferred = child.transfer();
+        assert_eq!(child.remaining_attempts(), 0);
+        assert_eq!(transferred.remaining_attempts(), 1);
+        assert_eq!(transferred.deadline(), deadline);
     }
 
     #[test]

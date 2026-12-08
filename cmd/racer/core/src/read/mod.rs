@@ -14,7 +14,6 @@ pub mod budget;
 pub mod cohort;
 pub mod effect;
 pub mod errors;
-pub mod flight;
 pub mod serve;
 pub mod walk;
 pub mod window;
@@ -785,12 +784,12 @@ mod range_tests {
 }
 
 // Leader rules around a page fill (the fill itself is [`crate::read::walk::Fill`]): production
-// calls [`leader_source`], [`acquisition_failure`], and [`ciphertext_publish_tolerated`].
+// calls [`leader_source`], [`leader_failure`], and [`ciphertext_publish_tolerated`].
 
 /// Which local source an elected leader tries before network acquisition.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LeaderSource {
-    /// Ciphertext retained by the flight from an earlier partial publication.
+    /// Ciphertext an earlier flight shared with this plaintext caller.
     Retained,
     /// Join the shared local plaintext decrypt job.
     SharedLocal,
@@ -798,7 +797,7 @@ pub enum LeaderSource {
     Cached,
 }
 
-/// Order of local sources for an elected leader. `retained` is the flight's partial ciphertext;
+/// Order of local sources for an elected leader. `retained` is ciphertext an earlier flight shared;
 /// `local_job` is an existing shared plaintext job; `unverified` is cached ciphertext in memory.
 pub fn leader_source(
     retained: bool,
@@ -815,25 +814,14 @@ pub fn leader_source(
     }
 }
 
-/// How a failed leader settles its flight. `E` is the driver's error type
-/// (production `AcquisitionFailure` is `FailureKind<racer::Error>`).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum FailureKind<E = Error> {
-    /// A validated credential-specific origin rejection.
-    OriginRejected,
-    /// Credential-specific origin 403; retry with independent credentials.
-    OriginForbidden,
-    /// Terminal only for this cohort; never negative-cache a page here.
-    Terminal(E),
-}
-
-/// Map a leader's acquisition error to its flight failure.
-pub fn acquisition_failure(error: Error) -> FailureKind {
-    match error {
-        Error::OriginRejected => FailureKind::OriginRejected,
-        Error::OriginForbidden => FailureKind::OriginForbidden,
-        error => FailureKind::Terminal(error),
-    }
+/// Whether a flight failed for its leader's own reasons (its credentials, cancellation, or
+/// deadline) rather than the page's, so a waiter that did not lead may retry with its own rights.
+/// Other failures are final for every waiter; never negative-cache a page on them.
+pub fn leader_failure(error: Error) -> bool {
+    matches!(
+        error,
+        Error::OriginRejected | Error::OriginForbidden | Error::Canceled | Error::DeadlineExceeded
+    )
 }
 
 /// Errors from publishing an acquired ciphertext copy to memory that do not
@@ -879,18 +867,17 @@ mod leader_tests {
             leader_source(false, true, false, false),
             LeaderSource::Cached
         );
-        assert_eq!(
-            acquisition_failure(Error::OriginRejected),
-            FailureKind::OriginRejected
-        );
-        assert_eq!(
-            acquisition_failure(Error::OriginForbidden),
-            FailureKind::OriginForbidden
-        );
-        assert_eq!(
-            acquisition_failure(Error::Unavailable),
-            FailureKind::Terminal(Error::Unavailable)
-        );
+        for error in [
+            Error::OriginRejected,
+            Error::OriginForbidden,
+            Error::Canceled,
+            Error::DeadlineExceeded,
+        ] {
+            assert!(leader_failure(error), "{error:?}");
+        }
+        for error in [Error::Unavailable, Error::Unauthorized, Error::NotFound] {
+            assert!(!leader_failure(error), "{error:?}");
+        }
         assert!(ciphertext_publish_tolerated(Error::MissingKey));
         assert!(!ciphertext_publish_tolerated(Error::CorruptRecord));
     }

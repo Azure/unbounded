@@ -238,17 +238,20 @@ pub enum ClientBoundary {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum JoinGate {
+    // Kept so the forensic counter layout (`counter_rows=58`) stays stable; flights are bounded
+    // by quotas alone and never settle with a failure to join, so these are no longer produced.
+    #[allow(dead_code)]
     EntryCap,
     WaiterCap,
-    // Kept so the forensic counter layout (`counter_rows=58`) stays stable; the shared flight
-    // table allocates ids and inserts infallibly, so these are no longer produced.
     #[allow(dead_code)]
     WaiterId,
     #[allow(dead_code)]
     Identity,
     #[allow(dead_code)]
     Insert,
+    #[allow(dead_code)]
     ExistingFailed,
+    #[allow(dead_code)]
     Unclassified,
     WaiterQuota,
     FlightQuota,
@@ -1171,7 +1174,7 @@ mod gate_event_tests {
             waiter_limit: usize::MAX,
             entries: [Some(FlightExpiryEntry {
                 age_us: u64::MAX,
-                lifecycle: crate::read::flight::FlightState::RetryPending,
+                lifecycle: crate::read::flight::FlightState::Acquiring,
                 stage: Some(crate::read::flight::DriverStage::CandidateCompositeCall),
                 stage_age_us: Some(u64::MAX),
                 cancel_request_seen_age_us: Some(u64::MAX),

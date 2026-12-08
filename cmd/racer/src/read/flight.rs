@@ -1,38 +1,30 @@
 //! Worker-owned singleflight keyed exactly by page identity, with bounded waiters.
 //!
 //! Lifecycle contract:
-//! - join/wait elects one acquisition caller; other callers independently wait.
-//! - publish shares a complete, validated PageResult, never a request context.
-//! - origin rejection fails only its supplying caller; another live acquisition
-//!   waiter can be elected with its own context and unreset budget. Copy waiters
-//!   cannot be elected. Other terminal failures wake all current waiters.
-//! - cancellation/drop detaches one caller. Abandoned leadership enters Draining;
-//!   only actual I/O/crypto completion fences permit RetryPending or removal.
-//! - removal requires no waiters AND no retained operations. A replacement entry
-//!   gets a new incarnation; every acquisition/retry gets a new generation.
+//! - the first caller for a page starts its flight and receives the [`FlightLeader`], the sole
+//!   completion capability; later callers join as [`FlightWaiter`]s and share its result.
+//! - the leader's driver owns the work and its resources until it publishes or fails. Finishing
+//!   removes the entry before any waiter is notified, so a later caller starts a new flight.
+//! - a failure specific to the leader (its rejected credentials, its cancellation or deadline)
+//!   reaches every waiter; a waiter with its own live scope and budget retries.
+//! - dropping a waiter detaches only that caller. The driver is told to stop once no waiter
+//!   remains, but the entry stays until the driver finishes.
 //!
-//! The worker table owns operations, reservations, and completion fences,
-//! independently of futures/tokens. Dropping a token must schedule detach/abandon
-//! on that worker, never free live resources. Register/recheck wakeups before
-//! parking. Bound entries, waiters, retry attempts, and retained completions.
+//! A waiter's deadline and cancellation are its own; neither ends the shared work.
 
 use crate::admission::AdmissionPolicy;
 use crate::admission::ResourceClass;
 use crate::error::Error;
-use crate::error::Operation;
 use crate::error::Result;
 use crate::memory::AcquiredPage;
-use crate::memory::PageResult;
-use crate::memory::UnverifiedPage;
 use crate::model::PageId;
 use crate::runtime::RequestScope;
 use crate::security::OriginContext;
-use flow_control::coalesce::flight::state::{
-    Outcome as StateOutcome, Phase as StatePhase, Published,
-};
-use racer_core::read::flight;
-use racer_core::read::flight::{Ticket, WakeTarget};
-use std::cell::RefCell;
+use futures::FutureExt;
+use futures::channel::oneshot;
+use futures::future::{LocalBoxFuture, Shared};
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::future::poll_fn;
 use std::pin::Pin;
 use std::rc::Rc;
@@ -40,6 +32,23 @@ use std::task::Context;
 use std::task::Poll;
 use std::task::Waker;
 use std::time::Instant;
+
+/// What a flight shares with every waiter.
+pub type FlightResult = Result<AcquiredPage>;
+
+type Receiver = Shared<LocalBoxFuture<'static, FlightResult>>;
+
+#[cfg(not(any(test, feature = "dst")))]
+type FlightHashState = std::collections::hash_map::RandomState;
+#[cfg(any(test, feature = "dst"))]
+type FlightHashState = crate::runtime::HashState;
+
+/// Local cap in addition to shared admission quotas.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FlightLimits {
+    /// Waiters one flight admits; past it a join fails [`Error::FlightFull`].
+    pub waiters_per_flight: usize,
+}
 
 pub struct Flights {
     /// This worker's detached driver queue, polled during flight turns.
@@ -51,7 +60,13 @@ pub struct Flights {
 
     limits: FlightLimits,
 
-    pub(super) table: RefCell<Table>,
+    entries: RefCell<HashMap<PageId, Entry, FlightHashState>>,
+
+    next_entry: Cell<u64>,
+
+    stopping: Cell<bool>,
+
+    drain: RefCell<Option<Waker>>,
 
     waiting: racer_io::xthread::offload::AdmissionQueue<PageId>,
 
@@ -62,6 +77,24 @@ pub struct Flights {
 
     /// Flight ages, budget gates, and driver diagnostics.
     clock: racer_io::Clock,
+}
+
+/// One running flight.
+struct Entry {
+    id: u64,
+
+    receiver: Receiver,
+
+    waiters: usize,
+
+    created: Instant,
+
+    diagnostic: Option<DriverDiagnostic>,
+
+    /// Driver to wake when the last waiter detaches or the table stops.
+    driver_waker: Option<Waker>,
+
+    _reservation: FlightCharge,
 }
 
 /// The current FIFO head alone owns this notification.
@@ -91,8 +124,7 @@ impl Drop for AdmissionTicket<'_> {
         };
         drop(retired);
         drop(self.ticket.take());
-        self.flights
-            .update(|table, wakes| table.notify_drain(wakes));
+        self.flights.notify_drain();
     }
 }
 
@@ -113,77 +145,63 @@ impl Drop for FlightCharge {
     }
 }
 
-/// Local caps in addition to shared admission quotas.
-pub use flight::FlightLimits;
+/// Original acquisition budget; the rule lives in racer-core.
+/// ```compile_fail
+/// use racer::read::flight::AcquisitionBudget;
+/// fn duplicate(budget: AcquisitionBudget) { let _other = budget.clone(); }
+/// ```
+pub use racer_core::read::AcquisitionBudget;
 
-#[cfg(not(any(test, feature = "dst")))]
-type FlightHashState = std::collections::hash_map::RandomState;
-#[cfg(any(test, feature = "dst"))]
-type FlightHashState = crate::runtime::HashState;
-/// Production page flight payloads: the [`flight::PageFlightTable`] family instantiated with
-/// real pages, wakers, and admission charges.
-pub(super) struct ProductionFlights;
-
-impl flight::PageFlightTypes for ProductionFlights {
-    type Page = PageId;
-    type Complete = PageResult;
-    type Partial = UnverifiedPage;
-    type Outcome = AcquiredPage;
-    type Hash = FlightHashState;
-    type Wake = WakeTarget;
-    type Waiter = WaiterRecord;
-    type Ext = EntryExt;
-    type Retained = Retained;
+/// Lifecycle of a sampled flight.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FlightState {
+    Acquiring,
 }
 
-pub(super) type Table = flight::PageFlightTable<ProductionFlights>;
-type Entry = flight::FlightEntry<
-    PageResult,
-    UnverifiedPage,
-    AcquiredPage,
-    WakeTarget,
-    WaiterRecord,
-    EntryExt,
-    Retained,
->;
-
-/// What production keeps per page flight beyond the shared table state.
-pub(super) struct EntryExt {
-    created: Instant,
-
-    diagnostic: Option<DriverDiagnostic>,
-
-    /// Driver polling a handover-enabled operation, woken when a waiter detaches or is canceled so
-    /// it re-evaluates whether any live waiter still needs the work.
-    driver_waker: Option<Waker>,
-
-    _reservation: FlightCharge,
+/// Sole completion capability of one flight. Dropping it unfinished fails the flight
+/// [`Error::Canceled`]; resources it retains are released before waiters are notified.
+/// ```compile_fail
+/// use racer::read::flight::FlightLeader;
+/// fn duplicate(leader: FlightLeader) { let _other = leader.clone(); }
+/// ```
+pub struct FlightLeader {
+    flights: Rc<Flights>,
+    page: PageId,
+    entry: u64,
+    send: Option<oneshot::Sender<FlightResult>>,
+    retained: Option<Retained>,
 }
 
-/// Every `Flights` gets its own table fence, so capabilities never cross tables.
-fn next_fence() -> flight::Fence {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    flight::Fence(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+/// Resources a running driver holds until it finishes.
+struct Retained {
+    _resources: crate::telemetry::primitives::Lease,
+    _reservation: flow_control::Charge<AdmissionPolicy>,
 }
 
-/// Table-level stale capabilities are `StaleFlight` here.
-fn stale(error: racer_core::read::Error) -> Error {
-    if error == racer_core::read::Error::Internal {
-        Error::StaleFlight
-    } else {
-        error.into()
-    }
+/// One caller attached to a flight. It owns its waiter charge and its own deadline.
+pub struct FlightWaiter {
+    flights: Rc<Flights>,
+    page: PageId,
+    entry: u64,
+    receiver: Receiver,
+    scope: RequestScope,
+    cancellation: racer_io::CancelWait,
+    expiry: Option<racer_io::ring::Sleep>,
+    _reservation: flow_control::Charge<AdmissionPolicy>,
 }
 
-/// Park `waker` in `slot`, returning a replaced target to drop outside the table borrow.
-fn store_waker(slot: &mut Option<WakeTarget>, waker: &Waker) -> Option<WakeTarget> {
-    if slot
-        .as_ref()
-        .is_some_and(|current| current.0.will_wake(waker))
-    {
-        return None;
-    }
-    slot.replace(WakeTarget(waker.clone()))
+/// Result of an acquisition join.
+pub enum Joined {
+    /// A new flight: drive it with the leader, and wait on it like any other caller.
+    Lead(FlightLeader, FlightWaiter),
+    /// An existing flight to wait for.
+    Waiter(FlightWaiter),
+}
+
+/// Whether a waiter that did not lead may retry after its flight failed with `error`
+/// ([`racer_core::read::leader_failure`]).
+pub fn leader_failure(error: Error) -> bool {
+    racer_core::read::Error::try_from(error).is_ok_and(racer_core::read::leader_failure)
 }
 
 /// Driver-owned call boundary, not a backend execution state.
@@ -289,368 +307,155 @@ impl DriverDiagnostic {
         DriverLifetime(diagnostic)
     }
 }
-pub(super) struct WaiterRecord {
-    scope: RequestScope,
-    pub(super) budget_deadline: Instant,
-    _reservation: flow_control::Charge<AdmissionPolicy>,
-}
-impl flow_control::coalesce::flight::state::WaiterPolicy for WaiterRecord {
-    type Error = Error;
-    fn check(&self) -> Option<Error> {
-        self.scope.check().err().or_else(|| {
-            (self.scope.clock().now() >= self.budget_deadline).then_some(Error::DeadlineExceeded)
-        })
+impl FlightLeader {
+    pub fn page(&self) -> &PageId {
+        &self.page
     }
-    fn deadline(&self) -> Instant {
-        self.scope.deadline.0.min(self.budget_deadline)
+
+    /// Retain the driver's resources before it submits work; they are released when the flight
+    /// finishes, before waiters are notified.
+    pub(crate) fn retain(&mut self, resources: crate::telemetry::primitives::Lease) -> Result<()> {
+        let reservation = self.flights.admission.reserve(
+            Some(&self.page.version.object.cache),
+            ResourceClass::ControlProgress,
+            1,
+        )?;
+        self.retained = Some(Retained {
+            _resources: resources,
+            _reservation: reservation,
+        });
+        Ok(())
     }
-}
-pub(super) struct Retained {
-    _resources: crate::telemetry::primitives::Lease,
-    _reservation: flow_control::Charge<AdmissionPolicy>,
-}
-pub(super) type Outcome = StateOutcome<AcquiredPage, Error>;
-pub(super) type Phase = StatePhase<PageResult, AcquiredPage, Error>;
-pub(super) trait PhaseState {
-    fn state(&self) -> FlightState;
-}
-impl PhaseState for Phase {
-    fn state(&self) -> FlightState {
-        match self {
-            Self::Acquiring => FlightState::Acquiring,
-            Self::RetryPending => FlightState::RetryPending,
-            Self::Draining(_) => FlightState::Draining,
-            Self::Complete(_) => FlightState::Complete,
-            Self::Failed(_) => FlightState::Failed,
+
+    /// A fresh diagnostic generation for this flight's driver.
+    pub(super) fn diagnostic(&self) -> DriverDiagnostic {
+        let diagnostic = DriverDiagnostic(
+            Rc::new(Cell::new(DriverObservation {
+                stage: DriverStage::Starting,
+                since: self.flights.clock.now(),
+                cancel_seen: None,
+                abandoned: false,
+            })),
+            self.flights.clock.clone(),
+        );
+        if let Some(entry) = self.flights.entries.borrow_mut().get_mut(&self.page)
+            && entry.id == self.entry
+        {
+            entry.diagnostic = Some(diagnostic.clone());
         }
-    }
-}
-
-/// Transfer this token to the actual completion owner before submitting work.
-/// `complete` is called only after completion (or confirmed non-submission).
-/// Drop deliberately does NOT release resources or clear the generation fence.
-/// Losing a token retains its slot until the table itself is destroyed; shutdown
-/// must continue owning the table until `drain` succeeds.
-pub struct FlightOperation {
-    flights: Rc<Flights>,
-    pub(super) page: PageId,
-    pub(super) operation: flight::Operation,
-    /// Wake at the deadline of the waiter the operation currently serves, so
-    /// a handed-over operation observes the end of its last adopter.
-    alarm: Option<(Instant, racer_io::ring::Sleep)>,
-}
-impl FlightOperation {
-    pub fn complete(self) -> Result<()> {
-        self.flights.complete_operation(&self.page, self.operation)
+        diagnostic
     }
 
-    /// Allows a completion owner to observe revoked leadership and request actual
-    /// transport cancellation. Cancellation is not itself a completion fence.
-    /// Refreshes the entry first, so an expired leader of a handover-enabled
-    /// acquisition passes to another live waiter rather than ending the work.
-    pub fn cancellation_requested(&self) -> bool {
-        self.leader_deadline(None).is_none()
-    }
-
-    /// Deadline of the waiter this operation currently serves, or `None` once
-    /// the acquisition was revoked, settled, or stopped.
-    fn leader_deadline(&self, waker: Option<&Waker>) -> Option<Instant> {
-        self.flights.update(|table, wakes| {
-            if table.is_stopping() || !table.owns(&self.page, &self.operation) {
-                return None;
-            }
-            let entry = table.refresh_entry(&self.page, wakes)?;
-            if let Some(waker) = waker {
-                match &mut entry.ext_mut().driver_waker {
-                    Some(current) if current.will_wake(waker) => {}
-                    slot => *slot = Some(waker.clone()),
-                }
-            }
-            let state = entry.state();
-            let waiter = state.leader.and_then(|id| state.waiters.get(&id))?;
-            if !matches!(state.phase, Phase::Acquiring) || waiter.scope.check().is_err() {
-                return None;
-            }
-            state.leader_deadline()
-        })
-    }
-
-    /// [`FlightOperation::cancellation_requested`], registering `cx` to be woken at the current
-    /// leader's deadline on the worker reactor's timer heap.
-    pub(super) fn poll_cancellation(&mut self, cx: &mut Context<'_>) -> bool {
-        let Some(deadline) = self.leader_deadline(Some(cx.waker())) else {
-            self.alarm = None;
+    /// Whether the work is no longer wanted: no waiter remains, or the table is stopping.
+    /// Registers `cx` to be woken when that changes.
+    pub(crate) fn poll_unwanted(&self, cx: &mut Context<'_>) -> bool {
+        if self.flights.stopping.get() {
+            return true;
+        }
+        let mut entries = self.flights.entries.borrow_mut();
+        let Some(entry) = entries.get_mut(&self.page).filter(|e| e.id == self.entry) else {
             return true;
         };
-        if self.alarm.as_ref().is_none_or(|(at, _)| *at != deadline) {
-            match self.flights.timers.timer(deadline) {
-                Ok(timer) => self.alarm = Some((deadline, timer)),
-                Err(_) => return true,
-            }
+        if entry.waiters == 0 {
+            return true;
         }
-        if let Some((_, alarm)) = &mut self.alarm
-            && Pin::new(alarm).poll(cx).is_ready()
-        {
-            // Expired between the refresh and now; the next poll re-evaluates.
-            self.alarm = None;
-            cx.waker().wake_by_ref();
-        }
+        let retired = match &mut entry.driver_waker {
+            Some(current) if current.will_wake(cx.waker()) => None,
+            slot => slot.replace(cx.waker().clone()),
+        };
+        drop(entries);
+        drop(retired);
         false
+    }
+
+    /// Share a validated page with every waiter.
+    pub fn publish(mut self, page: AcquiredPage) -> Result<()> {
+        if let Err(error) = page.validate_for(&self.page) {
+            self.finish(Err(error));
+            return Err(error);
+        }
+        self.finish(Ok(page));
+        Ok(())
+    }
+
+    /// Fail the flight for every waiter.
+    pub fn fail(mut self, error: Error) {
+        self.finish(Err(error));
+    }
+
+    fn finish(&mut self, result: FlightResult) {
+        let Some(send) = self.send.take() else {
+            return;
+        };
+        drop(self.retained.take());
+        let removed = {
+            let mut entries = self.flights.entries.borrow_mut();
+            if entries.get(&self.page).is_some_and(|e| e.id == self.entry) {
+                entries.remove(&self.page)
+            } else {
+                None
+            }
+        };
+        // Charges and the last receiver may reenter the table.
+        drop(removed);
+        let _ = send.send(result);
+        self.flights.notify_drain();
     }
 }
 
-/// Original acquisition budget; the rule lives in racer-core.
-/// ```compile_fail
-/// use racer::read::flight::AcquisitionBudget;
-/// fn duplicate(budget: AcquisitionBudget) { let _other = budget.clone(); }
-/// ```
-pub use racer_core::read::AcquisitionBudget;
-
-/// Unique publication capability. Resources live in the worker table, not here.
-/// Membership/authority are acquisition state, never part of the flight key.
-/// ```compile_fail
-/// use racer::read::flight::FlightLeader;
-/// fn duplicate(leader: FlightLeader) { let _other = leader.clone(); }
-/// ```
-pub struct FlightLeader {
-    pub(super) flights: Rc<Flights>,
-    pub(super) page: PageId,
-    /// Table fence, entry incarnation, acquisition generation, and elected waiter.
-    pub(super) ticket: Ticket,
-    pub(super) active: bool,
+impl Drop for FlightLeader {
+    fn drop(&mut self) {
+        self.finish(Err(Error::Canceled));
+    }
 }
 
-/// Per-request registration; cannot be stored in a completed flight/cache entry.
-/// The non-cloneable OriginContext stays with its original request. Only a short
-/// borrow is exposed to the elected driver; owned per-attempt sealing/I/O messages
-/// retain their own admitted allocations until actual completion. Detach drops
-/// these borrows, not another caller's context or outstanding transport owners.
-/// ```compile_fail
-/// use racer::read::flight::AcquisitionWaiter;
-/// fn retain(waiter: AcquisitionWaiter<'_>) -> AcquisitionWaiter<'static> { waiter }
-/// ```
-pub struct AcquisitionWaiter<'a> {
-    pub(super) registration: Registration,
-    context: &'a OriginContext,
-    scope: &'a RequestScope,
-    pub(super) membership: std::sync::Arc<crate::topology::Membership>,
-    budget: &'a mut AcquisitionBudget,
-}
-
-pub(super) struct Registration {
-    flights: Rc<Flights>,
-    cancellation: racer_io::CancelWait,
-    // Waiters survive acquisition generations: match page, incarnation, and id.
-    page: PageId,
-    incarnation: u64,
-    pub(super) id: u64,
-    attached: bool,
-}
-
-/// No credentials, membership, budget, or API to obtain a leader capability.
-/// ```compile_fail
-/// use racer::read::flight::{CopyWaiter, FlightLeader};
-/// fn acquire(mut waiter: CopyWaiter<'_>, leader: &FlightLeader) {
-///     let _context = waiter.acquisition(leader);
-/// }
-/// ```
-pub struct CopyWaiter<'a> {
-    registration: Registration,
-    scope: &'a RequestScope,
-}
-
-pub enum JoinedFlight<'a> {
-    Waiter(AcquisitionWaiter<'a>),
-    Complete(PageResult),
-    Ciphertext(UnverifiedPage),
-}
-pub enum JoinedCopy<'a> {
-    Miss,
-    Waiter(CopyWaiter<'a>),
-    Complete(PageResult),
-    Ciphertext(UnverifiedPage),
-}
-pub enum AcquisitionEvent {
-    /// Initial election or retry. Only this caller can lend the matching context.
-    Lead(FlightLeader),
-    Complete(PageResult),
-    Ciphertext(UnverifiedPage),
-    Failed(Error),
-}
-
-/// Borrowed only after checking the leader, registration, page/object association,
-/// cancellation, and generation. It does not grant origin permission: Fill must
-/// resolve candidates under this membership and obtain a new OriginAuthority.
-pub struct AcquisitionContext<'a> {
-    pub origin: &'a OriginContext,
-    pub scope: &'a RequestScope,
-    pub(crate) cancellation: &'a racer_io::CancelWait,
-    pub membership: &'a std::sync::Arc<crate::topology::Membership>,
-    pub budget: &'a mut AcquisitionBudget,
-}
-
-pub type AcquisitionFailure = racer_core::read::FailureKind<Error>;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum FlightState {
-    Acquiring,
-    RetryPending,
-    Draining,
-    Complete,
-    Failed,
-    Removed,
-}
-
-impl AcquisitionWaiter<'_> {
-    /// A canceled warm follower must also fence the supplier it joined.
-    pub(super) async fn wait_operations(&mut self) -> Result<()> {
+impl FlightWaiter {
+    /// The flight's result, or this caller's own cancellation or deadline.
+    pub async fn wait(&mut self) -> FlightResult {
+        if self.expiry.is_none() {
+            self.expiry = Some(self.flights.timers.timer(self.scope.deadline.0)?);
+        }
         poll_fn(|cx| {
-            let flights = self.registration.flights.clone();
-            let mut retired = None;
-            let registration = &self.registration;
-            let result = flights.update(|table, _wakes| {
-                match registered(table, registration) {
-                    Ok(()) => {}
-                    Err(Error::StaleFlight) => return Poll::Ready(Ok(())),
-                    Err(error) => return Poll::Ready(Err(error)),
-                }
-                if table.operations(&registration.page) == 0 {
-                    return Poll::Ready(Ok(()));
-                }
-                table.park(&registration.page, registration.id, |slot| {
-                    retired = store_waker(slot, cx.waker());
-                });
-                Poll::Pending
-            });
-            drop(retired);
-            result
+            self.cancellation.register(cx.waker());
+            if let Some(expiry) = &mut self.expiry {
+                let _ = Pin::new(expiry).poll(cx);
+            }
+            self.scope.check()?;
+            self.flights.drivers.poll(cx, 64);
+            self.receiver.poll_unpin(cx)
         })
         .await
     }
-    /// Independent deadline/cancellation. Lead is emitted once per election;
-    /// retry elects only a still-live caller with remaining original credits.
-    /// A rejected caller receives OriginRejected/OriginForbidden and is ineligible
-    /// for this cohort. Peer Unauthorized failures are terminal instead.
-    pub fn wait(&mut self) -> Operation<'_, AcquisitionEvent> {
-        Box::pin(poll_fn(move |cx| {
-            self.registration.cancellation.register(cx.waker());
-            if let Err(error) = self.scope.check() {
-                self.registration.cancel(error);
-                return Poll::Ready(Ok(AcquisitionEvent::Failed(error)));
-            }
-            let flights = self.registration.flights.clone();
-            let mut retired = None;
-            let (page, id) = (&self.registration.page, self.registration.id);
-            let budget = &self.budget;
-            let result = flights.update(|table, wakes| {
-                if let Err(error) = registered(table, &self.registration) {
-                    return Poll::Ready(Err(error));
-                }
-                let event = match table.wait(
-                    page,
-                    id,
-                    budget.deadline(),
-                    budget.remaining_attempts(),
-                    wakes,
-                    |slot| retired = store_waker(slot, cx.waker()),
-                ) {
-                    Ok(event) => event,
-                    Err(error) => return Poll::Ready(Err(stale(error))),
-                };
-                Poll::Ready(Ok(match event {
-                    flight::Wait::Pending => return Poll::Pending,
-                    flight::Wait::Ready(flight::Settled::Complete(result)) => {
-                        AcquisitionEvent::Complete(result)
-                    }
-                    flight::Wait::Ready(flight::Settled::Partial(copy)) => {
-                        AcquisitionEvent::Ciphertext(copy)
-                    }
-                    flight::Wait::Failed(error) => AcquisitionEvent::Failed(error),
-                    flight::Wait::Lead => {
-                        let ticket = table.ticket(page, id).expect("elected leader");
-                        if let Some(entry) = table.entry_mut(page) {
-                            entry.ext_mut().diagnostic = None;
-                        }
-                        AcquisitionEvent::Lead(FlightLeader {
-                            flights: flights.clone(),
-                            page: page.clone(),
-                            ticket,
-                            active: true,
-                        })
-                    }
-                }))
-            });
-            drop(retired);
-            result
-        }))
-    }
 
-    pub fn acquisition<'a>(&'a mut self, leader: &FlightLeader) -> Result<AcquisitionContext<'a>> {
-        self.scope.check()?;
-        validate_context(&leader.page, self.context)?;
-        if self.registration.id != leader.ticket.waiter
-            || self.registration.page != leader.page
-            || self.registration.incarnation != leader.ticket.incarnation
-        {
-            return Err(Error::StaleFlight);
-        }
-        self.registration.flights.update(|table, wakes| {
-            registered(table, &self.registration)?;
-            table
-                .leader_entry(&leader.page, &leader.ticket, wakes)
-                .map(drop)
-                .map_err(stale)
-        })?;
-        Ok(AcquisitionContext {
-            origin: self.context,
-            scope: self.scope,
-            cancellation: &self.registration.cancellation,
-            membership: &self.membership,
-            budget: self.budget,
+    /// The flight's result regardless of this caller's scope: wait for the driver to finish.
+    pub async fn settled(&mut self) -> FlightResult {
+        poll_fn(|cx| {
+            self.flights.drivers.poll(cx, 64);
+            self.receiver.poll_unpin(cx)
         })
-    }
-
-    /// Detach only this registration. If supplying an active acquisition, cancel
-    /// that attempt and drain it before electing another caller. Drop has the same
-    /// required effect. A completed entry retains no OriginContext borrows.
-    pub fn detach(mut self) -> Result<FlightState> {
-        self.registration.detach()
+        .await
     }
 }
-impl CopyWaiter<'_> {
-    /// Observe existing work only. Failure/no eligible acquisition callers ends
-    /// the wait; it never creates a retry. Results include original ciphertext.
-    pub fn wait(&mut self) -> Operation<'_, AcquiredPage> {
-        Box::pin(poll_fn(move |cx| {
-            self.registration.cancellation.register(cx.waker());
-            if let Err(error) = self.scope.check() {
-                self.registration.cancel(error);
-                return Poll::Ready(Err(error));
+
+impl Drop for FlightWaiter {
+    fn drop(&mut self) {
+        let wake = {
+            let mut entries = self.flights.entries.borrow_mut();
+            match entries.get_mut(&self.page).filter(|e| e.id == self.entry) {
+                Some(entry) => {
+                    entry.waiters -= 1;
+                    if entry.waiters == 0 {
+                        entry.driver_waker.take()
+                    } else {
+                        None
+                    }
+                }
+                None => None,
             }
-            let mut retired = None;
-            let registration = &self.registration;
-            let result = registration.flights.update(|table, wakes| {
-                if let Err(error) = registered(table, registration) {
-                    return Poll::Ready(Err(error));
-                }
-                let parked =
-                    match table.copy_wait(&registration.page, registration.id, wakes, |slot| {
-                        retired = store_waker(slot, cx.waker());
-                    }) {
-                        Ok(parked) => parked,
-                        Err(error) => return Poll::Ready(Err(stale(error))),
-                    };
-                match parked {
-                    None => Poll::Pending,
-                    Some(result) => Poll::Ready(result.map(|settled| match settled {
-                        flight::Settled::Complete(result) => result.into(),
-                        flight::Settled::Partial(copy) => AcquiredPage::Ciphertext(copy),
-                    })),
-                }
-            });
-            drop(retired);
-            result
-        }))
+        };
+        if let Some(wake) = wake {
+            wake.wake();
+        }
     }
 }
 
@@ -658,23 +463,6 @@ impl Flights {
     /// The flights' clock.
     pub(crate) fn clock(&self) -> &racer_io::Clock {
         &self.clock
-    }
-
-    /// Attach a fresh generation without refreshing state or touching wake ownership.
-    pub(super) fn driver_diagnostic(&self, leader: &FlightLeader) -> Option<DriverDiagnostic> {
-        let diagnostic = DriverDiagnostic(
-            Rc::new(std::cell::Cell::new(DriverObservation {
-                stage: DriverStage::Starting,
-                since: self.clock.now(),
-                cancel_seen: None,
-                abandoned: false,
-            })),
-            self.clock.clone(),
-        );
-        let mut table = self.table.borrow_mut();
-        table.validate(&leader.page, &leader.ticket).ok()?;
-        table.entry_mut(&leader.page)?.ext_mut().diagnostic = Some(diagnostic.clone());
-        Some(diagnostic)
     }
 
     pub fn new(
@@ -685,23 +473,17 @@ impl Flights {
         timers: Rc<crate::runtime::Reactor>,
     ) -> Self {
         let limits = FlightLimits {
-            entries: admission.policy().limits().flights.get(),
             waiters_per_flight: admission.policy().limits().waiters_per_flight.get(),
-            operations_per_flight: admission.policy().limits().queue_entries.get(),
-            generations_per_flight: 1024,
         };
         Self {
             drivers,
             admission: admission.clone(),
             availability,
             limits,
-            table: RefCell::new(Table::with_fence(
-                next_fence(),
-                limits,
-                split_result,
-                clock.now(),
-                FlightHashState::default(),
-            )),
+            entries: RefCell::new(HashMap::with_hasher(FlightHashState::default())),
+            next_entry: Cell::new(0),
+            stopping: Cell::new(false),
+            drain: RefCell::new(None),
             waiting: racer_io::xthread::offload::AdmissionQueue::new(
                 admission.policy().limits().queue_entries,
             ),
@@ -719,62 +501,19 @@ impl Flights {
         drivers: Rc<crate::drivers::DriverQueue>,
         timers: Rc<crate::runtime::Reactor>,
     ) -> Result<Self> {
-        if limits.entries == 0
-            || limits.waiters_per_flight == 0
-            || limits.operations_per_flight == 0
-            || limits.generations_per_flight == 0
-        {
+        if limits.waiters_per_flight == 0 {
             return Err(Error::InvalidConfiguration);
         }
-        Ok(Self {
-            drivers,
-            admission: admission.clone(),
-            availability,
-            limits,
-            table: RefCell::new(Table::with_fence(
-                next_fence(),
-                limits,
-                split_result,
-                clock.now(),
-                FlightHashState::default(),
-            )),
-            waiting: racer_io::xthread::offload::AdmissionQueue::new(
-                admission.policy().limits().queue_entries,
-            ),
-            timers,
-            capacity_wake: Rc::default(),
-            clock,
-        })
+        let mut flights = Self::new(admission, availability, clock, drivers, timers);
+        flights.limits = limits;
+        Ok(flights)
     }
 
-    // Only new registrations consult current admission. Existing waiters and
-    // completion owners retain their result, even after its key is retired.
-    fn admit_join(&self, page: &PageId, entry: Option<&Entry>) -> Result<()> {
-        let availability = &self.availability;
-        if !availability.cache(&page.version.object.cache) {
+    /// Only new registrations consult current admission. Existing waiters keep their result,
+    /// even after its key is retired.
+    fn admit_join(&self, page: &PageId) -> Result<()> {
+        if !self.availability.cache(&page.version.object.cache) {
             return Err(Error::Unavailable);
-        }
-        let result = entry.and_then(|entry| {
-            let state = entry.state();
-            if let Phase::Complete(result) = &state.phase {
-                return Some(result.copy());
-            }
-            state
-                .partial
-                .as_ref()
-                .map(|p| p.copy.clone())
-                .or_else(|| match &state.phase {
-                    Phase::Draining(Outcome::Published(result)) => Some(result.copy()),
-                    _ => None,
-                })
-        });
-        if result.is_some_and(|result| {
-            !availability.page(
-                &page.version.object.cache,
-                result.ciphertext.envelope().key_id,
-            )
-        }) {
-            return Err(Error::MissingKey);
         }
         Ok(())
     }
@@ -797,56 +536,28 @@ impl Flights {
         Ok(())
     }
 
-    /// Run one table transaction at the current time, then wake outside the borrow.
-    fn update<T>(&self, f: impl FnOnce(&mut Table, &mut Vec<WakeTarget>) -> T) -> T {
-        let mut wakes = Vec::new();
-        let result = {
-            let mut table = self.table.borrow_mut();
-            table.set_now(self.clock.now());
-            f(&mut table, &mut wakes)
-        };
-        for wake in wakes {
-            wake.wake();
-        }
-        result
+    /// Whether `page` has an acquisition running on this worker, so a new waiter would join it.
+    pub(crate) fn acquiring(&self, page: &PageId) -> bool {
+        self.entries.borrow().contains_key(page)
     }
 
-    /// Validate context.object against page.version.object before registration.
-    /// Admit a bounded independent waiter. The elected Fill reserves its page
-    /// memory before acquisition; accepted work uses retain_operation to retain
-    /// completion capacity. Context/header differences do not split page identity.
-    pub fn join<'a>(
+    /// Validate context.object against page.version.object before registration. Join the
+    /// running flight of `page`, or start one when the budget can act. Context and header
+    /// differences do not split page identity.
+    pub fn join(
         self: &Rc<Self>,
         page: PageId,
-        membership: std::sync::Arc<crate::topology::Membership>,
-        context: &'a OriginContext,
-        scope: &'a RequestScope,
-        budget: &'a mut AcquisitionBudget,
-    ) -> Result<JoinedFlight<'a>> {
-        self.join_for(page, membership, context, scope, budget, true)
-    }
-
-    pub(crate) fn join_for<'a>(
-        self: &Rc<Self>,
-        page: PageId,
-        membership: std::sync::Arc<crate::topology::Membership>,
-        context: &'a OriginContext,
-        scope: &'a RequestScope,
-        budget: &'a mut AcquisitionBudget,
-        plaintext: bool,
-    ) -> Result<JoinedFlight<'a>> {
+        context: &OriginContext,
+        scope: &RequestScope,
+        budget: &AcquisitionBudget,
+    ) -> Result<Joined> {
         validate_context(&page, context)?;
         scope.check()?;
-        if self.table.borrow().is_stopping() {
+        if self.stopping.get() {
             return Err(Error::Canceled);
         }
-        if !self.table.borrow().contains(&page) {
-            if self.clock.now() >= budget.deadline() {
-                return Err(Error::DeadlineExceeded);
-            }
-            if budget.remaining_attempts() == 0 {
-                return Err(Error::Unavailable);
-            }
+        if !self.acquiring(&page) {
+            self.start_gate(budget)?;
             if !self.waiting.is_empty() {
                 self.wait_event(
                     scope,
@@ -859,209 +570,220 @@ impl Flights {
                 return Err(Error::Overloaded);
             }
         }
-        self.join_prepared(
-            page, membership, context, scope, budget, plaintext, None, None,
-        )
+        self.join_prepared(page, scope, budget, None, None)
     }
 
-    /// Join with credits already owned by a bounded admission ticket.
-    #[allow(clippy::too_many_arguments)]
-    fn join_prepared<'a>(
-        self: &Rc<Self>,
-        page: PageId,
-        membership: std::sync::Arc<crate::topology::Membership>,
-        context: &'a OriginContext,
-        scope: &'a RequestScope,
-        budget: &'a mut AcquisitionBudget,
-        plaintext: bool,
-        mut prepared_waiter: Option<flow_control::Charge<AdmissionPolicy>>,
-        mut prepared_flight: Option<FlightCharge>,
-    ) -> Result<JoinedFlight<'a>> {
-        validate_context(&page, context)?;
-        scope.check()?;
-        let mut gate = crate::telemetry::JoinGate::Unclassified;
-        let mut occupancy = (None, None);
-        let mut quota_detail = None;
-        let page_number = page.number.0;
-        let result = self.update(|table, wakes| {
-            if table.is_stopping() {
-                return Err(Error::Canceled);
-            }
-            self.admit_join(&page, table.entry(&page))?;
-            match table.join_existing(&page, plaintext, wakes) {
-                Ok(None) => {}
-                Ok(Some(flight::Settled::Complete(result))) => {
-                    return Ok(JoinedFlight::Complete(result));
-                }
-                Ok(Some(flight::Settled::Partial(copy))) => {
-                    return Ok(JoinedFlight::Ciphertext(copy));
-                }
-                Err(reject) => {
-                    if reject == flight::JoinReject::WaiterCap {
-                        gate = crate::telemetry::JoinGate::WaiterCap;
-                        occupancy = (
-                            Some(table.waiters(&page)),
-                            Some(self.limits.waiters_per_flight),
-                        );
-                    } else {
-                        gate = crate::telemetry::JoinGate::ExistingFailed;
-                    }
-                    return Err(reject.error());
-                }
-            }
-            flight::join_budget_gate(
-                self.clock.now(),
-                budget.deadline(),
-                budget.remaining_attempts(),
-                table
-                    .entry(&page)
-                    .is_some_and(|e| e.state().partial.is_some()),
-            )?;
-            let cancellation = scope.cancellation.subscribe()?;
-            let (reservation, detail) =
-                crate::admission::capture_rejection(&self.admission, || {
-                    if let Some(reservation) = prepared_waiter.take() {
-                        return Ok(reservation);
-                    }
-                    self.admission
-                        .reserve(Some(&page.version.object.cache), ResourceClass::Waiter, 1)
-                        .map_err(Error::from)
-                });
-            let reservation = reservation.inspect_err(|_| {
-                gate = crate::telemetry::JoinGate::WaiterQuota;
-                quota_detail = detail;
-            })?;
-            let id = table.next_waiter_id();
-            if !table.contains(&page) {
-                if table.entry_capacity().is_err() {
-                    gate = crate::telemetry::JoinGate::EntryCap;
-                    occupancy = (Some(table.len()), Some(self.limits.entries));
-                    return Err(Error::Overloaded);
-                }
-                let (flight, detail) = crate::admission::capture_rejection(&self.admission, || {
-                    if let Some(flight) = prepared_flight.take() {
-                        return Ok(flight);
-                    }
-                    self.admission
-                        .reserve(Some(&page.version.object.cache), ResourceClass::Flight, 1)
-                        .map(|charge| self.flight_charge(charge))
-                        .map_err(Error::from)
-                });
-                let flight = flight.inspect_err(|_| {
-                    gate = crate::telemetry::JoinGate::FlightQuota;
-                    quota_detail = detail;
-                })?;
-                let ext = EntryExt {
-                    created: self.clock.now(),
-                    diagnostic: None,
-                    driver_waker: None,
-                    _reservation: flight,
-                };
-                table.insert(page.clone(), ext);
-            }
-            table.register_as(
-                &page,
-                id,
-                WaiterRecord {
-                    scope: scope.clone(),
-                    budget_deadline: budget.deadline(),
-                    _reservation: reservation,
-                },
-                true,
-                plaintext,
-            );
-            let incarnation = table.entry(&page).expect("registered").incarnation();
-            Ok(JoinedFlight::Waiter(AcquisitionWaiter {
-                registration: Registration {
-                    flights: self.clone(),
-                    cancellation,
-                    page: page.clone(),
-                    incarnation,
-                    id,
-                    attached: true,
-                },
-                context,
-                scope,
-                membership,
-                budget,
-            }))
-        });
-        if result.is_ok() {
-            self.waiting.wake_if(
-                self.admission.policy().limits().queue_entries.get(),
-                |waiting| waiting == &page,
-            );
-        }
-        if matches!(result, Err(Error::Overloaded | Error::FlightFull)) {
-            self.admission.policy().observer().gate_rejection(
-                scope,
-                Some(page_number),
-                crate::telemetry::GateFacts::Join {
-                    gate,
-                    copy: false,
-                    used: occupancy.0,
-                    limit: occupancy.1,
-                    detail: quota_detail,
-                },
-            );
-        }
-        result
-    }
-
-    /// Wait only for new-entry capacity, never for another resource class.
-    pub(crate) async fn join_wait<'a>(
-        self: &Rc<Self>,
-        page: PageId,
-        membership: std::sync::Arc<crate::topology::Membership>,
-        context: &'a OriginContext,
-        scope: &'a RequestScope,
-        budget: &'a mut AcquisitionBudget,
-    ) -> Result<JoinedFlight<'a>> {
-        validate_context(&page, context)?;
-        scope.check()?;
-        if self.table.borrow().contains(&page) {
-            return self.join(page, membership, context, scope, budget);
-        }
-        if self.table.borrow().is_stopping() {
-            return Err(Error::Canceled);
-        }
-        self.admit_join(&page, None)?;
+    /// A new flight needs a budget that can still act.
+    fn start_gate(&self, budget: &AcquisitionBudget) -> Result<()> {
         if self.clock.now() >= budget.deadline() {
             return Err(Error::DeadlineExceeded);
         }
         if budget.remaining_attempts() == 0 {
             return Err(Error::Unavailable);
         }
-        if self.waiting.is_empty()
-            && self.table.borrow().len() < self.limits.entries
-            && self
-                .admission
-                .reclamation(&page.version.object.cache, ResourceClass::Flight, 1)
-                .is_none()
-        {
-            return self.join(page, membership, context, scope, budget);
+        Ok(())
+    }
+
+    /// Join with credits already owned by a bounded admission ticket.
+    fn join_prepared(
+        self: &Rc<Self>,
+        page: PageId,
+        scope: &RequestScope,
+        budget: &AcquisitionBudget,
+        prepared_waiter: Option<flow_control::Charge<AdmissionPolicy>>,
+        prepared_flight: Option<FlightCharge>,
+    ) -> Result<Joined> {
+        scope.check()?;
+        if self.stopping.get() {
+            return Err(Error::Canceled);
         }
-        let cutoff = self.clock.now() + std::time::Duration::from_millis(100);
-        let deadline = cutoff.min(scope.deadline.0).min(budget.deadline());
-        let (reservation, detail) = crate::admission::capture_rejection(&self.admission, || {
+        self.admit_join(&page)?;
+        let existing = self.acquiring(&page);
+        if existing {
+            self.waiter_cap(&page, scope, false)?;
+        } else {
+            self.start_gate(budget)?;
+        }
+        let reservation = match prepared_waiter {
+            Some(reservation) => reservation,
+            None => self.reserve_waiter(&page, scope, false)?,
+        };
+        if existing {
+            let waiter = self.attach(&page, scope, reservation)?;
+            return Ok(Joined::Waiter(waiter));
+        }
+        let flight = match prepared_flight {
+            Some(flight) => flight,
+            None => self.reserve_flight(&page, scope, false)?,
+        };
+        let (leader, waiter) = self.start(page.clone(), scope, reservation, flight)?;
+        self.waiting.wake_if(
+            self.admission.policy().limits().queue_entries.get(),
+            |waiting| waiting == &page,
+        );
+        Ok(Joined::Lead(leader, waiter))
+    }
+
+    /// `FlightFull` once `page`'s flight holds its waiter cap.
+    fn waiter_cap(&self, page: &PageId, scope: &RequestScope, copy: bool) -> Result<()> {
+        let waiters = self.entries.borrow().get(page).map_or(0, |e| e.waiters);
+        if waiters < self.limits.waiters_per_flight {
+            return Ok(());
+        }
+        self.admission.policy().observer().gate_rejection(
+            scope,
+            Some(page.number.0),
+            crate::telemetry::GateFacts::Join {
+                gate: crate::telemetry::JoinGate::WaiterCap,
+                copy,
+                used: Some(waiters),
+                limit: Some(self.limits.waiters_per_flight),
+                detail: None,
+            },
+        );
+        Err(Error::FlightFull)
+    }
+
+    fn reserve_waiter(
+        &self,
+        page: &PageId,
+        scope: &RequestScope,
+        copy: bool,
+    ) -> Result<flow_control::Charge<AdmissionPolicy>> {
+        self.reserve_gated(page, scope, copy, ResourceClass::Waiter)
+    }
+
+    fn reserve_flight(
+        &self,
+        page: &PageId,
+        scope: &RequestScope,
+        copy: bool,
+    ) -> Result<FlightCharge> {
+        self.reserve_gated(page, scope, copy, ResourceClass::Flight)
+            .map(|charge| self.flight_charge(charge))
+    }
+
+    /// Reserve one `class` credit, reporting a quota rejection.
+    fn reserve_gated(
+        &self,
+        page: &PageId,
+        scope: &RequestScope,
+        copy: bool,
+        class: ResourceClass,
+    ) -> Result<flow_control::Charge<AdmissionPolicy>> {
+        let (result, detail) = crate::admission::capture_rejection(&self.admission, || {
             self.admission
-                .reserve(Some(&page.version.object.cache), ResourceClass::Waiter, 1)
+                .reserve(Some(&page.version.object.cache), class, 1)
                 .map_err(Error::from)
         });
-        if matches!(reservation, Err(Error::Overloaded)) {
+        if matches!(result, Err(Error::Overloaded)) {
+            let gate = if class == ResourceClass::Flight {
+                crate::telemetry::JoinGate::FlightQuota
+            } else {
+                crate::telemetry::JoinGate::WaiterQuota
+            };
             self.admission.policy().observer().gate_rejection(
                 scope,
                 Some(page.number.0),
                 crate::telemetry::GateFacts::Join {
-                    gate: crate::telemetry::JoinGate::WaiterQuota,
-                    copy: false,
+                    gate,
+                    copy,
                     used: None,
                     limit: None,
                     detail,
                 },
             );
         }
-        let reservation = reservation?;
+        result
+    }
+
+    /// Insert a new flight for `page` and attach its first waiter.
+    fn start(
+        self: &Rc<Self>,
+        page: PageId,
+        scope: &RequestScope,
+        reservation: flow_control::Charge<AdmissionPolicy>,
+        flight: FlightCharge,
+    ) -> Result<(FlightLeader, FlightWaiter)> {
+        let id = self.next_entry.get();
+        self.next_entry.set(id + 1);
+        let (send, receive) = oneshot::channel();
+        let receiver = async move { receive.await.unwrap_or(Err(Error::Canceled)) }
+            .boxed_local()
+            .shared();
+        let entry = Entry {
+            id,
+            receiver,
+            waiters: 0,
+            created: self.clock.now(),
+            diagnostic: None,
+            driver_waker: None,
+            _reservation: flight,
+        };
+        self.entries.borrow_mut().insert(page.clone(), entry);
+        let leader = FlightLeader {
+            flights: self.clone(),
+            page: page.clone(),
+            entry: id,
+            send: Some(send),
+            retained: None,
+        };
+        let waiter = self.attach(&page, scope, reservation)?;
+        Ok((leader, waiter))
+    }
+
+    /// Attach a waiter to `page`'s running flight.
+    fn attach(
+        self: &Rc<Self>,
+        page: &PageId,
+        scope: &RequestScope,
+        reservation: flow_control::Charge<AdmissionPolicy>,
+    ) -> Result<FlightWaiter> {
+        let cancellation = scope.cancellation.subscribe()?;
+        let mut entries = self.entries.borrow_mut();
+        let entry = entries.get_mut(page).ok_or(Error::StaleFlight)?;
+        entry.waiters += 1;
+        Ok(FlightWaiter {
+            flights: self.clone(),
+            page: page.clone(),
+            entry: entry.id,
+            receiver: entry.receiver.clone(),
+            scope: scope.clone(),
+            cancellation,
+            expiry: None,
+            _reservation: reservation,
+        })
+    }
+
+    /// Wait only for new-flight capacity, never for another resource class.
+    pub(crate) async fn join_wait(
+        self: &Rc<Self>,
+        page: PageId,
+        context: &OriginContext,
+        scope: &RequestScope,
+        budget: &AcquisitionBudget,
+    ) -> Result<Joined> {
+        validate_context(&page, context)?;
+        scope.check()?;
+        if self.acquiring(&page) {
+            return self.join(page, context, scope, budget);
+        }
+        if self.stopping.get() {
+            return Err(Error::Canceled);
+        }
+        self.admit_join(&page)?;
+        self.start_gate(budget)?;
+        if self.waiting.is_empty()
+            && self
+                .admission
+                .reclamation(&page.version.object.cache, ResourceClass::Flight, 1)
+                .is_none()
+        {
+            return self.join(page, context, scope, budget);
+        }
+        let cutoff = self.clock.now() + std::time::Duration::from_millis(100);
+        let deadline = cutoff.min(scope.deadline.0).min(budget.deadline());
+        let reservation = self.reserve_waiter(&page, scope, false)?;
         let cancellation = scope.cancellation.subscribe()?;
         let mut expiry = self.timers.timer(deadline)?;
         let mut ticket: Option<AdmissionTicket<'_>> = None;
@@ -1089,12 +811,12 @@ impl Flights {
                 expiry_snapshot = Some(self.expiry_snapshot(now, cutoff, ticket.as_ref()));
                 return Poll::Ready(Err(Error::Overloaded));
             }
-            if self.table.borrow().is_stopping() {
+            if self.stopping.get() {
                 reason = crate::telemetry::WaitGate::Canceled;
                 return Poll::Ready(Err(Error::Canceled));
             }
-            self.admit_join(&page, self.table.borrow().entry(&page))?;
-            if self.table.borrow().contains(&page) {
+            self.admit_join(&page)?;
+            if self.acquiring(&page) {
                 return Poll::Ready(Ok(None));
             }
             if budget.remaining_attempts() == 0 {
@@ -1126,10 +848,6 @@ impl Flights {
                     .borrow_mut()
                     .replace((ticket.sequence(), wake));
                 drop(old);
-                if self.table.borrow().len() >= self.limits.entries {
-                    cause = Some(crate::telemetry::JoinGate::EntryCap);
-                    return Poll::Pending;
-                }
                 if self
                     .admission
                     .reclamation(&page.version.object.cache, ResourceClass::Flight, 1)
@@ -1171,16 +889,7 @@ impl Flights {
         let flight = flight
             .inspect_err(|error| self.wait_event(scope, &page, false, reason, cause, *error))?;
         drop((expiry, cancellation));
-        let result = self.join_prepared(
-            page,
-            membership,
-            context,
-            scope,
-            budget,
-            true,
-            Some(reservation),
-            flight,
-        );
+        let result = self.join_prepared(page, scope, budget, Some(reservation), flight);
         drop(ticket);
         result
     }
@@ -1204,34 +913,24 @@ impl Flights {
             |at| u64::try_from(now.saturating_duration_since(at).as_micros()).unwrap_or(u64::MAX);
         let queue = self.waiting.snapshot(now);
         let ticket = ticket.and_then(|ticket| ticket.ticket.as_ref());
-        let table = self.table.borrow();
-        let entries = table.sample::<6>().map(|entry| {
-            entry.map(|entry| crate::telemetry::FlightExpiryEntry {
-                age_us: age(entry.ext().created),
-                lifecycle: entry.state().phase.state(),
-                stage: entry
-                    .ext()
-                    .diagnostic
-                    .as_ref()
-                    .map(|diagnostic| diagnostic.0.get().stage),
-                stage_age_us: entry
-                    .ext()
-                    .diagnostic
-                    .as_ref()
-                    .map(|diagnostic| age(diagnostic.0.get().since)),
-                cancel_request_seen_age_us: entry
-                    .ext()
-                    .diagnostic
-                    .as_ref()
-                    .and_then(|diagnostic| diagnostic.0.get().cancel_seen.map(age)),
-                driver_abandoned: entry
-                    .ext()
-                    .diagnostic
-                    .as_ref()
-                    .is_some_and(|diagnostic| diagnostic.0.get().abandoned),
-                waiters: entry.state().waiters.len(),
-                operations: entry.operations(),
-                completing: entry.completing(),
+        let entries = self.entries.borrow();
+        let mut sampled: Vec<&Entry> = entries.values().collect();
+        sampled.sort_unstable_by_key(|entry| entry.id);
+        let mut sampled = sampled.into_iter();
+        let entries_sample = std::array::from_fn(|_| {
+            sampled.next().map(|entry| {
+                let observation = entry.diagnostic.as_ref().map(|d| d.0.get());
+                crate::telemetry::FlightExpiryEntry {
+                    age_us: age(entry.created),
+                    lifecycle: FlightState::Acquiring,
+                    stage: observation.map(|o| o.stage),
+                    stage_age_us: observation.map(|o| age(o.since)),
+                    cancel_request_seen_age_us: observation.and_then(|o| o.cancel_seen.map(age)),
+                    driver_abandoned: observation.is_some_and(|o| o.abandoned),
+                    waiters: entry.waiters,
+                    operations: 1,
+                    completing: 0,
+                }
             })
         });
         crate::telemetry::FlightExpiry {
@@ -1240,13 +939,13 @@ impl Flights {
             queue,
             caller_head: ticket.map(|ticket| Some(ticket.sequence()) == queue.head),
             caller_age_us: ticket.map(|ticket| age(ticket.entered())),
-            total: table.len(),
-            entry_limit: self.limits.entries,
+            total: entries.len(),
+            entry_limit: self.admission.limit(ResourceClass::Flight),
             flight_used: self.admission.used(ResourceClass::Flight),
             flight_limit: self.admission.limit(ResourceClass::Flight),
             waiter_used: self.admission.used(ResourceClass::Waiter),
             waiter_limit: self.admission.limit(ResourceClass::Waiter),
-            entries,
+            entries: entries_sample,
         }
     }
 
@@ -1259,12 +958,6 @@ impl Flights {
         self.expiry_snapshot(now, now, None)
     }
 
-    /// The reactor whose timers wake this table's waiters.
-    #[cfg(test)]
-    pub(super) fn timers(&self) -> &Rc<crate::runtime::Reactor> {
-        &self.timers
-    }
-
     /// Inspect admission ownership in lifecycle regressions.
     #[cfg(test)]
     pub(super) fn admission_state(&self) -> (usize, usize, bool) {
@@ -1273,6 +966,12 @@ impl Flights {
             self.timers.timers(),
             self.capacity_wake.borrow().is_some(),
         )
+    }
+
+    /// Running flights.
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.entries.borrow().len()
     }
 
     /// Private disk copies fail promptly rather than taking credit ahead of queued reads.
@@ -1293,25 +992,7 @@ impl Flights {
             );
             return Err(Error::Overloaded);
         }
-        let (result, detail) = crate::admission::capture_rejection(&self.admission, || {
-            self.admission
-                .reserve(Some(&page.version.object.cache), ResourceClass::Flight, 1)
-                .map_err(Error::from)
-        });
-        if matches!(result, Err(Error::Overloaded)) {
-            self.admission.policy().observer().gate_rejection(
-                scope,
-                Some(page.number.0),
-                crate::telemetry::GateFacts::Join {
-                    gate: crate::telemetry::JoinGate::FlightQuota,
-                    copy: true,
-                    used: None,
-                    limit: None,
-                    detail,
-                },
-            );
-        }
-        result.map(|charge| self.flight_charge(charge))
+        self.reserve_flight(page, scope, true)
     }
 
     /// Report one terminal admission outcome, not a fresh capacity measurement.
@@ -1336,171 +1017,26 @@ impl Flights {
         );
     }
 
-    /// Never creates an entry, elects a leader, or revives failed/draining work.
-    /// It may observe retries funded by independently registered acquisition callers.
-    pub fn join_copy<'a>(
+    /// Wait on `page`'s running flight without the right to start one. `None` when no flight
+    /// runs.
+    pub fn join_copy(
         self: &Rc<Self>,
         page: &PageId,
-        scope: &'a RequestScope,
-    ) -> Result<JoinedCopy<'a>> {
+        scope: &RequestScope,
+    ) -> Result<Option<FlightWaiter>> {
         scope.check()?;
-        let mut gate = crate::telemetry::JoinGate::Unclassified;
-        let mut occupancy = (None, None);
-        let mut quota_detail = None;
-        let result = self.update(|table, wakes| {
-            if table.is_stopping() {
-                return Err(Error::Canceled);
-            }
-            let Some(entry) = table.entry(page) else {
-                return Ok(JoinedCopy::Miss);
-            };
-            if self.admit_join(page, Some(entry)).is_err() {
-                return Ok(JoinedCopy::Miss);
-            }
-            match table.join_copy_existing(page, wakes) {
-                Ok(flight::CopyJoin::Register) => {}
-                Ok(flight::CopyJoin::Miss) => return Ok(JoinedCopy::Miss),
-                Ok(flight::CopyJoin::Settled(flight::Settled::Complete(result))) => {
-                    return Ok(JoinedCopy::Complete(result));
-                }
-                Ok(flight::CopyJoin::Settled(flight::Settled::Partial(copy))) => {
-                    return Ok(JoinedCopy::Ciphertext(copy));
-                }
-                Err(error) => {
-                    gate = crate::telemetry::JoinGate::WaiterCap;
-                    occupancy = (
-                        Some(table.waiters(page)),
-                        Some(self.limits.waiters_per_flight),
-                    );
-                    return Err(error);
-                }
-            }
-            let cancellation = scope.cancellation.subscribe()?;
-            let (reservation, detail) =
-                crate::admission::capture_rejection(&self.admission, || {
-                    self.admission
-                        .reserve(Some(&page.version.object.cache), ResourceClass::Waiter, 1)
-                        .map_err(Error::from)
-                });
-            let reservation = reservation.inspect_err(|_| {
-                gate = crate::telemetry::JoinGate::WaiterQuota;
-                quota_detail = detail;
-            })?;
-            let id = table.next_waiter_id();
-            table.register_as(
-                page,
-                id,
-                WaiterRecord {
-                    scope: scope.clone(),
-                    budget_deadline: scope.deadline.0,
-                    _reservation: reservation,
-                },
-                false,
-                false,
-            );
-            let incarnation = table
-                .entry(page)
-                .expect("existing copy flight")
-                .incarnation();
-            Ok(JoinedCopy::Waiter(CopyWaiter {
-                registration: Registration {
-                    flights: self.clone(),
-                    cancellation,
-                    page: page.clone(),
-                    incarnation,
-                    id,
-                    attached: true,
-                },
-                scope,
-            }))
-        });
-        if matches!(result, Err(Error::Overloaded | Error::FlightFull)) {
-            self.admission.policy().observer().gate_rejection(
-                scope,
-                Some(page.number.0),
-                crate::telemetry::GateFacts::Join {
-                    gate,
-                    copy: true,
-                    used: occupancy.0,
-                    limit: occupancy.1,
-                    detail: quota_detail,
-                },
-            );
+        if self.stopping.get() {
+            return Err(Error::Canceled);
         }
-        result
-    }
-
-    /// Check live leader fence before publication, then validate_for its exact
-    /// page. Wake all readers with clones of the complete credential-free bundle.
-    /// This cannot update a current-version freshness pointer. Release raw caller
-    /// borrows at request completion; owned I/O/crypto state still obeys its fences.
-    pub fn publish(&self, leader: FlightLeader, page: PageResult) -> Result<FlightState> {
-        self.publish_acquired(leader, page.into())
-    }
-
-    /// Whether `page` has an acquisition running on this worker, so a new
-    /// waiter would join it.
-    pub(crate) fn acquiring(&self, page: &PageId) -> bool {
-        self.table.borrow().acquiring(page)
-    }
-
-    /// Let `leader`'s running operation continue for another live acquisition waiter when `leader`
-    /// expires or is canceled. Only for drivers whose caller does not fence on the operation.
-    pub(crate) fn allow_handover(&self, leader: &FlightLeader) -> Result<()> {
-        self.update(|table, wakes| {
-            leader_entry(table, leader, wakes)?;
-            table
-                .allow_handover(&leader.page, leader.ticket.waiter, wakes)
-                .map_err(stale)
-        })
-    }
-
-    pub(crate) fn ciphertext_for(&self, leader: &FlightLeader) -> Result<Option<UnverifiedPage>> {
-        self.update(|table, wakes| Ok(leader_entry(table, leader, wakes)?.state().partial.clone()))
-    }
-
-    pub(crate) fn discard_ciphertext(&self, leader: &FlightLeader) -> Result<()> {
-        self.update(|table, wakes| {
-            *leader_entry(table, leader, wakes)?.partial_mut() = None;
-            Ok(())
-        })
-    }
-
-    pub(crate) fn publish_acquired(
-        &self,
-        mut leader: FlightLeader,
-        page: AcquiredPage,
-    ) -> Result<FlightState> {
-        self.update(|table, wakes| {
-            leader_entry(table, &leader, wakes)?;
-            page.validate_for(&leader.page)?;
-            leader.active = false;
-            settle_leader(table, &leader, Ok(page), wakes)
-        })
-    }
-
-    /// Accept only once the worker confirms actual completions are reaped; a
-    /// caller's report alone is not a completion fence. OriginRejected
-    /// marks only its caller failed and moves to RetryPending if an eligible caller
-    /// remains; otherwise fail remaining copy waiters with Unavailable. Terminal
-    /// errors fail the cohort. Neither result is cached as evidence about the page.
-    /// Stale fences return StaleFlight without mutating the current generation.
-    pub fn fail(
-        &self,
-        mut leader: FlightLeader,
-        failure: AcquisitionFailure,
-    ) -> Result<FlightState> {
-        self.update(|table, wakes| {
-            leader_entry(table, &leader, wakes)?;
-            leader.active = false;
-            settle_leader(table, &leader, Err(failure), wakes)
-        })
+        if !self.acquiring(page) || self.admit_join(page).is_err() {
+            return Ok(None);
+        }
+        self.waiter_cap(page, scope, true)?;
+        let reservation = self.reserve_waiter(page, scope, true)?;
+        self.attach(page, scope, reservation).map(Some)
     }
 
     /// I/O worker lifecycle hook, called even with no remaining request futures.
-    /// Process detach/abandon notifications and already-reaped runtime completions,
-    /// check their fences, wake/elect live callers, and remove quiescent entries.
-    /// Never substitute a timeout or cancellation request for an actual fence.
     pub fn poll_budgeted(&self, work_budget: usize) -> Result<()> {
         self.poll_with_context(
             &mut Context::from_waker(futures::task::noop_waker_ref()),
@@ -1508,36 +1044,47 @@ impl Flights {
         )
     }
 
-    /// Reactor-facing variant registers its real waker with owned drivers. The
-    /// worker must also poll at request deadlines to expire parked waiters.
     /// This worker's detached driver queue.
     #[cfg(test)]
     pub(crate) fn drivers(&self) -> &Rc<crate::drivers::DriverQueue> {
         &self.drivers
     }
 
+    /// Reactor-facing variant registers its real waker with owned drivers. Waiter and admission
+    /// deadlines wake through the worker reactor's timers.
     pub fn poll_with_context(&self, cx: &mut Context<'_>, work_budget: usize) -> Result<()> {
         self.drivers.poll(cx, work_budget);
-        self.sweep_budgeted(work_budget)
-    }
-
-    /// Earliest live registration deadline for the worker's timer queue. Poll
-    /// flights at this instant even if no transport completion wakes the worker.
-    pub fn next_deadline(&self) -> Option<Instant> {
-        self.table.borrow().next_deadline().into_iter().min()
-    }
-
-    fn sweep_budgeted(&self, work_budget: usize) -> Result<()> {
-        drop(self.update(|table, wakes| table.sweep(work_budget, wakes)));
         Ok(())
     }
 
-    /// Stop new joins/elections, detach callers, request cancellation, and keep
-    /// reaping accepted work. Expiring shutdown scope cannot free live owners.
-    pub fn drain<'a>(&'a self, scope: &'a RequestScope) -> Operation<'a, ()> {
+    /// The reactor whose timers wake this table's waiters.
+    #[cfg(test)]
+    pub(super) fn timers(&self) -> &Rc<crate::runtime::Reactor> {
+        &self.timers
+    }
+
+    fn notify_drain(&self) {
+        let wake = self.drain.borrow_mut().take();
+        if let Some(wake) = wake {
+            wake.wake();
+        }
+    }
+
+    /// Stop new joins, tell every driver to stop, and wait until they finished. Expiring the
+    /// shutdown scope cannot free live owners.
+    pub fn drain<'a>(&'a self, scope: &'a RequestScope) -> crate::error::Operation<'a, ()> {
         // Initiate shutdown synchronously: dropping the returned future cannot
         // reopen admission or discard accepted work.
-        self.update(|table, wakes| table.stop(wakes));
+        self.stopping.set(true);
+        let wakes: Vec<Waker> = self
+            .entries
+            .borrow_mut()
+            .values_mut()
+            .filter_map(|entry| entry.driver_waker.take())
+            .collect();
+        for wake in wakes {
+            wake.wake();
+        }
         self.waiting
             .wake_if(self.admission.policy().limits().queue_entries.get(), |_| {
                 true
@@ -1546,198 +1093,20 @@ impl Flights {
             let cancellation = scope.cancellation.subscribe()?;
             poll_fn(move |cx| {
                 cancellation.register(cx.waker());
-                self.poll_with_context(cx, self.limits.entries)?;
-                let waker = WakeTarget(cx.waker().clone());
-                let mut table = self.table.borrow_mut();
-                if table.is_empty() && self.waiting.is_empty() && self.drivers.pending() == 0 {
+                self.poll_with_context(cx, 1024)?;
+                if self.entries.borrow().is_empty()
+                    && self.waiting.is_empty()
+                    && self.drivers.pending() == 0
+                {
                     return Poll::Ready(Ok(()));
                 }
                 scope.check()?;
-                let previous = table.register_drain(waker);
-                drop(table);
+                let previous = self.drain.borrow_mut().replace(cx.waker().clone());
                 drop(previous);
                 Poll::Pending
             })
             .await
         })
-    }
-
-    /// Retain actual resources before submission. The worker completing the I/O
-    /// owns the token; the request future must not report cancellation as completion.
-    pub fn retain_operation(
-        self: &Rc<Self>,
-        leader: &FlightLeader,
-        resources: crate::telemetry::primitives::Lease,
-    ) -> Result<FlightOperation> {
-        self.update(|table, wakes| {
-            leader_entry(table, leader, wakes)?;
-            let operation = table.retain_operation_with(
-                &leader.page,
-                leader.ticket.waiter,
-                || {
-                    let reservation = self.admission.reserve(
-                        Some(&leader.page.version.object.cache),
-                        ResourceClass::ControlProgress,
-                        1,
-                    )?;
-                    Ok(Retained {
-                        _resources: resources,
-                        _reservation: reservation,
-                    })
-                },
-                wakes,
-            )?;
-            Ok(FlightOperation {
-                flights: self.clone(),
-                page: leader.page.clone(),
-                operation,
-                alarm: None,
-            })
-        })
-    }
-
-    /// Retain the operation a fill driver is about to submit, first enabling
-    /// handover when requested. Handover is enabled before the operation is
-    /// retained so that no fallible step runs while an unsubmitted
-    /// `FlightOperation` is held: dropping one keeps its table slot and
-    /// admission charge (see `FlightOperation`), which would leave the flight
-    /// fenced and block `drain`. Enabling handover without a running
-    /// operation is inert, so a failed retain leaves nothing behind.
-    pub(crate) fn retain_driver_operation(
-        self: &Rc<Self>,
-        leader: &FlightLeader,
-        resources: crate::telemetry::primitives::Lease,
-        handover: bool,
-    ) -> Result<FlightOperation> {
-        if handover {
-            self.allow_handover(leader)?;
-        }
-        self.retain_operation(leader, resources)
-    }
-
-    pub(super) fn complete_operation(
-        &self,
-        page: &PageId,
-        operation: flight::Operation,
-    ) -> Result<()> {
-        // Drop caller-owned resource bundles outside the table borrow. The slot stays occupied
-        // while their destructors run: they may reenter the worker, but cannot cause an
-        // overlapping election.
-        let resources = self.update(|table, _wakes| table.take_operation(page, &operation));
-        drop(resources.map_err(stale)?);
-        let removed = self.update(|table, wakes| table.finish_operation(page, operation, wakes));
-        drop(removed.map_err(stale)?);
-        Ok(())
-    }
-}
-
-/// The refreshed entry `leader` still leads, or `StaleFlight`.
-fn leader_entry<'a>(
-    table: &'a mut Table,
-    leader: &FlightLeader,
-    wakes: &mut Vec<WakeTarget>,
-) -> Result<&'a mut Entry> {
-    table
-        .leader_entry(&leader.page, &leader.ticket, wakes)
-        .map_err(stale)
-}
-
-/// Publish or fail the validated `leader`'s acquisition and report the resulting lifecycle.
-fn settle_leader(
-    table: &mut Table,
-    leader: &FlightLeader,
-    result: std::result::Result<AcquiredPage, AcquisitionFailure>,
-    wakes: &mut Vec<WakeTarget>,
-) -> Result<FlightState> {
-    table
-        .finish(&leader.page, leader.ticket.waiter, result, wakes)
-        .map_err(stale)?;
-    Ok(table
-        .entry(&leader.page)
-        .map_or(FlightState::Removed, |entry| entry.state().phase.state()))
-}
-
-fn split_result(page: AcquiredPage) -> Published<PageResult, UnverifiedPage> {
-    match page {
-        AcquiredPage::Plaintext(page) => Published::Complete(page),
-        AcquiredPage::Ciphertext(page) => Published::Partial(page),
-    }
-}
-
-/// A detached or canceled waiter may have been the last one the running
-/// driver serves; let it re-check instead of waiting for its alarm or I/O.
-fn wake_driver(entry: &mut Entry, wakes: &mut Vec<WakeTarget>) {
-    if entry.operations() > 0
-        && let Some(waker) = entry.ext_mut().driver_waker.take()
-    {
-        wakes.push(WakeTarget(waker));
-    }
-}
-
-fn registered(table: &Table, registration: &Registration) -> Result<()> {
-    if table.is_stopping() {
-        return Err(Error::Canceled);
-    }
-    if !registration.attached
-        || !table.registered(
-            &registration.page,
-            registration.incarnation,
-            registration.id,
-        )
-    {
-        return Err(Error::StaleFlight);
-    }
-    Ok(())
-}
-
-impl Registration {
-    fn cancel(&self, error: Error) {
-        self.flights.update(|table, wakes| {
-            if registered(table, self).is_ok() {
-                table.cancel_with(&self.page, self.id, error, wakes);
-                if let Some(entry) = table.entry_mut(&self.page) {
-                    wake_driver(entry, wakes);
-                }
-            }
-        });
-    }
-
-    fn detach(&mut self) -> Result<FlightState> {
-        let state = self.flights.update(|table, wakes| {
-            registered(table, self)?;
-            let removed = table.detach(&self.page, self.id, wakes);
-            if removed.is_some() {
-                return Ok((FlightState::Removed, removed));
-            }
-            let entry = table.entry_mut(&self.page).expect("kept entry");
-            wake_driver(entry, wakes);
-            Ok((entry.state().phase.state(), None))
-        });
-        self.attached = false;
-        state.map(|(state, removed)| {
-            drop(removed);
-            state
-        })
-    }
-}
-
-impl Drop for Registration {
-    fn drop(&mut self) {
-        if self.attached {
-            let _ = self.detach();
-        }
-    }
-}
-
-impl Drop for FlightLeader {
-    fn drop(&mut self) {
-        if self.active {
-            self.flights.update(|table, wakes| {
-                if table.validate(&self.page, &self.ticket).is_ok() {
-                    table.abandon(&self.page, self.ticket.waiter, wakes);
-                }
-            });
-        }
     }
 }
 

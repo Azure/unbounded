@@ -13,13 +13,9 @@
 //!
 //! Endpoint circuits, adaptive admission, and handoffs use distinct
 //! ownership rules.
-//!
-//! [`coalesce`] provides worker-local flight state; the keyed table that drives it
-//! lives in racer-core. Callers retain execution, admission, and result policy;
-//! cancellation never substitutes for real operation completion.
 #![deny(unsafe_op_in_unsafe_fn)]
 
-pub use racer_flow_core::{Class, Error, Result, coalesce, progress};
+pub use racer_flow_core::{Class, Error, Result, progress};
 
 mod pool_account;
 

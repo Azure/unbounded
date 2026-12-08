@@ -918,21 +918,6 @@ fn second_sight_completed_flight_and_current_ownership_promote_verified_copy() {
             .retention()
             .set_ownership(Rc::new(move |_| current.get()));
         let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 4);
-        // Retain a registered waiter; otherwise last-waiter cleanup removes the
-        // completed flight and clearing memory correctly requires a fresh fill.
-        let mut held_budget = AcquisitionBudget::new(f.scope.deadline.0, 4);
-        let held = f
-            .fill
-            .dependencies
-            .flights
-            .join(
-                f.page.clone(),
-                f.membership.clone(),
-                &f.context,
-                &f.scope,
-                &mut held_budget,
-            )
-            .unwrap();
         let first = drive(
             f.fill.acquire(
                 f.page.clone(),
@@ -967,10 +952,10 @@ fn second_sight_completed_flight_and_current_ownership_promote_verified_copy() {
             f.fill.drivers(),
         )
         .unwrap();
-        assert_eq!(first.ciphertext.bytes(), second.ciphertext.bytes());
-        assert_eq!(f.origin.calls.get(), 1);
+        assert_eq!(first.plaintext.bytes(), second.plaintext.bytes());
+        // A finished flight is gone, so the second reader fetches again.
+        assert_eq!(f.origin.calls.get(), 2);
         assert_eq!(f.fill.dependencies.writer.pending_count(), 1);
-        drop(held);
     }
 }
 
@@ -1785,10 +1770,7 @@ pub(super) use crate::peer::protocol::PeerResponse;
 pub(super) use crate::read::candidates::CandidatePolicy;
 pub(super) use crate::read::fill::*;
 pub(super) use crate::read::flight::AcquisitionBudget;
-pub(super) use crate::read::flight::AcquisitionEvent;
 pub(super) use crate::read::flight::Flights;
-pub(super) use crate::read::flight::JoinedCopy;
-pub(super) use crate::read::flight::JoinedFlight;
 pub(super) use crate::runtime::RequestScope;
 pub(super) use crate::security::CredentialCrypto;
 pub(super) use crate::security::OriginContext;
@@ -3584,21 +3566,6 @@ fn ciphertext_ready_promotes_once_for_concurrent_plaintext_readers() {
         .memory
         .remove_cache(&f.context.object.cache)
         .unwrap();
-    let flights = f.fill.dependencies.flights.clone();
-    let mut holder_budget = AcquisitionBudget::new(f.scope.deadline.0, 8);
-    let JoinedFlight::Waiter(holder) = flights
-        .join_for(
-            f.page.clone(),
-            f.membership.clone(),
-            &f.context,
-            &f.scope,
-            &mut holder_budget,
-            false,
-        )
-        .unwrap()
-    else {
-        panic!("registration")
-    };
     let mut cipher_budget = AcquisitionBudget::new(f.scope.deadline.0, 8);
     let result = drive(
         f.fill.acquire_ciphertext(
@@ -3653,34 +3620,18 @@ fn ciphertext_ready_promotes_once_for_concurrent_plaintext_readers() {
     }
     assert_eq!(metrics.gauge(Gauge::ActiveFills), 0);
     assert_eq!(f.fill.drivers().pending(), 0);
-    drop(holder);
 }
 
+/// A finished flight is gone at once: after key retirement a new caller starts a new flight
+/// under the current key rather than sharing the retired bundle.
 #[test]
-fn retired_completed_flight_misses_new_callers_but_admitted_waiters_finish() {
+fn retired_key_starts_a_new_flight_under_the_current_key() {
     let env = racer_io::Env::host();
     use crate::test_support::security::rotation_bundle;
     use racer_crypto::identity::KeyPurpose;
     let mut f = fixture_with(&env, 3, None);
     let flights = f.fill.dependencies.flights.clone();
-    let mut held_budget = AcquisitionBudget::new(f.scope.deadline.0, 8);
-    let JoinedFlight::Waiter(mut held) = flights
-        .join(
-            f.page.clone(),
-            f.membership.clone(),
-            &f.context,
-            &f.scope,
-            &mut held_budget,
-        )
-        .unwrap()
-    else {
-        panic!("expected registration")
-    };
-    let JoinedCopy::Waiter(mut old_copy) = flights.join_copy(&f.page, &f.scope).unwrap() else {
-        panic!("expected copy registration")
-    };
     let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8);
-    // The retained waiter borrows context/scope, so drive only the engine mutably.
     let original = drive(
         f.fill.acquire(
             f.page.clone(),
@@ -3695,24 +3646,8 @@ fn retired_completed_flight_misses_new_callers_but_admitted_waiters_finish() {
     )
     .unwrap();
     let old_key = original.ciphertext.envelope().key_id;
-    // Exercise the completed fast paths before retirement, with registrations
-    // deliberately retaining the real encrypted fill after its driver finishes.
-    assert!(matches!(
-        flights.join_copy(&f.page, &f.scope).unwrap(),
-        JoinedCopy::Complete(_)
-    ));
-    assert!(matches!(
-        flights
-            .join(
-                f.page.clone(),
-                f.membership.clone(),
-                &f.context,
-                &f.scope,
-                &mut budget
-            )
-            .unwrap(),
-        JoinedFlight::Complete(_)
-    ));
+    assert!(!flights.acquiring(&f.page));
+    assert!(flights.join_copy(&f.page, &f.scope).unwrap().is_none());
     let roots = (*f.keys.peer_trust_roots().unwrap()).clone();
     f.keys.install(rotation_bundle(2, roots)).unwrap();
     let current_key = f
@@ -3721,140 +3656,6 @@ fn retired_completed_flight_misses_new_callers_but_admitted_waiters_finish() {
         .unwrap()
         .id();
     assert_ne!(current_key, old_key);
-    assert!(
-        f.keys
-            .lease(Some(&f.context.object.cache), old_key, KeyPurpose::Page)
-            .is_err()
-    );
-    assert!(
-        f.fill
-            .dependencies
-            .memory
-            .ciphertext(&f.page)
-            .unwrap()
-            .is_none()
-    );
-    assert!(
-        f.fill
-            .dependencies
-            .writer
-            .copy_only(&f.page)
-            .unwrap()
-            .is_none()
-    );
-    assert!(matches!(
-        flights.join(
-            f.page.clone(),
-            f.membership.clone(),
-            &f.context,
-            &f.scope,
-            &mut budget
-        ),
-        Err(Error::MissingKey)
-    ));
-    assert!(matches!(
-        flights.join_copy(&f.page, &f.scope).unwrap(),
-        JoinedCopy::Miss
-    ));
-    assert!(matches!(
-        drive(
-            f.fill.acquire(
-                f.page.clone(),
-                f.membership.clone(),
-                &f.context,
-                &f.scope,
-                &mut budget
-            ),
-            &mut f.engine,
-            &f.crypto,
-            f.fill.drivers(),
-        ),
-        Err(Error::MissingKey)
-    ));
-    assert!(
-        drive(
-            f.fill.copy_only(&f.page, &f.scope),
-            &mut f.engine,
-            &f.crypto,
-            f.fill.drivers()
-        )
-        .unwrap()
-        .is_none()
-    );
-    assert_eq!(f.origin.calls.get(), 1);
-    // The public pinned coordinator may still know the immutable descriptor.
-    // Its range body must nevertheless miss the retired completed page flight.
-    {
-        use crate::client::ClientRequest;
-        use crate::client::ReadKind;
-        use crate::model::ByteRange;
-        let (coordinator, mut endpoint, _) = f.read_graph(
-            &env,
-            Rc::new(Fill::new(f.fill.dependencies.clone())),
-            &f.membership,
-            ReadGraphSettings {
-                name: "rotation",
-                snapshots: 2,
-                metadata: 16,
-                window: 1,
-                stall: Duration::from_secs(10),
-                seed: Some(original.metadata.immutable()),
-            },
-        );
-        for _ in 0..2 {
-            let kind = ReadKind::Subscription {
-                pin: Some(f.page.version.etag.clone()),
-                range: Some(ByteRange::Closed { first: 0, last: 2 }),
-                page_credits: 1,
-                byte_credits: crate::model::PAGE_BYTES,
-            };
-            let mut response = drive(
-                coordinator.read(
-                    ClientRequest {
-                        kind,
-                        origin: OriginContext {
-                            object: f.context.object.clone(),
-                            metadata: None,
-                            authorization: None,
-                        },
-                    },
-                    &f.scope,
-                ),
-                &mut f.engine,
-                &f.crypto,
-                f.fill.drivers(),
-            )
-            .unwrap();
-            let crate::read::ReadPayload::Stream(stream) = &mut response.payload else {
-                panic!("expected a nonempty read stream");
-            };
-            let mut slice = stream.next_slice();
-            assert!(matches!(
-                drive(
-                    std::future::poll_fn(|cx| {
-                        endpoint.poll(cx, 64).unwrap();
-                        slice.as_mut().poll(cx)
-                    }),
-                    &mut f.engine,
-                    &f.crypto,
-                    f.fill.drivers()
-                ),
-                Err(Error::MissingKey)
-            ));
-        }
-    }
-    let AcquisitionEvent::Complete(admitted) = futures::executor::block_on(held.wait()).unwrap()
-    else {
-        panic!("original waiter must finish")
-    };
-    let admitted_copy = futures::executor::block_on(old_copy.wait()).unwrap();
-    assert_eq!(admitted.plaintext.bytes(), b"abc");
-    assert_eq!(
-        admitted_copy.copy().ciphertext.bytes(),
-        original.ciphertext.bytes()
-    );
-    assert_eq!(admitted.ciphertext.envelope().key_id, old_key);
-    drop((held, old_copy));
     let replacement = drive(
         f.fill.acquire(
             f.page.clone(),
@@ -3872,54 +3673,6 @@ fn retired_completed_flight_misses_new_callers_but_admitted_waiters_finish() {
     assert_eq!(replacement.plaintext.bytes(), b"abc");
     assert_eq!(f.origin.calls.get(), 2);
     assert_eq!(original.plaintext.bytes(), b"abc");
-
-    // Publication can also retain a completed bundle behind an outstanding
-    // completion fence. New joins must not sneak into that draining cohort.
-    let JoinedFlight::Waiter(mut draining) = flights
-        .join(
-            f.page.clone(),
-            f.membership.clone(),
-            &f.context,
-            &f.scope,
-            &mut held_budget,
-        )
-        .unwrap()
-    else {
-        panic!("expected new flight")
-    };
-    let AcquisitionEvent::Lead(leader) = futures::executor::block_on(draining.wait()).unwrap()
-    else {
-        panic!("expected election")
-    };
-    let operation = flights
-        .retain_operation(
-            &leader,
-            Metrics::default().lease(Gauge::ActiveFills).unwrap(),
-        )
-        .unwrap();
-    flights.publish(leader, replacement.clone()).unwrap();
-    let roots = (*f.keys.peer_trust_roots().unwrap()).clone();
-    f.keys.install(rotation_bundle(3, roots)).unwrap();
-    assert!(matches!(
-        flights.join(
-            f.page.clone(),
-            f.membership.clone(),
-            &f.context,
-            &f.scope,
-            &mut budget
-        ),
-        Err(Error::MissingKey)
-    ));
-    assert!(matches!(
-        flights.join_copy(&f.page, &f.scope).unwrap(),
-        JoinedCopy::Miss
-    ));
-    operation.complete().unwrap();
-    let AcquisitionEvent::Complete(result) = futures::executor::block_on(draining.wait()).unwrap()
-    else {
-        panic!("admitted draining waiter must finish")
-    };
-    assert_eq!(result.ciphertext.envelope().key_id, current_key);
 }
 
 #[test]
@@ -3989,20 +3742,6 @@ fn ciphertext_origin_fill_retains_verified_publication_without_a_plaintext_waite
     f.context.authorization =
         Some(crate::security::Authorization::from_header(b"test-supplier-credential").unwrap());
     let flights = f.fill.dependencies.flights.clone();
-    let mut holder_budget = AcquisitionBudget::new(f.scope.deadline.0, 8);
-    let JoinedFlight::Waiter(holder) = flights
-        .join_for(
-            f.page.clone(),
-            f.membership.clone(),
-            &f.context,
-            &f.scope,
-            &mut holder_budget,
-            false,
-        )
-        .unwrap()
-    else {
-        panic!("ciphertext registration")
-    };
     let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8);
     let copy = drive(
         f.fill.acquire_ciphertext(
@@ -4017,12 +3756,6 @@ fn ciphertext_origin_fill_retains_verified_publication_without_a_plaintext_waite
         f.fill.drivers(),
     )
     .unwrap();
-    let retained = f.fill.dependencies.memory.get(&f.page).unwrap().unwrap();
-    assert_eq!(retained.plaintext.bytes(), b"abc");
-    assert!(Arc::ptr_eq(
-        &retained.ciphertext.inner,
-        &copy.ciphertext.inner
-    ));
     // The verified entry is the one cached ciphertext; a later local reader
     // decrypts it from memory once no owner holds the plaintext.
     let cached = f
@@ -4039,19 +3772,15 @@ fn ciphertext_origin_fill_retains_verified_publication_without_a_plaintext_waite
     ));
     drop(cached);
     assert!(f.fill.local_copies.is_empty());
-    assert!(matches!(
-        flights.join_copy(&f.page, &f.scope).unwrap(),
-        JoinedCopy::Complete(_)
-    ));
-    drop(holder);
+    assert!(flights.join_copy(&f.page, &f.scope).unwrap().is_none());
     // A different credential context can consume verified bytes, never the
-    // supplier's authorization. No additional origin call or decrypt is needed.
+    // supplier's authorization. It decrypts the cached copy without an origin call.
     let context = OriginContext {
         object: f.context.object.clone(),
         metadata: None,
         authorization: None,
     };
-    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 0);
+    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 1);
     let result = drive(
         f.fill.acquire(
             f.page.clone(),
@@ -4065,12 +3794,9 @@ fn ciphertext_origin_fill_retains_verified_publication_without_a_plaintext_waite
         f.fill.drivers(),
     )
     .unwrap();
-    assert!(Arc::ptr_eq(
-        &retained.plaintext.inner,
-        &result.plaintext.inner
-    ));
+    assert_eq!(result.plaintext.bytes(), b"abc");
     assert_eq!(f.origin.calls.get(), 1);
-    assert_eq!(f.fill.metrics.count(Event::PageDecrypt), 0);
+    assert_eq!(f.fill.metrics.count(Event::PageDecrypt), 1);
     assert_eq!(
         f.fill
             .dependencies
@@ -4680,16 +4406,10 @@ fn bounded_admission_private_copy_completion_wakes_queued_read() {
         .unwrap();
     let mut page = f.page.clone();
     page.number = crate::model::PageNumber(1);
-    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 4);
+    let budget = AcquisitionBudget::new(f.scope.deadline.0, 4);
     let count = Arc::new(crate::test_support::WakeCounter::default());
     let waker = std::task::Waker::from(count.clone());
-    let mut waiting = Box::pin(flights.join_wait(
-        page,
-        f.membership.clone(),
-        &f.context,
-        &f.scope,
-        &mut budget,
-    ));
+    let mut waiting = Box::pin(flights.join_wait(page, &f.context, &f.scope, &budget));
     assert!(
         waiting
             .as_mut()
@@ -4719,12 +4439,12 @@ fn bounded_admission_private_copy_completion_wakes_queued_read() {
         count.count() > before,
         "actual private-copy completion must wake admission"
     );
-    let Poll::Ready(Ok(crate::read::flight::JoinedFlight::Waiter(joined))) =
+    let Poll::Ready(Ok(crate::read::flight::Joined::Lead(leader, joined))) =
         waiting.as_mut().poll(&mut Context::from_waker(&waker))
     else {
         panic!("returned Flight credit must admit the read");
     };
-    drop((waiting, joined, held));
+    drop((waiting, leader, joined, held));
     assert_eq!(admission.used(ResourceClass::Flight), 0);
     assert_eq!(admission.used(ResourceClass::Waiter), 0);
     assert_eq!(flights.admission_state(), (0, 0, false));
@@ -4790,11 +4510,10 @@ fn expiry_snapshot_disk_driver_stage_survives_caller_drop() {
     );
 }
 
-/// When the leader's caller is canceled while its fill
-/// driver runs, the driver keeps running for the other acquisition caller
-/// instead of canceling; that caller completes from the same operation.
+/// When the starting caller is canceled while its fill driver runs, the driver stops; the other
+/// caller retries with its own scope and budget and completes.
 #[test]
-fn canceled_leader_fill_driver_continues_for_remaining_caller() {
+fn canceled_starter_stops_its_driver_and_the_remaining_caller_retries() {
     let env = racer_io::Env::host();
     let mut f = cold_disk_fixture(&env);
     let other = RequestScope::host(f.scope.request, f.scope.deadline.0).unwrap();
@@ -4829,10 +4548,9 @@ fn canceled_leader_fill_driver_continues_for_remaining_caller() {
         .expiry_snapshot_without_ticket(racer_io::Clock::host().now())
         .entries[0]
         .unwrap();
-    assert_eq!(entry.cancel_request_seen_age_us, None, "driver handed over");
-    assert_eq!(entry.operations, 1);
-    assert!(drive_io(b, &f.reactor, &mut f.engine, &f.crypto, f.fill.drivers()).is_ok());
-    assert_eq!(b_budget.remaining_attempts(), 4, "adopter spent nothing");
+    assert!(entry.cancel_request_seen_age_us.is_some(), "driver stopped");
+    let result = drive_io(b, &f.reactor, &mut f.engine, &f.crypto, f.fill.drivers());
+    assert_eq!(result.unwrap().plaintext.bytes(), b"abc");
 }
 
 #[test]
@@ -5307,14 +5025,12 @@ fn canceled_supplier_retains_crypto_fence_before_replacement_origin_work() {
     // accepted completion even when the detached read driver is polled again.
     f.fill.drivers().poll(&mut cx, 64);
     assert!(second.as_mut().poll(&mut cx).is_pending());
-    assert_eq!(
-        f.origin.calls.get(),
-        1,
-        "accepted crypto must fence replacement election"
-    );
+    assert_eq!(f.origin.calls.get(), 1);
+    // The second caller joined the running flight before its driver saw no waiter left, so
+    // the accepted work serves it.
     let result = drive(second, &mut f.engine, &f.crypto, f.fill.drivers()).unwrap();
     assert_eq!(result.plaintext.bytes(), b"abc");
-    assert_eq!(f.origin.calls.get(), 2);
+    assert_eq!(f.origin.calls.get(), 1);
     assert_eq!(f.fill.metrics.gauge(Gauge::ActiveFills), 0);
     assert_eq!(f.fill.metrics.count(Event::OriginFill), 1);
 }

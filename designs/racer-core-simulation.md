@@ -55,8 +55,7 @@ and `sha2`.
 | `read::errors` | The retry/terminal table over the closed `Error` enum |
 | `read::window` | `ReadWindow`: one range read's window of pages (probes, fills) |
 | `read::serve` | `ServeDecision`: per-page streaming counters, hot page shedding and the serve dispatch |
-| `read::cohort` | `MetadataCohort`: metadata refresh cohorts on a flight table |
-| `read::flight` | Singleflight step functions (join gates, wait/elect, handover, publish, fail) used by production `src/read/flight.rs` |
+| `read::cohort` | `MetadataCohort`: metadata refresh cohorts (join, election, retry, settlement) |
 
 ### Production callers
 

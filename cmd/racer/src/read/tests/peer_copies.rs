@@ -3707,18 +3707,12 @@ fn a_peer_joining_a_waiter_capped_flight_hears_flight_full() {
         },
     );
     // The one waiter the flight admits.
-    let mut budget = AcquisitionBudget::new(target.scope.deadline.0, 4);
+    let budget = AcquisitionBudget::new(target.scope.deadline.0, 4);
     let held = target
         .fill
         .dependencies
         .flights
-        .join(
-            target.page.clone(),
-            target.membership.clone(),
-            &target.context,
-            &target.scope,
-            &mut budget,
-        )
+        .join(target.page.clone(), &target.context, &target.scope, &budget)
         .unwrap();
     let requester = (peers.local + 1) % 4;
     let attempt = crate::model::AttemptId([73; 16]);

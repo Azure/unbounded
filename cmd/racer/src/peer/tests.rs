@@ -533,12 +533,10 @@ mod destination_disconnect {
     use super::*;
     use crate::http::Codec;
     use crate::http::HttpIo;
+    use crate::memory::AcquiredPage;
     use crate::read::flight::AcquisitionBudget;
-    use crate::read::flight::AcquisitionEvent;
-    use crate::read::flight::AcquisitionFailure;
     use crate::read::flight::Flights;
-    use crate::read::flight::JoinedCopy;
-    use crate::read::flight::JoinedFlight;
+    use crate::read::flight::Joined;
     use crate::runtime::Reactor;
     use crate::security::OriginContext;
 
@@ -567,8 +565,7 @@ mod destination_disconnect {
         ) -> crate::error::Operation<'a, PeerResponse> {
             Box::pin(async move {
                 assert_eq!(scope.deadline.0, request.request().route.deadline.0);
-                let JoinedCopy::Waiter(mut waiter) = self.flights.join_copy(&self.page, scope)?
-                else {
+                let Some(mut waiter) = self.flights.join_copy(&self.page, scope)? else {
                     panic!("must join the pending shared acquisition")
                 };
                 self.entered.set(self.entered.get() + 1);
@@ -807,28 +804,30 @@ mod destination_disconnect {
                 metadata: None,
                 authorization: None,
             };
-            let mut budget = AcquisitionBudget::new(independent.deadline.0, 3);
-            let JoinedFlight::Waiter(mut supplier) = flights
-                .join(page.clone(), membership, &origin, &independent, &mut budget)
+            let _ = membership;
+            let budget = AcquisitionBudget::new(independent.deadline.0, 3);
+            let Joined::Lead(mut leader, mut supplier) = flights
+                .join(page.clone(), &origin, &independent, &budget)
                 .unwrap()
             else {
                 panic!("new flight")
             };
-            let leader = match poll(supplier.wait().as_mut()) {
-                Poll::Ready(Ok(AcquisitionEvent::Lead(leader))) => leader,
-                _ => panic!("leader"),
-            };
-            let accepted = flights
-                .retain_operation(
-                    &leader,
+            leader
+                .retain(
                     crate::telemetry::Metrics::default()
                         .lease(crate::telemetry::Gauge::ActiveFills)
                         .unwrap(),
                 )
                 .unwrap();
-            let JoinedCopy::Waiter(mut other) = flights.join_copy(&page, &independent).unwrap()
-            else {
-                panic!("independent waiter")
+            let mut other = flights.join_copy(&page, &independent).unwrap().unwrap();
+            let mut leader = Some(leader);
+            let result = page_result(&admission, &page);
+            let publish = |leader: &mut Option<crate::read::flight::FlightLeader>| {
+                leader
+                    .take()
+                    .unwrap()
+                    .publish(result.clone().into())
+                    .unwrap();
             };
 
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -880,24 +879,22 @@ mod destination_disconnect {
             );
             assert_eq!(admission.used(ResourceClass::Waiter), 4);
             if !matches!(order, CompletionOrder::FailureAfterFin) {
-                let result = page_result(&admission, &page);
-                flights.publish(leader, result.clone()).unwrap();
-                assert!(poll(other.wait().as_mut()).is_pending());
+                assert!(poll(std::pin::pin!(other.wait())).is_pending());
                 assert!(poll(work.as_mut()).is_pending());
                 assert_eq!(admission.used(ResourceClass::Flight), 1);
 
                 match order {
-                    CompletionOrder::Success => accepted.complete().unwrap(),
+                    CompletionOrder::Success => publish(&mut leader),
                     CompletionOrder::FinThenComplete => {
                         upstream.shutdown(Shutdown::Write).unwrap();
-                        accepted.complete().unwrap();
+                        publish(&mut leader);
                     }
                     CompletionOrder::CompleteThenFin => {
-                        accepted.complete().unwrap();
+                        publish(&mut leader);
                         upstream.shutdown(Shutdown::Write).unwrap();
                     }
                     CompletionOrder::FinWhileCompletionFences => {
-                        accepted.complete().unwrap();
+                        publish(&mut leader);
                         // Let dispatch consume the page before FIN, while the watch's
                         // cancellation completion still prevents returning the connection.
                         assert!(poll(work.as_mut()).is_pending());
@@ -914,8 +911,8 @@ mod destination_disconnect {
                         assert_eq!(admission.used(ResourceClass::Waiter), 2);
                         assert_eq!(admission.used(ResourceClass::Flight), 1);
                         assert_eq!(reactor.in_flight(), 0);
-                        assert!(poll(other.wait().as_mut()).is_pending());
-                        accepted.complete().unwrap();
+                        assert!(poll(std::pin::pin!(other.wait())).is_pending());
+                        publish(&mut leader);
                     }
                     CompletionOrder::FailureAfterFin => unreachable!(),
                 }
@@ -977,7 +974,7 @@ mod destination_disconnect {
                 assert_eq!(parent.check(), Ok(()));
                 assert_eq!(independent.check(), Ok(()));
                 assert_eq!(reactor.in_flight(), 0);
-                let shared = match poll(other.wait().as_mut()) {
+                let shared = match poll(std::pin::pin!(other.wait())) {
                     Poll::Ready(Ok(shared)) => shared.copy(),
                     _ => panic!("independent copy waiter must receive successful publication"),
                 };
@@ -985,8 +982,8 @@ mod destination_disconnect {
                     &shared.ciphertext.inner,
                     &result.ciphertext.inner
                 ));
-                let supplied = match poll(supplier.wait().as_mut()) {
-                    Poll::Ready(Ok(AcquisitionEvent::Complete(page))) => page,
+                let supplied = match poll(std::pin::pin!(supplier.wait())) {
+                    Poll::Ready(Ok(AcquiredPage::Plaintext(page))) => page,
                     _ => panic!("independent supplier must receive successful publication"),
                 };
                 assert!(Arc::ptr_eq(
@@ -1016,16 +1013,13 @@ mod destination_disconnect {
             assert_eq!(admission.used(ResourceClass::Waiter), 2);
             assert_eq!(admission.used(ResourceClass::Flight), 1);
             assert_eq!(reactor.in_flight(), 0, "FIN watch must be fenced");
-            assert!(poll(other.wait().as_mut()).is_pending());
-            // Accepted work remains owned until actual completion, not socket cancellation.
-            flights
-                .fail(leader, AcquisitionFailure::Terminal(Error::NotFound))
-                .unwrap();
-            assert!(poll(other.wait().as_mut()).is_pending());
+            assert!(poll(std::pin::pin!(other.wait())).is_pending());
+            // Accepted work remains owned until it finishes, not socket cancellation.
             assert_eq!(admission.used(ResourceClass::Flight), 1);
-            accepted.complete().unwrap();
+            leader.take().unwrap().fail(Error::NotFound);
+            assert_eq!(admission.used(ResourceClass::Flight), 0);
             assert!(matches!(
-                poll(other.wait().as_mut()),
+                poll(std::pin::pin!(other.wait())),
                 Poll::Ready(Err(Error::NotFound))
             ));
             drop(other);

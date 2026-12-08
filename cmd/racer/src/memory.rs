@@ -1258,13 +1258,6 @@ pub enum AcquiredPage {
     Plaintext(PageResult),
 }
 impl AcquiredPage {
-    #[cfg(test)]
-    pub(crate) fn verified(self) -> PageResult {
-        match self {
-            Self::Plaintext(page) => page,
-            Self::Ciphertext(_) => panic!("expected verified page"),
-        }
-    }
     pub fn copy(&self) -> CiphertextCopy {
         match self {
             Self::Ciphertext(page) => page.copy.clone(),
