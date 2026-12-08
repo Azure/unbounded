@@ -875,7 +875,7 @@ fn metadata_coordinator_with_newer_publication(
     use crate::security::PageCrypto;
     use crate::store::StoreReader;
     use crate::store::StoreWriter;
-    use crate::store::catalog::Index;
+    use crate::store::page_table::PageTable;
     use racer_wire::control::Publication;
     let published = Arc::new(PublicationCell::new(Snapshot::retention(4)));
     let availability = Rc::new(crate::control::Availability::new(
@@ -921,7 +921,7 @@ fn metadata_coordinator_with_newer_publication(
         // membership has advanced and no longer includes this candidate.
     }
     let buffers = BufferPool::new(admission.clone());
-    let index = Rc::new(Index::new(
+    let index = Rc::new(PageTable::new(
         WorkerId(0),
         16,
         availability.clone(),
@@ -938,7 +938,7 @@ fn metadata_coordinator_with_newer_publication(
         env,
     ));
     // Building the eviction clock binds hold accounting to the segments.
-    let _ = crate::store::catalog::SegmentClock::new(index.clone(), segments.clone(), 1);
+    let _ = crate::store::page_table::SegmentClock::new(index.clone(), segments.clone(), 1);
     let disk = Rc::new(StoreReader::new(
         index.clone(),
         segments.clone(),

@@ -241,11 +241,11 @@ mod index_pressure {
         for read in &mut reads {
             assert!(read.as_mut().poll(&mut cx).is_pending());
         }
-        let clock = catalog::SegmentClock::with_budget(
+        let clock = page_table::SegmentClock::with_budget(
             index.clone(),
             f.segments.clone(),
             2,
-            catalog::ReclaimBudget {
+            page_table::ReclaimBudget {
                 segment_visits: 4,
                 mapping_removals: 1,
             },
@@ -529,7 +529,7 @@ fn record_cut_at_another_page_size_than_its_index_entry_is_a_corrupt_miss() {
     index
         .publish(
             id.clone(),
-            catalog::IndexedPage {
+            page_table::IndexedPage {
                 page_size: racer_wire::object::PageSize::new(64 << 10).unwrap(),
                 ..entry
             },
@@ -776,14 +776,14 @@ impl Fixture {
         )));
         let reactor = Rc::new(Reactor::new(admission.clone(), env));
         let pool = BufferPool::new(admission.clone());
-        let index = Rc::new(catalog::Index::new(
+        let index = Rc::new(page_table::PageTable::new(
             WorkerId(0),
             16,
             availability.clone(),
             racer_io::Clock::host(),
         ));
         let segments = Rc::new(Segments::new(32 * 1024 * 1024));
-        let eviction = Rc::new(catalog::SegmentClock::new(
+        let eviction = Rc::new(page_table::SegmentClock::new(
             index.clone(),
             segments.clone(),
             1,
@@ -1751,9 +1751,9 @@ fn allocator_integration_validates_reader_charges_before_submission() {
         .index()
         .publish(
             id.clone(),
-            catalog::IndexedPage {
+            page_table::IndexedPage {
                 page_size: racer_wire::object::PageSize::DEFAULT,
-                location: catalog::RecordLocation {
+                location: page_table::RecordLocation {
                     segment: lease.id(),
                     generation: lease.generation(),
                     extent,
@@ -1849,7 +1849,7 @@ fn index_capacity_rejection_preserves_segments_and_releases_all_charges_without_
         .segments
         .append(alignment.extent(0, 512).unwrap().length())
         .unwrap();
-    let location = catalog::RecordLocation {
+    let location = page_table::RecordLocation {
         segment: append.0.id(),
         generation: append.0.generation(),
         extent: append.1,
@@ -1857,9 +1857,9 @@ fn index_capacity_rejection_preserves_segments_and_releases_all_charges_without_
     index
         .publish(
             retained_id.clone(),
-            catalog::IndexedPage {
+            page_table::IndexedPage {
                 page_size: racer_wire::object::PageSize::DEFAULT,
-                location: location.clone(),
+                location,
                 metadata: retained.metadata.immutable(),
                 key_id: retained.ciphertext.envelope().key_id,
             },
@@ -1974,7 +1974,7 @@ fn real_writer_rechecks_index_capacity_and_replaces_same_page_when_full() {
     // A resident duplicate consumes neither a write nor a new publication age:
     // the publish order (and every location) is unchanged.
     let images = f.segments.snapshot();
-    let publish_order = |index: &catalog::Index| {
+    let publish_order = |index: &page_table::PageTable| {
         index
             .snapshot_pages(0, 8)
             .1
@@ -3877,11 +3877,11 @@ mod checkpoint {
     use crate::model::StrongEtag;
     use crate::model::VersionMetadata;
     use crate::model::WorkerId;
-    use crate::store::catalog::Index;
-    use crate::store::catalog::IndexedPage;
-    use crate::store::catalog::RecordLocation;
     use crate::store::checkpoint as checkpoint_format;
     use crate::store::checkpoint::*;
+    use crate::store::page_table::IndexedPage;
+    use crate::store::page_table::PageTable;
+    use crate::store::page_table::RecordLocation;
     use crate::store::tests::Directory;
     use futures::executor::block_on;
     use page_alloc::Alignment;
@@ -4123,9 +4123,9 @@ mod checkpoint {
         }
     }
 
-    fn state(env: &racer_io::Env, capacity: usize) -> (Rc<Index>, Rc<Segments>) {
+    fn state(env: &racer_io::Env, capacity: usize) -> (Rc<PageTable>, Rc<Segments>) {
         let g = geometry();
-        let index = Rc::new(Index::new(
+        let index = Rc::new(PageTable::new(
             WorkerId(0),
             capacity,
             crate::test_support::availability(env),

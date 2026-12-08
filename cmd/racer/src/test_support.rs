@@ -26,8 +26,8 @@ use crate::security::PageCrypto;
 use crate::security::PageCryptoEngine;
 use crate::store::StoreReader;
 use crate::store::StoreWriter;
-use crate::store::catalog::Index;
-use crate::store::catalog::SegmentClock;
+use crate::store::page_table::PageTable;
+use crate::store::page_table::SegmentClock;
 use crate::test_support::origin::AdapterOrigin;
 use crate::topology::Placement;
 use crate::worker::CryptoRuntime;
@@ -488,7 +488,7 @@ impl ReadWorker {
             .unwrap(),
         );
         let buffers = BufferPool::new(admission.clone());
-        let index = Rc::new(Index::new(
+        let index = Rc::new(PageTable::new(
             WorkerId(0),
             16,
             availability.clone(),
@@ -688,7 +688,7 @@ impl ReadWorker {
     pub fn disk_location(
         &self,
         page: &crate::model::PageId,
-    ) -> Option<crate::store::catalog::RecordLocation> {
+    ) -> Option<crate::store::page_table::RecordLocation> {
         self.writer
             .index()
             .lookup(page)

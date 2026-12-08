@@ -150,7 +150,7 @@ fn generated() -> Vec<(&'static str, &'static str, Vec<u8>)> {
             shards: vec![racer::store::checkpoint::ShardImage {
                 worker: racer_wire::object::WorkerId(0),
                 geometry: geometry.into(),
-                index: racer::store::catalog::IndexSnapshot {
+                index: racer::store::page_table::IndexSnapshot {
                     entries: vec![],
                     metadata: vec![],
                 },

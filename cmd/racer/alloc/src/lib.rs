@@ -93,8 +93,7 @@
 //! never partially publish.
 //! Raw file opening, table configuration, and manual eviction are test-support
 //! escape hatches. Production startup binds with [`Slab::open_configured`], and
-//! [`disk_index::DiskIndex::reclaim`] owns the ordering of mapping removal
-//! before physical reuse.
+//! the caller's page table removes mappings before it recycles a segment.
 //! The table and slab are cache-line aligned to isolate worker-local state;
 //! their Rc ownership prevents moving authority to a different worker thread.
 //!
@@ -104,12 +103,12 @@
 //! versions. Invalid, stale, torn, or missing cache records must become misses
 //! and be refetched.
 //!
-//! The disk index keeps one clock hand across bounded sweeps.
+//! The caller's page table keeps one clock hand across bounded sweeps.
 //! Physical reclamation selects only Sealed/Evicting slots and recycles empty slots
 //! after leases drain. Reclamation visits at most
 //! min(slot count, max_visits, 64) slots, including skipped slots, then ranks
 //! eligible candidates by read heat. For a nonzero reserve,
-//! [`disk_index::DiskIndex::reclaim`] can succeed once the reserve (capped at the
+//! the caller's reclaim can succeed once the reserve (capped at the
 //! slot count) is met, even with pending evictions. Success is not a drain guarantee.
 //! Busy means the bounded sweep could not meet the reserve, or table mutation was
 //! blocked. Use [`Segments::free_count`] to check capacity and retry bounded
@@ -140,11 +139,8 @@
 
 pub mod buf;
 mod demand;
-pub mod disk_index;
-pub mod intern;
 #[cfg(all(target_os = "linux", not(miri)))]
 mod numa;
-pub mod pending;
 mod segments;
 mod sync;
 

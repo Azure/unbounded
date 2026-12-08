@@ -5,10 +5,10 @@
 //! durability.
 
 use super::Decoder;
-use super::catalog::Index;
-use super::catalog::IndexSnapshot;
-use super::catalog::IndexedPage;
-use super::catalog::RecordLocation;
+use super::page_table::IndexSnapshot;
+use super::page_table::IndexedPage;
+use super::page_table::PageTable;
+use super::page_table::RecordLocation;
 use crate::error::Error;
 use crate::error::Operation;
 use crate::error::Result;
@@ -60,14 +60,14 @@ const PUBLISH_CHUNK: std::num::NonZeroUsize = std::num::NonZeroUsize::new(16384)
 /// taken is a miss, never wrong data.
 pub struct Checkpointer {
     directory: PathBuf,
-    index: Rc<Index>,
+    index: Rc<PageTable>,
     segments: Rc<Segments>,
     geometry: Cell<Option<CheckpointGeometry>>,
     writer: RefCell<std::rc::Weak<super::StoreWriter>>,
 }
 
 impl Checkpointer {
-    pub fn new(directory: PathBuf, index: Rc<Index>, segments: Rc<Segments>) -> Self {
+    pub fn new(directory: PathBuf, index: Rc<PageTable>, segments: Rc<Segments>) -> Self {
         Self {
             directory,
             index,
@@ -166,7 +166,7 @@ impl Checkpointer {
             let mut image = ShardImage {
                 worker: owner.index.worker(),
                 geometry,
-                index: super::catalog::IndexSnapshot { entries, metadata },
+                index: super::page_table::IndexSnapshot { entries, metadata },
                 segments,
             };
             image.retain_consistent()?;
@@ -420,7 +420,7 @@ fn snapshot_image_bytes(shards: &[ShardImage]) -> Result<usize> {
 pub struct Recovery {
     #[cfg(test)]
     directory: PathBuf,
-    index: Rc<Index>,
+    index: Rc<PageTable>,
     segments: Rc<Segments>,
     geometry: Cell<Option<CheckpointGeometry>>,
 }
@@ -444,7 +444,7 @@ impl Recovery {
                 .retain(|m| metadata_available(&m.version.object.cache));
         }
     }
-    pub fn new(_directory: PathBuf, index: Rc<Index>, segments: Rc<Segments>) -> Self {
+    pub fn new(_directory: PathBuf, index: Rc<PageTable>, segments: Rc<Segments>) -> Self {
         Self {
             #[cfg(test)]
             directory: _directory,
@@ -1684,7 +1684,7 @@ mod budget_tests {
     #[test]
     fn empty_shard_exact_budget_and_unconfigured_zero_segments() {
         let env = racer_io::Env::host();
-        let index = Rc::new(Index::new(
+        let index = Rc::new(PageTable::new(
             WorkerId(0),
             1,
             crate::test_support::availability(&env),

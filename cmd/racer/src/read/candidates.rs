@@ -2741,7 +2741,7 @@ pub(super) mod tests {
         use crate::peer::forwarding::Forwarding;
         use crate::peer::protocol::{SecurityCodec, Signatures};
         use crate::peer::transport::Transfers;
-        use crate::store::catalog::Index;
+        use crate::store::page_table::PageTable;
         use racer_crypto::identity::{Certificates, KeyEpochs, Keyring};
         let env = racer_io::Env::host();
 
@@ -2777,7 +2777,7 @@ pub(super) mod tests {
             ));
             let buffers = BufferPool::new(admission.clone());
             let memory = Rc::new(MemoryCache::new(buffers.clone(), availability.clone()));
-            let index = Rc::new(Index::new(
+            let index = Rc::new(PageTable::new(
                 crate::model::WorkerId(0),
                 1,
                 availability.clone(),

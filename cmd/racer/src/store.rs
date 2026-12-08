@@ -2,10 +2,10 @@
 //! Versioned little-endian records protect framing with a header CRC-32C. Ciphertext
 //! integrity is checked with its AEAD tag at the fill boundary; padding is never
 //! returned.
-use self::catalog::Index;
-use self::catalog::IndexedPage;
-use self::catalog::RecordLocation;
-use self::catalog::SegmentClock;
+use self::page_table::IndexedPage;
+use self::page_table::PageTable;
+use self::page_table::RecordLocation;
+use self::page_table::SegmentClock;
 use crate::admission::AdmissionPolicy;
 use crate::admission::ResourceClass;
 use crate::error::Error;
@@ -38,17 +38,16 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
 
-pub mod catalog;
 pub mod checkpoint;
 pub mod layout;
-mod pages;
+pub mod page_table;
 
 pub struct Store {
     pub reader: Rc<StoreReader>,
     pub writer: Rc<StoreWriter>,
     pub checkpoint: Rc<checkpoint::Checkpointer>,
     pub recovery: checkpoint::Recovery,
-    pub eviction: Rc<catalog::SegmentClock>,
+    pub eviction: Rc<page_table::SegmentClock>,
 }
 
 impl Store {
@@ -86,7 +85,7 @@ impl Store {
 /// AEAD validation remains owned by fill.
 pub struct StoreReader {
     metrics: crate::telemetry::Metrics,
-    index: Rc<Index>,
+    index: Rc<PageTable>,
     segments: Rc<Segments>,
     slabs: Rc<Slab>,
     admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
@@ -121,7 +120,7 @@ impl StoreReader {
         self.index.version(version)
     }
     pub fn new(
-        index: Rc<Index>,
+        index: Rc<PageTable>,
         segments: Rc<Segments>,
         slabs: Rc<Slab>,
         admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
@@ -182,7 +181,7 @@ impl StoreReader {
             };
             let token = ReadToken {
                 page: page.clone(),
-                location: entry.location.clone(),
+                location: entry.location,
             };
             // Both checks happen without yielding, so eviction cannot interleave.
             if self
@@ -428,7 +427,7 @@ impl PendingWrites {
 pub struct StoreWriter {
     metrics: crate::telemetry::Metrics,
     disk_groups: Vec<(std::sync::Arc<str>, usize)>,
-    index: Rc<Index>,
+    index: Rc<PageTable>,
     segments: Rc<Segments>,
     slabs: Rc<Slab>,
     admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
@@ -490,7 +489,7 @@ impl StoreWriter {
         self.index.set_retention(retention);
     }
     pub fn new(
-        index: Rc<Index>,
+        index: Rc<PageTable>,
         segments: Rc<Segments>,
         slabs: Rc<Slab>,
         admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
@@ -587,7 +586,7 @@ impl StoreWriter {
     pub fn slabs(&self) -> &Rc<Slab> {
         &self.slabs
     }
-    pub fn index(&self) -> &Rc<Index> {
+    pub fn index(&self) -> &Rc<PageTable> {
         &self.index
     }
     pub fn lease(&self, location: &RecordLocation) -> Result<SegmentLease> {

@@ -1,6 +1,6 @@
 //! Scored segment clock over caller-owned page mappings: a test driver that
 //! reclaims through the public `Segments` API. Production evicts through
-//! `page_alloc::disk_index::DiskIndex`; `alloc_dst.rs` keeps this clock as an
+//! the racer page table; `alloc_dst.rs` keeps this clock as an
 //! independent reclaim policy for its allocator lifecycle traces.
 use page_alloc::{Error, Result, SegmentId, SegmentState, Segments};
 use std::cell::{Cell, RefCell};

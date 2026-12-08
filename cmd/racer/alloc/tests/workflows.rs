@@ -812,20 +812,10 @@ fn io_uring_roundtrip_and_completion_fence() {
     assert!(buffer.as_slice().iter().all(|byte| *byte == 73));
     drop(buffer);
     assert_eq!(reactor.in_flight(), 0);
-    // A completed roundtrip has no index entries left to remove.
-    let segments = std::rc::Rc::new(segments);
-    let mut index = page_alloc::disk_index::DiskIndex::new(1, 1, segments.count()).unwrap();
-    index
-        .reclaim(
-            &segments,
-            page_alloc::disk_index::ReclaimBudget {
-                free_reserve: 2,
-                max_visits: 4,
-                max_entries: 0,
-            },
-            |_, _| panic!("no entries"),
-        )
-        .unwrap();
+    // A completed roundtrip leaves nothing holding its segment.
+    segments.begin_evict(SegmentId(0)).unwrap();
+    segments.recycle(SegmentId(0)).unwrap();
+    assert_eq!(segments.free_count(), 2);
 }
 
 /// Failed binding retains the open file but never grants admission to the reactor.
@@ -917,42 +907,17 @@ fn partial_table_reclamation_changes_authority_without_erasing_storage() {
     );
     assert_eq!(segments.free_count(), 1);
 
-    // One index entry whose removal is observable independently of disk bytes.
-    use page_alloc::disk_index::{CacheIdx, DiskIndex, PageSlot, ReclaimBudget};
-    let mut index = DiskIndex::new(1, 1, segments.count()).unwrap();
-    let cache = index.add_cache(CacheIdx(0)).unwrap();
-    index
-        .place(
-            PageSlot(0),
-            cache,
-            SegmentId(0),
-            original_generation,
-            extent,
-        )
-        .unwrap();
+    // Eviction fences new leases while an existing read lease still holds the segment.
     let held = segments.lease(SegmentId(0), original_generation).unwrap();
-    let mut removals = 0;
-    assert_eq!(
-        index.reclaim(
-            &segments,
-            ReclaimBudget {
-                free_reserve: 2,
-                max_visits: 4,
-                max_entries: 1,
-            },
-            |_, _| removals += 1,
-        ),
-        Err(Error::Busy)
-    );
-    assert_eq!(removals, 1);
-    assert!(index.get(PageSlot(0)).is_none());
+    segments.begin_evict(SegmentId(0)).unwrap();
+    assert_eq!(segments.recycle(SegmentId(0)), Err(Error::Busy));
     assert_eq!(segments.state(SegmentId(0)), Ok(SegmentState::Evicting));
     assert!(matches!(
         segments.lease(SegmentId(0), original_generation),
         Err(Error::Stale)
     ));
 
-    // Existing completion authority still reads bytes after caller index removal.
+    // Existing completion authority still reads bytes after eviction begins.
     let buffer = drive(
         &reactor,
         slab.read_buf(
@@ -966,19 +931,8 @@ fn partial_table_reclamation_changes_authority_without_erasing_storage() {
     .unwrap();
     assert!(buffer.as_slice().iter().all(|byte| *byte == 91));
     drop(buffer);
-    index
-        .reclaim(
-            &segments,
-            ReclaimBudget {
-                free_reserve: 2,
-                max_visits: 4,
-                max_entries: 0,
-            },
-            |_, _| removals += 1,
-        )
-        .unwrap();
+    segments.recycle(SegmentId(0)).unwrap();
     assert_eq!(segments.free_count(), 2);
-    assert_eq!(removals, 1);
     assert_eq!(segments.snapshot()[0].generation, Generation(2));
 
     // Reuse grants new generation authority, but does not mutate the stored bytes.
@@ -1014,7 +968,6 @@ fn partial_table_reclamation_changes_authority_without_erasing_storage() {
     assert_eq!(image[1].state, SegmentState::Free);
     assert_eq!(image[1].used_bytes, 0);
     assert_eq!(image[1].generation, Generation(1));
-    assert_eq!(removals, 1);
     assert_eq!(segments.free_count(), 1);
 }
 

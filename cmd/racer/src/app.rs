@@ -63,12 +63,12 @@ use crate::security::PageCryptoEngine;
 use crate::store::Store;
 use crate::store::StoreReader;
 use crate::store::StoreWriter;
-use crate::store::catalog::Index;
-use crate::store::catalog::SegmentClock;
 use crate::store::checkpoint::CheckpointGeometry;
 use crate::store::checkpoint::Checkpointer;
 use crate::store::checkpoint::Recovery;
 use crate::store::checkpoint::ShardImage;
+use crate::store::page_table::PageTable;
+use crate::store::page_table::SegmentClock;
 use crate::telemetry::Gauge;
 use crate::telemetry::Health;
 use crate::telemetry::Resources;
@@ -1720,7 +1720,7 @@ impl WorkerApplication {
         metrics: &crate::telemetry::Metrics,
     ) -> Result<Store> {
         let limits = runtime.admission.policy().limits();
-        let index = Rc::new(Index::new(
+        let index = Rc::new(PageTable::new(
             worker,
             limits.metadata_entries.get(),
             availability.clone(),
@@ -1734,7 +1734,7 @@ impl WorkerApplication {
             index.clone(),
             segments.clone(),
             config.free_segment_reserve,
-            crate::store::catalog::FOREGROUND_RECLAIM_BUDGET,
+            crate::store::page_table::FOREGROUND_RECLAIM_BUDGET,
         ));
         let slab_file = config
             .slab_directory_for(worker)

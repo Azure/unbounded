@@ -138,7 +138,7 @@ impl Coordinator {
     /// share `delivery`'s reactor; streams share the fill's driver queue.
     pub fn assemble(
         fill: Rc<Fill>,
-        index: Rc<crate::store::catalog::Index>,
+        index: Rc<crate::store::page_table::PageTable>,
         snapshots: std::sync::Arc<PublicationCell<Snapshot>>,
         availability: Rc<crate::control::Availability>,
         delivery: Rc<crate::http::Delivery>,

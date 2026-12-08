@@ -2504,7 +2504,7 @@ pub(super) use crate::worker::CryptoRuntime;
 pub(super) use racer_wire::control::CacheId;
 
 pub(super) use crate::security::PageCryptoEngine;
-pub(super) use crate::store::catalog::Index;
+pub(super) use crate::store::page_table::PageTable;
 pub(super) use crate::topology::Member;
 pub(super) use crate::topology::Membership;
 pub(super) use crate::topology::Placement;
@@ -2640,8 +2640,8 @@ impl Fixture {
             .publish_modes(env, vec![(self.context.object.cache.clone(), mode)]);
     }
 
-    pub(super) fn metadata_index(&self, env: &racer_io::Env, capacity: usize) -> Rc<Index> {
-        Rc::new(Index::new(
+    pub(super) fn metadata_index(&self, env: &racer_io::Env, capacity: usize) -> Rc<PageTable> {
+        Rc::new(PageTable::new(
             WorkerId(0),
             capacity,
             crate::control::for_caches(
@@ -2666,7 +2666,7 @@ impl Fixture {
         &self,
         origin: Rc<dyn Origin>,
         capacity: usize,
-        index: Rc<Index>,
+        index: Rc<PageTable>,
     ) -> super::super::metadata::MetadataService {
         use super::super::metadata::MetadataDependencies;
         use super::super::metadata::MetadataService;
@@ -2750,7 +2750,7 @@ impl Fixture {
         };
         snapshots.apply(publication).unwrap();
         let owners = fill.dependencies.metadata_owner.clone();
-        let index = Rc::new(Index::new(
+        let index = Rc::new(PageTable::new(
             WorkerId(0),
             settings.metadata,
             availability.clone(),
@@ -2861,7 +2861,7 @@ fn fixture_with_flight_clock(
     let buffers = BufferPool::new(admission.clone());
     let memory = Rc::new(MemoryCache::new(buffers.clone(), availability.clone()));
     let reactor = Rc::new(Reactor::new(admission.clone(), env));
-    let index = Rc::new(Index::new(
+    let index = Rc::new(PageTable::new(
         worker,
         16,
         availability.clone(),
@@ -2890,7 +2890,7 @@ fn fixture_with_flight_clock(
         .expect("read fixture filesystem supports direct slab alignment");
     let metrics = Metrics::default();
     // Building the eviction clock binds hold accounting to the segments.
-    let _ = crate::store::catalog::SegmentClock::new(index.clone(), segments.clone(), 1);
+    let _ = crate::store::page_table::SegmentClock::new(index.clone(), segments.clone(), 1);
     let disk = Rc::new(
         StoreReader::new(
             index.clone(),

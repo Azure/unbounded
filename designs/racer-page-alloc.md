@@ -9,10 +9,10 @@
 2. A table of fixed-size segments in a preallocated cache file, with leases that stop reuse while I/O still points at a segment.
 3. Async read and write of that storage through the `racer-io` reactor.
 
-The crate stores bytes and payload-agnostic index state. It does not know
-record headers, encryption, checksums, or object versions. Pages are known only
-as caller-interned `PageSlot` numbers in `disk_index::DiskIndex`; the caller
-maps its page identities to slots and owns every per-page payload field.
+The crate stores bytes and segment state. It does not know pages, record
+headers, encryption, checksums, or object versions. The racer store's page
+table maps pages to record locations, counts per-cache bytes, and runs the
+segment clock that decides which segments to evict.
 
 ## Goals and non-goals
 

@@ -405,8 +405,8 @@ mod tests {
     //! Slot sequencing and per-worker recovery compatibility.
 
     use super::*;
-    use crate::store::catalog::IndexSnapshot;
     use crate::store::checkpoint::CHECKPOINT_VERSION;
+    use crate::store::page_table::IndexSnapshot;
     use page_alloc::Alignment;
     use page_alloc::Segments;
 
@@ -625,9 +625,9 @@ mod tests {
     {
         use crate::model::VersionMetadata;
         use crate::model::*;
-        use crate::store::catalog::IndexedPage;
-        use crate::store::catalog::RecordLocation;
         use crate::store::checkpoint;
+        use crate::store::page_table::IndexedPage;
+        use crate::store::page_table::RecordLocation;
         let env = racer_io::Env::host();
         let node = NodeState::new(vec![WorkerId(0)], 16, racer_io::WorkerCtx::host()).unwrap();
         let keys = crate::test_support::security::keys(&env);
@@ -740,7 +740,7 @@ mod tests {
         .unwrap();
         assert!(keyless.shards[0].index.entries.is_empty());
         assert!(keyless.shards[0].index.metadata.is_empty());
-        let index = Rc::new(Index::new(
+        let index = Rc::new(PageTable::new(
             WorkerId(0),
             16,
             crate::test_support::availability(&env),
@@ -770,9 +770,9 @@ mod tests {
     fn foreign_cluster_cut_with_matching_cache_and_key_id_is_skipped() {
         use crate::model::VersionMetadata;
         use crate::model::*;
-        use crate::store::catalog::IndexedPage;
-        use crate::store::catalog::RecordLocation;
         use crate::store::checkpoint;
+        use crate::store::page_table::IndexedPage;
+        use crate::store::page_table::RecordLocation;
         let env = racer_io::Env::host();
         let node = NodeState::new(vec![WorkerId(0)], 16, racer_io::WorkerCtx::host()).unwrap();
         let keys = crate::test_support::security::keys(&env);
@@ -894,7 +894,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(chosen.sequence, 1);
-        let live = Index::new(
+        let live = PageTable::new(
             WorkerId(0),
             1,
             crate::test_support::availability(&env),

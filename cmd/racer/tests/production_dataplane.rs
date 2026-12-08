@@ -51,8 +51,8 @@ use racer::security::PageCryptoEngine;
 
 use racer::store::StoreReader;
 use racer::store::StoreWriter;
-use racer::store::catalog::Index;
-use racer::store::catalog::SegmentClock;
+use racer::store::page_table::PageTable;
+use racer::store::page_table::SegmentClock;
 use racer::topology::LinkHealth;
 
 use racer::topology::Paths;
@@ -885,8 +885,8 @@ fn open_fixture_storage(
     admission: &Rc<racer::admission::Quotas>,
     buffers: BufferPool,
     availability: Rc<racer::control::Availability>,
-) -> (Rc<Index>, Rc<StoreReader>, Rc<StoreWriter>) {
-    let index = Rc::new(Index::new(
+) -> (Rc<PageTable>, Rc<StoreReader>, Rc<StoreWriter>) {
+    let index = Rc::new(PageTable::new(
         worker,
         entries,
         availability.clone(),

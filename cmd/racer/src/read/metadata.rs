@@ -25,7 +25,7 @@ use crate::peer::protocol::PeerResponse;
 use crate::runtime::RequestScope;
 use crate::security::CredentialCrypto;
 use crate::security::OriginContext;
-use crate::store::catalog::Index;
+use crate::store::page_table::PageTable;
 use racer_core::read::cohort::WakeTarget;
 use racer_core::read::cohort::{CohortKey, Member, MetadataCohort, Started, Step};
 use std::cell::{Cell, RefCell};
@@ -278,7 +278,7 @@ fn caller_budget_failure(error: Error, budget: &AcquisitionBudget) -> bool {
 /// Storage and page-owner handoff used by metadata refreshes.
 #[derive(Clone)]
 pub struct MetadataDependencies {
-    pub index: Rc<Index>,
+    pub index: Rc<PageTable>,
 
     pub fill: Rc<super::fill::Fill>,
 
@@ -323,7 +323,7 @@ impl MetadataService {
 
     /// The catalog this service publishes into.
     #[cfg(test)]
-    pub(crate) fn catalog(&self) -> &Rc<Index> {
+    pub(crate) fn catalog(&self) -> &Rc<PageTable> {
         &self.storage.index
     }
 
@@ -1140,7 +1140,7 @@ pub(crate) mod tests {
             mono + Duration::from_secs(4)
         ));
         assert_eq!(clock.inner.epoch(), 2);
-        let index = Index::new(
+        let index = PageTable::new(
             WorkerId(0),
             4,
             crate::test_support::availability(&env),
