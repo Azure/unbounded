@@ -382,7 +382,7 @@ impl Harness {
             .take()
             .unwrap();
         listener_scope.cancel().unwrap();
-        self.nodes[index].workers[0].app.peer_task.take();
+        self.nodes[index].workers[0].app.tasks.peer.take();
         let endpoint = crate::http::Endpoint::Peer(address.to_string());
         for node in &self.nodes {
             node.workers[0].app.http.invalidate(&endpoint);
@@ -398,7 +398,7 @@ impl Harness {
         let listener_scope = scope(&env.ctx.clock, Duration::from_secs(365 * 24 * 3600)).unwrap();
         let peer_scope = listener_scope.clone();
         node.workers[0].app.listener_scope = Some(listener_scope);
-        node.workers[0].app.peer_task =
+        node.workers[0].app.tasks.peer =
             Some(Box::pin(
                 async move { peers.listen(address, &peer_scope).await },
             ));
@@ -537,7 +537,7 @@ impl Harness {
         self.tick();
         for node in &mut self.nodes {
             node.workers[0].app.control = None;
-            node.workers[0].app.control_task.take();
+            node.workers[0].app.tasks.control.task.take();
         }
         self.coverage.action("key-retirement");
     }

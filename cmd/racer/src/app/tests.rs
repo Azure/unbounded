@@ -1286,11 +1286,11 @@ fn application_budget_poll_preserves_cooperative_and_completion_wakes() {
     let waker = std::task::Waker::from(count.clone());
     let mut cx = Context::from_waker(&waker);
     let (send, receive) = futures::channel::oneshot::channel::<()>();
-    worker.peer_task = Some(Box::pin(async move {
+    worker.tasks.peer = Some(Box::pin(async move {
         receive.await.map_err(|_| Error::Unavailable)
     }));
     let mut yielded = false;
-    worker.writer_task = Some(Box::pin(std::future::poll_fn(move |cx| {
+    worker.tasks.writer = Some(Box::pin(std::future::poll_fn(move |cx| {
         if yielded {
             Poll::Ready(Ok(()))
         } else {
@@ -1314,8 +1314,8 @@ fn application_budget_poll_preserves_cooperative_and_completion_wakes() {
         "registered completion wakes driver across threads"
     );
     worker.poll_budgeted(&mut cx, 1).unwrap();
-    assert!(worker.peer_task.is_none());
-    assert!(worker.writer_task.is_none());
+    assert!(worker.tasks.peer.is_none());
+    assert!(worker.tasks.writer.is_none());
 }
 
 #[test]
@@ -1666,7 +1666,7 @@ fn snapshot_refresh_retries_canceled_publication_and_applies_skipped_removal() {
         .unwrap();
     worker.refresh_snapshot(&current_scope).unwrap();
     assert_eq!(worker.caches, vec![original.clone()]);
-    assert!(worker.peer_task.is_none());
+    assert!(worker.tasks.peer.is_none());
     assert!(worker.prepared_listeners.borrow().is_none());
     let (_, _, roots) = crate::test_support::security::issued();
     worker
@@ -1729,7 +1729,7 @@ fn snapshot_refresh_retries_canceled_publication_and_applies_skipped_removal() {
     worker.refresh_snapshot(&canceled).unwrap();
     assert!(worker.memory.ciphertext(&page_id).unwrap().is_none());
     assert!(index.snapshot_metadata().is_empty());
-    assert!(worker.peer_task.is_none());
+    assert!(worker.tasks.peer.is_none());
     assert!(worker.prepared_listeners.borrow().is_none());
 }
 
@@ -1804,7 +1804,7 @@ fn two_worker_removal_preserves_late_driver_and_blocks_late_memory_and_disk_fill
     );
     assert!(first.memory.get(late0.plaintext.page()).unwrap().is_some());
     // Avoid a real control poll here: drive the exact stage/acceptance handoff.
-    first.control_task = Some(Box::pin(std::future::pending()));
+    first.tasks.control.task = Some(Box::pin(std::future::pending()));
     for _ in 0..8 {
         first.poll_cache_preparation(&mut cx).unwrap();
         second.poll_cache_preparation(&mut cx).unwrap();
@@ -1859,7 +1859,7 @@ fn two_worker_removal_preserves_late_driver_and_blocks_late_memory_and_disk_fill
             Err(Error::MissingKey)
         ));
     }
-    assert!(second.peer_task.is_none());
+    assert!(second.tasks.peer.is_none());
     // UID reuse is staged normally and consumes no cumulative tombstones.
     assert!(matches!(
         adapter.stage(&[definition()]),
@@ -1870,9 +1870,9 @@ fn two_worker_removal_preserves_late_driver_and_blocks_late_memory_and_disk_fill
         (&mut second, &rt1, &mut crypto1),
     ] {
         app.stop_admission().unwrap();
-        app.peer_task.take();
+        app.tasks.peer.take();
         app.diagnostics.take();
-        app.control_task.take();
+        app.tasks.control.task.take();
         drive(runtime, engine, runtime.reactor.drain()).unwrap();
     }
 }
@@ -1902,7 +1902,7 @@ fn two_workers_start_from_real_control_and_checkpoint_one_complete_cut() {
                 ready.wait();
                 assert!(node.observations.health.ready(&env));
                 assert_eq!(app.telemetry.metrics.count(Event::MemoryHit), 3);
-                assert_eq!(app.peer_task.is_some(), id == 0);
+                assert_eq!(app.tasks.peer.is_some(), id == 0);
                 ready.wait();
                 stop_worker(&mut app, &runtime, &mut engine);
             });
@@ -1994,7 +1994,7 @@ fn cache_removal_installs_while_renewal_and_next_publication_poll_are_held() {
         worker.start(&scope(&racer_io::Clock::host(), Duration::from_secs(15)).unwrap()),
     )
     .unwrap();
-    worker.control_task.take();
+    worker.tasks.control.task.take();
     let control = worker.control.clone().unwrap();
     assert!(
         control
@@ -2101,7 +2101,7 @@ fn cache_removal_during_retry_after(env: &racer_io::Env, delay_renewal_entry: bo
         worker.start(&scope(&racer_io::Clock::host(), Duration::from_secs(15)).unwrap()),
     )
     .unwrap();
-    worker.control_task.take();
+    worker.tasks.control.task.take();
     let control = worker.control.clone().unwrap();
     assert!(
         control
@@ -2227,8 +2227,8 @@ fn same_node_renewal_backs_off_expires_closed_and_recovers() {
             clock.advance(next.saturating_duration_since(env.ctx.now()));
         }
         let request_scope = scope(&env.ctx.clock, Duration::from_secs(40)).unwrap();
-        assert!(worker.control_task.is_none());
-        worker.control_task = Some(Box::pin(async move {
+        assert!(worker.tasks.control.task.is_none());
+        worker.tasks.control.task = Some(Box::pin(async move {
             let result = control.progress(&request_scope).await;
             completed.set(true);
             result.map(|_| ())
@@ -2239,7 +2239,7 @@ fn same_node_renewal_backs_off_expires_closed_and_recovers() {
             Box::pin(std::future::poll_fn(|cx| {
                 worker.poll_control(cx)?;
                 if done.get() {
-                    worker.control_task.take();
+                    worker.tasks.control.task.take();
                     Poll::Ready(Ok(()))
                 } else {
                     Poll::Pending
@@ -2590,7 +2590,7 @@ fn removal_publication_finishes_locally_after_controller_disappears() {
             .peer_endpoint,
         "127.0.0.1:7555"
     );
-    assert!(worker.peer_task.is_some() && worker.diagnostics.is_some());
+    assert!(worker.tasks.peer.is_some() && worker.diagnostics.is_some());
     assert!(worker.listener_scope.as_ref().unwrap().check().is_ok());
     assert_eq!(
         worker
@@ -3116,7 +3116,7 @@ fn blocked_publication_is_superseded_while_projection_rotates() {
     // Drive control without polling worker preparation. The real rendezvous must
     // keep publications pending until the worker prepares their resources.
     // This test drives key delivery explicitly below rather than the worker task.
-    worker.keyring_task.take();
+    worker.tasks.keyring.task.take();
     *fixture.publication.lock().unwrap() = Some(publication(&config, 2, vec![definition()]));
     drive(
         &runtime,
@@ -3212,7 +3212,7 @@ fn network_keyring_bootstrap_rotation_recovery_and_failure_retention() {
         worker.start(&scope(&racer_io::Clock::host(), Duration::from_secs(15)).unwrap()),
     )
     .unwrap();
-    worker.keyring_task.take();
+    worker.tasks.keyring.task.take();
     let control = worker.control.clone().unwrap();
     let cache = fixture.bundle.lock().unwrap().cache_keys[0]
         .key
@@ -3550,7 +3550,7 @@ fn real_control_bootstrap_recovery_publication_readiness_and_shutdown() {
         "historical checkpoints remain disposable cache"
     );
     assert_eq!(runtime.crypto.outstanding(), 1);
-    assert!(worker.peer_task.is_some());
+    assert!(worker.tasks.peer.is_some());
     assert!(worker.diagnostics.is_some());
     crate::test_support::security::assert_page_key(
         &lease,
@@ -3587,7 +3587,7 @@ fn real_control_bootstrap_recovery_publication_readiness_and_shutdown() {
                 64,
             )
             .unwrap();
-        assert!(worker.peer_task.is_some());
+        assert!(worker.tasks.peer.is_some());
         assert!(worker.diagnostics.is_some());
     }
     assert!(

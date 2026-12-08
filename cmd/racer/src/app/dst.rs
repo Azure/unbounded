@@ -805,8 +805,8 @@ impl Node {
             if worker.app.control.is_some() {
                 // This harness supplies accepted publications and keys directly.
                 // Keep listener-owner semantics without starting either live feed.
-                worker.app.control_task = Some(Box::pin(std::future::pending()));
-                worker.app.keyring_task = Some(Box::pin(std::future::pending()));
+                worker.app.tasks.control.task = Some(Box::pin(std::future::pending()));
+                worker.app.tasks.keyring.task = Some(Box::pin(std::future::pending()));
             }
             let _local = worker
                 .app
@@ -1165,7 +1165,7 @@ impl Harness {
         let listener_scope = scope(&env.ctx.clock, Duration::from_secs(365 * 24 * 3600)).unwrap();
         let peer_scope = listener_scope.clone();
         app.listener_scope = Some(listener_scope);
-        app.peer_task = Some(Box::pin(
+        app.tasks.peer = Some(Box::pin(
             async move { peers.listen(address, &peer_scope).await },
         ));
     }
@@ -1394,7 +1394,7 @@ impl Harness {
             );
             if self.nodes.iter().flat_map(|n| &n.workers).all(|n| {
                 n.app.store.writer.is_idle()
-                    && n.app.writer_task.is_none()
+                    && n.app.tasks.writer.is_none()
                     && n.app.clients.active_connections() == 0
                     && n.runtime.crypto.outstanding() == 0
                     && n.app.drivers.pending() == 0

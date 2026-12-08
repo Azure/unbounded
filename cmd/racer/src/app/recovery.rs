@@ -153,8 +153,8 @@ impl WorkerApplication {
     pub(super) async fn checkpoint(&mut self, deadline: &RequestScope) -> Result<()> {
         // Drain stopped starting periodic images. An image still being taken
         // is dropped; a write in flight finishes first so slots stay ordered.
-        self.checkpoint_snapshot = None;
-        if let Some(task) = self.checkpoint_task.take()
+        self.tasks.checkpoint_snapshot = None;
+        if let Some(task) = self.tasks.checkpoint.take()
             && let Ok(outcome) = task.await
         {
             self.checkpoint_slots.settled(outcome)?;
@@ -178,10 +178,10 @@ impl WorkerApplication {
         if !self.started {
             return Ok(());
         }
-        if let Some(task) = self.checkpoint_task.as_mut()
+        if let Some(task) = self.tasks.checkpoint.as_mut()
             && let Poll::Ready(result) = task.as_mut().poll(cx)
         {
-            self.checkpoint_task = None;
+            self.tasks.checkpoint = None;
             match result {
                 Ok(outcome) => self.checkpoint_slots.settled(outcome)?,
                 Err(error) => eprintln!(
@@ -190,17 +190,17 @@ impl WorkerApplication {
                 ),
             }
         }
-        if let Some(snapshot) = self.checkpoint_snapshot.as_mut() {
+        if let Some(snapshot) = self.tasks.checkpoint_snapshot.as_mut() {
             let Poll::Ready(result) = snapshot.as_mut().poll(cx) else {
                 return Ok(());
             };
-            self.checkpoint_snapshot = None;
+            self.tasks.checkpoint_snapshot = None;
             let generation = self.checkpoint_slots.pending_generation.take();
             match (result, generation) {
                 (Ok(shard), Some(generation)) => {
                     let scope = scope(&self.ctx().clock, self.timeout)?;
                     match self.publish_image(shard, generation, scope, true) {
-                        Ok(task) => self.checkpoint_task = Some(task),
+                        Ok(task) => self.tasks.checkpoint = Some(task),
                         Err(error) => eprintln!(
                             "racer: worker={} stage=checkpoint error={error:?}",
                             self.worker.0
@@ -215,7 +215,7 @@ impl WorkerApplication {
             }
             return Ok(());
         }
-        if self.stopping || self.checkpoint_task.is_some() {
+        if self.stopping || self.tasks.checkpoint.is_some() {
             return Ok(());
         }
         let now = self.ctx().now();
@@ -232,7 +232,7 @@ impl WorkerApplication {
             return Ok(());
         }
         self.checkpoint_slots.pending_generation = Some(generation);
-        self.checkpoint_snapshot = Some(
+        self.tasks.checkpoint_snapshot = Some(
             self.store
                 .checkpoint
                 .snapshot_incremental(self.image_budget() / 4),

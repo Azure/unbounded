@@ -1094,20 +1094,7 @@ pub struct WorkerApplication {
 
     endpoint: Option<WorkerEndpoint>,
 
-    control_task: Option<Operation<'static, ()>>,
-
-    keyring_task: Option<Operation<'static, ()>>,
-
-    keyring_scope: Option<RequestScope>,
-
-    peer_task: Option<Operation<'static, ()>>,
-
-    writer_task: Option<Operation<'static, ()>>,
-
-    /// Successful I/O returns its reserved slot instead of toggling state blindly.
-    checkpoint_task: Option<Operation<'static, recovery::PeriodicOutcome>>,
-
-    checkpoint_snapshot: Option<Operation<'static, ShardImage>>,
+    tasks: Tasks,
 
     checkpoint_slots: recovery::CheckpointSlots,
 
@@ -1150,11 +1137,92 @@ pub struct WorkerApplication {
     /// This node.
     local: NodeId,
 
-    cache_prepare_task: Option<Operation<'static, ()>>,
-
     cache_preparing_generation: u64,
+}
 
-    control_scope: Option<RequestScope>,
+/// A restartable background turn: at most one running operation and the
+/// scope it was started under.
+#[derive(Default)]
+struct Turn {
+    task: Option<Operation<'static, ()>>,
+
+    scope: Option<RequestScope>,
+}
+
+impl Turn {
+    /// Poll the running operation. A finished turn's transient error is
+    /// dropped so the next restart retries; any other error is returned.
+    fn poll(&mut self, cx: &mut Context<'_>) -> Result<()> {
+        if let Some(result) = poll_task(&mut self.task, cx)
+            && !result.is_err_and(transient)
+        {
+            result?;
+        }
+        Ok(())
+    }
+
+    /// Start a turn under a fresh `scope` unless one is running.
+    fn restart(
+        &mut self,
+        scope: impl FnOnce() -> Result<RequestScope>,
+        start: impl FnOnce(RequestScope) -> Operation<'static, ()>,
+    ) -> Result<()> {
+        if self.task.is_none() {
+            let scope = scope()?;
+            self.scope = Some(scope.clone());
+            self.task = Some(start(scope));
+        }
+        Ok(())
+    }
+
+    /// Drop the running operation without canceling its scope.
+    fn abandon(&mut self) {
+        self.task.take();
+    }
+
+    /// Cancel the running turn's scope, then drop the operation.
+    fn stop(&mut self) -> Result<()> {
+        if let Some(scope) = self.scope.take() {
+            scope.cancel()?;
+        }
+        self.task.take();
+        Ok(())
+    }
+}
+
+/// A worker's supervised background tasks. Each is polled and restarted by
+/// the service that owns it.
+#[derive(Default)]
+struct Tasks {
+    /// Control publication and renewal turns (control worker only).
+    control: Turn,
+
+    /// Key delivery turns (control worker only).
+    keyring: Turn,
+
+    /// The peer listener (control worker only).
+    peer: Option<Operation<'static, ()>>,
+
+    /// One pipelined store writer pass.
+    writer: Option<Operation<'static, ()>>,
+
+    /// Successful I/O returns its reserved slot instead of toggling state blindly.
+    checkpoint: Option<Operation<'static, recovery::PeriodicOutcome>>,
+
+    checkpoint_snapshot: Option<Operation<'static, ShardImage>>,
+
+    /// Client listener preparation for the pending cache rollout.
+    cache_prepare: Option<Operation<'static, ()>>,
+}
+
+impl Tasks {
+    /// No listener, write, or checkpoint task is left to drain.
+    fn drained(&self) -> bool {
+        self.peer.is_none()
+            && self.writer.is_none()
+            && self.checkpoint.is_none()
+            && self.checkpoint_snapshot.is_none()
+    }
 }
 
 /// Spacing of ciphertext holder samples; each walks the memory cache and
@@ -1528,13 +1596,7 @@ impl WorkerApplication {
             directory: directory.clone(),
             node,
             endpoint: None,
-            control_task: None,
-            keyring_task: None,
-            keyring_scope: None,
-            peer_task: None,
-            writer_task: None,
-            checkpoint_task: None,
-            checkpoint_snapshot: None,
+            tasks: Tasks::default(),
             checkpoint_slots: Default::default(),
             checkpoint_budget: config
                 .checkpoint_bytes
@@ -1557,9 +1619,7 @@ impl WorkerApplication {
             prepared_listeners: Rc::new(std::cell::RefCell::new(None)),
             served_caches: Rc::new(RefCell::new(None)),
             local: config.node.clone(),
-            cache_prepare_task: None,
             cache_preparing_generation: 0,
-            control_scope: None,
             next_health: started,
             next_holder_sample: started,
             pressure: WorkerPressure::new(
@@ -2171,7 +2231,7 @@ impl WorkerApplication {
         if let Some(links) = &self.links {
             links.poll(cx);
         }
-        if let Some(result) = poll_task(&mut self.peer_task, cx) {
+        if let Some(result) = poll_task(&mut self.tasks.peer, cx) {
             listener_completion(result, self.stopping, self.worker, "peer-listener")?;
         }
         Ok(())
@@ -2181,7 +2241,7 @@ impl WorkerApplication {
     fn poll_writer(&mut self, cx: &mut Context<'_>) -> Result<()> {
         // `Error::FlightFull` is not listed: it comes only from peer responses,
         // which the store writer never issues.
-        if let Some(result) = poll_task(&mut self.writer_task, cx)
+        if let Some(result) = poll_task(&mut self.tasks.writer, cx)
             && !matches!(
                 result,
                 Err(Error::Io
@@ -2195,13 +2255,13 @@ impl WorkerApplication {
         {
             result?;
         }
-        if self.writer_task.is_none()
+        if self.tasks.writer.is_none()
             && self.store.writer.can_start_progress()
             && self.store.writer.pending_count() != 0
         {
             let writer = self.store.writer.clone();
             let write_scope = scope(&self.ctx().clock, self.timeout)?;
-            self.writer_task = Some(Box::pin(async move {
+            self.tasks.writer = Some(Box::pin(async move {
                 writer
                     .progress_pipelined(
                         crate::store::WRITER_WINDOW,
@@ -2220,41 +2280,33 @@ impl WorkerApplication {
         // Raw filesystem errno and uncertain publication outcomes are not blanket
         // retries: the owner must reconcile namespace state before another mutation.
         self.poll_keyring(cx)?;
-        if let Some(result) = poll_task(&mut self.control_task, cx)
-            && !result.is_err_and(transient)
-        {
-            result?;
-        }
-        if self.control_task.is_none()
-            && let Some(control) = &self.control
-        {
+        self.tasks.control.poll(cx)?;
+        if let Some(control) = &self.control {
             let control = control.clone();
-            let turn = scope(
-                &self.ctx().clock,
-                racer_wire::control::POLL_WAIT + Duration::from_secs(10),
+            let clock = self.ctx().clock.clone();
+            self.tasks.control.restart(
+                || {
+                    scope(
+                        &clock,
+                        racer_wire::control::POLL_WAIT + Duration::from_secs(10),
+                    )
+                },
+                |turn| Box::pin(async move { control.progress(&turn).await }),
             )?;
-            self.control_scope = Some(turn.clone());
-            self.control_task = Some(Box::pin(async move { control.progress(&turn).await }));
         }
         Ok(())
     }
 
     /// Keep one scoped keyring turn active and preserve nontransient failures.
     fn poll_keyring(&mut self, cx: &mut Context<'_>) -> Result<()> {
-        if let Some(result) = poll_task(&mut self.keyring_task, cx)
-            && !result.is_err_and(transient)
-        {
-            result?;
-        }
-        if self.keyring_task.is_none()
-            && let Some(control) = &self.control
-        {
+        self.tasks.keyring.poll(cx)?;
+        if let Some(control) = &self.control {
             let control = control.clone();
-            let turn = scope(&self.ctx().clock, Duration::from_secs(80))?;
-            self.keyring_scope = Some(turn.clone());
-            self.keyring_task = Some(Box::pin(
-                async move { control.keyring_progress(&turn).await },
-            ));
+            let clock = self.ctx().clock.clone();
+            self.tasks.keyring.restart(
+                || scope(&clock, Duration::from_secs(80)),
+                |turn| Box::pin(async move { control.keyring_progress(&turn).await }),
+            )?;
         }
         Ok(())
     }
@@ -2264,8 +2316,8 @@ impl WorkerApplication {
     /// so any I/O it starts is fenced.
     pub fn finish<'a>(&'a mut self, shutdown_scope: &'a RequestScope) -> Operation<'a, ()> {
         Box::pin(async move {
-            self.control_task.take();
-            self.keyring_task.take();
+            self.tasks.control.abandon();
+            self.tasks.keyring.abandon();
             if let Some(control) = &self.control {
                 control.shutdown(shutdown_scope).await?;
             }
@@ -2401,7 +2453,7 @@ impl crate::lifecycle::Service for WorkerApplication {
         if let Some(scope) = &self.task_scope {
             scope.cancel()?;
         }
-        self.cache_prepare_task.take();
+        self.tasks.cache_prepare.take();
         self.prepared_listeners.borrow_mut().take();
         let now = self.node.clock.now();
         if self.telemetry.health.state_at(now)? != crate::telemetry::State::Stopped {
@@ -2419,11 +2471,8 @@ impl crate::lifecycle::Service for WorkerApplication {
         if let Some(control) = &self.control {
             control.stop();
         }
-        self.control_task.take();
-        if let Some(scope) = self.keyring_scope.take() {
-            scope.cancel()?;
-        }
-        self.keyring_task.take();
+        self.tasks.control.abandon();
+        self.tasks.keyring.stop()?;
         Ok(())
     }
 
@@ -2487,11 +2536,8 @@ impl WorkerApplication {
                         .endpoint
                         .as_ref()
                         .is_none_or(WorkerEndpoint::is_drained)
-                    && self.peer_task.is_none()
+                    && self.tasks.drained()
                     && self.ingress_peers.is_empty()
-                    && self.writer_task.is_none()
-                    && self.checkpoint_task.is_none()
-                    && self.checkpoint_snapshot.is_none()
                     && self.store.writer.is_idle()
                 {
                     Poll::Ready(())
@@ -2673,7 +2719,7 @@ impl WorkerApplication {
         let generation = proposal.generation;
         let definitions = proposal.value;
         if self.cache_preparing_generation != generation {
-            self.cache_prepare_task.take();
+            self.tasks.cache_prepare.take();
             self.prepared_listeners.borrow_mut().take();
             self.cache_preparing_generation = generation;
         }
@@ -2690,7 +2736,7 @@ impl WorkerApplication {
             return Ok(());
         }
         if self.control.is_some() && self.prepared_listeners.borrow().is_none() {
-            if self.cache_prepare_task.is_none() {
+            if self.tasks.cache_prepare.is_none() {
                 let clients = self.clients.clone();
                 let prepared = self.prepared_listeners.clone();
                 let startup = scope(&self.ctx().clock, self.timeout)?;
@@ -2700,12 +2746,12 @@ impl WorkerApplication {
                     .borrow()
                     .clone()
                     .unwrap_or_else(|| definitions.clone());
-                self.cache_prepare_task = Some(Box::pin(async move {
+                self.tasks.cache_prepare = Some(Box::pin(async move {
                     *prepared.borrow_mut() = Some(clients.prepare(&served, &startup).await?);
                     Ok(())
                 }));
             }
-            if let Some(result) = poll_task(&mut self.cache_prepare_task, cx) {
+            if let Some(result) = poll_task(&mut self.tasks.cache_prepare, cx) {
                 match result {
                     Ok(()) => (),
                     Err(error) if transient(error) => (),
@@ -2917,7 +2963,7 @@ impl WorkerApplication {
                 storage_usable: self.store.writer.slabs().alignment().is_ok(),
                 listeners_usable: self.started
                     && (self.control.is_none()
-                        || self.peer_task.is_some() && self.diagnostics.is_some()),
+                        || self.tasks.peer.is_some() && self.diagnostics.is_some()),
                 membership_usable: self.membership_usable(snapshot.as_deref()),
                 admission_usable: !self.runtime.admission.is_stopped() && !self.stopping,
                 credentials_valid_until: credentials,
@@ -3082,14 +3128,14 @@ impl WorkerApplication {
             let peers = self.peers.clone();
             let peer_scope = listener_scope.clone();
             let address = self.peer_address;
-            self.peer_task = Some(Box::pin(
+            self.tasks.peer = Some(Box::pin(
                 async move { peers.listen(address, &peer_scope).await },
             ));
             self.listener_scope = Some(listener_scope);
             // The first poll actually binds the socket. A failed bind is a
             // startup error, never a successful readiness transition.
             if let Some(result) =
-                std::future::poll_fn(|cx| Poll::Ready(poll_task(&mut self.peer_task, cx))).await
+                std::future::poll_fn(|cx| Poll::Ready(poll_task(&mut self.tasks.peer, cx))).await
             {
                 result?;
                 return Err(Error::Unavailable);
@@ -3725,6 +3771,68 @@ mod lifecycle_policy_tests {
         for (output, expected) in outputs.iter().zip(expected) {
             assert_eq!(output, expected);
         }
+    }
+
+    /// A finished turn's transient error is absorbed and the next restart
+    /// starts a fresh turn; any other error is returned.
+    #[test]
+    fn turn_absorbs_transient_errors_and_restarts_only_when_idle() {
+        let clock = racer_io::Clock::host();
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        let mut turn = Turn::default();
+        let mut starts = 0;
+        for _ in 0..2 {
+            turn.restart(
+                || scope(&clock, Duration::from_secs(1)),
+                |_| {
+                    starts += 1;
+                    Box::pin(std::future::pending())
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(starts, 1, "a running turn is never replaced");
+        assert_eq!(turn.poll(&mut cx), Ok(()));
+        assert!(turn.task.is_some());
+
+        turn.task = Some(Box::pin(async { Err(Error::Unavailable) }));
+        assert_eq!(turn.poll(&mut cx), Ok(()));
+        assert!(turn.task.is_none());
+        turn.restart(
+            || scope(&clock, Duration::from_secs(1)),
+            |_| Box::pin(async { Err(Error::Unauthorized) }),
+        )
+        .unwrap();
+        assert_eq!(turn.poll(&mut cx), Err(Error::Unauthorized));
+        assert!(turn.task.is_none());
+
+        // A failed scope leaves the turn idle.
+        turn.restart(|| Err(Error::Internal), |_| unreachable!())
+            .unwrap_err();
+        assert!(turn.task.is_none());
+    }
+
+    /// `stop` cancels the running turn's scope; `abandon` only drops it.
+    #[test]
+    fn turn_stop_cancels_its_scope_and_abandon_does_not() {
+        let clock = racer_io::Clock::host();
+        let mut turn = Turn::default();
+        let mut started = None;
+        turn.restart(
+            || scope(&clock, Duration::from_secs(60)),
+            |scope| {
+                started = Some(scope);
+                Box::pin(std::future::pending())
+            },
+        )
+        .unwrap();
+        let started = started.unwrap();
+        turn.abandon();
+        assert!(turn.task.is_none());
+        assert_eq!(started.check(), Ok(()));
+        turn.stop().unwrap();
+        assert_eq!(started.check(), Err(Error::Canceled));
+        assert!(turn.scope.is_none());
     }
 
     /// Only cancellation and deadline expiry become successful shutdown outcomes.
