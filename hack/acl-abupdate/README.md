@@ -283,7 +283,7 @@ state directory, which `down` removes: other VMs sharing the cache may run on
 its base, so it's never replaced.
 
 How it works: the installer ISO streams the base image to the VM's disk, and an
-Ignition config on a volume labelled `ACLSEED` provisions SSH access on its
+Ignition config on a volume labeled `ACLSEED` provisions SSH access on its
 first boot. An update copies a later build's COSI into the VM and runs
 `trident update` with an image-only Host Configuration, which writes it to the
 inactive A/B slot, then boots that slot and commits it. The VM uses QEMU's user
@@ -387,7 +387,7 @@ hack/acl-abupdate/abupdate.py snapshot restore staged   # and finalize again
 | `test` | Same as `run all --from base --keep-going`. `--stop-on-failure` stops at the first failure. |
 
 A scenario that needs the VM in a particular state first runs steps to get it
-there, and those steps are labelled `setup`. With `--no-setup`, the scenario
+there, and those steps are labeled `setup`. With `--no-setup`, the scenario
 fails if the VM isn't already in that state. A scenario fails if any of its
 checks fails. It's skipped if the image can't run it, for example when its
 Trident has no `rollback` command.

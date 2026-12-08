@@ -14,7 +14,7 @@
     hack/acl-abupdate/abupdate.py down                   stop the VM and remove its state
 
 The flow is the one ACL's KVM images document: the installer ISO streams the base image to the VM's
-disk, an Ignition config on a volume labelled ACLSEED provisions SSH access on its first boot, and
+disk, an Ignition config on a volume labeled ACLSEED provisions SSH access on its first boot, and
 `trident update`, given an image-only Host Configuration, writes a later COSI to the inactive A/B
 slot. Only the download uses Azure. See README.md for the settings, commands, scenarios, and checks;
 scenarios.py defines the scenarios.
@@ -948,7 +948,7 @@ def make_iso(source: Path, iso: Path, label: str) -> None:
 
 
 def build_seed(directory: Path, public_key: str) -> Path:
-    """The configuration media the installed image waits for on its first boot: a volume labelled
+    """The configuration media the installed image waits for on its first boot: a volume labeled
     ACLSEED holding /ignition/config.ign."""
     source = directory / "seed"
     (source / "ignition").mkdir(parents=True, exist_ok=True)
@@ -1713,7 +1713,7 @@ def delete_snapshot(name: str) -> None:
 
 
 class Checks:
-    """Check results, labelled with their scopes: forward/A1, or pingpong/P2/A3."""
+    """Check results, labeled with their scopes: forward/A1, or pingpong/P2/A3."""
 
     def __init__(self) -> None:
         self.results: list[dict[str, str]] = []
@@ -2444,7 +2444,7 @@ def wait_for_install(timeout: float) -> None:
             waiting_since = time.monotonic()
             log(f"the installed image is waiting for its configuration media, the {SEED_LABEL} volume")
         if waiting_since is not None and time.monotonic() - waiting_since > 300:
-            raise StepError(f"the installed image waited five minutes for a volume labelled {SEED_LABEL}; see {SERIAL_LOG}")
+            raise StepError(f"the installed image waited five minutes for a volume labeled {SEED_LABEL}; see {SERIAL_LOG}")
         if boot_id():
             return
         now = time.monotonic()
