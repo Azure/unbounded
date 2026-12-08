@@ -3947,8 +3947,21 @@ fn assembly_applies_configured_client_request_timeout() {
             std::thread::yield_now();
         }
         assert_eq!(app.clients.active_connections(), 0);
+        // The close can also trail the connection count on a loaded host.
         let mut byte = [0];
-        assert_eq!(std::io::Read::read(&mut client, &mut byte).unwrap(), 0);
+        let read = loop {
+            match std::io::Read::read(&mut client, &mut byte) {
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        && std::time::Instant::now() < deadline =>
+                {
+                    runtime.reactor.poll_budgeted(64).unwrap();
+                    std::thread::yield_now();
+                }
+                result => break result.unwrap(),
+            }
+        };
+        assert_eq!(read, 0);
     }
 }
 
