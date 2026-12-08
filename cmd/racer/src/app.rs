@@ -464,42 +464,24 @@ impl Application {
         self.discovered_nics = crate::rdma::inventory();
         let mut plan = AffinityPlan::discover(&self.config)?;
         log_worker_plan("planned", &plan);
-        // Limits are stated per worker. Scale them to node-wide totals before
-        // sizing partitions them back out, so lane budgets stay constant as
-        // cores are added instead of shrinking until workers are shed. Then fit
-        // them to node memory and descriptors at the planned count; shedding
-        // workers afterwards only needs fewer descriptors.
         let memory = crate::sizing::MemoryFacts::read();
         let nofile_hard = crate::fd_limit::hard_limit()?;
         let config = Arc::get_mut(&mut self.config).ok_or(Error::Internal)?;
-        config.limits = crate::sizing::scale(&config.limits, plan.pairs.len())?;
-        let floors = worker_floors(&config.limits, plan.pairs.len() as u64);
-        crate::sizing::fit(
-            &mut config.limits,
-            plan.pairs.len(),
+        let sized = size_node(
+            &config.limits,
+            &mut plan,
             config.enable_rdma,
-            &floors,
-            crate::sizing::memory_cap(&memory),
+            config.io_workers.is_some(),
+            &memory,
             nofile_hard,
         )?;
-        self.limits = size_workers_policy(
-            &self.config.limits,
-            &mut plan,
-            self.config.enable_rdma,
-            self.config.io_workers.is_some(),
-        )?;
+        config.limits = sized.node;
+        self.limits = sized.worker;
+        let sizing = sized.summary;
         self.config.admission_history_per_worker(plan.pairs.len())?;
         // Every admitted connection is a descriptor; check before any opens.
         crate::fd_limit::ensure(&self.config.limits, plan.pairs.len())?;
         log_worker_plan("final", &plan);
-        let sizing = crate::sizing::Summary::new(
-            &self.config.limits,
-            plan.pairs.len(),
-            plan.crypto_groups().len(),
-            self.config.enable_rdma,
-            &memory,
-            nofile_hard,
-        );
         eprintln!("{}", sizing.log_line());
         let mut node = NodeState::with_peer_admission(
             plan.pairs.iter().map(|p| p.worker).collect(),
@@ -3251,6 +3233,57 @@ fn size_workers(node: &Limits, plan: &mut AffinityPlan, rdma: bool) -> Result<Li
     size_workers_policy(node, plan, rdma, false)
 }
 
+/// Startup sizing for one affinity plan.
+struct Sizing {
+    /// Node-wide limits after fitting to memory and descriptors.
+    node: Limits,
+    /// One worker's share of `node`.
+    worker: Limits,
+    summary: crate::sizing::Summary,
+}
+
+/// Scale per-worker `limits` to node totals for `plan`, fit them to node
+/// memory and descriptors, and partition them per worker, shedding workers
+/// from `plan` when a share cannot fund progress (never with `exact`).
+fn size_node(
+    limits: &Limits,
+    plan: &mut AffinityPlan,
+    rdma: bool,
+    exact: bool,
+    memory: &crate::sizing::MemoryFacts,
+    nofile_hard: u64,
+) -> Result<Sizing> {
+    // Limits are stated per worker. Scale them to node-wide totals before
+    // sizing partitions them back out, so lane budgets stay constant as
+    // cores are added instead of shrinking until workers are shed. Then fit
+    // them to node memory and descriptors at the planned count; shedding
+    // workers afterwards only needs fewer descriptors.
+    let mut node = crate::sizing::scale(limits, plan.pairs.len())?;
+    let floors = worker_floors(&node, plan.pairs.len() as u64);
+    crate::sizing::fit(
+        &mut node,
+        plan.pairs.len(),
+        rdma,
+        &floors,
+        crate::sizing::memory_cap(memory),
+        nofile_hard,
+    )?;
+    let worker = size_workers_policy(&node, plan, rdma, exact)?;
+    let summary = crate::sizing::Summary::new(
+        &node,
+        plan.pairs.len(),
+        plan.crypto_groups().len(),
+        rdma,
+        memory,
+        nofile_hard,
+    );
+    Ok(Sizing {
+        node,
+        worker,
+        summary,
+    })
+}
+
 fn size_workers_policy(
     node: &Limits,
     plan: &mut AffinityPlan,
@@ -3615,6 +3648,96 @@ mod lifecycle_policy_tests {
             )
         };
         assert_eq!(make(10), make(20));
+    }
+
+    /// Pins startup sizing for representative node shapes.
+    #[test]
+    fn sizing_outputs_are_pinned_for_representative_nodes() {
+        const GIB: u64 = 1 << 30;
+        let shape = |workers: usize, rdma: bool, memory, nofile_hard| {
+            let config = Config::from_lookup(|name| {
+                Ok(match name {
+                    "RACER_CLUSTER_ID" => Some("00000000-0000-4000-8000-000000000001".into()),
+                    "RACER_CONTROL_ENDPOINT" => Some("https://control.example".into()),
+                    "RACER_ENABLE_RDMA" => Some(rdma.to_string()),
+                    _ => None,
+                })
+            })
+            .unwrap();
+            let cpu = |cpu| crate::affinity::CpuLocation {
+                cpu,
+                package: 0,
+                core: cpu,
+                numa_node: Some(0),
+            };
+            let mut plan = AffinityPlan {
+                max_threads: 2 * workers + 1,
+                pairs: (0..workers)
+                    .map(|id| crate::worker::WorkerPair {
+                        worker: WorkerId(id as u16),
+                        io: cpu(id),
+                        crypto: cpu(workers + id),
+                        nic: None,
+                    })
+                    .collect(),
+                owner_cpu: None,
+            };
+            let sized =
+                size_node(&config.limits, &mut plan, rdma, false, &memory, nofile_hard).unwrap();
+            format!(
+                "workers={} node={:?}\nworker={:?}\n{}",
+                plan.pairs.len(),
+                sized.node,
+                sized.worker,
+                sized.summary.log_line()
+            )
+        };
+        let unknown = crate::sizing::MemoryFacts::default();
+        let cgroup = |bytes| crate::sizing::MemoryFacts {
+            cgroup_limit: Some(bytes),
+            mem_total: Some(512 * GIB),
+        };
+        let host = |bytes| crate::sizing::MemoryFacts {
+            cgroup_limit: None,
+            mem_total: Some(bytes),
+        };
+        let outputs = [
+            shape(2, false, unknown, 1 << 20),
+            shape(4, false, cgroup(8 * GIB), 1 << 20),
+            shape(16, false, host(64 * GIB), 4096),
+            shape(8, true, cgroup(64 * GIB), 65536),
+            shape(32, true, cgroup(4 * GIB), 8192),
+        ];
+        let expected = [
+            concat!(
+                "workers=2 node=Limits { plaintext_bytes: 268435456, ciphertext_bytes: 268435456, dirty_bytes: 335544320, registered_bytes: 805306368, request_context_bytes: 67108864, flights: 128, waiters_per_flight: 64, queue_entries: 512, connections_per_neighbor: 8, client_connections: 128, peer_connections: 4096, outbound_connections: 128, range_window_pages: 4, header_bytes: 32768, retained_snapshots: 2, metadata_entries: 8192 }\n",
+                "worker=Limits { plaintext_bytes: 134217728, ciphertext_bytes: 134217728, dirty_bytes: 167772160, registered_bytes: 805306368, request_context_bytes: 33554432, flights: 64, waiters_per_flight: 64, queue_entries: 256, connections_per_neighbor: 8, client_connections: 64, peer_connections: 2048, outbound_connections: 64, range_window_pages: 4, header_bytes: 32768, retained_snapshots: 2, metadata_entries: 4096 }\n",
+                "racer: stage=sizing cgroup_memory_limit_bytes=none ciphertext_bytes=268435456 client_connections=128 crypto_helpers=2 dirty_bytes=335544320 host_budget_bytes=939524096 io_workers=2 mem_total_bytes=none memory_cap_bytes=none memory_cap_source=unknown nofile_hard=1048576 nofile_required=5504 outbound_connections=128 peer_connections=4096 plaintext_bytes=268435456 registered_bytes=none request_context_bytes=67108864",
+            ),
+            concat!(
+                "workers=4 node=Limits { plaintext_bytes: 536870912, ciphertext_bytes: 536870912, dirty_bytes: 671088640, registered_bytes: 1610612736, request_context_bytes: 134217728, flights: 256, waiters_per_flight: 64, queue_entries: 1024, connections_per_neighbor: 8, client_connections: 256, peer_connections: 8192, outbound_connections: 256, range_window_pages: 4, header_bytes: 32768, retained_snapshots: 2, metadata_entries: 16384 }\n",
+                "worker=Limits { plaintext_bytes: 134217728, ciphertext_bytes: 134217728, dirty_bytes: 167772160, registered_bytes: 1610612736, request_context_bytes: 33554432, flights: 64, waiters_per_flight: 64, queue_entries: 256, connections_per_neighbor: 8, client_connections: 64, peer_connections: 2048, outbound_connections: 64, range_window_pages: 4, header_bytes: 32768, retained_snapshots: 2, metadata_entries: 4096 }\n",
+                "racer: stage=sizing cgroup_memory_limit_bytes=8589934592 ciphertext_bytes=536870912 client_connections=256 crypto_helpers=4 dirty_bytes=671088640 host_budget_bytes=1879048192 io_workers=4 mem_total_bytes=549755813888 memory_cap_bytes=4294967296 memory_cap_source=cgroup nofile_hard=1048576 nofile_required=9984 outbound_connections=256 peer_connections=8192 plaintext_bytes=536870912 registered_bytes=none request_context_bytes=134217728",
+            ),
+            concat!(
+                "workers=16 node=Limits { plaintext_bytes: 2147483648, ciphertext_bytes: 2147483648, dirty_bytes: 2684354560, registered_bytes: 6442450944, request_context_bytes: 536870912, flights: 1024, waiters_per_flight: 64, queue_entries: 4096, connections_per_neighbor: 8, client_connections: 1008, peer_connections: 16, outbound_connections: 1024, range_window_pages: 4, header_bytes: 32768, retained_snapshots: 2, metadata_entries: 65536 }\n",
+                "worker=Limits { plaintext_bytes: 134217728, ciphertext_bytes: 134217728, dirty_bytes: 167772160, registered_bytes: 6442450944, request_context_bytes: 33554432, flights: 64, waiters_per_flight: 64, queue_entries: 256, connections_per_neighbor: 8, client_connections: 63, peer_connections: 1, outbound_connections: 64, range_window_pages: 4, header_bytes: 32768, retained_snapshots: 2, metadata_entries: 4096 }\n",
+                "racer: stage=sizing cgroup_memory_limit_bytes=none ciphertext_bytes=2147483648 client_connections=1008 crypto_helpers=16 dirty_bytes=2684354560 host_budget_bytes=7516192768 io_workers=16 mem_total_bytes=68719476736 memory_cap_bytes=17179869184 memory_cap_source=mem_total nofile_hard=4096 nofile_required=4096 outbound_connections=1024 peer_connections=16 plaintext_bytes=2147483648 registered_bytes=none request_context_bytes=536870912",
+            ),
+            concat!(
+                "workers=8 node=Limits { plaintext_bytes: 1073741824, ciphertext_bytes: 1073741824, dirty_bytes: 1342177280, registered_bytes: 3221225472, request_context_bytes: 268435456, flights: 512, waiters_per_flight: 64, queue_entries: 2048, connections_per_neighbor: 8, client_connections: 512, peer_connections: 16384, outbound_connections: 512, range_window_pages: 4, header_bytes: 32768, retained_snapshots: 2, metadata_entries: 32768 }\n",
+                "worker=Limits { plaintext_bytes: 134217728, ciphertext_bytes: 134217728, dirty_bytes: 167772160, registered_bytes: 3221225472, request_context_bytes: 33554432, flights: 64, waiters_per_flight: 64, queue_entries: 256, connections_per_neighbor: 8, client_connections: 64, peer_connections: 2048, outbound_connections: 64, range_window_pages: 4, header_bytes: 32768, retained_snapshots: 2, metadata_entries: 4096 }\n",
+                "racer: stage=sizing cgroup_memory_limit_bytes=68719476736 ciphertext_bytes=1073741824 client_connections=512 crypto_helpers=8 dirty_bytes=1342177280 host_budget_bytes=6979321856 io_workers=8 mem_total_bytes=549755813888 memory_cap_bytes=34359738368 memory_cap_source=cgroup nofile_hard=65536 nofile_required=18944 outbound_connections=512 peer_connections=16384 plaintext_bytes=1073741824 registered_bytes=3221225472 request_context_bytes=268435456",
+            ),
+            concat!(
+                "workers=32 node=Limits { plaintext_bytes: 2684354560, ciphertext_bytes: 2685012480, dirty_bytes: 536871424, registered_bytes: 18874368, request_context_bytes: 19590144, flights: 2048, waiters_per_flight: 64, queue_entries: 8192, connections_per_neighbor: 8, client_connections: 2048, peer_connections: 1024, outbound_connections: 2048, range_window_pages: 4, header_bytes: 32768, retained_snapshots: 2, metadata_entries: 131072 }\n",
+                "worker=Limits { plaintext_bytes: 83886080, ciphertext_bytes: 83906640, dirty_bytes: 16777232, registered_bytes: 18874368, request_context_bytes: 612192, flights: 64, waiters_per_flight: 64, queue_entries: 256, connections_per_neighbor: 8, client_connections: 64, peer_connections: 32, outbound_connections: 64, range_window_pages: 4, header_bytes: 32768, retained_snapshots: 2, metadata_entries: 4096 }\n",
+                "racer: stage=sizing cgroup_memory_limit_bytes=4294967296 ciphertext_bytes=2685012480 client_connections=2048 crypto_helpers=32 dirty_bytes=536871424 host_budget_bytes=5944702976 io_workers=32 mem_total_bytes=549755813888 memory_cap_bytes=2147483648 memory_cap_source=cgroup nofile_hard=8192 nofile_required=8192 outbound_connections=2048 peer_connections=1024 plaintext_bytes=2684354560 registered_bytes=18874368 request_context_bytes=19590144",
+            ),
+        ];
+        for (output, expected) in outputs.iter().zip(expected) {
+            assert_eq!(output, expected);
+        }
     }
 
     /// Only cancellation and deadline expiry become successful shutdown outcomes.
