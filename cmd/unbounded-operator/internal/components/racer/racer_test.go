@@ -648,7 +648,7 @@ func TestDataplaneConfig(t *testing.T) {
 	require.Equal(t, component.FieldOwner, config.Annotations[managerAnnotation])
 	require.Empty(t, config.Data, "the seeded ConfigMap sets nothing")
 
-	config.Data = map[string]string{"RACER_DISK_PERCENT": "80", "RACER_MAX_THREADS": "6"}
+	config.Data = map[string]string{"RACER_DISK_PERCENT": "80", "RACER_MAX_THREADS": "8"}
 	require.NoError(t, env.Client.Update(t.Context(), config))
 
 	plan := planPass(t, env)
@@ -915,10 +915,10 @@ func TestOverrideCannotShadowOrDuplicateEnv(t *testing.T) {
 	require.NoError(t, ValidateDataplaneOverride(original, withEnv(map[string]any{"name": "RUST_LOG", "value": "debug"})))
 	require.NoError(t, ValidateDataplaneOverride(original, withEnv(map[string]any{"name": "RACER_ENABLE_GPU", "value": "false"})))
 	require.NoError(t, ValidateDataplaneOverride(original, withEnv(
-		map[string]any{"name": "RACER_MAX_THREADS", "value": "5"}, map[string]any{"name": "RACER_ENABLE_RDMA", "value": "false"})))
+		map[string]any{"name": "RACER_MAX_THREADS", "value": "6"}, map[string]any{"name": "RACER_ENABLE_RDMA", "value": "false"})))
 	// racer-settings may set RACER_ENABLE_RDMA=false, so a lone override
 	// is held only to the lower floor.
-	require.NoError(t, ValidateDataplaneOverride(original, withEnv(map[string]any{"name": "RACER_MAX_THREADS", "value": "5"})))
+	require.NoError(t, ValidateDataplaneOverride(original, withEnv(map[string]any{"name": "RACER_MAX_THREADS", "value": "6"})))
 	// An override left over from an earlier release names a retired setting,
 	// which the dataplane no longer reads, so it must be removed rather than
 	// silently ignored.

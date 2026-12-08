@@ -1536,7 +1536,7 @@ mod tests {
                 "RACER_CLUSTER_ID" => Some("00000000-0000-4000-8000-000000000001".into()),
                 "RACER_CONTROL_ENDPOINT" => Some("https://control.example".into()),
                 "RACER_ENABLE_RDMA" => Some("true".into()),
-                "RACER_MAX_THREADS" => Some("4".into()),
+                "RACER_MAX_THREADS" => Some("5".into()),
                 _ => None,
             })
         })

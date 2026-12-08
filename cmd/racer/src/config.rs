@@ -1534,16 +1534,16 @@ mod tests {
             u64::MAX
         );
         assert_eq!(
-            parse(&[("RACER_MAX_THREADS", "0004")]).unwrap().max_threads,
-            4
+            parse(&[("RACER_MAX_THREADS", "0005")]).unwrap().max_threads,
+            5
         );
         assert_eq!(
-            parse(&[("RACER_MAX_THREADS", &format!("{}4", "0".repeat(4095)))])
+            parse(&[("RACER_MAX_THREADS", &format!("{}5", "0".repeat(4095)))])
                 .unwrap()
                 .max_threads,
-            4
+            5
         );
-        assert!(parse(&[("RACER_MAX_THREADS", &format!("{}4", "0".repeat(4096)))]).is_err());
+        assert!(parse(&[("RACER_MAX_THREADS", &format!("{}5", "0".repeat(4096)))]).is_err());
         assert_eq!(
             parse(&[("RACER_DEVICE_DIRECTORY", "/host/é space")])
                 .unwrap()

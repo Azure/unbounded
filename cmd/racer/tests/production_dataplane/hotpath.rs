@@ -455,9 +455,9 @@ fn automatic_and_capped_plans_preserve_shared_and_explicit_paired_crypto() {
         assert!(io + crypto < owned.max_threads);
         assert_eq!(owned.crypto_groups(), plan.crypto_groups());
     }
-    config.max_threads = 3;
-    assert!(AffinityPlan::from_topology(&config, topology.clone(), &[]).is_err());
     config.max_threads = 4;
+    assert!(AffinityPlan::from_topology(&config, topology.clone(), &[]).is_err());
+    config.max_threads = 5;
     // Fixtures can explicitly assign a different crypto CPU to
     // every I/O shard; shared execution is determined by CPU identity only.
     let mut paired = AffinityPlan::from_topology(&config, topology.clone(), &[]).unwrap();

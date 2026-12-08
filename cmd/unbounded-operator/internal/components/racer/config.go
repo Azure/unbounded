@@ -157,9 +157,9 @@ func validateDataplaneConfig(data map[string]string) error {
 // RACER_ENABLE_RDMA defaults to auto, which reserves an RDMA owner thread on
 // any node with RDMA hardware, so only an explicit false lowers the floor.
 func dataplaneThreadFloor(data map[string]string, override bool) (uint64, string) {
-	required, reason := uint64(minThreadsRDMA), fmt.Sprintf("including the I/O, crypto, job, Azure token, control plane, and RDMA owner threads (set RACER_ENABLE_RDMA=false to allow %d)", minThreads)
+	required, reason := uint64(minThreadsRDMA), fmt.Sprintf("including the I/O, crypto, job, Azure token, diagnostics, control plane, and RDMA owner threads (set RACER_ENABLE_RDMA=false to allow %d)", minThreads)
 	if rdma, ok := data["RACER_ENABLE_RDMA"]; rdma == "false" || override && !ok {
-		required, reason = minThreads, "including the I/O, crypto, job, Azure token, and control plane threads"
+		required, reason = minThreads, "including the I/O, crypto, job, Azure token, diagnostics, and control plane threads"
 	}
 
 	return required, reason

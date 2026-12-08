@@ -361,14 +361,13 @@ error that names the variable, the value, and the rule.
 
 | Variable | Default | Accepted | Description |
 | --- | --- | --- | --- |
-| `RACER_MAX_THREADS` | Unset: no cap | 4..2^64-1 | Total I/O, crypto, job, Azure token, RDMA owner (when RDMA is enabled), and managed control threads. The one job thread encodes checkpoints and the Azure token thread refreshes node-wide credentials. Managed deployments raise a lower cap to 7, or 6 when `RACER_ENABLE_RDMA` is `false`, and log a warning. Kernel io_uring workers are not counted. |
+| `RACER_MAX_THREADS` | Unset: no cap | 5..2^64-1 | Total I/O, crypto, job, Azure token, diagnostics, RDMA owner (when RDMA is enabled), and managed control threads. The one job thread encodes checkpoints, the Azure token thread refreshes node-wide credentials, and the diagnostics thread serves HTTP. Managed deployments raise a lower cap to 7, or 6 when `RACER_ENABLE_RDMA` is `false`, and log a warning. Kernel io_uring workers are not counted. |
 | `RACER_DISK_PERCENT` | Unset: automatic | 1..95 % | Percentage of each slab directory's filesystem the cache may use, reduced so the filesystem stays at most 95% full. Unset sizes it automatically: a filesystem mounted at the slab directory itself may fill to 95%; on any other filesystem the cache takes at most 50% and keeps it at most 75% full, below the kubelet's default image garbage collection (85%) and eviction (90%) thresholds. A restart keeps the current slab size while it fits, unless the new size is at least 25% larger. |
 | `RACER_ENABLE_RDMA` | `auto` | `auto`, `true`, `false` | `auto` uses native RDMA when built in and ports exist at startup; `true` reserves RDMA resources even without ports; `false` turns it off. A device lost after startup stays disabled until the process restarts. |
 | `RACER_ENABLE_GPU` | `auto` | `auto`, `true`, `false` | `auto` turns GPU reads on at the first `gpu-read` if a usable GPU is found; `true` sets GPUs up at startup and fails without one; `false` turns them off. |
 | `RACER_CONTROL_SEATS` | `auto` | text | `auto` runs 2 seats up to 64 members, 3 up to 2,304, then `ceil(sqrt(members) / 16)` up to 16, and shrinks only once 25% more members would still need fewer; a decimal from 1 to 16 fixes the count. |
 | `RACER_NVIDIA` | Unset: `env` | `off`, `env`, `cdi` | How the operator asks the container runtime for NVIDIA driver libraries. Read by the operator from `racer-settings`; the dataplane ignores it. |
 | `RACER_LOG` | `info` | `off`, `error`, `warn`, `info`, `debug`, `trace` | Maximum level for diagnostic events on stderr. `debug` adds flight, candidate and admission forensics; `trace` also adds per-gate events. Operational logs are always written. |
-| `RACER_PPROF_ENABLED` | `false` | `true`, `false` | Serve CPU profiles on the diagnostics listener. |
 
 #### Set by the operator
 
@@ -397,7 +396,7 @@ another node.
 
 Automatic sizing considers CPU affinity, quota, NUMA locality, and progress reserves.
 Without `RACER_MAX_THREADS`, one unpinned control thread, the checkpoint job
-thread, and the Azure token refresher run alongside the automatically sized
+thread, the Azure token refresher, and the diagnostics thread run alongside the automatically sized
 I/O and crypto workers. With a cap, each consumes one slot. Node-wide budgets
 divide by final I/O worker count, not crypto thread count.
 Slab storage is sized from the slab filesystems and divided among them. Admission budgets are not RSS limits: allocator,
@@ -696,7 +695,7 @@ loaded.
 | Method | Path | Purpose |
 |--------|------|---------|
 | `PUT` | `/v1/prefetches/{id}` | Create or update a ticket |
-| `GET` | `/v1/prefetches/{id}` | Ticket status; query `wait`, `coverage`, `refs`, `cursor` |
+| `GET` | `/v1/prefetches/{id}` | Ticket status; optional query `refs` |
 | `DELETE` | `/v1/prefetches/{id}` | Cancel a ticket |
 | `GET` | `/v1/prefetches` | List this cache's tickets on this node |
 
@@ -816,13 +815,11 @@ stay visible for 5 minutes after expiry or cancel.
     "admitted": 1090519040,
     "failed": 16777216
   },
-  "coverage": {"resident_bytes": 1073741824, "observed_at_ms": 1793749811000},
   "refs": [
     {"index": 1, "key": "60303ae2...c752", "etag": null,
      "offset": 0, "length": 16777216, "outcome": "failed",
      "error": "version_changed"}
-  ],
-  "next_cursor": null
+  ]
 }
 ```
 
@@ -860,18 +857,9 @@ cache; normal eviction can remove them later.
 
 Query parameters:
 
-- `wait=<duration>` waits until the ticket settles or the time ends, then
-  returns status with `200` either way. Use Go-style units `ms`, `s`, or `m`
-  (`500ms`, `30s`, `2m`). The limit is `60s`; larger is
-  `400`. Closing the connection ends the wait.
-- `coverage=1` asks the owners which pages of the wanted set they hold now and
-  adds `coverage`. It is a snapshot taken at `observed_at_ms`, not a promise.
-  Owners that do not answer before the request deadline count as not holding
-  the page, so `resident_bytes` is a lower bound.
-- `refs=failed` or `refs=all` adds per-ref results, 256 per response. Pass
-  `next_cursor` back as `cursor` for the next page. A cursor from another
-  position is `400`. `index` is the ref position in the `PUT`. `outcome` is
-  `succeeded`, `failed`, or `pending`. `etag` is the resolved ETag, or `null`.
+- `refs=failed` or `refs=all` adds per-ref results. `index` is the ref position
+  in the `PUT`. `outcome` is `succeeded`, `failed`, or `pending`. `etag` is the
+  resolved ETag, or `null`.
 
 Ref `error` values:
 
@@ -886,7 +874,7 @@ Ref `error` values:
 | `invalid_range` | The offset is past the object end |
 
 `GET /v1/prefetches` returns `{"prefetches": [...]}`: summaries sorted by id,
-without `refs` or `coverage`.
+without `refs`.
 
 `DELETE` returns `200` with the `CANCELLED` status and reason `client`. It
 releases interest. Fills in flight finish and nothing is evicted.
@@ -968,7 +956,6 @@ All prefetch metrics have a `priority` label.
 | `racer_prefetch_demand_wait_seconds` | histogram | Time from a read joining a prefetch fill to fill completion |
 | `racer_prefetch_retries_total` | counter | Page retries |
 | `racer_prefetch_deferrals_total` | counter | Owner "retry later" answers |
-| `racer_prefetch_throttle_seconds_total` | counter | Time spent waiting on owner limits |
 | `racer_prefetch_window_updates_total` | counter | Accepted ticket updates |
 | `racer_prefetch_window_dropped_bytes_total` | counter | Bytes dropped from the wanted set by updates |
 | `racer_prefetch_tickets` | gauge | Tickets on the node |
@@ -1302,11 +1289,10 @@ the CA. Seats and dataplanes apply the same rule.
 | `/metrics` | Prometheus metrics, including `racer_ready` and `racer_live` |
 | `/debug/membership` | Applied membership state |
 | `/debug/failures` | Bounded failure diagnostics |
-| `/debug/aead`, `/debug/decrypt-failures`, `/debug/send-tag` | Bounded crypto and tag check failure details |
+| `/debug/aead`, `/debug/decrypt-failures` | Bounded crypto failure details |
 | `/debug/terminal` | Bounded final-outcome records |
 | `/debug/hardware` | Live JSON report of block devices, RDMA devices, and Racer's RDMA rails |
 | `/debug/config` | JSON of the effective startup sizing: I/O workers, crypto helpers, memory cap and its source, node-wide byte budgets, connection ceilings, and file descriptor limits |
-| `/debug/pprof/profile?seconds=30` | Opt-in native CPU profile |
 
 The former `/debug/admission-final`, `/debug/candidate-final`,
 `/debug/gate-events`, and `/debug/flight-expiry` endpoints are removed. Their
@@ -1315,72 +1301,29 @@ expiry, candidate-final, and admission-final events, and `RACER_LOG=trace`
 also enables per-gate events. They use the same `racer: stage=...` format as
 other dataplane logs. The default `info` level leaves them disabled.
 
-`/metrics` is sent with chunked transfer encoding, so its size grows with the
-cache catalog without a fixed limit. Counters wrap at 2^64; Prometheus treats
-the wrap as a counter reset.
+`/metrics` is rendered on the blocking diagnostics thread. Counters wrap at
+2^64; Prometheus treats the wrap as a counter reset.
 
 `/debug/hardware` reads sysfs on every request. It never opens block devices.
-The read runs on a helper thread, so a slow read does not delay health checks.
-Values it cannot read are `null`, and section failures are listed in `errors`.
-It returns 503 `response_too_large` if the JSON does not fit in one response
-(about 64 KiB), or if discovery exceeds its fixed working-memory budget, which
-can happen on hosts with very many block or RDMA devices. Attribute files
-larger than 4 KiB are reported as `null`. Only one report is built at a time: a request made while another
-is still running returns 409 `busy`. A report that takes longer than 5 seconds
-closes the connection without a response. In managed workloads, read it through the API server pod proxy.
+The read runs on the blocking diagnostics thread, so a slow read does not delay
+workers, but it does serialize with other diagnostics requests. Values it
+cannot read are `null`, and section failures are listed in `errors`. It returns
+503 `response_too_large` if the JSON does not fit in one response (about
+64 KiB), or if discovery exceeds its fixed working-memory budget, which can
+happen on hosts with very many block or RDMA devices. Attribute files larger
+than 4 KiB are reported as `null`. In managed workloads, read it through the
+API server pod proxy.
 This needs RBAC `get` on `pods/proxy`:
 
 ```sh
 kubectl get --raw "/api/v1/namespaces/<namespace>/pods/<pod>:9090/proxy/debug/hardware"
 ```
 
-CPU profiling is disabled by default. Set the dataplane environment variable
-`RACER_PPROF_ENABLED=true` to enable it; only the exact values `true` and `false`
-are accepted. Use `GET /debug/pprof/profile` on the existing diagnostics listener.
-The optional `seconds` parameter defaults to 30 and must be an integer from 1 to 60.
-Duplicate or unknown parameters return 400. Other methods return 405. Disabled
-profiling returns 404, a concurrent capture or download returns 409, and unavailable
-native sampling or denied perf permissions return 503 with a fixed error code.
-
-The response is a raw pprof protobuf download, capped at 16 MiB. Capture and download
-share a deadline of the requested duration plus 15 seconds, at most 75 seconds.
-Headers still have a two-second deadline. One helper performs CPU sampling and
-encoding; metrics and health remain available during capture. Profiling uses one
-process-wide diagnostic memory reservation (192 MiB, including the output), not a
-16 MiB charge on every worker's request-context quota. This reservation is not a
-strict process RSS limit. Two extra diagnostic reactor slots and their bookkeeping
-are reserved. The enabled per-worker queue floor is ten slots instead of eight;
-small configured budgets can reduce worker count or fail startup. Profiling does
-not increase configured request or queue budgets automatically.
-Shutdown stops new captures, requests cancellation early, and waits for helper cleanup.
-Socket resets and full hangups cancel capture. A TCP FIN alone cannot distinguish a
-disconnected client from a client that closed only its write side, so capture can
-continue until completion or the bounded deadline in that case.
-
-Profiles can contain process addresses and executable paths. This endpoint has no
-authentication and uses the existing listener: localhost for the bare binary, but
-the Pod IP in managed workloads. Restrict network access before opting in. Do not
-expose profiles publicly or grant broad container privileges just to bypass a perf
-permission error.
-
-This endpoint captures native CPU samples only, not heap or goroutine profiles.
-For a standalone listener, save and inspect a profile with the matching binary:
-
-```sh
-curl --fail --max-time 75 'http://127.0.0.1:9090/debug/pprof/profile?seconds=30' -o profile.pb
-go tool pprof -top ./racer profile.pb
-```
-
-Keep the exact binary and its debug information for symbol resolution. Userspace
-frames outside the recorded executable mappings keep their raw address with an
-unknown mapping. They do not discard the profile or receive an invented mapping.
-Profile comments count unknown locations, frame references, and affected
-aggregated samples; these are not CPU-time or lost-sample counts. A changed
-executable mapping snapshot still rejects capture with `mapping_changed`.
-
-Native capture requires kernel perf access; the endpoint does not change host perf
-settings, container capabilities, or seccomp policy. Release builds retain frame
-pointers even when profiling is disabled, which can slightly affect CPU performance.
+CPU profiling is external. The image keeps frame pointers, so a Parca agent
+can collect CPU profiles without an in-process profiler. Deploy Parca or
+another pprof-compatible agent with access to the Racer process, then use the
+agent's UI or `pprof` tooling to inspect profiles. The dataplane has no
+`RACER_PPROF_ENABLED` setting and no `/debug/pprof` endpoint.
 
 Monitor `racer_requests_total`, `racer_request_errors_total`, `racer_overloads_total`,
 and per-tier `racer_*_lookup_hits_total` / `racer_*_lookup_misses_total`. Page-source events
@@ -1662,8 +1605,8 @@ if _, err := window.Update(ctx, nextRefs); err != nil {
 ```
 
 The Python client in `clients/python/racer` has the same calls:
-`prefetch(id, spec)`, `prefetch_status(id, wait=None, coverage=False,
-refs=None, cursor=None)`, `cancel_prefetch(id)`, `list_prefetches()`,
+`prefetch(id, spec)`, `prefetch_status(id, refs=None)`,
+`cancel_prefetch(id)`, `list_prefetches()`,
 `split_prefetch`, `PrefetchWindow` (`update` and `reset`), and `PrefetchError`
 (`status`, `code`, `message`, `retry_after`).
 
@@ -1672,7 +1615,7 @@ import racer
 
 client = racer.Client(cache="artifacts")
 client.prefetch("epoch-17", racer.PrefetchSpec(refs=[racer.PrefetchRef(key=key)]))
-status = client.prefetch_status("epoch-17", wait=30, refs="failed")
+status = client.prefetch_status("epoch-17", refs="failed")
 ```
 
 | Socket | Path |

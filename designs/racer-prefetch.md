@@ -47,7 +47,7 @@ same as object reads. Paths:
 | Method | Path | Purpose |
 |--------|------|---------|
 | `PUT` | `/v1/prefetches/{id}` | Create, or update (rolling window) |
-| `GET` | `/v1/prefetches/{id}` | Status; query `wait`, `coverage`, `refs`, `cursor` |
+| `GET` | `/v1/prefetches/{id}` | Status; optional query `refs` |
 | `DELETE` | `/v1/prefetches/{id}` | Cancel (release interest) |
 | `GET` | `/v1/prefetches` | List this cache's tickets |
 
@@ -65,7 +65,7 @@ The `racer_wire::object` client parser gains a separate prefetch route:
 
 - Dispatch on the path prefix before the `/v1/objects/` key parse. Split the
   target at the first `?` for prefetch paths only.
-- `PUT` accepts a body with `Content-Length: 1..=RACER_PREFETCH_MAX_BODY_BYTES`
+- `PUT` accepts a body with `Content-Length: 1..=MAX_BODY_BYTES`
   and `Content-Type: application/json` (parameters ignored; missing is 400).
   `Transfer-Encoding`, `Expect`, and `Content-Encoding` stay rejected (400).
   A larger `Content-Length` is 413 without reading the body.
@@ -100,9 +100,9 @@ The `racer_wire::object` client parser gains a separate prefetch route:
 | `priority` | string | `"normal"` | `high`, `normal`, `low` |
 | `generation` | u64 | `0` | `0..=2^53-1` |
 | `sequence` | u64 | `0` | `0..=2^53-1` |
-| `ttl_seconds` | u64 | `600` | `1..`; silently capped at `RACER_PREFETCH_MAX_TTL_SECS`; the applied value is in status |
-| `max_pending_bytes` | u64 | `0` | `0` means `RACER_PREFETCH_DEFAULT_PENDING_BYTES`; capped at `RACER_PREFETCH_MAX_PENDING_BYTES` |
-| `refs` | array | required | `1..=RACER_PREFETCH_MAX_REFS` entries (an empty array is 400) |
+| `ttl_seconds` | u64 | `600` | `1..`; silently capped at `MAX_TTL_SECS`; the applied value is in status |
+| `max_pending_bytes` | u64 | `0` | `0` means `DEFAULT_PENDING_BYTES`; capped at `MAX_PENDING_BYTES` |
+| `refs` | array | required | `1..=MAX_REFS` entries (an empty array is 400) |
 | `refs[].key` | string | required | 64 lowercase hex chars (same as `/v1/objects/{key}`) |
 | `refs[].etag` | string | absent | Strong quoted ETag as in `If-Match`. Absent: resolved once at submit and recorded |
 | `refs[].offset` | u64 | `0` | Must be `< object length` when length is known, else ref fails `invalid_range` |
@@ -158,7 +158,7 @@ reason `expired` and releases its interest. Nothing is evicted.
 | 404 | Unknown id on GET or DELETE (`not_found`) |
 | 405 | Method not allowed |
 | 409 | `cache_uid_mismatch`, `payload_mismatch`, `stale_sequence`, `stale_generation`, `passthrough` |
-| 413 | Body over `RACER_PREFETCH_MAX_BODY_BYTES` or refs over `RACER_PREFETCH_MAX_REFS` (`too_large`) |
+| 413 | Body over `MAX_BODY_BYTES` or refs over `MAX_REFS` (`too_large`) |
 | 429 | Node ticket limit or node pending-bytes limit (`ticket_limit`, `pending_limit`), with `Retry-After: <seconds>` (integer, 1 to 60) |
 | 503 | Node draining or cache not ready (`unavailable`) |
 
@@ -209,13 +209,11 @@ Object read errors keep their empty bodies.
     "admitted": 1090519040,
     "failed": 16777216
   },
-  "coverage": {"resident_bytes": 1073741824, "observed_at_ms": 1793749811000},
   "refs": [
     {"index": 1, "key": "60303ae2...c752", "etag": "\"0x8DC...\"",
      "offset": 0, "length": 16777216, "outcome": "failed",
      "error": "version_changed"}
-  ],
-  "next_cursor": null
+  ]
 }
 ```
 
@@ -237,28 +235,16 @@ Object read errors keep their empty bodies.
   `queued`/`in_flight` are current; `joined` attached to an existing flight;
   `fetched_from_origin` started a new origin fill; `admitted` is resident or
   admitted; `failed` belongs to failed refs.
-- `coverage` is present only with `?coverage=1`; otherwise omitted. It sends a
-  `probe` to owners and reports resident bytes of the current desired set.
-  Probe failures count as not resident. Probing gets at most 3/4 of the time
-  left on the request, so a slow owner yields a lower bound, not a missing
-  response.
-- `refs` is present only with `?refs=failed` or `?refs=all`. Pages of
-  `RACER_PREFETCH_REFS_PAGE` (256) entries; `next_cursor` is an opaque string
-  or `null`; pass it back as `?cursor=`. A cursor from another
-  `(generation, sequence)` is 400. `index` is the ref position in the PUT.
-  `outcome`: `succeeded`, `failed`, `pending`. `error` (failed only):
+- `refs` is present only with `?refs=failed` or `?refs=all` and lists every
+  matching ref. `index` is the ref position in the PUT. `outcome`:
+  `succeeded`, `failed`, `pending`. `error` (failed only):
   `version_changed`, `not_found`, `forbidden`, `origin_error`,
   `peer_unsupported`, `budget_timeout`, `invalid_range`. `etag` is the
   resolved ETag (`null` if resolution failed).
 
-`?wait=<dur>`: Go-style duration (`500ms`, `30s`, `2m`), `0` to
-`RACER_PREFETCH_MAX_WAIT_SECS`; larger is 400. The server returns as soon as
-`settled` is true or the wait ends, whichever is first, then the status
-(200 either way). Client disconnect ends the wait.
-
 ### List response
 
-`GET /v1/prefetches` returns summaries without `refs` or `coverage`, sorted by
+`GET /v1/prefetches` returns summaries without `refs`, sorted by
 id, at most 1024 (the node ticket limit):
 
 ```json
@@ -278,26 +264,24 @@ other terminal tickets.
 
 ## Configuration
 
-All `RACER_PREFETCH_*`; out-of-range values fail startup like other config.
+Prefetch limits are fixed constants. The old `RACER_PREFETCH_*` variables are
+retired and ignored.
 
-| Variable | Default | Bounds | Meaning |
-|----------|---------|--------|---------|
-| `RACER_PREFETCH_MAX_BODY_BYTES` | `4194304` | 4096..=67108864 | PUT body cap |
-| `RACER_PREFETCH_MAX_REFS` | `16384` | 1..=1048576 | Refs per PUT |
-| `RACER_PREFETCH_MAX_TICKETS` | `1024` | 1..=65536 | Live plus retained tickets per node, all caches |
-| `RACER_PREFETCH_MAX_TTL_SECS` | `3600` | 1..=86400 | TTL cap |
-| `RACER_PREFETCH_TICKET_RETENTION_SECS` | `300` | 0..=86400 | Keep terminal batch tickets |
-| `RACER_PREFETCH_MAX_WAIT_SECS` | `60` | 1..=600 | `?wait` cap |
-| `RACER_PREFETCH_DEFAULT_PENDING_BYTES` | `1073741824` | 16 MiB..=MAX | Per-ticket queued+in-flight bound |
-| `RACER_PREFETCH_MAX_PENDING_BYTES` | `17179869184` | 16 MiB..=2^50 | Per-ticket cap on `max_pending_bytes` |
-| `RACER_PREFETCH_NODE_PENDING_BYTES` | `68719476736` | 16 MiB..=2^52 | Node-wide queued+in-flight; over it new PUTs are 429 |
-| `RACER_PREFETCH_CONCURRENT_FILLS` | `16` | 1..=1024 | Owner-side concurrent prefetch fills |
-| `RACER_PREFETCH_ORIGIN_BYTES_PER_SEC` | `0` | 0..=2^40 | Owner-side token bucket; 0 disables |
-| `RACER_PREFETCH_MAX_ATTEMPTS` | `5` | 1..=32 | Per page before `budget_timeout`/mapped failure |
+| Constant | Value | Meaning |
+|----------|-------|---------|
+| `MAX_BODY_BYTES` | `4194304` | PUT body cap |
+| `MAX_REFS` | `16384` | Refs per PUT |
+| `MAX_TICKETS` | `1024` | Live plus retained tickets per node, all caches |
+| `MAX_TTL_SECS` | `3600` | TTL cap |
+| `TICKET_RETENTION_SECS` | `300` | Keep terminal batch tickets |
+| `DEFAULT_PENDING_BYTES` | `1073741824` | Per-ticket queued+in-flight bound |
+| `MAX_PENDING_BYTES` | `17179869184` | Per-ticket cap on `max_pending_bytes` |
+| `NODE_PENDING_BYTES` | `68719476736` | Node-wide queued+in-flight; over it new PUTs are 429 |
+| `CONCURRENT_FILLS` | `16` | Owner-side concurrent prefetch fills |
+| `MAX_ATTEMPTS` | `5` | Per page before `budget_timeout`/mapped failure |
 
 Retry backoff is fixed: 100 ms base, doubling, 10 s cap, full jitter, honoring
-`retry_after` when larger. `RACER_PREFETCH_REFS_PAGE` is a constant (256), not
-config.
+`retry_after` when larger.
 
 ## Server design
 
@@ -322,7 +306,7 @@ A per-node `PrefetchCoordinator` replaces `WarmRegistry`. It owns:
   `StaleMembership`.
 - Results update every interested ticket.
 - Retries for `Overloaded`, `Unavailable`, `Io`, and `deferred` with the
-  backoff above, up to `RACER_PREFETCH_MAX_ATTEMPTS`; then the ref fails
+  backoff above, up to `MAX_ATTEMPTS`; then the ref fails
   `budget_timeout` (for deferrals and overload) or `origin_error`.
   `VersionUnavailable` fails only that ref (`version_changed`), giving PARTIAL.
   `NotFound` maps to `not_found`; `OriginRejected`/`OriginForbidden` to
@@ -393,8 +377,7 @@ errors use the existing responses (`stale-membership`, `unavailable`,
 Owner `fill` behavior per page: resident replies `resident`; else join or
 start a flight in the shared `Flights` table with the new prefetch admission
 class, persist normally (no hold), reply `admitted` after the page is written.
-Over `RACER_PREFETCH_CONCURRENT_FILLS` or the byte token bucket, reply
-`deferred` with a retry time instead of queueing. Passthrough caches reply
+Over `CONCURRENT_FILLS`, reply `deferred` with a retry time instead of queueing. Passthrough caches reply
 `failed` 6.
 
 An old owner that cannot decode `prefetch` returns a decode error or unknown
@@ -473,7 +456,7 @@ implements the ticket semantics in memory (idempotency table, states, wait,
 paging; all refs succeed unless configured).
 
 Python (`clients/python/racer`): `prefetch(id, spec)`,
-`prefetch_status(id, wait=None, coverage=False, refs=None, cursor=None)`,
+`prefetch_status(id, refs=None)`,
 `cancel_prefetch(id)`, `list_prefetches()`, `PrefetchWindow`, `split_prefetch`,
 `PrefetchError`, and the same fake-server semantics.
 
@@ -495,7 +478,6 @@ Labels are only `priority` and, where stated, `outcome`.
 | `racer_prefetch_demand_wait_seconds` | histogram | priority |
 | `racer_prefetch_retries_total` | counter | priority |
 | `racer_prefetch_deferrals_total` | counter | priority |
-| `racer_prefetch_throttle_seconds_total` | counter | priority |
 | `racer_prefetch_window_updates_total` | counter | priority |
 | `racer_prefetch_window_dropped_bytes_total` | counter | priority |
 | `racer_prefetch_tickets` | gauge | priority |
@@ -520,10 +502,10 @@ specified above. Where the server had to choose, it did the following.
   code 0).
 - `max_pending_bytes` bounds a ticket's dispatched (in-flight) bytes. An idle
   ticket may always dispatch one page, even under a bound smaller than a page.
-  The node limit (`RACER_PREFETCH_NODE_PENDING_BYTES`) counts queued plus
+  The node limit (`NODE_PENDING_BYTES`) counts queued plus
   in-flight bytes and is checked on each PUT that creates or changes a ticket.
 - Dispatch: one pump per node keeps up to 8 batches in flight. A batch is up
-  to `RACER_PREFETCH_CONCURRENT_FILLS` (at most 256) pages of one version
+  to `CONCURRENT_FILLS` (at most 256) pages of one version
   chosen by strict priority, round-robin across tickets, and ref order. Its
   pages are then grouped by rank-0 owner (the warm plan's ranking). There is
   no separate queue per owner.
@@ -531,7 +513,7 @@ specified above. Where the server had to choose, it did the following.
   terminal ticket is dropped to make room.
 - TTL expiry: an unsettled ticket becomes CANCELLED (`expired`). A settled
   ticket keeps its SUCCEEDED, PARTIAL, or FAILED state and releases its
-  interest. Retention (`RACER_PREFETCH_TICKET_RETENTION_SECS`) counts from
+  interest. Retention (`TICKET_RETENTION_SECS`) counts from
   expiry or cancellation.
 - A ref to an empty object with offset 0 and no length succeeds with no
   pages.
@@ -546,7 +528,7 @@ specified above. Where the server had to choose, it did the following.
   joins the flight. `racer_prefetch_demand_wait_seconds` measures promotion
   to fill completion.
 - Prefetch responses close the connection. The client socket accepts request
-  bodies up to 64 MiB so that `RACER_PREFETCH_MAX_BODY_BYTES` alone decides
+  bodies up to 64 MiB so that `MAX_BODY_BYTES` alone decides
   413.
 - Version resolution for one PUT is bounded at 60 s (16 concurrent lookups);
   one dispatch, including the owner's fills, at 120 s.
@@ -561,8 +543,8 @@ specified above. Where the server had to choose, it did the following.
   retries replay. A replay renews the TTL only of a ticket that has not
   expired or been canceled.
 - Both 429 codes send `Retry-After: 5`.
-- The Go `fakeracer` and the Python fake server follow this contract,
-  including the cursor format, but have no pages or owners: an unsettled
+- The Go `fakeracer` and the Python fake server follow this contract but have
+  no pages or owners: an unsettled
   ticket reports `RUNNING` (never `QUEUED`), and only the requested,
   admitted, fetched, in-flight, and failed byte counters are filled.
 - Deferred: the owner does not check that it is the rank-0 owner of each

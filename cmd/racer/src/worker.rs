@@ -1374,7 +1374,7 @@ mod tests {
                     .unwrap();
                     config.io_workers = Some(20);
                     config.crypto_helpers = Some(helpers);
-                    config.max_threads = 22 + helpers;
+                    config.max_threads = 23 + helpers;
                     let plan = AffinityPlan::from_topology(&config, hardware.clone(), &[]).unwrap();
                     assert_eq!(plan.pairs.len(), 20);
                     assert_eq!(plan.crypto_groups().len(), helpers);

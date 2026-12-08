@@ -1066,7 +1066,12 @@ fn worker_sizing_rejects_underfunded_queue_entries() {
             "RACER_CONTROL_ENDPOINT" => Some("https://control.example".into()),
             "RACER_ENABLE_RDMA" => Some("false".into()),
             "RACER_QUEUE_ENTRIES" => Some("2".into()),
-            "RACER_MAX_THREADS" => Some("6".into()),
+            "RACER_MAX_THREADS" => Some("7".into()),
+            "RACER_PLAINTEXT_BYTES" => Some("4294967296".into()),
+            "RACER_CIPHERTEXT_BYTES" => Some("8589934592".into()),
+            "RACER_DIRTY_BYTES" => Some("1073741824".into()),
+            "RACER_REQUEST_CONTEXT_BYTES" => Some("536870912".into()),
+            "RACER_CLIENT_CONNECTIONS" => Some("1024".into()),
             _ => None,
         })
     })
@@ -4120,7 +4125,7 @@ fn peer_worker_partition_rejects_underfunding_and_reduces_worker_count() {
     use crate::affinity::CpuLocation;
     use crate::affinity::EffectiveTopology;
     let mut config = crate::test_support::cluster::config(false);
-    config.max_threads = 6;
+    config.max_threads = 7;
     config.limits.range_window_pages = NonZeroUsize::new(1).unwrap();
     config.limits.connections_per_neighbor = NonZeroUsize::new(1).unwrap();
     // Fund control progress on all three planned shards so only context bytes
