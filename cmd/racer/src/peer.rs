@@ -11,7 +11,6 @@ use crate::rdma;
 use crate::rdma::TransportPlan;
 use crate::runtime::RequestScope;
 use crate::telemetry::Event;
-use crate::telemetry::Gauge;
 use crate::telemetry::Metrics;
 use crate::telemetry::Observer;
 use crate::telemetry::Stage;
@@ -97,7 +96,8 @@ impl Drop for PageTiming<'_> {
         }
     }
 }
-/// Node-wide outbound admission, independent of worker count and byte quotas.
+/// Node-wide outbound admission, independent of byte quotas. Each worker
+/// enforces an even share ([`Config::per_worker`]) in its own peer health.
 #[derive(Clone, Copy)]
 pub struct Config {
     pub total: usize,
@@ -129,90 +129,19 @@ impl Config {
         }
         Ok(())
     }
+    /// One of `workers` workers' share of these limits, rounded up.
+    pub(crate) fn per_worker(self, workers: usize) -> crate::topology::PeerLimits {
+        let workers = workers.max(1);
+        crate::topology::PeerLimits {
+            total: self.total.div_ceil(workers),
+            per_peer: self.per_peer.div_ceil(workers),
+            recovery: self.recovery,
+        }
+    }
 }
-/// Bound on tracked peer admission keys. Keys are next hops, so this must
-/// cover the local mesh degree (about 900 peers in a 100,000 member pool).
-/// Entries are created lazily and retire after a minute idle, so the bound is
-/// a cap rather than a preallocation. It matches link health capacity.
-pub(crate) const CAPACITY: usize = crate::topology::LINK_HEALTH_CAPACITY;
-const BACKOFF: Duration = Duration::from_millis(250);
 const RECOVERY: Duration = Duration::from_secs(1);
-pub(crate) struct AdaptivePeers {
-    inner: Arc<flow_control::Adaptive<NodeId, AdmissionObserver>>,
-    shard: usize,
-}
-pub(crate) use flow_control::AdaptiveOutcome as Outcome;
-pub(crate) type Permit = flow_control::AdaptivePermit<NodeId, AdmissionObserver>;
-pub(crate) struct AdmissionObserver(Metrics);
-impl flow_control::AdaptiveObserver for AdmissionObserver {
-    fn event(&self, event: flow_control::AdaptiveEvent) {
-        self.event_on(self.0.writer_shard(), event);
-    }
-    fn event_on(&self, shard: usize, event: flow_control::AdaptiveEvent) {
-        use flow_control::AdaptiveEvent as AdmissionEvent;
-        self.0.record_on(
-            shard,
-            match event {
-                AdmissionEvent::Rejected => Event::PeerAdmissionRejected,
-                AdmissionEvent::CircuitRejected => Event::PeerCircuitRejected,
-                AdmissionEvent::Accepted => Event::PeerAdmissionAccepted,
-                AdmissionEvent::Probe => Event::PeerProbe,
-                AdmissionEvent::Verified => Event::PeerVerified,
-                AdmissionEvent::LinkFailure => Event::PeerLinkFailure,
-            },
-            1,
-        );
-    }
-    fn active(&self, active: usize) {
-        self.0.set_gauge(Gauge::PeerExchanges, active as u64);
-    }
-}
-impl AdaptivePeers {
-    pub(crate) fn new(
-        config: Config,
-        metrics: Metrics,
-        clock: racer_io::Clock,
-    ) -> Result<Arc<Self>> {
-        Self::with_clock(config, metrics, move || clock.now())
-    }
-    /// As `new`, reading time from an arbitrary monotonic source.
-    pub(crate) fn with_clock(
-        config: Config,
-        metrics: Metrics,
-        clock: impl Fn() -> std::time::Instant + Send + Sync + 'static,
-    ) -> Result<Arc<Self>> {
-        config.validate()?;
-        // The total is a fixed cap, published once for dashboards.
-        metrics.set_gauge(Gauge::PeerAdmissionLimit, config.total as u64);
-        Ok(Arc::new(Self {
-            shard: metrics.writer_shard(),
-            inner: flow_control::Adaptive::new(
-                flow_control::AdaptiveConfig {
-                    total: config.total,
-                    per_key: config.per_peer,
-                    capacity: CAPACITY,
-                    backoff: BACKOFF,
-                    recovery: config.recovery,
-                    retire_after: Duration::from_secs(60),
-                },
-                AdmissionObserver(metrics),
-                clock,
-            )?,
-        }))
-    }
-    pub(crate) fn available(&self, node: &NodeId) -> bool {
-        self.inner.available(node)
-    }
-    pub(crate) fn for_worker(&self, metrics: &Metrics) -> Arc<Self> {
-        Arc::new(Self {
-            inner: self.inner.clone(),
-            shard: metrics.writer_shard(),
-        })
-    }
-    pub(crate) fn acquire(self: &Arc<Self>, node: &NodeId) -> Result<Arc<Permit>> {
-        self.inner.acquire_on(node, self.shard).map_err(Into::into)
-    }
-}
+pub(crate) use crate::topology::PeerOutcome as Outcome;
+pub(crate) type Permit = crate::topology::PeerPermit;
 
 /// Worker-local identity and a handle to the sole node-wide incoming registry.
 /// Outbound operations route directly from their retained membership lease.
@@ -416,13 +345,6 @@ impl Requester {
         }
         self
     }
-    #[cfg(test)]
-    pub(crate) fn admission(&self) -> &std::sync::Arc<AdaptivePeers> {
-        match self {
-            Self::Network(network) => network.paths.peer_admission.as_ref().unwrap(),
-            _ => panic!("scripted requester has no network admission"),
-        }
-    }
     pub fn request<'a>(
         &'a self,
         request: PeerRequest,
@@ -599,17 +521,8 @@ impl NetworkRequester {
                 protocol::Operation::Page { page, .. } => Some(page.clone()),
                 _ => None,
             };
-            let probe = self.health.acquire(&next)?;
+            let permit = Rc::new(self.health.acquire(&next)?);
             let sent = scope.clock().now();
-            let permit = match self.paths.peer_admission.as_ref().map(|a| a.acquire(&next)) {
-                Some(Err(error)) => {
-                    // No traffic is sent, so the circuit stays eligible.
-                    probe.cancel();
-                    return Err(error);
-                }
-                permit => permit.transpose()?,
-            };
-            let _probe = probe;
             let binding = self.forwarding.outbound_binding(&request)?;
             let socket_failure = Rc::new(std::cell::Cell::new(false));
             let response = self
@@ -619,7 +532,7 @@ impl NetworkRequester {
                     request,
                     plan,
                     Some(membership.clone()),
-                    permit.clone(),
+                    Some(permit.clone()),
                     socket_failure.clone(),
                     timing,
                     &scope,
@@ -650,15 +563,9 @@ impl NetworkRequester {
             };
             // Unavailable/deadline/protocol errors can arise locally or at a
             // downstream node. Do not blame an immediate peer without evidence.
-            let (link, admission, silence) = route::exchange_evidence(exchange, permit.is_some());
-            if let Some(outcome) = link {
-                self.health.observe(&next, outcome)?;
-            }
-            if let Some(permit) = permit {
-                // A downstream overload is not attributable to the immediate
-                // peer. It also must not increase its admission or recover a probe.
-                permit.observe(admission);
-            }
+            let (outcome, silence) = route::exchange_evidence(exchange);
+            // A downstream overload is not attributable to the immediate peer.
+            permit.observe(outcome);
             if let Some(page) = last_page {
                 match silence {
                     Some(true) => self.health.silence_answered(&next),

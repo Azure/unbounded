@@ -9,6 +9,7 @@ pub mod backoff;
 pub mod cache;
 pub mod flow;
 pub mod liveness;
+pub mod peer_health;
 pub mod prefetch;
 pub mod read;
 pub mod rng;

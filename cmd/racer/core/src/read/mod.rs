@@ -1000,10 +1000,10 @@ pub enum Answering {
     /// Nothing against it.
     Answers,
     /// It left one of this node's requests unanswered and has answered
-    /// nothing since ([`crate::liveness::Silence::unanswered`]).
+    /// nothing since ([`crate::peer_health::PeerHealth::unanswered`]).
     Unanswered,
     /// It left a ping unanswered: requests for it fail at once
-    /// ([`crate::liveness::Silence::silent`]).
+    /// ([`crate::peer_health::PeerHealth::silent`]).
     Silent,
 }
 

@@ -116,24 +116,21 @@ pub fn waiter_failure(fault: Fault) -> Option<Response> {
     (fault == Fault::Overloaded).then_some(Response::Overloaded)
 }
 
-/// Evidence about one link, independent of process readiness.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LinkOutcome {
-    Success,
-    Timeout,
-    Refused,
-    ProtocolFailure,
-}
-
-/// Link evidence from one operation. Misses and credential rejections do not
-/// open transport circuits.
-pub fn operation_link_outcome(result: Result<(), Fault>) -> Option<LinkOutcome> {
+/// Peer evidence from one operation. Misses and credential rejections do not
+/// open circuits; cancellation and local overload say nothing about the peer.
+pub fn operation_link_outcome(result: Result<(), Fault>) -> Option<crate::peer_health::Outcome> {
+    use crate::peer_health::Outcome as O;
     match result {
-        Err(Fault::Io | Fault::Os | Fault::Unavailable) => Some(LinkOutcome::Refused),
-        Err(Fault::DeadlineExceeded) => Some(LinkOutcome::Timeout),
-        Err(Fault::BadGateway | Fault::CorruptRecord) => Some(LinkOutcome::ProtocolFailure),
+        Err(
+            Fault::Io
+            | Fault::Os
+            | Fault::Unavailable
+            | Fault::DeadlineExceeded
+            | Fault::BadGateway
+            | Fault::CorruptRecord,
+        ) => Some(O::PeerFailure),
         Err(Fault::Canceled | Fault::Overloaded) => None,
-        _ => Some(LinkOutcome::Success),
+        _ => Some(O::Verified),
     }
 }
 
@@ -146,35 +143,25 @@ pub enum Exchange {
     Failed { fault: Fault, socket_failure: bool },
 }
 
-/// Link, adaptive admission, and silence evidence from one exchange. Only a
-/// socket failure blames the immediate peer; a downstream error never does.
-pub fn exchange_evidence(
-    exchange: Exchange,
-    admitted: bool,
-) -> (
-    Option<LinkOutcome>,
-    crate::flow::AdaptiveOutcome,
-    Option<bool>,
-) {
-    use crate::flow::AdaptiveOutcome as Outcome;
+/// Peer health and silence evidence from one exchange. Only a socket failure
+/// blames the immediate peer; a downstream error never does.
+pub fn exchange_evidence(exchange: Exchange) -> (crate::peer_health::Outcome, Option<bool>) {
+    use crate::peer_health::Outcome as O;
     match exchange {
-        Exchange::Complete { overloaded: true } => {
-            (Some(LinkOutcome::Success), Outcome::Neutral, Some(true))
-        }
-        Exchange::Complete { overloaded: false } => {
-            (Some(LinkOutcome::Success), Outcome::Verified, Some(true))
-        }
+        Exchange::Complete { overloaded: true } => (O::Answered, Some(true)),
+        Exchange::Complete { overloaded: false } => (O::Verified, Some(true)),
         Exchange::Failed {
             fault,
             socket_failure,
         } => (
-            (socket_failure && !admitted).then_some(LinkOutcome::Refused),
             // A local Overloaded is a refused worker quota (ciphertext,
             // request context, receive window). Those quotas already reject
-            // fast and recover by reclaim, and they are per worker, so halving
-            // the node-wide peer limit would throttle every worker for one
-            // worker's budget and take minutes to recover.
-            Outcome::Neutral,
+            // fast and recover by reclaim, so they never halve a peer limit.
+            if socket_failure {
+                O::PeerFailure
+            } else {
+                O::Neutral
+            },
             (!socket_failure && matches!(fault, Fault::DeadlineExceeded | Fault::Canceled))
                 .then_some(false),
         ),
@@ -287,47 +274,33 @@ mod tests {
         assert_eq!(serve_failure(MissingKey), Some(Response::Unavailable));
         assert_eq!(serve_failure(DeadlineExceeded), None);
         assert_eq!(serve_failure(HopBudgetExhausted), None);
-        assert_eq!(operation_link_outcome(Ok(())), Some(LinkOutcome::Success));
-        assert_eq!(
-            operation_link_outcome(Err(NotFound)),
-            Some(LinkOutcome::Success)
-        );
+        use crate::peer_health::Outcome as O;
+        assert_eq!(operation_link_outcome(Ok(())), Some(O::Verified));
+        assert_eq!(operation_link_outcome(Err(NotFound)), Some(O::Verified));
         assert_eq!(
             operation_link_outcome(Err(DeadlineExceeded)),
-            Some(LinkOutcome::Timeout)
+            Some(O::PeerFailure)
         );
     }
 
     #[test]
     fn exchange_evidence_never_blames_downstream() {
-        use crate::flow::AdaptiveOutcome as A;
+        use crate::peer_health::Outcome as O;
         let failed = |fault, socket_failure| Exchange::Failed {
             fault,
             socket_failure,
         };
-        assert_eq!(
-            exchange_evidence(Exchange::Complete { overloaded: true }, true).0,
-            Some(LinkOutcome::Success)
-        );
-        assert_eq!(
-            exchange_evidence(failed(Fault::Io, true), false).0,
-            Some(LinkOutcome::Refused)
-        );
-        assert_eq!(exchange_evidence(failed(Fault::Io, true), true).0, None);
-        assert_eq!(exchange_evidence(failed(Fault::Io, false), false).0, None);
-        assert!(matches!(
-            exchange_evidence(Exchange::Complete { overloaded: true }, false).1,
-            A::Neutral
-        ));
-        assert!(matches!(
-            exchange_evidence(Exchange::Complete { overloaded: false }, false).1,
-            A::Verified
-        ));
-        // Local quota refusals do not shrink node-wide peer admission.
-        assert!(matches!(
-            exchange_evidence(failed(Fault::Overloaded, false), false).1,
-            A::Neutral
-        ));
+        for (exchange, outcome) in [
+            (Exchange::Complete { overloaded: true }, O::Answered),
+            (Exchange::Complete { overloaded: false }, O::Verified),
+            (failed(Fault::Io, true), O::PeerFailure),
+            (failed(Fault::Io, false), O::Neutral),
+            (failed(Fault::DeadlineExceeded, false), O::Neutral),
+            // Local quota refusals do not shrink peer admission.
+            (failed(Fault::Overloaded, false), O::Neutral),
+        ] {
+            assert_eq!(exchange_evidence(exchange).0, outcome, "{exchange:?}");
+        }
     }
 
     #[test]
@@ -348,11 +321,7 @@ mod tests {
             (failed(Io, false), None),
             (failed(Overloaded, false), None),
         ] {
-            assert_eq!(
-                exchange_evidence(exchange, false).2,
-                silence,
-                "{exchange:?}"
-            );
+            assert_eq!(exchange_evidence(exchange).1, silence, "{exchange:?}");
         }
     }
 

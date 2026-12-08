@@ -11,25 +11,19 @@
 //! Application authentication, error
 //! classification, request deadlines, and cancellation policy stay with callers.
 //!
-//! Endpoint circuits, adaptive admission, and handoffs use distinct
-//! ownership rules.
+//! Handoffs use their own ownership rules.
 #![deny(unsafe_op_in_unsafe_fn)]
 
 /// Progress prediction and bounded synchronous reclamation.
 pub mod progress;
 
-mod adaptive;
 mod handoff;
 mod pool_account;
 
-pub use adaptive::{
-    Adaptive, Config as AdaptiveConfig, Event as AdaptiveEvent, Observer as AdaptiveObserver,
-    Permit as AdaptivePermit,
-};
 pub use handoff::{Admission as HandoffAdmission, Admitted, Handoff, Offer};
 pub use page_alloc::PoolStats;
 pub use pool_account::QuotaPoolAccount;
-pub use racer_core::flow::{AdaptiveOutcome, Circuits, Class, Error, Probe, Result};
+pub use racer_core::flow::{Class, Error, Result};
 
 use std::{
     cell::{Cell, RefCell},

@@ -1,12 +1,9 @@
-//! Pure flow-control mechanisms shared with `flow-control`: resource classes, endpoint circuits,
-//! and the evidence adaptive admission consumes. `flow-control` re-exports them and adds the
-//! IO-bound parts (quotas, charged buffers, adaptive admission, and handoffs).
+//! Pure flow-control mechanisms shared with `flow-control`: resource classes, errors and
+//! deadlines. `flow-control` re-exports them and adds the IO-bound parts (quotas, charged
+//! buffers, and handoffs).
 //!
 //! Callers pass time in; nothing here reads clocks, spawns threads, or reads OS randomness.
 
-mod circuit;
-
-pub use circuit::{Circuits, Probe};
 use std::time::{Duration, Instant};
 
 /// Admission failures, independent of application error policy.
@@ -74,17 +71,4 @@ impl Deadline {
     pub fn elapsed(self, now: Instant) -> bool {
         matches!(self, Self::At(at) if now >= at)
     }
-}
-
-/// Caller-classified evidence, independent of application errors.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AdaptiveOutcome {
-    /// Authenticated successful work provides recovery evidence.
-    Verified,
-
-    /// A failure attributable to the immediate peer opens its circuit.
-    PeerFailure,
-
-    /// No evidence should affect admission or peer recovery.
-    Neutral,
 }

@@ -154,7 +154,8 @@ pub struct NodeState {
 
     profiling: std::sync::OnceLock<Arc<crate::profiling::ProfilingController>>,
 
-    peer_admission: Arc<crate::peer::AdaptivePeers>,
+    /// Each worker's share of the node's peer admission limits.
+    peer_limits: crate::topology::PeerLimits,
 
     ingress: Arc<crate::admission::Ingress>,
 
@@ -233,10 +234,14 @@ impl NodeState {
         let count = workers.len();
         let map = Arc::new(WorkerMap::new(workers.clone())?);
         let metrics = crate::telemetry::Metrics::for_workers(count)?;
-        let peer_admission =
-            crate::peer::AdaptivePeers::new(peer_config, metrics[0].clone(), clock.clone())?;
+        peer_config.validate()?;
+        // The total is a fixed cap, published once for dashboards.
+        metrics[0].set_gauge(
+            crate::telemetry::Gauge::PeerAdmissionLimit,
+            peer_config.total as u64,
+        );
         Ok(Self {
-            peer_admission,
+            peer_limits: peer_config.per_worker(count),
             devices: None,
             gpu: Default::default(),
             inventory: Arc::new(crate::rdma::Inventory::default()),
@@ -1343,20 +1348,18 @@ impl WorkerApplication {
             None
         };
 
-        let paths = Rc::new(
-            Paths::new(
-                // Silence: the rank 0 watch's
-                // allowance, and one peer attempt per ping.
-                Rc::new(
-                    LinkHealth::new(
-                        crate::topology::LINK_HEALTH_CAPACITY,
-                        runtime.reactor.ctx().clock.clone(),
-                    )
-                    .with_silence(config.request_timeout / 2, config.peer_attempt_timeout),
-                ),
-            )
-            .with_peer_admission(node.peer_admission.for_worker(&metrics)),
-        );
+        let paths = Rc::new(Paths::new(
+            // Silence: the rank 0 watch's
+            // allowance, and one peer attempt per ping.
+            Rc::new(
+                LinkHealth::new(
+                    crate::topology::LINK_HEALTH_CAPACITY,
+                    runtime.reactor.ctx().clock.clone(),
+                )
+                .with_silence(config.request_timeout / 2, config.peer_attempt_timeout)
+                .with_limits(node.peer_limits, metrics.clone()),
+            ),
+        ));
         let placement = Rc::new(Placement::new(0));
         let network = Rc::new(crate::peer::PeerNetwork::new(
             config.node.clone(),

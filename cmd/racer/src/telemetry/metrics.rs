@@ -964,15 +964,9 @@ impl Metrics {
     pub fn gpu_shared(&self) -> Arc<crate::gpu_telemetry::GpuTelemetry> {
         self.gpu.clone()
     }
-    pub(crate) fn writer_shard(&self) -> usize {
-        self.shard
-    }
     #[cfg(test)]
     pub(crate) fn writer_count(&self, event: Event) -> u64 {
         self.core.count_on(self.shard, event)
-    }
-    pub(crate) fn record_on(&self, shard: usize, event: Event, amount: u64) {
-        self.core.add_on(shard, event, amount);
     }
     pub fn count(&self, event: Event) -> u64 {
         self.core.count(event)

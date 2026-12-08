@@ -252,15 +252,12 @@ fn signed_tcp_case(env: &racer_io::Env, case: &str) {
     );
     let destination_auth = Rc::new(Forwarding::new(signers[2].clone()));
     let metrics = crate::telemetry::Metrics::default();
-    let adaptive = crate::peer::AdaptivePeers::new(
-        Default::default(),
-        metrics.clone(),
-        racer_io::Clock::host(),
-    )
-    .unwrap();
-    let paths = Rc::new(
-        Paths::new(Rc::new(LinkHealth::on(env.ctx.clock.clone()))).with_peer_admission(adaptive),
-    );
+    let paths = Rc::new(Paths::new(Rc::new(
+        LinkHealth::on(env.ctx.clock.clone()).with_limits(
+            crate::peer::Config::default().per_worker(1),
+            metrics.clone(),
+        ),
+    )));
     let relay = destination_network.clone();
     let server = server::PeerServer::for_test(
         io,

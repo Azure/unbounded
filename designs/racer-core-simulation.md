@@ -25,8 +25,8 @@ scenario and a choice stream (seed) always give the same trace hash.
 
 Path: `cmd/racer/core`, crate `racer-core`, lib `racer_core`.
 
-Depends only on `topology`, `racer-wire`, and `sha2`. Its `flow` module holds the pure
-flow-control parts (resource classes, endpoint circuits, adaptive evidence) that `flow-control`
+Depends only on `topology`, `racer-wire`, `sha2`, `arrayvec`, and `indexmap`. Its `flow` module
+holds the pure flow-control parts (resource classes, errors, deadlines) that `flow-control`
 re-exports.
 
 ### Purity rules
@@ -43,11 +43,13 @@ re-exports.
 | Module | Contents |
 | --- | --- |
 | `admission` | `ResourceClass`, `Limits`, `Floors`, and `Rules` (progress and weighted admission) |
-| `flow` | `Class`, the flow-control `Error`, endpoint `Circuits` with their probes, and `AdaptiveOutcome` |
+| `flow` | `Class`, the flow-control `Error`, and `Deadline` |
+| `backoff` | `Backoff`, the one exponential retry curve helper, and the `REMOTE` curve for peers and prefetch owners |
+| `peer_health` | `PeerHealth`: one worker's bounded table of each peer's circuit, adaptive concurrency limit, and silence |
 | `cache` | `TickLru`, `OrderedLru`, per-cache reclaim lanes (`Grouping`, `Lanes`), segment value and retention scoring |
 | `prefetch` | Prefetch priorities, owner peer-operation pages and result records, the owner fill budget (`OwnerBudget`), retry backoff |
 | `rng` | `SplitMix64`, the explicit deterministic RNG |
-| `liveness` | `Silence` (silent next hops and pings) |
+| `liveness` | `Watch` (one peer's silence and pings) and silence `Timing` |
 | `route` | Direct-route rules shared by app and wire (`validate`, `decide_hop`), failure tables, exchange outcomes, and response validity rules |
 | `read` | Errors, worker map, peer responses, metadata refresh, serve and persist policy, range slots, candidate order and response classes |
 | `read::budget` | `AcquisitionBudget` and hot page shedding (`shed_hot_page`) |

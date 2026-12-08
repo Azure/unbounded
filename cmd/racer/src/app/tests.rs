@@ -3953,14 +3953,14 @@ fn assembly_applies_configured_client_request_timeout() {
 }
 
 #[test]
-fn worker_requesters_share_configured_admission_and_production_metrics() {
+fn worker_requesters_split_configured_admission_and_record_production_metrics() {
     use crate::telemetry::Event;
     use crate::telemetry::Gauge;
     let env = racer_io::Env::host();
     let mut config = crate::test_support::cluster::config(false);
     config.peer_admission = crate::peer::Config {
         total: 2,
-        per_peer: 1,
+        per_peer: 2,
         ..Default::default()
     };
     let node = Arc::new(
@@ -3974,12 +3974,14 @@ fn worker_requesters_share_configured_admission_and_production_metrics() {
     );
     let (first, _, _) = local_worker(&env, &config, &node, 0);
     let (second, _, _) = local_worker(&env, &config, &node, 1);
-    let a = first.peer_requester.admission();
-    let b = second.peer_requester.admission();
+    let a = first.peer_requester.link_health();
+    let b = second.peer_requester.link_health();
     let peer = NodeId("test-peer".into());
+    // Each worker admits its own share: one exchange per peer and in total.
     let permit = a.acquire(&peer).unwrap();
-    assert!(matches!(b.acquire(&peer), Err(Error::Overloaded)));
-    assert_eq!(node.metrics[1].1.count(Event::PeerAdmissionAccepted), 1);
+    assert!(matches!(a.acquire(&peer), Err(Error::Overloaded)));
+    let other = b.acquire(&peer).unwrap();
+    assert_eq!(node.metrics[1].1.count(Event::PeerAdmissionAccepted), 2);
     assert_eq!(node.metrics[1].1.count(Event::PeerAdmissionRejected), 1);
     assert_eq!(
         node.metrics[0].1.writer_count(Event::PeerAdmissionAccepted),
@@ -3987,23 +3989,21 @@ fn worker_requesters_share_configured_admission_and_production_metrics() {
     );
     assert_eq!(
         node.metrics[1].1.writer_count(Event::PeerAdmissionAccepted),
-        0
+        1
     );
     assert_eq!(
         node.metrics[0].1.writer_count(Event::PeerAdmissionRejected),
-        0
-    );
-    assert_eq!(
-        node.metrics[1].1.writer_count(Event::PeerAdmissionRejected),
         1
     );
-    assert_eq!(node.metrics[1].1.gauge(Gauge::PeerExchanges), 1);
+    assert_eq!(node.metrics[1].1.gauge(Gauge::PeerExchanges), 2);
     assert_eq!(node.metrics[1].1.gauge(Gauge::PeerAdmissionLimit), 2);
     permit.observe(crate::peer::Outcome::PeerFailure);
     assert_eq!(node.metrics[0].1.writer_count(Event::PeerLinkFailure), 1);
     assert_eq!(node.metrics[1].1.writer_count(Event::PeerLinkFailure), 0);
-    assert!(!b.available(&peer));
-    drop(permit);
+    // Workers keep separate peer health.
+    assert!(!a.available(&peer).unwrap());
+    assert!(b.available(&peer).unwrap());
+    drop((permit, other));
     assert_eq!(node.metrics[1].1.gauge(Gauge::PeerExchanges), 0);
 }
 

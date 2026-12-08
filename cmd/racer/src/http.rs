@@ -141,14 +141,14 @@ pub struct State {
 /// Checkout permits remain owned until the connection reaches its fence.
 #[derive(Default)]
 pub(crate) struct PeerExchange {
-    pub(crate) admission: Option<std::sync::Arc<crate::peer::Permit>>,
+    pub(crate) admission: Option<Rc<crate::peer::Permit>>,
 
     pub(crate) connect_failure: Option<Rc<std::cell::Cell<bool>>>,
 }
 
 impl PeerExchange {
     pub(crate) fn new(
-        admission: Option<std::sync::Arc<crate::peer::Permit>>,
+        admission: Option<Rc<crate::peer::Permit>>,
         connect_failure: Option<Rc<std::cell::Cell<bool>>>,
     ) -> Self {
         Self {
@@ -369,7 +369,7 @@ pub fn pool_with_limits(
 pub(crate) fn checkout_peer<'a>(
     pool: &'a HttpPool,
     endpoint: &'a Endpoint,
-    peer: Option<std::sync::Arc<crate::peer::Permit>>,
+    peer: Option<Rc<crate::peer::Permit>>,
     failure: Option<Rc<std::cell::Cell<bool>>>,
     scope: &'a RequestScope,
 ) -> Operation<'a, ConnectionLease> {
@@ -693,7 +693,6 @@ pub(crate) mod tests {
         let degree = (2.83 * 100_000f64.sqrt()).ceil() as usize;
         assert!(4 * degree <= crate::topology::LINK_HEALTH_CAPACITY);
         const {
-            assert!(crate::peer::CAPACITY >= crate::topology::LINK_HEALTH_CAPACITY);
             assert!(MAX_ENDPOINTS > crate::topology::LINK_HEALTH_CAPACITY);
         }
     }
@@ -735,20 +734,25 @@ pub(crate) mod tests {
         use http1::connection::State as _;
         for adaptive in [false, true] {
             let metrics = Metrics::default();
-            let peers = crate::peer::AdaptivePeers::new(
+            let peers = crate::topology::LinkHealth::new(
+                crate::topology::LINK_HEALTH_CAPACITY,
+                racer_io::Clock::host(),
+            )
+            .with_limits(
                 crate::peer::Config {
                     total: 1,
                     per_peer: 1,
                     ..Default::default()
-                },
+                }
+                .per_worker(1),
                 metrics.clone(),
-                racer_io::Clock::host(),
-            )
-            .unwrap();
+            );
             let peer = adaptive.then(|| {
-                peers
-                    .acquire(&racer_wire::control::NodeId("peer".into()))
-                    .unwrap()
+                Rc::new(
+                    peers
+                        .acquire(&racer_wire::control::NodeId("peer".into()))
+                        .unwrap(),
+                )
             });
             let mut state = State::default();
             state.attach(State {
@@ -2259,18 +2263,21 @@ pub(crate) mod tests {
                 let reactor = Rc::new(Reactor::new(admission.clone(), &env));
                 let pool = new_pool(reactor.clone(), admission, 1);
                 let metrics = Metrics::default();
-                let peers = crate::peer::AdaptivePeers::new(
+                let peers = crate::topology::LinkHealth::new(
+                    crate::topology::LINK_HEALTH_CAPACITY,
+                    racer_io::Clock::host(),
+                )
+                .with_limits(
                     crate::peer::Config {
                         total: 1,
                         per_peer: 1,
                         ..Default::default()
-                    },
+                    }
+                    .per_worker(1),
                     metrics.clone(),
-                    racer_io::Clock::host(),
-                )
-                .unwrap();
+                );
                 let node = racer_wire::control::NodeId("peer".into());
-                let permit = peers.acquire(&node).unwrap();
+                let permit = Rc::new(peers.acquire(&node).unwrap());
                 let failure = Rc::new(std::cell::Cell::new(false));
                 let scope = RequestScope::host(
                     crate::model::RequestId([88; 16]),
@@ -2299,7 +2306,7 @@ pub(crate) mod tests {
                 drop(checkout);
                 drop(permit);
                 assert_eq!(failure.get(), blame);
-                assert_eq!(peers.available(&node), !blame);
+                assert_eq!(peers.available(&node).unwrap(), !blame);
                 assert_eq!(metrics.count(Event::PeerLinkFailure), u64::from(blame));
                 assert_eq!(metrics.gauge(Gauge::PeerExchanges), 0);
             }

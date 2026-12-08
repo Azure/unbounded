@@ -874,6 +874,15 @@ notices:
         link: https://docs.rs/crate/httparse/1.10.1/source/LICENSE-APACHE
       - name: MIT License
         link: https://docs.rs/crate/httparse/1.10.1/source/LICENSE-MIT
+  - dependency: indexmap
+    ecosystem: cargo
+    copyright:
+      - Copyright (c) 2016--2017
+    license:
+      - name: Apache License, Version 2.0
+        link: https://docs.rs/crate/indexmap/2.14.2/source/LICENSE-APACHE
+      - name: MIT License
+        link: https://docs.rs/crate/indexmap/2.14.2/source/LICENSE-MIT
   - dependency: io-uring
     ecosystem: cargo
     copyright:

@@ -1168,7 +1168,7 @@ impl Drop for CloseWatch {
 /// its errno separately in HttpPool.
 fn observe_read(
     result: Result<usize>,
-    permit: &Option<std::sync::Arc<super::Permit>>,
+    permit: &Option<Rc<super::Permit>>,
     failure: &Rc<std::cell::Cell<bool>>,
     scope: &RequestScope,
 ) -> Result<usize> {
@@ -1366,7 +1366,7 @@ impl Transfers {
         request: SignedRequest,
         plan: TransportPlan,
         membership: Option<std::sync::Arc<crate::topology::Membership>>,
-        peer_admission: Option<std::sync::Arc<super::Permit>>,
+        peer_admission: Option<Rc<super::Permit>>,
         failure: Rc<std::cell::Cell<bool>>,
         timing: Option<&'a mut super::PageTiming<'_>>,
         scope: &'a RequestScope,
@@ -1402,7 +1402,7 @@ impl Transfers {
         request: SignedRequest,
         plan: TransportPlan,
         membership: Option<std::sync::Arc<crate::topology::Membership>>,
-        peer_admission: Option<std::sync::Arc<super::Permit>>,
+        peer_admission: Option<Rc<super::Permit>>,
         failure: Rc<std::cell::Cell<bool>>,
         mut timing: Option<&'a mut super::PageTiming<'_>>,
         scope: &'a RequestScope,
@@ -1541,7 +1541,7 @@ impl Transfers {
         endpoint: &crate::http::Endpoint,
         request: &SignedRequest,
         plan: TransportPlan,
-        peer_admission: &Option<std::sync::Arc<super::Permit>>,
+        peer_admission: &Option<Rc<super::Permit>>,
         failure: &Rc<std::cell::Cell<bool>>,
         scope: &'a RequestScope,
         mut timing: Option<&mut super::PageTiming<'_>>,
@@ -1723,7 +1723,7 @@ impl Transfers {
         length: usize,
         request: &SignedRequest,
         peer: &NodeId,
-        peer_admission: &Option<std::sync::Arc<super::Permit>>,
+        peer_admission: &Option<Rc<super::Permit>>,
         failure: &Rc<std::cell::Cell<bool>>,
         overflow: Option<Rc<crate::rdma::Links>>,
         codec: &SecurityCodec,
@@ -1773,7 +1773,7 @@ impl Transfers {
         length: usize,
         request: &SignedRequest,
         peer: &NodeId,
-        peer_admission: &Option<std::sync::Arc<super::Permit>>,
+        peer_admission: &Option<Rc<super::Permit>>,
         failure: &Rc<std::cell::Cell<bool>>,
         scope: &RequestScope,
     ) -> Result<(ConnectionLease, super::protocol::ResponseBody)> {
@@ -2131,14 +2131,12 @@ mod tests {
             racer_io::Clock::host().now() + std::time::Duration::from_secs(10),
         )
         .unwrap();
-        let owner = crate::peer::AdaptivePeers::new(
-            Default::default(),
-            Default::default(),
+        let owner = crate::topology::LinkHealth::new(
+            crate::topology::LINK_HEALTH_CAPACITY,
             racer_io::Clock::host(),
-        )
-        .unwrap();
+        );
         let node = racer_wire::control::NodeId("peer".into());
-        let permit = Some(owner.acquire(&node).unwrap());
+        let permit = Some(Rc::new(owner.acquire(&node).unwrap()));
         let failed = Rc::new(std::cell::Cell::new(false));
         for error in [
             Error::Overloaded,
@@ -2153,11 +2151,11 @@ mod tests {
                 Err(error)
             );
             assert!(!failed.get());
-            assert!(owner.available(&node));
+            assert!(owner.available(&node).unwrap());
         }
         assert_eq!(observe_read(Ok(0), &permit, &failed, &scope), Ok(0));
         assert!(failed.get());
-        assert!(!owner.available(&node));
+        assert!(!owner.available(&node).unwrap());
         failed.set(false);
         scope.cancel().unwrap();
         assert_eq!(observe_read(Ok(0), &permit, &failed, &scope), Ok(0));

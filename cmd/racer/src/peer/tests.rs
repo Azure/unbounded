@@ -1414,8 +1414,7 @@ mod encrypted_http {
 mod protocol_socket;
 mod server_fixture;
 mod requester_safety {
-    //! Real socket exchange with the adaptive controller attached to routing/requester.
-    use crate::peer::AdaptivePeers;
+    //! Real socket exchange with peer health limits attached to routing/requester.
     use crate::peer::Outcome;
     use crate::peer::protocol::PeerResponse;
     use crate::peer::transport::RelayResponse;
@@ -1474,25 +1473,23 @@ mod requester_safety {
             .unwrap(),
         );
         let metrics = Metrics::default();
-        let adaptive = AdaptivePeers::new(
-            crate::peer::Config {
-                total: 4,
-                per_peer: 1,
-                ..Default::default()
-            },
-            metrics.clone(),
-            racer_io::Clock::host(),
-        )
-        .unwrap();
+        let health = Rc::new(
+            LinkHealth::on(env.ctx.clock.clone()).with_limits(
+                crate::peer::Config {
+                    total: 4,
+                    per_peer: 1,
+                    ..Default::default()
+                }
+                .per_worker(1),
+                metrics.clone(),
+            ),
+        );
         let node = signers[2].node().clone();
-        let failed = adaptive.acquire(&node).unwrap();
+        let failed = health.acquire(&node).unwrap();
         failed.observe(Outcome::PeerFailure);
         drop(failed);
         std::thread::sleep(Duration::from_millis(260));
-        let paths = Rc::new(
-            Paths::new(Rc::new(LinkHealth::on(env.ctx.clock.clone())))
-                .with_peer_admission(adaptive.clone()),
-        );
+        let paths = Rc::new(Paths::new(health.clone()));
         let forwarding = Rc::new(Forwarding::new(signers[0].clone()));
         let requester = Requester::new(
             paths,
@@ -1596,7 +1593,9 @@ mod requester_safety {
             metrics.count(Event::PeerVerified),
             u64::from(case == "miss")
         );
-        assert_eq!(adaptive.available(&node), case == "miss");
+        // A signed overload proves the peer answers: it closes the circuit
+        // without raising the limit.
+        assert_eq!(health.available(&node).unwrap(), case != "corrupt");
         assert_eq!(metrics.gauge(Gauge::PeerExchanges), 0);
     }
 }
@@ -1866,16 +1865,12 @@ mod timing {
         );
         let metrics = Metrics::default();
         let requester = Requester::new(
-            Rc::new(
-                Paths::new(Rc::new(LinkHealth::on(env.ctx.clock.clone()))).with_peer_admission(
-                    crate::peer::AdaptivePeers::new(
-                        Default::default(),
-                        metrics.clone(),
-                        racer_io::Clock::host(),
-                    )
-                    .unwrap(),
+            Rc::new(Paths::new(Rc::new(
+                LinkHealth::on(env.ctx.clock.clone()).with_limits(
+                    crate::peer::Config::default().per_worker(1),
+                    metrics.clone(),
                 ),
-            ),
+            ))),
             Rc::new(Forwarding::new(signers[0].clone())),
             transfers,
             Rc::new(
@@ -2189,208 +2184,143 @@ fn page_timing_duration_conversion_saturates_and_reversed_clock_is_zero() {
     assert_eq!(metrics.count(Event::PeerPageCensored), 1);
     assert_eq!(metrics.count(Event::PeerPageCheckoutNs), 0);
 }
-mod adaptive {
+mod peer_limits {
+    //! Peer admission limits in each worker's peer health.
     use crate::peer::*;
-    #[test]
-    fn churn_cannot_evict_neutral_probe_backoff_with_old_update_time() {
-        let clock = racer_io::SimClock::new(783);
-        let sim_env = clock.ctx(0);
-        let sim_ctx = sim_env.clone();
-        let owner = AdaptivePeers::new(
+    use crate::telemetry::Event;
+    use crate::telemetry::Gauge;
+    use crate::topology::LINK_HEALTH_CAPACITY;
+    use crate::topology::LinkHealth;
+
+    fn limited(
+        clock: racer_io::Clock,
+        total: usize,
+        per_peer: usize,
+        metrics: &Metrics,
+    ) -> LinkHealth {
+        LinkHealth::new(LINK_HEALTH_CAPACITY, clock).with_limits(
             Config {
-                total: 2 * CAPACITY,
-                per_peer: 1,
+                total,
+                per_peer,
                 ..Default::default()
-            },
-            Metrics::default(),
-            sim_ctx.clock.clone(),
-        )
-        .unwrap();
-        let node = NodeId("000-circuit".into());
-        let permit = owner.acquire(&node).unwrap();
-        permit.observe(Outcome::PeerFailure);
-        drop(permit);
-        let held: Vec<_> = (1..CAPACITY)
-            .map(|i| owner.acquire(&NodeId(i.to_string())).unwrap())
-            .collect();
-        clock.advance(Duration::from_secs(61));
-        let probe = owner.acquire(&node).unwrap();
-        drop(probe);
-        assert!(!owner.available(&node));
-        assert!(matches!(
-            owner.acquire(&NodeId("new".into())),
-            Err(Error::Overloaded)
-        ));
-        // Stale internal timestamps are covered by flow-control's generic test.
-        // Service-level churn must preserve this circuit until its retry boundary.
-        assert!(matches!(
-            owner.acquire(&NodeId("new".into())),
-            Err(Error::Overloaded)
-        ));
-        assert!(!owner.available(&node));
-        drop(held);
-    }
-    #[test]
-    fn shared_caps_and_completion_fences() {
-        let metrics = Metrics::default();
-        let owner = AdaptivePeers::new(
-            Config {
-                total: 2,
-                per_peer: 1,
-                ..Default::default()
-            },
+            }
+            .per_worker(1),
             metrics.clone(),
-            racer_io::Clock::host(),
         )
-        .unwrap();
-        let worker = owner.clone();
+    }
+
+    #[test]
+    fn node_limits_split_evenly_across_workers() {
+        let config = Config {
+            total: 4096,
+            per_peer: 512,
+            recovery: Duration::from_secs(2),
+        };
+        let share = config.per_worker(3);
+        assert_eq!((share.total, share.per_peer), (1366, 171));
+        assert_eq!(share.recovery, Duration::from_secs(2));
+        let tiny = Config {
+            total: 1,
+            per_peer: 1,
+            ..config
+        };
+        assert_eq!(tiny.per_worker(8).per_peer, 1);
+        assert_eq!(tiny.per_worker(0).total, 1);
+    }
+
+    #[test]
+    fn caps_and_completion_fences() {
+        let metrics = Metrics::default();
+        let health = limited(racer_io::Clock::host(), 2, 1, &metrics);
         let a = NodeId("a".into());
         let b = NodeId("b".into());
-        let permit = owner.acquire(&a).unwrap();
-        assert!(matches!(worker.acquire(&a), Err(Error::Overloaded)));
+        let permit = Rc::new(health.acquire(&a).unwrap());
+        assert_eq!(health.acquire(&a).err(), Some(Error::Overloaded));
         let io = permit.clone();
         drop(permit);
-        assert!(matches!(worker.acquire(&a), Err(Error::Overloaded)));
-        let second = worker.acquire(&b).unwrap();
-        assert!(matches!(
-            owner.acquire(&NodeId("c".into())),
-            Err(Error::Overloaded)
-        ));
+        assert_eq!(health.acquire(&a).err(), Some(Error::Overloaded));
+        let second = health.acquire(&b).unwrap();
+        assert_eq!(
+            health.acquire(&NodeId("c".into())).err(),
+            Some(Error::Overloaded)
+        );
         assert_eq!(metrics.gauge(Gauge::PeerExchanges), 2);
+        assert_eq!(metrics.count(Event::PeerAdmissionAccepted), 2);
+        assert_eq!(metrics.count(Event::PeerAdmissionRejected), 3);
         drop((io, second));
         assert_eq!(metrics.gauge(Gauge::PeerExchanges), 0);
-        assert!(owner.available(&a));
+        assert!(health.available(&a).unwrap());
         assert_eq!(metrics.count(Event::PeerLinkFailure), 0);
     }
+
     #[test]
     fn recovery_requires_exclusive_verified_probe_and_old_success_cannot_clear_failure() {
         let clock = racer_io::SimClock::new(779);
-        let sim_env = clock.ctx(0);
-        let sim_ctx = sim_env.clone();
-        let owner = AdaptivePeers::new(
-            Config {
-                total: 4,
-                per_peer: 4,
-                ..Default::default()
-            },
-            Metrics::default(),
-            sim_ctx.clock.clone(),
-        )
-        .unwrap();
+        let ctx = clock.ctx(0);
+        let metrics = Metrics::default();
+        let health = limited(ctx.clock.clone(), 4, 4, &metrics);
         let node = NodeId("a".into());
-        let old = owner.acquire(&node).unwrap();
-        let failed = owner.acquire(&node).unwrap();
+        let old = health.acquire(&node).unwrap();
+        let failed = health.acquire(&node).unwrap();
         failed.observe(Outcome::PeerFailure);
         old.observe(Outcome::Verified);
-        assert!(!owner.available(&node));
+        assert!(!health.available(&node).unwrap());
+        assert_eq!(health.limit(&node), 2);
         drop((old, failed));
-        clock.advance(BACKOFF);
-        let probe = owner.acquire(&node).unwrap();
-        assert!(matches!(owner.acquire(&node), Err(Error::Unavailable)));
-        assert!(!owner.available(&node));
-        drop(probe); // Cancellation/unverified completion cannot recover.
-        assert!(!owner.available(&node));
-        clock.advance(RECOVERY);
-        let probe = owner.acquire(&node).unwrap();
-        probe.observe(Outcome::Verified);
-        assert!(!owner.available(&node)); // Still exclusive until its I/O fence.
-        drop(probe);
-        assert!(owner.available(&node));
-        let held: Vec<_> = (0..3).map(|_| owner.acquire(&node).unwrap()).collect();
-        assert!(matches!(owner.acquire(&node), Err(Error::Overloaded)));
-        drop(held);
-    }
-    #[test]
-    fn state_capacity_never_evicts_live_permits_and_ages_retired_entries() {
-        let clock = racer_io::SimClock::new(780);
-        let sim_env = clock.ctx(0);
-        let sim_ctx = sim_env.clone();
-        let owner = AdaptivePeers::new(
-            Config {
-                total: 2 * CAPACITY,
-                per_peer: 1,
-                ..Default::default()
-            },
-            Metrics::default(),
-            sim_ctx.clock.clone(),
-        )
-        .unwrap();
-        let permits: Vec<_> = (0..CAPACITY)
-            .map(|i| owner.acquire(&NodeId(i.to_string())).unwrap())
-            .collect();
-        clock.advance(Duration::from_secs(61));
-        assert!(matches!(
-            owner.acquire(&NodeId("new".into())),
-            Err(Error::Overloaded)
-        ));
-        drop(permits);
-        // Retirement ages from release, not from acquisition.
-        assert!(matches!(
-            owner.acquire(&NodeId("new".into())),
-            Err(Error::Overloaded)
-        ));
-        clock.advance(Duration::from_secs(60));
-        let _permit = owner.acquire(&NodeId("new".into())).unwrap();
-        // The generic test asserts the internal table length. Here verify the
-        // configured capacity accepts exactly that many simultaneously live keys.
-        let held: Vec<_> = (1..CAPACITY)
-            .map(|i| owner.acquire(&NodeId(i.to_string())).unwrap())
-            .collect();
-        assert!(matches!(
-            owner.acquire(&NodeId("overflow".into())),
-            Err(Error::Overloaded)
-        ));
-        drop(held);
-    }
-}
-mod explicit_clock {
-    //! Adaptive admission and link circuits read only the time they are given.
-    use crate::peer::AdaptivePeers;
-    use crate::peer::Outcome;
-    use crate::telemetry::Metrics;
-    use crate::topology::LinkHealth;
-    use racer_core::route::LinkOutcome;
-    use racer_wire::control::NodeId;
-    use std::sync::OnceLock;
-    use std::sync::atomic::AtomicU64;
-    use std::sync::atomic::Ordering;
-    use std::time::Duration;
-    use std::time::Instant;
-
-    static BASE: OnceLock<Instant> = OnceLock::new();
-    static OFFSET_MS: AtomicU64 = AtomicU64::new(0);
-
-    fn clock() -> Instant {
-        *BASE.get_or_init(Instant::now) + Duration::from_millis(OFFSET_MS.load(Ordering::SeqCst))
-    }
-
-    #[test]
-    fn adaptive_peers_back_off_on_the_supplied_clock() {
-        let peers =
-            AdaptivePeers::with_clock(Default::default(), Metrics::default(), clock).unwrap();
-        let node = NodeId("b".into());
-        let permit = peers.acquire(&node).unwrap();
-        permit.observe(Outcome::PeerFailure);
-        drop(permit);
-        assert!(
-            !peers.available(&node),
+        assert_eq!(
+            health.acquire(&node).err(),
+            Some(Error::Unavailable),
             "backoff holds while time stands still"
         );
-        assert!(peers.acquire(&node).is_err());
-        OFFSET_MS.fetch_add(250, Ordering::SeqCst);
-        assert!(
-            peers.acquire(&node).is_ok(),
-            "a probe is admitted after backoff"
+        assert_eq!(metrics.count(Event::PeerCircuitRejected), 1);
+        clock.advance(health.backoff(&node, 1));
+        let probe = health.acquire(&node).unwrap();
+        assert_eq!(metrics.count(Event::PeerProbe), 1);
+        assert_eq!(health.acquire(&node).err(), Some(Error::Unavailable));
+        drop(probe); // An unverified completion renews the backoff.
+        assert!(!health.available(&node).unwrap());
+        clock.advance(health.backoff(&node, 1));
+        let probe = health.acquire(&node).unwrap();
+        probe.observe(Outcome::Verified);
+        drop(probe);
+        assert!(health.available(&node).unwrap());
+        // Every report counts, stale or not.
+        assert_eq!(metrics.count(Event::PeerVerified), 2);
+        assert_eq!(health.limit(&node), 2);
+        let held: Vec<_> = (0..2).map(|_| health.acquire(&node).unwrap()).collect();
+        assert_eq!(health.acquire(&node).err(), Some(Error::Overloaded));
+        drop(held);
+    }
+
+    #[test]
+    fn capacity_never_evicts_live_permits() {
+        let metrics = Metrics::default();
+        let health = limited(
+            racer_io::Clock::host(),
+            2 * LINK_HEALTH_CAPACITY,
+            1,
+            &metrics,
         );
+        let permits: Vec<_> = (0..LINK_HEALTH_CAPACITY)
+            .map(|i| health.acquire(&NodeId(i.to_string())).unwrap())
+            .collect();
+        assert_eq!(
+            health.acquire(&NodeId("new".into())).err(),
+            Some(Error::Overloaded)
+        );
+        drop(permits);
+        // Returned work leaves no record, so a new peer fits at once.
+        assert_eq!(health.tracked_links(), 0);
+        let _permit = health.acquire(&NodeId("new".into())).unwrap();
     }
 
     #[test]
     fn link_health_acquires_at_the_supplied_time() {
         let health = LinkHealth::new(1, racer_io::Clock::host());
         let node = NodeId("b".into());
-        let start = Instant::now();
+        let start = std::time::Instant::now();
         health
-            .observe_at(&node, LinkOutcome::Refused, start)
+            .observe_at(&node, Outcome::PeerFailure, start)
             .unwrap();
         assert!(health.acquire_at(&node, start).is_err());
         let later = start + Duration::from_secs(3600);
