@@ -46,6 +46,9 @@ type detachACRHandler struct {
 	restConfig                              *rest.Config
 	runAzure                                func(context.Context, string, ...string) ([]byte, error)
 	out                                     io.Writer
+	// pollInterval is the time between checks while Azure finishes a delete.
+	// Zero uses registryAuthPollInterval.
+	pollInterval time.Duration
 }
 
 // execute reverts managed ACR authentication to external mode: it sets the
@@ -132,7 +135,12 @@ func (h *detachACRHandler) execute(ctx context.Context) error {
 	}
 
 	if h.removeAzure {
-		if err := h.removePullGrant(ctx); err != nil {
+		// The wait may extend past ctx's deadline by the restart window, so the
+		// Azure cleanup gets its own --timeout.
+		cleanupCtx, cancelCleanup := context.WithTimeout(base, h.timeout)
+		defer cancelCleanup()
+
+		if err := h.removePullGrant(cleanupCtx); err != nil {
 			return err
 		}
 	}
@@ -223,6 +231,12 @@ func (h *detachACRHandler) removePullGrant(ctx context.Context) error {
 		}
 	}
 
+	// Another attach-acr may have set a managed policy while this detach waited
+	// for the nodes. That policy uses the identity and binding removed below.
+	if err := h.checkPolicyStillExternal(ctx); err != nil {
+		return err
+	}
+
 	// --- Phase 2: all ownership checks passed; perform the deletions in the
 	// safe order (grant, binding, identity, then the K8s RBAC grant).
 	if err := h.deleteACRRoleAssignments(ctx, acrID, owned); err != nil {
@@ -239,6 +253,29 @@ func (h *detachACRHandler) removePullGrant(ctx context.Context) error {
 
 	if err := h.removeClusterRoleBinding(ctx); err != nil {
 		return err
+	}
+
+	return nil
+}
+
+// checkPolicyStillExternal fails unless the node-auth policy in gantry-config
+// is still external.
+func (h *detachACRHandler) checkPolicyStillExternal(ctx context.Context) error {
+	source, err := h.client.CoreV1().ConfigMaps(h.namespace).Get(ctx, "gantry-config", metav1.GetOptions{})
+	if err != nil {
+		return fmt.Errorf("re-read gantry-config before removing Azure resources: %w", err)
+	}
+
+	policy := registryauth.Config{Mode: registryauth.ExternalMode}
+	if raw := source.Data[registryauth.ConfigKey]; raw != "" {
+		policy.Mode = ""
+		if err := yaml.Unmarshal([]byte(raw), &policy); err != nil {
+			return fmt.Errorf("re-read node-auth policy before removing Azure resources: %w", err)
+		}
+	}
+
+	if policy.Mode != registryauth.ExternalMode {
+		return fmt.Errorf("node-auth policy changed to mode %q while detach-acr waited; leaving the Azure pull identity, binding and grant in place", policy.Mode)
 	}
 
 	return nil
@@ -292,10 +329,12 @@ func (h *detachACRHandler) findACRRoleAssignments(ctx context.Context, acrID *ar
 		Condition        string
 	}
 
-	// The grant is scoped to the ACR and lives in the ACR's subscription, which
-	// may differ from the AKS cluster's. List at the ACR's subscription scope.
+	// The grant is scoped to the ACR, in the ACR's subscription, which may differ
+	// from the AKS cluster's. List at the ACR itself: Azure CLI lists a scope with
+	// atScope(), which omits assignments below it, so a subscription-scope list
+	// never returns the grant.
 	if err := h.azureJSON(ctx, acrID.SubscriptionID, &raw, "role", "assignment", "list",
-		"--assignee", principalID, "--include-inherited", "--scope", "/subscriptions/"+acrID.SubscriptionID); err != nil {
+		"--assignee", principalID, "--include-inherited", "--scope", acrID.String()); err != nil {
 		return nil, nil, fmt.Errorf("list role assignments for principal %s: %w", principalID, err)
 	}
 
@@ -549,7 +588,12 @@ func (h *detachACRHandler) removeACRIdentityBinding(ctx context.Context, cluster
 		return nil
 	}
 
-	return deleteAKSIdentityBinding(ctx, h.runAzure, h.clusterID, clusterID.SubscriptionID, name, identity.ID)
+	interval := h.pollInterval
+	if interval <= 0 {
+		interval = registryAuthPollInterval
+	}
+
+	return deleteAKSIdentityBinding(ctx, h.runAzure, h.clusterID, clusterID.SubscriptionID, name, identity.ID, interval)
 }
 
 // azureJSON runs an Azure CLI command for a subscription and decodes the JSON

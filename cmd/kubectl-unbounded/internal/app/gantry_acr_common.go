@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/arm"
 )
@@ -142,14 +143,18 @@ func aksIdentityBindingByName(bindings []aksIdentityBinding, name string) *aksId
 }
 
 // deleteAKSIdentityBinding deletes the AKS identity binding named name only
-// when it references identityResourceID. A binding that points at a different
-// identity is refused, so a shared or foreign binding is never touched. Absence
-// of the binding is success.
+// when it references identityResourceID, and waits, checking every interval,
+// until AKS no longer lists it. AKS accepts the delete before it finishes, and
+// the caller deletes the identity next, after which a re-run no longer finds
+// the binding to retry. A binding that points at a different identity is
+// refused, so a shared or foreign binding is never touched. Absence of the
+// binding is success.
 func deleteAKSIdentityBinding(
 	ctx context.Context,
 	runAzure func(context.Context, string, ...string) ([]byte, error),
 	clusterID string,
 	subscriptionID, name, identityResourceID string,
+	interval time.Duration,
 ) error {
 	bindings, err := listAKSIdentityBindings(ctx, runAzure, clusterID, subscriptionID)
 	if err != nil {
@@ -173,7 +178,22 @@ func deleteAKSIdentityBinding(
 		return fmt.Errorf("delete AKS identity binding %q: %w", name, err)
 	}
 
-	return nil
+	for {
+		bindings, err := listAKSIdentityBindings(ctx, runAzure, clusterID, subscriptionID)
+		if err != nil {
+			return err
+		}
+
+		if aksIdentityBindingByName(bindings, name) == nil {
+			return nil
+		}
+
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("wait for AKS identity binding %q to be deleted: %w", name, ctx.Err())
+		case <-time.After(interval):
+		}
+	}
 }
 
 // azureJSONWith runs an Azure CLI command for a subscription and decodes the

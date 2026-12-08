@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -209,6 +210,11 @@ func TestGantryDetachACRForeignBindingIsPreflighted(t *testing.T) {
 				"tags":        map[string]string{"unbounded-cluster-id": attachClusterID},
 			})
 		case "role assignment list":
+			if azureFlag(args, "--scope") != attachACRID {
+				// Like Azure CLI, a list at any other scope omits the ACR grant.
+				return []byte("[]"), nil
+			}
+
 			// An owned ACR pull assignment exists, so a naive implementation would
 			// delete it before noticing the foreign binding.
 			return json.Marshal([]map[string]any{{
@@ -278,6 +284,11 @@ func detachAzureFixture(t *testing.T) (*detachACRHandler, *[]string) {
 			// The owned UAMI exists with the matching tag and a principal.
 			return json.Marshal(map[string]any{"principalId": "principal-1", "tags": map[string]string{"unbounded-cluster-id": attachClusterID}})
 		case "role assignment list":
+			if azureFlag(args, "--scope") != attachACRID {
+				// Like Azure CLI, a list at any other scope omits the ACR grant.
+				return []byte("[]"), nil
+			}
+
 			// One owned ACR pull assignment on the owned principal, carrying the
 			// deterministic ownership-receipt name (the role-assignment API has
 			// no tags property, so the receipt is the assignment's name). The
@@ -310,6 +321,18 @@ func detachAzureCmd(args []string) string {
 	}
 
 	return strings.Join(args[:min(n, len(args))], " ")
+}
+
+// azureFlag returns the value of an Azure CLI flag in args, or "" when it is
+// absent.
+func azureFlag(args []string, flag string) string {
+	for i, arg := range args[:max(len(args)-1, 0)] {
+		if arg == flag {
+			return args[i+1]
+		}
+	}
+
+	return ""
 }
 
 // detachAzureBase returns the subset of detachAzureFixture that does not involve
@@ -408,6 +431,11 @@ func TestGantryDetachACRTrailingSlashACRIDStillMatchesGrant(t *testing.T) {
 		case "identity show":
 			return json.Marshal(map[string]any{"principalId": "principal-1", "tags": map[string]string{"unbounded-cluster-id": attachClusterID}})
 		case "role assignment list":
+			if azureFlag(args, "--scope") != attachACRID {
+				// Like Azure CLI, a list at any other scope omits the ACR grant.
+				return []byte("[]"), nil
+			}
+
 			// The grant was created with the canonical ID (no trailing slash).
 			// The receipt must match even though the detach handler's raw h.acrID
 			// has a trailing slash.
@@ -454,6 +482,11 @@ func TestGantryDetachACRConditionalGrantIsPreserved(t *testing.T) {
 		case "identity show":
 			return json.Marshal(map[string]any{"principalId": "principal-1", "tags": map[string]string{"unbounded-cluster-id": attachClusterID}})
 		case "role assignment list":
+			if azureFlag(args, "--scope") != attachACRID {
+				// Like Azure CLI, a list at any other scope omits the ACR grant.
+				return []byte("[]"), nil
+			}
+
 			// A conditional ACR pull grant on the owned principal (shared, not
 			// created by this installation).
 			return json.Marshal([]map[string]any{{
@@ -501,6 +534,11 @@ func TestGantryDetachACRPreservesForeignGrant(t *testing.T) {
 		case "identity show":
 			return json.Marshal(map[string]any{"principalId": "principal-1", "tags": map[string]string{"unbounded-cluster-id": attachClusterID}})
 		case "role assignment list":
+			if azureFlag(args, "--scope") != attachACRID {
+				// Like Azure CLI, a list at any other scope omits the ACR grant.
+				return []byte("[]"), nil
+			}
+
 			// A customer grant: principal + ACR scope + unconditional AcrPull,
 			// but a name this installation did not create. The attach path may
 			// have reused it.
@@ -548,6 +586,11 @@ func TestGantryDetachACRRemovesRepositoryReaderGrant(t *testing.T) {
 		case "identity show":
 			return json.Marshal(map[string]any{"principalId": "principal-1", "tags": map[string]string{"unbounded-cluster-id": attachClusterID}})
 		case "role assignment list":
+			if azureFlag(args, "--scope") != attachACRID {
+				// Like Azure CLI, a list at any other scope omits the ACR grant.
+				return []byte("[]"), nil
+			}
+
 			// An owned Repository Reader grant, matched by its built-in GUID and
 			// the deterministic ownership-receipt name. The principal must match
 			// the identity show response ("principal-1").
@@ -597,6 +640,11 @@ func TestGantryDetachACRMissingIdentityIsNoOp(t *testing.T) {
 			// The specific "resource not found" error: absence, not a failure.
 			return nil, errors.New("Resource 'pull' was not found")
 		case "role assignment list":
+			if azureFlag(args, "--scope") != attachACRID {
+				// Like Azure CLI, a list at any other scope omits the ACR grant.
+				return []byte("[]"), nil
+			}
+
 			return []byte("[]"), nil
 		case "rest":
 			return []byte(`{"value":[]}`), nil
@@ -606,4 +654,96 @@ func TestGantryDetachACRMissingIdentityIsNoOp(t *testing.T) {
 	}
 
 	require.NoError(t, h.execute(t.Context()))
+}
+
+// TestGantryDetachACRKeepsAzureResourcesWhenPolicyChangesDuringWait verifies
+// detach deletes nothing in Azure when another attach set a managed policy
+// after detach set it to external.
+func TestGantryDetachACRKeepsAzureResourcesWhenPolicyChangesDuringWait(t *testing.T) {
+	h, calls := detachAzureFixture(t)
+	fakeAzure := h.runAzure
+	reattached := false
+
+	h.runAzure = func(ctx context.Context, subscription string, args ...string) ([]byte, error) {
+		if detachAzureCmd(args) == "role assignment list" && !reattached {
+			reattached = true
+
+			source, err := h.client.CoreV1().ConfigMaps(h.namespace).Get(ctx, "gantry-config", metav1.GetOptions{})
+			require.NoError(t, err)
+
+			source.Data[registryauth.ConfigKey] = "mode: aks-identity-binding\nregistry: central.azurecr.io\n"
+			_, err = h.client.CoreV1().ConfigMaps(h.namespace).Update(ctx, source, metav1.UpdateOptions{})
+			require.NoError(t, err)
+		}
+
+		return fakeAzure(ctx, subscription, args...)
+	}
+
+	require.ErrorContains(t, h.execute(t.Context()), "changed to mode")
+
+	for _, c := range *calls {
+		require.NotContains(t, c, "delete", "no Azure resource may be deleted after a managed policy returns")
+	}
+}
+
+// TestGantryDetachACRWaitsForIdentityBindingDeletion verifies detach deletes
+// the pull identity only after AKS stops listing the identity binding it
+// deleted.
+func TestGantryDetachACRWaitsForIdentityBindingDeletion(t *testing.T) {
+	h := detachAzureBase(t)
+	h.pollInterval = time.Millisecond
+
+	uamiName := acrPullIdentityName(attachClusterID)
+	binding := map[string]any{"value": []map[string]any{{
+		"name":       uamiName,
+		"properties": map[string]any{"managedIdentity": map[string]any{"resourceId": attachIdentityID}},
+	}}}
+
+	var (
+		calls             []string
+		listsAfterDelete  int
+		bindingDeleteSent bool
+	)
+
+	h.runAzure = func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		calls = append(calls, strings.Join(args, " "))
+
+		switch detachAzureCmd(args) {
+		case "aks show":
+			return json.Marshal(map[string]any{"id": attachClusterID, "location": "eastus", "fqdn": "cluster.example.com", "provisioningState": "Succeeded"})
+		case "identity show":
+			return json.Marshal(map[string]any{
+				"id":          attachIdentityID,
+				"principalId": "principal-1",
+				"tags":        map[string]string{"unbounded-cluster-id": attachClusterID},
+			})
+		case "role assignment list":
+			return []byte("[]"), nil
+		case "rest --method":
+			if args[2] == "delete" {
+				bindingDeleteSent = true
+
+				return []byte("{}"), nil
+			}
+
+			if bindingDeleteSent {
+				listsAfterDelete++
+				if listsAfterDelete > 2 {
+					return []byte(`{"value":[]}`), nil
+				}
+			}
+
+			return json.Marshal(binding)
+		}
+
+		return []byte("{}"), nil
+	}
+
+	require.NoError(t, h.execute(t.Context()))
+	require.Equal(t, 3, listsAfterDelete, "detach must keep checking until AKS no longer lists the binding")
+
+	identityDelete := slices.IndexFunc(calls, func(c string) bool { return strings.HasPrefix(c, "identity delete") })
+	require.Positive(t, identityDelete, "the owned identity must be deleted")
+	require.True(t, slices.ContainsFunc(calls[:identityDelete], func(c string) bool { return strings.Contains(c, "--method delete") }),
+		"the binding delete must be sent before the identity delete")
 }
