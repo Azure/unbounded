@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sync/atomic"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/fields"
@@ -25,9 +26,11 @@ import (
 
 	v1alpha3 "github.com/Azure/unbounded/api/machina/v1alpha3"
 	"github.com/Azure/unbounded/cmd/agent/internal/installstate"
+	"github.com/Azure/unbounded/internal/provision"
 	daemon "github.com/Azure/unbounded/pkg/agent/daemon"
 	"github.com/Azure/unbounded/pkg/agent/goalstates"
 	"github.com/Azure/unbounded/pkg/agent/isolation"
+	"github.com/Azure/unbounded/pkg/agent/registryauth"
 )
 
 type repaveReconciler struct {
@@ -53,6 +56,10 @@ type repaveReconciler struct {
 	// failure. The repave that follows goes ahead in the current mode instead
 	// of trying the change again at once; the next repave tries it.
 	skipChangeTo isolation.Mode
+	// stackChanges is notified after every repave reconcile that held
+	// installation ownership, since it may have rebuilt or restarted the node
+	// stack. Nil notifies no one.
+	stackChanges registryauth.Changes
 }
 
 // handoffState records that a reprovision took the host over from this daemon.
@@ -130,6 +137,7 @@ func runController(
 	installation *installstate.Store,
 	handoff *handoffState,
 	machineRefSelectable bool,
+	backends ModeBackends,
 ) error {
 	mgr, err := ctrl.NewManager(restCfg, manager.Options{
 		Scheme: newScheme(),
@@ -148,6 +156,9 @@ func runController(
 	defer stopManager(nil)
 
 	c := mgr.GetClient()
+	// Lifecycle work below reports the node-stack changes it makes, so the
+	// registry-auth controller reapplies the managed provider at once.
+	stackChanges := registryauth.NewChanges()
 	machineOperations := &machineOperationTarget{
 		installation:         installation,
 		Client:               c,
@@ -160,6 +171,7 @@ func runController(
 		requestRestart:       func() { stopManager(ErrRestartRequested) },
 		handoff:              handoff,
 		machineRefSelectable: machineRefSelectable,
+		stackChanges:         stackChanges,
 	}
 
 	machineOperationReconciler, err := daemon.NewMachinaMachineOperationReconcilerWithReader(
@@ -183,6 +195,7 @@ func runController(
 		nodeName:         nodeName,
 		nodeOperator:     nodeOperator,
 		handoff:          handoff,
+		stackChanges:     stackChanges,
 	}
 
 	if err := daemon.SetupController(
@@ -193,6 +206,34 @@ func runController(
 	); err != nil {
 		return fmt.Errorf("setup daemon controller: %w", err)
 	}
+
+	// The registry-auth controller runs beside the daemon controller, in its own
+	// manager: it watches only the published policy ConfigMap and this Node, and
+	// configures and verifies the kubelet's credential provider in place without
+	// repaving. It holds installation ownership for each pass, so it never
+	// overlaps a repave, reboot, reset or upgrade. A failure in it never stops
+	// the daemon.
+	go func() {
+		if err := registryauth.Run(mgrCtx, restCfg, registryauth.Options{
+			Name:     "unbounded-agent-registry-auth",
+			Log:      log,
+			NodeName: nodeName,
+			Active: func(l *slog.Logger) (*registryauth.Active, error) {
+				active, err := nodeOperator.FindActiveMachine(l)
+				if err != nil {
+					return nil, err
+				}
+
+				return &registryauth.Active{Name: active.Name, Config: active.Config, Mode: active.Mode}, nil
+			},
+			Executors: registryAuthExecutors(backends),
+			StateDir:  goalstates.AgentConfigDir,
+			Lock:      registryAuthLock(log, installation, registryAuthLockWait),
+			Changes:   stackChanges,
+		}); err != nil {
+			log.Error("registry-auth controller not started", "error", err)
+		}
+	}()
 
 	err = mgr.Start(mgrCtx)
 
@@ -235,3 +276,41 @@ func (r *repaveReconciler) SetupController(b *builder.TypedBuilder[daemon.Reques
 }
 
 var _ daemon.RepaveReconciler = (*repaveReconciler)(nil)
+
+// registryAuthLockWait is how long a registry-auth pass waits for lifecycle
+// work that holds installation ownership before it retries later.
+const registryAuthLockWait = 30 * time.Second
+
+// registryAuthLock returns the registry-auth controller's Options.Lock. A pass
+// holds installation ownership, as the daemon's lifecycle work, bootstrap and
+// reset do while they change the node stack, so a pass never acts on a slot
+// they are replacing. It waits up to wait for the lock, and does not run while
+// an installation is unfinished.
+func registryAuthLock(log *slog.Logger, installation *installstate.Store, wait time.Duration) func(context.Context) (func(), error) {
+	return func(ctx context.Context) (func(), error) {
+		lock, err := installstate.AcquireWithin(ctx, wait, installation.AcquireMutationLock)
+		if err != nil {
+			return nil, err
+		}
+
+		return func() { releaseInstallationLock(log, lock) }, nil
+	}
+}
+
+// registryAuthExecutors runs the registry-auth reconciler's node commands
+// through the same mode backends the daemon operates.
+func registryAuthExecutors(backends ModeBackends) registryauth.Executors {
+	executors := make(registryauth.Executors, len(backends))
+
+	for mode, newBackend := range backends {
+		if newBackend == nil {
+			continue
+		}
+
+		executors[mode] = func(log *slog.Logger, cfg *provision.AgentConfig) registryauth.Executor {
+			return newBackend(log, cfg)
+		}
+	}
+
+	return executors
+}

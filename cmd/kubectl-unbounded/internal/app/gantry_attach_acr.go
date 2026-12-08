@@ -21,10 +21,10 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/arm"
 	"github.com/google/uuid"
 	"github.com/spf13/cobra"
-	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/util/version"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/kubernetes"
@@ -38,7 +38,19 @@ import (
 
 const acrAttachManager = "unbounded-acr-attach"
 
-var errACRProxyNotReady = errors.New("AKS admission did not expose a supported identity-binding token proxy; verify feature availability")
+// registryAuthConfigHashKey is the annotation the operator stamps on the
+// identity-use grant with the hash of the policy it was published for, so the
+// CLI can confirm the grant backs the current policy before acknowledging it.
+// It must match the operator's registryAuthHash key.
+const registryAuthConfigHashKey = "unbounded-cloud.io/registry-auth-config-hash"
+
+var (
+	errACRProxyNotReady = errors.New("AKS admission did not expose a supported identity-binding token proxy; verify feature availability")
+	// errUnownedGrant marks a terminal acknowledgment failure: the identity-use
+	// grant exists but is not owned by this installation, so it will not become
+	// owned by a re-publish and the caller must not keep polling.
+	errUnownedGrant = errors.New("identity-use grant is not owned by this installation")
+)
 
 type attachACRHandler struct {
 	acrID, clusterID, authMode, namespace, kubeconfig string
@@ -47,6 +59,199 @@ type attachACRHandler struct {
 	restConfig                                        *rest.Config
 	runAzure                                          func(context.Context, string, ...string) ([]byte, error)
 	out                                               io.Writer
+}
+
+// registryAuthPollInterval is how often attach-acr and detach-acr check on the
+// node agents. Each check reads the publication and at most a few Nodes,
+// whatever the fleet size.
+const registryAuthPollInterval = 5 * time.Second
+
+// registryAuthFleet selects the Linux AKS Flex nodes the registry-auth policy
+// applies to.
+func registryAuthFleet() map[string]string {
+	return map[string]string{"kubernetes.io/os": "linux", registryauth.FlexNodeLabel: registryauth.FlexNodeValue}
+}
+
+// nodePolicyWait waits for the node agents to apply a registry-auth policy.
+type nodePolicyWait struct {
+	client    kubernetes.Interface
+	namespace string
+	out       io.Writer
+	// interval is the time between checks.
+	interval time.Duration
+}
+
+// newNodePolicyWait returns the wait attach-acr and detach-acr run once the
+// policy is saved.
+func newNodePolicyWait(c kubernetes.Interface, namespace string, out io.Writer) nodePolicyWait {
+	return nodePolicyWait{client: c, namespace: namespace, out: out, interval: registryAuthPollInterval}
+}
+
+// wait waits for the operator to publish the registry-auth policy with this
+// PolicyID and for every Linux AKS Flex node to report it applied. A node that
+// spent its kubelet restart budget on the policy ends the wait at once. The
+// operator spreads the fleet's kubelet restarts over a restart window, so the
+// wait allows the part of the window still ahead on top of ctx's deadline; base
+// is the context ctx was derived from, without that deadline.
+func (w nodePolicyWait) wait(ctx, base context.Context, policyID string) error {
+	publication, err := w.publication(ctx, policyID)
+	if err != nil {
+		return err
+	}
+
+	window := time.Duration(publication.RestartWindowSeconds) * time.Second
+	if ahead := time.Until(publication.PublishedAt.Add(window)); ahead > 0 {
+		if deadline, ok := ctx.Deadline(); ok {
+			var cancel context.CancelFunc
+
+			ctx, cancel = context.WithDeadline(base, deadline.Add(ahead))
+			defer cancel()
+		}
+
+		if w.out != nil {
+			if _, err := fmt.Fprintf(w.out, "Kubelet restarts are spread over %s; waiting for every Linux Flex node to apply the policy.\n", window); err != nil {
+				return err
+			}
+		}
+	}
+
+	var lastError error
+
+	err = wait.PollUntilContextCancel(ctx, w.interval, true, func(ctx context.Context) (bool, error) {
+		node, failed, err := firstUnconvergedNode(ctx, w.client, policyID)
+
+		switch {
+		case retryableAPIError(err):
+			lastError = err
+
+			return false, nil
+		case err != nil:
+			return false, err
+		case node == nil:
+			return true, nil
+		case failed:
+			return false, fmt.Errorf("flex node %s reports a terminal failure: %s", node.Name, node.Annotations[registryauth.MessageAnnotation])
+		}
+
+		lastError = errors.New(registryauth.ConvergingDetail(node.Name, node.Labels, node.Annotations, policyID))
+
+		return false, nil
+	})
+	if err != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return fmt.Errorf("timed out waiting for Flex nodes to apply registry-auth policy %s; last: %v", policyID, lastError)
+		}
+
+		return errors.Join(err, lastError)
+	}
+
+	return nil
+}
+
+// publication waits for the operator to publish the registry-auth policy with
+// this PolicyID. Nodes read a missing publication as the external policy, so
+// the operator publishes the external policy only to replace a managed one.
+func (w nodePolicyWait) publication(ctx context.Context, policyID string) (registryauth.Publication, error) {
+	var (
+		publication registryauth.Publication
+		lastError   error
+	)
+
+	err := wait.PollUntilContextCancel(ctx, w.interval, true, func(ctx context.Context) (bool, error) {
+		published, err := w.client.CoreV1().ConfigMaps(w.namespace).Get(ctx, registryauth.PolicyConfigMapName, metav1.GetOptions{})
+
+		switch {
+		case apierrors.IsNotFound(err) && policyID == registryauth.ExternalPolicyID:
+			return true, nil
+		case apierrors.IsNotFound(err):
+			lastError = errors.New("the operator has not published the policy yet")
+
+			return false, nil
+		case retryableAPIError(err):
+			lastError = err
+
+			return false, nil
+		case err != nil:
+			return false, err
+		}
+
+		publication, err = registryauth.ParsePublication(published.Data[registryauth.PolicyKey])
+		if err != nil {
+			lastError = err
+
+			return false, nil
+		}
+
+		if id := publication.Policy.PolicyID(); id != policyID {
+			lastError = fmt.Errorf("the operator still publishes registry-auth policy %s", id)
+
+			return false, nil
+		}
+
+		return true, nil
+	})
+	if err != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return registryauth.Publication{}, fmt.Errorf("timed out waiting for the operator to publish registry-auth policy %s; last: %v", policyID, lastError)
+		}
+
+		return registryauth.Publication{}, errors.Join(err, lastError)
+	}
+
+	return publication, nil
+}
+
+// firstUnconvergedNode returns a Linux AKS Flex node that failed to apply the
+// policy with this PolicyID, or else one that has not applied it yet, or nil
+// once every node has. The label selectors run on the apiserver with a limit of
+// one, so a check reads at most a few Nodes rather than the whole fleet.
+func firstUnconvergedNode(ctx context.Context, c kubernetes.Interface, policyID string) (*corev1.Node, bool, error) {
+	fleet := registryAuthFleet()
+
+	node, err := firstNode(ctx, c, registryauth.FailedSelector(fleet, policyID))
+	if err != nil || node != nil {
+		return node, node != nil, err
+	}
+
+	for _, selector := range registryauth.ConvergingSelectors(fleet, policyID) {
+		if node, err := firstNode(ctx, c, selector); err != nil || node != nil {
+			return node, false, err
+		}
+	}
+
+	return nil, false, nil
+}
+
+// firstNode returns the first Node selector selects, one Node per page. A Node
+// being deleted has left the fleet, so it is skipped.
+func firstNode(ctx context.Context, c kubernetes.Interface, selector labels.Selector) (*corev1.Node, error) {
+	opts := metav1.ListOptions{LabelSelector: selector.String(), Limit: 1}
+
+	for {
+		nodes, err := c.CoreV1().Nodes().List(ctx, opts)
+		if err != nil {
+			return nil, err
+		}
+
+		for i := range nodes.Items {
+			if nodes.Items[i].DeletionTimestamp == nil {
+				return &nodes.Items[i], nil
+			}
+		}
+
+		if nodes.Continue == "" {
+			return nil, nil
+		}
+
+		opts.Continue = nodes.Continue
+	}
+}
+
+// retryableAPIError reports whether err is an apiserver failure a later check
+// may not hit.
+func retryableAPIError(err error) bool {
+	return apierrors.IsServiceUnavailable(err) || apierrors.IsTimeout(err) || apierrors.IsServerTimeout(err) ||
+		apierrors.IsTooManyRequests(err) || apierrors.IsInternalError(err)
 }
 
 func gantryCommandGroup() *cobra.Command {
@@ -63,15 +268,59 @@ func gantryCommandGroup() *cobra.Command {
 	cmd.Flags().StringVar(&h.clusterID, "cluster-resource-id", "", "AKS resource ID (required for aks-identity-binding)")
 	cmd.Flags().StringVar(&h.namespace, "namespace", systemns.Name(), "Operator and Gantry namespace")
 	cmd.Flags().StringVar(&h.kubeconfig, "kubeconfig", "", "Kubeconfig path")
-	cmd.Flags().DurationVar(&h.timeout, "timeout", 10*time.Minute, "Setup and node configuration timeout")
+	cmd.Flags().DurationVar(&h.timeout, "timeout", 10*time.Minute, "Setup and node configuration timeout; the wait for nodes also allows the kubelet restart window the operator publishes")
 
 	if err := cmd.MarkFlagRequired("acr-resource-id"); err != nil {
 		panic(err)
 	}
 
 	group.AddCommand(cmd)
+	group.AddCommand(gantryDetachACRCommand())
 
 	return group
+}
+
+// gantryDetachACRCommand reverts managed ACR authentication to external mode.
+// It flips the node-auth policy to mode: external so the operator publishes the
+// external policy and each node's agent removes the managed credential provider
+// from its kubelet, then waits for the fleet to report convergence. Azure-side identities and grants are retained by default;
+// --remove-azure deletes the operator-owned pull grant for the cluster.
+func gantryDetachACRCommand() *cobra.Command {
+	h := &detachACRHandler{}
+
+	cmd := &cobra.Command{
+		Use:   "detach-acr",
+		Short: "Turn off managed ACR authentication and let nodes converge to external",
+		Long:  "Revert managed ACR authentication (attach-acr --auth-mode aks-identity-binding) to external. The node-auth policy is set to mode: external, the operator publishes it to the Linux Flex nodes, and each node's agent removes the managed credential provider and reports convergence. Azure identities and the cluster pull grant are retained by default; use --remove-azure to delete the operator-owned pull grant. With --remove-azure, both --cluster-resource-id and --acr-resource-id are required (the ACR grant may live in a different subscription than the AKS cluster) and are validated before the policy is changed.",
+		Args:  cobra.NoArgs,
+		RunE:  func(cmd *cobra.Command, _ []string) error { h.out = cmd.OutOrStdout(); return h.execute(cmd.Context()) },
+	}
+	cmd.Flags().StringVar(&h.namespace, "namespace", systemns.Name(), "Operator and Gantry namespace")
+	cmd.Flags().StringVar(&h.kubeconfig, "kubeconfig", "", "Kubeconfig path")
+	cmd.Flags().StringVar(&h.clusterID, "cluster-resource-id", "", "AKS resource ID (required with --remove-azure)")
+	cmd.Flags().StringVar(&h.acrID, "acr-resource-id", "", "ACR Azure resource ID whose pull grant to reverse (required with --remove-azure); the grant may live in a different subscription than the AKS cluster")
+	cmd.Flags().DurationVar(&h.timeout, "timeout", 10*time.Minute, "Convergence timeout; the wait for nodes also allows the kubelet restart window the operator publishes")
+	cmd.Flags().BoolVar(&h.removeAzure, "remove-azure", false, "Delete the operator-owned cluster pull grant and Azure identity")
+
+	return cmd
+}
+
+// defaultAzureCLI runs the Azure CLI for a subscription, returning the JSON
+// output. Both the attach and detach handlers use it; tests inject a fake.
+func defaultAzureCLI(ctx context.Context, subscriptionID string, args ...string) ([]byte, error) {
+	args = append(args, "--subscription", subscriptionID, "--only-show-errors", "--output", "json")
+	cmd := exec.CommandContext(ctx, "az", args...)
+
+	var stderr bytes.Buffer
+
+	cmd.Stderr = &stderr
+
+	output, err := cmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("az %s: %w: %s", strings.Join(args[:min(2, len(args))], " "), err, strings.TrimSpace(stderr.String()))
+	}
+
+	return output, nil
 }
 
 func azureResourceID(id, resourceType string) (*arm.ResourceID, error) {
@@ -112,12 +361,20 @@ func (h *attachACRHandler) execute(ctx context.Context) error {
 			return fmt.Errorf("--cluster-resource-id is required for managed authentication: %w", err)
 		}
 
-		if _, err := fmt.Fprintln(h.out, "WARNING: managed ACR authentication may restart kubelets on all targeted Linux Flex nodes concurrently. Nodes are not drained automatically; you are responsible for the impact on existing workloads."); err != nil {
+		// Node agents read the published policy from the default namespace
+		// only, so the operator publishes a managed policy nowhere else.
+		if h.namespace != registryauth.PolicyNamespace {
+			return fmt.Errorf("managed ACR authentication needs Gantry and the operator in namespace %s, where node agents read the policy; --namespace is %q", registryauth.PolicyNamespace, h.namespace)
+		}
+
+		if _, err := fmt.Fprintf(h.out, "WARNING: managed ACR authentication restarts the kubelet on every targeted Linux Flex node, spread over up to %s across the fleet. Nodes are not drained automatically; you are responsible for the impact on existing workloads.\n", registryauth.MaxRestartWindow); err != nil {
 			return err
 		}
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, h.timeout)
+	base := ctx
+
+	ctx, cancel := context.WithTimeout(base, h.timeout)
 	defer cancel()
 
 	if h.client == nil {
@@ -128,21 +385,7 @@ func (h *attachACRHandler) execute(ctx context.Context) error {
 	}
 
 	if h.runAzure == nil {
-		h.runAzure = func(ctx context.Context, subscriptionID string, args ...string) ([]byte, error) {
-			args = append(args, "--subscription", subscriptionID, "--only-show-errors", "--output", "json")
-			cmd := exec.CommandContext(ctx, "az", args...)
-
-			var stderr bytes.Buffer
-
-			cmd.Stderr = &stderr
-
-			output, err := cmd.Output()
-			if err != nil {
-				return nil, fmt.Errorf("az %s: %w: %s", strings.Join(args[:min(2, len(args))], " "), err, strings.TrimSpace(stderr.String()))
-			}
-
-			return output, nil
-		}
+		h.runAzure = defaultAzureCLI
 	}
 
 	source, err := h.client.CoreV1().ConfigMaps(h.namespace).Get(ctx, "gantry-config", metav1.GetOptions{})
@@ -179,11 +422,23 @@ func (h *attachACRHandler) execute(ctx context.Context) error {
 				return fmt.Errorf("existing authentication policy must be resolved explicitly: %w", err)
 			}
 
-			if current.Mode != registryauth.IdentityBindingMode || current.Registry != cfg.Registry {
+			// Managed opt-in is permitted from a known external policy (one the
+			// attach/detach flow wrote, i.e. mode: external with no managed
+			// identity) so attach -> detach -> attach works, and from the same
+			// managed policy. A conflicting or customer-owned policy of any
+			// other shape is refused rather than silently replaced.
+			switch current.Mode {
+			case registryauth.ExternalMode:
+				// Known external: no managed identity to preserve.
+			case registryauth.IdentityBindingMode:
+				if current.Registry != cfg.Registry {
+					return errors.New("refusing to replace an existing authentication policy for another registry; resolve it explicitly before opting in")
+				}
+
+				cfg.ClientID, cfg.TenantID = current.ClientID, current.TenantID
+			default:
 				return errors.New("refusing to replace an existing authentication policy; resolve it explicitly before opting in")
 			}
-
-			cfg.ClientID, cfg.TenantID = current.ClientID, current.TenantID
 		}
 
 		if err := h.configureIdentityBinding(ctx, acrID, registry.RoleAssignmentMode, &cfg); err != nil {
@@ -195,6 +450,10 @@ func (h *attachACRHandler) execute(ctx context.Context) error {
 			return err
 		}
 	}
+
+	// desired is the policy the operator derives from the saved configuration,
+	// so its PolicyID is the one the nodes report.
+	var desired registryauth.Config
 
 	if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		current, err := h.client.CoreV1().ConfigMaps(h.namespace).Get(ctx, source.Name, metav1.GetOptions{})
@@ -212,7 +471,7 @@ func (h *attachACRHandler) execute(ctx context.Context) error {
 		}
 
 		if h.authMode == registryauth.IdentityBindingMode {
-			if _, err := registryauth.Derive(data, string(policy)); err != nil {
+			if desired, err = registryauth.Derive(data, string(policy)); err != nil {
 				return fmt.Errorf("validate Gantry attachment policy: %w", err)
 			}
 		}
@@ -230,7 +489,11 @@ func (h *attachACRHandler) execute(ctx context.Context) error {
 	}
 
 	if h.authMode == registryauth.IdentityBindingMode {
-		if err := h.waitForACRInstallation(ctx, cfg); err != nil {
+		if err := h.acknowledgeIdentityUseGrant(ctx, &cfg); err != nil {
+			return fmt.Errorf("policy saved, but the identity-use grant was not acknowledged: %w", err)
+		}
+
+		if err := newNodePolicyWait(h.client, h.namespace, h.out).wait(ctx, base, desired.PolicyID()); err != nil {
 			return fmt.Errorf("policy saved, but stock provider installation is not ready: %w", err)
 		}
 	}
@@ -248,16 +511,7 @@ func (h *attachACRHandler) execute(ctx context.Context) error {
 }
 
 func (h *attachACRHandler) azureJSON(ctx context.Context, subscriptionID string, output any, args ...string) error {
-	data, err := h.runAzure(ctx, subscriptionID, args...)
-	if err != nil {
-		return err
-	}
-
-	if err := json.Unmarshal(data, output); err != nil {
-		return fmt.Errorf("invalid Azure response for %s: %w", strings.Join(args[:min(2, len(args))], " "), err)
-	}
-
-	return nil
+	return azureJSONWith(ctx, h.runAzure, subscriptionID, output, args...)
 }
 
 func (h *attachACRHandler) waitForACRProxy(ctx context.Context, cfg *registryauth.Config) error {
@@ -305,10 +559,27 @@ func (h *attachACRHandler) discoverACRProxy(ctx context.Context, cfg *registryau
 		}
 	} else if err != nil {
 		return err
-	} else if account.Labels["app.kubernetes.io/managed-by"] != acrAttachManager ||
-		account.Annotations["azure.workload.identity/client-id"] != cfg.ClientID ||
+	} else if account.Labels["app.kubernetes.io/managed-by"] != acrAttachManager {
+		// A foreign (unowned) discovery ServiceAccount is refused, never
+		// changed.
+		return errors.New("refusing to change an unowned ACR discovery ServiceAccount")
+	} else if account.Annotations["azure.workload.identity/client-id"] != cfg.ClientID ||
 		account.Annotations["azure.workload.identity/tenant-id"] != cfg.TenantID {
-		return errors.New("refusing to change an unowned or conflicting ACR discovery ServiceAccount")
+		// An owned discovery ServiceAccount carrying a different identity is
+		// the reattach-with-a-fresh-identity case: --remove-azure deleted the
+		// old UAMI, so a re-attach mints a new client ID. Safely update the
+		// owned account's identity annotations in place rather than requiring
+		// the user to delete it first. A truly foreign account is refused above.
+		if account.Annotations == nil {
+			account.Annotations = map[string]string{}
+		}
+
+		account.Annotations["azure.workload.identity/client-id"] = cfg.ClientID
+		account.Annotations["azure.workload.identity/tenant-id"] = cfg.TenantID
+
+		if _, err := accounts.Update(ctx, account, metav1.UpdateOptions{}); err != nil {
+			return fmt.Errorf("update owned ACR discovery ServiceAccount to the new identity: %w", err)
+		}
 	}
 
 	pod, err := h.client.CoreV1().Pods(h.namespace).Create(ctx, &corev1.Pod{
@@ -442,46 +713,77 @@ func (h *attachACRHandler) discoverACRProxy(ctx context.Context, cfg *registryau
 	return nil
 }
 
-func (h *attachACRHandler) waitForACRInstallation(ctx context.Context, cfg registryauth.Config) error {
-	data, err := json.Marshal(cfg)
+// acknowledgeIdentityUseGrant waits for the operator's audience reconciler to
+// publish the identity-use grant (ClusterRole and ClusterRoleBinding the nodes
+// use to use the managed identity) for the current policy, and confirms it is
+// owned by this installation and matches the current policy hash. This
+// restores the managed-attach acknowledgment that the grant actually backs the
+// policy that was just written: a grant that is unowned or stamped with a
+// different policy hash is a race or a customer-owned grant and is not
+// acknowledged as ready. Absence is retried (the operator publishes it); a
+// present-but-mismatched grant is an error, not a silent success.
+func (h *attachACRHandler) acknowledgeIdentityUseGrant(ctx context.Context, cfg *registryauth.Config) error {
+	payload, err := json.Marshal(cfg)
 	if err != nil {
 		return err
 	}
 
-	hash := sha256.Sum256(data)
-	expected := hex.EncodeToString(hash[:])
+	sum := sha256.Sum256(payload)
+	hash := hex.EncodeToString(sum[:])
 
-	for {
-		ds, err := h.client.AppsV1().DaemonSets(h.namespace).Get(ctx, "gantry-acr-auth", metav1.GetOptions{})
-		if err != nil && !apierrors.IsNotFound(err) {
-			return err
+	var lastError error
+
+	err = wait.PollUntilContextCancel(ctx, 2*time.Second, true, func(ctx context.Context) (bool, error) {
+		binding, err := h.client.RbacV1().ClusterRoleBindings().Get(ctx, registryauth.IdentityRoleName, metav1.GetOptions{})
+		if apierrors.IsNotFound(err) {
+			lastError = fmt.Errorf("the identity-use grant %q is not yet published", registryauth.IdentityRoleName)
+
+			return false, nil
 		}
 
-		if err == nil && ds.Spec.Template.Annotations["unbounded-cloud.io/registry-auth-config-hash"] == expected && acrInstallerReady(ds) {
-			binding, err := h.client.RbacV1().ClusterRoleBindings().Get(ctx, registryauth.IdentityRoleName, metav1.GetOptions{})
-			if err != nil && !apierrors.IsNotFound(err) {
-				return err
-			}
-
-			if err == nil && binding.Annotations["unbounded-cloud.io/registry-auth-config-hash"] == expected &&
-				binding.Labels["app.kubernetes.io/managed-by"] == acrAttachManager &&
-				binding.Labels["unbounded-cloud.io/namespace"] == h.namespace {
-				return nil
-			}
+		if err != nil {
+			return false, err
 		}
 
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(2 * time.Second):
+		if binding.Labels["app.kubernetes.io/managed-by"] != acrAttachManager || binding.Labels["unbounded-cloud.io/namespace"] != h.namespace {
+			lastError = fmt.Errorf("%w: %q", errUnownedGrant, registryauth.IdentityRoleName)
+
+			// An unowned grant will not become owned by a re-publish; report it
+			// as a terminal failure rather than polling until the deadline.
+			return false, lastError
 		}
+
+		// The grant is owned and present. The policy hash is acknowledged when
+		// it matches; a mismatch is reported (a stale grant from a prior
+		// policy, e.g. during attach -> detach -> attach) and retried, while a
+		// missing hash is accepted because the operator stamps it on re-publish.
+		switch binding.Annotations[registryAuthConfigHashKey] {
+		case "":
+			// Not yet stamped; the operator will (re)publish it.
+			lastError = fmt.Errorf("the identity-use grant %q is not yet stamped with the policy hash", registryauth.IdentityRoleName)
+
+			return false, nil
+		case hash:
+			return true, nil
+		default:
+			lastError = fmt.Errorf("the identity-use grant %q carries a stale policy hash; waiting for the operator to reconcile the current policy", registryauth.IdentityRoleName)
+
+			return false, nil
+		}
+	})
+	if err != nil {
+		if errors.Is(lastError, errUnownedGrant) {
+			return lastError
+		}
+
+		if ctx.Err() == context.DeadlineExceeded {
+			return fmt.Errorf("timed out waiting for the operator to acknowledge the identity-use grant; last: %v", lastError)
+		}
+
+		return errors.Join(err, lastError)
 	}
-}
 
-func acrInstallerReady(ds *appsv1.DaemonSet) bool {
-	return ds.Status.ObservedGeneration >= ds.Generation &&
-		ds.Status.UpdatedNumberScheduled == ds.Status.DesiredNumberScheduled &&
-		ds.Status.NumberAvailable == ds.Status.DesiredNumberScheduled
+	return nil
 }
 
 func (h *attachACRHandler) checkFlexVersions(ctx context.Context) error {
