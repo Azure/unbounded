@@ -5058,6 +5058,43 @@ fn prune_stale_slab_files_removes_only_extra_worker_files() {
     std::fs::remove_dir_all(&directory).unwrap();
 }
 
+/// Releases before per-worker checkpoints kept both slots in the slab root.
+/// Startup removes those files and leaves per-worker images alone.
+#[test]
+fn prune_legacy_checkpoint_files_removes_only_root_slots() {
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join(format!(
+            "prune-legacy-checkpoints-test-{}",
+            std::process::id()
+        ));
+    let _ = std::fs::remove_dir_all(&root);
+    let real = root.join("real");
+    std::fs::create_dir_all(real.join("worker-0")).unwrap();
+    for name in crate::store::checkpoint::CHECKPOINT_NAMES {
+        std::fs::write(real.join(name), b"old").unwrap();
+        std::fs::write(real.join("worker-0").join(name), b"current").unwrap();
+    }
+    std::os::unix::fs::symlink(&real, root.join("linked")).unwrap();
+
+    // A symlinked slab directory is not followed.
+    super::prune_legacy_checkpoint_files(&root.join("linked"));
+    for name in crate::store::checkpoint::CHECKPOINT_NAMES {
+        assert!(real.join(name).exists());
+    }
+
+    super::prune_legacy_checkpoint_files(&real);
+    for name in crate::store::checkpoint::CHECKPOINT_NAMES {
+        assert!(!real.join(name).exists());
+        assert!(real.join("worker-0").join(name).exists());
+    }
+
+    // Missing directories and files are not errors.
+    super::prune_legacy_checkpoint_files(&real);
+    super::prune_legacy_checkpoint_files(&root.join("missing"));
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
 /// A stale slab file still locked by another instance is kept.
 #[test]
 fn prune_stale_slab_files_skips_locked_files() {

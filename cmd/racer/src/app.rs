@@ -431,6 +431,40 @@ fn prune_stale_slab_files(directory: &std::path::Path, workers: &[WorkerId]) {
     }
 }
 
+/// Remove checkpoints written by releases that kept both generations in the
+/// slab directory root. Current images live in per-worker directories, so these
+/// files are dead weight. A missing directory or file is not an error.
+fn prune_legacy_checkpoint_files(directory: &std::path::Path) {
+    use std::os::fd::AsRawFd;
+
+    let Some(dir) = open_slab_directory_nofollow(directory) else {
+        return;
+    };
+
+    for name in crate::store::checkpoint::CHECKPOINT_NAMES {
+        let path = directory.join(name);
+        let Ok(name) = std::ffi::CString::new(name) else {
+            continue;
+        };
+        // SAFETY: dir is a live directory descriptor and name is NUL-terminated.
+        if unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) } == 0 {
+            eprintln!(
+                "racer: stage=slabs removed legacy checkpoint {}",
+                path.display()
+            );
+            continue;
+        }
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::ENOENT) {
+            eprintln!(
+                "racer: stage=slabs failed to remove legacy checkpoint {}: {}",
+                path.display(),
+                error
+            );
+        }
+    }
+}
+
 /// Open `directory` for reading by resolving each component relative to its
 /// already-open predecessor with `O_NOFOLLOW`, matching the slab startup path
 /// walk in `alloc/src/slab.rs` (`open_private_file`). Returns `None` when any
@@ -592,6 +626,9 @@ impl Application {
                 .collect();
             prune_stale_slab_files(directory, &placed);
         }
+        // Legacy root checkpoints live in the checkpoint directory even when
+        // slab files use RACER_SLAB_DIRECTORIES.
+        prune_legacy_checkpoint_files(&config.slab_directory);
         let sizes = file_storage::size(&config, &workers)?;
         config.slab_bytes = Some(sizes.slab_bytes);
         config.segment_bytes = Some(sizes.segment_bytes);
