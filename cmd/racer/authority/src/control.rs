@@ -174,7 +174,7 @@ impl Authority {
     /// may run at its own rate. Randomness for jitter and nonces is seeded
     /// from `seed`. Listeners in `config` must use fixed ports. Available in
     /// test and simulation builds.
-    #[cfg(any(test, feature = "sim"))]
+    #[cfg(any(test, feature = "dst"))]
     pub fn simulated(
         config: Config,
         os: racer_io::sim::SimOs,

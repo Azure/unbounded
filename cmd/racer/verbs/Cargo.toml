@@ -9,7 +9,7 @@ description = "Bounded paired-thread RDMA verbs ownership and simulated fabric"
 [features]
 default = []
 native = []
-simulation = []
+dst = []
 
 [dependencies]
 futures = "0.3"

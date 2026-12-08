@@ -437,7 +437,7 @@ the thin wrappers: scatter-gather bounds, write flags and immediates,
 completion translation, completion channels, and connection manager event
 copies.
 
-CI builds the crate with no features, simulation, native, and both features.
+CI builds the crate with no features, `dst` (simulation), native, and both features.
 Simulation does not model provider ODP page faults or prove real-hardware
 ordering and throughput. Native transfer tests on target hardware remain
 necessary in addition to these gates.

@@ -658,7 +658,7 @@ pub mod paths {
 }
 
 // Outside tests only the simulation support uses part of it.
-#[cfg(any(test, feature = "sim"))]
+#[cfg(any(test, feature = "dst"))]
 pub(crate) mod fake;
 
 #[cfg(test)]

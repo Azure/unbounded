@@ -95,7 +95,7 @@
 //! - Poll budgets count steps, not time. A slow NIC call blocks the thread.
 //! - The caller owns auth, topology, admission sizing, retries, and timeouts.
 //!
-//! Hardware-free tests: `cargo test -p rdma-verbs --features simulation`.
+//! Hardware-free tests: `cargo test -p rdma-verbs --features dst`.
 mod channel;
 mod control;
 mod ffi;
@@ -118,7 +118,7 @@ pub use pool::{BufferState, DevicePage, RegisteredPage};
 pub use role::{DRAIN_REPORT, OwnerRole, OwnerStop};
 pub use sizing::{BlockCharge, Growth, PoolSizing, PoolSizings};
 
-#[cfg(any(test, feature = "simulation"))]
+#[cfg(any(test, feature = "dst"))]
 pub use ffi::simulation;
 
 pub mod discovery;

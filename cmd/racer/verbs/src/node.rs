@@ -1268,7 +1268,7 @@ const REAPER_POLL: Duration = Duration::from_millis(100);
 pub struct Owner {
     ctx: racer_io::WorkerCtx,
 
-    #[cfg(any(test, feature = "simulation"))]
+    #[cfg(any(test, feature = "dst"))]
     simulation: Option<crate::simulation::Simulation>,
 
     channel: channel::Owner<Command>,
@@ -1398,7 +1398,7 @@ impl Owner {
 
         Self {
             ctx,
-            #[cfg(any(test, feature = "simulation"))]
+            #[cfg(any(test, feature = "dst"))]
             simulation: crate::simulation::current(),
             channel,
             shared,
@@ -1603,7 +1603,7 @@ impl Owner {
 
         self.publish(now);
         self.shared.loop_stats.end(handled);
-        #[cfg(any(test, feature = "simulation"))]
+        #[cfg(any(test, feature = "dst"))]
         self.check_wake();
         Ok(())
     }
@@ -1613,7 +1613,7 @@ impl Owner {
     /// backoff expiry need [`Self::next_wake`]; registrations in flight are
     /// woken by their helper (or held by the simulation). A violation means
     /// a parked owner would sleep forever: a missing timer.
-    #[cfg(any(test, feature = "simulation"))]
+    #[cfg(any(test, feature = "dst"))]
     fn check_wake(&self) {
         if self.simulation.is_none() {
             return;
@@ -1933,7 +1933,7 @@ impl Owner {
         memory: DeviceMemory,
         done: Completer<usize>,
     ) -> std::result::Result<(), (Error, Completer<usize>)> {
-        #[cfg(any(test, feature = "simulation"))]
+        #[cfg(any(test, feature = "dst"))]
         let _simulation = self
             .simulation
             .as_ref()
@@ -1973,7 +1973,7 @@ impl Owner {
             return;
         }
 
-        #[cfg(any(test, feature = "simulation"))]
+        #[cfg(any(test, feature = "dst"))]
         let _simulation = self
             .simulation
             .as_ref()
@@ -2011,7 +2011,7 @@ impl Owner {
             return false;
         }
 
-        #[cfg(any(test, feature = "simulation"))]
+        #[cfg(any(test, feature = "dst"))]
         let _simulation = self
             .simulation
             .as_ref()
@@ -2267,7 +2267,7 @@ impl Owner {
             return Err(Error::InvalidConfiguration);
         }
 
-        #[cfg(any(test, feature = "simulation"))]
+        #[cfg(any(test, feature = "dst"))]
         let _simulation = self
             .simulation
             .as_ref()
@@ -2989,7 +2989,7 @@ fn retirable(pool: &Pool, lost: bool) -> bool {
 
 /// True when an owner with `pending` work has neither a timer (`wake`) nor
 /// an `external` wake source for it.
-#[cfg(any(test, feature = "simulation"))]
+#[cfg(any(test, feature = "dst"))]
 fn missing_wake(pending: bool, wake: Option<Instant>, external: bool) -> bool {
     pending && wake.is_none() && !external
 }

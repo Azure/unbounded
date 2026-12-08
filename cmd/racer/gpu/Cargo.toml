@@ -11,7 +11,7 @@ default = []
 # Load libracer_gpu_cuda.so.1 (native/gpu_cuda.c) at runtime.
 native = []
 # In-process fake GPUs backed by host memory, for tests without hardware.
-simulation = []
+dst = []
 
 [dependencies]
 libc = "0.2"

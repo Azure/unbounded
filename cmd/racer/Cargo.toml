@@ -24,8 +24,8 @@ dst = [
     "racer-wire/test-util",
     "racer-crypto/test-util",
     "racer-io/dst",
-    "rdma-verbs/simulation",
-    "racer-gpu/simulation",
+    "rdma-verbs/dst",
+    "racer-gpu/dst",
     "http1/test-util",
     "topology/test-util",
 ]
@@ -73,8 +73,8 @@ peer-wire = { path = "peer-wire", features = ["test-util"] }
 racer-wire = { path = "wire", features = ["test-util"] }
 racer-crypto = { path = "crypto", features = ["test-util"] }
 racer-io = { path = "io", features = ["dst"] }
-rdma-verbs = { path = "verbs", features = ["simulation"] }
-racer-gpu = { path = "gpu", features = ["simulation"] }
+rdma-verbs = { path = "verbs", features = ["dst"] }
+racer-gpu = { path = "gpu", features = ["dst"] }
 http1 = { path = "http", features = ["test-util"] }
 
 # Keep source locations and inline frames for Parca.

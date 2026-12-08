@@ -22,7 +22,7 @@ use std::{
     },
 };
 
-#[cfg(any(test, feature = "simulation"))]
+#[cfg(any(test, feature = "dst"))]
 #[path = "simulation.rs"]
 pub mod simulation;
 
@@ -115,7 +115,7 @@ pub(crate) struct Caps {
 }
 
 /// `RDMA_VERBS_CAP_MW`: type 2B memory windows.
-#[cfg(any(test, feature = "simulation"))]
+#[cfg(any(test, feature = "dst"))]
 const CAP_MW: u32 = 1;
 
 /// `RDMA_VERBS_CAP_ODP`: implicit on-demand paging for RC writes.
@@ -660,7 +660,7 @@ impl NativeDevice {
 
     /// NUMA node from sysfs (or the simulation), if known.
     pub(crate) fn numa_node(&self) -> Option<usize> {
-        #[cfg(any(test, feature = "simulation"))]
+        #[cfg(any(test, feature = "dst"))]
         if simulation::is_api(&self.api) {
             return simulation::numa_node(self.raw);
         }
@@ -679,9 +679,9 @@ impl NativeDevice {
 
     /// True for the simulated fabric.
     fn simulated(&self) -> bool {
-        #[cfg(any(test, feature = "simulation"))]
+        #[cfg(any(test, feature = "dst"))]
         return simulation::is_api(&self.api);
-        #[cfg(not(any(test, feature = "simulation")))]
+        #[cfg(not(any(test, feature = "dst")))]
         false
     }
 
@@ -841,7 +841,7 @@ pub(crate) fn discover_ports() -> Result<Vec<NativeDevice>> {
 
 /// The simulated API inside a simulation scope, else libibverbs.
 fn load_api() -> Result<Rc<Api>> {
-    #[cfg(any(test, feature = "simulation"))]
+    #[cfg(any(test, feature = "dst"))]
     if simulation::current().is_some() {
         return Ok(simulation::api());
     }
@@ -1171,7 +1171,7 @@ impl NativeRegion {
         let Some(raw) = self.raw else {
             return 0;
         };
-        #[cfg(any(test, feature = "simulation"))]
+        #[cfg(any(test, feature = "dst"))]
         if simulation::is_api(&self.device.api) {
             return simulation::address(raw);
         }
@@ -1434,9 +1434,9 @@ impl Registering {
             done: AtomicBool::new(false),
             raw: AtomicUsize::new(0),
         });
-        #[cfg(any(test, feature = "simulation"))]
+        #[cfg(any(test, feature = "dst"))]
         let inline = simulation::is_api(&device.api);
-        #[cfg(not(any(test, feature = "simulation")))]
+        #[cfg(not(any(test, feature = "dst")))]
         let inline = false;
         let finish = {
             let slot = slot.clone();
@@ -1487,7 +1487,7 @@ impl Registering {
         if !self.slot.done.load(Ordering::Acquire) {
             return false;
         }
-        #[cfg(any(test, feature = "simulation"))]
+        #[cfg(any(test, feature = "dst"))]
         if let Some(device) = &self.device
             && simulation::is_api(&device.api)
             && simulation::registrations_held(device.raw.as_ptr())

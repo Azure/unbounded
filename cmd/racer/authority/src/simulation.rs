@@ -1,6 +1,6 @@
 //! Simulation support for deterministic harnesses outside this crate.
 //!
-//! Not a stable API. Compiled only with the `sim` cargo feature, so the
+//! Not a stable API. Compiled only with the `dst` cargo feature, so the
 //! production binary does not carry it. It exposes what a
 //! deterministic simulation needs to run real [`Authority`](crate::Authority)
 //! instances against the in-memory Kubernetes API that this crate's own
