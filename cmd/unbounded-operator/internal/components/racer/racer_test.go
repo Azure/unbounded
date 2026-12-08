@@ -700,11 +700,10 @@ func TestOverrideCannotShadowOrDuplicateEnv(t *testing.T) {
 	// racer-settings may set RACER_ENABLE_RDMA=false, so a lone override
 	// is held only to the lower floor.
 	require.NoError(t, ValidateDataplaneOverride(original, withEnv(map[string]any{"name": "RACER_MAX_THREADS", "value": "6"})))
-	// An override left over from an earlier release names a retired setting,
-	// which the dataplane no longer reads, so it must be removed rather than
-	// silently ignored.
-	require.ErrorContains(t, ValidateDataplaneOverride(original, withEnv(map[string]any{"name": "RACER_PEER_LISTEN", "value": "[::]:1"})), "RACER_PEER_LISTEN is not a recognized setting")
-	require.ErrorContains(t, ValidateDataplaneOverride(original, withEnv(map[string]any{"name": "RACER_PLAINTEXT_BYTES_PER_WORKER", "value": "1"})), "RACER_PLAINTEXT_BYTES_PER_WORKER is not a recognized setting")
+	// An override left over from an earlier release names retired settings. The
+	// dataplane logs and ignores them, so they cannot wedge the rollout.
+	require.NoError(t, ValidateDataplaneOverride(original, withEnv(map[string]any{"name": "RACER_PEER_LISTEN", "value": "[::]:1"})))
+	require.NoError(t, ValidateDataplaneOverride(original, withEnv(map[string]any{"name": "RACER_PLAINTEXT_BYTES_PER_WORKER", "value": "1"})))
 	require.ErrorContains(t, ValidateDataplaneOverride(original, withEnv(map[string]any{"name": "RACER_CONTROL_SEATS", "value": "16"})), "shadow")
 	require.ErrorContains(t, ValidateDataplaneOverride(original, withEnv(map[string]any{"name": "RACER_NVIDIA", "value": "off"})), "shadow")
 	require.ErrorContains(t, ValidateDataplaneOverride(original, withEnv(map[string]any{"name": "RACER_POD_IP", "value": "10.0.0.1"})), "more than once")

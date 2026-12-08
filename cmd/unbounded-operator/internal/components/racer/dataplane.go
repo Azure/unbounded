@@ -101,6 +101,7 @@ func planDataplaneConfig(ctx context.Context, env *component.Env, plan *componen
 	}
 
 	warnDataplaneConfig(ctx, config.Data)
+	warnRetiredDataplaneSettings("ConfigMap "+dataplaneConfigName, config.Data)
 
 	return config, nil
 }
@@ -316,6 +317,8 @@ func ValidateDataplaneOverride(original, candidate *unstructured.Unstructured) e
 	if problems := dataplaneConfigProblems(settings, true); len(problems) != 0 {
 		return fmt.Errorf("racer DaemonSet container dataplane env is invalid: %s; tune ConfigMap %s instead", strings.Join(problems, "; "), dataplaneConfigName)
 	}
+
+	warnRetiredDataplaneSettings("racer DaemonSet container dataplane env", settings)
 
 	for _, entry := range beforeEnvs {
 		e, ok := entry.(map[string]any)

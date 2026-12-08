@@ -13,6 +13,8 @@ import (
 	"strings"
 	"unicode"
 
+	"k8s.io/klog/v2"
+
 	"github.com/Azure/unbounded/cmd/unbounded-operator/internal/racer/workload"
 	manifests "github.com/Azure/unbounded/deploy/racer"
 )
@@ -44,7 +46,10 @@ type dataplaneSetting struct {
 // so a value it would refuse fails the operator plan instead of rolling Pods
 // into a crash loop. Rules that need the node, such as whether its CPUs can run
 // RACER_MAX_THREADS, are left to the dataplane.
-var dataplaneSettings = func() map[string]dataplaneSetting {
+//
+// retiredDataplaneSettings holds names the dataplane logs and ignores. They are
+// kept separate so a stale racer-settings cannot fail validation.
+var dataplaneSettings, retiredDataplaneSettings = func() (map[string]dataplaneSetting, map[string]bool) {
 	var list []dataplaneSetting
 
 	if err := json.Unmarshal(manifests.DataplaneSettingsJSON, &list); err != nil {
@@ -52,15 +57,19 @@ var dataplaneSettings = func() map[string]dataplaneSetting {
 	}
 
 	settings := make(map[string]dataplaneSetting, len(list))
+	retired := make(map[string]bool)
+
 	for _, setting := range list {
 		if setting.Retired {
+			retired[setting.Name] = true
+
 			continue
 		}
 
 		settings[setting.Name] = setting
 	}
 
-	return settings
+	return settings, retired
 }()
 
 // maxDataplaneValueBytes mirrors MAX_VALUE_BYTES in cmd/racer/src/config/spec.rs.
@@ -186,6 +195,9 @@ func dataplaneConfigProblems(data map[string]string, override bool) []string {
 		setting, known := dataplaneSettings[key]
 
 		switch {
+		case retiredDataplaneSettings[key]:
+			// The dataplane logs and ignores retired names, so a stale
+			// racer-settings cannot block an upgrade.
 		case !known:
 			add(key, "is not a recognized setting; unknown RACER_* variables fail dataplane startup")
 		case setting.OperatorSet:
@@ -222,12 +234,28 @@ func dataplaneConfigProblems(data map[string]string, override bool) []string {
 	return problems
 }
 
-// dataplaneConfigWarnings returns the below-floor settings the dataplane
-// raises to its own minimum at startup, sorted by key. They do not fail
+// retiredDataplaneConfigWarnings returns one warning per retired RACER_* key
+// in data, sorted by key. The dataplane logs and ignores these names.
+func retiredDataplaneConfigWarnings(data map[string]string) []string {
+	var warnings []string
+
+	for key := range data {
+		if strings.HasPrefix(key, "RACER_") && retiredDataplaneSettings[key] {
+			warnings = append(warnings, key+" is retired and ignored")
+		}
+	}
+
+	sort.Strings(warnings)
+
+	return warnings
+}
+
+// dataplaneConfigWarnings returns the retired names and below-floor settings
+// the dataplane ignores or raises at startup, sorted by key. They do not fail
 // reconciliation. Override env is checked with the same rules as
 // dataplaneConfigProblems.
 func dataplaneConfigWarnings(data map[string]string, override bool) []string {
-	var warnings []string
+	warnings := retiredDataplaneConfigWarnings(data)
 
 	if value, ok := data["RACER_MAX_THREADS"]; ok {
 		required, reason := dataplaneThreadFloor(data, override)
@@ -242,6 +270,17 @@ func dataplaneConfigWarnings(data map[string]string, override bool) []string {
 	sort.Strings(warnings)
 
 	return warnings
+}
+
+// warnRetiredDataplaneSettings logs retired names found in source. They do not
+// block reconciliation, but an administrator should know they have no effect.
+func warnRetiredDataplaneSettings(source string, data map[string]string) {
+	warnings := retiredDataplaneConfigWarnings(data)
+	if len(warnings) == 0 {
+		return
+	}
+
+	klog.Warningf("%s: %s", source, strings.Join(warnings, "; "))
 }
 
 // dataplaneDecimal mirrors the dataplane's text and decimal rules: nonempty,

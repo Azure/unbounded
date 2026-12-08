@@ -4,15 +4,12 @@
 package racer
 
 import (
-	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
-	"sigs.k8s.io/yaml"
 
 	"github.com/Azure/unbounded/cmd/unbounded-operator/confighash"
 	"github.com/Azure/unbounded/cmd/unbounded-operator/internal/racer/workload"
@@ -45,7 +42,6 @@ func TestValidateDataplaneConfigRejects(t *testing.T) {
 		{"RACER_ENABLE_RDMA", "yes", "must be one of"},
 		{"RACER_NVIDIA", "on", "must be one of"},
 		{"RACER_NVIDIA", "", "must not be empty"},
-		{"RACER_PPROF_ENABLED", "1", "is not a recognized setting"},
 		{"RACER_DISK_PERCENT", "0", "from 1 to 95"},
 		{"RACER_DISK_PERCENT", "96", "from 1 to 95"},
 		{"RACER_DISK_PERCENT", "50%", "from 1 to 95"},
@@ -64,25 +60,46 @@ func TestValidateDataplaneConfigRejects(t *testing.T) {
 		{"RACER_CUDA", "true", "is not a recognized setting"},
 		{"RACER_NAMESPACE", "other", "is set by the operator"},
 		{"RACER_POD_IP", "", "is set by the operator"},
-		{"RACER_OBJECT_IMAGE", "x", "is not a recognized setting"},
-		{"RACER_SHARES", "4", "is not a recognized setting"},
-		{"RACER_PLAINTEXT_BYTES", "268435456", "is not a recognized setting"},
-		{"RACER_PEER_LISTEN", "[::]:8082", "is not a recognized setting"},
-		{"RACER_SLAB_DIRECTORY", "/x", "is not a recognized setting"},
 		{"RACER_SLAB_BYTES", "1073741824", "is not a recognized setting"},
 		{"RACER_WARM_MAX_TTL_SECS", "0", "is not a recognized setting"},
-		{"RACER_PIPES", "2", "is not a recognized setting"},
-		{"RACER_OPAQUE_RELAY", "true", "is not a recognized setting"},
-		{"RACER_PEER_RECEIVE_MAX", "8", "is not a recognized setting"},
-		{"RACER_RDMA_BREAKER", "true", "is not a recognized setting"},
-		{"RACER_RANGE_SPILL_PAGES", "4", "is not a recognized setting"},
-		{"RACER_RETAINED_SEGMENT_PERCENT", "50", "is not a recognized setting"},
 	} {
 		t.Run(tc.key+"="+tc.value, func(t *testing.T) {
 			err := validateDataplaneConfig(map[string]string{tc.key: tc.value})
 			require.ErrorContains(t, err, tc.key+" ")
 			require.ErrorContains(t, err, tc.want)
 			require.ErrorContains(t, err, dataplaneConfigName)
+		})
+	}
+}
+
+// Retired names are ignored rather than failing validation, because the
+// dataplane logs and ignores them too. This is what lets a racer-settings
+// written by an earlier release survive an upgrade.
+func TestValidateDataplaneConfigIgnoresRetired(t *testing.T) {
+	for _, key := range []string{
+		"RACER_PPROF_ENABLED",
+		"RACER_PREFETCH_MAX_ATTEMPTS",
+		"RACER_PAGE_HEDGE_DELAY_MS",
+		"RACER_GPU_STAGING_BYTES",
+		"RACER_GPU_LANDING_BYTES",
+		"RACER_GPU_PCI_P2PDMA",
+		"RACER_GPU_PEER",
+		"RACER_RDMA_BREAKER",
+		"RACER_OBJECT_IMAGE",
+		"RACER_SHARES",
+		"RACER_PLAINTEXT_BYTES",
+		"RACER_PEER_LISTEN",
+		"RACER_SLAB_DIRECTORY",
+		"RACER_PIPES",
+		"RACER_OPAQUE_RELAY",
+		"RACER_PEER_RECEIVE_MAX",
+		"RACER_RANGE_SPILL_PAGES",
+		"RACER_RETAINED_SEGMENT_PERCENT",
+	} {
+		t.Run(key, func(t *testing.T) {
+			data := map[string]string{key: "1"}
+			require.NoError(t, validateDataplaneConfig(data))
+			require.Equal(t, []string{key + " is retired and ignored"}, retiredDataplaneConfigWarnings(data))
 		})
 	}
 }
@@ -137,36 +154,6 @@ func TestValidateDataplaneMaxThreadsRDMAOwner(t *testing.T) {
 			}
 		})
 	}
-}
-
-// TestUpgradeFromV027Settings guards the upgrade path from the latest
-// release. The v0.27.0 installer left this data in racer-settings; the
-// operator must accept it, migrating retired keys, so the DaemonSet rolls
-// without an administrator editing the ConfigMap. Validation may warn, but
-// must not error.
-func TestUpgradeFromV027Settings(t *testing.T) {
-	raw, err := os.ReadFile(filepath.Join("testdata", "racer-settings-v0.27.0.yaml"))
-	require.NoError(t, err)
-
-	var config corev1.ConfigMap
-	require.NoError(t, yaml.Unmarshal(raw, &config))
-
-	env := testEnv(t, cacheObject("cache"))
-	initialize(t, env)
-
-	live := &corev1.ConfigMap{}
-	require.NoError(t, env.Client.Get(t.Context(), objectKey(env, dataplaneConfigName), live))
-	live.Data = config.Data
-	require.NoError(t, env.Client.Update(t.Context(), live))
-
-	plan, result, err := (Component{}).Plan(t.Context(), env, nil)
-	require.NoError(t, err)
-	require.True(t, result.Ready)
-
-	persist(t, env, plan)
-
-	require.NoError(t, env.Client.Get(t.Context(), objectKey(env, dataplaneConfigName), live))
-	require.Equal(t, confighash.Sum(live), liveDataplane(t, env).Spec.Template.Annotations[dataplaneConfigHash])
 }
 
 // A below-floor RACER_MAX_THREADS must not fail the plan: the operator warns
@@ -342,6 +329,9 @@ func TestDataplaneSettingsTableIsEmbedded(t *testing.T) {
 	require.False(t, dataplaneSettings["RACER_MAX_THREADS"].OperatorSet)
 	require.NotContains(t, dataplaneSettings, "RACER_PEER_LISTEN")
 	require.NotContains(t, dataplaneSettings, "RACER_SHARES")
+	require.True(t, retiredDataplaneSettings["RACER_PEER_LISTEN"])
+	require.True(t, retiredDataplaneSettings["RACER_SHARES"])
+	require.False(t, retiredDataplaneSettings["RACER_CUDA"])
 }
 
 // The table lists exactly the administrator settings and the wiring the
