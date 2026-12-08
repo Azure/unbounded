@@ -152,11 +152,25 @@ func validateDataplaneConfig(data map[string]string) error {
 	return fmt.Errorf("ConfigMap %s is invalid, so the dataplane DaemonSet keeps its current configuration: %s", dataplaneConfigName, strings.Join(problems, "; "))
 }
 
+// dataplaneThreadFloor returns the smallest RACER_MAX_THREADS cap the managed
+// dataplane runs with for the data's RDMA setting, and the threads it covers.
+// RACER_ENABLE_RDMA defaults to auto, which reserves an RDMA owner thread on
+// any node with RDMA hardware, so only an explicit false lowers the floor.
+func dataplaneThreadFloor(data map[string]string, override bool) (uint64, string) {
+	required, reason := uint64(minThreadsRDMA), fmt.Sprintf("including the I/O, crypto, job, control plane, and RDMA owner threads (set RACER_ENABLE_RDMA=false to allow %d)", minThreads)
+	if rdma, ok := data["RACER_ENABLE_RDMA"]; rdma == "false" || override && !ok {
+		required, reason = minThreads, "including the I/O, crypto, job, and control plane threads"
+	}
+
+	return required, reason
+}
+
 // dataplaneConfigProblems returns every RACER_* value in data the dataplane
 // or operator would reject, sorted by key. Other keys are ignored. Override
 // env is checked without racer-settings, so it accepts keys the dataplane
 // logs and ignores, and checks RACER_MAX_THREADS against RACER_ENABLE_RDMA
-// only when the override sets both.
+// only when the override sets both. A valid cap below the managed floor is
+// not rejected: the dataplane raises it at startup.
 func dataplaneConfigProblems(data map[string]string, override bool) []string {
 	var problems []string
 
@@ -195,15 +209,12 @@ func dataplaneConfigProblems(data map[string]string, override bool) []string {
 	}
 
 	if value, ok := data["RACER_MAX_THREADS"]; ok {
-		// RACER_ENABLE_RDMA defaults to auto, which reserves an RDMA owner
-		// thread on any node with RDMA hardware, so only an explicit false
-		// lowers the floor.
-		required, reason := uint64(minThreadsRDMA), "including the control plane thread and the RDMA owner thread (set RACER_ENABLE_RDMA=false to allow 4)"
-		if rdma, ok := data["RACER_ENABLE_RDMA"]; rdma == "false" || override && !ok {
-			required, reason = minThreads, "including the control plane thread"
-		}
+		required, reason := dataplaneThreadFloor(data, override)
 
-		if threads, valid := dataplaneDecimal(value); !valid || threads < required {
+		// A below-floor cap is a warning, not an error: the dataplane raises
+		// it to the floor at startup, so an old racer-settings cannot stall
+		// the DaemonSet rollout. Non-integer values still fail.
+		if _, valid := dataplaneDecimal(value); !valid {
 			add("RACER_MAX_THREADS", fmt.Sprintf("must be an integer of at least %d, %s", required, reason))
 		}
 	}
@@ -211,6 +222,28 @@ func dataplaneConfigProblems(data map[string]string, override bool) []string {
 	sort.Strings(problems)
 
 	return problems
+}
+
+// dataplaneConfigWarnings returns the below-floor settings the dataplane
+// raises to its own minimum at startup, sorted by key. They do not fail
+// reconciliation. Override env is checked with the same rules as
+// dataplaneConfigProblems.
+func dataplaneConfigWarnings(data map[string]string, override bool) []string {
+	var warnings []string
+
+	if value, ok := data["RACER_MAX_THREADS"]; ok {
+		required, reason := dataplaneThreadFloor(data, override)
+		setting := dataplaneSettings["RACER_MAX_THREADS"]
+
+		// Invalid values are reported as problems, not warnings.
+		if threads, valid := dataplaneDecimal(value); valid && checkDataplaneValue(setting, value) == "" && threads < required {
+			warnings = append(warnings, fmt.Sprintf("RACER_MAX_THREADS=%d is below the managed minimum %d, %s; the dataplane raises it at startup", threads, required, reason))
+		}
+	}
+
+	sort.Strings(warnings)
+
+	return warnings
 }
 
 // dataplaneDecimal mirrors the dataplane's text and decimal rules: nonempty,
