@@ -532,15 +532,8 @@ impl Config {
         }
         // Managed mode withholds one thread for control; the rest must still
         // hold an I/O worker, a crypto helper, and the RDMA owner when enabled.
-        if self.managed()
-            && self.max_threads != DEFAULT_MAX_THREADS
-            && self.max_threads < MANAGED_MIN_THREADS + usize::from(self.enable_rdma)
-        {
-            return rule(
-                "RACER_MAX_THREADS",
-                "managed deployments need at least 4 threads, or 5 with RDMA enabled",
-            );
-        }
+        // A cap below that floor is raised in reserve_control_thread, so an
+        // old racer-settings value cannot stop startup.
         if self.prefetch.default_pending_bytes > self.prefetch.max_pending_bytes {
             return rule(
                 "RACER_PREFETCH_DEFAULT_PENDING_BYTES, RACER_PREFETCH_MAX_PENDING_BYTES",
@@ -743,8 +736,9 @@ impl Config {
     /// The control thread is unpinned and mostly blocked on network I/O. With
     /// no explicit cap, worker sizing is already bounded by eligible CPUs, so
     /// nothing is withheld. An explicit cap must leave at least one I/O, one
-    /// crypto, and the job thread, plus the RDMA owner when RDMA is enabled, so
-    /// managed mode requires a cap of at least four, or five with RDMA.
+    /// crypto, and the job thread, plus the RDMA owner when RDMA is enabled.
+    /// A cap below that floor is raised to it with a warning, so a setting
+    /// left by an earlier release cannot stop the dataplane from starting.
     pub fn reserve_control_thread(&mut self) -> Result<()> {
         if !self.managed() {
             return Err(Error::InvalidConfiguration);
@@ -752,8 +746,13 @@ impl Config {
         if self.max_threads == DEFAULT_MAX_THREADS {
             return Ok(());
         }
-        if self.max_threads < MANAGED_MIN_THREADS + usize::from(self.enable_rdma) {
-            return Err(Error::InvalidConfiguration);
+        let minimum = MANAGED_MIN_THREADS + usize::from(self.enable_rdma);
+        if self.max_threads < minimum {
+            eprintln!(
+                "racer: stage=config warning=thread_cap_below_floor RACER_MAX_THREADS={} floor={minimum} rdma={} raising_to={minimum}",
+                self.max_threads, self.enable_rdma
+            );
+            self.max_threads = minimum;
         }
         let reserved = self.max_threads - 1;
         // An exact worker pair must still fit beside the control thread.
@@ -1988,8 +1987,13 @@ mod tests {
         let mut capped = parse_managed(&[("RACER_MAX_THREADS", "4")]).unwrap();
         capped.reserve_control_thread().unwrap();
         assert_eq!(capped.max_threads, 3);
-        // Too small a managed cap is a configuration error before startup.
-        assert!(parse_managed(&[("RACER_MAX_THREADS", "3")]).is_err());
+        // A cap below the managed floor is raised to it, not rejected. The
+        // exact pair only fits after the raise, which proves the clamp.
+        let mut raised = parse_managed(&[("RACER_MAX_THREADS", "3")]).unwrap();
+        raised.io_workers = Some(1);
+        raised.crypto_helpers = Some(1);
+        raised.reserve_control_thread().unwrap();
+        assert_eq!(raised.max_threads, 3);
         // An exact pair that no longer fits after reservation is rejected unchanged.
         let mut exact = parse_managed(&[("RACER_MAX_THREADS", "5")]).unwrap();
         exact.io_workers = Some(2);
@@ -2012,15 +2016,15 @@ mod tests {
     }
 
     /// The RDMA owner needs a thread beside I/O, crypto, the job thread, and
-    /// managed control.
+    /// managed control, so a lower cap is raised to five.
     #[test]
     fn managed_rdma_needs_five_threads() {
-        let Err(error) =
-            parse_managed(&[("RACER_MAX_THREADS", "4"), ("RACER_ENABLE_RDMA", "true")])
-        else {
-            panic!("managed RDMA with four threads must be rejected");
-        };
-        assert_eq!(error.name, "RACER_MAX_THREADS");
+        let mut rdma =
+            parse_managed(&[("RACER_MAX_THREADS", "4"), ("RACER_ENABLE_RDMA", "true")]).unwrap();
+        rdma.io_workers = Some(1);
+        rdma.crypto_helpers = Some(1);
+        rdma.reserve_control_thread().unwrap();
+        assert_eq!(rdma.max_threads, 4);
         let mut rdma =
             parse_managed(&[("RACER_MAX_THREADS", "5"), ("RACER_ENABLE_RDMA", "true")]).unwrap();
         rdma.reserve_control_thread().unwrap();

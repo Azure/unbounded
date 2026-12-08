@@ -601,7 +601,9 @@ mod tests {
             Err(Error::Canceled)
         );
         let mut config = managed_config(&d.0);
-        config.max_threads = 3;
+        config.max_threads = 4;
+        config.io_workers = Some(2);
+        config.crypto_helpers = Some(2);
         assert_eq!(
             start(&mut config, never, &|| false),
             Err(Error::InvalidConfiguration)
