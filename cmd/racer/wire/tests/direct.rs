@@ -46,9 +46,8 @@ fn host_read_parses_range_pin_and_destination() {
             DEST[1],
             ("Range", "bytes=1-3"),
             ("If-Match", "\"v1\""),
-            // Credits are ignored, even when they would be invalid on a Get.
-            ("Racer-Page-Credits", "0"),
-            ("Racer-Byte-Credits", "x"),
+            // Read-ahead is ignored, even when it would be invalid on a Get.
+            ("Racer-Read-Ahead", "0"),
             ("Racer-Allocation-Size", "junk"),
         ],
     );
@@ -268,7 +267,7 @@ fn direct_paths_require_post_with_zero_length_and_known_suffix() {
 fn plain_requests_ignore_destination_fields_as_before() {
     let mut head = direct("POST", "", &[]);
     head.start = StartLine::Request {
-        method: "POST".into(),
+        method: "GET".into(),
         target: format!("/v1/objects/{}", key()),
     };
     let plain = parse(&head).unwrap();
@@ -278,7 +277,7 @@ fn plain_requests_ignore_destination_fields_as_before() {
         Header::new("Racer-Allocation-Size", "z"),
     ]);
     assert_eq!(parse(&head).unwrap(), plain);
-    assert!(matches!(plain, ReadKind::Subscription { .. }));
+    assert!(matches!(plain, ReadKind::Get { .. }));
     assert_eq!(plain.direct(), None);
     assert_eq!(plain.destination(), None);
 }
@@ -317,7 +316,7 @@ fn direct_head_counts_only_frames_and_names_delivery() {
                 .unwrap()
         });
         let head = client::direct_head(&metadata(length), range, delivery).unwrap();
-        let subscription = client::subscription_head(&metadata(length), range).unwrap();
+        let get = client::get_head(&metadata(length), range, true).unwrap();
         assert!(matches!(head.start, StartLine::Response { status: 200 }));
         assert_eq!(
             head.unique("Content-Length").unwrap(),
@@ -331,16 +330,25 @@ fn direct_head_counts_only_frames_and_names_delivery() {
             head.unique("Connection").unwrap(),
             Some(b"close".as_slice())
         );
-        // Every other field matches the Get head.
-        for field in &subscription.headers {
-            if !field.name.eq_ignore_ascii_case("Content-Length") {
+        // The metadata fields match the Get head.
+        for field in &get.headers {
+            if !["Content-Length", "Content-Range"]
+                .iter()
+                .any(|name| field.name.eq_ignore_ascii_case(name))
+            {
                 assert_eq!(
                     head.unique(&field.name).unwrap(),
                     Some(field.value.as_slice())
                 );
             }
         }
-        assert_eq!(head.headers.len(), subscription.headers.len() + 1);
+        for name in [
+            "Racer-Object-Length",
+            "Racer-Range-Start",
+            "Racer-Range-End",
+        ] {
+            assert!(head.unique(name).unwrap().is_some(), "{name}");
+        }
     }
     let empty = client::direct_head(&metadata(0), None, DirectDelivery::Host).unwrap();
     assert_eq!(
@@ -357,5 +365,4 @@ fn direct_head_counts_only_frames_and_names_delivery() {
         )
         .is_ok()
     );
-    assert!(client::subscription_head(&metadata(MAX_WIRE_INTEGER), Some(range)).is_err());
 }

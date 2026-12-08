@@ -567,11 +567,10 @@ fn passthrough_stream_keeps_its_whole_window_of_origin_reads_in_flight() {
         f.origin.blocked_pages.borrow_mut().extend(0..7);
         let scope = RequestScope::host(f.scope.request, f.scope.deadline.0).unwrap();
         let request = ClientRequest {
-            kind: ReadKind::Subscription {
+            kind: ReadKind::Get {
                 pin: Some(f.page.version.etag.clone()),
                 range: None,
-                page_credits: 64,
-                byte_credits: 64 * PAGE_BYTES,
+                read_ahead: 64,
             },
             origin: OriginContext {
                 object: f.context.object.clone(),

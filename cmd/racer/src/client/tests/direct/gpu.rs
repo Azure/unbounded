@@ -431,7 +431,7 @@ fn auto_starts_the_gpu_on_the_first_gpu_read_only() {
         &fixture,
         &direct_request(
             "host-read",
-            "Racer-Destination-Offset: 0\r\nRacer-Destination-Length: 5\r\nRacer-Page-Credits: 1\r\n",
+            "Racer-Destination-Offset: 0\r\nRacer-Destination-Length: 5\r\nRacer-Read-Ahead: 0\r\n",
         ),
         &[memfd.file.as_raw_fd()],
     );

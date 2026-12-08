@@ -401,47 +401,6 @@ fn peer_connect_failure(errno: Option<i32>) -> bool {
     )
 }
 
-/// One current final send, never an admission to release its CQE-owned leases.
-#[derive(Default)]
-pub(crate) struct FinalSend(std::cell::Cell<FinalSendState>);
-
-/// A provisional release is valid only during the current final send's CQE wait.
-#[derive(Clone, Copy, Default, Debug, Eq, PartialEq)]
-enum FinalSendState {
-    #[default]
-    Inactive,
-    Pending,
-    Released,
-}
-
-impl FinalSend {
-    /// Accept one exact release without returning any completion-owned resources.
-    pub(crate) fn provisional_release(&self) -> Result<()> {
-        if self.0.get() != FinalSendState::Pending {
-            return Err(Error::InvalidRequest);
-        }
-        self.0.set(FinalSendState::Released);
-        Ok(())
-    }
-
-    /// Only a send covering all remaining bytes can admit a provisional release.
-    fn before_send(&self, count: usize, remaining: usize) {
-        self.0.set(if count == remaining {
-            FinalSendState::Pending
-        } else {
-            FinalSendState::Inactive
-        });
-    }
-
-    /// Clear the send state before rejecting a provisionally released short send.
-    fn after_send(&self, count: usize, accepted: usize) -> Result<()> {
-        let released = self.0.replace(FinalSendState::Inactive) == FinalSendState::Released;
-        if released && accepted != count {
-            return Err(Error::InvalidRequest);
-        }
-        Ok(())
-    }
-}
 /// A fixed immutable view owns the full admitted page through the send fence.
 /// It deliberately implements no receive or mutable-buffer capability.
 struct PageSendRange {
@@ -513,7 +472,6 @@ struct DeliveryObserver<'a> {
     delivery: &'a Delivery,
     scope: &'a RequestScope,
     progressing: bool,
-    final_send: Option<&'a FinalSend>,
 }
 impl http1::delivery::Observer<HttpContext> for DeliveryObserver<'_> {
     fn scope(&self, stalled_at: std::time::Instant) -> Result<RequestScope> {
@@ -541,17 +499,6 @@ impl http1::delivery::Observer<HttpContext> for DeliveryObserver<'_> {
         self.delivery
             .metrics
             .record(crate::telemetry::Event::DeliveryBytes, count as u64);
-    }
-    fn before_send(&self, count: usize, remaining: usize) {
-        if let Some(state) = self.final_send {
-            state.before_send(count, remaining);
-        }
-    }
-    fn after_send(&self, count: usize, accepted: usize) -> Result<()> {
-        if let Some(state) = self.final_send {
-            state.after_send(count, accepted)?;
-        }
-        Ok(())
     }
 }
 impl Delivery {
@@ -590,27 +537,17 @@ impl Delivery {
         connection: ConnectionLease,
         scope: &'a RequestScope,
     ) -> Operation<'a, ConnectionLease> {
-        self.finish_to_inner(reader, connection, scope, false, None)
+        self.finish_to_inner(reader, connection, scope, false)
     }
     /// Client body writes are bounded by lack of socket progress, not total
     /// object duration. Peer writes retain their absolute operation deadline.
-    #[cfg(test)]
     pub(crate) fn finish_progressing<'a>(
         &'a self,
         reader: ReaderLease,
         connection: ConnectionLease,
         scope: &'a RequestScope,
     ) -> Operation<'a, ConnectionLease> {
-        self.finish_to_inner(reader, connection, scope, true, None)
-    }
-    pub(crate) fn finish_subscription<'a>(
-        &'a self,
-        reader: ReaderLease,
-        connection: ConnectionLease,
-        scope: &'a RequestScope,
-        final_send: &'a FinalSend,
-    ) -> Operation<'a, ConnectionLease> {
-        self.finish_to_inner(reader, connection, scope, true, Some(final_send))
+        self.finish_to_inner(reader, connection, scope, true)
     }
     fn finish_to_inner<'a>(
         &'a self,
@@ -618,7 +555,6 @@ impl Delivery {
         mut connection: ConnectionLease,
         scope: &'a RequestScope,
         progressing: bool,
-        final_send: Option<&'a FinalSend>,
     ) -> Operation<'a, ConnectionLease> {
         // Also protect abandonment before the returned future's first poll.
         connection.begin_io();
@@ -642,7 +578,6 @@ impl Delivery {
                     delivery: self,
                     scope,
                     progressing,
-                    final_send,
                 },
             )
             .await?;
@@ -776,50 +711,6 @@ pub(crate) mod tests {
             assert!(idle.exchange.admission.is_none());
             assert_eq!(metrics.gauge(Gauge::PeerExchanges), 0);
         }
-    }
-
-    /// Exercise final-send admission, duplicate rejection, short CQEs, and reset.
-    #[test]
-    fn final_send_release_state_preserves_completion_fence() {
-        for (count, remaining) in [(0, 0), (2, 2), (1, 2)] {
-            for release in [false, true] {
-                for accepted in 0..=count {
-                    let send = FinalSend::default();
-                    assert_eq!(send.provisional_release(), Err(Error::InvalidRequest));
-                    send.before_send(count, remaining);
-                    if release {
-                        assert_eq!(
-                            send.provisional_release(),
-                            if count == remaining {
-                                Ok(())
-                            } else {
-                                Err(Error::InvalidRequest)
-                            }
-                        );
-                        assert_eq!(send.provisional_release(), Err(Error::InvalidRequest));
-                    }
-                    assert_eq!(
-                        send.after_send(count, accepted),
-                        if release && count == remaining && accepted != count {
-                            Err(Error::InvalidRequest)
-                        } else {
-                            Ok(())
-                        }
-                    );
-                    assert_eq!(send.0.get(), FinalSendState::Inactive);
-                    assert_eq!(send.provisional_release(), Err(Error::InvalidRequest));
-                    send.before_send(1, 1);
-                    assert_eq!(send.provisional_release(), Ok(()));
-                    assert_eq!(send.after_send(1, 1), Ok(()));
-                }
-            }
-        }
-        let send = FinalSend::default();
-        send.before_send(2, 2);
-        send.provisional_release().unwrap();
-        send.before_send(1, 2);
-        assert_eq!(send.0.get(), FinalSendState::Inactive);
-        assert_eq!(send.after_send(1, 0), Ok(()));
     }
 
     mod delivery {

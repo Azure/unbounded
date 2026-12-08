@@ -329,10 +329,10 @@ const MAX_TURNS: usize = 100_000;
 /// Consecutive settle turns with unfinished work but no completion, no
 /// in-flight operation and no wake before the run fails as stranded.
 const STRANDED_TURNS: usize = 2_000;
-/// Subscription fields every simulated reader sends with its POST.
-// Keeps the removed Racer-Ordered header as a compatibility check: the
-// dataplane ignores it.
-const SUBSCRIPTION_FIELDS: &str = "Content-Length: 0\r\nRacer-Page-Credits: 64\r\nRacer-Byte-Credits: 1073741824\r\nRacer-Ordered: 1\r\n";
+/// Fields every simulated reader sends with its GET.
+// Keeps the removed Racer-Ordered and credit headers as a check that the
+// dataplane ignores unknown fields.
+const GET_FIELDS: &str = "Racer-Read-Ahead: 64\r\nRacer-Ordered: 1\r\nRacer-Page-Credits: 1\r\n";
 
 /// A fixed scenario's digest comes from the harness replay it ran, not its
 /// name, so the racer-dst double run compares real work.
@@ -1482,7 +1482,7 @@ impl Harness {
         } else {
             String::new()
         };
-        let request = format!("{} /v1/objects/{} HTTP/1.1\r\nHost: racer\r\n{}{pin}{range}Racer-Metadata: dst opaque metadata\r\nAuthorization: Bearer dst-fixture\r\nConnection: close\r\n\r\n", if head { "HEAD" } else { "POST" }, key(object), if head { "" } else { SUBSCRIPTION_FIELDS }).into_bytes();
+        let request = format!("{} /v1/objects/{} HTTP/1.1\r\nHost: racer\r\n{}{pin}{range}Racer-Metadata: dst opaque metadata\r\nAuthorization: Bearer dst-fixture\r\nConnection: close\r\n\r\n", if head { "HEAD" } else { "GET" }, key(object), if head { "" } else { GET_FIELDS }).into_bytes();
         let fd = self
             .sim
             .connect(SocketAddress::Unix(
@@ -1495,9 +1495,6 @@ impl Harness {
             Sha256::digest(&request)
         ));
         Client {
-            frame_cursor: None,
-            releases: Vec::new(),
-            released: 0,
             fd: Some(fd),
             request,
             sent: 0,
@@ -1649,38 +1646,20 @@ impl Harness {
             assert!(body.is_empty());
             assert!(!headers.contains_key("content-range"));
         } else {
-            assert_eq!(status, 200);
+            assert_eq!(status, 206);
             assert_eq!(headers["content-type"], "application/octet-stream");
-            assert_eq!(headers["racer-range-start"], client.first.to_string());
+            assert_eq!(
+                headers["content-range"],
+                format!("bytes {}-{}/{}", client.first, client.end - 1, client.size)
+            );
+            assert_eq!(length, client.end - client.first);
             assert!(body.len() <= length);
-            let mut cursor = 0;
-            let mut offset = client.first;
-            while cursor + 21 <= body.len() {
-                let kind = body[cursor];
-                let start =
-                    u64::from_be_bytes(body[cursor + 9..cursor + 17].try_into().unwrap()) as usize;
-                let count =
-                    u32::from_be_bytes(body[cursor + 17..cursor + 21].try_into().unwrap()) as usize;
-                cursor += 21;
-                if kind == 2 {
-                    assert_eq!(offset, client.end);
-                    assert_eq!(count, 0);
-                    break;
-                }
-                assert_eq!(kind, 1);
-                assert_eq!(start, offset);
-                let available = count.min(body.len() - cursor);
-                assert_eq!(
-                    &body[cursor..cursor + available],
-                    &expected[offset..offset + available],
-                    "oracle byte mismatch"
-                );
-                cursor += available;
-                offset += available;
-                if available != count {
-                    break;
-                }
-            }
+            let offset = client.first + body.len();
+            assert_eq!(
+                body,
+                &expected[client.first..offset],
+                "oracle byte mismatch"
+            );
             if body.len() != length {
                 if !faulted || !client.disconnected {
                     let mut diagnostics = String::new();
@@ -1713,9 +1692,6 @@ impl Harness {
 }
 
 struct Client {
-    frame_cursor: Option<usize>,
-    releases: Vec<u8>,
-    released: usize,
     fd: Option<Descriptor>,
     request: Vec<u8>,
     sent: usize,

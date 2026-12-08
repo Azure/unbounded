@@ -1,4 +1,5 @@
 use racer_wire::control::CacheId;
+use racer_wire::http::StartLine;
 use racer_wire::object::client;
 use racer_wire::object::{
     ByteRange, CacheKey, Error, ExpiresAt, MAX_WIRE_INTEGER, ObjectId, ObjectMetadata,
@@ -21,66 +22,64 @@ fn metadata(length: u64) -> ObjectMetadata {
 }
 
 #[test]
-fn subscription_body_length_respects_the_exact_wire_boundary() {
-    let pages = (MAX_WIRE_INTEGER - 21).div_ceil(PAGE_BYTES + 21);
-    let maximum_payload = MAX_WIRE_INTEGER - 21 * (pages + 1);
-    for (payload, expected) in [
-        (maximum_payload - 1, Ok(MAX_WIRE_INTEGER - 1)),
-        (maximum_payload, Ok(MAX_WIRE_INTEGER)),
-        (maximum_payload + 1, Err(Error::BadGateway)),
-    ] {
-        let metadata = metadata(payload);
-        assert_eq!(metadata.validate(), Ok(()));
-        let range = ByteRange::from(0).unwrap().resolve(payload).unwrap();
-        assert_eq!(range.last_page().0 + 1, pages);
-        let result = client::subscription_head(&metadata, Some(range))
-            .map(|head| parse_decimal(head.unique("Content-Length").unwrap().unwrap()).unwrap());
-        assert_eq!(result, expected, "payload {payload}");
-    }
-}
-
-#[test]
-fn maximum_object_length_is_valid_for_head_but_not_a_full_subscription() {
+fn full_get_of_the_largest_object_has_its_exact_length() {
     let metadata = metadata(MAX_WIRE_INTEGER);
     assert_eq!(metadata.validate(), Ok(()));
-    let head = client::success_head(&metadata, None).unwrap();
-    assert_eq!(
-        parse_decimal(head.unique("Content-Length").unwrap().unwrap()),
-        Ok(MAX_WIRE_INTEGER)
-    );
     let range = ByteRange::from(0)
         .unwrap()
         .resolve(metadata.length)
         .unwrap();
-    assert!(matches!(
-        client::subscription_head(&metadata, Some(range)),
-        Err(Error::BadGateway)
-    ));
+    let head = client::get_head(&metadata, Some(range), false).unwrap();
+    assert!(matches!(head.start, StartLine::Response { status: 200 }));
+    assert_eq!(
+        parse_decimal(head.unique("Content-Length").unwrap().unwrap()),
+        Ok(MAX_WIRE_INTEGER)
+    );
+    assert_eq!(head.unique("Content-Range").unwrap(), None);
 }
 
 #[test]
-fn small_subscription_at_the_maximum_offset_keeps_its_body_length() {
+fn ranged_get_at_the_maximum_offset_reports_its_content_range() {
     let metadata = metadata(MAX_WIRE_INTEGER);
     let range = ByteRange::from(MAX_WIRE_INTEGER - 1)
         .unwrap()
         .resolve(metadata.length)
         .unwrap();
-    let head = client::subscription_head(&metadata, Some(range)).unwrap();
+    let head = client::get_head(&metadata, Some(range), true).unwrap();
+    assert!(matches!(head.start, StartLine::Response { status: 206 }));
     assert_eq!(
         head.unique("Content-Length").unwrap(),
-        Some(b"43".as_slice())
+        Some(b"1".as_slice())
     );
     assert_eq!(
-        parse_decimal(head.unique("Racer-Range-End").unwrap().unwrap()),
-        Ok(MAX_WIRE_INTEGER)
+        head.unique("Content-Range").unwrap(),
+        Some(format!("bytes {0}-{0}/{1}", MAX_WIRE_INTEGER - 1, MAX_WIRE_INTEGER).as_bytes())
     );
 }
 
 #[test]
-fn empty_subscription_keeps_its_completion_frame_length() {
-    let head = client::subscription_head(&metadata(0), None).unwrap();
+fn get_heads_reject_inconsistent_ranges() {
+    let metadata = metadata(PAGE_BYTES + 3);
+    let tail = ByteRange::from(1)
+        .unwrap()
+        .resolve(metadata.length)
+        .unwrap();
+    // A whole-object response must cover the whole object.
+    assert!(matches!(
+        client::get_head(&metadata, Some(tail), false),
+        Err(Error::BadGateway)
+    ));
+    // A nonempty object always has a range, and a partial response needs one.
+    assert!(client::get_head(&metadata, None, false).is_err());
+    assert!(client::get_head(&self::metadata(0), None, true).is_err());
+}
+
+#[test]
+fn empty_get_has_an_empty_body() {
+    let head = client::get_head(&metadata(0), None, false).unwrap();
+    assert!(matches!(head.start, StartLine::Response { status: 200 }));
     assert_eq!(
         head.unique("Content-Length").unwrap(),
-        Some(b"21".as_slice())
+        Some(b"0".as_slice())
     );
 }

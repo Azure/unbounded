@@ -21,190 +21,29 @@ use crate::topology::LinkHealth;
 use crate::topology::Paths;
 use racer_wire::control::MembershipVersion;
 
-mod duplex_release {
-    //! Exercise release credit through the real duplex response, not release_page.
+mod get_release {
+    //! A `GET` releases each page once the socket accepted it, so acquisition
+    //! refills while a later page's write is blocked on the client.
     use super::*;
     use crate::client::Responses;
     use std::io::Read;
-    use std::io::Write;
 
     #[test]
-    fn duplex_exact_release_before_final_send_cqe_is_provisional() {
-        use racer_io::sim::Fault;
-        use racer_io::sim::SimOs;
-        for mode in ["valid", "duplicate", "malformed", "short", "drop"] {
-            let sim = SimOs::new();
-            let env = racer_io::Env::sim(&sim, racer_io::WorkerCtx::host());
-            let signers = network(&env, 1);
-            let mut f = fixture(&env);
-            f.reactor.init().unwrap();
-            let membership = local_membership(&signers[0]);
-            let (local, mut endpoint, _publication) =
-                coordinator(&env, &f, &signers[0], &membership, NoPeer::requester(&env));
-            let response = futures::executor::block_on(local.read(
-                ClientRequest {
-                    kind: ReadKind::Subscription {
-                        pin: Some(f.page.version.etag.clone()),
-                        range: None,
-                        page_credits: 1,
-                        byte_credits: PAGE_BYTES,
-                    },
-                    origin: OriginContext {
-                        object: f.context.object.clone(),
-                        metadata: None,
-                        authorization: None,
-                    },
-                },
-                &f.scope,
-            ))
-            .unwrap();
-            let admission = f.fill.dependencies.admission.clone();
-            let delivery = Rc::new(Delivery::new(f.reactor.clone(), Duration::from_secs(30)));
-            let io = Rc::new(crate::http::new_io(
-                f.reactor.clone(),
-                Codec::new(32768),
-                admission.clone(),
-                i64::MAX as u64,
-            ));
-            let responses = Responses::new(io, delivery);
-            let (socket, client) = sim.socket_pair();
-            let connection = crate::http::from_accepted(socket, &admission).unwrap();
-            let mut send = responses.send_subscription_unobserved(
-                connection,
-                response,
-                &f.scope,
-                Duration::from_secs(30),
-            );
-            let mut cx = Context::from_waker(futures::task::noop_waker_ref());
-            let mut bytes = Vec::new();
-            let mut pump = |endpoint: &mut crate::read::dispatch::WorkerEndpoint| {
-                endpoint.poll(&mut cx, 64).unwrap();
-                f.fill.drivers().poll(&mut cx, 64);
-                crate::lifecycle::Service::poll_budgeted(
-                    &mut f.engine,
-                    &mut std::task::Context::from_waker(futures::task::noop_waker_ref()),
-                    64,
-                )
-                .unwrap();
-                f.crypto.poll_budgeted(64).unwrap();
-                f.reactor.poll_budgeted(64).unwrap();
-            };
-            let mut poll_cx = Context::from_waker(futures::task::noop_waker_ref());
-            let mut head_end = None;
-            for _ in 0..1024 {
-                assert!(send.as_mut().poll(&mut poll_cx).is_pending());
-                pump(&mut endpoint);
-                let mut scratch = [0; 32768];
-                if let Ok(n) = client.try_recv(&mut scratch) {
-                    bytes.extend_from_slice(&scratch[..n]);
-                }
-                head_end = bytes
-                    .windows(4)
-                    .position(|b| b == b"\r\n\r\n")
-                    .map(|i| i + 4);
-                if head_end.is_some_and(|n| bytes.len() == n + 21) {
-                    break;
-                }
-            }
-            let end = head_end.unwrap();
-            assert_eq!(bytes.len(), end + 21);
-            // Force the payload's final owned send, execute it, but withhold its CQE.
-            sim.inject("send", Fault::Errno(libc::EAGAIN)).unwrap();
-            sim.inject("send", Fault::HoldCompletion(40)).unwrap();
-            if mode == "short" {
-                sim.set_max_chunk(2).unwrap();
-            }
-            let mut payload = [0; 3];
-            let mut received = None;
-            for _ in 0..8 {
-                assert!(send.as_mut().poll(&mut poll_cx).is_pending());
-                pump(&mut endpoint);
-                if let Ok(n) = client.try_recv(&mut payload) {
-                    received = Some(n);
-                    break;
-                }
-            }
-            let n = received.expect("final send executed before held completion");
-            assert_eq!(n, if mode == "short" { 2 } else { 3 });
-            assert_eq!(&payload[..n], &b"abc"[..n]);
-            assert!(f.reactor.in_flight() > 0);
-            assert!(admission.used(ResourceClass::Plaintext) >= 3);
-            sim.set_max_chunk(usize::MAX).unwrap();
-            let mut release = [0; 12];
-            release[8..]
-                .copy_from_slice(&(if mode == "malformed" { 2u32 } else { 3 }).to_be_bytes());
-            assert_eq!(client.try_send(&release).unwrap(), 12);
-            if mode == "duplicate" {
-                assert_eq!(client.try_send(&release).unwrap(), 12);
-            }
-            let observed = send.as_mut().poll(&mut poll_cx);
-            if matches!(mode, "duplicate" | "malformed") {
-                assert!(matches!(observed, Poll::Ready(Err(Error::InvalidRequest))));
-            } else {
-                assert!(observed.is_pending());
-            }
-            assert!(
-                admission.used(ResourceClass::Plaintext) >= 3,
-                "release cannot drop CQE owners"
-            );
-            if mode == "drop" || matches!(mode, "duplicate" | "malformed") {
-                drop(send);
-                for _ in 0..128 {
-                    pump(&mut endpoint);
-                }
-            } else {
-                let mut result = None;
-                for _ in 0..128 {
-                    pump(&mut endpoint);
-                    if let Poll::Ready(value) = send.as_mut().poll(&mut poll_cx) {
-                        result = Some(value);
-                        break;
-                    }
-                }
-                let result = result.expect("held CQE eventually observed");
-                if mode == "short" {
-                    assert!(matches!(result, Err(Error::InvalidRequest)));
-                } else {
-                    assert!(result.is_ok());
-                }
-                drop(send);
-            }
-            for _ in 0..128 {
-                pump(&mut endpoint);
-            }
-            assert_eq!(f.reactor.in_flight(), 0);
-            assert_eq!(admission.used(ResourceClass::Connection), 0);
-            endpoint.uninstall().unwrap();
-        }
-    }
-    #[test]
-    fn duplex_release_replenishes_acquisition_while_next_page_write_is_blocked() {
+    fn written_page_release_refills_acquisition_while_next_page_write_is_blocked() {
         let env = racer_io::Env::host();
         run(&env, "valid");
     }
     #[test]
-    fn duplex_release_malformed_length_and_incomplete_page_are_rejected_while_blocked() {
+    fn get_cancellation_and_drop_drain_owned_write_fences() {
         let env = racer_io::Env::host();
-        run(&env, "malformed");
-        run(&env, "incomplete");
-    }
-    #[test]
-    fn duplex_release_eof_cancellation_and_drop_drain_owned_write_fences() {
-        let env = racer_io::Env::host();
-        run(&env, "eof");
         run(&env, "cancel");
         run(&env, "drop");
     }
     #[test]
-    fn duplex_release_stalled_writer_expires_but_progressing_writer_outlives_read_deadline() {
+    fn get_stalled_writer_expires_but_progressing_writer_outlives_read_deadline() {
         let env = racer_io::Env::host();
         run(&env, "deadline");
         run(&env, "progress");
-    }
-    #[test]
-    fn duplex_release_partial_frame_survives_delivery_to_next_slice_transition() {
-        let env = racer_io::Env::host();
-        run(&env, "transition");
     }
 
     fn run(env: &racer_io::Env, mode: &str) {
@@ -224,11 +63,10 @@ mod duplex_release {
         )
         .unwrap();
         let request = ClientRequest {
-            kind: ReadKind::Subscription {
+            kind: ReadKind::Get {
                 pin: Some(f.page.version.etag.clone()),
                 range: Some(ByteRange::From(PAGE_BYTES - 1)),
-                page_credits: 2,
-                byte_credits: 2 * PAGE_BYTES,
+                read_ahead: 2,
             },
             origin: OriginContext {
                 object: f.context.object.clone(),
@@ -249,9 +87,10 @@ mod duplex_release {
         let (socket, mut client) = std::os::unix::net::UnixStream::pair().unwrap();
         client.set_nonblocking(true).unwrap();
         let connection = crate::http::from_accepted(socket.into(), &admission).unwrap();
-        let mut send = responses.send_subscription_unobserved(
+        let mut send = responses.send_get_unobserved(
             connection,
             response,
+            true,
             &scope,
             Duration::from_secs(30),
         );
@@ -268,8 +107,8 @@ mod duplex_release {
         let mut pump = |endpoint: &mut crate::read::dispatch::WorkerEndpoint| {
             pump_worker(endpoint, &mut f.engine, &f.crypto, &f.reactor);
         };
-        // Read just the HTTP head, complete one-byte page zero, and page-one frame.
-        // Leaving the entire page-one payload unread forces actual socket backpressure.
+        // Read just the HTTP head and the one-byte page zero. Leaving the
+        // page-one payload unread forces actual socket backpressure.
         let mut prefix = Vec::new();
         let mut head_end = None;
         for _ in 0..8192 {
@@ -286,30 +125,38 @@ mod duplex_release {
             if head_end.is_none() && prefix.ends_with(b"\r\n\r\n") {
                 head_end = Some(prefix.len());
             }
-            if head_end.is_some_and(|end| prefix.len() == end + 43) {
+            if head_end.is_some_and(|end| prefix.len() == end + 1) {
                 break;
             }
         }
         let end = head_end.expect("HTTP response head");
-        assert_eq!(prefix.len(), end + 43);
-        let page_frame = |number: u64, offset: u64, length: u32| {
-            let mut frame = vec![1];
-            frame.extend(number.to_be_bytes());
-            frame.extend(offset.to_be_bytes());
-            frame.extend(length.to_be_bytes());
-            frame
-        };
-        assert_eq!(&prefix[end..end + 21], page_frame(0, PAGE_BYTES - 1, 1));
-        assert_eq!(prefix[end + 21], 0);
-        assert_eq!(
-            &prefix[end + 22..],
-            page_frame(1, PAGE_BYTES, PAGE_BYTES as u32)
+        let head = String::from_utf8(prefix[..end].to_vec()).unwrap();
+        assert!(head.starts_with("HTTP/1.1 206"), "{head}");
+        assert!(
+            head.contains(&format!("Content-Length: {}\r\n", PAGE_BYTES + 8)),
+            "{head}"
         );
-        for _ in 0..128 {
+        assert_eq!(prefix[end], 0);
+        let third = PageId {
+            version: f.page.version.clone(),
+            number: PageNumber(2),
+        };
+        // Page zero was written and released, so page two is acquired while
+        // the page-one write is still blocked.
+        for _ in 0..4096 {
             assert!(send.as_mut().poll(&mut cx).is_pending());
             pump(&mut endpoint);
+            if f.fill
+                .dependencies
+                .memory
+                .ciphertext(&third)
+                .unwrap()
+                .is_some()
+            {
+                break;
+            }
         }
-        assert_eq!(&*f.origin.started_pages.borrow(), &[0, 1]);
+        assert_eq!(&*f.origin.started_pages.borrow(), &[0, 1, 2]);
         assert!(
             f.reactor.in_flight() > 0,
             "blocked send owns a completion fence"
@@ -322,63 +169,23 @@ mod duplex_release {
                 f.fill
                     .dependencies
                     .memory
-                    .get(&f.page)
+                    .get(&PageId {
+                        version: f.page.version.clone(),
+                        number: PageNumber(1),
+                    })
                     .unwrap()
                     .unwrap()
                     .plaintext,
                 crate::model::PageSlice {
-                    page: PageNumber(0),
-                    offset: (PAGE_BYTES - 1) as u32,
+                    page: PageNumber(1),
+                    offset: 0,
                     length: 1,
                 },
             )
             .unwrap();
-        let mut release = [0; 12];
-        release[8..].copy_from_slice(&1u32.to_be_bytes());
-        // Pump only the reactor after sending input. A blocked writer must be woken
-        // by POLLIN, rather than relying on unrelated output/acquisition wakeups.
-        let before = wakes.0.load(std::sync::atomic::Ordering::Relaxed);
-        client.write_all(&release[..5]).unwrap();
-        for _ in 0..128 {
-            pump(&mut endpoint);
-            if wakes.0.load(std::sync::atomic::Ordering::Relaxed) > before {
-                break;
-            }
-        }
-        assert!(
-            wakes.0.load(std::sync::atomic::Ordering::Relaxed) > before,
-            "release input wakes blocked delivery"
-        );
-        for _ in 0..128 {
-            assert!(send.as_mut().poll(&mut cx).is_pending());
-            pump(&mut endpoint);
-        }
-        assert_eq!(
-            &*f.origin.started_pages.borrow(),
-            &[0, 1],
-            "partial release grants no credit"
-        );
         let mut received = Vec::new();
-        if matches!(
-            mode,
-            "malformed" | "incomplete" | "eof" | "cancel" | "drop" | "deadline"
-        ) {
+        if matches!(mode, "cancel" | "drop" | "deadline") {
             let expected = match mode {
-                "malformed" => {
-                    release[8..].copy_from_slice(&2u32.to_be_bytes());
-                    client.write_all(&release[5..]).unwrap();
-                    Error::InvalidRequest
-                }
-                "incomplete" => {
-                    release[5..8].copy_from_slice(&[0, 0, 1]);
-                    release[8..].copy_from_slice(&(PAGE_BYTES as u32).to_be_bytes());
-                    client.write_all(&release[5..]).unwrap();
-                    Error::InvalidRequest
-                }
-                "eof" => {
-                    client.shutdown(std::net::Shutdown::Write).unwrap();
-                    Error::Io
-                }
                 "cancel" => {
                     scope.cancel().unwrap();
                     Error::Canceled
@@ -402,44 +209,16 @@ mod duplex_release {
                 assert_eq!(error, Some(expected), "{mode}");
             }
             drop(send);
-            if matches!(mode, "malformed" | "incomplete" | "eof" | "drop") {
+            if mode == "drop" {
                 assert!(
                     f.reactor.in_flight() > 0,
                     "abandonment does not drop accepted write ownership before its fence"
                 );
             }
-            assert_eq!(
-                &*f.origin.started_pages.borrow(),
-                &[0, 1],
-                "invalid release never grants acquisition credit"
-            );
         } else {
-            if mode == "transition" {
-                // Finish page one with the page-zero release still incomplete. The
-                // next_slice credit wait must resume that parser, not start a new frame.
-                for _ in 0..8192 {
-                    assert!(send.as_mut().poll(&mut cx).is_pending());
-                    pump(&mut endpoint);
-                    let mut bytes = [0; 65536];
-                    match client.read(&mut bytes) {
-                        Ok(n) => received.extend_from_slice(&bytes[..n]),
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                        other => panic!("transition read: {other:?}"),
-                    }
-                    if received.len() == PAGE_BYTES as usize {
-                        break;
-                    }
-                }
-                assert_eq!(received.len(), PAGE_BYTES as usize);
-                for _ in 0..128 {
-                    assert!(send.as_mut().poll(&mut cx).is_pending());
-                    pump(&mut endpoint);
-                }
-                assert_eq!(&*f.origin.started_pages.borrow(), &[0, 1]);
-            }
             if mode == "progress" {
                 // Free socket capacity and let delivery make progress before the read
-                // alarm expires. The receive side must not impose a total page deadline.
+                // alarm expires. Delivery must not impose a total page deadline.
                 clock.advance(Duration::from_secs(20));
                 for _ in 0..32 {
                     let mut bytes = [0; 65536];
@@ -466,37 +245,6 @@ mod duplex_release {
                     pump(&mut endpoint);
                 }
             }
-            client.write_all(&release[5..]).unwrap();
-            let third = PageId {
-                version: f.page.version.clone(),
-                number: PageNumber(2),
-            };
-            for _ in 0..4096 {
-                assert!(send.as_mut().poll(&mut cx).is_pending());
-                pump(&mut endpoint);
-                if f.fill
-                    .dependencies
-                    .memory
-                    .ciphertext(&third)
-                    .unwrap()
-                    .is_some()
-                {
-                    break;
-                }
-            }
-            assert_eq!(
-                &*f.origin.started_pages.borrow(),
-                &[0, 1, 2],
-                "wire release must refill acquisition before page-one write completes"
-            );
-            assert!(
-                f.fill
-                    .dependencies
-                    .memory
-                    .ciphertext(&third)
-                    .unwrap()
-                    .is_some()
-            );
             let mut done = None;
             for _ in 0..8192 {
                 if done.is_none()
@@ -511,24 +259,15 @@ mod duplex_release {
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
                     other => panic!("payload read: {other:?}"),
                 }
-                if done.is_some() && received.len() == PAGE_BYTES as usize + 21 + 7 + 21 {
+                if done.is_some() && received.len() == PAGE_BYTES as usize + 7 {
                     break;
                 }
             }
-            assert!(
-                done.is_some(),
-                "subscription completed without final releases"
-            );
+            assert!(done.is_some(), "GET completed");
             let n = PAGE_BYTES as usize;
-            assert_eq!(received.len(), n + 49);
+            assert_eq!(received.len(), n + 7);
             assert!(received[..n].iter().all(|b| *b == 1));
-            assert_eq!(&received[n..n + 21], page_frame(2, 2 * PAGE_BYTES, 7));
-            assert_eq!(&received[n + 21..n + 28], &[2; 7]);
-            let mut completion = vec![2];
-            completion.extend(3u64.to_be_bytes());
-            completion.extend((PAGE_BYTES + 8).to_be_bytes());
-            completion.extend(0u32.to_be_bytes());
-            assert_eq!(&received[n + 28..], completion);
+            assert_eq!(&received[n..], &[2; 7]);
             drop((send, done));
         }
         assert_eq!(other.bytes_sent(), 0);
@@ -554,7 +293,7 @@ mod duplex_release {
         drop(finish);
         let mut byte = [255];
         independent_client.read_exact(&mut byte).unwrap();
-        assert_eq!(byte, [0], "other reader retains its own page and cursor");
+        assert_eq!(byte, [1], "other reader retains its own page and cursor");
         for _ in 0..128 {
             pump(&mut endpoint);
         }
@@ -710,7 +449,7 @@ pub(super) fn coordinator_with_window(
 }
 
 #[test]
-fn concurrent_reads_share_page_work_and_bound_fetch_by_credit() {
+fn concurrent_reads_share_page_work_and_bound_fetch_by_read_ahead() {
     let env = racer_io::Env::host();
     let signers = network(&env, 1);
     let mut f = fixture_with(&env, 3 * PAGE_BYTES + 7, None);
@@ -720,11 +459,10 @@ fn concurrent_reads_share_page_work_and_bound_fetch_by_credit() {
         coordinator(&env, &f, &signers[0], &membership, NoPeer::requester(&env));
     let open = |credits, start| {
         let request = ClientRequest {
-            kind: ReadKind::Subscription {
+            kind: ReadKind::Get {
                 pin: Some(f.page.version.etag.clone()),
                 range: Some(ByteRange::From(start)),
-                page_credits: credits,
-                byte_credits: PAGE_BYTES,
+                read_ahead: credits,
             },
             origin: OriginContext {
                 object: f.context.object.clone(),
@@ -741,9 +479,9 @@ fn concurrent_reads_share_page_work_and_bound_fetch_by_credit() {
             crate::read::ReadPayload::Empty => panic!("expected a nonempty read stream"),
         }
     };
-    // A one-byte first slice plus a whole page exceeds the byte credit despite
-    // two available page slots. No page-one work may start yet.
-    let mut a = open(2, PAGE_BYTES - 1);
+    // A one-byte first slice still fills a one-page read-ahead window. No
+    // page-one work may start yet.
+    let mut a = open(1, PAGE_BYTES - 1);
     let mut slow = open(1, PAGE_BYTES - 1);
     let mut third = open(1, PAGE_BYTES - 1);
     let mut cx = Context::from_waker(futures::task::noop_waker_ref());
@@ -797,7 +535,7 @@ fn concurrent_reads_share_page_work_and_bound_fetch_by_credit() {
     drop(first);
     a.release_page(PageNumber(0), 1).unwrap();
     // Only prefetch, not next_slice, drives real new work while readers retain
-    // their current delivery leases. The one-page byte cap stops page two.
+    // their current delivery leases. The one-page window stops page two.
     for _ in 0..1024 {
         a.poll_prefetch(&mut cx);
         pump(&mut endpoint);
@@ -831,13 +569,9 @@ fn concurrent_reads_share_page_work_and_bound_fetch_by_credit() {
 #[test]
 fn fetch_window_is_not_an_unreleased_credit_ceiling() {
     let env = racer_io::Env::host();
-    // Full-page batch, then a one-byte boundary with byte credit just below
-    // and exactly at the threshold for two additional full pages.
-    for (start, bytes, batch) in [
-        (0, 4 * PAGE_BYTES, 4),
-        (PAGE_BYTES - 1, 2 * PAGE_BYTES, 2),
-        (PAGE_BYTES - 1, 2 * PAGE_BYTES + 1, 3),
-    ] {
+    // Full-page batches, and a one-byte first page that still counts as a
+    // whole page of the read-ahead window.
+    for (start, batch) in [(0, 4), (PAGE_BYTES - 1, 2), (PAGE_BYTES - 1, 3)] {
         let signers = network(&env, 1);
         let mut f = fixture_with(&env, 5 * PAGE_BYTES + 7, None);
         f.reactor.init().unwrap();
@@ -847,11 +581,10 @@ fn fetch_window_is_not_an_unreleased_credit_ceiling() {
         let scope = RequestScope::host(f.scope.request, f.scope.deadline.0).unwrap();
         let mut stream = match futures::executor::block_on(local.read(
             ClientRequest {
-                kind: ReadKind::Subscription {
+                kind: ReadKind::Get {
                     pin: Some(f.page.version.etag.clone()),
                     range: Some(ByteRange::From(start)),
-                    page_credits: 4,
-                    byte_credits: bytes,
+                    read_ahead: batch as usize,
                 },
                 origin: OriginContext {
                     object: f.context.object.clone(),
@@ -980,11 +713,10 @@ fn zero_priority_read_beside_active_cache_progresses_while_first_page_is_held() 
     let scope = RequestScope::host(f.scope.request, f.scope.deadline.0).unwrap();
     let mut stream = match futures::executor::block_on(local.read(
         ClientRequest {
-            kind: ReadKind::Subscription {
+            kind: ReadKind::Get {
                 pin: Some(f.page.version.etag.clone()),
                 range: Some(ByteRange::From(0)),
-                page_credits: 4,
-                byte_credits: 4 * PAGE_BYTES,
+                read_ahead: 4,
             },
             origin: OriginContext {
                 object: f.context.object.clone(),
@@ -1064,11 +796,10 @@ fn later_page_completes_before_head_and_cancellation_keeps_completion_fence() {
             coordinator(&env, &f, &signers[0], &membership, NoPeer::requester(&env));
         let scope = RequestScope::host(f.scope.request, f.scope.deadline.0).unwrap();
         let request = ClientRequest {
-            kind: ReadKind::Subscription {
+            kind: ReadKind::Get {
                 pin: Some(f.page.version.etag.clone()),
                 range: None,
-                page_credits: 64,
-                byte_credits: 64 * PAGE_BYTES,
+                read_ahead: 64,
             },
             origin: OriginContext {
                 object: f.context.object.clone(),
@@ -1380,11 +1111,10 @@ fn production_range_windows(env: &racer_io::Env) {
     let open = |index: usize, start: u64| {
         let f = &fixtures[index];
         let request = ClientRequest {
-            kind: ReadKind::Subscription {
+            kind: ReadKind::Get {
                 pin: Some(f.page.version.etag.clone()),
                 range: Some(ByteRange::From(start * PAGE_BYTES)),
-                page_credits: WINDOW,
-                byte_credits: WINDOW as u64 * PAGE_BYTES,
+                read_ahead: WINDOW,
             },
             origin: OriginContext {
                 object: f.context.object.clone(),
@@ -1404,11 +1134,10 @@ fn production_range_windows(env: &racer_io::Env) {
     let mut a2 = open(0, 0);
     let mut b = open(1, 2);
     let warm_request = ClientRequest {
-        kind: ReadKind::Subscription {
+        kind: ReadKind::Get {
             pin: Some(fixtures[0].page.version.etag.clone()),
             range: None,
-            page_credits: 1,
-            byte_credits: PAGE_BYTES,
+            read_ahead: 1,
         },
         origin: OriginContext {
             object: fixtures[0].context.object.clone(),
@@ -1823,11 +1552,10 @@ fn read_range(
 ) -> Vec<u64> {
     let scope = RequestScope::host(f.scope.request, f.scope.deadline.0).unwrap();
     let request = ClientRequest {
-        kind: ReadKind::Subscription {
+        kind: ReadKind::Get {
             pin: Some(f.page.version.etag.clone()),
             range: None,
-            page_credits: 64,
-            byte_credits: 64 * PAGE_BYTES,
+            read_ahead: 64,
         },
         origin: OriginContext {
             object: f.context.object.clone(),

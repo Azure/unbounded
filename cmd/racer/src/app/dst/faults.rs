@@ -69,9 +69,9 @@ impl Harness {
     pub(super) fn malformed_client(&mut self) {
         let mut client = self.request(2, false, false);
         let (method, fields, status) = match self.rng.pick(3) {
-            0 => ("POST", "Host: racer\r\nHost: racer\r\n", 400),
-            1 => ("GET", "Host: racer\r\n", 405),
-            _ => ("POST", "Host: racer\r\nContent-Length: 1\r\n", 400),
+            0 => ("GET", "Host: racer\r\nHost: racer\r\n", 400),
+            1 => ("POST", "Host: racer\r\nContent-Length: 0\r\n", 405),
+            _ => ("GET", "Host: racer\r\nContent-Length: 1\r\n", 400),
         };
         client.request =
             format!("{method} /v1/objects/{} HTTP/1.1\r\n{fields}\r\n", key(2)).into_bytes();
@@ -270,7 +270,7 @@ impl Harness {
         // than a random range that may entirely miss that record.
         client.first = page.number.0 as usize * PAGE_BYTES as usize;
         client.end = (client.first + PAGE_BYTES as usize).min(client.size);
-        client.request = format!("POST /v1/objects/{} HTTP/1.1\r\nHost: racer\r\n{SUBSCRIPTION_FIELDS}If-Match: {}\r\nRange: bytes={}-{}\r\nRacer-Metadata: dst opaque metadata\r\nAuthorization: Bearer dst-fixture\r\nConnection: close\r\n\r\n", key(object), client.tag, client.first, client.end - 1).into_bytes();
+        client.request = format!("GET /v1/objects/{} HTTP/1.1\r\nHost: racer\r\n{GET_FIELDS}If-Match: {}\r\nRange: bytes={}-{}\r\nRacer-Metadata: dst opaque metadata\r\nAuthorization: Bearer dst-fixture\r\nConnection: close\r\n\r\n", key(object), client.tag, client.first, client.end - 1).into_bytes();
         let path = self.nodes[*node]
             .config
             .slab_directory

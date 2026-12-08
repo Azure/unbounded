@@ -2,8 +2,8 @@
 
 use crate::http::{Header, MessageHead, StartLine, is_token, trim_ows};
 use crate::object::model::{
-    ByteRange, CacheKey, MAX_FIELD_BYTES, MAX_WIRE_INTEGER, ObjectMetadata, PAGE_BYTES, PageSize,
-    ResolvedRange, StrongEtag, parse_decimal,
+    ByteRange, CacheKey, MAX_FIELD_BYTES, MAX_WIRE_INTEGER, ObjectMetadata, ResolvedRange,
+    StrongEtag, parse_decimal,
 };
 use crate::object::{Error, Result};
 use std::collections::HashSet;
@@ -12,21 +12,27 @@ use std::time::UNIX_EPOCH;
 /// Maximum client request head size, including raw HTTP framing.
 pub const MAX_HEAD_BYTES: usize = 32 * 1024;
 
-/// A metadata read or a credit-bounded object subscription.
+/// Pages a stream read may buffer ahead of the socket without `Racer-Read-Ahead`.
+pub const DEFAULT_READ_AHEAD: usize = 2;
+
+/// Largest accepted `Racer-Read-Ahead`.
+pub const MAX_READ_AHEAD: usize = 64;
+
+/// A metadata read, a plain stream read, or a direct read.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ReadKind {
     Head,
     HeadPinned {
         etag: StrongEtag,
     },
-    Subscription {
+    /// `GET`: the plaintext range as the response body.
+    Get {
         pin: Option<StrongEtag>,
 
         range: Option<ByteRange>,
 
-        page_credits: usize,
-
-        byte_credits: u64,
+        /// Pages the dataplane may buffer ahead of the socket.
+        read_ahead: usize,
     },
     /// Write the plaintext into a client file instead of the socket.
     HostRead {
@@ -96,9 +102,9 @@ impl ReadKind {
     pub fn pin(&self) -> Option<&StrongEtag> {
         match self {
             Self::HeadPinned { etag } => Some(etag),
-            Self::Subscription { pin, .. }
-            | Self::HostRead { pin, .. }
-            | Self::GpuRead { pin, .. } => pin.as_ref(),
+            Self::Get { pin, .. } | Self::HostRead { pin, .. } | Self::GpuRead { pin, .. } => {
+                pin.as_ref()
+            }
             _ => None,
         }
     }
@@ -106,7 +112,7 @@ impl ReadKind {
     /// The requested range of a body read, if any.
     pub fn range(&self) -> Option<ByteRange> {
         match self {
-            Self::Subscription { range, .. }
+            Self::Get { range, .. }
             | Self::HostRead { range, .. }
             | Self::GpuRead { range, .. } => *range,
             _ => None,
@@ -165,7 +171,7 @@ impl RequestParser {
         self.header_limit
     }
 
-    /// Preserve opaque bytes and require canonical SDK keys, ranges, and credits.
+    /// Preserve opaque bytes and require canonical SDK keys and ranges.
     pub fn parse<'a>(&self, head: &'a MessageHead) -> Result<ClientRequest<'a>> {
         let StartLine::Request { method, target } = &head.start else {
             return Err(Error::InvalidRequest);
@@ -192,8 +198,7 @@ impl RequestParser {
         let mut metadata = None;
         let mut authorization = None;
         let mut content_length = false;
-        let mut page_credits = 2;
-        let mut byte_credits = 2 * PAGE_BYTES;
+        let mut read_ahead = DEFAULT_READ_AHEAD;
         for header in &head.headers {
             decoded_bytes = decoded_bytes
                 .saturating_add(header.name.len())
@@ -225,8 +230,7 @@ impl RequestParser {
                     | "racer-content-type"
                     | "racer-metadata"
                     | "authorization"
-                    | "racer-page-credits"
-                    | "racer-byte-credits"
+                    | "racer-read-ahead"
             ) && !seen.insert(name.clone())
             {
                 return Err(Error::InvalidRequest);
@@ -262,14 +266,10 @@ impl RequestParser {
                     pin = Some(StrongEtag::parse(value)?);
                 }
                 "range" => range = Some(ByteRange::parse(value)?),
-                // Direct reads are paced by the dataplane and ignore credits.
-                "racer-page-credits" | "racer-byte-credits" if direct.is_some() => {}
-                "racer-page-credits" => page_credits = decimal(value, 1, 64)? as usize,
-                // The parser does not know the cluster page size: accept credits
-                // down to the smallest page any cluster may publish. The stream
-                // then requires at least one page of the cluster's size.
-                "racer-byte-credits" => {
-                    byte_credits = decimal(value, PageSize::TEST_MIN.get(), 64 * PAGE_BYTES)?
+                // Direct reads are paced by the dataplane alone.
+                "racer-read-ahead" if direct.is_some() => {}
+                "racer-read-ahead" => {
+                    read_ahead = decimal(value, 1, MAX_READ_AHEAD as u64)? as usize
                 }
                 "racer-destination-offset" if direct.is_some() => {
                     once(&mut destination_offset, parse_decimal(value)?)?;
@@ -345,13 +345,11 @@ impl RequestParser {
                     None => ReadKind::Head,
                 },
                 "HEAD" => return Err(Error::InvalidRequest),
-                "POST" if content_length => ReadKind::Subscription {
+                "GET" => ReadKind::Get {
                     pin,
                     range,
-                    page_credits,
-                    byte_credits,
+                    read_ahead,
                 },
-                "POST" => return Err(Error::InvalidRequest),
                 _ => return Err(Error::MethodNotAllowed),
             },
         };
@@ -398,7 +396,7 @@ fn once(slot: &mut Option<u64>, value: u64) -> Result<()> {
     Ok(())
 }
 
-/// Parse a nonzero canonical credit value inside its protocol bounds.
+/// Parse a nonzero canonical decimal inside its protocol bounds.
 fn decimal(value: &[u8], minimum: u64, maximum: u64) -> Result<u64> {
     if value.is_empty() || value[0] == b'0' || !value.iter().all(u8::is_ascii_digit) {
         return Err(Error::InvalidRequest);
@@ -430,19 +428,45 @@ fn validate_opaque(value: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Encode subscription framing lengths before any response bytes are sent.
-pub fn subscription_head(
+/// Encode a `GET` success head: `200` for the whole object, or `206` with
+/// `Content-Range` when the request carried `Range`. The body is exactly the
+/// plaintext range, so a short body is a truncated read.
+pub fn get_head(
     metadata: &ObjectMetadata,
     range: Option<ResolvedRange>,
+    partial: bool,
 ) -> Result<MessageHead> {
-    body_head(metadata, range, true)
+    let mut head = success_head(metadata, None)?;
+    let (start, end) = match range {
+        Some(range) if range.end() <= metadata.length => (range.start(), range.end()),
+        None if metadata.length == 0 && !partial => (0, 0),
+        _ => return Err(Error::BadGateway),
+    };
+    if !partial && (start, end) != (0, metadata.length) {
+        return Err(Error::BadGateway);
+    }
+    head.headers
+        .retain(|h| !h.name.eq_ignore_ascii_case("Content-Length"));
+    if partial {
+        head.start = StartLine::Response { status: 206 };
+        head.headers.push(header(
+            "Content-Range",
+            format!("bytes {start}-{}/{}", end - 1, metadata.length),
+        ));
+    }
+    head.headers.extend([
+        header("Content-Length", (end - start).to_string()),
+        header("Connection", "close"),
+    ]);
+    Ok(head)
 }
 
-/// Shared Get-style head. Without payload, page frames carry only their 21 bytes.
-fn body_head(
+/// Encode a direct-read success head. Page frames carry no payload, so the
+/// body is `21 * (pages + 1)` bytes. An empty object has no pages.
+pub fn direct_head(
     metadata: &ObjectMetadata,
     range: Option<ResolvedRange>,
-    payload: bool,
+    delivery: DirectDelivery,
 ) -> Result<MessageHead> {
     let mut head = success_head(metadata, None)?;
     head.headers
@@ -459,7 +483,6 @@ fn body_head(
     let length = pages
         .checked_add(1)
         .and_then(|n| n.checked_mul(21))
-        .and_then(|n| n.checked_add(if payload { end - start } else { 0 }))
         .filter(|&n| n <= MAX_WIRE_INTEGER)
         .ok_or(Error::BadGateway)?;
     head.start = StartLine::Response { status: 200 };
@@ -468,30 +491,13 @@ fn body_head(
         header("Racer-Range-Start", start.to_string()),
         header("Racer-Range-End", end.to_string()),
         header("Content-Length", length.to_string()),
+        header("Racer-Delivery", delivery.as_str()),
         header("Connection", "close"),
     ]);
     Ok(head)
 }
 
-/// Encode a direct-read success head. Page frames carry no payload, so the
-/// body is `21 * (pages + 1)` bytes. An empty object has no pages.
-pub fn direct_head(
-    metadata: &ObjectMetadata,
-    range: Option<ResolvedRange>,
-    delivery: DirectDelivery,
-) -> Result<MessageHead> {
-    let mut head = body_head(metadata, range, false)?;
-    let close = head
-        .headers
-        .iter()
-        .position(|h| h.name.eq_ignore_ascii_case("Connection"))
-        .unwrap_or(head.headers.len());
-    head.headers
-        .insert(close, header("Racer-Delivery", delivery.as_str()));
-    Ok(head)
-}
-
-/// Encode the fixed-width page or completion frame without managing page leases.
+/// Encode a direct read's fixed-width page or completion frame.
 pub fn frame(kind: u8, number: u64, offset: u64, length: u32) -> [u8; 21] {
     let mut bytes = [0; 21];
     bytes[0] = kind;
@@ -539,7 +545,7 @@ pub fn success_head(
 pub fn error_head(status: u16, unsatisfied_length: Option<u64>) -> Result<MessageHead> {
     let mut headers = vec![header("Content-Length", "0")];
     if status == 405 {
-        headers.push(header("Allow", "HEAD, POST"));
+        headers.push(header("Allow", "GET, HEAD, POST"));
     }
     if status == 416 {
         let length = unsatisfied_length

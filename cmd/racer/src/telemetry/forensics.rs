@@ -215,8 +215,6 @@ pub enum Detail {
 #[derive(Clone, Copy, Debug)]
 pub enum ClientBoundary {
     Stream,
-    ReleaseReadiness,
-    ReleaseProcessing,
     Scope,
 }
 

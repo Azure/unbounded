@@ -548,11 +548,10 @@ fn remote_candidate_with_churn(
                         ClientRequest {
                             origin: context,
                             kind: if matches!(absence, Some(Absence::Subscription)) {
-                                ReadKind::Subscription {
+                                ReadKind::Get {
                                     pin: None,
                                     range: None,
-                                    page_credits: 1,
-                                    byte_credits: crate::model::PAGE_BYTES,
+                                    read_ahead: 1,
                                 }
                             } else {
                                 ReadKind::Head

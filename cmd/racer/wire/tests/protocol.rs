@@ -16,7 +16,7 @@ fn head_ignores_cache_control_including_former_max_age_retention() {
         vec!["max-age=1", "max-age=2"],
         vec!["no-cache, extension=ignored"],
     ] {
-        for method in ["HEAD", "POST"] {
+        for method in ["HEAD", "GET"] {
             let mut head = request();
             if let StartLine::Request { method: m, .. } = &mut head.start {
                 *m = method.into();
@@ -56,16 +56,16 @@ fn metadata(length: u64) -> ObjectMetadata {
     }
 }
 
-/// Construct a subscription head with literal context bytes.
+/// Construct a GET head with literal context bytes.
 fn request() -> MessageHead {
     MessageHead {
         start: StartLine::Request {
-            method: "POST".into(),
+            method: "GET".into(),
             target: format!("/v1/objects/{}", CacheKey([0xab; 32]).to_hex()),
         },
         headers: vec![
             Header::new("Host", "racer"),
-            Header::new("Content-Length", "0"),
+            Header::new("Connection", "close"),
             Header::new("Authorization", b"Bearer \xff"),
             Header::new("Racer-Metadata", b"a,\\b\x80"),
         ],
@@ -74,17 +74,16 @@ fn request() -> MessageHead {
 
 /// Context stays borrowed and byte-exact across the client-to-origin boundary.
 #[test]
-fn borrowed_context_and_subscription_defaults_round_trip() {
+fn borrowed_context_and_get_defaults_round_trip() {
     let head = request();
     let parsed = RequestParser::new(usize::MAX).parse(&head).unwrap();
     assert_eq!(parsed.key, CacheKey([0xab; 32]));
     assert_eq!(
         parsed.kind,
-        ReadKind::Subscription {
+        ReadKind::Get {
             pin: None,
             range: None,
-            page_credits: 2,
-            byte_credits: 2 * PAGE_BYTES,
+            read_ahead: client::DEFAULT_READ_AHEAD,
         }
     );
     assert_eq!(
@@ -122,16 +121,48 @@ fn racer_ordered_header_is_ignored_any_value() {
     }
 }
 
-/// Duplicate fields, oversized context, malformed credits, and HEAD ranges fail closed.
+/// `Racer-Read-Ahead` sets the window, and a body-less `Content-Length` is accepted.
+#[test]
+fn read_ahead_bounds_and_methods() {
+    let parser = RequestParser::new(usize::MAX);
+    for (value, pages) in [("1", 1), ("7", 7), ("64", client::MAX_READ_AHEAD)] {
+        let mut head = request();
+        head.headers.push(Header::new("Racer-Read-Ahead", value));
+        head.headers.push(Header::new("Content-Length", "0"));
+        assert!(matches!(
+            parser.parse(&head).unwrap().kind,
+            ReadKind::Get { read_ahead, .. } if read_ahead == pages
+        ));
+    }
+    let mut head = request();
+    head.headers.push(Header::new("Racer-Read-Ahead", "1"));
+    head.headers.push(Header::new("Racer-Read-Ahead", "1"));
+    assert!(matches!(parser.parse(&head), Err(Error::InvalidRequest)));
+    for method in ["POST", "PUT", "DELETE"] {
+        let mut head = request();
+        let StartLine::Request { method: m, .. } = &mut head.start else {
+            unreachable!()
+        };
+        *m = method.into();
+        head.headers.push(Header::new("Content-Length", "0"));
+        assert!(
+            matches!(parser.parse(&head), Err(Error::MethodNotAllowed)),
+            "{method}"
+        );
+    }
+}
+
+/// Duplicate fields, oversized context, malformed read-ahead, and HEAD ranges fail closed.
 #[test]
 fn request_failures_preserve_protocol_taxonomy() {
     let parser = RequestParser::new(usize::MAX);
     assert_eq!(parser.header_limit(), client::MAX_HEAD_BYTES);
     for (name, value, error) in [
         ("host", "racer", Error::InvalidRequest),
-        ("Racer-Page-Credits", "01", Error::InvalidRequest),
-        ("Racer-Page-Credits", "65", Error::InvalidRequest),
-        ("Racer-Byte-Credits", "1", Error::InvalidRequest),
+        ("Racer-Read-Ahead", "01", Error::InvalidRequest),
+        ("Racer-Read-Ahead", "0", Error::InvalidRequest),
+        ("Racer-Read-Ahead", "65", Error::InvalidRequest),
+        ("Content-Length", "1", Error::InvalidRequest),
         ("Range", "bytes=1-0", Error::InvalidRange),
     ] {
         let mut head = request();
@@ -156,7 +187,7 @@ fn request_failures_preserve_protocol_taxonomy() {
     ));
 }
 
-/// Response framing counts fixed frame headers and rejects inconsistent metadata.
+/// Response heads carry exact body lengths and reject inconsistent metadata.
 #[test]
 fn response_heads_and_frame_vectors_are_exact() {
     let metadata = metadata(PAGE_BYTES + 3);
@@ -168,23 +199,22 @@ fn response_heads_and_frame_vectors_are_exact() {
     let range = ByteRange::From(PAGE_BYTES - 1)
         .resolve(metadata.length)
         .unwrap();
-    let subscription = client::subscription_head(&metadata, Some(range)).unwrap();
+    let get = client::get_head(&metadata, Some(range), true).unwrap();
+    assert!(matches!(get.start, StartLine::Response { status: 206 }));
+    assert_eq!(get.unique("Content-Length").unwrap(), Some(b"4".as_slice()));
     assert_eq!(
-        subscription.unique("Content-Length").unwrap(),
-        Some(b"67".as_slice())
+        get.unique("Content-Range").unwrap(),
+        Some(b"bytes 16777215-16777218/16777219".as_slice())
     );
-    assert_eq!(
-        subscription.unique("Racer-Range-Start").unwrap(),
-        Some(b"16777215".as_slice())
-    );
+    assert_eq!(get.unique("Racer-Range-Start").unwrap(), None);
     assert!(client::success_head(&metadata, Some(range)).is_err());
-    assert!(client::subscription_head(&metadata, None).is_err());
+    assert!(client::get_head(&metadata, None, false).is_err());
     assert_eq!(
-        client::subscription_head(&self::metadata(0), None)
+        client::get_head(&self::metadata(0), None, false)
             .unwrap()
             .unique("Content-Length")
             .unwrap(),
-        Some(b"21".as_slice())
+        Some(b"0".as_slice())
     );
     assert_eq!(
         client::frame(1, 2, 3, 4),
@@ -197,7 +227,7 @@ fn response_heads_and_frame_vectors_are_exact() {
             .unwrap()
             .unique("Allow")
             .unwrap(),
-        Some(b"HEAD, POST".as_slice())
+        Some(b"GET, HEAD, POST".as_slice())
     );
     assert_eq!(
         client::error_head(416, Some(0))
