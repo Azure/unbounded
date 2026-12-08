@@ -47,6 +47,54 @@ func TestConfigureKubeletWritesHostnameOverride(t *testing.T) {
 	require.Contains(t, string(data), "--node-ip=10.0.0.15")
 }
 
+// TestRenderNodeConfigDropInMatchesProvisioning checks that re-rendering the
+// node-config drop-in, as the registry-auth reconciler does, reproduces the file
+// provisioning wrote for every field the template uses.
+func TestRenderNodeConfigDropInMatchesProvisioning(t *testing.T) {
+	t.Parallel()
+
+	machineDir := t.TempDir()
+	goalState := &goalstates.NodeStart{
+		MachineDir: machineDir,
+		NodeName:   "worker-1",
+		Kubelet: goalstates.Kubelet{
+			APIServer:  "https://api.example.com",
+			CACertData: []byte("ca"),
+			NodeIP:     "10.0.0.15",
+			KubeletAuthInfo: config.KubeletAuthInfo{
+				BootstrapToken: "token",
+			},
+			ClusterDNS:         "10.0.0.10",
+			ConfigDir:          "/etc/kubernetes/kubelet.conf.d",
+			NodeLabels:         map[string]string{"team": "infra", "env": "prod"},
+			RegisterWithTaints: []string{"workload=batch:NoSchedule"},
+			ImageCredentialProvider: &goalstates.ImageCredentialProvider{
+				ConfigPath: "/etc/kubernetes/credential-provider.yaml",
+				BinDir:     "/usr/local/bin/credential-providers",
+			},
+		},
+	}
+	require.NoError(t, ConfigureKubelet(goalState).Do(context.Background()))
+
+	provisioned, err := os.ReadFile(filepath.Join(machineDir, goalstates.KubeletServiceDropInDir, "20-node-config.conf"))
+	require.NoError(t, err)
+
+	rendered, err := RenderNodeConfigDropIn(&goalState.Kubelet, goalState.NodeName)
+	require.NoError(t, err)
+	require.Equal(t, string(provisioned), string(rendered))
+
+	for _, flag := range []string{
+		"--hostname-override=worker-1",
+		"--node-ip=10.0.0.15",
+		"--config-dir=/etc/kubernetes/kubelet.conf.d",
+		"--node-labels=env=prod,team=infra",
+		"--register-with-taints=workload=batch:NoSchedule",
+		"--image-credential-provider-config=/etc/kubernetes/credential-provider.yaml",
+	} {
+		require.Contains(t, string(rendered), flag)
+	}
+}
+
 func TestConfigureKubeletOmitsNodeIPWhenEmpty(t *testing.T) {
 	t.Parallel()
 
