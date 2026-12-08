@@ -328,8 +328,9 @@ isolation backend, and shrink the operator's role to policy and state.
     kubelet must keep running with the same process; a kubelet that exits instead has the
     provider flags rolled back and is restarted without them, so a configuration it
     rejects never leaves the node NotReady. A spent budget keeps the provider off until
-    the policy changes, and the budget is checked only after verifying that the kubelet
-    does not already run the policy,
+    the policy changes. Before the budget is checked, a kubelet started since the last
+    charged restart that runs the policy counts as converged, and a kubelet that is not
+    running has the provider rolled back,
   - tracks the pending restart work durably (independent of the on-disk bytes) so a pass
     that wrote the files then crashed, or a restart that failed, still retries on the next
     pass, and clears it only when the kubelet is verified running the expected flags. Only

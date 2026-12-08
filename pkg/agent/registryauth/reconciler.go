@@ -63,6 +63,9 @@ type registryAuthBudget struct {
 	// FirstSeen is when this node first saw the policy, by its own clock. It
 	// bounds the wait for the node's restart turn.
 	FirstSeen time.Time `json:"firstSeen,omitzero"`
+	// ChargedPID is the kubelet's MainPID when the last restart was charged, so
+	// a later pass can tell whether the kubelet has restarted since.
+	ChargedPID int `json:"chargedPID,omitempty"`
 }
 
 // registryAuthReconciler configures the kubelet's image credential provider per
@@ -235,19 +238,22 @@ func (r *registryAuthReconciler) ReconcileRegistryAuth(ctx context.Context) (rec
 		return reconcile.Result{}, err
 	}
 
-	if desired.active {
-		if err := r.checkKubeletSupport(ctx, active, gs.NodeStart.Root(), &node); err != nil {
-			return r.reportUnsupported(ctx, active, gs, desired, err)
-		}
-	}
-
-	// A restart for this policy already failed. A kubelet that runs the policy
-	// since, for example because its last restart only verified late, has
-	// converged; otherwise the node waits out the backoff, or stops once the
-	// budget is spent, without touching the files the kubelet reads.
+	// A restart for this policy already failed. A kubelet started since that
+	// restart was charged that runs the policy, for example because the restart
+	// only verified late, has converged. A kubelet that is not running, such as
+	// one rejecting the provider while an earlier rollback was interrupted, has
+	// the provider rolled back first. Otherwise the node waits out the backoff,
+	// or stops once the budget is spent, without touching the files the kubelet
+	// reads.
 	if budget.Attempts > 0 {
-		if r.runsPolicy(ctx, active, desired) {
+		if r.runsPolicySince(ctx, active, desired, budget) {
 			return r.converged(ctx, active, gs, desired)
+		}
+
+		if desired.active && !r.kubeletRunning(ctx, active) {
+			if err := r.rollbackProvider(ctx, active, gs); err != nil {
+				r.log.Warn("roll back the managed credential provider failed", "error", err)
+			}
 		}
 
 		if err := checkRestartBudget(budget); err != nil {
@@ -260,6 +266,12 @@ func (r *registryAuthReconciler) ReconcileRegistryAuth(ctx context.Context) (rec
 			state, reason, message, after := registryAuthFailureOutcome(err)
 
 			return r.reportRetry(ctx, desired, state, reason, message, after)
+		}
+	}
+
+	if desired.active {
+		if err := r.checkKubeletSupport(ctx, active, gs.NodeStart.Root(), &node); err != nil {
+			return r.reportUnsupported(ctx, active, gs, desired, err)
 		}
 	}
 
@@ -368,14 +380,40 @@ func (r *registryAuthReconciler) converged(ctx context.Context, active *Active, 
 	return reconcile.Result{RequeueAfter: registryAuthRequeue}, nil
 }
 
-// runsPolicy reports whether the kubelet runs the policy and stays running.
-func (r *registryAuthReconciler) runsPolicy(ctx context.Context, active *Active, desired registryAuthActivePolicy) bool {
+// runsPolicySince reports whether a kubelet started after the budget's last
+// charged restart runs the policy and stays running. Every managed policy sets
+// the same flags, and the kubelet reads the provider config only at startup,
+// so only a kubelet started since the new config was written runs it.
+func (r *registryAuthReconciler) runsPolicySince(ctx context.Context, active *Active, desired registryAuthActivePolicy, budget *registryAuthBudget) bool {
+	backend, err := r.backendFor(active)
+	if err != nil {
+		return false
+	}
+
+	state, err := registryAuthUnitState(ctx, backend, active, registryAuthKubeletUnitName(modeOf(active)))
+	if err != nil || !state.running() || state.mainPID == budget.ChargedPID {
+		return false
+	}
+
 	verified, err := r.verifyKubelet(ctx, active, desired)
 	if err != nil || !verified {
 		return false
 	}
 
 	return r.kubeletStaysRunning(ctx, active) == nil
+}
+
+// kubeletRunning reports whether the kubelet unit runs. A failed read counts
+// as running, so it never triggers a rollback on its own.
+func (r *registryAuthReconciler) kubeletRunning(ctx context.Context, active *Active) bool {
+	backend, err := r.backendFor(active)
+	if err != nil {
+		return true
+	}
+
+	state, err := registryAuthUnitState(ctx, backend, active, registryAuthKubeletUnitName(modeOf(active)))
+
+	return err != nil || state.running()
 }
 
 // reportUnsupported reports why this node cannot run the managed provider. A
@@ -670,9 +708,17 @@ func (r *registryAuthReconciler) boundedRestartKubelet(ctx context.Context, acti
 		return err
 	}
 
-	// Charge the attempt before the disruptive restart.
+	// Charge the attempt before the disruptive restart, recording the kubelet
+	// process it replaces.
 	budget.Attempts++
 	budget.LastAttempt = time.Now()
+	budget.ChargedPID = 0
+
+	if backend, err := r.backendFor(active); err == nil {
+		if state, err := registryAuthUnitState(ctx, backend, active, registryAuthKubeletUnitName(modeOf(active))); err == nil {
+			budget.ChargedPID = state.mainPID
+		}
+	}
 
 	if err := saveRegistryAuthBudget(r.stateDir, slot, budget); err != nil {
 		return err

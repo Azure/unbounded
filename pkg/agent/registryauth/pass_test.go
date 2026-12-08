@@ -450,3 +450,56 @@ func (r *registryAuthReconciler) nodeStartFor(t *testing.T) *goalstates.MachineG
 
 	return gs
 }
+
+// A kubelet that crash-loops on the provider after an interrupted rollback has
+// it rolled back on the next pass, although the kubelet support check cannot
+// read a kubelet that is not running.
+func TestReconcileRollsBackCrashLoopAfterInterruptedRollback(t *testing.T) {
+	t.Parallel()
+
+	policy := testManagedPolicy(t)
+	h := newPassHarness(t, policy, nil)
+	h.node.rejectProvider = true
+
+	_, err := applyProviderToNodeConfig(h.root, isolation.ModeNSpawn, nil, h.r.nodeStartFor(t), &policy)
+	require.NoError(t, err)
+	h.node.restart()
+	require.True(t, h.node.crashing)
+
+	desired := desiredFromPublication(authpolicy.NewPublication(policy, time.Now(), 1), "node1")
+	require.NoError(t, saveRegistryAuthBudget(h.r.stateDir, h.slot, &registryAuthBudget{
+		PolicyHash: desired.policyHash, Attempts: 1, LastAttempt: time.Now(), FirstSeen: time.Now(),
+	}))
+
+	node := h.pass(t)
+	require.False(t, h.dropInHasProvider(t))
+	require.False(t, h.node.crashing, "the kubelet must run again without the provider")
+	require.Contains(t, node.Annotations[authpolicy.MessageAnnotation], "RestartBackoff")
+}
+
+// Every managed policy sets the same flags, so a kubelet that has not restarted
+// since the restart for a new policy was charged still runs the old provider
+// config and has not converged.
+func TestReconcileDoesNotTakeAnUnrestartedKubeletForANewPolicy(t *testing.T) {
+	t.Parallel()
+
+	policy := testManagedPolicy(t)
+	h := newPassHarness(t, policy, nil)
+
+	_, err := applyProviderToNodeConfig(h.root, isolation.ModeNSpawn, nil, h.r.nodeStartFor(t), &policy)
+	require.NoError(t, err)
+	h.node.restart()
+
+	desired := desiredFromPublication(authpolicy.NewPublication(policy, time.Now(), 1), "node1")
+	require.NoError(t, saveRegistryAuthBudget(h.r.stateDir, h.slot, &registryAuthBudget{
+		PolicyHash: desired.policyHash, Attempts: 1, LastAttempt: time.Now(), FirstSeen: time.Now(), ChargedPID: h.node.pid,
+	}))
+	require.NoError(t, h.r.savePending(h.slot, true))
+
+	node := h.pass(t)
+	require.NotEqual(t, string(authpolicy.StateConfigured), node.Labels[authpolicy.StateLabel])
+
+	pending, err := h.r.readPending(h.slot)
+	require.NoError(t, err)
+	require.True(t, pending.Work, "the restart stays owed until a kubelet started since runs the policy")
+}
