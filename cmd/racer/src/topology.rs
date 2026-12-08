@@ -199,10 +199,8 @@ fn backoff(node: &NodeId, failures: u32) -> Duration {
     hash_bytes(&mut digest, node.0.as_bytes());
     digest.update(failures.to_be_bytes());
     let digest = hash_finish(digest);
-    racer_core::route::link_backoff(
-        failures,
-        u64::from(u16::from_be_bytes([digest[0], digest[1]])),
-    )
+    let seed = u64::from_be_bytes(digest[..8].try_into().expect("digest has 8 bytes"));
+    racer_core::backoff::Backoff::REMOTE.jittered(failures, seed)
 }
 
 pub(crate) fn hash_object(hash: &mut Sha256, object: &ObjectId, page: PageNumber) {
@@ -1055,14 +1053,14 @@ pub(crate) mod tests {
             first
                 .observe_at(&node, LinkOutcome::Refused, retry)
                 .unwrap();
-            assert!(backoff(&node, 2) > backoff(&node, 1));
+            assert!(backoff(&node, 3) > backoff(&node, 1));
             first
                 .observe_at(&node, LinkOutcome::Success, retry)
                 .unwrap();
             assert!(first.available_at(&node, retry).unwrap());
             assert_eq!(first.tracked_links(), 0);
             for failures in [1, 2, 10, u32::MAX] {
-                assert!(backoff(&node, failures) <= Duration::from_secs(25));
+                assert!(backoff(&node, failures) <= Duration::from_secs(10));
             }
             assert_ne!(backoff(&node, 3), backoff(&NodeId("b".into()), 3));
         }

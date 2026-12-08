@@ -82,19 +82,8 @@ pub(super) const PLAINTEXT_WAIT_MAX: Duration = Duration::from_millis(50);
 /// Wait `count` (1 for the first) for local plaintext, jittered into its upper half by a hash of
 /// `seed` and `count` so readers released by one charge do not retry in lockstep.
 pub(super) fn plaintext_wait(seed: u64, count: u8) -> Duration {
-    let shift = u32::from(count.saturating_sub(1)).min(16);
-    let full = PLAINTEXT_WAIT_MIN
-        .saturating_mul(1 << shift)
-        .min(PLAINTEXT_WAIT_MAX);
-    let half = full / 2;
-    let mut mix = seed ^ (u64::from(count) << 56) ^ 0x9e37_79b9_7f4a_7c15;
-    mix = (mix ^ (mix >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    mix = (mix ^ (mix >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    mix ^= mix >> 31;
-    let span = u64::try_from(half.as_nanos())
-        .unwrap_or(u64::MAX)
-        .saturating_add(1);
-    half + Duration::from_nanos(mix % span)
+    racer_core::backoff::Backoff::new(PLAINTEXT_WAIT_MIN, PLAINTEXT_WAIT_MAX)
+        .jittered(u32::from(count), seed)
 }
 
 /// The free receive buffers a pool of `total` keeps for window heads before

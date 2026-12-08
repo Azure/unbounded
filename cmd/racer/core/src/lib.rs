@@ -5,6 +5,7 @@
 //! randomness (Clippy's disallowed methods and the purity graph check enforce this).
 
 pub mod admission;
+pub mod backoff;
 pub mod cache;
 pub mod flow;
 pub mod liveness;

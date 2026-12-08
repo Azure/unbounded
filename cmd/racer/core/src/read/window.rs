@@ -25,12 +25,7 @@ pub const RETRY_DELAY_MAX: Duration = Duration::from_millis(250);
 
 /// Backoff before the `retry`th restart of a page fill; zero for the first attempt.
 pub fn retry_delay(retry: u8) -> Duration {
-    match retry {
-        0 => Duration::ZERO,
-        retry => RETRY_DELAY_MIN
-            .saturating_mul(1 << u32::from(retry - 1).min(16))
-            .min(RETRY_DELAY_MAX),
-    }
+    crate::backoff::Backoff::new(RETRY_DELAY_MIN, RETRY_DELAY_MAX).delay(u32::from(retry))
 }
 
 /// Fixed shape of one read.
