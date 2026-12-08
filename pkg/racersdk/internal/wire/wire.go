@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // SPDX-License-Identifier: Apache-2.0
 
-// Package wire implements Racer HTTP heads, metadata grammar, and subscription framing.
+// Package wire implements Racer HTTP heads, metadata grammar, and direct-read framing.
 // It owns no connections, deadlines, admission, or payload storage.
 package wire
 
@@ -1098,7 +1098,7 @@ func responseStatusError(h http.Header, status int, length uint64, request Reque
 	return statusErr
 }
 
-// responseMetadata reads the fields shared by HTTP and subscription responses.
+// responseMetadata reads the fields shared by HEAD, GET, and direct-read responses.
 // The caller supplies object size and maps invalid fields to its own operation.
 func responseMetadata(h http.Header) (Metadata, bool) {
 	tag := h.Get("Etag")
@@ -1572,7 +1572,7 @@ func ParseGetRequest(r *http.Request) (GetRequest, error) {
 	if values, ok := h["Range"]; ok {
 		s.Ranged = true
 
-		first, end, err := subscriptionRange(values[0])
+		first, end, err := requestRange(values[0])
 		if err != nil {
 			return s, bad
 		}
@@ -1597,8 +1597,8 @@ func ParseGetRequest(r *http.Request) (GetRequest, error) {
 	return s, err
 }
 
-// subscriptionRange converts an inclusive or open HTTP range to exclusive bounds.
-func subscriptionRange(value string) (uint64, uint64, error) {
+// requestRange converts an inclusive or open HTTP range to exclusive bounds.
+func requestRange(value string) (uint64, uint64, error) {
 	if strings.HasPrefix(value, "bytes=") && strings.HasSuffix(value, "-") {
 		first, err := Decimal(strings.TrimSuffix(strings.TrimPrefix(value, "bytes="), "-"))
 		return first, math.MaxInt64, err

@@ -342,7 +342,7 @@ impl Coordinator {
                     metadata,
                     payload: ReadPayload::Empty,
                 }),
-                // Mapped to Subscription above.
+                // Mapped to Get above.
                 ReadKind::HostRead { .. } | ReadKind::GpuRead { .. } => Err(Error::Internal),
             }
         })

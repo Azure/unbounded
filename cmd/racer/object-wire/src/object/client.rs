@@ -93,7 +93,7 @@ impl DirectDelivery {
 }
 
 impl ReadKind {
-    /// Whether this request returns metadata without a subscription body.
+    /// Whether this request returns metadata without a body.
     pub fn is_head(&self) -> bool {
         matches!(self, Self::Head | Self::HeadPinned { .. })
     }

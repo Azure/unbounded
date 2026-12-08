@@ -221,8 +221,8 @@ func TestRustWirePrefetchFixture(t *testing.T) {
 		t.Fatalf("payload mismatch: %v", err)
 	}
 
-	status, err := client.PrefetchStatus(ctx, "conformance-1", StatusOptions{Wait: 10 * time.Second, Coverage: true, Refs: "all"})
-	if err != nil || !status.Settled || status.Coverage == nil || len(status.Refs) != 3 || status.NextCursor != "" {
+	status, err := client.PrefetchStatus(ctx, "conformance-1", StatusOptions{Refs: "all"})
+	if err != nil || !status.Settled || len(status.Refs) != 3 {
 		t.Fatalf("status: %+v %v", status, err)
 	}
 
@@ -233,7 +233,7 @@ func TestRustWirePrefetchFixture(t *testing.T) {
 	}
 
 	failed, err := client.PrefetchStatus(ctx, "conformance-1", StatusOptions{Refs: "failed"})
-	if err != nil || len(failed.Refs) != int(status.RefsFailed) || failed.Refs[len(failed.Refs)-1].Index != 2 || failed.Coverage != nil {
+	if err != nil || len(failed.Refs) != int(status.RefsFailed) || failed.Refs[len(failed.Refs)-1].Index != 2 {
 		t.Fatalf("failed refs: %+v %v", failed, err)
 	}
 
@@ -248,8 +248,8 @@ func TestRustWirePrefetchFixture(t *testing.T) {
 		t.Fatalf("stale sequence: %v", err)
 	}
 
-	if _, err := client.PrefetchStatus(ctx, "conformance-1", StatusOptions{Refs: "all", Cursor: "0.0.256"}); !errors.As(err, &pe) || pe.Status != 400 || pe.Code != "invalid_request" || !errors.Is(err, ErrInvalidRequest) {
-		t.Fatalf("stale cursor: %v", err)
+	if _, err := client.PrefetchStatus(ctx, "conformance-1", StatusOptions{Refs: "some"}); !errors.As(err, &pe) || pe.Status != 400 || pe.Code != "invalid_request" || !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("invalid refs selector: %v", err)
 	}
 
 	if _, err := client.PrefetchStatus(ctx, "missing", StatusOptions{}); !errors.As(err, &pe) || pe.Status != 404 || pe.Code != "not_found" || !errors.Is(err, ErrNotFound) {

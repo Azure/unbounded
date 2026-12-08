@@ -1,4 +1,4 @@
-//! Validate subscriptions and HEAD metadata while preserving opaque fields.
+//! Validate object reads and HEAD metadata while preserving opaque fields.
 //!
 //! Wire values follow pkg/racersdk: canonical lowercase keys, quoted strong pins,
 //! signed-63-bit decimal ranges, and byte-preserving opaque context.
@@ -290,7 +290,7 @@ async fn handle_read_result(
     }
 }
 
-/// Validate admitted reads and deliver HEAD or duplex subscription responses.
+/// Validate admitted reads and deliver HEAD, GET, and direct-read responses.
 pub struct Responses {
     observer: Observer,
 
@@ -949,7 +949,7 @@ impl Responses {
         }
         match kind {
             ReadKind::Get { range, .. } => {
-                let expected = expected_subscription_range(*range, response)?;
+                let expected = expected_range(*range, response)?;
                 if response.payload.range() != expected {
                     return Err(Error::BadGateway);
                 }
@@ -966,7 +966,7 @@ impl Responses {
             | ReadKind::GpuRead {
                 range, destination, ..
             } => {
-                let expected = expected_subscription_range(*range, response)?;
+                let expected = expected_range(*range, response)?;
                 if response.payload.range() != expected {
                     return Err(Error::BadGateway);
                 }
@@ -992,7 +992,7 @@ impl Responses {
         Ok(())
     }
 
-    /// Send HEAD metadata. Object bodies use the duplex subscription sender.
+    /// Send HEAD metadata. Object bodies use `send_get` or `send_direct`.
     pub fn send<'a>(
         &'a self,
         connection: ConnectionLease,
@@ -1040,7 +1040,7 @@ impl Responses {
 /// Resolve the request's expected body shape, treating invalid successes as 502.
 /// The range a response must carry for `range`, resolved at the page size the response's
 /// stream was cut at (the published cluster page size), so only the bytes are compared.
-fn expected_subscription_range(
+fn expected_range(
     range: Option<ByteRange>,
     response: &ReadResponse,
 ) -> Result<Option<ResolvedRange>> {
