@@ -1344,7 +1344,7 @@ impl Harness {
                 if let Some(endpoint) = &mut worker.app.endpoint {
                     endpoint.simulation_crash();
                 }
-                worker.app.drivers.simulation_crash();
+                worker.app.drivers.abandon();
             }
             node.workers[0].app.directory.simulation_crash();
         } else {
@@ -1380,7 +1380,7 @@ impl Harness {
             runtime.admission.stop();
             drop(app);
             if crash {
-                drivers.simulation_crash();
+                drivers.abandon();
                 directory.simulation_crash();
                 // This is only the OS cancellation fence after graph destruction,
                 // not WorkerApplication::drain: no acquisition, persistence, or

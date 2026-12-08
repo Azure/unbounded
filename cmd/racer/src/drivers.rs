@@ -99,13 +99,6 @@ impl DriverQueue {
         }
     }
 
-    /// Discard simulated process tasks without polling them. Outstanding permits
-    /// retain their reservations. Call only outside an active polling turn.
-    #[cfg(any(test, feature = "dst"))]
-    pub fn simulation_crash(&self) {
-        self.abandon();
-    }
-
     /// Destroy queued tasks without polling them, including tasks their destructors
     /// submit. Owners call this when their worker is dropped: tasks commonly retain
     /// services that retain this queue, so dropping the handle alone would leak the
@@ -581,7 +574,7 @@ mod tests {
         wake.borrow().as_ref().unwrap().wake_by_ref();
         queue.poll(&mut cx, 64);
         assert_eq!(polls.get(), 2);
-        queue.simulation_crash();
+        queue.abandon();
         assert_eq!(queue.pending(), 0);
     }
 
@@ -813,7 +806,7 @@ mod tests {
         let mut cx = Context::from_waker(futures::task::noop_waker_ref());
         queue.poll(&mut cx, 8);
         assert_eq!(queue.pending(), 2);
-        queue.simulation_crash();
+        queue.abandon();
         assert_eq!(queue.pending(), 1);
         drop(permit);
         assert_eq!(queue.pending(), 0);
