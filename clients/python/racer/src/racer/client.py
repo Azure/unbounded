@@ -10,7 +10,6 @@ designs/racer-gpudirect.md.
 from __future__ import annotations
 
 import array
-import contextlib
 import json
 import logging
 import os
@@ -145,12 +144,6 @@ class _Conn:
         sent = self.sock.sendmsg([head], anc)
         if sent < len(head):
             self.sock.sendall(head[sent:])
-
-    def send_credit(self, number: int, length: int) -> None:
-        # Racer may finish and close while a credit is in flight; the next read
-        # reports whether the transfer was cut short (object.go credit()).
-        with contextlib.suppress(BrokenPipeError, ConnectionResetError):
-            self.sock.sendall(wire.encode_credit(number, length))
 
     def read_head(self) -> bytes:
         while True:
@@ -485,14 +478,49 @@ class Client:
     def _check_selection(
         h: wire.ResponseHead, offset: int, length: int | None, if_match: str | None
     ) -> tuple[Metadata, int, int]:
-        """Validate a 200 subscription-style head (wire.ParseSubscriptionResponse)."""
+        """Validate a direct-read head (wire.ParseHostReadResponse)."""
         if not wire.connection_close(h) or h.get("content-range") is not None:
             raise ProtocolError("bad response head")
-        if h.get("content-type") != "application/octet-stream":
-            raise ProtocolError("bad Content-Type")
         size = wire.decimal(h.get("racer-object-length"))
         first = wire.decimal(h.get("racer-range-start"))
         end = wire.decimal(h.get("racer-range-end"))
+        return Client._selection(h, size, first, end, offset, length, if_match)
+
+    @staticmethod
+    def _check_get(
+        h: wire.ResponseHead, offset: int, length: int | None, if_match: str | None
+    ) -> tuple[Metadata, int, int]:
+        """Validate a GET head (wire.ParseGetResponse): 200 for an unranged
+        read, or 206 whose Content-Range is the requested range."""
+        ranged = offset != 0 or bool(length)
+        body = wire.decimal(h.get("content-length"))
+        if not wire.connection_close(h) or h.get("racer-delivery") is not None:
+            raise ProtocolError("bad response head")
+        if h.status == 200 and not ranged:
+            if h.get("content-range") is not None:
+                raise ProtocolError("bad response head")
+            size, first, end = body, 0, body
+        elif h.status == 206 and ranged:
+            first, last, size = wire.parse_content_range(h.get("content-range"))
+            if last - first + 1 != body:
+                raise ProtocolError("Content-Length does not match Content-Range")
+            end = last + 1
+        else:
+            raise ProtocolError("unexpected response status")
+        return Client._selection(h, size, first, end, offset, length, if_match)
+
+    @staticmethod
+    def _selection(
+        h: wire.ResponseHead,
+        size: int,
+        first: int,
+        end: int,
+        offset: int,
+        length: int | None,
+        if_match: str | None,
+    ) -> tuple[Metadata, int, int]:
+        if h.get("content-type") != "application/octet-stream":
+            raise ProtocolError("bad Content-Type")
         m = _response_metadata(h)
         if m is None or first > end or end > size or first != offset:
             raise ProtocolError("bad response selection")
@@ -521,10 +549,7 @@ class Client:
         max_length: int | None = None,
         on_head: Callable[[], None] | None = None,
     ) -> ReadResult:
-        head = (
-            f"POST {wire.OBJECT_PREFIX}{request.hex} HTTP/1.1\r\nHost: racer\r\nContent-Length: 0\r\n"
-            f"Racer-Page-Credits: {wire.PAGE_CREDITS}\r\nRacer-Byte-Credits: {wire.BYTE_CREDITS}\r\n"
-        )
+        head = f"GET {wire.OBJECT_PREFIX}{request.hex} HTTP/1.1\r\nHost: racer\r\n"
         head += self._range_header(offset, length)
         if if_match:
             wire.validate_etag(if_match)
@@ -536,12 +561,8 @@ class Client:
         try:
             conn.send_head(self._head_bytes(head))
             h = wire.parse_response_head(conn.read_head())
-            wire.check_error_status(h)
-            meta, first, end = self._check_selection(h, offset, length, if_match)
-            pages = wire.page_count(first, end)
-            body = wire.decimal(h.get("content-length"))
-            if body != end - first + wire.FRAME_SIZE * (pages + 1):
-                raise ProtocolError("bad Content-Length")
+            wire.check_error_status(h, (200, 206))
+            meta, first, end = self._check_get(h, offset, length, if_match)
             if max_length is not None and end - first > max_length:
                 # An earlier direct mode may have refused this read with 400
                 # for the same reason; that refusal says nothing about support
@@ -549,26 +570,22 @@ class Client:
                 raise RacerError("destination is smaller than the range")
             if on_head:
                 on_head()
-            seq = wire.Sequence(first, end)
-            for _ in range(pages):
-                f = wire.decode_frame(conn.read_exact(wire.FRAME_SIZE))
-                seq.accept(f)
-                if f.kind != wire.PAGE_FRAME:
-                    raise ProtocolError("missing page frame")
-                pos = 0
-                while pos < f.length:
-                    n = min(len(scratch), f.length - pos)
+            # The body is the raw range; report it in page-sized pieces so
+            # callers can act on each page as it lands. Every byte was
+            # authenticated before Racer sent it, and a short body raises
+            # TruncatedError.
+            pos = first
+            while pos < end:
+                page_end = min(end, (pos // wire.PAGE_SIZE + 1) * wire.PAGE_SIZE)
+                start = pos
+                while pos < page_end:
+                    n = min(len(scratch), page_end - pos)
                     conn.readinto(scratch[:n])
-                    write(f.offset + pos, scratch[:n])
+                    write(pos, scratch[:n])
                     pos += n
-                conn.send_credit(f.number, f.length)
                 if on_page:
-                    on_page(f.offset, f.length)
-            f = wire.decode_frame(conn.read_exact(wire.FRAME_SIZE))
-            seq.accept(f)
-            if f.kind != wire.COMPLETE_FRAME:  # pragma: no cover - accept() enforces it
-                raise ProtocolError("missing completion")
-            return ReadResult(meta, first, end, STREAM, pages)
+                    on_page(start, page_end - start)
+            return ReadResult(meta, first, end, STREAM, wire.page_count(first, end))
         finally:
             conn.close()
 

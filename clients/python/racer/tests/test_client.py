@@ -55,11 +55,9 @@ def test_stream_read_full_and_range(server):
     c = client(server)
     assert c.read(req) == DATA
     seen = server.seen[-1]
-    assert seen.headers["racer-page-credits"] == "2"
-    assert seen.headers["racer-byte-credits"] == str(2 * 16 * 1024 * 1024)
-    assert "range" not in seen.headers
-    # Every page's credit comes back, including the last one.
-    assert seen.credits == [(0, 4096), (1, 4096), (2, 4096), (3, 512)]
+    assert seen.method == "GET"
+    assert "range" not in seen.headers and "content-length" not in seen.headers
+    assert not any("credits" in name for name in seen.headers)
     assert c.read(req, offset=100, length=5000) == DATA[100:5100]
     assert server.seen[-1].headers["range"] == "bytes=100-5099"
     assert c.read(req, offset=5000) == DATA[5000:]
@@ -79,11 +77,16 @@ def test_stream_short_object_is_unsatisfiable(server):
         client(server).read(req, offset=len(DATA) + 1)
 
 
-def test_stream_bad_frame(server):
+def test_stream_reports_each_page(server):
     req = add(server)
-    server.bad_frame = True
-    with pytest.raises(racer.ProtocolError):
-        client(server).read(req)
+    pages = []
+    out = bytearray()
+    c = client(server)
+    r = c._stream(
+        req, 100, None, None, memoryview(bytearray(1000)), lambda o, piece: out.extend(piece), lambda o, n: pages.append((o, n))
+    )
+    assert bytes(out) == DATA[100:] and (r.first, r.end, r.pages) == (100, len(DATA), 4)
+    assert pages == [(100, 3996), (4096, 4096), (8192, 4096), (12288, 512)]
 
 
 def test_stream_truncated(server):
@@ -364,7 +367,6 @@ def test_frame_sequence_rules(small_pages):
     with pytest.raises(racer.ProtocolError):
         s.accept(wire.Frame(2, 3, 8900, 0))  # after completion
     assert wire.decode_frame(wire.encode_frame(1, 2, 3, 4)) == wire.Frame(1, 2, 3, 4)
-    assert wire.encode_credit(1, 2) == b"\0" * 7 + b"\1" + b"\0\0\0\2"
 
 
 def test_decimal():

@@ -10,7 +10,7 @@ import os
 import socket
 import stat
 import threading
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 import racer
 import racer._wire as wire
@@ -33,7 +33,6 @@ class Seen:
     headers: dict
     fds: int
     fd_kind: str | None = None
-    credits: list = field(default_factory=list)
     body: bytes = b""
 
 
@@ -56,7 +55,6 @@ class FakeRacer:
         self.gpu_status = 501
         self.gpu_write = None
         self.host_status: int | None = None
-        self.bad_frame = False
         self.truncate = False
         self.seen: list[Seen] = []
         self.prefetches = FakePrefetches()
@@ -114,7 +112,7 @@ class FakeRacer:
     def _error(self, conn, status, size=None):
         h = [("Content-Length", "0")]
         if status == 405:
-            h.append(("Allow", "HEAD, POST"))
+            h.append(("Allow", "GET, HEAD, POST"))
         if status == 416:
             h.append(("Content-Range", f"bytes */{size}"))
         self._send(conn, status, h)
@@ -227,8 +225,11 @@ class FakeRacer:
                 conn, 200, meta + [("Content-Length", str(size)), ("Content-Type", "application/octet-stream")]
             )
             return
-        if method != "POST":
+        if method != ("POST" if mode else "GET"):
             self._error(conn, 405)
+            return
+        if not mode and headers.get("content-length", "0") != "0":
+            self._error(conn, 400)
             return
         first, end = 0, size
         if "range" in headers:
@@ -236,16 +237,24 @@ class FakeRacer:
             a, _, b = spec.partition("-")
             first = int(a)
             end = min(size, int(b) + 1) if b else size
-            if first >= size and size > 0 or first > size:
+            if first >= size and (size > 0 or not mode) or first > size:
                 self._error(conn, 416, size)
                 return
         pages = wire.page_count(first, end)
-        sel = meta + [
-            ("Content-Type", "application/octet-stream"),
+        sel = meta + [("Content-Type", "application/octet-stream"), ("Connection", "close")]
+        if not mode:
+            # A plain GET: the raw range, 206 with Content-Range when ranged.
+            h = sel + [("Content-Length", str(end - first))]
+            if "range" in headers:
+                h.append(("Content-Range", f"bytes {first}-{end - 1}/{size}"))
+            self._send(conn, 206 if "range" in headers else 200, h)
+            body = obj.data[first:end]
+            conn.sendall(body[: len(body) // 2] if self.truncate else body)
+            return
+        sel += [
             ("Racer-Object-Length", str(size)),
             ("Racer-Range-Start", str(first)),
             ("Racer-Range-End", str(end)),
-            ("Connection", "close"),
         ]
         if mode:
             if length < end - first:
@@ -271,33 +280,6 @@ class FakeRacer:
                 return
             conn.sendall(wire.encode_frame(wire.COMPLETE_FRAME, pages, end - first, 0))
             return
-        body = end - first + wire.FRAME_SIZE * (pages + 1)
-        self._send(conn, 200, sel + [("Content-Length", str(body))])
-        credits = rest or b""
-        inflight = 0
-        for i, f in enumerate(self._page_frames(first, end)):
-            number = f.number + (1 if self.bad_frame and i == 1 else 0)
-            conn.sendall(wire.encode_frame(f.kind, number, f.offset, f.length))
-            conn.sendall(obj.data[f.offset : f.offset + f.length])
-            inflight += 1
-            if inflight >= 2:
-                credits = self._credit(conn, credits, seen)
-                inflight -= 1
-        while inflight:
-            credits = self._credit(conn, credits, seen)
-            inflight -= 1
-        if self.truncate:
-            return
-        conn.sendall(wire.encode_frame(wire.COMPLETE_FRAME, pages, end - first, 0))
-
-    def _credit(self, conn, buf, seen):
-        while len(buf) < wire.CREDIT_SIZE:
-            got = conn.recv(64)
-            if not got:
-                raise ConnectionError("client closed")
-            buf += got
-        seen.credits.append(wire.decode_credit(buf[: wire.CREDIT_SIZE]))
-        return buf[wire.CREDIT_SIZE :]
 
     @staticmethod
     def _page_frames(first, end):
