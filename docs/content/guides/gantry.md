@@ -439,6 +439,20 @@ kubectl get nodes -l kubernetes.azure.com/nodepool-type=FlexNodes \
   -L registry-auth.unbounded-cloud.io/policy,registry-auth.unbounded-cloud.io/state
 ```
 
+Each node agent applies the managed policy only on Linux Flex nodes, the nodes
+labeled `kubernetes.azure.com/nodepool-type=FlexNodes`, and leaves other nodes'
+kubelets alone. Before it adds the provider flags it checks that the node's
+kubelet is 1.34 or later and does not disable
+`KubeletServiceAccountTokenForCredentialProviders`; a node that fails the check
+reports `Failed` with the reason in the `registry-auth.unbounded-cloud.io/message`
+annotation. If a kubelet does not keep running after the restart that adds the
+provider, the agent removes the provider again and restarts the kubelet without
+it, so the node stays Ready. After three failed restarts for a policy the node
+reports `Failed` and runs without the managed provider until the policy changes.
+Upgrading from a release that installed the provider with the `gantry-acr-auth`
+DaemonSet removes that installer's kubelet drop-in on each node, with one
+kubelet restart.
+
 The command waits for installation, not proof of a successful private-image pull.
 It checks the node labels with server-side selectors rather than reading every
 node, and it allows the restart window on top of `--timeout`. Verify a private

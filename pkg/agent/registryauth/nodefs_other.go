@@ -50,14 +50,6 @@ func readNodeFile(p nodePath) ([]byte, error) {
 	return os.ReadFile(p.hostPath())
 }
 
-func openNodeFile(p nodePath) (*os.File, error) {
-	if err := p.check(); err != nil {
-		return nil, err
-	}
-
-	return os.Open(p.hostPath())
-}
-
 func readNodeDir(p nodePath) ([]os.DirEntry, error) {
 	if err := p.check(); err != nil {
 		return nil, err

@@ -90,11 +90,6 @@ func readNodeFile(p nodePath) ([]byte, error) {
 	return io.ReadAll(f)
 }
 
-// openNodeFile opens the file at p for reading.
-func openNodeFile(p nodePath) (*os.File, error) {
-	return p.open(unix.O_RDONLY)
-}
-
 // readNodeDir lists the directory at p.
 func readNodeDir(p nodePath) ([]os.DirEntry, error) {
 	f, err := p.open(unix.O_RDONLY | unix.O_DIRECTORY)

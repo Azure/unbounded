@@ -1,7 +1,10 @@
 // Copyright (c) Microsoft Corporation.
 // SPDX-License-Identifier: Apache-2.0
 
-// Package registryauth installs the stock ACR credential provider when explicitly requested.
+// Package registryauth is the managed ACR authentication contract shared by the
+// operator, the node agents and the CLI: the node policy and how it is derived,
+// the credential provider configuration it renders, the ConfigMap that
+// publishes it, and the Node labels that report it.
 package registryauth
 
 import (

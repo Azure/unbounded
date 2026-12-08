@@ -1,7 +1,7 @@
 # Managed ACR authentication and node isolation alignment
 
 Status: implemented
-Scope: `internal/registryauth`, `internal/operator/components/gantry`, `pkg/agent/isolation`
+Scope: the shared registry-auth contract, the operator's Gantry component, and the node agents' isolation backends
 
 Sections 1-5 describe the starting state on main (the DaemonSet installer and its
 misalignment with the three isolation modes). Section 6 is the target design that
@@ -19,8 +19,7 @@ Managed ACR authentication was introduced in `3b19476fc` (#1037) and is the feat
 
 ### 1.1 The Azure + Kubernetes control plane (works)
 
-`cmd/kubectl-unbounded/app/gantry_attach_acr.go` and `gantry_acr_azure.go` create, for the
-selected AKS cluster:
+`attach-acr` creates, for the selected AKS cluster:
 
 - a Gantry-owned user-assigned managed identity (UAMI) named `gantry-pull-<6hex>`,
 - an AKS identity binding for that UAMI,
@@ -28,16 +27,14 @@ selected AKS cluster:
 - the `node-auth.yaml` policy in the `gantry-config` ConfigMap, switched to
   `mode: aks-identity-binding`, and the upstream registry in `config.yaml`.
 
-`internal/operator/components/gantry/registry_auth.go` and `registry_auth_audience.go` then
-reconcile the Kubernetes-side objects the kubelet token audience needs: the `gantry-acr-auth`
+The operator's Gantry component then reconciles the Kubernetes-side objects the kubelet token audience needs: the `gantry-acr-auth`
 ServiceAccount, Role, RoleBinding, and the ServiceAccount-token audience. This half is
 topology-independent and is not the subject of this document.
 
 ### 1.2 The node-side installer (the part that does not align)
 
 The operator creates a DaemonSet `gantry-acr-auth` (one pod per Flex node). Each pod runs
-`unbounded-operator registry-auth-node`, i.e. `internal/registryauth/node.go`'s `RunNode`.
-The pod spec (`registry_auth.go:registryAuthObjects`) is:
+`unbounded-operator registry-auth-node`, the node-side installer. The pod spec is:
 
 - `HostPID: true`, `HostNetwork: true`,
 - host `/` bind-mounted at `/host` (the pod's "node root"),
@@ -45,13 +42,11 @@ The pod spec (`registry_auth.go:registryAuthObjects`) is:
 
 The installer's model of the node is hard-coded in `internal/registryauth`:
 
-- unit path: `<root>/etc/systemd/system/kubelet.service` (`node.go:unitPath`),
-- detection: scan `<root>/proc/*/comm == kubelet` and read `cmdline`
-  (`node.go:RunningKubeletArgs`),
-- restart: `chroot <root> /usr/bin/systemctl restart kubelet.service`
-  (`node.go:RunNode`'s `HostCommand`),
+- unit path: `<root>/etc/systemd/system/kubelet.service`,
+- detection: scan `<root>/proc/*/comm == kubelet` and read `cmdline`,
+- restart: `chroot <root> /usr/bin/systemctl restart kubelet.service`,
 - the kubelet unit must contain `$KUBELET_NODE_CONFIG_ARGS` and must not already use an
-  external credential provider (`install.go:Reconcile`).
+  external credential provider.
 
 So the installer is a k8s pod that reaches into the host, assumes the kubelet is a plain
 `kubelet.service` unit visible in the host `/proc`, and restarts it with `chroot systemctl`.
@@ -60,7 +55,7 @@ modes** the agent actually runs Flex nodes with.
 
 ## 2. The three isolation modes, and where the kubelet lives in each
 
-The agent's isolation backend (`pkg/agent/isolation/isolation.go`) names the modes:
+The agent's isolation backend names the modes:
 
 | Mode | Constant | Where the node stack (kubelet) runs | Kubelet unit | How the agent reaches it |
 |------|----------|-------------------------------------|--------------|--------------------------|
@@ -69,7 +64,7 @@ The agent's isolation backend (`pkg/agent/isolation/isolation.go`) names the mod
 | container | `isolation.ModeContainer` (experimental) | a privileged OCI container supervised by an agent unit | `kubelet.service` *inside the container* | `<runtime> exec <container>` |
 
 The agent already abstracts all three behind one seam, the `isolation.Backend`
-interface (`isolation.go:254`):
+interface:
 
 ```go
 type Backend interface {
@@ -88,7 +83,7 @@ type Backend interface {
 Every method the installer needs to operate a kubelet correctly, regardless of mode, already
 exists on this interface: `Restart` (never touches the host, per its doc comment), `Status`,
 `Exec` (run a command in the node stack), `Logs`, and `Mode`. The agent wires each mode's
-backend in one composition table (`cmd/agent/internal/cmd/modes.go`).
+backend in one composition table.
 
 ### 2.1 Why the installer's model matches none of the modes
 
@@ -123,8 +118,8 @@ backend in one composition table (`cmd/agent/internal/cmd/modes.go`).
   an observed verification failure with the diagnostics to disambiguate it.
 - **none:** the kubelet is `unbounded-kubelet.service` on the host. The installer looks for
   `kubelet.service` (the distro name), which is not the agent-owned unit. The agent's own
-  code maps the user-facing name to the agent unit (`none/agentUnit`, `none/backend.go:600`),
-  confirming the two names are distinct.
+  code maps the user-facing name to the agent unit, confirming the two names are
+  distinct.
 - **container:** the kubelet is inside a container reached via `<runtime> exec`. The
   installer has no container-runtime path at all.
 
@@ -206,7 +201,7 @@ asks as follows:
   policy, removes the Gantry-owned Kubernetes grants, and retains the Azure identity /
   binding / `AcrPull` grant by default (`--remove-azure` deletes them, with ownership and
   cluster/kubeconfig validation). This answers ask 3.
-- ask 1 (detection / logging): a one-shot `probeNodeLayout` at startup, plus richer proc and
+- ask 1 (detection / logging): a one-shot node layout probe at startup, plus richer proc and
   unit diagnostics in the log.
 
 The target implementation provides its own `kubectl unbounded gantry detach-acr` that
@@ -273,11 +268,23 @@ isolation backend, and shrink the operator's role to policy and state.
   policy) that, per active node slot:
   - reads the policy from `ConfigMap/unbounded-system/gantry-node-auth` (key
     `policy.json`), which only the operator writes. A missing ConfigMap is the external
-    policy. Daemon credentials may get, and list or watch by name, only that ConfigMap
-    (`deploy/machina/08-node-registry-auth-rbac.yaml.tmpl`),
+    policy. Daemon credentials may get, and list or watch by name, only that ConfigMap,
+    through a Role and RoleBinding the machina manifests grant. The agent reports the
+    policy ID the operator published with it rather than computing its own, so an agent
+    built against an older policy type still reports the operator's ID; it rejects a
+    publication with fields it does not know, reporting it `Failed` with reason
+    `PolicyUnreadable`, rather than apply a policy it only partly understands,
+  - applies a managed policy only on a Node matching the policy's node selector, the
+    Linux AKS Flex nodes that the operator grants the token audience to and counts. Any
+    other node, such as one machina provisioned without the Flex label, runs the external
+    policy, which also undoes a managed provider it no longer qualifies for,
   - downloads the stock ACR credential-provider binary into the node stack
     (`/opt/unbounded/registry-auth/bin`, pinned per-arch SHA256, like the other node
-    binaries; it is a large upstream artifact, so it is not embedded in the agent). The
+    binaries; it is a large upstream artifact, so it is not embedded in the agent). A
+    binary already in place is kept only when it has the pinned hash, and a download
+    replaces it only after its hash matches, so a partial download or a change to the
+    pinned release is repaired. A download source or offline bundle pinned to another
+    release is refused, and the bundle builder rejects it. The
     download honors the node's configured source, including an offline artifact mirror
     (`DownloadOverrides.ACRProvider`), because the provider is no longer supplied by an
     installer image and air-gapped nspawn nodes are the motivating environment. The
@@ -287,25 +294,50 @@ isolation backend, and shrink the operator's role to policy and state.
     available, so verification and teardown do not couple to it;
   - writes the credential-provider and azure config generated from the policy into the
     node stack through the mode-aware node root (so the path is correct per mode: machine
-    rootfs for nspawn, the host for none, container rootfs for container),
+    rootfs for nspawn, the host for none, container rootfs for container). The node stack
+    can create links in its own filesystem, so every read, write and removal resolves its
+    path inside the host directory the root maps it to (`openat2` with
+    `RESOLVE_IN_ROOT`), and the shared token proxy CA path refuses links altogether,
+  - checks, before writing the provider flags, that the kubelet can run them: the Node
+    must report a kubelet of at least 1.34, and the kubelet must not disable
+    `KubeletServiceAccountTokenForCredentialProviders` in its `--config` file, its
+    `--config-dir` drop-ins, or `--feature-gates`. A kubelet that cannot run the provider
+    config would exit at startup, so the node reports `Failed` with reason
+    `KubeletUnsupported` and keeps the provider off,
   - toggles the managed image credential provider flags in the kubelet's **existing**
     node-config drop-in (`$KUBELET_NODE_CONFIG_ARGS`, the same place the supported
     `Kubelet.ImageCredentialProvider` configuration lands) rather than a separate
-    ExecStart-restating drop-in: it adds the two provider flags if absent, removes them
-    for an external policy, preserves the other effective node-config args
-    (hostname-override, node-ip, labels) and any other drop-ins, and refuses to add a flag
-    whose path differs from an existing provider so an external provider configured
-    elsewhere is not silently overridden,
+    ExecStart-restating drop-in: it re-renders the drop-in from the template and node
+    values provisioning uses, with the two provider flags on for a managed policy and off
+    for the external one, so every other flag provisioning sets, such as the node name,
+    node IP, labels, taints and configuration directory, is rendered exactly as
+    provisioning renders it. It rewrites the drop-in only when the provider flags must
+    change, and refuses a managed policy while the agent configuration declares another
+    provider, so a customer provider is never overridden,
+  - removes the kubelet drop-in the retired per-node installer wrote, which forces the
+    provider flags, together with its markers, when the installer's owner record shows it
+    wrote them, and restarts the kubelet without it,
   - daemon-reloads the mode's systemd manager (mode-correct) and verifies the reload
     succeeded before the disruptive restart, then restarts only the kubelet unit
     (mode-correct unit name: `unbounded-kubelet.service` for `none`, `kubelet.service` for
     `nspawn`/`container`), within a bounded, persisted budget charged before the
     disruptive restart. The first restart for a new policy waits for the node's turn in
     the publication's restart window (section 6.4), so the fleet does not restart every
-    kubelet at once,
+    kubelet at once. The turn comes from the operator's clock, so the wait is also bounded
+    by the same offset from when the node first saw the policy. After the restart the
+    kubelet must keep running with the same process; a kubelet that exits instead has the
+    provider flags rolled back and is restarted without them, so a configuration it
+    rejects never leaves the node NotReady. A spent budget keeps the provider off until
+    the policy changes, and the budget is checked only after verifying that the kubelet
+    does not already run the policy,
   - tracks the pending restart work durably (independent of the on-disk bytes) so a pass
     that wrote the files then crashed, or a restart that failed, still retries on the next
-    pass, and clears it only when the kubelet is verified running the expected flags,
+    pass, and clears it only when the kubelet is verified running the expected flags. Only
+    what the kubelet reads at startup, the credential-provider config and the drop-in,
+    owes a restart, and only once everything that can fail without changing them, such as
+    the download, has succeeded. The provider reads the binary, `azure.json` and the token
+    proxy CA on each pull, so rotating the CA restarts no kubelet. The records of a slot
+    that is not active are dropped, since that slot is reprovisioned before it runs again,
   - verifies the flags by resolving the unit's MainPID in the node's namespace, reading
     that process's `/proc/<pid>/cmdline`, and checking the exact argv tokens (a missing
     MainPID or unreadable cmdline is an unknown state reported as a failure, not as
@@ -336,10 +368,11 @@ isolation backend, and shrink the operator's role to policy and state.
 - The restart budget/backoff from the working patch is retained, but it bounds the *agent's*
   restarts, which are now mode-correct, and its persisted state lives where the agent keeps
   node state rather than in a DaemonSet's bind mount.
-- The `gantry-acr-auth` DaemonSet is retired. The operator's `planRegistryAuth` keeps
-  reconciling the ServiceAccount / Role / RoleBinding / audience (topology-independent) and
-  changes from "ensure a DaemonSet exists" to "publish the policy and read back the node
-  labels."
+- The `gantry-acr-auth` DaemonSet is retired. The operator deletes the installer's
+  DaemonSet, ServiceAccount, RoleBinding, Role, restart Lease and ConfigMap marker, in that
+  order and each only when it owns it, and stops reading them once none is left. It keeps
+  reconciling the ServiceAccount-token audience (topology-independent) and changes from
+  "ensure a DaemonSet exists" to "publish the policy and read back the node labels."
 
 ### 6.3 Why this satisfies the north star
 
@@ -394,12 +427,17 @@ What the target design does at scale:
   second), and none at steady state.
 - **Readiness:** the operator watches Node metadata only, through a cache already
   restricted to Linux AKS Flex nodes, and re-plans when a node joins, leaves, or changes
-  its registry-auth labels or message. Heartbeats and other updates do not enqueue the
-  fleet pass. Readiness is computed from the cached labels, with no API calls.
+  its registry-auth labels or message. A join or leave re-plans at once; label and
+  message changes wait 10 seconds and share one pass, so a 10k-node rollout runs about
+  one pass every 10 seconds rather than one per report. Heartbeats and other updates do
+  not enqueue the fleet pass. Readiness is computed from the cached labels, with no API
+  calls.
 - **CLI wait:** `attach-acr` and `detach-acr` check every 5 seconds with label selectors
-  and a limit of 1, one query for failed nodes and two for converging ones, instead of
-  listing every Node, so a check returns at most a few Nodes whatever the fleet size. The
-  wait allows the remaining restart window on top of `--timeout`.
+  and a limit of 1, one selector for failed nodes and two for converging ones, instead of
+  listing every Node. Each query returns at most one Node per page and follows continue
+  tokens until it finds one, so a check usually sends three requests and returns at most
+  a few Nodes whatever the fleet size. The wait allows the remaining restart window on top
+  of `--timeout`.
 
 Cost of one policy change at 10k nodes, against the `Machine`-based delivery this design
 replaced before release:
@@ -410,7 +448,7 @@ replaced before release:
 | Agent writes to report | `Machine` status updates | 1-2 label patches per node |
 | Writes for nodes that never run the managed provider | a registered `Machine` and its condition | none |
 | Operator reads per pass | every `Machine` and Flex Node | cached Node metadata |
-| CLI reads per check | every Flex Node and every `Machine`, every 2 s | at most 3 queries of 1 Node, every 5 s |
+| CLI reads per check | every Flex Node and every `Machine`, every 2 s | 3 selector queries of 1 Node, every 5 s |
 | Kubelet restarts | all at once | spread over up to 10 minutes |
 
 Delivery through `Machine` also needed every AKS Flex worker to register a `Machine` named
@@ -485,9 +523,8 @@ Open questions (resolved in the implementation):
   between the rebuilt kubelet's start and that restart, typically seconds, and the kubelet
   retries them. Without the report, the gap would last until the next periodic pass, up to
   5 minutes. Folding the provider into the repave's desired configuration would instead
-  register as drift (`hasDrift` compares `Kubelet.ImageCredentialProvider`,
-  `cmd/agent/internal/daemon/nodeoperator.go`) and repave every Unbounded agent node at
-  once on a policy change.
+  register as drift, since the agent's drift check compares the kubelet's image
+  credential provider, and repave every Unbounded agent node at once on a policy change.
 - **Lock contention:** a pass holds installation ownership while it runs, including each
   periodic verification. A hand-run `unbounded-agent reset` or host `agent-upgrade` that
   lands during a pass fails at once with the error it already returns during any daemon
