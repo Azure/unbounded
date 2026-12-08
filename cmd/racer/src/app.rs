@@ -2534,6 +2534,9 @@ impl crate::lifecycle::Service for WorkerApplication {
                     .as_ref()
                     .and_then(WorkerEndpoint::next_deadline),
             )
+            // An idle worker must still renew its health observation before
+            // it lapses, or the node reports not ready while serving.
+            .chain(Some(self.next_health))
             .min()
             .map_or(maximum, |deadline| {
                 maximum.min(deadline.saturating_duration_since(self.ctx().now()))

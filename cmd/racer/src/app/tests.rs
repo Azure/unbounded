@@ -1566,6 +1566,18 @@ fn removal_visibility_changes_without_worker_or_checkpoint_barriers() {
 }
 
 #[test]
+fn idle_worker_wakes_for_next_health_observation() {
+    let env = racer_io::Env::host();
+    let config = crate::test_support::cluster::config(false);
+    let node = Arc::new(NodeState::on(env.ctx.clone()));
+    let (mut worker, _, _) = local_worker(&env, &config, &node, 0);
+    worker.next_health = env.ctx.now() + Duration::from_millis(100);
+    assert!(worker.wait_timeout(Duration::MAX) <= Duration::from_millis(100));
+    worker.next_health = env.ctx.now();
+    assert_eq!(worker.wait_timeout(Duration::MAX), Duration::ZERO);
+}
+
+#[test]
 fn snapshot_refresh_purges_cache_entering_passthrough() {
     use racer_wire::control as wire;
     let env = racer_io::Env::host();
