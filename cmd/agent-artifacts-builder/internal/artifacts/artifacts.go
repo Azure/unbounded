@@ -164,6 +164,12 @@ func NewPlan(opts Options) (Plan, error) {
 		return Plan{}, err
 	}
 
+	// Agents verify the provider against the hashes pinned for one release, so
+	// a bundle carrying any other release would fail on every node.
+	if v := manifest.Versions.ACRProvider; v != "" && v != bootstrapartifacts.StripLeadingV(agentartifacts.ACRProviderVersion) {
+		return Plan{}, fmt.Errorf("ACR credential provider version %s is not supported; agents verify only %s", v, agentartifacts.ACRProviderVersion)
+	}
+
 	arches := opts.Architectures
 	if len(arches) == 0 {
 		arches = []string{runtime.GOARCH}

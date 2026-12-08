@@ -161,6 +161,23 @@ func TestNewPlanACRProvider(t *testing.T) {
 	for _, p := range artifactPaths(without.Artifacts) {
 		require.NotContains(t, p, "acr-provider", "bundles without an ACR provider version must not plan the provider")
 	}
+
+	// Agents verify only the pinned release, so another one is refused.
+	_, err = NewPlan(Options{
+		OutputDir: t.TempDir(),
+		Manifest: bootstrapartifacts.Manifest{
+			Versions: bootstrapartifacts.Versions{
+				Kubernetes:  "1.34.2",
+				Containerd:  "2.1.8",
+				Runc:        "1.5.0",
+				CNI:         "1.5.1",
+				Crictl:      "1.34.0",
+				ACRProvider: "v1.35.0",
+			},
+		},
+		Architectures: []string{"amd64"},
+	})
+	require.ErrorContains(t, err, "ACR credential provider version 1.35.0 is not supported")
 }
 
 // findArtifactByPath returns the artifact with the given path, failing the test

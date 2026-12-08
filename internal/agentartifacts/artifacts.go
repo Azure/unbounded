@@ -50,10 +50,10 @@ const (
 	ACRProviderVersion = "v1.36.0"
 )
 
-// ACRProviderSHA256 maps each architecture to the SHA256 of that
+// acrProviderSHA256 maps each architecture to the SHA256 of that
 // architecture's acr-credential-provider binary, pinned to ACRProviderVersion.
 // The hashes match the ones the unbounded-operator image verifies against.
-var ACRProviderSHA256 = map[string]string{
+var acrProviderSHA256 = map[string]string{
 	"amd64": "b8f9a8137640685ab06cf5ffc4d37f0525534654c057973630f73485442ea21b",
 	"arm64": "8097badaccae6cd9e3f90ea5520a2a2343e2484c0dc6aa7835f5d33f8a6b2d5d",
 }
@@ -198,7 +198,7 @@ func ACRProviderBinaryForVersion(override *goalstates.DownloadSource, version, a
 // ACRProviderSHA256For returns the pinned SHA256 of the ACR credential provider
 // binary for the architecture, or an error for an unsupported architecture.
 func ACRProviderSHA256For(arch string) (string, error) {
-	hash, ok := ACRProviderSHA256[arch]
+	hash, ok := acrProviderSHA256[arch]
 	if !ok {
 		return "", fmt.Errorf("no ACR credential provider binary hash for architecture %q", arch)
 	}
