@@ -274,12 +274,12 @@ impl PeerNetwork {
 /// Narrow a caller's scope to the signed route without creating a new cancellation
 /// domain or extending the original deadline.
 /// The page that selects an RDMA rail for `operation`, if any. Bodyless page
-/// modes (ping, offer) have none: they take HTTP and never wait for an RDMA
+/// pings have none: they take HTTP and never wait for an RDMA
 /// link, window grant, or landing slot before sending.
 pub(crate) fn rail_hint(operation: &protocol::Operation) -> Option<crate::model::PageId> {
     match operation {
         protocol::Operation::Page {
-            mode: protocol::FetchMode::Ping | protocol::FetchMode::Offer,
+            mode: protocol::FetchMode::Ping,
             ..
         } => None,
         protocol::Operation::Page { page, .. } => Some(page.clone()),
@@ -342,10 +342,6 @@ pub enum Requester {
     },
     #[cfg(any(test, feature = "subscription-interop"))]
     Scripted {
-        #[expect(
-            clippy::type_complexity,
-            reason = "The scripted callback mirrors the owned production request without a facade"
-        )]
         request: Box<
             dyn Fn(
                 PeerRequest,

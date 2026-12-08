@@ -58,12 +58,14 @@ pub struct Forwarding {
     crypto: Option<Rc<crate::security::CryptoClient>>,
 }
 
+#[allow(clippy::large_enum_variant)] // One envelope moves to the crypto helper and back, unboxed.
 enum EnvelopeInput {
     Request(SignedRequest),
     Response(SignedResponse, RequestBinding),
 }
 
 /// Verified owners returned through the bounded crypto completion queue.
+#[allow(clippy::large_enum_variant)] // The output is boxed as a whole for the completion queue.
 pub enum EnvelopeOutput {
     Request(VerifiedRequest),
     Response(VerifiedResponse),
@@ -503,11 +505,8 @@ impl Forwarding {
             })
         })()
         .ok();
-        match &mut response.response {
-            PeerResponse::Page { ciphertext, .. } => {
-                ciphertext.provenance = provenance;
-            }
-            _ => {}
+        if let PeerResponse::Page { ciphertext, .. } = &mut response.response {
+            ciphertext.provenance = provenance;
         }
         VerifiedResponse {
             signed: response,

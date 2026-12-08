@@ -52,18 +52,11 @@ use std::time::UNIX_EPOCH;
 pub enum FetchMode {
     CopyOnly,
     Acquire,
-    /// A copy offer (`racer_core::read::hints`): the
-    /// requester holds the page and tells its rank 0. Page requests only, with
-    /// no origin credentials and no remote attempts; the receiver never sends a
-    /// body or acquires, and answers `Miss`. Receivers that predate it reject
-    /// the request, which the sender treats as not delivered.
-    Offer,
-    /// A silence ping (`racer_core::liveness`):
-    /// the requester asks whether the receiver answers at all. Page requests
-    /// only, like [`Self::Offer`]; the receiver answers `Miss` at once
-    /// without looking at its cache or flights, so the answer never waits
-    /// on work. Receivers that predate it reject the request, which still
-    /// signs an answer and proves them alive.
+    /// A silence ping (`racer_core::liveness`): the requester asks whether the
+    /// receiver answers at all. Page requests only, with no origin credentials
+    /// and no remote attempts; the receiver never sends a body or acquires,
+    /// and answers `Miss` at once without looking at its cache or flights, so
+    /// the answer never waits on work.
     Ping,
 }
 
@@ -502,7 +495,7 @@ pub fn request_head(clock: &racer_io::Clock, request: &PeerRequest) -> Result<Me
     if !matches!(mode, FetchMode::Acquire) && request.route.remaining_attempts != 0 {
         return Err(Error::InvalidRequest);
     }
-    if matches!(mode, FetchMode::Offer | FetchMode::Ping)
+    if matches!(mode, FetchMode::Ping)
         && (!matches!(request.operation, Operation::Page { .. })
             || request.origin.authorization.is_some()
             || request.origin.metadata.is_some())
@@ -515,7 +508,6 @@ pub fn request_head(clock: &racer_io::Clock, request: &PeerRequest) -> Result<Me
         match mode {
             FetchMode::CopyOnly => "copy",
             FetchMode::Acquire => "acquire",
-            FetchMode::Offer => "offer",
             FetchMode::Ping => "ping",
         },
     );
@@ -928,7 +920,6 @@ impl SecurityCodec {
         let mode = match field(head, "racer-mode")?.as_str() {
             "copy" => FetchMode::CopyOnly,
             "acquire" => FetchMode::Acquire,
-            "offer" => FetchMode::Offer,
             "ping" => FetchMode::Ping,
             _ => return Err(Error::InvalidRequest),
         };
@@ -1226,14 +1217,14 @@ pub(crate) mod tests {
             ("racer-ciphertext-length", "19"),
             ("content-range", "bytes 0-2/3"),
         ];
-        for outcome in ["page"] {
+        {
             let mut expected = prefix.clone();
             let response = PeerResponse::Page {
                 metadata: metadata.clone(),
                 ciphertext: page.clone(),
             };
             expected.extend(page_fields);
-            expected.push(("racer-outcome", outcome));
+            expected.push(("racer-outcome", "page"));
             expected.push(("content-length", "19"));
             let head = response_head(&response, &[0; 32], &[]).unwrap();
             assert!(matches!(head.start, StartLine::Response { status: 200 }));
@@ -1249,7 +1240,7 @@ pub(crate) mod tests {
                     .map(|(n, v)| (n.to_owned(), v.as_bytes().to_vec()))
                     .collect::<Vec<_>>()
             };
-            assert_eq!(fields(&head), owned(expected), "{outcome}");
+            assert_eq!(fields(&head), owned(expected));
         }
         assert_eq!(
             admission.used(ResourceClass::Ciphertext),

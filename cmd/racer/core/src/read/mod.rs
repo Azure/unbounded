@@ -15,7 +15,6 @@ pub mod cohort;
 pub mod effect;
 pub mod errors;
 pub mod flight;
-pub mod hints;
 pub mod serve;
 pub mod walk;
 pub mod window;
@@ -975,8 +974,8 @@ pub fn visit_order(
     order
 }
 
-/// When the owner a non-owner would visit first arrived after a later owner (`since`, see
-/// `crate::read::walk::lineage_targets`), visit that later owner first: it outranked the first
+/// When the owner a non-owner would visit first arrived after a later owner (`since`, when each
+/// arrived in this node's membership chain), visit that later owner first: it outranked the first
 /// one before that arrived and may hold a copy. Members with equal or unknown arrival never move,
 /// and a non-neighbor never moves ahead of a direct `neighbor` visited first (its route would
 /// spend most of the reader's links).

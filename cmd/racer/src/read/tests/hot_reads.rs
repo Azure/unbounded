@@ -1512,8 +1512,8 @@ fn production_range_windows(env: &racer_io::Env) {
         }
         pump(&mut endpoints);
     }
-    // A later local subscriber reuses already verified pages without asking
-    // the provider again.
+    // A later local subscriber reuses an already verified page, or asks the
+    // provider for it once if this node's small cache evicted it.
     let transfers = pages.borrow().len();
     let mut warm = match futures::executor::block_on(locals[0].read(warm_request, &warm_scope))
         .unwrap()
@@ -1535,10 +1535,11 @@ fn production_range_windows(env: &racer_io::Env) {
         result.expect("warm local read")
     };
     assert_eq!(cached.slice().page.0, 0);
-    assert_eq!(
-        pages.borrow().len(),
-        transfers,
-        "warm read sent a peer request"
+    assert!(
+        pages.borrow()[transfers..].iter().all(|page| *page == 0)
+            && pages.borrow().len() <= transfers + 1,
+        "warm read sent more than one peer request: {:?} {transfers}",
+        pages.borrow()
     );
     drop((cached, warm));
     serving_scope.cancel().unwrap();

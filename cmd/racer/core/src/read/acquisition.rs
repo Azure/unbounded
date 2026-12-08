@@ -12,8 +12,8 @@
 
 use super::effect::{EffectId, EffectIds, Stale};
 use super::walk::{
-    Action, ArrayVec, Event, Evidence, Fill, FillConfig, MAX_HANDOFF, Notes, Probe, Rank0State,
-    Ranked, Ranking, RemainingEnd, Reply,
+    Action, ArrayVec, Event, Evidence, Fill, FillConfig, MAX_HANDOFF, Notes, Probe, Ranked,
+    Ranking, RemainingEnd, Reply,
 };
 use super::{AcquisitionBudget, Error, ProbeOutcome, Source};
 use std::time::Instant;
@@ -72,8 +72,6 @@ pub enum Io<R, M, A> {
         ranking: Ranking,
         basis: RankBasis<R, M>,
     },
-    /// Report successor hints and rank 0's state under `version`; answer [`Input::Hints`].
-    Hints { id: EffectId, version: u64 },
     /// Report the newest adopted membership and version - 1 of `version` when recent and listing
     /// this node; answer [`Input::Membership`].
     Refresh { id: EffectId, version: u64 },
@@ -144,10 +142,6 @@ pub enum Report {
         version: u64,
         sent: Instant,
     },
-    /// An origin fetch under `authority` succeeded: the interpreter notes orphaned predecessors.
-    OriginFetched { authority: Authority },
-    /// An origin fetch failed for a reason other than a version miss.
-    OriginFailed { authority: Authority, error: Error },
 }
 
 /// How the acquisition ended.
@@ -172,11 +166,6 @@ pub enum Input<R, M, A> {
     Ranked {
         id: EffectId,
         result: Result<RankAnswer<R, M>, Error>,
-    },
-    Hints {
-        id: EffectId,
-        hints: Vec<u32>,
-        rank0: Rank0State,
     },
     Membership {
         id: EffectId,
@@ -222,7 +211,6 @@ impl<R, M, A> Input<R, M, A> {
         match self {
             Input::Start { .. } | Input::Cancel(_) => None,
             Input::Ranked { id, .. }
-            | Input::Hints { id, .. }
             | Input::Membership { id, .. }
             | Input::Replied { id, .. }
             | Input::Validated { id, .. }
@@ -246,7 +234,6 @@ struct Held<R> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Pending {
     Rank(Ranking),
-    Hints,
     Refresh,
     Send,
     Validate,
@@ -261,7 +248,6 @@ fn answers<R, M, A>(kind: Pending, input: &Input<R, M, A>) -> bool {
     matches!(
         (kind, input),
         (Pending::Rank(_), Input::Ranked { .. })
-            | (Pending::Hints, Input::Hints { .. })
             | (Pending::Refresh, Input::Membership { .. })
             | (Pending::Send, Input::Replied { .. })
             | (Pending::Validate, Input::Validated { .. })
@@ -390,7 +376,6 @@ impl<R: Clone, M, A> PageAcquisition<R, M, A> {
             self.started = true;
         }
         self.pending = None;
-        let hints;
         let event = match input {
             Input::Start { local_hit } => Event::Start { local_hit },
             Input::Cancel(error) => Event::Abort(error),
@@ -399,15 +384,6 @@ impl<R: Clone, M, A> PageAcquisition<R, M, A> {
                     unreachable!("checked by answers()");
                 };
                 Event::Ranked(self.ranked(ranking, result))
-            }
-            Input::Hints {
-                hints: h, rank0, ..
-            } => {
-                hints = h;
-                Event::Hints {
-                    hints: &hints,
-                    rank0,
-                }
             }
             Input::Membership {
                 latest,
@@ -448,18 +424,8 @@ impl<R: Clone, M, A> PageAcquisition<R, M, A> {
                 Err(error) => Event::Abort(error),
             },
             Input::Origin { result, .. } => {
-                let authority = self.authority.clone().expect("origin authority");
-                match result {
-                    Ok(()) => {
-                        self.copy = true;
-                        out.push(Effect::Report(Report::OriginFetched {
-                            authority: authority.clone(),
-                        }));
-                    }
-                    Err(error) if error != Error::VersionUnavailable => {
-                        out.push(Effect::Report(Report::OriginFailed { authority, error }));
-                    }
-                    Err(_) => {}
+                if result.is_ok() {
+                    self.copy = true;
                 }
                 Event::Origin(result)
             }
@@ -503,7 +469,7 @@ impl<R: Clone, M, A> PageAcquisition<R, M, A> {
 
     fn advance(
         &mut self,
-        mut event: Event<'_>,
+        mut event: Event,
         budget: &mut AcquisitionBudget,
         now: Instant,
         ids: &mut EffectIds,
@@ -547,12 +513,6 @@ impl<R: Clone, M, A> PageAcquisition<R, M, A> {
                     Ok(None) => Event::Ranked(Ok(self.authority_ranking())),
                     Err(error) => Event::Ranked(Err(error)),
                 },
-                Action::Hints => {
-                    let version = self.fill.version;
-                    let id = self.expect(ids, Pending::Hints);
-                    out.push(Effect::Io(Io::Hints { id, version }));
-                    return;
-                }
                 Action::Refresh => {
                     let version = self.walked_version();
                     let id = self.expect(ids, Pending::Refresh);

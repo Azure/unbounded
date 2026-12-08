@@ -45,9 +45,8 @@ and `sha2`.
 | `cache` | `TickLru`, `OrderedLru`, per-cache reclaim lanes (`Grouping`, `Lanes`), segment value and retention scoring |
 | `prefetch` | Prefetch priorities, owner peer-operation pages and result records, the owner fill budget (`OwnerBudget`), retry backoff |
 | `rng` | `SplitMix64`, the explicit deterministic RNG |
-| `liveness` | `Silence` (silent next hops and pings) and `Rank0Watch` (rank 0 owners that hang or fail) |
+| `liveness` | `Silence` (silent next hops and pings) |
 | `route` | Direct-route rules shared by app and wire (`validate`, `decide_hop`), failure tables, exchange outcomes, and response validity rules |
-| `subscriptions` | Sans-IO subscription scheduler |
 | `read` | Errors, worker map, peer responses, metadata refresh, serve and persist policy, range slots, candidate order and response classes |
 | `read::budget` | `AcquisitionBudget` and hot page shedding (`shed_hot_page`) |
 | `read::walk` | `Fill`: one read's acquisition as a sans-IO state machine (owner targets, the candidate walk, stale membership refresh, fallback and waits, origin, the post-412 walk, publication), driven by both the dataplane and racer-dst |
@@ -57,7 +56,6 @@ and `sha2`.
 | `read::window` | `ReadWindow`: one range read's window of pages (probes, fills) |
 | `read::serve` | `ServeDecision`: per-page streaming counters, hot page shedding and the serve dispatch |
 | `read::cohort` | `MetadataCohort`: metadata refresh cohorts on a flight table |
-| `read::hints` | Orphan copy notices and successor hints |
 | `read::flight` | Singleflight step functions (join gates, wait/elect, handover, publish, fail) used by production `src/read/flight.rs` |
 
 ### Production callers
@@ -70,8 +68,7 @@ and `sha2`.
   (`src/read/metadata.rs`). The memory cache uses `racer_core::cache` with `ByCache` grouping
   (`src/memory.rs`). Peer serving decides and sheds hot pages with
   `racer_core::read::serve::ServeDecision` (`src/peer/server.rs`).
-- Production uses the ping and copy offer caps (`MAX_PINGS_IN_FLIGHT`,
-  `MAX_OFFERS_IN_FLIGHT` in `racer_core::liveness`).
+- Production uses the ping cap (`MAX_PINGS_IN_FLIGHT` in `racer_core::liveness`).
 - `racer-authority` exposes pure rule functions in `authority/src/rules/` (seat
   lottery and renewal, primary contention and plan pass, seat admission, authorization). Wall
   time and entropy are inputs: `now_micro` takes a

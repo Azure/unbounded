@@ -1223,7 +1223,7 @@ fn cold_backup_coordinators_probe_predecessors_then_reach_origin_with_original_b
                 .any(|(from, to, copy, attempts, _)| *from == node(source)
                     && *to == node(target)
                     && !copy
-                    && *attempts >= target_rank as u32 + 1)
+                    && *attempts > target_rank as u32)
         );
         assert!(budget.remaining_attempts() <= attempts);
         drop(endpoints);
@@ -1343,39 +1343,6 @@ fn assert_unpublished(f: &Fixture) {
         0
     );
     assert_eq!(f.crypto.outstanding(), 0);
-}
-
-/// Rank 0 signing any answer to this node shows it alive: a page this node noted busy on rank 0
-/// stays `Fetching` past its interval instead of turning `Overdue` and reaching origin.
-#[test]
-fn a_signed_rank0_answer_keeps_its_busy_pages_waiting() {
-    use racer_core::liveness::{HANG_AFTER, Rank0State};
-    let env = racer_io::Env::host();
-    let mut f = fixture(&env);
-    let (peers, ordered) = install_peers(&env, &mut f, Some(1));
-    let mut other = f.page.clone();
-    other.number = PageNumber(f.page.number.0 + 1);
-    let earlier = racer_io::Clock::host().now() - HANG_AFTER - Duration::from_secs(1);
-    f.fill
-        .dependencies
-        .candidates
-        .rank0_watch
-        .borrow_mut()
-        .busy(other.clone(), ordered[0].clone(), earlier, earlier);
-    let state = |f: &Fixture| {
-        f.fill.dependencies.candidates.rank0_watch.borrow().state(
-            &other,
-            &ordered[0],
-            racer_io::Clock::host().now(),
-        )
-    };
-    assert_eq!(state(&f), Rank0State::Overdue);
-    // Rank 0 answers this page's probe with a miss: this owner fetches it, and rank 0 is alive.
-    peers.reply(&ordered[0], Reply::Miss);
-    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8);
-    acquire(&mut f, &mut budget).unwrap();
-    assert_eq!(f.fill.metrics.count(Event::OriginWalkRank0Miss), 1);
-    assert_eq!(state(&f), Rank0State::Fetching);
 }
 
 #[test]
@@ -2855,9 +2822,8 @@ fn a_newer_owner_asks_older_later_owners_before_origin() {
                 };
                 peers.reply(n, reply);
             }
-            // Then version 1's other owner, which is not a current one. It
-            // is also the member ranked fourth, a demoted target granted with
-            // the lineage targets, so all three go out at once
+            // Then version 1's other owner, which is not a current one: all
+            // previous owners are granted, so all three go out at once
             // whoever holds the copy.
             let other = members
                 .iter()
@@ -2896,15 +2862,14 @@ fn a_newer_owner_asks_older_later_owners_before_origin() {
     }
 }
 
-/// Rank 0 reached by a delegation carries one
-/// credit, kept for its origin attempt. It still asks its lineage targets
-/// (later owners that arrived before it) and the member ranked fourth, which
-/// was an owner before rank 0 arrived, each copy-only on its own grant, all
-/// at once, and keeps the credit.
+/// Rank 0 reached by a delegation carries one credit, kept for its origin
+/// attempt. It still asks every owner of the previous membership (here the
+/// later owners and the member now ranked fourth), each copy-only on its own
+/// grant, all at once, and keeps the credit.
 #[test]
-fn a_delegated_rank_zero_asks_lineage_and_demoted_targets_on_their_own_grant() {
+fn a_delegated_rank_zero_asks_previous_owners_on_their_own_grant() {
     let env = racer_io::Env::host();
-    // (chained, holder: canonical rank 1 or 2, or 3 for the demoted member)
+    // (chained, holder: canonical rank 1 or 2, or 3 for the previous owner now ranked fourth)
     for (chained, holder) in [
         (true, Some(1)),
         (true, Some(2)),
@@ -2924,13 +2889,7 @@ fn a_delegated_rank_zero_asks_lineage_and_demoted_targets_on_their_own_grant() {
             .unwrap();
         let old = version(&f, 1, |n| !chained || *n != local, None);
         let current = version(&f, 2, |_| true, Some(&old));
-        let placement = install_versions(
-            &mut f,
-            &peers,
-            &local,
-            &[(old, 0), (current.clone(), 0)],
-            false,
-        );
+        install_versions(&mut f, &peers, &local, &[(old, 0), (current, 0)], false);
         own(&f, true);
         let case = format!("chained {chained} holder {holder:?}");
         let mut expected = Vec::new();
@@ -2980,12 +2939,6 @@ fn a_delegated_rank_zero_asks_lineage_and_demoted_targets_on_their_own_grant() {
         assert!(
             peers.calls.borrow().iter().all(|c| c.2 == 0),
             "{case}: one-attempt grants"
-        );
-        // The member ranked fourth is cached below the owners.
-        assert_eq!(
-            placement.demoted(&current, &f.context.object, f.page.number),
-            std::slice::from_ref(&demoted),
-            "{case}"
         );
     }
 }
@@ -3260,7 +3213,7 @@ fn owner_with_handoff_targets_delegates_with_spare_credits() {
 
 /// A page request from `from` to the fixture's local node, signed and
 /// verified as on the wire. Copy-only requests carry no remote credits.
-fn successor_request(
+fn serving_request(
     f: &Fixture,
     peers: &ScriptedPeers,
     from: usize,
@@ -3294,7 +3247,7 @@ fn successor_request(
 }
 
 /// Rank 0 of the fixture's page serving signed peer requests.
-struct SuccessorFixture {
+struct ServingFixture {
     f: Fixture,
     peers: Rc<ScriptedPeers>,
     ordered: Vec<NodeId>,
@@ -3302,9 +3255,9 @@ struct SuccessorFixture {
     ids: u8,
 }
 
-impl SuccessorFixture {
+impl ServingFixture {
     fn new(env: &racer_io::Env) -> Self {
-        Self::at_rank(env, 0, "successor", 0x41)
+        Self::at_rank(env, 0, "serving", 0x41)
     }
 
     /// The fixture's node as the page's owner at `rank`, signing request
@@ -3334,16 +3287,6 @@ impl SuccessorFixture {
         }
     }
 
-    /// Restart the request scope with a deadline `secs` from now.
-    fn deadline(&mut self, env: &racer_io::Env, secs: u64) {
-        self.f.scope = RequestScope::on(
-            &env.ctx.clock,
-            self.f.scope.request,
-            env.ctx.now() + Duration::from_secs(secs),
-        )
-        .unwrap();
-    }
-
     /// Node index of the page's owner at `rank`, or of a non-owner.
     fn index(&self, rank: Option<usize>) -> usize {
         match rank {
@@ -3355,7 +3298,7 @@ impl SuccessorFixture {
     fn serve(&mut self, from: usize, mode: FetchMode) -> PeerResponse {
         use crate::peer::server::LocalPageService;
         self.ids += 1;
-        let admitted = successor_request(&self.f, &self.peers, from, mode, self.ids);
+        let admitted = serving_request(&self.f, &self.peers, from, mode, self.ids);
         let coordinator = self.coordinator.clone();
         let f = &mut self.f;
         drive(
@@ -3372,212 +3315,9 @@ impl SuccessorFixture {
     }
 
     #[track_caller]
-    fn miss(&mut self, from: usize, mode: FetchMode) {
-        assert!(matches!(self.serve(from, mode), PeerResponse::Miss));
-    }
-
-    #[track_caller]
     fn page(&mut self, from: usize, mode: FetchMode) {
         assert!(matches!(self.serve(from, mode), PeerResponse::Page { .. }));
     }
-}
-
-/// Rank 0 answered rank 1's copy-only probe without a copy,
-/// so rank 1 fetches the page itself. A reader's later `Acquire` is then
-/// answered `Miss` (the reader asks rank 1 next) instead of rank 0 fetching
-/// the page again, at most `MAX_DEFERRALS` times; a reader's own miss is no
-/// hint, and once rank 0 holds a copy it serves it.
-#[test]
-fn rank_zero_defers_readers_to_the_owner_it_missed() {
-    use crate::telemetry::Event;
-    use racer_core::read::hints::MAX_DEFERRALS;
-    let clock = racer_io::SimClock::new(931);
-    let env = racer_io::Env::new(racer_io::Driver::Uring, clock.ctx(0));
-    let mut s = SuccessorFixture::new(&env);
-    s.deadline(&env, 60);
-    let (reader, successor, other) = (s.index(None), s.index(Some(1)), s.index(Some(2)));
-    // A copy-only miss is noted without ranking, but a reader's hint never
-    // defers anyone: deferral checks that the hinted node owns the page.
-    s.miss(reader, FetchMode::CopyOnly);
-    assert_eq!(s.count(Event::SuccessorHint), 1);
-    // Rank 1 asks copy-only and misses: it will fetch the page itself.
-    s.miss(successor, FetchMode::CopyOnly);
-    assert_eq!(s.count(Event::SuccessorHint), 2);
-    // A deferral to an owner noted from its own miss is not remembered
-    // (only offer senders are): the same reader is
-    // deferred each time.
-    for i in 0..MAX_DEFERRALS {
-        assert!(
-            matches!(s.serve(reader, FetchMode::Acquire), PeerResponse::Miss),
-            "deferral {i}"
-        );
-    }
-    assert_eq!(s.count(Event::SuccessorDeferral), u64::from(MAX_DEFERRALS));
-    assert_eq!(s.f.origin.calls.get(), 0);
-    // The hinted owner's own fetch has had time to finish.
-    clock.advance(racer_core::read::hints::PROBE_AFTER);
-    // The deferrals are spent: rank 0 acquires for the reader, asking rank
-    // 1 copy-only first (it missed: its own fetch failed).
-    s.peers.reply(&s.ordered[1], Reply::Miss);
-    s.page(reader, FetchMode::Acquire);
-    assert_eq!(s.f.origin.calls.get(), 1);
-    assert_eq!(s.peers.calls.borrow().len(), 1);
-    // Holding a copy, rank 0 serves it even with a fresh hint.
-    s.page(other, FetchMode::CopyOnly);
-    s.page(successor, FetchMode::CopyOnly);
-    s.page(reader, FetchMode::Acquire);
-    assert_eq!(s.f.origin.calls.get(), 1);
-    assert_eq!(s.count(Event::SuccessorDeferral), u64::from(MAX_DEFERRALS));
-}
-
-/// A reader deferred to an offer's sender
-/// that comes back for the page within `RETURN_WITHIN` did not get it
-/// there (the sender may have crashed since it offered), so the deferring
-/// owner acquires for it instead of deferring it again (the window itself:
-/// `racer_core::read::hints::tests::returning_requesters_are_not_deferred_again`).
-#[test]
-fn a_reader_returning_from_an_offer_sender_is_not_deferred_again() {
-    use crate::telemetry::Event;
-    use racer_core::read::hints::PROBE_AFTER;
-    let clock = racer_io::SimClock::new(932);
-    let env = racer_io::Env::new(racer_io::Driver::Uring, clock.ctx(0));
-    let mut s = SuccessorFixture::new(&env);
-    s.deadline(&env, 600);
-    let (reader, successor, sender) = (s.index(None), s.index(Some(1)), s.index(Some(2)));
-    // Rank 1 missed here (a hint that defers readers), then rank 2 offered
-    // its copy: the reader is deferred to the newest later owner, rank 2.
-    s.miss(successor, FetchMode::CopyOnly);
-    s.miss(sender, FetchMode::Offer);
-    assert_eq!(s.count(Event::OrphanOfferNoted), 1);
-    s.miss(reader, FetchMode::Acquire);
-    assert_eq!(s.count(Event::SuccessorDeferral), 1);
-    // The reader's retry: rank 2 failed it. Rank 0 acquires, asking its
-    // hinted owners copy-only first (both miss here), then origin.
-    clock.advance(PROBE_AFTER);
-    for rank in [2, 1] {
-        s.peers.reply(&s.ordered[rank], Reply::Miss);
-    }
-    s.page(reader, FetchMode::Acquire);
-    assert_eq!(s.count(Event::SuccessorDeferral), 1);
-    assert_eq!(s.f.origin.calls.get(), 1);
-    // Holding the copy now, rank 0 serves it.
-    s.page(reader, FetchMode::Acquire);
-    assert_eq!(s.f.origin.calls.get(), 1);
-}
-
-/// Owners are never deferred. Rank 2 delegating to rank 0
-/// after rank 1 missed there gets rank 0's acquisition, which asks rank 1
-/// copy-only before origin on its own grant: the
-/// delegation's single credit stays for origin.
-#[test]
-fn rank_zero_never_defers_owner_requesters() {
-    use crate::telemetry::Event;
-    use racer_core::read::walk::SUCCESSOR_GRANT_ATTEMPTS;
-    let clock = racer_io::SimClock::new(931);
-    let env = racer_io::Env::new(racer_io::Driver::Uring, clock.ctx(0));
-    let mut s = SuccessorFixture::new(&env);
-    s.deadline(&env, 60);
-    let (successor, other) = (s.index(Some(1)), s.index(Some(2)));
-    s.miss(successor, FetchMode::CopyOnly);
-    assert_eq!(s.count(Event::SuccessorHint), 1);
-    // The hinted owner's own fetch has had time to finish.
-    clock.advance(racer_core::read::hints::PROBE_AFTER);
-    s.peers.reply(&s.ordered[1], Reply::Miss);
-    s.page(other, FetchMode::Acquire);
-    assert_eq!(s.f.origin.calls.get(), 1);
-    assert_eq!(s.count(Event::SuccessorDeferral), 0);
-    let calls = s.peers.calls.borrow();
-    assert_eq!(calls.len(), 1);
-    let (dest, copy_only, attempts, _, _) = &calls[0];
-    assert_eq!(dest, &s.ordered[1]);
-    assert!(copy_only);
-    // The grant, less this exchange and its first link.
-    assert!(*attempts < SUCCESSOR_GRANT_ATTEMPTS + 1);
-}
-
-/// Rank 0 asks the owner it answered
-/// without a copy before origin; that owner's orphan copy is served and
-/// origin is not asked again. The hint funds one probe: a second miss of
-/// rank 0's later acquisition goes straight to origin.
-#[test]
-fn rank_zero_copies_from_the_owner_it_missed() {
-    use crate::telemetry::Event;
-    let clock = racer_io::SimClock::new(931);
-    let env = racer_io::Env::new(racer_io::Driver::Uring, clock.ctx(0));
-    let mut s = SuccessorFixture::new(&env);
-    s.deadline(&env, 60);
-    let (successor, other) = (s.index(Some(1)), s.index(Some(2)));
-    s.miss(successor, FetchMode::CopyOnly);
-    // The hinted owner's own fetch has had time to finish.
-    clock.advance(racer_core::read::hints::PROBE_AFTER);
-    let copy = encrypted_copy(&mut s.f);
-    s.peers.reply(&s.ordered[1], Reply::Copy(copy));
-    s.page(other, FetchMode::Acquire);
-    assert_eq!(s.f.origin.calls.get(), 0);
-    assert_eq!(s.peers.calls.borrow().len(), 1);
-    assert_eq!(s.count(Event::SuccessorDeferral), 0);
-    // Rank 0 now holds the copy and serves it without asking anyone.
-    s.page(other, FetchMode::CopyOnly);
-    assert_eq!(s.peers.calls.borrow().len(), 1);
-}
-
-/// A hint noted from a predecessor (rank 0's own successor probe, answered
-/// `Miss` at rank 1) never defers readers: the predecessor has no copy.
-#[test]
-fn rank_one_never_defers_to_rank_zero() {
-    use crate::telemetry::Event;
-    let env = racer_io::Env::host();
-    let mut s = SuccessorFixture::at_rank(&env, 1, "successor-rank1", 0x61);
-    let (rank0, reader) = (s.index(Some(0)), s.index(None));
-    s.miss(rank0, FetchMode::CopyOnly);
-    assert_eq!(s.count(Event::SuccessorHint), 1);
-    // The reader's Acquire is not deferred to rank 0. Rank 1 delegates to
-    // rank 0 (scripted miss) and fetches.
-    s.peers.reply(&s.ordered[0], Reply::Miss);
-    let response = s.serve(reader, FetchMode::Acquire);
-    assert!(!matches!(response, PeerResponse::Miss));
-    assert_eq!(s.count(Event::SuccessorDeferral), 0);
-}
-
-/// Without a hint rank 0 acquires for a reader as before (no ranking or
-/// deferral on the hot path).
-#[test]
-fn rank_zero_without_hints_acquires_for_readers() {
-    use crate::telemetry::Event;
-    let env = racer_io::Env::host();
-    let mut s = SuccessorFixture::new(&env);
-    let reader = s.index(None);
-    s.page(reader, FetchMode::Acquire);
-    assert_eq!(s.f.origin.calls.get(), 1);
-    assert_eq!(s.count(Event::SuccessorHint), 0);
-    assert_eq!(s.count(Event::SuccessorDeferral), 0);
-}
-
-/// A reader's copy-only miss is noted (without ranking), but it never
-/// defers: the hinted node must own the page.
-#[test]
-fn rank_zero_never_defers_to_a_reader() {
-    use crate::telemetry::Event;
-    let env = racer_io::Env::host();
-    let mut s = SuccessorFixture::new(&env);
-    let reader = s.index(None);
-    s.miss(reader, FetchMode::CopyOnly);
-    assert_eq!(s.count(Event::SuccessorHint), 1);
-    s.page(reader, FetchMode::Acquire);
-    assert_eq!(s.f.origin.calls.get(), 1);
-    assert_eq!(s.count(Event::SuccessorDeferral), 0);
-}
-
-/// A copy offer from `from` to the fixture's local node,
-/// signed and verified as on the wire: no origin credentials, no remote
-/// attempts.
-fn offer_request(
-    f: &Fixture,
-    peers: &ScriptedPeers,
-    from: usize,
-    id: u8,
-) -> crate::peer::forwarding::VerifiedRequest {
-    page_request(f, peers, from, id, FetchMode::Offer)
 }
 
 /// A credential-free page request in `mode` from `from` to this node.
@@ -3616,392 +3356,6 @@ fn page_request(
     };
     let (signed, _) = peers.signing[from].sign_request(request).unwrap();
     peers.signing[peers.local].verify_request(signed).unwrap()
-}
-
-impl SuccessorFixture {
-    fn offer(&mut self, from: usize) -> PeerResponse {
-        use crate::peer::server::LocalPageService;
-        self.ids += 1;
-        let admitted = offer_request(&self.f, &self.peers, from, self.ids);
-        let coordinator = self.coordinator.clone();
-        let f = &mut self.f;
-        drive(
-            coordinator.serve_peer(admitted, f.membership.clone(), &f.scope),
-            &mut f.engine,
-            &f.crypto,
-            f.fill.drivers(),
-        )
-        .unwrap()
-    }
-}
-
-/// Rank 1 fetched the page from origin without ever
-/// reaching rank 0, then offers it. Rank 0 answers `Miss` without a body,
-/// notes rank 1 as a successor hint that defers no readers, and its next
-/// acquisition (for a reader) copies the page from rank 1 instead of
-/// fetching it from origin.
-#[test]
-fn rank_zero_notes_an_offer_and_copies_from_its_sender() {
-    use crate::telemetry::Event;
-    let clock = racer_io::SimClock::new(937);
-    let env = racer_io::Env::new(racer_io::Driver::Uring, clock.ctx(0));
-    let mut s = SuccessorFixture::new(&env);
-    s.deadline(&env, 60);
-    let (holder, reader) = (s.index(Some(1)), s.index(None));
-    assert!(matches!(s.offer(holder), PeerResponse::Miss));
-    assert_eq!(s.count(Event::OrphanOfferNoted), 1);
-    assert_eq!(s.count(Event::SuccessorHint), 1);
-    assert_eq!(s.f.origin.calls.get(), 0);
-    assert!(s.peers.calls.borrow().is_empty());
-    clock.advance(racer_core::read::hints::PROBE_AFTER);
-    let copy = encrypted_copy(&mut s.f);
-    s.peers.reply(&s.ordered[1], Reply::Copy(copy));
-    s.page(reader, FetchMode::Acquire);
-    assert_eq!(s.f.origin.calls.get(), 0);
-    assert_eq!(s.peers.calls.borrow().len(), 1);
-    // The offer never deferred the reader: rank 0 copied for it.
-    assert_eq!(s.count(Event::SuccessorDeferral), 0);
-}
-
-/// An offer to a rank 0 that holds the page is answered
-/// `Miss` (never the body) and noted nowhere; a malformed offer for another
-/// object is refused.
-#[test]
-fn offer_to_a_holder_is_answered_without_a_body_or_hint() {
-    use crate::telemetry::Event;
-    let env = racer_io::Env::host();
-    let mut s = SuccessorFixture::new(&env);
-    let (reader, holder) = (s.index(None), s.index(Some(1)));
-    s.page(reader, FetchMode::Acquire);
-    assert_eq!(s.f.origin.calls.get(), 1);
-    assert!(matches!(s.offer(holder), PeerResponse::Miss));
-    assert_eq!(s.count(Event::OrphanOfferNoted), 0);
-    assert_eq!(s.count(Event::SuccessorHint), 0);
-    assert_eq!(s.f.origin.calls.get(), 1);
-}
-
-/// Encoding refuses offers with origin credentials, remote attempts, or a
-/// non-page operation, and keeps the mode on the wire.
-#[test]
-fn offer_encoding_is_restricted_to_credential_free_page_requests() {
-    let env = racer_io::Env::host();
-    let mut f = fixture(&env);
-    let (peers, _) = install_peers(&env, &mut f, Some(0));
-    let from = (peers.local + 1) % 4;
-    let admitted = offer_request(&f, &peers, from, 0x31);
-    assert!(matches!(
-        admitted.request().operation,
-        PeerOperation::Page {
-            mode: FetchMode::Offer,
-            ..
-        }
-    ));
-    let base = |attempts: u32, context: &crate::security::OriginContext| PeerRequest {
-        operation: PeerOperation::Page {
-            page: f.page.clone(),
-            mode: FetchMode::Offer,
-        },
-        route: crate::topology::RouteBudget {
-            membership: f.membership.version,
-            request: f.scope.request,
-            attempt: crate::model::AttemptId([0x32; 16]),
-            destination: node(peers.local),
-            remaining_attempts: attempts,
-            deadline: f.scope.deadline,
-        },
-        origin: f
-            .fill
-            .dependencies
-            .credentials
-            .seal(context, crate::model::AttemptId([0x32; 16]), &f.scope)
-            .unwrap(),
-    };
-    // Remote attempts.
-    let bare = crate::security::OriginContext {
-        object: f.context.object.clone(),
-        metadata: None,
-        authorization: None,
-    };
-    assert!(crate::peer::protocol::request_head(&env.ctx.clock, &base(1, &bare)).is_err());
-    // Origin credentials (the fixture's context carries them).
-    let sealed = base(0, &f.context);
-    if sealed.origin.authorization.is_some() || sealed.origin.metadata.is_some() {
-        assert!(crate::peer::protocol::request_head(&env.ctx.clock, &sealed).is_err());
-    }
-    // Not a page.
-    let mut metadata = base(0, &bare);
-    metadata.operation = PeerOperation::Metadata {
-        object: f.context.object.clone(),
-        selector: crate::model::MetadataSelector::Fresh,
-        mode: FetchMode::Offer,
-    };
-    assert!(crate::peer::protocol::request_head(&env.ctx.clock, &metadata).is_err());
-    assert!(crate::peer::protocol::request_head(&env.ctx.clock, &base(0, &bare)).is_ok());
-}
-
-/// Drive this node's due copy offers until `n` more of them ended.
-fn drive_offers(f: &mut Fixture, now: Instant, n: u64, holds_all: bool) {
-    use crate::telemetry::Event;
-    let ended = |f: &Fixture| {
-        f.fill.metrics.count(Event::OrphanOfferDelivered)
-            + f.fill.metrics.count(Event::OrphanOfferFailed)
-    };
-    let target = ended(f) + n;
-    let fill = f.fill.clone();
-    f.fill.dependencies.candidates.poll_offers(
-        now,
-        |page| holds_all || fill.holds(page),
-        &fill.metrics,
-    );
-    let metrics = f.fill.metrics.clone();
-    drive(
-        std::future::poll_fn(|_| {
-            if metrics.count(Event::OrphanOfferDelivered) + metrics.count(Event::OrphanOfferFailed)
-                >= target
-            {
-                Poll::Ready(())
-            } else {
-                Poll::Pending
-            }
-        }),
-        &mut f.engine,
-        &f.crypto,
-        f.fill.drivers(),
-    );
-}
-
-/// An owner after rank 0 that fetched the page from origin
-/// offers it to rank 0 after the first notice delay, on a fresh grant with no
-/// remote attempts; an offer that fails is tried again after the next delay,
-/// and a delivered one is not repeated.
-#[test]
-fn owner_after_rank_zero_offers_its_origin_fetch_later() {
-    use crate::telemetry::Event;
-    use racer_core::read::hints::NOTICE_DELAYS;
-    let env = racer_io::Env::host();
-    let mut f = fixture(&env);
-    let (peers, ordered) = install_peers(&env, &mut f, Some(1));
-    publish_same_membership(&mut f, &peers);
-    own(&f, true);
-    peers.reply(&ordered[0], Reply::Stale);
-    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8);
-    let result = acquire(&mut f, &mut budget);
-    assert!(result.is_ok(), "{:?}", result.err());
-    assert_eq!(f.origin.calls.get(), 1);
-    assert_eq!(f.fill.metrics.count(Event::OrphanNotice), 1);
-    let candidates = f.fill.dependencies.candidates.clone();
-    assert_eq!(candidates.notices.borrow().len(), 1);
-    let start = racer_io::Clock::host().now();
-    // Not due yet: nothing is sent.
-    let fill = f.fill.clone();
-    candidates.poll_offers(start, |page| fill.holds(page), &fill.metrics);
-    assert_eq!(peers.calls.borrow().len(), 1);
-    // Due: the first offer fails in transport and is rescheduled.
-    peers.reply(&ordered[0], Reply::Deadline);
-    let first = start + NOTICE_DELAYS[0];
-    drive_offers(&mut f, first, 1, false);
-    assert_eq!(f.fill.metrics.count(Event::OrphanOfferFailed), 1);
-    {
-        let calls = peers.calls.borrow();
-        assert_eq!(calls.len(), 2);
-        let (dest, copy_only, attempts, _, _) = &calls[1];
-        assert_eq!(dest, &ordered[0]);
-        assert!(!copy_only);
-        assert_eq!(*attempts, 0);
-    }
-    assert_eq!(candidates.notices.borrow().len(), 1);
-    // Delivered on the next try: rank 0 answers `Miss` itself.
-    peers.reply(&ordered[0], Reply::Miss);
-    drive_offers(&mut f, first + NOTICE_DELAYS[1], 1, false);
-    assert_eq!(f.fill.metrics.count(Event::OrphanOfferDelivered), 1);
-    assert_eq!(f.fill.metrics.count(Event::OrphanOfferSent), 2);
-    assert!(candidates.notices.borrow().is_empty());
-    // Nothing more is sent.
-    let fill = f.fill.clone();
-    candidates.poll_offers(
-        first + Duration::from_secs(3600),
-        |page| fill.holds(page),
-        &fill.metrics,
-    );
-    assert_eq!(peers.calls.borrow().len(), 3);
-    assert_eq!(f.origin.calls.get(), 1);
-}
-
-/// An offer that fails in transport blocks its target's
-/// site (here every member has none, so one group) until the notice's next
-/// offer is due. Another notice that comes due meanwhile is deferred without
-/// a request or a spent try; when the block ends one offer goes out as the
-/// group's probe, and after it is delivered the deferred one follows.
-#[test]
-fn offers_wait_out_a_cut_toward_their_site() {
-    use crate::telemetry::Event;
-    use racer_core::read::hints::{NOTICE_DELAYS, PROBE_HOLD};
-    let env = racer_io::Env::host();
-    let mut f = fixture(&env);
-    let (peers, ordered) = install_peers(&env, &mut f, Some(1));
-    publish_same_membership(&mut f, &peers);
-    own(&f, true);
-    peers.reply(&ordered[0], Reply::Stale);
-    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8);
-    assert!(acquire(&mut f, &mut budget).is_ok());
-    let candidates = f.fill.dependencies.candidates.clone();
-    let start = env.ctx.now();
-    let poll = |f: &mut Fixture, now: Instant, n: u64| drive_offers(f, now, n, true);
-    // The first offer fails in transport: the group is blocked until its
-    // next offer, 15 s after the failure. The offer task reports the failure
-    // at the runtime clock, which keeps running while `poll` passes explicit
-    // times, so the block's end is read back rather than assumed to be
-    // `start + 15 s`: under load the report lands measurably after `start`.
-    peers.reply(&ordered[0], Reply::Deadline);
-    let first = start + NOTICE_DELAYS[0];
-    poll(&mut f, first, 1);
-    assert_eq!(peers.calls.borrow().len(), 2);
-    let reported = env.ctx.now();
-    let until = candidates
-        .notices
-        .borrow()
-        .blocked(&String::new(), first)
-        .expect("a transport failure blocks the group");
-    assert!(until >= start + NOTICE_DELAYS[1]);
-    assert!(until <= reported + NOTICE_DELAYS[1]);
-    // A second notice, due at `first` too, is deferred: no request.
-    // A page with the same rank 0 and this node after it.
-    let local = candidates.node.clone();
-    let other = (1..256)
-        .map(|n| crate::model::PageId {
-            number: PageNumber(f.page.number.0 + n),
-            ..f.page.clone()
-        })
-        .find(|page| {
-            let owners = candidates
-                .candidates(f.membership.clone(), &f.context.object, page.number)
-                .ordered;
-            owners[0] == ordered[0] && owners[1..3].contains(&local)
-        })
-        .expect("a page ranked like the first");
-    assert!(candidates.note_orphan(
-        &other,
-        &ordered,
-        1,
-        &[crate::read::candidates::ProbeOutcome::CopyMiss]
-    ));
-    poll(&mut f, first, 0);
-    poll(&mut f, until - Duration::from_millis(1), 0);
-    assert_eq!(peers.calls.borrow().len(), 2);
-    assert_eq!(candidates.notices.borrow().len(), 2);
-    // The block ends: one probe offer, delivered; the other stays held
-    // behind it, then goes on its first try.
-    peers.reply(&ordered[0], Reply::Miss);
-    let open = until + Duration::from_millis(1);
-    poll(&mut f, open, 1);
-    assert_eq!(peers.calls.borrow().len(), 3);
-    assert_eq!(candidates.notices.borrow().len(), 1);
-    peers.reply(&ordered[0], Reply::Miss);
-    poll(&mut f, open + PROBE_HOLD, 1);
-    assert_eq!(peers.calls.borrow().len(), 4);
-    assert_eq!(f.fill.metrics.count(Event::OrphanOfferSent), 3);
-    assert_eq!(f.fill.metrics.count(Event::OrphanOfferDelivered), 2);
-    assert!(candidates.notices.borrow().is_empty());
-}
-
-/// A rank 2 owner that fetched from origin offers the copy
-/// to rank 1 too when rank 1 did not answer its walk, and the offer is keyed
-/// apart from the rank 0 one; when rank 1 answered (it noted this owner
-/// then), only rank 0 is offered.
-#[test]
-fn rank_two_offers_its_origin_fetch_to_rank_one_too() {
-    use crate::telemetry::Event;
-    use racer_core::read::hints::NOTICE_DELAYS;
-    let env = racer_io::Env::host();
-    for answered in [false, true] {
-        let mut f = fixture(&env);
-        let (peers, ordered) = install_peers(&env, &mut f, Some(2));
-        publish_same_membership(&mut f, &peers);
-        own(&f, true);
-        peers.reply(&ordered[0], Reply::Stale);
-        peers.reply(
-            &ordered[1],
-            if answered {
-                Reply::Miss
-            } else {
-                Reply::Deadline
-            },
-        );
-        let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8);
-        let result = acquire(&mut f, &mut budget);
-        assert!(result.is_ok(), "{:?}", result.err());
-        assert_eq!(f.origin.calls.get(), 1);
-        assert_eq!(f.fill.metrics.count(Event::OrphanNotice), 1);
-        let candidates = f.fill.dependencies.candidates.clone();
-        let notices = candidates.notices.borrow().len();
-        assert_eq!(notices, if answered { 1 } else { 2 });
-        // Every offer goes to an owner ranked before this one.
-        let sent = peers.calls.borrow().len();
-        for i in 0..4u64 {
-            let fill = f.fill.clone();
-            for _ in 0..notices {
-                peers.reply(&ordered[0], Reply::Miss);
-                peers.reply(&ordered[1], Reply::Miss);
-            }
-            candidates.poll_offers(
-                racer_io::Clock::host().now() + NOTICE_DELAYS[0] + Duration::from_secs(30 * i),
-                |page| fill.holds(page),
-                &fill.metrics,
-            );
-            drive(
-                std::future::poll_fn(|_| {
-                    if fill.metrics.count(Event::OrphanOfferSent)
-                        == fill.metrics.count(Event::OrphanOfferDelivered)
-                            + fill.metrics.count(Event::OrphanOfferFailed)
-                    {
-                        Poll::Ready(())
-                    } else {
-                        Poll::Pending
-                    }
-                }),
-                &mut f.engine,
-                &f.crypto,
-                f.fill.drivers(),
-            );
-        }
-        let calls = peers.calls.borrow();
-        let targets: Vec<_> = calls[sent..].iter().map(|c| c.0.clone()).collect();
-        assert_eq!(targets.len(), notices, "{targets:?}");
-        assert!(targets.contains(&ordered[0]));
-        assert_eq!(targets.contains(&ordered[1]), !answered);
-        assert!(candidates.notices.borrow().is_empty());
-    }
-}
-
-/// A page this node no longer holds is not offered, and a
-/// rank 0 origin fetch leaves no notice.
-#[test]
-fn offers_need_a_held_copy_and_an_owner_after_rank_zero() {
-    use crate::telemetry::Event;
-    use racer_core::read::hints::NOTICE_DELAYS;
-    let env = racer_io::Env::host();
-    let mut f = fixture(&env);
-    let (peers, ordered) = install_peers(&env, &mut f, Some(1));
-    publish_same_membership(&mut f, &peers);
-    peers.reply(&ordered[0], Reply::Stale);
-    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8);
-    assert!(acquire(&mut f, &mut budget).is_ok());
-    let candidates = f.fill.dependencies.candidates.clone();
-    assert_eq!(candidates.notices.borrow().len(), 1);
-    let due = racer_io::Clock::host().now() + NOTICE_DELAYS[0];
-    candidates.poll_offers(due, |_| false, &f.fill.metrics);
-    assert!(candidates.notices.borrow().is_empty());
-    assert_eq!(peers.calls.borrow().len(), 1);
-    assert_eq!(f.fill.metrics.count(Event::OrphanOfferSent), 0);
-
-    let mut f = fixture(&env);
-    let (peers, _) = install_peers(&env, &mut f, Some(0));
-    publish_same_membership(&mut f, &peers);
-    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8);
-    assert!(acquire(&mut f, &mut budget).is_ok());
-    assert_eq!(f.origin.calls.get(), 1);
-    assert_eq!(f.fill.metrics.count(Event::OrphanNotice), 0);
-    assert!(f.fill.dependencies.candidates.notices.borrow().is_empty());
 }
 
 /// Drive this node's due silence pings until `n` more of them ended.
@@ -4077,14 +3431,14 @@ fn an_owner_pings_a_rank_zero_that_timed_out_and_skips_it_while_silent() {
     assert_eq!(f.fill.metrics.count(Event::SilencePeerSilent), 1);
 }
 
-/// A ping is answered `Miss` at once, without a body
-/// or a hint, even by a node that holds the page; its encoding is restricted
-/// like an offer's.
+/// A ping is answered `Miss` at once, without a body, even by a node that
+/// holds the page; its encoding is restricted to credential-free page
+/// requests.
 #[test]
 fn a_ping_is_answered_miss_at_once_without_a_body() {
     use crate::telemetry::Event;
     let env = racer_io::Env::host();
-    let mut s = SuccessorFixture::new(&env);
+    let mut s = ServingFixture::new(&env);
     let (reader, holder) = (s.index(None), s.index(Some(1)));
     s.page(reader, FetchMode::Acquire);
     assert_eq!(s.f.origin.calls.get(), 1);
@@ -4111,8 +3465,6 @@ fn a_ping_is_answered_miss_at_once_without_a_body() {
     };
     assert!(matches!(response, PeerResponse::Miss));
     assert_eq!(s.count(Event::SilencePingAnswered), 1);
-    assert_eq!(s.count(Event::OrphanOfferNoted), 0);
-    assert_eq!(s.count(Event::SuccessorHint), 0);
     assert_eq!(s.f.origin.calls.get(), 1);
     // Encoding: no remote attempts, no origin credentials, pages only.
     let f = &s.f;
@@ -4150,103 +3502,6 @@ fn a_ping_is_answered_miss_at_once_without_a_body() {
         mode: FetchMode::Ping,
     };
     assert!(crate::peer::protocol::request_head(&env.ctx.clock, &metadata).is_err());
-}
-
-/// An owner whose walk refreshed to a newer membership after a
-/// `StaleMembership` answer gets origin authority at its rank under the
-/// newer ranking. Its orphan notice and rank 0 failure hold
-/// must use that ranking, not the caller's: indexing the
-/// caller's owners with the new rank names another node (or none), and the
-/// bookkeeping was skipped or aimed at the wrong rank 0.
-#[test]
-fn refreshed_owner_order_keys_orphan_notice_and_failure_hold() {
-    let env = racer_io::Env::host();
-    let drivers = Rc::new(crate::drivers::DriverQueue::new(1024));
-    // (origin fails) -> notice noted, failure hold set on the new rank 0.
-    for fail in [false, true] {
-        let mut f = fixture(&env);
-        let (peers, ordered) = install_peers(&env, &mut f, Some(1));
-        let local = node(peers.local);
-        let placement = Placement::new(16);
-        // A version 2 that ranks the page differently and still makes this
-        // node an owner after rank 0, at a rank naming another node in the
-        // version 1 order.
-        let (latest, next) = (1..64u32)
-            .flat_map(|seed| {
-                let members = f.membership.members().to_vec();
-                (0..members.len()).map(move |drop| (seed, drop, members.clone()))
-            })
-            .find_map(|(seed, drop, members)| {
-                let members: Vec<_> = members
-                    .into_iter()
-                    .enumerate()
-                    .filter(|(i, m)| *i != drop || m.node == local)
-                    .map(|(i, mut m)| {
-                        m.shares = NonZeroU32::new(1 + (seed * (i as u32 + 3)) % 7).unwrap();
-                        m
-                    })
-                    .collect();
-                let latest = Arc::new(
-                    Membership::validate(racer_wire::control::MembershipVersion(2), members)
-                        .ok()?,
-                );
-                let next = placement
-                    .rank(latest.clone(), &f.context.object, f.page.number)
-                    .ordered;
-                let rank = next.iter().position(|n| n == &local)?;
-                (rank > 0 && ordered.get(rank) != Some(&local) && next[0] != ordered[0])
-                    .then_some((latest, next))
-            })
-            .expect("a version 2 that reorders this page's owners");
-        let rank = next.iter().position(|n| n == &local).unwrap();
-        let mut deps = f.fill.dependencies.clone();
-        deps.candidates = Rc::new(CandidatePolicy::new(
-            local.clone(),
-            Rc::new(Placement::new(16)),
-            peers.requester(),
-            deps.credentials.clone(),
-            crate::test_support::published_membership(latest.clone()),
-            racer_io::WorkerCtx::host(),
-            drivers.clone(),
-        ));
-        f.fill = Fill::new(deps);
-        own(&f, true);
-        f.origin.fail_once.set(fail);
-        // Rank 0 under version 1 is behind; every version 2 predecessor
-        // misses, so this node fetches from origin at `rank`.
-        peers.reply(&ordered[0], Reply::Stale);
-        peers
-            .replies
-            .borrow_mut()
-            .extend(next[..rank].iter().map(|n| (n.clone(), Reply::Miss)));
-        let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 16);
-        let result = acquire(&mut f, &mut budget);
-        assert_eq!(result.is_err(), fail, "{:?}", result.err());
-        assert_eq!(f.origin.calls.get(), 1);
-        assert_eq!(peers.calls.borrow().len(), 1 + rank);
-        let candidates = &f.fill.dependencies.candidates;
-        let now = racer_io::Clock::host().now();
-        if fail {
-            assert!(candidates.notices.borrow().is_empty());
-            // The hold names the version 2 rank 0, not the version 1 one.
-            assert_eq!(
-                candidates
-                    .rank0_watch
-                    .borrow()
-                    .state(&f.page, &next[0], now),
-                racer_core::liveness::Rank0State::Failed
-            );
-            assert_ne!(
-                candidates
-                    .rank0_watch
-                    .borrow()
-                    .state(&f.page, &ordered[0], now),
-                racer_core::liveness::Rank0State::Failed
-            );
-        } else {
-            assert!(!candidates.notices.borrow().is_empty());
-        }
-    }
 }
 
 /// In peers passthrough mode, readers on distinct non-owner nodes and the

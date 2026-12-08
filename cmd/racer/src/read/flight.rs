@@ -1439,7 +1439,7 @@ impl Flights {
     }
 
     /// Whether `page` has an acquisition running on this worker, so a new
-    /// waiter would join it (successor hints, `racer_core::read::hints`).
+    /// waiter would join it.
     pub(crate) fn acquiring(&self, page: &PageId) -> bool {
         self.table.borrow().acquiring(page)
     }

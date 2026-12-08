@@ -222,7 +222,6 @@ fn local_origin_authority_requires_local_route() {
         )
         .unwrap();
     assert_eq!(authority.rank(), 0);
-    assert_eq!(authority.owners(), std::slice::from_ref(&policy.node));
     authority
         .validate(&f.page.version.object, f.page.number)
         .unwrap();

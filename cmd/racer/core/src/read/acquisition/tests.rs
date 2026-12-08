@@ -93,7 +93,6 @@ fn page() -> Reply {
 fn kind(effect: &Fx) -> &'static str {
     match effect {
         Effect::Io(Io::Rank { .. }) => "Rank",
-        Effect::Io(Io::Hints { .. }) => "Hints",
         Effect::Io(Io::Refresh { .. }) => "Refresh",
         Effect::Io(Io::Send { .. }) => "Send",
         Effect::Io(Io::Validate { .. }) => "Validate",
@@ -114,19 +113,19 @@ fn start(h: &mut Harness) -> Vec<Fx> {
     h.act(Input::Start { local_hit: false })
 }
 
-/// An owner at `rank` walks to its hints.
-fn owner_to_hints(h: &mut Harness, rank: usize) {
+/// An owner at `rank` ranks the page under the previous membership.
+fn owner_to_previous(h: &mut Harness, rank: usize) {
     start(h);
     assert_eq!(kinds(&h.ranked(5, Some(rank), "r5")), ["Rank"]);
+}
+
+/// Answer the previous ranking with `previous` and return what the walk does next.
+fn previous(h: &mut Harness, previous: Result<RankAnswer<&'static str, u64>, Error>) -> Vec<Fx> {
     let id = h.id();
-    let effects = h.act(Input::Ranked {
+    h.act(Input::Ranked {
         id,
-        result: Err(Error::Unavailable),
-    });
-    assert!(matches!(
-        effects[..],
-        [Effect::Io(Io::Hints { version: 5, .. })]
-    ));
+        result: previous,
+    })
 }
 
 #[test]
@@ -278,13 +277,8 @@ fn an_unsent_failure_still_moves_on() {
 #[test]
 fn owner_rank0_fetches_from_origin_with_authority() {
     let mut h = Harness::new();
-    owner_to_hints(&mut h, 0);
-    let id = h.id();
-    let effects = h.act(Input::Hints {
-        id,
-        hints: vec![],
-        rank0: Rank0State::Unknown,
-    });
+    owner_to_previous(&mut h, 0);
+    let effects = previous(&mut h, Err(Error::Unavailable));
     let authority = Authority {
         version: 5,
         owners: ArrayVec::from([10, 11, 12]),
@@ -298,13 +292,10 @@ fn owner_rank0_fetches_from_origin_with_authority() {
     let effects = h.feed(Input::Origin { id, result: Ok(()) });
     assert!(matches!(
         &effects[..],
-        [
-            Effect::Report(Report::OriginFetched { .. }),
-            Effect::Io(Io::Publish {
-                source: Source::Origin,
-                ..
-            })
-        ]
+        [Effect::Io(Io::Publish {
+            source: Source::Origin,
+            ..
+        })]
     ));
     let id = h.id();
     h.act(Input::Published { id, result: Ok(()) });
@@ -313,40 +304,24 @@ fn owner_rank0_fetches_from_origin_with_authority() {
 }
 
 #[test]
-fn origin_failure_is_reported_and_terminal() {
+fn origin_failure_is_terminal() {
     let mut h = Harness::new();
-    owner_to_hints(&mut h, 0);
-    let id = h.id();
-    h.act(Input::Hints {
-        id,
-        hints: vec![],
-        rank0: Rank0State::Unknown,
-    });
+    owner_to_previous(&mut h, 0);
+    previous(&mut h, Err(Error::Unavailable));
     let id = h.id();
     let effects = h.feed(Input::Origin {
         id,
         result: Err(Error::OriginForbidden),
     });
-    assert!(matches!(
-        effects[0],
-        Effect::Report(Report::OriginFailed {
-            error: Error::OriginForbidden,
-            ..
-        })
-    ));
+    assert!(!effects.iter().any(|e| matches!(e, Effect::Report(_))));
     assert_eq!(h.done().result, Err(Error::OriginForbidden));
 }
 
 #[test]
 fn origin_version_miss_starts_the_remaining_walk_without_a_failure_report() {
     let mut h = Harness::new();
-    owner_to_hints(&mut h, 0);
-    let id = h.id();
-    h.act(Input::Hints {
-        id,
-        hints: vec![],
-        rank0: Rank0State::Unknown,
-    });
+    owner_to_previous(&mut h, 0);
+    previous(&mut h, Err(Error::Unavailable));
     let id = h.id();
     let effects = h.feed(Input::Origin {
         id,
@@ -371,15 +346,10 @@ fn origin_version_miss_starts_the_remaining_walk_without_a_failure_report() {
 #[test]
 fn origin_without_budget_fails_before_fetching() {
     let mut h = Harness::new();
-    owner_to_hints(&mut h, 0);
-    let id = h.id();
-    // The read's deadline passes while the hints are computed.
+    owner_to_previous(&mut h, 0);
+    // The read's deadline passes while the previous ranking is computed.
     h.now += Duration::from_secs(31);
-    let effects = h.act(Input::Hints {
-        id,
-        hints: vec![],
-        rank0: Rank0State::Unknown,
-    });
+    let effects = previous(&mut h, Err(Error::Unavailable));
     assert_eq!(kinds(&effects), ["Done"]);
     // The authority ranking itself refuses a read past its deadline.
     assert_eq!(h.done().result, Err(Error::DeadlineExceeded));
@@ -389,13 +359,8 @@ fn origin_without_budget_fails_before_fetching() {
 #[test]
 fn origin_without_attempts_fails_before_fetching() {
     let mut h = Harness::with(true, 0);
-    owner_to_hints(&mut h, 0);
-    let id = h.id();
-    let effects = h.act(Input::Hints {
-        id,
-        hints: vec![],
-        rank0: Rank0State::Unknown,
-    });
+    owner_to_previous(&mut h, 0);
+    let effects = previous(&mut h, Err(Error::Unavailable));
     assert_eq!(kinds(&effects), ["Done"]);
     assert_eq!(h.done().result, Err(Error::Unavailable));
     assert_eq!(h.done().phase, Phase::Origin);
@@ -414,13 +379,8 @@ fn a_walk_only_origin_leaves_the_attempt_to_its_caller() {
         "initial",
         h.now,
     );
-    owner_to_hints(&mut h, 0);
-    let id = h.id();
-    let effects = h.act(Input::Hints {
-        id,
-        hints: vec![],
-        rank0: Rank0State::Unknown,
-    });
+    owner_to_previous(&mut h, 0);
+    let effects = previous(&mut h, Err(Error::Unavailable));
     assert_eq!(kinds(&effects), ["Origin"]);
     assert_eq!(h.budget.remaining_attempts(), 0);
 }
@@ -432,19 +392,27 @@ fn done_carries_the_final_notes() {
     assert_ne!(h.done().notes & Notes::EXHAUSTED, 0);
 }
 
-#[test]
-fn successors_become_a_granted_batch() {
-    let mut h = Harness::new();
-    owner_to_hints(&mut h, 0);
-    let id = h.id();
-    let effects = h.act(Input::Hints {
-        id,
-        hints: vec![12, 99],
-        rank0: Rank0State::Unknown,
-    });
-    assert!(
-        matches!(&effects[..], [Effect::Io(Io::Batch { targets, version: 5, .. })] if targets == &[12])
+/// A previous owner that is not this node's predecessor (rank 0 has none) is asked on its own
+/// grant before origin.
+fn rank0_handoff_batch(h: &mut Harness) {
+    owner_to_previous(h, 0);
+    let effects = previous(
+        h,
+        Ok(RankAnswer {
+            ranked: Ranked::new(4, &[13, 11, 12], None),
+            ranking: None,
+            recent: None,
+        }),
     );
+    assert!(
+        matches!(&effects[..], [Effect::Io(Io::Batch { targets, version: 5, .. })] if targets == &[13, 11, 12])
+    );
+}
+
+#[test]
+fn previous_owners_become_a_granted_batch() {
+    let mut h = Harness::new();
+    rank0_handoff_batch(&mut h);
     let id = h.id();
     let effects = h.act(Input::Batched {
         id,
@@ -462,13 +430,7 @@ fn successors_become_a_granted_batch() {
 #[test]
 fn a_failed_batch_aborts() {
     let mut h = Harness::new();
-    owner_to_hints(&mut h, 0);
-    let id = h.id();
-    h.act(Input::Hints {
-        id,
-        hints: vec![12],
-        rank0: Rank0State::Unknown,
-    });
+    rank0_handoff_batch(&mut h);
     let id = h.id();
     h.act(Input::Batched {
         id,
@@ -819,11 +781,6 @@ fn seeded_random_answers_always_terminate() {
                         },
                     }
                 }
-                Effect::Io(Io::Hints { id, .. }) => Input::Hints {
-                    id,
-                    hints: if pick % 2 == 0 { vec![] } else { vec![12] },
-                    rank0: Rank0State::Unknown,
-                },
                 Effect::Io(Io::Refresh { id, .. }) => Input::Membership {
                     id,
                     latest: Ok(Some((4 + pick % 3, 1))),

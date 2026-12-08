@@ -645,20 +645,6 @@ impl Placement {
         }
     }
 
-    /// Members ranked just below the page's owners, best first.
-    pub fn demoted(
-        &self,
-        membership: &Membership,
-        object: &ObjectId,
-        page: PageNumber,
-    ) -> Vec<NodeId> {
-        let pool = membership.cache_pool(&object.cache);
-        nodes(
-            pool.members,
-            Self::scorer().demoted(pool.members, &encoded_key(object, page)),
-        )
-    }
-
     pub fn is_owner(
         &self,
         membership: &Membership,

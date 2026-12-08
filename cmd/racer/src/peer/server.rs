@@ -722,14 +722,10 @@ impl PeerServer {
                 return Err(Error::Unauthorized);
             }
             let binding = request.binding().clone();
-            // A copy offer or a silence ping carries no body, so hot-page
-            // shedding does not apply.
+            // A silence ping carries no body, so hot-page shedding does not apply.
             let body = match &request.request().operation {
                 super::protocol::Operation::Page { page, mode }
-                    if !matches!(
-                        mode,
-                        super::protocol::FetchMode::Offer | super::protocol::FetchMode::Ping
-                    ) =>
+                    if !matches!(mode, super::protocol::FetchMode::Ping) =>
                 {
                     Some(page)
                 }

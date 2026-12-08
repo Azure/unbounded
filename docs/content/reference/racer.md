@@ -1473,7 +1473,6 @@ by what the walk learned from the page's rank 0 owner:
 |----------|---------|
 | `rank0_self` | This node is the page's rank 0. |
 | `rank0_miss` | Rank 0 answered that it holds no copy of the page. |
-| `rank0_overdue` | Rank 0 timed out or refused for load, and has stopped answering this node, so its watch for the page is overdue. |
 | `rank0_failed` | Rank 0 answered that its own acquisition failed. |
 | `rank0_shed` | Rank 0 shed the probe with a signed `Overloaded`. |
 | `rank0_unreachable` | The exchange with rank 0 failed: no route, a connection failure, or an unsigned `Unavailable`. |
@@ -1481,13 +1480,13 @@ by what the walk learned from the page's rank 0 owner:
 | `rank0_stale` | Rank 0 was behind this node's membership. |
 | `rank0_not_asked` | The walk never probed rank 0. |
 
-An owner above rank 0 that is refused for load while probing rank 0 leaves the
-fetch to rank 0 and retries. It asks origin itself only after rank 0 stops answering
-this node for the hang interval (half the client request timeout). A rank 0 that
-still answers other probes is busy, not down. On a cluster where every node owns
-every page, most fills on a node that is not rank 0 should be `rank0_miss`. A
-large `rank0_overdue` or `rank0_unreachable` count means pages that rank 0 may
-hold went to origin.
+An owner above rank 0 whose probe of rank 0 times out, or is refused for load, or
+finds rank 0's fetch running, leaves the fetch to rank 0 and fails the attempt so the
+caller retries. It asks origin itself only once this node holds rank 0 silent (rank 0
+left a ping unanswered), after which its probes of rank 0 fail at once. On a cluster
+where every node owns every page, most fills on a node that is not rank 0 should be
+`rank0_miss`. A large `rank0_unreachable` count means pages that rank 0 may hold went
+to origin.
 
 A peer connect that fails because this node ran out of a local resource is load,
 not an unreachable peer: `EADDRNOTAVAIL` (no free ephemeral port toward that peer,

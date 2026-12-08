@@ -1976,14 +1976,14 @@ mod tests {
             &nodes[0],
             &nodes[overflow],
         ));
-        let offer = super::super::protocol::Operation::Page {
+        let ping = super::super::protocol::Operation::Page {
             page: page(0),
-            mode: super::super::protocol::FetchMode::Offer,
+            mode: super::super::protocol::FetchMode::Ping,
         };
         assert!(!overflow_hop(
             TransportPlan::Http,
             Some(&membership),
-            &offer,
+            &ping,
             &nodes[0],
             &nodes[overflow],
         ));

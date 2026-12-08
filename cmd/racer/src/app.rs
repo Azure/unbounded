@@ -1407,7 +1407,6 @@ impl WorkerApplication {
             .with_reactor(reactor.clone())
             .with_replica_selection(config.replica_selection)
             .with_attempt_timeout(config.peer_attempt_timeout)
-            .with_rank0_hang_after(config.request_timeout / 2)
             .with_observer(admission.policy().observer().clone()),
         );
         let origin_io = Rc::new(
@@ -1986,7 +1985,7 @@ impl WorkerApplication {
         stage_result(worker, "native", self.poll_native(cx))?;
         let now = self.ctx().now();
         if !self.stopping {
-            self.coordinator.poll_offers(now);
+            self.coordinator.poll_pings(now);
         }
         stage_result(worker, "checkpoint", self.poll_checkpoint(cx))?;
         stage_result(worker, "ingress", self.poll_ingress(cx, budget))?;

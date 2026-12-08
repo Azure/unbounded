@@ -1451,8 +1451,8 @@ impl Fill {
     }
 
     /// Whether this node holds a copy of `page` in memory, pending write, or
-    /// the disk index, without reading it (orphan notices and copy offers).
-    /// Lookup errors count as not held.
+    /// the disk index, without reading it. Lookup errors count as not held.
+    #[cfg(test)]
     pub(crate) fn holds(&self, page: &PageId) -> bool {
         let deps = &self.dependencies;
         // A passthrough page is never retained, so it is never offered.
@@ -1884,7 +1884,7 @@ impl Fill {
         loop {
             let input = match acquisition.next()?.split() {
                 Err(Terminal::Report(report)) => {
-                    policy.report(&acquisition, report, &operation, scope, budget);
+                    policy.report(&acquisition, report, &operation);
                     continue;
                 }
                 Err(Terminal::Done(done)) => {
@@ -1954,17 +1954,6 @@ impl Fill {
                         .await
                     {
                         Ok(origin) => {
-                            // An owner after rank 0 holds a copy rank 0 may not know of: offer it
-                            // later. The authority's owners: a walk that refreshed its membership
-                            // ranks under the newer one.
-                            if policy.note_orphan(
-                                page,
-                                authority.owners(),
-                                authority.rank(),
-                                authority.predecessor_evidence(),
-                            ) {
-                                self.metrics.record(Event::OrphanNotice, 1);
-                            }
                             acquired = Some(
                                 self.encrypt_origin_page(page, origin, ciphertext, scope)
                                     .await?
@@ -1972,20 +1961,10 @@ impl Fill {
                             );
                             AcqInput::Origin { id, result: Ok(()) }
                         }
-                        Err(error) => {
-                            if error != Error::VersionUnavailable {
-                                policy.note_origin_failure(
-                                    page,
-                                    authority.owners(),
-                                    authority.rank(),
-                                    &error,
-                                );
-                            }
-                            AcqInput::Origin {
-                                id,
-                                result: Err(error.try_into()?),
-                            }
-                        }
+                        Err(error) => AcqInput::Origin {
+                            id,
+                            result: Err(error.try_into()?),
+                        },
                     }
                 }
                 Ok(AcqIo::Publish { id, .. }) => {

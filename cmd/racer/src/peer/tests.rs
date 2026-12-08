@@ -2410,7 +2410,7 @@ mod explicit_clock {
     }
 }
 
-/// Bodyless page modes never select an RDMA rail, so a ping or offer is sent
+/// Bodyless page modes never select an RDMA rail, so a ping is sent
 /// over HTTP without waiting for a link, window grant, or landing slot.
 #[test]
 fn bodyless_page_modes_have_no_rail_hint() {
@@ -2423,7 +2423,6 @@ fn bodyless_page_modes_have_no_rail_hint() {
     };
     for (mode, expected) in [
         (FetchMode::Ping, None),
-        (FetchMode::Offer, None),
         (FetchMode::CopyOnly, Some(page.clone())),
         (FetchMode::Acquire, Some(page.clone())),
     ] {

@@ -1257,8 +1257,7 @@ mod flight {
             );
         }
 
-        /// Successor hints never defer a reader away from a
-        /// running acquisition: `acquiring` is true only while a leader runs.
+        /// `acquiring` is true only while a leader runs.
         #[test]
         fn acquiring_only_while_a_leader_runs() {
             let env = racer_io::Env::host();
@@ -2866,96 +2865,59 @@ mod timeouts {
         }
     }
 
-    /// After rank 0 timed out, another timeout of rank 0
-    /// does not give rank 1 authority for `with_rank0_hang_after`, even past the first request's short
-    /// deadline (rank 0's acquisition outlives it while other waiters join);
-    /// a rank 0 still silent after that (hung) no longer blocks the page: the
-    /// next timeout gives authority.
+    /// An owner leaves the fetch to a rank 0 that accepts its probe and stays silent, however
+    /// often it asks; once this node holds rank 0 silent (its ping went unanswered), the next
+    /// probe of rank 0 fails at once and the owner fetches. A hung rank 0 costs at most this one
+    /// extra origin fetch.
     #[test]
-    fn owner_page_walk_bounds_the_wait_for_a_silent_rank_zero() {
+    fn owner_page_walk_waits_for_a_silent_rank_zero_until_it_is_held_silent() {
         let clock = racer_io::SimClock::new(205);
         let env = racer_io::Env::new(racer_io::Driver::Uring, clock.ctx(0));
         let mut f = Fixture::new(&env, Some(1), 3, false).bounded(&env, 205, 3, 24);
-        f.policy = f
-            .policy
-            .with_attempt_timeout(Duration::from_secs(1))
-            .with_rank0_hang_after(Duration::from_secs(5));
+        f.policy = f.policy.with_attempt_timeout(Duration::from_secs(1));
         let rank0 = f.candidates.ordered[0].clone();
-        // t = 0..2: rank 0 accepts and stays silent; leave the fetch to it.
-        let first = f.resolve_page(&clock, true);
-        assert!(matches!(first, Err(Error::Unavailable)));
-        // t = 5..7: past the first request's 3 s deadline but within the
-        // 5 s allowance: a timeout still leaves the fetch to rank 0.
-        clock.advance(Duration::from_secs(3));
-        f = f.bounded(&env, 207, 60, 24);
-        let second = f.resolve_page(&clock, true);
-        assert!(matches!(second, Err(Error::Unavailable)));
-        // t = 10: rank 0 is overdue; a timeout gives authority.
-        clock.advance(Duration::from_secs(3));
-        f = f.bounded(&env, 208, 60, 24);
-        let third = f.resolve_page(&clock, true);
-        assert!(matches!(third, Ok(CandidateResolution::Origin(_))));
-        let calls = f.peers.calls.borrow();
-        assert_eq!(calls.len(), 3);
-        assert!(calls.iter().all(|c| c.destination == rank0 && !c.copy));
+        // Rank 0 accepts and stays silent: leave the fetch to it, every time.
+        for (seed, request) in [(205, 3), (207, 60), (208, 60)] {
+            f = f.bounded(&env, seed, request, 24);
+            let result = f.resolve_page(&clock, true);
+            assert!(matches!(result, Err(Error::Unavailable)), "{seed}");
+            clock.advance(Duration::from_secs(3));
+        }
+        let calls = f.peers.calls.borrow().len();
+        assert_eq!(calls, 3);
+        // The timeouts asked a ping; it goes unanswered, so rank 0 is held silent.
+        let health = f.policy.link_health();
+        let now = clock.now();
+        let due = health.due_pings(now, 16);
+        assert!(due.iter().any(|(peer, _)| peer == &rank0), "{due:?}");
+        assert!(health.ping_outcome(&rank0, Some(false), now));
+        f = f.bounded(&env, 209, 60, 24);
+        let result = f.resolve_page(&clock, false);
+        assert!(matches!(result, Ok(CandidateResolution::Origin(_))));
+        // The silent rank 0 was not asked again.
+        assert_eq!(f.peers.calls.borrow().len(), calls);
     }
 
-    /// Rank 0 itself answering an owner's delegation that
-    /// its fetch failed gives the owner origin authority, unless the owner's
-    /// own origin request for the page failed less than
-    /// `with_rank0_hang_after` ago; then the retry is left to rank 0. A
-    /// terminal origin answer is not an origin failure, and a miss from
-    /// rank 0 forgets the failure.
+    /// Rank 0 itself answering an owner's delegation that its fetch failed gives the owner
+    /// origin authority, every time: no failure hold leaves retries to rank 0.
     #[test]
-    fn owner_leaves_origin_retries_to_a_failing_rank_zero() {
+    fn owner_fetches_when_rank_zero_reports_its_own_failure() {
         let clock = racer_io::SimClock::new(209);
         let env = racer_io::Env::new(racer_io::Driver::Uring, clock.ctx(0));
         let mut f = Fixture::new(&env, Some(1), 0, false).bounded(&env, 209, 60, 24);
-        f.policy = f
-            .policy
-            .with_attempt_timeout(Duration::from_secs(1))
-            .with_rank0_hang_after(Duration::from_secs(5));
+        f.policy = f.policy.with_attempt_timeout(Duration::from_secs(1));
         f.peers.pages_unavailable.set(true);
-        let page = f.page();
         let rank0 = f.candidates.ordered[0].clone();
-        let ordered = f.candidates.ordered.clone();
-        let resolve_once = |f: &mut Fixture, request: u8| {
-            *f = std::mem::replace(f, Fixture::new(&env, Some(1), 0, false))
+        for request in 210..214 {
+            f = std::mem::replace(&mut f, Fixture::new(&env, Some(1), 0, false))
                 .bounded(&env, request, 60, 24);
-            matches!(
+            assert!(matches!(
                 f.resolve_page(&clock, false),
                 Ok(CandidateResolution::Origin(_))
-            )
-        };
-        // A failure local to rank 0: the owner fetches.
-        assert!(resolve_once(&mut f, 210));
-        // Terminal origin answers are not origin failures.
-        f.policy
-            .note_origin_failure(&page, &ordered, 1, &Error::VersionUnavailable);
-        assert!(resolve_once(&mut f, 211));
-        // The owner's own fetch failed: leave retries to rank 0.
-        f.policy
-            .note_origin_failure(&page, &ordered, 1, &Error::Unavailable);
-        assert!(!resolve_once(&mut f, 212));
-        clock.advance(Duration::from_secs(4));
-        assert!(!resolve_once(&mut f, 213));
-        // `hang_after` later the owner fetches once more.
-        clock.advance(Duration::from_secs(1));
-        assert!(resolve_once(&mut f, 214));
-        f.policy
-            .note_origin_failure(&page, &ordered, 1, &Error::DeadlineExceeded);
-        assert!(!resolve_once(&mut f, 215));
-        // A miss from rank 0 forgets it.
-        f.peers.pages_unavailable.set(false);
-        assert!(resolve_once(&mut f, 216));
-        f.peers.pages_unavailable.set(true);
-        assert!(resolve_once(&mut f, 217));
-        // Rank 0 never notes its own failures.
-        f.policy
-            .note_origin_failure(&page, &ordered, 0, &Error::Unavailable);
-        assert!(resolve_once(&mut f, 218));
+            ));
+        }
         let calls = f.peers.calls.borrow();
-        assert_eq!(calls.len(), 9);
+        assert_eq!(calls.len(), 4);
         assert!(calls.iter().all(|c| c.destination == rank0 && !c.copy));
     }
 
