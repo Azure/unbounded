@@ -318,6 +318,20 @@ pub(crate) fn check_membership(
     Ok(())
 }
 
+/// Production exchange state. Scripted candidate outcomes never enter this
+/// type, so transport entry points carry no test-only dispatch.
+pub struct NetworkRequester {
+    #[cfg(test)]
+    outbound_requests: std::cell::Cell<usize>,
+    metrics: crate::telemetry::Metrics,
+    observer: Observer,
+    health: Rc<crate::topology::LinkHealth>,
+    paths: Rc<Paths>,
+    forwarding: Rc<Forwarding>,
+    transfers: Rc<Transfers>,
+    network: Rc<PeerNetwork>,
+}
+
 /// Concrete candidate requester. Scripted outcomes exist only in unit tests and
 /// the subscription interoperability fixture, so cancellation and an adversarial
 /// late-success completion fence remain distinct.
@@ -329,17 +343,7 @@ pub(crate) fn check_membership(
     )
 )]
 pub enum Requester {
-    Network {
-        #[cfg(test)]
-        outbound_requests: std::cell::Cell<usize>,
-        metrics: crate::telemetry::Metrics,
-        observer: Observer,
-        health: Rc<crate::topology::LinkHealth>,
-        paths: Rc<Paths>,
-        forwarding: Rc<Forwarding>,
-        transfers: Rc<Transfers>,
-        network: Rc<PeerNetwork>,
-    },
+    Network(NetworkRequester),
     #[cfg(any(test, feature = "subscription-interop"))]
     Scripted {
         request: Box<
@@ -384,7 +388,7 @@ impl Requester {
         transfers: Rc<Transfers>,
         network: Rc<PeerNetwork>,
     ) -> Self {
-        Self::Network {
+        Self::Network(NetworkRequester {
             #[cfg(test)]
             outbound_requests: std::cell::Cell::new(0),
             metrics: crate::telemetry::Metrics::default(),
@@ -394,13 +398,11 @@ impl Requester {
             forwarding,
             transfers,
             network,
-        }
+        })
     }
     pub(crate) fn with_observer(mut self, observer: Observer) -> Self {
         match &mut self {
-            Self::Network {
-                observer: target, ..
-            } => *target = observer,
+            Self::Network(network) => network.observer = observer,
             #[cfg(any(test, feature = "subscription-interop"))]
             Self::Scripted { .. } => {}
         }
@@ -408,9 +410,7 @@ impl Requester {
     }
     pub(crate) fn with_metrics(mut self, metrics: crate::telemetry::Metrics) -> Self {
         match &mut self {
-            Self::Network {
-                metrics: target, ..
-            } => *target = metrics,
+            Self::Network(network) => network.metrics = metrics,
             #[cfg(any(test, feature = "subscription-interop"))]
             Self::Scripted { .. } => {}
         }
@@ -419,7 +419,7 @@ impl Requester {
     #[cfg(test)]
     pub(crate) fn admission(&self) -> &std::sync::Arc<AdaptivePeers> {
         match self {
-            Self::Network { paths, .. } => paths.peer_admission.as_ref().unwrap(),
+            Self::Network(network) => network.paths.peer_admission.as_ref().unwrap(),
             _ => panic!("scripted requester has no network admission"),
         }
     }
@@ -430,14 +430,43 @@ impl Requester {
         scope: &'a RequestScope,
     ) -> Operation<'a, VerifiedResponse> {
         match self {
-            Self::Network { .. } => self.request_network(request, membership, scope),
+            Self::Network(network) => network.request(request, membership, scope),
             #[cfg(any(test, feature = "subscription-interop"))]
             Self::Scripted {
                 request: script, ..
             } => script(request, membership, scope.clone()),
         }
     }
+    /// Use this exact lease for the signed route; never resolve its version again.
+    pub fn exchange<'a>(
+        &'a self,
+        request: SignedRequest,
+        membership: std::sync::Arc<crate::topology::Membership>,
+        scope: &'a RequestScope,
+    ) -> Operation<'a, VerifiedResponse> {
+        match self {
+            Self::Network(network) => network.exchange(request, membership, scope),
+            #[cfg(any(test, feature = "subscription-interop"))]
+            Self::Scripted { .. } => panic!("scripted candidate cannot exchange opaque envelopes"),
+        }
+    }
+    #[cfg(test)]
+    fn outbound_requests(&self) -> usize {
+        match self {
+            Self::Network(network) => network.outbound_requests.get(),
+            Self::Scripted { .. } => panic!("scripted requester has no network attempts"),
+        }
+    }
+    /// This worker's link health (silence included).
+    pub(crate) fn link_health(&self) -> Rc<crate::topology::LinkHealth> {
+        match self {
+            Self::Network(network) => network.health.clone(),
+            #[cfg(any(test, feature = "subscription-interop"))]
+            Self::Scripted { health, .. } => health.clone(),
+        }
+    }
 }
+
 /// Owned signed-envelope exchange. Receiving a signed response does not
 /// authenticate it: callers must verify it against their retained request
 /// binding before use.
@@ -458,29 +487,15 @@ impl Requester {
 ///     Ok(())
 /// }
 /// ```
-impl Requester {
+impl NetworkRequester {
     /// Sign a fresh attempt, exchange the full envelope, then verify the response
     /// using the binding retained from signing. Logical callers retain the proof.
-    fn request_network<'a>(
+    fn request<'a>(
         &'a self,
         request: PeerRequest,
         membership: std::sync::Arc<crate::topology::Membership>,
         scope: &'a RequestScope,
     ) -> Operation<'a, VerifiedResponse> {
-        let (network, paths, observer, forwarding, metrics) = match self {
-            Self::Network {
-                network,
-                paths,
-                observer,
-                forwarding,
-                metrics,
-                ..
-            } => (network, paths, observer, forwarding, metrics),
-            #[cfg(any(test, feature = "subscription-interop"))]
-            Self::Scripted { .. } => {
-                unreachable!("scripted requests are dispatched before network I/O")
-            }
-        };
         Box::pin(async move {
             let scope = request_scope(&request, scope)?;
             check_membership(&request, &membership)?;
@@ -493,36 +508,30 @@ impl Requester {
                     ..
                 }
             );
-            let route = observer.result(
+            let route = self.observer.result(
                 Stage::PeerRoute,
                 &scope,
-                paths.shortest_probe(membership.clone(), &network.local, &request.route, ping),
+                self.paths.shortest_probe(
+                    membership.clone(),
+                    &self.network.local,
+                    &request.route,
+                    ping,
+                ),
             )?;
             if route.nodes.len() != 2 {
                 return Err(Error::Unavailable);
             }
-            let (signed, _binding) = forwarding.sign_request(request)?;
-            let mut timing = PageTiming::new(metrics, scope.clock().clone());
+            let (signed, _binding) = self.forwarding.sign_request(request)?;
+            let mut timing = PageTiming::new(&self.metrics, scope.clock().clone());
             let response = self
-                .exchange_inner_mode(signed, membership, &scope, Some(&mut timing))
+                .exchange_signed(signed, membership, &scope, Some(&mut timing))
                 .await?;
-            // Verified once by `exchange_inner_mode` against `binding`.
+            // Verified once by `exchange_signed` against `binding`.
             let transport::RelayResponse::Complete(response) = response;
             scope.check()?;
             timing.success(&response);
             Ok(response)
         })
-    }
-}
-impl Requester {
-    #[cfg(test)]
-    fn outbound_requests(&self) -> usize {
-        match self {
-            Self::Network {
-                outbound_requests, ..
-            } => outbound_requests.get(),
-            Self::Scripted { .. } => panic!("scripted requester has no network attempts"),
-        }
     }
 
     /// Use this exact lease for the signed route; never resolve its version again.
@@ -533,66 +542,37 @@ impl Requester {
         scope: &'a RequestScope,
     ) -> Operation<'a, VerifiedResponse> {
         Box::pin(async move {
-            match self.exchange_inner(request, membership, scope).await? {
+            match self
+                .exchange_signed(request, membership, scope, None)
+                .await?
+            {
                 transport::RelayResponse::Complete(response) => Ok(response),
             }
         })
     }
-}
-impl Requester {
-    /// This worker's link health (silence included).
-    pub(crate) fn link_health(&self) -> Rc<crate::topology::LinkHealth> {
-        match self {
-            Self::Network { health, .. } => health.clone(),
-            #[cfg(any(test, feature = "subscription-interop"))]
-            Self::Scripted { health, .. } => health.clone(),
-        }
-    }
-    fn exchange_inner<'a>(
-        &'a self,
-        request: SignedRequest,
-        membership: std::sync::Arc<crate::topology::Membership>,
-        scope: &'a RequestScope,
-    ) -> Operation<'a, transport::VerifiedExchange> {
-        self.exchange_inner_mode(request, membership, scope, None)
-    }
-    fn exchange_inner_mode<'a>(
+
+    /// Exchange one signed envelope, verify its response against the retained
+    /// request binding, and attribute link, admission, and silence evidence.
+    fn exchange_signed<'a>(
         &'a self,
         request: SignedRequest,
         membership: std::sync::Arc<crate::topology::Membership>,
         scope: &'a RequestScope,
         timing: Option<&'a mut PageTiming<'_>>,
     ) -> Operation<'a, transport::VerifiedExchange> {
-        let (network, paths, health, forwarding, transfers) = match self {
-            Self::Network {
-                network,
-                paths,
-                health,
-                forwarding,
-                transfers,
-                ..
-            } => (network, paths, health, forwarding, transfers),
-            #[cfg(any(test, feature = "subscription-interop"))]
-            Self::Scripted { .. } => panic!("scripted candidate cannot exchange opaque envelopes"),
-        };
         Box::pin(async move {
             #[cfg(test)]
-            if let Self::Network {
-                outbound_requests, ..
-            } = self
-            {
-                outbound_requests.set(outbound_requests.get() + 1);
-            }
+            self.outbound_requests.set(self.outbound_requests.get() + 1);
             let scope = request_scope(&request.request, scope)?;
             check_membership(&request.request, &membership)?;
             let budget = &request.request.route;
-            let next = crate::peer::protocol::receiver(&request.authentication.original.head)?;
+            let next = peer_wire::receiver(&request.authentication.original.head)?;
             if next != budget.destination {
                 return Err(Error::InvalidRequest);
             }
             // The signature names the receiver. Never resend this envelope
             // elsewhere after signing, even if link health changes.
-            let endpoint = network.endpoint(&membership, &next)?;
+            let endpoint = self.network.endpoint(&membership, &next)?;
             // The hint chooses a candidate rail, never the provider's page order.
             // The sender validates the actual selected page against that rail and
             // falls back to HTTP before exporting a window when they disagree.
@@ -601,28 +581,27 @@ impl Requester {
                 // Routes are direct: the signed receiver is the only hop.
                 let route = crate::topology::Route {
                     membership: membership.clone(),
-                    nodes: vec![network.local.clone(), next.clone()],
+                    nodes: vec![self.network.local.clone(), next.clone()],
                 };
-                rdma::select_hop(&route, page, &network.local, &next)?
+                rdma::select_hop(&route, page, &self.network.local, &next)?
             } else {
                 crate::rdma::TransportPlan::Http
             };
             if plan == crate::rdma::TransportPlan::Http
                 && let Some(page) = &rail_hint
                 && let Some(reason) =
-                    crate::rdma::http_plan_reason(&membership, page, &network.local, &next)
-                && let Self::Network { metrics, .. } = self
+                    crate::rdma::http_plan_reason(&membership, page, &self.network.local, &next)
             {
-                metrics.record(reason.event(), 1);
+                self.metrics.record(reason.event(), 1);
             }
             // This sender learns whether the destination answers.
             let last_page = match &request.request.operation {
                 protocol::Operation::Page { page, .. } => Some(page.clone()),
                 _ => None,
             };
-            let probe = health.acquire(&next)?;
+            let probe = self.health.acquire(&next)?;
             let sent = scope.clock().now();
-            let permit = match paths.peer_admission.as_ref().map(|a| a.acquire(&next)) {
+            let permit = match self.paths.peer_admission.as_ref().map(|a| a.acquire(&next)) {
                 Some(Err(error)) => {
                     // No traffic is sent, so the circuit stays eligible.
                     probe.cancel();
@@ -631,9 +610,10 @@ impl Requester {
                 permit => permit.transpose()?,
             };
             let _probe = probe;
-            let binding = forwarding.outbound_binding(&request)?;
+            let binding = self.forwarding.outbound_binding(&request)?;
             let socket_failure = Rc::new(std::cell::Cell::new(false));
-            let response = transfers
+            let response = self
+                .transfers
                 .exchange_timed(
                     endpoint,
                     request,
@@ -648,15 +628,13 @@ impl Requester {
             // Receiving a signed envelope is not proof. Recover only after the
             // complete reverse chain and original request binding are verified.
             let response = match response {
-                Ok(response) => {
-                    let verified = self.verify_exchange(response, &binding, &scope).await;
-                    match self {
-                        Self::Network { observer, .. } => {
-                            observer.result(Stage::PeerVerify, &scope, verified)
-                        }
-                        #[cfg(any(test, feature = "subscription-interop"))]
-                        Self::Scripted { .. } => verified,
-                    }
+                Ok(transport::RelayResponse::Complete(response)) => {
+                    let verified = self
+                        .forwarding
+                        .verify_response_async(response, &binding, &scope)
+                        .await
+                        .map(transport::RelayResponse::Complete);
+                    self.observer.result(Stage::PeerVerify, &scope, verified)
                 }
                 Err(error) => Err(error),
             };
@@ -674,7 +652,7 @@ impl Requester {
             // downstream node. Do not blame an immediate peer without evidence.
             let (link, admission, silence) = route::exchange_evidence(exchange, permit.is_some());
             if let Some(outcome) = link {
-                health.observe(&next, outcome)?;
+                self.health.observe(&next, outcome)?;
             }
             if let Some(permit) = permit {
                 // A downstream overload is not attributable to the immediate
@@ -683,10 +661,10 @@ impl Requester {
             }
             if let Some(page) = last_page {
                 match silence {
-                    Some(true) => health.silence_answered(&next),
+                    Some(true) => self.health.silence_answered(&next),
                     // `CandidatePolicy::poll_pings` sends the ping.
                     Some(false) => {
-                        let _ = health.silence_timed_out(
+                        let _ = self.health.silence_timed_out(
                             &next,
                             page,
                             sent,
@@ -699,27 +677,6 @@ impl Requester {
             drop(membership);
             response
         })
-    }
-
-    async fn verify_exchange(
-        &self,
-        response: transport::RelayResponse,
-        binding: &crate::peer::forwarding::RequestBinding,
-        scope: &RequestScope,
-    ) -> Result<transport::VerifiedExchange> {
-        let forwarding = match self {
-            Self::Network { forwarding, .. } => forwarding,
-            #[cfg(any(test, feature = "subscription-interop"))]
-            Self::Scripted { .. } => {
-                unreachable!("scripted candidate cannot exchange opaque envelopes")
-            }
-        };
-        match response {
-            transport::RelayResponse::Complete(response) => forwarding
-                .verify_response_async(response, binding, scope)
-                .await
-                .map(transport::RelayResponse::Complete),
-        }
     }
 }
 

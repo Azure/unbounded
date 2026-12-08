@@ -8,8 +8,6 @@ use crate::error::Error;
 use crate::error::Result;
 #[cfg(test)]
 use crate::http::Codec;
-use crate::http::ConnectionLease;
-use crate::http::HttpIo;
 use crate::memory::BufferPool;
 use crate::memory::CiphertextPage;
 use crate::model::ExpiresAt;
@@ -32,9 +30,29 @@ use base64::engine::general_purpose::STANDARD;
 use http1::Header;
 use http1::MessageHead;
 use http1::StartLine;
-use racer_crypto::identity::Certificates;
-use racer_crypto::identity::Keyring;
-use racer_crypto::identity::VerifiedPeer;
+#[cfg(test)]
+use peer_wire::accept;
+#[cfg(test)]
+use peer_wire::connect;
+use peer_wire::decode_binary;
+#[cfg(test)]
+use peer_wire::decode_envelope;
+use peer_wire::decode_nodes;
+#[cfg(test)]
+use peer_wire::decode_signed;
+#[cfg(test)]
+use peer_wire::encode_envelope;
+#[cfg(test)]
+use peer_wire::encode_signed;
+use peer_wire::field;
+#[cfg(test)]
+use peer_wire::millis;
+use peer_wire::node_field;
+use peer_wire::nodes;
+use peer_wire::number;
+#[cfg(test)]
+use peer_wire::test_util::{random, signature_base, signature_input, transcript};
+use peer_wire::uuid;
 use racer_io::deadline::Deadline;
 use racer_wire::control::CacheId;
 use racer_wire::control::KeyId;
@@ -45,6 +63,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
+#[cfg(test)]
 use std::time::SystemTime;
 #[cfg(test)]
 use std::time::UNIX_EPOCH;
@@ -61,77 +80,10 @@ pub enum FetchMode {
 }
 
 /// Retained HTTP provenance and exclusively socket-owned ordered sessions.
-pub struct Signatures {
-    inner: Rc<peer_wire::Signatures>,
-
-    keys: Rc<Keyring>,
-
-    certificates: Rc<Certificates>,
-}
+pub use peer_wire::Signatures;
 pub use peer_wire::SignedHead;
-pub struct VerifiedHead {
-    pub(crate) signed: SignedHead,
+pub use peer_wire::VerifiedHead;
 
-    pub(crate) peer: VerifiedPeer,
-}
-impl Signatures {
-    pub(super) fn wire(&self) -> &peer_wire::Signatures {
-        &self.inner
-    }
-
-    #[cfg(test)]
-    pub(crate) fn sign_fields(&self, head: MessageHead) -> Result<SignedHead> {
-        peer_wire::test_util::sign_fields(&self.inner, head).map_err(Into::into)
-    }
-
-    pub fn new(
-        keys: Rc<Keyring>,
-        certificates: Rc<Certificates>,
-        ctx: racer_io::WorkerCtx,
-    ) -> Self {
-        Self {
-            keys: keys.clone(),
-            certificates: certificates.clone(),
-            inner: Rc::new(peer_wire::Signatures::new(keys, certificates, ctx)),
-        }
-    }
-    pub fn node(&self) -> &NodeId {
-        self.inner.node()
-    }
-    /// The worker's time and entropy.
-    pub fn ctx(&self) -> &racer_io::WorkerCtx {
-        self.inner.ctx()
-    }
-    pub(crate) fn for_offload(&self) -> (Keyring, racer_crypto::identity::CertificateVerifier) {
-        ((*self.keys).clone(), self.certificates.for_offload())
-    }
-    /// Sign retained provenance. Replay admission belongs exclusively to the
-    /// immediate-hop head signed by the owning connection session.
-    pub fn sign(&self, head: MessageHead) -> Result<SignedHead> {
-        self.inner.sign(head).map_err(Into::into)
-    }
-    /// Verify identity and retained provenance, without replay admission. Network
-    /// callers must first admit the carrying immediate-hop head on its socket.
-    pub fn verify_proof(&self, head: SignedHead) -> Result<VerifiedHead> {
-        let (signed, peer) = self.inner.verify_proof(head)?.into_parts();
-        Ok(VerifiedHead { signed, peer })
-    }
-    /// Validate a historical hop. The owning connection admits the fresh outer head.
-    pub(crate) fn verify_historical(&self, signed: &SignedHead) -> Result<VerifiedPeer> {
-        self.inner.verify_historical(signed).map_err(Into::into)
-    }
-    /// Only an opaque, already bound request may use its original deadline
-    /// instead of the fresh-message replay window. Revalidate current keys/trust.
-    pub(crate) fn verify_retained_request(
-        &self,
-        binding: &super::forwarding::RequestBinding,
-    ) -> Result<VerifiedPeer> {
-        let signed = binding.retained_proof(&self.ctx().clock)?;
-        self.inner
-            .verify_retained_request(signed, number(&signed.head, "racer-route-deadline")?)
-            .map_err(Into::into)
-    }
-}
 impl From<peer_wire::Error> for Error {
     fn from(error: peer_wire::Error) -> Self {
         match error {
@@ -147,67 +99,11 @@ impl From<peer_wire::Error> for Error {
         }
     }
 }
+/// Never cloned, reset, or detached from its socket. Idle pooling moves this value.
+pub use peer_wire::Session;
 #[cfg(test)]
 pub(crate) use peer_wire::is_auth_field;
 
-pub fn node_field(head: &MessageHead, name: &str) -> Result<NodeId> {
-    peer_wire::node_field(head, name).map_err(Into::into)
-}
-pub fn receiver(head: &MessageHead) -> Result<NodeId> {
-    peer_wire::receiver(head).map_err(Into::into)
-}
-/// Domain-separated SHA-256 binding of the exact signature base and Ed25519
-/// signature. Includes the signature itself, so a request ID is never sufficient.
-pub fn signed_digest(head: &SignedHead) -> Result<[u8; 32]> {
-    peer_wire::signed_digest(head).map_err(Into::into)
-}
-/// Never cloned, reset, or detached from its socket. Idle pooling moves this value.
-pub use peer_wire::Session;
-
-#[cfg(test)]
-use peer_wire::test_util::{random, signature_base, signature_input, transcript};
-
-#[cfg(test)]
-fn session_head(
-    signatures: &Signatures,
-    peer: &NodeId,
-    phase: &str,
-    a: &[u8; 32],
-    b: &[u8; 32],
-    response: bool,
-) -> Result<MessageHead> {
-    peer_wire::test_util::session_head(&signatures.inner, peer, phase, a, b, response)
-        .map_err(Into::into)
-}
-
-#[cfg(test)]
-fn verify_session(
-    signatures: &Signatures,
-    head: MessageHead,
-    peer: Option<&NodeId>,
-    phase: &str,
-    response: bool,
-) -> Result<(NodeId, [u8; 32], [u8; 32])> {
-    peer_wire::test_util::verify_session(&signatures.inner, head, peer, phase, response)
-        .map_err(Into::into)
-}
-pub async fn connect(
-    io: &HttpIo,
-    connection: ConnectionLease,
-    signatures: Rc<Signatures>,
-    peer: &NodeId,
-    parent: &RequestScope,
-) -> Result<ConnectionLease> {
-    peer_wire::connect(io, connection, signatures.inner.clone(), peer, parent).await
-}
-pub async fn accept(
-    io: &HttpIo,
-    connection: ConnectionLease,
-    signatures: Rc<Signatures>,
-    parent: &RequestScope,
-) -> Result<ConnectionLease> {
-    peer_wire::accept(io, connection, signatures.inner.clone(), parent).await
-}
 pub enum Operation {
     Page {
         page: PageId,
@@ -308,28 +204,12 @@ pub const MIN_REQUEST_CONTEXT_BYTES: usize = 8 * MAX_ENVELOPE_HEAD;
 // The profile's opaque payload cap must track the application's page contract.
 const _: () = assert!(peer_wire::MAX_BODY == PAGE_BYTES as usize + 16);
 
-/// Canonical Kubernetes UUID spelling. Reject normalization at the trust boundary.
-pub fn uuid(value: &str) -> Result<()> {
-    peer_wire::uuid(value).map_err(Into::into)
-}
-
 /// Infallible wire formatting needs no application error adapter.
 pub use peer_wire::{binary, push, push_binary};
 
-pub fn decode_binary(value: &[u8]) -> Result<Vec<u8>> {
-    peer_wire::decode_binary(value).map_err(Into::into)
-}
-pub fn field(head: &MessageHead, name: &str) -> Result<String> {
-    peer_wire::field(head, name).map_err(Into::into)
-}
-pub fn number(head: &MessageHead, name: &str) -> Result<u64> {
-    peer_wire::number(head, name).map_err(Into::into)
-}
-pub fn millis(time: SystemTime) -> Result<u64> {
-    peer_wire::millis(time).map_err(Into::into)
-}
-/// Stable environment clock mapping. Decode wire deadlines with `decode_deadline`,
-/// never reconstruct them from a new relative timeout at each hop.
+/// Stable environment clock mapping. Decode wire deadlines with
+/// `peer_wire::decode_deadline`, never reconstruct them from a new relative
+/// timeout at each hop.
 ///
 /// Deadlines farther than [`MAX_WIRE_DEADLINE_HORIZON`] from now are clamped:
 /// an untimed scope's placeholder deadline (about a century out) must never
@@ -345,19 +225,6 @@ fn clamp_wire_deadline(deadline: Deadline, now: Instant) -> Deadline {
         Some(bound) if deadline.0 > bound => Deadline(bound),
         _ => deadline,
     }
-}
-pub fn decode_deadline(clock: &racer_io::Clock, value: u64) -> Result<Deadline> {
-    peer_wire::decode_deadline(clock, value)
-        .map(Deadline)
-        .map_err(Into::into)
-}
-/// Canonical node-list encoding: concatenated u32 big-endian length + UTF-8 ID,
-/// then padded base64. Empty lists encode as an empty header value.
-pub fn nodes(nodes: &[NodeId]) -> Result<String> {
-    peer_wire::nodes(nodes).map_err(Into::into)
-}
-pub fn decode_nodes(value: &[u8]) -> Result<Vec<NodeId>> {
-    peer_wire::decode_nodes(value).map_err(Into::into)
 }
 fn object_fields(head: &mut MessageHead, object: &ObjectId) -> Result<()> {
     uuid(&object.cache.0)?;
@@ -713,30 +580,6 @@ fn page_fields(
     Ok(())
 }
 
-/// Exact logical agreement, rejecting unknown application fields as well as
-/// missing fields. Only the signing layer's fixed authentication fields are elided.
-pub fn agrees(actual: &MessageHead, expected: &MessageHead, ignore_route: bool) -> Result<()> {
-    peer_wire::agrees(actual, expected, ignore_route).map_err(Into::into)
-}
-
-/// Versioned HTTP envelope. Signed header values and signatures are preserved using
-/// the HTTP codec; this wrapper is framing only and is never a signing authority.
-pub fn encode_envelope(
-    authentication: &ForwardedHead,
-    response: bool,
-    body_length: usize,
-) -> Result<MessageHead> {
-    peer_wire::encode_envelope(authentication, response, body_length).map_err(Into::into)
-}
-/// Decode framing and resolve each proof's chain from the carrying session, which
-/// admitted the head; proof verification is separate.
-pub fn decode_envelope(
-    head: MessageHead,
-    response: bool,
-    chains: &dyn peer_wire::Chains,
-) -> Result<(ForwardedHead, usize)> {
-    peer_wire::decode_envelope(head, response, chains).map_err(Into::into)
-}
 /// The session of a connection that delivered a head, which resolves its chains.
 /// Every production peer exchange runs on a session; a missing one is a fault.
 pub(crate) fn chains(connection: &crate::http::ConnectionLease) -> Result<&Session> {
@@ -745,12 +588,6 @@ pub(crate) fn chains(connection: &crate::http::ConnectionLease) -> Result<&Sessi
         .session
         .as_ref()
         .ok_or(Error::Unauthorized)
-}
-pub(crate) fn encode_signed(head: &SignedHead) -> Result<Vec<u8>> {
-    peer_wire::encode_signed(head).map_err(Into::into)
-}
-pub(crate) fn decode_signed(bytes: &[u8]) -> Result<SignedHead> {
-    peer_wire::decode_signed(bytes).map_err(Into::into)
 }
 
 /// Decode the canonical security profile while retaining charged body ownership.
@@ -785,7 +622,7 @@ impl ResponseBody {
     }
 }
 fn bytes(head: &MessageHead, name: &str) -> Result<Vec<u8>> {
-    decode_binary(field(head, name)?.as_bytes())
+    Ok(decode_binary(field(head, name)?.as_bytes())?)
 }
 fn array<const N: usize>(head: &MessageHead, name: &str) -> Result<[u8; N]> {
     bytes(head, name)?
@@ -896,7 +733,10 @@ fn route(clock: &racer_io::Clock, head: &MessageHead) -> Result<RouteBudget> {
         remaining_attempts: number(head, "racer-route-attempts")?
             .try_into()
             .map_err(|_| Error::InvalidRequest)?,
-        deadline: decode_deadline(clock, number(head, "racer-route-deadline")?)?,
+        deadline: Deadline(peer_wire::decode_deadline(
+            clock,
+            number(head, "racer-route-deadline")?,
+        )?),
     })
 }
 impl SecurityCodec {
@@ -991,7 +831,7 @@ impl SecurityCodec {
             origin,
             route,
         };
-        agrees(head, &request_head(clock, &request)?, false)?;
+        peer_wire::agrees(head, &request_head(clock, &request)?, false)?;
         Ok(SignedRequest {
             authentication,
             request,
@@ -1087,7 +927,7 @@ impl SecurityCodec {
         };
         let binding = array(head, "racer-request-binding")?;
         let path = decode_nodes(field(head, "racer-response-path")?.as_bytes())?;
-        agrees(head, &response_head(&response, &binding, &path)?, false)?;
+        peer_wire::agrees(head, &response_head(&response, &binding, &path)?, false)?;
         Ok(SignedResponse {
             authentication,
             response,
@@ -1666,7 +1506,7 @@ pub(crate) mod tests {
             };
             let mut outer = encode_envelope(&envelope, true, 0).unwrap();
             push(&mut outer, "racer-receiver", &signers[1].node().0);
-            let outer = signers[0].sign_fields(outer).unwrap();
+            let outer = peer_wire::test_util::sign_fields(&signers[0], outer).unwrap();
             signers[1].verify_proof(outer).unwrap();
             let mut too_large = decode_signed(&encoded).unwrap();
             too_large
@@ -1679,7 +1519,7 @@ pub(crate) mod tests {
                 .push(b'x');
             assert!(matches!(
                 encode_signed(&too_large),
-                Err(Error::HeaderTooLarge)
+                Err(peer_wire::Error::HeaderTooLarge)
             ));
             let mut decoded = STANDARD.decode(&encoded).unwrap();
             decoded.insert(decoded.len() - 4, b'x');
@@ -1722,30 +1562,32 @@ pub(crate) mod tests {
             let n = crate::test_support::security::network(env, 3);
             let id = random().unwrap();
             (
-                peer_wire::test_util::session(n[0].inner.clone(), &n[1].inner, id, 0),
-                peer_wire::test_util::session(n[1].inner.clone(), &n[0].inner, id, 1),
+                peer_wire::test_util::session(n[0].clone(), &n[1], id, 0),
+                peer_wire::test_util::session(n[1].clone(), &n[0], id, 1),
             )
         }
         pub(crate) fn signer(session: &Session) -> Rc<Signatures> {
-            let keys = peer_wire::test_util::keys(&session.signatures);
-            Rc::new(Signatures {
-                inner: session.signatures.clone(),
-                certificates: Rc::new(Certificates::new(keys.cluster().clone(), keys.clone())),
-                keys,
-            })
+            session.signatures.clone()
         }
         pub(crate) fn hello(signatures: &Signatures, peer: &NodeId) -> MessageHead {
-            session_head(signatures, peer, "hello", &[1; 32], &[0; 32], false).unwrap()
+            peer_wire::test_util::session_head(signatures, peer, "hello", &[1; 32], &[0; 32], false)
+                .unwrap()
         }
         pub(crate) fn finish(
             signatures: &Signatures,
             peer: &NodeId,
             challenge: MessageHead,
         ) -> MessageHead {
-            let (_, a, b) =
-                verify_session(signatures, challenge, Some(peer), "challenge", true).unwrap();
+            let (_, a, b) = peer_wire::test_util::verify_session(
+                signatures,
+                challenge,
+                Some(peer),
+                "challenge",
+                true,
+            )
+            .unwrap();
             assert_eq!(a, [1; 32]);
-            session_head(signatures, peer, "finish", &a, &b, false).unwrap()
+            peer_wire::test_util::session_head(signatures, peer, "finish", &a, &b, false).unwrap()
         }
         fn drive<T>(reactor: &Reactor, future: impl Future<Output = T>) -> T {
             let mut future = std::pin::pin!(future);
@@ -1934,8 +1776,10 @@ pub(crate) mod tests {
                 transcript(n[0].node(), n[1].node(), &a, &b),
                 transcript(n[1].node(), n[0].node(), &a, &b)
             );
-            let reply = session_head(&n[1], n[0].node(), "challenge", &a, &b, true).unwrap();
-            let (_, x, y) = verify_session(
+            let reply =
+                peer_wire::test_util::session_head(&n[1], n[0].node(), "challenge", &a, &b, true)
+                    .unwrap();
+            let (_, x, y) = peer_wire::test_util::verify_session(
                 &n[0],
                 clone_head(&reply),
                 Some(n[1].node()),
@@ -1945,7 +1789,7 @@ pub(crate) mod tests {
             .unwrap();
             assert_eq!((x, y), (a, b));
             assert!(
-                verify_session(
+                peer_wire::test_util::verify_session(
                     &n[0],
                     clone_head(&reply),
                     Some(n[2].node()),
@@ -1955,8 +1799,14 @@ pub(crate) mod tests {
                 .is_err()
             );
             assert!(
-                verify_session(&n[0], clone_head(&reply), Some(n[1].node()), "ready", true)
-                    .is_err()
+                peer_wire::test_util::verify_session(
+                    &n[0],
+                    clone_head(&reply),
+                    Some(n[1].node()),
+                    "ready",
+                    true
+                )
+                .is_err()
             );
             for field in [
                 "racer-client-challenge",
@@ -1970,14 +1820,23 @@ pub(crate) mod tests {
                     .find(|h| h.name == field)
                     .unwrap()
                     .value[0] ^= 1;
-                assert!(verify_session(&n[0], bad, Some(n[1].node()), "challenge", true).is_err());
+                assert!(
+                    peer_wire::test_util::verify_session(
+                        &n[0],
+                        bad,
+                        Some(n[1].node()),
+                        "challenge",
+                        true
+                    )
+                    .is_err()
+                );
             }
         }
         #[test]
         fn handshake_codec_bounds() {
             let env = racer_io::Env::host();
             let n = crate::test_support::security::network(&env, 2);
-            let h = session_head(
+            let h = peer_wire::test_util::session_head(
                 &n[1],
                 n[0].node(),
                 "challenge",
@@ -1998,11 +1857,29 @@ pub(crate) mod tests {
                     .find(|h| h.name == "racer-certificates")
                     .unwrap()
                     .value = binary(&value).into_bytes();
-                assert!(verify_session(&n[0], bad, Some(n[1].node()), "challenge", true).is_err());
+                assert!(
+                    peer_wire::test_util::verify_session(
+                        &n[0],
+                        bad,
+                        Some(n[1].node()),
+                        "challenge",
+                        true
+                    )
+                    .is_err()
+                );
             }
             let mut extra = clone_head(&h);
             push(&mut extra, "racer-extra", 1);
-            assert!(verify_session(&n[0], extra, Some(n[1].node()), "challenge", true).is_err());
+            assert!(
+                peer_wire::test_util::verify_session(
+                    &n[0],
+                    extra,
+                    Some(n[1].node()),
+                    "challenge",
+                    true
+                )
+                .is_err()
+            );
         }
         #[test]
         fn socket_admission_rejects_replay_before_dispatch_and_closes_pool_slot() {
@@ -2142,7 +2019,6 @@ pub(crate) mod tests {
 
         use crate::test_support::security::network;
         use crate::test_support::security::node;
-        use std::time::SystemTime;
         fn head(receiver: usize) -> MessageHead {
             let mut head = MessageHead {
                 start: StartLine::Request {
@@ -2194,16 +2070,15 @@ pub(crate) mod tests {
             for name in ["racer-request-mac", "racer-mac-key"] {
                 assert!(signed.head.unique(name).unwrap().is_none(), "{name}");
             }
-            network[1]
-                .keys
-                .install(KeyringBundle {
-                    schema_version: racer_wire::control::KEYRING_SCHEMA_VERSION,
-                    cluster: network[1].keys.cluster().clone(),
-                    generation: BundleGeneration(2),
-                    peer_trust_roots: (*network[1].keys.peer_trust_roots().unwrap()).clone(),
-                    cache_keys: vec![],
-                })
-                .unwrap();
+            let keys = peer_wire::test_util::keys(&network[1]);
+            keys.install(KeyringBundle {
+                schema_version: racer_wire::control::KEYRING_SCHEMA_VERSION,
+                cluster: keys.cluster().clone(),
+                generation: BundleGeneration(2),
+                peer_trust_roots: (*keys.peer_trust_roots().unwrap()).clone(),
+                cache_keys: vec![],
+            })
+            .unwrap();
             assert!(network[1].verify_proof(signed).is_ok());
         }
         #[test]
@@ -2332,8 +2207,7 @@ pub(crate) mod tests {
                 push(&mut stale.head, "racer-timestamp", millis(time).unwrap());
                 let input = signature_input(&stale.head).unwrap();
                 push(&mut stale.head, "signature-input", format!("racer={input}"));
-                stale.signature = n[0]
-                    .keys
+                stale.signature = peer_wire::test_util::keys(&n[0])
                     .signing_identity()
                     .unwrap()
                     .sign(&signature_base(&stale.head).unwrap())
@@ -2343,7 +2217,10 @@ pub(crate) mod tests {
                     "signature",
                     format!("racer=:{}:", binary(&stale.signature)),
                 );
-                assert!(matches!(n[1].verify_historical(&stale), Err(Error::Replay)));
+                assert!(matches!(
+                    n[1].verify_historical(&stale),
+                    Err(peer_wire::Error::Replay)
+                ));
             }
         }
     }
@@ -2394,7 +2271,7 @@ pub(crate) mod tests {
                     .unwrap();
             let before = Instant::now();
             let encoded = encode_deadline(scope.clock(), scope.deadline).unwrap();
-            let decoded = decode_deadline(&env.ctx.clock, encoded).unwrap();
+            let decoded = Deadline(peer_wire::decode_deadline(&env.ctx.clock, encoded).unwrap());
             assert!(decoded.0 <= Instant::now() + MAX_WIRE_DEADLINE_HORIZON);
             assert!(decoded.0 + Duration::from_secs(1) >= before + MAX_WIRE_DEADLINE_HORIZON);
             let near = Deadline(before + Duration::from_secs(30));
@@ -2423,7 +2300,7 @@ pub(crate) mod tests {
             // Duplicates are rejected at encode time and at decode time.
             assert_eq!(
                 crate::peer::protocol::nodes(&[nodes[0].clone(), nodes[0].clone()]),
-                Err(Error::InvalidRequest)
+                Err(peer_wire::Error::InvalidRequest)
             );
             let mut duplicate = Vec::new();
             for _ in 0..2 {
@@ -2433,7 +2310,7 @@ pub(crate) mod tests {
             assert!(decode_nodes(binary(&duplicate).as_bytes()).is_err());
             let deadline = Deadline(Instant::now() + Duration::from_secs(30));
             let encoded = encode_deadline(&env.ctx.clock, deadline).unwrap();
-            let decoded = decode_deadline(&env.ctx.clock, encoded).unwrap();
+            let decoded = Deadline(peer_wire::decode_deadline(&env.ctx.clock, encoded).unwrap());
             assert_eq!(encode_deadline(&env.ctx.clock, decoded).unwrap(), encoded);
             assert!(decoded.0 <= deadline.0);
             const { assert!(MAX_SIGNED_HEAD <= MAX_HEAD) };

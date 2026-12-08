@@ -142,9 +142,9 @@ impl Harness {
     pub(super) fn peer_security(&mut self, env: &racer_io::Env) {
         use crate::http::Codec;
         use crate::peer::protocol as p;
-        use crate::peer::protocol::encode_envelope;
         use http1::MessageHead;
         use http1::StartLine;
+        use peer_wire::encode_envelope;
         let receiver = self.rng.pick(self.nodes.len());
         let sender = (receiver + 1) % self.nodes.len();
         let keys = self.nodes[sender].workers[0].app.keys.clone();

@@ -35,15 +35,17 @@ use crate::peer::protocol::Signatures;
 use crate::peer::protocol::SignedHead;
 use crate::peer::protocol::SignedRequest;
 use crate::peer::protocol::SignedResponse;
-use crate::peer::protocol::field;
-use crate::peer::protocol::node_field;
-use crate::peer::protocol::number;
 use crate::peer::protocol::push;
-use crate::peer::protocol::receiver;
-use crate::peer::protocol::signed_digest;
 use crate::topology::RouteBudget;
 use http1::MessageHead;
 use http1::StartLine;
+use peer_wire::decode_binary;
+use peer_wire::decode_nodes;
+use peer_wire::field;
+use peer_wire::node_field;
+use peer_wire::number;
+use peer_wire::receiver;
+use peer_wire::signed_digest;
 use racer_crypto::identity::VerifiedPeer;
 #[cfg(test)]
 use racer_wire::control::CacheId;
@@ -261,7 +263,7 @@ impl Forwarding {
         if node_field(&original.head, "racer-signer")? != *self.signatures.node() {
             return Err(Error::Unauthorized);
         }
-        let route = RouteState::from_budget(&self.signatures.ctx().clock, &request.request.route)?;
+        let route = route_state_from_budget(&self.signatures.ctx().clock, &request.request.route)?;
         Ok(RequestBinding {
             original: original.clone(),
             deadline: route.deadline,
@@ -349,8 +351,8 @@ impl Forwarding {
     /// request-binding context for its eventual response.
     pub fn sign_request(&self, request: PeerRequest) -> Result<(SignedRequest, RequestBinding)> {
         let next = request.route.destination.clone();
-        let route = RouteState::from_budget(&self.signatures.ctx().clock, &request.route)?;
-        if route.deadline <= protocol::millis(self.signatures.ctx().clock.wall_now())? {
+        let route = route_state_from_budget(&self.signatures.ctx().clock, &request.route)?;
+        if route.deadline <= peer_wire::millis(self.signatures.ctx().clock.wall_now())? {
             return Err(Error::DeadlineExceeded);
         }
         if next == *self.signatures.node() {
@@ -388,23 +390,23 @@ impl Forwarding {
     ) -> Result<(RequestBinding, VerifiedPeer)> {
         let original = &request.authentication.original;
         let origin = self.signatures.verify_historical(original)?;
-        protocol::agrees(
+        peer_wire::agrees(
             &original.head,
             &protocol::request_head(&self.signatures.ctx().clock, &request.request)?,
             true,
         )?;
-        let route = RouteState::from_head(&original.head)?;
+        let route = peer_wire::forwarding::RouteState::from_head(&original.head)?;
         if field(&original.head, "racer-mode")? == "copy" && route.attempts != 0 {
             return Err(Error::Unauthorized);
         }
-        if route != RouteState::from_budget(&self.signatures.ctx().clock, &request.request.route)?
+        if route != route_state_from_budget(&self.signatures.ctx().clock, &request.request.route)?
             || route.destination() != self.signatures.node()
             || receiver(&original.head)? != *self.signatures.node()
             || origin.node() == self.signatures.node()
         {
             return Err(Error::Unauthorized);
         }
-        if route.deadline <= protocol::millis(self.signatures.ctx().clock.wall_now())? {
+        if route.deadline <= peer_wire::millis(self.signatures.ctx().clock.wall_now())? {
             return Err(Error::DeadlineExceeded);
         }
         let binding = RequestBinding {
@@ -422,7 +424,7 @@ impl Forwarding {
     ) -> Result<SignedResponse> {
         check_request_deadline(request, &self.signatures.ctx().clock)?;
         // A retained request must not outlive retired request keys/trust.
-        self.signatures.verify_retained_request(request)?;
+        verify_retained_request(&self.signatures, request)?;
         if request.path[1] != *self.signatures.node() {
             return Err(Error::Unauthorized);
         }
@@ -460,7 +462,7 @@ impl Forwarding {
         response: &SignedResponse,
         request: &RequestBinding,
     ) -> Result<VerifiedPeer> {
-        let path = protocol::decode_nodes(
+        let path = decode_nodes(
             field(
                 &response.authentication.original.head,
                 "racer-response-path",
@@ -483,7 +485,7 @@ impl Forwarding {
         // Extraction cannot change the verified response's delivery behavior.
         let provenance = (|| {
             let id = |name| -> Result<[u8; 16]> {
-                protocol::decode_binary(field(&request.original.head, name)?.as_bytes())?
+                decode_binary(field(&request.original.head, name)?.as_bytes())?
                     .try_into()
                     .map_err(|_| Error::InvalidRequest)
             };
@@ -522,10 +524,9 @@ impl Forwarding {
         request: &RequestBinding,
     ) -> Result<VerifiedPeer> {
         check_request_deadline(request, &self.signatures.ctx().clock)?;
-        self.signatures.verify_retained_request(request)?;
+        verify_retained_request(&self.signatures, request)?;
         let origin = self.signatures.verify_historical(&auth.original)?;
-        let path =
-            protocol::decode_nodes(field(&auth.original.head, "racer-response-path")?.as_bytes())?;
+        let path = decode_nodes(field(&auth.original.head, "racer-response-path")?.as_bytes())?;
         if path != request.path
             || path[1] != *origin.node()
             || path[0] != *self.signatures.node()
@@ -533,8 +534,8 @@ impl Forwarding {
         {
             return Err(Error::Unauthorized);
         }
-        protocol::agrees(&auth.original.head, expected, false)?;
-        if protocol::decode_binary(field(&auth.original.head, "racer-request-binding")?.as_bytes())?
+        peer_wire::agrees(&auth.original.head, expected, false)?;
+        if decode_binary(field(&auth.original.head, "racer-request-binding")?.as_bytes())?
             != signed_digest(&request.original)?
         {
             return Err(Error::Unauthorized);
@@ -544,30 +545,28 @@ impl Forwarding {
         Ok(origin)
     }
 }
-#[derive(PartialEq, Eq)]
-struct RouteState(peer_wire::forwarding::RouteState);
-
-impl std::ops::Deref for RouteState {
-    type Target = peer_wire::forwarding::RouteState;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
+/// Route state derived from the application's signed route budget.
+fn route_state_from_budget(
+    clock: &racer_io::Clock,
+    budget: &RouteBudget,
+) -> Result<peer_wire::forwarding::RouteState> {
+    let mut head = MessageHead {
+        start: StartLine::Response { status: 200 },
+        headers: Vec::new(),
+    };
+    protocol::route_headers(clock, &mut head, budget)?;
+    peer_wire::forwarding::RouteState::from_head(&head).map_err(Into::into)
 }
-impl RouteState {
-    fn from_budget(clock: &racer_io::Clock, budget: &RouteBudget) -> Result<Self> {
-        let mut head = MessageHead {
-            start: StartLine::Response { status: 200 },
-            headers: Vec::new(),
-        };
-        protocol::route_headers(clock, &mut head, budget)?;
-        Self::from_head(&head)
-    }
-    fn from_head(head: &MessageHead) -> Result<Self> {
-        peer_wire::forwarding::RouteState::from_head(head)
-            .map(Self)
-            .map_err(Into::into)
-    }
+
+/// Revalidate retained request authority bounded by its original signed deadline.
+fn verify_retained_request(
+    signatures: &Signatures,
+    binding: &RequestBinding,
+) -> Result<VerifiedPeer> {
+    let signed = binding.retained_proof(&signatures.ctx().clock)?;
+    signatures
+        .verify_retained_request(signed, number(&signed.head, "racer-route-deadline")?)
+        .map_err(Into::into)
 }
 use racer_core::route;
 fn response_matches(response: &MessageHead, request: &MessageHead) -> Result<()> {
@@ -588,9 +587,8 @@ fn response_matches(response: &MessageHead, request: &MessageHead) -> Result<()>
         if field(request, "racer-operation")? != "prefetch" {
             return Err(Error::Unauthorized);
         }
-        let pages = protocol::decode_binary(field(request, "racer-prefetch-pages")?.as_bytes())?;
-        let results =
-            protocol::decode_binary(field(response, "racer-prefetch-results")?.as_bytes())?;
+        let pages = decode_binary(field(request, "racer-prefetch-pages")?.as_bytes())?;
+        let results = decode_binary(field(response, "racer-prefetch-results")?.as_bytes())?;
         let probe = field(request, "racer-prefetch-action")? == "probe";
         let pages = racer_core::prefetch::decode_pages(&pages).ok_or(Error::Unauthorized)?;
         let results = racer_core::prefetch::decode_results(&results).ok_or(Error::Unauthorized)?;
@@ -634,7 +632,7 @@ fn response_authority(
     Ok(())
 }
 fn check_request_deadline(request: &RequestBinding, clock: &racer_io::Clock) -> Result<()> {
-    if request.deadline <= protocol::millis(clock.wall_now())? {
+    if request.deadline <= peer_wire::millis(clock.wall_now())? {
         return Err(Error::DeadlineExceeded);
     }
     Ok(())
@@ -836,7 +834,7 @@ mod tests {
                     .find(|h| h.name == "signature")
                     .unwrap()
                     .value =
-                    format!("racer=:{}:", protocol::binary(&original.signature)).into_bytes();
+                    format!("racer=:{}:", peer_wire::binary(&original.signature)).into_bytes();
                 signed.authentication.original = Arc::new(original);
                 assert_eq!(
                     receiver.verify_request(copy_request(&env, &signed)).err(),
@@ -1019,7 +1017,7 @@ mod tests {
         clock.advance(Duration::from_secs(61));
         assert!(matches!(
             signatures[2].verify_historical(&binding.original),
-            Err(Error::Replay)
+            Err(peer_wire::Error::Replay)
         ));
         let response = receiver
             .sign_response(admitted.binding(), PeerResponse::Miss)
@@ -1051,7 +1049,7 @@ mod tests {
         let wall = env.ctx.clock.wall_now();
         clock.set_wall_time(wall - Duration::from_secs(67));
         assert!(matches!(
-            signatures[2].verify_retained_request(admitted.binding()),
+            verify_retained_request(&signatures[2], admitted.binding()),
             Err(Error::Replay)
         ));
         clock.set_wall_time(wall);
@@ -1123,8 +1121,8 @@ mod tests {
         assert!(sender.sign_request(zero).is_err());
         for (name, value) in [
             ("racer-route-membership", "0".to_owned()),
-            ("racer-route-request", protocol::binary(&[1; 15])),
-            ("racer-route-attempt", protocol::binary(&[2; 17])),
+            ("racer-route-request", peer_wire::binary(&[1; 15])),
+            ("racer-route-attempt", peer_wire::binary(&[2; 17])),
         ] {
             let logical = request(&env, 1);
             let mut head = protocol::request_head(&env.ctx.clock, &logical).unwrap();
@@ -1210,7 +1208,7 @@ mod tests {
                 .find(|h| h.name == "racer-route-attempts")
                 .unwrap()
                 .value = value.as_bytes().to_vec();
-            assert!(RouteState::from_head(&head).is_err());
+            assert!(peer_wire::forwarding::RouteState::from_head(&head).is_err());
         }
         let mut maximum = acquire(9);
         maximum.route.remaining_attempts = u32::MAX;
@@ -1353,7 +1351,8 @@ mod tests {
     /// session fields fit `MAX_ENVELOPE_HEAD`.
     #[test]
     fn maximum_request_proof_and_envelope_fit_their_limits() {
-        use crate::peer::protocol::{MAX_ENVELOPE_HEAD, MAX_SIGNED_HEAD, encode_envelope};
+        use crate::peer::protocol::{MAX_ENVELOPE_HEAD, MAX_SIGNED_HEAD};
+        use peer_wire::encode_envelope;
         let env = racer_io::Env::host();
         let signatures = network(&env, 2);
         let forwarding = Forwarding::new(signatures[0].clone());
@@ -1396,7 +1395,7 @@ mod tests {
         head.headers
             .retain(|h| !h.name.eq_ignore_ascii_case("racer-proof-signers"));
         push(&mut head, "racer-receiver", &node(1).0);
-        push(&mut head, "racer-session", protocol::binary(&[0; 32]));
+        push(&mut head, "racer-session", peer_wire::binary(&[0; 32]));
         push(&mut head, "racer-direction", 0);
         push(&mut head, "racer-sequence", u64::MAX);
         push(
@@ -1404,7 +1403,9 @@ mod tests {
             "racer-chains",
             "A".repeat(peer_wire::MAX_CHAINS_FIELD),
         );
-        let outer = signatures[0].sign_fields(head).unwrap().head;
+        let outer = peer_wire::test_util::sign_fields(&signatures[0], head)
+            .unwrap()
+            .head;
         let envelope = codec.encode_head(&outer).unwrap().len();
         assert!(
             envelope <= MAX_ENVELOPE_HEAD,
@@ -1415,8 +1416,8 @@ mod tests {
     fn prefetch_actions_round_trip_and_bind_their_results() {
         use crate::peer::protocol::PrefetchAction;
         use crate::peer::protocol::SecurityCodec;
-        use crate::peer::protocol::decode_envelope;
-        use crate::peer::protocol::encode_envelope;
+        use peer_wire::decode_envelope;
+        use peer_wire::encode_envelope;
         use racer_core::prefetch::{FailCode, PageResult};
         let env = racer_io::Env::host();
         let signatures = network(&env, 2);
@@ -1584,7 +1585,7 @@ mod tests {
             }
         };
         let pages = |list: &[u64]| {
-            crate::peer::protocol::binary(
+            peer_wire::binary(
                 &list
                     .iter()
                     .flat_map(|p| p.to_be_bytes())
@@ -1989,7 +1990,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            protocol::field(
+            field(
                 &signed.authentication.original.head,
                 "racer-metadata-version"
             )
@@ -1997,7 +1998,7 @@ mod tests {
             "1"
         );
         assert_eq!(
-            protocol::field(&signed.authentication.original.head, "content-length").unwrap(),
+            field(&signed.authentication.original.head, "content-length").unwrap(),
             "0"
         );
         if let PeerResponse::Metadata(metadata) = &mut signed.response {
@@ -2025,7 +2026,9 @@ mod tests {
         let env = racer_io::Env::host();
         let deadline = racer_io::deadline::Deadline(Instant::now() + Duration::from_secs(20));
         let value = protocol::encode_deadline(&env.ctx.clock, deadline).unwrap();
-        let decoded = protocol::decode_deadline(&env.ctx.clock, value).unwrap();
+        let decoded = racer_io::deadline::Deadline(
+            peer_wire::decode_deadline(&env.ctx.clock, value).unwrap(),
+        );
         assert_eq!(
             protocol::encode_deadline(&env.ctx.clock, decoded).unwrap(),
             value

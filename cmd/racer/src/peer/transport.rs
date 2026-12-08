@@ -4,8 +4,6 @@ use super::protocol::PeerResponse;
 use super::protocol::SecurityCodec;
 use super::protocol::SignedRequest;
 use super::protocol::SignedResponse;
-use super::protocol::decode_envelope;
-use super::protocol::encode_envelope;
 use crate::admission::AdmissionPolicy;
 use crate::admission::ResourceClass;
 use crate::error::Error;
@@ -18,9 +16,6 @@ use crate::model::TransferId;
 use crate::peer::forwarding::ForwardedHead;
 use crate::peer::protocol as p;
 use crate::peer::protocol::Signatures;
-use crate::peer::protocol::SignedHead;
-use crate::peer::protocol::VerifiedHead;
-use crate::peer::protocol::signed_digest;
 use crate::rdma::AuthenticatedGrant;
 use crate::rdma::COMPLETION_HEADER;
 use crate::rdma::GRANT_HEADER;
@@ -38,6 +33,12 @@ use crate::telemetry::timestamp;
 use http1::Header;
 use http1::MessageHead;
 use http1::StartLine;
+use peer_wire::SignedHead;
+use peer_wire::VerifiedHead;
+use peer_wire::decode_envelope;
+use peer_wire::encode_envelope;
+use peer_wire::field;
+use peer_wire::signed_digest;
 use racer_io::ring::IoBuffer;
 #[cfg(test)]
 use racer_wire::control::CacheId;
@@ -50,111 +51,33 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const HEADER: &str = "racer-payload-control";
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Binding {
-    pub request: [u8; 32],
-    pub response: [u8; 32],
-    pub transfer: TransferId,
-    pub membership: u64,
-    pub deadline: u64,
-    pub rail: RailId,
-}
+pub(crate) use peer_wire::control::Binding;
 pub(crate) use peer_wire::control::Phase;
-impl Binding {
-    #[cfg(test)]
-    fn head(
-        &self,
-        clock: &racer_io::Clock,
-        phase: Phase,
-        previous: &[u8; 32],
-        length: usize,
-        extensions: Vec<Header>,
-    ) -> Result<MessageHead> {
-        self.wire()
-            .head(clock, phase, previous, length, extensions)
-            .map_err(Into::into)
-    }
 
-    fn wire(&self) -> peer_wire::control::Binding {
-        peer_wire::control::Binding {
-            request: self.request,
-            response: self.response,
-            transfer: self.transfer.0,
-            membership: self.membership,
-            deadline: self.deadline,
-            rail: self.rail,
-        }
-    }
-    pub fn request(
-        auth: &ForwardedHead,
-        membership: u64,
-        scope: &RequestScope,
-        rail: RailId,
-        rng: &racer_io::Rng,
-    ) -> Result<Self> {
-        let mut transfer = [0; 16];
-        rng.fill(&mut transfer).map_err(|_| Error::Unavailable)?;
-        Ok(Self {
-            request: envelope_digest(auth)?,
-            response: [0; 32],
-            transfer: TransferId(transfer),
-            membership,
-            deadline: p::encode_deadline(scope.clock(), scope.deadline)?,
-            rail,
-        })
-    }
-    pub fn sign(
-        &self,
-        signatures: &Signatures,
-        to: &NodeId,
-        phase: Phase,
-        previous: &[u8; 32],
-        length: usize,
-        extensions: Vec<Header>,
-    ) -> Result<SignedHead> {
-        self.wire()
-            .sign(signatures.wire(), to, phase, previous, length, extensions)
-            .map_err(Into::into)
-    }
-    /// Verify the peer's signed phase against this transfer and its prior digest.
-    #[allow(clippy::too_many_arguments)] // Protocol evidence is checked together at this boundary.
-    pub fn verify(
-        &self,
-        signatures: &Signatures,
-        from: &NodeId,
-        signed: SignedHead,
-        allowed: &[Phase],
-        previous: &[u8; 32],
-        length: usize,
-        scope: &RequestScope,
-    ) -> Result<(VerifiedHead, Phase)> {
-        scope.check()?;
-        let (verified, phase) =
-            self.wire()
-                .verify(signatures.wire(), from, signed, allowed, previous, length)?;
-        let (signed, peer) = verified.into_parts();
-        Ok((VerifiedHead { signed, peer }, phase))
-    }
-    pub fn parse_accept(signed: &SignedHead) -> Result<Self> {
-        let binding = peer_wire::control::Binding::parse_accept(signed)?;
-        Ok(Self {
-            request: binding.request,
-            response: binding.response,
-            transfer: TransferId(binding.transfer),
-            membership: binding.membership,
-            deadline: binding.deadline,
-            rail: binding.rail,
-        })
-    }
+/// Bind a fresh transfer identifier and the request's signed deadline.
+fn new_binding(
+    auth: &ForwardedHead,
+    membership: u64,
+    scope: &RequestScope,
+    rail: RailId,
+    rng: &racer_io::Rng,
+) -> Result<Binding> {
+    let mut transfer = [0; 16];
+    rng.fill(&mut transfer).map_err(|_| Error::Unavailable)?;
+    Ok(Binding {
+        request: peer_wire::control::envelope_digest(auth)?,
+        response: [0; 32],
+        transfer,
+        membership,
+        deadline: p::encode_deadline(scope.clock(), scope.deadline)?,
+        rail,
+    })
 }
-/// Bind all original/hop signatures using security's canonical digest, never bodies.
-fn envelope_digest(auth: &ForwardedHead) -> Result<[u8; 32]> {
-    peer_wire::control::envelope_digest(auth).map_err(Into::into)
-}
+
 fn attach(head: &mut MessageHead, signed: &SignedHead) -> Result<()> {
     head.headers.push(Header {
         name: HEADER.into(),
-        value: super::protocol::encode_signed(signed)?,
+        value: peer_wire::encode_signed(signed)?,
     });
     Ok(())
 }
@@ -168,7 +91,7 @@ pub(super) fn detach(
         .retain(|h| !h.name.eq_ignore_ascii_case(HEADER));
     value
         .map(|v| {
-            let mut signed = super::protocol::decode_signed(&v)?;
+            let mut signed = peer_wire::decode_signed(&v)?;
             peer_wire::resolve(&mut signed, chains)?;
             Ok(signed)
         })
@@ -176,13 +99,13 @@ pub(super) fn detach(
 }
 fn frame(signed: SignedHead) -> Result<MessageHead> {
     let response = matches!(signed.head.start, StartLine::Response { .. });
-    encode_envelope(
+    Ok(encode_envelope(
         &ForwardedHead {
             original: Arc::new(signed),
         },
         response,
         0,
-    )
+    )?)
 }
 fn unframe(
     head: MessageHead,
@@ -303,9 +226,8 @@ impl Transfers {
         if connection.state().session.as_ref().map(|s| s.peer()) != Some(peer) {
             return Err(Error::Unauthorized);
         }
-        let path = crate::peer::protocol::decode_nodes(
-            crate::peer::protocol::field(&authentication.original.head, "racer-response-path")?
-                .as_bytes(),
+        let path = peer_wire::decode_nodes(
+            field(&authentication.original.head, "racer-response-path")?.as_bytes(),
         )?;
         let local = self.signatures.node();
         let (sender, receiver) = if sending {
@@ -320,11 +242,11 @@ impl Transfers {
         // Outgoing responses were signed here or verified once by the exchange
         // that returned them; only unverified ingress needs signature checks.
         let signer = if sending {
-            crate::peer::protocol::node_field(&signed.head, "racer-signer")?
+            peer_wire::node_field(&signed.head, "racer-signer")?
         } else {
             self.signatures.verify_historical(signed)?.node().clone()
         };
-        if &signer != sender || crate::peer::protocol::receiver(&signed.head)? != *receiver {
+        if &signer != sender || peer_wire::receiver(&signed.head)? != *receiver {
             return Err(Error::Unauthorized);
         }
         crate::rdma::select_hop(
@@ -362,7 +284,7 @@ impl Transfers {
             return Ok((connection, false));
         };
         let serving = scope.clock().now();
-        let peer = accept.peer.node();
+        let peer = accept.peer().node();
         let PeerResponse::Page { ciphertext, .. } = &response.response else {
             links.record_send_declined(true);
             return Ok((connection, false));
@@ -375,7 +297,7 @@ impl Transfers {
             bounded.deadline.0 = bounded
                 .deadline
                 .0
-                .min(crate::peer::protocol::decode_deadline(scope.clock(), binding.deadline)?.0);
+                .min(peer_wire::decode_deadline(scope.clock(), binding.deadline)?);
             bounded.check()?;
             let plan = self.response_plan(
                 &connection,
@@ -397,15 +319,9 @@ impl Transfers {
             links.record_send_declined(false);
             return Ok((connection, false));
         }
-        let digests = envelope_digest(&response.authentication)
-            .and_then(|response| Ok((response, signed_digest(&accept.signed)?)));
-        let previous = match digests {
-            Ok((response, previous)) => {
-                binding.response = response;
-                previous
-            }
-            Err(error) => return Err(error),
-        };
+        let response_digest = peer_wire::control::envelope_digest(&response.authentication)?;
+        let previous = signed_digest(accept.signed())?;
+        binding.response = response_digest;
         // `Links::send` writes the page in place. The write gets the page
         // timeout, not the whole request: a write the link cannot finish by
         // then goes over HTTP in this same exchange. The receiver revokes
@@ -504,7 +420,7 @@ impl Transfers {
         let Some(links) = &self.links else {
             return Ok(None);
         };
-        let peer = crate::peer::protocol::receiver(&request.authentication.original.head)?;
+        let peer = peer_wire::receiver(&request.authentication.original.head)?;
         // Land the page on a rail whose NIC shares the NUMA node of the
         // thread that reads it when one is ready, so the NIC writes and the
         // reader copies node-local memory. That is this worker, or for a host
@@ -523,7 +439,7 @@ impl Transfers {
             links.record_fallback_no_link();
             return Ok(None);
         }
-        let mut binding = Binding::request(
+        let mut binding = new_binding(
             &request.authentication,
             request.request.route.membership.0,
             scope,
@@ -555,7 +471,7 @@ impl Transfers {
                 && crate::rdma::admits_rail(plan, membership, self.signatures.node(), &peer, r)
         });
         let native = page_scope(links, scope);
-        let transfer = binding.transfer;
+        let transfer = TransferId(binding.transfer);
         let mut granted = Err(Error::Overloaded);
         if !spares.is_empty() {
             for r in std::iter::once(rail).chain(spares) {
@@ -620,7 +536,7 @@ impl Transfers {
         }
         let signatures = &self.signatures;
         let binding = Binding::parse_accept(&control)?;
-        if binding.request != envelope_digest(&request.authentication)?
+        if binding.request != peer_wire::control::envelope_digest(&request.authentication)?
             || binding.response != [0; 32]
             || binding.membership != request.request.route.membership.0
             || binding.deadline
@@ -631,20 +547,15 @@ impl Transfers {
         {
             return Err(Error::Unauthorized);
         }
-        let peer = crate::peer::protocol::node_field(
-            &request.authentication.original.head,
-            "racer-signer",
+        let peer = peer_wire::node_field(&request.authentication.original.head, "racer-signer")?;
+        scope.check()?;
+        let (verified, _) =
+            binding.verify(signatures, &peer, control, &[Phase::Accept], &[0; 32], 0)?;
+        let grant = AuthenticatedGrant::from_verified(
+            &verified,
+            binding.rail,
+            TransferId(binding.transfer),
         )?;
-        let (verified, _) = binding.verify(
-            signatures,
-            &peer,
-            control,
-            &[Phase::Accept],
-            &[0; 32],
-            0,
-            scope,
-        )?;
-        let grant = AuthenticatedGrant::from_verified(&verified, binding.rail, binding.transfer)?;
         Ok(Some(AdmittedNative {
             binding,
             accept: verified,
@@ -692,7 +603,8 @@ impl Transfers {
         scope: &RequestScope,
         watch: &CloseWatch,
     ) -> Result<RelayResponse> {
-        binding.response = envelope_digest(&authentication)?;
+        binding.response = peer_wire::control::envelope_digest(&authentication)?;
+        scope.check()?;
         let (verified, phase) = binding.verify(
             &self.signatures,
             &peer,
@@ -700,7 +612,6 @@ impl Transfers {
             &[Phase::Complete, Phase::Finish],
             &signed_digest(&accept)?,
             length,
-            scope,
         )?;
         let (metadata, envelope) = super::protocol::page_descriptor(&authentication.original.head)?;
         if binding.membership != membership.version.0 {
@@ -711,14 +622,14 @@ impl Transfers {
             &authentication,
             membership,
             &envelope.page,
-            verified.peer.node(),
+            verified.peer().node(),
             false,
         )?;
         if !crate::rdma::admits_rail(
             plan,
             membership,
             self.signatures.node(),
-            verified.peer.node(),
+            verified.peer().node(),
             binding.rail,
         ) {
             return Err(Error::Unauthorized);
@@ -775,15 +686,12 @@ impl Transfers {
             ciphertext: page,
         };
         let original = &authentication.original.head;
-        let request_digest = crate::peer::protocol::decode_binary(
-            crate::peer::protocol::field(original, "racer-request-binding")?.as_bytes(),
-        )?
-        .try_into()
-        .map_err(|_| Error::InvalidRequest)?;
-        let path = crate::peer::protocol::decode_nodes(
-            crate::peer::protocol::field(original, "racer-response-path")?.as_bytes(),
-        )?;
-        crate::peer::protocol::agrees(
+        let request_digest =
+            peer_wire::decode_binary(field(original, "racer-request-binding")?.as_bytes())?
+                .try_into()
+                .map_err(|_| Error::InvalidRequest)?;
+        let path = peer_wire::decode_nodes(field(original, "racer-response-path")?.as_bytes())?;
+        peer_wire::agrees(
             original,
             &crate::peer::protocol::response_head(&response, &request_digest, &path)?,
             false,
@@ -884,7 +792,7 @@ pub(crate) async fn link_exchange(
             setup: ours.clone(),
             binding: None,
         }
-        .sign(signatures.wire(), peer)?;
+        .sign(signatures, peer)?;
         let connection = io
             .send_head(connection, frame(signed)?, scope)
             .await?
@@ -907,7 +815,7 @@ pub(crate) async fn link_exchange(
         }
         let mut connection = received.connection;
         let (verified, _) = peer_wire::link::RdmaLink::verify(
-            signatures.wire(),
+            signatures,
             Some(peer),
             unframe(
                 received.value,
@@ -916,13 +824,9 @@ pub(crate) async fn link_exchange(
             )?,
             true,
         )?;
-        let (signed, verified_peer) = verified.into_parts();
-        let head = VerifiedHead {
-            signed,
-            peer: verified_peer,
-        };
-        let theirs = crate::rdma::signed_value(&head, SETUP_HEADER, peer_wire::link::MAX_SETUP)?;
-        let binding = crate::rdma::signed_value(&head, SETUP_BINDING_HEADER, 32)?;
+        let theirs =
+            crate::rdma::signed_value(&verified, SETUP_HEADER, peer_wire::link::MAX_SETUP)?;
+        let binding = crate::rdma::signed_value(&verified, SETUP_BINDING_HEADER, 32)?;
         connection.finish_exchange()?;
         links
             .connect(peer, rail, epoch, &ours, &theirs, &binding, scope)
@@ -966,8 +870,7 @@ pub(crate) async fn connect_link(
     let connection = http
         .checkout_with_state(&endpoint, Default::default(), &scope)
         .await?;
-    let connection =
-        crate::peer::protocol::connect(&io, connection, signatures.clone(), &peer, &scope).await?;
+    let connection = peer_wire::connect(&io, connection, signatures.clone(), &peer, &scope).await?;
     link_exchange(&io, &signatures, &links, connection, &peer, rail, &scope).await?;
     Ok(())
 }
@@ -1017,17 +920,13 @@ impl Transfers {
     ) -> Result<ConnectionLease> {
         let signed = Arc::try_unwrap(original).map_err(|_| Error::InvalidRequest)?;
         let (verified, _) =
-            peer_wire::link::RdmaLink::verify(self.signatures.wire(), None, signed, false)?;
-        let (signed, verified_peer) = verified.into_parts();
-        let head = VerifiedHead {
-            signed,
-            peer: verified_peer,
-        };
-        let peer = head.peer.node().clone();
+            peer_wire::link::RdmaLink::verify(self.signatures.as_ref(), None, signed, false)?;
+        let peer = verified.peer().node().clone();
         if connection.state().session.as_ref().map(|s| s.peer()) != Some(&peer) {
             return Err(Error::Unauthorized);
         }
-        let theirs = crate::rdma::signed_value(&head, SETUP_HEADER, peer_wire::link::MAX_SETUP)?;
+        let theirs =
+            crate::rdma::signed_value(&verified, SETUP_HEADER, peer_wire::link::MAX_SETUP)?;
         let rail = crate::rdma::link_setup::rail_of(&theirs)?;
         let local = self.signatures.node();
         let reply = match &self.links {
@@ -1048,7 +947,7 @@ impl Transfers {
                                 setup: ours,
                                 binding: Some(crate::rdma::link_setup::binding(&theirs)),
                             }
-                            .sign(self.signatures.wire(), &peer)?,
+                            .sign(self.signatures.as_ref(), &peer)?,
                         )?,
                         Err(Error::Overloaded) => link_status(429),
                         Err(error) if recoverable(error) => link_status(503),
@@ -1469,245 +1368,401 @@ impl Transfers {
         membership: Option<std::sync::Arc<crate::topology::Membership>>,
         peer_admission: Option<std::sync::Arc<super::Permit>>,
         failure: Rc<std::cell::Cell<bool>>,
-        mut timing: Option<&'a mut super::PageTiming<'_>>,
+        timing: Option<&'a mut super::PageTiming<'_>>,
         scope: &'a RequestScope,
     ) -> Operation<'a, RelayResponse> {
         Box::pin(async move {
             let watch = CloseWatch::new(self.metrics.clone());
-            let result = async {
-                scope.check()?;
-                let (admission, codec) = &self.wire;
-                let head_size = request
-                    .authentication
-                    .original
-                    .head
-                    .headers
-                    .iter()
-                    .try_fold(0usize, |n, h| {
-                        n.checked_add(h.value.len() + h.name.len())
-                            .ok_or(Error::InvalidRequest)
-                    })?;
-                let _head_reservation = admission.reserve(
-                    None,
-                    ResourceClass::RequestContext,
-                    head_size
-                        .checked_mul(3)
-                        .ok_or(Error::InvalidRequest)?
-                        .max(1),
-                )?;
-                let mut head = encode_envelope(&request.authentication, false, 0)?;
-                let signatures = self.signatures.clone();
-                let peer = crate::peer::protocol::receiver(&request.authentication.original.head)?;
-                let observer = admission.policy().observer();
-                if let Some(timing) = timing.as_deref_mut() {
-                    timing.enable(&request.request, plan);
-                }
-                let mut connection = observer
-                    .result(
-                        Stage::PeerCheckout,
-                        scope,
-                        self.http
-                            .checkout_with_state(
-                                &endpoint,
-                                crate::http::State {
-                                    exchange: crate::http::PeerExchange::new(
-                                        peer_admission.clone(),
-                                        Some(failure.clone()),
-                                    ),
-                                    ..Default::default()
-                                },
-                                scope,
-                            )
-                            .await,
-                    )
-                    .map_err(|error| {
-                        let error = local_connect_overload(error);
-                        if error == Error::Overloaded {
-                            self.record(Event::PeerConnectLocalExhausted, 1);
-                        }
-                        error
-                    })?;
-                watch.hold();
-                connection.state_mut().exchange.admission = peer_admission.clone();
-                if let Some(timing) = timing.as_deref_mut() {
-                    timing.end(0);
-                }
-                // Connection and handshake get separate bounded idle allowances.
-                // No header byte can renew the request/head allowance.
-                scope.candidate_progress()?;
-                let mut connection = {
-                    if let Some(timing) = timing.as_deref_mut() {
-                        timing.begin();
-                    }
-                    let _permit = connection
-                        .state()
-                        .session
-                        .is_none()
-                        .then(|| admission.reserve(None, ResourceClass::ControlProgress, 1))
-                        .transpose()?;
-                    observer.result(
-                        Stage::PeerHandshake,
-                        scope,
-                        crate::peer::protocol::connect(
-                            &self.io, connection, signatures, &peer, scope,
-                        )
-                        .await,
-                    )?
-                };
-                if let Some(timing) = timing.as_deref_mut() {
-                    timing.end(1);
-                }
-                // Nothing of this exchange is on the wire yet. A grant wait that fails
-                // or is canceled before the head is sent returns the socket to the pool
-                // instead of closing it; `send_head` revokes this.
-                if connection.release_idle() {
-                    watch.release();
-                }
-                // Native response verification requires an authenticated membership lease.
-                let granting = scope.clock().now();
-                let native = if let Some(membership) = &membership {
-                    self.accept_native(&request, plan, membership, scope)
-                        .await?
-                } else {
-                    None
-                };
-                if native.is_some() {
-                    self.record_rdma_stage(Event::RdmaGrantCount, Event::RdmaGrantNs, granting);
-                }
-                // Overflow counts only page bodies this hop actually receives.
-                let overflow = self.links.clone().filter(|_| {
-                    overflow_hop(
-                        plan,
-                        membership.as_deref(),
-                        &request.request.operation,
-                        self.signatures.node(),
-                        &peer,
-                    )
-                });
-                if let TransportPlan::Rdma { rail } = plan
-                    && membership.is_some()
-                    && self
-                        .links
-                        .as_ref()
-                        .is_some_and(|links| links.ready(&peer, rail).is_none())
-                {
-                    self.ensure_link(&endpoint, &peer, rail);
-                }
-                scope.candidate_progress()?;
-                if let Some((_, accept, _, _)) = &native {
-                    attach(&mut head, accept)?;
-                }
-                if let Some(timing) = timing.as_deref_mut() {
-                    timing.begin();
-                }
-                let heading = scope.clock().now();
-                watch.hold();
-                let sent = observer.result(
-                    Stage::PeerHead,
+            let result = self
+                .exchange_steps(
+                    endpoint,
+                    request,
+                    plan,
+                    membership,
+                    peer_admission,
+                    failure,
+                    timing,
                     scope,
-                    self.io.send_head(connection, head, scope).await,
-                )?;
-                let mut received = observer.result(
-                    Stage::PeerHead,
-                    scope,
-                    self.io.receive_head(sent.connection, scope).await,
-                )?;
-                if let Some(timing) = timing.as_deref_mut() {
-                    timing.end(2);
-                }
-                if native.is_some() {
-                    self.record_rdma_stage(Event::RdmaHeadCount, Event::RdmaHeadNs, heading);
-                }
-                if peer_wire::is_overloaded(&received.value) {
-                    // The next holder shed the request before verifying it
-                    // (`racer_core::route::unverified_failure`): a relay signs its own `Overloaded`,
-                    // a requester's walk asks its helper. The answer is complete (no body) and the
-                    // holder keeps the connection open (`PeerServer` finishes the exchange), so pool it:
-                    // closing it here would park an ephemeral port in `TIME_WAIT` for every shed, and
-                    // a hot holder's sheds would run this node out of ports for that holder.
-                    let mut connection = received.connection;
-                    match connection.finish_exchange() {
-                        Ok(()) => watch.settle(&connection),
-                        // The close is a framing or IO fault, not load.
-                        Err(error) => watch.fail(error),
-                    }
-                    drop(connection);
-                    return Err(Error::Overloaded);
-                }
-                let control = detach(
-                    &mut received.value,
-                    crate::peer::protocol::chains(&received.connection)?,
-                )?;
-                let (authentication, length) = decode_envelope(
-                    received.value,
-                    true,
-                    crate::peer::protocol::chains(&received.connection)?,
-                )?;
-                if let Some(control) = control {
-                    let (binding, accept, peer, pending) = native.ok_or(Error::Unauthorized)?;
-                    let arriving = scope.clock().now();
-                    let received = self
-                        .receive_native(
-                            received.connection,
-                            authentication,
-                            binding,
-                            accept,
-                            peer,
-                            control,
-                            pending,
-                            membership.as_ref().ok_or(Error::IncompatibleMembership)?,
-                            length,
-                            scope,
-                            &watch,
-                        )
-                        .await;
-                    if received.is_ok() {
-                        self.record_rdma_stage(
-                            Event::RdmaArrivalCount,
-                            Event::RdmaArrivalNs,
-                            arriving,
-                        );
-                    }
-                    return received;
-                }
-                if let Some(timing) = timing.as_deref_mut() {
-                    timing.begin();
-                }
-                let (mut connection, body) = self
-                    .receive_http_body(
-                        received.connection,
-                        length,
-                        &request,
-                        &peer,
-                        &peer_admission,
-                        &failure,
-                        scope,
-                    )
-                    .await?;
-                scope.check()?;
-                if let Some(timing) = timing.as_deref_mut() {
-                    timing.end(3);
-                }
-                let response = observer.result(
-                    Stage::PeerDecode,
-                    scope,
-                    codec.response_body(authentication, body, scope),
-                )?;
-                validate_body_length(&response.response, length)?;
-                connection.finish_exchange()?;
-                watch.settle(&connection);
-                record_overflow(
-                    overflow.as_deref(),
-                    delivers_page_body(&response.response, length),
-                );
-                Ok(RelayResponse::Complete(response))
-            }
-            .await;
+                    &watch,
+                )
+                .await;
             if let Err(error) = &result {
                 watch.fail(*error);
             }
             result
         })
+    }
+
+    /// Drive one exchange through checkout, handshake, optional native grant,
+    /// head exchange, and response receipt.
+    #[allow(clippy::too_many_arguments)] // Keep transport, security, and timing inputs explicit.
+    async fn exchange_steps<'a>(
+        &'a self,
+        endpoint: crate::http::Endpoint,
+        request: SignedRequest,
+        plan: TransportPlan,
+        membership: Option<std::sync::Arc<crate::topology::Membership>>,
+        peer_admission: Option<std::sync::Arc<super::Permit>>,
+        failure: Rc<std::cell::Cell<bool>>,
+        mut timing: Option<&'a mut super::PageTiming<'_>>,
+        scope: &'a RequestScope,
+        watch: &CloseWatch,
+    ) -> Result<RelayResponse> {
+        scope.check()?;
+        let (admission, codec) = &self.wire;
+        let _head_reservation = self.reserve_request_head(admission, &request)?;
+        let mut head = encode_envelope(&request.authentication, false, 0)?;
+        let peer = peer_wire::receiver(&request.authentication.original.head)?;
+        // Connection and handshake get separate bounded idle allowances.
+        // No header byte can renew the request/head allowance.
+        let mut connection = self
+            .checkout_exchange(
+                &endpoint,
+                &request,
+                plan,
+                &peer_admission,
+                &failure,
+                scope,
+                timing.as_deref_mut(),
+                watch,
+            )
+            .await?;
+        scope.candidate_progress()?;
+        connection = self
+            .connect_exchange(connection, &peer, scope, timing.as_deref_mut(), watch)
+            .await?;
+        // Native response verification requires an authenticated membership lease.
+        let native = self
+            .grant_native(&request, plan, membership.as_deref(), scope)
+            .await?;
+        let overflow = self.prepare_response_link(
+            &endpoint,
+            plan,
+            membership.as_deref(),
+            &request.request.operation,
+            &peer,
+        );
+        scope.candidate_progress()?;
+        if let Some((_, accept, _, _)) = &native {
+            attach(&mut head, accept)?;
+        }
+        let (mut received, connection) = self
+            .exchange_heads(
+                connection,
+                head,
+                native.is_some(),
+                scope,
+                timing.as_deref_mut(),
+                watch,
+            )
+            .await?;
+        if peer_wire::is_overloaded(&received) {
+            // The next holder shed the request before verifying it
+            // (`racer_core::route::unverified_failure`): a relay signs its own `Overloaded`,
+            // a requester's walk asks its helper. The answer is complete (no body) and the
+            // holder keeps the connection open (`PeerServer` finishes the exchange), so pool it:
+            // closing it here would park an ephemeral port in `TIME_WAIT` for every shed, and
+            // a hot holder's sheds would run this node out of ports for that holder.
+            return Err(Self::overloaded(connection, watch));
+        }
+        let control = detach(&mut received, crate::peer::protocol::chains(&connection)?)?;
+        let (authentication, length) =
+            decode_envelope(received, true, crate::peer::protocol::chains(&connection)?)?;
+        if let Some(control) = control {
+            let (binding, accept, peer, pending) = native.ok_or(Error::Unauthorized)?;
+            let arriving = scope.clock().now();
+            let received = self
+                .receive_native(
+                    connection,
+                    authentication,
+                    binding,
+                    accept,
+                    peer,
+                    control,
+                    pending,
+                    membership.as_ref().ok_or(Error::IncompatibleMembership)?,
+                    length,
+                    scope,
+                    watch,
+                )
+                .await;
+            if received.is_ok() {
+                self.record_rdma_stage(Event::RdmaArrivalCount, Event::RdmaArrivalNs, arriving);
+            }
+            return received;
+        }
+        self.receive_http_response(
+            connection,
+            authentication,
+            length,
+            &request,
+            &peer,
+            &peer_admission,
+            &failure,
+            overflow,
+            codec,
+            scope,
+            timing,
+            watch,
+        )
+        .await
+    }
+
+    /// Reserve the request head's decode budget before allocating its fields.
+    fn reserve_request_head(
+        &self,
+        admission: &flow_control::Quotas<AdmissionPolicy>,
+        request: &SignedRequest,
+    ) -> Result<flow_control::Charge<AdmissionPolicy>> {
+        let head_size = request
+            .authentication
+            .original
+            .head
+            .headers
+            .iter()
+            .try_fold(0usize, |n, h| {
+                n.checked_add(h.value.len() + h.name.len())
+                    .ok_or(Error::InvalidRequest)
+            })?;
+        Ok(admission.reserve(
+            None,
+            ResourceClass::RequestContext,
+            head_size
+                .checked_mul(3)
+                .ok_or(Error::InvalidRequest)?
+                .max(1),
+        )?)
+    }
+
+    /// Check out the exclusive socket for this exchange and start its close watch.
+    #[allow(clippy::too_many_arguments)] // Transport, admission, timing, and cancellation are distinct.
+    async fn checkout_exchange<'a>(
+        &'a self,
+        endpoint: &crate::http::Endpoint,
+        request: &SignedRequest,
+        plan: TransportPlan,
+        peer_admission: &Option<std::sync::Arc<super::Permit>>,
+        failure: &Rc<std::cell::Cell<bool>>,
+        scope: &'a RequestScope,
+        mut timing: Option<&mut super::PageTiming<'_>>,
+        watch: &CloseWatch,
+    ) -> Result<ConnectionLease> {
+        let (admission, _) = &self.wire;
+        let observer = admission.policy().observer();
+        if let Some(timing) = timing.as_deref_mut() {
+            timing.enable(&request.request, plan);
+        }
+        let mut connection = observer
+            .result(
+                Stage::PeerCheckout,
+                scope,
+                self.http
+                    .checkout_with_state(
+                        endpoint,
+                        crate::http::State {
+                            exchange: crate::http::PeerExchange::new(
+                                peer_admission.clone(),
+                                Some(failure.clone()),
+                            ),
+                            ..Default::default()
+                        },
+                        scope,
+                    )
+                    .await,
+            )
+            .map_err(|error| {
+                let error = local_connect_overload(error);
+                if error == Error::Overloaded {
+                    self.record(Event::PeerConnectLocalExhausted, 1);
+                }
+                error
+            })?;
+        watch.hold();
+        connection.state_mut().exchange.admission = peer_admission.clone();
+        if let Some(timing) = timing {
+            timing.end(0);
+        }
+        Ok(connection)
+    }
+
+    /// Complete the authenticated session handshake, then release the socket's
+    /// pre-send idle claim so a failed grant wait can pool it again.
+    async fn connect_exchange<'a>(
+        &'a self,
+        connection: ConnectionLease,
+        peer: &NodeId,
+        scope: &'a RequestScope,
+        mut timing: Option<&mut super::PageTiming<'_>>,
+        watch: &CloseWatch,
+    ) -> Result<ConnectionLease> {
+        let (admission, _) = &self.wire;
+        let observer = admission.policy().observer();
+        if let Some(timing) = timing.as_deref_mut() {
+            timing.begin();
+        }
+        let _permit = connection
+            .state()
+            .session
+            .is_none()
+            .then(|| admission.reserve(None, ResourceClass::ControlProgress, 1))
+            .transpose()?;
+        let mut connection = observer.result(
+            Stage::PeerHandshake,
+            scope,
+            peer_wire::connect(&self.io, connection, self.signatures.clone(), peer, scope).await,
+        )?;
+        if let Some(timing) = timing {
+            timing.end(1);
+        }
+        // Nothing of this exchange is on the wire yet. A grant wait that fails
+        // or is canceled before the head is sent returns the socket to the pool
+        // instead of closing it; `send_head` revokes this.
+        if connection.release_idle() {
+            watch.release();
+        }
+        Ok(connection)
+    }
+
+    /// Obtain the receiver's native grant when the plan and membership allow it.
+    async fn grant_native(
+        &self,
+        request: &SignedRequest,
+        plan: TransportPlan,
+        membership: Option<&crate::topology::Membership>,
+        scope: &RequestScope,
+    ) -> Result<Option<(Binding, SignedHead, NodeId, PendingReceive)>> {
+        let granting = scope.clock().now();
+        let native = match membership {
+            Some(membership) => self.accept_native(request, plan, membership, scope).await?,
+            None => None,
+        };
+        if native.is_some() {
+            self.record_rdma_stage(Event::RdmaGrantCount, Event::RdmaGrantNs, granting);
+        }
+        Ok(native)
+    }
+
+    /// Track an overflow edge and make sure the planned RDMA link exists.
+    fn prepare_response_link(
+        &self,
+        endpoint: &crate::http::Endpoint,
+        plan: TransportPlan,
+        membership: Option<&crate::topology::Membership>,
+        operation: &super::protocol::Operation,
+        peer: &NodeId,
+    ) -> Option<Rc<crate::rdma::Links>> {
+        // Overflow counts only page bodies this hop actually receives.
+        let overflow = self
+            .links
+            .clone()
+            .filter(|_| overflow_hop(plan, membership, operation, self.signatures.node(), peer));
+        if let TransportPlan::Rdma { rail } = plan
+            && membership.is_some()
+            && self
+                .links
+                .as_ref()
+                .is_some_and(|links| links.ready(peer, rail).is_none())
+        {
+            self.ensure_link(endpoint, peer, rail);
+        }
+        overflow
+    }
+
+    /// Send the signed request head and read the peer's response head.
+    async fn exchange_heads<'a>(
+        &'a self,
+        connection: ConnectionLease,
+        head: MessageHead,
+        native: bool,
+        scope: &'a RequestScope,
+        mut timing: Option<&mut super::PageTiming<'_>>,
+        watch: &CloseWatch,
+    ) -> Result<(MessageHead, ConnectionLease)> {
+        if let Some(timing) = timing.as_deref_mut() {
+            timing.begin();
+        }
+        let heading = scope.clock().now();
+        watch.hold();
+        let observer = self.wire.0.policy().observer();
+        let sent = observer.result(
+            Stage::PeerHead,
+            scope,
+            self.io.send_head(connection, head, scope).await,
+        )?;
+        let received = observer.result(
+            Stage::PeerHead,
+            scope,
+            self.io.receive_head(sent.connection, scope).await,
+        )?;
+        if let Some(timing) = timing {
+            timing.end(2);
+        }
+        if native {
+            self.record_rdma_stage(Event::RdmaHeadCount, Event::RdmaHeadNs, heading);
+        }
+        Ok((received.value, received.connection))
+    }
+
+    /// Finish a pooled connection after a peer's signed overload refusal.
+    fn overloaded(mut connection: ConnectionLease, watch: &CloseWatch) -> Error {
+        match connection.finish_exchange() {
+            Ok(()) => watch.settle(&connection),
+            // The close is a framing or IO fault, not load.
+            Err(error) => watch.fail(error),
+        }
+        drop(connection);
+        Error::Overloaded
+    }
+
+    /// Receive an authenticated HTTP response body and decode its outcome.
+    #[allow(clippy::too_many_arguments)] // Preserve connection and resource ownership at the boundary.
+    async fn receive_http_response<'a>(
+        &'a self,
+        connection: ConnectionLease,
+        authentication: ForwardedHead,
+        length: usize,
+        request: &SignedRequest,
+        peer: &NodeId,
+        peer_admission: &Option<std::sync::Arc<super::Permit>>,
+        failure: &Rc<std::cell::Cell<bool>>,
+        overflow: Option<Rc<crate::rdma::Links>>,
+        codec: &SecurityCodec,
+        scope: &'a RequestScope,
+        mut timing: Option<&'a mut super::PageTiming<'_>>,
+        watch: &CloseWatch,
+    ) -> Result<RelayResponse> {
+        if let Some(timing) = timing.as_deref_mut() {
+            timing.begin();
+        }
+        let (mut connection, body) = self
+            .receive_http_body(
+                connection,
+                length,
+                request,
+                peer,
+                peer_admission,
+                failure,
+                scope,
+            )
+            .await?;
+        scope.check()?;
+        if let Some(timing) = timing {
+            timing.end(3);
+        }
+        let observer = self.wire.0.policy().observer();
+        let response = observer.result(
+            Stage::PeerDecode,
+            scope,
+            codec.response_body(authentication, body, scope),
+        )?;
+        validate_body_length(&response.response, length)?;
+        connection.finish_exchange()?;
+        watch.settle(&connection);
+        record_overflow(
+            overflow.as_deref(),
+            delivers_page_body(&response.response, length),
+        );
+        Ok(RelayResponse::Complete(response))
     }
 
     /// Receive an authenticated HTTP body with its admission and reclaim policy.
@@ -2257,7 +2312,7 @@ mod tests {
             let b = crate::http::from_accepted(b.into(), &admission).unwrap();
             let (client_result, serve_result) = {
                 let client = async {
-                    let a = p::connect(
+                    let a = peer_wire::connect(
                         &initiator.io,
                         a,
                         signers[case.initiator].clone(),
@@ -2278,7 +2333,8 @@ mod tests {
                     .map(drop)
                 };
                 let serve = async {
-                    let b = p::accept(&server.io, b, signers[responder].clone(), &scope).await?;
+                    let b = peer_wire::accept(&server.io, b, signers[responder].clone(), &scope)
+                        .await?;
                     let received = server.io.receive_head(b, &scope).await?;
                     let (auth, length) = decode_envelope(
                         received.value,
@@ -2729,7 +2785,7 @@ mod tests {
             let binding = Binding {
                 request: [4; 32],
                 response: [0; 32],
-                transfer: TransferId([6; 16]),
+                transfer: [6; 16],
                 membership: 1,
                 deadline: p::encode_deadline(scope.clock(), scope.deadline).unwrap(),
                 rail: RailId(7),
@@ -2740,7 +2796,12 @@ mod tests {
             let links = receiver.links.as_ref().unwrap();
             let pending = crate::rdma::links::tests::drive(&mut w.a.owner, &mut w.b.owner, async {
                 links
-                    .grant(signers[2].node(), RailId(7), binding.transfer, &scope)
+                    .grant(
+                        signers[2].node(),
+                        RailId(7),
+                        TransferId(binding.transfer),
+                        &scope,
+                    )
                     .await
             })
             .unwrap();
@@ -2754,7 +2815,7 @@ mod tests {
                     vec![extension(GRANT_HEADER, pending.header_value())],
                 )
                 .unwrap();
-            let accept_wire = p::encode_signed(&accept).unwrap();
+            let accept_wire = peer_wire::encode_signed(&accept).unwrap();
             if case.sender_down {
                 let links = sender.links.as_ref().unwrap();
                 let (epoch, _) = links.ready(signers[0].node(), RailId(7)).unwrap();
@@ -2780,7 +2841,7 @@ mod tests {
             let b = crate::http::from_accepted(b.into(), &admission).unwrap();
             let (result, sent) = {
                 let receive = async {
-                    let a = p::connect(
+                    let a = peer_wire::connect(
                         &receiver.io,
                         a,
                         signers[0].clone(),
@@ -2795,7 +2856,7 @@ mod tests {
                         },
                         headers: vec![extension("content-length", b"0".to_vec())],
                     };
-                    attach(&mut initial, &p::decode_signed(&accept_wire)?)?;
+                    attach(&mut initial, &peer_wire::decode_signed(&accept_wire)?)?;
                     watch.hold();
                     let sent = receiver.io.send_head(a, initial, &scope).await?;
                     let mut received = receiver.io.receive_head(sent.connection, &scope).await?;
@@ -2827,7 +2888,7 @@ mod tests {
                             received.connection,
                             auth,
                             binding.clone(),
-                            p::decode_signed(&accept_wire)?,
+                            peer_wire::decode_signed(&accept_wire)?,
                             signers[2].node().clone(),
                             control,
                             pending,
@@ -2839,13 +2900,14 @@ mod tests {
                         .await
                 };
                 let send = async {
-                    let b = p::accept(&sender.io, b, signers[2].clone(), &scope).await?;
+                    let b = peer_wire::accept(&sender.io, b, signers[2].clone(), &scope).await?;
                     let mut received = sender.io.receive_head(b, &scope).await?;
                     let control = detach(
                         &mut received.value,
                         crate::peer::protocol::chains(&received.connection)?,
                     )?
                     .ok_or(Error::Unauthorized)?;
+                    scope.check()?;
                     let (verified, _) = binding.verify(
                         &signers[2],
                         signers[0].node(),
@@ -2853,12 +2915,11 @@ mod tests {
                         &[Phase::Accept],
                         &[0; 32],
                         0,
-                        &scope,
                     )?;
                     let grant = AuthenticatedGrant::from_verified(
                         &verified,
                         binding.rail,
-                        binding.transfer,
+                        TransferId(binding.transfer),
                     )?;
                     let (mut conn, sent) = sender
                         .send_native(
@@ -3281,7 +3342,7 @@ mod tests {
             let binding = Binding {
                 request: [4; 32],
                 response: [5; 32],
-                transfer: TransferId([6; 16]),
+                transfer: [6; 16],
                 membership: 1,
                 deadline: p::encode_deadline(scope.clock(), scope.deadline).unwrap(),
                 rail: RailId(7),
@@ -3311,14 +3372,15 @@ mod tests {
                 let pending = drive(
                     &mut w.a.owner,
                     &mut w.b.owner,
-                    w.a.links.grant(&b, RailId(7), binding.transfer, &scope),
+                    w.a.links
+                        .grant(&b, RailId(7), TransferId(binding.transfer), &scope),
                 )
                 .unwrap();
                 let value = crate::rdma::links::completion_value(
                     pending.link(),
                     pending.tag(),
                     35,
-                    binding.transfer,
+                    TransferId(binding.transfer),
                 );
                 let complete = binding
                     .sign(
@@ -3335,19 +3397,12 @@ mod tests {
                         )],
                     )
                     .unwrap();
+                scope.check().unwrap();
                 let (verified, _) = binding
-                    .verify(
-                        &signers[0],
-                        &b,
-                        complete,
-                        &[Phase::Complete],
-                        &[9; 32],
-                        0,
-                        &scope,
-                    )
+                    .verify(&signers[0], &b, complete, &[Phase::Complete], &[9; 32], 0)
                     .unwrap();
                 if !reclaimed {
-                    release_grant(&mut w, &a, &pending, binding.transfer, &scope);
+                    release_grant(&mut w, &a, &pending, TransferId(binding.transfer), &scope);
                     let result = drive(
                         &mut w.a.owner,
                         &mut w.b.owner,
@@ -3399,7 +3454,7 @@ mod tests {
             let binding = Binding {
                 request: [4; 32],
                 response: [5; 32],
-                transfer: TransferId([6; 16]),
+                transfer: [6; 16],
                 membership: 1,
                 deadline: p::encode_deadline(scope.clock(), scope.deadline).unwrap(),
                 rail: RailId(7),
@@ -3410,10 +3465,11 @@ mod tests {
                 let pending = drive(
                     &mut w.a.owner,
                     &mut w.b.owner,
-                    w.a.links.grant(&b, RailId(7), binding.transfer, &scope),
+                    w.a.links
+                        .grant(&b, RailId(7), TransferId(binding.transfer), &scope),
                 )
                 .unwrap();
-                let mut transfer = binding.transfer;
+                let mut transfer = TransferId(binding.transfer);
                 let (mut link, mut tag, mut length) = (pending.link(), pending.tag(), 35);
                 match mutation {
                     0 => link ^= 1,
@@ -3438,19 +3494,12 @@ mod tests {
                         )],
                     )
                     .unwrap();
+                scope.check().unwrap();
                 let (verified, _) = binding
-                    .verify(
-                        &signers[0],
-                        &b,
-                        complete,
-                        &[Phase::Complete],
-                        &[9; 32],
-                        0,
-                        &scope,
-                    )
+                    .verify(&signers[0], &b, complete, &[Phase::Complete], &[9; 32], 0)
                     .unwrap();
                 if mutation < 4 {
-                    release_grant(&mut w, &a, &pending, binding.transfer, &scope);
+                    release_grant(&mut w, &a, &pending, TransferId(binding.transfer), &scope);
                     let result = drive(
                         &mut w.a.owner,
                         &mut w.b.owner,
@@ -3782,14 +3831,15 @@ mod tests {
             Binding {
                 request: [1; 32],
                 response: [2; 32],
-                transfer: TransferId([3; 16]),
+                transfer: [3; 16],
                 membership: 1,
                 deadline: p::encode_deadline(scope.clock(), scope.deadline).unwrap(),
                 rail: RailId(7),
             }
         }
         fn copy(control: &SignedHead) -> SignedHead {
-            let mut copy = p::decode_signed(&p::encode_signed(control).unwrap()).unwrap();
+            let mut copy =
+                peer_wire::decode_signed(&peer_wire::encode_signed(control).unwrap()).unwrap();
             peer_wire::resolve(&mut copy, &peer_wire::test_util::AnyChain).unwrap();
             copy
         }
@@ -3817,10 +3867,10 @@ mod tests {
                 let control =
                     unframe(admitted, phase.response(), &peer_wire::test_util::AnyChain).unwrap();
                 let mut wrong = original.clone();
-                wrong.transfer.0[0] ^= 1;
+                wrong.transfer[0] ^= 1;
                 assert!(
                     wrong
-                        .verify(&b, a.node(), copy(&control), &[phase], &[9; 32], 0, &scope)
+                        .verify(&b, a.node(), copy(&control), &[phase], &[9; 32], 0)
                         .is_err()
                 );
                 assert!(
@@ -3836,12 +3886,11 @@ mod tests {
                             }],
                             &[9; 32],
                             0,
-                            &scope
                         )
                         .is_err()
                 );
                 original
-                    .verify(&b, a.node(), control, &[phase], &[9; 32], 0, &scope)
+                    .verify(&b, a.node(), control, &[phase], &[9; 32], 0)
                     .unwrap();
             }
         }
@@ -3868,7 +3917,7 @@ mod tests {
                 match mutation {
                     0 => expected.request[0] ^= 1,
                     1 => expected.response[0] ^= 1,
-                    2 => expected.transfer.0[0] ^= 1,
+                    2 => expected.transfer[0] ^= 1,
                     3 => expected.membership += 1,
                     4 => expected.deadline += 1,
                     5 => expected.rail.0 += 1,
@@ -3887,7 +3936,7 @@ mod tests {
                 };
                 assert!(
                     expected
-                        .verify(&nodes[1], peer, signed(), &[phase], &previous, 0, &scope)
+                        .verify(&nodes[1], peer, signed(), &[phase], &previous, 0)
                         .is_err()
                 );
             }
@@ -3905,7 +3954,6 @@ mod tests {
                         &[Phase::Finish],
                         &[9; 32],
                         0,
-                        &scope
                     )
                     .is_err()
             );
@@ -3920,7 +3968,6 @@ mod tests {
                         &[Phase::Finish],
                         &[9; 32],
                         0,
-                        &scope,
                     )
                     .unwrap();
             }

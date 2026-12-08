@@ -1823,8 +1823,7 @@ mod tests {
             wire
         );
         assert_eq!(
-            crate::peer::protocol::decode_deadline(&env.ctx.clock, wire)
-                .unwrap()
+            racer_io::deadline::Deadline(peer_wire::decode_deadline(&env.ctx.clock, wire).unwrap())
                 .0,
             scope.deadline.0
         );

@@ -53,7 +53,7 @@ pub mod test_util {
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use http1::{Header, MessageHead, StartLine};
-use racer_crypto::identity::{Certificates, Keyring, VerifiedPeer};
+use racer_crypto::identity::{CertificateVerifier, Certificates, Keyring, VerifiedPeer};
 use racer_wire::control::NodeId;
 use sha2::{Digest, Sha256};
 use std::{
@@ -211,6 +211,12 @@ impl Signatures {
     /// Worker clock and entropy used by this signer and its sessions.
     pub fn ctx(&self) -> &racer_io::WorkerCtx {
         &self.ctx
+    }
+
+    /// Clone the owned keyring and share the bounded certificate cache for
+    /// verification on a crypto helper thread.
+    pub fn for_offload(&self) -> (Keyring, CertificateVerifier) {
+        ((*self.keys).clone(), self.certificates.for_offload())
     }
 
     /// Return the local authenticated node identity.

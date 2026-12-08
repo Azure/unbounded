@@ -15,12 +15,12 @@ use crate::peer::protocol::PeerRequest;
 use crate::peer::protocol::PeerResponse;
 use crate::peer::protocol::SecurityCodec;
 use crate::peer::protocol::Signatures;
-use crate::peer::protocol::decode_envelope;
-use crate::peer::protocol::encode_envelope;
 use crate::runtime::RequestScope;
 use crate::security::EncryptedAuthorization;
 use crate::security::PeerOriginContext;
 use crate::topology::RouteBudget;
+use peer_wire::decode_envelope;
+use peer_wire::encode_envelope;
 use racer_crypto::identity::Certificates;
 use racer_crypto::identity::Keyring;
 use racer_io::deadline::Deadline;
@@ -246,9 +246,7 @@ mod body_progress {
                     .accept(Rc::new(listener.into()), &server_scope)
                     .await?;
                 let conn = crate::http::from_accepted(fd, &admission)?;
-                let conn =
-                    crate::peer::protocol::accept(&io, conn, signers[2].clone(), &server_scope)
-                        .await?;
+                let conn = peer_wire::accept(&io, conn, signers[2].clone(), &server_scope).await?;
                 let received = io.receive_head(conn, &server_scope).await?;
                 let (head, _) = decode_envelope(
                     received.value,
@@ -839,7 +837,7 @@ mod destination_disconnect {
             let head = encode_envelope(&signed.authentication, false, 0).unwrap();
             let client = drive(&reactor, async {
                 let sending = async {
-                    let client = crate::peer::protocol::connect(
+                    let client = peer_wire::connect(
                         &io,
                         client,
                         signers[0].clone(),
@@ -1231,13 +1229,8 @@ mod encrypted_http {
                         accepts.set(accepts.get() + 1);
                         let fd = reactor.accept(listener.clone(), &scope).await?;
                         let conn = crate::http::from_accepted(fd, &admissions[1])?;
-                        crate::peer::protocol::accept(
-                            &ios[1],
-                            conn,
-                            identities[1].signatures.clone(),
-                            &scope,
-                        )
-                        .await?
+                        peer_wire::accept(&ios[1], conn, identities[1].signatures.clone(), &scope)
+                            .await?
                     }
                 };
                 let received = ios[1].receive_head(conn, &scope).await?;
@@ -1418,10 +1411,7 @@ mod requester_safety {
     //! Real socket exchange with the adaptive controller attached to routing/requester.
     use crate::peer::AdaptivePeers;
     use crate::peer::Outcome;
-    use crate::peer::protocol as connection;
     use crate::peer::protocol::PeerResponse;
-    use crate::peer::protocol::decode_envelope;
-    use crate::peer::protocol::encode_envelope;
     use crate::peer::transport::RelayResponse;
     use crate::peer::*;
     use crate::telemetry::Event;
@@ -1430,6 +1420,9 @@ mod requester_safety {
     use crate::topology::LinkHealth;
     use crate::topology::Member;
     use crate::topology::Membership;
+    use peer_wire as connection;
+    use peer_wire::decode_envelope;
+    use peer_wire::encode_envelope;
     use racer_wire::control::MembershipVersion;
     use std::sync::Arc;
     use std::task::Context;
@@ -1929,7 +1922,7 @@ mod timing {
             let fd = reactor.accept(Rc::new(listener.into()), &scope).await?;
             let connection = crate::http::from_accepted(fd, &admission)?;
             let mut connection =
-                crate::peer::protocol::accept(&io, connection, signers[2].clone(), &scope).await?;
+                peer_wire::accept(&io, connection, signers[2].clone(), &scope).await?;
             let auth = Forwarding::new(signers[2].clone());
             for attempt in 0..3 {
                 let received = io.receive_head(connection, &scope).await?;

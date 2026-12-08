@@ -459,14 +459,8 @@ fn incoming_header_timeout_closes_silent_partial_and_idle_keepalive_peers() {
                 crate::http::from_accepted(peer.try_clone().unwrap().into(), &admission).unwrap();
             let (client, accepted) = drive(&reactor, async {
                 futures::try_join!(
-                    crate::peer::protocol::connect(
-                        &io,
-                        client,
-                        signers[0].clone(),
-                        signers[2].node(),
-                        &scope
-                    ),
-                    crate::peer::protocol::accept(&io, connection, signers[2].clone(), &scope)
+                    peer_wire::connect(&io, client, signers[0].clone(), signers[2].node(), &scope),
+                    peer_wire::accept(&io, connection, signers[2].clone(), &scope)
                 )
             })
             .unwrap();
@@ -668,7 +662,7 @@ fn real_http_ciphertext_fragmentation_pool_reuse_and_truncation() {
             .accept(Rc::new(racer_io::ring::Descriptor::from(listener)), &scope)
             .await?;
         let conn = crate::http::from_accepted(fd, &admission)?;
-        let mut conn = crate::peer::protocol::accept(&io, conn, signers[2].clone(), &scope).await?;
+        let mut conn = peer_wire::accept(&io, conn, signers[2].clone(), &scope).await?;
         for attempt in 0..3 {
             let mut received = io.receive_head(conn, &scope).await?;
             assert!(
@@ -836,8 +830,8 @@ mod established_sessions {
     use crate::http::ConnectionLease;
     use crate::http::HttpIo;
     use crate::peer::protocol as p;
-    use crate::peer::protocol as connection;
     use crate::runtime::Reactor;
+    use peer_wire as connection;
 
     use crate::topology::Member;
     use crate::topology::Membership;
@@ -1100,7 +1094,9 @@ mod established_sessions {
                             | "racer-timestamp"
                     )
                 });
-                head = f.signers[0].sign_fields(head).unwrap().head;
+                head = peer_wire::test_util::sign_fields(&f.signers[0], head)
+                    .unwrap()
+                    .head;
             } else {
                 let signature = &mut head
                     .headers
