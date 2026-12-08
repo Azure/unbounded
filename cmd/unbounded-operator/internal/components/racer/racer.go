@@ -37,12 +37,13 @@ const WebhookConfiguration = "racer-object-sidecar-injector"
 func ObjectImage(cfg component.Config) string { return cfg.Image(objectImageName) }
 
 const (
-	name                = "racer"
-	pendingRequeue      = 5 * time.Second
-	reasonMigrating     = "MigratingController"
-	reasonGuards        = "AdmissionGuardUnavailable"
-	reasonInitializing  = "Initializing"
-	reasonOriginInvalid = "OriginInvalid"
+	name                  = "racer"
+	pendingRequeue        = 5 * time.Second
+	reasonMigrating       = "MigratingController"
+	reasonGuards          = "AdmissionGuardUnavailable"
+	reasonInitializing    = "Initializing"
+	reasonOriginInvalid   = "OriginInvalid"
+	reasonMissingTenantID = "MissingTenantID"
 )
 
 // Component owns the Racer dataplane workloads and their inputs.
@@ -260,7 +261,7 @@ func planInstallResult(ctx context.Context, env *component.Env, plan *component.
 	}
 
 	if len(invalid) != 0 {
-		return plan, component.NotReadyAfter(reasonOriginInvalid, withWarning("Racer origins invalid for ClusterCache "+strings.Join(invalid, "; ")), time.Minute), nil
+		return plan, invalidOriginsResult(invalid, withWarning), nil
 	}
 
 	oversized, err := oversizedPools(ctx, env)
@@ -286,6 +287,25 @@ func planInstallResult(ctx context.Context, env *component.Env, plan *component.
 	}
 
 	return plan, component.ReconciledAfter(withWarning("Racer dataplane installation reconciled"), time.Hour), nil
+}
+
+// invalidOriginsResult reports every unservable cache. A cache that only
+// lacks tenantID gets its own reason; any other origin error uses the
+// general origin reason. The returned plan still carries the dataplane
+// operations, so valid caches keep converging.
+func invalidOriginsResult(invalid []invalidOrigin, withWarning func(string) string) component.Result {
+	reason := reasonMissingTenantID
+	details := make([]string, 0, len(invalid))
+
+	for _, inv := range invalid {
+		if inv.reason != reasonMissingTenantID {
+			reason = reasonOriginInvalid
+		}
+
+		details = append(details, inv.String())
+	}
+
+	return component.NotReadyAfter(reason, withWarning("Racer origins invalid for ClusterCache "+strings.Join(details, "; ")), time.Minute)
 }
 
 func (Component) SetupWatches(b *builder.Builder, env *component.Env) {

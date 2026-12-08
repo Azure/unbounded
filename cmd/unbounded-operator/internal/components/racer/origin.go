@@ -35,6 +35,20 @@ const (
 	nativeOriginAnnotation = "unbounded-cloud.io/racer-native-origin"
 )
 
+var errMissingTenantID = errors.New("spec.origin.azure.credential.workloadIdentity.tenantID is required")
+
+// invalidOrigin names one cache whose origin cannot be served, with the
+// condition reason the operator reports for it.
+type invalidOrigin struct {
+	name   string
+	reason string
+	err    error
+}
+
+func (e invalidOrigin) String() string {
+	return fmt.Sprintf("%s (%v)", e.name, e.err)
+}
+
 // validateOrigin re-checks the CRD rules for spec.origin so a cache that
 // bypassed admission is reported instead of being silently served.
 func validateOrigin(cache *racerv1.ClusterCache) error {
@@ -53,6 +67,8 @@ func validateOrigin(cache *racerv1.ClusterCache) error {
 			return errors.New("spec.origin.azure.credential must set exactly one of default or workloadIdentity")
 		case c.WorkloadIdentity != nil && c.WorkloadIdentity.ClientID == "":
 			return errors.New("spec.origin.azure.credential.workloadIdentity.clientID is required")
+		case c.WorkloadIdentity != nil && c.WorkloadIdentity.TenantID == "":
+			return errMissingTenantID
 		case c.Default != nil && c.Default.SecretRef != nil:
 			return errors.New("spec.origin.azure.credential.default.secretRef is no longer supported; use clientID or workloadIdentity")
 		}
@@ -84,7 +100,7 @@ func validateOrigin(cache *racerv1.ClusterCache) error {
 // earlier operator versions. Until the dataplane has rolled out its
 // native-origin revision, the leftovers are kept, because nodes still on the
 // old dataplane read through their origin sockets; waiting is then true.
-func planOrigins(ctx context.Context, env *component.Env, plan *component.Plan) (invalid []string, waiting bool, err error) {
+func planOrigins(ctx context.Context, env *component.Env, plan *component.Plan) (invalid []invalidOrigin, waiting bool, err error) {
 	caches := &racerv1.ClusterCacheList{}
 	if err := env.LiveReader().List(ctx, caches); err != nil {
 		return nil, false, err
@@ -99,7 +115,12 @@ func planOrigins(ctx context.Context, env *component.Env, plan *component.Plan) 
 		}
 
 		if err := validateOrigin(cache); err != nil {
-			invalid = append(invalid, fmt.Sprintf("%s (%v)", cache.Name, err))
+			reason := reasonOriginInvalid
+			if errors.Is(err, errMissingTenantID) {
+				reason = reasonMissingTenantID
+			}
+
+			invalid = append(invalid, invalidOrigin{name: cache.Name, reason: reason, err: err})
 		}
 	}
 
