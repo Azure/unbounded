@@ -164,8 +164,8 @@ compatibility with v1.
     of metadata, 8 KiB plus a tag of sealed authorization, and 256 prefetch
     pages, is over 22 KiB.
   - `MAX_ENVELOPE_HEAD` covers one proof, the two chains one message can
-    attach, and 16 KiB of outer fields: about 103 KiB. Peer wire version 4
-    carries direct exchanges only, so an envelope has no hop proofs.
+    attach, and 16 KiB of outer fields: about 103 KiB. Peer wire versions 4
+    and later carry direct exchanges only, so an envelope has no hop proofs.
   - `MIN_REQUEST_CONTEXT_BYTES` is eight times `MAX_ENVELOPE_HEAD`.
 - The crypto layer still caches chain validation, keyed by fingerprint. That
   cache is only an optimization. The session cache is the authority for

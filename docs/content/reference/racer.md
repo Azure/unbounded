@@ -1200,7 +1200,7 @@ the owned job rather than detaching it, so cleanup may wait beyond the request
 deadline: the join has no independent timeout. Bounded input and job count are
 not a hard wall-clock shutdown guarantee.
 
-Peer exchanges use peer wire version 4, which carries direct exchanges only.
+Peer exchanges use peer wire version 5, which carries direct, fixed-page exchanges only.
 Dataplanes do not negotiate the version and refuse other versions, so mixed
 versions cannot exchange pages. **When upgrading, quiesce traffic until all
 dataplanes run the same version.**

@@ -162,7 +162,8 @@ Prefetch (`designs/racer-prefetch.md`) follows the cache's pool, like reads:
 
 ## Peer wire
 
-Peer wire version 4 carries direct exchanges only. The signed request names the destination,
+Peer wire version 4 carried direct exchanges only; version 5 also dropped provider selections
+and copy offers. The signed request names the destination,
 request and attempt IDs, membership version, origin-attempt ceiling, and deadline; it no longer
 carries `racer-route-visited` or `racer-route-links`. An envelope carries one proof and no
 `racer-hop-N` fields, and a response names the two-node path from requester to responder.
@@ -170,4 +171,4 @@ carries `racer-route-visited` or `racer-route-links`. An envelope carries one pr
 ## Rollout
 
 Cold cutover. Stop every Racer pod, roll out the new image, then start. Mixed versions reject
-each other's requests (peer wire version 4).
+each other's requests (peer wire version 4, now 5).

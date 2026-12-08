@@ -536,9 +536,10 @@ pub fn signed_digest(head: &SignedHead) -> Result<[u8; 32]> {
     Ok(hash.finalize().into())
 }
 
-/// Current framing version. Version 4 carries direct exchanges only: no
-/// route budget fields and no forwarding proofs.
-pub const VERSION: &str = "4";
+/// Current framing version. Version 5 carries direct, fixed-page exchanges
+/// only: no route budget fields, no forwarding proofs, no provider selections
+/// (`subscribe`/`selected`) and no copy offers.
+pub const VERSION: &str = "5";
 /// Current exchange target.
 pub const REQUEST_TARGET: &str = "/racer/peer/v1/exchange";
 /// Nodes on an exchange path: the requester and the responder.
