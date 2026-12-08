@@ -891,7 +891,20 @@ pub(crate) mod security {
         keys[0].key.cache = CacheId(cache.into());
         keys
     }
-    pub(crate) use crate::app::dst::clone_head;
+    /// Re-encodes a proof so tests can mutate a private copy.
+    pub(crate) fn clone_head(
+        head: &crate::peer::protocol::SignedHead,
+    ) -> crate::peer::protocol::SignedHead {
+        use crate::http::Codec;
+        use crate::peer::protocol;
+        use crate::peer::protocol::SignedHead;
+        let codec = Codec::new(protocol::MAX_HEAD);
+        let encoded = codec.encode_head(&head.head).unwrap();
+        SignedHead {
+            head: codec.decode_head(&encoded).unwrap().unwrap().0,
+            peer: head.peer.clone(),
+        }
+    }
     pub fn identities(
         env: &racer_io::Env,
         cluster: ClusterId,

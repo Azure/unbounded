@@ -33,6 +33,18 @@ use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
 
+/// Point a response at another request.
+fn unbind(response: &mut crate::peer::protocol::SignedResponse) {
+    std::sync::Arc::get_mut(&mut response.authentication.original)
+        .unwrap()
+        .head
+        .headers
+        .iter_mut()
+        .find(|h| h.name == "racer-request-binding")
+        .unwrap()
+        .value = peer_wire::binary(&[0; 32]).into_bytes();
+}
+
 mod body_progress {
     use super::*;
     use crate::http::Codec;
@@ -251,7 +263,7 @@ mod body_progress {
                 let (head, _) = decode_envelope(
                     received.value,
                     false,
-                    crate::peer::protocol::chains(&received.connection)?,
+                    crate::peer::protocol::carrier(&received.connection)?,
                 )?;
                 let remote_auth = Forwarding::new(signers[2].clone());
                 let req =
@@ -918,7 +930,7 @@ mod destination_disconnect {
                     let (head, length) = decode_envelope(
                         received.value,
                         true,
-                        crate::peer::protocol::chains(&received.connection).unwrap(),
+                        crate::peer::protocol::carrier(&received.connection).unwrap(),
                     )
                     .unwrap();
                     assert_eq!(length, result.ciphertext.bytes().len());
@@ -1237,7 +1249,7 @@ mod encrypted_http {
                 let (head, _) = decode_envelope(
                     received.value,
                     false,
-                    crate::peer::protocol::chains(&received.connection)?,
+                    crate::peer::protocol::carrier(&received.connection)?,
                 )?;
                 let request = auth.verify_request(codec(&admissions[1]).request(head, &scope)?)?;
                 let index = usize::from(attempt == 2 || attempt == 4);
@@ -1525,7 +1537,7 @@ mod requester_safety {
             let (head, length) = decode_envelope(
                 received.value,
                 false,
-                crate::peer::protocol::chains(&received.connection)?,
+                crate::peer::protocol::carrier(&received.connection)?,
             )?;
             assert_eq!(length, 0);
             let auth = Forwarding::new(signers[2].clone());
@@ -1537,16 +1549,9 @@ mod requester_safety {
             };
             let mut response = auth.sign_response(request.binding(), outcome)?;
             if case == "corrupt" {
-                // The session authenticates the outer frame, but the original proof
-                // no longer agrees with its signed application outcome.
-                let original = Arc::get_mut(&mut response.authentication.original).unwrap();
-                original
-                    .head
-                    .headers
-                    .iter_mut()
-                    .find(|h| h.name == "racer-outcome")
-                    .unwrap()
-                    .value = b"overloaded".to_vec();
+                // The session authenticates the outer frame, but the proof
+                // answers another request.
+                super::unbind(&mut response);
             }
             let head = encode_envelope(&response.authentication, true, 0)?;
             let sent = io.send_head(received.connection, head, &scope).await?;
@@ -1785,7 +1790,7 @@ mod timing {
     }
 
     #[test]
-    fn page_timing_invalid_signature_miss_and_drop_censor_without_partial_success() {
+    fn page_timing_invalid_response_miss_and_drop_censor_without_partial_success() {
         let env = racer_io::Env::host();
         let signers = signers(&env);
         let admission = Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(
@@ -1813,9 +1818,7 @@ mod timing {
                 .sign_response(admitted.binding(), response)
                 .unwrap();
             if case == "invalid" {
-                Arc::get_mut(&mut response.authentication.original)
-                    .unwrap()
-                    .signature[0] ^= 1;
+                super::unbind(&mut response);
                 assert!(sender.verify_response(response, &binding).is_err());
             } else if case == "miss" {
                 timing.success(&sender.verify_response(response, &binding).unwrap());
@@ -1929,7 +1932,7 @@ mod timing {
                 let (head, _) = decode_envelope(
                     received.value,
                     false,
-                    crate::peer::protocol::chains(&received.connection)?,
+                    crate::peer::protocol::carrier(&received.connection)?,
                 )?;
                 let request = auth.verify_request(codec(&admission).request(head, &scope)?)?;
                 let mut response = auth.sign_response(
@@ -1937,9 +1940,7 @@ mod timing {
                     page_response(&env, &admission, request.request()),
                 )?;
                 if attempt == 2 {
-                    Arc::get_mut(&mut response.authentication.original)
-                        .unwrap()
-                        .signature[0] ^= 1;
+                    super::unbind(&mut response);
                 }
                 let PeerResponse::Page { ciphertext, .. } = response.response else {
                     panic!()

@@ -45,8 +45,6 @@ use peer_wire::encode_envelope;
 #[cfg(test)]
 use peer_wire::encode_signed;
 use peer_wire::field;
-#[cfg(test)]
-use peer_wire::millis;
 use peer_wire::node_field;
 use peer_wire::nodes;
 use peer_wire::number;
@@ -63,8 +61,6 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
-#[cfg(test)]
-use std::time::SystemTime;
 #[cfg(test)]
 use std::time::UNIX_EPOCH;
 
@@ -580,9 +576,9 @@ fn page_fields(
     Ok(())
 }
 
-/// The session of a connection that delivered a head, which resolves its chains.
+/// The session of a connection that delivered a head, which attributes its proofs.
 /// Every production peer exchange runs on a session; a missing one is a fault.
-pub(crate) fn chains(connection: &crate::http::ConnectionLease) -> Result<&Session> {
+pub(crate) fn carrier(connection: &crate::http::ConnectionLease) -> Result<&Session> {
     connection
         .state()
         .session
@@ -1397,9 +1393,6 @@ pub(crate) mod tests {
 
     mod envelope_tests {
         use super::*;
-        fn fixture_chain() -> Arc<peer_wire::Chain> {
-            peer_wire::Chain::decode(&[0, 0, 0, 1, 0]).unwrap()
-        }
         fn envelope() -> ForwardedHead {
             ForwardedHead {
                 original: Arc::new(SignedHead {
@@ -1411,27 +1404,29 @@ pub(crate) mod tests {
                                 value: b"AAEC/w==".to_vec(),
                             },
                             Header {
-                                name: "racer-certificate".into(),
-                                value: binary(fixture_chain().fingerprint()).into_bytes(),
+                                name: "racer-signer".into(),
+                                value: crate::test_support::security::node(0).0.into_bytes(),
                             },
                         ],
                     },
-                    signature: vec![7; 64],
-                    chain: None,
+                    peer: None,
                 }),
             }
         }
         #[test]
-        fn envelope_preserves_signature_and_opaque_headers() {
+        fn envelope_preserves_proof_and_opaque_headers() {
             let original = envelope();
             let (decoded, length) = decode_envelope(
                 encode_envelope(&original, true, 27).unwrap(),
                 true,
-                &peer_wire::test_util::AnyChain,
+                &peer_wire::test_util::AnyPeer,
             )
             .unwrap();
             assert_eq!(length, 27);
-            assert_eq!(decoded.original.signature, original.original.signature);
+            assert_eq!(
+                peer_wire::signed_digest(&decoded.original).unwrap(),
+                peer_wire::signed_digest(&original.original).unwrap()
+            );
             assert_eq!(decoded.original.head.headers[0].value, b"AAEC/w==");
         }
         #[test]
@@ -1439,20 +1434,20 @@ pub(crate) mod tests {
             for version in ["0", "1", "2", "10"] {
                 let mut head = encode_envelope(&envelope(), false, 0).unwrap();
                 head.headers[0].value = version.as_bytes().to_vec();
-                assert!(decode_envelope(head, false, &peer_wire::test_util::AnyChain).is_err());
+                assert!(decode_envelope(head, false, &peer_wire::test_util::AnyPeer).is_err());
             }
             let mut head = encode_envelope(&envelope(), false, 0).unwrap();
             head.headers.push(Header {
                 name: "Content-Length".into(),
                 value: b"0".to_vec(),
             });
-            assert!(decode_envelope(head, false, &peer_wire::test_util::AnyChain).is_err());
+            assert!(decode_envelope(head, false, &peer_wire::test_util::AnyPeer).is_err());
             let mut head = encode_envelope(&envelope(), false, 0).unwrap();
             head.headers.push(Header {
                 name: "racer-hop-1".into(),
                 value: encode_signed(&envelope().original).unwrap(),
             });
-            assert!(decode_envelope(head, false, &peer_wire::test_util::AnyChain).is_err());
+            assert!(decode_envelope(head, false, &peer_wire::test_util::AnyPeer).is_err());
             assert!(encode_envelope(&envelope(), false, 1).is_err());
             assert!(encode_envelope(&envelope(), true, usize::MAX).is_err());
         }
@@ -1466,7 +1461,7 @@ pub(crate) mod tests {
             assert!(decode_signed(&vec![b'A'; MAX_SIGNED_HEAD * 2]).is_err());
         }
         #[test]
-        fn maximum_signed_heads_and_hop_count_fit_outer_signature_profile() {
+        fn maximum_proof_heads_fit_the_outer_session_head() {
             let env = racer_io::Env::host();
             let signers = crate::test_support::security::network(&env, 2);
             let mut head = MessageHead {
@@ -1505,9 +1500,9 @@ pub(crate) mod tests {
                 original: Arc::new(maximum),
             };
             let mut outer = encode_envelope(&envelope, true, 0).unwrap();
-            push(&mut outer, "racer-receiver", &signers[1].node().0);
-            let outer = peer_wire::test_util::sign_fields(&signers[0], outer).unwrap();
-            signers[1].verify_proof(outer).unwrap();
+            push(&mut outer, "racer-sequence", u64::MAX);
+            push(&mut outer, "racer-mac", binary(&[0; 32]));
+            assert!(Codec::new(MAX_ENVELOPE_HEAD).encode_head(&outer).is_ok());
             let mut too_large = decode_signed(&encoded).unwrap();
             too_large
                 .head
@@ -1607,7 +1602,7 @@ pub(crate) mod tests {
             let env = racer_io::Env::host();
             let (mut a, mut b) = pair(&env);
             let mut original = frame();
-            push(&mut original, "racer-receiver", &a.peer.0);
+            push(&mut original, "racer-receiver", &a.peer.node().0);
             let proof = std::sync::Arc::new(a.signatures.sign(original).unwrap());
             let auth = ForwardedHead {
                 original: proof.clone(),
@@ -1618,8 +1613,11 @@ pub(crate) mod tests {
                 let copy = clone_head(&wire);
                 let decoded = b.admit(wire).unwrap();
                 let (retained, _) =
-                    decode_envelope(decoded, false, &peer_wire::test_util::AnyChain).unwrap();
-                assert_eq!(retained.original.signature, proof.signature);
+                    decode_envelope(decoded, false, &peer_wire::test_util::AnyPeer).unwrap();
+                assert_eq!(
+                    peer_wire::signed_digest(&retained.original).unwrap(),
+                    peer_wire::signed_digest(&proof).unwrap()
+                );
                 assert_eq!(b.rx, sequence);
                 if let Some(old) = previous {
                     assert!(b.admit(old).is_err());
@@ -1669,11 +1667,10 @@ pub(crate) mod tests {
             let environment = clock.ctx(0);
             let env = racer_io::Env::new(racer_io::Driver::Uring, environment.clone());
             let (mut a, mut b) = pair(&env);
-            let now = env.ctx.clock.wall_now();
             let bytes = std::mem::size_of_val(&a) + std::mem::size_of_val(&b);
             for sequence in 1..=5000 {
                 let h = a.sign(frame()).unwrap();
-                assert_eq!(number(&h, "racer-timestamp").unwrap(), millis(now).unwrap());
+                assert_eq!(number(&h, "racer-sequence").unwrap(), sequence);
                 b.admit(h).unwrap();
                 assert_eq!(b.rx, sequence);
                 assert_eq!(a.tx, sequence);
@@ -2177,51 +2174,17 @@ pub(crate) mod tests {
             }
         }
         #[test]
-        pub(crate) fn malformed_fields_unknown_algorithm_and_historical_expiry() {
+        pub(crate) fn malformed_proof_fields_are_rejected() {
             let env = racer_io::Env::host();
             let n = network(&env, 2);
             let original = n[0].sign(head(1)).unwrap();
             let mut duplicate = clone_head(&original);
             push(&mut duplicate.head, "Racer-Kind", "test");
             assert!(n[1].verify_historical(&duplicate).is_err());
-            let mut algorithm = clone_head(&original);
-            for h in &mut algorithm.head.headers {
-                if h.name == "signature-input" {
-                    h.value = String::from_utf8(h.value.clone())
-                        .unwrap()
-                        .replace("ed25519", "rsa-pss-sha512")
-                        .into_bytes();
-                }
-            }
-            assert!(n[1].verify_historical(&algorithm).is_err());
-            for time in [
-                SystemTime::now() - Duration::from_secs(61),
-                SystemTime::now() + Duration::from_secs(6),
-            ] {
-                let mut stale = clone_head(&original);
-                stale.head.headers.retain(|h| {
-                    h.name != "signature"
-                        && h.name != "signature-input"
-                        && h.name != "racer-timestamp"
-                });
-                push(&mut stale.head, "racer-timestamp", millis(time).unwrap());
-                let input = signature_input(&stale.head).unwrap();
-                push(&mut stale.head, "signature-input", format!("racer={input}"));
-                stale.signature = peer_wire::test_util::keys(&n[0])
-                    .signing_identity()
-                    .unwrap()
-                    .sign(&signature_base(&stale.head).unwrap())
-                    .unwrap();
-                push(
-                    &mut stale.head,
-                    "signature",
-                    format!("racer=:{}:", binary(&stale.signature)),
-                );
-                assert!(matches!(
-                    n[1].verify_historical(&stale),
-                    Err(peer_wire::Error::Replay)
-                ));
-            }
+            let mut signer = clone_head(&original);
+            push(&mut signer.head, "RACER-SIGNER", &n[0].node().0);
+            assert!(n[1].verify_historical(&signer).is_err());
+            n[1].verify_historical(&clone_head(&original)).unwrap();
         }
     }
 

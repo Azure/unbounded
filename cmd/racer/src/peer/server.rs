@@ -468,12 +468,12 @@ impl PeerServer {
             )?;
             let native_control = super::transport::detach(
                 &mut received.value,
-                crate::peer::protocol::chains(&received.connection)?,
+                crate::peer::protocol::carrier(&received.connection)?,
             )?;
             let (authentication, length) = decode_envelope(
                 received.value,
                 false,
-                crate::peer::protocol::chains(&received.connection)?,
+                crate::peer::protocol::carrier(&received.connection)?,
             )?;
             if length != 0 {
                 return Err(Error::InvalidRequest);
@@ -1033,13 +1033,9 @@ mod tests {
             let exchange = RequestScope::host(RequestId([7; 16]), parent.deadline.0).unwrap();
             let mut pending_once = true;
             let mut signed = Some(crate::peer::tests::signed_fixture_response(&env));
-            let signature = signed
-                .as_ref()
-                .unwrap()
-                .authentication
-                .original
-                .signature
-                .clone();
+            let digest =
+                peer_wire::signed_digest(&signed.as_ref().unwrap().authentication.original)
+                    .unwrap();
             let work = std::future::poll_fn(|cx| {
                 if pending_once {
                     pending_once = false;
@@ -1055,7 +1051,10 @@ mod tests {
             )
             .unwrap();
             assert!(matches!(response.response, PeerResponse::Miss));
-            assert_eq!(response.authentication.original.signature, signature);
+            assert_eq!(
+                peer_wire::signed_digest(&response.authentication.original).unwrap(),
+                digest
+            );
             assert_eq!(reactor.in_flight(), 0);
             assert_eq!(exchange.check(), Ok(()));
             let head = Codec::new(4096)

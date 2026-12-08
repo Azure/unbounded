@@ -1,9 +1,9 @@
-//! Signed control-phase chains; native transport state and policy remain outside.
+//! Control-phase proof chains; native transport state and policy remain outside.
 
 use crate::*;
 use racer_wire::control::RailId;
 
-/// Exact signed correlation fields shared by every phase of a payload exchange.
+/// Exact correlation fields shared by every phase of a payload exchange.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Binding {
     /// Digest of the complete request proof envelope.
@@ -121,7 +121,7 @@ impl Binding {
         Ok(h)
     }
 
-    /// Sign the next phase against the previous exact signed-head digest.
+    /// Stamp the next phase against the previous exact proof digest.
     #[allow(clippy::too_many_arguments)]
     pub fn sign(
         &self,

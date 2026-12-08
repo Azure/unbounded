@@ -283,10 +283,12 @@ protections:
 - **Encryption** -- Pages are encrypted and authenticated (XAES-256-GCM) with
   a per-cache key, both between nodes and on disk. The elected control plane
   creates and rotates these keys.
-- **Signed requests** -- Every node signs each request it sends to another
-  node with its node certificate. Requests go directly from the reader to the
-  page's owner; nodes never forward them. A node accepts a request only from a
-  current member, addressed to itself, and only once.
+- **Authenticated sessions** -- Two nodes open a session by signing a key
+  exchange with their node certificates. Every request and response on the
+  session then carries a MAC under the session's keys, which binds each response
+  to its request. Requests go directly from the reader to the page's owner;
+  nodes never forward them. A node accepts a request only from a current member,
+  addressed to itself, and only once.
 - **Credentials** -- `Authorization` and `Metadata` are sealed
   when they cross nodes and kept out of disk storage. They do not authorize
   cache hits; access to the cache socket remains a trust boundary.

@@ -1,5 +1,6 @@
-//! Sign and verify the heads of one direct exchange and bind each response to
-//! the exact request it answers.
+//! Build and verify the proofs of one direct exchange and bind each response
+//! to the exact request it answers. The carrying session MAC authenticates
+//! them; verification checks their attribution and logical fields.
 //!
 //! ```no_run
 //! use racer::{
@@ -39,6 +40,7 @@ use crate::peer::protocol::push;
 use crate::topology::RouteBudget;
 use http1::MessageHead;
 use http1::StartLine;
+use peer_wire::Peer;
 use peer_wire::decode_binary;
 use peer_wire::decode_nodes;
 use peer_wire::field;
@@ -46,7 +48,6 @@ use peer_wire::node_field;
 use peer_wire::number;
 use peer_wire::receiver;
 use peer_wire::signed_digest;
-use racer_crypto::identity::VerifiedPeer;
 #[cfg(test)]
 use racer_wire::control::CacheId;
 #[cfg(test)]
@@ -140,7 +141,7 @@ impl EnvelopeJob {
 pub use peer_wire::ForwardedHead;
 
 /// Opaque outstanding-request context, minted only by request signing or ingress
-/// verification. Retains the exact original head/signature, not just a request ID.
+/// verification. Retains the exact original proof, not just a request ID.
 /// Cloning retains ownership for response signing after local service consumes the
 /// request. No credentials are decoded or decrypted here.
 ///
@@ -169,7 +170,7 @@ impl RequestBinding {
     }
 }
 
-/// Admitted ingress with its original signature.
+/// Admitted ingress with its original proof.
 /// Only this module's verifier can construct it. Shared access prevents callers
 /// from modifying signed fields after verification.
 ///
@@ -189,7 +190,7 @@ impl RequestBinding {
 pub struct VerifiedRequest {
     signed: SignedRequest,
     binding: RequestBinding,
-    origin: VerifiedPeer,
+    origin: Peer,
 }
 impl VerifiedRequest {
     pub fn request(&self) -> &PeerRequest {
@@ -201,7 +202,7 @@ impl VerifiedRequest {
     pub fn binding(&self) -> &RequestBinding {
         &self.binding
     }
-    pub fn origin(&self) -> &VerifiedPeer {
+    pub fn origin(&self) -> &Peer {
         &self.origin
     }
     pub fn into_signed(self) -> SignedRequest {
@@ -209,7 +210,7 @@ impl VerifiedRequest {
     }
 }
 
-/// Verified response bound to one original request, retaining every signature.
+/// Verified response bound to one original request, retaining its proof.
 /// This is distinct from both an unsigned local result and unverified wire input.
 ///
 /// ```compile_fail
@@ -228,7 +229,7 @@ impl VerifiedRequest {
 pub struct VerifiedResponse {
     signed: SignedResponse,
     binding: RequestBinding,
-    origin: VerifiedPeer,
+    origin: Peer,
 }
 impl VerifiedResponse {
     pub fn response(&self) -> &PeerResponse {
@@ -240,7 +241,7 @@ impl VerifiedResponse {
     pub fn binding(&self) -> &RequestBinding {
         &self.binding
     }
-    pub fn origin(&self) -> &VerifiedPeer {
+    pub fn origin(&self) -> &Peer {
         &self.origin
     }
     pub fn into_signed(self) -> SignedResponse {
@@ -257,7 +258,7 @@ thread_local! {
 
 impl Forwarding {
     /// Retain the locally emitted request for verification at the transport boundary.
-    /// Response verification still authenticates the original signature and path.
+    /// Response verification still checks the original proof and path.
     pub(crate) fn outbound_binding(&self, request: &SignedRequest) -> Result<RequestBinding> {
         let original = &request.authentication.original;
         if node_field(&original.head, "racer-signer")? != *self.signatures.node() {
@@ -384,10 +385,7 @@ impl Forwarding {
             origin,
         })
     }
-    fn verify_request_parts(
-        &self,
-        request: &SignedRequest,
-    ) -> Result<(RequestBinding, VerifiedPeer)> {
+    fn verify_request_parts(&self, request: &SignedRequest) -> Result<(RequestBinding, Peer)> {
         let original = &request.authentication.original;
         let origin = self.signatures.verify_historical(original)?;
         peer_wire::agrees(
@@ -423,7 +421,7 @@ impl Forwarding {
         response: PeerResponse,
     ) -> Result<SignedResponse> {
         check_request_deadline(request, &self.signatures.ctx().clock)?;
-        // A retained request must not outlive retired request keys/trust.
+        // A retained request must not outlive its deadline or attribution.
         verify_retained_request(&self.signatures, request)?;
         if request.path[1] != *self.signatures.node() {
             return Err(Error::Unauthorized);
@@ -440,7 +438,7 @@ impl Forwarding {
         })
     }
     /// Verify the original proof, identity and signed logical fields, then check response correlation against the supplied outstanding attempt.
-    /// A request ID alone is not sufficient; the original signature binds identity,
+    /// A request ID alone is not sufficient; the request proof digest binds identity,
     /// operation, membership, attempt, and freshness without hashing page bytes.
     ///
     /// ```compile_fail
@@ -461,7 +459,7 @@ impl Forwarding {
         &self,
         response: &SignedResponse,
         request: &RequestBinding,
-    ) -> Result<VerifiedPeer> {
+    ) -> Result<Peer> {
         let path = decode_nodes(
             field(
                 &response.authentication.original.head,
@@ -479,7 +477,7 @@ impl Forwarding {
     fn finish_response(
         mut response: SignedResponse,
         request: &RequestBinding,
-        origin: VerifiedPeer,
+        origin: Peer,
     ) -> VerifiedResponse {
         // Diagnostic context belongs to this received lease, never its shared bytes.
         // Extraction cannot change the verified response's delivery behavior.
@@ -522,7 +520,7 @@ impl Forwarding {
         auth: &ForwardedHead,
         expected: &MessageHead,
         request: &RequestBinding,
-    ) -> Result<VerifiedPeer> {
+    ) -> Result<Peer> {
         check_request_deadline(request, &self.signatures.ctx().clock)?;
         verify_retained_request(&self.signatures, request)?;
         let origin = self.signatures.verify_historical(&auth.original)?;
@@ -558,11 +556,8 @@ fn route_state_from_budget(
     peer_wire::forwarding::RouteState::from_head(&head).map_err(Into::into)
 }
 
-/// Revalidate retained request authority bounded by its original signed deadline.
-fn verify_retained_request(
-    signatures: &Signatures,
-    binding: &RequestBinding,
-) -> Result<VerifiedPeer> {
+/// Revalidate retained request authority bounded by its original deadline.
+fn verify_retained_request(signatures: &Signatures, binding: &RequestBinding) -> Result<Peer> {
     let signed = binding.retained_proof(&signatures.ctx().clock)?;
     signatures
         .verify_retained_request(signed, number(&signed.head, "racer-route-deadline")?)
@@ -808,7 +803,7 @@ mod tests {
         }
 
         #[test]
-        fn offloaded_strict_signature_rejections_match_inline() {
+        fn offloaded_strict_proof_rejections_match_inline() {
             let env = racer_io::Env::host();
             let signatures = network(&env, 3);
             let sender = Forwarding::new(signatures[0].clone());
@@ -818,23 +813,15 @@ mod tests {
                 let (mut signed, _) = sender.sign_request(request(&env, 71)).unwrap();
                 let mut original = clone_head(&signed.authentication.original);
                 match fault {
-                    0 => {
-                        original.signature[..32].fill(0);
-                        original.signature[0] = 1;
-                    }
-                    1 => original.signature[32..].fill(255),
+                    // Unattributed, attributed to another node, or naming
+                    // another signer than its attribution.
+                    0 => original.peer = None,
+                    1 => original.peer = Some(peer_wire::test_util::peer(&node(1))),
                     _ => {
-                        original.signature.pop();
+                        original.head.headers.retain(|h| h.name != "racer-signer");
+                        push(&mut original.head, "racer-signer", &node(1).0);
                     }
                 }
-                original
-                    .head
-                    .headers
-                    .iter_mut()
-                    .find(|h| h.name == "signature")
-                    .unwrap()
-                    .value =
-                    format!("racer=:{}:", peer_wire::binary(&original.signature)).into_bytes();
                 signed.authentication.original = Arc::new(original);
                 assert_eq!(
                     receiver.verify_request(copy_request(&env, &signed)).err(),
@@ -944,66 +931,9 @@ mod tests {
                 Poll::Ready(Err(Error::Unavailable))
             ));
         }
-
-        #[test]
-        fn offloaded_verification_observes_rotation_after_submission() {
-            use crate::test_support::security::{ca, identities, mac_test_keys};
-            use racer_wire::control::{BundleGeneration, ClusterId, KeyringBundle};
-            let env = racer_io::Env::host();
-            // Peer requests carry no cache-key MAC, so only trust root
-            // rotation invalidates a submitted verification.
-            {
-                let retire_roots = true;
-                let identities = identities(
-                    &env,
-                    ClusterId(node(99).0),
-                    &[node(0), node(1), node(2)],
-                    mac_test_keys,
-                );
-                let sender = Forwarding::new(identities[0].signatures.clone());
-                let (receiver, client, mut port) = pair(identities[2].signatures.clone());
-                let scope = request(&env, 76).origin.scope().clone();
-                let make = || sender.sign_request(request(&env, 76)).unwrap().0;
-                run(
-                    &env,
-                    receiver.verify_request_async(make(), &scope),
-                    &client,
-                    &mut port,
-                )
-                .unwrap();
-                let mut future = Box::pin(receiver.verify_request_async(make(), &scope));
-                let mut cx = Context::from_waker(std::task::Waker::noop());
-                assert!(future.as_mut().poll(&mut cx).is_pending());
-                let roots = if retire_roots {
-                    vec![ca().0.der().to_vec()]
-                } else {
-                    (*identities[2].keys.peer_trust_roots().unwrap()).clone()
-                };
-                identities[2]
-                    .keys
-                    .install(KeyringBundle {
-                        schema_version: racer_wire::control::KEYRING_SCHEMA_VERSION,
-                        cluster: ClusterId(node(99).0),
-                        generation: BundleGeneration(2),
-                        peer_trust_roots: roots,
-                        cache_keys: if retire_roots {
-                            mac_test_keys()
-                        } else {
-                            Vec::new()
-                        },
-                    })
-                    .unwrap();
-                complete(&env, &client, &mut port);
-                let expected = Error::Unauthorized;
-                assert!(
-                    matches!(future.as_mut().poll(&mut cx), Poll::Ready(Err(error)) if error == expected)
-                );
-                assert_eq!(client.outstanding(), 0);
-            }
-        }
     }
     #[test]
-    fn retained_request_survives_fresh_window_but_not_deadline_or_forgery() {
+    fn retained_request_survives_until_deadline_but_not_forgery() {
         let clock = racer_io::SimClock::new_at(931, Instant::now(), std::time::SystemTime::now());
         let environment = clock.ctx(0);
         let env = racer_io::Env::new(racer_io::Driver::Uring, environment.clone());
@@ -1015,16 +945,12 @@ mod tests {
         let (signed, binding) = sender.sign_request(logical).unwrap();
         let admitted = receiver.verify_request(signed).unwrap();
         clock.advance(Duration::from_secs(61));
-        assert!(matches!(
-            signatures[2].verify_historical(&binding.original),
-            Err(peer_wire::Error::Replay)
-        ));
         let response = receiver
             .sign_response(admitted.binding(), PeerResponse::Miss)
             .unwrap();
         let mut forged = binding.clone();
         let mut proof = clone_head(&forged.original);
-        proof.signature[0] ^= 1;
+        proof.peer = Some(peer_wire::test_util::peer(&node(1)));
         forged.original = Arc::new(proof);
         assert!(
             sender
@@ -1046,13 +972,7 @@ mod tests {
                 .verify_response(copy_response(&response), &forged_field)
                 .is_err()
         );
-        let wall = env.ctx.clock.wall_now();
-        clock.set_wall_time(wall - Duration::from_secs(67));
-        assert!(matches!(
-            verify_retained_request(&signatures[2], admitted.binding()),
-            Err(Error::Replay)
-        ));
-        clock.set_wall_time(wall);
+        verify_retained_request(&signatures[2], admitted.binding()).unwrap();
         let mut wrong_path = binding.clone();
         wrong_path.path = [node(1), node(0)];
         assert!(
@@ -1392,20 +1312,9 @@ mod tests {
             original: original.clone(),
         };
         let mut head = encode_envelope(&auth, false, 0).unwrap();
-        head.headers
-            .retain(|h| !h.name.eq_ignore_ascii_case("racer-proof-signers"));
-        push(&mut head, "racer-receiver", &node(1).0);
-        push(&mut head, "racer-session", peer_wire::binary(&[0; 32]));
-        push(&mut head, "racer-direction", 0);
         push(&mut head, "racer-sequence", u64::MAX);
-        push(
-            &mut head,
-            "racer-chains",
-            "A".repeat(peer_wire::MAX_CHAINS_FIELD),
-        );
-        let outer = peer_wire::test_util::sign_fields(&signatures[0], head)
-            .unwrap()
-            .head;
+        push(&mut head, "racer-mac", peer_wire::binary(&[0; 32]));
+        let outer = head;
         let envelope = codec.encode_head(&outer).unwrap().len();
         assert!(
             envelope <= MAX_ENVELOPE_HEAD,
@@ -1472,7 +1381,7 @@ mod tests {
             let (auth, _) = decode_envelope(
                 encode_envelope(&signed.authentication, false, 0).unwrap(),
                 false,
-                &peer_wire::test_util::AnyChain,
+                &peer_wire::test_util::AnyPeer,
             )
             .unwrap();
             let decoded = codec.request(auth, &scope).unwrap();

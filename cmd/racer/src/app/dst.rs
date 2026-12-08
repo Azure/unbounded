@@ -162,22 +162,6 @@ pub mod cluster {
     }
 }
 
-/// Re-encodes a signed head so tests can mutate a private copy.
-pub(crate) fn clone_head(
-    head: &crate::peer::protocol::SignedHead,
-) -> crate::peer::protocol::SignedHead {
-    use crate::http::Codec;
-    use crate::peer::protocol;
-    use crate::peer::protocol::SignedHead;
-    let codec = Codec::new(protocol::MAX_HEAD);
-    let encoded = codec.encode_head(&head.head).unwrap();
-    SignedHead {
-        head: codec.decode_head(&encoded).unwrap().unwrap().0,
-        signature: head.signature.clone(),
-        chain: head.chain.clone(),
-    }
-}
-
 /// Issues and accepts a node signing identity under the harness CA.
 fn signing_identity(
     pending: PendingIdentity,

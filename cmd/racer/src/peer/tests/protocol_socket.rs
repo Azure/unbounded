@@ -29,7 +29,7 @@ fn changed_operation_credentials_replay_and_deadlines_fail() {
     let (envelope, _) = decode_envelope(
         encode_envelope(&signed.authentication, false, 0).unwrap(),
         false,
-        &peer_wire::test_util::AnyChain,
+        &peer_wire::test_util::AnyPeer,
     )
     .unwrap();
     receiver.verify_request(signed).unwrap();
@@ -132,10 +132,7 @@ fn server_authenticates_before_copy_only_service_and_signs_failures() {
     let local = request(&env, &admission, 1);
     let scope = local.origin.scope().clone();
     let (mut forged, _) = sender.sign_request(local).unwrap();
-    if let Some(head) = Arc::get_mut(&mut forged.authentication.original) {
-        head.signature[0] ^= 1;
-    }
-    // The binding also retains the original Arc, so mutate the logical fields.
+    // Logical fields that disagree with the proof are rejected.
     forged.request.route.destination = NodeId(B.into());
     assert!(futures::executor::block_on(server.dispatch(forged, &scope)).is_err());
     assert_eq!(calls.get(), 0);
@@ -666,7 +663,7 @@ fn real_http_ciphertext_fragmentation_pool_reuse_and_truncation() {
         for attempt in 0..3 {
             let mut received = io.receive_head(conn, &scope).await?;
             assert!(
-                transport::detach(&mut received.value, &peer_wire::test_util::AnyChain)?.is_none(),
+                transport::detach(&mut received.value, &peer_wire::test_util::AnyPeer)?.is_none(),
                 "no native control without capability"
             );
             conn = received.connection;
@@ -829,7 +826,6 @@ mod established_sessions {
     use crate::http::Codec;
     use crate::http::ConnectionLease;
     use crate::http::HttpIo;
-    use crate::peer::protocol as p;
     use crate::runtime::Reactor;
     use peer_wire as connection;
 
@@ -1053,58 +1049,35 @@ mod established_sessions {
     }
 
     #[test]
-    fn established_server_rejects_duplicate_wrong_direction_session_and_corruption_before_dispatch()
-    {
+    fn established_server_rejects_replayed_unbound_and_corrupted_heads_before_dispatch() {
         let env = racer_io::Env::host();
-        for attack in ["duplicate", "direction", "session", "signature"] {
+        for attack in ["duplicate", "unbound", "mac", "field"] {
             let f = Fixture::new(&env);
             let baseline = f.admission.used(ResourceClass::RequestContext);
             let (mut a, b) = f.first(&env);
             assert_eq!(f.calls.get(), 1);
-            let mut head = a
-                .state_mut()
-                .session
-                .as_mut()
-                .unwrap()
-                .sign(f.frame(&env, false))
-                .unwrap();
-            // Re-sign incorrect bindings with the real peer key. Rejection must
-            // test ordering/session/direction rather than signature corruption.
-            if attack != "signature" {
-                let (name, value) = match attack {
-                    "duplicate" => ("racer-sequence", "1".to_owned()),
-                    "direction" => ("racer-direction", "1".to_owned()),
-                    _ => ("racer-session", p::binary(&[0; 32])),
-                };
-                head.headers
+            let session = a.state_mut().session.as_mut().unwrap();
+            match attack {
+                // The real key signs sequence 1 again.
+                "duplicate" => session.tx = 0,
+                // The head does not cover the response it follows.
+                "unbound" => session.received = [0; 32],
+                _ => (),
+            }
+            let mut head = session.sign(f.frame(&env, false)).unwrap();
+            let name = match attack {
+                "mac" => Some("racer-mac"),
+                "field" => Some("racer-peer-version"),
+                _ => None,
+            };
+            if let Some(name) = name {
+                let value = &mut head
+                    .headers
                     .iter_mut()
                     .find(|h| h.name == name)
                     .unwrap()
-                    .value = value.into_bytes();
-                head.headers.retain(|h| {
-                    !matches!(
-                        h.name.as_str(),
-                        "signature"
-                            | "signature-input"
-                            | "racer-profile"
-                            | "racer-cluster"
-                            | "racer-signer"
-                            | "racer-certificate"
-                            | "racer-chains"
-                            | "racer-timestamp"
-                    )
-                });
-                head = peer_wire::test_util::sign_fields(&f.signers[0], head)
-                    .unwrap()
-                    .head;
-            } else {
-                let signature = &mut head
-                    .headers
-                    .iter_mut()
-                    .find(|h| h.name == "signature")
-                    .unwrap()
                     .value;
-                signature[8] = if signature[8] == b'A' { b'B' } else { b'A' };
+                value[0] = if value[0] == b'A' { b'B' } else { b'A' };
             }
             let bytes = Codec::new(protocol::MAX_ENVELOPE_HEAD)
                 .encode_head(&head)

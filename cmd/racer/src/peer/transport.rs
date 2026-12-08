@@ -81,10 +81,10 @@ fn attach(head: &mut MessageHead, signed: &SignedHead) -> Result<()> {
     });
     Ok(())
 }
-/// Remove the control proof and resolve its chain from the carrying session.
+/// Remove the control proof and attribute it to the carrying session's peer.
 pub(super) fn detach(
     head: &mut MessageHead,
-    chains: &dyn peer_wire::Chains,
+    carrier: &dyn peer_wire::Carrier,
 ) -> Result<Option<SignedHead>> {
     let value = head.unique(HEADER)?.map(|v| v.to_vec());
     head.headers
@@ -92,7 +92,7 @@ pub(super) fn detach(
     value
         .map(|v| {
             let mut signed = peer_wire::decode_signed(&v)?;
-            peer_wire::resolve(&mut signed, chains)?;
+            peer_wire::resolve(&mut signed, carrier)?;
             Ok(signed)
         })
         .transpose()
@@ -110,9 +110,9 @@ fn frame(signed: SignedHead) -> Result<MessageHead> {
 fn unframe(
     head: MessageHead,
     response: bool,
-    chains: &dyn peer_wire::Chains,
+    carrier: &dyn peer_wire::Carrier,
 ) -> Result<SignedHead> {
-    let (auth, len) = decode_envelope(head, response, chains)?;
+    let (auth, len) = decode_envelope(head, response, carrier)?;
     if len != 0 {
         return Err(Error::InvalidRequest);
     }
@@ -820,7 +820,7 @@ pub(crate) async fn link_exchange(
             unframe(
                 received.value,
                 true,
-                crate::peer::protocol::chains(&connection)?,
+                crate::peer::protocol::carrier(&connection)?,
             )?,
             true,
         )?;
@@ -1465,9 +1465,9 @@ impl Transfers {
             // a hot holder's sheds would run this node out of ports for that holder.
             return Err(Self::overloaded(connection, watch));
         }
-        let control = detach(&mut received, crate::peer::protocol::chains(&connection)?)?;
+        let control = detach(&mut received, crate::peer::protocol::carrier(&connection)?)?;
         let (authentication, length) =
-            decode_envelope(received, true, crate::peer::protocol::chains(&connection)?)?;
+            decode_envelope(received, true, crate::peer::protocol::carrier(&connection)?)?;
         if let Some(control) = control {
             let (binding, accept, peer, pending) = native.ok_or(Error::Unauthorized)?;
             let arriving = scope.clock().now();
@@ -2339,7 +2339,7 @@ mod tests {
                     let (auth, length) = decode_envelope(
                         received.value,
                         false,
-                        crate::peer::protocol::chains(&received.connection)?,
+                        crate::peer::protocol::carrier(&received.connection)?,
                     )?;
                     assert_eq!(length, 0);
                     server
@@ -2862,12 +2862,12 @@ mod tests {
                     let mut received = receiver.io.receive_head(sent.connection, &scope).await?;
                     let control = detach(
                         &mut received.value,
-                        crate::peer::protocol::chains(&received.connection)?,
+                        crate::peer::protocol::carrier(&received.connection)?,
                     )?;
                     let (auth, length) = decode_envelope(
                         received.value,
                         true,
-                        crate::peer::protocol::chains(&received.connection)?,
+                        crate::peer::protocol::carrier(&received.connection)?,
                     )?;
                     let Some(control) = control else {
                         // Plain HTTP: there is no in-band release. The
@@ -2904,7 +2904,7 @@ mod tests {
                     let mut received = sender.io.receive_head(b, &scope).await?;
                     let control = detach(
                         &mut received.value,
-                        crate::peer::protocol::chains(&received.connection)?,
+                        crate::peer::protocol::carrier(&received.connection)?,
                     )?
                     .ok_or(Error::Unauthorized)?;
                     scope.check()?;
@@ -3840,7 +3840,7 @@ mod tests {
         fn copy(control: &SignedHead) -> SignedHead {
             let mut copy =
                 peer_wire::decode_signed(&peer_wire::encode_signed(control).unwrap()).unwrap();
-            peer_wire::resolve(&mut copy, &peer_wire::test_util::AnyChain).unwrap();
+            peer_wire::resolve(&mut copy, &peer_wire::test_util::AnyPeer).unwrap();
             copy
         }
         #[test]
@@ -3865,7 +3865,7 @@ mod tests {
                 let signed = sender.sign(frame(control).unwrap()).unwrap();
                 let admitted = receiver.admit(signed).unwrap();
                 let control =
-                    unframe(admitted, phase.response(), &peer_wire::test_util::AnyChain).unwrap();
+                    unframe(admitted, phase.response(), &peer_wire::test_util::AnyPeer).unwrap();
                 let mut wrong = original.clone();
                 wrong.transfer[0] ^= 1;
                 assert!(

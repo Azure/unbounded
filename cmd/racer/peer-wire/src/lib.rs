@@ -1,9 +1,10 @@
-//! Canonical peer heads, retained proofs, and socket-owned replay admission.
+//! Canonical peer heads, exchange proofs, and socket-owned session admission.
 //!
 //! Payload interpretation, credentials, topology selection, and telemetry belong
 //! to callers. This crate implements the Racer peer wire profile without importing
-//! its application model. Historical proof verification does not admit a message;
-//! the carrying connection must first admit its fresh session head.
+//! its application model. Ed25519 signs only the session handshake; every later
+//! head is authenticated by the session MAC, and a proof inside it is attributed
+//! to the session peer that carried it.
 
 mod chains;
 pub mod control;
@@ -13,13 +14,7 @@ mod session;
 #[cfg(test)]
 mod tests;
 
-pub use chains::{
-    Chain, Chains, MAX_CHAIN_BYTES, MAX_CHAINS_FIELD, MAX_CHAINS_PER_MESSAGE, MAX_SESSION_CHAINS,
-    fingerprint, resolve,
-};
-// Exposed for the fuzz targets and their seeds, not as a stable API.
-#[doc(hidden)]
-pub use chains::{decode_attachment, encode_attachment};
+pub use chains::{Carrier, Chain, MAX_CHAIN_BYTES, fingerprint, resolve};
 pub use session::{Context, Session, accept, connect, install_session};
 
 /// Test-only inspection and malformed-frame construction for adapter regressions.
@@ -42,9 +37,9 @@ pub mod test_util {
         super::signature_base(head)
     }
 
-    /// Sign an outer envelope fixture without the retained-head size limit.
-    pub fn sign_fields(signatures: &Signatures, head: MessageHead) -> Result<SignedHead> {
-        signatures.sign_fields(head)
+    /// Attribute a proof to `node` as if its session peer were `node`.
+    pub fn peer(node: &NodeId) -> Peer {
+        Peer::new(node.clone())
     }
 
     pub use crate::chains::test_util::*;
@@ -119,7 +114,8 @@ impl http1::Opaque for Opaque {
 
 type Codec = http1::Codec<Opaque>;
 
-/// Retained HTTP provenance signed with caller-owned identities.
+/// Caller-owned identities: they sign the session handshake and stamp
+/// exchange proofs with the local node.
 pub struct Signatures {
     keys: Rc<Keyring>,
 
@@ -132,25 +128,45 @@ pub struct Signatures {
     local: std::cell::RefCell<Option<Arc<Chain>>>,
 }
 
-/// Unverified signed HTTP provenance, excluding payload bytes.
+/// A node authenticated by a session handshake, or this node itself.
+///
+/// ```compile_fail
+/// let peer = peer_wire::Peer { node: racer_wire::control::NodeId("forged".into()) };
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Peer {
+    node: NodeId,
+}
+
+impl Peer {
+    pub(crate) fn new(node: NodeId) -> Self {
+        Self { node }
+    }
+
+    /// The authenticated node.
+    pub fn node(&self) -> &NodeId {
+        &self.node
+    }
+}
+
+/// An exchange proof: the exact logical HTTP fields of one request, response
+/// or control phase, excluding payload bytes. It carries no signature; the
+/// session MAC of the head that carries it authenticates it.
 pub struct SignedHead {
     /// Exact HTTP fields carried by the proof.
     pub head: MessageHead,
 
-    /// Detached Ed25519 signature, also represented in the signature field.
-    pub signature: Vec<u8>,
-
-    /// Not on the wire: the chain named by the signed `racer-certificate`
-    /// fingerprint, resolved from the carrying session when decoded or set by
-    /// the signer. Verification requires it and checks it against the field.
-    pub chain: Option<Arc<Chain>>,
+    /// Not on the wire: the node that produced the proof, set by the local
+    /// stamp or, when decoded, by the carrying session. Verification requires
+    /// it and checks it against the `racer-signer` field.
+    pub peer: Option<Peer>,
 }
 
-/// Authenticated provenance and its certificate identity.
+/// An attributed proof and its authenticated producer.
 pub struct VerifiedHead {
     signed: SignedHead,
 
-    peer: VerifiedPeer,
+    peer: Peer,
 }
 
 impl VerifiedHead {
@@ -160,17 +176,17 @@ impl VerifiedHead {
     }
 
     /// Borrow the authenticated peer identity.
-    pub fn peer(&self) -> &VerifiedPeer {
+    pub fn peer(&self) -> &Peer {
         &self.peer
     }
 
     /// Consume authentication evidence into the original head and identity.
-    pub fn into_parts(self) -> (SignedHead, VerifiedPeer) {
+    pub fn into_parts(self) -> (SignedHead, Peer) {
         (self.signed, self.peer)
     }
 }
 
-/// The signed proof of one direct exchange, with no body interpretation.
+/// The proof of one direct exchange, with no body interpretation.
 pub struct ForwardedHead {
     /// Shared exact original proof retained by outstanding operations.
     pub original: Arc<SignedHead>,
@@ -203,7 +219,6 @@ impl Signatures {
             return Ok(chain.clone());
         }
         let chain = Chain::new(identity.certificate_chain())?;
-        chains::remember(&chain);
         *local = Some(chain.clone());
         Ok(chain)
     }
@@ -224,8 +239,9 @@ impl Signatures {
         self.keys.node()
     }
 
-    /// Sign retained provenance; replay admission belongs to its carrying session.
-    pub fn sign(&self, head: MessageHead) -> Result<SignedHead> {
+    /// Stamp an exchange proof with this node as its producer. The carrying
+    /// session authenticates it and admits it exactly once.
+    pub fn sign(&self, mut head: MessageHead) -> Result<SignedHead> {
         if head
             .headers
             .iter()
@@ -234,24 +250,24 @@ impl Signatures {
             return Err(Error::InvalidRequest);
         }
         receiver(&head)?;
-        let signed = self.sign_fields_with(head, false)?;
-        Codec::new(MAX_SIGNED_HEAD).encode_head(&signed.head)?;
-        Ok(signed)
+        uuid(&self.node().0)?;
+        push(&mut head, "racer-signer", &self.node().0);
+        Codec::new(MAX_SIGNED_HEAD).encode_head(&head)?;
+        Ok(SignedHead {
+            head,
+            peer: Some(Peer::new(self.node().clone())),
+        })
     }
 
-    /// Sign a handshake head that also carries the signer's full chain.
-    pub(crate) fn sign_handshake(&self, head: MessageHead) -> Result<SignedHead> {
+    /// Sign a handshake head with Ed25519, carrying the signer's full chain.
+    pub(crate) fn sign_handshake(&self, head: MessageHead) -> Result<MessageHead> {
         receiver(&head)?;
-        let signed = self.sign_fields_with(head, true)?;
-        Codec::new(MAX_HEAD).encode_head(&signed.head)?;
-        Ok(signed)
+        let head = self.sign_fields(head)?;
+        Codec::new(MAX_HEAD).encode_head(&head)?;
+        Ok(head)
     }
 
-    pub(crate) fn sign_fields(&self, head: MessageHead) -> Result<SignedHead> {
-        self.sign_fields_with(head, false)
-    }
-
-    fn sign_fields_with(&self, mut head: MessageHead, full_chain: bool) -> Result<SignedHead> {
+    fn sign_fields(&self, mut head: MessageHead) -> Result<MessageHead> {
         let identity = self.keys.signing_identity()?;
         if identity.node() != self.node() {
             return Err(Error::Unauthorized);
@@ -263,9 +279,7 @@ impl Signatures {
         push(&mut head, "racer-cluster", &self.keys.cluster().0);
         push(&mut head, "racer-signer", &self.node().0);
         push_binary(&mut head, "racer-certificate", chain.fingerprint());
-        if full_chain {
-            push_binary(&mut head, "racer-certificates", chain.encoded());
-        }
+        push_binary(&mut head, "racer-certificates", chain.encoded());
         push(
             &mut head,
             "racer-timestamp",
@@ -282,15 +296,11 @@ impl Signatures {
             "signature",
             format!("racer=:{}:", binary(&signature)),
         );
-        Codec::new(MAX_ENVELOPE_HEAD).encode_head(&head)?;
-        Ok(SignedHead {
-            head,
-            signature,
-            chain: Some(chain),
-        })
+        Ok(head)
     }
 
-    /// Verify retained provenance addressed to this node, without replay admission.
+    /// Check an attributed proof addressed to this node. The carrying session
+    /// already authenticated and admitted it.
     pub fn verify_proof(&self, head: SignedHead) -> Result<VerifiedHead> {
         let peer = self.verify_historical(&head)?;
         if receiver(&head.head)? != *self.node() {
@@ -299,23 +309,29 @@ impl Signatures {
         Ok(VerifiedHead { signed: head, peer })
     }
 
-    /// Verify a historical hop under the fresh-message timestamp window.
-    pub fn verify_historical(&self, signed: &SignedHead) -> Result<VerifiedPeer> {
-        self.verify_signed_age(
-            &signed.head,
-            &signed.signature,
-            signed.chain.as_deref(),
-            true,
-        )
+    /// Check that a proof names the producer it was attributed to and has no
+    /// repeated field names.
+    pub fn verify_historical(&self, signed: &SignedHead) -> Result<Peer> {
+        let peer = signed.peer.as_ref().ok_or(Error::Unauthorized)?;
+        let mut names: Vec<String> = signed
+            .head
+            .headers
+            .iter()
+            .map(|h| h.name.to_ascii_lowercase())
+            .collect();
+        names.sort_unstable();
+        if names.windows(2).any(|w| w[0] == w[1]) {
+            return Err(Error::Unauthorized);
+        }
+        if node_field(&signed.head, "racer-signer")? != *peer.node() {
+            return Err(Error::Unauthorized);
+        }
+        Ok(peer.clone())
     }
 
-    /// Revalidate retained request authority bounded by its original signed deadline.
+    /// Revalidate retained request authority bounded by its original deadline.
     /// The caller must additionally retain its verified path and consumed deadline.
-    pub fn verify_retained_request(
-        &self,
-        signed: &SignedHead,
-        deadline: u64,
-    ) -> Result<VerifiedPeer> {
+    pub fn verify_retained_request(&self, signed: &SignedHead, deadline: u64) -> Result<Peer> {
         if deadline <= millis(self.ctx.clock.wall_now())? {
             return Err(Error::DeadlineExceeded);
         }
@@ -324,20 +340,34 @@ impl Signatures {
         {
             return Err(Error::Unauthorized);
         }
-        self.verify_signed_age(
-            &signed.head,
-            &signed.signature,
-            signed.chain.as_deref(),
-            false,
-        )
+        self.verify_historical(signed)
     }
 
-    fn verify_signed_age(
+    /// The peer trust roots currently published; a new value means rotation.
+    pub(crate) fn trust_roots(&self) -> Result<Arc<Vec<Vec<u8>>>> {
+        self.keys.peer_trust_roots().map_err(Into::into)
+    }
+
+    /// Verify a retained handshake signature again under the current trust
+    /// roots, without the freshness window.
+    pub(crate) fn reverify(&self, proof: &session::Proof) -> Result<()> {
+        self.certificates
+            .verify_signed(
+                proof.chain.certificates(),
+                &proof.signer,
+                &proof.base,
+                &proof.signature,
+            )
+            .map(|_| ())
+            .map_err(Into::into)
+    }
+
+    /// Verify one Ed25519-signed handshake head under the fresh-message window.
+    pub(crate) fn verify_handshake(
         &self,
         head: &MessageHead,
         signature: &[u8],
-        chain: Option<&Chain>,
-        fresh: bool,
+        chain: &Chain,
     ) -> Result<VerifiedPeer> {
         if field(head, "racer-profile")? != PROFILE
             || field(head, "racer-cluster")? != self.keys.cluster().0
@@ -352,7 +382,6 @@ impl Signatures {
             return Err(Error::Unauthorized);
         }
         let signer = node_field(head, "racer-signer")?;
-        let chain = chain.ok_or(Error::Unauthorized)?;
         if fingerprint(head)? != *chain.fingerprint() {
             return Err(Error::Unauthorized);
         }
@@ -364,10 +393,9 @@ impl Signatures {
             > now
                 .checked_add(Duration::from_secs(5))
                 .ok_or(Error::Unauthorized)?
-            || fresh
-                && now
-                    .duration_since(timestamp)
-                    .is_ok_and(|age| age >= Duration::from_secs(60))
+            || now
+                .duration_since(timestamp)
+                .is_ok_and(|age| age >= Duration::from_secs(60))
         {
             return Err(Error::Replay);
         }
@@ -388,11 +416,8 @@ pub fn is_auth_field(name: &str) -> bool {
         "racer-receiver",
         "racer-certificate",
         "racer-certificates",
-        "racer-chains",
-        "racer-proof-signers",
-        "racer-session",
-        "racer-direction",
         "racer-sequence",
+        "racer-mac",
         "racer-timestamp",
     ]
     .iter()
@@ -530,29 +555,25 @@ fn signature_base(head: &MessageHead) -> Result<Vec<u8>> {
     Ok(components.signature_base(&input))
 }
 
-/// Bind the exact signature base and signature without hashing payload bytes.
+/// Bind the exact proof encoding without hashing payload bytes.
 pub fn signed_digest(head: &SignedHead) -> Result<[u8; 32]> {
-    let base = signature_base(&head.head)?;
+    let bytes = Codec::new(MAX_SIGNED_HEAD).encode_head(&head.head)?;
     let mut hash = Sha256::new();
-    hash.update(b"racer-peer-v1/signed-head\0");
-    hash.update((base.len() as u64).to_be_bytes());
-    hash.update(base);
-    hash.update((head.signature.len() as u64).to_be_bytes());
-    hash.update(&head.signature);
+    hash.update(b"racer-peer-v6/proof\0");
+    hash.update((bytes.len() as u64).to_be_bytes());
+    hash.update(bytes);
     Ok(hash.finalize().into())
 }
 
-/// Current framing version. Version 5 carries direct, fixed-page exchanges
-/// only: no route budget fields, no forwarding proofs, no provider selections
-/// (`subscribe`/`selected`) and no copy offers.
-pub const VERSION: &str = "5";
+/// Current framing version. Version 6 authenticates every head after the
+/// handshake with the session MAC; proofs carry no signature.
+pub const VERSION: &str = "6";
 /// Current exchange target.
 pub const REQUEST_TARGET: &str = "/racer/peer/v1/exchange";
 /// Nodes on an exchange path: the requester and the responder.
 pub const MAX_PATH: usize = 2;
-/// Maximum retained signed HTTP head (one proof).
+/// Maximum retained HTTP head (one proof).
 ///
-/// Proofs name their chain by fingerprint, so this bounds only logical fields.
 /// The largest request proof carries 8 KiB of metadata and 8 KiB of sealed
 /// authorization, about 22 KiB in base64, plus fixed route and auth fields.
 pub const MAX_SIGNED_HEAD: usize = 32 * 1024;
@@ -560,15 +581,13 @@ pub const MAX_SIGNED_HEAD: usize = 32 * 1024;
 const fn base64_len(n: usize) -> usize {
     n.div_ceil(3) * 4
 }
-/// Outer session fields, framing, and the sender-local proof-signer hint.
+/// Outer session fields, framing, and the native control proof.
 const OUTER_HEAD: usize = 16 * 1024;
 /// Maximum expanded envelope and its outer authentication head: the proof
-/// framed with its detached signature, the most chains one message can
-/// attach, and the outer session fields.
-pub const MAX_ENVELOPE_HEAD: usize =
-    base64_len(64 + MAX_SIGNED_HEAD) + 64 + MAX_CHAINS_FIELD + OUTER_HEAD;
-/// Canonical signature profile tag.
-pub const PROFILE: &str = "racer-peer-v2";
+/// and the outer session fields.
+pub const MAX_ENVELOPE_HEAD: usize = base64_len(MAX_SIGNED_HEAD) + 64 + OUTER_HEAD;
+/// Canonical handshake signature profile tag.
+pub const PROFILE: &str = "racer-peer-v3";
 /// Maximum ordinary canonical field or head.
 pub const MAX_HEAD: usize = 64 * 1024;
 /// Maximum opaque payload admitted by this wire profile, including the AEAD tag.
@@ -739,12 +758,6 @@ pub fn encode_envelope(
             value: encode_signed(&authentication.original)?,
         },
     ];
-    // Sender-local hint: the carrying session replaces it with the chains this
-    // session has not yet sent, so no proof is decoded again on the send path.
-    headers.push(Header {
-        name: PROOF_SIGNERS.into(),
-        value: binary(&fingerprint(&authentication.original.head)?).into_bytes(),
-    });
     if !response {
         headers.push(Header::new("host", b""));
     }
@@ -795,31 +808,12 @@ pub fn is_overloaded(head: &MessageHead) -> bool {
     )
 }
 
-/// Unsigned sender-local field naming every proof signer's chain fingerprint.
-pub(crate) const PROOF_SIGNERS: &str = "racer-proof-signers";
-
-/// Parse the proof-signer hint written by [`encode_envelope`].
-pub(crate) fn proof_signers(value: &[u8]) -> Result<Vec<[u8; 32]>> {
-    let mut signers = Vec::new();
-    for part in value.split(|b| *b == b',') {
-        if signers.len() == MAX_CHAINS_PER_MESSAGE {
-            return Err(Error::InvalidRequest);
-        }
-        signers.push(
-            decode_binary(part)?
-                .try_into()
-                .map_err(|_| Error::InvalidRequest)?,
-        );
-    }
-    Ok(signers)
-}
-
-/// Decode framing and resolve every proof's chain from its carrier, normally the
-/// session that admitted the message. Callers separately verify proofs.
+/// Decode framing and attribute the proof to its carrier, normally the session
+/// that admitted the message. Callers separately verify proofs.
 pub fn decode_envelope(
     head: MessageHead,
     response: bool,
-    chains: &dyn Chains,
+    carrier: &dyn Carrier,
 ) -> Result<(ForwardedHead, usize)> {
     match (&head.start, response) {
         (StartLine::Request { method, target }, false)
@@ -861,11 +855,10 @@ pub fn decode_envelope(
             }
             "racer-original" => {
                 let mut proof = decode_signed(&header.value)?;
-                resolve(&mut proof, chains)?;
+                resolve(&mut proof, carrier)?;
                 original = Some(Arc::new(proof));
             }
-            // Present only when no session consumed it, as in sessionless fixtures.
-            "connection" | "host" | PROOF_SIGNERS => {}
+            "connection" | "host" => {}
             _ => return Err(Error::InvalidRequest),
         }
     }
@@ -881,37 +874,27 @@ pub fn decode_envelope(
     ))
 }
 
-/// Frame one detached signature followed by its exact HTTP head in padded base64.
+/// Frame one proof's exact HTTP head in padded base64.
 pub fn encode_signed(head: &SignedHead) -> Result<Vec<u8>> {
-    if head.signature.len() != 64 {
-        return Err(Error::InvalidRequest);
-    }
     let bytes = Codec::new(MAX_SIGNED_HEAD).encode_head(&head.head)?;
-    let mut framed = Vec::with_capacity(bytes.len() + 64);
-    framed.extend_from_slice(&head.signature);
-    framed.extend_from_slice(&bytes);
-    Ok(STANDARD.encode(framed).into_bytes())
+    Ok(STANDARD.encode(bytes).into_bytes())
 }
 
-/// Decode exactly one bounded signed head, rejecting trailing bytes. The chain
-/// stays unresolved until [`resolve`] consults the carrier.
+/// Decode exactly one bounded proof head, rejecting trailing bytes. The proof
+/// stays unattributed until [`resolve`] consults the carrier.
 pub fn decode_signed(bytes: &[u8]) -> Result<SignedHead> {
-    if bytes.len() > (MAX_SIGNED_HEAD + 64).div_ceil(3) * 4 {
+    if bytes.len() > base64_len(MAX_SIGNED_HEAD) {
         return Err(Error::InvalidRequest);
     }
     let decoded = STANDARD.decode(bytes).map_err(|_| Error::InvalidRequest)?;
-    if STANDARD.encode(&decoded).as_bytes() != bytes || decoded.len() <= 64 {
+    if STANDARD.encode(&decoded).as_bytes() != bytes || decoded.is_empty() {
         return Err(Error::InvalidRequest);
     }
     let (head, consumed) = Codec::new(MAX_SIGNED_HEAD)
-        .decode_head(&decoded[64..])?
+        .decode_head(&decoded)?
         .ok_or(Error::InvalidRequest)?;
-    if consumed != decoded.len() - 64 {
+    if consumed != decoded.len() {
         return Err(Error::InvalidRequest);
     }
-    Ok(SignedHead {
-        head,
-        signature: decoded[..64].to_vec(),
-        chain: None,
-    })
+    Ok(SignedHead { head, peer: None })
 }

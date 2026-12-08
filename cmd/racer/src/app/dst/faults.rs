@@ -195,38 +195,18 @@ impl Harness {
             );
             self.coverage.action("peer-replay");
         } else {
-            // The envelope wraps the signed original in a base64 field. Mutate the
-            // signed signature before encoding so the outer HTTP remains legal.
-            let original = &envelope.original;
-            let mut signed = clone_head(original);
-            let signature = signed
-                .head
-                .headers
-                .iter_mut()
-                .find(|h| h.name.eq_ignore_ascii_case("signature"))
-                .unwrap();
-            let at = signature.value.iter().position(|b| *b == b':').unwrap() + 1;
-            signature.value[at] = if signature.value[at] == b'A' {
-                b'B'
-            } else {
-                b'A'
-            };
-            signed.signature[0] ^= 1;
-            let wire = encode_envelope(
-                &crate::peer::forwarding::ForwardedHead {
-                    original: Arc::new(signed),
-                },
-                false,
-                0,
-            )
-            .unwrap();
+            // A head carrying a forged session MAC on a socket that never
+            // completed a handshake must be rejected.
+            let mut wire = encode_envelope(&envelope, false, 0).unwrap();
+            p::push(&mut wire, "racer-sequence", 1);
+            p::push(&mut wire, "racer-mac", p::binary(&[0; 32]));
             let bytes = Codec::new(32768).encode_head(&wire).unwrap();
             let response = self.raw_peer(receiver, bytes);
             assert!(
                 !response.starts_with(b"HTTP/1.1 200"),
-                "corrupted signature accepted"
+                "forged session MAC accepted"
             );
-            self.coverage.action("peer-signature-corruption");
+            self.coverage.action("peer-mac-forgery");
         }
     }
 

@@ -56,14 +56,13 @@ use retry::NativeRetry;
 // Public contracts always compile; native FFI is gated by `rdma`. The node owner
 // runs on its own thread (`rdma_verbs::OwnerRole`); I/O workers use `Links`.
 
-/// Signed setup extension of an `RdmaLink` request and response.
+/// Setup extension of an `RdmaLink` request and response.
 pub const SETUP_HEADER: &str = "racer-rdma-setup";
 pub const SETUP_BINDING_HEADER: &str = "racer-rdma-setup-binding";
-/// Signed `Complete` extension naming the written grant.
+/// `Complete` extension naming the written grant.
 pub const COMPLETION_HEADER: &str = "racer-rdma-complete";
-/// The security owner must cover these extension headers in the signature's
-/// component list. VerifiedHead establishes identity and freshness; the connection
-/// session performs replay admission before native control dispatch.
+/// One bounded base64 extension of an attributed proof. The carrying session
+/// MAC authenticates every field of the head and admits it exactly once.
 pub(crate) fn signed_value(head: &VerifiedHead, name: &str, bound: usize) -> Result<Vec<u8>> {
     let value = head
         .signed()
@@ -72,17 +71,6 @@ pub(crate) fn signed_value(head: &VerifiedHead, name: &str, bound: usize) -> Res
         .ok_or(Error::Unauthorized)?;
     if value.len() > bound * 2 {
         return Err(Error::InvalidRequest);
-    }
-    // Require the extension to be explicitly signed, not merely present in a
-    // verified message. The signature-input grammar uses quoted component names.
-    let input = head
-        .signed()
-        .head
-        .unique("signature-input")?
-        .ok_or(Error::Unauthorized)?;
-    let quoted = format!("\"{name}\"");
-    if !input.windows(quoted.len()).any(|w| w == quoted.as_bytes()) {
-        return Err(Error::Unauthorized);
     }
     let bytes = STANDARD.decode(value).map_err(|_| Error::InvalidRequest)?;
     if bytes.len() > bound || STANDARD.encode(&bytes).as_bytes() != value {
@@ -446,7 +434,7 @@ pub(crate) mod tests {
     pub(crate) mod session_tests {
         use super::*;
         #[test]
-        fn real_signed_setup_rejects_tampering_and_replay() {
+        fn setup_proof_values_are_bounded_and_attributed() {
             use crate::peer::protocol::Signatures;
             use crate::peer::protocol::SignedHead;
             use crate::test_support::security::CLUSTER;
@@ -528,8 +516,7 @@ pub(crate) mod tests {
                 signed_value(&verified, SETUP_BINDING_HEADER, 32).unwrap(),
                 Sha256::digest(&setup).as_slice()
             );
-            // A value present in the verified head but outside the signature's
-            // component list is refused.
+            // An absent extension is refused.
             assert_eq!(
                 signed_value(&verified, "racer-unsigned", 32),
                 Err(Error::Unauthorized)
@@ -539,21 +526,13 @@ pub(crate) mod tests {
                 Err(Error::InvalidRequest)
             );
             let (signed, _) = verified.into_parts();
-            let replay = SignedHead {
+            let mut copy = SignedHead {
                 head: signed.head,
-                signature: signed.signature,
-                chain: signed.chain,
+                peer: None,
             };
-            signatures.verify_proof(replay).unwrap();
-            let mut tampered = signatures.sign(head()).unwrap();
-            tampered
-                .head
-                .headers
-                .iter_mut()
-                .find(|h| h.name == SETUP_HEADER)
-                .unwrap()
-                .value[0] = b'A';
-            assert!(signatures.verify_proof(tampered).is_err());
+            assert!(signatures.verify_historical(&copy).is_err(), "unattributed");
+            copy.peer = signed.peer;
+            signatures.verify_proof(copy).unwrap();
         }
     }
 
