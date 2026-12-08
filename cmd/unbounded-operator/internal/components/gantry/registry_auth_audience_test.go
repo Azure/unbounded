@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -396,22 +397,30 @@ func TestRegistryAuthMembershipEventsIgnoreStatusAndUnrelatedLabels(t *testing.T
 }
 
 func TestRegistryAuthEventsCoalesceWithoutIdlePolling(t *testing.T) {
-	q := workqueue.NewTypedRateLimitingQueue(workqueue.NewTypedItemExponentialFailureRateLimiter[ctrl.Request](time.Millisecond, time.Second))
-	defer q.ShutDown()
+	synctest.Test(t, func(t *testing.T) {
+		q := workqueue.NewTypedRateLimitingQueue(workqueue.NewTypedItemExponentialFailureRateLimiter[ctrl.Request](time.Millisecond, time.Second))
+		defer q.ShutDown()
 
-	h := registryAuthAudienceEvents()
-	for i := range 10000 {
-		h.Create(t.Context(), event.CreateEvent{Object: audienceNode(fmt.Sprintf("flex-%d", i))}, q)
-	}
+		h := registryAuthAudienceEvents()
+		for i := range 10000 {
+			h.Create(t.Context(), event.CreateEvent{Object: audienceNode(fmt.Sprintf("flex-%d", i))}, q)
+		}
 
-	require.Eventually(t, func() bool { return q.Len() == 1 }, time.Second, 5*time.Millisecond)
+		synctest.Wait()
+		require.Zero(t, q.Len(), "events should wait for the coalescing delay")
 
-	key, shutdown := q.Get()
-	require.False(t, shutdown)
-	require.Equal(t, ctrl.Request{}, key)
-	q.Done(key)
-	time.Sleep(300 * time.Millisecond)
-	require.Zero(t, q.Len(), "no timer should requeue a converged controller")
+		time.Sleep(250 * time.Millisecond)
+		synctest.Wait()
+		require.Equal(t, 1, q.Len())
+
+		key, shutdown := q.Get()
+		require.False(t, shutdown)
+		require.Equal(t, ctrl.Request{}, key)
+		q.Done(key)
+		time.Sleep(300 * time.Millisecond)
+		synctest.Wait()
+		require.Zero(t, q.Len(), "no timer should requeue a converged controller")
+	})
 }
 
 func TestRegistryAuthReadinessEventsIgnoreIntermediateRolloutProgress(t *testing.T) {
