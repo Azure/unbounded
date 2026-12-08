@@ -1095,6 +1095,15 @@ notices:
     license:
       - name: MIT License
         link: https://docs.rs/crate/tokio/1.54.1/source/LICENSE
+  - dependency: toml
+    ecosystem: cargo
+    copyright:
+      - Copyright (c) Individual contributors
+    license:
+      - name: Apache License, Version 2.0
+        link: https://docs.rs/crate/toml/0.9.12+spec-1.1.0/source/LICENSE-APACHE
+      - name: MIT License
+        link: https://docs.rs/crate/toml/0.9.12+spec-1.1.0/source/LICENSE-MIT
   - dependency: x509-parser
     ecosystem: cargo
     copyright:

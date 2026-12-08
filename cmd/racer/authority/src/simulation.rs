@@ -182,6 +182,21 @@ pub struct Committed {
     pub term: Term,
 }
 
+/// The fields of a stored state record that [`KubeView::committed`] reports.
+#[derive(serde::Deserialize)]
+struct Record {
+    sequence: u64,
+    #[serde(default)]
+    keyring: Option<RecordKeyring>,
+    term: Term,
+}
+
+#[derive(serde::Deserialize)]
+struct RecordKeyring {
+    #[serde(default)]
+    generation: u64,
+}
+
 /// Read access and fault injection on a [`FakeKube`].
 #[derive(Clone)]
 pub struct KubeView(FakeApi);
@@ -191,11 +206,11 @@ impl KubeView {
     pub fn committed(&self) -> Option<Committed> {
         let secret = self.0.object(&state_path())?;
         let bytes = STANDARD.decode(secret["data"]["state"].as_str()?).ok()?;
-        let record: Value = serde_json::from_slice(&bytes).ok()?;
+        let record: Record = serde_json::from_slice(&bytes).ok()?;
         Some(Committed {
-            sequence: record["sequence"].as_u64()?,
-            keyring_generation: record["keyring"]["generation"].as_u64().unwrap_or(0),
-            term: serde_json::from_value(record["term"].clone()).ok()?,
+            sequence: record.sequence,
+            keyring_generation: record.keyring.map_or(0, |k| k.generation),
+            term: record.term,
         })
     }
 

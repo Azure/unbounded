@@ -2,10 +2,10 @@
 //!
 //! Values live in the checked-in `costs.toml` (crate root), so every scenario
 //! prices the same operation the same way and recalibration is a data change.
-//! The file documents the source of every constant. The format is a strict
-//! TOML subset parsed here by hand (no TOML crate is in the lockfile):
-//! `[section]` headers, `key = <unsigned integer>` lines with optional `_`
-//! separators, and `#` comments. Unknown, duplicate or missing keys are errors.
+//! The file documents the source of every constant. Unknown, duplicate or
+//! missing keys are errors.
+use serde::Deserialize;
+
 use crate::engine::{Nanos, SECONDS};
 
 /// The checked-in table.
@@ -22,66 +22,38 @@ pub struct Costs {
     pub disk_latency_ns: Nanos,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Table {
+    nic: Nic,
+    disk: Disk,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Nic {
+    bytes_per_sec: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Disk {
+    read_bytes_per_sec: u64,
+    write_bytes_per_sec: u64,
+    latency_ns: Nanos,
+}
+
 impl Costs {
-    /// Every `(section, key)` the table must contain.
-    pub const KEYS: &[(&str, &str)] = &[
-        ("nic", "bytes_per_sec"),
-        ("disk", "read_bytes_per_sec"),
-        ("disk", "write_bytes_per_sec"),
-        ("disk", "latency_ns"),
-    ];
-
-    fn slot(&mut self, section: &str, key: &str) -> Option<&mut u64> {
-        Some(match (section, key) {
-            ("nic", "bytes_per_sec") => &mut self.nic_bytes_per_sec,
-            ("disk", "read_bytes_per_sec") => &mut self.disk_read_bytes_per_sec,
-            ("disk", "write_bytes_per_sec") => &mut self.disk_write_bytes_per_sec,
-            ("disk", "latency_ns") => &mut self.disk_latency_ns,
-            _ => return None,
-        })
-    }
-
-    /// Parse a cost table. Errors name the 1-based line.
+    /// Parse a cost table.
     pub fn parse(text: &str) -> Result<Self, String> {
-        let mut costs = Self::default();
-        let mut seen = vec![false; Self::KEYS.len()];
-        let mut section = String::new();
-        for (n, raw) in text.lines().enumerate() {
-            let line = raw.split('#').next().unwrap_or("").trim();
-            let err = |m: &str| format!("costs line {}: {m}: {raw:?}", n + 1);
-            if line.is_empty() {
-                continue;
-            }
-            if let Some(name) = line.strip_prefix('[') {
-                section = name
-                    .strip_suffix(']')
-                    .ok_or_else(|| err("unterminated section"))?
-                    .trim()
-                    .to_owned();
-                continue;
-            }
-            let (key, value) = line
-                .split_once('=')
-                .ok_or_else(|| err("expected key = value"))?;
-            let key = key.trim();
-            let value = value.trim().replace('_', "");
-            let value: u64 = value
-                .parse()
-                .map_err(|_| err("expected unsigned integer"))?;
-            let index = Self::KEYS
-                .iter()
-                .position(|k| *k == (section.as_str(), key))
-                .ok_or_else(|| err("unknown key"))?;
-            if std::mem::replace(&mut seen[index], true) {
-                return Err(err("duplicate key"));
-            }
-            *costs.slot(&section, key).expect("KEYS and slot agree") = value;
-        }
-        if let Some(i) = seen.iter().position(|s| !s) {
-            let (s, k) = Self::KEYS[i];
-            return Err(format!("costs: missing [{s}] {k}"));
-        }
-        Ok(costs)
+        let Table { nic, disk } =
+            toml::from_str(text).map_err(|error| format!("costs: {error}"))?;
+        Ok(Self {
+            nic_bytes_per_sec: nic.bytes_per_sec,
+            disk_read_bytes_per_sec: disk.read_bytes_per_sec,
+            disk_write_bytes_per_sec: disk.write_bytes_per_sec,
+            disk_latency_ns: disk.latency_ns,
+        })
     }
 
     /// The checked-in table ([`COSTS_TOML`]).
@@ -126,44 +98,48 @@ mod tests {
     #[test]
     fn checked_in_table_parses_with_every_key() {
         let costs = Costs::checked_in();
-        let mut probe = costs;
-        for (s, k) in Costs::KEYS {
-            assert!(*probe.slot(s, k).unwrap() > 0, "[{s}] {k} is zero");
-        }
+        assert!(costs.nic_bytes_per_sec > 0);
+        assert!(costs.disk_read_bytes_per_sec > 0);
+        assert!(costs.disk_write_bytes_per_sec > 0);
+        assert!(costs.disk_latency_ns > 0);
     }
 
     #[test]
     fn parser_rejects_bad_tables() {
         let good = COSTS_TOML;
         let cases = [
-            (good.replace("[nic]", "[nic"), "unterminated"),
+            (good.replace("[nic]", "[nic"), "unclosed table"),
             (
                 good.replace("bytes_per_sec = 1_250_000_000", "bytes_per_sec = fast"),
-                "unsigned",
+                "invalid boolean",
             ),
             (
                 good.replace("bytes_per_sec = 1_250_000_000", "bytes_per_sec 1"),
-                "key = value",
+                "key with no value",
             ),
             (
                 good.replace("bytes_per_sec = 1_250_000_000", "byte_per_sec = 1"),
-                "unknown",
+                "unknown field",
             ),
             (
                 good.replace(
                     "bytes_per_sec = 1_250_000_000",
                     "bytes_per_sec = 1\nbytes_per_sec = 2",
                 ),
-                "duplicate",
+                "duplicate key",
             ),
             (
                 good.replace("bytes_per_sec = 1_250_000_000", ""),
-                "missing [nic] bytes_per_sec",
+                "missing field `bytes_per_sec`",
+            ),
+            (
+                good.replace("bytes_per_sec = 1_250_000_000", "bytes_per_sec = -1"),
+                "invalid value",
             ),
         ];
         for (text, needle) in cases {
             let err = Costs::parse(&text).unwrap_err();
-            assert!(err.contains(needle), "{err}");
+            assert!(err.contains(needle), "{needle}: {err}");
         }
     }
 

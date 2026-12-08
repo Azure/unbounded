@@ -2,7 +2,7 @@
 # way.
 #
 # Every value is an unsigned integer (underscores allowed). Sections and keys
-# are fixed; `racer_dst::costs::Costs::parse` rejects unknown or missing keys.
+# are fixed; `racer_dst::costs::Costs::parse` rejects unknown, duplicate or missing keys.
 # Recalibrate when the measured baselines move by more than 10%.
 #
 # Sources:
