@@ -664,8 +664,8 @@ fn real_sdk_connection_age_sustained() {
 // workloads, but budget shared crypto rather than doubling every shard count.
 fn profile_thread_cap(io_shards: usize) -> usize {
     assert!([1, 2, 4].contains(&io_shards));
-    // I/O shards, crypto helpers, and the shared job thread.
-    io_shards + io_shards.div_ceil(2) + racer_io::xthread::job::THREADS
+    // I/O shards, crypto helpers, and the shared job and Azure token threads.
+    io_shards + io_shards.div_ceil(2) + racer::config::AUXILIARY_THREADS
 }
 
 fn profile_plan(io_shards: usize) -> racer::worker::AffinityPlan {
@@ -693,7 +693,7 @@ fn profile_plan(io_shards: usize) -> racer::worker::AffinityPlan {
 fn capped_profiles_count_io_shards_and_unique_crypto_threads() {
     use racer::worker::AffinityPlan;
     let mut config = enrollment_io::default_config(CLUSTER);
-    for (io, crypto, cap) in [(1, 1, 3), (2, 1, 4), (4, 2, 7)] {
+    for (io, crypto, cap) in [(1, 1, 4), (2, 1, 5), (4, 2, 8)] {
         config.max_threads = profile_thread_cap(io);
         assert_eq!(config.max_threads, cap);
         let plan = AffinityPlan::from_topology(
@@ -715,7 +715,7 @@ fn capped_profiles_count_io_shards_and_unique_crypto_threads() {
         .unwrap();
         assert_eq!(plan.pairs.len(), io);
         assert_eq!(plan.crypto_groups().len(), crypto);
-        assert_eq!(io + crypto + racer_io::xthread::job::THREADS, cap);
+        assert_eq!(io + crypto + racer::config::AUXILIARY_THREADS, cap);
     }
 }
 
@@ -831,11 +831,11 @@ impl Process {
         if let Some(plan) = &expected_plan {
             command.env(
                 "RACER_MAX_THREADS",
-                (plan.max_threads + racer_io::xthread::job::THREADS).to_string(),
+                (plan.max_threads + racer::config::AUXILIARY_THREADS).to_string(),
             );
         } else {
             command.envs([
-                ("RACER_MAX_THREADS", "3"),
+                ("RACER_MAX_THREADS", "4"),
                 ("RACER_ENABLE_RDMA", "false"),
                 ("RACER_PLAINTEXT_BYTES", "67108864"),
                 ("RACER_CIPHERTEXT_BYTES", "167772160"),
@@ -947,7 +947,9 @@ impl Process {
                     .iter()
                     .filter(|name| !name.starts_with("iou-wrk-"))
                     .count(),
-                plan.pairs.len() + plan.crypto_groups().len(),
+                plan.pairs.len()
+                    + plan.crypto_groups().len()
+                    + racer::origin::azure::tokens::THREADS,
                 "application thread count must match the capped plan: {names:?}"
             );
         }
@@ -1527,9 +1529,9 @@ impl ThreadUsage {
 #[ignore = "requires root, private mount namespaces, io_uring and O_DIRECT"]
 fn idle_process_threads_sleep_instead_of_polling() {
     // Ask for two I/O lanes per crypto helper, as on production nodes, so
-    // helper shards and lanes both have to stay asleep. One more thread is
-    // the shared job thread.
-    const THREADS: &str = "7";
+    // helper shards and lanes both have to stay asleep. Two more threads are
+    // the shared job and Azure token threads.
+    const THREADS: &str = "8";
     const WINDOW: Duration = Duration::from_secs(5);
     // The cap is an upper bound. CPU quota, allowed cores, and NUMA layout
     // decide the actual plan, so check it here and expect what it produces.

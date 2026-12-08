@@ -24,7 +24,7 @@ func TestValidateDataplaneConfigAccepts(t *testing.T) {
 		"gpu":                        {"RACER_ENABLE_GPU": "true", "RACER_NVIDIA": "cdi"},
 		"booleans and enums":         {"RACER_PPROF_ENABLED": "true", "RACER_ENABLE_RDMA": "false", "RACER_ENABLE_GPU": "auto", "RACER_NVIDIA": "off"},
 		"leading zeros":              {"RACER_MAX_THREADS": "0005", "RACER_DISK_PERCENT": "050"},
-		"below managed floor":        {"RACER_MAX_THREADS": "3"},
+		"below managed floor":        {"RACER_MAX_THREADS": "4"},
 		"disk percent bounds":        {"RACER_DISK_PERCENT": "1"},
 		"disk percent maximum":       {"RACER_DISK_PERCENT": "95"},
 		"every setting":              {"RACER_MAX_THREADS": "8", "RACER_DISK_PERCENT": "80", "RACER_ENABLE_RDMA": "true", "RACER_ENABLE_GPU": "false", "RACER_CONTROL_SEATS": "3", "RACER_NVIDIA": "env", "RACER_PPROF_ENABLED": "false"},
@@ -49,7 +49,7 @@ func TestValidateDataplaneConfigRejects(t *testing.T) {
 		{"RACER_DISK_PERCENT", "96", "from 1 to 95"},
 		{"RACER_DISK_PERCENT", "50%", "from 1 to 95"},
 		{"RACER_DISK_PERCENT", "", "must not be empty"},
-		{"RACER_MAX_THREADS", "2", "from 3 to"},
+		{"RACER_MAX_THREADS", "2", "from 4 to"},
 		{"RACER_MAX_THREADS", "x", "must be an integer"},
 		{"RACER_MAX_THREADS", strings.Repeat("1", 4097), "at most 4096 bytes"},
 		{"RACER_CONTROL_SEATS", "17", "auto or an integer"},
@@ -86,14 +86,14 @@ func TestValidateDataplaneMaxThreadsRDMAOwner(t *testing.T) {
 		rdma, threads string
 		warn          bool
 	}{
-		{"", "4", true},
-		{"auto", "4", true},
-		{"true", "4", true},
-		{"false", "4", false},
-		{"false", "3", true},
-		{"", "5", false},
-		{"auto", "5", false},
-		{"true", "5", false},
+		{"", "5", true},
+		{"auto", "5", true},
+		{"true", "5", true},
+		{"false", "5", false},
+		{"false", "4", true},
+		{"", "6", false},
+		{"auto", "6", false},
+		{"true", "6", false},
 	} {
 		t.Run(tc.rdma+"/"+tc.threads, func(t *testing.T) {
 			data := map[string]string{"RACER_MAX_THREADS": tc.threads}
@@ -160,11 +160,11 @@ func TestBelowFloorMaxThreadsConverges(t *testing.T) {
 		data    map[string]string
 		warning bool
 	}{
-		{"rdma auto raises three", map[string]string{"RACER_MAX_THREADS": "3"}, true},
 		{"rdma auto raises four", map[string]string{"RACER_MAX_THREADS": "4"}, true},
-		{"rdma true raises four", map[string]string{"RACER_MAX_THREADS": "4", "RACER_ENABLE_RDMA": "true"}, true},
-		{"rdma false accepts four", map[string]string{"RACER_MAX_THREADS": "4", "RACER_ENABLE_RDMA": "false"}, false},
-		{"rdma false raises three", map[string]string{"RACER_MAX_THREADS": "3", "RACER_ENABLE_RDMA": "false"}, true},
+		{"rdma auto raises five", map[string]string{"RACER_MAX_THREADS": "5"}, true},
+		{"rdma true raises five", map[string]string{"RACER_MAX_THREADS": "5", "RACER_ENABLE_RDMA": "true"}, true},
+		{"rdma false accepts five", map[string]string{"RACER_MAX_THREADS": "5", "RACER_ENABLE_RDMA": "false"}, false},
+		{"rdma false raises four", map[string]string{"RACER_MAX_THREADS": "4", "RACER_ENABLE_RDMA": "false"}, true},
 		{"above floor", map[string]string{"RACER_MAX_THREADS": "8", "RACER_ENABLE_RDMA": "true"}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

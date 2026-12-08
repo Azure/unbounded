@@ -37,6 +37,9 @@ const INVALIDATE_INTERVAL: Duration = Duration::from_secs(10);
 /// Longest one token refresh may take on the node-wide refresher.
 const REFRESH_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Threads this module may start; the thread plan reserves them.
+pub const THREADS: usize = 1;
+
 /// Token cache identity: (kind, client ID, tenant ID).
 type Key = (u8, Option<String>, Option<String>);
 
@@ -63,13 +66,19 @@ fn provider(credential: &AzureCredential) -> Option<(Key, AzureCredential)> {
     }
 }
 
+/// The node-wide refresher's request sender and thread.
+struct Refresher {
+    sender: std::sync::mpsc::Sender<Arc<AzureTokenCache>>,
+    thread: std::thread::JoinHandle<()>,
+}
+
 /// Node-wide token caches, shared by every worker, and the one refresher.
 pub struct AzureTokenCaches {
     endpoints: AuthEndpoints,
     /// Weak, so a credential no worker uses any more drops its cache (and its
     /// tokens). Workers own the caches while they hold a token read.
     caches: Mutex<HashMap<Key, std::sync::Weak<AzureTokenCache>>>,
-    refresher: Mutex<Option<std::sync::mpsc::Sender<Arc<AzureTokenCache>>>>,
+    refresher: Mutex<Option<Refresher>>,
 }
 
 impl AzureTokenCaches {
@@ -90,9 +99,41 @@ impl AzureTokenCaches {
             .name("racer-azure-token".into())
             .spawn(move || refresher_main(receiver, limits, ctx));
         match spawned {
-            Ok(_) => *self.refresher.lock().unwrap_or_else(|e| e.into_inner()) = Some(sender),
+            Ok(thread) => {
+                *self.refresher.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(Refresher { sender, thread });
+            }
             Err(error) => eprintln!("racer: stage=azure-token-refresher error={error}"),
         }
+    }
+
+    /// Stop the refresher and wait up to `timeout` for its thread to exit.
+    /// Returns whether the thread was joined.
+    ///
+    /// Dropping the request sender ends the receive loop once any in-flight
+    /// token request completes. That request is bounded by `REFRESH_TIMEOUT`;
+    /// if it outlasts `timeout`, the thread is detached so process teardown
+    /// cannot hang on it.
+    pub(crate) fn shutdown(&self, timeout: Duration) -> bool {
+        let Some(refresher) = self
+            .refresher
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        else {
+            return true;
+        };
+        let Refresher { sender, thread } = refresher;
+        drop(sender);
+        let deadline = Instant::now() + timeout;
+        while !thread.is_finished() {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            std::thread::sleep((deadline - now).min(Duration::from_millis(1)));
+        }
+        thread.join().is_ok()
     }
 
     #[cfg(test)]
@@ -113,7 +154,8 @@ impl AzureTokenCaches {
             .refresher
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .clone();
+            .as_ref()
+            .map(|refresher| refresher.sender.clone());
         match sender {
             Some(sender) => {
                 if sender.send(cache.clone()).is_err() {
@@ -451,6 +493,27 @@ mod tests {
         .unwrap()
         .unwrap();
         String::from_utf8(token.as_bytes().to_vec()).unwrap()
+    }
+
+    #[test]
+    fn shutdown_stops_and_joins_the_refresher() {
+        let caches = AzureTokenCaches::new(AuthEndpoints {
+            imds: RemoteEndpoint::http("127.0.0.1", 9).unwrap(),
+            authority: "https://login.microsoftonline.com/".into(),
+            federated_token_file: None,
+            tls: None,
+        });
+        assert!(!caches.has_refresher());
+        caches.start_refresher(
+            crate::config::Limits::default(),
+            racer_io::WorkerCtx::host(),
+        );
+        assert!(caches.has_refresher());
+
+        assert!(caches.shutdown(Duration::from_secs(30)));
+        assert!(!caches.has_refresher());
+        // Shutdown is idempotent once the thread has been joined.
+        assert!(caches.shutdown(Duration::from_secs(1)));
     }
 
     #[test]

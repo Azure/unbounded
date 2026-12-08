@@ -33,9 +33,9 @@ const (
 	dataplaneConfigHash    = "unbounded-cloud.io/racer-settings-hash"
 
 	// minThreads covers one I/O worker, one crypto helper, the job
-	// thread, and the dedicated control plane thread. It applies only when
-	// RACER_ENABLE_RDMA is false.
-	minThreads = 4
+	// thread, the Azure token refresher, and the dedicated control plane
+	// thread. It applies only when RACER_ENABLE_RDMA is false.
+	minThreads = 5
 
 	// minThreadsRDMA adds the RDMA owner thread, which the dataplane
 	// reserves whenever RACER_ENABLE_RDMA is auto (with hardware present)

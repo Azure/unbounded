@@ -356,7 +356,7 @@ error that names the variable, the value, and the rule.
 
 | Variable | Default | Accepted | Description |
 | --- | --- | --- | --- |
-| `RACER_MAX_THREADS` | Unset: no cap | 3..2^64-1 | Total I/O, crypto, job, RDMA owner (when RDMA is enabled), and managed control threads. The one job thread encodes checkpoints. Managed deployments raise a lower cap to 5, or 4 when `RACER_ENABLE_RDMA` is `false`, and log a warning. Kernel io_uring workers are not counted. |
+| `RACER_MAX_THREADS` | Unset: no cap | 4..2^64-1 | Total I/O, crypto, job, Azure token, RDMA owner (when RDMA is enabled), and managed control threads. The one job thread encodes checkpoints and the Azure token thread refreshes node-wide credentials. Managed deployments raise a lower cap to 6, or 5 when `RACER_ENABLE_RDMA` is `false`, and log a warning. Kernel io_uring workers are not counted. |
 | `RACER_DISK_PERCENT` | Unset: automatic | 1..95 % | Percentage of the slab directory's filesystem the file-mode cache may use, reduced so the filesystem stays at most 95% full. Unset sizes it automatically: a filesystem mounted at the slab directory itself may fill to 95%; on any other filesystem the cache takes at most 50% and keeps it at most 75% full, below the kubelet's default image garbage collection (85%) and eviction (90%) thresholds. A restart keeps the current slab size while it fits, unless the new size is at least 25% larger. Ignored in device mode. |
 | `RACER_ENABLE_RDMA` | `auto` | `auto`, `true`, `false` | `auto` uses native RDMA when built in and ports exist at startup; `true` reserves RDMA resources even without ports; `false` turns it off. A device lost after startup stays disabled until the process restarts. |
 | `RACER_ENABLE_GPU` | `auto` | `auto`, `true`, `false` | `auto` turns GPU reads on at the first `gpu-read` if a usable GPU is found; `true` sets GPUs up at startup and fails without one; `false` turns them off. |
@@ -391,9 +391,10 @@ the submitting I/O worker's own on the same node, and
 another node.
 
 Automatic sizing considers CPU affinity, quota, NUMA locality, and progress reserves.
-Without `RACER_MAX_THREADS`, one unpinned control thread runs alongside the
-automatically sized I/O and crypto workers. With a cap, it consumes one slot.
-Node-wide budgets divide by final I/O worker count, not crypto thread count.
+Without `RACER_MAX_THREADS`, one unpinned control thread, the checkpoint job
+thread, and the Azure token refresher run alongside the automatically sized
+I/O and crypto workers. With a cap, each consumes one slot. Node-wide budgets
+divide by final I/O worker count, not crypto thread count.
 File-backed storage is sized from the slab filesystem and, like raw-device
 capacity, divided among them. Admission budgets are not RSS limits: allocator,
 TLS, and filesystem cache are additional.

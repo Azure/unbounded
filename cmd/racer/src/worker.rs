@@ -132,8 +132,8 @@ impl AffinityPlan {
     /// never changes membership or page-to-rail selection; unavailable hardware
     /// preserves HTTP fallback. No extra control/diagnostic threads are created.
     /// Threads outside the worker group are kept from `max_threads`: the
-    /// shared job thread (checkpoint encoding) and, with
-    /// RDMA enabled, the RDMA owner.
+    /// shared job thread (checkpoint encoding), the Azure token refresher,
+    /// and, with RDMA enabled, the RDMA owner.
     pub fn from_topology(
         config: &Config,
         topology: EffectiveTopology,
@@ -141,7 +141,7 @@ impl AffinityPlan {
     ) -> Result<Self> {
         let max_threads = config
             .max_threads
-            .checked_sub(racer_io::xthread::job::THREADS + usize::from(config.enable_rdma))
+            .checked_sub(crate::config::AUXILIARY_THREADS + usize::from(config.enable_rdma))
             .ok_or(Error::InvalidConfiguration)?;
         let cpus = topology.cpus.clone();
         let mut plan = Self::place_configured(config, max_threads, topology, rails)?;
@@ -1270,6 +1270,18 @@ mod tests {
             }
 
             #[test]
+            fn thread_plan_reserves_job_azure_token_and_rdma_threads() {
+                let mut config = crate::test_support::cluster::config(false);
+                config.max_threads = 10;
+                config.enable_rdma = false;
+                let plan = AffinityPlan::from_topology(&config, topology(16, None), &[]).unwrap();
+                assert_eq!(plan.max_threads, 10 - crate::config::AUXILIARY_THREADS);
+                config.enable_rdma = true;
+                let plan = AffinityPlan::from_topology(&config, topology(16, None), &[]).unwrap();
+                assert_eq!(plan.max_threads, 10 - crate::config::AUXILIARY_THREADS - 1);
+            }
+
+            #[test]
             fn spare_cpu_prefers_unused_core_then_local_node() {
                 let at = |cpu, core, numa| CpuLocation {
                     cpu,
@@ -1362,7 +1374,7 @@ mod tests {
                     .unwrap();
                     config.io_workers = Some(20);
                     config.crypto_helpers = Some(helpers);
-                    config.max_threads = 21 + helpers;
+                    config.max_threads = 22 + helpers;
                     let plan = AffinityPlan::from_topology(&config, hardware.clone(), &[]).unwrap();
                     assert_eq!(plan.pairs.len(), 20);
                     assert_eq!(plan.crypto_groups().len(), helpers);
