@@ -80,6 +80,38 @@ func dialRack(t *testing.T, srv *httptest.Server, slot string) *Client {
 	return c
 }
 
+func TestPoolReusesRackManagerClientAcrossRequestedDeviceIDs(t *testing.T) {
+	var managerRequests atomic.Int32
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != rackManagerPath {
+			http.NotFound(w, r)
+			return
+		}
+
+		managerRequests.Add(1)
+
+		_, _ = w.Write([]byte(rackIdentity))
+	}))
+	t.Cleanup(srv.Close)
+
+	pool := NewPool()
+	t.Cleanup(pool.Close)
+
+	fingerprint := tlsServerFingerprint(srv)
+	rackURL := srv.URL + "/7"
+
+	first, err := pool.Get(t.Context(), rackURL, fingerprint, "admin", "secret", "1")
+	require.NoError(t, err)
+	require.Equal(t, "7", first.deviceID)
+	require.Equal(t, int32(1), managerRequests.Load())
+
+	second, err := pool.Get(t.Context(), rackURL, fingerprint, "admin", "secret", "2")
+	require.NoError(t, err)
+	require.Same(t, first, second)
+	require.Equal(t, int32(1), managerRequests.Load(), "a different requested device ID must not redial a rack manager")
+}
+
 func TestRackManagerRequests(t *testing.T) {
 	var requests []string
 
@@ -267,7 +299,7 @@ func TestRackManagerDetectionPreservesTransport(t *testing.T) {
 		t.Errorf("unexpected request %s", r.URL.Path)
 	})
 
-	original := newHTTPClient(tlsServerFingerprint(srv))
+	original := newVerifiedHTTPClient(tlsServerFingerprint(srv))
 	defer original.CloseIdleConnections()
 
 	blade := &bmcSession{httpClient: original, baseURL: srv.URL + "/7", user: "admin", pass: "secret"}
@@ -408,7 +440,7 @@ func TestValidateFallbackSystemAcceptsResourceIdentity(t *testing.T) {
 			}))
 			defer srv.Close()
 
-			httpClient := newHTTPClient(tlsServerFingerprint(srv))
+			httpClient := newVerifiedHTTPClient(tlsServerFingerprint(srv))
 			defer httpClient.CloseIdleConnections()
 
 			session := &bmcSession{httpClient: httpClient, baseURL: srv.URL}
@@ -571,7 +603,7 @@ func TestRackManagerDetectionProbeTimeoutFallsBack(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	httpClient := newHTTPClient(tlsServerFingerprint(srv))
+	httpClient := newVerifiedHTTPClient(tlsServerFingerprint(srv))
 
 	httpClient.Timeout = 100 * time.Millisecond
 	defer httpClient.CloseIdleConnections()

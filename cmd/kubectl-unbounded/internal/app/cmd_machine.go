@@ -19,6 +19,7 @@ func newMachineCommandGroup(rt *machineCommandRuntime) *cobra.Command {
 		configCommandGroup(),
 		newMachineOperationCommandGroup(rt),
 		machineRegisterCommand(),
+		newMachineTrustCommand(rt),
 		newMachineNodeRebootCommand(rt),
 		newMachineHostHardRebootCommand(rt),
 		newMachineHostSoftRebootCommand(rt),

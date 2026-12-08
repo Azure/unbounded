@@ -20,11 +20,6 @@ app.kubernetes.io/component: controller
 {{- end -}}
 {{- end }}
 
-{{/*
-sha256 of the canonical (sorted, compact) JSON of the ConfigMap data. Must match
-operatorConfigHash in cmd/kubectl-unbounded/app/install.go so a re-render or
-`kubectl unbounded install` with changed settings rolls the operator.
-*/}}
 {{- define "unbounded-operator.configHash" -}}
 {{- dict "UNBOUNDED_API_SERVER_ENDPOINT" .Values.apiServerEndpoint "UNBOUNDED_IMAGE_REGISTRY" (include "unbounded-operator.registry" .) "UNBOUNDED_REAP_LEGACY_RESOURCES" (toString .Values.reapLegacyResources) | toJson | sha256sum -}}
 {{- end }}

@@ -325,8 +325,7 @@ func (h *installHandler) mutateOperatorObject(obj *unstructured.Unstructured) er
 			return fmt.Errorf("operator ConfigMap must be processed before Deployment")
 		}
 
-		// Hash the complete final ConfigMap data. Canonical JSON matches sprig's
-		// toJson in the deployment template and is independent of map order.
+		// Hash the complete final ConfigMap data.
 		if err := unstructured.SetNestedField(obj.Object, operatorConfigHash(h.operatorConfigData), "spec", "template", "metadata", "annotations", operatorConfigHashAnnotation); err != nil {
 			return fmt.Errorf("set operator config hash annotation: %w", err)
 		}

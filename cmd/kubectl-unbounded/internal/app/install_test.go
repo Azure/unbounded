@@ -1014,6 +1014,37 @@ func TestWaitForOperatorSucceedsOnCompleteRollout(t *testing.T) {
 	require.NoError(t, h.waitForOperator(context.Background()))
 }
 
+// TestOperatorConfigHashMatchesChart checks that install hashes the operator's
+// settings as the chart does, so a Helm install and kubectl-unbounded's install
+// of the same settings stamp the same value.
+func TestOperatorConfigHashMatchesChart(t *testing.T) {
+	t.Parallel()
+
+	h := &installHandler{}
+
+	var data map[string]string
+
+	_, err := h.embeddedManifestValue("ConfigMap", "unbounded-operator-config", "operator ConfigMap", func(obj *unstructured.Unstructured) (string, error) {
+		var err error
+
+		data, _, err = unstructured.NestedStringMap(obj.Object, "data")
+
+		return "", err
+	})
+	require.NoError(t, err)
+	require.NotEmpty(t, data, "the embedded operator ConfigMap has no data")
+
+	rendered, err := h.embeddedManifestValue("Deployment", "unbounded-operator", "operator Deployment", func(obj *unstructured.Unstructured) (string, error) {
+		hash, _, err := unstructured.NestedString(obj.Object, "spec", "template", "metadata", "annotations", operatorConfigHashAnnotation)
+
+		return hash, err
+	})
+	require.NoError(t, err)
+	require.NotEmpty(t, rendered, "the embedded operator Deployment has no config-hash annotation")
+
+	require.Equal(t, rendered, operatorConfigHash(data), "install's hash differs from the operator chart's configHash helper")
+}
+
 func TestMutateOperatorObjectStampsConfigHash(t *testing.T) {
 	t.Parallel()
 

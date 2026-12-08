@@ -282,7 +282,7 @@ func ServePXECmd() *cobra.Command {
 				Resolver: &resolver, Client: directClient, CacheDir: cacheDir, TFTPServer: mediaTFTPServer,
 			}
 
-			if err := (&redfish.Reconciler{Client: mgr.GetClient(), Pool: redfishPool, FileResolver: &resolver}).SetupWithManager(mgr); err != nil {
+			if err := (&redfish.Reconciler{Client: mgr.GetClient(), Pool: redfishPool}).SetupWithManager(mgr); err != nil {
 				return fmt.Errorf("setting up Redfish reconciler: %w", err)
 			}
 

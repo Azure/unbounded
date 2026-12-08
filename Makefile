@@ -46,7 +46,7 @@ RELCTL_BIN=bin/relctl
 RELCTL_CMD=./hack/cmd/relctl
 
 AGENT_ARTIFACTS_BUILDER_BIN=bin/agent-artifacts-builder
-AGENT_ARTIFACTS_BUILDER_CMD=./hack/cmd/agent-artifacts-builder
+AGENT_ARTIFACTS_BUILDER_CMD=./cmd/agent-artifacts-builder
 
 INVENTORY_AGENT_BIN=bin/inventory-agent
 INVENTORY_AGENT_CMD=./cmd/inventory/inventory-agent
@@ -1094,7 +1094,7 @@ gantry-chart-package: gantry-chart-lint ## Package the standalone Gantry Helm ch
 	@mkdir -p $(GANTRY_CHART_PACKAGE_DIR)
 	@rm -f $(GANTRY_CHART_PACKAGE_DIR)/gantry-$(GANTRY_CHART_VERSION).tgz
 	@rm -rf $(GANTRY_CHART_STAGE_DIR)
-	$(GOCMD) run ./hack/cmd/gantry-chart-stage \
+	$(GOCMD) run ./cmd/gantry/hack/gantry-chart-stage \
 		--source $(GANTRY_CHART_DIR) \
 		--output $(GANTRY_CHART_STAGE_DIR) \
 		--image-repository $(GANTRY_CHART_IMAGE_REPOSITORY)

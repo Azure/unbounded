@@ -3,7 +3,7 @@
 
 package main
 
-import "github.com/Azure/unbounded/cmd/kubectl-unbounded/app"
+import "github.com/Azure/unbounded/cmd/kubectl-unbounded/internal/app"
 
 func main() {
 	app.Run()
