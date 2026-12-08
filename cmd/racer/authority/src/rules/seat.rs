@@ -771,6 +771,13 @@ mod tests {
         markers.markers_match = false;
         assert_eq!(read(&markers), Read::FailClosed);
         assert_eq!(read(&secret(Some(Ok(b"{")), true)), Read::FailClosed);
+        // A record from an older release waits for the primary to reset it,
+        // unless this process already accepted a current record.
+        let old = br#"{"version":1,"keyring":{"roots":[]}}"#;
+        assert_eq!(read(&secret(Some(Ok(old)), true)), Read::Uninitialized);
+        let mut after = secret(Some(Ok(old)), true);
+        after.accepted_before = true;
+        assert_eq!(read(&after), Read::FailClosed);
     }
 
     #[test]

@@ -627,6 +627,79 @@ fn recreated_primary_lease_takes_over_state() {
     assert!(after["keyring"]["generation"].as_u64() >= before["keyring"]["generation"].as_u64());
 }
 
+/// Upgrade from v0.27.0: the state Secret holds a version 1 record and the
+/// seat and primary Leases carry the old annotations (per-seat serving and
+/// issuer certificates, endpoints with certificates, no cluster CA) under
+/// holders that stopped renewing. The new Pods wait for those Leases to
+/// expire, take them over, reset the state with a fresh keyring and cluster
+/// CA under the new term, and become ready.
+#[test]
+fn upgrade_from_v1_state_and_old_leases_resets() {
+    const V1: &str = r#"{"version":1,"cluster":"CLUSTER","term":{"lease_uid":"0d6f6c1e-1d1e-4c1b-9f53-3b1b8a1b2c3d","transitions":7,"holder":"racer-old/5f0e9c2b"},"writer_pod_uid":"8a7b6c5d-4e3f-4a1b-9c8d-7e6f5a4b3c2d","sequence":41,"membership_version":12,"content_hash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","membership_hash":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","publication_bytes":2048,"desired_seats":2,"keyring":{"generation":9,"keys":[],"next_rotation":1800000000,"activate_at":0,"roots":[{"der":"MIIBAA==","seat":0,"holder":"8a7b6c5d-4e3f-4a1b-9c8d-7e6f5a4b3c2d","not_after":1800000000,"retain_until":1800000000}],"retired":[]},"committed_at":1790000000,"page_bytes":1048576}"#;
+    let mut w = World::with(2, 1, |api| {
+        let path = state_path();
+        let mut s = api.object(&path).unwrap();
+        s["metadata"]["annotations"] = json!({
+            annotations::INITIALIZED: SECRET_UID,
+            annotations::CLUSTER_ID: SECRET_UID,
+        });
+        s["data"] = json!({
+            annotations::CLUSTER_KEY: STANDARD.encode(SECRET_UID),
+            annotations::STATE_KEY: STANDARD.encode(V1.replace("CLUSTER", SECRET_UID)),
+        });
+        api.put_object(&path, s);
+        let old = json!({
+            annotations::ENDPOINT: "https://10.0.0.9:8443",
+            "racer.unbounded-cloud.io/serving-certificate": "MIIBAA==",
+            "racer.unbounded-cloud.io/issuer-certificate": "MIIBAA==",
+            "racer.unbounded-cloud.io/webhook-certificate": "MIIBAA==",
+            annotations::ENDPOINTS: r#"[{"url":"https://10.0.0.9:8443","certificate":"MIIBAA==","generation":"9"}]"#,
+            annotations::CLUSTER_ID: SECRET_UID,
+            annotations::HOLDER_UID: "8a7b6c5d-4e3f-4a1b-9c8d-7e6f5a4b3c2d",
+            annotations::READY: "41",
+        });
+        for name in [
+            annotations::seat_lease(0),
+            annotations::seat_lease(1),
+            annotations::PRIMARY_LEASE.into(),
+        ] {
+            let path = lease_path(&name);
+            let mut l = api.object(&path).unwrap();
+            l["metadata"]["annotations"] = old.clone();
+            l["spec"] = json!({
+                "holderIdentity": "racer-old/5f0e9c2b",
+                "leaseDurationSeconds": 30,
+                "leaseTransitions": 7,
+                "renewTime": "2026-01-01T00:00:00.000000Z",
+            });
+            api.put_object(&path, l);
+        }
+    });
+    w.start(1);
+    w.start(2);
+    assert!(w.run_until(Duration::from_secs(180), |w| w.ready(1)
+        && w.ready(2)
+        && w.endpoints(1) == 2
+        && w.endpoints(2) == 2));
+    let record = w.record();
+    assert_eq!(record["version"], crate::rules::state::VERSION);
+    assert_eq!(record["cluster"], SECRET_UID);
+    assert!(record["keyring"]["ca"]["certificate"].is_string());
+    let primary = w
+        .api
+        .object(&lease_path(annotations::PRIMARY_LEASE))
+        .unwrap();
+    assert_eq!(record["term"]["lease_uid"], primary["metadata"]["uid"]);
+    assert!(record["term"]["transitions"].as_u64().unwrap() > 7);
+    assert!(
+        !str_at(
+            &primary,
+            &["metadata", "annotations", annotations::CLUSTER_CA]
+        )
+        .is_empty()
+    );
+}
+
 #[test]
 fn shutdown_releases_seat_and_primary_leases() {
     let delay = Arc::new(AtomicU64::new(0));

@@ -584,6 +584,60 @@ mod tests {
         assert_eq!(Shell::next_renewal(t), t + limits::LEASE_RENEW);
     }
 
+    /// The upgrade race: the new primary resets over a version 1 record
+    /// while a terminating older primary still writes one. The late write
+    /// only moves the resourceVersion, so the PUT conflicts, the re-read
+    /// decodes as fresh again, and the reset commits. The older release
+    /// cannot write over the reset record: it decodes a version it does not
+    /// know as invalid and stops before writing.
+    #[test]
+    fn late_v1_write_rereads_and_resets() {
+        let v1 = |seq: u64| {
+            let mut v = serde_json::to_value(record(seq, term(9, "old/1"))).unwrap();
+            v["version"] = 1.into();
+            v["keyring"]["roots"] = serde_json::json!([]);
+            state::decode("c", true, Some(&serde_json::to_vec(&v).unwrap()))
+        };
+        let t = Instant::now();
+        let me = term(10, "new/1");
+        let fresh = record(1, me.clone());
+        let mut s = Shell::new(me, t);
+        assert_eq!(s.begin(), Effect::ReadState);
+        let read_v1 = |seq| Event::StateRead {
+            started: t,
+            current: v1(seq),
+            high_water: None,
+            live_lease_uid: None,
+        };
+        assert_eq!(s.on(read_v1(41)), Effect::Plan);
+        assert_eq!(s.current(), None);
+        let planned = || Event::Planned {
+            now: t,
+            next: Some(fresh.clone()),
+        };
+        assert_eq!(s.on(planned()), Effect::Put(Box::new(fresh.clone())));
+        assert_eq!(
+            s.on(Event::PutDone {
+                started: t,
+                result: PutResult::Conflict
+            }),
+            Effect::ReadState
+        );
+        assert_eq!(s.on(read_v1(42)), Effect::Plan);
+        assert_eq!(s.on(planned()), Effect::Put(Box::new(fresh.clone())));
+        assert!(matches!(
+            s.on(Event::PutDone {
+                started: t,
+                result: PutResult::Ok
+            }),
+            Effect::Settle {
+                committed: true,
+                ..
+            }
+        ));
+        assert!(s.may_write());
+    }
+
     #[test]
     fn replica_acceptance_refuses_rollback() {
         let me = term(1, "a/1");

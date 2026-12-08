@@ -13,7 +13,8 @@ use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
 /// Record schema version. Version 2 holds the cluster CA instead of seat
-/// issuer roots; a version 1 record fails closed.
+/// issuer roots. A record of an older version is discarded and the cluster
+/// starts fresh, see [`decode`].
 pub const VERSION: u32 = 2;
 
 /// Largest encoded record, below the 1 MiB object limit.
@@ -86,6 +87,12 @@ fn hex64(v: &str) -> bool {
 ///
 /// Empty data is a fresh install only when the Secret was never initialized.
 /// Initialized Secrets without valid data fail closed.
+///
+/// A record written by an older release (a `version` below [`VERSION`]) is
+/// also a fresh install: its keyring and trust material cannot be carried
+/// over, and every Pod that could use them runs the older release, which
+/// refuses this version's records. The next commit replaces it under the
+/// current primary term. A newer version still fails closed.
 pub fn decode(
     secret_uid: &str,
     initialized: bool,
@@ -101,6 +108,14 @@ pub fn decode(
     }
     if data.len() > MAX_BYTES {
         return Err(StateError::TooLarge);
+    }
+    #[derive(Deserialize)]
+    struct Versioned {
+        version: u32,
+    }
+    let v: Versioned = serde_json::from_slice(data).map_err(|_| StateError::Invalid)?;
+    if v.version < VERSION {
+        return Ok(None);
     }
     let r: StateRecord = serde_json::from_slice(data).map_err(|_| StateError::Invalid)?;
     if r.version != VERSION {
@@ -334,16 +349,33 @@ mod tests {
         assert_eq!(decode(UID, true, Some(b"")), Err(StateError::Wiped));
     }
 
-    /// A version 1 record, which held seat issuer roots, and a key list
-    /// instead of the compact key table both fail closed.
+    /// A version 1 record in the v0.27.0 shape: seat issuer roots and
+    /// retired roots in the keyring, and a key list.
+    const V1_RECORD: &str = r#"{"version":1,"cluster":"11111111-1111-4111-8111-111111111111","term":{"lease_uid":"0d6f6c1e-1d1e-4c1b-9f53-3b1b8a1b2c3d","transitions":7,"holder":"racer-abcde/5f0e9c2b"},"writer_pod_uid":"8a7b6c5d-4e3f-4a1b-9c8d-7e6f5a4b3c2d","sequence":41,"membership_version":12,"content_hash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","membership_hash":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","publication_bytes":2048,"desired_seats":3,"keyring":{"generation":9,"keys":[],"next_rotation":1800000000,"activate_at":0,"roots":[{"der":"MIIBAA==","seat":0,"holder":"8a7b6c5d-4e3f-4a1b-9c8d-7e6f5a4b3c2d","not_after":1800000000,"retain_until":1800000000}],"retired":[{"sha256":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","until":1800000000}]},"committed_at":1790000000,"page_bytes":1048576}"#;
+
+    /// A record from an older release, including one whose body no longer
+    /// parses as a current record, is a fresh install rather than a failure.
+    /// Only the version decides: the cluster binding of the old record is
+    /// not checked, since the record is discarded.
     #[test]
-    fn earlier_formats_fail_closed() {
+    fn older_versions_reset() {
+        assert_eq!(decode(UID, true, Some(V1_RECORD.as_bytes())), Ok(None));
+        assert_eq!(decode(UID, false, Some(V1_RECORD.as_bytes())), Ok(None));
+        let other = "22222222-2222-4222-8222-222222222222";
+        assert_eq!(decode(other, true, Some(V1_RECORD.as_bytes())), Ok(None));
         let mut v1 = serde_json::to_value(record()).unwrap();
         v1["version"] = 1.into();
         assert_eq!(
             decode(UID, true, Some(&serde_json::to_vec(&v1).unwrap())),
-            Err(StateError::Invalid)
+            Ok(None)
         );
+        assert_eq!(decode(UID, true, Some(br#"{"version":0}"#)), Ok(None));
+    }
+
+    /// Current-version records in an older keyring shape, and records
+    /// without a numeric version, still fail closed.
+    #[test]
+    fn malformed_current_records_fail_closed() {
         let mut roots = serde_json::to_value(record()).unwrap();
         roots["keyring"]["roots"] = serde_json::json!([]);
         assert_eq!(
@@ -356,6 +388,24 @@ mod tests {
             decode(UID, true, Some(&serde_json::to_vec(&list).unwrap())),
             Err(StateError::Invalid)
         );
+        for body in [&br#"{"cluster":"x"}"#[..], br#"{"version":"1"}"#, b"[]"] {
+            assert_eq!(decode(UID, true, Some(body)), Err(StateError::Invalid));
+        }
+    }
+
+    /// The new primary stamps a fresh record over a version 1 record. An
+    /// older release reading it back sees an unknown version and stops,
+    /// and the reset record is accepted by a fresh seat.
+    #[test]
+    fn reset_record_replaces_v1() {
+        assert_eq!(decode(UID, true, Some(V1_RECORD.as_bytes())), Ok(None));
+        let mut w = Writer::new(term(0, "racer-fghij/aa"));
+        assert!(w.observe(None, None).is_ok());
+        let fresh = w.stamp(StateRecord::default(), UID, "q", 9);
+        let b = encode(&fresh).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
+        assert_ne!(v["version"], 1);
+        assert_eq!(decode(UID, true, Some(&b)).unwrap().unwrap(), fresh);
     }
 
     /// The page size is optional (older records lack it) and must be a

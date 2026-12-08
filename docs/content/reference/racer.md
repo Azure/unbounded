@@ -1259,11 +1259,12 @@ Replacing the Secret alone does not pass this check.
 Each cache has one active page key. Key rotation keeps the replaced page key as
 a decrypt-only key, so cached pages stay readable for six more rotations (seven
 readable page keys in total) before their key is dropped. Origin credential keys
-are replaced without a decrypt-only history. Upgrading to state record version
-2 and keyring bundle format version 4, which replaced per-seat issuer roots with
-the cluster CA, needs a cold cutover: stop the dataplane, delete both DaemonSet
-and ServiceAccount `racer` and the `racer-state` Secret, and let the operator
-install a new cluster identity. A version 1 record fails closed.
+are replaced without a decrypt-only history. State record version 2 replaced
+per-seat issuer roots with the cluster CA. When the primary finds a record from
+an older release, it discards it and starts the control state fresh under the
+same cluster ID: a new cluster CA and new cache keys, committed under its own
+term. Older releases refuse the newer record, so they cannot write over it. A
+record from a newer release still fails closed. See [Upgrading](#upgrading).
 
 Seats publish only committed state. A primary change preserves publication and
 keyring counters. Losing serving authority withdraws the seat rather than
