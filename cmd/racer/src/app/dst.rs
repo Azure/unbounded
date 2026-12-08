@@ -853,12 +853,7 @@ impl Node {
                 .app
                 .directory
                 .simulation_scope(Some((worker.app.worker, worker.app.coordinator.clone())));
-            completions += worker.runtime.reactor.poll_budgeted(budget).unwrap();
-            worker
-                .crypto
-                .poll_budgeted(&mut Context::from_waker(&wake::waker()), budget)
-                .unwrap();
-            worker.runtime.crypto.poll_budgeted(budget).unwrap();
+            completions += turn(&worker.runtime, &mut *worker.crypto, budget).unwrap();
             worker
                 .app
                 .poll_budgeted(&mut Context::from_waker(&wake::waker()), budget)
@@ -2336,11 +2331,7 @@ fn lifecycle(workers: &mut [LocalWorker], scope: &RequestScope, phase: Lifecycle
         .collect();
     for _ in 0..MAX_TURNS {
         for (runtime, crypto, operation) in &mut pending {
-            runtime.reactor.poll_budgeted(64).unwrap();
-            crypto
-                .poll_budgeted(&mut Context::from_waker(&wake::waker()), 64)
-                .unwrap();
-            runtime.crypto.poll_budgeted(64).unwrap();
+            turn(runtime, &mut ***crypto, 64).unwrap();
             if let Some(op) = operation
                 && let Poll::Ready(result) =
                     op.as_mut().poll(&mut Context::from_waker(&wake::waker()))
@@ -2355,15 +2346,25 @@ fn lifecycle(workers: &mut [LocalWorker], scope: &RequestScope, phase: Lifecycle
     }
     panic!("multi-worker lifecycle stalled");
 }
+/// One worker turn: reap I/O, then run the crypto service and its client.
+/// Returns the completions reaped.
+fn turn(
+    runtime: &WorkerRuntime,
+    crypto: &mut dyn crate::lifecycle::Service,
+    budget: usize,
+) -> Result<usize> {
+    let completions = runtime.reactor.poll_budgeted(budget)?;
+    crypto.poll_budgeted(&mut Context::from_waker(&wake::waker()), budget)?;
+    runtime.crypto.poll_budgeted(budget)?;
+    Ok(completions)
+}
 fn drive_local<T>(
     runtime: &WorkerRuntime,
     crypto: &mut dyn crate::lifecycle::Service,
     mut operation: Operation<'_, T>,
 ) -> Result<T> {
     for _ in 0..MAX_TURNS {
-        runtime.reactor.poll_budgeted(64)?;
-        crypto.poll_budgeted(&mut Context::from_waker(&wake::waker()), 64)?;
-        runtime.crypto.poll_budgeted(64)?;
+        turn(runtime, crypto, 64)?;
         if let Poll::Ready(result) = operation
             .as_mut()
             .poll(&mut Context::from_waker(&wake::waker()))
