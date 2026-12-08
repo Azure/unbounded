@@ -3998,7 +3998,7 @@ fn disabled_rdma_turn_does_not_refresh_inventory() {
     let config = crate::test_support::cluster::config(false);
     let node = Arc::new(NodeState::on(env.ctx.clone()));
     let (mut app, _, _) = local_worker(&env, &config, &node, 0);
-    let generation = app.inventory_generation;
+    let generation = app.rdma.inventory_generation;
     node.inventory.update(vec![]).unwrap();
     node.inventory.restore(b"[]").unwrap();
     assert_ne!(generation, node.inventory.generation());
@@ -4006,7 +4006,7 @@ fn disabled_rdma_turn_does_not_refresh_inventory() {
     app.refresh_inventory().unwrap();
     app.poll_native(&mut Context::from_waker(futures::task::noop_waker_ref()))
         .unwrap();
-    assert_eq!(app.inventory_generation, generation);
+    assert_eq!(app.rdma.inventory_generation, generation);
 }
 
 #[test]

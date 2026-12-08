@@ -1079,7 +1079,7 @@ impl Harness {
                 &config,
                 &node,
                 worker as u16,
-                workers[0].app.discovered_nics.clone(),
+                workers[0].app.rdma.discovered_nics.clone(),
             );
             let crypto = stepped_crypto(&node, engine);
             workers.push(LocalWorker {
@@ -1093,7 +1093,7 @@ impl Harness {
         if self.native {
             // Rails are node-wide: the owner's worker activates them for all.
             assert!(
-                !workers[0].app.actual_rails.is_empty()
+                !workers[0].app.rdma.actual_rails.is_empty()
                     && workers
                         .iter()
                         .all(|w| !w.app.links.as_ref().unwrap().active().is_empty()),

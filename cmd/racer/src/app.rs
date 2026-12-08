@@ -1084,48 +1084,7 @@ pub struct WorkerApplication {
 
     links: Option<Rc<Links>>,
 
-    discovered_nics: Vec<racer_wire::control::RailMapping>,
-
-    actual_rails: Vec<racer_wire::control::RailMapping>,
-
-    inventory_generation: u64,
-
-    native_task: Option<Operation<'static, Vec<racer_wire::control::RailMapping>>>,
-
-    native_retry: std::time::Instant,
-
-    /// Consecutive failed activations, for the retry backoff.
-    native_failures: u32,
-
-    /// Managed-mode report sink, so a failed native activation can
-    /// withdraw this node's RDMA rails instead of advertising rails it cannot
-    /// serve. `None` outside managed mode.
-    rdma_report: Option<crate::control::Report>,
-
-    /// The rails were withdrawn after a failed activation.
-    rdma_withdrawn: bool,
-
-    /// The rails were advertised again after a withdrawal, and membership
-    /// may still list none for this node until the controller republishes.
-    rdma_readvertised: bool,
-
-    /// Device losses the owner reported so far (see
-    /// `rdma_verbs::Client::device_losses`), so only new ones close the round.
-    rdma_losses_seen: u64,
-
-    /// Rails lost to a removed device, as `(device, hardware key)`. Once
-    /// set, RDMA stays disabled until the process restarts.
-    rdma_lost: Option<Vec<(String, String)>>,
-
-    /// What a pending activation last waited for, as logged, so each change
-    /// logs once.
-    rdma_waiting: Option<String>,
-
-    /// Next sysfs presence probe of the active rails.
-    rail_probe: std::time::Instant,
-
-    /// Where the presence probe reads RDMA devices (sysfs, or a test tree).
-    rdma_sysfs: std::path::PathBuf,
+    rdma: native::WorkerRdma,
 
     telemetry: Rc<Telemetry>,
 
@@ -1557,23 +1516,14 @@ impl WorkerApplication {
             coordinator,
             flights,
             links,
-            discovered_nics,
-            actual_rails: Vec::new(),
-            inventory_generation: 0,
-            native_task: None,
-            native_retry: started,
-            native_failures: 0,
-            rdma_report: config
-                .managed_control
-                .as_ref()
-                .map(|managed| managed.report.clone()),
-            rdma_withdrawn: false,
-            rdma_readvertised: false,
-            rdma_losses_seen: 0,
-            rdma_lost: None,
-            rdma_waiting: None,
-            rail_probe: started,
-            rdma_sysfs: crate::rdma::SYSFS_INFINIBAND.into(),
+            rdma: native::WorkerRdma::new(
+                discovered_nics,
+                config
+                    .managed_control
+                    .as_ref()
+                    .map(|managed| managed.report.clone()),
+                started,
+            ),
             telemetry: Rc::new(telemetry),
             directory: directory.clone(),
             node,
@@ -1882,22 +1832,22 @@ impl WorkerApplication {
         if self
             .snapshot_sequence
             .is_some_and(|sequence| sequence != snapshot.sequence)
-            && self.native_task.is_some()
+            && self.rdma.task.is_some()
         {
-            self.native_task.take();
+            self.rdma.task.take();
             self.close_native();
         }
-        if !self.actual_rails.is_empty() {
+        if !self.rdma.actual_rails.is_empty() {
             let registered = self
                 .runtime
                 .admission
                 .limit(crate::admission::ResourceClass::Registered);
             let compatible = self.native_publication().is_ok_and(|published_rails| {
-                native::rails_compatible(published_rails, &self.actual_rails, registered)
+                native::rails_compatible(published_rails, &self.rdma.actual_rails, registered)
             });
             if !compatible {
                 self.close_native();
-                self.actual_rails.clear();
+                self.rdma.actual_rails.clear();
             }
         }
         if self.snapshot_sequence == Some(snapshot.sequence) {
