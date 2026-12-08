@@ -550,15 +550,19 @@ func FuzzRange(f *testing.F) {
 	})
 }
 
-func TestSubscriptionHeadRoundTrip(t *testing.T) {
+func TestGetHeadRoundTrip(t *testing.T) {
 	r := Request{Operation: OperationHead, Pin: `"v"`, AdapterMetadata: "opaque\xff", Authorization: "Bearer secret"}
 
 	for _, length := range []uint64{0, 7} {
-		o := SubscriptionOptions{Offset: 3, Length: length, PageCredits: 2, ByteCredits: 2 * PageSize}
+		o := GetOptions{Offset: 3, Length: length, ReadAhead: 5}
 
-		head, err := SubscriptionHead(r, o)
+		head, err := GetHead(r, o)
 		if err != nil {
 			t.Fatal(err)
+		}
+
+		if !bytes.HasPrefix(head, []byte("GET /v1/objects/")) || bytes.Contains(head, []byte("Content-Length")) {
+			t.Fatalf("GET head %q", head)
 		}
 
 		req, err := http.ReadRequest(bufio.NewReader(bytes.NewReader(head)))
@@ -566,8 +570,8 @@ func TestSubscriptionHeadRoundTrip(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		parsed, err := ParseSubscriptionRequest(req)
-		if err != nil || parsed.Request != r || parsed.First != 3 || !parsed.Ranged || parsed.PageCredits != 2 || parsed.ByteCredits != 2*PageSize {
+		parsed, err := ParseGetRequest(req)
+		if err != nil || parsed.Request != r || parsed.First != 3 || !parsed.Ranged || parsed.ReadAhead != 5 {
 			t.Fatal("request round trip", parsed, err)
 		}
 
@@ -580,36 +584,48 @@ func TestSubscriptionHeadRoundTrip(t *testing.T) {
 			t.Fatal("range end")
 		}
 
-		if bytes.Contains(bytes.ToLower(head), []byte("racer-ordered")) {
-			t.Fatal("subscription head sends Racer-Ordered")
+		for _, field := range []string{"racer-ordered", "racer-page-credits", "racer-byte-credits"} {
+			if bytes.Contains(bytes.ToLower(head), []byte(field)) {
+				t.Fatal("GET head sends a removed field", field)
+			}
 		}
 
-		// Like the real server, the fake ignores the removed Racer-Ordered header.
+		// Like the real server, the fake ignores removed fields.
 		legacy := req.Clone(t.Context())
 		legacy.Header.Add("Racer-Ordered", "bad")
-		legacy.Header.Add("Racer-Ordered", "1")
+		legacy.Header.Add("Racer-Page-Credits", "bad")
 
-		if got, err := ParseSubscriptionRequest(legacy); err != nil || got != parsed {
-			t.Fatal("legacy Racer-Ordered header changed parsing", got, err)
+		if got, err := ParseGetRequest(legacy); err != nil || got != parsed {
+			t.Fatal("removed fields changed parsing", got, err)
 		}
 
-		for _, field := range []string{"Racer-Page-Credits", "Racer-Byte-Credits"} {
+		for _, value := range []string{"bad", "0", "65"} {
 			bad := req.Clone(t.Context())
-			bad.Header.Set(field, "bad")
+			bad.Header.Set("Racer-Read-Ahead", value)
 
-			if _, err := ParseSubscriptionRequest(bad); err == nil {
-				t.Fatal("accepted malformed credit", field)
+			if _, err := ParseGetRequest(bad); err == nil {
+				t.Fatal("accepted malformed read-ahead", value)
 			}
+		}
 
-			bad.Header.Add(field, "1")
+		bad := req.Clone(t.Context())
+		bad.Header.Add("Racer-Read-Ahead", "1")
 
-			if _, err := ParseSubscriptionRequest(bad); err == nil {
-				t.Fatal("accepted duplicate credit", field)
-			}
+		if _, err := ParseGetRequest(bad); err == nil {
+			t.Fatal("accepted duplicate read-ahead")
 		}
 	}
 
-	head, err := ClientHead(r)
+	head, err := GetHead(r, GetOptions{})
+	if err != nil || bytes.Contains(head, []byte("Racer-Read-Ahead")) || bytes.Contains(head, []byte("Range")) {
+		t.Fatalf("default GET head %q, %v", head, err)
+	}
+
+	if _, err := GetHead(r, GetOptions{ReadAhead: MaxReadAhead + 1}); err == nil {
+		t.Fatal("accepted oversized read-ahead")
+	}
+
+	head, err = ClientHead(r)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -625,37 +641,74 @@ func TestSubscriptionHeadRoundTrip(t *testing.T) {
 	}
 }
 
-func TestSubscriptionResponseRoundTrip(t *testing.T) {
+func TestGetResponseRoundTrip(t *testing.T) {
 	for _, size := range []uint64{0, 7, PageSize + 1} {
 		m := Metadata{Size: size, ETag: `"v"`, ExpiresAt: time.UnixMilli(1).UTC(), ContentType: "text/plain"}
 
-		h, err := SubscriptionHeaders(m, 0, size)
+		h, err := GetHeaders(m, 0, size, false)
 		if err != nil {
 			t.Fatal(err)
 		}
 
 		var b bytes.Buffer
-		if err := WriteSubscriptionHead(&b, 200, h); err != nil {
+		if err := WriteGetHead(&b, 200, h); err != nil {
 			t.Fatal(err)
 		}
 
-		r, err := ParseSubscriptionResponse(b.Bytes(), SubscriptionOptions{})
-		if err != nil || r.Metadata != m || r.First != 0 || r.End != size || r.Pages != PageCount(0, size) {
+		r, err := ParseGetResponse(b.Bytes(), GetOptions{})
+		if err != nil || r.Metadata != m || r.First != 0 || r.End != size {
 			t.Fatal("response round trip", r, err)
 		}
 
-		for _, pair := range [][2]string{{"Connection: close", "Connection: keep-alive"}, {"Racer-Range-End:", "Missing-Range-End:"}, {"ETag:", "Missing-ETag:"}, {"Etag:", "Missing-Etag:"}} {
+		for _, pair := range [][2]string{{"Connection: close", "Connection: keep-alive"}, {"ETag:", "Missing-ETag:"}, {"Etag:", "Missing-Etag:"}, {"HTTP/1.1 200", "HTTP/1.1 206"}} {
 			bad := strings.Replace(b.String(), pair[0], pair[1], 1)
 			if bad != b.String() {
-				if _, err := ParseSubscriptionResponse([]byte(bad), SubscriptionOptions{}); err == nil {
+				if _, err := ParseGetResponse([]byte(bad), GetOptions{}); err == nil {
 					t.Fatal("accepted malformed response", pair)
 				}
 			}
 		}
+
+		if size < 2 {
+			continue
+		}
+
+		// A ranged request needs a 206 whose Content-Range is the selection.
+		h, err = GetHeaders(m, 1, size, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		b.Reset()
+
+		if err := WriteGetHead(&b, 206, h); err != nil {
+			t.Fatal(err)
+		}
+
+		r, err = ParseGetResponse(b.Bytes(), GetOptions{Offset: 1})
+		if err != nil || r.Metadata != m || r.First != 1 || r.End != size {
+			t.Fatal("ranged response round trip", r, err)
+		}
+
+		for _, pair := range [][2]string{
+			{"HTTP/1.1 206", "HTTP/1.1 200"},
+			{"Content-Range: bytes 1-", "Content-Range: bytes 0-"},
+			{"Content-Range:", "Missing-Range:"},
+			{"Content-Length: ", "Content-Length: 1"},
+		} {
+			bad := strings.Replace(b.String(), pair[0], pair[1], 1)
+			if _, err := ParseGetResponse([]byte(bad), GetOptions{Offset: 1}); err == nil {
+				t.Fatal("accepted malformed ranged response", pair)
+			}
+		}
+
+		if _, err := ParseGetResponse(b.Bytes(), GetOptions{}); err == nil {
+			t.Fatal("accepted a 206 for an unranged request")
+		}
 	}
 
-	if _, err := SubscriptionHeaders(Metadata{}, 0, math.MaxInt64); err == nil {
-		t.Fatal("accepted overflowing frame length")
+	if _, err := GetHeaders(Metadata{Size: 1}, 0, 2, true); err == nil {
+		t.Fatal("accepted a range past the object")
 	}
 }
 
@@ -844,30 +897,7 @@ func TestFrameReaderBoundaries(t *testing.T) {
 	}
 }
 
-func TestPageStreamIntervalBound(t *testing.T) {
-	tracking := &Sequence{}
-	for n := uint64(0); n < 8192; n += 2 {
-		if !tracking.record(n) {
-			t.Fatal("interval rejected", n)
-		}
-	}
-
-	if tracking.record(8192) || tracking.record(0) {
-		t.Fatal("unbounded or duplicate interval accepted")
-	}
-
-	for n := uint64(1); n < 8192; n += 2 {
-		if !tracking.record(n) {
-			t.Fatal("merge rejected", n)
-		}
-	}
-
-	if len(tracking.intervals) != 1 || tracking.intervals[0] != (pageInterval{0, 8192}) {
-		t.Fatal("intervals failed to compact")
-	}
-}
-
-func TestFrameAndCreditBytes(t *testing.T) {
+func TestFrameBytes(t *testing.T) {
 	f := Frame{Kind: PageFrame, Number: 0x0102030405060708, Offset: 0x1112131415161718, Length: 0x21222324}
 	want := []byte{1, 1, 2, 3, 4, 5, 6, 7, 8, 17, 18, 19, 20, 21, 22, 23, 24, 33, 34, 35, 36}
 
@@ -879,13 +909,6 @@ func TestFrameAndCreditBytes(t *testing.T) {
 	var out bytes.Buffer
 	if err := WriteFrame(&out, f); err != nil || !bytes.Equal(out.Bytes(), want) {
 		t.Fatal("frame write", err)
-	}
-
-	c := Credit{Number: f.Number, Length: f.Length}
-
-	release := c.Encode()
-	if !bytes.Equal(release[:], append(want[1:9:9], want[17:]...)) || DecodeCredit(release) != c {
-		t.Fatal("credit bytes changed")
 	}
 }
 
@@ -993,86 +1016,95 @@ func TestContentTypeGrammar(t *testing.T) {
 	}
 }
 
-func TestSubscriptionResponseFailures(t *testing.T) {
-	valid := "Content-Length: 49\r\nConnection: close\r\nContent-Type: application/octet-stream\r\n" +
-		"Racer-Object-Length: 7\r\nRacer-Range-Start: 0\r\nRacer-Range-End: 7\r\nETag: \"v\"\r\nRacer-Expires-At: 1\r\n"
+func TestGetResponseFailures(t *testing.T) {
+	valid := "Content-Length: 5\r\nContent-Range: bytes 2-6/7\r\nConnection: close\r\nContent-Type: application/octet-stream\r\n" +
+		"ETag: \"v\"\r\nRacer-Expires-At: 1\r\n"
+	ranged := GetOptions{Offset: 2}
 
 	for _, tt := range []struct {
 		name, old, replacement string
 	}{
-		{"length", "Content-Length: 49", "Content-Length: bad"},
-		{"framing total", "Content-Length: 49", "Content-Length: 48"},
-		{"object size", "Racer-Object-Length: 7", "Racer-Object-Length: bad"},
-		{"first", "Racer-Range-Start: 0", "Racer-Range-Start: bad"},
-		{"end", "Racer-Range-End: 7", "Racer-Range-End: bad"},
+		{"length", "Content-Length: 5", "Content-Length: bad"},
+		{"length mismatch", "Content-Length: 5", "Content-Length: 4"},
+		{"content range", "bytes 2-6/7", "bytes 2-6"},
+		{"reversed", "bytes 2-6/7", "bytes 6-2/7"},
+		{"past size", "bytes 2-6/7", "bytes 2-7/7"},
+		{"unsatisfied", "bytes 2-6/7", "bytes */7"},
+		{"other start", "bytes 2-6/7", "bytes 1-5/7"},
+		{"incomplete", "Content-Length: 5\r\nContent-Range: bytes 2-6/7", "Content-Length: 4\r\nContent-Range: bytes 2-5/7"},
 		{"expiry", "Racer-Expires-At: 1", "Racer-Expires-At: bad"},
 		{"tag", `ETag: "v"`, "ETag: invalid"},
-		{"reversed", "Racer-Range-Start: 0", "Racer-Range-Start: 8"},
-		{"past size", "Racer-Range-End: 7", "Racer-Range-End: 8"},
-		{"incomplete", "Racer-Range-End: 7", "Racer-Range-End: 6"},
 		{"forbidden", "Connection: close", "Connection: close\r\nTransfer-Encoding: chunked"},
-		{"content range", "Connection: close", "Connection: close\r\nContent-Range: bytes 0-6/7"},
+		{"delivery", "Connection: close", "Connection: close\r\nRacer-Delivery: host"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			_, err := ParseSubscriptionResponse(rawResponse(200, strings.Replace(valid, tt.old, tt.replacement, 1)), SubscriptionOptions{})
-			assertWireError(t, err, ErrorProtocol, "subscription response", 0)
+			_, err := ParseGetResponse(rawResponse(206, strings.Replace(valid, tt.old, tt.replacement, 1)), ranged)
+			assertWireError(t, err, ErrorProtocol, "get response", 0)
 		})
 	}
 
 	for _, tt := range []struct {
 		name      string
-		options   SubscriptionOptions
+		options   GetOptions
 		kind      ErrorKind
 		operation string
 	}{
-		{"offset", SubscriptionOptions{Offset: 1}, ErrorProtocol, "subscription response"},
-		{"pin", SubscriptionOptions{Pin: `"other"`}, ErrorProtocol, "subscription response"},
-		{"short request", SubscriptionOptions{Length: 6}, ErrorProtocol, "subscription response"},
-		{"long request", SubscriptionOptions{Length: 8}, ErrorUnsatisfiableRange, "subscription range"},
-		{"snapshot", SubscriptionOptions{Metadata: &Metadata{Size: 8, ETag: `"v"`}}, ErrorProtocol, "subscription response"},
+		{"unranged", GetOptions{}, ErrorProtocol, "get response"},
+		{"offset", GetOptions{Offset: 1}, ErrorProtocol, "get response"},
+		{"pin", GetOptions{Offset: 2, Pin: `"other"`}, ErrorProtocol, "get response"},
+		{"short request", GetOptions{Offset: 2, Length: 4}, ErrorProtocol, "get response"},
+		{"long request", GetOptions{Offset: 2, Length: 6}, ErrorUnsatisfiableRange, "range"},
+		{"snapshot", GetOptions{Offset: 2, Metadata: &Metadata{Size: 8, ETag: `"v"`}}, ErrorProtocol, "get response"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			_, err := ParseSubscriptionResponse(rawResponse(200, valid), tt.options)
+			_, err := ParseGetResponse(rawResponse(206, valid), tt.options)
 			assertWireError(t, err, tt.kind, tt.operation, 0)
 		})
 	}
 
-	for _, line := range []string{"HTTP/1.0 200 OK", "HTTP/1.1 20", "HTTP/1.1 20x OK", "HTTP/1.1 200X"} {
-		_, err := ParseSubscriptionResponse([]byte(line+"\r\n"+valid+"\r\n"), SubscriptionOptions{})
-		assertWireError(t, err, ErrorProtocol, "subscription response", 0)
+	for _, line := range []string{"HTTP/1.0 206 OK", "HTTP/1.1 20", "HTTP/1.1 20x OK", "HTTP/1.1 206X"} {
+		_, err := ParseGetResponse([]byte(line+"\r\n"+valid+"\r\n"), ranged)
+		assertWireError(t, err, ErrorProtocol, "get response", 0)
 	}
 
-	_, err := ParseSubscriptionResponse([]byte("truncated"), SubscriptionOptions{})
+	_, err := ParseGetResponse([]byte("truncated"), ranged)
 	assertWireError(t, err, ErrorProtocol, "wire head", 0)
 }
 
-func TestSubscriptionResponseSelection(t *testing.T) {
+func TestGetResponseSelection(t *testing.T) {
 	for _, tt := range []struct {
 		name             string
 		size, first, end uint64
-		options          SubscriptionOptions
+		options          GetOptions
 		kind             ErrorKind
 		operation        string
 	}{
-		{"selected range", 10, 2, 5, SubscriptionOptions{Offset: 2, Length: 3, Pin: `"v"`}, 0, ""},
-		{"wrong length before end", 10, 2, 5, SubscriptionOptions{Offset: 2, Length: 4}, ErrorProtocol, "subscription response"},
-		{"small object", PageSize + 1, 0, PageSize + 1, SubscriptionOptions{SmallObject: true}, ErrorInvalidArgument, "small object size"},
-		{"snapshot expiry", 7, 0, 7, SubscriptionOptions{Metadata: &Metadata{Size: 7, ETag: `"v"`, ExpiresAt: time.UnixMilli(0).UTC()}}, 0, ""},
+		{"selected range", 10, 2, 5, GetOptions{Offset: 2, Length: 3, Pin: `"v"`}, 0, ""},
+		{"wrong length before end", 10, 2, 5, GetOptions{Offset: 2, Length: 4}, ErrorProtocol, "get response"},
+		{"small object", PageSize + 1, 0, PageSize + 1, GetOptions{SmallObject: true}, ErrorInvalidArgument, "small object size"},
+		{"snapshot expiry", 7, 0, 7, GetOptions{Metadata: &Metadata{Size: 7, ETag: `"v"`, ExpiresAt: time.UnixMilli(0).UTC()}}, 0, ""},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			m := Metadata{Size: tt.size, ETag: `"v"`, ExpiresAt: time.UnixMilli(1).UTC()}
 
-			h, err := SubscriptionHeaders(m, tt.first, tt.end)
+			ranged := tt.options.Offset != 0 || tt.options.Length != 0
+
+			h, err := GetHeaders(m, tt.first, tt.end, ranged)
 			if err != nil {
 				t.Fatal(err)
 			}
 
+			status := 200
+			if ranged {
+				status = 206
+			}
+
 			var b bytes.Buffer
-			if err := WriteSubscriptionHead(&b, 200, h); err != nil {
+			if err := WriteGetHead(&b, status, h); err != nil {
 				t.Fatal(err)
 			}
 
-			got, err := ParseSubscriptionResponse(b.Bytes(), tt.options)
+			got, err := ParseGetResponse(b.Bytes(), tt.options)
 			if tt.kind != 0 {
 				assertWireError(t, err, tt.kind, tt.operation, 0)
 				return
@@ -1099,9 +1131,9 @@ func TestResponseErrorContracts(t *testing.T) {
 		wantStatus   int
 	}{
 		{416, "Content-Range: bytes */7\r\n", true, ErrorUnsatisfiableRange, "response", 416},
-		{416, "Content-Range: bytes */bad\r\n", true, ErrorProtocol, "subscription response", 0},
-		{416, "", true, ErrorProtocol, "subscription response", 0},
-		{503, "Content-Range: bytes */7\r\n", true, ErrorProtocol, "subscription response", 0},
+		{416, "Content-Range: bytes */bad\r\n", true, ErrorProtocol, "get response", 0},
+		{416, "", true, ErrorProtocol, "get response", 0},
+		{503, "Content-Range: bytes */7\r\n", true, ErrorProtocol, "get response", 0},
 		{503, "Content-Range: \r\n", true, ErrorUnavailable, "response", 503},
 		{503, "Racer-Content-Type: text/plain\r\n", false, ErrorProtocol, "response", 0},
 		{503, "Content-Range: \r\n", false, ErrorProtocol, "response", 0},
@@ -1114,7 +1146,7 @@ func TestResponseErrorContracts(t *testing.T) {
 
 			var err error
 			if tt.subscription {
-				_, err = ParseSubscriptionResponse(head, SubscriptionOptions{})
+				_, err = ParseGetResponse(head, GetOptions{})
 			} else {
 				_, err = ParseResponseHead(head, Request{Operation: OperationHead}, nil)
 			}
@@ -1131,14 +1163,14 @@ func TestResponseErrorContracts(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		_, err = ParseSubscriptionResponse(head, SubscriptionOptions{})
+		_, err = ParseGetResponse(head, GetOptions{})
 		assertWireError(t, err, ErrorProtocol, "response", status)
 		_, err = ParseResponseHead(head, Request{Operation: OperationHead}, nil)
 		assertWireError(t, err, ErrorProtocol, "response", 0)
 	}
 
-	_, err := ParseSubscriptionResponse(rawResponse(503, "Content-Length: 1\r\n"), SubscriptionOptions{})
-	assertWireError(t, err, ErrorProtocol, "subscription response", 0)
+	_, err := ParseGetResponse(rawResponse(503, "Content-Length: 1\r\n"), GetOptions{})
+	assertWireError(t, err, ErrorProtocol, "get response", 0)
 	_, err = ParseResponseHead(rawResponse(404, "Content-Length: 0\r\n"), Request{Operation: OperationHead, Pin: `"v"`}, nil)
 	assertWireError(t, err, ErrorProtocol, "response", 0)
 	_, err = ParseResponseHead(rawResponse(416, "Content-Length: 0\r\nContent-Range: bytes */7\r\n"), Request{Operation: OperationHead}, &Metadata{Size: 8})
@@ -1163,27 +1195,9 @@ func TestWriterFailures(t *testing.T) {
 	cause := errors.New("write failure")
 	for _, failAt := range []int{1, 2, 3} {
 		w := &failingWriter{failAt: failAt, err: cause}
-		if err := WriteSubscriptionHead(w, 200, http.Header{}); !errors.Is(err, cause) {
+		if err := WriteGetHead(w, 200, http.Header{}); !errors.Is(err, cause) {
 			t.Fatalf("write %d: %v", failAt, err)
 		}
-	}
-
-	s := NewSequence(0, 0)
-
-	w := &failingWriter{failAt: 1, err: cause}
-	if err := s.Write(w, Frame{Kind: CompleteFrame}); !errors.Is(err, cause) {
-		t.Fatal(err)
-	}
-
-	assertWireError(t, s.Write(w, Frame{Kind: CompleteFrame}), ErrorProtocol, "subscription frame", 0)
-
-	if w.writes != 1 {
-		t.Fatal("invalid frame reached writer")
-	}
-
-	var nilSequence *Sequence
-	if nilSequence.Intervals() != 0 || s.Intervals() != 0 {
-		t.Fatal("empty interval count")
 	}
 }
 
@@ -1246,8 +1260,13 @@ func TestParseHostReadResponse(t *testing.T) {
 		}
 	}
 
-	if _, err := ParseSubscriptionResponse([]byte(base+"Content-Length: 45\r\nRacer-Delivery: host\r\n\r\n"),
-		SubscriptionOptions{Offset: 1, Length: 3}); err == nil {
+	stream := "HTTP/1.1 206 Partial Content\r\nContent-Type: application/octet-stream\r\nETag: \"v1\"\r\nRacer-Expires-At: 1234\r\n" +
+		"Content-Range: bytes 1-3/5\r\nContent-Length: 3\r\nConnection: close\r\n"
+	if _, err := ParseGetResponse([]byte(stream+"\r\n"), GetOptions{Offset: 1, Length: 3}); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := ParseGetResponse([]byte(stream+"Racer-Delivery: host\r\n\r\n"), GetOptions{Offset: 1, Length: 3}); err == nil {
 		t.Error("stream response with Racer-Delivery accepted")
 	}
 }

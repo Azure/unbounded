@@ -87,7 +87,7 @@ func parseOptions(args []string, output io.Writer) (options, error) {
 	f.DurationVar(&opts.startDelay, "start-delay", 10*time.Second, "Delay after origin readiness before starting workers")
 	f.DurationVar(&opts.duration, "duration", 0, "Load phase duration; zero runs until signaled")
 	f.StringVar(&opts.blobDigests, "trusted-blob-digests", "", "Comma-separated digests computed earlier for the first catalog blobs (same seed and size); skips hashing them at startup")
-	f.IntVar(&opts.pull.PageCredits, "page-credits", 0, "UDS only: pages Racer may send ahead of each read, 0-64 (0 uses the SDK default of 2); bounds Racer's per-read fetch window")
+	f.IntVar(&opts.pull.ReadAheadPages, "read-ahead", 0, "UDS only: pages Racer may hold ahead of each read, 0-64 (0 uses Racer's default of 2); bounds Racer's per-read fetch window")
 	f.Int64Var(&opts.pull.RangeBytes, "range-bytes", 0, "UDS only: read each blob as pinned byte ranges of this size, resuming a failed range at its first unread byte (0 reads whole objects); requires verify=false unless delivery=host-read")
 	f.StringVar(&opts.pull.Delivery, "delivery", deliveryStream, "UDS only: stream (SDK Get over the socket) or host-read (Racer writes each blob into a pooled, preallocated memfd passed with SCM_RIGHTS; with range-bytes, each range lands at its offset, so verify works)")
 	f.IntVar(&opts.pull.RangeParallel, "range-parallel", 0, "UDS only: concurrent ranges per blob with range-bytes (0 means 1)")

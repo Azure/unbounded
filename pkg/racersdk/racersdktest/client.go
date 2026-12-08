@@ -205,7 +205,7 @@ func originTransport(ctx context.Context, path string) *http.Transport {
 	}
 }
 
-// trackedHandler counts hijacked subscriptions, which http.Server.Close does
+// trackedHandler counts hijacked GET connections, which http.Server.Close does
 // not wait for. stop prevents Add from racing with the cleanup's Wait.
 type trackedHandler struct {
 	next    http.Handler

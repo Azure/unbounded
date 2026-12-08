@@ -14,14 +14,11 @@ func TestObjectWriteToWriterEOF(t *testing.T) {
 
 	for _, test := range []struct {
 		name     string
-		final    bool
 		accepted int
 		want     int64
 	}{
 		{name: "early-zero", want: 0},
 		{name: "early-partial", accepted: 1, want: 1},
-		{name: "final-rejected", final: true, want: size - 1},
-		{name: "final-accepted", final: true, accepted: 1, want: size},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			c := fakeClient(t, offsetOrigin(size))
@@ -35,11 +32,6 @@ func TestObjectWriteToWriterEOF(t *testing.T) {
 			var written int64
 
 			w := writeFunc(func(p []byte) (int, error) {
-				if test.final && written < size-1 {
-					written += int64(len(p))
-					return len(p), nil
-				}
-
 				n := min(len(p), test.accepted)
 				written += int64(n)
 

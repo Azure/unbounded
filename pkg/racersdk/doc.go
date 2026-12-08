@@ -59,10 +59,10 @@
 // source is an Object, so io.Copy(dst, object) is the no-copy path; wrapping
 // the object in another reader, such as [io.TeeReader], switches to Read.
 //
-// Both paths withhold the last byte until Racer confirms the whole range was
-// delivered intact. A read that is cut short therefore always ends in an
-// error rather than a silently truncated result, even for a destination
-// that has already received the rest of the data.
+// Racer announces the length of the selected range before the body and sends
+// only bytes it has already authenticated. A read that is cut short therefore
+// always ends in an error wrapping [io.ErrUnexpectedEOF] rather than a
+// silently truncated result.
 //
 // # Prefetching
 //

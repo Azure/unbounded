@@ -211,9 +211,9 @@ These flags help when many nodes load one very large blob, such as 1 TB:
   at startup.
 - `--start-at=<unix seconds>` waits until that time after `--start-delay`, so
   pods that become ready at different times start together.
-- `--page-credits=N` (UDS only, 0-64) sets how many pages Racer may send ahead
+- `--read-ahead=N` (UDS only, 0-64) sets how many pages Racer may hold ahead
   of each read. The dataplane's fetch window for a read is the smaller of this
-  and `RACER_RANGE_WINDOW_PAGES`; 0 keeps the SDK default of 2.
+  and `RACER_RANGE_WINDOW_PAGES`; 0 keeps Racer's default of 2.
 - `--range-bytes=N` (UDS only, requires `--verify=false` unless
   `--delivery=host-read`) reads each blob as
   byte ranges pinned to one ETag. `--range-parallel` ranges run at once (raise
