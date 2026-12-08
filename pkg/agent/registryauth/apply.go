@@ -171,7 +171,7 @@ func applyProviderToNodeConfig(root isolation.NodeRoot, mode isolation.Mode, act
 		return false, nil
 	}
 
-	rendered, err := nodestart.RenderNodeConfigDropIn(&kubelet, gs.NodeStart.NodeName, kubelet.NodeIP)
+	rendered, err := nodestart.RenderNodeConfigDropIn(&kubelet, gs.NodeStart.NodeName)
 	if err != nil {
 		return false, fmt.Errorf("render node-config drop-in: %w", err)
 	}

@@ -245,27 +245,29 @@ func (c *configureKubelet) ensureKubeletServiceUnit() error {
 	return c.write(dest, buf.Bytes(), 0o644)
 }
 
-// RenderNodeConfigDropIn renders the 20-node-config.conf drop-in from the
-// template and returns the rendered bytes. It is the single source of truth
-// for the drop-in content, used by both the nodestart phase (at provisioning)
-// and the registry-auth reconciler (at steady-state toggle). The caller is
-// responsible for writing the bytes to the correct path through the node-stack
-// root and for tracking whether the content changed.
-func RenderNodeConfigDropIn(spec *goalstates.Kubelet, nodeName, nodeIP string) ([]byte, error) {
+// RenderNodeConfigDropIn renders the 20-node-config.conf drop-in for spec
+// exactly as provisioning writes it. The registry-auth reconciler uses it to
+// turn the image credential provider flags on or off without changing any other
+// kubelet flag. The caller writes the bytes through the node-stack root.
+func RenderNodeConfigDropIn(spec *goalstates.Kubelet, nodeName string) ([]byte, error) {
 	buf := &bytes.Buffer{}
-
-	err := assetsTemplate.ExecuteTemplate(buf, "20-node-config.conf", map[string]any{
-		"NodeName":                nodeName,
-		"NodeIP":                  nodeIP,
-		"NodeLabels":              formatNodeLabels(spec.NodeLabels),
-		"RegisterWithTaints":      formatRegisterWithTaints(spec.RegisterWithTaints),
-		"ImageCredentialProvider": spec.ImageCredentialProvider,
-	})
-	if err != nil {
+	if err := assetsTemplate.ExecuteTemplate(buf, "20-node-config.conf", nodeConfigDropInData(spec, nodeName)); err != nil {
 		return nil, fmt.Errorf("render 20-node-config.conf: %w", err)
 	}
 
 	return buf.Bytes(), nil
+}
+
+// nodeConfigDropInData is the 20-node-config.conf template data for spec.
+func nodeConfigDropInData(spec *goalstates.Kubelet, nodeName string) map[string]any {
+	return map[string]any{
+		"NodeName":                nodeName,
+		"NodeIP":                  spec.NodeIP,
+		"ConfigDir":               spec.ConfigDir,
+		"NodeLabels":              formatNodeLabels(spec.NodeLabels),
+		"RegisterWithTaints":      formatRegisterWithTaints(spec.RegisterWithTaints),
+		"ImageCredentialProvider": spec.ImageCredentialProvider,
+	}
 }
 
 // ensureKubeletDropIns renders and writes all kubelet systemd drop-in files
@@ -275,14 +277,6 @@ func (c *configureKubelet) ensureKubeletDropIns() error {
 	if err := c.ensureKubeconfig(); err != nil {
 		return err
 	}
-
-	// Format node labels as a comma-separated "key=value" string, sorted for
-	// deterministic output.
-	nodeLabels := formatNodeLabels(spec.NodeLabels)
-
-	// Format taints as a comma-separated "key=value:effect" string, sorted
-	// for deterministic output.
-	registerWithTaints := formatRegisterWithTaints(spec.RegisterWithTaints)
 
 	dropIns := []struct {
 		name string
@@ -298,14 +292,7 @@ func (c *configureKubelet) ensureKubeletDropIns() error {
 		},
 		{
 			name: "20-node-config.conf",
-			data: map[string]any{
-				"NodeName":                c.goalState.NodeName,
-				"NodeIP":                  spec.NodeIP,
-				"ConfigDir":               spec.ConfigDir,
-				"NodeLabels":              nodeLabels,
-				"RegisterWithTaints":      registerWithTaints,
-				"ImageCredentialProvider": spec.ImageCredentialProvider,
-			},
+			data: nodeConfigDropInData(&spec, c.goalState.NodeName),
 		},
 		{
 			name: "50-env-file.conf",
