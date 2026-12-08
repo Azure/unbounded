@@ -15,13 +15,14 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"maps"
 	"math/big"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	appsv1 "k8s.io/api/apps/v1"
 	certificatesv1beta1 "k8s.io/api/certificates/v1beta1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
@@ -35,6 +36,68 @@ import (
 
 	"github.com/Azure/unbounded/internal/registryauth"
 )
+
+// flexNode returns a Linux AKS Flex node whose agent reported these
+// registry-auth labels and message.
+func flexNode(name string, reported map[string]string, message string) *corev1.Node {
+	node := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Labels: registryAuthFleet(), Annotations: map[string]string{}},
+		Status:     corev1.NodeStatus{NodeInfo: corev1.NodeSystemInfo{KubeletVersion: "v1.34.0"}},
+	}
+	maps.Copy(node.Labels, reported)
+
+	if message != "" {
+		node.Annotations[registryauth.MessageAnnotation] = message
+	}
+
+	return node
+}
+
+// nodeReport returns the labels an agent writes on its Node once it reaches
+// state for the policy with this PolicyID.
+func nodeReport(policyID string, state registryauth.State) map[string]string {
+	return map[string]string{registryauth.PolicyLabel: policyID, registryauth.StateLabel: string(state)}
+}
+
+// reportNode replaces the registry-auth labels and message on a node, as its
+// agent would.
+func reportNode(t *testing.T, client *fake.Clientset, name string, reported map[string]string, message string) {
+	t.Helper()
+
+	node, err := client.CoreV1().Nodes().Get(t.Context(), name, metav1.GetOptions{})
+	require.NoError(t, err)
+
+	want := flexNode(name, reported, message)
+	node.Labels, node.Annotations = want.Labels, want.Annotations
+	_, err = client.CoreV1().Nodes().Update(t.Context(), node, metav1.UpdateOptions{})
+	require.NoError(t, err)
+}
+
+// policyPublication returns the ConfigMap the operator publishes for cfg.
+func policyPublication(t *testing.T, namespace string, publication registryauth.Publication) *corev1.ConfigMap {
+	t.Helper()
+
+	data, err := json.Marshal(publication)
+	require.NoError(t, err)
+
+	return &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: registryauth.PolicyConfigMapName, Namespace: namespace},
+		Data:       map[string]string{registryauth.PolicyKey: string(data)},
+	}
+}
+
+// publishedPolicyID returns the PolicyID of the policy published in namespace.
+func publishedPolicyID(t *testing.T, client *fake.Clientset, namespace string) string {
+	t.Helper()
+
+	published, err := client.CoreV1().ConfigMaps(namespace).Get(t.Context(), registryauth.PolicyConfigMapName, metav1.GetOptions{})
+	require.NoError(t, err)
+
+	publication, err := registryauth.ParsePublication(published.Data[registryauth.PolicyKey])
+	require.NoError(t, err)
+
+	return publication.Policy.PolicyID()
+}
 
 const (
 	attachSubscription      = "11111111-2222-3333-4444-555555555555"
@@ -50,8 +113,14 @@ const (
 func attachFixture(t *testing.T) (*attachACRHandler, *fake.Clientset, *[]string) {
 	t.Helper()
 
+	return attachFixtureIn(t, "custom-system")
+}
+
+func attachFixtureIn(t *testing.T, namespace string) (*attachACRHandler, *fake.Clientset, *[]string) {
+	t.Helper()
+
 	source := &corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{Name: "gantry-config", Namespace: "custom-system"},
+		ObjectMeta: metav1.ObjectMeta{Name: "gantry-config", Namespace: namespace},
 		Data:       map[string]string{"config.yaml": "# retain comment\nupstream_registries:\n- name: ghcr.io\n  endpoint: https://ghcr.io\n", "other.yaml": "preserve"},
 	}
 	client := fake.NewClientset(source)
@@ -146,7 +215,7 @@ func attachTestCA(t *testing.T) string {
 
 func managedAttachFixture(t *testing.T, bundles ...corev1.ClusterTrustBundleProjection) (*attachACRHandler, *fake.Clientset, *[]string) {
 	t.Helper()
-	h, client, calls := attachFixture(t)
+	h, client, calls := attachFixtureIn(t, registryauth.PolicyNamespace)
 	h.authMode = registryauth.IdentityBindingMode
 	ca := attachTestCA(t)
 	_, err := client.CoreV1().ConfigMaps(h.namespace).Create(t.Context(), &corev1.ConfigMap{
@@ -186,50 +255,62 @@ func managedAttachFixture(t *testing.T, bundles ...corev1.ClusterTrustBundleProj
 		return true, pod, nil
 	})
 
-	cfg := registryauth.Config{
-		Mode: h.authMode, Registry: "central.azurecr.io", ClientID: attachClientID,
-		TenantID: attachTenantID, SNIName: "proxy.example.com", ProxyAddress: "10.0.0.1", Audience: "api://binding", CACert: ca,
-	}
-	data, err := json.Marshal(cfg)
+	// Model the operator and the node agent: the operator publishes the policy
+	// the attach saves, and the single Flex node reports it applied.
+	policy := attachTestConfig(ca)
+	_, err = client.CoreV1().ConfigMaps(h.namespace).Create(t.Context(),
+		policyPublication(t, h.namespace, registryauth.Publication{Policy: policy, PublishedAt: time.Now()}), metav1.CreateOptions{})
 	require.NoError(t, err)
 
-	hash := sha256.Sum256(data)
+	_, err = client.CoreV1().Nodes().Create(t.Context(), flexNode("off-azure", nodeReport(policy.PolicyID(), registryauth.StateConfigured), ""), metav1.CreateOptions{})
+	require.NoError(t, err)
 
-	client.PrependReactor("get", "daemonsets", func(k8stesting.Action) (bool, runtime.Object, error) {
-		// Model the policy controller acknowledging its grant after installation.
-		_, err := client.Tracker().Get(rbacv1.SchemeGroupVersion.WithResource("clusterrolebindings"), "", registryauth.IdentityRoleName)
-		if apierrors.IsNotFound(err) {
-			err = client.Tracker().Create(rbacv1.SchemeGroupVersion.WithResource("clusterrolebindings"), &rbacv1.ClusterRoleBinding{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:        registryauth.IdentityRoleName,
-					Labels:      map[string]string{"app.kubernetes.io/managed-by": acrAttachManager, "unbounded-cloud.io/namespace": h.namespace},
-					Annotations: map[string]string{"unbounded-cloud.io/registry-auth-config-hash": hex.EncodeToString(hash[:])},
-				},
-				RoleRef:  rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: registryauth.IdentityRoleName},
-				Subjects: []rbacv1.Subject{{Kind: rbacv1.GroupKind, APIGroup: rbacv1.GroupName, Name: "system:serviceaccounts"}},
-			}, "")
-		}
-
-		require.NoError(t, err)
-
-		return false, nil, nil
-	})
-	_, err = client.AppsV1().DaemonSets(h.namespace).Create(t.Context(), &appsv1.DaemonSet{
-		ObjectMeta: metav1.ObjectMeta{Name: "gantry-acr-auth", Namespace: h.namespace, Generation: 1},
-		Spec: appsv1.DaemonSetSpec{Template: corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{
-			Annotations: map[string]string{"unbounded-cloud.io/registry-auth-config-hash": hex.EncodeToString(hash[:])},
-		}}},
-		Status: appsv1.DaemonSetStatus{ObservedGeneration: 1, DesiredNumberScheduled: 1, UpdatedNumberScheduled: 1, NumberAvailable: 1},
+	// The operator's audience reconciler publishes the identity-use grant once
+	// the policy is in place; the attach-acr CLI no longer creates or waits on a
+	// per-node installer DaemonSet, so the fixture publishes the grant directly,
+	// stamped with the policy hash the attach path will compute, so the
+	// managed-attach acknowledgment (ownership + hash) succeeds.
+	_, err = client.RbacV1().ClusterRoleBindings().Create(t.Context(), &rbacv1.ClusterRoleBinding{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        registryauth.IdentityRoleName,
+			Labels:      map[string]string{"app.kubernetes.io/managed-by": acrAttachManager, "unbounded-cloud.io/namespace": h.namespace},
+			Annotations: map[string]string{registryAuthConfigHashKey: attachTestGrantHash(t, ca)},
+		},
+		RoleRef:  rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: registryauth.IdentityRoleName},
+		Subjects: []rbacv1.Subject{{Kind: rbacv1.GroupKind, APIGroup: rbacv1.GroupName, Name: "system:serviceaccounts"}},
 	}, metav1.CreateOptions{})
 	require.NoError(t, err)
-	_, err = client.CoreV1().Nodes().Create(t.Context(), &corev1.Node{
-		ObjectMeta: metav1.ObjectMeta{Name: "off-azure", Labels: map[string]string{registryauth.FlexNodeLabel: registryauth.FlexNodeValue, "kubernetes.io/os": "linux"}},
-		Status:     corev1.NodeStatus{NodeInfo: corev1.NodeSystemInfo{KubeletVersion: "v1.34.0"}},
-	}, metav1.CreateOptions{})
-	require.NoError(t, err)
+
 	client.ClearActions()
 
 	return h, client, calls
+}
+
+// attachTestGrantHash computes the identity-use grant hash the way the attach
+// path does, from the test's fixed policy values, so the fixture can stamp the
+// grant the way the operator would. The values match the fixture's ACR
+// (central.azurecr.io), identity (attachClientID/attachTenantID), and the
+// discovery pod's proxy env as execute() parses it: ProxyAddress is the proxy
+// hostname (10.0.0.1, not the URL), and CACert is the generated CA the fixture
+// injects through the proxy-ca ConfigMap.
+func attachTestGrantHash(t *testing.T, ca string) string {
+	t.Helper()
+
+	payload, err := json.Marshal(attachTestConfig(ca))
+	require.NoError(t, err)
+
+	sum := sha256.Sum256(payload)
+
+	return hex.EncodeToString(sum[:])
+}
+
+// attachTestConfig is the managed policy a fixture attach saves.
+func attachTestConfig(ca string) registryauth.Config {
+	return registryauth.Config{
+		Mode: registryauth.IdentityBindingMode, Registry: "central.azurecr.io",
+		ClientID: attachClientID, TenantID: attachTenantID,
+		SNIName: "proxy.example.com", ProxyAddress: "10.0.0.1", Audience: "api://binding", CACert: ca,
+	}
 }
 
 func TestGantryAttachACRWaitsForAdmissionReadiness(t *testing.T) {
@@ -368,8 +449,9 @@ func TestGantryAttachACRExternalPreservesCustomerAuthentication(t *testing.T) {
 func TestGantryAttachACRRejectsUpstreamAliasCollisionsBeforeWrites(t *testing.T) {
 	for _, mode := range []string{registryauth.ExternalMode, registryauth.IdentityBindingMode} {
 		t.Run(mode, func(t *testing.T) {
-			h, client, calls := attachFixture(t)
+			h, client, calls := attachFixtureIn(t, registryauth.PolicyNamespace)
 			h.authMode = mode
+
 			source, err := client.CoreV1().ConfigMaps(h.namespace).Get(t.Context(), "gantry-config", metav1.GetOptions{})
 			require.NoError(t, err)
 
@@ -453,11 +535,42 @@ func TestGantryAttachACRABACRoleSelection(t *testing.T) {
 				require.NoError(t, err)
 				_, err := registryauth.Derive(source.Data["config.yaml"], source.Data[registryauth.ConfigKey])
 				require.NoError(t, err)
+				// The created grant is stamped with the deterministic
+				// ownership-receipt name (the role-assignment API has no tags
+				// property) so detach can reverse exactly the grant this
+				// installation created, and leave a shared/reused grant in
+				// place.
 				require.Contains(t, *calls, "role assignment create --assignee-object-id "+attachPrincipalID+
-					" --assignee-principal-type ServicePrincipal --role "+readerRole+" --scope "+h.acrID)
+					" --assignee-principal-type ServicePrincipal --role "+readerRole+" --scope "+h.acrID+
+					" --name "+acrPullGrantName(h.clusterID, h.acrID, attachPrincipalID, readerRole))
 			}
 		})
 	}
+}
+
+// TestGantryAttachACRTwoScopesUseDistinctGrantNames verifies that attaching the
+// same cluster to two different ACRs produces two role-assignment names that do
+// not collide: Azure role-assignment names are tenant-wide unique, so the
+// deterministic receipt must include the ACR scope. The sequence is attach
+// registry A, detach without Azure cleanup (the default), then attach registry
+// B. The surviving grant on A and the new grant on B must have different names.
+func TestGantryAttachACRTwoScopesUseDistinctGrantNames(t *testing.T) {
+	// Two ACRs in different resource groups (and potentially subscriptions).
+	acrA := "/subscriptions/11111111-2222-3333-4444-555555555555/resourceGroups/registry-rg/providers/Microsoft.ContainerRegistry/registries/central"
+	acrB := "/subscriptions/11111111-2222-3333-4444-555555555555/resourceGroups/other-rg/providers/Microsoft.ContainerRegistry/registries/other"
+
+	const acrPullRole = "7f951dda-4ed3-4680-a7ca-43fe172d538d"
+
+	nameA := acrPullGrantName(attachClusterID, acrA, attachPrincipalID, acrPullRole)
+	nameB := acrPullGrantName(attachClusterID, acrB, attachPrincipalID, acrPullRole)
+
+	// The names must differ: a collision would cause the second create to fail
+	// with RoleAssignmentUpdateNotPermitted.
+	require.NotEqual(t, nameA, nameB, "two ACRs must produce distinct grant names")
+
+	// The names must be deterministic: calling again yields the same name.
+	require.Equal(t, nameA, acrPullGrantName(attachClusterID, acrA, attachPrincipalID, acrPullRole))
+	require.Equal(t, nameB, acrPullGrantName(attachClusterID, acrB, attachPrincipalID, acrPullRole))
 }
 
 func TestGantryAttachACRClusterTrustBundleSelection(t *testing.T) {
@@ -552,6 +665,17 @@ func TestGantryAttachACRRejectsInvalidAuthModeBeforeWrites(t *testing.T) {
 	require.Empty(t, client.Actions())
 }
 
+// Node agents read the published policy from the default namespace only, so a
+// managed attach elsewhere fails before any Azure or Kubernetes side effect.
+func TestGantryAttachACRManagedNeedsTheDefaultNamespace(t *testing.T) {
+	h, client, calls := managedAttachFixture(t)
+	h.namespace = "custom-system"
+
+	require.ErrorContains(t, h.execute(t.Context()), "needs Gantry and the operator in namespace "+registryauth.PolicyNamespace)
+	require.Empty(t, *calls)
+	require.Empty(t, client.Actions())
+}
+
 func TestGantryAttachACRMergesConcurrentConfiguration(t *testing.T) {
 	h, client, _ := attachFixture(t)
 	conflicted := false
@@ -572,6 +696,64 @@ func TestGantryAttachACRMergesConcurrentConfiguration(t *testing.T) {
 	got, err := client.CoreV1().ConfigMaps(h.namespace).Get(t.Context(), "gantry-config", metav1.GetOptions{})
 	require.NoError(t, err)
 	require.Equal(t, "concurrent edit", got.Data["other.yaml"])
+}
+
+// TestGantryAttachACRReattachUpdatesOwnedDiscoveryServiceAccount verifies the
+// reattach-with-a-fresh-identity path: when a prior attach created the owned
+// gantry-acr-discovery ServiceAccount annotated with an old (stale) client-id,
+// and a re-attach mints a new identity, the attach updates the owned account's
+// identity annotations in place rather than refusing. A truly foreign account
+// (wrong managed-by label) is still refused.
+func TestGantryAttachACRReattachUpdatesOwnedDiscoveryServiceAccount(t *testing.T) {
+	h, client, _ := managedAttachFixture(t)
+
+	staleClientID := "11111111-0000-0000-0000-000000000000"
+	staleTenantID := "44444444-0000-0000-0000-000000000000"
+
+	// An owned discovery ServiceAccount from a prior attach, carrying a stale
+	// (old) identity. The re-attach must update it to the fresh identity the
+	// Azure fixture returns (attachClientID/attachTenantID).
+	_, err := client.CoreV1().ServiceAccounts(h.namespace).Create(t.Context(), &corev1.ServiceAccount{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "gantry-acr-discovery", Namespace: h.namespace,
+			Labels:      map[string]string{"app.kubernetes.io/managed-by": acrAttachManager},
+			Annotations: map[string]string{"azure.workload.identity/client-id": staleClientID, "azure.workload.identity/tenant-id": staleTenantID},
+		},
+	}, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	require.NoError(t, h.execute(t.Context()))
+
+	got, err := client.CoreV1().ServiceAccounts(h.namespace).Get(t.Context(), "gantry-acr-discovery", metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Equal(t, attachClientID, got.Annotations["azure.workload.identity/client-id"],
+		"the owned discovery account must be updated to the fresh client-id, not refused")
+	require.Equal(t, attachTenantID, got.Annotations["azure.workload.identity/tenant-id"],
+		"the owned discovery account must be updated to the fresh tenant-id")
+}
+
+// TestGantryAttachACRReattachRefusesForeignDiscoveryServiceAccount verifies a
+// foreign (unowned) discovery ServiceAccount is still refused, even when the
+// attach would update an owned one: the managed-by label must match.
+func TestGantryAttachACRReattachRefusesForeignDiscoveryServiceAccount(t *testing.T) {
+	h, client, _ := managedAttachFixture(t)
+
+	// A foreign discovery ServiceAccount: wrong managed-by label.
+	_, err := client.CoreV1().ServiceAccounts(h.namespace).Create(t.Context(), &corev1.ServiceAccount{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "gantry-acr-discovery", Namespace: h.namespace,
+			Labels:      map[string]string{"app.kubernetes.io/managed-by": "customer"},
+			Annotations: map[string]string{"azure.workload.identity/client-id": "99999999-9999-9999-9999-999999999999"},
+		},
+	}, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	require.ErrorContains(t, h.execute(t.Context()), "unowned")
+
+	// The foreign account is untouched.
+	got, err := client.CoreV1().ServiceAccounts(h.namespace).Get(t.Context(), "gantry-acr-discovery", metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Equal(t, "customer", got.Labels["app.kubernetes.io/managed-by"], "a foreign account must not be changed")
 }
 
 func TestGantryAttachACRManagedUsesStockProviderWithoutComputeAssignment(t *testing.T) {
@@ -670,8 +852,14 @@ func TestGantryAttachACRManagedCrossSubscription(t *testing.T) {
 					require.NotContains(t, call, "role assignment create")
 				}
 			} else {
+				// The created grant is stamped with the deterministic
+				// ownership-receipt name (the role-assignment API has no tags
+				// property) so detach can reverse exactly the grant this
+				// installation created, and leave a shared/reused grant in
+				// place.
 				require.Contains(t, *calls, "role assignment create --assignee-object-id "+attachPrincipalID+
-					" --assignee-principal-type ServicePrincipal --role 7f951dda-4ed3-4680-a7ca-43fe172d538d --scope "+h.acrID)
+					" --assignee-principal-type ServicePrincipal --role 7f951dda-4ed3-4680-a7ca-43fe172d538d --scope "+h.acrID+
+					" --name "+acrPullGrantName(h.clusterID, h.acrID, attachPrincipalID, "7f951dda-4ed3-4680-a7ca-43fe172d538d"))
 			}
 		})
 	}
@@ -715,70 +903,211 @@ func TestGantryAttachACRRejectsIdentityOutsideClusterSubscription(t *testing.T) 
 	}
 }
 
-func TestGantryAttachACRPublishesIdentityGrantAfterManagedInstallation(t *testing.T) {
+// TestGantryAttachACRWaitsForTheNodesToApplyTheDerivedPolicy verifies a managed
+// attach waits for the nodes to apply the policy the operator derives from the
+// saved configuration, by node labels rather than the retired installer
+// DaemonSet.
+func TestGantryAttachACRWaitsForTheNodesToApplyTheDerivedPolicy(t *testing.T) {
 	h, client, _ := managedAttachFixture(t)
-	client.PrependReactor("update", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
-		// A queued external-policy reconciliation can revoke a staged grant.
-		err := client.Tracker().Delete(rbacv1.SchemeGroupVersion.WithResource("clusterrolebindings"), "", registryauth.IdentityRoleName)
-		require.True(t, err == nil || apierrors.IsNotFound(err))
 
-		return false, nil, nil
-	})
 	require.NoError(t, h.execute(t.Context()))
 
-	actions := client.Actions()
-	_, err := client.RbacV1().ClusterRoleBindings().Get(t.Context(), registryauth.IdentityRoleName, metav1.GetOptions{})
-	require.NoError(t, err, "the identity-use grant must survive the transition from external policy")
+	source, err := client.CoreV1().ConfigMaps(h.namespace).Get(t.Context(), "gantry-config", metav1.GetOptions{})
+	require.NoError(t, err)
 
-	installerRead, grantRead := -1, -1
+	derived, err := registryauth.Derive(source.Data["config.yaml"], source.Data[registryauth.ConfigKey])
+	require.NoError(t, err)
+	require.Equal(t, publishedPolicyID(t, client, h.namespace), derived.PolicyID())
 
-	for index, action := range actions {
-		if action.Matches("get", "daemonsets") {
-			installerRead = index
-		}
+	checkedNodes := false
 
-		if action.Matches("get", "clusterrolebindings") {
-			grantRead = index
+	for _, action := range client.Actions() {
+		require.False(t, action.Matches("get", "daemonsets"), "attach-acr must not poll the retired installer DaemonSet")
+
+		if list, ok := action.(k8stesting.ListAction); ok && action.GetResource().Resource == "nodes" {
+			checkedNodes = checkedNodes || strings.Contains(list.GetListRestrictions().Labels.String(), registryauth.PolicyLabel)
 		}
 	}
 
-	require.NotEqual(t, -1, installerRead)
-	require.Greater(t, grantRead, installerRead, "wait for the policy controller acknowledgement after installation")
+	require.True(t, checkedNodes, "attach must confirm the node-reported registry-auth state")
 }
 
-func TestGantryAttachACRWaitsForCurrentPolicyAcknowledgement(t *testing.T) {
+func TestGantryAttachACRWaitsForHealthyNodeReport(t *testing.T) {
 	h, client, _ := managedAttachFixture(t)
-	reads := 0
+	h.timeout = 2 * time.Second
+	reportNode(t, client, "off-azure", nodeReport(publishedPolicyID(t, client, h.namespace), registryauth.StatePending), "kubelet is not healthy yet")
 
-	client.PrependReactor("get", "clusterrolebindings", func(k8stesting.Action) (bool, runtime.Object, error) {
-		reads++
-		if reads != 1 {
-			return false, nil, nil
-		}
-
-		object, err := client.Tracker().Get(rbacv1.SchemeGroupVersion.WithResource("clusterrolebindings"), "", registryauth.IdentityRoleName)
-		require.NoError(t, err)
-
-		binding, ok := object.(*rbacv1.ClusterRoleBinding)
-		require.True(t, ok)
-
-		binding = binding.DeepCopy()
-		binding.Annotations["unbounded-cloud.io/registry-auth-config-hash"] = "previous-policy"
-
-		return true, binding, nil
-	})
-	require.NoError(t, h.execute(t.Context()))
-	require.GreaterOrEqual(t, reads, 2, "helper readiness alone must not acknowledge the policy controller")
+	err := h.execute(t.Context())
+	require.ErrorContains(t, err, "timed out waiting for Flex nodes")
+	require.ErrorContains(t, err, "off-azure: kubelet is not healthy yet")
 }
 
-func TestGantryAttachACRDoesNotStageIdentityGrantWhenPolicySaveFails(t *testing.T) {
+func TestGantryAttachACRDoesNotReachInstallationWhenPolicySaveFails(t *testing.T) {
 	h, client, _ := managedAttachFixture(t)
 	client.PrependReactor("update", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
 		return true, nil, errors.New("policy write failed")
 	})
+
 	require.ErrorContains(t, h.execute(t.Context()), "policy write failed")
-	_, err := client.RbacV1().ClusterRoleBindings().Get(t.Context(), registryauth.IdentityRoleName, metav1.GetOptions{})
-	require.True(t, apierrors.IsNotFound(err), "a failed opt-in must not publish collective identity-use permission")
+
+	for _, action := range client.Actions() {
+		get, ok := action.(k8stesting.GetAction)
+		require.False(t, ok && get.GetName() == registryauth.PolicyConfigMapName, "a failed opt-in must not wait for the nodes")
+	}
+}
+
+// TestGantryAttachACRTerminalFailureSurfacesImmediately verifies a node that
+// spent its kubelet restart budget on the policy ends the wait at once rather
+// than running it to the timeout.
+func TestGantryAttachACRTerminalFailureSurfacesImmediately(t *testing.T) {
+	h, client, _ := managedAttachFixture(t)
+	h.timeout = 30 * time.Second
+	reportNode(t, client, "off-azure", nodeReport(publishedPolicyID(t, client, h.namespace), registryauth.StateFailed), "kubelet did not become healthy")
+
+	start := time.Now()
+
+	require.ErrorContains(t, h.execute(t.Context()), "flex node off-azure reports a terminal failure: kubelet did not become healthy")
+	require.WithinDuration(t, time.Now(), start, 3*time.Second, "a terminal failure must not be polled to the timeout")
+}
+
+// TestNodePolicyWait covers how the wait reads the publication and the node
+// labels for a managed and for the external policy.
+func TestNodePolicyWait(t *testing.T) {
+	const namespace, earlier = "custom-system", "0123456789abcdef"
+
+	managed := attachTestConfig(attachTestCA(t))
+	external := registryauth.Config{Mode: registryauth.ExternalMode}
+	id := managed.PolicyID()
+
+	deleting := flexNode("deleting", nil, "")
+	deleting.DeletionTimestamp = &metav1.Time{Time: time.Now()}
+	deleting.Finalizers = []string{"example.com/hold"}
+
+	other := flexNode("other", nil, "")
+	delete(other.Labels, registryauth.FlexNodeLabel)
+
+	for _, tc := range []struct {
+		name      string
+		policyID  string
+		published *registryauth.Config
+		nodes     []*corev1.Node
+		// wantErr is empty when the fleet has converged.
+		wantErr string
+	}{
+		{
+			name: "managed policy applied", policyID: id, published: &managed,
+			nodes: []*corev1.Node{flexNode("a", nodeReport(id, registryauth.StateConfigured), "")},
+		},
+		{
+			name: "managed policy not published yet", policyID: id,
+			wantErr: "timed out waiting for the operator to publish registry-auth policy " + id + "; last: the operator has not published the policy yet",
+		},
+		{
+			name: "operator still publishes another policy", policyID: id, published: &external,
+			wantErr: "last: the operator still publishes registry-auth policy external",
+		},
+		{
+			name: "node has not reported", policyID: id, published: &managed,
+			nodes:   []*corev1.Node{flexNode("a", nil, "")},
+			wantErr: "last: a has not reported; managed registry auth needs a node agent with Unbounded registry-auth support",
+		},
+		{
+			name: "node still applies the external policy", policyID: id, published: &managed,
+			nodes:   []*corev1.Node{flexNode("a", nodeReport(registryauth.ExternalPolicyID, registryauth.StatePending), "")},
+			wantErr: "last: a still reports registry-auth policy external",
+		},
+		{
+			name: "node retries the policy", policyID: id, published: &managed,
+			nodes:   []*corev1.Node{flexNode("a", nodeReport(id, registryauth.StatePending), "proxy CA is not installed yet")},
+			wantErr: "last: a: proxy CA is not installed yet",
+		},
+		{
+			name: "failure for an earlier policy is not terminal", policyID: id, published: &managed,
+			nodes:   []*corev1.Node{flexNode("a", nodeReport(earlier, registryauth.StateFailed), "budget spent")},
+			wantErr: "last: a still reports registry-auth policy " + earlier,
+		},
+		{
+			name: "failure for the policy is terminal", policyID: id, published: &managed,
+			nodes: []*corev1.Node{
+				flexNode("a", nodeReport(id, registryauth.StatePending), ""),
+				flexNode("b", nodeReport(id, registryauth.StateFailed), "budget spent"),
+			},
+			wantErr: "flex node b reports a terminal failure: budget spent",
+		},
+		{
+			name: "deleting and non-Flex nodes are not waited on", policyID: id, published: &managed,
+			nodes: []*corev1.Node{deleting, other, flexNode("a", nodeReport(id, registryauth.StateConfigured), "")},
+		},
+		{
+			name: "external policy needs no publication or labels", policyID: registryauth.ExternalPolicyID,
+			nodes: []*corev1.Node{flexNode("a", nil, "")},
+		},
+		{
+			name: "node still runs the managed policy", policyID: registryauth.ExternalPolicyID, published: &external,
+			nodes:   []*corev1.Node{flexNode("a", nodeReport(id, registryauth.StateConfigured), "")},
+			wantErr: "timed out waiting for Flex nodes to apply registry-auth policy external; last: a still reports registry-auth policy " + id,
+		},
+		{
+			name: "failure for the external policy is terminal", policyID: registryauth.ExternalPolicyID,
+			nodes:   []*corev1.Node{flexNode("a", nodeReport(registryauth.ExternalPolicyID, registryauth.StateFailed), "cannot restore the kubelet configuration")},
+			wantErr: "flex node a reports a terminal failure: cannot restore the kubelet configuration",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := fake.NewClientset()
+			if tc.published != nil {
+				_, err := client.CoreV1().ConfigMaps(namespace).Create(t.Context(),
+					policyPublication(t, namespace, registryauth.Publication{Policy: *tc.published, PublishedAt: time.Now()}), metav1.CreateOptions{})
+				require.NoError(t, err)
+			}
+
+			for _, node := range tc.nodes {
+				_, err := client.CoreV1().Nodes().Create(t.Context(), node, metav1.CreateOptions{})
+				require.NoError(t, err)
+			}
+
+			ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+			defer cancel()
+
+			err := nodePolicyWait{client: client, namespace: namespace, interval: 10 * time.Millisecond}.wait(ctx, t.Context(), tc.policyID)
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tc.wantErr)
+			}
+		})
+	}
+}
+
+// TestNodePolicyWaitAllowsTheRestartWindow verifies the wait outlasts the
+// command's deadline while the operator's restart window is still ahead, since
+// nodes restart their kubelets in turn across it.
+func TestNodePolicyWaitAllowsTheRestartWindow(t *testing.T) {
+	const namespace = "custom-system"
+
+	policy := attachTestConfig(attachTestCA(t))
+	client := fake.NewClientset(
+		policyPublication(t, namespace, registryauth.Publication{Policy: policy, PublishedAt: time.Now(), RestartWindowSeconds: 30}),
+		flexNode("a", nil, ""))
+
+	// The node takes its turn after the command's deadline.
+	turn := time.AfterFunc(300*time.Millisecond, func() {
+		node := flexNode("a", nodeReport(policy.PolicyID(), registryauth.StateConfigured), "")
+		_, err := client.CoreV1().Nodes().Update(context.Background(), node, metav1.UpdateOptions{})
+		assert.NoError(t, err)
+	})
+	defer turn.Stop()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+
+	var out bytes.Buffer
+
+	start := time.Now()
+
+	require.NoError(t, nodePolicyWait{client: client, namespace: namespace, out: &out, interval: 10 * time.Millisecond}.wait(ctx, t.Context(), policy.PolicyID()))
+	require.Greater(t, time.Since(start), 300*time.Millisecond)
+	require.Contains(t, out.String(), "Kubelet restarts are spread over 30s")
 }
 
 func TestGantryAttachACRRejectsConcurrentInvalidEndpoint(t *testing.T) {

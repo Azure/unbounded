@@ -19,6 +19,7 @@ import (
 	"github.com/Azure/unbounded/pkg/agent/agentbinary"
 	daemon "github.com/Azure/unbounded/pkg/agent/daemon"
 	"github.com/Azure/unbounded/pkg/agent/goalstates"
+	"github.com/Azure/unbounded/pkg/agent/registryauth"
 )
 
 const agentUpgradeLockRetryDelay = 2 * time.Second
@@ -54,6 +55,9 @@ type machineOperationTarget struct {
 	// HostSoftReboot live lists are then narrowed to this machine's
 	// operations.
 	machineRefSelectable bool
+	// stackChanges is notified after every NodeReboot that held installation
+	// ownership. Nil notifies no one.
+	stackChanges registryauth.Changes
 }
 
 // handlers returns the MachineOperation handlers this daemon runs.
@@ -94,6 +98,10 @@ func (t *machineOperationTarget) reconcileNodeReboot(ctx context.Context, store 
 		return ctrl.Result{}, err
 	}
 
+	// The restarted node stack is rendered from the goal state, without the
+	// managed registry-auth provider, so registry auth reapplies it once the
+	// lock is released.
+	defer t.stackChanges.Notify()
 	defer releaseInstallationLock(t.log, lock)
 
 	if err := store.MarkInProgress(ctx, op, "restarting active nspawn node"); err != nil {

@@ -384,14 +384,23 @@ subscriptions within the same Microsoft Entra tenant. The command creates or
 reuses the Gantry-owned pull identity and identity binding in the AKS subscription,
 and uses the caller's Azure CLI permissions to create the pull-role assignment at
 the ACR scope in the registry's subscription. Existing sufficient grants are
-reused; conditional grants are not broadened.
+reused; conditional grants are not broadened. A grant the command creates is named
+with a deterministic identifier derived from the cluster, the canonical ACR
+resource ID, the pull principal, and the role (Azure role-assignment names are
+tenant-wide unique, so the scope and principal are included to avoid collisions
+across registries). The matching
+`detach-acr --remove-azure --cluster-resource-id ... --acr-resource-id ...`
+reverses exactly that grant and leaves any shared or reused grant (a different
+name) in place.
 
 Use `--kubeconfig /path/to/kubeconfig` to select a cluster; otherwise the current
 context is used. This requires a compatible plugin/operator release, not the
 Azure deployment script's pinned `v0.8.0` baseline.
 
-**Warning:** managed attachment may restart all targeted kubelets concurrently
-without draining nodes. You are responsible for the impact on existing workloads.
+**Warning:** managed attachment restarts the kubelet on every targeted node
+without draining it. The restarts are spread across the fleet, about 17 per
+second for up to 10 minutes, so a small cluster restarts at once. You are
+responsible for the impact on existing workloads.
 
 Managed authentication uses the stock `acr-credential-provider` and one shared,
 pull-only identity. Application Pods and ServiceAccounts need no changes, and
@@ -404,6 +413,13 @@ Requirements:
 
 - Linux Flex kubelets >= 1.34 with
   `KubeletServiceAccountTokenForCredentialProviders` enabled.
+- A node agent on every Linux Flex worker that applies the policy: the Unbounded
+  agent, or an AKS Flex Node agent built with Unbounded registry-auth support. AKS
+  Flex Node releases through `v0.5.0-alpha.1` lack that support. The agent needs
+  no Unbounded `Machine`. There is no fallback: under a managed policy, a worker
+  whose agent does not report keeps attachment and Gantry status waiting.
+- Gantry and the operator in the `unbounded-system` namespace, where node agents
+  read the policy.
 - AKS identity bindings available and their token proxy reachable from every
   worker. API-server VNet integration is unsupported.
 - Administrative Kubernetes permissions and Azure read access to both resources,
@@ -413,10 +429,36 @@ Requirements:
   needs `Microsoft.Authorization/roleAssignments/write` at the ACR scope.
 - Installation images accessible before private ACR authentication is configured.
 
+The operator publishes the policy in `ConfigMap/unbounded-system/gantry-node-auth`,
+which every node agent watches, and each agent reports its result in labels on
+its own Node. A policy change therefore costs one ConfigMap write, and nodes that
+never ran the managed provider carry no labels. To see where each node stands:
+
+```bash
+kubectl get nodes -l kubernetes.azure.com/nodepool-type=FlexNodes \
+  -L registry-auth.unbounded-cloud.io/policy,registry-auth.unbounded-cloud.io/state
+```
+
+Each node agent applies the managed policy only on Linux Flex nodes, the nodes
+labeled `kubernetes.azure.com/nodepool-type=FlexNodes`, and leaves other nodes'
+kubelets alone. Before it adds the provider flags it checks that the node's
+kubelet is 1.34 or later and does not disable
+`KubeletServiceAccountTokenForCredentialProviders`; a node that fails the check
+reports `Failed` with the reason in the `registry-auth.unbounded-cloud.io/message`
+annotation. If a kubelet does not keep running after the restart that adds the
+provider, the agent removes the provider again and restarts the kubelet without
+it, so the node stays Ready. After three failed restarts for a policy the node
+reports `Failed` and runs without the managed provider until the policy changes.
+Upgrading from a release that installed the provider with the `gantry-acr-auth`
+DaemonSet removes that installer's kubelet drop-in on each node, with one
+kubelet restart.
+
 The command waits for installation, not proof of a successful private-image pull.
-Verify a private pull and Gantry peer distribution separately. Removing the
-selected upstream while retaining managed policy reports a configuration error;
-rerun attachment to restore it.
+It checks the node labels with server-side selectors rather than reading every
+node, and it allows the restart window on top of `--timeout`. Verify a private
+pull and Gantry peer distribution separately. Removing the selected upstream
+while retaining managed policy reports a configuration error; rerun attachment
+to restore it.
 
 #### Shared-Identity Authentication
 

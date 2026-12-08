@@ -711,7 +711,7 @@ jobs:
             bin/envtest
           key: ${{ steps.envtest-key.outputs.key }}
 
-      - name: Provision envtest and run Racer API-server race tests
+      - name: Provision envtest and run Racer and node RBAC API-server race tests
         run: timeout --signal=TERM --kill-after=10s 300s make racer-envtest-ci
 
       - name: Save envtest binaries
