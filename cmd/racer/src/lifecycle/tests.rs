@@ -649,6 +649,10 @@ fn helper_independent_resources_fence_cooperatively_before_drop() {
         completed: AtomicUsize,
 
         dropped: AtomicUsize,
+
+        /// Wakers of fences waiting for their sibling. A pending fence must
+        /// have a wake source; the sibling's entry is that source.
+        waiting: Mutex<Vec<std::task::Waker>>,
     }
 
     /// Factory for lanes and helpers sharing cooperative fence state.
@@ -716,11 +720,18 @@ fn helper_independent_resources_fence_cooperatively_before_drop() {
         fn fence<'a>(&'a mut self, _: &'a RequestScope) -> Operation<'a, ()> {
             self.fences += 1;
             self.shared.entered.fetch_add(1, Ordering::SeqCst);
-            Box::pin(std::future::poll_fn(move |_| {
+            for waker in self.shared.waiting.lock().unwrap().drain(..) {
+                waker.wake();
+            }
+            Box::pin(std::future::poll_fn(move |cx| {
                 // Each independent owner needs its sibling's fence to run.
                 // Sequential helper fencing would deadlock this lifecycle.
                 if self.shared.entered.load(Ordering::SeqCst) != 2 {
-                    return Poll::Pending;
+                    let mut waiting = self.shared.waiting.lock().unwrap();
+                    if self.shared.entered.load(Ordering::SeqCst) != 2 {
+                        waiting.push(cx.waker().clone());
+                        return Poll::Pending;
+                    }
                 }
                 self.shared.completed.fetch_add(1, Ordering::SeqCst);
                 Poll::Ready(Ok(()))
