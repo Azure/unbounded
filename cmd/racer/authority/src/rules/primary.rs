@@ -108,7 +108,7 @@ pub struct PassPlan {
     pub eligible: usize,
     pub changed: bool,
     /// Names of ClusterCaches left out for an invalid `spec.nodeSelector` or
-    /// a node pool larger than a full mesh allows.
+    /// `spec.origin`, or a node pool larger than a full mesh allows.
     pub rejected_caches: Vec<String>,
     /// Page size published; differs from [`PassInputs::page_size`] when the
     /// cluster was created with another size.

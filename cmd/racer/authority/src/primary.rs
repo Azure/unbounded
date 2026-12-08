@@ -852,9 +852,9 @@ mod seat_ready_tests {
     }
 }
 
-/// Report ClusterCaches left out for an invalid `spec.nodeSelector` or an
-/// oversized pool, once per change of the set so a steady state does not
-/// repeat on every pass.
+/// Report ClusterCaches left out for an invalid `spec.nodeSelector` or
+/// `spec.origin`, or an oversized pool, once per change of the set so a steady
+/// state does not repeat on every pass.
 fn log_rejected_caches(rejected: &[String]) {
     thread_local! {
         static LAST: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -863,7 +863,7 @@ fn log_rejected_caches(rejected: &[String]) {
         if last.as_slice() != rejected {
             for name in rejected.iter().filter(|n| !last.contains(n)) {
                 eprintln!(
-                    "racer: ClusterCache {name} left out: invalid spec.nodeSelector or more than {} nodes selected",
+                    "racer: ClusterCache {name} left out: invalid spec.nodeSelector or spec.origin, or more than {} nodes selected",
                     crate::rules::pools::MAX_POOL_MEMBERS
                 );
             }

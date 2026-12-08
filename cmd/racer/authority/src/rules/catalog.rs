@@ -16,8 +16,8 @@ pub struct CacheInfo {
     /// spec.passthrough as written; None when unset. Parsed by `build` so an
     /// invalid value fails the catalog instead of silently caching.
     pub passthrough: Option<Value>,
-    /// spec.origin as written; None when unset. Parsed by `build` like
-    /// passthrough, so an invalid origin fails the catalog.
+    /// spec.origin as written; None when unset. Parsed by `build`; an invalid
+    /// origin drops only this cache.
     pub origin: Option<Value>,
     /// spec.nodeSelector as written; None when unset. Parsed by `build` so an
     /// invalid selector drops only this cache.
@@ -49,7 +49,7 @@ pub struct Catalog {
     pub caches: Vec<CacheDefinition>,
     /// Caches without an entry use the default pool.
     pub selectors: BTreeMap<CacheId, Selector>,
-    /// Names of caches left out for an invalid node selector.
+    /// Names of caches left out for an invalid node selector or origin.
     pub rejected: Vec<String>,
 }
 
@@ -230,9 +230,9 @@ fn to_millis(d: std::time::Duration, up: bool) -> Option<std::time::Duration> {
     Some(std::time::Duration::from_millis(millis))
 }
 
-/// Build the catalog sorted by UID. A cache with an invalid node selector is
-/// left out and named in [`Catalog::rejected`]; any other invalid cache fails
-/// the whole catalog.
+/// Build the catalog sorted by UID. A cache with an invalid node selector or
+/// origin is left out and named in [`Catalog::rejected`]; any other invalid
+/// cache fails the whole catalog.
 pub fn build(caches: &[CacheInfo]) -> Result<Catalog, wire::Error> {
     let (mut ids, mut names) = (HashSet::new(), HashSet::new());
     let mut out = Vec::with_capacity(caches.len());
@@ -249,21 +249,32 @@ pub fn build(caches: &[CacheInfo]) -> Result<Catalog, wire::Error> {
                 continue;
             }
         };
-        let (client, origin) = wire::canonical_socket_paths(&c.name)?;
+        let (client, origin_socket) = wire::canonical_socket_paths(&c.name)?;
         // The CRD bounds spec.priority; recheck so a skewed schema cannot publish
         // a catalog that every subscriber would reject.
         let priority = c.priority.unwrap_or(i64::from(wire::DEFAULT_PRIORITY));
         if !(0..=i64::from(wire::MAX_PRIORITY)).contains(&priority) {
             return Err(wire::Error::InvalidRequest);
         }
+        let mode = mode(c.passthrough.as_ref())?;
+        // Origin errors are per-cache: an older ClusterCache may predate a
+        // required credential field, and one bad cache must not hold back
+        // publication for the rest.
+        let origin = match origin_definition(c.origin.as_ref()) {
+            Ok(origin) => origin,
+            Err(_) => {
+                rejected.push(c.name.clone());
+                continue;
+            }
+        };
         out.push(CacheDefinition {
             id: CacheId(c.uid.clone()),
             name: c.name.clone(),
             client_socket: client,
-            origin_socket: origin,
+            origin_socket,
             priority: priority as u16,
-            mode: mode(c.passthrough.as_ref())?,
-            origin: origin_definition(c.origin.as_ref())?,
+            mode,
+            origin,
         });
         if let Some(s) = selector {
             selectors.insert(CacheId(c.uid.clone()), s);
@@ -555,7 +566,13 @@ mod tests {
             let info = CacheInfo::from_json(
                 &serde_json::json!({"metadata":{"uid":u,"name":"a"},"spec":{"origin":origin}}),
             );
-            build(&[info]).map(|out| out.caches[0].origin.clone())
+            let out = build(&[info])?;
+            // A rejected origin is reported through `rejected`; surface it as
+            // an error here so the table below can keep testing bad origins.
+            if !out.rejected.is_empty() {
+                return Err(wire::Error::InvalidRequest);
+            }
+            Ok(out.caches[0].origin.clone())
         };
         let url = "https://acct.blob.core.windows.net/models";
         let azure = |credential: Value| serde_json::json!({"azure":{"containerURL":url,"credential":credential}});
@@ -681,9 +698,35 @@ mod tests {
         let out = build(&[c(u, "a"), sub]).unwrap();
         assert_eq!(out.caches.len(), 2);
 
-        // An invalid origin fails the whole catalog, like any other invalid cache.
+        // An invalid origin leaves only its cache out of the catalog.
         let mut bad = c("22222222-2222-4222-8222-222222222222", "b");
         bad.origin = Some(serde_json::json!({"azure":{}}));
-        assert!(build(&[c(u, "a"), bad]).is_err());
+        let out = build(&[c(u, "a"), bad]).unwrap();
+        assert_eq!(out.caches.len(), 1);
+        assert_eq!(out.caches[0].name, "a");
+        assert_eq!(out.rejected, ["b"]);
+    }
+
+    #[test]
+    fn workload_identity_without_tenant_drops_only_that_cache() {
+        let g = "0123abcd-0123-4abc-89ab-0123456789ab";
+        let origin = |credential: Value| {
+            serde_json::json!({"azure": {
+                "containerURL": "https://acct.blob.core.windows.net/models",
+                "credential": credential,
+            }})
+        };
+        let mut bad = c("11111111-1111-4111-8111-111111111111", "no-tenant");
+        bad.origin = Some(origin(
+            serde_json::json!({"workloadIdentity": {"clientID": g}}),
+        ));
+        let mut good = c("22222222-2222-4222-8222-222222222222", "good");
+        good.origin = Some(origin(
+            serde_json::json!({"workloadIdentity": {"clientID": g, "tenantID": g}}),
+        ));
+        let out = build(&[bad, good]).unwrap();
+        let names: Vec<_> = out.caches.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, ["good"]);
+        assert_eq!(out.rejected, ["no-tenant"]);
     }
 }
