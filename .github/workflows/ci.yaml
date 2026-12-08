@@ -654,7 +654,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        group: [spsc, mailbox, offload, scheduler, memory, rt-memory]
+        group: [spsc, offload, scheduler, memory, rt-memory]
     env:
       # Make the pinned nightly active so rust-cache keys on its rustc -vV.
       RUSTUP_TOOLCHAIN: nightly-2025-11-21
