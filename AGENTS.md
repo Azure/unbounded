@@ -20,7 +20,8 @@ This section says what each top-level directory is for. Look in the directory to
   lists the `-manifests` targets that render them.
 - `designs/` - design documents and internal planning.
 - `docs/` - the public web site only. Do not put design documents or internal notes here.
-- `e2e/` - end-to-end tests, one directory per suite. Build them with `-tags e2e`.
+- `e2e/` - end-to-end suites that span components, such as `e2e/racer`. Build them with `-tags e2e`. A suite for one
+  component lives in its tree.
 - `frontend/` - React/TypeScript web UI for network topology (built with Vite).
 - `hack/` - development tools and scripts. These are not components.
   - `cmd/` - Go development tools, such as forge and `render-manifests`.
@@ -28,7 +29,8 @@ This section says what each top-level directory is for. Look in the directory to
   - `scratch/` - space for quick Go experiments.
 - `images/` - container image definitions.
 - `internal/` - shared code that no single component owns. Read `internal/AGENTS.md` before adding anything here.
-- `pkg/` - Go libraries that other repositories import, such as `pkg/racersdk`. Export only what they need.
+- `pkg/` - Go libraries that other repositories import: `pkg/agent`, `pkg/machineops` and `pkg/racersdk`. Export only
+  what they need.
 - `plugins/` - integrations that are separate Go modules. `plugins/karpenter/` must not import the root module. It
   keeps its own copy of the API fields it uses, and its tests check them against the generated CRDs.
 - `tmp/` - temporary files. Use it instead of `/tmp`.
@@ -36,10 +38,21 @@ This section says what each top-level directory is for. Look in the directory to
 ### Components
 
 A component is one directory under `cmd/`, such as `cmd/machina` or `cmd/racer`. It can hold Go, Rust or both. The
-network binaries live together in `cmd/net`.
+network binaries live together in `cmd/net`. A Go component holds:
 
-Some component code still lives in `pkg/`. For example, `pkg/agent` belongs to `cmd/agent`, and stays in `pkg/` because
-AKSFlexNode imports it.
+- `AGENTS.md` - what the component does and how to work on it.
+- Its binaries: `main.go`, or a directory named after each binary, such as `cmd/net/unbounded-net-node`.
+- `internal/` - its private code. New code goes here unless another component needs it.
+- Small exported packages that other components need, such as `cmd/unbounded-operator/crds`. Other components' tests
+  use a `<name>test` package, such as `cmd/gantry/gantrytest`. Never export a package only so a test can use it.
+- `e2e/` and `hack/<tool>/` - tests and development tools that cover only this component.
+
+Components import each other's exported packages, never their `internal/`; the compiler enforces that. Keep the
+dependencies between components one-way.
+
+Three public libraries in `pkg/` belong to components. `pkg/agent` is the agent's, and stays public because the AKS
+Flex Node agent imports it. `pkg/machineops` is the machine-ops provider SDK that `cmd/azure-machine-ops-controller`
+implements. `pkg/racersdk` is Racer's SDK.
 
 ## Go
 
