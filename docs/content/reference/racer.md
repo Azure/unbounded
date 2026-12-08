@@ -1610,6 +1610,39 @@ restoring entries under unrelated keys. Origins must remain available while
 caches refill. Never clear raw-device guards or unrelated host files as part of
 this upgrade.
 
+### Upgrading
+
+Upgrade by updating the operator; it renders the new dataplane DaemonSet. Most
+releases roll the dataplane one Pod at a time. A release that changes how
+dataplanes share the control plane (the control state record, keyring,
+control wire schema, cluster CA, or seat Leases) raises the protocol epoch the
+operator stamps on the Pod template as `unbounded-cloud.io/racer-protocol-epoch`.
+Pods without it, such as v0.27.0 Pods, belong to an earlier epoch.
+
+When dataplane Pods of an earlier epoch remain, the operator does a cold
+cutover with no manual step:
+
+1. It applies the new DaemonSet and waits until the DaemonSet controller has
+   observed it.
+2. It deletes every dataplane Pod of an earlier epoch at once, whatever the
+   DaemonSet `updateStrategy` (including a workload override). The DaemonSet
+   recreates them from the new template.
+3. The new Pods wait until the old seat and primary Leases are released or
+   expire, elect a primary, and become ready.
+
+The decision is read from the live DaemonSet and Pods on every pass, so an
+operator restart or leader change during the cutover finishes it. Later
+releases of the same epoch keep the rolling update. The operator needs `delete`
+on Pods in its namespace for this.
+
+Expect a Racer outage from the old Pods' termination until the new primary is
+elected and seats are ready, usually under a minute (the old Leases last 30
+seconds when a Pod cannot release them). The cutover discards the control state of the
+earlier release: the new primary replaces the `racer-state` record with a
+fresh cluster CA and fresh cache keys under the same cluster ID, so cached
+pages and checkpoints are lost and caches refill from origins. Nodes enroll
+again with the new CA.
+
 The operator refuses migration if the old `racer-config` requests a non-default
 peer port, a diagnostics port, host networking, a pod-network node split, or a
 non-default `RACER_NVIDIA`. Managed ports are now fixed at 8082 and

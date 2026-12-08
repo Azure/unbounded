@@ -235,6 +235,25 @@ func planInstall(ctx context.Context, env *component.Env, plan *component.Plan, 
 		return nil, component.Result{}, err
 	}
 
+	cutover, err := planCutover(ctx, env, plan)
+	if err != nil {
+		return nil, component.Result{}, err
+	}
+
+	out, result, err := planInstallResult(ctx, env, plan, cleaning, withWarning)
+	if cutover && err == nil && result.RequeueAfter > pendingRequeue {
+		// Pods are not watched, so the cutover is re-checked soon.
+		result.RequeueAfter = pendingRequeue
+		if result.Ready {
+			result.Message = "Racer dataplane installation reconciled; replacing dataplane Pods of an earlier protocol epoch"
+		}
+	}
+
+	return out, result, err
+}
+
+// planInstallResult adds the origin plan and reports the installation result.
+func planInstallResult(ctx context.Context, env *component.Env, plan *component.Plan, cleaning bool, withWarning func(string) string) (*component.Plan, component.Result, error) {
 	invalid, originsWaiting, err := planOrigins(ctx, env, plan)
 	if err != nil {
 		return nil, component.Result{}, err

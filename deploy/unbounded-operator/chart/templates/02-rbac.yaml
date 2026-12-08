@@ -153,3 +153,37 @@ subjects:
   - kind: ServiceAccount
     name: unbounded-operator
     namespace: {{ .Release.Namespace }}
+
+---
+# Deletes Racer dataplane Pods of an earlier protocol epoch so a cold cutover
+# replaces them at once instead of waiting on a rolling update. Pod names are
+# generated, so the grant cannot be narrowed by name; it is limited to the
+# namespace the dataplane runs in.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: unbounded-operator-racer-cutover
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "unbounded-operator.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["delete"]
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: unbounded-operator-racer-cutover
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "unbounded-operator.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: unbounded-operator-racer-cutover
+subjects:
+  - kind: ServiceAccount
+    name: unbounded-operator
+    namespace: {{ .Release.Namespace }}

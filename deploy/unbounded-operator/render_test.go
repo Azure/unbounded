@@ -438,6 +438,88 @@ func TestRegistryAuthMigrationLeaseDeletionIsNamespaceAndNameScoped(t *testing.T
 	}
 }
 
+// The Racer cutover deletes dataplane Pods. The grant is the only Pod write
+// the operator holds and is limited to its own namespace.
+func TestRacerCutoverPodDeletionIsNamespaceScoped(t *testing.T) {
+	outputDir := renderStatic(t, staticRender{namespace: "custom-system", image: "operator:test", registry: "ghcr.io"})
+
+	data, err := os.ReadFile(filepath.Join(outputDir, "02-rbac.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	decoder := yaml.NewDecoder(bytes.NewReader(data))
+	foundRole, foundBinding := false, false
+
+	for {
+		var document struct {
+			Kind     string `yaml:"kind"`
+			Metadata struct {
+				Name      string `yaml:"name"`
+				Namespace string `yaml:"namespace"`
+			} `yaml:"metadata"`
+			Rules []struct {
+				APIGroups []string `yaml:"apiGroups"`
+				Resources []string `yaml:"resources"`
+				Verbs     []string `yaml:"verbs"`
+			} `yaml:"rules"`
+			RoleRef struct {
+				Kind string `yaml:"kind"`
+				Name string `yaml:"name"`
+			} `yaml:"roleRef"`
+			Subjects []struct {
+				Name      string `yaml:"name"`
+				Namespace string `yaml:"namespace"`
+			} `yaml:"subjects"`
+		}
+		if err := decoder.Decode(&document); err == io.EOF {
+			break
+		} else if err != nil {
+			t.Fatal(err)
+		}
+
+		for _, rule := range document.Rules {
+			if !contains(rule.APIGroups, "") || !contains(rule.Resources, "pods") {
+				continue
+			}
+
+			writes := false
+
+			for _, verb := range rule.Verbs {
+				if verb != "get" && verb != "list" && verb != "watch" {
+					writes = true
+				}
+			}
+
+			if !writes {
+				continue
+			}
+
+			if document.Kind != "Role" || document.Metadata.Name != "unbounded-operator-racer-cutover" ||
+				document.Metadata.Namespace != "custom-system" || len(rule.Resources) != 1 ||
+				len(rule.Verbs) != 1 || rule.Verbs[0] != "delete" {
+				t.Fatalf("overbroad Pod write permission: %+v", document)
+			}
+
+			foundRole = true
+		}
+
+		if document.Kind == "RoleBinding" && document.RoleRef.Name == "unbounded-operator-racer-cutover" {
+			if document.Metadata.Namespace != "custom-system" || document.RoleRef.Kind != "Role" ||
+				len(document.Subjects) != 1 || document.Subjects[0].Name != "unbounded-operator" ||
+				document.Subjects[0].Namespace != "custom-system" {
+				t.Fatalf("incorrect cutover RoleBinding: %+v", document)
+			}
+
+			foundBinding = true
+		}
+	}
+
+	if !foundRole || !foundBinding {
+		t.Fatal("Racer cutover Pod deletion permission or its operator binding is missing")
+	}
+}
+
 func readYAML(t *testing.T, path string, out any) {
 	t.Helper()
 

@@ -198,6 +198,7 @@ func planDataplane(ctx context.Context, env *component.Env, plan *component.Plan
 
 	ds.Spec.Template.Annotations[dataplaneConfigHash] = confighash.Sum(config)
 	ds.Spec.Template.Annotations[nativeOriginAnnotation] = "true"
+	ds.Spec.Template.Annotations[protocolEpochAnnotation] = protocolEpoch
 
 	container := &ds.Spec.Template.Spec.Containers[0]
 	// Explicit env wiring wins over these imports.

@@ -96,6 +96,8 @@ func TestStaticAndHelmRenders(t *testing.T) {
 			"ClusterRoleBinding/unbounded-operator",
 			"Role/unbounded-operator-registry-auth-migration",
 			"RoleBinding/unbounded-operator-registry-auth-migration",
+			"Role/unbounded-operator-racer-cutover",
+			"RoleBinding/unbounded-operator-racer-cutover",
 		},
 		"03-configmap.yaml":       {"ConfigMap/unbounded-operator-config"},
 		"04-deployment.yaml":      {"Deployment/unbounded-operator"},
