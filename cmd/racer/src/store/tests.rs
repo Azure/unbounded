@@ -91,7 +91,6 @@ mod index_pressure {
             vec![image],
         ))
         .unwrap();
-        f.store.checkpoint.finish_snapshot();
         let loaded = futures::executor::block_on(
             f.store
                 .recovery
@@ -115,84 +114,6 @@ mod index_pressure {
         }
         persist(&env, &f, 5);
         assert!(index.snapshot().unwrap().entries.len() <= 2);
-    }
-    #[test]
-    fn full_index_while_checkpoint_freezes_reuse_defers_write_until_publication() {
-        let env = racer_io::Env::host();
-        let f = fixture(&env, 2);
-        let index = f.store.writer.index();
-        persist(&env, &f, 1);
-        persist(&env, &f, 2);
-        // The snapshot freezes eviction and recycling but thaws appends.
-        let image =
-            futures::executor::block_on(f.store.checkpoint.snapshot_incremental(1 << 30)).unwrap();
-        assert!(f.segments.reuse_frozen());
-        let copy = f.copy(3, 113);
-        let third = copy.ciphertext.envelope().page.clone();
-        f.enqueue(copy).unwrap();
-        // The index is full and no entry can be reclaimed while frozen: the
-        // page stays queued instead of being discarded as write_failed.
-        assert_eq!(
-            drive(&f.reactor, f.store.writer.progress(4, &scope(&env))).unwrap(),
-            1
-        );
-        assert!(index.lookup(&third).unwrap().is_none());
-        assert_eq!(f.store.writer.discarded_count(), 0);
-        assert_eq!(f.store.writer.pending_count(), 1);
-        assert_eq!(f.store.writer.queued_count(), 1);
-        assert!(f.store.writer.space_deferred());
-        assert!(!f.store.writer.can_start_progress());
-        assert_eq!(
-            f.metrics.count(crate::telemetry::Event::DirtyWriteDeferred),
-            1
-        );
-        // A deferred writer does not retry while still frozen.
-        assert_eq!(
-            drive(&f.reactor, f.store.writer.progress(4, &scope(&env))).unwrap(),
-            0
-        );
-        assert_eq!(
-            f.metrics.count(crate::telemetry::Event::DirtyWriteDeferred),
-            1
-        );
-        futures::executor::block_on(f.store.checkpoint.publish(
-            &env,
-            crate::store::checkpoint::test_cluster(),
-            vec![image],
-        ))
-        .unwrap();
-        f.store.checkpoint.finish_snapshot();
-        assert!(!f.store.writer.space_deferred());
-        assert!(f.store.writer.can_start_progress());
-        assert_eq!(
-            drive(&f.reactor, f.store.writer.progress(4, &scope(&env))).unwrap(),
-            1
-        );
-        assert!(index.lookup(&third).unwrap().is_some());
-        // The starved freeze was observed and the headroom gauges published.
-        let eviction = &f.store.eviction;
-        assert!(eviction.target() >= eviction.reserve());
-        assert_eq!(
-            f.metrics.gauge(crate::telemetry::Gauge::FreeSegmentTarget),
-            eviction.target() as u64
-        );
-        assert_eq!(
-            f.metrics.gauge(crate::telemetry::Gauge::FreeSegments),
-            eviction.free_count() as u64
-        );
-        assert_eq!(f.store.writer.discarded_count(), 0);
-        assert_eq!(f.store.writer.pending_count(), 0);
-        for event in [
-            crate::telemetry::Event::DirtyDiscardWriteFailed,
-            crate::telemetry::Event::DirtyDiscardWriteFailedIndexFull,
-            crate::telemetry::Event::DirtyDiscardWriteFailedNoSpace,
-        ] {
-            assert_eq!(f.metrics.count(event), 0, "{event:?}");
-        }
-        let read = drive(&f.reactor, f.store.reader.read(&third, &scope(&env)))
-            .unwrap()
-            .unwrap();
-        assert_eq!(read.ciphertext.bytes(), vec![3; 129]);
     }
     #[test]
     fn replacement_does_not_evict_neighbors_or_let_old_tokens_remove_new_mapping() {
@@ -378,7 +299,6 @@ fn checkpoint_generation_tracks_content_mutations() {
     let start = checkpoint.generation();
     // Reads and checkpoint snapshots leave the generation unchanged.
     let shard = futures::executor::block_on(checkpoint.snapshot_incremental(1 << 30)).unwrap();
-    checkpoint.finish_snapshot();
     assert_eq!(checkpoint.generation(), start);
     let copy = f.copy(1, 113);
     let id = copy.ciphertext.envelope().page.clone();
@@ -390,7 +310,6 @@ fn checkpoint_generation_tracks_content_mutations() {
     let after = checkpoint.generation();
     assert_ne!(after, start);
     let next = futures::executor::block_on(checkpoint.snapshot_incremental(1 << 30)).unwrap();
-    checkpoint.finish_snapshot();
     assert_ne!(next.index.entries.len(), shard.index.entries.len());
     assert_eq!(checkpoint.generation(), after);
     // Removing it is a mutation too.
@@ -400,28 +319,6 @@ fn checkpoint_generation_tracks_content_mutations() {
 }
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
-
-#[test]
-fn checkpoint_abandoned_pause_reopens_writer() {
-    let simulation = racer_io::sim::SimOs::new();
-    let env = racer_io::Env::sim(&simulation, racer_io::WorkerCtx::host());
-    let f = Fixture::new(&env);
-    let _ = futures::executor::block_on(f.store.open()).unwrap();
-    f.store.writer.busy.set(true);
-    let busy = Busy(&f.store.writer);
-    let mut snapshot = f.store.checkpoint.snapshot_incremental(1024 * 1024);
-    assert!(
-        snapshot
-            .as_mut()
-            .poll(&mut Context::from_waker(futures::task::noop_waker_ref()))
-            .is_pending()
-    );
-    assert!(f.store.writer.paused.get());
-    drop(snapshot);
-    assert!(!f.store.writer.paused.get());
-    assert!(f.store.writer.waiters.borrow().is_empty());
-    drop(busy);
-}
 
 fn assert_prefetch_released(f: &Fixture) {
     assert_eq!(f.store.writer.pending_count(), 0);
@@ -1267,7 +1164,7 @@ fn second_sight_delayed_sealed_write_keeps_publication_authority() {
 }
 
 #[test]
-fn checkpoint_infeasible_budget_does_not_pause_an_inflight_writer() {
+fn checkpoint_infeasible_budget_leaves_an_inflight_writer_running() {
     use racer_io::sim::{Fault, SimOs};
     let simulation = SimOs::new();
     let env = racer_io::Env::sim(&simulation, racer_io::WorkerCtx::host());
@@ -1299,11 +1196,8 @@ fn checkpoint_infeasible_budget_does_not_pause_an_inflight_writer() {
             snapshot.as_mut().poll(&mut cx),
             Poll::Ready(Err(Error::Overloaded))
         ));
-        assert!(!f.store.writer.paused.get());
         assert!(f.store.writer.waiters.borrow().is_empty());
         assert_eq!(f.store.writer.writes_in_flight(), 1);
-        // Acquiring a guard proves the failed cut did not freeze the table.
-        drop(f.segments.freeze().unwrap());
     }
     drive(&f.reactor, progress).unwrap();
     assert!(index.lookup(&id).unwrap().is_some());
@@ -1337,13 +1231,8 @@ fn checkpoint_exact_budget_matches_full_snapshot() {
         ),
         Err(Error::Overloaded)
     ));
-    assert!(!f.store.writer.paused.get());
     let full = drive(&f.reactor, f.store.checkpoint.snapshot_shard()).unwrap();
-    f.store.checkpoint.finish_snapshot();
     let incremental = drive(&f.reactor, f.store.checkpoint.snapshot_incremental(budget)).unwrap();
-    // An incremental snapshot releases the writer as soon as its image is
-    // copied; only segment reuse stays frozen until finish_snapshot.
-    assert!(!f.store.writer.paused.get());
     let bytes = |shard| {
         encode(&CheckpointImage {
             version: CHECKPOINT_VERSION,
@@ -1357,9 +1246,6 @@ fn checkpoint_exact_budget_matches_full_snapshot() {
     let full = bytes(full);
     assert_eq!(bytes(incremental), full);
     assert_eq!(full.len(), budget + 32 + 36 + 4 + 32);
-    f.store.checkpoint.finish_snapshot();
-    assert!(!f.store.writer.paused.get());
-    drop(f.segments.freeze().unwrap());
 }
 
 #[test]
@@ -1393,7 +1279,6 @@ fn incremental_checkpoint_budget_thaws_and_async_publication_roundtrips() {
         )
         .unwrap();
     drive(&f.reactor, task).unwrap();
-    f.store.checkpoint.finish_snapshot();
     let bytes = std::fs::read(f._directory.0.join("checkpoint.1")).unwrap();
     let image = super::checkpoint::decode(&bytes).unwrap();
     assert_eq!(image.sequence, 7);
@@ -1439,9 +1324,7 @@ fn changed_publication_skips_identical_cuts_regardless_of_sequence() {
                 previous,
             )
             .unwrap();
-        let written = drive(&f.reactor, task).unwrap();
-        f.store.checkpoint.finish_snapshot();
-        written
+        drive(&f.reactor, task).unwrap()
     };
     let first = publish(7, None).expect("first cut is written");
     let image = super::checkpoint::decode(&std::fs::read(&path).unwrap()).unwrap();
@@ -1486,9 +1369,7 @@ fn checkpoint_preflights_segment_metadata_and_page_clones() {
             drive(&f.reactor, f.store.checkpoint.snapshot_incremental(budget)),
             Err(Error::Overloaded)
         ));
-        // Failure must thaw before a subsequent cut or writer append.
-        let frozen = f.segments.freeze().unwrap();
-        drop(frozen);
+        // Failure leaves appends available.
         drop(f.segments.append(4096).unwrap());
     }
     let mut budget = descriptor - 1;
@@ -1510,7 +1391,6 @@ fn checkpoint_preflights_segment_metadata_and_page_clones() {
     .unwrap();
     assert_eq!(image.index.entries.len(), 1);
     assert_eq!(image.index.metadata.len(), 1);
-    f.store.checkpoint.finish_snapshot();
 }
 
 #[test]
@@ -1630,7 +1510,7 @@ fn dirty_queue_is_bounded_and_cache_removal_discards_without_io() {
 }
 
 #[test]
-fn pipelined_progress_refills_window_until_total_or_fence() {
+fn pipelined_progress_refills_window_until_total() {
     let env = racer_io::Env::host();
     let f = Fixture::new(&env);
     let _ = futures::executor::block_on(f.store.open()).unwrap();
@@ -1653,23 +1533,10 @@ fn pipelined_progress_refills_window_until_total_or_fence() {
     for id in &ids {
         assert!(f.store.writer.index().lookup(id).unwrap().is_some());
     }
-    // A refill fence limits the call to its first window.
+    // `total` bounds the call.
     for i in 3..=4 {
         f.enqueue(f.copy(i, 64)).unwrap();
     }
-    f.store.writer.set_refill_fence(true);
-    assert_eq!(
-        drive(
-            &f.reactor,
-            f.store.writer.progress_pipelined(1, 8, &request)
-        )
-        .unwrap(),
-        1
-    );
-    assert_eq!(f.store.writer.pending_count(), 1);
-    f.store.writer.set_refill_fence(false);
-    // `total` bounds the call even with the fence lifted.
-    f.enqueue(f.copy(5, 64)).unwrap();
     assert_eq!(
         drive(
             &f.reactor,
@@ -1683,7 +1550,7 @@ fn pipelined_progress_refills_window_until_total_or_fence() {
 }
 
 #[test]
-fn incremental_snapshot_resumes_appends_but_keeps_reuse_frozen() {
+fn incremental_snapshot_never_stops_writes() {
     let env = racer_io::Env::host();
     let f = Fixture::new(&env);
     let _ = futures::executor::block_on(f.store.open()).unwrap();
@@ -1697,8 +1564,7 @@ fn incremental_snapshot_resumes_appends_but_keeps_reuse_frozen() {
         1
     );
     let shard = drive(&f.reactor, f.store.checkpoint.snapshot_incremental(1 << 30)).unwrap();
-    assert!(!f.store.writer.paused.get());
-    // A write after the snapshot persists without waiting for publication.
+    // A write after the image persists at once.
     let after = f.copy(2, 64);
     let after_id = after.ciphertext.envelope().page.clone();
     f.enqueue(after).unwrap();
@@ -1707,24 +1573,94 @@ fn incremental_snapshot_resumes_appends_but_keeps_reuse_frozen() {
         1
     );
     assert!(f.store.writer.index().lookup(&after_id).unwrap().is_some());
-    // The image is the cut: it maps the earlier page only.
     let mapped: Vec<_> = shard.index.entries.iter().map(|(p, _)| p.clone()).collect();
     assert!(mapped.contains(&before_id));
     assert!(!mapped.contains(&after_id));
-    // Segment reuse is still frozen, so no mapped extent can be overwritten.
-    let segment = f
-        .store
-        .writer
-        .index()
-        .lookup(&before_id)
-        .unwrap()
-        .unwrap()
-        .location
-        .segment;
-    assert!(f.segments.begin_evict(segment).is_err());
-    assert!(f.segments.freeze().is_err());
-    f.store.checkpoint.finish_snapshot();
-    drop(f.segments.freeze().unwrap());
+}
+
+/// An image is not a consistent cut: after it was taken, the extent it maps
+/// can hold another page's record, in the same or a later segment
+/// generation. Recovering it must turn the stale entry into a miss and never
+/// return the other page's bytes.
+#[test]
+fn stale_checkpoint_entry_is_a_miss_never_another_page() {
+    let env = racer_io::Env::host();
+    for generations in [0, 1] {
+        let f = Fixture::new(&env);
+        let _ = futures::executor::block_on(f.store.open()).unwrap();
+        f.reactor.init().expect("storage test requires io_uring");
+        let first = f.copy(1, 113);
+        let id = first.ciphertext.envelope().page.clone();
+        f.enqueue(first).unwrap();
+        let request = scope(&env);
+        drive(&f.reactor, f.store.writer.progress(1, &request)).unwrap();
+        let image = drive(&f.reactor, f.store.checkpoint.snapshot_shard()).unwrap();
+        let location = f
+            .store
+            .writer
+            .index()
+            .lookup(&id)
+            .unwrap()
+            .unwrap()
+            .location;
+        // Overwrite the mapped extent with another page's record, as a
+        // reused segment would.
+        let other = f.copy(2, 113);
+        let other_id = other.ciphertext.envelope().page.clone();
+        let length = location.extent.length();
+        let buffer = f
+            .pool
+            .disk_buffer(
+                length,
+                f.admission
+                    .reserve(None, ResourceClass::Ciphertext, length)
+                    .unwrap(),
+            )
+            .unwrap();
+        let alignment = f.store.writer.slabs().alignment().unwrap();
+        let encoded = crate::store::encode_at(
+            &other,
+            Generation(location.generation.0 + generations),
+            alignment,
+            location.extent.offset(),
+            buffer,
+        )
+        .unwrap();
+        let lease = f.store.writer.lease(&location).unwrap();
+        drop(
+            drive(
+                &f.reactor,
+                f.store.writer.slabs().write(
+                    &f.reactor,
+                    location.extent,
+                    encoded.buffer,
+                    lease,
+                    &request,
+                ),
+            )
+            .unwrap(),
+        );
+        // Restart from the stale image.
+        futures::executor::block_on(f.store.recovery.install_shard(Some(image))).unwrap();
+        assert!(f.store.writer.index().lookup(&id).unwrap().is_some());
+        let misses = f.metrics.count(crate::telemetry::Event::CorruptMiss);
+        assert!(
+            drive(&f.reactor, f.store.reader.read(&id, &request))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            f.metrics.count(crate::telemetry::Event::CorruptMiss),
+            misses + 1
+        );
+        // The stale mapping is gone and the other page was never indexed.
+        assert!(f.store.writer.index().lookup(&id).unwrap().is_none());
+        assert!(
+            drive(&f.reactor, f.store.reader.read(&other_id, &request))
+                .unwrap()
+                .is_none()
+        );
+    }
 }
 
 #[test]
@@ -2121,7 +2057,6 @@ fn persistence_pressure_and_restart_preserve_only_live_pages() {
                 .publish(&env, crate::store::checkpoint::test_cluster(), vec![image]),
         )
         .unwrap();
-        f.store.checkpoint.finish_snapshot();
         assert_eq!(f.admission.used(ResourceClass::DirtyCiphertext), 0);
 
         // Drop every old component, then reopen the same actual slab/checkpoint files.
@@ -2188,7 +2123,6 @@ fn real_direct_slab_roundtrip_checkpoint_and_corruption_miss() {
         vec![image],
     ))
     .unwrap();
-    f.store.checkpoint.finish_snapshot();
     let loaded = futures::executor::block_on(f.store.recovery.load(&env, alignment))
         .unwrap()
         .unwrap();
@@ -4357,7 +4291,7 @@ mod checkpoint {
         let env = racer_io::Env::host();
         let original = image(&env, 3);
         let bytes = encode(&original).unwrap();
-        assert_eq!(CHECKPOINT_VERSION, 4);
+        assert_eq!(CHECKPOINT_VERSION, 5);
         assert_eq!(&bytes[32..68], original.cluster.0.as_bytes());
         let decoded = decode(&bytes).unwrap();
         assert_eq!(decoded.cluster, original.cluster);
@@ -4496,13 +4430,20 @@ mod checkpoint {
     }
 
     #[test]
-    fn layout_digest_round_trips_and_rejects_changed_mapping_before_recovery() {
+    fn changed_geometry_round_trips_and_is_rejected_before_recovery() {
         let env = racer_io::Env::host();
         let mut cut = image(&env, 7);
-        cut.shards[0].geometry.layout_digest = [17; 32];
+        let changed = CheckpointGeometry::new(
+            SEGMENT_BYTES * 3,
+            SEGMENT_BYTES,
+            2,
+            Alignment::new(4096, 4096, 4096).unwrap(),
+        )
+        .unwrap();
+        cut.shards[0].geometry = changed;
         let encoded = checkpoint_format::encode(&cut).unwrap();
         let mut decoded = checkpoint_format::decode(&encoded).unwrap();
-        assert_eq!(decoded.shards[0].geometry.layout_digest, [17; 32]);
+        assert_eq!(decoded.shards[0].geometry, changed);
         let (index, segments) = state(&env, 8);
         let recovery = Recovery::new(PathBuf::new(), index.clone(), segments.clone());
         recovery.configure_geometry(geometry()).unwrap();
@@ -4511,12 +4452,6 @@ mod checkpoint {
             Err(Error::CorruptRecord)
         );
         assert!(index.snapshot().unwrap().entries.is_empty());
-        let mut matching = geometry();
-        matching.layout_digest = [17; 32];
-        recovery.configure_geometry(matching).unwrap();
-        let mut decoded = checkpoint_format::decode(&encoded).unwrap();
-        block_on(recovery.install_shard(Some(decoded.shards.remove(0)))).unwrap();
-        assert_eq!(index.snapshot().unwrap().entries.len(), 1);
     }
 
     #[test]
@@ -4574,14 +4509,14 @@ mod checkpoint {
             }],
         };
         let bytes = checkpoint_format::encode(&image).unwrap();
-        assert_eq!(bytes.len(), 252);
-        let digest: String = bytes[220..]
+        assert_eq!(bytes.len(), 220);
+        let digest: String = bytes[188..]
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect();
         assert_eq!(
             digest,
-            "bbf59ea8dd0c1f31c0790d92da22835a5d1ab13391ea37c16c8a5dbc824376bf"
+            "b1c4275d9b0098b9078c4a1387dd34357fe1780ea5167bef77873360eeefb468"
         );
     }
 
@@ -4589,21 +4524,21 @@ mod checkpoint {
     fn populated_cut_has_stable_current_binary_vector() {
         let env = racer_io::Env::host();
         let bytes = checkpoint_format::encode(&image(&env, 7)).unwrap();
-        // image(7) layout: header 32 + cluster UUID 36 + shard count 4 + worker 2 + geometry 80
+        // image(7) layout: header 32 + cluster UUID 36 + shard count 4 + worker 2 + geometry 48
         // + segment count 4 + two segments 50 + page count 4 + descriptor 92
         // (36-byte cache, 32-byte key, 4-byte quoted ETag, length 8, three
         // string lengths 12) + page fields 56 (page number, key ID, segment,
         // generation, extent offset and length) + descriptor count 4 + the
-        // standalone "empty" descriptor 95 + hold count 4 = 463 body bytes,
+        // standalone "empty" descriptor 95 + hold count 4 = 431 body bytes,
         // then the digest.
-        assert_eq!(bytes.len(), 495);
-        let digest: String = bytes[463..]
+        assert_eq!(bytes.len(), 463);
+        let digest: String = bytes[431..]
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect();
         assert_eq!(
             digest,
-            "23b6ac07a293ccf5f5ea277ec59980d3fc5a82b66a68b0a2190100ec07e51caa"
+            "eaf4f6a214923069f8b42140cc68da0c1a6c4bac593ae34cbc21c771c716a081"
         );
         let decoded = checkpoint_format::decode(&bytes).unwrap();
         assert_eq!(decoded.shards[0].index.entries.len(), 1);
@@ -4756,7 +4691,7 @@ mod checkpoint {
         let mut corrupt = encoded.clone();
         corrupt[20] ^= 1;
         assert!(checkpoint_format::decode(&corrupt).is_err());
-        for (offset, value) in [(8, 5u32), (12, 1), (32, u32::MAX)] {
+        for (offset, value) in [(8, 6u32), (12, 1), (32, u32::MAX)] {
             let mut corrupt = encoded.clone();
             corrupt[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
             resign(&mut corrupt);
@@ -4946,62 +4881,6 @@ mod checkpoint {
     }
 
     #[test]
-    fn snapshot_freeze_requires_explicit_owner_release() {
-        let env = racer_io::Env::host();
-        let directory = Directory::new();
-        let (index, segments) = state(&env, 8);
-        let checkpointer =
-            Checkpointer::new(directory.0.join("not-created"), index, segments.clone());
-        assert!(!directory.0.join("not-created").exists());
-        checkpointer.configure_geometry(geometry()).unwrap();
-        let snapshot = block_on(checkpointer.snapshot_shard()).unwrap();
-        assert!(segments.append(4096).is_err());
-        assert!(block_on(checkpointer.snapshot_shard()).is_err());
-        drop(snapshot);
-        assert!(segments.append(4096).is_err());
-        checkpointer.finish_snapshot();
-        checkpointer.finish_snapshot();
-        assert!(segments.append(4096).is_ok());
-    }
-
-    #[test]
-    fn frozen_recovery_rejects_before_mutating_index_and_retries_after_release() {
-        let env = racer_io::Env::host();
-        let directory = Directory::new();
-        let (index, segments) = state(&env, 8);
-        index.publish_version(descriptor("keep", 0)).unwrap();
-        let recovery = Recovery::new(directory.0.clone(), index.clone(), segments.clone());
-        recovery.configure_geometry(geometry()).unwrap();
-        let checkpointer = Checkpointer::new(directory.0.clone(), index.clone(), segments.clone());
-        checkpointer.configure_geometry(geometry()).unwrap();
-        block_on(checkpointer.snapshot_shard()).unwrap();
-        assert_eq!(
-            block_on(recovery.install_shard(Some(shard(&env)))),
-            Err(Error::Overloaded)
-        );
-        assert!(
-            index
-                .version(&descriptor("keep", 0).version)
-                .unwrap()
-                .is_some()
-        );
-        assert!(
-            segments
-                .snapshot()
-                .iter()
-                .all(|segment| segment.used_bytes == 0)
-        );
-        checkpointer.finish_snapshot();
-        block_on(recovery.install_shard(Some(shard(&env)))).unwrap();
-        assert!(
-            index
-                .version(&descriptor("keep", 0).version)
-                .unwrap()
-                .is_none()
-        );
-    }
-
-    #[test]
     fn checkpoint_alignment_errors_are_corruption_and_live_mismatch_is_configuration() {
         let env = racer_io::Env::host();
         for alignment in [0, 3, u64::MAX] {
@@ -5020,59 +4899,7 @@ mod checkpoint {
     }
 
     #[test]
-    fn dropping_checkpointer_releases_successful_freeze() {
-        let env = racer_io::Env::host();
-        let (index, segments) = state(&env, 8);
-        let checkpointer = Checkpointer::new(PathBuf::new(), index, segments.clone());
-        checkpointer.configure_geometry(geometry()).unwrap();
-        block_on(checkpointer.snapshot_shard()).unwrap();
-        assert!(segments.append(4096).is_err());
-        drop(checkpointer);
-        assert!(segments.append(4096).is_ok());
-    }
-
-    #[test]
-    fn dropping_incremental_snapshot_future_releases_in_progress_freeze() {
-        let env = racer_io::Env::host();
-        let (index, segments) = state(&env, 256);
-        let metadata = descriptor("many-pages", 128 * crate::model::PAGE_BYTES);
-        for number in 0..128 {
-            let (lease, extent) = segments.append(4096).unwrap();
-            index
-                .publish(
-                    PageId {
-                        version: metadata.version.clone(),
-                        number: PageNumber(number),
-                    },
-                    IndexedPage {
-                        page_size: racer_wire::object::PageSize::DEFAULT,
-                        metadata: metadata.clone(),
-                        key_id: crate::model::key_id_from_generation(1, 1).unwrap(),
-                        location: RecordLocation {
-                            segment: lease.id(),
-                            generation: lease.generation(),
-                            extent,
-                        },
-                    },
-                )
-                .unwrap();
-        }
-        let checkpointer = Rc::new(Checkpointer::new(PathBuf::new(), index, segments.clone()));
-        checkpointer.configure_geometry(geometry()).unwrap();
-        let mut snapshot = checkpointer.snapshot_incremental(4 * 1024 * 1024);
-        assert!(
-            snapshot
-                .as_mut()
-                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
-                .is_pending()
-        );
-        assert!(segments.append(4096).is_err());
-        drop(snapshot);
-        assert!(segments.append(4096).is_ok());
-    }
-
-    #[test]
-    fn failed_snapshot_releases_owner_and_failed_publication_preserves_prior_cut() {
+    fn uncovered_entries_are_dropped_and_failed_publication_preserves_prior_image() {
         let env = racer_io::Env::host();
         let directory = Directory::new();
         let (index, segments) = state(&env, 8);
@@ -5080,8 +4907,10 @@ mod checkpoint {
         checkpointer.configure_geometry(geometry()).unwrap();
         let invalid = shard(&env).index.entries.pop().unwrap();
         index.publish(invalid.0, invalid.1).unwrap();
-        // The index references a generation without an allocated record in this table.
-        assert!(block_on(checkpointer.snapshot_shard()).is_err());
+        // The index references a generation without an allocated record in
+        // this table: the image drops that entry instead of failing.
+        let image = block_on(checkpointer.snapshot_shard()).unwrap();
+        assert!(image.index.entries.is_empty());
         assert!(segments.append(4096).is_ok());
 
         block_on(checkpointer.publish(

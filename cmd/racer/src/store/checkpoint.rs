@@ -1,7 +1,8 @@
-//! Consistent logical cuts and alternating two-generation checkpoint publication.
+//! Per-worker checkpoint images and alternating two-generation publication.
 //!
-//! The coordinator keeps every owner frozen through publication, then explicitly
-//! finishes each snapshot even on failure. Write/rename provides no fsync durability.
+//! Images are taken while the worker keeps writing and reusing segments, so
+//! they are hints, not consistent cuts. Write/rename provides no fsync
+//! durability.
 
 use super::Decoder;
 use super::catalog::Index;
@@ -23,7 +24,6 @@ use crate::runtime::HashMap;
 use crate::runtime::HashSet;
 use page_alloc::Alignment;
 use page_alloc::Extent;
-use page_alloc::FreezeGuard;
 use page_alloc::Generation;
 use page_alloc::SegmentId;
 use page_alloc::SegmentSnapshot;
@@ -52,28 +52,28 @@ const SLOTS: racer_io::fs::checkpoint::Slots<HEADER_BYTES> = racer_io::fs::check
 /// Publication scratch bound per write submission.
 const PUBLISH_CHUNK: std::num::NonZeroUsize = std::num::NonZeroUsize::new(16384).unwrap();
 
+/// One worker's checkpoints. Each worker writes its own image into its own
+/// directory while writes and segment reuse continue: an image is not a
+/// consistent cut. [`ShardImage::retain_consistent`] drops entries its own
+/// segment table does not cover, and reads re-check every record's page,
+/// generation, and AEAD tag, so an entry made stale after the image was
+/// taken is a miss, never wrong data.
 pub struct Checkpointer {
-    layout_digest: [u8; 32],
     directory: PathBuf,
     index: Rc<Index>,
     segments: Rc<Segments>,
     geometry: Cell<Option<CheckpointGeometry>>,
-    frozen: RefCell<Option<FreezeGuard>>,
     writer: RefCell<std::rc::Weak<super::StoreWriter>>,
-    paused: RefCell<Option<super::WriterPause>>,
 }
 
 impl Checkpointer {
     pub fn new(directory: PathBuf, index: Rc<Index>, segments: Rc<Segments>) -> Self {
         Self {
-            layout_digest: FILE_LAYOUT_DIGEST,
             directory,
             index,
             segments,
             geometry: Cell::new(None),
-            frozen: RefCell::new(None),
             writer: RefCell::new(std::rc::Weak::new()),
-            paused: RefCell::new(None),
         }
     }
 
@@ -81,30 +81,19 @@ impl Checkpointer {
         *self.writer.borrow_mut() = Rc::downgrade(writer);
     }
 
-    async fn pause_writer(&self) -> Result<Option<super::WriterPause>> {
-        let writer = self.writer.borrow().upgrade();
-        match writer {
-            Some(writer) => writer.pause_for_checkpoint().await.map(Some),
-            None => Ok(None),
-        }
-    }
-
-    /// Bind this worker to its startup storage layout.
-    pub fn with_layout(mut self, digest: [u8; 32]) -> Self {
-        self.layout_digest = digest;
-        self
-    }
-
     pub fn geometry(&self) -> Result<CheckpointGeometry> {
         self.geometry.get().ok_or(Error::InvalidConfiguration)
     }
 
-    /// Create and validate checkpoint storage even when payloads use raw devices.
+    /// Create and validate this worker's checkpoint directory and its parent.
     pub async fn prepare_directory(
         &self,
         reactor: &crate::runtime::Reactor,
         scope: &crate::runtime::RequestScope,
     ) -> Result<()> {
+        if let Some(parent) = self.directory.parent() {
+            reactor.file_directory(parent, true, 4096, scope).await?;
+        }
         reactor
             .file_directory(&self.directory, true, 4096, scope)
             .await?;
@@ -112,12 +101,8 @@ impl Checkpointer {
     }
 
     /// Call after slab opening discovers actual geometry, before taking snapshots.
-    pub fn configure_geometry(&self, mut geometry: CheckpointGeometry) -> Result<()> {
-        geometry.layout_digest = self.layout_digest;
+    pub fn configure_geometry(&self, geometry: CheckpointGeometry) -> Result<()> {
         geometry.validate_live(&self.segments)?;
-        if self.frozen.borrow().is_some() {
-            return Err(Error::Overloaded);
-        }
         self.geometry.set(Some(geometry));
         Ok(())
     }
@@ -131,105 +116,66 @@ impl Checkpointer {
             .wrapping_add(self.segments.generation())
     }
 
+    /// Copy this worker's image in one turn, for tests.
+    #[cfg(any(test, feature = "dst"))]
     pub fn snapshot_shard(&self) -> Operation<'_, ShardImage> {
         Box::pin(async move {
             let geometry = self.geometry.get().ok_or(Error::InvalidConfiguration)?;
-            if self.frozen.borrow().is_some() {
-                return Err(Error::Overloaded);
-            }
-            let paused = self.pause_writer().await?;
-            let frozen = self.segments.freeze()?;
-            let snapshot = (|| {
-                let segments = self.segments.snapshot();
-                let shard = ShardImage {
-                    worker: self.index.worker(),
-                    geometry,
-                    index: self.index.snapshot()?,
-                    segments,
-                };
-                shard.validate()?;
-                Ok(shard)
-            })();
-            if snapshot.is_ok() {
-                *self.frozen.borrow_mut() = Some(frozen);
-                *self.paused.borrow_mut() = paused;
-            }
-            snapshot
+            let segments = self.segments.snapshot();
+            let mut image = ShardImage {
+                worker: self.index.worker(),
+                geometry,
+                index: self.index.snapshot()?,
+                segments,
+            };
+            image.retain_consistent()?;
+            image.validate()?;
+            Ok(image)
         })
     }
 
     /// Copy at most 128 retained mappings per reactor turn and reject budget
-    /// pressure before retaining the next batch. Frozen segment reuse makes
-    /// concurrent invalidations safe; no payload is read or fsynced. The
-    /// writer is paused only while copying: on success it may append again
-    /// while segment reuse stays frozen until [`Self::finish_snapshot`].
+    /// pressure before retaining the next batch. Writes and segment reuse
+    /// continue meanwhile; the copy keeps only entries its segment table,
+    /// taken first, covers. No payload is read or fsynced.
     pub fn snapshot_incremental(self: &Rc<Self>, budget: usize) -> Operation<'static, ShardImage> {
         let owner = self.clone();
         Box::pin(async move {
             let geometry = owner.geometry.get().ok_or(Error::InvalidConfiguration)?;
-            if owner.frozen.borrow().is_some() {
-                return Err(Error::Overloaded);
-            }
             let segment_bytes = snapshot_base_bytes(owner.segments.count())?;
             let mut remaining = budget.checked_sub(segment_bytes).ok_or(Error::Overloaded)?;
-            // Inspect borrowed index state before draining writes.
             owner.index.preflight_snapshot(&mut remaining)?;
             remaining = budget - segment_bytes;
-            // Keep ownership in the future until success so cancellation also thaws.
-            let paused = owner.pause_writer().await?;
-            let frozen = owner.segments.freeze()?;
-            let result = async {
-                // Recheck while copying: draining writes can publish pages.
-                let metadata = owner.index.snapshot_metadata_budgeted(&mut remaining)?;
-                let segments = owner.segments.snapshot();
-                let mut entries = Vec::new();
-                let mut cursor = 0;
-                loop {
-                    let (next, batch) =
-                        owner
-                            .index
-                            .snapshot_pages_budgeted(cursor, 128, &mut remaining)?;
-                    let finished = batch.len() < 128;
-                    for (page, entry) in batch {
-                        entries.push((page, entry));
-                    }
-                    if finished {
-                        break;
-                    }
-                    cursor = next;
-                    yield_now().await;
+            let metadata = owner.index.snapshot_metadata_budgeted(&mut remaining)?;
+            let segments = owner.segments.snapshot();
+            let mut entries = Vec::new();
+            let mut cursor = 0;
+            loop {
+                let (next, batch) =
+                    owner
+                        .index
+                        .snapshot_pages_budgeted(cursor, 128, &mut remaining)?;
+                let finished = batch.len() < 128;
+                entries.extend(batch);
+                if finished {
+                    break;
                 }
-                Ok(ShardImage {
-                    worker: owner.index.worker(),
-                    geometry,
-                    index: super::catalog::IndexSnapshot { entries, metadata },
-                    segments,
-                })
+                cursor = next;
+                yield_now().await;
             }
-            .await;
-            if result.is_ok() {
-                // The image is an owned copy. Later appends land only in free
-                // slots or the open segment's unused tail, which it does not
-                // map, so resume the writer now. Eviction and recycling stay
-                // frozen through publication, so no mapped extent is reused.
-                frozen.thaw_appends();
-                drop(paused);
-                *owner.frozen.borrow_mut() = Some(frozen);
-            }
-            result
+            let mut image = ShardImage {
+                worker: owner.index.worker(),
+                geometry,
+                index: super::catalog::IndexSnapshot { entries, metadata },
+                segments,
+            };
+            image.retain_consistent()?;
+            Ok(image)
         })
     }
 
-    /// Required on every owning worker after success, failure, or coordinator abort.
-    /// Images are Send values, deliberately containing no worker-local lease/Rc.
-    pub fn finish_snapshot(&self) {
-        self.frozen.borrow_mut().take();
-        let paused = self.paused.borrow_mut().take();
-        drop(paused);
-    }
-
-    /// One coordinator calls this after all owner-worker snapshots have succeeded.
-    /// The coordinator must keep all owners frozen until this operation completes.
+    /// Publish `shards` as the successor of the newest valid image in this
+    /// worker's directory, for tests.
     #[cfg(test)]
     pub fn publish(
         &self,
@@ -244,8 +190,8 @@ impl Checkpointer {
         Box::pin(async move { result })
     }
 
-    /// Periodic disposable hints. The coordinator serializes generations and
-    /// keeps segment reuse frozen until rename completes. No fsync is issued.
+    /// Periodic disposable hints. The owning worker serializes sequences. No
+    /// fsync is issued.
     #[allow(clippy::too_many_arguments)]
     pub fn publish_async(
         &self,
@@ -419,12 +365,6 @@ pub(crate) fn fingerprint(bytes: &[u8]) -> Result<[u8; DIGEST_BYTES]> {
     Ok(hasher.finalize().into())
 }
 
-impl Drop for Checkpointer {
-    fn drop(&mut self) {
-        self.finish_snapshot();
-    }
-}
-
 pub(super) fn snapshot_entry_bytes(metadata: &VersionMetadata) -> usize {
     PAGE_ENTRY_BYTES + descriptor_string_bytes(metadata)
 }
@@ -547,11 +487,10 @@ impl Recovery {
             image.validate()?;
             self.segments.validate_restore(&image.segments)?;
             self.index.validate_snapshot(&image.index)?;
-            // Keep the preflight even though restore validates again: a frozen or
-            // leased table must reject the cut before the index is mutated.
+            // Keep the preflight even though restore validates again: a leased
+            // table must reject the image before the index is mutated.
             // Index::restore checks its own standalone metadata capacity before
             // mutation. There is no await between validation and these installs.
-            // The coordinator must fence admission for the complete operation.
             self.index.restore(image.index)?;
             self.segments.restore(image.segments)?;
             Ok(())
@@ -688,8 +627,7 @@ pub(crate) fn read_candidates_with_budget(
 // Bounded, versioned binary checkpoints. SHA-256 covers the header and body.
 // Integers are little-endian: magic[8], version:u32, flags:u32, sequence:u64,
 // total_bytes:u64, cluster[36], shard_count:u32, then shards and digest[32]. Each shard is
-// worker:u16, six geometry u64s, layout_digest[32] (the raw-device layout or
-// file mode), counted segments, counted page entries, and counted standalone
+// worker:u16, six geometry u64s, counted segments, counted page entries, and counted standalone
 // descriptors. Counts and string lengths are u32. A descriptor is cache UTF-8
 // string, key[32], quoted ETag string, length:u64, and a counted ASCII MIME
 // string where zero length means absent. A segment is id:u64, generation:u64,
@@ -702,10 +640,10 @@ pub(crate) fn read_candidates_with_budget(
 // change, and key IDs only add a random 32-bit suffix to a generation that
 // restarts at 1, so they can repeat across clusters. Recovery skips a cut
 // from another cluster. Checkpoints with any other version or cluster are
-// discarded as disposable cache hints.
-pub const CHECKPOINT_VERSION: u32 = 4;
+// discarded as disposable cache hints. Version 5 files hold one worker's image
+// each, taken while that worker keeps writing.
+pub const CHECKPOINT_VERSION: u32 = 5;
 const CLUSTER_BYTES: usize = 36;
-pub const FILE_LAYOUT_DIGEST: [u8; 32] = *b"racer-file-layout-v1\0\0\0\0\0\0\0\0\0\0\0\0";
 /// Largest encoded checkpoint file. Recovery additionally bounds decoded memory
 /// by the configured budget, so this only guards the read buffer allocation and
 /// must admit any cut [`checkpoint_budget`] can size for large raw devices.
@@ -719,7 +657,7 @@ const MAX_STRING_BYTES: usize = 8192;
 
 // Shared with decode_with_budget/recovery_memory input.count calls for shards,
 // segments, page entries, standalone descriptors, and the legacy hold list.
-const SHARD_BYTES: usize = 98; // worker + geometry + digest + four u32 counts.
+const SHARD_BYTES: usize = 66; // worker + geometry + four u32 counts.
 const SEGMENT_BYTES: usize = 25; // id + generation + state + used.
 /// Entry index + remaining hold nanoseconds in the legacy hold list.
 pub(super) const HELD_RECORD_BYTES: usize = 12;
@@ -730,7 +668,6 @@ const PAGE_FIELD_BYTES: usize = 56; // page + key ID + segment + generation + of
 /// Persist allocation geometry so a valid checksum cannot hide incompatible slabs.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CheckpointGeometry {
-    pub layout_digest: [u8; 32],
     pub slab_bytes: u64,
     pub segment_bytes: u64,
     pub segment_count: u64,
@@ -744,7 +681,6 @@ impl From<page_alloc::SegmentGeometry> for CheckpointGeometry {
         let alignment = geometry.alignment();
         Self {
             slab_bytes: geometry.slab_bytes(),
-            layout_digest: FILE_LAYOUT_DIGEST,
             segment_bytes: geometry.segment_bytes(),
             segment_count: geometry.segment_count(),
             memory_alignment: alignment.memory() as u64,
@@ -783,7 +719,6 @@ impl CheckpointGeometry {
     ) -> Result<Self> {
         let geometry = Self {
             slab_bytes,
-            layout_digest: FILE_LAYOUT_DIGEST,
             segment_bytes,
             segment_count,
             memory_alignment: alignment.memory() as u64,
@@ -838,6 +773,40 @@ pub struct ShardImage {
     pub segments: Vec<SegmentSnapshot>,
 }
 impl ShardImage {
+    /// Drop page entries this image's own segment table does not cover:
+    /// entries of free or recycled segments, entries past a segment's used
+    /// bytes, repeated pages, and extents overlapping an earlier entry. An
+    /// image taken while writes continue then validates, and every dropped
+    /// entry is simply a cache miss after recovery.
+    pub fn retain_consistent(&mut self) -> Result<()> {
+        let segments = Segments::from_geometry(self.geometry.allocation_geometry()?)
+            .map_err(|_| Error::CorruptRecord)?;
+        segments
+            .restore(self.segments.clone())
+            .map_err(|_| Error::CorruptRecord)?;
+        let mut pages = HashSet::default();
+        let mut extents = std::collections::BTreeMap::<u64, u64>::new();
+        self.index.entries.retain(|(page, entry)| {
+            let extent = entry.location.extent;
+            let Some(end) = extent.offset().checked_add(extent.length() as u64) else {
+                return false;
+            };
+            let covered = segments
+                .validate(entry.location.segment, entry.location.generation, &extent)
+                .is_ok();
+            let overlaps = extents
+                .range(..end)
+                .next_back()
+                .is_some_and(|(_, previous_end)| *previous_end > extent.offset());
+            if !covered || overlaps || !pages.insert(page.clone()) {
+                return false;
+            }
+            extents.insert(extent.offset(), end);
+            true
+        });
+        Ok(())
+    }
+
     /// Validate against an isolated allocation table, without touching live state.
     pub fn validate(&self) -> Result<()> {
         self.geometry.validate()?;
@@ -946,7 +915,6 @@ pub async fn encode_incremental(image: &CheckpointImage) -> Result<Vec<u8>> {
         ] {
             out.u64(value)?;
         }
-        out.bytes(&g.layout_digest)?;
         out.count(shard.segments.len())?;
         let mut segments: Vec<_> = shard.segments.iter().collect();
         segments.sort_by_key(|segment| segment.id.0);
@@ -1056,7 +1024,6 @@ pub fn decode_with_budget(bytes: &[u8], budget: usize) -> Result<CheckpointImage
             memory_alignment: input.u64()?,
             offset_alignment: input.u64()?,
             length_alignment: input.u64()?,
-            layout_digest: input.array()?,
         };
         geometry.validate()?;
         let count = input.count(MAX_ITEMS, SEGMENT_BYTES)?;
@@ -1208,7 +1175,6 @@ pub(super) fn recovery_memory(bytes: &[u8], budget: usize) -> Result<usize> {
         input.take(16)?;
         let segment_count = input.u64()?;
         input.take(24)?;
-        input.take(32)?;
         let segments = input.count(MAX_ITEMS, SEGMENT_BYTES)?;
         if segment_count != segments as u64 {
             return Err(Error::CorruptRecord);
@@ -1539,6 +1505,45 @@ mod budget_tests {
         }
     }
 
+    /// Entries an image's segment table does not cover are dropped, so an
+    /// image taken while writes and reuse continue still validates.
+    #[test]
+    fn retain_consistent_drops_uncovered_duplicate_and_overlapping_entries() {
+        let mut image = full_image(2, 1);
+        let shard = &mut image.shards[0];
+        let kept = shard.index.entries.clone();
+        let mut stale_generation = kept[0].clone();
+        stale_generation.0.number = PageNumber(1);
+        stale_generation.1.location.generation = Generation(9);
+        let mut past_used = kept[1].clone();
+        past_used.0.number = PageNumber(2);
+        past_used.1.location.extent = Extent::new(3 * 4096, 4096).unwrap();
+        let mut free_segment = kept[1].clone();
+        free_segment.0.number = PageNumber(3);
+        free_segment.1.location.segment = SegmentId(1);
+        free_segment.1.location.extent = Extent::new(4 * 4096 + 3 * 4096, 4096).unwrap();
+        let mut overlapping = kept[1].clone();
+        overlapping.0.number = PageNumber(4);
+        let duplicate = kept[0].clone();
+        shard.index.entries.extend([
+            stale_generation,
+            past_used,
+            free_segment,
+            overlapping,
+            duplicate,
+        ]);
+        assert!(shard.validate().is_err());
+        shard.retain_consistent().unwrap();
+        let pages = |entries: &[(PageId, IndexedPage)]| {
+            entries
+                .iter()
+                .map(|(page, _)| page.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(pages(&shard.index.entries), pages(&kept));
+        shard.validate().unwrap();
+    }
+
     #[test]
     fn planned_budget_writes_and_recovers_a_full_cut() {
         let strings = descriptor_string_bytes(&metadata());
@@ -1692,7 +1697,6 @@ mod budget_tests {
             futures::executor::block_on(checkpoint.snapshot_incremental(0)),
             Err(Error::InvalidConfiguration)
         ));
-        assert!(checkpoint.frozen.borrow().is_none());
         let alignment = Alignment::new(4096, 4096, 4096).unwrap();
         segments.configure(4096, 1, alignment).unwrap();
         checkpoint
@@ -1703,13 +1707,9 @@ mod budget_tests {
             futures::executor::block_on(checkpoint.snapshot_incremental(budget - 1)),
             Err(Error::Overloaded)
         ));
-        assert!(checkpoint.frozen.borrow().is_none());
-        assert!(checkpoint.paused.borrow().is_none());
-        drop(segments.freeze().unwrap());
         let shard = futures::executor::block_on(checkpoint.snapshot_incremental(budget)).unwrap();
         assert!(shard.index.entries.is_empty());
-        assert!(checkpoint.frozen.borrow().is_some());
-        checkpoint.finish_snapshot();
+        // Taking an image never stops appends.
         assert!(segments.append(4096).is_ok());
     }
 }

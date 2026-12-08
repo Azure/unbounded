@@ -6,7 +6,7 @@
 //! node-level owner distributing immutable snapshots/key epochs to worker handles.
 //!
 //! Shutdown stops admission, drains reads/relays and dirty writes to the deadline,
-//! optionally checkpoints a consistent all-worker cut, revokes RDMA permissions,
+//! writes each worker's checkpoint, revokes RDMA permissions,
 //! fences kernel/NIC references, then destroys buffers/devices and owned sockets.
 //! Cache removal closes new admission; accepted resource owners drain independently.
 //! Startup failures roll back created resources. Constructors perform no operational I/O.
@@ -113,8 +113,6 @@ mod native;
 mod recovery;
 pub(crate) mod rollout;
 
-use recovery::CheckpointCut;
-
 /// Node-level composition and startup owner for the worker service group.
 pub struct Application {
     resources: std::sync::OnceLock<crate::worker::Resources>,
@@ -174,11 +172,8 @@ pub struct NodeState {
     /// Usable disk cache bytes, summed by workers as they prepare storage.
     disk_capacity: AtomicU64,
 
-    checkpoint: Mutex<CheckpointCut>,
-
-    periodic_checkpoint: Mutex<CheckpointCut>,
-
-    recovery: Mutex<recovery::RecoveryCut>,
+    /// Workers that installed their checkpoint image or started cold.
+    recovered: AtomicUsize,
 
     observations: Observations,
 
@@ -252,9 +247,7 @@ impl NodeState {
             count,
             prepared: AtomicUsize::new(0),
             disk_capacity: AtomicU64::new(0),
-            checkpoint: Mutex::new(CheckpointCut::default()),
-            periodic_checkpoint: Mutex::new(CheckpointCut::default()),
-            recovery: Mutex::new(recovery::RecoveryCut::default()),
+            recovered: AtomicUsize::new(0),
             observations: Observations::default(),
             native: native::NativeNode::default(),
             clock: clock.clone(),
@@ -1109,14 +1102,12 @@ pub struct WorkerApplication {
 
     writer_task: Option<Operation<'static, ()>>,
 
-    /// Successful I/O returns its reserved slot instead of toggling shared state blindly.
+    /// Successful I/O returns its reserved slot instead of toggling state blindly.
     checkpoint_task: Option<Operation<'static, recovery::PeriodicOutcome>>,
 
     checkpoint_snapshot: Option<Operation<'static, ShardImage>>,
 
-    checkpoint_generation: u64,
-
-    checkpoint_completed: u64,
+    checkpoint_slots: recovery::CheckpointSlots,
 
     checkpoint_budget: usize,
 
@@ -1565,8 +1556,7 @@ impl WorkerApplication {
             writer_task: None,
             checkpoint_task: None,
             checkpoint_snapshot: None,
-            checkpoint_generation: 0,
-            checkpoint_completed: 0,
+            checkpoint_slots: Default::default(),
             checkpoint_budget: config
                 .checkpoint_bytes
                 .ok_or(Error::InvalidConfiguration)?
@@ -1820,11 +1810,15 @@ impl WorkerApplication {
             reader,
             writer,
             checkpoint: Rc::new(Checkpointer::new(
-                config.slab_directory.clone(),
+                recovery::checkpoint_directory(&config.slab_directory, worker),
                 index.clone(),
                 segments.clone(),
             )),
-            recovery: Recovery::new(config.slab_directory.clone(), index, segments),
+            recovery: Recovery::new(
+                recovery::checkpoint_directory(&config.slab_directory, worker),
+                index,
+                segments,
+            ),
             eviction,
         })
     }
@@ -2211,7 +2205,7 @@ impl WorkerApplication {
         Ok(())
     }
 
-    /// Drive queued writes unless a periodic checkpoint is waiting for its cut.
+    /// Drive queued writes.
     fn poll_writer(&mut self, cx: &mut Context<'_>) -> Result<()> {
         // `Error::FlightFull` is not listed: it comes only from peer responses,
         // which the store writer never issues.
@@ -2229,18 +2223,7 @@ impl WorkerApplication {
         {
             result?;
         }
-        // A periodic cut fences new batches only until this worker's own
-        // snapshot is taken: the snapshot then thaws appends while segment
-        // reuse stays frozen through publication.
-        let checkpoint_waiting = self.node.periodic_checkpoint.lock().is_ok_and(|cut| {
-            cut.blocks_writer_before(self.checkpoint_generation)
-                || self.checkpoint_snapshot.is_some()
-        });
-        // A pending cut also stops an active batch from refilling, so this
-        // worker can vote once its in-flight writes drain.
-        self.store.writer.set_refill_fence(checkpoint_waiting);
-        if !checkpoint_waiting
-            && self.writer_task.is_none()
+        if self.writer_task.is_none()
             && self.store.writer.can_start_progress()
             && self.store.writer.pending_count() != 0
         {
@@ -2319,7 +2302,6 @@ impl WorkerApplication {
                 endpoint.uninstall()?;
             }
             self.endpoint.take();
-            self.store.checkpoint.finish_snapshot();
             self.started = false;
             self.telemetry
                 .health
@@ -2574,7 +2556,6 @@ impl WorkerApplication {
                     && self.writer_task.is_none()
                     && self.checkpoint_task.is_none()
                     && self.checkpoint_snapshot.is_none()
-                    && self.checkpoint_generation == 0
                     && self.store.writer.is_idle()
                 {
                     Poll::Ready(())
@@ -2601,11 +2582,6 @@ impl WorkerApplication {
             })
             .await?;
             if let Some(error) = first_error {
-                self.node
-                    .checkpoint
-                    .lock()
-                    .map_err(|_| Error::Unavailable)?
-                    .fail(error);
                 return Err(error);
             }
             if self.started {
@@ -3044,7 +3020,7 @@ impl WorkerApplication {
             self.accept_initial_publication(startup).await?;
             self.wait_for_prepared_workers(startup).await?;
             // Recovery must consult the accepted cache UID set, not only secrets.
-            self.recover_node(geometry, startup).await?;
+            self.recover_worker(geometry, startup).await?;
             self.refresh_snapshot(startup)?;
             self.activate_native(startup).await?;
             self.start_listeners().await?;

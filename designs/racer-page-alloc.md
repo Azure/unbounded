@@ -34,7 +34,7 @@ Non-goals:
 ## Threading model
 
 Disk allocation and I/O authority is worker-local. `Segments`, `Slab`,
-`SegmentLease`, `FreezeGuard`, `SegmentClock`, and `AlignedBuffer` use
+`SegmentLease`, and `SegmentClock` use
 worker-local state and cannot move to another worker. See `alloc/src/segments.rs`,
 `alloc/src/slab.rs`, and `alloc/src/lib.rs`.
 
@@ -133,10 +133,11 @@ Append reserves space without writing or initializing disk bytes. Neither a
 current generation. Recycled storage may still hold bytes from an earlier
 generation or a different cache. Before exposing bytes as a valid record, the
 caller must check record integrity, authentication, and cache identity (see
-`SegmentLease` and `Segments::append` in `alloc/src/segments.rs`, and `Slab::read`
+`SegmentLease` and `Segments::append` in `alloc/src/segments.rs`, and `Slab::read_buf`
 in `alloc/src/slab.rs`).
 
-`freeze`, `snapshot`, and `restore` support restart. Restore checks the whole
+`snapshot` and `restore` support restart. A snapshot is taken while writes and
+reuse continue, so callers must treat it as a hint. Restore checks the whole
 image before it changes anything, requires that no leases are live, and seals
 any segment that was open before the restart. It also checks generations: an
 image with any slot generation below the live table returns `Stale`. An image
@@ -241,7 +242,7 @@ change, so the same workflow tests run in both modes.
   stale non-secret bytes, zero padding, and secure wiping. Demand-controller
   tests cover growth, decay, and pressure constraints.
 - `alloc/tests/dst.rs` is a deterministic simulation test suite. One generator
-  drives appends, simulated I/O with injected faults, leases, freezes,
+  drives appends, simulated I/O with injected faults, leases,
   snapshots, historical and edited restores, reclaim, and restart. After every
   step it checks the allocator against an independent record model. The checks
   cover aliasing, generation monotonicity, mapping fencing, atomic restore

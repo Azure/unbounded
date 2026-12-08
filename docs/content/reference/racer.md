@@ -476,9 +476,20 @@ Only an exact multiple of the record size has no tail. That size is not a power
 of two and depends on direct-I/O alignment, so Racer does not round the segment
 size. Changing the segment size starts the cache cold.
 
-Each checkpoint candidate is validated for the whole node: one mismatched
-worker rejects the entire candidate. A changed worker count or incompatible
-geometry rejects recovery and starts cold when no compatible checkpoint remains.
+### Checkpoints
+
+Each I/O worker writes its own checkpoint, alternating between
+`checkpoint.0` and `checkpoint.1` in `/var/lib/racer/slabs/worker-<id>`,
+every 5 seconds while its index or segment table changed, and once more
+after drain. A checkpoint copies the worker's segment table and disk index
+while writes and segment reuse continue: no write waits for it, so it is a
+hint, not a consistent cut. It keeps only entries its own segment table
+covers. After a restart, each worker installs its newest compatible
+checkpoint; a mapping whose record was overwritten after the checkpoint was
+taken fails the record's page, generation, or AEAD check on its first read
+and becomes a miss. A changed worker count, incompatible geometry, another
+cluster, or another page size starts that worker cold when no compatible
+checkpoint remains.
 Racer does not scan payloads to rebuild the index or migrate cached data. Preserve
 cluster and node identity state; it is separate from disposable cache checkpoints.
 
@@ -1026,34 +1037,17 @@ classification affects subsequent events only, never rewrites old counters.
 | `racer_disk_publications_total` | Queued page writes that completed and were published to the disk index |
 | `racer_dirty_discards_total` | Queued page writes (accepted persistence attempts) dropped without a publication, all reasons |
 | `racer_dirty_discard_reasons_total{reason}` | The same discards split by reason, listed below |
-| `racer_dirty_write_deferred_total` | Writes kept queued because no free segment or index entry could be reclaimed during a checkpoint |
-| `racer_checkpoint_encode_nanoseconds_sum` | Total time spent validating and encoding periodic checkpoint cuts on the checkpoint helper thread. Segment reuse stays frozen on every worker for at least this long per cut |
-| `racer_checkpoint_encode_nanoseconds_count` | Checkpoint cuts validated and encoded, including cuts later skipped as unchanged or rejected |
+| `racer_checkpoint_encode_nanoseconds_sum` | Total time spent validating and encoding periodic worker checkpoints on the checkpoint helper thread |
+| `racer_checkpoint_encode_nanoseconds_count` | Worker checkpoints validated and encoded, including ones later skipped as unchanged or rejected |
 | `racer_free_segments` | Gauge of free segments, summed over workers, refreshed as writes complete |
-| `racer_free_segment_target` | Gauge of the free segments reclamation keeps ready, summed over workers; see below |
+| `racer_free_segment_target` | Gauge of the free segments reclamation keeps ready (the free-segment reserve), summed over workers |
 
 Each worker's writer keeps up to 8 page writes in flight, submitting the next
-queued page as each write completes. A periodic checkpoint holds back new
-writes on a worker only until that worker has copied its snapshot. After that,
-writes continue into free segments while segment eviction and reuse stay frozen
-until the checkpoint is published. A write that finds no free segment or
-index entry during that window is not discarded: the page stays queued, the
-worker stops starting new writes, and it retries once the checkpoint finishes.
-Each such deferral counts in `racer_dirty_write_deferred_total`. Outside a
-checkpoint, a write that still finds no space after reclamation fails and is
-discarded. Failed writes are logged at most once every 10 seconds per worker
-with `stage=persist` and the cause.
-
-Because a checkpoint freezes segment reuse, writes during that window can only
-fill segments that were already free. Each worker therefore adapts how many
-free segments it keeps ready (`racer_free_segment_target`). It starts at
-the free-segment reserve, two segments. When a checkpoint ends, the target
-becomes the reserve plus 1.5 times the free segments that checkpoint consumed.
-If a write was deferred during it, the target doubles instead. Lower demand
-lowers the target gradually, never below the reserve. The target is capped at
-one eighth of the worker's segments, because free segments hold no cached
-pages. Reclamation evicts whole low-value segments by metadata only: it copies,
-reads, and trims nothing.
+queued page as each write completes. Checkpoints never hold back writes. A
+write that still finds no free segment or index entry after reclamation
+fails and is discarded. Failed writes are logged at most once every 10
+seconds per worker with `stage=persist` and the cause. Reclamation evicts
+whole segments by metadata only: it copies, reads, and trims nothing.
 
 The part of each segment after its last whole page record is unused
 (`racer_segment_tail_bytes`). See [Segment tails](#segment-tails) for the

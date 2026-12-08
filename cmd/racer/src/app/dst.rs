@@ -307,7 +307,7 @@ pub fn run(name: &str, seed: u64, steps: usize) -> std::result::Result<Run, Stri
                 fixed(dst_refused_peer_connect_preserves_candidate_fallback)
             }
             "shutdown-checkpoint-async-io" => {
-                fixed(dst_shutdown_checkpoint_uses_async_io_and_releases_all_shards)
+                fixed(dst_shutdown_checkpoint_writes_one_image_per_worker)
             }
             "completed-peer-dispatches-cancellation" => {
                 fixed(scenarios::completed_peer_dispatches_do_not_exhaust_worker_cancellation)
@@ -1907,7 +1907,7 @@ pub(super) fn dst_refused_peer_connect_preserves_candidate_fallback() {
     }
 }
 
-pub(super) fn dst_shutdown_checkpoint_uses_async_io_and_releases_all_shards() {
+pub(super) fn dst_shutdown_checkpoint_writes_one_image_per_worker() {
     use crate::store::checkpoint::read_candidates;
     for case in [
         "empty",
@@ -1935,15 +1935,20 @@ pub(super) fn dst_shutdown_checkpoint_uses_async_io_and_releases_all_shards() {
             }
         }
         let node = &mut harness.nodes[0];
-        let state = node.workers[0].app.node.clone();
-        let before = read_candidates(&env, &node.config.slab_directory).unwrap();
+        let directory = |worker: u16| {
+            super::recovery::checkpoint_directory(&node.config.slab_directory, WorkerId(worker))
+        };
+        let directories: Vec<_> = (0..node.workers.len() as u16).map(directory).collect();
+        let before = read_candidates(&env, &directories[0]).unwrap();
         let sequence = before.first().map_or(0, |(_, image)| image.sequence);
         assert_eq!(sequence > 0, case == "periodic");
-        if case == "overflow" {
-            state.periodic_checkpoint.lock().unwrap().last_sequence = u64::MAX;
-        }
-        if case == "budget" {
-            node.workers[0].app.checkpoint_budget = 1;
+        for worker in &mut node.workers {
+            if case == "overflow" {
+                worker.app.checkpoint_slots.last_sequence = u64::MAX;
+            }
+            if case == "budget" {
+                worker.app.checkpoint_budget = 1;
+            }
         }
         if case == "populated-budget" {
             for worker in &mut node.workers {
@@ -1975,24 +1980,27 @@ pub(super) fn dst_shutdown_checkpoint_uses_async_io_and_releases_all_shards() {
         if case == "cancel" {
             deadline.cancel().unwrap();
         }
-        match case {
-            "write-error" => harness
-                .sim
-                .inject("write", Fault::Errno(libc::ENOSPC))
-                .unwrap(),
-            "rename-error" => harness
-                .sim
-                .inject("rename", Fault::Errno(libc::EIO))
-                .unwrap(),
-            "empty" | "periodic" | "cancel-write" => {
-                harness.sim.inject("write", Fault::Delay(32)).unwrap()
+        // Every worker writes its own image: inject one fault per worker.
+        let fault = match case {
+            "write-error" => Some(("write", Fault::Errno(libc::ENOSPC))),
+            "rename-error" => Some(("rename", Fault::Errno(libc::EIO))),
+            "empty" | "periodic" | "cancel-write" => Some(("write", Fault::Delay(32))),
+            _ => None,
+        };
+        if let Some((operation, fault)) = fault {
+            for _ in &node.workers {
+                harness.sim.inject(operation, fault.clone()).unwrap();
             }
-            _ => (),
         }
         harness.sim.take_trace();
-        let mut operations: Vec<_> = node
+        let reactors: Vec<_> = node
             .workers
             .iter()
+            .map(|worker| worker.runtime.reactor.clone())
+            .collect();
+        let mut operations: Vec<_> = node
+            .workers
+            .iter_mut()
             .map(|worker| Some(Box::pin(worker.app.checkpoint(&deadline))))
             .collect();
         let mut results = Vec::new();
@@ -2000,8 +2008,8 @@ pub(super) fn dst_shutdown_checkpoint_uses_async_io_and_releases_all_shards() {
         let waker = wake::waker();
         let mut cx = Context::from_waker(&waker);
         for turn in 0..256 {
-            for worker in &node.workers {
-                worker.runtime.reactor.poll_budgeted(64).unwrap();
+            for reactor in &reactors {
+                reactor.poll_budgeted(64).unwrap();
             }
             for operation in &mut operations {
                 if let Some(task) = operation
@@ -2016,12 +2024,6 @@ pub(super) fn dst_shutdown_checkpoint_uses_async_io_and_releases_all_shards() {
                     results.is_empty(),
                     "publication did not yield for delayed I/O"
                 );
-                for worker in &node.workers {
-                    assert!(matches!(
-                        futures::executor::block_on(worker.app.store.checkpoint.snapshot_shard()),
-                        Err(Error::Overloaded)
-                    ));
-                }
                 delayed = true;
                 if case == "cancel-write" {
                     deadline.cancel().unwrap();
@@ -2031,6 +2033,7 @@ pub(super) fn dst_shutdown_checkpoint_uses_async_io_and_releases_all_shards() {
                 break;
             }
         }
+        drop(operations);
         assert_eq!(results.len(), node.workers.len(), "{case}");
         let expected = match case {
             "write-error" => Err(Error::Os(libc::ENOSPC)),
@@ -2046,12 +2049,16 @@ pub(super) fn dst_shutdown_checkpoint_uses_async_io_and_releases_all_shards() {
             results.iter().all(|result| *result == expected),
             "{case}: {results:?}"
         );
-        let after = read_candidates(&env, &node.config.slab_directory).unwrap();
+        let after = read_candidates(&env, &directories[0]).unwrap();
         if expected.is_ok() {
             assert!(delayed);
             assert_eq!(after[0].1.sequence, sequence + 1);
-            assert_eq!(after[0].1.shards.len(), node.workers.len());
+            assert_eq!(after[0].1.shards.len(), 1);
             assert_eq!(after[0].0, before.first().map_or(0, |(slot, _)| slot ^ 1));
+            for (worker, directory) in directories.iter().enumerate() {
+                let images = read_candidates(&env, directory).unwrap();
+                assert_eq!(images[0].1.shards[0].worker, WorkerId(worker as u16));
+            }
             assert!(
                 harness
                     .sim
@@ -2072,10 +2079,8 @@ pub(super) fn dst_shutdown_checkpoint_uses_async_io_and_releases_all_shards() {
                 );
             }
         }
-        drop(operations);
         for worker in &node.workers {
             futures::executor::block_on(worker.app.store.checkpoint.snapshot_shard()).unwrap();
-            worker.app.store.checkpoint.finish_snapshot();
         }
         // The test directly exercised the final cut. Process-loss cleanup avoids
         // asking a failed shutdown cut to run again, while fencing all I/O owners.

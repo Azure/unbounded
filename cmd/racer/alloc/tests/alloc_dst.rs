@@ -13,8 +13,8 @@
 
 use page_alloc::buf::Buf;
 use page_alloc::{
-    Alignment, Charge, Error, Extent, FreezeGuard, Generation, SegmentId, SegmentLease,
-    SegmentSnapshot, SegmentState, Segments, Slab,
+    Alignment, Charge, Error, Extent, Generation, SegmentId, SegmentLease, SegmentSnapshot,
+    SegmentState, Segments, Slab,
 };
 use racer_io::scoped::Reactor;
 use racer_io::sim::{Fault, SimOs};
@@ -332,8 +332,6 @@ enum Op {
     ExpectRecycle(Result<(), Error>),
     ExpectHeldWrite,
     ExpectHeldRead,
-    Freeze,
-    Thaw,
     Reclaim {
         reserve: u8,
         visits: u8,
@@ -623,12 +621,8 @@ fn context(text: String) {
 fn expect_append(
     pre: &[SegmentSnapshot],
     length: u64,
-    frozen: bool,
 ) -> (Res<(usize, u64)>, Vec<SegmentSnapshot>) {
     let mut post = pre.to_vec();
-    if frozen {
-        return (Err(Error::Busy), post);
-    }
     let open = pre.iter().position(|s| s.state == SegmentState::Open);
     let target = match open {
         Some(o) if pre[o].used_bytes + length <= SEGMENT => Some(o),
@@ -1073,8 +1067,6 @@ struct Phase<'t, 'w> {
 
     buffers: Vec<Buf<Counted>>,
 
-    frozen: Option<FreezeGuard>,
-
     /// Dropped futures that were submitted may still own leases.
     maybe_held: bool,
 }
@@ -1140,11 +1132,7 @@ impl<'t, 'w> Phase<'t, 'w> {
                 for length in [0, PAGE as usize - 1, SEGMENT as usize + PAGE as usize] {
                     assert_eq!(
                         self.t.segments.append(length).err(),
-                        Some(if self.frozen.is_some() {
-                            Error::Busy
-                        } else {
-                            Error::InvalidConfiguration
-                        })
+                        Some(Error::InvalidConfiguration)
                     );
                 }
             }
@@ -1161,10 +1149,7 @@ impl<'t, 'w> Phase<'t, 'w> {
                     free.configure(CAPACITY, SLOTS, a),
                     Err(Error::InvalidConfiguration)
                 );
-                let frozen = free.freeze().unwrap();
-                assert_eq!(free.configure(CAPACITY, SLOTS, a), Err(Error::Busy));
                 assert_eq!(free.snapshot(), pre);
-                drop(frozen);
                 for (offset, length) in [
                     (0, 0),
                     (u64::MAX, 1),
@@ -1368,7 +1353,6 @@ impl<'t, 'w> Phase<'t, 'w> {
             next_id: 0,
             leases: Vec::new(),
             buffers: Vec::new(),
-            frozen: None,
             maybe_held: false,
         }
     }
@@ -1380,10 +1364,7 @@ impl<'t, 'w> Phase<'t, 'w> {
 
     /// Whether any lease certainly or possibly remains outstanding.
     fn busy(&self) -> bool {
-        self.frozen.is_some()
-            || !self.leases.is_empty()
-            || !self.pending.is_empty()
-            || self.t.reactor.in_flight() != 0
+        !self.leases.is_empty() || !self.pending.is_empty() || self.t.reactor.in_flight() != 0
     }
 
     /// Whether a caller lease or live future certainly holds this segment.
@@ -1504,15 +1485,6 @@ impl<'t, 'w> Phase<'t, 'w> {
                 assert_eq!(self.t.reactor.in_flight(), 1);
                 assert_eq!(self.t.slab.writes_in_flight(), 0);
             }
-            Op::Freeze => {
-                let result = self.t.segments.freeze();
-                if self.frozen.is_some() {
-                    assert_eq!(result.err(), Some(Error::Busy));
-                } else {
-                    self.frozen = Some(result.unwrap());
-                }
-            }
-            Op::Thaw => self.frozen = None,
             Op::Reclaim {
                 reserve,
                 visits,
@@ -1553,7 +1525,7 @@ impl<'t, 'w> Phase<'t, 'w> {
     fn append(&mut self, pages: u8, io: Io, fault: Option<FaultKind>) {
         let length = u64::from(pages.clamp(1, 2)) * PAGE;
         let pre = self.snap();
-        let (expected, image) = expect_append(&pre, length, self.frozen.is_some());
+        let (expected, image) = expect_append(&pre, length);
         let result = self.t.segments.append(length as usize);
         assert_eq!(self.snap(), image, "append image");
         let (lease, extent) = match (result, expected) {
@@ -2051,7 +2023,7 @@ impl<'t, 'w> Phase<'t, 'w> {
             matches!(result, Ok(()) | Err(Error::Busy | Error::Unavailable)),
             "{result:?}"
         );
-        if reserve == 0 || self.frozen.is_some() {
+        if reserve == 0 {
             assert_eq!(post, pre);
             if reserve == 0 {
                 assert_eq!(result, Ok(()));
@@ -2112,11 +2084,10 @@ impl<'t, 'w> Phase<'t, 'w> {
         let pre = self.snap();
         let result = self.t.segments.begin_evict(SegmentId(seg as u64));
         let mut post = pre.clone();
-        let expected = if self.frozen.is_some()
-            || !matches!(
-                pre[seg].state,
-                SegmentState::Sealed | SegmentState::Evicting
-            ) {
+        let expected = if !matches!(
+            pre[seg].state,
+            SegmentState::Sealed | SegmentState::Evicting
+        ) {
             Err(Error::Busy)
         } else {
             post[seg].state = SegmentState::Evicting;
@@ -2129,7 +2100,7 @@ impl<'t, 'w> Phase<'t, 'w> {
     /// Drain one evicting slot's mappings as its owner would, then recycle it.
     fn recycle(&mut self, seg: usize) {
         let pre = self.snap();
-        if self.frozen.is_none() && pre[seg].state == SegmentState::Evicting {
+        if pre[seg].state == SegmentState::Evicting {
             self.w
                 .index
                 .remove_bounded(SegmentId(seg as u64), usize::MAX);
@@ -2137,7 +2108,7 @@ impl<'t, 'w> Phase<'t, 'w> {
         let result = self.t.segments.recycle(SegmentId(seg as u64));
         self.w.last_recycle = Some(result);
         let post = self.snap();
-        if self.frozen.is_some() || pre[seg].state != SegmentState::Evicting || self.held(seg) {
+        if pre[seg].state != SegmentState::Evicting || self.held(seg) {
             assert_eq!(result, Err(Error::Busy));
         } else {
             // Lease checks precede the generation bump, so a completion that
@@ -2172,7 +2143,6 @@ impl<'t, 'w> Phase<'t, 'w> {
     /// Release caller ownership, finish all I/O, and check accounting.
     fn quiesce(&mut self) {
         self.leases.clear();
-        self.frozen = None;
         for _ in 0..TURNS {
             if self.pending.is_empty() && self.t.reactor.in_flight() == 0 {
                 break;
@@ -2438,8 +2408,7 @@ fn generate(seed: u64, steps: usize) -> (bool, Vec<Op>) {
             79..=82 => Op::Turn(rng.byte(8)),
             83 => Op::Poll(rng.byte(8)),
             84..=86 => Op::Abandon(rng.byte(8)),
-            87..=88 => Op::Freeze,
-            89..=93 => Op::Thaw,
+            87..=93 => Op::Turn(rng.byte(8)),
             94 => Op::Buffer(rng.byte(2)),
             95..=96 => Op::DropBuffer(rng.byte(4)),
             97..=98 => Op::Quiesce,
@@ -2895,8 +2864,6 @@ fn regression_traces() {
                     quiesce: false,
                 },
                 Op::ExpectRestore(Err(Error::Busy)),
-                Op::Freeze,
-                Op::Release(0),
                 Op::Restore {
                     image: Image::History(0),
                     quiesce: false,

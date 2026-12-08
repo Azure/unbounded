@@ -440,19 +440,12 @@ pub struct StoreWriter {
     next: Cell<u64>,
     capacity: Cell<usize>,
     busy: Cell<bool>,
-    paused: Cell<bool>,
-    /// Set by the owner while a checkpoint cut waits for this writer: the
-    /// current progress call finishes its in-flight writes without refilling.
-    refill_fenced: Cell<bool>,
     waiters: RefCell<HashMap<u64, Option<std::task::Waker>>>,
     next_waiter: Cell<u64>,
     active_scope: RefCell<Option<RequestScope>>,
     availability: Rc<crate::control::Availability>,
     discarded: Cell<u64>,
     closed: Cell<bool>,
-    /// Set when a write found no free segment (or index entry) while segment
-    /// reuse was frozen by a checkpoint. New writes wait until the freeze ends.
-    space_deferred: Cell<bool>,
     /// Last time a persist failure was logged, for rate limiting.
     last_failure_log: Cell<Option<std::time::Instant>>,
 }
@@ -520,14 +513,11 @@ impl StoreWriter {
             next: Cell::new(1),
             capacity: Cell::new(64),
             busy: Cell::new(false),
-            paused: Cell::new(false),
-            refill_fenced: Cell::new(false),
             waiters: RefCell::new(HashMap::default()),
             next_waiter: Cell::new(0),
             active_scope: RefCell::new(None),
             availability,
             discarded: Cell::new(0),
-            space_deferred: Cell::new(false),
             last_failure_log: Cell::new(None),
             closed: Cell::new(false),
         }
@@ -650,7 +640,7 @@ impl StoreWriter {
             )?;
             let ticket = self.enqueue(page, dirty)?;
             loop {
-                waiter.ready(true).await;
+                waiter.ready().await;
                 if let Err(error) = scope.check() {
                     self.remove_queued_ticket(&id, ticket);
                     self.slabs.fence_writes().await?;
@@ -664,7 +654,7 @@ impl StoreWriter {
                 {
                     break;
                 }
-                waiter.ready(false).await;
+                waiter.ready().await;
                 if let Err(error) = self.progress(8, scope).await {
                     self.remove_queued_ticket(&id, ticket);
                     self.slabs.fence_writes().await?;
@@ -863,16 +853,8 @@ impl StoreWriter {
     pub fn pending_count(&self) -> usize {
         self.pending.borrow().len()
     }
-    /// Stop (or resume) refilling in-flight writes beyond the first batch of
-    /// the current progress call. Used to let a checkpoint cut proceed.
-    pub(crate) fn set_refill_fence(&self, fenced: bool) {
-        self.refill_fenced.set(fenced);
-    }
-    fn refill_allowed(&self) -> bool {
-        !self.paused.get() && !self.refill_fenced.get()
-    }
     pub(crate) fn can_start_progress(&self) -> bool {
-        !self.paused.get() && !self.busy.get() && !self.space_deferred()
+        !self.busy.get()
     }
     /// Publish this worker's free segments and reclamation headroom target.
     fn publish_headroom(&self, clock: &SegmentClock) {
@@ -884,14 +866,6 @@ impl StoreWriter {
             crate::telemetry::Gauge::FreeSegmentTarget,
             clock.target() as u64,
         );
-    }
-    /// True while writes wait for a checkpoint freeze to end because no free
-    /// segment or index entry could be reclaimed. Clears once reuse thaws.
-    pub(crate) fn space_deferred(&self) -> bool {
-        if self.space_deferred.get() && !self.segments.reuse_frozen() {
-            self.space_deferred.set(false);
-        }
-        self.space_deferred.get()
     }
     /// Log a persist failure at most once per interval per worker.
     fn log_persist_failure(&self, failure: WriteFailure, error: Error) {
@@ -1052,8 +1026,7 @@ impl StoreWriter {
     }
     /// Drive at most `total` writes with up to `window` in flight, submitting
     /// the next queued write as each completes so one slow write does not
-    /// idle the device for a whole batch. Refill beyond the first `window`
-    /// stops once a pause or refill fence is requested.
+    /// idle the device for a whole batch.
     pub fn progress_pipelined<'a>(
         &'a self,
         window: usize,
@@ -1062,9 +1035,6 @@ impl StoreWriter {
     ) -> Operation<'a, usize> {
         let budget = window.min(total);
         Box::pin(async move {
-            if self.paused.get() {
-                WriterWaiter::new(self)?.ready(false).await;
-            }
             if self.busy.replace(true) {
                 return Err(Error::Overloaded);
             }
@@ -1073,20 +1043,14 @@ impl StoreWriter {
             use futures::StreamExt;
             use futures::stream::FuturesUnordered;
             let mut writes = FuturesUnordered::new();
-            // Refill stops at `total`, or once a pause or checkpoint fence is
-            // requested, so callers waiting for the batch still run.
+            // Refill stops at `total`, so callers waiting for the batch still run.
             let limit = total;
             let mut submitted = 0usize;
             let mut stopped = false;
             let mut completed = 0;
             let mut failure = None;
             loop {
-                while !stopped
-                    && writes.len() < budget
-                    && submitted < limit
-                    && (submitted < budget || self.refill_allowed())
-                    && !self.space_deferred()
-                {
+                while !stopped && writes.len() < budget && submitted < limit {
                     if scope.check().is_err() {
                         self.discard_unsubmitted();
                         stopped = true;
@@ -1107,7 +1071,6 @@ impl StoreWriter {
                     let mut cleanup = DirtyCleanup {
                         writer: self,
                         persisted: false,
-                        requeue: false,
                         failure: None,
                         page: id.clone(),
                         ticket: self
@@ -1124,27 +1087,8 @@ impl StoreWriter {
                         cleanup.persisted = result.is_ok();
                         if let Err(error) = result {
                             let failure = cause.get().unwrap_or(WriteFailure::classify(error));
-                            // Out of space while a checkpoint freezes reuse: no
-                            // reclaim can help until publication, so keep the
-                            // page queued (its staging is untouched) and retry
-                            // after the freeze ends instead of discarding it.
-                            if matches!(failure, WriteFailure::NoSpace | WriteFailure::IndexFull)
-                                && self.segments.reuse_frozen()
-                                && self.pending.borrow().get(&id).is_some_and(|dirty| {
-                                    dirty.ticket == cleanup.ticket && dirty.staging.is_some()
-                                })
-                            {
-                                cleanup.requeue = true;
-                                self.space_deferred.set(true);
-                                if let Some(clock) = self.clock.borrow().as_ref() {
-                                    clock.note_starved();
-                                }
-                                self.metrics
-                                    .record(crate::telemetry::Event::DirtyWriteDeferred, 1);
-                            } else {
-                                cleanup.failure = Some(failure);
-                                self.log_persist_failure(failure, error);
-                            }
+                            cleanup.failure = Some(failure);
+                            self.log_persist_failure(failure, error);
                         }
                         drop(cleanup);
                         result
@@ -1399,28 +1343,8 @@ impl StoreWriter {
             wake.wake();
         }
     }
-
-    async fn pause_for_checkpoint(self: &Rc<Self>) -> Result<WriterPause> {
-        if self.paused.replace(true) {
-            return Err(Error::Overloaded);
-        }
-        let guard = WriterPause(self.clone());
-        // One checkpoint waiter has its own slot beyond the foreground bound.
-        let waiter = WriterWaiter::with_limit(self, self.capacity.get().saturating_add(1))?;
-        waiter.ready(true).await;
-        self.slabs.fence_writes().await?;
-        Ok(guard)
-    }
 }
 
-struct WriterPause(Rc<StoreWriter>);
-
-impl Drop for WriterPause {
-    fn drop(&mut self) {
-        self.0.paused.set(false);
-        self.0.notify_waiters();
-    }
-}
 struct Busy<'a>(&'a StoreWriter);
 impl Drop for Busy<'_> {
     fn drop(&mut self) {
@@ -1465,9 +1389,9 @@ impl<'a> WriterWaiter<'a> {
         drop(old);
     }
 
-    async fn ready(&self, checkpoint: bool) {
+    async fn ready(&self) {
         std::future::poll_fn(|cx| {
-            if !self.writer.busy.get() && (checkpoint || !self.writer.paused.get()) {
+            if !self.writer.busy.get() {
                 return std::task::Poll::Ready(());
             }
             let wake = cx.waker().clone();
@@ -1494,8 +1418,6 @@ impl Drop for WriterWaiter<'_> {
 struct DirtyCleanup<'a> {
     writer: &'a StoreWriter,
     persisted: bool,
-    /// Keep the page pending and put it back at the queue front.
-    requeue: bool,
     failure: Option<WriteFailure>,
     page: PageId,
     ticket: u64,
@@ -1507,11 +1429,6 @@ impl Drop for DirtyCleanup<'_> {
             .get(&self.page)
             .is_some_and(|dirty| dirty.ticket == self.ticket)
         {
-            if self.requeue && !self.persisted {
-                drop(pending);
-                self.writer.queue.borrow_mut().push_front(self.page.clone());
-                return;
-            }
             pending.remove(&self.page);
             if !self.persisted {
                 let failure = self.failure.unwrap_or(WriteFailure::Other);

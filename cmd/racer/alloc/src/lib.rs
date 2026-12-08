@@ -87,10 +87,7 @@
 //! eviction, but existing leases remain usable. Recycling requires no remaining
 //! leases and increments generation without wrapping.
 //!
-//! A [`FreezeGuard`] blocks table mutation, not reads, snapshots, new read leases,
-//! caller index mutation, or accepted I/O. It may outlive its table. Only one guard
-//! exists at a time. Restore requires both thawing and draining all leases,
-//! including reads and abandoned I/O. It validates the whole ordered image before
+//! Restore requires draining all leases, including reads and abandoned I/O. It validates the whole ordered image before
 //! publication, seals an open tail, rebuilds free slots, and advances an epoch
 //! that clears the eviction cursor. Invalid or busy restores
 //! never partially publish.
@@ -101,12 +98,11 @@
 //! The table and slab are cache-line aligned to isolate worker-local state;
 //! their Rc ownership prevents moving authority to a different worker thread.
 //!
-//! For a checkpoint, stop mutation admission, retain a freeze guard, drive writes
-//! through their completion fence, then capture compatible allocator and caller
-//! metadata. Keep admission coordinated around thaw and restore. Neither the
-//! image nor the completion fence proves durability or record validity. Recovery
-//! must validate identity, lengths, integrity, and versions. Invalid, stale, torn,
-//! or missing cache records must become misses and be refetched.
+//! A checkpoint copies allocator and caller metadata while writes and reuse
+//! continue, so it is not a consistent cut and proves neither durability nor
+//! record validity. Recovery must validate identity, lengths, integrity, and
+//! versions. Invalid, stale, torn, or missing cache records must become misses
+//! and be refetched.
 //!
 //! The disk index keeps one clock hand across bounded sweeps.
 //! Physical reclamation selects only Sealed/Evicting slots and recycles empty slots
@@ -126,7 +122,7 @@
 //! the open tail eligible when it holds every reclaimable record. There is no
 //! compaction. [`SegmentEntries`] implementations
 //! must compare current mappings before removal and report within budget; an
-//! error cannot undo callback side effects. Freeze does not block index sweeps.
+//! error cannot undo callback side effects.
 //!
 //! # Validation
 //!
@@ -158,9 +154,7 @@ pub mod stream;
 pub use demand::{
     MAX_HOLD, MIN_HOLD, Plan, PoolStats, Pressure, Provision, ProvisionConfig, SAMPLE_PERIOD,
 };
-pub use segments::{
-    FreezeGuard, Generation, SegmentId, SegmentLease, SegmentSnapshot, SegmentState, Segments,
-};
+pub use segments::{Generation, SegmentId, SegmentLease, SegmentSnapshot, SegmentState, Segments};
 pub use slab::Slab;
 use std::{
     alloc::{Layout, alloc_zeroed},
@@ -178,7 +172,7 @@ pub enum Error {
     /// Caller configuration or an implementation contract is invalid.
     InvalidConfiguration,
 
-    /// A transient lease, freeze, or resource limit prevents progress.
+    /// A transient lease or resource limit prevents progress.
     Busy,
 
     /// An extent or persisted allocator image is malformed.

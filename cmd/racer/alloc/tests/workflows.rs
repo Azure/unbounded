@@ -166,13 +166,10 @@ fn reopen_snapshot_reads_old_record_and_appends_without_overwriting_it() {
         .unwrap(),
     );
     drive(&reactor, slab.fence_writes()).unwrap();
-    let frozen = segments.freeze().unwrap();
     let snapshot = segments.snapshot();
     assert_eq!(snapshot[0].state, SegmentState::Open);
     assert_eq!(snapshot[0].used_bytes, padded as u64);
     assert_eq!(snapshot[1].state, SegmentState::Free);
-    assert_eq!(segments.restore(snapshot.clone()), Err(Error::Busy));
-    drop(frozen);
     drop(slab);
     drop(segments);
 
@@ -363,9 +360,9 @@ fn bound_io_rejects_foreign_tables_and_ranges_appended_after_lease_acquisition()
     assert_eq!(slab.writes_in_flight(), 0);
 }
 
-/// Thawing and write completion are independent prerequisites for recovery.
+/// An abandoned write keeps its lease, so restore waits for its completion.
 #[test]
-fn restore_waits_for_freeze_guard_and_abandoned_write_completion_independently() {
+fn restore_waits_for_abandoned_write_completion() {
     for cancel_first in [false, true] {
         let simulation = racer_io::sim::SimOs::new();
         simulation.set_cancel_first(cancel_first);
@@ -391,21 +388,13 @@ fn restore_waits_for_freeze_guard_and_abandoned_write_completion_independently()
         drop(write);
         assert_eq!(slab.writes_in_flight(), 1);
 
-        let frozen = segments.freeze().unwrap();
         let snapshot = segments.snapshot();
-        assert!(matches!(segments.append(size), Err(Error::Busy)));
-        assert_eq!(segments.restore(snapshot.clone()), Err(Error::Busy));
-        drop(frozen);
-        // Thawing is not a kernel completion fence; the abandoned write owns a lease.
+        // The abandoned write owns a lease until its kernel completion.
         assert_eq!(segments.restore(snapshot.clone()), Err(Error::Busy));
         assert_eq!(segments.snapshot(), snapshot);
-        let frozen = segments.freeze().unwrap();
         drive(&reactor, slab.fence_writes()).unwrap();
         assert_eq!(slab.writes_in_flight(), 0);
         assert_eq!(reactor.in_flight(), 0);
-        // Conversely, completion does not release a caller's freeze guard.
-        assert_eq!(segments.restore(snapshot.clone()), Err(Error::Busy));
-        drop(frozen);
         segments.restore(snapshot).unwrap();
         assert_eq!(segments.state(SegmentId(0)), Ok(SegmentState::Sealed));
         assert_eq!(segments.append(size).unwrap().0.id(), SegmentId(1));
@@ -847,7 +836,7 @@ fn unbound_and_failed_binding_reject_reads_and_writes_before_reactor_admission()
         return;
     };
     let (_, segment_bytes) = two_record_segment(alignment);
-    let failures = ["unbound", "wrong-geometry", "frozen-table"].as_slice();
+    let failures = ["unbound", "wrong-geometry"].as_slice();
     for &failure in failures {
         let slab = slab_new(
             &racer_io::Env::host(),
@@ -856,7 +845,6 @@ fn unbound_and_failed_binding_reject_reads_and_writes_before_reactor_admission()
             segment_bytes,
             segment_bytes as usize,
         );
-        let correct = Segments::new(segment_bytes);
         match failure {
             "unbound" => {
                 assert_eq!(slab.open_now(), Ok(alignment));
@@ -864,12 +852,6 @@ fn unbound_and_failed_binding_reject_reads_and_writes_before_reactor_admission()
             "wrong-geometry" => {
                 let result = slab.open_configured(&Segments::new(2 * segment_bytes));
                 assert_eq!(result, Err(Error::InvalidConfiguration));
-            }
-            "frozen-table" => {
-                let frozen = correct.freeze().unwrap();
-                let result = slab.open_configured(&correct);
-                assert_eq!(result, Err(Error::Busy));
-                drop(frozen);
             }
             _ => unreachable!(),
         }

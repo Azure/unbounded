@@ -1270,7 +1270,6 @@ fn disk_usage_worker_samples_recovery_and_reset() {
     let worker = wake_test_worker(&env);
     let geometry = futures::executor::block_on(worker.prepare_storage()).unwrap();
     let mut image = futures::executor::block_on(worker.store.checkpoint.snapshot_shard()).unwrap();
-    worker.store.checkpoint.finish_snapshot();
     image.segments[0].state = page_alloc::SegmentState::Sealed;
     image.segments[0].used_bytes = geometry.alignment().unwrap().length() as u64;
     let used = image.segments[0].used_bytes;
@@ -1941,9 +1940,13 @@ fn two_workers_start_from_real_control_and_checkpoint_one_complete_cut() {
             });
         }
     });
-    let images = crate::store::checkpoint::read_candidates(&env, &config.slab_directory).unwrap();
-    assert_eq!(images.len(), 1);
-    assert_eq!(images[0].1.shards.len(), 2);
+    for worker in [WorkerId(0), WorkerId(1)] {
+        let directory = super::recovery::checkpoint_directory(&config.slab_directory, worker);
+        let images = crate::store::checkpoint::read_candidates(&env, &directory).unwrap();
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].1.shards.len(), 1);
+        assert_eq!(images[0].1.shards[0].worker, worker);
+    }
     assert_eq!(fixture.enrollments.load(Ordering::Acquire), 2);
 }
 
@@ -2859,9 +2862,12 @@ fn node_replacement_drains_all_workers_and_restart_converges() {
             old_keys.signing_identity().unwrap().node(),
             &app.config.node
         );
-        let images =
-            crate::store::checkpoint::read_candidates(&env, &app.config.slab_directory).unwrap();
-        assert_eq!(images[0].1.shards.len(), 2);
+        for worker in [WorkerId(0), WorkerId(1)] {
+            let directory =
+                super::recovery::checkpoint_directory(&app.config.slab_directory, worker);
+            let images = crate::store::checkpoint::read_candidates(&env, &directory).unwrap();
+            assert_eq!(images[0].1.shards.len(), 1);
+        }
         fixture.poll_status.store(200, Ordering::Release);
         fixture.certificate_age.store(1, Ordering::Release);
         let fresh =
@@ -2991,11 +2997,17 @@ fn two_worker_real_control_key_lease_drain_and_checkpoint_cut() {
     }
     assert!(keys.active(&cache, KeyPurpose::Page).is_err());
     running.stop().unwrap();
-    let bytes = std::fs::read(fixture.directory.join("slabs/checkpoint.0")).unwrap();
-    let image = checkpoint::decode(&bytes).unwrap();
-    let mut workers: Vec<_> = image.shards.iter().map(|shard| shard.worker.0).collect();
-    workers.sort_unstable();
-    assert_eq!(workers, vec![0, 1]);
+    for worker in [0, 1] {
+        let bytes = std::fs::read(
+            fixture
+                .directory
+                .join(format!("slabs/worker-{worker}/checkpoint.0")),
+        )
+        .unwrap();
+        let image = checkpoint::decode(&bytes).unwrap();
+        let workers: Vec<_> = image.shards.iter().map(|shard| shard.worker.0).collect();
+        assert_eq!(workers, vec![worker]);
+    }
     assert!(!node.observations.health.ready(&env));
 }
 fn stop_worker(
@@ -3076,7 +3088,6 @@ fn oversized_populated_shutdown_cut_thaws_and_finishes_drain_without_publication
             .is_empty()
     );
     let _ = futures::executor::block_on(worker.store.checkpoint.snapshot_shard()).unwrap();
-    worker.store.checkpoint.finish_snapshot();
     drive(&runtime, &mut engine, runtime.reactor.drain()).unwrap();
     assert_eq!(runtime.reactor.in_flight(), 0);
 }
@@ -3525,8 +3536,12 @@ fn real_control_bootstrap_recovery_publication_readiness_and_shutdown() {
         vec![shard],
     ))
     .unwrap();
-    worker.store.checkpoint.finish_snapshot();
-    assert!(fixture.directory.join("slabs/checkpoint.0").is_file());
+    assert!(
+        fixture
+            .directory
+            .join("slabs/worker-0/checkpoint.0")
+            .is_file()
+    );
     let shard = futures::executor::block_on(worker.store.checkpoint.snapshot_shard()).unwrap();
     futures::executor::block_on(worker.store.checkpoint.publish(
         &env,
@@ -3534,8 +3549,12 @@ fn real_control_bootstrap_recovery_publication_readiness_and_shutdown() {
         vec![shard],
     ))
     .unwrap();
-    worker.store.checkpoint.finish_snapshot();
-    assert!(fixture.directory.join("slabs/checkpoint.1").is_file());
+    assert!(
+        fixture
+            .directory
+            .join("slabs/worker-0/checkpoint.1")
+            .is_file()
+    );
     worker
         .keys
         .install(wire::KeyringBundle {
@@ -3557,7 +3576,10 @@ fn real_control_bootstrap_recovery_publication_readiness_and_shutdown() {
             .unwrap();
     }
     assert!(
-        fixture.directory.join("slabs/checkpoint.0").is_file(),
+        fixture
+            .directory
+            .join("slabs/worker-0/checkpoint.0")
+            .is_file(),
         "historical checkpoints remain disposable cache"
     );
     assert_eq!(runtime.crypto.outstanding(), 1);
@@ -3601,8 +3623,18 @@ fn real_control_bootstrap_recovery_publication_readiness_and_shutdown() {
         assert!(worker.peer_task.is_some());
         assert!(worker.diagnostic_task.is_some());
     }
-    assert!(fixture.directory.join("slabs/checkpoint.0").exists());
-    assert!(fixture.directory.join("slabs/checkpoint.1").exists());
+    assert!(
+        fixture
+            .directory
+            .join("slabs/worker-0/checkpoint.0")
+            .exists()
+    );
+    assert!(
+        fixture
+            .directory
+            .join("slabs/worker-0/checkpoint.1")
+            .exists()
+    );
     assert!(worker.keys.active(&cache, KeyPurpose::Page).is_err());
     let late = self::page(&worker);
     assert!(worker.memory.publish(late.clone()).is_err());
@@ -3634,7 +3666,12 @@ fn real_control_bootstrap_recovery_publication_readiness_and_shutdown() {
     drive(&runtime, &mut engine, runtime.reactor.drain()).unwrap();
     assert_eq!(runtime.reactor.in_flight(), 0);
     assert_eq!(runtime.crypto.outstanding(), 0);
-    assert!(fixture.directory.join("slabs/checkpoint.0").is_file());
+    assert!(
+        fixture
+            .directory
+            .join("slabs/worker-0/checkpoint.0")
+            .is_file()
+    );
 }
 
 #[test]
