@@ -653,7 +653,6 @@ racer-purity-graph: ## Fail when a pure Racer crate depends on an IO crate
 racer-lint: racer-purity-graph ## Check Rust formatting, workspace Clippy, and Racer purity
 	timeout --signal=TERM --kill-after=10s 300s cargo +$(RACER_RUST_TOOLCHAIN) fmt --manifest-path cmd/racer/Cargo.toml --all --check
 	timeout --signal=TERM --kill-after=10s 1200s cargo +$(RACER_RUST_TOOLCHAIN) clippy --locked --manifest-path cmd/racer/Cargo.toml --workspace --all-targets -- -D warnings
-	timeout --signal=TERM --kill-after=10s 600s cargo +$(RACER_RUST_TOOLCHAIN) test --locked --manifest-path cmd/racer/Cargo.toml -p racer-core --test purity
 
 FUZZ_SECONDS ?= 30
 RACER_FUZZ_TARGETS ?= http_head small_body peer_envelope control_documents store_record checkpoint

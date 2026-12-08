@@ -53,8 +53,8 @@
 //!
 //! # Determinism rules
 //!
-//! No `std::collections::{HashMap, HashSet}` in this crate (enforced by
-//! `tests/no_random_state.rs`); use `BTreeMap` or a fixed-seed hasher. No host
+//! No `std::collections::{HashMap, HashSet}` in this crate (Clippy disallows
+//! them); use `BTreeMap` or `BTreeSet`. No host
 //! clock or OS entropy on behavior paths: use the node's `WorkerCtx`.
 #![deny(missing_docs)]
 #![recursion_limit = "512"]

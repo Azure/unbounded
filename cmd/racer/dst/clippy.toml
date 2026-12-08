@@ -1,0 +1,7 @@
+# Runs must be a pure function of the scenario and choice stream: randomly
+# seeded hash maps iterate in a per-process order.
+disallowed-types = [
+    { path = "std::collections::HashMap", reason = "use BTreeMap or Vec for deterministic iteration" },
+    { path = "std::collections::HashSet", reason = "use BTreeSet or Vec for deterministic iteration" },
+    { path = "std::collections::hash_map::RandomState", reason = "randomly seeded hashing breaks replay" },
+]
