@@ -954,9 +954,14 @@ impl Metrics {
             .lease_shard(gauge)
             .ok_or(crate::error::Error::Overloaded)
     }
-    /// The destination is bounded by the diagnostic server; no intermediate String.
+    /// Write the standard Prometheus exposition.
     /// Relaxed per-series observations are not a coherent snapshot of all workers.
     pub fn write_prometheus(&self, out: &mut impl std::fmt::Write) -> std::fmt::Result {
+        out.write_str(&crate::telemetry::prometheus::render(self))
+    }
+
+    /// Fixed-schema snapshot consumed by the `prometheus-client` collector.
+    pub(crate) fn write_raw(&self, out: &mut impl std::fmt::Write) -> std::fmt::Result {
         let mut exposition = self.exposition();
         while exposition.next(out)? {}
         Ok(())
@@ -1081,8 +1086,8 @@ impl Exposition<'_> {
                     Metrics::write_cache_disk(out, item)?;
                 } else {
                     match cache - 1 - caches.len() {
-                        0 => metrics.gpu.write(out)?,
-                        1 => metrics.prefetch.write(out)?,
+                        0 => metrics.gpu.write_raw(out)?,
+                        1 => metrics.prefetch.write_raw(out)?,
                         _ => metrics.write_quotas(out)?,
                     }
                 }

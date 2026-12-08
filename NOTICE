@@ -89,6 +89,15 @@ notices:
         link: https://docs.rs/crate/base64/0.22.1/source/LICENSE-APACHE
       - name: MIT License
         link: https://docs.rs/crate/base64/0.22.1/source/LICENSE-MIT
+  - dependency: crc32c
+    ecosystem: cargo
+    copyright:
+      - Copyright (c) 2017-2025 Zack Owens
+    license:
+      - name: Apache License, Version 2.0
+        link: https://docs.rs/crate/crc32c/0.6.9/source/LICENSE-APACHE
+      - name: MIT License
+        link: https://docs.rs/crate/crc32c/0.6.9/source/LICENSE-MIT
   - dependency: crossbeam-channel
     ecosystem: cargo
     copyright:
@@ -103,6 +112,15 @@ notices:
         link: https://docs.rs/crate/crossbeam-channel/0.5.17/source/LICENSE-THIRD-PARTY
       - name: BSD 3-Clause License
         link: https://docs.rs/crate/crossbeam-channel/0.5.17/source/LICENSE-THIRD-PARTY
+  - dependency: crossbeam-queue
+    ecosystem: cargo
+    copyright:
+      - Copyright (c) 2019 The Crossbeam Project Developers
+    license:
+      - name: Apache License, Version 2.0
+        link: https://docs.rs/crate/crossbeam-queue/0.3.14/source/LICENSE-APACHE
+      - name: MIT License
+        link: https://docs.rs/crate/crossbeam-queue/0.3.14/source/LICENSE-MIT
   - dependency: cudarc
     ecosystem: cargo
     copyright:
@@ -970,13 +988,15 @@ notices:
     license:
       - name: Apache License, Version 2.0
         link: https://github.com/oras-project/oras-go/blob/v2.7.0/LICENSE
-  - dependency: prost
+  - dependency: prometheus-client
     ecosystem: cargo
     copyright:
-      - See LICENSE file
+      - Copyright (c) 2020 Max Inden
     license:
       - name: Apache License, Version 2.0
-        link: https://docs.rs/crate/prost/0.14.4/source/LICENSE
+        link: https://docs.rs/crate/prometheus-client/0.23.1/source/LICENSE-APACHE
+      - name: MIT License
+        link: https://docs.rs/crate/prometheus-client/0.23.1/source/LICENSE-MIT
   - dependency: rcgen
     ecosystem: cargo
     copyright:
@@ -1000,15 +1020,6 @@ notices:
     license:
       - name: MIT License
         link: https://github.com/facebook/react/blob/HEAD/LICENSE
-  - dependency: regex
-    ecosystem: cargo
-    copyright:
-      - Copyright (c) 2014 The Rust Project Developers
-    license:
-      - name: Apache License, Version 2.0
-        link: https://docs.rs/crate/regex/1.13.1/source/LICENSE-APACHE
-      - name: MIT License
-        link: https://docs.rs/crate/regex/1.13.1/source/LICENSE-MIT
   - dependency: rustls
     ecosystem: cargo
     copyright:

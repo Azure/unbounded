@@ -778,8 +778,7 @@ fn queue_limited_plan(planned: usize, supported: usize) -> (Limits, AffinityPlan
     })
     .unwrap();
     config.limits = crate::sizing::scale(&config.limits, planned).unwrap();
-    config.limits.queue_entries =
-        NonZeroUsize::new((supported * (crate::telemetry::CONTROL_SLOTS + 2)).max(1)).unwrap();
+    config.limits.queue_entries = NonZeroUsize::new((supported * 2).max(1)).unwrap();
     let plan = AffinityPlan {
         max_threads: planned * 2,
         pairs: (0..planned)
@@ -815,7 +814,7 @@ fn worker_sizing_rejects_below_half_and_reports_limiting_resource() {
                 Some(("queue_entries", Error::InvalidConfiguration))
             );
             assert!(matches!(
-                size_workers_policy(&limits, &mut plan, false, false, false),
+                size_workers_policy(&limits, &mut plan, false, false),
                 Err(Error::InvalidConfiguration)
             ));
             assert_eq!(plan.pairs.len(), planned);
@@ -844,7 +843,7 @@ fn worker_sizing_rejects_below_half_and_reports_limiting_resource() {
 fn worker_floors_match_partition_checks() {
     let workers = 4;
     let (mut node, _) = queue_limited_plan(workers, workers);
-    let floors = worker_floors(&node, workers as u64, false);
+    let floors = worker_floors(&node, workers as u64);
     let size = |value: u64| NonZeroUsize::new(value as usize).unwrap();
     node.plaintext_bytes = size(floors.plaintext_bytes);
     node.ciphertext_bytes = size(floors.ciphertext_bytes);
@@ -899,21 +898,6 @@ fn worker_floors_match_partition_checks() {
             Some(dimension)
         );
     }
-    // Profiling raises the request-context floor to what sizing requires.
-    let profiling = worker_floors(&node, workers as u64, true);
-    assert!(profiling.request_context_bytes > floors.request_context_bytes);
-    let mut plan = queue_limited_plan(workers, workers).1;
-    node.queue_entries = NonZeroUsize::new(
-        workers
-            * (crate::telemetry::CONTROL_SLOTS
-                + crate::telemetry::primitives::server::BINARY_CONTROL_SLOTS
-                + 2),
-    )
-    .unwrap();
-    node.request_context_bytes = size(profiling.request_context_bytes);
-    size_workers_policy(&node, &mut plan, false, true, true).unwrap();
-    node.request_context_bytes = size(profiling.request_context_bytes - 1);
-    assert!(size_workers_policy(&node, &mut plan, false, true, true).is_err());
 }
 
 /// Fitting defaults to a small node keeps every planned worker funded.
@@ -930,7 +914,7 @@ fn fitted_defaults_keep_every_planned_worker() {
     })
     .unwrap();
     config.limits = crate::sizing::scale(&config.limits, workers).unwrap();
-    let floors = worker_floors(&config.limits, workers as u64, false);
+    let floors = worker_floors(&config.limits, workers as u64);
     let cap = crate::sizing::MemoryCap {
         bytes: Some(1024 * 1024 * 1024),
         source: crate::sizing::CapSource::Cgroup,
@@ -940,7 +924,7 @@ fn fitted_defaults_keep_every_planned_worker() {
     assert!(fitted.memory.is_some() && fitted.descriptors.is_some());
     assert!(crate::fd_limit::required(&config.limits, workers) <= 4096);
     let mut plan = queue_limited_plan(workers, workers).1;
-    size_workers_policy(&config.limits, &mut plan, false, false, false).unwrap();
+    size_workers_policy(&config.limits, &mut plan, false, false).unwrap();
     assert_eq!(plan.pairs.len(), workers);
 }
 
@@ -949,12 +933,9 @@ fn worker_sizing_reduces_at_or_above_half() {
     for planned in [1usize, 3, 4, 5] {
         for supported in planned.div_ceil(2)..=planned {
             let (node, mut plan) = queue_limited_plan(planned, supported);
-            let limits = size_workers_policy(&node, &mut plan, false, false, false).unwrap();
+            let limits = size_workers_policy(&node, &mut plan, false, false).unwrap();
             assert_eq!(plan.pairs.len(), supported);
-            assert_eq!(
-                limits.queue_entries.get(),
-                crate::telemetry::CONTROL_SLOTS + 2
-            );
+            assert_eq!(limits.queue_entries.get(), 2);
             assert!(limits.queue_entries.get() * supported <= node.queue_entries.get());
         }
     }
@@ -993,9 +974,9 @@ fn worker_sizing_funds_diagnostics_and_ordinary_progress() {
     .unwrap();
     assert_eq!(plan.pairs.len(), 5);
     config.limits = crate::sizing::scale(&config.limits, plan.pairs.len()).unwrap();
-    config.limits.queue_entries = NonZeroUsize::new(24).unwrap();
+    config.limits.queue_entries = NonZeroUsize::new(6).unwrap();
     let mut underfunded = config.limits.clone();
-    underfunded.queue_entries = NonZeroUsize::new(16).unwrap();
+    underfunded.queue_entries = NonZeroUsize::new(4).unwrap();
     for workers in 3..=5 {
         assert_eq!(
             partition_limits_with_cause(&underfunded, workers, false).err(),
@@ -1015,9 +996,9 @@ fn worker_sizing_funds_diagnostics_and_ordinary_progress() {
     }
     let limits = size_workers(&config.limits, &mut plan, false).unwrap();
     assert_eq!(plan.pairs.len(), 3);
-    assert_eq!(limits.queue_entries.get(), 8);
+    assert_eq!(limits.queue_entries.get(), 2);
 
-    let minimum = crate::telemetry::CONTROL_SLOTS + 2;
+    let minimum = 2;
     for entries in 2..=minimum + 1 {
         let mut node = config.limits.clone();
         node.queue_entries = NonZeroUsize::new(entries).unwrap();
@@ -1048,16 +1029,6 @@ fn worker_sizing_funds_diagnostics_and_ordinary_progress() {
         let reactor = Rc::new(Reactor::new(admission.clone(), &env));
         reactor.init().unwrap();
         let baseline = admission.used(ResourceClass::RequestContext);
-        let diagnostics =
-            crate::telemetry::DiagnosticIo::attach(reactor.clone(), admission.clone()).unwrap();
-        assert_eq!(
-            admission.used(ResourceClass::ControlProgress),
-            crate::telemetry::CONTROL_SLOTS
-        );
-        assert_eq!(
-            admission.used(ResourceClass::RequestContext),
-            baseline + crate::telemetry::RESERVED_BYTES
-        );
         let ordinary = admission
             .reserve(None, ResourceClass::ControlProgress, 2)
             .unwrap();
@@ -1066,7 +1037,7 @@ fn worker_sizing_funds_diagnostics_and_ordinary_progress() {
         let scope = scope(&racer_io::Clock::host(), Duration::from_secs(30)).unwrap();
         let mut cx = Context::from_waker(futures::task::noop_waker_ref());
         let mut pending = Vec::new();
-        for _ in 0..entries - crate::telemetry::CONTROL_SLOTS {
+        for _ in 0..entries {
             let mut wait = reactor.readiness(reader.clone(), libc::POLLIN as u32, &scope);
             assert!(wait.as_mut().poll(&mut cx).is_pending());
             pending.push(wait);
@@ -1078,7 +1049,7 @@ fn worker_sizing_funds_diagnostics_and_ordinary_progress() {
         ));
         drop((excess, pending));
         drive_peer(&reactor, reactor.drain()).unwrap();
-        drop((ordinary, diagnostics));
+        drop(ordinary);
         assert_eq!(admission.used(ResourceClass::ControlProgress), 0);
         assert_eq!(admission.used(ResourceClass::RequestContext), baseline);
         drop(reactor);
@@ -1087,15 +1058,15 @@ fn worker_sizing_funds_diagnostics_and_ordinary_progress() {
 }
 
 #[test]
-fn worker_sizing_rejects_four_queue_entries_with_two_threads() {
+fn worker_sizing_rejects_underfunded_queue_entries() {
     use crate::affinity::CpuLocation;
     let config = Config::from_lookup(|name| {
         Ok(match name {
             "RACER_CLUSTER_ID" => Some("00000000-0000-4000-8000-000000000001".into()),
             "RACER_CONTROL_ENDPOINT" => Some("https://control.example".into()),
             "RACER_ENABLE_RDMA" => Some("false".into()),
-            "RACER_QUEUE_ENTRIES" => Some("4".into()),
-            "RACER_MAX_THREADS" => Some("4".into()),
+            "RACER_QUEUE_ENTRIES" => Some("2".into()),
+            "RACER_MAX_THREADS" => Some("6".into()),
             _ => None,
         })
     })
@@ -1117,9 +1088,9 @@ fn worker_sizing_rejects_four_queue_entries_with_two_threads() {
         &[],
     )
     .unwrap();
-    assert_eq!(plan.pairs.len(), 1);
+    assert!(plan.pairs.len() > 1);
     assert_eq!(
-        partition_limits_with_cause(&config.limits, 1, false).err(),
+        partition_limits_with_cause(&config.limits, plan.pairs.len(), false).err(),
         Some(("queue_entries", Error::InvalidConfiguration))
     );
     assert!(matches!(
@@ -1314,7 +1285,7 @@ fn application_budget_poll_preserves_cooperative_and_completion_wakes() {
         receive.await.map_err(|_| Error::Unavailable)
     }));
     let mut yielded = false;
-    worker.diagnostic_task = Some(Box::pin(std::future::poll_fn(move |cx| {
+    worker.writer_task = Some(Box::pin(std::future::poll_fn(move |cx| {
         if yielded {
             Poll::Ready(Ok(()))
         } else {
@@ -1339,7 +1310,7 @@ fn application_budget_poll_preserves_cooperative_and_completion_wakes() {
     );
     worker.poll_budgeted(&mut cx, 1).unwrap();
     assert!(worker.peer_task.is_none());
-    assert!(worker.diagnostic_task.is_none());
+    assert!(worker.writer_task.is_none());
 }
 
 #[test]
@@ -1691,7 +1662,6 @@ fn snapshot_refresh_retries_canceled_publication_and_applies_skipped_removal() {
     worker.refresh_snapshot(&current_scope).unwrap();
     assert_eq!(worker.caches, vec![original.clone()]);
     assert!(worker.peer_task.is_none());
-    assert!(worker.diagnostic_task.is_none());
     assert!(worker.prepared_listeners.borrow().is_none());
     let (_, _, roots) = crate::test_support::security::issued();
     worker
@@ -1765,10 +1735,6 @@ fn two_worker_removal_preserves_late_driver_and_blocks_late_memory_and_disk_fill
     let (config, node) = fixture.bootstrap_node(&env, 2, Duration::from_secs(15));
     let (mut first, rt0, mut crypto0) = local_worker(&env, &config, &node, 0);
     let (mut second, rt1, mut crypto1) = local_worker(&env, &config, &node, 1);
-    first
-        .telemetry
-        .attach_io(rt0.reactor.clone(), rt0.admission.clone())
-        .unwrap();
     for app in [&mut first, &mut second] {
         let _ = futures::executor::block_on(app.store.writer.open()).unwrap();
         app.caches = vec![definition()];
@@ -1888,7 +1854,7 @@ fn two_worker_removal_preserves_late_driver_and_blocks_late_memory_and_disk_fill
             Err(Error::MissingKey)
         ));
     }
-    assert!(second.peer_task.is_none() && second.diagnostic_task.is_none());
+    assert!(second.peer_task.is_none());
     // UID reuse is staged normally and consumes no cumulative tombstones.
     assert!(matches!(
         adapter.stage(&[definition()]),
@@ -1899,11 +1865,8 @@ fn two_worker_removal_preserves_late_driver_and_blocks_late_memory_and_disk_fill
         (&mut second, &rt1, &mut crypto1),
     ] {
         app.stop_admission().unwrap();
-        if let Some(s) = &app.diagnostic_scope {
-            s.cancel().unwrap();
-        }
         app.peer_task.take();
-        app.diagnostic_task.take();
+        app.diagnostics.take();
         app.control_task.take();
         drive(runtime, engine, runtime.reactor.drain()).unwrap();
     }
@@ -2622,9 +2585,8 @@ fn removal_publication_finishes_locally_after_controller_disappears() {
             .peer_endpoint,
         "127.0.0.1:7555"
     );
-    assert!(worker.peer_task.is_some() && worker.diagnostic_task.is_some());
+    assert!(worker.peer_task.is_some() && worker.diagnostics.is_some());
     assert!(worker.listener_scope.as_ref().unwrap().check().is_ok());
-    assert!(worker.diagnostic_scope.as_ref().unwrap().check().is_ok());
     assert_eq!(
         worker
             .store
@@ -3584,7 +3546,7 @@ fn real_control_bootstrap_recovery_publication_readiness_and_shutdown() {
     );
     assert_eq!(runtime.crypto.outstanding(), 1);
     assert!(worker.peer_task.is_some());
-    assert!(worker.diagnostic_task.is_some());
+    assert!(worker.diagnostics.is_some());
     crate::test_support::security::assert_page_key(
         &lease,
         &crate::test_support::test_vector([19; 32]),
@@ -3621,7 +3583,7 @@ fn real_control_bootstrap_recovery_publication_readiness_and_shutdown() {
             )
             .unwrap();
         assert!(worker.peer_task.is_some());
-        assert!(worker.diagnostic_task.is_some());
+        assert!(worker.diagnostics.is_some());
     }
     assert!(
         fixture
@@ -3672,33 +3634,6 @@ fn real_control_bootstrap_recovery_publication_readiness_and_shutdown() {
             .join("slabs/worker-0/checkpoint.0")
             .is_file()
     );
-}
-
-#[test]
-fn profiling_enabled_without_capture_stops_and_drains_without_timer() {
-    let env = racer_io::Env::host();
-    let mut fixture = ControlFixture::new();
-    let (mut config, node) = fixture.bootstrap_node(&env, 1, Duration::from_secs(15));
-    config.pprof_enabled = true;
-    let (mut worker, runtime, mut engine) = local_worker(&env, &config, &node, 0);
-    let startup = scope(&racer_io::Clock::host(), Duration::from_secs(15)).unwrap();
-    drive(&runtime, &mut engine, worker.start(&startup)).unwrap();
-    let controller = node.profiling.get().unwrap();
-    assert!(controller.poll_stopped());
-    let deadline = scope(&racer_io::Clock::host(), Duration::from_secs(5)).unwrap();
-    // No helper means this fence completes in one poll, without a kernel timer.
-    let mut fence = Box::pin(worker.stop_profiling(&deadline));
-    assert_eq!(
-        fence
-            .as_mut()
-            .poll(&mut Context::from_waker(futures::task::noop_waker_ref())),
-        Poll::Ready(Ok(()))
-    );
-    drop(fence);
-    assert!(controller.start(Duration::from_secs(1)).is_err());
-    drive(&runtime, &mut engine, worker.drain(&deadline)).unwrap();
-    drive(&runtime, &mut engine, runtime.reactor.drain()).unwrap();
-    assert_eq!(runtime.reactor.in_flight(), 0);
 }
 
 fn tcp_nodelay(fd: &impl std::os::fd::AsRawFd) -> i32 {
@@ -4174,10 +4109,8 @@ fn application(env: &racer_io::Env) -> (WorkerApplication, WorkerRuntime, PageCr
     config.limits.header_bytes = NonZeroUsize::new(32 * 1024).unwrap();
     config.limits.range_window_pages = NonZeroUsize::new(1).unwrap();
     // Use the exact worker progress floor rather than the generous fixture budget.
-    config.limits.request_context_bytes = NonZeroUsize::new(
-        crate::telemetry::RESERVED_BYTES + protocol::MIN_REQUEST_CONTEXT_BYTES + 4 * 32 * 1024,
-    )
-    .unwrap();
+    config.limits.request_context_bytes =
+        NonZeroUsize::new(protocol::MIN_REQUEST_CONTEXT_BYTES + 4 * 32 * 1024).unwrap();
     partition_limits(&config.limits, 1, false).unwrap();
     local_worker(env, &config, &Arc::new(NodeState::on(env.ctx.clone())), 0)
 }
@@ -4195,7 +4128,7 @@ fn peer_worker_partition_rejects_underfunding_and_reduces_worker_count() {
     config.limits.client_connections = NonZeroUsize::new(36).unwrap();
     let ordinary_floor = protocol::MIN_REQUEST_CONTEXT_BYTES
         + 4 * config.limits.header_bytes.get().max(MAX_FIELD_BYTES);
-    let floor = crate::telemetry::RESERVED_BYTES + ordinary_floor;
+    let floor = ordinary_floor;
     for budget in [128 * 1024, floor - 1, floor, 2 * floor - 1, 2 * floor] {
         config.limits.request_context_bytes = NonZeroUsize::new(budget).unwrap();
         assert_eq!(
@@ -4233,18 +4166,11 @@ fn peer_worker_partition_rejects_underfunding_and_reduces_worker_count() {
             assert_eq!(plan.pairs.len(), (budget / floor).min(2));
             assert!(limits.request_context_bytes.get() >= floor);
             let admission = flow_control::Quotas::new(AdmissionPolicy::new(limits));
-            let diagnostics = admission
-                .reserve(
-                    None,
-                    ResourceClass::RequestContext,
-                    crate::telemetry::RESERVED_BYTES,
-                )
-                .unwrap();
             let ordinary = admission
                 .reserve(None, ResourceClass::RequestContext, ordinary_floor)
                 .unwrap();
             assert_eq!(admission.used(ResourceClass::RequestContext), floor);
-            drop((diagnostics, ordinary));
+            drop(ordinary);
             assert_eq!(admission.used(ResourceClass::RequestContext), 0);
         }
     }

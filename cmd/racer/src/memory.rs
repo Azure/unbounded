@@ -457,15 +457,6 @@ impl CiphertextBytes {
     }
 }
 
-/// A buffer pool over fresh default-limit admission, for fixtures whose
-/// crypto never encrypts against another admission.
-#[cfg(test)]
-pub(crate) fn fixture_buffer_pool() -> BufferPool {
-    BufferPool::new(Rc::new(flow_control::Quotas::new(
-        crate::admission::AdmissionPolicy::new(crate::test_support::cluster::config(false).limits),
-    )))
-}
-
 /// Fixture AEAD output of `charge.amount()` bytes in unpooled aligned
 /// storage. The charge is topped up from `admission` to the buffer capacity.
 #[cfg(test)]

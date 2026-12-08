@@ -1350,8 +1350,8 @@ mod tests {
         let limits = size_workers(&config.limits, &mut plan, true).unwrap();
         assert_eq!(plan.pairs.len(), 5);
         // Threads of the budget are kept for the job thread, the Azure token
-        // refresher, and the RDMA owner.
-        assert_eq!(plan.max_threads, usize::MAX - 3);
+        // refresher, diagnostics, and the RDMA owner.
+        assert_eq!(plan.max_threads, usize::MAX - 4);
         for (worker, pair) in plan.pairs.iter().enumerate() {
             assert_eq!(pair.worker, WorkerId(worker as u16));
         }

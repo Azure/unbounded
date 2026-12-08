@@ -664,7 +664,8 @@ fn real_sdk_connection_age_sustained() {
 // workloads, but budget shared crypto rather than doubling every shard count.
 fn profile_thread_cap(io_shards: usize) -> usize {
     assert!([1, 2, 4].contains(&io_shards));
-    // I/O shards, crypto helpers, and the shared job and Azure token threads.
+    // I/O shards, crypto helpers, and the shared job, Azure token, and
+    // diagnostics threads.
     io_shards + io_shards.div_ceil(2) + racer::config::AUXILIARY_THREADS
 }
 
@@ -693,7 +694,7 @@ fn profile_plan(io_shards: usize) -> racer::worker::AffinityPlan {
 fn capped_profiles_count_io_shards_and_unique_crypto_threads() {
     use racer::worker::AffinityPlan;
     let mut config = enrollment_io::default_config(CLUSTER);
-    for (io, crypto, cap) in [(1, 1, 4), (2, 1, 5), (4, 2, 8)] {
+    for (io, crypto, cap) in [(1, 1, 5), (2, 1, 6), (4, 2, 9)] {
         config.max_threads = profile_thread_cap(io);
         assert_eq!(config.max_threads, cap);
         let plan = AffinityPlan::from_topology(

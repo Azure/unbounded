@@ -58,14 +58,15 @@ pub const MANAGED_PEER_PORT: u16 = 8082;
 pub const MANAGED_DIAGNOSTICS_PORT: u16 = 9090;
 pub const CONTROL_PORT: u16 = 8443;
 /// Smallest explicit thread cap in managed mode: I/O, crypto, the job
-/// thread, the Azure token refresher, and cluster control.
-pub const MANAGED_MIN_THREADS: usize = 5;
+/// thread, the Azure token refresher, diagnostics, and cluster control.
+pub const MANAGED_MIN_THREADS: usize = 6;
 const MIB: u64 = 1024 * 1024;
 
 /// Threads outside the worker group that every plan funds: the shared job
-/// thread (checkpoint encoding) and the Azure token refresher.
-pub const AUXILIARY_THREADS: usize =
-    racer_io::xthread::job::THREADS + crate::origin::azure::tokens::THREADS;
+/// thread (checkpoint encoding), the Azure token refresher, and diagnostics.
+pub const AUXILIARY_THREADS: usize = racer_io::xthread::job::THREADS
+    + crate::origin::azure::tokens::THREADS
+    + crate::telemetry::DIAGNOSTICS_THREADS;
 
 /// Threads of the cap outside the worker group: [`AUXILIARY_THREADS`], and
 /// the RDMA owner when RDMA is enabled.
@@ -111,8 +112,6 @@ impl Default for OriginSettings {
 }
 
 pub struct Config {
-    pub prefetch: crate::prefetch::Config,
-    pub send_tag_pair: Option<crate::telemetry::Pair>,
     /// Order in which a non-owner requester visits a page's ranked owners.
     pub replica_selection: crate::read::candidates::ReplicaSelection,
     pub peer_admission: crate::peer::Config,
@@ -152,7 +151,6 @@ pub struct Config {
     pub peer_tcp_nodelay: bool,
     /// cgroup v2 memory-pressure monitoring and reclaim. Defaults on.
     pub memory_pressure: bool,
-    pub pprof_enabled: bool,
     /// Static standalone controller URL. `None` selects managed mode, where
     /// elected endpoints and their cluster CA come from cluster control.
     pub control_endpoint: Option<String>,
@@ -266,7 +264,6 @@ impl Config {
             })
         };
         let optional_nonzero = |name: &str| v.unsigned(name).map(|_| nonzero(name)).transpose();
-        let flag = |name: &str| v.boolean(name).expect("defaulted");
         let word = |name: &str| v.text(name).expect("defaulted");
         let path = |name: &str| -> std::result::Result<PathBuf, ConfigError> {
             let text = word(name);
@@ -358,21 +355,6 @@ impl Config {
         }
         let peer_listen = listener("RACER_PEER_LISTEN", MANAGED_PEER_PORT, "0.0.0.0:7443")?;
         let mut config = Self {
-            prefetch: crate::prefetch::Config {
-                max_body_bytes: u("RACER_PREFETCH_MAX_BODY_BYTES"),
-                max_refs: u("RACER_PREFETCH_MAX_REFS"),
-                max_tickets: u("RACER_PREFETCH_MAX_TICKETS"),
-                max_ttl_secs: u("RACER_PREFETCH_MAX_TTL_SECS"),
-                ticket_retention_secs: u("RACER_PREFETCH_TICKET_RETENTION_SECS"),
-                max_wait_secs: u("RACER_PREFETCH_MAX_WAIT_SECS"),
-                default_pending_bytes: u("RACER_PREFETCH_DEFAULT_PENDING_BYTES"),
-                max_pending_bytes: u("RACER_PREFETCH_MAX_PENDING_BYTES"),
-                node_pending_bytes: u("RACER_PREFETCH_NODE_PENDING_BYTES"),
-                concurrent_fills: u("RACER_PREFETCH_CONCURRENT_FILLS"),
-                origin_bytes_per_sec: u("RACER_PREFETCH_ORIGIN_BYTES_PER_SEC"),
-                max_attempts: u("RACER_PREFETCH_MAX_ATTEMPTS"),
-            },
-            send_tag_pair: None,
             replica_selection: crate::read::candidates::ReplicaSelection::Spread,
             peer_admission: crate::peer::Config {
                 total: 4096,
@@ -403,7 +385,6 @@ impl Config {
             enable_gpu,
             peer_tcp_nodelay: true,
             memory_pressure: true,
-            pprof_enabled: flag("RACER_PPROF_ENABLED"),
             control_endpoint,
             managed_control: None,
             enrollment_directory: None,
@@ -498,8 +479,8 @@ impl Config {
                         "crypto helpers must not outnumber I/O workers",
                     );
                 }
-                // The job thread, Azure token refresher, and with RDMA on the
-                // RDMA owner, take threads of the cap.
+                // The job, Azure token, and diagnostics threads, and with RDMA
+                // on the RDMA owner, take threads of the cap.
                 if io
                     .checked_add(helpers)
                     .and_then(|n| n.checked_add(auxiliary_threads(self.enable_rdma)))
@@ -507,22 +488,16 @@ impl Config {
                 {
                     return rule(
                         "io_workers, crypto_helpers, RACER_ENABLE_RDMA, RACER_MAX_THREADS",
-                        "I/O workers plus crypto helpers, the job and Azure token threads, and the RDMA owner thread when RDMA is enabled, must fit the thread cap",
+                        "I/O workers plus crypto helpers, the job, Azure token, and diagnostics threads, and the RDMA owner thread when RDMA is enabled, must fit the thread cap",
                     );
                 }
             }
         }
         // Managed mode withholds one thread for control; the rest must still
-        // hold an I/O worker, a crypto helper, the job and Azure token
-        // threads, and the RDMA owner when enabled. A cap below that floor is
-        // raised in reserve_control_thread, so an old racer-settings value
-        // cannot stop startup.
-        if self.prefetch.default_pending_bytes > self.prefetch.max_pending_bytes {
-            return rule(
-                "RACER_PREFETCH_DEFAULT_PENDING_BYTES, RACER_PREFETCH_MAX_PENDING_BYTES",
-                "the default per-ticket bound must not exceed the maximum",
-            );
-        }
+        // hold an I/O worker, a crypto helper, the job, Azure token, and
+        // diagnostics threads, and the RDMA owner when enabled. A cap below
+        // that floor is raised in reserve_control_thread, so an old
+        // racer-settings value cannot stop startup.
         if self.peer_admission.per_peer > self.peer_admission.total {
             return rule(
                 "peer_admission.per_peer, peer_admission.total",
@@ -534,7 +509,6 @@ impl Config {
         let backstop = |result: Result<()>, names: &str| {
             result.map_err(|_| ConfigError::new(names, "rejected by its subsystem"))
         };
-        backstop(self.prefetch.validate(), "RACER_PREFETCH_*")?;
         backstop(self.peer_admission.validate(), "peer admission")?;
         if self.node.0 != UNRESOLVED_NODE_ID && !valid_uuid(&self.node.0) {
             return Err(ConfigError::value(
@@ -752,11 +726,11 @@ impl Config {
     /// The control thread is unpinned and mostly blocked on network I/O. With
     /// no explicit cap, worker sizing is already bounded by eligible CPUs, so
     /// nothing is withheld. An explicit cap must leave at least one I/O, one
-    /// crypto, the job and Azure token threads, plus the RDMA owner when RDMA
-    /// is enabled, so managed mode requires a cap of at least five, or six
-    /// with RDMA. A cap below that floor is raised to it with a warning, so a
-    /// setting left by an earlier release cannot stop the dataplane from
-    /// starting.
+    /// crypto, the job, Azure token, and diagnostics threads, plus the RDMA
+    /// owner when RDMA is enabled, so managed mode requires a cap of at least
+    /// six, or seven with RDMA. A cap below that floor is raised to it with a
+    /// warning, so a setting left by an earlier release cannot stop the
+    /// dataplane from starting.
     pub fn reserve_control_thread(&mut self) -> Result<()> {
         if !self.managed() {
             return Err(Error::InvalidConfiguration);
@@ -773,7 +747,8 @@ impl Config {
             self.max_threads = minimum;
         }
         let reserved = self.max_threads - 1;
-        // An exact worker pair must still fit beside the control thread.
+        // An exact worker pair must still fit beside the control and
+        // diagnostics threads.
         if let (Some(io), Some(helpers)) = (self.io_workers, self.crypto_helpers)
             && io
                 .checked_add(helpers)
@@ -1155,7 +1130,6 @@ mod tests {
         let config = parse(&[]).unwrap();
         let limits = Limits::default();
         assert_eq!(config.limits, limits);
-        assert_eq!(config.prefetch, crate::prefetch::Config::default());
         assert_eq!(config.origin, OriginSettings::default());
     }
 
@@ -1294,7 +1268,6 @@ mod tests {
                 "RACER_CONTROL_SEATS",
                 "RACER_NVIDIA",
                 "RACER_LOG",
-                "RACER_PPROF_ENABLED",
             ]
         );
         assert_eq!(
@@ -1432,10 +1405,10 @@ mod tests {
             config.validate().is_ok()
         };
         for (io, helpers, cap, valid) in [
-            ("20", "10", "32", true),
-            ("20", "10", "31", false),
-            ("20", "20", "42", true),
-            ("20", "20", "41", false),
+            ("20", "10", "33", true),
+            ("20", "10", "32", false),
+            ("20", "20", "43", true),
+            ("20", "20", "42", false),
             ("0", "1", "40", false),
             ("20", "0", "40", false),
             ("10", "20", "40", false),
@@ -1445,9 +1418,9 @@ mod tests {
         ] {
             assert_eq!(check(io, helpers, cap, "false"), valid, "{io} {helpers}");
         }
-        // The job and Azure token threads take two threads of the cap, and
-        // with RDMA on the owner thread takes another.
-        for (cap, valid) in [("32", false), ("33", true)] {
+        // The job, Azure token, and diagnostics threads take three threads of
+        // the cap, and with RDMA on the owner thread takes another.
+        for (cap, valid) in [("33", false), ("34", true)] {
             assert_eq!(check("20", "10", cap, "true"), valid, "{cap}");
         }
         let mut config = parse(&[]).unwrap();
@@ -1898,34 +1871,34 @@ mod tests {
         let mut unlimited = parse_managed(&[]).unwrap();
         unlimited.reserve_control_thread().unwrap();
         assert_eq!(unlimited.max_threads, DEFAULT_MAX_THREADS);
-        let mut capped = parse_managed(&[("RACER_MAX_THREADS", "5")]).unwrap();
+        let mut capped = parse_managed(&[("RACER_MAX_THREADS", "6")]).unwrap();
         capped.reserve_control_thread().unwrap();
-        assert_eq!(capped.max_threads, 4);
+        assert_eq!(capped.max_threads, 5);
         // A cap below the managed floor is raised to it, not rejected. The
         // exact pair only fits after the raise, which proves the clamp.
-        let mut raised = parse_managed(&[("RACER_MAX_THREADS", "4")]).unwrap();
+        let mut raised = parse_managed(&[("RACER_MAX_THREADS", "5")]).unwrap();
         raised.io_workers = Some(1);
         raised.crypto_helpers = Some(1);
         raised.reserve_control_thread().unwrap();
-        assert_eq!(raised.max_threads, 4);
+        assert_eq!(raised.max_threads, 5);
         // An exact pair that no longer fits after reservation is rejected unchanged.
-        let mut exact = parse_managed(&[("RACER_MAX_THREADS", "6")]).unwrap();
+        let mut exact = parse_managed(&[("RACER_MAX_THREADS", "7")]).unwrap();
         exact.io_workers = Some(2);
         exact.crypto_helpers = Some(2);
         assert!(exact.reserve_control_thread().is_err());
-        assert_eq!(exact.max_threads, 6);
+        assert_eq!(exact.max_threads, 7);
         // The RDMA owner also needs its thread beside the control thread.
-        let mut rdma =
-            parse_managed(&[("RACER_MAX_THREADS", "7"), ("RACER_ENABLE_RDMA", "true")]).unwrap();
-        rdma.io_workers = Some(2);
-        rdma.crypto_helpers = Some(2);
-        assert!(rdma.reserve_control_thread().is_err());
         let mut rdma =
             parse_managed(&[("RACER_MAX_THREADS", "8"), ("RACER_ENABLE_RDMA", "true")]).unwrap();
         rdma.io_workers = Some(2);
         rdma.crypto_helpers = Some(2);
+        assert!(rdma.reserve_control_thread().is_err());
+        let mut rdma =
+            parse_managed(&[("RACER_MAX_THREADS", "9"), ("RACER_ENABLE_RDMA", "true")]).unwrap();
+        rdma.io_workers = Some(2);
+        rdma.crypto_helpers = Some(2);
         rdma.reserve_control_thread().unwrap();
-        assert_eq!(rdma.max_threads, 7);
+        assert_eq!(rdma.max_threads, 8);
         assert!(parse(&[]).unwrap().reserve_control_thread().is_err());
     }
 
@@ -1975,28 +1948,28 @@ mod tests {
     }
 
     /// The RDMA owner needs a thread beside I/O, crypto, the job thread, the
-    /// Azure token refresher, and managed control, so a lower cap is raised
-    /// to six.
+    /// Azure token refresher, diagnostics, and managed control, so a lower
+    /// cap is raised to seven.
     #[test]
-    fn managed_rdma_needs_six_threads() {
+    fn managed_rdma_needs_seven_threads() {
         let mut rdma =
-            parse_managed(&[("RACER_MAX_THREADS", "5"), ("RACER_ENABLE_RDMA", "true")]).unwrap();
+            parse_managed(&[("RACER_MAX_THREADS", "6"), ("RACER_ENABLE_RDMA", "true")]).unwrap();
         rdma.io_workers = Some(1);
         rdma.crypto_helpers = Some(1);
         rdma.reserve_control_thread().unwrap();
-        assert_eq!(rdma.max_threads, 5);
+        assert_eq!(rdma.max_threads, 6);
         let mut rdma =
-            parse_managed(&[("RACER_MAX_THREADS", "6"), ("RACER_ENABLE_RDMA", "true")]).unwrap();
+            parse_managed(&[("RACER_MAX_THREADS", "7"), ("RACER_ENABLE_RDMA", "true")]).unwrap();
         rdma.reserve_control_thread().unwrap();
-        assert_eq!(rdma.max_threads, 5);
+        assert_eq!(rdma.max_threads, 6);
         let mut plain =
-            parse_managed(&[("RACER_MAX_THREADS", "5"), ("RACER_ENABLE_RDMA", "false")]).unwrap();
+            parse_managed(&[("RACER_MAX_THREADS", "6"), ("RACER_ENABLE_RDMA", "false")]).unwrap();
         plain.reserve_control_thread().unwrap();
-        assert_eq!(plain.max_threads, 4);
+        assert_eq!(plain.max_threads, 5);
     }
 
     #[test]
-    fn thread_cap_funds_the_job_and_azure_token_threads() {
+    fn thread_cap_funds_the_auxiliary_threads() {
         let mut config = parse(&[]).unwrap();
         config.io_workers = Some(1);
         config.crypto_helpers = Some(1);
@@ -2015,96 +1988,46 @@ mod tests {
         Config::from_map(&values)
     }
     #[test]
-    fn prefetch_defaults_and_bounds() {
-        let prefetch = parse(&[]).unwrap().prefetch;
-        assert_eq!(prefetch, crate::prefetch::Config::default());
+    fn prefetch_settings_are_retired_and_constants() {
+        for name in [
+            "RACER_PREFETCH_MAX_BODY_BYTES",
+            "RACER_PREFETCH_MAX_REFS",
+            "RACER_PREFETCH_MAX_TICKETS",
+            "RACER_PREFETCH_MAX_TTL_SECS",
+            "RACER_PREFETCH_TICKET_RETENTION_SECS",
+            "RACER_PREFETCH_MAX_WAIT_SECS",
+            "RACER_PREFETCH_DEFAULT_PENDING_BYTES",
+            "RACER_PREFETCH_MAX_PENDING_BYTES",
+            "RACER_PREFETCH_NODE_PENDING_BYTES",
+            "RACER_PREFETCH_CONCURRENT_FILLS",
+            "RACER_PREFETCH_ORIGIN_BYTES_PER_SEC",
+            "RACER_PREFETCH_MAX_ATTEMPTS",
+        ] {
+            assert!(RETIRED.contains(&name), "{name}");
+            assert!(parse(&[(name, "1")]).is_ok(), "{name}");
+        }
+        let prefetch = crate::prefetch::Config::default();
         assert_eq!(prefetch.max_body_bytes, 4194304);
         assert_eq!(prefetch.max_refs, 16384);
         assert_eq!(prefetch.max_tickets, 1024);
         assert_eq!(prefetch.max_ttl_secs, 3600);
         assert_eq!(prefetch.ticket_retention_secs, 300);
-        assert_eq!(prefetch.max_wait_secs, 60);
         assert_eq!(prefetch.default_pending_bytes, 1 << 30);
         assert_eq!(prefetch.max_pending_bytes, 16 << 30);
         assert_eq!(prefetch.node_pending_bytes, 64 << 30);
         assert_eq!(prefetch.concurrent_fills, 16);
-        assert_eq!(prefetch.origin_bytes_per_sec, 0);
         assert_eq!(prefetch.max_attempts, 5);
-        // Inclusive bounds are accepted.
-        for (name, value) in [
-            ("RACER_PREFETCH_MAX_BODY_BYTES", "4096"),
-            ("RACER_PREFETCH_MAX_BODY_BYTES", "67108864"),
-            ("RACER_PREFETCH_MAX_REFS", "1"),
-            ("RACER_PREFETCH_MAX_REFS", "1048576"),
-            ("RACER_PREFETCH_MAX_TICKETS", "65536"),
-            ("RACER_PREFETCH_MAX_TTL_SECS", "86400"),
-            ("RACER_PREFETCH_TICKET_RETENTION_SECS", "0"),
-            ("RACER_PREFETCH_MAX_WAIT_SECS", "600"),
-            ("RACER_PREFETCH_DEFAULT_PENDING_BYTES", "16777216"),
-            ("RACER_PREFETCH_MAX_PENDING_BYTES", "1125899906842624"),
-            ("RACER_PREFETCH_NODE_PENDING_BYTES", "4503599627370496"),
-            ("RACER_PREFETCH_CONCURRENT_FILLS", "1024"),
-            ("RACER_PREFETCH_ORIGIN_BYTES_PER_SEC", "1099511627776"),
-            ("RACER_PREFETCH_MAX_ATTEMPTS", "32"),
-        ] {
-            assert!(parse(&[(name, value)]).is_ok(), "{name}={value}");
-        }
-        for (name, value) in [
-            ("RACER_PREFETCH_MAX_BODY_BYTES", "4095"),
-            ("RACER_PREFETCH_MAX_BODY_BYTES", "67108865"),
-            ("RACER_PREFETCH_MAX_REFS", "0"),
-            ("RACER_PREFETCH_MAX_REFS", "1048577"),
-            ("RACER_PREFETCH_MAX_TICKETS", "0"),
-            ("RACER_PREFETCH_MAX_TICKETS", "65537"),
-            ("RACER_PREFETCH_MAX_TTL_SECS", "0"),
-            ("RACER_PREFETCH_MAX_TTL_SECS", "86401"),
-            ("RACER_PREFETCH_TICKET_RETENTION_SECS", "86401"),
-            ("RACER_PREFETCH_MAX_WAIT_SECS", "0"),
-            ("RACER_PREFETCH_MAX_WAIT_SECS", "601"),
-            ("RACER_PREFETCH_DEFAULT_PENDING_BYTES", "16777215"),
-            ("RACER_PREFETCH_MAX_PENDING_BYTES", "16777215"),
-            ("RACER_PREFETCH_MAX_PENDING_BYTES", "1125899906842625"),
-            ("RACER_PREFETCH_NODE_PENDING_BYTES", "16777215"),
-            ("RACER_PREFETCH_NODE_PENDING_BYTES", "4503599627370497"),
-            ("RACER_PREFETCH_CONCURRENT_FILLS", "0"),
-            ("RACER_PREFETCH_CONCURRENT_FILLS", "1025"),
-            ("RACER_PREFETCH_ORIGIN_BYTES_PER_SEC", "1099511627777"),
-            ("RACER_PREFETCH_MAX_ATTEMPTS", "0"),
-            ("RACER_PREFETCH_MAX_ATTEMPTS", "33"),
-        ] {
-            assert!(parse(&[(name, value)]).is_err(), "{name}={value}");
-        }
-        // The default per-ticket bound may not exceed the per-ticket cap.
-        assert!(
-            parse(&[
-                ("RACER_PREFETCH_MAX_PENDING_BYTES", "33554432"),
-                ("RACER_PREFETCH_DEFAULT_PENDING_BYTES", "67108864"),
-            ])
-            .is_err()
-        );
-        let prefetch = parse(&[
-            ("RACER_PREFETCH_MAX_PENDING_BYTES", "33554432"),
-            ("RACER_PREFETCH_DEFAULT_PENDING_BYTES", "16777216"),
-        ])
-        .unwrap()
-        .prefetch;
-        assert_eq!(prefetch.max_pending_bytes, 33554432);
     }
 
     #[test]
     fn send_tag_pair_is_retired() {
-        assert!(parse(&[]).unwrap().send_tag_pair.is_none());
+        assert!(RETIRED.contains(&"RACER_SEND_TAG_PAIR"));
         for value in [
             "8816d91d-e896-49bf-ba8a-da97ede93818,11111111-1111-4111-8111-111111111111",
             "",
             "a,b",
         ] {
-            assert!(
-                parse(&[("RACER_SEND_TAG_PAIR", value)])
-                    .unwrap()
-                    .send_tag_pair
-                    .is_none()
-            );
+            assert!(parse(&[("RACER_SEND_TAG_PAIR", value)]).is_ok());
         }
     }
 
@@ -2183,7 +2106,7 @@ mod tests {
         assert_eq!(config.limits.connections_per_neighbor.get(), 8);
         config.validate().unwrap();
         crate::app::Application::assemble(config).unwrap();
-        assert!(parse(&[("RACER_ENABLE_RDMA", "true"), ("RACER_MAX_THREADS", "7")]).is_ok());
+        assert!(parse(&[("RACER_ENABLE_RDMA", "true"), ("RACER_MAX_THREADS", "8")]).is_ok());
     }
 
     #[test]
@@ -2252,38 +2175,10 @@ mod tests {
         }
     }
 
-    fn exact_boolean(name: &str, field: fn(&Config) -> bool) {
-        exact_boolean_default(name, field, false);
-    }
-
-    fn exact_boolean_default(name: &str, field: fn(&Config) -> bool, default: bool) {
-        assert_eq!(field(&parse(&[]).unwrap()), default);
-        for (value, expected) in [("true", true), ("false", false)] {
-            assert_eq!(field(&parse(&[(name, value)]).unwrap()), expected);
-        }
-        for value in [
-            "", "1", "0", "TRUE", "False", "auto", " true", "true ", "true\n",
-        ] {
-            assert_eq!(parse(&[(name, value)]).err().unwrap().name, name);
-        }
-        assert!(
-            Config::from_lookup(|key| {
-                if key == name {
-                    Err(Error::InvalidConfiguration)
-                } else {
-                    Ok(match key {
-                        "RACER_CLUSTER_ID" => Some("00000000-0000-4000-8000-000000000001".into()),
-                        "RACER_CONTROL_ENDPOINT" => Some("https://control.example:7443".into()),
-                        _ => None,
-                    })
-                }
-            })
-            .is_err()
-        );
-    }
     #[test]
-    fn pprof_requires_exact_boolean_and_defaults_off() {
-        exact_boolean("RACER_PPROF_ENABLED", |c| c.pprof_enabled);
+    fn pprof_is_retired() {
+        assert!(RETIRED.contains(&"RACER_PPROF_ENABLED"));
+        assert!(parse(&[("RACER_PPROF_ENABLED", "true")]).is_ok());
     }
 
     #[test]

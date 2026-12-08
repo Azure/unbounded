@@ -16,8 +16,8 @@ The table puts every variable in one of three tiers:
 
 - **Settings**, which administrators set in `racer-settings`:
   `RACER_MAX_THREADS`, `RACER_DISK_PERCENT`, `RACER_ENABLE_RDMA`,
-  `RACER_ENABLE_GPU`, `RACER_CONTROL_SEATS`, `RACER_NVIDIA` (read only by the
-  operator), and `RACER_PPROF_ENABLED`. Everything else is sized or detected on
+  `RACER_ENABLE_GPU`, `RACER_CONTROL_SEATS`, and `RACER_NVIDIA` (read only by
+  the operator). Everything else is sized or detected on
   each node; `/debug/config` on the diagnostics listener shows the result.
 - **Wiring**, which the operator and kubelet set on the Pod: `RACER_NAMESPACE`,
   `RACER_POD_NAME`, `RACER_POD_UID`, `RACER_NODE_NAME`, `RACER_POD_IP`, and

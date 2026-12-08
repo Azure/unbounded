@@ -442,9 +442,10 @@ fn automatic_and_capped_plans_preserve_shared_and_explicit_paired_crypto() {
         quota: None,
         nics: vec![],
     };
-    // The shared job and Azure token threads take two threads of each cap.
+    // The shared job, Azure token, and diagnostics threads take three threads
+    // of each cap.
     let auxiliary = racer::config::AUXILIARY_THREADS;
-    for (cap, io, crypto) in [(usize::MAX, 8, 4), (10, 5, 3), (4, 1, 1)] {
+    for (cap, io, crypto) in [(usize::MAX, 8, 4), (11, 5, 3), (5, 1, 1)] {
         config.max_threads = cap;
         let plan = AffinityPlan::from_topology(&config, topology.clone(), &[]).unwrap();
         let owned = owned_plan(&plan);
@@ -454,8 +455,6 @@ fn automatic_and_capped_plans_preserve_shared_and_explicit_paired_crypto() {
         assert!(io + crypto < owned.max_threads);
         assert_eq!(owned.crypto_groups(), plan.crypto_groups());
     }
-    config.max_threads = 2;
-    assert!(AffinityPlan::from_topology(&config, topology.clone(), &[]).is_err());
     config.max_threads = 3;
     assert!(AffinityPlan::from_topology(&config, topology.clone(), &[]).is_err());
     config.max_threads = 4;

@@ -32,7 +32,6 @@ pub mod origin;
 pub mod peer;
 pub mod prefetch;
 pub mod priority;
-pub mod profiling;
 pub mod rdma;
 pub mod read;
 pub mod remote;

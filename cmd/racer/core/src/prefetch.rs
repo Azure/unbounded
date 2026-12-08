@@ -2,8 +2,8 @@
 //! result records, the owner fill budget, and retry backoff.
 //!
 //! The owner budget is the prefetch admission class: it bounds concurrent
-//! prefetch fills and, optionally, origin bytes per second. A demand read that
-//! joins a prefetch flight promotes it, which returns its slot and tokens.
+//! prefetch fills. A demand read that joins a prefetch flight promotes it,
+//! which returns its slot.
 
 use std::collections::{BTreeSet, HashMap};
 use std::hash::Hash;
@@ -175,9 +175,6 @@ pub fn backoff(attempt: u32, unit: f64, retry_after: Option<Duration>) -> Durati
     }
 }
 
-/// Longest throttle deferral the owner reports.
-const MAX_THROTTLE_WAIT: Duration = Duration::from_secs(3600);
-
 /// Backstop lifetime of an owner fill's slot. A fill that neither finishes nor is promoted
 /// within it (its holder leaked) gives the slot back on the next admission.
 pub const OWNER_LEASE_TTL: Duration = Duration::from_secs(300);
@@ -194,9 +191,6 @@ pub const OWNER_LEASE_TTL: Duration = Duration::from_secs(300);
 #[derive(Debug)]
 pub struct OwnerBudget<K> {
     concurrent: usize,
-    rate: u64,
-    tokens: f64,
-    refilled: Option<Instant>,
     ttl: Duration,
     generation: u64,
     next_lease: u64,
@@ -207,7 +201,6 @@ pub struct OwnerBudget<K> {
 
 #[derive(Debug)]
 struct OwnerEntry {
-    bytes: u64,
     /// Ids of the live leases referencing this fill.
     holders: BTreeSet<u64>,
     generation: u64,
@@ -234,21 +227,12 @@ impl OwnerLease {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Deferral {
     Concurrency,
-    Throttle,
 }
 
 impl<K: Eq + Hash + Clone> OwnerBudget<K> {
-    /// `rate` is origin bytes per second; zero disables the token bucket. The
-    /// bucket holds at most one second of tokens. A fill is admitted once the
-    /// bucket holds `min(bytes, rate)` tokens and is charged its full size, so
-    /// a page larger than one second's allowance leaves the bucket in debt and
-    /// delays later fills until the debt is repaid.
-    pub fn new(concurrent: usize, rate: u64) -> Self {
+    pub fn new(concurrent: usize, _rate: u64) -> Self {
         Self {
             concurrent: concurrent.max(1),
-            rate,
-            tokens: rate as f64,
-            refilled: None,
             ttl: OWNER_LEASE_TTL,
             generation: 0,
             next_lease: 0,
@@ -257,15 +241,11 @@ impl<K: Eq + Hash + Clone> OwnerBudget<K> {
         }
     }
 
-    /// Change the slot count and rate in place. Live leases keep their entries
-    /// and lease numbering continues, so a lease admitted before the change
-    /// can never match, and release, one admitted after it. The bucket starts
-    /// full at the new rate, as in [`Self::new`].
-    pub fn set_limits(&mut self, concurrent: usize, rate: u64) {
+    /// Change the slot count in place. Live leases keep their entries and
+    /// lease numbering continues, so a lease admitted before the change can
+    /// never match, and release, one admitted after it.
+    pub fn set_limits(&mut self, concurrent: usize, _rate: u64) {
         self.concurrent = concurrent.max(1);
-        self.rate = rate;
-        self.tokens = rate as f64;
-        self.refilled = None;
     }
 
     /// Replace the backstop lease lifetime ([`OWNER_LEASE_TTL`]).
@@ -277,17 +257,6 @@ impl<K: Eq + Hash + Clone> OwnerBudget<K> {
     /// Fills holding a slot.
     pub fn active(&self) -> usize {
         self.slots
-    }
-
-    fn refill(&mut self, now: Instant) {
-        if self.rate == 0 {
-            return;
-        }
-        if let Some(last) = self.refilled {
-            let elapsed = now.saturating_duration_since(last).as_secs_f64();
-            self.tokens = (self.tokens + elapsed * self.rate as f64).min(self.rate as f64);
-        }
-        self.refilled = Some(now);
     }
 
     /// Drop entries whose lease expired by `now`, releasing their slots (their tokens stay
@@ -330,30 +299,13 @@ impl<K: Eq + Hash + Clone> OwnerBudget<K> {
         if self.slots >= self.concurrent {
             return Err((Deferral::Concurrency, Duration::from_millis(100)));
         }
-        self.refill(now);
-        if self.rate != 0 {
-            let need = bytes.min(self.rate) as f64;
-            if self.tokens < need {
-                let wait = (need - self.tokens) / self.rate as f64;
-                return Err((
-                    Deferral::Throttle,
-                    // Debt from a huge page can imply an unrepresentable
-                    // wait; cap it so callers can add it to an `Instant`.
-                    Duration::try_from_secs_f64(wait)
-                        .unwrap_or(MAX_THROTTLE_WAIT)
-                        .clamp(Duration::from_millis(1), MAX_THROTTLE_WAIT),
-                ));
-            }
-            // Charge the whole page; the balance may go negative (debt).
-            self.tokens -= bytes as f64;
-        }
+        let _ = bytes;
         self.generation += 1;
         self.next_lease += 1;
         let generation = self.generation;
         self.active.insert(
             key,
             OwnerEntry {
-                bytes,
                 holders: BTreeSet::from([id]),
                 generation,
                 promoted: false,
@@ -385,18 +337,14 @@ impl<K: Eq + Hash + Clone> OwnerBudget<K> {
         !promoted
     }
 
-    /// A demand read joined `key`'s flight: release its slot and refund its
-    /// tokens. The fill's references stay until they finish. Returns whether
-    /// it was an active prefetch fill.
+    /// A demand read joined `key`'s flight: release its slot. The fill's
+    /// references stay until they finish. Returns whether it was an active
+    /// prefetch fill.
     pub fn promote(&mut self, key: &K) -> bool {
         match self.active.get_mut(key) {
             Some(entry) if !entry.promoted => {
                 entry.promoted = true;
                 self.slots -= 1;
-                if self.rate != 0 {
-                    // Refund exactly what admit charged, capped at a full bucket.
-                    self.tokens = (self.tokens + entry.bytes as f64).min(self.rate as f64);
-                }
                 true
             }
             _ => false,
@@ -598,98 +546,17 @@ mod tests {
     }
 
     #[test]
-    fn owner_budget_token_bucket_throttles_and_refills() {
+    fn owner_budget_ignores_page_size_and_rate() {
         let start = Instant::now();
-        let mut budget = OwnerBudget::new(8, 100);
-        assert!(budget.admit(1, 100, start).is_ok());
-        let (why, wait) = budget.admit(2, 50, start).unwrap_err();
-        assert_eq!(why, Deferral::Throttle);
-        assert!(wait > Duration::from_millis(400) && wait <= Duration::from_millis(500));
-        assert!(
-            budget
-                .admit(2, 50, start + Duration::from_millis(500))
-                .is_ok()
+        let mut budget = OwnerBudget::new(2, 1);
+        assert!(budget.admit(1, u64::MAX, start).is_ok());
+        assert!(budget.admit(2, u64::MAX, start).is_ok());
+        assert_eq!(
+            budget.admit(3, 1, start).unwrap_err().0,
+            Deferral::Concurrency
         );
-        // Promotion refunds the promoted fill's tokens.
-        assert!(budget.promote(&2));
-        assert!(
-            budget
-                .admit(3, 50, start + Duration::from_millis(500))
-                .is_ok()
-        );
-        // Pages larger than one second of tokens wait for a full bucket only.
-        let mut small = OwnerBudget::new(8, 10);
-        assert!(small.admit(1, 1000, start).is_ok());
-    }
-
-    #[test]
-    fn owner_budget_charges_whole_pages_larger_than_the_rate() {
-        const MIB: u64 = 1 << 20;
-        let start = Instant::now();
-        let mut budget = OwnerBudget::new(64, MIB);
-        let page = 16 * MIB;
-        let mut now = start;
-        for key in 0..4u64 {
-            loop {
-                match budget.admit(key, page, now) {
-                    Ok(lease) => {
-                        assert!(budget.finish(&key, lease));
-                        break;
-                    }
-                    Err((why, wait)) => {
-                        assert_eq!(why, Deferral::Throttle);
-                        now += wait;
-                    }
-                }
-            }
-        }
-        // The first page starts at once; each later one waits 16 s of debt.
-        let elapsed = now - start;
-        assert!(
-            elapsed >= Duration::from_secs(48) && elapsed < Duration::from_millis(48_010),
-            "{elapsed:?}"
-        );
-    }
-
-    #[test]
-    fn owner_budget_refunds_whole_pages_without_overflowing() {
-        let start = Instant::now();
-        let mut budget = OwnerBudget::new(8, 10);
-        assert!(budget.admit(1, 1000, start).is_ok());
-        let (_, wait) = budget.admit(2, 1, start).unwrap_err();
-        assert!(wait >= Duration::from_secs(99), "{wait:?}");
-        // Promotion repays the full charge but caps at one second of tokens.
         assert!(budget.promote(&1));
-        assert!(budget.admit(2, 10, start).is_ok());
-        let (_, wait) = budget.admit(3, 1, start).unwrap_err();
-        assert!(wait <= Duration::from_millis(100), "{wait:?}");
-        assert!(!budget.promote(&1), "double promotion refunds nothing");
-    }
-
-    #[test]
-    fn owner_budget_edge_cases() {
-        let start = Instant::now();
-        // Rate 0 turns throttling off, even for huge pages.
-        let mut off = OwnerBudget::new(8, 0);
-        for key in 0..8u64 {
-            assert!(off.admit(key, u64::MAX, start).is_ok());
-        }
-        // A huge page and a huge rate stay finite and refund cleanly.
-        let mut huge = OwnerBudget::new(8, 1 << 40);
-        assert!(huge.admit(1, u64::MAX, start).is_ok());
-        let (_, wait) = huge.admit(2, 1, start).unwrap_err();
-        assert_eq!(wait, MAX_THROTTLE_WAIT);
-        let mut tiny = OwnerBudget::new(8, 1);
-        assert!(tiny.admit(1, u64::MAX, start).is_ok());
-        assert_eq!(tiny.admit(2, 1, start).unwrap_err().1, MAX_THROTTLE_WAIT);
-        assert!(huge.promote(&1));
-        assert!(huge.admit(2, 1 << 40, start).is_ok());
-        // Long idle refills only to one second of tokens.
-        let mut idle = OwnerBudget::new(8, 10);
-        assert!(idle.admit(1, 10, start).is_ok());
-        let later = start + Duration::from_secs(1_000_000);
-        assert!(idle.admit(2, 10, later).is_ok());
-        assert!(idle.admit(3, 1, later).is_err());
+        assert!(budget.admit(3, 1, start).is_ok());
     }
 
     /// A second admission of an active key holds a reference: the first

@@ -97,8 +97,6 @@ pub mod cluster {
         let count = NonZeroUsize::new(16).unwrap();
         let bytes = NonZeroUsize::new(128 * 1024 * 1024).unwrap();
         Config {
-            prefetch: Default::default(),
-            send_tag_pair: None,
             replica_selection: Default::default(),
             peer_admission: Default::default(),
             disk_page_entries: NonZeroUsize::new(65536),
@@ -115,7 +113,6 @@ pub mod cluster {
             allow_smt: false,
             peer_tcp_nodelay: true,
             memory_pressure: true,
-            pprof_enabled: false,
             enable_rdma,
             rdma_page_timeout: Duration::from_secs(5),
             enable_gpu: crate::config::GpuMode::Disabled,
@@ -264,7 +261,6 @@ pub const SCENARIOS: &[&str] = &[
     "shutdown-checkpoint-async-io",
     "completed-peer-dispatches-cancellation",
     "healthy-wide-page-reads",
-    "listeners-survive-queue-pressure",
     "concurrent-wide-layers",
 ];
 
@@ -313,9 +309,6 @@ pub fn run(name: &str, seed: u64, steps: usize) -> std::result::Result<Run, Stri
                 fixed(scenarios::completed_peer_dispatches_do_not_exhaust_worker_cancellation)
             }
             "healthy-wide-page-reads" => fixed(scenarios::healthy_wide_page_reads),
-            "listeners-survive-queue-pressure" => {
-                fixed(scenarios::listeners_survive_repeated_reactor_queue_pressure)
-            }
             "concurrent-wide-layers" => {
                 fixed(scenarios::concurrent_wide_layers_diagnose_receive_pressure_and_recover)
             }
@@ -1060,9 +1053,6 @@ impl Harness {
             .unwrap();
         app.keys
             .install_signing_identity(self.identity(&config, id))
-            .unwrap();
-        app.telemetry
-            .attach_io(runtime.reactor.clone(), runtime.admission.clone())
             .unwrap();
         // The harness supplies accepted control inputs; startup/recovery and every
         // datapath dependency remain the production application implementation.

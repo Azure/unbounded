@@ -50,15 +50,8 @@ pub(crate) struct Settings {
 }
 
 pub struct PeerServer {
-    /// This worker's detached driver queue for diagnostic samples.
-    drivers: std::rc::Rc<crate::drivers::DriverQueue>,
     tcp_nodelay: bool,
     metrics: crate::telemetry::Metrics,
-    send_tag: Option<(
-        crate::telemetry::Pair,
-        crate::telemetry::Samples,
-        Rc<crate::security::PageCrypto>,
-    )>,
     placement: crate::topology::Placement,
     accept: AcceptMode,
     io: Rc<crate::http::HttpIo>,
@@ -146,58 +139,6 @@ impl PeerServer {
     pub(crate) fn with_metrics(mut self, metrics: crate::telemetry::Metrics) -> Self {
         self.metrics = metrics;
         self
-    }
-    pub(crate) fn with_send_tag(
-        mut self,
-        pair: Option<crate::telemetry::Pair>,
-        samples: crate::telemetry::Samples,
-        crypto: Rc<crate::security::PageCrypto>,
-    ) -> Self {
-        self.send_tag = pair.map(|pair| (pair, samples, crypto));
-        self
-    }
-    fn begin_send_sample(
-        &self,
-        connection: &crate::http::ConnectionLease,
-        response: &AuthenticatedResponse,
-        scope: &RequestScope,
-    ) -> Option<crate::telemetry::Ticket> {
-        let (pair, samples, crypto) = self.send_tag.as_ref()?;
-        let ciphertext = match &response.response {
-            PeerResponse::Page { ciphertext, .. } => ciphertext,
-            _ => return None,
-        };
-        ciphertext.provenance?;
-        let receiver = connection.state().session.as_ref()?.peer();
-        let (ticket, sample) =
-            samples.begin(pair, self.signatures.node(), receiver, scope.clock().now())?;
-        let permit = match self.drivers.reserve().map_err(Error::from) {
-            Ok(p) => p,
-            Err(error) => {
-                sample.finish(Some(error));
-                return Some(ticket);
-            }
-        };
-        let deadline = scope
-            .deadline
-            .0
-            .min(scope.clock().now() + Duration::from_secs(2));
-        let diagnostic_scope = match scope.child(scope.request, deadline) {
-            Ok(s) => s,
-            Err(error) => {
-                sample.finish(Some(error));
-                return Some(ticket);
-            }
-        };
-        let crypto = crypto.clone();
-        let ciphertext = ciphertext.clone();
-        permit.submit_detached(Box::pin(async move {
-            crypto
-                .sample_send(ciphertext, &diagnostic_scope, sample)
-                .await;
-            Ok::<_, Error>(())
-        }));
-        Some(ticket)
     }
     #[cfg(test)]
     pub(crate) fn for_test(
@@ -324,13 +265,11 @@ impl PeerServer {
         signatures: Rc<crate::peer::protocol::Signatures>,
         transfers: Rc<super::transport::Transfers>,
         settings: Settings,
-        drivers: std::rc::Rc<crate::drivers::DriverQueue>,
+        _drivers: std::rc::Rc<crate::drivers::DriverQueue>,
     ) -> Self {
         Self {
-            drivers,
             metrics: crate::telemetry::Metrics::default(),
             tcp_nodelay: settings.tcp_nodelay,
-            send_tag: None,
             placement: crate::topology::Placement::new(64),
             accept: settings.accept,
             io,
@@ -622,14 +561,8 @@ impl PeerServer {
         response: &AuthenticatedResponse,
         scope: &RequestScope,
     ) -> crate::error::Result<crate::http::ConnectionLease> {
-        let ticket = self.begin_send_sample(&connection, response, scope);
-        let result = self
-            .send_http_response_inner(connection, response, scope)
-            .await;
-        if let Some(ticket) = &ticket {
-            ticket.finish(result.is_ok());
-        }
-        result
+        self.send_http_response_inner(connection, response, scope)
+            .await
     }
     async fn send_http_response_inner(
         &self,

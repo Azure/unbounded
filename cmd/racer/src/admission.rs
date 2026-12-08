@@ -416,7 +416,7 @@ pub(crate) fn capture_rejection<T>(
     admission: &Quotas,
     operation: impl FnOnce() -> Result<T>,
 ) -> (Result<T>, Option<Detail>) {
-    let (result, rejection) = admission.observe_rejections(operation);
+    let (result, rejection) = admission.retrying(operation);
     let detail = if matches!(result, Err(Error::Overloaded)) {
         rejection.map(|rejection| rejection_detail(rejection, Some(admission.policy().holders())))
     } else {

@@ -16,7 +16,9 @@ use racer_io::deadline::Deadline;
 use racer_io::fs::Buffer;
 use racer_io::fs::prelude::*;
 use racer_io::scoped::ReactorWake;
+#[cfg(test)]
 use racer_io::scoped::SUBMISSION_BYTES;
+#[cfg(test)]
 use racer_io::scoped::SubmissionCapacity;
 use std::ops::Deref;
 use std::rc::Rc;
@@ -478,6 +480,7 @@ impl Reactor {
     pub fn reserve_connection(&self, role: ResourceClass) -> Result<ConnectionReservation> {
         reserve_connection(&self.admission, role)
     }
+    #[cfg(test)]
     pub(crate) fn reserve_submissions(
         &self,
         slots: crate::admission::Charge,

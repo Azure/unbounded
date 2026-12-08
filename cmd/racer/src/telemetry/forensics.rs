@@ -36,22 +36,6 @@ pub(crate) struct AeadFailure {
     pub tag: [u8; 16],
 }
 impl AeadFailure {
-    pub(crate) fn write_fields(&self, out: &mut impl std::fmt::Write) -> std::fmt::Result {
-        write!(out, " ms={} request=", self.unix_millis)?;
-        hex(out, &self.request.0)?;
-        if let Some(peer) = self.peer {
-            write!(out, " acquisition=")?;
-            hex(out, &peer.request.0)?;
-            write!(out, " attempt=")?;
-            hex(out, &peer.attempt.0)?;
-            write!(
-                out,
-                " supplier={}",
-                std::str::from_utf8(&peer.supplier).unwrap_or("unknown")
-            )?;
-        }
-        self.write_fingerprint(out)
-    }
     fn write_fingerprint(&self, out: &mut impl std::fmt::Write) -> std::fmt::Result {
         write!(out, " page=")?;
         hex(out, &self.page)?;
@@ -371,10 +355,6 @@ impl Failure {
     }
     pub fn detail(mut self, detail: Detail) -> Self {
         self.detail = detail;
-        self
-    }
-    pub(crate) fn at(mut self, unix_millis: u64) -> Self {
-        self.unix_millis = unix_millis;
         self
     }
 }
@@ -1065,10 +1045,10 @@ impl Observer {
         let Some((failures, _)) = &self.0 else {
             return;
         };
-        let failure = Failure::new(Stage::Admission, Error::Overloaded)
+        let mut failure = Failure::new(Stage::Admission, Error::Overloaded)
             .request(scope)
-            .detail(detail.unwrap_or_default())
-            .at(failures.unix_millis());
+            .detail(detail.unwrap_or_default());
+        failure.unix_millis = failures.unix_millis();
         self.debug(format_args!(
             "{}",
             AdmissionFinalLine {
@@ -1077,6 +1057,7 @@ impl Observer {
                 page,
             }
         ));
+        self.record(failure);
     }
     pub fn result<T>(&self, stage: Stage, scope: &RequestScope, result: Result<T>) -> Result<T> {
         if let Err(error) = &result {
