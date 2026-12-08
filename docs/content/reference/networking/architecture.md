@@ -255,6 +255,11 @@ receiveInterval)`, which is 45s with the default multiplier of 3. On failure,
 route metrics are increased to deprioritize unhealthy paths. On recovery,
 metrics are restored.
 
+Site nodes take the settings for their gateway sessions from the
+`SiteGatewayPoolAssignment`, not from the `GatewayPool`. See
+[Gateway Failover Time]({{< relref "reference/networking/configuration#gateway-failover-time" >}})
+for tuning guidance.
+
 ### Status Aggregation
 
 Node agents push status to the controller every 10 seconds (gzip JSON, Bearer
