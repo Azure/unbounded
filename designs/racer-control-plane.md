@@ -116,22 +116,19 @@ I/O on API requests. API operations, TLS handshakes, request bodies, active
 connections, long polls, and shutdown all need bounds.
 
 The control wire is at schema version 3 (`SCHEMA_VERSION`; version 3 dropped
-the enrollment block device selector; older versions are rejected) and delta
-version 2. The keyring bundle is at schema version 4 and the state record at
-version 2; earlier versions, which carried per-seat issuer roots, are rejected.
-Publications carry per-cache node pools, which
+the enrollment block device selector and the publication page size; older
+versions are rejected) and delta version 3. The keyring bundle is at schema
+version 4 and the state record at version 2; earlier versions, which carried
+per-seat issuer roots, are rejected. Publications carry per-cache node pools,
+which
 the primary computes from each ClusterCache's `spec.nodeSelector` and member
 Node labels; see `racer-mesh-v2.md`. The canonical membership bytes, and so the
 membership version, cover members and pools.
 
-Publications and deltas also carry `page_bytes`, the cluster-wide logical page
-size. Schema version 2 was changed in place to require it: a document
-without `page_bytes` is rejected, so nodes and authorities must run matching
-builds. The size is fixed at cluster creation. The primary that makes the first
-publication takes it from its `RACER_PAGE_BYTES` and records it in the state
-record; later primaries publish the recorded size and only warn when their own
-setting differs. A node adopts the size of the first publication it accepts and
-rejects any publication that changes it, at preparation and again at commit.
+Schema version 3 removed `page_bytes` from publications and deltas: pages are
+always 16 MiB, so the page size is part of the protocol rather than the
+cluster's configuration. State records written by earlier releases may still
+record `page_bytes`; the primary drops it on its next write.
 
 Page key retention (`RACER_RETAINED_PAGE_KEYS`) is likewise read by whichever
 primary runs, but decrypt keys are pruned only when a rotation activates new

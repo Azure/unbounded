@@ -50,9 +50,10 @@ another fetch.
   for S3. vLLM and
   containerd have their own integrations.
 - **Encrypted and verified data.** Pages are encrypted and authenticated with
-  a per-cache key between nodes and on disk. Nodes sign their requests. The
-  SDK holds back the last byte of each range until Racer confirms the whole
-  range arrived intact. Data streams to the app as it arrives, so an app
+  a per-cache key between nodes and on disk. Nodes sign their requests. Racer
+  sends the app only bytes it has authenticated, and states the length of the
+  range first, so a cut-off read always ends in an error. Data streams to the
+  app as it arrives, so an app
   that needs all-or-nothing input should wait for the read to complete
   before using it. Racer rejects a corrupt or tampered cached page and
   fetches a good copy from another node or the origin, so an app never
@@ -247,8 +248,8 @@ The read path is:
 4. If no owner has the page, an owner calls its local origin, encrypts the
    page, and makes it available to readers. A cache in passthrough-local mode
    instead lets any node call its own origin directly.
-5. The page streams back to the app. The SDK holds back the last byte until
-   Racer confirms the whole range arrived intact.
+5. The page streams back to the app as a plain HTTP body of known length,
+   after Racer has authenticated it.
 
 If many readers on one node want the same page at the same time, the dataplane
 combines their requests into one shared page flight. One caller drives it. If

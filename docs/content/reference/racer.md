@@ -492,6 +492,61 @@ checkpoint remains.
 Racer does not scan payloads to rebuild the index or migrate cached data. Preserve
 cluster and node identity state; it is separate from disposable cache checkpoints.
 
+### Client protocol
+
+Applications talk to the dataplane over HTTP/1.1 on the cache's client socket.
+Every request carries `Host: racer` and names the object by its 64-character
+lowercase hex key. `Racer-Metadata` and `Authorization` are passed to the
+origin byte for byte.
+
+Metadata:
+
+```
+HEAD /v1/objects/<key> HTTP/1.1
+Host: racer
+If-Match: "<etag>"                  optional
+```
+
+A success is `200` with `Content-Length` set to the object length, `ETag`,
+`Racer-Expires-At` (Unix milliseconds), and `Racer-Content-Type` when the
+origin reported one. There is no body.
+
+Reading an object:
+
+```
+GET /v1/objects/<key> HTTP/1.1
+Host: racer
+Range: bytes=<first>-<last>         optional; also bytes=<first>- and bytes=-<n>
+If-Match: "<etag>"                  optional
+Racer-Read-Ahead: <pages>           optional, 1 to 64, default 2
+```
+
+- Without `Range` a success is `200` and the body is the whole object. With
+  `Range` it is `206` with `Content-Range: bytes <first>-<last>/<length>`, and
+  the body is that range. Either way `Content-Length` is the exact body length,
+  and the response carries `ETag`, `Racer-Expires-At`, the optional
+  `Racer-Content-Type`, `Content-Type: application/octet-stream` and
+  `Connection: close`.
+- The body is the raw plaintext. The dataplane authenticates every page before
+  it sends any byte of it, and if the read fails after the response head, it
+  closes the connection before `Content-Length` bytes were sent. A body shorter
+  than `Content-Length` is therefore always a failed read, never a complete
+  one.
+- `Racer-Read-Ahead` bounds how many 16 MiB pages the dataplane holds for the
+  read ahead of the socket, including the one being sent. Each page is released
+  once the socket accepted all of it. The client sends nothing after the
+  request head.
+- `POST` on this path is `405` with `Allow: GET, HEAD, POST`; `POST` is only
+  used for host reads and GPU reads.
+
+Errors have an empty body (`Content-Length: 0`): `400` for a malformed request,
+`401` and `403` from the origin, `404`, `405`, `412` when the `If-Match` version
+is not available, `416` with `Content-Range: bytes */<length>`, `431` for an
+oversized head, `502` for a bad origin answer and `503` when the dataplane or
+origin is unavailable.
+
+Pages are always 16 MiB; only the last page of an object may be shorter.
+
 ### Range reads
 
 The dataplane always sends a read's pages to the client in order, but fetches
@@ -509,9 +564,8 @@ them in any order:
   own live scope and budget retries. There is no leader election or handover,
   and a finished flight is not kept for late joiners.
 
-The window is four pages, also limited by the client's
-unreleased credits. Clients cannot choose the order. The `Racer-Ordered` request
-header is no longer used and is ignored.
+The window is `RACER_RANGE_WINDOW_PAGES` pages (four by default), also
+limited by the read's `Racer-Read-Ahead`. Clients cannot choose the order.
 
 `RACER_PAGE_HEDGE_DELAY_MS`, `RACER_PAGE_HEDGE_SLOTS`, and
 `RACER_PAGE_HEDGE_BYTES` are retired and ignored.
@@ -539,10 +593,15 @@ Racer-Destination-Length: <length>
 - The dataplane answers 400 if there is no descriptor, more than one, a
   descriptor on any other request, a file that is not regular, or a length
   smaller than the range. Range and version errors keep their usual statuses.
-- A success has `Racer-Delivery: host`. The body uses the normal frames, but
-  page frames carry no data: a page frame means that page is already in the
-  file. The last frame is the usual completion frame. The client sends no
-  credits.
+- A success is `200` with `Racer-Delivery: host`, `Racer-Object-Length`,
+  `Racer-Range-Start` and `Racer-Range-End` (exclusive). The body is a series
+  of 21-byte frames, `Content-Length` being `21 * (pages + 1)`. Each frame is
+  a kind byte, then a big-endian 8-byte page number, 8-byte object offset and
+  4-byte length. A page frame (kind 1) means that slice of the range is
+  already in the file; page frames come in page order. The read ends with a
+  completion frame (kind 2) carrying the page count and the byte count, with
+  length 0. `Racer-Read-Ahead` is ignored; the dataplane paces direct reads
+  itself.
 - If the read fails partway, the connection closes without the completion frame
   and the file may hold partial data.
 - If the file is a `memfd` created with `MFD_ALLOW_SEALING`, carries the
