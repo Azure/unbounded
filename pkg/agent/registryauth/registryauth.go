@@ -64,6 +64,9 @@ const (
 	// cannot hold Options.Lock, and with it the host agent's lifecycle work,
 	// indefinitely. It allows the provider download its own 10-minute timeout.
 	registryAuthPassTimeout = 15 * time.Minute
+	// kubeletSettle is how long a restarted kubelet must keep running to count
+	// as healthy. A kubelet that rejects its configuration exits within it.
+	kubeletSettle = 10 * time.Second
 )
 
 var policyKey = types.NamespacedName{Namespace: authpolicy.PolicyNamespace, Name: authpolicy.PolicyConfigMapName}
@@ -85,16 +88,16 @@ type Executor interface {
 	Exec(ctx context.Context, r isolation.SlotRef, cmd isolation.ExecSpec) (isolation.ExecResult, error)
 }
 
-// ExecutorFactory builds a mode's executor bound to one agent configuration.
-type ExecutorFactory func(log *slog.Logger, cfg *config.AgentConfig) Executor
+// executorFactory builds a mode's executor bound to one agent configuration.
+type executorFactory func(log *slog.Logger, cfg *config.AgentConfig) Executor
 
-// Executors holds the executor factory of every isolation mode the host agent
-// operates.
-type Executors map[isolation.Mode]ExecutorFactory
+// Executors holds, for every isolation mode the host agent operates, a function
+// that builds the mode's executor for one agent configuration.
+type Executors map[isolation.Mode]executorFactory
 
-// DefaultExecutors returns an executor for every isolation mode, built from
+// defaultExecutors returns an executor for every isolation mode, built from
 // the public isolation backends.
-func DefaultExecutors() Executors {
+func defaultExecutors() Executors {
 	return Executors{
 		isolation.ModeNSpawn: func(log *slog.Logger, _ *config.AgentConfig) Executor {
 			return &nspawn.Backend{Log: log}
@@ -118,7 +121,8 @@ type Options struct {
 	NodeName string
 	// Active returns the node stack to configure.
 	Active func(*slog.Logger) (*Active, error)
-	// Executors runs commands in the node stack. Nil uses DefaultExecutors.
+	// Executors runs commands in the node stack. Nil uses the public isolation
+	// backends.
 	Executors Executors
 	// StateDir holds the per-slot restart budget and pending-work ledgers. It
 	// must survive agent restarts so a restarted agent keeps its budget.
@@ -286,7 +290,7 @@ func runManager(ctx context.Context, restCfg *rest.Config, scheme *runtime.Schem
 func setupWithManager(mgr ctrl.Manager, c client.Client, opts Options) error {
 	executors := opts.Executors
 	if executors == nil {
-		executors = DefaultExecutors()
+		executors = defaultExecutors()
 	}
 
 	r := &registryAuthReconciler{
@@ -298,6 +302,8 @@ func setupWithManager(mgr ctrl.Manager, c client.Client, opts Options) error {
 		client:    c,
 		stateDir:  opts.StateDir,
 		ready:     opts.Ready,
+
+		kubeletSettle: kubeletSettle,
 	}
 
 	return ctrl.NewControllerManagedBy(mgr).

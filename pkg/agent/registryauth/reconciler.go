@@ -4,6 +4,7 @@
 package registryauth
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -59,6 +60,9 @@ type registryAuthBudget struct {
 	Attempts int `json:"attempts"`
 	// LastAttempt is when the last restart was charged. It drives the backoff.
 	LastAttempt time.Time `json:"lastAttempt"`
+	// FirstSeen is when this node first saw the policy, by its own clock. It
+	// bounds the wait for the node's restart turn.
+	FirstSeen time.Time `json:"firstSeen,omitzero"`
 }
 
 // registryAuthReconciler configures the kubelet's image credential provider per
@@ -84,6 +88,18 @@ type registryAuthReconciler struct {
 	stateDir string
 	// ready gates host mutation; nil means always ready.
 	ready func() bool
+	// nodeStart resolves the node-stack goal state of the active slot. Nil
+	// uses registryAuthNodeStart.
+	nodeStart func(*slog.Logger, *Active) (*goalstates.MachineGoalState, error)
+	// ensureProvider places the verified provider binary in the node stack.
+	// Nil uses ensureACRProviderBinary.
+	ensureProvider func(context.Context, *slog.Logger, *Active, *goalstates.MachineGoalState) error
+	// kubeletSettle is how long a restarted kubelet must keep running, with the
+	// same process and no restarts, to count as healthy.
+	kubeletSettle time.Duration
+	// kubeletStart bounds how long a restarted kubelet may take to run. Zero
+	// uses kubeletStartTimeout.
+	kubeletStart time.Duration
 }
 
 // registryAuthActivePolicy is the published policy as this node applies it.
@@ -98,7 +114,19 @@ type registryAuthActivePolicy struct {
 	// restartAt is when this node may first restart its kubelet for the
 	// policy.
 	restartAt time.Time
+	// turnOffset is restartAt's offset into the restart window.
+	turnOffset time.Duration
 }
+
+// unreadablePolicyError reports a publication this agent cannot apply, such as
+// one with fields it does not know.
+type unreadablePolicyError struct {
+	policyID string
+	err      error
+}
+
+func (e *unreadablePolicyError) Error() string { return e.err.Error() }
+func (e *unreadablePolicyError) Unwrap() error { return e.err }
 
 // desiredRegistryAuth reads the published policy. A missing policy ConfigMap is
 // the external policy.
@@ -116,14 +144,21 @@ func (r *registryAuthReconciler) desiredRegistryAuth(ctx context.Context) (regis
 
 	pub, err := authpolicy.ParsePublication(cm.Data[authpolicy.PolicyKey])
 	if err != nil {
-		return registryAuthActivePolicy{}, err
+		return registryAuthActivePolicy{}, &unreadablePolicyError{policyID: authpolicy.PublishedPolicyID(cm.Data[authpolicy.PolicyKey]), err: err}
 	}
 
 	return desiredFromPublication(pub, r.nodeName), nil
 }
 
 func desiredFromPublication(pub authpolicy.Publication, nodeName string) registryAuthActivePolicy {
-	p := registryAuthActivePolicy{policyID: pub.Policy.PolicyID(), restartAt: pub.RestartAt(nodeName)}
+	id := pub.PolicyID
+	if id == "" {
+		id = pub.Policy.PolicyID()
+	}
+
+	restartAt := pub.RestartAt(nodeName)
+	p := registryAuthActivePolicy{policyID: id, restartAt: restartAt, turnOffset: restartAt.Sub(pub.PublishedAt)}
+
 	if pub.Policy.Mode != authpolicy.IdentityBindingMode {
 		return p
 	}
@@ -143,10 +178,30 @@ func (r *registryAuthReconciler) ReconcileRegistryAuth(ctx context.Context) (rec
 	}
 
 	// The operator validates the policy before publishing it, so an error here
-	// is a read failure or a damaged publication. The node is left as it is.
+	// is a read failure, a damaged publication, or one from a newer operator
+	// that this agent does not understand. The node is left as it is.
 	desired, err := r.desiredRegistryAuth(ctx)
+
+	var unreadable *unreadablePolicyError
+	if errors.As(err, &unreadable) && unreadable.policyID != "" {
+		return r.reportRetry(ctx, registryAuthActivePolicy{policyID: unreadable.policyID}, authpolicy.StateFailed, "PolicyUnreadable",
+			"this node agent cannot apply the published policy, so it may need an upgrade: "+err.Error(), registryAuthRequeue)
+	}
+
 	if err != nil {
 		return reconcile.Result{}, err
+	}
+
+	var node corev1.Node
+	if err := r.client.Get(ctx, client.ObjectKey{Name: r.nodeName}, &node); err != nil {
+		return reconcile.Result{}, fmt.Errorf("get Node %s: %w", r.nodeName, err)
+	}
+
+	// The operator grants the token audience to, and counts, only the nodes
+	// that match the policy's node selector. Any other node runs the external
+	// policy, which also undoes a managed provider it no longer qualifies for.
+	if desired.active && !authpolicy.EligibleNode(node.Labels) {
+		desired = registryAuthActivePolicy{policyID: authpolicy.ExternalPolicyID, restartAt: desired.restartAt, turnOffset: desired.turnOffset}
 	}
 
 	active, err := r.active(r.log)
@@ -159,18 +214,60 @@ func (r *registryAuthReconciler) ReconcileRegistryAuth(ctx context.Context) (rec
 	// idempotent, and points at the same root the running node uses in every
 	// isolation mode. The offline bundle is not resolved here; the provider
 	// download resolves it lazily only when a download is actually needed.
-	gs, err := registryAuthNodeStart(r.log, active)
+	resolve := r.nodeStart
+	if resolve == nil {
+		resolve = registryAuthNodeStart
+	}
+
+	gs, err := resolve(r.log, active)
 	if err != nil {
 		return reconcile.Result{}, err
 	}
 
-	// The durable work to do for this policy revision: whether the provider
-	// flags still need to be (re)applied to the node-config drop-in, reloaded,
-	// and the kubelet restarted. This is tracked independently of the on-disk
-	// bytes (finding: a pass that writes the files then crashes, or fails the
-	// restart, must still retry on the next pass even though the bytes are
-	// already correct), and is cleared only when the kubelet is verified
-	// running the expected flags.
+	// A slot that is not active is reprovisioned before it runs again, so its
+	// restart records describe a node stack that no longer exists.
+	if err := forgetInactiveSlots(r.stateDir, active.Name); err != nil {
+		r.log.Warn("remove registry-auth records of inactive slots failed", "error", err)
+	}
+
+	budget, err := r.loadBudget(active.Name, desired)
+	if err != nil {
+		return reconcile.Result{}, err
+	}
+
+	if desired.active {
+		if err := r.checkKubeletSupport(ctx, active, gs.NodeStart.Root(), &node); err != nil {
+			return r.reportUnsupported(ctx, active, gs, desired, err)
+		}
+	}
+
+	// A restart for this policy already failed. A kubelet that runs the policy
+	// since, for example because its last restart only verified late, has
+	// converged; otherwise the node waits out the backoff, or stops once the
+	// budget is spent, without touching the files the kubelet reads.
+	if budget.Attempts > 0 {
+		if r.runsPolicy(ctx, active, desired) {
+			return r.converged(ctx, active, gs, desired)
+		}
+
+		if err := checkRestartBudget(budget); err != nil {
+			if isBudgetExhausted(err) && desired.active {
+				if err := r.rollbackProvider(ctx, active, gs); err != nil {
+					r.log.Warn("roll back the managed credential provider failed", "error", err)
+				}
+			}
+
+			state, reason, message, after := registryAuthFailureOutcome(err)
+
+			return r.reportRetry(ctx, desired, state, reason, message, after)
+		}
+	}
+
+	// The durable work to do for this policy: whether the kubelet still has to
+	// restart to run it. It is tracked apart from the bytes on disk, so a pass
+	// that wrote the files and then crashed, or whose restart failed, still
+	// restarts on the next pass. It is cleared only when the kubelet is
+	// verified running the policy.
 	pending, err := r.pendingWork(ctx, active, gs, desired)
 	if err != nil {
 		// A placement or reload failure is reported and retried on the normal
@@ -179,50 +276,59 @@ func (r *registryAuthReconciler) ReconcileRegistryAuth(ctx context.Context) (rec
 	}
 
 	if pending.restart {
-		r.withdrawConfigured(ctx, desired)
-
-		if err := r.boundedRestartKubelet(ctx, active, desired); err != nil {
-			if wait, ok := restartSpreadWait(err); ok {
-				// Waiting for this node's turn in the fleet's restart window is
-				// not worth a Node write on every node.
-				return reconcile.Result{RequeueAfter: wait}, nil
+		if wait := restartTurnWait(desired, budget); wait > 0 {
+			// Waiting for this node's turn in the fleet's restart window is not
+			// worth a Node write on every node. Under the external policy a node
+			// without labels would read as converged, so it reports the wait.
+			if !desired.active {
+				return r.reportRetry(ctx, desired, authpolicy.StatePending, "WaitingForTurn",
+					"the kubelet restarts to remove the credential provider at this node's turn in the restart window", wait)
 			}
 
-			// The restart (or its verification) failed. The budget already
-			// recorded the charge and any backoff; report the failure reason
-			// and retry after the backoff. Exhaustion alone never reports the
-			// node healthy.
+			return reconcile.Result{RequeueAfter: wait}, nil
+		}
+
+		r.withdrawConfigured(ctx, desired)
+
+		if err := r.boundedRestartKubelet(ctx, active, gs, desired); err != nil {
+			// The restart, or the kubelet after it, failed. The budget already
+			// recorded the charge; report the reason and retry after the
+			// backoff. Exhaustion alone never reports the node healthy.
 			state, reason, message, after := registryAuthFailureOutcome(err)
 
 			return r.reportRetry(ctx, desired, state, reason, message, after)
 		}
 	}
 
-	// The policy is applied (or there is nothing to apply). Verify the kubelet
-	// is running the expected flags before reporting the node healthy.
+	// The policy is applied, or there is nothing to apply. Verify the kubelet
+	// runs the expected flags before reporting the node healthy.
 	verified, err := r.verifyKubelet(ctx, active, desired)
 	if err != nil {
 		return r.reportRetry(ctx, desired, authpolicy.StatePending, "VerifyFailed", err.Error(), registryAuthRequeue)
 	}
 
 	if !verified {
-		// The kubelet is not running the expected flags. If the pending work is
-		// still set, the next pass retries the bounded restart; once the budget
-		// is exhausted the node stays failing rather than flipping to healthy.
+		// The files are current but the kubelet does not run them, for example
+		// because something restarted it from older files or its own ledger was
+		// lost. A restart is owed, so the next pass makes one, within budget.
+		if !pending.restart {
+			if err := r.savePending(active.Name, true); err != nil {
+				return reconcile.Result{}, fmt.Errorf("record registry-auth restart owed for %s: %w", active.Name, err)
+			}
+		}
+
 		return r.reportRetry(ctx, desired, authpolicy.StatePending, "VerificationFailed",
-			"kubelet is not running the expected image credential provider flags", registryAuthRequeue)
+			"kubelet is not running the expected image credential provider flags", registryAuthBusyRequeue)
 	}
 
-	// The policy is verified healthy. Record the verified revision in the
-	// durable ledger and reset the bounded-restart budget so a healthy node does
-	// not carry a stale attempt count or a stale "restart pending" flag into a
-	// future change. These durability transitions are load-bearing: if the
-	// verified-revision record or the budget reset is not durably written (the
-	// rename + directory sync fails), a later crash would re-derive work or
-	// leave a stale attempt count, and the node could restart unboundedly. A
-	// failed durability transition therefore must not produce a healthy
-	// success; it is reported as a failure and retried.
-	if err := r.clearPendingWork(active.Name, desired.policyHash); err != nil {
+	return r.converged(ctx, active, gs, desired)
+}
+
+// converged records that the kubelet runs the policy and reports it. A failed
+// ledger write is reported rather than producing a healthy success, since a
+// stale record could owe the node a restart later.
+func (r *registryAuthReconciler) converged(ctx context.Context, active *Active, gs *goalstates.MachineGoalState, desired registryAuthActivePolicy) (reconcile.Result, error) {
+	if err := r.savePending(active.Name, false); err != nil {
 		result, reportErr := r.reportRetry(ctx, desired, authpolicy.StatePending, "LedgerWriteFailed",
 			"verified registry-auth ledger could not be durably recorded", registryAuthRequeue)
 
@@ -260,6 +366,49 @@ func (r *registryAuthReconciler) ReconcileRegistryAuth(ctx context.Context) (rec
 	}
 
 	return reconcile.Result{RequeueAfter: registryAuthRequeue}, nil
+}
+
+// runsPolicy reports whether the kubelet runs the policy and stays running.
+func (r *registryAuthReconciler) runsPolicy(ctx context.Context, active *Active, desired registryAuthActivePolicy) bool {
+	verified, err := r.verifyKubelet(ctx, active, desired)
+	if err != nil || !verified {
+		return false
+	}
+
+	return r.kubeletStaysRunning(ctx, active) == nil
+}
+
+// reportUnsupported reports why this node cannot run the managed provider. A
+// node whose kubelet cannot run it keeps it off the kubelet, so a later restart
+// never starts a kubelet that rejects its own configuration.
+func (r *registryAuthReconciler) reportUnsupported(ctx context.Context, active *Active, gs *goalstates.MachineGoalState, desired registryAuthActivePolicy, err error) (reconcile.Result, error) {
+	var unsupported *kubeletUnsupportedError
+	if !errors.As(err, &unsupported) {
+		return r.reportRetry(ctx, desired, authpolicy.StatePending, "KubeletCheckFailed", err.Error(), registryAuthRequeue)
+	}
+
+	if rollbackErr := r.rollbackProvider(ctx, active, gs); rollbackErr != nil {
+		r.log.Warn("roll back the managed credential provider failed", "error", rollbackErr)
+	}
+
+	return r.reportRetry(ctx, desired, authpolicy.StateFailed, "KubeletUnsupported", err.Error(), registryAuthRequeue)
+}
+
+// rollbackProvider removes the managed provider flags from the kubelet
+// drop-in and, when that changed it, restarts the kubelet without them. The
+// restart is not charged to the budget: it returns the node to the
+// configuration it ran before.
+func (r *registryAuthReconciler) rollbackProvider(ctx context.Context, active *Active, gs *goalstates.MachineGoalState) error {
+	changed, err := applyProviderToNodeConfig(gs.NodeStart.Root(), modeOf(active), active, gs, nil)
+	if err != nil || !changed {
+		return err
+	}
+
+	if err := r.reloadKubeletUnit(ctx, active); err != nil {
+		return err
+	}
+
+	return r.restartKubelet(ctx, active)
 }
 
 // reportRetry records a Pending or Failed state for the policy on the local
@@ -304,23 +453,17 @@ func (r *registryAuthReconciler) withdrawConfigured(ctx context.Context, desired
 // pendingWorkResult reports the durable work state after a pass applied the
 // policy to disk.
 type pendingWorkResult struct {
-	// restart is true when a kubelet restart (or reload) is still owed to the
-	// kubelet for the current policy revision.
+	// restart is true when the kubelet must restart to run the current files.
 	restart bool
 }
 
-// registryAuthPending is the durable record of restart work owed to a slot. It
-// is set when files or the node-config drop-in change (so a restart is owed) and
-// cleared only when the kubelet is verified running the expected flags. This
-// makes retry independent of the on-disk bytes: a pass that wrote the files and
-// then crashed, or a restart that failed, or a backoff that deferred the
-// restart, all leave pending.work set so the next pass restarts again rather
-// than concluding the work is done because the bytes now match.
+// registryAuthPending is the durable record of a kubelet restart owed to a
+// slot. It is set before the files the kubelet reads at startup change, and
+// cleared only when the kubelet is verified running them, so a pass that wrote
+// the files and then crashed, a restart that failed, or a backoff that
+// deferred the restart all leave the restart owed.
 type registryAuthPending struct {
-	// PolicyHash ties the pending work to the policy revision it was charged
-	// against; a different policy clears the stale pending work.
-	PolicyHash string `json:"policyHash"`
-	// Work is true while a restart/reload is owed for PolicyHash.
+	// Work is true while a kubelet restart is owed.
 	Work bool `json:"work"`
 }
 
@@ -329,53 +472,46 @@ func registryAuthPendingPath(dir, slot string) string {
 }
 
 // pendingWork brings the provider binary, the credential-provider and azure
-// config, and the kubelet node-config drop-in to the desired state, daemon-
-// reloads the mode's systemd manager so the drop-in is picked up, and persists
-// whether a restart is still owed. It reports the durable work state so the
-// caller can decide whether to charge a bounded restart.
+// config, the token proxy CA and the kubelet node-config drop-in to the desired
+// state, removes the retired per-node installer's drop-in, reloads the mode's
+// systemd manager, and reports whether the kubelet must restart.
 //
-// The durable intent is persisted BEFORE the on-disk mutations it protects: a
-// crash that lands anywhere after the intent is written but before the kubelet
-// is verified running the expected flags still finds work owed on the next
-// pass, so the original failure window (bytes changed, ledger still false) is
-// closed. A policy revision change marks the new revision as owed up front. The
-// manager reload is retried whenever work is owed, even when this pass made no
-// on-disk change, so a reload that failed or was skipped by a crash is not
-// lost.
+// Only the credential-provider config and the drop-in are read by the kubelet
+// at startup, so only a change to them, or the removal of the legacy drop-in,
+// owes a restart. The provider binary, azure.json and the CA are read on each
+// image pull. Everything that can fail without changing those files, such as
+// the download, the rendering, or a conflicting customer provider, runs first,
+// so a failure never owes a restart. The owed restart is then recorded before
+// the files change, so a crash in between still restarts the kubelet.
 func (r *registryAuthReconciler) pendingWork(ctx context.Context, active *Active, gs *goalstates.MachineGoalState, desired registryAuthActivePolicy) (*pendingWorkResult, error) {
 	root := gs.NodeStart.Root()
 	slot := active.Name
 
-	// Establish the durable intent for this policy revision BEFORE any on-disk
-	// mutation. Work is owed whenever a new revision arrived, a prior pass left
-	// work owed (a failed reload or restart, a backoff), or this pass is about
-	// to change files. The intent is persisted as work=true up front (not as
-	// the as-yet-unknown result) so that a crash landing anywhere after the
-	// write but before the kubelet is verified running the expected flags still
-	// finds work owed on the next pass: the original failure window, where the
-	// bytes changed but the ledger still read false, is closed. The record is
-	// cleared to work=false only once this pass determines nothing is owed.
 	pending, err := r.readPending(slot)
 	if err != nil {
 		return nil, err
 	}
 
-	owesWork := pending.Work || pending.PolicyHash != desired.policyHash
-	if err := r.savePending(slot, desired.policyHash, true); err != nil {
-		// Do not proceed with mutations if the intent cannot be durably
-		// recorded: a pass that writes files but cannot persist that a restart
-		// is owed reintroduces the lost-recovery window.
-		return nil, fmt.Errorf("persist registry-auth pending work for %s: %w", slot, err)
-	}
-
-	changed := false
+	var (
+		policy         *authpolicy.Config
+		providerConfig []byte
+		providerPath   = confine(root, goalstates.RegistryAuthCredentialConfigPath, false)
+		providerChange bool
+	)
 
 	if desired.active {
-		if err := ensureACRProviderBinary(ctx, r.log, active, gs); err != nil {
+		policy = &desired.policy
+
+		ensure := r.ensureProvider
+		if ensure == nil {
+			ensure = ensureACRProviderBinary
+		}
+
+		if err := ensure(ctx, r.log, active, gs); err != nil {
 			return nil, fmt.Errorf("ensure ACR provider binary: %w", err)
 		}
 
-		providerConfig, err := desired.policy.ProviderConfig()
+		providerConfig, err = desired.policy.ProviderConfig()
 		if err != nil {
 			return nil, fmt.Errorf("render credential provider config: %w", err)
 		}
@@ -385,70 +521,75 @@ func (r *registryAuthReconciler) pendingWork(ctx context.Context, active *Active
 			return nil, fmt.Errorf("render azure config: %w", err)
 		}
 
-		if c, err := writeFileIfChanged(root.Path(goalstates.RegistryAuthCredentialConfigPath), providerConfig, 0o644); err != nil {
-			return nil, fmt.Errorf("write credential provider config: %w", err)
-		} else {
-			changed = changed || c
-		}
-
-		if c, err := writeFileIfChanged(root.Path(goalstates.RegistryAuthAzureConfigPath), azureConfig, 0o644); err != nil {
+		if _, err := writeNodeFile(confine(root, authpolicy.AzureConfigPath, false), azureConfig, 0o644); err != nil {
 			return nil, fmt.Errorf("write azure config: %w", err)
-		} else {
-			changed = changed || c
 		}
 
-		// Not a kubelet change: see installProxyCA.
 		if desired.policy.CACert != "" {
 			if err := installProxyCA(root, []byte(desired.policy.CACert)); err != nil {
 				return nil, fmt.Errorf("install token proxy CA: %w", err)
 			}
 		}
 
-		// Toggle the managed provider flags in the kubelet node-config drop-in
-		// by re-rendering from the template with the provider on.
-		if c, err := applyProviderToNodeConfig(root, modeOf(active), active, gs, &desired.policy); err != nil {
-			return nil, fmt.Errorf("apply provider to node-config drop-in: %w", err)
-		} else {
-			changed = changed || c
+		existing, err := readNodeFile(providerPath)
+		if err != nil && !os.IsNotExist(err) {
+			return nil, fmt.Errorf("read credential provider config: %w", err)
 		}
-	} else {
-		// No managed provider: re-render the drop-in from the template with the
-		// provider off, leaving the kubelet's other authentication untouched.
-		if c, err := applyProviderToNodeConfig(root, modeOf(active), active, gs, nil); err != nil {
-			return nil, fmt.Errorf("remove provider from node-config drop-in: %w", err)
-		} else {
-			changed = changed || c
+
+		providerChange = err != nil || !bytes.Equal(existing, providerConfig)
+	}
+
+	// Toggle the managed provider flags in the kubelet node-config drop-in by
+	// re-rendering it from the template, refusing to replace a provider the
+	// customer declared.
+	dropIn, dropInChange, err := nodeConfigDropIn(root, modeOf(active), gs, policy)
+	if err != nil {
+		return nil, fmt.Errorf("render node-config drop-in: %w", err)
+	}
+
+	legacy, err := legacyInstallerDropIn(root)
+	if err != nil {
+		return nil, fmt.Errorf("inspect the retired registry-auth installer: %w", err)
+	}
+
+	owes := pending.Work || providerChange || dropInChange || legacy
+	if owes && !pending.Work {
+		if err := r.savePending(slot, true); err != nil {
+			return nil, fmt.Errorf("persist registry-auth pending work for %s: %w", slot, err)
 		}
 	}
 
-	// A change on this pass means the kubelet must pick it up, so work is owed
-	// even when the revision did not change and no prior pass owed it.
-	owesWork = owesWork || changed
-
-	if !owesWork {
-		// Nothing is owed for this revision: clear the up-front intent so the
-		// ledger reflects the verified steady state rather than a stale "restart
-		// owed" flag. (A crash after this clear still retries harmlessly: the
-		// next pass re-reads a fresh ledger and re-derives that nothing is owed
-		// because the bytes already match.)
-		if err := r.savePending(slot, desired.policyHash, false); err != nil {
-			return nil, fmt.Errorf("clear registry-auth pending work for %s: %w", slot, err)
+	if providerChange {
+		if _, err := writeNodeFile(providerPath, providerConfig, 0o644); err != nil {
+			return nil, fmt.Errorf("write credential provider config: %w", err)
 		}
 	}
 
-	if owesWork {
-		// Reload the mode's systemd manager so the drop-in is used before the
-		// restart. This runs whenever work is owed (a fresh change or a retry
-		// after a failed reload), not only when this pass wrote bytes, so a
-		// reload that failed or was skipped by a crash is retried.
-		if err := r.reloadKubeletUnit(ctx, active); err != nil {
-			// The reload failed; the work is still owed (persisted true) so the
-			// caller retries on the next pass. Report the reload failure.
-			return &pendingWorkResult{restart: true}, err
+	if dropInChange {
+		if _, err := writeNodeFile(confine(root, registryAuthNodeConfigDropInPath(modeOf(active)), false), dropIn, 0o644); err != nil {
+			return nil, fmt.Errorf("write node-config drop-in: %w", err)
 		}
 	}
 
-	return &pendingWorkResult{restart: owesWork}, nil
+	if legacy {
+		if err := removeLegacyInstaller(root); err != nil {
+			return nil, fmt.Errorf("remove the retired registry-auth installer's drop-in: %w", err)
+		}
+	}
+
+	if !owes {
+		return &pendingWorkResult{}, nil
+	}
+
+	// Reload the mode's systemd manager so the drop-in is used before the
+	// restart. This runs whenever a restart is owed, not only when this pass
+	// wrote bytes, so a reload that failed or was skipped by a crash is
+	// retried.
+	if err := r.reloadKubeletUnit(ctx, active); err != nil {
+		return &pendingWorkResult{restart: true}, err
+	}
+
+	return &pendingWorkResult{restart: true}, nil
 }
 
 func (r *registryAuthReconciler) readPending(slot string) (*registryAuthPending, error) {
@@ -473,18 +614,14 @@ func (r *registryAuthReconciler) readPending(slot string) (*registryAuthPending,
 	return &pending, nil
 }
 
-func (r *registryAuthReconciler) savePending(slot, policyHash string, work bool) error {
-	return writeJSONFile(registryAuthPendingPath(r.stateDir, slot), &registryAuthPending{PolicyHash: policyHash, Work: work})
-}
+// savePending records whether a kubelet restart is owed to slot, writing only
+// when the record changes.
+func (r *registryAuthReconciler) savePending(slot string, work bool) error {
+	if current, err := r.readPending(slot); err == nil && current.Work == work {
+		return nil
+	}
 
-// clearPendingWork records that the policy revision was applied and verified,
-// so the durable ledger stops owing a restart for it. It persists
-// {PolicyHash, Work: false} rather than removing the file, so the next pass can
-// tell that the current revision is already verified and does not re-derive work
-// (which a fresh record, PolicyHash="" Work=false, would do for a managed policy
-// by treating the hash as a revision change).
-func (r *registryAuthReconciler) clearPendingWork(slot, policyHash string) error {
-	return r.savePending(slot, policyHash, false)
+	return writeJSONFile(registryAuthPendingPath(r.stateDir, slot), &registryAuthPending{Work: work})
 }
 
 // reloadKubeletUnit runs systemctl daemon-reload in the active node stack so a
@@ -512,39 +649,25 @@ func (r *registryAuthReconciler) reloadKubeletUnit(ctx context.Context, active *
 // the backoff since the last attempt has elapsed; otherwise the budget is
 // reported as the failure so the caller backs off. The budget is charged
 // before the disruptive restart, so a restart that cannot be verified still
-// counts.
-func (r *registryAuthReconciler) boundedRestartKubelet(ctx context.Context, active *Active, desired registryAuthActivePolicy) error {
+// counts. A kubelet that does not stay running after the restart has the
+// managed provider rolled back, so a configuration the kubelet rejects never
+// leaves the node NotReady.
+func (r *registryAuthReconciler) boundedRestartKubelet(ctx context.Context, active *Active, gs *goalstates.MachineGoalState, desired registryAuthActivePolicy) error {
 	slot := active.Name
 
-	budget, err := loadRegistryAuthBudget(r.stateDir, slot)
+	budget, err := r.loadBudget(slot, desired)
 	if err != nil {
 		return err
 	}
 
-	// A policy change resets the budget so the new policy gets a full set of
-	// attempts.
-	if budget.PolicyHash != desired.policyHash {
-		budget = &registryAuthBudget{PolicyHash: desired.policyHash}
-	}
-
-	// The first restart for a policy waits for this node's turn, so the fleet
-	// restarts its kubelets over the published window rather than all at once.
-	// Retries keep their own backoff.
 	if budget.Attempts == 0 {
-		if wait := time.Until(desired.restartAt); wait > 0 {
+		if wait := restartTurnWait(desired, budget); wait > 0 {
 			return &registryAuthRestartSpread{wait: wait}
 		}
 	}
 
-	if budget.Attempts >= registryAuthMaxAttempts {
-		return &registryAuthBudgetExhausted{budget: budget}
-	}
-
-	backoff := registryAuthBackoff(budget.Attempts)
-	if wait := time.Until(budget.LastAttempt.Add(backoff)); wait > 0 {
-		// The backoff has not elapsed. Do not charge or restart yet; report a
-		// retryable backoff so the caller schedules the next attempt.
-		return &registryAuthBackoffPending{wait: wait}
+	if err := checkRestartBudget(budget); err != nil {
+		return err
 	}
 
 	// Charge the attempt before the disruptive restart.
@@ -559,12 +682,54 @@ func (r *registryAuthReconciler) boundedRestartKubelet(ctx context.Context, acti
 		return fmt.Errorf("restart kubelet: %w", err)
 	}
 
-	// Give the kubelet a moment to come back up before the caller verifies it.
-	if err := r.waitKubeletRestart(ctx, active); err != nil {
-		return fmt.Errorf("wait for kubelet restart: %w", err)
+	if err := r.kubeletStaysRunning(ctx, active); err != nil {
+		if !desired.active {
+			return &registryAuthKubeletUnhealthy{err: err}
+		}
+
+		if rollbackErr := r.rollbackProvider(ctx, active, gs); rollbackErr != nil {
+			return &registryAuthKubeletUnhealthy{err: err, rollbackErr: rollbackErr}
+		}
+
+		return &registryAuthKubeletUnhealthy{err: err, rolledBack: true}
 	}
 
 	return nil
+}
+
+// checkRestartBudget reports whether the budget allows a restart now: an error
+// when it is spent or its backoff has not elapsed.
+func checkRestartBudget(budget *registryAuthBudget) error {
+	if budget.Attempts >= registryAuthMaxAttempts {
+		return &registryAuthBudgetExhausted{budget: budget}
+	}
+
+	if budget.Attempts == 0 {
+		return nil
+	}
+
+	backoff := registryAuthBackoff(budget.Attempts)
+	if wait := min(time.Until(budget.LastAttempt.Add(backoff)), backoff); wait > 0 {
+		return &registryAuthBackoffPending{wait: wait}
+	}
+
+	return nil
+}
+
+// restartTurnWait is how long the node waits for its turn in the fleet's
+// restart window before its first kubelet restart for a policy. The turn comes
+// from the operator's clock, so it is also bounded by the same offset from when
+// this node first saw the policy: a node whose clock runs behind the
+// operator's waits no longer than the window.
+func restartTurnWait(desired registryAuthActivePolicy, budget *registryAuthBudget) time.Duration {
+	turn := desired.restartAt
+	if !budget.FirstSeen.IsZero() {
+		if local := budget.FirstSeen.Add(desired.turnOffset); local.Before(turn) {
+			turn = local
+		}
+	}
+
+	return time.Until(turn)
 }
 
 // restartKubelet restarts only the kubelet unit in the active node stack, using
@@ -584,37 +749,63 @@ func (r *registryAuthReconciler) restartKubelet(ctx context.Context, active *Act
 	return err
 }
 
-// waitKubeletRestart polls the backend until the node stack reports running,
-// bounding the wait. It returns an error if the stack does not come back up in
-// time, so the caller treats the restart as failed.
-func (r *registryAuthReconciler) waitKubeletRestart(ctx context.Context, active *Active) error {
-	deadline := time.Now().Add(60 * time.Second)
+// kubeletStartTimeout bounds how long a restarted kubelet may take to run.
+const kubeletStartTimeout = 60 * time.Second
 
+// kubeletStaysRunning waits for the kubelet unit to run, then checks that the
+// same process still runs, with no unit restarts, kubeletSettle later. A
+// kubelet that rejects its configuration exits at startup and systemd restarts
+// it, so it never passes.
+func (r *registryAuthReconciler) kubeletStaysRunning(ctx context.Context, active *Active) error {
 	backend, err := r.backendFor(active)
 	if err != nil {
 		return err
 	}
 
+	unit := registryAuthKubeletUnitName(modeOf(active))
+
+	timeout := r.kubeletStart
+	if timeout <= 0 {
+		timeout = kubeletStartTimeout
+	}
+
+	deadline := time.Now().Add(timeout)
+
+	var first kubeletUnitState
+
 	for {
-		st, err := backend.Status(ctx, isolation.SlotName(active.Name))
-		if err == nil && st.Running {
-			return nil
+		first, err = registryAuthUnitState(ctx, backend, active, unit)
+		if err == nil && first.running() {
+			break
 		}
 
 		if time.Now().After(deadline) {
 			if err != nil {
-				return fmt.Errorf("node stack not running: %w", err)
+				return fmt.Errorf("read kubelet state: %w", err)
 			}
 
-			return fmt.Errorf("node stack did not report running within 60s (%s)", st.Detail)
+			return fmt.Errorf("kubelet did not start within %s (%s)", timeout, first)
 		}
 
-		select {
-		case <-ctx.Done():
+		if !sleep(ctx, min(2*time.Second, time.Until(deadline)+time.Millisecond)) {
 			return ctx.Err()
-		case <-time.After(2 * time.Second):
 		}
 	}
+
+	if r.kubeletSettle > 0 && !sleep(ctx, r.kubeletSettle) {
+		return ctx.Err()
+	}
+
+	second, err := registryAuthUnitState(ctx, backend, active, unit)
+	if err != nil {
+		return fmt.Errorf("read kubelet state: %w", err)
+	}
+
+	if !second.running() || second.mainPID != first.mainPID || second.restarts != first.restarts {
+		return fmt.Errorf("kubelet did not keep running after it started (%s, then %s)", first, second)
+	}
+
+	return nil
 }
 
 // verifyKubelet confirms the running kubelet's actual argument list matches the
@@ -629,22 +820,11 @@ func (r *registryAuthReconciler) verifyKubelet(ctx context.Context, active *Acti
 		return false, err
 	}
 
-	unit := registryAuthKubeletUnitName(modeOf(active))
-
-	mainPID, err := registryAuthMainPID(ctx, backend, active, unit)
+	// A kubelet that is not running is not proven cleanup: a healthy node runs
+	// its kubelet, so it is reported as a failure rather than healthy.
+	argv, err := registryAuthKubeletArgv(ctx, backend, active)
 	if err != nil {
-		return false, fmt.Errorf("read kubelet MainPID: %w", err)
-	}
-
-	if mainPID <= 0 {
-		// The kubelet is not running. This is not proven cleanup (a healthy node
-		// runs its kubelet); report it as a failure rather than healthy.
-		return false, fmt.Errorf("kubelet %s has no MainPID; it is not running", unit)
-	}
-
-	argv, err := registryAuthProcessArgv(ctx, backend, active, mainPID)
-	if err != nil {
-		return false, fmt.Errorf("read kubelet argv: %w", err)
+		return false, err
 	}
 
 	// External: a running kubelet must not carry any of the managed provider

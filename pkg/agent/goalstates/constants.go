@@ -222,10 +222,6 @@ const (
 	// kubelet's --image-credential-provider-config points at.
 	RegistryAuthCredentialConfigPath = RegistryAuthProviderDir + "/credential-provider.json"
 
-	// RegistryAuthAzureConfigPath is the azure.json the credential provider
-	// reads for the identity binding exchange.
-	RegistryAuthAzureConfigPath = RegistryAuthProviderDir + "/azure.json"
-
 	// RegistryAuthProxyCAPath is the fixed AKS path the stock credential
 	// provider reads the identity-binding token proxy CA from. Other node
 	// tooling may own a file there, so the agent records the certificate it

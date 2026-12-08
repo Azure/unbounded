@@ -331,19 +331,26 @@ func TestBoundedRestartWaitsForNodeTurn(t *testing.T) {
 
 	r := &registryAuthReconciler{stateDir: t.TempDir()}
 	active := &Active{Name: "kube1"}
-	desired := registryAuthActivePolicy{active: true, policyHash: "h", restartAt: time.Now().Add(time.Hour)}
+	desired := registryAuthActivePolicy{active: true, policyHash: "h", restartAt: time.Now().Add(time.Hour), turnOffset: time.Hour}
 
-	err := r.boundedRestartKubelet(t.Context(), active, desired)
+	err := r.boundedRestartKubelet(t.Context(), active, nil, desired)
 	wait, ok := restartSpreadWait(err)
 	require.True(t, ok, "the first restart must wait for the node's turn: %v", err)
 	require.InDelta(t, time.Hour.Seconds(), wait.Seconds(), 5)
+
+	// The turn comes from the operator's clock. A node whose clock runs behind
+	// waits no longer than its offset into the window from when it first saw
+	// the policy.
+	skewed := desired
+	skewed.restartAt = time.Now().Add(5 * time.Hour)
+	require.InDelta(t, time.Hour.Seconds(), restartTurnWait(skewed, &registryAuthBudget{FirstSeen: time.Now()}).Seconds(), 5)
 
 	budget, err := loadRegistryAuthBudget(r.stateDir, "kube1")
 	require.NoError(t, err)
 	require.Zero(t, budget.Attempts, "waiting for the turn must not charge the restart budget")
 
-	require.NoError(t, saveRegistryAuthBudget(r.stateDir, "kube1", &registryAuthBudget{PolicyHash: "h", Attempts: 1, LastAttempt: time.Now()}))
-	require.True(t, isBackoffPending(r.boundedRestartKubelet(t.Context(), active, desired)))
+	require.NoError(t, saveRegistryAuthBudget(r.stateDir, "kube1", &registryAuthBudget{PolicyHash: "h", Attempts: 1, LastAttempt: time.Now(), FirstSeen: time.Now()}))
+	require.True(t, isBackoffPending(r.boundedRestartKubelet(t.Context(), active, nil, desired)))
 }
 
 func TestRegistryAuthPolicyHashStable(t *testing.T) {
@@ -395,19 +402,16 @@ func TestPendingWorkRecordRoundTrip(t *testing.T) {
 
 	pending, err := r.readPending(slot)
 	require.NoError(t, err)
-	require.Equal(t, "", pending.PolicyHash)
 	require.False(t, pending.Work)
 
-	require.NoError(t, r.savePending(slot, "abc", true))
+	require.NoError(t, r.savePending(slot, true))
 	pending, err = r.readPending(slot)
 	require.NoError(t, err)
-	require.Equal(t, "abc", pending.PolicyHash)
 	require.True(t, pending.Work)
 
-	require.NoError(t, r.clearPendingWork(slot, "abc"))
+	require.NoError(t, r.savePending(slot, false))
 	pending, err = r.readPending(slot)
 	require.NoError(t, err)
-	require.Equal(t, "abc", pending.PolicyHash)
 	require.False(t, pending.Work)
 
 	path := registryAuthPendingPath(r.stateDir, slot)
@@ -437,25 +441,27 @@ func TestRegistryAuthFailureOutcome(t *testing.T) {
 	require.Equal(t, registryAuthRequeue, after)
 }
 
-func TestWriteFileIfChanged(t *testing.T) {
+func TestWriteNodeFile(t *testing.T) {
 	t.Parallel()
 
-	dir := t.TempDir()
-	path := filepath.Join(dir, "out")
+	root, err := isolation.NewDirRoot("slot1", t.TempDir())
+	require.NoError(t, err)
 
-	changed, err := writeFileIfChanged(path, []byte("one"), 0o644)
+	target := confine(root, "/etc/out", false)
+
+	changed, err := writeNodeFile(target, []byte("one"), 0o644)
 	require.NoError(t, err)
 	require.True(t, changed)
 
-	changed, err = writeFileIfChanged(path, []byte("one"), 0o644)
+	changed, err = writeNodeFile(target, []byte("one"), 0o644)
 	require.NoError(t, err)
 	require.False(t, changed)
 
-	changed, err = writeFileIfChanged(path, []byte("two"), 0o644)
+	changed, err = writeNodeFile(target, []byte("two"), 0o644)
 	require.NoError(t, err)
 	require.True(t, changed)
 
-	data, err := os.ReadFile(path)
+	data, err := os.ReadFile(root.Path("/etc/out"))
 	require.NoError(t, err)
 	require.Equal(t, []byte("two"), data)
 }
