@@ -939,12 +939,9 @@ async fn execute(
             Ok(Value::Published)
         }
         Work::Publish(metadata) => {
-            // A fill queued while the cache was cached may arrive after the
-            // switch to passthrough and its one-time purge. Drop it so the
-            // catalog never retains passthrough metadata.
-            if !local.fill.passthrough(&metadata.version.object.cache) {
-                local.metadata.publish_version(metadata)?;
-            }
+            // The catalog drops passthrough metadata itself, including a fill
+            // queued before a switch to passthrough.
+            local.metadata.publish_version(metadata)?;
             Ok(Value::Published)
         }
         Work::Retained(version) => local

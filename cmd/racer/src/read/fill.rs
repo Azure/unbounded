@@ -2248,13 +2248,13 @@ impl Fill {
         observation: crate::retention::Observation,
         scope: &RequestScope,
     ) {
-        if self.passthrough(&result.metadata.version.object.cache)
-            || self
-                .dependencies
-                .writer
-                .retention()
-                .owned_only(result.plaintext.page())
-                .eligible()
+        // Only a memory hit refreshes, and memory never serves a passthrough page.
+        if self
+            .dependencies
+            .writer
+            .retention()
+            .owned_only(result.plaintext.page())
+            .eligible()
         {
             return;
         }
@@ -2302,11 +2302,6 @@ impl Fill {
         observation: crate::retention::Observation,
     ) {
         if !observation.eligible() || copy.validate_metadata().is_err() {
-            return;
-        }
-        // Defense in depth: a passthrough cache never writes to disk, even
-        // under a decision latched before its mode changed.
-        if self.passthrough(&copy.metadata.version.object.cache) {
             return;
         }
         let id = &copy.ciphertext.envelope().page.clone();
