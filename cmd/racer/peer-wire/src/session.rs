@@ -98,7 +98,7 @@ impl Proof {
     }
 }
 
-#[cfg(feature = "test-util")]
+#[cfg(any(test, feature = "test-util"))]
 impl std::ops::Deref for Session {
     type Target = SessionState;
 
@@ -107,7 +107,7 @@ impl std::ops::Deref for Session {
     }
 }
 
-#[cfg(feature = "test-util")]
+#[cfg(any(test, feature = "test-util"))]
 impl std::ops::DerefMut for Session {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.state
@@ -598,7 +598,7 @@ fn verify_session(
     ))
 }
 
-#[cfg(feature = "test-util")]
+#[cfg(any(test, feature = "test-util"))]
 pub mod test_util {
     use super::*;
 

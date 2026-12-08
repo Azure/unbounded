@@ -18,7 +18,7 @@ pub use chains::{Carrier, Chain, MAX_CHAIN_BYTES, fingerprint, resolve};
 pub use session::{Context, Session, accept, connect, install_session};
 
 /// Test-only inspection and malformed-frame construction for adapter regressions.
-#[cfg(feature = "test-util")]
+#[cfg(any(test, feature = "test-util"))]
 pub mod test_util {
     use super::*;
 
