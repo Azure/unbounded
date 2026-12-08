@@ -22,6 +22,8 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/util/workqueue"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/yaml"
@@ -143,7 +145,7 @@ func TestRegistryAuthPublishesTheManagedPolicyOnce(t *testing.T) {
 	cfg := desiredPolicy(t, source)
 	env := testEnv(t, source, registryAuthFlexNode("flex-a", nil, ""))
 
-	operations, result, err := planRegistryAuth(t.Context(), env)
+	operations, result, err := planRegistryAuth(t.Context(), env, nil)
 	require.NoError(t, err)
 	require.Len(t, operations, 1, "one ConfigMap write delivers the policy to every node")
 	require.Equal(t, component.OpApply, operations[0].Kind)
@@ -157,7 +159,7 @@ func TestRegistryAuthPublishesTheManagedPolicyOnce(t *testing.T) {
 
 	// Every node watches the publication, so an unchanged policy is not
 	// written again.
-	operations, _, err = planRegistryAuth(t.Context(), env)
+	operations, _, err = planRegistryAuth(t.Context(), env, nil)
 	require.NoError(t, err)
 	require.Empty(t, operations)
 }
@@ -168,7 +170,7 @@ func TestRegistryAuthReadyWhenNodesReportTheDesiredPolicy(t *testing.T) {
 	env := testEnv(t, source, publishedPolicy(t, cfg),
 		registryAuthFlexNode("flex-a", reported(cfg.PolicyID(), registryauth.StateConfigured), ""))
 
-	operations, result, err := planRegistryAuth(t.Context(), env)
+	operations, result, err := planRegistryAuth(t.Context(), env, nil)
 	require.NoError(t, err)
 	require.Empty(t, operations)
 	require.True(t, result.Ready, result.Message)
@@ -183,7 +185,7 @@ func TestRegistryAuthFailedWhenANodeSpendsItsRestartBudget(t *testing.T) {
 		registryAuthFlexNode("flex-a", reported(cfg.PolicyID(), registryauth.StateConfigured), ""),
 		registryAuthFlexNode("flex-b", reported(cfg.PolicyID(), registryauth.StateFailed), "kubelet did not become healthy"))
 
-	_, result, err := planRegistryAuth(t.Context(), env)
+	_, result, err := planRegistryAuth(t.Context(), env, nil)
 	require.NoError(t, err)
 	require.False(t, result.Ready)
 	require.Equal(t, "RegistryAuthFailed", result.Reason)
@@ -220,7 +222,7 @@ func TestRegistryAuthInstallingNamesTheFirstUnconvergedNode(t *testing.T) {
 				registryAuthFlexNode("flex-a", tc.reported, tc.message),
 				registryAuthFlexNode("flex-b", reported(cfg.PolicyID(), registryauth.StateConfigured), ""))
 
-			_, result, err := planRegistryAuth(t.Context(), env)
+			_, result, err := planRegistryAuth(t.Context(), env, nil)
 			require.NoError(t, err)
 			require.False(t, result.Ready)
 			require.Equal(t, "RegistryAuthInstalling", result.Reason)
@@ -236,7 +238,7 @@ func TestRegistryAuthInstallingNamesTheFirstUnconvergedNode(t *testing.T) {
 func TestRegistryAuthExternalWithoutPublicationWritesNothing(t *testing.T) {
 	env := testEnv(t, authSource("mode: external"), registryAuthFlexNode("flex-a", nil, ""))
 
-	operations, result, err := planRegistryAuth(t.Context(), env)
+	operations, result, err := planRegistryAuth(t.Context(), env, nil)
 	require.NoError(t, err)
 	require.Empty(t, operations)
 	require.True(t, result.Ready, result.Message)
@@ -248,7 +250,7 @@ func TestRegistryAuthExternalReplacesAManagedPublication(t *testing.T) {
 	env := testEnv(t, authSource("mode: external"), publishedPolicy(t, managed),
 		registryAuthFlexNode("flex-a", reported(managed.PolicyID(), registryauth.StateConfigured), ""))
 
-	operations, result, err := planRegistryAuth(t.Context(), env)
+	operations, result, err := planRegistryAuth(t.Context(), env, nil)
 	require.NoError(t, err)
 	require.Len(t, operations, 1)
 	require.False(t, result.Ready, "the node still runs the managed provider")
@@ -264,7 +266,7 @@ func TestRegistryAuthExternalReplacesAManagedPublication(t *testing.T) {
 	delete(node.Labels, registryauth.StateLabel)
 	require.NoError(t, env.Client.Update(t.Context(), &node))
 
-	operations, result, err = planRegistryAuth(t.Context(), env)
+	operations, result, err = planRegistryAuth(t.Context(), env, nil)
 	require.NoError(t, err)
 	require.Empty(t, operations)
 	require.True(t, result.Ready, result.Message)
@@ -280,7 +282,7 @@ func TestRegistryAuthManagedPolicyNeedsTheDefaultNamespace(t *testing.T) {
 	env := testEnv(t, source, registryAuthFlexNode("flex-a", nil, ""))
 	env.Namespace = source.Namespace
 
-	operations, result, err := planRegistryAuth(t.Context(), env)
+	operations, result, err := planRegistryAuth(t.Context(), env, nil)
 	require.NoError(t, err)
 	require.Empty(t, operations)
 	require.False(t, result.Ready)
@@ -296,7 +298,7 @@ func TestRegistryAuthRetiresLegacyInstaller(t *testing.T) {
 	legacyMarker := &corev1.ConfigMap{ObjectMeta: ownedAuthMetadata()}
 	env := testEnv(t, source, node, legacyDaemonSet, legacyAccount, legacyMarker)
 
-	operations, result, err := planRegistryAuth(t.Context(), env)
+	operations, result, err := planRegistryAuth(t.Context(), env, nil)
 	require.NoError(t, err)
 	require.True(t, result.Ready)
 
@@ -316,7 +318,7 @@ func TestRegistryAuthRetiresLegacyInstaller(t *testing.T) {
 
 func TestRegistryAuthNoFlexNodesIsReady(t *testing.T) {
 	t.Run("external", func(t *testing.T) {
-		operations, result, err := planRegistryAuth(t.Context(), testEnv(t, authSource("mode: external")))
+		operations, result, err := planRegistryAuth(t.Context(), testEnv(t, authSource("mode: external")), nil)
 		require.NoError(t, err)
 		require.Empty(t, operations)
 		require.True(t, result.Ready)
@@ -325,7 +327,7 @@ func TestRegistryAuthNoFlexNodesIsReady(t *testing.T) {
 
 	// The policy is still published, for the nodes that join later.
 	t.Run("managed", func(t *testing.T) {
-		operations, result, err := planRegistryAuth(t.Context(), testEnv(t, authSource("")))
+		operations, result, err := planRegistryAuth(t.Context(), testEnv(t, authSource("")), nil)
 		require.NoError(t, err)
 		require.Len(t, operations, 1)
 		require.True(t, result.Ready)
@@ -373,6 +375,37 @@ func TestRegistryAuthNodePredicateReactsToMembershipAndReportedState(t *testing.
 
 	require.False(t, p.Create(event.CreateEvent{Object: other}), "a node outside the fleet is ignored")
 	require.False(t, p.Update(event.UpdateEvent{ObjectOld: other, ObjectNew: otherChanged}))
+}
+
+// TestRegistryAuthNodeEventsCoalesceReportedState verifies that a node joining
+// the fleet runs a pass at once, while many reported-state changes share one
+// pass after the coalescing delay.
+func TestRegistryAuthNodeEventsCoalesceReportedState(t *testing.T) {
+	const coalesce = 50 * time.Millisecond
+
+	h := registryAuthNodeHandler(coalesce)
+	q := workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[ctrl.Request]())
+	t.Cleanup(q.ShutDown)
+
+	for i := range 1000 {
+		old := registryAuthFlexNode("flex-a", reported("0123456789abcdef", registryauth.StatePending), fmt.Sprint(i))
+		newer := registryAuthFlexNode("flex-a", reported("0123456789abcdef", registryauth.StatePending), fmt.Sprint(i+1))
+		h.Update(t.Context(), event.UpdateEvent{ObjectOld: old, ObjectNew: newer}, q)
+	}
+
+	require.Zero(t, q.Len(), "reported-state changes must wait for the coalescing delay")
+	require.Eventually(t, func() bool { return q.Len() == 1 }, time.Second, 5*time.Millisecond)
+
+	key, _ := q.Get()
+	q.Done(key)
+	time.Sleep(2 * coalesce)
+	require.Zero(t, q.Len(), "the coalesced changes must share one pass")
+
+	joined := registryAuthFlexNode("flex-b", nil, "")
+	left := joined.DeepCopy()
+	left.Labels = nil
+	h.Update(t.Context(), event.UpdateEvent{ObjectOld: left, ObjectNew: joined}, q)
+	require.Equal(t, 1, q.Len(), "a node joining the fleet must run a pass at once")
 }
 
 func TestExternalCleanupRevokesOnlyOwnedIdentityUseBinding(t *testing.T) {
@@ -454,7 +487,7 @@ func TestRegistryAuthBoundedAt10kNodes(t *testing.T) {
 			require.NoError(t, env.Client.Create(t.Context(), node))
 		}
 
-		operations, _, err := planRegistryAuth(t.Context(), env)
+		operations, _, err := planRegistryAuth(t.Context(), env, nil)
 		require.NoError(t, err)
 		require.Len(t, operations, 1, "one ConfigMap write delivers the policy to every node")
 		executeRegistryAuth(t, env, operations)
@@ -468,7 +501,7 @@ func TestRegistryAuthBoundedAt10kNodes(t *testing.T) {
 		reader := &countingClient{Client: env.Client}
 		env.Client = reader
 
-		operations, result, err := planRegistryAuth(t.Context(), env)
+		operations, result, err := planRegistryAuth(t.Context(), env, nil)
 		require.NoError(t, err)
 		require.Empty(t, operations, "a converged fleet costs no writes")
 		require.True(t, result.Ready, result.Message)

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"sync/atomic"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -16,8 +17,11 @@ import (
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/util/workqueue"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	"github.com/Azure/unbounded/cmd/unbounded-operator/internal/component"
@@ -30,6 +34,48 @@ const (
 	registryAuthHash         = "unbounded-cloud.io/registry-auth-config-hash"
 	registryAuthAudienceName = "gantry-acr-kubelet-token-audience"
 )
+
+// registryAuthStatusCoalesce is how long the operator gathers registry-auth
+// status changes on Nodes into one pass. A rollout across 10,000 nodes reports
+// about 17 changes a second; each would otherwise run every component.
+const registryAuthStatusCoalesce = 10 * time.Second
+
+// registryAuthNodeHandler enqueues the singleton request for the Node events
+// registryAuthNodePredicate admits. A node joining or leaving the fleet changes
+// the audience grant and the restart window, so it runs a pass at once; a
+// change in a node's reported state waits up to coalesce, and the changes that
+// arrive meanwhile share that pass.
+func registryAuthNodeHandler(coalesce time.Duration) handler.TypedEventHandler[client.Object, ctrl.Request] {
+	request := ctrl.Request{NamespacedName: client.ObjectKey{Name: component.SingletonRequestName}}
+
+	return handler.TypedFuncs[client.Object, ctrl.Request]{
+		CreateFunc: func(_ context.Context, _ event.CreateEvent, q workqueue.TypedRateLimitingInterface[ctrl.Request]) {
+			q.Add(request)
+		},
+		DeleteFunc: func(_ context.Context, _ event.DeleteEvent, q workqueue.TypedRateLimitingInterface[ctrl.Request]) {
+			q.Add(request)
+		},
+		GenericFunc: func(_ context.Context, _ event.GenericEvent, q workqueue.TypedRateLimitingInterface[ctrl.Request]) {
+			q.Add(request)
+		},
+		UpdateFunc: func(_ context.Context, ev event.UpdateEvent, q workqueue.TypedRateLimitingInterface[ctrl.Request]) {
+			if registryAuthEligibleNode(ev.ObjectOld) != registryAuthEligibleNode(ev.ObjectNew) {
+				q.Add(request)
+
+				return
+			}
+
+			q.AddAfter(request, coalesce)
+		},
+	}
+}
+
+// legacyRetirement remembers that the legacy per-node installer's objects are
+// gone, so later passes stop reading them from the API server. Nil remembers
+// nothing.
+type legacyRetirement struct {
+	done atomic.Bool
+}
 
 // registryAuthNodePredicate enqueues a gantry re-reconcile when a Linux AKS Flex
 // node joins or leaves the fleet, or reports a new registry-auth state in its
@@ -73,7 +119,7 @@ func registryAuthStatusChanged(oldNode, newNode client.Object) bool {
 // labels on the cached Flex nodes. Delivery costs one ConfigMap write per policy
 // change and readiness costs no API calls, whatever the fleet size. The legacy
 // gantry-acr-auth DaemonSet that installed the provider per node is retired.
-func planRegistryAuth(ctx context.Context, env *component.Env) ([]component.Operation, *component.Result, error) {
+func planRegistryAuth(ctx context.Context, env *component.Env, legacy *legacyRetirement) ([]component.Operation, *component.Result, error) {
 	var source corev1.ConfigMap
 	if err := env.Client.Get(ctx, client.ObjectKey{Namespace: env.Namespace, Name: configName}, &source); apierrors.IsNotFound(err) {
 		defaultConfig, err := env.DefaultConfigMap(gantrymanifests.Manifests, configName, "gantry")
@@ -93,16 +139,25 @@ func planRegistryAuth(ctx context.Context, env *component.Env) ([]component.Oper
 
 	// Retire the legacy per-node installer DaemonSet (and its ServiceAccount)
 	// once the agent path owns the configuration. The legacy ConfigMap marker
-	// and its RBAC/Lease are cleaned up alongside.
-	cleanup, err := planRetireLegacyRegistryAuth(ctx, env)
-	if err != nil {
-		return nil, nil, err
+	// and its RBAC/Lease are cleaned up alongside. Once a pass finds none to
+	// delete, later passes skip the reads.
+	var cleanup []component.Operation
+	if legacy == nil || !legacy.done.Load() {
+		cleanup, err = planRetireLegacyRegistryAuth(ctx, env)
+		if err != nil {
+			return nil, nil, err
+		}
+
+		if legacy != nil && len(cleanup) == 0 {
+			legacy.done.Store(true)
+		}
 	}
 
 	// Node agents have no setting for the operator's namespace, so they read
 	// the policy from the default one, and a managed policy published anywhere
 	// else would never reach them.
-	if cfg.PolicyID() != registryauth.ExternalPolicyID && env.Namespace != registryauth.PolicyNamespace {
+	policyID := cfg.PolicyID()
+	if policyID != registryauth.ExternalPolicyID && env.Namespace != registryauth.PolicyNamespace {
 		res := component.NotReady("RegistryAuthNamespace", fmt.Sprintf(
 			"managed registry auth needs the operator in namespace %s, where node agents read the policy; it runs in %s",
 			registryauth.PolicyNamespace, env.Namespace))
@@ -120,7 +175,7 @@ func planRegistryAuth(ctx context.Context, env *component.Env) ([]component.Oper
 		return nil, nil, err
 	}
 
-	return append(operations, cleanup...), registryAuthResult(nodes, cfg.PolicyID()), nil
+	return append(operations, cleanup...), registryAuthResult(nodes, policyID), nil
 }
 
 // planRegistryAuthPublication publishes cfg as the node policy when its PolicyID
@@ -143,16 +198,12 @@ func planRegistryAuthPublication(ctx context.Context, env *component.Env, cfg re
 		return nil, fmt.Errorf("read published node policy: %w", err)
 	default:
 		published, err := registryauth.ParsePublication(current.Data[registryauth.PolicyKey])
-		if err == nil && published.Policy.PolicyID() == cfg.PolicyID() {
+		if err == nil && published.PolicyID == cfg.PolicyID() {
 			return nil, nil
 		}
 	}
 
-	data, err := json.Marshal(registryauth.Publication{
-		Policy:               cfg,
-		PublishedAt:          time.Now().UTC().Truncate(time.Second),
-		RestartWindowSeconds: int64(registryauth.RestartWindow(nodes) / time.Second),
-	})
+	data, err := json.Marshal(registryauth.NewPublication(cfg, time.Now().UTC().Truncate(time.Second), nodes))
 	if err != nil {
 		return nil, fmt.Errorf("encode node policy: %w", err)
 	}

@@ -8,34 +8,94 @@ import (
 
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
+	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/Azure/unbounded/cmd/unbounded-operator/internal/component"
 	"github.com/Azure/unbounded/internal/registryauth"
 )
 
 // TestRegistryAuthRetiresOnlyOwnedLegacyObjects verifies that the operator
-// deletes the per-node installer DaemonSet, ServiceAccount and ConfigMap marker
-// only when it owns them, and leaves an unowned object at the same name alone.
+// deletes each object of the per-node installer only when it owns it, leaves an
+// unowned object at the same name alone, and deletes the DaemonSet first and the
+// objects its pods used after it.
 func TestRegistryAuthRetiresOnlyOwnedLegacyObjects(t *testing.T) {
-	owned := &appsv1.DaemonSet{ObjectMeta: ownedAuthMetadata()}
-	foreign := &appsv1.DaemonSet{ObjectMeta: metav1.ObjectMeta{
-		Name: registryAuthName, Namespace: component.DefaultNamespace,
-		Labels: map[string]string{"app.kubernetes.io/managed-by": "customer"},
-	}}
+	legacy := func(owned bool) []client.Object {
+		metadata := ownedAuthMetadata()
+		if !owned {
+			metadata.Labels = map[string]string{"app.kubernetes.io/managed-by": "customer"}
+		}
 
-	// Owned DaemonSet: retired (deleted).
-	env := testEnv(t, authSource("mode: external"), owned)
-	operations, _, err := planRegistryAuth(t.Context(), env)
-	require.NoError(t, err)
-	require.Contains(t, kindsOfDeletions(operations), "DaemonSet")
+		lease := metadata
+		lease.Name = "gantry-acr-auth-restart"
 
-	// Unowned DaemonSet at the same name: not deleted.
-	env = testEnv(t, authSource("mode: external"), foreign)
-	operations, _, err = planRegistryAuth(t.Context(), env)
+		return []client.Object{
+			&appsv1.DaemonSet{ObjectMeta: metadata},
+			&corev1.ServiceAccount{ObjectMeta: metadata},
+			&rbacv1.RoleBinding{ObjectMeta: metadata},
+			&rbacv1.Role{ObjectMeta: metadata},
+			&coordinationv1.Lease{ObjectMeta: lease},
+			&corev1.ConfigMap{ObjectMeta: metadata},
+		}
+	}
+
+	env := testEnv(t, append(legacy(true), authSource("mode: external"))...)
+	operations, _, err := planRegistryAuth(t.Context(), env, nil)
 	require.NoError(t, err)
-	require.NotContains(t, kindsOfDeletions(operations), "DaemonSet", "an unowned DaemonSet must not be retired")
+
+	var (
+		deleted []string
+		earlier []component.ObjectRef
+	)
+
+	for _, op := range operations {
+		if op.Kind != component.OpDelete {
+			continue
+		}
+
+		deleted = append(deleted, op.Object.GetKind())
+		require.Subset(t, op.DependsOn, earlier, "%s must be deleted after the legacy objects before it", op.Object.GetKind())
+		earlier = append(earlier, op.Ref())
+	}
+
+	require.Equal(t, []string{"DaemonSet", "ServiceAccount", "RoleBinding", "Role", "Lease", "ConfigMap"}, deleted)
+
+	env = testEnv(t, append(legacy(false), authSource("mode: external"))...)
+	operations, _, err = planRegistryAuth(t.Context(), env, nil)
+	require.NoError(t, err)
+	require.Empty(t, kindsOfDeletions(operations), "unowned objects at the legacy names must not be retired")
+}
+
+// TestRegistryAuthStopsReadingRetiredLegacyObjects verifies that once a pass
+// finds no legacy object to delete, later passes stop reading them.
+func TestRegistryAuthStopsReadingRetiredLegacyObjects(t *testing.T) {
+	daemonSet := &appsv1.DaemonSet{ObjectMeta: ownedAuthMetadata()}
+	counting := &countingClient{Client: testEnv(t, authSource("mode: external"), daemonSet).Client}
+	env := &component.Env{Client: counting, Namespace: component.DefaultNamespace}
+	legacy := &legacyRetirement{}
+
+	operations, _, err := planRegistryAuth(t.Context(), env, legacy)
+	require.NoError(t, err)
+	require.True(t, kindsOfDeletions(operations)["DaemonSet"])
+	require.False(t, legacy.done.Load(), "legacy objects still to delete must be read again")
+
+	require.NoError(t, counting.Delete(t.Context(), daemonSet))
+
+	_, _, err = planRegistryAuth(t.Context(), env, legacy)
+	require.NoError(t, err)
+	require.True(t, legacy.done.Load())
+
+	before := counting.gets
+	_, _, err = planRegistryAuth(t.Context(), env, legacy)
+	require.NoError(t, err)
+
+	reads := counting.gets - before
+	counting.gets = 0
+	_, _, err = planRegistryAuth(t.Context(), env, nil)
+	require.NoError(t, err)
+	require.Equal(t, reads+6, counting.gets, "a pass without the memo reads the six legacy objects the memo skips")
 }
 
 // kindsOfDeletions returns the set of object kinds that a plan deletes.
@@ -60,7 +120,7 @@ func TestRegistryAuthLeavesNodeLabelsToTheAgents(t *testing.T) {
 	node := registryAuthFlexNode("flex-a", reported("0123456789abcdef", registryauth.StateConfigured), "")
 	env := testEnv(t, authSource("mode: external"), node)
 
-	operations, result, err := planRegistryAuth(t.Context(), env)
+	operations, result, err := planRegistryAuth(t.Context(), env, nil)
 	require.NoError(t, err)
 	require.Empty(t, operations, "the operator must not write Node labels or republish the external policy")
 	require.False(t, result.Ready)

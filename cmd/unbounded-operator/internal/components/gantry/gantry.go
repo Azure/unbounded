@@ -101,10 +101,12 @@ type artifactStreamingConfig struct {
 }
 
 // Component reconciles the gantry cluster singleton.
-type Component struct{}
+type Component struct {
+	legacyRegistryAuth *legacyRetirement
+}
 
 // New returns the gantry cluster component.
-func New() component.ClusterComponent { return Component{} }
+func New() component.ClusterComponent { return Component{legacyRegistryAuth: &legacyRetirement{}} }
 
 // Name implements component.ClusterComponent.
 func (Component) Name() string { return "gantry" }
@@ -270,7 +272,7 @@ func (c Component) Plan(ctx context.Context, env *component.Env, sites []unbound
 		plan.Add(op)
 	}
 
-	authOperations, authResult, err := planRegistryAuth(ctx, env)
+	authOperations, authResult, err := planRegistryAuth(ctx, env, c.legacyRegistryAuth)
 	if err != nil {
 		return nil, component.Result{}, err
 	}
@@ -338,8 +340,8 @@ func (Component) SetupWatches(b *builder.Builder, env *component.Env) {
 	// A Linux AKS Flex node joining or leaving, or reporting a new registry-auth
 	// state, re-reads the fleet's readiness. The watch is metadata-only and maps
 	// to the singleton request, so it neither caches full Nodes nor fans out per
-	// node.
-	b.WatchesMetadata(&corev1.Node{}, env.RequestSingleton(),
+	// node, and reported states are coalesced into one pass.
+	b.WatchesMetadata(&corev1.Node{}, registryAuthNodeHandler(registryAuthStatusCoalesce),
 		builder.WithPredicates(registryAuthNodePredicate()))
 	b.Watches(&coordinationv1.Lease{}, env.RequestSingleton(),
 		builder.WithPredicates(chairLeaseDeletePredicate(env.Namespace)))

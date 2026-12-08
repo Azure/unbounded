@@ -39,7 +39,7 @@ func TestRegistryAuthPolicyDoesNotModifyGantryConfiguration(t *testing.T) {
 			require.Nil(t, op)
 			require.Equal(t, confighash.Sum(source), hash)
 
-			operations, _, err := planRegistryAuth(t.Context(), env)
+			operations, _, err := planRegistryAuth(t.Context(), env, nil)
 			if mode == "managed" {
 				require.ErrorContains(t, err, "requires its registry in Gantry upstream_registries")
 			} else {
