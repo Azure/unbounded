@@ -23,7 +23,6 @@ use futures::FutureExt;
 use futures::channel::oneshot;
 use futures::future::{LocalBoxFuture, Shared};
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 use std::future::poll_fn;
 use std::pin::Pin;
 use std::rc::Rc;
@@ -37,10 +36,9 @@ pub type FlightResult = Result<AcquiredPage>;
 
 type Receiver = Shared<LocalBoxFuture<'static, FlightResult>>;
 
-#[cfg(not(any(test, feature = "dst")))]
-type FlightHashState = std::collections::hash_map::RandomState;
-#[cfg(any(test, feature = "dst"))]
-type FlightHashState = crate::runtime::HashState;
+/// Fixed-seed hashing: iteration order is insertion order in production and
+/// simulation alike.
+type FlightHash = std::hash::BuildHasherDefault<std::collections::hash_map::DefaultHasher>;
 
 /// Local cap in addition to shared admission quotas.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -59,7 +57,7 @@ pub struct Flights {
 
     limits: FlightLimits,
 
-    entries: RefCell<HashMap<PageId, Entry, FlightHashState>>,
+    entries: RefCell<indexmap::IndexMap<PageId, Entry, FlightHash>>,
 
     next_entry: Cell<u64>,
 
@@ -390,7 +388,7 @@ impl FlightLeader {
         let removed = {
             let mut entries = self.flights.entries.borrow_mut();
             if entries.get(&self.page).is_some_and(|e| e.id == self.entry) {
-                entries.remove(&self.page)
+                entries.shift_remove(&self.page)
             } else {
                 None
             }
@@ -479,7 +477,7 @@ impl Flights {
             admission: admission.clone(),
             availability,
             limits,
-            entries: RefCell::new(HashMap::with_hasher(FlightHashState::default())),
+            entries: RefCell::new(indexmap::IndexMap::with_hasher(FlightHash::default())),
             next_entry: Cell::new(0),
             stopping: Cell::new(false),
             drain: RefCell::new(None),
@@ -913,9 +911,7 @@ impl Flights {
         let queue = self.waiting.snapshot(now);
         let ticket = ticket.and_then(|ticket| ticket.ticket.as_ref());
         let entries = self.entries.borrow();
-        let mut sampled: Vec<&Entry> = entries.values().collect();
-        sampled.sort_unstable_by_key(|entry| entry.id);
-        let mut sampled = sampled.into_iter();
+        let mut sampled = entries.values();
         let entries_sample = std::array::from_fn(|_| {
             sampled.next().map(|entry| {
                 let observation = entry.diagnostic.as_ref().map(|d| d.0.get());

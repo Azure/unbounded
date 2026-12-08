@@ -1127,6 +1127,13 @@ notices:
         link: https://docs.rs/crate/toml/0.9.12+spec-1.1.0/source/LICENSE-APACHE
       - name: MIT License
         link: https://docs.rs/crate/toml/0.9.12+spec-1.1.0/source/LICENSE-MIT
+  - dependency: tracing
+    ecosystem: cargo
+    copyright:
+      - Copyright (c) 2019 Tokio Contributors
+    license:
+      - name: MIT License
+        link: https://docs.rs/crate/tracing/0.1.44/source/LICENSE
   - dependency: x509-parser
     ecosystem: cargo
     copyright:

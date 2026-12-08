@@ -26,10 +26,14 @@ use super::{
     Error, MAX_REFRESH_ATTEMPTS, MAX_WAITERS, RefreshPurpose, Result, Settlement,
     refresh_settlement,
 };
-use std::collections::hash_map::RandomState;
-use std::collections::{BTreeMap, HashMap};
-use std::hash::{BuildHasher, Hash};
+use indexmap::IndexMap;
+use std::collections::BTreeMap;
+use std::hash::{BuildHasherDefault, Hash};
 use std::time::Instant;
+
+/// Fixed-seed hashing: cohort iteration order is insertion order in production
+/// and simulation alike.
+type FixedHash = BuildHasherDefault<std::collections::hash_map::DefaultHasher>;
 
 /// Opaque wake target chosen by the driver (for example, a simulated task id).
 pub type Token = u64;
@@ -190,10 +194,10 @@ fn budget_gate(now: Instant, deadline: Instant, attempts: u32) -> Result<()> {
 }
 
 /// Worker-local metadata refresh cohorts. `M` is the shared observation.
-pub struct MetadataCohort<Obj, M, S = RandomState, T = Token> {
-    cohorts: HashMap<(CohortKey<Obj>, u64), Cohort<M, T>, S>,
+pub struct MetadataCohort<Obj, M, T = Token> {
+    cohorts: IndexMap<(CohortKey<Obj>, u64), Cohort<M, T>, FixedHash>,
     /// The cohort still admitting callers for each key.
-    open: HashMap<CohortKey<Obj>, u64, S>,
+    open: IndexMap<CohortKey<Obj>, u64, FixedHash>,
     /// Maximum keys admitting at once.
     limit: usize,
     /// Waiters attached across open and settled cohorts.
@@ -205,18 +209,17 @@ pub struct MetadataCohort<Obj, M, S = RandomState, T = Token> {
     retired: Option<Vec<T>>,
 }
 
-impl<Obj, M, S, T> MetadataCohort<Obj, M, S, T>
+impl<Obj, M, T> MetadataCohort<Obj, M, T>
 where
     Obj: Eq + Hash + Clone,
     M: Clone,
-    S: BuildHasher + Clone,
 {
     /// At most `cohorts` keys admit at a time and at most `cohorts * MAX_WAITERS` waiters are
     /// attached.
-    pub fn with_limits(cohorts: usize, _now: Instant, hasher: S) -> Self {
+    pub fn with_limits(cohorts: usize, _now: Instant) -> Self {
         Self {
-            cohorts: HashMap::with_hasher(hasher.clone()),
-            open: HashMap::with_hasher(hasher),
+            cohorts: IndexMap::with_hasher(FixedHash::default()),
+            open: IndexMap::with_hasher(FixedHash::default()),
             limit: cohorts,
             attached: 0,
             next_cohort: 0,
@@ -284,7 +287,7 @@ where
         if self.open.get(key) == Some(&cohort) {
             let k = (key.clone(), cohort);
             if self.cohorts.get(&k).is_none_or(Cohort::settled) {
-                self.open.remove(key);
+                self.open.shift_remove(key);
             }
         }
     }
@@ -561,7 +564,7 @@ where
             }
         }
         if entry.waiters.is_empty() {
-            self.cohorts.remove(&k);
+            self.cohorts.shift_remove(&k);
         } else {
             entry.refresh(None, wakes);
         }
@@ -587,7 +590,7 @@ mod tests {
     fn fx() -> Fx {
         let at = Instant::now();
         Fx {
-            c: MetadataCohort::with_limits(4, at, RandomState::new()),
+            c: MetadataCohort::with_limits(4, at),
             at,
             wakes: Vec::new(),
         }
@@ -770,7 +773,7 @@ mod tests {
     fn opaque_payloads_finish_and_retry() {
         let at = Instant::now();
         let mut c: MetadataCohort<u32, std::result::Result<u64, &'static str>> =
-            MetadataCohort::with_limits(4, at, RandomState::new());
+            MetadataCohort::with_limits(4, at);
         let mut wakes = Vec::new();
         let k = key(RefreshPurpose::Current);
         let deadline = at + Duration::from_secs(10);
@@ -808,7 +811,7 @@ mod tests {
     #[test]
     fn cohort_and_waiter_bounds() {
         let at = Instant::now();
-        let mut c: Cohorts = MetadataCohort::with_limits(1, at, RandomState::new());
+        let mut c: Cohorts = MetadataCohort::with_limits(1, at);
         let mut wakes = Vec::new();
         let deadline = at + Duration::from_secs(10);
         let k = key(RefreshPurpose::Current);
@@ -837,8 +840,7 @@ mod tests {
     fn retained_targets_are_handed_back() {
         let at = Instant::now();
         let deadline = at + Duration::from_secs(10);
-        let mut c: Cohorts =
-            MetadataCohort::with_limits(1, at, RandomState::new()).retain_retired();
+        let mut c: Cohorts = MetadataCohort::with_limits(1, at).retain_retired();
         let mut wakes = Vec::new();
         let k = key(RefreshPurpose::Current);
         let a = c.join(&k, at, deadline, 1, &mut wakes).unwrap();

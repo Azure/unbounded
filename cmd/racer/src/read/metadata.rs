@@ -53,13 +53,7 @@ fn refresh_key(object: &ObjectId, purpose: &RefreshPurpose) -> RefreshKey {
     }
 }
 
-// Match runtime::HashMap's cfg exactly: dependency simulation features must not
-// switch production or integration-test builds to seeded hashing.
-#[cfg(not(any(test, feature = "dst")))]
-type RefreshHashState = std::collections::hash_map::RandomState;
-#[cfg(any(test, feature = "dst"))]
-type RefreshHashState = crate::runtime::HashState;
-type Cohorts = MetadataCohort<ObjectId, Result<ObjectMetadata>, RefreshHashState, WakeTarget>;
+type Cohorts = MetadataCohort<ObjectId, Result<ObjectMetadata>, WakeTarget>;
 
 /// An event of one cohort registration.
 #[derive(Clone, Debug)]
@@ -88,9 +82,7 @@ impl RefreshTable {
     /// registrations, including readers of completed cohorts, are live.
     fn new(capacity: usize, at: Instant) -> Self {
         Self {
-            inner: RefCell::new(
-                Cohorts::with_limits(capacity, at, RefreshHashState::default()).retain_retired(),
-            ),
+            inner: RefCell::new(Cohorts::with_limits(capacity, at).retain_retired()),
             at,
         }
     }
