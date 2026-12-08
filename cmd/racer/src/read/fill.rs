@@ -119,6 +119,39 @@ pub(crate) fn ahead_registered_reserve(total: usize) -> usize {
 
 use racer_core::read::LeaderSource;
 pub(super) use racer_core::read::optional_headroom;
+
+/// How one acquisition runs, chosen by its entry point.
+#[derive(Clone, Copy, Debug)]
+struct AcquireMode {
+    /// The caller needs verified plaintext; otherwise ciphertext is enough.
+    plaintext: bool,
+    /// Record second-sight history; unobserved reads serve writeback and preflights.
+    observe: bool,
+    /// Wait for the flight to finish even after this caller's scope ends: warm gates own
+    /// transfer exclusion until the joined work is done.
+    fence: bool,
+    /// A host-read sealed fetch: a driver that acquires a registered RDMA page leaves it out of
+    /// the memory cache, so the sink's fused pass makes the only copy and its verdict publishes
+    /// it. See [`Fill::publish_acquired_ciphertext`].
+    defer_registered_publish: bool,
+}
+
+impl AcquireMode {
+    const PLAINTEXT: Self = Self {
+        plaintext: true,
+        observe: true,
+        fence: false,
+        defer_registered_publish: false,
+    };
+    const CIPHERTEXT: Self = Self {
+        plaintext: false,
+        ..Self::PLAINTEXT
+    };
+    const UNOBSERVED: Self = Self {
+        observe: false,
+        ..Self::PLAINTEXT
+    };
+}
 #[derive(Clone)]
 pub struct Fill {
     pub(super) dependencies: FillDependencies,
@@ -127,12 +160,6 @@ pub struct Fill {
     pub(super) local_plaintext: Rc<LocalPlaintext>,
     local_plaintext_keys: Rc<LocalPlaintextKeys>,
     diagnostic: Option<DriverDiagnostic>,
-    fence_acquisition: bool,
-    /// Set for a host-read sealed fetch. A flight driver that acquires a
-    /// registered RDMA page then leaves it out of the memory cache, so the
-    /// host-read sink's fused pass makes the only copy; the verdict
-    /// publishes that copy. See [`Self::publish_acquired_ciphertext`].
-    pub(super) defer_registered_publish: bool,
     /// Timers for waiting out local plaintext pressure. Without one, a network fill fails
     /// `Overloaded` once its reclaim attempt cannot make room.
     plaintext_wait: Option<Rc<crate::runtime::Reactor>>,
@@ -823,8 +850,6 @@ impl Fill {
             local_plaintext: Rc::new(LocalPlaintext::default()),
             local_plaintext_keys: Rc::default(),
             diagnostic: None,
-            fence_acquisition: false,
-            defer_registered_publish: false,
             plaintext_wait: None,
         }
     }
@@ -877,16 +902,21 @@ impl Fill {
         budget: &'a mut AcquisitionBudget,
     ) -> Operation<'a, PageResult> {
         Box::pin(async move {
-            match self
-                .acquire_with_prefetch(page, membership, context, scope, budget, true, true)
-                .await?
-            {
-                AcquiredPage::Plaintext(page) => Ok(page),
-                AcquiredPage::Ciphertext(_) => Err(Error::CorruptRecord),
-            }
+            self.acquire_page(
+                page,
+                membership,
+                context,
+                scope,
+                budget,
+                AcquireMode::PLAINTEXT,
+            )
+            .await
+            .and_then(plaintext)
         })
     }
 
+    /// [`Self::acquire`] without recording second-sight history.
+    #[cfg(test)]
     pub(crate) async fn acquire_unobserved(
         &self,
         page: PageId,
@@ -895,13 +925,16 @@ impl Fill {
         scope: &RequestScope,
         budget: &mut AcquisitionBudget,
     ) -> Result<PageResult> {
-        match self
-            .acquire_with_prefetch(page, membership, context, scope, budget, true, false)
-            .await?
-        {
-            AcquiredPage::Plaintext(page) => Ok(page),
-            AcquiredPage::Ciphertext(_) => Err(Error::CorruptRecord),
-        }
+        self.acquire_page(
+            page,
+            membership,
+            context,
+            scope,
+            budget,
+            AcquireMode::UNOBSERVED,
+        )
+        .await
+        .and_then(plaintext)
     }
 
     /// Acquire one page for a host-read sink that verifies and decrypts it on
@@ -925,19 +958,19 @@ impl Fill {
                 .await
                 .map(Fetched::Page);
         }
-        // A host sink copies a registered page out during its decrypt, so an
+        // A host sink copies a registered page out during its decrypt, so a
         // flight driver must not copy it out first for the memory cache.
-        let mut host = self.clone();
-        host.defer_registered_publish = true;
-        let acquired = host
-            .acquire_with_prefetch(
+        let acquired = self
+            .acquire_page(
                 page.clone(),
                 membership.clone(),
                 context,
                 scope,
                 budget,
-                false,
-                true,
+                AcquireMode {
+                    defer_registered_publish: true,
+                    ..AcquireMode::CIPHERTEXT
+                },
             )
             .await?;
         match acquired {
@@ -1083,10 +1116,19 @@ impl Fill {
         scope: &RequestScope,
         budget: &mut AcquisitionBudget,
     ) -> Result<PageResult> {
-        let mut fill = self.clone();
-        fill.fence_acquisition = true;
-        fill.acquire_unobserved(page, membership, context, scope, budget)
-            .await
+        self.acquire_page(
+            page,
+            membership,
+            context,
+            scope,
+            budget,
+            AcquireMode {
+                fence: true,
+                ..AcquireMode::UNOBSERVED
+            },
+        )
+        .await
+        .and_then(plaintext)
     }
 
     pub fn acquire_ciphertext<'a>(
@@ -1099,24 +1141,32 @@ impl Fill {
     ) -> Operation<'a, crate::memory::CiphertextCopy> {
         Box::pin(async move {
             Ok(self
-                .acquire_with_prefetch(page, membership, context, scope, budget, false, true)
+                .acquire_page(
+                    page,
+                    membership,
+                    context,
+                    scope,
+                    budget,
+                    AcquireMode::CIPHERTEXT,
+                )
                 .await?
                 .copy())
         })
     }
 
-    /// Acquire one page with the caller's budget and observation policy.
-    #[allow(clippy::too_many_arguments)] // Keep acquisition inputs and borrowed budget explicit.
-    fn acquire_with_prefetch<'a>(
+    /// Acquire one page with the caller's budget, as `mode` says.
+    fn acquire_page<'a>(
         &'a self,
         page: PageId,
         membership: std::sync::Arc<crate::topology::Membership>,
         context: &'a OriginContext,
         scope: &'a RequestScope,
         budget: &'a mut AcquisitionBudget,
-        plaintext: bool,
-        observe: bool,
+        mode: AcquireMode,
     ) -> Operation<'a, AcquiredPage> {
+        let AcquireMode {
+            plaintext, observe, ..
+        } = mode;
         Box::pin(async move {
             scope.check()?;
             if page.version.object != context.object {
@@ -1164,7 +1214,7 @@ impl Fill {
                             context,
                             scope,
                             budget,
-                            plaintext,
+                            mode,
                             observation,
                             retained.take(),
                         )?;
@@ -1173,7 +1223,7 @@ impl Fill {
                     Joined::Waiter(waiter) => (waiter, None),
                 };
                 let led = returned.is_some();
-                let result = if self.fence_acquisition {
+                let result = if mode.fence {
                     // Warm gates own transfer exclusion until the joined work is done.
                     waiter.settled().await
                 } else {
@@ -1184,7 +1234,7 @@ impl Fill {
                     *budget = remaining;
                 }
                 drop(waiter);
-                if self.fence_acquisition {
+                if mode.fence {
                     scope.check()?;
                 }
                 match result {
@@ -1220,11 +1270,13 @@ impl Fill {
         context: &OriginContext,
         scope: &RequestScope,
         budget: &mut AcquisitionBudget,
-        plaintext: bool,
+        mode: AcquireMode,
         observation: crate::retention::Observation,
         retained: Option<UnverifiedPage>,
     ) -> Result<futures::channel::oneshot::Receiver<AcquisitionBudget>> {
         use std::future::Future;
+
+        let plaintext = mode.plaintext;
 
         let page = leader.page().clone();
         let mut shared_local = false;
@@ -1338,7 +1390,7 @@ impl Fill {
                         fill.persist_verified(page, observation);
                     }
                     if let AcquiredPage::Ciphertext(copy) = &result {
-                        fill.publish_acquired_ciphertext(copy)?;
+                        fill.publish_acquired_ciphertext(copy, mode.defer_registered_publish)?;
                     }
                     let _ = leader.publish(result);
                 }
@@ -1780,7 +1832,6 @@ impl Fill {
         want_plaintext: bool,
     ) -> Result<AcquiredPage> {
         use super::candidates::{AcqInput, AcqIo};
-        use racer_core::read::Source;
         use racer_core::read::acquisition::Terminal;
         let mode = self.mode(&page.version.object.cache);
         if mode == racer_wire::control::CacheMode::PassthroughLocal {
@@ -1861,17 +1912,7 @@ impl Fill {
                 Err(Terminal::Done(done)) => {
                     return match done.result {
                         Ok(source) => {
-                            match source {
-                                Source::Local => {}
-                                Source::Origin => {
-                                    self.metrics.record(Event::OriginFill, 1);
-                                    if let Some(reason) = acquisition.origin_reason() {
-                                        self.metrics
-                                            .record(crate::telemetry::origin_walk_event(reason), 1);
-                                    }
-                                }
-                                Source::Peer => self.metrics.record(Event::PeerHit, 1),
-                            }
+                            self.record_source(source, &acquisition);
                             Ok(acquired.expect("acquired page"))
                         }
                         Err(error) => {
@@ -1890,67 +1931,21 @@ impl Fill {
                 Ok(AcqIo::Origin { id, authority }) => {
                     // The machine funded the attempt before planning the fetch.
                     let authority = policy.authority(&mut acquisition, authority.rank, &operation);
-                    authority.validate(&context.object, page.number)?;
-                    scope.check()?;
-                    // Peer reception owns its ciphertext allocation. Reserve encryption
-                    // output only when this candidate actually needs an origin fill.
-                    let ciphertext = self.observe_reservation(
-                        scope,
-                        page,
-                        FillAdmissionSite::OriginCiphertext,
-                        || {
-                            self.reserve_with_reclamation(
-                                &context.object.cache,
-                                ResourceClass::Ciphertext,
-                                self.encryption_capacity(self.page_plaintext_bytes()?)?,
-                            )
-                        },
-                    )?;
-                    let plaintext = match plaintext.take() {
-                        Some(reserved) => reserved,
-                        None => self.observe_reservation(
-                            scope,
-                            page,
-                            FillAdmissionSite::OriginPlaintext,
-                            || self.reserve_origin_plaintext(&context.object.cache),
-                        )?,
-                    };
-                    match self
-                        .call(
-                            DriverStage::OriginCall,
-                            self.dependencies
-                                .origin
-                                .page_reserved(authority, context, page, plaintext, scope),
-                        )
-                        .await
+                    let result = match self
+                        .origin_fill(page, authority, context, scope, plaintext.take())
+                        .await?
                     {
-                        Ok(origin) => {
-                            acquired = Some(
-                                self.encrypt_origin_page(page, origin, ciphertext, scope)
-                                    .await?
-                                    .into(),
-                            );
-                            AcqInput::Origin { id, result: Ok(()) }
+                        Ok(page) => {
+                            acquired = Some(page);
+                            Ok(())
                         }
-                        Err(error) => AcqInput::Origin {
-                            id,
-                            result: Err(error.try_into()?),
-                        },
-                    }
+                        Err(error) => Err(error),
+                    };
+                    AcqInput::Origin { id, result }
                 }
                 Ok(AcqIo::Publish { id, .. }) => {
                     let result = acquired.as_ref().expect("acquired page");
-                    result.validate_for(page)?;
-                    scope.check()?;
-                    if let AcquiredPage::Plaintext(page) = result {
-                        // Origin encryption already produced a verified whole page. Preserve
-                        // that evidence even when the supplier requested only ciphertext.
-                        self.call(
-                            DriverStage::PublishCall,
-                            self.publish(page.clone(), None, scope),
-                        )
-                        .await?;
-                    }
+                    self.publish_filled(page, result, scope).await?;
                     AcqInput::Published { id, result: Ok(()) }
                 }
                 Ok(io) => {
@@ -1972,6 +1967,93 @@ impl Fill {
             };
             acquisition.feed(input, budget, scope.clock().now())?;
         }
+    }
+
+    /// Count where a finished acquisition found its page.
+    fn record_source(
+        &self,
+        source: racer_core::read::Source,
+        acquisition: &super::candidates::Acquisition,
+    ) {
+        use racer_core::read::Source;
+        match source {
+            Source::Local => {}
+            Source::Origin => {
+                self.metrics.record(Event::OriginFill, 1);
+                if let Some(reason) = acquisition.origin_reason() {
+                    self.metrics
+                        .record(crate::telemetry::origin_walk_event(reason), 1);
+                }
+            }
+            Source::Peer => self.metrics.record(Event::PeerHit, 1),
+        }
+    }
+
+    /// Fetch `page` from origin under `authority` and encrypt it. The outer error ends the
+    /// acquisition; the inner one is the origin's answer for the walk.
+    async fn origin_fill(
+        &self,
+        page: &PageId,
+        authority: &super::candidates::OriginAuthority,
+        context: &OriginContext,
+        scope: &RequestScope,
+        plaintext: Option<crate::admission::Charge>,
+    ) -> Result<std::result::Result<AcquiredPage, racer_core::read::Error>> {
+        authority.validate(&context.object, page.number)?;
+        scope.check()?;
+        // Peer reception owns its ciphertext allocation. Reserve encryption
+        // output only when this candidate actually needs an origin fill.
+        let ciphertext =
+            self.observe_reservation(scope, page, FillAdmissionSite::OriginCiphertext, || {
+                self.reserve_with_reclamation(
+                    &context.object.cache,
+                    ResourceClass::Ciphertext,
+                    self.encryption_capacity(self.page_plaintext_bytes()?)?,
+                )
+            })?;
+        let plaintext = match plaintext {
+            Some(reserved) => reserved,
+            None => {
+                self.observe_reservation(scope, page, FillAdmissionSite::OriginPlaintext, || {
+                    self.reserve_origin_plaintext(&context.object.cache)
+                })?
+            }
+        };
+        match self
+            .call(
+                DriverStage::OriginCall,
+                self.dependencies
+                    .origin
+                    .page_reserved(authority, context, page, plaintext, scope),
+            )
+            .await
+        {
+            Ok(origin) => Ok(Ok(self
+                .encrypt_origin_page(page, origin, ciphertext, scope)
+                .await?
+                .into())),
+            Err(error) => Ok(Err(error.try_into()?)),
+        }
+    }
+
+    /// Publish a page the walk acquired. Origin encryption already produced a verified whole
+    /// page; preserve that evidence even when the supplier requested only ciphertext.
+    async fn publish_filled(
+        &self,
+        page: &PageId,
+        result: &AcquiredPage,
+        scope: &RequestScope,
+    ) -> Result<()> {
+        result.validate_for(page)?;
+        scope.check()?;
+        if let AcquiredPage::Plaintext(page) = result {
+            self.call(
+                DriverStage::PublishCall,
+                self.publish(page.clone(), None, scope),
+            )
+            .await?;
+        }
+        Ok(())
     }
 
     /// Fill `page` from this node's own origin socket, never asking peers. Only a
@@ -2100,13 +2182,17 @@ impl Fill {
             })
     }
 
-    /// Publish an elected acquisition's ciphertext to the memory cache. A
-    /// host-read sealed fetch skips a registered page: publishing copies it
+    /// Publish a flight's ciphertext to the memory cache. A host-read sealed
+    /// fetch (`defer_registered`) skips a registered page: publishing copies it
     /// out of the RDMA buffer, which would leave the sink's fused pass
     /// nothing to do and read the page twice. Its verdict publishes the
     /// detached copy instead ([`Self::sealed_verdict`]).
-    pub(super) fn publish_acquired_ciphertext(&self, copy: &UnverifiedPage) -> Result<()> {
-        if self.defer_registered_publish
+    pub(super) fn publish_acquired_ciphertext(
+        &self,
+        copy: &UnverifiedPage,
+        defer_registered: bool,
+    ) -> Result<()> {
+        if defer_registered
             && copy.copy.ciphertext.is_registered()
             && copy.copy.ciphertext.retained_copy().is_none()
         {
@@ -2583,6 +2669,14 @@ fn response_copy(
 /// any page size other than the cluster's `size` is corrupt: its plaintext
 /// covers different object bytes than this node's ranges slice at, even though
 /// its tag authenticates.
+/// The verified page a plaintext acquisition returns.
+fn plaintext(page: AcquiredPage) -> Result<PageResult> {
+    match page {
+        AcquiredPage::Plaintext(page) => Ok(page),
+        AcquiredPage::Ciphertext(_) => Err(Error::CorruptRecord),
+    }
+}
+
 pub(super) fn validate_copy(
     copy: &crate::memory::CiphertextCopy,
     page: &PageId,

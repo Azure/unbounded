@@ -158,6 +158,34 @@ fn positions(candidates: &Candidates) -> ArrayVec<u32, MAX_HANDOFF> {
         .collect()
 }
 
+/// How an exchange ended before classification, for the candidate trail.
+fn raw_outcome(response: &Result<VerifiedResponse>) -> CandidateOutcome {
+    match response {
+        Err(error) => CandidateOutcome::Error(*error),
+        Ok(response) => match response.response() {
+            PeerResponse::Miss => CandidateOutcome::Miss,
+            response => match super::response_error(response) {
+                Some(error) => CandidateOutcome::ResponseError(error),
+                None => CandidateOutcome::Success,
+            },
+        },
+    }
+}
+
+/// The scope of one peer attempt under `plan`. A child, not a clone: a clone shares
+/// cancellation, so timing it out would cancel the caller too.
+fn attempt_scope(
+    scope: &RequestScope,
+    plan: &racer_core::read::walk::AttemptPlan,
+) -> Result<RequestScope> {
+    let mut attempt_scope = scope.child(scope.request, plan.overall)?;
+    attempt_scope.set_candidate_idle(plan.idle)?;
+    attempt_scope.set_candidate_total(plan.attempt_end)?;
+    attempt_scope.body_deadlines = Some((plan.overall, plan.share));
+    attempt_scope.set_candidate_body_budget(plan.observation, plan.complete_by)?;
+    Ok(attempt_scope)
+}
+
 pub struct CandidatePolicy {
     /// Time and entropy for this worker's candidate walks.
     ctx: racer_io::WorkerCtx,
@@ -1343,12 +1371,7 @@ impl CandidatePolicy {
                 facts.share = crate::telemetry::timestamp(scope.clock(), plan.share);
                 facts.cap = crate::telemetry::timestamp(scope.clock(), attempt_end);
             }
-            // A clone shares cancellation: timing it out would cancel the caller too.
-            let mut attempt_scope = scope.child(scope.request, overall)?;
-            attempt_scope.set_candidate_idle(plan.idle)?;
-            attempt_scope.set_candidate_total(attempt_end)?;
-            attempt_scope.body_deadlines = Some((overall, plan.share));
-            attempt_scope.set_candidate_body_budget(plan.observation, plan.complete_by)?;
+            let attempt_scope = attempt_scope(scope, &plan)?;
             let mut bytes = [0; 16];
             self.ctx
                 .rng
@@ -1400,51 +1423,8 @@ impl CandidatePolicy {
                 exchange.as_mut().poll(cx)
             })
             .await;
-            facts.raw = Some(match &response {
-                Err(error) => CandidateOutcome::Error(*error),
-                Ok(response) => match response.response() {
-                    PeerResponse::Miss => CandidateOutcome::Miss,
-                    response => match super::response_error(response) {
-                        Some(error) => CandidateOutcome::ResponseError(error),
-                        None => CandidateOutcome::Success,
-                    },
-                },
-            });
-            match &response {
-                Err(error) => self.observer.record(
-                    Failure::new(Stage::CandidateExchange, *error)
-                        .request(scope)
-                        .attempt(attempt)
-                        .detail(Detail::Budget {
-                            attempts: budget.remaining_attempts(),
-                        }),
-                ),
-                Ok(response) => {
-                    let error = match response.response() {
-                        PeerResponse::Miss => None,
-                        response => match super::response_error(response) {
-                            Some(
-                                error @ (Error::Overloaded
-                                | Error::FlightFull
-                                | Error::Unavailable
-                                | Error::VersionUnavailable
-                                | Error::IncompatibleMembership),
-                            ) => Some(error),
-                            _ => None,
-                        },
-                    };
-                    if let Some(error) = error {
-                        self.observer.record(
-                            Failure::new(Stage::CandidateResponse, error)
-                                .request(scope)
-                                .attempt(attempt)
-                                .detail(Detail::Budget {
-                                    attempts: budget.remaining_attempts(),
-                                }),
-                        );
-                    }
-                }
-            }
+            facts.raw = Some(raw_outcome(&response));
+            self.observe_exchange(&response, scope, attempt, budget);
             // A verified `StaleMembership` comes from a node that could not resolve this request's
             // membership, so the remote credits it carried were never used: return them.
             if let Ok(response) = &response
@@ -1481,6 +1461,39 @@ impl CandidatePolicy {
             trail.recent.push(facts);
         }
         result
+    }
+
+    /// Record a failed exchange, or a response that refused the request for load or membership.
+    fn observe_exchange(
+        &self,
+        response: &Result<VerifiedResponse>,
+        scope: &RequestScope,
+        attempt: AttemptId,
+        budget: &AcquisitionBudget,
+    ) {
+        let (stage, error) = match response {
+            Err(error) => (Stage::CandidateExchange, *error),
+            Ok(response) => match super::response_error(response.response()) {
+                Some(
+                    error @ (Error::Overloaded
+                    | Error::FlightFull
+                    | Error::Unavailable
+                    | Error::VersionUnavailable
+                    | Error::IncompatibleMembership),
+                ) if !matches!(response.response(), PeerResponse::Miss) => {
+                    (Stage::CandidateResponse, error)
+                }
+                _ => return,
+            },
+        };
+        self.observer.record(
+            Failure::new(stage, error)
+                .request(scope)
+                .attempt(attempt)
+                .detail(Detail::Budget {
+                    attempts: budget.remaining_attempts(),
+                }),
+        );
     }
 
     /// This worker's link health (tests set its silence timing).

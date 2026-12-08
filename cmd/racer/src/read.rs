@@ -570,78 +570,17 @@ impl LocalPageService for Coordinator {
                     object,
                     selector,
                     mode: FetchMode::CopyOnly,
-                } => {
-                    let context = OriginContext {
-                        object: object.clone(),
-                        metadata: None,
-                        authorization: None,
-                    };
-                    self.metadata
-                        .copy_only(selector.clone(), &context, &effective)
-                        .await
-                        .and_then(|value| match value {
-                            Some(metadata) => {
-                                validate_metadata(&metadata, &object, &selector)?;
-                                Ok(PeerResponse::Metadata(metadata))
-                            }
-                            None => Ok(PeerResponse::Miss),
-                        })
-                }
+                } => self.serve_metadata_copy(object, selector, &effective).await,
                 operation => {
                     debug_assert_eq!(action, ServeAction::Acquire);
-                    let mut budget = inherited_budget(&request.route, &effective)?;
-                    let context = self.open_context(request.origin)?;
-                    match operation {
-                        PeerOperation::Page {
-                            page,
-                            mode: FetchMode::Acquire,
-                        } => {
-                            // A remote demand read joining a prefetch flight
-                            // promotes it.
-                            self.streams.directory().prefetch.promote(&page);
-                            self.fill
-                                .acquire_ciphertext(
-                                    page.clone(),
-                                    membership,
-                                    &context,
-                                    &effective,
-                                    &mut budget,
-                                )
-                                .await
-                                .and_then(|page_result| {
-                                    page_result.validate_metadata()?;
-                                    Ok(PeerResponse::Page {
-                                        metadata: page_result.metadata,
-                                        ciphertext: page_result.ciphertext,
-                                    })
-                                })
-                        }
-                        PeerOperation::Metadata {
-                            object,
-                            selector,
-                            mode: FetchMode::Acquire,
-                        } => self
-                            .metadata
-                            .resolve_with_budget(
-                                selector.clone(),
-                                membership,
-                                &context,
-                                &effective,
-                                &mut budget,
-                            )
-                            .await
-                            .and_then(|metadata| {
-                                validate_metadata(&metadata, &object, &selector)?;
-                                Ok(PeerResponse::Metadata(metadata))
-                            }),
-                        PeerOperation::Prefetch { version, action } => {
-                            crate::prefetch::service::serve(
-                                self, version, action, membership, &context, &effective,
-                            )
-                            .await
-                        }
-                        _ => Err(Error::InvalidRequest),
-                    }
+                    self.serve_acquire(
+                        operation,
+                        request.origin,
+                        &request.route,
+                        membership,
+                        &effective,
+                    )
+                    .await
                 }
             };
             match result {
@@ -653,6 +592,82 @@ impl LocalPageService for Coordinator {
                 }
             }
         })
+    }
+}
+
+impl Coordinator {
+    /// A copy-only metadata request: this node's retained descriptor, or a miss.
+    async fn serve_metadata_copy(
+        &self,
+        object: ObjectId,
+        selector: MetadataSelector,
+        scope: &RequestScope,
+    ) -> Result<PeerResponse> {
+        let context = OriginContext {
+            object: object.clone(),
+            metadata: None,
+            authorization: None,
+        };
+        match self
+            .metadata
+            .copy_only(selector.clone(), &context, scope)
+            .await?
+        {
+            Some(metadata) => {
+                validate_metadata(&metadata, &object, &selector)?;
+                Ok(PeerResponse::Metadata(metadata))
+            }
+            None => Ok(PeerResponse::Miss),
+        }
+    }
+
+    /// An acquiring request: open its credentials and acquire with the attempts its route
+    /// carries.
+    async fn serve_acquire(
+        &self,
+        operation: PeerOperation,
+        origin: PeerOriginContext,
+        route: &crate::topology::RouteBudget,
+        membership: std::sync::Arc<crate::topology::Membership>,
+        scope: &RequestScope,
+    ) -> Result<PeerResponse> {
+        let mut budget = inherited_budget(route, scope)?;
+        let context = self.open_context(origin)?;
+        match operation {
+            PeerOperation::Page {
+                page,
+                mode: FetchMode::Acquire,
+            } => {
+                // A remote demand read joining a prefetch flight promotes it.
+                self.streams.directory().prefetch.promote(&page);
+                let page_result = self
+                    .fill
+                    .acquire_ciphertext(page.clone(), membership, &context, scope, &mut budget)
+                    .await?;
+                page_result.validate_metadata()?;
+                Ok(PeerResponse::Page {
+                    metadata: page_result.metadata,
+                    ciphertext: page_result.ciphertext,
+                })
+            }
+            PeerOperation::Metadata {
+                object,
+                selector,
+                mode: FetchMode::Acquire,
+            } => {
+                let metadata = self
+                    .metadata
+                    .resolve_with_budget(selector.clone(), membership, &context, scope, &mut budget)
+                    .await?;
+                validate_metadata(&metadata, &object, &selector)?;
+                Ok(PeerResponse::Metadata(metadata))
+            }
+            PeerOperation::Prefetch { version, action } => {
+                crate::prefetch::service::serve(self, version, action, membership, &context, scope)
+                    .await
+            }
+            _ => Err(Error::InvalidRequest),
+        }
     }
 }
 

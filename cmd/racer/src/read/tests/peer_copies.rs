@@ -2117,14 +2117,13 @@ fn host_read_acquisition_defers_registered_publish_so_the_sink_fuses() {
     let bytes = good.ciphertext.bytes().to_vec();
 
     // Deferred: nothing copied, nothing cached, and the sink fuses.
-    let mut host = f.fill.clone();
-    host.defer_registered_publish = true;
+    let host = f.fill.clone();
     let page = crate::memory::UnverifiedPage {
         copy: registered_copy(&env, &f, &mut w, &good, bytes.clone()),
         disk_token: None,
     };
     let copies = crate::memory::registered_copy_outs();
-    host.publish_acquired_ciphertext(&page).unwrap();
+    host.publish_acquired_ciphertext(&page, true).unwrap();
     assert_eq!(crate::memory::registered_copy_outs(), copies);
     assert!(
         f.fill
@@ -2148,7 +2147,7 @@ fn host_read_acquisition_defers_registered_publish_so_the_sink_fuses() {
         disk_token: None,
     };
     let copies = crate::memory::registered_copy_outs();
-    f.fill.publish_acquired_ciphertext(&page).unwrap();
+    f.fill.publish_acquired_ciphertext(&page, false).unwrap();
     assert_eq!(crate::memory::registered_copy_outs(), copies + 1);
     assert!(page.copy.ciphertext.retained_copy().is_some());
     assert!(
@@ -2214,8 +2213,7 @@ fn ahead_host_read_page_leaves_its_receive_buffer_when_the_pool_is_low() {
     crate::rdma::links::tests::link_up(&env, &mut w);
     let good = encrypted_copy(&mut f);
     let bytes = good.ciphertext.bytes().to_vec();
-    let mut host = f.fill.clone();
-    host.defer_registered_publish = true;
+    let host = f.fill.clone();
     let receive = |w: &mut crate::rdma::links::tests::World| crate::memory::UnverifiedPage {
         copy: registered_copy(&env, &f, w, &good, bytes.clone()),
         disk_token: None,

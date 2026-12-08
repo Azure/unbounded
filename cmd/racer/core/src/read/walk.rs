@@ -399,155 +399,178 @@ impl CandidateWalk {
             self.started = true;
             self.start(budget);
         }
-        let rank = self.config.rank;
-        let continuation = self.config.continuation;
-        'plan: {
-            let Some(canonical) = self.target(self.index) else {
-                break 'plan;
-            };
+        if let Some(canonical) = self.target(self.index) {
             let index = self.index;
             let handoff = canonical >= self.config.owners;
             let granted = handoff && canonical - self.config.owners < self.config.granted;
             if granted && self.config.parallel_granted {
-                // Every granted target from here on, at once.
-                let remaining_opportunities = (self.count - index + 1) as u32 + GRANT_SHARE_DIVISOR;
-                let mut probes = Vec::new();
-                while let Some(canonical) = self.target(self.index)
-                    && canonical >= self.config.owners
-                    && canonical - self.config.owners < self.config.granted
-                {
-                    probes.push(Probe {
-                        index: self.index,
-                        canonical,
-                        mode: Mode::CopyOnly,
-                        remaining_opportunities,
-                        route: RouteMode::FundedRoute,
-                        previous: false,
-                    });
-                    self.index += 1;
-                }
-                self.batch = probes.len();
-                return Ok(Step::Granted(probes));
+                return Ok(self.granted_batch(index));
             }
             if granted {
-                // A successor probe spends its own grant, never the walk's.
-                let child = AcquisitionBudget::new(budget.deadline(), GRANT_ATTEMPTS);
-                self.pending = Some(Pending {
-                    bounded: Some(child),
-                    handoff: true,
-                    delegated: false,
-                    rank0: false,
-                    previous: false,
-                    granted: true,
-                });
-                return Ok(Step::Probe(Probe {
-                    index,
-                    canonical,
-                    mode: Mode::CopyOnly,
-                    // A short time share: the requester waits on this.
-                    remaining_opportunities: (self.count - index + 1) as u32 + GRANT_SHARE_DIVISOR,
-                    route: RouteMode::FundedRoute,
-                    previous: false,
-                }));
+                return Ok(self.granted_probe(budget, index, canonical));
             }
-            // The delegation leaves one credit per later predecessor and one for this owner's
-            // origin; handoff probes reserve none.
-            let left = rank.map_or(0, |rank| rank.min(2).saturating_sub(index)) as u32;
-            if handoff && budget.remaining_attempts() < 2 {
-                break 'plan;
+            if let Some(step) = self.probe(budget, index, canonical, handoff)? {
+                return Ok(step);
             }
-            // A predecessor that held the same rank under the previous membership is asked under
-            // it.
-            let previous = !handoff
-                && rank.is_some()
-                && self.config.page_operation
-                && canonical < 8
-                && self.config.previous & (1 << canonical) != 0;
-            // An owner above rank 0 asks rank 0 to acquire, so concurrent misses coalesce in rank
-            // 0's flight; it costs the exchange plus rank 0's origin credit ([`owner_funding`]).
-            let delegated = rank.is_some_and(|rank| rank > 0)
-                && canonical == 0
-                && self.config.page_operation
-                && budget.remaining_attempts() >= left + 2;
-            // With only the sender attempt left, a page Acquire would carry zero remote credits and
-            // reject before checking disk/pending copies. Spend the last route on local copies,
-            // never new acquisition.
-            let copy_only = (rank.is_some() && !delegated)
-                || (!continuation.bounded_routes
-                    && budget.remaining_attempts() == 1
-                    && self.config.page_operation);
-            let mode = if copy_only {
-                Mode::CopyOnly
-            } else {
-                Mode::Acquire
-            };
-            let count = self.count;
-            // A delegating owner with handoff targets forwards spare credits so rank 0 can ask
-            // them too.
-            let spare = if delegated && self.config.handoff > 0 {
-                (budget.remaining_attempts() - (left + 2)).min(MAX_HANDOFF as u32)
-            } else {
-                0
-            };
-            let owner_attempts = 1 + u32::from(delegated) + spare;
-            let bounded = if delegated {
-                // The delegation decides whether rank 0 fetches for everyone.
-                Some(budget.partition(owner_attempts)?)
-            } else if continuation.bounded_routes
-                || (rank.is_none()
-                    && !copy_only
-                    && (canonical > index
-                        || (shared_share_short(budget, canonical, count - index)
-                            && !self.saw_busy))
-                    && budget.remaining_attempts() >= owner_funding_min(canonical))
-            {
-                // Fund by the destination's canonical rank, preferring the funding that lets it
-                // delegate, but only from slack so later visits keep their credits.
-                let attempts = if rank.is_some() {
-                    owner_attempts
-                } else if budget.remaining_attempts()
-                    >= owner_funding(canonical) + self.later_minimum(index)
-                {
-                    owner_funding(canonical)
-                } else {
-                    owner_funding_min(canonical)
-                };
-                if budget.remaining_attempts() < attempts {
-                    // Never send an Acquire whose receiver cannot probe its
-                    // predecessors and still exercise origin authority.
-                    self.saw_transient = true;
-                    self.funding = true;
-                    break 'plan;
-                }
-                Some(budget.partition(attempts)?)
-            } else {
-                None
-            };
-            let funded =
-                continuation.bounded_routes || delegated || (rank.is_none() && bounded.is_some());
-            self.pending = Some(Pending {
-                bounded,
-                handoff,
-                delegated,
-                rank0: rank.is_some() && canonical == 0 && !handoff && self.config.page_operation,
-                previous,
-                granted: false,
-            });
-            return Ok(Step::Probe(Probe {
-                index,
-                canonical,
-                mode,
-                remaining_opportunities: (count - index + usize::from(rank.is_some())) as u32,
-                route: if funded {
-                    RouteMode::FundedRoute
-                } else {
-                    RouteMode::SharedRoute
-                },
-                previous,
-            }));
         }
         self.done = true;
         Ok(Step::End(self.finish()))
+    }
+
+    /// Every granted target from `index` on, at once.
+    fn granted_batch(&mut self, index: usize) -> Step {
+        let remaining_opportunities = (self.count - index + 1) as u32 + GRANT_SHARE_DIVISOR;
+        let mut probes = Vec::new();
+        while let Some(canonical) = self.target(self.index)
+            && canonical >= self.config.owners
+            && canonical - self.config.owners < self.config.granted
+        {
+            probes.push(Probe {
+                index: self.index,
+                canonical,
+                mode: Mode::CopyOnly,
+                remaining_opportunities,
+                route: RouteMode::FundedRoute,
+                previous: false,
+            });
+            self.index += 1;
+        }
+        self.batch = probes.len();
+        Step::Granted(probes)
+    }
+
+    /// One granted target, probed on its own grant.
+    fn granted_probe(
+        &mut self,
+        budget: &AcquisitionBudget,
+        index: usize,
+        canonical: usize,
+    ) -> Step {
+        // A successor probe spends its own grant, never the walk's.
+        let child = AcquisitionBudget::new(budget.deadline(), GRANT_ATTEMPTS);
+        self.pending = Some(Pending {
+            bounded: Some(child),
+            handoff: true,
+            delegated: false,
+            rank0: false,
+            previous: false,
+            granted: true,
+        });
+        Step::Probe(Probe {
+            index,
+            canonical,
+            mode: Mode::CopyOnly,
+            // A short time share: the requester waits on this.
+            remaining_opportunities: (self.count - index + 1) as u32 + GRANT_SHARE_DIVISOR,
+            route: RouteMode::FundedRoute,
+            previous: false,
+        })
+    }
+
+    /// An owner or handoff probe funded from `budget`, or `None` when the walk cannot fund it.
+    fn probe(
+        &mut self,
+        budget: &mut AcquisitionBudget,
+        index: usize,
+        canonical: usize,
+        handoff: bool,
+    ) -> Result<Option<Step>> {
+        let rank = self.config.rank;
+        let continuation = self.config.continuation;
+        // The delegation leaves one credit per later predecessor and one for this owner's
+        // origin; handoff probes reserve none.
+        let left = rank.map_or(0, |rank| rank.min(2).saturating_sub(index)) as u32;
+        if handoff && budget.remaining_attempts() < 2 {
+            return Ok(None);
+        }
+        // A predecessor that held the same rank under the previous membership is asked under
+        // it.
+        let previous = !handoff
+            && rank.is_some()
+            && self.config.page_operation
+            && canonical < 8
+            && self.config.previous & (1 << canonical) != 0;
+        // An owner above rank 0 asks rank 0 to acquire, so concurrent misses coalesce in rank
+        // 0's flight; it costs the exchange plus rank 0's origin credit ([`owner_funding`]).
+        let delegated = rank.is_some_and(|rank| rank > 0)
+            && canonical == 0
+            && self.config.page_operation
+            && budget.remaining_attempts() >= left + 2;
+        // With only the sender attempt left, a page Acquire would carry zero remote credits and
+        // reject before checking disk/pending copies. Spend the last route on local copies,
+        // never new acquisition.
+        let copy_only = (rank.is_some() && !delegated)
+            || (!continuation.bounded_routes
+                && budget.remaining_attempts() == 1
+                && self.config.page_operation);
+        let mode = if copy_only {
+            Mode::CopyOnly
+        } else {
+            Mode::Acquire
+        };
+        let count = self.count;
+        // A delegating owner with handoff targets forwards spare credits so rank 0 can ask
+        // them too.
+        let spare = if delegated && self.config.handoff > 0 {
+            (budget.remaining_attempts() - (left + 2)).min(MAX_HANDOFF as u32)
+        } else {
+            0
+        };
+        let owner_attempts = 1 + u32::from(delegated) + spare;
+        let bounded = if delegated {
+            // The delegation decides whether rank 0 fetches for everyone.
+            Some(budget.partition(owner_attempts)?)
+        } else if continuation.bounded_routes
+            || (rank.is_none()
+                && !copy_only
+                && (canonical > index
+                    || (shared_share_short(budget, canonical, count - index) && !self.saw_busy))
+                && budget.remaining_attempts() >= owner_funding_min(canonical))
+        {
+            // Fund by the destination's canonical rank, preferring the funding that lets it
+            // delegate, but only from slack so later visits keep their credits.
+            let attempts = if rank.is_some() {
+                owner_attempts
+            } else if budget.remaining_attempts()
+                >= owner_funding(canonical) + self.later_minimum(index)
+            {
+                owner_funding(canonical)
+            } else {
+                owner_funding_min(canonical)
+            };
+            if budget.remaining_attempts() < attempts {
+                // Never send an Acquire whose receiver cannot probe its
+                // predecessors and still exercise origin authority.
+                self.saw_transient = true;
+                self.funding = true;
+                return Ok(None);
+            }
+            Some(budget.partition(attempts)?)
+        } else {
+            None
+        };
+        let funded =
+            continuation.bounded_routes || delegated || (rank.is_none() && bounded.is_some());
+        self.pending = Some(Pending {
+            bounded,
+            handoff,
+            delegated,
+            rank0: rank.is_some() && canonical == 0 && !handoff && self.config.page_operation,
+            previous,
+            granted: false,
+        });
+        Ok(Some(Step::Probe(Probe {
+            index,
+            canonical,
+            mode,
+            remaining_opportunities: (count - index + usize::from(rank.is_some())) as u32,
+            route: if funded {
+                RouteMode::FundedRoute
+            } else {
+                RouteMode::SharedRoute
+            },
+            previous,
+        })))
     }
 
     /// Budget the pending probe spends: its bounded child, or the caller's.
