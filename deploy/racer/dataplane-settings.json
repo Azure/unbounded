@@ -1,5 +1,5 @@
 [
-  {"name": "RACER_MAX_THREADS", "owner": "dataplane", "scope": "node", "kind": "unsigned", "min": "4", "max": "18446744073709551615", "step": "1", "default": null, "empty_unset": false},
+  {"name": "RACER_MAX_THREADS", "owner": "dataplane", "scope": "node", "kind": "unsigned", "min": "3", "max": "18446744073709551615", "step": "1", "default": null, "empty_unset": false},
   {"name": "RACER_DISK_PERCENT", "owner": "dataplane", "scope": "node", "kind": "unsigned", "min": "1", "max": "95", "step": "1", "default": null, "empty_unset": false},
   {"name": "RACER_ENABLE_RDMA", "owner": "dataplane", "scope": "node", "kind": "enum", "values": ["auto", "true", "false"], "default": "auto", "empty_unset": false},
   {"name": "RACER_ENABLE_GPU", "owner": "dataplane", "scope": "node", "kind": "enum", "values": ["auto", "true", "false"], "default": "auto", "empty_unset": false},

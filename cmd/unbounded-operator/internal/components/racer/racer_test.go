@@ -660,7 +660,7 @@ func TestDataplaneConfig(t *testing.T) {
 	// Below-floor values are accepted with a warning; see
 	// TestBelowFloorMaxThreadsConverges. Values below the table minimum
 	// and non-integers are still rejected.
-	for _, value := range []string{"2", "3", "x", "-1"} {
+	for _, value := range []string{"0", "1", "2", "x", "-1"} {
 		config.Data["RACER_MAX_THREADS"] = value
 		require.NoError(t, env.Client.Update(t.Context(), config))
 
@@ -937,7 +937,7 @@ func TestOverrideCannotShadowOrDuplicateEnv(t *testing.T) {
 		{map[string]any{"name": "RACER_EXTRA", "value": "1"}, "RACER_EXTRA is not a recognized setting"},
 		{map[string]any{"name": "RACER_SLAB_BYTES", "value": "1"}, "RACER_SLAB_BYTES is retired"},
 		{map[string]any{"name": "RACER_ENABLE_RDMA", "value": "yes"}, "RACER_ENABLE_RDMA must be one of"},
-		{map[string]any{"name": "RACER_MAX_THREADS", "value": "2"}, "RACER_MAX_THREADS must be an integer from 4 to"},
+		{map[string]any{"name": "RACER_MAX_THREADS", "value": "2"}, "RACER_MAX_THREADS must be an integer from 3 to"},
 		{map[string]any{"name": "RACER_DISK_PERCENT"}, "RACER_DISK_PERCENT must not be empty"},
 		{map[string]any{"name": "RACER_DISK_PERCENT", "valueFrom": map[string]any{"configMapKeyRef": map[string]any{"name": "x", "key": "y"}}}, "literal value"},
 	} {

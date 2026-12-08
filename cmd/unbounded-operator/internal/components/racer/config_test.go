@@ -24,6 +24,7 @@ func TestValidateDataplaneConfigAccepts(t *testing.T) {
 		"gpu":                        {"RACER_ENABLE_GPU": "true", "RACER_NVIDIA": "cdi"},
 		"booleans and enums":         {"RACER_PPROF_ENABLED": "true", "RACER_ENABLE_RDMA": "false", "RACER_ENABLE_GPU": "auto", "RACER_NVIDIA": "off"},
 		"leading zeros":              {"RACER_MAX_THREADS": "0005", "RACER_DISK_PERCENT": "050"},
+		"lowest accepted cap":        {"RACER_MAX_THREADS": "3"},
 		"below managed floor":        {"RACER_MAX_THREADS": "4"},
 		"disk percent bounds":        {"RACER_DISK_PERCENT": "1"},
 		"disk percent maximum":       {"RACER_DISK_PERCENT": "95"},
@@ -49,7 +50,12 @@ func TestValidateDataplaneConfigRejects(t *testing.T) {
 		{"RACER_DISK_PERCENT", "96", "from 1 to 95"},
 		{"RACER_DISK_PERCENT", "50%", "from 1 to 95"},
 		{"RACER_DISK_PERCENT", "", "must not be empty"},
-		{"RACER_MAX_THREADS", "2", "from 4 to"},
+		{"RACER_MAX_THREADS", "0", "from 3 to"},
+		{"RACER_MAX_THREADS", "1", "from 3 to"},
+		{"RACER_MAX_THREADS", "2", "from 3 to"},
+		{"RACER_MAX_THREADS", "+3", "must be an integer"},
+		{"RACER_MAX_THREADS", " 3", "must be an integer"},
+		{"RACER_MAX_THREADS", "3.0", "must be an integer"},
 		{"RACER_MAX_THREADS", "x", "must be an integer"},
 		{"RACER_MAX_THREADS", strings.Repeat("1", 4097), "at most 4096 bytes"},
 		{"RACER_CONTROL_SEATS", "17", "auto or an integer"},
@@ -91,6 +97,13 @@ func TestValidateDataplaneMaxThreadsRDMAOwner(t *testing.T) {
 		{"true", "5", true},
 		{"false", "5", false},
 		{"false", "4", true},
+		{"", "3", true},
+		{"auto", "3", true},
+		{"true", "3", true},
+		{"false", "3", true},
+		{"", "4", true},
+		{"auto", "4", true},
+		{"true", "4", true},
 		{"", "6", false},
 		{"auto", "6", false},
 		{"true", "6", false},
@@ -160,11 +173,16 @@ func TestBelowFloorMaxThreadsConverges(t *testing.T) {
 		data    map[string]string
 		warning bool
 	}{
+		{"rdma auto raises three", map[string]string{"RACER_MAX_THREADS": "3"}, true},
 		{"rdma auto raises four", map[string]string{"RACER_MAX_THREADS": "4"}, true},
 		{"rdma auto raises five", map[string]string{"RACER_MAX_THREADS": "5"}, true},
+		{"rdma true raises three", map[string]string{"RACER_MAX_THREADS": "3", "RACER_ENABLE_RDMA": "true"}, true},
+		{"rdma true raises four", map[string]string{"RACER_MAX_THREADS": "4", "RACER_ENABLE_RDMA": "true"}, true},
 		{"rdma true raises five", map[string]string{"RACER_MAX_THREADS": "5", "RACER_ENABLE_RDMA": "true"}, true},
-		{"rdma false accepts five", map[string]string{"RACER_MAX_THREADS": "5", "RACER_ENABLE_RDMA": "false"}, false},
+		{"rdma false raises three", map[string]string{"RACER_MAX_THREADS": "3", "RACER_ENABLE_RDMA": "false"}, true},
 		{"rdma false raises four", map[string]string{"RACER_MAX_THREADS": "4", "RACER_ENABLE_RDMA": "false"}, true},
+		{"rdma false accepts five", map[string]string{"RACER_MAX_THREADS": "5", "RACER_ENABLE_RDMA": "false"}, false},
+		{"rdma true accepts six", map[string]string{"RACER_MAX_THREADS": "6", "RACER_ENABLE_RDMA": "true"}, false},
 		{"above floor", map[string]string{"RACER_MAX_THREADS": "8", "RACER_ENABLE_RDMA": "true"}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -181,6 +199,11 @@ func TestBelowFloorMaxThreadsConverges(t *testing.T) {
 			require.True(t, result.Ready)
 			require.Equal(t, tc.warning, strings.Contains(result.Message, "warning"), result.Message)
 
+			if tc.warning {
+				require.Contains(t, result.Message, "below the managed minimum")
+				require.Contains(t, result.Message, "raises it at startup")
+			}
+
 			persist(t, env, plan)
 
 			require.NoError(t, env.Client.Get(t.Context(), objectKey(env, dataplaneConfigName), config))
@@ -189,19 +212,70 @@ func TestBelowFloorMaxThreadsConverges(t *testing.T) {
 	}
 }
 
-// Non-integer caps are still rejected, so a typo cannot silently select the
-// dataplane's floor.
+// TestV027ThreadCapsRemainValid guards the upgrade contract against the
+// generated settings JSON the operator embeds. v0.27.0 accepted a cap of 3
+// with RACER_ENABLE_RDMA=false and 4 otherwise; every such cap through the
+// current managed floor must pass validation and be raised with a warning,
+// or an old racer-settings would stall the DaemonSet rollout.
+func TestV027ThreadCapsRemainValid(t *testing.T) {
+	setting := dataplaneSettings["RACER_MAX_THREADS"]
+	require.Equal(t, "unsigned", setting.Kind)
+
+	for _, tc := range []struct {
+		name  string
+		rdma  string
+		first uint64
+	}{
+		{"rdma unset", "", 4},
+		{"rdma auto", "auto", 4},
+		{"rdma true", "true", 4},
+		{"rdma false", "false", 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := map[string]string{}
+			if tc.rdma != "" {
+				data["RACER_ENABLE_RDMA"] = tc.rdma
+			}
+
+			floor, _ := dataplaneThreadFloor(data, false)
+			for cap := tc.first; cap <= floor; cap++ {
+				value := strconv.FormatUint(cap, 10)
+				data["RACER_MAX_THREADS"] = value
+
+				require.Empty(t, checkDataplaneValue(setting, value), "cap %d", cap)
+				require.NoError(t, validateDataplaneConfig(data), "cap %d", cap)
+
+				warnings := dataplaneConfigWarnings(data, false)
+				if cap == floor {
+					require.Empty(t, warnings, "cap %d", cap)
+					continue
+				}
+
+				require.Len(t, warnings, 1, "cap %d", cap)
+				require.Contains(t, warnings[0], "below the managed minimum")
+				require.Contains(t, warnings[0], "raises it at startup")
+			}
+		})
+	}
+}
+
+// Non-canonical and non-integer caps are still rejected, so a typo cannot
+// silently select the dataplane's floor.
 func TestInvalidMaxThreadsStillRejected(t *testing.T) {
-	env := testEnv(t, cacheObject("cache"))
-	initialize(t, env)
+	for _, value := range []string{"three", "+3", " 3", "3.0", "0", "1", "2"} {
+		t.Run(value, func(t *testing.T) {
+			env := testEnv(t, cacheObject("cache"))
+			initialize(t, env)
 
-	config := &corev1.ConfigMap{}
-	require.NoError(t, env.Client.Get(t.Context(), objectKey(env, dataplaneConfigName), config))
-	config.Data = map[string]string{"RACER_MAX_THREADS": "three"}
-	require.NoError(t, env.Client.Update(t.Context(), config))
+			config := &corev1.ConfigMap{}
+			require.NoError(t, env.Client.Get(t.Context(), objectKey(env, dataplaneConfigName), config))
+			config.Data = map[string]string{"RACER_MAX_THREADS": value}
+			require.NoError(t, env.Client.Update(t.Context(), config))
 
-	_, _, err := (Component{}).Plan(t.Context(), env, nil)
-	require.ErrorContains(t, err, "RACER_MAX_THREADS")
+			_, _, err := (Component{}).Plan(t.Context(), env, nil)
+			require.ErrorContains(t, err, "RACER_MAX_THREADS")
+		})
+	}
 }
 
 func TestValidateDataplaneConfigReportsEveryProblem(t *testing.T) {

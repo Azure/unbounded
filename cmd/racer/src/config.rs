@@ -1871,6 +1871,51 @@ mod tests {
         assert!(parse(&[]).unwrap().reserve_control_thread().is_err());
     }
 
+    /// v0.27.0 accepted a cap of 3 without RDMA and 4 with it. Managed mode
+    /// must still parse those values and raise them to the current floor, so
+    /// an old racer-settings cannot stop the upgrade.
+    #[test]
+    fn managed_mode_accepts_v027_thread_caps() {
+        for rdma in [false, true] {
+            let floor = MANAGED_MIN_THREADS + usize::from(rdma);
+            for cap in 3..=floor {
+                let mut config = parse_managed(&[
+                    ("RACER_MAX_THREADS", &cap.to_string()),
+                    ("RACER_ENABLE_RDMA", if rdma { "true" } else { "false" }),
+                ])
+                .unwrap();
+                config.reserve_control_thread().unwrap();
+                // One thread of the raised cap is withheld for control.
+                assert_eq!(config.max_threads, floor - 1, "rdma={rdma} cap={cap}");
+            }
+        }
+    }
+
+    /// Standalone mode has no control thread to reserve. A cap below the job,
+    /// Azure token, I/O, and crypto threads it needs fails worker planning
+    /// with a configuration error rather than a panic.
+    #[test]
+    fn unmanaged_cap_below_worker_needs_is_a_clean_error() {
+        let config = parse(&[("RACER_MAX_THREADS", "3"), ("RACER_ENABLE_RDMA", "false")]).unwrap();
+        assert!(!config.managed());
+        let topology = crate::affinity::EffectiveTopology {
+            cpus: (0..2)
+                .map(|cpu| crate::affinity::CpuLocation {
+                    cpu,
+                    package: 0,
+                    core: cpu,
+                    numa_node: Some(0),
+                })
+                .collect(),
+            quota: None,
+            nics: vec![],
+        };
+        assert!(matches!(
+            crate::worker::AffinityPlan::from_topology(&config, topology, &[]),
+            Err(Error::InvalidConfiguration)
+        ));
+    }
+
     /// The RDMA owner needs a thread beside I/O, crypto, the job thread, the
     /// Azure token refresher, and managed control, so a lower cap is raised
     /// to six.
@@ -2461,10 +2506,12 @@ mod tests {
         for value in ["TRUE", "1", "yes", " false"] {
             assert!(parse(&[("RACER_ENABLE_RDMA", value)]).is_err());
         }
-        for value in ["0", "1", "2", "3"] {
+        // The table keeps the lowest cap an earlier release accepted, so
+        // only 0 through 2 are below it.
+        for value in ["0", "1", "2"] {
             assert!(parse(&[("RACER_MAX_THREADS", value)]).is_err());
         }
-        for value in [4, 7, 257, usize::MAX] {
+        for value in [3, 4, 7, 257, usize::MAX] {
             assert_eq!(
                 parse(&[("RACER_MAX_THREADS", &value.to_string())])
                     .unwrap()
