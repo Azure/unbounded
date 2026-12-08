@@ -160,7 +160,9 @@ two 32-byte HMAC-SHA256 keys, one per direction (`client to server`, `server to
 client`). Both challenges are inside every signed handshake head, so a network
 attacker who substitutes either key share breaks a signature, and an attacker
 without a node certificate cannot complete the exchange. aws-lc-rs supplies
-X25519, HKDF, HMAC and the constant-time tag comparison.
+X25519, HKDF, HMAC and the constant-time tag comparison. The X25519 seed, the
+shared secret and the derived key bytes are zeroized once the HMAC keys are
+built.
 
 ### Per-head MAC
 

@@ -17,6 +17,7 @@ racer-io = { path = "../io" }
 aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys"] }
 base64 = "0.22"
 sha2 = { version = "0.10", features = ["asm"] }
+zeroize = "1"
 
 [dev-dependencies]
 racer-crypto = { path = "../crypto", features = ["test-util"] }

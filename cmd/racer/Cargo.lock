@@ -872,6 +872,7 @@ dependencies = [
  "racer-io",
  "racer-wire",
  "sha2",
+ "zeroize",
 ]
 
 [[package]]

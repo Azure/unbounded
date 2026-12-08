@@ -9,6 +9,7 @@ use crate::*;
 use aws_lc_rs::{agreement, hkdf, hmac};
 use http1::connection::{ConnectionLease, HttpIo};
 use racer_io::Scope;
+use zeroize::Zeroizing;
 
 const SESSION_TARGET: &str = "/racer/peer/v1/session";
 const SESSION_DOMAIN: &[u8] = b"racer-peer-v6/session\0";
@@ -114,8 +115,8 @@ impl std::ops::DerefMut for Session {
 }
 
 /// Directional HMAC-SHA256 keys of one session: client to server, then
-/// server to client.
-type Keys = ([u8; 32], [u8; 32]);
+/// server to client. Zeroized on drop.
+type Keys = Zeroizing<([u8; 32], [u8; 32])>;
 
 impl Session {
     fn new(
@@ -345,7 +346,7 @@ where
     }
     scope.check()?;
     let id = transcript(signatures.node(), peer, &a, &b);
-    let keys = keys(&agree(&private, &b)?, &id)?;
+    let keys = keys(&*agree(&private, &b)?, &id)?;
     connection = response.connection;
     connection.next_round()?;
     install_session(
@@ -409,7 +410,7 @@ where
     }
     scope.check()?;
     let id = transcript(peer.node(), signatures.node(), &a, &b);
-    let keys = keys(&agree(&private, &a)?, &id)?;
+    let keys = keys(&*agree(&private, &a)?, &id)?;
     let ready = session_head(&signatures, peer.node(), "ready", &a, &b, true)?;
     connection = io
         .send_head(incoming.connection, ready, &scope)
@@ -448,7 +449,8 @@ fn random(rng: &racer_io::Rng) -> Result<[u8; 32]> {
 /// A fresh X25519 key from the worker's entropy, and its public key, which is
 /// also this end's handshake challenge.
 fn ephemeral(rng: &racer_io::Rng) -> Result<(agreement::PrivateKey, [u8; 32])> {
-    let private = agreement::PrivateKey::from_private_key(&agreement::X25519, &random(rng)?)
+    let seed = Zeroizing::new(random(rng)?);
+    let private = agreement::PrivateKey::from_private_key(&agreement::X25519, &*seed)
         .map_err(|_| Error::Unavailable)?;
     let public = private
         .compute_public_key()
@@ -459,15 +461,17 @@ fn ephemeral(rng: &racer_io::Rng) -> Result<(agreement::PrivateKey, [u8; 32])> {
     Ok((private, public))
 }
 
-/// X25519 with the peer's challenge. A low-order peer key fails here.
-fn agree(private: &agreement::PrivateKey, peer: &[u8; 32]) -> Result<[u8; 32]> {
+/// X25519 with the peer's challenge. A low-order peer key fails here. The
+/// shared secret is zeroized on drop.
+fn agree(private: &agreement::PrivateKey, peer: &[u8; 32]) -> Result<Zeroizing<[u8; 32]>> {
     agreement::agree(
         private,
         agreement::UnparsedPublicKey::new(&agreement::X25519, peer),
         Error::Unauthorized,
         |secret| {
-            let secret: [u8; 32] = secret.try_into().map_err(|_| Error::Unauthorized)?;
-            if secret == [0; 32] {
+            let secret =
+                Zeroizing::new(<[u8; 32]>::try_from(secret).map_err(|_| Error::Unauthorized)?);
+            if *secret == [0; 32] {
                 return Err(Error::Unauthorized);
             }
             Ok(secret)
@@ -502,17 +506,17 @@ impl hkdf::KeyType for KeyLength {
 /// HKDF-SHA256 over the shared secret, salted with the transcript hash.
 fn keys(secret: &[u8; 32], transcript: &[u8; 32]) -> Result<Keys> {
     let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, transcript).extract(secret);
-    let expand = |label: &[u8]| -> Result<[u8; 32]> {
-        let mut key = [0; 32];
+    let mut keys = Zeroizing::new(([0; 32], [0; 32]));
+    let (client, server) = &mut *keys;
+    for (label, key) in [
+        (&b"racer-peer-v6 client to server"[..], client),
+        (&b"racer-peer-v6 server to client"[..], server),
+    ] {
         prk.expand(&[label], KeyLength)
-            .and_then(|okm| okm.fill(&mut key))
+            .and_then(|okm| okm.fill(key))
             .map_err(|_| Error::Unauthorized)?;
-        Ok(key)
-    };
-    Ok((
-        expand(b"racer-peer-v6 client to server")?,
-        expand(b"racer-peer-v6 server to client")?,
-    ))
+    }
+    Ok(keys)
 }
 
 fn session_head(
