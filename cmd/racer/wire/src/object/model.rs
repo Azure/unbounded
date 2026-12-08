@@ -150,11 +150,11 @@ pub struct PageId {
 /// this constant bound every [`PageSize`].
 pub const PAGE_BYTES: u64 = PageSize::MAX.get();
 
-/// Cluster-wide logical page size, published by the authority.
+/// Logical page size. Production nodes always use [`PageSize::DEFAULT`], the protocol's fixed
+/// 16 MiB; smaller sizes exist only for tests that need small pages.
 ///
 /// Every page, fill, stored record, and checkpoint carries the page size it was cut at. Nodes
-/// refuse data cut at another size and recover cold rather than reinterpret it, and a running
-/// node rejects a publication that changes the size.
+/// refuse data cut at another size and recover cold rather than reinterpret it.
 ///
 /// A power of two in [`PageSize::MIN`]..=[`PageSize::MAX`]; test-support constructors also allow
 /// sizes down to [`PageSize::TEST_MIN`].
@@ -165,7 +165,7 @@ impl PageSize {
     /// 16 MiB, the default and maximum.
     pub const MAX: Self = Self(16 * 1024 * 1024);
     pub const DEFAULT: Self = Self::MAX;
-    /// Smallest production page size.
+    /// Smallest page size [`Self::new`] accepts.
     pub const MIN: Self = Self(64 * 1024);
     /// Smallest page size test-support constructors accept.
     pub const TEST_MIN: Self = Self(4 * 1024);

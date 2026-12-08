@@ -65,10 +65,8 @@ pub struct StateRecord {
     pub desired_seats: u8,
     pub keyring: Durable,
     pub committed_at: u64,
-    /// Page size of the committed publication, or 0 before the first one.
-    /// Fixed at cluster creation: later primaries publish this value and
-    /// ignore their own `RACER_PAGE_BYTES`, since running nodes refuse a
-    /// publication that changes the page size.
+    /// Page size recorded by earlier releases. Never written now; a record
+    /// that still has it decodes and loses it on its next write.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub page_bytes: u64,
 }

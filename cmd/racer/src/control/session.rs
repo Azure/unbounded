@@ -1808,7 +1808,7 @@ pub(super) mod tests {
             "sequence": "12", "membership_version": next.membership_version.0.to_string(),
             "content_hash": wire::content_hash(&next).unwrap(),
             "upsert_members": [], "remove_members": [], "caches": [],
-            "pools": [], "page_bytes": 16777216
+            "pools": []
         });
         let requests = Rc::new(RefCell::new(vec![]));
         let source = Script {

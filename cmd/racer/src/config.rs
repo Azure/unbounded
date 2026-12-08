@@ -945,7 +945,6 @@ fn authority(
             retained_page_keys: v.unsigned("RACER_RETAINED_PAGE_KEYS").expect("defaulted") as usize,
             ..Default::default()
         },
-        page_size: racer_wire::object::PageSize::DEFAULT,
     };
     control.validate().map_err(|error| {
         ConfigError::new(
@@ -2878,16 +2877,13 @@ mod tests {
     }
 
     #[test]
-    fn authority_page_bytes() {
-        assert_eq!(
-            control(&[]).page_size,
-            racer_wire::object::PageSize::DEFAULT
-        );
-        // The SDKs and disk index assume 16 MiB pages; the old setting is
-        // retired and ignored.
+    fn retired_page_bytes_is_ignored() {
+        // Pages are fixed at 16 MiB; the old setting is retired and ignored.
         for value in ["16777216", "4096", "x"] {
-            let c = control(&[("RACER_PAGE_BYTES", value)]);
-            assert_eq!(c.page_size.get(), 16 * 1024 * 1024);
+            assert_eq!(
+                control(&[("RACER_PAGE_BYTES", value)]).peer_port,
+                control(&[]).peer_port
+            );
         }
     }
 

@@ -22,6 +22,9 @@ pub struct PublicationTarget {
     lifecycle: RefCell<Option<Rc<crate::app::CachePublication>>>,
     /// Stamps accepted publications.
     clock: racer_io::Clock,
+    /// Page size of every snapshot: the protocol's fixed size, smaller only
+    /// in tests.
+    page_size: racer_wire::object::PageSize,
 }
 
 impl PublicationTarget {
@@ -36,7 +39,15 @@ impl PublicationTarget {
             published,
             lifecycle: RefCell::new(None),
             clock,
+            page_size: racer_wire::object::PageSize::DEFAULT,
         }
+    }
+
+    /// Use `page_size` instead of the protocol's fixed page size. Only tests
+    /// that need small pages call this.
+    pub fn with_page_size(mut self, page_size: racer_wire::object::PageSize) -> Self {
+        self.page_size = page_size;
+        self
     }
 
     /// Attach the control worker's cache rollout projection.
@@ -60,14 +71,9 @@ impl PublicationTarget {
         self.published.publish(
             snapshot,
             self.clock.now(),
-            |old, next| {
+            |_, next| {
                 if next.cluster != self.cluster {
                     return Err(Error::Unauthorized);
-                }
-                // Checked again under the cell lock: the projection compared
-                // against the snapshot current when it was prepared.
-                if old.is_some_and(|o| o.page_size != next.page_size) {
-                    return Err(Error::InvalidConfiguration);
                 }
                 Ok(())
             },
@@ -124,9 +130,10 @@ impl PublicationTarget {
         document: Arc<Publication>,
     ) -> Result<Box<dyn FnOnce() -> Result<Arc<Snapshot>> + Send + 'static>> {
         let cluster = self.cluster.clone();
+        let page_size = self.page_size;
         let predecessor = self.published.current()?;
         Ok(Box::new(move || {
-            project(&cluster, &document, predecessor.as_deref())
+            project(&cluster, page_size, &document, predecessor.as_deref())
         }))
     }
 
@@ -219,6 +226,7 @@ impl Generation for Snapshot {
 /// Validate domain invariants and reuse the accepted topology for cache-only updates.
 fn project(
     cluster: &ClusterId,
+    page_size: racer_wire::object::PageSize,
     document: &Publication,
     current: Option<&Snapshot>,
 ) -> Result<Arc<Snapshot>> {
@@ -226,11 +234,6 @@ fn project(
         return Err(Error::Unauthorized);
     }
     let publication = wire::validate_publication(document)?;
-    // Stored pages and in-flight reads are split by the adopted page size; a node never
-    // switches it under them.
-    if current.is_some_and(|old| old.page_size != publication.page_size) {
-        return Err(Error::InvalidConfiguration);
-    }
     let (content, membership) = wire::canonical_content(&publication)?;
     let content_hash: [u8; 32] = Sha256::digest(content).into();
     let membership_hash: [u8; 32] = Sha256::digest(membership).into();
@@ -257,7 +260,7 @@ fn project(
         membership,
         caches: Arc::new(publication.caches.into()),
         pools: publication.pools,
-        page_size: publication.page_size,
+        page_size,
         content_hash,
         membership_hash,
     }))

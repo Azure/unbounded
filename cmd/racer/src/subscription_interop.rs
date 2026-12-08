@@ -98,7 +98,7 @@ impl origin::Origin for GeneratedOrigin {
             scope.check()?;
             authority.validate(&context.object, page.number)?;
             let metadata = metadata(context);
-            // The fixture publishes the default page size; cut at it explicitly.
+            // Nodes use the fixed page size; cut at it explicitly.
             let size = racer_wire::object::PageSize::DEFAULT;
             let length = metadata.immutable().page_length_in(page, size)? as usize;
             let mut plaintext = self.0.plaintext(reservation, length)?;
@@ -226,7 +226,6 @@ impl SubscriptionFixture {
                 }],
                 caches: vec![cache.clone()],
                 pools: racer_wire::control::default_pools(std::slice::from_ref(&cache)),
-                page_size: racer_wire::object::PageSize::DEFAULT,
             })
             .unwrap();
         let directory = std::rc::Rc::new(

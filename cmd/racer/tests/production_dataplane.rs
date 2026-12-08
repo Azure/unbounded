@@ -451,7 +451,7 @@ impl Rig {
     fn with_dirty_pages(length: u64, zero_ttl: bool, pages: usize, dirty_pages: usize) -> Self {
         Self::assemble(length, zero_ttl, pages, dirty_pages, None)
     }
-    /// Build a rig whose publication announces `page_size`.
+    /// Build a rig whose snapshots use `page_size`.
     fn with_page_size(
         length: u64,
         zero_ttl: bool,
@@ -556,12 +556,15 @@ impl Rig {
             buffers.clone(),
             availability,
         );
-        let snapshots = Rc::new(PublicationTarget::new(
-            ClusterId(CLUSTER.into()),
-            published.clone(),
-            reactor.ctx().clock.clone(),
-        ));
-        let document = Arc::new(fixture_publication(page_size));
+        let snapshots = Rc::new(
+            PublicationTarget::new(
+                ClusterId(CLUSTER.into()),
+                published.clone(),
+                reactor.ctx().clock.clone(),
+            )
+            .with_page_size(page_size),
+        );
+        let document = Arc::new(fixture_publication());
         let snapshot = snapshots.projection(document.clone()).unwrap()().unwrap();
         snapshots.install_publication(&document, &snapshot).unwrap();
         let network = Rc::new(
@@ -916,7 +919,7 @@ fn open_fixture_storage(
     (index, disk, writer)
 }
 
-fn fixture_publication(page_size: PageSize) -> Publication {
+fn fixture_publication() -> Publication {
     let (client_socket, origin_socket) = canonical_socket_paths("production-fixture").unwrap();
     Publication {
         pools: Vec::new(),
@@ -940,7 +943,6 @@ fn fixture_publication(page_size: PageSize) -> Publication {
             mode: racer_wire::control::CacheMode::Cached,
             origin: None,
         }],
-        page_size,
     }
     .with_default_pool()
 }
