@@ -6,7 +6,7 @@ use page_alloc::{Charge, SegmentState};
 use racer_io::scoped::Reactor;
 use racer_io::sim::Fault;
 use racer_io::{Operation, Scope};
-use std::{cell::Cell, path::Path, rc::Rc};
+use std::{cell::Cell, rc::Rc};
 use std::{
     fs::File,
     future::Future,
@@ -588,45 +588,6 @@ fn simulation_open_lock_size_and_faults() {
     );
 }
 
-/// Fault hooks cannot swap descriptors while a write completion owns the old file.
-#[test]
-fn replacement_hooks_are_fallible_and_refuse_live_writes() {
-    let sim = racer_io::sim::SimOs::new();
-    let env = racer_io::Env::sim(&sim, racer_io::WorkerCtx::host());
-    let replacement = || {
-        sim.open(
-            None,
-            Path::new("/replacement"),
-            libc::O_CREAT | libc::O_RDWR,
-        )
-        .unwrap()
-    };
-    let unopened = slab_new(&env, PathBuf::from("/unopened"), 8192, 4096, 512);
-    assert_eq!(
-        unopened.replace_descriptor_for_test(replacement()),
-        Err(Error::Unavailable)
-    );
-    let (slab, segments) = setup(&env);
-    let reactor = Reactor::<TestScope>::new(16, &env);
-    let (lease, extent) = segments.append(4096).unwrap();
-    sim.inject("write", Fault::HoldCompletion(8)).unwrap();
-    let mut write = slab.write(
-        &reactor,
-        extent,
-        slab.allocate(4096, ()).unwrap(),
-        lease,
-        &TestScope,
-    );
-    assert!(poll(&mut write).is_pending());
-    assert_eq!(
-        slab.replace_descriptor_for_test(replacement()),
-        Err(Error::Busy)
-    );
-    drop(write);
-    drive(&reactor, slab.fence_writes()).unwrap();
-    slab.replace_descriptor_for_test(replacement()).unwrap();
-}
-
 /// Owns a unique project-local directory for real kernel workflows.
 struct Directory(PathBuf);
 
@@ -1131,11 +1092,7 @@ fn slab_new(
     segment_bytes: u64,
     max_record_bytes: usize,
 ) -> Slab {
-    let slab = Slab::new(path, capacity_bytes, segment_bytes, max_record_bytes);
-    if let Some(sim) = env.sim_os() {
-        slab.simulate_in(sim.clone());
-    }
-    slab
+    Slab::new(path, capacity_bytes, segment_bytes, max_record_bytes).in_os(env.sim_os().cloned())
 }
 
 /// Half and whole sizes of a two-record segment for `alignment`.

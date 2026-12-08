@@ -3,15 +3,16 @@
 //! (`designs/racer-rdma-sessions.md`, "Threading").
 
 use super::*;
-use crate::runtime::HashMap;
+use crate::runtime::FixedHash;
+use indexmap::IndexMap;
 
 #[derive(Default)]
 pub(super) struct NativeNode {
-    clients: Mutex<HashMap<WorkerId, rdma_verbs::Client>>,
+    clients: Mutex<IndexMap<WorkerId, rdma_verbs::Client, FixedHash>>,
     owner: Mutex<Option<rdma_verbs::OwnerPort>>,
     owner_worker: Mutex<Option<WorkerId>>,
     links: Arc<crate::rdma::LinkNode>,
-    numa: Mutex<HashMap<WorkerId, NativePlacement>>,
+    numa: Mutex<IndexMap<WorkerId, NativePlacement, FixedHash>>,
 }
 
 /// NUMA locality of the crypto role that first-touches registered allocations.
@@ -75,7 +76,7 @@ impl NativeNode {
             .clients
             .lock()
             .map_err(|_| Error::Unavailable)?
-            .remove(&worker))
+            .shift_remove(&worker))
     }
     /// The worker that drives activation. The owner thread runs on its paired
     /// crypto CPU. Registered page pools do not follow it: each is first

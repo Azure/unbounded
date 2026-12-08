@@ -25,26 +25,10 @@ use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::time::Instant;
 
-// Seeded hashing only in simulated worlds; production retains std hashing.
-#[cfg(not(any(test, feature = "dst")))]
-pub(crate) type HashMap<K, V> = std::collections::HashMap<K, V>;
-#[cfg(not(any(test, feature = "dst")))]
-pub(crate) type HashSet<K> = std::collections::HashSet<K>;
-#[cfg(any(test, feature = "dst"))]
-pub(crate) type HashMap<K, V> = std::collections::HashMap<K, V, HashState>;
-#[cfg(any(test, feature = "dst"))]
-pub(crate) type HashSet<K> = std::collections::HashSet<K, HashState>;
-/// Test hasher with a fixed seed so simulated runs iterate maps identically.
-#[cfg(any(test, feature = "dst"))]
-#[derive(Clone, Debug, Default)]
-pub(crate) struct HashState;
-#[cfg(any(test, feature = "dst"))]
-impl std::hash::BuildHasher for HashState {
-    type Hasher = std::collections::hash_map::DefaultHasher;
-    fn build_hasher(&self) -> Self::Hasher {
-        Self::Hasher::new()
-    }
-}
+/// Fixed-seed hashing for insertion-ordered maps, so production and simulated
+/// runs iterate them in the same order.
+pub(crate) type FixedHash =
+    std::hash::BuildHasherDefault<std::collections::hash_map::DefaultHasher>;
 
 /// Racer candidate policy shares the cancellation lifetime, but is not runtime policy.
 #[derive(Clone)]
@@ -525,7 +509,6 @@ impl Reactor {
 
 #[cfg(test)]
 mod tests {
-    use super::HashMap;
     use crate::error::Error;
     use crate::model::RequestId;
     use crate::runtime::RequestScope;
@@ -1658,16 +1641,16 @@ mod tests {
                     64 * 1024 * 1024,
                     32 * 1024 * 1024,
                     crate::model::PAGE_BYTES as usize + crate::store::MAX_HEADER_BYTES + 16,
-                );
-                slabs.simulate_in(sim.clone());
+                )
+                .in_os(Some(sim.clone()));
                 assert!(slabs.open_now().is_ok());
                 let other = Slab::new(
                     "/slabs/worker-0-slab-0.dat".into(),
                     64 * 1024 * 1024,
                     32 * 1024 * 1024,
                     crate::model::PAGE_BYTES as usize + crate::store::MAX_HEADER_BYTES + 16,
-                );
-                other.simulate_in(sim.clone());
+                )
+                .in_os(Some(sim.clone()));
                 assert_eq!(
                     other.open_now().map_err(Error::from),
                     Err(Error::Unavailable)
@@ -1769,12 +1752,12 @@ mod tests {
         fn sample(seed: u64) -> (Vec<u64>, [u8; 32]) {
             let clock = racer_io::SimClock::new(seed);
             let env = racer_io::Env::new(racer_io::Driver::Uring, clock.ctx(9));
-            let mut map = HashMap::default();
+            let mut map = indexmap::IndexMap::<u64, u64, crate::runtime::FixedHash>::default();
             for id in 0..100 {
                 map.insert(id, id);
             }
             for id in (0..100).step_by(3) {
-                map.remove(&id);
+                map.shift_remove(&id);
             }
             let mut bytes = [0; 32];
             env.ctx.rng.fill(&mut bytes).unwrap();

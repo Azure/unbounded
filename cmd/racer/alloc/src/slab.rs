@@ -44,7 +44,7 @@ pub struct Slab {
     reset_mismatched: bool,
 
     /// Simulated filesystem for file-mode backing; `None` opens real files.
-    sim: RefCell<Option<racer_io::sim::SimOs>>,
+    sim: Option<racer_io::sim::SimOs>,
 
     opened: RefCell<Option<OpenSlab>>,
 
@@ -65,7 +65,7 @@ impl Slab {
             segment_bytes,
             max_record_bytes,
             reset_mismatched: false,
-            sim: RefCell::new(None),
+            sim: None,
             opened: RefCell::new(None),
             writes: Rc::new(WriteState::default()),
         }
@@ -81,11 +81,13 @@ impl Slab {
         self
     }
 
-    /// Test support: open file-mode backing in `os` instead of the host
-    /// filesystem. Must be called before the slab is opened.
-    #[doc(hidden)]
-    pub fn simulate_in(&self, os: racer_io::sim::SimOs) {
-        *self.sim.borrow_mut() = Some(os);
+    /// Open the backing file in the simulated `os`, or on the host
+    /// filesystem when `None`. Pass the reactor's own OS so the slab and its
+    /// I/O live in the same world.
+    #[must_use]
+    pub fn in_os(mut self, os: Option<racer_io::sim::SimOs>) -> Self {
+        self.sim = os;
+        self
     }
 
     /// Logical capacity, not a reservation of physical disk blocks.
@@ -216,8 +218,7 @@ impl Slab {
         {
             return Err(Error::InvalidConfiguration);
         }
-        let sim = self.sim.borrow().clone();
-        if let Some(sim) = sim {
+        if let Some(sim) = &self.sim {
             if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
                 sim.create_dir_all(parent)
                     .map_err(|e| system_error("mkdir", e))?;
@@ -510,24 +511,6 @@ impl Slab {
             }
             Ok((completion.header, completion.body))
         })
-    }
-
-    /// Replace the backing file for fault tests.
-    #[doc(hidden)]
-    pub fn replace_file_for_test(&self, file: File) -> Result<()> {
-        self.replace_descriptor_for_test(file.into())
-    }
-
-    /// Accept a virtual descriptor for file-mode fault tests; geometry stays unchanged.
-    #[doc(hidden)]
-    pub fn replace_descriptor_for_test(&self, file: Descriptor) -> Result<()> {
-        if self.writes_in_flight() != 0 {
-            return Err(Error::Busy);
-        }
-        let mut opened = self.opened.borrow_mut();
-        let slab = opened.as_mut().ok_or(Error::Unavailable)?;
-        slab.file = Rc::new(file);
-        Ok(())
     }
 }
 

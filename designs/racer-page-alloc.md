@@ -230,9 +230,10 @@ and it does not flush to disk.
 
 ## Simulation
 
-For file-backed slabs, `Slab::simulate_in` routes open, lock, stat, and sizing to the
+For file-backed slabs, `Slab::in_os` with a `SimOs` routes open, lock, stat, and sizing to the
 `racer-io` simulated filesystem (`SimOs`). Buffers, leases, and segment rules do not
-change, so the same workflow tests run in both modes.
+change, so the same workflow tests run in both modes. The application always passes its
+reactor's OS, so production and the simulation select the backing the same way.
 
 ## Testing
 

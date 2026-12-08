@@ -2840,25 +2840,20 @@ fn unreclaimable_segment_pressure_discards_copies_without_fatal_progress_error()
 }
 
 #[test]
-fn actual_enospc_completion_discards_both_writes_and_drains() {
-    let env = racer_io::Env::host();
+fn enospc_completion_discards_both_writes_and_drains() {
+    use racer_io::sim::{Fault, SimOs};
+    let simulation = SimOs::new();
+    let env = racer_io::Env::sim(&simulation, racer_io::WorkerCtx::host());
     let f = Fixture::new(&env);
     let _ = futures::executor::block_on(f.store.open()).unwrap();
     f.reactor.init().unwrap();
     f.enqueue(f.copy(1, 64)).unwrap();
     f.enqueue(f.copy(2, 64)).unwrap();
-    // Real kernel ENOSPC from /dev/full, substituted only as the test fault target.
-    // Production slab open remains exclusively O_DIRECT with no fallback.
-    f.store
-        .writer
-        .slabs()
-        .replace_file_for_test(
-            std::fs::OpenOptions::new()
-                .write(true)
-                .open("/dev/full")
-                .unwrap(),
-        )
-        .unwrap();
+    for _ in 0..2 {
+        simulation
+            .inject("write", Fault::Errno(libc::ENOSPC))
+            .unwrap();
+    }
     f.admission.stop();
     drive(&f.reactor, f.store.writer.drain(&scope(&env))).unwrap();
     assert_eq!(f.store.writer.discarded_count(), 2);

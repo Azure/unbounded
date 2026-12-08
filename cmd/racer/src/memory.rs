@@ -13,8 +13,9 @@ use crate::model::PAGE_BYTES;
 use crate::model::PageEnvelope;
 use crate::model::PageId;
 use crate::model::VersionMetadata;
-use crate::runtime::HashMap;
-use crate::runtime::HashSet;
+use crate::runtime::FixedHash;
+use indexmap::IndexMap;
+use indexmap::IndexSet;
 use racer_wire::control::CacheId;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -1404,7 +1405,7 @@ impl racer_core::cache::Grouping<PageId> for ByCache {
 #[derive(Default)]
 struct Entries {
     lru: racer_core::cache::TickLru<PageId, CachedPage, std::hash::RandomState, ByCache>,
-    versions: HashMap<ObjectVersion, HashSet<PageId>>,
+    versions: IndexMap<ObjectVersion, IndexSet<PageId, FixedHash>, FixedHash>,
 }
 impl std::ops::Deref for Entries {
     type Target = racer_core::cache::TickLru<PageId, CachedPage, std::hash::RandomState, ByCache>;
@@ -1426,9 +1427,9 @@ impl Entries {
     /// Drop `id` from its version's page set after the LRU removed it.
     fn forget_version(&mut self, id: &PageId) {
         if let Some(pages) = self.versions.get_mut(&id.version) {
-            pages.remove(id);
+            pages.shift_remove(id);
             if pages.is_empty() {
-                self.versions.remove(&id.version);
+                self.versions.shift_remove(&id.version);
             }
         }
     }

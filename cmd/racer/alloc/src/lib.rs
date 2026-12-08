@@ -128,8 +128,7 @@
 //! Run `cargo test -p page-alloc --no-default-features` and
 //! `cargo test -p page-alloc --all-features` under an external TERM timeout.
 //! Simulation provides deterministic fault and cancellation ordering, not proof
-//! of filesystem security or kernel support. Descriptor-replacement test hooks
-//! require an open slab and no live writes and do not revalidate geometry.
+//! of filesystem security or kernel support.
 //! Real tests print explicit capability skips with `-- --nocapture`; set
 //! `PAGE_ALLOC_REQUIRE_REAL_IO=1` to turn those skips into failures. A skip is not
 //! evidence that the real path passed. Miri can cover the pure `alignment_tests`,

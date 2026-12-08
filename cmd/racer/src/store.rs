@@ -22,9 +22,10 @@ use crate::model::PageId;
 use crate::model::PageNumber;
 use crate::model::StrongEtag;
 use crate::model::VersionMetadata;
-use crate::runtime::HashMap;
+use crate::runtime::FixedHash;
 use crate::runtime::Reactor;
 use crate::runtime::RequestScope;
+use indexmap::IndexMap;
 use page_alloc::Alignment;
 use page_alloc::Extent;
 use page_alloc::Generation;
@@ -352,12 +353,12 @@ struct PendingVersion {
 /// on every insert and removal.
 #[derive(Default)]
 struct PendingWrites {
-    pages: HashMap<PageId, Dirty>,
-    versions: HashMap<ObjectVersion, PendingVersion>,
+    pages: IndexMap<PageId, Dirty, FixedHash>,
+    versions: IndexMap<ObjectVersion, PendingVersion, FixedHash>,
 }
 
 impl std::ops::Deref for PendingWrites {
-    type Target = HashMap<PageId, Dirty>;
+    type Target = IndexMap<PageId, Dirty, FixedHash>;
 
     fn deref(&self) -> &Self::Target {
         &self.pages
@@ -397,13 +398,13 @@ impl PendingWrites {
         if let Some(entry) = self.versions.get_mut(version) {
             entry.pages -= 1;
             if entry.pages == 0 {
-                self.versions.remove(version);
+                self.versions.shift_remove(version);
             }
         }
     }
 
     fn remove(&mut self, page: &PageId) -> Option<Dirty> {
-        let dirty = self.pages.remove(page)?;
+        let dirty = self.pages.shift_remove(page)?;
         self.forget(&dirty);
         Some(dirty)
     }
@@ -415,7 +416,7 @@ impl PendingWrites {
             if !kept && let Some(entry) = versions.get_mut(&page.version) {
                 entry.pages -= 1;
                 if entry.pages == 0 {
-                    versions.remove(&page.version);
+                    versions.shift_remove(&page.version);
                 }
             }
             kept
@@ -439,7 +440,7 @@ pub struct StoreWriter {
     next: Cell<u64>,
     capacity: Cell<usize>,
     busy: Cell<bool>,
-    waiters: RefCell<HashMap<u64, Option<std::task::Waker>>>,
+    waiters: RefCell<IndexMap<u64, Option<std::task::Waker>, FixedHash>>,
     next_waiter: Cell<u64>,
     active_scope: RefCell<Option<RequestScope>>,
     availability: Rc<crate::control::Availability>,
@@ -512,7 +513,7 @@ impl StoreWriter {
             next: Cell::new(1),
             capacity: Cell::new(64),
             busy: Cell::new(false),
-            waiters: RefCell::new(HashMap::default()),
+            waiters: RefCell::new(IndexMap::default()),
             next_waiter: Cell::new(0),
             active_scope: RefCell::new(None),
             availability,
@@ -1410,7 +1411,7 @@ impl<'a> WriterWaiter<'a> {
 
 impl Drop for WriterWaiter<'_> {
     fn drop(&mut self) {
-        let removed = self.writer.waiters.borrow_mut().remove(&self.id);
+        let removed = self.writer.waiters.borrow_mut().shift_remove(&self.id);
         drop(removed);
     }
 }

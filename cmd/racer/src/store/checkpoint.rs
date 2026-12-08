@@ -20,8 +20,9 @@ use crate::model::PageNumber;
 use crate::model::StrongEtag;
 use crate::model::VersionMetadata;
 use crate::model::WorkerId;
-use crate::runtime::HashMap;
-use crate::runtime::HashSet;
+use crate::runtime::FixedHash;
+use indexmap::IndexMap;
+use indexmap::IndexSet;
 use page_alloc::Alignment;
 use page_alloc::Extent;
 use page_alloc::Generation;
@@ -784,7 +785,7 @@ impl ShardImage {
         segments
             .restore(self.segments.clone())
             .map_err(|_| Error::CorruptRecord)?;
-        let mut pages = HashSet::default();
+        let mut pages = IndexSet::<_, FixedHash>::default();
         let mut extents = std::collections::BTreeMap::<u64, u64>::new();
         self.index.entries.retain(|(page, entry)| {
             let extent = entry.location.extent;
@@ -824,8 +825,8 @@ impl ShardImage {
         segments
             .restore(self.segments.clone())
             .map_err(|_| Error::CorruptRecord)?;
-        let mut pages = HashSet::default();
-        let mut versions = HashSet::default();
+        let mut pages = IndexSet::<_, FixedHash>::default();
+        let mut versions = IndexSet::<_, FixedHash>::default();
         let mut extents = Vec::with_capacity(self.index.entries.len());
         for metadata in &self.index.metadata {
             validate_descriptor(metadata)?;
@@ -1264,9 +1265,9 @@ fn validate_image(image: &CheckpointImage) -> Result<()> {
     {
         return Err(Error::CorruptRecord);
     }
-    let mut workers = HashSet::default();
-    let mut pages = HashSet::default();
-    let mut lengths: HashMap<&ObjectVersion, &VersionMetadata> = HashMap::default();
+    let mut workers = IndexSet::<_, FixedHash>::default();
+    let mut pages = IndexSet::<_, FixedHash>::default();
+    let mut lengths: IndexMap<&ObjectVersion, &VersionMetadata, FixedHash> = IndexMap::default();
     for shard in &image.shards {
         if !workers.insert(shard.worker) {
             return Err(Error::CorruptRecord);

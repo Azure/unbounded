@@ -1,15 +1,15 @@
 //! Deterministic simulation of allocator lifecycles through the public API.
 //!
-//! One operation vocabulary, one seeded generator, and one runner drive fixed
-//! regression traces, a restore cross-product, and random sequences. The runner
+//! One operation vocabulary and one runner drive fixed regression traces, a
+//! restore cross-product, and proptest state-machine sequences. The runner
 //! keeps an independent record model: every append that reuses bytes supersedes
 //! earlier records there, and a superseded record must never validate or lease
 //! again, whatever the allocator's generations say. Restore, append, reclaim,
 //! and I/O results are also checked against small executable specifications.
 //!
-//! Replay one random case with `DST_SEED=<seed>`; otherwise run `DST_SEEDS`
-//! consecutive seeds from `DST_START_SEED` (default zero). Tune with `DST_STEPS`.
-//! A failure prints the case, step, and operation.
+//! Proptest generates and shrinks the random sequences; failing cases persist
+//! in its regression file next to this test. `PROPTEST_CASES` tunes the number
+//! of cases in a run. A failure prints the case, step, and operation.
 
 use page_alloc::buf::Buf;
 use page_alloc::{
@@ -23,6 +23,8 @@ use racer_io::{Operation, Scope};
 mod clock;
 
 use clock::{SegmentClock, SegmentEntries};
+use proptest::prelude::*;
+use proptest_state_machine::{ReferenceStateMachine, StateMachineTest};
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, VecDeque},
@@ -152,35 +154,6 @@ impl Drop for Counted {
     /// Return admission when the last owner releases the guard.
     fn drop(&mut self) {
         self.used.set(self.used.get() - self.bytes);
-    }
-}
-
-/// Stable splitmix64 so seeds replay identically on every platform.
-struct Rng(u64);
-
-impl Rng {
-    /// Next 64 pseudo-random bits.
-    fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
-    }
-
-    /// Uniform-enough value below a small bound.
-    fn below(&mut self, bound: u64) -> u64 {
-        self.next() % bound
-    }
-
-    /// Small byte below a bound.
-    fn byte(&mut self, bound: u64) -> u8 {
-        self.below(bound) as u8
-    }
-
-    /// True with the given percentage.
-    fn chance(&mut self, percent: u64) -> bool {
-        self.below(100) < percent
     }
 }
 
@@ -2284,267 +2257,347 @@ fn run(case: &str, cancel_first: bool, ops: &[Op]) -> Coverage {
     world.coverage
 }
 
+const EDIT_STATES: [SegmentState; 4] = [
+    SegmentState::Free,
+    SegmentState::Open,
+    SegmentState::Sealed,
+    SegmentState::Evicting,
+];
+const EDIT_GENS: [Gen; 6] = [
+    Gen::Zero,
+    Gen::Lower,
+    Gen::Equal,
+    Gen::Higher,
+    Gen::NearMax,
+    Gen::Max,
+];
+const EDIT_USED: [u64; 5] = [0, PAGE, SEGMENT, PAGE / 2, SEGMENT + PAGE];
+
 /// Random image edit biased toward generation and occupancy boundaries.
-fn random_edit(rng: &mut Rng) -> Edit {
-    const STATES: [SegmentState; 4] = [
-        SegmentState::Free,
-        SegmentState::Open,
-        SegmentState::Sealed,
-        SegmentState::Evicting,
-    ];
-    const GENS: [Gen; 6] = [
-        Gen::Zero,
-        Gen::Lower,
-        Gen::Equal,
-        Gen::Higher,
-        Gen::NearMax,
-        Gen::Max,
-    ];
-    const USED: [u64; 5] = [0, PAGE, SEGMENT, PAGE / 2, SEGMENT + PAGE];
-    let used = USED[rng.below(5) as usize];
-    let state = STATES[rng.below(4) as usize];
-    Edit {
-        slot: rng.byte(SLOTS as u64),
-        state: rng.chance(80).then_some(state),
-        generation: rng.chance(80).then(|| {
-            if rng.chance(60) {
-                Gen::Equal
-            } else {
-                GENS[rng.below(6) as usize]
-            }
-        }),
-        // Mostly keep occupancy consistent with the chosen state.
-        used: if rng.chance(70) {
-            Some(match state {
-                SegmentState::Free => 0,
-                _ => PAGE * (rng.below(2) + 1),
-            })
-        } else {
-            rng.chance(50).then_some(used)
-        },
-        wrong_id: rng.chance(3),
-    }
+fn edit_strategy() -> impl Strategy<Value = Edit> {
+    (
+        prop::sample::select(&EDIT_USED[..]),
+        prop::sample::select(&EDIT_STATES[..]),
+        0..SLOTS as u8,
+        prop::bool::weighted(0.8),
+        prop::bool::weighted(0.8),
+        prop::bool::weighted(0.6),
+        prop::sample::select(&EDIT_GENS[..]),
+        0..10u8,
+        0..2u64,
+        prop::bool::weighted(0.5),
+        prop::bool::weighted(0.03),
+    )
+        .prop_map(
+            |(
+                used,
+                state,
+                slot,
+                state_on,
+                generation_on,
+                equal,
+                generation,
+                used_roll,
+                used_pages,
+                fallback,
+                wrong_id,
+            )| {
+                let used = if used_roll < 7 {
+                    Some(match state {
+                        SegmentState::Free => 0,
+                        _ => PAGE * (used_pages + 1),
+                    })
+                } else if fallback {
+                    Some(used)
+                } else {
+                    None
+                };
+                Edit {
+                    slot,
+                    state: state_on.then_some(state),
+                    generation: generation_on.then_some(if equal {
+                        Gen::Equal
+                    } else {
+                        generation
+                    }),
+                    used,
+                    wrong_id,
+                }
+            },
+        )
 }
 
 /// Random fault, mostly none.
-fn random_fault(rng: &mut Rng) -> Option<FaultKind> {
-    if !rng.chance(25) {
-        return None;
-    }
-    Some(match rng.below(5) {
-        0 => FaultKind::Errno,
-        1 => FaultKind::Short,
-        2 => FaultKind::Delay(rng.byte(8)),
-        3 => FaultKind::Hold(rng.byte(8)),
-        _ => FaultKind::Reject,
-    })
+fn fault_strategy() -> impl Strategy<Value = FaultKind> {
+    prop_oneof![
+        1 => Just(FaultKind::Errno),
+        1 => Just(FaultKind::Short),
+        1 => (0..8u8).prop_map(FaultKind::Delay),
+        1 => (0..8u8).prop_map(FaultKind::Hold),
+        1 => Just(FaultKind::Reject),
+    ]
 }
 
-/// The single generator: a seed fully determines cancellation order and operations.
-fn generate(seed: u64, steps: usize) -> (bool, Vec<Op>) {
-    let mut rng = Rng(seed);
-    let cancel_first = rng.chance(50);
-    let mut ops = Vec::with_capacity(steps);
-    let slots = [0, 1, 2, 3, 3, 3, 3, 3, 63, 64, 65][rng.below(11) as usize];
-    ops.push(Op::Geometry {
-        slots,
-        pages: 2 + rng.below(4),
-        unequal: rng.chance(50),
-        partial: rng.chance(50),
-    });
-    while ops.len() < steps {
-        let roll = rng.below(130);
-        let op = match roll {
-            0..=24 => Op::Append {
-                pages: rng.byte(2) + 1,
-                io: match rng.below(20) {
-                    0..=9 => Io::Complete,
-                    10..=12 => Io::Pending,
-                    13..=14 => Io::Abandon,
-                    15 => Io::Unpolled,
-                    16..=17 => Io::Lease,
-                    _ => Io::Skip,
-                },
-                fault: random_fault(&mut rng),
-            },
-            25..=32 => Op::Snapshot,
-            33..=44 => Op::Restore {
-                image: match rng.below(20) {
-                    0..=7 => Image::History(rng.byte(8)),
-                    8..=9 => Image::Current,
-                    10 => Image::Truncated,
-                    _ => Image::Edited {
-                        base: rng.chance(50).then(|| rng.byte(8)),
-                        edits: (0..=rng.below(2)).map(|_| random_edit(&mut rng)).collect(),
-                    },
-                },
-                quiesce: rng.chance(70),
-            },
-            45..=52 => Op::Reclaim {
-                reserve: rng.byte(4),
-                visits: rng.byte(8),
-                entries: rng.byte(6),
-            },
-            53..=59 => Op::Scored {
-                reserve: rng.byte(4),
-                visits: rng.byte(8),
-                entries: rng.byte(6),
-                salt: rng.byte(256),
-            },
-            60..=62 => Op::Evict(rng.byte(SLOTS as u64)),
-            63..=65 => Op::Recycle(rng.byte(SLOTS as u64)),
-            66..=69 => Op::Lease(rng.byte(8)),
-            70..=72 => Op::Release(rng.byte(8)),
-            73..=78 => Op::Read {
-                pick: rng.byte(8),
-                fault: random_fault(&mut rng),
-                io: match rng.below(10) {
-                    0..=3 => Io::Complete,
-                    4..=6 => Io::Pending,
-                    7 => Io::Unpolled,
-                    _ => Io::Abandon,
-                },
-            },
-            79..=82 => Op::Turn(rng.byte(8)),
-            83 => Op::Poll(rng.byte(8)),
-            84..=86 => Op::Abandon(rng.byte(8)),
-            87..=93 => Op::Turn(rng.byte(8)),
-            94 => Op::Buffer(rng.byte(2)),
-            95..=96 => Op::DropBuffer(rng.byte(4)),
-            97..=98 => Op::Quiesce,
-            99 => Op::Recover,
-            100..=109 => Op::GeometryStep {
-                action: rng.byte(6),
-                pick: rng.byte(256),
-            },
-            110..=117 => Op::Invalid(rng.byte(9)),
-            118..=122 => Op::Fence,
-            123..=126 => Op::PollFence(rng.byte(8)),
-            _ => Op::DropFence(rng.byte(8)),
-        };
-        ops.push(op);
-    }
-    (cancel_first, ops)
+fn optional_fault() -> impl Strategy<Value = Option<FaultKind>> {
+    prop_oneof![
+        3 => Just(None),
+        1 => fault_strategy().prop_map(Some),
+    ]
 }
 
-/// Environment override for replay and budget tuning.
-fn env(name: &str) -> Option<u64> {
-    std::env::var(name).ok().map(|v| v.parse().unwrap())
+/// How appends and reads drive their futures.
+fn append_io_strategy() -> impl Strategy<Value = Io> {
+    prop_oneof![
+        10 => Just(Io::Complete),
+        3 => Just(Io::Pending),
+        2 => Just(Io::Abandon),
+        1 => Just(Io::Unpolled),
+        2 => Just(Io::Lease),
+        2 => Just(Io::Skip),
+    ]
 }
 
-/// Select a replay or a checked contiguous campaign without storing its seeds.
-fn seed_range(mut setting: impl FnMut(&str) -> Option<u64>) -> (u64, u64) {
-    if let Some(seed) = setting("DST_SEED") {
-        return (seed, 1);
-    }
-    let start = setting("DST_START_SEED").unwrap_or(0);
-    let count = setting("DST_SEEDS").unwrap_or(256);
-    start
-        .checked_add(count.saturating_sub(1))
-        .expect("DST_START_SEED + DST_SEEDS - 1 overflows u64");
-    (start, count)
+fn read_io_strategy() -> impl Strategy<Value = Io> {
+    prop_oneof![
+        4 => Just(Io::Complete),
+        3 => Just(Io::Pending),
+        1 => Just(Io::Unpolled),
+        2 => Just(Io::Abandon),
+    ]
 }
 
-#[test]
-fn seed_ranges_are_disjoint_and_checked() {
-    assert_eq!(seed_range(|_| None), (0, 256));
-    for start in [0, 256, 512] {
-        assert_eq!(
-            seed_range(|name| (name == "DST_START_SEED").then_some(start)),
-            (start, 256)
-        );
-    }
-    for count in [0, 1] {
-        assert_eq!(
-            seed_range(|name| match name {
-                "DST_START_SEED" => Some(u64::MAX),
-                "DST_SEEDS" => Some(count),
-                _ => None,
+/// Random restore image, usually an edited history or live snapshot.
+fn image_strategy() -> impl Strategy<Value = Image> {
+    let edited = (
+        prop_oneof![
+            1 => Just(None),
+            1 => (0..8u8).prop_map(Some),
+        ],
+        prop::collection::vec(edit_strategy(), 1..=2),
+    )
+        .prop_map(|(base, edits)| Image::Edited { base, edits });
+    prop_oneof![
+        8 => (0..8u8).prop_map(Image::History),
+        2 => Just(Image::Current),
+        1 => Just(Image::Truncated),
+        9 => edited,
+    ]
+}
+
+fn restore_strategy() -> impl Strategy<Value = Op> {
+    (image_strategy(), prop::bool::weighted(0.7))
+        .prop_map(|(image, quiesce)| Op::Restore { image, quiesce })
+}
+
+/// The same operation mix as the original seeded generator.
+fn op_strategy() -> impl Strategy<Value = Op> {
+    prop_oneof![
+        25 => (1..=2u8, append_io_strategy(), optional_fault())
+            .prop_map(|(pages, io, fault)| Op::Append { pages, io, fault }),
+        8 => Just(Op::Snapshot),
+        12 => restore_strategy(),
+        8 => (0..4u8, 0..8u8, 0..6u8)
+            .prop_map(|(reserve, visits, entries)| Op::Reclaim { reserve, visits, entries }),
+        7 => (0..4u8, 0..8u8, 0..6u8, 0..=255u8)
+            .prop_map(|(reserve, visits, entries, salt)| Op::Scored {
+                reserve,
+                visits,
+                entries,
+                salt,
             }),
-            (u64::MAX, count)
-        );
-    }
-    assert_eq!(
-        seed_range(|name| match name {
-            "DST_SEED" => Some(u64::MAX),
-            _ => panic!("replay must ignore {name}"),
-        }),
-        (u64::MAX, 1)
-    );
+        3 => (0..SLOTS as u8).prop_map(Op::Evict),
+        3 => (0..SLOTS as u8).prop_map(Op::Recycle),
+        4 => (0..8u8).prop_map(Op::Lease),
+        3 => (0..8u8).prop_map(Op::Release),
+        6 => (0..8u8, optional_fault(), read_io_strategy())
+            .prop_map(|(pick, fault, io)| Op::Read { pick, fault, io }),
+        4 => (0..8u8).prop_map(Op::Turn),
+        1 => (0..8u8).prop_map(Op::Poll),
+        3 => (0..8u8).prop_map(Op::Abandon),
+        7 => (0..8u8).prop_map(Op::Turn),
+        1 => (0..2u8).prop_map(Op::Buffer),
+        2 => (0..4u8).prop_map(Op::DropBuffer),
+        2 => Just(Op::Quiesce),
+        1 => Just(Op::Recover),
+        10 => (0..6u8, 0..=255u8)
+            .prop_map(|(action, pick)| Op::GeometryStep { action, pick }),
+        8 => (0..9u8).prop_map(Op::Invalid),
+        5 => Just(Op::Fence),
+        4 => (0..8u8).prop_map(Op::PollFence),
+        3 => (0..8u8).prop_map(Op::DropFence),
+    ]
 }
 
-#[test]
-#[should_panic(expected = "DST_START_SEED + DST_SEEDS - 1 overflows u64")]
-fn seed_range_rejects_overflow() {
-    seed_range(|name| match name {
-        "DST_START_SEED" => Some(u64::MAX),
-        "DST_SEEDS" => Some(2),
-        _ => None,
-    });
+#[derive(Clone, Debug)]
+struct Geometry {
+    slots: usize,
+    pages: u64,
+    unequal: bool,
+    partial: bool,
 }
 
-/// Seeded random sequences through the shared runner, with coverage floors.
+impl Geometry {
+    fn op(&self) -> Op {
+        Op::Geometry {
+            slots: self.slots,
+            pages: self.pages,
+            unequal: self.unequal,
+            partial: self.partial,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Case {
+    cancel_first: bool,
+    geometry: Geometry,
+}
+
+fn geometry_strategy() -> impl Strategy<Value = Geometry> {
+    (
+        prop::sample::select(&[0usize, 1, 2, 3, 3, 3, 3, 3, 63, 64, 65][..]),
+        2..=5u64,
+        prop::bool::weighted(0.5),
+        prop::bool::weighted(0.5),
+    )
+        .prop_map(|(slots, pages, unequal, partial)| Geometry {
+            slots,
+            pages,
+            unequal,
+            partial,
+        })
+}
+
+struct AllocatorStateMachine;
+
+impl ReferenceStateMachine for AllocatorStateMachine {
+    type State = Case;
+    type Transition = Op;
+
+    fn init_state() -> BoxedStrategy<Self::State> {
+        (prop::bool::weighted(0.5), geometry_strategy())
+            .prop_map(|(cancel_first, geometry)| Case {
+                cancel_first,
+                geometry,
+            })
+            .boxed()
+    }
+
+    fn transitions(_state: &Self::State) -> BoxedStrategy<Self::Transition> {
+        op_strategy().boxed()
+    }
+
+    fn apply(state: Self::State, _transition: &Self::Transition) -> Self::State {
+        state
+    }
+}
+
+struct Simulation {
+    cancel_first: bool,
+    ops: Vec<Op>,
+}
+
+impl StateMachineTest for AllocatorStateMachine {
+    type SystemUnderTest = Simulation;
+    type Reference = Self;
+
+    fn init_test(state: &Case) -> Self::SystemUnderTest {
+        Simulation {
+            cancel_first: state.cancel_first,
+            ops: vec![state.geometry.op()],
+        }
+    }
+
+    fn apply(
+        mut state: Self::SystemUnderTest,
+        _ref_state: &Case,
+        transition: Op,
+    ) -> Self::SystemUnderTest {
+        state.ops.push(transition);
+        state
+    }
+
+    fn teardown(state: Self::SystemUnderTest, _ref_state: Case) {
+        let coverage = run("proptest", state.cancel_first, &state.ops);
+        COVERAGE.with(|total| total.borrow_mut().add(coverage));
+    }
+}
+
+thread_local! {
+    static COVERAGE: RefCell<Coverage> = RefCell::new(Coverage::default());
+}
+
+fn assert_campaign_coverage(c: Coverage) {
+    for (name, count) in [
+        ("fence_pending", c.fence_pending),
+        ("fence_multiple", c.fence_multiple),
+        ("fence_repoll", c.fence_repoll),
+        ("fence_drop", c.fence_drop),
+        ("fence_wake", c.fence_wake),
+        ("fence_ready", c.fence_ready),
+        ("unequal", c.unequal),
+        ("partial", c.partial),
+        ("large_segments", c.large_segments),
+        ("scored_cap", c.scored_cap),
+        ("empty_clock", c.empty_clock),
+        ("restores_ok", c.restores_ok),
+        ("restore_bumps", c.restore_bumps),
+        ("restore_stale", c.restore_stale),
+        ("restore_corrupt", c.restore_corrupt),
+        ("restore_busy", c.restore_busy),
+        ("reissues", c.reissues),
+        ("recycles", c.recycles),
+        ("partial_evictions", c.partial_evictions),
+        ("write_failures", c.write_failures),
+        ("read_failures", c.read_failures),
+        ("pending_reads", c.pending_reads),
+        ("unpolled_reads", c.unpolled_reads),
+        ("retained_read_completions", c.retained_read_completions),
+        ("abandoned_reads", c.abandoned_reads),
+        ("reads_after_eviction", c.reads_after_eviction),
+        ("abandoned", c.abandoned),
+        ("recoveries", c.recoveries),
+        ("data_checks", c.data_checks),
+        ("publishes", c.publishes),
+    ] {
+        assert!(count > 0, "random DST never reached {name}: {c:?}");
+    }
+    for (name, counts) in [
+        ("invalid", c.invalid.as_slice()),
+        ("geometry", c.geometry.as_slice()),
+        ("overreport", c.overreport.as_slice()),
+    ] {
+        for (category, count) in counts.iter().enumerate() {
+            assert!(
+                *count > 0,
+                "random DST never reached {name}[{category}]: {c:?}"
+            );
+        }
+    }
+}
+
+/// Proptest sequences through the shared runner, with coverage floors.
 #[test]
-fn seeded_sequences_preserve_allocator_invariants() {
-    let steps = env("DST_STEPS").unwrap_or(400) as usize;
-    let (start, count) = seed_range(env);
-    let mut coverage = Coverage::default();
-    for seed in (0..count).map(|offset| start.checked_add(offset).unwrap()) {
-        let (cancel_first, ops) = generate(seed, steps);
-        coverage.add(run(&format!("seed {seed}"), cancel_first, &ops));
+fn allocator_state_machine_preserves_invariants() {
+    COVERAGE.with(|total| *total.borrow_mut() = Coverage::default());
+    let config = proptest::test_runner::Config {
+        source_file: Some(file!()),
+        ..proptest::test_runner::Config::default()
+    };
+    let test_config = config.clone();
+    let strategy = AllocatorStateMachine::sequential_strategy(399..=399);
+    let mut runner = proptest::test_runner::TestRunner::new(config);
+    runner
+        .run(&strategy, |(initial, transitions, seen)| {
+            AllocatorStateMachine::test_sequential(test_config.clone(), initial, transitions, seen);
+            Ok::<(), proptest::test_runner::TestCaseError>(())
+        })
+        .unwrap();
+    let coverage = COVERAGE.with(|total| *total.borrow());
+    if std::env::var_os("DST_COVERAGE").is_some() {
+        eprintln!("{coverage:?}");
     }
-    if count > 1 {
-        let c = coverage;
-        for (name, count) in [
-            ("fence_pending", c.fence_pending),
-            ("fence_multiple", c.fence_multiple),
-            ("fence_repoll", c.fence_repoll),
-            ("fence_drop", c.fence_drop),
-            ("fence_wake", c.fence_wake),
-            ("fence_ready", c.fence_ready),
-            ("unequal", c.unequal),
-            ("partial", c.partial),
-            ("large_segments", c.large_segments),
-            ("scored_cap", c.scored_cap),
-            ("empty_clock", c.empty_clock),
-            ("restores_ok", c.restores_ok),
-            ("restore_bumps", c.restore_bumps),
-            ("restore_stale", c.restore_stale),
-            ("restore_corrupt", c.restore_corrupt),
-            ("restore_busy", c.restore_busy),
-            ("reissues", c.reissues),
-            ("recycles", c.recycles),
-            ("partial_evictions", c.partial_evictions),
-            ("write_failures", c.write_failures),
-            ("read_failures", c.read_failures),
-            ("pending_reads", c.pending_reads),
-            ("unpolled_reads", c.unpolled_reads),
-            ("retained_read_completions", c.retained_read_completions),
-            ("abandoned_reads", c.abandoned_reads),
-            ("reads_after_eviction", c.reads_after_eviction),
-            ("abandoned", c.abandoned),
-            ("recoveries", c.recoveries),
-            ("data_checks", c.data_checks),
-            ("publishes", c.publishes),
-        ] {
-            assert!(count > 0, "seeded DST never reached {name}: {c:?}");
-        }
-        for (name, counts) in [
-            ("invalid", c.invalid.as_slice()),
-            ("geometry", c.geometry.as_slice()),
-            ("overreport", c.overreport.as_slice()),
-        ] {
-            for (category, count) in counts.iter().enumerate() {
-                assert!(
-                    *count > 0,
-                    "seeded DST never reached {name}[{category}]: {c:?}"
-                );
-            }
-        }
-        if std::env::var_os("DST_COVERAGE").is_some() {
-            eprintln!("{c:?}");
-        }
-    }
+    assert_campaign_coverage(coverage);
 }
 
 /// Several waiters follow the final write, not the first completion or cancellation.
@@ -3003,7 +3056,5 @@ fn slab_new(
     segment_bytes: u64,
     max_record_bytes: usize,
 ) -> Slab {
-    let slab = Slab::new(path, capacity_bytes, segment_bytes, max_record_bytes);
-    slab.simulate_in(sim.clone());
-    slab
+    Slab::new(path, capacity_bytes, segment_bytes, max_record_bytes).in_os(Some(sim.clone()))
 }

@@ -13,6 +13,8 @@ crossbeam-queue = "0.3"
 racer-io = { path = "../io" }
 
 [dev-dependencies]
+proptest = "1"
+proptest-state-machine = "0.9"
 racer-io = { path = "../io" }
 
 [target.'cfg(loom)'.dev-dependencies]

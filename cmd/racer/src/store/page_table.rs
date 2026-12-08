@@ -20,8 +20,9 @@ use crate::model::PageId;
 use crate::model::VersionMetadata;
 use crate::model::WorkerId;
 use crate::retention::Retention;
-use crate::runtime::HashMap;
-use crate::runtime::HashSet;
+use crate::runtime::FixedHash;
+use indexmap::IndexMap;
+use indexmap::IndexSet;
 use page_alloc::SegmentId;
 use page_alloc::Segments;
 use racer_wire::control::CacheId;
@@ -197,15 +198,15 @@ struct State {
     /// while the table is empty; a record cut at another size is refused.
     page_size: racer_wire::object::PageSize,
     /// Descriptor of each version with stored pages, and their count.
-    versions: HashMap<ObjectVersion, (VersionMetadata, usize)>,
+    versions: IndexMap<ObjectVersion, (VersionMetadata, usize), FixedHash>,
     /// Interning hash key.
     hash_key: KeyedState,
 
-    metadata: HashMap<ObjectVersion, VersionMetadata>,
+    metadata: IndexMap<ObjectVersion, VersionMetadata, FixedHash>,
 
     order: VecDeque<ObjectVersion>,
 
-    current: HashMap<ObjectId, CurrentVersion>,
+    current: IndexMap<ObjectId, CurrentVersion, FixedHash>,
 }
 
 /// A reserved publication of one page in the arena of `epoch`: the slot
@@ -275,15 +276,12 @@ impl PageTicket {
         if std::mem::take(&mut self.counted) {
             self.index.reserved.set(self.index.reserved.get() - 1);
         }
-        let reservation = self.reservation.take();
-        // Only tests publish a caller-chosen location through a ticket.
-        #[cfg(not(any(test, feature = "dst")))]
-        if reservation.is_none() {
+        let Some(reservation) = self.reservation.take() else {
             return Err(Error::InvalidConfiguration);
-        }
+        };
         let index = self.index.clone();
         drop(self);
-        index.publish_with(page, entry, reservation)
+        index.publish_with(page, entry, Some(reservation))
     }
 }
 #[derive(Clone, Debug)]
@@ -306,7 +304,8 @@ impl IndexSnapshot {
     /// Structural checkpoint validation, in addition to checksum, ownership,
     /// capacity, geometry, and generation checks performed during recovery.
     pub fn validate_metadata(&self) -> Result<()> {
-        let mut lengths: HashMap<&ObjectVersion, &VersionMetadata> = HashMap::default();
+        let mut lengths: IndexMap<&ObjectVersion, &VersionMetadata, FixedHash> =
+            IndexMap::default();
         for metadata in self
             .metadata
             .iter()
@@ -644,7 +643,7 @@ impl PageTable {
         }
         self.publish_version(metadata.immutable())?;
         let mut s = self.state_mut();
-        s.current.remove(&metadata.version.object);
+        s.current.shift_remove(&metadata.version.object);
         if now < metadata.expires_at.as_system_time() {
             s.current.insert(
                 metadata.version.object.clone(),
@@ -841,8 +840,8 @@ impl IndexSnapshot {
         {
             PageTable::validate_descriptor(m)?;
         }
-        let mut pages = HashSet::default();
-        let mut versions = HashSet::default();
+        let mut pages = IndexSet::<_, FixedHash>::default();
+        let mut versions = IndexSet::<_, FixedHash>::default();
         if snapshot.entries.iter().any(|(p, _)| !pages.insert(p))
             || snapshot
                 .metadata
@@ -905,12 +904,12 @@ impl PageTable {
     }
     fn evict_one(s: &mut State) {
         if let Some(version) = s.order.pop_front() {
-            s.metadata.remove(&version);
+            s.metadata.shift_remove(&version);
             if s.current
                 .get(&version.object)
                 .is_some_and(|c| c.version == version)
             {
-                s.current.remove(&version.object);
+                s.current.shift_remove(&version.object);
             }
         }
     }
@@ -1049,11 +1048,11 @@ impl State {
             slot_count,
             stored: 0,
             page_size: racer_wire::object::PageSize::DEFAULT,
-            versions: HashMap::default(),
+            versions: IndexMap::default(),
             hash_key: KeyedState::default(),
-            metadata: HashMap::default(),
+            metadata: IndexMap::default(),
             order: VecDeque::new(),
-            current: HashMap::default(),
+            current: IndexMap::default(),
         }
     }
 
@@ -1393,7 +1392,7 @@ impl State {
     }
 
     fn forget(
-        versions: &mut HashMap<ObjectVersion, (VersionMetadata, usize)>,
+        versions: &mut IndexMap<ObjectVersion, (VersionMetadata, usize), FixedHash>,
         arena: &mut Arena,
         slot: PageSlot,
     ) {
@@ -1402,7 +1401,7 @@ impl State {
         if let Some((_, count)) = versions.get_mut(&page.version) {
             *count -= 1;
             if *count == 0 {
-                versions.remove(&page.version);
+                versions.shift_remove(&page.version);
             }
         }
         arena.slots.release_unused(&arena.disk, slot);
@@ -1582,7 +1581,7 @@ impl State {
         };
         assert_eq!(arena.slots.len(), arena.disk.len());
         assert_eq!(self.stored, arena.disk.iter().count());
-        let mut counts: HashMap<&ObjectVersion, usize> = HashMap::default();
+        let mut counts: IndexMap<&ObjectVersion, usize, FixedHash> = IndexMap::default();
         for view in self.iter() {
             *counts.entry(&view.page.version).or_default() += 1;
         }
@@ -2249,7 +2248,7 @@ mod accounting_tests {
     /// Per-cache record bytes, and the aggregate payload, must equal a
     /// recomputation from live mappings.
     fn assert_accounting(index: &PageTable) {
-        let mut expected = crate::runtime::HashMap::<CacheId, u64>::default();
+        let mut expected = IndexMap::<CacheId, u64, FixedHash>::default();
         index.state.borrow().check();
         let pages = index.state.borrow().len() as u64;
         for view in index.state.borrow().iter() {

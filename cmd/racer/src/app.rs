@@ -54,7 +54,7 @@ use crate::read::dispatch::WorkerMap;
 use crate::read::fill::Fill;
 use crate::read::fill::FillDependencies;
 use crate::read::flight::Flights;
-use crate::runtime::HashMap;
+use crate::runtime::FixedHash;
 use crate::runtime::Reactor;
 use crate::runtime::RequestScope;
 use crate::security::CredentialCrypto;
@@ -82,6 +82,7 @@ use crate::worker::AffinityPlan;
 use crate::worker::CryptoRuntime;
 use crate::worker::WorkerGroup;
 use crate::worker::WorkerRuntime;
+use indexmap::IndexMap;
 use racer_crypto::identity::BundleInstaller;
 use racer_crypto::identity::Certificates;
 use racer_crypto::identity::KeyEpochs;
@@ -1752,12 +1753,9 @@ impl WorkerApplication {
             // rollback, may still be accepted; record validation and AEAD then
             // turn its references to discarded pages into misses, as for any
             // checkpoint that outlives its payload.
-            .reset_mismatched_size(),
+            .reset_mismatched_size()
+            .in_os(runtime.reactor.sim_os()),
         );
-        #[cfg(any(test, feature = "dst"))]
-        if let Some(sim) = runtime.reactor.sim_os() {
-            slabs.simulate_in(sim);
-        }
         let reader = Rc::new(
             StoreReader::new(
                 index.clone(),
@@ -2796,8 +2794,13 @@ impl WorkerApplication {
 struct Observations {
     pub health: Health,
 
-    workers:
-        Mutex<HashMap<WorkerId, (Resources, Option<racer_wire::control::PublicationSequence>)>>,
+    workers: Mutex<
+        IndexMap<
+            WorkerId,
+            (Resources, Option<racer_wire::control::PublicationSequence>),
+            FixedHash,
+        >,
+    >,
 }
 
 impl Observations {

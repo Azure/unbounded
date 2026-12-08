@@ -978,10 +978,7 @@ pub(crate) mod security {
 
 /// Bind a file-mode slab to `env`'s simulated world, if it has one.
 pub(crate) fn simulated_slab(slab: page_alloc::Slab, env: &racer_io::Env) -> page_alloc::Slab {
-    if let Some(sim) = env.sim_os() {
-        slab.simulate_in(sim.clone());
-    }
-    slab
+    slab.in_os(env.sim_os().cloned())
 }
 
 /// Counts owned and borrowed wakes across threads.
