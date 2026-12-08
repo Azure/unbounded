@@ -1022,12 +1022,13 @@ impl Harness {
             self.generation
         ));
         let worker_ids: Vec<_> = (0..worker_count).map(|i| WorkerId(i as u16)).collect();
-        let mut state = NodeState::new(worker_ids.clone(), 64, env.ctx.clone()).unwrap();
         // Retention belongs to the shared publication authority, not worker handles.
-        state.publications = Arc::new(crate::control::cell::PublicationCell::new(
-            crate::control::Snapshot::retention(config.limits.retained_snapshots.get()),
-        ));
-        let node = Arc::new(state);
+        let setup = super::NodeSetup {
+            retained_snapshots: config.limits.retained_snapshots.get(),
+            ..Default::default()
+        };
+        let node =
+            Arc::new(NodeState::build(worker_ids.clone(), 64, setup, env.ctx.clone()).unwrap());
         if self.native {
             node.native
                 .prepare(worker_ids.into_iter(), &config.limits)

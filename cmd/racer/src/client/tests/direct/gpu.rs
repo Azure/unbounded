@@ -391,7 +391,7 @@ fn slot(
 ) -> crate::error::Result<Arc<crate::gpu_slot::GpuSlot>> {
     let mut config = crate::test_support::cluster::config(false);
     config.enable_gpu = mode;
-    crate::app::gpu_slot(&config, true, telemetry, None, loader)
+    crate::app::gpu_slot(&config, true, telemetry, loader)
 }
 
 fn lazy_fixture(
@@ -605,14 +605,8 @@ fn required_starts_eagerly_and_off_modes_never_load() {
     assert!(disabled.get().is_none());
     let mut config = crate::test_support::cluster::config(false);
     config.enable_gpu = GpuMode::Auto;
-    let unbuilt = crate::app::gpu_slot(
-        &config,
-        false,
-        Default::default(),
-        None,
-        counted_loader(1, &off),
-    )
-    .unwrap();
+    let unbuilt =
+        crate::app::gpu_slot(&config, false, Default::default(), counted_loader(1, &off)).unwrap();
     assert!(!unbuilt.standby());
     assert!(futures::executor::block_on(unbuilt.get_or_start()).is_none());
     assert_eq!(calls_now(&off), 0);

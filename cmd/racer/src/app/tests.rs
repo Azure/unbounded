@@ -3946,10 +3946,13 @@ fn worker_requesters_split_configured_admission_and_record_production_metrics() 
         ..Default::default()
     };
     let node = Arc::new(
-        NodeState::with_peer_admission(
+        NodeState::build(
             vec![WorkerId(0), WorkerId(1)],
             16,
-            config.peer_admission,
+            NodeSetup {
+                peer_admission: config.peer_admission,
+                ..Default::default()
+            },
             racer_io::WorkerCtx::host(),
         )
         .unwrap(),

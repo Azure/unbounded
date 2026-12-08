@@ -209,34 +209,45 @@ impl NodeState {
 
     /// Allocate shared state with default peer admission for the registered workers.
     fn new(workers: Vec<WorkerId>, capacity: usize, ctx: racer_io::WorkerCtx) -> Result<Self> {
-        Self::with_peer_admission(workers, capacity, Default::default(), ctx)
+        Self::build(workers, capacity, NodeSetup::default(), ctx)
     }
 
     /// Allocate node-wide authorities and partitioned metrics for the worker set.
-    fn with_peer_admission(
+    fn build(
         workers: Vec<WorkerId>,
         capacity: usize,
-        peer_config: crate::peer::Config,
+        setup: NodeSetup<'_>,
         ctx: racer_io::WorkerCtx,
     ) -> Result<Self> {
         let clock = ctx.clock.clone();
         let count = workers.len();
         let map = Arc::new(WorkerMap::new(workers.clone())?);
         let metrics = crate::telemetry::Metrics::for_workers(count)?;
+        let peer_config = setup.peer_admission;
         peer_config.validate()?;
         // The total is a fixed cap, published once for dashboards.
         metrics[0].set_gauge(
             crate::telemetry::Gauge::PeerAdmissionLimit,
             peer_config.total as u64,
         );
+        let gpu = match setup.gpu {
+            Some(start) => {
+                let gpu = start(metrics[0].gpu_shared())?;
+                metrics[0].gpu().attach_slot(gpu.clone());
+                gpu
+            }
+            None => Default::default(),
+        };
         Ok(Self {
             peer_limits: peer_config.per_worker(count),
-            gpu: Default::default(),
+            gpu,
             inventory: Arc::new(crate::rdma::Inventory::default()),
-            sizing: Arc::from(""),
+            sizing: setup.sizing,
             ingress: Arc::new(crate::admission::Ingress::new(&workers)),
             peer_ingress: Arc::new(crate::admission::Ingress::for_peers(&workers)),
-            publications: Arc::new(PublicationCell::new(Snapshot::retention(2))),
+            publications: Arc::new(PublicationCell::new(Snapshot::retention(
+                setup.retained_snapshots,
+            ))),
             metrics: workers.iter().copied().zip(metrics).collect(),
             failures: crate::telemetry::Failures::with_clock(clock.clone()),
             keys: Arc::new(KeyEpochs::with_clock(crate::enrollment::wall_clock(&clock))),
@@ -250,10 +261,44 @@ impl NodeState {
             observations: Observations::default(),
             native: native::NativeNode::default(),
             clock: clock.clone(),
-            azure: crate::origin::azure::AzureNode::unconfigured(),
+            azure: setup.azure,
             pressure: Default::default(),
             diagnostics: std::sync::Mutex::new(None),
         })
+    }
+}
+
+/// Starts the process GPU slot from the node's GPU telemetry.
+type GpuStart<'a> = Box<
+    dyn FnOnce(Arc<crate::gpu_telemetry::GpuTelemetry>) -> Result<Arc<crate::gpu_slot::GpuSlot>>
+        + 'a,
+>;
+
+/// Node-wide settings that startup fixes before the node is shared.
+struct NodeSetup<'a> {
+    peer_admission: crate::peer::Config,
+
+    /// Publications the shared publication cell retains.
+    retained_snapshots: usize,
+
+    /// Effective sizing as JSON for `/debug/config`.
+    sizing: Arc<str>,
+
+    azure: crate::origin::azure::AzureNode,
+
+    /// Starts the GPU slot; `None` leaves the default (disabled) slot.
+    gpu: Option<GpuStart<'a>>,
+}
+
+impl Default for NodeSetup<'_> {
+    fn default() -> Self {
+        Self {
+            peer_admission: Default::default(),
+            retained_snapshots: 2,
+            sizing: Arc::from(""),
+            azure: crate::origin::azure::AzureNode::unconfigured(),
+            gpu: None,
+        }
     }
 }
 
@@ -447,6 +492,7 @@ fn open_slab_directory_nofollow(directory: &std::path::Path) -> Option<std::fs::
 
 impl Application {
     /// Composition only. Does not open files, spawn threads, or accept requests.
+    #[cfg(test)]
     pub fn assemble(config: Config) -> Result<Self> {
         Ok(Self {
             resources: std::sync::OnceLock::new(),
@@ -459,14 +505,14 @@ impl Application {
     }
 
     /// Discover resources, enroll the node, and run its worker group until shutdown.
-    pub fn run(mut self) -> Result<()> {
+    pub fn run(mut config: Config) -> Result<()> {
+        let ctx = racer_io::WorkerCtx::host();
         http1::tls::probe_kernel_tls();
-        self.discovered_nics = crate::rdma::inventory();
-        let mut plan = AffinityPlan::discover(&self.config)?;
+        let discovered_nics = crate::rdma::inventory();
+        let mut plan = AffinityPlan::discover(&config)?;
         log_worker_plan("planned", &plan);
         let memory = crate::sizing::MemoryFacts::read();
         let nofile_hard = crate::fd_limit::hard_limit()?;
-        let config = Arc::get_mut(&mut self.config).ok_or(Error::Internal)?;
         let sized = size_node(
             &config.limits,
             &mut plan,
@@ -476,56 +522,52 @@ impl Application {
             nofile_hard,
         )?;
         config.limits = sized.node;
-        self.limits = sized.worker;
-        let sizing = sized.summary;
-        self.config.admission_history_per_worker(plan.pairs.len())?;
+        let limits = sized.worker;
+        config.admission_history_per_worker(plan.pairs.len())?;
         // Every admitted connection is a descriptor; check before any opens.
-        crate::fd_limit::ensure(&self.config.limits, plan.pairs.len())?;
+        crate::fd_limit::ensure(&config.limits, plan.pairs.len())?;
         log_worker_plan("final", &plan);
-        eprintln!("{}", sizing.log_line());
-        let mut node = NodeState::with_peer_admission(
+        eprintln!("{}", sized.summary.log_line());
+        let node = NodeState::build(
             plan.pairs.iter().map(|p| p.worker).collect(),
-            self.limits.queue_entries.get(),
-            self.config.peer_admission,
-            self.ctx.clone(),
+            limits.queue_entries.get(),
+            NodeSetup {
+                peer_admission: config.peer_admission,
+                retained_snapshots: config.limits.retained_snapshots.get(),
+                sizing: Arc::from(sized.summary.json()),
+                azure: crate::origin::azure::AzureNode::new(&config.origin, &limits, ctx.clone()),
+                gpu: Some(Box::new(|telemetry| {
+                    gpu_slot(
+                        &config,
+                        cfg!(feature = "cuda"),
+                        telemetry,
+                        Box::new(racer_gpu::Gpu::load),
+                    )
+                })),
+            },
+            ctx.clone(),
         )?;
-        node.sizing = Arc::from(sizing.json());
-        node.azure = crate::origin::azure::AzureNode::new(
-            &self.config.origin,
-            &self.limits,
-            self.ctx.clone(),
-        );
-        self.node = Arc::new(node);
-        self.node.workers.prefetch.configure(Default::default())?;
-        Arc::get_mut(&mut self.node)
-            .ok_or(Error::Internal)?
-            .publications = Arc::new(PublicationCell::new(Snapshot::retention(
-            self.config.limits.retained_snapshots.get(),
-        )));
-        self.node.inventory.update(self.discovered_nics.clone())?;
-        let gpu = self.gpu_slot()?;
-        self.node.metrics[0].1.gpu().attach_slot(gpu.clone());
-        Arc::get_mut(&mut self.node).ok_or(Error::Internal)?.gpu = gpu;
-        if self.config.enable_rdma {
-            self.node.native.place(&plan)?;
-            self.node
-                .native
-                .prepare(plan.pairs.iter().map(|p| p.worker), &self.limits)?;
+        node.workers.prefetch.configure(Default::default())?;
+        node.inventory.update(discovered_nics.clone())?;
+        if config.enable_rdma {
+            node.native.place(&plan)?;
+            node.native
+                .prepare(plan.pairs.iter().map(|p| p.worker), &limits)?;
         }
         // Shares handlers the entry point may already hold across cluster bootstrap;
         // a stop requested before this point stays pending.
         let signals = StopSignals::install()?;
-        if self.config.managed() && self.config.managed_control.is_none() {
+        if config.managed() && config.managed_control.is_none() {
             // Managed mode has no static endpoint; startup must attach control first.
             return Err(Error::InvalidConfiguration);
         }
-        let identity = if self.config.managed() {
+        let identity = if config.managed() {
             // Election and enrollment outlive any data request deadline; keep the
             // embedded control alive and retry bounded attempts until stopped.
             let enrolled = retry_enrollment(
                 || {
-                    let attempt = scope(&self.node.clock, MANAGED_ENROLLMENT_ATTEMPT)?;
-                    bootstrap(&self.config, &self.node, &self.limits, &attempt, &self.ctx)
+                    let attempt = scope(&node.clock, MANAGED_ENROLLMENT_ATTEMPT)?;
+                    bootstrap(&config, &node, &limits, &attempt, &ctx)
                 },
                 stop_requested,
                 MANAGED_ENROLLMENT_PACE,
@@ -537,10 +579,9 @@ impl Application {
                 Err(error) => return Err(error),
             }
         } else {
-            let scope = scope(&self.node.clock, self.config.request_timeout)?;
-            bootstrap(&self.config, &self.node, &self.limits, &scope, &self.ctx)?
+            let scope = scope(&node.clock, config.request_timeout)?;
+            bootstrap(&config, &node, &limits, &scope, &ctx)?
         };
-        let config = Arc::get_mut(&mut self.config).ok_or(Error::Internal)?;
         let workers: Vec<_> = plan.pairs.iter().map(|p| p.worker).collect();
         // Prune first, so sizing sees only the slab files this run keeps.
         for directory in config.slab_directories() {
@@ -551,15 +592,26 @@ impl Application {
                 .collect();
             prune_stale_slab_files(directory, &placed);
         }
-        let sizes = file_storage::size(config, &workers)?;
+        let sizes = file_storage::size(&config, &workers)?;
         config.slab_bytes = Some(sizes.slab_bytes);
         config.segment_bytes = Some(sizes.segment_bytes);
         config.disk_page_entries =
             std::num::NonZeroUsize::new(sizes.page_entries.saturating_mul(workers.len()));
         config.checkpoint_bytes = std::num::NonZeroUsize::new(sizes.checkpoint_bytes);
-        Arc::get_mut(&mut self.config)
-            .ok_or(Error::InvalidConfiguration)?
-            .node = identity;
+        config.node = identity;
+        let application = Self {
+            resources: std::sync::OnceLock::new(),
+            config: Arc::new(config),
+            node: Arc::new(node),
+            limits,
+            discovered_nics,
+            ctx,
+        };
+        application.serve(plan, signals)
+    }
+
+    /// Run the worker group for `plan` until shutdown.
+    fn serve(self, plan: AffinityPlan, signals: StopSignals) -> Result<()> {
         self.prepare_workers(Some(&plan))?;
         // The owner thread outlives the worker group: lanes and crypto jobs
         // return its page buffers while they drain, and dropping it after the
@@ -2281,20 +2333,6 @@ impl WorkerApplication {
 }
 
 impl Application {
-    /// Resolve `RACER_ENABLE_GPU` into the process GPU slot; see
-    /// [`gpu_slot`].
-    fn gpu_slot(&self) -> Result<Arc<crate::gpu_slot::GpuSlot>> {
-        gpu_slot(
-            &self.config,
-            cfg!(feature = "cuda"),
-            self.node.metrics[0].1.gpu_shared(),
-            self.config
-                .enable_rdma
-                .then(|| self.node.native.link_node()),
-            Box::new(racer_gpu::Gpu::load),
-        )
-    }
-
     /// Allocate paired worker resources once before building service lanes.
     /// With a plan, crypto helpers on one NUMA node share their queued jobs.
     fn prepare_workers(&self, plan: Option<&AffinityPlan>) -> Result<()> {
@@ -3381,7 +3419,6 @@ pub(crate) fn gpu_slot(
     config: &Config,
     built: bool,
     telemetry: Arc<crate::gpu_telemetry::GpuTelemetry>,
-    _links: Option<Arc<crate::rdma::LinkNode>>,
     loader: crate::gpu::Loader,
 ) -> Result<Arc<crate::gpu_slot::GpuSlot>> {
     use crate::config::GpuMode;
