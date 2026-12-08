@@ -243,9 +243,14 @@ type AzureWorkloadIdentityCredential struct {
 	// +kubebuilder:validation:Pattern=`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`
 	ClientID string `json:"clientID"`
 
-	// TenantID is the identity's Microsoft Entra tenant.
+	// TenantID is the identity's Microsoft Entra tenant. It is required to use
+	// workload identity, but stays optional in the schema so a ClusterCache
+	// created by an older release without it remains readable and updatable.
+	// The operator reports such a cache and the dataplane leaves it out of the
+	// catalog until TenantID is set.
 	// +kubebuilder:validation:Pattern=`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`
-	TenantID string `json:"tenantID"`
+	// +optional
+	TenantID string `json:"tenantID,omitempty"`
 }
 
 // +kubebuilder:object:root=true

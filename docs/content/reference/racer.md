@@ -188,6 +188,12 @@ spec:
 | `azure.credential.default` | The node's managed identity, through the Azure Instance Metadata Service (IMDS). Optional `clientID` selects a user-assigned identity |
 | `azure.credential.workloadIdentity` | Microsoft Entra Workload ID for the `racer` ServiceAccount. Requires `clientID` and `tenantID` |
 
+`tenantID` is required to serve a workload-identity cache, and the dataplane
+does not discover it. The CRD keeps it optional so a ClusterCache stored by an
+older release without it stays readable and updatable. Such a cache is left out of the catalog on its own:
+the operator reports `RacerReady=False` with reason `MissingTenantID`, and
+other caches continue to publish. Add `tenantID` to the cache to serve it.
+
 All caches on a node share one dataplane pod, so every credential runs as that
 pod:
 

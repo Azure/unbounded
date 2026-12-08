@@ -113,8 +113,13 @@ needed.
       credential:
         workloadIdentity:
           clientID: 00000000-0000-0000-0000-000000000000
-          tenantID: 00000000-0000-0000-0000-000000000000 # optional
+          tenantID: 00000000-0000-0000-0000-000000000000
 ```
+
+`tenantID` is required. A ClusterCache created by an older release may omit
+it; until you add it, the operator reports `RacerReady=False` with reason
+`MissingTenantID` and the dataplane leaves that cache out of the catalog while
+other caches keep working.
 
 Then let the identity trust the Racer ServiceAccount. Do this once per identity,
 not once per cache:
