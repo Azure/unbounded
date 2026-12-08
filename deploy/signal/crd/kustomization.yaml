@@ -1,0 +1,6 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - signal.unbounded-cloud.io_certificationprofiles.yaml
+  - signal.unbounded-cloud.io_certificationruns.yaml
+  - signal.unbounded-cloud.io_certificationsuites.yaml
