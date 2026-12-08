@@ -1,8 +1,9 @@
-//! Filesystem SQEs use the parent reactor's original/cancel completion fences.
-//! Every pointer backing, descriptor, and quota lives in the submission closure.
+//! Filesystem operations under a caller [`Scope`]. Each composite runs the
+//! reactor's own filesystem operation as one scoped operation, so every
+//! submission carries the scope and its completion fences.
+use super::{Buffer, PATH_BYTES, ReadBuffer, Replacement, ReplacementError};
 use crate::{
     Error, Operation, Result, Scope,
-    ring::IoBuffer,
     scoped::{Reactor, SubmissionKind, descriptor::Descriptor},
 };
 #[cfg(test)]
@@ -13,7 +14,7 @@ use std::{
     cell::{Cell, RefCell},
     rc::Rc,
 };
-use std::{ffi::CString, num::NonZeroUsize, ops::Deref};
+use std::{ffi::CString, num::NonZeroUsize};
 #[allow(unused_imports)]
 use std::{
     os::{
@@ -22,110 +23,12 @@ use std::{
     },
     path::PathBuf,
 };
-use zeroize::Zeroize;
 
-pub mod operations;
-
-#[cfg(test)]
-mod fixtures;
-
-#[cfg(test)]
-mod host_tests;
-
-pub use operations::ReplaceFiles;
 pub use secure::SecureFiles;
 
 /// The filesystem operation traits, for `use ...::prelude::*`.
 pub mod prelude {
     pub use super::{Files, ReplaceFiles, SecureFiles};
-}
-
-/// Stable, quota-owning I/O storage with a cursor for partial writes.
-/// The entire allocation is zeroized on drop, including already consumed bytes.
-pub struct Buffer {
-    data: Vec<u8>,
-
-    start: usize,
-
-    end: usize,
-}
-
-/// Read output owns its admission charge until drop. Storage is allocated once,
-/// never reallocated with secret bytes, and fully zeroized before release.
-pub struct ReadBuffer {
-    buffer: Buffer,
-}
-
-impl Deref for ReadBuffer {
-    /// The initialized read output exposed to callers.
-    type Target = [u8];
-
-    /// Borrow only initialized output, not the unused bounded-read capacity.
-    fn deref(&self) -> &[u8] {
-        &self.buffer.data[..self.buffer.end]
-    }
-}
-
-impl AsRef<[u8]> for ReadBuffer {
-    /// Borrow the completed read without transferring its admission charge.
-    fn as_ref(&self) -> &[u8] {
-        self
-    }
-}
-
-// SAFETY: private non-resizing Vec retains allocation and quota through completion.
-unsafe impl IoBuffer for Buffer {
-    /// Borrow the unconsumed region while retaining its stable allocation.
-    fn bytes(&self) -> crate::Result<&[u8]> {
-        Ok(&self.data[self.start..self.end])
-    }
-
-    /// Mutably borrow the unconsumed region without allowing a resize.
-    fn bytes_mut(&mut self) -> Result<&mut [u8]> {
-        Ok(&mut self.data[self.start..self.end])
-    }
-}
-
-impl Drop for Buffer {
-    /// Erase the entire allocation before storage and its charge are released.
-    fn drop(&mut self) {
-        self.data.as_mut_slice().zeroize();
-    }
-}
-
-impl Buffer {
-    /// Consume a positive, in-bounds completion without moving the allocation.
-    pub fn advance(&mut self, n: usize) -> Result<()> {
-        if n == 0 || n > self.remaining() {
-            return Err(Error::Io);
-        }
-        self.start += n;
-        Ok(())
-    }
-
-    /// Return the number of unconsumed bytes available to the next operation.
-    pub fn remaining(&self) -> usize {
-        self.end - self.start
-    }
-
-    /// Borrow a checked prefix of the unconsumed region after its I/O fence.
-    pub fn prefix(&self, n: usize) -> Result<&[u8]> {
-        self.bytes()?.get(..n).ok_or(Error::Io)
-    }
-
-    /// Allocate initialized storage without imposing an SQE-sized upper bound.
-    /// Bounded read output can exceed one SQE; submission buffers cannot.
-    fn allocate(length: usize) -> Result<Self> {
-        let mut data = Vec::new();
-        data.try_reserve_exact(length)
-            .map_err(|_| Error::Overloaded)?;
-        data.resize(length, 0);
-        Ok(Self {
-            data,
-            start: 0,
-            end: length,
-        })
-    }
 }
 
 /// Descriptor filesystem operations sharing the reactor's completion fences.
@@ -192,11 +95,7 @@ pub trait Files<S: Scope> {
 impl<S: Scope> Files<S> for Reactor<S> {
     /// Allocate zero-initialized, quota-owning storage sized for one I/O submission.
     fn file_buffer(&self, length: usize) -> Result<Buffer> {
-        // SQE read/write lengths are u32, not an application-specific 1 MiB cap.
-        if length > u32::MAX as usize {
-            return Err(Error::Overloaded);
-        }
-        Buffer::allocate(length)
+        Buffer::new(length)
     }
 
     /// Copy caller bytes into stable, zeroizing storage charged to this reactor.
@@ -216,31 +115,9 @@ impl<S: Scope> Files<S> for Reactor<S> {
         chunk: NonZeroUsize,
         scope: &'a S,
     ) -> Operation<'a, ReadBuffer, S::Error> {
-        Box::pin(async move {
-            let probe = limit.checked_add(1).ok_or(Error::InvalidInput)?;
-            let mut out = ReadBuffer {
-                buffer: Buffer::allocate(limit)?,
-            };
-            out.buffer.end = 0;
-            let mut buffer = self.file_buffer(probe.min(chunk.get()))?;
-            loop {
-                buffer.end = (probe - out.buffer.end).min(buffer.data.len());
-                let completion = self
-                    .read_at_offloaded(fd.clone(), out.buffer.end as u64, buffer, (), scope)
-                    .await?;
-                let n = completion.bytes;
-                buffer = completion.buffer;
-                let bytes = buffer.prefix(n)?;
-                if n == 0 {
-                    return Ok(out);
-                }
-                if n > limit - out.buffer.end {
-                    return Err(Error::Overloaded.into());
-                }
-                let end = out.buffer.end;
-                out.buffer.data[end..end + n].copy_from_slice(bytes);
-                out.buffer.end += n;
-            }
+        self.run(scope, None, SubmissionKind::OtherIo, move |io, ctx| {
+            let (io, ctx) = (io.clone(), ctx.clone());
+            async move { io.read_bounded(fd, limit, chunk, &ctx).await }
         })
     }
 
@@ -312,7 +189,7 @@ impl<S: Scope> Files<S> for Reactor<S> {
         scope: &'a S,
     ) -> Operation<'a, (), S::Error> {
         Box::pin(async move {
-            self.file_path_check(&[&from, &to])?;
+            path_check(&[&from, &to])?;
             self.run_holding(
                 scope,
                 None,
@@ -334,91 +211,23 @@ impl<S: Scope> Files<S> for Reactor<S> {
         name: CString,
         scope: &'a S,
     ) -> Operation<'a, (), S::Error> {
-        self.file_change(dir, name, NamespaceChange::Unlink, scope)
-    }
-}
-
-/// Namespace helpers private to this module.
-trait Namespace<S: Scope> {
-    fn file_change<'a>(
-        &'a self,
-        dir: Rc<Descriptor>,
-        name: CString,
-        change: NamespaceChange,
-        scope: &'a S,
-    ) -> Operation<'a, (), S::Error>;
-
-    fn file_path_check(&self, paths: &[&CString]) -> Result<()>;
-}
-
-impl<S: Scope> Namespace<S> for Reactor<S> {
-    /// Retain a relative mutation's descriptor, pathname, and quota as one owner.
-    /// Only a fenced kernel errno can satisfy the selected idempotency policy;
-    /// scope cancellation and admission failures always propagate unchanged.
-    fn file_change<'a>(
-        &'a self,
-        dir: Rc<Descriptor>,
-        name: CString,
-        change: NamespaceChange,
-        scope: &'a S,
-    ) -> Operation<'a, (), S::Error> {
         Box::pin(async move {
-            self.file_path_check(&[&name])?;
-            match change {
-                NamespaceChange::EnsureDirectory => {
-                    self.run_holding(
-                        scope,
-                        None,
-                        SubmissionKind::OtherIo,
-                        None,
-                        move |io, ctx| {
-                            let op = io.mkdir(dir, name, 0o700, true, ctx);
-                            async move { op?.await }
-                        },
-                    )
-                    .await
-                }
-                NamespaceChange::Unlink | NamespaceChange::RemoveIfPresent => {
-                    let missing_ok = matches!(change, NamespaceChange::RemoveIfPresent);
-                    self.run_holding(
-                        scope,
-                        None,
-                        SubmissionKind::OtherIo,
-                        None,
-                        move |io, ctx| {
-                            let op = io.unlink(dir, name, 0, missing_ok, ctx);
-                            async move { op?.await }
-                        },
-                    )
-                    .await
-                }
-            }
+            path_check(&[&name])?;
+            self.run(scope, None, SubmissionKind::OtherIo, move |io, ctx| {
+                let op = io.unlink(dir, name, 0, false, ctx);
+                async move { op?.await }
+            })
+            .await
         })
     }
-
-    /// Validate Linux pathname bounds.
-    fn file_path_check(&self, paths: &[&CString]) -> Result<()> {
-        if paths.iter().any(|p| p.as_bytes().len() > PATH_BYTES) {
-            return Err(Error::InvalidInput);
-        }
-        Ok(())
-    }
 }
 
-/// Linux's pathname limit excluding NUL; filesystems may impose smaller components.
-const PATH_BYTES: usize = 4095;
-
-/// A namespace mutation paired with the only kernel error it may treat as success.
-/// Keeping operation and idempotency together prevents an unlink from accepting
-/// EEXIST or directory creation from accepting ENOENT by mistake.
-#[derive(Clone, Copy)]
-enum NamespaceChange {
-    /// Create a private directory or accept an existing entry for later validation.
-    EnsureDirectory,
-    /// Remove an entry, requiring it to exist when the operation executes.
-    Unlink,
-    /// Remove an entry or accept that it is already absent.
-    RemoveIfPresent,
+/// Validate Linux pathname bounds.
+fn path_check(paths: &[&CString]) -> Result<()> {
+    if paths.iter().any(|p| p.as_bytes().len() > PATH_BYTES) {
+        return Err(Error::InvalidInput);
+    }
+    Ok(())
 }
 
 /// Validate openat2 flag combinations and choose secure creation permissions.
@@ -445,27 +254,86 @@ fn open_flags(flags: i32) -> Result<(i32, u64)> {
     ))
 }
 
+/// Staged replacement sharing the reactor's completion fences.
+pub trait ReplaceFiles<S: Scope> {
+    /// Write a fresh empty stage, then atomically rename it. Reused/nonempty stages
+    /// are rejected, including for empty input. Failure cleanup remains caller-owned.
+    fn file_replace<'a>(
+        &'a self,
+        replacement: Replacement,
+        buffer: Buffer,
+        scope: &'a S,
+    ) -> Operation<'a, (), ReplacementError<S::Error>>;
+
+    /// Write a fresh stage with reusable, bounded scratch, then publish it.
+    /// The input may exceed the scratch limit. Stage creation and failure cleanup
+    /// remain caller-owned, just as for [`Self::file_replace`].
+    fn file_replace_chunked<'a>(
+        &'a self,
+        replacement: Replacement,
+        bytes: &'a [u8],
+        chunk: NonZeroUsize,
+        scope: &'a S,
+    ) -> Operation<'a, (), ReplacementError<S::Error>>;
+}
+
+impl<S: Scope> ReplaceFiles<S> for Reactor<S> {
+    fn file_replace<'a>(
+        &'a self,
+        replacement: Replacement,
+        buffer: Buffer,
+        scope: &'a S,
+    ) -> Operation<'a, (), ReplacementError<S::Error>> {
+        Box::pin(self::replacement(self, scope, move |io, ctx| {
+            let (io, ctx) = (io.clone(), ctx.clone());
+            async move { Ok(io.replace_buffer(replacement, buffer, &ctx).await) }
+        }))
+    }
+
+    fn file_replace_chunked<'a>(
+        &'a self,
+        replacement: Replacement,
+        bytes: &'a [u8],
+        chunk: NonZeroUsize,
+        scope: &'a S,
+    ) -> Operation<'a, (), ReplacementError<S::Error>> {
+        Box::pin(self::replacement(self, scope, move |io, ctx| {
+            let (io, ctx) = (io.clone(), ctx.clone());
+            async move { Ok(io.replace(replacement, bytes, chunk, &ctx).await) }
+        }))
+    }
+}
+
+/// Run one replacement under `scope`. Within the failed phase, a scope
+/// failure takes precedence over the operation's own error.
+async fn replacement<'a, S: Scope, F>(
+    r: &'a Reactor<S>,
+    scope: &'a S,
+    make: impl FnOnce(&crate::Reactor, &crate::OpCtx) -> F + 'a,
+) -> Result<(), ReplacementError<S::Error>>
+where
+    F: std::future::Future<Output = Result<std::result::Result<(), ReplacementError>>> + 'a,
+{
+    let outcome = r
+        .run(scope, None, SubmissionKind::OtherIo, make)
+        .await
+        .map_err(ReplacementError::BeforeRename)?;
+    outcome.map_err(|failure| failure.map(|cause| scope.check().err().unwrap_or(cause.into())))
+}
+
 pub mod secure {
     //! Descriptor-relative traversal, metadata primitives, and secure policy helpers.
     //! The primitives accept caller-selected bounds and access requirements. Composed
     //! helpers cap files at 1 MiB and optionally require owner-only permissions and
     //! a single link for regular files, using the descriptor's actual backend.
     use super::*;
-    use std::{
-        ffi::OsStr,
-        path::{Component, Path},
+    use crate::fs::SMALL_FILE_BYTES;
+    use std::{ffi::OsStr, path::Path};
+
+    pub use crate::fs::{
+        AccessError, AccessRequirements, BENEATH, NO_MAGICLINKS, NO_SYMLINKS, check_access,
+        check_regular_size, component, path_name,
     };
-
-    pub use crate::fs::{AccessError, AccessRequirements, check_access};
-
-    /// Reject resolution that escapes the supplied directory descriptor.
-    pub const BENEATH: u64 = 0x08;
-
-    /// Reject magic links such as `/proc/self/fd` entries.
-    pub const NO_MAGICLINKS: u64 = 0x02;
-
-    /// Reject all symlinks during path resolution.
-    pub const NO_SYMLINKS: u64 = 0x04;
 
     /// Filesystem hosting policy without application request IDs or executors.
     pub trait Host {
@@ -572,25 +440,6 @@ pub mod secure {
         )
     }
 
-    /// Check metadata in its descriptor's ownership domain, not the ambient environment.
-    fn check_descriptor_private(
-        fd: &Descriptor,
-        stat: &libc::statx,
-        regular: bool,
-    ) -> Result<(), AccessError> {
-        if fd.as_sim().is_some() {
-            return check_access(
-                stat,
-                AccessRequirements {
-                    owner: 0,
-                    forbidden_mode: 0o077,
-                    links: regular.then_some(1),
-                },
-            );
-        }
-        check_private(stat, regular)
-    }
-
     /// Pin a symlink-free directory, optionally creating and checking private access.
     pub async fn directory<S: Scope>(
         r: &Reactor<S>,
@@ -602,9 +451,10 @@ pub mod secure {
     where
         S::Error: From<AccessError>,
     {
-        let fd = r.file_directory(path, create, 4096, scope).await?;
+        let fd = r.file_directory(path, create, PATH_BYTES, scope).await?;
         if private {
-            check_descriptor_private(&fd, &r.file_stat(fd.clone(), scope).await?, false)?;
+            let stat = r.file_stat(fd.clone(), scope).await?;
+            crate::fs::check_private(&fd, &stat, false)?;
         }
         Ok(fd)
     }
@@ -620,13 +470,13 @@ pub mod secure {
     where
         S::Error: From<AccessError>,
     {
-        if limit > 1024 * 1024 {
+        if limit > SMALL_FILE_BYTES {
             return Err(Error::Overloaded.into());
         }
         let stat = r.file_stat(fd.clone(), scope).await?;
         check_regular_size(&stat, limit as u64)?;
         if private {
-            check_descriptor_private(&fd, &stat, true)?;
+            crate::fs::check_private(&fd, &stat, true)?;
         }
         r.file_read_bounded(fd, limit, NonZeroUsize::new(16384).unwrap(), scope)
             .await
@@ -645,7 +495,7 @@ pub mod secure {
         let fd = r
             .file_open(
                 None,
-                path_name(path.as_os_str(), 4096)?,
+                path_name(path.as_os_str(), PATH_BYTES)?,
                 libc::O_RDONLY,
                 NO_MAGICLINKS,
                 scope,
@@ -669,7 +519,7 @@ pub mod secure {
         let fd = r
             .file_open(
                 Some(dir.clone()),
-                component(file.as_ref(), 4096)?,
+                component(file.as_ref(), PATH_BYTES)?,
                 libc::O_RDONLY,
                 BENEATH | NO_SYMLINKS,
                 scope,
@@ -686,30 +536,11 @@ pub mod secure {
         target: &str,
         bytes: &[u8],
         scope: &S,
-    ) -> Result<(), operations::ReplacementError<S::Error>> {
-        use operations::{Durability, Replacement, ReplacementError::BeforeRename};
-        let target_name = component(target.as_ref(), 4096).map_err(|e| BeforeRename(e.into()))?;
-        if bytes.len() > 1024 * 1024 {
-            return Err(BeforeRename(Error::Overloaded.into()));
-        }
-        let temporary = format!(".{target}.stage");
-        let staged = r
-            .file_stage(dir.clone(), temporary.as_ref(), 4096, scope)
-            .await
-            .map_err(BeforeRename)?;
-        let buffer = r.file_bytes(bytes).map_err(|e| BeforeRename(e.into()))?;
-        r.file_replace(
-            Replacement {
-                directory: dir.clone(),
-                staged,
-                temporary: component(temporary.as_ref(), 4096)
-                    .map_err(|e| BeforeRename(e.into()))?,
-                target: target_name,
-                durability: Durability::FileAndDirectory,
-            },
-            buffer,
-            scope,
-        )
+    ) -> Result<(), ReplacementError<S::Error>> {
+        replacement(r, scope, move |io, ctx| {
+            let (io, ctx) = (io.clone(), ctx.clone());
+            async move { Ok(io.atomic_write(dir, target, bytes, &ctx).await) }
+        })
         .await
     }
 
@@ -720,33 +551,8 @@ pub mod secure {
         file: &str,
         scope: &S,
     ) -> Result<(), S::Error> {
-        r.file_remove_synced(dir.clone(), component(file.as_ref(), 4096)?, scope)
+        r.file_remove_synced(dir.clone(), component(file.as_ref(), PATH_BYTES)?, scope)
             .await
-    }
-
-    /// Validate byte length and embedded NULs without normalizing the path.
-    pub fn path_name(path: &OsStr, limit: usize) -> Result<CString> {
-        validate_path(path, limit)?;
-        CString::new(path.as_bytes()).map_err(|_| Error::InvalidInput)
-    }
-
-    /// Validate one normal component, never a root, parent, current directory or path.
-    pub fn component(name: &OsStr, limit: usize) -> Result<CString> {
-        validate_component(name, limit)?;
-        path_name(name, limit)
-    }
-
-    /// Validate type and size before reading. A bounded read is still necessary
-    /// because the file may grow after this snapshot.
-    pub fn check_regular_size(stat: &libc::statx, limit: u64) -> Result<()> {
-        let mask = libc::STATX_TYPE | libc::STATX_SIZE;
-        if stat.stx_mask & mask != mask
-            || stat.stx_mode as u32 & libc::S_IFMT != libc::S_IFREG
-            || stat.stx_size > limit
-        {
-            return Err(Error::InvalidInput);
-        }
-        Ok(())
     }
 
     /// Path-walking filesystem operations sharing the reactor's completion fences.
@@ -784,9 +590,6 @@ pub mod secure {
     }
 
     impl<S: Scope> SecureFiles<S> for Reactor<S> {
-        /// Walk from `/` or `.`, pinning directories and rejecting parent components
-        /// and symlinks. Creation uses owner-only mode and syncs each parent even
-        /// when its child already exists. Access checks remain caller-owned.
         fn file_directory<'a>(
             &'a self,
             path: &'a Path,
@@ -795,78 +598,27 @@ pub mod secure {
             scope: &'a S,
         ) -> Operation<'a, Rc<Descriptor>, S::Error> {
             Box::pin(async move {
-                validate_path(path.as_os_str(), path_limit)?;
-                if path
-                    .components()
-                    .any(|part| matches!(part, Component::ParentDir | Component::Prefix(_)))
-                {
-                    return Err(Error::InvalidConfiguration.into());
-                }
-                let mut fd = self
-                    .file_open(
-                        None,
-                        CString::new(if path.is_absolute() { "/" } else { "." }).unwrap(),
-                        libc::O_RDONLY | libc::O_DIRECTORY,
-                        NO_SYMLINKS,
-                        scope,
-                    )
-                    .await?;
-                for part in path.components() {
-                    let Component::Normal(part) = part else {
-                        if matches!(part, Component::RootDir | Component::CurDir) {
-                            continue;
-                        }
-                        return Err(Error::InvalidConfiguration.into());
-                    };
-                    let name = path_name(part, path_limit)?;
-                    if create {
-                        self.file_change(
-                            fd.clone(),
-                            name.clone(),
-                            NamespaceChange::EnsureDirectory,
-                            scope,
-                        )
-                        .await?;
-                        self.file_sync(fd.clone(), scope).await?;
-                    }
-                    fd = self
-                        .file_open(
-                            Some(fd),
-                            name,
-                            libc::O_RDONLY | libc::O_DIRECTORY,
-                            BENEATH | NO_SYMLINKS,
-                            scope,
-                        )
-                        .await?;
-                }
-                Ok(fd)
+                path_name(path.as_os_str(), path_limit)?;
+                self.run(scope, None, SubmissionKind::OtherIo, move |io, ctx| {
+                    let (io, ctx) = (io.clone(), ctx.clone());
+                    async move { io.open_directory(path, create, false, &ctx).await }
+                })
+                .await
             })
         }
 
-        /// Remove a relative component and sync its parent even if it was absent,
-        /// restoring the durability fence after a previously canceled unlink.
         fn file_remove_synced<'a>(
             &'a self,
             directory: Rc<Descriptor>,
             name: CString,
             scope: &'a S,
         ) -> Operation<'a, (), S::Error> {
-            Box::pin(async move {
-                validate_component(OsStr::from_bytes(name.as_bytes()), PATH_BYTES)?;
-                self.file_change(
-                    directory.clone(),
-                    name,
-                    NamespaceChange::RemoveIfPresent,
-                    scope,
-                )
-                .await?;
-                self.file_sync(directory, scope).await
+            self.run(scope, None, SubmissionKind::OtherIo, move |io, ctx| {
+                let (io, ctx) = (io.clone(), ctx.clone());
+                async move { io.remove_synced(directory, name, &ctx).await }
             })
         }
 
-        /// Remove and fence a stale stage, then exclusively create an owner-only
-        /// file without following symlinks. Naming, serialization, publication,
-        /// and failure cleanup remain caller-owned.
         fn file_stage<'a>(
             &'a self,
             directory: Rc<Descriptor>,
@@ -875,39 +627,14 @@ pub mod secure {
             scope: &'a S,
         ) -> Operation<'a, Rc<Descriptor>, S::Error> {
             Box::pin(async move {
-                let name = component(temporary, name_limit)?;
-                self.file_remove_synced(directory.clone(), name.clone(), scope)
-                    .await?;
-                self.file_open(
-                    Some(directory),
-                    name,
-                    libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
-                    BENEATH | NO_SYMLINKS,
-                    scope,
-                )
+                component(temporary, name_limit)?;
+                self.run(scope, None, SubmissionKind::OtherIo, move |io, ctx| {
+                    let (io, ctx) = (io.clone(), ctx.clone());
+                    async move { io.create_stage(directory, temporary, &ctx).await }
+                })
                 .await
             })
         }
-    }
-
-    /// Check path bytes without allocating or changing their interpretation.
-    fn validate_path(path: &OsStr, limit: usize) -> Result<()> {
-        if path.as_bytes().len() > limit.min(PATH_BYTES) || path.as_bytes().contains(&0) {
-            return Err(Error::InvalidInput);
-        }
-        Ok(())
-    }
-
-    /// Validate one relative name before descriptor-relative mutation.
-    pub(super) fn validate_component(name: &OsStr, limit: usize) -> Result<()> {
-        if !matches!(
-            Path::new(name).components().next(),
-            Some(Component::Normal(_))
-        ) || name.as_bytes().contains(&b'/')
-        {
-            return Err(Error::InvalidInput);
-        }
-        validate_path(name, limit)
     }
 
     #[cfg(test)]
@@ -1145,9 +872,9 @@ pub mod secure {
 mod secure_tests {
     //! Simulated namespace fault sequences complement host integration coverage.
     use super::*;
-    use crate::scoped::fs::{
+    use crate::fs::{
+        files::test_support::{drive, poll},
         fixtures::{Admission, Limits, Reactor, scope},
-        test_support::{drive, poll},
     };
     use crate::sim::{Fault, SimOs};
     use std::{num::NonZeroUsize, path::Path};
@@ -1165,27 +892,34 @@ mod secure_tests {
     /// Keep common namespace backing and charges until abandoned SQEs are fenced.
     #[test]
     fn abandoned_namespace_changes_retain_descriptor_and_admission() {
-        for change in [
-            NamespaceChange::EnsureDirectory,
-            NamespaceChange::Unlink,
-            NamespaceChange::RemoveIfPresent,
-        ] {
+        for operation in ["mkdir", "unlink", "remove"] {
             let sim = SimOs::new();
             let r = reactor(&sim);
             let request = scope();
             let directory =
                 drive(&r, r.file_directory(Path::new("/"), false, 4096, &request)).unwrap();
             let weak = Rc::downgrade(&directory);
-            let operation = match change {
-                NamespaceChange::EnsureDirectory => "mkdir",
-                NamespaceChange::Unlink | NamespaceChange::RemoveIfPresent => {
-                    sim.write_file(Path::new("/entry"), b"old").unwrap();
+            if operation != "mkdir" {
+                sim.write_file(Path::new("/entry"), b"old").unwrap();
+            }
+            sim.inject(
+                if operation == "mkdir" {
+                    "mkdir"
+                } else {
                     "unlink"
-                }
+                },
+                Fault::Delay(10),
+            )
+            .unwrap();
+            let name = CString::new("entry").unwrap();
+            let mut future = match operation {
+                "unlink" => r.file_unlink(directory, name, &request),
+                "mkdir" => r.run(&request, None, SubmissionKind::OtherIo, move |io, ctx| {
+                    let op = io.mkdir(directory, name, 0o700, true, ctx);
+                    async move { op?.await }
+                }),
+                _ => r.file_remove_synced(directory, name, &request),
             };
-            sim.inject(operation, Fault::Delay(10)).unwrap();
-            let mut future =
-                r.file_change(directory, CString::new("entry").unwrap(), change, &request);
             assert!(poll(&mut future).is_pending());
             drop(future);
             assert_eq!(r.in_flight(), 1);
@@ -1341,21 +1075,21 @@ mod secure_tests {
 }
 
 #[cfg(test)]
-mod test_support {
+pub(super) mod test_support {
     //! Bounded explicit driving for filesystem operations with arbitrary errors.
     use super::*;
-    use crate::scoped::fs::fixtures::Reactor;
+    use crate::fs::fixtures::Reactor;
     use std::time::Instant;
 
     /// Poll one reply without implicitly advancing the backend.
-    pub(super) fn poll<T, E>(future: &mut Operation<'_, T, E>) -> Poll<Result<T, E>> {
+    pub(crate) fn poll<T, E>(future: &mut Operation<'_, T, E>) -> Poll<Result<T, E>> {
         future
             .as_mut()
             .poll(&mut Context::from_waker(futures::task::noop_waker_ref()))
     }
 
     /// Drive explicit completion turns, preserving each operation's error type.
-    pub(super) fn drive<T, E>(reactor: &Reactor, mut future: Operation<'_, T, E>) -> Result<T, E> {
+    pub(crate) fn drive<T, E>(reactor: &Reactor, mut future: Operation<'_, T, E>) -> Result<T, E> {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             if let Poll::Ready(result) = poll(&mut future) {
@@ -1372,11 +1106,12 @@ mod test_support {
 mod memory_tests {
     //! Delayed consumers exercise pointer provenance without kernel access.
     use super::*;
+    use crate::ring::IoBuffer;
 
     /// Keep cursor mutations bounded and fail oversized allocations.
     #[test]
     fn shared_allocation_preserves_cursor_and_fails_oversized() {
-        let mut buffer = Buffer::allocate(4).unwrap();
+        let mut buffer = Buffer::new(4).unwrap();
         assert_eq!(buffer.bytes().unwrap(), &[0; 4]);
         buffer.bytes_mut().unwrap().copy_from_slice(b"data");
         buffer.advance(2).unwrap();
@@ -1384,11 +1119,8 @@ mod memory_tests {
         assert_eq!(buffer.advance(3), Err(Error::Io));
         assert_eq!(buffer.remaining(), 2);
         drop(buffer);
-        assert!(matches!(
-            Buffer::allocate(usize::MAX),
-            Err(Error::Overloaded)
-        ));
-        assert_eq!(Buffer::allocate(0).unwrap().remaining(), 0);
+        assert!(matches!(Buffer::new(usize::MAX), Err(Error::Overloaded)));
+        assert_eq!(Buffer::new(0).unwrap().remaining(), 0);
     }
 }
 

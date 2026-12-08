@@ -30,7 +30,7 @@ use page_alloc::SegmentSnapshot;
 use page_alloc::SegmentState;
 use page_alloc::Segments;
 use racer_io::exec::yield_now;
-use racer_io::scoped::fs::prelude::*;
+use racer_io::fs::prelude::*;
 use racer_wire::control::CacheId;
 use racer_wire::control::ClusterId;
 use racer_wire::control::KeyId;

@@ -13,11 +13,11 @@ use crate::error::Operation;
 use crate::error::Result;
 use crate::model::RequestId;
 use racer_io::deadline::Deadline;
+use racer_io::fs::Buffer;
+use racer_io::fs::prelude::*;
 use racer_io::scoped::ReactorWake;
 use racer_io::scoped::SUBMISSION_BYTES;
 use racer_io::scoped::SubmissionCapacity;
-use racer_io::scoped::fs::Buffer;
-use racer_io::scoped::fs::prelude::*;
 use std::ops::Deref;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -998,7 +998,7 @@ mod tests {
                     Err(Error::InvalidConfiguration)
                 ));
                 assert_eq!(admission.used(ResourceClass::RequestContext), 0);
-                let mut buffer: racer_io::scoped::fs::Buffer = reactor.file_bytes(b"abc").unwrap();
+                let mut buffer: racer_io::fs::Buffer = reactor.file_bytes(b"abc").unwrap();
                 assert_eq!(buffer.prefix(3).unwrap(), b"abc");
                 assert!(buffer.prefix(4).is_err());
                 assert!(buffer.advance(4).is_err());
@@ -1399,7 +1399,7 @@ mod tests {
             use crate::admission::ResourceClass;
             use crate::error::Error;
             use crate::runtime::RequestScope;
-            use racer_io::scoped::fs::prelude::*;
+            use racer_io::fs::prelude::*;
             use racer_io::sim::DiskState;
             use racer_io::sim::Fault;
             use racer_io::sim::SimOs;
@@ -1716,7 +1716,7 @@ mod tests {
                 assert_eq!(&*bytes, b"first");
                 let private = drive(
                     &r,
-                    Box::pin(racer_io::scoped::fs::secure::directory(
+                    Box::pin(racer_io::fs::secure::directory(
                         &r,
                         Path::new("/private"),
                         true,
@@ -1729,7 +1729,7 @@ mod tests {
                 drive(
                     &r,
                     Box::pin(async {
-                        racer_io::scoped::fs::secure::atomic_write(
+                        racer_io::fs::secure::atomic_write(
                             &r, &private, "identity", b"secret", &scope,
                         )
                         .await

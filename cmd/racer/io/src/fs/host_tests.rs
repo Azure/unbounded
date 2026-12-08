@@ -1,14 +1,8 @@
 //! Host filesystem publication, ownership, permissions, and cancellation fences.
 use crate::{
     Error, Operation, Result, Scope,
-    scoped::{
-        IoBuffer, Reactor as Core,
-        fs::{
-            operations::{Durability, Replacement, ReplacementError},
-            prelude::*,
-            secure,
-        },
-    },
+    fs::{Durability, Replacement, ReplacementError, prelude::*, secure},
+    scoped::{IoBuffer, Reactor as Core},
     sim::SimOs,
 };
 use std::{

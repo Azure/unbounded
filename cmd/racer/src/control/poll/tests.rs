@@ -143,7 +143,7 @@ thread_local! {
 fn reap() {
     REACTORS.with_borrow(|reactors| {
         for io in reactors {
-            racer_io::scoped::fs::secure::Host::reactor(&**io)
+            racer_io::fs::secure::Host::reactor(&**io)
                 .poll_budgeted(64)
                 .unwrap();
         }
