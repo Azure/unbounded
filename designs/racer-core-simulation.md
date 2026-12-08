@@ -142,8 +142,8 @@ simulated pages and 16 MiB production pages. A page is sent by at most `REPLICAS
 
 ### Direct routes
 
-Every exchange is one direct link inside a pool of at most 256 members. The signed route carries
-remaining attempts and a deadline, not a link budget. The read walk spends attempts only.
+Every exchange is one direct link inside a pool of at most 256 members. The authenticated route
+carries remaining attempts and a deadline, not a link budget. The read walk spends attempts only.
 
 ## Known limitations
 
@@ -152,5 +152,4 @@ These are bounded behaviors, not bugs, and are covered by tests or the invariant
 - Origin requests per page can exceed one when rank 0 changes, a copy is lost, or origin returns
   5xx and the client retries.
 - Silence pings add peer messages under many probe timeouts. Each ping follows a timeout or a
-  recheck, and a node has at most `MAX_PINGS_IN_FLIGHT` pings and `MAX_OFFERS_IN_FLIGHT` copy
-  offers in flight, as in production.
+  recheck, and a node has at most `MAX_PINGS_IN_FLIGHT` pings in flight, as in production.

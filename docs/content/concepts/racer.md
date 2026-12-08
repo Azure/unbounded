@@ -240,9 +240,9 @@ The read path is:
 
 1. The app calls `Get` on the cache's client socket.
 2. The local dataplane checks memory, then local disk.
-3. On a miss, it asks the page's owners in rank order. Nodes connect only to a
-   limited set of neighbors, so a request may pass through a few other nodes on
-   the way.
+3. On a miss, it asks the page's owners in rank order over direct links. Every
+   pool is a full mesh, so there are no relays: when the link to an owner is
+   down, the reader moves on to the next owner or the origin.
 4. If no owner has the page, an owner calls its local origin, encrypts the
    page, and makes it available to readers. A cache in passthrough-local mode
    instead lets any node call its own origin directly.
@@ -250,7 +250,17 @@ The read path is:
    Racer confirms the whole range arrived intact.
 
 If many readers on one node want the same page at the same time, the dataplane
-combines their requests and share the result.
+combines their requests into one shared page flight. One caller drives it. If
+that caller's credentials, cancellation, or deadline fail the flight, every
+waiter sees the failure; a waiter with its own live scope and budget retries.
+There is no leader election or handover, and a finished flight is not kept for
+late joiners.
+
+Each worker keeps one health table for its peers: one circuit per peer, an
+adaptive concurrency limit, and silence state. Node peer limits are split
+evenly across workers. A peer that fails is retried by one probe at a time after
+its backoff; a verified success closes the circuit and an authenticated
+`Overloaded` answer closes it without raising the limit.
 
 ### What Stays on Disk
 

@@ -10,7 +10,7 @@ A node's peers are the union of its pools. There are no relays.
 This replaced mesh v2, which split pools larger than 256 nodes into columns with delegates and
 reached owners in up to 2 links (3 after a failure) through relays, with hop proofs, detours, and
 hot-page helper trees. Direct links remove all of that. The change is a cold cutover: peer wire
-version 4, no mixed-version support.
+version 6, no mixed-version support.
 
 The Racer dataplane still runs as one DaemonSet. Nodes rebuild their peers from each publication.
 
@@ -109,7 +109,7 @@ and the sender asks elsewhere, so this costs retries, not failures. Raise
 
 ## Hot keys
 
-An owner sheds readers of a hot page with a signed `Overloaded` once it streams the threshold
+An owner sheds readers of a hot page with an authenticated `Overloaded` once it streams the threshold
 number of bodies of that page (2, or 32 for 1 MiB pages), and only past `hot_page_exempt_bodies`
 for members of its own pool, which is every requester now. An owner never sheds another owner.
 A shed reader goes back to the page's other owners, which wait or serve it once the burst
@@ -157,13 +157,14 @@ Prefetch (`designs/racer-prefetch.md`) follows the cache's pool, like reads:
   split evenly. The page key is unchanged (cache ID, object key, page).
   A selector pool ranks over a placement-only membership of its members. A cache that no pool
   lists uses every member.
-- `Membership::route` returns the direct link. The exchange sends the request to the signed
-  receiver, which is always the destination, and does not compute the route again.
+- `Membership::route` returns the direct link. The exchange sends the request to the
+  authenticated receiver, which is always the destination, and does not compute the route again.
 
 ## Peer wire
 
-Peer wire version 4 carried direct exchanges only; version 5 also dropped provider selections
-and copy offers. The signed request names the destination,
+Peer wire version 4 carried direct exchanges only; version 5 dropped provider selections and
+copy offers; version 6 authenticates every post-handshake head with the session MAC instead of
+per-head Ed25519 proofs. The authenticated request names the destination,
 request and attempt IDs, membership version, origin-attempt ceiling, and deadline; it no longer
 carries `racer-route-visited` or `racer-route-links`. An envelope carries one proof and no
 `racer-hop-N` fields, and a response names the two-node path from requester to responder.
@@ -171,4 +172,4 @@ carries `racer-route-visited` or `racer-route-links`. An envelope carries one pr
 ## Rollout
 
 Cold cutover. Stop every Racer pod, roll out the new image, then start. Mixed versions reject
-each other's requests (peer wire version 4, now 5).
+each other's requests (peer wire version 6).

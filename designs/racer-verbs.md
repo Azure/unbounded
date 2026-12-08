@@ -1,6 +1,6 @@
 # Racer RDMA verbs library (`rdma-verbs`)
 
-Status: implemented. This file covers the verbs crate. Racer's signed setup
+Status: implemented. This file covers the verbs crate. Racer's authenticated setup
 and HTTP page protocol are in [racer-rdma-sessions.md](racer-rdma-sessions.md).
 Paths below are relative to `cmd/racer/verbs/`.
 
@@ -13,7 +13,7 @@ a receive buffer to the CPU while the NIC may still write it.
 A transfer has four steps:
 
 1. Bind a free receive buffer for remote write and name its rkey and address
-   in the caller's signed HTTP grant.
+   in the caller's authenticated HTTP grant.
 2. The peer writes with immediate.
 3. Observe the receive completion and revoke the grant.
 4. After successful revocation, return `Arrival::Page`. Abnormal paths
@@ -188,7 +188,7 @@ The receive-buffer states are:
 |---|---|---|
 | `Free` | Pool | None |
 | `Binding` | Link posting `BIND_MW` | None |
-| `Exposed` | Link named by the signed HTTP grant | None |
+| `Exposed` | Link named by the authenticated HTTP grant | None |
 | `Invalidating` | Link waiting for `LOCAL_INV` | None |
 | `Owned` | `RegisteredPage` | Immutable bytes |
 | `Quarantined` | Link awaiting QP destruction | None |
@@ -237,12 +237,12 @@ local receive-pool space.
 
 Grant tags are nonzero 24-bit values and skip outstanding tags. Window rkeys
 advance their low-byte generation after a successful bind post. Generation
-values can wrap; they are not permanent identities. Racer's signed metadata
+values can wrap; they are not permanent identities. Racer's authenticated metadata
 binds the link, tag, length, rail, rkey, remote address, and transfer id.
 
 ## Writes and revocation
 
-A write posts as soon as the caller has the signed grant: it does not wait for
+A write posts as soon as the caller has the authenticated grant: it does not wait for
 an in-band grant. There is no in-band release. A grant the peer never writes
 is revoked at its deadline; a write that arrives after revocation may fail
 with a remote access error and break the link. This is the accepted cost of
@@ -269,7 +269,7 @@ The codec rejects wrong lengths, versions, kinds, reserved bytes, and link
 ids. `Hello` is the initiator's first message and makes the responder ready.
 `Close` starts an orderly close.
 
-The immediate contains only the grant tag. The signed HTTP response, outside
+The immediate contains only the grant tag. The authenticated HTTP response, outside
 this crate, remains the authoritative page outcome. There is no in-band
 `Complete`, `Done`, or receiver-driven `Abort` protocol.
 
