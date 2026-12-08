@@ -613,7 +613,7 @@ impl WorkerApplication {
                 racer_io::scoped::SubmissionKind::OtherIo,
                 move |io, ctx| {
                     let (io, ctx) = (io.clone(), ctx.clone());
-                    Box::pin(async move {
+                    async move {
                         let scan = async {
                             let mut found =
                                 crate::store::checkpoint::candidates(&io, directory, budget, &ctx)
@@ -657,10 +657,9 @@ impl WorkerApplication {
                             }
                             Ok((newest, None))
                         };
-                        Ok(scan.await)
-                    }) as racer_io::Operation<'_, Result<_>>
+                        Ok::<_, racer_io::Error>(scan.await)
+                    }
                 },
-                |_| None,
             )
             .await?
     }

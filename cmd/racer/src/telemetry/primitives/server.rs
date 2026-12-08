@@ -1905,6 +1905,11 @@ mod tests {
         fn cancel_token(&self) -> Option<&racer_io::CancelToken> {
             Some(self.cancellation.token())
         }
+
+        /// Arm a ring timer for the polled deadline.
+        fn expires_at(&self) -> Option<Instant> {
+            Some(self.deadline)
+        }
     }
 
     impl Scope for TestScope {

@@ -29,6 +29,13 @@ impl ProgressBudget {
         self.expired || (self.first.is_some() && now >= self.complete_by)
     }
 
+    /// When the active body's fixed completion boundary expires it, or `None`
+    /// before the first sample and after completion. Sticky expiry is
+    /// reported by [`Self::expired`] and [`Self::advance`] instead.
+    pub fn expires_at(&self) -> Option<Instant> {
+        self.first.map(|_| self.complete_by)
+    }
+
     /// Report validated cumulative progress; return false when prediction expires.
     /// The caller checks cancellation and validates `received <= total` first.
     pub fn advance(&mut self, now: Instant, received: usize, total: usize) -> bool {
@@ -87,10 +94,13 @@ mod tests {
         let mut healthy =
             ProgressBudget::new(Duration::from_secs(1), start + Duration::from_secs(10));
         assert!(!healthy.expired(start + Duration::from_secs(5)));
+        assert_eq!(healthy.expires_at(), None);
         assert!(healthy.advance(start + Duration::from_secs(5), 10, 100));
+        assert_eq!(healthy.expires_at(), Some(start + Duration::from_secs(10)));
         assert!(healthy.advance(start + Duration::from_secs(6), 50, 100));
         assert!(healthy.advance(start + Duration::from_secs(7), 100, 100));
         assert!(!healthy.expired(start + Duration::from_secs(20)));
+        assert_eq!(healthy.expires_at(), None);
         let mut slow = ProgressBudget::new(Duration::from_secs(1), start + Duration::from_secs(10));
         assert!(slow.advance(start, 1, usize::MAX));
         assert!(slow.advance(start, 2, usize::MAX));

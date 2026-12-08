@@ -50,9 +50,6 @@ const SLOTS: racer_io::fs::checkpoint::Slots<HEADER_BYTES> = racer_io::fs::check
 };
 
 /// Publication scratch bound per write submission.
-/// One publication's outcome inside its reactor operation.
-type Published = std::result::Result<(), racer_io::fs::ReplacementError>;
-
 const PUBLISH_CHUNK: std::num::NonZeroUsize = std::num::NonZeroUsize::new(16384).unwrap();
 
 pub struct Checkpointer {
@@ -329,13 +326,14 @@ impl Checkpointer {
                     racer_io::scoped::SubmissionKind::OtherIo,
                     move |io, ctx| {
                         let (io, ctx) = (io.clone(), ctx.clone());
-                        Box::pin(async move {
-                            Ok(SLOTS
-                                .publish(&io, &directory, slot, &bytes, PUBLISH_CHUNK, &ctx)
-                                .await)
-                        }) as racer_io::Operation<'static, _>
+                        async move {
+                            Ok::<_, racer_io::Error>(
+                                SLOTS
+                                    .publish(&io, &directory, slot, &bytes, PUBLISH_CHUNK, &ctx)
+                                    .await,
+                            )
+                        }
                     },
-                    |_: &racer_io::Operation<'static, Published>| None,
                 )
                 .await?
                 .map_err(Into::<Error>::into)?;

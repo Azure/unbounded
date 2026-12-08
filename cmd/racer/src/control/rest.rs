@@ -1984,7 +1984,6 @@ pub mod dns {
         use super::super::{Io, Scope as RestScope, testing::Error as FixtureError};
         use racer_io::{Env, Operation, SimClock, sim::SimOs};
         use std::{
-            cell::Cell,
             path::Path,
             pin::pin,
             task::{Context, Poll, Waker},
@@ -1993,17 +1992,17 @@ pub mod dns {
 
         /// Untimed scope that fails only once the test cancels it.
         #[derive(Clone, Default)]
-        struct SimScope(Rc<Cell<bool>>);
+        struct SimScope(racer_io::CancelToken);
 
         impl racer_io::Scope for SimScope {
             type Error = FixtureError;
 
             fn check(&self) -> Result<(), FixtureError> {
-                if self.0.get() {
-                    Err(racer_io::Error::Canceled.into())
-                } else {
-                    Ok(())
-                }
+                self.0.check().map_err(Into::into)
+            }
+
+            fn cancel_token(&self) -> Option<&racer_io::CancelToken> {
+                Some(&self.0)
             }
         }
 
@@ -2195,7 +2194,7 @@ pub mod dns {
                 assert!(future.as_mut().poll(&mut cx).is_pending());
                 io.reactor.poll_budgeted(64).unwrap();
             }
-            scope.0.set(true);
+            scope.0.cancel();
             let mut result = None;
             for _ in 0..64 {
                 if let Poll::Ready(r) = future.as_mut().poll(&mut cx) {

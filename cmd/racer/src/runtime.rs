@@ -50,6 +50,10 @@ impl std::hash::BuildHasher for HashState {
 #[derive(Clone)]
 pub struct Cancellation {
     inner: racer_io::CancelToken,
+    /// A child of `inner` that in-flight I/O observes. A candidate budget
+    /// that expires as data arrives cancels it, so the scope's operations stop
+    /// without canceling the scope itself.
+    expired: racer_io::CancelToken,
     state: Arc<CancellationState>,
 }
 struct CancellationState {
@@ -64,8 +68,10 @@ struct CancellationState {
 type CandidateBody = flow_control::progress::ProgressBudget;
 impl Cancellation {
     pub fn new() -> Result<Self> {
+        let inner = racer_io::CancelToken::new();
         Ok(Self {
-            inner: racer_io::CancelToken::new(),
+            expired: inner.child(),
+            inner,
             state: Arc::new(CancellationState {
                 candidate_total: OnceLock::new(),
                 candidate_idle: OnceLock::new(),
@@ -224,6 +230,10 @@ impl RequestScope {
         if let Some(body) = self.cancellation.state.candidate_body.get() {
             let mut body = body.lock().map_err(|_| Error::Unavailable)?;
             if !body.advance(now, received, total) {
+                drop(body);
+                self.cancellation
+                    .expired
+                    .cancel_with(racer_io::Error::DeadlineExceeded);
                 return Err(Error::DeadlineExceeded);
             }
         }
@@ -337,7 +347,7 @@ impl racer_io::Scope for RequestScope {
     }
 
     fn cancel_token(&self) -> Option<&racer_io::CancelToken> {
-        Some(&self.cancellation.inner)
+        Some(&self.cancellation.expired)
     }
 
     fn recheck_within(&self) -> Option<std::time::Duration> {
@@ -345,15 +355,24 @@ impl racer_io::Scope for RequestScope {
             .map(|deadline| deadline.saturating_duration_since(self.clock.now()))
     }
 
-    fn polled_checks(&self) -> bool {
+    fn expires_at(&self) -> Option<Instant> {
         let state = &self.cancellation.state;
-        state.candidate_total.get().is_some()
-            || state.candidate_body.get().is_some()
-            || state.candidate_idle.get().is_some()
+        let idle = state
+            .candidate_idle
+            .get()
+            .and_then(|idle| idle.lock().ok().map(|idle| idle.1));
+        let body = state
+            .candidate_body
+            .get()
+            .and_then(|body| body.lock().ok().and_then(|body| body.expires_at()));
+        [state.candidate_total.get().copied(), idle, body]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     fn op_ctx(&self) -> racer_io::OpCtx {
-        racer_io::OpCtx::with_cancel(&self.cancellation.inner).deadline(
+        racer_io::OpCtx::with_cancel(&self.cancellation.expired).deadline(
             self.deadline_at()
                 .map_or(racer_io::Deadline::NEVER, racer_io::Deadline::at),
         )
@@ -771,11 +790,16 @@ mod tests {
                     clock.advance(Duration::from_secs(1));
                     scope.candidate_body_progress(received, usize::MAX).unwrap();
                 }
+                let token = racer_io::Scope::cancel_token(&scope).unwrap().clone();
+                assert!(!token.is_canceled());
                 clock.advance(Duration::from_secs(1));
                 assert_eq!(
                     scope.candidate_body_progress(12, usize::MAX),
                     Err(Error::DeadlineExceeded)
                 );
+                // Rate expiry cancels the scope's in-flight I/O, not the scope.
+                assert_eq!(token.reason(), Some(racer_io::Error::DeadlineExceeded));
+                assert!(!scope.cancellation.is_canceled());
                 assert_eq!(
                     scope.candidate_body_progress(usize::MAX, usize::MAX),
                     Err(Error::DeadlineExceeded)
@@ -819,6 +843,49 @@ mod tests {
                 clock.advance(Duration::from_secs(1));
                 assert_eq!(stalled.check(), Err(Error::DeadlineExceeded));
                 assert_eq!(stalled.candidate_progress(), Err(Error::DeadlineExceeded));
+            }
+            /// The earliest candidate budget is the scope's expiry, and idle
+            /// progress moves it later.
+            #[test]
+            fn expires_at_reports_the_earliest_candidate_budget() {
+                let clock = racer_io::SimClock::new(41);
+                let ctx = clock.ctx(0);
+                let start = ctx.clock.now();
+                let scope = RequestScope::on(
+                    &ctx.clock,
+                    RequestId([41; 16]),
+                    start + Duration::from_secs(30),
+                )
+                .unwrap();
+                assert_eq!(racer_io::Scope::expires_at(&scope), None);
+                scope.set_candidate_idle(Duration::from_secs(2)).unwrap();
+                scope
+                    .set_candidate_total(start + Duration::from_secs(10))
+                    .unwrap();
+                scope
+                    .set_candidate_body_budget(
+                        Duration::from_secs(1),
+                        start + Duration::from_secs(5),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    racer_io::Scope::expires_at(&scope),
+                    Some(start + Duration::from_secs(2))
+                );
+                clock.advance(Duration::from_secs(1));
+                scope.candidate_body_progress(1, 100).unwrap();
+                assert_eq!(
+                    racer_io::Scope::expires_at(&scope),
+                    Some(start + Duration::from_secs(3))
+                );
+                clock.advance(Duration::from_secs(1));
+                scope.candidate_body_progress(60, 100).unwrap();
+                clock.advance(Duration::from_secs(1));
+                scope.candidate_progress().unwrap();
+                assert_eq!(
+                    racer_io::Scope::expires_at(&scope),
+                    Some(start + Duration::from_secs(5))
+                );
             }
             struct Count(AtomicUsize);
             impl Wake for Count {
@@ -1483,8 +1550,9 @@ mod tests {
                     clock.advance(Duration::from_secs(2));
                     request.candidate_progress().unwrap();
                     assert_eq!(r.poll_budgeted(1), Ok(0));
+                    // The expired budget cancels in the same turn that
+                    // observes it.
                     clock.advance(Duration::from_secs(1));
-                    assert_eq!(r.poll_budgeted(1), Ok(0));
                     assert!(!request.cancellation.is_canceled());
                     assert_eq!(request.deadline.0, start + Duration::from_secs(60));
                     if cancel_first {

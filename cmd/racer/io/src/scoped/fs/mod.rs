@@ -2,17 +2,16 @@
 //! Every pointer backing, descriptor, and quota lives in the submission closure.
 use crate::{
     Error, Operation, Result, Scope,
-    ring::{IoBuffer, IoId},
+    ring::IoBuffer,
     scoped::{Reactor, SubmissionKind, descriptor::Descriptor},
 };
+#[cfg(test)]
+use std::task::{Context, Poll};
 #[cfg(test)]
 use std::time::Duration;
 use std::{
     cell::{Cell, RefCell},
-    future::Future,
-    pin::Pin,
     rc::Rc,
-    task::{Context, Poll},
 };
 use std::{ffi::CString, num::NonZeroUsize, ops::Deref};
 #[allow(unused_imports)]
@@ -269,9 +268,9 @@ impl<S: Scope> Files<S> for Reactor<S> {
                     SubmissionKind::OtherIo,
                     None,
                     move |io, ctx| {
-                        Deferred::new(io.open(dir, path, flags, resolve, ctx), |f| f.id())
+                        let op = io.open(dir, path, flags, resolve, ctx);
+                        async move { op?.await }
                     },
-                    Deferred::id,
                 )
                 .await;
             Ok(Rc::new(opened?))
@@ -291,7 +290,6 @@ impl<S: Scope> Files<S> for Reactor<S> {
                 SubmissionKind::OtherIo,
                 None,
                 move |io, ctx| io.stat(fd, ctx),
-                |f| f.id(),
             )
             .await
         })
@@ -299,13 +297,9 @@ impl<S: Scope> Files<S> for Reactor<S> {
 
     /// Sync a file or directory while retaining its descriptor through the CQE fence.
     fn file_sync<'a>(&'a self, fd: Rc<Descriptor>, scope: &'a S) -> Operation<'a, (), S::Error> {
-        self.run(
-            scope,
-            None,
-            SubmissionKind::OtherIo,
-            move |io, ctx| io.fsync(fd, false, ctx),
-            |f| f.id(),
-        )
+        self.run(scope, None, SubmissionKind::OtherIo, move |io, ctx| {
+            io.fsync(fd, false, ctx)
+        })
     }
 
     /// Rename within a pinned directory; cancellation is not proof it did not execute.
@@ -324,8 +318,10 @@ impl<S: Scope> Files<S> for Reactor<S> {
                 None,
                 SubmissionKind::OtherIo,
                 None,
-                move |io, ctx| Deferred::new(io.rename(dir, from, to, 0, ctx), |f| f.id()),
-                Deferred::id,
+                move |io, ctx| {
+                    let op = io.rename(dir, from, to, 0, ctx);
+                    async move { op?.await }
+                },
             )
             .await
         })
@@ -376,9 +372,9 @@ impl<S: Scope> Namespace<S> for Reactor<S> {
                         SubmissionKind::OtherIo,
                         None,
                         move |io, ctx| {
-                            Deferred::new(io.mkdir(dir, name, 0o700, true, ctx), |f| f.id())
+                            let op = io.mkdir(dir, name, 0o700, true, ctx);
+                            async move { op?.await }
                         },
-                        Deferred::id,
                     )
                     .await
                 }
@@ -390,9 +386,9 @@ impl<S: Scope> Namespace<S> for Reactor<S> {
                         SubmissionKind::OtherIo,
                         None,
                         move |io, ctx| {
-                            Deferred::new(io.unlink(dir, name, 0, missing_ok, ctx), |f| f.id())
+                            let op = io.unlink(dir, name, 0, missing_ok, ctx);
+                            async move { op?.await }
                         },
-                        Deferred::id,
                     )
                     .await
                 }
@@ -447,38 +443,6 @@ fn open_flags(flags: i32) -> Result<(i32, u64)> {
             0
         },
     ))
-}
-
-/// A `racer-io` operation whose construction may fail: the error is
-/// delivered on first poll so admission stays inside the adapter.
-struct Deferred<F>(Option<crate::Result<F>>, fn(&F) -> Option<IoId>);
-
-impl<F> Deferred<F> {
-    fn new(future: crate::Result<F>, id: fn(&F) -> Option<IoId>) -> Self {
-        Self(Some(future), id)
-    }
-
-    fn id(&self) -> Option<IoId> {
-        match &self.0 {
-            Some(Ok(future)) => (self.1)(future),
-            _ => None,
-        }
-    }
-}
-
-impl<F: Future<Output = crate::Result<T>> + Unpin, T> Future for Deferred<F> {
-    type Output = crate::Result<T>;
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        match self.0.as_mut() {
-            Some(Ok(future)) => Pin::new(future).poll(cx),
-            Some(Err(_)) => match self.0.take() {
-                Some(Err(error)) => Poll::Ready(Err(error)),
-                _ => unreachable!("checked above"),
-            },
-            None => Poll::Pending,
-        }
-    }
 }
 
 pub mod secure {

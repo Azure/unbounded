@@ -9,14 +9,16 @@
 //!
 //! Dropping a waiting operation abandons its result only: `racer-io` keeps the
 //! buffer, descriptor, and lease until the original and any cancel completion
-//! have both arrived. A scope whose `check` fails while its operation is in
-//! flight is canceled from [`Reactor::poll_budgeted`], so policies that are not
-//! expressible as a cancel token or deadline still bound kernel work.
+//! have both arrived. Each operation carries its scope and admission in its
+//! ring slot until then; the ring arms a timer for [`Scope::expires_at`] and
+//! cancels the operation once the scope's `check` fails there, so budgets
+//! that are not expressible as a cancel token or deadline still bound kernel
+//! work.
 
 use crate::{Error, Operation, Result, Scope};
 use crate::{
     OpCtx,
-    ring::{Config, IoId, WakeHandle},
+    ring::{Config, WakeHandle},
 };
 use descriptor::Descriptor;
 
@@ -49,24 +51,7 @@ pub struct Reactor<S: Scope> {
 
     stopped: Cell<bool>,
 
-    records: RefCell<Vec<Rc<Record<S>>>>,
-
-    /// Round-robin position of the next budgeted scope check in `records`.
-    scan_cursor: Cell<usize>,
-
-    /// Admissions of abandoned operations, released once `racer-io` reports
-    /// their kernel fences.
-    parked: RefCell<Vec<(IoId, Admission<S>)>>,
-
     reserved: RefCell<Weak<SubmissionCapacity>>,
-}
-
-/// One admitted operation: its scope (for scans and [`Reactor::fence_matching`])
-/// and its `racer-io` identity once submitted.
-struct Record<S> {
-    scope: S,
-
-    id: Cell<Option<IoId>>,
 }
 
 /// Caller-owned event sink, invoked only when admission fails.
@@ -134,8 +119,8 @@ impl SubmissionCapacity {
 /// Maximum completion bookkeeping charged to one submission.
 pub const SUBMISSION_BYTES: usize = 4096;
 
-/// Longest single sleep in [`Reactor::wait`].
-const MAX_WAIT: Duration = Duration::from_millis(10);
+/// Longest single park while [`Reactor::shutdown`] drives cancellation.
+const SHUTDOWN_PARK: Duration = Duration::from_millis(10);
 
 /// Bounded fence attempted when a reactor is dropped.
 const DROP_WAIT: Duration = Duration::from_millis(100);
@@ -170,13 +155,23 @@ unsafe impl<B: IoBuffer> SendBuffer for Exclusive<B> {
     }
 }
 
-/// Admission retained by an operation until it is fenced and delivered.
+/// Scope and admission an operation keeps in its ring slot until it fences,
+/// even when its waiting future is dropped first.
 struct Admission<S> {
+    scope: S,
+
     _held: Option<Charge>,
 
     _capacity: Option<Rc<SubmissionCapacity>>,
+}
 
-    record: Rc<Record<S>>,
+impl<S: Scope> crate::ring::OpScope for Admission<S> {
+    fn expiry(&self) -> Result<Option<Instant>> {
+        if self.scope.check().is_err() {
+            return Err(Error::Canceled);
+        }
+        Ok(self.scope.expires_at())
+    }
 }
 
 impl<S: Scope> Reactor<S> {
@@ -203,9 +198,6 @@ impl<S: Scope> Reactor<S> {
             queue_entries,
             io: OnceCell::new(),
             stopped: Cell::new(false),
-            records: RefCell::new(Vec::new()),
-            scan_cursor: Cell::new(0),
-            parked: RefCell::new(Vec::new()),
             reserved: RefCell::default(),
         }
     }
@@ -293,34 +285,32 @@ impl<S: Scope> Reactor<S> {
         Ok(reserved)
     }
 
-    /// Admit one operation: initialize, check the partition (reserved), register the scope, and build its context.
+    /// Admit one operation: initialize, check the partition (reserved), and
+    /// build its context carrying the scope and admission to the ring.
     fn admit(
         &self,
         scope: &S,
         capacity: Option<Rc<SubmissionCapacity>>,
         kind: SubmissionKind,
         held: Option<Charge>,
-    ) -> Result<(crate::Reactor, OpCtx, Admission<S>), S::Error> {
+    ) -> Result<(crate::Reactor, OpCtx), S::Error> {
         scope.check()?;
         let reserved = capacity.is_some();
-        let reject = |reason, requested| {
-            self.rejected(
-                scope,
-                SubmissionRejection {
-                    reason,
-                    kind,
-                    reserved,
-                    used: None,
-                    limit: None,
-                    requested,
-                },
-            );
-        };
         let io = self
             .io()
             .inspect_err(|error| {
                 if *error == Error::Overloaded {
-                    reject(RejectionReason::Initialization, 1);
+                    self.rejected(
+                        scope,
+                        SubmissionRejection {
+                            reason: RejectionReason::Initialization,
+                            kind,
+                            reserved,
+                            used: None,
+                            limit: None,
+                            requested: 1,
+                        },
+                    );
                 }
             })?
             .clone();
@@ -330,22 +320,13 @@ impl<S: Scope> Reactor<S> {
                 return Err(Error::InvalidConfiguration.into());
             }
         }
-        let mut ctx = scope.op_ctx();
-        ctx.reserved = reserved;
-        let record = Rc::new(Record {
+        let mut ctx = scope.op_ctx().scope(Rc::new(Admission {
             scope: scope.clone(),
-            id: Cell::new(None),
-        });
-        self.records.borrow_mut().push(record.clone());
-        Ok((
-            io,
-            ctx,
-            Admission {
-                _held: held,
-                _capacity: capacity,
-                record,
-            },
-        ))
+            _held: held,
+            _capacity: capacity,
+        }));
+        ctx.reserved = reserved;
+        Ok((io, ctx))
     }
 
     /// Submit and await one `racer-io` operation under `scope`. A scope
@@ -357,12 +338,11 @@ impl<S: Scope> Reactor<S> {
         capacity: Option<Rc<SubmissionCapacity>>,
         kind: SubmissionKind,
         make: impl FnOnce(&crate::Reactor, &OpCtx) -> F + 'a,
-        id: fn(&F) -> Option<IoId>,
     ) -> Operation<'a, T, S::Error>
     where
-        F: Future<Output = crate::Result<T>> + Unpin + 'a,
+        F: Future<Output = crate::Result<T>> + 'a,
     {
-        self.run_holding(scope, capacity, kind, None, make, id)
+        self.run_holding(scope, capacity, kind, None, make)
     }
 
     /// [`Self::run`], also retaining `held` until the operation is fenced,
@@ -374,62 +354,64 @@ impl<S: Scope> Reactor<S> {
         kind: SubmissionKind,
         held: Option<Charge>,
         make: impl FnOnce(&crate::Reactor, &OpCtx) -> F + 'a,
-        id: fn(&F) -> Option<IoId>,
     ) -> Operation<'a, T, S::Error>
     where
-        F: Future<Output = crate::Result<T>> + Unpin + 'a,
+        F: Future<Output = crate::Result<T>> + 'a,
     {
-        Box::pin(async move {
-            let reserved = capacity.is_some();
-            let (io, ctx, admission) = self.admit(scope, capacity, kind, held)?;
-            let mut guard = Waiting {
-                reactor: self,
-                io,
-                admission: Some(admission),
-            };
-            let mut future = make(&guard.io, &ctx);
-            let result = std::future::poll_fn(|cx| {
-                let result = Pin::new(&mut future).poll(cx);
-                let record = &guard.admission.as_ref().expect("admitted").record;
-                if record.id.get().is_none() {
-                    record.id.set(id(&future));
+        Box::pin(self.submit(scope, capacity, kind, held, make))
+    }
+
+    /// [`Self::run_holding`] without boxing, for wrappers that box once.
+    async fn submit<'a, T: 'static, F>(
+        &'a self,
+        scope: &'a S,
+        capacity: Option<Rc<SubmissionCapacity>>,
+        kind: SubmissionKind,
+        held: Option<Charge>,
+        make: impl FnOnce(&crate::Reactor, &OpCtx) -> F + 'a,
+    ) -> std::result::Result<T, S::Error>
+    where
+        F: Future<Output = crate::Result<T>> + 'a,
+    {
+        let reserved = capacity.is_some();
+        let (io, ctx) = self.admit(scope, capacity, kind, held)?;
+        let result = make(&io, &ctx).await;
+        drop(ctx);
+        match result {
+            Ok(value) => Ok(value),
+            Err(error) => {
+                if error == Error::Overloaded {
+                    self.overloaded(scope, kind, reserved);
                 }
-                result
-            })
-            .await;
-            drop(future);
-            guard.admission.take();
-            match result {
-                Ok(value) => Ok(value),
-                Err(error) => {
-                    if error == Error::Overloaded {
-                        let partition = self.reserved.borrow().upgrade().map_or(0, |p| p.capacity);
-                        let limit = if reserved {
-                            partition
-                        } else {
-                            self.queue_entries - partition
-                        };
-                        self.rejected(
-                            scope,
-                            SubmissionRejection {
-                                reason: if reserved {
-                                    RejectionReason::ReservedFull
-                                } else {
-                                    RejectionReason::OrdinaryFull
-                                },
-                                kind,
-                                reserved,
-                                used: Some(limit),
-                                limit: Some(limit),
-                                requested: 1,
-                            },
-                        );
-                    }
-                    scope.check()?;
-                    Err(error.into())
-                }
+                scope.check()?;
+                Err(error.into())
             }
-        })
+        }
+    }
+
+    /// Report a full partition to the rejection observer.
+    fn overloaded(&self, scope: &S, kind: SubmissionKind, reserved: bool) {
+        let partition = self.reserved.borrow().upgrade().map_or(0, |p| p.capacity);
+        let limit = if reserved {
+            partition
+        } else {
+            self.queue_entries - partition
+        };
+        self.rejected(
+            scope,
+            SubmissionRejection {
+                reason: if reserved {
+                    RejectionReason::ReservedFull
+                } else {
+                    RejectionReason::OrdinaryFull
+                },
+                kind,
+                reserved,
+                used: Some(limit),
+                limit: Some(limit),
+                requested: 1,
+            },
+        );
     }
 
     /// Read at an explicit offset into owned storage, retaining `lease`
@@ -463,13 +445,9 @@ impl<S: Scope> Reactor<S> {
         lease: L,
         scope: &'a S,
     ) -> Operation<'a, Completion<B, L>, S::Error> {
-        self.run(
-            scope,
-            None,
-            SubmissionKind::OtherIo,
-            move |io, ctx| io.read_at(file, offset, buffer, lease, ctx),
-            |f| f.id(),
-        )
+        self.run(scope, None, SubmissionKind::OtherIo, move |io, ctx| {
+            io.read_at(file, offset, buffer, lease, ctx)
+        })
     }
 
     /// Read at an explicit offset with `IOSQE_ASYNC`, for cold buffered
@@ -482,13 +460,9 @@ impl<S: Scope> Reactor<S> {
         lease: L,
         scope: &'a S,
     ) -> Operation<'a, Completion<B, L>, S::Error> {
-        self.run(
-            scope,
-            None,
-            SubmissionKind::OtherIo,
-            move |io, ctx| io.read_at(file, offset, buffer, lease, &ctx.clone().offload()),
-            |f| f.id(),
-        )
+        self.run(scope, None, SubmissionKind::OtherIo, move |io, ctx| {
+            io.read_at(file, offset, buffer, lease, &ctx.clone().offload())
+        })
     }
 
     /// Write at an explicit offset, returning short progress without replaying bytes.
@@ -500,12 +474,12 @@ impl<S: Scope> Reactor<S> {
         lease: L,
         scope: &'a S,
     ) -> Operation<'a, Completion<B, L>, S::Error> {
-        let write = self.run(
+        let write = self.submit(
             scope,
             None,
             SubmissionKind::OtherIo,
+            None,
             move |io, ctx| io.write_at(file, offset, Exclusive(buffer), lease, ctx),
-            |f| f.id(),
         );
         Box::pin(async move {
             let done = write.await?;
@@ -527,13 +501,9 @@ impl<S: Scope> Reactor<S> {
         lease: L,
         scope: &'a S,
     ) -> Operation<'a, Completion<B, L>, S::Error> {
-        self.run(
-            scope,
-            None,
-            SubmissionKind::OtherIo,
-            move |io, ctx| io.write_at(file, offset, buffer, lease, ctx),
-            |f| f.id(),
-        )
+        self.run(scope, None, SubmissionKind::OtherIo, move |io, ctx| {
+            io.write_at(file, offset, buffer, lease, ctx)
+        })
     }
 
     /// Write `header` then `body` contiguously at an explicit offset with one
@@ -548,12 +518,12 @@ impl<S: Scope> Reactor<S> {
         lease: L,
         scope: &'a S,
     ) -> Operation<'a, VectoredCompletion<H, T, L>, S::Error> {
-        let write = self.run(
+        let write = self.submit(
             scope,
             None,
             SubmissionKind::OtherIo,
+            None,
             move |io, ctx| io.write_vectored_at(file, offset, Exclusive(header), body, lease, ctx),
-            |f| f.id(),
         );
         Box::pin(async move {
             let done = write.await?;
@@ -574,13 +544,9 @@ impl<S: Scope> Reactor<S> {
         lease: L,
         scope: &'a S,
     ) -> Operation<'a, Completion<B, L>, S::Error> {
-        self.run(
-            scope,
-            None,
-            SubmissionKind::OtherIo,
-            move |io, ctx| io.recv(fd, buffer, lease, ctx),
-            |f| f.id(),
-        )
+        self.run(scope, None, SubmissionKind::OtherIo, move |io, ctx| {
+            io.recv(fd, buffer, lease, ctx)
+        })
     }
 
     /// Receive using the reserved partition.
@@ -596,7 +562,6 @@ impl<S: Scope> Reactor<S> {
             Some(capacity),
             SubmissionKind::OtherIo,
             move |io, ctx| io.recv(fd, buffer, (), ctx),
-            |f| f.id(),
         )
     }
 
@@ -608,12 +573,12 @@ impl<S: Scope> Reactor<S> {
         capacity: Rc<SubmissionCapacity>,
         scope: &'a S,
     ) -> Operation<'a, Completion<B>, S::Error> {
-        let send = self.run(
+        let send = self.submit(
             scope,
             Some(capacity),
             SubmissionKind::OtherIo,
+            None,
             move |io, ctx| io.send(fd, Exclusive(buffer), (), ctx),
-            |f| f.id(),
         );
         Box::pin(async move {
             let done = send.await?;
@@ -633,13 +598,9 @@ impl<S: Scope> Reactor<S> {
         lease: L,
         scope: &'a S,
     ) -> Operation<'a, Completion<B, L>, S::Error> {
-        self.run(
-            scope,
-            None,
-            SubmissionKind::OtherIo,
-            move |io, ctx| io.send(fd, buffer, lease, ctx),
-            |f| f.id(),
-        )
+        self.run(scope, None, SubmissionKind::OtherIo, move |io, ctx| {
+            io.send(fd, buffer, lease, ctx)
+        })
     }
 
     /// Receive like [`Self::recv`], also accepting `SCM_RIGHTS` descriptors with
@@ -652,13 +613,9 @@ impl<S: Scope> Reactor<S> {
         lease: L,
         scope: &'a S,
     ) -> Operation<'a, MessageCompletion<B, L>, S::Error> {
-        self.run(
-            scope,
-            None,
-            SubmissionKind::OtherIo,
-            move |io, ctx| io.recv_msg(fd, buffer, lease, ctx),
-            |f| f.id(),
-        )
+        self.run(scope, None, SubmissionKind::OtherIo, move |io, ctx| {
+            io.recv_msg(fd, buffer, lease, ctx)
+        })
     }
 
     /// Wait for a supported readiness mask while retaining the descriptor owner.
@@ -679,13 +636,9 @@ impl<S: Scope> Reactor<S> {
         lease: L,
         scope: &'a S,
     ) -> Operation<'a, u32, S::Error> {
-        self.run(
-            scope,
-            None,
-            SubmissionKind::Readiness,
-            move |io, ctx| io.poll_ready(fd, interest, lease, ctx),
-            |f| f.id(),
-        )
+        self.run(scope, None, SubmissionKind::Readiness, move |io, ctx| {
+            io.poll_ready(fd, interest, lease, ctx)
+        })
     }
 
     /// Wait using the reserved partition, retaining the descriptor and lease until fenced.
@@ -702,7 +655,6 @@ impl<S: Scope> Reactor<S> {
             Some(capacity),
             SubmissionKind::Readiness,
             move |io, ctx| io.poll_ready(fd, interest, lease, ctx),
-            |f| f.id(),
         )
     }
 
@@ -722,13 +674,9 @@ impl<S: Scope> Reactor<S> {
         capacity: Option<Rc<SubmissionCapacity>>,
         scope: &'a S,
     ) -> Operation<'a, Descriptor, S::Error> {
-        self.run(
-            scope,
-            capacity,
-            SubmissionKind::OtherIo,
-            move |io, ctx| io.accept(fd, ctx),
-            |f| f.id(),
-        )
+        self.run(scope, capacity, SubmissionKind::OtherIo, move |io, ctx| {
+            io.accept(fd, ctx)
+        })
     }
 
     /// Connect once to an owned address; connection side effects are never retried.
@@ -761,129 +709,40 @@ impl<S: Scope> Reactor<S> {
         errno: Option<Rc<Cell<Option<i32>>>>,
         scope: &'a S,
     ) -> Operation<'a, L, S::Error> {
-        self.run(
-            scope,
-            None,
-            SubmissionKind::OtherIo,
-            move |io, ctx| ObservedConnect {
+        self.run(scope, None, SubmissionKind::OtherIo, move |io, ctx| {
+            ObservedConnect {
                 inner: io.connect(fd, address, lease, ctx),
                 errno,
-            },
-            |f| f.inner.id(),
-        )
+            }
+        })
     }
 
-    /// Process at most `budget` completions and check at most `budget`
-    /// in-flight scopes, canceling operations whose scope failed. Returns the
-    /// completions consumed.
+    /// Process at most `budget` completions, expired deadlines and scope
+    /// budgets. Returns the completions consumed.
     pub fn poll_budgeted(&self, budget: usize) -> Result<usize> {
         if budget == 0 {
             return Ok(0);
         }
-        let Some(io) = self.io.get() else {
-            return Ok(0);
-        };
-        // Completions first, then scope checks: a cancel requested by this
-        // scan is reaped on a later turn, as with any other submission.
-        let reaped = io.reap(budget)?;
-        self.scan(io, budget);
-        Ok(reaped)
-    }
-
-    /// Drop finished records and cancel up to `budget` operations whose
-    /// scope check fails. Only in-flight operations whose check is not
-    /// covered by the ring (polled checks) are checked,
-    /// round-robin from where the previous scan stopped. Checks run outside
-    /// the records borrow.
-    fn scan(&self, io: &crate::Reactor, budget: usize) {
-        let mut checks = Vec::new();
-        {
-            let mut records = self.records.borrow_mut();
-            records.retain(|record| match record.id.get() {
-                Some(id) if !io.is_fenced(id) => true,
-                _ => Rc::strong_count(record) > 1,
-            });
-            let len = records.len();
-            let start = self.scan_cursor.get() % len.max(1);
-            let mut next = start;
-            for offset in 0..len {
-                if checks.len() == budget {
-                    break;
-                }
-                let index = (start + offset) % len;
-                next = (index + 1) % len;
-                let record = &records[index];
-                let Some(id) = record.id.get() else { continue };
-                if !io.is_fenced(id) && record.scope.polled_checks() {
-                    checks.push((id, record.clone()));
-                }
-            }
-            self.scan_cursor.set(next);
-        }
-        self.release_parked(io);
-        for (id, record) in checks {
-            if record.scope.check().is_err() {
-                io.cancel_op(id, Error::Canceled);
-            }
+        match self.io.get() {
+            Some(io) => io.reap(budget),
+            None => Ok(0),
         }
     }
 
-    /// Release admissions of abandoned operations that have fenced. Guards
-    /// drop outside the borrow, since budget hooks may reenter.
-    fn release_parked(&self, io: &crate::Reactor) {
-        let released: Vec<_> = {
-            let mut parked = self.parked.borrow_mut();
-            if parked.is_empty() {
-                return;
-            }
-            let mut released = Vec::new();
-            let mut index = 0;
-            while index < parked.len() {
-                if io.is_fenced(parked[index].0) {
-                    released.push(parked.swap_remove(index));
-                } else {
-                    index += 1;
-                }
-            }
-            released
-        };
-        drop(released);
-    }
-
-    /// Sleep until a completion or external wake, bounded by `duration` and a
-    /// short fallback for producers that cannot attach the wake endpoint.
+    /// Sleep until a completion, external wake, operation deadline, scope
+    /// budget or timer, bounded by `duration`.
     pub fn wait(&self, duration: Duration) -> Result<()> {
         let Some(io) = self.io.get() else {
             return Ok(());
         };
-        if !duration.is_zero() {
-            self.scan(io, usize::MAX);
-        }
         if duration.is_zero() || io.is_sim() {
             return io.park(Some(io.now()));
         }
-        // In-flight scopes whose checks only a scan observes need a bounded
-        // park; otherwise completions, wakes, and the ring's own deadlines
-        // and timers end it.
-        let duration = if self.needs_scan() {
-            duration.min(MAX_WAIT)
-        } else {
-            duration
-        };
         let until = [io.now().checked_add(duration), io.next_deadline()]
             .into_iter()
             .flatten()
             .min();
         io.park(until)
-    }
-
-    /// Whether some in-flight operation can fail its scope check without its
-    /// operation context's cancel token or deadline firing.
-    fn needs_scan(&self) -> bool {
-        self.records
-            .borrow()
-            .iter()
-            .any(|record| record.id.get().is_some() && record.scope.polled_checks())
     }
 
     /// Close admission and cancel outstanding work. The worker must keep
@@ -894,9 +753,6 @@ impl<S: Scope> Reactor<S> {
             self.stopped.set(true);
             if let Some(fence) = fence {
                 fence.await;
-            }
-            if let Some(io) = self.io.get() {
-                self.release_parked(io);
             }
             Ok(())
         })
@@ -920,12 +776,11 @@ impl<S: Scope> Reactor<S> {
                 if io.is_sim() {
                     io.park(None)?;
                 } else {
-                    let remaining = timeout.saturating_sub(started.elapsed()).min(MAX_WAIT);
+                    let remaining = timeout.saturating_sub(started.elapsed()).min(SHUTDOWN_PARK);
                     io.park(Some(io.now() + remaining))?;
                 }
             }
         }
-        self.release_parked(io);
         Ok(())
     }
 
@@ -939,43 +794,14 @@ impl<S: Scope> Reactor<S> {
             let Some(io) = self.io.get() else {
                 return Ok(());
             };
-            let records: Vec<_> = self.records.borrow().clone();
-            let ids: Vec<_> = records
-                .iter()
-                .filter(|record| matches(&record.scope))
-                .filter_map(|record| record.id.get())
-                .filter(|id| !io.is_fenced(*id))
-                .collect();
-            drop(records);
-            for id in &ids {
-                io.cancel_op(*id, Error::Canceled);
-            }
+            let ids = io.cancel_matching(|scope| {
+                (scope as &dyn std::any::Any)
+                    .downcast_ref::<Admission<S>>()
+                    .is_some_and(|admission| matches(&admission.scope))
+            });
             io.fence_ids(ids).await;
-            self.release_parked(io);
             Ok(())
         })
-    }
-}
-
-/// Parks an abandoned operation's admission until its kernel fences.
-struct Waiting<'a, S: Scope> {
-    reactor: &'a Reactor<S>,
-
-    io: crate::Reactor,
-
-    admission: Option<Admission<S>>,
-}
-
-impl<S: Scope> Drop for Waiting<'_, S> {
-    fn drop(&mut self) {
-        let Some(admission) = self.admission.take() else {
-            return;
-        };
-        if let Some(id) = admission.record.id.get()
-            && !self.io.is_fenced(id)
-        {
-            self.reactor.parked.borrow_mut().push((id, admission));
-        }
     }
 }
 
@@ -999,18 +825,11 @@ impl<L: 'static> Future for ObservedConnect<L> {
 }
 
 impl<S: Scope> Drop for Reactor<S> {
-    /// Attempt a bounded fence; `racer-io` leaks its slots and ring if work
-    /// is still in flight afterwards.
+    /// Attempt a bounded fence; `racer-io` leaks its slots, ring and the
+    /// admissions they hold if work is still in flight afterwards.
     fn drop(&mut self) {
         if !std::thread::panicking() {
             let _ = self.shutdown(DROP_WAIT);
-        }
-        self.records.get_mut().clear();
-        if self.in_flight() == 0 {
-            self.parked.get_mut().clear();
-        } else {
-            // Unfenced kernel work: keep its owners and charges forever.
-            std::mem::forget(std::mem::take(self.parked.get_mut()));
         }
     }
 }

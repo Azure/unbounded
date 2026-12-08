@@ -61,8 +61,19 @@ const STOP_TAG: u64 = u64::MAX - 1;
 /// Slots per lazily allocated slab chunk.
 const CHUNK: usize = 16;
 
+/// Caller policy attached to one operation and kept in its slot until the
+/// operation fences, together with anything the policy retains. It must not
+/// re-enter the reactor.
+pub trait OpScope: std::any::Any {
+    /// `Err(reason)` once the policy has expired, otherwise the earliest
+    /// instant at which it may expire (`None` for never). The reactor asks
+    /// again when that instant passes, so a budget that moves later only
+    /// re-arms the operation's timer, while an expired one cancels it.
+    fn expiry(&self) -> Result<Option<Instant>>;
+}
+
 /// Per-operation cancellation and deadline.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct OpCtx {
     /// Cancels the operation when canceled.
     pub cancel: Option<CancelToken>,
@@ -79,6 +90,22 @@ pub struct OpCtx {
     /// the lane inline. Device `O_DIRECT` and socket I/O leave this unset;
     /// filesystem metadata operations are always offloaded.
     pub offload: bool,
+
+    /// Caller policy whose expiry cancels the operation, retained with the
+    /// operation's owners until it fences.
+    pub scope: Option<Rc<dyn OpScope>>,
+}
+
+impl std::fmt::Debug for OpCtx {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpCtx")
+            .field("cancel", &self.cancel)
+            .field("deadline", &self.deadline)
+            .field("reserved", &self.reserved)
+            .field("offload", &self.offload)
+            .field("scope", &self.scope.is_some())
+            .finish()
+    }
 }
 
 impl OpCtx {
@@ -104,6 +131,12 @@ impl OpCtx {
     /// Use the reserved partition.
     pub fn reserved(mut self) -> Self {
         self.reserved = true;
+        self
+    }
+
+    /// Attach caller policy (see [`OpScope`]).
+    pub fn scope(mut self, scope: Rc<dyn OpScope>) -> Self {
+        self.scope = Some(scope);
         self
     }
 
@@ -332,7 +365,12 @@ struct Slot {
 
     waker: Option<Waker>,
 
+    /// Armed expiry: the earlier of `hard_deadline` and the scope's expiry.
     deadline: Option<Instant>,
+
+    hard_deadline: Option<Instant>,
+
+    scope: Option<Rc<dyn OpScope>>,
 
     returns_fd: bool,
 
@@ -358,6 +396,8 @@ impl Slot {
             abandoned: false,
             waker: None,
             deadline: None,
+            hard_deadline: None,
+            scope: None,
             returns_fd: false,
             reserved: false,
             offload: false,
@@ -433,15 +473,18 @@ impl Slab {
         Some(IoId::new(index, generation))
     }
 
-    /// Return a slot whose owner was already taken or cleared.
-    fn release(&mut self, id: IoId) {
+    /// Return a slot whose owner was already taken or cleared, handing back
+    /// its scope for the caller to drop outside the state borrow.
+    fn release(&mut self, id: IoId) -> Option<Rc<dyn OpScope>> {
         let slot = self.get(id.index()).expect("released slot");
         debug_assert!(!slot.owner.is_occupied());
         slot.live = false;
         slot.discard = None;
         slot.waker = None;
+        let scope = slot.scope.take();
         self.live -= 1;
         self.free.push(id.index() as u32);
+        scope
     }
 }
 
@@ -512,15 +555,16 @@ struct State {
 }
 
 impl State {
-    /// Return a delivered or abandoned slot to its partition.
-    fn release_slot(&mut self, id: IoId) {
+    /// Return a delivered or abandoned slot to its partition, handing back
+    /// its scope for the caller to drop outside the state borrow.
+    fn release_slot(&mut self, id: IoId) -> Option<Rc<dyn OpScope>> {
         let reserved = self.slab.lookup(id).is_some_and(|slot| slot.reserved);
         if reserved {
             self.reserved_live -= 1;
         } else {
             self.ordinary_live -= 1;
         }
-        self.slab.release(id);
+        self.slab.release(id)
     }
 }
 
@@ -724,6 +768,12 @@ impl Reactor {
     /// Submit an operation owning `owner`.
     pub(crate) fn submit<O: sealed::OpOwner>(&self, owner: O, ctx: &OpCtx) -> Result<IoId> {
         ctx.check(self.now())?;
+        let budget = match &ctx.scope {
+            Some(scope) => scope.expiry()?,
+            None => None,
+        };
+        let hard_deadline = ctx.deadline.instant();
+        let deadline = [hard_deadline, budget].into_iter().flatten().min();
         let mut state = self.state();
         if state.stopped {
             return Err(Error::Unavailable);
@@ -741,7 +791,8 @@ impl Reactor {
         slot.reserved = ctx.reserved;
         slot.offload = ctx.offload;
         slot.owner.put(owner);
-        slot.deadline = ctx.deadline.instant();
+        slot.deadline = deadline;
+        slot.hard_deadline = hard_deadline;
         slot.returns_fd = O::RETURNS_FD;
         slot.discard = Some(discard_erased::<O>);
         // SAFETY: the cell holds the O stored above; scratch belongs to this slot.
@@ -773,7 +824,10 @@ impl Reactor {
             state.ordinary_live += 1;
         }
         state.unfenced += 1;
-        if let Some(deadline) = ctx.deadline.instant() {
+        if let Some(slot) = state.slab.lookup(id) {
+            slot.scope = ctx.scope.clone();
+        }
+        if let Some(deadline) = deadline {
             Self::compact_deadlines(&mut state);
             state.deadlines.push(Reverse((deadline, id)));
         }
@@ -833,8 +887,9 @@ impl Reactor {
         // SAFETY: the slot holds the O submitted under this id.
         let owner = unsafe { slot.owner.take::<O>() };
         let cancel = slot.cancel;
-        state.release_slot(id);
+        let scope = state.release_slot(id);
         drop(state);
+        drop(scope);
         // A success that already completed is delivered even if the future
         // is polled after its deadline or a cancel that lost the race: its
         // side effect happened and the caller must see it (and its byte
@@ -878,7 +933,7 @@ impl Reactor {
         if let Some(result) = slot.done {
             let returns_fd = slot.returns_fd;
             let release = discard_slot(slot, result);
-            state.release_slot(id);
+            let scope = state.release_slot(id);
             if returns_fd && result >= 0 {
                 Self::close_raw(&mut state, result);
             }
@@ -886,6 +941,7 @@ impl Reactor {
             if let Some(release) = release {
                 release();
             }
+            drop(scope);
             return;
         }
         slot.abandoned = true;
@@ -901,18 +957,60 @@ impl Reactor {
         let mut wakers = std::mem::take(&mut self.state().wakers);
         let mut state = self.state();
         // Expire in-flight deadlines: each becomes a cancel, never a scan.
+        // A scoped operation asks its scope first, outside the state borrow,
+        // and re-arms when the scope's budget moved later.
+        let mut scoped = Vec::new();
         while let Some(Reverse((deadline, id))) = state.deadlines.peek().copied() {
             if deadline > now {
                 break;
             }
             state.deadlines.pop();
-            let current = state
-                .slab
-                .lookup(id)
-                .is_some_and(|slot| slot.deadline == Some(deadline) && slot.done.is_none());
-            if current {
-                state.expired += 1;
-                Self::cancel_locked(&mut state, id, Error::DeadlineExceeded);
+            let Some(slot) = state.slab.lookup(id) else {
+                continue;
+            };
+            if slot.deadline != Some(deadline) || slot.done.is_some() {
+                continue;
+            }
+            match &slot.scope {
+                Some(scope) if slot.hard_deadline.is_none_or(|hard| hard > now) => {
+                    scoped.push((id, deadline, scope.clone()));
+                }
+                _ => {
+                    state.expired += 1;
+                    Self::cancel_locked(&mut state, id, Error::DeadlineExceeded);
+                }
+            }
+        }
+        if !scoped.is_empty() {
+            drop(state);
+            let expiries: Vec<_> = scoped
+                .into_iter()
+                .map(|(id, deadline, scope)| (id, deadline, scope.expiry()))
+                .collect();
+            state = self.state();
+            for (id, deadline, expiry) in expiries {
+                let Some(slot) = state.slab.lookup(id) else {
+                    continue;
+                };
+                if slot.deadline != Some(deadline) || slot.done.is_some() {
+                    continue;
+                }
+                match expiry.map(|budget| [slot.hard_deadline, budget].into_iter().flatten().min())
+                {
+                    Ok(None) => slot.deadline = None,
+                    Ok(Some(next)) if next > now => {
+                        slot.deadline = Some(next);
+                        state.deadlines.push(Reverse((next, id)));
+                    }
+                    Ok(Some(_)) => {
+                        state.expired += 1;
+                        Self::cancel_locked(&mut state, id, Error::DeadlineExceeded);
+                    }
+                    Err(reason) => {
+                        state.expired += 1;
+                        Self::cancel_locked(&mut state, id, reason);
+                    }
+                }
             }
         }
         state.timers.expire(now, &mut wakers);
@@ -1029,7 +1127,9 @@ impl Reactor {
             if let Some(release) = discard_slot(slot, result) {
                 state.graveyard.push(release);
             }
-            state.release_slot(id);
+            if let Some(scope) = state.release_slot(id) {
+                state.graveyard.push(Box::new(move || drop(scope)));
+            }
             if returns_fd && result >= 0 {
                 Self::close_raw(state, result);
             }
@@ -1157,6 +1257,33 @@ impl Reactor {
     /// been canceled. Unknown or fenced ids are ignored.
     pub fn cancel_op(&self, id: IoId, reason: Error) {
         Self::cancel_locked(&mut self.state(), id, reason);
+    }
+
+    /// Cancel every unfenced operation whose scope satisfies `matches`,
+    /// returning their ids for [`Self::fence_ids`]. Scopes are evaluated
+    /// outside the state borrow.
+    pub fn cancel_matching(&self, matches: impl Fn(&dyn OpScope) -> bool) -> Vec<IoId> {
+        let scoped: Vec<_> = {
+            let mut state = self.state();
+            live_ids(&mut state.slab)
+                .into_iter()
+                .filter_map(|id| {
+                    let slot = state.slab.lookup(id)?;
+                    let scope = slot.scope.clone()?;
+                    (slot.fence != Fence::Retired).then_some((id, scope))
+                })
+                .collect()
+        };
+        let ids: Vec<_> = scoped
+            .into_iter()
+            .filter(|(_, scope)| matches(scope.as_ref()))
+            .map(|(id, _)| id)
+            .collect();
+        let mut state = self.state();
+        for id in &ids {
+            Self::cancel_locked(&mut state, *id, Error::Canceled);
+        }
+        ids
     }
 
     /// Wait until every operation in `ids` has fenced, without canceling
