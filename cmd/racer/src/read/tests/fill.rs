@@ -2990,9 +2990,6 @@ impl Fixture {
         use crate::control::publication::PublicationTarget;
         use crate::http::Delivery;
         use crate::read::Coordinator;
-        use crate::read::metadata::MetadataDependencies;
-        use crate::read::metadata::MetadataService;
-        use crate::read::range_stream::RangeStreams;
         use racer_wire::control::CacheDefinition;
         use racer_wire::control::Publication;
         use racer_wire::control::PublicationSequence;
@@ -3040,41 +3037,25 @@ impl Fixture {
         };
         snapshots.apply(publication).unwrap();
         let owners = fill.dependencies.metadata_owner.clone();
-        let metadata = Rc::new(MetadataService::new(
-            fill.dependencies.candidates.clone(),
-            self.origin.clone(),
-            fill.dependencies.credentials.clone(),
+        let index = Rc::new(Index::new(
+            WorkerId(0),
             settings.metadata,
-            MetadataDependencies {
-                index: Rc::new(Index::new(
-                    WorkerId(0),
-                    settings.metadata,
-                    availability.clone(),
-                    env.ctx.clock.clone(),
-                )),
-                owners: owners.clone(),
-                fill: fill.clone(),
-            },
-            self.reactor.clone(),
+            availability.clone(),
+            env.ctx.clock.clone(),
         ));
-        if let Some(version) = settings.seed {
-            metadata.publish_version(version).unwrap();
-        }
         let delivery = Rc::new(Delivery::new(self.reactor.clone(), settings.stall));
-        let streams = Rc::new(RangeStreams::new(
-            owners.clone(),
-            delivery,
-            settings.window,
-            fill.dependencies.candidates.drivers().clone(),
-        ));
-        let local = Rc::new(Coordinator::new(
+        let local = Coordinator::assemble(
+            fill,
+            index,
             snapshots.published.clone(),
-            metadata,
-            fill.clone(),
-            streams,
-            fill.dependencies.credentials.clone(),
             availability,
-        ));
+            delivery,
+            settings.metadata,
+            settings.window,
+        );
+        if let Some(version) = settings.seed {
+            local.metadata.publish_version(version).unwrap();
+        }
         let endpoint = owners.install(WorkerId(0), local.clone()).unwrap();
         (local, endpoint, published)
     }

@@ -18,8 +18,6 @@ use crate::read::dispatch::WorkerMap;
 use crate::read::fill::Fill;
 use crate::read::fill::FillDependencies;
 use crate::read::flight::Flights;
-use crate::read::metadata::MetadataDependencies;
-use crate::read::metadata::MetadataService;
 use crate::read::range_stream::RangeStreams;
 use crate::runtime::Reactor;
 use crate::security::CredentialCrypto;
@@ -597,33 +595,17 @@ impl ReadWorker {
             })
             .with_metrics(metrics.clone()),
         );
-        let metadata = Rc::new(MetadataService::new(
-            candidates,
-            client,
-            credentials.clone(),
-            16,
-            MetadataDependencies {
-                index,
-                owners: directory.clone(),
-                fill: fill.clone(),
-            },
-            worker_reactor.clone(),
-        ));
-        let streams = Rc::new(RangeStreams::new(
-            directory.clone(),
-            delivery,
-            window,
-            drivers.clone(),
-        ));
         let membership = snapshots.current().unwrap().membership.clone();
-        let coordinator = Rc::new(Coordinator::new(
-            snapshots.published.clone(),
-            metadata,
+        let coordinator = Coordinator::assemble(
             fill,
-            streams.clone(),
-            credentials,
+            index,
+            snapshots.published.clone(),
             availability,
-        ));
+            delivery,
+            16,
+            window,
+        );
+        let streams = coordinator.streams().clone();
         let endpoint = directory.install(WorkerId(0), coordinator.clone()).unwrap();
         Self {
             coordinator,

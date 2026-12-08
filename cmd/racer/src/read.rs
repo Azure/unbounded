@@ -116,6 +116,12 @@ impl Coordinator {
         self.fill.hedge_owner()
     }
 
+    /// The coordinator's range streams, for tests.
+    #[cfg(test)]
+    pub(crate) fn streams(&self) -> &Rc<RangeStreams> {
+        &self.streams
+    }
+
     /// In-flight GPU fetches and requests joined to them, for tests.
     #[cfg(test)]
     pub(crate) fn gpu_flights(&self) -> (usize, usize) {
@@ -140,6 +146,49 @@ impl Coordinator {
             credentials,
             availability,
         }
+    }
+
+    /// Build the metadata service and range streams around `fill` and
+    /// install them as one coordinator. Metadata timers and range delivery
+    /// share `delivery`'s reactor; streams share the fill's driver queue.
+    pub fn assemble(
+        fill: Rc<Fill>,
+        index: Rc<crate::store::catalog::Index>,
+        snapshots: std::sync::Arc<PublicationCell<Snapshot>>,
+        availability: Rc<crate::control::Availability>,
+        delivery: Rc<crate::http::Delivery>,
+        metadata_entries: usize,
+        window: usize,
+    ) -> Rc<Self> {
+        let dependencies = &fill.dependencies;
+        let owners = dependencies.metadata_owner.clone();
+        let credentials = dependencies.credentials.clone();
+        let metadata = Rc::new(MetadataService::new(
+            dependencies.candidates.clone(),
+            dependencies.origin.clone(),
+            credentials.clone(),
+            metadata_entries,
+            metadata::MetadataDependencies {
+                index,
+                owners: owners.clone(),
+                fill: fill.clone(),
+            },
+            delivery.reactor().clone(),
+        ));
+        let streams = Rc::new(RangeStreams::new(
+            owners,
+            delivery,
+            window,
+            dependencies.candidates.drivers().clone(),
+        ));
+        Rc::new(Self::new(
+            snapshots,
+            metadata,
+            fill,
+            streams,
+            credentials,
+            availability,
+        ))
     }
 
     /// The page's ranked owners under `membership`, or `None` when ranking

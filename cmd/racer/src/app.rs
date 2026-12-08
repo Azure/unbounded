@@ -55,9 +55,6 @@ use crate::read::dispatch::WorkerMap;
 use crate::read::fill::Fill;
 use crate::read::fill::FillDependencies;
 use crate::read::flight::Flights;
-use crate::read::metadata::MetadataDependencies;
-use crate::read::metadata::MetadataService;
-use crate::read::range_stream::RangeStreams;
 use crate::runtime::HashMap;
 use crate::runtime::Reactor;
 use crate::runtime::RequestScope;
@@ -1886,44 +1883,27 @@ impl WorkerApplication {
         metrics: &crate::telemetry::Metrics,
         dependencies: FillDependencies,
     ) -> Rc<Coordinator> {
-        let directory = dependencies.metadata_owner.clone();
-        let candidates = dependencies.candidates.clone();
-        let drivers = candidates.drivers().clone();
-        let origin = dependencies.origin.clone();
-        let credentials = dependencies.credentials.clone();
         let index = dependencies.writer.index().clone();
-        let admission = dependencies.admission.clone();
+        let entries = dependencies
+            .admission
+            .policy()
+            .limits()
+            .metadata_entries
+            .get();
         let fill = Rc::new(
             Fill::new(dependencies)
                 .with_metrics(metrics.clone())
                 .with_plaintext_wait(delivery.reactor().clone()),
         );
-        let metadata = Rc::new(MetadataService::new(
-            candidates,
-            origin,
-            credentials.clone(),
-            admission.policy().limits().metadata_entries.get(),
-            MetadataDependencies {
-                index,
-                fill: fill.clone(),
-                owners: directory.clone(),
-            },
-            delivery.reactor().clone(),
-        ));
-        let streams = Rc::new(RangeStreams::new(
-            directory.clone(),
-            delivery,
-            config.limits.range_window_pages.get(),
-            drivers,
-        ));
-        Rc::new(Coordinator::new(
-            snapshots.published.clone(),
-            metadata,
+        Coordinator::assemble(
             fill,
-            streams,
-            credentials,
+            index,
+            snapshots.published.clone(),
             availability,
-        ))
+            delivery,
+            entries,
+            config.limits.range_window_pages.get(),
+        )
     }
 
     /// Compose client framing and optional distributed ingress without binding sockets.

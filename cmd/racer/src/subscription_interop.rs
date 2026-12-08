@@ -189,9 +189,6 @@ impl SubscriptionFixture {
         use read::fill::Fill;
         use read::fill::FillDependencies;
         use read::flight::Flights;
-        use read::metadata::MetadataDependencies;
-        use read::metadata::MetadataService;
-        use read::range_stream::RangeStreams;
         use security::CredentialCrypto;
         use security::PageCrypto;
         use security::PageCryptoEngine;
@@ -341,33 +338,16 @@ impl SubscriptionFixture {
             admission: admission.clone(),
             metadata_owner: directory.clone(),
         }));
-        let metadata = Rc::new(MetadataService::new(
-            candidates,
-            origin,
-            credentials.clone(),
-            16,
-            MetadataDependencies {
-                index,
-                owners: directory.clone(),
-                fill: fill.clone(),
-            },
-            reactor.clone(),
-        ));
         let delivery = Rc::new(Delivery::new(reactor.clone(), Duration::from_secs(10)));
-        let streams = Rc::new(RangeStreams::new(
-            directory.clone(),
-            delivery.clone(),
-            2,
-            drivers.clone(),
-        ));
-        let coordinator = Rc::new(Coordinator::new(
-            snapshots.published.clone(),
-            metadata,
+        let coordinator = Coordinator::assemble(
             fill,
-            streams,
-            credentials,
+            index,
+            snapshots.published.clone(),
             availability,
-        ));
+            delivery.clone(),
+            16,
+            2,
+        );
         let endpoint = directory.install(WorkerId(0), coordinator.clone()).unwrap();
         let io = Rc::new(http::new_io(
             reactor.clone(),

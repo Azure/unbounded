@@ -31,9 +31,6 @@ use racer::read::dispatch::WorkerMap;
 use racer::read::fill::Fill;
 use racer::read::fill::FillDependencies;
 use racer::read::flight::Flights;
-use racer::read::metadata::MetadataDependencies;
-use racer::read::metadata::MetadataService;
-use racer::read::range_stream::RangeStreams;
 use racer::runtime::Reactor;
 use racer::runtime::RequestScope;
 use racer::security;
@@ -686,18 +683,6 @@ impl Rig {
             admission: admission.clone(),
             metadata_owner: directory.clone(),
         }));
-        let metadata = Rc::new(MetadataService::new(
-            candidates,
-            origin,
-            credentials.clone(),
-            entries,
-            MetadataDependencies {
-                index,
-                fill: fill.clone(),
-                owners: directory.clone(),
-            },
-            reactor.clone(),
-        ));
         let delivery = Rc::new(Delivery::new(
             reactor.clone(),
             // This fixture polls real crypto inline rather than on its paired
@@ -705,20 +690,15 @@ impl Rig {
             // two-second client stall while the fixture executor is occupied.
             TIMEOUT,
         ));
-        let streams = Rc::new(RangeStreams::new(
-            directory.clone(),
-            delivery.clone(),
-            2,
-            drivers.clone(),
-        ));
-        let coordinator = Rc::new(Coordinator::new(
-            published,
-            metadata,
+        let coordinator = Coordinator::assemble(
             fill,
-            streams,
-            credentials,
+            index,
+            published,
             availability,
-        ));
+            delivery.clone(),
+            entries,
+            2,
+        );
         let endpoint = RefCell::new(directory.install(worker, coordinator.clone()).unwrap());
         let client_io = Rc::new(racer::http::client_io(reactor.clone(), admission.clone()));
         let responses = Rc::new(Responses::new(client_io.clone(), delivery));
