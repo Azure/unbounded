@@ -37,13 +37,37 @@ func TestUpgradeFromV027Settings(t *testing.T) {
 		}, dataplaneConfigWarnings(data, false))
 	})
 
-	t.Run("below-floor thread cap", func(t *testing.T) {
-		data := v027DefaultSettings(t)
-		data["RACER_MAX_THREADS"] = "5"
+	t.Run("below-floor thread caps", func(t *testing.T) {
+		// v0.27.0 accepted 3 with RDMA off and 4 otherwise. Every one of
+		// those caps must still validate and warn, with the dataplane
+		// raising it to the current managed floor.
+		for _, tc := range []struct{ rdma, cap string }{
+			{"auto", "3"},
+			{"auto", "4"},
+			{"auto", "5"},
+			{"auto", "6"},
+			{"true", "4"},
+			{"true", "5"},
+			{"true", "6"},
+			{"false", "3"},
+			{"false", "4"},
+			{"false", "5"},
+		} {
+			data := v027DefaultSettings(t)
+			data["RACER_ENABLE_RDMA"] = tc.rdma
+			data["RACER_MAX_THREADS"] = tc.cap
 
-		require.NoError(t, validateDataplaneConfig(data))
-		require.Contains(t, dataplaneConfigWarnings(data, false),
-			"RACER_MAX_THREADS=5 is below the managed minimum 7, including the I/O, crypto, job, Azure token, diagnostics, control plane, and RDMA owner threads (set RACER_ENABLE_RDMA=false to allow 6); the dataplane raises it at startup")
+			require.NoError(t, validateDataplaneConfig(data), "rdma=%s cap=%s", tc.rdma, tc.cap)
+
+			warnings := dataplaneConfigWarnings(data, false)
+
+			floor, reason := "7", "including the I/O, crypto, job, Azure token, diagnostics, control plane, and RDMA owner threads (set RACER_ENABLE_RDMA=false to allow 6)"
+			if tc.rdma == "false" {
+				floor, reason = "6", "including the I/O, crypto, job, Azure token, diagnostics, and control plane threads"
+			}
+
+			require.Contains(t, warnings, "RACER_MAX_THREADS="+tc.cap+" is below the managed minimum "+floor+", "+reason+"; the dataplane raises it at startup")
+		}
 	})
 
 	t.Run("every v0.27.0 setting name", func(t *testing.T) {
