@@ -774,12 +774,16 @@ fn a_minimum_funded_owner_fetches_at_most_once_and_only_with_authority() {
 // ---- Fill: the acquisition as one state machine ----
 
 fn fill(stale_wait: bool) -> Fill {
-    Fill::new(FillConfig {
-        operation: OperationKind::Page,
-        walk_only: false,
-        scope: Instant::now() + Duration::from_secs(60),
-        stale_wait,
-    })
+    Fill::new(
+        FillConfig {
+            operation: OperationKind::Page,
+            walk_only: false,
+            scope: Instant::now() + Duration::from_secs(60),
+            stale_wait,
+        },
+        (),
+        Instant::now(),
+    )
 }
 
 /// Owners 10, 11, 12 under membership `version`, ranked at `rank`.
@@ -806,7 +810,7 @@ const UNAVAILABLE: Event = Event::Reply(Reply::Failed {
 fn script(f: &mut Fill, b: &mut AcquisitionBudget, events: &[Event]) -> String {
     let mut s = String::new();
     for event in events {
-        let (action, e) = f.on(event.clone(), b, Instant::now());
+        let (action, e) = f.step(event.clone(), b, Instant::now());
         write!(s, "{action:?}").unwrap();
         if let Some(outcome) = e.outcome {
             write!(s, " outcome={outcome:?}").unwrap();
@@ -933,7 +937,7 @@ fn fills() {
 #[test]
 #[should_panic(expected = "out of order")]
 fn fill_origin_without_a_request_panics() {
-    fill(true).on(Event::Origin(Ok(())), &mut budget(8), Instant::now());
+    fill(true).step(Event::Origin(Ok(())), &mut budget(8), Instant::now());
 }
 
 /// A delegated rank 0 holds only its origin credit, yet asks every previous owner on its own grant
@@ -991,7 +995,7 @@ fn a_busy_or_silent_rank0_withholds_origin_until_it_is_held_silent() {
             Event::Reply(reply),
             Event::Ranked(Ok(owners(5, Some(1)))),
         ] {
-            let (action, _) = f.on(event, &mut b, Instant::now());
+            let (action, _) = f.step(event, &mut b, Instant::now());
             origin |= matches!(action, Action::Origin { .. });
             if matches!(action, Action::Done(_) | Action::Origin { .. }) {
                 break;
@@ -1084,10 +1088,10 @@ fn origin_walks_report_why_they_had_authority() {
 fn reader_done(replies: &[Event]) -> Action {
     let mut f = fill(true);
     let mut b = budget(64);
-    let mut action = f.on(START, &mut b, Instant::now()).0;
+    let mut action = f.step(START, &mut b, Instant::now()).0;
     action = match action {
         Action::Rank { .. } => {
-            f.on(Event::Ranked(Ok(owners(5, None))), &mut b, Instant::now())
+            f.step(Event::Ranked(Ok(owners(5, None))), &mut b, Instant::now())
                 .0
         }
         other => other,
@@ -1099,7 +1103,7 @@ fn reader_done(replies: &[Event]) -> Action {
             other => panic!("unexpected {other:?}"),
         }
         let reply = replies[i.min(replies.len() - 1)].clone();
-        action = f.on(reply, &mut b, Instant::now()).0;
+        action = f.step(reply, &mut b, Instant::now()).0;
     }
     panic!("fill never finished");
 }

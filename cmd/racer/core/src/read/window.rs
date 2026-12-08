@@ -7,12 +7,12 @@
 //! failure waits in its slot until it reaches the head.
 
 use super::effect::{EffectId, EffectIds, Stale};
-use super::{AcquisitionBudget, DIRECT_AHEAD, Error, PageBudget, SlotKind, direct_fills_into};
+use super::{DIRECT_AHEAD, Error, PageDeadline, SlotKind, direct_fills_into};
 use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 
 /// Restarts of one page's direct fill after `Unavailable`. Each restart gets a fresh page budget
-/// ([`PageBudget::next_page`]), so this bounds those attempts per page. Local pressure
+/// ([`PageDeadline::next_page`]), so this bounds those attempts per page. Local pressure
 /// (`Overloaded`, `FlightFull`) resolves as other reads release memory and flight slots, so it is
 /// retried without this cap, after a [`retry_delay`] backoff, until the read's scope ends.
 pub const PAGE_RETRIES: u8 = 16;
@@ -43,7 +43,7 @@ pub struct WindowConfig {
     pub window_pages: usize,
     /// Fills ciphertext for a host-read sink.
     pub sealed: bool,
-    pub budget: PageBudget,
+    pub deadline: PageDeadline,
 }
 
 /// One page of the window.
@@ -83,7 +83,8 @@ pub enum Effect {
     Fetch {
         id: EffectId,
         page: u64,
-        budget: AcquisitionBudgetSpec,
+        /// The page's deadline; the fill gets [`super::PAGE_ATTEMPTS`] attempts.
+        deadline: Instant,
         sealed: bool,
         /// Restarts of this page's fill so far; the interpreter waits
         /// [`retry_delay`] of it before starting the fill.
@@ -91,30 +92,6 @@ pub enum Effect {
     },
     /// Drop the interpreter's buffer for `handle` (a page that will never be delivered).
     Discard(EffectId),
-}
-
-/// A page budget, as data: build it with [`AcquisitionBudget::new`].
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct AcquisitionBudgetSpec {
-    pub deadline: Instant,
-    pub attempts: u32,
-}
-
-impl AcquisitionBudgetSpec {
-    pub fn build(self) -> AcquisitionBudget {
-        AcquisitionBudget::new(self.deadline, self.attempts)
-    }
-}
-
-impl From<&AcquisitionBudget> for AcquisitionBudgetSpec {
-    /// The spec of an unspent budget, such as a serving read's
-    /// [`super::budget::inherited_budget`].
-    fn from(budget: &AcquisitionBudget) -> Self {
-        Self {
-            deadline: budget.deadline(),
-            attempts: budget.remaining_attempts(),
-        }
-    }
 }
 
 /// How a direct fill ended.
@@ -193,9 +170,9 @@ impl ReadWindow {
         &self.config
     }
 
-    /// Replace the page budget of pages admitted from now on; admitted pages keep theirs.
-    pub fn set_budget(&mut self, budget: PageBudget) {
-        self.config.budget = budget;
+    /// Replace the page deadline of pages admitted from now on; admitted pages keep theirs.
+    pub fn set_deadline(&mut self, deadline: PageDeadline) {
+        self.config.deadline = deadline;
     }
 
     /// Whether the read ended (delivered its range, failed or was canceled).
@@ -307,8 +284,8 @@ impl ReadWindow {
         direct_fills_into(&self.kinds, self.direct_ahead(), &mut plan);
         let mut started = Ok(());
         for &index in &plan {
-            let budget = match self.page_budget(now) {
-                Ok(budget) => budget,
+            let deadline = match self.config.deadline.next_page(now) {
+                Ok(deadline) => deadline,
                 Err(error) => {
                     started = Err(error);
                     break;
@@ -321,18 +298,13 @@ impl ReadWindow {
             out.push(Effect::Fetch {
                 id,
                 page,
-                budget,
+                deadline,
                 sealed: self.config.sealed,
                 retry: self.retries.get(&page).map_or(0, |&(_, all)| all),
             });
         }
         self.plan = plan;
         started
-    }
-
-    fn page_budget(&self, now: Instant) -> Result<AcquisitionBudgetSpec, Error> {
-        let budget = self.config.budget.next_page(now)?;
-        Ok(AcquisitionBudgetSpec::from(&budget))
     }
 
     /// Feed one completion. `scope_live` is false once the read's scope ended: transient failures

@@ -1,5 +1,4 @@
 use super::*;
-use crate::read::PAGE_ATTEMPTS;
 
 struct Harness {
     window: ReadWindow,
@@ -14,7 +13,7 @@ fn config(end: u64, window_pages: usize) -> WindowConfig {
         end,
         window_pages,
         sealed: false,
-        budget: PageBudget::Client {
+        deadline: PageDeadline::Client {
             deadline: Instant::now() + Duration::from_secs(60),
         },
     }
@@ -160,7 +159,8 @@ fn found_pages_deliver_in_order() {
 
 #[test]
 fn misses_fill_every_window_page_directly() {
-    let mut h = Harness::new(config(8, 6));
+    let config = config(8, 6);
+    let mut h = Harness::new(config);
     let effects = h.pump();
     h.miss_all(&effects);
     let effects = h.pump();
@@ -169,11 +169,11 @@ fn misses_fill_every_window_page_directly() {
         (0..6).collect::<Vec<_>>(),
         "the head and every other window page"
     );
-    let budget = effects.iter().find_map(|e| match e {
-        Effect::Fetch { budget, .. } => Some(*budget),
+    let deadline = effects.iter().find_map(|e| match e {
+        Effect::Fetch { deadline, .. } => Some(*deadline),
         _ => None,
     });
-    assert_eq!(budget.map(|b| b.attempts), Some(PAGE_ATTEMPTS));
+    assert_eq!(deadline, config.deadline.next_page(h.now).ok());
     assert!(h.pump().is_empty(), "nothing more to plan");
 }
 
@@ -400,7 +400,7 @@ fn stale_completions_are_refused() {
 #[test]
 fn a_passed_client_deadline_fails_the_read() {
     let mut h = Harness::new(WindowConfig {
-        budget: PageBudget::Client {
+        deadline: PageDeadline::Client {
             deadline: Instant::now(),
         },
         ..config(2, 2)
@@ -417,7 +417,7 @@ fn a_passed_client_deadline_fails_the_read() {
 #[test]
 fn a_planning_failure_terminates_on_next() {
     let mut h = Harness::new(WindowConfig {
-        budget: PageBudget::Client {
+        deadline: PageDeadline::Client {
             deadline: Instant::now(),
         },
         ..config(2, 2)
@@ -452,7 +452,7 @@ fn a_planning_failure_terminates_on_next() {
 #[test]
 fn progressing_pages_get_their_own_deadline() {
     let mut h = Harness::new(WindowConfig {
-        budget: PageBudget::Progressing {
+        deadline: PageDeadline::Progressing {
             timeout: Duration::from_secs(5),
         },
         ..config(1, 1)
@@ -461,7 +461,7 @@ fn progressing_pages_get_their_own_deadline() {
     h.miss_all(&effects);
     let effects = h.pump();
     let deadline = effects.iter().find_map(|e| match e {
-        Effect::Fetch { budget, .. } => Some(budget.deadline),
+        Effect::Fetch { deadline, .. } => Some(*deadline),
         _ => None,
     });
     assert_eq!(deadline, Some(h.now + Duration::from_secs(5)));

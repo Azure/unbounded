@@ -1,6 +1,8 @@
 //! Sans-IO acquisition of one page: [`Fill`] drives one `CandidateWalk`
 //! per membership epoch, and the caller performs each [`Action`].
 
+use super::acquisition::{Authority, Awaiting, Done, Held, Phase};
+use super::effect::EffectId;
 use crate::read::budget::AcquisitionBudget;
 use crate::read::{
     Error, OperationKind, ProbeOutcome, ResponseKind, Result, Source, VisitOrder, classify,
@@ -965,8 +967,8 @@ fn previous_fallback(owner: bool, retried: bool, previous_recent_member: bool) -
     !owner && !retried && previous_recent_member
 }
 
-// [`Fill`]: one read's acquisition as a sans-IO state machine. Production drives it from
-// `src/read/candidates.rs`, the simulator from `sim/src/node/world.rs`.
+// [`Fill`]: one read's acquisition as a sans-IO state machine, driven by the dataplane's
+// candidate policy.
 
 /// Previous owners that are not current members ([`Ranking::Previous`]).
 pub const NOT_MEMBER: u32 = u32::MAX;
@@ -1046,7 +1048,7 @@ pub enum Reply {
     },
 }
 
-/// What the caller learned, for [`Fill::on`].
+/// What the caller learned, for [`Fill::step`].
 #[derive(Clone, Debug)]
 pub enum Event {
     /// The local tiers were checked.
@@ -1123,7 +1125,7 @@ pub enum SilenceNote {
     },
 }
 
-/// Facts from one [`Fill::on`] call for the caller's own state and counters.
+/// Facts from one [`Fill::step`] call for the caller's own state and counters.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Evidence {
     /// How the probe the event answered ended, when it was sent.
@@ -1171,9 +1173,16 @@ enum Walking {
     Remaining(RemainingWalk),
 }
 
-/// Sans-IO state of one read's acquisition ([`Action`], [`Event`]).
-pub struct Fill {
-    config: FillConfig,
+/// One page read's acquisition as a sans-IO machine: the candidate walk, the rankings it refers
+/// to, the memberships a refresh or fallback adopts, the answer awaiting validation, and the
+/// outer origin and publish loop. The caller performs [`Effect`]s and answers each with an
+/// [`Input`] carrying the same [`EffectId`]; at most one effect is outstanding at a time.
+///
+/// Payloads stay with the interpreter: `R` is a ranking (the dataplane's candidate list), `M` a
+/// membership handle and `A` an authenticated peer answer. The acquired page itself is never held
+/// here; the machine only tracks whether the interpreter holds one.
+pub struct Fill<R = (), M = (), A = ()> {
+    pub(super) config: FillConfig,
     ranking: Ranking,
     /// The walked ranking. Public fields are read-only to callers.
     pub version: u64,
@@ -1215,10 +1224,35 @@ pub struct Fill {
     busy: u32,
     other: u32,
     out: Evidence,
+    /// The caller's ranking, until the walk verifies it.
+    pub(super) initial: Option<R>,
+    /// The walked ranking.
+    pub(super) current: Option<Held<R>>,
+    /// The previous membership's ranking a stale fallback walks.
+    pub(super) fallback: Option<Held<R>>,
+    /// The membership a refresh adopted.
+    pub(super) latest_membership: Option<M>,
+    /// Version - 1 while recent and listing this node, after a `Previous` ranking.
+    pub(super) recent_previous: Option<M>,
+    /// Version - 1 a refresh reported for a stale fallback.
+    pub(super) stale_previous: Option<M>,
+    /// The answer awaiting validation.
+    pub(super) answer: Option<A>,
+    /// Destination and send time of the outstanding probe.
+    pub(super) dest: u32,
+    pub(super) sent: Instant,
+    pub(super) phase: Phase,
+    pub(super) authority: Option<Authority>,
+    /// The interpreter holds an acquired page.
+    pub(super) copy: bool,
+    pub(super) pending: Option<(EffectId, Awaiting)>,
+    pub(super) started: bool,
+    pub(super) done: Option<Done>,
 }
 
-impl Fill {
-    pub fn new(config: FillConfig) -> Self {
+impl<R, M, A> Fill<R, M, A> {
+    /// An acquisition starting from the caller's ranking `initial`.
+    pub fn new(config: FillConfig, initial: R, now: Instant) -> Self {
         Self {
             config,
             ranking: Ranking::Current,
@@ -1252,6 +1286,21 @@ impl Fill {
             busy: 0,
             other: 0,
             out: Evidence::default(),
+            initial: Some(initial),
+            current: None,
+            fallback: None,
+            latest_membership: None,
+            recent_previous: None,
+            stale_previous: None,
+            answer: None,
+            dest: 0,
+            sent: now,
+            phase: Phase::Walk,
+            authority: None,
+            copy: false,
+            pending: None,
+            started: false,
+            done: None,
         }
     }
 
@@ -1271,7 +1320,7 @@ impl Fill {
 
     /// Feed one event; returns the next action and what the event showed.
     #[inline]
-    pub fn on(
+    pub(super) fn step(
         &mut self,
         event: Event,
         budget: &mut AcquisitionBudget,
@@ -1332,7 +1381,7 @@ impl Fill {
             Event::Start { local_hit: true } => Ok(Action::Done(Ok(Source::Local))),
             Event::Start { .. } => Ok(self.rank_next(Ranking::Current, None)),
             Event::Ranked(ranked) => match self.ranking {
-                Ranking::Current => self.ranked(ranked?, budget),
+                Ranking::Current => self.on_ranked(ranked?, budget),
                 Ranking::Previous => {
                     if let (Ok(previous), Some(rank)) = (ranked, self.rank) {
                         let targets = handoff_targets(&previous.owners, &self.owners, rank);
@@ -1366,7 +1415,7 @@ impl Fill {
                 Ok(None) => self.complete(Outcome::Copy, budget),
                 Ok(Some(outcome)) => self.complete(Outcome::Probe(outcome), budget),
                 Err(error) => {
-                    self.pending();
+                    self.pending_probe();
                     self.out.outcome = Some(Err(error));
                     Err(error)
                 }
@@ -1411,7 +1460,7 @@ impl Fill {
 
     /// The page is ranked under the membership this read walks: build the
     /// owner's targets, then walk.
-    fn ranked(&mut self, ranked: Ranked, budget: &mut AcquisitionBudget) -> Result<Action> {
+    fn on_ranked(&mut self, ranked: Ranked, budget: &mut AcquisitionBudget) -> Result<Action> {
         if ranked.owners.is_empty() {
             return Err(Error::Unavailable);
         }
@@ -1493,7 +1542,7 @@ impl Fill {
     fn reply(&mut self, reply: Reply, budget: &mut AcquisitionBudget) -> Result<Action> {
         let probe = self.probe.expect("no probe outstanding");
         let page = self.page();
-        let no_refresh = self.pending();
+        let no_refresh = self.pending_probe();
         let remaining = matches!(self.walk, Walking::Remaining(_));
         self.signed = false;
         let outcome = match reply {
@@ -1606,7 +1655,7 @@ impl Fill {
 
     /// Note what the outstanding probe asked; true when a `StaleMembership`
     /// answer must not refresh.
-    fn pending(&mut self) -> bool {
+    fn pending_probe(&mut self) -> bool {
         match &self.walk {
             Walking::Candidates(walk) => {
                 let p = walk.pending.as_ref();
@@ -1641,7 +1690,7 @@ impl Fill {
         outcome: Outcome,
         budget: &mut AcquisitionBudget,
     ) -> Result<Action> {
-        self.pending();
+        self.pending_probe();
         self.out.outcome = Some(Ok(outcome));
         self.walk_complete(outcome, budget)
     }
@@ -1693,7 +1742,7 @@ impl Fill {
         let action = match stale_action(self.retried, self.version, latest) {
             Ok(action) => action,
             Err(error) => {
-                self.pending();
+                self.pending_probe();
                 self.out.outcome = Some(Err(error));
                 return Err(error);
             }
@@ -1735,7 +1784,7 @@ impl Fill {
             // An owner's predecessor is behind.
             self.note(Notes::OWNER_STALE_SKIP);
         }
-        self.pending();
+        self.pending_probe();
         self.out.outcome = Some(Ok(Outcome::StaleDestination));
         let Walking::Candidates(walk) = &mut self.walk else {
             return Ok(Action::Idle);
@@ -1785,7 +1834,7 @@ impl Fill {
             let ranked = ranked.expect("allowed");
             self.stale += 1;
             self.note(Notes::STALE_SKIP | Notes::FALLBACK);
-            self.pending();
+            self.pending_probe();
             self.out.outcome = Some(Ok(Outcome::StaleDestination));
             if let Walking::Candidates(walk) = &mut self.walk {
                 walk.complete(budget, Outcome::StaleDestination)?;
@@ -1795,7 +1844,7 @@ impl Fill {
             self.walk = Walking::None;
             self.retried = true;
             self.continuation = Continuation::default();
-            return self.ranked(ranked, budget);
+            return self.on_ranked(ranked, budget);
         }
         let denied = ranked.is_ok();
         if denied {

@@ -703,29 +703,32 @@ pub fn first_failure(slots: &[SlotKind]) -> Option<usize> {
     slots.iter().position(|slot| *slot == SlotKind::Failed)
 }
 
-/// How each admitted page of a range is budgeted.
+/// How each admitted page of a range gets its deadline. Every page gets [`PAGE_ATTEMPTS`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum PageBudget {
+pub enum PageDeadline {
     /// Client range: every page shares the client's deadline.
     Client { deadline: Instant },
     /// Progress-bounded stream: each page gets `timeout` from its start.
     Progressing { timeout: Duration },
 }
 
-impl PageBudget {
-    /// Budget for the next independently admitted page at `now`.
-    pub fn next_page(&self, now: Instant) -> Result<AcquisitionBudget> {
+impl PageDeadline {
+    /// Deadline of the next independently admitted page at `now`.
+    pub fn next_page(&self, now: Instant) -> Result<Instant> {
         match *self {
-            Self::Progressing { timeout } => {
-                Ok(AcquisitionBudget::new(now + timeout, PAGE_ATTEMPTS))
-            }
+            Self::Progressing { timeout } => Ok(now + timeout),
             Self::Client { deadline } => {
                 if now >= deadline {
                     return Err(Error::DeadlineExceeded);
                 }
-                Ok(AcquisitionBudget::new(deadline, PAGE_ATTEMPTS))
+                Ok(deadline)
             }
         }
+    }
+
+    /// Budget of the next independently admitted page at `now`.
+    pub fn page_budget(&self, now: Instant) -> Result<AcquisitionBudget> {
+        Ok(AcquisitionBudget::new(self.next_page(now)?, PAGE_ATTEMPTS))
     }
 }
 
@@ -761,25 +764,22 @@ mod range_tests {
     #[test]
     fn page_budgets() {
         let now = Instant::now();
-        let budget = PageBudget::Progressing {
+        let budget = PageDeadline::Progressing {
             timeout: Duration::from_secs(3),
         }
-        .next_page(now)
+        .page_budget(now)
         .unwrap();
         assert_eq!(budget.deadline(), now + Duration::from_secs(3));
         assert_eq!(budget.remaining_attempts(), 8);
-        let client = PageBudget::Client { deadline: now };
+        let client = PageDeadline::Client { deadline: now };
         assert!(matches!(
-            client.next_page(now),
+            client.page_budget(now),
             Err(Error::DeadlineExceeded)
         ));
-        let client = PageBudget::Client {
+        let client = PageDeadline::Client {
             deadline: now + Duration::from_secs(1),
         };
-        assert_eq!(
-            client.next_page(now).unwrap().deadline(),
-            now + Duration::from_secs(1)
-        );
+        assert_eq!(client.next_page(now).unwrap(), now + Duration::from_secs(1));
     }
 }
 

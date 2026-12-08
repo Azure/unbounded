@@ -51,8 +51,8 @@ pub struct OriginAuthority {
     local: bool,
 }
 use racer_core::read::acquisition::{
-    Effect as AcqEffectOf, Input as AcqInputOf, Io, PageAcquisition, Phase as AcqPhase, RankAnswer,
-    RankBasis, Report as AcqReport, Terminal,
+    Effect as AcqEffectOf, Input as AcqInputOf, Io, Phase as AcqPhase, RankAnswer, RankBasis,
+    Report as AcqReport, Terminal,
 };
 use racer_core::read::effect::EffectIds;
 use racer_core::read::walk::{
@@ -62,13 +62,14 @@ use racer_core::read::walk::{
 pub use racer_core::read::{ProbeOutcome, ReplicaSelection};
 pub(crate) use racer_core::read::{VisitOrder, replica_score, visit_order};
 
-type Machine = PageAcquisition<Candidates, Arc<crate::topology::Membership>, VerifiedResponse>;
+type Machine =
+    racer_core::read::walk::Fill<Candidates, Arc<crate::topology::Membership>, VerifiedResponse>;
 type AcqEffect = AcqEffectOf<Candidates, Arc<crate::topology::Membership>, VerifiedResponse>;
 pub(crate) type AcqInput =
     AcqInputOf<Candidates, Arc<crate::topology::Membership>, VerifiedResponse>;
 pub(crate) type AcqIo = Io<Candidates, Arc<crate::topology::Membership>, VerifiedResponse>;
 
-/// One read's acquisition: the racer-core [`PageAcquisition`] that decides it,
+/// One read's acquisition: the racer-core acquisition machine (`racer_core::read::walk::Fill`) that decides it,
 /// and what only the dataplane holds while performing its effects.
 pub(crate) struct Acquisition {
     machine: Machine,
@@ -98,7 +99,7 @@ impl Acquisition {
 
     /// Why the walk that last ended at origin had authority.
     pub(crate) fn origin_reason(&self) -> Option<racer_core::read::walk::OriginReason> {
-        self.machine.fill().origin_reason
+        self.machine.origin_reason
     }
 
     /// The ranking the walk probes.
@@ -515,7 +516,7 @@ impl CandidatePolicy {
         };
         Acquisition {
             membership: candidates.membership.version.0,
-            machine: PageAcquisition::new(config, candidates, self.ctx.now()),
+            machine: Machine::new(config, candidates, self.ctx.now()),
             ids: EffectIds::new(),
             out: Default::default(),
             acquire: false,
@@ -879,7 +880,7 @@ impl CandidatePolicy {
         budget: &AcquisitionBudget,
     ) -> Error {
         let phase = a.machine.phase();
-        if phase == AcqPhase::Walk && a.machine.fill().funding {
+        if phase == AcqPhase::Walk && a.machine.funding {
             a.trail.site = CandidateSite::Funding;
         }
         if notes & (Notes::EXHAUSTED | Notes::EXHAUSTED_FUNDING) != 0
@@ -909,7 +910,7 @@ impl CandidatePolicy {
                 error,
                 std::mem::take(&mut a.trail),
             ),
-            AcqPhase::Remaining => match (a.machine.fill().remaining_end, &a.authority) {
+            AcqPhase::Remaining => match (a.machine.remaining_end, &a.authority) {
                 (Some(RemainingEnd::None), Some(authority)) => {
                     // Record the miss diagnostic; the walk classifies it.
                     self.final_origin_miss(authority, operation, scope, budget);
@@ -942,7 +943,7 @@ impl CandidatePolicy {
         operation: &PeerOperation,
     ) -> &'a OriginAuthority {
         let (object, page) = operation_identity(operation);
-        if a.machine.fill().funding {
+        if a.machine.funding {
             a.trail.site = CandidateSite::Funding;
         }
         let current = a.machine.current().expect("ranked");
@@ -952,7 +953,7 @@ impl CandidatePolicy {
             node: self.node.clone(),
             object: object.clone(),
             page,
-            predecessor_evidence: a.machine.fill().evidence.to_vec(),
+            predecessor_evidence: a.machine.evidence.to_vec(),
             rank,
             local: false,
         })

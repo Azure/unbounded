@@ -51,8 +51,8 @@ re-exports.
 | `route` | Direct-route rules shared by app and wire (`validate`, `decide_hop`), failure tables, exchange outcomes, and response validity rules |
 | `read` | Errors, worker map, peer responses, metadata refresh, serve and persist policy, range slots, candidate order and response classes |
 | `read::budget` | `AcquisitionBudget` and hot page shedding (`shed_hot_page`) |
-| `read::walk` | `Fill`: one read's acquisition as a sans-IO state machine (owner targets, the candidate walk, stale membership refresh, fallback and waits, origin, the post-412 walk, publication), driven by both the dataplane and racer-dst |
-| `read::acquisition` | `PageAcquisition`: the walk plus the rankings, memberships and answers the dataplane keeps beside it, as effects (`Effect::Io`, `Report`, `Done`) and inputs |
+| `read::walk` | `Fill`: one read's acquisition as a sans-IO state machine (owner targets, the candidate walk, stale membership refresh, fallback and waits, origin, the post-412 walk, publication) with the rankings, memberships and answers it refers to |
+| `read::acquisition` | The effects (`Effect::Io`, `Report`, `Done`) and inputs of `Fill`, and how each walk step becomes effects |
 | `read::effect` | `EffectId`s that pair each machine effect with its answer |
 | `read::errors` | The retry/terminal table over the closed `Error` enum |
 | `read::window` | `ReadWindow`: one range read's window of pages (probes, fills) |
@@ -62,8 +62,7 @@ re-exports.
 ### Production callers
 
 - The dataplane (`cmd/racer/src`) calls `racer_core` directly. Page fills drive
-  `racer_core::read::acquisition::PageAcquisition`, which wraps `racer_core::read::walk::Fill`
-  (built by `CandidatePolicy::acquisition` in `src/read/candidates.rs`, driven from `acquire_once`
+  `racer_core::read::walk::Fill` (built by `CandidatePolicy::acquisition` in `src/read/candidates.rs`, driven from `acquire_once`
   in `src/read/fill.rs`). Range reads use `racer_core::read::window::ReadWindow`
   (`src/read/range_stream.rs`), and metadata refreshes use `racer_core::read::cohort`
   (`src/read/metadata.rs`). The memory cache uses `racer_core::cache` with `ByCache` grouping

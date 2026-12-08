@@ -45,7 +45,7 @@ use racer_core::read::effect::{EffectId, EffectIds};
 use racer_core::read::window as win;
 #[cfg(test)]
 use racer_core::read::window::PAGE_RETRIES;
-use racer_core::read::{self, PageBudget};
+use racer_core::read::{self, PageDeadline};
 
 // Invalid credit transitions are client request errors, not configuration errors.
 fn window_error(error: flow_control::Error) -> Error {
@@ -57,8 +57,8 @@ fn window_error(error: flow_control::Error) -> Error {
 
 #[cfg(test)]
 pub(crate) fn client_page_budget_for_test(deadline: Instant) -> AcquisitionBudget {
-    PageBudget::Client { deadline }
-        .next_page(racer_io::Clock::host().now())
+    PageDeadline::Client { deadline }
+        .page_budget(racer_io::Clock::host().now())
         .unwrap()
 }
 
@@ -149,7 +149,7 @@ pub struct RangeStream {
 
     window_pages: usize,
 
-    budget: PageBudget,
+    page_deadline: PageDeadline,
 
     /// The window machine, built on first use from the settings above.
     window: Option<win::ReadWindow>,
@@ -214,7 +214,7 @@ impl RangeStreams {
         membership: Arc<crate::topology::Membership>,
         scope: RequestScope,
     ) -> Result<RangeStream> {
-        let budget = PageBudget::Client {
+        let page_deadline = PageDeadline::Client {
             deadline: scope.deadline.0,
         };
         scope.check()?;
@@ -240,7 +240,7 @@ impl RangeStreams {
             directory: self.directory.clone(),
             delivery: self.delivery.clone(),
             window_pages: self.window_pages,
-            budget,
+            page_deadline,
             window: None,
             ids: EffectIds::new(),
             io: Vec::new(),
@@ -303,7 +303,7 @@ impl RangeStream {
             end: self.range.last_page().0 + 1,
             window_pages: self.window_pages,
             sealed: self.sealed.is_some(),
-            budget: self.budget,
+            deadline: self.page_deadline,
         };
         self.window
             .get_or_insert_with(|| win::ReadWindow::new(config))
@@ -405,10 +405,16 @@ impl RangeStream {
                 win::Effect::Fetch {
                     id,
                     page,
-                    budget,
+                    deadline,
                     sealed: _,
                     retry,
-                } => self.start_fetch(id, PageNumber(page), budget.build(), retry, scope),
+                } => self.start_fetch(
+                    id,
+                    PageNumber(page),
+                    AcquisitionBudget::new(deadline, read::PAGE_ATTEMPTS),
+                    retry,
+                    scope,
+                ),
                 win::Effect::Discard(handle) => {
                     self.pages.remove(&handle);
                 }
@@ -622,16 +628,16 @@ impl RangeStream {
     /// acquiring the first slice. Already admitted pages retain their original deadlines
     /// and retry budgets; only newly admitted, distinct pages get child scopes.
     pub(crate) fn enable_progress(&mut self, timeout: Duration) {
-        if matches!(self.budget, PageBudget::Client { .. }) {
-            self.budget = PageBudget::Progressing { timeout };
+        if matches!(self.page_deadline, PageDeadline::Client { .. }) {
+            self.page_deadline = PageDeadline::Progressing { timeout };
             if let Some(window) = self.window.as_mut() {
-                window.set_budget(self.budget);
+                window.set_deadline(self.page_deadline);
             }
         }
     }
     fn operation_scope(&self) -> RequestScope {
         let mut scope = self.scope.clone();
-        if let PageBudget::Progressing { timeout } = self.budget {
+        if let PageDeadline::Progressing { timeout } = self.page_deadline {
             scope.deadline.0 = scope.clock().now() + timeout;
         }
         scope
@@ -1394,12 +1400,12 @@ pub(super) mod tests {
     #[test]
     fn client_page_progress_outlives_attempt_totals_without_refilling_retries() {
         let deadline = Instant::now() + std::time::Duration::from_secs(60);
-        let budget = PageBudget::Client { deadline };
+        let budget = PageDeadline::Client { deadline };
         // A remote page transfers acquisition credits to its destination. The
         // spend cannot accumulate into a range-length limit, and unused credits
         // cannot grow later pages.
         for _ in 0..100 {
-            let mut page = budget.next_page(racer_io::Clock::host().now()).unwrap();
+            let mut page = budget.page_budget(racer_io::Clock::host().now()).unwrap();
             assert_eq!(page.remaining_attempts(), 8);
             assert_eq!(page.begin_attempt(Instant::now(), deadline), Ok(deadline));
             let mut remote = page.partition(4).unwrap();
@@ -1411,7 +1417,7 @@ pub(super) mod tests {
                 Err(racer_core::read::Error::Unavailable)
             );
         }
-        let mut page = budget.next_page(racer_io::Clock::host().now()).unwrap();
+        let mut page = budget.page_budget(racer_io::Clock::host().now()).unwrap();
         for _ in 0..8 {
             page.begin_attempt(Instant::now(), deadline).unwrap();
         }
@@ -1423,11 +1429,11 @@ pub(super) mod tests {
             page.begin_attempt(deadline, deadline),
             Err(racer_core::read::Error::DeadlineExceeded)
         );
-        let expired = PageBudget::Client {
+        let expired = PageDeadline::Client {
             deadline: Instant::now(),
         };
         assert!(matches!(
-            expired.next_page(racer_io::Clock::host().now()),
+            expired.page_budget(racer_io::Clock::host().now()),
             Err(racer_core::read::Error::DeadlineExceeded)
         ));
     }
@@ -1455,8 +1461,8 @@ pub(super) mod tests {
             // A full pending window must prevent admission of page two onward.
             for _ in 0..2 {
                 let mut budget = stream
-                    .budget
-                    .next_page(racer_io::Clock::host().now())
+                    .page_deadline
+                    .page_budget(racer_io::Clock::host().now())
                     .unwrap();
                 let attempts = attempts.clone();
                 let gate = gate.clone();
@@ -1541,7 +1547,7 @@ pub(super) mod tests {
     fn stream_with_budget(
         f: &Fixture,
         metadata: &ObjectMetadata,
-        budget: PageBudget,
+        budget: PageDeadline,
     ) -> RangeStream {
         let scope =
             RequestScope::host(RequestId([5; 16]), Instant::now() + Duration::from_secs(60))
@@ -1552,7 +1558,7 @@ pub(super) mod tests {
             scope,
         );
         stream.configure_subscription(2, 2 * PAGE_BYTES).unwrap();
-        stream.budget = budget;
+        stream.page_deadline = budget;
         stream
     }
     /// Sealed fills retry `Overloaded` and `Unavailable` like plaintext fills instead of
@@ -1562,7 +1568,7 @@ pub(super) mod tests {
         let env = racer_io::Env::host();
         let f = Fixture::new(&env, crate::test_support::cluster::config(false).limits, 2);
         let deadline = Instant::now() + Duration::from_secs(60);
-        let mut stream = stream_with_budget(&f, &metadata(), PageBudget::Client { deadline });
+        let mut stream = stream_with_budget(&f, &metadata(), PageDeadline::Client { deadline });
         let mut cx = Context::from_waker(futures::task::noop_waker_ref());
         let failing =
             |error| -> TestSlot { TestSlot::FetchingSealed(Box::pin(async move { Err(error) })) };
@@ -1586,7 +1592,7 @@ pub(super) mod tests {
         stream.poll_slots(&mut cx);
         assert_eq!(stream.slot(0), win::Slot::Failed(read::Error::Unavailable));
         // A non-transient failure is not retried.
-        let mut stream = stream_with_budget(&f, &metadata(), PageBudget::Client { deadline });
+        let mut stream = stream_with_budget(&f, &metadata(), PageDeadline::Client { deadline });
         stream.inject(failing(Error::OriginForbidden));
         stream.poll_slots(&mut cx);
         assert_eq!(
@@ -1599,7 +1605,7 @@ pub(super) mod tests {
         let env = racer_io::Env::host();
         let f = Fixture::new(&env, crate::test_support::cluster::config(false).limits, 2);
         let deadline = Instant::now() + Duration::from_secs(60);
-        let mut stream = stream_with_budget(&f, &metadata(), PageBudget::Client { deadline });
+        let mut stream = stream_with_budget(&f, &metadata(), PageDeadline::Client { deadline });
         let mut cx = Context::from_waker(futures::task::noop_waker_ref());
         let failing =
             |error| -> TestSlot { TestSlot::Fetching(Box::pin(async move { Err(error) })) };
@@ -1716,7 +1722,7 @@ pub(super) mod tests {
         let env = racer_io::Env::host();
         let f = Fixture::new(&env, crate::test_support::cluster::config(false).limits, 2);
         let deadline = Instant::now() + Duration::from_secs(60);
-        let mut stream = stream_with_budget(&f, &metadata(), PageBudget::Client { deadline });
+        let mut stream = stream_with_budget(&f, &metadata(), PageDeadline::Client { deadline });
         let mut cx = Context::from_waker(futures::task::noop_waker_ref());
         stream.inject(TestSlot::Fetching(Box::pin(async move {
             Err(Error::CorruptRecord)
@@ -1741,7 +1747,7 @@ pub(super) mod tests {
         let deadline = Instant::now() + Duration::from_secs(60);
         let mut metadata = metadata();
         metadata.length = 3;
-        let mut stream = stream_with_budget(&f, &metadata, PageBudget::Client { deadline });
+        let mut stream = stream_with_budget(&f, &metadata, PageDeadline::Client { deadline });
         let dropped = Rc::new(std::cell::Cell::new(false));
         let guard = Dropped(dropped.clone());
         stream.inject(TestSlot::Fetching(Box::pin(async move {
@@ -1759,7 +1765,7 @@ pub(super) mod tests {
         let env = racer_io::Env::host();
         let f = Fixture::new(&env, crate::test_support::cluster::config(false).limits, 2);
         let deadline = Instant::now() + Duration::from_secs(60);
-        let mut stream = stream_with_budget(&f, &metadata(), PageBudget::Client { deadline });
+        let mut stream = stream_with_budget(&f, &metadata(), PageDeadline::Client { deadline });
         // The head probe misses only after the later page has already failed.
         let gate = Rc::new(std::cell::Cell::new(false));
         let opened = gated(gate.clone());
@@ -1812,7 +1818,7 @@ pub(super) mod tests {
         let f = Fixture::new(&env, crate::test_support::cluster::config(false).limits, 2);
         let metadata = metadata();
         let deadline = Instant::now() + Duration::from_secs(60);
-        let mut stream = stream_with_budget(&f, &metadata, PageBudget::Client { deadline });
+        let mut stream = stream_with_budget(&f, &metadata, PageDeadline::Client { deadline });
         let gate = Rc::new(std::cell::Cell::new(false));
         let opened = gated(gate.clone());
         let head = page_result(&f.admission, &metadata, 0);
@@ -2150,9 +2156,9 @@ pub(super) mod tests {
         let sim_ctx = sim_env.clone();
         let timeout = Duration::from_millis(30);
         let old_deadline = sim_ctx.clock.now() + timeout;
-        let budget = PageBudget::Progressing { timeout };
+        let budget = PageDeadline::Progressing { timeout };
         for _ in 0..12 {
-            let mut page = budget.next_page(sim_ctx.clock.clone().now()).unwrap();
+            let mut page = budget.page_budget(sim_ctx.clock.clone().now()).unwrap();
             let deadline = page.deadline();
             assert_eq!(deadline, sim_ctx.clock.now() + timeout);
             for _ in 0..8 {
@@ -2166,7 +2172,7 @@ pub(super) mod tests {
             assert_eq!(page.deadline(), deadline);
         }
         assert!(sim_ctx.clock.now() > old_deadline);
-        let mut stalled = budget.next_page(sim_ctx.clock.clone().now()).unwrap();
+        let mut stalled = budget.page_budget(sim_ctx.clock.clone().now()).unwrap();
         clock.advance(timeout);
         assert_eq!(
             stalled.begin_attempt(sim_ctx.clock.now(), stalled.deadline()),

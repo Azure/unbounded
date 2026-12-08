@@ -1,8 +1,9 @@
 use super::*;
+use crate::read::walk::FillConfig;
 use crate::read::{OperationKind, ResponseKind};
 use std::time::Duration;
 
-type Acq = PageAcquisition<&'static str, u64, &'static str>;
+type Acq = Fill<&'static str, u64, &'static str>;
 type Fx = Effect<&'static str, u64, &'static str>;
 type In = Input<&'static str, u64, &'static str>;
 
@@ -27,7 +28,7 @@ impl Harness {
             stale_wait,
         };
         Self {
-            acq: PageAcquisition::new(config, "initial", now),
+            acq: Fill::new(config, "initial", now),
             budget: AcquisitionBudget::new(now + Duration::from_secs(30), attempts),
             ids: EffectIds::new(),
             now,
@@ -369,7 +370,7 @@ fn origin_without_attempts_fails_before_fetching() {
 #[test]
 fn a_walk_only_origin_leaves_the_attempt_to_its_caller() {
     let mut h = Harness::with(true, 0);
-    h.acq = PageAcquisition::new(
+    h.acq = Fill::new(
         FillConfig {
             operation: OperationKind::Page,
             walk_only: true,
