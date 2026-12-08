@@ -9,11 +9,9 @@ pkg/racersdk/prefetch.go and pkg/racersdk/internal/wire/prefetch.go.
 from __future__ import annotations
 
 import json
-import math
 import re
 import threading
 from dataclasses import dataclass, field, replace
-from datetime import timedelta
 from typing import TYPE_CHECKING, Any, Sequence
 from urllib.parse import urlencode
 
@@ -144,12 +142,6 @@ class PrefetchBytes:
 
 
 @dataclass(frozen=True)
-class PrefetchCoverage:
-    resident_bytes: int = 0
-    observed_at_ms: int = 0
-
-
-@dataclass(frozen=True)
 class PrefetchRefStatus:
     index: int
     key: str
@@ -181,9 +173,7 @@ class PrefetchStatus:
     refs_failed: int = 0
     refs_pending: int = 0
     bytes: PrefetchBytes = field(default_factory=PrefetchBytes)
-    coverage: PrefetchCoverage | None = None
     refs: tuple[PrefetchRefStatus, ...] | None = None
-    next_cursor: str | None = None
     created: bool = False
 
 
@@ -200,43 +190,18 @@ def decode_status(data: Any, created: bool = False) -> PrefetchStatus:
         raise ValueError("bad status")
     fields = {k: v for k, v in data.items() if k in PrefetchStatus.__dataclass_fields__}
     fields["bytes"] = _pick(PrefetchBytes, data.get("bytes") or {})
-    if data.get("coverage") is not None:
-        fields["coverage"] = _pick(PrefetchCoverage, data["coverage"])
     if data.get("refs") is not None:
         fields["refs"] = tuple(_pick(PrefetchRefStatus, r) for r in data["refs"])
     fields["created"] = created
     return PrefetchStatus(**fields)
 
 
-def format_wait(wait: float | timedelta) -> str:
-    """Whole seconds as "<n>s", otherwise milliseconds rounded up as "<n>ms"."""
-    seconds = wait.total_seconds() if isinstance(wait, timedelta) else float(wait)
-    if seconds < 0 or math.isnan(seconds) or math.isinf(seconds):
-        raise RacerError("invalid wait")
-    if seconds == int(seconds):
-        return f"{int(seconds)}s"
-    return f"{math.ceil(seconds * 1000)}ms"
-
-
-def status_query(wait=None, coverage: bool = False, refs: str | None = None, cursor: str | None = None) -> str:
-    params = []
-    if wait is not None and format_wait(wait) != "0s":
-        params.append(("wait", format_wait(wait)))
-    if coverage:
-        params.append(("coverage", "1"))
-    if refs is not None:
-        if refs not in ("failed", "all"):
-            raise RacerError("refs must be None, 'failed', or 'all'")
-        params.append(("refs", refs))
-    if cursor:
-        params.append(("cursor", cursor))
-    return urlencode(params)
-
-
-def wait_seconds(wait) -> float:
-    if wait is None:
-        return 0.0
-    return wait.total_seconds() if isinstance(wait, timedelta) else float(wait)
+def status_query(refs: str | None = None) -> str:
+    if refs is None:
+        return ""
+    if refs not in ("failed", "all"):
+        raise RacerError("refs must be None, 'failed', or 'all'")
+    return urlencode([("refs", refs)])
 
 
 def split_prefetch(

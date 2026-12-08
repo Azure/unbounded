@@ -26,7 +26,6 @@ from .errors import (
 from ._wire import PAGE_SIZE
 from .prefetch import (
     PrefetchBytes,
-    PrefetchCoverage,
     PrefetchRef,
     PrefetchRefStatus,
     PrefetchSpec,
@@ -48,7 +47,6 @@ __all__ = [
     "Metadata",
     "NotFound",
     "PrefetchBytes",
-    "PrefetchCoverage",
     "PrefetchError",
     "PrefetchRef",
     "PrefetchRefStatus",

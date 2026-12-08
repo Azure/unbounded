@@ -19,7 +19,6 @@ import socket
 import threading
 import time
 from dataclasses import dataclass
-from datetime import timedelta
 from typing import Callable, Optional
 
 from . import _wire as wire
@@ -410,26 +409,17 @@ class Client:
         status, data = self._json_call("PUT", f"{_prefetch.PREFETCH_PATH}/{prefetch_id}", headers, body)
         return self._decode_status(data, status == 201)
 
-    def prefetch_status(
-        self,
-        prefetch_id: str,
-        wait: float | timedelta | None = None,
-        coverage: bool = False,
-        refs: str | None = None,
-        cursor: str | None = None,
-    ) -> PrefetchStatus:
+    def prefetch_status(self, prefetch_id: str, refs: str | None = None) -> PrefetchStatus:
         """Return a ticket's status.
 
-        wait (seconds or timedelta) blocks until the ticket settles or the
-        wait ends. coverage probes resident bytes. refs is None, "failed",
-        or "all"; continue paging with cursor=status.next_cursor.
+        refs is None, "failed", or "all" and selects per-ref outcomes.
         """
         _prefetch.validate_id(prefetch_id)
         target = f"{_prefetch.PREFETCH_PATH}/{prefetch_id}"
-        query = _prefetch.status_query(wait, coverage, refs, cursor)
+        query = _prefetch.status_query(refs)
         if query:
             target += "?" + query
-        _, data = self._json_call("GET", target, "", None, _prefetch.wait_seconds(wait))
+        _, data = self._json_call("GET", target, "", None)
         return self._decode_status(data)
 
     def cancel_prefetch(self, prefetch_id: str) -> PrefetchStatus:
@@ -452,12 +442,12 @@ class Client:
         except (TypeError, ValueError) as exc:
             raise ProtocolError("bad prefetch status") from exc
 
-    def _json_call(self, method: str, target: str, headers: str, body: bytes | None, wait: float = 0.0):
+    def _json_call(self, method: str, target: str, headers: str, body: bytes | None):
         head = f"{method} {target} HTTP/1.1\r\nHost: racer\r\n" + headers
         if body is not None:
             head += f"Content-Length: {len(body)}\r\n"
         raw = self._head_bytes(head + "\r\n") + (body or b"")
-        conn = _Conn(self.socket_path, None if self.timeout is None else self.timeout + wait)
+        conn = _Conn(self.socket_path, self.timeout)
         try:
             try:
                 conn.send_head(raw)
