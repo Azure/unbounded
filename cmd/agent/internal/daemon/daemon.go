@@ -80,6 +80,8 @@ type kubeClientFunc func(cfg *rest.Config, opts client.Options) (client.WithWatc
 // runOptions configures daemon runtime behavior.
 type runOptions struct {
 	installation *installstate.Store
+	NodeFacts    daemon.NodeFactsOptions
+
 	// DaemonCredentialDir stores the daemon-controller client certificate and key.
 	// When empty, the default path under the agent config directory is used.
 	DaemonCredentialDir string
@@ -124,19 +126,29 @@ func (o *runOptions) validate() error {
 	return nil
 }
 
-// Run is the main daemon entry point. It discovers the active node, builds a
-// Kubernetes client, registers the Machine CR if needed, and blocks until the
-// context is canceled. modes is the operator, and backends the backend, of
-// every isolation mode this agent can operate, from the agent's mode
-// composition table.
-func Run(ctx context.Context, log *slog.Logger, modes ModeOperators, backends ModeBackends) error {
+// RunOptions configures the daemon's isolation modes and Node facts reporting.
+type RunOptions struct {
+	// Modes dispatches lifecycle operations for the active worker's isolation mode.
+	Modes ModeOperators
+	// Backends supplies the isolation runtimes used for host-local operations.
+	Backends ModeBackends
+	// NodeFacts supplies the running binary's identity and reporting cadence.
+	NodeFacts daemon.NodeFactsOptions
+}
+
+// Run discovers the active node, builds a Kubernetes client, registers the
+// Machine CR if needed, and blocks until the context is canceled.
+func Run(ctx context.Context, log *slog.Logger, opts RunOptions) error {
 	// After an AgentUpgrade from a release that predates the host root, this is
 	// the first time the new agent runs on the host.
 	if err := MigrateHostRoot(log); err != nil {
 		return err
 	}
 
-	return run(ctx, log, runOptions{NodeOperator: newDispatchOperator(newHostOperator(backends), modes)})
+	return run(ctx, log, runOptions{
+		NodeOperator: newDispatchOperator(newHostOperator(opts.Backends), opts.Modes),
+		NodeFacts:    opts.NodeFacts,
+	})
 }
 
 // run is the inner loop. Tests can override external dependencies through opts.
@@ -232,7 +244,12 @@ func run(ctx context.Context, log *slog.Logger, opts runOptions) error {
 		return ErrRestartRequested
 	}
 
-	return runController(ctx, log, controllerCfg, active.Config.MachineName, active.Config.NodeName, runOpts.NodeOperator, runOpts.installation, handoff, machineRefSelectable)
+	return runController(
+		ctx, log, controllerCfg,
+		active.Config.MachineName, active.Config.NodeName,
+		runOpts.NodeOperator, runOpts.installation, handoff,
+		machineRefSelectable, runOpts.NodeFacts,
+	)
 }
 
 // discoverAndMigrate finds the active node under installation ownership and

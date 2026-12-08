@@ -130,6 +130,7 @@ func runController(
 	installation *installstate.Store,
 	handoff *handoffState,
 	machineRefSelectable bool,
+	nodeFacts daemon.NodeFactsOptions,
 ) error {
 	mgr, err := ctrl.NewManager(restCfg, manager.Options{
 		Scheme: newScheme(),
@@ -192,6 +193,10 @@ func runController(
 		repaveReconciler,
 	); err != nil {
 		return fmt.Errorf("setup daemon controller: %w", err)
+	}
+
+	if err := daemon.SetupNodeFacts(mgr, log, nodeName, nodeFacts); err != nil {
+		return fmt.Errorf("setup Node facts: %w", err)
 	}
 
 	err = mgr.Start(mgrCtx)

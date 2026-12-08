@@ -8,15 +8,19 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"time"
 
 	"github.com/spf13/cobra"
 	"golang.org/x/sys/unix"
 
 	"github.com/Azure/unbounded/cmd/agent/internal/daemon"
+	"github.com/Azure/unbounded/internal/version"
+	agentdaemon "github.com/Azure/unbounded/pkg/agent/daemon"
 	"github.com/Azure/unbounded/pkg/agent/goalstates"
 )
 
 func newCmdDaemon(cmdCtx *CommandContext) *cobra.Command {
+	nodeFacts := agentdaemon.NodeFactsOptions{AgentVersion: version.AgentVersion()}
 	cmd := &cobra.Command{
 		Use:   "daemon",
 		Short: "Long-running daemon for node lifecycle management",
@@ -43,7 +47,11 @@ func newCmdDaemon(cmdCtx *CommandContext) *cobra.Command {
 				return err
 			}
 
-			err = daemon.Run(ctx, cmdCtx.Logger, modes, backends)
+			err = daemon.Run(ctx, cmdCtx.Logger, daemon.RunOptions{
+				Modes:     modes,
+				Backends:  backends,
+				NodeFacts: nodeFacts,
+			})
 
 			restart := inPlaceRestart{
 				currentPath: daemonCurrentPath,
@@ -55,6 +63,7 @@ func newCmdDaemon(cmdCtx *CommandContext) *cobra.Command {
 			return quietWhenDeferred(cmd, restart.after(cmdCtx.Logger, err))
 		},
 	}
+	cmd.Flags().DurationVar(&nodeFacts.ReportInterval, "node-facts-report-interval", time.Minute, "Interval between Node host facts checks (0 disables reporting)")
 
 	return cmd
 }
