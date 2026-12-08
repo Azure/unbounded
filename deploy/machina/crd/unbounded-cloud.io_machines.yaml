@@ -849,6 +849,13 @@ spec:
                       redfish:
                         description: Redfish configures optional Redfish BMC access.
                         properties:
+                          certFingerprint:
+                            description: |-
+                              CertFingerprint is the trusted SHA-256 fingerprint of the Redfish
+                              endpoint's TLS certificate, formatted as lowercase hex bytes separated
+                              by colons. Metalman refuses to connect until an administrator sets it.
+                            pattern: ^([0-9a-f]{2}:){31}[0-9a-f]{2}$
+                            type: string
                           deviceID:
                             default: "1"
                             description: |-
@@ -1480,6 +1487,13 @@ spec:
                   redfish:
                     description: Redfish configures optional Redfish BMC access.
                     properties:
+                      certFingerprint:
+                        description: |-
+                          CertFingerprint is the trusted SHA-256 fingerprint of the Redfish
+                          endpoint's TLS certificate, formatted as lowercase hex bytes separated
+                          by colons. Metalman refuses to connect until an administrator sets it.
+                        pattern: ^([0-9a-f]{2}:){31}[0-9a-f]{2}$
+                        type: string
                       deviceID:
                         default: "1"
                         description: |-
@@ -1836,8 +1850,21 @@ spec:
                 properties:
                   certFingerprint:
                     description: |-
-                      CertFingerprint is the TLS certificate fingerprint for the
-                      Redfish endpoint, pinned on first connection.
+                      CertFingerprint is the legacy trust-on-first-use pin. Metalman copies
+                      it to spec.host.netboot.redfish.certFingerprint, then clears it.
+
+                      Legacy: use spec.host.netboot.redfish.certFingerprint.
+                    type: string
+                  observedAt:
+                    description: ObservedAt is when ObservedCertFingerprint was last
+                      observed.
+                    format: date-time
+                    type: string
+                  observedCertFingerprint:
+                    description: |-
+                      ObservedCertFingerprint is the certificate fingerprint metalman most
+                      recently observed. It is informational until an administrator copies
+                      it to spec.host.netboot.redfish.certFingerprint.
                     type: string
                 type: object
               ssh:

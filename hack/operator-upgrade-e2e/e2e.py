@@ -37,8 +37,8 @@ Site CRD is Established and owned by the unbounded-operator field manager.
 
 Scope: net + machina run for real in kind. Storage (RDMA) and metalman (PXE)
 cannot run in vanilla kind, so they are intentionally NOT installed in the old
-cluster (their reaping is covered by the in-process simulation test in
-`e2e/operator` and by unit tests).
+cluster (their reaping is covered by the operator's in-process e2e test and by
+unit tests).
 
 This script is designed to be run standalone from a dev machine AND consumed by
 CI (`.github/workflows/operator-upgrade-e2e.yaml`) as a single thin step. CI

@@ -36,10 +36,10 @@ This section says what each top-level directory is for. Look in the directory to
 ### Components
 
 A component is one directory under `cmd/`, such as `cmd/machina` or `cmd/racer`. It can hold Go, Rust or both. The
-network binaries (`cmd/unbounded-net-*`, `cmd/unbounded-ipam`, `cmd/unping`, `cmd/unroute`) count as one component.
+network binaries live together in `cmd/net`.
 
-Some component code still lives in `internal/` and `pkg/`. For example, `internal/net` belongs to the net component.
-#1175 moves it into `cmd/`.
+Some component code still lives in `pkg/`. For example, `pkg/agent` belongs to `cmd/agent`, and stays in `pkg/` because
+AKSFlexNode imports it.
 
 ## Go
 
@@ -71,6 +71,9 @@ Keep component code private by default. To share code, follow
   deliberate, it needs an exclusion in `.golangci.yaml` or the next `make fmt` will silently undo it.
   Exceptions are external contracts only, such as the GitHub Actions `cancelled()` expression and the
   `LICENCE` filename patterns in `hack/cmd/notice` that match upstream third-party files.
+- In comments and docs, say what code does, not where it lives. Don't cite file paths; they go stale when code moves.
+  Name another package's type or function only when the reader must act on it, such as adding a field or registering
+  a component. This covers committed text. When reporting findings, still cite `file:line`.
 
 ## Testing Standards
 

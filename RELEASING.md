@@ -563,7 +563,7 @@ compiled into the operator binary. So `machina`, `gantry`, `metalman`
 and the two `unbounded-net-*` images are all
 deployed at the release tag. There is no per-component versioning, and a
 component's image must be built by the release pipeline or its workload will not
-start. `internal/operator/imagecoverage_test.go` enforces that.
+start. The operator's image coverage tests enforce that.
 
 ## How trains work
 

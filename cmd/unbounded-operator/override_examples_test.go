@@ -21,13 +21,13 @@ import (
 
 	unboundedv1alpha3 "github.com/Azure/unbounded/api/machina/v1alpha3"
 	"github.com/Azure/unbounded/cmd/metalman/metalmantest"
+	"github.com/Azure/unbounded/cmd/unbounded-operator/internal/component"
+	"github.com/Azure/unbounded/cmd/unbounded-operator/internal/components/metalman"
+	"github.com/Azure/unbounded/cmd/unbounded-operator/override"
 	gantrymanifests "github.com/Azure/unbounded/deploy/gantry"
 	machinamanifests "github.com/Azure/unbounded/deploy/machina"
 	netmanifests "github.com/Azure/unbounded/deploy/net"
 	tokenrefreshermanifests "github.com/Azure/unbounded/deploy/token-refresher"
-	"github.com/Azure/unbounded/internal/operator/component"
-	"github.com/Azure/unbounded/internal/operator/components/metalman"
-	"github.com/Azure/unbounded/internal/operator/override"
 )
 
 // componentManifests maps a component name to the manifest set it renders from.

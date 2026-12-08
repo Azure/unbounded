@@ -46,7 +46,7 @@ RELCTL_BIN=bin/relctl
 RELCTL_CMD=./hack/cmd/relctl
 
 AGENT_ARTIFACTS_BUILDER_BIN=bin/agent-artifacts-builder
-AGENT_ARTIFACTS_BUILDER_CMD=./hack/cmd/agent-artifacts-builder
+AGENT_ARTIFACTS_BUILDER_CMD=./cmd/agent-artifacts-builder
 
 INVENTORY_AGENT_BIN=bin/inventory-agent
 INVENTORY_AGENT_CMD=./cmd/inventory/inventory-agent
@@ -140,22 +140,22 @@ KUBECTL_UNBOUNDED_CMD=./cmd/kubectl-unbounded
 
 # Net binaries
 NET_CONTROLLER_BIN=bin/unbounded-net-controller
-NET_CONTROLLER_CMD=./cmd/unbounded-net-controller
+NET_CONTROLLER_CMD=./cmd/net/unbounded-net-controller
 
 NET_NODE_BIN=bin/unbounded-net-node
-NET_NODE_CMD=./cmd/unbounded-net-node
+NET_NODE_CMD=./cmd/net/unbounded-net-node
 
 IPAM_BIN=bin/unbounded-ipam
-IPAM_CMD=./cmd/unbounded-ipam
+IPAM_CMD=./cmd/net/unbounded-ipam
 
 NET_ROUTEPLAN_DEBUG_BIN=bin/unbounded-net-routeplan-debug
-NET_ROUTEPLAN_DEBUG_CMD=./cmd/unbounded-net-routeplan-debug
+NET_ROUTEPLAN_DEBUG_CMD=./cmd/net/unbounded-net-routeplan-debug
 
 UNPING_BIN=bin/unping
-UNPING_CMD=./cmd/unping
+UNPING_CMD=./cmd/net/unping
 
 UNROUTE_BIN=bin/unroute
-UNROUTE_CMD=./cmd/unroute
+UNROUTE_CMD=./cmd/net/unroute
 
 # Gantry (peer-to-peer OCI distribution)
 GANTRY_BIN=bin/gantry
@@ -246,7 +246,7 @@ NET_MANIFEST_TEMPLATES_DIR := deploy/net
 NET_MANIFEST_RENDERED_DIR  := deploy/net/rendered
 NET_CRD_DIR                := deploy/net/crd
 NET_FRONTEND_DIR           := frontend
-NET_FRONTEND_DIST_DIR      := internal/net/html/dist
+NET_FRONTEND_DIST_DIR      := cmd/net/internal/html/dist
 NET_FRONTEND_CACHE_FILE    := $(NET_FRONTEND_DIST_DIR)/.frontend-build-key
 
 # Frontend build toggle (dev builds produce unminified output with sourcemaps).
@@ -634,8 +634,8 @@ e2e-racer: ## Run the kind-based Racer e2e suite (object caching and the Gantry 
 
 .PHONY: racer-test racer-go-test racer-rust-test racer-envtest racer-envtest-ci racer-generate
 racer-go-test: ## Lint and race-test the Go Racer API and workload packages
-	timeout --signal=TERM --kill-after=10s 300s $(GOLINT) ./api/racer/... ./internal/racer/...
-	timeout --signal=TERM --kill-after=10s 300s $(GOTEST) -timeout=5m -race ./api/racer/... ./internal/racer/...
+	timeout --signal=TERM --kill-after=10s 300s $(GOLINT) ./api/racer/... ./cmd/unbounded-operator/internal/racer/...
+	timeout --signal=TERM --kill-after=10s 300s $(GOTEST) -timeout=5m -race ./api/racer/... ./cmd/unbounded-operator/internal/racer/...
 
 racer-rust-test: ## Test the Rust Racer workspace, including the embedded cluster control plane
 	timeout --signal=TERM --kill-after=10s 1500s cargo test --locked --manifest-path cmd/racer/Cargo.toml --workspace
@@ -733,7 +733,7 @@ racer-envtest-ci: $(SETUP_ENVTEST) ## Provision pinned local API-server assets a
 racer-envtest: ## Run real API-server tests for Racer APIs and operator restrictions
 	@test -n "$(KUBEBUILDER_ASSETS)" || { echo "Set KUBEBUILDER_ASSETS to repository-local envtest binaries"; exit 1; }
 	@mkdir -p tmp/racer-envtest
-	TMPDIR="$(CURDIR)/tmp/racer-envtest" KUBEBUILDER_ASSETS="$(KUBEBUILDER_ASSETS)" timeout --signal=TERM --kill-after=10s 300s $(GOTEST) -race ./api/racer/v1alpha1 ./internal/operator/components/racer -run '^TestEnvtest' -count=1 -v -timeout=5m
+	TMPDIR="$(CURDIR)/tmp/racer-envtest" KUBEBUILDER_ASSETS="$(KUBEBUILDER_ASSETS)" timeout --signal=TERM --kill-after=10s 300s $(GOTEST) -race ./api/racer/v1alpha1 ./cmd/unbounded-operator/internal/components/racer -run '^TestEnvtest' -count=1 -v -timeout=5m
 
 racer-generate: ## Generate Racer deepcopy and CRD artifacts
 	timeout --signal=TERM --kill-after=10s 300s $(GOCMD) generate ./api/racer/v1alpha1
@@ -1094,7 +1094,7 @@ gantry-chart-package: gantry-chart-lint ## Package the standalone Gantry Helm ch
 	@mkdir -p $(GANTRY_CHART_PACKAGE_DIR)
 	@rm -f $(GANTRY_CHART_PACKAGE_DIR)/gantry-$(GANTRY_CHART_VERSION).tgz
 	@rm -rf $(GANTRY_CHART_STAGE_DIR)
-	$(GOCMD) run ./hack/cmd/gantry-chart-stage \
+	$(GOCMD) run ./cmd/gantry/hack/gantry-chart-stage \
 		--source $(GANTRY_CHART_DIR) \
 		--output $(GANTRY_CHART_STAGE_DIR) \
 		--image-repository $(GANTRY_CHART_IMAGE_REPOSITORY)
@@ -1578,12 +1578,12 @@ net-frontend-clean: ## Remove frontend node_modules and dist artifacts
 
 ##@ Net eBPF
 
-net-ebpf-build: ## Compile bpf/unbounded_encap.c to internal/net/ebpf/unbounded_encap_bpfel.o (requires clang-18; see bpf/clang-version)
+net-ebpf-build: ## Compile bpf/unbounded_encap.c to cmd/net/internal/ebpf/unbounded_encap_bpfel.o (requires clang-18; see bpf/clang-version)
 	@echo "Compiling eBPF programs..."
 	@clang-18 -O2 -g -target bpf \
 		-I/usr/include \
 		-c bpf/unbounded_encap.c \
-		-o internal/net/ebpf/unbounded_encap_bpfel.o
+		-o cmd/net/internal/ebpf/unbounded_encap_bpfel.o
 	@echo "eBPF programs compiled."
 
 net-ebpf-generate: ## Regenerate bpf/vmlinux.h from pinned kernel and run bpf2go (requires bpftool, curl, dpkg-deb, python3)

@@ -10,11 +10,11 @@ import (
 	"log/slog"
 	"os"
 
+	"github.com/Azure/unbounded/cmd/agent/internal/migrate"
 	"github.com/Azure/unbounded/internal/provision"
 	"github.com/Azure/unbounded/pkg/agent/confsnap"
 	"github.com/Azure/unbounded/pkg/agent/goalstates"
 	"github.com/Azure/unbounded/pkg/agent/isolation"
-	"github.com/Azure/unbounded/pkg/agent/isolation/migrate"
 )
 
 // An in-place change builds the target in the alternate slot beside the

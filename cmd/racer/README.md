@@ -7,8 +7,8 @@ Racer's node-local read-through cache dataplane and its supporting Rust librarie
 Every environment variable the dataplane accepts is one entry in
 `src/config/table.rs`. That table drives parsing, defaults, per-variable bounds,
 and the generated reference in `docs/content/reference/racer.md`, and it is
-exported to `internal/operator/components/racer/dataplane-settings.json` for the
-operator's checks. After changing the table, regenerate both with
+exported to `deploy/racer/dataplane-settings.json` for the operator's checks.
+After changing the table, regenerate both with
 `BLESS=1 cargo test -p racer config::tests::generated_reference_is_current`;
 the same test fails when they are stale.
 

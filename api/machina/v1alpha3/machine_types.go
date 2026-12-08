@@ -69,6 +69,12 @@ const (
 	// updated on probe results.
 	MachineConditionSSHReachable = "SSHReachable"
 
+	// MachineConditionRedfishReachable indicates whether metalman can reach
+	// the machine's Redfish BMC using the trusted certificate fingerprint.
+	// It is False with reason CertificateNotTrusted until an administrator
+	// trusts the observed fingerprint.
+	MachineConditionRedfishReachable = "RedfishReachable"
+
 	// MachineConditionProvisioning indicates that the machine is
 	// currently being provisioned. The lastTransitionTime records when
 	// provisioning started, which is used to detect stale provisioning
@@ -450,6 +456,13 @@ type RedfishSpec struct {
 	// defaults to "password".
 	// +kubebuilder:validation:Required
 	PasswordRef RedfishPasswordSelector `json:"passwordRef"`
+
+	// CertFingerprint is the trusted SHA-256 fingerprint of the Redfish
+	// endpoint's TLS certificate, formatted as lowercase hex bytes separated
+	// by colons. Metalman refuses to connect until an administrator sets it.
+	// +kubebuilder:validation:Pattern=`^([0-9a-f]{2}:){31}[0-9a-f]{2}$`
+	// +optional
+	CertFingerprint string `json:"certFingerprint,omitempty"`
 }
 
 // PXESpec defines PXE boot configuration for a Machine.
@@ -1184,9 +1197,22 @@ type SSHStatus struct {
 
 // RedfishStatus holds observed Redfish state.
 type RedfishStatus struct {
-	// CertFingerprint is the TLS certificate fingerprint for the
-	// Redfish endpoint, pinned on first connection.
+	// CertFingerprint is the legacy trust-on-first-use pin. Metalman copies
+	// it to spec.host.netboot.redfish.certFingerprint, then clears it.
+	//
+	// Legacy: use spec.host.netboot.redfish.certFingerprint.
+	// +optional
 	CertFingerprint string `json:"certFingerprint,omitempty"`
+
+	// ObservedCertFingerprint is the certificate fingerprint metalman most
+	// recently observed. It is informational until an administrator copies
+	// it to spec.host.netboot.redfish.certFingerprint.
+	// +optional
+	ObservedCertFingerprint string `json:"observedCertFingerprint,omitempty"`
+
+	// ObservedAt is when ObservedCertFingerprint was last observed.
+	// +optional
+	ObservedAt *metav1.Time `json:"observedAt,omitempty"`
 }
 
 // TPMStatus holds observed TPM state.

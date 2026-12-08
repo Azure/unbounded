@@ -1641,7 +1641,7 @@ mod tests {
                 "docs/content/reference/racer.md is stale; rerun with BLESS=1"
             );
         }
-        let json = root.join("internal/operator/components/racer/dataplane-settings.json");
+        let json = root.join("deploy/racer/dataplane-settings.json");
         let expected = spec::json(TABLE, RETIRED, &empty_is_unset);
         if bless {
             std::fs::write(&json, &expected).unwrap();

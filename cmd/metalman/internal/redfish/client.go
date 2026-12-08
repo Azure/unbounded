@@ -5,18 +5,18 @@ package redfish
 
 import (
 	"context"
-	"crypto/sha256"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
 	"strings"
 	"time"
+
+	v1alpha3 "github.com/Azure/unbounded/api/machina/v1alpha3"
 )
 
 // ErrUnsupported indicates the BMC does not support the requested operation.
@@ -145,7 +145,15 @@ type Client struct {
 // It creates a Redfish session (falling back to basic auth) and
 // resolves the device ID. The caller must call Close when done.
 func Dial(ctx context.Context, url, certSHA256, user, pass, deviceID string) (*Client, error) {
-	httpClient := newHTTPClient(certSHA256)
+	if certSHA256 == "" {
+		return nil, fmt.Errorf("no trusted Redfish certificate fingerprint: %w", errTLSCertPin)
+	}
+
+	if err := validateHTTPSURL(url); err != nil {
+		return nil, err
+	}
+
+	httpClient := newVerifiedHTTPClient(certSHA256)
 	s := &bmcSession{
 		httpClient: httpClient,
 		baseURL:    url,
@@ -778,56 +786,96 @@ func redfishPathFromODataID(id, basePath string) (string, error) {
 	return path, nil
 }
 
-// CaptureFingerprint connects to a BMC without cert pinning and returns
-// the SHA256 fingerprint of its TLS certificate (for TOFU).
-func CaptureFingerprint(ctx context.Context, url string) (string, error) {
-	httpClient := newHTTPClient("")
-	defer httpClient.CloseIdleConnections()
-
-	endpoint := strings.TrimRight(url, "/") + "/redfish/v1/"
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+func validateHTTPSURL(rawURL string) error {
+	u, err := url.Parse(rawURL)
 	if err != nil {
+		return fmt.Errorf("parsing Redfish URL: %w", err)
+	}
+
+	if u.Scheme != "https" {
+		return fmt.Errorf("redfish URL must use https")
+	}
+
+	if u.Hostname() == "" {
+		return fmt.Errorf("redfish URL must include a host")
+	}
+
+	return nil
+}
+
+// ObserveUntrustedCertificate performs a TLS handshake with the Redfish endpoint and
+// returns the SHA-256 fingerprint of its certificate. It does not send an
+// HTTP request or credentials, and it does not verify the certificate. The
+// result is untrusted until an administrator copies it into the Machine spec.
+func ObserveUntrustedCertificate(ctx context.Context, rawURL string) (string, error) {
+	if err := validateHTTPSURL(rawURL); err != nil {
 		return "", err
 	}
 
-	resp, err := httpClient.Do(req)
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return "", fmt.Errorf("parsing Redfish URL: %w", err)
+	}
+
+	port := u.Port()
+	if port == "" {
+		port = "443"
+	}
+
+	var observedFingerprint string
+
+	dialer := &tls.Dialer{
+		NetDialer: &net.Dialer{Timeout: 30 * time.Second},
+		Config: &tls.Config{
+			// Observation deliberately accepts any certificate. The caller
+			// records the fingerprint for an administrator to verify.
+			InsecureSkipVerify: true, //nolint:gosec // Deliberate trust discovery.
+			VerifyConnection: func(cs tls.ConnectionState) error {
+				if len(cs.PeerCertificates) == 0 {
+					return fmt.Errorf("no TLS peer certificates")
+				}
+
+				observedFingerprint = v1alpha3.SHA256Fingerprint(cs.PeerCertificates[0].Raw)
+
+				return nil
+			},
+		},
+	}
+
+	dialCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+
+	conn, err := dialer.DialContext(dialCtx, "tcp", net.JoinHostPort(u.Hostname(), port))
 	if err != nil {
 		return "", fmt.Errorf("connecting to Redfish endpoint: %w", err)
 	}
-	defer resp.Body.Close() //nolint:errcheck // Best-effort close of HTTP response body.
+	defer conn.Close() //nolint:errcheck // Best-effort close of TLS connection.
 
-	io.Copy(io.Discard, resp.Body) //nolint:errcheck // Best-effort drain of response body.
-
-	if resp.TLS == nil || len(resp.TLS.PeerCertificates) == 0 {
+	if observedFingerprint == "" {
 		return "", fmt.Errorf("no TLS peer certificates")
 	}
 
-	fingerprint := formatFingerprint(sha256Sum(resp.TLS.PeerCertificates[0].Raw))
+	fingerprint := observedFingerprint
 
-	slog.InfoContext(ctx, "Redfish captured TLS cert fingerprint", "url", url, "fingerprint", fingerprint)
+	slog.InfoContext(ctx, "Redfish observed TLS cert fingerprint", "url", rawURL, "fingerprint", fingerprint)
 
 	return fingerprint, nil
 }
 
-// newHTTPClient returns an *http.Client with TLS cert pinning.
-// If certSHA256 is empty (TOFU mode), any certificate is accepted.
-func newHTTPClient(certSHA256 string) *http.Client {
+// newVerifiedHTTPClient returns an *http.Client that only trusts the certificate
+// with the given SHA-256 fingerprint.
+func newVerifiedHTTPClient(certSHA256 string) *http.Client {
 	return &http.Client{
 		Timeout: 30 * time.Second,
 		Transport: &http.Transport{
 			TLSClientConfig: &tls.Config{
 				InsecureSkipVerify: true,
 				VerifyConnection: func(cs tls.ConnectionState) error {
-					if certSHA256 == "" {
-						return nil
-					}
-
 					if len(cs.PeerCertificates) == 0 {
 						return fmt.Errorf("no TLS peer certificates: %w", errTLSCertPin)
 					}
 
-					fp := formatFingerprint(sha256Sum(cs.PeerCertificates[0].Raw))
+					fp := v1alpha3.SHA256Fingerprint(cs.PeerCertificates[0].Raw)
 					if fp != certSHA256 {
 						return fmt.Errorf("TLS cert SHA256 mismatch: got %s, want %s: %w", fp, certSHA256, errTLSCertPin)
 					}
@@ -929,18 +977,4 @@ func isUnsupportedStatus(code int) bool {
 		code == http.StatusMethodNotAllowed ||
 		code == http.StatusGone ||
 		code == http.StatusNotImplemented
-}
-
-func formatFingerprint(b []byte) string {
-	parts := make([]string, len(b))
-	for i, v := range b {
-		parts[i] = fmt.Sprintf("%02x", v)
-	}
-
-	return strings.Join(parts, ":")
-}
-
-func sha256Sum(data []byte) []byte {
-	h := sha256.Sum256(data)
-	return h[:]
 }

@@ -5,7 +5,6 @@ package redfish
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -23,7 +22,6 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	v1alpha3 "github.com/Azure/unbounded/api/machina/v1alpha3"
@@ -78,34 +76,18 @@ func TestRedfishTLSCertPinning(t *testing.T) {
 	require.NoError(t, err)
 	client.Close()
 
-	badClient := &Client{session: &bmcSession{httpClient: newHTTPClient(strings.Repeat("00:", 31) + "00"), baseURL: srv.URL, user: "admin", pass: "secret"}, deviceID: "System.Embedded.1"}
+	badClient := &Client{session: &bmcSession{httpClient: newVerifiedHTTPClient(strings.Repeat("00:", 31) + "00"), baseURL: srv.URL, user: "admin", pass: "secret"}, deviceID: "System.Embedded.1"}
 	_, err = badClient.PowerState(t.Context())
 	require.Error(t, err)
-}
-
-func TestRedfishTOFUCertCapture(t *testing.T) {
-	srv, _, _, _ := testBMC(t)
-	scheme := testScheme(t)
-	machine := testMachine("node-tofu", srv.URL)
-	secret := testSecret()
-	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(machine, secret).WithStatusSubresource(machine).Build()
-	reconciler := &Reconciler{Client: c, Pool: NewPool()}
-
-	_, err := reconciler.Reconcile(t.Context(), ctrl.Request{NamespacedName: types.NamespacedName{Name: machine.Name}})
-	require.NoError(t, err)
-
-	var updated v1alpha3.Machine
-	require.NoError(t, c.Get(t.Context(), client.ObjectKey{Name: machine.Name}, &updated))
-	require.NotNil(t, updated.Status.Redfish)
-	require.Equal(t, tlsServerFingerprint(srv), updated.Status.Redfish.CertFingerprint)
 }
 
 func TestRedfishExactlyOnceSemantics(t *testing.T) {
 	srv, _, resetCalls, _ := testBMC(t)
 	machine := testMachine("node-once", srv.URL)
-	machine.Status.Redfish = &v1alpha3.RedfishStatus{CertFingerprint: tlsServerFingerprint(srv)}
+	machine.Spec.Netboot().Redfish.CertFingerprint = tlsServerFingerprint(srv)
 	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(machine, testSecret()).WithStatusSubresource(machine).Build()
 	reconciler := &Reconciler{Client: c, Pool: NewPool()}
+	t.Cleanup(reconciler.Pool.Close)
 
 	for range 5 {
 		_, err := reconciler.Reconcile(t.Context(), ctrl.Request{NamespacedName: types.NamespacedName{Name: machine.Name}})
@@ -116,7 +98,7 @@ func TestRedfishExactlyOnceSemantics(t *testing.T) {
 }
 
 func TestFormatFingerprint(t *testing.T) {
-	require.Equal(t, "ab:cd:ef:01", formatFingerprint([]byte{0xab, 0xcd, 0xef, 0x01}))
+	require.Equal(t, "ab:cd:ef:01", formatTestFingerprint([]byte{0xab, 0xcd, 0xef, 0x01}))
 }
 
 func TestBootOrderConfigPxeOn(t *testing.T) {
@@ -802,24 +784,32 @@ func dialTestClient(t *testing.T, srv *httptest.Server) *Client {
 	return client
 }
 
-func tlsServerFingerprint(srv *httptest.Server) string {
-	cert := srv.Certificate()
-	sum := sha256.Sum256(cert.Raw)
+func formatTestFingerprint(b []byte) string {
+	parts := make([]string, len(b))
+	for i, v := range b {
+		parts[i] = fmt.Sprintf("%02x", v)
+	}
 
-	return formatFingerprint(sum[:])
+	return strings.Join(parts, ":")
+}
+
+func tlsServerFingerprint(srv *httptest.Server) string {
+	return v1alpha3.SHA256Fingerprint(srv.Certificate().Raw)
 }
 
 func testMachine(name, url string) *v1alpha3.Machine {
 	return &v1alpha3.Machine{
 		ObjectMeta: metav1.ObjectMeta{Name: name},
 		Spec: v1alpha3.MachineSpec{
-			PXE: &v1alpha3.PXESpec{
-				Image: "ghcr.io/test/image:v1",
-				Redfish: &v1alpha3.RedfishSpec{
-					URL:         url,
-					Username:    "admin",
-					DeviceID:    "System.Embedded.1",
-					PasswordRef: v1alpha3.RedfishPasswordSelector{Name: "bmc-pass", Namespace: "default", Key: "password"},
+			Host: &v1alpha3.HostSpec{
+				Netboot: &v1alpha3.PXESpec{
+					Image: "ghcr.io/test/image:v1",
+					Redfish: &v1alpha3.RedfishSpec{
+						URL:         url,
+						Username:    "admin",
+						DeviceID:    "System.Embedded.1",
+						PasswordRef: v1alpha3.RedfishPasswordSelector{Name: "bmc-pass", Namespace: "default", Key: "password"},
+					},
 				},
 			},
 		},

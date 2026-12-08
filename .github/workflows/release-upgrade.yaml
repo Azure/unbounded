@@ -260,9 +260,8 @@ jobs:
       # input would turn an explicit 0 back into this default.
       MAX_NOTREADY_NODES: ${{ inputs.max_notready_nodes || '2' }}
       # The tag the operator resolves every component image at, since it is the
-      # version the operator itself was built from (internal/operator/component
-      # /env.go). wait-rollouts.sh will not excuse a shortfall on a workload
-      # that does not carry it yet.
+      # version the operator itself was built from. The "Wait for rollouts" step
+      # will not excuse a shortfall on a workload that does not carry it yet.
       EXPECTED_IMAGE_TAG: ${{ needs.resolve.outputs.tag }}
       # Where we publish. The gate needs it to tell the images this release
       # ships from the third-party ones pinned beside them, such as gantry's
@@ -299,7 +298,7 @@ jobs:
         uses: azure/setup-kubectl@bda439f5f36b99b262ebdcd3613869bddb064c8e # v5.2.0
 
       - name: Install cosign
-        uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
       - name: Write kubeconfig
         env:
@@ -948,7 +947,7 @@ jobs:
 
       - name: Install cosign
         if: ${{ needs.deploy.result != 'success' }}
-        uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
       - name: Download and verify artifacts
         if: ${{ needs.deploy.result != 'success' }}
@@ -1061,7 +1060,7 @@ jobs:
           sparse-checkout-cone-mode: true
 
       - name: Install cosign
-        uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
       - name: Download release artifacts
         run: |
