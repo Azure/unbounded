@@ -4,7 +4,6 @@
 //! unless a reader still holds the page's plaintext, which is then shared.
 //! Eviction releases idle leases; retirement hides entries without revoking owners.
 
-use crate::admission::AdmissionPolicy;
 use crate::admission::ResourceClass;
 use crate::error::Error;
 use crate::error::Result;
@@ -22,7 +21,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 /// Admission charge carried by every ciphertext allocation.
-pub(crate) type CiphertextCharge = flow_control::Charge<AdmissionPolicy>;
+pub(crate) type CiphertextCharge = crate::admission::Charge;
 
 /// Default direct-I/O alignment for ciphertext buffers when no store device
 /// reports its own: 4 KiB memory, offset, and length units.
@@ -133,7 +132,7 @@ unsafe impl racer_io::ring::IoBuffer for CiphertextBuffer {
 /// shared crypto thread.
 #[derive(Clone)]
 pub struct BufferPool {
-    admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
+    admission: Rc<crate::admission::Quotas>,
     /// Direct-I/O alignment of this worker's store devices.
     alignment: page_alloc::Alignment,
     /// Every pooled buffer: aligned ciphertext, disk reads, and wipe-on-return
@@ -149,7 +148,7 @@ impl PlaintextBuffer {
     pub(crate) fn into_buf(self) -> PlaintextBuf {
         self.0
     }
-    pub(crate) fn reservation(&self) -> &flow_control::Charge<AdmissionPolicy> {
+    pub(crate) fn reservation(&self) -> &crate::admission::Charge {
         self.0.charge()
     }
 }
@@ -184,7 +183,7 @@ pub type PlaintextBuf = page_alloc::buf::Buf<PlaintextCharge>;
 /// storage, so slabs and aligned ciphertext pools can never hold plaintext.
 /// This wrapper is the one sanctioned exception: it covers a pooled
 /// plaintext buffer, which is always wiped before reuse or release.
-pub struct PlaintextCharge(pub(crate) flow_control::Charge<AdmissionPolicy>);
+pub struct PlaintextCharge(pub(crate) crate::admission::Charge);
 
 impl page_alloc::Charge for PlaintextCharge {
     fn covers(&self, bytes: usize) -> bool {
@@ -197,7 +196,7 @@ impl page_alloc::Charge for PlaintextCharge {
 }
 
 impl std::ops::Deref for PlaintextCharge {
-    type Target = flow_control::Charge<AdmissionPolicy>;
+    type Target = crate::admission::Charge;
 
     fn deref(&self) -> &Self::Target {
         &self.0
@@ -225,7 +224,7 @@ impl std::ops::DerefMut for VerifiedBytes {
 /// `admission` under `key` for the full buffer capacity.
 #[cfg(test)]
 pub(crate) fn fixture_plaintext(
-    admission: &flow_control::Quotas<AdmissionPolicy>,
+    admission: &crate::admission::Quotas,
     key: Option<&racer_wire::control::CacheId>,
     bytes: &[u8],
 ) -> PlaintextBuf {
@@ -242,10 +241,7 @@ pub(crate) fn fixture_plaintext(
 /// Fixture plaintext over a caller-made charge covering one granule-rounded
 /// buffer of `bytes.len()`.
 #[cfg(test)]
-pub(crate) fn fixture_storage(
-    charge: flow_control::Charge<AdmissionPolicy>,
-    bytes: &[u8],
-) -> PlaintextBuf {
+pub(crate) fn fixture_storage(charge: crate::admission::Charge, bytes: &[u8]) -> PlaintextBuf {
     let mut storage = page_alloc::buf::Buf::unpooled(bytes.len(), 1, PlaintextCharge(charge), true)
         .expect("fixture buffer");
     storage.copy_from_slice(bytes);
@@ -319,7 +315,7 @@ pub(crate) struct CiphertextBytes {
 }
 
 /// Pooled disk read storage charged to the reading cache's Ciphertext class.
-pub(crate) type DiskBuffer = page_alloc::buf::Buf<flow_control::Charge<AdmissionPolicy>>;
+pub(crate) type DiskBuffer = page_alloc::buf::Buf<crate::admission::Charge>;
 
 pub(crate) enum CiphertextStorage {
     /// Ciphertext copied or read into page allocator storage (a disk record,
@@ -342,7 +338,7 @@ pub(crate) enum CiphertextStorage {
     /// returns the buffer to the pool.
     Registered {
         page: rdma_verbs::RegisteredPage,
-        reservation: flow_control::Charge<AdmissionPolicy>,
+        reservation: crate::admission::Charge,
         /// The first copy-out, shared by every later retaining path (memory
         /// cache, disk write queue) so a page is copied out at most once.
         retained: std::sync::OnceLock<CiphertextPage>,
@@ -388,7 +384,7 @@ impl Drop for ReceiveHold {
 }
 
 impl CiphertextBytes {
-    pub(crate) fn reservation(&self) -> &flow_control::Charge<AdmissionPolicy> {
+    pub(crate) fn reservation(&self) -> &crate::admission::Charge {
         match &self.storage {
             CiphertextStorage::Slab { buffer, .. } => buffer.charge(),
             CiphertextStorage::Aligned { buffer, .. } => buffer.charge(),
@@ -446,7 +442,7 @@ impl CiphertextBytes {
         self.fixture_resize(length + 1, value);
     }
     /// Replace the fixture's admission charge.
-    pub(crate) fn fixture_replace_charge(&mut self, charge: flow_control::Charge<AdmissionPolicy>) {
+    pub(crate) fn fixture_replace_charge(&mut self, charge: crate::admission::Charge) {
         let replaced = match &mut self.storage {
             CiphertextStorage::Slab { buffer, .. } | CiphertextStorage::Aligned { buffer, .. } => {
                 buffer.replace_charge(charge).is_ok()
@@ -464,17 +460,17 @@ impl CiphertextBytes {
 /// crypto never encrypts against another admission.
 #[cfg(test)]
 pub(crate) fn fixture_buffer_pool() -> BufferPool {
-    BufferPool::new(Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(
-        crate::test_support::cluster::config(false).limits,
-    ))))
+    BufferPool::new(Rc::new(flow_control::Quotas::new(
+        crate::admission::AdmissionPolicy::new(crate::test_support::cluster::config(false).limits),
+    )))
 }
 
 /// Fixture AEAD output of `charge.amount()` bytes in unpooled aligned
 /// storage. The charge is topped up from `admission` to the buffer capacity.
 #[cfg(test)]
 pub(crate) fn fixture_encrypt_output(
-    admission: &flow_control::Quotas<AdmissionPolicy>,
-    mut charge: flow_control::Charge<AdmissionPolicy>,
+    admission: &crate::admission::Quotas,
+    mut charge: crate::admission::Charge,
 ) -> Box<CiphertextBuffer> {
     let alignment = default_disk_alignment();
     let length = charge.amount();
@@ -494,7 +490,7 @@ pub(crate) fn fixture_encrypt_output(
 /// to `admission` under `key` for the full buffer capacity.
 #[cfg(test)]
 pub(crate) fn fixture_ciphertext_storage(
-    admission: &flow_control::Quotas<AdmissionPolicy>,
+    admission: &crate::admission::Quotas,
     key: Option<&CacheId>,
     bytes: &[u8],
 ) -> CiphertextStorage {
@@ -516,12 +512,12 @@ pub(crate) fn fixture_ciphertext_storage(
 
 impl BufferPool {
     /// Use the default 4 KiB disk alignment for aligned ciphertext.
-    pub fn new(admission: Rc<flow_control::Quotas<AdmissionPolicy>>) -> Self {
+    pub fn new(admission: Rc<crate::admission::Quotas>) -> Self {
         Self::with_alignment(admission, default_disk_alignment())
     }
     /// Create one worker's pools; `alignment` should match its store devices.
     pub fn with_alignment(
-        admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
+        admission: Rc<crate::admission::Quotas>,
         alignment: page_alloc::Alignment,
     ) -> Self {
         let idle_cap = pool_idle_per_class(admission.limit(ResourceClass::Pool));
@@ -585,7 +581,7 @@ impl BufferPool {
     pub(crate) fn disk_buffer(
         &self,
         length: usize,
-        reservation: flow_control::Charge<AdmissionPolicy>,
+        reservation: crate::admission::Charge,
     ) -> Result<DiskBuffer> {
         if !self.admission.owns(&reservation) {
             return Err(Error::InvalidConfiguration);
@@ -673,7 +669,7 @@ impl BufferPool {
     }
     pub fn plaintext(
         &self,
-        reservation: flow_control::Charge<AdmissionPolicy>,
+        reservation: crate::admission::Charge,
         length: usize,
     ) -> Result<PlaintextBuffer> {
         if length == 0 {
@@ -693,7 +689,7 @@ impl BufferPool {
     /// Contents are unspecified until the producer overwrites them.
     pub fn plaintext_storage(
         &self,
-        mut reservation: flow_control::Charge<AdmissionPolicy>,
+        mut reservation: crate::admission::Charge,
         length: usize,
     ) -> Result<PlaintextBuf> {
         if length > PAGE_BYTES as usize {
@@ -728,7 +724,7 @@ impl BufferPool {
     /// `bytes.len()`; it is topped up (or shrunk) to the pooled capacity.
     pub fn ciphertext(
         &self,
-        mut reservation: flow_control::Charge<AdmissionPolicy>,
+        mut reservation: crate::admission::Charge,
         envelope: PageEnvelope,
         bytes: impl AsRef<[u8]>,
     ) -> Result<CiphertextPage> {
@@ -769,7 +765,7 @@ impl BufferPool {
     #[cfg(test)]
     pub(crate) fn registered_ciphertext(
         &self,
-        reservation: flow_control::Charge<AdmissionPolicy>,
+        reservation: crate::admission::Charge,
         envelope: PageEnvelope,
         page: rdma_verbs::RegisteredPage,
     ) -> Result<CiphertextPage> {
@@ -779,7 +775,7 @@ impl BufferPool {
     /// with `hold` once the buffer returns to its pool.
     pub(crate) fn registered_ciphertext_held(
         &self,
-        reservation: flow_control::Charge<AdmissionPolicy>,
+        reservation: crate::admission::Charge,
         envelope: PageEnvelope,
         page: rdma_verbs::RegisteredPage,
         hold: Option<ReceiveHold>,
@@ -963,7 +959,7 @@ impl BufferPool {
     }
     fn validate_reservation(
         &self,
-        reservation: &flow_control::Charge<AdmissionPolicy>,
+        reservation: &crate::admission::Charge,
         class: ResourceClass,
         capacity: usize,
         cache: Option<&CacheId>,
@@ -1062,7 +1058,7 @@ impl CiphertextPage {
     /// Rehome a completed receive before retaining it in another worker's cache.
     /// Admit the new charge first. Shared transport owners keep their original
     /// allocation and charge until fenced; only exclusive bytes can move in place.
-    pub(crate) fn rehome(self, reservation: flow_control::Charge<AdmissionPolicy>) -> Result<Self> {
+    pub(crate) fn rehome(self, reservation: crate::admission::Charge) -> Result<Self> {
         self.rehome_aligned_to(reservation, default_disk_alignment())
     }
     /// Charge a rehomed copy needs to land in zero-padded storage aligned for
@@ -1075,7 +1071,7 @@ impl CiphertextPage {
     /// device's) when `reservation` covers [`Self::rehome_capacity`].
     pub(crate) fn rehome_aligned_to(
         mut self,
-        reservation: flow_control::Charge<AdmissionPolicy>,
+        reservation: crate::admission::Charge,
         alignment: page_alloc::Alignment,
     ) -> Result<Self> {
         reservation.validate(ResourceClass::Ciphertext, self.inner.capacity())?;
@@ -2182,13 +2178,15 @@ pub(crate) mod tests {
         /// Pooled ciphertext charge for one full page: its tag rounds up a granule.
         const CIPHER: usize = PLAIN + page_alloc::buf::GRANULE;
 
-        fn admission(pages: usize, dirty: usize) -> Rc<flow_control::Quotas<AdmissionPolicy>> {
+        fn admission(pages: usize, dirty: usize) -> Rc<crate::admission::Quotas> {
             let mut limits = crate::test_support::cluster::config(false).limits;
             limits.plaintext_bytes = NonZeroUsize::new(pages * PLAIN).unwrap();
             limits.ciphertext_bytes = NonZeroUsize::new(pages * CIPHER).unwrap();
             limits.dirty_bytes = NonZeroUsize::new(dirty).unwrap();
             limits.metadata_entries = NonZeroUsize::new(16).unwrap();
-            Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(limits)))
+            Rc::new(flow_control::Quotas::new(
+                crate::admission::AdmissionPolicy::new(limits),
+            ))
         }
 
         fn descriptor(cache: &CacheId, version: &str, length: usize) -> VersionMetadata {
@@ -2213,7 +2211,7 @@ pub(crate) mod tests {
         }
 
         fn allocated_page(
-            admission: &Rc<flow_control::Quotas<AdmissionPolicy>>,
+            admission: &Rc<crate::admission::Quotas>,
             cache: &CacheId,
             version: &str,
             length: usize,
@@ -2254,7 +2252,7 @@ pub(crate) mod tests {
             }
         }
 
-        fn occupancy(admission: &flow_control::Quotas<AdmissionPolicy>) -> [usize; 3] {
+        fn occupancy(admission: &crate::admission::Quotas) -> [usize; 3] {
             [
                 ResourceClass::Plaintext,
                 ResourceClass::Ciphertext,
@@ -2464,7 +2462,9 @@ pub(crate) mod tests {
                 limits.plaintext_bytes = std::num::NonZeroUsize::new(51 * 8).unwrap();
                 limits.ciphertext_bytes = std::num::NonZeroUsize::new(51 * 24).unwrap();
                 limits.metadata_entries = std::num::NonZeroUsize::new(512).unwrap();
-                let admission = Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(limits)));
+                let admission = Rc::new(flow_control::Quotas::new(
+                    crate::admission::AdmissionPolicy::new(limits),
+                ));
                 let pool = BufferPool::new(admission.clone());
                 let cache = MemoryCache::new(pool.clone(), crate::test_support::availability(&env));
                 let mut random = 0x6a09_e667_f3bc_c909u64;
@@ -2590,7 +2590,7 @@ pub(crate) mod tests {
 
             fn publish(
                 cache: &MemoryCache,
-                admission: &Rc<flow_control::Quotas<AdmissionPolicy>>,
+                admission: &Rc<crate::admission::Quotas>,
                 name: &str,
             ) -> PageId {
                 let page = bundle(admission, name);
@@ -2601,7 +2601,7 @@ pub(crate) mod tests {
 
             fn publish_ciphertext(
                 cache: &MemoryCache,
-                admission: &Rc<flow_control::Quotas<AdmissionPolicy>>,
+                admission: &Rc<crate::admission::Quotas>,
                 name: &str,
             ) -> PageId {
                 let page = bundle(admission, name);
@@ -2749,8 +2749,9 @@ pub(crate) mod tests {
                     let mut limits = crate::test_support::cluster::config(false).limits;
                     limits.metadata_entries = std::num::NonZeroUsize::new(100).unwrap();
                     limits.ciphertext_bytes = std::num::NonZeroUsize::new(4 * CIPHER).unwrap();
-                    let admission =
-                        Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(limits)));
+                    let admission = Rc::new(flow_control::Quotas::new(
+                        crate::admission::AdmissionPolicy::new(limits),
+                    ));
                     let cache = MemoryCache::new(
                         BufferPool::new(admission.clone()),
                         crate::test_support::availability_for(&env, vec![id("a")]),
@@ -3157,8 +3158,9 @@ pub(crate) mod tests {
                     let mut limits = crate::test_support::cluster::config(false).limits;
                     limits.ciphertext_bytes = std::num::NonZeroUsize::new(100 * page).unwrap();
                     limits.metadata_entries = std::num::NonZeroUsize::new(1000).unwrap();
-                    let admission =
-                        Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(limits)));
+                    let admission = Rc::new(flow_control::Quotas::new(
+                        crate::admission::AdmissionPolicy::new(limits),
+                    ));
                     let (low, high) = (id("low"), id("high"));
                     let definition =
                         |id: &CacheId, priority| racer_wire::control::CacheDefinition {
@@ -4361,19 +4363,21 @@ pub(crate) mod tests {
             env: &racer_io::Env,
             granules: usize,
         ) -> (
-            Rc<flow_control::Quotas<AdmissionPolicy>>,
+            Rc<crate::admission::Quotas>,
             MemoryCache,
-            flow_control::Charge<AdmissionPolicy>,
+            crate::admission::Charge,
             usize,
         ) {
             use flow_control::Policy as _;
             let mut limits = crate::test_support::cluster::config(false).limits;
             limits.metadata_entries = std::num::NonZeroUsize::new(64).unwrap();
-            let probe = AdmissionPolicy::new(limits.clone());
+            let probe = crate::admission::AdmissionPolicy::new(limits.clone());
             let reserve = probe.progress(ResourceClass::Ciphertext);
             let limit = 4 * reserve + granules * page_alloc::buf::GRANULE;
             limits.ciphertext_bytes = std::num::NonZeroUsize::new(limit).unwrap();
-            let admission = Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(limits)));
+            let admission = Rc::new(flow_control::Quotas::new(
+                crate::admission::AdmissionPolicy::new(limits),
+            ));
             let cache = MemoryCache::new(
                 BufferPool::new(admission.clone()),
                 crate::test_support::availability(env),
@@ -4459,7 +4463,9 @@ pub(crate) mod tests {
             limits.metadata_entries = std::num::NonZeroUsize::new(64).unwrap();
             limits.ciphertext_bytes =
                 std::num::NonZeroUsize::new(8 * page_alloc::buf::GRANULE).unwrap();
-            let admission = Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(limits)));
+            let admission = Rc::new(flow_control::Quotas::new(
+                crate::admission::AdmissionPolicy::new(limits),
+            ));
             let cache = MemoryCache::new(
                 BufferPool::new(admission.clone()),
                 crate::test_support::availability(&env),
@@ -4554,15 +4560,14 @@ pub(crate) mod tests {
         }
     }
 
-    pub(crate) fn admission(entries: usize) -> Rc<flow_control::Quotas<AdmissionPolicy>> {
+    pub(crate) fn admission(entries: usize) -> Rc<crate::admission::Quotas> {
         let mut limits = crate::test_support::cluster::config(false).limits;
         limits.metadata_entries = std::num::NonZeroUsize::new(entries).unwrap();
-        Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(limits)))
+        Rc::new(flow_control::Quotas::new(
+            crate::admission::AdmissionPolicy::new(limits),
+        ))
     }
-    pub(crate) fn bundle(
-        admission: &Rc<flow_control::Quotas<AdmissionPolicy>>,
-        version: &str,
-    ) -> PageResult {
+    pub(crate) fn bundle(admission: &Rc<crate::admission::Quotas>, version: &str) -> PageResult {
         use crate::model::CacheKey;
         use crate::model::ObjectId;
         use crate::model::ObjectVersion;
@@ -4583,7 +4588,7 @@ pub(crate) mod tests {
         )
     }
     pub(crate) fn bundle_for(
-        admission: &Rc<flow_control::Quotas<AdmissionPolicy>>,
+        admission: &Rc<crate::admission::Quotas>,
         metadata: VersionMetadata,
     ) -> PageResult {
         let page = PageId {
@@ -4816,7 +4821,7 @@ pub(crate) mod tests {
         let length = envelope.ciphertext_length as usize;
         let capacity = pool.aligned_capacity(length).unwrap();
         let alignment = default_disk_alignment();
-        let reserve = |quotas: &Rc<flow_control::Quotas<AdmissionPolicy>>, cache, amount| {
+        let reserve = |quotas: &Rc<crate::admission::Quotas>, cache, amount| {
             quotas
                 .reserve(Some(cache), ResourceClass::Ciphertext, amount)
                 .unwrap()
@@ -4918,7 +4923,9 @@ pub(crate) mod tests {
         let depth = 3 * POOL_IDLE_PER_CLASS;
         let mut limits = crate::test_support::cluster::config(false).limits;
         limits.ciphertext_bytes = std::num::NonZeroUsize::new(capacity * (depth + 1)).unwrap();
-        let admission = Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(limits)));
+        let admission = Rc::new(flow_control::Quotas::new(
+            crate::admission::AdmissionPolicy::new(limits),
+        ));
         let pool = BufferPool::new(admission.clone());
         assert!(pool_idle_per_class(admission.limit(ResourceClass::Pool)) >= depth);
         let burst = || {

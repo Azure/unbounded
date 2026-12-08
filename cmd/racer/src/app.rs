@@ -1170,7 +1170,7 @@ const HOLDER_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Record one ciphertext holder sample for the worker `admission` admits for.
 fn sample_ciphertext_holders(
-    admission: &flow_control::Quotas<AdmissionPolicy>,
+    admission: &crate::admission::Quotas,
     memory: &MemoryCache,
     writer: &StoreWriter,
 ) {
@@ -1875,7 +1875,7 @@ impl WorkerApplication {
     /// pooled buffers are charged to the Pool class, not Ciphertext, so they
     /// are left to the pool's own sizing.
     fn ciphertext_reclaimer(
-        admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
+        admission: Rc<crate::admission::Quotas>,
         memory: Rc<MemoryCache>,
         writer: Rc<StoreWriter>,
     ) -> impl Fn(&racer_wire::control::CacheId, usize) {

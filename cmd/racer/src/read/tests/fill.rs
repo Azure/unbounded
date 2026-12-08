@@ -1896,7 +1896,7 @@ mod metadata {
             _: &'a OriginAuthority,
             _: &'a OriginContext,
             _: &'a PageId,
-            _: flow_control::Charge<AdmissionPolicy>,
+            _: crate::admission::Charge,
             _: &'a RequestScope,
         ) -> Operation<'a, OriginPage> {
             Box::pin(async { panic!("metadata-only refresh") })
@@ -2736,7 +2736,7 @@ impl Origin for TestOrigin {
         authority: &'a super::super::candidates::OriginAuthority,
         context: &'a OriginContext,
         page: &'a PageId,
-        reservation: flow_control::Charge<AdmissionPolicy>,
+        reservation: crate::admission::Charge,
         scope: &'a RequestScope,
     ) -> Operation<'a, OriginPage> {
         Box::pin(async move {
@@ -5638,7 +5638,7 @@ impl Origin for SizedOrigin {
         _: &'a super::super::candidates::OriginAuthority,
         _: &'a OriginContext,
         _: &'a PageId,
-        _: flow_control::Charge<AdmissionPolicy>,
+        _: crate::admission::Charge,
         _: &'a RequestScope,
     ) -> Operation<'a, OriginPage> {
         unreachable!("the reservation test does not fetch")

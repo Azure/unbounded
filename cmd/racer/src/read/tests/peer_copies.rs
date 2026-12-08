@@ -24,7 +24,7 @@ enum Reply {
 struct ScriptedPeers {
     receiver: RefCell<Option<Rc<crate::read::Coordinator>>>,
 
-    admission: Rc<flow_control::Quotas<crate::admission::AdmissionPolicy>>,
+    admission: Rc<crate::admission::Quotas>,
 
     env: racer_io::Env,
 
@@ -1002,7 +1002,7 @@ struct Mesh {
 
     unavailable: RefCell<Vec<NodeId>>,
 
-    admissions: Vec<Rc<flow_control::Quotas<crate::admission::AdmissionPolicy>>>,
+    admissions: Vec<Rc<crate::admission::Quotas>>,
 }
 struct Peer {
     mesh: Rc<Mesh>,

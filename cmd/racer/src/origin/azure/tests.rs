@@ -143,7 +143,7 @@ struct Harness {
     origin: AzureOrigin<Rc<Fake>, Rc<Tokens>>,
     fake: Rc<Fake>,
     tokens: Rc<Tokens>,
-    admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
+    admission: Rc<crate::admission::Quotas>,
     limits: Arc<AzureLimits>,
     definition: OriginDefinition,
     snapshots: Arc<PublicationCell<Snapshot>>,
@@ -170,7 +170,9 @@ fn harness() -> Harness {
         retained_snapshots: n,
         metadata_entries: n,
     };
-    let admission = Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(limits)));
+    let admission = Rc::new(flow_control::Quotas::new(
+        crate::admission::AdmissionPolicy::new(limits),
+    ));
     let fake = Rc::new(Fake::default());
     let tokens = Rc::new(Tokens::default());
     let shared = Arc::new(AzureLimits::default());
@@ -230,7 +232,7 @@ fn page(context: &OriginContext, number: u64) -> PageId {
 }
 
 impl Harness {
-    fn reserve(&self) -> flow_control::Charge<AdmissionPolicy> {
+    fn reserve(&self) -> crate::admission::Charge {
         self.admission
             .reserve(
                 Some(&cache()),
@@ -853,7 +855,7 @@ mod router {
             _: &'a OriginAuthority,
             _: &'a OriginContext,
             _: &'a PageId,
-            _: flow_control::Charge<AdmissionPolicy>,
+            _: crate::admission::Charge,
             _: &'a RequestScope,
         ) -> Operation<'a, OriginPage> {
             self.0.set(self.0.get() + 1);

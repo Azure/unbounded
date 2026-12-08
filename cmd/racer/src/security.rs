@@ -1,6 +1,5 @@
 //! XAES-256-GCM page adapter, canonical AAD, and fresh cryptographic nonces.
 
-use crate::admission::AdmissionPolicy;
 use crate::admission::ResourceClass;
 use crate::error::Error;
 use crate::error::Operation;
@@ -159,7 +158,7 @@ pub struct PeerOriginContext {
     pub metadata: Option<OpaqueMetadata>,
     pub authorization: Option<EncryptedAuthorization>,
     /// Retain field allocation charges until transport I/O is fenced.
-    pub(crate) reservation: flow_control::Charge<AdmissionPolicy>,
+    pub(crate) reservation: crate::admission::Charge,
     pub(crate) scope: RequestScope,
 }
 impl PeerOriginContext {
@@ -499,7 +498,7 @@ impl PageCrypto {
         page: PageId,
         page_size: racer_wire::object::PageSize,
         plaintext: PlaintextBuffer,
-        ciphertext: flow_control::Charge<AdmissionPolicy>,
+        ciphertext: crate::admission::Charge,
         scope: &'a RequestScope,
     ) -> Operation<'a, (VerifiedPage, CiphertextPage)> {
         Box::pin(async move {
@@ -1243,7 +1242,7 @@ impl crate::lifecycle::Service for PageCryptoEngine {
 /// Decrypted context remains charged for the complete local origin operation.
 pub struct ChargedOriginContext {
     context: OriginContext,
-    _reservation: flow_control::Charge<AdmissionPolicy>,
+    _reservation: crate::admission::Charge,
 }
 impl Deref for ChargedOriginContext {
     type Target = OriginContext;
@@ -1320,7 +1319,7 @@ fn credential_bounds(
 /// ```
 pub struct CredentialCrypto {
     keys: Rc<Keyring>,
-    admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
+    admission: Rc<crate::admission::Quotas>,
     /// Credential nonces: [`racer_io::Rng::os`] outside simulation.
     rng: racer_io::Rng,
 }
@@ -1357,7 +1356,7 @@ impl CredentialCrypto {
     }
     pub fn new(
         keys: Rc<Keyring>,
-        admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
+        admission: Rc<crate::admission::Quotas>,
         rng: racer_io::Rng,
     ) -> Self {
         Self {
@@ -2305,9 +2304,11 @@ mod tests {
         fn local_context_is_independently_charged_and_keeps_exact_sensitive_fields() {
             let env = racer_io::Env::host();
             let keys = Rc::new(crate::test_support::security::keys(&env));
-            let admission = Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(
-                crate::test_support::cluster::config(false).limits,
-            )));
+            let admission = Rc::new(flow_control::Quotas::new(
+                crate::admission::AdmissionPolicy::new(
+                    crate::test_support::cluster::config(false).limits,
+                ),
+            ));
             let crypto =
                 CredentialCrypto::new(keys, admission.clone(), racer_io::WorkerCtx::host().rng);
             let scope = RequestScope::host(
@@ -2361,9 +2362,11 @@ mod tests {
         #[test]
         fn exact_roundtrip_nonce_freshness_admission_and_cancellation() {
             let env = racer_io::Env::host();
-            let admission = Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(
-                crate::test_support::cluster::config(false).limits,
-            )));
+            let admission = Rc::new(flow_control::Quotas::new(
+                crate::admission::AdmissionPolicy::new(
+                    crate::test_support::cluster::config(false).limits,
+                ),
+            ));
             let crypto = CredentialCrypto::new(
                 Rc::new(crate::test_support::security::keys(&env)),
                 admission.clone(),
@@ -2401,7 +2404,9 @@ mod tests {
             limits.request_context_bytes = std::num::NonZeroUsize::new(1).unwrap();
             let crypto = CredentialCrypto::new(
                 Rc::new(crate::test_support::security::keys(&env)),
-                Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(limits))),
+                Rc::new(flow_control::Quotas::new(
+                    crate::admission::AdmissionPolicy::new(limits),
+                )),
                 racer_io::WorkerCtx::host().rng,
             );
             assert!(matches!(
@@ -2412,9 +2417,11 @@ mod tests {
         #[test]
         fn absent_authorization_is_charged_and_expired_context_is_rejected() {
             let env = racer_io::Env::host();
-            let admission = Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(
-                crate::test_support::cluster::config(false).limits,
-            )));
+            let admission = Rc::new(flow_control::Quotas::new(
+                crate::admission::AdmissionPolicy::new(
+                    crate::test_support::cluster::config(false).limits,
+                ),
+            ));
             let crypto = CredentialCrypto::new(
                 Rc::new(crate::test_support::security::keys(&env)),
                 admission.clone(),
@@ -2448,9 +2455,11 @@ mod tests {
             let env = racer_io::Env::host();
             let crypto = CredentialCrypto::new(
                 Rc::new(crate::test_support::security::keys(&env)),
-                Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(
-                    crate::test_support::cluster::config(false).limits,
-                ))),
+                Rc::new(flow_control::Quotas::new(
+                    crate::admission::AdmissionPolicy::new(
+                        crate::test_support::cluster::config(false).limits,
+                    ),
+                )),
                 racer_io::WorkerCtx::host().rng,
             );
             let original = origin();
@@ -2817,9 +2826,11 @@ mod tests {
                 let env = racer_io::Env::new(racer_io::Driver::Uring, sim_env.clone());
                 let sim_ctx = sim_env.clone();
                 for closed in [false, true] {
-                    let admission = Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(
-                        crate::test_support::cluster::config(false).limits,
-                    )));
+                    let admission = Rc::new(flow_control::Quotas::new(
+                        crate::admission::AdmissionPolicy::new(
+                            crate::test_support::cluster::config(false).limits,
+                        ),
+                    ));
                     let keys = keyring(&env);
                     let cache = CacheId("00000000-0000-4000-8000-000000000003".into());
                     let lease = || keys.active(&cache, KeyPurpose::Page).unwrap();
@@ -2866,9 +2877,11 @@ mod tests {
                 use std::time::Duration;
                 let clock = racer_io::SimClock::new(42);
                 let env = racer_io::Env::new(racer_io::Driver::Uring, clock.ctx(0));
-                let admission = std::rc::Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(
-                    crate::test_support::cluster::config(false).limits,
-                )));
+                let admission = std::rc::Rc::new(flow_control::Quotas::new(
+                    crate::admission::AdmissionPolicy::new(
+                        crate::test_support::cluster::config(false).limits,
+                    ),
+                ));
                 let keys = keyring(&env);
                 for decrypt in [false, true] {
                     for mode in [
@@ -3181,9 +3194,11 @@ mod tests {
             fn stored_tag_check_accepts_sealed_pages_and_rejects_every_tamper() {
                 use crate::security::PageCryptoEngine;
                 let env = racer_io::Env::host();
-                let admission = std::rc::Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(
-                    crate::test_support::cluster::config(false).limits,
-                )));
+                let admission = std::rc::Rc::new(flow_control::Quotas::new(
+                    crate::admission::AdmissionPolicy::new(
+                        crate::test_support::cluster::config(false).limits,
+                    ),
+                ));
                 let keys = keyring(&env);
                 let cache =
                     racer_wire::control::CacheId("00000000-0000-4000-8000-000000000003".into());
@@ -3254,9 +3269,11 @@ mod tests {
                 use crate::telemetry::Pair;
                 use crate::telemetry::Samples;
                 let env = racer_io::Env::host();
-                let admission = std::rc::Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(
-                    crate::test_support::cluster::config(false).limits,
-                )));
+                let admission = std::rc::Rc::new(flow_control::Quotas::new(
+                    crate::admission::AdmissionPolicy::new(
+                        crate::test_support::cluster::config(false).limits,
+                    ),
+                ));
                 let keys = keyring(&env);
                 let cache =
                     racer_wire::control::CacheId("00000000-0000-4000-8000-000000000003".into());
@@ -3348,9 +3365,11 @@ mod tests {
                 use crate::telemetry::Pair;
                 use crate::telemetry::Samples;
                 let env = racer_io::Env::host();
-                let admission = std::rc::Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(
-                    crate::test_support::cluster::config(false).limits,
-                )));
+                let admission = std::rc::Rc::new(flow_control::Quotas::new(
+                    crate::admission::AdmissionPolicy::new(
+                        crate::test_support::cluster::config(false).limits,
+                    ),
+                ));
                 let keys = std::rc::Rc::new(keyring(&env));
                 let filter = Pair::parse(
                     "8816d91d-e896-49bf-ba8a-da97ede93818,11111111-1111-4111-8111-111111111111",
@@ -3501,9 +3520,11 @@ mod tests {
 
                 let clock = racer_io::SimClock::new(43);
                 let env = racer_io::Env::new(racer_io::Driver::Uring, clock.ctx(0));
-                let admission = std::rc::Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(
-                    crate::test_support::cluster::config(false).limits,
-                )));
+                let admission = std::rc::Rc::new(flow_control::Quotas::new(
+                    crate::admission::AdmissionPolicy::new(
+                        crate::test_support::cluster::config(false).limits,
+                    ),
+                ));
                 let keys = keyring(&env);
                 let cache =
                     racer_wire::control::CacheId("00000000-0000-4000-8000-000000000003".into());
@@ -3684,7 +3705,7 @@ mod tests {
 
             fn measurement_input(
                 env: &racer_io::Env,
-                admission: &Rc<flow_control::Quotas<AdmissionPolicy>>,
+                admission: &Rc<crate::admission::Quotas>,
                 cache: &CacheId,
                 key: KeyLease,
                 scope: &RequestScope,
@@ -3781,7 +3802,7 @@ mod tests {
             }
 
             struct MeasurementInputs {
-                admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
+                admission: Rc<crate::admission::Quotas>,
                 pool: BufferPool,
                 page: PageId,
                 source: Vec<u8>,
@@ -3795,8 +3816,9 @@ mod tests {
                     let mut limits = crate::test_support::cluster::config(false).limits;
                     limits.plaintext_bytes = NonZeroUsize::new(512 * 1024 * 1024).unwrap();
                     limits.ciphertext_bytes = limits.plaintext_bytes;
-                    let admission =
-                        Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(limits)));
+                    let admission = Rc::new(flow_control::Quotas::new(
+                        crate::admission::AdmissionPolicy::new(limits),
+                    ));
                     let pool = BufferPool::new(admission.clone());
                     let page = page();
                     let source = vec![7u8; size];
@@ -3888,7 +3910,7 @@ mod tests {
             use crate::test_support::WakeCounter;
 
             struct Fixture {
-                admission: std::rc::Rc<flow_control::Quotas<AdmissionPolicy>>,
+                admission: std::rc::Rc<crate::admission::Quotas>,
                 client: CryptoClient,
                 engine: CryptoPort,
                 scope: RequestScope,
@@ -3897,7 +3919,9 @@ mod tests {
             impl Fixture {
                 fn new(env: &racer_io::Env) -> Self {
                     let admission = std::rc::Rc::new(flow_control::Quotas::new(
-                        AdmissionPolicy::new(crate::test_support::cluster::config(false).limits),
+                        crate::admission::AdmissionPolicy::new(
+                            crate::test_support::cluster::config(false).limits,
+                        ),
                     ));
                     let (io, engine) = pair(WorkerId(0), 0, NonZeroUsize::new(1).unwrap());
                     Self {
@@ -3914,9 +3938,7 @@ mod tests {
                 }
             }
 
-            pub(super) fn input(
-                admission: &std::rc::Rc<flow_control::Quotas<AdmissionPolicy>>,
-            ) -> CryptoInput {
+            pub(super) fn input(admission: &std::rc::Rc<crate::admission::Quotas>) -> CryptoInput {
                 use crate::admission::ResourceClass;
                 use crate::memory::BufferPool;
                 use crate::model::*;
@@ -4223,9 +4245,11 @@ mod tests {
                 use std::time::Duration;
                 use std::time::Instant;
                 let env = racer_io::Env::host();
-                let admission = Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(
-                    crate::test_support::cluster::config(false).limits,
-                )));
+                let admission = Rc::new(flow_control::Quotas::new(
+                    crate::admission::AdmissionPolicy::new(
+                        crate::test_support::cluster::config(false).limits,
+                    ),
+                ));
                 let cache = CacheId("cache".into());
                 let pool = BufferPool::new(admission.clone());
                 let plaintext = pool
@@ -4319,9 +4343,11 @@ mod tests {
                 use std::rc::Rc;
                 use std::time::Instant;
                 let env = racer_io::Env::host();
-                let admission = Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(
-                    crate::test_support::cluster::config(false).limits,
-                )));
+                let admission = Rc::new(flow_control::Quotas::new(
+                    crate::admission::AdmissionPolicy::new(
+                        crate::test_support::cluster::config(false).limits,
+                    ),
+                ));
                 let cache = CacheId("cache".into());
                 let plaintext = BufferPool::new(admission.clone())
                     .plaintext(

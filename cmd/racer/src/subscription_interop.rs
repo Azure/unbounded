@@ -91,7 +91,7 @@ impl origin::Origin for GeneratedOrigin {
         authority: &'a read::candidates::OriginAuthority,
         context: &'a OriginContext,
         page: &'a PageId,
-        reservation: flow_control::Charge<AdmissionPolicy>,
+        reservation: crate::admission::Charge,
         scope: &'a RequestScope,
     ) -> Operation<'a, origin::OriginPage> {
         Box::pin(async move {
@@ -149,7 +149,7 @@ struct SubscriptionFixture {
     reactor: Rc<Reactor>,
     writer: Rc<store::StoreWriter>,
     memory: Rc<memory::MemoryCache>,
-    admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
+    admission: Rc<crate::admission::Quotas>,
     cache: racer_wire::control::CacheDefinition,
     scope: RequestScope,
 }

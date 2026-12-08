@@ -991,7 +991,7 @@ pub(super) mod tests {
     use racer_wire::control::MembershipVersion;
 
     struct Fixture {
-        admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
+        admission: Rc<crate::admission::Quotas>,
         streams: RangeStreams,
     }
 
@@ -1039,7 +1039,7 @@ pub(super) mod tests {
         }
     }
     pub(crate) fn page_result(
-        admission: &flow_control::Quotas<AdmissionPolicy>,
+        admission: &crate::admission::Quotas,
         metadata: &ObjectMetadata,
         number: u64,
     ) -> PageResult {
@@ -1053,7 +1053,7 @@ pub(super) mod tests {
 
     /// Page `number` of `metadata` cut at `size`.
     pub(crate) fn page_result_sized(
-        admission: &flow_control::Quotas<AdmissionPolicy>,
+        admission: &crate::admission::Quotas,
         metadata: &ObjectMetadata,
         number: u64,
         size: racer_wire::object::PageSize,

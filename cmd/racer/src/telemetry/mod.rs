@@ -165,7 +165,7 @@ impl Telemetry {
     pub fn attach_io(
         &self,
         reactor: Rc<Reactor>,
-        admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
+        admission: Rc<crate::admission::Quotas>,
     ) -> Result<()> {
         if self.io.get().is_some() {
             return Err(Error::InvalidConfiguration);

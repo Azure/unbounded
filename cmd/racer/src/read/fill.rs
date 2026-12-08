@@ -12,7 +12,6 @@ use super::flight::Flights;
 use super::flight::Joined;
 use super::flight::{DriverDiagnostic, DriverStage};
 use super::merge_metadata;
-use crate::admission::AdmissionPolicy;
 use crate::admission::ResourceClass;
 use crate::error::Error;
 use crate::error::Operation;
@@ -58,7 +57,7 @@ pub struct FillDependencies {
     pub flights: Rc<Flights>,
     pub crypto: Rc<PageCrypto>,
     pub credentials: Rc<CredentialCrypto>,
-    pub admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
+    pub admission: Rc<crate::admission::Quotas>,
     /// Publish immutable descriptors to the page-zero owner over bounded commands.
     /// Page workers keep their own page-attached descriptor even if that catalog evicts it.
     pub metadata_owner: std::rc::Rc<super::dispatch::WorkerDirectory>,
@@ -507,7 +506,7 @@ impl Fill {
         cache: &racer_wire::control::CacheId,
         class: ResourceClass,
         amount: usize,
-    ) -> Result<flow_control::Charge<AdmissionPolicy>> {
+    ) -> Result<crate::admission::Charge> {
         self.reserve_reclaiming(cache, class, amount, || {
             self.dependencies
                 .admission
@@ -521,8 +520,8 @@ impl Fill {
         cache: &racer_wire::control::CacheId,
         class: ResourceClass,
         amount: usize,
-        reserve: impl Fn() -> Result<flow_control::Charge<AdmissionPolicy>>,
-    ) -> Result<flow_control::Charge<AdmissionPolicy>> {
+        reserve: impl Fn() -> Result<crate::admission::Charge>,
+    ) -> Result<crate::admission::Charge> {
         // At most two bounded scans, rechecking cache/global pressure each time.
         // Zero released bytes does not mean exhaustion: the memory cursor may
         // have crossed only busy or other-cache entries. No await allows new
@@ -539,8 +538,8 @@ impl Fill {
         cache: &racer_wire::control::CacheId,
         class: ResourceClass,
         amount: usize,
-        reserve: impl Fn() -> Result<flow_control::Charge<AdmissionPolicy>>,
-    ) -> Result<flow_control::Charge<AdmissionPolicy>> {
+        reserve: impl Fn() -> Result<crate::admission::Charge>,
+    ) -> Result<crate::admission::Charge> {
         flow_control::progress::reclaim_retry(2, reserve, |error| {
             if *error != Error::Overloaded {
                 return false;
@@ -570,7 +569,7 @@ impl Fill {
         &self,
         scope: &RequestScope,
         page: &PageId,
-    ) -> Result<flow_control::Charge<AdmissionPolicy>> {
+    ) -> Result<crate::admission::Charge> {
         self.reserve_network_plaintext_with(scope, page, || {
             self.dependencies
                 .admission
@@ -588,8 +587,8 @@ impl Fill {
         &self,
         scope: &RequestScope,
         page: &PageId,
-        mut reserve: impl FnMut() -> Result<flow_control::Charge<AdmissionPolicy>>,
-    ) -> Result<flow_control::Charge<AdmissionPolicy>> {
+        mut reserve: impl FnMut() -> Result<crate::admission::Charge>,
+    ) -> Result<crate::admission::Charge> {
         let admission = &self.dependencies.admission;
         let cache = &page.version.object.cache;
         let amount = self.page_plaintext_bytes()?;
@@ -731,7 +730,7 @@ impl Fill {
         &self,
         page: &PageId,
         scope: &RequestScope,
-        reserve: impl Fn(usize) -> Result<flow_control::Charge<AdmissionPolicy>>,
+        reserve: impl Fn(usize) -> Result<crate::admission::Charge>,
     ) -> Result<Option<(crate::memory::CiphertextCopy, crate::store::ReadToken)>> {
         let rejected = std::cell::Cell::new(None::<Detail>);
         let result = self
@@ -765,7 +764,7 @@ impl Fill {
     pub(crate) fn reserve_origin_plaintext(
         &self,
         cache: &racer_wire::control::CacheId,
-    ) -> Result<flow_control::Charge<AdmissionPolicy>> {
+    ) -> Result<crate::admission::Charge> {
         let amount = self.page_plaintext_bytes()?;
         self.reserve_with_reclamation(cache, ResourceClass::Plaintext, amount)
     }
@@ -795,7 +794,7 @@ impl Fill {
         &self,
         page: &PageId,
         copy: &crate::memory::CiphertextCopy,
-    ) -> Result<flow_control::Charge<AdmissionPolicy>> {
+    ) -> Result<crate::admission::Charge> {
         validate_copy(copy, page, self.page_size()?)?;
         // Charge the pooled capacity up front so reclamation covers it.
         let capacity = self
@@ -2038,7 +2037,7 @@ impl Fill {
         &self,
         page: &PageId,
         origin: crate::origin::OriginPage,
-        ciphertext: flow_control::Charge<AdmissionPolicy>,
+        ciphertext: crate::admission::Charge,
         scope: &RequestScope,
     ) -> Result<PageResult> {
         if origin.metadata.version != page.version {
@@ -2074,7 +2073,7 @@ impl Fill {
         &self,
         page: &PageId,
         response: crate::peer::forwarding::VerifiedResponse,
-        reservation: Option<flow_control::Charge<AdmissionPolicy>>,
+        reservation: Option<crate::admission::Charge>,
         scope: &RequestScope,
     ) -> Result<PageResult> {
         scope.check()?;
@@ -2193,7 +2192,7 @@ impl Fill {
         &self,
         page: &PageId,
         copy: crate::memory::CiphertextCopy,
-        reservation: flow_control::Charge<AdmissionPolicy>,
+        reservation: crate::admission::Charge,
         scope: &RequestScope,
         source: DecryptSource,
     ) -> Result<PageResult> {
@@ -2455,8 +2454,8 @@ impl Fill {
         class: ResourceClass,
         amount: usize,
         owned: bool,
-        reserve: impl Fn() -> Result<flow_control::Charge<AdmissionPolicy>>,
-    ) -> Result<flow_control::Charge<AdmissionPolicy>> {
+        reserve: impl Fn() -> Result<crate::admission::Charge>,
+    ) -> Result<crate::admission::Charge> {
         // Owned writeback may reclaim idle ciphertext, but never live readers.
         // Releasing readers must make their cached allocations usable for the
         // next disk staging reservation, not only a later mandatory acquisition.
@@ -2517,7 +2516,7 @@ impl Fill {
     pub(super) async fn publish(
         &self,
         result: PageResult,
-        dirty: Option<flow_control::Charge<AdmissionPolicy>>,
+        dirty: Option<crate::admission::Charge>,
         scope: &RequestScope,
     ) -> Result<()> {
         result.validate_metadata()?;

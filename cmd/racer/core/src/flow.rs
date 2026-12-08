@@ -1,29 +1,13 @@
-//! Pure flow-control mechanisms: adaptive admission, endpoint circuits, and progress prediction.
+//! Pure flow-control mechanisms shared with `flow-control`: resource classes, endpoint circuits,
+//! and the evidence adaptive admission consumes. `flow-control` re-exports them and adds the
+//! IO-bound parts (quotas, charged buffers, adaptive admission, and handoffs).
 //!
-//! `racer-core` re-exports this crate as `racer_core::flow`; `flow-control` re-exports it and adds
-//! the IO-bound parts (charged buffers and quotas over `page-alloc`).
-//!
-//! The purity fence (`hack/scripts/racer-purity-graph.py`, `core/tests/purity.rs`) forbids pure
-//! crates such as `racer-core` from depending on IO crates such as `flow-control`, so these shared
-//! mechanisms cannot live in `flow-control`. They could instead live in `racer-core` with
-//! `flow-control` depending on `racer-core`; this separate pure crate keeps `flow-control` from
-//! pulling in all of `racer-core` for them.
-//!
-//! Callers pass time in; the crate never reads clocks, spawns threads, or reads OS randomness.
+//! Callers pass time in; nothing here reads clocks, spawns threads, or reads OS randomness.
 
-#![cfg_attr(test, allow(clippy::disallowed_methods))]
+mod circuit;
 
-/// Adaptive admission and completion-owned handoffs.
-pub mod admission;
-
-/// Progress prediction and bounded synchronous reclamation.
-pub mod progress;
-
-pub use admission::{
-    Adaptive, Admitted, Circuits, Config as AdaptiveConfig, Event as AdaptiveEvent, Handoff,
-    HandoffAdmission, Observer as AdaptiveObserver, Offer, Outcome as AdaptiveOutcome,
-    Permit as AdaptivePermit, Probe,
-};
+pub use circuit::{Circuits, Probe};
+use std::time::{Duration, Instant};
 
 /// Admission failures, independent of application error policy.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -70,4 +54,37 @@ pub trait Class: Copy + Send + Sync + 'static {
     fn requires_wipe(self) -> bool {
         true
     }
+}
+
+/// A retry or timeout beyond the clock's range never expires.
+#[derive(Clone, Copy)]
+pub enum Deadline {
+    At(Instant),
+
+    Never,
+}
+
+impl Deadline {
+    /// Keep an unrepresentable deadline distinct from an absent delay.
+    pub fn after(now: Instant, delay: Duration) -> Self {
+        now.checked_add(delay).map_or(Self::Never, Self::At)
+    }
+
+    /// Only finite deadlines can become eligible.
+    pub fn elapsed(self, now: Instant) -> bool {
+        matches!(self, Self::At(at) if now >= at)
+    }
+}
+
+/// Caller-classified evidence, independent of application errors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdaptiveOutcome {
+    /// Authenticated successful work provides recovery evidence.
+    Verified,
+
+    /// A failure attributable to the immediate peer opens its circuit.
+    PeerFailure,
+
+    /// No evidence should affect admission or peer recovery.
+    Neutral,
 }

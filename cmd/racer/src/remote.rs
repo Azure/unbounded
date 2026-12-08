@@ -384,7 +384,7 @@ impl http1::connection::Context for SmallContext {
 
     type Reactor = Reactor;
 
-    type Charge = flow_control::Charge<crate::admission::AdmissionPolicy>;
+    type Charge = crate::admission::Charge;
 
     type Slot = crate::admission::ConnectionReservation;
 

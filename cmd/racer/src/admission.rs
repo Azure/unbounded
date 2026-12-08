@@ -9,9 +9,7 @@ use crate::telemetry::Detail;
 use crate::telemetry::Failure;
 use crate::telemetry::Observer;
 use crate::telemetry::Stage;
-use flow_control::Charge;
 use flow_control::Policy;
-use flow_control::Quotas;
 use flow_control::Rejection;
 use flow_control::SharedQuotas;
 use racer_wire::control::CacheId;
@@ -23,6 +21,12 @@ use std::sync::atomic::AtomicUsize;
 use std::task::Waker;
 
 pub use racer_core::admission::ResourceClass;
+
+/// The dataplane's admission quotas: flow-control quotas under [`AdmissionPolicy`].
+pub type Quotas = flow_control::Quotas<AdmissionPolicy>;
+
+/// A charge against [`Quotas`].
+pub type Charge = flow_control::Charge<AdmissionPolicy>;
 use racer_core::admission::Rules;
 
 /// Holders of a worker's ciphertext budget, in exposition order.
@@ -409,7 +413,7 @@ mod observer_tests {
 /// Translate exact synchronous operation facts into final Racer diagnostics.
 /// Shared admission never observes this worker-local operation's sink.
 pub(crate) fn capture_rejection<T>(
-    admission: &Quotas<AdmissionPolicy>,
+    admission: &Quotas,
     operation: impl FnOnce() -> Result<T>,
 ) -> (Result<T>, Option<Detail>) {
     let (result, rejection) = admission.observe_rejections(operation);
@@ -425,7 +429,7 @@ pub(crate) fn capture_rejection<T>(
 /// each record an Admission failure: only a final `Overloaded` reports the
 /// last rejection, once. A recovered retry records nothing.
 pub(crate) fn report_final<T>(
-    admission: &Quotas<AdmissionPolicy>,
+    admission: &Quotas,
     operation: impl FnOnce() -> Result<T>,
 ) -> Result<T> {
     let (result, rejection) = admission.retrying(operation);
@@ -503,9 +507,9 @@ impl Policy for AdmissionPolicy {
 
 #[cfg(test)]
 pub struct FillReservation {
-    pub plaintext: Charge<AdmissionPolicy>,
-    pub ciphertext: Charge<AdmissionPolicy>,
-    pub dirty: Option<Charge<AdmissionPolicy>>,
+    pub plaintext: Charge,
+    pub ciphertext: Charge,
+    pub dirty: Option<Charge>,
 }
 
 #[cfg(test)]
@@ -603,18 +607,14 @@ mod capture_tests {
 
 /// Compound socket role admission, retained through kernel completion.
 pub struct ConnectionReservation {
-    _total: Charge<AdmissionPolicy>,
-    _role: Charge<AdmissionPolicy>,
-    ordinary: Option<Charge<AdmissionPolicy>>,
+    _total: Charge,
+    _role: Charge,
+    ordinary: Option<Charge>,
 }
 impl ConnectionReservation {
     /// Move an outbound reservation between metadata and ordinary use.
     /// Ordinary use must fit below the metadata reserve; metadata use releases it.
-    pub fn reclassify(
-        &mut self,
-        admission: &Quotas<AdmissionPolicy>,
-        metadata: bool,
-    ) -> Result<()> {
+    pub fn reclassify(&mut self, admission: &Quotas, metadata: bool) -> Result<()> {
         if metadata {
             self.ordinary = None;
         } else if self.ordinary.is_none() {
@@ -627,9 +627,7 @@ impl ConnectionReservation {
 
 /// Reserve an outbound socket for origin metadata, which may use the reserve
 /// that ordinary outbound reservations leave free.
-pub fn reserve_metadata_connection(
-    admission: &Quotas<AdmissionPolicy>,
-) -> Result<ConnectionReservation> {
+pub fn reserve_metadata_connection(admission: &Quotas) -> Result<ConnectionReservation> {
     let role_charge = admission.reserve(None, ResourceClass::OutboundConnection, 1)?;
     let total = admission.reserve(None, ResourceClass::Connection, 1)?;
     Ok(ConnectionReservation {
@@ -641,7 +639,7 @@ pub fn reserve_metadata_connection(
 
 /// Reserve the socket role and total together, rolling back on either rejection.
 pub fn reserve_connection(
-    admission: &Quotas<AdmissionPolicy>,
+    admission: &Quotas,
     role: ResourceClass,
 ) -> Result<ConnectionReservation> {
     if matches!(role, ResourceClass::IngressConnection) {
@@ -672,11 +670,7 @@ pub fn reserve_connection(
 }
 
 #[cfg(test)]
-pub fn reserve_fill(
-    admission: &Quotas<AdmissionPolicy>,
-    cache: &CacheId,
-    persist: bool,
-) -> Result<FillReservation> {
+pub fn reserve_fill(admission: &Quotas, cache: &CacheId, persist: bool) -> Result<FillReservation> {
     let plaintext =
         admission.reserve(Some(cache), ResourceClass::Plaintext, PAGE_BYTES as usize)?;
     let ciphertext = admission.reserve(
@@ -784,7 +778,7 @@ impl Ingress {
             ..Self::new(workers)
         }
     }
-    pub fn install(&self, worker: WorkerId, admission: &Quotas<AdmissionPolicy>) -> Result<()> {
+    pub fn install(&self, worker: WorkerId, admission: &Quotas) -> Result<()> {
         self.handoff
             .install(
                 &worker,
@@ -1044,7 +1038,7 @@ mod tests {
     fn shared_policy_handles_are_send_safe_and_do_not_retain_payloads() {
         fn send_sync<T: Send + Sync>() {}
         send_sync::<AdmissionPolicy>();
-        send_sync::<Charge<AdmissionPolicy>>();
+        send_sync::<Charge>();
         send_sync::<SharedQuotas<AdmissionPolicy>>();
         let admission = Quotas::new(AdmissionPolicy::new(
             crate::test_support::cluster::config(false).limits,
@@ -1242,7 +1236,7 @@ mod tests {
         const CIPHER: usize = PLAIN + 16;
 
         /// 16 pages, 16 dirty pages, 64 queue entries.
-        fn global_capacity() -> flow_control::Quotas<AdmissionPolicy> {
+        fn global_capacity() -> Quotas {
             const CONTEXT: usize = 256;
             let nz = |n: usize| NonZeroUsize::new(n).unwrap();
             let mut limits = crate::test_support::cluster::config(false).limits;

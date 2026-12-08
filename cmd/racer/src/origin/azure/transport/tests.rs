@@ -189,7 +189,7 @@ fn context(key: &str) -> OriginContext {
 }
 
 impl<K: AzureTokenSource> Fixture<K> {
-    fn reserve(&self) -> flow_control::Charge<AdmissionPolicy> {
+    fn reserve(&self) -> crate::admission::Charge {
         self.reactor
             .admission()
             .reserve(

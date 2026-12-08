@@ -452,7 +452,7 @@ version = "0.1.0"
 dependencies = [
  "futures",
  "page-alloc",
- "racer-flow-core",
+ "racer-core",
 ]
 
 [[package]]
@@ -960,7 +960,6 @@ name = "racer-core"
 version = "0.1.0"
 dependencies = [
  "arrayvec",
- "racer-flow-core",
  "racer-wire",
  "sha2",
  "topology",
@@ -988,13 +987,6 @@ dependencies = [
  "sha2",
  "x509-parser",
  "zeroize",
-]
-
-[[package]]
-name = "racer-flow-core"
-version = "0.1.0"
-dependencies = [
- "futures",
 ]
 
 [[package]]

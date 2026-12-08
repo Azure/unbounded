@@ -25,8 +25,9 @@ scenario and a choice stream (seed) always give the same trace hash.
 
 Path: `cmd/racer/core`, crate `racer-core`, lib `racer_core`.
 
-Depends only on `topology`, `racer-wire`, `racer-flow-core` (re-exported as `racer_core::flow`),
-and `sha2`.
+Depends only on `topology`, `racer-wire`, and `sha2`. Its `flow` module holds the pure
+flow-control parts (resource classes, endpoint circuits, adaptive evidence) that `flow-control`
+re-exports.
 
 ### Purity rules
 
@@ -42,6 +43,7 @@ and `sha2`.
 | Module | Contents |
 | --- | --- |
 | `admission` | `ResourceClass`, `Limits`, `Floors`, and `Rules` (progress and weighted admission) |
+| `flow` | `Class`, the flow-control `Error`, endpoint `Circuits` with their probes, and `AdaptiveOutcome` |
 | `cache` | `TickLru`, `OrderedLru`, per-cache reclaim lanes (`Grouping`, `Lanes`), segment value and retention scoring |
 | `prefetch` | Prefetch priorities, owner peer-operation pages and result records, the owner fill budget (`OwnerBudget`), retry backoff |
 | `rng` | `SplitMix64`, the explicit deterministic RNG |

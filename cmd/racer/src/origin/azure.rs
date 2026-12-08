@@ -31,7 +31,7 @@ use self::identity::AzureObject;
 use self::request::{AzureMethod, ByteRange};
 use self::response::{classify, content_range, status, transport_error};
 use super::{MetadataReply, OriginPage};
-use crate::admission::{AdmissionPolicy, ResourceClass};
+use crate::admission::ResourceClass;
 use crate::control::Snapshot;
 use crate::control::cell::PublicationCell;
 use crate::error::{Error, Operation, Result};
@@ -298,7 +298,7 @@ pub struct AzureOrigin<T, K> {
     transport: T,
     tokens: K,
     snapshots: Arc<PublicationCell<Snapshot>>,
-    admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
+    admission: Rc<crate::admission::Quotas>,
     buffers: BufferPool,
     limits: Arc<AzureLimits>,
     /// The last snapshot pruned against. Weak, so the generation is not kept
@@ -311,7 +311,7 @@ impl<T: AzureTransport, K: AzureTokenSource> AzureOrigin<T, K> {
         transport: T,
         tokens: K,
         snapshots: Arc<PublicationCell<Snapshot>>,
-        admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
+        admission: Rc<crate::admission::Quotas>,
         buffers: BufferPool,
         limits: Arc<AzureLimits>,
     ) -> Self {
@@ -370,7 +370,7 @@ impl<T: AzureTransport, K: AzureTokenSource> AzureOrigin<T, K> {
     /// Check the supplied full-page plaintext charge without taking ownership.
     fn validate_reservation(
         &self,
-        reservation: &flow_control::Charge<AdmissionPolicy>,
+        reservation: &crate::admission::Charge,
         object: &ObjectId,
     ) -> Result<()> {
         reservation.validate(
@@ -471,7 +471,7 @@ impl<T: AzureTransport, K: AzureTokenSource> AzureOrigin<T, K> {
     async fn read(
         &self,
         exchange: T::Exchange,
-        reservation: flow_control::Charge<AdmissionPolicy>,
+        reservation: crate::admission::Charge,
         length: u64,
         scope: &RequestScope,
     ) -> Result<PlaintextBuffer> {
@@ -489,7 +489,7 @@ impl<T: AzureTransport, K: AzureTokenSource> AzureOrigin<T, K> {
         &self,
         definition: &OriginDefinition,
         context: &OriginContext,
-        reservation: flow_control::Charge<AdmissionPolicy>,
+        reservation: crate::admission::Charge,
         scope: &RequestScope,
     ) -> Result<MetadataReply> {
         self.validate_reservation(&reservation, &context.object)?;
@@ -625,7 +625,7 @@ impl<T: AzureTransport, K: AzureTokenSource> AzureOrigin<T, K> {
         definition: &OriginDefinition,
         context: &OriginContext,
         page: &PageId,
-        reservation: flow_control::Charge<AdmissionPolicy>,
+        reservation: crate::admission::Charge,
         scope: &RequestScope,
     ) -> Result<OriginPage> {
         if page.version.object != context.object {

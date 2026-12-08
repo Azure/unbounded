@@ -12,7 +12,6 @@
 //!
 //! A waiter's deadline and cancellation are its own; neither ends the shared work.
 
-use crate::admission::AdmissionPolicy;
 use crate::admission::ResourceClass;
 use crate::error::Error;
 use crate::error::Result;
@@ -54,7 +53,7 @@ pub struct Flights {
     /// This worker's detached driver queue, polled during flight turns.
     drivers: Rc<crate::drivers::DriverQueue>,
 
-    pub(super) admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
+    pub(super) admission: Rc<crate::admission::Quotas>,
 
     availability: Rc<crate::control::Availability>,
 
@@ -130,7 +129,7 @@ impl Drop for AdmissionTicket<'_> {
 
 /// Return real Flight credit before notifying the local admission head.
 pub(super) struct FlightCharge {
-    charge: Option<flow_control::Charge<AdmissionPolicy>>,
+    charge: Option<crate::admission::Charge>,
 
     wake: CapacityWake,
 }
@@ -175,7 +174,7 @@ pub struct FlightLeader {
 /// Resources a running driver holds until it finishes.
 struct Retained {
     _resources: crate::telemetry::primitives::Lease,
-    _reservation: flow_control::Charge<AdmissionPolicy>,
+    _reservation: crate::admission::Charge,
 }
 
 /// One caller attached to a flight. It owns its waiter charge and its own deadline.
@@ -187,7 +186,7 @@ pub struct FlightWaiter {
     scope: RequestScope,
     cancellation: racer_io::CancelWait,
     expiry: Option<racer_io::ring::Sleep>,
-    _reservation: flow_control::Charge<AdmissionPolicy>,
+    _reservation: crate::admission::Charge,
 }
 
 /// Result of an acquisition join.
@@ -466,7 +465,7 @@ impl Flights {
     }
 
     pub fn new(
-        admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
+        admission: Rc<crate::admission::Quotas>,
         availability: Rc<crate::control::Availability>,
         clock: racer_io::Clock,
         drivers: Rc<crate::drivers::DriverQueue>,
@@ -494,7 +493,7 @@ impl Flights {
     }
 
     pub fn with_limits(
-        admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
+        admission: Rc<crate::admission::Quotas>,
         availability: Rc<crate::control::Availability>,
         limits: FlightLimits,
         clock: racer_io::Clock,
@@ -590,7 +589,7 @@ impl Flights {
         page: PageId,
         scope: &RequestScope,
         budget: &AcquisitionBudget,
-        prepared_waiter: Option<flow_control::Charge<AdmissionPolicy>>,
+        prepared_waiter: Option<crate::admission::Charge>,
         prepared_flight: Option<FlightCharge>,
     ) -> Result<Joined> {
         scope.check()?;
@@ -649,7 +648,7 @@ impl Flights {
         page: &PageId,
         scope: &RequestScope,
         copy: bool,
-    ) -> Result<flow_control::Charge<AdmissionPolicy>> {
+    ) -> Result<crate::admission::Charge> {
         self.reserve_gated(page, scope, copy, ResourceClass::Waiter)
     }
 
@@ -670,7 +669,7 @@ impl Flights {
         scope: &RequestScope,
         copy: bool,
         class: ResourceClass,
-    ) -> Result<flow_control::Charge<AdmissionPolicy>> {
+    ) -> Result<crate::admission::Charge> {
         let (result, detail) = crate::admission::capture_rejection(&self.admission, || {
             self.admission
                 .reserve(Some(&page.version.object.cache), class, 1)
@@ -702,7 +701,7 @@ impl Flights {
         self: &Rc<Self>,
         page: PageId,
         scope: &RequestScope,
-        reservation: flow_control::Charge<AdmissionPolicy>,
+        reservation: crate::admission::Charge,
         flight: FlightCharge,
     ) -> Result<(FlightLeader, FlightWaiter)> {
         let id = self.next_entry.get();
@@ -737,7 +736,7 @@ impl Flights {
         self: &Rc<Self>,
         page: &PageId,
         scope: &RequestScope,
-        reservation: flow_control::Charge<AdmissionPolicy>,
+        reservation: crate::admission::Charge,
     ) -> Result<FlightWaiter> {
         let cancellation = scope.cancellation.subscribe()?;
         let mut entries = self.entries.borrow_mut();
@@ -895,7 +894,7 @@ impl Flights {
     }
 
     /// Attach a worker-local release notification to a real Flight charge.
-    fn flight_charge(&self, charge: flow_control::Charge<AdmissionPolicy>) -> FlightCharge {
+    fn flight_charge(&self, charge: crate::admission::Charge) -> FlightCharge {
         FlightCharge {
             charge: Some(charge),
             wake: self.capacity_wake.clone(),
@@ -1189,9 +1188,11 @@ mod admission_wake_tests {
                 }
             }
         }
-        let admission = Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(
-            crate::test_support::cluster::config(false).limits,
-        )));
+        let admission = Rc::new(flow_control::Quotas::new(
+            crate::admission::AdmissionPolicy::new(
+                crate::test_support::cluster::config(false).limits,
+            ),
+        ));
         let flights = Rc::new(Flights::new(
             admission.clone(),
             crate::test_support::availability(&env),

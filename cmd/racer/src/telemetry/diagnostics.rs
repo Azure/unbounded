@@ -13,7 +13,7 @@ impl server::Scope for RequestScope {
 /// abandoned connection futures because the reactor retains their buffers.
 pub struct DiagnosticIo {
     pub(crate) reactor: Rc<Reactor>,
-    admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
+    admission: Rc<crate::admission::Quotas>,
     /// `/debug/hardware` working set, helper stack, and result (`HARDWARE_BYTES` of
     /// `RESERVED_BYTES`). Each helper and its session share this charge, so it is
     /// returned only after this owner, every helper, and every response drop it.
@@ -22,7 +22,7 @@ pub struct DiagnosticIo {
 }
 
 /// Thread-safe hardware memory charge shared with detached discovery helpers.
-pub(crate) type HardwareCharge = Arc<flow_control::Charge<AdmissionPolicy>>;
+pub(crate) type HardwareCharge = Arc<crate::admission::Charge>;
 
 /// Portion of `RESERVED_BYTES` funding one hardware discovery, its helper
 /// stack, and its result.
@@ -31,16 +31,13 @@ pub(super) const HARDWARE_BYTES: usize =
 impl DiagnosticIo {
     /// Explicit startup acquisition, using the worker's already-budgeted reactor.
     /// Must run before ordinary request admission fills the memory quota.
-    pub fn attach(
-        reactor: Rc<Reactor>,
-        admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
-    ) -> Result<Self> {
+    pub fn attach(reactor: Rc<Reactor>, admission: Rc<crate::admission::Quotas>) -> Result<Self> {
         Self::attach_configured(reactor, admission, false)
     }
 
     pub(super) fn attach_configured(
         reactor: Rc<Reactor>,
-        admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
+        admission: Rc<crate::admission::Quotas>,
         binary: bool,
     ) -> Result<Self> {
         let slots = CONTROL_SLOTS
@@ -100,7 +97,7 @@ pub(super) fn serve<'a>(
 
 struct DiagnosticHandler<'a> {
     telemetry: &'a Telemetry,
-    admission: &'a flow_control::Quotas<AdmissionPolicy>,
+    admission: &'a crate::admission::Quotas,
     hardware: &'a HardwareCharge,
 }
 impl Handler for DiagnosticHandler<'_> {
@@ -674,11 +671,7 @@ mod tests {
         }
         fn setup(
             env: &racer_io::Env,
-        ) -> (
-            Rc<flow_control::Quotas<AdmissionPolicy>>,
-            Rc<Reactor>,
-            Rc<DiagnosticIo>,
-        ) {
+        ) -> (Rc<crate::admission::Quotas>, Rc<Reactor>, Rc<DiagnosticIo>) {
             let admission = Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(
                 crate::test_support::cluster::config(false).limits,
             )));

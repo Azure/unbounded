@@ -161,7 +161,6 @@ pub mod clock {
 pub mod origin {
     //! Controllable adapter boundary shared by read and client scenarios.
     //! The client, HTTP parser, reactor, and plaintext admission remain production code.
-    use crate::admission::AdmissionPolicy;
     use crate::control::publication::PublicationTarget;
     use crate::http::Codec;
     use crate::memory::BufferPool;
@@ -195,7 +194,7 @@ pub mod origin {
         pub fn client(
             &self,
             snapshots: Rc<PublicationTarget>,
-            admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
+            admission: Rc<crate::admission::Quotas>,
             reactor: Rc<Reactor>,
             buffers: BufferPool,
         ) -> Rc<OriginClient> {
@@ -410,7 +409,7 @@ pub(crate) struct ReadWorker {
     writer: Rc<StoreWriter>,
     memory: Rc<MemoryCache>,
     cache: racer_wire::control::CacheId,
-    admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
+    admission: Rc<crate::admission::Quotas>,
     clock: Rc<SegmentClock>,
     reactor: Rc<Reactor>,
     metrics: crate::telemetry::Metrics,
@@ -439,7 +438,7 @@ impl ReadWorker {
         env: &racer_io::Env,
         cache: CacheDefinition,
         metadata: ObjectMetadata,
-        admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
+        admission: Rc<crate::admission::Quotas>,
         reactor: Rc<Reactor>,
         delivery: Rc<Delivery>,
         window: usize,

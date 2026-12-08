@@ -15,17 +15,21 @@
 //! ownership rules.
 #![deny(unsafe_op_in_unsafe_fn)]
 
-pub use racer_flow_core::{Class, Error, Result, progress};
+/// Progress prediction and bounded synchronous reclamation.
+pub mod progress;
 
+mod adaptive;
+mod handoff;
 mod pool_account;
 
+pub use adaptive::{
+    Adaptive, Config as AdaptiveConfig, Event as AdaptiveEvent, Observer as AdaptiveObserver,
+    Permit as AdaptivePermit,
+};
+pub use handoff::{Admission as HandoffAdmission, Admitted, Handoff, Offer};
 pub use page_alloc::PoolStats;
 pub use pool_account::QuotaPoolAccount;
-pub use racer_flow_core::admission::{
-    Adaptive, Admitted, Circuits, Config as AdaptiveConfig, Event as AdaptiveEvent, Handoff,
-    HandoffAdmission, Observer as AdaptiveObserver, Offer, Outcome as AdaptiveOutcome,
-    Permit as AdaptivePermit, Probe,
-};
+pub use racer_core::flow::{AdaptiveOutcome, Circuits, Class, Error, Probe, Result};
 
 use std::{
     cell::{Cell, RefCell},

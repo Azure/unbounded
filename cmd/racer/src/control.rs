@@ -477,7 +477,7 @@ impl secure::Host for ReactorControlIo {
 impl rest::Io for ReactorControlIo {
     type Reactor = crate::runtime::Reactor;
 
-    type Charge = flow_control::Charge<crate::admission::AdmissionPolicy>;
+    type Charge = crate::admission::Charge;
 
     fn reactor(&self) -> Rc<crate::runtime::Reactor> {
         self.reactor.clone()
