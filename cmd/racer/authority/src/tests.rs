@@ -27,14 +27,18 @@ use std::{
 
 use crate::simulation::{NS, SECRET_UID, node_uid, pod_uid, seed};
 
-/// Unsigned test JWT naming a Pod, valid for an hour of host time.
-fn token(pod: usize) -> String {
-    let exp = std::time::SystemTime::now()
+/// Expiry of test JWTs: an hour of host time from now, in Unix seconds.
+fn token_exp() -> u64 {
+    std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs()
-        + 3600;
-    crate::simulation::token(pod, exp)
+        + 3600
+}
+
+/// Unsigned test JWT naming a Pod, valid for an hour of host time.
+fn token(pod: usize) -> String {
+    crate::simulation::token(pod, token_exp())
 }
 
 /// Run the fake API on its own thread.

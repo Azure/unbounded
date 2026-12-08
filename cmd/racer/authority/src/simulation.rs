@@ -153,6 +153,18 @@ impl FakeKube {
         &self.kube.server
     }
 
+    /// The fake API state, for this crate's tests.
+    #[cfg(test)]
+    pub(crate) fn api(&self) -> &FakeApi {
+        &self.api
+    }
+
+    /// Run `f` on the server's executor, for this crate's tests.
+    #[cfg(test)]
+    pub(crate) fn enter<T>(&self, f: impl FnOnce() -> T) -> T {
+        self.executor.enter(f)
+    }
+
     /// Observation and fault handle; usable while the server runs.
     pub fn view(&self) -> KubeView {
         KubeView(self.api.clone())
