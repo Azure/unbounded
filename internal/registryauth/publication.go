@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"hash/fnv"
+	"strings"
 	"time"
 
 	"k8s.io/apimachinery/pkg/labels"
@@ -61,6 +62,25 @@ const (
 	StateFailed State = "Failed"
 )
 
+// MinKubeletVersion is the oldest kubelet that runs the managed provider: its
+// provider config requests ServiceAccount tokens, which need the
+// KubeletServiceAccountTokenForCredentialProviders feature, on by default from
+// Kubernetes 1.34.
+const MinKubeletVersion = "1.34.0"
+
+// NodeSelector selects the nodes the managed policy applies to: Linux AKS Flex
+// nodes. Only they get the token audience grant, size the restart window, and
+// count toward GantryReady, so a node agent applies a managed policy only on a
+// Node that matches it.
+func NodeSelector() map[string]string {
+	return map[string]string{"kubernetes.io/os": "linux", FlexNodeLabel: FlexNodeValue}
+}
+
+// EligibleNode reports whether a Node with these labels matches NodeSelector.
+func EligibleNode(nodeLabels map[string]string) bool {
+	return labels.SelectorFromSet(NodeSelector()).Matches(labels.Set(nodeLabels))
+}
+
 const (
 	// restartSpacing is the average time between the fleet's kubelet restarts
 	// for a new policy: about 17 restarts per second.
@@ -91,6 +111,10 @@ func (c Config) PolicyID() string {
 // fleet may restart kubelets to apply it.
 type Publication struct {
 	Policy Config `json:"policy"`
+	// PolicyID is Policy's PolicyID as the operator computed it. Nodes report
+	// it as published rather than computing their own, so an agent built
+	// against another version of Config still reports the operator's ID.
+	PolicyID string `json:"policyID,omitempty"`
 	// PublishedAt is when the operator published Policy.
 	PublishedAt time.Time `json:"publishedAt"`
 	// RestartWindowSeconds spreads the nodes' first kubelet restart for Policy
@@ -98,10 +122,27 @@ type Publication struct {
 	RestartWindowSeconds int64 `json:"restartWindowSeconds,omitempty"`
 }
 
-// ParsePublication decodes and validates a PolicyKey document.
+// NewPublication returns the publication of policy at publishedAt for a fleet
+// of nodes.
+func NewPublication(policy Config, publishedAt time.Time, nodes int) Publication {
+	return Publication{
+		Policy:               policy,
+		PolicyID:             policy.PolicyID(),
+		PublishedAt:          publishedAt,
+		RestartWindowSeconds: int64(RestartWindow(nodes) / time.Second),
+	}
+}
+
+// ParsePublication decodes and validates a PolicyKey document. It rejects
+// fields it does not know, so a node never applies a policy it only partly
+// understands, and it clamps RestartWindowSeconds to [0, MaxRestartWindow].
 func ParsePublication(data string) (Publication, error) {
 	var p Publication
-	if err := json.Unmarshal([]byte(data), &p); err != nil {
+
+	decoder := json.NewDecoder(strings.NewReader(data))
+	decoder.DisallowUnknownFields()
+
+	if err := decoder.Decode(&p); err != nil {
 		return Publication{}, fmt.Errorf("parse %s: %w", PolicyKey, err)
 	}
 
@@ -109,7 +150,28 @@ func ParsePublication(data string) (Publication, error) {
 		return Publication{}, fmt.Errorf("invalid %s: %w", PolicyKey, err)
 	}
 
+	if p.PolicyID == "" {
+		p.PolicyID = p.Policy.PolicyID()
+	}
+
+	p.RestartWindowSeconds = min(max(p.RestartWindowSeconds, 0), int64(MaxRestartWindow/time.Second))
+
 	return p, nil
+}
+
+// PublishedPolicyID returns the policy ID a PolicyKey document declares,
+// reading nothing else, or "" when it declares none. A node that cannot parse
+// the document uses it to report the policy it cannot apply.
+func PublishedPolicyID(data string) string {
+	var p struct {
+		PolicyID string `json:"policyID"`
+	}
+
+	if err := json.Unmarshal([]byte(data), &p); err != nil {
+		return ""
+	}
+
+	return p.PolicyID
 }
 
 // RestartWindow is the window over which nodes restart their kubelets for a new
@@ -129,8 +191,13 @@ func (p Publication) RestartAt(nodeName string) time.Time {
 		return p.PublishedAt
 	}
 
+	id := p.PolicyID
+	if id == "" {
+		id = p.Policy.PolicyID()
+	}
+
 	h := fnv.New64a()
-	_, _ = h.Write([]byte(p.Policy.PolicyID() + "/" + nodeName))
+	_, _ = h.Write([]byte(id + "/" + nodeName))
 
 	return p.PublishedAt.Add(time.Duration(h.Sum64() % uint64(window)))
 }

@@ -46,6 +46,43 @@ func TestParsePublication(t *testing.T) {
 	require.ErrorContains(t, err, "parse policy.json")
 }
 
+// A node reports the policy ID the operator published, rejects a document it
+// does not fully understand, and never takes a restart window outside
+// [0, MaxRestartWindow] from a hand-edited ConfigMap.
+func TestParsePublicationContract(t *testing.T) {
+	t.Parallel()
+
+	managed := testManagedConfig(t)
+	encode := func(v any) string {
+		data, err := json.Marshal(v)
+		require.NoError(t, err)
+
+		return string(data)
+	}
+
+	published := NewPublication(managed, time.Unix(100, 0).UTC(), 10)
+	published.PolicyID = "fedcba9876543210"
+
+	got, err := ParsePublication(encode(published))
+	require.NoError(t, err)
+	require.Equal(t, "fedcba9876543210", got.PolicyID, "the published ID is reported as is")
+
+	got, err = ParsePublication(encode(Publication{Policy: managed}))
+	require.NoError(t, err)
+	require.Equal(t, managed.PolicyID(), got.PolicyID, "a document without an ID gets the computed one")
+
+	newer := map[string]any{"policy": map[string]any{"mode": ExternalMode, "futureField": true}, "policyID": "0123456789abcdef"}
+	_, err = ParsePublication(encode(newer))
+	require.ErrorContains(t, err, "futureField")
+	require.Equal(t, "0123456789abcdef", PublishedPolicyID(encode(newer)))
+
+	for window, want := range map[int64]int64{-5: 0, 1 << 62: int64(MaxRestartWindow / time.Second), 30: 30} {
+		got, err := ParsePublication(encode(Publication{Policy: managed, RestartWindowSeconds: window}))
+		require.NoError(t, err)
+		require.Equal(t, want, got.RestartWindowSeconds)
+	}
+}
+
 func TestRestartSpread(t *testing.T) {
 	t.Parallel()
 

@@ -69,7 +69,7 @@ const registryAuthPollInterval = 5 * time.Second
 // registryAuthFleet selects the Linux AKS Flex nodes the registry-auth policy
 // applies to.
 func registryAuthFleet() map[string]string {
-	return map[string]string{"kubernetes.io/os": "linux", registryauth.FlexNodeLabel: registryauth.FlexNodeValue}
+	return registryauth.NodeSelector()
 }
 
 // nodePolicyWait waits for the node agents to apply a registry-auth policy.
@@ -182,7 +182,7 @@ func (w nodePolicyWait) publication(ctx context.Context, policyID string) (regis
 			return false, nil
 		}
 
-		if id := publication.Policy.PolicyID(); id != policyID {
+		if id := publication.PolicyID; id != policyID {
 			lastError = fmt.Errorf("the operator still publishes registry-auth policy %s", id)
 
 			return false, nil
@@ -798,8 +798,8 @@ func (h *attachACRHandler) checkFlexVersions(ctx context.Context) error {
 		}
 
 		v, err := version.ParseGeneric(node.Status.NodeInfo.KubeletVersion)
-		if err != nil || !v.AtLeast(version.MustParseGeneric("1.34.0")) {
-			return fmt.Errorf("flex node %s requires kubelet 1.34 or later for identity-binding image pulls", node.Name)
+		if err != nil || !v.AtLeast(version.MustParseGeneric(registryauth.MinKubeletVersion)) {
+			return fmt.Errorf("flex node %s requires kubelet %s or later for identity-binding image pulls", node.Name, registryauth.MinKubeletVersion)
 		}
 	}
 
