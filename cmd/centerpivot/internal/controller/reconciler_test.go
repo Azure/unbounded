@@ -1195,9 +1195,11 @@ func TestTheMachineKeepsAFinalizerWhileItsStateRecordsAGrant(t *testing.T) {
 	assert.False(t, finalized(h))
 }
 
-// TestKarpenterLeavesANodeAloneWhileItUpdates checks that a node updating
-// carries Karpenter's do-not-disrupt, since a drained node is empty, which
-// consolidation looks for, and that the service removes only one it set.
+// TestKarpenterLeavesANodeAloneWhileItUpdates checks that a node carries
+// Karpenter's do-not-disrupt while it updates, since a drained node is empty,
+// which consolidation looks for, and after, while it uses its slot or is held,
+// since deleting its Machine would take the hold with it; and that the service
+// removes only one it set.
 func TestKarpenterLeavesANodeAloneWhileItUpdates(t *testing.T) {
 	t.Parallel()
 
@@ -1206,6 +1208,87 @@ func TestKarpenterLeavesANodeAloneWhileItUpdates(t *testing.T) {
 
 		return value, ok
 	}
+
+	for name, tt := range map[string]struct {
+		phase   Phase
+		fail    func(*harness)
+		tainted bool
+	}{
+		"a node held with its taint": {
+			phase: PhaseFinalizing, fail: func(h *harness) { h.agentAnswers(Keys.Status, contract.CodeAgentInternalError) }, tainted: true,
+		},
+		"a node holding its app, without its taint": {
+			phase: PhaseRestarting, fail: func(h *harness) { h.agentRestartsInto(running, contract.CodeTargetBootFailed) },
+		},
+	} {
+		t.Run(name+" keeps it until the hold is cleared", func(t *testing.T) {
+			t.Parallel()
+
+			h := newHarness(t)
+			h.runTo(tt.phase)
+			tt.fail(h)
+			require.Equal(t, PhaseHeld, h.reconcile().Phase)
+			require.Equal(t, tt.tainted, h.tainted())
+
+			_, ok := blocked(h)
+			assert.True(t, ok, "once held")
+
+			// Nebraska acknowledges the grant's end, and the workloads the
+			// drain moved recover.
+			h.drainer.recovered = true
+			require.Nil(t, h.reconcile().EndGrant)
+			h.wait(DefaultSettleTime)
+			require.Empty(t, h.reconcile().Workloads)
+
+			_, ok = blocked(h)
+			assert.True(t, ok, "while it's held")
+
+			machine := machineOf(t, h.client, "acl-1")
+			delete(machine.Annotations, names.StateAnnotation)
+			require.NoError(t, h.client.Update(t.Context(), machine))
+			require.Equal(t, PhaseIdle, h.reconcile().Phase)
+
+			_, ok = blocked(h)
+			assert.False(t, ok, "once a person clears the hold")
+			assert.NotContains(t, h.node().Annotations, names.DoNotDisruptAnnotation)
+		})
+	}
+
+	t.Run("kept while a stopped update's workloads recover", func(t *testing.T) {
+		t.Parallel()
+
+		h := newHarness(t)
+		h.runTo(PhaseDraining)
+		h.wait(h.settings().DrainDeadline + time.Second)
+
+		state := h.reconcile()
+		require.Equal(t, PhaseIdle, state.Phase)
+		require.NotEmpty(t, state.Workloads)
+
+		_, ok := blocked(h)
+		assert.True(t, ok, "it still uses its slot")
+
+		h.drainer.recovered = true
+		h.reconcile()
+		h.wait(DefaultSettleTime)
+		require.Empty(t, h.reconcile().Workloads)
+
+		_, ok = blocked(h)
+		assert.False(t, ok)
+	})
+
+	t.Run("set again where something else removed it", func(t *testing.T) {
+		t.Parallel()
+
+		h := newHarness(t)
+		h.runTo(PhaseStaging)
+		h.updateNode(func(node *corev1.Node) { delete(node.Annotations, names.KarpenterDoNotDisrupt) })
+		h.reconcile()
+
+		value, ok := blocked(h)
+		assert.True(t, ok)
+		assert.Equal(t, "true", value)
+	})
 
 	t.Run("set while it updates", func(t *testing.T) {
 		t.Parallel()

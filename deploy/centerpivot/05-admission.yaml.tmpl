@@ -3,9 +3,9 @@
 # later Kubernetes versions are protected too.
 ---
 # centerpivot may change only its updating taint and the update request on
-# Nodes, and Karpenter's do-not-disrupt while it updates them, and a request
-# may name only the Nebraska URL and one of the app IDs of a Site that enables
-# it. The operator sets allowedSources from the Sites: one pair of JSON
+# Nodes, and Karpenter's do-not-disrupt while it updates or holds them, and a
+# request may name only the Nebraska URL and one of the app IDs of a Site that
+# enables it. The operator sets allowedSources from the Sites: one pair of JSON
 # fragments, "server":<url> and "appId":<id>, per app. The request's JSON is
 # written without spaces, and the agent rejects duplicate fields, so a fragment
 # can only match the field it names.
@@ -56,15 +56,16 @@ spec:
           (k in object.metadata.?annotations.orValue({}) && oldObject.metadata.annotations[k] == object.metadata.annotations[k]))
       message: "centerpivot may only change a Node's update-request annotation, and Karpenter's do-not-disrupt"
     # Karpenter's do-not-disrupt changes only together with centerpivot's own
-    # marker: set to "true" where neither is, or removed where the marker says
-    # centerpivot set it. One something else set stays.
+    # marker: set to "true", with the marker "true", where Karpenter's isn't,
+    # or removed where the marker says centerpivot set it. One something else
+    # set stays. The marker alone, as after something else removed Karpenter's,
+    # lets centerpivot set it again.
     - expression: >-
         (object.metadata.?annotations.orValue({})[?'karpenter.sh/do-not-disrupt'] ==
             oldObject.metadata.?annotations.orValue({})[?'karpenter.sh/do-not-disrupt'] &&
           object.metadata.?annotations.orValue({})[?'centerpivot.unbounded-cloud.io/do-not-disrupt'] ==
             oldObject.metadata.?annotations.orValue({})[?'centerpivot.unbounded-cloud.io/do-not-disrupt']) ||
         (!('karpenter.sh/do-not-disrupt' in oldObject.metadata.?annotations.orValue({})) &&
-          !('centerpivot.unbounded-cloud.io/do-not-disrupt' in oldObject.metadata.?annotations.orValue({})) &&
           object.metadata.?annotations.orValue({})[?'karpenter.sh/do-not-disrupt'].orValue('') == 'true' &&
           object.metadata.?annotations.orValue({})[?'centerpivot.unbounded-cloud.io/do-not-disrupt'].orValue('') == 'true') ||
         ('centerpivot.unbounded-cloud.io/do-not-disrupt' in oldObject.metadata.?annotations.orValue({}) &&

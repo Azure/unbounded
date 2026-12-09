@@ -197,6 +197,14 @@ func (s State) Tainted() bool {
 	}
 }
 
+// DoNotDisrupt reports whether the node should carry Karpenter's
+// do-not-disrupt: while it uses a slot, and while it's held, until a person
+// clears the hold. A drained node is empty, which Karpenter's consolidation
+// looks for, and deleting its Machine would take the hold with it.
+func (s State) DoNotDisrupt() bool {
+	return s.UsesSlot() || s.Phase == PhaseHeld
+}
+
 // RequestToWrite returns the request the node should carry, if its phase
 // writes one.
 func (s State) RequestToWrite() *contract.Request {

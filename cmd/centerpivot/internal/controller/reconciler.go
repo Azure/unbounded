@@ -1032,9 +1032,9 @@ func (r *Reconciler) ca(ctx context.Context, settings Settings) (string, error) 
 // its update started on: a Node rebuilt since may report the update's commit,
 // but must not be asked to carry out a step its predecessor was drained for.
 // A request is written only with writeRequest, once the pass has checked its
-// deadlines. While an update is under way, the Node also carries Karpenter's
-// do-not-disrupt, unless something else set it, which the service then leaves
-// alone.
+// deadlines. While the node uses a slot or is held, it also carries
+// Karpenter's do-not-disrupt, unless something else set it, which the service
+// then leaves alone.
 func (r *Reconciler) syncNode(ctx context.Context, node *corev1.Node, state State, writeRequest bool) error {
 	if node == nil {
 		return nil
@@ -1066,11 +1066,11 @@ func (r *Reconciler) syncNode(ctx context.Context, node *corev1.Node, state Stat
 	_, karpenters := patched.Annotations[names.KarpenterDoNotDisrupt]
 	_, ours := patched.Annotations[names.DoNotDisruptAnnotation]
 
-	switch {
-	case state.Phase.Updating() && !karpenters:
+	switch keep := state.DoNotDisrupt(); {
+	case keep && !karpenters:
 		patched.Annotations[names.KarpenterDoNotDisrupt] = "true"
 		patched.Annotations[names.DoNotDisruptAnnotation] = "true"
-	case !state.Phase.Updating() && ours:
+	case !keep && ours:
 		delete(patched.Annotations, names.KarpenterDoNotDisrupt)
 		delete(patched.Annotations, names.DoNotDisruptAnnotation)
 	}
