@@ -140,7 +140,9 @@ def memfds():
             if "racer-staging" in os.readlink(f"/proc/self/fd/{fd}"):
                 n += 1
         except OSError:
-            pass
+            # The descriptor may close between listing and readlink, including the
+            # listdir descriptor itself, so skip it.
+            continue
     return n
 
 
