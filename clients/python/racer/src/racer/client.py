@@ -649,7 +649,13 @@ class Client:
         dest is a HostBuffer (host-read, then stream) or any writable buffer
         (stream only). Object offset o lands at dest_offset + (o - offset).
         """
-        view = memoryview(dest.view if hasattr(dest, "view") else dest).cast("B")
+        if hasattr(dest, "view"):
+            if dest.view is None:
+                raise RacerError("buffer closed")
+            source = dest.view
+        else:
+            source = dest
+        view = memoryview(source).cast("B")
         window = len(view) - dest_offset
         if dest_offset < 0 or window <= 0:
             raise RacerError("invalid destination window")
