@@ -811,16 +811,21 @@ func (r *Reconciler) afterStop(ctx context.Context, p *pass) (State, time.Durati
 		return s, 0, err
 	}
 
-	switch outcome {
-	case notRecovered:
-		r.event(p, corev1.EventTypeWarning, "WorkloadsNotRecovered",
-			"the workloads moved off the node didn't recover in time; giving its update slot back")
-	case settling:
+	if outcome == settling {
 		return s, wait, nil
 	}
 
 	s.Workloads = nil
 	s.RecoveredAt = time.Time{}
+
+	if outcome == notRecovered {
+		note := "the workloads moved off the node didn't recover in time; giving its update slot back"
+		if s.UsesSlot() {
+			note = "the workloads moved off the node didn't recover in time; it keeps its update slot while it keeps its taint"
+		}
+
+		r.event(p, corev1.EventTypeWarning, "WorkloadsNotRecovered", note)
+	}
 
 	return s, 0, nil
 }
@@ -963,11 +968,12 @@ func (r *Reconciler) releaseDeleted(ctx context.Context, machine *unboundedv1alp
 
 // endGrant ends the grant the state has left to end, by telling Nebraska its
 // update failed, as the node. One that can't be ended is let go once it's
-// older than the Site's update timeout: Nebraska has counted it as timed out
-// by then, and the node's next check, if it reaches the same server, finds the
-// update still in progress and ends it then. So a grant on a server that's
-// gone, or was never Nebraska, doesn't keep the node, or its Machine, waiting
-// for good.
+// older than the Site's update timeout, a local cutoff: the Site's timeout is
+// no longer than the Nebraska group's, so Nebraska may still count the grant
+// as in progress until its own timeout, and then counts it as timed out. If
+// the node's next check reaches the same server first, it finds the update
+// still in progress and ends it then. So a grant on a server that's gone, or
+// was never Nebraska, doesn't keep the node, or its Machine, waiting for good.
 func (r *Reconciler) endGrant(ctx context.Context, p *pass) error {
 	grant := p.state.EndGrant
 	if grant == nil {
@@ -985,7 +991,8 @@ func (r *Reconciler) endGrant(ctx context.Context, p *pass) error {
 	if p.now.Sub(grant.At) > p.settings.UpdateTimeout {
 		p.state.EndGrant = nil
 		r.event(p, corev1.EventTypeWarning, "GrantNotEnded", fmt.Sprintf(
-			"the node's Nebraska grant couldn't be ended before Nebraska's update timeout, so it's let go: %v", err))
+			"the node's Nebraska grant couldn't be ended within the Site's updateTimeout, so it's let go; "+
+				"Nebraska counts it as timed out at its own update timeout: %v", err))
 
 		return nil
 	}

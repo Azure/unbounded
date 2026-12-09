@@ -341,8 +341,8 @@ func stuckResult(stuck []stuckGrant) component.Result {
 
 	return component.NotReady(ReasonGrantsNotEnded, fmt.Sprintf(
 		"centerpivot hasn't been able to end Machine %s's Nebraska grant on %s since %s (%d not ended): "+
-			"no update starts from that Nebraska until it's ended, or until centerpivot lets it go once Nebraska "+
-			"counts it as timed out. Check that %s answers update requests",
+			"no update starts from that Nebraska until it's ended, or until centerpivot lets it go once it's "+
+			"older than the Site's updateTimeout. Check that %s answers update requests",
 		first.machine, server, first.Since.UTC().Format(time.RFC3339), len(stuck), server))
 }
 

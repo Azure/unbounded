@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"math/big"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -878,8 +879,9 @@ func TestEndingAGrantIsTriedUntilNebraskaAcknowledgesIt(t *testing.T) {
 }
 
 // TestAGrantThatCantBeEndedIsLetGo checks that a grant Nebraska never
-// acknowledges ending, as on a server that's gone, is let go once Nebraska
-// counts it as timed out, so it doesn't keep the node from updating for good.
+// acknowledges ending, as on a server that's gone, is let go once it's older
+// than the Site's updateTimeout, so it doesn't keep the node from updating for
+// good.
 func TestAGrantThatCantBeEndedIsLetGo(t *testing.T) {
 	t.Parallel()
 
@@ -1666,6 +1668,48 @@ func TestAStoppedUpdateGivesItsSlotBackWhenItsWorkloadsDontRecover(t *testing.T)
 	assert.Equal(t, PhaseIdle, state.Phase, "the update didn't finish, so its version isn't held")
 	assert.Empty(t, state.HeldApp)
 	assert.False(t, state.UsesSlot())
+	assert.Contains(t, h.events(), "giving its update slot back")
+}
+
+// TestANodeHeldWithItsTaintKeepsItsSlotWhenItsWorkloadsDontRecover checks
+// that the Event for workloads that didn't recover doesn't say a node held
+// with its taint gave its slot back: it keeps it until the hold is cleared.
+func TestANodeHeldWithItsTaintKeepsItsSlotWhenItsWorkloadsDontRecover(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	h.runTo(PhaseFinalizing)
+	h.agentAnswers(Keys.Status, contract.CodeAgentInternalError)
+	require.Equal(t, PhaseHeld, h.reconcile().Phase)
+
+	h.wait(DefaultRecoveryDeadline + time.Second)
+
+	state := h.reconcile()
+	assert.Empty(t, state.Workloads)
+	assert.True(t, state.UsesSlot())
+
+	events := h.events()
+	assert.Contains(t, events, "it keeps its update slot while it keeps its taint")
+	assert.NotContains(t, events, "giving its update slot back")
+}
+
+// events returns the Events recorded so far, one per line.
+func (h *harness) events() string {
+	h.t.Helper()
+
+	recorder, ok := h.r.Recorder.(*events.FakeRecorder)
+	require.True(h.t, ok)
+
+	var got []string
+
+	for {
+		select {
+		case event := <-recorder.Events:
+			got = append(got, event)
+		default:
+			return strings.Join(got, "\n")
+		}
+	}
 }
 
 func TestADipAfterTheWorkloadsRecoverIsntTheUpdates(t *testing.T) {

@@ -466,16 +466,18 @@ The service ends a grant when:
    (section 4.9).
 
 A grant Nebraska never acknowledges ending, as on a server that's gone or was
-never Nebraska, is let go once it's older than the Site's `updateTimeout`:
-Nebraska counts it as timed out by then, and the node's next check, if it
-reaches the same server, finds the update still in progress and ends it. So
-it doesn't keep its node, or a deleted Machine (section 4.10), waiting for
-good. While any node has a grant left to end on a Nebraska, no node starts an
-update from it, so an outage doesn't leave a grant to end on every node in
-turn. The service doesn't wait on a Nebraska that didn't answer: it doesn't
-send it requests for a while, longer each time it still doesn't, and
-reconciles several nodes at once, so one that's slow to answer doesn't hold up
-other nodes' deadlines.
+never Nebraska, is let go once it's older than the Site's `updateTimeout`.
+That's a local cutoff: the Site's `updateTimeout` is no longer than the
+group's update timeout, so Nebraska may count the grant as in progress a while
+longer, until it counts it as timed out at its own. If the node's next check
+reaches the same server first, it finds the update still in progress and ends
+it. So a grant that can't be ended doesn't keep its node, or a deleted Machine
+(section 4.10), waiting for good. While any node has a grant left to end on a
+Nebraska, no node starts an update from it, so an outage doesn't leave a grant
+to end on every node in turn. The service doesn't wait on a Nebraska that
+didn't answer: it doesn't send it requests for a while, longer each time it
+still doesn't, and reconciles several nodes at once, so one that's slow to
+answer doesn't hold up other nodes' deadlines.
 
 Each ended grant is recorded in Nebraska as a failed update of that node
 (section 5.3). For a grant the agent's report took, that's a failed update of
@@ -618,9 +620,11 @@ To make a stop visible:
    `centerpivot.unbounded-cloud.io/grant`, keeps the Machine while the state
    records one. A Machine being deleted ends its update at once, as a rebuilt
    Node does, and its finalizer goes when the grant is ended, or once the
-   grant is older than the Site's `updateTimeout`, when Nebraska counts it as
-   timed out anyway, so a deletion is never kept waiting for good. A Machine
-   whose Site no longer enables the service isn't kept.
+   grant is older than the Site's `updateTimeout` (section 4.7), so a deletion
+   is never kept waiting for good. A Machine whose Site no longer enables the
+   service isn't kept. The service doesn't act on a Machine whose Node another
+   Machine also names, a mistake or a forgery, so its grant isn't ended and
+   its finalizer stays until the duplicate is corrected.
 5. **Turning the component off.** Updates past `finalize` finish on the node.
    The service's taint stays on a node it was draining until the component is
    turned on again or a person removes it, as does Karpenter's
