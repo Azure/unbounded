@@ -1202,6 +1202,52 @@ func TestARequestTheNodeRefusesIsHeldAtItsDeadline(t *testing.T) {
 	assert.True(t, h.tainted(), "the node may restart into the new version")
 }
 
+// TestAStepPastItsDeadlineIsntRequested checks that a request recorded by a
+// pass whose Node patch failed isn't written by a later pass once its
+// deadline has passed, before that pass holds the node: the agent could see
+// it, and start a step the service has given up on.
+func TestAStepPastItsDeadlineIsntRequested(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	h.runTo(PhaseDraining)
+
+	h.patchErr = func(obj client.Object) error {
+		if _, ok := obj.(*corev1.Node); ok {
+			return apierrors.NewServiceUnavailable("the API server is overloaded")
+		}
+
+		return nil
+	}
+	require.Error(t, h.tryReconcile())
+	require.Equal(t, PhaseFinalizing, stateOf(t, h.client, "acl-1").Phase)
+	require.Equal(t, contract.OperationStage, h.request().Operation, "the finalize never reached the Node")
+
+	// The Node can be written again only after the finalize's deadline.
+	h.wait(h.settings().StatusDeadline)
+
+	var requests []string
+
+	h.patchErr = func(obj client.Object) error {
+		if node, ok := obj.(*corev1.Node); ok {
+			requests = append(requests, node.Annotations[Keys.Request])
+		}
+
+		return nil
+	}
+
+	state := h.reconcile()
+	assert.Equal(t, PhaseHeld, state.Phase)
+	assert.Contains(t, state.Reason, "didn't answer the finalize request")
+	assert.True(t, h.tainted(), "it may restart into the new version")
+
+	for _, request := range requests {
+		assert.NotContains(t, request, `"operation":"finalize"`)
+	}
+
+	assert.NotContains(t, h.node().Annotations, Keys.Request)
+}
+
 // TestAStoppedUpdateKeepsItsSlotUntilItsWorkloadsRecover checks that an
 // update that stops after its drain began gives its slot back only once the
 // workloads it moved have recovered and the settle time has passed, as one

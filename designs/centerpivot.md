@@ -549,7 +549,9 @@ To make a stop visible:
 
 1. **Leader changes.** All state is on Nodes and Machines, written with each
    object's `resourceVersion`, so a new leader continues where the old one
-   stopped, and two overlapping leaders can't both write a request.
+   stopped, and two overlapping leaders can't both write a request. A request
+   recorded by a pass whose Node write failed is written by a later pass only
+   once that pass finds it still within its deadlines.
 2. **Rebuilds.** Deleting a Node rebuilds the node's nspawn machine. The
    Machine's `state` survives, and `trident-acl-agent` waits for the Node to
    return. While the Node is gone, the Machine uses a slot. The service

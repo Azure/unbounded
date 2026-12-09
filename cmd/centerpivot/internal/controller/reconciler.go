@@ -156,8 +156,9 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	// The Node catches up with the state first, in case the last pass ended
 	// before it did. A failure doesn't stop the pass, so the deadlines still
 	// apply: a request the Node refuses is then held like one the agent never
-	// answered. The end of the pass tries again.
-	if err := r.syncNode(ctx, p.node, p.state); err != nil {
+	// answered. The end of the pass tries again. A request isn't written yet,
+	// in case its deadline has passed since the pass that recorded it.
+	if err := r.syncNode(ctx, p.node, p.state, false); err != nil {
 		log.FromContext(ctx).Error(err, "Bringing the Node up to date failed; trying again after this pass")
 	}
 
@@ -209,7 +210,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 		r.Wake.Signal()
 	}
 
-	if err := r.syncNode(ctx, p.node, next); err != nil {
+	if err := r.syncNode(ctx, p.node, next, true); err != nil {
 		return reconcile.Result{}, err
 	}
 
@@ -978,10 +979,11 @@ func (r *Reconciler) ca(ctx context.Context, settings Settings) (string, error) 
 // the next: the agent's statuses refer to it. A request goes only to the Node
 // its update started on: a Node rebuilt since may report the update's commit,
 // but must not be asked to carry out a step its predecessor was drained for.
-// While an update is under way, the Node also carries Karpenter's
+// A request is written only with writeRequest, once the pass has checked its
+// deadlines. While an update is under way, the Node also carries Karpenter's
 // do-not-disrupt, unless something else set it, which the service then leaves
 // alone.
-func (r *Reconciler) syncNode(ctx context.Context, node *corev1.Node, state State) error {
+func (r *Reconciler) syncNode(ctx context.Context, node *corev1.Node, state State, writeRequest bool) error {
 	if node == nil {
 		return nil
 	}
@@ -996,6 +998,8 @@ func (r *Reconciler) syncNode(ctx context.Context, node *corev1.Node, state Stat
 	switch request := state.RequestToWrite(); {
 	case request != nil && state.NodeUID != "" && node.UID != state.NodeUID:
 		// Not this Node's update: leave its annotations alone.
+	case request != nil && !writeRequest:
+		// Not yet: its deadline may have passed.
 	case request != nil:
 		value, err := request.Marshal()
 		if err != nil {
