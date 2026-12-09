@@ -362,7 +362,8 @@ args:
 
 1. Label the new gateway node.
 2. Verify it appears in the pool: `kubectl get gp <pool> -o yaml`
-3. Wait for routes to update (~10s health check interval).
+3. Wait until site nodes report the new gateway as healthy:
+   `kubectl unbounded net node show <node> peers` (HEALTH column).
 4. Remove old gateway label.
 5. Drain old node if needed.
 
