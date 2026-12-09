@@ -101,6 +101,15 @@ func TestScheduleCountsUnavailableNodes(t *testing.T) {
 	unlabeled := testMachine(t, "gone", &State{Phase: PhaseDraining, Site: "edge"})
 	delete(unlabeled.Labels, unboundedv1alpha3.MachineSiteLabelKey)
 
+	// Without an update under way, such a Machine counts against the Site
+	// the labels kubelet will register its Node with name, or else the Site
+	// its last update took a slot in.
+	configuredUnlabeled := configuredMachine(t, "gone", "acl-nodes")
+	delete(configuredUnlabeled.Labels, unboundedv1alpha3.MachineSiteLabelKey)
+
+	idleUnlabeled := testMachine(t, "gone", &State{Phase: PhaseIdle, Site: "edge", LastCheck: start})
+	delete(idleUnlabeled.Labels, unboundedv1alpha3.MachineSiteLabelKey)
+
 	for name, unavailable := range map[string][]client.Object{
 		"updating":  {testNode(t, "busy", "edge", running), testMachine(t, "busy", &State{Phase: PhaseRestarting})},
 		"cordoned":  {cordoned, testMachine(t, "cordoned", nil)},
@@ -117,6 +126,12 @@ func TestScheduleCountsUnavailableNodes(t *testing.T) {
 		},
 		"no Node, mid-update":                       {testMachine(t, "gone", &State{Phase: PhaseDraining})},
 		"no Node, mid-update, without a site label": {unlabeled},
+		"no Node, without a site label, its configuration naming the Site": {
+			configuredUnlabeled, configurationVersion("acl-nodes", 2, map[string]string{
+				names.ManagedLabel: "true", unboundedv1alpha3.MachineSiteLabelKey: "edge",
+			}),
+		},
+		"no Node, without a site label, last updated in the Site": {idleUnlabeled},
 		"no Node, managed by its MachineConfiguration": {
 			configuredMachine(t, "gone", "acl-nodes"), configurationVersion("acl-nodes", 2, map[string]string{names.ManagedLabel: "true"}),
 		},
@@ -378,6 +393,44 @@ func TestScheduleStartsNothingFromANebraskaWithAGrantToEnd(t *testing.T) {
 		testNode(t, "elsewhere", "core", running), testMachine(t, "elsewhere", nil))
 
 	assert.Equal(t, []string{"elsewhere"}, checking(t, c, "due", "elsewhere"))
+}
+
+// TestScheduleLeavesOutANodeNoLabelPutsInASite checks that a Node whose labels,
+// and its Machine's, name no Site gets no slot, even where its last update
+// took one: it has left the Site.
+func TestScheduleLeavesOutANodeNoLabelPutsInASite(t *testing.T) {
+	t.Parallel()
+
+	unassigned := testMachine(t, "unassigned", &State{Phase: PhaseIdle, Site: "edge", LastCheck: start.Add(-2 * time.Hour)})
+	delete(unassigned.Labels, unboundedv1alpha3.MachineSiteLabelKey)
+
+	c := schedule(t, testSite("edge", ptr.To(intstr.FromInt32(2))),
+		testNode(t, "unassigned", "", running), unassigned,
+		testNode(t, "due", "edge", running), testMachine(t, "due", nil))
+
+	assert.Equal(t, []string{"due"}, checking(t, c, "unassigned", "due"))
+}
+
+// TestScheduleIgnoresGrantsToEndInASiteTurnedOff checks that a grant left to
+// end in a Site that no longer enables the service, which nothing ends, doesn't
+// keep other Sites from updating from the same Nebraska.
+func TestScheduleIgnoresGrantsToEndInASiteTurnedOff(t *testing.T) {
+	t.Parallel()
+
+	core := testSite("core", nil)
+	core.Spec.Components.CenterPivot.Enabled = ptr.To(false)
+
+	ending := testMachine(t, "ending", &State{
+		Phase: PhaseIdle, Site: "core", LastCheck: start,
+		EndGrant: &Grant{Server: "https://nebraska.example.com/v1/update", AppID: aclApp},
+	})
+	ending.Labels[unboundedv1alpha3.MachineSiteLabelKey] = "core"
+
+	c := schedule(t, testSite("edge", nil), core,
+		testNode(t, "ending", "core", running), ending,
+		testNode(t, "due", "edge", running), testMachine(t, "due", nil))
+
+	assert.Equal(t, []string{"due"}, checking(t, c, "due"))
 }
 
 func TestScheduleGivesNoSlotsWithSettingsThatDontFit(t *testing.T) {

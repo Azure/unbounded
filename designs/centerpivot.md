@@ -167,7 +167,10 @@ node shutdown (section 4.6) there.
    Machine has an unfinished MachineOperation, is being deleted, or has no
    Node, as while it's rebuilt. A Machine without its Node counts when the labels kubelet will
    register it with mark it managed: its MachineConfigurationVersion's, or its
-   own. Every node labeled managed counts toward the Site's managed nodes, and
+   own. It counts against the Site its own label names, or, without one, as
+   for Machines kubectl-unbounded's earlier versions bootstrapped, the Site
+   those labels name, or else the one its last update took a slot in. A Node
+   whose labels, and its Machine's, name no Site is in none. Every node labeled managed counts toward the Site's managed nodes, and
    so toward a percentage, and uses a slot while unavailable, even while it
    can't be checked yet, as before node-info publishes its `agent-info`. An operation a selector rollout holds until its turn doesn't
    count, since it doesn't run until the rollout releases it.
@@ -183,7 +186,8 @@ node shutdown (section 4.6) there.
    uses no slot once its moved workloads have recovered.
 4. A node whose last update left a grant to end gets no slot until it's ended
    (section 4.7), and no node gets one to update from the same Nebraska
-   meanwhile.
+   meanwhile. Only grants in Sites that enable the service count: a Site
+   turned off doesn't stop the others.
 5. Among the nodes due for a check, nodes labeled canary go first, then the
    node checked longest ago.
 6. Slots are given out as soon as one frees, and every 30 seconds.
@@ -619,10 +623,15 @@ To make a stop visible:
    whose Site no longer enables the service isn't kept.
 5. **Turning the component off.** Updates past `finalize` finish on the node.
    The service's taint stays on a node it was draining until the component is
-   turned on again or a person removes it, and grants left to end are ended
-   then, so turn it off when no update is under way. A Machine whose update
-   was under way keeps its finalizer meanwhile; one deleted while the
-   component is off waits until a person removes it.
+   turned on again or a person removes it, as does Karpenter's
+   `do-not-disrupt` on a node that used a slot or was held. Grants left to end
+   in a Site turned off are set aside until it's turned on again: nothing ends
+   them, and they don't keep other Sites that use the same Nebraska from
+   updating. So turn it off when no update is under way and no node has a
+   grant left to end, which its `state`'s `endGrant` shows, not only when
+   every node is Idle. A Machine whose update was under way keeps its
+   finalizer meanwhile; one deleted while the component is off waits until a
+   person removes it.
 
 ## 5. Work needed from other teams
 

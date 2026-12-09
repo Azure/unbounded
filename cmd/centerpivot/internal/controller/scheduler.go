@@ -132,12 +132,18 @@ func (s *Scheduler) Schedule(ctx context.Context) error {
 	for i := range machines.Items {
 		machine := &machines.Items[i]
 
+		// Only a Site that enables the service has its grants ended and its
+		// holds cleared: one turned off doesn't stop the others.
 		state := StateOf(machine)
+		if sites[siteOf(nodes[machine.NodeName()], machine, state)] == nil {
+			continue
+		}
+
 		if state.EndGrant != nil {
 			ending[state.EndGrant.Server] = true
 		}
 
-		if state.Phase != PhaseHeld || sites[siteOf(nodes[machine.NodeName()], machine, state)] == nil {
+		if state.Phase != PhaseHeld {
 			continue
 		}
 
@@ -158,7 +164,11 @@ func (s *Scheduler) Schedule(ctx context.Context) error {
 		// node is nil while the Machine's Node doesn't exist.
 		node := nodes[machine.NodeName()]
 		state := StateOf(machine)
-		siteName := siteOf(node, machine, state)
+
+		siteName, err := s.machineSite(ctx, node, machine, state)
+		if err != nil {
+			return err
+		}
 
 		// An update already under way still counts.
 		if machinesOf[machine.NodeName()] > 1 && !state.Phase.Updating() {
@@ -297,6 +307,25 @@ func (s *Scheduler) Schedule(ctx context.Context) error {
 	}
 
 	return nil
+}
+
+// machineSite returns the Site a Machine counts against. One whose Node is
+// gone, without a site label and without an update that took a slot, counts
+// against the Site the labels kubelet will register its Node with name, or,
+// without one, the Site its last update took a slot in, so a node out of
+// service while it's rebuilt still uses a slot there. A Node whose labels, and
+// its Machine's, name no Site is in none.
+func (s *Scheduler) machineSite(ctx context.Context, node *corev1.Node, machine *unboundedv1alpha3.Machine, state State) (string, error) {
+	if site := siteOf(node, machine, state); site != "" || node != nil {
+		return site, nil
+	}
+
+	labels, err := s.nodeLabels(ctx, machine)
+	if err != nil {
+		return "", err
+	}
+
+	return cmp.Or(labels[unboundedv1alpha3.MachineSiteLabelKey], state.Site), nil
 }
 
 // managed reports whether centerpivot updates the node: as its Node's label
