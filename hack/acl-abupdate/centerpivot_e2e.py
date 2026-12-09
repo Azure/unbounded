@@ -371,12 +371,13 @@ def ignition_payload(doc: dict[str, Any], local_api_server: str, api_server: str
 def state_of(machine: dict[str, Any] | None) -> dict[str, Any]:
     """A Machine's centerpivot state; a Machine without one is Idle."""
     value = ((machine or {}).get("metadata", {}).get("annotations") or {}).get(STATE_ANNOTATION)
-    if not value:
+    if value is None:
         return {"phase": "Idle"}
-    try:
-        return json.loads(value)
-    except json.JSONDecodeError:
-        return {"phase": "Unreadable", "raw": value}
+    with contextlib.suppress(json.JSONDecodeError):
+        state = json.loads(value)
+        if isinstance(state, dict) and state.get("phase"):
+            return state
+    return {"phase": "Unreadable", "raw": value}
 
 
 def node_view(node: dict[str, Any] | None, machine: dict[str, Any] | None) -> dict[str, Any]:
@@ -385,6 +386,8 @@ def node_view(node: dict[str, Any] | None, machine: dict[str, Any] | None) -> di
     try:
         info = json.loads(annotations.get(AGENT_INFO, "{}"))
     except json.JSONDecodeError:
+        info = {}
+    if not isinstance(info, dict):
         info = {}
     taints = ((node or {}).get("spec", {}).get("taints")) or []
     state = state_of(machine)
@@ -550,6 +553,12 @@ class VM:
         """The IMAGE_VERSION the VM booted, which trident-acl-agent reports."""
         return self.ssh(". /etc/os-release && echo \"$IMAGE_VERSION\"").stdout.strip()
 
+    def stop_agent(self) -> None:
+        self.ssh(f"sudo systemctl mask --runtime --now {TRIDENT_AGENT}")
+
+    def start_agent(self) -> None:
+        self.ssh(f"sudo systemctl unmask --runtime {TRIDENT_AGENT} && sudo systemctl start {TRIDENT_AGENT}")
+
     def trust(self, ca: str) -> None:
         """Trust the harness's CA, as trident's tests do: in the system store, through
         update-ca-trust, and hashed into /etc/pki/tls/certs, which OpenSSL reads and update-ca-trust
@@ -616,7 +625,7 @@ class E2E:
         return cls(cluster.ClusterSpec.from_dict(record["cluster"]), record)
 
     def save(self) -> None:
-        STATE_FILE.write_text(json.dumps(self.record, indent=2) + "\n")
+        cluster.write_private(STATE_FILE, json.dumps(self.record, indent=2) + "\n")
 
     def kubectl(self, *args: str, input: str | None = None, check: bool = True) -> subprocess.CompletedProcess[str]:
         return self.cluster.kubectl(*args, input=input, check=check)
@@ -743,6 +752,13 @@ class E2E:
         self.load_centerpivot(vm)
         self.kubectl("-n", NAMESPACE, "delete", "pods", "-l", "app.kubernetes.io/name=centerpivot-node-info",
                      "--field-selector", f"spec.nodeName={vm.name}", "--ignore-not-found")
+        # The intentional repave replaces the Node. Keep the joined annotations and taints for
+        # the next restore, but bind them to the verified replacement, not the deleted UID.
+        node = self.cluster.node(vm.name)
+        if not node or node["metadata"].get("labels", {}).get(CONFIG_VERSION_LABEL) != "rebuilt":
+            raise StepError(f"the replacement Node {vm.name} hasn't registered with its rebuild configuration")
+        self.record["nodes"][vm.name]["uid"] = node["metadata"]["uid"]
+        self.save()
 
     def ensure_node(self, vm: VM) -> None:
         """Register vm's Node again if it's gone, as after a rebuild that didn't finish: kubelet
@@ -775,6 +791,29 @@ class E2E:
 
     def site(self, center_pivot_spec: dict[str, Any]) -> None:
         self.apply(site_manifest(self.spec, center_pivot_spec))
+
+    def drain_budget(self, *, block: bool) -> None:
+        spec = {"minAvailable": None, "maxUnavailable": 0} if block else {"maxUnavailable": None, "minAvailable": 1}
+        self.kubectl("-n", WORKLOAD_NAMESPACE, "patch", "pdb", WORKLOAD, "--type=merge", "-p", json.dumps({"spec": spec}))
+
+    def clear_hold(self, name: str, confirm: Callable[[str], None] | None = None) -> None:
+        machine = self.kubectl_json("get", "machine", name)
+        state = state_of(machine)
+        if state.get("phase") != "Held":
+            raise StepError(f"{name} has no readable Held state (phase: {state.get('phase')})")
+        if any(state.get(key) is not None for key in ("grant", "confirm", "endGrant")) or state.get("workloads"):
+            raise StepError(f"wait for {name}'s outstanding grant or workload recovery before clearing its hold")
+        if confirm:
+            scope = f"app {state['heldApp']} across Sites" if state.get("heldApp") else "this node only"
+            confirm(f"Remove the hold on {name} ({scope}): {state.get('reason')}. Updates may resume.")
+        # Don't erase a different state if the Machine changes during the prompt. A status
+        # heartbeat alone doesn't invalidate what the user confirmed.
+        meta = machine["metadata"]
+        path = "/metadata/annotations/" + STATE_ANNOTATION.replace("/", "~1")
+        patch = [{"op": "test", "path": "/metadata/uid", "value": meta["uid"]},
+                 {"op": "test", "path": path, "value": meta["annotations"][STATE_ANNOTATION]},
+                 {"op": "remove", "path": path}]
+        self.kubectl("patch", "machine", name, "--type=json", "-p", json.dumps(patch))
 
     def allow_sources(self, server: str, app_ids: list[str]) -> None:
         patch = [{"op": "replace", "path": "/spec/variables",
@@ -1126,9 +1165,12 @@ class Monitor:
 class Context:
     """One scenario's run: its Nebraska app, its checks, and its artifacts."""
 
-    def __init__(self, e2e: E2E, front: serve.Front, name: str, directory: Path) -> None:
+    def __init__(self, e2e: E2E, front: serve.Front, name: str, directory: Path, *,
+                 step: Callable[[str], None] = lambda _: None, confirm: Callable[[str], None] | None = None) -> None:
         self.e2e = e2e
         self.front = front
+        self.step = step
+        self.confirm = confirm
         self.name = name
         self.directory = directory
         self.update = e2e.record["update"]
@@ -1306,6 +1348,8 @@ def scenario(name: str, description: str) -> Callable[[Scenario], Scenario]:
 @scenario("rolling", "Both nodes update, one at a time, a workload with a PodDisruptionBudget stays available, and "
                      "an unfinished MachineOperation uses the Site's slot, but a held one doesn't")
 def rolling(ctx: Context) -> None:
+    ctx.step("Deploy two replicas with a budget that keeps one available. Give node 1 a suspended operation and "
+             "node 2 an unfinished one. Only the unfinished operation should consume a slot.")
     ctx.deploy_workload()
     # A selector rollout holds the operations whose turn hasn't come, and nothing runs them, so one
     # doesn't keep its node from updating. One that's released and unfinished makes its node
@@ -1316,6 +1360,7 @@ def rolling(ctx: Context) -> None:
                   machine_operation(unfinished, ctx.b.name, "HostPowerOn"))
     # The metric counts since centerpivot started, so the scenario's are what it adds.
     counted = ctx.e2e.phase_counts()
+    ctx.step("Enable a one-slot rollout. Both nodes are due, but the unavailable metric should rise first.")
     ctx.enable()
     with Monitor(ctx.e2e) as ctx.monitor:
         # Both nodes are due at once, so a free slot would be given within this.
@@ -1325,6 +1370,8 @@ def rolling(ctx: Context) -> None:
         ctx.expect(not any(set(phases) & UPDATING_PHASES for phases in seen.values()) and "unavailable" in blocked,
                    f"no node got a slot while {ctx.b.name}'s unfinished MachineOperation made it unavailable",
                    f"phases {seen}; updates blocked by {sorted(blocked)}")
+        ctx.step("Delete the unfinished operation to release the slot. Watch stage and finalize requests alternate "
+                 "with drains and restarts, one node at a time. At least one replica should stay available.")
         ctx.e2e.kubectl("delete", "machineoperation", unfinished)
         log(f"deleted {ctx.b.name}'s unfinished MachineOperation")
         ctx.wait(f"both nodes to update, though a held MachineOperation names {ctx.a.name}",
@@ -1355,12 +1402,15 @@ def rolling(ctx: Context) -> None:
 
 @scenario("silent-agent", "A node whose agent doesn't answer is held on its own, and the other node updates")
 def silent_agent(ctx: Context) -> None:
+    ctx.step("Mark node 1 as the canary and stop its Trident agent with a runtime mask. No one will answer stage.")
     ctx.label(ctx.a, CANARY_LABEL)
     # --runtime: gone at the next boot, and the next scenario restores the snapshot anyway.
-    ctx.a.ssh(f"sudo systemctl mask --runtime --now {TRIDENT_AGENT}")
+    ctx.a.stop_agent()
+    ctx.step("Enable centerpivot. Watch the canary's stage request time out and its Nebraska grant end.")
     ctx.enable()
     with Monitor(ctx.e2e) as ctx.monitor:
         ctx.wait(f"{ctx.a.name} to be held", ctx.phase(ctx.a, "Held"))
+        ctx.step("Inspect the node-only hold: the canary keeps no taint. Let node 2 finish using the freed slot.")
         ctx.wait(f"{ctx.b.name} to update", ctx.updated(ctx.b))
     view = ctx.monitor.latest()["nodes"][ctx.a.name]
     ctx.expect("didn't answer the stage request" in view["reason"], f"{ctx.a.name} is held because its agent didn't answer",
@@ -1384,14 +1434,16 @@ def silent_agent(ctx: Context) -> None:
 @scenario("blocked-drain", "A drain a PodDisruptionBudget blocks past its deadline fails the attempt, "
                            "and the next attempt updates the node")
 def blocked_drain(ctx: Context) -> None:
+    ctx.step("Pause node 2 and deploy the workload. The initial budget allows eviction at the preflight check.")
     ctx.label(ctx.b, PAUSED_LABEL)
     ctx.deploy_workload()
+    ctx.step("Enable centerpivot, then close the disruption budget as soon as node 1 stages. Watch the drain "
+             "miss its deadline, the taint disappear, and Nebraska record a failed attempt.")
     ctx.enable()
-    pdb = ["-n", WORKLOAD_NAMESPACE, "patch", "pdb", WORKLOAD, "--type=merge", "-p"]
     with Monitor(ctx.e2e) as ctx.monitor:
         # A PodDisruptionBudget that refuses at the check gets no grant, so it blocks once staging starts.
         ctx.wait(f"{ctx.a.name} to stage", ctx.phase(ctx.a, "Staging"))
-        ctx.e2e.kubectl(*pdb, json.dumps({"spec": {"minAvailable": None, "maxUnavailable": 0}}))
+        ctx.e2e.drain_budget(block=True)
         log("the PodDisruptionBudget lets no pod go")
         failed = ctx.wait(f"{ctx.a.name}'s drain to miss its deadline",
                           lambda s: s["nodes"][ctx.a.name]["attempts"] >= 1 and not s["nodes"][ctx.a.name]["endGrant"])
@@ -1403,7 +1455,8 @@ def blocked_drain(ctx: Context) -> None:
         ctx.expect(instance.get("status") == nebraska.STATUS_ERROR,
                    f"centerpivot ended {ctx.a.name}'s grant, which Nebraska has as failed",
                    nebraska.status_name(instance.get("status")))
-        ctx.e2e.kubectl(*pdb, json.dumps({"spec": {"maxUnavailable": None, "minAvailable": 1}}))
+        ctx.step("Restore minAvailable: 1. The next attempt can drain and reboot; node 2 remains paused.")
+        ctx.e2e.drain_budget(block=False)
         log("the PodDisruptionBudget lets one pod go again")
         ctx.wait(f"{ctx.a.name} to update", ctx.updated(ctx.a))
     samples = ctx.monitor.all()
@@ -1419,17 +1472,19 @@ def blocked_drain(ctx: Context) -> None:
 @scenario("finalize-hold", "A node whose agent stops answering after it stages is held with its taint, which keeps "
                            "the Site's slot, so the other node waits until the hold is cleared; then both update")
 def finalize_hold(ctx: Context) -> None:
+    ctx.step("Make node 1 the canary and deploy the workload so its drain can be held open.")
     ctx.label(ctx.a, CANARY_LABEL)
     ctx.deploy_workload()
+    ctx.step("Enable the rollout. At Staging, close the budget; at Draining, stop the agent and reopen the budget. "
+             "Watch finalize go unanswered. The held canary keeps its taint and the Site's slot.")
     ctx.enable()
-    pdb = ["-n", WORKLOAD_NAMESPACE, "patch", "pdb", WORKLOAD, "--type=merge", "-p"]
     with Monitor(ctx.e2e) as ctx.monitor:
         # The budget holds the drain up until the agent is stopped, so the agent can't finalize first.
         ctx.wait(f"{ctx.a.name} to stage", ctx.phase(ctx.a, "Staging"))
-        ctx.e2e.kubectl(*pdb, json.dumps({"spec": {"minAvailable": None, "maxUnavailable": 0}}))
+        ctx.e2e.drain_budget(block=True)
         ctx.wait(f"{ctx.a.name} to drain", ctx.phase(ctx.a, "Draining"))
-        ctx.a.ssh(f"sudo systemctl mask --runtime --now {TRIDENT_AGENT}")
-        ctx.e2e.kubectl(*pdb, json.dumps({"spec": {"maxUnavailable": None, "minAvailable": 1}}))
+        ctx.a.stop_agent()
+        ctx.e2e.drain_budget(block=False)
         log(f"{ctx.a.name}'s agent is stopped, and its drain goes on")
         held = ctx.wait(f"{ctx.a.name} to be held", ctx.phase(ctx.a, "Held"))
         ctx.wait(f"the workloads {ctx.a.name}'s drain moved to recover", lambda s: s["nodes"][ctx.a.name]["workloads"] == 0)
@@ -1437,8 +1492,9 @@ def finalize_hold(ctx: Context) -> None:
         time.sleep(SCHEDULE_SECONDS)
         blocked = ctx.e2e.blocked()
         # Cleared as a person would, once the agent works again.
-        ctx.a.ssh(f"sudo systemctl unmask --runtime {TRIDENT_AGENT} && sudo systemctl start {TRIDENT_AGENT}")
-        ctx.e2e.kubectl("annotate", "machine", ctx.a.name, f"{STATE_ANNOTATION}-")
+        ctx.step("Inspect the blocked metric and the canary's taint. Restart its agent before clearing the hold.")
+        ctx.a.start_agent()
+        ctx.e2e.clear_hold(ctx.a.name, ctx.confirm)
         log(f"cleared {ctx.a.name}'s hold")
         ctx.wait("both nodes to update", lambda s: ctx.updated(ctx.a)(s) and ctx.updated(ctx.b)(s), 2 * UPDATE_SECONDS)
     samples = ctx.monitor.all()
@@ -1468,7 +1524,10 @@ def finalize_hold(ctx: Context) -> None:
 
 @scenario("boot-failure", "A node that can't boot the new version falls back and is held, which stops its app")
 def boot_failure(ctx: Context) -> None:
+    ctx.step("Mark node 1 as the canary. Its own check will take the first grant.")
     ctx.label(ctx.a, CANARY_LABEL)
+    ctx.step("Enable the update and arm fail-next-boot during staging. Watch firmware fall back to the old copy "
+             "and the Machine record a hold with an app ID.")
     ctx.enable()
     failer: subprocess.Popen[str] | None = None
     try:
@@ -1482,6 +1541,7 @@ def boot_failure(ctx: Context) -> None:
             ctx.expect(failer.returncode == 0, f"{ctx.a.name}'s first boot of the new version failed",
                        cluster.last_lines(output, 6))
             # The scheduler would give the slot within a check interval and its own interval.
+            ctx.step("Inspect the booted version and the app-wide hold. Check that node 2 gets no slot.")
             time.sleep(parse_duration(SETTINGS["checkInterval"]) + 60)
     finally:
         if failer and failer.poll() is None:
@@ -1510,11 +1570,15 @@ def boot_failure(ctx: Context) -> None:
 def rebuild(ctx: Context) -> None:
     if "configuration" not in ctx.e2e.record:
         raise StepError("this environment's VMs have no MachineConfiguration; `down`, then `up` again")
+    ctx.step("Mark the canary and publish an OnDelete configuration with one changed label. Inspect the Nodes "
+             "before either is replaced.")
     ctx.label(ctx.a, CANARY_LABEL)
     number = ctx.e2e.publish_rebuild()
     machines = {vm.name: vm.machine() for vm in (ctx.a, ctx.b)}
     # The other node's Node goes before centerpivot is on, so there's no pass in which its slot is
     # free. Its Machine, without a Node, is managed only through its configuration's labels.
+    ctx.step("Assign the new version and delete node 2 before enabling the rollout. Its missing Node consumes a "
+             "slot. Once it returns, delete node 1 during staging. Watch the old request end at the UID change.")
     ctx.e2e.rebuild(ctx.b, number)
     ctx.enable(**REBUILD_SETTINGS)
     with Monitor(ctx.e2e) as ctx.monitor:
@@ -1531,6 +1595,7 @@ def rebuild(ctx: Context) -> None:
         ctx.wait(f"{ctx.a.name}'s update to end with its rebuild",
                  lambda s: "rebuilt" in s["nodes"][ctx.a.name]["reason"], REBUILD_SECONDS)
         ctx.e2e.after_rebuild(ctx.a, machines[ctx.a.name])
+        ctx.step("Inspect the replacement Nodes. Let both finish; their new requests must not reuse the old stage ID.")
         ctx.wait("both nodes to update", lambda s: ctx.updated(ctx.a)(s) and ctx.updated(ctx.b)(s), 2 * UPDATE_SECONDS)
     samples = ctx.monitor.all()
     rebuilt = [s["nodes"][ctx.a.name] for s in samples
@@ -1550,7 +1615,10 @@ def rebuild(ctx: Context) -> None:
 def next_grant(ctx: Context) -> None:
     # Only the first node updates, and only once: it's paused as it finalizes, so no slot starts an
     # update to the later version, which no image has.
+    ctx.step("Pause node 2. Only node 1 should ask Nebraska for this update.")
     ctx.label(ctx.b, PAUSED_LABEL)
+    ctx.step("Enable centerpivot. As node 1 finalizes, pause future checks and move the channel to a later "
+             "version of the same COSI. The agent's completion report can take that next grant.")
     ctx.enable()
     assert ctx.app is not None
     later = later_version(ctx.target)
@@ -1563,6 +1631,8 @@ def next_grant(ctx: Context) -> None:
         ctx.e2e.nebraska.point_channel(ctx.app, package)
         log(f"the channel offers {later} now, so the agent's report that {ctx.a.name} updated takes a grant of it")
         ctx.wait(f"{ctx.a.name} to update", ctx.updated(ctx.a))
+    ctx.step("Inspect Nebraska and the Omaha reports: Complete for the installed version, then a new grant ended "
+             "as failed. Check the NextGrantEnded event and that no second update was installed.")
     view = ctx.monitor.latest()["nodes"][ctx.a.name]
     ctx.expect(ctx.a.version() == ctx.target, f"{ctx.a.name} booted {ctx.target}", f"it runs {ctx.a.version()}")
     ctx.expect(not view["grant"] and not view["confirm"] and not view["endGrant"],
