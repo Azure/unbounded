@@ -402,6 +402,119 @@ fn copy_and_peer_faults_are_reported_and_traced() {
 }
 
 #[test]
+fn copies_and_fences_cross_context_handles_of_one_gpu() {
+    // Separate retains of one GPU's primary context are the same CUDA
+    // context. A stream from one handle can copy and fence imports made
+    // through another.
+    let (gpu, simulation, _environment) = gpu(1);
+    let importer = gpu.context(0).unwrap();
+    let runner = gpu.context(0).unwrap();
+    let (source_fd, size) = allocation(&simulation, 0);
+    let (destination_fd, _) = allocation(&simulation, 0);
+    let source_bytes = pattern(&source_fd, size, 0x6d);
+    let before = pattern(&destination_fd, size, 0x21);
+    let source = importer
+        .import(source_fd.try_clone().unwrap(), size, 0..size)
+        .unwrap();
+    let destination = importer
+        .import(destination_fd.try_clone().unwrap(), size, 0..size)
+        .unwrap();
+    let stream = runner.stream().unwrap();
+    let pool = importer.event_pool(2);
+    simulation.pause();
+    stream.copy(&destination, 512, &source, 4096, 8192).unwrap();
+    let fence = stream.fence_in(&pool).unwrap();
+    assert_eq!((stream.held_imports(), fence.held_imports()), (0, 2));
+    simulation.resume();
+    fence.wait().unwrap();
+    assert_eq!(fence.held_imports(), 0);
+    assert_eq!(
+        simulation::read_allocation(&destination_fd, 512, 8192),
+        source_bytes[4096..12288]
+    );
+    let after = simulation::read_allocation(&destination_fd, 0, size as usize);
+    assert_eq!(after[..512], before[..512], "bytes below the copy changed");
+    assert_eq!(
+        after[8704..],
+        before[8704..],
+        "bytes above the copy changed"
+    );
+    drop(fence);
+    assert_eq!(pool.idle(), 1);
+    drop((stream, source, destination, importer, runner, pool));
+    assert_eq!(gpu.leaked(), 0);
+    assert_eq!(simulation.violations(), 0);
+    assert_eq!(simulation.live(), simulation::Live::default());
+}
+
+#[test]
+fn copies_and_fences_reject_other_devices_and_backends() {
+    let (simulation, _environment) = simulation(2);
+    let first = Gpu::load().unwrap();
+    let second = Gpu::load().unwrap();
+    let importer = first.context(0).unwrap();
+    let runner = second.context(0).unwrap();
+    let other_gpu = second.context(1).unwrap();
+    let (source_fd, size) = allocation(&simulation, 0);
+    let (destination_fd, _) = allocation(&simulation, 0);
+    let destination = importer.import(destination_fd, size, 0..size).unwrap();
+    let source = importer
+        .import(source_fd.try_clone().unwrap(), size, 0..size)
+        .unwrap();
+    let stream = runner.stream().unwrap();
+    assert_eq!(
+        stream.copy(&destination, 0, &source, 0, 1).err(),
+        Some(Error::InvalidRequest),
+        "the source belongs to another backend"
+    );
+    let local_source = runner
+        .import(source_fd.try_clone().unwrap(), size, 0..size)
+        .unwrap();
+    assert_eq!(
+        stream.copy(&destination, 0, &local_source, 0, 1).err(),
+        Some(Error::InvalidRequest),
+        "the destination belongs to another backend"
+    );
+    let (other_fd, _) = allocation(&simulation, 1);
+    let other_destination = other_gpu.import(other_fd, size, 0..size).unwrap();
+    assert_eq!(
+        stream
+            .copy(&other_destination, 0, &local_source, 0, 1)
+            .err(),
+        Some(Error::WrongDevice),
+        "the destination is on another GPU"
+    );
+    let other_backend_pool = importer.event_pool(1);
+    assert_eq!(
+        stream.fence_in(&other_backend_pool).err(),
+        Some(Error::InvalidRequest),
+        "the pool belongs to another backend"
+    );
+    let other_gpu_pool = other_gpu.event_pool(1);
+    assert_eq!(
+        stream.fence_in(&other_gpu_pool).err(),
+        Some(Error::WrongDevice),
+        "the pool belongs to another GPU"
+    );
+    drop((
+        stream,
+        local_source,
+        source,
+        destination,
+        other_destination,
+        importer,
+        runner,
+        other_gpu,
+        other_backend_pool,
+        other_gpu_pool,
+    ));
+    assert_eq!(first.leaked(), 0);
+    assert_eq!(second.leaked(), 0);
+    assert_eq!(simulation.live(), simulation::Live::default());
+    drop((first, second));
+}
+
+#[test]
 fn imports_close_the_callers_descriptor() {
     let (gpu, simulation, _environment) = gpu(1);
     let context = gpu.context(0).unwrap();

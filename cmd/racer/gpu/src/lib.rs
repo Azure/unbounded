@@ -717,9 +717,10 @@ impl Stream {
 
     /// Queue a copy of `length` bytes from `source` at `source_offset` to
     /// `destination` at `destination_offset`. Both ranges must lie inside
-    /// their import's window. `destination` must live on this stream's GPU;
-    /// `source` may live on another GPU that granted this one read access
-    /// with [`ImportedAllocation::grant_read`]. The stream holds both imports
+    /// their import's window. `destination` must live on this stream's GPU,
+    /// whichever context handle imported it; `source` may live on another GPU
+    /// that granted this one read access with
+    /// [`ImportedAllocation::grant_read`]. The stream holds both imports
     /// until its work is known to have completed.
     ///
     /// The ranges must not overlap when both imports map the same
@@ -733,10 +734,17 @@ impl Stream {
         length: u64,
     ) -> Result<()> {
         let (to, from) = (&destination.0, &source.0);
-        if !Arc::ptr_eq(&from.context.0.shared, self.shared()) {
+        let shared = self.shared();
+        // Imports from another backend cannot name anything this stream runs
+        // on, even when the device ordinals match.
+        if !Arc::ptr_eq(shared, &from.context.0.shared)
+            || !Arc::ptr_eq(shared, &to.context.0.shared)
+        {
             return Err(Error::InvalidRequest);
         }
-        if !Arc::ptr_eq(&to.context.0, &self.context.0) || !from.readable_by(self.ordinal()) {
+        // Separate handles for one GPU retain the same primary context, so
+        // the device ordinal identifies the context the copy runs in.
+        if to.context.ordinal() != self.ordinal() || !from.readable_by(self.ordinal()) {
             return Err(Error::WrongDevice);
         }
         to.inside(destination_offset, length)?;
@@ -771,9 +779,14 @@ impl Stream {
         self.record(raw, None)
     }
 
-    /// [`Stream::fence`] with an event from `pool`.
+    /// [`Stream::fence`] with an event from `pool`. The pool may come from any
+    /// context handle for this stream's GPU.
     pub fn fence_in(&self, pool: &EventPool) -> Result<Fence> {
-        if !Arc::ptr_eq(&pool.0.context.0, &self.context.0) {
+        let shared = self.shared();
+        if !Arc::ptr_eq(shared, &pool.0.context.0.shared) {
+            return Err(Error::InvalidRequest);
+        }
+        if pool.ordinal() != self.ordinal() {
             return Err(Error::WrongDevice);
         }
         let raw = pool.take()?;
