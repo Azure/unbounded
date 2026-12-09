@@ -1,6 +1,6 @@
 //! Safe API behavior on the simulation backend: discovery, import windows,
 //! decrypt verdicts, lifetimes, fault injection and leak counting.
-#![cfg(feature = "simulation")]
+#![cfg(feature = "dst")]
 
 use racer_gpu::{
     DecryptRequest, Destination, Error, Gpu, Verdict,

@@ -744,6 +744,7 @@ mod destination_disconnect {
                 crate::test_support::availability_for(env, vec![CacheId(CACHE.into())]),
                 racer_io::Clock::host(),
                 Rc::new(crate::drivers::DriverQueue::new(1024)),
+                crate::test_support::timers(env),
             ));
             let service = Rc::new(PendingPage {
                 flights: flights.clone(),

@@ -34,6 +34,7 @@ use racer_core::read::flight;
 use racer_core::read::flight::{Ticket, WakeTarget};
 use std::cell::RefCell;
 use std::future::poll_fn;
+use std::pin::Pin;
 use std::rc::Rc;
 use std::task::Context;
 use std::task::Poll;
@@ -54,7 +55,8 @@ pub struct Flights {
 
     waiting: racer_io::xthread::offload::AdmissionQueue<PageId>,
 
-    admission_deadlines: Rc<racer_io::deadline::Registry>,
+    /// Wakes parked admission waiters and acquisitions at their deadlines.
+    timers: Rc<crate::runtime::Reactor>,
 
     capacity_wake: CapacityWake,
 
@@ -118,8 +120,8 @@ pub use flight::FlightLimits;
 type FlightHashState = std::collections::hash_map::RandomState;
 #[cfg(any(test, feature = "dst"))]
 type FlightHashState = crate::runtime::HashState;
-/// Production page flight payloads; the same [`flight::PageFlightTable`] family the core
-/// `WorkerCore` owns, instantiated with real pages, wakers, and admission charges.
+/// Production page flight payloads: the [`flight::PageFlightTable`] family instantiated with
+/// real pages, wakers, and admission charges.
 pub(super) struct ProductionFlights;
 
 impl flight::PageFlightTypes for ProductionFlights {
@@ -335,7 +337,7 @@ pub struct FlightOperation {
     pub(super) operation: flight::Operation,
     /// Wake at the deadline of the waiter the operation currently serves, so
     /// a handed-over operation observes the end of its last adopter.
-    alarm: Option<(Instant, racer_io::deadline::Registration)>,
+    alarm: Option<(Instant, racer_io::ring::Sleep)>,
 }
 impl FlightOperation {
     pub fn complete(self) -> Result<()> {
@@ -374,20 +376,20 @@ impl FlightOperation {
     }
 
     /// [`FlightOperation::cancellation_requested`], registering `cx` to be woken at the current
-    /// leader's deadline. The worker expires the alarm through [`Flights::poll_with_context`].
+    /// leader's deadline on the worker reactor's timer heap.
     pub(super) fn poll_cancellation(&mut self, cx: &mut Context<'_>) -> bool {
         let Some(deadline) = self.leader_deadline(Some(cx.waker())) else {
             self.alarm = None;
             return true;
         };
         if self.alarm.as_ref().is_none_or(|(at, _)| *at != deadline) {
-            match self.flights.admission_deadlines.register(deadline) {
-                Ok(registration) => self.alarm = Some((deadline, registration)),
+            match self.flights.timers.timer(deadline) {
+                Ok(timer) => self.alarm = Some((deadline, timer)),
                 Err(_) => return true,
             }
         }
-        if let Some((_, alarm)) = &self.alarm
-            && alarm.poll_expired(cx).is_ready()
+        if let Some((_, alarm)) = &mut self.alarm
+            && Pin::new(alarm).poll(cx).is_ready()
         {
             // Expired between the refresh and now; the next poll re-evaluates.
             self.alarm = None;
@@ -680,6 +682,7 @@ impl Flights {
         availability: Rc<crate::control::Availability>,
         clock: racer_io::Clock,
         drivers: Rc<crate::drivers::DriverQueue>,
+        timers: Rc<crate::runtime::Reactor>,
     ) -> Self {
         let limits = FlightLimits {
             entries: admission.policy().limits().flights.get(),
@@ -702,7 +705,7 @@ impl Flights {
             waiting: racer_io::xthread::offload::AdmissionQueue::new(
                 admission.policy().limits().queue_entries,
             ),
-            admission_deadlines: Rc::default(),
+            timers,
             capacity_wake: Rc::default(),
             clock,
         }
@@ -714,6 +717,7 @@ impl Flights {
         limits: FlightLimits,
         clock: racer_io::Clock,
         drivers: Rc<crate::drivers::DriverQueue>,
+        timers: Rc<crate::runtime::Reactor>,
     ) -> Result<Self> {
         if limits.entries == 0
             || limits.waiters_per_flight == 0
@@ -737,7 +741,7 @@ impl Flights {
             waiting: racer_io::xthread::offload::AdmissionQueue::new(
                 admission.policy().limits().queue_entries,
             ),
-            admission_deadlines: Rc::default(),
+            timers,
             capacity_wake: Rc::default(),
             clock,
         })
@@ -1059,14 +1063,14 @@ impl Flights {
         }
         let reservation = reservation?;
         let cancellation = scope.cancellation.subscribe()?;
-        let expiry = self.admission_deadlines.register(deadline)?;
+        let mut expiry = self.timers.timer(deadline)?;
         let mut ticket: Option<AdmissionTicket<'_>> = None;
         let mut reason = crate::telemetry::WaitGate::AdmissionFailed;
         let mut cause = None;
         let mut expiry_snapshot = None;
         let flight = poll_fn(|cx| {
             cancellation.register(cx.waker());
-            let _ = expiry.poll_expired(cx);
+            let _ = Pin::new(&mut expiry).poll(cx);
             if let Err(error) = scope.check() {
                 reason = if error == Error::Canceled {
                     crate::telemetry::WaitGate::Canceled
@@ -1255,12 +1259,18 @@ impl Flights {
         self.expiry_snapshot(now, now, None)
     }
 
+    /// The reactor whose timers wake this table's waiters.
+    #[cfg(test)]
+    pub(super) fn timers(&self) -> &Rc<crate::runtime::Reactor> {
+        &self.timers
+    }
+
     /// Inspect admission ownership in lifecycle regressions.
     #[cfg(test)]
     pub(super) fn admission_state(&self) -> (usize, usize, bool) {
         (
             self.waiting.len(),
-            self.admission_deadlines.len(),
+            self.timers.timers(),
             self.capacity_wake.borrow().is_some(),
         )
     }
@@ -1508,19 +1518,13 @@ impl Flights {
 
     pub fn poll_with_context(&self, cx: &mut Context<'_>, work_budget: usize) -> Result<()> {
         self.drivers.poll(cx, work_budget);
-        self.admission_deadlines.poll(self.clock.now(), work_budget);
         self.sweep_budgeted(work_budget)
     }
 
     /// Earliest live registration deadline for the worker's timer queue. Poll
     /// flights at this instant even if no transport completion wakes the worker.
     pub fn next_deadline(&self) -> Option<Instant> {
-        self.table
-            .borrow()
-            .next_deadline()
-            .into_iter()
-            .chain(self.admission_deadlines.next_deadline())
-            .min()
+        self.table.borrow().next_deadline().into_iter().min()
     }
 
     fn sweep_budgeted(&self, work_budget: usize) -> Result<()> {
@@ -1824,6 +1828,7 @@ mod admission_wake_tests {
             crate::test_support::availability(&env),
             racer_io::Clock::host(),
             std::rc::Rc::new(crate::drivers::DriverQueue::new(1024)),
+            crate::test_support::timers(&env),
         ));
         let page = crate::memory::tests::bundle_for(
             &admission,

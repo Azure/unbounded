@@ -54,7 +54,7 @@ pub mod rules;
 mod seat;
 mod server;
 mod shared;
-#[cfg(any(test, feature = "sim"))]
+#[cfg(any(test, feature = "dst"))]
 pub mod simulation;
 mod sync;
 #[cfg(test)]

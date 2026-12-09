@@ -579,6 +579,7 @@ mod flight {
                     },
                     racer_io::Clock::host(),
                     std::rc::Rc::new(crate::drivers::DriverQueue::new(1024)),
+                    crate::test_support::timers(&env),
                 )
                 .unwrap(),
             );
@@ -791,6 +792,7 @@ mod flight {
                 let before = count.count();
                 clock.advance(Duration::from_millis(if original_expires { 61 } else { 1 }));
                 flights.poll_with_context(&mut cx, 8).unwrap();
+                flights.timers().poll_budgeted(8).unwrap();
                 assert!(count.count() > before);
                 let expected = if original_expires {
                     Error::DeadlineExceeded
@@ -1838,6 +1840,7 @@ mod flight {
                 limits,
                 env.ctx.clock.clone(),
                 std::rc::Rc::new(crate::drivers::DriverQueue::new(1024)),
+                crate::test_support::timers(env),
             )
             .unwrap(),
         )

@@ -276,50 +276,22 @@ impl PeerServer {
             loop {
                 scope.check()?;
                 if let AcceptMode::Distributed(ingress) = &self.accept {
-                    reactor
-                        .retry_overloaded(scope, || {
-                            reactor.readiness_with_lease(fd.clone(), libc::POLLIN as u32, (), scope)
-                        })
+                    let accepted = reactor
+                        .retry_overloaded(scope, || reactor.accept(fd.clone(), scope))
                         .await?;
                     scope.check()?;
-                    // With every worker's peer ingress in use, accept the connection only to
-                    // refuse it, rather than leave it in the kernel accept queue until the
-                    // sender's attempt times out (`refuse`).
-                    let offer = match ingress.reserve(futures::task::noop_waker_ref()) {
-                        Ok(offer) => offer,
-                        Err(Error::Overloaded) => {
-                            match fd.try_accept() {
-                                Ok(accepted) => self.refuse(&accepted),
-                                Err(error)
-                                    if matches!(
-                                        error.kind(),
-                                        std::io::ErrorKind::WouldBlock
-                                            | std::io::ErrorKind::Interrupted
-                                    ) => {}
-                                Err(_) => return Err(Error::Io),
-                            }
-                            continue;
-                        }
+                    // With every worker's peer ingress in use, refuse the connection
+                    // rather than leave the sender waiting until its attempt times out.
+                    match ingress.reserve(futures::task::noop_waker_ref()) {
+                        Ok(offer) => offer.deliver(
+                            self.configure_accepted(accepted)?
+                                .into_host()
+                                .map_err(|_| Error::InvalidConfiguration)?,
+                            crate::admission::Kind::Peer,
+                        )?,
+                        Err(Error::Overloaded) => self.refuse(&accepted),
                         Err(error) => return Err(error),
-                    };
-                    let accepted = match fd.try_accept() {
-                        Ok(fd) => fd,
-                        Err(error)
-                            if matches!(
-                                error.kind(),
-                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
-                            ) =>
-                        {
-                            continue;
-                        }
-                        Err(_) => return Err(Error::Io),
-                    };
-                    offer.deliver(
-                        self.configure_accepted(accepted)?
-                            .into_host()
-                            .map_err(|_| Error::InvalidConfiguration)?,
-                        crate::admission::Kind::Peer,
-                    )?;
+                    }
                     continue;
                 }
                 if active.len() >= maximum {

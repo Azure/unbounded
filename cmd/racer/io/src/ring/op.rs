@@ -1,7 +1,7 @@
 //! Backend-neutral operation descriptions and their kernel lowering.
 //!
 //! Every pointer in an [`Op`] references memory owned by the operation's slot
-//! (its owner cell or scratch), which outlives the original and any cancel CQE.
+//! (its owner cell or scratch), which outlives the original CQE.
 use io_uring::{opcode, squeue, types};
 use std::os::fd::RawFd;
 
@@ -193,7 +193,7 @@ impl Op {
                 .build(),
             Self::Accept { fd: f } => {
                 opcode::Accept::new(fd(f), std::ptr::null_mut(), std::ptr::null_mut())
-                    .flags(libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK)
+                    .flags(libc::SOCK_CLOEXEC)
                     .build()
             }
             Self::Connect { fd: f, addr, len } => opcode::Connect::new(fd(f), addr, len).build(),

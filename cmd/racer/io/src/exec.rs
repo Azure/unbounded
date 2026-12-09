@@ -77,6 +77,24 @@ struct Shared {
     owner: u64,
 
     notify: Option<Arc<WakeHandle>>,
+
+    /// Waker of the task that polls a nested executor, woken whenever a task
+    /// is queued. An `Arc` so cloning it never runs caller waker code.
+    poll_owner: Mutex<Option<Arc<Waker>>>,
+}
+
+impl Shared {
+    /// Wake the nested executor's polling owner, if any, outside the lock.
+    fn wake_poll_owner(&self) {
+        let owner = self
+            .poll_owner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(owner) = owner {
+            owner.wake_by_ref();
+        }
+    }
 }
 
 /// One task's waker.
@@ -109,6 +127,7 @@ impl Wake for TaskWaker {
         {
             notify.wake();
         }
+        self.shared.wake_poll_owner();
     }
 }
 
@@ -143,6 +162,7 @@ impl LocalExecutor {
                 queue: Mutex::new(VecDeque::new()),
                 owner: thread_token(),
                 notify: wake,
+                poll_owner: Mutex::new(None),
             }),
             tasks: RefCell::new(Vec::new()),
             free: RefCell::new(Vec::new()),
@@ -202,11 +222,56 @@ impl LocalExecutor {
             queued: AtomicBool::new(true),
         }));
         self.live.set(self.live.get() + 1);
+        drop(tasks);
         self.shared
             .queue
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push_back(id);
+        self.shared.wake_poll_owner();
+    }
+
+    /// Wake `waker` whenever a task is queued, for an executor polled from
+    /// inside another task. Replaces the previous owner, dropped outside any
+    /// executor borrow.
+    pub fn set_poll_owner(&self, waker: &Waker) {
+        let mut owner = self
+            .shared
+            .poll_owner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if owner.as_ref().is_some_and(|owner| owner.will_wake(waker)) {
+            return;
+        }
+        let old = owner.replace(Arc::new(waker.clone()));
+        drop(owner);
+        drop(old);
+    }
+
+    /// Drop every task without polling it, including tasks their destructors
+    /// spawn. Call outside [`Self::run_ready`].
+    pub fn abandon(&self) {
+        loop {
+            let tasks = std::mem::take(&mut *self.tasks.borrow_mut());
+            if tasks.iter().all(|task| task.future.is_none()) {
+                // Keep slot generations so stale wakers never match new tasks.
+                *self.tasks.borrow_mut() = tasks;
+                return;
+            }
+            let mut retained = Vec::with_capacity(tasks.len());
+            let mut futures = Vec::new();
+            for mut task in tasks {
+                if let Some(future) = task.future.take() {
+                    futures.push(future);
+                    task.waker = None;
+                    self.free.borrow_mut().push(retained.len() as u32);
+                    self.live.set(self.live.get() - 1);
+                }
+                retained.push(task);
+            }
+            *self.tasks.borrow_mut() = retained;
+            drop(futures);
+        }
     }
 
     /// Live tasks.
@@ -347,102 +412,6 @@ impl<T> Future for JoinHandle<T> {
     }
 }
 
-/// Lane hooks called once per turn.
-pub trait Tick {
-    /// Periodic application work; returns when it next needs to run.
-    fn tick(&mut self, now: Instant) -> Option<Instant> {
-        let _ = now;
-        None
-    }
-
-    /// Whether the lane should exit.
-    fn done(&self) -> bool {
-        false
-    }
-}
-
-impl Tick for () {}
-
-/// An I/O lane: reactor, executor, and application tick, as a [`Role`].
-///
-/// Each step is `reap (budget) -> run ready tasks (budget) -> tick`; parking
-/// is one `submit_and_wait` bounded by the next deadline.
-pub struct Lane<T> {
-    /// The lane reactor.
-    pub reactor: Reactor,
-
-    /// The lane executor.
-    pub executor: LocalExecutor,
-
-    /// Application hooks.
-    pub tick: T,
-
-    /// CQEs reaped per step.
-    pub reap_budget: usize,
-
-    /// Tasks polled per step.
-    pub run_budget: usize,
-}
-
-impl<T: Tick> Lane<T> {
-    /// A lane over `reactor` with default budgets (256 each).
-    pub fn new(reactor: Reactor, tick: T) -> Self {
-        let executor = LocalExecutor::new(Some(reactor.wake_handle()));
-        Self {
-            reactor,
-            executor,
-            tick,
-            reap_budget: 256,
-            run_budget: 256,
-        }
-    }
-}
-
-impl<T> Lane<T> {
-    /// Whether a step could make progress without waiting: a task is ready,
-    /// a completion (or runnable simulated operation) is ready, or a
-    /// cross-thread wake is pending.
-    pub fn has_pending_wake(&self) -> bool {
-        self.executor.has_ready() || self.reactor.has_ready()
-    }
-
-    /// Whether the lane holds unfinished work: live tasks or operations
-    /// awaiting their completion fences.
-    pub fn has_pending_work(&self) -> bool {
-        !self.executor.is_empty() || self.reactor.in_flight() > 0
-    }
-}
-
-impl<T: Tick> Role for Lane<T> {
-    /// One lane turn.
-    fn step(&mut self) -> Result<Next> {
-        self.reactor.reap(self.reap_budget)?;
-        self.executor.run_ready(self.run_budget);
-        let now = self.reactor.now();
-        let tick = self.tick.tick(now);
-        if self.tick.done() {
-            return Ok(Next::Done);
-        }
-        if self.executor.has_ready() || self.reactor.has_ready() {
-            return Ok(Next::Ready);
-        }
-        let deadline = match (self.reactor.next_deadline(), tick) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
-        Ok(deadline.map_or(Next::Idle, Next::WaitUntil))
-    }
-
-    /// Submit and wait on the ring.
-    fn park(&mut self, next: Next) -> Result<()> {
-        match next {
-            Next::Ready | Next::Done => Ok(()),
-            Next::WaitUntil(until) => self.reactor.park(Some(until)),
-            Next::Idle => self.reactor.park(None),
-        }
-    }
-}
-
 /// Per-future readiness with a thread-safe wake path to the polling owner.
 pub struct Runnable {
     ready: AtomicBool,
@@ -527,36 +496,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn lane_reports_pending_wake_and_work() {
-        let os = crate::sim::SimOs::new();
-        let clock = crate::ctx::VirtualClock::new();
-        let reactor = Reactor::new(
-            crate::Driver::Sim(os.clone()),
-            crate::ring::Config::new(8),
-            crate::WorkerCtx::simulated(&clock, 1, 1),
-        )
-        .unwrap();
-        let mut lane = Lane::new(reactor, ());
-        assert!(!lane.has_pending_wake() && !lane.has_pending_work());
-        let (_left, right) = os.socket_pair();
-        let recv = lane.reactor.recv(
-            std::rc::Rc::new(right),
-            vec![0; 4],
-            (),
-            &crate::OpCtx::none(),
-        );
-        lane.executor.spawn_detached(async move {
-            let _ = recv.await;
-        });
-        assert!(lane.has_pending_wake() && lane.has_pending_work());
-        while lane.step().unwrap() == Next::Ready {}
-        // The receive waits for a peer: work is pending, nothing wakes it.
-        assert!(!lane.has_pending_wake());
-        assert!(lane.has_pending_work());
-        assert_eq!(lane.reactor.in_flight(), 1);
-    }
-
-    #[test]
     fn tasks_run_once_per_wake_and_join() {
         let executor = LocalExecutor::new(None);
         let counter = Rc::new(Cell::new(0));
@@ -616,6 +555,61 @@ mod tests {
         assert!(executor.has_ready());
         executor.run_ready(16);
         assert!(handle.is_finished());
+    }
+
+    #[test]
+    fn poll_owner_is_woken_by_spawns_and_task_wakes() {
+        #[derive(Default)]
+        struct Count(std::sync::atomic::AtomicUsize);
+        impl Wake for Count {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let executor = LocalExecutor::new(None);
+        let count = Arc::new(Count::default());
+        executor.set_poll_owner(&Waker::from(count.clone()));
+        let slot: Rc<RefCell<Option<Waker>>> = Rc::default();
+        let task_slot = slot.clone();
+        executor.spawn_detached(std::future::poll_fn(move |cx| {
+            *task_slot.borrow_mut() = Some(cx.waker().clone());
+            Poll::<()>::Pending
+        }));
+        assert_eq!(count.0.load(Ordering::SeqCst), 1);
+        executor.run_ready(16);
+        let waker = slot.borrow_mut().take().unwrap();
+        std::thread::spawn(move || waker.wake()).join().unwrap();
+        assert_eq!(count.0.load(Ordering::SeqCst), 2);
+        assert!(executor.has_ready());
+    }
+
+    #[test]
+    fn abandon_drops_tasks_and_tasks_their_destructors_spawn() {
+        struct Respawn(Rc<LocalExecutor>, Rc<Cell<usize>>);
+        impl Drop for Respawn {
+            fn drop(&mut self) {
+                self.1.set(self.1.get() + 1);
+                if self.1.get() < 3 {
+                    let next = Respawn(self.0.clone(), self.1.clone());
+                    self.0.spawn_detached(async move {
+                        let _next = next;
+                        std::future::pending::<()>().await;
+                    });
+                }
+            }
+        }
+        let executor = Rc::new(LocalExecutor::new(None));
+        let drops = Rc::new(Cell::new(0));
+        let first = Respawn(executor.clone(), drops.clone());
+        executor.spawn_detached(async move {
+            let _first = first;
+            std::future::pending::<()>().await;
+        });
+        executor.run_ready(16);
+        executor.abandon();
+        assert_eq!(drops.get(), 3);
+        assert!(executor.is_empty());
+        assert_eq!(executor.run_ready(16), 0);
     }
 
     #[test]

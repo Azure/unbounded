@@ -10,9 +10,9 @@
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use racer_crypto::identity;
-use racer_io::scoped::fs::prelude::*;
-use racer_io::scoped::fs::{
-    operations::ReplacementError,
+use racer_io::fs::prelude::*;
+use racer_io::fs::{
+    ReplacementError,
     secure::{self, Attempts, Host},
 };
 use racer_io::{Operation, Scope};

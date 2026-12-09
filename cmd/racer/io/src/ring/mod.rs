@@ -3,17 +3,16 @@
 //! Before submission the reactor owns the buffer, descriptor, and lease of an
 //! operation in a preallocated slot, independently of the waiting future.
 //! Dropping a future only abandons its result: the owners stay in the slot
-//! until the original completion and any cancel completion have both arrived
-//! (the two-fence model). Shutdown must fence kernel access before the slots
+//! until the original completion arrives; cancel completions are ignored
+//! because an async cancel holds no memory. Shutdown must fence kernel access before the slots
 //! are freed; a reactor dropped with work in flight leaks its slots and ring
 //! instead of freeing memory the kernel may still use.
 //!
 //! The reactor is driven explicitly by its lane: [`Reactor::reap`] processes
 //! completions and expired deadlines, and [`Reactor::park`] submits and waits
-//! for the next completion, cross-thread wake, or deadline. Data operations
-//! retry zero-progress `EINTR`/`EAGAIN` at most eight times inside the reactor
-//! (waiting for readiness on `EAGAIN`); positive partial progress is returned
-//! as is and never replayed.
+//! for the next completion, cross-thread wake, or deadline. Sockets and files
+//! are blocking, so io_uring waits for readiness itself and data operations
+//! never see `EAGAIN`.
 
 mod buffer;
 pub(crate) mod fd;
@@ -46,7 +45,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     task::{Context, Poll, Waker},
-    time::Instant,
+    time::{Duration, Instant},
 };
 use uring::UringDriver;
 
@@ -59,14 +58,22 @@ const WAKE_TAG: u64 = u64::MAX;
 /// `user_data` of the one-shot poll on the process stop eventfd.
 const STOP_TAG: u64 = u64::MAX - 1;
 
-/// Zero-progress `EINTR`/`EAGAIN` retries per data operation.
-const DATA_RETRIES: u8 = 8;
-
 /// Slots per lazily allocated slab chunk.
 const CHUNK: usize = 16;
 
+/// Caller policy attached to one operation and kept in its slot until the
+/// operation fences, together with anything the policy retains. It must not
+/// re-enter the reactor.
+pub trait OpScope: std::any::Any {
+    /// `Err(reason)` once the policy has expired, otherwise the earliest
+    /// instant at which it may expire (`None` for never). The reactor asks
+    /// again when that instant passes, so a budget that moves later only
+    /// re-arms the operation's timer, while an expired one cancels it.
+    fn expiry(&self) -> Result<Option<Instant>>;
+}
+
 /// Per-operation cancellation and deadline.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct OpCtx {
     /// Cancels the operation when canceled.
     pub cancel: Option<CancelToken>,
@@ -83,6 +90,22 @@ pub struct OpCtx {
     /// the lane inline. Device `O_DIRECT` and socket I/O leave this unset;
     /// filesystem metadata operations are always offloaded.
     pub offload: bool,
+
+    /// Caller policy whose expiry cancels the operation, retained with the
+    /// operation's owners until it fences.
+    pub scope: Option<Rc<dyn OpScope>>,
+}
+
+impl std::fmt::Debug for OpCtx {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpCtx")
+            .field("cancel", &self.cancel)
+            .field("deadline", &self.deadline)
+            .field("reserved", &self.reserved)
+            .field("offload", &self.offload)
+            .field("scope", &self.scope.is_some())
+            .finish()
+    }
 }
 
 impl OpCtx {
@@ -108,6 +131,12 @@ impl OpCtx {
     /// Use the reserved partition.
     pub fn reserved(mut self) -> Self {
         self.reserved = true;
+        self
+    }
+
+    /// Attach caller policy (see [`OpScope`]).
+    pub fn scope(mut self, scope: Rc<dyn OpScope>) -> Self {
+        self.scope = Some(scope);
         self
     }
 
@@ -284,58 +313,32 @@ impl IoId {
     }
 }
 
-/// Cancel accounting, independent of why cancellation was requested.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum CancelFence {
-    NotSubmitted,
-    Pending,
-    Complete,
-}
-
-/// Two-fence completion accounting for one attempt.
+/// Completion accounting for one attempt. Cancel CQEs are never awaited:
+/// an async cancel holds no memory, so only the original CQE fences the slot.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Fence {
-    /// The original CQE has not arrived.
-    Pending(CancelFence),
-    /// The original arrived; its cancel CQE is still outstanding.
-    AwaitingCancel(i32),
-    /// Every applicable CQE arrived.
+    /// The original CQE has not arrived; `canceled` once a cancel was queued.
+    Pending { canceled: bool },
+    /// The original CQE arrived.
     Retired,
 }
 
 impl Fence {
     fn needs_cancel(self) -> bool {
-        self == Self::Pending(CancelFence::NotSubmitted)
+        self == Self::Pending { canceled: false }
     }
 
-    /// Account one CQE, returning the original result once fully fenced.
-    fn complete(&mut self, cancel: bool, result: i32) -> Result<Option<i32>> {
+    /// Account the original CQE, returning its result.
+    fn complete(&mut self, result: i32) -> Result<i32> {
         match *self {
-            Self::Pending(CancelFence::Pending) if cancel => {
-                // Even ENOENT/EALREADY prove the cancel request finished.
-                *self = Self::Pending(CancelFence::Complete);
-                Ok(None)
-            }
-            Self::AwaitingCancel(original) if cancel => {
+            Self::Pending { .. } => {
                 *self = Self::Retired;
-                Ok(Some(original))
+                Ok(result)
             }
-            Self::Pending(fence) if !cancel => {
-                if fence == CancelFence::Pending {
-                    *self = Self::AwaitingCancel(result);
-                    Ok(None)
-                } else {
-                    *self = Self::Retired;
-                    Ok(Some(result))
-                }
-            }
-            _ => Err(Error::Io),
+            Self::Retired => Err(Error::Io),
         }
     }
 }
-
-/// Erased re-preparation for retries.
-type Prepare = unsafe fn(*mut InlineBytes, *mut Scratch) -> Result<Op>;
 
 /// Erased [`sealed::OpOwner::discard`]; empties the owner cell and returns
 /// the release to run once the state borrow is gone.
@@ -362,26 +365,18 @@ struct Slot {
 
     waker: Option<Waker>,
 
+    /// Armed expiry: the earlier of `hard_deadline` and the scope's expiry.
     deadline: Option<Instant>,
+
+    hard_deadline: Option<Instant>,
+
+    scope: Option<Rc<dyn OpScope>>,
 
     returns_fd: bool,
 
     reserved: bool,
 
-    retry_interest: u32,
-
     offload: bool,
-
-    retry_fd: RawFd,
-
-    attempts: u8,
-
-    polling: bool,
-
-    /// Error from a failed in-reactor resubmission, delivered as-is.
-    retry_error: Option<Error>,
-
-    prepare: Option<Prepare>,
 
     discard: Option<Discard>,
 
@@ -401,15 +396,11 @@ impl Slot {
             abandoned: false,
             waker: None,
             deadline: None,
+            hard_deadline: None,
+            scope: None,
             returns_fd: false,
             reserved: false,
-            retry_interest: 0,
             offload: false,
-            retry_fd: -1,
-            attempts: 0,
-            polling: false,
-            retry_error: None,
-            prepare: None,
             discard: None,
             scratch: Scratch::new(),
             owner: OwnerCell::new(),
@@ -472,29 +463,28 @@ impl Slab {
         let slot = self.get(index as usize).expect("allocated slot");
         slot.generation = (slot.generation + 1) & 0x7FFF_FFFF;
         slot.live = true;
-        slot.fence = Fence::Pending(CancelFence::NotSubmitted);
+        slot.fence = Fence::Pending { canceled: false };
         slot.done = None;
         slot.cancel = None;
         slot.abandoned = false;
         slot.waker = None;
-        slot.attempts = 0;
-        slot.polling = false;
-        slot.retry_error = None;
         let generation = slot.generation;
         self.live += 1;
         Some(IoId::new(index, generation))
     }
 
-    /// Return a slot whose owner was already taken or cleared.
-    fn release(&mut self, id: IoId) {
+    /// Return a slot whose owner was already taken or cleared, handing back
+    /// its scope for the caller to drop outside the state borrow.
+    fn release(&mut self, id: IoId) -> Option<Rc<dyn OpScope>> {
         let slot = self.get(id.index()).expect("released slot");
         debug_assert!(!slot.owner.is_occupied());
         slot.live = false;
-        slot.prepare = None;
         slot.discard = None;
         slot.waker = None;
+        let scope = slot.scope.take();
         self.live -= 1;
         self.free.push(id.index() as u32);
+        scope
     }
 }
 
@@ -510,9 +500,6 @@ enum Backend {
 pub struct Stats {
     /// Kernel entry counters (zero for the simulated driver).
     pub enters: EnterStats,
-
-    /// Original CQEs that triggered an internal retry.
-    pub retries: u64,
 
     /// Submissions rejected for lack of slots or SQ space.
     pub rejected: u64,
@@ -547,8 +534,6 @@ struct State {
 
     wake_armed: bool,
 
-    retries: u64,
-
     rejected: u64,
 
     expired: u64,
@@ -570,17 +555,21 @@ struct State {
 }
 
 impl State {
-    /// Return a delivered or abandoned slot to its partition.
-    fn release_slot(&mut self, id: IoId) {
+    /// Return a delivered or abandoned slot to its partition, handing back
+    /// its scope for the caller to drop outside the state borrow.
+    fn release_slot(&mut self, id: IoId) -> Option<Rc<dyn OpScope>> {
         let reserved = self.slab.lookup(id).is_some_and(|slot| slot.reserved);
         if reserved {
             self.reserved_live -= 1;
         } else {
             self.ordinary_live -= 1;
         }
-        self.slab.release(id);
+        self.slab.release(id)
     }
 }
+
+/// Longest host-time block of a kernel reactor driven by a virtual clock.
+const VIRTUAL_PARK: Duration = Duration::from_millis(10);
 
 struct Inner {
     ctx: WorkerCtx,
@@ -604,11 +593,9 @@ impl std::fmt::Debug for Reactor {
 }
 
 impl Reactor {
-    /// Build a reactor over `driver`.
-    ///
-    /// Guard: [`Driver::Uring`] rejects a simulated `ctx` with
-    /// [`Error::InvalidConfiguration`], so seeded entropy and virtual time can
-    /// never back a kernel reactor.
+    /// Build a reactor over `driver`. Deadlines and timers follow `ctx`'s
+    /// clock on either driver, so a kernel reactor under a virtual clock only
+    /// expires them when the clock owner advances it.
     pub fn new(driver: Driver, config: Config, ctx: WorkerCtx) -> Result<Self> {
         let entries = config.queue_entries;
         if entries == 0 || entries > (1 << 20) || config.reserved_entries > entries {
@@ -616,9 +603,6 @@ impl Reactor {
         }
         let (backend, wake) = match driver {
             Driver::Uring => {
-                if ctx.is_simulated() {
-                    return Err(Error::InvalidConfiguration);
-                }
                 let sq = entries.checked_mul(2).ok_or(Error::InvalidConfiguration)?;
                 let ring = UringDriver::new(sq)?;
                 // SAFETY: eventfd returns a fresh descriptor or fails.
@@ -649,7 +633,6 @@ impl Reactor {
                 stopped: false,
                 unfenced: 0,
                 wake_armed: false,
-                retries: 0,
                 rejected: 0,
                 expired: 0,
                 ordinary_limit: (entries - config.reserved_entries) as usize,
@@ -711,7 +694,7 @@ impl Reactor {
         }
     }
 
-    /// Operations awaiting their original or cancel CQE.
+    /// Operations awaiting their original CQE.
     pub fn in_flight(&self) -> usize {
         self.state().unfenced
     }
@@ -724,7 +707,6 @@ impl Reactor {
                 Backend::Uring(ring) => ring.stats,
                 Backend::Sim(_) => EnterStats::default(),
             },
-            retries: state.retries,
             rejected: state.rejected,
             expired: state.expired,
         }
@@ -786,6 +768,12 @@ impl Reactor {
     /// Submit an operation owning `owner`.
     pub(crate) fn submit<O: sealed::OpOwner>(&self, owner: O, ctx: &OpCtx) -> Result<IoId> {
         ctx.check(self.now())?;
+        let budget = match &ctx.scope {
+            Some(scope) => scope.expiry()?,
+            None => None,
+        };
+        let hard_deadline = ctx.deadline.instant();
+        let deadline = [hard_deadline, budget].into_iter().flatten().min();
         let mut state = self.state();
         if state.stopped {
             return Err(Error::Unavailable);
@@ -803,10 +791,9 @@ impl Reactor {
         slot.reserved = ctx.reserved;
         slot.offload = ctx.offload;
         slot.owner.put(owner);
-        slot.deadline = ctx.deadline.instant();
+        slot.deadline = deadline;
+        slot.hard_deadline = hard_deadline;
         slot.returns_fd = O::RETURNS_FD;
-        slot.retry_interest = O::RETRY_INTEREST;
-        slot.prepare = Some(prepare_erased::<O>);
         slot.discard = Some(discard_erased::<O>);
         // SAFETY: the cell holds the O stored above; scratch belongs to this slot.
         let prepared = unsafe { prepare_erased::<O>(slot.owner.raw(), &mut slot.scratch) };
@@ -821,7 +808,6 @@ impl Reactor {
                 return Err(error);
             }
         };
-        slot_retry_fd(slot, &op);
         if let Err(error) = Self::push(&mut state, id.0, &op, ctx.offload) {
             let slot = state.slab.lookup(id).expect("fresh slot");
             // SAFETY: the cell holds the O stored above.
@@ -838,7 +824,10 @@ impl Reactor {
             state.ordinary_live += 1;
         }
         state.unfenced += 1;
-        if let Some(deadline) = ctx.deadline.instant() {
+        if let Some(slot) = state.slab.lookup(id) {
+            slot.scope = ctx.scope.clone();
+        }
+        if let Some(deadline) = deadline {
             Self::compact_deadlines(&mut state);
             state.deadlines.push(Reverse((deadline, id)));
         }
@@ -898,9 +887,9 @@ impl Reactor {
         // SAFETY: the slot holds the O submitted under this id.
         let owner = unsafe { slot.owner.take::<O>() };
         let cancel = slot.cancel;
-        let retry_error = slot.retry_error.take();
-        state.release_slot(id);
+        let scope = state.release_slot(id);
         drop(state);
+        drop(scope);
         // A success that already completed is delivered even if the future
         // is polled after its deadline or a cancel that lost the race: its
         // side effect happened and the caller must see it (and its byte
@@ -910,10 +899,6 @@ impl Reactor {
         {
             owner.discard(result);
             return Poll::Ready(Err(reason));
-        }
-        if let Some(error) = retry_error {
-            owner.discard(result);
-            return Poll::Ready(Err(error));
         }
         Poll::Ready(owner.finish(result, self))
     }
@@ -932,7 +917,7 @@ impl Reactor {
         let op = Op::Cancel { target: id.0 };
         if Self::push(state, id.0 | CANCEL_BIT, &op, false).is_ok() {
             if let Some(slot) = state.slab.lookup(id) {
-                slot.fence = Fence::Pending(CancelFence::Pending);
+                slot.fence = Fence::Pending { canceled: true };
             }
         } else {
             state.cancel_backlog.push(id);
@@ -948,7 +933,7 @@ impl Reactor {
         if let Some(result) = slot.done {
             let returns_fd = slot.returns_fd;
             let release = discard_slot(slot, result);
-            state.release_slot(id);
+            let scope = state.release_slot(id);
             if returns_fd && result >= 0 {
                 Self::close_raw(&mut state, result);
             }
@@ -956,6 +941,7 @@ impl Reactor {
             if let Some(release) = release {
                 release();
             }
+            drop(scope);
             return;
         }
         slot.abandoned = true;
@@ -971,18 +957,60 @@ impl Reactor {
         let mut wakers = std::mem::take(&mut self.state().wakers);
         let mut state = self.state();
         // Expire in-flight deadlines: each becomes a cancel, never a scan.
+        // A scoped operation asks its scope first, outside the state borrow,
+        // and re-arms when the scope's budget moved later.
+        let mut scoped = Vec::new();
         while let Some(Reverse((deadline, id))) = state.deadlines.peek().copied() {
             if deadline > now {
                 break;
             }
             state.deadlines.pop();
-            let current = state
-                .slab
-                .lookup(id)
-                .is_some_and(|slot| slot.deadline == Some(deadline) && slot.done.is_none());
-            if current {
-                state.expired += 1;
-                Self::cancel_locked(&mut state, id, Error::DeadlineExceeded);
+            let Some(slot) = state.slab.lookup(id) else {
+                continue;
+            };
+            if slot.deadline != Some(deadline) || slot.done.is_some() {
+                continue;
+            }
+            match &slot.scope {
+                Some(scope) if slot.hard_deadline.is_none_or(|hard| hard > now) => {
+                    scoped.push((id, deadline, scope.clone()));
+                }
+                _ => {
+                    state.expired += 1;
+                    Self::cancel_locked(&mut state, id, Error::DeadlineExceeded);
+                }
+            }
+        }
+        if !scoped.is_empty() {
+            drop(state);
+            let expiries: Vec<_> = scoped
+                .into_iter()
+                .map(|(id, deadline, scope)| (id, deadline, scope.expiry()))
+                .collect();
+            state = self.state();
+            for (id, deadline, expiry) in expiries {
+                let Some(slot) = state.slab.lookup(id) else {
+                    continue;
+                };
+                if slot.deadline != Some(deadline) || slot.done.is_some() {
+                    continue;
+                }
+                match expiry.map(|budget| [slot.hard_deadline, budget].into_iter().flatten().min())
+                {
+                    Ok(None) => slot.deadline = None,
+                    Ok(Some(next)) if next > now => {
+                        slot.deadline = Some(next);
+                        state.deadlines.push(Reverse((next, id)));
+                    }
+                    Ok(Some(_)) => {
+                        state.expired += 1;
+                        Self::cancel_locked(&mut state, id, Error::DeadlineExceeded);
+                    }
+                    Err(reason) => {
+                        state.expired += 1;
+                        Self::cancel_locked(&mut state, id, reason);
+                    }
+                }
             }
         }
         state.timers.expire(now, &mut wakers);
@@ -1079,61 +1107,14 @@ impl Reactor {
         result: i32,
         wakers: &mut Vec<Waker>,
     ) -> Result<()> {
-        let cancel = user_data & CANCEL_BIT != 0;
-        let id = IoId(user_data & !CANCEL_BIT);
-        let slot = state.slab.lookup(id).ok_or(Error::Io)?;
-        let Some(original) = slot.fence.complete(cancel, result)? else {
+        // A cancel CQE may arrive before or after its target retired, or
+        // after the slot was reused under a new generation: ignore it.
+        if user_data & CANCEL_BIT != 0 {
             return Ok(());
-        };
-        // A readiness poll's result is a mask, never the operation's result:
-        // once canceled or abandoned, report cancellation instead of it.
-        let mut original = original;
-        let polled = std::mem::take(&mut slot.polling);
-        if polled && original >= 0 && (slot.cancel.is_some() || slot.abandoned) {
-            original = -libc::ECANCELED;
         }
-        // Zero-progress retry inside the reactor, never after cancellation.
-        if slot.cancel.is_none() && !slot.abandoned {
-            let retry = if polled {
-                (original >= 0).then_some(false)
-            } else if slot.retry_interest != 0
-                && (original == -libc::EINTR || original == -libc::EAGAIN)
-                && slot.attempts < DATA_RETRIES
-            {
-                slot.attempts += 1;
-                Some(original == -libc::EAGAIN)
-            } else {
-                None
-            };
-            if let Some(poll_first) = retry {
-                state.retries += 1;
-                let op = if poll_first {
-                    slot.polling = true;
-                    Ok(Op::Poll {
-                        fd: slot.retry_fd,
-                        mask: slot.retry_interest,
-                        multi: false,
-                    })
-                } else {
-                    let prepare = slot.prepare.expect("retryable operation");
-                    // SAFETY: the slot holds the owner this function was built for.
-                    unsafe { prepare(slot.owner.raw(), &mut slot.scratch) }
-                };
-                slot.fence = Fence::Pending(CancelFence::NotSubmitted);
-                let offload = slot.offload;
-                let pushed = op.and_then(|op| Self::push(state, id.0, &op, offload));
-                match pushed {
-                    Ok(()) => return Ok(()),
-                    Err(error) => {
-                        let slot = state.slab.lookup(id).expect("retried slot");
-                        slot.fence = Fence::Retired;
-                        let errno = -error.errno().unwrap_or(libc::EBUSY);
-                        slot.retry_error = Some(error);
-                        return Self::finish(state, id, errno, wakers);
-                    }
-                }
-            }
-        }
+        let id = IoId(user_data);
+        let slot = state.slab.lookup(id).ok_or(Error::Io)?;
+        let original = slot.fence.complete(result)?;
         Self::finish(state, id, original, wakers)
     }
 
@@ -1146,7 +1127,9 @@ impl Reactor {
             if let Some(release) = discard_slot(slot, result) {
                 state.graveyard.push(release);
             }
-            state.release_slot(id);
+            if let Some(scope) = state.release_slot(id) {
+                state.graveyard.push(Box::new(move || drop(scope)));
+            }
             if returns_fd && result >= 0 {
                 Self::close_raw(state, result);
             }
@@ -1200,14 +1183,18 @@ impl Reactor {
     ///
     /// The kernel driver blocks in one `io_uring_enter` (the eventfd is a
     /// multishot poll on the ring, so cross-thread wakes are completions).
-    /// The simulated driver never blocks: with a virtual clock and nothing
+    /// Under a virtual clock it blocks at most [`VIRTUAL_PARK`] of host time,
+    /// since only the clock owner moves `until` closer. The simulated driver never blocks: with a virtual clock and nothing
     /// runnable it advances the clock to `until`.
     pub fn park(&self, until: Option<Instant>) -> Result<()> {
         let now = self.now();
         let mut state = self.state();
         match &mut state.backend {
             Backend::Uring(ring) => {
-                let timeout = until.map(|until| until.saturating_duration_since(now));
+                let mut timeout = until.map(|until| until.saturating_duration_since(now));
+                if self.0.ctx.clock.is_virtual() {
+                    timeout = Some(timeout.map_or(VIRTUAL_PARK, |t| t.min(VIRTUAL_PARK)));
+                }
                 if timeout.is_some_and(|timeout| timeout.is_zero()) {
                     return ring.submit();
                 }
@@ -1223,6 +1210,11 @@ impl Reactor {
                 Ok(())
             }
         }
+    }
+
+    /// Count live timers: undropped [`Sleep`]s that have been polled.
+    pub fn timers(&self) -> usize {
+        self.state().timers.entries.len()
     }
 
     /// Sleep until `until` on this reactor's clock.
@@ -1265,6 +1257,33 @@ impl Reactor {
     /// been canceled. Unknown or fenced ids are ignored.
     pub fn cancel_op(&self, id: IoId, reason: Error) {
         Self::cancel_locked(&mut self.state(), id, reason);
+    }
+
+    /// Cancel every unfenced operation whose scope satisfies `matches`,
+    /// returning their ids for [`Self::fence_ids`]. Scopes are evaluated
+    /// outside the state borrow.
+    pub fn cancel_matching(&self, matches: impl Fn(&dyn OpScope) -> bool) -> Vec<IoId> {
+        let scoped: Vec<_> = {
+            let mut state = self.state();
+            live_ids(&mut state.slab)
+                .into_iter()
+                .filter_map(|id| {
+                    let slot = state.slab.lookup(id)?;
+                    let scope = slot.scope.clone()?;
+                    (slot.fence != Fence::Retired).then_some((id, scope))
+                })
+                .collect()
+        };
+        let ids: Vec<_> = scoped
+            .into_iter()
+            .filter(|(_, scope)| matches(scope.as_ref()))
+            .map(|(id, _)| id)
+            .collect();
+        let mut state = self.state();
+        for id in &ids {
+            Self::cancel_locked(&mut state, *id, Error::Canceled);
+        }
+        ids
     }
 
     /// Wait until every operation in `ids` has fenced, without canceling
@@ -1336,21 +1355,6 @@ fn live_ids(slab: &mut Slab) -> Vec<IoId> {
     ids
 }
 
-/// Remember the descriptor a data retry polls on `EAGAIN`.
-fn slot_retry_fd(slot: &mut Slot, op: &Op) {
-    slot.retry_fd = match *op {
-        Op::Read { fd, .. }
-        | Op::Write { fd, .. }
-        | Op::Readv { fd, .. }
-        | Op::Writev { fd, .. }
-        | Op::Recv { fd, .. }
-        | Op::Send { fd, .. }
-        | Op::RecvMsg { fd, .. }
-        | Op::SendMsg { fd, .. } => fd,
-        _ => -1,
-    };
-}
-
 /// Erased [`sealed::OpOwner::discard`].
 unsafe fn discard_erased<O: sealed::OpOwner>(cell: &mut OwnerCell, result: i32) -> Deferred {
     // SAFETY: the caller passes the cell holding an O.
@@ -1398,9 +1402,6 @@ pub mod sealed {
     pub trait OpOwner: 'static {
         /// The successful result.
         type Value;
-
-        /// Poll mask for bounded zero-progress retries; zero disables them.
-        const RETRY_INTEREST: u32 = 0;
 
         /// Whether a nonnegative result is a new descriptor.
         const RETURNS_FD: bool = false;

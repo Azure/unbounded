@@ -38,12 +38,12 @@
 //! - `simulation`: [`simulation::Simulation`], fake GPUs in host memory.
 //! - Neither: [`Gpu::load`] returns [`Error::Unavailable`].
 //!
-//! Hardware-free tests: `cargo test -p racer-gpu --features simulation`.
+//! Hardware-free tests: `cargo test -p racer-gpu --features dst`.
 //! Tests on a real GPU: `make racer-gpu-test` (`tests/hardware.rs`).
 mod ffi;
 pub mod gcm;
 
-#[cfg(any(test, feature = "simulation"))]
+#[cfg(any(test, feature = "dst"))]
 pub mod simulation;
 
 pub use ffi::{MAX_AAD, MAX_DECRYPT, flag};
@@ -274,13 +274,13 @@ pub struct Gpu {
     shared: Arc<Shared>,
 
     /// The simulation the backend was loaded in.
-    #[cfg(any(test, feature = "simulation"))]
+    #[cfg(any(test, feature = "dst"))]
     simulation: Option<simulation::Simulation>,
 }
 
 /// Returned by [`Gpu::enter_thread`].
 pub struct ThreadGuard {
-    #[cfg(any(test, feature = "simulation"))]
+    #[cfg(any(test, feature = "dst"))]
     _environment: Option<simulation::Environment>,
 }
 
@@ -288,12 +288,12 @@ impl Gpu {
     /// Load the backend and initialize CUDA. Inside a
     /// [`simulation::Simulation::enter`] scope this uses the simulation.
     pub fn load() -> Result<Self> {
-        #[cfg(any(test, feature = "simulation"))]
+        #[cfg(any(test, feature = "dst"))]
         let api = match simulation::current() {
             Some(_) => simulation::api(),
             None => ffi::Api::load()?,
         };
-        #[cfg(not(any(test, feature = "simulation")))]
+        #[cfg(not(any(test, feature = "dst")))]
         let api = ffi::Api::load()?;
         let shared = Arc::new(Shared {
             api,
@@ -303,7 +303,7 @@ impl Gpu {
         shared.check(unsafe { (shared.api.init)() })?;
         Ok(Self {
             shared,
-            #[cfg(any(test, feature = "simulation"))]
+            #[cfg(any(test, feature = "dst"))]
             simulation: simulation::current(),
         })
     }
@@ -370,7 +370,7 @@ impl Gpu {
     /// guard lives. Executor threads call this once when they start.
     pub fn enter_thread(&self) -> ThreadGuard {
         ThreadGuard {
-            #[cfg(any(test, feature = "simulation"))]
+            #[cfg(any(test, feature = "dst"))]
             _environment: match (&self.simulation, simulation::current()) {
                 (Some(simulation), None) => Some(simulation.enter()),
                 _ => None,
@@ -406,7 +406,7 @@ impl Gpu {
             file_flags: self.shared.file_flags.load(Ordering::Relaxed),
             file_read: self.shared.api.file_read,
             last_driver_error: self.shared.api.last_driver_error,
-            #[cfg(any(test, feature = "simulation"))]
+            #[cfg(any(test, feature = "dst"))]
             simulation: simulation::current(),
         }
     }
@@ -424,7 +424,7 @@ pub struct FileReader {
     last_driver_error: unsafe extern "C" fn() -> i32,
 
     /// The simulation the backend was loaded in, entered on reader threads.
-    #[cfg(any(test, feature = "simulation"))]
+    #[cfg(any(test, feature = "dst"))]
     simulation: Option<simulation::Simulation>,
 }
 
@@ -433,7 +433,7 @@ impl FileReader {
     /// Opening probes every GPU and can take most of a second, so callers
     /// may do it ahead of time on another thread. A failed open is final.
     pub fn open_driver(&self) -> Result<()> {
-        #[cfg(any(test, feature = "simulation"))]
+        #[cfg(any(test, feature = "dst"))]
         let _environment = self.enter();
         ffi::check(
             unsafe { (self.file_open)(self.file_flags) },
@@ -443,7 +443,7 @@ impl FileReader {
 
     /// Run `read` and wait for it. Errors are those of [`GpuFile::read`].
     pub fn read(&self, read: FileRead) -> Result<()> {
-        #[cfg(any(test, feature = "simulation"))]
+        #[cfg(any(test, feature = "dst"))]
         let _environment = self.enter();
         let n = unsafe {
             (self.file_read)(
@@ -464,7 +464,7 @@ impl FileReader {
     }
 
     /// Enter the backend's simulation if this thread is not in one.
-    #[cfg(any(test, feature = "simulation"))]
+    #[cfg(any(test, feature = "dst"))]
     fn enter(&self) -> Option<simulation::Environment> {
         match (&self.simulation, simulation::current()) {
             (Some(simulation), None) => Some(simulation.enter()),

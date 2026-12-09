@@ -16,6 +16,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/Azure/unbounded/cmd/unbounded-operator/confighash"
 	"github.com/Azure/unbounded/cmd/unbounded-operator/internal/component"
@@ -31,16 +32,30 @@ const (
 	dataplaneContainerName = workload.ContainerName
 	dataplaneConfigHash    = "unbounded-cloud.io/racer-settings-hash"
 
-	// minThreads covers one I/O worker, one crypto helper, and the
-	// dedicated control plane thread. It applies only when
+	// minThreads covers one I/O worker, one crypto helper, the job
+	// thread, and the dedicated control plane thread. It applies only when
 	// RACER_ENABLE_RDMA is false.
-	minThreads = 3
+	minThreads = 4
 
 	// minThreadsRDMA adds the RDMA owner thread, which the dataplane
 	// reserves whenever RACER_ENABLE_RDMA is auto (with hardware present)
 	// or true.
 	minThreadsRDMA = minThreads + 1
 )
+
+// warnDataplaneConfig logs settings the dataplane raises to its own minimum
+// at startup. They are non-fatal, so reconciliation continues.
+func warnDataplaneConfig(ctx context.Context, data map[string]string) {
+	warnings := dataplaneConfigWarnings(data, false)
+	if len(warnings) == 0 {
+		return
+	}
+
+	logger := log.FromContext(ctx).WithName("racer")
+	for _, warning := range warnings {
+		logger.Info("racer-settings value is below the dataplane minimum", "warning", warning)
+	}
+}
 
 // planDataplaneConfig creates racer-settings when it is absent, seeded from
 // the owned pre-rename racer-dataplane-config or else empty, and otherwise
@@ -82,6 +97,8 @@ func planDataplaneConfig(ctx context.Context, env *component.Env, plan *componen
 				return nil, err
 			}
 
+			warnDataplaneConfig(ctx, renamed)
+
 			config.Data = renamed
 		}
 
@@ -111,6 +128,8 @@ func planDataplaneConfig(ctx context.Context, env *component.Env, plan *componen
 			return nil, err
 		}
 
+		warnDataplaneConfig(ctx, migrated)
+
 		config.Data = migrated
 		ref := component.RefOf(component.ToUnstructured(config))
 
@@ -139,6 +158,8 @@ func planDataplaneConfig(ctx context.Context, env *component.Env, plan *componen
 	if err := validateDataplaneConfig(config.Data); err != nil {
 		return nil, err
 	}
+
+	warnDataplaneConfig(ctx, config.Data)
 
 	return config, nil
 }

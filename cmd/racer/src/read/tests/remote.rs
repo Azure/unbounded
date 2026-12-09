@@ -1059,6 +1059,7 @@ fn metadata_coordinator_with_newer_publication(
                 availability.clone(),
                 racer_io::Clock::host(),
                 std::rc::Rc::new(crate::drivers::DriverQueue::new(1024)),
+                reactor.clone(),
             )),
             crypto: Rc::new(PageCrypto::new(
                 keys,
@@ -1070,32 +1071,16 @@ fn metadata_coordinator_with_newer_publication(
             metadata_owner: owners.clone(),
         },
     ));
-    let metadata = Rc::new(super::metadata::MetadataService::new(
-        candidates,
-        origin,
-        credentials.clone(),
-        16,
-        super::metadata::MetadataDependencies {
-            index,
-            fill: fill.clone(),
-            owners: owners.clone(),
-        },
-    ));
     let delivery = Rc::new(Delivery::new(reactor, Duration::from_secs(10)));
-    let streams = Rc::new(super::range_stream::RangeStreams::new(
-        owners.clone(),
-        delivery,
-        2,
-        std::rc::Rc::new(crate::drivers::DriverQueue::new(1024)),
-    ));
-    let coordinator = Rc::new(super::Coordinator::new(
-        snapshots.published.clone(),
-        metadata,
+    let coordinator = super::Coordinator::assemble(
         fill,
-        streams,
-        credentials,
+        index,
+        snapshots.published.clone(),
         availability,
-    ));
+        delivery,
+        16,
+        2,
+    );
     let endpoint = owners.install(WorkerId(0), coordinator.clone()).unwrap();
     (coordinator, endpoint)
 }

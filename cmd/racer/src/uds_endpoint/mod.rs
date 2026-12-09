@@ -1,5 +1,5 @@
 //! Linux Unix socket filesystem ownership. Application layout and access modes
-//! are supplied by callers. [`simulation`] binds the same ownership model in a
+//! are supplied by callers. With the `dst` feature, `simulation` binds the same ownership model in a
 //! `racer-io` simulated filesystem.
 //! Directory mutation must be serialized by cooperating effective-UID owners.
 //! Hostile processes with the same UID (or root) are outside this boundary.
@@ -8,6 +8,7 @@
 
 mod directory;
 pub mod publication;
+#[cfg(any(test, feature = "dst"))]
 pub mod simulation;
 #[cfg(test)]
 mod tests;

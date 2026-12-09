@@ -5,7 +5,7 @@ use crate::{
     error::{Error, Operation},
     runtime::RequestScope,
 };
-use racer_io::scoped::fs::secure::{self, Attempts, Host};
+use racer_io::fs::secure::{self, Attempts, Host};
 use racer_wire::control::RailMapping;
 use std::{cell::Cell, path::PathBuf, rc::Rc, sync::Arc};
 

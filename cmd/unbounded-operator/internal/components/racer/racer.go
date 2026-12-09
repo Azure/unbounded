@@ -190,9 +190,24 @@ func planInstall(ctx context.Context, env *component.Env, plan *component.Plan, 
 		return nil, component.Result{}, err
 	}
 
+	// Below-floor thread caps are raised by the dataplane, so they do not
+	// fail the plan. Surface them on the component condition as a warning.
+	warning := ""
+	if warnings := dataplaneConfigWarnings(config.Data, false); len(warnings) != 0 {
+		warning = "warning: " + strings.Join(warnings, "; ")
+	}
+
+	withWarning := func(message string) string {
+		if warning == "" {
+			return message
+		}
+
+		return message + "; " + warning
+	}
+
 	if state.uid == "" {
 		// The DaemonSet records the state UID, so it waits for the Secret.
-		return plan, component.NotReadyAfter(reasonInitializing, "creating Racer control state", pendingRequeue), nil
+		return plan, component.NotReadyAfter(reasonInitializing, withWarning("creating Racer control state"), pendingRequeue), nil
 	}
 
 	if err := planDataplane(ctx, env, plan, config, state.uid, bindings); err != nil {
@@ -215,23 +230,23 @@ func planInstall(ctx context.Context, env *component.Env, plan *component.Plan, 
 	}
 
 	if len(invalid) != 0 {
-		return plan, component.NotReadyAfter(reasonOriginInvalid, "Racer origins invalid for ClusterCache "+strings.Join(invalid, "; "), time.Minute), nil
+		return plan, component.NotReadyAfter(reasonOriginInvalid, withWarning("Racer origins invalid for ClusterCache "+strings.Join(invalid, "; ")), time.Minute), nil
 	}
 
 	if originsWaiting {
 		// Legacy origin DaemonSets stay until every dataplane Pod reads
 		// origins in-process; their workloads are watched, but the rollout
 		// is re-checked soon regardless.
-		return plan, component.ReconciledAfter("Racer dataplane installation reconciled; waiting for the dataplane rollout before removing legacy origin DaemonSets", pendingRequeue), nil
+		return plan, component.ReconciledAfter(withWarning("Racer dataplane installation reconciled; waiting for the dataplane rollout before removing legacy origin DaemonSets"), pendingRequeue), nil
 	}
 
 	if cleaning {
 		// The new installation is in place; only pre-rename leftovers remain,
 		// so this stays ready and just re-checks soon.
-		return plan, component.ReconciledAfter("Racer dataplane installation reconciled; removing pre-rename objects", pendingRequeue), nil
+		return plan, component.ReconciledAfter(withWarning("Racer dataplane installation reconciled; removing pre-rename objects"), pendingRequeue), nil
 	}
 
-	return plan, component.ReconciledAfter("Racer dataplane installation reconciled", time.Hour), nil
+	return plan, component.ReconciledAfter(withWarning("Racer dataplane installation reconciled"), time.Hour), nil
 }
 
 func (Component) SetupWatches(b *builder.Builder, env *component.Env) {

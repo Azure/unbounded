@@ -148,7 +148,7 @@ fn run(
 /// webhook servers, and its Kubernetes API clients, on one reactor.
 ///
 /// [`start`] runs one on a dedicated thread over `io_uring`. A deterministic
-/// simulation builds one with [`Authority::simulated`] and steps it with
+/// simulation builds one with `Authority::simulated` and steps it with
 /// [`Authority::turn`] on its own thread, together with other authorities
 /// and a fake API server, moving virtual time itself. Not `Send`.
 pub struct Authority {
@@ -172,7 +172,9 @@ impl Authority {
     /// and disk shared by every node of the world (the Kubernetes CA and
     /// token files are read from it); `clock` is this Pod's clock, which
     /// may run at its own rate. Randomness for jitter and nonces is seeded
-    /// from `seed`. Listeners in `config` must use fixed ports.
+    /// from `seed`. Listeners in `config` must use fixed ports. Available in
+    /// test and simulation builds.
+    #[cfg(any(test, feature = "dst"))]
     pub fn simulated(
         config: Config,
         os: racer_io::sim::SimOs,

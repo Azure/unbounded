@@ -933,7 +933,7 @@ mod tests {
             .unwrap();
             c.io_workers = Some(20);
             c.crypto_helpers = Some(helpers);
-            c.max_threads = 20 + helpers;
+            c.max_threads = 21 + helpers;
             c.validate().unwrap();
             plan(
                 (0..5)

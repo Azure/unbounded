@@ -6,8 +6,8 @@
 # else is sized or detected automatically on each node.
 #
 #   RACER_MAX_THREADS    Cap on dataplane threads, including the control plane
-#                        thread. At least 4, or 3 with RACER_ENABLE_RDMA=false.
-#                        Unset: no cap.
+#                        thread. At least 5, or 4 with RACER_ENABLE_RDMA=false.
+#                        A lower value is raised at startup. Unset: no cap.
 #   RACER_DISK_PERCENT   Percent of local disk the cache may use, 1 to 95.
 #                        Unset: automatic.
 #   RACER_ENABLE_RDMA    auto (default), true, or false.

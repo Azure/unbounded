@@ -9,7 +9,7 @@ description = "Racer control plane embedded in racer: Lease seats, primary, and 
 [features]
 # Deterministic simulation support (the `simulation` module and the fake
 # Kubernetes API server). Enabled by racer-dst; never by the production binary.
-sim = []
+dst = ["racer-io/dst"]
 
 [dependencies]
 racer-wire = { path = "../wire" }
@@ -32,3 +32,4 @@ zeroize = "1"
 
 [dev-dependencies]
 racer-crypto = { path = "../crypto" }
+racer-io = { path = "../io", features = ["dst"] }

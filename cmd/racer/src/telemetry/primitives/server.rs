@@ -324,7 +324,7 @@ impl Server {
                 return Err(Error::InvalidConfiguration.into());
             }
             let _serving = Serving(&self.serving);
-            listener.set_nonblocking()?;
+            listener.set_blocking()?;
             let listener = Rc::new(listener);
             let mut accepting = None;
             let mut connections: Vec<Operation<'_, (), S::Error>> =
@@ -1904,6 +1904,11 @@ mod tests {
         /// Share the caller's cancellation source with reactor operations.
         fn cancel_token(&self) -> Option<&racer_io::CancelToken> {
             Some(self.cancellation.token())
+        }
+
+        /// Arm a ring timer for the polled deadline.
+        fn expires_at(&self) -> Option<Instant> {
+            Some(self.deadline)
         }
     }
 

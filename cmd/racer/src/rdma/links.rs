@@ -473,8 +473,6 @@ impl Links {
         reactor: Option<Rc<crate::runtime::Reactor>>,
         ctx: racer_io::WorkerCtx,
     ) -> Self {
-        // Simulation uses explicitly fired one-shot alarms, never ClockPoll.
-        let reactor = reactor.filter(|_| !ctx.is_simulated());
         Self {
             client,
             node,

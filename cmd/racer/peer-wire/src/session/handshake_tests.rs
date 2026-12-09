@@ -43,6 +43,9 @@ impl Scope for TestScope {
     fn cancel_token(&self) -> Option<&racer_io::CancelToken> {
         Some(self.cancellation.token())
     }
+    fn expires_at(&self) -> Option<Instant> {
+        Some(self.deadline)
+    }
 }
 
 #[derive(Default)]

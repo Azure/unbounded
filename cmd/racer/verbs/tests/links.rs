@@ -1,7 +1,7 @@
 //! Public contracts for persistent links: two simulated nodes exchanging
 //! pages in both directions over one link, and every failure path a caller
 //! can see.
-#![cfg(feature = "simulation")]
+#![cfg(feature = "dst")]
 
 use std::{
     sync::{

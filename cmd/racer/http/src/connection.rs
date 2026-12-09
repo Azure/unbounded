@@ -1225,9 +1225,9 @@ where {
 }
 
 impl<C: Context> ConnectionLease<C> {
-    /// Adopt an already admitted descriptor and set it nonblocking.
+    /// Adopt an already admitted descriptor and set it blocking for the ring.
     pub fn from_reserved(fd: Descriptor, slot: C::Slot, state: C::State) -> Result<C, Self> {
-        fd.set_nonblocking()?;
+        fd.set_blocking()?;
         Ok(Self::new(Rc::new(fd), slot, state, None))
     }
 

@@ -4,13 +4,17 @@
 package racer
 
 import (
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	"sigs.k8s.io/yaml"
 
+	"github.com/Azure/unbounded/cmd/unbounded-operator/confighash"
 	"github.com/Azure/unbounded/cmd/unbounded-operator/internal/racer/workload"
 )
 
@@ -19,7 +23,8 @@ func TestValidateDataplaneConfigAccepts(t *testing.T) {
 		"empty":                      {},
 		"gpu":                        {"RACER_ENABLE_GPU": "true", "RACER_NVIDIA": "cdi"},
 		"booleans and enums":         {"RACER_PPROF_ENABLED": "true", "RACER_ENABLE_RDMA": "false", "RACER_ENABLE_GPU": "auto", "RACER_NVIDIA": "off"},
-		"leading zeros":              {"RACER_MAX_THREADS": "0004", "RACER_DISK_PERCENT": "050"},
+		"leading zeros":              {"RACER_MAX_THREADS": "0005", "RACER_DISK_PERCENT": "050"},
+		"below managed floor":        {"RACER_MAX_THREADS": "3"},
 		"disk percent bounds":        {"RACER_DISK_PERCENT": "1"},
 		"disk percent maximum":       {"RACER_DISK_PERCENT": "95"},
 		"every setting":              {"RACER_MAX_THREADS": "8", "RACER_DISK_PERCENT": "80", "RACER_ENABLE_RDMA": "true", "RACER_ENABLE_GPU": "false", "RACER_CONTROL_SEATS": "3", "RACER_NVIDIA": "env", "RACER_PPROF_ENABLED": "false"},
@@ -44,7 +49,7 @@ func TestValidateDataplaneConfigRejects(t *testing.T) {
 		{"RACER_DISK_PERCENT", "96", "from 1 to 95"},
 		{"RACER_DISK_PERCENT", "50%", "from 1 to 95"},
 		{"RACER_DISK_PERCENT", "", "must not be empty"},
-		{"RACER_MAX_THREADS", "2", "at least 4"},
+		{"RACER_MAX_THREADS", "2", "from 3 to"},
 		{"RACER_MAX_THREADS", "x", "must be an integer"},
 		{"RACER_MAX_THREADS", strings.Repeat("1", 4097), "at most 4096 bytes"},
 		{"RACER_CONTROL_SEATS", "17", "auto or an integer"},
@@ -79,16 +84,16 @@ func TestValidateDataplaneConfigRejects(t *testing.T) {
 func TestValidateDataplaneMaxThreadsRDMAOwner(t *testing.T) {
 	for _, tc := range []struct {
 		rdma, threads string
-		ok            bool
+		warn          bool
 	}{
-		{"", "3", false},
-		{"auto", "3", false},
-		{"true", "3", false},
-		{"false", "3", true},
-		{"false", "2", false},
 		{"", "4", true},
 		{"auto", "4", true},
 		{"true", "4", true},
+		{"false", "4", false},
+		{"false", "3", true},
+		{"", "5", false},
+		{"auto", "5", false},
+		{"true", "5", false},
 	} {
 		t.Run(tc.rdma+"/"+tc.threads, func(t *testing.T) {
 			data := map[string]string{"RACER_MAX_THREADS": tc.threads}
@@ -96,20 +101,107 @@ func TestValidateDataplaneMaxThreadsRDMAOwner(t *testing.T) {
 				data["RACER_ENABLE_RDMA"] = tc.rdma
 			}
 
-			err := validateDataplaneConfig(data)
-			if tc.ok {
-				require.NoError(t, err)
+			// A below-floor cap is accepted with a warning; the dataplane
+			// raises it to the floor at startup.
+			require.NoError(t, validateDataplaneConfig(data))
+
+			warnings := dataplaneConfigWarnings(data, false)
+			if !tc.warn {
+				require.Empty(t, warnings)
 
 				return
 			}
 
-			require.ErrorContains(t, err, "RACER_MAX_THREADS")
+			require.Len(t, warnings, 1)
+			require.Contains(t, warnings[0], "RACER_MAX_THREADS")
 
 			if tc.rdma != "false" {
-				require.ErrorContains(t, err, "RDMA owner")
+				require.Contains(t, warnings[0], "RDMA owner")
 			}
 		})
 	}
+}
+
+// TestUpgradeFromV027Settings guards the upgrade path from the latest
+// release. The v0.27.0 installer left this data in racer-settings; the
+// operator must accept it, migrating retired keys, so the DaemonSet rolls
+// without an administrator editing the ConfigMap. Validation may warn, but
+// must not error.
+func TestUpgradeFromV027Settings(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("testdata", "racer-settings-v0.27.0.yaml"))
+	require.NoError(t, err)
+
+	var config corev1.ConfigMap
+	require.NoError(t, yaml.Unmarshal(raw, &config))
+
+	env := testEnv(t, cacheObject("cache"))
+	initialize(t, env)
+
+	live := &corev1.ConfigMap{}
+	require.NoError(t, env.Client.Get(t.Context(), objectKey(env, dataplaneConfigName), live))
+	live.Data = config.Data
+	require.NoError(t, env.Client.Update(t.Context(), live))
+
+	plan, result, err := (Component{}).Plan(t.Context(), env, nil)
+	require.NoError(t, err)
+	require.True(t, result.Ready)
+
+	persist(t, env, plan)
+
+	require.NoError(t, env.Client.Get(t.Context(), objectKey(env, dataplaneConfigName), live))
+	require.Equal(t, confighash.Sum(live), liveDataplane(t, env).Spec.Template.Annotations[dataplaneConfigHash])
+}
+
+// A below-floor RACER_MAX_THREADS must not fail the plan: the operator warns
+// and the dataplane raises the cap to its managed floor at startup.
+func TestBelowFloorMaxThreadsConverges(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		data    map[string]string
+		warning bool
+	}{
+		{"rdma auto raises three", map[string]string{"RACER_MAX_THREADS": "3"}, true},
+		{"rdma auto raises four", map[string]string{"RACER_MAX_THREADS": "4"}, true},
+		{"rdma true raises four", map[string]string{"RACER_MAX_THREADS": "4", "RACER_ENABLE_RDMA": "true"}, true},
+		{"rdma false accepts four", map[string]string{"RACER_MAX_THREADS": "4", "RACER_ENABLE_RDMA": "false"}, false},
+		{"rdma false raises three", map[string]string{"RACER_MAX_THREADS": "3", "RACER_ENABLE_RDMA": "false"}, true},
+		{"above floor", map[string]string{"RACER_MAX_THREADS": "8", "RACER_ENABLE_RDMA": "true"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := testEnv(t, cacheObject("cache"))
+			initialize(t, env)
+
+			config := &corev1.ConfigMap{}
+			require.NoError(t, env.Client.Get(t.Context(), objectKey(env, dataplaneConfigName), config))
+			config.Data = tc.data
+			require.NoError(t, env.Client.Update(t.Context(), config))
+
+			plan, result, err := (Component{}).Plan(t.Context(), env, nil)
+			require.NoError(t, err)
+			require.True(t, result.Ready)
+			require.Equal(t, tc.warning, strings.Contains(result.Message, "warning"), result.Message)
+
+			persist(t, env, plan)
+
+			require.NoError(t, env.Client.Get(t.Context(), objectKey(env, dataplaneConfigName), config))
+			require.Equal(t, confighash.Sum(config), liveDataplane(t, env).Spec.Template.Annotations[dataplaneConfigHash])
+		})
+	}
+}
+
+// Non-integer caps are still rejected, so a typo cannot silently select the
+// dataplane's floor.
+func TestInvalidMaxThreadsStillRejected(t *testing.T) {
+	env := testEnv(t, cacheObject("cache"))
+	initialize(t, env)
+
+	config := &corev1.ConfigMap{}
+	require.NoError(t, env.Client.Get(t.Context(), objectKey(env, dataplaneConfigName), config))
+	config.Data = map[string]string{"RACER_MAX_THREADS": "three"}
+	require.NoError(t, env.Client.Update(t.Context(), config))
+
+	_, _, err := (Component{}).Plan(t.Context(), env, nil)
+	require.ErrorContains(t, err, "RACER_MAX_THREADS")
 }
 
 func TestValidateDataplaneConfigReportsEveryProblem(t *testing.T) {

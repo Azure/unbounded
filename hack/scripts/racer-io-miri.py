@@ -11,25 +11,20 @@ import sys
 
 TOOLCHAIN = "nightly-2025-11-21"
 GROUPS = {
-    "spsc": ("racer-io", [
-        "xthread::spsc::tests::endpoint_layout_is_compact_but_shared_cursors_remain_isolated",
-        "xthread::spsc::tests::cursor_mapping_and_distance_cover_both_laps_and_maximum_capacity",
-        "xthread::spsc::tests::peer_caches_remain_conservative_across_wrap_and_advisory_polling",
-        "xthread::spsc::tests::send_wake_reentry_refreshes_caches_without_outer_restore",
-        "xthread::spsc::tests::receive_wake_reentry_refreshes_caches_without_outer_restore",
-        "xthread::spsc::tests::registration_clone_and_drop_reentry_can_wrap_cached_cursors",
-        "xthread::spsc::tests::endpoint_drop_orders_reclaim_each_value_once",
-        "xthread::spsc::tests::zero_sized_values_still_have_exactly_once_destructors",
-        "xthread::spsc::tests::readiness_future_cancellation_and_closure",
-        "xthread::spsc::tests::receiver_drop_racing_send_preserves_ownership",
-        "xthread::spsc::tests::sender_close_racing_receive_never_reports_eof_before_final_value",
-        "xthread::spsc::tests::transitions_before_during_and_after_waker_registration_are_not_lost",
-        "xthread::spsc::tests::orphan_destructor_can_reenter_cleanup",
-        "xthread::spsc::tests::invalid_capacity_is_rejected_before_allocation",
-        "xthread::spsc::tests::saturation_returns_owner_and_close_drains",
-        "xthread::spsc::tests::transfers_fifo_between_threads",
-        "xthread::spsc::tests::non_power_of_two_capacity_wraps_without_overwriting",
-        "xthread::spsc::tests::wakeups_cover_capacity_data_and_close",
+    "command": ("racer-io", [
+        "xthread::command::tests::late_completion_after_producer_loss_is_rejected_and_dropped_once",
+        "xthread::command::tests::cancellation_and_detachment_do_not_release_accepted_ownership",
+        "xthread::command::tests::abandoning_pending_delivery_wakes_without_releasing_ownership",
+        "xthread::command::tests::abandonment_during_waker_registration_returns_cancellation",
+        "xthread::command::tests::abandoned_queued_completion_is_terminal_only_after_completion",
+        "xthread::command::tests::abandoned_queued_stale_completion_waits_for_last_producer_loss",
+        "xthread::command::tests::stale_and_duplicate_completions_cannot_replace_owned_result",
+        "xthread::command::tests::completion_only_poll_fences_cancel_and_unread_drop_reclaims_budget",
+        "xthread::command::tests::canceled_completion_poll_waits_for_reply_not_cancellation",
+        "xthread::command::tests::admission_close_and_queue_drop_retain_receipt_capacity",
+        "xthread::command::tests::admission_never_reopens_after_close_or_uninstall",
+        "xthread::command::tests::abandoned_completion_destructor_can_reenter_reply",
+        "xthread::command::tests::producer_clones_retain_loss_notification_until_last_owner",
     ]),
     "offload": ("racer-io", [
         "xthread::offload::tests::admission_raw_waker_and_scope_destructors_reenter_without_borrows",
@@ -53,7 +48,7 @@ GROUPS = {
         "ring::owner::tests::overaligned_owners_are_boxed",
     ]),
     "rt-memory": ("racer-io", [
-        "scoped::fs::memory_tests::shared_allocation_preserves_cursor_and_fails_oversized",
+        "fs::files::memory_tests::shared_allocation_preserves_cursor_and_fails_oversized",
     ]),
 }
 

@@ -2,13 +2,12 @@
 //!
 //! The caller supplies capacity and polling budgets, handles task results, and owns
 //! shutdown fencing. Owners pass queues explicitly; queues and permits retain their
-//! original owner across nested scopes. No executor or application policy is hidden
-//! here. For example, a local proxy can drive detached cache writes alongside I/O.
+//! original owner across nested scopes. Queues run tasks on racer-io's local
+//! executor; no application policy is hidden here. For example, a local proxy can drive detached cache writes alongside I/O.
 
 use racer_io::{Error, Result, Scope, scoped::ReactorWake};
 use std::{
-    cell::{Cell, RefCell},
-    collections::VecDeque,
+    cell::Cell,
     future::Future,
     pin::Pin,
     rc::Rc,
@@ -67,6 +66,8 @@ pub fn poll_task<F: Future + ?Sized>(
 }
 
 /// A bounded queue, including reservations not yet submitted. Zero disables admission.
+/// Tasks run on a nested [`LocalExecutor`] in wake order, so a turn costs the
+/// tasks it polls, not the tasks it holds.
 ///
 /// Queues cannot move between workers:
 /// ```compile_fail
@@ -77,44 +78,25 @@ pub fn poll_task<F: Future + ?Sized>(
 pub struct DriverQueue {
     capacity: usize,
 
-    drivers: RefCell<VecDeque<Driver>>,
+    /// Submitted tasks plus unused reservations.
+    count: Rc<Cell<usize>>,
 
-    new: RefCell<Vec<Task>>,
-
-    count: Cell<usize>,
-
-    owner: RefCell<Option<Rc<Waker>>>,
+    executor: LocalExecutor,
 
     polling: Cell<bool>,
 }
 
-/// A submitted task and its independent wake-gated readiness bit.
-struct Driver {
-    operation: Task,
-
-    wake: Arc<Runnable>,
-}
-
-pub use racer_io::exec::Runnable;
+use racer_io::exec::LocalExecutor;
 
 impl DriverQueue {
     /// Create an empty queue with a bound covering both tasks and reservations.
     pub fn new(capacity: usize) -> Self {
         Self {
             capacity,
-            drivers: RefCell::new(VecDeque::new()),
-            new: RefCell::new(Vec::new()),
-            count: Cell::new(0),
-            owner: RefCell::new(None),
+            count: Rc::new(Cell::new(0)),
+            executor: LocalExecutor::new(None),
             polling: Cell::new(false),
         }
-    }
-
-    /// Discard simulated process tasks without polling them. Outstanding permits
-    /// retain their reservations. Call only outside an active polling turn.
-    #[cfg(any(test, feature = "dst"))]
-    pub fn simulation_crash(&self) {
-        self.abandon();
     }
 
     /// Destroy queued tasks without polling them, including tasks their destructors
@@ -122,15 +104,7 @@ impl DriverQueue {
     /// services that retain this queue, so dropping the handle alone would leak the
     /// cycle. Outstanding permits retain their reservations. Call outside a turn.
     pub fn abandon(&self) {
-        loop {
-            let drivers = std::mem::take(&mut *self.drivers.borrow_mut());
-            let new = std::mem::take(&mut *self.new.borrow_mut());
-            if drivers.is_empty() && new.is_empty() {
-                return;
-            }
-            self.count.set(self.count.get() - drivers.len() - new.len());
-            drop((drivers, new));
-        }
+        self.executor.abandon();
     }
 
     /// Reserve capacity in this queue. Exhausted capacity is Overloaded and zero
@@ -158,78 +132,52 @@ impl DriverQueue {
         self.count.get()
     }
 
-    /// Give at most budget queued tasks a turn, deferring children to a later turn.
-    /// Recursive calls are ignored and remaining runnable work wakes the owner.
+    /// Give at most budget woken tasks a turn, in wake order, deferring
+    /// children to a later turn. Recursive calls are ignored and remaining
+    /// runnable work wakes the owner.
     pub fn poll(&self, cx: &mut Context<'_>, budget: usize) {
         // Reject nested turns before touching the outer owner's wake registration.
         let Ok(_turn) = Busy::try_enter(&self.polling) else {
             return;
         };
-        let owner = Rc::new(cx.waker().clone());
-        let old = self.owner.replace(Some(owner));
-        drop(old);
-        let new = self.new.take();
-        self.drivers
-            .borrow_mut()
-            .extend(new.into_iter().map(|operation| Driver {
-                operation,
-                wake: Runnable::new(),
-            }));
-        // Ownership follows the queue's turn, not its task polling budget. Snapshot
-        // handles first: registering can clone/drop/wake caller wakers that reenter
-        // the queue, so no driver-table borrow may span registration.
-        let wakes: Vec<_> = self
-            .drivers
-            .borrow()
-            .iter()
-            .map(|driver| driver.wake.clone())
-            .collect();
-        for wake in wakes {
-            wake.register_owner(cx.waker());
-        }
-        let turns = budget.min(self.drivers.borrow().len());
-        for _ in 0..turns {
-            let Some(driver) = self.drivers.borrow_mut().pop_front() else {
-                break;
-            };
-            // Release capacity before destroying a completed or panicking task.
-            let mut active = ActiveDriver {
-                driver: Some(driver),
-                count: &self.count,
-            };
-            let driver = active.driver.as_mut().unwrap();
-            match driver.wake.poll(Pin::new(&mut driver.operation), cx, false) {
-                Poll::Ready(()) => {}
-                Poll::Pending => self
-                    .drivers
-                    .borrow_mut()
-                    .push_back(active.driver.take().unwrap()),
-            }
-        }
-        let ready = !self.new.borrow().is_empty()
-            || self
-                .drivers
-                .borrow()
-                .iter()
-                .any(|driver| driver.wake.is_ready());
-        if budget != 0 && ready {
+        self.executor.set_poll_owner(cx.waker());
+        self.executor.run_ready(budget);
+        if budget != 0 && self.executor.has_ready() {
             cx.waker().wake_by_ref();
         }
     }
 }
 
-/// Releases admission before a completed or panicking future is destroyed.
-struct ActiveDriver<'a> {
-    driver: Option<Driver>,
+/// Holds one unit of queue capacity for a submitted task and returns it
+/// before the task's future is destroyed, so destructors may resubmit.
+struct Counted {
+    future: Option<Task>,
 
-    count: &'a Cell<usize>,
+    count: Rc<Cell<usize>>,
 }
 
-impl Drop for ActiveDriver<'_> {
-    /// Return admission before the retained future's destructor can reenter the queue.
+impl Future for Counted {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let Some(future) = self.future.as_mut() else {
+            return Poll::Ready(());
+        };
+        if future.as_mut().poll(cx).is_pending() {
+            return Poll::Pending;
+        }
+        self.count.set(self.count.get() - 1);
+        let future = self.future.take();
+        drop(future);
+        Poll::Ready(())
+    }
+}
+
+impl Drop for Counted {
     fn drop(&mut self) {
-        if self.driver.is_some() {
+        if let Some(future) = self.future.take() {
             self.count.set(self.count.get() - 1);
+            drop(future);
         }
     }
 }
@@ -255,12 +203,11 @@ impl Permit {
 
     /// Transfer this reservation to a task and notify the queue's polling owner.
     fn submit(mut self, driver: Task) {
-        self.queue.new.borrow_mut().push(driver);
         self.reserved = false;
-        let waker = self.queue.owner.borrow().clone();
-        if let Some(waker) = waker {
-            waker.wake_by_ref();
-        }
+        self.queue.executor.spawn_detached(Counted {
+            future: Some(driver),
+            count: self.queue.count.clone(),
+        });
     }
 }
 
@@ -495,6 +442,8 @@ impl Wake for ThreadWake {
 mod tests {
     use super::*;
     use futures::{channel::oneshot, task::noop_waker};
+    use racer_io::exec::Runnable;
+    use std::cell::RefCell;
 
     thread_local! {
         /// The queue reached by stateless or Send test wakers. Production queues are
@@ -625,7 +574,7 @@ mod tests {
         wake.borrow().as_ref().unwrap().wake_by_ref();
         queue.poll(&mut cx, 64);
         assert_eq!(polls.get(), 2);
-        queue.simulation_crash();
+        queue.abandon();
         assert_eq!(queue.pending(), 0);
     }
 
@@ -686,9 +635,6 @@ mod tests {
         /// Inspect and reenter the fixture queue from arbitrary waker callbacks.
         fn reenter() {
             let queue = fixture();
-            assert!(queue.drivers.try_borrow_mut().is_ok());
-            assert!(queue.new.try_borrow_mut().is_ok());
-            assert!(queue.owner.try_borrow_mut().is_ok());
             drop(queue.reserve().unwrap());
             assert!(queue.polling.get());
             queue.poll(&mut Context::from_waker(Waker::noop()), 0);
@@ -860,7 +806,7 @@ mod tests {
         let mut cx = Context::from_waker(futures::task::noop_waker_ref());
         queue.poll(&mut cx, 8);
         assert_eq!(queue.pending(), 2);
-        queue.simulation_crash();
+        queue.abandon();
         assert_eq!(queue.pending(), 1);
         drop(permit);
         assert_eq!(queue.pending(), 0);
@@ -918,6 +864,48 @@ mod tests {
                 .is_pending()
         );
         assert_eq!(polls.get(), 4);
+    }
+
+    /// Woken tasks run in wake order, and a turn polls at most its budget,
+    /// so every ready task runs within `ceil(ready / budget)` turns.
+    #[test]
+    fn tasks_run_in_wake_order_within_bounded_turns() {
+        const TASKS: usize = 7;
+        let queue = Rc::new(DriverQueue::new(TASKS));
+        let order = Rc::new(RefCell::new(Vec::new()));
+        let wakers = Rc::new(RefCell::new(vec![None::<Waker>; TASKS]));
+        for index in 0..TASKS {
+            let order = order.clone();
+            let wakers = wakers.clone();
+            let mut first = true;
+            queue
+                .spawn(Box::pin(std::future::poll_fn(move |cx| {
+                    if first {
+                        first = false;
+                        wakers.borrow_mut()[index] = Some(cx.waker().clone());
+                        return Poll::Pending;
+                    }
+                    order.borrow_mut().push(index);
+                    Poll::Ready(())
+                })))
+                .unwrap();
+        }
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        queue.poll(&mut cx, TASKS);
+        let wake_order = [4, 0, 6, 2, 5, 1, 3];
+        for index in wake_order {
+            wakers.borrow()[index].as_ref().unwrap().wake_by_ref();
+        }
+        let budget = 3;
+        let mut turns = 0;
+        while queue.pending() != 0 {
+            let before = order.borrow().len();
+            queue.poll(&mut cx, budget);
+            assert!(order.borrow().len() - before <= budget);
+            turns += 1;
+        }
+        assert_eq!(turns, TASKS.div_ceil(budget));
+        assert_eq!(*order.borrow(), wake_order);
     }
 
     /// Submission notifies the queue's latest polling owner.

@@ -4,57 +4,25 @@
 //! moves reference time only when nothing is runnable. No real sockets,
 //! threads, or sleeps.
 
-use super::{NS, SECRET_UID, call, node_uid, seed, token};
+use super::{NS, SECRET_UID, call, node_uid, token, token_exp};
+use crate::simulation::{FakeKube, api_endpoint, lease_path, pod_config, pod_endpoint, state_path};
 use crate::{
     Authority, Config, Next, Role, SeatPolicy, annotations,
-    config::Rotation,
-    kube::{KubeConfig, fake, str_at},
-    rt::{self, Executor},
+    kube::{fake, str_at},
+    rt::{self},
     rules::state::Term,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
-use racer_io::{ctx::VirtualClock, ring::SocketAddress, sim::SimOs};
+use racer_io::{ctx::VirtualClock, sim::SimOs};
 use racer_wire::control as wire;
 use serde_json::{Value, json};
 use std::{
     cell::RefCell,
     future::Future,
-    net::SocketAddr,
-    path::Path,
     rc::Rc,
     sync::{Arc, atomic::AtomicU64},
     time::{Duration, Instant, SystemTime},
 };
-
-/// Fake API server address on the simulated network.
-const API: &str = "10.0.0.1:443";
-
-/// Control API port of every Pod.
-const CONTROL_PORT: u16 = 8443;
-
-/// Webhook port of every Pod.
-const WEBHOOK_PORT: u16 = 9443;
-
-fn pod_ip(i: usize) -> std::net::IpAddr {
-    format!("10.0.1.{i}").parse().unwrap()
-}
-
-/// The endpoint label of Pod `i`, for partitions.
-fn pod_endpoint(i: usize) -> SocketAddress {
-    SocketAddress::Inet(SocketAddr::new(pod_ip(i), CONTROL_PORT))
-}
-
-fn api_endpoint() -> SocketAddress {
-    SocketAddress::Inet(API.parse().unwrap())
-}
-
-fn state_path() -> String {
-    format!("/api/v1/namespaces/{NS}/secrets/racer-state")
-}
-
-fn lease_path(name: &str) -> String {
-    format!("/apis/coordination.k8s.io/v1/namespaces/{NS}/leases/{name}")
-}
 
 struct Node {
     clock: VirtualClock,
@@ -66,9 +34,8 @@ struct Node {
 pub(super) struct World {
     os: SimOs,
     api_clock: VirtualClock,
-    api_ex: Executor,
+    kube: FakeKube,
     pub api: fake::FakeApi,
-    kube: KubeConfig,
     /// Pod `i` is `nodes[i - 1]`.
     nodes: Vec<Node>,
     seed: u64,
@@ -94,14 +61,9 @@ impl World {
         // Near real wall time, so test tokens (`exp` one hour out) hold.
         let wall = SystemTime::now();
         let api_clock = VirtualClock::new_at(origin, wall);
-        let api_ex = Executor::simulated(os.clone(), &api_clock, seed_value, 4096).unwrap();
-        let (api, kube) = api_ex.enter(|| {
-            let api = fake::FakeApi::new();
-            seed(&api, pods);
-            setup(&api);
-            let kube = fake::serve_at(api.clone(), Path::new("/api"), API.parse().unwrap());
-            (api, kube)
-        });
+        let kube = FakeKube::new(os.clone(), &api_clock, seed_value, pods).unwrap();
+        let api = kube.api().clone();
+        setup(&api);
         let nodes = (0..pods)
             .map(|_| Node {
                 clock: VirtualClock::new_at(origin, wall),
@@ -111,9 +73,8 @@ impl World {
         Self {
             os,
             api_clock,
-            api_ex,
-            api,
             kube,
+            api,
             nodes,
             seed: seed_value,
             terms: Vec::new(),
@@ -123,31 +84,7 @@ impl World {
 
     /// Configuration of Pod `i`, with its control token on the simulated disk.
     pub fn config(&self, i: usize) -> Config {
-        let token_path = format!("/pods/{i}/control-token");
-        self.os
-            .write_file(Path::new(&token_path), token(i).as_bytes())
-            .unwrap();
-        Config {
-            namespace: NS.into(),
-            pod_name: format!("p{i}"),
-            pod_uid: super::pod_uid(i),
-            node_name: format!("n{i}"),
-            pod_ip: pod_ip(i),
-            seats: SeatPolicy::Auto,
-            control_listen: SocketAddr::new(pod_ip(i), CONTROL_PORT),
-            webhook_listen: SocketAddr::new(pod_ip(i), WEBHOOK_PORT),
-            webhook_alternate: None,
-            object_image: Some("example.com/racer-object:1".into()),
-            api_server: self.kube.server.clone(),
-            api_ca: self.kube.ca.clone(),
-            api_token: self.kube.token.clone(),
-            control_token: token_path.into(),
-            daemonset: "racer".into(),
-            service_account: "racer".into(),
-            peer_port: 8082,
-            page_size: racer_wire::object::PageSize::DEFAULT,
-            rotation: Rotation::default(),
-        }
+        pod_config(&self.os, i, token_exp()).unwrap()
     }
 
     /// Pod `i`'s clock. Its rate may be changed to skew it.
@@ -261,8 +198,8 @@ impl World {
     /// when nothing could ever run again.
     pub fn step(&mut self) -> bool {
         let mut stepped = false;
-        if Self::runnable(&self.api_ex.next(), self.api_clock.now()) {
-            let _ = self.api_ex.turn();
+        if Self::runnable(&self.kube.next(), self.api_clock.now()) {
+            let _ = self.kube.turn();
             stepped = true;
         }
         for n in 0..self.nodes.len() {
@@ -294,7 +231,7 @@ impl World {
                 panic!(
                     "livelock at {:?}: api {:?}, pods {nexts:?}",
                     self.now(),
-                    self.api_ex.next()
+                    self.kube.next()
                 );
             }
             return true;
@@ -308,7 +245,7 @@ impl World {
                 wake = Some(wake.map_or(r, |w: Duration| w.min(r)));
             }
         };
-        consider(self.api_ex.next(), &self.api_clock);
+        consider(self.kube.next(), &self.api_clock);
         for node in &self.nodes {
             if let Some(a) = &node.authority {
                 consider(a.next(), &node.clock);
@@ -348,7 +285,7 @@ impl World {
     pub fn client<T: 'static>(&mut self, future: impl Future<Output = T> + 'static) -> T {
         let out = Rc::new(RefCell::new(None));
         let o = out.clone();
-        self.api_ex
+        self.kube
             .enter(|| {
                 rt::spawn(async move {
                     *o.borrow_mut() = Some(future.await);

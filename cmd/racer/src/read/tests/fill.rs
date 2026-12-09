@@ -2115,7 +2115,6 @@ mod metadata {
 
     #[test]
     fn metadata_deadline_wakes_parked_follower_without_polling_gated_leader() {
-        let env = racer_io::Env::host();
         use crate::model::MetadataSelector;
         use crate::read::metadata::tests::assert_ingress_counts;
         use crate::test_support::WakeCounter;
@@ -2123,7 +2122,14 @@ mod metadata {
         use futures::stream::FuturesUnordered;
         use std::task::Waker;
         for (budget_earlier, expire_leader) in [(false, false), (true, false), (false, true)] {
+            let clock = racer_io::SimClock::new(914);
+            let env = racer_io::Env::new(racer_io::Driver::Uring, clock.ctx(0));
             let f = fixture(&env);
+            // Move the worker clock and let its reactor expire due timers.
+            let advance_to = |at: Instant| {
+                clock.virtual_clock().advance_to(at).unwrap();
+                f.reactor.poll_budgeted(64).unwrap();
+            };
             let admission = &f.fill.dependencies.admission;
             let baseline = admission.used(ResourceClass::RequestContext);
             let (send, receive) = futures::channel::oneshot::channel();
@@ -2132,8 +2138,9 @@ mod metadata {
                 calls: Cell::new(0),
             });
             let service = f.metadata_service(&env, origin.clone(), 1);
-            let due = Instant::now() + Duration::from_secs(60);
-            let follower_scope = RequestScope::host(
+            let due = env.ctx.now() + Duration::from_secs(60);
+            let follower_scope = RequestScope::on(
+                &env.ctx.clock,
                 RequestId([2; 16]),
                 if budget_earlier {
                     f.scope.deadline.0
@@ -2190,17 +2197,17 @@ mod metadata {
             let retained = admission.used(ResourceClass::RequestContext);
             assert!(retained > baseline);
             let parked = (leader_polls.get(), follower_polls.get(), count.count());
+            advance_to(due - Duration::from_nanos(1));
             for _ in 0..4 {
-                assert_eq!(service.poll_deadlines(due - Duration::from_nanos(1), 64), 0);
                 assert!(Pin::new(&mut stream).poll_next(&mut cx).is_pending());
             }
             assert_eq!(
                 (leader_polls.get(), follower_polls.get(), count.count()),
                 parked
             );
-            assert_eq!(service.poll_deadlines(due, 0), 0);
-            assert!(Pin::new(&mut stream).poll_next(&mut cx).is_pending());
-            assert_eq!(service.poll_deadlines(due, 1), 1);
+            // The reactor's timer wakes only the follower whose deadline is due.
+            advance_to(due);
+            assert_eq!(count.count(), parked.2 + 1);
             assert!(matches!(
                 Pin::new(&mut stream).poll_next(&mut cx),
                 Poll::Ready(Some((false, Err(Error::DeadlineExceeded))))
@@ -2212,11 +2219,11 @@ mod metadata {
             assert_ingress_counts(&service, 1, 1);
             assert_eq!(admission.used(ResourceClass::RequestContext), retained);
             let after_expiry = count.count();
-            assert_eq!(service.poll_deadlines(due, 64), 0);
+            f.reactor.poll_budgeted(64).unwrap();
             assert!(Pin::new(&mut stream).poll_next(&mut cx).is_pending());
             assert_eq!(count.count(), after_expiry);
             if expire_leader {
-                assert_eq!(service.poll_deadlines(f.scope.deadline.0, 1), 1);
+                advance_to(f.scope.deadline.0);
                 assert!(matches!(
                     Pin::new(&mut stream).poll_next(&mut cx),
                     Poll::Ready(Some((true, Err(Error::DeadlineExceeded))))
@@ -2244,7 +2251,6 @@ mod metadata {
                 Pin::new(&mut stream).poll_next(&mut cx),
                 Poll::Ready(None)
             ));
-            assert_eq!(service.poll_deadlines(f.scope.deadline.0, 64), 0);
             assert_eq!(f.fill.drivers().pending(), 0);
             assert_ingress_counts(&service, 0, 0);
             assert_eq!(admission.used(ResourceClass::RequestContext), baseline);
@@ -2961,6 +2967,7 @@ impl Fixture {
                 owners: self.fill.dependencies.metadata_owner.clone(),
                 fill: Rc::new(self.fill.clone()),
             },
+            self.reactor.clone(),
         )
     }
 
@@ -2983,9 +2990,6 @@ impl Fixture {
         use crate::control::publication::PublicationTarget;
         use crate::http::Delivery;
         use crate::read::Coordinator;
-        use crate::read::metadata::MetadataDependencies;
-        use crate::read::metadata::MetadataService;
-        use crate::read::range_stream::RangeStreams;
         use racer_wire::control::CacheDefinition;
         use racer_wire::control::Publication;
         use racer_wire::control::PublicationSequence;
@@ -3033,40 +3037,25 @@ impl Fixture {
         };
         snapshots.apply(publication).unwrap();
         let owners = fill.dependencies.metadata_owner.clone();
-        let metadata = Rc::new(MetadataService::new(
-            fill.dependencies.candidates.clone(),
-            self.origin.clone(),
-            fill.dependencies.credentials.clone(),
+        let index = Rc::new(Index::new(
+            WorkerId(0),
             settings.metadata,
-            MetadataDependencies {
-                index: Rc::new(Index::new(
-                    WorkerId(0),
-                    settings.metadata,
-                    availability.clone(),
-                    env.ctx.clock.clone(),
-                )),
-                owners: owners.clone(),
-                fill: fill.clone(),
-            },
+            availability.clone(),
+            env.ctx.clock.clone(),
         ));
-        if let Some(version) = settings.seed {
-            metadata.publish_version(version).unwrap();
-        }
         let delivery = Rc::new(Delivery::new(self.reactor.clone(), settings.stall));
-        let streams = Rc::new(RangeStreams::new(
-            owners.clone(),
-            delivery,
-            settings.window,
-            fill.dependencies.candidates.drivers().clone(),
-        ));
-        let local = Rc::new(Coordinator::new(
+        let local = Coordinator::assemble(
+            fill,
+            index,
             snapshots.published.clone(),
-            metadata,
-            fill.clone(),
-            streams,
-            fill.dependencies.credentials.clone(),
             availability,
-        ));
+            delivery,
+            settings.metadata,
+            settings.window,
+        );
+        if let Some(version) = settings.seed {
+            local.metadata.publish_version(version).unwrap();
+        }
         let endpoint = owners.install(WorkerId(0), local.clone()).unwrap();
         (local, endpoint, published)
     }
@@ -3290,6 +3279,7 @@ fn fixture_with_flight_clock(
         availability,
         flight_clock,
         drivers.clone(),
+        reactor.clone(),
     ));
     let fill = Fill::new(FillDependencies {
         memory,

@@ -55,9 +55,6 @@ use crate::read::dispatch::WorkerMap;
 use crate::read::fill::Fill;
 use crate::read::fill::FillDependencies;
 use crate::read::flight::Flights;
-use crate::read::metadata::MetadataDependencies;
-use crate::read::metadata::MetadataService;
-use crate::read::range_stream::RangeStreams;
 use crate::runtime::HashMap;
 use crate::runtime::Reactor;
 use crate::runtime::RequestScope;
@@ -1053,8 +1050,6 @@ pub struct WorkerApplication {
 
     coordinator: Rc<Coordinator>,
 
-    metadata: Rc<MetadataService>,
-
     /// Same table as Fill; the worker drives abandoned work without user futures.
     flights: Rc<Flights>,
 
@@ -1587,7 +1582,7 @@ impl WorkerApplication {
                 limits.active_path_searches.get(),
             )
             // A cold start bursts past the search slots; a short queue keeps those reads from
-            // failing `Overloaded` (dst/MODEL.md, "Peer connection slots").
+            // failing `Overloaded`.
             .with_queue(::topology::DEFAULT_SEARCH_QUEUE)
             .with_peer_admission(node.peer_admission.for_worker(&metrics)),
         );
@@ -1692,8 +1687,9 @@ impl WorkerApplication {
             availability.clone(),
             reactor.ctx().clock.clone(),
             drivers.clone(),
+            reactor.clone(),
         ));
-        let (coordinator, metadata) = Self::assemble_reads(
+        let coordinator = Self::assemble_reads(
             config,
             snapshots.clone(),
             availability,
@@ -1791,7 +1787,6 @@ impl WorkerApplication {
             clients,
             peers,
             coordinator,
-            metadata,
             flights,
             links,
             discovered_nics,
@@ -1887,45 +1882,28 @@ impl WorkerApplication {
         delivery: Rc<Delivery>,
         metrics: &crate::telemetry::Metrics,
         dependencies: FillDependencies,
-    ) -> (Rc<Coordinator>, Rc<MetadataService>) {
-        let directory = dependencies.metadata_owner.clone();
-        let candidates = dependencies.candidates.clone();
-        let drivers = candidates.drivers().clone();
-        let origin = dependencies.origin.clone();
-        let credentials = dependencies.credentials.clone();
+    ) -> Rc<Coordinator> {
         let index = dependencies.writer.index().clone();
-        let admission = dependencies.admission.clone();
+        let entries = dependencies
+            .admission
+            .policy()
+            .limits()
+            .metadata_entries
+            .get();
         let fill = Rc::new(
             Fill::new(dependencies)
                 .with_metrics(metrics.clone())
                 .with_plaintext_wait(delivery.reactor().clone()),
         );
-        let metadata = Rc::new(MetadataService::new(
-            candidates,
-            origin,
-            credentials.clone(),
-            admission.policy().limits().metadata_entries.get(),
-            MetadataDependencies {
-                index,
-                fill: fill.clone(),
-                owners: directory.clone(),
-            },
-        ));
-        let streams = Rc::new(RangeStreams::new(
-            directory.clone(),
-            delivery,
-            config.limits.range_window_pages.get(),
-            drivers,
-        ));
-        let coordinator = Rc::new(Coordinator::new(
-            snapshots.published.clone(),
-            metadata.clone(),
+        Coordinator::assemble(
             fill,
-            streams,
-            credentials,
+            index,
+            snapshots.published.clone(),
             availability,
-        ));
-        (coordinator, metadata)
+            delivery,
+            entries,
+            config.limits.range_window_pages.get(),
+        )
     }
 
     /// Compose client framing and optional distributed ingress without binding sockets.
@@ -2295,8 +2273,6 @@ impl WorkerApplication {
         self.http.poll_waiters(budget);
         self.poll_pressure(now);
         self.maintain_pools(now);
-        // Expire metadata before advancing peer/listener tasks.
-        self.metadata.poll_deadlines(self.ctx().now(), budget);
         if !self.stopping {
             let prepared = self.poll_cache_preparation(cx);
             stage_result(worker, "cache-preparation", prepared)?;
@@ -2694,8 +2670,10 @@ impl WorkerApplication {
         Ok(())
     }
 
-    /// Fence control preparation and release this worker's remaining service owners.
-    pub fn shutdown<'a>(&'a mut self, shutdown_scope: &'a RequestScope) -> Operation<'a, ()> {
+    /// Finish teardown after drain: stop profiling and control, uninstall the
+    /// endpoint, and mark the worker stopped. Runs before the ownership fence,
+    /// so any I/O it starts is fenced.
+    pub fn finish<'a>(&'a mut self, shutdown_scope: &'a RequestScope) -> Operation<'a, ()> {
         Box::pin(async move {
             self.stop_profiling(shutdown_scope).await?;
             self.control_task.take();
@@ -2775,7 +2753,7 @@ impl Application {
         &self,
         worker: WorkerId,
         runtime: WorkerRuntime,
-    ) -> Result<Box<dyn crate::lifecycle::Service<RequestScope>>> {
+    ) -> Result<Box<dyn crate::lifecycle::Service>> {
         let application = WorkerApplication::assemble(
             &self.config,
             self.node.clone(),
@@ -2791,30 +2769,27 @@ impl Application {
         &self,
         _worker: WorkerId,
         runtime: CryptoRuntime,
-    ) -> Result<Box<dyn crate::lifecycle::Service<RequestScope>>> {
+    ) -> Result<Box<dyn crate::lifecycle::Service>> {
         Ok(Box::new(PageCryptoEngine::new(runtime)))
     }
 }
 
-/// Teardown runs the configured drain, then control shutdown, fences, and
-/// the shutdown phase, so it gets the drain budget plus the fixed lifecycle
+/// Teardown runs the configured drain, the final checkpoint, control
+/// shutdown, and the ownership fence, so it gets the drain budget plus the fixed lifecycle
 /// budget. A shorter fixed deadline would fail a drain the operator allowed.
 fn teardown_budget(shutdown_timeout: Duration) -> Duration {
     shutdown_timeout.saturating_add(crate::worker::LIFECYCLE_TIMEOUT)
 }
 
-impl crate::lifecycle::Factory<RequestScope> for Application {
-    fn build_lane(&self, lane: usize) -> Result<Box<dyn crate::lifecycle::Service<RequestScope>>> {
+impl crate::lifecycle::Factory for Application {
+    fn build_lane(&self, lane: usize) -> Result<Box<dyn crate::lifecycle::Service>> {
         self.resources
             .get()
             .ok_or(Error::InvalidConfiguration)?
             .build_lane(lane, |worker, runtime| self.build(worker, runtime))
     }
 
-    fn build_helper(
-        &self,
-        lane: usize,
-    ) -> Result<Box<dyn crate::lifecycle::Service<RequestScope>>> {
+    fn build_helper(&self, lane: usize) -> Result<Box<dyn crate::lifecycle::Service>> {
         self.resources
             .get()
             .ok_or(Error::InvalidConfiguration)?
@@ -2837,15 +2812,14 @@ impl crate::lifecycle::Factory<RequestScope> for Application {
     }
 }
 
-impl crate::lifecycle::Service<RequestScope> for WorkerApplication {
+impl crate::lifecycle::Service for WorkerApplication {
     fn wait_timeout(&self, maximum: Duration) -> Duration {
         let maximum =
             self.ownership_maintenance
                 .wait_timeout(self.ctx().now(), self.stopping, maximum);
-        self.metadata
+        self.flights
             .next_deadline()
             .into_iter()
-            .chain(self.flights.next_deadline())
             .chain(
                 self.endpoint
                     .as_ref()
@@ -2904,9 +2878,20 @@ impl crate::lifecycle::Service<RequestScope> for WorkerApplication {
         Ok(())
     }
 
-    fn drain<'a>(&'a mut self, _scope: &'a RequestScope) -> Operation<'a, ()> {
+    fn drain<'a>(&'a mut self, scope: &'a RequestScope) -> Operation<'a, ()> {
         Box::pin(async move {
-            self.stop_admission()?;
+            let drained = self.drain_work().await;
+            let finished = self.finish(scope).await;
+            drained.and(finished)
+        })
+    }
+}
+
+impl WorkerApplication {
+    /// Drain accepted work, then take the final checkpoint.
+    fn drain_work(&mut self) -> Operation<'_, ()> {
+        Box::pin(async move {
+            crate::lifecycle::Service::stop_admission(self)?;
             let deadline = scope(&self.ctx().clock, self.shutdown_timeout)?;
             self.stop_profiling(&deadline).await?;
             if let Some(control) = &self.control {
@@ -2998,10 +2983,6 @@ impl crate::lifecycle::Service<RequestScope> for WorkerApplication {
             }
             Ok(())
         })
-    }
-
-    fn shutdown<'a>(&'a mut self, scope: &'a RequestScope) -> Operation<'a, ()> {
-        WorkerApplication::shutdown(self, scope)
     }
 }
 
@@ -3950,7 +3931,7 @@ mod lifecycle_policy_tests {
         .unwrap();
         config.io_workers = Some(20);
         config.crypto_helpers = Some(20);
-        config.max_threads = 40;
+        config.max_threads = 41;
         let mut plan = AffinityPlan::from_topology(
             &config,
             crate::affinity::EffectiveTopology {
@@ -3987,7 +3968,7 @@ mod lifecycle_policy_tests {
                     "RACER_CLUSTER_ID" => Some("00000000-0000-4000-8000-000000000001".into()),
                     "RACER_CONTROL_ENDPOINT" => Some("https://control.example".into()),
                     "RACER_ENABLE_RDMA" => Some("false".into()),
-                    "RACER_MAX_THREADS" => Some((20 + helpers).to_string()),
+                    "RACER_MAX_THREADS" => Some((21 + helpers).to_string()),
                     "RACER_PLAINTEXT_BYTES" => Some("4294967296".into()),
                     "RACER_CIPHERTEXT_BYTES" => Some("8589934592".into()),
                     "RACER_DIRTY_BYTES" => Some("1073741824".into()),
@@ -4095,7 +4076,7 @@ mod lifecycle_policy_tests {
                 "RACER_CLUSTER_ID" => Some("00000000-0000-4000-8000-000000000001".into()),
                 "RACER_CONTROL_ENDPOINT" => Some("https://control.example".into()),
                 "RACER_ENABLE_RDMA" => Some("false".into()),
-                "RACER_MAX_THREADS" => Some("15".into()),
+                "RACER_MAX_THREADS" => Some("16".into()),
                 "RACER_PLAINTEXT_BYTES" | "RACER_CIPHERTEXT_BYTES" => Some("8589934592".into()),
                 "RACER_DIRTY_BYTES" => Some("1073741824".into()),
                 "RACER_REQUEST_CONTEXT_BYTES" => Some("268435456".into()),

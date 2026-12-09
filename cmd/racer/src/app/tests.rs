@@ -1146,7 +1146,7 @@ fn worker_sizing_rejects_four_queue_entries_with_two_threads() {
             "RACER_CONTROL_ENDPOINT" => Some("https://control.example".into()),
             "RACER_ENABLE_RDMA" => Some("false".into()),
             "RACER_QUEUE_ENTRIES" => Some("4".into()),
-            "RACER_MAX_THREADS" => Some("2".into()),
+            "RACER_MAX_THREADS" => Some("3".into()),
             _ => None,
         })
     })
@@ -1430,109 +1430,6 @@ fn placement_maintenance_retries_pressure_without_spinning_or_log_floods() {
     let later = now + Duration::from_secs(60);
     worker.observe_placement_maintenance(Maintenance::Blocked, later, &mut cx);
     assert_eq!(worker.placement_warning, Some(later));
-}
-
-#[test]
-fn metadata_wait_uses_worker_clock_and_keeps_due_backlog_runnable() {
-    let clock = racer_io::SimClock::new(913);
-    let worker = {
-        let sim_env = clock.ctx(0);
-        let env = racer_io::Env::new(racer_io::Driver::Uring, sim_env.clone());
-        let sim_ctx = sim_env.clone();
-        let mut worker = wake_test_worker(&env);
-        // Settle the independently due ownership timer before isolating metadata
-        // deadlines. Construct every worker timer in the same simulated clock.
-        worker
-            .ownership_maintenance
-            .poll(sim_ctx.clock.now(), false, None, || {
-                Ok(crate::topology::Maintenance::Idle)
-            });
-        worker
-    };
-    let maximum = Duration::from_millis(1);
-    let now = worker.ctx().clock.now();
-    // Require the hook to use the worker's context, not sample host time.
-    assert_eq!(worker.wait_timeout(maximum), maximum);
-    let probes: Vec<_> = (0..65)
-        .map(|_| crate::read::metadata::tests::deadline_probe(&worker.metadata, now + maximum * 2))
-        .collect();
-    assert_eq!(worker.wait_timeout(maximum), maximum);
-    clock.advance(maximum + maximum / 2);
-    assert_eq!(worker.wait_timeout(maximum), maximum / 2);
-    assert_eq!(worker.wait_timeout(Duration::ZERO), Duration::ZERO);
-    clock.advance(maximum / 2);
-    assert_eq!(worker.wait_timeout(maximum), Duration::ZERO);
-    assert_eq!(worker.metadata.poll_deadlines(now + maximum * 2, 64), 64);
-    assert_eq!(worker.wait_timeout(maximum), Duration::ZERO);
-    clock.advance(maximum);
-    assert_eq!(worker.wait_timeout(maximum), Duration::ZERO);
-    assert_eq!(worker.metadata.poll_deadlines(now + maximum * 3, 1), 1);
-    assert_eq!(worker.wait_timeout(maximum), maximum);
-    drop(probes);
-}
-
-#[test]
-fn application_metadata_deadline_hook_is_budgeted_and_precedes_peer_polling() {
-    use futures::Stream;
-    use futures::stream::FuturesUnordered;
-    let env = racer_io::Env::host();
-    let mut worker = wake_test_worker(&env);
-    worker.started = true;
-    worker.stopping = true;
-    assert_eq!(
-        Rc::strong_count(&worker.metadata),
-        2,
-        "worker and coordinator retain the same metadata service"
-    );
-    let count = Arc::new(crate::test_support::WakeCounter::default());
-    let waker = std::task::Waker::from(count.clone());
-    let mut cx = Context::from_waker(&waker);
-    let mut children = FuturesUnordered::new();
-    for _ in 0..65 {
-        children.push(crate::read::metadata::tests::deadline_probe(
-            &worker.metadata,
-            Instant::now(),
-        ));
-    }
-    assert!(
-        std::pin::Pin::new(&mut children)
-            .poll_next(&mut cx)
-            .is_pending()
-    );
-    let completed = Rc::new(std::cell::Cell::new(0));
-    let observed = completed.clone();
-    worker.peer_task = Some(Box::pin(std::future::poll_fn(move |cx| {
-        while let Poll::Ready(Some(result)) = std::pin::Pin::new(&mut children).poll_next(cx) {
-            assert_eq!(result, Err(Error::DeadlineExceeded));
-            observed.set(observed.get() + 1);
-        }
-        Poll::Pending
-    })));
-    worker.poll_budgeted(&mut cx, 0).unwrap();
-    assert_eq!(completed.get(), 0);
-    assert_eq!(
-        worker.wait_timeout(Duration::from_millis(1)),
-        Duration::ZERO
-    );
-    worker.poll_budgeted(&mut cx, usize::MAX).unwrap();
-    assert_eq!(
-        completed.get(),
-        64,
-        "deadline hook clamps before polling peers"
-    );
-    assert_eq!(
-        worker.wait_timeout(Duration::from_millis(1)),
-        Duration::ZERO
-    );
-    worker.poll_budgeted(&mut cx, 1).unwrap();
-    assert_eq!(completed.get(), 65);
-    assert_eq!(
-        worker.wait_timeout(Duration::from_millis(1)),
-        Duration::from_millis(1)
-    );
-    let settled = count.count();
-    worker.poll_budgeted(&mut cx, 64).unwrap();
-    assert_eq!(count.count(), settled);
 }
 
 #[test]
@@ -2165,7 +2062,6 @@ fn startup_finishes_local_snapshot_installation_while_next_long_poll_is_held() {
                 finished.wait();
                 let shutdown = scope(&racer_io::Clock::host(), Duration::from_secs(5)).unwrap();
                 drive(&runtime, &mut engine, worker.drain(&shutdown)).unwrap();
-                drive(&runtime, &mut engine, worker.shutdown(&shutdown)).unwrap();
                 result
             }));
         }
@@ -2861,7 +2757,6 @@ fn removal_publication_finishes_locally_after_controller_disappears() {
     let shutdown = scope(&racer_io::Clock::host(), Duration::from_secs(5)).unwrap();
     drive(&runtime, &mut engine, worker.drain(&shutdown)).unwrap();
     drive(&runtime, &mut engine, runtime.reactor.drain()).unwrap();
-    drive(&runtime, &mut engine, worker.shutdown(&shutdown)).unwrap();
 }
 
 #[test]
@@ -2886,7 +2781,6 @@ fn startup_retries_tls_internal_error_before_enrollment_and_worker_snapshot() {
     assert!(!fixture.poll_certificates.lock().unwrap().is_empty());
     let shutdown = scope(&racer_io::Clock::host(), Duration::from_secs(5)).unwrap();
     drive(&runtime, &mut engine, worker.drain(&shutdown)).unwrap();
-    drive(&runtime, &mut engine, worker.shutdown(&shutdown)).unwrap();
 }
 
 #[test]
@@ -3009,8 +2903,8 @@ fn node_replacement_drains_all_workers_and_restart_converges() {
             env.ctx.clone(),
         );
         app.prepare_workers(None).unwrap();
-        group
-            .start(
+        let mut running = group
+            .spawn(
                 app.clone(),
                 &scope(&racer_io::Clock::host(), Duration::from_secs(15)).unwrap(),
             )
@@ -3031,7 +2925,7 @@ fn node_replacement_drains_all_workers_and_restart_converges() {
             );
             thread::sleep(Duration::from_millis(1));
         }
-        assert_eq!(group.join(), Err(Error::NodeIdentityChanged));
+        assert_eq!(running.stop(), Err(Error::NodeIdentityChanged));
         assert!(!node.observations.health.ready(&env));
         // The old shared signing epoch was never rebound, even after committing
         // the replacement to disk. Both workers completed their checkpoint cut.
@@ -3124,8 +3018,8 @@ fn two_worker_real_control_key_lease_drain_and_checkpoint_cut() {
     };
     let mut group = WorkerGroup::new(plan, env.ctx.clone());
     app.prepare_workers(None).unwrap();
-    group
-        .start(
+    let mut running = group
+        .spawn(
             app.clone(),
             &scope(&racer_io::Clock::host(), Duration::from_secs(15)).unwrap(),
         )
@@ -3176,10 +3070,7 @@ fn two_worker_real_control_key_lease_drain_and_checkpoint_cut() {
         thread::sleep(Duration::from_millis(1));
     }
     assert!(keys.active(&cache, KeyPurpose::Page).is_err());
-    let shutdown = scope(&racer_io::Clock::host(), Duration::from_secs(10)).unwrap();
-    group.drain(&shutdown).unwrap();
-    group.shutdown(&shutdown).unwrap();
-    group.join().unwrap();
+    running.stop().unwrap();
     let bytes = std::fs::read(fixture.directory.join("slabs/checkpoint.0")).unwrap();
     let image = checkpoint::decode(&bytes).unwrap();
     let mut workers: Vec<_> = image.shards.iter().map(|shard| shard.worker.0).collect();
@@ -3190,7 +3081,7 @@ fn two_worker_real_control_key_lease_drain_and_checkpoint_cut() {
 fn stop_worker(
     worker: &mut WorkerApplication,
     runtime: &WorkerRuntime,
-    engine: &mut dyn crate::lifecycle::Service<RequestScope>,
+    engine: &mut dyn crate::lifecycle::Service,
 ) {
     drive(
         runtime,
@@ -3199,12 +3090,6 @@ fn stop_worker(
     )
     .unwrap();
     drive(runtime, engine, runtime.reactor.drain()).unwrap();
-    drive(
-        runtime,
-        engine,
-        worker.shutdown(&scope(&racer_io::Clock::host(), Duration::from_secs(5)).unwrap()),
-    )
-    .unwrap();
 }
 
 #[test]
@@ -3273,13 +3158,12 @@ fn oversized_populated_shutdown_cut_thaws_and_finishes_drain_without_publication
     let _ = futures::executor::block_on(worker.store.checkpoint.snapshot_shard()).unwrap();
     worker.store.checkpoint.finish_snapshot();
     drive(&runtime, &mut engine, runtime.reactor.drain()).unwrap();
-    drive(&runtime, &mut engine, worker.shutdown(&deadline)).unwrap();
     assert_eq!(runtime.reactor.in_flight(), 0);
 }
 
 fn drive<T>(
     runtime: &WorkerRuntime,
-    engine: &mut dyn crate::lifecycle::Service<RequestScope>,
+    engine: &mut dyn crate::lifecycle::Service,
     future: Operation<'_, T>,
 ) -> Result<T> {
     drive_advancing(runtime, engine, future, None)
@@ -3289,7 +3173,7 @@ fn drive<T>(
 /// turn so virtual timers awaited by the future fire.
 fn drive_advancing<T>(
     runtime: &WorkerRuntime,
-    engine: &mut dyn crate::lifecycle::Service<RequestScope>,
+    engine: &mut dyn crate::lifecycle::Service,
     future: Operation<'_, T>,
     clock: Option<&racer_io::SimClock>,
 ) -> Result<T> {
@@ -3831,7 +3715,6 @@ fn real_control_bootstrap_recovery_publication_readiness_and_shutdown() {
     drive(&runtime, &mut engine, worker.drain(&shutdown)).unwrap();
     assert!(!node.observations.health.ready(&env));
     drive(&runtime, &mut engine, runtime.reactor.drain()).unwrap();
-    drive(&runtime, &mut engine, worker.shutdown(&shutdown)).unwrap();
     assert_eq!(runtime.reactor.in_flight(), 0);
     assert_eq!(runtime.crypto.outstanding(), 0);
     assert!(fixture.directory.join("slabs/checkpoint.0").is_file());
@@ -3861,7 +3744,6 @@ fn profiling_enabled_without_capture_stops_and_drains_without_timer() {
     assert!(controller.start(Duration::from_secs(1)).is_err());
     drive(&runtime, &mut engine, worker.drain(&deadline)).unwrap();
     drive(&runtime, &mut engine, runtime.reactor.drain()).unwrap();
-    drive(&runtime, &mut engine, worker.shutdown(&deadline)).unwrap();
     assert_eq!(runtime.reactor.in_flight(), 0);
 }
 
@@ -4594,7 +4476,7 @@ fn peer_worker_partition_rejects_underfunding_and_reduces_worker_count() {
     use crate::affinity::CpuLocation;
     use crate::affinity::EffectiveTopology;
     let mut config = crate::test_support::cluster::config(false);
-    config.max_threads = 4;
+    config.max_threads = 5;
     config.limits.range_window_pages = NonZeroUsize::new(1).unwrap();
     config.limits.connections_per_neighbor = NonZeroUsize::new(1).unwrap();
     // Fund control progress on all three planned shards so only context bytes

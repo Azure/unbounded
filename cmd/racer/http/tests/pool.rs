@@ -113,6 +113,10 @@ impl Scope for RequestScope {
     fn cancel_token(&self) -> Option<&racer_io::CancelToken> {
         Some(self.cancellation.token())
     }
+
+    fn expires_at(&self) -> Option<Instant> {
+        Some(self.deadline)
+    }
 }
 /// Give each operation a fresh, bounded cancellation lifetime.
 fn scope() -> RequestScope {

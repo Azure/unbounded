@@ -23,8 +23,9 @@ dst = [
     "peer-wire/test-util",
     "racer-wire/test-util",
     "racer-crypto/test-util",
-    "rdma-verbs/simulation",
-    "racer-gpu/simulation",
+    "racer-io/dst",
+    "rdma-verbs/dst",
+    "racer-gpu/dst",
     "http1/test-util",
     "topology/test-util",
 ]
@@ -71,8 +72,9 @@ topology = { path = "topology", features = ["test-util"] }
 peer-wire = { path = "peer-wire", features = ["test-util"] }
 racer-wire = { path = "wire", features = ["test-util"] }
 racer-crypto = { path = "crypto", features = ["test-util"] }
-rdma-verbs = { path = "verbs", features = ["simulation"] }
-racer-gpu = { path = "gpu", features = ["simulation"] }
+racer-io = { path = "io", features = ["dst"] }
+rdma-verbs = { path = "verbs", features = ["dst"] }
+racer-gpu = { path = "gpu", features = ["dst"] }
 http1 = { path = "http", features = ["test-util"] }
 
 # Keep source locations and inline frames for Parca.
@@ -83,9 +85,9 @@ http1 = { path = "http", features = ["test-util"] }
 #
 # A panic in a release build aborts the process: a panicking worker, reactor
 # callback or helper thread leaves shared state that cannot be trusted, so the
-# node restarts instead of limping on. The remaining `catch_unwind` sites only
-# take effect in test builds (Cargo ignores `panic` for test targets) and are
-# removed with the worker group rewrite.
+# node restarts instead of limping on. Test builds still unwind (Cargo ignores
+# `panic` for test targets), so the worker group aborts when an unwind would
+# drop a service before its ownership fence.
 [profile.release]
 debug = 1
 lto = "thin"

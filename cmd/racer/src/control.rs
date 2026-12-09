@@ -15,14 +15,12 @@ use crate::topology::Membership;
 use racer_crypto::identity::BundleInstaller;
 use racer_crypto::identity::KeyPurpose;
 use racer_crypto::identity::Keyring;
+#[cfg(test)]
+use racer_io::fs::prelude::*;
+use racer_io::fs::secure;
+#[cfg(test)]
+use racer_io::fs::secure::{BENEATH, NO_MAGICLINKS, atomic_write, directory, read_at, read_path};
 use racer_io::ring::Descriptor;
-#[cfg(test)]
-use racer_io::scoped::fs::prelude::*;
-use racer_io::scoped::fs::secure;
-#[cfg(test)]
-use racer_io::scoped::fs::secure::{
-    BENEATH, NO_MAGICLINKS, atomic_write, directory, read_at, read_path,
-};
 use racer_wire::control as wire;
 #[cfg(test)]
 use racer_wire::control::BundleGeneration;
@@ -500,7 +498,7 @@ impl rest::Io for ReactorControlIo {
         self.reactor.sim_os()
     }
 
-    type FileBytes = racer_io::scoped::fs::ReadBuffer;
+    type FileBytes = racer_io::fs::ReadBuffer;
 
     type Error = Error;
 

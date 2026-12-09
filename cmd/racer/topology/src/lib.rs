@@ -165,8 +165,8 @@ pub use paths::{
 };
 
 pub use placement::{
-    Maintenance, Placement, RANKED_DEPTH, REPLICAS, RETAINED_DEPTH, Ranking, RankingEntry,
-    Rankings, SLOT_BITS, SLOT_COUNT, Scored, rank_of, slot,
+    Maintenance, Placement, RANKED_DEPTH, REPLICAS, RETAINED_DEPTH, Ranking, SLOT_BITS, SLOT_COUNT,
+    rank_of, slot,
 };
 
 use sha2::Digest;

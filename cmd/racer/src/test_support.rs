@@ -18,8 +18,6 @@ use crate::read::dispatch::WorkerMap;
 use crate::read::fill::Fill;
 use crate::read::fill::FillDependencies;
 use crate::read::flight::Flights;
-use crate::read::metadata::MetadataDependencies;
-use crate::read::metadata::MetadataService;
 use crate::read::range_stream::RangeStreams;
 use crate::runtime::Reactor;
 use crate::security::CredentialCrypto;
@@ -33,7 +31,7 @@ use crate::store::catalog::SegmentClock;
 use crate::test_support::origin::AdapterOrigin;
 use crate::topology::Placement;
 use crate::worker::CryptoRuntime;
-use racer_io::scoped::fs::prelude::*;
+use racer_io::fs::prelude::*;
 use racer_wire::control::CacheDefinition;
 use racer_wire::control::MembershipVersion;
 use racer_wire::control::Publication;
@@ -223,6 +221,19 @@ pub mod origin {
 
 /// Minimal real control-plane state for storage and flight fixtures. Callers with
 /// rotating keys or publications should share their own Availability instead.
+/// A worker reactor on `env` with default admission, for timers of
+/// services built without one.
+pub fn timers(env: &racer_io::Env) -> std::rc::Rc<crate::runtime::Reactor> {
+    std::rc::Rc::new(crate::runtime::Reactor::new(
+        std::rc::Rc::new(flow_control::Quotas::new(
+            crate::admission::AdmissionPolicy::new(
+                crate::test_support::cluster::config(false).limits,
+            ),
+        )),
+        env,
+    ))
+}
+
 pub fn availability(env: &racer_io::Env) -> std::rc::Rc<crate::control::Availability> {
     availability_for(
         env,
@@ -314,10 +325,10 @@ pub(crate) async fn projected_file(
     file: &str,
     limit: usize,
     scope: &crate::runtime::RequestScope,
-) -> crate::error::Result<racer_io::scoped::fs::ReadBuffer> {
-    use racer_io::scoped::fs::secure::{BENEATH, NO_MAGICLINKS};
+) -> crate::error::Result<racer_io::fs::ReadBuffer> {
+    use racer_io::fs::secure::{BENEATH, NO_MAGICLINKS};
 
-    let dir = racer_io::scoped::fs::secure::directory(r, path, false, false, scope).await?;
+    let dir = racer_io::fs::secure::directory(r, path, false, false, scope).await?;
     // One openat2 resolves ..data and pins the target directory across rotation.
     // BENEATH rejects absolute/escaping links; NO_MAGICLINKS rejects proc escapes.
     let generation = r
@@ -329,7 +340,7 @@ pub(crate) async fn projected_file(
             scope,
         )
         .await?;
-    racer_io::scoped::fs::secure::read_at(r, &generation, file, limit, false, scope).await
+    racer_io::fs::secure::read_at(r, &generation, file, limit, false, scope).await
 }
 
 /// Enrollment I/O and certificate fixtures shared by control and application tests.
@@ -571,6 +582,7 @@ impl ReadWorker {
                     availability.clone(),
                     reactor_ctx.clock.clone(),
                     drivers.clone(),
+                    worker_reactor.clone(),
                 )),
                 crypto: Rc::new(PageCrypto::new(
                     keys,
@@ -583,32 +595,17 @@ impl ReadWorker {
             })
             .with_metrics(metrics.clone()),
         );
-        let metadata = Rc::new(MetadataService::new(
-            candidates,
-            client,
-            credentials.clone(),
-            16,
-            MetadataDependencies {
-                index,
-                owners: directory.clone(),
-                fill: fill.clone(),
-            },
-        ));
-        let streams = Rc::new(RangeStreams::new(
-            directory.clone(),
-            delivery,
-            window,
-            drivers.clone(),
-        ));
         let membership = snapshots.current().unwrap().membership.clone();
-        let coordinator = Rc::new(Coordinator::new(
-            snapshots.published.clone(),
-            metadata,
+        let coordinator = Coordinator::assemble(
             fill,
-            streams.clone(),
-            credentials,
+            index,
+            snapshots.published.clone(),
             availability,
-        ));
+            delivery,
+            16,
+            window,
+        );
+        let streams = coordinator.streams().clone();
         let endpoint = directory.install(WorkerId(0), coordinator.clone()).unwrap();
         Self {
             coordinator,

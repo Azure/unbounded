@@ -17,12 +17,15 @@ pub const REPLICAS: usize = 3;
 /// weight forces a rescore.
 pub const RANKED_DEPTH: usize = REPLICAS + 2;
 
+/// Generous estimate of the bytes one cache entry uses.
+const RANKING_ENTRY_BYTES: usize = 1024;
+
 /// Scores kept per slot in all (Known issue 46): the [`RANKED_DEPTH`] exact
 /// ranks, then a best-effort tail. A tail member that leaves is dropped
 /// without a rescore, so the tail is an ordered subset of the members ranked
 /// below [`RANKED_DEPTH`] (it may skip some), and costs no rescore the five
 /// exact ranks would not cost. Scores are 16 bytes, so the whole vector
-/// stays within [`Scored::ENTRY_BYTES`].
+/// stays within [`RANKING_ENTRY_BYTES`].
 pub const RETAINED_DEPTH: usize = 12;
 
 /// Number of hash bits used to pick a key's slot.
@@ -53,141 +56,28 @@ pub enum Maintenance {
 /// entry and its work. The cache uses CLOCK eviction.
 ///
 /// Not thread-safe. Give each worker its own `Placement`.
-///
-/// `R` decides how one slot's ranking is stored and computed. The default,
-/// [`Scored`], keeps the real scores in every entry. The simulator plugs in
-/// a ranking that keeps only a cursor per entry and shares the real results
-/// across many placements. CLOCK eviction, pinning, admission, refresh, and
-/// maintenance are the same code for both.
-pub struct Placement<R: Rankings = Scored> {
-    /// How rankings are stored and computed.
-    rankings: R,
-
+pub struct Placement {
     /// Most cache entries kept. Zero turns caching off.
     capacity: usize,
 
     /// Cached rankings.
-    cache: RefCell<RankingCache<R::Entry>>,
+    cache: RefCell<RankingCache>,
 
     /// Progress of [`Placement::maintain`], kept between calls.
-    maintenance: RefCell<MaintenanceWork<R::Entry>>,
+    maintenance: RefCell<MaintenanceWork>,
 
     /// One cold resident refresh, independent of foreground cache admission.
-    refresh: RefCell<Option<(CacheKey, R::Entry)>>,
-}
-
-/// Storage and computation of one slot's ranking for [`Placement`].
-///
-/// An entry is a ranking that may be unfinished. Each call to
-/// [`Self::advance`] scores at most `work` more members. The CLOCK
-/// "recently used" bit lives in the entry so eviction stays shared.
-pub trait Rankings {
-    /// One cached ranking. `Default` is an empty, referenced ranking.
-    type Entry: Default + RankingEntry;
-
-    /// Generous estimate of the bytes one cache entry uses.
-    const ENTRY_BYTES: usize;
-
-    /// Score up to `work` more members, continuing where the last call
-    /// stopped.
-    fn advance<M: Member>(
-        &self,
-        entry: &mut Self::Entry,
-        membership: &Membership<M>,
-        slot: u32,
-        work: usize,
-    );
-
-    /// Run `read` on the real ranking of a complete entry.
-    fn read<M: Member, T>(
-        &self,
-        entry: &Self::Entry,
-        membership: &Membership<M>,
-        slot: u32,
-        read: impl FnOnce(&Ranking) -> T,
-    ) -> T;
-
-    /// Build this slot's entry for `membership` from the complete entry of
-    /// the predecessor membership `base`, or `None` when a full rescore is
-    /// needed. Same contract as [`Ranking::updated`].
-    fn updated<M: Member>(
-        &self,
-        old: &Self::Entry,
-        membership: &Membership<M>,
-        slot: u32,
-        base: [u8; 32],
-    ) -> Option<Self::Entry>;
-}
-
-/// Progress and the CLOCK bit shared by every [`Rankings::Entry`].
-pub trait RankingEntry {
-    /// The CLOCK "recently used" bit.
-    fn referenced(&mut self) -> &mut bool;
-
-    /// Members scored so far.
-    fn cursor(&self) -> usize;
-}
-
-/// Default [`Rankings`]: every entry holds its real best scores.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Scored;
-
-impl RankingEntry for Ranking {
-    fn referenced(&mut self) -> &mut bool {
-        &mut self.referenced
-    }
-
-    fn cursor(&self) -> usize {
-        self.cursor
-    }
-}
-
-impl Rankings for Scored {
-    type Entry = Ranking;
-
-    const ENTRY_BYTES: usize = 1024;
-
-    #[inline]
-    fn advance<M: Member>(
-        &self,
-        entry: &mut Ranking,
-        membership: &Membership<M>,
-        slot: u32,
-        work: usize,
-    ) {
-        entry.advance(membership, slot, work);
-    }
-
-    #[inline]
-    fn read<M: Member, T>(
-        &self,
-        entry: &Ranking,
-        _: &Membership<M>,
-        _: u32,
-        read: impl FnOnce(&Ranking) -> T,
-    ) -> T {
-        read(entry)
-    }
-
-    #[inline]
-    fn updated<M: Member>(
-        &self,
-        old: &Ranking,
-        membership: &Membership<M>,
-        slot: u32,
-        _: [u8; 32],
-    ) -> Option<Ranking> {
-        old.updated(membership, slot)
-    }
+    refresh: RefCell<Option<(CacheKey, Ranking)>>,
 }
 
 /// True when every member of `membership` has been scored into `entry`.
-fn complete<M: Member>(entry: &impl RankingEntry, membership: &Membership<M>) -> bool {
-    entry.cursor() == membership.members().len()
+fn complete<M: Member>(entry: &Ranking, membership: &Membership<M>) -> bool {
+    entry.cursor == membership.members().len()
 }
 
 /// Progress of moving cached entries from the old membership to the new one.
-struct MaintenanceWork<E> {
+#[derive(Default)]
+struct MaintenanceWork {
     /// The new membership. Changing it restarts maintenance.
     identity: Option<[u8; 32]>,
 
@@ -196,22 +86,11 @@ struct MaintenanceWork<E> {
 
     /// A slot being fully rescored. Held so requests cannot evict it, and kept
     /// when the scan restarts.
-    active: Option<(u32, Rc<RefCell<E>>)>,
+    active: Option<(u32, Rc<RefCell<Ranking>>)>,
 
     /// True when the scan is done. Cleared when an old entry is added or the
     /// membership changes.
     finished: bool,
-}
-
-impl<E> Default for MaintenanceWork<E> {
-    fn default() -> Self {
-        Self {
-            identity: None,
-            cursor: None,
-            active: None,
-            finished: false,
-        }
-    }
 }
 
 /// Membership identity, then slot. Sorting this way keeps each membership's
@@ -219,9 +98,10 @@ impl<E> Default for MaintenanceWork<E> {
 type CacheKey = ([u8; 32], u32);
 
 /// CLOCK cache of rankings.
-struct RankingCache<E> {
+#[derive(Default)]
+struct RankingCache {
     /// Rankings, sorted by membership and then slot.
-    entries: BTreeMap<CacheKey, Rc<RefCell<E>>>,
+    entries: BTreeMap<CacheKey, Rc<RefCell<Ranking>>>,
 
     /// Where the CLOCK hand last stopped. That entry may be gone.
     hand: Option<CacheKey>,
@@ -233,18 +113,7 @@ struct RankingCache<E> {
     predecessor_dirty: bool,
 }
 
-impl<E> Default for RankingCache<E> {
-    fn default() -> Self {
-        Self {
-            entries: BTreeMap::new(),
-            hand: None,
-            predecessor: None,
-            predecessor_dirty: false,
-        }
-    }
-}
-
-impl<E: RankingEntry> RankingCache<E> {
+impl RankingCache {
     /// Remove an entry. The CLOCK hand does not move.
     fn remove(&mut self, key: &CacheKey) {
         self.entries.remove(key);
@@ -269,7 +138,7 @@ impl<E: RankingEntry> RankingCache<E> {
             let (&key, ranking) = next.unwrap();
             self.hand = Some(key);
             let pinned = Rc::strong_count(ranking) != 1;
-            let referenced = std::mem::replace(&mut *ranking.borrow_mut().referenced(), false);
+            let referenced = std::mem::replace(&mut ranking.borrow_mut().referenced, false);
             if !pinned && !referenced {
                 self.entries.remove(&key);
                 return true;
@@ -551,7 +420,7 @@ impl Placement {
     /// This is a generous estimate of the map node, `Rc`, `RefCell`, and score
     /// vector. It does not cover allocator overhead or fragmentation, which
     /// vary by platform. Tests check that the real structures fit.
-    pub const ENTRY_BYTES: usize = Scored::ENTRY_BYTES;
+    pub const ENTRY_BYTES: usize = RANKING_ENTRY_BYTES;
 
     /// Create a placement that caches up to `capacity` entries.
     ///
@@ -559,23 +428,16 @@ impl Placement {
     /// not share work, so callers must limit how many run at once.
     #[must_use]
     pub fn new(capacity: usize) -> Self {
-        Self::with_rankings(capacity, Scored)
-    }
-}
-
-impl<R: Rankings> Placement<R> {
-    /// Create a placement with a chosen [`Rankings`] strategy.
-    #[must_use]
-    pub fn with_rankings(capacity: usize, rankings: R) -> Self {
         Self {
-            rankings,
             capacity,
             cache: RefCell::default(),
             maintenance: RefCell::default(),
             refresh: RefCell::default(),
         }
     }
+}
 
+impl Placement {
     /// Estimated bytes used, including this `Placement` itself. Does not count
     /// returned vectors or uncached requests.
     #[must_use]
@@ -583,13 +445,13 @@ impl<R: Rankings> Placement<R> {
         let cache = self.cache.borrow();
         std::mem::size_of::<Self>().saturating_add(
             (cache.entries.len() + usize::from(self.refresh.borrow().is_some()))
-                .saturating_mul(R::ENTRY_BYTES),
+                .saturating_mul(RANKING_ENTRY_BYTES),
         )
     }
 
-    /// Observable cache state for tests comparing [`Rankings`]: each entry's
-    /// key, whether it is complete for `membership`, and its pin count, then
-    /// the CLOCK hand and the maintenance rescan flag.
+    /// Observable cache state: each entry's key, whether it is complete for
+    /// `membership`, and its pin count, then the CLOCK hand and the maintenance
+    /// rescan flag.
     #[doc(hidden)]
     pub fn snapshot<M: Member>(&self, membership: &Membership<M>) -> Vec<(CacheKey, bool, usize)> {
         let cache = self.cache.borrow();
@@ -598,7 +460,7 @@ impl<R: Rankings> Placement<R> {
             .iter()
             .map(|(key, entry)| {
                 let complete =
-                    key.0 == membership.identity() && complete(&*entry.borrow(), membership);
+                    key.0 == membership.identity() && complete(&entry.borrow(), membership);
                 (*key, complete, Rc::strong_count(entry))
             })
             .collect();
@@ -614,10 +476,7 @@ impl<R: Rankings> Placement<R> {
         let slot = slot::<M>(key);
         let ranking = cache.entries.get(&(membership.identity(), slot))?;
         let ranking = ranking.borrow();
-        complete(&*ranking, membership).then(|| {
-            self.rankings
-                .read(&ranking, membership, slot, Ranking::candidates)
-        })
+        complete(&ranking, membership).then(|| ranking.candidates())
     }
 
     /// Completed cached members ranked just below the owners, best first (at
@@ -633,10 +492,7 @@ impl<R: Rankings> Placement<R> {
         let slot = slot::<M>(key);
         let ranking = cache.entries.get(&(membership.identity(), slot))?;
         let ranking = ranking.borrow();
-        complete(&*ranking, membership).then(|| {
-            self.rankings
-                .read(&ranking, membership, slot, Ranking::demoted)
-        })
+        complete(&ranking, membership).then(|| ranking.demoted())
     }
 
     /// Test the first three cached owners without allocating a candidate list.
@@ -653,10 +509,7 @@ impl<R: Rankings> Placement<R> {
             return false;
         };
         let ranking = ranking.borrow();
-        complete(&*ranking, membership)
-            && self.rankings.read(&ranking, membership, slot, |ranking| {
-                ranking.is_owner(matches)
-            })
+        complete(&ranking, membership) && ranking.is_owner(matches)
     }
 
     /// Refresh one resident key with at most 256 scores and 64 CLOCK visits.
@@ -673,11 +526,10 @@ impl<R: Rankings> Placement<R> {
             return Some(candidates);
         }
         if work.as_ref().is_none_or(|(key, _)| *key != cache_key) {
-            *work = Some((cache_key, R::Entry::default()));
+            *work = Some((cache_key, Ranking::default()));
         }
         let (_, ranking) = work.as_mut().unwrap();
-        self.rankings
-            .advance(ranking, membership, cache_key.1, WORK_QUANTUM);
+        ranking.advance(membership, cache_key.1, WORK_QUANTUM);
         if !complete(ranking, membership) {
             return None;
         }
@@ -690,9 +542,7 @@ impl<R: Rankings> Placement<R> {
             return None;
         }
         let (_, ranking) = work.take().unwrap();
-        let candidates = self
-            .rankings
-            .read(&ranking, membership, cache_key.1, Ranking::candidates);
+        let candidates = ranking.candidates();
         if self.capacity != 0 {
             if let Some(existing) = cache.entries.get(&cache_key) {
                 // A foreground request may hold this partial entry. Complete it
@@ -716,11 +566,11 @@ impl<R: Rankings> Placement<R> {
         &self,
         membership: &Membership<M>,
         slot: u32,
-    ) -> Result<Rc<RefCell<R::Entry>>, Error> {
+    ) -> Result<Rc<RefCell<Ranking>>, Error> {
         let key = (membership.identity(), slot);
         let mut cache = self.cache.borrow_mut();
         if let Some(ranking) = cache.entries.get(&key) {
-            *ranking.borrow_mut().referenced() = true;
+            ranking.borrow_mut().referenced = true;
             return Ok(ranking.clone());
         }
         let delta = membership.delta.as_ref();
@@ -728,11 +578,8 @@ impl<R: Rankings> Placement<R> {
         let old = predecessor.and_then(|key| cache.entries.get(&key));
         let updated = old.zip(delta).and_then(|(ranking, delta)| {
             let ranking = ranking.borrow();
-            (ranking.cursor() == delta.old_count)
-                .then(|| {
-                    self.rankings
-                        .updated(&ranking, membership, slot, delta.base)
-                })
+            (ranking.cursor == delta.old_count)
+                .then(|| ranking.updated(membership, slot))
                 .flatten()
         });
         let replace = old.is_some_and(|ranking| Rc::strong_count(ranking) == 1);
@@ -765,12 +612,10 @@ impl<R: Rankings> Placement<R> {
         let slot = slot::<M>(key);
         let ranking = self
             .ranking(membership, slot)
-            .unwrap_or_else(|_| Rc::new(RefCell::new(R::Entry::default())));
+            .unwrap_or_else(|_| Rc::new(RefCell::new(Ranking::default())));
         let mut ranking = ranking.borrow_mut();
-        self.rankings
-            .advance(&mut ranking, membership, slot, usize::MAX);
-        self.rankings
-            .read(&ranking, membership, slot, Ranking::candidates)
+        ranking.advance(membership, slot, usize::MAX);
+        ranking.candidates()
     }
 
     /// Like [`Self::rank`], but yields so it does not block the executor.
@@ -789,21 +634,15 @@ impl<R: Rankings> Placement<R> {
         &'a self,
         membership: &'a Membership<M>,
         key: &[u8],
-    ) -> impl Future<Output = Result<Vec<usize>, Error>> + 'a + use<'a, M, R> {
+    ) -> impl Future<Output = Result<Vec<usize>, Error>> + 'a + use<'a, M> {
         let slot = slot::<M>(key);
         async move {
             let ranking = self.ranking(membership, slot)?;
             std::future::poll_fn(|cx| {
                 let mut ranking = ranking.borrow_mut();
-                self.rankings
-                    .advance(&mut ranking, membership, slot, WORK_QUANTUM);
-                if complete(&*ranking, membership) {
-                    Poll::Ready(Ok(self.rankings.read(
-                        &ranking,
-                        membership,
-                        slot,
-                        Ranking::candidates,
-                    )))
+                ranking.advance(membership, slot, WORK_QUANTUM);
+                if complete(&ranking, membership) {
+                    Poll::Ready(Ok(ranking.candidates()))
                 } else {
                     cx.waker().wake_by_ref();
                     Poll::Pending
@@ -852,9 +691,8 @@ impl<R: Rankings> Placement<R> {
         }
         if let Some((slot, ranking)) = &work.active {
             let mut entry = ranking.borrow_mut();
-            self.rankings
-                .advance(&mut entry, membership, *slot, WORK_QUANTUM);
-            let done = complete(&*entry, membership);
+            entry.advance(membership, *slot, WORK_QUANTUM);
+            let done = complete(&entry, membership);
             drop(entry);
             if done {
                 work.active = None;
@@ -887,7 +725,7 @@ impl<R: Rankings> Placement<R> {
         // capacity, remove its now-unpinned predecessor as part of this migration.
         self.cache.borrow_mut().remove(&key);
         work.cursor = Some(key);
-        if !complete(&*ranking.borrow(), membership) {
+        if !complete(&ranking.borrow(), membership) {
             work.active = Some((key.1, ranking));
         }
         Maintenance::Progress
@@ -1341,11 +1179,7 @@ mod tests {
     }
 
     /// Run maintenance until idle. Fail if it blocks or takes too many steps.
-    fn warm_to_idle<R: Rankings>(
-        placement: &Placement<R>,
-        members: &Membership<TestMember>,
-        limit: usize,
-    ) {
+    fn warm_to_idle(placement: &Placement, members: &Membership<TestMember>, limit: usize) {
         for _ in 0..limit {
             match placement.maintain(members) {
                 Maintenance::Idle => return,
@@ -1815,7 +1649,7 @@ mod tests {
             + 4 * size_of::<usize>();
         let rc = 2 * size_of::<usize>() + size_of::<RefCell<Ranking>>();
         let dynamic_scores = ranking.best.capacity() * size_of::<Score>();
-        let clock = size_of::<RankingCache<Ranking>>();
+        let clock = size_of::<RankingCache>();
         assert!(map_node + rc + dynamic_scores + clock <= Placement::ENTRY_BYTES);
         let placement = Placement::new(1);
         let empty_bytes = placement.retained_bytes();

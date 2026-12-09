@@ -128,7 +128,7 @@ impl Factory {
         &self,
         worker: WorkerId,
         runtime: WorkerRuntime,
-    ) -> Result<Box<dyn racer::lifecycle::Service<RequestScope>>> {
+    ) -> Result<Box<dyn racer::lifecycle::Service>> {
         let rig = Rc::new(Rig::assemble(
             P,
             false,
@@ -155,19 +155,16 @@ impl Factory {
         &self,
         _: WorkerId,
         runtime: CryptoRuntime,
-    ) -> Result<Box<dyn racer::lifecycle::Service<RequestScope>>> {
+    ) -> Result<Box<dyn racer::lifecycle::Service>> {
         Ok(Box::new(PageCryptoEngine::new(runtime)))
     }
 }
-impl racer::lifecycle::Factory<RequestScope> for Factory {
-    fn build_lane(&self, lane: usize) -> Result<Box<dyn racer::lifecycle::Service<RequestScope>>> {
+impl racer::lifecycle::Factory for Factory {
+    fn build_lane(&self, lane: usize) -> Result<Box<dyn racer::lifecycle::Service>> {
         self.resources
             .build_lane(lane, |worker, runtime| self.build(worker, runtime))
     }
-    fn build_helper(
-        &self,
-        lane: usize,
-    ) -> Result<Box<dyn racer::lifecycle::Service<RequestScope>>> {
+    fn build_helper(&self, lane: usize) -> Result<Box<dyn racer::lifecycle::Service>> {
         self.resources
             .build_helper(lane, |worker, runtime| self.build_crypto(worker, runtime))
     }
@@ -289,7 +286,7 @@ impl Service {
         Ok(())
     }
 }
-impl racer::lifecycle::Service<RequestScope> for Service {
+impl racer::lifecycle::Service for Service {
     fn start<'a>(&'a mut self, _: &'a RequestScope) -> Operation<'a, ()> {
         Box::pin(async { Ok(()) })
     }
@@ -316,9 +313,6 @@ impl racer::lifecycle::Service<RequestScope> for Service {
                 Poll::Pending
             }
         }))
-    }
-    fn shutdown<'a>(&'a mut self, scope: &'a RequestScope) -> Operation<'a, ()> {
-        self.drain(scope)
     }
 }
 
@@ -448,19 +442,21 @@ fn automatic_and_capped_plans_preserve_shared_and_explicit_paired_crypto() {
         quota: None,
         nics: vec![],
     };
-    for (cap, io, crypto) in [(usize::MAX, 8, 4), (8, 5, 3), (2, 1, 1)] {
+    // The shared job thread takes one thread of each cap.
+    let job = racer_io::xthread::job::THREADS;
+    for (cap, io, crypto) in [(usize::MAX, 8, 4), (9, 5, 3), (3, 1, 1)] {
         config.max_threads = cap;
         let plan = AffinityPlan::from_topology(&config, topology.clone(), &[]).unwrap();
         let owned = owned_plan(&plan);
         assert_eq!(owned.pairs.len(), io);
         assert_eq!(owned.crypto_groups().len(), crypto);
-        assert_eq!(owned.max_threads, cap.saturating_add(1));
+        assert_eq!(owned.max_threads, (cap - job).saturating_add(1));
         assert!(io + crypto < owned.max_threads);
         assert_eq!(owned.crypto_groups(), plan.crypto_groups());
     }
-    config.max_threads = 1;
-    assert!(AffinityPlan::from_topology(&config, topology.clone(), &[]).is_err());
     config.max_threads = 2;
+    assert!(AffinityPlan::from_topology(&config, topology.clone(), &[]).is_err());
+    config.max_threads = 3;
     // Fixtures can explicitly assign a different crypto CPU to
     // every I/O shard; shared execution is determined by CPU identity only.
     let mut paired = AffinityPlan::from_topology(&config, topology.clone(), &[]).unwrap();
@@ -517,7 +513,7 @@ fn shared_directory_routes_cold_and_offline_reads_to_both_owners() {
         slab_bytes: 256 * MIB,
     });
     let mut group = WorkerGroup::new(plan, racer_io::WorkerCtx::host());
-    group.start(factory, &scope()).unwrap();
+    let mut running = group.spawn(factory, &scope()).unwrap();
     for (owner, key) in keys.iter().enumerate() {
         let mut client = connect(&commands[1 - owner]);
         assert_eq!(get(&mut client, *key, true).unwrap(), 200);
@@ -546,9 +542,7 @@ fn shared_directory_routes_cold_and_offline_reads_to_both_owners() {
         assert_eq!(stats.requests, 2);
         assert!(stats.failures.is_empty());
     }
-    group.drain(&scope()).unwrap();
-    group.shutdown(&scope()).unwrap();
-    group.join().unwrap();
+    running.stop().unwrap();
 }
 
 #[test]
@@ -619,7 +613,7 @@ fn warm_page_allocations() {
         slab_bytes: 256 * MIB,
     });
     let mut group = WorkerGroup::new(plan, racer_io::WorkerCtx::host());
-    group.start(factory, &scope()).unwrap();
+    let mut running = group.spawn(factory, &scope()).unwrap();
     for key in &keys {
         assert_eq!(get(&mut connect(&commands[0]), *key, true).unwrap(), 200);
         inspect_all(&commands, false);
@@ -674,9 +668,7 @@ fn warm_page_allocations() {
         disk.0 - fence.0,
         disk.1 - fence.1,
     );
-    group.drain(&scope()).unwrap();
-    group.shutdown(&scope()).unwrap();
-    group.join().unwrap();
+    running.stop().unwrap();
 }
 
 fn run_case(root: &std::path::Path, default: &AffinityPlan, mode: &str, concurrency: usize) {
@@ -715,7 +707,7 @@ fn run_case(root: &std::path::Path, default: &AffinityPlan, mode: &str, concurre
         slab_bytes: slab_bytes(workers),
     });
     let mut group = WorkerGroup::new(plan, racer_io::WorkerCtx::host());
-    group.start(factory, &scope()).unwrap();
+    let mut running = group.spawn(factory, &scope()).unwrap();
     println!(
         "case={mode} concurrency={concurrency} io_shards={workers} crypto_threads={crypto_threads} worker_threads={} driver_threads=1 plaintext_MiB_per_worker=256 ciphertext_MiB_per_worker=512 dirty_MiB_per_worker=128 page_MiB=16",
         workers + crypto_threads
@@ -828,9 +820,7 @@ fn run_case(root: &std::path::Path, default: &AffinityPlan, mode: &str, concurre
         elapsed.as_secs_f64(),
         persisted_time.as_secs_f64()
     );
-    group.drain(&scope()).unwrap();
-    group.shutdown(&scope()).unwrap();
-    group.join().unwrap();
+    running.stop().unwrap();
 }
 
 // Exclusively owned RAM disk. All mountpoints and device nodes are in target/.

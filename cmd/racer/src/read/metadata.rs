@@ -231,34 +231,17 @@ impl Drop for RegistrationOwner {
     }
 }
 
-#[derive(Default)]
-struct IngressDeadlines {
-    inner: Rc<racer_io::deadline::Registry>,
-}
-/// One entry per admitted resolve, shared across its follower and leader waits.
-/// The refresh registration quota bounds these entries. Drivers never own this
-/// guard: ingress expiry must not release their acquisition or completion fences.
+/// One timer per admitted resolve, shared across its follower and leader
+/// waits. It only wakes the waiter; the scope check reports the expiry.
+/// Drivers never own it: ingress expiry must not release their acquisition
+/// or completion fences.
 struct IngressDeadline {
-    inner: racer_io::deadline::Registration,
-}
-impl IngressDeadlines {
-    fn register(self: &Rc<Self>, deadline: Instant) -> Result<IngressDeadline> {
-        Ok(IngressDeadline {
-            inner: self.inner.register(deadline).map_err(Error::from)?,
-        })
-    }
-
-    fn poll(&self, now: Instant, budget: usize) -> usize {
-        self.inner.poll(now, budget)
-    }
+    timer: racer_io::ring::Sleep,
 }
 impl IngressDeadline {
-    fn check(&self, scope: &RequestScope, waker: &Waker) -> Result<()> {
+    fn check(&mut self, scope: &RequestScope, cx: &mut std::task::Context<'_>) -> Result<()> {
         scope.check()?;
-        match self
-            .inner
-            .poll_expired(&mut std::task::Context::from_waker(waker))
-        {
+        match Pin::new(&mut self.timer).poll(cx) {
             Poll::Ready(()) => Err(Error::DeadlineExceeded),
             Poll::Pending => Ok(()),
         }
@@ -323,7 +306,8 @@ pub struct MetadataService {
 
     refreshes: Rc<RefreshTable>,
 
-    deadlines: Rc<IngressDeadlines>,
+    /// The worker reactor, whose timer heap wakes ingress deadlines.
+    timers: Rc<crate::runtime::Reactor>,
 
     clock: Rc<RefCell<Clock>>,
 }
@@ -358,6 +342,7 @@ impl MetadataService {
         credentials: Rc<CredentialCrypto>,
         capacity: usize,
         storage: MetadataDependencies,
+        timers: Rc<crate::runtime::Reactor>,
     ) -> Self {
         let at = candidates.ctx().now();
         Self {
@@ -366,20 +351,9 @@ impl MetadataService {
             credentials,
             storage,
             refreshes: Rc::new(RefreshTable::new(capacity, at)),
-            deadlines: Rc::new(IngressDeadlines::default()),
+            timers,
             clock: Rc::new(RefCell::new(Clock::default())),
         }
-    }
-
-    /// Wake actual ingress children, including those parked in FuturesUnordered.
-    /// The worker tick calls this during normal polling and shutdown drain.
-    pub(crate) fn poll_deadlines(&self, now: Instant, budget: usize) -> usize {
-        self.deadlines.poll(now, budget)
-    }
-
-    /// Return the next ingress expiry for the worker's wakeup schedule.
-    pub(crate) fn next_deadline(&self) -> Option<Instant> {
-        self.deadlines.inner.next_deadline()
     }
 
     /// Missing pinned metadata may require a conditional page-zero probe; never
@@ -444,12 +418,14 @@ impl MetadataService {
         }
         let key = refresh_key(&context.object, &purpose);
         let registration = self.refreshes.join(key)?;
-        let deadline = self.deadlines.register(scope.deadline.0)?;
+        let mut deadline = IngressDeadline {
+            timer: self.timers.timer(scope.deadline.0)?,
+        };
         let cancellation = scope.cancellation.subscribe()?;
         let event = poll_fn(|cx| {
             self.candidates.drivers().poll(cx, 64);
             cancellation.register(cx.waker());
-            if let Err(error) = deadline.check(scope, cx.waker()) {
+            if let Err(error) = deadline.check(scope, cx) {
                 return Poll::Ready(Err(error));
             }
             match registration.event(cx.waker()) {
@@ -525,7 +501,7 @@ impl MetadataService {
                 }));
                 let (result, remaining) = poll_fn(|cx| {
                     cancellation.register(cx.waker());
-                    deadline.check(scope, cx.waker())?;
+                    deadline.check(scope, cx)?;
                     self.candidates.drivers().poll(cx, 64);
                     match Pin::new(&mut receive).poll(cx) {
                         Poll::Ready(Ok(value)) => Poll::Ready(Ok(value)),
@@ -873,98 +849,31 @@ pub(crate) mod tests {
         assert_eq!(table.registration_count(), 0);
     }
 
-    pub(crate) fn deadline_probe(
-        service: &MetadataService,
-        due: Instant,
-    ) -> Operation<'static, ()> {
-        let deadline = service.deadlines.register(due).unwrap();
-        let scope = RequestScope::host(
-            crate::model::RequestId([0; 16]),
-            Instant::now() + Duration::from_secs(600),
-        )
-        .unwrap();
-        Box::pin(poll_fn(move |cx| {
-            match deadline.check(&scope, cx.waker()) {
-                Ok(()) => Poll::Pending,
-                Err(error) => Poll::Ready(Err(error)),
-            }
-        }))
-    }
-
     pub(crate) fn assert_ingress_counts(
         service: &MetadataService,
         deadlines: usize,
         refreshes: usize,
     ) {
-        assert_eq!(service.deadlines.inner.len(), deadlines);
+        assert_eq!(service.timers.timers(), deadlines);
         assert_eq!(service.refreshes.registration_count(), refreshes);
     }
 
     #[test]
-    fn ingress_deadlines_are_ordered_budgeted_and_wake_latest_child_once() {
-        let table = Rc::new(IngressDeadlines::default());
-        let now = Instant::now();
-        let due = now + Duration::from_secs(60);
-        let scope = RequestScope::host(crate::model::RequestId([0; 16]), due).unwrap();
-        let old = Arc::new(crate::test_support::WakeCounter::default());
-        let latest = Arc::new(crate::test_support::WakeCounter::default());
-        let later = table.register(due + Duration::from_secs(1)).unwrap();
-        let first = table.register(due).unwrap();
-        let second = table.register(due).unwrap();
-        first.check(&scope, &Waker::from(old.clone())).unwrap();
-        first.check(&scope, &Waker::from(latest.clone())).unwrap();
-        second.check(&scope, &Waker::from(latest.clone())).unwrap();
-        later.check(&scope, &Waker::from(latest.clone())).unwrap();
-        assert_eq!(table.poll(due - Duration::from_nanos(1), 64), 0);
-        assert_eq!(table.poll(due, 0), 0);
-        assert_eq!(latest.count(), 0);
-        assert_eq!(table.poll(due, 1), 1);
-        assert_eq!(old.count(), 0);
-        assert_eq!(latest.count(), 1);
-        assert_eq!(
-            first.check(&scope, &noop_waker()),
-            Err(Error::DeadlineExceeded)
-        );
-        assert_eq!(second.check(&scope, &Waker::from(latest.clone())), Ok(()));
-        assert_eq!(table.poll(due, 1), 1);
-        assert_eq!(latest.count(), 2);
-        assert_eq!(table.poll(due, 64), 0);
-        assert_eq!(latest.count(), 2);
-        assert_eq!(table.inner.len(), 1);
-        drop(later);
-        assert!(table.inner.is_empty());
-        assert_eq!(table.poll(due + Duration::from_secs(1), 64), 0);
-    }
-
-    #[test]
-    fn ingress_deadline_drop_reclaims_entries_and_refresh_capacity_without_stale_keys() {
-        let table = Rc::new(IngressDeadlines::default());
+    fn dropped_ingress_registrations_reclaim_refresh_capacity() {
         let refreshes = Rc::new(RefreshTable::new(1, Instant::now()));
-        let due = Instant::now() + Duration::from_secs(60);
         for _ in 0..2 * MAX_WAITERS {
             let registration = refreshes.join(key()).unwrap();
-            let deadline = table.register(due).unwrap();
-            assert_eq!(table.inner.len(), 1);
             registration.finish(Ok(output()));
-            drop(deadline);
             drop(registration);
-            assert!(table.inner.is_empty());
             assert_eq!(refreshes.registration_count(), 0);
         }
         let entries: Vec<_> = (0..MAX_WAITERS)
-            .map(|_| (refreshes.join(key()).unwrap(), table.register(due).unwrap()))
+            .map(|_| refreshes.join(key()).unwrap())
             .collect();
         assert!(matches!(refreshes.join(key()), Err(Error::Overloaded)));
-        assert_eq!(table.inner.len(), MAX_WAITERS);
         drop(entries);
-        assert!(table.inner.is_empty());
         assert_eq!(refreshes.active_count(), 0);
         assert_eq!(refreshes.registration_count(), 0);
-        let table = Rc::new(IngressDeadlines {
-            inner: Rc::new(racer_io::deadline::Registry::with_next_id(u64::MAX)),
-        });
-        assert!(matches!(table.register(due), Err(Error::Overloaded)));
-        assert!(table.inner.is_empty());
     }
 
     #[test]
