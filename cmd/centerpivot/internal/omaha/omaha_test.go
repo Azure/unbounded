@@ -7,10 +7,12 @@ import (
 	"context"
 	"encoding/xml"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/google/uuid"
@@ -269,6 +271,12 @@ func TestUpdateCheckAnswers(t *testing.T) {
 			want: Result{Kind: Refused, Status: "error-maxUpdatesPerPeriodLimitReached"},
 		},
 		{
+			// Nebraska granted the update, then failed to describe its package.
+			name: "accepted, without an update the node can use",
+			app:  `<app appid="` + appID + `" status="ok"><updatecheck status="error-internal"></updatecheck></app>`,
+			want: Result{Kind: Unusable, Status: "error-internal"},
+		},
+		{
 			name:    "an update without a version",
 			app:     `<app appid="` + appID + `" status="ok"><updatecheck status="ok"></updatecheck></app>`,
 			wantErr: true,
@@ -305,6 +313,41 @@ func TestUpdateCheckAnswers(t *testing.T) {
 
 			require.NoError(t, err)
 			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+// TestAnswersThatShowNoGrantOpen checks which of Nebraska's answers show that
+// the node had no grant open: no update, and refusals while applying the
+// group's rollout policy, which Nebraska reaches only after finding the node
+// has no update granted or in progress. Its other errors come before it looks,
+// or show nothing about the node.
+func TestAnswersThatShowNoGrantOpen(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		result Result
+		want   bool
+	}{
+		{Result{Kind: NoUpdate}, true},
+		{Result{Kind: Granted, Version: "202606.29.0"}, false},
+		{Result{Kind: InProgress}, false},
+		{Result{Kind: Unusable, Status: "error-internal"}, false},
+		{Result{Kind: Refused, Status: "error-updatesDisabled"}, true},
+		{Result{Kind: Refused, Status: "error-maxUpdatesPerPeriodLimitReached"}, true},
+		{Result{Kind: Refused, Status: "error-maxConcurrentUpdatesLimitReached"}, true},
+		{Result{Kind: Refused, Status: "error-maxTimedOutUpdatesLimitReached"}, true},
+		{Result{Kind: Refused, Status: "error-couldNotCheckUpdatesStats"}, true},
+		{Result{Kind: Refused, Status: "error-instanceRegistrationFailed"}, false},
+		{Result{Kind: Refused, Status: "error-unknownApplicationOrGroup"}, false},
+		{Result{Kind: Refused, Status: "error-noPackageFound"}, false},
+		{Result{Kind: Refused, Status: "error-failedToRetrieveUpdatePackageInfo"}, false},
+	}
+	for _, tt := range tests {
+		t.Run(fmt.Sprintf("%d %s", tt.result.Kind, tt.result.Status), func(t *testing.T) {
+			t.Parallel()
+
+			assert.Equal(t, tt.want, tt.result.NoGrantOpen())
 		})
 	}
 }
@@ -374,6 +417,41 @@ func TestFailuresThatCouldntHaveTakenAGrant(t *testing.T) {
 			name: "a server error, which may come after Nebraska answered",
 			server: func(t *testing.T) (string, *http.Client) {
 				server := serve(t, http.StatusBadGateway, "", nil)
+
+				return server.URL, server.Client()
+			},
+		},
+		{
+			name: "JSON, as an API at a wrong path",
+			server: func(t *testing.T) (string, *http.Client) {
+				server := serve(t, http.StatusOK, `{"error":"unknown path"}`, nil)
+
+				return server.URL, server.Client()
+			},
+			noOmaha: true,
+		},
+		{
+			name: "an Omaha response cut short",
+			server: func(t *testing.T) (string, *http.Client) {
+				server := serve(t, http.StatusOK, `<?xml version="1.0" encoding="UTF-8"?><response protocol="3.0"><app appid="`, nil)
+
+				return server.URL, server.Client()
+			},
+		},
+		{
+			name: "an empty body",
+			server: func(t *testing.T) (string, *http.Client) {
+				server := serve(t, http.StatusOK, "", nil)
+
+				return server.URL, server.Client()
+			},
+		},
+		{
+			name: "an Omaha response longer than is read",
+			server: func(t *testing.T) (string, *http.Client) {
+				long := nebraskaResponse(`<app appid="` + appID + `" status="ok"><updatecheck status="noupdate"></updatecheck></app>` +
+					"<!--" + strings.Repeat("x", maxResponseBytes) + "-->")
+				server := serve(t, http.StatusOK, long, nil)
 
 				return server.URL, server.Client()
 			},

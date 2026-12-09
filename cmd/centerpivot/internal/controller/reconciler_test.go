@@ -373,25 +373,73 @@ func TestConfirmingTheUpdatesEnd(t *testing.T) {
 
 	const next = "202607.13.0"
 
-	t.Run("the agent's report took the next grant", func(t *testing.T) {
+	for name, result := range map[string]omaha.Result{
+		"the agent's report took the next grant": {Kind: omaha.Granted, Version: next},
+		// Nebraska granted it, then failed to describe its package.
+		"the answer may hold the next grant without offering it": {Kind: omaha.Unusable, Status: "error-internal"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			h := newHarness(t)
+			h.runTo(PhaseRecovering)
+
+			// The channel moved during the update, or the node reached a floor.
+			h.nebraska.result = result
+
+			state := h.reconcile()
+			assert.Equal(t, PhaseRecovering, state.Phase, "the workloads still recover")
+			assert.Nil(t, state.Grant)
+			assert.Nil(t, state.Confirm)
+			require.NotNil(t, state.EndGrant, "the grant nothing would finish is ended")
+			assert.Equal(t, newer, state.EndGrant.Version)
+
+			assert.Nil(t, h.reconcile().EndGrant)
+			require.Len(t, h.nebraska.failures, 1)
+			assert.Equal(t, h.nebraska.checks[1], h.nebraska.failures[0], "the report repeats the check")
+		})
+	}
+
+	t.Run("a rollout policy's refusal shows Nebraska recorded the end", func(t *testing.T) {
 		t.Parallel()
 
 		h := newHarness(t)
 		h.runTo(PhaseRecovering)
 
-		// The channel moved during the update, or the node reached a floor.
-		h.nebraska.result = omaha.Result{Kind: omaha.Granted, Version: next}
+		// Nebraska applies the policy only to a node with no update granted
+		// or in progress. Trying again would take the next grant once the
+		// limit lifts.
+		h.nebraska.result = omaha.Result{Kind: omaha.Refused, Status: "error-maxConcurrentUpdatesLimitReached"}
 
 		state := h.reconcile()
-		assert.Equal(t, PhaseRecovering, state.Phase, "the workloads still recover")
 		assert.Nil(t, state.Grant)
 		assert.Nil(t, state.Confirm)
-		require.NotNil(t, state.EndGrant, "the grant nothing would finish is ended")
-		assert.Equal(t, newer, state.EndGrant.Version)
+		assert.Nil(t, state.EndGrant)
 
-		assert.Nil(t, h.reconcile().EndGrant)
-		require.Len(t, h.nebraska.failures, 1)
-		assert.Equal(t, h.nebraska.checks[1], h.nebraska.failures[0], "the report repeats the check")
+		h.reconcile()
+		assert.Len(t, h.nebraska.checks, 2, "the confirmation isn't sent again")
+		assert.Empty(t, h.nebraska.failures)
+	})
+
+	t.Run("a refusal before Nebraska looks at the node is tried again", func(t *testing.T) {
+		t.Parallel()
+
+		h := newHarness(t)
+		h.runTo(PhaseRecovering)
+		h.nebraska.result = omaha.Result{Kind: omaha.Refused, Status: "error-instanceRegistrationFailed"}
+
+		state := h.reconcile()
+		assert.NotNil(t, state.Grant)
+		require.NotNil(t, state.Confirm, "the refusal shows nothing about the node")
+
+		// The agent's report didn't reach Nebraska either.
+		h.nebraska.result = omaha.Result{Kind: omaha.InProgress}
+
+		state = h.reconcile()
+		assert.Nil(t, state.Grant)
+		assert.Nil(t, state.Confirm)
+		assert.Nil(t, state.EndGrant)
+		assert.Len(t, h.nebraska.successes, 1, "the update is reported finished")
 	})
 
 	t.Run("the agent's report didn't reach Nebraska", func(t *testing.T) {
@@ -426,25 +474,32 @@ func TestConfirmingTheUpdatesEnd(t *testing.T) {
 		assert.Len(t, h.nebraska.successes, 2)
 	})
 
-	t.Run("Nebraska doesn't answer until the node is done recovering", func(t *testing.T) {
-		t.Parallel()
+	for name, fail := range map[string]func(*fakeNebraska){
+		"Nebraska doesn't answer": func(n *fakeNebraska) { n.err = assert.AnError },
+		"Nebraska refuses before looking at the node": func(n *fakeNebraska) {
+			n.result = omaha.Result{Kind: omaha.Refused, Status: "error-unknownApplicationOrGroup"}
+		},
+	} {
+		t.Run(name+" until the node is done recovering", func(t *testing.T) {
+			t.Parallel()
 
-		h := newHarness(t)
-		h.runTo(PhaseRecovering)
-		h.nebraska.err = assert.AnError
+			h := newHarness(t)
+			h.runTo(PhaseRecovering)
+			fail(h.nebraska)
 
-		state := h.reconcile()
-		assert.NotNil(t, state.Confirm, "tried again at the next pass")
+			state := h.reconcile()
+			assert.NotNil(t, state.Confirm, "tried again at the next pass")
 
-		h.drainer.recovered = true
-		require.Equal(t, PhaseRecovering, h.reconcile().Phase)
-		h.wait(DefaultSettleTime)
+			h.drainer.recovered = true
+			require.Equal(t, PhaseRecovering, h.reconcile().Phase)
+			h.wait(DefaultSettleTime)
 
-		state = h.reconcile()
-		assert.Equal(t, PhaseIdle, state.Phase)
-		require.NotNil(t, state.EndGrant, "a check that may have taken a grant is ended")
-		assert.Equal(t, newer, state.EndGrant.Version)
-	})
+			state = h.reconcile()
+			assert.Equal(t, PhaseIdle, state.Phase)
+			require.NotNil(t, state.EndGrant, "a check that may have taken a grant is ended")
+			assert.Equal(t, newer, state.EndGrant.Version)
+		})
+	}
 }
 
 func TestCheckingGivesTheSlotBack(t *testing.T) {
@@ -527,6 +582,20 @@ func TestCheckingGivesTheSlotBack(t *testing.T) {
 		assert.Nil(t, h.reconcile().EndGrant)
 		require.Len(t, h.nebraska.failures, 1)
 		assert.Equal(t, h.nebraska.checks[0], h.nebraska.failures[0], "the report repeats the check")
+	})
+
+	t.Run("an answer that may hold a grant without offering it ends it", func(t *testing.T) {
+		t.Parallel()
+
+		h := newHarness(t)
+		// Nebraska granted the update, then failed to describe its package.
+		h.nebraska.result = omaha.Result{Kind: omaha.Unusable, Status: "error-internal"}
+		h.recordCheck()
+
+		state := h.reconcile()
+		assert.Equal(t, PhaseIdle, state.Phase)
+		assert.Contains(t, state.Reason, "error-internal")
+		require.NotNil(t, state.EndGrant, "even the check's first send may have taken it")
 	})
 }
 
@@ -1185,13 +1254,7 @@ func TestACheckWhoseResultIsLostIsRepeated(t *testing.T) {
 	h.recordCheck()
 	h.wait(time.Minute)
 
-	h.patchErr = func(obj client.Object) error {
-		if _, ok := obj.(*unboundedv1alpha3.Machine); ok {
-			return apierrors.NewConflict(schema.GroupResource{Group: "unbounded-cloud.io", Resource: "machines"}, obj.GetName(), errors.New("changed"))
-		}
-
-		return nil
-	}
+	h.patchErr = machineConflict
 	require.Error(t, h.tryReconcile())
 	assert.Equal(t, PhaseChecking, stateOf(t, h.client, "acl-1").Phase)
 
@@ -1204,6 +1267,86 @@ func TestACheckWhoseResultIsLostIsRepeated(t *testing.T) {
 	assert.Equal(t, start, state.Grant.At, "the time recorded before the first check")
 	require.Len(t, h.nebraska.checks, 2)
 	assert.Equal(t, h.nebraska.checks[0], h.nebraska.checks[1])
+}
+
+// machineConflict fails every Machine patch with a conflict, as when another
+// writer changed it first.
+func machineConflict(obj client.Object) error {
+	if _, ok := obj.(*unboundedv1alpha3.Machine); ok {
+		return apierrors.NewConflict(schema.GroupResource{Group: "unbounded-cloud.io", Resource: "machines"}, obj.GetName(), errors.New("changed"))
+	}
+
+	return nil
+}
+
+// restart replaces the reconciler with a new one, as after a leader change,
+// which remembers nothing of the last one's.
+func (h *harness) restart() {
+	h.r = &Reconciler{
+		Client: h.r.Client, Reader: h.r.Reader, Namespace: h.r.Namespace,
+		Nebraska: h.r.Nebraska, Drainer: h.r.Drainer, Clock: h.r.Clock, Recorder: h.r.Recorder,
+		Wake: h.r.Wake, Writes: &Writes{},
+	}
+}
+
+// TestACheckSentAgainKeepsAGrantASendBeforeMayHaveTaken checks that a check
+// that may have been sent before, by a pass whose result wasn't written, or by
+// an earlier leader, leaves its grant to end unless Nebraska's answer shows it
+// has none open for the node: the earlier send may have taken one.
+func TestACheckSentAgainKeepsAGrantASendBeforeMayHaveTaken(t *testing.T) {
+	t.Parallel()
+
+	for name, tt := range map[string]struct {
+		result omaha.Result
+		err    error
+		ended  bool
+	}{
+		"never sent":                      {err: fmt.Errorf("send request: %w: connection refused", omaha.ErrNotSent), ended: true},
+		"answered by something not Omaha": {err: fmt.Errorf("HTTP 404: %w", omaha.ErrNotOmaha), ended: true},
+		"refused before Nebraska looked":  {result: omaha.Result{Kind: omaha.Refused, Status: "error-instanceRegistrationFailed"}, ended: true},
+		"refused by the rollout policy":   {result: omaha.Result{Kind: omaha.Refused, Status: "error-maxConcurrentUpdatesLimitReached"}},
+		"no update":                       {result: omaha.Result{Kind: omaha.NoUpdate}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			h := newHarness(t)
+			h.recordCheck()
+
+			// Nebraska grants the first send, but its result isn't written.
+			h.patchErr = machineConflict
+			require.Error(t, h.tryReconcile())
+			h.patchErr = nil
+
+			h.nebraska.result, h.nebraska.err = tt.result, tt.err
+
+			state := h.reconcile()
+			assert.Equal(t, PhaseIdle, state.Phase)
+			require.Len(t, h.nebraska.checks, 2)
+
+			if !tt.ended {
+				assert.Nil(t, state.EndGrant, "Nebraska has no grant open for the node")
+
+				return
+			}
+
+			require.NotNil(t, state.EndGrant, "the first send's grant is ended")
+			assert.Equal(t, start, state.EndGrant.At)
+		})
+	}
+
+	t.Run("a check an earlier leader recorded", func(t *testing.T) {
+		t.Parallel()
+
+		h := newHarness(t)
+		h.recordCheck()
+		h.restart()
+		h.nebraska.err = fmt.Errorf("send request: %w: connection refused", omaha.ErrNotSent)
+
+		state := h.reconcile()
+		assert.Equal(t, PhaseIdle, state.Phase)
+		assert.NotNil(t, state.EndGrant, "the earlier leader may have sent it")
+	})
 }
 
 // TestARequestTheNodeRefusesIsHeldAtItsDeadline checks that a Node patch that
@@ -1551,6 +1694,23 @@ func TestACheckNeedsTheSitesCA(t *testing.T) {
 		assert.Equal(t, PhaseStaging, h.reconcile().Phase)
 	})
 
+	t.Run("a CA gone before the check's first send", func(t *testing.T) {
+		t.Parallel()
+
+		h := newHarness(t)
+		h.useCA(map[string]string{"ca.crt": testCA(t)})
+		h.recordCheck()
+
+		require.NoError(t, h.client.Delete(t.Context(), &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Namespace: h.r.Namespace, Name: "nebraska-ca"},
+		}))
+
+		state := h.reconcile()
+		assert.Equal(t, PhaseIdle, state.Phase)
+		assert.Nil(t, state.EndGrant, "the check was never sent, so there's no grant to end")
+		assert.Empty(t, h.nebraska.checks)
+	})
+
 	t.Run("a CA gone once the check is recorded", func(t *testing.T) {
 		t.Parallel()
 
@@ -1559,6 +1719,10 @@ func TestACheckNeedsTheSitesCA(t *testing.T) {
 		h.recordCheck()
 
 		// The check may have been sent by a pass whose result was lost.
+		h.patchErr = machineConflict
+		require.Error(t, h.tryReconcile())
+		h.patchErr = nil
+
 		require.NoError(t, h.client.Delete(t.Context(), &corev1.ConfigMap{
 			ObjectMeta: metav1.ObjectMeta{Namespace: h.r.Namespace, Name: "nebraska-ca"},
 		}))

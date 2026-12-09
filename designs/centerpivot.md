@@ -259,11 +259,20 @@ than reading it once.
    Nebraska records the service's IP address for the node until the agent's
    next check. With no update, or a refusal, it gives the slot back. With
    "update in progress", it ends that update (section 4.7) and gives the slot
-   back. A check that never reached Nebraska's Omaha endpoint took no grant,
-   so it gives the slot back with none to end: the server's name didn't
-   resolve, the connection or TLS failed, or what answered was an HTTP 4xx or
-   not an Omaha response, as at a wrong URL. Any other failure may have
-   reached Nebraska, so it ends whatever grant the check may have taken.
+   back, as it does when Nebraska accepts the check without offering an
+   update, as when it granted one and then failed to describe its package. A
+   check that never reached Nebraska's Omaha endpoint took no grant, so it
+   gives the slot back with none to end: the server's name didn't resolve, the
+   connection or TLS failed, or what answered was an HTTP 4xx, or plainly not
+   an Omaha response, as at a wrong URL. Any other failure may have reached
+   Nebraska, so it ends whatever grant the check may have taken. All of that
+   holds for the check's first send. A check that may have been sent before,
+   by a pass whose result wasn't written or by an earlier leader, may hold a
+   grant the earlier send took, so the service ends it unless Nebraska's
+   answer shows it has no grant open for the node: no update, or a refusal
+   under the group's rollout policy, which Nebraska applies only to a node
+   with no update granted or in progress. Its other refusals, as when it
+   fails to look up the node, come before it looks.
 4. **Stage.** With a grant for version V, it writes a `stage` request at once.
    The agent's own check gets the same grant, and it downloads V into the
    unused copy while the node keeps running.
@@ -283,12 +292,15 @@ than reading it once.
    node's `agent-info` shows V, and the Node is Ready.
 9. **Recover.** It removes its taint, and confirms how Nebraska recorded the
    update's end, with one more check as the node, at V, recorded before it's
-   sent as in step 3. With no update, Nebraska recorded it. With a grant, the
-   agent's report took the node's next update, which nothing would finish, so
-   the service ends it (section 4.7); the node is checked again when it's due.
-   With "update in progress", the agent's report didn't reach Nebraska, so the
-   service reports the update finished itself, with the agent's event but
-   without its check. Then it waits until the Deployments,
+   sent as in step 3. With no update, or a refusal under the rollout policy,
+   Nebraska recorded it. With a grant, or an answer that may hold one without
+   offering it, the agent's report took the node's next update, which nothing
+   would finish, so the service ends it (section 4.7); the node is checked
+   again when it's due. With "update in progress", the agent's report didn't
+   reach Nebraska, so the service reports the update finished itself, with the
+   agent's event but without its check. Any other refusal shows nothing about
+   the node, so the service tries again at each pass. Then it waits until the
+   Deployments,
    StatefulSets, and ReplicaSets whose pods it moved have as many pods
    available as before the drain, or as many as they now want, if that's
    fewer, as after a scale-down. Then it waits a settle time, and gives the
@@ -437,10 +449,14 @@ The service ends a grant when:
    rebuilt or gone;
 4. it holds the node;
 5. its update check finds "update in progress", from an update interrupted
-   earlier, or gets no answer after it may have reached Nebraska;
+   earlier, gets an answer that may hold a grant without offering it, or gets
+   no answer after it may have reached Nebraska; or a check that may have
+   been sent before gets an answer that doesn't show Nebraska has no grant
+   open for the node;
 6. its check after the restart finds that the agent's report of the update's
-   end took the node's next grant (section 4.4), or isn't answered before the
-   node finishes recovering, in case it took one.
+   end took the node's next grant (section 4.4), or isn't answered, or is
+   refused before Nebraska looks at the node, until the node finishes
+   recovering, in case it took one.
 
 A grant Nebraska never acknowledges ending, as on a server that's gone or was
 never Nebraska, is let go once it's older than the Site's `updateTimeout`:

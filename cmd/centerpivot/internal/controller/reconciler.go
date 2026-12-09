@@ -87,6 +87,8 @@ type Reconciler struct {
 	Writes *Writes
 	// Workers is how many nodes are reconciled at once; one if zero.
 	Workers int
+
+	unsent unsentChecks
 }
 
 // SetupWithManager runs the reconciler for every Node, and for the Node of
@@ -209,6 +211,10 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	if changed || before.holdsGrant() != controllerutil.ContainsFinalizer(machine, names.GrantFinalizer) {
 		if err := writeState(ctx, r.Client, r.Writes, machine, next); err != nil {
 			return reconcile.Result{}, err
+		}
+
+		if next.Phase == PhaseChecking && next.Grant != nil && before.Grant == nil {
+			r.unsent.recorded(machine.Name, next.Grant.At)
 		}
 	}
 
@@ -334,7 +340,12 @@ func (r *Reconciler) checking(ctx context.Context, p *pass) (State, time.Duratio
 	return s, 0, nil
 }
 
-// sendCheck sends the check the first pass of checking recorded.
+// sendCheck sends the check the first pass of checking recorded. The check's
+// first send can trust its answer: one that took no grant leaves none to end.
+// When the check may have been sent before, as by a pass whose result wasn't
+// written, or by an earlier leader, the grant is left to end unless Nebraska's
+// answer shows it has none open for the node. An answer that may hold a grant
+// without offering it leaves the grant to end either way.
 func (r *Reconciler) sendCheck(ctx context.Context, p *pass, s State) (State, time.Duration, error) {
 	if p.node == nil {
 		return s.idle(p.now, "the Node doesn't exist"), 0, nil
@@ -342,15 +353,28 @@ func (r *Reconciler) sendCheck(ctx context.Context, p *pass, s State) (State, ti
 
 	check := s.Grant.check()
 
-	result, err := r.updateCheck(ctx, p, check)
+	ca, err := r.ca(ctx, p.settings)
+	if err != nil {
+		if r.unsent.sending(p.machine.Name, s.Grant.At) {
+			s.Grant = nil
+		}
+
+		return s.idle(p.now, "Nebraska can't be reached: "+err.Error()), 0, nil
+	}
+
+	first := r.unsent.sending(p.machine.Name, s.Grant.At)
+
+	result, err := r.Nebraska.UpdateCheck(ctx, ca, check)
 	if err != nil {
 		if omaha.NoGrant(err) {
 			// The check never reached Nebraska's Omaha endpoint, as when
-			// the Site names a wrong URL, so it took no grant.
+			// the Site names a wrong URL, so it took no grant now.
 			reason := "the update check didn't reach Nebraska: " + err.Error()
 			r.event(p, corev1.EventTypeWarning, "NebraskaUnreachable", reason)
 
-			s.Grant = nil
+			if first {
+				s.Grant = nil
+			}
 
 			return s.idle(p.now, reason), 0, nil
 		}
@@ -371,15 +395,20 @@ func (r *Reconciler) sendCheck(ctx context.Context, p *pass, s State) (State, ti
 		// An update that was interrupted, or that started before a hold
 		// was cleared.
 		return s.idle(p.now, "Nebraska had an update in progress for the node, which is ended"), 0, nil
-	case omaha.Refused:
-		s.Grant = nil
-
-		return s.idle(p.now, "Nebraska refused the update check: "+result.Status), 0, nil
-	default:
-		s.Grant = nil
-
-		return s.idle(p.now, ""), 0, nil
+	case omaha.Unusable:
+		return s.idle(p.now, "Nebraska's answer to the update check offered no update the node can use, "+
+			"though it may have granted one, which is ended: "+result.Status), 0, nil
 	}
+
+	if first || result.NoGrantOpen() {
+		s.Grant = nil
+	}
+
+	if result.Kind == omaha.Refused {
+		return s.idle(p.now, "Nebraska refused the update check: "+result.Status), 0, nil
+	}
+
+	return s.idle(p.now, ""), 0, nil
 }
 
 // grant starts the update Nebraska granted at grantedAt: it asks the agent to
@@ -688,11 +717,13 @@ func (r *Reconciler) recovering(ctx context.Context, p *pass) (State, time.Durat
 }
 
 // confirm sends the check the restart recorded, and acts on Nebraska's
-// answer. With no update, Nebraska recorded the update's end. A grant means
-// the agent's own report of the end took the node's next update, which is
-// ended: the node is checked again when it's due, with a slot. An update still
-// in progress means the agent's report didn't reach Nebraska, so it's reported
-// finished.
+// answer. One that shows no grant open for the node means Nebraska recorded
+// the update's end. A grant means the agent's own report of the end took the
+// node's next update, which is ended: the node is checked again when it's due,
+// with a slot; so is an answer that may hold a grant without offering it. An
+// update still in progress means the agent's report didn't reach Nebraska, so
+// it's reported finished. Any other refusal shows nothing about the node, so
+// the confirmation is tried again.
 func (r *Reconciler) confirm(ctx context.Context, p *pass, s *State) error {
 	confirm := s.Confirm.check()
 
@@ -706,6 +737,12 @@ func (r *Reconciler) confirm(ctx context.Context, p *pass, s *State) error {
 		r.event(p, corev1.EventTypeNormal, "NextGrantEnded", fmt.Sprintf(
 			"the agent's report that the node runs %s took a grant of %s, which is ended; the node is checked again when it's due",
 			s.TargetVersion, result.Version))
+
+		s.EndGrant = s.Confirm
+	case omaha.Unusable:
+		r.event(p, corev1.EventTypeNormal, "NextGrantEnded", fmt.Sprintf(
+			"Nebraska may have granted the node an update after it updated to %s, without offering it (%s), so it's ended; "+
+				"the node is checked again when it's due", s.TargetVersion, result.Status))
 
 		s.EndGrant = s.Confirm
 	case omaha.InProgress:
@@ -725,6 +762,10 @@ func (r *Reconciler) confirm(ctx context.Context, p *pass, s *State) error {
 
 		r.event(p, corev1.EventTypeNormal, "UpdateReported",
 			"Nebraska still had the update in progress, as the agent's report didn't reach it, so it was reported finished")
+	default:
+		if !result.NoGrantOpen() {
+			return fmt.Errorf("confirm the update's end: Nebraska refused the check before looking at the node: %s", result.Status)
+		}
 	}
 
 	s.Grant, s.Confirm = nil, nil
