@@ -153,20 +153,37 @@ func TestAHoldMatchesAppIDsRegardlessOfCase(t *testing.T) {
 	assert.Empty(t, checking(t, c, "due"))
 }
 
-// TestAHeldNodeUsesNoSlot checks that a node held with its taint, as when it
-// may restart into the new version, keeps only itself from updating, once the
-// workloads it moved have recovered.
-func TestAHeldNodeUsesNoSlot(t *testing.T) {
+// TestAHeldNodeUsesASlotWhileItKeepsItsTaint checks that a node held with its
+// taint, as when it may restart into the new version, uses a slot: it's out of
+// service, drained and kept free of new pods, until a person looks. A node
+// held without its taint uses none, once the workloads it moved have
+// recovered.
+func TestAHeldNodeUsesASlotWhileItKeepsItsTaint(t *testing.T) {
 	t.Parallel()
 
-	held := &State{Phase: PhaseHeld, KeepTaint: true, Reason: "finalizing failed"}
-	heldNode := testNode(t, "held", "edge", running)
-	heldNode.Spec.Taints = []corev1.Taint{{Key: names.UpdatingTaint, Effect: corev1.TaintEffectNoSchedule}}
+	for name, tt := range map[string]struct {
+		keepTaint bool
+		wantDue   []string
+	}{
+		"with its taint":    {keepTaint: true},
+		"without its taint": {wantDue: []string{"due"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 
-	c := schedule(t, testSite("edge", nil), heldNode, testMachine(t, "held", held),
-		testNode(t, "due", "edge", running), testMachine(t, "due", nil))
+			held := &State{Phase: PhaseHeld, KeepTaint: tt.keepTaint, Reason: "finalizing failed"}
+			heldNode := testNode(t, "held", "edge", running)
 
-	assert.Equal(t, []string{"due"}, checking(t, c, "due"))
+			if tt.keepTaint {
+				heldNode.Spec.Taints = []corev1.Taint{{Key: names.UpdatingTaint, Effect: corev1.TaintEffectNoSchedule}}
+			}
+
+			c := schedule(t, testSite("edge", nil), heldNode, testMachine(t, "held", held),
+				testNode(t, "due", "edge", running), testMachine(t, "due", nil))
+
+			assert.Equal(t, tt.wantDue, checking(t, c, "due"))
+		})
+	}
 }
 
 // TestScheduleSkipsANodeTwoMachinesName checks that a Machine naming

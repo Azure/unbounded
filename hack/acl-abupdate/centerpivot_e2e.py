@@ -1416,8 +1416,8 @@ def blocked_drain(ctx: Context) -> None:
     ctx.check_not_updated(ctx.b)
 
 
-@scenario("finalize-hold", "A node whose agent stops answering after it stages is held with its taint, the other "
-                           "node updates once the workloads it moved recover, and the first once its hold is cleared")
+@scenario("finalize-hold", "A node whose agent stops answering after it stages is held with its taint, which keeps "
+                           "the Site's slot, so the other node waits until the hold is cleared; then both update")
 def finalize_hold(ctx: Context) -> None:
     ctx.label(ctx.a, CANARY_LABEL)
     ctx.deploy_workload()
@@ -1432,32 +1432,31 @@ def finalize_hold(ctx: Context) -> None:
         ctx.e2e.kubectl(*pdb, json.dumps({"spec": {"maxUnavailable": None, "minAvailable": 1}}))
         log(f"{ctx.a.name}'s agent is stopped, and its drain goes on")
         held = ctx.wait(f"{ctx.a.name} to be held", ctx.phase(ctx.a, "Held"))
-        ctx.wait(f"{ctx.b.name} to stage", ctx.phase(ctx.b, "Staging"))
-        # Cleared as a person would, once the agent works again, while the other node stages: its
-        # drain needs a node without the taint for its pods.
+        ctx.wait(f"the workloads {ctx.a.name}'s drain moved to recover", lambda s: s["nodes"][ctx.a.name]["workloads"] == 0)
+        # The other node is due, so a free slot would be given within this.
+        time.sleep(SCHEDULE_SECONDS)
+        blocked = ctx.e2e.blocked()
+        # Cleared as a person would, once the agent works again.
         ctx.a.ssh(f"sudo systemctl unmask --runtime {TRIDENT_AGENT} && sudo systemctl start {TRIDENT_AGENT}")
         ctx.e2e.kubectl("annotate", "machine", ctx.a.name, f"{STATE_ANNOTATION}-")
         log(f"cleared {ctx.a.name}'s hold")
-        ctx.wait(f"{ctx.b.name} to update", ctx.updated(ctx.b))
-        ctx.wait(f"{ctx.a.name} to update", ctx.updated(ctx.a))
+        ctx.wait("both nodes to update", lambda s: ctx.updated(ctx.a)(s) and ctx.updated(ctx.b)(s), 2 * UPDATE_SECONDS)
     samples = ctx.monitor.all()
     view = held["nodes"][ctx.a.name]
     ctx.expect("didn't answer the finalize request" in view["reason"],
                f"{ctx.a.name} is held because its agent didn't answer the finalize", view["reason"])
     ctx.expect(not view["heldApp"], f"the hold keeps only {ctx.a.name} from updating, not its app", view["heldApp"])
-    holding = [s["nodes"][ctx.a.name] for s in samples if s["nodes"][ctx.a.name]["phase"] == "Held"]
+    while_held = [s for s in samples if s["nodes"][ctx.a.name]["phase"] == "Held"]
+    holding = [s["nodes"][ctx.a.name] for s in while_held]
     # The state is written a moment before the Node, so only the last sample is sure to show the
     # request gone.
     ctx.expect(bool(holding) and all(node["tainted"] for node in holding) and not holding[-1]["request"],
                f"{ctx.a.name} kept its taint while held, since it may restart into the new version, and had no request",
                str(holding[-1:]))
     ctx.check_grant_ended(ctx.a, "when it was held")
-    first = next(i for i, s in enumerate(samples) if s["nodes"][ctx.b.name]["phase"] in UPDATING_PHASES)
-    ctx.expect(any(node["workloads"] for node in holding),
-               f"held, {ctx.a.name} kept its slot until the workloads it moved recovered", "")
-    ctx.expect(samples[first]["nodes"][ctx.a.name]["workloads"] == 0,
-               f"{ctx.b.name} got a slot once {ctx.a.name}'s moved workloads had recovered, though it was still held",
-               str(samples[first]["nodes"][ctx.a.name]))
+    ctx.expect(not any(s["nodes"][ctx.b.name]["phase"] in UPDATING_PHASES for s in while_held) and "unavailable" in blocked,
+               f"{ctx.b.name} got no slot while {ctx.a.name} was held with its taint, which uses the Site's one slot",
+               f"{ctx.b.name}'s phases {phases_seen(while_held, ctx.b.name)}; updates blocked by {sorted(blocked)}")
     unavailable = [s["time"] for s in samples if s["available"] is not None and s["available"] < 1]
     ctx.expect(not unavailable, "the workload stayed available", f"no pod was available at {unavailable[:5]}")
     ctx.expect(most_updating(samples) == 1, "no more than maxUnavailable, 1, node updated at once",

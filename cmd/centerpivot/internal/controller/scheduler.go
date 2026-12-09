@@ -193,8 +193,8 @@ func (s *Scheduler) Schedule(ctx context.Context) error {
 		// Each node unavailable for any reason uses one slot, including a
 		// Machine whose Node doesn't exist, or that's being deleted, and one
 		// whose state the cache shows from before this process wrote it,
-		// since it may be updating. A held node doesn't, even with its taint,
-		// once the workloads it moved have recovered.
+		// since it may be updating. A held node does while it keeps its
+		// taint, and otherwise once the workloads it moved have recovered.
 		unavailable := node == nil || !machine.DeletionTimestamp.IsZero() || s.Writes.Stale(machine) ||
 			state.UsesSlot() || !ready(node) || node.Spec.Unschedulable || busy[machine.Name]
 		if unavailable {

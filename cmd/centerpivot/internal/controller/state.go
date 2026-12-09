@@ -178,11 +178,11 @@ func (s *State) recordWorkloads(workloads []drain.Workload) bool {
 }
 
 // UsesSlot reports whether the node uses one of its Site's update slots: while
-// its update is under way, and afterwards, until the workloads its drain
-// moved have recovered. A held node otherwise uses none, even with its taint:
-// a hold keeps only its own node from updating.
+// its update is under way; afterwards, until the workloads its drain moved
+// have recovered; and while it's held with its taint, since it's out of
+// service, drained and kept free of new pods, until a person looks.
 func (s State) UsesSlot() bool {
-	return s.Phase.Updating() || len(s.Workloads) > 0
+	return s.Phase.Updating() || len(s.Workloads) > 0 || s.Tainted()
 }
 
 // Tainted reports whether the node should have the updating taint.

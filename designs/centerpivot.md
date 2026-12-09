@@ -174,8 +174,13 @@ node shutdown (section 4.6) there.
 3. A node held after it restarted into a new version stops its app: no node of
    that app gets a slot, in any Site, until a person clears the hold. A node
    held for any other reason keeps only itself from updating (section 4.9).
-   Once its moved workloads have recovered, a held node uses no slot, even
-   while it keeps its taint.
+   A held node that keeps its taint, because it may start from the new copy at
+   its next restart, keeps its slot until the hold is cleared: it's drained
+   and kept free of new pods, so it's out of service, as a node someone else
+   cordoned is, and `maxUnavailable` bounds every such node. If the same
+   failure holds node after node, each Site stops with its slots used, rather
+   than drain all its nodes one after another. A held node without its taint
+   uses no slot once its moved workloads have recovered.
 4. A node whose last update left a grant to end gets no slot until it's ended
    (section 4.7), and no node gets one to update from the same Nebraska
    meanwhile.
@@ -352,7 +357,7 @@ stateDiagram-v2
 | Finalizing | Writes `finalize`. | `Success`: Restarting. `AlreadyAtTarget`: Recovering. A failure, including `NotStaged`: Idle. | As in Staging, with the finalize deadline; holds the node, keeping the taint. |
 | Restarting | Waits for the commit, the version, and Ready. | All three: Recovering. | At the restart deadline: holds the node, and stops its app. |
 | Recovering | Removes its taint, confirms the update's end with Nebraska (section 4.4), and waits for the moved workloads, then the settle time. | Both: Idle, and the slot frees. | At the recovery deadline: holds the node, and stops its app. |
-| Held | As Idle. | A person clears the hold. | As Idle. |
+| Held | As Idle, and keeps its slot while it keeps its taint. | A person clears the hold. | As Idle. |
 
 Every way back to Idle or Held, except a finished update, ends the node's
 grant (section 4.7). Every `stage` or `finalize` failure, every drain that
@@ -502,7 +507,8 @@ that happens only if the service itself stopped for a while.
 Holding a node means the service stops checking for it, removes its taint
 unless the node may be set to start from the new copy, ends its grant, and
 records the reason in the Machine's `state`. After a drain, the node keeps its
-slot until the moved workloads recover (section 4.2).
+slot until the moved workloads recover, and, while it keeps its taint, until
+the hold is cleared (section 4.2).
 
 1. **A hold after the node restarted into the new version stops its app.** No
    node of that app gets a slot, in any Site, since the version may be bad.
@@ -761,9 +767,8 @@ whether the first version needs it.
    3. **Blocked drain:** a drain that misses its deadline fails the attempt,
       and the next attempt updates the node.
    4. **Finalize hold:** a node whose agent stops answering after it stages is
-      held with its taint, and keeps its slot until the workloads it moved
-      recover; the other node then updates, and the first once its hold is
-      cleared.
+      held with its taint, which keeps its Site's one slot, so the other node
+      waits; once the hold is cleared, both update.
    5. **Boot failure:** a node whose first boot of the new version fails is
       held, which stops its app.
    6. **Rebuild:** a Machine whose Node is gone uses a slot, a node rebuilt

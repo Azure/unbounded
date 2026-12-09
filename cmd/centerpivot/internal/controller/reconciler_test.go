@@ -1318,20 +1318,36 @@ func TestAPassDoesntActOnAStateFromBeforeItsWrite(t *testing.T) {
 // TestAStoppedUpdateKeepsItsSlotUntilItsWorkloadsRecover checks that an
 // update that stops after its drain began gives its slot back only once the
 // workloads it moved have recovered and the settle time has passed, as one
-// that finishes does, so the next node's drain doesn't add to theirs.
+// that finishes does, so the next node's drain doesn't add to theirs. A node
+// held with its taint keeps its slot after that too.
 func TestAStoppedUpdateKeepsItsSlotUntilItsWorkloadsRecover(t *testing.T) {
 	t.Parallel()
 
-	for name, code := range map[string]contract.Code{
-		"back to Idle": contract.CodeOperationFailed,
-		"held":         contract.CodeAgentInternalError,
+	for name, tt := range map[string]struct {
+		code contract.Code
+		// attempts are the failed attempts before this one.
+		attempts int
+		// keepsSlot is set when the node keeps its slot once the workloads
+		// have recovered.
+		keepsSlot bool
+	}{
+		"back to Idle":            {code: contract.CodeOperationFailed},
+		"held, keeping its taint": {code: contract.CodeAgentInternalError, keepsSlot: true},
+		"held after its third attempt, without its taint": {code: contract.CodeOperationFailed, attempts: maxAttempts - 1},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
 			h := newHarness(t)
 			h.runTo(PhaseFinalizing)
-			h.agentAnswers(Keys.Status, code)
+
+			if tt.attempts > 0 {
+				state := stateOf(t, h.client, "acl-1")
+				state.Attempts = tt.attempts
+				require.NoError(t, writeState(t.Context(), h.client, nil, machineOf(t, h.client, "acl-1"), state))
+			}
+
+			h.agentAnswers(Keys.Status, tt.code)
 
 			state := h.reconcile()
 			require.True(t, state.UsesSlot(), state.Phase)
@@ -1348,8 +1364,14 @@ func TestAStoppedUpdateKeepsItsSlotUntilItsWorkloadsRecover(t *testing.T) {
 			h.wait(DefaultSettleTime)
 
 			state = h.reconcile()
-			assert.False(t, state.UsesSlot())
-			assert.Len(t, h.r.Wake, 1, "the freed slot wakes the scheduler")
+			assert.Empty(t, state.Workloads)
+			assert.Equal(t, tt.keepsSlot, state.UsesSlot())
+
+			if tt.keepsSlot {
+				assert.Empty(t, h.r.Wake, "until a person clears the hold")
+			} else {
+				assert.Len(t, h.r.Wake, 1, "the freed slot wakes the scheduler")
+			}
 		})
 	}
 }

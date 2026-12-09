@@ -150,6 +150,13 @@ func TestPlanReportsHolds(t *testing.T) {
 			want:      []string{"Machine acl-1 isn't updated", "3 attempts failed"},
 		},
 		{
+			name:      "a hold that keeps the node's taint",
+			state:     `{"phase":"Held","keepTaint":true,"reason":"the agent didn't answer the finalize request"}`,
+			site:      "edge",
+			wantReady: true,
+			want:      []string{"Machine acl-1 isn't updated", "keeps its taint, and its Site's update slot, until the hold is cleared"},
+		},
+		{
 			name:      "a hold whose grant is still being ended",
 			state:     `{"phase":"Held","endGrant":{"server":"https://nebraska.example.com/v1/update"},"reason":"3 attempts failed"}`,
 			site:      "edge",

@@ -45,7 +45,7 @@ func TestHoldOfAgreesWithTheController(t *testing.T) {
 				Phase: controller.PhaseHeld, Reason: "3 attempts failed", KeepTaint: true,
 			})},
 			wantHeld: true,
-			want:     Hold{Reason: "3 attempts failed"},
+			want:     Hold{Reason: "3 attempts failed", Tainted: true},
 		},
 		{
 			name: "held, while its grant is ended",

@@ -48,6 +48,10 @@ type Hold struct {
 	// recovered, which the state records too. Until then the node keeps its
 	// Site's update slot; clearing the hold before then gives it back early.
 	Recovering bool
+	// Tainted is set while the node keeps its taint, because it may start from
+	// the new version at its next restart. It keeps its Site's update slot
+	// until the hold is cleared.
+	Tainted bool
 	// Site is the Site whose update slot the node took, which the state
 	// records, or "" if it doesn't.
 	Site string
@@ -66,6 +70,7 @@ func HoldOf(annotations map[string]string) (Hold, bool) {
 		Site      string          `json:"site"`
 		Reason    string          `json:"reason"`
 		HeldApp   string          `json:"heldApp"`
+		KeepTaint bool            `json:"keepTaint"`
 		EndGrant  json.RawMessage `json:"endGrant"`
 		Workloads []any           `json:"workloads"`
 	}
@@ -78,6 +83,7 @@ func HoldOf(annotations map[string]string) (Hold, bool) {
 		App:         state.HeldApp,
 		EndingGrant: len(state.EndGrant) > 0 && string(state.EndGrant) != "null",
 		Recovering:  len(state.Workloads) > 0,
+		Tainted:     state.KeepTaint,
 		Site:        state.Site,
 	}
 

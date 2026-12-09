@@ -291,6 +291,11 @@ func heldResult(holds []hold) component.Result {
 			strings.Join(waiting, " and "), operatorapi.StateAnnotation)
 	}
 
+	if first.Tainted {
+		clearHold = "It may start from the new version at its next restart, so it keeps its taint, and its Site's " +
+			"update slot, until the hold is cleared. " + clearHold
+	}
+
 	if first.App != "" {
 		return component.NotReady(ReasonUpdatesHeld, fmt.Sprintf(
 			"no update of app %s starts while Machine %s is held (%d held): %s. %s",
@@ -399,7 +404,7 @@ func heldChanged() predicate.Predicate {
 		var key string
 
 		if h, ok := operatorapi.HoldOf(obj.GetAnnotations()); ok {
-			key = fmt.Sprintf("held: %s: %t: %t: %s", h.App, h.EndingGrant, h.Recovering, h.Reason)
+			key = fmt.Sprintf("held: %s: %t: %t: %t: %s", h.App, h.EndingGrant, h.Recovering, h.Tainted, h.Reason)
 		}
 
 		if grant, ok := operatorapi.GrantToEndOf(obj.GetAnnotations()); ok {
