@@ -79,7 +79,6 @@ pub(crate) fn publication(
             site: String::new(),
         }],
         caches,
-        page_size: racer_wire::object::PageSize::DEFAULT,
     }
     .with_default_pool()
 }
@@ -97,8 +96,6 @@ pub mod cluster {
         let count = NonZeroUsize::new(16).unwrap();
         let bytes = NonZeroUsize::new(128 * 1024 * 1024).unwrap();
         Config {
-            prefetch: Default::default(),
-            send_tag_pair: None,
             replica_selection: Default::default(),
             peer_admission: Default::default(),
             disk_page_entries: NonZeroUsize::new(65536),
@@ -107,7 +104,6 @@ pub mod cluster {
             admission_period: Duration::from_secs(60),
             checkpoint_bytes: NonZeroUsize::new(64 * 1024 * 1024),
             device_directory: "/host/dev".into(),
-            device_busy_wait: Duration::ZERO,
             cluster: ClusterId("00000000-0000-4000-8000-000000000001".into()),
             node: NodeId("00000000-0000-4000-8000-000000000002".into()),
             max_threads: 2,
@@ -116,7 +112,6 @@ pub mod cluster {
             allow_smt: false,
             peer_tcp_nodelay: true,
             memory_pressure: true,
-            pprof_enabled: false,
             enable_rdma,
             rdma_page_timeout: Duration::from_secs(5),
             enable_gpu: crate::config::GpuMode::Disabled,
@@ -129,6 +124,7 @@ pub mod cluster {
             service_account_token: "unused/token".into(),
             identity_directory: "unused/identity".into(),
             slab_directory: "unused/slabs".into(),
+            slab_directories: Vec::new(),
             slab_bytes: Some(1024 * 1024 * 1024),
             segment_bytes: Some(64 * 1024 * 1024),
             free_segment_reserve: 2,
@@ -264,7 +260,6 @@ pub const SCENARIOS: &[&str] = &[
     "shutdown-checkpoint-async-io",
     "completed-peer-dispatches-cancellation",
     "healthy-wide-page-reads",
-    "listeners-survive-queue-pressure",
     "concurrent-wide-layers",
 ];
 
@@ -307,15 +302,12 @@ pub fn run(name: &str, seed: u64, steps: usize) -> std::result::Result<Run, Stri
                 fixed(dst_refused_peer_connect_preserves_candidate_fallback)
             }
             "shutdown-checkpoint-async-io" => {
-                fixed(dst_shutdown_checkpoint_uses_async_io_and_releases_all_shards)
+                fixed(dst_shutdown_checkpoint_writes_one_image_per_worker)
             }
             "completed-peer-dispatches-cancellation" => {
                 fixed(scenarios::completed_peer_dispatches_do_not_exhaust_worker_cancellation)
             }
             "healthy-wide-page-reads" => fixed(scenarios::healthy_wide_page_reads),
-            "listeners-survive-queue-pressure" => {
-                fixed(scenarios::listeners_survive_repeated_reactor_queue_pressure)
-            }
             "concurrent-wide-layers" => {
                 fixed(scenarios::concurrent_wide_layers_diagnose_receive_pressure_and_recover)
             }
@@ -336,10 +328,10 @@ const MAX_TURNS: usize = 100_000;
 /// Consecutive settle turns with unfinished work but no completion, no
 /// in-flight operation and no wake before the run fails as stranded.
 const STRANDED_TURNS: usize = 2_000;
-/// Subscription fields every simulated reader sends with its POST.
-// Keeps the removed Racer-Ordered header as a compatibility check: the
-// dataplane ignores it.
-const SUBSCRIPTION_FIELDS: &str = "Content-Length: 0\r\nRacer-Page-Credits: 64\r\nRacer-Byte-Credits: 1073741824\r\nRacer-Ordered: 1\r\n";
+/// Fields every simulated reader sends with its GET.
+// Keeps the removed Racer-Ordered and credit headers as a check that the
+// dataplane ignores unknown fields.
+const GET_FIELDS: &str = "Racer-Read-Ahead: 64\r\nRacer-Ordered: 1\r\nRacer-Page-Credits: 1\r\n";
 
 /// A fixed scenario's digest comes from the harness replay it ran, not its
 /// name, so the racer-dst double run compares real work.
@@ -813,8 +805,8 @@ impl Node {
             if worker.app.control.is_some() {
                 // This harness supplies accepted publications and keys directly.
                 // Keep listener-owner semantics without starting either live feed.
-                worker.app.control_task = Some(Box::pin(std::future::pending()));
-                worker.app.keyring_task = Some(Box::pin(std::future::pending()));
+                worker.app.tasks.control.task = Some(Box::pin(std::future::pending()));
+                worker.app.tasks.keyring.task = Some(Box::pin(std::future::pending()));
             }
             let _local = worker
                 .app
@@ -1030,12 +1022,13 @@ impl Harness {
             self.generation
         ));
         let worker_ids: Vec<_> = (0..worker_count).map(|i| WorkerId(i as u16)).collect();
-        let mut state = NodeState::new(worker_ids.clone(), 64, env.ctx.clone()).unwrap();
         // Retention belongs to the shared publication authority, not worker handles.
-        state.publications = Arc::new(crate::control::cell::PublicationCell::new(
-            crate::control::Snapshot::retention(config.limits.retained_snapshots.get()),
-        ));
-        let node = Arc::new(state);
+        let setup = super::NodeSetup {
+            retained_snapshots: config.limits.retained_snapshots.get(),
+            ..Default::default()
+        };
+        let node =
+            Arc::new(NodeState::build(worker_ids.clone(), 64, setup, env.ctx.clone()).unwrap());
         if self.native {
             node.native
                 .prepare(worker_ids.into_iter(), &config.limits)
@@ -1060,9 +1053,6 @@ impl Harness {
             .unwrap();
         app.keys
             .install_signing_identity(self.identity(&config, id))
-            .unwrap();
-        app.telemetry
-            .attach_io(runtime.reactor.clone(), runtime.admission.clone())
             .unwrap();
         // The harness supplies accepted control inputs; startup/recovery and every
         // datapath dependency remain the production application implementation.
@@ -1089,7 +1079,7 @@ impl Harness {
                 &config,
                 &node,
                 worker as u16,
-                workers[0].app.discovered_nics.clone(),
+                workers[0].app.rdma.discovered_nics.clone(),
             );
             let crypto = stepped_crypto(&node, engine);
             workers.push(LocalWorker {
@@ -1103,7 +1093,7 @@ impl Harness {
         if self.native {
             // Rails are node-wide: the owner's worker activates them for all.
             assert!(
-                !workers[0].app.actual_rails.is_empty()
+                !workers[0].app.rdma.actual_rails.is_empty()
                     && workers
                         .iter()
                         .all(|w| !w.app.links.as_ref().unwrap().active().is_empty()),
@@ -1175,7 +1165,7 @@ impl Harness {
         let listener_scope = scope(&env.ctx.clock, Duration::from_secs(365 * 24 * 3600)).unwrap();
         let peer_scope = listener_scope.clone();
         app.listener_scope = Some(listener_scope);
-        app.peer_task = Some(Box::pin(
+        app.tasks.peer = Some(Box::pin(
             async move { peers.listen(address, &peer_scope).await },
         ));
     }
@@ -1404,7 +1394,7 @@ impl Harness {
             );
             if self.nodes.iter().flat_map(|n| &n.workers).all(|n| {
                 n.app.store.writer.is_idle()
-                    && n.app.writer_task.is_none()
+                    && n.app.tasks.writer.is_none()
                     && n.app.clients.active_connections() == 0
                     && n.runtime.crypto.outstanding() == 0
                     && n.app.drivers.pending() == 0
@@ -1492,7 +1482,7 @@ impl Harness {
         } else {
             String::new()
         };
-        let request = format!("{} /v1/objects/{} HTTP/1.1\r\nHost: racer\r\n{}{pin}{range}Racer-Metadata: dst opaque metadata\r\nAuthorization: Bearer dst-fixture\r\nConnection: close\r\n\r\n", if head { "HEAD" } else { "POST" }, key(object), if head { "" } else { SUBSCRIPTION_FIELDS }).into_bytes();
+        let request = format!("{} /v1/objects/{} HTTP/1.1\r\nHost: racer\r\n{}{pin}{range}Racer-Metadata: dst opaque metadata\r\nAuthorization: Bearer dst-fixture\r\nConnection: close\r\n\r\n", if head { "HEAD" } else { "GET" }, key(object), if head { "" } else { GET_FIELDS }).into_bytes();
         let fd = self
             .sim
             .connect(SocketAddress::Unix(
@@ -1505,9 +1495,6 @@ impl Harness {
             Sha256::digest(&request)
         ));
         Client {
-            frame_cursor: None,
-            releases: Vec::new(),
-            released: 0,
             fd: Some(fd),
             request,
             sent: 0,
@@ -1659,38 +1646,20 @@ impl Harness {
             assert!(body.is_empty());
             assert!(!headers.contains_key("content-range"));
         } else {
-            assert_eq!(status, 200);
+            assert_eq!(status, 206);
             assert_eq!(headers["content-type"], "application/octet-stream");
-            assert_eq!(headers["racer-range-start"], client.first.to_string());
+            assert_eq!(
+                headers["content-range"],
+                format!("bytes {}-{}/{}", client.first, client.end - 1, client.size)
+            );
+            assert_eq!(length, client.end - client.first);
             assert!(body.len() <= length);
-            let mut cursor = 0;
-            let mut offset = client.first;
-            while cursor + 21 <= body.len() {
-                let kind = body[cursor];
-                let start =
-                    u64::from_be_bytes(body[cursor + 9..cursor + 17].try_into().unwrap()) as usize;
-                let count =
-                    u32::from_be_bytes(body[cursor + 17..cursor + 21].try_into().unwrap()) as usize;
-                cursor += 21;
-                if kind == 2 {
-                    assert_eq!(offset, client.end);
-                    assert_eq!(count, 0);
-                    break;
-                }
-                assert_eq!(kind, 1);
-                assert_eq!(start, offset);
-                let available = count.min(body.len() - cursor);
-                assert_eq!(
-                    &body[cursor..cursor + available],
-                    &expected[offset..offset + available],
-                    "oracle byte mismatch"
-                );
-                cursor += available;
-                offset += available;
-                if available != count {
-                    break;
-                }
-            }
+            let offset = client.first + body.len();
+            assert_eq!(
+                body,
+                &expected[client.first..offset],
+                "oracle byte mismatch"
+            );
             if body.len() != length {
                 if !faulted || !client.disconnected {
                     let mut diagnostics = String::new();
@@ -1723,9 +1692,6 @@ impl Harness {
 }
 
 struct Client {
-    frame_cursor: Option<usize>,
-    releases: Vec<u8>,
-    released: usize,
     fd: Option<Descriptor>,
     request: Vec<u8>,
     sent: usize,
@@ -1907,7 +1873,7 @@ pub(super) fn dst_refused_peer_connect_preserves_candidate_fallback() {
     }
 }
 
-pub(super) fn dst_shutdown_checkpoint_uses_async_io_and_releases_all_shards() {
+pub(super) fn dst_shutdown_checkpoint_writes_one_image_per_worker() {
     use crate::store::checkpoint::read_candidates;
     for case in [
         "empty",
@@ -1935,15 +1901,20 @@ pub(super) fn dst_shutdown_checkpoint_uses_async_io_and_releases_all_shards() {
             }
         }
         let node = &mut harness.nodes[0];
-        let state = node.workers[0].app.node.clone();
-        let before = read_candidates(&env, &node.config.slab_directory).unwrap();
+        let directory = |worker: u16| {
+            super::recovery::checkpoint_directory(&node.config.slab_directory, WorkerId(worker))
+        };
+        let directories: Vec<_> = (0..node.workers.len() as u16).map(directory).collect();
+        let before = read_candidates(&env, &directories[0]).unwrap();
         let sequence = before.first().map_or(0, |(_, image)| image.sequence);
         assert_eq!(sequence > 0, case == "periodic");
-        if case == "overflow" {
-            state.periodic_checkpoint.lock().unwrap().last_sequence = u64::MAX;
-        }
-        if case == "budget" {
-            node.workers[0].app.checkpoint_budget = 1;
+        for worker in &mut node.workers {
+            if case == "overflow" {
+                worker.app.checkpoint_slots.last_sequence = u64::MAX;
+            }
+            if case == "budget" {
+                worker.app.checkpoint_budget = 1;
+            }
         }
         if case == "populated-budget" {
             for worker in &mut node.workers {
@@ -1975,24 +1946,27 @@ pub(super) fn dst_shutdown_checkpoint_uses_async_io_and_releases_all_shards() {
         if case == "cancel" {
             deadline.cancel().unwrap();
         }
-        match case {
-            "write-error" => harness
-                .sim
-                .inject("write", Fault::Errno(libc::ENOSPC))
-                .unwrap(),
-            "rename-error" => harness
-                .sim
-                .inject("rename", Fault::Errno(libc::EIO))
-                .unwrap(),
-            "empty" | "periodic" | "cancel-write" => {
-                harness.sim.inject("write", Fault::Delay(32)).unwrap()
+        // Every worker writes its own image: inject one fault per worker.
+        let fault = match case {
+            "write-error" => Some(("write", Fault::Errno(libc::ENOSPC))),
+            "rename-error" => Some(("rename", Fault::Errno(libc::EIO))),
+            "empty" | "periodic" | "cancel-write" => Some(("write", Fault::Delay(32))),
+            _ => None,
+        };
+        if let Some((operation, fault)) = fault {
+            for _ in &node.workers {
+                harness.sim.inject(operation, fault.clone()).unwrap();
             }
-            _ => (),
         }
         harness.sim.take_trace();
-        let mut operations: Vec<_> = node
+        let reactors: Vec<_> = node
             .workers
             .iter()
+            .map(|worker| worker.runtime.reactor.clone())
+            .collect();
+        let mut operations: Vec<_> = node
+            .workers
+            .iter_mut()
             .map(|worker| Some(Box::pin(worker.app.checkpoint(&deadline))))
             .collect();
         let mut results = Vec::new();
@@ -2000,8 +1974,8 @@ pub(super) fn dst_shutdown_checkpoint_uses_async_io_and_releases_all_shards() {
         let waker = wake::waker();
         let mut cx = Context::from_waker(&waker);
         for turn in 0..256 {
-            for worker in &node.workers {
-                worker.runtime.reactor.poll_budgeted(64).unwrap();
+            for reactor in &reactors {
+                reactor.poll_budgeted(64).unwrap();
             }
             for operation in &mut operations {
                 if let Some(task) = operation
@@ -2016,12 +1990,6 @@ pub(super) fn dst_shutdown_checkpoint_uses_async_io_and_releases_all_shards() {
                     results.is_empty(),
                     "publication did not yield for delayed I/O"
                 );
-                for worker in &node.workers {
-                    assert!(matches!(
-                        futures::executor::block_on(worker.app.store.checkpoint.snapshot_shard()),
-                        Err(Error::Overloaded)
-                    ));
-                }
                 delayed = true;
                 if case == "cancel-write" {
                     deadline.cancel().unwrap();
@@ -2031,6 +1999,7 @@ pub(super) fn dst_shutdown_checkpoint_uses_async_io_and_releases_all_shards() {
                 break;
             }
         }
+        drop(operations);
         assert_eq!(results.len(), node.workers.len(), "{case}");
         let expected = match case {
             "write-error" => Err(Error::Os(libc::ENOSPC)),
@@ -2046,12 +2015,16 @@ pub(super) fn dst_shutdown_checkpoint_uses_async_io_and_releases_all_shards() {
             results.iter().all(|result| *result == expected),
             "{case}: {results:?}"
         );
-        let after = read_candidates(&env, &node.config.slab_directory).unwrap();
+        let after = read_candidates(&env, &directories[0]).unwrap();
         if expected.is_ok() {
             assert!(delayed);
             assert_eq!(after[0].1.sequence, sequence + 1);
-            assert_eq!(after[0].1.shards.len(), node.workers.len());
+            assert_eq!(after[0].1.shards.len(), 1);
             assert_eq!(after[0].0, before.first().map_or(0, |(slot, _)| slot ^ 1));
+            for (worker, directory) in directories.iter().enumerate() {
+                let images = read_candidates(&env, directory).unwrap();
+                assert_eq!(images[0].1.shards[0].worker, WorkerId(worker as u16));
+            }
             assert!(
                 harness
                     .sim
@@ -2072,10 +2045,8 @@ pub(super) fn dst_shutdown_checkpoint_uses_async_io_and_releases_all_shards() {
                 );
             }
         }
-        drop(operations);
         for worker in &node.workers {
             futures::executor::block_on(worker.app.store.checkpoint.snapshot_shard()).unwrap();
-            worker.app.store.checkpoint.finish_snapshot();
         }
         // The test directly exercised the final cut. Process-loss cleanup avoids
         // asking a failed shutdown cut to run again, while fencing all I/O owners.

@@ -1,5 +1,12 @@
 # Racer cache priority
 
+> **Status:** priority now applies to memory flow control only. Disk
+> eviction became a plain segment CLOCK over read heat, the pending write
+> queue became first in, first out, and disk admission no longer checks shares.
+> The disk, pending-write, and disk-admission sections below, the per-cache
+> disk share gauge, and `racer_retention_share_rejected_total` describe the
+> removed design.
+
 ## Summary
 
 `ClusterCache` gets an optional `spec.priority`. It is a relative weight that

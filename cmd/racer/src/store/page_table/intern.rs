@@ -1,17 +1,17 @@
-//! Caller-side identity interning for [`DiskIndex`](crate::disk_index::DiskIndex).
+//! Identity interning for the page table's [`Slots`].
 //!
 //! [`SlotInterner`] maps a page key to a [`PageSlot`] from a fixed arena sized
 //! once at startup, storing each key once. The caller releases a slot only
 //! when the index no longer stores, writes, or holds it.
 //!
 //! [`CacheTable`] maps a cache key to a generation-fenced
-//! [`CacheKey`](crate::disk_index::CacheKey). Removal can span turns: a removed
+//! [`CacheKey`]. Removal can span turns: a removed
 //! cache's [`CacheIdx`] stays allocated until
-//! [`DiskIndex::remove_cache`](crate::disk_index::DiskIndex::remove_cache)
+//! [`Slots::remove_cache`]
 //! reports it drained, so it is never reused while old entries remain.
 
-use crate::disk_index::{CacheIdx, CacheKey, DiskIndex, MAX_CACHES, PageSlot, Removed};
-use crate::{Error, Result};
+use super::slots::{CacheIdx, CacheKey, MAX_CACHES, PageSlot, Removed, Slots};
+use page_alloc::{Error, Result};
 use std::collections::HashMap;
 use std::hash::{BuildHasher, BuildHasherDefault, Hash, Hasher};
 
@@ -57,6 +57,7 @@ pub struct KeyedState([u64; 2]);
 
 impl KeyedState {
     /// A state keyed by `key`.
+    #[cfg(test)]
     pub fn new(key: [u64; 2]) -> Self {
         Self(key)
     }
@@ -123,6 +124,7 @@ pub struct SlotInterner<K, S = FixedState> {
 
 impl<K: Hash + Eq + Clone, S: BuildHasher + Default> SlotInterner<K, S> {
     /// An empty arena of `capacity` slots (fixed for its lifetime).
+    #[cfg(test)]
     pub fn new(capacity: u32) -> Self {
         Self::with_hasher(capacity, S::default())
     }
@@ -144,16 +146,19 @@ impl<K: Hash + Eq + Clone, S: BuildHasher> SlotInterner<K, S> {
     }
 
     /// Slot count fixed at construction.
+    #[cfg(test)]
     pub fn capacity(&self) -> u32 {
         self.keys.len() as u32
     }
 
     /// Interned keys.
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.len
     }
 
     /// Whether no key is interned.
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
@@ -220,7 +225,7 @@ impl<K: Hash + Eq + Clone, S: BuildHasher> SlotInterner<K, S> {
     }
 
     /// Release `slot` if `index` no longer references it. Returns the key when released.
-    pub fn release_unused(&mut self, index: &DiskIndex, slot: PageSlot) -> Option<K> {
+    pub fn release_unused(&mut self, index: &Slots, slot: PageSlot) -> Option<K> {
         if index.references(slot) {
             return None;
         }
@@ -257,14 +262,9 @@ impl<K: Hash + Eq + Clone> CacheTable<K> {
         self.live.get(cache).copied()
     }
 
-    /// Live caches.
-    pub fn len(&self) -> usize {
-        self.live.len()
-    }
-
-    /// Whether no cache is live.
-    pub fn is_empty(&self) -> bool {
-        self.live.is_empty()
+    /// Every live cache and its key.
+    pub fn iter(&self) -> impl Iterator<Item = (&K, CacheKey)> + '_ {
+        self.live.iter().map(|(cache, key)| (cache, *key))
     }
 
     /// Caches removed but not yet drained.
@@ -274,7 +274,7 @@ impl<K: Hash + Eq + Clone> CacheTable<K> {
 
     /// The live key of `cache`, adding it if needed. `Busy` once
     /// [`MAX_CACHES`] indices are live or draining.
-    pub fn add(&mut self, index: &mut DiskIndex, cache: &K) -> Result<CacheKey> {
+    pub fn add(&mut self, index: &mut Slots, cache: &K) -> Result<CacheKey> {
         if let Some(key) = self.get(cache) {
             return Ok(key);
         }
@@ -311,7 +311,7 @@ impl<K: Hash + Eq + Clone> CacheTable<K> {
     /// freed only once the index reports it gone. Returns entries removed.
     pub fn drain(
         &mut self,
-        index: &mut DiskIndex,
+        index: &mut Slots,
         mut budget: usize,
         mut removed: impl FnMut(PageSlot, Removed),
     ) -> usize {
@@ -345,7 +345,7 @@ impl<K: Hash + Eq + Clone> CacheTable<K> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Alignment, Segments};
+    use page_alloc::{Alignment, Segments};
 
     fn segments() -> Segments {
         let segments = Segments::new(4096);
@@ -437,7 +437,7 @@ mod tests {
     #[test]
     fn referenced_slots_are_not_released() {
         let segments = segments();
-        let mut index = DiskIndex::new(4, 4, 4).unwrap();
+        let mut index = Slots::new(4, 4, 4).unwrap();
         let mut caches = CacheTable::<&str>::default();
         let cache = caches.add(&mut index, &"c").unwrap();
         let mut slots = SlotInterner::<u64>::new(4);
@@ -455,7 +455,7 @@ mod tests {
     #[test]
     fn removed_cache_index_is_not_reused_until_drained_across_turns() {
         let segments = segments();
-        let mut index = DiskIndex::new(8, 8, 4).unwrap();
+        let mut index = Slots::new(8, 8, 4).unwrap();
         let mut caches = CacheTable::<&str>::default();
         let old = caches.add(&mut index, &"old").unwrap();
         for slot in 0..3 {
@@ -481,7 +481,7 @@ mod tests {
 
     #[test]
     fn cache_table_is_bounded() {
-        let mut index = DiskIndex::new(1, 1, 1).unwrap();
+        let mut index = Slots::new(1, 1, 1).unwrap();
         let mut caches = CacheTable::<usize>::default();
         for cache in 0..MAX_CACHES {
             caches.add(&mut index, &cache).unwrap();

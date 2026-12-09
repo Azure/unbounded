@@ -51,8 +51,8 @@ use racer::security::PageCryptoEngine;
 
 use racer::store::StoreReader;
 use racer::store::StoreWriter;
-use racer::store::catalog::Index;
-use racer::store::catalog::SegmentClock;
+use racer::store::page_table::PageTable;
+use racer::store::page_table::SegmentClock;
 use racer::topology::LinkHealth;
 
 use racer::topology::Paths;
@@ -106,10 +106,6 @@ use racer as dataplane;
 mod fixture_io;
 use fixture_io::fields;
 use fixture_io::read_head;
-
-#[path = "support/subscription.rs"]
-mod subscription;
-use subscription::Frame;
 
 fn scope() -> RequestScope {
     static NEXT: AtomicUsize = AtomicUsize::new(1);
@@ -439,8 +435,6 @@ struct Rig {
     responses: Rc<Responses>,
     writer_task: RefCell<Option<Operation<'static, ()>>>,
     adapter: Adapter,
-    /// Page size this rig's publication announces and its readers enforce.
-    page_size: PageSize,
     _scratch: Scratch,
 }
 struct RigWorker {
@@ -457,7 +451,7 @@ impl Rig {
     fn with_dirty_pages(length: u64, zero_ttl: bool, pages: usize, dirty_pages: usize) -> Self {
         Self::assemble(length, zero_ttl, pages, dirty_pages, None)
     }
-    /// Build a rig whose publication announces `page_size`.
+    /// Build a rig whose snapshots use `page_size`.
     fn with_page_size(
         length: u64,
         zero_ttl: bool,
@@ -562,12 +556,15 @@ impl Rig {
             buffers.clone(),
             availability,
         );
-        let snapshots = Rc::new(PublicationTarget::new(
-            ClusterId(CLUSTER.into()),
-            published.clone(),
-            reactor.ctx().clock.clone(),
-        ));
-        let document = Arc::new(fixture_publication(page_size));
+        let snapshots = Rc::new(
+            PublicationTarget::new(
+                ClusterId(CLUSTER.into()),
+                published.clone(),
+                reactor.ctx().clock.clone(),
+            )
+            .with_page_size(page_size),
+        );
+        let document = Arc::new(fixture_publication());
         let snapshot = snapshots.projection(document.clone()).unwrap()().unwrap();
         snapshots.install_publication(&document, &snapshot).unwrap();
         let network = Rc::new(
@@ -708,7 +705,6 @@ impl Rig {
             responses,
             writer_task: RefCell::new(None),
             adapter,
-            page_size,
             _scratch: scratch,
         }
     }
@@ -771,9 +767,10 @@ impl Rig {
                 } else {
                     drop(
                         self.responses
-                            .send_subscription_unobserved(
+                            .send_get_unobserved(
                                 received.connection,
                                 response,
+                                kind.range().is_some(),
                                 scope,
                                 TIMEOUT,
                             )
@@ -813,11 +810,10 @@ impl Rig {
     }
     fn subscribe_key(&self, key: u8, fields: &str) -> Reply {
         let (local, mut remote) = UnixStream::pair().unwrap();
-        let page = self.page_size.get();
-        let request = subscription_request_for(key, fields, self.page_size);
+        let request = subscription_request_for(key, fields);
         let reader = thread::spawn(move || {
             remote.write_all(request.as_bytes()).unwrap();
-            receive_subscription(remote, page)
+            receive_subscription(remote)
         });
         let result = self.drive(self.serve(local, &scope()));
         let reply = reader.join();
@@ -827,11 +823,10 @@ impl Rig {
     /// Drive one normal client read, returning the reply once the server closes.
     async fn subscribe_with(&self, key: u8, fields: &str, scope: &RequestScope) -> Result<Reply> {
         let (local, mut remote) = UnixStream::pair().unwrap();
-        let page = self.page_size.get();
-        let request = subscription_request_for(key, fields, self.page_size);
+        let request = subscription_request_for(key, fields);
         let reader = thread::spawn(move || {
             remote.write_all(request.as_bytes()).unwrap();
-            receive_subscription(remote, page)
+            receive_subscription(remote)
         });
         let result = self.serve(local, scope).await;
         let reply = reader.join().unwrap();
@@ -846,7 +841,7 @@ impl Rig {
         scope: &RequestScope,
     ) -> Result<()> {
         let (local, mut remote) = UnixStream::pair().unwrap();
-        let request = subscription_request_for(key, fields, self.page_size);
+        let request = subscription_request_for(key, fields);
         let reader = thread::spawn(move || {
             if remote.write_all(request.as_bytes()).is_err() {
                 return;
@@ -885,8 +880,8 @@ fn open_fixture_storage(
     admission: &Rc<racer::admission::Quotas>,
     buffers: BufferPool,
     availability: Rc<racer::control::Availability>,
-) -> (Rc<Index>, Rc<StoreReader>, Rc<StoreWriter>) {
-    let index = Rc::new(Index::new(
+) -> (Rc<PageTable>, Rc<StoreReader>, Rc<StoreWriter>) {
+    let index = Rc::new(PageTable::new(
         worker,
         entries,
         availability.clone(),
@@ -906,7 +901,7 @@ fn open_fixture_storage(
         slabs.clone(),
         admission.clone(),
         reactor.clone(),
-        buffers,
+        buffers.clone(),
     ));
     let writer = Rc::new(StoreWriter::new(
         index.clone(),
@@ -914,6 +909,7 @@ fn open_fixture_storage(
         slabs,
         admission.clone(),
         reactor.clone(),
+        buffers,
         availability,
     ));
     writer
@@ -923,7 +919,7 @@ fn open_fixture_storage(
     (index, disk, writer)
 }
 
-fn fixture_publication(page_size: PageSize) -> Publication {
+fn fixture_publication() -> Publication {
     let (client_socket, origin_socket) = canonical_socket_paths("production-fixture").unwrap();
     Publication {
         pools: Vec::new(),
@@ -947,7 +943,6 @@ fn fixture_publication(page_size: PageSize) -> Publication {
             mode: racer_wire::control::CacheMode::Cached,
             origin: None,
         }],
-        page_size,
     }
     .with_default_pool()
 }
@@ -1030,27 +1025,25 @@ fn request(method: &str, fields: &str) -> String {
     request_for(0xab, method, fields)
 }
 
-fn subscription_request_for(key: u8, fields: &str, page_size: PageSize) -> String {
-    // One page of credit at the published page size.
-    let credits = page_size.get();
+fn subscription_request_for(key: u8, fields: &str) -> String {
     format!(
-        "POST /v1/objects/{} HTTP/1.1\r\nHost: racer\r\nContent-Length: 0\r\nAuthorization: fixture-credential\r\nRacer-Metadata: fixture-metadata\r\nRacer-Page-Credits: 1\r\nRacer-Byte-Credits: {credits}\r\n{fields}\r\n",
+        "GET /v1/objects/{} HTTP/1.1\r\nHost: racer\r\nAuthorization: fixture-credential\r\nRacer-Metadata: fixture-metadata\r\nRacer-Read-Ahead: 1\r\n{fields}\r\n",
         object_path(key)
     )
 }
 
-fn subscription_request(fields: &str, page_size: PageSize) -> String {
-    subscription_request_for(0xab, fields, page_size)
+fn subscription_request(fields: &str) -> String {
+    subscription_request_for(0xab, fields)
 }
 
-/// Collect a subscription using one-page credits, returning at completion without waiting for EOF.
-fn receive_subscription(mut stream: UnixStream, page: u64) -> Reply {
+/// Collect a GET body of exactly Content-Length bytes, then require EOF.
+fn receive_subscription(mut stream: UnixStream) -> Reply {
     stream.set_read_timeout(Some(TIMEOUT)).unwrap();
     stream.set_write_timeout(Some(TIMEOUT)).unwrap();
-    let head = read_head(&mut stream).expect("subscription response head");
+    let head = read_head(&mut stream).expect("GET response head");
     let fields = fields(&head);
     let status = head.split_whitespace().nth(1).unwrap().parse().unwrap();
-    if status != 200 {
+    if !matches!(status, 200 | 206) {
         assert_eq!(fields["content-length"], "0");
         return Reply {
             status,
@@ -1059,47 +1052,14 @@ fn receive_subscription(mut stream: UnixStream, page: u64) -> Reply {
         };
     }
     assert_eq!(fields["connection"], "close");
-    let start: u64 = fields["racer-range-start"].parse().unwrap();
-    let end: u64 = fields["racer-range-end"].parse().unwrap();
-    let total: u64 = fields["racer-object-length"].parse().unwrap();
-    assert!(start <= end && end <= total);
-    let mut body = Vec::new();
-    let mut pages = 0;
-    loop {
-        let frame = Frame::read(&mut stream).expect("complete subscription frame");
-        let Frame {
-            number,
-            offset,
-            length,
-            ..
-        } = frame;
-        match frame.kind {
-            1 => {
-                assert_eq!(offset, start + body.len() as u64);
-                assert!(offset < end);
-                assert_eq!(number, offset / page);
-                assert_eq!(u64::from(length), (end - offset).min(page - offset % page));
-                assert!(length > 0);
-                let previous = body.len();
-                body.resize(previous + length as usize, 0);
-                stream
-                    .read_exact(&mut body[previous..])
-                    .expect("complete page payload");
-                pages += 1;
-                frame.release_before(&mut stream, end).unwrap();
-            }
-            2 => {
-                assert_eq!(frame, Frame::completion(pages, end - start));
-                assert_eq!(body.len() as u64, end - start);
-                assert_eq!(
-                    fields["content-length"].parse::<u64>().unwrap(),
-                    (pages + 1) * 21 + end - start
-                );
-                break;
-            }
-            kind => panic!("unexpected subscription frame {kind}"),
-        }
-    }
+    let length: usize = fields["content-length"].parse().unwrap();
+    let mut body = vec![0; length];
+    stream.read_exact(&mut body).expect("complete GET body");
+    assert_eq!(
+        stream.read(&mut [0; 1]).unwrap(),
+        0,
+        "bytes past Content-Length"
+    );
     Reply {
         status,
         fields,
@@ -1108,11 +1068,17 @@ fn receive_subscription(mut stream: UnixStream, page: u64) -> Reply {
 }
 
 fn check_subscription(reply: &Reply, version: u8, start: u64, end: u64, total: u64) {
-    assert_eq!(reply.status, 200);
     assert_eq!(reply.fields["etag"], format!("\"v{version}\""));
-    assert_eq!(reply.fields["racer-range-start"], start.to_string());
-    assert_eq!(reply.fields["racer-range-end"], end.to_string());
-    assert_eq!(reply.fields["racer-object-length"], total.to_string());
+    if reply.status == 206 {
+        assert_eq!(
+            reply.fields["content-range"],
+            format!("bytes {start}-{}/{total}", end - 1)
+        );
+    } else {
+        assert_eq!(reply.status, 200);
+        assert_eq!((start, end), (0, total));
+    }
+    assert_eq!(reply.fields["content-length"], (end - start).to_string());
     assert_eq!(reply.body.len() as u64, end - start);
     for (offset, value) in reply.body.iter().enumerate() {
         assert_eq!(
@@ -1338,10 +1304,7 @@ fn zero_ttl_reads_reclaim_idle_versions_and_new_objects_beyond_byte_budget() {
         }
         rig.memory.evict_idle(usize::MAX).unwrap();
         assert_eq!(rig.admission.used(ResourceClass::Plaintext), 0);
-        assert_eq!(
-            rig.admission.used(ResourceClass::Ciphertext),
-            rig.writer.retained_staging_bytes()
-        );
+        assert_eq!(rig.admission.used(ResourceClass::Ciphertext), 0);
     }
 }
 
@@ -1454,39 +1417,7 @@ fn active_reader_and_inflight_admission_survive_until_cancellation() {
     drop((held, held_plaintext));
     rig.memory.evict_idle(usize::MAX).unwrap();
     assert_eq!(rig.admission.used(ResourceClass::Plaintext), 0);
-    assert_eq!(
-        rig.admission.used(ResourceClass::Ciphertext),
-        rig.writer.retained_staging_bytes()
-    );
-}
-
-#[test]
-fn idle_staging_is_sized_by_demand_and_released_when_constrained() {
-    let rig = Rig::new(113, true, 1);
-    check(&rig.subscribe_key(0xab, ""), 1, 0, 113, 113);
-    rig.flush();
-    let retained = rig.writer.retained_staging_bytes();
-    assert!(retained > 0, "writeback must leave idle staging");
-    let stats = rig.writer.staging_pool_stats();
-    assert_eq!(stats.bytes, retained);
-    assert_eq!(stats.in_use, 0);
-    let start = std::time::Instant::now();
-    assert_eq!(rig.writer.maintain_staging(start), 0);
-    let charged = rig.admission.used(ResourceClass::Ciphertext);
-    rig.writer
-        .set_staging_pressure(page_alloc::Pressure::Critical);
-    assert_eq!(rig.writer.maintain_staging(start), retained);
-    assert_eq!(rig.writer.retained_staging_bytes(), 0);
-    assert_eq!(
-        rig.admission.used(ResourceClass::Ciphertext),
-        charged - retained
-    );
-    let stats = rig.writer.staging_pool_stats();
-    assert!(stats.constrained);
-    assert!(stats.trimmed >= 1);
-    rig.writer
-        .set_staging_pressure(page_alloc::Pressure::Normal);
-    assert!(!rig.writer.staging_pool_stats().constrained);
+    assert_eq!(rig.admission.used(ResourceClass::Ciphertext), 0);
 }
 
 #[test]
@@ -1496,8 +1427,7 @@ fn failed_and_empty_reads_release_reclaimed_plaintext_reservations() {
     rig.flush();
     // Plaintext admission never needs to evict the cached ciphertext, which
     // keeps its own charge.
-    let cached =
-        rig.admission.used(ResourceClass::Ciphertext) - rig.writer.retained_staging_bytes();
+    let cached = rig.admission.used(ResourceClass::Ciphertext);
     assert!(rig.memory.ciphertext(&page(0xab, 1)).unwrap().is_some());
     rig.adapter.offline();
     for _ in 0..3 {
@@ -1511,10 +1441,7 @@ fn failed_and_empty_reads_release_reclaimed_plaintext_reservations() {
             "failure must reach origin"
         );
         assert_eq!(rig.admission.used(ResourceClass::Plaintext), 0);
-        assert_eq!(
-            rig.admission.used(ResourceClass::Ciphertext),
-            rig.writer.retained_staging_bytes() + cached
-        );
+        assert_eq!(rig.admission.used(ResourceClass::Ciphertext), cached);
         assert_eq!(rig.admission.used(ResourceClass::DirtyCiphertext), 0);
     }
     thread::sleep(Duration::from_secs(1));
@@ -1528,10 +1455,7 @@ fn failed_and_empty_reads_release_reclaimed_plaintext_reservations() {
     assert_eq!(empty.status, 200);
     assert!(empty.body.is_empty());
     assert_eq!(rig.admission.used(ResourceClass::Plaintext), 0);
-    assert_eq!(
-        rig.admission.used(ResourceClass::Ciphertext),
-        rig.writer.retained_staging_bytes() + cached
-    );
+    assert_eq!(rig.admission.used(ResourceClass::Ciphertext), cached);
     rig.adapter.state.lock().unwrap().length = 113;
     // Use another version because an immutable version's length cannot change.
     rig.adapter.state.lock().unwrap().version = 3;
@@ -2017,7 +1941,7 @@ fn cancel_backpressured_reader_preserves_fast_reader_and_releases_leases() {
     let baseline_connections = rig.admission.used(ResourceClass::Connection);
     let (slow_local, mut slow_remote) = UnixStream::pair().unwrap();
     let (fast_local, mut fast_remote) = UnixStream::pair().unwrap();
-    let wire = subscription_request("If-Match: \"v1\"\r\nRange: bytes=0-\r\n", PageSize::DEFAULT);
+    let wire = subscription_request("If-Match: \"v1\"\r\nRange: bytes=0-\r\n");
     slow_remote.write_all(wire.as_bytes()).unwrap();
     fast_remote.write_all(wire.as_bytes()).unwrap();
     let slow_head = Arc::new(AtomicBool::new(false));
@@ -2025,7 +1949,7 @@ fn cancel_backpressured_reader_preserves_fast_reader_and_releases_leases() {
     let slow_reader = thread::spawn(move || {
         slow_remote.set_read_timeout(Some(TIMEOUT)).unwrap();
         let head = read_head(&mut slow_remote).unwrap();
-        assert_eq!(head.split_whitespace().nth(1), Some("200"));
+        assert_eq!(head.split_whitespace().nth(1), Some("206"));
         saw_head.store(true, Ordering::Release);
         // Retain the socket without draining its body until cancellation finishes.
         slow_remote
@@ -2033,7 +1957,7 @@ fn cancel_backpressured_reader_preserves_fast_reader_and_releases_leases() {
     let fast_done = Arc::new(AtomicBool::new(false));
     let done = fast_done.clone();
     let fast_reader = thread::spawn(move || {
-        let reply = receive_subscription(fast_remote, P);
+        let reply = receive_subscription(fast_remote);
         done.store(true, Ordering::Release);
         reply
     });

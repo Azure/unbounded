@@ -370,10 +370,11 @@ func (h *harness) installRacer() {
 	// automatic RDMA reserves an owner thread, so RDMA is disabled here.
 	h.waitExists("configmap", "racer-settings", 5*time.Minute)
 	h.kubectl("-n", operatorNamespace, "patch", "configmap", "racer-settings", "--type=merge",
-		"-p", `{"data":{"RACER_MAX_THREADS":"5","RACER_ENABLE_RDMA":"false"}}`)
+		"-p", `{"data":{"RACER_MAX_THREADS":"6","RACER_ENABLE_RDMA":"false"}}`)
 
-	// The embedded control plane, job thread, and Azure token refresher each
-	// need a dedicated thread, so 5 is the floor without RDMA.
+	// The embedded control plane, job thread, Azure token refresher, and
+	// diagnostics thread each need a dedicated thread, so 6 is the floor
+	// without RDMA.
 	h.rollout("daemonset", "racer", 10*time.Minute)
 	h.waitFor("racer-primary lease held by a live seat", 5*time.Minute, func() (bool, string) {
 		v := h.controlView()

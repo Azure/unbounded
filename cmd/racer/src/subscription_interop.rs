@@ -98,7 +98,7 @@ impl origin::Origin for GeneratedOrigin {
             scope.check()?;
             authority.validate(&context.object, page.number)?;
             let metadata = metadata(context);
-            // The fixture publishes the default page size; cut at it explicitly.
+            // Nodes use the fixed page size; cut at it explicitly.
             let size = racer_wire::object::PageSize::DEFAULT;
             let length = metadata.immutable().page_length_in(page, size)? as usize;
             let mut plaintext = self.0.plaintext(reservation, length)?;
@@ -179,7 +179,7 @@ impl SubscriptionFixture {
         use security::PageCryptoEngine;
         use store::StoreReader;
         use store::StoreWriter;
-        use store::catalog::Index;
+        use store::page_table::PageTable;
 
         let mut limits = interop_limits();
         // Independent of the 512 MiB logical object: at most four plaintext pages.
@@ -226,7 +226,6 @@ impl SubscriptionFixture {
                 }],
                 caches: vec![cache.clone()],
                 pools: racer_wire::control::default_pools(std::slice::from_ref(&cache)),
-                page_size: racer_wire::object::PageSize::DEFAULT,
             })
             .unwrap();
         let directory = std::rc::Rc::new(
@@ -238,7 +237,7 @@ impl SubscriptionFixture {
             )
             .unwrap(),
         );
-        let index = Rc::new(Index::new(
+        let index = Rc::new(PageTable::new(
             WorkerId(0),
             16,
             availability.clone(),
@@ -258,10 +257,11 @@ impl SubscriptionFixture {
             slabs.clone(),
             admission.clone(),
             reactor.clone(),
+            buffers.clone(),
             availability.clone(),
         ));
         // Building the eviction clock binds hold accounting to the segments.
-        let _ = crate::store::catalog::SegmentClock::new(index.clone(), segments.clone(), 1);
+        let _ = crate::store::page_table::SegmentClock::new(index.clone(), segments.clone(), 1);
         let disk = Rc::new(StoreReader::new(
             index.clone(),
             segments,

@@ -1,19 +1,14 @@
 use super::*;
 use crate::http::Codec;
-use crate::http::HttpIo;
 use crate::model::ExpiresAt;
 use crate::model::ObjectMetadata;
 use crate::model::PageEnvelope;
 use crate::runtime::Reactor;
 use crate::topology::Member;
 use crate::topology::Membership;
-use peer_wire as connection;
 use racer_crypto::{TAG_LEN, seal};
 use racer_wire::control::CacheId;
 use std::net::TcpListener;
-use std::net::TcpStream;
-use std::task::Context;
-use std::task::Poll;
 fn seal_fixture(nonce: &[u8; 24], plaintext: &[u8]) -> Vec<u8> {
     let mut output = vec![0; plaintext.len() + TAG_LEN];
     seal(
@@ -38,47 +33,8 @@ impl server::LocalPageService for Never {
         Box::pin(async { panic!("relay must not acquire or decrypt") })
     }
 }
-fn drive<T>(
-    reactors: &[Rc<Reactor>],
-    work: impl std::future::Future<Output = T>,
-    inspect: impl Fn(),
-) -> T {
-    let mut work = std::pin::pin!(work);
-    // A hang detector, not a throughput bound: it trips only after reactors
-    // make no progress for the whole window, so a starved host cannot fail it.
-    let mut deadline = Instant::now() + Duration::from_secs(25);
-    loop {
-        if let Poll::Ready(result) = work
-            .as_mut()
-            .poll(&mut Context::from_waker(futures::task::noop_waker_ref()))
-        {
-            return result;
-        }
-        inspect();
-        assert!(Instant::now() < deadline, "relay watchdog");
-        let mut progress = 0;
-        for r in reactors {
-            progress += r.poll_budgeted(128).unwrap();
-        }
-        if progress == 0 {
-            std::thread::yield_now();
-        } else {
-            deadline = Instant::now() + Duration::from_secs(25);
-        }
-    }
-}
-
 struct ServerFixture {
-    signers: Vec<Rc<Signatures>>,
-    admissions: Vec<Rc<flow_control::Quotas<AdmissionPolicy>>>,
-    reactors: Vec<Rc<Reactor>>,
-    ios: Vec<Rc<HttpIo>>,
-    _listener: TcpListener,
-    requester_socket: TcpStream,
-    relay_socket: TcpStream,
     server: server::PeerServer,
-    scope: RequestScope,
-    body: Vec<u8>,
     metadata: ObjectMetadata,
     page: crate::memory::CiphertextPage,
 }
@@ -116,147 +72,6 @@ fn page_bodies_count_toward_the_hot_page_shed_on_every_transport() {
     assert_eq!(f.server.streaming(&id), (0, 0));
 }
 
-#[test]
-fn send_tag_http_success_failure_drop_do_not_wait_for_crypto() {
-    use crate::security::CryptoClient;
-    use crate::security::PageCrypto;
-    use crate::security::pair;
-    use crate::telemetry::Pair;
-    use crate::telemetry::Samples;
-    let env = racer_io::Env::host();
-    for mode in ["success", "failure", "drop"] {
-        let f = ServerFixture::new(&env);
-        let (_, ids) = identities(&env);
-        let (io, _engine) = pair(
-            crate::model::WorkerId(0),
-            1,
-            std::num::NonZeroUsize::new(1).unwrap(),
-        );
-        let crypto = Rc::new(PageCrypto::new(
-            ids[1].0.clone(),
-            Rc::new(CryptoClient::new(io)),
-            crate::memory::fixture_buffer_pool(),
-        ));
-        let samples = Samples::default();
-        let server = f.server.with_send_tag(
-            Some(Pair {
-                sender: NodeId(B.into()),
-                receiver: NodeId(A.into()),
-            }),
-            samples.clone(),
-            crypto,
-        );
-        let client_conn =
-            crate::http::from_accepted(f.requester_socket.into(), &f.admissions[0]).unwrap();
-        let server_conn =
-            crate::http::from_accepted(f.relay_socket.into(), &f.admissions[1]).unwrap();
-        let (client_conn, mut server_conn) = drive(
-            &f.reactors,
-            async {
-                futures::try_join!(
-                    connection::connect(
-                        &f.ios[0],
-                        client_conn,
-                        f.signers[0].clone(),
-                        f.signers[1].node(),
-                        &f.scope
-                    ),
-                    connection::accept(&f.ios[1], server_conn, f.signers[1].clone(), &f.scope)
-                )
-            },
-            || {},
-        )
-        .unwrap();
-        // This test invokes the response sender directly after the handshake,
-        // bypassing receive_head's completed bodyless-request framing.
-        server_conn.set_framing(Some(0), server_conn.send_remaining(), false);
-        let a = Forwarding::new(f.signers[0].clone());
-        let b = Forwarding::new(f.signers[1].clone());
-        let mut local = request(&env, &f.admissions[0], 9);
-        local.route.destination = NodeId(B.into());
-        local.operation = protocol::Operation::Page {
-            page: f.page.envelope().page.clone(),
-            mode: protocol::FetchMode::CopyOnly,
-        };
-        let (signed, _) = a.authenticate_request(local).unwrap();
-        let admitted = b.verify_request(signed).unwrap();
-        let mut page = f.page.clone();
-        page.provenance = Some(crate::telemetry::PeerProvenance {
-            request: f.scope.request,
-            attempt: crate::model::AttemptId([9; 16]),
-            supplier: C.as_bytes().try_into().unwrap(),
-            remote: C.as_bytes().try_into().unwrap(),
-        });
-        let response = b
-            .authenticate_response(
-                admitted.binding(),
-                PeerResponse::Page {
-                    metadata: f.metadata.clone(),
-                    ciphertext: page,
-                },
-            )
-            .unwrap();
-        if mode == "failure" {
-            f.scope.cancel().unwrap();
-            assert!(
-                drive(
-                    &f.reactors,
-                    server.send_http_response(server_conn, &response, &f.scope),
-                    || {}
-                )
-                .is_err()
-            );
-            drop(client_conn);
-        } else if mode == "drop" {
-            let mut send = Box::pin(server.send_http_response(server_conn, &response, &f.scope));
-            assert!(
-                send.as_mut()
-                    .poll(&mut Context::from_waker(futures::task::noop_waker_ref()))
-                    .is_pending()
-            );
-            drop(send);
-            drop(client_conn);
-        } else {
-            let receive = async {
-                let received = f.ios[0].receive_head(client_conn, &f.scope).await?;
-                let mut conn = received.connection;
-                let mut count = 0;
-                while count < f.body.len() {
-                    let done = f.ios[0]
-                        .read_body(conn, f.ios[0].buffer(65536)?, &f.scope)
-                        .await?;
-                    count += done.bytes;
-                    conn = done.lease;
-                }
-                Ok::<_, Error>(conn)
-            };
-            drive(
-                &f.reactors,
-                async {
-                    futures::try_join!(
-                        server.send_http_response(server_conn, &response, &f.scope),
-                        receive
-                    )
-                },
-                || {},
-            )
-            .unwrap();
-        }
-        // Deliberately never drive crypto or the diagnostic queue during send.
-        let mut text = String::new();
-        samples.write(&mut text).unwrap();
-        assert!(
-            text.contains(match mode {
-                "success" => "send=completed",
-                "failure" => "send=failed",
-                _ => "send=abandoned",
-            }),
-            "{text}"
-        );
-        assert!(text.contains("status=pending"));
-    }
-}
-
 impl ServerFixture {
     fn new(env: &racer_io::Env) -> Self {
         Self::with_pool_limit(env, 1)
@@ -289,9 +104,6 @@ impl ServerFixture {
             .collect();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let dst_address = listener.local_addr().unwrap();
-        let ingress = TcpListener::bind("127.0.0.1:0").unwrap();
-        let requester_socket = TcpStream::connect(ingress.local_addr().unwrap()).unwrap();
-        let (relay_socket, _) = ingress.accept().unwrap();
         let membership = Arc::new(
             Membership::validate(
                 MembershipVersion(1),
@@ -345,12 +157,6 @@ impl ServerFixture {
             signers[1].clone(),
         )
         .with_transfers(transfers);
-        let scope = RequestScope::with_clock(
-            RequestId([1; 16]),
-            env.ctx.now() + Duration::from_secs(25),
-            env.ctx.clock.clone(),
-        )
-        .unwrap();
         let plaintext: Vec<_> = (0..crate::model::PAGE_BYTES as usize)
             .map(|i| (i % 251) as u8)
             .collect();
@@ -396,16 +202,7 @@ impl ServerFixture {
             )
             .unwrap();
         Self {
-            signers,
-            admissions,
-            reactors,
-            ios,
-            _listener: listener,
-            requester_socket,
-            relay_socket,
             server,
-            scope,
-            body,
             metadata,
             page,
         }

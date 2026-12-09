@@ -13,8 +13,9 @@ use crate::model::PAGE_BYTES;
 use crate::model::PageEnvelope;
 use crate::model::PageId;
 use crate::model::VersionMetadata;
-use crate::runtime::HashMap;
-use crate::runtime::HashSet;
+use crate::runtime::FixedHash;
+use indexmap::IndexMap;
+use indexmap::IndexSet;
 use racer_wire::control::CacheId;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -456,15 +457,6 @@ impl CiphertextBytes {
     }
 }
 
-/// A buffer pool over fresh default-limit admission, for fixtures whose
-/// crypto never encrypts against another admission.
-#[cfg(test)]
-pub(crate) fn fixture_buffer_pool() -> BufferPool {
-    BufferPool::new(Rc::new(flow_control::Quotas::new(
-        crate::admission::AdmissionPolicy::new(crate::test_support::cluster::config(false).limits),
-    )))
-}
-
 /// Fixture AEAD output of `charge.amount()` bytes in unpooled aligned
 /// storage. The charge is topped up from `admission` to the buffer capacity.
 #[cfg(test)]
@@ -587,6 +579,16 @@ impl BufferPool {
             return Err(Error::InvalidConfiguration);
         }
         Ok(self.disk.borrow_mut().take(length, reservation, false)?)
+    }
+    /// Check out pooled disk write staging of exactly `length` bytes. The
+    /// charge must cover [`Self::disk_capacity`]; contents are unspecified
+    /// until the writer fills them.
+    pub(crate) fn staging<C: page_alloc::Charge>(
+        &self,
+        length: usize,
+        charge: C,
+    ) -> Result<page_alloc::buf::Buf<C>> {
+        Ok(self.disk.borrow_mut().take(length, charge, false)?)
     }
     /// Capacity a pooled disk read of `length` bytes is charged for.
     pub(crate) fn disk_capacity(&self, length: usize) -> Result<usize> {
@@ -1394,7 +1396,7 @@ impl racer_core::cache::Grouping<PageId> for ByCache {
 #[derive(Default)]
 struct Entries {
     lru: racer_core::cache::TickLru<PageId, CachedPage, std::hash::RandomState, ByCache>,
-    versions: HashMap<ObjectVersion, HashSet<PageId>>,
+    versions: IndexMap<ObjectVersion, IndexSet<PageId, FixedHash>, FixedHash>,
 }
 impl std::ops::Deref for Entries {
     type Target = racer_core::cache::TickLru<PageId, CachedPage, std::hash::RandomState, ByCache>;
@@ -1416,9 +1418,9 @@ impl Entries {
     /// Drop `id` from its version's page set after the LRU removed it.
     fn forget_version(&mut self, id: &PageId) {
         if let Some(pages) = self.versions.get_mut(&id.version) {
-            pages.remove(id);
+            pages.shift_remove(id);
             if pages.is_empty() {
-                self.versions.remove(&id.version);
+                self.versions.shift_remove(&id.version);
             }
         }
     }

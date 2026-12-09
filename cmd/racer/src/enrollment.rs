@@ -1041,7 +1041,6 @@ mod tests {
         csr.params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
         customize(&mut csr.params);
         EnrollmentResponse {
-            block_devices: None,
             schema_version: racer_wire::control::SCHEMA_VERSION,
             cluster: request.cluster.clone(),
             node: NodeId(NODE.into()),

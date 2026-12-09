@@ -166,9 +166,9 @@ takes two steps:
 After each load, vLLM's log shows one `racer: loaded ...` line with the file
 count, bytes, time, throughput, the number of reads in each delivery mode
 (`gpu`, `host`, `stream`), and any tensors the load skipped. When the
-dataplane refuses a mode, the client logs a warning with the reason once, then
-retries the mode after `mode_retry_seconds` (default 300) or when the
-dataplane restarts.
+dataplane refuses a mode with HTTP 501, the client logs a warning with the
+reason once, then retries the mode after `mode_retry_seconds` (default 300)
+on that client.
 
 With tensor parallelism, each rank reads every weight file of a regular
 checkpoint. Ranks on one node share the dataplane, so repeat reads come from

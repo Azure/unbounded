@@ -347,53 +347,6 @@ fn optional_persistence_idle_reclaim_preserves_active_and_queued_owners() {
 }
 
 #[test]
-fn optional_persistence_reclaims_completed_idle_slab_before_pressure_rejection() {
-    let env = racer_io::Env::host();
-    for owned in [false, true] {
-        let f = cold_disk_fixture(&env);
-        let writer = &f.fill.dependencies.writer;
-        let idle = writer.retained_staging_bytes();
-        assert!(idle > 0);
-        let mut metadata = f.origin.metadata.immutable();
-        metadata.version.etag = StrongEtag::test_value("idle-staging-next");
-        let page = crate::memory::tests::bundle_for(&f.fill.dependencies.admission, metadata);
-        writer.retention().set_ownership(Rc::new(move |_| owned));
-        let admission = &f.fill.dependencies.admission;
-        let staging =
-            crate::store::staging_bytes(&page.copy(), writer.slabs().alignment().unwrap()).unwrap();
-        let ceiling = if owned {
-            admission.limit(ResourceClass::Ciphertext)
-        } else {
-            admission.limit(ResourceClass::Ciphertext).min(
-                (admission.limit(ResourceClass::Ciphertext) / 2)
-                    .max(PAGE_BYTES as usize + 16 + staging),
-            )
-        };
-        let held = admission
-            .reserve(
-                Some(&f.context.object.cache),
-                ResourceClass::Ciphertext,
-                ceiling - admission.used(ResourceClass::Ciphertext),
-            )
-            .unwrap();
-        assert_eq!(writer.pending_count(), 0);
-        if !owned {
-            f.fill.observe_verified(&page, &f.scope);
-        }
-        f.fill.observe_verified(&page, &f.scope);
-        assert_eq!(
-            writer.pending_count(),
-            1,
-            "idle staging should fund enqueue, owned={owned}"
-        );
-        assert_eq!(writer.retained_staging_bytes(), 0);
-        assert_eq!(writer.discarded_count(), 0);
-        assert_eq!(page.plaintext.bytes(), &[1; 3]);
-        drop(held);
-    }
-}
-
-#[test]
 fn ready_memory_precedes_cold_ownership_scoring_and_preserves_one_interest() {
     let env = racer_io::Env::host();
     let mut f = fixture(&env);
@@ -416,7 +369,6 @@ fn ready_memory_precedes_cold_ownership_scoring_and_preserves_one_interest() {
         membership_version: racer_wire::control::MembershipVersion(1),
         members: vec![],
         caches: vec![],
-        page_size: racer_wire::object::PageSize::DEFAULT,
     }
     .with_default_pool();
     publication.members = (0..1000)
@@ -552,7 +504,7 @@ fn optional_persistence_minimum_dirty_budget_is_best_effort() {
 }
 
 #[test]
-fn optional_persistence_owned_dirty_pressure_reclaims_only_optional_queue() {
+fn optional_persistence_owned_dirty_pressure_never_evicts_queued_writes() {
     let env = racer_io::Env::host();
     for queued_owned in [false, true] {
         let mut limits = crate::test_support::cluster::config(false).limits;
@@ -572,24 +524,9 @@ fn optional_persistence_owned_dirty_pressure_reclaims_only_optional_queue() {
         policy.set_ownership(Rc::new(move |id| queued_owned || id == &owned));
         f.fill.observe_verified(&next, &f.scope);
         assert_eq!(f.fill.dependencies.writer.pending_count(), 1);
-        assert_eq!(
-            f.fill
-                .dependencies
-                .writer
-                .copy_only(&incoming)
-                .unwrap()
-                .is_some(),
-            !queued_owned
-        );
-        assert_eq!(
-            f.fill
-                .dependencies
-                .writer
-                .copy_only(&f.page)
-                .unwrap()
-                .is_some(),
-            queued_owned
-        );
+        let writer = &f.fill.dependencies.writer;
+        assert!(writer.copy_only(&incoming).unwrap().is_none());
+        assert!(writer.copy_only(&f.page).unwrap().is_some());
         assert_eq!(first.plaintext.bytes(), b"abc");
         assert_eq!(
             f.fill
@@ -599,75 +536,6 @@ fn optional_persistence_owned_dirty_pressure_reclaims_only_optional_queue() {
             19
         );
     }
-}
-
-/// Global dirty pressure is resolved in the reservation before `enqueue`, so
-/// the full-queue share rule never runs there. An unheld owned page from an
-/// over-share cache must still not evict an under-share optional write, while
-/// a live reweight that puts its cache under share lets it reclaim.
-#[test]
-fn optional_persistence_owned_dirty_pressure_keeps_disk_share_order() {
-    let env = racer_io::Env::host();
-    let mut limits = crate::test_support::cluster::config(false).limits;
-    limits.dirty_bytes = std::num::NonZeroUsize::new(19).unwrap();
-    let under = CacheId(crate::test_support::security::CACHE.into());
-    let over = CacheId("44444444-4444-4444-8444-444444444444".into());
-    let f = fixture_with_caches(&env, 3, Some(limits), vec![under.clone(), over.clone()]);
-    let deps = &f.fill.dependencies;
-    let policy = deps.writer.retention();
-    let page = |cache: &CacheId, etag: &str| {
-        let mut metadata = f.origin.metadata.immutable();
-        metadata.version.object.cache = cache.clone();
-        metadata.version.etag = StrongEtag::test_value(etag);
-        crate::memory::tests::bundle_for(&deps.admission, metadata)
-    };
-    let kept = page(&under, "kept");
-    let kept_id = kept.plaintext.page().clone();
-    let incoming = page(&over, "incoming");
-    let incoming_id = incoming.plaintext.page().clone();
-    // Queue the under-share write as owned, then reclassify it as optional.
-    policy.set_ownership(Rc::new(|_| true));
-    f.fill.observe_verified(&kept, &f.scope);
-    assert!(deps.writer.copy_only(&kept_id).unwrap().is_some());
-    let owned = incoming_id.clone();
-    policy.set_ownership(Rc::new(move |id| id == &owned));
-    let definition = |id: &CacheId, priority| racer_wire::control::CacheDefinition {
-        id: id.clone(),
-        name: id.0.clone(),
-        client_socket: "/c".into(),
-        origin_socket: "/o".into(),
-        priority,
-        mode: racer_wire::control::CacheMode::Cached,
-        origin: None,
-    };
-    let weigh = |under_priority, over_priority| {
-        policy.weights().update(&[
-            definition(&under, under_priority),
-            definition(&over, over_priority),
-        ]);
-    };
-    weigh(1000, 1);
-    // Indexed residency is what makes a cache over its disk share.
-    let _resident = policy.indexed_payload(&over, crate::model::PAGE_BYTES);
-    let capacity = deps.writer.index().disk_capacity();
-    assert!(policy.over_share(&over, capacity));
-    assert!(!policy.over_share(&under, capacity));
-    // Failure: the lower-pressure queued write survives and the fill defers.
-    f.fill.observe_verified(&incoming, &f.scope);
-    assert!(deps.writer.copy_only(&kept_id).unwrap().is_some());
-    assert!(deps.writer.copy_only(&incoming_id).unwrap().is_none());
-    assert_eq!(deps.writer.pending_count(), 1);
-    assert_eq!(deps.writer.discarded_count(), 0);
-    assert_eq!(deps.admission.used(ResourceClass::DirtyCiphertext), 19);
-    // Live reweight: the incoming cache is now under share and may reclaim.
-    weigh(1, 1000);
-    assert!(!policy.over_share(&over, capacity));
-    f.fill.observe_verified(&incoming, &f.scope);
-    assert!(deps.writer.copy_only(&kept_id).unwrap().is_none());
-    assert!(deps.writer.copy_only(&incoming_id).unwrap().is_some());
-    assert_eq!(deps.writer.pending_count(), 1);
-    assert_eq!(deps.writer.discarded_count(), 1);
-    assert_eq!(deps.admission.used(ResourceClass::DirtyCiphertext), 19);
 }
 
 #[test]
@@ -696,51 +564,6 @@ fn optional_persistence_staging_pressure_skips_without_read_failure() {
     assert_eq!(f.fill.dependencies.writer.pending_count(), 1);
     assert_eq!(policy.snapshot().persistence_attempts, 2);
     assert_eq!(policy.snapshot().persistence_accepted, 1);
-}
-
-#[test]
-fn optional_persistence_owned_staging_pressure_reclaims_one_queued_optional() {
-    let env = racer_io::Env::host();
-    let mut f = fixture(&env);
-    let policy = f.fill.dependencies.writer.retention();
-    policy.set_ownership(Rc::new(|_| false));
-    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 4);
-    let first = acquire(&mut f, &mut budget).unwrap();
-    f.fill.observe_verified(&first, &f.scope);
-    let mut metadata = first.metadata.immutable();
-    metadata.version.etag = StrongEtag::test_value("staging-owned");
-    let next = crate::memory::tests::bundle_for(&f.fill.dependencies.admission, metadata);
-    let incoming = next.plaintext.page().clone();
-    let owned = incoming.clone();
-    policy.set_ownership(Rc::new(move |id| id == &owned));
-    let admission = &f.fill.dependencies.admission;
-    let hold = admission
-        .reserve(
-            Some(&f.context.object.cache),
-            ResourceClass::Ciphertext,
-            admission.limit(ResourceClass::Ciphertext) - admission.used(ResourceClass::Ciphertext),
-        )
-        .unwrap();
-    f.fill.observe_verified(&next, &f.scope);
-    assert!(
-        f.fill
-            .dependencies
-            .writer
-            .copy_only(&incoming)
-            .unwrap()
-            .is_some()
-    );
-    assert!(
-        f.fill
-            .dependencies
-            .writer
-            .copy_only(&f.page)
-            .unwrap()
-            .is_none()
-    );
-    assert_eq!(f.fill.dependencies.writer.pending_count(), 1);
-    assert_eq!(first.plaintext.bytes(), b"abc");
-    drop(hold);
 }
 
 /// Staging pressure must not replace an already queued owned write with another.
@@ -1656,7 +1479,7 @@ fn final_fill_reclaim_success_and_ignored_writeback_are_silent() {
 }
 
 #[test]
-fn final_fill_disk_outer_retry_emits_only_exhausted_last_rejection() {
+fn final_fill_disk_rejection_is_reported_once() {
     let env = racer_io::Env::host();
     for recover in [true, false] {
         let captured = crate::telemetry::capture();
@@ -1675,16 +1498,12 @@ fn final_fill_disk_outer_retry_emits_only_exhausted_last_rejection() {
                     .reserve(
                         Some(&f.context.object.cache),
                         ResourceClass::Ciphertext,
-                        if recover && calls.get() == 2 {
-                            amount
-                        } else {
-                            usize::MAX
-                        },
+                        if recover { amount } else { usize::MAX },
                     )
                     .map_err(Error::from)
             }),
         );
-        assert_eq!(calls.get(), 2);
+        assert_eq!(calls.get(), 1);
         let text = captured.text();
         if recover {
             assert!(result.unwrap().is_some());
@@ -2684,7 +2503,7 @@ pub(super) use crate::worker::CryptoRuntime;
 pub(super) use racer_wire::control::CacheId;
 
 pub(super) use crate::security::PageCryptoEngine;
-pub(super) use crate::store::catalog::Index;
+pub(super) use crate::store::page_table::PageTable;
 pub(super) use crate::topology::Member;
 pub(super) use crate::topology::Membership;
 pub(super) use crate::topology::Placement;
@@ -2820,8 +2639,8 @@ impl Fixture {
             .publish_modes(env, vec![(self.context.object.cache.clone(), mode)]);
     }
 
-    pub(super) fn metadata_index(&self, env: &racer_io::Env, capacity: usize) -> Rc<Index> {
-        Rc::new(Index::new(
+    pub(super) fn metadata_index(&self, env: &racer_io::Env, capacity: usize) -> Rc<PageTable> {
+        Rc::new(PageTable::new(
             WorkerId(0),
             capacity,
             crate::control::for_caches(
@@ -2846,7 +2665,7 @@ impl Fixture {
         &self,
         origin: Rc<dyn Origin>,
         capacity: usize,
-        index: Rc<Index>,
+        index: Rc<PageTable>,
     ) -> super::super::metadata::MetadataService {
         use super::super::metadata::MetadataDependencies;
         use super::super::metadata::MetadataService;
@@ -2919,7 +2738,6 @@ impl Fixture {
                 mode: racer_wire::control::CacheMode::Cached,
                 origin: None,
             }],
-            page_size: racer_wire::object::PageSize::DEFAULT,
         };
         let publication = match &self.pools {
             Some(pools) => Publication {
@@ -2930,7 +2748,7 @@ impl Fixture {
         };
         snapshots.apply(publication).unwrap();
         let owners = fill.dependencies.metadata_owner.clone();
-        let index = Rc::new(Index::new(
+        let index = Rc::new(PageTable::new(
             WorkerId(0),
             settings.metadata,
             availability.clone(),
@@ -3041,7 +2859,7 @@ fn fixture_with_flight_clock(
     let buffers = BufferPool::new(admission.clone());
     let memory = Rc::new(MemoryCache::new(buffers.clone(), availability.clone()));
     let reactor = Rc::new(Reactor::new(admission.clone(), env));
-    let index = Rc::new(Index::new(
+    let index = Rc::new(PageTable::new(
         worker,
         16,
         availability.clone(),
@@ -3070,7 +2888,7 @@ fn fixture_with_flight_clock(
         .expect("read fixture filesystem supports direct slab alignment");
     let metrics = Metrics::default();
     // Building the eviction clock binds hold accounting to the segments.
-    let _ = crate::store::catalog::SegmentClock::new(index.clone(), segments.clone(), 1);
+    let _ = crate::store::page_table::SegmentClock::new(index.clone(), segments.clone(), 1);
     let disk = Rc::new(
         StoreReader::new(
             index.clone(),
@@ -3088,6 +2906,7 @@ fn fixture_with_flight_clock(
         slabs,
         admission.clone(),
         reactor.clone(),
+        buffers.clone(),
         availability.clone(),
     ));
     let context = OriginContext {
@@ -3287,7 +3106,6 @@ pub(super) fn adapter_client(
                     mode: racer_wire::control::CacheMode::Cached,
                     origin: None,
                 }],
-                page_size: racer_wire::object::PageSize::DEFAULT,
             }
             .with_default_pool(),
         )
@@ -3985,7 +3803,6 @@ fn cold_copy_full_page_boundary_and_canceled_disk_read_release_staging() {
     for pending in [false, true] {
         let mut f = local_tail_fixture(&env, 63_440_896, true);
         let admission = f.fill.dependencies.admission.clone();
-        f.fill.dependencies.writer.slabs().reclaim_idle();
         let before = admission.used(ResourceClass::Ciphertext);
         let scope = RequestScope::host(f.scope.request, f.scope.deadline.0).unwrap();
         if !pending {
@@ -4004,7 +3821,6 @@ fn cold_copy_full_page_boundary_and_canceled_disk_read_release_staging() {
             Err(Error::Canceled)
         ));
         drive_disk(&f, f.reactor.drain()).unwrap();
-        f.fill.dependencies.writer.slabs().reclaim_idle();
         assert_eq!(f.reactor.in_flight(), 0);
         assert_eq!(admission.used(ResourceClass::Ciphertext), before);
         assert_eq!(admission.used(ResourceClass::Plaintext), 0);
@@ -4021,9 +3837,11 @@ fn copy_only_rejects_disk_payload_and_tag_corruption_before_retention() {
             let mut f = cold_disk_fixture(&env);
             let writer = &f.fill.dependencies.writer;
             let location = writer.index().lookup(&f.page).unwrap().unwrap().location;
-            let staging = writer
-                .slabs()
-                .allocate(
+            let staging = f
+                .fill
+                .dependencies
+                .buffers
+                .disk_buffer(
                     location.extent.length(),
                     f.fill
                         .dependencies
@@ -4037,7 +3855,7 @@ fn copy_only_rejects_disk_payload_and_tag_corruption_before_retention() {
                 &f,
                 writer
                     .slabs()
-                    .read(&f.reactor, location.extent, staging, lease, &f.scope),
+                    .read_buf(&f.reactor, location.extent, staging, lease, &f.scope),
             )
             .unwrap();
             let parsed = crate::store::parse(&stored, location.extent).unwrap();
@@ -4046,7 +3864,7 @@ fn copy_only_rejects_disk_payload_and_tag_corruption_before_retention() {
             } else {
                 parsed.ciphertext.start
             };
-            stored.bytes_mut().unwrap()[offset] ^= 1;
+            stored[offset] ^= 1;
             let lease = writer.lease(&location).unwrap();
             let _ = drive_disk(
                 &f,
@@ -4750,6 +4568,15 @@ fn disk_copy_reclaims_idle_ciphertext(env: &racer_io::Env) {
         deps.memory.ciphertext(&f.page).unwrap().is_none(),
         "target must be disk-only"
     );
+    let staging = deps
+        .writer
+        .index()
+        .lookup(&f.page)
+        .unwrap()
+        .unwrap()
+        .location
+        .extent
+        .length();
     let failures = crate::telemetry::Failures::default();
     deps.admission
         .policy()
@@ -4803,9 +4630,8 @@ fn disk_copy_reclaims_idle_ciphertext(env: &racer_io::Env) {
         deps.memory.publish_ciphertext(page.clone()).unwrap();
         retained.push(page);
     }
-    // Fill the remaining quota after reclaiming idle buffers: a single slab
-    // allocation fits without a separate staging copy.
-    deps.writer.slabs().reclaim_idle();
+    // Fill the remaining quota: a single disk read buffer fits without a
+    // separate staging copy.
     let pressure = deps
         .admission
         .reserve(
@@ -4861,15 +4687,13 @@ fn disk_copy_reclaims_idle_ciphertext(env: &racer_io::Env) {
     );
     let mut diagnostics = String::new();
     failures.write(&mut diagnostics).unwrap();
-    let staging =
-        page_alloc::buffer_capacity(expected.len() + crate::store::MAX_HEADER_BYTES).unwrap();
     assert!(
         diagnostics.contains(&format!("requested: {staging}")),
         "{diagnostics}"
     );
     drop((read, copy, busy, pressure));
     deps.memory.evict_idle(usize::MAX).unwrap();
-    deps.writer.slabs().reclaim_idle();
+    deps.buffers.reclaim_idle_buffers();
     assert_eq!(deps.admission.used(ResourceClass::Ciphertext), 0);
     assert_eq!(f.reactor.in_flight(), 0);
 }

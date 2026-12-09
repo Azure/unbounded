@@ -44,7 +44,7 @@ type pullOptions struct {
 	Interval          time.Duration
 	Verify            bool
 	DiagnoseIntegrity bool
-	PageCredits       int
+	ReadAheadPages    int
 	RangeBytes        int64
 	RangeParallel     int
 	RangeRetries      int

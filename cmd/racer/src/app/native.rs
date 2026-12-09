@@ -3,15 +3,16 @@
 //! (`designs/racer-rdma-sessions.md`, "Threading").
 
 use super::*;
-use crate::runtime::HashMap;
+use crate::runtime::FixedHash;
+use indexmap::IndexMap;
 
 #[derive(Default)]
 pub(super) struct NativeNode {
-    clients: Mutex<HashMap<WorkerId, rdma_verbs::Client>>,
+    clients: Mutex<IndexMap<WorkerId, rdma_verbs::Client, FixedHash>>,
     owner: Mutex<Option<rdma_verbs::OwnerPort>>,
     owner_worker: Mutex<Option<WorkerId>>,
     links: Arc<crate::rdma::LinkNode>,
-    numa: Mutex<HashMap<WorkerId, NativePlacement>>,
+    numa: Mutex<IndexMap<WorkerId, NativePlacement, FixedHash>>,
 }
 
 /// NUMA locality of the crypto role that first-touches registered allocations.
@@ -75,7 +76,7 @@ impl NativeNode {
             .clients
             .lock()
             .map_err(|_| Error::Unavailable)?
-            .remove(&worker))
+            .shift_remove(&worker))
     }
     /// The worker that drives activation. The owner thread runs on its paired
     /// crypto CPU. Registered page pools do not follow it: each is first
@@ -207,6 +208,78 @@ impl Drop for OwnerThread {
     }
 }
 
+/// One worker's RDMA activation state.
+pub(super) struct WorkerRdma {
+    pub(super) discovered_nics: Vec<racer_wire::control::RailMapping>,
+
+    pub(super) actual_rails: Vec<racer_wire::control::RailMapping>,
+
+    pub(super) inventory_generation: u64,
+
+    pub(super) task: Option<Operation<'static, Vec<racer_wire::control::RailMapping>>>,
+
+    /// Earliest next activation.
+    pub(super) retry: std::time::Instant,
+
+    /// Consecutive failed activations, for the retry backoff.
+    pub(super) failures: u32,
+
+    /// Managed-mode report sink, so a failed native activation can
+    /// withdraw this node's RDMA rails instead of advertising rails it cannot
+    /// serve. `None` outside managed mode.
+    report: Option<crate::control::Report>,
+
+    /// The rails were withdrawn after a failed activation.
+    pub(super) withdrawn: bool,
+
+    /// The rails were advertised again after a withdrawal, and membership
+    /// may still list none for this node until the controller republishes.
+    readvertised: bool,
+
+    /// Device losses the owner reported so far (see
+    /// `rdma_verbs::Client::device_losses`), so only new ones close the round.
+    losses_seen: u64,
+
+    /// Rails lost to a removed device, as `(device, hardware key)`. Once
+    /// set, RDMA stays disabled until the process restarts.
+    pub(super) lost: Option<Vec<(String, String)>>,
+
+    /// What a pending activation last waited for, as logged, so each change
+    /// logs once.
+    pub(super) waiting: Option<String>,
+
+    /// Next sysfs presence probe of the active rails.
+    pub(super) rail_probe: std::time::Instant,
+
+    /// Where the presence probe reads RDMA devices (sysfs, or a test tree).
+    pub(super) sysfs: std::path::PathBuf,
+}
+
+impl WorkerRdma {
+    pub(super) fn new(
+        discovered_nics: Vec<racer_wire::control::RailMapping>,
+        report: Option<crate::control::Report>,
+        now: std::time::Instant,
+    ) -> Self {
+        Self {
+            discovered_nics,
+            actual_rails: Vec::new(),
+            inventory_generation: 0,
+            task: None,
+            retry: now,
+            failures: 0,
+            report,
+            withdrawn: false,
+            readvertised: false,
+            losses_seen: 0,
+            lost: None,
+            waiting: None,
+            rail_probe: now,
+            sysfs: crate::rdma::SYSFS_INFINIBAND.into(),
+        }
+    }
+}
+
 impl WorkerApplication {
     fn native_owner(&self) -> bool {
         self.links.is_some() && self.node.native.owner_worker() == Some(self.worker)
@@ -223,12 +296,14 @@ impl WorkerApplication {
     /// Inventory withdrawal/GID changes invalidate in-progress activation before
     /// it can publish readiness. Existing links drain on the owner.
     pub(super) fn refresh_inventory(&mut self) -> Result<()> {
-        if self.links.is_none() || self.node.inventory.generation() == self.inventory_generation {
+        if self.links.is_none()
+            || self.node.inventory.generation() == self.rdma.inventory_generation
+        {
             return Ok(());
         }
         let snapshot = self.node.inventory.snapshot()?;
-        if snapshot.generation != self.inventory_generation {
-            if self.native_owner() && !self.actual_rails.is_empty() {
+        if snapshot.generation != self.rdma.inventory_generation {
+            if self.native_owner() && !self.rdma.actual_rails.is_empty() {
                 // Not a device loss: an inventory refresh (enrollment or
                 // renewal) changed this node's ports. Say so, or RDMA could
                 // go inactive here without a trace.
@@ -238,15 +313,15 @@ impl WorkerApplication {
                     snapshot.nics.len()
                 );
             }
-            let active = !self.actual_rails.is_empty() || self.native_task.is_some();
-            self.native_task.take();
+            let active = !self.rdma.actual_rails.is_empty() || self.rdma.task.is_some();
+            self.rdma.task.take();
             if active {
                 self.close_native();
-                self.actual_rails.clear();
+                self.rdma.actual_rails.clear();
             }
-            self.discovered_nics = snapshot.nics;
-            self.inventory_generation = snapshot.generation;
-            self.native_retry = self.ctx().now();
+            self.rdma.discovered_nics = snapshot.nics;
+            self.rdma.inventory_generation = snapshot.generation;
+            self.rdma.retry = self.ctx().now();
         }
         Ok(())
     }
@@ -260,8 +335,8 @@ impl WorkerApplication {
         let snapshot = self.snapshots.current()?;
         let member = snapshot.membership.member(self.keys.node())?;
         let published =
-            if member.rails.is_empty() && (self.rdma_withdrawn || self.rdma_readvertised) {
-                &self.discovered_nics
+            if member.rails.is_empty() && (self.rdma.withdrawn || self.rdma.readvertised) {
+                &self.rdma.discovered_nics
             } else {
                 &member.rails
             };
@@ -272,7 +347,7 @@ impl WorkerApplication {
         };
         Ok(crate::rdma::select_worker(
             published,
-            &self.discovered_nics,
+            &self.rdma.discovered_nics,
             0,
             numa,
             publication_capacity(self.links.is_some()),
@@ -280,14 +355,14 @@ impl WorkerApplication {
     }
     pub(super) fn poll_native(&mut self, cx: &mut Context<'_>) -> Result<()> {
         if self.stopping {
-            self.native_task.take();
+            self.rdma.task.take();
             return Ok(());
         }
         let Some(links) = self.links.clone() else {
             return Ok(());
         };
         self.refresh_inventory()?;
-        if self.rdma_readvertised
+        if self.rdma.readvertised
             && let Ok(snapshot) = self.snapshots.current()
             && snapshot
                 .membership
@@ -295,12 +370,12 @@ impl WorkerApplication {
                 .is_ok_and(|member| !member.rails.is_empty())
         {
             // Membership lists the advertised rails again.
-            self.rdma_readvertised = false;
+            self.rdma.readvertised = false;
         }
-        if let Some(task) = self.native_task.as_mut()
+        if let Some(task) = self.rdma.task.as_mut()
             && let Poll::Ready(result) = task.as_mut().poll(cx)
         {
-            self.native_task = None;
+            self.rdma.task = None;
             // An activation that selected no rail is a failure too: counted,
             // logged, and retried, never a silent idle round.
             let result = match result {
@@ -312,18 +387,18 @@ impl WorkerApplication {
             };
             match &result {
                 Err(error) => {
-                    self.native_failures = self.native_failures.saturating_add(1);
+                    self.rdma.failures = self.rdma.failures.saturating_add(1);
                     self.native_activation_failed(*error);
                 }
                 Ok(rails) if !rails.is_empty() => {
-                    self.native_failures = 0;
+                    self.rdma.failures = 0;
                     self.native_activation_succeeded();
                 }
                 Ok(_) => {}
             }
-            self.native_retry = self.ctx().now() + activation_retry_delay(self.native_failures);
+            self.rdma.retry = self.ctx().now() + activation_retry_delay(self.rdma.failures);
         }
-        self.actual_rails = links.active();
+        self.rdma.actual_rails = links.active();
         if self.native_owner() {
             self.watch_devices(&links);
         }
@@ -331,7 +406,7 @@ impl WorkerApplication {
             let metrics = &self.telemetry.metrics;
             metrics.set_gauge(
                 crate::telemetry::Gauge::RdmaActive,
-                u64::from(!self.actual_rails.is_empty()),
+                u64::from(!self.rdma.actual_rails.is_empty()),
             );
             metrics.set_gauge(
                 crate::telemetry::Gauge::RdmaFreeBuffers,
@@ -343,14 +418,14 @@ impl WorkerApplication {
             );
             links.sync_link_metrics();
         }
-        if self.rdma_lost.is_some() {
+        if self.rdma.lost.is_some() {
             // RDMA stays off until the process restarts.
             return Ok(());
         }
         if !self.native_owner()
-            || self.native_task.is_some()
-            || !self.actual_rails.is_empty()
-            || self.ctx().now() < self.native_retry
+            || self.rdma.task.is_some()
+            || !self.rdma.actual_rails.is_empty()
+            || self.ctx().now() < self.rdma.retry
         {
             return Ok(());
         }
@@ -370,7 +445,7 @@ impl WorkerApplication {
         if publication.is_empty() {
             self.note_waiting(Some(format!(
                 "publication_empty:discovered={}",
-                self.discovered_nics.len()
+                self.rdma.discovered_nics.len()
             )));
             return Ok(());
         }
@@ -388,7 +463,7 @@ impl WorkerApplication {
             &self.ctx().clock,
             activation_turn(registered, publication.len()),
         )?;
-        self.native_task = Some(Box::pin(async move {
+        self.rdma.task = Some(Box::pin(async move {
             links
                 .activate(publication, &admission, registered, &turn)
                 .await
@@ -404,7 +479,7 @@ impl WorkerApplication {
         if !self.native_owner() {
             // Rails are node-wide; other workers read the owner's activation
             // when it settles (see `poll_native`) and never wait for it here.
-            self.actual_rails = links.active();
+            self.rdma.actual_rails = links.active();
             return Ok(());
         }
         let publication = match self.native_publication() {
@@ -428,7 +503,7 @@ impl WorkerApplication {
             .await
         {
             Ok(actual) => {
-                self.actual_rails = actual;
+                self.rdma.actual_rails = actual;
             }
             Err(Error::Canceled | Error::DeadlineExceeded) => {
                 startup.check()?;
@@ -475,36 +550,36 @@ impl WorkerApplication {
         self.telemetry
             .metrics
             .record(crate::telemetry::Event::RdmaActivationFailure, 1);
-        if self.rdma_withdrawn {
+        if self.rdma.withdrawn {
             // Retries log too, on the 1st, 2nd, 4th, 8th, ... consecutive
             // failure, so a retry that keeps failing stays visible without
             // one line per retry.
-            if self.native_failures.is_power_of_two() {
+            if self.rdma.failures.is_power_of_two() {
                 eprintln!(
                     "racer: stage=rdma-activation state=failed error={error:?} failures={}; RDMA rails stay withdrawn, retrying",
-                    self.native_failures
+                    self.rdma.failures
                 );
             }
         } else {
             eprintln!(
                 "racer: stage=rdma-activation state=failed error={error:?}; withdrawing RDMA rails and retrying"
             );
-            if let Some(report) = &self.rdma_report {
+            if let Some(report) = &self.rdma.report {
                 report(self.node.disk_capacity.load(Ordering::Acquire), Vec::new());
             }
-            self.rdma_withdrawn = true;
+            self.rdma.withdrawn = true;
         }
     }
 
     /// Advertise the discovered rails again after a withdrawal.
     fn native_activation_succeeded(&mut self) {
-        if std::mem::take(&mut self.rdma_withdrawn) {
+        if std::mem::take(&mut self.rdma.withdrawn) {
             eprintln!("racer: stage=rdma-activation state=active; advertising RDMA rails again");
-            self.rdma_readvertised = true;
-            if let Some(report) = &self.rdma_report {
+            self.rdma.readvertised = true;
+            if let Some(report) = &self.rdma.report {
                 report(
                     self.node.disk_capacity.load(Ordering::Acquire),
-                    self.discovered_nics.clone(),
+                    self.rdma.discovered_nics.clone(),
                 );
             }
         }
@@ -522,22 +597,23 @@ impl WorkerApplication {
     /// (no PCI address known) rely on the owner's report.
     fn watch_devices(&mut self, links: &crate::rdma::Links) {
         let losses = links.device_losses();
-        let reported = losses != self.rdma_losses_seen;
-        self.rdma_losses_seen = losses;
-        if self.rdma_lost.is_some() || self.actual_rails.is_empty() {
+        let reported = losses != self.rdma.losses_seen;
+        self.rdma.losses_seen = losses;
+        if self.rdma.lost.is_some() || self.rdma.actual_rails.is_empty() {
             return;
         }
         let now = self.ctx().now();
         let mut missing = Vec::new();
-        if !reported && now >= self.rail_probe {
-            self.rail_probe = now + RAIL_PROBE;
+        if !reported && now >= self.rdma.rail_probe {
+            self.rdma.rail_probe = now + RAIL_PROBE;
             missing = self
+                .rdma
                 .actual_rails
                 .iter()
                 .zip(self.rail_keys())
                 .filter(|(_, (device, key))| {
                     key.starts_with("pci:")
-                        && crate::rdma::rail_presence(&self.rdma_sysfs, device, key)
+                        && crate::rdma::rail_presence(&self.rdma.sysfs, device, key)
                             != crate::rdma::RailPresence::Present
                 })
                 .map(|(mapping, _)| mapping.rail)
@@ -555,7 +631,8 @@ impl WorkerApplication {
 
     /// `(device, hardware key)` of each active rail.
     fn rail_keys(&self) -> Vec<(String, String)> {
-        self.actual_rails
+        self.rdma
+            .actual_rails
             .iter()
             .map(|m| {
                 let key = self
@@ -581,29 +658,29 @@ impl WorkerApplication {
         self.telemetry
             .metrics
             .record(crate::telemetry::Event::RdmaDeviceLoss, 1);
-        self.native_task.take();
+        self.rdma.task.take();
         links.close();
-        self.actual_rails.clear();
-        if !self.rdma_withdrawn {
-            if let Some(report) = &self.rdma_report {
+        self.rdma.actual_rails.clear();
+        if !self.rdma.withdrawn {
+            if let Some(report) = &self.rdma.report {
                 report(self.node.disk_capacity.load(Ordering::Acquire), Vec::new());
             }
-            self.rdma_withdrawn = true;
+            self.rdma.withdrawn = true;
         }
-        self.rdma_lost = Some(lost);
-        self.rdma_waiting = None;
-        self.native_failures = 0;
-        self.native_retry = self.ctx().now() + RAIL_PROBE;
+        self.rdma.lost = Some(lost);
+        self.rdma.waiting = None;
+        self.rdma.failures = 0;
+        self.rdma.retry = self.ctx().now() + RAIL_PROBE;
     }
 
     /// Log once per change why RDMA is not activating: after a device loss,
     /// and otherwise too (an inventory refresh that found no port leaves RDMA
     /// inactive with nothing else in the log).
     fn note_waiting(&mut self, waiting: Option<String>) {
-        if waiting == self.rdma_waiting {
+        if waiting == self.rdma.waiting {
             return;
         }
-        let stage = if self.rdma_lost.is_some() {
+        let stage = if self.rdma.lost.is_some() {
             "rdma-device"
         } else {
             "rdma-activation"
@@ -614,7 +691,7 @@ impl WorkerApplication {
             ),
             None => eprintln!("racer: stage={stage} state=ready; activating"),
         }
-        self.rdma_waiting = waiting;
+        self.rdma.waiting = waiting;
     }
 }
 
@@ -774,7 +851,6 @@ mod tests {
                 site: "site1".into(),
             }],
             caches: vec![],
-            page_size: racer_wire::object::PageSize::DEFAULT,
         }
         .with_default_pool();
         worker.snapshots.apply(publication.clone()).unwrap();
@@ -789,7 +865,7 @@ mod tests {
                 .poll_budgeted(&mut Context::from_waker(futures::task::noop_waker_ref()), 8)
                 .unwrap();
         }
-        assert_eq!(worker.actual_rails[0].device, "new");
+        assert_eq!(worker.rdma.actual_rails[0].device, "new");
         assert!(worker.links.as_ref().unwrap().rail_ready(RailId(7)));
         // No membership change is needed for local discovery withdrawal to revoke.
         app.node.inventory.update(vec![]).unwrap();
@@ -1349,8 +1425,8 @@ mod tests {
         let limits = size_workers(&config.limits, &mut plan, true).unwrap();
         assert_eq!(plan.pairs.len(), 5);
         // Threads of the budget are kept for the job thread, the Azure token
-        // refresher, and the RDMA owner.
-        assert_eq!(plan.max_threads, usize::MAX - 3);
+        // refresher, diagnostics, and the RDMA owner.
+        assert_eq!(plan.max_threads, usize::MAX - 4);
         for (worker, pair) in plan.pairs.iter().enumerate() {
             assert_eq!(pair.worker, WorkerId(worker as u16));
         }
@@ -1535,7 +1611,7 @@ mod tests {
                 "RACER_CLUSTER_ID" => Some("00000000-0000-4000-8000-000000000001".into()),
                 "RACER_CONTROL_ENDPOINT" => Some("https://control.example".into()),
                 "RACER_ENABLE_RDMA" => Some("true".into()),
-                "RACER_MAX_THREADS" => Some("4".into()),
+                "RACER_MAX_THREADS" => Some("5".into()),
                 _ => None,
             })
         })
@@ -1581,8 +1657,8 @@ mod tests {
             app.discovered_nics.clone(),
         )
         .unwrap();
-        worker.discovered_nics = app.discovered_nics.clone();
-        worker.rdma_sysfs = std::path::PathBuf::from("/nonexistent-racer-test-sysfs");
+        worker.rdma.discovered_nics = app.discovered_nics.clone();
+        worker.rdma.sysfs = std::path::PathBuf::from("/nonexistent-racer-test-sysfs");
         worker
             .snapshots
             .apply(
@@ -1604,7 +1680,6 @@ mod tests {
                         site: "site1".into(),
                     }],
                     caches: vec![],
-                    page_size: racer_wire::object::PageSize::DEFAULT,
                 }
                 .with_default_pool(),
             )
@@ -1644,7 +1719,7 @@ mod tests {
         let charged = worker.runtime.admission.used(ResourceClass::Registered);
         assert!(charged > 0);
         worker.links.as_ref().unwrap().close();
-        worker.actual_rails.clear();
+        worker.rdma.actual_rails.clear();
         service
             .poll_budgeted(
                 &mut Context::from_waker(futures::task::noop_waker_ref()),
@@ -1652,7 +1727,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(worker.runtime.admission.used(ResourceClass::Registered), 0);
-        worker.native_retry = racer_io::Clock::host().now();
+        worker.rdma.retry = racer_io::Clock::host().now();
         for _ in 0..20 {
             worker.poll_native(&mut cx).unwrap();
             service
@@ -1681,7 +1756,6 @@ mod tests {
                         site: "site1".into(),
                     }],
                     caches: vec![],
-                    page_size: racer_wire::object::PageSize::DEFAULT,
                 }
                 .with_default_pool(),
             )
@@ -1689,7 +1763,7 @@ mod tests {
         worker
             .refresh_snapshot(&scope(&racer_io::Clock::host(), Duration::from_secs(1)).unwrap())
             .unwrap();
-        assert!(worker.actual_rails.is_empty());
+        assert!(worker.rdma.actual_rails.is_empty());
         assert!(!worker.links.as_ref().unwrap().rail_ready(RailId(7)));
         service
             .poll_budgeted(
@@ -1753,7 +1827,7 @@ mod tests {
             ])
             .unwrap();
         let (mut worker, engine) = worker(&env, &app, true, true);
-        worker.rdma_sysfs = root.clone();
+        worker.rdma.sysfs = root.clone();
         let mut service = test_owner(&app, engine);
         let mut run = |worker: &mut WorkerApplication| {
             let mut cx = Context::from_waker(futures::task::noop_waker_ref());
@@ -1767,11 +1841,11 @@ mod tests {
         assert!(links.rail_ready(RailId(0)));
         let metrics = worker.telemetry.metrics.clone();
         for _ in 0..3 {
-            worker.rail_probe = worker.ctx().now();
+            worker.rdma.rail_probe = worker.ctx().now();
             run(&mut worker);
         }
         assert!(links.rail_ready(RailId(0)));
-        assert!(worker.rdma_lost.is_none());
+        assert!(worker.rdma.lost.is_none());
         assert_eq!(metrics.count(Event::RdmaDeviceLoss), 0);
     }
 
@@ -1816,8 +1890,8 @@ mod tests {
         assert_eq!(refreshed.generation, initial.generation);
         run(&mut worker);
         assert!(links.rail_ready(rail));
-        assert!(!worker.actual_rails.is_empty());
-        assert_eq!(worker.rdma_waiting, None);
+        assert!(!worker.rdma.actual_rails.is_empty());
+        assert_eq!(worker.rdma.waiting, None);
     }
 
     #[test]
@@ -1845,13 +1919,13 @@ mod tests {
             }
         };
         run(&mut worker);
-        assert!(!worker.actual_rails.is_empty());
+        assert!(!worker.rdma.actual_rails.is_empty());
         app.node.inventory.update(Vec::new()).unwrap();
         run(&mut worker);
-        assert!(worker.actual_rails.is_empty());
-        assert!(worker.rdma_lost.is_none());
+        assert!(worker.rdma.actual_rails.is_empty());
+        assert!(worker.rdma.lost.is_none());
         assert_eq!(
-            worker.rdma_waiting.as_deref(),
+            worker.rdma.waiting.as_deref(),
             Some("publication_empty:discovered=0")
         );
     }
@@ -1880,7 +1954,6 @@ mod tests {
                         site: "site1".into(),
                     }],
                     caches: vec![],
-                    page_size: racer_wire::object::PageSize::DEFAULT,
                 }
                 .with_default_pool(),
             )
@@ -1904,7 +1977,7 @@ mod tests {
         let mut service = test_owner(&app, engine);
         sim.implicit_odp(false);
         let mut run = |worker: &mut WorkerApplication| {
-            worker.native_retry = worker.ctx().now();
+            worker.rdma.retry = worker.ctx().now();
             let mut cx = Context::from_waker(futures::task::noop_waker_ref());
             for _ in 0..20 {
                 worker.poll_native(&mut cx).unwrap();
@@ -1912,12 +1985,12 @@ mod tests {
             }
         };
         run(&mut worker);
-        assert!(worker.rdma_withdrawn);
+        assert!(worker.rdma.withdrawn);
         publish_rails(&mut worker, &app, 2, Vec::new());
         sim.implicit_odp(true);
         run(&mut worker);
         assert!(worker.links.as_ref().unwrap().rail_ready(RailId(7)));
-        assert!(!worker.rdma_withdrawn);
+        assert!(!worker.rdma.withdrawn);
     }
 
     #[test]
@@ -1955,7 +2028,6 @@ mod tests {
                 site: "site1".into(),
             }],
             caches: vec![],
-            page_size: racer_wire::object::PageSize::DEFAULT,
         }
         .with_default_pool();
         worker.snapshots.apply(publication).unwrap();
@@ -1963,31 +2035,31 @@ mod tests {
         // Without implicit ODP every activation fails.
         sim.implicit_odp(false);
         let mut attempt = |worker: &mut WorkerApplication| {
-            worker.native_retry = racer_io::Clock::host().now();
+            worker.rdma.retry = racer_io::Clock::host().now();
             let mut cx = Context::from_waker(futures::task::noop_waker_ref());
             for _ in 0..20 {
                 worker.poll_native(&mut cx).unwrap();
                 service.poll_budgeted(&mut cx, 8).unwrap();
-                if worker.native_task.is_none() && worker.native_retry > worker.ctx().now() {
+                if worker.rdma.task.is_none() && worker.rdma.retry > worker.ctx().now() {
                     break;
                 }
             }
         };
         for failures in 1..=3u32 {
             attempt(&mut worker);
-            assert_eq!(worker.native_failures, failures);
-            let wait = worker.native_retry - worker.ctx().now();
+            assert_eq!(worker.rdma.failures, failures);
+            let wait = worker.rdma.retry - worker.ctx().now();
             assert!(wait > activation_retry_delay(failures) - Duration::from_millis(500));
             assert!(wait <= activation_retry_delay(failures));
             // Polling again before the retry time starts nothing.
             worker.poll_native(&mut cx).unwrap();
-            assert!(worker.native_task.is_none(), "retried before the backoff");
+            assert!(worker.rdma.task.is_none(), "retried before the backoff");
         }
-        assert!(worker.actual_rails.is_empty());
+        assert!(worker.rdma.actual_rails.is_empty());
         sim.implicit_odp(true);
         attempt(&mut worker);
         assert!(worker.links.as_ref().unwrap().rail_ready(RailId(7)));
-        assert_eq!(worker.native_failures, 0);
+        assert_eq!(worker.rdma.failures, 0);
     }
 
     #[test]
@@ -2017,7 +2089,7 @@ mod tests {
                 &scope(&racer_io::Clock::host(), Duration::from_secs(1)).unwrap(),
             ))
             .unwrap();
-            assert!(worker.actual_rails.is_empty());
+            assert!(worker.rdma.actual_rails.is_empty());
             assert!(!worker.links.as_ref().unwrap().rail_ready(RailId(7)));
             assert_eq!(worker.runtime.admission.used(ResourceClass::Registered), 0);
         }
@@ -2039,7 +2111,6 @@ mod tests {
                     membership_version: MembershipVersion(2),
                     members: vec![],
                     caches: vec![],
-                    page_size: racer_wire::object::PageSize::DEFAULT,
                 }
                 .with_default_pool(),
             )
@@ -2057,10 +2128,10 @@ mod tests {
             Err(Error::IncompatibleMembership)
         );
         let mut cx = Context::from_waker(futures::task::noop_waker_ref());
-        worker.native_retry = racer_io::Clock::host().now();
+        worker.rdma.retry = racer_io::Clock::host().now();
         worker.poll_native(&mut cx).unwrap();
-        assert!(worker.native_task.is_none());
-        assert!(worker.actual_rails.is_empty());
+        assert!(worker.rdma.task.is_none());
+        assert!(worker.rdma.actual_rails.is_empty());
         assert!(!worker.links.as_ref().unwrap().rail_ready(RailId(7)));
         assert_eq!(worker.runtime.admission.used(ResourceClass::Registered), 0);
     }
@@ -2087,7 +2158,6 @@ mod tests {
                     membership_version: MembershipVersion(2),
                     members: vec![],
                     caches: vec![],
-                    page_size: racer_wire::object::PageSize::DEFAULT,
                 }
                 .with_default_pool(),
             )
@@ -2127,7 +2197,6 @@ mod tests {
                     membership_version: MembershipVersion(2),
                     members: vec![],
                     caches: vec![],
-                    page_size: racer_wire::object::PageSize::DEFAULT,
                 }
                 .with_default_pool(),
             )
@@ -2140,7 +2209,7 @@ mod tests {
         );
         let mut service = test_owner(&app, engine);
         let mut cx = Context::from_waker(futures::task::noop_waker_ref());
-        worker.native_retry = racer_io::Clock::host().now();
+        worker.rdma.retry = racer_io::Clock::host().now();
         worker.poll_native(&mut cx).unwrap();
         assert!(!worker.links.as_ref().unwrap().rail_ready(RailId(7)));
         let member = listed.member(&app.config.node).unwrap().clone();
@@ -2161,12 +2230,11 @@ mod tests {
                         site: member.site.clone(),
                     }],
                     caches: vec![],
-                    page_size: racer_wire::object::PageSize::DEFAULT,
                 }
                 .with_default_pool(),
             )
             .unwrap();
-        worker.native_retry = racer_io::Clock::host().now();
+        worker.rdma.retry = racer_io::Clock::host().now();
         for _ in 0..20 {
             worker.poll_native(&mut cx).unwrap();
             service
@@ -2205,7 +2273,7 @@ mod tests {
             Poll::Ready(Ok(()))
         ));
         drop(activation);
-        assert!(worker.actual_rails.is_empty());
+        assert!(worker.rdma.actual_rails.is_empty());
         assert!(!worker.links.as_ref().unwrap().rail_ready(RailId(7)));
         assert!(!worker.links.as_ref().unwrap().rail_ready(RailId(7)));
         assert_eq!(admission.used(ResourceClass::Registered), 0);

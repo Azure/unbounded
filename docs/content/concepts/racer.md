@@ -50,9 +50,10 @@ another fetch.
   for S3. vLLM and
   containerd have their own integrations.
 - **Encrypted and verified data.** Pages are encrypted and authenticated with
-  a per-cache key between nodes and on disk. Nodes sign their requests. The
-  SDK holds back the last byte of each range until Racer confirms the whole
-  range arrived intact. Data streams to the app as it arrives, so an app
+  a per-cache key between nodes and on disk. Nodes sign their requests. Racer
+  sends the app only bytes it has authenticated, and states the length of the
+  range first, so a cut-off read always ends in an error. Data streams to the
+  app as it arrives, so an app
   that needs all-or-nothing input should wait for the read to complete
   before using it. Racer rejects a corrupt or tampered cached page and
   fetches a good copy from another node or the origin, so an app never
@@ -247,8 +248,8 @@ The read path is:
 4. If no owner has the page, an owner calls its local origin, encrypts the
    page, and makes it available to readers. A cache in passthrough-local mode
    instead lets any node call its own origin directly.
-5. The page streams back to the app. The SDK holds back the last byte until
-   Racer confirms the whole range arrived intact.
+5. The page streams back to the app as a plain HTTP body of known length,
+   after Racer has authenticated it.
 
 If many readers on one node want the same page at the same time, the dataplane
 combines their requests into one shared page flight. One caller drives it. If
@@ -271,14 +272,12 @@ chance of one-off reads pushing out useful data. This policy is called
 **second-sight**. Eligibility does not guarantee retention: admission limits,
 available capacity, and eviction still apply.
 
-When caches compete for space, each gets a share of the node's capacity in
-proportion to its `spec.priority`. Under pressure, eviction prefers data from
-caches above their share, within bounded scans. Among pages in the same state,
-hotter pages and pages this node owns stay longer. A cache can use idle space
-beyond its share.
+When caches compete for memory, each gets a share in proportion to its
+`spec.priority`. Disk space is shared without priorities: the least recently
+read segments are evicted first.
 
-The default storage is slab files under `/var/lib/racer/slabs`, with
-raw block devices as an alternative. Checkpoints let a node
+Storage is slab files under `/var/lib/racer/slabs`, or spread over several
+mounted disks. Checkpoints let a node
 recover cached pages after a restart. The cache is not durable storage; keep
 the source available to refill missing pages.
 

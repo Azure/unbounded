@@ -320,7 +320,6 @@ fn remote_candidate_with_churn(
                 site: String::new(),
             })
             .collect(),
-        page_size: racer_wire::object::PageSize::DEFAULT,
     }
     .with_default_pool();
     let first = source_store.apply(publication.clone()).unwrap();
@@ -548,11 +547,10 @@ fn remote_candidate_with_churn(
                         ClientRequest {
                             origin: context,
                             kind: if matches!(absence, Some(Absence::Subscription)) {
-                                ReadKind::Subscription {
+                                ReadKind::Get {
                                     pin: None,
                                     range: None,
-                                    page_credits: 1,
-                                    byte_credits: crate::model::PAGE_BYTES,
+                                    read_ahead: 1,
                                 }
                             } else {
                                 ReadKind::Head
@@ -875,7 +873,7 @@ fn metadata_coordinator_with_newer_publication(
     use crate::security::PageCrypto;
     use crate::store::StoreReader;
     use crate::store::StoreWriter;
-    use crate::store::catalog::Index;
+    use crate::store::page_table::PageTable;
     use racer_wire::control::Publication;
     let published = Arc::new(PublicationCell::new(Snapshot::retention(4)));
     let availability = Rc::new(crate::control::Availability::new(
@@ -908,7 +906,6 @@ fn metadata_coordinator_with_newer_publication(
             mode: racer_wire::control::CacheMode::Cached,
             origin: None,
         }],
-        page_size: racer_wire::object::PageSize::DEFAULT,
     }
     .with_default_pool();
     snapshots.apply(publication.clone()).unwrap();
@@ -921,7 +918,7 @@ fn metadata_coordinator_with_newer_publication(
         // membership has advanced and no longer includes this candidate.
     }
     let buffers = BufferPool::new(admission.clone());
-    let index = Rc::new(Index::new(
+    let index = Rc::new(PageTable::new(
         WorkerId(0),
         16,
         availability.clone(),
@@ -938,7 +935,7 @@ fn metadata_coordinator_with_newer_publication(
         env,
     ));
     // Building the eviction clock binds hold accounting to the segments.
-    let _ = crate::store::catalog::SegmentClock::new(index.clone(), segments.clone(), 1);
+    let _ = crate::store::page_table::SegmentClock::new(index.clone(), segments.clone(), 1);
     let disk = Rc::new(StoreReader::new(
         index.clone(),
         segments.clone(),
@@ -953,6 +950,7 @@ fn metadata_coordinator_with_newer_publication(
         slabs,
         admission.clone(),
         reactor.clone(),
+        buffers.clone(),
         availability.clone(),
     ));
     let credentials = Rc::new(CredentialCrypto::new(

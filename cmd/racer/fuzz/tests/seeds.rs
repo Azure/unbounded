@@ -150,7 +150,7 @@ fn generated() -> Vec<(&'static str, &'static str, Vec<u8>)> {
             shards: vec![racer::store::checkpoint::ShardImage {
                 worker: racer_wire::object::WorkerId(0),
                 geometry: geometry.into(),
-                index: racer::store::catalog::IndexSnapshot {
+                index: racer::store::page_table::IndexSnapshot {
                     entries: vec![],
                     metadata: vec![],
                 },
@@ -160,15 +160,14 @@ fn generated() -> Vec<(&'static str, &'static str, Vec<u8>)> {
         .unwrap(),
     ));
 
-    // Store record: the format 5 golden vector from the racer store tests
+    // Store record: the format 6 golden vector from the racer store tests
     // (`current_record_matches_golden_vector`), laid out in a 1 KiB extent.
     let header = unhex(concat!(
-        "5243525041474531050000000002000007000000000000000300000000000000",
+        "5243525041474531060000000002000007000000000000000300000000000000",
         "0000000000000000030000001300000001010101010101010101010101010101",
         "0202020202020202020202020202020202020202020202020303030303030303",
         "0303030303030303030303030303030303030303030303030500000004000000",
-        "6361636865227631220000000001000000000000015ee411e2bc3d065d34e43a",
-        "0c64935a2cd3e4e7c727f5a86a0aebaa8527b4aec2",
+        "636163686522763122000000000100000000000001e78f30a5",
     ));
     let ciphertext = unhex("02020202020202020202020202020202020202");
     let mut record = vec![0; 1024];

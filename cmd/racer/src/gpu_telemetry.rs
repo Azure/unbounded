@@ -92,6 +92,13 @@ impl GpuTelemetry {
 
     /// Write every GPU series in Prometheus text format.
     pub fn write(&self, out: &mut impl Write) -> std::fmt::Result {
+        let mut raw = String::new();
+        self.write_raw(&mut raw)?;
+        out.write_str(&crate::telemetry::prometheus::render_text(&raw))
+    }
+
+    /// Fixed-schema snapshot consumed by the `prometheus-client` collector.
+    pub(crate) fn write_raw(&self, out: &mut impl Write) -> std::fmt::Result {
         let slot = self.slot.get();
         let helper = self
             .helper

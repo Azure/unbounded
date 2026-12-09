@@ -4,15 +4,12 @@
 package racer
 
 import (
-	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
-	"sigs.k8s.io/yaml"
 
 	"github.com/Azure/unbounded/cmd/unbounded-operator/confighash"
 	"github.com/Azure/unbounded/cmd/unbounded-operator/internal/racer/workload"
@@ -22,13 +19,13 @@ func TestValidateDataplaneConfigAccepts(t *testing.T) {
 	for name, data := range map[string]map[string]string{
 		"empty":                      {},
 		"gpu":                        {"RACER_ENABLE_GPU": "true", "RACER_NVIDIA": "cdi"},
-		"booleans and enums":         {"RACER_PPROF_ENABLED": "true", "RACER_ENABLE_RDMA": "false", "RACER_ENABLE_GPU": "auto", "RACER_NVIDIA": "off"},
-		"leading zeros":              {"RACER_MAX_THREADS": "0005", "RACER_DISK_PERCENT": "050"},
+		"booleans and enums":         {"RACER_ENABLE_RDMA": "false", "RACER_ENABLE_GPU": "auto", "RACER_NVIDIA": "off"},
+		"leading zeros":              {"RACER_MAX_THREADS": "0007", "RACER_DISK_PERCENT": "050"},
 		"lowest accepted cap":        {"RACER_MAX_THREADS": "3"},
-		"below managed floor":        {"RACER_MAX_THREADS": "4"},
+		"below managed floor":        {"RACER_MAX_THREADS": "5"},
 		"disk percent bounds":        {"RACER_DISK_PERCENT": "1"},
 		"disk percent maximum":       {"RACER_DISK_PERCENT": "95"},
-		"every setting":              {"RACER_MAX_THREADS": "8", "RACER_DISK_PERCENT": "80", "RACER_ENABLE_RDMA": "true", "RACER_ENABLE_GPU": "false", "RACER_CONTROL_SEATS": "3", "RACER_NVIDIA": "env", "RACER_PPROF_ENABLED": "false"},
+		"every setting":              {"RACER_MAX_THREADS": "8", "RACER_DISK_PERCENT": "80", "RACER_ENABLE_RDMA": "true", "RACER_ENABLE_GPU": "false", "RACER_CONTROL_SEATS": "3", "RACER_NVIDIA": "env"},
 		"keys of others are ignored": {"OTHER_SETTING": "x", "DST_SEEDS": "1", "KUBERNETES_SERVICE_HOST": "x"},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -45,7 +42,6 @@ func TestValidateDataplaneConfigRejects(t *testing.T) {
 		{"RACER_ENABLE_RDMA", "yes", "must be one of"},
 		{"RACER_NVIDIA", "on", "must be one of"},
 		{"RACER_NVIDIA", "", "must not be empty"},
-		{"RACER_PPROF_ENABLED", "1", "must be true or false"},
 		{"RACER_DISK_PERCENT", "0", "from 1 to 95"},
 		{"RACER_DISK_PERCENT", "96", "from 1 to 95"},
 		{"RACER_DISK_PERCENT", "50%", "from 1 to 95"},
@@ -64,19 +60,8 @@ func TestValidateDataplaneConfigRejects(t *testing.T) {
 		{"RACER_CUDA", "true", "is not a recognized setting"},
 		{"RACER_NAMESPACE", "other", "is set by the operator"},
 		{"RACER_POD_IP", "", "is set by the operator"},
-		{"RACER_OBJECT_IMAGE", "x", "is retired"},
-		{"RACER_SHARES", "4", "is retired"},
-		{"RACER_PLAINTEXT_BYTES", "268435456", "is retired"},
-		{"RACER_PEER_LISTEN", "[::]:8082", "is retired"},
-		{"RACER_SLAB_DIRECTORY", "/x", "is retired"},
-		{"RACER_SLAB_BYTES", "1073741824", "is retired"},
-		{"RACER_WARM_MAX_TTL_SECS", "0", "is retired"},
-		{"RACER_PIPES", "2", "is retired"},
-		{"RACER_OPAQUE_RELAY", "true", "is retired"},
-		{"RACER_PEER_RECEIVE_MAX", "8", "is retired"},
-		{"RACER_RDMA_BREAKER", "true", "is retired"},
-		{"RACER_RANGE_SPILL_PAGES", "4", "is retired"},
-		{"RACER_RETAINED_SEGMENT_PERCENT", "50", "is retired"},
+		{"RACER_SLAB_BYTES", "1073741824", "is not a recognized setting"},
+		{"RACER_WARM_MAX_TTL_SECS", "0", "is not a recognized setting"},
 	} {
 		t.Run(tc.key+"="+tc.value, func(t *testing.T) {
 			err := validateDataplaneConfig(map[string]string{tc.key: tc.value})
@@ -87,26 +72,62 @@ func TestValidateDataplaneConfigRejects(t *testing.T) {
 	}
 }
 
+// Retired names are ignored rather than failing validation, because the
+// dataplane logs and ignores them too. This is what lets a racer-settings
+// written by an earlier release survive an upgrade.
+func TestValidateDataplaneConfigIgnoresRetired(t *testing.T) {
+	for _, key := range []string{
+		"RACER_PPROF_ENABLED",
+		"RACER_PREFETCH_MAX_ATTEMPTS",
+		"RACER_PAGE_HEDGE_DELAY_MS",
+		"RACER_GPU_STAGING_BYTES",
+		"RACER_GPU_LANDING_BYTES",
+		"RACER_GPU_PCI_P2PDMA",
+		"RACER_GPU_PEER",
+		"RACER_RDMA_BREAKER",
+		"RACER_OBJECT_IMAGE",
+		"RACER_SHARES",
+		"RACER_PLAINTEXT_BYTES",
+		"RACER_PEER_LISTEN",
+		"RACER_SLAB_DIRECTORY",
+		"RACER_PIPES",
+		"RACER_OPAQUE_RELAY",
+		"RACER_PEER_RECEIVE_MAX",
+		"RACER_RANGE_SPILL_PAGES",
+		"RACER_RETAINED_SEGMENT_PERCENT",
+	} {
+		t.Run(key, func(t *testing.T) {
+			data := map[string]string{key: "1"}
+			require.NoError(t, validateDataplaneConfig(data))
+			require.Equal(t, []string{key + " is retired and ignored"}, retiredDataplaneConfigWarnings(data))
+		})
+	}
+}
+
 func TestValidateDataplaneMaxThreadsRDMAOwner(t *testing.T) {
 	for _, tc := range []struct {
 		rdma, threads string
 		warn          bool
 	}{
-		{"", "5", true},
-		{"auto", "5", true},
-		{"true", "5", true},
-		{"false", "5", false},
-		{"false", "4", true},
 		{"", "3", true},
-		{"auto", "3", true},
-		{"true", "3", true},
-		{"false", "3", true},
 		{"", "4", true},
+		{"", "5", true},
+		{"", "6", true},
+		{"", "7", false},
+		{"auto", "3", true},
 		{"auto", "4", true},
+		{"auto", "5", true},
+		{"auto", "6", true},
+		{"auto", "7", false},
+		{"true", "3", true},
 		{"true", "4", true},
-		{"", "6", false},
-		{"auto", "6", false},
-		{"true", "6", false},
+		{"true", "5", true},
+		{"true", "6", true},
+		{"true", "7", false},
+		{"false", "3", true},
+		{"false", "4", true},
+		{"false", "5", true},
+		{"false", "6", false},
 	} {
 		t.Run(tc.rdma+"/"+tc.threads, func(t *testing.T) {
 			data := map[string]string{"RACER_MAX_THREADS": tc.threads}
@@ -135,36 +156,6 @@ func TestValidateDataplaneMaxThreadsRDMAOwner(t *testing.T) {
 	}
 }
 
-// TestUpgradeFromV027Settings guards the upgrade path from the latest
-// release. The v0.27.0 installer left this data in racer-settings; the
-// operator must accept it, migrating retired keys, so the DaemonSet rolls
-// without an administrator editing the ConfigMap. Validation may warn, but
-// must not error.
-func TestUpgradeFromV027Settings(t *testing.T) {
-	raw, err := os.ReadFile(filepath.Join("testdata", "racer-settings-v0.27.0.yaml"))
-	require.NoError(t, err)
-
-	var config corev1.ConfigMap
-	require.NoError(t, yaml.Unmarshal(raw, &config))
-
-	env := testEnv(t, cacheObject("cache"))
-	initialize(t, env)
-
-	live := &corev1.ConfigMap{}
-	require.NoError(t, env.Client.Get(t.Context(), objectKey(env, dataplaneConfigName), live))
-	live.Data = config.Data
-	require.NoError(t, env.Client.Update(t.Context(), live))
-
-	plan, result, err := (Component{}).Plan(t.Context(), env, nil)
-	require.NoError(t, err)
-	require.True(t, result.Ready)
-
-	persist(t, env, plan)
-
-	require.NoError(t, env.Client.Get(t.Context(), objectKey(env, dataplaneConfigName), live))
-	require.Equal(t, confighash.Sum(live), liveDataplane(t, env).Spec.Template.Annotations[dataplaneConfigHash])
-}
-
 // A below-floor RACER_MAX_THREADS must not fail the plan: the operator warns
 // and the dataplane raises the cap to its managed floor at startup.
 func TestBelowFloorMaxThreadsConverges(t *testing.T) {
@@ -176,13 +167,17 @@ func TestBelowFloorMaxThreadsConverges(t *testing.T) {
 		{"rdma auto raises three", map[string]string{"RACER_MAX_THREADS": "3"}, true},
 		{"rdma auto raises four", map[string]string{"RACER_MAX_THREADS": "4"}, true},
 		{"rdma auto raises five", map[string]string{"RACER_MAX_THREADS": "5"}, true},
+		{"rdma auto raises six", map[string]string{"RACER_MAX_THREADS": "6"}, true},
+		{"rdma auto accepts seven", map[string]string{"RACER_MAX_THREADS": "7"}, false},
 		{"rdma true raises three", map[string]string{"RACER_MAX_THREADS": "3", "RACER_ENABLE_RDMA": "true"}, true},
 		{"rdma true raises four", map[string]string{"RACER_MAX_THREADS": "4", "RACER_ENABLE_RDMA": "true"}, true},
 		{"rdma true raises five", map[string]string{"RACER_MAX_THREADS": "5", "RACER_ENABLE_RDMA": "true"}, true},
+		{"rdma true raises six", map[string]string{"RACER_MAX_THREADS": "6", "RACER_ENABLE_RDMA": "true"}, true},
+		{"rdma true accepts seven", map[string]string{"RACER_MAX_THREADS": "7", "RACER_ENABLE_RDMA": "true"}, false},
 		{"rdma false raises three", map[string]string{"RACER_MAX_THREADS": "3", "RACER_ENABLE_RDMA": "false"}, true},
 		{"rdma false raises four", map[string]string{"RACER_MAX_THREADS": "4", "RACER_ENABLE_RDMA": "false"}, true},
-		{"rdma false accepts five", map[string]string{"RACER_MAX_THREADS": "5", "RACER_ENABLE_RDMA": "false"}, false},
-		{"rdma true accepts six", map[string]string{"RACER_MAX_THREADS": "6", "RACER_ENABLE_RDMA": "true"}, false},
+		{"rdma false raises five", map[string]string{"RACER_MAX_THREADS": "5", "RACER_ENABLE_RDMA": "false"}, true},
+		{"rdma false accepts six", map[string]string{"RACER_MAX_THREADS": "6", "RACER_ENABLE_RDMA": "false"}, false},
 		{"above floor", map[string]string{"RACER_MAX_THREADS": "8", "RACER_ENABLE_RDMA": "true"}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -332,18 +327,21 @@ func TestDataplaneSettingsTableIsEmbedded(t *testing.T) {
 	require.Equal(t, "operator", dataplaneSettings[workload.NVIDIAKey].Owner)
 	require.True(t, dataplaneSettings["RACER_POD_IP"].OperatorSet)
 	require.False(t, dataplaneSettings["RACER_MAX_THREADS"].OperatorSet)
-	require.True(t, dataplaneSettings["RACER_PEER_LISTEN"].Retired)
-	require.False(t, dataplaneSettings["RACER_MAX_THREADS"].Retired)
+	require.NotContains(t, dataplaneSettings, "RACER_PEER_LISTEN")
+	require.NotContains(t, dataplaneSettings, "RACER_SHARES")
+	require.True(t, retiredDataplaneSettings["RACER_PEER_LISTEN"])
+	require.True(t, retiredDataplaneSettings["RACER_SHARES"])
+	require.False(t, retiredDataplaneSettings["RACER_CUDA"])
 }
 
 // The table lists exactly the administrator settings and the wiring the
-// operator sets on every Pod; every other RACER_* entry is retired.
+// operator sets on every Pod.
 func TestDataplaneSettingsSurface(t *testing.T) {
 	var settings, wiring []string
 
 	for name, setting := range dataplaneSettings {
 		switch {
-		case setting.Retired || !strings.HasPrefix(name, "RACER_"):
+		case !strings.HasPrefix(name, "RACER_"):
 		case setting.OperatorSet:
 			wiring = append(wiring, name)
 		default:
@@ -353,7 +351,7 @@ func TestDataplaneSettingsSurface(t *testing.T) {
 
 	require.ElementsMatch(t, []string{
 		"RACER_MAX_THREADS", "RACER_DISK_PERCENT", "RACER_ENABLE_RDMA", "RACER_ENABLE_GPU",
-		"RACER_CONTROL_SEATS", "RACER_NVIDIA", "RACER_LOG", "RACER_PPROF_ENABLED",
+		"RACER_CONTROL_SEATS", "RACER_NVIDIA", "RACER_LOG",
 	}, settings)
 
 	ds, err := workload.DaemonSet(workload.DefaultConfig("custom-system", "racer:v1"))

@@ -35,8 +35,9 @@ var copyBuffers = sync.Pool{New: func() any { return new([copyBufferSize]byte) }
 // WriteTo whenever you only forward bytes; see the package documentation for
 // details.
 //
-// Both methods withhold the last byte of the read until Racer confirms the
-// transfer completed, so a successful read is never silently truncated.
+// Racer sends exactly the selected range with its length up front, so a
+// transfer cut short ends in an error wrapping [io.ErrUnexpectedEOF], never a
+// silent truncation.
 //
 // One goroutine at a time may call Read or WriteTo. Metadata and Close may be
 // called concurrently with them.
@@ -54,18 +55,8 @@ type Object struct {
 	busy bool
 	done bool
 
-	// Owned by the goroutine that is reading (busy).
-	seq        *wire.Sequence
-	first, end uint64
-	pages      uint64
-	delivered  uint64
-	page       wire.Credit
-	inPage     bool
-	lastPage   bool
-	remaining  int64
-	final      [1]byte
-	finalReady bool
-	completed  bool
+	// Body bytes not yet read; owned by the goroutine that is reading (busy).
+	remaining int64
 
 	// Bytes handed to the caller so far, readable from any goroutine.
 	progress atomic.Int64
@@ -76,7 +67,7 @@ type Object struct {
 func (o *Object) Metadata() Metadata { return o.metadata }
 
 // Read copies the next bytes of the object into p. It returns [io.EOF] once
-// the whole selected range has been read and verified complete.
+// the whole selected range has been read.
 //
 // Every byte is copied from the kernel into p. Reads smaller than 4 KiB are
 // staged through an internal buffer and copied twice; use buffers of 32 KiB
@@ -246,13 +237,6 @@ func (o *Object) read(p []byte) (int, error) {
 		return 0, err
 	}
 
-	if o.finalReady {
-		o.finalReady = false
-		p[0] = o.final[0]
-
-		return 1, io.EOF
-	}
-
 	n := int(min(int64(len(p)), o.remaining))
 
 	if err := o.conn.SetReadDeadline(time.Now().Add(o.timeout)); err != nil {
@@ -271,6 +255,11 @@ func (o *Object) read(p []byte) (int, error) {
 
 	if n == 0 {
 		return 0, io.ErrNoProgress
+	}
+
+	if o.remaining == 0 {
+		// Return the last bytes with io.EOF so the connection is released now.
+		return n, io.EOF
 	}
 
 	return n, nil
@@ -309,20 +298,6 @@ func (o *Object) writeTo(w io.Writer) (int64, error) {
 
 		if err != nil {
 			return written, err
-		}
-
-		if o.finalReady {
-			n, err := dst.write(o.final[:])
-			written += n
-			o.progress.Add(n)
-
-			if err != nil {
-				return written, err
-			}
-
-			o.finalReady = false
-
-			continue
 		}
 
 		raw, unix := o.conn.Conn.(*net.UnixConn)
@@ -506,171 +481,13 @@ func (o *Object) copy(dst *destination, buffer []byte) (int64, error) {
 	return written, nil
 }
 
-// advance positions the object at the next unread payload byte, releasing
-// page credits and validating frames along the way. It returns io.EOF once the
-// completion frame has been validated and every byte delivered.
+// advance returns io.EOF once every body byte has been delivered. Racer
+// closes the connection after the body, so the connection is closed here too.
 func (o *Object) advance() error {
-	for o.remaining == 0 && !o.finalReady {
-		if o.inPage {
-			o.inPage = false
+	if o.remaining == 0 {
+		closeQuietly(o.conn)
 
-			if o.lastPage {
-				if err := o.finishLastPage(); err != nil {
-					return err
-				}
-
-				continue
-			}
-
-			if err := o.credit(o.page); err != nil {
-				return err
-			}
-		}
-
-		if o.completed {
-			return io.EOF
-		}
-
-		if o.delivered == o.pages {
-			// An empty range has no pages, only a completion frame.
-			if err := o.readComplete(); err != nil {
-				return err
-			}
-
-			o.completed = true
-			closeQuietly(o.conn)
-
-			return io.EOF
-		}
-
-		f, err := o.readFrame()
-		if err != nil {
-			return err
-		}
-
-		if f.Kind != wire.PageFrame || f.Length == 0 {
-			return failure(wire.ErrorProtocol, "read", errors.New("unexpected frame"))
-		}
-
-		o.delivered++
-		o.page = wire.Credit{Number: f.Number, Length: f.Length}
-		o.inPage = true
-		o.lastPage = o.delivered == o.pages
-
-		o.remaining = int64(f.Length)
-		if o.lastPage {
-			// Withhold the final byte until completion is confirmed.
-			o.remaining--
-		}
-	}
-
-	return nil
-}
-
-// finishLastPage reads the withheld final byte and the completion frame.
-// Racer may wait for the final credit before sending completion, or send
-// completion without reading the credit, so both happen concurrently.
-func (o *Object) finishLastPage() error {
-	if err := o.readFull(o.final[:]); err != nil {
-		return err
-	}
-
-	released := make(chan struct{})
-
-	go func() {
-		defer close(released)
-
-		// The read side decides whether the transfer completed.
-		_ = o.credit(o.page) //nolint:errcheck // See above.
-	}()
-
-	err := o.readComplete()
-
-	closeQuietly(o.conn)
-	<-released
-
-	if err != nil {
-		return err
-	}
-
-	o.completed = true
-	o.finalReady = true
-
-	return nil
-}
-
-func (o *Object) readFrame() (wire.Frame, error) {
-	var raw [wire.FrameSize]byte
-	if err := o.readFull(raw[:]); err != nil {
-		return wire.Frame{}, err
-	}
-
-	f := wire.DecodeFrame(raw)
-	if err := o.seq.Accept(f, "read"); err != nil {
-		return wire.Frame{}, err
-	}
-
-	return f, nil
-}
-
-func (o *Object) readComplete() error {
-	f, err := o.readFrame()
-	if err != nil {
-		return err
-	}
-
-	if f.Kind != wire.CompleteFrame {
-		return failure(wire.ErrorProtocol, "read", errors.New("missing completion"))
-	}
-
-	return nil
-}
-
-func (o *Object) readFull(p []byte) error {
-	for len(p) > 0 {
-		if err := o.conn.SetReadDeadline(time.Now().Add(o.timeout)); err != nil && !errors.Is(err, io.ErrClosedPipe) {
-			return err
-		}
-
-		n, err := o.conn.r.Read(p)
-		p = p[n:]
-
-		_ = o.conn.SetReadDeadline(time.Time{}) //nolint:errcheck // Preserve bytes received before a peer close.
-
-		if err != nil {
-			return truncation(err)
-		}
-
-		if n == 0 {
-			return io.ErrNoProgress
-		}
-	}
-
-	return nil
-}
-
-// credit returns a consumed page's credit so Racer can send another page.
-func (o *Object) credit(page wire.Credit) error {
-	frame := page.Encode()
-
-	err := o.conn.SetWriteDeadline(time.Now().Add(o.timeout))
-	if err == nil {
-		var n int
-
-		n, err = o.conn.Write(frame[:])
-		if err == nil && n != len(frame) {
-			err = io.ErrShortWrite
-		}
-	}
-
-	if clearErr := o.conn.SetWriteDeadline(time.Time{}); err == nil {
-		err = clearErr
-	}
-
-	// Racer may finish and close while a credit is in flight; the next read
-	// reports whether the transfer was actually cut short.
-	if err != nil && !staleConnectionError(err) && !errors.Is(err, io.ErrClosedPipe) && !errors.Is(err, net.ErrClosed) {
-		return err
+		return io.EOF
 	}
 
 	return nil

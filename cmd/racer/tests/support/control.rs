@@ -121,7 +121,6 @@ impl Control {
                         }
                     })
                     .collect(),
-                page_size: racer_wire::object::PageSize::DEFAULT,
             }
             .with_default_pool(),
         ));
@@ -231,7 +230,6 @@ impl Control {
                     (
                         200,
                         wire::encode_enrollment_response(&wire::EnrollmentResponse {
-                            block_devices: None,
                             schema_version: racer_wire::control::SCHEMA_VERSION,
                             cluster: request.cluster,
                             node: NodeId(node.into()),

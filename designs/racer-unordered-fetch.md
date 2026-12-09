@@ -38,7 +38,7 @@ always delivers in order.
 
 - Changing page size, page verification, or zero-copy delivery.
 - Changing eviction policy.
-- Changing how the client grants and releases credits.
+- Changing how the client bounds the read-ahead.
 
 ## Design
 
@@ -63,16 +63,16 @@ State: a delivery cursor `next`, and a fetch window of pages starting at
 `next`. Each window page is one of `Probing` (memory lookup on its owner),
 `Missing`, `Fetching` (direct fill) or `Ready` (page or error).
 
-Window size: at most `range_window_pages` (default 2, maximum 64). Each page
-takes its exact client credit (`Window::reserve`) when it enters the window and
-is marked issued on delivery. So the window is also limited by unreleased
-client credit, and window pages plus delivered, unreleased pages never exceed
-the client's credits. This keeps the existing plaintext floor
-(`(range_window_pages + 1) * PAGE_BYTES`) valid.
+Window size: at most `range_window_pages` (default 4, maximum 64). Each page
+takes a slot of the read's read-ahead window (`Window::reserve`) when it enters
+the fetch window and is marked issued on delivery; the delivery releases it
+once the socket accepted the page. So window pages plus delivered, unsent pages
+never exceed the read-ahead (`Racer-Read-Ahead`, default 2). This keeps the
+existing plaintext floor (`(range_window_pages + 1) * PAGE_BYTES`) valid.
 
 Each poll:
 
-1. Refill the window. A page entering it reserves credit and starts a memory
+1. Refill the window. A page entering it reserves read-ahead and starts a memory
    probe (`cached_page`). Hits become `Ready`. A miss or a failed probe becomes
    `Missing`.
 2. Start a direct fill (`Work::Fetch`, normal Fill) for every `Missing` page
@@ -105,19 +105,15 @@ protocol version 5: peers only exchange fixed page requests.
 
 ### 5. `Racer-Ordered` is removed
 
-- Rust: `ReadKind::Subscription.ordered` and the `racer-ordered` header are
-  removed from `racer_wire::object`. The server ignores unknown headers, so an older
-  SDK that still sends `Racer-Ordered` keeps working.
-- Go: `SubscriptionOptions.Ordered`, the header, its allowlist entries and the
-  `ordered` flag on `Sequence` are removed. `Sequence` always enforces order.
-
-Rollout: an older dataplane treats a missing header as unordered, and the new
-SDK rejects out-of-order pages. Roll the dataplane before the SDK.
+- The `racer-ordered` header is removed; the server ignores unknown headers.
+- Stream reads no longer carry page frames at all: a `GET` returns the raw
+  range, so ordering is implied. Direct reads keep frames, and the Go SDK's
+  `Sequence` rejects out-of-order direct-read frames.
 
 ## Testing
 
 - Read job: memory hits in the window are ready without fetching earlier
   pages first; an out-of-order completion is buffered and delivered in order;
   every window page is filled directly.
-- Go SDK: `Sequence` rejects out-of-order frames; no `Racer-Ordered` header is
-  sent.
+- Go SDK: `Sequence` rejects out-of-order direct-read frames; no
+  `Racer-Ordered` header is sent.

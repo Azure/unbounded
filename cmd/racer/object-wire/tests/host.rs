@@ -1,6 +1,6 @@
-use racer_wire::http::{Codec, Header, MessageHead, StartLine};
-use racer_wire::object::client::{MAX_HEAD_BYTES, RequestParser};
-use racer_wire::object::{CacheKey, Error};
+use racer_object_wire::http::{Codec, Header, MessageHead, StartLine};
+use racer_object_wire::object::client::{MAX_HEAD_BYTES, RequestParser};
+use racer_object_wire::object::{CacheKey, Error};
 
 fn request(method: &str, host: &str) -> MessageHead {
     MessageHead {
@@ -18,7 +18,7 @@ fn request(method: &str, host: &str) -> MessageHead {
 #[test]
 fn host_accepts_only_surrounding_http_ows_for_head_and_post() {
     let parser = RequestParser::new(MAX_HEAD_BYTES);
-    for method in ["HEAD", "POST"] {
+    for method in ["HEAD", "GET"] {
         for host in [
             "racer",
             " racer",
@@ -38,7 +38,7 @@ fn host_accepts_only_surrounding_http_ows_for_head_and_post() {
 #[test]
 fn raw_http_host_ows_survives_decoding_and_parses() {
     let parser = RequestParser::new(MAX_HEAD_BYTES);
-    for method in ["HEAD", "POST"] {
+    for method in ["HEAD", "GET"] {
         for host in ["racer", " racer", "\tracer", "  racer \t", " \t racer\t  "] {
             let raw = format!(
                 "{method} /v1/objects/{} HTTP/1.1\r\nHost:{host}\r\nContent-Length: 0\r\n\r\n",
@@ -64,7 +64,7 @@ fn raw_http_host_ows_survives_decoding_and_parses() {
 #[test]
 fn host_still_requires_one_matching_value() {
     let parser = RequestParser::new(MAX_HEAD_BYTES);
-    for method in ["HEAD", "POST"] {
+    for method in ["HEAD", "GET"] {
         for host in [
             "",
             " \t ",
@@ -91,12 +91,11 @@ fn host_still_requires_one_matching_value() {
 #[test]
 fn host_normalization_does_not_normalize_numeric_or_opaque_fields() {
     let parser = RequestParser::new(MAX_HEAD_BYTES);
-    for method in ["HEAD", "POST"] {
+    for method in ["HEAD", "GET"] {
         for host in ["racer", " \tracer\t "] {
             for (name, value) in [
                 ("Content-Length", "0"),
-                ("Racer-Page-Credits", "2"),
-                ("Racer-Byte-Credits", "33554432"),
+                ("Racer-Read-Ahead", "2"),
                 ("Authorization", "Bearer token"),
                 ("Racer-Metadata", "a,\\b"),
             ] {

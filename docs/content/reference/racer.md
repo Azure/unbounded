@@ -62,9 +62,9 @@ spec:
 
 Each cache's weighted share of a resource is `capacity * priority / sum of all
 priorities`. Memory shares count active caches. If all counted priorities are
-0, shares are equal. Shares apply to disk, the pending write queue, and memory:
-plaintext (working memory held by readers) and ciphertext (the only data the
-memory cache retains). Request-serving resources such as request context,
+0, shares are equal. Shares apply to memory: plaintext (working memory held by
+readers) and ciphertext (the only data the memory cache retains). Disk is not
+shared by priority: segment eviction is a plain CLOCK over read heat. Request-serving resources such as request context,
 connections, and in-flight fetches are split equally between active caches
 regardless of priority, so a priority 0 cache can still serve requests.
 Plaintext and ciphertext also keep a per-cache working allowance of one range
@@ -74,15 +74,15 @@ smaller, so a read can still be rejected with Overloaded. Each I/O worker
 computes shares on its own; pages are spread across workers by hash, so this
 is close to a node-wide share.
 
-A cache above its share is over share. Under pressure, eviction prefers data
-from over-share caches. Scans are bounded, so this is a preference, not a
+A cache above its memory share is over share. Under pressure, memory-cache
+eviction prefers data from over-share caches. Scans are bounded, so this is a preference, not a
 guarantee. Idle capacity is still used by any cache, so a cache can grow past
 its share while others do not need the space. Priority is not a quota or a
 reservation, and nodes do not coordinate.
 
-Priority 0 has no weighted share when competing with positive-priority caches.
-The cache keeps its working allowance, is preferred for eviction, and is still
-cached while capacity is idle.
+Priority 0 has no weighted memory share when competing with positive-priority
+caches. The cache keeps its working allowance, is preferred for memory-cache
+eviction, and is still cached while capacity is idle.
 
 Memory-cache entries do not expire with time at normal memory pressure. An
 entry leaves the memory cache only when its space is needed: a new read or
@@ -258,9 +258,9 @@ runs a privileged UID 0 container with these host paths:
 | Host path | Use |
 |-----------|-----|
 | `/var/lib/racer/identity` | Node identity state; keep it across restarts and upgrades |
-| `/var/lib/racer/slabs` | Slab files and checkpoints; must stay writable in device mode too |
+| `/var/lib/racer/slabs` | Slab files and checkpoints |
 | `/run/racer` | Client and origin sockets |
-| `/dev`, mounted read-only at `/host/dev` | Optional [raw cache devices](#raw-device-storage) |
+| `/dev`, mounted read-only at `/host/dev` | `disk/by-id` names for `/debug/hardware` |
 
 Every admitted connection is a file descriptor. At startup the
 dataplane computes the descriptors its final budgets need: 1,024, plus its
@@ -310,7 +310,6 @@ Keys below use the `racer.unbounded-cloud.io/` prefix unless shown in full.
 | Label `unbounded-cloud.io/site` | Canonical Site boundary for RDMA; absent or empty means HTTP-only |
 | Annotation `shares` | Positive decimal `uint32` placement weight, where 4 is one median node; overrides the weight from reported capacity |
 | Annotation `rdma-nics` | Administrator NIC/rail policy; see [RDMA](#rdma); explicit `[]` disables eligibility |
-| Annotation `block-devices` | Startup-only regex selecting raw cache devices by `disk/by-id` basename; see [raw-device storage](#raw-device-storage) |
 
 Each dataplane writes its usable disk cache capacity and NIC report to its own
 Pod's `racer.unbounded-cloud.io/report` annotation. When every member reports
@@ -322,7 +321,7 @@ multiplies `shares` annotations by 4. Otherwise every member weighs 4, or its
 are no longer runtime state.
 
 Malformed membership annotations retain admitted attributes; invalid new nodes are omitted.
-Site uses current labels. Invalid `block-devices` selectors instead fall back to slab files.
+Site uses current labels.
 
 ## Dataplane configuration
 
@@ -362,14 +361,13 @@ error that names the variable, the value, and the rule.
 
 | Variable | Default | Accepted | Description |
 | --- | --- | --- | --- |
-| `RACER_MAX_THREADS` | Unset: no cap | 3..2^64-1 | Total I/O, crypto, job, Azure token, RDMA owner (when RDMA is enabled), and managed control threads. The one job thread encodes checkpoints and the Azure token thread refreshes node-wide credentials. The table minimum is the lowest cap an earlier release accepted, so an old value passes validation; managed deployments raise a lower cap to 6, or 5 when `RACER_ENABLE_RDMA` is `false`, and log a warning. Kernel io_uring workers are not counted. |
-| `RACER_DISK_PERCENT` | Unset: automatic | 1..95 % | Percentage of the slab directory's filesystem the file-mode cache may use, reduced so the filesystem stays at most 95% full. Unset sizes it automatically: a filesystem mounted at the slab directory itself may fill to 95%; on any other filesystem the cache takes at most 50% and keeps it at most 75% full, below the kubelet's default image garbage collection (85%) and eviction (90%) thresholds. A restart keeps the current slab size while it fits, unless the new size is at least 25% larger. Ignored in device mode. |
+| `RACER_MAX_THREADS` | Unset: no cap | 3..2^64-1 | Total I/O, crypto, job, Azure token, diagnostics, RDMA owner (when RDMA is enabled), and managed control threads. The one job thread encodes checkpoints, the Azure token thread refreshes node-wide credentials, and the diagnostics thread serves HTTP. The table minimum is the lowest cap an earlier release accepted, so an old value passes validation; managed deployments raise a lower cap to 7, or 6 when `RACER_ENABLE_RDMA` is `false`, and log a warning. Kernel io_uring workers are not counted. |
+| `RACER_DISK_PERCENT` | Unset: automatic | 1..95 % | Percentage of each slab directory's filesystem the cache may use, reduced so the filesystem stays at most 95% full. Unset sizes it automatically: a filesystem mounted at the slab directory itself may fill to 95%; on any other filesystem the cache takes at most 50% and keeps it at most 75% full, below the kubelet's default image garbage collection (85%) and eviction (90%) thresholds. A restart keeps the current slab size while it fits, unless the new size is at least 25% larger. |
 | `RACER_ENABLE_RDMA` | `auto` | `auto`, `true`, `false` | `auto` uses native RDMA when built in and ports exist at startup; `true` reserves RDMA resources even without ports; `false` turns it off. A device lost after startup stays disabled until the process restarts. |
 | `RACER_ENABLE_GPU` | `auto` | `auto`, `true`, `false` | `auto` turns GPU reads on at the first `gpu-read` if a usable GPU is found; `true` sets GPUs up at startup and fails without one; `false` turns them off. |
 | `RACER_CONTROL_SEATS` | `auto` | text | `auto` runs 2 seats up to 64 members, 3 up to 2,304, then `ceil(sqrt(members) / 16)` up to 16, and shrinks only once 25% more members would still need fewer; a decimal from 1 to 16 fixes the count. |
 | `RACER_NVIDIA` | Unset: `env` | `off`, `env`, `cdi` | How the operator asks the container runtime for NVIDIA driver libraries. Read by the operator from `racer-settings`; the dataplane ignores it. |
 | `RACER_LOG` | `info` | `off`, `error`, `warn`, `info`, `debug`, `trace` | Maximum level for diagnostic events on stderr. `debug` adds flight, candidate and admission forensics; `trace` also adds per-gate events. Operational logs are always written. |
-| `RACER_PPROF_ENABLED` | `false` | `true`, `false` | Serve CPU profiles on the diagnostics listener. |
 
 #### Set by the operator
 
@@ -398,18 +396,20 @@ another node.
 
 Automatic sizing considers CPU affinity, quota, NUMA locality, and progress reserves.
 Without `RACER_MAX_THREADS`, one unpinned control thread, the checkpoint job
-thread, and the Azure token refresher run alongside the automatically sized
+thread, the Azure token refresher, and the diagnostics thread run alongside the automatically sized
 I/O and crypto workers. With a cap, each consumes one slot. Node-wide budgets
 divide by final I/O worker count, not crypto thread count.
-File-backed storage is sized from the slab filesystem and, like raw-device
-capacity, divided among them. Admission budgets are not RSS limits: allocator,
+Slab storage is sized from the slab filesystems and divided among them. Admission budgets are not RSS limits: allocator,
 TLS, and filesystem cache are additional.
 
 ### File storage
 
-Without raw devices, each I/O worker keeps its cache in one slab file,
-`worker-<id>-slab-0.dat` in `/var/lib/racer/slabs`. Startup sizes the slabs
-from the filesystem that holds the directory. Space other files use counts against the
+Each I/O worker keeps its cache in one slab file, `worker-<id>-slab-0.dat`
+in `/var/lib/racer/slabs`. Racer does not use raw block devices; to cache on
+several local disks, mount a filesystem from each disk and list the mount
+points in `RACER_SLAB_DIRECTORIES`. I/O workers are spread over the
+directories in turn, and checkpoints stay in `/var/lib/racer/slabs`. Startup
+sizes the slabs from the filesystem that holds each directory. Space other files use counts against the
 budget; space Racer's own slab files already hold does not:
 
 - When a filesystem's root is mounted at the slab directory itself, such as a
@@ -421,7 +421,9 @@ budget; space Racer's own slab files already hold does not:
 - `RACER_DISK_PERCENT` replaces the automatic share, still keeping the
   filesystem at most 95% full.
 
-The budget is divided evenly among workers and rounded down to whole segments.
+Each directory's budget is divided evenly among its workers and rounded down
+to whole segments; every worker then uses the smallest slab size any directory
+fits.
 The segment size follows the slab size:
 64 MiB below 2 GiB per worker, 256 MiB below 32 GiB, and 1 GiB from 32 GiB. Each
 slab holds at least three segments, and more than the free-segment reserve,
@@ -432,70 +434,8 @@ the filesystem size and free space, whether the filesystem is dedicated, the
 budget, the chosen sizes, and the reason (`derived`, `override`, `sticky`,
 `minimum`, or `configured`).
 
-The disk page index and checkpoint budget are sized from the slabs as in
-raw-device mode below.
+The disk page index and checkpoint budget are sized from the slabs:
 
-New and resized slab files reserve their blocks with `fallocate`, so the space is
-taken at startup rather than as the cache fills. On a filesystem without
-`fallocate` support, or without room, the file stays sparse and startup logs
-why. A write to a sparse slab that finds the filesystem full is discarded and
-counted as `write_failed_no_space`.
-
-### Raw-device storage
-
-Set the Node annotation `racer.unbounded-cloud.io/block-devices` to a regex over
-basenames in `/host/dev/disk/by-id`, not full paths. On nodes without udev, where
-`/host/dev/disk/by-id` does not exist, the selector instead matches the kernel
-names in `/sys/block` (such as `nvme1n1`) and, for NVMe devices, the name udev
-would give them (`nvme-<model>_<serial>`, whitespace replaced by `_`), so the
-same selector works on both. The selector is limited to
-1 KiB (1,024 bytes) and compiled with Rust's `regex` crate. Invalid or oversized
-values fall back to file-backed slabs. Matching is **unanchored**:
-use `^` and `$` to avoid unintended substring and partition matches.
-
-Discovery runs once after startup enrollment. Changing or removing the annotation
-does not change a running layout or trigger a rollout; restart the affected
-dataplane to apply it. An absent/empty selector, Rust compile failure, discovery
-failure, no usable matches, or too few segments for all workers' reserves falls
-back to file-backed slabs. Rejected candidates are skipped with diagnostics;
-remaining usable devices can still be selected. Aliases for one device are
-deduplicated.
-
-**Selected devices are overwritten except for reserved guards. There is no
-general filesystem or data-signature check, formatting step, or preservation of
-cache-area contents.** Racer skips
-devices with child partitions, active holders, read-only state, or visible mounts.
-It opens devices with `O_RDWR | O_DIRECT | O_EXCL`. A device whose open fails
-with `EBUSY`, for example while a replaced dataplane is still releasing its
-claim, is retried every 250 ms for up to 120 seconds;
-all busy devices share that one deadline. Devices still busy at the deadline
-are skipped. Other rejections, including active holders, are not retried.
-These checks are not proof that a device is safe to erase. A partition itself is
-allowed: a broad selector can overwrite an unmounted OS or data partition.
-Select only dedicated disposable cache devices after checking each match.
-
-The first and last **1 MiB (1,048,576 bytes)** of each device are reserved and must
-already be entirely zero. Startup reads each full guard through the same held
-exclusive `O_DIRECT` descriptor, using one aligned 1 MiB buffer. Nonzero bytes,
-short reads, I/O errors, or unsupported alignment reject that device. Racer never
-zeros the guards or bypasses partition, holder, or mount checks. Clearing old
-contents is a separate operator-approved operation, not an automatic repair.
-Keeping cache records out of these ends prevents cache data from looking like a
-partition table or filesystem signature; it is not proof against every partition parser.
-
-The managed privileged container mounts host `/dev` read-only at `/host/dev`.
-This protects directory entries, **not device contents**: raw writes are
-intentional. `/var/lib/racer/slabs` still holds `checkpoint.0` and `checkpoint.1`
-and must remain writable and available.
-
-Device mode uses `floor((device_bytes - 2 MiB) / segment_bytes)` segments per
-device, at offsets `1 MiB + k * segment_bytes`. These are split among
-the final I/O workers with remainder segments assigned to workers. Each device's
-subsegment tail is unusable. The normal per-worker
-free-segment reserve, record headers, AEAD tags, alignment padding, and record
-packing reduce payload capacity. Hard limits can reduce it further:
-
-- At most 1,000,000 segments per worker, also bounded by signed 64-bit byte offsets.
 - Each worker's page index grows to the larger of its estimated full-page capacity
   after reserves and its share of 65536 node-wide entries, capped at
   1,000,000 entries. The estimate includes the largest record header, AEAD tag,
@@ -509,34 +449,103 @@ packing reduce payload capacity. Hard limits can reduce it further:
 Plan memory for the larger index, resident heat tracking, segment tables, and
 checkpoint scratch, not just the configured admission budgets. The automatic
 checkpoint budget is not an RSS limit or a guarantee that a full cache can be
-checkpointed. Limit warnings explain discarded capacity and checkpoint pressure.
+checkpointed.
+
+New and resized slab files reserve their blocks with `fallocate`, so the space is
+taken at startup rather than as the cache fills. On a filesystem without
+`fallocate` support, or without room, the file stays sparse and startup logs
+why. A write to a sparse slab that finds the filesystem full is discarded and
+counted as `write_failed_no_space`.
+
+### Segment tails
 
 Each segment holds only whole page records. A record is one 16 MiB page, the
 largest record header (20 KiB), and a 16-byte AEAD tag, rounded up to the
-devices' direct-I/O alignment: 16,801,792 bytes (16 MiB + 24 KiB) with 4 KiB
+direct-I/O alignment: 16,801,792 bytes (16 MiB + 24 KiB) with 4 KiB
 alignment. The remaining `segment_bytes mod record_bytes` of every segment is
 unused tail (`racer_segment_tail_bytes`):
 
-| Segment size | Records per segment | Tail per segment (4 KiB alignment) | Share of device |
+| Segment size | Records per segment | Tail per segment (4 KiB alignment) | Share of slab |
 | --- | --- | --- | --- |
 | 64 MiB | 3 | 16,703,488 bytes | about 24.9% |
 | 256 MiB | 15 | 16,408,576 bytes | about 6.1% |
-| 1 GiB (device default) | 63 | 15,228,928 bytes | about 1.4% |
+| 1 GiB | 63 | 15,228,928 bytes | about 1.4% |
 
 Only an exact multiple of the record size has no tail. That size is not a power
-of two and depends on device alignment, so Racer does not round the segment size.
-When the tail is 10% or more, Racer logs a startup warning with the record
-size, the unused bytes per segment and across all segments, and the share
-1 GiB would leave. Changing the segment size starts the cache cold.
+of two and depends on direct-I/O alignment, so Racer does not round the segment
+size. Changing the segment size starts the cache cold.
 
-Checkpoints bind each worker to
-file mode or its raw-device IDs, sizes, and segment offsets. The raw-layout
-digest also includes both guard sizes. Each checkpoint candidate is
-validated for the whole node: one mismatched worker rejects the entire candidate.
-A changed device layout, storage mode, worker count, or incompatible
-geometry rejects recovery and starts cold when no compatible checkpoint remains.
+### Checkpoints
+
+Each I/O worker writes its own checkpoint, alternating between
+`checkpoint.0` and `checkpoint.1` in `/var/lib/racer/slabs/worker-<id>`,
+every 5 seconds while its index or segment table changed, and once more
+after drain. A checkpoint copies the worker's segment table and disk index
+while writes and segment reuse continue: no write waits for it, so it is a
+hint, not a consistent cut. It keeps only entries its own segment table
+covers. After a restart, each worker installs its newest compatible
+checkpoint; a mapping whose record was overwritten after the checkpoint was
+taken fails the record's page, generation, or AEAD check on its first read
+and becomes a miss. A changed worker count, incompatible geometry, another
+cluster, or another page size starts that worker cold when no compatible
+checkpoint remains.
 Racer does not scan payloads to rebuild the index or migrate cached data. Preserve
 cluster and node identity state; it is separate from disposable cache checkpoints.
+
+### Client protocol
+
+Applications talk to the dataplane over HTTP/1.1 on the cache's client socket.
+Every request carries `Host: racer` and names the object by its 64-character
+lowercase hex key. `Racer-Metadata` and `Authorization` are passed to the
+origin byte for byte.
+
+Metadata:
+
+```
+HEAD /v1/objects/<key> HTTP/1.1
+Host: racer
+If-Match: "<etag>"                  optional
+```
+
+A success is `200` with `Content-Length` set to the object length, `ETag`,
+`Racer-Expires-At` (Unix milliseconds), and `Racer-Content-Type` when the
+origin reported one. There is no body.
+
+Reading an object:
+
+```
+GET /v1/objects/<key> HTTP/1.1
+Host: racer
+Range: bytes=<first>-<last>         optional; also bytes=<first>- and bytes=-<n>
+If-Match: "<etag>"                  optional
+Racer-Read-Ahead: <pages>           optional, 1 to 64, default 2
+```
+
+- Without `Range` a success is `200` and the body is the whole object. With
+  `Range` it is `206` with `Content-Range: bytes <first>-<last>/<length>`, and
+  the body is that range. Either way `Content-Length` is the exact body length,
+  and the response carries `ETag`, `Racer-Expires-At`, the optional
+  `Racer-Content-Type`, `Content-Type: application/octet-stream` and
+  `Connection: close`.
+- The body is the raw plaintext. The dataplane authenticates every page before
+  it sends any byte of it, and if the read fails after the response head, it
+  closes the connection before `Content-Length` bytes were sent. A body shorter
+  than `Content-Length` is therefore always a failed read, never a complete
+  one.
+- `Racer-Read-Ahead` bounds how many 16 MiB pages the dataplane holds for the
+  read ahead of the socket, including the one being sent. Each page is released
+  once the socket accepted all of it. The client sends nothing after the
+  request head.
+- `POST` on this path is `405` with `Allow: GET, HEAD, POST`; `POST` is only
+  used for host reads and GPU reads.
+
+Errors have an empty body (`Content-Length: 0`): `400` for a malformed request,
+`401` and `403` from the origin, `404`, `405`, `412` when the `If-Match` version
+is not available, `416` with `Content-Range: bytes */<length>`, `431` for an
+oversized head, `502` for a bad origin answer and `503` when the dataplane or
+origin is unavailable.
+
+Pages are always 16 MiB; only the last page of an object may be shorter.
 
 ### Range reads
 
@@ -555,9 +564,8 @@ them in any order:
   own live scope and budget retries. There is no leader election or handover,
   and a finished flight is not kept for late joiners.
 
-The window is four pages, also limited by the client's
-unreleased credits. Clients cannot choose the order. The `Racer-Ordered` request
-header is no longer used and is ignored.
+The window is `RACER_RANGE_WINDOW_PAGES` pages (four by default), also
+limited by the read's `Racer-Read-Ahead`. Clients cannot choose the order.
 
 `RACER_PAGE_HEDGE_DELAY_MS`, `RACER_PAGE_HEDGE_SLOTS`, and
 `RACER_PAGE_HEDGE_BYTES` are retired and ignored.
@@ -585,10 +593,15 @@ Racer-Destination-Length: <length>
 - The dataplane answers 400 if there is no descriptor, more than one, a
   descriptor on any other request, a file that is not regular, or a length
   smaller than the range. Range and version errors keep their usual statuses.
-- A success has `Racer-Delivery: host`. The body uses the normal frames, but
-  page frames carry no data: a page frame means that page is already in the
-  file. The last frame is the usual completion frame. The client sends no
-  credits.
+- A success is `200` with `Racer-Delivery: host`, `Racer-Object-Length`,
+  `Racer-Range-Start` and `Racer-Range-End` (exclusive). The body is a series
+  of 21-byte frames, `Content-Length` being `21 * (pages + 1)`. Each frame is
+  a kind byte, then a big-endian 8-byte page number, 8-byte object offset and
+  4-byte length. A page frame (kind 1) means that slice of the range is
+  already in the file; page frames come in page order. The read ends with a
+  completion frame (kind 2) carrying the page count and the byte count, with
+  length 0. `Racer-Read-Ahead` is ignored; the dataplane paces direct reads
+  itself.
 - If the read fails partway, the connection closes without the completion frame
   and the file may hold partial data.
 - If the file is a `memfd` created with `MFD_ALLOW_SEALING`, carries the
@@ -741,7 +754,7 @@ loaded.
 | Method | Path | Purpose |
 |--------|------|---------|
 | `PUT` | `/v1/prefetches/{id}` | Create or update a ticket |
-| `GET` | `/v1/prefetches/{id}` | Ticket status; query `wait`, `coverage`, `refs`, `cursor` |
+| `GET` | `/v1/prefetches/{id}` | Ticket status; optional query `refs` |
 | `DELETE` | `/v1/prefetches/{id}` | Cancel a ticket |
 | `GET` | `/v1/prefetches` | List this cache's tickets on this node |
 
@@ -861,13 +874,11 @@ stay visible for 5 minutes after expiry or cancel.
     "admitted": 1090519040,
     "failed": 16777216
   },
-  "coverage": {"resident_bytes": 1073741824, "observed_at_ms": 1793749811000},
   "refs": [
     {"index": 1, "key": "60303ae2...c752", "etag": null,
      "offset": 0, "length": 16777216, "outcome": "failed",
      "error": "version_changed"}
-  ],
-  "next_cursor": null
+  ]
 }
 ```
 
@@ -905,18 +916,9 @@ cache; normal eviction can remove them later.
 
 Query parameters:
 
-- `wait=<duration>` waits until the ticket settles or the time ends, then
-  returns status with `200` either way. Use Go-style units `ms`, `s`, or `m`
-  (`500ms`, `30s`, `2m`). The limit is `60s`; larger is
-  `400`. Closing the connection ends the wait.
-- `coverage=1` asks the owners which pages of the wanted set they hold now and
-  adds `coverage`. It is a snapshot taken at `observed_at_ms`, not a promise.
-  Owners that do not answer before the request deadline count as not holding
-  the page, so `resident_bytes` is a lower bound.
-- `refs=failed` or `refs=all` adds per-ref results, 256 per response. Pass
-  `next_cursor` back as `cursor` for the next page. A cursor from another
-  position is `400`. `index` is the ref position in the `PUT`. `outcome` is
-  `succeeded`, `failed`, or `pending`. `etag` is the resolved ETag, or `null`.
+- `refs=failed` or `refs=all` adds per-ref results. `index` is the ref position
+  in the `PUT`. `outcome` is `succeeded`, `failed`, or `pending`. `etag` is the
+  resolved ETag, or `null`.
 
 Ref `error` values:
 
@@ -931,7 +933,7 @@ Ref `error` values:
 | `invalid_range` | The offset is past the object end |
 
 `GET /v1/prefetches` returns `{"prefetches": [...]}`: summaries sorted by id,
-without `refs` or `coverage`.
+without `refs`.
 
 `DELETE` returns `200` with the `CANCELLED` status and reason `client`. It
 releases interest. Fills in flight finish and nothing is evicted.
@@ -1013,7 +1015,6 @@ All prefetch metrics have a `priority` label.
 | `racer_prefetch_demand_wait_seconds` | histogram | Time from a read joining a prefetch fill to fill completion |
 | `racer_prefetch_retries_total` | counter | Page retries |
 | `racer_prefetch_deferrals_total` | counter | Owner "retry later" answers |
-| `racer_prefetch_throttle_seconds_total` | counter | Time spent waiting on owner limits |
 | `racer_prefetch_window_updates_total` | counter | Accepted ticket updates |
 | `racer_prefetch_window_dropped_bytes_total` | counter | Bytes dropped from the wanted set by updates |
 | `racer_prefetch_tickets` | gauge | Tickets on the node |
@@ -1038,26 +1039,17 @@ A budget too small for the final worker count fails startup rather than growing
 implicitly. Bloom false positives can retain extra pages but cannot suppress
 independent reader detection; history is never authorization or proof of integrity.
 
-Bounded exact resident heat entries use the worker's disk page-index capacity plus
-its pending-write queue capacity. Heat saturates at three and decays lazily by
-one per 60 seconds, independently of history rotation. Current ownership adds a
-soft eviction preference, not a pin; owned pages remain evictable. History and
-heat are process-local hints, not checkpoint state. `disabled` restores owned-only
-disk admission and neutral eviction scores; resource budgets, integrity checks,
-and authorization still apply. Configuration values are validated even when the
-policy is disabled.
+Each disk segment keeps a read heat. Disk eviction is a CLOCK: the hand visits
+at most 64 sealed segments per pass, halving each one's heat, and evicts the
+coldest. Ownership and ClusterCache priority do not affect disk eviction, and
+owned pages are evictable like any other. History and heat are process-local
+hints, not checkpoint state. `disabled` restores owned-only disk admission;
+resource budgets, integrity checks, and authorization still apply.
+Configuration values are validated even when the policy is disabled.
 
-[ClusterCache priority](#priority) runs before the score. Each eviction ranks a
-bounded set of candidate pages, first by whether their cache is over share,
-then by score, then by age. Candidates come first from the most over-share
-caches, so an over-share page is normally evicted before any under-share page.
-An under-share page can still go first when the over-share candidates are held.
-An over-share page never replaces an under-share page in a full pending write
-queue. Segment reclamation favors
-segments that hold mostly over-share data; under-share pages in a recycled
-segment are still lost. A non-owned page is not admitted when its cache is over
-share and the worker has no free segments beyond the reserve. Owned pages are
-always admitted. Held pages are never evicted.
+The pending write queue is first in, first out: a full queue refuses new
+pages, and memory pressure discards the oldest queued writes first. Held
+pages are never evicted.
 
 Ownership hints are computed on demand from the current accepted placement.
 Each lookup scores at most one pool of 256 members and keeps no cross-request
@@ -1087,52 +1079,31 @@ classification affects subsequent events only, never rewrites old counters.
 | `racer_disk_class_read_payload_bytes_total{classification}` | Logical page payload bytes returned successfully by StoreReader after framing and mapping checks |
 | `racer_disk_pending_payload_bytes` | Total logical payload bytes owned by pending writes, including submitted writes until cleanup |
 | `racer_disk_indexed_payload_bytes` | Total logical payload bytes in retained index mappings, including restored mappings |
-| `racer_cache_disk_resident_bytes{cache}` | Gauge of logical payload bytes in retained index mappings for one ClusterCache, summed over workers |
-| `racer_cache_disk_share_bytes{cache}` | Gauge of the ClusterCache's fair share of disk, summed over workers. Only published ClusterCaches have series; see [Priority](#priority) |
-| `racer_retention_share_rejected_total` | Optional (non-owned) pages not written to disk because their ClusterCache was over its share and free segments were at the reserve |
+| `racer_cache_disk_resident_bytes{cache}` | Gauge of stored record bytes (headers, tags, and padding included) in retained index mappings for one ClusterCache, summed over workers. Only published ClusterCaches have series |
 | `racer_disk_publications_total` | Queued page writes that completed and were published to the disk index |
 | `racer_dirty_discards_total` | Queued page writes (accepted persistence attempts) dropped without a publication, all reasons |
 | `racer_dirty_discard_reasons_total{reason}` | The same discards split by reason, listed below |
-| `racer_dirty_write_deferred_total` | Writes kept queued because no free segment or index entry could be reclaimed during a checkpoint |
-| `racer_checkpoint_encode_nanoseconds_sum` | Total time spent validating and encoding periodic checkpoint cuts on the checkpoint helper thread. Segment reuse stays frozen on every worker for at least this long per cut |
-| `racer_checkpoint_encode_nanoseconds_count` | Checkpoint cuts validated and encoded, including cuts later skipped as unchanged or rejected |
+| `racer_checkpoint_encode_nanoseconds_sum` | Total time spent validating and encoding periodic worker checkpoints on the checkpoint helper thread |
+| `racer_checkpoint_encode_nanoseconds_count` | Worker checkpoints validated and encoded, including ones later skipped as unchanged or rejected |
 | `racer_free_segments` | Gauge of free segments, summed over workers, refreshed as writes complete |
-| `racer_free_segment_target` | Gauge of the free segments reclamation keeps ready, summed over workers; see below |
+| `racer_free_segment_target` | Gauge of the free segments reclamation keeps ready (the free-segment reserve), summed over workers |
 
 Each worker's writer keeps up to 8 page writes in flight, submitting the next
-queued page as each write completes. A periodic checkpoint holds back new
-writes on a worker only until that worker has copied its snapshot. After that,
-writes continue into free segments while segment eviction and reuse stay frozen
-until the checkpoint is published. A write that finds no free segment or
-index entry during that window is not discarded: the page stays queued, the
-worker stops starting new writes, and it retries once the checkpoint finishes.
-Each such deferral counts in `racer_dirty_write_deferred_total`. Outside a
-checkpoint, a write that still finds no space after reclamation fails and is
-discarded. Failed writes are logged at most once every 10 seconds per worker
-with `stage=persist` and the cause.
+queued page as each write completes. Checkpoints never hold back writes. A
+write that still finds no free segment or index entry after reclamation
+fails and is discarded. Failed writes are logged at most once every 10
+seconds per worker with `stage=persist` and the cause. Reclamation evicts
+whole segments by metadata only: it copies, reads, and trims nothing.
 
-Because a checkpoint freezes segment reuse, writes during that window can only
-fill segments that were already free. Each worker therefore adapts how many
-free segments it keeps ready (`racer_free_segment_target`). It starts at
-the free-segment reserve, two segments. When a checkpoint ends, the target
-becomes the reserve plus 1.5 times the free segments that checkpoint consumed.
-If a write was deferred during it, the target doubles instead. Lower demand
-lowers the target gradually, never below the reserve. The target is capped at
-one eighth of the worker's segments, because free segments hold no cached
-pages. Reclamation evicts whole low-value segments by metadata only: it copies,
-reads, and trims nothing.
-
-On raw devices, the part of each segment after its last whole page record is
-unused (`racer_segment_tail_bytes`). See [Raw-device storage](#raw-device-storage)
-for the arithmetic and the startup warning.
+The part of each segment after its last whole page record is unused
+(`racer_segment_tail_bytes`). See [Segment tails](#segment-tails) for the
+arithmetic.
 
 `reason` takes these values:
 
 | Reason | Meaning |
 | --- | --- |
-| `displaced` | The writer queue was full, so a lower-ranked queued page made room for a new one |
 | `memory_pressure` | A queued page's ciphertext or staging memory was reclaimed for other work, such as new fills |
-| `owned_reclaim` | A queued optional page was dropped to make room for an owned page's persistence |
 | `write_failed_no_space` | The write failed because no free segment was available after reclamation, or the filesystem holding a sparse slab file was full |
 | `write_failed_index_full` | The write failed because no index entry was available after reclamation |
 | `write_failed_io` | The write failed with a device or OS I/O error |
@@ -1147,10 +1118,8 @@ For per-disk utilization as a percentage, use:
 100 * racer_disk_used_bytes / racer_disk_size_bytes
 ```
 
-The `disk` label is `device:<by-id basename>` for raw devices and
-`file:worker-<id>-slab-0.dat` for file-backed slabs. Workers sharing a device
-contribute only their assigned segments. Size excludes device guards, unused
-tails outside assigned segments, and unassigned capacity. Used bytes include
+The `disk` label is `file:worker-<id>-slab-0.dat`. Size excludes unused tails.
+Used bytes include
 failed-write reservations and records whose index mappings were removed, until
 their segments are recycled. These gauges measure Racer's reserved record space,
 not filesystem allocation or whole-device fullness. Sealed segment tails and
@@ -1379,11 +1348,10 @@ the CA. Seats and dataplanes apply the same rule.
 | `/metrics` | Prometheus metrics, including `racer_ready` and `racer_live` |
 | `/debug/membership` | Applied membership state |
 | `/debug/failures` | Bounded failure diagnostics |
-| `/debug/aead`, `/debug/decrypt-failures`, `/debug/send-tag` | Bounded crypto and tag check failure details |
+| `/debug/aead`, `/debug/decrypt-failures` | Bounded crypto failure details |
 | `/debug/terminal` | Bounded final-outcome records |
-| `/debug/hardware` | Live JSON report of block devices, RDMA devices, and Racer's claimed disks and RDMA rails |
+| `/debug/hardware` | Live JSON report of block devices, RDMA devices, and Racer's RDMA rails |
 | `/debug/config` | JSON of the effective startup sizing: I/O workers, crypto helpers, memory cap and its source, node-wide byte budgets, connection ceilings, and file descriptor limits |
-| `/debug/pprof/profile?seconds=30` | Opt-in native CPU profile |
 
 The former `/debug/admission-final`, `/debug/candidate-final`,
 `/debug/gate-events`, and `/debug/flight-expiry` endpoints are removed. Their
@@ -1392,72 +1360,29 @@ expiry, candidate-final, and admission-final events, and `RACER_LOG=trace`
 also enables per-gate events. They use the same `racer: stage=...` format as
 other dataplane logs. The default `info` level leaves them disabled.
 
-`/metrics` is sent with chunked transfer encoding, so its size grows with the
-cache catalog without a fixed limit. Counters wrap at 2^64; Prometheus treats
-the wrap as a counter reset.
+`/metrics` is rendered on the blocking diagnostics thread. Counters wrap at
+2^64; Prometheus treats the wrap as a counter reset.
 
 `/debug/hardware` reads sysfs on every request. It never opens block devices.
-The read runs on a helper thread, so a slow read does not delay health checks.
-Values it cannot read are `null`, and section failures are listed in `errors`.
-It returns 503 `response_too_large` if the JSON does not fit in one response
-(about 64 KiB), or if discovery exceeds its fixed working-memory budget, which
-can happen on hosts with very many block or RDMA devices. Attribute files
-larger than 4 KiB are reported as `null`. Only one report is built at a time: a request made while another
-is still running returns 409 `busy`. A report that takes longer than 5 seconds
-closes the connection without a response. In managed workloads, read it through the API server pod proxy.
+The read runs on the blocking diagnostics thread, so a slow read does not delay
+workers, but it does serialize with other diagnostics requests. Values it
+cannot read are `null`, and section failures are listed in `errors`. It returns
+503 `response_too_large` if the JSON does not fit in one response (about
+64 KiB), or if discovery exceeds its fixed working-memory budget, which can
+happen on hosts with very many block or RDMA devices. Attribute files larger
+than 4 KiB are reported as `null`. In managed workloads, read it through the
+API server pod proxy.
 This needs RBAC `get` on `pods/proxy`:
 
 ```sh
 kubectl get --raw "/api/v1/namespaces/<namespace>/pods/<pod>:9090/proxy/debug/hardware"
 ```
 
-CPU profiling is disabled by default. Set the dataplane environment variable
-`RACER_PPROF_ENABLED=true` to enable it; only the exact values `true` and `false`
-are accepted. Use `GET /debug/pprof/profile` on the existing diagnostics listener.
-The optional `seconds` parameter defaults to 30 and must be an integer from 1 to 60.
-Duplicate or unknown parameters return 400. Other methods return 405. Disabled
-profiling returns 404, a concurrent capture or download returns 409, and unavailable
-native sampling or denied perf permissions return 503 with a fixed error code.
-
-The response is a raw pprof protobuf download, capped at 16 MiB. Capture and download
-share a deadline of the requested duration plus 15 seconds, at most 75 seconds.
-Headers still have a two-second deadline. One helper performs CPU sampling and
-encoding; metrics and health remain available during capture. Profiling uses one
-process-wide diagnostic memory reservation (192 MiB, including the output), not a
-16 MiB charge on every worker's request-context quota. This reservation is not a
-strict process RSS limit. Two extra diagnostic reactor slots and their bookkeeping
-are reserved. The enabled per-worker queue floor is ten slots instead of eight;
-small configured budgets can reduce worker count or fail startup. Profiling does
-not increase configured request or queue budgets automatically.
-Shutdown stops new captures, requests cancellation early, and waits for helper cleanup.
-Socket resets and full hangups cancel capture. A TCP FIN alone cannot distinguish a
-disconnected client from a client that closed only its write side, so capture can
-continue until completion or the bounded deadline in that case.
-
-Profiles can contain process addresses and executable paths. This endpoint has no
-authentication and uses the existing listener: localhost for the bare binary, but
-the Pod IP in managed workloads. Restrict network access before opting in. Do not
-expose profiles publicly or grant broad container privileges just to bypass a perf
-permission error.
-
-This endpoint captures native CPU samples only, not heap or goroutine profiles.
-For a standalone listener, save and inspect a profile with the matching binary:
-
-```sh
-curl --fail --max-time 75 'http://127.0.0.1:9090/debug/pprof/profile?seconds=30' -o profile.pb
-go tool pprof -top ./racer profile.pb
-```
-
-Keep the exact binary and its debug information for symbol resolution. Userspace
-frames outside the recorded executable mappings keep their raw address with an
-unknown mapping. They do not discard the profile or receive an invented mapping.
-Profile comments count unknown locations, frame references, and affected
-aggregated samples; these are not CPU-time or lost-sample counts. A changed
-executable mapping snapshot still rejects capture with `mapping_changed`.
-
-Native capture requires kernel perf access; the endpoint does not change host perf
-settings, container capabilities, or seccomp policy. Release builds retain frame
-pointers even when profiling is disabled, which can slightly affect CPU performance.
+CPU profiling is external. The image keeps frame pointers, so a Parca agent
+can collect CPU profiles without an in-process profiler. Deploy Parca or
+another pprof-compatible agent with access to the Racer process, then use the
+agent's UI or `pprof` tooling to inspect profiles. The dataplane has no
+`RACER_PPROF_ENABLED` setting and no `/debug/pprof` endpoint.
 
 Monitor `racer_requests_total`, `racer_request_errors_total`, `racer_overloads_total`,
 and per-tier `racer_*_lookup_hits_total` / `racer_*_lookup_misses_total`. Page-source events
@@ -1608,13 +1533,13 @@ credentials, and node identity state. Do not delete them to force a fresh start.
 Cached bytes are disposable; this installation state is not. Deleting and
 recreating a ClusterCache creates a new cache identity, even with the same name.
 
-The move from `racer-controller` to elected dataplane seats is a cold-cache alpha
-upgrade. Quiesce traffic and let the operator retire the old authority before
-the new one starts. Do not run old and new controllers together. Checkpoint
-recovery rejects the previous format and a different cluster ID rather than
-restoring entries under unrelated keys. Origins must remain available while
-caches refill. Never clear raw-device guards or unrelated host files as part of
-this upgrade.
+The move from `racer-controller` to elected dataplane seats is a cold-cache
+upgrade with no in-place migration path. Quiesce traffic and install the current
+operator and dataplane together; do not run old and new controllers together.
+Checkpoint recovery rejects the previous format and a different cluster ID
+rather than restoring entries under unrelated keys. Origins must remain
+available while caches refill. Never clear unrelated host files as part of this
+upgrade.
 
 ### Upgrading
 
@@ -1643,27 +1568,18 @@ on Pods in its namespace for this.
 
 Expect a Racer outage from the old Pods' termination until the new primary is
 elected and seats are ready, usually under a minute (the old Leases last 30
-seconds when a Pod cannot release them). The cutover discards the control state of the
-earlier release: the new primary replaces the `racer-state` record with a
-fresh cluster CA and fresh cache keys under the same cluster ID, so cached
+seconds when a Pod cannot release them). The cutover discards the control state
+of the earlier release: the new primary replaces the `racer-state` record with
+a fresh cluster CA and fresh cache keys under the same cluster ID, so cached
 pages and checkpoints are lost and caches refill from origins. Nodes enroll
 again with the new CA.
 
-The operator refuses migration if the old `racer-config` requests a non-default
-peer port, a diagnostics port, host networking, a pod-network node split, or a
-non-default `RACER_NVIDIA`. Managed ports are now fixed at 8082 and
-9090. Review and remove these old settings before migration; use a DaemonSet
-override for host networking and set `RACER_NVIDIA` in
-`racer-config`. The operator does
-not silently discard them or stop the old controller first.
-
 The operator writes `racer-settings` only when it is absent, so upgrades keep
-existing values. It removes keys that earlier releases accepted, such as the
-slab, segment, budget, and listener keys, because the dataplane now sizes and
-places them itself. The DaemonSet rolls only after the cleaned ConfigMap is
-saved. Nodes whose slab or segment size changes as a result start cold; to
-limit how many nodes are cold at once, set the DaemonSet `updateStrategy` with
-a workload override first.
+existing values. It rejects names the current dataplane does not accept, such
+as the old slab, segment, budget, and listener keys. Remove them before the
+DaemonSet rolls. Nodes whose slab or segment size changes start cold; to limit
+how many nodes are cold at once, set the DaemonSet `updateStrategy` with a
+workload override first.
 
 Once every Pod runs this release, a cluster whose nodes have different amounts
 of cache storage switches from equal placement weights to weights that follow
@@ -1740,8 +1656,8 @@ if _, err := window.Update(ctx, nextRefs); err != nil {
 ```
 
 The Python client in `clients/python/racer` has the same calls:
-`prefetch(id, spec)`, `prefetch_status(id, wait=None, coverage=False,
-refs=None, cursor=None)`, `cancel_prefetch(id)`, `list_prefetches()`,
+`prefetch(id, spec)`, `prefetch_status(id, refs=None)`,
+`cancel_prefetch(id)`, `list_prefetches()`,
 `split_prefetch`, `PrefetchWindow` (`update` and `reset`), and `PrefetchError`
 (`status`, `code`, `message`, `retry_after`).
 
@@ -1750,7 +1666,7 @@ import racer
 
 client = racer.Client(cache="artifacts")
 client.prefetch("epoch-17", racer.PrefetchSpec(refs=[racer.PrefetchRef(key=key)]))
-status = client.prefetch_status("epoch-17", wait=30, refs="failed")
+status = client.prefetch_status("epoch-17", refs="failed")
 ```
 
 | Socket | Path |
@@ -2067,7 +1983,7 @@ independently of coordinated topology changes. Corruption fails enrollment inste
 Dataplanes run privileged as root with escalation allowed and a read-only root filesystem.
 HostPaths `/var/lib/racer/identity`, `/var/lib/racer/slabs`, and `/run/racer` are writable;
 host `/dev` at `/host/dev` and `/dev/infiniband` are read-only for directory entries,
-not device-I/O isolation. Raw cache writes through `/host/dev` are intentional. This is
+not device-I/O isolation. Racer only reads `disk/by-id` names there. This is
 hostPath access, not device-plugin/CDI allocation or a host security boundary. Kubelet may
 create an empty device directory on HTTP-only nodes; Racer does not provision drivers/devices.
 

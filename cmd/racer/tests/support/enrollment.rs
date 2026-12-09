@@ -139,7 +139,6 @@ pub fn issue_at(
     csr.params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
     let cert = csr.signed_by(ca, key).unwrap();
     racer_wire::control::EnrollmentResponse {
-        block_devices: None,
         schema_version: racer_wire::control::SCHEMA_VERSION,
         cluster: request.cluster.clone(),
         node: racer_wire::control::NodeId(node.into()),

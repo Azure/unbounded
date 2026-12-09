@@ -16,7 +16,9 @@ use racer_io::deadline::Deadline;
 use racer_io::fs::Buffer;
 use racer_io::fs::prelude::*;
 use racer_io::scoped::ReactorWake;
+#[cfg(test)]
 use racer_io::scoped::SUBMISSION_BYTES;
+#[cfg(test)]
 use racer_io::scoped::SubmissionCapacity;
 use std::ops::Deref;
 use std::rc::Rc;
@@ -25,26 +27,10 @@ use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::time::Instant;
 
-// Seeded hashing only in simulated worlds; production retains std hashing.
-#[cfg(not(any(test, feature = "dst")))]
-pub(crate) type HashMap<K, V> = std::collections::HashMap<K, V>;
-#[cfg(not(any(test, feature = "dst")))]
-pub(crate) type HashSet<K> = std::collections::HashSet<K>;
-#[cfg(any(test, feature = "dst"))]
-pub(crate) type HashMap<K, V> = std::collections::HashMap<K, V, HashState>;
-#[cfg(any(test, feature = "dst"))]
-pub(crate) type HashSet<K> = std::collections::HashSet<K, HashState>;
-/// Test hasher with a fixed seed so simulated runs iterate maps identically.
-#[cfg(any(test, feature = "dst"))]
-#[derive(Clone, Debug, Default)]
-pub(crate) struct HashState;
-#[cfg(any(test, feature = "dst"))]
-impl std::hash::BuildHasher for HashState {
-    type Hasher = std::collections::hash_map::DefaultHasher;
-    fn build_hasher(&self) -> Self::Hasher {
-        Self::Hasher::new()
-    }
-}
+/// Fixed-seed hashing for insertion-ordered maps, so production and simulated
+/// runs iterate them in the same order.
+pub(crate) type FixedHash =
+    std::hash::BuildHasherDefault<std::collections::hash_map::DefaultHasher>;
 
 /// Racer candidate policy shares the cancellation lifetime, but is not runtime policy.
 #[derive(Clone)]
@@ -419,11 +405,11 @@ impl crate::control::rest::Scope for RequestScope {
 /// use racer::{memory::PlaintextBuffer, admission::AdmissionPolicy};
 /// use racer_io::ring::IoBuffer;
 /// use flow_control::Charge;
-/// use page_alloc::AlignedBuffer;
+/// use page_alloc::buf::Buf;
 /// fn independent<T: 'static>() {}
 /// fn completion_safe<B: IoBuffer>() { independent::<B>(); }
 /// completion_safe::<PlaintextBuffer>();
-/// completion_safe::<AlignedBuffer<Charge<AdmissionPolicy>>>();
+/// completion_safe::<Buf<Charge<AdmissionPolicy>>>();
 /// ```
 /// Immutable ciphertext cannot be used for receive:
 /// ```compile_fail
@@ -494,6 +480,7 @@ impl Reactor {
     pub fn reserve_connection(&self, role: ResourceClass) -> Result<ConnectionReservation> {
         reserve_connection(&self.admission, role)
     }
+    #[cfg(test)]
     pub(crate) fn reserve_submissions(
         &self,
         slots: crate::admission::Charge,
@@ -525,7 +512,6 @@ impl Reactor {
 
 #[cfg(test)]
 mod tests {
-    use super::HashMap;
     use crate::error::Error;
     use crate::model::RequestId;
     use crate::runtime::RequestScope;
@@ -1421,21 +1407,21 @@ mod tests {
             }
             #[test]
             fn direct_io_faults_check_address_offset_and_length_independently() {
-                use page_alloc::AlignedBuffer;
                 use page_alloc::Alignment;
+                use page_alloc::buf::Buf;
                 use racer_io::ring::IoBuffer;
                 struct View {
-                    buffer: AlignedBuffer<crate::admission::Charge>,
+                    buffer: Buf<crate::admission::Charge>,
                     start: usize,
                     length: usize,
                 }
                 // SAFETY: fixed range retains independently allocated aligned storage.
                 unsafe impl IoBuffer for View {
                     fn bytes(&self) -> racer_io::Result<&[u8]> {
-                        Ok(&self.buffer.as_slice()[self.start..self.start + self.length])
+                        Ok(&self.buffer[self.start..self.start + self.length])
                     }
                     fn bytes_mut(&mut self) -> racer_io::Result<&mut [u8]> {
-                        Ok(&mut self.buffer.as_mut_slice()[self.start..self.start + self.length])
+                        Ok(&mut self.buffer[self.start..self.start + self.length])
                     }
                 }
                 let (sim, _env, r, scope) = setup();
@@ -1456,8 +1442,8 @@ mod tests {
                         .admission
                         .reserve(None, ResourceClass::Ciphertext, 8192)
                         .unwrap();
-                    let mut buffer = alignment.allocate(8192, quota).unwrap();
-                    buffer.bytes_mut().unwrap().fill(7);
+                    let mut buffer = Buf::unpooled(8192, alignment.memory(), quota, false).unwrap();
+                    buffer.fill(7);
                     let result = drive(
                         &r,
                         r.write_at(
@@ -1653,21 +1639,21 @@ mod tests {
                 let sim = SimOs::new();
                 let env = racer_io::Env::sim(&sim, racer_io::WorkerCtx::host());
                 let r = Rc::new(reactor(&env));
-                let slabs = Slab::<crate::admission::Charge>::new(
+                let slabs = Slab::new(
                     "/slabs/worker-0-slab-0.dat".into(),
                     64 * 1024 * 1024,
                     32 * 1024 * 1024,
                     crate::model::PAGE_BYTES as usize + crate::store::MAX_HEADER_BYTES + 16,
-                );
-                slabs.simulate_in(sim.clone());
+                )
+                .in_os(Some(sim.clone()));
                 assert!(slabs.open_now().is_ok());
-                let other = Slab::<crate::admission::Charge>::new(
+                let other = Slab::new(
                     "/slabs/worker-0-slab-0.dat".into(),
                     64 * 1024 * 1024,
                     32 * 1024 * 1024,
                     crate::model::PAGE_BYTES as usize + crate::store::MAX_HEADER_BYTES + 16,
-                );
-                other.simulate_in(sim.clone());
+                )
+                .in_os(Some(sim.clone()));
                 assert_eq!(
                     other.open_now().map_err(Error::from),
                     Err(Error::Unavailable)
@@ -1769,12 +1755,12 @@ mod tests {
         fn sample(seed: u64) -> (Vec<u64>, [u8; 32]) {
             let clock = racer_io::SimClock::new(seed);
             let env = racer_io::Env::new(racer_io::Driver::Uring, clock.ctx(9));
-            let mut map = HashMap::default();
+            let mut map = indexmap::IndexMap::<u64, u64, crate::runtime::FixedHash>::default();
             for id in 0..100 {
                 map.insert(id, id);
             }
             for id in (0..100).step_by(3) {
-                map.remove(&id);
+                map.shift_remove(&id);
             }
             let mut bytes = [0; 32];
             env.ctx.rng.fill(&mut bytes).unwrap();

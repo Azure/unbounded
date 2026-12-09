@@ -828,10 +828,6 @@ impl Fill {
             .writer
             .retention()
             .set_ownership(dependencies.candidates.ownership_callback());
-        dependencies
-            .writer
-            .retention()
-            .set_ownership_pass(dependencies.candidates.ownership_pass());
         Self {
             dependencies,
             metrics: Metrics::default(),
@@ -2408,14 +2404,6 @@ impl Fill {
         let owned = retention.owned_only(id).eligible();
         let admission = &self.dependencies.admission;
         let amount = copy.ciphertext.bytes().len();
-        // Optional pages of an over-share cache do not displace other caches'
-        // data once free segments reach the reserve. Owned pages compete
-        // through eviction instead.
-        if !owned && self.dependencies.writer.over_share_under_pressure(cache) {
-            retention.share_rejected();
-            retention.persistence_attempt(false);
-            return;
-        }
         // One sealed page at the published page size. Before a size is
         // adopted, fall back to the largest page, which only over-reserves.
         let sealed_page = self
@@ -2468,10 +2456,6 @@ impl Fill {
                 // writes the aligned body in place, or the full padded record
                 // for the copy fallback, so the floor covers either path.
                 let one_page = page_charge.saturating_add(amount);
-                // Idle aligned buffers retain Ciphertext charges after completed
-                // writes. Release that backing before headroom rejection or any
-                // destructive queued-copy reclaim; this is one bounded pool.
-                self.dependencies.writer.slabs().reclaim_idle();
                 if !owned && !self.optional_staging_headroom(amount, one_page) {
                     return Err(Error::Overloaded);
                 }
@@ -2515,9 +2499,9 @@ impl Fill {
         optional_headroom(limit, admission.used(class), amount, one_page)
     }
 
-    /// At most one bounded queued-optional scan and one retry. Submitted copies
-    /// remain fenced. Optional writes never evict another queued write to get
-    /// their own dirty/staging reservation; they simply skip persistence.
+    /// Reserve a write's dirty or staging charge. Owned writes may first
+    /// reclaim idle cached ciphertext; no write ever evicts a queued write to
+    /// get its own reservation, it simply skips persistence.
     fn reserve_owned_persistence(
         &self,
         page: &PageId,
@@ -2561,25 +2545,8 @@ impl Fill {
                 reserve()
             }
         };
-        let result = reserve_idle();
-        if !owned || !matches!(result, Err(Error::Overloaded)) {
-            return result;
-        }
-        let Some((cache, deficit)) =
-            self.dependencies
-                .admission
-                .reclamation(&page.version.object.cache, class, amount)
-        else {
-            return result;
-        };
-        let (dirty, staging) = match class {
-            ResourceClass::DirtyCiphertext => (deficit, 0),
-            ResourceClass::Ciphertext => (0, deficit),
-            _ => return result,
-        };
-        self.dependencies
-            .writer
-            .reclaim_optional_for_owned(page, cache.as_ref(), dirty, staging);
+        // A queued write is never discarded for a new one: a page that finds
+        // no room is not persisted.
         reserve_idle()
     }
 

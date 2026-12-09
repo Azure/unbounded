@@ -97,9 +97,6 @@ pub struct Managed {
 
     /// Background Pod report of capacity and discovered rails.
     pub report: Report,
-
-    /// Device selector from control bootstrap; preferred over the enrollment copy.
-    pub block_devices: Option<String>,
 }
 
 /// Reject overlapping owner-local operations without retaining a borrow.
@@ -146,8 +143,8 @@ pub struct Snapshot {
     /// reads them through `membership`.
     pub pools: Vec<racer_wire::control::Pool>,
 
-    /// Cluster-wide page size, fixed for the life of the process: a publication that
-    /// changes it is rejected.
+    /// Page size of every page this node cuts: the protocol's fixed size, smaller
+    /// only in tests.
     pub page_size: racer_wire::object::PageSize,
 
     content_hash: [u8; 32],
@@ -427,7 +424,6 @@ impl Availability {
                     site: String::new(),
                 }],
                 caches,
-                page_size: racer_wire::object::PageSize::DEFAULT,
             }
             .with_default_pool(),
         )
@@ -1423,33 +1419,13 @@ pub(crate) mod tests {
             }
         }
         #[test]
-        fn page_size_is_adopted_once_and_never_changed() {
+        fn snapshots_use_the_target_page_size() {
             let env = racer_io::Env::host();
             let store = store(&env, 2);
-            let mut first = publication(1);
-            first.page_size = racer_wire::object::PageSize::new(64 << 10).unwrap();
-            assert_eq!(store.apply(first).unwrap().page_size.get(), 64 << 10);
-            assert!(matches!(
-                store.apply(publication(2)),
-                Err(Error::InvalidConfiguration)
-            ));
-            let mut same = publication(3);
-            same.page_size = racer_wire::object::PageSize::new(64 << 10).unwrap();
-            assert_eq!(store.apply(same).unwrap().page_size.get(), 64 << 10);
-        }
-        /// A projection prepared before the first acceptance cannot commit a
-        /// page size that differs from the one accepted meanwhile.
-        #[test]
-        fn page_size_is_rechecked_at_commit() {
-            let env = racer_io::Env::host();
-            let store = store(&env, 2);
-            let mut small = publication(1);
-            small.page_size = racer_wire::object::PageSize::new(64 << 10).unwrap();
-            let small = store.project(small).unwrap();
-            let large = store.project(membership(2, 2)).unwrap();
-            store.accept(small, None).unwrap();
-            let r = store.accept(large, None);
-            assert_eq!(r.err(), Some(Error::InvalidConfiguration));
+            assert_eq!(
+                store.apply(publication(1)).unwrap().page_size,
+                racer_wire::object::PageSize::DEFAULT
+            );
         }
         #[test]
         fn cache_only_history_uses_one_slot_and_weak_registry_stays_bounded() {

@@ -1,7 +1,7 @@
 //! Prefetch driver: client-socket handlers, the dispatch pump, and the owner
 //! side of the `prefetch` peer operation.
 
-use super::api::{self, Coverage, Reason, RefError};
+use super::api::{self, Reason, RefError};
 use super::metrics::{Counter, PrefetchMetrics};
 use super::registry::{
     Batch, PutCheck, Registry, Resolution, RetryKind, UnitContext, UnitKey, UnitOutcome,
@@ -19,7 +19,7 @@ use crate::security::{Authorization, OpaqueMetadata, OriginContext};
 use crate::topology::Membership;
 use futures::StreamExt;
 use http1::MessageHead;
-use racer_core::prefetch::{Deferral, FailCode, OwnerBudget, OwnerLease, PageResult};
+use racer_core::prefetch::{FailCode, OwnerBudget, OwnerLease, PageResult};
 use racer_wire::control::{CacheId, NodeId};
 use racer_wire::object::prefetch::{ErrorCode, PrefetchError, PrefetchRequest, StatusQuery};
 use std::collections::{BTreeMap, HashMap};
@@ -41,44 +41,6 @@ const RESOLVE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Concurrent version resolutions per PUT.
 const RESOLVE_CONCURRENCY: usize = 16;
-
-/// Status long-poll wakers, one per waiting request: a poll replaces its own
-/// entry instead of adding another, and a finished wait removes it.
-#[derive(Default)]
-struct Waiters {
-    next: u64,
-    wakers: HashMap<u64, Waker>,
-}
-
-/// One status long-poll's place in [`Prefetch::waiters`]; removed on drop.
-struct Waiter<'a> {
-    prefetch: &'a Prefetch,
-    id: u64,
-}
-
-impl Waiter<'_> {
-    fn register(&self, waker: &Waker) {
-        let mut waiters = self.prefetch.waiters.lock().unwrap();
-        match waiters.wakers.get_mut(&self.id) {
-            Some(current) if current.will_wake(waker) => {}
-            Some(current) => current.clone_from(waker),
-            None => {
-                waiters.wakers.insert(self.id, waker.clone());
-            }
-        }
-    }
-}
-
-impl Drop for Waiter<'_> {
-    fn drop(&mut self) {
-        self.prefetch
-            .waiters
-            .lock()
-            .unwrap()
-            .wakers
-            .remove(&self.id);
-    }
-}
 
 /// One owner fill admission. Dropping it, including with a canceled fill
 /// future, returns the reference so the slot and its bookkeeping are released.
@@ -113,7 +75,6 @@ pub struct Prefetch {
     draining: AtomicBool,
     pump: Mutex<Pump>,
     kicked: AtomicBool,
-    waiters: Mutex<Waiters>,
     next_wake: Mutex<Option<Instant>>,
     metrics: OnceLock<Arc<PrefetchMetrics>>,
     /// Node-wide time and entropy.
@@ -127,16 +88,12 @@ impl Prefetch {
         let seed = ctx.rng.next_u64().unwrap_or_default();
         Self {
             registry: Mutex::new(Registry::new(config, seed, ctx.clock.clone())),
-            owner: Mutex::new(OwnerBudget::new(
-                config.concurrent_fills as usize,
-                config.origin_bytes_per_sec,
-            )),
+            owner: Mutex::new(OwnerBudget::new(config.concurrent_fills as usize, 0)),
             promoted: Mutex::new(HashMap::new()),
             filling: Mutex::new(HashMap::new()),
             draining: AtomicBool::new(false),
             pump: Mutex::new(Pump::default()),
             kicked: AtomicBool::new(false),
-            waiters: Mutex::new(Waiters::default()),
             next_wake: Mutex::new(None),
             metrics: OnceLock::new(),
             ctx,
@@ -164,10 +121,10 @@ impl Prefetch {
     pub fn configure(&self, config: Config) -> Result<()> {
         config.validate()?;
         self.registry.lock().unwrap().configure(config);
-        self.owner.lock().unwrap().set_limits(
-            config.concurrent_fills as usize,
-            config.origin_bytes_per_sec,
-        );
+        self.owner
+            .lock()
+            .unwrap()
+            .set_limits(config.concurrent_fills as usize, 0);
         Ok(())
     }
 
@@ -188,7 +145,6 @@ impl Prefetch {
     pub fn stop(&self) {
         self.draining.store(true, Ordering::Release);
         self.kick();
-        self.wake_waiters();
     }
 
     pub fn draining(&self) -> bool {
@@ -203,24 +159,8 @@ impl Prefetch {
         }
     }
 
-    fn wake_waiters(&self) {
-        let wakers = std::mem::take(&mut self.waiters.lock().unwrap().wakers);
-        for waker in wakers.into_values() {
-            waker.wake();
-        }
-    }
-
-    fn waiter(&self) -> Waiter<'_> {
-        let mut waiters = self.waiters.lock().unwrap();
-        waiters.next += 1;
-        Waiter {
-            prefetch: self,
-            id: waiters.next,
-        }
-    }
-
-    /// Publish metric deltas and gauges, refresh the wake deadline, and wake
-    /// status waiters after a registry change.
+    /// Publish metric deltas and gauges and refresh the wake deadline after a
+    /// registry change.
     fn changed(&self, registry: &mut Registry) {
         let (events, finished) = registry.take_events();
         if let Some(metrics) = self.metrics() {
@@ -233,19 +173,11 @@ impl Prefetch {
             let (queued, tickets) = registry.gauges();
             metrics.set_gauges(queued, tickets);
         }
-        // Keep a pending status-wait wake from `wake_at`: the registry does not
-        // know it, and replacing it would leave that waiter parked past `until`.
-        let now = self.now();
-        let mut next = self.next_wake.lock().unwrap();
-        *next = registry
-            .next_deadline()
-            .into_iter()
-            .chain(next.filter(|at| *at > now))
-            .min();
+        *self.next_wake.lock().unwrap() = registry.next_deadline();
     }
 
-    /// Called from every worker's poll: expire tickets and wake the pump and
-    /// waiters when a deadline passed.
+    /// Called from every worker's poll: expire tickets and wake the pump when
+    /// a deadline passed.
     pub fn tick(&self) {
         let now = self.now();
         let due = self
@@ -261,21 +193,12 @@ impl Prefetch {
             self.changed(&mut registry);
         }
         self.kick();
-        self.wake_waiters();
     }
 
     /// When the next [`Self::tick`] has expiries to run. A contended lock
     /// reports none; its holder publishes the next deadline itself.
     pub fn next_wake(&self) -> Option<Instant> {
         self.next_wake.try_lock().ok().and_then(|next| *next)
-    }
-
-    /// Ask the next tick at or after `at` to wake waiters.
-    pub(super) fn wake_at(&self, at: Instant) {
-        let mut next = self.next_wake.lock().unwrap();
-        if next.is_none_or(|current| at < current) {
-            *next = Some(at);
-        }
     }
 
     /// Cancel tickets of caches that switched to passthrough.
@@ -287,7 +210,6 @@ impl Prefetch {
         registry.cancel_caches(caches, Reason::Passthrough, self.now());
         self.changed(&mut registry);
         drop(registry);
-        self.wake_waiters();
     }
 
     /// Cancel tickets of caches that are no longer published.
@@ -296,7 +218,6 @@ impl Prefetch {
         registry.retain_caches(keep, self.now());
         self.changed(&mut registry);
         drop(registry);
-        self.wake_waiters();
     }
 
     /// A demand read for `page` is about to join its flight. If an owner
@@ -355,16 +276,9 @@ impl Prefetch {
                     lease: Some(lease),
                 })
             }
-            Err((why, wait)) => {
-                if let Some(metrics) = self.metrics()
-                    && why == Deferral::Throttle
-                {
-                    metrics.throttled(priority, wait);
-                }
-                Err(PageResult::Deferred {
-                    retry_after_ms: wait.as_millis().clamp(1, u128::from(u32::MAX)) as u32,
-                })
-            }
+            Err((_why, wait)) => Err(PageResult::Deferred {
+                retry_after_ms: wait.as_millis().clamp(1, u128::from(u32::MAX)) as u32,
+            }),
         }
     }
 
@@ -427,17 +341,6 @@ impl Prefetch {
     #[cfg(test)]
     pub(crate) fn filling_for_test(&self) -> usize {
         self.filling.lock().unwrap().len() + self.promoted.lock().unwrap().len()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn wait_for_test(&self, waker: &Waker, polls: usize) -> usize {
-        let waiter = self.waiter();
-        for _ in 0..polls {
-            waiter.register(waker);
-        }
-        let during = self.waiters.lock().unwrap().wakers.len();
-        drop(waiter);
-        during + self.waiters.lock().unwrap().wakers.len()
     }
 }
 
@@ -826,7 +729,6 @@ async fn run_pump(prefetch: Arc<Prefetch>, local: Rc<Coordinator>) {
                     });
                 }
             });
-            prefetch.wake_waiters();
         }
     }
 }
@@ -913,92 +815,6 @@ async fn resolve(
         .collect()
 }
 
-/// Share of the remaining client request budget that coverage probes may use.
-/// The rest is reserved so the status response is still written before the
-/// client request deadline, even when an owner is slow or unresponsive.
-const COVERAGE_BUDGET_NUMERATOR: u32 = 3;
-const COVERAGE_BUDGET_DENOMINATOR: u32 = 4;
-
-/// Deadline for coverage probes made on behalf of a request expiring at
-/// `request_deadline`: a share of the remaining budget, capped at
-/// [`DISPATCH_TIMEOUT`]. `None` when no budget remains.
-pub(super) fn coverage_deadline(at: Instant, request_deadline: Instant) -> Option<Instant> {
-    let remaining = request_deadline.checked_duration_since(at)?;
-    let share =
-        (remaining * COVERAGE_BUDGET_NUMERATOR / COVERAGE_BUDGET_DENOMINATOR).min(DISPATCH_TIMEOUT);
-    (!share.is_zero()).then(|| at + share)
-}
-
-/// Probe the owners of a ticket's desired pages and count resident bytes.
-/// Probing stops at `deadline`; the count is then a lower bound covering only
-/// the owners that answered in time.
-async fn coverage(
-    local: &Coordinator,
-    membership: &Arc<Membership>,
-    units: Vec<UnitKey>,
-    deadline: Instant,
-) -> u64 {
-    let Ok(scope) = local.prefetch_directory().prefetch.scope(deadline) else {
-        return 0;
-    };
-    let me = local.local_node();
-    let mut groups: BTreeMap<(NodeId, ObjectVersion), Vec<u64>> = BTreeMap::new();
-    for unit in units {
-        let Some(owner) = local
-            .rank_owner(membership.clone(), &unit.version.object, unit.page, &scope)
-            .await
-            .ok()
-            .flatten()
-        else {
-            continue;
-        };
-        groups
-            .entry((owner, unit.version))
-            .or_default()
-            .push(unit.page);
-    }
-    let Ok(page_size) = local.page_size() else {
-        return 0;
-    };
-    let mut resident = 0u64;
-    for ((owner, version), pages) in groups {
-        for chunk in pages.chunks(racer_core::prefetch::MAX_OPERATION_PAGES) {
-            if scope.check().is_err() {
-                return resident;
-            }
-            let results = if owner == me {
-                serve_probe(local, &version, chunk, &scope).await
-            } else {
-                let context = OriginContext {
-                    object: version.object.clone(),
-                    metadata: None,
-                    authorization: None,
-                };
-                let operation = PeerOperation::Prefetch {
-                    version: version.clone(),
-                    action: PrefetchAction::Probe {
-                        pages: chunk.to_vec(),
-                    },
-                };
-                match local
-                    .peer_prefetch(membership, &owner, &context, &operation, &scope)
-                    .await
-                {
-                    Ok(PeerResponse::Prefetch(results)) => results,
-                    _ => Vec::new(),
-                }
-            };
-            resident += results
-                .iter()
-                .filter(|r| **r == PageResult::Resident)
-                .count() as u64
-                * page_size.get();
-        }
-    }
-    resident
-}
-
-/// A complete prefetch response.
 pub struct Response {
     pub head: MessageHead,
     pub body: Vec<u8>,
@@ -1062,7 +878,6 @@ async fn handle_inner(
         PrefetchRequest::Delete { id } => {
             let status = prefetch.with_registry(|r| r.delete(cache, &id, prefetch.now()))?;
             prefetch.kick();
-            prefetch.wake_waiters();
             Ok(json(200, &status))
         }
         PrefetchRequest::Get { id, query } => get(local, prefetch, cache, &id, query, scope).await,
@@ -1099,77 +914,19 @@ async fn handle_inner(
             if let Ok(local) = directory.local_coordinator() {
                 prefetch.ensure_pump(local);
             }
-            prefetch.wake_waiters();
             Ok(json(status, &body))
         }
     }
 }
 
-/// Park a status long-poll until `done`, `until`, cancellation, or drain.
-pub(super) async fn wait_until(
-    prefetch: &Prefetch,
-    until: Instant,
-    scope: &RequestScope,
-    done: impl Fn() -> bool,
-) {
-    prefetch.wake_at(until);
-    let cancellation = scope.cancellation.subscribe().ok();
-    let waiter = prefetch.waiter();
-    std::future::poll_fn(|cx| {
-        if let Some(cancellation) = &cancellation {
-            cancellation.register(cx.waker());
-        }
-        waiter.register(cx.waker());
-        if done() || prefetch.now() >= until || scope.check().is_err() || prefetch.draining() {
-            Poll::Ready(())
-        } else {
-            // `wake_at` keeps only the earliest wake, and a tick drops it once
-            // past: re-arm this waiter's deadline on every poll so an earlier
-            // waiter's wake does not consume it.
-            prefetch.wake_at(until);
-            Poll::Pending
-        }
-    })
-    .await;
-}
-
 async fn get(
-    local: &Coordinator,
+    _local: &Coordinator,
     prefetch: &Prefetch,
     cache: &CacheId,
     id: &str,
     query: StatusQuery,
-    scope: &RequestScope,
+    _scope: &RequestScope,
 ) -> std::result::Result<Response, PrefetchError> {
-    // Validate the id and cursor before waiting.
-    prefetch.with_registry(|r| r.status(cache, id, query.refs, query.cursor.as_deref()))?;
-    if let Some(wait) = query.wait.filter(|w| !w.is_zero()) {
-        let until = prefetch.now() + wait;
-        wait_until(prefetch, until, scope, || {
-            prefetch
-                .registry
-                .lock()
-                .unwrap()
-                .settled(cache, id)
-                .unwrap_or(true)
-        })
-        .await;
-    }
-    let mut status =
-        prefetch.with_registry(|r| r.status(cache, id, query.refs, query.cursor.as_deref()))?;
-    if query.coverage {
-        let units = prefetch.with_registry(|r| r.desired(cache, id))?;
-        // Bound probing by the client request deadline so a slow or
-        // unresponsive owner cannot consume the budget needed to answer.
-        let deadline = coverage_deadline(prefetch.now(), scope.deadline.0);
-        let resident = match (local.cache_membership(cache), deadline) {
-            (Ok(membership), Some(deadline)) => coverage(local, &membership, units, deadline).await,
-            _ => 0,
-        };
-        status.coverage = Some(Coverage {
-            resident_bytes: resident,
-            observed_at_ms: super::registry::wall_ms(&prefetch.ctx.clock),
-        });
-    }
+    let status = prefetch.with_registry(|r| r.status(cache, id, query.refs, None))?;
     Ok(json(200, &status))
 }

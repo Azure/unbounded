@@ -1,6 +1,6 @@
-use racer_wire::control::CacheId;
-use racer_wire::http::{Codec, Header, MessageHead, StartLine};
-use racer_wire::object::{
+use racer_object_wire::CacheId;
+use racer_object_wire::http::{Codec, Header, MessageHead, StartLine};
+use racer_object_wire::object::{
     CacheKey, Error, ObjectId, ObjectVersion, PageId, PageNumber, StrongEtag, origin,
 };
 
@@ -38,7 +38,7 @@ fn assert_content_type(mut head: MessageHead, expected: Option<&[u8]>) {
     head.headers
         .push(Header::new("Content-Range", b"bytes 0-0/1"));
     assert_eq!(
-        origin::validate_bootstrap(&head, &object, racer_wire::object::PageSize::DEFAULT),
+        origin::validate_bootstrap(&head, &object, racer_object_wire::object::PageSize::DEFAULT),
         Ok((metadata.clone(), 1))
     );
     let page = PageId {
@@ -46,7 +46,12 @@ fn assert_content_type(mut head: MessageHead, expected: Option<&[u8]>) {
         number: PageNumber(0),
     };
     assert_eq!(
-        origin::validate_page(&head, &page, racer_wire::object::PageSize::DEFAULT, 1),
+        origin::validate_page(
+            &head,
+            &page,
+            racer_object_wire::object::PageSize::DEFAULT,
+            1
+        ),
         Ok(metadata)
     );
 }
@@ -137,7 +142,11 @@ fn opaque_numeric_and_range_fields_still_reject_padding() {
             head.headers
                 .push(Header::new(name, format!("{leading}{value}{trailing}")));
             assert_eq!(
-                origin::validate_bootstrap(&head, &object(), racer_wire::object::PageSize::DEFAULT),
+                origin::validate_bootstrap(
+                    &head,
+                    &object(),
+                    racer_object_wire::object::PageSize::DEFAULT
+                ),
                 Err(Error::BadGateway),
                 "{name}: {leading:?}{value}{trailing:?}"
             );
@@ -149,7 +158,12 @@ fn opaque_numeric_and_range_fields_still_reject_padding() {
                 number: PageNumber(0),
             };
             assert_eq!(
-                origin::validate_page(&head, &page, racer_wire::object::PageSize::DEFAULT, 1),
+                origin::validate_page(
+                    &head,
+                    &page,
+                    racer_object_wire::object::PageSize::DEFAULT,
+                    1
+                ),
                 Err(Error::BadGateway)
             );
         }

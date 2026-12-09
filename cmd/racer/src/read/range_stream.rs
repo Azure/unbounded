@@ -17,7 +17,6 @@ use crate::http::ReaderLease;
 use crate::memory::PageResult;
 use crate::memory::VerifiedPage;
 use crate::model::ObjectMetadata;
-use crate::model::PAGE_BYTES;
 use crate::model::PageId;
 use crate::model::PageNumber;
 use crate::model::ResolvedRange;
@@ -30,6 +29,7 @@ use crate::read::sealed::SealedTarget;
 use crate::runtime::RequestScope;
 use crate::security::OriginContext;
 use flow_control::Window;
+use racer_wire::object::client::MAX_READ_AHEAD;
 use std::collections::BTreeMap;
 use std::collections::VecDeque;
 use std::future::poll_fn;
@@ -128,7 +128,7 @@ pub struct RangeStream {
 
     error: Option<Error>,
 
-    /// Client release credits, installed once by `configure_subscription`.
+    /// Read-ahead window, installed once by `configure_read_ahead`.
     credits: Option<Window<PageNumber>>,
 
     retained: BTreeMap<PageNumber, crate::memory::VerifiedPage>,
@@ -260,21 +260,18 @@ impl RangeStream {
         self.range
     }
 
-    /// Install exact page/byte release credits once, before delivery. The fetch
-    /// window is the configured `range_window_pages`, further limited by the
-    /// client's unreleased credits.
-    pub fn configure_subscription(&mut self, pages: usize, bytes: u64) -> Result<()> {
+    /// Install the read-ahead window once, before delivery: at most `pages`
+    /// delivered pages are held until `release_page`. The fetch window is the
+    /// configured `range_window_pages`, further limited by this window.
+    pub fn configure_read_ahead(&mut self, pages: usize) -> Result<()> {
         if self.credits.is_some() {
             return Err(Error::InvalidRequest);
         }
-        // Credits cover at least one page of the cluster page size. The ceiling
-        // stays at the largest page size so a client sized for 16 MiB pages is
-        // still accepted; byte credits only bound, never size, a delivery.
-        let size = self.range.page_size().get();
-        if !(1..=64).contains(&pages) || !(size..=64 * PAGE_BYTES).contains(&bytes) {
+        if !(1..=MAX_READ_AHEAD).contains(&pages) {
             return Err(Error::InvalidRequest);
         }
-        let credits = Window::new(pages, bytes, size).map_err(window_error)?;
+        let size = self.range.page_size().get();
+        let credits = Window::new(pages, pages as u64 * size, size).map_err(window_error)?;
         self.credits = Some(credits);
         self.window = None;
         Ok(())
@@ -1152,7 +1149,7 @@ pub(super) mod tests {
                 .unwrap()
         };
         let mut stream = f.open(&metadata, range, scope());
-        stream.configure_subscription(4, 4 * PAGE_BYTES).unwrap();
+        stream.configure_read_ahead(4).unwrap();
         let first = crate::read::sealed::tests::sealed(&page_result(admission, &metadata, 0));
         stream.inject(TestSlot::Sealed(Box::new(first)));
         stream.inject(TestSlot::Ready(Ok(page_result(admission, &metadata, 1))));
@@ -1184,14 +1181,14 @@ pub(super) mod tests {
 
         // A sealed page for another page number fails that page.
         let mut stream = f.open(&metadata, range, scope());
-        stream.configure_subscription(4, 4 * PAGE_BYTES).unwrap();
+        stream.configure_read_ahead(4).unwrap();
         let other = crate::read::sealed::tests::sealed(&page_result(admission, &metadata, 1));
         stream.inject(TestSlot::Sealed(Box::new(other)));
         assert!(futures::executor::block_on(stream.next_direct()).is_err());
 
         // A Get stream never yields sealed pages.
         let mut stream = f.open(&metadata, range, scope());
-        stream.configure_subscription(4, 4 * PAGE_BYTES).unwrap();
+        stream.configure_read_ahead(4).unwrap();
         let first = crate::read::sealed::tests::sealed(&page_result(admission, &metadata, 0));
         stream.inject(TestSlot::Sealed(Box::new(first)));
         assert_eq!(
@@ -1221,7 +1218,7 @@ pub(super) mod tests {
             RequestScope::host(RequestId([7; 16]), Instant::now() + Duration::from_secs(60))
                 .unwrap();
         let mut stream = f.open(&metadata, range, scope);
-        stream.configure_subscription(4, 4 * PAGE_BYTES).unwrap();
+        stream.configure_read_ahead(4).unwrap();
         let (head, gate) = futures::channel::oneshot::channel::<PageResult>();
         stream.inject(TestSlot::Fetching(Box::pin(async move {
             gate.await.map_err(|_| Error::Unavailable)
@@ -1272,7 +1269,7 @@ pub(super) mod tests {
             RequestScope::host(RequestId([8; 16]), Instant::now() + Duration::from_secs(60))
                 .unwrap();
         let mut stream = f.open(&metadata, range, scope);
-        stream.configure_subscription(4, 4 * PAGE_BYTES).unwrap();
+        stream.configure_read_ahead(4).unwrap();
         // No window yet: nothing is ahead.
         assert!(!stream.ahead(PageNumber(1)));
         for number in 0..3 {
@@ -1308,7 +1305,7 @@ pub(super) mod tests {
             RequestScope::host(RequestId([8; 16]), Instant::now() + Duration::from_secs(60))
                 .unwrap();
         let mut stream = f.open(&metadata, range, scope);
-        stream.configure_subscription(4, 4 * PAGE_BYTES).unwrap();
+        stream.configure_read_ahead(4).unwrap();
         let wrong = page_result(admission, &metadata, 1);
         stream.inject(TestSlot::Fetching(Box::pin(async move { Ok(wrong) })));
         assert!(futures::executor::block_on(stream.next_slice()).is_err());
@@ -1332,7 +1329,7 @@ pub(super) mod tests {
             RequestScope::host(RequestId([9; 16]), Instant::now() + Duration::from_secs(60))
                 .unwrap();
         let mut stream = f.open(&metadata, range, scope);
-        stream.configure_subscription(4, PAGE_BYTES).unwrap();
+        stream.configure_read_ahead(4).unwrap();
         for number in 0..2 {
             stream.inject(TestSlot::Ready(Ok(page_result(
                 admission, &metadata, number,
@@ -1382,7 +1379,7 @@ pub(super) mod tests {
             RequestScope::host(RequestId([7; 16]), Instant::now() + Duration::from_secs(60))
                 .unwrap();
         let mut stream = f.open(&metadata, range, scope.clone());
-        stream.configure_subscription(1, PAGE_BYTES).unwrap();
+        stream.configure_read_ahead(1).unwrap();
         stream.inject(TestSlot::Ready(Ok(page_result(admission, &metadata, 0))));
         // Model a delivered page still owned by a slow caller.
         let first = futures::executor::block_on(stream.next_slice())
@@ -1454,7 +1451,7 @@ pub(super) mod tests {
                 ByteRange::From(0).resolve(metadata.length).unwrap(),
                 scope.clone(),
             );
-            stream.configure_subscription(2, 2 * PAGE_BYTES).unwrap();
+            stream.configure_read_ahead(2).unwrap();
             let attempts = Rc::new(Cell::new(0));
             let gate = Rc::new(Cell::new(false));
             // Script both admitted acquisitions, avoiding full-page allocation.
@@ -1557,7 +1554,7 @@ pub(super) mod tests {
             ByteRange::From(0).resolve(metadata.length).unwrap(),
             scope,
         );
-        stream.configure_subscription(2, 2 * PAGE_BYTES).unwrap();
+        stream.configure_read_ahead(2).unwrap();
         stream.page_deadline = budget;
         stream
     }
@@ -1853,7 +1850,7 @@ pub(super) mod tests {
             ByteRange::From(0).resolve(metadata.length).unwrap(),
             scope,
         );
-        stream.configure_subscription(2, 2 * PAGE_BYTES).unwrap();
+        stream.configure_read_ahead(2).unwrap();
         let gate = Rc::new(std::cell::Cell::new(false));
         let opened = gated(gate.clone());
         let head = page_result(&f.admission, &metadata, 0);
@@ -1988,7 +1985,7 @@ pub(super) mod tests {
                     scope.clone(),
                 )
                 .unwrap();
-            stream.configure_subscription(4, 4 * PAGE_BYTES).unwrap();
+            stream.configure_read_ahead(4).unwrap();
             let response = ReadResponse {
                 metadata,
                 payload: crate::read::ReadPayload::Stream(stream),
@@ -2023,13 +2020,10 @@ pub(super) mod tests {
                 reader_headers.store(true, std::sync::atomic::Ordering::Release);
                 let head = String::from_utf8(head).unwrap();
                 assert!(
-                    head.starts_with("HTTP/1.1 200"),
+                    head.starts_with("HTTP/1.1 206"),
                     "progressing={progressing}: {head}"
                 );
-                assert!(head.contains(&format!(
-                    "Content-Length: {}\r\n",
-                    3 * PAGE_BYTES + 17 + 5 * 21
-                )));
+                assert!(head.contains(&format!("Content-Length: {}\r\n", 3 * PAGE_BYTES + 17)));
                 let mut scratch = [0; 65536];
                 for number in 1..=4 {
                     if number == 2 {
@@ -2040,21 +2034,6 @@ pub(super) mod tests {
                         }
                     }
                     let mut left = if number == 4 { 17 } else { PAGE_BYTES as usize };
-                    let mut frame = [0; 21];
-                    client.read_exact(&mut frame).unwrap();
-                    assert_eq!(frame[0], 1);
-                    assert_eq!(
-                        u64::from_be_bytes(frame[1..9].try_into().unwrap()),
-                        number as u64
-                    );
-                    assert_eq!(
-                        u64::from_be_bytes(frame[9..17].try_into().unwrap()),
-                        number as u64 * PAGE_BYTES
-                    );
-                    assert_eq!(
-                        u32::from_be_bytes(frame[17..].try_into().unwrap()),
-                        left as u32
-                    );
                     while left != 0 {
                         let count = left.min(scratch.len());
                         client.read_exact(&mut scratch[..count]).unwrap();
@@ -2062,17 +2041,8 @@ pub(super) mod tests {
                         left -= count;
                     }
                 }
-                let mut frame = [0; 21];
-                client.read_exact(&mut frame).unwrap();
-                assert_eq!(frame[0], 2);
-                assert_eq!(u64::from_be_bytes(frame[1..9].try_into().unwrap()), 4);
-                assert_eq!(
-                    u64::from_be_bytes(frame[9..17].try_into().unwrap()),
-                    3 * PAGE_BYTES + 17
-                );
-                assert_eq!(&frame[17..], &[0; 4]);
-                // No final release is required before the terminal frame.
-                assert_eq!(client.read(&mut frame).unwrap(), 0);
+                // The body ends exactly at Content-Length.
+                assert_eq!(client.read(&mut scratch).unwrap(), 0);
             });
             let work = async {
                 let connection = crate::http::from_accepted(server.into(), &admission)?;
@@ -2080,9 +2050,10 @@ pub(super) mod tests {
                 let metrics = crate::telemetry::Metrics::default();
                 let mut observation = metrics.request()?;
                 responses
-                    .send_subscription(
+                    .send_get(
                         head.connection,
                         response,
+                        true,
                         &scope,
                         &mut observation,
                         Duration::from_secs(30),
@@ -2234,7 +2205,7 @@ pub(super) mod tests {
                 .resolve(metadata.length)
                 .unwrap();
             let mut reader = stream(&f, &metadata, range);
-            reader.configure_subscription(2, PAGE_BYTES).unwrap();
+            reader.configure_read_ahead(2).unwrap();
             for number in 0..2 {
                 reader.inject(TestSlot::Ready(Ok(super::page_result(
                     &f.admission,
@@ -2282,20 +2253,20 @@ pub(super) mod tests {
             let range = crate::model::ByteRange::From(0)
                 .resolve(PAGE_BYTES)
                 .unwrap();
-            for (pages, bytes) in [(1, PAGE_BYTES), (64, 64 * PAGE_BYTES)] {
+            for pages in [1, MAX_READ_AHEAD] {
                 let mut reader = stream(&f, &metadata, range);
                 assert_eq!(
                     reader.release_page(PageNumber(0), PAGE_BYTES as u32),
                     Err(Error::InvalidRequest)
                 );
-                reader.configure_subscription(pages, bytes).unwrap();
+                reader.configure_read_ahead(pages).unwrap();
                 reader.inject(TestSlot::Ready(Ok(super::page_result(
                     &f.admission,
                     &metadata,
                     0,
                 ))));
                 assert_eq!(
-                    reader.configure_subscription(pages, bytes),
+                    reader.configure_read_ahead(pages),
                     Err(Error::InvalidRequest)
                 );
                 assert_eq!(
@@ -2316,7 +2287,7 @@ pub(super) mod tests {
             }
         }
         #[test]
-        fn small_page_credits_are_bounded_by_the_range_page_size() {
+        fn small_page_read_ahead_counts_small_pages() {
             let env = racer_io::Env::host();
             let f =
                 super::Fixture::new(&env, crate::test_support::cluster::config(false).limits, 1);
@@ -2325,17 +2296,11 @@ pub(super) mod tests {
             let range = crate::model::ByteRange::From(0)
                 .resolve_paged(1, size)
                 .unwrap();
-            // One small page of credit is enough; less is not.
+            // The window is counted in pages of the range's own size.
             let mut reader = stream(&f, &metadata, range);
-            assert_eq!(
-                reader.configure_subscription(1, size.get() - 1),
-                Err(Error::InvalidRequest)
-            );
-            reader.configure_subscription(1, size.get()).unwrap();
-            drop(reader);
-            // Credits sized for the largest page stay accepted.
-            let mut reader = stream(&f, &metadata, range);
-            reader.configure_subscription(4, 4 * PAGE_BYTES).unwrap();
+            reader.configure_read_ahead(1).unwrap();
+            assert!(reader.credits.as_ref().unwrap().can_reserve(size.get()));
+            assert!(!reader.credits.as_ref().unwrap().can_reserve(size.get() + 1));
         }
         #[test]
         fn pages_cut_at_another_page_size_are_never_delivered() {
@@ -2358,7 +2323,7 @@ pub(super) mod tests {
                 .resolve(metadata.length)
                 .unwrap();
             let mut reader = f.open(&metadata, range, scope());
-            reader.configure_subscription(1, PAGE_BYTES).unwrap();
+            reader.configure_read_ahead(1).unwrap();
             reader.inject(TestSlot::Ready(Ok(super::page_result_sized(
                 &f.admission,
                 &metadata,
@@ -2375,7 +2340,7 @@ pub(super) mod tests {
                 .resolve_paged(metadata.length, small)
                 .unwrap();
             let mut reader = f.open(&metadata, range, scope());
-            reader.configure_subscription(1, PAGE_BYTES).unwrap();
+            reader.configure_read_ahead(1).unwrap();
             reader.inject(TestSlot::Ready(Ok(super::page_result(
                 &f.admission,
                 &metadata,
@@ -2388,7 +2353,7 @@ pub(super) mod tests {
             drop(reader);
             // The same small page is delivered whole to a range cut at its size.
             let mut reader = f.open(&metadata, range, scope());
-            reader.configure_subscription(1, PAGE_BYTES).unwrap();
+            reader.configure_read_ahead(1).unwrap();
             reader.inject(TestSlot::Ready(Ok(super::page_result_sized(
                 &f.admission,
                 &metadata,
@@ -2402,23 +2367,16 @@ pub(super) mod tests {
             assert_eq!(u64::from(delivered.slice().length), small.get());
         }
         #[test]
-        fn invalid_credit_contracts_never_admit_demand() {
+        fn invalid_read_ahead_never_admits_demand() {
             let env = racer_io::Env::host();
             let f =
                 super::Fixture::new(&env, crate::test_support::cluster::config(false).limits, 1);
             let metadata = super::metadata();
             let range = crate::model::ByteRange::From(0).resolve(1).unwrap();
-            for (pages, bytes) in [
-                (0, PAGE_BYTES),
-                (65, PAGE_BYTES),
-                (1, 0),
-                (1, PAGE_BYTES - 1),
-                (1, 64 * PAGE_BYTES + 1),
-                (1, 65 * PAGE_BYTES),
-            ] {
+            for pages in [0, MAX_READ_AHEAD + 1] {
                 let mut reader = stream(&f, &metadata, range);
                 assert_eq!(
-                    reader.configure_subscription(pages, bytes),
+                    reader.configure_read_ahead(pages),
                     Err(Error::InvalidRequest)
                 );
                 assert!(reader.credits.is_none());

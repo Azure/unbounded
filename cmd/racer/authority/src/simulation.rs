@@ -92,7 +92,6 @@ pub fn pod_config(os: &SimOs, i: usize, token_exp: u64) -> std::io::Result<Confi
         daemonset: "racer".into(),
         service_account: "racer".into(),
         peer_port: 8082,
-        page_size: racer_wire::object::PageSize::DEFAULT,
         rotation: Rotation::default(),
     })
 }
@@ -293,7 +292,7 @@ pub(crate) fn seed(api: &FakeApi, pods: usize) {
     for i in 1..=pods {
         api.put_object(
             &format!("/api/v1/nodes/n{i}"),
-            json!({"metadata":{"name":format!("n{i}"),"uid":node_uid(i),"annotations":{annotations::BLOCK_DEVICES:"nvme-.*"}}}),
+            json!({"metadata":{"name":format!("n{i}"),"uid":node_uid(i)}}),
         );
         api.put_object(
             &format!("/api/v1/namespaces/{NS}/pods/p{i}"),

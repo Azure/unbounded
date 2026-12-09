@@ -69,9 +69,8 @@ const okStatus = `{"id":"e","cache_uid":"u","state":"PARTIAL","reason":null,"pri
 	`"ttl_seconds":600,"expires_at_ms":1793750400000,"created_at_ms":1793749800000,"updated_at_ms":1793749810000,` +
 	`"refs_total":2,"refs_succeeded":1,"refs_failed":1,"refs_pending":0,"bytes":{"logical_requested":1,"aligned_requested":16777216,` +
 	`"already_resident":2,"queued":3,"in_flight":4,"joined":5,"fetched_from_origin":6,"admitted":7,"failed":8},` +
-	`"coverage":{"resident_bytes":9,"observed_at_ms":1793749811000},` +
 	`"refs":[{"index":1,"key":"k","etag":null,"offset":0,"length":16777216,"outcome":"failed","error":"version_changed"}],` +
-	`"next_cursor":"c1","future_field":true}`
+	`"future_field":true}`
 
 func TestPrefetchRequestEncoding(t *testing.T) {
 	c, got := scriptedClient(t, http.StatusCreated, http.Header{"Content-Type": {"application/json"}}, okStatus)
@@ -94,8 +93,8 @@ func TestPrefetchRequestEncoding(t *testing.T) {
 	}
 
 	if !s.Created || s.State != PrefetchPartial || s.Reason != "" || s.Generation != 2 || s.TTL != 10*time.Minute ||
-		s.ExpiresAt.UnixMilli() != 1793750400000 || s.Bytes.Failed != 8 || s.Coverage.ResidentBytes != 9 ||
-		len(s.Refs) != 1 || s.Refs[0].Index != 1 || s.Refs[0].ETag != "" || s.Refs[0].Error != "version_changed" || s.NextCursor != "c1" {
+		s.ExpiresAt.UnixMilli() != 1793750400000 || s.Bytes.Failed != 8 ||
+		len(s.Refs) != 1 || s.Refs[0].Index != 1 || s.Refs[0].ETag != "" || s.Refs[0].Error != "version_changed" {
 		t.Fatalf("status: %+v", s)
 	}
 
@@ -107,7 +106,7 @@ func TestPrefetchRequestEncoding(t *testing.T) {
 		t.Fatalf("minimal: %+v", r)
 	}
 
-	if _, err := c.PrefetchStatus(context.Background(), "e", StatusOptions{Wait: 30 * time.Second, Coverage: true, Refs: "failed", Cursor: "a/b"}); err != nil {
+	if _, err := c.PrefetchStatus(context.Background(), "e", StatusOptions{Refs: "failed"}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -115,7 +114,7 @@ func TestPrefetchRequestEncoding(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if r := (*got)[2]; r.method != "GET" || r.uri != "/v1/prefetches/e?wait=30s&coverage=1&refs=failed&cursor=a%2Fb" || r.body != "" || r.contentType != "" {
+	if r := (*got)[2]; r.method != "GET" || r.uri != "/v1/prefetches/e?refs=failed" || r.body != "" || r.contentType != "" {
 		t.Fatalf("status request: %+v", r)
 	}
 
@@ -163,7 +162,7 @@ func TestPrefetchInvalidArguments(t *testing.T) {
 		}
 	}
 
-	for _, opts := range []StatusOptions{{Wait: -1}, {Refs: "some"}} {
+	for _, opts := range []StatusOptions{{Refs: "some"}} {
 		if _, err := c.PrefetchStatus(ctx, "ok", opts); !errors.Is(err, ErrInvalidRequest) {
 			t.Errorf("%+v: %v", opts, err)
 		}
@@ -289,18 +288,13 @@ func TestPrefetchIdempotencyAgainstFake(t *testing.T) {
 	}
 }
 
-func TestPrefetchStatusWaitAndPaging(t *testing.T) {
-	var release atomic.Bool
-
-	c := prefetchClient(t, fakeracer.PrefetchConfig{RefsPage: 2, Outcome: func(_ context.Context, _ string, ref wire.PrefetchRef) fakeracer.PrefetchOutcome {
-		switch {
-		case ref.Key == prefetchKeyB:
+func TestPrefetchStatusRefs(t *testing.T) {
+	c := prefetchClient(t, fakeracer.PrefetchConfig{Outcome: func(_ context.Context, _ string, ref wire.PrefetchRef) fakeracer.PrefetchOutcome {
+		if ref.Key == prefetchKeyB {
 			return fakeracer.PrefetchOutcome{Error: "forbidden"}
-		case !release.Load():
-			return fakeracer.PrefetchOutcome{Pending: true}
-		default:
-			return fakeracer.PrefetchOutcome{ETag: `"v"`}
 		}
+
+		return fakeracer.PrefetchOutcome{ETag: `"v"`}
 	}})
 	ctx := context.Background()
 
@@ -316,44 +310,17 @@ func TestPrefetchStatusWaitAndPaging(t *testing.T) {
 	}
 
 	s, err := c.Prefetch(ctx, "w", PrefetchSpec{Refs: refs})
-	if err != nil || s.Settled || s.State != PrefetchRunning || s.RefsPending != 3 {
+	if err != nil || !s.Settled || s.State != PrefetchPartial || s.RefsPending != 0 {
 		t.Fatal(s, err)
 	}
 
-	s, err = c.PrefetchStatus(ctx, "w", StatusOptions{Wait: 20 * time.Millisecond})
-	if err != nil || s.Settled {
+	s, err = c.PrefetchStatus(ctx, "w", StatusOptions{Refs: "all"})
+	if err != nil || len(s.Refs) != 5 || s.Refs[4].Index != 4 {
 		t.Fatal(s, err)
-	}
-
-	go func() { time.Sleep(20 * time.Millisecond); release.Store(true) }()
-
-	s, err = c.PrefetchStatus(ctx, "w", StatusOptions{Wait: 5 * time.Second, Coverage: true, Refs: "all"})
-	if err != nil || !s.Settled || s.State != PrefetchPartial || s.Coverage == nil || len(s.Refs) != 2 || s.NextCursor == "" {
-		t.Fatal(s, err)
-	}
-
-	var indexes []int
-	for _, r := range s.Refs {
-		indexes = append(indexes, r.Index)
-	}
-
-	for s.NextCursor != "" {
-		s, err = c.PrefetchStatus(ctx, "w", StatusOptions{Refs: "all", Cursor: s.NextCursor})
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		for _, r := range s.Refs {
-			indexes = append(indexes, r.Index)
-		}
-	}
-
-	if len(indexes) != 5 || indexes[4] != 4 {
-		t.Fatal(indexes)
 	}
 
 	s, err = c.PrefetchStatus(ctx, "w", StatusOptions{Refs: "failed"})
-	if err != nil || len(s.Refs) != 2 || s.Refs[0].Error != "forbidden" || s.Refs[0].ETag != "" || s.NextCursor != "" {
+	if err != nil || len(s.Refs) != 2 || s.Refs[0].Error != "forbidden" || s.Refs[0].ETag != "" {
 		t.Fatal(s, err)
 	}
 }
@@ -586,7 +553,7 @@ func TestPrefetchAfterCloseAndCancel(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel()
 
-	if _, err := c.PrefetchStatus(ctx, "a", StatusOptions{Wait: time.Minute}); !errors.Is(err, context.DeadlineExceeded) {
+	if _, err := c.PrefetchStatus(ctx, "a", StatusOptions{}); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatal(err)
 	}
 

@@ -28,7 +28,6 @@ use std::{
 #[derive(Clone, Debug)]
 pub struct Bootstrap {
     pub cluster: racer_wire::control::ClusterId,
-    pub block_devices: Option<String>,
 }
 
 /// Role of this Pod.
@@ -468,15 +467,8 @@ async fn bootstrap(shared: Rc<Shared>, outer: Arc<Outer>) {
             // before the cluster ID is set, and so before any seat election
             // or state initialization.
             bound_to_installation(&shared, &uid).await?;
-            let node = shared
-                .lease_api
-                .get(&paths::node(&shared.config.node_name))
-                .await?;
-            let block =
-                server::block_devices(&crate::kube::map_at(&node, &["metadata", "annotations"]));
             Ok(Bootstrap {
                 cluster: racer_wire::control::ClusterId(uid),
-                block_devices: block,
             })
         }
         .await;

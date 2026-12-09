@@ -26,8 +26,8 @@ use crate::security::PageCrypto;
 use crate::security::PageCryptoEngine;
 use crate::store::StoreReader;
 use crate::store::StoreWriter;
-use crate::store::catalog::Index;
-use crate::store::catalog::SegmentClock;
+use crate::store::page_table::PageTable;
+use crate::store::page_table::SegmentClock;
 use crate::test_support::origin::AdapterOrigin;
 use crate::topology::Placement;
 use crate::worker::CryptoRuntime;
@@ -473,7 +473,6 @@ impl ReadWorker {
                         site: String::new(),
                     }],
                     caches: vec![cache.clone()],
-                    page_size: racer_wire::object::PageSize::DEFAULT,
                 }
                 .with_default_pool(),
             )
@@ -488,7 +487,7 @@ impl ReadWorker {
             .unwrap(),
         );
         let buffers = BufferPool::new(admission.clone());
-        let index = Rc::new(Index::new(
+        let index = Rc::new(PageTable::new(
             WorkerId(0),
             16,
             availability.clone(),
@@ -511,6 +510,7 @@ impl ReadWorker {
             slabs.clone(),
             admission.clone(),
             reactor.clone(),
+            buffers.clone(),
             availability.clone(),
         ));
         let clock = Rc::new(SegmentClock::new(index.clone(), segments.clone(), 1));
@@ -687,7 +687,7 @@ impl ReadWorker {
     pub fn disk_location(
         &self,
         page: &crate::model::PageId,
-    ) -> Option<crate::store::catalog::RecordLocation> {
+    ) -> Option<crate::store::page_table::RecordLocation> {
         self.writer
             .index()
             .lookup(page)
@@ -976,14 +976,8 @@ pub(crate) mod security {
 }
 
 /// Bind a file-mode slab to `env`'s simulated world, if it has one.
-pub(crate) fn simulated_slab<C: page_alloc::Charge>(
-    slab: page_alloc::Slab<C>,
-    env: &racer_io::Env,
-) -> page_alloc::Slab<C> {
-    if let Some(sim) = env.sim_os() {
-        slab.simulate_in(sim.clone());
-    }
-    slab
+pub(crate) fn simulated_slab(slab: page_alloc::Slab, env: &racer_io::Env) -> page_alloc::Slab {
+    slab.in_os(env.sim_os().cloned())
 }
 
 /// Counts owned and borrowed wakes across threads.

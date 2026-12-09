@@ -209,11 +209,13 @@ func TestApplyRacerManifestEnvironmentParity(t *testing.T) {
 		name      string
 		field     string
 		value     any
+		wantEnv   map[string]string
 		wantError bool
 	}{
 		{name: "valid resources", field: "resources", value: map[string]any{"limits": map[string]any{"memory": "512Mi"}}},
-		{name: "added env", field: "env", value: []any{map[string]any{"name": "RACER_ENABLE_GPU", "value": "false"}}},
-		{name: "retired env", field: "env", value: []any{map[string]any{"name": "RACER_SHARES", "value": "4"}}, wantError: true},
+		{name: "added env", field: "env", value: []any{map[string]any{"name": "RACER_ENABLE_GPU", "value": "false"}}, wantEnv: map[string]string{"RACER_ENABLE_GPU": "false"}},
+		{name: "retired env", field: "env", value: []any{map[string]any{"name": "RACER_SHARES", "value": "4"}}, wantEnv: map[string]string{"RACER_SHARES": "4"}},
+		{name: "unknown env", field: "env", value: []any{map[string]any{"name": "RACER_EXTRA", "value": "1"}}, wantError: true},
 		{name: "explicit env override", field: "env", value: []any{map[string]any{"name": "RACER_CONTROL_SEATS", "value": "16"}}, wantError: true},
 		{name: "volume mount override", field: "volumeMounts", value: []any{map[string]any{"name": "token", "mountPath": "/elsewhere"}}, wantError: true},
 		{name: "envFrom override", field: "envFrom", value: []any{map[string]any{"configMapRef": map[string]any{"name": "other"}}}, wantError: true},
@@ -256,8 +258,33 @@ func TestApplyRacerManifestEnvironmentParity(t *testing.T) {
 				t.Fatalf("valid resource override did not apply: %+v", after.Containers)
 			}
 
-			if tt.name != "added env" && !reflect.DeepEqual(before.Containers[0].Env, after.Containers[0].Env) || !reflect.DeepEqual(before.Containers[0].EnvFrom, after.Containers[0].EnvFrom) {
-				t.Fatal("canonical manifest environment changed")
+			if len(tt.wantEnv) == 0 {
+				if !reflect.DeepEqual(before.Containers[0].Env, after.Containers[0].Env) {
+					t.Fatal("canonical manifest environment changed")
+				}
+			} else {
+				if len(after.Containers[0].Env) != len(before.Containers[0].Env)+len(tt.wantEnv) {
+					t.Fatalf("dataplane env = %v, want canonical env plus %v", after.Containers[0].Env, tt.wantEnv)
+				}
+
+				for name, value := range tt.wantEnv {
+					found := false
+
+					for _, env := range after.Containers[0].Env {
+						if env.Name == name && env.Value == value {
+							found = true
+							break
+						}
+					}
+
+					if !found {
+						t.Fatalf("override env %s=%q did not reach the dataplane container: %v", name, value, after.Containers[0].Env)
+					}
+				}
+			}
+
+			if !reflect.DeepEqual(before.Containers[0].EnvFrom, after.Containers[0].EnvFrom) {
+				t.Fatal("canonical manifest envFrom changed")
 			}
 		})
 	}

@@ -37,12 +37,12 @@ t = tensors.as_tensor(alloc)  # uint8 CUDA tensor, no copy
 ```
 
 Modes are tried in order: `gpu-read`, then `host-read` into a pinned staging
-buffer plus a copy to the GPU, then the stream plus a copy. When a dataplane
-says a mode is not supported, the client remembers that for the socket path
-and logs one warning (logger `racer.client`) with the status that caused the
-fallback. It tries the mode again after `mode_retry_seconds` (default 300;
-`None` never retries), or at once when the socket file is replaced, which
-happens when the dataplane restarts. `racer.forget_modes()` clears the memory.
+buffer plus a copy to the GPU, then the stream plus a copy. HTTP 501 means the
+dataplane does not support the mode: the client remembers that on this
+`Client`, logs one warning (logger `racer.client`), and falls back. Other
+statuses are request or object errors and are raised. The mode is tried again
+after `mode_retry_seconds` (default 300; `None` never retries on that client).
+A new `Client` probes the dataplane again.
 
 `gpu-read` sends the GPU's UUID (`cuda.device_uuid`) so the dataplane finds
 the right GPU even when device numbers in this container differ from the
@@ -79,8 +79,8 @@ limits into tickets `<id>.0`, `<id>.1`, and so on. Rejections raise
 
 ## Object keys
 
-`object_key(bucket, key, version_id)` gives the same 64-hex key as
-racer-object (`internal/racerobject/racerobject.go`).
+`object_key(bucket, key, version_id)` gives the same 64-hex key as the
+racer-object sidecar's Rust identity implementation.
 
 ## Tests
 

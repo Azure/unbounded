@@ -36,5 +36,4 @@ app-refused-peer-connect-fallback seed=1
 app-shutdown-checkpoint-async-io seed=1
 app-completed-peer-dispatches-cancellation seed=1
 app-healthy-wide-page-reads seed=1
-app-listeners-survive-queue-pressure seed=1
 app-concurrent-wide-layers seed=1

@@ -5,9 +5,6 @@
 #[path = "process_restart/throughput.rs"]
 mod throughput;
 
-#[path = "support/subscription.rs"]
-mod subscription;
-
 use racer as dataplane;
 use racer::model::PAGE_BYTES;
 use racer::store::checkpoint;
@@ -59,7 +56,6 @@ mod control;
 
 mod measurement {
     //! Client-side completion oracle. Partial bodies never contribute to goodput.
-    use super::subscription::Frame;
     use serde::Serialize;
     use std::collections::BTreeMap;
     use std::io;
@@ -86,7 +82,7 @@ mod measurement {
         }
     }
 
-    /// Object metadata and selected range required from a completed subscription.
+    /// Object metadata and selected range required from a completed GET.
     pub struct Expected {
         pub start: u64,
 
@@ -95,7 +91,7 @@ mod measurement {
         pub length: u64,
     }
 
-    /// Validate payload incrementally and count bytes only after completion and EOF.
+    /// Validate payload incrementally and count bytes only after Content-Length and EOF.
     pub fn response<S: Read + Write>(
         stream: &mut BufReader<S>,
         expected: &Expected,
@@ -143,31 +139,37 @@ mod measurement {
                 return Err(Failure::Invalid);
             }
         }
-        if status != 200 {
+        if !matches!(status, 200 | 206) {
             return Err(Failure::Http(status));
         }
         let length = expected
             .end
             .checked_sub(expected.start)
             .ok_or(Failure::Invalid)?;
-        let pages = if length == 0 {
-            0
-        } else {
-            (expected.end - 1) / super::P - expected.start / super::P + 1
-        };
+        // A whole-object read without Range is a 200 without Content-Range.
+        let range = (status == 206).then(|| {
+            format!(
+                "bytes {}-{}/{}",
+                expected.start,
+                expected.end.wrapping_sub(1),
+                expected.length
+            )
+        });
+        if status == 200 && (expected.start, expected.end) != (0, expected.length)
+            || status == 206 && length == 0
+        {
+            return Err(Failure::Invalid);
+        }
         if expected.end > expected.length
             || fields
                 .get("content-length")
                 .and_then(|s| s.parse::<u64>().ok())
-                != Some(length + 21 * (pages + 1))
+                != Some(length)
+            || fields.get("content-range") != range.as_ref()
             || fields.get("etag").map(String::as_str) != Some("\"restart-v1\"")
-            || fields.get("racer-object-length") != Some(&expected.length.to_string())
-            || fields.get("racer-range-start") != Some(&expected.start.to_string())
-            || fields.get("racer-range-end") != Some(&expected.end.to_string())
             || fields.get("racer-expires-at") != Some(&"0".to_owned())
             || fields.get("content-type").map(String::as_str) != Some("application/octet-stream")
             || fields.get("connection").map(String::as_str) != Some("close")
-            || fields.contains_key("content-range")
             || fields.contains_key("transfer-encoding")
         {
             return Err(Failure::Invalid);
@@ -175,36 +177,19 @@ mod measurement {
         let mut scratch = [0; 64 << 10];
         let mut offset = expected.start;
         while offset < expected.end {
-            let number = offset / super::P;
-            let end = expected.end.min((number + 1) * super::P);
-            let length = (end - offset) as u32;
-            let frame = Frame::read(stream)?;
-            if frame.kind != 1
-                || frame.number != number
-                || frame.offset != offset
-                || frame.length != length
+            let n = scratch.len().min((expected.end - offset) as usize);
+            stream.read_exact(&mut scratch[..n])?;
+            if scratch[..n]
+                .iter()
+                .enumerate()
+                .any(|(i, actual)| *actual != byte(offset + i as u64))
             {
-                return Err(Failure::Invalid);
+                return Err(Failure::Corrupt);
             }
-            while offset < end {
-                let n = scratch.len().min((end - offset) as usize);
-                stream.read_exact(&mut scratch[..n])?;
-                if scratch[..n]
-                    .iter()
-                    .enumerate()
-                    .any(|(i, actual)| *actual != byte(offset + i as u64))
-                {
-                    return Err(Failure::Corrupt);
-                }
-                offset += n as u64;
-                if !pause.is_zero() {
-                    std::thread::sleep(pause);
-                }
+            offset += n as u64;
+            if !pause.is_zero() {
+                std::thread::sleep(pause);
             }
-            frame.release_before(stream.get_mut(), expected.end)?;
-        }
-        if Frame::read(stream)? != Frame::completion(pages, length) {
-            return Err(Failure::Invalid);
         }
         let mut extra = [0];
         if stream.read(&mut extra)? != 0 {
@@ -281,17 +266,15 @@ mod measurement {
         }
         #[test]
         fn complete_error_truncated_malformed_and_corrupt_responses() {
-            let head = b"HTTP/1.1 200 OK\r\nContent-Length: 45\r\nETag: \"restart-v1\"\r\nRacer-Object-Length: 3\r\nRacer-Range-Start: 0\r\nRacer-Range-End: 3\r\nRacer-Expires-At: 0\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n";
-            let page = frame(1, 0, 0, 3);
-            let complete = frame(2, 1, 3, 0);
-            let valid = [head.as_slice(), &page, &[0, 1, 2], &complete].concat();
+            let head = b"HTTP/1.1 206 Partial Content\r\nContent-Length: 3\r\nContent-Range: bytes 0-2/3\r\nETag: \"restart-v1\"\r\nRacer-Expires-At: 0\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n";
+            let valid = [head.as_slice(), &[0, 1, 2]].concat();
             assert_eq!(check(&valid), Ok(3));
             assert_eq!(
-                check(&[head.as_slice(), &page, &[0, 1]].concat()),
+                check(&[head.as_slice(), &[0, 1]].concat()),
                 Err(Failure::Truncated)
             );
             assert_eq!(
-                check(&[head.as_slice(), &page, &[0, 1, 7], &complete].concat()),
+                check(&[head.as_slice(), &[0, 1, 7]].concat()),
                 Err(Failure::Corrupt)
             );
             assert_eq!(
@@ -304,110 +287,25 @@ mod measurement {
                 check(&[valid.as_slice(), &[0]].concat()),
                 Err(Failure::Invalid)
             );
-            assert_eq!(
-                check(&[head.as_slice(), &frame(1, 1, 0, 3), &[0, 1, 2], &complete].concat()),
-                Err(Failure::Invalid)
-            );
-            assert_eq!(
-                check(&[head.as_slice(), &page, &[0, 1, 2], &frame(2, 2, 3, 0)].concat()),
-                Err(Failure::Invalid)
-            );
             assert_eq!(check(&vec![b'x'; 32769]), Err(Failure::Invalid));
             assert_eq!(
                 check(b"HTTP/1.1 206 OK\r\nContent-Length: 3\r\ncontent-length: 3\r\n\r\n"),
                 Err(Failure::Invalid)
             );
-            for invalid_page in [
-                frame(3, 0, 0, 3),
-                frame(1, 0, 1, 3),
-                frame(1, 0, 0, 0),
-                frame(1, 0, 0, 4),
+            let text = std::str::from_utf8(head).unwrap();
+            for (from, to) in [
+                ("Content-Length: 3", "Content-Length: 4"),
+                ("bytes 0-2/3", "bytes 0-2/4"),
+                ("bytes 0-2/3", "bytes 1-2/3"),
+                ("206 Partial Content", "200 OK"),
+                ("Content-Range: bytes 0-2/3\r\n", ""),
             ] {
-                assert_eq!(
-                    check(&[head.as_slice(), &invalid_page, &[0, 1, 2], &complete].concat()),
-                    Err(Failure::Invalid)
-                );
-            }
-            for invalid_completion in [frame(1, 1, 3, 0), frame(2, 1, 2, 0), frame(2, 1, 3, 1)] {
-                assert_eq!(
-                    check(&[head.as_slice(), &page, &[0, 1, 2], &invalid_completion].concat()),
-                    Err(Failure::Invalid)
-                );
+                let mut raw = text.replace(from, to).into_bytes();
+                raw.extend_from_slice(&[0, 1, 2]);
+                assert!(check(&raw).is_err(), "{from} -> {to}");
             }
         }
 
-        /// Encode fixture frames independently of the shared decoder and production encoder.
-        fn frame(kind: u8, number: u64, offset: u64, length: u32) -> [u8; 21] {
-            let mut frame = [0; 21];
-            frame[0] = kind;
-            frame[1..9].copy_from_slice(&number.to_be_bytes());
-            frame[9..17].copy_from_slice(&offset.to_be_bytes());
-            frame[17..].copy_from_slice(&length.to_be_bytes());
-            frame
-        }
-
-        #[test]
-        fn partial_pages_return_exact_credit_and_empty_requires_completion() {
-            let (mut client, mut server) = std::os::unix::net::UnixStream::pair().unwrap();
-            client
-                .set_read_timeout(Some(Duration::from_secs(2)))
-                .unwrap();
-            server
-                .set_read_timeout(Some(Duration::from_secs(2)))
-                .unwrap();
-            let worker = std::thread::spawn(move || {
-                write!(server, "HTTP/1.1 200 OK\r\nContent-Length: 65\r\nETag: \"restart-v1\"\r\nRacer-Object-Length: {}\r\nRacer-Range-Start: {}\r\nRacer-Range-End: {}\r\nRacer-Expires-At: 0\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n", super::super::P + 1, super::super::P - 1, super::super::P + 1).unwrap();
-                server
-                    .write_all(&frame(1, 0, super::super::P - 1, 1))
-                    .unwrap();
-                server.write_all(&[7]).unwrap();
-                let mut release = [0; 12];
-                server.read_exact(&mut release).unwrap();
-                assert_eq!(&release[..8], &0u64.to_be_bytes());
-                assert_eq!(&release[8..], &1u32.to_be_bytes());
-                server.write_all(&frame(1, 1, super::super::P, 1)).unwrap();
-                server.write_all(&[7]).unwrap();
-                server.write_all(&frame(2, 2, 2, 0)).unwrap();
-            });
-            assert_eq!(
-                response(
-                    &mut BufReader::new(&mut client),
-                    &Expected {
-                        start: super::super::P - 1,
-                        end: super::super::P + 1,
-                        length: super::super::P + 1
-                    },
-                    |_| 7,
-                    Duration::ZERO
-                ),
-                Ok(2)
-            );
-            worker.join().unwrap();
-            let head = b"HTTP/1.1 200 OK\r\nContent-Length: 21\r\nETag: \"restart-v1\"\r\nRacer-Object-Length: 0\r\nRacer-Range-Start: 0\r\nRacer-Range-End: 0\r\nRacer-Expires-At: 0\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n";
-            for complete in [true, false] {
-                let mut raw = head.to_vec();
-                if complete {
-                    raw.extend_from_slice(&frame(2, 0, 0, 0));
-                }
-                assert_eq!(
-                    response(
-                        &mut BufReader::new(io::Cursor::new(raw)),
-                        &Expected {
-                            start: 0,
-                            end: 0,
-                            length: 0
-                        },
-                        |_| panic!("empty payload"),
-                        Duration::ZERO
-                    ),
-                    if complete {
-                        Ok(0)
-                    } else {
-                        Err(Failure::Truncated)
-                    }
-                );
-            }
-        }
         #[test]
         fn strict_gate_rejects_partial_success_empty_and_unfinished_runs() {
             let mut m = Measurements::default();
@@ -664,7 +562,8 @@ fn real_sdk_connection_age_sustained() {
 // workloads, but budget shared crypto rather than doubling every shard count.
 fn profile_thread_cap(io_shards: usize) -> usize {
     assert!([1, 2, 4].contains(&io_shards));
-    // I/O shards, crypto helpers, and the shared job and Azure token threads.
+    // I/O shards, crypto helpers, and the shared job, Azure token, and
+    // diagnostics threads.
     io_shards + io_shards.div_ceil(2) + racer::config::AUXILIARY_THREADS
 }
 
@@ -693,7 +592,7 @@ fn profile_plan(io_shards: usize) -> racer::worker::AffinityPlan {
 fn capped_profiles_count_io_shards_and_unique_crypto_threads() {
     use racer::worker::AffinityPlan;
     let mut config = enrollment_io::default_config(CLUSTER);
-    for (io, crypto, cap) in [(1, 1, 4), (2, 1, 5), (4, 2, 8)] {
+    for (io, crypto, cap) in [(1, 1, 5), (2, 1, 6), (4, 2, 9)] {
         config.max_threads = profile_thread_cap(io);
         assert_eq!(config.max_threads, cap);
         let plan = AffinityPlan::from_topology(
@@ -1069,17 +968,18 @@ fn read_reply(stream: &mut impl Read) -> io::Result<Reply> {
 }
 fn write_request(socket: &mut UnixStream, pin: Option<&str>, start: u64, end: u64) {
     let pin = pin.map_or(String::new(), |pin| format!("If-Match: {pin}\r\n"));
-    write!(socket, "POST /v1/objects/{} HTTP/1.1\r\nHost: racer\r\nContent-Length: 0\r\nRacer-Page-Credits: 1\r\nRacer-Byte-Credits: {P}\r\nAuthorization: fixture-credential\r\nRacer-Metadata: fixture-metadata\r\n{pin}Range: bytes={start}-{}\r\nConnection: close\r\n\r\n", "ab".repeat(32), end - 1).unwrap();
+    write!(socket, "GET /v1/objects/{} HTTP/1.1\r\nHost: racer\r\nRacer-Read-Ahead: 1\r\nAuthorization: fixture-credential\r\nRacer-Metadata: fixture-metadata\r\n{pin}Range: bytes={start}-{}\r\nConnection: close\r\n\r\n", "ab".repeat(32), end - 1).unwrap();
 }
 fn byte(offset: u64) -> u8 {
     ((offset * 31 + offset / P * 17) % 251) as u8
 }
 fn check(reply: &Reply, start: u64, end: u64) {
-    assert_eq!(reply.status, 200);
+    assert_eq!(reply.status, 206);
     assert_eq!(reply.fields["etag"], "\"restart-v1\"");
-    assert_eq!(reply.fields["racer-object-length"], LENGTH.to_string());
-    assert_eq!(reply.fields["racer-range-start"], start.to_string());
-    assert_eq!(reply.fields["racer-range-end"], end.to_string());
+    assert_eq!(
+        reply.fields["content-range"],
+        format!("bytes {start}-{}/{LENGTH}", end - 1)
+    );
     assert_eq!(reply.body.len() as u64, end - start);
     for (i, actual) in reply.body.iter().enumerate() {
         assert_eq!(

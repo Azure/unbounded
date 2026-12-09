@@ -138,7 +138,7 @@ impl Coordinator {
     /// share `delivery`'s reactor; streams share the fill's driver queue.
     pub fn assemble(
         fill: Rc<Fill>,
-        index: Rc<crate::store::catalog::Index>,
+        index: Rc<crate::store::page_table::PageTable>,
         snapshots: std::sync::Arc<PublicationCell<Snapshot>>,
         availability: Rc<crate::control::Availability>,
         delivery: Rc<crate::http::Delivery>,
@@ -278,7 +278,7 @@ impl Coordinator {
             let directory = self.streams.directory();
             let ClientRequest { kind, origin } = request;
             let selector = match &kind {
-                ReadKind::Subscription { pin, .. }
+                ReadKind::Get { pin, .. }
                 | ReadKind::HostRead { pin, .. }
                 | ReadKind::GpuRead { pin, .. } => pin
                     .clone()
@@ -296,27 +296,23 @@ impl Coordinator {
                 )
                 .await?;
             validate_metadata(&metadata, &origin.object, &selector)?;
-            // Direct reads have no client credits. The dataplane paces them
-            // with its own window, at least `range_window_pages`, and releases
-            // each page after writing it.
+            // Direct reads have no client read-ahead. The dataplane paces them
+            // with its own window, at least `range_window_pages`. Every read
+            // releases each page once it is written.
             let direct_window = crate::client::DIRECT_WINDOW_PAGES.max(self.streams.window_pages());
             let kind = match kind {
                 ReadKind::HostRead { range, .. } | ReadKind::GpuRead { range, .. } => {
-                    ReadKind::Subscription {
+                    ReadKind::Get {
                         pin: None,
                         range,
-                        page_credits: direct_window,
-                        byte_credits: direct_byte_credits(direct_window, snapshot.page_size),
+                        read_ahead: direct_window,
                     }
                 }
                 kind => kind,
             };
             match kind {
-                ReadKind::Subscription {
-                    range,
-                    page_credits,
-                    byte_credits,
-                    ..
+                ReadKind::Get {
+                    range, read_ahead, ..
                 } => {
                     if metadata.length == 0 && range.is_none() {
                         return Ok(ReadResponse {
@@ -336,7 +332,7 @@ impl Coordinator {
                         membership,
                         scope.clone(),
                     )?;
-                    body.configure_subscription(page_credits, byte_credits)?;
+                    body.configure_read_ahead(read_ahead)?;
                     Ok(ReadResponse {
                         metadata,
                         payload: ReadPayload::Stream(body),
@@ -346,7 +342,7 @@ impl Coordinator {
                     metadata,
                     payload: ReadPayload::Empty,
                 }),
-                // Mapped to Subscription above.
+                // Mapped to Get above.
                 ReadKind::HostRead { .. } | ReadKind::GpuRead { .. } => Err(Error::Internal),
             }
         })
@@ -706,12 +702,6 @@ fn validate_metadata(
 }
 
 /// Preserve the object's length when translating an unsatisfiable client range.
-/// Byte credits for a direct read's `window` pages at the published page
-/// size, so a small-page cluster does not grant 16 MiB per page.
-fn direct_byte_credits(window: usize, page: PageSize) -> u64 {
-    (window as u64).saturating_mul(page.get())
-}
-
 fn resolve_range(range: ByteRange, length: u64, page: PageSize) -> Result<ResolvedRange> {
     range
         .resolve_paged(length, page)

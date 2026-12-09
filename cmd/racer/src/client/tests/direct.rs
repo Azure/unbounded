@@ -225,7 +225,7 @@ fn host_read_writes_the_range_at_the_destination_offset() {
         &direct_request(
             "host-read",
             "Range: bytes=1-3\r\nIf-Match: \"v1\"\r\nRacer-Destination-Offset: 10\r\n\
-             Racer-Destination-Length: 3\r\nRacer-Page-Credits: 1\r\n",
+             Racer-Destination-Length: 3\r\nRacer-Read-Ahead: 1\r\n",
         ),
         &[memfd.file.as_raw_fd()],
     );
@@ -281,7 +281,7 @@ fn host_read_descriptor_errors_are_400_and_close_descriptors() {
     let fixture = direct_fixture(&env, b"hello".to_vec(), None);
     let memfd = Memfd::new();
     let fd = memfd.file.as_raw_fd();
-    let plain = request("POST", "");
+    let plain = request("GET", "");
     for (request, fds) in [
         // Missing descriptor.
         (direct_request("host-read", fields), vec![]),

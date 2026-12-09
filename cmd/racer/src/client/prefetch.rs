@@ -15,9 +15,6 @@ use std::time::Duration;
 /// Scope for a PUT, which resolves versions before answering.
 const PUT_TIMEOUT: Duration = Duration::from_secs(70);
 
-/// Extra time a `?wait` request gets past its wait.
-const WAIT_SLACK: Duration = Duration::from_secs(5);
-
 /// Whether a request head selects the prefetch route.
 pub(super) fn is_prefetch(head: &MessageHead) -> bool {
     matches!(
@@ -41,9 +38,7 @@ pub(super) async fn serve(
     let limits = reads.prefetch_directory().prefetch.config().limits();
     let parsed = racer_wire::object::prefetch::parse(&head, &limits, header_limit);
     let budget = match &parsed {
-        Ok(PrefetchRequest::Get { query, .. }) => {
-            timeout.max(query.wait.unwrap_or_default() + WAIT_SLACK)
-        }
+        Ok(PrefetchRequest::Get { .. }) => timeout,
         Ok(PrefetchRequest::Put { .. }) => timeout.max(PUT_TIMEOUT),
         _ => timeout,
     };

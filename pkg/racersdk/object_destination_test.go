@@ -4,7 +4,6 @@
 package racersdk
 
 import (
-	"bufio"
 	"context"
 	"errors"
 	"io"
@@ -31,7 +30,7 @@ func (p *destinationPipe) Write(b []byte) (int, error) {
 func TestObjectDestinationInterrupts(t *testing.T) {
 	for _, mode := range []string{"object close", "client close", "context", "write timeout"} {
 		t.Run(mode, func(t *testing.T) {
-			c := serveOnePage(t, func(conn net.Conn, _ *bufio.Reader) {
+			c := serveBody(t, func(conn net.Conn) {
 				_, _ = io.WriteString(conn, strings.Repeat("x", 100))
 			})
 

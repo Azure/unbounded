@@ -130,10 +130,10 @@ impl AffinityPlan {
     }
     /// Plan from discovered constraints and accepted rails. NIC/NUMA compatibility
     /// never changes membership or page-to-rail selection; unavailable hardware
-    /// preserves HTTP fallback. No extra control/diagnostic threads are created.
-    /// Threads outside the worker group are kept from `max_threads`: the
-    /// shared job thread (checkpoint encoding), the Azure token refresher,
-    /// and, with RDMA enabled, the RDMA owner.
+    /// preserves HTTP fallback. Threads outside the worker group are kept
+    /// from `max_threads`: the shared job thread (checkpoint encoding), the
+    /// Azure token refresher, the blocking diagnostics server, and, with RDMA
+    /// enabled, the RDMA owner.
     pub fn from_topology(
         config: &Config,
         topology: EffectiveTopology,
@@ -1374,7 +1374,7 @@ mod tests {
                     .unwrap();
                     config.io_workers = Some(20);
                     config.crypto_helpers = Some(helpers);
-                    config.max_threads = 22 + helpers;
+                    config.max_threads = 23 + helpers;
                     let plan = AffinityPlan::from_topology(&config, hardware.clone(), &[]).unwrap();
                     assert_eq!(plan.pairs.len(), 20);
                     assert_eq!(plan.crypto_groups().len(), helpers);

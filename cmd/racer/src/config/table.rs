@@ -39,7 +39,6 @@ const fn uint(min: u64, max: u64, unit: Unit) -> Kind {
 const COUNT: Unit = Unit::None;
 const BYTES: Unit = Unit::Bytes;
 const MS: Unit = Unit::Millis;
-const SECS: Unit = Unit::Seconds;
 
 const fn text(kind: TextKind) -> Kind {
     Kind::Text(kind)
@@ -146,6 +145,19 @@ pub(super) const RETIRED: &[&str] = &[
     "RACER_REPLICA_SELECTION",
     "RACER_PEER_ATTEMPT_TIMEOUT_MS",
     "RACER_SEND_TAG_PAIR",
+    "RACER_PPROF_ENABLED",
+    "RACER_PREFETCH_CONCURRENT_FILLS",
+    "RACER_PREFETCH_DEFAULT_PENDING_BYTES",
+    "RACER_PREFETCH_MAX_ATTEMPTS",
+    "RACER_PREFETCH_MAX_BODY_BYTES",
+    "RACER_PREFETCH_MAX_PENDING_BYTES",
+    "RACER_PREFETCH_MAX_REFS",
+    "RACER_PREFETCH_MAX_TICKETS",
+    "RACER_PREFETCH_MAX_TTL_SECS",
+    "RACER_PREFETCH_MAX_WAIT_SECS",
+    "RACER_PREFETCH_NODE_PENDING_BYTES",
+    "RACER_PREFETCH_ORIGIN_BYTES_PER_SEC",
+    "RACER_PREFETCH_TICKET_RETENTION_SECS",
     "RACER_DAEMONSET",
     "RACER_SERVICE_ACCOUNT",
     "RACER_PAGE_HEDGE_DELAY_MS",
@@ -163,13 +175,13 @@ pub static TABLE: &[Var] = &[
         "RACER_MAX_THREADS",
         uint(MIN_THREAD_CAP, u64::MAX, COUNT),
         Unset("no cap"),
-        "Total I/O, crypto, job, Azure token, RDMA owner (when RDMA is enabled), and managed control threads. The one job thread encodes checkpoints and the Azure token thread refreshes node-wide credentials. The table minimum is the lowest cap an earlier release accepted, so an old value passes validation; managed deployments raise a lower cap to 6, or 5 when `RACER_ENABLE_RDMA` is `false`, and log a warning. Kernel io_uring workers are not counted.",
+        "Total I/O, crypto, job, Azure token, diagnostics, RDMA owner (when RDMA is enabled), and managed control threads. The one job thread encodes checkpoints, the Azure token thread refreshes node-wide credentials, and the diagnostics thread serves HTTP. The table minimum is the lowest cap an earlier release accepted, so an old value passes validation; managed deployments raise a lower cap to 7, or 6 when `RACER_ENABLE_RDMA` is `false`, and log a warning. Kernel io_uring workers are not counted.",
     )),
     setting(var(
         "RACER_DISK_PERCENT",
         uint(1, 95, Unit::Percent),
         Unset("automatic"),
-        "Percentage of the slab directory's filesystem the file-mode cache may use, reduced so the filesystem stays at most 95% full. Unset sizes it automatically: a filesystem mounted at the slab directory itself may fill to 95%; on any other filesystem the cache takes at most 50% and keeps it at most 75% full, below the kubelet's default image garbage collection (85%) and eviction (90%) thresholds. A restart keeps the current slab size while it fits, unless the new size is at least 25% larger. Ignored in device mode.",
+        "Percentage of each slab directory's filesystem the cache may use, reduced so the filesystem stays at most 95% full. Unset sizes it automatically: a filesystem mounted at the slab directory itself may fill to 95%; on any other filesystem the cache takes at most 50% and keeps it at most 75% full, below the kubelet's default image garbage collection (85%) and eviction (90%) thresholds. A restart keeps the current slab size while it fits, unless the new size is at least 25% larger.",
     )),
     setting(var(
         "RACER_ENABLE_RDMA",
@@ -203,12 +215,6 @@ pub static TABLE: &[Var] = &[
         Kind::Enum(&["off", "error", "warn", "info", "debug", "trace"]),
         Value("info"),
         "Maximum level for diagnostic events on stderr. `debug` adds flight, candidate and admission forensics; `trace` also adds per-gate events. Operational logs are always written.",
-    )),
-    setting(var(
-        "RACER_PPROF_ENABLED",
-        Kind::Bool,
-        Value("false"),
-        "Serve CPU profiles on the diagnostics listener.",
     )),
     // Pod wiring.
     wiring(var(
@@ -290,24 +296,30 @@ pub static TABLE: &[Var] = &[
         "RACER_SLAB_DIRECTORY",
         text(TextKind::Path),
         Value("/var/lib/racer/slabs"),
-        "Slab files and checkpoints; still required and writable in device mode.",
+        "Checkpoints, and slab files unless `RACER_SLAB_DIRECTORIES` is set.",
+    ),
+    var(
+        "RACER_SLAB_DIRECTORIES",
+        text(TextKind::PathList),
+        Unset("`RACER_SLAB_DIRECTORY`"),
+        "Slab file directories, typically one per local disk. I/O workers are spread over them in turn; each directory's filesystem is sized separately.",
     ),
     var(
         "RACER_DEVICE_DIRECTORY",
         text(TextKind::Path),
         Value("/host/dev"),
-        "Device root whose `disk/by-id` directory is scanned for raw devices.",
+        "Device root whose `disk/by-id` links `/debug/hardware` reports.",
     ),
     per_worker(var(
         "RACER_SLAB_BYTES_PER_WORKER",
         uint(1, i64::MAX as u64, BYTES),
         Unset("sized from the filesystem"),
-        "File-backed slab size of each I/O worker; a multiple of `RACER_SEGMENT_BYTES`. Does not limit device-mode capacity.",
+        "Slab size of each I/O worker; a multiple of `RACER_SEGMENT_BYTES`.",
     )),
     var(
         "RACER_SEGMENT_BYTES",
         uint(RECORD_BYTES, i64::MAX as u64, BYTES),
-        Unset("from the slab size; 1 GiB in device mode"),
+        Unset("from the slab size"),
         "Segment size; must fit one page plus storage overhead. Unset picks 64 MiB for slabs under 2 GiB, 256 MiB under 32 GiB, and 1 GiB above.",
     ),
     per_worker(var(
@@ -320,13 +332,13 @@ pub static TABLE: &[Var] = &[
         "RACER_DISK_PAGE_ENTRIES",
         uint(1, MAX_ENTRIES, COUNT),
         Unset("sized from disk capacity"),
-        "Node-wide disk page-index budget. Unset fits full pages in each worker's segments after reserves, at least 65536 node-wide and at most 1,000,000 per worker. Set, it is used as is in file mode and as a floor in device mode.",
+        "Node-wide disk page-index budget. Unset fits full pages in each worker's segments after reserves, at least 65536 node-wide and at most 1,000,000 per worker. Set, it is used as is.",
     ),
     var(
         "RACER_CHECKPOINT_BYTES",
         uint(1, 512 * MIB, BYTES),
         Unset("sized from disk capacity"),
-        "Checkpoint working-set budget. Unset fits a full cache's checkpoint, at least 64 MiB and at most 4 GiB. Set, it is used as is in file mode and as a floor in device mode.",
+        "Checkpoint working-set budget. Unset fits a full cache's checkpoint, at least 64 MiB and at most 4 GiB. Set, it is used as is.",
     ),
     per_worker(var(
         "RACER_NEIGHBOR_CONNECTIONS_PER_WORKER",
@@ -435,78 +447,6 @@ pub static TABLE: &[Var] = &[
         text(TextKind::Path),
         Value(super::AZURE_FEDERATED_TOKEN_FILE),
         "Projected token exchanged for Entra tokens when an origin uses `workloadIdentity`.",
-    ),
-    var(
-        "RACER_PREFETCH_MAX_BODY_BYTES",
-        uint(4096, 64 * MIB, BYTES),
-        Value("4194304"),
-        "`PUT` body limit.",
-    ),
-    var(
-        "RACER_PREFETCH_MAX_REFS",
-        uint(1, MAX_ENTRIES, COUNT),
-        Value("16384"),
-        "Refs per `PUT`.",
-    ),
-    var(
-        "RACER_PREFETCH_MAX_TICKETS",
-        uint(1, 65_536, COUNT),
-        Value("1024"),
-        "Live and finished tickets, all caches.",
-    ),
-    var(
-        "RACER_PREFETCH_MAX_TTL_SECS",
-        uint(1, 86_400, SECS),
-        Value("3600"),
-        "TTL limit.",
-    ),
-    var(
-        "RACER_PREFETCH_TICKET_RETENTION_SECS",
-        uint(0, 86_400, SECS),
-        Value("300"),
-        "How long finished tickets stay visible.",
-    ),
-    var(
-        "RACER_PREFETCH_MAX_WAIT_SECS",
-        uint(1, 600, SECS),
-        Value("60"),
-        "`wait` limit.",
-    ),
-    var(
-        "RACER_PREFETCH_DEFAULT_PENDING_BYTES",
-        uint(16 * MIB, 1 << 50, BYTES),
-        Value("1073741824"),
-        "Per-ticket in-flight bound when `max_pending_bytes` is 0; at most `RACER_PREFETCH_MAX_PENDING_BYTES`.",
-    ),
-    var(
-        "RACER_PREFETCH_MAX_PENDING_BYTES",
-        uint(16 * MIB, 1 << 50, BYTES),
-        Value("17179869184"),
-        "Limit on `max_pending_bytes`.",
-    ),
-    var(
-        "RACER_PREFETCH_NODE_PENDING_BYTES",
-        uint(16 * MIB, 1 << 52, BYTES),
-        Value("68719476736"),
-        "Queued and in-flight prefetch bytes; checked on each `PUT` that creates or changes a ticket; over it is `429`.",
-    ),
-    var(
-        "RACER_PREFETCH_CONCURRENT_FILLS",
-        uint(1, 1024, COUNT),
-        Value("16"),
-        "Concurrent prefetch fills per owner.",
-    ),
-    var(
-        "RACER_PREFETCH_ORIGIN_BYTES_PER_SEC",
-        uint(0, 1 << 40, Unit::BytesPerSecond),
-        Value("0"),
-        "Prefetch origin read rate per owner; `0` turns the limit off.",
-    ),
-    var(
-        "RACER_PREFETCH_MAX_ATTEMPTS",
-        uint(1, 32, COUNT),
-        Value("5"),
-        "Tries per page.",
     ),
     var(
         "RACER_REQUEST_TIMEOUT_MS",

@@ -1,11 +1,11 @@
 //! Worker-local encrypted slab storage. No HTTP, plaintext, or origin credentials.
-//! Versioned little-endian records protect framing with header SHA-256. Ciphertext
+//! Versioned little-endian records protect framing with a header CRC-32C. Ciphertext
 //! integrity is checked with its AEAD tag at the fill boundary; padding is never
 //! returned.
-use self::catalog::Index;
-use self::catalog::IndexedPage;
-use self::catalog::RecordLocation;
-use self::catalog::SegmentClock;
+use self::page_table::IndexedPage;
+use self::page_table::PageTable;
+use self::page_table::RecordLocation;
+use self::page_table::SegmentClock;
 use crate::admission::AdmissionPolicy;
 use crate::admission::ResourceClass;
 use crate::error::Error;
@@ -22,10 +22,10 @@ use crate::model::PageId;
 use crate::model::PageNumber;
 use crate::model::StrongEtag;
 use crate::model::VersionMetadata;
-use crate::runtime::HashMap;
+use crate::runtime::FixedHash;
 use crate::runtime::Reactor;
 use crate::runtime::RequestScope;
-use page_alloc::AlignedBuffer;
+use indexmap::IndexMap;
 use page_alloc::Alignment;
 use page_alloc::Extent;
 use page_alloc::Generation;
@@ -34,24 +34,21 @@ use page_alloc::Segments;
 use page_alloc::Slab;
 use racer_wire::control::CacheId;
 use racer_wire::control::KeyId;
-use sha2::Digest;
-use sha2::Sha256;
 use std::cell::Cell;
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
 
-pub mod catalog;
 pub mod checkpoint;
 pub mod layout;
-mod pages;
+pub mod page_table;
 
 pub struct Store {
     pub reader: Rc<StoreReader>,
     pub writer: Rc<StoreWriter>,
     pub checkpoint: Rc<checkpoint::Checkpointer>,
     pub recovery: checkpoint::Recovery,
-    pub eviction: Rc<catalog::SegmentClock>,
+    pub eviction: Rc<page_table::SegmentClock>,
 }
 
 impl Store {
@@ -89,9 +86,9 @@ impl Store {
 /// AEAD validation remains owned by fill.
 pub struct StoreReader {
     metrics: crate::telemetry::Metrics,
-    index: Rc<Index>,
+    index: Rc<PageTable>,
     segments: Rc<Segments>,
-    slabs: Rc<Slab<flow_control::Charge<AdmissionPolicy>>>,
+    slabs: Rc<Slab>,
     admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
     reactor: Rc<Reactor>,
     buffers: BufferPool,
@@ -124,9 +121,9 @@ impl StoreReader {
         self.index.version(version)
     }
     pub fn new(
-        index: Rc<Index>,
+        index: Rc<PageTable>,
         segments: Rc<Segments>,
-        slabs: Rc<Slab<flow_control::Charge<AdmissionPolicy>>>,
+        slabs: Rc<Slab>,
         admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
         reactor: Rc<Reactor>,
         buffers: BufferPool,
@@ -185,7 +182,7 @@ impl StoreReader {
             };
             let token = ReadToken {
                 page: page.clone(),
-                location: entry.location.clone(),
+                location: entry.location,
             };
             // Both checks happen without yielding, so eviction cannot interleave.
             if self
@@ -211,13 +208,8 @@ impl StoreReader {
                 }
             };
             let length = entry.location.extent.length();
-            let amount = staging_capacity(length)?.max(self.buffers.disk_capacity(length)?);
-            let mut reserved = reserve(amount);
-            if matches!(reserved, Err(Error::Overloaded)) {
-                self.slabs.reclaim_idle();
-                reserved = reserve(amount);
-            }
-            let reservation = reserved?;
+            let amount = self.buffers.disk_capacity(length)?;
+            let reservation = reserve(amount)?;
             reservation.validate(ResourceClass::Ciphertext, amount)?;
             if !self.admission.owns(&reservation)
                 || reservation.key() != Some(&page.version.object.cache)
@@ -361,12 +353,12 @@ struct PendingVersion {
 /// on every insert and removal.
 #[derive(Default)]
 struct PendingWrites {
-    pages: HashMap<PageId, Dirty>,
-    versions: HashMap<ObjectVersion, PendingVersion>,
+    pages: IndexMap<PageId, Dirty, FixedHash>,
+    versions: IndexMap<ObjectVersion, PendingVersion, FixedHash>,
 }
 
 impl std::ops::Deref for PendingWrites {
-    type Target = HashMap<PageId, Dirty>;
+    type Target = IndexMap<PageId, Dirty, FixedHash>;
 
     fn deref(&self) -> &Self::Target {
         &self.pages
@@ -406,13 +398,13 @@ impl PendingWrites {
         if let Some(entry) = self.versions.get_mut(version) {
             entry.pages -= 1;
             if entry.pages == 0 {
-                self.versions.remove(version);
+                self.versions.shift_remove(version);
             }
         }
     }
 
     fn remove(&mut self, page: &PageId) -> Option<Dirty> {
-        let dirty = self.pages.remove(page)?;
+        let dirty = self.pages.shift_remove(page)?;
         self.forget(&dirty);
         Some(dirty)
     }
@@ -424,7 +416,7 @@ impl PendingWrites {
             if !kept && let Some(entry) = versions.get_mut(&page.version) {
                 entry.pages -= 1;
                 if entry.pages == 0 {
-                    versions.remove(&page.version);
+                    versions.shift_remove(&page.version);
                 }
             }
             kept
@@ -436,30 +428,24 @@ impl PendingWrites {
 pub struct StoreWriter {
     metrics: crate::telemetry::Metrics,
     disk_groups: Vec<(std::sync::Arc<str>, usize)>,
-    index: Rc<Index>,
+    index: Rc<PageTable>,
     segments: Rc<Segments>,
-    slabs: Rc<Slab<flow_control::Charge<AdmissionPolicy>>>,
+    slabs: Rc<Slab>,
     admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
     reactor: Rc<Reactor>,
+    buffers: BufferPool,
     clock: RefCell<Option<Rc<SegmentClock>>>,
     pending: RefCell<PendingWrites>,
     queue: RefCell<VecDeque<PageId>>,
     next: Cell<u64>,
     capacity: Cell<usize>,
     busy: Cell<bool>,
-    paused: Cell<bool>,
-    /// Set by the owner while a checkpoint cut waits for this writer: the
-    /// current progress call finishes its in-flight writes without refilling.
-    refill_fenced: Cell<bool>,
-    waiters: RefCell<HashMap<u64, Option<std::task::Waker>>>,
+    waiters: RefCell<IndexMap<u64, Option<std::task::Waker>, FixedHash>>,
     next_waiter: Cell<u64>,
     active_scope: RefCell<Option<RequestScope>>,
     availability: Rc<crate::control::Availability>,
     discarded: Cell<u64>,
     closed: Cell<bool>,
-    /// Set when a write found no free segment (or index entry) while segment
-    /// reuse was frozen by a checkpoint. New writes wait until the freeze ends.
-    space_deferred: Cell<bool>,
     /// Last time a persist failure was logged, for rate limiting.
     last_failure_log: Cell<Option<std::time::Instant>>,
 }
@@ -499,23 +485,17 @@ impl StoreWriter {
     pub fn retention(&self) -> Rc<crate::retention::Retention> {
         self.index.retention()
     }
-    /// One ranking pass over this worker's disk shares.
-    pub(crate) fn scoring<'a>(
-        &self,
-        retention: &'a crate::retention::Retention,
-    ) -> crate::retention::Scoring<'a> {
-        retention.scoring_at(self.index.clock().now(), self.index.disk_capacity())
-    }
     /// Install before read engines capture the shared policy.
     pub fn set_retention(&self, retention: Rc<crate::retention::Retention>) {
         self.index.set_retention(retention);
     }
     pub fn new(
-        index: Rc<Index>,
+        index: Rc<PageTable>,
         segments: Rc<Segments>,
-        slabs: Rc<Slab<flow_control::Charge<AdmissionPolicy>>>,
+        slabs: Rc<Slab>,
         admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
         reactor: Rc<Reactor>,
+        buffers: BufferPool,
         availability: Rc<crate::control::Availability>,
     ) -> Self {
         Self {
@@ -526,20 +506,18 @@ impl StoreWriter {
             slabs,
             admission,
             reactor,
+            buffers,
             clock: RefCell::new(None),
             pending: RefCell::default(),
             queue: RefCell::new(VecDeque::new()),
             next: Cell::new(1),
             capacity: Cell::new(64),
             busy: Cell::new(false),
-            paused: Cell::new(false),
-            refill_fenced: Cell::new(false),
-            waiters: RefCell::new(HashMap::default()),
+            waiters: RefCell::new(IndexMap::default()),
             next_waiter: Cell::new(0),
             active_scope: RefCell::new(None),
             availability,
             discarded: Cell::new(0),
-            space_deferred: Cell::new(false),
             last_failure_log: Cell::new(None),
             closed: Cell::new(false),
         }
@@ -600,27 +578,16 @@ impl StoreWriter {
             .collect();
         self.metrics.observe_disks(samples);
     }
-    /// Sample per-cache resident bytes and fair shares for published caches.
+    /// Sample per-cache stored record bytes for published caches.
     pub(crate) fn observe_cache_disks(&self, caches: &[racer_wire::control::CacheDefinition]) {
-        let usage = self.retention().cache_disk(self.index.disk_capacity());
+        let usage = self.index.cache_disk_bytes();
         self.metrics
             .observe_cache_disks(cache_disk_samples(caches, usage));
     }
-    /// Whether optional pages of `cache` should skip disk admission: the cache
-    /// is over its fair share and no free segment remains beyond the reserve.
-    pub(crate) fn over_share_under_pressure(&self, cache: &CacheId) -> bool {
-        let Some(reserve) = self.clock.borrow().as_ref().map(|clock| clock.reserve()) else {
-            return false;
-        };
-        self.segments.free_count() <= reserve
-            && self
-                .retention()
-                .over_share(cache, self.index.disk_capacity())
-    }
-    pub fn slabs(&self) -> &Rc<Slab<flow_control::Charge<AdmissionPolicy>>> {
+    pub fn slabs(&self) -> &Rc<Slab> {
         &self.slabs
     }
-    pub fn index(&self) -> &Rc<Index> {
+    pub fn index(&self) -> &Rc<PageTable> {
         &self.index
     }
     pub fn lease(&self, location: &RecordLocation) -> Result<SegmentLease> {
@@ -673,7 +640,7 @@ impl StoreWriter {
             )?;
             let ticket = self.enqueue(page, dirty)?;
             loop {
-                waiter.ready(true).await;
+                waiter.ready().await;
                 if let Err(error) = scope.check() {
                     self.remove_queued_ticket(&id, ticket);
                     self.slabs.fence_writes().await?;
@@ -687,7 +654,7 @@ impl StoreWriter {
                 {
                     break;
                 }
-                waiter.ready(false).await;
+                waiter.ready().await;
                 if let Err(error) = self.progress(8, scope).await {
                     self.remove_queued_ticket(&id, ticket);
                     self.slabs.fence_writes().await?;
@@ -728,18 +695,10 @@ impl StoreWriter {
         length: usize,
         cache: &CacheId,
     ) -> Result<flow_control::Charge<AdmissionPolicy>> {
-        let reserve = || {
+        crate::admission::report_final(&self.admission, || {
             self.admission
                 .reserve_completion(Some(cache), ResourceClass::Ciphertext, length)
                 .map_err(Error::from)
-        };
-        crate::admission::report_final(&self.admission, || {
-            let result = reserve();
-            if matches!(result, Err(Error::Overloaded)) {
-                self.slabs.reclaim_idle();
-                return reserve();
-            }
-            result
         })
     }
     /// The fill owner may reclaim idle cached bytes for exact aligned staging.
@@ -824,35 +783,17 @@ impl StoreWriter {
             }
             page.ciphertext = page.ciphertext.rehome_aligned_to(reservation, alignment)?;
         }
-        let full = self.pending.borrow().len() >= self.capacity.get();
-        // A full queue picks its victim first, but discards it only once every
-        // fallible step below has succeeded: a refused page must not cost an
-        // accepted one.
-        let mut displace = None;
-        if full {
-            let retention = self.retention();
-            let scoring = self.scoring(&retention);
-            // An over-share page never displaces an under-share page.
-            let victim = self
-                .queue
-                .borrow()
-                .iter()
-                .take(QUEUE_RECLAIM_CANDIDATES)
-                .map(|page| (page.clone(), scoring.rank(page)))
-                .min_by_key(|(_, rank)| *rank);
-            let Some((victim, rank)) = victim else {
-                return Err(Error::Overloaded);
-            };
-            if scoring.rank(&id) <= rank {
-                return Err(Error::Overloaded);
-            }
-            displace = Some(victim);
+        // A full queue refuses new pages; accepted writes are never displaced.
+        if self.pending.borrow().len() >= self.capacity.get() {
+            return Err(Error::Overloaded);
         }
         // Reserve the staging persist will need before queue acceptance. Thus
         // accepted dirty copies never wait for ciphertext holders to release
         // memory. Computed after any rehome above, so a registered page that
         // became aligned only reserves its header block.
-        let capacity = staging_bytes(&page, self.slabs.alignment()?)?;
+        let capacity = self
+            .buffers
+            .disk_capacity(staging_bytes(&page, self.slabs.alignment()?)?)?;
         let staging = reserve_staging(capacity)?;
         staging.validate(ResourceClass::Ciphertext, capacity)?;
         if !self.admission.owns(&staging) || staging.key() != Some(&id.version.object.cache) {
@@ -873,23 +814,9 @@ impl StoreWriter {
             _reservation: Rc::new(dirty),
             staging: Some(staging),
         };
-        // Nothing below fails: commit the replacement.
-        // The staging callback may itself reclaim queued pages, shifting
-        // positions or freeing room: find the victim again by id, and displace
-        // it only while the queue is still full.
-        if let Some(victim) = displace
-            && self.pending.borrow().len() >= self.capacity.get()
-        {
-            let position = self
-                .queue
-                .borrow()
-                .iter()
-                .position(|queued| *queued == victim);
-            if let Some(position) = position {
-                self.queue.borrow_mut().remove(position);
-                self.pending.borrow_mut().remove(&victim);
-                self.note_discard(crate::telemetry::Event::DirtyDiscardDisplaced, 1);
-            }
+        // The staging callback may itself reclaim or fill queue room.
+        if self.pending.borrow().len() >= self.capacity.get() {
+            return Err(Error::Overloaded);
         }
         self.next.set(next);
         self.pending.borrow_mut().insert(id.clone(), entry);
@@ -926,16 +853,8 @@ impl StoreWriter {
     pub fn pending_count(&self) -> usize {
         self.pending.borrow().len()
     }
-    /// Stop (or resume) refilling in-flight writes beyond the first batch of
-    /// the current progress call. Used to let a checkpoint cut proceed.
-    pub(crate) fn set_refill_fence(&self, fenced: bool) {
-        self.refill_fenced.set(fenced);
-    }
-    fn refill_allowed(&self) -> bool {
-        !self.paused.get() && !self.refill_fenced.get()
-    }
     pub(crate) fn can_start_progress(&self) -> bool {
-        !self.paused.get() && !self.busy.get() && !self.space_deferred()
+        !self.busy.get()
     }
     /// Publish this worker's free segments and reclamation headroom target.
     fn publish_headroom(&self, clock: &SegmentClock) {
@@ -947,14 +866,6 @@ impl StoreWriter {
             crate::telemetry::Gauge::FreeSegmentTarget,
             clock.target() as u64,
         );
-    }
-    /// True while writes wait for a checkpoint freeze to end because no free
-    /// segment or index entry could be reclaimed. Clears once reuse thaws.
-    pub(crate) fn space_deferred(&self) -> bool {
-        if self.space_deferred.get() && !self.segments.reuse_frozen() {
-            self.space_deferred.set(false);
-        }
-        self.space_deferred.get()
     }
     /// Log a persist failure at most once per interval per worker.
     fn log_persist_failure(&self, failure: WriteFailure, error: Error) {
@@ -1072,88 +983,36 @@ impl StoreWriter {
         }
         0
     }
-    /// Release only enough queued ciphertext/staging charges to cover a deficit.
-    /// Ownership-only classification never inserts a sighting or touches heat.
-    pub fn reclaim_optional_for_owned(
-        &self,
-        incoming: &PageId,
-        cache: Option<&CacheId>,
-        dirty_bytes: usize,
-        staging_bytes: usize,
-    ) -> usize {
-        let retention = self.retention();
-        if (dirty_bytes == 0 && staging_bytes == 0) || !retention.is_owned(incoming) {
+    /// Release queued ciphertext and staging charges, oldest first, until
+    /// `bytes` are covered. Inspects at most the oldest
+    /// [`QUEUE_RECLAIM_CANDIDATES`] writes. Submitted writes are absent from
+    /// the queue and keep all completion-owned charges.
+    pub(crate) fn reclaim_ciphertext(&self, cache: Option<&CacheId>, bytes: usize) -> usize {
+        if bytes == 0 {
             return 0;
         }
-        let scoring = self.scoring(&retention);
-        // Mirror the full-queue rule in `enqueue`: an over-share page never
-        // displaces an under-share page, so it may only take over-share victims.
-        let over_share_only = scoring.over_share(&incoming.version.object.cache);
         let mut queue = self.queue.borrow_mut();
         let mut pending = self.pending.borrow_mut();
-        let mut candidates: Vec<_> = queue
-            .iter()
-            .take(QUEUE_RECLAIM_CANDIDATES)
-            .filter(|id| {
-                cache.is_none_or(|cache| cache == &id.version.object.cache)
-                    && (!over_share_only || scoring.over_share(&id.version.object.cache))
-                    && !retention.is_owned(id)
-            })
-            .cloned()
-            .collect();
-        // Release over-share pages first; the stable sort keeps queue order otherwise.
-        candidates.sort_by_cached_key(|id| !scoring.over_share(&id.version.object.cache));
-        let (mut dirty_released, mut staging_released, mut removed) = (0usize, 0usize, 0usize);
-        for id in candidates {
-            if dirty_released >= dirty_bytes && staging_released >= staging_bytes {
-                break;
-            }
-            if let Some(dirty) = pending.remove(&id) {
-                dirty_released = dirty_released.saturating_add(dirty._reservation.amount());
-                staging_released = staging_released.saturating_add(dirty.staging_bytes());
-                removed += 1;
-            }
-            if let Some(position) = queued_position(&queue, &id) {
-                queue.remove(position);
-            }
-        }
-        self.note_discard(crate::telemetry::Event::DirtyDiscardOwnedReclaim, removed);
-        removed
-    }
-    /// Release only enough queued ciphertext/staging charges to cover a deficit.
-    /// Submitted writes are absent from queue and keep all completion-owned charges.
-    pub(crate) fn reclaim_ciphertext(&self, cache: Option<&CacheId>, bytes: usize) -> usize {
-        let pooled = self.slabs.reclaim_idle();
-        if pooled >= bytes {
-            return pooled;
-        }
-        let mut released = pooled;
-        let mut removed = 0;
-        let mut pending = self.pending.borrow_mut();
-        let retention = self.retention();
-        let scoring = self.scoring(&retention);
-        let mut queue = self.queue.borrow_mut();
-        let mut candidates: Vec<_> = queue
+        let candidates: Vec<_> = queue
             .iter()
             .take(QUEUE_RECLAIM_CANDIDATES)
             .filter(|id| cache.is_none_or(|cache| cache == &id.version.object.cache))
-            .map(|id| (scoring.rank(id), id.clone()))
+            .cloned()
             .collect();
-        candidates.sort_by_key(|(rank, _)| *rank);
-        for (_, id) in candidates {
+        let (mut released, mut removed) = (0usize, 0usize);
+        for id in candidates {
             if released >= bytes {
                 break;
             }
             if let Some(dirty) = pending.remove(&id) {
                 released = released.saturating_add(dirty.staging_bytes());
-                if dirty.page.ciphertext.exclusive() {
-                    released =
-                        released.saturating_add(dirty.page.ciphertext.inner.reservation().amount());
+                let page = &dirty.page.ciphertext;
+                if page.exclusive() {
+                    released = released.saturating_add(page.inner.reservation().amount());
                 }
                 removed += 1;
             }
-            // Every candidate came from this prefix and removals only move it
-            // closer to the front. Never scan the unselected queue suffix.
+            // Removals only move the candidate prefix closer to the front.
             if let Some(position) = queued_position(&queue, &id) {
                 queue.remove(position);
             }
@@ -1167,8 +1026,7 @@ impl StoreWriter {
     }
     /// Drive at most `total` writes with up to `window` in flight, submitting
     /// the next queued write as each completes so one slow write does not
-    /// idle the device for a whole batch. Refill beyond the first `window`
-    /// stops once a pause or refill fence is requested.
+    /// idle the device for a whole batch.
     pub fn progress_pipelined<'a>(
         &'a self,
         window: usize,
@@ -1177,9 +1035,6 @@ impl StoreWriter {
     ) -> Operation<'a, usize> {
         let budget = window.min(total);
         Box::pin(async move {
-            if self.paused.get() {
-                WriterWaiter::new(self)?.ready(false).await;
-            }
             if self.busy.replace(true) {
                 return Err(Error::Overloaded);
             }
@@ -1188,44 +1043,21 @@ impl StoreWriter {
             use futures::StreamExt;
             use futures::stream::FuturesUnordered;
             let mut writes = FuturesUnordered::new();
-            // Refill stops at `total`, or once a pause or checkpoint fence is
-            // requested, so callers waiting for the batch still run.
+            // Refill stops at `total`, so callers waiting for the batch still run.
             let limit = total;
             let mut submitted = 0usize;
             let mut stopped = false;
             let mut completed = 0;
             let mut failure = None;
             loop {
-                while !stopped
-                    && writes.len() < budget
-                    && submitted < limit
-                    && (submitted < budget || self.refill_allowed())
-                    && !self.space_deferred()
-                {
+                while !stopped && writes.len() < budget && submitted < limit {
                     if scope.check().is_err() {
                         self.discard_unsubmitted();
                         stopped = true;
                         break;
                     }
-                    let position = {
-                        let queue = self.queue.borrow();
-                        let retention = self.retention();
-                        let scoring = self.scoring(&retention);
-                        // Reverse the tie breaker to keep FIFO within equal value.
-                        queue
-                            .iter()
-                            .enumerate()
-                            .take(QUEUE_RECLAIM_CANDIDATES)
-                            .max_by_key(|(position, id)| {
-                                (scoring.rank(id), std::cmp::Reverse(*position))
-                            })
-                            .map(|(position, _)| position)
-                    };
-                    let id = match position
-                        .and_then(|position| self.queue.borrow_mut().remove(position))
-                    {
-                        Some(id) => id,
-                        None => break,
+                    let Some(id) = self.queue.borrow_mut().pop_front() else {
+                        break;
                     };
                     let page = match self.copy_only(&id)? {
                         Some(p) => p,
@@ -1239,7 +1071,6 @@ impl StoreWriter {
                     let mut cleanup = DirtyCleanup {
                         writer: self,
                         persisted: false,
-                        requeue: false,
                         failure: None,
                         page: id.clone(),
                         ticket: self
@@ -1256,27 +1087,8 @@ impl StoreWriter {
                         cleanup.persisted = result.is_ok();
                         if let Err(error) = result {
                             let failure = cause.get().unwrap_or(WriteFailure::classify(error));
-                            // Out of space while a checkpoint freezes reuse: no
-                            // reclaim can help until publication, so keep the
-                            // page queued (its staging is untouched) and retry
-                            // after the freeze ends instead of discarding it.
-                            if matches!(failure, WriteFailure::NoSpace | WriteFailure::IndexFull)
-                                && self.segments.reuse_frozen()
-                                && self.pending.borrow().get(&id).is_some_and(|dirty| {
-                                    dirty.ticket == cleanup.ticket && dirty.staging.is_some()
-                                })
-                            {
-                                cleanup.requeue = true;
-                                self.space_deferred.set(true);
-                                if let Some(clock) = self.clock.borrow().as_ref() {
-                                    clock.note_starved();
-                                }
-                                self.metrics
-                                    .record(crate::telemetry::Event::DirtyWriteDeferred, 1);
-                            } else {
-                                cleanup.failure = Some(failure);
-                                self.log_persist_failure(failure, error);
-                            }
+                            cleanup.failure = Some(failure);
+                            self.log_persist_failure(failure, error);
                         }
                         drop(cleanup);
                         result
@@ -1389,8 +1201,13 @@ impl StoreWriter {
         } else {
             disk_bytes
         };
-        let mut buffer = self.slabs.allocate(staged, staging)?;
-        buffer.retain(dirty);
+        let mut buffer = self.buffers.staging(
+            staged,
+            StagingCharge {
+                staging,
+                _dirty: dirty,
+            },
+        )?;
         // The appended record keeps its segment from eviction until the
         // ticket publishes or drops (including future cancellation).
         let extent = location.extent;
@@ -1399,7 +1216,7 @@ impl StoreWriter {
             if extent.length() != disk_bytes {
                 return Err(Error::InvalidConfiguration);
             }
-            write_header(page, location.generation, alignment, buffer.bytes_mut()?)?;
+            write_header(page, location.generation, alignment, &mut buffer)?;
             self.metrics
                 .record(crate::telemetry::Event::PersistZeroCopy, 1);
             let body = DiskBody {
@@ -1486,7 +1303,6 @@ impl StoreWriter {
                 self.progress(8, scope).await?;
             }
             self.slabs.fence_writes().await?;
-            self.slabs.reclaim_idle();
             Ok(())
         })
     }
@@ -1515,26 +1331,6 @@ impl StoreWriter {
     pub fn is_idle(&self) -> bool {
         !self.busy.get() && self.pending_count() == 0 && self.writes_in_flight() == 0
     }
-    /// Idle, zeroized staging remains charged until reuse, pressure, or drain.
-    pub fn retained_staging_bytes(&self) -> usize {
-        self.slabs.idle_bytes()
-    }
-    /// Size idle staging to its recent demand; cheap between samples.
-    pub fn maintain_staging(&self, now: std::time::Instant) -> usize {
-        self.slabs.maintain_idle(now)
-    }
-    /// Set the memory pressure idle staging sizing responds to.
-    pub fn set_staging_pressure(&self, pressure: page_alloc::Pressure) {
-        self.slabs.set_idle_pressure(pressure);
-    }
-    /// Idle staging size, demand target, and cumulative counters.
-    pub fn staging_pool_stats(&self) -> flow_control::PoolStats {
-        self.slabs.idle_pool_stats()
-    }
-    /// Release all idle staging at once and return its size in bytes.
-    pub fn reclaim_idle_buffer(&self) -> usize {
-        self.slabs.reclaim_idle()
-    }
 
     fn notify_waiters(&self) {
         let wakes: Vec<_> = self
@@ -1547,28 +1343,8 @@ impl StoreWriter {
             wake.wake();
         }
     }
-
-    async fn pause_for_checkpoint(self: &Rc<Self>) -> Result<WriterPause> {
-        if self.paused.replace(true) {
-            return Err(Error::Overloaded);
-        }
-        let guard = WriterPause(self.clone());
-        // One checkpoint waiter has its own slot beyond the foreground bound.
-        let waiter = WriterWaiter::with_limit(self, self.capacity.get().saturating_add(1))?;
-        waiter.ready(true).await;
-        self.slabs.fence_writes().await?;
-        Ok(guard)
-    }
 }
 
-struct WriterPause(Rc<StoreWriter>);
-
-impl Drop for WriterPause {
-    fn drop(&mut self) {
-        self.0.paused.set(false);
-        self.0.notify_waiters();
-    }
-}
 struct Busy<'a>(&'a StoreWriter);
 impl Drop for Busy<'_> {
     fn drop(&mut self) {
@@ -1613,9 +1389,9 @@ impl<'a> WriterWaiter<'a> {
         drop(old);
     }
 
-    async fn ready(&self, checkpoint: bool) {
+    async fn ready(&self) {
         std::future::poll_fn(|cx| {
-            if !self.writer.busy.get() && (checkpoint || !self.writer.paused.get()) {
+            if !self.writer.busy.get() {
                 return std::task::Poll::Ready(());
             }
             let wake = cx.waker().clone();
@@ -1635,15 +1411,13 @@ impl<'a> WriterWaiter<'a> {
 
 impl Drop for WriterWaiter<'_> {
     fn drop(&mut self) {
-        let removed = self.writer.waiters.borrow_mut().remove(&self.id);
+        let removed = self.writer.waiters.borrow_mut().shift_remove(&self.id);
         drop(removed);
     }
 }
 struct DirtyCleanup<'a> {
     writer: &'a StoreWriter,
     persisted: bool,
-    /// Keep the page pending and put it back at the queue front.
-    requeue: bool,
     failure: Option<WriteFailure>,
     page: PageId,
     ticket: u64,
@@ -1655,11 +1429,6 @@ impl Drop for DirtyCleanup<'_> {
             .get(&self.page)
             .is_some_and(|dirty| dirty.ticket == self.ticket)
         {
-            if self.requeue && !self.persisted {
-                drop(pending);
-                self.writer.queue.borrow_mut().push_front(self.page.clone());
-                return;
-            }
             pending.remove(&self.page);
             if !self.persisted {
                 let failure = self.failure.unwrap_or(WriteFailure::Other);
@@ -1671,20 +1440,17 @@ impl Drop for DirtyCleanup<'_> {
 // Page record format version, stored after the magic. Readers treat any other
 // version as a cold miss.
 //
-// Version 5 layout (version 3 plus the page size after the cipher, so a store
-// reopened under another published page size sees its pages as cut at the old
-// size). Version 5 has the version 4 layout; its ciphertext is sealed under
-// page AAD v2, which also binds the page size, so version 4 records are a cold
-// miss rather than an authentication failure:
-// - `[0, real)`: header fields followed by a SHA-256 digest of the preceding
-//   header bytes. `real` is at most `MAX_RAW_HEADER_BYTES`.
+// Version 6 layout (the page size follows the cipher; the ciphertext is sealed
+// under page AAD v2, which also binds the page size):
+// - `[0, real)`: header fields followed by a little-endian CRC-32C of the
+//   preceding header bytes. `real` is at most `MAX_RAW_HEADER_BYTES`.
 // - `[real, header_len)`: zero padding. `header_len` (stored at bytes 12..16)
 //   is `real` rounded up to the store's record unit, and the digest does not
 //   cover the padding; readers require it to be zero.
 // - `[header_len, header_len + ciphertext_length)`: ciphertext, so it starts at
 //   a disk-aligned offset and can be written from its own aligned buffer.
 // - The remainder up to the record extent is zero padding.
-pub const FORMAT_VERSION: u32 = 5;
+pub const FORMAT_VERSION: u32 = 6;
 pub const MAX_ID_BYTES: usize = 4096;
 pub const MAX_ETAG_BYTES: usize = 8192;
 /// Upper bound on the unpadded header, including its digest.
@@ -1722,15 +1488,29 @@ fn disk_body_prefix(
         .filter(|body| body.len() >= length && length.is_multiple_of(alignment.length()))
         .map(|body| &body[..length])
 }
-/// Staging bytes reserved before queue acceptance and consumed by persist.
+/// Staging length persist writes from a pooled buffer.
 ///
 /// Zero-copy pages only need the padded header block because the page owns
 /// its aligned body; other pages need the full encoded record.
 pub(crate) fn staging_bytes(page: &CiphertextCopy, alignment: Alignment) -> Result<usize> {
     if zero_copy_body(page, alignment)?.is_some() {
-        staging_capacity(header_block_len(page, alignment)?)
+        header_block_len(page, alignment)
     } else {
-        staging_capacity(record_length(page, alignment)?)
+        record_length(page, alignment)
+    }
+}
+/// Write staging accounting: the staging reservation plus the queued page's
+/// dirty reservation, both held until the write completes.
+pub(crate) struct StagingCharge {
+    staging: flow_control::Charge<AdmissionPolicy>,
+    _dirty: Rc<flow_control::Charge<AdmissionPolicy>>,
+}
+impl page_alloc::Charge for StagingCharge {
+    fn covers(&self, bytes: usize) -> bool {
+        page_alloc::Charge::covers(&self.staging, bytes)
+    }
+    fn requires_wipe(&self) -> bool {
+        false
     }
 }
 /// Immutable, Arc-held page body handed to a vectored device write.
@@ -1747,16 +1527,14 @@ unsafe impl racer_io::ring::SharedWriteBuffer for DiskBody {
             .ok_or(racer_io::Error::InvalidConfiguration)
     }
 }
-/// Large records share capacity classes while their disk extents stay exact.
-fn staging_capacity(length: usize) -> Result<usize> {
-    if length < 2 * 1024 * 1024 {
-        return Ok(length);
-    }
-    page_alloc::buffer_capacity(length).ok_or(Error::Overloaded)
-}
 const MAGIC: &[u8; 8] = b"RCRPAGE1";
 const HEADER_PREFIX_BYTES: usize = 128;
-const HEADER_DIGEST_BYTES: usize = 32;
+const HEADER_DIGEST_BYTES: usize = 4;
+/// CRC-32C of the header fields. It only detects torn or damaged framing: the
+/// page AEAD authenticates the envelope and ciphertext.
+pub(crate) fn header_digest(bytes: &[u8]) -> [u8; HEADER_DIGEST_BYTES] {
+    crc32c::crc32c(bytes).to_le_bytes()
+}
 #[derive(Clone, Debug)]
 pub struct RecordHeader {
     pub format_version: u32,
@@ -1766,9 +1544,9 @@ pub struct RecordHeader {
     pub logical_bytes: u64,
     pub extent: Extent,
 }
-pub struct EncodedRecord {
+pub struct EncodedRecord<C: page_alloc::Charge> {
     pub header: RecordHeader,
-    pub buffer: AlignedBuffer<flow_control::Charge<AdmissionPolicy>>,
+    pub buffer: page_alloc::buf::Buf<C>,
 }
 pub struct DecodedRecord {
     pub header: RecordHeader,
@@ -1962,7 +1740,7 @@ fn header_bytes(page: &CiphertextCopy, generation: Generation, layout: &RecordLa
     // Every page size is at most 16 MiB, so it fits a u32.
     out.extend_from_slice(&(envelope.page_size.get() as u32).to_le_bytes());
     debug_assert_eq!(out.len() + HEADER_DIGEST_BYTES, layout.header_bytes);
-    let digest = Sha256::digest(&out);
+    let digest = header_digest(&out);
     out.extend_from_slice(&digest);
     out
 }
@@ -1974,52 +1752,52 @@ pub fn logical_length(page: &CiphertextCopy) -> Result<usize> {
         .checked_add(page.ciphertext.bytes().len())
         .ok_or(Error::CorruptRecord)
 }
-pub fn encode(
+pub fn encode<C: page_alloc::Charge>(
     page: &CiphertextCopy,
     generation: Generation,
     alignment: Alignment,
-    buffer: AlignedBuffer<flow_control::Charge<AdmissionPolicy>>,
-) -> Result<EncodedRecord> {
+    buffer: page_alloc::buf::Buf<C>,
+) -> Result<EncodedRecord<C>> {
     encode_at(page, generation, alignment, 0, buffer)
 }
-pub fn encode_at(
+pub fn encode_at<C: page_alloc::Charge>(
     page: &CiphertextCopy,
     generation: Generation,
     alignment: Alignment,
     offset: u64,
-    buffer: AlignedBuffer<flow_control::Charge<AdmissionPolicy>>,
-) -> Result<EncodedRecord> {
+    buffer: page_alloc::buf::Buf<C>,
+) -> Result<EncodedRecord<C>> {
     let layout = layout(page, generation, alignment)?;
     encode_layout(page, generation, alignment, offset, buffer, layout)
 }
 /// Encode with the extent unit as the record unit, the layout written before
 /// the record unit had a 4 KiB floor. Readers must keep accepting it.
 #[cfg(test)]
-pub(crate) fn encode_unit_aligned_at(
+pub(crate) fn encode_unit_aligned_at<C: page_alloc::Charge>(
     page: &CiphertextCopy,
     generation: Generation,
     alignment: Alignment,
     offset: u64,
-    buffer: AlignedBuffer<flow_control::Charge<AdmissionPolicy>>,
-) -> Result<EncodedRecord> {
+    buffer: page_alloc::buf::Buf<C>,
+) -> Result<EncodedRecord<C>> {
     let layout = layout_with_unit(page, generation, alignment.extent(0, 1)?.length())?;
     encode_layout(page, generation, alignment, offset, buffer, layout)
 }
-fn encode_layout(
+fn encode_layout<C: page_alloc::Charge>(
     page: &CiphertextCopy,
     generation: Generation,
     alignment: Alignment,
     offset: u64,
-    mut buffer: AlignedBuffer<flow_control::Charge<AdmissionPolicy>>,
+    mut buffer: page_alloc::buf::Buf<C>,
     layout: RecordLayout,
-) -> Result<EncodedRecord> {
+) -> Result<EncodedRecord<C>> {
     let logical_bytes = layout.logical_bytes;
     let extent = alignment.extent(offset, layout.header_block + layout.body_bytes)?;
     if extent.length() != layout.header_block + layout.body_bytes {
         return Err(Error::InvalidConfiguration);
     }
     alignment.check(extent, &buffer)?;
-    let bytes = buffer.bytes_mut()?;
+    let bytes: &mut [u8] = &mut buffer;
     write_header_layout(page, generation, &layout, &mut bytes[..layout.header_block])?;
     bytes[layout.header_block..logical_bytes].copy_from_slice(page.ciphertext.bytes());
     bytes[logical_bytes..].fill(0);
@@ -2035,11 +1813,8 @@ fn encode_layout(
         buffer,
     })
 }
-pub fn parse(
-    buffer: &AlignedBuffer<flow_control::Charge<AdmissionPolicy>>,
-    extent: Extent,
-) -> Result<DecodedRecord> {
-    parse_bytes(buffer.bytes()?, extent)
+pub fn parse(buffer: &[u8], extent: Extent) -> Result<DecodedRecord> {
+    parse_bytes(buffer, extent)
 }
 /// Parse and validate a whole record of `extent`'s length.
 pub fn parse_bytes(bytes: &[u8], extent: Extent) -> Result<DecodedRecord> {
@@ -2082,7 +1857,7 @@ fn parse_header(bytes: &[u8], extent: Extent) -> Result<DecodedRecord> {
     if real > header_len || real > MAX_RAW_HEADER_BYTES {
         return Err(Error::CorruptRecord);
     }
-    let digest = Sha256::digest(&bytes[..real - HEADER_DIGEST_BYTES]);
+    let digest = header_digest(&bytes[..real - HEADER_DIGEST_BYTES]);
     if digest[..] != bytes[real - HEADER_DIGEST_BYTES..real]
         || bytes[real..header_len].iter().any(|&b| b != 0)
     {
@@ -2183,10 +1958,7 @@ fn header_fields_len(r: &mut Decoder<'_>) -> Result<usize> {
     r.take(4 + 4)?;
     Ok(start - r.0.len())
 }
-pub fn decode(
-    buffer: &AlignedBuffer<flow_control::Charge<AdmissionPolicy>>,
-    expected: &RecordHeader,
-) -> Result<PageEnvelope> {
+pub fn decode(buffer: &[u8], expected: &RecordHeader) -> Result<PageEnvelope> {
     let actual = parse(buffer, expected.extent)?.header;
     if actual.format_version != expected.format_version
         || actual.generation != expected.generation
@@ -2226,26 +1998,19 @@ impl<'a> Decoder<'a> {
 
 /// Label per-cache disk usage with published cache names.
 ///
-/// Builds one id-to-name map per sample so the join stays linear in the
-/// catalog size and the usage list. Usage for caches that are no longer
-/// published is dropped.
+/// Builds one id-to-bytes map per sample so the join stays linear in the
+/// catalog size and the usage list. Every published cache gets a sample;
+/// usage for caches that are no longer published is dropped.
 fn cache_disk_samples(
     caches: &[racer_wire::control::CacheDefinition],
-    usage: Vec<crate::retention::CacheDisk>,
+    usage: Vec<(CacheId, u64)>,
 ) -> Vec<crate::telemetry::CacheDiskUsage> {
-    let names: std::collections::HashMap<&CacheId, &str> = caches
+    let resident: std::collections::HashMap<CacheId, u64> = usage.into_iter().collect();
+    caches
         .iter()
-        .map(|cache| (&cache.id, cache.name.as_str()))
-        .collect();
-    usage
-        .into_iter()
-        .filter_map(|usage| {
-            let name = names.get(&usage.cache)?;
-            Some(crate::telemetry::CacheDiskUsage {
-                cache: (*name).into(),
-                resident: usage.resident_bytes,
-                share: usage.share_bytes,
-            })
+        .map(|cache| crate::telemetry::CacheDiskUsage {
+            cache: cache.name.as_str().into(),
+            resident: resident.get(&cache.id).copied().unwrap_or(0),
         })
         .collect()
 }

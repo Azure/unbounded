@@ -12,8 +12,10 @@ FROM ${RUST_IMAGE} AS builder
 ENV RUSTFLAGS="-C force-frame-pointers=yes"
 WORKDIR /src/cmd/racer-object
 
-# Copy only the standalone crate so unrelated repository changes do not
-# invalidate the build cache.
+# Copy only the standalone crate and the protocol crate it shares with the
+# dataplane, so unrelated repository changes do not invalidate the build cache.
+COPY cmd/racer/object-wire/Cargo.toml /src/cmd/racer/object-wire/Cargo.toml
+COPY cmd/racer/object-wire/src /src/cmd/racer/object-wire/src
 COPY cmd/racer-object/Cargo.toml cmd/racer-object/Cargo.lock cmd/racer-object/build.rs ./
 COPY cmd/racer-object/src ./src
 

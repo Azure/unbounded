@@ -18,17 +18,11 @@ MAX_FIELD_BYTES = 8192
 OBJECT_PREFIX = "/v1/objects/"
 PAGE_SIZE = 16 * 1024 * 1024
 FRAME_SIZE = 21
-CREDIT_SIZE = 12
 PAGE_FRAME = 1
 COMPLETE_FRAME = 2
 MAX_WIRE_INTEGER = (1 << 63) - 1
 
-# Credits the Go SDK grants per Get (pkg/racersdk/client.go: pageCredits = 2).
-PAGE_CREDITS = 2
-BYTE_CREDITS = PAGE_CREDITS * PAGE_SIZE
-
 _FRAME = struct.Struct(">BQQI")
-_CREDIT = struct.Struct(">QI")
 
 
 @dataclass(frozen=True)
@@ -49,14 +43,6 @@ def encode_frame(kind: int, number: int, offset: int, length: int) -> bytes:
     return _FRAME.pack(kind, number, offset, length)
 
 
-def encode_credit(number: int, length: int) -> bytes:
-    return _CREDIT.pack(number, length)
-
-
-def decode_credit(raw: bytes) -> tuple[int, int]:
-    return _CREDIT.unpack(raw)
-
-
 def page_count(first: int, end: int) -> int:
     if end <= first:
         return 0
@@ -64,7 +50,7 @@ def page_count(first: int, end: int) -> int:
 
 
 class Sequence:
-    """Validates page and completion frames like wire.Sequence.Accept.
+    """Validates direct-read page and completion frames like wire.Sequence.Accept.
 
     Pages must arrive strictly in page order, so tracking the count of
     delivered pages is enough to reject duplicates.
@@ -204,9 +190,23 @@ def connection_close(h: ResponseHead) -> bool:
     return any(t.strip().lower() == "close" for t in v.split(","))
 
 
-def check_error_status(h: ResponseHead) -> None:
-    """Raise the mapped error for a non-200 response, like subscriptionStatusError."""
-    if h.status == 200:
+def parse_content_range(value: str | None) -> tuple[int, int, int]:
+    """Parse "bytes first-last/size" into (first, last, size) like wire.ParseContentRange."""
+    if value is None or not value.startswith("bytes "):
+        raise ProtocolError("bad Content-Range")
+    bounds, sep, total = value[len("bytes ") :].partition("/")
+    first_text, dash, last_text = bounds.partition("-")
+    if not sep or not dash:
+        raise ProtocolError("bad Content-Range")
+    first, last, size = decimal(first_text), decimal(last_text), decimal(total)
+    if first > last or last >= size:
+        raise ProtocolError("bad Content-Range")
+    return first, last, size
+
+
+def check_error_status(h: ResponseHead, ok: tuple[int, ...] = (200,)) -> None:
+    """Raise the mapped error for a response whose status is not in ok, like wire.statusError."""
+    if h.status in ok:
         return
     if decimal(h.get("content-length")) != 0:
         raise ProtocolError("error response with a body")

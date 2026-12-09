@@ -19,7 +19,7 @@ import (
 
 const (
 	// protocolEpochAnnotation on the dataplane Pod template names the
-	// protocol epoch its Pods run. Pods without it run an epoch before 1.
+	// protocol epoch its Pods run. Pods without it run an earlier epoch.
 	protocolEpochAnnotation = "unbounded-cloud.io/racer-protocol-epoch"
 
 	// protocolEpoch is the epoch of this release's dataplane. Bump it with
@@ -31,7 +31,7 @@ const (
 	// rollout would wait forever for the first new Pod to become ready.
 	// Changing the epoch makes the operator replace every older Pod at once
 	// instead (a cold cutover). Same-epoch upgrades keep the rolling update.
-	protocolEpoch = "1"
+	protocolEpoch = "2"
 
 	// cutoverFailureDomain keeps a failed Pod delete, such as one that lost
 	// a resourceVersion race, from skipping the rest of the pass.

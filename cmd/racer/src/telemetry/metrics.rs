@@ -49,9 +49,6 @@ pub struct Metrics {
 
 /// Memory telemetry shared by every worker's handle, behind one pointer.
 struct MemoryShards {
-    staging:
-        crate::telemetry::primitives::SnapshotShards<Option<(WorkerId, flow_control::PoolStats)>>,
-
     // Each worker's page buffer pool (ciphertext, disk reads, plaintext).
     buffers:
         crate::telemetry::primitives::SnapshotShards<Option<(WorkerId, flow_control::PoolStats)>>,
@@ -128,18 +125,6 @@ fn pool_series(
     ]
 }
 
-/// Whether `family` tracks the series `suffix`: the staging pool has no size
-/// classes and frees what it trims instead of keeping it cold.
-fn pool_tracks(family: &str, suffix: &str) -> bool {
-    !matches!(
-        (family, suffix),
-        (
-            "staging_pool",
-            "unpooled_total" | "cold_bytes" | "cold_hits_total"
-        )
-    )
-}
-
 /// Write node-wide sums as `racer_{family}_*` and only retained bytes per
 /// worker as `racer_worker_{family}_bytes{worker="N"}`. Per-worker breakdowns of
 /// every series would not fit the bounded diagnostic response on large nodes.
@@ -158,9 +143,6 @@ fn write_pools(
         }
     }
     for ((suffix, kind, _), total) in pool_series(&Default::default()).into_iter().zip(totals) {
-        if !pool_tracks(family, suffix) {
-            continue;
-        }
         writeln!(
             out,
             "# TYPE racer_{family}_{suffix} {kind}\nracer_{family}_{suffix} {total}"
@@ -178,11 +160,10 @@ fn write_pools(
 }
 
 #[derive(Clone)]
-/// One worker's indexed payload and fair disk share for a published cache.
+/// One worker's stored record bytes for a published cache.
 pub(crate) struct CacheDiskUsage {
     pub cache: Arc<str>,
     pub resident: u64,
-    pub share: u64,
 }
 
 #[derive(Clone)]
@@ -204,7 +185,7 @@ fn write_disk_label(out: &mut impl Write, disk: &str) -> std::fmt::Result {
     }
     Ok(())
 }
-pub(super) const RETENTION_METRICS: [(&str, &str); 9] = [
+pub(super) const RETENTION_METRICS: [(&str, &str); 8] = [
     ("racer_retention_observations_total", "counter"),
     ("racer_retention_qualified_total", "counter"),
     ("racer_retention_persistence_attempts_total", "counter"),
@@ -213,12 +194,8 @@ pub(super) const RETENTION_METRICS: [(&str, &str); 9] = [
     ("racer_retention_filter_bits", "gauge"),
     ("racer_disk_pending_payload_bytes", "gauge"),
     ("racer_disk_indexed_payload_bytes", "gauge"),
-    ("racer_retention_share_rejected_total", "counter"),
 ];
-const CACHE_DISK_METRICS: [&str; 2] = [
-    "racer_cache_disk_resident_bytes",
-    "racer_cache_disk_share_bytes",
-];
+const CACHE_DISK_METRIC: &str = "racer_cache_disk_resident_bytes";
 const DISK_CLASS_METRICS: [&str; 5] = [
     "racer_disk_class_publications_total",
     "racer_disk_class_published_payload_bytes_total",
@@ -453,9 +430,7 @@ metrics! { Event, EVENTS, EVENT_COUNT;
             Self::GpuReadRequestNs => "racer_gpu_read_request_nanoseconds_sum",
             Self::GpuReadFirstPageCount => "racer_gpu_read_first_page_nanoseconds_count",
             Self::GpuReadFirstPageNs => "racer_gpu_read_first_page_nanoseconds_sum",
-            Self::DirtyDiscardDisplaced => "racer_dirty_discard_reasons_total" { "reason=\"displaced\"" },
             Self::DirtyDiscardPressure => "racer_dirty_discard_reasons_total" { "reason=\"memory_pressure\"" },
-            Self::DirtyDiscardOwnedReclaim => "racer_dirty_discard_reasons_total" { "reason=\"owned_reclaim\"" },
             Self::DirtyDiscardWriteFailed => "racer_dirty_discard_reasons_total" { "reason=\"write_failed\"" },
             Self::DirtyDiscardWriteFailedNoSpace => "racer_dirty_discard_reasons_total" { "reason=\"write_failed_no_space\"" },
             Self::DirtyDiscardWriteFailedIndexFull => "racer_dirty_discard_reasons_total" { "reason=\"write_failed_index_full\"" },
@@ -463,7 +438,6 @@ metrics! { Event, EVENTS, EVENT_COUNT;
             Self::DirtyDiscardSuperseded => "racer_dirty_discard_reasons_total" { "reason=\"superseded\"" },
             Self::DirtyDiscardCanceled => "racer_dirty_discard_reasons_total" { "reason=\"canceled\"" },
             Self::DirtyDiscardRemoved => "racer_dirty_discard_reasons_total" { "reason=\"cache_removed\"" },
-            Self::DirtyWriteDeferred => "racer_dirty_write_deferred_total",
             Self::CheckpointEncodeCount => "racer_checkpoint_encode_nanoseconds_count",
             Self::CheckpointEncodeNs => "racer_checkpoint_encode_nanoseconds_sum",
             Self::OriginWalkRank0Self => "racer_origin_walk_reasons_total" { "reason=\"rank0_self\"" },
@@ -650,28 +624,22 @@ impl Metrics {
     }
 
     /// Per-cache disk totals across workers, sorted by cache name.
-    fn cache_disk_totals(&self) -> Vec<(Arc<str>, u64, u64)> {
-        let mut totals = std::collections::BTreeMap::<Arc<str>, (u64, u64)>::new();
+    fn cache_disk_totals(&self) -> Vec<(Arc<str>, u64)> {
+        let mut totals = std::collections::BTreeMap::<Arc<str>, u64>::new();
         for shard in self.cache_disks.snapshots() {
             for sample in shard {
                 let total = totals.entry(sample.cache).or_default();
-                total.0 = total.0.saturating_add(sample.resident);
-                total.1 = total.1.saturating_add(sample.share);
+                *total = total.saturating_add(sample.resident);
             }
         }
-        totals
-            .into_iter()
-            .map(|(cache, (resident, share))| (cache, resident, share))
-            .collect()
+        totals.into_iter().collect()
     }
 
     #[cfg(test)]
     fn write_cache_disks(&self, out: &mut impl Write) -> std::fmt::Result {
         let totals = self.cache_disk_totals();
         if !totals.is_empty() {
-            for metric in CACHE_DISK_METRICS {
-                writeln!(out, "# TYPE {metric} gauge")?;
-            }
+            writeln!(out, "# TYPE {CACHE_DISK_METRIC} gauge")?;
         }
         totals
             .iter()
@@ -680,14 +648,11 @@ impl Metrics {
 
     fn write_cache_disk(
         out: &mut impl Write,
-        (cache, resident, share): &(Arc<str>, u64, u64),
+        (cache, resident): &(Arc<str>, u64),
     ) -> std::fmt::Result {
-        for (metric, value) in CACHE_DISK_METRICS.into_iter().zip([*resident, *share]) {
-            write!(out, "{metric}{{cache=\"")?;
-            write_disk_label(out, cache)?;
-            writeln!(out, "\"}} {value}")?;
-        }
-        Ok(())
+        write!(out, "{CACHE_DISK_METRIC}{{cache=\"")?;
+        write_disk_label(out, cache)?;
+        writeln!(out, "\"}} {resident}")
     }
 
     /// Sample on the owning worker's health tick, never on a request hot path.
@@ -709,7 +674,6 @@ impl Metrics {
                 snapshot.filter_bits as u64,
                 snapshot.pending_payload_bytes,
                 snapshot.indexed_payload_bytes,
-                snapshot.share_rejected,
             ]) {
                 *total = total.saturating_add(value);
             }
@@ -731,13 +695,6 @@ impl Metrics {
             DISK_CLASS_METRICS.map(|name| (name, "counter")),
         )
         .write_labeled(out, "classification", ["nonowned", "owned"], classes)
-    }
-
-    /// Replace this worker's slab staging pool statistics from its health tick.
-    pub(crate) fn observe_staging_pool(&self, worker: WorkerId, stats: flow_control::PoolStats) {
-        self.memory
-            .staging
-            .replace(self.shard, Some((worker, stats)));
     }
 
     /// Replace this worker's page buffer pool statistics from its health tick.
@@ -804,7 +761,7 @@ impl Metrics {
         Ok(())
     }
 
-    /// Write node-wide admission for every class, plus staging pools.
+    /// Write node-wide admission for every class, plus the buffer pools.
     fn write_worker_pools(&self, out: &mut impl Write) -> std::fmt::Result {
         let installed: Vec<_> = self
             .admission
@@ -830,8 +787,6 @@ impl Metrics {
                 }
             }
         }
-        let staging: Vec<_> = self.memory.staging.snapshots().flatten().collect();
-        write_pools(out, "staging_pool", &staging)?;
         let buffers: Vec<_> = self.memory.buffers.snapshots().flatten().collect();
         write_pools(out, "buffer_pool", &buffers)
     }
@@ -892,7 +847,6 @@ impl Metrics {
         let retention = crate::telemetry::primitives::SnapshotShards::new(count);
         let disks = crate::telemetry::primitives::SnapshotShards::new(count);
         let memory = Arc::new(MemoryShards {
-            staging: crate::telemetry::primitives::SnapshotShards::new(count),
             buffers: crate::telemetry::primitives::SnapshotShards::new(count),
             process: crate::telemetry::primitives::SnapshotShards::new(1),
         });
@@ -1000,9 +954,14 @@ impl Metrics {
             .lease_shard(gauge)
             .ok_or(crate::error::Error::Overloaded)
     }
-    /// The destination is bounded by the diagnostic server; no intermediate String.
+    /// Write the standard Prometheus exposition.
     /// Relaxed per-series observations are not a coherent snapshot of all workers.
     pub fn write_prometheus(&self, out: &mut impl std::fmt::Write) -> std::fmt::Result {
+        out.write_str(&crate::telemetry::prometheus::render(self))
+    }
+
+    /// Fixed-schema snapshot consumed by the `prometheus-client` collector.
+    pub(crate) fn write_raw(&self, out: &mut impl std::fmt::Write) -> std::fmt::Result {
         let mut exposition = self.exposition();
         while exposition.next(out)? {}
         Ok(())
@@ -1089,7 +1048,7 @@ pub(crate) struct Exposition<'a> {
     metrics: &'a Metrics,
     stage: usize,
     /// Per-cache totals, captured once when the cache section starts.
-    caches: Option<Vec<(Arc<str>, u64, u64)>>,
+    caches: Option<Vec<(Arc<str>, u64)>>,
 }
 
 impl Exposition<'_> {
@@ -1121,16 +1080,14 @@ impl Exposition<'_> {
                 let cache = stage - Self::HEAD;
                 if cache == 0 {
                     if !caches.is_empty() {
-                        for metric in CACHE_DISK_METRICS {
-                            writeln!(out, "# TYPE {metric} gauge")?;
-                        }
+                        writeln!(out, "# TYPE {CACHE_DISK_METRIC} gauge")?;
                     }
                 } else if let Some(item) = caches.get(cache - 1) {
                     Metrics::write_cache_disk(out, item)?;
                 } else {
                     match cache - 1 - caches.len() {
-                        0 => metrics.gpu.write(out)?,
-                        1 => metrics.prefetch.write(out)?,
+                        0 => metrics.gpu.write_raw(out)?,
+                        1 => metrics.prefetch.write_raw(out)?,
                         _ => metrics.write_quotas(out)?,
                     }
                 }
@@ -1220,26 +1177,24 @@ mod retention_metric_tests {
         let mut output = String::new();
         workers[0].write_cache_disks(&mut output).unwrap();
         assert!(output.is_empty());
-        let sample = |cache: &str, resident, share| CacheDiskUsage {
+        let sample = |cache: &str, resident| CacheDiskUsage {
             cache: cache.into(),
             resident,
-            share,
         };
-        workers[0].observe_cache_disks(vec![sample("models", 900, 800), sample("logs", 50, 200)]);
-        workers[1].observe_cache_disks(vec![sample("models", 100, 800), sample("x\"\n", 1, 2)]);
+        workers[0].observe_cache_disks(vec![sample("models", 900), sample("logs", 50)]);
+        workers[1].observe_cache_disks(vec![sample("models", 100), sample("x\"\n", 1)]);
         workers[1].write_prometheus(&mut output).unwrap();
         assert!(output.contains("# TYPE racer_cache_disk_resident_bytes gauge\n"));
-        assert!(output.contains("# TYPE racer_cache_disk_share_bytes gauge\n"));
+        assert!(!output.contains("racer_cache_disk_share_bytes"));
         assert!(output.contains("racer_cache_disk_resident_bytes{cache=\"models\"} 1000\n"));
-        assert!(output.contains("racer_cache_disk_share_bytes{cache=\"models\"} 1600\n"));
         assert!(output.contains("racer_cache_disk_resident_bytes{cache=\"logs\"} 50\n"));
-        assert!(output.contains("racer_cache_disk_share_bytes{cache=\"x\\\"\\n\"} 2\n"));
-        workers[0].observe_cache_disks(vec![sample("models", 0, 1000)]);
+        assert!(output.contains("racer_cache_disk_resident_bytes{cache=\"x\\\"\\n\"} 1\n"));
+        workers[0].observe_cache_disks(vec![sample("models", 0)]);
         workers[1].observe_cache_disks(vec![]);
         output.clear();
         workers[0].write_cache_disks(&mut output).unwrap();
         assert!(!output.contains("logs"));
-        assert!(output.contains("racer_cache_disk_share_bytes{cache=\"models\"} 1000\n"));
+        assert!(output.contains("racer_cache_disk_resident_bytes{cache=\"models\"} 0\n"));
     }
 
     #[test]
@@ -1657,7 +1612,7 @@ mod tests {
             // Nothing installed: no admission, pool, or process memory series.
             for absent in [
                 "racer_admission_used",
-                "racer_staging_pool_entries",
+                "racer_buffer_pool_entries",
                 "racer_process_resident_bytes",
             ] {
                 assert!(!output.contains(absent), "{absent}");
@@ -1691,8 +1646,6 @@ mod tests {
                 unpooled: counter + 4,
                 ..Default::default()
             };
-            metrics[0].observe_staging_pool(WorkerId(3), staging(2, 4096, 5));
-            metrics[1].observe_staging_pool(WorkerId(4), staging(1, 1024, 10));
             metrics[0].observe_buffer_pool(WorkerId(3), staging(0, 8192, 100));
             metrics[1].observe_buffer_pool(WorkerId(4), staging(0, 4096, 200));
             output.clear();
@@ -1708,18 +1661,6 @@ mod tests {
                     "racer_admission_limit{{class=\"plaintext\"}} {}\n",
                     sum(ResourceClass::Plaintext)
                 ),
-                "# TYPE racer_staging_pool_entries gauge\nracer_staging_pool_entries 3\n"
-                    .to_string(),
-                "racer_staging_pool_bytes 5120\n".to_string(),
-                "racer_staging_pool_target 6\n".to_string(),
-                "# TYPE racer_staging_pool_hits_total counter\nracer_staging_pool_hits_total 15\n"
-                    .to_string(),
-                "racer_staging_pool_misses_total 17\n".to_string(),
-                "racer_staging_pool_rejects_total 19\n".to_string(),
-                "racer_staging_pool_trimmed_total 21\n".to_string(),
-                "# TYPE racer_worker_staging_pool_bytes gauge\n".to_string(),
-                "racer_worker_staging_pool_bytes{worker=\"3\"} 4096\n".to_string(),
-                "racer_worker_staging_pool_bytes{worker=\"4\"} 1024\n".to_string(),
                 "racer_buffer_pool_bytes 12288\n".to_string(),
                 "racer_buffer_pool_entries 0\n".to_string(),
                 "racer_buffer_pool_in_use_bytes 14\n".to_string(),
@@ -1736,9 +1677,7 @@ mod tests {
                 assert!(output.contains(&expected), "missing {expected:?}");
             }
             assert!(!output.contains("recycler"));
-            // Series a family does not track are not exported.
-            assert!(!output.contains("racer_staging_pool_unpooled_total"));
-            assert!(!output.contains("racer_staging_pool_cold"));
+            assert!(!output.contains("racer_staging_pool"));
             assert_eq!(
                 output
                     .lines()

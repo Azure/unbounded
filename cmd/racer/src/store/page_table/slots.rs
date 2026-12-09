@@ -1,21 +1,16 @@
-//! Payload-agnostic disk index over interned page slots.
+//! Slot arena of the page table: stored records, in-flight publications,
+//! per-cache bytes, and segment heat over interned page slots.
 //!
-//! [`DiskIndex`] owns everything a storage worker knows about records on
-//! disk: stored entries, per-cache bytes, in-flight publications, and segment
-//! heat. It performs no I/O and reads no clock: time is passed in as
-//! [`Monotonic`] nanoseconds, so callers choose host or simulated time. The
-//! racer storage worker's page table is the production caller; the alloc
-//! crate's own tests exercise the table directly. Pages are identified by
-//! [`PageSlot`] (a per-worker arena index interned by the caller) and caches
-//! by [`CacheIdx`] (at most [`MAX_CACHES`]) fenced by a generation in
-//! [`CacheKey`].
+//! It performs no I/O. Pages are identified by [`PageSlot`] (a per-worker
+//! arena index interned by the page table) and caches by [`CacheIdx`] (at
+//! most [`MAX_CACHES`]) fenced by a generation in [`CacheKey`].
 //!
 //! # Invariants enforced by types
 //!
-//! - A [`RecordLocation`] can only come from [`DiskIndex::append`] (or a
-//!   validated [`DiskIndex::restore`]); its fields are private.
-//! - Publishing requires a [`PageTicket`] from [`DiskIndex::reserve`] and the
-//!   [`Written`] token from [`DiskIndex::write_complete`]; neither can be
+//! - The arena stores only locations produced by [`Slots::append`] or a
+//!   validated [`Slots::restore`] or [`Slots::place`].
+//! - Publishing requires a [`SlotTicket`] from [`Slots::reserve`] and the
+//!   [`Written`] token from [`Slots::write_complete`]; neither can be
 //!   constructed or cloned outside this module.
 //! - Segment generations come only from [`Segments`], which increments them
 //!   monotonically on recycle.
@@ -23,20 +18,15 @@
 //! # Costs
 //!
 //! Per-segment eviction questions are O(1): `writes` (appends not yet
-//! completed) is a counter kept incrementally. Eviction is one scored segment
-//! clock ([`DiskIndex::reclaim`]) that ages heat as it visits. Removing a cache
+//! completed) is a counter kept incrementally. Eviction is one segment clock
+//! ([`Slots::reclaim`]) that ages read heat as it visits. Removing a cache
 //! or a segment walks only that cache's or segment's intrusive list. An entry
 //! is at most 56 bytes: 48 for the record, segment and cache lists, plus 8 for
 //! the publish-order (age) list that [`AgeCursor`] walks.
-//!
-//! # Callers
-//!
-//! The racer storage worker (`src/store/pages.rs`) interns `PageId -> PageSlot`
-//! and cache IDs with [`crate::intern`], keeps `PageId` in records and
-//! checkpoints, and calls [`DiskIndex::reserve`], [`DiskIndex::append`],
-//! [`DiskIndex::write_complete`], and [`DiskIndex::publish`] around each write.
 
-use crate::{Error, Extent, Generation, Result, SegmentId, SegmentLease, SegmentState, Segments};
+use page_alloc::{
+    Error, Extent, Generation, Result, SegmentId, SegmentLease, SegmentState, Segments,
+};
 
 /// Maximum caches a disk index tracks at once: the bound on live [`CacheIdx`] values.
 pub const MAX_CACHES: usize = 4096;
@@ -68,19 +58,18 @@ impl CacheKey {
     }
 }
 
-/// Monotonic time in nanoseconds from an arbitrary origin.
-#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct Monotonic(pub u64);
-
-/// Where a record lives. Only produced by [`DiskIndex::append`] or a
-/// validated [`DiskIndex::restore`].
+/// Where a record lives: its segment, the segment generation it was
+/// written in, and its byte range.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RecordLocation {
-    segment: SegmentId,
+    /// Segment holding the record.
+    pub segment: SegmentId,
 
-    generation: Generation,
+    /// Segment generation the record was written in.
+    pub generation: Generation,
 
-    extent: Extent,
+    /// Byte range of the record.
+    pub extent: Extent,
 }
 
 impl RecordLocation {
@@ -121,27 +110,20 @@ pub struct Removed {
 }
 
 /// Exclusive right to publish one slot. Not `Clone`; return it with
-/// [`DiskIndex::cancel`] if the write is abandoned.
+/// [`Slots::cancel`] if the write is abandoned.
 #[must_use = "cancel or publish the ticket"]
 #[derive(Debug)]
-pub struct PageTicket {
+pub struct SlotTicket {
     slot: PageSlot,
 
     cache: CacheKey,
-}
-
-impl PageTicket {
-    /// The reserved slot.
-    pub fn slot(&self) -> PageSlot {
-        self.slot
-    }
 }
 
 /// An append whose write is in flight. Keeps its segment from eviction.
 #[must_use = "complete or fail the write"]
 #[derive(Debug)]
 pub struct Writing {
-    ticket: PageTicket,
+    ticket: SlotTicket,
 
     location: RecordLocation,
 }
@@ -151,18 +133,13 @@ impl Writing {
     pub fn location(&self) -> RecordLocation {
         self.location
     }
-
-    /// The reserved slot.
-    pub fn slot(&self) -> PageSlot {
-        self.ticket.slot
-    }
 }
 
 /// Proof that a record's write completed.
 #[must_use = "publish the written record"]
 #[derive(Debug)]
 pub struct Written {
-    ticket: PageTicket,
+    ticket: SlotTicket,
 
     location: RecordLocation,
 }
@@ -178,7 +155,7 @@ pub const AGE_CURSORS: usize = 4;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AgeCursor(pub u8);
 
-/// Bounds for one [`DiskIndex::reclaim`] call.
+/// Bounds for one [`Slots::reclaim`] call.
 #[derive(Clone, Copy, Debug)]
 pub struct ReclaimBudget {
     /// Free segments to restore.
@@ -311,7 +288,7 @@ enum List {
 
 /// See the module docs.
 #[derive(Debug)]
-pub struct DiskIndex {
+pub struct Slots {
     entries: Vec<Entry>,
 
     capacity: usize,
@@ -332,7 +309,7 @@ pub struct DiskIndex {
     cursors: [u32; AGE_CURSORS],
 }
 
-impl DiskIndex {
+impl Slots {
     /// An empty index over `slots` page slots holding at most `capacity`
     /// stored or in-flight entries, across `segments` segments.
     pub fn new(slots: u32, capacity: usize, segments: usize) -> Result<Self> {
@@ -364,13 +341,9 @@ impl DiskIndex {
     }
 
     /// Whether nothing is stored or in flight.
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.occupied == 0
-    }
-
-    /// Maximum stored plus in-flight entries.
-    pub fn capacity(&self) -> usize {
-        self.capacity
     }
 
     fn entry(&self, slot: PageSlot) -> Result<&Entry> {
@@ -651,6 +624,7 @@ impl DiskIndex {
     }
 
     /// Whether a publication for `slot` is in flight.
+    #[cfg(test)]
     pub fn is_inflight(&self, slot: PageSlot) -> bool {
         self.entry(slot).is_ok_and(Entry::inflight)
     }
@@ -694,39 +668,21 @@ impl DiskIndex {
         Ok(())
     }
 
-    fn reserve_unchecked(&mut self, slot: PageSlot, cache: CacheKey) -> PageTicket {
+    fn reserve_unchecked(&mut self, slot: PageSlot, cache: CacheKey) -> SlotTicket {
         self.update(slot, |this| this.entries[slot.0 as usize].flags |= INFLIGHT);
         self.caches[usize::from(cache.idx.0)].inflight += 1;
-        PageTicket { slot, cache }
+        SlotTicket { slot, cache }
     }
 
     /// Reserve the right to publish `slot` for `cache`. A stored slot may be
     /// re-published (replacing its record) without extra capacity.
-    pub fn reserve(&mut self, slot: PageSlot, cache: CacheKey) -> Result<PageTicket> {
+    pub fn reserve(&mut self, slot: PageSlot, cache: CacheKey) -> Result<SlotTicket> {
         self.check_reserve(slot, cache, 0)?;
         Ok(self.reserve_unchecked(slot, cache))
     }
 
-    /// Transactional queue replacement: validate that `slot` can be reserved
-    /// once `victim` is gone and that `victim` is removable, and only then
-    /// remove `victim` and reserve. On error nothing changes.
-    pub fn reserve_replacing(
-        &mut self,
-        slot: PageSlot,
-        cache: CacheKey,
-        victim: PageSlot,
-    ) -> Result<(PageTicket, Removed)> {
-        let entry = self.entry(victim)?;
-        if victim == slot || !entry.stored() || entry.inflight() {
-            return Err(Error::Busy);
-        }
-        self.check_reserve(slot, cache, 1)?;
-        let removed = self.unstore(victim);
-        Ok((self.reserve_unchecked(slot, cache), removed))
-    }
-
-    fn release_ticket(&mut self, ticket: PageTicket) {
-        let PageTicket { slot, cache } = ticket;
+    fn release_ticket(&mut self, ticket: SlotTicket) {
+        let SlotTicket { slot, cache } = ticket;
         self.update(slot, |this| {
             this.entries[slot.0 as usize].flags &= !INFLIGHT
         });
@@ -735,7 +691,7 @@ impl DiskIndex {
     }
 
     /// Abandon a reservation.
-    pub fn cancel(&mut self, ticket: PageTicket) {
+    pub fn cancel(&mut self, ticket: SlotTicket) {
         self.release_ticket(ticket);
     }
 
@@ -744,9 +700,9 @@ impl DiskIndex {
     pub fn append(
         &mut self,
         segments: &Segments,
-        ticket: PageTicket,
+        ticket: SlotTicket,
         length: usize,
-    ) -> std::result::Result<(SegmentLease, Writing), (PageTicket, Error)> {
+    ) -> std::result::Result<(SegmentLease, Writing), (SlotTicket, Error)> {
         // Check before appending: a lease dropped on this error path would
         // strand its extent until the segment is recycled.
         if segments.count() > self.segments.len() {
@@ -813,40 +769,8 @@ impl DiskIndex {
         (entry.stored() && entry.location() == *location).then(|| self.unstore(slot))
     }
 
-    /// Re-insert a checkpointed record after validating it against `segments`.
-    pub fn restore(
-        &mut self,
-        segments: &Segments,
-        slot: PageSlot,
-        cache: CacheKey,
-        segment: SegmentId,
-        generation: Generation,
-        extent: Extent,
-    ) -> Result<()> {
-        let entry = self.entry(slot)?;
-        if !self.live(cache) {
-            return Err(Error::Stale);
-        }
-        if entry.flags != 0 || self.occupied >= self.capacity {
-            return Err(Error::Busy);
-        }
-        if segment.0 as usize >= self.segments.len() {
-            return Err(Error::Corrupt);
-        }
-        segments.validate(segment, generation, &extent)?;
-        self.store(
-            slot,
-            cache.idx,
-            RecordLocation {
-                segment,
-                generation,
-                extent,
-            },
-        );
-        Ok(())
-    }
-
     /// Segments in the table.
+    #[cfg(test)]
     pub fn segment_count(&self) -> usize {
         self.segments.len()
     }
@@ -946,13 +870,6 @@ impl DiskIndex {
         })
     }
 
-    /// Read heat of `segment` (see [`Self::touch`]).
-    pub fn segment_heat(&self, segment: SegmentId) -> u32 {
-        self.segments
-            .get(segment.0 as usize)
-            .map_or(0, |meta| meta.heat)
-    }
-
     /// Stored records and bytes in `segment`.
     pub fn segment_usage(&self, segment: SegmentId) -> (u32, u64) {
         self.segments
@@ -960,29 +877,15 @@ impl DiskIndex {
             .map_or((0, 0), |meta| (meta.entries, meta.bytes))
     }
 
-    /// Run the scored segment clock until `free_reserve` segments are free or
-    /// the budget is spent. Evicting segments finish first, then sealed ones
-    /// with the lowest heat; visiting a segment halves its heat. Removed
+    /// Run the segment clock until `free_reserve` segments are free or the
+    /// budget is spent. Evicting segments finish first, then sealed ones
+    /// with the lowest read heat; visiting a segment halves its heat. Removed
     /// entries are reported to `removed`. Returns `Busy` if the reserve is not
     /// met yet (for example, leases still draining).
     pub fn reclaim(
         &mut self,
         segments: &Segments,
         budget: ReclaimBudget,
-        removed: impl FnMut(PageSlot, Removed),
-    ) -> Result<()> {
-        self.reclaim_scored(segments, budget, |_, _, heat| u64::from(heat), removed)
-    }
-
-    /// [`Self::reclaim`] with a caller-supplied retention score. `score` sees
-    /// the index, the visited segment, and its heat before this visit halves
-    /// it; sealed candidates with the lowest score are evicted first. Callers
-    /// use this to fold cache fairness into victim choice.
-    pub fn reclaim_scored(
-        &mut self,
-        segments: &Segments,
-        budget: ReclaimBudget,
-        mut score: impl FnMut(&Self, SegmentId, u32) -> u64,
         mut removed: impl FnMut(PageSlot, Removed),
     ) -> Result<()> {
         if budget.free_reserve == 0 {
@@ -1011,7 +914,7 @@ impl DiskIndex {
             if !evicting && !self.can_evict(id) {
                 continue;
             }
-            let value = if evicting { 0 } else { score(self, id, heat) };
+            let value = if evicting { 0 } else { heat };
             candidates.push((!evicting, value, visit, id));
         }
         candidates.sort_unstable_by_key(|(sealed, heat, visit, _)| (*sealed, *heat, *visit));
@@ -1112,7 +1015,7 @@ impl DiskIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Alignment;
+    use page_alloc::Alignment;
     use std::collections::{BTreeSet, HashMap};
 
     const SEGMENT: u64 = 4096;
@@ -1130,7 +1033,7 @@ mod tests {
     }
 
     fn write(
-        index: &mut DiskIndex,
+        index: &mut Slots,
         segments: &Segments,
         slot: u32,
         cache: CacheKey,
@@ -1149,7 +1052,7 @@ mod tests {
         index.publish(written)
     }
 
-    fn walk(index: &mut DiskIndex, cursor: AgeCursor, limit: usize) -> Vec<u32> {
+    fn walk(index: &mut Slots, cursor: AgeCursor, limit: usize) -> Vec<u32> {
         let slots: Vec<u32> = index
             .age_entries(cursor)
             .take(limit)
@@ -1164,7 +1067,7 @@ mod tests {
     #[test]
     fn age_cursors_resume_across_removal_and_replacement_without_skips() {
         let segments = segments(8);
-        let mut index = DiskIndex::new(16, 16, 8).unwrap();
+        let mut index = Slots::new(16, 16, 8).unwrap();
         let cache = index.add_cache(CacheIdx(0)).unwrap();
         for slot in [5, 1, 9, 3] {
             write(&mut index, &segments, slot, cache, 512).unwrap();
@@ -1198,7 +1101,7 @@ mod tests {
 
     #[test]
     fn place_grows_segments_replaces_and_rejects_stale_caches() {
-        let mut index = DiskIndex::new(4, 1, 1).unwrap();
+        let mut index = Slots::new(4, 1, 1).unwrap();
         let cache = index.add_cache(CacheIdx(0)).unwrap();
         let extent = Extent::new(0, 512).unwrap();
         assert_eq!(
@@ -1240,8 +1143,8 @@ mod tests {
 
     #[test]
     fn rejects_bad_configuration() {
-        assert!(DiskIndex::new(u32::MAX, 1, 1).is_err());
-        let mut index = DiskIndex::new(1, 1, 1).unwrap();
+        assert!(Slots::new(u32::MAX, 1, 1).is_err());
+        let mut index = Slots::new(1, 1, 1).unwrap();
         assert_eq!(
             index.add_cache(CacheIdx(4096)),
             Err(Error::InvalidConfiguration)
@@ -1255,7 +1158,7 @@ mod tests {
     #[test]
     fn publishes_replaces_and_removes() {
         let segments = segments(4);
-        let mut index = DiskIndex::new(8, 8, 4).unwrap();
+        let mut index = Slots::new(8, 8, 4).unwrap();
         let a = index.add_cache(CacheIdx(1)).unwrap();
         let b = index.add_cache(CacheIdx(2)).unwrap();
         assert_eq!(write(&mut index, &segments, 0, a, 512), Ok(None));
@@ -1279,7 +1182,7 @@ mod tests {
     #[test]
     fn capacity_and_duplicate_reservations() {
         let segments = segments(4);
-        let mut index = DiskIndex::new(8, 2, 4).unwrap();
+        let mut index = Slots::new(8, 2, 4).unwrap();
         let cache = index.add_cache(CacheIdx(0)).unwrap();
         write(&mut index, &segments, 0, cache, 512).unwrap();
         let ticket = index.reserve(PageSlot(1), cache).unwrap();
@@ -1294,44 +1197,9 @@ mod tests {
     }
 
     #[test]
-    fn replacement_is_transactional() {
-        let segments = segments(4);
-        let mut index = DiskIndex::new(8, 1, 4).unwrap();
-        let cache = index.add_cache(CacheIdx(0)).unwrap();
-        write(&mut index, &segments, 0, cache, 512).unwrap();
-        let stale = CacheKey {
-            idx: CacheIdx(0),
-            generation: 7,
-        };
-        assert_eq!(
-            index
-                .reserve_replacing(PageSlot(1), stale, PageSlot(0))
-                .unwrap_err(),
-            Error::Stale
-        );
-        assert!(
-            index.get(PageSlot(0)).is_some(),
-            "invalid reservation keeps victim"
-        );
-        assert!(
-            index
-                .reserve_replacing(PageSlot(1), cache, PageSlot(1))
-                .is_err()
-        );
-        let (ticket, removed) = index
-            .reserve_replacing(PageSlot(1), cache, PageSlot(0))
-            .unwrap();
-        assert_eq!(removed.cache, CacheIdx(0));
-        assert!(index.get(PageSlot(0)).is_none());
-        assert!(index.is_inflight(PageSlot(1)));
-        index.cancel(ticket);
-        index.check_invariants();
-    }
-
-    #[test]
     fn cache_generations_fence_reuse() {
         let segments = segments(4);
-        let mut index = DiskIndex::new(8, 8, 4).unwrap();
+        let mut index = Slots::new(8, 8, 4).unwrap();
         let old = index.add_cache(CacheIdx(3)).unwrap();
         write(&mut index, &segments, 0, old, 512).unwrap();
         write(&mut index, &segments, 1, old, 512).unwrap();
@@ -1368,7 +1236,7 @@ mod tests {
     #[test]
     fn failed_write_releases_reservation() {
         let segments = segments(2);
-        let mut index = DiskIndex::new(8, 8, 2).unwrap();
+        let mut index = Slots::new(8, 8, 2).unwrap();
         let cache = index.add_cache(CacheIdx(0)).unwrap();
         let ticket = index.reserve(PageSlot(0), cache).unwrap();
         let Err((ticket, _)) = index.append(&segments, ticket, 100) else {
@@ -1384,7 +1252,7 @@ mod tests {
     #[test]
     fn append_without_segment_table_consumes_no_space() {
         let segments = segments(2);
-        let mut index = DiskIndex::new(8, 8, 1).unwrap();
+        let mut index = Slots::new(8, 8, 1).unwrap();
         let cache = index.add_cache(CacheIdx(0)).unwrap();
         let ticket = index.reserve(PageSlot(0), cache).unwrap();
         let Err((ticket, Error::InvalidConfiguration)) = index.append(&segments, ticket, 512)
@@ -1400,13 +1268,13 @@ mod tests {
     #[test]
     fn clock_evicts_coldest_segment() {
         let segments = segments(4);
-        let mut index = DiskIndex::new(16, 16, 4).unwrap();
+        let mut index = Slots::new(16, 16, 4).unwrap();
         let cache = index.add_cache(CacheIdx(0)).unwrap();
         // Fill three segments with two 2 KiB records each; the fourth stays open.
         for slot in 0..7 {
             write(&mut index, &segments, slot, cache, 2048).unwrap();
         }
-        let seg = |index: &DiskIndex, slot| index.get(PageSlot(slot)).unwrap().location.segment();
+        let seg = |index: &Slots, slot| index.get(PageSlot(slot)).unwrap().location.segment();
         let hot = seg(&index, 0);
         let middle = seg(&index, 2);
         let cold = seg(&index, 4);
@@ -1447,22 +1315,16 @@ mod tests {
     }
 
     #[test]
-    fn scored_reclaim_follows_caller_score_and_walks_segments() {
+    fn segment_entries_walk_one_segment() {
         let segments = segments(4);
-        let mut index = DiskIndex::new(16, 16, 4).unwrap();
-        let fair = index.add_cache(CacheIdx(0)).unwrap();
-        let over = index.add_cache(CacheIdx(1)).unwrap();
-        // Segment of slots 0,1 belongs to `over`; 2..5 to `fair`.
+        let mut index = Slots::new(16, 16, 4).unwrap();
+        let first = index.add_cache(CacheIdx(0)).unwrap();
+        let second = index.add_cache(CacheIdx(1)).unwrap();
         for slot in 0..7 {
-            let cache = if slot < 2 { over } else { fair };
+            let cache = if slot < 2 { second } else { first };
             write(&mut index, &segments, slot, cache, 2048).unwrap();
         }
-        let seg = |index: &DiskIndex, slot| index.get(PageSlot(slot)).unwrap().location.segment();
-        let target = seg(&index, 0);
-        // The over-share segment is the hottest; heat alone would spare it.
-        for _ in 0..10 {
-            index.touch(PageSlot(0));
-        }
+        let target = index.get(PageSlot(0)).unwrap().location.segment();
         let mut walked: Vec<_> = index
             .segment_entries(target)
             .map(|(slot, view)| (slot, view.cache))
@@ -1474,38 +1336,13 @@ mod tests {
         );
         assert_eq!(index.segment_entries(target).take(1).count(), 1);
         assert_eq!(index.segment_entries(SegmentId(99)).count(), 0);
-        let budget = ReclaimBudget {
-            free_reserve: 1,
-            max_visits: 64,
-            max_entries: 64,
-        };
-        let mut scored = Vec::new();
-        let mut removed = Vec::new();
-        index
-            .reclaim_scored(
-                &segments,
-                budget,
-                |index, segment, heat| {
-                    scored.push((segment, heat));
-                    let over_share = index
-                        .segment_entries(segment)
-                        .any(|(_, view)| view.cache == CacheIdx(1));
-                    if over_share { 0 } else { 1 + u64::from(heat) }
-                },
-                |slot, _| removed.push(slot),
-            )
-            .unwrap();
-        removed.sort();
-        assert_eq!(removed, [PageSlot(0), PageSlot(1)]);
-        assert!(scored.contains(&(target, 10)), "score sees pre-visit heat");
-        assert_eq!(segments.state(target).unwrap(), SegmentState::Free);
         index.check_invariants();
     }
 
     #[test]
     fn eviction_waits_for_leases_and_budget() {
         let segments = segments(2);
-        let mut index = DiskIndex::new(16, 16, 2).unwrap();
+        let mut index = Slots::new(16, 16, 2).unwrap();
         let cache = index.add_cache(CacheIdx(0)).unwrap();
         for slot in 0..2 {
             write(&mut index, &segments, slot, cache, 2048).unwrap();
@@ -1540,50 +1377,6 @@ mod tests {
         index.check_invariants();
     }
 
-    #[test]
-    fn restore_validates_against_segments() {
-        let segments = segments(2);
-        let mut index = DiskIndex::new(8, 8, 2).unwrap();
-        let cache = index.add_cache(CacheIdx(0)).unwrap();
-        write(&mut index, &segments, 0, cache, 512).unwrap();
-        let location = index.remove(PageSlot(0)).unwrap().location;
-        let (id, generation, extent) =
-            (location.segment(), location.generation(), location.extent());
-        assert!(
-            index
-                .restore(
-                    &segments,
-                    PageSlot(1),
-                    cache,
-                    id,
-                    Generation(generation.0 + 1),
-                    extent
-                )
-                .is_err()
-        );
-        assert_eq!(
-            index.restore(
-                &segments,
-                PageSlot(1),
-                cache,
-                SegmentId(9),
-                generation,
-                extent
-            ),
-            Err(Error::Corrupt)
-        );
-        index
-            .restore(&segments, PageSlot(1), cache, id, generation, extent)
-            .unwrap();
-        assert_eq!(index.get(PageSlot(1)).unwrap().location, location);
-        assert_eq!(
-            index.restore(&segments, PageSlot(1), cache, id, generation, extent),
-            Err(Error::Busy)
-        );
-        assert_eq!(index.iter().count(), 1);
-        index.check_invariants();
-    }
-
     /// Small deterministic PRNG (xorshift64*).
     struct Rng(u64);
 
@@ -1611,7 +1404,7 @@ mod tests {
     }
 
     impl Reference {
-        fn check(&self, index: &DiskIndex, slots: u32, segments: u64) {
+        fn check(&self, index: &Slots, slots: u32, segments: u64) {
             index.check_invariants();
             for slot in 0..slots {
                 let expected = self
@@ -1655,15 +1448,15 @@ mod tests {
         }
     }
 
-    fn run_model(seed: u64, steps: usize, seen: &mut [usize; 5]) {
+    fn run_model(seed: u64, steps: usize, seen: &mut [usize; 4]) {
         const SLOTS: u32 = 24;
         const CAPACITY: usize = 16;
         const SEGMENTS: usize = 6;
         let segments = segments(SEGMENTS);
-        let mut index = DiskIndex::new(SLOTS, CAPACITY, SEGMENTS).unwrap();
+        let mut index = Slots::new(SLOTS, CAPACITY, SEGMENTS).unwrap();
         let mut model = Reference::default();
         let mut rng = Rng(seed | 1);
-        let mut tickets: Vec<PageTicket> = Vec::new();
+        let mut tickets: Vec<SlotTicket> = Vec::new();
         let mut writing: Vec<(SegmentLease, Writing)> = Vec::new();
         for cache in 0..3u16 {
             model
@@ -1671,7 +1464,7 @@ mod tests {
                 .insert(cache, index.add_cache(CacheIdx(cache)).unwrap());
         }
         for _ in 0..steps {
-            match rng.below(11) {
+            match rng.below(10) {
                 0 | 1 => {
                     let slot = rng.below(SLOTS as usize) as u32;
                     let cache = rng.below(4) as u16;
@@ -1735,7 +1528,7 @@ mod tests {
                             assert_eq!(previous.map(|r| (r.cache.0, r.location)), old);
                         }
                         Err(error) => {
-                            seen[4] += 1;
+                            seen[3] += 1;
                             assert_eq!(error, Error::Stale);
                             assert!(!model.live.contains_key(&cache));
                         }
@@ -1804,21 +1597,6 @@ mod tests {
                         model.live.insert(cache, key);
                     }
                 }
-                10 => {
-                    let slot = rng.below(SLOTS as usize) as u32;
-                    let victim = rng.below(SLOTS as usize) as u32;
-                    if let Some(&key) = model.live.get(&0)
-                        && let Ok((ticket, removed)) =
-                            index.reserve_replacing(PageSlot(slot), key, PageSlot(victim))
-                    {
-                        seen[3] += 1;
-                        assert!(!model.inflight.contains_key(&slot));
-                        let expected = model.stored.remove(&victim).unwrap();
-                        assert_eq!((removed.cache.0, removed.location), expected);
-                        model.inflight.insert(slot, 0);
-                        tickets.push(ticket);
-                    }
-                }
                 _ => {}
             }
             // Draining caches settle once their last entry or publication is gone.
@@ -1842,11 +1620,11 @@ mod tests {
     fn randomized_against_reference() {
         let steps = if cfg!(miri) { 200 } else { 3000 };
         let seeds = if cfg!(miri) { 2 } else { 64 };
-        let mut seen = [0; 5];
+        let mut seen = [0; 4];
         for seed in 0..seeds {
             run_model(0x9E37_79B9_7F4A_7C15 ^ seed, steps, &mut seen);
         }
-        // Published, evicted, caches removed, replaced, stale publications.
+        // Published, evicted, caches removed, stale publications.
         assert!(cfg!(miri) || seen.iter().all(|n| *n > 0), "{seen:?}");
     }
 }

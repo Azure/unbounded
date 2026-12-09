@@ -4,8 +4,6 @@
 package racersdk
 
 import (
-	"bufio"
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -19,7 +17,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -72,9 +69,13 @@ func (r OriginRequest) Format(s fmt.State, _ rune) {
 // OriginConfig configures [ServeOrigin].
 type OriginConfig struct {
 	// Cache names the Racer cache. The origin listens on
-	// /run/racer/<Cache>/origin/socket. The directory must already exist and
-	// its ancestors must not be symlinks.
+	// /run/racer/<Cache>/origin/socket unless SocketPath is set. The directory
+	// must already exist and its ancestors must not be symlinks.
 	Cache string
+	// SocketPath optionally overrides the Unix socket path, for tests and
+	// embedders that place sockets elsewhere. Empty uses
+	// /run/racer/<Cache>/origin/socket.
+	SocketPath string
 	// CacheUID optionally binds the origin to one ClusterCache UID. Origin
 	// sockets are named by cache name, so a ClusterCache that is deleted and
 	// recreated under the same name reuses the path while an origin for the
@@ -86,22 +87,6 @@ type OriginConfig struct {
 	// a retryable error beyond it. Zero means 64. Metadata requests have a
 	// small separate limit.
 	MaxConcurrentRequests int
-	// RecoverStaleSocket lets ServeOrigin replace a socket left behind by an
-	// earlier ServeOrigin with this option that exited without cleanup, such
-	// as after a crash or SIGKILL. Enable it when a supervisor restarts the
-	// origin. The directory must be owned by this process's effective user
-	// and must not be writable by group or others. ServeOrigin keeps
-	// .racer-origin.lock and .racer-origin.socket in the directory to
-	// recognize its own sockets, and it never replaces a socket that is
-	// still accepting connections or that it did not create with this
-	// option. Turning the option on after a crash with it off therefore
-	// does not remove the old socket.
-	//
-	// Without it, an existing socket path is an error. ServeOrigin removes
-	// its socket only when it returns, so if the process exits without
-	// returning, later calls fail until the socket is removed by hand or by
-	// a startup step that knows no other origin is serving.
-	RecoverStaleSocket bool
 }
 
 type originLimits struct {
@@ -113,7 +98,6 @@ type originLimits struct {
 	writeTimeout      time.Duration
 	idleTimeout       time.Duration
 	socketMode        os.FileMode
-	recoverStale      bool
 	cacheUID          string
 }
 
@@ -139,7 +123,6 @@ func (c OriginConfig) limits() (originLimits, error) {
 		writeTimeout:      30 * time.Second,
 		idleTimeout:       30 * time.Second,
 		socketMode:        0o600,
-		recoverStale:      c.RecoverStaleSocket,
 		cacheUID:          c.CacheUID,
 	}
 	if c.MaxConcurrentRequests != 0 {
@@ -160,26 +143,32 @@ func (c OriginConfig) limits() (originLimits, error) {
 // ServeOrigin serves origin to Racer until ctx is canceled, then closes all
 // connections and bodies and returns ctx.Err(). It does not wait for
 // callbacks that ignore cancellation. On return it removes the socket it
-// created. A process that exits without returning leaves the socket behind;
-// see [OriginConfig.RecoverStaleSocket].
+// created. A process that exits without returning leaves the socket behind
+// for the next call to recover.
 //
 // ServeOrigin does not need root and does not create directories. The
-// socket directory /run/racer/<cache>/origin must already exist, be owned by
-// the effective user, and not be group or other writable. The Racer
-// dataplane creates it owned by UID/GID 65532 with mode 0700, so origins must
-// run as that user. ServeOrigin creates the socket there with mode 0600,
+// socket directory must already exist, be owned by the effective user, and
+// not be group or other writable. The Racer dataplane creates
+// /run/racer/<cache>/origin owned by UID/GID 65532 with mode 0700, so origins
+// must run as that user. ServeOrigin creates the socket there with mode 0600,
 // owned by its effective user. The privileged dataplane connects to it
 // through CAP_DAC_OVERRIDE.
+//
+// A socket left by an earlier process is replaced; a socket that still
+// accepts connections is an error. See [OriginConfig.SocketPath].
 func ServeOrigin(ctx context.Context, config OriginConfig, origin Origin) error {
 	name, err := cacheName(config.Cache)
 	if err != nil {
 		return err
 	}
 
-	return serveOrigin(ctx, config, origin, "/run/racer/"+name+"/origin/socket")
-}
+	path := config.SocketPath
+	if path == "" {
+		path = "/run/racer/" + name + "/origin/socket"
+	}
 
-type originConnKey struct{}
+	return serveOrigin(ctx, config, origin, path)
+}
 
 func serveOrigin(ctx context.Context, config OriginConfig, origin Origin, path string) error {
 	if ctx == nil || origin == nil {
@@ -200,12 +189,7 @@ func serveOriginLimits(ctx context.Context, limits originLimits, origin Origin, 
 		return err
 	}
 
-	listen := listenOrigin
-	if limits.recoverStale {
-		listen = listenOwnedOrigin
-	}
-
-	l, cleanup, err := listen(path, limits.socketMode)
+	l, cleanup, err := listenOrigin(path, limits.socketMode)
 	if err != nil {
 		return err
 	}
@@ -223,9 +207,6 @@ func serveOriginLimits(ctx context.Context, limits originLimits, origin Origin, 
 		MaxHeaderBytes:    wire.MaxHeadBytes,
 		ErrorLog:          log.New(io.Discard, "", 0),
 		BaseContext:       func(net.Listener) context.Context { return lifetime },
-		ConnContext: func(ctx context.Context, c net.Conn) context.Context {
-			return context.WithValue(ctx, originConnKey{}, c)
-		},
 	}
 	slots := make(chan struct{}, limits.maxRequests)
 	headSlots := make(chan struct{}, limits.maxHeadRequests)
@@ -307,19 +288,13 @@ func serveOperation(w http.ResponseWriter, r *http.Request, limits originLimits,
 		}
 	}()
 
-	conn, ok := r.Context().Value(originConnKey{}).(*originConn)
-	if !ok {
-		writeOriginError(w, http.StatusInternalServerError, 0)
+	request, err := wire.ParseOriginRequest(r)
+	if err != nil {
+		writeOriginError(w, originHeadStatus(err), 0)
 		return
 	}
 
-	head := conn.takeHead()
-	if head.err != nil {
-		writeOriginError(w, originHeadStatus(head.err), 0)
-		return
-	}
-
-	ctx, cancel := context.WithDeadline(r.Context(), head.at.Add(limits.requestTimeout))
+	ctx, cancel := context.WithDeadline(r.Context(), time.Now().Add(limits.requestTimeout))
 	defer cancel()
 
 	if ctx.Err() != nil {
@@ -334,7 +309,6 @@ func serveOperation(w http.ResponseWriter, r *http.Request, limits originLimits,
 		panic(http.ErrAbortHandler)
 	}
 
-	request := head.request
 	pinned := request.Pin != ""
 
 	// An origin left over from an earlier ClusterCache with the same name must
@@ -593,6 +567,7 @@ func writeOriginErrorResponse(w http.ResponseWriter, status int, size uint64) {
 	}
 
 	w.Header().Set("Content-Length", "0")
+	w.Header().Set("Connection", "close")
 
 	if status == http.StatusMethodNotAllowed {
 		w.Header().Set("Allow", "HEAD, GET")
@@ -625,26 +600,10 @@ func probeEOF(body io.Reader) error {
 	return io.ErrNoProgress
 }
 
-type originHead struct {
-	request wire.Request
-	err     error
-	at      time.Time
-}
-
 type originConn struct {
 	net.Conn
-	limits         originLimits
-	release        func()
-	once           sync.Once
-	reader         *bufio.Reader
-	head           []byte
-	first          bool
-	mu             sync.Mutex
-	pending        []originHead
-	failed         bool
-	raw            []byte
-	headerDeadline time.Time
-	interrupted    bool
+	release func()
+	once    sync.Once
 }
 
 // Close closes the socket and returns its admission slot exactly once.
@@ -655,176 +614,6 @@ func (c *originConn) Close() error {
 	return err
 }
 
-func (c *originConn) SetReadDeadline(deadline time.Time) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	c.interrupted = !deadline.IsZero() && deadline.Before(time.Now())
-
-	return c.Conn.SetReadDeadline(deadline)
-}
-
-func (c *originConn) setHeaderDeadline() error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	if c.interrupted {
-		return nil
-	}
-
-	return c.Conn.SetReadDeadline(c.headerDeadline)
-}
-
-func (c *originConn) readHead() ([]byte, error) {
-	for len(c.raw) < wire.MaxHeadBytes {
-		if !time.Now().Before(c.headerDeadline) {
-			return c.raw, os.ErrDeadlineExceeded
-		}
-
-		line, err := c.reader.ReadSlice('\n')
-		if len(line) > wire.MaxHeadBytes-len(c.raw) {
-			return c.raw, failure(wire.ErrorHeaderLimit, "wire head", nil)
-		}
-
-		c.raw = append(c.raw, line...)
-
-		if err == bufio.ErrBufferFull {
-			continue
-		}
-
-		if err != nil {
-			if err == io.EOF && len(c.raw) != 0 {
-				err = io.ErrUnexpectedEOF
-			}
-
-			return c.raw, err
-		}
-
-		if bytes.HasSuffix(c.raw, []byte("\r\n\r\n")) {
-			return c.raw, nil
-		}
-	}
-
-	return c.raw, failure(wire.ErrorHeaderLimit, "wire head", nil)
-}
-
-// Read passes only validated canonical requests to net/http. Unknown fields are
-// discarded after counting toward raw limits. Malformed requests become a private
-// error operation so the handler, rather than net/http's text error writer, sends
-// the empty response. All reads retain this same reader, including background
-// reads used by net/http to detect peer disconnects.
-func (c *originConn) Read(p []byte) (int, error) {
-	if len(p) == 0 {
-		return 0, nil
-	}
-
-	if len(c.head) == 0 {
-		if c.failed {
-			return 0, io.EOF
-		}
-
-		if c.reader == nil {
-			c.reader = bufio.NewReader(c.Conn)
-		}
-
-		first := !c.first
-		if first {
-			c.first = true
-
-			c.headerDeadline = time.Now().Add(c.limits.readHeaderTimeout)
-			if err := c.setHeaderDeadline(); err != nil {
-				return 0, err
-			}
-		}
-
-		if len(c.raw) == 0 {
-			if _, err := c.reader.Peek(1); err != nil {
-				return 0, err
-			}
-
-			if !first {
-				c.headerDeadline = time.Now().Add(c.limits.readHeaderTimeout)
-			}
-		}
-
-		if err := c.setHeaderDeadline(); err != nil {
-			return 0, err
-		}
-
-		raw, err := c.readHead()
-		at := time.Now()
-
-		if err != nil {
-			var timeout net.Error
-
-			c.mu.Lock()
-			interrupted := c.interrupted
-			c.mu.Unlock()
-
-			if errors.As(err, &timeout) && timeout.Timeout() && interrupted && at.Before(c.headerDeadline) {
-				return 0, timeout
-			}
-		}
-
-		c.raw = nil
-
-		var request wire.Request
-		if err == nil {
-			request, err = wire.ParseRequestHead(raw, true)
-		}
-
-		entry := originHead{request: request, err: err, at: at}
-		if err == nil {
-			c.head, err = wire.RequestHead(request)
-			if err != nil {
-				return 0, err
-			}
-
-			if wire.ConnectionClose(wire.HeadHeaders(raw)) {
-				c.head = append(c.head[:len(c.head)-2], []byte("Connection: close\r\n\r\n")...)
-			}
-		} else {
-			c.failed = true
-			c.head = []byte("HEAD / HTTP/1.1\r\nHost: racer\r\nConnection: close\r\n\r\n")
-		}
-
-		c.mu.Lock()
-		// net/http permits at most one background byte read, so only the current
-		// and next head can be resident, independent of peer pipelining volume.
-		c.pending = append(c.pending, entry)
-		c.mu.Unlock()
-	}
-
-	n := copy(p, c.head)
-
-	c.head = c.head[n:]
-	if len(c.head) == 0 {
-		c.head = nil
-	}
-
-	return n, nil
-}
-
-func (c *originConn) takeHead() originHead {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	h := c.pending[0]
-	c.pending[0] = originHead{}
-	c.pending = c.pending[1:]
-
-	return h
-}
-
-// Admission happens in Accept, so net/http never spawns an unbounded set of
-// connection goroutines waiting on the limit. Close releases each slot once.
-//
-// Keep-alive connections hold slots while idle. Racer keeps idle connections
-// per I/O worker, so idle sockets on some workers could otherwise fill every
-// slot while connections from other workers wait in the listen backlog until
-// an idle timeout closes one. Their requests stall for up to the idle timeout.
-// Instead, a connection waiting for a slot closes the longest idle one. Racer
-// retries a request that fails on a reused idle connection on a fresh one.
 type originListener struct {
 	net.Listener
 	ctx    context.Context
@@ -860,7 +649,7 @@ func (l *originListener) Accept() (net.Conn, error) {
 	for {
 		select {
 		case l.slots <- struct{}{}:
-			return &originConn{Conn: c, limits: l.limits, release: func() { <-l.slots }}, nil
+			return &originConn{Conn: c, release: func() { <-l.slots }}, nil
 		default:
 		}
 
@@ -870,7 +659,7 @@ func (l *originListener) Accept() (net.Conn, error) {
 
 		select {
 		case l.slots <- struct{}{}:
-			return &originConn{Conn: c, limits: l.limits, release: func() { <-l.slots }}, nil
+			return &originConn{Conn: c, release: func() { <-l.slots }}, nil
 		case <-l.ready:
 		case <-l.ctx.Done():
 			closeQuietly(c)
@@ -1064,12 +853,30 @@ func listenOrigin(path string, mode os.FileMode) (*net.UnixListener, func(), err
 		}
 	}
 
-	if _, err := os.Lstat(path); !os.IsNotExist(err) {
-		if err == nil {
-			err = os.ErrExist
+	// A live socket refuses replacement. A socket with no listener is stale
+	// and is removed; any other kind of directory entry is left alone.
+	info, err := os.Lstat(path)
+	switch {
+	case err == nil:
+		if info.Mode()&os.ModeSocket == 0 {
+			return nil, nil, ioFailure("socket exists", os.ErrExist)
 		}
 
-		return nil, nil, ioFailure("socket exists", err)
+		conn, dialErr := net.DialTimeout("unix", path, time.Second)
+		if dialErr == nil {
+			closeQuietly(conn)
+			return nil, nil, ioFailure("socket exists", os.ErrExist)
+		}
+
+		if !errors.Is(dialErr, unix.ECONNREFUSED) {
+			return nil, nil, ioFailure("socket probe", dialErr)
+		}
+
+		if err := os.Remove(path); err != nil {
+			return nil, nil, ioFailure("stale socket", err)
+		}
+	case !os.IsNotExist(err):
+		return nil, nil, ioFailure("socket", err)
 	}
 
 	l, err := bindOriginSocket(path, mode)
@@ -1079,7 +886,7 @@ func listenOrigin(path string, mode os.FileMode) (*net.UnixListener, func(), err
 
 	l.SetUnlinkOnClose(false)
 
-	info, err := os.Lstat(path)
+	info, err = os.Lstat(path)
 	if err != nil {
 		closeQuietly(l)
 		return nil, nil, ioFailure("socket identity", err)
@@ -1090,238 +897,6 @@ func listenOrigin(path string, mode os.FileMode) (*net.UnixListener, func(), err
 
 		current, err := os.Lstat(path)
 		if err == nil && current.Mode()&os.ModeSocket != 0 && os.SameFile(info, current) && info.ModTime().Equal(current.ModTime()) {
-			if err := os.Remove(path); err != nil {
-				return
-			}
-		}
-	}
-
-	return l, cleanup, nil
-}
-
-// Never unlink the lock file: waiters must always contend on the same inode.
-// A hard-linked socket witness pins identity across crashes and inode reuse.
-func listenOwnedOrigin(path string, mode os.FileMode) (*net.UnixListener, func(), error) {
-	if !filepath.IsAbs(path) || filepath.Clean(path) != path || len(path) > socketPathLimit {
-		return nil, nil, failure(wire.ErrorInvalidArgument, "socket path", nil)
-	}
-
-	dir, err := openOriginDirectory(filepath.Dir(path))
-	if err != nil {
-		return nil, nil, ioFailure("owned socket directory", err)
-	}
-
-	keepDir := false
-
-	defer func() {
-		if !keepDir {
-			closeQuietly(dir)
-		}
-	}()
-
-	base := fmt.Sprintf("/proc/self/fd/%d/", dir.Fd())
-
-	lock, err := lockOriginSocket(base + ".racer-origin.lock")
-	if err != nil {
-		return nil, nil, err
-	}
-
-	keep := false
-
-	defer func() {
-		if !keep {
-			closeQuietly(lock)
-		}
-	}()
-
-	socket := base + filepath.Base(path)
-
-	witness := base + ".racer-origin.socket"
-	if err := recoverOriginSocket(socket, witness); err != nil {
-		return nil, nil, ioFailure("recover origin socket", err)
-	}
-
-	l, cleanupWitness, err := listenOriginAtWitness(witness, mode)
-	if err != nil {
-		return nil, nil, err
-	}
-
-	identity, err := os.Lstat(witness)
-	if err != nil {
-		cleanupWitness()
-		return nil, nil, ioFailure("socket identity", err)
-	}
-
-	if err := os.Link(witness, socket); err != nil {
-		cleanupWitness()
-		return nil, nil, ioFailure("publish origin socket", err)
-	}
-
-	keep = true
-	keepDir = true
-
-	var once sync.Once
-
-	return l, func() {
-		once.Do(func() {
-			defer closeQuietly(lock)
-			defer closeQuietly(dir)
-
-			closeQuietly(l)
-
-			for _, name := range []string{filepath.Base(path), ".racer-origin.socket"} {
-				entry := base + name
-				if current, err := os.Lstat(entry); err == nil && os.SameFile(identity, current) {
-					if err := os.Remove(entry); err != nil {
-						// Keep the witness if canonical cleanup failed, for recovery.
-						return
-					}
-				}
-			}
-		})
-	}, nil
-}
-
-func lockOriginSocket(path string) (*os.File, error) {
-	lock, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0o600)
-	if err != nil {
-		return nil, ioFailure("socket lock", err)
-	}
-
-	keep := false
-
-	defer func() {
-		if !keep {
-			closeQuietly(lock)
-		}
-	}()
-
-	info, err := lock.Stat()
-	if err != nil || !safeOriginFile(info) {
-		return nil, ioFailure("unsafe socket lock", os.ErrPermission)
-	}
-
-	if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
-		return nil, ioFailure("socket owner active", err)
-	}
-
-	current, err := os.Lstat(path)
-	if err != nil || !os.SameFile(info, current) {
-		return nil, ioFailure("socket lock replaced", os.ErrPermission)
-	}
-
-	keep = true
-
-	return lock, nil
-}
-
-func safeOriginFile(info os.FileInfo) bool {
-	if info == nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o077 != 0 {
-		return false
-	}
-
-	stat, ok := info.Sys().(*syscall.Stat_t)
-
-	return ok && stat.Uid == uint32(os.Geteuid()) && stat.Nlink == 1
-}
-
-func openOriginDirectory(path string) (*os.File, error) {
-	dir, err := os.Open("/")
-	if err != nil {
-		return nil, err
-	}
-
-	for _, part := range strings.Split(strings.TrimPrefix(path, "/"), "/") {
-		fd, err := unix.Openat(int(dir.Fd()), part, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
-		closeQuietly(dir)
-
-		if err != nil {
-			return nil, err
-		}
-
-		dir = os.NewFile(uintptr(fd), part)
-	}
-
-	info, err := dir.Stat()
-	if err != nil {
-		closeQuietly(dir)
-		return nil, err
-	}
-
-	stat, ok := info.Sys().(*syscall.Stat_t)
-	if !ok || stat.Uid != uint32(os.Geteuid()) || info.Mode().Perm()&0o022 != 0 {
-		closeQuietly(dir)
-		return nil, os.ErrPermission
-	}
-
-	return dir, nil
-}
-
-func recoverOriginSocket(socket, witness string) error {
-	owned, err := os.Lstat(witness)
-	if os.IsNotExist(err) {
-		if _, err := os.Lstat(socket); !os.IsNotExist(err) {
-			return os.ErrExist
-		}
-
-		return nil
-	}
-
-	if err != nil {
-		return err
-	}
-
-	if owned.Mode()&os.ModeSocket == 0 {
-		return os.ErrPermission
-	}
-
-	current, err := os.Lstat(socket)
-	if err == nil && !os.SameFile(owned, current) {
-		return os.ErrExist
-	}
-
-	if err != nil && !os.IsNotExist(err) {
-		return err
-	}
-	// A listener without our lock (for example an inherited descriptor) is live.
-	conn, probeErr := net.DialTimeout("unix", witness, time.Second)
-	if probeErr == nil {
-		closeQuietly(conn)
-		return os.ErrExist
-	}
-
-	if !errors.Is(probeErr, unix.ECONNREFUSED) {
-		return probeErr
-	}
-
-	if err == nil {
-		if err := os.Remove(socket); err != nil {
-			return err
-		}
-	}
-
-	return os.Remove(witness)
-}
-
-func listenOriginAtWitness(path string, mode os.FileMode) (*net.UnixListener, func(), error) {
-	// The caller pinned and validated the directory; /proc/self/fd is intentional.
-	l, err := bindOriginSocket(path, mode)
-	if err != nil {
-		return nil, nil, ioFailure("socket bind", err)
-	}
-
-	l.SetUnlinkOnClose(false)
-
-	identity, err := os.Lstat(path)
-	if err != nil {
-		closeQuietly(l)
-		return nil, nil, ioFailure("witness identity", err)
-	}
-
-	cleanup := func() {
-		closeQuietly(l)
-
-		if current, err := os.Lstat(path); err == nil && os.SameFile(identity, current) {
 			if err := os.Remove(path); err != nil {
 				return
 			}

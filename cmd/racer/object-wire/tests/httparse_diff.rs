@@ -5,7 +5,7 @@
 //! stricter. Those differences are listed in [`Strict`] and are only allowed in
 //! the codec-rejects direction: the codec never accepts what `httparse` rejects.
 
-use racer_wire::http::{Codec, StartLine, trim_ows};
+use racer_object_wire::http::{Codec, StartLine, trim_ows};
 
 /// Deterministic xorshift64* generator; no external dependency.
 struct Rng(u64);

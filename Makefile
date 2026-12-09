@@ -639,6 +639,10 @@ racer-go-test: ## Lint and race-test the Go Racer API and workload packages
 racer-rust-test: ## Test the Rust Racer workspace, including the embedded cluster control plane
 	timeout --signal=TERM --kill-after=10s 1500s cargo test --locked --manifest-path cmd/racer/Cargo.toml --workspace
 
+.PHONY: racer-sdk-conformance
+racer-sdk-conformance: ## Run the Go SDK against the Rust client protocol and HTTP code (needs Go)
+	RACER_SDK_ROOT="$(CURDIR)" timeout --signal=TERM --kill-after=10s 900s cargo test --locked --manifest-path cmd/racer/Cargo.toml -p racer --test client_origin_conformance sdk:: -- --ignored
+
 racer-test: racer-go-test racer-rust-test ## Check Racer
 
 RACER_RUST_TOOLCHAIN ?= 1.96.0

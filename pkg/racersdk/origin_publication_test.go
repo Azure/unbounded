@@ -19,66 +19,58 @@ import (
 )
 
 func TestOriginSocketPublicationMode(t *testing.T) {
-	for name, listen := range map[string]func(string, os.FileMode) (*net.UnixListener, func(), error){
-		"default": listenOrigin,
-		"owned":   listenOwnedOrigin,
-		"witness": listenOriginAtWitness,
-	} {
-		t.Run(name, func(t *testing.T) {
-			dir := ownedSocketTestDir(t)
-			require.NoError(t, os.Chmod(dir, 0o755))
+	dir := ownedSocketTestDir(t)
+	require.NoError(t, os.Chmod(dir, 0o755))
 
-			fd, err := unix.InotifyInit1(unix.IN_CLOEXEC | unix.IN_NONBLOCK)
-			require.NoError(t, err)
+	fd, err := unix.InotifyInit1(unix.IN_CLOEXEC | unix.IN_NONBLOCK)
+	require.NoError(t, err)
 
-			defer unix.Close(fd)
+	defer unix.Close(fd)
 
-			_, err = unix.InotifyAddWatch(fd, dir, unix.IN_CREATE|unix.IN_ATTRIB)
-			require.NoError(t, err)
+	_, err = unix.InotifyAddWatch(fd, dir, unix.IN_CREATE|unix.IN_ATTRIB)
+	require.NoError(t, err)
 
-			path := filepath.Join(dir, "socket")
-			_, cleanup, err := listen(path, 0o600)
-			require.NoError(t, err)
+	path := filepath.Join(dir, "socket")
+	_, cleanup, err := listenOrigin(path, 0o600)
+	require.NoError(t, err)
 
-			defer cleanup()
+	defer cleanup()
 
-			info, err := os.Lstat(path)
-			require.NoError(t, err)
-			require.Equal(t, os.FileMode(0o600), info.Mode().Perm())
+	info, err := os.Lstat(path)
+	require.NoError(t, err)
+	require.Equal(t, os.FileMode(0o600), info.Mode().Perm())
 
-			// ServeOrigin documents that the socket belongs to its effective user.
-			stat, ok := info.Sys().(*syscall.Stat_t)
-			require.True(t, ok)
-			require.Equal(t, uint32(os.Geteuid()), stat.Uid)
+	// ServeOrigin documents that the socket belongs to its effective user.
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	require.True(t, ok)
+	require.Equal(t, uint32(os.Geteuid()), stat.Uid)
 
-			conn, err := net.DialTimeout("unix", path, time.Second)
-			require.NoError(t, err)
-			closeQuietly(conn)
+	conn, err := net.DialTimeout("unix", path, time.Second)
+	require.NoError(t, err)
+	closeQuietly(conn)
 
-			// Directory events retain ordering even if the entire bind completed
-			// before this read. A chmod on either public name exposes the window.
-			buffer := make([]byte, 8192)
-			n, err := unix.Read(fd, buffer)
-			require.NoError(t, err)
+	// Directory events retain ordering even if the entire bind completed
+	// before this read. A chmod on the public name exposes the window.
+	buffer := make([]byte, 8192)
+	n, err := unix.Read(fd, buffer)
+	require.NoError(t, err)
 
-			created := false
+	created := false
 
-			for offset := 0; offset < n; {
-				mask := binary.NativeEndian.Uint32(buffer[offset+4:])
-				length := int(binary.NativeEndian.Uint32(buffer[offset+12:]))
+	for offset := 0; offset < n; {
+		mask := binary.NativeEndian.Uint32(buffer[offset+4:])
+		length := int(binary.NativeEndian.Uint32(buffer[offset+12:]))
 
-				entry := strings.TrimRight(string(buffer[offset+unix.SizeofInotifyEvent:offset+unix.SizeofInotifyEvent+length]), "\x00")
-				if entry == "socket" || entry == ".racer-origin.socket" {
-					require.Zero(t, mask&unix.IN_ATTRIB, "public socket mode changed after publication: %s", entry)
-					created = created || entry == "socket" && mask&unix.IN_CREATE != 0
-				}
+		entry := strings.TrimRight(string(buffer[offset+unix.SizeofInotifyEvent:offset+unix.SizeofInotifyEvent+length]), "\x00")
+		if entry == "socket" {
+			require.Zero(t, mask&unix.IN_ATTRIB, "public socket mode changed after publication: %s", entry)
+			created = created || mask&unix.IN_CREATE != 0
+		}
 
-				offset += unix.SizeofInotifyEvent + length
-			}
-
-			require.True(t, created, "socket creation event missing")
-		})
+		offset += unix.SizeofInotifyEvent + length
 	}
+
+	require.True(t, created, "socket creation event missing")
 }
 
 func TestOriginSocketPublicationDoesNotOverwrite(t *testing.T) {

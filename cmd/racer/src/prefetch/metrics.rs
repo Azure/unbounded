@@ -77,14 +77,13 @@ impl Outcome {
 
 /// Sample lines [`PrefetchMetrics::write`] emits.
 pub const SAMPLE_LINES: usize =
-    COUNTERS.len() * 3 + 3 + 2 * 3 + 3 * 4 + 3 * (WAIT_BUCKETS_MS.len() + 3);
+    COUNTERS.len() * 3 + 2 * 3 + 3 * 4 + 3 * (WAIT_BUCKETS_MS.len() + 3);
 
 /// Upper bounds of `racer_prefetch_demand_wait_seconds`, in milliseconds.
 const WAIT_BUCKETS_MS: [u64; 10] = [1, 5, 10, 50, 100, 500, 1000, 5000, 10000, 60000];
 
 const COUNTER_SLOTS: usize = COUNTERS.len() * 3;
-const THROTTLE_SLOT: usize = COUNTER_SLOTS;
-const FINISHED_SLOT: usize = THROTTLE_SLOT + 3;
+const FINISHED_SLOT: usize = COUNTER_SLOTS;
 const HISTOGRAM_SLOT: usize = FINISHED_SLOT + 3 * Outcome::ALL.len();
 /// Per priority: every bucket, then count, then the sum in microseconds.
 const HISTOGRAM_STRIDE: usize = WAIT_BUCKETS_MS.len() + 2;
@@ -115,8 +114,6 @@ impl crate::telemetry::primitives::Metric for Slot {
         let index = self.index();
         if index < COUNTER_SLOTS {
             COUNTERS[index / 3].1
-        } else if index < FINISHED_SLOT {
-            "racer_prefetch_throttle_seconds_total"
         } else if index < HISTOGRAM_SLOT {
             "racer_prefetch_tickets_finished_total"
         } else {
@@ -198,13 +195,6 @@ impl PrefetchMetrics {
         self.0.count(counter_slot(counter, priority))
     }
 
-    pub fn throttled(&self, priority: Priority, wait: Duration) {
-        self.0.add(
-            slot(THROTTLE_SLOT + priority.index()),
-            wait.as_micros().min(u128::from(u64::MAX)) as u64,
-        );
-    }
-
     pub fn finished(&self, priority: Priority, outcome: Outcome) {
         self.0.add(finished_slot(priority, outcome), 1);
     }
@@ -251,6 +241,19 @@ impl PrefetchMetrics {
 
     /// Prometheus text exposition.
     pub fn write(&self, out: &mut impl Write) -> std::fmt::Result {
+        out.write_str(&crate::telemetry::prometheus::render_text(
+            &self.raw_string(),
+        ))
+    }
+
+    fn raw_string(&self) -> String {
+        let mut out = String::new();
+        self.write_raw(&mut out).unwrap();
+        out
+    }
+
+    /// Fixed-schema snapshot consumed by the `prometheus-client` collector.
+    pub(crate) fn write_raw(&self, out: &mut impl Write) -> std::fmt::Result {
         for (index, (_, name)) in COUNTERS.iter().enumerate() {
             writeln!(out, "# TYPE {name} counter")?;
             for priority in Priority::ALL {
@@ -261,18 +264,6 @@ impl PrefetchMetrics {
                     self.0.count(slot(index * 3 + priority.index()))
                 )?;
             }
-        }
-        let name = "racer_prefetch_throttle_seconds_total";
-        writeln!(out, "# TYPE {name} counter")?;
-        for priority in Priority::ALL {
-            let micros = self.0.count(slot(THROTTLE_SLOT + priority.index()));
-            writeln!(
-                out,
-                "{name}{{priority=\"{}\"}} {}.{:06}",
-                priority.as_str(),
-                micros / 1_000_000,
-                micros % 1_000_000
-            )?;
         }
         for (name, value) in [
             (
@@ -359,10 +350,6 @@ mod tests {
             Slot(SLOTS as u8 - 1).name(),
             "racer_prefetch_demand_wait_seconds"
         );
-        assert_eq!(
-            Slot(THROTTLE_SLOT as u8).name(),
-            "racer_prefetch_throttle_seconds_total"
-        );
     }
 
     #[test]
@@ -404,7 +391,6 @@ mod tests {
         let metrics = &shards[0];
         metrics.add(Counter::Retries, Priority::Low, u64::MAX);
         shards[1].add(Counter::Retries, Priority::Low, 7);
-        metrics.throttled(Priority::Normal, Duration::from_millis(1500));
         metrics.finished(Priority::High, Outcome::Partial);
         metrics.demand_wait(Priority::High, Duration::from_millis(7));
         metrics.set_gauges([1, 2, 3], [4, 5, 6]);
@@ -414,19 +400,19 @@ mod tests {
             "racer_prefetch_retries_total{{priority=\"low\"}} {}\n",
             6
         )));
-        assert!(
-            out.contains("racer_prefetch_throttle_seconds_total{priority=\"normal\"} 1.500000\n")
-        );
         assert!(out.contains(
             "racer_prefetch_tickets_finished_total{priority=\"high\",outcome=\"partial\"} 1\n"
         ));
         assert!(out.contains("racer_prefetch_queued_bytes{priority=\"low\"} 3\n"));
         assert!(out.contains("racer_prefetch_tickets{priority=\"normal\"} 5\n"));
+        assert!(
+            out.contains(
+                "racer_prefetch_demand_wait_seconds_bucket{le=\"0.005\",priority=\"high\"} 0\n"
+            ),
+            "{out}"
+        );
         assert!(out.contains(
-            "racer_prefetch_demand_wait_seconds_bucket{priority=\"high\",le=\"0.005\"} 0\n"
-        ));
-        assert!(out.contains(
-            "racer_prefetch_demand_wait_seconds_bucket{priority=\"high\",le=\"0.010\"} 1\n"
+            "racer_prefetch_demand_wait_seconds_bucket{le=\"0.01\",priority=\"high\"} 1\n"
         ));
         assert!(out.contains("racer_prefetch_demand_wait_seconds_count{priority=\"high\"} 1\n"));
         assert_eq!(

@@ -53,6 +53,21 @@ func validateOwner(obj client.Object) error {
 	return nil
 }
 
+// validateAdoptable is the ownership check for objects the operator may adopt.
+func validateAdoptable(obj client.Object) error {
+	return validateOwner(obj)
+}
+
+// adoptable reports whether obj may be treated as operator owned.
+func adoptable(obj client.Object) (bool, error) {
+	err := validateAdoptable(obj)
+	if errors.Is(err, errNotOwned) {
+		return false, nil
+	}
+
+	return err == nil, err
+}
+
 // ownedOperation creates the object when absent, which wins ownership
 // atomically, or applies it pinned to the UID of the owned live object so a
 // replacement is rejected rather than adopted.
@@ -70,7 +85,7 @@ func ownedOperation(ctx context.Context, env *component.Env, op component.Operat
 		return op, err
 	}
 
-	if err := validateAdoptable(ctx, env, current); err != nil {
+	if err := validateAdoptable(current); err != nil {
 		return op, err
 	}
 

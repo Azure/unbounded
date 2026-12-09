@@ -364,34 +364,6 @@ pub struct PageCrypto {
     buffers: BufferPool,
 }
 impl PageCrypto {
-    pub(crate) async fn sample_send(
-        &self,
-        ciphertext: CiphertextPage,
-        scope: &RequestScope,
-        sample: crate::telemetry::Work,
-    ) {
-        let envelope = ciphertext.envelope();
-        let key = match self.keys.lease(
-            Some(&envelope.page.version.object.cache),
-            envelope.key_id,
-            KeyPurpose::Page,
-        ) {
-            Ok(key) => key,
-            Err(error) => {
-                sample.finish(Some(error.into()));
-                return;
-            }
-        };
-        let _ = self
-            .client
-            .execute_sample(
-                CryptoInput::VerifyTag { ciphertext },
-                key,
-                scope,
-                Some(sample),
-            )
-            .await;
-    }
     /// Verify ciphertext integrity with its AEAD tag, without decrypting, on
     /// the bounded crypto worker queue. Produces no plaintext.
     pub fn verify_tag<'a>(
@@ -430,12 +402,6 @@ impl PageCrypto {
             buffers,
         }
     }
-    /// Derive the AES-256-GCM key and nonce that XAES-256-GCM uses for this
-    /// page, so a host-read sink can authenticate and decrypt it on the CPU.
-    /// Checks the cache, key ID and purpose exactly as [`Self::decrypt`] does.
-    /// The derived key is valid
-    /// for this one page nonce and is wiped on drop. Three AES blocks, so it
-    /// runs on the I/O thread rather than queueing on the crypto worker.
     pub(crate) fn derive_page_key(
         &self,
         envelope: &PageEnvelope,
@@ -873,17 +839,6 @@ impl PageCryptoEngine {
             &mut permit,
             ctx,
         );
-        if let Some(sample) = &mut permit.send_sample
-            && let CryptoInput::VerifyTag { ciphertext } = &input
-            && let Ok(aad) = page_aad(ciphertext.envelope())
-        {
-            sample.facts = Some(capture_aead_failure(
-                ciphertext,
-                &aad,
-                scope.request,
-                crate::telemetry::unix_millis(ctx.clock.wall_now()),
-            ));
-        }
         let outcome = match prepared {
             Err(error) => {
                 if permit.measurement.decrypt {
@@ -1599,8 +1554,6 @@ pub enum CryptoOutput {
 /// fn duplicate(permit: CryptoPermit) { let _second = permit.clone(); }
 /// ```
 pub struct CryptoPermit {
-    pub(crate) send_sample: Option<crate::telemetry::Work>,
-
     measurement: Measurement,
 
     pub(crate) aead_failure: Option<crate::telemetry::AeadFailure>,
@@ -1652,13 +1605,9 @@ fn elapsed_ns(now: std::time::Instant, start: std::time::Instant) -> u64 {
         .min(u128::from(u64::MAX)) as u64
 }
 impl CryptoPermit {
-    /// Retain queue admission with fresh measurements and optional send sampling.
-    fn new(
-        reservation: offload::Permit<CryptoId>,
-        send_sample: Option<crate::telemetry::Work>,
-    ) -> Self {
+    /// Retain queue admission with fresh measurements.
+    fn new(reservation: offload::Permit<CryptoId>) -> Self {
         Self {
-            send_sample,
             measurement: Measurement::default(),
             aead_failure: None,
             reservation,
@@ -1902,11 +1851,9 @@ impl IoCryptoPort {
     /// Atomically reserve both directions. Saturation parks with a wakeup rather
     /// than holding a job-only slot. Reject wrong-worker/stale IDs.
     pub fn poll_reserve(&self, cx: &mut Context<'_>, id: CryptoId) -> Poll<Result<CryptoPermit>> {
-        self.queue.poll_reserve(cx, id).map(|result| {
-            result
-                .map(|reservation| CryptoPermit::new(reservation, None))
-                .map_err(Into::into)
-        })
+        self.queue
+            .poll_reserve(cx, id)
+            .map(|result| result.map(CryptoPermit::new).map_err(Into::into))
     }
     /// Rejected submission returns all ownership; accepted jobs outlive waiters.
     #[allow(clippy::result_large_err)] // Return the owned job without allocating on rejection.
@@ -1977,7 +1924,7 @@ impl CryptoClient {
         scope: &RequestScope,
     ) -> Result<Box<crate::client::direct::DecryptInto>> {
         match self
-            .execute_inner(CryptoInput::DecryptInto(job), None, scope, None)
+            .execute_inner(CryptoInput::DecryptInto(job), None, scope)
             .await?
         {
             CryptoOutput::DecryptedInto(job) => Ok(job),
@@ -2008,23 +1955,13 @@ impl CryptoClient {
         key: KeyLease,
         scope: &'a RequestScope,
     ) -> Operation<'a, CryptoOutput> {
-        self.execute_sample(input, key, scope, None)
-    }
-    pub(crate) fn execute_sample<'a>(
-        &'a self,
-        input: CryptoInput,
-        key: KeyLease,
-        scope: &'a RequestScope,
-        sample: Option<crate::telemetry::Work>,
-    ) -> Operation<'a, CryptoOutput> {
-        self.execute_inner(input, Some(key), scope, sample)
+        self.execute_inner(input, Some(key), scope)
     }
     fn execute_inner<'a>(
         &'a self,
         input: CryptoInput,
         key: Option<KeyLease>,
         scope: &'a RequestScope,
-        sample: Option<crate::telemetry::Work>,
     ) -> Operation<'a, CryptoOutput> {
         Box::pin(async move {
             let completion = self
@@ -2039,10 +1976,7 @@ impl CryptoClient {
                         sequence,
                     },
                     |reservation| {
-                        if let Some(sample) = &sample {
-                            sample.identify(reservation.id());
-                        }
-                        let mut permit = CryptoPermit::new(reservation, sample);
+                        let mut permit = CryptoPermit::new(reservation);
                         if let Some(key) = key {
                             permit.job(input, key, scope.clone())
                         } else if let CryptoInput::DecryptInto(job) = &input {
@@ -2110,13 +2044,6 @@ impl CryptoClient {
         }
         drop(observer);
         let id = completion.id();
-        if let Some(sample) = &completion.permit.send_sample {
-            sample.finish(match &completion.outcome {
-                CryptoOutcome::Failed { error, .. } => Some(*error),
-                _ => None,
-            });
-            // Permit retains the owner through reap and completion consumption.
-        }
         if let Some(failure) = completion.permit.aead_failure {
             self.observer.borrow().record_aead(id, failure);
         }
@@ -2163,7 +2090,6 @@ mod tests {
         let Poll::Ready(Ok(mut permit)) = port.poll_reserve(&mut cx, id) else {
             panic!("initial permit must be available");
         };
-        assert!(permit.send_sample.is_none());
         assert!(permit.aead_failure.is_none());
         assert_eq!(permit.measurement.execution_ns, None);
         permit.dequeued(env.ctx.now());
@@ -3233,247 +3159,6 @@ mod tests {
                         _ => inner.envelope.key_id = KeyId([99; 16]),
                     }
                     assert_eq!(verify(&page), Err(expected), "{case}");
-                }
-            }
-
-            #[test]
-            fn send_tag_verifies_body_and_holds_owner_through_abandoned_reap() {
-                use crate::security::PageCryptoEngine;
-                use crate::telemetry::Pair;
-                use crate::telemetry::Samples;
-                let env = racer_io::Env::host();
-                let admission = std::rc::Rc::new(flow_control::Quotas::new(
-                    crate::admission::AdmissionPolicy::new(
-                        crate::test_support::cluster::config(false).limits,
-                    ),
-                ));
-                let keys = keyring(&env);
-                let cache =
-                    racer_wire::control::CacheId("00000000-0000-4000-8000-000000000003".into());
-                let lease = || {
-                    keys.active(&cache, racer_crypto::identity::KeyPurpose::Page)
-                        .unwrap()
-                };
-                let scope = RequestScope::host(
-                    crate::model::RequestId([7; 16]),
-                    racer_io::Clock::host().now() + Duration::from_secs(10),
-                )
-                .unwrap();
-                let mut cx = Context::from_waker(futures::task::noop_waker_ref());
-                let (setup, _engine) = pair(WorkerId(0), 0, NonZeroUsize::new(1).unwrap());
-                let Poll::Ready(Ok(permit)) = setup.poll_reserve(
-                    &mut cx,
-                    CryptoId {
-                        worker: WorkerId(0),
-                        generation: 0,
-                        sequence: 1,
-                    },
-                ) else {
-                    panic!("permit")
-                };
-                let completion = PageCryptoEngine::process(
-                    permit.job(input(&admission), lease(), scope.clone()),
-                    &racer_io::WorkerCtx::host(),
-                );
-                let CryptoOutcome::Completed(CryptoOutput::Encrypted(plain, ciphertext)) =
-                    completion.outcome
-                else {
-                    panic!("encrypted")
-                };
-                drop(plain);
-                let stored = &ciphertext.bytes()[ciphertext.bytes().len() - TAG_LEN..];
-                let expected: String = stored.iter().map(|b| format!("{b:02x}")).collect();
-                let retained = ciphertext.clone();
-                let samples = Samples::default();
-                let filter = Pair::parse(
-                    "8816d91d-e896-49bf-ba8a-da97ede93818,11111111-1111-4111-8111-111111111111",
-                )
-                .unwrap();
-                let (ticket, sample) = samples
-                    .begin(
-                        &filter,
-                        &filter.sender,
-                        &filter.receiver,
-                        env.ctx.clock.clone().now(),
-                    )
-                    .unwrap();
-                ticket.finish(true);
-                drop(ticket);
-                let (io, mut engine) = pair(WorkerId(0), 1, NonZeroUsize::new(1).unwrap());
-                let client = CryptoClient::new(io);
-                let mut future = client.execute_sample(
-                    CryptoInput::VerifyTag { ciphertext },
-                    lease(),
-                    &scope,
-                    Some(sample),
-                );
-                assert!(future.as_mut().poll(&mut cx).is_pending());
-                drop(future);
-                let Poll::Ready(Ok(Some(job))) = engine.poll_job(&mut cx) else {
-                    panic!("job")
-                };
-                let completion = PageCryptoEngine::process(job, &racer_io::WorkerCtx::host());
-                // The abandoned job's ciphertext owner lives until completion is reaped.
-                assert_eq!(Arc::strong_count(&retained.inner), 2);
-                assert!(engine.complete(completion).is_ok());
-                let mut text = String::new();
-                samples.write(&mut text).unwrap();
-                assert!(text.contains("busy=1"));
-                assert!(text.contains("status=pending"));
-                client.poll_budgeted(1).unwrap();
-                client.poll_budgeted(1).unwrap();
-                text.clear();
-                samples.write(&mut text).unwrap();
-                assert!(text.contains("busy=0"));
-                assert!(text.contains("send=completed status=verified"));
-                assert!(text.contains(&format!(" tag={expected}")));
-                assert_eq!(text.lines().count(), 2);
-                assert_eq!(client.outstanding(), 0);
-            }
-
-            #[test]
-            fn send_tag_mismatch_cancel_missing_key_and_capacity_are_diagnostic_only() {
-                use crate::security::PageCrypto;
-                use crate::security::PageCryptoEngine;
-                use crate::telemetry::Pair;
-                use crate::telemetry::Samples;
-                let env = racer_io::Env::host();
-                let admission = std::rc::Rc::new(flow_control::Quotas::new(
-                    crate::admission::AdmissionPolicy::new(
-                        crate::test_support::cluster::config(false).limits,
-                    ),
-                ));
-                let keys = std::rc::Rc::new(keyring(&env));
-                let filter = Pair::parse(
-                    "8816d91d-e896-49bf-ba8a-da97ede93818,11111111-1111-4111-8111-111111111111",
-                )
-                .unwrap();
-                for mode in ["mismatch", "cancel", "missing", "capacity"] {
-                    let mut page = crate::memory::tests::bundle_for(
-                        &admission,
-                        crate::model::VersionMetadata {
-                            content_type: None,
-                            version: crate::model::ObjectVersion {
-                                object: crate::model::ObjectId {
-                                    cache: racer_wire::control::CacheId(
-                                        "00000000-0000-4000-8000-000000000003".into(),
-                                    ),
-                                    key: crate::model::CacheKey([3; 32]),
-                                },
-                                etag: crate::model::StrongEtag::test_value("send-tag"),
-                            },
-                            length: 3,
-                        },
-                    )
-                    .ciphertext;
-                    let inner = Arc::get_mut(&mut page.inner).unwrap();
-                    inner.envelope.page.version.object.cache =
-                        racer_wire::control::CacheId("00000000-0000-4000-8000-000000000003".into());
-                    if mode == "mismatch" {
-                        // Flip a body byte so the stored tag no longer matches.
-                        inner.fixture_bytes_mut()[0] ^= 1;
-                    }
-                    if mode == "missing" {
-                        // The fixture keyring installs [1;16], also the bundle's default.
-                        inner.envelope.key_id = racer_wire::control::KeyId([99; 16]);
-                    }
-                    let cache = page.envelope().page.version.object.cache.clone();
-                    let lease = keys
-                        .active(&cache, racer_crypto::identity::KeyPurpose::Page)
-                        .unwrap();
-                    let scope = RequestScope::host(
-                        crate::model::RequestId([7; 16]),
-                        racer_io::Clock::host().now() + Duration::from_secs(10),
-                    )
-                    .unwrap();
-                    let (io, mut engine) = pair(WorkerId(0), 1, NonZeroUsize::new(1).unwrap());
-                    let client = std::rc::Rc::new(CryptoClient::new(io));
-                    let samples = Samples::default();
-                    let (ticket, sample) = samples
-                        .begin(
-                            &filter,
-                            &filter.sender,
-                            &filter.receiver,
-                            env.ctx.clock.clone().now(),
-                        )
-                        .unwrap();
-                    ticket.finish(true);
-                    let mut cx = Context::from_waker(futures::task::noop_waker_ref());
-                    if mode == "missing" {
-                        let crypto = PageCrypto::new(
-                            keys.clone(),
-                            client.clone(),
-                            crate::memory::fixture_buffer_pool(),
-                        );
-                        let mut future = Box::pin(crypto.sample_send(page, &scope, sample));
-                        assert!(
-                            future.as_mut().poll(&mut cx).is_ready(),
-                            "missing-key work must not enqueue"
-                        );
-                    } else {
-                        let held = if mode == "capacity" {
-                            let Poll::Ready(Ok(permit)) = client.port.poll_reserve(
-                                &mut cx,
-                                CryptoId {
-                                    worker: WorkerId(0),
-                                    generation: 1,
-                                    sequence: 0,
-                                },
-                            ) else {
-                                panic!("permit")
-                            };
-                            Some(permit)
-                        } else {
-                            None
-                        };
-                        let mut future = client.execute_sample(
-                            CryptoInput::VerifyTag { ciphertext: page },
-                            lease,
-                            &scope,
-                            Some(sample),
-                        );
-                        assert!(future.as_mut().poll(&mut cx).is_pending());
-                        if mode == "capacity" {
-                            scope.cancel().unwrap();
-                            assert!(matches!(
-                                future.as_mut().poll(&mut cx),
-                                Poll::Ready(Err(Error::Canceled))
-                            ));
-                            drop(future);
-                            drop(held);
-                        } else {
-                            if mode == "cancel" {
-                                scope.cancel().unwrap();
-                            }
-                            let Poll::Ready(Ok(Some(job))) = engine.poll_job(&mut cx) else {
-                                panic!("job")
-                            };
-                            let completion =
-                                PageCryptoEngine::process(job, &racer_io::WorkerCtx::host());
-                            assert!(engine.complete(completion).is_ok());
-                            client.poll_budgeted(1).unwrap();
-                            assert!(future.as_mut().poll(&mut cx).is_ready());
-                            drop(future);
-                        }
-                    }
-                    let mut text = String::new();
-                    samples.write(&mut text).unwrap();
-                    assert!(text.contains("busy=0"), "{mode}: {text}");
-                    assert!(text.contains("send=completed"));
-                    assert!(
-                        text.contains(if mode == "mismatch" {
-                            "status=mismatch"
-                        } else {
-                            "status=unavailable"
-                        }),
-                        "{mode}: {text}"
-                    );
-                    if mode == "mismatch" {
-                        assert!(text.contains(" tag="));
-                    }
-                    if mode == "missing" {
-                        assert!(text.contains("MissingKey"));
-                    }
                 }
             }
 

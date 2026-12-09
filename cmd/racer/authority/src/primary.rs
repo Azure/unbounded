@@ -634,7 +634,6 @@ async fn reconcile(t: &Rc<Term_>) -> Result<(), StateError> {
                             pod_uid: &shared.config.pod_uid,
                             seats: shared.config.seats,
                             peer_port: shared.config.peer_port,
-                            page_size: shared.config.page_size,
                             policy: &policy,
                             inventory: &inventory,
                             synced: ready,
@@ -650,15 +649,6 @@ async fn reconcile(t: &Rc<Term_>) -> Result<(), StateError> {
                     )?
                 };
                 log_rejected_caches(&plan.rejected_caches);
-                if plan.page_size != shared.config.page_size
-                    && !PAGE_SIZE_WARNED.swap(true, std::sync::atomic::Ordering::Relaxed)
-                {
-                    eprintln!(
-                        "racer: RACER_PAGE_BYTES={} ignored; the cluster publishes its established page size {}",
-                        shared.config.page_size.get(),
-                        plan.page_size.get()
-                    );
-                }
                 let PassPlan {
                     next,
                     image,
@@ -780,9 +770,6 @@ pub(crate) fn seat_ready(ready: Option<&str>, current: Option<u64>, previous: Op
     };
     seat <= current && seat >= previous.unwrap_or(current).min(current)
 }
-
-/// Set once the page size mismatch warning was logged.
-static PAGE_SIZE_WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 #[cfg(test)]
 mod tests {
