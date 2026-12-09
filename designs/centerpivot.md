@@ -689,7 +689,8 @@ whether the first version needs it.
       machines.
 
    Rolling also checks that a held MachineOperation doesn't keep a node from
-   updating, and an unfinished one does.
+   updating, and an unfinished one uses a slot, so with `maxUnavailable` 1 no
+   node updates until it's finished.
 
    Each also checks Nebraska: the service's check and the agent's are one
    instance per node, and a grant the service ends shows as a failure, not a

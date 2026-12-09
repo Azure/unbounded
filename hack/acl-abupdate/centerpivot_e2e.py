@@ -425,6 +425,21 @@ def phase_counts(text: str, site: str) -> dict[tuple[str, str], float]:
     return counts
 
 
+def blocked_reasons(text: str, site: str) -> set[str]:
+    """Why centerpivot_updates_blocked says the Site's updates aren't starting, from Prometheus's
+    text format."""
+    reasons: set[str] = set()
+    prefix = "centerpivot_updates_blocked{"
+    for line in text.splitlines():
+        if not line.startswith(prefix):
+            continue
+        labels_text, _, value = line[len(prefix):].rpartition("} ")
+        labels = dict(re.findall(r'(\w+)="([^"]*)"', labels_text))
+        if labels.get("site") == site and float(value) > 0:
+            reasons.add(labels.get("reason", ""))
+    return reasons
+
+
 def updated(view: dict[str, Any], target: str) -> bool:
     """Whether the node finished an update to target. Its reason doesn't say so for long: the next
     check, a check interval later, writes its own."""
@@ -729,17 +744,23 @@ class E2E:
             raise StepError(f"Node {vm.name} didn't register again")
         self.cluster.reset_to(vm.name, self.record["nodes"][vm.name], PREFIX)
 
-    def phase_counts(self) -> dict[tuple[str, str], float]:
-        """centerpivot_phase_seconds' counts for Site e2e, from each centerpivot pod's metrics: only
-        the leader's grow."""
-        total: dict[tuple[str, str], float] = {}
+    def metrics(self) -> list[str]:
+        """Each centerpivot pod's metrics, in Prometheus's text format: only the leader's change."""
         pods = self.kubectl_json("-n", NAMESPACE, "get", "pods", "-l", "app.kubernetes.io/name=centerpivot")
-        for pod in pods["items"]:
-            text = self.kubectl("get", "--raw", f"/api/v1/namespaces/{NAMESPACE}/pods/{pod['metadata']['name']}:8080"
-                                "/proxy/metrics").stdout
+        return [self.kubectl("get", "--raw", f"/api/v1/namespaces/{NAMESPACE}/pods/{pod['metadata']['name']}:8080"
+                             "/proxy/metrics").stdout for pod in pods["items"]]
+
+    def phase_counts(self) -> dict[tuple[str, str], float]:
+        """centerpivot_phase_seconds' counts for Site e2e."""
+        total: dict[tuple[str, str], float] = {}
+        for text in self.metrics():
             for key, count in phase_counts(text, SITE).items():
                 total[key] = total.get(key, 0) + count
         return total
+
+    def blocked(self) -> set[str]:
+        """Why centerpivot says Site e2e's updates aren't starting."""
+        return set().union(*(blocked_reasons(text, SITE) for text in self.metrics()))
 
     def site(self, center_pivot_spec: dict[str, Any]) -> None:
         self.apply(site_manifest(self.spec, center_pivot_spec))
@@ -1272,12 +1293,13 @@ def scenario(name: str, description: str) -> Callable[[Scenario], Scenario]:
 
 
 @scenario("rolling", "Both nodes update, one at a time, a workload with a PodDisruptionBudget stays available, and "
-                     "an unfinished MachineOperation keeps a node waiting, but a held one doesn't")
+                     "an unfinished MachineOperation uses the Site's slot, but a held one doesn't")
 def rolling(ctx: Context) -> None:
     ctx.deploy_workload()
     # A selector rollout holds the operations whose turn hasn't come, and nothing runs them, so one
-    # doesn't keep its node from updating. One that's released and unfinished does: nothing here
-    # runs HostPowerOn, which only a provider's controller does.
+    # doesn't keep its node from updating. One that's released and unfinished makes its node
+    # unavailable, which uses the Site's one slot: nothing here runs HostPowerOn, which only a
+    # provider's controller does.
     held, unfinished = "centerpivot-e2e-held", "centerpivot-e2e-unfinished"
     ctx.e2e.apply(machine_operation(held, ctx.a.name, "NodeReboot", suspend=True),
                   machine_operation(unfinished, ctx.b.name, "HostPowerOn"))
@@ -1285,14 +1307,17 @@ def rolling(ctx: Context) -> None:
     counted = ctx.e2e.phase_counts()
     ctx.enable()
     with Monitor(ctx.e2e) as ctx.monitor:
-        ctx.wait(f"{ctx.a.name} to update, though a held MachineOperation names it", ctx.updated(ctx.a))
+        # Both nodes are due at once, so a free slot would be given within this.
         time.sleep(SCHEDULE_SECONDS)
-        seen = phases_seen(ctx.monitor.all(), ctx.b.name)
-        ctx.expect(not set(seen) & UPDATING_PHASES,
-                   f"{ctx.b.name} got no slot while a MachineOperation on it was unfinished", str(seen))
+        blocked = ctx.e2e.blocked()
+        seen = {vm.name: phases_seen(ctx.monitor.all(), vm.name) for vm in (ctx.a, ctx.b)}
+        ctx.expect(not any(set(phases) & UPDATING_PHASES for phases in seen.values()) and "unavailable" in blocked,
+                   f"no node got a slot while {ctx.b.name}'s unfinished MachineOperation made it unavailable",
+                   f"phases {seen}; updates blocked by {sorted(blocked)}")
         ctx.e2e.kubectl("delete", "machineoperation", unfinished)
         log(f"deleted {ctx.b.name}'s unfinished MachineOperation")
-        ctx.wait(f"{ctx.b.name} to update", ctx.updated(ctx.b))
+        ctx.wait(f"both nodes to update, though a held MachineOperation names {ctx.a.name}",
+                 lambda s: ctx.updated(ctx.a)(s) and ctx.updated(ctx.b)(s), 2 * UPDATE_SECONDS)
     operation = ctx.e2e.kubectl_json("get", "machineoperation", held) or {}
     ctx.expect(not (operation.get("status") or {}).get("phase"), f"{ctx.a.name}'s held MachineOperation never ran",
                str(operation.get("status")))

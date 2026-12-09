@@ -229,6 +229,17 @@ class SampleTest(unittest.TestCase):
         self.assertEqual(e2e.phase_counts(text, "e2e"), {("Staging", "Draining"): 3, ("Draining", "Idle"): 1})
         self.assertEqual(e2e.phase_counts("", "e2e"), {})
 
+    def test_blocked_reasons(self) -> None:
+        # As the leader served them during rolling, with a reason that has since cleared.
+        text = "\n".join([
+            "# TYPE centerpivot_updates_blocked gauge",
+            'centerpivot_updates_blocked{reason="unavailable",site="e2e"} 1',
+            'centerpivot_updates_blocked{reason="held",site="e2e"} 0',
+            'centerpivot_updates_blocked{reason="invalid_settings",site="other"} 1',
+        ])
+        self.assertEqual(e2e.blocked_reasons(text, "e2e"), {"unavailable"})
+        self.assertEqual(e2e.blocked_reasons("", "e2e"), set())
+
     def test_update_id(self) -> None:
         self.assertEqual(e2e.update_id(json.dumps({"nodeUpdateId": "u-1", "operation": "stage"})), "u-1")
         self.assertEqual(e2e.update_id(""), "")
