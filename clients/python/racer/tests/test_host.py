@@ -118,6 +118,18 @@ def test_close_descriptor_then_collection_keeps_the_mapping():
     assert not mapped("racer-test-descriptor-gc")
 
 
+def test_close_keeps_the_mapping_for_a_retained_view():
+    b = HostBuffer(4096, "racer-test-close-view")
+    view = b.view
+    view[:3] = b"abc"
+    b.close()
+    assert memfds("racer-test-close-view") == []
+    assert bytes(view[:3]) == b"abc" and mapped("racer-test-close-view")
+    del view
+    gc.collect()
+    assert not mapped("racer-test-close-view")
+
+
 @pytest.mark.parametrize("release", ["close", "collect"])
 def test_closed_descriptor_is_not_closed_twice(release):
     b = HostBuffer(4096, "racer-test-reuse")

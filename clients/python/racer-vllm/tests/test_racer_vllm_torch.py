@@ -310,9 +310,10 @@ def test_staging_lifetime(server, uri, plan_pages, clone):
             assert memfds() - base_fds == 0
             assert mappings() - base_maps == dedicated
         else:
-            # Views keep the reusable staging buffers and their descriptors,
-            # but dedicated tensors keep only their mappings.
-            assert memfds() - base_fds == 2
+            # Views keep the reusable staging buffers mapped, but after the
+            # generator is exhausted their descriptors are gone: the views
+            # keep only the mappings.
+            assert memfds() - base_fds == 0
             assert mappings() - base_maps == dedicated + 2
     del got
     gc.collect()

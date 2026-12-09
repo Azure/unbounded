@@ -81,8 +81,9 @@ class HostBuffer:
     buffer also works as a stream-mode destination. The mapping owns no
     descriptor, so ``close_descriptor`` can release the memfd while a consumer
     keeps using the mapping. A buffer dropped without ``close()`` closes its
-    memfd when it is garbage collected, and is unmapped once nothing references
-    ``view``.
+    memfd when it is garbage collected. ``close()`` also closes the memfd, but
+    the mapping stays valid and is unmapped only once the last reference to
+    ``view``, a tensor over it, or an export of it goes.
     """
 
     def __init__(self, size: int, name: str = "racer-host") -> None:
@@ -113,7 +114,8 @@ class HostBuffer:
         mapping stays valid after its memfd closes, so a consumer that keeps
         the mapping does not also hold a descriptor. Safe to call more than
         once. ``fileno`` raises after this, and ``close`` and collection still
-        unmap without closing the descriptor a second time.
+        unmap once references to the mapping go, without closing the descriptor
+        a second time.
         """
         if self._fd < 0:
             return
@@ -126,7 +128,12 @@ class HostBuffer:
         self._finalizer = weakref.finalize(self, _collect, -1, self._mapping, self._array)
 
     def close(self) -> None:
-        """Release the buffer. Safe to call more than once."""
+        """Release the memfd and the buffer's own reference to the mapping.
+
+        The mapping stays readable and writable through references that are
+        already out, and is unmapped once the last reference to the view, a
+        tensor over it, or an export of it goes. Safe to call more than once.
+        """
         if self._finalizer.detach() is None:
             return
         if self._fd >= 0:

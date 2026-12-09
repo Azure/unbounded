@@ -557,15 +557,9 @@ def iter_weights(
                 rel = t.start - chunk.start
                 raw = flat[rel : rel + size]
                 # Realign odd offsets; copy out of staging unless clone is off.
-                cloned = rel % DTYPES[t.dtype][0] or (clone and not chunk.dedicated)
-                if cloned:
+                if rel % DTYPES[t.dtype][0] or (clone and not chunk.dedicated):
                     raw = raw.clone()
-                out = tensor(t, raw)
-                if not cloned and not chunk.dedicated:
-                    # A view keeps its staging buffer alive, and with it the
-                    # descriptor used to read into the buffer again.
-                    out._racer_staging = buf
-                yield t.name, out
+                yield t.name, tensor(t, raw)
             for t, offset, length in chunk.parts:
                 if offset == 0:
                     joined[t.name] = torch.empty(t.end - t.start, dtype=torch.uint8, device="cpu")
