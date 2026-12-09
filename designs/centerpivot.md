@@ -849,7 +849,7 @@ On Azure Container Linux hosts, Unbounded's host agent:
       when it rotates the certificate, so the drop-in binds the active slot's
       `/var/lib/machines/<slot>/var/lib/kubelet/pki` read-only at
       `/var/lib/kubelet/pki` for the agent alone, where the link resolves.
-   2. `/etc/systemd/system/trident-acl-agent.service.d/50-unbounded-centerpivot.conf`
+   2. `/etc/systemd/system/trident-acl-agent.service.d/zz-unbounded-centerpivot.conf`
       sets annotation mode, the prefix, that kubeconfig, `kubelet-cert` to find
       the Node's name, and `VERSION_ID`. It also sets the stage and finalize
       timeouts the service's deadlines build on (section 4.8), and makes the
@@ -857,7 +857,11 @@ On Azure Container Linux hosts, Unbounded's host agent:
       since Nebraska always offers that an update. It turns on the agent's
       Nebraska affinity cookie, so where a load balancer in front of Nebraska
       offers one, the agent's later requests for an update reach the server
-      its own check reached.
+      its own check reached. Newer ACL images ship a drop-in of their own,
+      `override.conf`, which sets the same variables for AKS. systemd applies
+      a unit's drop-ins in filename order, and the last setting wins, so this
+      one's name sorts after it. The image's settings this one doesn't make,
+      such as tridentd's socket, still apply.
    3. It enables the agent, and restarts it when either file changed, as when
       the node moves to another slot.
 3. Undoes step 2 when the label goes or the node is reset, and turns the agent

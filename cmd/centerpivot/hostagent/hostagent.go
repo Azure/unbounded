@@ -32,6 +32,11 @@ import (
 const (
 	// unit performs Azure Container Linux's A/B updates.
 	unit = "trident-acl-agent.service"
+	// dropInName sorts after the drop-ins ACL images ship, such as
+	// override.conf, which sets the same variables for AKS. systemd applies a
+	// unit's drop-ins from every directory in filename order, and the last
+	// setting of a variable wins.
+	dropInName = "zz-unbounded-centerpivot.conf"
 	// configDir holds the kubeconfig written for trident-acl-agent, and the
 	// marker that the host agent enabled it.
 	configDir = "/etc/unbounded/trident-acl-agent"
@@ -61,7 +66,7 @@ func realTridentACLAgentHost(log *slog.Logger) tridentACLAgentHost {
 	return tridentACLAgentHost{
 		log:    log,
 		dir:    configDir,
-		dropIn: filepath.Join(goalstates.SystemdSystemDir, unit+".d", "50-unbounded-centerpivot.conf"),
+		dropIn: filepath.Join(goalstates.SystemdSystemDir, unit+".d", dropInName),
 		systemctl: func(ctx context.Context, args ...string) (string, error) {
 			return executil.OutputCmd(ctx, log, "systemctl", args...)
 		},

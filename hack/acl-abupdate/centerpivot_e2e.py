@@ -96,7 +96,7 @@ MACHINE_CONFIG = "centerpivot-e2e"
 CONFIG_VERSION_LABEL = "e2e.unbounded-cloud.io/config-version"
 # Marks what the scenarios create, so reset removes it.
 E2E_LABEL = "e2e.unbounded-cloud.io/centerpivot"
-HOST_AGENT_DROP_IN = f"/etc/systemd/system/{TRIDENT_AGENT}.d/50-unbounded-centerpivot.conf"
+HOST_AGENT_DROP_IN = f"/etc/systemd/system/{TRIDENT_AGENT}.d/zz-unbounded-centerpivot.conf"
 UPDATING_PHASES = frozenset({"Checking", "Staging", "Draining", "Finalizing", "Restarting", "Recovering"})
 # An update's phases, each with the one that follows it.
 UPDATE_PATH = (("Checking", "Staging"), ("Staging", "Draining"), ("Draining", "Finalizing"),

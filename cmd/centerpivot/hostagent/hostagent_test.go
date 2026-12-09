@@ -71,7 +71,7 @@ func aclHost(t *testing.T, systemctl *fakeSystemctl) (func(*goalstates.NodeStart
 	host := tridentACLAgentHost{
 		log:       slog.New(slog.DiscardHandler),
 		dir:       filepath.Join(root, "etc/unbounded/trident-acl-agent"),
-		dropIn:    filepath.Join(root, "etc/systemd/system/trident-acl-agent.service.d/50-unbounded-centerpivot.conf"),
+		dropIn:    filepath.Join(root, "etc/systemd/system/trident-acl-agent.service.d", dropInName),
 		systemctl: systemctl.run,
 	}
 
@@ -153,6 +153,25 @@ func TestConfigureTridentACLAgent(t *testing.T) {
 	dropIn, err = os.ReadFile(host.dropIn)
 	require.NoError(t, err)
 	assert.Contains(t, string(dropIn), "BindReadOnlyPaths=/var/lib/machines/kube2/var/lib/kubelet/pki:/var/lib/kubelet/pki\n")
+}
+
+func TestTheDropInOverridesTheImages(t *testing.T) {
+	t.Parallel()
+
+	// systemd applies a unit's drop-ins from every directory in filename
+	// order, and the last setting of a variable wins.
+	dropIn := filepath.Base(realTridentACLAgentHost(slog.New(slog.DiscardHandler)).dropIn)
+
+	for _, image := range []string{
+		// ACL images set every variable for AKS here, including the
+		// kubeconfig, annotation prefix, and version key. systemctl edit
+		// writes this name too.
+		"override.conf",
+		// Numbered drop-ins, as systemd's packages and images name them.
+		"10-timeout-abort.conf", "50-aks.conf", "99-image.conf",
+	} {
+		assert.Greater(t, dropIn, image, "the image's %s would override the host agent's settings", image)
+	}
 }
 
 func TestConfigureTridentACLAgentLeavesOtherNodesAlone(t *testing.T) {
