@@ -8,9 +8,8 @@ import sys
 
 import pytest
 
-import racer
 from conftest import import_torch
-from racer import Client, HostBuffer, RacerError, Request
+from racer import Client, HostBuffer, RacerError, Request, host
 
 
 # Runs in a fresh interpreter. The handler is registered before the buffer
@@ -158,7 +157,7 @@ def test_close_keeps_the_mapping_for_a_retained_view():
 
 
 def test_atexit_handler_can_read_a_retained_view():
-    src = os.path.dirname(os.path.dirname(os.path.abspath(racer.__file__)))
+    src = os.path.dirname(os.path.dirname(os.path.abspath(host.__file__)))
     env = dict(os.environ)
     env["PYTHONPATH"] = src + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
     result = subprocess.run(
