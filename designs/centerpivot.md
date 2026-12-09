@@ -879,6 +879,7 @@ An example `state`, with the request the agent is carrying out:
 ```json
 {
   "phase": "Restarting",
+  "site": "edge",
   "since": "2026-11-18T10:31:00Z",
   "lastCheck": "2026-11-18T10:02:00Z",
   "nodeUid": "6f1c0a52-8d3e-4b7a-9c61-2f4e8a9b1d07",
@@ -910,11 +911,14 @@ An example `state`, with the request the agent is carrying out:
 }
 ```
 
-`grant` is the update check that took the grant, which the event that ends it
-repeats. `confirm`, in the same form, is the check after the restart that
-confirms how Nebraska recorded the update's end (section 4.4). `endGrant` is a
-grant still to end, and `endingSince` when the service began trying. `heldApp`
-is the app ID a hold stops.
+`site` is the Site whose slot the update took. The update counts against it,
+and is taken care of, while the Node, whose label usually names the Site, is
+gone, even on a Machine without a site label, as kubectl-unbounded's earlier
+versions bootstrapped. `grant` is the update check that took the grant, which
+the event that ends it repeats. `confirm`, in the same form, is the check after
+the restart that confirms how Nebraska recorded the update's end (section
+4.4). `endGrant` is a grant still to end, and `endingSince` when the service
+began trying. `heldApp` is the app ID a hold stops.
 
 ### Permissions
 

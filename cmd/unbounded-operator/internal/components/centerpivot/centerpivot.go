@@ -201,16 +201,31 @@ func (c Component) statusResult(ctx context.Context, env *component.Env, sites [
 	)
 
 	for _, machine := range machines.Items {
-		if !enabled[machine.Labels[unboundedv1alpha3.MachineSiteLabelKey]] {
+		h, held := operatorapi.HoldOf(machine.Annotations)
+		grant, ending := operatorapi.GrantToEndOf(machine.Annotations)
+
+		// The Site whose slot the node took, as the state records it, even
+		// on a Machine without a site label, or else the Machine's label. A
+		// hold whose Site can't be told, as one whose state can't be read
+		// on an unlabeled Machine, is reported anyway.
+		site := machine.Labels[unboundedv1alpha3.MachineSiteLabelKey]
+
+		switch {
+		case held && h.Site != "":
+			site = h.Site
+		case ending && grant.Site != "":
+			site = grant.Site
+		}
+
+		if site != "" && !enabled[site] {
 			continue
 		}
 
-		if h, ok := operatorapi.HoldOf(machine.Annotations); ok {
+		if held {
 			holds = append(holds, hold{Hold: h, machine: machine.Name})
 		}
 
-		grant, ok := operatorapi.GrantToEndOf(machine.Annotations)
-		if !ok || grant.Since.IsZero() {
+		if !ending || grant.Since.IsZero() {
 			continue
 		}
 

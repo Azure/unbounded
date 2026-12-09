@@ -81,6 +81,7 @@ func TestScheduleGivesFreeSlotsCanariesFirst(t *testing.T) {
 
 	assert.ElementsMatch(t, []string{"canary", "new"}, checking(t, c, "not-ready", "old", "new", "canary", "paused", "recent", "unmanaged"),
 		"the canary, then the node never checked")
+	assert.Equal(t, "edge", stateOf(t, c, "canary").Site, "the Site whose slot it took")
 }
 
 func TestScheduleCountsUnavailableNodes(t *testing.T) {
@@ -94,6 +95,11 @@ func TestScheduleCountsUnavailableNodes(t *testing.T) {
 	deleting := testMachine(t, "deleting", &State{Phase: PhaseIdle, LastCheck: start})
 	deleting.DeletionTimestamp = &metav1.Time{Time: start}
 	deleting.Finalizers = []string{"unbounded-cloud.io/machineallocation"}
+
+	// A Machine bootstrapped by an earlier kubectl-unbounded has no site
+	// label, so only its state names the Site while its Node is gone.
+	unlabeled := testMachine(t, "gone", &State{Phase: PhaseDraining, Site: "edge"})
+	delete(unlabeled.Labels, unboundedv1alpha3.MachineSiteLabelKey)
 
 	for name, unavailable := range map[string][]client.Object{
 		"updating":  {testNode(t, "busy", "edge", running), testMachine(t, "busy", &State{Phase: PhaseRestarting})},
@@ -109,7 +115,8 @@ func TestScheduleCountsUnavailableNodes(t *testing.T) {
 			testNode(t, "busy", "edge", running),
 			testMachine(t, "busy", &State{Phase: PhaseIdle, Workloads: []drain.Workload{{Kind: "Deployment", Name: "web"}}}),
 		},
-		"no Node, mid-update": {testMachine(t, "gone", &State{Phase: PhaseDraining})},
+		"no Node, mid-update":                       {testMachine(t, "gone", &State{Phase: PhaseDraining})},
+		"no Node, mid-update, without a site label": {unlabeled},
 		"no Node, managed by its MachineConfiguration": {
 			configuredMachine(t, "gone", "acl-nodes"), configurationVersion("acl-nodes", 2, map[string]string{names.ManagedLabel: "true"}),
 		},

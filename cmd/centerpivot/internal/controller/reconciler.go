@@ -148,7 +148,8 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 		node = nil
 	}
 
-	site := siteOf(node, machine)
+	before := StateOf(machine)
+	site := siteOf(node, machine, before)
 
 	settings, ok, err := r.settingsFor(ctx, site)
 	if err != nil {
@@ -161,7 +162,6 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 		return reconcile.Result{}, r.releaseDeleted(ctx, machine)
 	}
 
-	before := StateOf(machine)
 	p := &pass{node: node, machine: machine, state: before, settings: settings, now: r.now()}
 
 	// The Node catches up with the state first, in case the last pass ended
@@ -1128,9 +1128,14 @@ func appName(p *pass) string {
 	return app.Name
 }
 
-// siteOf returns the node's Site, from the Node, or from the Machine while
-// the Node doesn't exist.
-func siteOf(node *corev1.Node, machine *unboundedv1alpha3.Machine) string {
+// siteOf returns the node's Site: the one whose slot it took, while it still
+// uses the slot, holds or has a grant to end, or is held; otherwise its
+// Node's label, or, while its Node doesn't exist, its Machine's.
+func siteOf(node *corev1.Node, machine *unboundedv1alpha3.Machine, state State) string {
+	if state.Site != "" && (state.UsesSlot() || state.holdsGrant() || state.Phase == PhaseHeld) {
+		return state.Site
+	}
+
 	if node != nil && node.Labels[unboundedv1alpha3.MachineSiteLabelKey] != "" {
 		return node.Labels[unboundedv1alpha3.MachineSiteLabelKey]
 	}

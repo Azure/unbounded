@@ -48,6 +48,9 @@ type Hold struct {
 	// recovered, which the state records too. Until then the node keeps its
 	// Site's update slot; clearing the hold before then gives it back early.
 	Recovering bool
+	// Site is the Site whose update slot the node took, which the state
+	// records, or "" if it doesn't.
+	Site string
 }
 
 // HoldOf returns the hold in a Machine's annotations, and whether the node is
@@ -60,6 +63,7 @@ func HoldOf(annotations map[string]string) (Hold, bool) {
 
 	var state struct {
 		Phase     string          `json:"phase"`
+		Site      string          `json:"site"`
 		Reason    string          `json:"reason"`
 		HeldApp   string          `json:"heldApp"`
 		EndGrant  json.RawMessage `json:"endGrant"`
@@ -74,6 +78,7 @@ func HoldOf(annotations map[string]string) (Hold, bool) {
 		App:         state.HeldApp,
 		EndingGrant: len(state.EndGrant) > 0 && string(state.EndGrant) != "null",
 		Recovering:  len(state.Workloads) > 0,
+		Site:        state.Site,
 	}
 
 	return hold, state.Phase == "Held"
@@ -88,6 +93,9 @@ type GrantToEnd struct {
 	// Since is when centerpivot began trying to end it, or zero if its state
 	// doesn't say.
 	Since time.Time
+	// Site is the Site whose update slot the node took, or "" if the state
+	// doesn't say.
+	Site string
 }
 
 // GrantToEndOf returns the grant a Machine's annotations say centerpivot is
@@ -99,6 +107,7 @@ func GrantToEndOf(annotations map[string]string) (GrantToEnd, bool) {
 	}
 
 	var state struct {
+		Site     string `json:"site"`
 		EndGrant *struct {
 			Server string `json:"server"`
 		} `json:"endGrant"`
@@ -108,7 +117,7 @@ func GrantToEndOf(annotations map[string]string) (GrantToEnd, bool) {
 		return GrantToEnd{}, false
 	}
 
-	return GrantToEnd{Server: state.EndGrant.Server, Since: state.EndingSince}, true
+	return GrantToEnd{Server: state.EndGrant.Server, Since: state.EndingSince, Site: state.Site}, true
 }
 
 // Source is a Nebraska update URL and one of the app IDs served from it, which

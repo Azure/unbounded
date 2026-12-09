@@ -866,6 +866,30 @@ func TestRebuilds(t *testing.T) {
 		assert.Len(t, h.nebraska.failures, 1)
 	})
 
+	// Machines bootstrapped by earlier versions of kubectl-unbounded have no
+	// site label, so only the Node's label names the Site, until it's gone.
+	t.Run("a Node gone from a Machine without a site label", func(t *testing.T) {
+		t.Parallel()
+
+		h := newHarness(t)
+
+		machine := machineOf(t, h.client, "acl-1")
+		delete(machine.Labels, unboundedv1alpha3.MachineSiteLabelKey)
+		require.NoError(t, h.client.Update(t.Context(), machine))
+		require.NoError(t, writeState(t.Context(), h.client, nil, machineOf(t, h.client, "acl-1"),
+			State{Phase: PhaseChecking, Site: "edge"}))
+
+		h.runTo(PhaseDraining)
+		h.deleteNode()
+		h.wait(DefaultRestartDeadline + time.Second)
+
+		state := h.reconcile()
+		assert.Equal(t, PhaseHeld, state.Phase, "the update's Site is the one whose slot it took")
+
+		assert.Nil(t, h.reconcile().EndGrant)
+		assert.Len(t, h.nebraska.failures, 1)
+	})
+
 	t.Run("a commit on the rebuilt Node continues the update", func(t *testing.T) {
 		t.Parallel()
 

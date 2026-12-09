@@ -66,10 +66,10 @@ func TestHoldOfAgreesWithTheController(t *testing.T) {
 		{
 			name: "holding its app",
 			annotations: map[string]string{StateAnnotation: marshal(controller.State{
-				Phase: controller.PhaseHeld, Reason: "the node didn't boot 3.0.20261106", HeldApp: "acl-app",
+				Phase: controller.PhaseHeld, Site: "edge", Reason: "the node didn't boot 3.0.20261106", HeldApp: "acl-app",
 			})},
 			wantHeld: true,
-			want:     Hold{Reason: "the node didn't boot 3.0.20261106", App: "acl-app"},
+			want:     Hold{Reason: "the node didn't boot 3.0.20261106", App: "acl-app", Site: "edge"},
 		},
 		{name: "unreadable", annotations: map[string]string{StateAnnotation: "not json"}, wantHeld: true, want: Hold{Reason: "its state can't be read"}},
 		{name: "no phase", annotations: map[string]string{StateAnnotation: "{}"}, wantHeld: true, want: Hold{Reason: "its state can't be read"}},

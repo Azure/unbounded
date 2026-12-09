@@ -137,7 +137,7 @@ func (s *Scheduler) Schedule(ctx context.Context) error {
 			ending[state.EndGrant.Server] = true
 		}
 
-		if state.Phase != PhaseHeld || sites[siteOf(nodes[machine.NodeName()], machine)] == nil {
+		if state.Phase != PhaseHeld || sites[siteOf(nodes[machine.NodeName()], machine, state)] == nil {
 			continue
 		}
 
@@ -158,7 +158,7 @@ func (s *Scheduler) Schedule(ctx context.Context) error {
 		// node is nil while the Machine's Node doesn't exist.
 		node := nodes[machine.NodeName()]
 		state := StateOf(machine)
-		siteName := siteOf(node, machine)
+		siteName := siteOf(node, machine, state)
 
 		// An update already under way still counts.
 		if machinesOf[machine.NodeName()] > 1 && !state.Phase.Updating() {
@@ -280,6 +280,7 @@ func (s *Scheduler) Schedule(ctx context.Context) error {
 		for _, c := range slots.due[:min(free, len(slots.due))] {
 			state := c.state
 			state.Phase = PhaseChecking
+			state.Site = siteName
 			state.Since = now
 
 			err := writeState(ctx, s.Client, s.Writes, c.machine, state)

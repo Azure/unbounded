@@ -185,6 +185,19 @@ func TestPlanReportsHolds(t *testing.T) {
 			wantReady: true,
 			want:      []string{"component reconciled"},
 		},
+		{
+			// Machines bootstrapped by earlier versions of kubectl-unbounded
+			// have no site label; the state names the Site.
+			name:  "a hold on a Machine without a site label",
+			state: `{"phase":"Held","site":"edge","heldApp":"acl-app","reason":"the node didn't boot"}`,
+			want:  []string{"no update of app acl-app starts", "acl-1"},
+		},
+		{
+			name:      "a state that can't be read, on a Machine without a site label",
+			state:     `{`,
+			wantReady: true,
+			want:      []string{"Machine acl-1 isn't updated", "its state can't be read"},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -192,9 +205,12 @@ func TestPlanReportsHolds(t *testing.T) {
 
 			machine := &unboundedv1alpha3.Machine{ObjectMeta: metav1.ObjectMeta{
 				Name:        "acl-1",
-				Labels:      map[string]string{unboundedv1alpha3.MachineSiteLabelKey: tt.site},
+				Labels:      map[string]string{},
 				Annotations: map[string]string{operatorapi.StateAnnotation: tt.state},
 			}}
+			if tt.site != "" {
+				machine.Labels[unboundedv1alpha3.MachineSiteLabelKey] = tt.site
+			}
 
 			_, result, err := (Component{}).Plan(t.Context(), testEnv(t, machine), []unboundedv1alpha3.Site{site("edge", true), site("core", false)})
 			require.NoError(t, err)

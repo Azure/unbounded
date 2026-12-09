@@ -48,6 +48,10 @@ const maxAttempts = 3
 // State is a node's state, kept in its Machine's state annotation.
 type State struct {
 	Phase Phase `json:"phase"`
+	// Site is the Site whose slot the node took. Its update counts against
+	// that Site, and is still taken care of, while its Node, whose label
+	// usually names the Site, is gone, even when its Machine has no label.
+	Site string `json:"site,omitempty"`
 	// Since is when the node entered the phase.
 	Since time.Time `json:"since,omitzero"`
 	// LastCheck is when the node was last checked for an update.
@@ -209,6 +213,7 @@ func (s State) RequestToWrite() *contract.Request {
 func (s State) idle(now time.Time, reason string) State {
 	return State{
 		Phase:         PhaseIdle,
+		Site:          s.Site,
 		Since:         now,
 		LastCheck:     s.LastCheck,
 		TargetVersion: s.TargetVersion,
