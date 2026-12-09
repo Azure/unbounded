@@ -12,7 +12,7 @@
 
 use super::effect::{EffectId, EffectIds, Stale};
 use super::walk::{
-    Action, Event, Evidence, Fill, FillConfig, HedgeEnd, List, MAX_HANDOFF, Notes, Probe,
+    Action, ArrayVec, Event, Evidence, Fill, FillConfig, HedgeEnd, MAX_HANDOFF, Notes, Probe,
     Rank0State, Ranked, Ranking, RemainingEnd, Reply,
 };
 use super::{AcquisitionBudget, Error, ProbeOutcome, Source};
@@ -30,10 +30,10 @@ pub enum Phase {
 }
 
 /// The ranking an origin fetch is authorized by.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Authority {
     pub version: u64,
-    pub owners: List<u32, MAX_HANDOFF>,
+    pub owners: ArrayVec<u32, MAX_HANDOFF>,
     pub rank: usize,
 }
 
@@ -123,7 +123,7 @@ impl<R, M, A> Effect<R, M, A> {
 }
 
 /// The effects of an acquisition its owner consumes instead of performing.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Terminal {
     Report(Report),
     Done(Done),
@@ -141,7 +141,7 @@ pub enum Effect<R, M, A> {
 }
 
 /// What an [`Effect::Report`] tells the interpreter.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Report {
     /// What one walk step showed about the probe it answered, sent to `dest` of `version` at
     /// `sent` (`dest: None` for the helper). The remaining-copy walk reports none.
@@ -255,7 +255,7 @@ impl<R, M, A> Input<R, M, A> {
 #[derive(Clone, Debug)]
 struct Held<R> {
     version: u64,
-    owners: List<u32, MAX_HANDOFF>,
+    owners: ArrayVec<u32, MAX_HANDOFF>,
     rank: Option<usize>,
     value: R,
 }
@@ -475,11 +475,13 @@ impl<R: Clone, M, A> PageAcquisition<R, M, A> {
                 Err(error) => Event::Abort(error),
             },
             Input::Origin { result, .. } => {
-                let authority = self.authority.expect("origin authority");
+                let authority = self.authority.clone().expect("origin authority");
                 match result {
                     Ok(()) => {
                         self.copy = true;
-                        out.push(Effect::Report(Report::OriginFetched { authority }));
+                        out.push(Effect::Report(Report::OriginFetched {
+                            authority: authority.clone(),
+                        }));
                     }
                     Err(error) if error != Error::VersionUnavailable => {
                         out.push(Effect::Report(Report::OriginFailed { authority, error }));
@@ -509,7 +511,7 @@ impl<R: Clone, M, A> PageAcquisition<R, M, A> {
                 let value = answer.ranking.ok_or(Error::Internal)?;
                 let held = Held {
                     version: ranked.version,
-                    owners: ranked.owners,
+                    owners: ranked.owners.clone(),
                     rank: ranked.rank,
                     value,
                 };
@@ -649,11 +651,11 @@ impl<R: Clone, M, A> PageAcquisition<R, M, A> {
                     let held = self.current.as_ref().expect("a ranked walk");
                     let authority = Authority {
                         version: held.version,
-                        owners: held.owners,
+                        owners: held.owners.clone(),
                         rank,
                     };
                     self.phase = Phase::Origin;
-                    self.authority = Some(authority);
+                    self.authority = Some(authority.clone());
                     // A walk-only acquisition hands the authority to its caller, who funds the
                     // origin attempt.
                     if !self.walk_only
@@ -663,7 +665,10 @@ impl<R: Clone, M, A> PageAcquisition<R, M, A> {
                         return;
                     }
                     let id = self.expect(ids, Pending::Origin);
-                    out.push(Effect::Io(Io::Origin { id, authority }));
+                    out.push(Effect::Io(Io::Origin {
+                        id,
+                        authority: authority.clone(),
+                    }));
                     return;
                 }
                 Action::Publish(source) => {

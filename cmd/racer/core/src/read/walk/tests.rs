@@ -520,11 +520,17 @@ fn pure_rules() {
     const { assert!(HELPER_ATTEMPTS < HELPER_MIN_ATTEMPTS) };
     // Handoff targets skip this node, its predecessors and unchanged sets.
     assert!(handoff_targets(&[1, 2, 3], &[2, 1, 3], 0).is_empty());
-    assert_eq!(handoff_targets(&[1, 2, 3], &[9, 1, 2], 0), [1, 2, 3]);
-    assert_eq!(handoff_targets(&[1, 2, 3], &[9, 1, 2], 1), [2, 3]);
-    assert_eq!(handoff_targets(&[1, 2, 3], &[2, 3, 4], 2), [1]);
-    assert_eq!(handoff_targets(&[1], &[1, 2], 1), Vec::<i32>::new());
-    assert_eq!(handoff_targets::<i32>(&[], &[1], 0), Vec::<i32>::new());
+    assert_eq!(
+        handoff_targets(&[1, 2, 3], &[9, 1, 2], 0).as_slice(),
+        [1, 2, 3]
+    );
+    assert_eq!(
+        handoff_targets(&[1, 2, 3], &[9, 1, 2], 1).as_slice(),
+        [2, 3]
+    );
+    assert_eq!(handoff_targets(&[1, 2, 3], &[2, 3, 4], 2).as_slice(), [1]);
+    assert!(handoff_targets(&[1], &[1, 2], 1).is_empty());
+    assert!(handoff_targets::<i32>(&[], &[1], 0).is_empty());
     // Predecessors that held the same rank.
     for (previous, current, rank, bits) in [
         (&[1, 2, 3][..], &[1, 2, 3][..], 2, 0b11),
@@ -698,7 +704,7 @@ fn target_rules() {
         assert_eq!(*merge_handoff(previous, lineage), *merged);
     }
     let handoff = merge_handoff(&["p1", "p2"], &["l1", "d3"]);
-    assert_eq!(handoff, ["l1", "d3", "p1"]);
+    assert_eq!(handoff.as_slice(), ["l1", "d3", "p1"]);
     for (handoff, granted, prefix) in [
         (&["s", "l", "p"][..], &["s", "l"][..], 2),
         (&["p", "l"], &["l"], 0),
@@ -744,28 +750,37 @@ fn target_rules() {
     let forward: Vec<_> = (0..7).map(Some).collect();
     let reverse: Vec<_> = (0..7).rev().map(Some).collect();
     assert_eq!(
-        demoted_targets(&since, &demoted[..7], &forward, 0, None),
+        demoted_targets(&since, &demoted[..7], &forward, 0, None).as_slice(),
         [3, 4, 5]
     );
     let targets = demoted_targets(&since, &demoted[..7], &reverse, 0, None);
     assert_eq!(*targets, demoted[..MAX_LINEAGE]);
     assert_eq!(*merge_handoff(&[90, 91], &targets), *targets);
-    assert_eq!(merge_handoff(&[90, 91], &[3]), [3, 90, 91]);
-    assert_eq!(merge_handoff(&[90, 91], &[3, 4, 5, 6]), [3, 4, 5, 6]);
+    assert_eq!(merge_handoff(&[90, 91], &[3]).as_slice(), [3, 90, 91]);
+    assert_eq!(
+        merge_handoff(&[90, 91], &[3, 4, 5, 6]).as_slice(),
+        [3, 4, 5, 6]
+    );
     // Unknown ages (the chain's start, 5) qualify in rank order when this owner arrived later,
     // within `MAX_LINEAGE`; a known arrival keeps the arrival rule; the chain start must match;
     // an owner as old as the chain displaced no one.
     let since = [Some(8), Some(5), Some(5)];
     let start = [Some(5); 9];
     let mixed = [Some(6), Some(6), Some(6), Some(5), Some(5)];
-    assert_eq!(demoted_targets(&since, &demoted, &start, 0, None), [3]);
+    assert_eq!(
+        demoted_targets(&since, &demoted, &start, 0, None).as_slice(),
+        [3]
+    );
     let targets = demoted_targets(&since, &demoted, &start, 0, Some(5));
     assert_eq!(*targets, demoted[..MAX_LINEAGE]);
     assert_eq!(
-        demoted_targets(&since, &demoted[..5], &mixed, 0, Some(5)),
+        demoted_targets(&since, &demoted[..5], &mixed, 0, Some(5)).as_slice(),
         [3, 6, 7]
     );
-    assert_eq!(demoted_targets(&since, &demoted, &start, 0, Some(4)), [3]);
+    assert_eq!(
+        demoted_targets(&since, &demoted, &start, 0, Some(4)).as_slice(),
+        [3]
+    );
     assert!(demoted_targets(&[Some(5); 3], &demoted, &start, 0, Some(5)).is_empty());
     assert!(demoted_targets(&since, &demoted, &start, 1, Some(5)).is_empty());
 }
@@ -1318,13 +1333,13 @@ fn a_minimum_funded_owner_fetches_at_most_once_and_only_with_authority() {
 
 // ---- Fill: the acquisition as one state machine ----
 
-fn fill(hedge: bool, features: Features) -> Fill {
+fn fill(hedge: bool, stale_wait: bool) -> Fill {
     Fill::new(FillConfig {
         operation: OperationKind::Page,
         hedge,
         walk_only: false,
         scope: Instant::now() + Duration::from_secs(60),
-        features,
+        stale_wait,
     })
 }
 
@@ -1356,7 +1371,7 @@ const UNAVAILABLE: Event<'static> = Event::Reply(Reply::Failed {
 fn script(f: &mut Fill, b: &mut AcquisitionBudget, events: &[Event<'_>]) -> String {
     let mut s = String::new();
     for event in events {
-        let (action, e) = f.on(*event, b, Instant::now());
+        let (action, e) = f.on(event.clone(), b, Instant::now());
         write!(s, "{action:?}").unwrap();
         if let Some(outcome) = e.outcome {
             write!(s, " outcome={outcome:?}").unwrap();
@@ -1439,10 +1454,10 @@ fn fills() {
             ),
         )
     };
-    let production = Features::PRODUCTION;
-    let no_wait = Features::PRODUCTION.with(Features::STALE_WAIT, false);
+    let production = true;
+    let no_wait = false;
     #[rustfmt::skip]
-    let rows: Vec<(&str, bool, Features, Vec<Event<'static>>, &str)> = vec![
+    let rows: Vec<(&str, bool, bool, Vec<Event<'static>>, &str)> = vec![
         ("local hit", true, production, vec![Event::Start { local_hit: true }], "Done(Ok(Local))\nv0 waits=0 handoff=[]"),
         // A plaintext fill offers a hedge before the walk; a winner is published.
         ("hedge won", true, production, reader(&[Event::Hedge(HedgeEnd::Won), Event::Published(Ok(()))]), "Rank { ranking: Current, version: None }\nHedge { eligible: true, first: 0, second: 1 }\nPublish(Hedge)\nDone(Ok(Hedge))\nv5 waits=0 handoff=[]"),
@@ -1512,15 +1527,15 @@ fn fills() {
 #[test]
 #[should_panic(expected = "out of order")]
 fn fill_origin_without_a_request_panics() {
-    fill(false, Features::PRODUCTION).on(Event::Origin(Ok(())), &mut budget(8, 16), Instant::now());
+    fill(false, true).on(Event::Origin(Ok(())), &mut budget(8, 16), Instant::now());
 }
 
 /// A delegated rank 0 holds only its origin credit, yet asks every previous owner on its own grant
 /// before origin, so a page that moved to newly joined owners is not fetched again.
 #[test]
 fn fill_rank0_asks_previous_owners_on_grants() {
-    let run = |features: Features, previous: &[u32], copy: bool| {
-        let mut f = fill(false, features);
+    let run = |stale_wait: bool, previous: &[u32], copy: bool| {
+        let mut f = fill(false, stale_wait);
         let mut events = vec![
             START,
             Event::Ranked(Ok(owners(5, Some(0)))),
@@ -1538,7 +1553,7 @@ fn fill_rank0_asks_previous_owners_on_grants() {
         };
         (trace, kinds, after)
     };
-    let production = Features::PRODUCTION;
+    let production = true;
     // Moved owners: one granted batch of every previous owner, still counted as handoff probes.
     let (trace, kinds, after) = run(production, &[20, 21, 22], false);
     assert!(trace.contains("Batch { first: 0, count: 3"), "{trace}");
@@ -1553,14 +1568,6 @@ fn fill_rank0_asks_previous_owners_on_grants() {
     assert!(!trace.contains("Batch"), "{trace}");
     assert!(trace.contains("Rank { ranking: Authority"), "{trace}");
     assert!(kinds.is_empty());
-    // Without grants, rank 0's one credit cannot fund a handoff probe: origin.
-    let (trace, _, _) = run(
-        production.with(Features::LINEAGE_GRANTS, false),
-        &[20, 21, 22],
-        false,
-    );
-    assert!(!trace.contains("Batch"), "{trace}");
-    assert!(trace.contains("Rank { ranking: Authority"), "{trace}");
 }
 
 /// Repeated relay overloads on rank 1's route to rank 0 feed the page's rank 0 watch entry:
@@ -1576,7 +1583,7 @@ fn rank0_route_overloads_advance_the_watch_to_origin() {
     for step in 0..6u32 {
         let now = start + Duration::from_secs(4) * step;
         let state = watch.state(&page, &rank0, now);
-        let mut f = fill(false, Features::PRODUCTION);
+        let mut f = fill(false, true);
         let mut b = budget(8, 32);
         let mut note = None;
         let mut origin = false;
@@ -1646,7 +1653,7 @@ fn rank0_overloads_never_reach_origin_while_rank0_answers() {
         watch.alive(rank0, now);
         let state = watch.state(&page, &rank0, now);
         assert_ne!(state, Rank0State::Overdue, "overdue at step {step}");
-        let mut f = fill(false, Features::PRODUCTION);
+        let mut f = fill(false, true);
         let mut b = budget(8, 32);
         for event in [
             START,
@@ -1681,7 +1688,7 @@ fn rank0_overloads_never_reach_origin_while_rank0_answers() {
     let now = now + HANG + Duration::from_secs(1);
     let state = watch.state(&page, &rank0, now);
     assert_eq!(state, Rank0State::Overdue);
-    let mut f = fill(false, Features::PRODUCTION);
+    let mut f = fill(false, true);
     let mut b = budget(8, 32);
     let mut origin = false;
     for event in [
@@ -1859,7 +1866,7 @@ fn a_failed_helper_detour_leaves_every_remaining_owner_funded() {
 /// Drive a reader fill over owners 10, 11, 12, answering every probe with
 /// `replies` in turn (the last repeats), until it is done.
 fn reader_done(replies: &[Event<'static>]) -> Action {
-    let mut f = fill(false, Features::PRODUCTION);
+    let mut f = fill(false, true);
     let mut b = budget(64, 64);
     let mut action = f.on(START, &mut b, Instant::now()).0;
     action = match action {
@@ -1875,7 +1882,7 @@ fn reader_done(replies: &[Event<'static>]) -> Action {
             Action::Probe(_) => {}
             other => panic!("unexpected {other:?}"),
         }
-        let reply = replies[i.min(replies.len() - 1)];
+        let reply = replies[i.min(replies.len() - 1)].clone();
         action = f.on(reply, &mut b, Instant::now()).0;
     }
     panic!("fill never finished");
@@ -1918,10 +1925,10 @@ fn owners_that_only_shed_are_overloaded_not_unavailable() {
     // Every owner shed or had a full flight, or a relay refused for load, mixed with local
     // refusals: busy.
     for replies in [
-        &[shed][..],
-        &[relay],
-        &[full],
-        &[shed, LOCAL_BUSY, relay, full],
+        &[shed.clone()][..],
+        std::slice::from_ref(&relay),
+        std::slice::from_ref(&full),
+        &[shed.clone(), LOCAL_BUSY, relay.clone(), full.clone()],
     ] {
         assert_eq!(
             format!("{:?}", reader_done(replies)),
@@ -1931,8 +1938,8 @@ fn owners_that_only_shed_are_overloaded_not_unavailable() {
     }
     // Any other evidence still wins.
     for replies in [
-        &[shed, UNAVAILABLE][..],
-        &[Event::Reply(Reply::TimedOut), shed],
+        &[shed.clone(), UNAVAILABLE][..],
+        &[Event::Reply(Reply::TimedOut), shed.clone()],
     ] {
         assert_eq!(
             format!("{:?}", reader_done(replies)),

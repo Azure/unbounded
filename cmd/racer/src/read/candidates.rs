@@ -82,7 +82,7 @@ use racer_core::read::acquisition::{
 };
 use racer_core::read::effect::EffectIds;
 use racer_core::read::walk::{
-    Features, FillConfig, HedgeEnd, List, MAX_HANDOFF, Mode as WalkMode, NOT_MEMBER, Notes,
+    ArrayVec, FillConfig, HedgeEnd, MAX_HANDOFF, Mode as WalkMode, NOT_MEMBER, Notes,
     Outcome as WalkOutcome, Probe, Rank0Note, Ranked, RemainingEnd, RemainingWalk,
     Reply as FillReply, RouteMode, SilenceNote,
 };
@@ -172,7 +172,7 @@ impl Acquisition {
 }
 
 /// The owners of `candidates` as member positions.
-fn positions(candidates: &Candidates) -> List<u32, MAX_HANDOFF> {
+fn positions(candidates: &Candidates) -> ArrayVec<u32, MAX_HANDOFF> {
     candidates
         .ordered
         .iter()
@@ -182,6 +182,7 @@ fn positions(candidates: &Candidates) -> List<u32, MAX_HANDOFF> {
                 .position(node)
                 .map_or(NOT_MEMBER, |p| p as u32)
         })
+        .take(MAX_HANDOFF)
         .collect()
 }
 
@@ -1158,13 +1159,12 @@ impl CandidatePolicy {
         walk_only: bool,
     ) -> Acquisition {
         // Without a timer, the walk skips a destination that is behind instead of waiting for it.
-        let features = Features::PRODUCTION.with(Features::STALE_WAIT, self.can_wait());
         let config = FillConfig {
             operation: operation_kind(operation),
             hedge,
             walk_only,
             scope: scope.deadline.0,
-            features,
+            stale_wait: self.can_wait(),
         };
         Acquisition {
             membership: candidates.membership.version.0,
@@ -1400,7 +1400,7 @@ impl CandidatePolicy {
                     .await?;
                 // Previous owners that are no longer members are not asked.
                 let current = a.candidates();
-                let owners: List<u32, MAX_HANDOFF> = previous
+                let owners: ArrayVec<u32, MAX_HANDOFF> = previous
                     .ordered
                     .iter()
                     .map(|node| {
@@ -1409,6 +1409,7 @@ impl CandidatePolicy {
                             .position(node)
                             .map_or(NOT_MEMBER, |p| p as u32)
                     })
+                    .take(MAX_HANDOFF)
                     .collect();
                 return Ok(RankAnswer {
                     ranked: Ranked {
@@ -1462,7 +1463,7 @@ impl CandidatePolicy {
                         continue;
                     };
                     let index = ranked.demoted.len();
-                    if ranked.demoted.push(p as u32) {
+                    if ranked.demoted.try_push(p as u32).is_ok() {
                         ranked.demoted_since[index] = membership.since(node);
                     }
                 }
@@ -2266,25 +2267,10 @@ impl CandidatePolicy {
                 Ok(Delivered::Landed(_)) => CandidateOutcome::Success,
                 Ok(Delivered::Response(response)) => match response.response() {
                     PeerResponse::Miss => CandidateOutcome::Miss,
-                    PeerResponse::Unavailable => {
-                        CandidateOutcome::ResponseError(Error::Unavailable)
-                    }
-                    PeerResponse::Overloaded => CandidateOutcome::ResponseError(Error::Overloaded),
-                    PeerResponse::FlightFull => CandidateOutcome::ResponseError(Error::FlightFull),
-                    PeerResponse::VersionUnavailable => {
-                        CandidateOutcome::ResponseError(Error::VersionUnavailable)
-                    }
-                    PeerResponse::StaleMembership => {
-                        CandidateOutcome::ResponseError(Error::IncompatibleMembership)
-                    }
-                    PeerResponse::OriginRejected => {
-                        CandidateOutcome::ResponseError(Error::OriginRejected)
-                    }
-                    PeerResponse::OriginForbidden => {
-                        CandidateOutcome::ResponseError(Error::OriginForbidden)
-                    }
-                    PeerResponse::NotFound => CandidateOutcome::ResponseError(Error::NotFound),
-                    _ => CandidateOutcome::Success,
+                    response => match super::response_error(response) {
+                        Some(error) => CandidateOutcome::ResponseError(error),
+                        None => CandidateOutcome::Success,
+                    },
                 },
             });
             match &response {
@@ -2300,12 +2286,17 @@ impl CandidatePolicy {
                 Ok(Delivered::Landed(_)) => {}
                 Ok(Delivered::Response(response)) => {
                     let error = match response.response() {
-                        PeerResponse::Overloaded => Some(Error::Overloaded),
-                        PeerResponse::FlightFull => Some(Error::FlightFull),
-                        PeerResponse::Unavailable => Some(Error::Unavailable),
-                        PeerResponse::VersionUnavailable => Some(Error::VersionUnavailable),
-                        PeerResponse::StaleMembership => Some(Error::IncompatibleMembership),
-                        _ => None,
+                        PeerResponse::Miss => None,
+                        response => match super::response_error(response) {
+                            Some(
+                                error @ (Error::Overloaded
+                                | Error::FlightFull
+                                | Error::Unavailable
+                                | Error::VersionUnavailable
+                                | Error::IncompatibleMembership),
+                            ) => Some(error),
+                            _ => None,
+                        },
                     };
                     if let Some(error) = error {
                         self.observer.record(
@@ -2679,7 +2670,6 @@ impl CandidatePolicy {
     ) {
         let kind = match operation {
             PeerOperation::Page { .. } => CandidateOperation::Page,
-            PeerOperation::Bootstrap { .. } => CandidateOperation::Bootstrap,
             PeerOperation::Metadata { .. } => CandidateOperation::Metadata,
             PeerOperation::Subscribe { .. } => CandidateOperation::Subscribe,
             PeerOperation::Prefetch { .. } => CandidateOperation::Page,
@@ -2857,7 +2847,6 @@ fn operation_identity(operation: &PeerOperation) -> (&ObjectId, PageNumber) {
         ),
         PeerOperation::Page { page, .. } => (&page.version.object, page.number),
         PeerOperation::Metadata { object, .. } => (object, PageNumber(0)),
-        PeerOperation::Bootstrap { object, .. } => (object, PageNumber(0)),
         PeerOperation::Prefetch { version, action } => (
             &version.object,
             PageNumber(action.pages().first().copied().unwrap_or(0)),
@@ -2868,10 +2857,6 @@ fn copy_operation(operation: &PeerOperation, mode: FetchMode) -> PeerOperation {
     match operation {
         PeerOperation::Subscribe { subscription, .. } => PeerOperation::Subscribe {
             subscription: subscription.clone(),
-            mode,
-        },
-        PeerOperation::Bootstrap { object, .. } => PeerOperation::Bootstrap {
-            object: object.clone(),
             mode,
         },
         PeerOperation::Page { page, .. } => PeerOperation::Page {
@@ -2901,7 +2886,6 @@ pub(crate) fn operation_kind(operation: &PeerOperation) -> racer_core::read::Ope
         PeerOperation::Metadata { selector, .. } => OperationKind::Metadata {
             fresh: matches!(selector, MetadataSelector::Fresh),
         },
-        PeerOperation::Bootstrap { .. } => OperationKind::Bootstrap,
         PeerOperation::Prefetch { .. } => OperationKind::Prefetch,
     }
 }
@@ -2939,24 +2923,6 @@ fn validate_payload(response: &PeerResponse, operation: &PeerOperation) -> Resul
                 .immutable()
                 .validate_page(ciphertext.envelope())
                 .map_err(Error::from)
-        }
-        (
-            PeerResponse::Bootstrap {
-                metadata,
-                page_zero,
-            },
-            PeerOperation::Bootstrap { object, .. },
-        ) if &metadata.version.object == object => {
-            if let Some(page) = page_zero {
-                metadata.immutable().validate_page(page.envelope())?;
-                if page.envelope().page.number.0 != 0 {
-                    return Err(Error::CorruptRecord);
-                }
-            }
-            if page_zero.is_some() != (metadata.length != 0) {
-                return Err(Error::CorruptRecord);
-            }
-            Ok(())
         }
         (
             PeerResponse::Page {
@@ -4319,7 +4285,6 @@ pub(super) mod tests {
             Box::pin(async move {
                 let copy = match request.operation {
                     PeerOperation::Subscribe { mode, .. }
-                    | PeerOperation::Bootstrap { mode, .. }
                     | PeerOperation::Page { mode, .. }
                     | PeerOperation::Metadata { mode, .. } => {
                         matches!(mode, FetchMode::CopyOnly)

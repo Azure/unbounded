@@ -481,16 +481,15 @@ impl Application {
         self.discovered_nics = crate::rdma::inventory();
         let mut plan = AffinityPlan::discover(&self.config)?;
         log_worker_plan("planned", &plan);
-        // Defaulted limits are stated per worker. Scale them to node-wide totals
-        // before sizing partitions them back out, so lane budgets stay constant
-        // as cores are added instead of shrinking until workers are shed. Then
-        // fit the defaults to node memory and descriptors at the planned count;
-        // shedding workers afterwards only needs fewer descriptors.
+        // Limits are stated per worker. Scale them to node-wide totals before
+        // sizing partitions them back out, so lane budgets stay constant as
+        // cores are added instead of shrinking until workers are shed. Then fit
+        // them to node memory and descriptors at the planned count; shedding
+        // workers afterwards only needs fewer descriptors.
         let memory = crate::sizing::MemoryFacts::read();
         let nofile_hard = crate::fd_limit::hard_limit()?;
         let config = Arc::get_mut(&mut self.config).ok_or(Error::Internal)?;
-        let unset = config.scaled_limits;
-        config.scale_limits(plan.pairs.len())?;
+        config.limits = crate::sizing::scale(&config.limits, plan.pairs.len())?;
         let floors = worker_floors(
             &config.limits,
             plan.pairs.len() as u64,
@@ -498,7 +497,6 @@ impl Application {
         );
         crate::sizing::fit(
             &mut config.limits,
-            &unset,
             plan.pairs.len(),
             config.enable_rdma,
             &floors,
@@ -2338,8 +2336,6 @@ impl WorkerApplication {
             .sweep_unavailable(racer_core::cache::EXPIRY_BATCH);
         let index = self.store.writer.index();
         index.sweep_unavailable(racer_core::cache::EXPIRY_BATCH);
-        // Release expired hard holds, a bounded batch per turn.
-        index.expire_holds(racer_core::cache::EXPIRY_BATCH);
         self.memory.buffers().maintain_idle_buffers(now);
     }
 
@@ -2494,7 +2490,7 @@ impl WorkerApplication {
                     .is_none_or(|last| now.duration_since(last) >= Duration::from_secs(60))
                 {
                     eprintln!(
-                        "racer: worker={} stage=placement-maintenance status=blocked retry_ms=100 action=check-inflight-requests-or-increase-RACER_PLACEMENT_CACHE_BYTES",
+                        "racer: worker={} stage=placement-maintenance status=blocked retry_ms=100 action=check-inflight-requests-or-increase-placement-cache-bytes",
                         self.worker.0
                     );
                     self.placement_warning = Some(now);
@@ -3361,9 +3357,6 @@ impl WorkerApplication {
     /// Report this worker's current resources and credential lifetime.
     fn observe_health(&self) -> Result<()> {
         let node = &self.node;
-        self.telemetry
-            .metrics
-            .observe_held(self.store.writer.index().held_snapshot());
         self.store.writer.observe_disks();
         self.store.writer.observe_cache_disks(&self.caches);
         self.telemetry
@@ -3989,27 +3982,26 @@ mod lifecycle_policy_tests {
     #[test]
     fn exact_helper_counts_preserve_successful_per_io_budgets() {
         let make = |helpers: usize| {
-            let config = Config::from_lookup(|name| {
+            let mut config = Config::from_lookup(|name| {
                 Ok(match name {
                     "RACER_CLUSTER_ID" => Some("00000000-0000-4000-8000-000000000001".into()),
                     "RACER_CONTROL_ENDPOINT" => Some("https://control.example".into()),
                     "RACER_ENABLE_RDMA" => Some("false".into()),
-                    "RACER_IO_WORKERS" => Some("20".into()),
-                    "RACER_CRYPTO_HELPERS" => Some(helpers.to_string()),
                     "RACER_MAX_THREADS" => Some((20 + helpers).to_string()),
                     "RACER_PLAINTEXT_BYTES" => Some("4294967296".into()),
                     "RACER_CIPHERTEXT_BYTES" => Some("8589934592".into()),
                     "RACER_DIRTY_BYTES" => Some("1073741824".into()),
                     // Each worker funds the 1 MiB diagnostic response buffers.
                     "RACER_REQUEST_CONTEXT_BYTES" => Some("536870912".into()),
-                    "RACER_QUEUE_ENTRIES"
-                    | "RACER_CLIENT_CONNECTIONS"
-                    | "RACER_OUTBOUND_CONNECTIONS" => Some("1024".into()),
-                    "RACER_RELAY_TRANSFERS" => Some("64".into()),
+                    "RACER_QUEUE_ENTRIES" | "RACER_CLIENT_CONNECTIONS" => Some("1024".into()),
                     _ => None,
                 })
             })
             .unwrap();
+            config.io_workers = Some(20);
+            config.crypto_helpers = Some(helpers);
+            config.limits.outbound_connections = NonZeroUsize::new(1024).unwrap();
+            config.limits.relay_transfers = NonZeroUsize::new(64).unwrap();
             let mut plan = AffinityPlan::from_topology(
                 &config,
                 crate::affinity::EffectiveTopology {
@@ -4074,7 +4066,7 @@ mod lifecycle_policy_tests {
             max_threads: plan.max_threads,
             owner_cpu: None,
         };
-        config.scale_limits(plan.pairs.len()).unwrap();
+        config.limits = crate::sizing::scale(&config.limits, plan.pairs.len()).unwrap();
         let limits = size_workers_configured(&config.limits, &mut plan, false, true).unwrap();
         size_workers_configured(&config.limits, &mut ordinary_plan, false, false).unwrap();
         assert_eq!(plan.pairs.len(), ordinary_plan.pairs.len());
@@ -4133,7 +4125,7 @@ mod lifecycle_policy_tests {
             max_threads: enabled.max_threads,
             owner_cpu: None,
         };
-        config.scale_limits(enabled.pairs.len()).unwrap();
+        config.limits = crate::sizing::scale(&config.limits, enabled.pairs.len()).unwrap();
         size_workers_configured(&config.limits, &mut enabled, false, true).unwrap();
         size_workers_configured(&config.limits, &mut disabled, false, false).unwrap();
         assert_eq!(enabled.pairs.len(), 10);
@@ -4192,7 +4184,7 @@ pub(crate) fn origin_pool_capacity(configured: usize, outbound: usize) -> usize 
 /// Per-worker memory-pressure state. Every worker applies the shared level;
 /// only the sampling worker owns the cgroup monitor and trims the allocator.
 struct WorkerPressure {
-    /// None when `RACER_MEMORY_PRESSURE=false`.
+    /// None when memory-pressure monitoring is disabled.
     shared: Option<crate::pressure::SharedPressure>,
     responder: crate::pressure::PressureResponder,
     monitor: Option<crate::pressure::PressureMonitor>,

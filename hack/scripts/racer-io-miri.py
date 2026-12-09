@@ -31,14 +31,6 @@ GROUPS = {
         "xthread::spsc::tests::non_power_of_two_capacity_wraps_without_overwriting",
         "xthread::spsc::tests::wakeups_cover_capacity_data_and_close",
     ]),
-    "mailbox": ("racer-io", [
-        "xthread::mailbox::tests::calls_round_trip_and_credits_return_on_response",
-        "xthread::mailbox::tests::dropped_responders_fail_only_their_call",
-        "xthread::mailbox::tests::abandoned_replies_hand_values_back_and_release_credits",
-        "xthread::mailbox::tests::close_rejects_new_messages_and_keeps_queued_ones",
-        "xthread::mailbox::tests::credits_wake_waiters_and_senders_notify_from_other_threads",
-        "xthread::mailbox::tests::many_producers_deliver_every_call",
-    ]),
     "offload": ("racer-io", [
         "xthread::offload::tests::admission_raw_waker_and_scope_destructors_reenter_without_borrows",
         "xthread::offload::tests::registry_raw_waker_clone_drop_and_wake_allow_mutating_reentry",

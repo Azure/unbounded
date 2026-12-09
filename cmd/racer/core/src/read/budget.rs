@@ -1,11 +1,9 @@
 //! Acquisition credits: deadline, attempts, and route links.
 
 use crate::read::{Error, Result};
-use racer_wire::control::NodeId;
-use racer_wire::object::model::{ObjectId, PageNumber};
 use std::time::Instant;
 
-/// Original acquisition budget, owned by one metadata/bootstrap operation or page acquisition.
+/// Original acquisition budget, owned by one metadata operation or page acquisition.
 /// Retry never rebuilds one from defaults; fanout partitions credits, and route attempts charge
 /// actual forwarded links. No Clone: a replacement caller uses its own remaining credits.
 /// ```compile_fail
@@ -401,10 +399,10 @@ mod budget_tests {
 // Overflow fan-out for hot pages. An owner streaming [`hot_page_bodies`] bodies sheds further
 // readers ([`shed_hot_page`]), except its column mates in the page's pool and the other owners; a
 // shed non-owner asks its mesh helper ([`mesh_helper`], [`crate::read::walk::WalkConfig::helper`]):
-// the middle node of its primary path to the owner, a column mate of the owner. [`fanout_helper`]
-// and [`is_helper`] are the v1 hashed helpers, kept for comparison. A helper probe spends its own grant
-// of [`HELPER_ATTEMPTS`], never the walk's, and only walks starting with [`HELPER_MIN_ATTEMPTS`] may ask one, so requests
-// never chain. Helpers are non-owners, so they never reach origin.
+// the middle node of its primary path to the owner, a column mate of the owner. A helper probe
+// spends its own grant of [`HELPER_ATTEMPTS`], never the walk's, and only walks starting with
+// [`HELPER_MIN_ATTEMPTS`] may ask one, so requests never chain. Helpers are non-owners, so they
+// never reach origin.
 
 /// Attempts of a helper probe's own grant (`walk::helper_grant`): the exchange plus the helper's
 /// own walk of the owners.
@@ -417,16 +415,7 @@ pub const HELPER_LINKS: u8 = 8;
 /// [`HELPER_ATTEMPTS`], so a helper never asks another helper.
 pub const HELPER_MIN_ATTEMPTS: u32 = HELPER_ATTEMPTS + 1;
 
-/// Most helpers one page has.
-pub const MAX_HELPERS: usize = 256;
-
 const _: () = assert!(HELPER_MIN_ATTEMPTS > HELPER_ATTEMPTS);
-
-/// Helpers per page for a membership of `members`: the integer square root, at most
-/// [`MAX_HELPERS`]. With `n` readers, owners and each helper then send about `sqrt(n)` copies.
-pub fn fanout_width(members: usize) -> usize {
-    members.isqrt().min(MAX_HELPERS)
-}
 
 /// FNV-1a: stable across processes and builds, unlike `DefaultHasher`, so
 /// every node picks the same helpers for a page.
@@ -514,14 +503,6 @@ impl HotPageLimits {
             exempt_cap: hot_page_exempt_bodies(threshold),
         }
     }
-
-    /// v1: hashed helpers are never shed.
-    pub const fn v1(threshold: usize) -> Self {
-        Self {
-            threshold,
-            exempt_cap: usize::MAX,
-        }
-    }
 }
 
 /// Most bodies of one page an owner writes before it sheds its column mates too (the `exempt_cap`
@@ -565,141 +546,9 @@ pub fn helper_start(reader: &[u8]) -> usize {
     (fnv(&[b"racer/mesh-helper", reader]) % 3) as usize
 }
 
-/// v1: whether the member at `position` is one of `page`'s hashed helpers (any
-/// reader may pick it; see [`fanout_helper`]). At most [`fanout_width`] hashes.
-pub fn is_helper(object: &ObjectId, page: PageNumber, position: usize, members: usize) -> bool {
-    let cache = object.cache.0.as_bytes();
-    let key = &object.key.0[..];
-    let number = page.0.to_le_bytes();
-    (0..fanout_width(members) as u64)
-        .any(|j| fnv(&[cache, key, &number, &j.to_le_bytes()]) as usize % members == position)
-}
-
-/// v1 hashed helper (superseded by [`mesh_helper`]).
-/// Position (in membership order) of the member `requester` asks to acquire `page` for it, or
-/// `None` when the membership has no eligible helper. `excluded(position)` must be true for the
-/// page's owners and the requester. Starting at `hash(requester, page) % width`, takes the first
-/// non-excluded `preferred` (direct neighbor) helper, else the first non-excluded one; scans at
-/// most [`fanout_width`] helpers.
-pub fn fanout_helper(
-    object: &ObjectId,
-    page: PageNumber,
-    requester: &NodeId,
-    members: usize,
-    excluded: impl Fn(usize) -> bool,
-    preferred: impl Fn(usize) -> bool,
-) -> Option<usize> {
-    let width = fanout_width(members);
-    if width == 0 {
-        return None;
-    }
-    let cache = object.cache.0.as_bytes();
-    let key = &object.key.0[..];
-    let number = page.0.to_le_bytes();
-    let start = fnv(&[requester.0.as_bytes(), cache, key, &number]) as usize % width;
-    let mut first = None;
-    for offset in 0..width {
-        let j = ((start + offset) % width) as u64;
-        let position = fnv(&[cache, key, &number, &j.to_le_bytes()]) as usize % members;
-        if excluded(position) {
-            continue;
-        }
-        if preferred(position) {
-            return Some(position);
-        }
-        first.get_or_insert(position);
-    }
-    first
-}
-
 #[cfg(test)]
 mod fanout_tests {
     use super::*;
-    use racer_wire::control::CacheId;
-    use racer_wire::object::model::CacheKey;
-
-    fn object() -> ObjectId {
-        ObjectId {
-            cache: CacheId("cache".into()),
-            key: CacheKey([7; 32]),
-        }
-    }
-
-    #[test]
-    fn width_is_square_root_and_bounded() {
-        assert_eq!(fanout_width(0), 0);
-        assert_eq!(fanout_width(3), 1);
-        assert_eq!(fanout_width(5_000), 70);
-        assert_eq!(fanout_width(50_000), 223);
-        assert_eq!(fanout_width(1_000_000), MAX_HELPERS);
-    }
-
-    #[test]
-    fn readers_converge_on_at_most_width_helpers_and_never_excluded_ones() {
-        let members = 5_000;
-        let owners = [7usize, 11, 13];
-        let mut chosen = std::collections::BTreeSet::new();
-        for r in 0..members {
-            let requester = NodeId(format!("node-{r}"));
-            let helper = fanout_helper(
-                &object(),
-                PageNumber(3),
-                &requester,
-                members,
-                |p| owners.contains(&p) || p == r,
-                |_| false,
-            )
-            .expect("helper");
-            assert!(!owners.contains(&helper) && helper != r);
-            chosen.insert(helper);
-        }
-        // Each reader may skip at most its own position, so the page's helper
-        // set is the width plus at most a handful of substitutes.
-        assert!(chosen.len() <= fanout_width(members) + owners.len() + 1);
-        assert!(chosen.len() >= fanout_width(members) / 2);
-        // Deterministic across calls (and processes: FNV, not DefaultHasher).
-        let a = fanout_helper(
-            &object(),
-            PageNumber(3),
-            &NodeId("x".into()),
-            members,
-            |_| false,
-            |_| false,
-        );
-        let b = fanout_helper(
-            &object(),
-            PageNumber(3),
-            &NodeId("x".into()),
-            members,
-            |_| false,
-            |_| false,
-        );
-        assert_eq!(a, b);
-    }
-
-    #[test]
-    fn every_chosen_helper_is_recognized_and_few_others_are() {
-        let members = 5_000;
-        let mut helpers = 0;
-        for r in 0..members {
-            let requester = NodeId(format!("node-{r}"));
-            let h = fanout_helper(
-                &object(),
-                PageNumber(9),
-                &requester,
-                members,
-                |p| p == r,
-                |p| p % 7 == r % 7,
-            )
-            .expect("helper");
-            assert!(is_helper(&object(), PageNumber(9), h, members));
-        }
-        for p in 0..members {
-            helpers += usize::from(is_helper(&object(), PageNumber(9), p, members));
-        }
-        assert!(helpers <= fanout_width(members), "{helpers}");
-    }
-
     #[test]
     fn mesh_helper_is_the_first_eligible_owner_delegate() {
         // Reader 9; owner 1 shares its column (no helper), owner 2's delegate is 20.
@@ -759,7 +608,7 @@ mod fanout_tests {
                 || helper,
                 streaming,
                 all,
-                HotPageLimits::v1(n),
+                HotPageLimits::mesh(n),
             )
         };
         for n in [hot_page_bodies(1 << 20), hot_page_bodies(16 << 20)] {
@@ -815,7 +664,6 @@ mod fanout_tests {
         let low = shed_hot_page(&[0, 1], &0, &9, || true, n - 1, n - 1, limits);
         assert!(!low);
         assert_eq!(hot_page_exempt_bodies(usize::MAX), usize::MAX);
-        assert_eq!(HotPageLimits::v1(n).exempt_cap, usize::MAX);
     }
 
     #[test]
@@ -833,68 +681,5 @@ mod fanout_tests {
             let bodies = hot_page_bodies(page) as u64;
             assert!(bodies * page <= HOT_PAGE_QUEUE_BYTES.max(page * HOT_PAGE_MIN_BODIES as u64));
         }
-    }
-
-    #[test]
-    fn a_neighbor_helper_is_preferred_but_never_required() {
-        let members = 5_000;
-        let r = NodeId("r".into());
-        let all: Vec<usize> = (0..members)
-            .filter(|p| is_helper(&object(), PageNumber(4), *p, members))
-            .collect();
-        let pick = |neighbor: usize| {
-            fanout_helper(
-                &object(),
-                PageNumber(4),
-                &r,
-                members,
-                |_| false,
-                |p| p == neighbor,
-            )
-        };
-        // Each helper of the page is chosen when it is the only neighbor.
-        for neighbor in &all {
-            assert_eq!(pick(*neighbor), Some(*neighbor));
-        }
-        // A neighbor outside the helper set is never chosen.
-        let outside = (0..members).find(|p| !all.contains(p)).unwrap();
-        let chosen = pick(outside).unwrap();
-        assert!(all.contains(&chosen));
-        // An excluded neighbor is never chosen.
-        let excluded = all[0];
-        let chosen = fanout_helper(
-            &object(),
-            PageNumber(4),
-            &r,
-            members,
-            |p| p == excluded,
-            |p| p == excluded,
-        )
-        .unwrap();
-        assert_ne!(chosen, excluded);
-    }
-
-    #[test]
-    fn no_helper_when_everyone_is_excluded_or_membership_is_empty() {
-        let r = NodeId("r".into());
-        assert_eq!(
-            fanout_helper(&object(), PageNumber(0), &r, 0, |_| false, |_| false),
-            None
-        );
-        assert_eq!(
-            fanout_helper(&object(), PageNumber(0), &r, 4, |_| true, |_| true),
-            None
-        );
-    }
-
-    #[test]
-    fn different_pages_use_different_helpers() {
-        let r = NodeId("r".into());
-        let helpers: std::collections::BTreeSet<_> = (0..64)
-            .filter_map(|p| {
-                fanout_helper(&object(), PageNumber(p), &r, 5_000, |_| false, |_| false)
-            })
-            .collect();
-        assert!(helpers.len() > 32);
     }
 }

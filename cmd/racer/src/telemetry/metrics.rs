@@ -33,8 +33,6 @@ pub struct Metrics {
 
     retention: crate::telemetry::primitives::SnapshotShards<crate::retention::Snapshot>,
 
-    held: crate::telemetry::primitives::SnapshotShards<crate::store::catalog::HeldSnapshot>,
-
     disks: crate::telemetry::primitives::SnapshotShards<Vec<DiskUsage>>,
 
     memory: Arc<MemoryShards>,
@@ -222,11 +220,6 @@ const CACHE_DISK_METRICS: [&str; 2] = [
     "racer_cache_disk_resident_bytes",
     "racer_cache_disk_share_bytes",
 ];
-pub(super) const HELD_METRICS: [(&str, &str); 3] = [
-    ("racer_held_pages", "gauge"),
-    ("racer_held_payload_bytes", "gauge"),
-    ("racer_held_segments", "gauge"),
-];
 const DISK_CLASS_METRICS: [&str; 5] = [
     "racer_disk_class_publications_total",
     "racer_disk_class_published_payload_bytes_total",
@@ -285,7 +278,6 @@ metrics! { Event, EVENTS, EVENT_COUNT;
             Self::DiagnosticIoError => "racer_diagnostic_io_errors_total",
             Self::DiagnosticTimeout => "racer_diagnostic_timeouts_total",
             Self::PageDecrypt => "racer_page_decrypts_total",
-            Self::PeerBootstrap => "racer_peer_bootstraps_total",
             Self::DiagnosticFailures => "racer_diagnostic_failures_total",
             Self::DeliveryDirectBytes => "racer_delivery_direct_bytes_total",
             Self::DeliveryBytes => "racer_delivery_bytes_total",
@@ -650,24 +642,6 @@ fn log_request_failure(failure: Option<crate::error::Error>) {
 /// Least time between client-request failure log lines on one thread.
 const FAILURE_LOG_INTERVAL: Duration = Duration::from_secs(10);
 impl Metrics {
-    pub(crate) fn observe_held(&self, snapshot: crate::store::catalog::HeldSnapshot) {
-        self.held.replace(self.shard, snapshot);
-    }
-
-    fn write_held(&self, out: &mut impl Write) -> std::fmt::Result {
-        let mut totals = [0u64; 3];
-        for snapshot in self.held.snapshots() {
-            for (total, value) in
-                totals
-                    .iter_mut()
-                    .zip([snapshot.pages, snapshot.payload_bytes, snapshot.segments])
-            {
-                *total = total.saturating_add(value);
-            }
-        }
-        crate::telemetry::primitives::metrics::Exposition::new(HELD_METRICS).write(out, totals)
-    }
-
     /// Node-wide prefetch counters.
     pub(crate) fn prefetch(&self) -> &Arc<crate::prefetch::metrics::PrefetchMetrics> {
         &self.prefetch
@@ -951,7 +925,6 @@ impl Metrics {
         }
         let admission: Arc<[_]> = (0..count).map(|_| OnceLock::new()).collect();
         let retention = crate::telemetry::primitives::SnapshotShards::new(count);
-        let held = crate::telemetry::primitives::SnapshotShards::new(count);
         let disks = crate::telemetry::primitives::SnapshotShards::new(count);
         let memory = Arc::new(MemoryShards {
             staging: crate::telemetry::primitives::SnapshotShards::new(count),
@@ -969,7 +942,6 @@ impl Metrics {
                 core,
                 admission: admission.clone(),
                 retention: retention.clone(),
-                held: held.clone(),
                 disks: disks.clone(),
                 memory: memory.clone(),
                 cache_disks: cache_disks.clone(),
@@ -1170,7 +1142,7 @@ pub(crate) struct Exposition<'a> {
 
 impl Exposition<'_> {
     /// Fixed sections before the per-cache series.
-    const HEAD: usize = 6;
+    const HEAD: usize = 5;
     /// Fixed sections after the per-cache series.
     const TAIL: usize = 3;
 
@@ -1183,13 +1155,12 @@ impl Exposition<'_> {
         match self.stage {
             0 => metrics.core.write_prometheus(out)?,
             1 => metrics.write_retention(out)?,
-            2 => metrics.write_held(out)?,
-            3 => metrics.write_disks(out)?,
-            4 => {
+            2 => metrics.write_disks(out)?,
+            3 => {
                 metrics.write_memory(out)?;
                 Metrics::write_host_read_mappings(out)?;
             }
-            5 => metrics.write_worker_pools(out)?,
+            4 => metrics.write_worker_pools(out)?,
             stage => {
                 let caches = self
                     .caches
@@ -1217,71 +1188,6 @@ impl Exposition<'_> {
         }
         self.stage += 1;
         Ok(true)
-    }
-}
-
-#[cfg(test)]
-mod held_metric_tests {
-    use super::*;
-
-    #[test]
-    fn held_worker_snapshots_replace_aggregate_saturate_and_survive_failed_output() {
-        use crate::store::catalog::HeldSnapshot;
-        let workers = Metrics::for_workers(2).unwrap();
-        let snapshot = HeldSnapshot {
-            pages: 2,
-            payload_bytes: 17,
-            segments: 1,
-        };
-        workers[0].observe_held(snapshot);
-        workers[0].observe_held(snapshot);
-        workers[1].observe_held(snapshot);
-        let mut output = String::new();
-        workers[1].write_prometheus(&mut output).unwrap();
-        for (name, value) in HELD_METRICS.into_iter().zip([4, 34, 2]) {
-            assert!(output.contains(&format!("# TYPE {} gauge\n{} {value}\n", name.0, name.0)));
-        }
-        workers[0].observe_held(HeldSnapshot::default());
-        output.clear();
-        workers[0].write_held(&mut output).unwrap();
-        assert!(output.contains("racer_held_payload_bytes 17\n"));
-        for worker in &workers {
-            worker.observe_held(HeldSnapshot {
-                pages: u64::MAX,
-                payload_bytes: u64::MAX,
-                segments: u64::MAX,
-            });
-        }
-        struct Full;
-        impl Write for Full {
-            fn write_str(&mut self, _: &str) -> std::fmt::Result {
-                Err(std::fmt::Error)
-            }
-        }
-        assert!(workers[1].write_held(&mut Full).is_err());
-        output.clear();
-        workers[0].write_held(&mut output).unwrap();
-        for (name, _) in HELD_METRICS {
-            assert!(output.contains(&format!("{name} {}\n", u64::MAX)));
-        }
-    }
-
-    #[test]
-    fn prefetch_metrics_are_exported_with_priority_labels_only() {
-        let telemetry = Telemetry::default();
-        telemetry.metrics.prefetch().add(
-            crate::prefetch::metrics::Counter::RequestedBytes,
-            crate::prefetch::Priority::High,
-            5,
-        );
-        let mut output = String::new();
-        assert!(matches!(
-            get(&telemetry, "/metrics", true, &mut output),
-            Ok(Response::Metrics)
-        ));
-        assert!(output.contains("racer_prefetch_requested_bytes_total{priority=\"high\"} 5\n"));
-        assert!(!output.contains("racer_warm_"));
-        assert!(output.len() < MAX_RESPONSE_BYTES);
     }
 }
 
@@ -1524,6 +1430,24 @@ mod retention_metric_tests {
             assert!(output.contains("racer_retention_qualified_total 5\n"));
             assert!(output.len() < MAX_RESPONSE_BYTES);
         }
+    }
+
+    #[test]
+    fn prefetch_metrics_are_exported_with_priority_labels_only() {
+        let telemetry = Telemetry::default();
+        telemetry.metrics.prefetch().add(
+            crate::prefetch::metrics::Counter::RequestedBytes,
+            crate::prefetch::Priority::High,
+            5,
+        );
+        let mut output = String::new();
+        assert!(matches!(
+            get(&telemetry, "/metrics", true, &mut output),
+            Ok(Response::Metrics)
+        ));
+        assert!(output.contains("racer_prefetch_requested_bytes_total{priority=\"high\"} 5\n"));
+        assert!(!output.contains("racer_warm_"));
+        assert!(output.len() < MAX_RESPONSE_BYTES);
     }
 }
 
@@ -2042,7 +1966,6 @@ mod tests {
                 EVENT_COUNT
                     + GAUGE_COUNT
                     + RETENTION_METRICS.len()
-                    + HELD_METRICS.len()
                     + HOST_READ_MAPPING_LINES
                     + crate::prefetch::metrics::SAMPLE_LINES
                     + DISK_CLASS_METRICS.len() * 2
@@ -2117,7 +2040,6 @@ mod tests {
                         EVENT_COUNT
                             + GAUGE_COUNT
                             + RETENTION_METRICS.len()
-                            + HELD_METRICS.len()
                             + HOST_READ_MAPPING_LINES
                             + crate::prefetch::metrics::SAMPLE_LINES
                             + DISK_CLASS_METRICS.len() * 2

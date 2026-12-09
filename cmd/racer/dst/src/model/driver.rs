@@ -75,7 +75,7 @@ pub(super) fn core(
             hedge: false,
             walk_only: false,
             scope: budget.deadline,
-            features: Features::PRODUCTION,
+            stale_wait: true,
         };
         let versions = v.borrow();
         let version = versions.adopted(node);

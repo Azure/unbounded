@@ -198,7 +198,7 @@ An owner with more than `HOT_PAGE_QUEUE_BYTES` of queued egress for one page she
 with `Overloaded`, and readers fetch from the page's helpers instead
 (`core/src/read/budget.rs`). The limit is in bytes so it means the same backlog for 1 MiB
 simulated pages and 16 MiB production pages. A page is sent by at most `REPLICAS` owners plus
-`fanout_width` helpers.
+their mesh helpers.
 
 ### Route budget
 

@@ -38,6 +38,7 @@ use racer_io::ring::IoBuffer;
 use racer_wire::control::CacheId;
 use std::collections::BTreeMap;
 use std::collections::VecDeque;
+use std::future::Future;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::task::Context;
@@ -48,6 +49,43 @@ pub mod direct;
 pub mod listener;
 pub mod origin_directory;
 mod prefetch;
+
+/// One in-flight hangup watch for a client connection. The caller owns the
+/// child scope and decides how a completed poll affects its request.
+pub(super) struct DisconnectWatch<'a> {
+    watcher: Option<Operation<'a, u32>>,
+}
+
+impl<'a> DisconnectWatch<'a> {
+    pub(super) fn new(
+        io: &'a HttpIo,
+        connection: &ConnectionLease,
+        scope: &'a RequestScope,
+    ) -> Self {
+        Self {
+            watcher: Some(io.disconnected(connection, scope)),
+        }
+    }
+
+    /// Poll the watch. A completed result is returned once.
+    pub(super) fn poll(&mut self, cx: &mut Context<'_>) -> Option<Result<u32>> {
+        let watcher = self.watcher.as_mut()?;
+        match watcher.as_mut().poll(cx) {
+            Poll::Ready(result) => {
+                self.watcher = None;
+                Some(result)
+            }
+            Poll::Pending => None,
+        }
+    }
+
+    /// Fence the underlying reactor operation before reusing the connection.
+    pub(super) async fn finish(mut self) {
+        if let Some(watcher) = self.watcher.take() {
+            let _ = watcher.await;
+        }
+    }
+}
 
 pub use direct::DIRECT_WINDOW_PAGES;
 use direct::DetachedDelivery;
@@ -181,7 +219,8 @@ async fn handle_read_result(
         .get()
         .saturating_sub(responses.io.reactor().in_flight())
         > 4;
-    let mut watch = watch_room.then(|| responses.io.disconnected(&connection, &watch_scope));
+    let mut watch =
+        watch_room.then(|| DisconnectWatch::new(&responses.io, &connection, &watch_scope));
     let mut poll_disconnect = !watch_room;
     let mut send = if let Some(sink) = sink {
         responses.send_direct(
@@ -206,8 +245,7 @@ async fn handle_read_result(
         if let Poll::Ready(result) = send.as_mut().poll(cx) {
             return Poll::Ready(result);
         }
-        if let Some(Poll::Ready(result)) = watch.as_mut().map(|watch| watch.as_mut().poll(cx)) {
-            watch = None;
+        if let Some(result) = watch.as_mut().and_then(|watch| watch.poll(cx)) {
             match result {
                 Ok(events)
                     if events & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) as u32 == 0 =>
@@ -235,7 +273,7 @@ async fn handle_read_result(
     // Fence the watch before returning a reusable connection or releasing its slot.
     let _ = watch_scope.cancel();
     if let Some(watch) = watch {
-        let _ = watch.await;
+        watch.finish().await;
     }
     match result {
         Ok(connection) => Ok(Some(connection)),

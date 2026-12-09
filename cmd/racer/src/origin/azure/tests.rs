@@ -2,7 +2,9 @@ use super::response::response;
 use super::*;
 use crate::config::Limits;
 use crate::model::PAGE_BYTES;
-use crate::model::{CacheKey, ContentType, RequestId};
+use crate::model::{CacheKey, ContentType, PageNumber, RequestId};
+use crate::origin::Origin;
+use crate::read::candidates::OriginAuthority;
 use crate::security::OpaqueMetadata;
 use futures::executor::block_on;
 use racer_io::ring::IoBuffer;
@@ -851,16 +853,6 @@ mod router {
     struct Adapter(Cell<usize>);
 
     impl Origin for Rc<Adapter> {
-        fn bootstrap_reserved<'a>(
-            &'a self,
-            _: &'a OriginAuthority,
-            _: &'a OriginContext,
-            _: flow_control::Charge<AdmissionPolicy>,
-            _: &'a RequestScope,
-        ) -> Operation<'a, MetadataReply> {
-            self.0.set(self.0.get() + 1);
-            Box::pin(async { Err(Error::NotImplemented) })
-        }
         fn page_reserved<'a>(
             &'a self,
             _: &'a OriginAuthority,
@@ -1020,19 +1012,15 @@ mod router {
                 .reserve(Some(&cache), ResourceClass::Plaintext, PAGE_BYTES as usize)
                 .unwrap()
         };
-        h.blob(206, 5, Some("bytes 0-4/5".into()), &[]);
         h.blob(200, 5, None, &[]);
         h.blob(206, 5, Some("bytes 0-4/5".into()), &[]);
-        let (bootstrap, page_reservation) = (reserve(), reserve());
+        let page_reservation = reserve();
         let page = page(&context, 0);
         let (router, adapter, fake) = router(h, true);
-        let reply =
-            block_on(router.bootstrap_reserved(&authority, &context, bootstrap, &scope())).unwrap();
-        assert_eq!(reply.metadata.length, 5);
         block_on(router.metadata(&authority, &context, MetadataSelector::Fresh, &scope())).unwrap();
         block_on(router.page_reserved(&authority, &context, &page, page_reservation, &scope()))
             .unwrap();
-        assert_eq!(fake.sent.borrow().len(), 3);
+        assert_eq!(fake.sent.borrow().len(), 2);
         assert_eq!(adapter.0.get(), 0);
 
         // Authority is checked before Azure I/O.
@@ -1047,7 +1035,7 @@ mod router {
         let stranger = in_cache(&CacheId("55555555-5555-4555-8555-555555555555".into()));
         let _ = block_on(router.metadata(&authority, &stranger, MetadataSelector::Fresh, &scope()));
         assert_eq!(adapter.0.get(), 1);
-        assert_eq!(fake.sent.borrow().len(), 3);
+        assert_eq!(fake.sent.borrow().len(), 2);
     }
 
     #[test]

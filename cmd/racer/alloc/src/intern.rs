@@ -345,7 +345,6 @@ impl<K: Hash + Eq + Clone> CacheTable<K> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::disk_index::Monotonic;
     use crate::{Alignment, Segments};
 
     fn segments() -> Segments {
@@ -449,10 +448,7 @@ mod tests {
         let written = index.write_complete(writing);
         index.publish(written).unwrap();
         assert_eq!(slots.release_unused(&index, slot), None);
-        let hold = index.hold(&[slot], Monotonic(10), Monotonic(0)).unwrap();
         index.remove(slot).unwrap();
-        assert_eq!(slots.release_unused(&index, slot), None);
-        index.release_hold(hold).unwrap();
         assert_eq!(slots.release_unused(&index, slot), Some(7));
     }
 

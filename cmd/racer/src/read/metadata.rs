@@ -15,7 +15,6 @@ use crate::model::MetadataSelector;
 use crate::model::ObjectId;
 use crate::model::ObjectMetadata;
 use crate::model::ObjectVersion;
-use crate::model::PageId;
 use crate::model::PageNumber;
 #[cfg(test)]
 use crate::model::StrongEtag;
@@ -43,29 +42,7 @@ use std::time::SystemTime;
 // Cohort bounds and purposes live in racer-core.
 use racer_core::read::RefreshPurpose;
 
-/// Peer operation a refresh purpose permits.
-trait PurposeOperation {
-    /// Request only the peer operation permitted by this cohort's purpose.
-    fn operation(&self, object: &ObjectId) -> PeerOperation;
-}
-
-impl PurposeOperation for RefreshPurpose {
-    fn operation(&self, object: &ObjectId) -> PeerOperation {
-        match self {
-            Self::Bootstrap => PeerOperation::Bootstrap {
-                object: object.clone(),
-                mode: FetchMode::Acquire,
-            },
-            Self::Current | Self::Pinned(_) => PeerOperation::Metadata {
-                object: object.clone(),
-                selector: self.selector(),
-                mode: FetchMode::Acquire,
-            },
-        }
-    }
-}
-
-/// Credential-free identity; current metadata and bootstrap never share a leader.
+/// Credential-free identity; current metadata and pins never share a leader.
 type RefreshKey = CohortKey<ObjectId>;
 
 /// Group only requests for the same object, pin, and permitted work.
@@ -76,21 +53,13 @@ fn refresh_key(object: &ObjectId, purpose: &RefreshPurpose) -> RefreshKey {
     }
 }
 
-/// Shared observation and optional page ownership retained through completion.
-#[derive(Clone)]
-struct RefreshOutput {
-    metadata: ObjectMetadata,
-
-    page: Option<crate::memory::AcquiredPage>,
-}
-
 // Match runtime::HashMap's cfg exactly: dependency simulation features must not
 // switch production or integration-test builds to seeded hashing.
 #[cfg(not(any(test, feature = "dst")))]
 type RefreshHashState = std::collections::hash_map::RandomState;
 #[cfg(any(test, feature = "dst"))]
 type RefreshHashState = crate::runtime::HashState;
-type Cohorts = MetadataCohort<ObjectId, Result<RefreshOutput>, (), RefreshHashState, WakeTarget>;
+type Cohorts = MetadataCohort<ObjectId, Result<ObjectMetadata>, RefreshHashState, WakeTarget>;
 
 /// An event of one cohort registration.
 #[derive(Clone, Debug)]
@@ -148,8 +117,7 @@ impl RefreshTable {
 
     fn join(self: &Rc<Self>, key: RefreshKey) -> Result<Registration> {
         let (at, deadline) = (self.at, self.deadline());
-        let joined =
-            self.update(|cohorts, wakes| cohorts.join(&key, at, deadline, 1, |_| Ok(()), wakes));
+        let joined = self.update(|cohorts, wakes| cohorts.join(&key, at, deadline, 1, wakes));
         let member = joined.map_err(|error| match error {
             racer_core::read::Error::FlightFull | racer_core::read::Error::Overloaded => {
                 Error::Overloaded
@@ -204,7 +172,7 @@ impl Registration {
     }
 
     /// Register the latest wake target and elect at most once per waiter.
-    fn event(&self, waker: &Waker) -> Poll<RefreshEvent<Result<RefreshOutput>>> {
+    fn event(&self, waker: &Waker) -> Poll<RefreshEvent<Result<ObjectMetadata>>> {
         let owner = &self.owner;
         // Clone outside the table borrow: a waker's clone may reenter the table.
         let target = WakeTarget(waker.clone());
@@ -242,7 +210,7 @@ impl Registration {
 
     /// Broadcast the leader's result and close admission before waking readers.
     /// The operation owner must call this only after completion, not cancellation.
-    fn finish(&self, result: Result<RefreshOutput>) {
+    fn finish(&self, result: Result<ObjectMetadata>) {
         let owner = &self.owner;
         let Some(started) = owner.started.take() else {
             return;
@@ -425,14 +393,12 @@ impl MetadataService {
     ) -> Operation<'a, ObjectMetadata> {
         Box::pin(async move {
             let mut budget = super::default_budget(scope);
-            Ok(self
-                .resolve_inner(selector.into(), membership, context, scope, &mut budget)
-                .await?
-                .metadata)
+            self.resolve_inner(selector.into(), membership, context, scope, &mut budget)
+                .await
         })
     }
 
-    /// Resolve metadata without requesting a bootstrap body, using caller credits.
+    /// Resolve metadata using caller credits.
     pub fn resolve_with_budget<'a>(
         &'a self,
         selector: MetadataSelector,
@@ -442,10 +408,8 @@ impl MetadataService {
         budget: &'a mut AcquisitionBudget,
     ) -> Operation<'a, ObjectMetadata> {
         Box::pin(async move {
-            Ok(self
-                .resolve_inner(selector.into(), membership, context, scope, budget)
-                .await?
-                .metadata)
+            self.resolve_inner(selector.into(), membership, context, scope, budget)
+                .await
         })
     }
 
@@ -470,18 +434,14 @@ impl MetadataService {
         context: &OriginContext,
         scope: &RequestScope,
         budget: &mut AcquisitionBudget,
-    ) -> Result<RefreshOutput> {
+    ) -> Result<ObjectMetadata> {
         let mut bounded_scope = scope.clone();
         bounded_scope.deadline.0 = scope.deadline.0.min(budget.deadline());
         let scope = &bounded_scope;
         scope.check()?;
         if let Some(metadata) = self.copy_only(purpose.selector(), context, scope).await? {
-            return Ok(RefreshOutput {
-                metadata,
-                page: None,
-            });
+            return Ok(metadata);
         }
-        // HEAD cannot join a body-fetching bootstrap leader or elect one.
         let key = refresh_key(&context.object, &purpose);
         let registration = self.refreshes.join(key)?;
         let deadline = self.deadlines.register(scope.deadline.0)?;
@@ -507,17 +467,7 @@ impl MetadataService {
                     return Err(Error::Unavailable);
                 }
                 let driver_permit = self.candidates.drivers().reserve().map_err(Error::from)?;
-                let mut nonce = [0; 16];
-                self.candidates
-                    .ctx()
-                    .rng
-                    .fill(&mut nonce)
-                    .map_err(|_| Error::Unavailable)?;
-                let attempt = crate::model::AttemptId(nonce);
-                let sealed = self.credentials.seal(context, attempt, scope)?;
-                let owned_context =
-                    self.credentials
-                        .open_charged(sealed, scope.request, attempt)?;
+                let owned_context = self.credentials.local_context(context, scope)?;
                 let service = self.clone();
                 let driver_registration = registration.clone();
                 // Detaching one refresh must not cancel the shared peer
@@ -605,7 +555,7 @@ impl MetadataService {
         context: &OriginContext,
         scope: &RequestScope,
         budget: &mut AcquisitionBudget,
-    ) -> std::result::Result<RefreshOutput, RefreshFailure> {
+    ) -> std::result::Result<ObjectMetadata, RefreshFailure> {
         scope.check()?;
         self.observe_clock()?;
         let clock_epoch = self.clock.borrow().inner.epoch();
@@ -623,59 +573,34 @@ impl MetadataService {
                 .candidates
                 .candidates_scoped(membership.clone(), &context.object, PageNumber(0), scope)
                 .await?;
-            let operation = purpose.operation(&context.object);
+            let operation = PeerOperation::Metadata {
+                object: context.object.clone(),
+                selector: purpose.selector(),
+                mode: FetchMode::Acquire,
+            };
             self.candidates
                 .resolve_with_budget(candidates, context, operation, scope, budget)
                 .await?
         };
-        let mut bootstrap_page = None;
         let metadata = match resolution {
-            CandidateResolution::Copy(response) => match response.response() {
-                PeerResponse::Bootstrap {
-                    metadata,
-                    page_zero,
-                } if matches!(purpose, RefreshPurpose::Bootstrap) => {
-                    if let Some(ciphertext) = page_zero {
-                        bootstrap_page = Some(crate::memory::AcquiredPage::Ciphertext(
-                            crate::memory::UnverifiedPage {
-                                copy: crate::memory::CiphertextCopy {
-                                    metadata: metadata.clone(),
-                                    ciphertext: ciphertext.clone(),
-                                },
-                                disk_token: None,
-                            },
-                        ));
-                    }
+            CandidateResolution::Copy(response) => {
+                let response = response.response();
+                if let PeerResponse::Metadata(metadata) = response {
                     metadata.clone()
-                }
-                PeerResponse::Bootstrap { .. } => return Err(Error::CorruptRecord.into()),
-                PeerResponse::Metadata(metadata) => metadata.clone(),
-                PeerResponse::OriginRejected => {
-                    return Err(RefreshFailure::Rejected(Error::OriginRejected));
-                }
-                PeerResponse::OriginForbidden => {
-                    return Err(RefreshFailure::Rejected(Error::OriginForbidden));
-                }
-                PeerResponse::VersionUnavailable => return Err(Error::VersionUnavailable.into()),
-                PeerResponse::NotFound => return Err(Error::NotFound.into()),
-                PeerResponse::Overloaded => return Err(Error::Overloaded.into()),
-                PeerResponse::FlightFull => return Err(Error::FlightFull.into()),
-                PeerResponse::Miss | PeerResponse::Unavailable => {
-                    return Err(Error::Unavailable.into());
-                }
-                PeerResponse::Page { .. }
-                | PeerResponse::Selected { .. }
-                | PeerResponse::Prefetch(_) => {
+                } else if let Some(error) = super::response_error(response) {
+                    return Err(match error {
+                        Error::OriginRejected | Error::OriginForbidden => {
+                            RefreshFailure::Rejected(error)
+                        }
+                        _ => error.into(),
+                    });
+                } else {
                     return Err(Error::CorruptRecord.into());
                 }
-                PeerResponse::StaleMembership => return Err(Error::IncompatibleMembership.into()),
-            },
+            }
             CandidateResolution::Origin(authority) => {
-                let output = self
-                    .refresh_origin(&authority, &purpose, membership, context, scope, budget)
-                    .await?;
-                bootstrap_page = output.page;
-                output.metadata
+                self.refresh_origin(&authority, &purpose, membership, context, scope, budget)
+                    .await?
             }
         };
         scope.check()?;
@@ -684,26 +609,19 @@ impl MetadataService {
         // A passthrough cache revalidates every read with origin; only the
         // read that resolved this observation uses it.
         if self.storage.fill.passthrough(&context.object.cache) {
-            return Ok(RefreshOutput {
-                metadata,
-                page: bootstrap_page,
-            });
+            return Ok(metadata);
         }
-        if matches!(purpose, RefreshPurpose::Current | RefreshPurpose::Bootstrap)
+        if matches!(purpose, RefreshPurpose::Current)
             && self.clock.borrow().inner.epoch() == clock_epoch
         {
             self.storage.index.publish_current(metadata.clone())?;
         } else {
             self.storage.index.publish_version(metadata.immutable())?;
         }
-        Ok(RefreshOutput {
-            metadata,
-            page: bootstrap_page,
-        })
+        Ok(metadata)
     }
 
     /// Refresh origin metadata under the selected authority and acquisition budget.
-    /// Bootstrap authenticates any returned page zero before publishing freshness.
     async fn refresh_origin(
         &self,
         authority: &super::candidates::OriginAuthority,
@@ -712,26 +630,17 @@ impl MetadataService {
         context: &OriginContext,
         scope: &RequestScope,
         budget: &mut AcquisitionBudget,
-    ) -> std::result::Result<RefreshOutput, RefreshFailure> {
+    ) -> std::result::Result<ObjectMetadata, RefreshFailure> {
         authority.validate(&context.object, PageNumber(0))?;
         budget
             .begin_attempt(scope.clock().now(), scope.deadline.0)
             .map_err(Error::from)?;
         let selector = purpose.selector();
-        let acquisition = match purpose {
-            RefreshPurpose::Bootstrap => {
-                let reservation = self.storage.fill.reserve_bootstrap(&context.object.cache)?;
-                self.origin
-                    .bootstrap_reserved(authority, context, reservation, scope)
-                    .await
-            }
-            RefreshPurpose::Current | RefreshPurpose::Pinned(_) => {
-                self.origin
-                    .metadata(authority, context, selector.clone(), scope)
-                    .await
-            }
-        };
-        let mut reply = match acquisition {
+        let acquisition = self
+            .origin
+            .metadata(authority, context, selector.clone(), scope)
+            .await;
+        let reply = match acquisition {
             Ok(reply) => reply,
             Err(Error::VersionUnavailable) if matches!(purpose, RefreshPurpose::Pinned(_)) => {
                 self.copy_after_origin_miss(
@@ -746,38 +655,8 @@ impl MetadataService {
             }
             Err(error) => return Err(error.into()),
         };
-        if let Some(page) = &reply.page_zero {
-            validate_bootstrap_metadata(&reply.metadata, &page.metadata)?;
-            if reply.metadata.content_type.is_none() {
-                reply.metadata.content_type = page.metadata.content_type.clone();
-            }
-            if reply.metadata.length == 0 {
-                return Err(Error::CorruptRecord.into());
-            }
-        }
         super::validate_metadata(&reply.metadata, &context.object, &selector)?;
-        let page = if let Some(page) = reply.page_zero {
-            let result = self
-                .storage
-                .fill
-                .publish_bootstrap_with_context(page, membership, context, scope, budget)
-                .await?;
-            validate_bootstrap_metadata(&reply.metadata, &result.metadata)?;
-            if reply.metadata.content_type.is_none() {
-                reply.metadata.content_type = result.metadata.content_type.clone();
-            }
-            result.validate_for(&PageId {
-                version: reply.metadata.version.clone(),
-                number: PageNumber(0),
-            })?;
-            Some(result.into())
-        } else {
-            None
-        };
-        Ok(RefreshOutput {
-            metadata: reply.metadata,
-            page,
-        })
+        Ok(reply.metadata)
     }
 
     /// A conditional origin miss says nothing about immutable copies on later
@@ -824,102 +703,6 @@ impl MetadataService {
             }),
             _ => Err(Error::CorruptRecord),
         }
-    }
-
-    /// Serve a current observation only when its page-zero copy is also available.
-    pub(crate) async fn bootstrap_copy(
-        &self,
-        context: &OriginContext,
-        scope: &RequestScope,
-    ) -> Result<PeerResponse> {
-        let Some(metadata) = self
-            .copy_only(MetadataSelector::Fresh, context, scope)
-            .await?
-        else {
-            return Ok(PeerResponse::Miss);
-        };
-        if metadata.length == 0 {
-            return Ok(PeerResponse::Bootstrap {
-                metadata,
-                page_zero: None,
-            });
-        }
-        let page = PageId {
-            version: metadata.version.clone(),
-            number: PageNumber(0),
-        };
-        match self.storage.fill.copy_only(&page, scope).await? {
-            Some((descriptor, ciphertext)) => {
-                validate_bootstrap_metadata(&metadata, &descriptor)?;
-                Ok(PeerResponse::Bootstrap {
-                    metadata,
-                    page_zero: Some(ciphertext),
-                })
-            }
-            None => Ok(PeerResponse::Miss),
-        }
-    }
-
-    /// Resolve current metadata and return page zero, acquiring it if needed.
-    pub(crate) async fn bootstrap_peer(
-        &self,
-        membership: std::sync::Arc<crate::topology::Membership>,
-        context: &OriginContext,
-        scope: &RequestScope,
-        budget: &mut AcquisitionBudget,
-    ) -> Result<PeerResponse> {
-        if let response @ PeerResponse::Bootstrap { .. } =
-            self.bootstrap_copy(context, scope).await?
-        {
-            return Ok(response);
-        }
-        let mut output = self
-            .resolve_inner(
-                RefreshPurpose::Bootstrap,
-                membership.clone(),
-                context,
-                scope,
-                budget,
-            )
-            .await?;
-        if output.metadata.length == 0 {
-            return Ok(PeerResponse::Bootstrap {
-                metadata: output.metadata,
-                page_zero: None,
-            });
-        }
-        let ciphertext = match output.page {
-            Some(page) => page.copy().ciphertext,
-            None => {
-                let copy = self
-                    .storage
-                    .fill
-                    .acquire_ciphertext(
-                        PageId {
-                            version: output.metadata.version.clone(),
-                            number: PageNumber(0),
-                        },
-                        membership,
-                        context,
-                        scope,
-                        budget,
-                    )
-                    .await?;
-                validate_bootstrap_metadata(&output.metadata, &copy.metadata)?;
-                if output.metadata.content_type.is_none() {
-                    output.metadata.content_type = copy.metadata.content_type;
-                }
-                copy.ciphertext
-            }
-        };
-        output
-            .metadata
-            .immutable()
-            .validate_page(ciphertext.envelope())?;
-        Ok(PeerResponse::Bootstrap {
-            metadata: output.metadata,
-            page_zero: Some(ciphertext),
-        })
     }
 
     /// Read fresh current metadata or immutable pinned facts without acquisition.
@@ -982,20 +765,6 @@ impl MetadataService {
     }
 }
 
-/// Reject mismatched object identity, version, or immutable page-zero facts.
-fn validate_bootstrap_metadata(expected: &ObjectMetadata, actual: &ObjectMetadata) -> Result<()> {
-    if expected.version.object != actual.version.object {
-        return Err(Error::CorruptRecord);
-    }
-    if expected.version != actual.version {
-        return Err(Error::VersionUnavailable);
-    }
-    if !expected.immutable().compatible(&actual.immutable()) {
-        return Err(Error::CorruptRecord);
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -1028,17 +797,12 @@ pub(crate) mod tests {
         refresh_key(&metadata("v1", 0).version.object, &RefreshPurpose::Current)
     }
 
-    fn output() -> RefreshOutput {
-        RefreshOutput {
-            metadata: metadata("v1", 0),
-            page: None,
-        }
+    fn output() -> ObjectMetadata {
+        metadata("v1", 0)
     }
 
-    /// A metadata selector alone can never authorize a bootstrap body request.
     #[test]
-    fn refresh_purpose_selects_only_its_permitted_peer_operation() {
-        let object = metadata("v1", 0).version.object;
+    fn refresh_purpose_selects_metadata_only() {
         let pin = StrongEtag::test_value("old");
         let current = RefreshPurpose::from(MetadataSelector::Fresh);
         let pinned = RefreshPurpose::from(MetadataSelector::Pinned(pin.clone()));
@@ -1046,46 +810,18 @@ pub(crate) mod tests {
         assert_eq!(pinned, RefreshPurpose::Pinned(pin.clone()));
         assert!(matches!(current.selector(), MetadataSelector::Fresh));
         assert!(matches!(
-            RefreshPurpose::Bootstrap.selector(),
-            MetadataSelector::Fresh
-        ));
-        assert!(matches!(
             pinned.selector(),
             MetadataSelector::Pinned(etag) if etag == pin
-        ));
-        assert!(matches!(
-            current.operation(&object),
-            PeerOperation::Metadata {
-                object: actual,
-                selector: MetadataSelector::Fresh,
-                mode: FetchMode::Acquire,
-            } if actual == object
-        ));
-        assert!(matches!(
-            pinned.operation(&object),
-            PeerOperation::Metadata {
-                object: actual,
-                selector: MetadataSelector::Pinned(etag),
-                mode: FetchMode::Acquire,
-            } if actual == object && etag == pin
-        ));
-        assert!(matches!(
-            RefreshPurpose::Bootstrap.operation(&object),
-            PeerOperation::Bootstrap {
-                object: actual,
-                mode: FetchMode::Acquire,
-            } if actual == object
         ));
     }
 
     /// Each purpose and pin owns its election, completion, and capacity slot.
     #[test]
     fn refresh_purposes_isolate_cohorts_without_splitting_identical_pins() {
-        let table = Rc::new(RefreshTable::new(4, Instant::now()));
+        let table = Rc::new(RefreshTable::new(3, Instant::now()));
         let object = metadata("v1", 0).version.object;
         let purposes = [
             RefreshPurpose::Current,
-            RefreshPurpose::Bootstrap,
             RefreshPurpose::Pinned(StrongEtag::test_value("old")),
             RefreshPurpose::Pinned(StrongEtag::test_value("other")),
         ];
@@ -1112,13 +848,13 @@ pub(crate) mod tests {
             Err(Error::Overloaded)
         ));
 
-        // A bootstrap failure cannot complete HEAD or pinned metadata waiters.
+        // A pinned failure cannot complete current or other-pin waiters.
         cohorts[1].0.finish(Err(Error::NotFound));
         assert!(matches!(
             cohorts[1].1.event(&waker),
             Poll::Ready(RefreshEvent::Complete(Err(Error::NotFound)))
         ));
-        for index in [0, 2, 3] {
+        for index in [0, 2] {
             assert!(cohorts[index].1.event(&waker).is_pending());
         }
         cohorts[2].0.retry(Error::Unavailable);
@@ -1127,7 +863,6 @@ pub(crate) mod tests {
             Poll::Ready(RefreshEvent::Lead)
         ));
         assert!(cohorts[0].1.event(&waker).is_pending());
-        assert!(cohorts[3].1.event(&waker).is_pending());
         cohorts[0].0.finish(Ok(output()));
         assert!(matches!(
             cohorts[0].1.event(&waker),
@@ -1523,44 +1258,5 @@ pub(crate) mod tests {
         assert!(index.current(&old.version.object).unwrap().is_none());
         assert_eq!(index.version(&old.version).unwrap().unwrap().for_pin(), old);
         assert_eq!(index.version(&new.version).unwrap().unwrap().length, 900);
-    }
-
-    #[test]
-    fn immutable_pin_and_bootstrap_require_exact_version_and_total_length() {
-        let expected = metadata("old", 17);
-        assert_eq!(validate_bootstrap_metadata(&expected, &expected), Ok(()));
-        let mut wrong = expected.clone();
-        wrong.length += 1;
-        assert_eq!(
-            validate_bootstrap_metadata(&expected, &wrong),
-            Err(Error::CorruptRecord)
-        );
-        wrong = metadata("new", 17);
-        assert_eq!(
-            validate_bootstrap_metadata(&expected, &wrong),
-            Err(Error::VersionUnavailable)
-        );
-        let selector = MetadataSelector::Pinned(expected.version.etag.clone());
-        assert_eq!(
-            crate::read::validate_metadata(&wrong, &expected.version.object, &selector),
-            Err(Error::VersionUnavailable)
-        );
-        wrong.version.object.key = CacheKey([1; 32]);
-        assert_eq!(
-            crate::read::validate_metadata(
-                &wrong,
-                &expected.version.object,
-                &MetadataSelector::Fresh
-            ),
-            Err(Error::CorruptRecord)
-        );
-        assert_eq!(
-            validate_bootstrap_metadata(&expected, &wrong),
-            Err(Error::CorruptRecord)
-        );
-        assert_ne!(
-            refresh_key(&expected.version.object, &selector.into()),
-            key()
-        );
     }
 }

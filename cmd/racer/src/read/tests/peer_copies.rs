@@ -1403,7 +1403,10 @@ fn known_copy_full_page_still_requires_full_plaintext_admission() {
     let env = racer_io::Env::host();
     let mut f = fixture_with(&env, PAGE_BYTES, None);
     let admission = f.fill.dependencies.admission.clone();
-    let plaintext = f.fill.reserve_bootstrap(&f.context.object.cache).unwrap();
+    let plaintext = f
+        .fill
+        .reserve_origin_plaintext(&f.context.object.cache)
+        .unwrap();
     let plaintext = f
         .fill
         .dependencies
@@ -1955,7 +1958,10 @@ fn hedge_full_page_exact_plaintext_quotas_suppress_before_spending_serial_credit
         limits.plaintext_bytes = std::num::NonZeroUsize::new(PAGE_BYTES as usize * pages).unwrap();
         let mut f = fixture_with(&env, PAGE_BYTES, Some(limits));
         let (peers, ordered) = install_peers(&env, &mut f, None);
-        let plaintext = f.fill.reserve_bootstrap(&f.context.object.cache).unwrap();
+        let plaintext = f
+            .fill
+            .reserve_origin_plaintext(&f.context.object.cache)
+            .unwrap();
         let ciphertext = f
             .fill
             .dependencies
@@ -2035,7 +2041,10 @@ fn hedge_authenticated_metadata_conflict_cannot_win_over_retained_descriptor() {
             })
             .unwrap();
         f.page.number = crate::model::PageNumber(0);
-        let plaintext = f.fill.reserve_bootstrap(&f.context.object.cache).unwrap();
+        let plaintext = f
+            .fill
+            .reserve_origin_plaintext(&f.context.object.cache)
+            .unwrap();
         let ciphertext = f
             .fill
             .dependencies
@@ -2232,20 +2241,28 @@ fn hedge_child_cancellation_removes_crypto_admission_wait_without_canceling_acce
     let mut f = fixture_with(&env, 3, Some(limits));
     let copy = encrypted_copy(&mut f);
     let child = RequestScope::host(f.scope.request, f.scope.deadline.0).unwrap();
-    let mut accepted = Box::pin(f.fill.decrypt(
-        &f.page,
-        copy.clone(),
-        f.fill.reserve_bootstrap(&f.context.object.cache).unwrap(),
-        &f.scope,
-        DecryptSource::Peer,
-    ));
-    let mut waiting = Box::pin(f.fill.decrypt(
-        &f.page,
-        copy,
-        f.fill.reserve_bootstrap(&f.context.object.cache).unwrap(),
-        &child,
-        DecryptSource::Peer,
-    ));
+    let mut accepted = Box::pin(
+        f.fill.decrypt(
+            &f.page,
+            copy.clone(),
+            f.fill
+                .reserve_origin_plaintext(&f.context.object.cache)
+                .unwrap(),
+            &f.scope,
+            DecryptSource::Peer,
+        ),
+    );
+    let mut waiting = Box::pin(
+        f.fill.decrypt(
+            &f.page,
+            copy,
+            f.fill
+                .reserve_origin_plaintext(&f.context.object.cache)
+                .unwrap(),
+            &child,
+            DecryptSource::Peer,
+        ),
+    );
     let mut cx = Context::from_waker(futures::task::noop_waker_ref());
     assert!(accepted.as_mut().poll(&mut cx).is_pending());
     assert_eq!(f.crypto.outstanding(), 1);
@@ -2960,7 +2977,10 @@ fn registered_ciphertext_decrypts_in_place_and_persists_a_copy() {
     let mut tampered = good.ciphertext.bytes().to_vec();
     tampered[0] ^= 1;
     let bad = registered_copy(&env, &f, &mut w, &good, tampered);
-    let reservation = f.fill.reserve_bootstrap(&f.context.object.cache).unwrap();
+    let reservation = f
+        .fill
+        .reserve_origin_plaintext(&f.context.object.cache)
+        .unwrap();
     let before = crate::memory::registered_copy_outs();
     let decrypted = drive(
         f.fill
@@ -2979,7 +2999,10 @@ fn registered_ciphertext_decrypts_in_place_and_persists_a_copy() {
     // before decryption, so the cache and write queue share one page and the
     // crypto helper reads that worker-local copy.
     let copy = registered_copy(&env, &f, &mut w, &good, good.ciphertext.bytes().to_vec());
-    let reservation = f.fill.reserve_bootstrap(&f.context.object.cache).unwrap();
+    let reservation = f
+        .fill
+        .reserve_origin_plaintext(&f.context.object.cache)
+        .unwrap();
     let copies = crate::memory::registered_copy_outs();
     let result = drive(
         f.fill
@@ -3443,7 +3466,10 @@ fn registered_copy_out_refused_by_admission_keeps_the_registered_page() {
     crate::rdma::links::tests::link_up(&env, &mut w);
     let good = encrypted_copy(&mut f);
     let copy = registered_copy(&env, &f, &mut w, &good, good.ciphertext.bytes().to_vec());
-    let reservation = f.fill.reserve_bootstrap(&f.context.object.cache).unwrap();
+    let reservation = f
+        .fill
+        .reserve_origin_plaintext(&f.context.object.cache)
+        .unwrap();
     // Exhaust ciphertext admission so the optional copy-out is refused.
     let admission = f.fill.dependencies.admission.clone();
     let cache = f.context.object.cache.clone();

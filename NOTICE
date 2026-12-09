@@ -39,6 +39,15 @@ notices:
         link: https://docs.rs/crate/aes/0.9.3/source/LICENSE-APACHE
       - name: MIT License
         link: https://docs.rs/crate/aes/0.9.3/source/LICENSE-MIT
+  - dependency: arrayvec
+    ecosystem: cargo
+    copyright:
+      - Copyright (c) Ulrik Sverdrup "bluss" 2015-2023
+    license:
+      - name: Apache License, Version 2.0
+        link: https://docs.rs/crate/arrayvec/0.7.9/source/LICENSE-APACHE
+      - name: MIT License
+        link: https://docs.rs/crate/arrayvec/0.7.9/source/LICENSE-MIT
   - dependency: aws-lc-rs
     ecosystem: cargo
     copyright:

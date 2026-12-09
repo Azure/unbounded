@@ -81,33 +81,6 @@ const fn control(mut v: Var) -> Var {
     v
 }
 
-/// A budget the node's I/O workers share. Set, it is a node-wide total divided
-/// among the workers. Unset, the per-worker default in
-/// [`racer_core::admission::Limits`] is multiplied by the planned worker
-/// count, and startup may lower it to fit node memory or the open-file limit.
-const fn shared(name: &'static str, kind: Kind, doc: &'static str) -> Var {
-    var(name, kind, Unset("sized per I/O worker"), doc)
-}
-
-/// Shared budgets, in [`racer_core::admission::Limits`] field order.
-pub(super) const SHARED_BUDGETS: [&str; 15] = [
-    "RACER_PLAINTEXT_BYTES",
-    "RACER_CIPHERTEXT_BYTES",
-    "RACER_DIRTY_BYTES",
-    "RACER_REGISTERED_BYTES",
-    "RACER_REQUEST_CONTEXT_BYTES",
-    "RACER_FLIGHTS",
-    "RACER_QUEUE_ENTRIES",
-    "RACER_CLIENT_CONNECTIONS",
-    "RACER_PEER_CONNECTIONS",
-    "RACER_OUTBOUND_CONNECTIONS",
-    "RACER_PLACEMENT_CACHE_BYTES",
-    "RACER_CACHED_PATHS",
-    "RACER_PATH_CACHE_BYTES",
-    "RACER_METADATA_ENTRIES",
-    "RACER_RELAY_TRANSFERS",
-];
-
 /// Names earlier releases accepted that nothing reads now. The dataplane logs
 /// and ignores them, so a stale `racer-settings` cannot stop a Pod from
 /// starting, and the operator drops them.
@@ -141,6 +114,32 @@ pub(super) const RETIRED: &[&str] = &[
     "RACER_PATH_CACHE_BYTES_PER_WORKER",
     "RACER_METADATA_ENTRIES_PER_WORKER",
     "RACER_RELAY_TRANSFERS_PER_WORKER",
+    "RACER_IO_WORKERS",
+    "RACER_CRYPTO_HELPERS",
+    "RACER_ALLOW_SMT",
+    "RACER_RDMA_PAGE_TIMEOUT_MS",
+    "RACER_MEMORY_PRESSURE",
+    "RACER_DEVICE_BUSY_WAIT_SECS",
+    "RACER_ADMISSION_MODE",
+    "RACER_ADMISSION_HISTORY_BYTES",
+    "RACER_ADMISSION_PERIOD_SECS",
+    "RACER_WAITERS_PER_FLIGHT",
+    "RACER_HEADER_BYTES",
+    "RACER_RETAINED_SNAPSHOTS",
+    "RACER_OUTBOUND_CONNECTIONS",
+    "RACER_PLACEMENT_CACHE_BYTES",
+    "RACER_CACHED_PATHS",
+    "RACER_PATH_CACHE_BYTES",
+    "RACER_RELAY_TRANSFERS",
+    "RACER_PEER_TCP_NODELAY",
+    "RACER_PEER_INFLIGHT_MAX",
+    "RACER_PEER_PER_NEIGHBOR_MAX",
+    "RACER_PEER_ADMISSION_RECOVERY_MS",
+    "RACER_REPLICA_SELECTION",
+    "RACER_PEER_ATTEMPT_TIMEOUT_MS",
+    "RACER_SEND_TAG_PAIR",
+    "RACER_DAEMONSET",
+    "RACER_SERVICE_ACCOUNT",
 ];
 
 /// Every accepted variable.
@@ -280,36 +279,6 @@ pub static TABLE: &[Var] = &[
         "Node-private persistent keys. Must not overlap any other configured path.",
     ),
     var(
-        "RACER_IO_WORKERS",
-        uint(1, 65_536, COUNT),
-        Unset("automatic"),
-        "Exact I/O worker count. Requires `RACER_CRYPTO_HELPERS`; their sum, plus one RDMA owner thread when RDMA is enabled, must fit `RACER_MAX_THREADS`. Workers and helpers are spread over the NUMA nodes of the RDMA NICs in proportion to their usable CPUs, with each helper on the node of the workers it serves.",
-    ),
-    var(
-        "RACER_CRYPTO_HELPERS",
-        uint(1, 65_536, COUNT),
-        Unset("automatic"),
-        "Exact crypto helper count, at most `RACER_IO_WORKERS`. Requires `RACER_IO_WORKERS`.",
-    ),
-    var(
-        "RACER_ALLOW_SMT",
-        Kind::Bool,
-        Value("false"),
-        "`true` sizes from logical CPUs instead of one eligible CPU per physical core.",
-    ),
-    var(
-        "RACER_RDMA_PAGE_TIMEOUT_MS",
-        uint(1, 60_000, MS),
-        Value("5000"),
-        "Longest one page's RDMA grant or write may take before the page goes over HTTP in the same exchange.",
-    ),
-    var(
-        "RACER_MEMORY_PRESSURE",
-        Kind::Bool,
-        Value("true"),
-        "cgroup v2 memory-pressure monitoring and reclaim.",
-    ),
-    var(
         "RACER_GPU_STAGING_BYTES",
         Kind::Unsigned {
             min: GPU_UNIT,
@@ -355,12 +324,6 @@ pub static TABLE: &[Var] = &[
         Value("/host/dev"),
         "Device root whose `disk/by-id` directory is scanned for raw devices.",
     ),
-    var(
-        "RACER_DEVICE_BUSY_WAIT_SECS",
-        uint(0, 3600, SECS),
-        Value("120"),
-        "Startup bound for retrying selected devices whose exclusive open is busy (`EBUSY`); `0` skips busy devices immediately.",
-    ),
     per_worker(var(
         "RACER_SLAB_BYTES_PER_WORKER",
         uint(1, i64::MAX as u64, BYTES),
@@ -391,30 +354,6 @@ pub static TABLE: &[Var] = &[
         Unset("sized from disk capacity"),
         "Checkpoint working-set budget. Unset fits a full cache's checkpoint, at least 64 MiB and at most 4 GiB. Set, it is used as is in file mode and as a floor in device mode.",
     ),
-    var(
-        "RACER_ADMISSION_MODE",
-        Kind::Enum(&["disabled", "second-sight"]),
-        Value("second-sight"),
-        "Disk retention policy. Does not change request admission.",
-    ),
-    var(
-        "RACER_ADMISSION_HISTORY_BYTES",
-        uint(32, 512 * MIB, BYTES),
-        Value("4194304"),
-        "Bloom history, divided among I/O workers; each needs at least 32 bytes.",
-    ),
-    var(
-        "RACER_ADMISSION_PERIOD_SECS",
-        uint(1, 86_400, SECS),
-        Value("60"),
-        "History rotation period.",
-    ),
-    var(
-        "RACER_WAITERS_PER_FLIGHT",
-        uint(1, 4096, COUNT),
-        Value("64"),
-        "Readers that may wait on one single-flight fetch. Flights times waiters is at most 1,048,576.",
-    ),
     per_worker(var(
         "RACER_NEIGHBOR_CONNECTIONS_PER_WORKER",
         uint(1, 1024, COUNT),
@@ -427,99 +366,72 @@ pub static TABLE: &[Var] = &[
         Value("4"),
         "Pages each read fetches ahead of delivery, in any order.",
     ),
-    var(
-        "RACER_HEADER_BYTES",
-        uint(1024, 32 * 1024, BYTES),
-        Value("32768"),
-        "Largest accepted HTTP header block.",
-    ),
     per_worker(var(
         "RACER_ACTIVE_PATH_SEARCHES_PER_WORKER",
         uint(1, 64, COUNT),
         Value("8"),
         "Distinct unfinished path searches in each I/O worker.",
     )),
-    var(
-        "RACER_RETAINED_SNAPSHOTS",
-        uint(2, 64, COUNT),
-        Value("2"),
-        "Retained topology snapshots.",
-    ),
-    shared(
+    per_worker(var(
         "RACER_PLAINTEXT_BYTES",
         uint(1, MAX_BYTES, BYTES),
-        "Plaintext admission budget for in-flight decrypts and pages held by range reads. Each worker's share must fit one page more than `RACER_RANGE_WINDOW_PAGES`.",
-    ),
-    shared(
+        Unset("per-worker default"),
+        "Plaintext admission budget per I/O worker for in-flight decrypts and pages held by range reads. Must fit one page more than `RACER_RANGE_WINDOW_PAGES`.",
+    )),
+    per_worker(var(
         "RACER_CIPHERTEXT_BYTES",
         uint(1, MAX_BYTES, BYTES),
-        "Ciphertext admission budget, including the memory cache. Each worker's share must fit the range window plus one stored record.",
-    ),
-    shared(
+        Unset("per-worker default"),
+        "Ciphertext admission budget per I/O worker, including the memory cache. Must fit the range window plus one stored record.",
+    )),
+    per_worker(var(
         "RACER_DIRTY_BYTES",
         uint(crate::model::PAGE_BYTES + 16, MAX_BYTES, BYTES),
-        "Budget for pages waiting to be written to disk.",
-    ),
-    shared(
+        Unset("per-worker default"),
+        "Budget per I/O worker for pages waiting to be written to disk.",
+    )),
+    per_worker(var(
         "RACER_REGISTERED_BYTES",
         uint(1, MAX_BYTES, BYTES),
-        "Most memory the native RDMA page-buffer pool may register, used only when RDMA is enabled; then at least one page plus 16 bytes. One native thread owns the whole pool, so it is never divided. Unset, the scaled default is capped at 8 GiB.",
-    ),
-    shared(
+        Unset("per-worker default"),
+        "Most memory the native RDMA page-buffer pool may register per I/O worker, used only when RDMA is enabled; then at least one page plus 16 bytes. One native thread owns the whole pool. Startup scales the default by worker count and caps it at 8 GiB.",
+    )),
+    per_worker(var(
         "RACER_REQUEST_CONTEXT_BYTES",
         uint(128 * 1024, MAX_BYTES, BYTES),
-        "Request-context budget.",
-    ),
-    shared(
+        Unset("per-worker default"),
+        "Request-context budget per I/O worker.",
+    )),
+    per_worker(var(
         "RACER_FLIGHTS",
         uint(1, 65_536, COUNT),
-        "Concurrent single-flight page fetches.",
-    ),
-    shared(
+        Unset("per-worker default"),
+        "Concurrent single-flight page fetches per I/O worker.",
+    )),
+    per_worker(var(
         "RACER_QUEUE_ENTRIES",
         uint(2, 65_536, COUNT),
-        "Queued I/O operations.",
-    ),
-    shared(
+        Unset("per-worker default"),
+        "Queued I/O operations per I/O worker.",
+    )),
+    per_worker(var(
         "RACER_CLIENT_CONNECTIONS",
         uint(1, 65_536, COUNT),
-        "Client and control connections. A quarter of each worker's share, at most three, is kept for control connections.",
-    ),
-    shared(
+        Unset("per-worker default"),
+        "Client and control connections per I/O worker. A quarter of each worker's share, at most three, is kept for control connections.",
+    )),
+    per_worker(var(
         "RACER_PEER_CONNECTIONS",
         uint(1, 65_536, COUNT),
-        "Inbound peer connections. When every worker's share is in use the listener answers new connections with the unsigned overload head and closes them.",
-    ),
-    shared(
-        "RACER_OUTBOUND_CONNECTIONS",
-        uint(1, 65_536, COUNT),
-        "Outbound peer and origin connections, busy or idle. One slot per worker is kept for origin metadata when the share is at least two.",
-    ),
-    shared(
-        "RACER_PLACEMENT_CACHE_BYTES",
-        uint(crate::topology::RANKING_BYTES as u64, 512 * MIB, BYTES),
-        "Cached page placement rankings.",
-    ),
-    shared(
-        "RACER_CACHED_PATHS",
-        uint(1, MAX_ENTRIES, COUNT),
-        "Cached topology paths.",
-    ),
-    shared(
-        "RACER_PATH_CACHE_BYTES",
-        uint(1, 512 * MIB, BYTES),
-        "Memory for cached topology paths.",
-    ),
-    shared(
+        Unset("per-worker default"),
+        "Inbound peer connections per I/O worker. When every worker's share is in use the listener answers new connections with the unsigned overload head and closes them.",
+    )),
+    per_worker(var(
         "RACER_METADATA_ENTRIES",
         uint(1, MAX_ENTRIES, COUNT),
-        "Object metadata catalog entries.",
-    ),
-    shared(
-        "RACER_RELAY_TRANSFERS",
-        uint(1, 65_536, COUNT),
-        "Concurrent relayed transfers.",
-    ),
+        Unset("per-worker default"),
+        "Object metadata catalog entries per I/O worker.",
+    )),
     var(
         "RACER_PEER_LISTEN",
         text(TextKind::Address),
@@ -531,30 +443,6 @@ pub static TABLE: &[Var] = &[
         text(TextKind::Address),
         Unset("`[RACER_POD_IP]:9090` in managed mode, `127.0.0.1:9090` otherwise"),
         "Diagnostics listener; must differ from the peer listener.",
-    ),
-    var(
-        "RACER_PEER_TCP_NODELAY",
-        Kind::Bool,
-        Value("true"),
-        "TCP_NODELAY on peer sockets. `false` only reproduces the old socket behavior.",
-    ),
-    var(
-        "RACER_PEER_INFLIGHT_MAX",
-        uint(1, 65_536, COUNT),
-        Value("4096"),
-        "Peer exchanges in flight.",
-    ),
-    var(
-        "RACER_PEER_PER_NEIGHBOR_MAX",
-        uint(1, 65_536, COUNT),
-        Value("512"),
-        "Peer exchanges in flight to one neighbor; at most `RACER_PEER_INFLIGHT_MAX`.",
-    ),
-    var(
-        "RACER_PEER_ADMISSION_RECOVERY_MS",
-        uint(1, 60_000, MS),
-        Value("1000"),
-        "Longest time between one-slot recoveries of a reduced peer-exchange limit; it also recovers one slot per `limit` verified completions.",
     ),
     var(
         "RACER_PAGE_HEDGE_DELAY_MS",
@@ -573,12 +461,6 @@ pub static TABLE: &[Var] = &[
         uint(0, 32 * DUPLICATE_BYTES, BYTES),
         Value("33554448"),
         "Memory for hedged duplicates; with hedging on, at least one duplicate (two pages plus 16 bytes).",
-    ),
-    var(
-        "RACER_REPLICA_SELECTION",
-        Kind::Enum(&["primary", "spread"]),
-        Value("spread"),
-        "Which owner a non-owner asks first. `spread`: direct neighbors first, then a per-node hash spreads pages across owners. `primary`: the first-ranked owner.",
     ),
     per_worker(var(
         "RACER_CACHE_ORIGIN_CONNECTIONS_PER_WORKER",
@@ -683,12 +565,6 @@ pub static TABLE: &[Var] = &[
         "Data request deadline.",
     ),
     var(
-        "RACER_PEER_ATTEMPT_TIMEOUT_MS",
-        uint(1, 86_400_000, MS),
-        Value("30000"),
-        "Local cap on one peer exchange; never sent to peers.",
-    ),
-    var(
         "RACER_READER_STALL_TIMEOUT_MS",
         uint(1, 86_400_000, MS),
         Value("10000"),
@@ -699,12 +575,6 @@ pub static TABLE: &[Var] = &[
         uint(1, 3_600_000, MS),
         Value("30000"),
         "Drain deadline at shutdown.",
-    ),
-    var(
-        "RACER_SEND_TAG_PAIR",
-        text(TextKind::Other),
-        Unset("off"),
-        "`sender,receiver` node UUIDs whose peer sends get a sampled AEAD tag check for diagnosis.",
     ),
     control(var(
         "RACER_CONTROL_LISTEN",
@@ -735,17 +605,5 @@ pub static TABLE: &[Var] = &[
         text(TextKind::Path),
         Value("/var/run/secrets/kubernetes.io/serviceaccount/token"),
         "Default-audience token, used only for the Kubernetes API.",
-    )),
-    control(var(
-        "RACER_DAEMONSET",
-        text(TextKind::Name),
-        Value("racer"),
-        "Dataplane DaemonSet name.",
-    )),
-    control(var(
-        "RACER_SERVICE_ACCOUNT",
-        text(TextKind::Name),
-        Value("racer"),
-        "Dataplane ServiceAccount name.",
     )),
 ];

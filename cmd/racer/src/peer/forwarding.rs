@@ -621,12 +621,6 @@ impl Forwarding {
             PeerResponse::Page { ciphertext, .. } | PeerResponse::Selected { ciphertext, .. } => {
                 ciphertext.provenance = provenance;
             }
-            PeerResponse::Bootstrap {
-                page_zero: Some(ciphertext),
-                ..
-            } => {
-                ciphertext.provenance = provenance;
-            }
             _ => {}
         }
         VerifiedResponse {
@@ -943,15 +937,6 @@ fn response_matches(
     }
     if outcome == "page" && field(response, "racer-page")? != field(request, "racer-page")? {
         return Err(Error::Unauthorized);
-    }
-    if outcome == "bootstrap" {
-        let length = protocol::number(response, "racer-length")?;
-        let present = protocol::number(response, "racer-page-present")?;
-        if !route::bootstrap_presence_ok(length, present)
-            || (present == 1 && protocol::number(response, "racer-page")? != 0)
-        {
-            return Err(Error::Unauthorized);
-        }
     }
     Ok(())
 }
@@ -1574,115 +1559,6 @@ mod tests {
             sender.verify_response(response, &binding),
             Err(Error::DeadlineExceeded)
         ));
-    }
-
-    #[test]
-    fn bootstrap_binds_intent_empty_page_zero_length_and_destination() {
-        use crate::memory::tests::bundle_for;
-        use crate::model::ExpiresAt;
-        use crate::model::ObjectMetadata;
-        let env = racer_io::Env::host();
-        let mut request = request(&env, 90);
-        request.operation = Operation::Bootstrap {
-            object: request.origin.object.clone(),
-            mode: FetchMode::Acquire,
-        };
-        request.route.remaining_attempts = 2;
-        let head = protocol::request_head(&env.ctx.clock, &request).unwrap();
-        let mut metadata = ObjectMetadata {
-            content_type: None,
-            version: ObjectVersion {
-                object: request.origin.object.clone(),
-                etag: StrongEtag::test_value("bootstrap"),
-            },
-            length: 0,
-            expires_at: ExpiresAt::from_system_time(std::time::UNIX_EPOCH).unwrap(),
-        };
-        let empty = protocol::response_head(
-            &PeerResponse::Bootstrap {
-                metadata: metadata.clone(),
-                page_zero: None,
-            },
-            &[0; 32],
-            &[node(0), node(2)],
-        )
-        .unwrap();
-        assert_eq!(
-            response_matches(&empty, &head, &racer_io::Clock::host()),
-            Ok(())
-        );
-        assert_eq!(
-            response_authority(&empty, &head, &node(1)),
-            Err(Error::Unauthorized)
-        );
-        assert_eq!(response_authority(&empty, &head, &node(2)), Ok(()));
-        metadata.length = 3;
-        let admission = std::rc::Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(
-            crate::test_support::cluster::config(false).limits,
-        )));
-        let page = bundle_for(&admission, metadata.immutable());
-        let response = protocol::response_head(
-            &PeerResponse::Bootstrap {
-                metadata: metadata.clone(),
-                page_zero: Some(page.ciphertext),
-            },
-            &[0; 32],
-            &[node(0), node(2)],
-        )
-        .unwrap();
-        assert_eq!(
-            response_matches(&response, &head, &racer_io::Clock::host()),
-            Ok(())
-        );
-        for name in [
-            "racer-page",
-            "racer-page-present",
-            "racer-cache",
-            "racer-key",
-        ] {
-            let mut bad = crate::http::Codec::new(65536)
-                .decode_head(
-                    &crate::http::Codec::new(65536)
-                        .encode_head(&response)
-                        .unwrap(),
-                )
-                .unwrap()
-                .unwrap()
-                .0;
-            bad.headers
-                .iter_mut()
-                .find(|h| h.name == name)
-                .unwrap()
-                .value = b"9".to_vec();
-            assert!(
-                response_matches(&bad, &head, &racer_io::Clock::host()).is_err(),
-                "{name}"
-            );
-        }
-        request.operation = Operation::Metadata {
-            object: request.origin.object.clone(),
-            selector: MetadataSelector::Fresh,
-            mode: FetchMode::Acquire,
-        };
-        assert!(
-            response_matches(
-                &response,
-                &protocol::request_head(&env.ctx.clock, &request).unwrap(),
-                &racer_io::Clock::host()
-            )
-            .is_err()
-        );
-        assert!(
-            protocol::response_head(
-                &PeerResponse::Bootstrap {
-                    metadata,
-                    page_zero: None
-                },
-                &[0; 32],
-                &[node(0), node(2)]
-            )
-            .is_err()
-        );
     }
 
     #[test]

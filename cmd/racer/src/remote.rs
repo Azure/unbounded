@@ -6,7 +6,8 @@
 //! checkout, which is a no-op for IP literals and for addresses resolved within
 //! [`DNS_TTL`]. HTTPS endpoints complete TLS inside the pool's connect path
 //! (kernel TLS when available, see [`http1::tls`]), so leases behave like plain
-//! sockets and bodies can be received directly into caller buffers.
+//! sockets. With kernel TLS, bodies are received directly into caller buffers;
+//! userspace TLS decrypts through the connection's record layer.
 //!
 //! [`exchange_small`] is for infrequent, small requests such as token endpoints.
 //! It opens a fresh connection with `Connection: close` through a single-use

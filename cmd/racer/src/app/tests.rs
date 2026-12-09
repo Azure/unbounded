@@ -796,7 +796,7 @@ fn topology_budget_partition_preserves_bytes_and_per_worker_search_limit() {
         })
     })
     .unwrap();
-    config.scale_limits(2).unwrap();
+    config.limits = crate::sizing::scale(&config.limits, 2).unwrap();
     let mut limits = config.limits;
     limits.placement_cache_bytes = NonZeroUsize::new(2049).unwrap();
     limits.path_cache_bytes = NonZeroUsize::new(8193).unwrap();
@@ -821,7 +821,7 @@ fn queue_limited_plan(planned: usize, supported: usize) -> (Limits, AffinityPlan
         })
     })
     .unwrap();
-    config.scale_limits(planned).unwrap();
+    config.limits = crate::sizing::scale(&config.limits, planned).unwrap();
     config.limits.queue_entries =
         NonZeroUsize::new((supported * (crate::telemetry::CONTROL_SLOTS + 2)).max(1)).unwrap();
     let plan = AffinityPlan {
@@ -980,23 +980,14 @@ fn fitted_defaults_keep_every_planned_worker() {
         })
     })
     .unwrap();
-    let unset = config.scaled_limits;
-    config.scale_limits(workers).unwrap();
+    config.limits = crate::sizing::scale(&config.limits, workers).unwrap();
     let floors = worker_floors(&config.limits, workers as u64, false);
     let cap = crate::sizing::MemoryCap {
         bytes: Some(1024 * 1024 * 1024),
         source: crate::sizing::CapSource::Cgroup,
     };
-    let fitted = crate::sizing::fit(
-        &mut config.limits,
-        &unset,
-        workers,
-        false,
-        &floors,
-        cap,
-        4096,
-    )
-    .unwrap();
+    let fitted =
+        crate::sizing::fit(&mut config.limits, workers, false, &floors, cap, 4096).unwrap();
     assert!(fitted.memory.is_some() && fitted.descriptors.is_some());
     assert!(crate::fd_limit::required(&config.limits, workers) <= 4096);
     let mut plan = queue_limited_plan(workers, workers).1;
@@ -1052,7 +1043,8 @@ fn worker_sizing_funds_diagnostics_and_ordinary_progress() {
     )
     .unwrap();
     assert_eq!(plan.pairs.len(), 5);
-    config.scale_limits(plan.pairs.len()).unwrap();
+    config.limits = crate::sizing::scale(&config.limits, plan.pairs.len()).unwrap();
+    config.limits.queue_entries = NonZeroUsize::new(24).unwrap();
     let mut underfunded = config.limits.clone();
     underfunded.queue_entries = NonZeroUsize::new(16).unwrap();
     for workers in 3..=5 {
@@ -1202,7 +1194,8 @@ fn worker_sizing_funds_derived_connection_pools() {
         })
     })
     .unwrap();
-    config.scale_limits(5).unwrap();
+    config.limits = crate::sizing::scale(&config.limits, 5).unwrap();
+    config.limits.client_connections = NonZeroUsize::new(36).unwrap();
     let make_plan = || {
         AffinityPlan::from_topology(
             &config,

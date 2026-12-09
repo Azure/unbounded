@@ -30,17 +30,15 @@ pub mod transport;
 use self::identity::AzureObject;
 use self::request::{AzureMethod, ByteRange};
 use self::response::{classify, content_range, status, transport_error};
-use super::{MetadataReply, Origin, OriginPage};
+use super::{MetadataReply, OriginPage};
 use crate::admission::{AdmissionPolicy, ResourceClass};
 use crate::control::Snapshot;
 use crate::control::cell::PublicationCell;
 use crate::error::{Error, Operation, Result};
 use crate::memory::{BufferPool, PlaintextBuffer};
 use crate::model::{
-    ExpiresAt, MetadataSelector, ObjectId, ObjectMetadata, ObjectVersion, PageId, PageNumber,
-    StrongEtag,
+    ExpiresAt, MetadataSelector, ObjectId, ObjectMetadata, ObjectVersion, PageId, StrongEtag,
 };
-use crate::read::candidates::OriginAuthority;
 use crate::runtime::RequestScope;
 use crate::security::OriginContext;
 use http1::MessageHead;
@@ -347,6 +345,7 @@ impl<T: AzureTransport, K: AzureTokenSource> AzureOrigin<T, K> {
 
     /// The published definition for the context's cache. The cache UID is the
     /// lookup key, so a recreated ClusterCache never reaches a stale origin.
+    #[cfg(test)]
     fn definition(&self, object: &ObjectId) -> Result<(Arc<Snapshot>, usize)> {
         let snapshot = self.snapshots.current()?.ok_or(Error::Unavailable)?;
         self.observe(&snapshot);
@@ -725,76 +724,6 @@ fn metadata(
         length,
         expires_at: ExpiresAt::from_unix_millis(millis).map_err(|_| Error::Internal)?,
     })
-}
-
-impl<T: AzureTransport, K: AzureTokenSource> Origin for AzureOrigin<T, K> {
-    fn page_size(&self) -> Result<racer_wire::object::PageSize> {
-        self.published_page_size()
-    }
-
-    fn bootstrap_reserved<'a>(
-        &'a self,
-        authority: &'a OriginAuthority,
-        context: &'a OriginContext,
-        reservation: flow_control::Charge<AdmissionPolicy>,
-        scope: &'a RequestScope,
-    ) -> Operation<'a, MetadataReply> {
-        Box::pin(async move {
-            scope.check()?;
-            authority.validate(&context.object, PageNumber(0))?;
-            let (snapshot, index) = self.definition(&context.object)?;
-            let definition = snapshot.caches[index]
-                .origin
-                .as_ref()
-                .ok_or(Error::Unavailable)?;
-            self.bootstrap_with(definition, context, reservation, scope)
-                .await
-        })
-    }
-
-    fn page_reserved<'a>(
-        &'a self,
-        authority: &'a OriginAuthority,
-        context: &'a OriginContext,
-        page: &'a PageId,
-        reservation: flow_control::Charge<AdmissionPolicy>,
-        scope: &'a RequestScope,
-    ) -> Operation<'a, OriginPage> {
-        Box::pin(async move {
-            scope.check()?;
-            if context.object != page.version.object {
-                return Err(Error::Unauthorized);
-            }
-            authority.validate(&page.version.object, page.number)?;
-            let (snapshot, index) = self.definition(&context.object)?;
-            let definition = snapshot.caches[index]
-                .origin
-                .as_ref()
-                .ok_or(Error::Unavailable)?;
-            self.page_with(definition, context, page, reservation, scope)
-                .await
-        })
-    }
-
-    fn metadata<'a>(
-        &'a self,
-        authority: &'a OriginAuthority,
-        context: &'a OriginContext,
-        selector: MetadataSelector,
-        scope: &'a RequestScope,
-    ) -> Operation<'a, MetadataReply> {
-        Box::pin(async move {
-            scope.check()?;
-            authority.validate(&context.object, PageNumber(0))?;
-            let (snapshot, index) = self.definition(&context.object)?;
-            let definition = snapshot.caches[index]
-                .origin
-                .as_ref()
-                .ok_or(Error::Unavailable)?;
-            self.metadata_with(definition, context, selector, scope)
-                .await
-        })
-    }
 }
 
 #[cfg(test)]

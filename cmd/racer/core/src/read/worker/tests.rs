@@ -3,7 +3,7 @@
 use super::*;
 use crate::read::acquisition::{Input as AcqInput, RankAnswer};
 use crate::read::hints::{HINT_CAPACITY, HINT_TTL};
-use crate::read::walk::{Features, HedgeEnd, Ranked, Reply};
+use crate::read::walk::{HedgeEnd, Ranked, Reply};
 use crate::read::{OperationKind, PageBudget, ResponseKind, ServeFacts, Source};
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -33,7 +33,7 @@ fn fill_config(now: Instant) -> FillConfig {
         hedge: false,
         walk_only: false,
         scope: now + Duration::from_secs(60),
-        features: Features::PRODUCTION,
+        stale_wait: true,
     }
 }
 

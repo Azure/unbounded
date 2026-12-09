@@ -127,7 +127,6 @@ impl flight::PageFlightTypes for ProductionFlights {
     type Complete = PageResult;
     type Partial = UnverifiedPage;
     type Outcome = AcquiredPage;
-    type Result = ();
     type Hash = FlightHashState;
     type Wake = WakeTarget;
     type Waiter = WaiterRecord;
@@ -140,7 +139,6 @@ type Entry = flight::FlightEntry<
     PageResult,
     UnverifiedPage,
     AcquiredPage,
-    (),
     WakeTarget,
     WaiterRecord,
     EntryExt,
@@ -955,7 +953,7 @@ impl Flights {
                     driver_waker: None,
                     _reservation: flight,
                 };
-                table.insert(page.clone(), ext, ());
+                table.insert(page.clone(), ext);
             }
             table.register_as(
                 &page,

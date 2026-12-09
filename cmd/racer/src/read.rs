@@ -1,5 +1,5 @@
-//! Shared client/peer coordinator. Fresh admission, explicit version pins, and
-//! page-zero bootstrap use the same metadata owner and Fill flights.
+//! Shared client/peer coordinator. Fresh admission and explicit version pins use the same
+//! metadata owner and Fill flights.
 
 use self::fill::Fill;
 use self::flight::AcquisitionBudget;
@@ -82,7 +82,7 @@ pub struct Coordinator {
     availability: Rc<crate::control::Availability>,
 }
 
-/// Metadata/bootstrap allowance. Normal pinned client ranges admit bounded page
+/// Metadata allowance. Normal pinned client ranges admit bounded page
 /// acquisitions separately; this is not a ceiling on successful pages delivered.
 pub(crate) fn default_budget(scope: &RequestScope) -> AcquisitionBudget {
     AcquisitionBudget::new(scope.deadline.0, 32, 96)
@@ -555,16 +555,13 @@ impl Coordinator {
             .await?;
         Ok(match response.response() {
             PeerResponse::Prefetch(results) => PeerResponse::Prefetch(results.clone()),
-            PeerResponse::Overloaded => PeerResponse::Overloaded,
-            PeerResponse::FlightFull => PeerResponse::FlightFull,
-            PeerResponse::Unavailable => PeerResponse::Unavailable,
             PeerResponse::Miss => PeerResponse::Miss,
             PeerResponse::StaleMembership => PeerResponse::StaleMembership,
-            PeerResponse::VersionUnavailable => PeerResponse::VersionUnavailable,
-            PeerResponse::NotFound => PeerResponse::NotFound,
-            PeerResponse::OriginRejected => PeerResponse::OriginRejected,
-            PeerResponse::OriginForbidden => PeerResponse::OriginForbidden,
-            _ => return Err(Error::CorruptRecord),
+            response => response_error(response)
+                .and_then(|error| racer_core::read::Error::try_from(error).ok())
+                .and_then(racer_core::read::peer_error)
+                .and_then(response_from_kind)
+                .ok_or(Error::CorruptRecord)?,
         })
     }
 
@@ -586,7 +583,7 @@ impl Coordinator {
         Ok(metadata.immutable())
     }
 
-    /// Admit a client read using the default metadata/bootstrap allowance.
+    /// Admit a client read using the default metadata allowance.
     pub fn read<'a>(
         &'a self,
         request: ClientRequest,
@@ -641,7 +638,6 @@ impl LocalPageService for Coordinator {
             }
             let object = match &request.operation {
                 PeerOperation::Subscribe { .. } => None,
-                PeerOperation::Bootstrap { object, .. } => Some(object),
                 PeerOperation::Page { page, .. } => Some(&page.version.object),
                 PeerOperation::Metadata { object, .. } => Some(object),
                 PeerOperation::Prefetch { version, .. } => Some(&version.object),
@@ -652,10 +648,7 @@ impl LocalPageService for Coordinator {
                 operation: candidates::operation_kind(&request.operation),
                 copy_only: matches!(
                     request.operation,
-                    PeerOperation::Bootstrap {
-                        mode: FetchMode::CopyOnly,
-                        ..
-                    } | PeerOperation::Page {
+                    PeerOperation::Page {
                         mode: FetchMode::CopyOnly,
                         ..
                     } | PeerOperation::Metadata {
@@ -711,17 +704,6 @@ impl LocalPageService for Coordinator {
             // Copy-only never opens credentials and never invokes acquisition.
             // The ingress lease is still retained while serving those bytes.
             let result = match request.operation {
-                PeerOperation::Bootstrap {
-                    object,
-                    mode: FetchMode::CopyOnly,
-                } => {
-                    let context = OriginContext {
-                        object,
-                        metadata: None,
-                        authorization: None,
-                    };
-                    self.metadata.bootstrap_copy(&context, &effective).await
-                }
                 PeerOperation::Page {
                     page,
                     mode: FetchMode::CopyOnly,
@@ -757,17 +739,6 @@ impl LocalPageService for Coordinator {
                     let mut budget = inherited_budget(&request.route, &effective)?;
                     let context = self.open_context(request.origin)?;
                     match operation {
-                        PeerOperation::Bootstrap {
-                            mode: FetchMode::Acquire,
-                            ..
-                        } => {
-                            self.fill
-                                .metrics
-                                .record(crate::telemetry::Event::PeerBootstrap, 1);
-                            self.metadata
-                                .bootstrap_peer(membership, &context, &effective, &mut budget)
-                                .await
-                        }
                         PeerOperation::Page {
                             page,
                             mode: FetchMode::Acquire,
@@ -892,22 +863,39 @@ fn resolve_range(range: ByteRange, length: u64, page: PageSize) -> Result<Resolv
         })
 }
 
+/// The error a peer response reports, with stale membership kept distinct for
+/// candidate walks and metadata refreshes.
+pub(crate) fn response_error(response: &PeerResponse) -> Option<Error> {
+    match response {
+        PeerResponse::StaleMembership => Some(Error::IncompatibleMembership),
+        _ => racer_core::read::errors::response_error(response.kind()).map(Error::from),
+    }
+}
+
+/// The non-payload response a response kind names.
+fn response_from_kind(kind: racer_core::read::ResponseKind) -> Option<PeerResponse> {
+    use racer_core::read::ResponseKind;
+    Some(match kind {
+        ResponseKind::Miss => PeerResponse::Miss,
+        ResponseKind::NotFound => PeerResponse::NotFound,
+        ResponseKind::VersionUnavailable => PeerResponse::VersionUnavailable,
+        ResponseKind::Unavailable => PeerResponse::Unavailable,
+        ResponseKind::Overloaded => PeerResponse::Overloaded,
+        ResponseKind::FlightFull => PeerResponse::FlightFull,
+        ResponseKind::OriginRejected => PeerResponse::OriginRejected,
+        ResponseKind::OriginForbidden => PeerResponse::OriginForbidden,
+        ResponseKind::StaleMembership => PeerResponse::StaleMembership,
+        _ => return None,
+    })
+}
+
 /// Translate expected acquisition failures without masking internal peer errors.
 fn peer_error(error: Error) -> Result<PeerResponse> {
-    use racer_core::read::ResponseKind;
-    let kind = racer_core::read::Error::try_from(error)
+    racer_core::read::Error::try_from(error)
         .ok()
-        .and_then(racer_core::read::peer_error);
-    Ok(match kind {
-        Some(ResponseKind::NotFound) => PeerResponse::NotFound,
-        Some(ResponseKind::VersionUnavailable) => PeerResponse::VersionUnavailable,
-        Some(ResponseKind::Overloaded) => PeerResponse::Overloaded,
-        Some(ResponseKind::FlightFull) => PeerResponse::FlightFull,
-        Some(ResponseKind::OriginRejected) => PeerResponse::OriginRejected,
-        Some(ResponseKind::OriginForbidden) => PeerResponse::OriginForbidden,
-        Some(ResponseKind::Unavailable) => PeerResponse::Unavailable,
-        _ => return Err(error),
-    })
+        .and_then(racer_core::read::peer_error)
+        .and_then(response_from_kind)
+        .ok_or(error)
 }
 
 #[cfg(test)]

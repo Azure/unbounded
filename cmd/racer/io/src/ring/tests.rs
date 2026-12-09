@@ -520,7 +520,7 @@ fn kernel_lane_wakes_from_another_thread_without_polling() {
 }
 
 #[test]
-fn kernel_timers_and_class_fences() {
+fn kernel_timers() {
     let Some(reactor) = kernel(8) else {
         return;
     };
@@ -528,24 +528,6 @@ fn kernel_timers_and_class_fences() {
     let sleep = reactor.sleep_until(start + Duration::from_millis(10));
     block_on(&reactor, sleep);
     assert!(reactor.now() >= start + Duration::from_millis(10));
-
-    let (left, _right) = UnixStream::pair().unwrap();
-    let left = Rc::new(Descriptor::from(left));
-    let executor = LocalExecutor::new(Some(reactor.wake_handle()));
-    let class = OpCtx::none().class(IoClass(3));
-    let other = executor.spawn(reactor.recv(left.clone(), vec![0; 1], (), &OpCtx::none()));
-    let fenced = executor.spawn(reactor.recv(left, vec![0; 1], (), &class));
-    reactor.reap(16).unwrap();
-    executor.run_ready(16);
-    executor
-        .block_on(&reactor, reactor.fence_class(IoClass(3)))
-        .unwrap();
-    assert_eq!(fenced.try_take().unwrap().unwrap_err(), Error::Canceled);
-    assert!(!other.is_finished());
-    assert_eq!(reactor.in_flight(), 1);
-    executor.block_on(&reactor, reactor.fence_all()).unwrap();
-    assert_eq!(other.try_take().unwrap().unwrap_err(), Error::Canceled);
-    assert!(reactor.is_stopped());
 }
 
 #[test]
@@ -1119,8 +1101,7 @@ mod reactor_edge_cases {
         let reactor = simulated(&os, &clock);
         let (_left, right) = os.socket_pair();
         let right = Rc::new(right);
-        let class = OpCtx::none().class(IoClass(2));
-        let mut recv = reactor.recv(right.clone(), vec![0; 1], (), &class);
+        let mut recv = reactor.recv(right.clone(), vec![0; 1], (), &OpCtx::none());
         let mut cx = Context::from_waker(Waker::noop());
         assert!(Pin::new(&mut recv).poll(&mut cx).is_pending());
         let id = recv.id().unwrap();
@@ -1130,18 +1111,14 @@ mod reactor_edge_cases {
         };
         // A fence waiter that does not cancel: wait on an operation's id.
         let mut ids = reactor.fence_ids(vec![id]);
-        let mut class_wait = FenceWait {
-            reactor: reactor.clone(),
-            class: Some(IoClass(2)),
-            registered: None,
-        };
+        let mut all = reactor.fence_all();
         for _ in 0..10 {
             assert!(Pin::new(&mut ids).poll(&mut cx).is_pending());
-            assert!(Pin::new(&mut class_wait).poll(&mut cx).is_pending());
+            assert!(Pin::new(&mut all).poll(&mut cx).is_pending());
         }
         assert_eq!(waiters(&reactor), (1, 1));
         drop(ids);
-        drop(class_wait);
+        drop(all);
         assert_eq!(waiters(&reactor), (0, 0));
         drop(recv);
         let executor = LocalExecutor::new(Some(reactor.wake_handle()));

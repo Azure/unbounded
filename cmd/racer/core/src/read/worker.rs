@@ -368,10 +368,9 @@ impl<T: Types> PageFlightTypes for ModelFlights<T> {
     type Complete = T::Value;
     type Partial = T::Value;
     type Outcome = T::Value;
-    type Result = ();
     type Hash = Hasher;
     type Wake = Token;
-    type Waiter = Waiter<()>;
+    type Waiter = Waiter;
     type Ext = ();
     type Retained = ();
 }
@@ -394,7 +393,7 @@ pub struct WorkerCore<T: Types> {
     windows: BTreeMap<WindowId, Window<T::Page>>,
     /// Window fetches sent to another worker, by id.
     remote: BTreeMap<EffectId, WindowId>,
-    metadata: MetadataCohort<T::Object, T::Metadata, (), Hasher>,
+    metadata: MetadataCohort<T::Object, T::Metadata, Hasher>,
     meta_requests: BTreeMap<RequestId, MetaRequest<T::Object>>,
     observed: Observed,
     pub serve: ServeDecision<T::Page>,
@@ -523,9 +522,7 @@ impl<T: Types> WorkerCore<T> {
         out: &mut Vec<Effect<T>>,
     ) -> Option<RequestId> {
         let mut wakes = Vec::new();
-        let joined = self
-            .flights
-            .join_copy(&page, now, deadline, |_| Ok(()), &mut wakes);
+        let joined = self.flights.join_copy(&page, now, deadline, &mut wakes);
         let reply = ReplyTo::Client;
         let request = match joined {
             Ok(Joined::Miss) => None,
@@ -597,7 +594,6 @@ impl<T: Types> WorkerCore<T> {
             budget.deadline,
             budget.attempts,
             true,
-            |_| Ok(()),
             &mut wakes,
         );
         match joined {
@@ -1202,7 +1198,7 @@ impl<T: Types> WorkerCore<T> {
         let mut wakes = Vec::new();
         match self
             .metadata
-            .join(&key, now, deadline, attempts, |_| Ok(()), &mut wakes)
+            .join(&key, now, deadline, attempts, &mut wakes)
         {
             Ok(waiter) => {
                 self.meta_requests.insert(

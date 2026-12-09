@@ -19,7 +19,7 @@
 //! cancellation never substitutes for real operation completion.
 #![deny(unsafe_op_in_unsafe_fn)]
 
-pub use racer_flow_core::{Class, Error, Result, coalesce, fifo, progress, subscriptions};
+pub use racer_flow_core::{Class, Error, Result, coalesce, progress, subscriptions};
 
 mod pool_account;
 

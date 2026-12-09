@@ -1523,12 +1523,7 @@ pub(crate) fn delivers_page_body<P, G>(
     length != 0
         && matches!(
             response,
-            PeerResponse::Page { .. }
-                | PeerResponse::Selected { .. }
-                | PeerResponse::Bootstrap {
-                    page_zero: Some(_),
-                    ..
-                }
+            PeerResponse::Page { .. } | PeerResponse::Selected { .. }
         )
 }
 
@@ -2038,13 +2033,6 @@ impl Transfers {
 /// Logical decoding must account for every body byte before pooling.
 fn validate_body_length(response: &PeerResponse, length: usize) -> Result<()> {
     match response {
-        PeerResponse::Bootstrap {
-            page_zero: Some(ciphertext),
-            ..
-        } if ciphertext.bytes().len() == length => {}
-        PeerResponse::Bootstrap {
-            page_zero: Some(_), ..
-        } => return Err(Error::InvalidRequest),
         PeerResponse::Page { ciphertext, .. } | PeerResponse::Selected { ciphertext, .. }
             if ciphertext.bytes().len() == length => {}
         PeerResponse::Page { .. } | PeerResponse::Selected { .. } => {

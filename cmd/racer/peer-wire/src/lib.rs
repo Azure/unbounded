@@ -585,7 +585,7 @@ pub fn signed_digest(head: &SignedHead) -> Result<[u8; 32]> {
 }
 
 /// Current framing version.
-pub const VERSION: &str = "2";
+pub const VERSION: &str = "3";
 /// Current exchange target.
 pub const REQUEST_TARGET: &str = "/racer/peer/v1/exchange";
 /// Maximum carried hop count (links on one route), shared with `racer_wire::route`.

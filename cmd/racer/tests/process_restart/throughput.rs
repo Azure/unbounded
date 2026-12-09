@@ -1135,10 +1135,6 @@ fn production_remote_bootstrap_one_get_and_empty() {
             assert_eq!(calls[1].pin.as_deref(), Some("\"restart-v1\""));
             assert_eq!(calls[1].range.as_deref(), Some("bytes=0-16777215"));
         }
-        assert_eq!(
-            counters(&processes[source])["racer_peer_bootstraps_total"],
-            0
-        );
         assert_eq!(counters(&processes[source])["racer_page_decrypts_total"], 0);
         assert_eq!(
             counters(&processes[receiver])["racer_page_decrypts_total"],

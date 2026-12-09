@@ -98,9 +98,6 @@ impl LocalPageService for CandidateService {
                 protocol::Operation::Metadata {
                     mode: FetchMode::Acquire,
                     ..
-                } | protocol::Operation::Bootstrap {
-                    mode: FetchMode::Acquire,
-                    ..
                 }
             ));
             let inherited = super::inherited_budget(&logical.route, scope)?;

@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
 publish = false
-description = "Strict fixed-length HTTP/1.1 over an explicitly driven racer-io reactor"
+description = "Bounded HTTP/1.1 over an explicitly driven racer-io reactor"
 
 [features]
 test-util = []

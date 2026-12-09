@@ -194,7 +194,6 @@ fn generated() -> Vec<(&'static str, &'static str, Vec<u8>)> {
                     metadata: vec![],
                 },
                 segments: segments.snapshot(),
-                holds: vec![],
             }],
         })
         .unwrap(),

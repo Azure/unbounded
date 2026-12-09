@@ -16,8 +16,6 @@ use page_alloc::Extent;
 use page_alloc::Generation;
 use page_alloc::SegmentId;
 use page_alloc::Segments;
-use page_alloc::disk_index::HoldId;
-use page_alloc::disk_index::PageSlot;
 use racer_wire::control::KeyId;
 use std::cell::Cell;
 use std::cell::RefCell;
@@ -32,13 +30,6 @@ pub struct RecordLocation {
     pub extent: Extent,
 }
 
-/// Published pages under live hard holds on one storage worker.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct HeldSnapshot {
-    pub pages: u64,
-    pub payload_bytes: u64,
-    pub segments: u64,
-}
 /// Whole Unix milliseconds, truncated, as the wire freshness domain requires.
 fn unix_millis(now: SystemTime) -> Result<u128> {
     Ok(now
@@ -76,36 +67,29 @@ pub struct Index {
     /// Worker retention policy; startup wiring replaces it once.
     retention: RefCell<Rc<Retention>>,
 
-    holds: RefCell<super::holds::Holds>,
+    /// Segments backing the page table, bound when the segment clock starts.
+    segments: RefCell<Option<Rc<Segments>>>,
 
-    /// Bumped on every mutable borrow of `state` or `holds` through
-    /// [`Self::state_mut`] and [`Self::holds_mut`]; see [`Self::generation`].
+    /// Bumped on every mutable borrow of `state` through [`Self::state_mut`];
+    /// see [`Self::generation`].
     generation: Cell<u64>,
 
     /// Keyring generation and age cursor of the unavailable-key sweep.
     key_sweep: Cell<(Option<u64>, Option<u64>)>,
 
-    /// Worker time for freshness, retention scoring, and hold expiry.
+    /// Worker time for freshness and retention scoring.
     clock: racer_io::Clock,
 }
-use super::holds::HOLD_PERCENT;
 use super::pages::Pages;
 use super::pages::Walk;
-
-/// Expired holds released before one capacity decision.
-const HOLD_EXPIRY_BATCH: usize = 16;
 
 /// Default page capacity before startup configuration.
 const DEFAULT_PAGE_CAPACITY: usize = 65536;
 
-/// Interned page slots: the page capacity plus headroom for held pages that
-/// are not stored yet, at the hold percentage of the capacity.
-fn page_slots(capacity: usize, hold_percent: usize) -> Result<u32> {
-    capacity
-        .checked_mul(hold_percent)
-        .map(|held| held / 100)
-        .and_then(|held| held.checked_add(capacity))
-        .and_then(|slots| u32::try_from(slots).ok())
+/// Interned page slots for `capacity` pages.
+fn page_slots(capacity: usize) -> Result<u32> {
+    u32::try_from(capacity)
+        .ok()
         .filter(|slots| *slots < u32::MAX)
         .ok_or(Error::InvalidConfiguration)
 }
@@ -233,572 +217,6 @@ fn page_value(scoring: &crate::retention::Scoring<'_>, page: &PageId, heat: u32)
     )
 }
 impl Index {
-    pub(super) fn bind_hold_segments(&self, segments: Rc<Segments>, free_reserve: usize) {
-        let mut holds = self.holds_mut();
-        holds.segments = Some(segments);
-        holds.free_reserve = free_reserve;
-    }
-
-    /// Hold pages `0..pages` of `version` with one reader holder each.
-    #[cfg(test)]
-    pub fn reserve_hold(
-        &self,
-        version: &ObjectVersion,
-        pages: usize,
-        until: std::time::SystemTime,
-    ) -> Result<()> {
-        if pages > self.page_capacity.get() {
-            return Err(Error::Overloaded);
-        }
-        self.reserve_hold_pages(
-            version,
-            &super::holds::HoldPages::prefix(pages as u64),
-            until,
-        )
-        .map(drop)
-    }
-
-    /// Reserve exactly `pages` of `version` at HEAD, before fetching any payload.
-    /// The set merges with any existing hold for the version, so earlier promises
-    /// stay held and extension never shortens a deadline. Capacity is charged once
-    /// per member page; cached members count toward that charge and become
-    /// protected atomically, or this call fails unchanged. Cached pages outside
-    /// the set are not pinned.
-    ///
-    /// Each call adds one reader holder to every page in `pages`, to be given
-    /// back with [`Self::release_hold_pages`] and the returned epoch, which
-    /// identifies this reservation.
-    pub fn reserve_hold_pages(
-        &self,
-        version: &ObjectVersion,
-        pages: &super::holds::HoldPages,
-        until: std::time::SystemTime,
-    ) -> Result<super::holds::HoldEpoch> {
-        self.reserve_hold_inner(version, pages, until, true)
-    }
-
-    fn reserve_hold_inner(
-        &self,
-        version: &ObjectVersion,
-        pages: &super::holds::HoldPages,
-        until: std::time::SystemTime,
-        add_holders: bool,
-    ) -> Result<super::holds::HoldEpoch> {
-        let monotonic = super::holds::Holds::deadline(until, &self.clock)?;
-        if !self.available(&version.object.cache) {
-            return Err(Error::MissingKey);
-        }
-        self.expire_holds(HOLD_EXPIRY_BATCH);
-        let mut state = self.state_mut();
-        let mut holds = self.holds_mut();
-        // An expired entry that is not swept yet no longer holds anything.
-        if holds
-            .entries
-            .get(version)
-            .is_some_and(|hold| !hold.live(&self.clock))
-        {
-            holds.drop_version(&mut state.pages, version);
-        }
-        let segments = holds.segments.clone().ok_or(Error::InvalidConfiguration)?;
-        let old = holds.entries.get(version);
-        let members = old.map_or_else(|| pages.clone(), |hold| hold.pages.union(pages));
-        // Empty sets need no disk guarantee or retained reservation entry.
-        if members.is_empty() {
-            return Ok(super::holds::HoldEpoch(state.pages.last_hold_id()));
-        }
-        let mut page = PageId {
-            version: version.clone(),
-            number: crate::model::PageNumber(0),
-        };
-        // Pages that join the hold, and how many of them charge capacity.
-        let mut joining = Vec::new();
-        let mut joining_unused = 0;
-        for number in members.iter() {
-            page.number = number;
-            if let Some(location) = state.pages.location(&page) {
-                segments
-                    .validate(location.segment, location.generation, &location.extent)
-                    .map_err(|_| Error::Overloaded)?;
-            }
-            if old.is_none_or(|hold| !hold.holders.contains_key(&number)) {
-                joining_unused += usize::from(!state.pages.occupied(&page));
-                joining.push(page.clone());
-            }
-        }
-        let total = holds
-            .members
-            .checked_add(joining.len())
-            .ok_or(Error::Overloaded)?;
-        let limit = (segments.count() * HOLD_PERCENT / 100)
-            .min(segments.count().saturating_sub(holds.free_reserve.max(1)))
-            .min(self.page_capacity.get() * HOLD_PERCENT / 100);
-        if total > limit {
-            return Err(Error::Overloaded);
-        }
-        if state.pages.len() + self.reserved.get() + state.pages.holds_unused() + joining_unused
-            > self.page_capacity.get()
-        {
-            return Err(Error::Overloaded);
-        }
-        if add_holders
-            && let Some(old) = old
-            && pages.iter().any(|number| {
-                old.holders
-                    .get(&number)
-                    .is_some_and(|holder| holder.count == u32::MAX)
-            })
-        {
-            return Err(Error::Overloaded);
-        }
-        let until = old.map_or(until, |hold| hold.until.max(until));
-        let monotonic = old.map_or(monotonic, |hold| hold.monotonic.max(monotonic));
-        let now = holds.at(self.clock.now());
-        let deadline = holds.at(monotonic);
-        if let Some(old) = old
-            && monotonic > old.monotonic
-        {
-            for id in &old.ids {
-                state.pages.extend_hold(*id, deadline, now)?;
-            }
-        }
-        let joined = if joining.is_empty() {
-            None
-        } else {
-            Some(state.pages.hold(&joining, deadline, now)?)
-        };
-        let epoch = super::holds::HoldEpoch(state.pages.last_hold_id());
-        holds.members += joining.len();
-        let hold = holds
-            .entries
-            .entry(version.clone())
-            .or_insert_with(|| super::holds::Hold {
-                until,
-                monotonic,
-                pages: super::holds::HoldPages::default(),
-                holders: HashMap::default(),
-                ids: Vec::new(),
-                active: Rc::new(Cell::new(0)),
-            });
-        hold.until = until;
-        hold.monotonic = monotonic;
-        hold.pages = members;
-        if let Some((id, slots)) = joined {
-            hold.ids.push(id);
-            for (page, slot) in joining.iter().zip(slots) {
-                hold.holders.insert(
-                    page.number,
-                    super::holds::PageHolders {
-                        count: 0,
-                        since: epoch,
-                        slot,
-                    },
-                );
-            }
-            holds.owners.insert(id, version.clone());
-        }
-        if add_holders {
-            let hold = holds.entries.get_mut(version).expect("inserted hold");
-            for number in pages.iter() {
-                hold.holders.get_mut(&number).expect("member").count += 1;
-            }
-        }
-        Ok(epoch)
-    }
-
-    /// Release up to `budget` expired holds. Runs every maintenance turn and,
-    /// with a small budget, before capacity decisions.
-    pub fn expire_holds(&self, budget: usize) {
-        // Checked first so an idle turn does not count as a mutation.
-        if self.holds.borrow().entries.is_empty() {
-            return;
-        }
-        let mut state = self.state_mut();
-        let mut holds = self.holds_mut();
-        let now = holds.at(self.clock.now());
-        let mut expired = Vec::new();
-        state.pages.expire_holds(now, budget, |id| expired.push(id));
-        for id in expired {
-            holds.forget(id);
-        }
-    }
-
-    /// Active reservation deadline, not proof that every requested page is on disk.
-    pub fn hold_expiry(&self, version: &ObjectVersion) -> Option<std::time::SystemTime> {
-        self.holds
-            .borrow()
-            .entries
-            .get(version)
-            .filter(|hold| hold.live(&self.clock))
-            .map(|hold| hold.until)
-    }
-
-    /// Scan only bounded hold locations, not the full page index or payloads.
-    /// Scratch space contains distinct segment IDs, bounded by held publications.
-    pub fn held_snapshot(&self) -> HeldSnapshot {
-        let holds = self.holds.borrow();
-        let state = self.state.borrow();
-        let mut snapshot = HeldSnapshot::default();
-        let mut segments = HashSet::default();
-        for (version, hold) in holds
-            .entries
-            .iter()
-            .filter(|(_, hold)| hold.live(&self.clock))
-        {
-            let mut page = PageId {
-                version: version.clone(),
-                number: crate::model::PageNumber(0),
-            };
-            for number in hold.pages.iter() {
-                page.number = number;
-                let Some(entry) = state.pages.get(&page) else {
-                    continue;
-                };
-                let Ok(bytes) = entry.metadata.page_length_in(&page, entry.page_size) else {
-                    continue;
-                };
-                snapshot.pages = snapshot.pages.saturating_add(1);
-                snapshot.payload_bytes = snapshot.payload_bytes.saturating_add(u64::from(bytes));
-                segments.insert(entry.location.segment);
-            }
-        }
-        snapshot.segments = segments.len() as u64;
-        snapshot
-    }
-
-    /// Extend an existing reservation without adding page capacity.
-    pub fn extend_hold(&self, version: &ObjectVersion, until: std::time::SystemTime) -> Result<()> {
-        let pages = self
-            .holds
-            .borrow()
-            .entries
-            .get(version)
-            .filter(|hold| hold.live(&self.clock))
-            .map(|hold| hold.pages.clone())
-            .ok_or(Error::Unavailable)?;
-        // Extension renews the deadline only; it adds no holders.
-        self.reserve_hold_inner(version, &pages, until, false)
-            .map(drop)
-    }
-
-    /// Test helper: drop every unpublished member of `version`'s hold, with
-    /// all its holders. Published members keep theirs.
-    #[cfg(test)]
-    pub fn release_hold(&self, version: &ObjectVersion) -> Result<()> {
-        let mut state = self.state_mut();
-        let mut holds = self.holds_mut();
-        let Some(hold) = holds.entries.get(version) else {
-            return Ok(());
-        };
-        if hold.active.get() != 0 {
-            return Err(Error::Overloaded);
-        }
-        let mut page = PageId {
-            version: version.clone(),
-            number: crate::model::PageNumber(0),
-        };
-        let unpublished: Vec<_> = hold
-            .pages
-            .iter()
-            .filter(|number| {
-                page.number = *number;
-                !state.pages.contains_key(&page)
-            })
-            .collect();
-        Self::drop_members(&mut state, &mut holds, version, &unpublished);
-        Ok(())
-    }
-
-    /// Remove `numbers` from `version`'s hold with all their holders.
-    fn drop_members(
-        state: &mut State,
-        holds: &mut super::holds::Holds,
-        version: &ObjectVersion,
-        numbers: &[crate::model::PageNumber],
-    ) {
-        let Some(hold) = holds.entries.get_mut(version) else {
-            return;
-        };
-        // Batch the released slots per disk hold so each hold is touched once.
-        let mut released: Vec<(HoldId, PageSlot)> = Vec::new();
-        for number in numbers {
-            if let Some(holder) = hold.holders.remove(number) {
-                released.push((holder.since.0, holder.slot));
-            }
-        }
-        released.sort_unstable();
-        let slots: Vec<PageSlot> = released.iter().map(|(_, slot)| *slot).collect();
-        let mut gone = Vec::new();
-        let mut start = 0;
-        while start < released.len() {
-            let id = released[start].0;
-            let end = start + released[start..].partition_point(|(held, _)| *held == id);
-            if !state.pages.release_hold_slots(id, &slots[start..end]) {
-                gone.push(id);
-            }
-            start = end;
-        }
-        if !gone.is_empty() {
-            hold.ids.retain(|held| gone.binary_search(held).is_err());
-        }
-        let holders = &hold.holders;
-        let before = hold.pages.len();
-        hold.pages.retain(|page| holders.contains_key(&page));
-        let removed = before - hold.pages.len();
-        let empty = hold.pages.is_empty();
-        holds.members -= removed;
-        for id in gone {
-            holds.owners.remove(&id);
-        }
-        if empty {
-            holds.drop_version(&mut state.pages, version);
-        }
-    }
-
-    /// Drop one holder from each of `pages` taken under `epoch`. A page whose count reaches zero
-    /// leaves the hold, returns its charged capacity and becomes evictable like
-    /// any other cached page. Pages that are not members are ignored, so a
-    /// release after expiry or [`Self::release_hold`] is a no-op. A page that
-    /// joined the hold after `epoch` was issued (it left and was reserved again,
-    /// or the entry expired, was released or restored) is skipped, so a stale
-    /// release cannot drop a later reservation's holder. Releasing a
-    /// page whose held write is still in flight is allowed; that write then
-    /// publishes as an ordinary cached page.
-    pub fn release_hold_pages(
-        &self,
-        version: &ObjectVersion,
-        pages: &super::holds::HoldPages,
-        epoch: super::holds::HoldEpoch,
-    ) {
-        let mut state = self.state_mut();
-        let mut holds = self.holds_mut();
-        let Some(hold) = holds.entries.get_mut(version) else {
-            return;
-        };
-        let mut released = Vec::new();
-        for number in pages.iter() {
-            if let Some(holder) = hold
-                .holders
-                .get_mut(&number)
-                .filter(|holder| holder.since <= epoch)
-            {
-                holder.count -= 1;
-                if holder.count == 0 {
-                    released.push(number);
-                }
-            }
-        }
-        if !released.is_empty() {
-            Self::drop_members(&mut state, &mut holds, version, &released);
-        }
-    }
-
-    /// Epoch of the latest reservation that added members to `version`'s hold.
-    #[cfg(test)]
-    pub fn hold_epoch(&self, version: &ObjectVersion) -> Option<super::holds::HoldEpoch> {
-        self.holds
-            .borrow()
-            .entries
-            .get(version)
-            .and_then(|hold| hold.ids.iter().max().copied())
-            .map(super::holds::HoldEpoch)
-    }
-
-    /// Holder count of `page` in a live hold, or zero when it is not held.
-    pub fn hold_holders(&self, page: &PageId) -> u32 {
-        self.holds
-            .borrow()
-            .entries
-            .get(&page.version)
-            .filter(|hold| hold.live(&self.clock))
-            .and_then(|hold| hold.holders.get(&page.number).map(|holder| holder.count))
-            .unwrap_or(0)
-    }
-
-    /// Whether `page` is a member of a live hold, published or not.
-    pub fn is_held(&self, page: &PageId) -> bool {
-        self.holds
-            .borrow()
-            .entries
-            .get(&page.version)
-            .is_some_and(|hold| hold.live(&self.clock) && hold.pages.contains(page.number))
-    }
-
-    pub(super) fn protect_hold(&self, version: &ObjectVersion) -> Result<super::holds::HoldGuard> {
-        let holds = self.holds.borrow();
-        let hold = holds
-            .entries
-            .get(version)
-            .filter(|hold| hold.live(&self.clock))
-            .ok_or(Error::Unavailable)?;
-        hold.active
-            .set(hold.active.get().checked_add(1).ok_or(Error::Overloaded)?);
-        Ok(super::holds::HoldGuard(hold.active.clone()))
-    }
-
-    /// Deadline of a published held page. A HEAD reservation alone returns None.
-    pub fn held_page_expiry(&self, page: &PageId) -> Option<std::time::SystemTime> {
-        let holds = self.holds.borrow();
-        let hold = holds
-            .entries
-            .get(&page.version)
-            .filter(|hold| hold.live(&self.clock) && hold.pages.contains(page.number))?;
-        self.state
-            .borrow()
-            .pages
-            .contains_key(page)
-            .then_some(hold.until)
-    }
-
-    /// Held pages that are neither stored nor being written.
-    fn held_unused(state: &State) -> usize {
-        state.pages.holds_unused()
-    }
-
-    #[cfg(test)]
-    fn hold_unused(&self) -> usize {
-        self.expire_holds(usize::MAX);
-        Self::held_unused(&self.state.borrow())
-    }
-
-    /// Whether `page` is held and charged to [`Self::hold_unused`], so
-    /// writing it consumes held capacity instead of a free slot.
-    fn hold_available(state: &State, page: &PageId) -> bool {
-        state.pages.is_unused_held(page)
-    }
-
-    /// Append every live published hold as (page, remaining duration). The
-    /// remaining time comes from the monotonic deadline only, so a wall-clock
-    /// step can neither extend nor shorten a hold across a restart.
-    pub(super) fn snapshot_holds(
-        &self,
-        out: &mut Vec<(PageId, std::time::Duration)>,
-        remaining: &mut usize,
-    ) -> Result<()> {
-        let holds = self.holds.borrow();
-        let state = self.state.borrow();
-        let now = self.clock.now();
-        for (version, hold) in holds
-            .entries
-            .iter()
-            .filter(|(_, hold)| hold.live(&self.clock))
-        {
-            let ttl = hold.monotonic.saturating_duration_since(now);
-            for number in hold.pages.iter() {
-                let page = PageId {
-                    version: version.clone(),
-                    number,
-                };
-                if !state.pages.contains_key(&page) {
-                    continue;
-                }
-                *remaining = remaining
-                    .checked_sub(super::checkpoint::HELD_RECORD_BYTES)
-                    .ok_or(Error::Overloaded)?;
-                out.push((page, ttl));
-            }
-        }
-        Ok(())
-    }
-
-    /// Drop every hold.
-    fn clear_holds(&self) {
-        let mut state = self.state_mut();
-        let mut holds = self.holds_mut();
-        let versions: Vec<_> = holds.entries.keys().cloned().collect();
-        for version in versions {
-            holds.drop_version(&mut state.pages, &version);
-        }
-    }
-
-    /// Rebuild holds from checkpointed remaining durations, measured from now.
-    /// Holder identities do not survive restart; each restored page keeps
-    /// one reader holder until expiry or `release_hold_pages`.
-    pub(super) fn restore_holds(&self, held: &[(PageId, std::time::Duration)]) -> Result<()> {
-        self.clear_holds();
-        let wall = self.clock.wall_now();
-        let now = self.clock.now();
-        // Collect each version's stored pages and latest deadline.
-        let mut versions: HashMap<
-            ObjectVersion,
-            (std::time::SystemTime, std::time::Instant, Vec<PageId>),
-        > = HashMap::default();
-        let mut state = self.state_mut();
-        for (page, ttl) in held {
-            if !state.pages.contains_key(page) {
-                continue;
-            }
-            let (Some(until), Some(monotonic)) = (wall.checked_add(*ttl), now.checked_add(*ttl))
-            else {
-                continue;
-            };
-            let entry = versions
-                .entry(page.version.clone())
-                .or_insert_with(|| (until, monotonic, Vec::new()));
-            entry.0 = entry.0.max(until);
-            entry.1 = entry.1.max(monotonic);
-            entry.2.push(page.clone());
-        }
-        let mut holds = self.holds_mut();
-        let at = holds.at(now);
-        for (version, (until, monotonic, pages)) in versions {
-            let (id, slots) = state.pages.hold(&pages, holds.at(monotonic), at)?;
-            let since = super::holds::HoldEpoch(id);
-            let holders: HashMap<_, _> = pages
-                .iter()
-                .zip(slots)
-                .map(|(page, slot)| {
-                    (
-                        page.number,
-                        super::holds::PageHolders {
-                            count: 1,
-                            since,
-                            slot,
-                        },
-                    )
-                })
-                .collect();
-            let members: super::holds::HoldPages = pages.iter().map(|page| page.number).collect();
-            holds.members += members.len();
-            holds.owners.insert(id, version.clone());
-            holds.entries.insert(
-                version,
-                super::holds::Hold {
-                    until,
-                    monotonic,
-                    pages: members,
-                    holders,
-                    ids: vec![id],
-                    active: Rc::new(Cell::new(0)),
-                },
-            );
-        }
-        Ok(())
-    }
-
-    pub(super) fn validate_restored_holds(
-        &self,
-        snapshot: &IndexSnapshot,
-        held: &[(PageId, std::time::Duration)],
-        segment_count: usize,
-    ) -> Result<()> {
-        let pages: HashSet<&PageId> = snapshot.entries.iter().map(|(page, _)| page).collect();
-        let mut count = 0;
-        for (page, ttl) in held {
-            if ttl.is_zero() || *ttl > super::holds::MAX_HOLD_TTL {
-                return Err(Error::InvalidConfiguration);
-            }
-            count += usize::from(pages.contains(page));
-        }
-        let holds = self.holds.borrow();
-        let limit = (segment_count * HOLD_PERCENT / 100)
-            .min(segment_count.saturating_sub(holds.free_reserve.max(1)))
-            .min(self.page_capacity.get() * HOLD_PERCENT / 100);
-        if count > limit || (count != 0 && holds.segments.is_none()) {
-            return Err(Error::Overloaded);
-        }
-        Ok(())
-    }
-
     pub fn new(
         worker: WorkerId,
         metadata_capacity: usize,
@@ -811,14 +229,14 @@ impl Index {
             metadata_capacity,
             page_capacity: Cell::new(DEFAULT_PAGE_CAPACITY),
             state: RefCell::new(State::new(
-                page_slots(DEFAULT_PAGE_CAPACITY, HOLD_PERCENT).expect("default page slots"),
+                page_slots(DEFAULT_PAGE_CAPACITY).expect("default page slots"),
             )),
             availability,
             reserved: Cell::new(0),
             retention: RefCell::new(Rc::new(
                 Retention::new(256 * 1024, clock.clone()).expect("valid bounded retention"),
             )),
-            holds: RefCell::new(super::holds::Holds::new(&clock)),
+            segments: RefCell::new(None),
             generation: Cell::new(0),
             key_sweep: Cell::default(),
         }
@@ -836,22 +254,15 @@ impl Index {
         self.state.borrow_mut()
     }
 
-    /// Mutable holds; counted like [`Self::state_mut`].
-    fn holds_mut(&self) -> std::cell::RefMut<'_, super::holds::Holds> {
-        self.generation.set(self.generation.get().wrapping_add(1));
-        self.holds.borrow_mut()
-    }
-
-    /// Mutation generation: changes whenever page, metadata or hold state may
-    /// have changed. Equal values mean an unchanged checkpoint image, apart
-    /// from hold TTLs, which callers check with [`Self::has_holds`].
+    /// Mutation generation: changes whenever page or metadata state may have
+    /// changed. Equal values mean an unchanged checkpoint image.
     pub fn generation(&self) -> u64 {
         self.generation.get()
     }
 
-    /// Whether any hold entry, live or not yet swept, exists.
-    pub fn has_holds(&self) -> bool {
-        !self.holds.borrow().entries.is_empty()
+    /// Bind the segments used for capacity accounting.
+    pub(super) fn bind_segments(&self, segments: Rc<Segments>) {
+        *self.segments.borrow_mut() = Some(segments);
     }
 
     /// Worker time for this index's freshness and expiry decisions.
@@ -874,13 +285,9 @@ impl Index {
     pub fn disk_capacity(&self) -> u64 {
         let size = self.state.borrow().pages.page_size().get();
         let pages = (self.page_capacity.get() as u64).saturating_mul(size);
-        self.holds
-            .borrow()
-            .segments
-            .as_ref()
-            .map_or(pages, |segments| {
-                pages.min((segments.count() as u64).saturating_mul(segments.segment_bytes()))
-            })
+        self.segments.borrow().as_ref().map_or(pages, |segments| {
+            pages.min((segments.count() as u64).saturating_mul(segments.segment_bytes()))
+        })
     }
     /// Startup only: key page interning from the worker's random source,
     /// so production hashing is unpredictable and simulation replays.
@@ -895,15 +302,13 @@ impl Index {
         self.page_capacity.get()
     }
     pub fn set_page_capacity(&self, capacity: usize) -> Result<()> {
-        self.expire_holds(usize::MAX);
         let state = self.state.borrow();
-        let used = state.pages.len() + self.reserved.get() + Self::held_unused(&state);
+        let used = state.pages.len() + self.reserved.get();
         drop(state);
         if capacity == 0 || capacity < used {
             return Err(Error::InvalidConfiguration);
         }
-        let slots = page_slots(capacity, HOLD_PERCENT)?;
-        self.state_mut().pages.resize(slots)?;
+        self.state_mut().pages.resize(page_slots(capacity)?)?;
         self.page_capacity.set(capacity);
         Ok(())
     }
@@ -919,12 +324,9 @@ impl Index {
     /// Allocation-free capacity preflight, not a slot reservation. Replacements
     /// remain admissible at capacity; new pages require an existing free slot.
     pub fn preflight_capacity(&self, page: &PageId) -> Result<()> {
-        self.expire_holds(HOLD_EXPIRY_BATCH);
         let state = self.state.borrow();
         if state.pages.contains_key(page)
-            || state.pages.len() + self.reserved.get() + Self::held_unused(&state)
-                < self.page_capacity.get()
-            || Self::hold_available(&state, page)
+            || state.pages.len() + self.reserved.get() < self.page_capacity.get()
         {
             Ok(())
         } else {
@@ -954,15 +356,9 @@ impl Index {
     /// so over-share caches lose space first. Replacement writes also reserve:
     /// concurrent invalidation may remove the old mapping while the SQE is in
     /// flight.
-    pub(super) fn reserve_page_for(self: &Rc<Self>, page: &PageId) -> Result<PageTicket> {
-        self.expire_holds(HOLD_EXPIRY_BATCH);
+    pub(super) fn reserve_page_for(self: &Rc<Self>, _page: &PageId) -> Result<PageTicket> {
         let state = self.state.borrow();
-        // A held page charged to the hold moves that charge to the ticket
-        // here, and to its in-flight disk entry once appended.
-        let held = Self::hold_available(&state, page);
-        if state.pages.len() + self.reserved.get() + Self::held_unused(&state) - usize::from(held)
-            >= self.page_capacity.get()
-        {
+        if state.pages.len() + self.reserved.get() >= self.page_capacity.get() {
             return Err(Error::Overloaded);
         }
         drop(state);
@@ -1009,9 +405,7 @@ impl Index {
         let mut state = self.state_mut();
         Self::check_length(&state, &entry.metadata)?;
         if !state.pages.contains_key(&page)
-            && state.pages.len() + self.reserved.get() + Self::held_unused(&state)
-                - usize::from(Self::hold_available(&state, &page))
-                >= self.page_capacity.get()
+            && state.pages.len() + self.reserved.get() >= self.page_capacity.get()
         {
             return Err(Error::Overloaded);
         }
@@ -1182,8 +576,7 @@ impl Index {
     /// Drop published pages whose cache or page key is no longer admitted,
     /// examining at most `budget` entries in age order. Idle until the keyring
     /// generation changes, then resumes each call until one pass completes.
-    /// Held pages are kept; their hold decides their lifetime. Returns the
-    /// number of pages removed.
+    /// Returns the number of pages removed.
     pub fn sweep_unavailable(&self, budget: usize) -> usize {
         let generation = self.availability.key_generation();
         let (known, mut cursor) = self.key_sweep.get();
@@ -1200,8 +593,7 @@ impl Index {
                     Some(
                         (!self
                             .availability
-                            .page(&view.page.version.object.cache, view.key_id)
-                            && !self.is_held(view.page))
+                            .page(&view.page.version.object.cache, view.key_id))
                         .then(|| (view.page.clone(), view.location.clone())),
                     )
                 });
@@ -1254,29 +646,6 @@ impl Index {
                     .map(super::checkpoint::snapshot_metadata_bytes),
             )
         {
-            *remaining = remaining.checked_sub(bytes).ok_or(Error::Overloaded)?;
-        }
-        let holds = self.holds.borrow();
-        for (version, hold) in holds
-            .entries
-            .iter()
-            .filter(|(_, hold)| hold.live(&self.clock))
-        {
-            let mut page = PageId {
-                version: version.clone(),
-                number: crate::model::PageNumber(0),
-            };
-            let stored = hold
-                .pages
-                .iter()
-                .filter(|number| {
-                    page.number = *number;
-                    state.pages.contains_key(&page)
-                })
-                .count();
-            let bytes = stored
-                .checked_mul(super::checkpoint::HELD_RECORD_BYTES)
-                .ok_or(Error::Overloaded)?;
             *remaining = remaining.checked_sub(bytes).ok_or(Error::Overloaded)?;
         }
         Ok(())
@@ -1350,15 +719,6 @@ impl Index {
         for m in snapshot.metadata {
             replacement.publish_version(m)?;
         }
-        // Hold identities keep increasing across the replaced table, so a
-        // release issued before the restore cannot match a later hold.
-        self.clear_holds();
-        let last_hold = self.state.borrow().pages.last_hold_id();
-        replacement
-            .state
-            .borrow_mut()
-            .pages
-            .continue_hold_ids(last_hold);
         *self.state_mut() = replacement.state.into_inner();
         Ok(())
     }
@@ -1441,25 +801,13 @@ impl Index {
     pub fn remove_cache(&self, cache: &racer_wire::control::CacheId) {
         self.remove_caches(&std::collections::HashSet::from([cache.clone()]));
     }
-    /// Remove holds, pages, and metadata for every cache in `caches` in one
-    /// pass over each table.
+    /// Remove pages and metadata for every cache in `caches` in one pass over
+    /// each table.
     pub fn remove_caches(&self, caches: &std::collections::HashSet<racer_wire::control::CacheId>) {
         if caches.is_empty() {
             return;
         }
         let mut s = self.state_mut();
-        {
-            let mut holds = self.holds_mut();
-            let removed: Vec<_> = holds
-                .entries
-                .keys()
-                .filter(|version| caches.contains(&version.object.cache))
-                .cloned()
-                .collect();
-            for version in removed {
-                holds.drop_version(&mut s.pages, &version);
-            }
-        }
         s.pages.remove_caches(caches);
         s.metadata.retain(|v, _| !caches.contains(&v.object.cache));
         s.order.retain(|v| !caches.contains(&v.object.cache));
@@ -1541,16 +889,10 @@ pub const FOREGROUND_RECLAIM_BUDGET: ReclaimBudget = ReclaimBudget {
     mapping_removals: 256,
 };
 impl Index {
-    /// Whether no held record keeps `segment`.
-    #[cfg(test)]
-    pub(crate) fn can_reclaim(&self, segment: SegmentId) -> bool {
-        !self.state.borrow().pages.segment_held(segment)
-    }
-    /// Whether `segment` may be evicted: no held record and no write in flight.
+    /// Whether no write in flight keeps `segment`.
     #[cfg(test)]
     pub(crate) fn can_evict(&self, segment: SegmentId) -> bool {
-        let state = self.state.borrow();
-        state.pages.can_reclaim(segment) && !state.pages.segment_held(segment)
+        self.state.borrow().pages.can_reclaim(segment)
     }
     /// Test helper: remove up to `budget` pages of an evictable `segment`.
     #[cfg(test)]
@@ -1587,7 +929,7 @@ impl SegmentClock {
         free_reserve: usize,
         budget: ReclaimBudget,
     ) -> Self {
-        index.bind_hold_segments(segments.clone(), free_reserve);
+        index.bind_segments(segments.clone());
         Self {
             index,
             free_reserve,
@@ -2006,764 +1348,6 @@ mod tests {
         assert_eq!(index.lookup(&page).unwrap().unwrap().location, location);
         assert!(index.can_evict(location.segment));
         index.state.borrow().pages.check();
-    }
-    #[test]
-    fn hard_hold_capacity_dedup_extension_release_and_eviction() {
-        let env = racer_io::Env::host();
-        let segments = Rc::new(segments(1024, 6));
-        let index = Rc::new(index(&env, 8));
-        index.set_page_capacity(6).unwrap();
-        let clock = SegmentClock::new(index.clone(), segments.clone(), 1);
-        let (page, entry) = indexed(descriptor("held", 17), 0);
-        drop(segments.append(1024).unwrap());
-        index.publish(page.clone(), entry).unwrap();
-        let until = racer_io::Clock::host().wall_now() + std::time::Duration::from_secs(60);
-        index.reserve_hold(&page.version, 2, until).unwrap();
-        index.reserve_hold(&page.version, 2, until).unwrap();
-        index
-            .extend_hold(&page.version, until - std::time::Duration::from_secs(1))
-            .unwrap();
-        assert_eq!(index.hold_expiry(&page.version), Some(until));
-        assert!(!index.can_evict(SegmentId(0)));
-        assert_eq!(index.remove_bounded(SegmentId(0), 1), 0);
-        assert!(!index.can_evict(SegmentId(0)));
-        let other = descriptor("other", 17).version;
-        assert_eq!(index.reserve_hold(&other, 2, until), Err(Error::Overloaded));
-        index.release_hold(&page.version).unwrap();
-        index.reserve_hold(&other, 2, until).unwrap();
-        assert!(index.is_held(&page));
-        for _ in 0..5 {
-            drop(segments.append(1024).unwrap());
-        }
-        assert_eq!(segments.free_count(), 0);
-        clock.reclaim_now().unwrap();
-        assert!(index.lookup(&page).unwrap().is_some());
-        assert_eq!(
-            segments.state(SegmentId(0)),
-            Ok(page_alloc::SegmentState::Sealed)
-        );
-        index.release_hold(&other).unwrap();
-        assert_eq!(index.hold_expiry(&other), None);
-        assert_eq!(
-            index.reserve_hold(&other, usize::MAX, until),
-            Err(Error::Overloaded)
-        );
-    }
-
-    fn page_set(numbers: &[u64]) -> super::super::holds::HoldPages {
-        numbers
-            .iter()
-            .copied()
-            .map(crate::model::PageNumber)
-            .collect()
-    }
-
-    #[test]
-    fn hold_page_holders_share_and_release_individual_pages() {
-        let env = racer_io::Env::host();
-        let segments = Rc::new(segments(1024, 6));
-        let index = Rc::new(index(&env, 8));
-        index.set_page_capacity(6).unwrap();
-        let _clock = SegmentClock::new(index.clone(), segments.clone(), 1);
-        let (page, entry) = indexed(descriptor("held", 17), 0);
-        drop(segments.append(1024).unwrap());
-        index.publish(page.clone(), entry).unwrap();
-        let version = page.version.clone();
-        let at = |number| PageId {
-            version: version.clone(),
-            number: crate::model::PageNumber(number),
-        };
-        let until = racer_io::Clock::host().wall_now() + std::time::Duration::from_secs(60);
-        // One reader holds 0..3 and another independently holds 0 and 2.
-        let epoch = index
-            .reserve_hold_pages(&version, &page_set(&[0, 1, 2]), until)
-            .unwrap();
-        let read = index
-            .reserve_hold_pages(&version, &page_set(&[0, 2]), until)
-            .unwrap();
-        assert!(read >= epoch, "a reservation never takes an older epoch");
-        assert_eq!(index.hold_holders(&at(0)), 2);
-        assert_eq!(index.hold_holders(&at(1)), 1);
-        assert_eq!(index.hold_holders(&at(2)), 2);
-        // Extension renews only; it adds no holders.
-        index.extend_hold(&version, until).unwrap();
-        assert_eq!(index.hold_holders(&at(0)), 2);
-        let other = descriptor("other", 17).version;
-        assert_eq!(index.reserve_hold(&other, 2, until), Err(Error::Overloaded));
-        // The second reader's release leaves the shared pages held by the first.
-        index.release_hold_pages(&version, &page_set(&[0, 2]), epoch);
-        assert!(index.is_held(&at(0)));
-        assert!(index.is_held(&at(2)));
-        assert_eq!(index.hold_holders(&at(0)), 1);
-        assert!(!index.can_evict(SegmentId(0)));
-        // Releasing the last holder makes the published page evictable and
-        // returns its capacity; unknown pages are ignored.
-        index.release_hold_pages(&version, &page_set(&[0, 1, 9]), epoch);
-        assert!(!index.is_held(&at(0)));
-        assert!(!index.is_held(&at(1)));
-        assert_eq!(index.held_page_expiry(&at(0)), None);
-        assert_eq!(index.hold_holders(&at(0)), 0);
-        assert!(index.can_evict(SegmentId(0)));
-        assert!(index.is_held(&at(2)));
-        index.reserve_hold(&other, 2, until).unwrap();
-        // The last page leaving removes the whole hold.
-        index.release_hold_pages(&version, &page_set(&[2]), epoch);
-        assert_eq!(index.hold_expiry(&version), None);
-        index.release_hold_pages(&version, &page_set(&[2]), epoch);
-        assert_eq!(index.hold_expiry(&version), None);
-    }
-
-    #[test]
-    fn release_hold_pages_batches_across_reservations() {
-        let env = racer_io::Env::host();
-        let segments = Rc::new(segments(1024, 64));
-        let index = Rc::new(index(&env, 64));
-        index.set_page_capacity(64).unwrap();
-        let _clock = SegmentClock::new(index.clone(), segments.clone(), 1);
-        let (page, entry) = indexed(descriptor("batched", 17), 0);
-        drop(segments.append(1024).unwrap());
-        index.publish(page.clone(), entry).unwrap();
-        let version = page.version.clone();
-        let at = |number| PageId {
-            version: version.clone(),
-            number: crate::model::PageNumber(number),
-        };
-        let until = racer_io::Clock::host().wall_now() + std::time::Duration::from_secs(60);
-        // Two reservations add members under two disk holds.
-        let first = index
-            .reserve_hold_pages(&version, &page_set(&[0, 1, 2, 3]), until)
-            .unwrap();
-        let second = index
-            .reserve_hold_pages(&version, &page_set(&[4, 5, 6]), until)
-            .unwrap();
-        assert!(second > first);
-        // One release spans both disk holds and empties the first.
-        index.release_hold_pages(&version, &page_set(&[0, 1, 2, 3, 5]), second);
-        for number in [0, 1, 2, 3, 5] {
-            assert!(!index.is_held(&at(number)), "page {number}");
-        }
-        for number in [4, 6] {
-            assert_eq!(index.hold_holders(&at(number)), 1);
-        }
-        assert!(index.can_evict(SegmentId(0)));
-        assert!(index.hold_expiry(&version).is_some());
-        // Releasing the rest removes the entry.
-        index.release_hold_pages(&version, &page_set(&[4, 6]), second);
-        assert_eq!(index.hold_expiry(&version), None);
-        assert_eq!(index.hold_epoch(&version), None);
-    }
-
-    #[test]
-    fn stale_hold_page_release_cannot_drop_a_replacement_holder() {
-        let clock = racer_io::SimClock::new(29);
-        let sim_env = clock.ctx(0);
-        let env = racer_io::Env::new(racer_io::Driver::Uring, sim_env.clone());
-        let sim_ctx = sim_env.clone();
-        let segments = Rc::new(segments(1024, 6));
-        let index = Rc::new(index(&env, 8));
-        index.set_page_capacity(6).unwrap();
-        let _clock = SegmentClock::new(index.clone(), segments.clone(), 1);
-        let (page, entry) = indexed(descriptor("held", 17), 0);
-        drop(segments.append(1024).unwrap());
-        index.publish(page.clone(), entry).unwrap();
-        let version = page.version.clone();
-        let ttl = std::time::Duration::from_secs(10);
-        // A read holds page 0, then its hold expires before it delivers.
-        let original = index
-            .reserve_hold_pages(&version, &page_set(&[0]), sim_ctx.clock.wall_now() + ttl)
-            .unwrap();
-        clock.advance(ttl + std::time::Duration::from_secs(1));
-        assert_eq!(index.hold_holders(&page), 0);
-        // Another reader re-reserves the page; the expired entry is
-        // pruned and the replacement is a new epoch.
-        let until = sim_ctx.clock.wall_now() + ttl;
-        let replacement = index
-            .reserve_hold_pages(&version, &page_set(&[0]), until)
-            .unwrap();
-        assert_ne!(replacement, original);
-        assert_eq!(index.hold_holders(&page), 1);
-        // The original read's delayed release must not consume that holder.
-        index.release_hold_pages(&version, &page_set(&[0]), original);
-        assert_eq!(index.hold_holders(&page), 1);
-        assert!(index.is_held(&page));
-        assert_eq!(index.held_page_expiry(&page), Some(until));
-        assert!(!index.can_evict(SegmentId(0)));
-        // The replacement's own release still works.
-        index.release_hold_pages(&version, &page_set(&[0]), replacement);
-        assert!(!index.is_held(&page));
-        assert_eq!(index.hold_expiry(&version), None);
-        assert!(index.can_evict(SegmentId(0)));
-    }
-
-    #[test]
-    fn hold_epoch_changes_with_every_reservation_but_not_extension() {
-        let env = racer_io::Env::host();
-        let segments = Rc::new(segments(1024, 6));
-        let index = Rc::new(index(&env, 8));
-        index.set_page_capacity(6).unwrap();
-        let _clock = SegmentClock::new(index.clone(), segments.clone(), 1);
-        let (page, entry) = indexed(descriptor("held", 17), 0);
-        drop(segments.append(1024).unwrap());
-        index.publish(page.clone(), entry).unwrap();
-        let version = page.version.clone();
-        let until = racer_io::Clock::host().wall_now() + std::time::Duration::from_secs(60);
-        let first = index
-            .reserve_hold_pages(&version, &page_set(&[0]), until)
-            .unwrap();
-        index.extend_hold(&version, until).unwrap();
-        assert_eq!(index.hold_epoch(&version), Some(first));
-        // Releasing the last page removes the entry; the next reservation is
-        // a new lifetime and a repeated release of the first is ignored.
-        index.release_hold_pages(&version, &page_set(&[0]), first);
-        assert_eq!(index.hold_epoch(&version), None);
-        let second = index
-            .reserve_hold_pages(&version, &page_set(&[0]), until)
-            .unwrap();
-        assert_ne!(second, first);
-        index.release_hold_pages(&version, &page_set(&[0]), first);
-        assert_eq!(index.hold_holders(&page), 1);
-        // A reservation into a live entry also takes a newer epoch, which
-        // still releases pages that joined earlier.
-        let mut unpublished = page.clone();
-        unpublished.number = crate::model::PageNumber(1);
-        let joined = index
-            .reserve_hold_pages(&version, &page_set(&[1]), until)
-            .unwrap();
-        assert!(joined > second);
-        assert_eq!(index.hold_epoch(&version), Some(joined));
-        index.release_hold_pages(&version, &page_set(&[0]), joined);
-        assert_eq!(index.hold_holders(&page), 0);
-        // Whole release followed by re-reservation starts a new membership.
-        index.release_hold(&version).unwrap();
-        assert_eq!(index.hold_epoch(&version), None);
-        let third = index
-            .reserve_hold_pages(&version, &page_set(&[1]), until)
-            .unwrap();
-        assert!(third > joined);
-        index.release_hold_pages(&version, &page_set(&[1]), second);
-        index.release_hold_pages(&version, &page_set(&[1]), joined);
-        assert!(index.is_held(&unpublished));
-        index.release_hold_pages(&version, &page_set(&[1]), third);
-        assert!(!index.is_held(&unpublished));
-    }
-
-    #[test]
-    fn whole_hold_release_drops_unpublished_pages_and_keeps_published_counts() {
-        let env = racer_io::Env::host();
-        let segments = Rc::new(segments(1024, 6));
-        let index = Rc::new(index(&env, 8));
-        index.set_page_capacity(6).unwrap();
-        let _clock = SegmentClock::new(index.clone(), segments.clone(), 1);
-        let (page, entry) = indexed(descriptor("held", 17), 0);
-        drop(segments.append(1024).unwrap());
-        index.publish(page.clone(), entry).unwrap();
-        let mut unpublished = page.clone();
-        unpublished.number = crate::model::PageNumber(1);
-        let until = racer_io::Clock::host().wall_now() + std::time::Duration::from_secs(60);
-        let epoch = index
-            .reserve_hold_pages(&page.version, &page_set(&[0, 1]), until)
-            .unwrap();
-        index
-            .reserve_hold_pages(&page.version, &page_set(&[0, 1]), until)
-            .unwrap();
-        index.release_hold(&page.version).unwrap();
-        assert!(!index.is_held(&unpublished));
-        assert_eq!(index.hold_holders(&unpublished), 0);
-        assert_eq!(index.hold_holders(&page), 2);
-        index.release_hold_pages(&page.version, &page_set(&[0, 1]), epoch);
-        assert!(index.is_held(&page));
-        index.release_hold_pages(&page.version, &page_set(&[0]), epoch);
-        assert_eq!(index.hold_expiry(&page.version), None);
-    }
-
-    #[test]
-    fn hold_pages_sort_dedup_insert_and_union() {
-        let pages = page_set(&[5, 1, 3, 1]);
-        assert_eq!(pages, page_set(&[1, 3, 5]));
-        assert_eq!(pages.len(), 3);
-        assert!(pages.contains(crate::model::PageNumber(3)));
-        assert!(!pages.contains(crate::model::PageNumber(2)));
-        let mut grown = pages.clone();
-        grown.insert(crate::model::PageNumber(7));
-        grown.insert(crate::model::PageNumber(2));
-        grown.insert(crate::model::PageNumber(3));
-        assert_eq!(grown, page_set(&[1, 2, 3, 5, 7]));
-        assert_eq!(
-            pages.union(&page_set(&[0, 3, 9])),
-            page_set(&[0, 1, 3, 5, 9])
-        );
-        assert_eq!(pages.union(&page_set(&[])), pages);
-        assert!(super::super::holds::HoldPages::prefix(0).is_empty());
-        assert_eq!(super::super::holds::HoldPages::prefix(2), page_set(&[0, 1]));
-    }
-
-    #[test]
-    fn page_set_hold_ignores_cached_nonmember_and_charges_only_members() {
-        let env = racer_io::Env::host();
-        let segments = Rc::new(segments(1024, 8));
-        let index = Rc::new(index(&env, 8));
-        index.set_page_capacity(2).unwrap();
-        let _clock = SegmentClock::new(index.clone(), segments.clone(), 1);
-        let (cached, entry) = indexed(descriptor("primary", 2 * crate::model::PAGE_BYTES), 0);
-        drop(segments.append(1024).unwrap());
-        index.publish(cached.clone(), entry).unwrap();
-        let mut primary = cached.clone();
-        primary.number = crate::model::PageNumber(1);
-        let until = racer_io::Clock::host().wall_now() + std::time::Duration::from_secs(60);
-        index
-            .reserve_hold_pages(&cached.version, &page_set(&[]), until)
-            .unwrap();
-        assert_eq!(
-            index.hold_expiry(&cached.version),
-            None,
-            "empty set pins nothing"
-        );
-        index
-            .reserve_hold_pages(&cached.version, &page_set(&[1]), until)
-            .unwrap();
-        assert!(!index.is_held(&cached), "cached nonmember stays evictable");
-        assert!(index.is_held(&primary));
-        assert_eq!(index.hold_unused(), 1, "the missing member keeps its slot");
-        assert!(index.can_evict(SegmentId(0)));
-        // Capacity 2 holds the cached page plus the reserved member slot.
-        assert!(matches!(
-            index.reserve_page_for(&probe()),
-            Err(Error::Overloaded)
-        ));
-        let (_, mut entry) = indexed(descriptor("primary", 2 * crate::model::PAGE_BYTES), 1);
-        drop(segments.append(1024).unwrap());
-        entry.location.extent = Extent::new(1024, 512).unwrap();
-        let ticket = index.reserve_page_for(&primary).unwrap();
-        ticket.publish(primary.clone(), entry).unwrap();
-        assert_eq!(index.held_page_expiry(&primary), Some(until));
-        assert_eq!(index.held_page_expiry(&cached), None);
-        assert_eq!(index.hold_unused(), 0);
-        assert_eq!(index.held_snapshot().pages, 1);
-        index.release_hold(&cached.version).unwrap();
-        assert_eq!(index.held_page_expiry(&primary), Some(until));
-        assert!(!index.is_held(&cached));
-    }
-
-    /// Releasing a page while its held write is in flight returns only that
-    /// page's capacity: the write keeps the entry alive, but no longer offsets
-    /// the unused reservation of the pages still held.
-    #[test]
-    fn released_page_with_held_write_in_flight_keeps_other_members_reserved() {
-        let env = racer_io::Env::host();
-        let segments = Rc::new(segments(1024, 8));
-        let index = Rc::new(index(&env, 8));
-        index.set_page_capacity(4).unwrap();
-        let _clock = SegmentClock::new(index.clone(), segments.clone(), 1);
-        let version = descriptor("inflight", 2 * crate::model::PAGE_BYTES).version;
-        let at = |number| PageId {
-            version: version.clone(),
-            number: crate::model::PageNumber(number),
-        };
-        let until = racer_io::Clock::host().wall_now() + std::time::Duration::from_secs(60);
-        let epoch = index
-            .reserve_hold_pages(&version, &page_set(&[0, 1]), until)
-            .unwrap();
-        assert_eq!(index.hold_unused(), 2);
-        let mut writing = index.reserve_page_for(&at(0)).unwrap();
-        assert_eq!(
-            index.hold_unused(),
-            2,
-            "a ticket charges the hold until it appends"
-        );
-        let _lease = writing.append(&at(0), &segments, 512).unwrap();
-        assert_eq!(index.hold_unused(), 1);
-        index.release_hold_pages(&version, &page_set(&[0]), epoch);
-        assert!(!index.is_held(&at(0)));
-        assert_eq!(index.hold_unused(), 1, "page 1 keeps its reservation");
-        assert_eq!(index.hold_epoch(&version), Some(epoch));
-        // Ordinary writes cannot take page 1's slot.
-        let ordinary = [
-            index.reserve_page_for(&probe()).unwrap(),
-            index.reserve_page_for(&probe()).unwrap(),
-        ];
-        assert!(matches!(
-            index.reserve_page_for(&probe()),
-            Err(Error::Overloaded)
-        ));
-        let mut held = index.reserve_page_for(&at(1)).unwrap();
-        let _held_lease = held.append(&at(1), &segments, 512).unwrap();
-        assert_eq!(index.hold_unused(), 0);
-        drop((held, ordinary));
-        assert_eq!(index.hold_unused(), 1);
-        // Releasing the last member ends the hold; page 0's write still owns
-        // its entry until it completes.
-        index.release_hold_pages(&version, &page_set(&[1]), epoch);
-        assert_eq!(index.hold_epoch(&version), None);
-        assert_eq!(index.hold_unused(), 0);
-        drop(writing);
-        index.release_hold(&version).unwrap();
-    }
-
-    #[test]
-    fn page_set_hold_counts_cached_members_and_unions_earlier_promises() {
-        let env = racer_io::Env::host();
-        let segments = Rc::new(segments(1024, 8));
-        let index = Rc::new(index(&env, 8));
-        index.set_page_capacity(6).unwrap();
-        let _clock = SegmentClock::new(index.clone(), segments.clone(), 1);
-        let (cached, entry) = indexed(descriptor("union", 3 * crate::model::PAGE_BYTES), 0);
-        drop(segments.append(1024).unwrap());
-        index.publish(cached.clone(), entry).unwrap();
-        let until = racer_io::Clock::host().wall_now() + std::time::Duration::from_secs(60);
-        index
-            .reserve_hold_pages(&cached.version, &page_set(&[0, 2]), until)
-            .unwrap();
-        assert_eq!(index.held_page_expiry(&cached), Some(until));
-        assert_eq!(
-            index.hold_unused(),
-            1,
-            "the cached member covers its own charge"
-        );
-        let later = until + std::time::Duration::from_secs(30);
-        index
-            .reserve_hold_pages(&cached.version, &page_set(&[1]), later)
-            .unwrap();
-        assert_eq!(index.hold_unused(), 2, "union keeps page 2 and adds page 1");
-        for number in 0..3 {
-            let mut page = cached.clone();
-            page.number = crate::model::PageNumber(number);
-            assert!(index.is_held(&page));
-        }
-        assert_eq!(index.hold_expiry(&cached.version), Some(later));
-        index.extend_hold(&cached.version, until).unwrap();
-        assert_eq!(
-            index.hold_unused(),
-            2,
-            "extension keeps every promised page"
-        );
-        assert_eq!(index.hold_expiry(&cached.version), Some(later));
-        let mut other = descriptor("other", crate::model::PAGE_BYTES).version;
-        other.etag = crate::model::StrongEtag::test_value("other-union");
-        assert_eq!(
-            index.reserve_hold_pages(&other, &page_set(&[0]), until),
-            Err(Error::Overloaded),
-            "three members already reach the hold limit"
-        );
-        index.release_hold(&cached.version).unwrap();
-        assert_eq!(index.hold_unused(), 0);
-        assert_eq!(index.held_page_expiry(&cached), Some(later));
-        index
-            .reserve_hold_pages(&other, &page_set(&[0]), until)
-            .unwrap();
-    }
-
-    #[test]
-    fn restored_hold_rebuilds_sorted_page_set_from_unordered_visits() {
-        let env = racer_io::Env::host();
-        let segments = Rc::new(segments(1024, 64));
-        let index = Rc::new(index(&env, 64));
-        let _clock = SegmentClock::new(index.clone(), segments.clone(), 1);
-        let count = 40u64;
-        let bytes = count * crate::model::PAGE_BYTES;
-        let (first, _) = indexed(descriptor("many", bytes), 0);
-        for number in 0..count {
-            let (mut page, entry) = indexed(descriptor("many", bytes), number);
-            page.number = crate::model::PageNumber(number);
-            drop(segments.append(1024).unwrap());
-            index.publish(page, entry).unwrap();
-        }
-        let held: Vec<u64> = (0..count).rev().step_by(3).collect();
-        let until = racer_io::Clock::host().wall_now() + std::time::Duration::from_secs(60);
-        index
-            .reserve_hold_pages(&first.version, &page_set(&held), until)
-            .unwrap();
-        let mut snapshots = Vec::new();
-        let mut remaining = usize::MAX;
-        index
-            .snapshot_holds(&mut snapshots, &mut remaining)
-            .unwrap();
-        index.clear_holds();
-        index.restore_holds(&snapshots).unwrap();
-        let holds = index.holds.borrow();
-        let hold = &holds.entries[&first.version];
-        assert_eq!(hold.pages, page_set(&held));
-        let restored: Vec<u64> = hold.pages.iter().map(|p| p.0).collect();
-        let mut expected = held.clone();
-        expected.sort_unstable();
-        assert_eq!(restored, expected);
-        assert_eq!(hold.holders.len(), held.len());
-    }
-
-    #[test]
-    fn restored_sparse_hold_counts_only_held_pages_at_capacity_edge() {
-        let env = racer_io::Env::host();
-        let segments = Rc::new(segments(1024, 8));
-        let index = Rc::new(index(&env, 8));
-        index.set_page_capacity(4).unwrap();
-        let _clock = SegmentClock::new(index.clone(), segments.clone(), 1);
-        let (first, _) = indexed(descriptor("sparse", 3 * crate::model::PAGE_BYTES), 0);
-        let mut pages = Vec::new();
-        for number in 0..3u64 {
-            let (mut page, entry) =
-                indexed(descriptor("sparse", 3 * crate::model::PAGE_BYTES), number);
-            page.number = crate::model::PageNumber(number);
-            drop(segments.append(1024).unwrap());
-            index.publish(page.clone(), entry).unwrap();
-            pages.push(page);
-        }
-        let until = racer_io::Clock::host().wall_now() + std::time::Duration::from_secs(60);
-        index
-            .reserve_hold_pages(&first.version, &page_set(&[1]), until)
-            .unwrap();
-        assert_eq!(index.held_snapshot().pages, 1);
-        let mut snapshots = Vec::new();
-        let mut remaining = usize::MAX;
-        index
-            .snapshot_holds(&mut snapshots, &mut remaining)
-            .unwrap();
-        let image = index.snapshot().unwrap();
-        index.clear_holds();
-        // Three cached pages exceed the limit of two; one held page does not.
-        index
-            .validate_restored_holds(&image, &snapshots, segments.count())
-            .unwrap();
-        index.restore_holds(&snapshots).unwrap();
-        assert!(!index.is_held(&pages[0]), "nonmember stays evictable");
-        // Only the remaining duration is restored; the wall deadline is
-        // recomputed from it and so cannot be later than the original.
-        let restored = index.held_page_expiry(&pages[1]).unwrap();
-        assert!(restored <= until + std::time::Duration::from_secs(1));
-        assert!(restored + std::time::Duration::from_secs(5) > until);
-        assert!(!index.is_held(&pages[2]), "nonmember stays evictable");
-        assert_eq!(index.held_snapshot().pages, 1);
-    }
-
-    #[test]
-    fn held_snapshot_counts_only_live_publications_and_distinct_segments() {
-        let env = racer_io::Env::host();
-        let segments = Rc::new(segments(1024, 8));
-        let index = Rc::new(index(&env, 8));
-        let _clock = SegmentClock::new(index.clone(), segments.clone(), 1);
-        let until = racer_io::Clock::host().wall_now() + std::time::Duration::from_secs(60);
-        let (first, entry) = indexed(descriptor("first", 17), 0);
-        index.reserve_hold(&first.version, 2, until).unwrap();
-        let pending = index.reserve_page_for(&first).unwrap();
-        assert_eq!(index.held_snapshot(), HeldSnapshot::default());
-        drop(segments.append(1024).unwrap());
-        pending.publish(first.clone(), entry).unwrap();
-        let (second, mut entry) = indexed(descriptor("second", 3), 0);
-        entry.location.extent = Extent::new(512, 512).unwrap();
-        index.publish(second.clone(), entry.clone()).unwrap();
-        index.reserve_hold(&second.version, 1, until).unwrap();
-        let expected = HeldSnapshot {
-            pages: 2,
-            payload_bytes: 20,
-            segments: 1,
-        };
-        assert_eq!(index.held_snapshot(), expected);
-        assert_eq!(index.held_snapshot(), expected);
-        index.release_hold(&first.version).unwrap();
-        assert_eq!(index.held_snapshot(), expected);
-        index.remove_if_matches(&second, &entry.location);
-        assert_eq!(
-            index.held_snapshot(),
-            HeldSnapshot {
-                pages: 1,
-                payload_bytes: 17,
-                segments: 1
-            }
-        );
-        let mut snapshots = Vec::new();
-        let mut remaining = usize::MAX;
-        index
-            .snapshot_holds(&mut snapshots, &mut remaining)
-            .unwrap();
-        index.clear_holds();
-        index.restore_holds(&snapshots).unwrap();
-        assert_eq!(
-            index.held_snapshot().payload_bytes,
-            17,
-            "recovered holds have no job"
-        );
-        {
-            let mut holds = index.holds.borrow_mut();
-            let hold = holds.entries.get_mut(&first.version).unwrap();
-            hold.until = std::time::UNIX_EPOCH;
-            assert!(
-                hold.live(&index.clock),
-                "monotonic deadline still protects pages"
-            );
-        }
-        assert_eq!(index.held_snapshot().pages, 1);
-        index
-            .holds
-            .borrow_mut()
-            .entries
-            .get_mut(&first.version)
-            .unwrap()
-            .monotonic = racer_io::Clock::host().now() - std::time::Duration::from_secs(1);
-        assert_eq!(index.held_snapshot(), HeldSnapshot::default());
-        assert!(
-            index.lookup(&first).unwrap().is_some(),
-            "expiry need not evict the page"
-        );
-    }
-
-    #[test]
-    fn hard_hold_rejects_already_evicting_mapping_atomically() {
-        let env = racer_io::Env::host();
-        let segments = Rc::new(segments(1024, 4));
-        let index = Rc::new(index(&env, 8));
-        let _clock = SegmentClock::new(index.clone(), segments.clone(), 1);
-        let (page, entry) = indexed(descriptor("evicting", 17), 0);
-        drop(segments.append(1024).unwrap());
-        index.publish(page.clone(), entry).unwrap();
-        segments.begin_evict(SegmentId(0)).unwrap();
-        let until = racer_io::Clock::host().wall_now() + std::time::Duration::from_secs(60);
-        assert_eq!(
-            index.reserve_hold(&page.version, 1, until),
-            Err(Error::Overloaded)
-        );
-        assert_eq!(index.hold_expiry(&page.version), None);
-        assert_eq!(index.hold_unused(), 0);
-    }
-
-    #[test]
-    fn hard_hold_partial_failure_preserves_completed_page_and_deadline() {
-        let env = racer_io::Env::host();
-        let segments = Rc::new(segments(1024, 8));
-        let index = Rc::new(index(&env, 8));
-        let _clock = SegmentClock::new(index.clone(), segments.clone(), 1);
-        let (page, entry) = indexed(descriptor("partial", 17), 0);
-        let until = racer_io::Clock::host().wall_now() + std::time::Duration::from_secs(60);
-        index.reserve_hold(&page.version, 2, until).unwrap();
-        assert_eq!(index.held_page_expiry(&page), None);
-        drop(segments.append(1024).unwrap());
-        index.publish(page.clone(), entry).unwrap();
-        assert_eq!(
-            index.reserve_hold(&page.version, 5, until + std::time::Duration::from_secs(60)),
-            Err(Error::Overloaded)
-        );
-        index.release_hold(&page.version).unwrap();
-        assert_eq!(index.hold_unused(), 0);
-        assert_eq!(index.held_page_expiry(&page), Some(until));
-        assert!(index.lookup(&page).unwrap().is_some());
-    }
-
-    #[test]
-    fn hard_hold_reserves_index_slots_before_payload_and_bounds_ttl() {
-        let env = racer_io::Env::host();
-        let segments = Rc::new(segments(1024, 8));
-        let index = Rc::new(index(&env, 8));
-        index.set_page_capacity(4).unwrap();
-        let _clock = SegmentClock::new(index.clone(), segments, 1);
-        let version = descriptor("held", 17).version;
-        let now = racer_io::Clock::host().wall_now();
-        assert_eq!(
-            index.reserve_hold(&version, 1, now),
-            Err(Error::InvalidConfiguration)
-        );
-        assert_eq!(
-            index.reserve_hold(
-                &version,
-                1,
-                now + super::super::holds::MAX_HOLD_TTL + std::time::Duration::from_secs(1)
-            ),
-            Err(Error::InvalidConfiguration)
-        );
-        index
-            .reserve_hold(&version, 2, now + std::time::Duration::from_secs(60))
-            .unwrap();
-        let a = index.reserve_page_for(&probe()).unwrap();
-        let b = index.reserve_page_for(&probe()).unwrap();
-        assert!(matches!(
-            index.reserve_page_for(&probe()),
-            Err(Error::Overloaded)
-        ));
-        let page = PageId {
-            version: version.clone(),
-            number: crate::model::PageNumber(0),
-        };
-        let held = index.reserve_page_for(&page).unwrap();
-        drop(held);
-        drop((a, b));
-        index.release_hold(&version).unwrap();
-        assert_eq!(index.hold_unused(), 0);
-        index
-            .reserve_hold(&version, 1, now + std::time::Duration::from_secs(60))
-            .unwrap();
-        let old_ticket = index.reserve_page_for(&page).unwrap();
-        index.remove_cache(&version.object.cache);
-        index
-            .reserve_hold(&version, 1, now + std::time::Duration::from_secs(60))
-            .unwrap();
-        drop(old_ticket);
-        index.release_hold(&version).unwrap();
-        assert_eq!(index.hold_expiry(&version), None);
-    }
-
-    #[test]
-    fn held_page_segment_is_never_reclaimed() {
-        let env = racer_io::Env::host();
-        let segments = Rc::new(segments(1024, 4));
-        let index = Rc::new(index(&env, 8));
-        let _bind = SegmentClock::new(index.clone(), segments.clone(), 1);
-        let (held, entry) = indexed(descriptor("held", 17), 0);
-        drop(segments.append(1024).unwrap());
-        index.publish(held.clone(), entry).unwrap();
-        let until = racer_io::Clock::host().wall_now() + std::time::Duration::from_secs(60);
-        index.reserve_hold(&held.version, 1, until).unwrap();
-        let mut others = Vec::new();
-        for segment in 1..4 {
-            let (other, entry) = indexed(descriptor(&format!("other{segment}"), 17), segment);
-            drop(segments.append(1024).unwrap());
-            index.publish(other.clone(), entry).unwrap();
-            others.push(other);
-        }
-        // The reserve asks for every segment; only the unheld ones may go.
-        let clock = SegmentClock::new(index.clone(), segments.clone(), 4);
-        for _ in 0..4 {
-            assert_eq!(clock.reclaim_now(), Err(Error::Overloaded));
-        }
-        assert!(index.lookup(&held).unwrap().is_some());
-        for other in &others {
-            assert!(index.lookup(other).unwrap().is_none());
-        }
-        assert_eq!(
-            segments.state(SegmentId(0)).unwrap(),
-            page_alloc::SegmentState::Sealed
-        );
-        assert_eq!(segments.free_count(), 3);
-    }
-
-    #[test]
-    fn hard_hold_expiry_follows_monotonic_time_only() {
-        let env = racer_io::Env::host();
-        let segments = Rc::new(segments(1024, 4));
-        let virtual_clock = racer_io::ctx::VirtualClock::new();
-        let clock = racer_io::Clock::from(virtual_clock.clone());
-        let index = Rc::new(Index::new(
-            WorkerId(0),
-            8,
-            crate::test_support::availability(&env),
-            clock.clone(),
-        ));
-        let _clock = SegmentClock::new(index.clone(), segments, 1);
-        let version = descriptor("ttl", 17).version;
-        index
-            .reserve_hold(
-                &version,
-                1,
-                clock.wall_now() + std::time::Duration::from_secs(60),
-            )
-            .unwrap();
-        // A wall step past the requested deadline does not end the hold.
-        virtual_clock
-            .set_wall_time(clock.wall_now() + std::time::Duration::from_secs(3600))
-            .unwrap();
-        assert!(index.hold_expiry(&version).is_some());
-        assert_eq!(index.hold_unused(), 1);
-        virtual_clock
-            .advance(std::time::Duration::from_secs(60))
-            .unwrap();
-        assert_eq!(index.hold_expiry(&version), None);
-        assert_eq!(index.hold_unused(), 0);
-        assert!(index.holds.borrow().entries.is_empty());
     }
     #[test]
     fn disk_observability_index_lifecycle_and_victims() {
@@ -3474,7 +2058,7 @@ mod priority_tests {
     }
 
     #[test]
-    fn index_full_reclaims_over_share_segment_first_and_keeps_holds() {
+    fn index_full_reclaims_over_share_segment_first() {
         let env = racer_io::Env::host();
         // 8 index pages, 4 per segment: "a" (900) is under share, "b" over.
         let index = index(&env, 8, &[("a", 900), ("b", 100)]);
@@ -3495,14 +2079,6 @@ mod priority_tests {
         clock.reclaim_entries().unwrap();
         assert!(b.iter().all(|page| index.lookup(page).unwrap().is_none()));
         assert!(a.iter().all(|page| index.lookup(page).unwrap().is_some()));
-        assert_accounting(&index);
-        // A held over-share segment is kept; the under-share one goes instead.
-        let b = fill_segment(&index, &clock, &segments, "b", 1);
-        let until = racer_io::Clock::host().wall_now() + std::time::Duration::from_secs(60);
-        index.reserve_hold(&b[0].version, 1, until).unwrap();
-        clock.reclaim_entries().unwrap();
-        assert!(index.lookup(&b[0]).unwrap().is_some());
-        assert!(a.iter().all(|page| index.lookup(page).unwrap().is_none()));
         assert_accounting(&index);
     }
 

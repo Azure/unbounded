@@ -1243,7 +1243,7 @@ mod tests {
         }
         let per_worker = config.limits.clone();
         let mut plan = four_pair_plan(&config);
-        config.scale_limits(plan.pairs.len()).unwrap();
+        config.limits = crate::sizing::scale(&config.limits, plan.pairs.len()).unwrap();
         let limits = size_workers(&config.limits, &mut plan, config.enable_rdma).unwrap();
         assert_eq!(plan.pairs.len(), 5);
         let admission = flow_control::Quotas::new(AdmissionPolicy::new(limits.clone()));
@@ -1340,7 +1340,7 @@ mod tests {
                     cores < 64 || planned > 10,
                     "cores={cores} planned={planned}"
                 );
-                config.scale_limits(planned).unwrap();
+                config.limits = crate::sizing::scale(&config.limits, planned).unwrap();
                 size_workers(&config.limits, &mut plan, rdma)
                     .unwrap_or_else(|error| panic!("cores={cores} rdma={rdma}: {error:?}"));
                 assert_eq!(plan.pairs.len(), planned, "cores={cores} rdma={rdma}");
@@ -1350,15 +1350,13 @@ mod tests {
 
     #[test]
     fn explicit_small_node_budget_still_rejects_large_plan() {
-        // Explicit values remain authoritative node-wide budgets, so the old
-        // 256 MiB plaintext value must still fail below the half floor.
+        // A 256 MiB node-wide plaintext budget must fail below the half floor.
         let mut config = operator_profile_config();
         config.enable_rdma = false;
-        config.limits.plaintext_bytes = NonZeroUsize::new(256 * 1024 * 1024).unwrap();
-        config.scaled_limits.plaintext_bytes = false;
         let mut plan = core_plan(&config, 64);
         assert!(plan.pairs.len() > 10);
-        config.scale_limits(plan.pairs.len()).unwrap();
+        config.limits = crate::sizing::scale(&config.limits, plan.pairs.len()).unwrap();
+        config.limits.plaintext_bytes = NonZeroUsize::new(256 * 1024 * 1024).unwrap();
         assert_eq!(
             size_workers(&config.limits, &mut plan, false).unwrap_err(),
             Error::InvalidConfiguration
@@ -1398,16 +1396,12 @@ mod tests {
                 Ok(match name {
                     "RACER_CLUSTER_ID" => Some("00000000-0000-4000-8000-000000000001".into()),
                     "RACER_CONTROL_ENDPOINT" => Some("https://control.example".into()),
-                    "RACER_ALLOW_SMT" => Some(allow_smt.to_string()),
-                    "RACER_PLAINTEXT_BYTES" | "RACER_CIPHERTEXT_BYTES" => Some("4294967296".into()),
-                    "RACER_RELAY_TRANSFERS" => Some("256".into()),
-                    "RACER_CLIENT_CONNECTIONS" => Some("2048".into()),
                     "RACER_NEIGHBOR_CONNECTIONS_PER_WORKER" => Some("16".into()),
-                    "RACER_QUEUE_ENTRIES" => Some("1024".into()),
                     _ => None,
                 })
             })
             .unwrap();
+            config.allow_smt = allow_smt;
             let make_plan = |config: &Config| {
                 AffinityPlan::from_topology(
                     config,
@@ -1428,7 +1422,12 @@ mod tests {
                 .unwrap()
             };
             let mut plan = make_plan(&config);
-            config.scale_limits(plan.pairs.len()).unwrap();
+            config.limits = crate::sizing::scale(&config.limits, plan.pairs.len()).unwrap();
+            config.limits.plaintext_bytes = NonZeroUsize::new(4 * 1024 * 1024 * 1024).unwrap();
+            config.limits.ciphertext_bytes = NonZeroUsize::new(4 * 1024 * 1024 * 1024).unwrap();
+            config.limits.relay_transfers = NonZeroUsize::new(256).unwrap();
+            config.limits.client_connections = NonZeroUsize::new(2048).unwrap();
+            config.limits.queue_entries = NonZeroUsize::new(1024).unwrap();
             let limits = size_workers(&config.limits, &mut plan, config.enable_rdma).unwrap();
             assert_eq!(plan.pairs.len(), expected);
             for (partition, node) in [
@@ -1479,7 +1478,7 @@ mod tests {
         use crate::affinity::CpuLocation;
         use crate::affinity::EffectiveTopology;
         let mut config = default_config(false);
-        config.scale_limits(11).unwrap();
+        config.limits = crate::sizing::scale(&config.limits, 11).unwrap();
         let floor =
             (config.limits.range_window_pages.get() + 1) * crate::model::PAGE_BYTES as usize;
         for supported in 1..=10 {
@@ -1551,7 +1550,7 @@ mod tests {
     fn native_node_has_one_owner_and_one_client_per_worker() {
         let mut config = default_config(true);
         let mut plan = four_pair_plan(&config);
-        config.scale_limits(plan.pairs.len()).unwrap();
+        config.limits = crate::sizing::scale(&config.limits, plan.pairs.len()).unwrap();
         let limits = size_workers(&config.limits, &mut plan, true).unwrap();
         assert!(plan.crypto_groups().len() < plan.pairs.len());
         let native = NativeNode::default();
@@ -1657,7 +1656,7 @@ mod tests {
         let mut config = default_config(true);
         assert_eq!(config.limits.registered_bytes.get(), 384 * 1024 * 1024);
         let mut plan = four_pair_plan(&config);
-        config.scale_limits(plan.pairs.len()).unwrap();
+        config.limits = crate::sizing::scale(&config.limits, plan.pairs.len()).unwrap();
         let limits = size_workers(&config.limits, &mut plan, true).unwrap();
         assert_eq!(plan.pairs.len(), 5);
         // One thread of the budget is kept for the RDMA owner.
@@ -1712,9 +1711,8 @@ mod tests {
     #[test]
     fn native_worker_sizing_requires_one_node_wide_buffer() {
         let mut config = default_config(true);
-        config
-            .scale_limits(four_pair_plan(&config).pairs.len())
-            .unwrap();
+        config.limits =
+            crate::sizing::scale(&config.limits, four_pair_plan(&config).pairs.len()).unwrap();
         let buffer = crate::rdma::BUFFER_LEN;
         for (budget, expected) in [
             (1, 0),
@@ -1754,9 +1752,8 @@ mod tests {
     #[test]
     fn http_worker_sizing_ignores_unused_native_capacity() {
         let mut config = default_config(false);
-        config
-            .scale_limits(four_pair_plan(&config).pairs.len())
-            .unwrap();
+        config.limits =
+            crate::sizing::scale(&config.limits, four_pair_plan(&config).pairs.len()).unwrap();
         for budget in [1, 128 * 1024 * 1024] {
             config.limits.registered_bytes = NonZeroUsize::new(budget).unwrap();
             let mut plan = four_pair_plan(&config);
@@ -3329,7 +3326,7 @@ mod tests {
 
     #[cfg(feature = "rdma")]
     #[test]
-    #[ignore = "requires actual ABI v1 libibverbs adapter and zero usable type-2B ports"]
+    #[ignore = "requires actual ABI v10 libibverbs adapter and zero usable type-2B ports"]
     fn configured_native_no_device_activation_keeps_http_available() {
         // Enforce the environment before testing app fallback; missing libraries
         // or a hardware-capable host must not masquerade as no-device coverage.
@@ -3345,7 +3342,7 @@ mod tests {
             let abi: unsafe extern "C" fn() -> u32 = std::mem::transmute(abi);
             let discover: unsafe extern "C" fn(*mut libc::c_void, u32) -> libc::c_int =
                 std::mem::transmute(discover);
-            assert_eq!(abi(), 1);
+            assert_eq!(abi(), 10, "native adapter ABI");
             assert_eq!(
                 discover(std::ptr::null_mut(), 0),
                 0,

@@ -578,8 +578,8 @@ fn send_tag_http_success_failure_drop_do_not_wait_for_crypto() {
         let b = Forwarding::new(f.signers[1].clone());
         let mut local = request(&env, &f.admissions[0], 9);
         local.route.destination = NodeId(B.into());
-        local.operation = protocol::Operation::Bootstrap {
-            object: f.metadata.version.object.clone(),
+        local.operation = protocol::Operation::Page {
+            page: f.page.envelope().page.clone(),
             mode: protocol::FetchMode::CopyOnly,
         };
         let (signed, _) = a.sign_request_to(local, f.signers[1].node()).unwrap();
@@ -594,9 +594,9 @@ fn send_tag_http_success_failure_drop_do_not_wait_for_crypto() {
         let response = b
             .sign_response(
                 admitted.binding(),
-                PeerResponse::Bootstrap {
+                PeerResponse::Page {
                     metadata: f.metadata.clone(),
-                    page_zero: Some(page),
+                    ciphertext: page,
                 },
             )
             .unwrap();
@@ -882,15 +882,9 @@ impl RelayFixture {
                         .ciphertext,
                     vec![5; 32]
                 );
-                let response = match request.request().operation {
-                    protocol::Operation::Bootstrap { .. } => PeerResponse::Bootstrap {
-                        metadata: metadata.clone(),
-                        page_zero: Some(page.clone()),
-                    },
-                    _ => PeerResponse::Page {
-                        metadata: metadata.clone(),
-                        ciphertext: page.clone(),
-                    },
+                let response = PeerResponse::Page {
+                    metadata: metadata.clone(),
+                    ciphertext: page.clone(),
                 };
                 let response = auth.sign_response(request.binding(), response)?;
                 conn = received.connection;
@@ -925,16 +919,9 @@ impl RelayFixture {
                     .await?;
             for i in 0..rounds {
                 let mut request = request(env, &admissions[0], i as u8);
-                request.operation = if i % 2 == 0 {
-                    protocol::Operation::Bootstrap {
-                        object: metadata.version.object.clone(),
-                        mode: protocol::FetchMode::CopyOnly,
-                    }
-                } else {
-                    protocol::Operation::Page {
-                        page: page.envelope().page.clone(),
-                        mode: protocol::FetchMode::CopyOnly,
-                    }
+                request.operation = protocol::Operation::Page {
+                    page: page.envelope().page.clone(),
+                    mode: protocol::FetchMode::CopyOnly,
                 };
                 let auth = Forwarding::new(signers[0].clone());
                 let (signed, binding) = auth.sign_request_to(request, signers[1].node())?;
@@ -974,11 +961,7 @@ impl RelayFixture {
                 let response = codec(&admissions[0]).response(head, bytes, &scope)?;
                 let response = auth.verify_response(response, &binding)?;
                 let ciphertext = match response.response() {
-                    PeerResponse::Page { ciphertext, .. }
-                    | PeerResponse::Bootstrap {
-                        page_zero: Some(ciphertext),
-                        ..
-                    } => ciphertext,
+                    PeerResponse::Page { ciphertext, .. } => ciphertext,
                     _ => panic!("page required"),
                 };
                 assert_eq!(
@@ -1013,7 +996,7 @@ impl RelayFixture {
     }
 }
 #[test]
-fn signed_materialized_full_page_bootstrap_and_page_keepalive() {
+fn signed_materialized_full_page_keepalive() {
     let env = racer_io::Env::host();
     RelayFixture::new(&env).run(&env, 2);
 }

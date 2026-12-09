@@ -1069,12 +1069,12 @@ pub(crate) fn successor_targets<N: PartialEq + Copy + Default>(
     hints: &[N],
     owners: &[N],
     rank: usize,
-) -> crate::read::walk::List<N, { crate::read::walk::MAX_HANDOFF }> {
-    let mut out = crate::read::walk::List::default();
+) -> crate::read::walk::ArrayVec<N, { crate::read::walk::MAX_HANDOFF }> {
+    let mut out = crate::read::walk::ArrayVec::new();
     for n in hints.iter().rev() {
         let later = owners.iter().position(|o| o == n).is_some_and(|r| r > rank);
-        if later && !out.contains(n) {
-            out.push(*n);
+        if later && !out.contains(n) && out.try_push(*n).is_err() {
+            break;
         }
     }
     out
@@ -1089,10 +1089,10 @@ pub(crate) fn with_successors<N: PartialEq + Copy + Default>(
     successors: &[N],
     handoff: &[N],
 ) -> (
-    crate::read::walk::List<N, { crate::read::walk::MAX_TARGETS }>,
+    crate::read::walk::ArrayVec<N, { crate::read::walk::MAX_TARGETS }>,
     usize,
 ) {
-    let mut out = crate::read::walk::List::default();
+    let mut out = crate::read::walk::ArrayVec::new();
     for n in successors {
         if out.len() < crate::read::walk::MAX_HANDOFF && !out.contains(n) {
             out.push(*n);
@@ -1100,8 +1100,8 @@ pub(crate) fn with_successors<N: PartialEq + Copy + Default>(
     }
     let count = out.len();
     for n in handoff {
-        if !out.contains(n) {
-            out.push(*n);
+        if !out.contains(n) && out.try_push(*n).is_err() {
+            break;
         }
     }
     (out, count)
@@ -1280,9 +1280,9 @@ mod successor_tests {
     fn successor_targets_are_later_owners_newest_first() {
         let owners = [1u32, 2, 3];
         // Rank 0 asks both later owners, newest hint first.
-        assert_eq!(successor_targets(&[2, 3], &owners, 0), [3, 2]);
+        assert_eq!(successor_targets(&[2, 3], &owners, 0).as_slice(), [3, 2]);
         // Rank 1 asks only rank 2; a predecessor or non-owner never.
-        assert_eq!(successor_targets(&[1, 3, 9], &owners, 1), [3]);
+        assert_eq!(successor_targets(&[1, 3, 9], &owners, 1).as_slice(), [3]);
         assert!(successor_targets(&[1, 2], &owners, 2).is_empty());
         assert!(successor_targets(&[], &owners, 0).is_empty());
     }
@@ -1293,7 +1293,7 @@ mod successor_tests {
     fn hinted_handoff_target_moves_to_the_granted_front() {
         let owners = [1u32, 2, 3];
         let targets = successor_targets(&[2], &owners, 0);
-        assert_eq!(targets, [2]);
+        assert_eq!(targets.as_slice(), [2]);
         let (all, n) = with_successors(&targets, &[7, 2]);
         assert_eq!((all.to_vec(), n), (vec![2, 7], 1));
     }

@@ -1,6 +1,6 @@
 //! Schema-1 object identity carried in `Racer-Metadata`.
 //!
-//! Port of `NewRequest`, `validBucket`, `validObject`, and `decodeObject` in
+//! Port of `NewRequest`, `validBucket`, and `validObject` in
 //! `internal/racerobject/racerobject.go`. The canonical bytes are exactly what Go
 //! `encoding/json` produces for
 //! `{"schema":1,"bucket":..,"key":..,"versionId":..}` (`versionId` omitted when
@@ -68,12 +68,13 @@ pub fn canonical(bucket: &str, key: &str, version_id: &str) -> Result<(Vec<u8>, 
     Ok((out, key))
 }
 
-/// Port of Go `decodeObject`: accept only the canonical spelling whose hash is
-/// the request key. Objects outside `container` are forbidden.
+/// Accept only the canonical spelling whose hash is the request key. Objects
+/// outside `container` are forbidden.
 ///
-/// Any byte string Go accepts equals `canonical(object)` for a valid object, so
-/// it has the exact shape parsed here. Conversely, the re-encoding check below
-/// accepts only canonical bytes, which Go decodes back to the same object.
+/// Any byte string in the canonical JSON shape equals `canonical(object)` for
+/// a valid object, so it has the exact shape parsed here. Conversely, the
+/// re-encoding check below accepts only canonical bytes, which decode back to
+/// the same object.
 pub fn decode(raw: &[u8], key: &CacheKey, container: &str) -> Result<AzureObject> {
     let object = parse(raw).ok_or(Error::InvalidRequest)?;
     let (bytes, hash) = canonical(&object.bucket, &object.key, &object.version_id)?;

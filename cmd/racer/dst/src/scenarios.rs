@@ -15,8 +15,10 @@ use crate::{
 };
 use serde_json::Value;
 
-fn counter(report: &Value, name: &str) -> u64 {
-    report["metrics"]["counters"][name].as_u64().unwrap_or(0)
+fn counter(report: &Value, name: &str) -> Result<u64, String> {
+    report["metrics"]["counters"][name]
+        .as_u64()
+        .ok_or_else(|| format!("missing counter {name}: {}", report["metrics"]))
 }
 
 /// 64 nodes read every page of one cold object within
@@ -38,18 +40,18 @@ pub fn concurrent_cold_readers() -> Scenario {
     let pages = u64::from(spec.pages_per_object);
     let spec = spec
         .check("all-reads-delivered", move |r| {
-            let done = counter(r, "reads_completed");
+            let done = counter(r, "reads_completed")?;
             (done == u64::from(NODES) * pages)
                 .then_some(())
                 .ok_or(format!("{done} reads completed: {}", r["metrics"]))
         })
         .check("readers-join-flights", |r| {
-            (counter(r, "flight_joins") > 0)
+            (counter(r, "flight_joins")? > 0)
                 .then_some(())
                 .ok_or(format!("no flight joins: {}", r["metrics"]))
         })
         .check("origin-per-owner", move |r| {
-            let origin = counter(r, "origin_requests");
+            let origin = counter(r, "origin_requests")?;
             let max = r["origin_per_page"]["max_requests_per_page"]
                 .as_u64()
                 .unwrap_or(u64::MAX);
@@ -58,8 +60,8 @@ pub fn concurrent_cold_readers() -> Scenario {
                 .ok_or(format!("origin {origin}, max per page {max}"))
         })
         .check("origin-a-fraction-of-reads", |r| {
-            let origin = counter(r, "origin_requests");
-            (origin < counter(r, "reads_completed") / 8)
+            let origin = counter(r, "origin_requests")?;
+            (origin < counter(r, "reads_completed")? / 8)
                 .then_some(())
                 .ok_or(format!("origin {origin}: {}", r["metrics"]))
         });
@@ -105,13 +107,13 @@ pub fn cold_start_with(nodes: u32, attempt_timeout: Nanos) -> Scenario {
     let replicas = topology::REPLICAS as u64;
     let spec = spec
         .check("every-read-ends", move |r| {
-            let ended = counter(r, "reads_completed") + counter(r, "reads_failed");
+            let ended = counter(r, "reads_completed")? + counter(r, "reads_failed")?;
             (ended == total)
                 .then_some(())
                 .ok_or(format!("{ended} of {total} reads ended"))
         })
         .check("only-admission-or-unavailable-failures", move |r| {
-            let failed = counter(r, "reads_failed");
+            let failed = counter(r, "reads_failed")?;
             let allowed = error(r, "Overloaded") + error(r, "FlightFull") + error(r, "Unavailable");
             (error(r, "HopBudgetExhausted") == 0 && failed == allowed && failed * 100 <= total)
                 .then_some(())
@@ -127,7 +129,7 @@ pub fn cold_start_with(nodes: u32, attempt_timeout: Nanos) -> Scenario {
                 .ok_or(format!("max origin requests per page {max}"))
         })
         .check("pages-published", |r| {
-            (counter(r, "disk_writes") > 0)
+            (counter(r, "disk_writes")? > 0)
                 .then_some(())
                 .ok_or("no disk writes".into())
         });
@@ -152,18 +154,18 @@ pub fn hot_page_storm(nodes: u32) -> Scenario {
     let reads = u64::from(nodes) + 1;
     let spec = spec
         .check("every-read-completes", move |r| {
-            let (done, failed) = (counter(r, "reads_completed"), counter(r, "reads_failed"));
+            let (done, failed) = (counter(r, "reads_completed")?, counter(r, "reads_failed")?);
             (done == reads && failed == 0)
                 .then_some(())
                 .ok_or(format!("{done} completed, {failed} failed of {reads}"))
         })
         .check("owners-shed-to-helpers", |r| {
-            (counter(r, "sheds") > 0 && counter(r, "helper_copies") > 0)
+            (counter(r, "sheds")? > 0 && counter(r, "helper_copies")? > 0)
                 .then_some(())
                 .ok_or(format!("no helper fan-out: {}", r["metrics"]["counters"]))
         })
         .check("origin-once", |r| {
-            let origin = counter(r, "origin_requests");
+            let origin = counter(r, "origin_requests")?;
             (origin == 1)
                 .then_some(())
                 .ok_or(format!("{origin} origin requests"))
@@ -194,14 +196,14 @@ pub fn origin_forbidden() -> Scenario {
     let total = 64 * u64::from(spec.pages_per_object);
     let spec = spec
         .check("forbidden-fails-reads", |r| {
-            (counter(r, "origin_403") > 0 && error(r, "OriginForbidden") > 0)
+            (counter(r, "origin_403")? > 0 && error(r, "OriginForbidden") > 0)
                 .then_some(())
                 .ok_or(format!("no 403 failures: {}", r["metrics"]))
         })
         .check("waiters-recover", move |r| {
-            let done = counter(r, "reads_completed");
-            let ended = done + counter(r, "reads_failed");
-            (ended == total && done > counter(r, "reads_failed"))
+            let done = counter(r, "reads_completed")?;
+            let ended = done + counter(r, "reads_failed")?;
+            (ended == total && done > counter(r, "reads_failed")?)
                 .then_some(())
                 .ok_or(format!("{done} of {total} reads completed"))
         });
@@ -263,19 +265,19 @@ pub fn range_readers() -> Scenario {
     let replicas = topology::REPLICAS as u64;
     let spec = spec
         .check("every-page-delivered", move |r| {
-            let done = counter(r, "reads_completed");
-            (done == 2 * u64::from(NODES) * pages && counter(r, "reads_failed") == 0)
+            let done = counter(r, "reads_completed")?;
+            (done == 2 * u64::from(NODES) * pages && counter(r, "reads_failed")? == 0)
                 .then_some(())
                 .ok_or(format!("{done} pages delivered: {}", r["metrics"]))
         })
         .check("origin-per-owner", move |r| {
-            let origin = counter(r, "origin_requests");
+            let origin = counter(r, "origin_requests")?;
             (origin <= pages * replicas)
                 .then_some(())
                 .ok_or(format!("origin {origin}"))
         })
         .check("second-pass-reads-disk", move |r| {
-            (counter(r, "disk_reads") >= u64::from(NODES) * pages)
+            (counter(r, "disk_reads")? >= u64::from(NODES) * pages)
                 .then_some(())
                 .ok_or(format!("disk reads: {}", r["metrics"]["counters"]))
         });
@@ -304,14 +306,14 @@ pub fn metadata_readers() -> Scenario {
     let total = u64::from(NODES) * u64::from(spec.pages_per_object);
     let spec = spec
         .check("every-read-ends", move |r| {
-            let ended = counter(r, "reads_completed") + counter(r, "reads_failed");
-            let failed = counter(r, "reads_failed");
+            let ended = counter(r, "reads_completed")? + counter(r, "reads_failed")?;
+            let failed = counter(r, "reads_failed")?;
             (ended == total && failed == error(r, "Unavailable"))
                 .then_some(())
                 .ok_or(format!("{ended} of {total} ended: {}", r["metrics"]))
         })
         .check("refreshes-coalesce", move |r| {
-            let refreshes = counter(r, "metadata_requests");
+            let refreshes = counter(r, "metadata_requests")?;
             (refreshes > 0 && refreshes < total / 4)
                 .then_some(())
                 .ok_or(format!("{refreshes} metadata requests for {total} reads"))
@@ -359,15 +361,15 @@ pub fn faults() -> Scenario {
     let total = 2 * u64::from(NODES) * u64::from(spec.pages_per_object);
     let spec = spec
         .check("every-read-ends", move |r| {
-            let ended = counter(r, "reads_completed") + counter(r, "reads_failed");
+            let ended = counter(r, "reads_completed")? + counter(r, "reads_failed")?;
             (ended == total)
                 .then_some(())
                 .ok_or(format!("{ended} of {total} reads ended"))
         })
         .check("failures-are-origin-errors", |r| {
-            let failed = counter(r, "reads_failed");
+            let failed = counter(r, "reads_failed")?;
             let explained = error(r, "OriginForbidden") + error(r, "Unavailable");
-            (failed == explained && counter(r, "reads_completed") > failed)
+            (failed == explained && counter(r, "reads_completed")? > failed)
                 .then_some(())
                 .ok_or(format!("failures: {}", r["metrics"]["errors"]))
         })
@@ -400,19 +402,19 @@ pub fn partition_heals() -> Scenario {
     let pages = u64::from(NODES) * u64::from(spec.pages_per_object);
     let spec = spec
         .check("every-read-ends", move |r| {
-            let ended = counter(r, "reads_completed") + counter(r, "reads_failed");
+            let ended = counter(r, "reads_completed")? + counter(r, "reads_failed")?;
             (ended == 2 * pages)
                 .then_some(())
                 .ok_or(format!("{ended} of {} reads ended", 2 * pages))
         })
         .check("reads-recover", move |r| {
-            let completed = counter(r, "reads_completed");
+            let completed = counter(r, "reads_completed")?;
             (completed >= pages)
                 .then_some(())
                 .ok_or(format!("{completed} completed"))
         })
         .check("partition-cut-links", |r| {
-            (counter(r, "link_failures") > 0)
+            (counter(r, "link_failures")? > 0)
                 .then_some(())
                 .ok_or("no link crossed the partition".into())
         });
@@ -454,7 +456,7 @@ pub fn hung_peers() -> Scenario {
     };
     let spec = spec
         .check("hung-peers-lose-requests", |r| {
-            (counter(r, "messages_lost") > 0 && counter(r, "silence_timeouts") > 0)
+            (counter(r, "messages_lost")? > 0 && counter(r, "silence_timeouts")? > 0)
                 .then_some(())
                 .ok_or("no request reached a hung peer".into())
         })
@@ -464,7 +466,7 @@ pub fn hung_peers() -> Scenario {
         // slots longer (production `Paths::with_limits` has no queue, `src/app.rs`), and 8 to 30
         // reads over seeds 1 to 8 fail on search sheds (`search_sheds`).
         .check("few-reads-fail", |r| {
-            let failed = counter(r, "reads_failed");
+            let failed = counter(r, "reads_failed")?;
             (failed <= 64)
                 .then_some(())
                 .ok_or(format!("{failed} reads failed: {}", r["metrics"]["errors"]))
@@ -496,7 +498,7 @@ pub fn slow_origin() -> Scenario {
     let total = 48 * u64::from(spec.pages_per_object);
     let spec = spec
         .check("every-read-ends", move |r| {
-            let ended = counter(r, "reads_completed") + counter(r, "reads_failed");
+            let ended = counter(r, "reads_completed")? + counter(r, "reads_failed")?;
             (ended == total)
                 .then_some(())
                 .ok_or(format!("{ended} of {total} reads ended"))
@@ -510,7 +512,7 @@ pub fn slow_origin() -> Scenario {
                 .ok_or(format!("origin per page: {}", r["origin_per_page"]))
         })
         .check("rank0-pinged-and-answers", |r| {
-            (counter(r, "silence_pings") > 0)
+            (counter(r, "silence_pings")? > 0)
                 .then_some(())
                 .ok_or("no silence pings".into())
         });
@@ -537,16 +539,16 @@ pub fn node_faults() -> Scenario {
     let total = 12 * u64::from(NODES) * u64::from(spec.pages_per_object);
     let spec = spec
         .check("every-read-ends", move |r| {
-            let ended = counter(r, "reads_completed") + counter(r, "reads_failed");
+            let ended = counter(r, "reads_completed")? + counter(r, "reads_failed")?;
             (ended == total)
                 .then_some(())
                 .ok_or(format!("{ended} of {total} reads ended"))
         })
         .check("failures-are-transient", |r| {
-            let failed = counter(r, "reads_failed");
+            let failed = counter(r, "reads_failed")?;
             let explained =
                 error(r, "Unavailable") + error(r, "Overloaded") + error(r, "FlightFull");
-            (failed == explained && counter(r, "reads_completed") > failed)
+            (failed == explained && counter(r, "reads_completed")? > failed)
                 .then_some(())
                 .ok_or(format!("failures: {}", r["metrics"]["errors"]))
         });
@@ -593,23 +595,23 @@ pub fn membership_churn() -> Scenario {
     let total = STORMS * u64::from(NODES) * u64::from(spec.pages_per_object);
     let spec = spec
         .check("every-read-ends", move |r| {
-            let ended = counter(r, "reads_completed")
-                + counter(r, "reads_failed")
-                + counter(r, "reads_skipped_not_member");
+            let ended = counter(r, "reads_completed")?
+                + counter(r, "reads_failed")?
+                + counter(r, "reads_skipped_not_member")?;
             (ended == total)
                 .then_some(())
                 .ok_or(format!("{ended} of {total} reads ended"))
         })
         .check("membership-changes", |r| {
-            (counter(r, "membership_changes") > 0 && counter(r, "membership_publications") > 0)
+            (counter(r, "membership_changes")? > 0 && counter(r, "membership_publications")? > 0)
                 .then_some(())
                 .ok_or("no membership change".into())
         })
         .check("failures-are-transient", |r| {
-            let failed = counter(r, "reads_failed");
+            let failed = counter(r, "reads_failed")?;
             let explained =
                 error(r, "Unavailable") + error(r, "Overloaded") + error(r, "FlightFull");
-            (failed == explained && counter(r, "reads_completed") > failed)
+            (failed == explained && counter(r, "reads_completed")? > failed)
                 .then_some(())
                 .ok_or(format!("failures: {}", r["metrics"]["errors"]))
         });
@@ -730,7 +732,7 @@ pub fn control(plan: &'static str, nodes: u32) -> Scenario {
             ))
     })
     .check("published", |r| {
-        (counter(r, "ctl_commits") > 0 && r["control"]["ready_seats"].as_u64() > Some(0))
+        (counter(r, "ctl_commits")? > 0 && r["control"]["ready_seats"].as_u64() > Some(0))
             .then_some(())
             .ok_or("nothing committed or no ready seat".into())
     })
@@ -751,17 +753,17 @@ pub fn control(plan: &'static str, nodes: u32) -> Scenario {
             let n = r["metrics"]["histograms"]["ctl_failover_ns"]["count"]
                 .as_u64()
                 .unwrap_or(0);
-            (n >= 2 && counter(r, "ctl_primary_terms") >= 3)
+            (n >= 2 && counter(r, "ctl_primary_terms")? >= 3)
                 .then_some(())
                 .ok_or(format!("{n} failovers"))
         }),
         "ctl-churn" => spec.check("churn", |r| {
-            (counter(r, "ctl_pods_added") > 0 && counter(r, "ctl_pods_removed") > 0)
+            (counter(r, "ctl_pods_added")? > 0 && counter(r, "ctl_pods_removed")? > 0)
                 .then_some(())
                 .ok_or("no growth or shrink".into())
         }),
         "lagging" => spec.check("lagging", |r| {
-            (counter(r, "ctl_unreachable") > 0 && counter(r, "ctl_crashes") > 0)
+            (counter(r, "ctl_unreachable")? > 0 && counter(r, "ctl_crashes")? > 0)
                 .then_some(())
                 .ok_or("no partitioned client or crash".into())
         }),
@@ -959,7 +961,7 @@ pub fn combined_with(
                 ))
         })
         .check("reads-complete", |r| {
-            (counter(r, "reads_completed") > 0 && counter(r, "membership_publications") > 0)
+            (counter(r, "reads_completed")? > 0 && counter(r, "membership_publications")? > 0)
                 .then_some(())
                 .ok_or(format!("counters {}", r["metrics"]["counters"]))
         });
@@ -1068,4 +1070,18 @@ pub fn find(name: &str) -> Option<Scenario> {
         .into_iter()
         .chain(crate::app::catalog())
         .find(|s| s.name == name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::counter;
+    use serde_json::json;
+
+    #[test]
+    fn missing_counter_fails_the_check() {
+        let report = json!({"metrics": {"counters": {"reads_completed": 3}}});
+        assert_eq!(counter(&report, "reads_completed"), Ok(3));
+        let error = counter(&report, "reads_complete").unwrap_err();
+        assert!(error.contains("reads_complete"), "{error}");
+    }
 }

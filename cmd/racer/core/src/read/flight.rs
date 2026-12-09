@@ -25,8 +25,6 @@ pub trait PageFlightTypes: 'static {
     type Partial;
     /// Leader outcome split by the table's publish function.
     type Outcome;
-    /// Per-waiter result payload of the default [`Waiter`].
-    type Result;
     type Hash;
     type Wake;
     type Waiter: WaiterPolicy;
@@ -42,7 +40,6 @@ pub type PageFlightTable<F> = FlightTable<
     <F as PageFlightTypes>::Complete,
     <F as PageFlightTypes>::Partial,
     <F as PageFlightTypes>::Outcome,
-    <F as PageFlightTypes>::Result,
     <F as PageFlightTypes>::Hash,
     <F as PageFlightTypes>::Wake,
     <F as PageFlightTypes>::Waiter,
@@ -410,13 +407,6 @@ pub fn handover_ceiling(now: Instant, leader_deadline: Instant, handover: bool) 
 
 /// Read lifetimes a handed-over fill may run past its elected leader's.
 pub const HANDOVER_SPANS: u32 = 4;
-
-/// Resource a [`FlightTable`] join reserves, in production order.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Reserve {
-    Waiter,
-    Flight,
-}
 
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)] // Tests build instants to feed the API.

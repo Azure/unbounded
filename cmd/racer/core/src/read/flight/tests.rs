@@ -51,36 +51,30 @@ fn terminal(error: Error) -> std::result::Result<Acquired, FailureKind> {
     Err(FailureKind::Terminal(error))
 }
 
-/// A flight table at `now` with admission `admit`, and its wake list. Times
-/// are whole seconds after `now`; pages are numbers.
-struct Fx<R> {
-    t: FlightTable<PageId, u32, u32, Acquired, R, RandomState>,
+/// A flight table at `now`, and its wake list. Times are whole seconds after `now`; pages are
+/// numbers.
+struct Fx {
+    t: FlightTable<PageId, u32, u32, Acquired, RandomState>,
     now: Instant,
     wakes: Vec<u64>,
     ops: Vec<Operation>,
-    admit: Box<dyn FnMut(Reserve) -> Result<R>>,
 }
 
-fn fx() -> Fx<()> {
+fn fx() -> Fx {
     limited(FlightLimits::default())
 }
 
-fn limited(limits: FlightLimits) -> Fx<()> {
-    admitted(limits, Box::new(|_| Ok(())))
-}
-
-fn admitted<R>(limits: FlightLimits, admit: Box<dyn FnMut(Reserve) -> Result<R>>) -> Fx<R> {
+fn limited(limits: FlightLimits) -> Fx {
     let now = Instant::now();
     Fx {
         t: FlightTable::new(limits, split, now, RandomState::new()),
         now,
         wakes: Vec::new(),
         ops: Vec::new(),
-        admit,
     }
 }
 
-impl<R> Fx<R> {
+impl Fx {
     fn at(&self, secs: u64) -> Instant {
         self.now + Duration::from_secs(secs)
     }
@@ -94,10 +88,8 @@ impl<R> Fx<R> {
         plain: bool,
     ) -> Result<Joined<u32, u32>> {
         let (at, deadline) = (self.at(at), self.at(deadline));
-        let admit = &mut *self.admit;
         let wakes = &mut self.wakes;
-        self.t
-            .join(&page(p), at, deadline, attempts, plain, admit, wakes)
+        self.t.join(&page(p), at, deadline, attempts, plain, wakes)
     }
 
     fn join(&mut self, p: u64, attempts: u32, plain: bool) -> Result<Joined<u32, u32>> {
@@ -106,9 +98,7 @@ impl<R> Fx<R> {
 
     fn copy(&mut self, p: u64) -> Result<Joined<u32, u32>> {
         let (at, deadline) = (self.now, self.at(10));
-        let admit = &mut *self.admit;
-        self.t
-            .join_copy(&page(p), at, deadline, admit, &mut self.wakes)
+        self.t.join_copy(&page(p), at, deadline, &mut self.wakes)
     }
 
     /// A registered waiter on `p` with deadline `deadline`, joined at `at`.
@@ -346,58 +336,6 @@ fn budget_gates() {
     assert_eq!(entry_cap_gate(1024, &limits), Err(Error::Overloaded));
 }
 
-/// Waiter and flight counts with a flight cap; charges release on drop.
-#[derive(Clone, Default)]
-struct Quota(Rc<Cell<(usize, usize, usize)>>);
-
-impl Quota {
-    /// A quota of `max_flights` and a fixture admitting through it.
-    fn new(max_flights: usize) -> (Self, Fx<Charge>) {
-        let quota = Self(Rc::new(Cell::new((0, 0, max_flights))));
-        let q = quota.clone();
-        let admit = Box::new(move |kind| {
-            let (mut waiters, mut flights, max) = q.0.get();
-            match kind {
-                Reserve::Waiter => waiters += 1,
-                Reserve::Flight if flights == max => return Err(Error::Overloaded),
-                Reserve::Flight => flights += 1,
-            }
-            q.0.set((waiters, flights, max));
-            Ok(Charge(q.clone(), kind))
-        });
-        (quota, admitted(FlightLimits::default(), admit))
-    }
-
-    fn used(&self) -> (usize, usize) {
-        let (waiters, flights, _) = self.0.get();
-        (waiters, flights)
-    }
-}
-
-struct Charge(Quota, Reserve);
-
-impl Drop for Charge {
-    fn drop(&mut self) {
-        let (mut waiters, mut flights, max) = self.0.0.get();
-        match self.1 {
-            Reserve::Waiter => waiters -= 1,
-            Reserve::Flight => flights -= 1,
-        }
-        self.0.0.set((waiters, flights, max));
-    }
-}
-
-#[test]
-fn admission_is_released_on_rejection_and_detach() {
-    let (quota, mut f) = Quota::new(1);
-    let a = f.waiter(8);
-    assert_eq!(f.join(9, 2, true), Err(Error::Overloaded));
-    assert_eq!(quota.used(), (1, 1));
-    f.detach(8, a);
-    assert_eq!(quota.used(), (0, 0));
-    assert!(f.t.is_empty());
-}
-
 /// A leader whose deadline passes while its fill still runs is revoked. With the fill retained as
 /// an operation (production `Flights::retain_operation`), the flight keeps draining: the expired
 /// leader's detach does not remove it, a new caller waits instead of starting a second concurrent
@@ -405,7 +343,7 @@ fn admission_is_released_on_rejection_and_detach() {
 /// completing the operation elects the new caller.
 #[test]
 fn expired_leader_with_retained_operation_blocks_reelection_until_complete() {
-    let (quota, mut f) = Quota::new(4);
+    let mut f = limited(FlightLimits::default());
     let a = f.waiter_at(20, 0, 1);
     assert_eq!(f.poll(20, a, 0, 1), Ok(Wait::Lead));
     f.retain(20, a).unwrap();
@@ -414,7 +352,6 @@ fn expired_leader_with_retained_operation_blocks_reelection_until_complete() {
     assert!(!f.t.is_leader(&page(20), a));
     assert_eq!(f.poll(20, a, 1, 1), failed(Error::DeadlineExceeded));
     f.detach(20, a);
-    assert_eq!(quota.used(), (0, 1), "entry kept");
     let b = f.waiter_at(20, 1, 6);
     assert_eq!(f.poll(20, b, 1, 2), Ok(Wait::Pending));
     assert_eq!(
@@ -429,7 +366,6 @@ fn expired_leader_with_retained_operation_blocks_reelection_until_complete() {
     f.finish(20, b, Ok(Acquired::Plain(2))).unwrap();
     assert_eq!(f.poll(20, b, 1, 2), Ok(COMPLETE(2)));
     f.detach(20, b);
-    assert_eq!(quota.used(), (0, 0));
     assert!(f.t.is_empty());
 }
 
@@ -491,7 +427,7 @@ fn deadline_takes_precedence_over_recorded_rejection() {
 /// publishes, and every remaining waiter completes from the one fill.
 #[test]
 fn expired_leader_hands_running_fill_to_latest_waiter() {
-    let (quota, mut f) = Quota::new(4);
+    let mut f = limited(FlightLimits::default());
     let p = page(30);
     let a = f.waiter_at(30, 0, 1);
     assert_eq!(f.poll(30, a, 0, 1), Ok(Wait::Lead));
@@ -521,7 +457,6 @@ fn expired_leader_hands_running_fill_to_latest_waiter() {
     f.detach(30, b);
     f.detach(30, c);
     assert!(f.t.is_empty());
-    assert_eq!(quota.used(), (0, 0));
 }
 
 /// A handed-over fill that ends with the elected caller's deadline retries for the adopting
@@ -529,7 +464,7 @@ fn expired_leader_hands_running_fill_to_latest_waiter() {
 /// revoked.
 #[test]
 fn handed_over_fill_deadline_retries_and_last_expiry_revokes() {
-    let (_quota, mut f) = Quota::new(4);
+    let mut f = limited(FlightLimits::default());
     let p = page(31);
     let a = f.waiter_at(31, 0, 1);
     assert_eq!(f.poll(31, a, 0, 1), Ok(Wait::Lead));
@@ -566,15 +501,11 @@ fn handover_failure_retries_only_caller_scope_failures() {
         (false, FailureKind::OriginRejected, true),
     ] {
         let now = Rc::new(Cell::new(Instant::now()));
-        let mut state: State<u8, u8, u8, Waiter<()>, Token> = State::default();
+        let mut state: State<u8, u8, u8, Waiter, Token> = State::default();
         for id in 0..2 {
             let deadline = now.get() + Duration::from_secs(1);
             let now = now.clone();
-            let waiter = Waiter {
-                deadline,
-                now,
-                _charge: (),
-            };
+            let waiter = Waiter { deadline, now };
             state.register(id, waiter, true, true);
         }
         let mut identity = Identity {

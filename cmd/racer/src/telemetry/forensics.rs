@@ -517,7 +517,6 @@ pub(crate) enum CandidateSite {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum CandidateOperation {
     Page,
-    Bootstrap,
     Metadata,
     Subscribe,
 }
@@ -1320,7 +1319,7 @@ mod protected_failure_tests {
         for _ in 0..17 {
             observer.candidate_final(CandidateFinal {
                 failure,
-                operation: CandidateOperation::Bootstrap,
+                operation: CandidateOperation::Page,
                 page: u64::MAX,
                 membership: u64::MAX,
                 trail: trail.clone(),

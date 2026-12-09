@@ -2564,7 +2564,6 @@ fn rejected_head<C: Context>(
     }
 }
 
-/// Connection framing, ownership, policy, and cancellation regression tests.
 /// Socket domain for a connect address.
 fn socket_domain(address: &SocketAddress) -> libc::c_int {
     match address {
@@ -2576,6 +2575,8 @@ fn socket_domain(address: &SocketAddress) -> libc::c_int {
 
 #[cfg(test)]
 mod tests {
+    //! Connection framing, ownership, policy, and cancellation regression tests.
+
     use super::*;
 
     /// Test error preserving the HTTP or runtime failure source.

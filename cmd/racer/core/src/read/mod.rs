@@ -147,10 +147,6 @@ pub enum PeerResponse<P, G> {
         ciphertext: P,
         grant: G,
     },
-    Bootstrap {
-        metadata: ObjectMetadata,
-        page_zero: Option<P>,
-    },
     Page {
         metadata: ObjectMetadata,
         ciphertext: P,
@@ -177,7 +173,6 @@ impl<P, G> PeerResponse<P, G> {
     pub fn kind(&self) -> ResponseKind {
         match self {
             Self::Selected { .. } => ResponseKind::Selected,
-            Self::Bootstrap { .. } => ResponseKind::Bootstrap,
             Self::Page { .. } => ResponseKind::Page,
             Self::Metadata(_) => ResponseKind::Metadata,
             Self::Miss => ResponseKind::Miss,
@@ -216,15 +211,13 @@ pub const MAX_WAITERS: usize = 64;
 /// Leader elections per cohort before broadcasting exhaustion.
 pub const MAX_REFRESH_ATTEMPTS: usize = 8;
 
-/// The work a refresh cohort may perform. A pin never bootstraps a current body.
+/// The work a refresh cohort may perform. A pin never shares a current observation.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum RefreshPurpose {
     /// Observe the current version without requesting its body (including HEAD).
     Current,
     /// Resolve immutable metadata for exactly this version, even after expiry.
     Pinned(StrongEtag),
-    /// Observe the current version and allow acquisition of page zero.
-    Bootstrap,
 }
 
 impl From<MetadataSelector> for RefreshPurpose {
@@ -241,14 +234,9 @@ impl RefreshPurpose {
     /// Select metadata without changing whether the cohort may fetch a body.
     pub fn selector(&self) -> MetadataSelector {
         match self {
-            Self::Current | Self::Bootstrap => MetadataSelector::Fresh,
+            Self::Current => MetadataSelector::Fresh,
             Self::Pinned(etag) => MetadataSelector::Pinned(etag.clone()),
         }
-    }
-
-    /// Whether this purpose may acquire page zero (a bootstrap operation).
-    pub fn bootstrap(&self) -> bool {
-        matches!(self, Self::Bootstrap)
     }
 }
 
@@ -307,15 +295,9 @@ mod metadata_tests {
             RefreshPurpose::Pinned(etag.clone())
         );
         assert!(matches!(
-            RefreshPurpose::Bootstrap.selector(),
-            MetadataSelector::Fresh
-        ));
-        assert!(matches!(
             RefreshPurpose::Pinned(etag).selector(),
             MetadataSelector::Pinned(_)
         ));
-        assert!(RefreshPurpose::Bootstrap.bootstrap());
-        assert!(!RefreshPurpose::Current.bootstrap());
     }
 }
 
@@ -411,10 +393,6 @@ mod serve_tests {
         assert_eq!(
             serve_action(facts(OperationKind::Page, false)),
             ServeAction::Acquire
-        );
-        assert_eq!(
-            serve_action(facts(OperationKind::Bootstrap, true)),
-            ServeAction::CopyOnly
         );
         assert_eq!(
             serve_action(facts(OperationKind::Metadata { fresh: true }, true)),
@@ -1239,7 +1217,6 @@ pub enum OperationKind {
     Metadata {
         fresh: bool,
     },
-    Bootstrap,
     Prefetch,
 }
 
@@ -1247,7 +1224,6 @@ pub enum OperationKind {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ResponseKind {
     Selected,
-    Bootstrap,
     Page,
     Metadata,
     Miss,
@@ -1266,10 +1242,7 @@ pub enum ResponseKind {
 impl ResponseKind {
     /// Whether this response carries a page or metadata payload.
     pub fn has_payload(self) -> bool {
-        matches!(
-            self,
-            Self::Selected | Self::Bootstrap | Self::Page | Self::Metadata
-        )
+        matches!(self, Self::Selected | Self::Page | Self::Metadata)
     }
 
     /// The operation a payload response must answer, if any.
@@ -1277,7 +1250,6 @@ impl ResponseKind {
         matches!(
             (self, operation),
             (Self::Selected, OperationKind::Subscribe)
-                | (Self::Bootstrap, OperationKind::Bootstrap)
                 | (Self::Page, OperationKind::Page)
                 | (Self::Metadata, OperationKind::Metadata { .. })
         )
@@ -1304,9 +1276,7 @@ pub fn classify<E: From<Error>>(
         ResponseKind::Miss => ProbeOutcome::CopyMiss,
         ResponseKind::NotFound => {
             return Err(match operation {
-                OperationKind::Bootstrap | OperationKind::Metadata { fresh: true } if acquire => {
-                    Error::NotFound
-                }
+                OperationKind::Metadata { fresh: true } if acquire => Error::NotFound,
                 _ => Error::Unauthorized,
             }
             .into());
@@ -1327,7 +1297,7 @@ pub fn classify<E: From<Error>>(
 /// recoverable; `Unauthorized` remains terminal.
 pub fn unusable_copy(error: Error, operation: OperationKind) -> Option<ProbeOutcome> {
     (matches!(error, Error::CorruptRecord | Error::MissingKey)
-        && matches!(operation, OperationKind::Page | OperationKind::Bootstrap))
+        && matches!(operation, OperationKind::Page))
     .then_some(ProbeOutcome::UnusableCopy)
 }
 
@@ -1610,22 +1580,9 @@ mod candidates_tests {
             classify(R::Metadata, O::Metadata { fresh: false }, false, ok),
             Ok(None)
         );
-        assert_eq!(classify(R::Bootstrap, O::Bootstrap, false, ok), Ok(None));
-        assert_eq!(
-            classify(R::Page, O::Bootstrap, true, ok),
-            Err(Error::CorruptRecord)
-        );
         assert_eq!(
             classify(R::Page, O::Page, true, || Err(Error::MissingKey)),
             Err(Error::MissingKey)
-        );
-        assert_eq!(
-            classify(R::NotFound, O::Bootstrap, true, ok),
-            Err(Error::NotFound)
-        );
-        assert_eq!(
-            classify(R::NotFound, O::Bootstrap, false, ok),
-            Err(Error::Unauthorized)
         );
         assert_eq!(
             classify(R::NotFound, O::Metadata { fresh: true }, true, ok),
@@ -1663,10 +1620,6 @@ mod candidates_tests {
     fn unusable_copy_only_for_page_content() {
         assert_eq!(
             unusable_copy(Error::CorruptRecord, OperationKind::Page),
-            Some(ProbeOutcome::UnusableCopy)
-        );
-        assert_eq!(
-            unusable_copy(Error::MissingKey, OperationKind::Bootstrap),
             Some(ProbeOutcome::UnusableCopy)
         );
         assert_eq!(
