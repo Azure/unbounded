@@ -89,8 +89,11 @@ def test_gpu_copy_allocations(live):
                     source_offset=0,
                     destination_offset=2048,
                 )
-            except GpuCopyUnsupported:
-                pytest.skip("the dataplane does not implement gpu-copy")
+            except GpuCopyUnsupported as exc:
+                why = f"the dataplane does not implement gpu-copy: {exc}"
+                if REQUIRED:
+                    pytest.fail(f"RACER_GPU_E2E=require but {why}")
+                pytest.skip(why)
             lo = 2048 - 16
             got = bytearray(len(payload) + 32)
             destination.copy_to_host(lo, got)
