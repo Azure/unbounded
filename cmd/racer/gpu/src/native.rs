@@ -58,12 +58,14 @@ struct NativeImport {
 ///
 /// # Safety
 ///
-/// `context` must point at a live [`NativeContext`].
+/// `context` must point at a live [`NativeContext`]. Several threads may call
+/// this at once for the same context, so the callback gets a shared reference
+/// and must only read the wrapper; its fields never change after creation.
 unsafe fn in_context<T>(
     context: *mut c_void,
-    f: impl FnOnce(&mut NativeContext) -> std::result::Result<T, c_int>,
+    f: impl FnOnce(&NativeContext) -> std::result::Result<T, c_int>,
 ) -> std::result::Result<T, c_int> {
-    let context = unsafe { &mut *context.cast::<NativeContext>() };
+    let context = unsafe { &*context.cast::<NativeContext>() };
     cu(unsafe { sys::cuCtxPushCurrent_v2(context.context) })?;
     let result = f(context);
     let mut previous = ptr::null_mut();
