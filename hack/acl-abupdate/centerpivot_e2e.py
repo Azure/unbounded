@@ -36,6 +36,7 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+from xml.etree import ElementTree
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -482,6 +483,30 @@ def phases_seen(samples: list[dict[str, Any]], name: str) -> list[str]:
         if not seen or seen[-1] != phase:
             seen.append(phase)
     return seen
+
+
+def report_grants(exchanges: list[dict[str, Any]], machine_id: str) -> list[str]:
+    """The versions Nebraska granted the node, in the front's Omaha exchanges, in answer to the
+    agent's report that an update finished: a request carrying both the completed-after-restart event
+    and an update check, which only the agent sends. centerpivot's checks carry no event, and its
+    reports no check."""
+    granted: list[str] = []
+    for exchange in exchanges:
+        try:
+            request = ElementTree.fromstring(exchange.get("request", "").encode())
+            response = ElementTree.fromstring(exchange.get("response", "").encode())
+        except ElementTree.ParseError:
+            continue
+        app = request.find("app")
+        if app is None or app.get("machineid") != machine_id or app.find("updatecheck") is None:
+            continue
+        if not any(event.get("eventtype") == "3" and event.get("eventresult") == "2" for event in app.findall("event")):
+            continue
+        check = response.find("app/updatecheck")
+        manifest = response.find("app/updatecheck/manifest")
+        if check is not None and check.get("status") == "ok" and manifest is not None:
+            granted.append(manifest.get("version", ""))
+    return granted
 
 
 # ---------------------------------------------------------------------------------------------
@@ -1571,7 +1596,10 @@ def next_grant(ctx: Context) -> None:
     names = str([nebraska.status_name(status) for status in history])
     after = history[history.index(nebraska.STATUS_COMPLETE) + 1:] if nebraska.STATUS_COMPLETE in history else []
     ctx.expect(nebraska.STATUS_UPDATE_GRANTED in after,
-               f"the agent's report that {ctx.a.name} updated took a grant of {later}", names)
+               f"Nebraska granted {ctx.a.name} {later} after its update completed", names)
+    taken = report_grants(ctx.front.omaha[ctx.omaha_start:], view["machineId"])
+    ctx.expect(later in taken, f"the agent's report that {ctx.a.name} updated, with its update check, took that grant",
+               str(taken))
     ctx.expect(after[-1:] == [nebraska.STATUS_ERROR], "centerpivot ended that grant, which Nebraska has as failed", names)
     ended = ctx.e2e.kubectl_json("get", "events", "-A", "--field-selector", "reason=NextGrantEnded")
     ctx.expect(any((event.get("involvedObject") or {}).get("name") == ctx.a.name for event in ended.get("items", [])),
