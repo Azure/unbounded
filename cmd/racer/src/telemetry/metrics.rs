@@ -420,6 +420,15 @@ metrics! { Event, EVENTS, EVENT_COUNT;
             Self::HostReadFusedNumaDestinationLocal => "racer_host_read_fused_numa_pages_total" { "buffer=\"destination\",locality=\"local\"" },
             Self::HostReadFusedNumaDestinationRemote => "racer_host_read_fused_numa_pages_total" { "buffer=\"destination\",locality=\"remote\"" },
             Self::HostReadFusedNumaDestinationUnknown => "racer_host_read_fused_numa_pages_total" { "buffer=\"destination\",locality=\"unknown\"" },
+            Self::GpuCopyDone => "racer_gpu_copies_total" { "outcome=\"done\"" },
+            Self::GpuCopyInvalid => "racer_gpu_copies_total" { "outcome=\"invalid\"" },
+            Self::GpuCopyUnsupported => "racer_gpu_copies_total" { "outcome=\"unsupported\"" },
+            Self::GpuCopyOverloaded => "racer_gpu_copies_total" { "outcome=\"overloaded\"" },
+            Self::GpuCopyCanceled => "racer_gpu_copies_total" { "outcome=\"canceled\"" },
+            Self::GpuCopyUnknown => "racer_gpu_copies_total" { "outcome=\"unknown\"" },
+            Self::GpuCopyBytes => "racer_gpu_copy_bytes_total",
+            Self::GpuCopyCount => "racer_gpu_copy_nanoseconds_count",
+            Self::GpuCopyNs => "racer_gpu_copy_nanoseconds_sum",
             Self::DirtyDiscardPressure => "racer_dirty_discard_reasons_total" { "reason=\"memory_pressure\"" },
             Self::DirtyDiscardWriteFailed => "racer_dirty_discard_reasons_total" { "reason=\"write_failed\"" },
             Self::DirtyDiscardWriteFailedNoSpace => "racer_dirty_discard_reasons_total" { "reason=\"write_failed_no_space\"" },
@@ -439,6 +448,19 @@ metrics! { Event, EVENTS, EVENT_COUNT;
             Self::OriginWalkRank0Stale => "racer_origin_walk_reasons_total" { "reason=\"rank0_stale\"" },
             Self::OriginWalkRank0NotAsked => "racer_origin_walk_reasons_total" { "reason=\"rank0_not_asked\"" },
             Self::FailedVerdictDropped => "racer_failed_verdicts_dropped_total",
+}
+
+/// The labeled request counter for one GPU copy outcome.
+fn gpu_copy_event(outcome: crate::gpu_telemetry::GpuCopyOutcome) -> Event {
+    use crate::gpu_telemetry::GpuCopyOutcome as O;
+    match outcome {
+        O::Done => Event::GpuCopyDone,
+        O::Invalid => Event::GpuCopyInvalid,
+        O::Unsupported => Event::GpuCopyUnsupported,
+        O::Overloaded => Event::GpuCopyOverloaded,
+        O::Canceled => Event::GpuCopyCanceled,
+        O::Unknown => Event::GpuCopyUnknown,
+    }
 }
 
 /// The labeled counter for why an origin fill's walk had authority.
@@ -878,6 +900,15 @@ impl Metrics {
         let elapsed = now.saturating_duration_since(start);
         self.record(sum, u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX));
         self.record(count, 1);
+    }
+    /// Count one GPU copy request on this worker's shard.
+    pub(crate) fn record_gpu_copy(&self, outcome: crate::gpu_telemetry::GpuCopyOutcome) {
+        self.record(gpu_copy_event(outcome), 1);
+    }
+    /// GPU copy requests counted with `outcome` across workers.
+    #[cfg(test)]
+    pub(crate) fn gpu_copies(&self, outcome: crate::gpu_telemetry::GpuCopyOutcome) -> u64 {
+        self.count(gpu_copy_event(outcome))
     }
     /// GPU metric sources shared by every worker.
     pub fn gpu(&self) -> &crate::gpu_telemetry::GpuTelemetry {
@@ -1908,6 +1939,7 @@ mod tests {
                 .lines()
                 .filter(|line| {
                     line.contains('{')
+                        && !line.starts_with("racer_gpu_copies_total{")
                         && !line.starts_with("racer_rdma_link_breaks_total{")
                         && !line.starts_with("racer_peer_connection_closes_total{")
                         && !line.starts_with("racer_rdma_link_setups_total{")

@@ -1,8 +1,9 @@
 //! CUDA support for the dataplane's GPU helper.
 //!
 //! This crate provides the small amount of CUDA the helper needs: discovery,
-//! primary contexts, importing a client's exported allocation, streams,
-//! fences and completion callbacks.
+//! primary contexts, importing a client's exported allocation, peer access
+//! between GPUs, device-to-device copies between imports, streams, fences
+//! and completion callbacks.
 //!
 //! The `native` backend calls the CUDA driver through [`cudarc`] with
 //! `dynamic-loading`, so building needs no CUDA toolkit and a node without
@@ -10,8 +11,12 @@
 //! in-process fake for tests. Handles are `Send` and `Sync` except [`Stream`],
 //! which is only `Send`: one thread drives a stream at a time.
 //!
-//! A failed free or synchronize leaks the resource on purpose and counts it
-//! in [`Gpu::leaked`].
+//! A stream keeps every import its queued copies use until a successful
+//! synchronize, or hands them to the fence recorded after the copies, which
+//! keeps them until the copies complete. So an import is never unmapped while
+//! queued work may read or write it. A failed free or synchronize leaks the
+//! resource, and every import it holds, on purpose and counts it in
+//! [`Gpu::leaked`].
 //!
 //! Hardware-free tests: `cargo test -p racer-gpu --features dst`.
 //! Real GPU tests: `make racer-gpu-test`.
@@ -33,7 +38,7 @@ use std::{
     os::fd::{AsRawFd, OwnedFd},
     ptr::NonNull,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, MutexGuard,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -342,12 +347,35 @@ impl Context {
         Ok(Stream {
             context: self.clone(),
             raw,
+            retained: Mutex::new(Vec::new()),
         })
     }
 
+    /// Whether this context's GPU can read memory that lives on `owner`'s
+    /// GPU, as `cuDeviceCanAccessPeer(this, owner)` reports. Always true for
+    /// the same GPU.
+    pub fn can_access_peer(&self, owner: &Context) -> Result<bool> {
+        let shared = &self.0.shared;
+        if !Arc::ptr_eq(shared, &owner.0.shared) {
+            return Err(Error::InvalidRequest);
+        }
+        if self.ordinal() == owner.ordinal() {
+            return Ok(true);
+        }
+        let mut access: c_int = 0;
+        shared.check(unsafe {
+            (shared.api.peer_access)(self.0.raw.as_ptr(), owner.0.raw.as_ptr(), &mut access)
+        })?;
+        Ok(access != 0)
+    }
+
     /// Import a client allocation and map all `allocation_size` bytes
-    /// read-write. Writes are allowed only inside `window`. On success the
-    /// driver takes ownership of `fd`; on failure the caller keeps it.
+    /// read-write for this context's GPU. Copies may write only inside
+    /// `window` and read only inside it.
+    ///
+    /// `fd` is closed when this returns, whether or not the import succeeds:
+    /// the driver keeps its own reference to the allocation, not to the
+    /// descriptor.
     pub fn import(
         &self,
         fd: OwnedFd,
@@ -361,11 +389,13 @@ impl Context {
         let raw = create(shared, |out| unsafe {
             (shared.api.import)(self.0.raw.as_ptr(), fd.as_raw_fd(), allocation_size, out)
         })?;
+        drop(fd);
         Ok(ImportedAllocation(Arc::new(ImportInner {
             context: self.clone(),
             raw,
             size: allocation_size,
             window,
+            readers: Mutex::new(Vec::new()),
         })))
     }
 }
@@ -378,6 +408,28 @@ struct ImportInner {
     raw: NonNull<c_void>,
     size: u64,
     window: Range<u64>,
+    /// GPUs other than the owner that were granted read access.
+    readers: Mutex<Vec<i32>>,
+}
+
+impl ImportInner {
+    fn readable_by(&self, ordinal: i32) -> bool {
+        ordinal == self.context.ordinal()
+            || self
+                .readers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .contains(&ordinal)
+    }
+
+    /// Check that `[offset, offset + length)` is inside the window.
+    fn inside(&self, offset: u64, length: u64) -> Result<()> {
+        let end = offset.checked_add(length).ok_or(Error::InvalidRange)?;
+        if length == 0 || offset < self.window.start || end > self.window.end {
+            return Err(Error::InvalidRange);
+        }
+        Ok(())
+    }
 }
 
 impl Drop for ImportInner {
@@ -399,7 +451,7 @@ impl ImportedAllocation {
         self.0.size
     }
 
-    /// The writable window.
+    /// The window copies may read or write.
     pub fn window(&self) -> Range<u64> {
         self.0.window.clone()
     }
@@ -407,6 +459,31 @@ impl ImportedAllocation {
     /// The GPU it lives on.
     pub fn ordinal(&self) -> i32 {
         self.0.context.ordinal()
+    }
+
+    /// Let `reader`'s GPU read this allocation through its mapping, so
+    /// copies queued on `reader`'s streams can use it as a source. The owner
+    /// keeps read-write access. Needs [`Context::can_access_peer`] from
+    /// `reader` to the owner; the owner itself needs no grant. The grant ends
+    /// when the import is released.
+    pub fn grant_read(&self, reader: &Context) -> Result<()> {
+        let inner = &self.0;
+        let shared = &inner.context.0.shared;
+        if !Arc::ptr_eq(shared, &reader.0.shared) {
+            return Err(Error::InvalidRequest);
+        }
+        if inner.readable_by(reader.ordinal()) {
+            return Ok(());
+        }
+        shared.check(unsafe {
+            (shared.api.import_grant)(inner.raw.as_ptr(), reader.0.raw.as_ptr())
+        })?;
+        inner
+            .readers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(reader.ordinal());
+        Ok(())
     }
 }
 
@@ -496,19 +573,27 @@ impl Drop for EventPoolInner {
     }
 }
 
-/// A point in a stream's queued work.
+/// Imports a stream's queued copies use. Dropping them may unmap memory, so
+/// a stream or fence drops them only once that work completed, and forgets
+/// them when it cannot tell.
+type Holds = Vec<Arc<ImportInner>>;
+
+/// A point in a stream's queued work. It owns the imports that work uses
+/// and releases them once the work completes.
 pub struct Fence {
     context: Context,
     raw: NonNull<c_void>,
+    holds: Mutex<Holds>,
     pool: Option<EventPool>,
 }
 
-// SAFETY: a fence owns a backend event shared through a context.
+// SAFETY: a fence owns a backend event and keeps its holds behind a mutex.
 unsafe impl Send for Fence {}
 unsafe impl Sync for Fence {}
 
 impl Fence {
-    /// Whether the captured work has completed. Never blocks.
+    /// Whether the captured work has completed. Releases the holds when it
+    /// has. Never blocks.
     pub fn poll(&self) -> Result<bool> {
         let shared = &self.context.0.shared;
         let code = unsafe { (shared.api.event_query)(self.raw.as_ptr()) };
@@ -516,18 +601,47 @@ impl Fence {
             return Ok(false);
         }
         shared.check(code)?;
+        self.release();
         Ok(true)
     }
 
-    /// Wait for the captured work.
+    /// Wait for the captured work, then release the holds.
     pub fn wait(&self) -> Result<()> {
         let shared = &self.context.0.shared;
-        shared.check(unsafe { (shared.api.event_sync)(self.raw.as_ptr()) })
+        shared.check(unsafe { (shared.api.event_sync)(self.raw.as_ptr()) })?;
+        self.release();
+        Ok(())
     }
 
     /// The GPU of the stream it marks.
     pub fn ordinal(&self) -> i32 {
         self.context.ordinal()
+    }
+
+    /// Imports this fence still holds. Test helper.
+    #[doc(hidden)]
+    pub fn held_imports(&self) -> usize {
+        self.holds().len()
+    }
+
+    fn holds(&self) -> MutexGuard<'_, Holds> {
+        self.holds
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn release(&self) {
+        let holds = std::mem::take(&mut *self.holds());
+        drop(holds);
+    }
+
+    /// Count a leak and keep the holds mapped forever: their work may still
+    /// run.
+    fn abandon(&mut self) {
+        let shared = &self.context.0.shared;
+        shared.leak();
+        std::mem::forget(std::mem::take(&mut *self.holds()));
+        std::mem::forget(self.context.clone());
     }
 }
 
@@ -536,16 +650,15 @@ impl Drop for Fence {
         let shared = self.context.0.shared.clone();
         if let Some(pool) = self.pool.take() {
             if unsafe { (shared.api.event_sync)(self.raw.as_ptr()) } == 0 {
+                self.release();
                 pool.give(self.raw);
                 return;
             }
-            shared.leak();
-            std::mem::forget(self.context.clone());
+            self.abandon();
             return;
         }
         if unsafe { (shared.api.event_free)(self.raw.as_ptr()) } != 0 {
-            shared.leak();
-            std::mem::forget(self.context.clone());
+            self.abandon();
         }
     }
 }
@@ -568,7 +681,8 @@ unsafe extern "C" fn host_callback(data: *mut c_void) {
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || (*callback)()));
 }
 
-/// A CUDA stream. Work is visible only after [`Stream::synchronize`].
+/// A CUDA stream. Work is visible only after [`Stream::synchronize`] or a
+/// completed [`Fence`].
 ///
 /// A stream is `Send` but not `Sync`: one thread drives it at a time.
 ///
@@ -584,6 +698,7 @@ unsafe extern "C" fn host_callback(data: *mut c_void) {
 pub struct Stream {
     context: Context,
     raw: NonNull<c_void>,
+    retained: Mutex<Holds>,
 }
 
 // SAFETY: one thread drives a stream at a time.
@@ -594,7 +709,60 @@ impl Stream {
         &self.context.0.shared
     }
 
-    /// Mark everything queued so far.
+    fn held(&self) -> MutexGuard<'_, Holds> {
+        self.retained
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Queue a copy of `length` bytes from `source` at `source_offset` to
+    /// `destination` at `destination_offset`. Both ranges must lie inside
+    /// their import's window. `destination` must live on this stream's GPU;
+    /// `source` may live on another GPU that granted this one read access
+    /// with [`ImportedAllocation::grant_read`]. The stream holds both imports
+    /// until its work is known to have completed.
+    ///
+    /// The ranges must not overlap when both imports map the same
+    /// allocation.
+    pub fn copy(
+        &self,
+        destination: &ImportedAllocation,
+        destination_offset: u64,
+        source: &ImportedAllocation,
+        source_offset: u64,
+        length: u64,
+    ) -> Result<()> {
+        let (to, from) = (&destination.0, &source.0);
+        if !Arc::ptr_eq(&from.context.0.shared, self.shared()) {
+            return Err(Error::InvalidRequest);
+        }
+        if !Arc::ptr_eq(&to.context.0, &self.context.0) || !from.readable_by(self.ordinal()) {
+            return Err(Error::WrongDevice);
+        }
+        to.inside(destination_offset, length)?;
+        from.inside(source_offset, length)?;
+        let code = unsafe {
+            (self.shared().api.copy_d2d)(
+                self.raw.as_ptr(),
+                to.raw.as_ptr(),
+                destination_offset,
+                from.raw.as_ptr(),
+                source_offset,
+                length,
+            )
+        };
+        // A failed call may still have queued work, so hold both either way.
+        self.held().extend([to.clone(), from.clone()]);
+        self.shared().check(code)
+    }
+
+    /// Imports held for queued copies not yet fenced. Test helper.
+    #[doc(hidden)]
+    pub fn held_imports(&self) -> usize {
+        self.held().len()
+    }
+
+    /// Mark everything queued so far. The holds move to the returned fence.
     pub fn fence(&self) -> Result<Fence> {
         let shared = self.shared();
         let raw = create(shared, |out| unsafe {
@@ -615,9 +783,16 @@ impl Stream {
     fn record(&self, raw: NonNull<c_void>, pool: Option<EventPool>) -> Result<Fence> {
         let shared = self.shared();
         let code = unsafe { (shared.api.event_record)(raw.as_ptr(), self.raw.as_ptr()) };
+        // The holds stay with the stream unless the event marks their work.
+        let holds = if code == 0 {
+            std::mem::take(&mut *self.held())
+        } else {
+            Vec::new()
+        };
         let fence = Fence {
             context: self.context.clone(),
             raw,
+            holds: Mutex::new(holds),
             pool,
         };
         shared.check(code)?;
@@ -642,10 +817,22 @@ impl Stream {
         self.context.ordinal()
     }
 
-    /// Wait for all queued work.
+    /// Wait for all queued work, then release the imports it held.
     pub fn synchronize(&self) -> Result<()> {
         self.shared()
-            .check(unsafe { (self.shared().api.stream_sync)(self.raw.as_ptr()) })
+            .check(unsafe { (self.shared().api.stream_sync)(self.raw.as_ptr()) })?;
+        let holds = std::mem::take(&mut *self.held());
+        drop(holds);
+        Ok(())
+    }
+
+    /// Give up on a stream whose queued work cannot be confirmed finished,
+    /// for example after [`Stream::synchronize`] failed. The stream and every
+    /// import it holds stay mapped for the life of the process, and the leak
+    /// is counted.
+    pub fn leak(self) {
+        self.shared().leak();
+        std::mem::forget(self);
     }
 }
 
@@ -654,8 +841,12 @@ impl Drop for Stream {
         let shared = self.context.0.shared.clone();
         if unsafe { (shared.api.stream_free)(self.raw.as_ptr()) } != 0 {
             shared.leak();
+            std::mem::forget(std::mem::take(&mut *self.held()));
             std::mem::forget(self.context.clone());
+            return;
         }
+        let holds = std::mem::take(&mut *self.held());
+        drop(holds);
     }
 }
 

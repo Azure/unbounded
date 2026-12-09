@@ -3,7 +3,8 @@
 //!
 //! `model` defines canonical keys, quoted version tags, exact millisecond expiry,
 //! and bounded page ranges. `client` parses borrowed request context and encodes
-//! response heads; `origin` validates framing before interpreting adapter status.
+//! response heads; `gpu_copy` does the same for GPU-to-GPU copies; `origin`
+//! validates framing before interpreting adapter status.
 //! These modules do not authorize requests or authenticate encrypted pages.
 //!
 //! HTTP framing must be validated before semantic parsing. In particular, opaque
@@ -15,6 +16,7 @@
 //! constructors. It does not enable application policy.
 
 pub mod client;
+pub mod gpu_copy;
 pub mod model;
 pub mod origin;
 

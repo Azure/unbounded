@@ -1,8 +1,9 @@
 //! The GPU helper on real GPUs, through the CUDA driver.
 //!
-//! Covers importing an exported client allocation and releasing it.
-//! Gated by `RACER_GPU_TESTS`: without it every test returns early; `require`
-//! makes a missing driver or GPU a failure.
+//! Covers importing an exported client allocation and releasing it, and
+//! copies between two exported allocations on one GPU and between GPUs that
+//! can reach each other. Gated by `RACER_GPU_TESTS`: without it every test
+//! returns early; `require` makes a missing driver or GPU a failure.
 use super::*;
 use std::ffi::{CStr, c_int, c_uint, c_void};
 use std::os::fd::FromRawFd;
@@ -38,6 +39,84 @@ impl Rig {
     pub(crate) fn allocate(&self, size: u64) -> Allocation<'_> {
         self.cuda.allocate(self.ordinal, size as usize)
     }
+
+    /// Allocate exportable GPU memory on GPU `ordinal`.
+    pub(crate) fn allocate_on(&self, ordinal: i32, size: u64) -> Allocation<'_> {
+        self.cuda.allocate(ordinal, size as usize)
+    }
+
+    /// The largest allocation granularity of the helper's GPUs.
+    pub(crate) fn granule(&self) -> u64 {
+        self.helper
+            .devices()
+            .iter()
+            .map(|device| self.cuda.granule(device.ordinal))
+            .max()
+            .unwrap_or(2 << 20)
+    }
+
+    /// Free device memory on GPU `ordinal`.
+    pub(crate) fn free_memory(&self, ordinal: i32) -> u64 {
+        self.cuda.free_memory(ordinal)
+    }
+
+    /// `(source, destination)` GPU pairs a copy can use: each GPU with
+    /// itself, and every pair whose destination can read the source.
+    pub(crate) fn copy_pairs(&self) -> Vec<(i32, i32)> {
+        let ordinals: Vec<i32> = self
+            .helper
+            .devices()
+            .iter()
+            .map(|device| device.ordinal)
+            .collect();
+        let mut pairs = Vec::new();
+        for &source in &ordinals {
+            for &destination in &ordinals {
+                let reader = self.gpu.context(destination).unwrap();
+                let owner = self.gpu.context(source).unwrap();
+                if reader.can_access_peer(&owner).unwrap() {
+                    pairs.push((source, destination));
+                }
+            }
+        }
+        pairs
+    }
+}
+
+/// Open descriptors in this process. `make racer-gpu-test` runs one test at
+/// a time, so only the test itself opens or closes them.
+pub(crate) fn open_descriptors() -> usize {
+    std::fs::read_dir("/proc/self/fd").unwrap().count()
+}
+
+/// Deterministic bytes that differ per `seed`.
+pub(crate) fn pattern(seed: u8, length: usize) -> Vec<u8> {
+    (0..length).map(|i| (i % 251) as u8 ^ seed).collect()
+}
+
+/// `destination` holds `source[from..from + length]` at `to` and `guard`
+/// everywhere else.
+pub(crate) fn assert_copied(
+    what: &str,
+    destination: &Allocation<'_>,
+    guard: &[u8],
+    source: &[u8],
+    (from, to, length): (u64, u64, u64),
+) {
+    let mut after = vec![0; guard.len()];
+    destination.read(0, &mut after);
+    let (from, to, length) = (from as usize, to as usize, length as usize);
+    assert_bytes(&format!("{what}: below"), &after[..to], &guard[..to]);
+    assert_bytes(
+        &format!("{what}: copied"),
+        &after[to..to + length],
+        &source[from..from + length],
+    );
+    assert_bytes(
+        &format!("{what}: above"),
+        &after[to + length..],
+        &guard[to + length..],
+    );
 }
 
 /// Load the native backend and start a required-mode helper, or skip.
@@ -93,10 +172,13 @@ pub(crate) fn rig(test: &str) -> Option<Rig> {
 /// Wait for GPU requests to release, bounded.
 pub(crate) fn assert_nothing_held(helper: &Arc<GpuHelper>) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while helper.open_requests() != 0 && std::time::Instant::now() < deadline {
+    while (helper.open_requests(), helper.open_copies()) != (0, 0)
+        && std::time::Instant::now() < deadline
+    {
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
     assert_eq!(helper.open_requests(), 0);
+    assert_eq!(helper.open_copies(), 0);
     assert_eq!(helper.leaked(), 0);
 }
 
@@ -146,6 +228,88 @@ fn imported_allocation_is_released() {
     assert_eq!(rig.gpu.leaked(), 0);
 }
 
+#[test]
+/// The helper copies between two exported client allocations, on one GPU
+/// and between every pair of GPUs that can reach each other, writing exactly
+/// the destination window. Repeated copies keep no descriptors and no device
+/// memory: each round's allocations are freed by the client, so an import
+/// the helper kept would hold their memory.
+fn helper_copies_between_client_allocations() {
+    const TEST: &str = "helper_copies_between_client_allocations";
+    const ROUNDS: usize = 16;
+    let Some(rig) = rig(TEST) else {
+        return;
+    };
+    let pairs = rig.copy_pairs();
+    if !pairs
+        .iter()
+        .any(|(source, destination)| source != destination)
+    {
+        eprintln!("NOTE {TEST}: no peer-capable GPU pair, same-GPU copies only");
+    }
+    let granule = rig.granule();
+    let size = 2 * granule;
+    let window = (4099, granule - 777, granule + 501);
+    let source_bytes = pattern(0x3c, size as usize);
+    let guard = pattern(0xc3, size as usize);
+    let round = |source_ordinal: i32, destination_ordinal: i32| {
+        let what = format!("{source_ordinal}->{destination_ordinal}");
+        let source = rig.allocate_on(source_ordinal, size);
+        let destination = rig.allocate_on(destination_ordinal, size);
+        source.write(0, &source_bytes);
+        destination.write(0, &guard);
+        let (from, to, length) = window;
+        let copy = rig
+            .helper
+            .copy(
+                CopySide {
+                    fd: source.export(),
+                    allocation_size: source.size(),
+                    offset: from,
+                },
+                CopySide {
+                    fd: destination.export(),
+                    allocation_size: destination.size(),
+                    offset: to,
+                },
+                length,
+            )
+            .unwrap();
+        assert_eq!(
+            futures::executor::block_on(copy),
+            CopyOutcome::Done,
+            "{what}"
+        );
+        assert_copied(&what, &destination, &guard, &source_bytes, window);
+        let mut after = vec![0; size as usize];
+        source.read(0, &mut after);
+        assert_bytes(&format!("{what}: source"), &after, &source_bytes);
+        assert_nothing_held(&rig.helper);
+    };
+    for &(source, destination) in &pairs {
+        // The first round may open driver descriptors and memory for good.
+        round(source, destination);
+        let descriptors = open_descriptors();
+        let free: Vec<u64> = [source, destination]
+            .map(|ordinal| rig.free_memory(ordinal))
+            .to_vec();
+        for _ in 0..ROUNDS {
+            round(source, destination);
+        }
+        assert_eq!(open_descriptors(), descriptors, "{source}->{destination}");
+        for (ordinal, before) in [source, destination].into_iter().zip(free) {
+            let after = rig.free_memory(ordinal);
+            assert!(
+                after + 2 * size >= before,
+                "GPU {ordinal} lost {} bytes over {ROUNDS} copies",
+                before - after
+            );
+        }
+    }
+    assert_eq!(rig.helper.open_copies(), 0);
+    assert_eq!(rig.gpu.leaked(), 0);
+}
+
 /// The few CUDA driver calls a client makes to export an allocation, loaded
 /// from `libcuda.so.1`, so the import path is tested against real exports.
 struct Cuda {
@@ -160,6 +324,8 @@ struct Cuda {
     map: unsafe extern "C" fn(u64, usize, usize, u64, u64) -> c_int,
     set_access: unsafe extern "C" fn(u64, usize, *const AccessDesc, usize) -> c_int,
     copy_d2h: unsafe extern "C" fn(*mut c_void, u64, usize) -> c_int,
+    copy_h2d: unsafe extern "C" fn(u64, *const c_void, usize) -> c_int,
+    mem_info: unsafe extern "C" fn(*mut usize, *mut usize) -> c_int,
     unmap: unsafe extern "C" fn(u64, usize) -> c_int,
     address_free: unsafe extern "C" fn(u64, usize) -> c_int,
     release: unsafe extern "C" fn(u64) -> c_int,
@@ -216,6 +382,8 @@ impl Cuda {
             map: load!(c"cuMemMap"),
             set_access: load!(c"cuMemSetAccess"),
             copy_d2h: load!(c"cuMemcpyDtoH_v2"),
+            copy_h2d: load!(c"cuMemcpyHtoD_v2"),
+            mem_info: load!(c"cuMemGetInfo_v2"),
             unmap: load!(c"cuMemUnmap"),
             address_free: load!(c"cuMemAddressFree"),
             release: load!(c"cuMemRelease"),
@@ -234,6 +402,15 @@ impl Cuda {
             (self.retain)(&mut context, device)
         });
         check("cuCtxSetCurrent", unsafe { (self.set_current)(context) });
+    }
+
+    fn free_memory(&self, ordinal: i32) -> u64 {
+        self.bind(ordinal);
+        let (mut free, mut total) = (0, 0);
+        check("cuMemGetInfo", unsafe {
+            (self.mem_info)(&mut free, &mut total)
+        });
+        free as u64
     }
 
     fn granule(&self, ordinal: i32) -> u64 {
@@ -300,6 +477,24 @@ impl Allocation<'_> {
 
     /// Map the allocation and copy `out.len()` bytes at `offset` to the host.
     pub(crate) fn read(&self, offset: u64, out: &mut [u8]) {
+        self.mapped(|pointer| {
+            check("cuMemcpyDtoH", unsafe {
+                (self.cuda.copy_d2h)(out.as_mut_ptr().cast(), pointer + offset, out.len())
+            });
+        });
+    }
+
+    /// Map the allocation and copy `bytes` to `offset` from the host.
+    pub(crate) fn write(&self, offset: u64, bytes: &[u8]) {
+        self.mapped(|pointer| {
+            check("cuMemcpyHtoD", unsafe {
+                (self.cuda.copy_h2d)(pointer + offset, bytes.as_ptr().cast(), bytes.len())
+            });
+        });
+    }
+
+    /// Run `f` with the allocation mapped read-write on its GPU.
+    fn mapped(&self, f: impl FnOnce(u64)) {
         let cuda = self.cuda;
         cuda.bind(self.ordinal);
         let size = self.size as usize;
@@ -318,9 +513,7 @@ impl Allocation<'_> {
         check("cuMemSetAccess", unsafe {
             (cuda.set_access)(pointer, size, &access, 1)
         });
-        check("cuMemcpyDtoH", unsafe {
-            (cuda.copy_d2h)(out.as_mut_ptr().cast(), pointer + offset, out.len())
-        });
+        f(pointer);
         check("cuMemUnmap", unsafe { (cuda.unmap)(pointer, size) });
         check("cuMemAddressFree", unsafe {
             (cuda.address_free)(pointer, size)

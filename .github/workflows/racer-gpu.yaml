@@ -4,9 +4,10 @@
 name: racer gpu
 
 # Runs `make racer-gpu-test` on a GPU runner: device discovery, allocation
-# import, events/fences/callbacks, the dataplane GPU helper's import, release
-# and leak accounting, and the Python client and vLLM loader on real GPU memory
-# with torch.
+# import, descriptor and leak accounting, events/fences/callbacks,
+# device-to-device and peer copies between imports, the dataplane GPU helper's
+# copies over the client socket, and the Python client and vLLM loader on real
+# GPU memory with torch.
 # Hosted runners have no GPU, so this runs only when the repository variable
 # RACER_GPU_RUNNER holds the runner labels as a JSON array, for example
 # ["self-hosted", "linux", "gpu"]. Without it the job is skipped instead of

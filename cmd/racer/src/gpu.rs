@@ -1,19 +1,39 @@
 //! GPU helper: a coordinator thread and one executor thread per GPU.
 //!
 //! The coordinator (`racer-gpu`) loads the CUDA driver, discovers GPUs and
-//! imports client allocations; each GPU's executor (`racer-gpu-N`) adopts and
-//! releases those imports and answers on a one-shot channel. I/O threads never
-//! block on CUDA.
+//! imports client allocations. Each GPU's executor (`racer-gpu-N`) owns the
+//! imports handed to it, runs device-to-device copies on its streams, and
+//! answers on one-shot channels. I/O threads never block on CUDA.
 //!
-//! Each executor accepts a bounded number of new imports: at most
+//! A copy imports its source and destination allocations, each on the GPU
+//! that owns it, and runs on the destination GPU's executor. When the two
+//! are on different GPUs the coordinator first checks that the destination
+//! GPU can read the source GPU's memory and grants it read access to the
+//! source mapping. If it cannot, the copy fails before any device work.
+//!
+//! An executor keeps up to [`STREAMS`] copies in flight, each on its own
+//! stream (a lane), and learns that a copy completed by polling the fence
+//! recorded after it. Fence events come from a per-GPU
+//! [`racer_gpu::EventPool`]. With nothing in flight it sleeps on its
+//! crossbeam channel; with fences pending it naps between polls, from
+//! [`POLL_MIN`] doubling to [`POLL_MAX`], and a completed copy's host
+//! callback wakes it at once.
+//!
+//! Each executor accepts a bounded number of new imports and copies: at most
 //! `queue_depth` messages ([`QUEUE_DEPTH`] by default) may wait for one GPU
-//! before an import is refused with [`Error::Overloaded`]. A release is
-//! always accepted and waits behind messages already queued, so it is handled
-//! after its import is adopted.
+//! before more are refused with [`Error::Overloaded`], and at most
+//! `max_copies` copies ([`MAX_OPEN`] by default) may be open in the process.
+//! A release is always accepted and waits behind messages already queued,
+//! so it is handled after its import is adopted or its copy queued.
 //!
-//! `racer_gpu` leaks and counts anything whose release fails, so memory a GPU
-//! may still write is never freed. When the helper is dropped, the executors
-//! finish and answer every queued message before they exit.
+//! A copy's imports stay mapped until the copy completes: the stream holds
+//! them while the copy is queued and hands them to the fence, which keeps
+//! them until the copy completes. A release that arrives while a copy runs,
+//! for example after the client disconnected, waits for it; one that
+//! arrives before the copy started cancels it. `racer_gpu` leaks and counts
+//! anything whose release fails, so memory a GPU may still read or write is
+//! never unmapped. When the helper is dropped, the executors finish and
+//! answer every queued message before they exit.
 
 use crate::config::GpuMode;
 use crate::error::Error;
@@ -22,15 +42,33 @@ use crossbeam_channel::{Receiver, Sender};
 use futures::channel::oneshot;
 use racer_gpu::DeviceInfo;
 use std::collections::HashMap;
+use std::collections::HashSet;
+use std::collections::VecDeque;
 use std::ops::Range;
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::task::Poll;
+use std::time::Duration;
 
-/// New imports each GPU executor accepts before the coordinator gets
-/// [`Error::Overloaded`].
+/// Copies open at once in the process by default, from submission until
+/// their imports are released. More get [`Error::Overloaded`].
+pub const MAX_OPEN: usize = 256;
+
+/// Streams each GPU executor keeps copies in flight on.
+const STREAMS: usize = 4;
+
+/// New imports and copies each GPU executor accepts before the coordinator
+/// gets [`Error::Overloaded`].
 pub const QUEUE_DEPTH: usize = 128;
+
+/// Idle CUDA events each GPU keeps for fences.
+const IDLE_EVENTS: usize = 2 * STREAMS + 4;
+
+/// Shortest and longest nap between fence polls while copies are in flight.
+const POLL_MIN: Duration = Duration::from_micros(20);
+const POLL_MAX: Duration = Duration::from_micros(100);
 
 /// Builds the GPU backend on the coordinator thread.
 pub type Loader = Box<dyn FnOnce() -> racer_gpu::Result<racer_gpu::Gpu> + Send>;
@@ -45,17 +83,53 @@ pub struct GpuCounters {
 /// Startup options for [`GpuHelper`].
 #[derive(Clone, Copy, Debug)]
 pub struct GpuOptions {
-    /// New imports each GPU executor accepts before [`Error::Overloaded`].
-    /// See [`QUEUE_DEPTH`].
+    /// New imports and copies each GPU executor accepts before
+    /// [`Error::Overloaded`]. See [`QUEUE_DEPTH`].
     pub queue_depth: usize,
+
+    /// Copies open at once before [`Error::Overloaded`]. See [`MAX_OPEN`].
+    pub max_copies: usize,
 }
 
 impl Default for GpuOptions {
     fn default() -> Self {
         Self {
             queue_depth: QUEUE_DEPTH,
+            max_copies: MAX_OPEN,
         }
     }
+}
+
+/// One side of a GPU copy: a client allocation and where the copy starts.
+pub struct CopySide {
+    /// The allocation, exported as a POSIX descriptor.
+    pub fd: OwnedFd,
+
+    /// The size the client passed to `cuMemCreate`.
+    pub allocation_size: u64,
+
+    /// Where the copy reads or writes in the allocation.
+    pub offset: u64,
+}
+
+/// How a GPU copy ended.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CopyOutcome {
+    /// The copy completed: the fence after it on the destination GPU's
+    /// stream completed.
+    Done,
+
+    /// No device work was submitted, so the destination is unchanged. The
+    /// error says why: [`Error::InvalidRequest`] for a bad descriptor or
+    /// size, [`Error::NotImplemented`] when an allocation is on a GPU the
+    /// helper does not use or the destination GPU cannot read the source
+    /// GPU, [`Error::Overloaded`] when too much is queued, and
+    /// [`Error::Canceled`] when the copy was released before it started.
+    Untouched(Error),
+
+    /// The copy was submitted and then failed, so the destination window
+    /// holds unknown bytes.
+    Unknown,
 }
 
 /// Per-GPU state shared with I/O threads.
@@ -74,6 +148,13 @@ enum Job {
         gpu_uuid: Option<[u8; 16]>,
         reply: oneshot::Sender<Result<i32>>,
     },
+    Copy {
+        id: u64,
+        source: CopySide,
+        destination: CopySide,
+        length: u64,
+        reply: oneshot::Sender<CopyOutcome>,
+    },
     Release {
         id: u64,
         reply: Option<oneshot::Sender<Result<()>>>,
@@ -82,11 +163,25 @@ enum Job {
     Run(Box<dyn FnOnce() + Send>),
 }
 
+/// A copy for its destination GPU's executor.
+struct CopyTask {
+    id: u64,
+    source_offset: u64,
+    destination_offset: u64,
+    length: u64,
+    reply: oneshot::Sender<CopyOutcome>,
+}
+
 /// A message to a GPU executor.
 enum Task {
     Adopt {
         id: u64,
         import: Arc<racer_gpu::ImportedAllocation>,
+    },
+    Copy {
+        source: Arc<racer_gpu::ImportedAllocation>,
+        destination: Arc<racer_gpu::ImportedAllocation>,
+        task: CopyTask,
     },
     Release {
         id: u64,
@@ -95,8 +190,8 @@ enum Task {
 }
 
 /// A GPU executor's inbox, built from crossbeam channels. Control messages
-/// are unbounded so a release is never refused, but a new import is refused
-/// once `depth` messages are already queued.
+/// are unbounded so a release is never refused, but a new import or copy is
+/// refused once `depth` messages are already queued.
 struct Queue {
     control: Sender<Task>,
     control_rx: Receiver<Task>,
@@ -120,8 +215,8 @@ impl Queue {
         }
     }
 
-    /// Wake the executor to check its queue. A pending wake already makes the
-    /// executor run, so this never blocks.
+    /// Wake the executor to check its queue and fences. Called on CUDA's
+    /// completion thread, so it never blocks.
     fn wake(&self) {
         let _ = self.wake.try_send(());
     }
@@ -130,19 +225,36 @@ impl Queue {
         self.closed.load(Ordering::Acquire)
     }
 
-    /// Queue a control message. A new import gets [`Error::Overloaded`] when
-    /// `depth` messages are already queued; a release is always accepted.
-    /// Both get [`Error::Unavailable`] once closed.
-    fn control(&self, task: Task) -> Result<()> {
+    /// Whether the executor takes a message now: [`Error::Unavailable`] once
+    /// closed, and [`Error::Overloaded`] for new `work` (an import or a copy)
+    /// when `depth` messages are already queued.
+    fn admit(&self, work: bool) -> Result<()> {
         if self.is_closed() {
             return Err(Error::Unavailable);
         }
-        if matches!(&task, Task::Adopt { .. }) && self.queued() >= self.depth {
+        if work && self.queued() >= self.depth {
             return Err(Error::Overloaded);
         }
-        self.control.send(task).map_err(|_| Error::Unavailable)?;
+        Ok(())
+    }
+
+    /// Queue a message without checking [`Self::admit`]. Hands it back if
+    /// the executor is gone.
+    fn push(&self, task: Task) -> std::result::Result<(), Task> {
+        self.control
+            .send(task)
+            .map_err(|error| error.into_inner())?;
         self.wake();
         Ok(())
+    }
+
+    /// Queue a control message. A new import or copy gets
+    /// [`Error::Overloaded`] when `depth` messages are already queued; a
+    /// release is always accepted. Both get [`Error::Unavailable`] once
+    /// closed.
+    fn control(&self, task: Task) -> Result<()> {
+        self.admit(!matches!(&task, Task::Release { .. }))?;
+        self.push(task).map_err(|_| Error::Unavailable)
     }
 
     /// Messages queued for this executor now.
@@ -153,7 +265,7 @@ impl Queue {
     /// Take queued messages. With nothing queued, wait for one: up to `wait`,
     /// or until one arrives or the queue closes when `wait` is `None`. Also
     /// returns whether the queue is closed.
-    fn take(&self, wait: Option<std::time::Duration>) -> (Vec<Task>, bool) {
+    fn take(&self, wait: Option<Duration>) -> (Vec<Task>, bool) {
         let mut select = crossbeam_channel::Select::new();
         let control = select.recv(&self.control_rx);
         let wake = select.recv(&self.wake_rx);
@@ -199,6 +311,9 @@ pub struct GpuHelper {
     shared: Arc<Vec<DeviceShared>>,
     counters: Arc<GpuCounters>,
     owners: Arc<Mutex<HashMap<u64, i32>>>,
+    copies: Arc<AtomicUsize>,
+    max_copies: usize,
+    streams: Arc<AtomicUsize>,
 }
 
 impl GpuHelper {
@@ -249,11 +364,15 @@ impl GpuHelper {
         let leaked = Arc::new(AtomicU64::new(0));
         let counters = Arc::new(GpuCounters::default());
         let owners = Arc::new(Mutex::new(HashMap::new()));
+        let copies = Arc::new(AtomicUsize::new(0));
+        let streams = Arc::new(AtomicUsize::new(0));
         let state = HelperState {
             leaked: leaked.clone(),
             counters: counters.clone(),
             queue_depth: options.queue_depth.max(1),
             owners: owners.clone(),
+            copies: copies.clone(),
+            streams: streams.clone(),
         };
         std::thread::Builder::new()
             .name("racer-gpu".into())
@@ -284,9 +403,11 @@ impl GpuHelper {
             })
             .collect::<Vec<_>>();
         eprintln!(
-            "racer: stage=gpu state=enabled usable={} queue_depth={}",
+            "racer: stage=gpu state=enabled usable={} streams={} queue_depth={} max_copies={}",
             devices.len(),
+            STREAMS,
             options.queue_depth.max(1),
+            options.max_copies,
         );
         Ok(Some(Arc::new(Self {
             jobs,
@@ -296,6 +417,9 @@ impl GpuHelper {
             shared: Arc::new(shared),
             counters,
             owners,
+            copies,
+            max_copies: options.max_copies,
+            streams,
         })))
     }
 
@@ -324,9 +448,20 @@ impl GpuHelper {
         self.leaked.load(Ordering::Relaxed)
     }
 
-    /// Imported allocations the helper currently holds.
+    /// Requests whose imports the helper's executors currently hold: plain
+    /// imports and copies.
     pub fn open_requests(&self) -> usize {
         self.owners.lock().map_or(0, |owners| owners.len())
+    }
+
+    /// Copies submitted and not yet released.
+    pub fn open_copies(&self) -> usize {
+        self.copies.load(Ordering::Acquire)
+    }
+
+    /// Streams the executors hold now.
+    pub fn executor_streams(&self) -> usize {
+        self.streams.load(Ordering::Relaxed)
     }
 
     /// Import a client allocation on the GPU that owns it. Returns the new
@@ -351,6 +486,49 @@ impl GpuHelper {
         Ok((id, answer))
     }
 
+    /// Copy `length` bytes from `source` to `destination`, both client
+    /// allocations on GPUs this helper uses. Fails at once, before any
+    /// device work, with [`Error::InvalidRequest`] when a side's
+    /// `offset + length` is outside its allocation or `length` is zero, and
+    /// with [`Error::Overloaded`] when `max_copies` copies are open. The
+    /// returned [`GpuCopy`] resolves to the outcome.
+    pub fn copy(
+        self: &Arc<Self>,
+        source: CopySide,
+        destination: CopySide,
+        length: u64,
+    ) -> Result<GpuCopy> {
+        for side in [&source, &destination] {
+            side.offset
+                .checked_add(length)
+                .filter(|&end| length != 0 && end <= side.allocation_size)
+                .ok_or(Error::InvalidRequest)?;
+        }
+        if self.copies.fetch_add(1, Ordering::AcqRel) >= self.max_copies {
+            self.copies.fetch_sub(1, Ordering::AcqRel);
+            return Err(Error::Overloaded);
+        }
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let (reply, answer) = oneshot::channel();
+        if let Err(error) = self.send(Job::Copy {
+            id,
+            source,
+            destination,
+            length,
+            reply,
+        }) {
+            self.copies.fetch_sub(1, Ordering::AcqRel);
+            return Err(error);
+        }
+        Ok(GpuCopy {
+            helper: self.clone(),
+            id,
+            answer,
+            settled: false,
+            canceled: false,
+        })
+    }
+
     fn send(&self, job: Job) -> Result<()> {
         self.jobs.send(job).map_err(|_| Error::Unavailable)
     }
@@ -360,7 +538,9 @@ impl GpuHelper {
     }
 
     /// Release request `id`: on its executor, behind its work, or through the
-    /// coordinator when its import has not answered yet.
+    /// coordinator when its import or copy has not been handed over yet. A
+    /// copy that has not started is canceled; a running one is released
+    /// once it completes, and `reply` answers then.
     pub fn release(&self, id: u64, reply: Option<oneshot::Sender<Result<()>>>) -> Result<()> {
         let owner = self
             .owners
@@ -392,18 +572,71 @@ impl GpuHelper {
     }
 }
 
+/// A submitted copy. Awaiting it gives the [`CopyOutcome`]. Dropping it
+/// before then cancels the copy: one not yet on the GPU never runs, and one
+/// already on the GPU keeps its imports mapped until it completes.
+pub struct GpuCopy {
+    helper: Arc<GpuHelper>,
+    id: u64,
+    answer: oneshot::Receiver<CopyOutcome>,
+    settled: bool,
+    canceled: bool,
+}
+
+impl GpuCopy {
+    /// The helper's id for this copy.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Ask the helper to drop the copy if it has not started on the GPU.
+    /// The outcome still arrives: `Untouched(Canceled)` when the copy was
+    /// dropped, otherwise how it ended.
+    pub fn cancel(&mut self) {
+        if !self.canceled && !self.settled {
+            self.canceled = true;
+            let _ = self.helper.release(self.id, None);
+        }
+    }
+}
+
+impl std::future::Future for GpuCopy {
+    type Output = CopyOutcome;
+
+    fn poll(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<CopyOutcome> {
+        let this = self.get_mut();
+        match std::pin::Pin::new(&mut this.answer).poll(cx) {
+            Poll::Ready(outcome) => {
+                this.settled = true;
+                // A lost answer cannot prove the copy never ran.
+                Poll::Ready(outcome.unwrap_or(CopyOutcome::Unknown))
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl Drop for GpuCopy {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
 /// Shared handles the GPU threads start with.
 struct HelperState {
     leaked: Arc<AtomicU64>,
     counters: Arc<GpuCounters>,
     queue_depth: usize,
     owners: Arc<Mutex<HashMap<u64, i32>>>,
+    copies: Arc<AtomicUsize>,
+    streams: Arc<AtomicUsize>,
 }
 
 /// One GPU, shared by the coordinator and its executor.
 struct Device {
     ordinal: i32,
     context: racer_gpu::Context,
+    events: racer_gpu::EventPool,
     queue: Arc<Queue>,
 }
 
@@ -435,6 +668,9 @@ struct Coordinator {
     engine: Arc<Engine>,
     uuids: Vec<[u8; 16]>,
     executors: Vec<std::thread::JoinHandle<()>>,
+    /// `(source, destination)` GPU pairs already logged as unable to copy,
+    /// so a client that keeps asking does not flood the log.
+    unreachable: HashSet<(i32, i32)>,
 }
 
 type Started = racer_gpu::Result<(Vec<DeviceInfo>, Vec<Arc<Queue>>)>;
@@ -453,6 +689,7 @@ fn coordinator_main(
                 .map(|context| {
                     Arc::new(Device {
                         ordinal: context.ordinal(),
+                        events: context.event_pool(IDLE_EVENTS),
                         context,
                         queue: Arc::new(Queue::new(state.queue_depth)),
                     })
@@ -474,6 +711,7 @@ fn coordinator_main(
                 engine,
                 uuids,
                 executors,
+                unreachable: HashSet::new(),
             }
         }
         Err(error) => {
@@ -502,6 +740,8 @@ fn spawn_executor(
     let executor = Executor {
         engine: engine.clone(),
         device: device.clone(),
+        lanes: (0..STREAMS).map(|_| Lane::default()).collect(),
+        waiting: VecDeque::new(),
         requests: HashMap::new(),
     };
     let spawned = std::thread::Builder::new()
@@ -578,6 +818,23 @@ impl Coordinator {
                 self.engine.note_leaks();
                 let _ = reply.send(result);
             }
+            Job::Copy {
+                id,
+                source,
+                destination,
+                length,
+                reply,
+            } => {
+                let task = CopyTask {
+                    id,
+                    source_offset: source.offset,
+                    destination_offset: destination.offset,
+                    length,
+                    reply,
+                };
+                self.copy(task, source, destination);
+                self.engine.note_leaks();
+            }
             Job::Release { id, reply } => {
                 let owner = self
                     .engine
@@ -597,7 +854,7 @@ impl Coordinator {
                             );
                         }
                     }
-                    // The import failed: there is nothing to release.
+                    // The import or copy failed: there is nothing to release.
                     None => {
                         if let Some(reply) = reply {
                             let _ = reply.send(Ok(()));
@@ -610,16 +867,15 @@ impl Coordinator {
         }
     }
 
-    /// Import the allocation on the GPU that owns it and hand it to that
-    /// GPU's executor.
-    fn import(
-        &mut self,
-        id: u64,
+    /// Import `fd` on the GPU that owns it, trying the GPU named by
+    /// `gpu_uuid` first. Returns the GPU's index and the import.
+    fn find(
+        &self,
         fd: OwnedFd,
         size: u64,
         window: Range<u64>,
         gpu_uuid: Option<[u8; 16]>,
-    ) -> Result<i32> {
+    ) -> Result<(usize, racer_gpu::ImportedAllocation)> {
         let devices = &self.engine.devices;
         let mut order: Vec<usize> = (0..devices.len()).collect();
         if let Some(uuid) = gpu_uuid {
@@ -646,29 +902,7 @@ impl Coordinator {
                             racer_gpu::display_id(&self.uuids[index])
                         );
                     }
-                    let mut owners = self
-                        .engine
-                        .state
-                        .owners
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    owners.insert(id, device.ordinal);
-                    let adopted = device.queue.control(Task::Adopt {
-                        id,
-                        import: Arc::new(import),
-                    });
-                    if let Err(error) = adopted {
-                        owners.remove(&id);
-                        if error == Error::Overloaded {
-                            self.engine
-                                .state
-                                .counters
-                                .queue_full
-                                .fetch_add(1, Ordering::Relaxed);
-                        }
-                        return Err(error);
-                    }
-                    return Ok(device.ordinal);
+                    return Ok((index, import));
                 }
                 Err(racer_gpu::Error::WrongDevice) => continue,
                 Err(error) => {
@@ -679,53 +913,285 @@ impl Coordinator {
         }
         Err(import_error(last))
     }
+
+    /// Import the allocation on the GPU that owns it and hand it to that
+    /// GPU's executor.
+    fn import(
+        &mut self,
+        id: u64,
+        fd: OwnedFd,
+        size: u64,
+        window: Range<u64>,
+        gpu_uuid: Option<[u8; 16]>,
+    ) -> Result<i32> {
+        let (index, import) = self.find(fd, size, window, gpu_uuid)?;
+        let device = &self.engine.devices[index];
+        let mut owners = self
+            .engine
+            .state
+            .owners
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        owners.insert(id, device.ordinal);
+        let adopted = device.queue.control(Task::Adopt {
+            id,
+            import: Arc::new(import),
+        });
+        if let Err(error) = adopted {
+            owners.remove(&id);
+            if error == Error::Overloaded {
+                self.engine
+                    .state
+                    .counters
+                    .queue_full
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            return Err(error);
+        }
+        Ok(device.ordinal)
+    }
+
+    /// Import both sides of a copy and hand it to the destination GPU's
+    /// executor. Every failure here is answered before any device work.
+    fn copy(&mut self, task: CopyTask, source: CopySide, destination: CopySide) {
+        let (index, source, destination) = match self.prepare(&task, source, destination) {
+            Ok(prepared) => prepared,
+            Err(error) => return self.refuse(task, error),
+        };
+        let device = self.engine.devices[index].clone();
+        let mut owners = self
+            .engine
+            .state
+            .owners
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Err(error) = device.queue.admit(true) {
+            drop(owners);
+            if error == Error::Overloaded {
+                self.engine
+                    .state
+                    .counters
+                    .queue_full
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            drop((source, destination));
+            return self.refuse(task, error);
+        }
+        // Registered under the lock, so a release that finds the owner is
+        // queued behind the copy.
+        let id = task.id;
+        owners.insert(id, device.ordinal);
+        let pushed = device.queue.push(Task::Copy {
+            source: Arc::new(source),
+            destination: Arc::new(destination),
+            task,
+        });
+        if let Err(Task::Copy { task, .. }) = pushed {
+            owners.remove(&id);
+            drop(owners);
+            self.refuse(task, Error::Unavailable);
+        }
+    }
+
+    /// Import both sides and, when they are on different GPUs, let the
+    /// destination GPU read the source. Returns the destination GPU's index
+    /// and both imports.
+    fn prepare(
+        &mut self,
+        task: &CopyTask,
+        source: CopySide,
+        destination: CopySide,
+    ) -> Result<(
+        usize,
+        racer_gpu::ImportedAllocation,
+        racer_gpu::ImportedAllocation,
+    )> {
+        let window = |offset: u64| offset..offset.saturating_add(task.length);
+        let (owner, source) = self.find(
+            source.fd,
+            source.allocation_size,
+            window(task.source_offset),
+            None,
+        )?;
+        let (reader, destination) = self.find(
+            destination.fd,
+            destination.allocation_size,
+            window(task.destination_offset),
+            None,
+        )?;
+        if owner != reader {
+            let devices = &self.engine.devices;
+            let (from, to) = (&devices[owner], &devices[reader]);
+            // Access is granted on the source mapping, which the whole
+            // process shares, before the copy is queued on the reader.
+            let refused = match to.context.can_access_peer(&from.context) {
+                Ok(true) => source
+                    .grant_read(&to.context)
+                    .err()
+                    .map(|error| format!("grant-failed error={error}")),
+                Ok(false) => Some("no-peer-access".into()),
+                Err(error) => Some(format!("peer-query-failed error={error}")),
+            };
+            if let Some(reason) = refused {
+                if self.unreachable.insert((from.ordinal, to.ordinal)) {
+                    eprintln!(
+                        "racer: stage=gpu state=copy-refused source={} destination={} reason={reason}",
+                        from.ordinal, to.ordinal
+                    );
+                }
+                return Err(Error::NotImplemented);
+            }
+        }
+        Ok((reader, source, destination))
+    }
+
+    /// Answer a copy that never reached an executor.
+    fn refuse(&self, task: CopyTask, error: Error) {
+        self.engine.state.copies.fetch_sub(1, Ordering::AcqRel);
+        let _ = task.reply.send(CopyOutcome::Untouched(error));
+    }
 }
 
-/// A request imported on this executor's GPU.
+/// What a request holds on this executor's GPU.
+enum Held {
+    Import {
+        _import: Arc<racer_gpu::ImportedAllocation>,
+    },
+    Copy {
+        source: Arc<racer_gpu::ImportedAllocation>,
+        destination: Arc<racer_gpu::ImportedAllocation>,
+    },
+}
+
+/// A request handed to this executor.
 struct Owned {
-    import: Arc<racer_gpu::ImportedAllocation>,
+    held: Held,
+    /// A copy of this request is queued on a lane.
+    busy: bool,
+    /// A release that waits for the running copy.
+    release: Option<Option<oneshot::Sender<Result<()>>>>,
 }
 
-/// Runs one GPU's control messages: adopts imports and releases them when
-/// asked.
+/// One stream of an executor and the copy running on it.
+#[derive(Default)]
+struct Lane {
+    stream: Option<racer_gpu::Stream>,
+    running: Option<Running>,
+}
+
+/// A copy whose device work is queued on a lane. The fence holds its
+/// imports until the work completes.
+struct Running {
+    task: CopyTask,
+    fence: racer_gpu::Fence,
+}
+
+/// Runs one GPU's control messages and copies: up to [`STREAMS`] copies at
+/// once, each on its own stream, completed by polling fences.
 struct Executor {
     engine: Arc<Engine>,
     device: Arc<Device>,
+    lanes: Vec<Lane>,
+    waiting: VecDeque<CopyTask>,
     requests: HashMap<u64, Owned>,
 }
 
 impl Executor {
     fn run(mut self) {
         let _thread = self.engine.gpu.enter_thread();
+        let mut nap = POLL_MIN;
         loop {
-            let (tasks, closed) = self.device.queue.take(None);
+            let running = self.running();
+            let wait = (running || !self.waiting.is_empty()).then_some(nap);
+            let (tasks, closed) = self.device.queue.take(wait);
+            let arrived = !tasks.is_empty();
             for task in tasks {
                 self.accept(task);
             }
-            if closed {
+            let completed = self.poll();
+            self.dispatch();
+            if closed && !self.running() && self.waiting.is_empty() {
                 break;
             }
+            nap = if arrived || completed {
+                POLL_MIN
+            } else {
+                (nap * 2).min(POLL_MAX)
+            };
         }
         self.shutdown();
+    }
+
+    fn running(&self) -> bool {
+        self.lanes.iter().any(|lane| lane.running.is_some())
     }
 
     fn accept(&mut self, task: Task) {
         match task {
             Task::Adopt { id, import } => {
-                self.requests.insert(id, Owned { import });
+                self.requests.insert(
+                    id,
+                    Owned {
+                        held: Held::Import { _import: import },
+                        busy: false,
+                        release: None,
+                    },
+                );
             }
-            Task::Release { id, reply } => self.release(id, reply),
+            Task::Copy {
+                source,
+                destination,
+                task,
+            } => {
+                self.requests.insert(
+                    task.id,
+                    Owned {
+                        held: Held::Copy {
+                            source,
+                            destination,
+                        },
+                        busy: false,
+                        release: None,
+                    },
+                );
+                self.waiting.push_back(task);
+            }
+            Task::Release { id, reply } => {
+                // A copy that has not started is canceled: nothing was
+                // submitted, so its imports go at once.
+                if let Some(position) = self.waiting.iter().position(|task| task.id == id) {
+                    let task = self.waiting.remove(position).expect("present");
+                    if let Some(owned) = self.requests.get_mut(&id) {
+                        owned.release = Some(reply);
+                    }
+                    self.finish(task, CopyOutcome::Untouched(Error::Canceled));
+                    return;
+                }
+                match self.requests.get_mut(&id) {
+                    Some(owned) if owned.busy => owned.release = Some(reply),
+                    Some(_) => self.release(id, reply),
+                    None => {
+                        if let Some(reply) = reply {
+                            let _ = reply.send(Ok(()));
+                        }
+                    }
+                }
+            }
         }
     }
 
-    /// Drop request `id`'s import and answer `reply`.
+    /// Drop request `id`'s imports and answer `reply`. Imports a fence or
+    /// stream still holds stay mapped until that work completes.
     fn release(&mut self, id: u64, reply: Option<oneshot::Sender<Result<()>>>) {
         if let Ok(mut owners) = self.engine.state.owners.lock() {
             owners.remove(&id);
         }
         let before = self.engine.gpu.leaked();
-        if let Some(Owned { import }) = self.requests.remove(&id) {
-            drop(import);
+        if let Some(owned) = self.requests.remove(&id) {
+            if matches!(owned.held, Held::Copy { .. }) {
+                self.engine.state.copies.fetch_sub(1, Ordering::AcqRel);
+            }
+            drop(owned);
         }
         self.engine.note_leaks();
         let result = if self.engine.gpu.leaked() == before {
@@ -738,11 +1204,166 @@ impl Executor {
         }
     }
 
-    /// Release everything once the queue closed and every message answered.
+    /// Release a copy's imports, then answer it and any release that waited
+    /// for it. The imports go first, so a caller that sees the outcome finds
+    /// them released.
+    fn finish(&mut self, task: CopyTask, outcome: CopyOutcome) {
+        let CopyTask { id, reply, .. } = task;
+        let waiter = self
+            .requests
+            .get_mut(&id)
+            .and_then(|owned| owned.release.take())
+            .flatten();
+        self.release(id, waiter);
+        let _ = reply.send(outcome);
+    }
+
+    /// Finish every running copy whose fence completed or failed.
+    fn poll(&mut self) -> bool {
+        let mut completed = false;
+        for index in 0..self.lanes.len() {
+            let Some(running) = self.lanes[index].running.as_ref() else {
+                continue;
+            };
+            match running.fence.poll() {
+                Ok(false) => {}
+                Ok(true) => {
+                    completed = true;
+                    let Running { task, fence } =
+                        self.lanes[index].running.take().expect("running");
+                    drop(fence);
+                    self.finish(task, CopyOutcome::Done);
+                }
+                Err(error) => {
+                    completed = true;
+                    let Running { task, fence } =
+                        self.lanes[index].running.take().expect("running");
+                    eprintln!(
+                        "racer: stage=gpu ordinal={} request={} state=copy-failed reason={error}",
+                        self.device.ordinal, task.id
+                    );
+                    self.fail(index, task, Some(fence));
+                }
+            }
+        }
+        completed
+    }
+
+    /// Fail a copy after some of its work may have been queued on lane
+    /// `index`. The stream is synchronized first so nothing queued still
+    /// uses the imports. If that fails, the stream and the imports it holds
+    /// are leaked; a fence that cannot be synchronized leaks its holds too.
+    fn fail(&mut self, index: usize, task: CopyTask, fence: Option<racer_gpu::Fence>) {
+        let lane = &mut self.lanes[index];
+        let drained = lane
+            .stream
+            .as_ref()
+            .is_none_or(|stream| stream.synchronize().is_ok());
+        if !drained && let Some(stream) = lane.stream.take() {
+            self.engine.state.streams.fetch_sub(1, Ordering::Relaxed);
+            stream.leak();
+        }
+        drop(fence);
+        self.engine.note_leaks();
+        self.finish(task, CopyOutcome::Unknown);
+    }
+
+    /// Start waiting copies on idle lanes, in arrival order.
+    fn dispatch(&mut self) {
+        while !self.waiting.is_empty() {
+            let Some(index) = self.lanes.iter().position(|lane| lane.running.is_none()) else {
+                return;
+            };
+            let task = self.waiting.pop_front().expect("waiting");
+            self.begin(index, task);
+        }
+    }
+
+    /// Queue `task` on lane `index`.
+    fn begin(&mut self, index: usize, task: CopyTask) {
+        let Some(owned) = self.requests.get_mut(&task.id) else {
+            return self.finish(task, CopyOutcome::Untouched(Error::Internal));
+        };
+        let Held::Copy {
+            source,
+            destination,
+        } = &owned.held
+        else {
+            return self.finish(task, CopyOutcome::Untouched(Error::Internal));
+        };
+        let (source, destination) = (source.clone(), destination.clone());
+        if self.lanes[index].stream.is_none() {
+            match self.device.context.stream() {
+                Ok(stream) => {
+                    self.engine.state.streams.fetch_add(1, Ordering::Relaxed);
+                    self.lanes[index].stream = Some(stream);
+                }
+                Err(error) => {
+                    eprintln!(
+                        "racer: stage=gpu ordinal={} state=stream-failed reason={error}",
+                        self.device.ordinal
+                    );
+                    return self.finish(task, CopyOutcome::Untouched(Error::Unavailable));
+                }
+            }
+        }
+        if let Some(owned) = self.requests.get_mut(&task.id) {
+            owned.busy = true;
+        }
+        match self.queue_copy(index, &task, &source, &destination) {
+            Ok(fence) => self.lanes[index].running = Some(Running { task, fence }),
+            Err(error) => {
+                eprintln!(
+                    "racer: stage=gpu ordinal={} request={} state=copy-failed reason={error}",
+                    self.device.ordinal, task.id
+                );
+                self.fail(index, task, None);
+            }
+        }
+    }
+
+    /// Queue the copy on lane `index`'s stream and fence it.
+    fn queue_copy(
+        &self,
+        index: usize,
+        task: &CopyTask,
+        source: &racer_gpu::ImportedAllocation,
+        destination: &racer_gpu::ImportedAllocation,
+    ) -> racer_gpu::Result<racer_gpu::Fence> {
+        let stream = self.lanes[index]
+            .stream
+            .as_ref()
+            .ok_or(racer_gpu::Error::InvalidRequest)?;
+        stream.copy(
+            destination,
+            task.destination_offset,
+            source,
+            task.source_offset,
+            task.length,
+        )?;
+        self.fence(stream)
+    }
+
+    /// Fence the work queued so far on `stream`, and ask CUDA to wake this
+    /// executor when it completes.
+    fn fence(&self, stream: &racer_gpu::Stream) -> racer_gpu::Result<racer_gpu::Fence> {
+        let fence = stream.fence_in(&self.device.events)?;
+        let queue = self.device.queue.clone();
+        let _ = stream.on_complete(Box::new(move || queue.wake()));
+        Ok(fence)
+    }
+
+    /// Release everything once the queue closed and every copy answered.
     fn shutdown(&mut self) {
         let ids: Vec<u64> = self.requests.keys().copied().collect();
         for id in ids {
             self.release(id, None);
+        }
+        let streams = &self.engine.state.streams;
+        for lane in self.lanes.drain(..) {
+            if lane.stream.is_some() {
+                streams.fetch_sub(1, Ordering::Relaxed);
+            }
         }
         self.engine.note_leaks();
     }
@@ -752,6 +1373,7 @@ impl Executor {
 pub(crate) mod testing {
     //! A GPU helper on simulated GPUs, for tests outside the client socket.
     use super::*;
+    use racer_gpu::simulation::SimDevice;
     use std::cell::RefCell;
 
     thread_local! {
@@ -782,6 +1404,15 @@ pub(crate) mod testing {
         (id, fd)
     }
 
+    /// One side of a copy on `fd`.
+    pub(crate) fn side(fd: &OwnedFd, allocation_size: u64, offset: u64) -> CopySide {
+        CopySide {
+            fd: fd.try_clone().unwrap(),
+            allocation_size,
+            offset,
+        }
+    }
+
     /// Calls to `operation` in the trace from `from` on.
     pub(crate) fn calls(
         helper: &GpuHelper,
@@ -806,14 +1437,38 @@ pub(crate) mod testing {
         helper.run(|| simulation().live())
     }
 
+    /// Wait until no request holds GPU resources, then check nothing leaked
+    /// or was unmapped under queued work. Contexts and executor streams
+    /// stay.
+    pub(crate) fn assert_released(helper: &GpuHelper) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let live = live(helper);
+            let settled = live.imports == 0
+                && live.streams == helper.executor_streams()
+                && helper.open_requests() == 0
+                && helper.open_copies() == 0;
+            if settled {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{live:?} open={} copies={}",
+                helper.open_requests(),
+                helper.open_copies()
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(helper.leaked(), 0);
+        assert_eq!(helper.run(|| simulation().violations()), 0);
+    }
+
     /// A loader on `count` simulated GPUs that counts its calls.
     pub(crate) fn counted_loader(count: u8, calls: &Arc<std::sync::atomic::AtomicUsize>) -> Loader {
         let calls = calls.clone();
         Box::new(move || {
             calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let devices: Vec<racer_gpu::simulation::SimDevice> = (0..count)
-                .map(racer_gpu::simulation::SimDevice::new)
-                .collect();
+            let devices: Vec<SimDevice> = (0..count).map(SimDevice::new).collect();
             let simulation = racer_gpu::simulation::Simulation::new(devices);
             let environment = simulation.enter();
             SIM.with(|sim| *sim.borrow_mut() = Some((simulation, environment)));
@@ -840,28 +1495,41 @@ pub(crate) mod testing {
         options: GpuOptions,
         setup: impl FnOnce(&racer_gpu::simulation::Simulation) + Send + 'static,
     ) -> Arc<GpuHelper> {
-        let devices: Vec<racer_gpu::simulation::SimDevice> = numa
+        let devices: Vec<SimDevice> = numa
             .iter()
             .enumerate()
             .map(|(ordinal, node)| {
-                let mut device = racer_gpu::simulation::SimDevice::new(ordinal as u8);
+                let mut device = SimDevice::new(ordinal as u8);
                 device.numa_node = *node;
                 device
             })
             .collect();
-        GpuHelper::start_with_options(
-            GpuMode::Required,
-            options,
-            Box::new(move || {
-                let simulation = racer_gpu::simulation::Simulation::new(devices);
-                setup(&simulation);
-                let environment = simulation.enter();
-                SIM.with(|sim| *sim.borrow_mut() = Some((simulation, environment)));
-                racer_gpu::Gpu::load()
-            }),
-        )
-        .unwrap()
-        .unwrap()
+        helper_on(devices, options, setup)
+    }
+
+    /// A required-mode helper on these simulated GPUs.
+    pub(crate) fn helper_on(
+        devices: Vec<SimDevice>,
+        options: GpuOptions,
+        setup: impl FnOnce(&racer_gpu::simulation::Simulation) + Send + 'static,
+    ) -> Arc<GpuHelper> {
+        GpuHelper::start_with_options(GpuMode::Required, options, loader_on(devices, setup))
+            .unwrap()
+            .unwrap()
+    }
+
+    /// A loader on these simulated GPUs, prepared by `setup`.
+    pub(crate) fn loader_on(
+        devices: Vec<SimDevice>,
+        setup: impl FnOnce(&racer_gpu::simulation::Simulation) + Send + 'static,
+    ) -> Loader {
+        Box::new(move || {
+            let simulation = racer_gpu::simulation::Simulation::new(devices);
+            setup(&simulation);
+            let environment = simulation.enter();
+            SIM.with(|sim| *sim.borrow_mut() = Some((simulation, environment)));
+            racer_gpu::Gpu::load()
+        })
     }
 }
 
@@ -869,175 +1537,4 @@ pub(crate) mod testing {
 pub(crate) mod hardware;
 
 #[cfg(test)]
-mod tests {
-    use super::testing::*;
-    use super::*;
-
-    #[test]
-    fn queue_wake_ends_a_wait_early() {
-        let queue = Arc::new(Queue::new(1));
-        let waker = queue.clone();
-        let handle = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(20));
-            waker.wake();
-        });
-        let started = std::time::Instant::now();
-        let (tasks, closed) = queue.take(Some(std::time::Duration::from_secs(30)));
-        handle.join().unwrap();
-        assert!(tasks.is_empty() && !closed);
-        assert!(started.elapsed() < std::time::Duration::from_secs(10));
-    }
-
-    #[test]
-    fn helper_reports_devices_and_no_leaks() {
-        let helper = helper(&[None, Some(1)]);
-        assert_eq!(helper.devices().len(), 2);
-        assert_eq!(helper.devices()[1].numa_node, Some(1));
-        assert!(helper.leaked() == 0);
-    }
-
-    #[test]
-    fn full_queue_is_overloaded() {
-        use racer_gpu::simulation::{GRANULARITY, SimDevice, Simulation};
-        let simulation = Simulation::new(vec![SimDevice::new(0)]);
-        let _environment = simulation.enter();
-        let gpu = racer_gpu::Gpu::load().unwrap();
-        let context = gpu.context(0).unwrap();
-        let import = Arc::new(
-            context
-                .import(
-                    simulation.allocate(0, GRANULARITY),
-                    GRANULARITY,
-                    0..GRANULARITY,
-                )
-                .unwrap(),
-        );
-        let queue = Queue::new(1);
-        let (reply, _answer) = oneshot::channel();
-        queue
-            .control(Task::Release {
-                id: 1,
-                reply: Some(reply),
-            })
-            .unwrap();
-        assert_eq!(
-            queue.control(Task::Adopt { id: 2, import }),
-            Err(Error::Overloaded)
-        );
-        let (reply, _answer) = oneshot::channel();
-        queue
-            .control(Task::Release {
-                id: 3,
-                reply: Some(reply),
-            })
-            .unwrap();
-        assert_eq!(queue.queued(), 2);
-    }
-
-    #[test]
-    fn release_after_import_reports_success() {
-        let helper = helper(&[None]);
-        let (id, fd) = import(&helper, 0);
-        assert_eq!(helper.open_requests(), 1);
-        let (reply, done) = oneshot::channel();
-        helper.release(id, Some(reply)).unwrap();
-        assert_eq!(futures::executor::block_on(done).unwrap(), Ok(()));
-        assert_eq!(helper.open_requests(), 0);
-        assert_eq!(live(&helper).imports, 0);
-        assert_eq!(helper.leaked(), 0);
-        drop(fd);
-    }
-
-    #[test]
-    fn release_before_import_answer_is_forwarded() {
-        let helper = helper(&[None]);
-        let size = racer_gpu::simulation::GRANULARITY;
-        let fd = allocate(&helper, 0, size);
-        let (id, answer) = helper
-            .import(fd.try_clone().unwrap(), size, 0..size, None)
-            .unwrap();
-        let (reply, done) = oneshot::channel();
-        helper.release(id, Some(reply)).unwrap();
-        assert_eq!(futures::executor::block_on(answer).unwrap(), Ok(0));
-        assert_eq!(futures::executor::block_on(done).unwrap(), Ok(()));
-        assert_eq!(helper.open_requests(), 0);
-        assert_eq!(live(&helper).imports, 0);
-        assert_eq!(helper.leaked(), 0);
-        drop(fd);
-    }
-
-    fn uuid_field(index: u8) -> [u8; 16] {
-        [index; 16]
-    }
-
-    /// Import an allocation on GPU `ordinal` with an optional UUID, returning
-    /// the answer and the number of import attempts the coordinator made.
-    fn import_on_four_gpus(
-        helper: &GpuHelper,
-        ordinal: i32,
-        uuid: Option<u8>,
-    ) -> (Result<i32>, usize) {
-        let size = racer_gpu::simulation::GRANULARITY;
-        let fd = allocate(helper, ordinal, size);
-        let from = trace_len(helper);
-        let (id, answer) = helper
-            .import(fd, size, 0..size, uuid.map(uuid_field))
-            .unwrap();
-        let answer = futures::executor::block_on(answer).unwrap();
-        let imports = calls(helper, from, racer_gpu::simulation::Operation::Import);
-        if answer.is_ok() {
-            let (reply, done) = oneshot::channel();
-            helper.release(id, Some(reply)).unwrap();
-            assert_eq!(futures::executor::block_on(done).unwrap(), Ok(()));
-        }
-        (answer, imports)
-    }
-
-    #[test]
-    fn import_uuid_selects_a_nonzero_ordinal_first() {
-        let helper = helper(&[None; 4]);
-        let (answer, imports) = import_on_four_gpus(&helper, 3, Some(3));
-        assert_eq!(answer, Ok(3));
-        assert_eq!(imports, 1, "only the named GPU is tried");
-    }
-
-    #[test]
-    fn import_without_uuid_tries_each_gpu() {
-        let helper = helper(&[None; 4]);
-        let (answer, imports) = import_on_four_gpus(&helper, 3, None);
-        assert_eq!(answer, Ok(3));
-        assert_eq!(imports, 4);
-    }
-
-    #[test]
-    fn import_unknown_uuid_is_not_implemented() {
-        let helper = helper(&[None; 4]);
-        let (answer, imports) = import_on_four_gpus(&helper, 3, Some(9));
-        assert_eq!(answer, Err(Error::NotImplemented));
-        assert_eq!(imports, 0, "nothing is imported");
-    }
-
-    #[test]
-    fn import_wrong_uuid_still_finds_the_owning_gpu() {
-        let helper = helper(&[None; 4]);
-        let (answer, imports) = import_on_four_gpus(&helper, 2, Some(1));
-        assert_eq!(answer, Ok(2));
-        // GPU 1 first, then 0, then 2.
-        assert_eq!(imports, 3);
-    }
-
-    #[test]
-    fn shutdown_releases_imports() {
-        let helper = helper(&[None]);
-        let simulation = helper.run(simulation);
-        let (_id, fd) = import(&helper, 0);
-        assert_eq!(simulation.live().imports, 1);
-        drop(helper);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while simulation.live().imports != 0 && std::time::Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-        assert_eq!(simulation.live().imports, 0);
-        drop(fd);
-    }
-}
+mod tests;

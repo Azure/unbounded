@@ -1,4 +1,4 @@
-//! `host-read` over the real client socket with a fake origin.
+//! `host-read` and GPU copies over the real client socket with a fake origin.
 use super::*;
 use crate::model::CacheKey;
 use crate::model::ObjectId;
@@ -449,6 +449,7 @@ fn host_read_client_disconnect_closes_descriptor_and_releases_pages() {
     assert_no_body_leases(&fixture);
 }
 
+mod gpu;
 mod host;
 
 /// A plain HEAD pipelined ahead of a host-read on one connection: one receive

@@ -46,6 +46,8 @@ struct NativeStream {
 struct NativeImport {
     base: sys::CUdeviceptr,
     size: u64,
+    /// Ordinal of the GPU the allocation lives on.
+    ordinal: i32,
     handle: sys::CUmemGenericAllocationHandle,
     mapped: bool,
     reserved: bool,
@@ -296,28 +298,24 @@ unsafe extern "C" fn import(context: *mut c_void, fd: c_int, size: u64, out: Out
     let mut import = NativeImport {
         base: 0,
         size,
+        ordinal: -1,
         handle: 0,
         mapped: false,
         reserved: false,
         has_handle: false,
     };
-    // CUDA takes ownership of a successfully imported POSIX fd. Hand it a
-    // duplicate so the caller keeps its own descriptor either way.
-    let shared_fd = unsafe { libc::dup(fd) };
-    if shared_fd < 0 {
-        return code::EUNAVAILABLE;
-    }
+    // The driver does not take ownership of a POSIX descriptor: the handle
+    // it returns references the allocation, and the caller closes `fd`
+    // either way, as NVIDIA's memMapIPCDrv sample does after importing.
     let result = unsafe {
         in_context(context, |context| {
+            import.ordinal = context.ordinal;
             let mut handle = 0;
-            if let Err(code) = cu(sys::cuMemImportFromShareableHandle(
+            cu(sys::cuMemImportFromShareableHandle(
                 &mut handle,
-                shared_fd as usize as *mut c_void,
+                fd as usize as *mut c_void,
                 sys::CUmemAllocationHandleType::CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR,
-            )) {
-                libc::close(shared_fd);
-                return Err(code);
-            }
+            ))?;
             import.handle = handle;
             import.has_handle = true;
 
@@ -395,6 +393,122 @@ unsafe extern "C" fn import_free(import: *mut c_void) -> c_int {
             std::mem::forget(import);
             code
         }
+    }
+}
+
+/// Whether `[offset, offset + length)` is a nonempty range inside `size`.
+fn within(size: u64, offset: u64, length: u64) -> bool {
+    length != 0 && offset <= size && length <= size - offset
+}
+
+unsafe extern "C" fn import_grant(import: *mut c_void, reader: *mut c_void) -> c_int {
+    let Some(import) = (unsafe { import.cast::<NativeImport>().as_ref() }) else {
+        return code::EINVAL;
+    };
+    if reader.is_null() || !import.mapped {
+        return code::EINVAL;
+    }
+    // Access is per device on a process-wide mapping. Name the owner again
+    // with its read-write access so the grant can only add a reader.
+    match unsafe {
+        in_context(reader, |reader| {
+            if reader.ordinal == import.ordinal {
+                return Ok(());
+            }
+            let access = [
+                sys::CUmemAccessDesc_st {
+                    location: sys::CUmemLocation_st {
+                        type_: sys::CUmemLocationType::CU_MEM_LOCATION_TYPE_DEVICE,
+                        id: import.ordinal,
+                    },
+                    flags: sys::CUmemAccess_flags::CU_MEM_ACCESS_FLAGS_PROT_READWRITE,
+                },
+                sys::CUmemAccessDesc_st {
+                    location: sys::CUmemLocation_st {
+                        type_: sys::CUmemLocationType::CU_MEM_LOCATION_TYPE_DEVICE,
+                        id: reader.ordinal,
+                    },
+                    flags: sys::CUmemAccess_flags::CU_MEM_ACCESS_FLAGS_PROT_READ,
+                },
+            ];
+            cu(sys::cuMemSetAccess(
+                import.base,
+                import.size as usize,
+                access.as_ptr(),
+                access.len(),
+            ))
+        })
+    } {
+        Ok(()) => code::OK,
+        Err(code) => code,
+    }
+}
+
+unsafe extern "C" fn peer_access(
+    context: *mut c_void,
+    peer: *mut c_void,
+    out: *mut c_int,
+) -> c_int {
+    let (Some(context), Some(peer)) = (
+        unsafe { context.cast::<NativeContext>().as_ref() },
+        unsafe { peer.cast::<NativeContext>().as_ref() },
+    ) else {
+        return code::EINVAL;
+    };
+    if out.is_null() {
+        return code::EINVAL;
+    }
+    if context.device == peer.device {
+        unsafe { *out = 1 };
+        return code::OK;
+    }
+    let mut access = 0;
+    match cu(unsafe { sys::cuDeviceCanAccessPeer(&mut access, context.device, peer.device) }) {
+        Ok(()) => {
+            unsafe { *out = access };
+            code::OK
+        }
+        Err(code) => code,
+    }
+}
+
+unsafe extern "C" fn copy_d2d(
+    stream: *mut c_void,
+    destination: *mut c_void,
+    destination_offset: u64,
+    source: *mut c_void,
+    source_offset: u64,
+    length: u64,
+) -> c_int {
+    let Some(stream) = (unsafe { stream.cast::<NativeStream>().as_ref() }) else {
+        return code::EINVAL;
+    };
+    let (Some(destination), Some(source)) = (
+        unsafe { destination.cast::<NativeImport>().as_ref() },
+        unsafe { source.cast::<NativeImport>().as_ref() },
+    ) else {
+        return code::EINVAL;
+    };
+    if !within(destination.size, destination_offset, length)
+        || !within(source.size, source_offset, length)
+    {
+        return code::ERANGE;
+    }
+    // Both mappings share the process's unified address space, so a
+    // device-to-device copy on the destination's stream reads the source
+    // directly once its GPU was granted access.
+    match unsafe {
+        in_context(stream.context.cast(), |_| {
+            cu(sys::cuMemcpyDtoDAsync_v2(
+                destination.base + destination_offset,
+                source.base + source_offset,
+                length as usize,
+                stream.stream,
+            ))
+        })
+    } {
+        Ok(()) => code::OK,
+        Err(code) => code,
     }
 }
 
@@ -517,6 +631,9 @@ pub(crate) fn api() -> crate::Result<Api> {
             stream_free,
             import,
             import_free,
+            import_grant,
+            peer_access,
+            copy_d2d,
             event,
             event_free,
             event_record,

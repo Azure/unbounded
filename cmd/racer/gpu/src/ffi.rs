@@ -4,6 +4,12 @@
 //! used to load. The native backend calls the CUDA driver through `cudarc`;
 //! the simulation supplies the same table from host memory. Handles are
 //! opaque pointers owned by the backend.
+//!
+//! `import_grant(import, context)` lets `context`'s GPU read an import's
+//! mapping. `peer_access(context, peer, out)` writes 1 when `context`'s GPU
+//! can read memory on `peer`'s GPU. `copy_d2d(stream, destination,
+//! destination_offset, source, source_offset, length)` queues a copy between
+//! two imports.
 
 use crate::{Error, Result};
 
@@ -85,6 +91,9 @@ api! {
     stream_free: unsafe extern "C" fn(*mut c_void) -> c_int,
     import: unsafe extern "C" fn(*mut c_void, c_int, u64, Out) -> c_int,
     import_free: unsafe extern "C" fn(*mut c_void) -> c_int,
+    import_grant: unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int,
+    peer_access: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_int) -> c_int,
+    copy_d2d: unsafe extern "C" fn(*mut c_void, *mut c_void, u64, *mut c_void, u64, u64) -> c_int,
     event: unsafe extern "C" fn(*mut c_void, Out) -> c_int,
     event_free: unsafe extern "C" fn(*mut c_void) -> c_int,
     event_record: unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int,

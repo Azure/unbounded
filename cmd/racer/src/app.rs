@@ -133,6 +133,10 @@ pub struct Application {
 /// Shared immutable-publication and partitioned-admission roots. No Rc worker
 /// graph crosses a thread. Worker zero alone drives enrollment/control reloads.
 pub struct NodeState {
+    /// The process-wide GPU helper slot. In `RACER_ENABLE_GPU=auto` it
+    /// starts on the first GPU copy; read it with `get()`, which never
+    /// starts it.
+    gpu: Arc<crate::gpu_slot::GpuSlot>,
     inventory: Arc<crate::rdma::Inventory>,
 
     /// Startup-fixed effective sizing as JSON for `/debug/config`; empty until sized.
@@ -226,12 +230,17 @@ impl NodeState {
             crate::telemetry::Gauge::PeerAdmissionLimit,
             peer_config.total as u64,
         );
-        if let Some(start) = setup.gpu {
-            let gpu = start(metrics[0].gpu_shared())?;
-            metrics[0].gpu().attach_slot(gpu);
-        }
+        let gpu = match setup.gpu {
+            Some(start) => {
+                let gpu = start(metrics[0].gpu_shared())?;
+                metrics[0].gpu().attach_slot(gpu.clone());
+                gpu
+            }
+            None => Default::default(),
+        };
         Ok(Self {
             peer_limits: peer_config.per_worker(count),
+            gpu,
             inventory: Arc::new(crate::rdma::Inventory::default()),
             sizing: setup.sizing,
             ingress: Arc::new(crate::admission::Ingress::new(&workers)),
@@ -1708,7 +1717,8 @@ impl WorkerApplication {
         ));
         let responses = Responses::new(io.clone(), delivery)
             .with_observer(admission.policy().observer().clone())
-            .with_host_crypto(runtime.crypto.clone());
+            .with_host_crypto(runtime.crypto.clone())
+            .with_gpu(node.gpu.clone());
         let responses = Rc::new(responses);
         let clients = ClientListeners::new(
             coordinator,
@@ -3430,8 +3440,8 @@ impl WorkerPressure {
 /// - `true`: an explicit request. Start the helper now and fail startup when
 ///   no GPU is usable.
 /// - `auto` with `cuda`: do not touch a GPU at startup. The helper stays in
-///   standby until a request needs a GPU, starts once per process, and stays
-///   off if that start fails or finds no usable GPU.
+///   standby until the first GPU copy request, starts once per process, and
+///   stays off (501) if that start fails or finds no usable GPU.
 /// - `auto` without `cuda`: off, logged as `reason=not-built`.
 pub(crate) fn gpu_slot(
     config: &Config,
@@ -3446,7 +3456,7 @@ pub(crate) fn gpu_slot(
     let mode = config.enable_gpu;
     let options = crate::gpu::GpuOptions::default();
     if mode == GpuMode::Auto && built {
-        eprintln!("racer: stage=gpu state=standby start=on-demand");
+        eprintln!("racer: stage=gpu state=standby start=first-gpu-copy");
         return Ok(Arc::new(crate::gpu_slot::GpuSlot::lazy(
             Box::new(move || crate::gpu::GpuHelper::start_built(mode, built, options, loader)),
             Box::new(on_start),

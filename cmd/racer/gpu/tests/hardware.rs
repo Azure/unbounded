@@ -177,6 +177,123 @@ fn fences_and_callbacks_round_trip() {
     assert_eq!(gpu.leaked(), 0);
 }
 
+/// Open descriptors in this process. `make racer-gpu-test` runs one test at
+/// a time, so only the test itself opens or closes them.
+fn open_descriptors() -> usize {
+    std::fs::read_dir("/proc/self/fd").unwrap().count()
+}
+
+#[test]
+/// The driver does not keep a received descriptor: repeated imports and
+/// failed imports leave the process's descriptor count unchanged.
+fn imports_do_not_keep_descriptors() {
+    const TEST: &str = "imports_do_not_keep_descriptors";
+    let Some((gpu, ordinal)) = setup(TEST) else {
+        return;
+    };
+    let cuda = match Cuda::load() {
+        Ok(cuda) => cuda,
+        Err(why) => return skip(TEST, why),
+    };
+    let granule = cuda.granule(ordinal);
+    let allocation = cuda.allocate(ordinal, granule as usize);
+    let size = allocation.size;
+    let context = gpu.context(ordinal).unwrap();
+    // The first import may open driver descriptors that stay for good.
+    drop(context.import(allocation.export(), size, 0..size).unwrap());
+    let before = open_descriptors();
+    for _ in 0..64 {
+        let import = context.import(allocation.export(), size, 0..size).unwrap();
+        drop(import);
+        assert!(context.import(allocation.export(), size - 1, 0..1).is_err());
+    }
+    assert_eq!(open_descriptors(), before, "imports kept descriptors");
+    drop(context);
+    assert_eq!(gpu.leaked(), 0);
+}
+
+/// Deterministic bytes that differ per `seed`.
+fn pattern(seed: u8, length: usize) -> Vec<u8> {
+    (0..length).map(|i| (i % 251) as u8 ^ seed).collect()
+}
+
+#[test]
+/// A device-to-device copy between two imports writes exactly its window,
+/// on one GPU and, when two GPUs can reach each other, between them.
+fn device_copies_between_imports() {
+    const TEST: &str = "device_copies_between_imports";
+    let Some((gpu, ordinal)) = setup(TEST) else {
+        return;
+    };
+    let cuda = match Cuda::load() {
+        Ok(cuda) => cuda,
+        Err(why) => return skip(TEST, why),
+    };
+    let usable: Vec<i32> = gpu
+        .usable_devices()
+        .unwrap()
+        .iter()
+        .map(|device| device.ordinal)
+        .collect();
+    let mut pairs = vec![(ordinal, ordinal)];
+    for &source in &usable {
+        for &destination in &usable {
+            let reader = gpu.context(destination).unwrap();
+            let owner = gpu.context(source).unwrap();
+            if source != destination && reader.can_access_peer(&owner).unwrap() {
+                pairs.push((source, destination));
+            }
+        }
+    }
+    if pairs.len() == 1 {
+        eprintln!("NOTE {TEST}: no peer-capable GPU pair, same-GPU copy only");
+    }
+    for (source_ordinal, destination_ordinal) in pairs {
+        let granule = cuda
+            .granule(source_ordinal)
+            .max(cuda.granule(destination_ordinal));
+        let source = cuda.allocate(source_ordinal, 2 * granule as usize);
+        let destination = cuda.allocate(destination_ordinal, 2 * granule as usize);
+        let size = source.size.min(destination.size);
+        let source_bytes = pattern(0x3c, size as usize);
+        let guard = pattern(0xc3, size as usize);
+        source.write(0, &source_bytes);
+        destination.write(0, &guard);
+        let (from, to, length) = (4099, granule - 777, granule + 501);
+        let owner = gpu.context(source_ordinal).unwrap();
+        let reader = gpu.context(destination_ordinal).unwrap();
+        let source_import = owner
+            .import(source.export(), source.size, from..from + length)
+            .unwrap();
+        let destination_import = reader
+            .import(destination.export(), destination.size, to..to + length)
+            .unwrap();
+        source_import.grant_read(&reader).unwrap();
+        let stream = reader.stream().unwrap();
+        stream
+            .copy(&destination_import, to, &source_import, from, length)
+            .unwrap();
+        let fence = stream.fence().unwrap();
+        drop((source_import, destination_import));
+        fence.wait().unwrap();
+        drop((fence, stream, owner, reader));
+        let mut after = vec![0; size as usize];
+        destination.read(0, &mut after);
+        let (to, length, from) = (to as usize, length as usize, from as usize);
+        let what = format!("{source_ordinal}->{destination_ordinal}");
+        assert!(after[..to] == guard[..to], "{what}: bytes below the window");
+        assert!(
+            after[to..to + length] == source_bytes[from..from + length],
+            "{what}: copied bytes"
+        );
+        assert!(
+            after[to + length..] == guard[to + length..],
+            "{what}: bytes above the window"
+        );
+    }
+    assert_eq!(gpu.leaked(), 0);
+}
+
 /// The few CUDA driver calls a client makes to export an allocation, loaded
 /// from `libcuda.so.1`, so the import path is tested against real exports.
 struct Cuda {
@@ -191,6 +308,7 @@ struct Cuda {
     map: unsafe extern "C" fn(u64, usize, usize, u64, u64) -> c_int,
     set_access: unsafe extern "C" fn(u64, usize, *const AccessDesc, usize) -> c_int,
     copy_d2h: unsafe extern "C" fn(*mut c_void, u64, usize) -> c_int,
+    copy_h2d: unsafe extern "C" fn(u64, *const c_void, usize) -> c_int,
     unmap: unsafe extern "C" fn(u64, usize) -> c_int,
     address_free: unsafe extern "C" fn(u64, usize) -> c_int,
     release: unsafe extern "C" fn(u64) -> c_int,
@@ -248,6 +366,7 @@ impl Cuda {
             map: load!(c"cuMemMap"),
             set_access: load!(c"cuMemSetAccess"),
             copy_d2h: load!(c"cuMemcpyDtoH_v2"),
+            copy_h2d: load!(c"cuMemcpyHtoD_v2"),
             unmap: load!(c"cuMemUnmap"),
             address_free: load!(c"cuMemAddressFree"),
             release: load!(c"cuMemRelease"),
@@ -329,6 +448,24 @@ impl Allocation<'_> {
 
     /// Map the allocation and copy `out.len()` bytes at `offset` to the host.
     fn read(&self, offset: u64, out: &mut [u8]) {
+        self.mapped(|pointer| {
+            check("cuMemcpyDtoH", unsafe {
+                (self.cuda.copy_d2h)(out.as_mut_ptr().cast(), pointer + offset, out.len())
+            });
+        });
+    }
+
+    /// Map the allocation and copy `bytes` to `offset` from the host.
+    fn write(&self, offset: u64, bytes: &[u8]) {
+        self.mapped(|pointer| {
+            check("cuMemcpyHtoD", unsafe {
+                (self.cuda.copy_h2d)(pointer + offset, bytes.as_ptr().cast(), bytes.len())
+            });
+        });
+    }
+
+    /// Run `f` with the allocation mapped read-write on its GPU.
+    fn mapped(&self, f: impl FnOnce(u64)) {
         let cuda = self.cuda;
         cuda.bind(self.ordinal);
         let size = self.size as usize;
@@ -347,9 +484,7 @@ impl Allocation<'_> {
         check("cuMemSetAccess", unsafe {
             (cuda.set_access)(pointer, size, &access, 1)
         });
-        check("cuMemcpyDtoH", unsafe {
-            (cuda.copy_d2h)(out.as_mut_ptr().cast(), pointer + offset, out.len())
-        });
+        f(pointer);
         check("cuMemUnmap", unsafe { (cuda.unmap)(pointer, size) });
         check("cuMemAddressFree", unsafe {
             (cuda.address_free)(pointer, size)

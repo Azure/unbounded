@@ -2,13 +2,77 @@
 //!
 //! The GPU helper keeps its own counters and state. [`GpuTelemetry`] holds a
 //! handle to it, attached once at startup, and reads it when `/metrics`
-//! renders.
+//! renders. GPU copy outcomes are counted by the client listener, including
+//! on nodes with no GPU helper.
 
+use crate::error::Error;
+use crate::gpu::CopyOutcome;
 use crate::gpu::GpuHelper;
 use std::fmt::Write;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::Ordering;
+
+/// How the dataplane answered a GPU copy request.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GpuCopyOutcome {
+    /// The copy completed (200).
+    Done,
+    /// The request, its descriptors, or its allocations were invalid (400,
+    /// 405 or 431).
+    Invalid,
+    /// The helper is off or unavailable, an allocation is on a GPU it does
+    /// not use, or the destination GPU cannot read the source GPU (501).
+    Unsupported,
+    /// Too many copies were open or queued, or the helper was busy (503).
+    Overloaded,
+    /// The request expired, was canceled, or the client went away. A copy
+    /// already on the GPU still finishes.
+    Canceled,
+    /// The copy was submitted and failed; the destination holds unknown
+    /// bytes (500).
+    Unknown,
+}
+
+impl GpuCopyOutcome {
+    pub const ALL: [Self; 6] = [
+        Self::Done,
+        Self::Invalid,
+        Self::Unsupported,
+        Self::Overloaded,
+        Self::Canceled,
+        Self::Unknown,
+    ];
+
+    /// Metric label value.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Done => "done",
+            Self::Invalid => "invalid",
+            Self::Unsupported => "unsupported",
+            Self::Overloaded => "overloaded",
+            Self::Canceled => "canceled",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// Classify how a copy request ended.
+    pub fn classify(outcome: CopyOutcome) -> Self {
+        match outcome {
+            CopyOutcome::Done => Self::Done,
+            CopyOutcome::Unknown => Self::Unknown,
+            CopyOutcome::Untouched(
+                Error::InvalidRequest
+                | Error::InvalidRange
+                | Error::MethodNotAllowed
+                | Error::HeaderTooLarge,
+            ) => Self::Invalid,
+            CopyOutcome::Untouched(Error::NotImplemented) => Self::Unsupported,
+            CopyOutcome::Untouched(Error::Canceled | Error::DeadlineExceeded) => Self::Canceled,
+            CopyOutcome::Untouched(_) => Self::Overloaded,
+        }
+    }
+}
 
 /// Samples written without a GPU helper: `racer_gpu_enabled` and
 /// `racer_gpu_standby`.
@@ -83,6 +147,11 @@ impl GpuTelemetry {
                 "gauge",
                 helper.open_requests() as u64,
             ),
+            (
+                "racer_gpu_open_copies",
+                "gauge",
+                helper.open_copies() as u64,
+            ),
             ("racer_gpu_leaked_resources", "gauge", helper.leaked()),
         ] {
             writeln!(out, "# TYPE {name} {kind}\n{name} {value}")?;
@@ -99,6 +168,59 @@ mod tests {
         let mut out = String::new();
         telemetry.write(&mut out).unwrap();
         out
+    }
+
+    #[test]
+    fn copy_outcomes_map_to_bounded_labels() {
+        use GpuCopyOutcome as O;
+        for (outcome, expected) in [
+            (CopyOutcome::Done, O::Done),
+            (CopyOutcome::Unknown, O::Unknown),
+            (CopyOutcome::Untouched(Error::InvalidRequest), O::Invalid),
+            (CopyOutcome::Untouched(Error::MethodNotAllowed), O::Invalid),
+            (CopyOutcome::Untouched(Error::HeaderTooLarge), O::Invalid),
+            (
+                CopyOutcome::Untouched(Error::NotImplemented),
+                O::Unsupported,
+            ),
+            (CopyOutcome::Untouched(Error::Overloaded), O::Overloaded),
+            (CopyOutcome::Untouched(Error::Unavailable), O::Overloaded),
+            (CopyOutcome::Untouched(Error::Canceled), O::Canceled),
+            (CopyOutcome::Untouched(Error::DeadlineExceeded), O::Canceled),
+        ] {
+            assert_eq!(O::classify(outcome), expected, "{outcome:?}");
+        }
+    }
+
+    #[test]
+    fn copy_outcomes_are_labeled_worker_counters() {
+        let workers = crate::telemetry::Metrics::for_workers(2).unwrap();
+        for outcome in GpuCopyOutcome::ALL {
+            workers[0].record_gpu_copy(outcome);
+            workers[1].record_gpu_copy(outcome);
+            workers[1].record_gpu_copy(outcome);
+        }
+        let mut text = String::new();
+        workers[0].write_prometheus(&mut text).unwrap();
+        assert_eq!(
+            text.matches("# TYPE racer_gpu_copies_total counter\n")
+                .count(),
+            1
+        );
+        for outcome in GpuCopyOutcome::ALL {
+            assert_eq!(workers[0].gpu_copies(outcome), 3);
+            assert!(text.contains(&format!(
+                "racer_gpu_copies_total{{outcome=\"{}\"}} 3\n",
+                outcome.label()
+            )));
+        }
+        for name in [
+            "racer_gpu_copy_bytes_total",
+            "racer_gpu_copy_nanoseconds_count",
+            "racer_gpu_copy_nanoseconds_sum",
+        ] {
+            assert!(text.contains(&format!("\n{name} 0\n")), "{name}\n{text}");
+        }
     }
 
     #[test]
@@ -155,6 +277,7 @@ mod tests {
             "racer_gpu_executor_queued",
             "racer_gpu_executor_queue_full_total",
             "racer_gpu_open_requests",
+            "racer_gpu_open_copies",
             "racer_gpu_leaked_resources",
         ] {
             assert!(text.contains(&format!("# TYPE {name} ")), "{name}\n{text}");
@@ -162,6 +285,7 @@ mod tests {
         assert!(text.contains("racer_gpu_enabled 1\n"));
         assert!(text.contains("racer_gpu_executor_queue_full_total 1\n"));
         assert!(text.contains("racer_gpu_open_requests 1\n"), "{text}");
+        assert!(text.contains("racer_gpu_open_copies 0\n"), "{text}");
         let (reply, done) = futures::channel::oneshot::channel();
         helper.release(id, Some(reply)).unwrap();
         assert_eq!(futures::executor::block_on(done).unwrap(), Ok(()));

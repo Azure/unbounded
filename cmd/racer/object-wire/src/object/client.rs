@@ -340,7 +340,7 @@ fn decimal(value: &[u8], minimum: u64, maximum: u64) -> Result<u64> {
 }
 
 /// Validate a client context field without normalizing or owning sensitive bytes.
-fn validate_opaque(value: &[u8]) -> Result<()> {
+pub(crate) fn validate_opaque(value: &[u8]) -> Result<()> {
     if value.len() > MAX_FIELD_BYTES {
         return Err(Error::HeaderTooLarge);
     }

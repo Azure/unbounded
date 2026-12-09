@@ -2,7 +2,8 @@
 //!
 //! `RACER_ENABLE_GPU=auto` must not touch a GPU until a request needs one, so
 //! the helper stays in standby instead of starting at startup.
-//! [`GpuSlot::get`] never starts it; only [`GpuSlot::get_or_start`] does.
+//! [`GpuSlot::get`] never starts it; only [`GpuSlot::get_or_start`] does, and
+//! only the GPU copy route calls that.
 //!
 //! The start runs once per process on its own thread: concurrent callers all
 //! wait on that one start, and no I/O worker blocks on it. The outcome is

@@ -996,6 +996,24 @@ async fn serve_connection(
             }
             other => other,
         };
+        // GPU copies have their own route and close the connection.
+        let value = match value {
+            Ok(request) if super::gpu_copy::is_gpu_copy(&request.head) => {
+                return super::gpu_copy::serve(
+                    connection,
+                    request.head,
+                    request.descriptors,
+                    parser.header_limit(),
+                    responses,
+                    io,
+                    scope,
+                    metrics,
+                    observation,
+                )
+                .await;
+            }
+            other => other,
+        };
         // Every descriptor must be claimed by a direct read; the rest close here.
         let parsed = value.and_then(|received| {
             let request = parser.parse(cache, received.head)?;

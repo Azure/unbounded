@@ -789,8 +789,8 @@ impl Config {
 /// How `RACER_ENABLE_GPU` asks for the GPU helper.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GpuMode {
-    /// Keep the helper in standby until a request needs a GPU, when built
-    /// with `cuda`.
+    /// Keep the helper in standby until the first GPU copy request, when
+    /// built with `cuda`.
     Auto,
     /// Fail startup unless a usable GPU is found.
     Required,

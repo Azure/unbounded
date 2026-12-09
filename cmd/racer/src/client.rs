@@ -33,11 +33,13 @@ use http1::StartLine;
 use racer_wire::control::CacheId;
 use std::collections::VecDeque;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::task::Context;
 use std::task::Poll;
 use std::time::Duration;
 
 pub mod direct;
+mod gpu_copy;
 pub mod listener;
 pub mod origin_directory;
 mod prefetch;
@@ -298,6 +300,10 @@ pub struct Responses {
     /// The worker's crypto client. With it, a `host-read` into a memfd
     /// sealed against shrinking decrypts pages straight into the memfd.
     host_crypto: Option<Rc<crate::security::CryptoClient>>,
+
+    /// The process GPU slot that serves GPU copies. Without one, every GPU
+    /// copy is 501.
+    gpu: Option<Arc<crate::gpu_slot::GpuSlot>>,
 }
 
 /// Write one complete direct-read frame while retaining the connection lease.
@@ -804,6 +810,7 @@ impl Responses {
             delivery,
             observer: Observer::default(),
             host_crypto: None,
+            gpu: None,
         }
     }
 
@@ -811,6 +818,18 @@ impl Responses {
     pub fn with_host_crypto(mut self, crypto: Rc<crate::security::CryptoClient>) -> Self {
         self.host_crypto = Some(crypto);
         self
+    }
+
+    /// Serve GPU copies with the helper in `slot`. Only a GPU copy starts a
+    /// helper that waits in standby.
+    pub fn with_gpu(mut self, slot: Arc<crate::gpu_slot::GpuSlot>) -> Self {
+        self.gpu = Some(slot);
+        self
+    }
+
+    /// The GPU slot that serves GPU copies, if any.
+    pub(crate) fn gpu_slot(&self) -> Option<&Arc<crate::gpu_slot::GpuSlot>> {
+        self.gpu.as_ref()
     }
 
     /// Check the descriptors that came with a request and open its sink.
