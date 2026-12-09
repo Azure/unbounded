@@ -5,6 +5,7 @@
   {"name": "RACER_ENABLE_GPU", "owner": "dataplane", "scope": "node", "kind": "enum", "values": ["auto", "true", "false"], "default": "auto", "empty_unset": false},
   {"name": "RACER_CONTROL_SEATS", "owner": "authority", "scope": "node", "kind": "text", "default": "auto", "empty_unset": true},
   {"name": "RACER_NVIDIA", "owner": "operator", "scope": "node", "kind": "enum", "values": ["off", "env", "cdi"], "default": null, "empty_unset": false},
+  {"name": "RACER_LOG", "owner": "dataplane", "scope": "node", "kind": "enum", "values": ["off", "error", "warn", "info", "debug", "trace"], "default": "info", "empty_unset": false},
   {"name": "RACER_PPROF_ENABLED", "owner": "dataplane", "scope": "node", "kind": "bool", "default": "false", "empty_unset": false},
   {"name": "RACER_NAMESPACE", "owner": "authority", "scope": "node", "kind": "text", "default": null, "empty_unset": true, "operator_set": true},
   {"name": "RACER_POD_NAME", "owner": "authority", "scope": "node", "kind": "text", "default": null, "empty_unset": true, "operator_set": true},
@@ -41,9 +42,6 @@
   {"name": "RACER_METADATA_ENTRIES", "retired": true},
   {"name": "RACER_PEER_LISTEN", "retired": true},
   {"name": "RACER_DIAGNOSTICS_LISTEN", "retired": true},
-  {"name": "RACER_PAGE_HEDGE_DELAY_MS", "retired": true},
-  {"name": "RACER_PAGE_HEDGE_SLOTS", "retired": true},
-  {"name": "RACER_PAGE_HEDGE_BYTES", "retired": true},
   {"name": "RACER_CACHE_ORIGIN_CONNECTIONS_PER_WORKER", "retired": true},
   {"name": "RACER_ORIGIN_TRUST_BUNDLE", "retired": true},
   {"name": "RACER_AZURE_AUTHORITY_HOST", "retired": true},
@@ -127,5 +125,8 @@
   {"name": "RACER_PEER_ATTEMPT_TIMEOUT_MS", "retired": true},
   {"name": "RACER_SEND_TAG_PAIR", "retired": true},
   {"name": "RACER_DAEMONSET", "retired": true},
-  {"name": "RACER_SERVICE_ACCOUNT", "retired": true}
+  {"name": "RACER_SERVICE_ACCOUNT", "retired": true},
+  {"name": "RACER_PAGE_HEDGE_DELAY_MS", "retired": true},
+  {"name": "RACER_PAGE_HEDGE_SLOTS", "retired": true},
+  {"name": "RACER_PAGE_HEDGE_BYTES", "retired": true}
 ]

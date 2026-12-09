@@ -435,6 +435,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "252afb9ae5eaa683babdc6a068b3f5726eb19e05070c731f9b2a23a7c3e8ed34"
 
 [[package]]
+name = "equivalent"
+version = "1.0.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
+
+[[package]]
 name = "fiat-crypto"
 version = "0.2.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -452,7 +458,7 @@ version = "0.1.0"
 dependencies = [
  "futures",
  "page-alloc",
- "racer-flow-core",
+ "racer-core",
 ]
 
 [[package]]
@@ -592,6 +598,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "hashbrown"
+version = "0.17.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
+
+[[package]]
 name = "http1"
 version = "0.1.0"
 dependencies = [
@@ -617,6 +629,16 @@ checksum = "27f864f10dfb56725ce5ce5472bc52252c8f93a4ab86327122cebf62c5f59a17"
 dependencies = [
  "typenum",
  "zeroize",
+]
+
+[[package]]
+name = "indexmap"
+version = "2.14.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cc4e190f5d26ca7051642629da2c52fc03bde85a03197c99408dcd291734c855"
+dependencies = [
+ "equivalent",
+ "hashbrown",
 ]
 
 [[package]]
@@ -780,12 +802,14 @@ dependencies = [
 name = "peer-wire"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "base64",
  "http1",
  "racer-crypto",
  "racer-io",
  "racer-wire",
  "sha2",
+ "zeroize",
 ]
 
 [[package]]
@@ -906,6 +930,7 @@ dependencies = [
  "futures",
  "getrandom 0.2.17",
  "http1",
+ "indexmap",
  "io-uring",
  "libc",
  "page-alloc",
@@ -926,6 +951,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "topology",
+ "tracing",
  "x509-parser",
  "zeroize",
 ]
@@ -959,7 +985,7 @@ name = "racer-core"
 version = "0.1.0"
 dependencies = [
  "arrayvec",
- "racer-flow-core",
+ "indexmap",
  "racer-wire",
  "sha2",
  "topology",
@@ -987,13 +1013,6 @@ dependencies = [
  "sha2",
  "x509-parser",
  "zeroize",
-]
-
-[[package]]
-name = "racer-flow-core"
-version = "0.1.0"
-dependencies = [
- "futures",
 ]
 
 [[package]]
@@ -1382,6 +1401,37 @@ name = "topology"
 version = "0.1.0"
 dependencies = [
  "sha2",
+]
+
+[[package]]
+name = "tracing"
+version = "0.1.44"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "63e71662fa4b2a2c3a26f570f037eb95bb1f85397f3cd8076caed2f026a6d100"
+dependencies = [
+ "pin-project-lite",
+ "tracing-attributes",
+ "tracing-core",
+]
+
+[[package]]
+name = "tracing-attributes"
+version = "0.1.31"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7490cfa5ec963746568740651ac6781f701c9c5ea257c58e057f3ba8cf69e8da"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "tracing-core"
+version = "0.1.36"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "db97caf9d906fbde555dd62fa95ddba9eecfd14cb388e4f491a66d74cd5fb79a"
+dependencies = [
+ "once_cell",
 ]
 
 [[package]]

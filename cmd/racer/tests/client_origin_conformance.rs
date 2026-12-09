@@ -53,7 +53,7 @@ const P: u64 = 16777216;
 const MAX: u64 = 9223372036854775807;
 
 struct Rig {
-    admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
+    admission: Rc<racer::admission::Quotas>,
     reactor: Rc<Reactor>,
     io: Rc<HttpIo>,
 }

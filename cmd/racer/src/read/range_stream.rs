@@ -1,9 +1,9 @@
 //! Per-read fetch window: pages are fetched out of order and delivered in order.
 //!
 //! Each stream owns a window of pages starting at its delivery cursor. Window
-//! pages are probed in local memory, filled directly through their owning worker,
-//! or selected from a peer provider in whatever order they complete. Delivery
-//! stays strictly in page order. A stream pins its version and length once. A
+//! pages are probed in local memory or filled directly through their owning
+//! worker, in whatever order they complete. Delivery stays strictly in page
+//! order. A stream pins its version and length once. A
 //! late error terminates that stream; it cannot replace headers or reopen
 //! against a newer version.
 
@@ -17,7 +17,6 @@ use crate::http::ReaderLease;
 use crate::memory::PageResult;
 use crate::memory::VerifiedPage;
 use crate::model::ObjectMetadata;
-use crate::model::ObjectVersion;
 use crate::model::PAGE_BYTES;
 use crate::model::PageId;
 use crate::model::PageNumber;
@@ -32,440 +31,21 @@ use crate::runtime::RequestScope;
 use crate::security::OriginContext;
 use flow_control::Window;
 use std::collections::BTreeMap;
-use std::collections::BTreeSet;
 use std::collections::VecDeque;
 use std::future::poll_fn;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::Mutex;
 use std::task::Context;
 use std::task::Poll;
-use std::task::Waker;
 use std::time::Duration;
+#[cfg(test)]
 use std::time::Instant;
 
 use racer_core::read::effect::{EffectId, EffectIds};
 use racer_core::read::window as win;
-use racer_core::read::{self, PageBudget};
 #[cfg(test)]
-use racer_core::read::{DIRECT_AHEAD, SELECTIONS, window::PAGE_RETRIES};
-
-/// Flights requested per provider contract. A provider grants at most this
-/// many pending selections per contract, or one if it predates multi-flight.
-pub(crate) const REQUESTED_FLIGHTS: u16 = 4;
-const _: () = assert!(REQUESTED_FLIGHTS <= racer_core::subscriptions::MAX_SUBSCRIPTION_FLIGHTS);
-
-/// One open read window registered for selection fan-out.
-struct Reader {
-    version: ObjectVersion,
-    /// Window pages that still accept a page from any selection.
-    wants: BTreeSet<u64>,
-    /// Window pages covered by this reader's outstanding selections or direct
-    /// fills. Other windows leave these pages to this reader's fan-out.
-    busy: BTreeSet<u64>,
-    /// Selected pages offered to this reader, bounded by its window.
-    offered: VecDeque<PageResult>,
-    waker: Option<Waker>,
-}
-
-/// One provider contract: (version, membership, provider).
-type ContractKey = (ObjectVersion, u64, racer_wire::control::NodeId);
-
-/// A peer subscription contract and the selections it has in flight.
-struct Contract {
-    subscription: crate::peer::subscriptions::Subscription,
-    expires: Instant,
-    /// Selections currently using the contract.
-    inflight: u16,
-    /// Flights asked of the provider by the latest request (1 when the field
-    /// was omitted).
-    requested: u16,
-    /// Selections the provider allows pending at once: 1 until a `Selected`
-    /// grant raises it, back to 1 after a refusal.
-    granted: u16,
-}
-
-struct State {
-    contracts: BTreeMap<ContractKey, Contract>,
-    sequence: u64,
-    readers: BTreeMap<u64, Reader>,
-}
-
-/// Node-wide registry of open read windows and peer subscription contracts.
-pub(crate) struct Scheduler {
-    capacity: usize,
-    /// Contract expiry and identifiers.
-    ctx: racer_io::WorkerCtx,
-    state: Mutex<State>,
-}
-
-impl Scheduler {
-    /// Issue the next sequence of the node's contract with `provider` for
-    /// `selection`, asking for `requested` flights. A contract serves at most
-    /// its granted flights at once; one more concurrent selection is refused
-    /// with `Overloaded` until an earlier `Selection` is dropped.
-    pub(crate) fn contract(
-        &self,
-        selection: &Selection,
-        membership: racer_wire::control::MembershipVersion,
-        provider: racer_wire::control::NodeId,
-        requested: Option<u16>,
-        deadline: Instant,
-    ) -> Result<(crate::peer::subscriptions::Subscription, Instant)> {
-        let mut used = selection.contract.lock().unwrap();
-        if used.is_some() {
-            return Err(Error::InvalidRequest);
-        }
-        let version = selection.version.clone();
-        let demand = selection.demand.clone();
-        let mut state = self.state.lock().unwrap();
-        let now = self.ctx.now();
-        // Expired contracts are dropped only once idle, so a late drop never
-        // releases a flight of the contract that replaced it.
-        state
-            .contracts
-            .retain(|_, contract| contract.expires > now || contract.inflight > 0);
-        let key = (version.clone(), membership.0, provider);
-        if !state.contracts.contains_key(&key) {
-            if state.contracts.len() >= self.capacity.saturating_mul(3) {
-                return Err(Error::Overloaded);
-            }
-            let mut id = [0; 16];
-            self.ctx.rng.fill(&mut id).map_err(|_| Error::Unavailable)?;
-            state.contracts.insert(
-                key.clone(),
-                Contract {
-                    subscription: crate::peer::subscriptions::Subscription {
-                        id,
-                        version,
-                        demand: Default::default(),
-                        sequence: 0,
-                        page_budget: u32::MAX,
-                        // Largest-page units on purpose: the provider debits the
-                        // same `PAGE_BYTES + 16` per selection
-                        // (`racer_core::subscriptions`), and `u32::MAX` of them
-                        // never binds whatever the published page size.
-                        byte_budget: u64::from(u32::MAX) * (PAGE_BYTES + 16),
-                        flights: None,
-                    },
-                    expires: deadline,
-                    inflight: 0,
-                    requested: 1,
-                    granted: 1,
-                },
-            );
-        }
-        let contract = state.contracts.get_mut(&key).unwrap();
-        // An expired contract still draining its selections takes no more;
-        // once idle it is replaced by a fresh one.
-        if contract.expires <= now && contract.inflight > 0 {
-            return Err(Error::Overloaded);
-        }
-        let requested = requested.unwrap_or(1).max(1);
-        // A single-flight request never has more than one pending selection.
-        let granted = contract.granted.min(requested);
-        if contract.inflight >= granted {
-            return Err(Error::Overloaded);
-        }
-        contract.expires = contract.expires.min(deadline);
-        let sequence = contract
-            .subscription
-            .sequence
-            .checked_add(1)
-            .ok_or(Error::Overloaded)?;
-        let page_budget = contract
-            .subscription
-            .page_budget
-            .checked_sub(1)
-            .ok_or(Error::Unavailable)?;
-        let byte_budget = contract
-            .subscription
-            .byte_budget
-            .checked_sub(PAGE_BYTES + 16)
-            .ok_or(Error::Unavailable)?;
-        contract.subscription.sequence = sequence;
-        contract.subscription.demand = demand;
-        let outgoing = contract.subscription.clone();
-        contract.subscription.page_budget = page_budget;
-        contract.subscription.byte_budget = byte_budget;
-        contract.requested = requested;
-        contract.granted = granted;
-        contract.inflight += 1;
-        *used = Some(key);
-        Ok((outgoing, contract.expires))
-    }
-
-    /// Record a provider's grant for `selection`'s contract. The grant never
-    /// exceeds the flights requested.
-    pub(crate) fn granted(
-        &self,
-        selection: &Selection,
-        provider: &racer_wire::control::NodeId,
-        flights: u16,
-    ) {
-        let Some(key) = selection.contract.lock().unwrap().clone() else {
-            return;
-        };
-        if &key.2 != provider {
-            return;
-        }
-        if let Some(contract) = self.state.lock().unwrap().contracts.get_mut(&key) {
-            contract.granted = flights.clamp(1, contract.requested);
-        }
-    }
-
-    /// The provider refused a multi-flight request: one flight from now on.
-    pub(crate) fn refused(&self, selection: &Selection, provider: &racer_wire::control::NodeId) {
-        let Some(key) = selection.contract.lock().unwrap().clone() else {
-            return;
-        };
-        if &key.2 != provider {
-            return;
-        }
-        if let Some(contract) = self.state.lock().unwrap().contracts.get_mut(&key) {
-            contract.granted = 1;
-        }
-    }
-
-    /// Unused granted flights across the live contracts of `version`.
-    #[cfg(test)]
-    fn spare(&self, version: &ObjectVersion) -> usize {
-        let now = self.ctx.now();
-        spare(&self.state.lock().unwrap(), version, now)
-    }
-
-    pub(crate) fn new(capacity: usize, ctx: racer_io::WorkerCtx) -> Arc<Self> {
-        Arc::new(Self {
-            capacity,
-            ctx,
-            state: Mutex::new(State {
-                contracts: BTreeMap::new(),
-                sequence: 0,
-                readers: BTreeMap::new(),
-            }),
-        })
-    }
-
-    /// Register one read window of `version`. At capacity the read is refused.
-    fn open(self: &Arc<Self>, version: ObjectVersion) -> Result<WindowLease> {
-        let mut state = self.state.lock().unwrap();
-        if state.readers.len() >= self.capacity {
-            return Err(Error::Overloaded);
-        }
-        state.sequence = state.sequence.checked_add(1).ok_or(Error::Overloaded)?;
-        let id = state.sequence;
-        state.readers.insert(
-            id,
-            Reader {
-                version,
-                wants: BTreeSet::new(),
-                busy: BTreeSet::new(),
-                offered: VecDeque::new(),
-                waker: None,
-            },
-        );
-        Ok(WindowLease {
-            scheduler: self.clone(),
-            id,
-        })
-    }
-
-    /// Give a selected page to every open window of its version that wants it.
-    fn offer(&self, version: &ObjectVersion, page: &PageResult) {
-        let mut wake = Vec::new();
-        offer(&mut self.state.lock().unwrap(), version, page, &mut wake);
-        for waker in wake {
-            waker.wake();
-        }
-    }
-
-    /// Release the flight a dropped selection held on its contract.
-    fn release(&self, key: &ContractKey) {
-        if let Some(contract) = self.state.lock().unwrap().contracts.get_mut(key) {
-            contract.inflight = contract.inflight.saturating_sub(1);
-        }
-    }
-}
-
-/// Unused granted flights across the live contracts of `version`.
-fn spare(state: &State, version: &ObjectVersion, now: Instant) -> usize {
-    state
-        .contracts
-        .iter()
-        .filter(|((contracted, _, _), contract)| contracted == version && contract.expires > now)
-        .map(|(_, contract)| usize::from(contract.granted.saturating_sub(contract.inflight)))
-        .sum()
-}
-
-/// Queue `page` for every open window of `version` that wants it; their wakers
-/// go to `wake`, to be woken once the lock is released.
-fn offer(state: &mut State, version: &ObjectVersion, page: &PageResult, wake: &mut Vec<Waker>) {
-    let number = page.plaintext.page().number.0;
-    for reader in state.readers.values_mut() {
-        if &reader.version != version || !reader.wants.remove(&number) {
-            continue;
-        }
-        reader.busy.remove(&number);
-        reader.offered.push_back(page.clone());
-        wake.extend(reader.waker.take());
-    }
-}
-
-/// Registration of one stream's window. Dropping it stops fan-out to the stream.
-struct WindowLease {
-    scheduler: Arc<Scheduler>,
-    id: u64,
-}
-
-impl WindowLease {
-    /// One step's exchange with the scheduler, under one lock: publish the
-    /// pages `window` still wants and those it is busy with, take the pages
-    /// offered to it, fan its directly `filled` pages out to other windows of
-    /// `version`, and refresh `facts` (pages busy elsewhere, spare flights).
-    fn exchange(
-        &self,
-        window: Option<&win::ReadWindow>,
-        filled: &mut Vec<PageResult>,
-        version: &ObjectVersion,
-        waker: &Waker,
-        offered: &mut VecDeque<PageResult>,
-        facts: &mut win::Facts,
-    ) {
-        let now = self.scheduler.ctx.now();
-        let mut wake = Vec::new();
-        {
-            let mut guard = self.scheduler.state.lock().unwrap();
-            let state = &mut *guard;
-            if let Some(reader) = state.readers.get_mut(&self.id) {
-                match window {
-                    Some(window) => window.interest_into(&mut reader.wants, &mut reader.busy),
-                    None => {
-                        reader.wants.clear();
-                        reader.busy.clear();
-                    }
-                }
-                if !reader
-                    .waker
-                    .as_ref()
-                    .is_some_and(|known| known.will_wake(waker))
-                {
-                    reader.waker = Some(waker.clone());
-                }
-                offered.extend(reader.offered.drain(..));
-            }
-            for page in filled.drain(..) {
-                offer(state, version, &page, &mut wake);
-            }
-            facts.elsewhere.clear();
-            for (id, reader) in &state.readers {
-                if *id != self.id && &reader.version == version {
-                    facts.elsewhere.extend(reader.busy.iter().copied());
-                }
-            }
-            facts.spare = spare(state, version, now);
-        }
-        for waker in wake {
-            waker.wake();
-        }
-    }
-
-    /// Publish the pages this window still wants and those it is fetching.
-    #[cfg(test)]
-    fn sync(&self, wants: BTreeSet<u64>, busy: BTreeSet<u64>, waker: &Waker) {
-        let mut state = self.scheduler.state.lock().unwrap();
-        if let Some(reader) = state.readers.get_mut(&self.id) {
-            reader.wants = wants;
-            reader.busy = busy;
-            reader.waker = Some(waker.clone());
-        }
-    }
-
-    /// Selected pages offered since the last call.
-    #[cfg(test)]
-    fn take_offered(&self) -> VecDeque<PageResult> {
-        let mut state = self.scheduler.state.lock().unwrap();
-        state
-            .readers
-            .get_mut(&self.id)
-            .map(|reader| std::mem::take(&mut reader.offered))
-            .unwrap_or_default()
-    }
-
-    /// Pages that other windows of the same version are already selecting or
-    /// filling directly.
-    #[cfg(test)]
-    fn busy_elsewhere(&self) -> BTreeSet<u64> {
-        let state = self.scheduler.state.lock().unwrap();
-        let Some(version) = state.readers.get(&self.id).map(|r| &r.version) else {
-            return BTreeSet::new();
-        };
-        state
-            .readers
-            .iter()
-            .filter(|(id, reader)| **id != self.id && &reader.version == version)
-            .flat_map(|(_, reader)| reader.busy.iter().copied())
-            .collect()
-    }
-}
-
-impl Drop for WindowLease {
-    fn drop(&mut self) {
-        self.scheduler
-            .state
-            .lock()
-            .unwrap()
-            .readers
-            .remove(&self.id);
-    }
-}
-
-/// One provider selection over some window pages. The worker running it
-/// offers the selected page to every interested window, then drops it, which
-/// frees its flight on the provider contract for the next selection.
-pub(crate) struct Selection {
-    pub(crate) scheduler: Arc<Scheduler>,
-    pub(crate) version: ObjectVersion,
-    pub(crate) demand: racer_core::subscriptions::Demand,
-    /// The contract this selection holds a flight on, once issued.
-    contract: Mutex<Option<ContractKey>>,
-}
-
-impl Selection {
-    pub(crate) fn complete(&self, page: PageResult) -> Result<()> {
-        let number = page.plaintext.page().number;
-        if page.metadata.version != self.version || !self.demand.contains(number.0) {
-            return Err(Error::CorruptRecord);
-        }
-        page.validate_for(&PageId {
-            version: self.version.clone(),
-            number,
-        })?;
-        self.scheduler.offer(&self.version, &page);
-        Ok(())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn for_test(
-        scheduler: &Arc<Scheduler>,
-        version: ObjectVersion,
-        demand: racer_core::subscriptions::Demand,
-    ) -> Self {
-        Self {
-            scheduler: scheduler.clone(),
-            version,
-            demand,
-            contract: Mutex::new(None),
-        }
-    }
-}
-
-impl Drop for Selection {
-    fn drop(&mut self) {
-        if let Some(key) = self.contract.get_mut().unwrap().take() {
-            self.scheduler.release(&key);
-        }
-    }
-}
+use racer_core::read::window::PAGE_RETRIES;
+use racer_core::read::{self, PageDeadline};
 
 // Invalid credit transitions are client request errors, not configuration errors.
 fn window_error(error: flow_control::Error) -> Error {
@@ -477,8 +57,8 @@ fn window_error(error: flow_control::Error) -> Error {
 
 #[cfg(test)]
 pub(crate) fn client_page_budget_for_test(deadline: Instant) -> AcquisitionBudget {
-    PageBudget::Client { deadline }
-        .next_page(racer_io::Clock::host().now())
+    PageDeadline::Client { deadline }
+        .page_budget(racer_io::Clock::host().now())
         .unwrap()
 }
 
@@ -498,8 +78,6 @@ enum Io {
     /// A direct fill in sealed mode, which may return ciphertext for the
     /// host-read sink.
     FetchSealed(Operation<'static, Fetched>),
-    /// A provider selection; its page arrives through the scheduler's fan-out.
-    Select(Operation<'static, PageResult>),
 }
 
 /// A page the window holds under a handle until it is delivered or discarded.
@@ -548,13 +126,9 @@ pub struct RangeStream {
     /// The opening worker's detached driver queue.
     drivers: Rc<crate::drivers::DriverQueue>,
 
-    /// The cache retains nothing: no peer selections.
-    passthrough: bool,
-
     error: Option<Error>,
 
-    lease: Option<WindowLease>,
-
+    /// Client release credits, installed once by `configure_subscription`.
     credits: Option<Window<PageNumber>>,
 
     retained: BTreeMap<PageNumber, crate::memory::VerifiedPage>,
@@ -575,7 +149,7 @@ pub struct RangeStream {
 
     window_pages: usize,
 
-    budget: PageBudget,
+    page_deadline: PageDeadline,
 
     /// The window machine, built on first use from the settings above.
     window: Option<win::ReadWindow>,
@@ -585,7 +159,7 @@ pub struct RangeStream {
     /// Outstanding operations, polled each step.
     io: Vec<(EffectId, Io)>,
 
-    /// Pages fetched, probed or offered, by handle.
+    /// Pages fetched or probed, by handle.
     pages: BTreeMap<EffectId, Held>,
 
     /// Inputs produced without an operation (an operation that could not start).
@@ -593,17 +167,6 @@ pub struct RangeStream {
 
     /// Effects to apply, reused across steps.
     effects: Vec<win::Effect>,
-
-    /// Pages offered by the scheduler, not yet fed to the window.
-    offered: VecDeque<PageResult>,
-
-    /// Directly filled pages to fan out to other windows at the next exchange.
-    filled: Vec<PageResult>,
-
-    /// Scheduler facts from the latest exchange.
-    facts: win::Facts,
-    /// The cursor and per-slot interest classes the latest exchange published.
-    published: (u64, Vec<u8>),
 
     /// Failures without a core error, by page: the core sees them as `Internal`.
     failures: BTreeMap<u64, Error>,
@@ -651,7 +214,7 @@ impl RangeStreams {
         membership: Arc<crate::topology::Membership>,
         scope: RequestScope,
     ) -> Result<RangeStream> {
-        let budget = PageBudget::Client {
+        let page_deadline = PageDeadline::Client {
             deadline: scope.deadline.0,
         };
         scope.check()?;
@@ -666,9 +229,7 @@ impl RangeStreams {
         }
         Ok(RangeStream {
             drivers: self.drivers.clone(),
-            passthrough: false,
             error: None,
-            lease: None,
             credits: None,
             retained: BTreeMap::new(),
             metadata,
@@ -679,17 +240,13 @@ impl RangeStreams {
             directory: self.directory.clone(),
             delivery: self.delivery.clone(),
             window_pages: self.window_pages,
-            budget,
+            page_deadline,
             window: None,
             ids: EffectIds::new(),
             io: Vec::new(),
             pages: BTreeMap::new(),
             inputs: VecDeque::new(),
             effects: Vec::new(),
-            offered: VecDeque::new(),
-            filled: Vec::new(),
-            facts: win::Facts::default(),
-            published: (0, Vec::new()),
             failures: BTreeMap::new(),
             sealed: None,
             terminated: false,
@@ -703,19 +260,11 @@ impl RangeStream {
         self.range
     }
 
-    /// Fetch every page directly through its owner's flight, for a cache that
-    /// retains nothing. Selections would ask providers for retained copies.
-    /// Call before the subscription is configured.
-    pub(crate) fn set_passthrough(&mut self) {
-        self.passthrough = true;
-        self.window = None;
-    }
-
     /// Install exact page/byte release credits once, before delivery. The fetch
     /// window is the configured `range_window_pages`, further limited by the
     /// client's unreleased credits.
     pub fn configure_subscription(&mut self, pages: usize, bytes: u64) -> Result<()> {
-        if self.lease.is_some() {
+        if self.credits.is_some() {
             return Err(Error::InvalidRequest);
         }
         // Credits cover at least one page of the cluster page size. The ceiling
@@ -726,13 +275,7 @@ impl RangeStream {
             return Err(Error::InvalidRequest);
         }
         let credits = Window::new(pages, bytes, size).map_err(window_error)?;
-        let lease = self
-            .directory
-            .subscriptions
-            .open(self.metadata.version.clone())?;
         self.credits = Some(credits);
-        self.lease = Some(lease);
-        self.facts.leased = true;
         self.window = None;
         Ok(())
     }
@@ -760,8 +303,7 @@ impl RangeStream {
             end: self.range.last_page().0 + 1,
             window_pages: self.window_pages,
             sealed: self.sealed.is_some(),
-            passthrough: self.passthrough,
-            budget: self.budget,
+            deadline: self.page_deadline,
         };
         self.window
             .get_or_insert_with(|| win::ReadWindow::new(config))
@@ -789,7 +331,7 @@ impl RangeStream {
     /// Delivered leases consume client credit, not window slots; their full
     /// plaintext allocations remain admitted until released.
     pub(crate) fn poll_prefetch(&mut self, cx: &mut Context<'_>) {
-        if self.terminated || self.error.is_some() || self.lease.is_none() {
+        if self.terminated || self.error.is_some() || self.credits.is_none() {
             return;
         }
         if let Err(error) = self.step(cx) {
@@ -797,77 +339,22 @@ impl RangeStream {
         }
     }
 
-    /// One step of the fetch job: feed completions and offers to the window and
-    /// apply the work it plans until nothing changes, then exchange with the
-    /// node-wide scheduler once (more only while it offers pages).
+    /// One step of the fetch job: feed completions to the window and apply the
+    /// work it plans until nothing changes.
     fn step(&mut self, cx: &mut Context<'_>) -> Result<()> {
         let scope = self.operation_scope();
         scope.check()?;
-        // Offers that arrived since the last step go first, as they spare
-        // direct fills of their pages.
-        // Facts (pages busy elsewhere, spare flights) are refreshed once per
-        // step so admission sees other windows' current work.
-        self.exchange(cx);
         loop {
-            loop {
-                let mut changed = self.poll_io(cx, &scope);
-                changed |= self.feed_offered(&scope);
-                changed |= self.pump(&scope);
-                if !changed {
-                    break;
-                }
-            }
-            // Exchange again only when other windows would see a difference.
-            if self.filled.is_empty() && !self.interest_changed() {
-                return Ok(());
-            }
-            if !self.exchange(cx) {
+            let mut changed = self.poll_io(cx, &scope);
+            changed |= self.pump(&scope);
+            if !changed {
                 return Ok(());
             }
         }
-    }
-
-    /// Whether the window's per-slot interest differs from what the latest
-    /// exchange published.
-    fn interest_changed(&mut self) -> bool {
-        let Some(window) = self.window.as_ref() else {
-            return false;
-        };
-        let classes = window.slots().map(interest_class);
-        if window.cursor() != self.published.0
-            || window.slots().len() != self.published.1.len()
-            || !classes.eq(self.published.1.iter().copied())
-        {
-            return true;
-        }
-        false
-    }
-
-    /// Publish this window's interest and fan out its filled pages, take the
-    /// pages other selections offered it and refresh the scheduler facts, under
-    /// one scheduler lock. True when pages were offered.
-    fn exchange(&mut self, cx: &Context<'_>) -> bool {
-        let Some(lease) = self.lease.as_ref() else {
-            return false;
-        };
-        if let Some(window) = self.window.as_ref() {
-            self.published.0 = window.cursor();
-            self.published.1.clear();
-            self.published.1.extend(window.slots().map(interest_class));
-        }
-        lease.exchange(
-            self.window.as_ref(),
-            &mut self.filled,
-            &self.metadata.version,
-            cx.waker(),
-            &mut self.offered,
-            &mut self.facts,
-        );
-        !self.offered.is_empty()
     }
 
     /// Plan new work: refill the window within client credits, then direct
-    /// fills and selections.
+    /// fills.
     fn pump(&mut self, scope: &RequestScope) -> bool {
         let now = self.scope.clock().now();
         self.window();
@@ -879,7 +366,6 @@ impl RangeStream {
         let mut effects = std::mem::take(&mut self.effects);
         window.pump(
             now,
-            &self.facts,
             |number| reserve(&range, credits, PageNumber(number)),
             &mut self.ids,
             &mut effects,
@@ -919,16 +405,16 @@ impl RangeStream {
                 win::Effect::Fetch {
                     id,
                     page,
-                    budget,
+                    deadline,
                     sealed: _,
                     retry,
-                } => self.start_fetch(id, PageNumber(page), budget.build(), retry, scope),
-                win::Effect::Select {
+                } => self.start_fetch(
                     id,
-                    intervals,
-                    pages: _,
-                    budget,
-                } => self.start_selection(id, intervals, budget.build(), scope),
+                    PageNumber(page),
+                    AcquisitionBudget::new(deadline, read::PAGE_ATTEMPTS),
+                    retry,
+                    scope,
+                ),
                 win::Effect::Discard(handle) => {
                     self.pages.remove(&handle);
                 }
@@ -1029,57 +515,6 @@ impl RangeStream {
         self.io.push((id, io));
     }
 
-    /// Select pages from a peer provider. A selection that cannot start leaves
-    /// its pages to direct fills; the stream's own cancellation is fatal.
-    fn start_selection(
-        &mut self,
-        id: EffectId,
-        intervals: Vec<std::ops::Range<u64>>,
-        budget: AcquisitionBudget,
-        scope: &RequestScope,
-    ) {
-        use flow_control::subscriptions::Interval;
-        let intervals = intervals
-            .into_iter()
-            .map(|r| Interval {
-                start: r.start,
-                end: r.end,
-            })
-            .collect();
-        let Some(demand) = racer_core::subscriptions::Demand::new(intervals) else {
-            self.inputs
-                .push_back(win::Input::Cancel(read::Error::InvalidRequest));
-            return;
-        };
-        let selection = Selection {
-            scheduler: self.directory.subscriptions.clone(),
-            version: self.metadata.version.clone(),
-            demand,
-            contract: Mutex::new(None),
-        };
-        let mut child_scope = scope.clone();
-        child_scope.deadline.0 = budget.deadline();
-        match self.directory.start_selection(
-            self.metadata.version.clone(),
-            selection,
-            self.membership.clone(),
-            &self.context,
-            &child_scope,
-            budget,
-        ) {
-            Ok(operation) => self.io.push((id, Io::Select(operation))),
-            Err(error @ (Error::Canceled | Error::DeadlineExceeded)) => {
-                let error = read::Error::try_from(error).unwrap_or(read::Error::Canceled);
-                self.inputs.push_back(win::Input::Cancel(error));
-            }
-            Err(_) => self.inputs.push_back(win::Input::Selected {
-                id,
-                ok: false,
-                started: false,
-            }),
-        }
-    }
-
     /// The core error for a page failure. Errors without a core counterpart
     /// reach the window as `Internal` and are restored when the page fails the
     /// read.
@@ -1129,19 +564,6 @@ impl RangeStream {
                     Poll::Pending => None,
                     Poll::Ready(result) => Some(self.fetched(id, result)),
                 },
-                Io::Select(select) => match select.as_mut().poll(cx) {
-                    // The selected page was already offered. Pages the provider
-                    // did not send may be selected again; after a failure,
-                    // including the selection's own deadline, they are only
-                    // filled directly. The stream's cancellation and deadline
-                    // are checked by `step`.
-                    Poll::Pending => None,
-                    Poll::Ready(result) => Some(win::Input::Selected {
-                        id,
-                        ok: result.is_ok(),
-                        started: true,
-                    }),
-                },
             };
             let Some(input) = input else {
                 index += 1;
@@ -1154,9 +576,8 @@ impl RangeStream {
         changed
     }
 
-    /// The input for a finished direct fill. A filled plaintext page also goes
-    /// to other windows of the version; a sealed page is checked against the
-    /// pin now.
+    /// The input for a finished direct fill. A sealed page is checked against
+    /// the pin now.
     fn fetched(&mut self, id: EffectId, result: Result<Fetched>) -> win::Input {
         let number = self.number_of(id);
         let result = match result {
@@ -1167,9 +588,6 @@ impl RangeStream {
                     .and_then(|number| self.validate(&page, number));
                 match checked {
                     Ok(()) => {
-                        if self.lease.is_some() {
-                            self.filled.push(page.clone());
-                        }
                         self.pages.insert(id, Held::Page(WindowPage::new(page)));
                         Ok(win::Fetched::Page)
                     }
@@ -1206,58 +624,20 @@ impl RangeStream {
         Some(PageNumber(window.cursor() + index as u64))
     }
 
-    /// Accept pages that any selection of this version offered to this window.
-    fn feed_offered(&mut self, scope: &RequestScope) -> bool {
-        let mut changed = false;
-        while let Some(page) = self.offered.pop_front() {
-            let number = page.plaintext.page().number;
-            if self.validate(&page, number).is_err() {
-                continue;
-            }
-            let handle = self.ids.allocate();
-            self.pages
-                .insert(handle, Held::Page(WindowPage::new(page.clone())));
-            let discarded = self.effects.len();
-            self.window();
-            let Some(window) = self.window.as_mut() else {
-                continue;
-            };
-            let mut effects = std::mem::take(&mut self.effects);
-            let _ = window.on(
-                win::Input::Offered {
-                    page: number.0,
-                    handle,
-                },
-                true,
-                &mut effects,
-            );
-            let accepted = !effects[discarded..].contains(&win::Effect::Discard(handle));
-            self.apply(&mut effects, scope);
-            self.effects = effects;
-            if accepted {
-                // Selected pages are accepted unobserved on their owner; record
-                // this reader's interest once it takes the page.
-                self.directory.observe_verified(&self.drivers, page, scope);
-                changed = true;
-            }
-        }
-        changed
-    }
-
     /// Only client HTTP delivery may release the initial operation deadline after
     /// acquiring the first slice. Already admitted pages retain their original deadlines
     /// and retry budgets; only newly admitted, distinct pages get child scopes.
     pub(crate) fn enable_progress(&mut self, timeout: Duration) {
-        if matches!(self.budget, PageBudget::Client { .. }) {
-            self.budget = PageBudget::Progressing { timeout };
+        if matches!(self.page_deadline, PageDeadline::Client { .. }) {
+            self.page_deadline = PageDeadline::Progressing { timeout };
             if let Some(window) = self.window.as_mut() {
-                window.set_budget(self.budget);
+                window.set_deadline(self.page_deadline);
             }
         }
     }
     fn operation_scope(&self) -> RequestScope {
         let mut scope = self.scope.clone();
-        if let PageBudget::Progressing { timeout } = self.budget {
+        if let PageDeadline::Progressing { timeout } = self.page_deadline {
             scope.deadline.0 = scope.clock().now() + timeout;
         }
         scope
@@ -1311,7 +691,7 @@ impl RangeStream {
                 self.terminate();
                 return Err(error);
             }
-            if self.lease.is_none() {
+            if self.credits.is_none() {
                 self.terminate();
                 return Err(Error::InvalidRequest);
             }
@@ -1342,10 +722,7 @@ impl RangeStream {
         self.terminated = true;
         self.pages.clear();
         self.inputs.clear();
-        self.offered.clear();
-        self.filled.clear();
         self.retained.clear();
-        self.lease = None;
         self.credits = None;
     }
 
@@ -1420,7 +797,7 @@ impl RangeStream {
             .map_err(window_error)
     }
 
-    /// Pages admitted into the window: fetched, being fetched or selected.
+    /// Pages admitted into the window: fetched or being fetched.
     pub fn buffered_pages(&self) -> usize {
         self.window.as_ref().map_or(0, |window| {
             window
@@ -1428,10 +805,7 @@ impl RangeStream {
                 .filter(|slot| {
                     matches!(
                         slot,
-                        win::Slot::Fetching(_)
-                            | win::Slot::Selecting(_)
-                            | win::Slot::Ready { .. }
-                            | win::Slot::Failed(_)
+                        win::Slot::Fetching(_) | win::Slot::Ready { .. } | win::Slot::Failed(_)
                     )
                 })
                 .count()
@@ -1444,14 +818,9 @@ impl RangeStream {
 #[allow(clippy::large_enum_variant)]
 enum TestSlot {
     Probing(Operation<'static, Option<PageResult>>),
-    Missing {
-        select: bool,
-    },
     Fetching(Operation<'static, PageResult>),
     FetchingSealed(Operation<'static, Fetched>),
     Sealed(Box<SealedPage>),
-    /// Covered by a selection that never completes.
-    Selecting,
     Ready(Result<PageResult>),
 }
 
@@ -1474,7 +843,6 @@ impl RangeStream {
                 self.io.push((id, Io::Probe(probe)));
                 win::Slot::Probing(id)
             }
-            TestSlot::Missing { select } => win::Slot::Missing { select },
             TestSlot::Fetching(fetch) => {
                 self.io.push((id, Io::Fetch(fetch)));
                 win::Slot::Fetching(id)
@@ -1490,7 +858,6 @@ impl RangeStream {
                     sealed: true,
                 }
             }
-            TestSlot::Selecting => win::Slot::Selecting(id),
             TestSlot::Ready(Ok(page)) => match self.validate(&page, PageNumber(number)) {
                 Ok(()) => {
                     self.pages.insert(id, Held::Page(WindowPage::new(page)));
@@ -1506,17 +873,6 @@ impl RangeStream {
         self.window().place(index, slot);
     }
 
-    /// Script one selection over window `pages`, waiting on `operation`.
-    fn inject_selection(&mut self, pages: &[u64], operation: Operation<'static, PageResult>) {
-        let id = self.ids.allocate();
-        let cursor = self.window().cursor();
-        for number in pages {
-            self.window()
-                .place((number - cursor) as usize, win::Slot::Selecting(id));
-        }
-        self.io.push((id, Io::Select(operation)));
-    }
-
     fn slot(&self, index: usize) -> win::Slot {
         *self.window.as_ref().unwrap().slots().nth(index).unwrap()
     }
@@ -1525,10 +881,6 @@ impl RangeStream {
         self.window
             .as_ref()
             .map_or(0, |window| window.slots().count())
-    }
-
-    fn selections(&self) -> usize {
-        self.window.as_ref().map_or(0, win::ReadWindow::selections)
     }
 
     fn direct_ahead(&mut self) -> usize {
@@ -1540,44 +892,6 @@ impl RangeStream {
     fn poll_slots(&mut self, cx: &mut Context<'_>) -> bool {
         let scope = self.operation_scope();
         self.poll_io(cx, &scope)
-    }
-
-    /// The selections a pump would start now, as their page sets. Their
-    /// operations are not started; the planned pages stay selecting.
-    fn plan_selections(&mut self) -> Vec<BTreeSet<u64>> {
-        let waker = futures::task::noop_waker();
-        self.exchange(&Context::from_waker(&waker));
-        let now = self.scope.clock().now();
-        let facts = self.facts.clone();
-        let mut effects = Vec::new();
-        self.window();
-        let window = self.window.as_mut().unwrap();
-        window.pump(now, &facts, |_| false, &mut self.ids, &mut effects);
-        effects
-            .into_iter()
-            .filter_map(|effect| match effect {
-                win::Effect::Select { pages, .. } => Some(pages),
-                _ => None,
-            })
-            .collect()
-    }
-
-    /// The selectable holes a selection limited to `limit` pages would
-    /// demand, excluding pages selected `elsewhere`.
-    fn selection_demand(
-        &mut self,
-        elsewhere: &BTreeSet<u64>,
-        limit: usize,
-    ) -> Option<(Vec<std::ops::Range<u64>>, BTreeSet<u64>)> {
-        let window = self.window();
-        let kinds = window.slots().map(win::Slot::kind).collect::<Vec<_>>();
-        read::selection_demand(
-            &kinds,
-            window.cursor(),
-            |number| elsewhere.contains(&number),
-            limit,
-            racer_core::subscriptions::MAX_DEMAND_INTERVALS,
-        )
     }
 }
 
@@ -1617,16 +931,6 @@ fn with_backoff<T: 'static>(
         }
         result
     })
-}
-
-/// How a slot shows in the scheduler: wanted, busy, both or neither.
-fn interest_class(slot: &win::Slot) -> u8 {
-    match slot {
-        win::Slot::Probing(_) | win::Slot::Missing { .. } => 1,
-        win::Slot::Fetching(_) => 2,
-        win::Slot::Selecting(_) => 3,
-        win::Slot::Ready { .. } | win::Slot::Failed(_) => 0,
-    }
 }
 
 /// Reserve the client credit of one window page, if it fits. Window pages plus
@@ -1693,7 +997,7 @@ pub(super) mod tests {
     use racer_wire::control::MembershipVersion;
 
     struct Fixture {
-        admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
+        admission: Rc<crate::admission::Quotas>,
         streams: RangeStreams,
     }
 
@@ -1741,7 +1045,7 @@ pub(super) mod tests {
         }
     }
     pub(crate) fn page_result(
-        admission: &flow_control::Quotas<AdmissionPolicy>,
+        admission: &crate::admission::Quotas,
         metadata: &ObjectMetadata,
         number: u64,
     ) -> PageResult {
@@ -1755,7 +1059,7 @@ pub(super) mod tests {
 
     /// Page `number` of `metadata` cut at `size`.
     pub(crate) fn page_result_sized(
-        admission: &flow_control::Quotas<AdmissionPolicy>,
+        admission: &crate::admission::Quotas,
         metadata: &ObjectMetadata,
         number: u64,
         size: racer_wire::object::PageSize,
@@ -1809,9 +1113,9 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn sealed_reads_fill_their_whole_window_directly() {
+    fn reads_fill_their_whole_window_directly() {
         let env = racer_io::Env::host();
-        for (window, sealed) in [(1, 1), (2, 1), (8, 7)] {
+        for (window, ahead) in [(1, 1), (2, 1), (8, 7)] {
             let f = Fixture::new(
                 &env,
                 crate::test_support::cluster::config(false).limits,
@@ -1824,31 +1128,9 @@ pub(super) mod tests {
                 RequestScope::host(RequestId([9; 16]), Instant::now() + Duration::from_secs(60))
                     .unwrap();
             let mut stream = f.open(&metadata, range, scope);
-            assert_eq!(stream.direct_ahead(), DIRECT_AHEAD);
+            assert_eq!(stream.direct_ahead(), ahead, "window {window}");
             stream.set_sealed(SealedTarget::host()).unwrap();
-            assert_eq!(stream.direct_ahead(), sealed, "window {window}");
-        }
-    }
-
-    #[test]
-    fn passthrough_reads_fill_their_whole_window_directly() {
-        let env = racer_io::Env::host();
-        for (window, passthrough) in [(1, 1), (2, 1), (8, 7)] {
-            let f = Fixture::new(
-                &env,
-                crate::test_support::cluster::config(false).limits,
-                window,
-            );
-            let mut metadata = metadata();
-            metadata.length = 16 * PAGE_BYTES;
-            let range = ByteRange::From(0).resolve(metadata.length).unwrap();
-            let scope =
-                RequestScope::host(RequestId([9; 16]), Instant::now() + Duration::from_secs(60))
-                    .unwrap();
-            let mut stream = f.open(&metadata, range, scope);
-            assert_eq!(stream.direct_ahead(), DIRECT_AHEAD);
-            stream.set_passthrough();
-            assert_eq!(stream.direct_ahead(), passthrough, "window {window}");
+            assert_eq!(stream.direct_ahead(), ahead, "sealed window {window}");
         }
     }
 
@@ -2090,70 +1372,10 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn optional_remote_observation_never_blocks_ready_delivery_or_duplicates_on_repoll() {
-        let env = racer_io::Env::host();
-        for repoll in [false, true] {
-            let f = Fixture::new(&env, crate::test_support::cluster::config(false).limits, 2);
-            let queue = f.streams.drivers.clone();
-            let directory = f.streams.directory();
-            assert_eq!(directory.test_observation_mailbox(), 0);
-            let mut metadata = metadata();
-            metadata.length = 3;
-            let scope = RequestScope::host(
-                RequestId([12; 16]),
-                Instant::now() + Duration::from_secs(60),
-            )
-            .unwrap();
-            let mut stream = f.open(
-                &metadata,
-                ByteRange::From(0).resolve(3).unwrap(),
-                scope.clone(),
-            );
-            stream.configure_subscription(1, PAGE_BYTES).unwrap();
-            let mut cx = Context::from_waker(futures::task::noop_waker_ref());
-            stream.inject(TestSlot::Selecting);
-            stream.exchange(&cx);
-            let demand = racer_core::subscriptions::Demand::new(vec![
-                flow_control::subscriptions::Interval { start: 0, end: 1 },
-            ])
-            .unwrap();
-            Selection::for_test(&directory.subscriptions, metadata.version.clone(), demand)
-                .complete(page_result(&f.admission, &metadata, 0))
-                .unwrap();
-            if repoll {
-                stream.poll_prefetch(&mut cx);
-                stream.poll_prefetch(&mut cx);
-                assert!(matches!(stream.slot(0), win::Slot::Ready { .. }));
-            }
-            // No endpoint is ever polled. A continuous next_slice future must
-            // still deliver immediately with the accepted hint unanswered.
-            let mut next = stream.next_slice();
-            let reader = match next.as_mut().poll(&mut cx) {
-                Poll::Ready(Ok(Some(reader))) => reader,
-                other => panic!(
-                    "optional owner receipt blocked ready page (repoll {repoll}): {:?}",
-                    other.map(|result| result.map(|reader| reader.is_some()))
-                ),
-            };
-            assert_eq!(reader.slice().length, 3);
-            drop(next);
-            assert_eq!(directory.test_observation_mailbox(), 1);
-            assert_eq!(queue.pending(), 1);
-            scope.cancel().unwrap();
-            queue.poll(&mut cx, 8);
-            assert_eq!(queue.pending(), 0);
-            assert_eq!(reader.slice().length, 3);
-            drop(reader);
-            directory.simulation_crash();
-        }
-    }
-
-    #[test]
     fn credit_starved_stream_cancel_detaches_demand() {
         let env = racer_io::Env::host();
         let f = Fixture::new(&env, crate::test_support::cluster::config(false).limits, 1);
         let admission = &f.admission;
-        let directory = &f.streams.directory;
         let metadata = metadata();
         let range = ByteRange::From(0).resolve(metadata.length).unwrap();
         let scope =
@@ -2170,25 +1392,20 @@ pub(super) mod tests {
         assert!(stream.next_slice().as_mut().poll(&mut cx).is_pending());
         assert_eq!(stream.slot_count(), 0, "no credit admits no window page");
         drop(first);
-        assert!(matches!(
-            directory.subscriptions.open(metadata.version.clone()),
-            Err(Error::Overloaded)
-        ));
         futures::executor::block_on(stream.cancel()).unwrap();
         assert!(scope.cancellation.is_canceled());
-        assert!(stream.lease.is_none());
+        assert!(stream.credits.is_none());
         assert!(stream.retained.is_empty());
-        assert!(directory.subscriptions.open(metadata.version).is_ok());
     }
     #[test]
     fn client_page_progress_outlives_attempt_totals_without_refilling_retries() {
         let deadline = Instant::now() + std::time::Duration::from_secs(60);
-        let budget = PageBudget::Client { deadline };
+        let budget = PageDeadline::Client { deadline };
         // A remote page transfers acquisition credits to its destination. The
         // spend cannot accumulate into a range-length limit, and unused credits
         // cannot grow later pages.
         for _ in 0..100 {
-            let mut page = budget.next_page(racer_io::Clock::host().now()).unwrap();
+            let mut page = budget.page_budget(racer_io::Clock::host().now()).unwrap();
             assert_eq!(page.remaining_attempts(), 8);
             assert_eq!(page.begin_attempt(Instant::now(), deadline), Ok(deadline));
             let mut remote = page.partition(4).unwrap();
@@ -2200,7 +1417,7 @@ pub(super) mod tests {
                 Err(racer_core::read::Error::Unavailable)
             );
         }
-        let mut page = budget.next_page(racer_io::Clock::host().now()).unwrap();
+        let mut page = budget.page_budget(racer_io::Clock::host().now()).unwrap();
         for _ in 0..8 {
             page.begin_attempt(Instant::now(), deadline).unwrap();
         }
@@ -2212,11 +1429,11 @@ pub(super) mod tests {
             page.begin_attempt(deadline, deadline),
             Err(racer_core::read::Error::DeadlineExceeded)
         );
-        let expired = PageBudget::Client {
+        let expired = PageDeadline::Client {
             deadline: Instant::now(),
         };
         assert!(matches!(
-            expired.next_page(racer_io::Clock::host().now()),
+            expired.page_budget(racer_io::Clock::host().now()),
             Err(racer_core::read::Error::DeadlineExceeded)
         ));
     }
@@ -2244,8 +1461,8 @@ pub(super) mod tests {
             // A full pending window must prevent admission of page two onward.
             for _ in 0..2 {
                 let mut budget = stream
-                    .budget
-                    .next_page(racer_io::Clock::host().now())
+                    .page_deadline
+                    .page_budget(racer_io::Clock::host().now())
                     .unwrap();
                 let attempts = attempts.clone();
                 let gate = gate.clone();
@@ -2330,7 +1547,7 @@ pub(super) mod tests {
     fn stream_with_budget(
         f: &Fixture,
         metadata: &ObjectMetadata,
-        budget: PageBudget,
+        budget: PageDeadline,
     ) -> RangeStream {
         let scope =
             RequestScope::host(RequestId([5; 16]), Instant::now() + Duration::from_secs(60))
@@ -2341,7 +1558,7 @@ pub(super) mod tests {
             scope,
         );
         stream.configure_subscription(2, 2 * PAGE_BYTES).unwrap();
-        stream.budget = budget;
+        stream.page_deadline = budget;
         stream
     }
     /// Sealed fills retry `Overloaded` and `Unavailable` like plaintext fills instead of
@@ -2351,31 +1568,31 @@ pub(super) mod tests {
         let env = racer_io::Env::host();
         let f = Fixture::new(&env, crate::test_support::cluster::config(false).limits, 2);
         let deadline = Instant::now() + Duration::from_secs(60);
-        let mut stream = stream_with_budget(&f, &metadata(), PageBudget::Client { deadline });
+        let mut stream = stream_with_budget(&f, &metadata(), PageDeadline::Client { deadline });
         let mut cx = Context::from_waker(futures::task::noop_waker_ref());
         let failing =
             |error| -> TestSlot { TestSlot::FetchingSealed(Box::pin(async move { Err(error) })) };
         stream.inject(failing(Error::Overloaded));
         assert!(stream.poll_slots(&mut cx));
-        assert_eq!(stream.slot(0), win::Slot::Missing { select: false });
+        assert_eq!(stream.slot(0), win::Slot::Missing);
         // The first `Overloaded` is uncapped, so all `Unavailable` retries remain.
         for _ in 0..PAGE_RETRIES {
             stream.place(0, failing(Error::Unavailable));
             stream.poll_slots(&mut cx);
-            assert_eq!(stream.slot(0), win::Slot::Missing { select: false });
+            assert_eq!(stream.slot(0), win::Slot::Missing);
         }
         // Local pressure is waited out past the `Unavailable` cap.
         for _ in 0..PAGE_RETRIES {
             stream.place(0, failing(Error::Overloaded));
             stream.poll_slots(&mut cx);
-            assert_eq!(stream.slot(0), win::Slot::Missing { select: false });
+            assert_eq!(stream.slot(0), win::Slot::Missing);
         }
         // The page's `Unavailable` retries are spent: the failure now reaches the reader.
         stream.place(0, failing(Error::Unavailable));
         stream.poll_slots(&mut cx);
         assert_eq!(stream.slot(0), win::Slot::Failed(read::Error::Unavailable));
         // A non-transient failure is not retried.
-        let mut stream = stream_with_budget(&f, &metadata(), PageBudget::Client { deadline });
+        let mut stream = stream_with_budget(&f, &metadata(), PageDeadline::Client { deadline });
         stream.inject(failing(Error::OriginForbidden));
         stream.poll_slots(&mut cx);
         assert_eq!(
@@ -2388,24 +1605,24 @@ pub(super) mod tests {
         let env = racer_io::Env::host();
         let f = Fixture::new(&env, crate::test_support::cluster::config(false).limits, 2);
         let deadline = Instant::now() + Duration::from_secs(60);
-        let mut stream = stream_with_budget(&f, &metadata(), PageBudget::Client { deadline });
+        let mut stream = stream_with_budget(&f, &metadata(), PageDeadline::Client { deadline });
         let mut cx = Context::from_waker(futures::task::noop_waker_ref());
         let failing =
             |error| -> TestSlot { TestSlot::Fetching(Box::pin(async move { Err(error) })) };
         stream.inject(failing(Error::Overloaded));
         stream.poll_slots(&mut cx);
-        assert_eq!(stream.slot(0), win::Slot::Missing { select: false });
+        assert_eq!(stream.slot(0), win::Slot::Missing);
         // The first `Overloaded` is uncapped, so all `Unavailable` retries remain.
         for _ in 0..PAGE_RETRIES {
             stream.place(0, failing(Error::Unavailable));
             stream.poll_slots(&mut cx);
-            assert_eq!(stream.slot(0), win::Slot::Missing { select: false });
+            assert_eq!(stream.slot(0), win::Slot::Missing);
         }
         // Local pressure is waited out past the `Unavailable` cap.
         for _ in 0..PAGE_RETRIES {
             stream.place(0, failing(Error::Overloaded));
             stream.poll_slots(&mut cx);
-            assert_eq!(stream.slot(0), win::Slot::Missing { select: false });
+            assert_eq!(stream.slot(0), win::Slot::Missing);
         }
         // The page's `Unavailable` retries are spent: the failure now reaches the reader.
         stream.place(0, failing(Error::Unavailable));
@@ -2505,7 +1722,7 @@ pub(super) mod tests {
         let env = racer_io::Env::host();
         let f = Fixture::new(&env, crate::test_support::cluster::config(false).limits, 2);
         let deadline = Instant::now() + Duration::from_secs(60);
-        let mut stream = stream_with_budget(&f, &metadata(), PageBudget::Client { deadline });
+        let mut stream = stream_with_budget(&f, &metadata(), PageDeadline::Client { deadline });
         let mut cx = Context::from_waker(futures::task::noop_waker_ref());
         stream.inject(TestSlot::Fetching(Box::pin(async move {
             Err(Error::CorruptRecord)
@@ -2530,7 +1747,7 @@ pub(super) mod tests {
         let deadline = Instant::now() + Duration::from_secs(60);
         let mut metadata = metadata();
         metadata.length = 3;
-        let mut stream = stream_with_budget(&f, &metadata, PageBudget::Client { deadline });
+        let mut stream = stream_with_budget(&f, &metadata, PageDeadline::Client { deadline });
         let dropped = Rc::new(std::cell::Cell::new(false));
         let guard = Dropped(dropped.clone());
         stream.inject(TestSlot::Fetching(Box::pin(async move {
@@ -2548,7 +1765,7 @@ pub(super) mod tests {
         let env = racer_io::Env::host();
         let f = Fixture::new(&env, crate::test_support::cluster::config(false).limits, 2);
         let deadline = Instant::now() + Duration::from_secs(60);
-        let mut stream = stream_with_budget(&f, &metadata(), PageBudget::Client { deadline });
+        let mut stream = stream_with_budget(&f, &metadata(), PageDeadline::Client { deadline });
         // The head probe misses only after the later page has already failed.
         let gate = Rc::new(std::cell::Cell::new(false));
         let opened = gated(gate.clone());
@@ -2573,9 +1790,7 @@ pub(super) mod tests {
         assert!(
             matches!(
                 stream.slot(0),
-                win::Slot::Fetching(_)
-                    | win::Slot::Failed(_)
-                    | win::Slot::Missing { select: false }
+                win::Slot::Fetching(_) | win::Slot::Failed(_) | win::Slot::Missing
             ),
             "the head must not be left without work"
         );
@@ -2583,7 +1798,6 @@ pub(super) mod tests {
             stream.slot(1),
             win::Slot::Failed(read::Error::VersionUnavailable)
         );
-        assert_eq!(stream.selections(), 0);
         // Once the head arrives it is delivered, then the failure ends the stream.
         stream.place(
             0,
@@ -2604,7 +1818,7 @@ pub(super) mod tests {
         let f = Fixture::new(&env, crate::test_support::cluster::config(false).limits, 2);
         let metadata = metadata();
         let deadline = Instant::now() + Duration::from_secs(60);
-        let mut stream = stream_with_budget(&f, &metadata, PageBudget::Client { deadline });
+        let mut stream = stream_with_budget(&f, &metadata, PageDeadline::Client { deadline });
         let gate = Rc::new(std::cell::Cell::new(false));
         let opened = gated(gate.clone());
         let head = page_result(&f.admission, &metadata, 0);
@@ -2618,7 +1832,6 @@ pub(super) mod tests {
         assert!(stream.next_slice().as_mut().poll(&mut cx).is_pending());
         // The memory hit is ready ahead of the head and started no fill.
         assert!(matches!(stream.slot(1), win::Slot::Ready { .. }));
-        assert_eq!(stream.selections(), 0);
         gate.set(true);
         for number in 0..2 {
             let Poll::Ready(Ok(Some(reader))) = stream.next_slice().as_mut().poll(&mut cx) else {
@@ -2662,258 +1875,6 @@ pub(super) mod tests {
             panic!("the buffered page follows without another fetch");
         };
         assert_eq!(reader.slice().page, PageNumber(1));
-    }
-    #[test]
-    fn selection_fanout_reaches_every_window_that_wants_the_page() {
-        let env = racer_io::Env::host();
-        let f = Fixture::new(&env, crate::test_support::cluster::config(false).limits, 4);
-        let metadata = metadata();
-        let mut streams = (0..2)
-            .map(|_| {
-                let mut stream = f.open(
-                    &metadata,
-                    ByteRange::From(0).resolve(metadata.length).unwrap(),
-                    RequestScope::host(
-                        RequestId([4; 16]),
-                        Instant::now() + Duration::from_secs(60),
-                    )
-                    .unwrap(),
-                );
-                stream.configure_subscription(2, 2 * PAGE_BYTES).unwrap();
-                stream.inject(TestSlot::Ready(Ok(page_result(&f.admission, &metadata, 0))));
-                stream.inject(TestSlot::Selecting);
-                stream
-            })
-            .collect::<Vec<_>>();
-        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
-        for stream in &mut streams {
-            stream.poll_prefetch(&mut cx);
-            assert!(matches!(stream.slot(1), win::Slot::Selecting(_)));
-        }
-        assert_eq!(
-            streams[0].lease.as_ref().unwrap().busy_elsewhere(),
-            BTreeSet::from([1])
-        );
-        let demand =
-            racer_core::subscriptions::Demand::new(vec![flow_control::subscriptions::Interval {
-                start: 1,
-                end: 2,
-            }])
-            .unwrap();
-        let selection = Selection::for_test(
-            &f.streams.directory.subscriptions,
-            metadata.version.clone(),
-            demand,
-        );
-        // Pages outside the demand are refused.
-        assert_eq!(
-            selection.complete(page_result(&f.admission, &metadata, 0)),
-            Err(Error::CorruptRecord)
-        );
-        selection
-            .complete(page_result(&f.admission, &metadata, 1))
-            .unwrap();
-        for stream in &mut streams {
-            stream.poll_prefetch(&mut cx);
-            assert!(matches!(stream.slot(1), win::Slot::Ready { .. }));
-            for number in 0..2 {
-                let Poll::Ready(Ok(Some(reader))) = stream.next_slice().as_mut().poll(&mut cx)
-                else {
-                    panic!("page {number} deliverable");
-                };
-                assert_eq!(reader.slice().page, PageNumber(number));
-            }
-        }
-    }
-    #[test]
-    fn selection_failure_returns_pages_to_direct_fill_and_cancellation_is_fatal() {
-        let env = racer_io::Env::host();
-        let f = Fixture::new(&env, crate::test_support::cluster::config(false).limits, 2);
-        let metadata = metadata();
-        for error in [
-            Error::Unavailable,
-            Error::Overloaded,
-            Error::Canceled,
-            Error::DeadlineExceeded,
-        ] {
-            let scope =
-                RequestScope::host(RequestId([3; 16]), Instant::now() + Duration::from_secs(60))
-                    .unwrap();
-            let mut stream = f.open(
-                &metadata,
-                ByteRange::From(0).resolve(metadata.length).unwrap(),
-                scope.clone(),
-            );
-            stream.configure_subscription(2, 2 * PAGE_BYTES).unwrap();
-            stream.inject(TestSlot::Ready(Ok(page_result(&f.admission, &metadata, 0))));
-            stream.inject(TestSlot::Missing { select: true });
-            stream.inject_selection(&[1], Box::pin(async move { Err(error) }));
-            let mut cx = Context::from_waker(futures::task::noop_waker_ref());
-            // A selection's own failure, even of its child deadline, is not
-            // the stream's.
-            assert!(stream.poll_slots(&mut cx));
-            assert_eq!(stream.selections(), 0);
-            assert_eq!(stream.slot(1), win::Slot::Missing { select: false });
-            // The page is no longer offered for selection, only for a direct fill.
-            assert!(
-                stream
-                    .selection_demand(&BTreeSet::new(), usize::MAX)
-                    .is_none()
-            );
-            // Canceling the stream itself is fatal.
-            scope.cancel().unwrap();
-            stream.poll_prefetch(&mut cx);
-            assert_eq!(stream.error, Some(Error::Canceled));
-        }
-    }
-    #[test]
-    fn passthrough_stream_issues_no_selection() {
-        let env = racer_io::Env::host();
-        let f = Fixture::new(&env, crate::test_support::cluster::config(false).limits, 4);
-        let mut metadata = metadata();
-        metadata.length = 4 * PAGE_BYTES;
-        for passthrough in [false, true] {
-            let mut stream = f.open(
-                &metadata,
-                ByteRange::From(0).resolve(metadata.length).unwrap(),
-                RequestScope::host(RequestId([3; 16]), Instant::now() + Duration::from_secs(60))
-                    .unwrap(),
-            );
-            if passthrough {
-                stream.set_passthrough();
-            }
-            stream.configure_subscription(4, 4 * PAGE_BYTES).unwrap();
-            for _ in 0..4 {
-                stream.inject(TestSlot::Missing { select: true });
-            }
-            // Selections ask providers for retained copies; passthrough
-            // pages are each fetched through their owner's flight instead.
-            assert_eq!(
-                stream.plan_selections().is_empty(),
-                passthrough,
-                "passthrough={passthrough}"
-            );
-        }
-    }
-    #[test]
-    fn read_keeps_disjoint_selections_in_flight_up_to_spare_granted_flights() {
-        let env = racer_io::Env::host();
-        let f = Fixture::new(&env, crate::test_support::cluster::config(false).limits, 10);
-        let mut metadata = metadata();
-        metadata.length = 10 * PAGE_BYTES;
-        let open = || {
-            let mut stream = f.open(
-                &metadata,
-                ByteRange::From(0).resolve(metadata.length).unwrap(),
-                RequestScope::host(RequestId([5; 16]), Instant::now() + Duration::from_secs(60))
-                    .unwrap(),
-            );
-            stream.configure_subscription(10, 10 * PAGE_BYTES).unwrap();
-            for _ in 0..10 {
-                stream.inject(TestSlot::Missing { select: true });
-            }
-            stream
-        };
-        // The head and `DIRECT_AHEAD` pages are filled directly; selections
-        // cover the rest. Before any provider grants more than one flight, a
-        // read runs one selection over every selectable hole.
-        assert_eq!(DIRECT_AHEAD, 1);
-        let mut stream = open();
-        assert_eq!(stream.plan_selections(), vec![BTreeSet::from_iter(2..10)]);
-        drop(stream);
-        // A grant of several flights on a contract of the version lets the
-        // read split its holes over several concurrent selections.
-        let scheduler = &f.streams.directory.subscriptions;
-        let provider = racer_wire::control::NodeId("provider".into());
-        let granted = Selection::for_test(
-            scheduler,
-            metadata.version.clone(),
-            racer_core::subscriptions::Demand::new(vec![flow_control::subscriptions::Interval {
-                start: 0,
-                end: 1,
-            }])
-            .unwrap(),
-        );
-        scheduler
-            .contract(
-                &granted,
-                MembershipVersion(1),
-                provider.clone(),
-                Some(REQUESTED_FLIGHTS),
-                Instant::now() + Duration::from_secs(60),
-            )
-            .unwrap();
-        scheduler.granted(&granted, &provider, REQUESTED_FLIGHTS);
-        drop(granted);
-        assert_eq!(scheduler.spare(&metadata.version), 4);
-        let mut stream = open();
-        let pages = stream.plan_selections();
-        assert_eq!(pages.len(), SELECTIONS);
-        assert_eq!(
-            pages,
-            vec![
-                BTreeSet::from([2, 3]),
-                BTreeSet::from([4, 5]),
-                BTreeSet::from([6, 7]),
-                BTreeSet::from([8, 9]),
-            ]
-        );
-        assert!((2..10).all(|index| matches!(stream.slot(index), win::Slot::Selecting(_))));
-        drop(stream);
-        // Once the granted flights are in use, a read starts only its first
-        // selection, over every hole.
-        let held = (0..REQUESTED_FLIGHTS)
-            .map(|_| {
-                let held = Selection::for_test(
-                    scheduler,
-                    metadata.version.clone(),
-                    racer_core::subscriptions::Demand::new(vec![
-                        flow_control::subscriptions::Interval { start: 0, end: 1 },
-                    ])
-                    .unwrap(),
-                );
-                scheduler
-                    .contract(
-                        &held,
-                        MembershipVersion(1),
-                        provider.clone(),
-                        Some(REQUESTED_FLIGHTS),
-                        Instant::now() + Duration::from_secs(60),
-                    )
-                    .unwrap();
-                held
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(scheduler.spare(&metadata.version), 0);
-        let mut stream = open();
-        assert_eq!(stream.plan_selections(), vec![BTreeSet::from_iter(2..10)]);
-        drop(held);
-    }
-    #[test]
-    fn selection_demand_covers_only_selectable_holes_not_selected_elsewhere() {
-        let env = racer_io::Env::host();
-        let f = Fixture::new(&env, crate::test_support::cluster::config(false).limits, 8);
-        let mut metadata = metadata();
-        metadata.length = 8 * PAGE_BYTES;
-        let mut stream = f.open(
-            &metadata,
-            ByteRange::From(0).resolve(metadata.length).unwrap(),
-            RequestScope::host(RequestId([2; 16]), Instant::now() + Duration::from_secs(60))
-                .unwrap(),
-        );
-        stream.configure_subscription(8, 8 * PAGE_BYTES).unwrap();
-        stream.inject(TestSlot::Fetching(Box::pin(std::future::pending())));
-        stream.inject(TestSlot::Ready(Ok(page_result(&f.admission, &metadata, 1))));
-        stream.inject(TestSlot::Missing { select: true });
-        stream.inject(TestSlot::Missing { select: false });
-        for _ in 4..8 {
-            stream.inject(TestSlot::Missing { select: true });
-        }
-        let (intervals, pages) = stream
-            .selection_demand(&BTreeSet::from([5]), usize::MAX)
-            .unwrap();
-        assert_eq!(intervals, [2..3, 4..5, 6..8]);
-        assert_eq!(pages, BTreeSet::from([2, 4, 6, 7]));
     }
     #[test]
     fn stream_pin_rejects_version_or_length_changes_but_not_expiration() {
@@ -3195,9 +2156,9 @@ pub(super) mod tests {
         let sim_ctx = sim_env.clone();
         let timeout = Duration::from_millis(30);
         let old_deadline = sim_ctx.clock.now() + timeout;
-        let budget = PageBudget::Progressing { timeout };
+        let budget = PageDeadline::Progressing { timeout };
         for _ in 0..12 {
-            let mut page = budget.next_page(sim_ctx.clock.clone().now()).unwrap();
+            let mut page = budget.page_budget(sim_ctx.clock.clone().now()).unwrap();
             let deadline = page.deadline();
             assert_eq!(deadline, sim_ctx.clock.now() + timeout);
             for _ in 0..8 {
@@ -3211,7 +2172,7 @@ pub(super) mod tests {
             assert_eq!(page.deadline(), deadline);
         }
         assert!(sim_ctx.clock.now() > old_deadline);
-        let mut stalled = budget.next_page(sim_ctx.clock.clone().now()).unwrap();
+        let mut stalled = budget.page_budget(sim_ctx.clock.clone().now()).unwrap();
         clock.advance(timeout);
         assert_eq!(
             stalled.begin_attempt(sim_ctx.clock.now(), stalled.deadline()),
@@ -3221,178 +2182,6 @@ pub(super) mod tests {
 
     mod subscriptions {
         use super::*;
-        use crate::admission::AdmissionPolicy;
-        use crate::model::CacheKey;
-        use crate::model::ObjectId;
-        use crate::model::StrongEtag;
-        use flow_control::Quotas;
-        use flow_control::subscriptions::Interval;
-        use racer_core::subscriptions::Demand as WireDemand;
-        use racer_wire::control::CacheId;
-        use racer_wire::control::MembershipVersion;
-        use racer_wire::control::NodeId;
-        fn version() -> ObjectVersion {
-            ObjectVersion {
-                object: ObjectId {
-                    cache: CacheId("cache".into()),
-                    key: CacheKey([1; 32]),
-                },
-                etag: StrongEtag::test_value("v1"),
-            }
-        }
-        fn demand(start: u64, end: u64) -> WireDemand {
-            WireDemand::new(vec![Interval { start, end }]).unwrap()
-        }
-        fn page(version: &ObjectVersion, number: u64) -> PageResult {
-            let metadata = crate::model::ObjectMetadata {
-                version: version.clone(),
-                length: 1_000_000 * PAGE_BYTES,
-                content_type: None,
-                expires_at: crate::model::ExpiresAt::from_system_time(std::time::UNIX_EPOCH)
-                    .unwrap(),
-            };
-            let admission: Quotas<AdmissionPolicy> = Quotas::new(AdmissionPolicy::new(
-                crate::test_support::cluster::config(false).limits,
-            ));
-            super::tests::page_result(&admission, &metadata, number)
-        }
-        fn want(lease: &WindowLease, wants: &[u64]) {
-            lease.sync(
-                wants.iter().copied().collect(),
-                BTreeSet::new(),
-                futures::task::noop_waker_ref(),
-            );
-        }
-        fn offered(lease: &WindowLease) -> Vec<u64> {
-            lease
-                .take_offered()
-                .into_iter()
-                .map(|page| page.plaintext.page().number.0)
-                .collect()
-        }
-        fn issue(
-            scheduler: &Arc<Scheduler>,
-            start: u64,
-            provider: &str,
-            requested: Option<u16>,
-            deadline: Instant,
-        ) -> (
-            Selection,
-            Result<(crate::peer::subscriptions::Subscription, Instant)>,
-        ) {
-            let selection = Selection::for_test(scheduler, version(), demand(start, start + 1));
-            let result = scheduler.contract(
-                &selection,
-                MembershipVersion(1),
-                NodeId(provider.into()),
-                requested,
-                deadline,
-            );
-            (selection, result)
-        }
-        #[test]
-        fn contracts_never_refill_and_start_with_one_selection_per_provider() {
-            let scheduler = Scheduler::new(4, racer_io::WorkerCtx::host());
-            let deadline = racer_io::Clock::host().now() + std::time::Duration::from_secs(30);
-            let (first, one) = issue(&scheduler, 0, "provider", Some(4), deadline);
-            let (one, _) = one.unwrap();
-            // Until the provider grants more, a second concurrent selection
-            // from the same provider waits for the first; another provider is
-            // independent.
-            let (_, second) = issue(&scheduler, 5, "provider", Some(4), deadline);
-            assert_eq!(second, Err(Error::Overloaded));
-            let (_other, other) = issue(&scheduler, 5, "other", Some(4), deadline);
-            other.unwrap();
-            // A selection holds at most one contract.
-            assert_eq!(
-                scheduler.contract(
-                    &first,
-                    MembershipVersion(1),
-                    NodeId("other".into()),
-                    None,
-                    deadline,
-                ),
-                Err(Error::InvalidRequest)
-            );
-            drop(first);
-            let (_second, two) = issue(
-                &scheduler,
-                0,
-                "provider",
-                Some(4),
-                deadline + std::time::Duration::from_secs(30),
-            );
-            let (two, expires) = two.unwrap();
-            assert_eq!(one.id, two.id);
-            // The refused attempt above still consumed no sequence.
-            assert_eq!(two.sequence, one.sequence + 1);
-            assert_eq!(two.page_budget + 1, one.page_budget);
-            assert_eq!(two.byte_budget + PAGE_BYTES + 16, one.byte_budget);
-            assert_eq!(expires, deadline);
-        }
-        #[test]
-        fn contract_serves_up_to_granted_flights_and_refusal_resets_to_one() {
-            let scheduler = Scheduler::new(4, racer_io::WorkerCtx::host());
-            let deadline = racer_io::Clock::host().now() + std::time::Duration::from_secs(30);
-            let provider = NodeId("provider".into());
-            let (first, result) = issue(&scheduler, 0, "provider", Some(3), deadline);
-            result.unwrap();
-            assert_eq!(scheduler.spare(&version()), 0);
-            // A grant above the request, or from another provider, is clamped
-            // or ignored.
-            scheduler.granted(&first, &NodeId("other".into()), 3);
-            assert_eq!(scheduler.spare(&version()), 0);
-            scheduler.granted(&first, &provider, 9);
-            assert_eq!(scheduler.spare(&version()), 2);
-            let mut held = vec![first];
-            let mut sequences = Vec::new();
-            for start in 1..3 {
-                let (selection, result) = issue(&scheduler, start, "provider", Some(3), deadline);
-                sequences.push(result.unwrap().0.sequence);
-                held.push(selection);
-            }
-            assert!(sequences.windows(2).all(|pair| pair[0] < pair[1]));
-            assert_eq!(scheduler.spare(&version()), 0);
-            let (_, fourth) = issue(&scheduler, 3, "provider", Some(3), deadline);
-            assert_eq!(fourth, Err(Error::Overloaded));
-            // A single-flight request is never one of several pending.
-            held.pop();
-            let (_, single) = issue(&scheduler, 3, "provider", None, deadline);
-            assert_eq!(single, Err(Error::Overloaded));
-            // A refusal drops the contract to one flight: two still pending
-            // block new ones until both finish.
-            let (selection, result) = issue(&scheduler, 3, "provider", Some(3), deadline);
-            result.unwrap();
-            scheduler.refused(&selection, &provider);
-            held.push(selection);
-            while let Some(selection) = held.pop() {
-                let (_, next) = issue(&scheduler, 4, "provider", Some(3), deadline);
-                assert_eq!(next, Err(Error::Overloaded));
-                drop(selection);
-            }
-            let (_last, last) = issue(&scheduler, 4, "provider", Some(3), deadline);
-            last.unwrap();
-        }
-        #[test]
-        fn expired_contract_drains_before_a_fresh_one_replaces_it() {
-            let scheduler = Scheduler::new(4, racer_io::WorkerCtx::host());
-            let deadline = racer_io::Clock::host().now() + std::time::Duration::from_millis(20);
-            let (first, result) = issue(&scheduler, 0, "provider", Some(2), deadline);
-            let (old, _) = result.unwrap();
-            scheduler.granted(&first, &NodeId("provider".into()), 2);
-            std::thread::sleep(std::time::Duration::from_millis(30));
-            let later = racer_io::Clock::host().now() + std::time::Duration::from_secs(30);
-            // The expired contract never signs another request.
-            let (_, draining) = issue(&scheduler, 1, "provider", Some(2), later);
-            assert_eq!(draining, Err(Error::Overloaded));
-            assert_eq!(scheduler.spare(&version()), 0);
-            drop(first);
-            let (_fresh, fresh) = issue(&scheduler, 1, "provider", Some(2), later);
-            let (fresh, expires) = fresh.unwrap();
-            assert_ne!(fresh.id, old.id);
-            assert_eq!(fresh.sequence, 1);
-            assert_eq!(expires, later);
-        }
         #[test]
         fn pending_and_delivered_share_exact_once_credit() {
             let mut credits = Window::new(2, 2 * PAGE_BYTES, PAGE_BYTES).unwrap();
@@ -3418,89 +2207,6 @@ pub(super) mod tests {
                 Err(flow_control::Error::InvalidInput)
             );
             assert!(credits.can_reserve(PAGE_BYTES));
-        }
-        #[test]
-        fn scheduler_windows_are_bounded_and_drop_frees_capacity() {
-            let scheduler = Scheduler::new(2, racer_io::WorkerCtx::host());
-            let first = scheduler.open(version()).unwrap();
-            let second = scheduler.open(version()).unwrap();
-            assert!(matches!(scheduler.open(version()), Err(Error::Overloaded)));
-            drop(first);
-            let third = scheduler.open(version()).unwrap();
-            drop((second, third));
-            assert!(scheduler.state.lock().unwrap().readers.is_empty());
-        }
-        #[test]
-        fn offer_fans_out_to_every_window_that_wants_the_page() {
-            let scheduler = Scheduler::new(4, racer_io::WorkerCtx::host());
-            let first = scheduler.open(version()).unwrap();
-            let second = scheduler.open(version()).unwrap();
-            let slow = scheduler.open(version()).unwrap();
-            let mut other_version = version();
-            other_version.etag = StrongEtag::test_value("v2");
-            let other = scheduler.open(other_version).unwrap();
-            want(&first, &[0, 900_000]);
-            want(&second, &[0, 900_000]);
-            want(&slow, &[0]);
-            want(&other, &[0, 900_000]);
-            let selection = Selection::for_test(&scheduler, version(), demand(0, 1_000_000));
-            selection.complete(page(&version(), 0)).unwrap();
-            selection.complete(page(&version(), 900_000)).unwrap();
-            // A repeated page is not offered twice to the same window.
-            selection.complete(page(&version(), 0)).unwrap();
-            assert_eq!(offered(&first), vec![0, 900_000]);
-            assert_eq!(offered(&second), vec![0, 900_000]);
-            assert_eq!(offered(&slow), vec![0]);
-            assert!(offered(&other).is_empty());
-        }
-        #[test]
-        fn offers_outside_wanted_pages_are_dropped_and_inbox_stays_bounded() {
-            let scheduler = Scheduler::new(1, racer_io::WorkerCtx::host());
-            let reader = scheduler.open(version()).unwrap();
-            want(&reader, &[0, 1]);
-            let selection = Selection::for_test(&scheduler, version(), demand(0, 1_000_000));
-            for hot in 900_000..901_000 {
-                selection.complete(page(&version(), hot)).unwrap();
-            }
-            selection.complete(page(&version(), 1)).unwrap();
-            assert_eq!(offered(&reader), vec![1]);
-            let state = scheduler.state.lock().unwrap();
-            assert!(
-                state
-                    .readers
-                    .values()
-                    .all(|reader| reader.offered.is_empty())
-            );
-        }
-        #[test]
-        fn dropped_window_is_removed_from_fanout_and_busy_elsewhere() {
-            let scheduler = Scheduler::new(2, racer_io::WorkerCtx::host());
-            let supplier = scheduler.open(version()).unwrap();
-            let reader = scheduler.open(version()).unwrap();
-            supplier.sync(
-                BTreeSet::from([800_000]),
-                BTreeSet::from([800_000]),
-                futures::task::noop_waker_ref(),
-            );
-            want(&reader, &[0, 800_000]);
-            assert_eq!(reader.busy_elsewhere(), BTreeSet::from([800_000]));
-            assert!(supplier.busy_elsewhere().is_empty());
-            let selection = Selection::for_test(&scheduler, version(), demand(800_000, 800_001));
-            selection.complete(page(&version(), 800_000)).unwrap();
-            assert_eq!(offered(&supplier), vec![800_000]);
-            assert_eq!(offered(&reader), vec![800_000]);
-            supplier.sync(
-                BTreeSet::from([800_001]),
-                BTreeSet::from([800_001]),
-                futures::task::noop_waker_ref(),
-            );
-            drop(supplier);
-            assert!(reader.busy_elsewhere().is_empty());
-            assert_eq!(scheduler.state.lock().unwrap().readers.len(), 1);
-            Selection::for_test(&scheduler, version(), demand(0, 1))
-                .complete(page(&version(), 0))
-                .unwrap();
-            assert_eq!(offered(&reader), vec![0]);
         }
         fn stream(
             f: &super::Fixture,
@@ -3715,10 +2421,8 @@ pub(super) mod tests {
                     reader.configure_subscription(pages, bytes),
                     Err(Error::InvalidRequest)
                 );
-                assert!(reader.lease.is_none());
+                assert!(reader.credits.is_none());
             }
-            let scheduler = &f.streams.directory.subscriptions;
-            assert!(scheduler.state.lock().unwrap().readers.is_empty());
             let mut credits = Window::new(1, PAGE_BYTES, PAGE_BYTES).unwrap();
             assert_eq!(
                 credits.reserve(PageNumber(0), 0),

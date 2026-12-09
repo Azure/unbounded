@@ -279,7 +279,7 @@ func TestDataplaneSettingsSurface(t *testing.T) {
 
 	require.ElementsMatch(t, []string{
 		"RACER_MAX_THREADS", "RACER_DISK_PERCENT", "RACER_ENABLE_RDMA", "RACER_ENABLE_GPU",
-		"RACER_CONTROL_SEATS", "RACER_NVIDIA", "RACER_PPROF_ENABLED",
+		"RACER_CONTROL_SEATS", "RACER_NVIDIA", "RACER_LOG", "RACER_PPROF_ENABLED",
 	}, settings)
 
 	ds, err := workload.DaemonSet(workload.DefaultConfig("custom-system", "racer:v1", "racer-object:v1"))

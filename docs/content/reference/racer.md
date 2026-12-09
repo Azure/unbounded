@@ -361,6 +361,7 @@ error that names the variable, the value, and the rule.
 | `RACER_ENABLE_GPU` | `auto` | `auto`, `true`, `false` | `auto` turns GPU reads on at the first `gpu-read` if a usable GPU is found; `true` sets GPUs up at startup and fails without one; `false` turns them off. |
 | `RACER_CONTROL_SEATS` | `auto` | text | `auto` runs 2 seats up to 64 members, 3 up to 2,304, then `ceil(sqrt(members) / 16)` up to 16, and shrinks only once 25% more members would still need fewer; a decimal from 1 to 16 fixes the count. |
 | `RACER_NVIDIA` | Unset: `env` | `off`, `env`, `cdi` | How the operator asks the container runtime for NVIDIA driver libraries. Read by the operator from `racer-settings`; the dataplane ignores it. |
+| `RACER_LOG` | `info` | `off`, `error`, `warn`, `info`, `debug`, `trace` | Maximum level for diagnostic events on stderr. `debug` adds flight, candidate and admission forensics; `trace` also adds per-gate events. Operational logs are always written. |
 | `RACER_PPROF_ENABLED` | `false` | `true`, `false` | Serve CPU profiles on the diagnostics listener. |
 
 #### Set by the operator
@@ -538,22 +539,22 @@ them in any order:
 
 - It checks local memory for every page in the read window. A page already in
   memory is ready without waiting for earlier pages.
-- It fills the next page to send and the page after it through the normal
-  fill path.
-- It asks peers for the other missing pages in the window. A peer sends them in
-  any order it chooses. Several requests can be in flight at once, to one or
-  more peers.
+- It starts a fill for every missing page in the window, so every missing page
+  has a fetch in flight. There is no provider selection: a peer never chooses
+  which page to send, and there are no hedged duplicate fetches.
 - Pages that arrive early wait in memory until their turn.
-- Reads of the same version on one node share page fetches.
+- Reads of the same version on one node share page fetches. One caller drives
+  each shared page flight. If that caller's credentials, cancellation, or
+  deadline fail the flight, every waiter sees the failure; a waiter with its
+  own live scope and budget retries. There is no leader election or handover,
+  and a finished flight is not kept for late joiners.
 
 The window is four pages, also limited by the client's
 unreleased credits. Clients cannot choose the order. The `Racer-Ordered` request
 header is no longer used and is ignored.
 
-Older dataplanes send pages out of order unless the client sends
-`Racer-Ordered: 1`, which current SDKs no longer send. Upgrade dataplanes
-before SDKs. Older peers accept only one page request at a time from a node.
-The dataplane detects this and falls back to one request at a time for that peer.
+`RACER_PAGE_HEDGE_DELAY_MS`, `RACER_PAGE_HEDGE_SLOTS`, and
+`RACER_PAGE_HEDGE_BYTES` are retired and ignored.
 
 ### Host reads
 
@@ -1200,10 +1201,24 @@ the owned job rather than detaching it, so cleanup may wait beyond the request
 deadline: the join has no independent timeout. Bounded input and job count are
 not a hard wall-clock shutdown guarantee.
 
-Peer exchanges use peer wire version 4, which carries direct exchanges only.
-Dataplanes do not negotiate the version and refuse other versions, so mixed
-versions cannot exchange pages. **When upgrading, quiesce traffic until all
-dataplanes run the same version.**
+Peer exchanges use peer wire version 6, which carries direct, fixed-page
+exchanges only. The session handshake is the only place peers use Ed25519;
+every later head is authenticated by the session MAC, which binds each response
+to its request. Dataplanes do not negotiate the version and refuse other
+versions, so mixed versions cannot exchange pages. **When upgrading, quiesce
+traffic until all dataplanes run the same version.**
+
+### Peer health
+
+Each worker keeps one bounded health table for the peers it uses. It holds one
+circuit per peer (consecutive failures and retry backoff), an adaptive
+concurrency limit, and silence state. The configured node peer limits are split
+evenly across workers, rounded up. A failure attributable to the peer opens its
+circuit and halves its limit; an authenticated success closes the circuit and
+restores one slot per `limit` completions or recovery interval. An authenticated
+`Overloaded` answer closes the circuit without raising the limit. A peer with an
+open circuit admits one probe at a time after its backoff; an abandoned probe
+that sent traffic renews the backoff.
 
 ## Elected control plane
 
@@ -1341,11 +1356,17 @@ clocks synchronized.
 | `/debug/membership` | Applied membership state |
 | `/debug/failures` | Bounded failure diagnostics |
 | `/debug/aead`, `/debug/decrypt-failures`, `/debug/send-tag` | Bounded crypto and tag check failure details |
-| `/debug/terminal`, `/debug/admission-final`, `/debug/candidate-final` | Bounded final-outcome records |
-| `/debug/gate-events`, `/debug/flight-expiry` | Bounded gate and in-flight expiry events |
+| `/debug/terminal` | Bounded final-outcome records |
 | `/debug/hardware` | Live JSON report of block devices, RDMA devices, and Racer's claimed disks and RDMA rails |
 | `/debug/config` | JSON of the effective startup sizing: I/O workers, crypto helpers, memory cap and its source, node-wide byte budgets, connection ceilings, and file descriptor limits |
 | `/debug/pprof/profile?seconds=30` | Opt-in native CPU profile |
+
+The former `/debug/admission-final`, `/debug/candidate-final`,
+`/debug/gate-events`, and `/debug/flight-expiry` endpoints are removed. Their
+forensics are now `tracing` events on stderr: `RACER_LOG=debug` enables flight
+expiry, candidate-final, and admission-final events, and `RACER_LOG=trace`
+also enables per-gate events. They use the same `racer: stage=...` format as
+other dataplane logs. The default `info` level leaves them disabled.
 
 `/metrics` is sent with chunked transfer encoding, so its size grows with the
 cache catalog without a fixed limit. Counters wrap at 2^64; Prometheus treats
@@ -1465,6 +1486,15 @@ A failed client request also counts in one of
 thread logs at most one `stage=client-request state=failed` line every 10 s
 (with the number suppressed since). `/debug/terminal` keeps the details.
 
+Page hedging and provider selections are removed. Their metrics are gone:
+`racer_page_hedges_{started,won,suppressed}_total`,
+`racer_page_hedge_duplicate_reserved_bytes_total`,
+`racer_fill_hedge_nanoseconds_{count,sum}`, the `direct_http` reason of
+`racer_rdma_plan_http_total`, `racer_successor_{hints,deferrals}_total`,
+`racer_orphan_notices_total`, `racer_orphan_offers_{sent,delivered,failed,noted}_total`,
+and the `rank0_overdue` reason of `racer_origin_walk_reasons_total`.
+`/debug/failures` no longer reports `hedge_history_unavailable`.
+
 `racer_origin_fills_total` counts pages this node fetched from origin and published.
 `racer_origin_walk_reasons_total{reason}` splits the fills that a candidate walk authorized
 by what the walk learned from the page's rank 0 owner:
@@ -1473,21 +1503,21 @@ by what the walk learned from the page's rank 0 owner:
 |----------|---------|
 | `rank0_self` | This node is the page's rank 0. |
 | `rank0_miss` | Rank 0 answered that it holds no copy of the page. |
-| `rank0_overdue` | Rank 0 timed out or refused for load, and has stopped answering this node, so its watch for the page is overdue. |
 | `rank0_failed` | Rank 0 answered that its own acquisition failed. |
-| `rank0_shed` | Rank 0 shed the probe with a signed `Overloaded`. |
+| `rank0_shed` | Rank 0 shed the probe with an authenticated `Overloaded`. |
 | `rank0_unreachable` | The exchange with rank 0 failed: no route, a connection failure, or an unsigned `Unavailable`. |
 | `rank0_unusable` | Rank 0's copy could not be used. |
 | `rank0_stale` | Rank 0 was behind this node's membership. |
 | `rank0_not_asked` | The walk never probed rank 0. |
 
-An owner above rank 0 that is refused for load while probing rank 0 leaves the
-fetch to rank 0 and retries. It asks origin itself only after rank 0 stops answering
-this node for the hang interval (half the client request timeout). A rank 0 that
-still answers other probes is busy, not down. On a cluster where every node owns
-every page, most fills on a node that is not rank 0 should be `rank0_miss`. A
-large `rank0_overdue` or `rank0_unreachable` count means pages that rank 0 may
-hold went to origin.
+An owner above rank 0 whose probe of rank 0 times out, or is refused for load, or
+finds rank 0's fetch running, leaves the fetch to rank 0 and fails the attempt so the
+caller retries. It asks origin itself only once this node holds rank 0 silent (rank 0
+left a ping unanswered), after which its probes of rank 0 fail at once. There are no
+successor hints, orphan notices, rank-0 watches, or lineage grants. On a cluster
+where every node owns every page, most fills on a node that is not rank 0 should be
+`rank0_miss`. A large `rank0_unreachable` count means pages that rank 0 may hold went
+to origin.
 
 A peer connect that fails because this node ran out of a local resource is load,
 not an unreachable peer: `EADDRNOTAVAIL` (no free ephemeral port toward that peer,
@@ -1504,7 +1534,7 @@ would close the connection mid-body and leave its port in `TIME_WAIT`.
 `racer_peer_receive_ciphertext_waits_total` counts bodies that waited and
 `racer_peer_receive_ciphertext_wait_granted_total` those that then got budget.
 A page the peer already wrote over an RDMA link waits for budget the same way, and
-the connection that carried its signed completion returns to the pool even if the
+the connection that carried its authenticated completion returns to the pool even if the
 wait runs out.
 
 `racer_peer_connection_closes_total{reason}` counts peer connections this node, as the
@@ -1894,9 +1924,8 @@ deliver no body, such as misses, overloads, and failed exchanges, do not count.
 over HTTP, without ever planning RDMA, while it publishes RDMA rails itself. `reason` is
 `no_rail` (both nodes share a Site and publish rails, but not the page's rail, which
 usually means the nodes number their rails differently), `ineligible` (different or
-missing Site, or the peer publishes no rails), `overflow` (the hop qualified but is not
-among the RDMA peers both nodes chose), or `direct_http` (the exchange was sent directly
-over HTTP). Nodes that publish no rails count nothing.
+missing Site, or the peer publishes no rails), or `overflow` (the hop qualified but is not
+among the RDMA peers both nodes chose). Nodes that publish no rails count nothing.
 `racer_rdma_send_declined_total{reason}` counts granted pages the sending node declined
 to write, so the body went over HTTP: `not_page` (the response carried no page body)
 or `plan_mismatch` (the sender's plan for the page and hop disagreed with the granted

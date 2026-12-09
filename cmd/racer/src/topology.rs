@@ -5,8 +5,11 @@ use crate::model::AttemptId;
 use crate::model::ObjectId;
 use crate::model::PageNumber;
 use crate::model::RequestId;
-use racer_core::liveness::Silence;
-use racer_core::route::LinkOutcome;
+use crate::telemetry::Event;
+use crate::telemetry::Gauge;
+use racer_core::liveness::Timing;
+use racer_core::peer_health::Admit;
+use racer_core::peer_health::PeerHealth;
 use racer_io::deadline::Deadline;
 #[cfg(test)]
 use racer_wire::control::CacheId;
@@ -15,8 +18,10 @@ use racer_wire::control::NodeId;
 use racer_wire::control::RailMapping;
 use sha2::Digest;
 use sha2::Sha256;
+use std::cell::RefCell;
 use std::num::NonZeroU32;
 use std::rc::Rc;
+#[cfg(test)]
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
@@ -32,81 +37,183 @@ pub(crate) fn hash_bytes(hash: &mut Sha256, value: &[u8]) {
     ::topology::hash::try_bytes(hash, value).expect("validated hash field fits u32");
 }
 
-// Immutable placement, authenticated routing, and worker-local endpoint circuits.
+// Immutable placement, authenticated routing, and worker-local peer health.
 
-/// Default bound on tracked link failure records per worker. A node links to
-/// every member of its pools, at most 255 per pool.
+/// Default bound on tracked peers per worker. A node links to every member of
+/// its pools, at most 255 per pool.
 pub const LINK_HEALTH_CAPACITY: usize = 4096;
 
-// Worker-local link circuits, distinct from process readiness and placement.
+pub use racer_core::peer_health::{Limits as PeerLimits, Outcome as PeerOutcome};
+
+/// This worker's health of every peer it talks to: circuits, adaptive
+/// concurrency limits and silence in one table (`racer_core::peer_health`).
+/// Clones share the table.
+#[derive(Clone)]
 pub struct LinkHealth {
-    inner: flow_control::Circuits<NodeId>,
-    /// Destinations that accept requests and never answer them
-    /// (`racer_core::liveness`). A ping carries the
-    /// page of the last unanswered exchange.
-    silence: std::cell::RefCell<Silence<NodeId, crate::model::PageId>>,
-    /// Worker time for circuit and silence state.
-    clock: racer_io::Clock,
+    shared: Rc<SharedHealth>,
 }
-pub type LinkProbe<'a> = flow_control::Probe<'a, NodeId>;
+struct SharedHealth {
+    table: RefCell<PeerHealth<NodeId, crate::model::PageId>>,
+    /// Worker time for every health decision.
+    clock: racer_io::Clock,
+    /// Where admission events go; only peer exchanges record them.
+    metrics: RefCell<Option<crate::telemetry::Metrics>>,
+}
+
+/// Admitted work for one peer. Dropping it returns the admission; a probe that
+/// sent traffic and did not close the circuit renews the peer's backoff.
+pub struct PeerPermit {
+    health: LinkHealth,
+    node: NodeId,
+    admit: Admit,
+    /// Cleared when the work sent nothing.
+    sent: std::cell::Cell<bool>,
+}
+impl PeerPermit {
+    /// Apply evidence about the peer from this work.
+    pub fn observe(&self, outcome: PeerOutcome) {
+        self.health.record(match outcome {
+            PeerOutcome::Verified => Some(Event::PeerVerified),
+            PeerOutcome::PeerFailure => Some(Event::PeerLinkFailure),
+            PeerOutcome::Answered | PeerOutcome::Neutral => None,
+        });
+        let now = self.health.now();
+        self.health
+            .shared
+            .table
+            .borrow_mut()
+            .observe(&self.node, self.admit, outcome, now);
+    }
+    /// Return an admission that sent no traffic: the peer stays eligible.
+    pub fn cancel(self) {
+        self.sent.set(false);
+    }
+}
+impl Drop for PeerPermit {
+    fn drop(&mut self) {
+        let now = self.health.now();
+        let mut table = self.health.shared.table.borrow_mut();
+        table.release(&self.node, self.admit, self.sent.get(), now);
+        let active = table.active();
+        drop(table);
+        self.health.publish_active(active);
+    }
+}
+
 #[cfg(test)]
 impl LinkHealth {
-    /// Construct independent worker-local circuit state on `clock`.
+    /// Construct independent worker-local health on `clock`.
     pub fn on(clock: racer_io::Clock) -> Self {
         Self::new(LINK_HEALTH_CAPACITY, clock)
     }
 }
 impl LinkHealth {
-    pub fn acquire(&self, node: &NodeId) -> Result<LinkProbe<'_>> {
-        self.acquire_at(node, self.clock.now())
+    /// Health without concurrency limits, with default silence timing.
+    pub fn new(capacity: usize, clock: racer_io::Clock) -> Self {
+        Self {
+            shared: Rc::new(SharedHealth {
+                table: RefCell::new(PeerHealth::new(
+                    capacity,
+                    PeerLimits::UNBOUNDED,
+                    Timing {
+                        hang_after: racer_core::liveness::HANG_AFTER,
+                        ping_timeout: SILENCE_PING_TIMEOUT,
+                    },
+                )),
+                clock,
+                metrics: RefCell::new(None),
+            }),
+        }
     }
-    pub fn acquire_at(&self, node: &NodeId, now: Instant) -> Result<LinkProbe<'_>> {
-        self.inner.acquire(node, now).map_err(Into::into)
+    /// Limit concurrent work per peer and in total, recording admission
+    /// events to `metrics`.
+    pub(crate) fn with_limits(
+        self,
+        limits: PeerLimits,
+        metrics: crate::telemetry::Metrics,
+    ) -> Self {
+        self.shared.table.borrow_mut().set_limits(limits);
+        *self.shared.metrics.borrow_mut() = Some(metrics);
+        self
     }
-    /// Application misses and credential rejection do not open transport circuits.
+    /// Silence timing: `hang_after` is half the client request timeout and
+    /// `ping_timeout` the peer attempt timeout.
+    pub fn with_silence(self, hang_after: Duration, ping_timeout: Duration) -> Self {
+        self.set_silence(hang_after, ping_timeout);
+        self
+    }
+    /// [`Self::with_silence`] on a shared handle; forgets every peer's silence.
+    pub fn set_silence(&self, hang_after: Duration, ping_timeout: Duration) {
+        self.shared.table.borrow_mut().set_timing(Timing {
+            hang_after,
+            ping_timeout,
+        });
+    }
+    fn now(&self) -> Instant {
+        self.shared.clock.now()
+    }
+    fn record(&self, event: Option<Event>) {
+        if let (Some(metrics), Some(event)) = (&*self.shared.metrics.borrow(), event) {
+            metrics.record(event, 1);
+        }
+    }
+    fn publish_active(&self, active: usize) {
+        if let Some(metrics) = &*self.shared.metrics.borrow() {
+            metrics.set_local_gauge(Gauge::PeerExchanges, active as u64);
+        }
+    }
+    /// Admit work for `node`, or the exclusive probe of a peer whose backoff
+    /// elapsed. `Overloaded` when a limit is full; `Unavailable` while the
+    /// peer's circuit is open.
+    pub fn acquire(&self, node: &NodeId) -> Result<PeerPermit> {
+        self.acquire_at(node, self.now())
+    }
+    pub fn acquire_at(&self, node: &NodeId, now: Instant) -> Result<PeerPermit> {
+        let mut table = self.shared.table.borrow_mut();
+        let admitted = table.acquire(node, now);
+        let active = table.active();
+        drop(table);
+        match admitted {
+            Ok(admit) => {
+                self.record(Some(Event::PeerAdmissionAccepted));
+                if admit.probe() {
+                    self.record(Some(Event::PeerProbe));
+                }
+                self.publish_active(active);
+                Ok(PeerPermit {
+                    health: self.clone(),
+                    node: node.clone(),
+                    admit,
+                    sent: std::cell::Cell::new(true),
+                })
+            }
+            Err(error) => {
+                self.record(Some(match error {
+                    racer_core::flow::Error::Unavailable => Event::PeerCircuitRejected,
+                    _ => Event::PeerAdmissionRejected,
+                }));
+                Err(error.into())
+            }
+        }
+    }
+    /// Application misses and credential rejection do not open circuits.
     pub async fn run<T>(
         &self,
         endpoint: &NodeId,
         operation: impl std::future::Future<Output = Result<T>>,
     ) -> Result<T> {
-        let _probe = self.acquire(endpoint)?;
+        let permit = self.acquire(endpoint)?;
         let result = operation.await;
         let outcome = racer_core::route::operation_link_outcome(
             result.as_ref().map(|_| ()).map_err(Error::fault),
         );
         if let Some(outcome) = outcome {
-            let _ = self.observe(endpoint, outcome);
+            permit.observe(outcome);
         }
         result
     }
-    pub fn new(capacity: usize, clock: racer_io::Clock) -> Self {
-        Self {
-            clock,
-            inner: flow_control::Circuits::new(capacity, Duration::from_secs(1)),
-            silence: std::cell::RefCell::new(Silence::new(
-                racer_core::liveness::SILENCE_CAPACITY,
-                racer_core::liveness::HANG_AFTER,
-                SILENCE_PING_TIMEOUT,
-            )),
-        }
-    }
-    /// Silence timing (`racer_core::liveness::Silence::new`):
-    /// `hang_after` is half the client request timeout and `ping_timeout`
-    /// the peer attempt timeout.
-    pub fn with_silence(self, hang_after: Duration, ping_timeout: Duration) -> Self {
-        self.set_silence(hang_after, ping_timeout);
-        self
-    }
-    /// [`Self::with_silence`] on a shared handle; forgets every peer.
-    pub fn set_silence(&self, hang_after: Duration, ping_timeout: Duration) {
-        *self.silence.borrow_mut() = Silence::new(
-            racer_core::liveness::SILENCE_CAPACITY,
-            hang_after,
-            ping_timeout,
-        );
-    }
     /// An exchange for `page` sent to `peer` at `sent` ended unanswered; see
-    /// `Silence::timed_out`. Returns whether a ping is wanted.
+    /// `PeerHealth::timed_out`. Returns whether a ping is wanted.
     pub fn silence_timed_out(
         &self,
         peer: &NodeId,
@@ -114,41 +221,43 @@ impl LinkHealth {
         sent: Instant,
         needed: u32,
     ) -> bool {
-        let now = self.clock.now();
-        self.silence
+        let now = self.now();
+        self.shared
+            .table
             .borrow_mut()
-            .timed_out(peer.clone(), page, sent, now, needed)
+            .timed_out(peer, page, sent, now, needed)
     }
     /// `peer` answered an exchange: it is not hung.
     pub fn silence_answered(&self, peer: &NodeId) {
-        self.silence.borrow_mut().answered(peer, self.clock.now());
+        let now = self.now();
+        self.shared.table.borrow_mut().answered(peer, now);
     }
     /// `peer` itself shed an exchange for `page` (an `Overloaded` it
-    /// signed): it is alive and busy; see `Silence::shed`.
+    /// signed): it is alive and busy; see `PeerHealth::shed`.
     pub fn silence_shed(&self, peer: &NodeId, page: crate::model::PageId) {
-        self.silence
-            .borrow_mut()
-            .shed(peer.clone(), page, self.clock.now());
+        let now = self.now();
+        self.shared.table.borrow_mut().shed(peer, page, now);
     }
-    /// At most `max` pings due now, each marked outstanding
-    /// (`Silence::due_pings`).
+    /// At most `max` pings due now, each marked outstanding.
     pub fn due_pings(&self, now: Instant, max: usize) -> Vec<(NodeId, crate::model::PageId)> {
-        self.silence.borrow_mut().due_pings(now, max)
+        self.shared.table.borrow_mut().due_pings(now, max)
     }
-    /// Outcome of a ping sent for `peer` (`Silence::ping_result`).
-    /// Returns whether `peer` became silent.
+    /// Outcome of a ping sent for `peer`. Returns whether `peer` became silent.
     pub fn ping_outcome(&self, peer: &NodeId, answered: Option<bool>, now: Instant) -> bool {
-        self.silence.borrow_mut().ping_result(peer, answered, now)
+        self.shared
+            .table
+            .borrow_mut()
+            .ping_result(peer, answered, now)
     }
     /// What this worker last learned about `peer`'s answers (readers'
     /// visit order).
     pub fn answering(&self, peer: &NodeId) -> racer_core::read::Answering {
         use racer_core::read::Answering;
-        let now = self.clock.now();
-        let silence = self.silence.borrow();
-        if silence.silent(peer, now) {
+        let now = self.now();
+        let table = self.shared.table.borrow();
+        if table.silent(peer, now) {
             Answering::Silent
-        } else if silence.unanswered(peer, now) {
+        } else if table.unanswered(peer, now) {
             Answering::Unanswered
         } else {
             Answering::Answers
@@ -156,54 +265,63 @@ impl LinkHealth {
     }
     /// Whether `peer` is silent: requests for it fail at once.
     pub fn silent(&self, peer: &NodeId) -> bool {
-        self.silence.borrow().silent(peer, self.clock.now())
+        self.shared.table.borrow().silent(peer, self.now())
     }
-    pub fn observe(&self, neighbor: &NodeId, outcome: LinkOutcome) -> Result<()> {
-        self.observe_at(neighbor, outcome, self.clock.now())
+    /// Record evidence about `neighbor` from outside admitted work.
+    pub fn observe(&self, neighbor: &NodeId, outcome: PeerOutcome) -> Result<()> {
+        self.observe_at(neighbor, outcome, self.now())
     }
-    pub fn observe_at(&self, neighbor: &NodeId, outcome: LinkOutcome, now: Instant) -> Result<()> {
-        if matches!(outcome, LinkOutcome::Success) {
-            self.inner.success(neighbor);
-            return Ok(());
+    pub fn observe_at(&self, neighbor: &NodeId, outcome: PeerOutcome, now: Instant) -> Result<()> {
+        let mut table = self.shared.table.borrow_mut();
+        match outcome {
+            PeerOutcome::PeerFailure => table.failure(neighbor, now).map_err(Into::into),
+            PeerOutcome::Verified | PeerOutcome::Answered => {
+                table.success(neighbor, now);
+                Ok(())
+            }
+            PeerOutcome::Neutral => Ok(()),
         }
-        self.inner
-            .failure(neighbor, now, backoff)
-            .map_err(Into::into)
     }
-    /// Routing hint only; actual sends acquire an exclusive half-open probe.
+    /// Routing hint only; actual sends acquire a permit.
     pub fn available(&self, neighbor: &NodeId) -> Result<bool> {
-        self.available_at(neighbor, self.clock.now())
+        self.available_at(neighbor, self.now())
     }
     pub fn available_at(&self, neighbor: &NodeId, now: Instant) -> Result<bool> {
+        let table = self.shared.table.borrow();
         // A silent neighbor is routed around.
-        Ok(self.inner.available(neighbor, now) && !self.silence.borrow().silent(neighbor, now))
+        Ok(table.available(neighbor, now) && !table.silent(neighbor, now))
     }
-    pub fn try_acquire(&self, neighbor: &NodeId) -> Result<bool> {
-        self.try_acquire_at(neighbor, self.clock.now())
-    }
-    pub fn try_acquire_at(&self, neighbor: &NodeId, now: Instant) -> Result<bool> {
-        Ok(self.inner.try_acquire(neighbor, now))
+    /// Circuit state only: a ping may reach the silent neighbor it tests.
+    fn circuit_available(&self, neighbor: &NodeId, now: Instant) -> bool {
+        self.shared.table.borrow().available(neighbor, now)
     }
     pub fn retain_neighbors(&self, neighbors: &[NodeId]) {
-        self.inner.retain(neighbors);
+        self.shared
+            .table
+            .borrow_mut()
+            .retain(|node| neighbors.contains(node));
     }
     pub fn tracked_links(&self) -> usize {
-        self.inner.len()
+        self.shared.table.borrow().len()
+    }
+    /// Consecutive failures of `node`.
+    #[cfg(test)]
+    pub(crate) fn failures(&self, node: &NodeId) -> u32 {
+        self.shared.table.borrow().failures(node)
+    }
+    /// Current concurrency limit of `node`.
+    #[cfg(test)]
+    pub(crate) fn limit(&self, node: &NodeId) -> usize {
+        self.shared.table.borrow().limit(node)
+    }
+    /// The retry backoff of `node` after `failures` failures.
+    #[cfg(test)]
+    pub(crate) fn backoff(&self, node: &NodeId, failures: u32) -> Duration {
+        self.shared.table.borrow().backoff(node, failures)
     }
 }
 /// Default ping time bound: the default peer attempt timeout.
 pub const SILENCE_PING_TIMEOUT: Duration = Duration::from_secs(30);
-
-fn backoff(node: &NodeId, failures: u32) -> Duration {
-    let mut digest = hash_domain(b"racer/link-backoff/v1\0");
-    hash_bytes(&mut digest, node.0.as_bytes());
-    digest.update(failures.to_be_bytes());
-    let digest = hash_finish(digest);
-    racer_core::route::link_backoff(
-        failures,
-        u64::from(u16::from_be_bytes([digest[0], digest[1]])),
-    )
-}
 
 pub(crate) fn hash_object(hash: &mut Sha256, object: &ObjectId, page: PageNumber) {
     hash_bytes(hash, object.cache.0.as_bytes());
@@ -645,20 +763,6 @@ impl Placement {
         }
     }
 
-    /// Members ranked just below the page's owners, best first.
-    pub fn demoted(
-        &self,
-        membership: &Membership,
-        object: &ObjectId,
-        page: PageNumber,
-    ) -> Vec<NodeId> {
-        let pool = membership.cache_pool(&object.cache);
-        nodes(
-            pool.members,
-            Self::scorer().demoted(pool.members, &encoded_key(object, page)),
-        )
-    }
-
     pub fn is_owner(
         &self,
         membership: &Membership,
@@ -767,27 +871,18 @@ impl RouteBudget {
     }
 }
 
-/// Direct routes from this worker, filtered by link health and peer admission.
+/// Direct routes from this worker, filtered by peer health.
 pub struct Paths {
-    pub(crate) peer_admission: Option<Arc<crate::peer::AdaptivePeers>>,
     health: Rc<LinkHealth>,
     /// Membership version whose neighbors last bounded the link records.
     retained: std::cell::Cell<u64>,
 }
 impl Paths {
-    pub(crate) fn with_peer_admission(
-        mut self,
-        admission: Arc<crate::peer::AdaptivePeers>,
-    ) -> Self {
-        self.peer_admission = Some(admission);
-        self
-    }
     pub fn link_health(&self) -> Rc<LinkHealth> {
         self.health.clone()
     }
     pub fn new(health: Rc<LinkHealth>) -> Self {
         Self {
-            peer_admission: None,
             health,
             retained: std::cell::Cell::new(0),
         }
@@ -807,8 +902,7 @@ impl Paths {
 
     /// Like [`Self::shortest`]. With `ping`, the destination is not routed
     /// around for silence: an origin's recovery ping must be able to reach
-    /// the peer it holds silent. Circuit health and peer admission still
-    /// apply.
+    /// the peer it holds silent. Its circuit still applies.
     pub fn shortest_probe(
         &self,
         membership: std::sync::Arc<crate::topology::Membership>,
@@ -816,7 +910,7 @@ impl Paths {
         budget: &RouteBudget,
         ping: bool,
     ) -> Result<Route> {
-        let now = self.health.clock.now();
+        let now = self.health.now();
         budget.validate_at(now)?;
         if membership.version != budget.membership {
             return Err(Error::IncompatibleMembership);
@@ -841,17 +935,11 @@ impl Paths {
 
     /// Whether the link to `node` may carry a new exchange.
     fn available(&self, node: &NodeId, ping: bool, now: Instant) -> bool {
-        let healthy = if ping {
-            // Circuit state only: a ping may reach the silent neighbor it tests.
-            self.health.inner.available(node, now)
+        if ping {
+            self.health.circuit_available(node, now)
         } else {
             self.health.available_at(node, now).unwrap_or(false)
-        };
-        healthy
-            && self
-                .peer_admission
-                .as_ref()
-                .is_none_or(|admission| admission.available(node))
+        }
     }
 
     /// Drop link records of former neighbors, once per membership version.
@@ -984,31 +1072,26 @@ pub(crate) mod tests {
         fn owned_half_open_probe_remains_exclusive_until_completion_or_drop() {
             let health = LinkHealth::new(1, racer_io::Clock::host());
             let node = NodeId("peer".into());
+            let now = racer_io::Clock::host().now();
             health
                 .observe_at(
                     &node,
-                    LinkOutcome::Timeout,
-                    racer_io::Clock::host().now() - Duration::from_secs(60),
+                    PeerOutcome::PeerFailure,
+                    now - Duration::from_secs(60),
                 )
                 .unwrap();
             let probe = health.acquire(&node).unwrap();
-            assert!(
-                !health
-                    .try_acquire_at(
-                        &node,
-                        racer_io::Clock::host().now() + Duration::from_secs(60)
-                    )
-                    .unwrap()
+            let later = now + Duration::from_secs(60);
+            assert_eq!(
+                health.acquire_at(&node, later).err(),
+                Some(Error::Unavailable)
             );
             drop(probe);
-            assert!(
-                health
-                    .try_acquire_at(
-                        &node,
-                        racer_io::Clock::host().now() + Duration::from_secs(60)
-                    )
-                    .unwrap()
-            );
+            assert!(health.acquire_at(&node, later).is_ok());
+            // A probe that sent nothing leaves the peer eligible at once.
+            let probe = health.acquire_at(&node, later).unwrap();
+            probe.cancel();
+            assert!(health.available_at(&node, later).unwrap());
         }
         #[test]
         fn endpoint_application_errors_do_not_open_circuits_and_probes_are_bounded() {
@@ -1048,37 +1131,34 @@ pub(crate) mod tests {
             let second = LinkHealth::new(2, racer_io::Clock::host());
             let node = NodeId("a".into());
             let now = Instant::now();
-            assert!(first.try_acquire_at(&node, now).unwrap());
-            first.observe_at(&node, LinkOutcome::Timeout, now).unwrap();
+            let work = first.acquire_at(&node, now).unwrap();
+            work.observe(PeerOutcome::PeerFailure);
+            drop(work);
+            assert_eq!(first.failures(&node), 1);
             assert!(!first.available_at(&node, now).unwrap());
             assert!(second.available_at(&node, now).unwrap());
-            let retry = now + backoff(&node, 1);
-            assert!(
-                !first
-                    .available_at(&node, retry - Duration::from_nanos(1))
-                    .unwrap()
-            );
+            // The backoff is renewed from the drop, on the host clock.
+            let retry = racer_io::Clock::host().now() + first.backoff(&node, 1);
             assert!(first.available_at(&node, retry).unwrap());
-            assert!(first.try_acquire_at(&node, retry).unwrap());
-            assert!(!first.try_acquire_at(&node, retry).unwrap());
-            assert!(
-                first
-                    .try_acquire_at(&node, retry + Duration::from_secs(1))
-                    .unwrap()
-            );
+            let probe = first.acquire_at(&node, retry).unwrap();
+            assert!(first.acquire_at(&node, retry).is_err());
+            probe.observe(PeerOutcome::PeerFailure);
+            assert_eq!(first.failures(&node), 2);
+            assert!(first.backoff(&node, 3) > first.backoff(&node, 1));
+            probe.observe(PeerOutcome::Verified);
+            assert_eq!(first.failures(&node), 2, "stale evidence is ignored");
+            drop(probe);
             first
-                .observe_at(&node, LinkOutcome::Refused, retry)
-                .unwrap();
-            assert!(backoff(&node, 2) > backoff(&node, 1));
-            first
-                .observe_at(&node, LinkOutcome::Success, retry)
+                .observe_at(&node, PeerOutcome::Verified, retry)
                 .unwrap();
             assert!(first.available_at(&node, retry).unwrap());
-            assert_eq!(first.tracked_links(), 0);
             for failures in [1, 2, 10, u32::MAX] {
-                assert!(backoff(&node, failures) <= Duration::from_secs(25));
+                assert!(first.backoff(&node, failures) <= Duration::from_secs(10));
             }
-            assert_ne!(backoff(&node, 3), backoff(&NodeId("b".into()), 3));
+            assert_ne!(
+                first.backoff(&node, 3),
+                first.backoff(&NodeId("b".into()), 3)
+            );
         }
         #[test]
         fn capacity_and_placement_are_independent() {
@@ -1089,12 +1169,23 @@ pub(crate) mod tests {
                 .rank(members.clone(), &object(), PageNumber(0))
                 .ordered;
             health
-                .observe(&before[0], LinkOutcome::ProtocolFailure)
+                .observe(&before[0], PeerOutcome::PeerFailure)
                 .unwrap();
+            // A full table evicts its oldest idle peer.
+            health
+                .observe(&before[1], PeerOutcome::PeerFailure)
+                .unwrap();
+            assert_eq!(health.tracked_links(), 1);
+            assert!(health.available(&before[0]).unwrap());
+            assert!(!health.available(&before[1]).unwrap());
+            // A table full of peers with admitted work refuses new ones.
+            let _busy = LinkHealth::new(1, racer_io::Clock::host());
+            let permit = _busy.acquire(&before[0]).unwrap();
             assert_eq!(
-                health.observe(&before[1], LinkOutcome::Timeout),
+                _busy.observe(&before[1], PeerOutcome::PeerFailure),
                 Err(Error::Overloaded)
             );
+            drop(permit);
             assert_eq!(
                 before,
                 placement.rank(members, &object(), PageNumber(0)).ordered
@@ -1103,14 +1194,14 @@ pub(crate) mod tests {
             assert_eq!(health.tracked_links(), 0);
         }
         #[test]
-        fn default_tracks_link_health_capacity_without_eviction() {
+        fn default_capacity_evicts_the_oldest_peer() {
             let env = racer_io::Env::host();
             let health = LinkHealth::on(env.ctx.clock.clone());
             let independent = LinkHealth::on(env.ctx.clock.clone());
             let now = Instant::now();
             for i in 0..LINK_HEALTH_CAPACITY {
                 health
-                    .observe_at(&NodeId(format!("peer-{i}")), LinkOutcome::Timeout, now)
+                    .observe_at(&NodeId(format!("peer-{i}")), PeerOutcome::PeerFailure, now)
                     .unwrap();
             }
             assert_eq!(health.tracked_links(), LINK_HEALTH_CAPACITY);
@@ -1127,10 +1218,12 @@ pub(crate) mod tests {
                         .unwrap()
                 );
             }
-            assert_eq!(
-                health.observe_at(&NodeId("overflow".into()), LinkOutcome::Timeout, now),
-                Err(Error::Overloaded)
-            );
+            health
+                .observe_at(&NodeId("overflow".into()), PeerOutcome::PeerFailure, now)
+                .unwrap();
+            assert_eq!(health.tracked_links(), LINK_HEALTH_CAPACITY);
+            assert!(health.available_at(&NodeId("peer-0".into()), now).unwrap());
+            assert!(!health.available_at(&NodeId("peer-1".into()), now).unwrap());
         }
     }
 
@@ -1807,7 +1900,6 @@ pub(crate) mod tests {
     pub(crate) mod scenarios {
         use super::*;
         use crate::topology::tests::fixtures::membership;
-        use racer_core::route::LinkOutcome;
         use std::time::Duration;
         fn budget(members: &std::sync::Arc<crate::topology::Membership>, to: usize) -> RouteBudget {
             RouteBudget {
@@ -1872,7 +1964,7 @@ pub(crate) mod tests {
             health
                 .observe_at(
                     &target,
-                    LinkOutcome::Timeout,
+                    PeerOutcome::PeerFailure,
                     Instant::now() + Duration::from_secs(60),
                 )
                 .unwrap();
@@ -1945,7 +2037,7 @@ pub(crate) mod tests {
             health
                 .observe_at(
                     &target,
-                    LinkOutcome::Timeout,
+                    PeerOutcome::PeerFailure,
                     Instant::now() + Duration::from_secs(60),
                 )
                 .unwrap();
@@ -2029,14 +2121,14 @@ pub(crate) mod tests {
             let health = Rc::new(LinkHealth::on(env.ctx.clock.clone()));
             let paths = Paths::new(health.clone());
             health
-                .observe(&NodeId("retired".into()), LinkOutcome::Timeout)
+                .observe(&NodeId("retired".into()), PeerOutcome::PeerFailure)
                 .unwrap();
             paths
                 .shortest(members.clone(), source, &budget(&members, 5))
                 .unwrap();
             assert_eq!(health.tracked_links(), 0);
             health
-                .observe(&NodeId("retired".into()), LinkOutcome::Timeout)
+                .observe(&NodeId("retired".into()), PeerOutcome::PeerFailure)
                 .unwrap();
             paths
                 .shortest(members.clone(), source, &budget(&members, 5))
@@ -2045,22 +2137,17 @@ pub(crate) mod tests {
         }
 
         #[test]
-        fn adaptive_peer_admission_blocks_the_link() {
-            use crate::peer::AdaptivePeers;
-            use crate::peer::Config;
+        fn a_failed_peer_permit_blocks_the_link() {
             use crate::peer::Outcome;
             let env = racer_io::Env::host();
             let members = membership(100);
             let source = &members.members()[0].node;
-            let admission =
-                AdaptivePeers::new(Config::default(), Default::default(), env.ctx.clock.clone())
-                    .unwrap();
-            let paths = Paths::new(Rc::new(LinkHealth::on(env.ctx.clock.clone())))
-                .with_peer_admission(admission.clone());
+            let health = Rc::new(LinkHealth::on(env.ctx.clock.clone()));
+            let paths = Paths::new(health.clone());
             let request = budget(&members, 7);
             assert!(paths.shortest(members.clone(), source, &request).is_ok());
             let neighbor = members.members()[7].node.clone();
-            let permit = admission.acquire(&neighbor).unwrap();
+            let permit = health.acquire(&neighbor).unwrap();
             permit.observe(Outcome::PeerFailure);
             drop(permit);
             assert_eq!(

@@ -230,7 +230,7 @@ fn coordinator_copy_miss_is_not_origin_absence_and_pinned_missing_is_412() {
                 deadline: scope.deadline,
             },
         };
-        let (signed, binding) = sender.sign_request(request).unwrap();
+        let (signed, binding) = sender.authenticate_request(request).unwrap();
         let admitted = receiver.verify_request(signed).unwrap();
         let response_binding = admitted.binding().clone();
         let result = drive_origin(
@@ -245,7 +245,9 @@ fn coordinator_copy_miss_is_not_origin_absence_and_pinned_missing_is_412() {
         });
         sender
             .verify_response(
-                receiver.sign_response(&response_binding, result).unwrap(),
+                receiver
+                    .authenticate_response(&response_binding, result)
+                    .unwrap(),
                 &binding,
             )
             .unwrap();
@@ -424,9 +426,7 @@ fn remote_candidate_with_churn(
                 crate::peer::Requester::scripted(
                     env.ctx.clock.clone(),
                     copies,
-                    CachedCopies::direct_hedge_available,
                     CachedCopies::request,
-                    CachedCopies::request_direct,
                 ),
                 origin_calls.clone(),
             )
@@ -477,9 +477,7 @@ fn remote_candidate_with_churn(
                     })
                     .collect(),
             }),
-            PinnedFallback::direct_hedge_available,
             PinnedFallback::request,
-            PinnedFallback::request_direct,
         )
     } else {
         requester
@@ -713,21 +711,6 @@ struct PinnedFallback {
     receivers: Vec<(NodeId, Forwarding)>,
 }
 impl PinnedFallback {
-    fn direct_hedge_available(
-        &self,
-        _: &std::sync::Arc<crate::topology::Membership>,
-        _: &NodeId,
-    ) -> bool {
-        false
-    }
-    fn request_direct<'a>(
-        &'a self,
-        _: protocol::PeerRequest,
-        _: std::sync::Arc<crate::topology::Membership>,
-        _: &'a RequestScope,
-    ) -> Operation<'a, crate::peer::forwarding::VerifiedResponse> {
-        panic!("pinned fallback fixture does not admit direct hedges")
-    }
     fn request<'a>(
         &'a self,
         request: protocol::PeerRequest,
@@ -750,10 +733,11 @@ impl PinnedFallback {
                 .find(|(node, _)| node == &request.route.destination)
                 .unwrap()
                 .1;
-            let (signed, binding) = self.sender.sign_request(request)?;
+            let (signed, binding) = self.sender.authenticate_request(request)?;
             let admitted = receiver.verify_request(signed)?;
             self.sender.verify_response(
-                receiver.sign_response(admitted.binding(), PeerResponse::VersionUnavailable)?,
+                receiver
+                    .authenticate_response(admitted.binding(), PeerResponse::VersionUnavailable)?,
                 &binding,
             )
         })
@@ -811,21 +795,6 @@ struct CachedCopies {
     metadata: Option<ObjectMetadata>,
 }
 impl CachedCopies {
-    fn direct_hedge_available(
-        &self,
-        _: &std::sync::Arc<crate::topology::Membership>,
-        _: &NodeId,
-    ) -> bool {
-        false
-    }
-    fn request_direct<'a>(
-        &'a self,
-        _: protocol::PeerRequest,
-        _: std::sync::Arc<crate::topology::Membership>,
-        _: &'a RequestScope,
-    ) -> Operation<'a, crate::peer::forwarding::VerifiedResponse> {
-        panic!("metadata copy fixture does not admit direct hedges")
-    }
     fn request<'a>(
         &'a self,
         request: protocol::PeerRequest,
@@ -850,7 +819,7 @@ impl CachedCopies {
                 .find(|(node, _)| node == &request.route.destination)
                 .unwrap()
                 .1;
-            let (signed, binding) = self.sender.sign_request(request)?;
+            let (signed, binding) = self.sender.authenticate_request(request)?;
             let admitted = receiver.verify_request(signed)?;
             let response = self
                 .metadata
@@ -858,7 +827,7 @@ impl CachedCopies {
                 .map(PeerResponse::Metadata)
                 .unwrap_or(PeerResponse::Miss);
             self.sender.verify_response(
-                receiver.sign_response(admitted.binding(), response)?,
+                receiver.authenticate_response(admitted.binding(), response)?,
                 &binding,
             )
         })
@@ -873,7 +842,7 @@ fn metadata_coordinator(
     node: &NodeId,
     membership: &Arc<Membership>,
     keys: Rc<Keyring>,
-    admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
+    admission: Rc<crate::admission::Quotas>,
     reactor: Rc<Reactor>,
     peers: Rc<crate::peer::Requester>,
     adapter: Rc<AdapterOrigin>,
@@ -890,7 +859,7 @@ fn metadata_coordinator_with_newer_publication(
     node: &NodeId,
     membership: &Arc<Membership>,
     keys: Rc<Keyring>,
-    admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
+    admission: Rc<crate::admission::Quotas>,
     reactor: Rc<Reactor>,
     peers: Rc<crate::peer::Requester>,
     adapter: Rc<AdapterOrigin>,

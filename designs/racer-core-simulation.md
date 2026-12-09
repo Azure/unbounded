@@ -25,8 +25,9 @@ scenario and a choice stream (seed) always give the same trace hash.
 
 Path: `cmd/racer/core`, crate `racer-core`, lib `racer_core`.
 
-Depends only on `topology`, `racer-wire`, `racer-flow-core` (re-exported as `racer_core::flow`),
-and `sha2`.
+Depends only on `topology`, `racer-wire`, `sha2`, `arrayvec`, and `indexmap`. Its `flow` module
+holds the pure flow-control parts (resource classes, errors, deadlines) that `flow-control`
+re-exports.
 
 ### Purity rules
 
@@ -42,36 +43,34 @@ and `sha2`.
 | Module | Contents |
 | --- | --- |
 | `admission` | `ResourceClass`, `Limits`, `Floors`, and `Rules` (progress and weighted admission) |
+| `flow` | `Class`, the flow-control `Error`, and `Deadline` |
+| `backoff` | `Backoff`, the one exponential retry curve helper, and the `REMOTE` curve for peers and prefetch owners |
+| `peer_health` | `PeerHealth`: one worker's bounded table of each peer's circuit, adaptive concurrency limit, and silence |
 | `cache` | `TickLru`, `OrderedLru`, per-cache reclaim lanes (`Grouping`, `Lanes`), segment value and retention scoring |
 | `prefetch` | Prefetch priorities, owner peer-operation pages and result records, the owner fill budget (`OwnerBudget`), retry backoff |
 | `rng` | `SplitMix64`, the explicit deterministic RNG |
-| `liveness` | `Silence` (silent next hops and pings) and `Rank0Watch` (rank 0 owners that hang or fail) |
+| `liveness` | `Watch` (one peer's silence and pings) and silence `Timing` |
 | `route` | Direct-route rules shared by app and wire (`validate`, `decide_hop`), failure tables, exchange outcomes, and response validity rules |
-| `subscriptions` | Sans-IO subscription scheduler |
 | `read` | Errors, worker map, peer responses, metadata refresh, serve and persist policy, range slots, candidate order and response classes |
 | `read::budget` | `AcquisitionBudget` and hot page shedding (`shed_hot_page`) |
-| `read::walk` | `Fill`: one read's acquisition as a sans-IO state machine (owner targets, the candidate walk, hedges, stale membership refresh, fallback and waits, origin, the post-412 walk, publication), driven by both the dataplane and racer-dst |
-| `read::acquisition` | `PageAcquisition`: the walk plus the rankings, memberships and answers the dataplane keeps beside it, as effects (`Effect::Io`, `Report`, `Done`) and inputs |
+| `read::walk` | `Fill`: one read's acquisition as a sans-IO state machine (owner targets, the candidate walk, stale membership refresh, fallback and waits, origin, the post-412 walk, publication) with the rankings, memberships and answers it refers to |
+| `read::acquisition` | The effects (`Effect::Io`, `Report`, `Done`) and inputs of `Fill`, and how each walk step becomes effects |
 | `read::effect` | `EffectId`s that pair each machine effect with its answer |
 | `read::errors` | The retry/terminal table over the closed `Error` enum |
 | `read::window` | `ReadWindow`: one range read's window of pages (probes, fills) |
 | `read::serve` | `ServeDecision`: per-page streaming counters, hot page shedding and the serve dispatch |
-| `read::cohort` | `MetadataCohort`: metadata refresh cohorts on a flight table |
-| `read::hints` | Orphan copy notices and successor hints |
-| `read::flight` | Singleflight step functions (join gates, wait/elect, handover, publish, fail) used by production `src/read/flight.rs` |
+| `read::cohort` | `MetadataCohort`: metadata refresh cohorts (join, election, retry, settlement) |
 
 ### Production callers
 
 - The dataplane (`cmd/racer/src`) calls `racer_core` directly. Page fills drive
-  `racer_core::read::acquisition::PageAcquisition`, which wraps `racer_core::read::walk::Fill`
-  (built by `CandidatePolicy::acquisition` in `src/read/candidates.rs`, driven from `acquire_once`
+  `racer_core::read::walk::Fill` (built by `CandidatePolicy::acquisition` in `src/read/candidates.rs`, driven from `acquire_once`
   in `src/read/fill.rs`). Range reads use `racer_core::read::window::ReadWindow`
   (`src/read/range_stream.rs`), and metadata refreshes use `racer_core::read::cohort`
   (`src/read/metadata.rs`). The memory cache uses `racer_core::cache` with `ByCache` grouping
   (`src/memory.rs`). Peer serving decides and sheds hot pages with
   `racer_core::read::serve::ServeDecision` (`src/peer/server.rs`).
-- Production uses the ping and copy offer caps (`MAX_PINGS_IN_FLIGHT`,
-  `MAX_OFFERS_IN_FLIGHT` in `racer_core::liveness`).
+- Production uses the ping cap (`MAX_PINGS_IN_FLIGHT` in `racer_core::liveness`).
 - `racer-authority` exposes pure rule functions in `authority/src/rules/` (seat
   lottery and renewal, primary contention and plan pass, seat admission, authorization). Wall
   time and entropy are inputs: `now_micro` takes a
@@ -143,8 +142,8 @@ simulated pages and 16 MiB production pages. A page is sent by at most `REPLICAS
 
 ### Direct routes
 
-Every exchange is one direct link inside a pool of at most 256 members. The signed route carries
-remaining attempts and a deadline, not a link budget. The read walk spends attempts only.
+Every exchange is one direct link inside a pool of at most 256 members. The authenticated route
+carries remaining attempts and a deadline, not a link budget. The read walk spends attempts only.
 
 ## Known limitations
 
@@ -153,5 +152,4 @@ These are bounded behaviors, not bugs, and are covered by tests or the invariant
 - Origin requests per page can exceed one when rank 0 changes, a copy is lost, or origin returns
   5xx and the client retries.
 - Silence pings add peer messages under many probe timeouts. Each ping follows a timeout or a
-  recheck, and a node has at most `MAX_PINGS_IN_FLIGHT` pings and `MAX_OFFERS_IN_FLIGHT` copy
-  offers in flight, as in production.
+  recheck, and a node has at most `MAX_PINGS_IN_FLIGHT` pings in flight, as in production.

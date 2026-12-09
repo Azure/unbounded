@@ -61,8 +61,7 @@ ordered/unordered split with one job per read stream.
 
 State: a delivery cursor `next`, and a fetch window of pages starting at
 `next`. Each window page is one of `Probing` (memory lookup on its owner),
-`Missing`, `Fetching` (direct fill), `Selecting` (covered by an outstanding
-peer selection) or `Ready` (page or error).
+`Missing`, `Fetching` (direct fill) or `Ready` (page or error).
 
 Window size: at most `range_window_pages` (default 2, maximum 64). Each page
 takes its exact client credit (`Window::reserve`) when it enters the window and
@@ -76,34 +75,21 @@ Each poll:
 1. Refill the window. A page entering it reserves credit and starts a memory
    probe (`cached_page`). Hits become `Ready`. A miss or a failed probe becomes
    `Missing`.
-2. Start a direct fill (`Work::Fetch`, normal Fill)
-   for the head page, and for up to `DIRECT_AHEAD = 1` further `Missing`
-   page. The head is always filled directly; pages ahead are skipped when
-   another read of the version is already selecting or filling them.
-3. Send the remaining `Missing` pages to peers as selection demands, at most
-   `SELECTIONS = 4` per read. A read always may start one selection; it
-   starts more only while some provider contract of the version has an unused
-   granted flight (`Scheduler::spare`). Each selection demands a disjoint
-   share of the selectable holes: the holes divided evenly over the selections
-   the read can start now, so a single-flight read still demands every hole
-   and lets the provider choose. A node keeps one contract per (version,
-   membership, provider). `Scheduler::contract` issues the next sequence and
-   refuses with `Overloaded` once the contract has its granted number of
-   selections in flight; dropping a `Selection` frees its flight. Each request
-   asks for `REQUESTED_FLIGHTS = 4` (section 4). The grant starts at 1, takes
-   the provider's `Selected` grant (never above the request), and drops back
-   to 1 when the provider refuses a multi-flight request.
-4. Every selected page, and every directly filled page, is offered to all open
-   reads of the version whose window still wants it (fan-out).
-5. Deliver `next` when it is `Ready`, attaching it to the client as before
+2. Start a direct fill (`Work::Fetch`, normal Fill) for every `Missing` page
+   in the window (at least the head and one more). Fills of one page by
+   several reads on a node share the page's flight on its owning worker.
+3. Deliver `next` when it is `Ready`, attaching it to the client as before
    (`Delivery::attach`).
 
 Errors: a failed direct fill stays in its slot and ends the stream when it
-reaches the head, as before. Pages after it are not admitted, and no new
-selections start, but earlier holes are still filled directly so the error can
-reach the head. A failed selection,
-including its own child deadline, returns its pages to direct fills only. The
-stream's own cancellation and deadline are always fatal.
+reaches the head, as before. Pages after it are not admitted, but earlier
+holes are still filled so the error can reach the head. The stream's own
+cancellation and deadline are always fatal.
+
+Earlier versions also sent `Missing` pages to a peer provider as selection
+demands (a provider chose which page of the range to send) and fanned selected
+pages out to every read of the version on the node. That was removed: every
+window page is filled directly, as sealed and passthrough reads already did.
 
 #### Spill (removed)
 
@@ -111,31 +97,11 @@ Read spill (`RACER_RANGE_SPILL_PAGES`), which parked pages past the window on
 local disk under short holds, was removed with `RACER_RETAINED_SEGMENT_PERCENT`.
 Reads keep only their memory window.
 
-### 4. Peer protocol: several pages in flight per subscription
+### 4. (Removed) Peer protocol: several pages in flight per subscription
 
-On the serving peer, `peer/subscriptions.rs` allows one pending page per
-subscription (`Entry.pending: Option<u64>`). It becomes a bounded set.
-
-- Subscribe carries a new optional field, the number of selections the reader
-  wants in flight. The server grants `min(requested, server cap)` where the cap
-  is a new `SubscriptionLimits` field bounded by the existing `max_inflight`
-  and `max_pending` limits.
-- Each transfer grant is still exactly one page, so verification and zero-copy
-  delivery do not change.
-- Compatibility: `peer/protocol.rs` rejects unknown fields (`agrees()`), so an
-  older peer refuses a Subscribe that carries the new field. The reader then
-  marks that provider as single-flight and retries without the field. The peer
-  wire `VERSION` does not change.
-
-Implemented as: the wire header `racer-subscription-flights`
-(`Subscription.flights`, `TransferGrant.flights`, both `Option<u16>` at most
-`MAX_SUBSCRIPTION_FLIGHTS = 64`); `SubscriptionLimits.max_flights_per_subscription`
-(default 8) caps the grant at `min(requested, cap)`. The requester side
-(`Candidates::subscribe_provider`) returns `ProviderSelection::{Local, Skipped,
-Refused, Selected}`. An unanswered multi-flight request (connection drop, I/O
-error or `Unavailable`) is a refusal: the provider is remembered as
-single-flight for 5 minutes (at most 1024 peers) and the contract's grant drops
-to 1.
+This section described provider selections with several pages in flight
+(`racer-subscription-flights`). Provider selections were removed with peer
+protocol version 5: peers only exchange fixed page requests.
 
 ### 5. `Racer-Ordered` is removed
 
@@ -152,10 +118,6 @@ SDK rejects out-of-order pages. Roll the dataplane before the SDK.
 
 - Read job: memory hits in the window are ready without fetching earlier
   pages first; an out-of-order completion is buffered and delivered in order;
-  selection fan-out to multiple reads; a failed selection falls back to direct
-  fills.
-- Peer: multiple pending selections per subscription up to the granted
-  limit; old-peer refusal falls back to one in flight; budgets and replay
-  checks unchanged.
+  every window page is filled directly.
 - Go SDK: `Sequence` rejects out-of-order frames; no `Racer-Ordered` header is
   sent.

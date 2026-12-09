@@ -426,7 +426,7 @@ fn adapter_connection(
 }
 
 struct Rig {
-    admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
+    admission: Rc<racer::admission::Quotas>,
     reactor: Rc<Reactor>,
     crypto: Rc<CryptoClient>,
     engine: Option<RefCell<PageCryptoEngine>>,
@@ -882,7 +882,7 @@ fn open_fixture_storage(
     slab_bytes: u64,
     entries: usize,
     reactor: &Rc<Reactor>,
-    admission: &Rc<flow_control::Quotas<AdmissionPolicy>>,
+    admission: &Rc<racer::admission::Quotas>,
     buffers: BufferPool,
     availability: Rc<racer::control::Availability>,
 ) -> (Rc<Index>, Rc<StoreReader>, Rc<StoreWriter>) {

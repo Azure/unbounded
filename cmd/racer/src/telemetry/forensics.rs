@@ -238,17 +238,20 @@ pub enum ClientBoundary {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum JoinGate {
+    // Kept so the forensic counter layout (`counter_rows=58`) stays stable; flights are bounded
+    // by quotas alone and never settle with a failure to join, so these are no longer produced.
+    #[allow(dead_code)]
     EntryCap,
     WaiterCap,
-    // Kept so the forensic counter layout (`counter_rows=58`) stays stable; the shared flight
-    // table allocates ids and inserts infallibly, so these are no longer produced.
     #[allow(dead_code)]
     WaiterId,
     #[allow(dead_code)]
     Identity,
     #[allow(dead_code)]
     Insert,
+    #[allow(dead_code)]
     ExistingFailed,
+    #[allow(dead_code)]
     Unclassified,
     WaiterQuota,
     FlightQuota,
@@ -287,9 +290,9 @@ pub(crate) enum GateFacts {
     },
 }
 
-impl GateFacts {
-    fn write(self, out: &mut impl std::fmt::Write) -> std::fmt::Result {
-        match self {
+impl std::fmt::Display for GateFacts {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
             Self::Wait {
                 reason,
                 copy,
@@ -310,38 +313,6 @@ impl GateFacts {
                 out,
                 "Join gate={gate:?} copy={copy} used={used:?} limit={limit:?} requested=1 quota={detail:?}"
             ),
-        }
-    }
-    fn index(self) -> usize {
-        match self {
-            Self::Wait { reason, copy, .. } => 42 + reason as usize * 2 + usize::from(copy),
-            Self::Reactor(f) => f.reason as usize * 3 + f.kind as usize,
-            Self::Join { gate, copy, .. } => 24 + gate as usize * 2 + usize::from(copy),
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-struct GateEvent {
-    worker: WorkerId,
-
-    failure: Failure,
-
-    page: Option<u64>,
-
-    facts: GateFacts,
-}
-
-struct GateEvents {
-    ring: SharedRing<GateEvent, 64>,
-
-    counts: [std::sync::atomic::AtomicU64; 58],
-}
-impl Default for GateEvents {
-    fn default() -> Self {
-        Self {
-            ring: SharedRing::default(),
-            counts: std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)),
         }
     }
 }
@@ -416,14 +387,6 @@ pub struct Failures {
     aead: AeadRing,
     /// Protected-path failures outside admission.
     protected: SharedRing<ProtectedFailure, 64>,
-    /// Protected-path failures at fill admission.
-    admission: SharedRing<ProtectedFailure, 64>,
-    /// Final candidate trails for requests that exhausted every source.
-    candidates: SharedRing<(WorkerId, CandidateFinal), 16>,
-    /// Join and wait gate events with per-kind counts.
-    gates: std::sync::Arc<GateEvents>,
-    /// Single-flight expiries.
-    expiries: SharedRing<(WorkerId, RequestId, u64, FlightExpiry), 16>,
     /// Decrypt scope failures.
     decrypts: SharedRing<DecryptFailure, DECRYPT_FAILURE_CAPACITY>,
     clock: FailureClock,
@@ -498,8 +461,6 @@ pub(crate) struct FlightExpiry {
 /// Operation-local recent facts, not a client outcome or a transport diagnosis.
 /// Resolve and remaining-copy failures are recorded only after fallback ends.
 /// Origin-miss records retain predecessor events, not later copy-miss events.
-/// Standalone subscription attempts and errors returned directly by hedging are
-/// outside coverage. A resolution after hedging marks its missing prior history.
 /// Four recent events travel with each final record; validation can add a second
 /// event for one attempt. No global ring lookup is needed to reconstruct this tail.
 #[derive(Clone, Copy, Debug)]
@@ -517,7 +478,6 @@ pub(crate) enum CandidateSite {
 pub(crate) enum CandidateOperation {
     Page,
     Metadata,
-    Subscribe,
 }
 #[derive(Clone, Copy)]
 pub(crate) enum CandidateOutcome {
@@ -559,14 +519,12 @@ pub(crate) struct CandidateAttempt {
 #[derive(Clone)]
 pub(crate) struct CandidateTrail {
     pub site: CandidateSite,
-    pub hedge_history_unavailable: bool,
     pub recent: Ring<CandidateAttempt, 4>,
 }
 impl Default for CandidateTrail {
     fn default() -> Self {
         Self {
             site: CandidateSite::Resolve,
-            hedge_history_unavailable: false,
             recent: Ring::default(),
         }
     }
@@ -586,8 +544,6 @@ pub(crate) struct CandidateFinal {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum FillAdmissionSite {
     RetainedPlaintext,
-    SelectedCiphertext,
-    SelectedPlaintext,
     LocalPlaintext,
     DiskCiphertext,
     NetworkPlaintext,
@@ -601,7 +557,6 @@ impl FillAdmissionSite {
         matches!(
             self,
             Self::RetainedPlaintext
-                | Self::SelectedPlaintext
                 | Self::LocalPlaintext
                 | Self::NetworkPlaintext
                 | Self::OriginPlaintext
@@ -634,224 +589,204 @@ impl Failures {
     pub(crate) fn now(&self) -> Instant {
         self.clock.0.now()
     }
-    /// Write the independent bounded expiry ring without changing gate counters.
-    pub(crate) fn write_flight_expiry(&self, out: &mut impl std::fmt::Write) -> std::fmt::Result {
-        let snapshot = self.expiries.snapshot();
-        writeln!(
-            out,
-            "schema_version=1 capacity=16 sample_limit=6 selection=index_order_not_oldest capture=expiry_poll_before_unwind quota_counters=separate_non_atomic_samples stage=driver_call_not_backend_execution candidate_stage=composite_including_nested_validation absent_stage=unknown completing=flight_resource_destruction_fence backend_phase=unknown total={} retained={} overwritten={}",
-            snapshot.total(),
-            snapshot.len(),
-            snapshot.total().saturating_sub(snapshot.len() as u64)
-        )?;
-        for (sequence, (worker, request, page, facts)) in snapshot.iter() {
-            let sampled = facts.entries.iter().flatten().count();
-            write!(out, "sequence={sequence} worker={} request=", worker.0)?;
-            hex(out, &request.0)?;
-            write!(
-                out,
-                " page={page} total_entries={} sampled={sampled} omitted={} truncated={} observed_unix_ms={} overshoot_us={} queue_len={} queue_limit={} head_age_us={:?} tail_age_us={:?} caller_head={:?} caller_age_us={:?} entry_limit={} flight_used={} flight_limit={} waiter_used={} waiter_limit={}",
-                facts.total,
-                facts.total.saturating_sub(sampled),
-                facts.total > sampled,
-                facts.observed_unix_ms,
-                facts.overshoot_us,
-                facts.queue.queued,
-                facts.queue.capacity,
-                facts.queue.head_age_us,
-                facts.queue.tail_age_us,
-                facts.caller_head,
-                facts.caller_age_us,
-                facts.entry_limit,
-                facts.flight_used,
-                facts.flight_limit,
-                facts.waiter_used,
-                facts.waiter_limit
-            )?;
-            for (index, entry) in facts.entries.iter().flatten().enumerate() {
-                write!(
-                    out,
-                    " entry{index}=[age_us={},lifecycle={:?},stage={:?},stage_age_us={:?},cancel_request_seen={},cancel_request_seen_age_us={:?},driver_abandoned={},waiters={},operations={},retained={},completing={}]",
-                    entry.age_us,
-                    entry.lifecycle,
-                    entry.stage,
-                    entry.stage_age_us,
-                    entry.cancel_request_seen_age_us.is_some(),
-                    entry.cancel_request_seen_age_us,
-                    entry.driver_abandoned,
-                    entry.waiters,
-                    entry.operations,
-                    entry.operations.saturating_sub(entry.completing),
-                    entry.completing
-                )?;
-            }
-            writeln!(out)?;
-        }
-        Ok(())
-    }
+}
 
-    pub(crate) fn write_gate_events(&self, out: &mut impl std::fmt::Write) -> std::fmt::Result {
-        let snapshot = self.gates.ring.snapshot();
-        writeln!(
-            out,
-            "schema_version=1 counter_rows=58 coverage=flight_join_and_reactor_submit_events terminal_cause=false operation_identity=not_recorded page_identity=request_relative_number existing_failed=propagated_not_new_rejection unclassified=join_overload_origin_unknown wait_events=terminal_once wait_cause=prior_observation_not_terminal_capacity counters_and_ring=non_atomic_snapshot total={} retained={} overwritten={} capacity=64 contended_drops={}",
-            snapshot.total(),
-            snapshot.len(),
-            snapshot.total().saturating_sub(snapshot.len() as u64),
-            self.gates.ring.contended()
-        )?;
-        for (index, count) in self.gates.counts.iter().enumerate() {
-            let reason = if index < 24 {
-                [
-                    "Initialization",
-                    "ReservedFull",
-                    "OrdinaryFull",
-                    "Bookkeeping",
-                    "EntriesFull",
-                    "PartitionFull",
-                    "IdExhausted",
-                    "SubmissionQueueFull",
-                ][index / 3]
-            } else if index >= 42 {
-                [
-                    "QueueFull",
-                    "AllowanceExpired",
-                    "Queued",
-                    "ScopeDeadline",
-                    "BudgetDeadline",
-                    "Canceled",
-                    "QueueAdmissionRejected",
-                    "AdmissionFailed",
-                ][(index - 42) / 2]
-            } else {
-                [
-                    "EntryCap",
-                    "WaiterCap",
-                    "WaiterId",
-                    "Identity",
-                    "Insert",
-                    "ExistingFailed",
-                    "Unclassified",
-                    "WaiterQuota",
-                    "FlightQuota",
-                ][(index - 24) / 2]
-            };
-            let kind = if index < 24 {
-                ["OtherIo", "Readiness", "Timeout"][index % 3]
-            } else {
-                ["Join", "JoinCopy"][(index - 24) % 2]
-            };
-            writeln!(
-                out,
-                "counter={index} reason={reason} kind={kind} events={}",
-                count.load(std::sync::atomic::Ordering::Relaxed)
-            )?;
-        }
-        for (sequence, event) in snapshot.iter() {
-            write!(
-                out,
-                "sequence={sequence} worker={} unix_millis={} request=",
-                event.worker.0, event.failure.unix_millis
-            )?;
-            if let Some(request) = event.failure.request {
-                hex(out, &request.0)?;
-            } else {
-                write!(out, "none")?;
-            }
-            write!(
-                out,
-                " page={:?} counter={} facts=",
-                event.page,
-                event.facts.index(),
-            )?;
-            event.facts.write(out)?;
-            writeln!(out)?;
+/// Lowercase hex for diagnostic messages.
+struct Hex<'a>(&'a [u8]);
+impl std::fmt::Display for Hex<'_> {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for byte in self.0 {
+            write!(out, "{byte:02x}")?;
         }
         Ok(())
     }
-    pub(crate) fn write_candidate_final(&self, out: &mut impl std::fmt::Write) -> std::fmt::Result {
-        let snapshot = self.candidates.snapshot();
-        writeln!(
+}
+
+/// One flight-expiry event, formatted only when its level is enabled.
+struct FlightExpiryLine<'a> {
+    request: RequestId,
+    page: u64,
+    facts: &'a FlightExpiry,
+}
+impl std::fmt::Display for FlightExpiryLine<'_> {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let facts = self.facts;
+        let sampled = facts.entries.iter().flatten().count();
+        write!(
             out,
-            "schema_version=1 total={} retained={} overwritten={} capacity=16 coverage=candidate_operation_final operations=resolve,remaining_copy,origin_miss excluded=standalone_subscribe,hedge_errors origin_miss_trail=predecessors_only trail_capacity=4 trail_unit=events",
-            snapshot.total(),
-            snapshot.len(),
-            snapshot.total().saturating_sub(snapshot.len() as u64)
+            "stage=flight-expiry request={} page={} total_entries={} sampled={sampled} omitted={} truncated={} observed_unix_ms={} overshoot_us={} queue_len={} queue_limit={} head_age_us={:?} tail_age_us={:?} caller_head={:?} caller_age_us={:?} entry_limit={} flight_used={} flight_limit={} waiter_used={} waiter_limit={}",
+            Hex(&self.request.0),
+            self.page,
+            facts.total,
+            facts.total.saturating_sub(sampled),
+            facts.total > sampled,
+            facts.observed_unix_ms,
+            facts.overshoot_us,
+            facts.queue.queued,
+            facts.queue.capacity,
+            facts.queue.head_age_us,
+            facts.queue.tail_age_us,
+            facts.caller_head,
+            facts.caller_age_us,
+            facts.entry_limit,
+            facts.flight_used,
+            facts.flight_limit,
+            facts.waiter_used,
+            facts.waiter_limit
         )?;
-        for (sequence, (worker, record)) in snapshot.iter_refs() {
-            let f = record.failure;
+        for (index, entry) in facts.entries.iter().flatten().enumerate() {
             write!(
                 out,
-                "sequence={sequence} worker={} unix_millis={} request=",
-                worker.0, f.unix_millis
+                " entry{index}=[age_us={},lifecycle={:?},stage={:?},stage_age_us={:?},cancel_request_seen={},cancel_request_seen_age_us={:?},driver_abandoned={},waiters={},operations={},retained={},completing={}]",
+                entry.age_us,
+                entry.lifecycle,
+                entry.stage,
+                entry.stage_age_us,
+                entry.cancel_request_seen_age_us.is_some(),
+                entry.cancel_request_seen_age_us,
+                entry.driver_abandoned,
+                entry.waiters,
+                entry.operations,
+                entry.operations.saturating_sub(entry.completing),
+                entry.completing
             )?;
-            if let Some(request) = f.request {
-                hex(out, &request.0)?;
-            } else {
-                write!(out, "none")?;
-            }
-            writeln!(
-                out,
-                " operation={:?} page={} membership={} site={:?} error={:?} budget={:?} hedge_history_unavailable={} omitted={}",
-                record.operation,
-                record.page,
-                record.membership,
-                record.trail.site,
-                f.error,
-                f.detail,
-                record.trail.hedge_history_unavailable,
-                record
-                    .trail
-                    .recent
-                    .total()
-                    .saturating_sub(record.trail.recent.len() as u64)
-            )?;
-            for (index, a) in record.trail.recent.iter() {
-                write!(
-                    out,
-                    " candidate={index} destination={} membership={} rank={} acquire={} attempt=",
-                    std::str::from_utf8(&a.destination).unwrap_or("unknown"),
-                    a.membership,
-                    a.rank,
-                    a.acquire
-                )?;
-                if let Some(attempt) = a.attempt {
-                    hex(out, &attempt.0)?;
-                } else {
-                    write!(out, "none")?;
-                }
-                writeln!(
-                    out,
-                    " site={:?} raw={:?} effective={:?} stop={:?} attempts={} overall={} share={} cap={}",
-                    a.site, a.raw, a.effective, a.stop, a.attempts, a.overall, a.share, a.cap
-                )?;
-            }
         }
         Ok(())
     }
-    pub(crate) fn write_protected(
-        &self,
-        admission: bool,
-        out: &mut impl std::fmt::Write,
-    ) -> std::fmt::Result {
-        let ring = if admission {
-            &self.admission
-        } else {
-            &self.protected
-        };
+}
+
+/// One join, wait or reactor gate event.
+struct GateLine {
+    unix_millis: u64,
+    request: RequestId,
+    page: Option<u64>,
+    facts: GateFacts,
+}
+impl std::fmt::Display for GateLine {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            out,
+            "stage=gate-event unix_millis={} request={} page={:?} facts={}",
+            self.unix_millis,
+            Hex(&self.request.0),
+            self.page,
+            self.facts
+        )
+    }
+}
+
+/// One final candidate trail.
+struct CandidateFinalLine<'a>(&'a CandidateFinal);
+impl std::fmt::Display for CandidateFinalLine<'_> {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let record = self.0;
+        let failure = record.failure;
+        write!(
+            out,
+            "stage=candidate-final unix_millis={} request=",
+            failure.unix_millis
+        )?;
+        match failure.request {
+            Some(request) => write!(out, "{}", Hex(&request.0))?,
+            None => write!(out, "none")?,
+        }
+        write!(
+            out,
+            " operation={:?} page={} membership={} site={:?} error={:?} budget={:?} omitted={}",
+            record.operation,
+            record.page,
+            record.membership,
+            record.trail.site,
+            failure.error,
+            failure.detail,
+            record
+                .trail
+                .recent
+                .total()
+                .saturating_sub(record.trail.recent.len() as u64)
+        )?;
+        for (index, attempt) in record.trail.recent.iter() {
+            write!(
+                out,
+                " candidate={index} destination={} membership={} rank={} acquire={} attempt=",
+                std::str::from_utf8(&attempt.destination).unwrap_or("unknown"),
+                attempt.membership,
+                attempt.rank,
+                attempt.acquire
+            )?;
+            match attempt.attempt {
+                Some(id) => write!(out, "{}", Hex(&id.0))?,
+                None => write!(out, "none")?,
+            }
+            write!(
+                out,
+                " site={:?} raw={:?} effective={:?} stop={:?} attempts={} overall={} share={} cap={}",
+                attempt.site,
+                attempt.raw,
+                attempt.effective,
+                attempt.stop,
+                attempt.attempts,
+                attempt.overall,
+                attempt.share,
+                attempt.cap
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// One fill-admission failure.
+struct AdmissionFinalLine<'a> {
+    failure: &'a Failure,
+    site: FillAdmissionSite,
+    page: Option<u64>,
+}
+impl std::fmt::Display for AdmissionFinalLine<'_> {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let failure = self.failure;
+        write!(
+            out,
+            "stage=admission-final stage={:?} error={:?} unix_millis={} request=",
+            failure.stage, failure.error, failure.unix_millis
+        )?;
+        match failure.request {
+            Some(request) => write!(out, "{}", Hex(&request.0))?,
+            None => write!(out, "none")?,
+        }
+        write!(out, " attempt=")?;
+        match failure.attempt {
+            Some(attempt) => write!(out, "{}", Hex(&attempt.0))?,
+            None => write!(out, "none")?,
+        }
+        write!(
+            out,
+            " site={:?} page={:?} facts={} detail={:?}",
+            self.site,
+            self.page,
+            if matches!(
+                failure.detail,
+                Detail::Resource { .. } | Detail::CacheEntries { .. }
+            ) {
+                "same_call_rejection"
+            } else {
+                "unknown"
+            },
+            failure.detail
+        )
+    }
+}
+
+impl Failures {
+    pub(crate) fn write_protected(&self, out: &mut impl std::fmt::Write) -> std::fmt::Result {
+        let ring = &self.protected;
         let snapshot = ring.snapshot();
         writeln!(
             out,
-            "schema_version=1 total={} retained={} overwritten={} capacity=64 contended_drops={} coverage={}",
+            "schema_version=1 total={} retained={} overwritten={} capacity=64 contended_drops={} coverage=client_boundaries_resource_unknown next_slice_unexpected_end=untagged first_slice_unexpected_end=stream",
             snapshot.total(),
             snapshot.len(),
             snapshot.total().saturating_sub(snapshot.len() as u64),
             ring.contended(),
-            if admission {
-                "fill_only"
-            } else {
-                "client_boundaries_resource_unknown next_slice_unexpected_end=untagged first_slice_unexpected_end=stream"
-            }
         )?;
         for (sequence, record) in snapshot.iter() {
             let failure = record.failure;
@@ -873,20 +808,8 @@ impl Failures {
             }
             writeln!(
                 out,
-                " site={:?} page={:?} facts={} detail={:?}",
-                record.site,
-                record.page,
-                if admission
-                    && matches!(
-                        failure.detail,
-                        Detail::Resource { .. } | Detail::CacheEntries { .. }
-                    )
-                {
-                    "same_call_rejection"
-                } else {
-                    "unknown"
-                },
-                failure.detail
+                " site={:?} page={:?} facts=unknown detail={:?}",
+                record.site, record.page, failure.detail
             )?;
         }
         Ok(())
@@ -1050,42 +973,56 @@ impl Observer {
     pub(crate) fn unix_millis(&self) -> Option<u64> {
         self.0.as_ref().map(|(failures, _)| failures.unix_millis())
     }
-    /// Publish already frozen facts after all worker-local borrows have ended.
-    pub(crate) fn flight_expiry(&self, scope: &RequestScope, page: u64, facts: FlightExpiry) {
-        if let Some((failures, worker)) = &self.0 {
-            failures
-                .expiries
-                .push((*worker, scope.request, page, facts));
+    /// Emit one trace event when tracing is enabled and an observer is attached.
+    pub(crate) fn trace(&self, message: std::fmt::Arguments<'_>) {
+        if let Some((_, worker)) = &self.0 {
+            ::tracing::trace!(message = format_args!("worker={} {}", worker.0, message));
         }
     }
 
+    /// Emit one debug event when tracing is enabled and an observer is attached.
+    pub(crate) fn debug(&self, message: std::fmt::Arguments<'_>) {
+        if let Some((_, worker)) = &self.0 {
+            ::tracing::debug!(message = format_args!("worker={} {}", worker.0, message));
+        }
+    }
+
+    /// Publish already frozen facts after all worker-local borrows have ended.
+    pub(crate) fn flight_expiry(&self, scope: &RequestScope, page: u64, facts: FlightExpiry) {
+        self.debug(format_args!(
+            "{}",
+            FlightExpiryLine {
+                request: scope.request,
+                page,
+                facts: &facts,
+            }
+        ));
+    }
+
     pub(crate) fn gate_rejection(&self, scope: &RequestScope, page: Option<u64>, facts: GateFacts) {
-        let Some((failures, worker)) = &self.0 else {
+        let Some((failures, _)) = &self.0 else {
             return;
         };
-        failures.gates.counts[facts.index()].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        failures.gates.ring.try_push(GateEvent {
-            worker: *worker,
-            failure: Failure::new(
-                Stage::Admission,
-                match facts {
-                    GateFacts::Wait { error, .. } => error,
-                    _ => Error::Overloaded,
-                },
-            )
-            .request(scope)
-            .at(failures.unix_millis()),
-            page,
-            facts,
-        });
-    }
-    pub(crate) fn candidate_final(&self, mut record: CandidateFinal) {
-        if let Some((failures, worker)) = &self.0 {
-            if record.failure.unix_millis == 0 {
-                record.failure.unix_millis = failures.unix_millis();
+        let unix_millis = failures.unix_millis();
+        self.trace(format_args!(
+            "{}",
+            GateLine {
+                unix_millis,
+                request: scope.request,
+                page,
+                facts,
             }
-            failures.candidates.push((*worker, record));
+        ));
+    }
+
+    pub(crate) fn candidate_final(&self, mut record: CandidateFinal) {
+        let Some((failures, _)) = &self.0 else {
+            return;
+        };
+        if record.failure.unix_millis == 0 {
+            record.failure.unix_millis = failures.unix_millis();
         }
+        self.debug(format_args!("{}", CandidateFinalLine(&record)));
     }
     pub(crate) fn record_aead(&self, id: crate::security::CryptoId, failure: AeadFailure) {
         let Some((failures, _)) = &self.0 else {
@@ -1125,18 +1062,21 @@ impl Observer {
         site: FillAdmissionSite,
         detail: Option<Detail>,
     ) {
-        let Some((failures, worker)) = &self.0 else {
+        let Some((failures, _)) = &self.0 else {
             return;
         };
-        failures.admission.try_push(ProtectedFailure {
-            worker: *worker,
-            failure: Failure::new(Stage::Admission, Error::Overloaded)
-                .request(scope)
-                .detail(detail.unwrap_or_default())
-                .at(failures.unix_millis()),
-            site: Some(site),
-            page,
-        });
+        let failure = Failure::new(Stage::Admission, Error::Overloaded)
+            .request(scope)
+            .detail(detail.unwrap_or_default())
+            .at(failures.unix_millis());
+        self.debug(format_args!(
+            "{}",
+            AdmissionFinalLine {
+                failure: &failure,
+                site,
+                page,
+            }
+        ));
     }
     pub fn result<T>(&self, stage: Stage, scope: &RequestScope, result: Result<T>) -> Result<T> {
         if let Err(error) = &result {
@@ -1150,16 +1090,20 @@ impl Observer {
 mod gate_event_tests {
     use super::*;
 
-    /// Maximum scalar widths and full samples fit the endpoint without gate noise.
-    #[test]
-    fn expiry_snapshot_ring_is_bounded_private_and_independent() {
-        let failures = Failures::default();
-        let observer = failures.observer(WorkerId(u16::MAX));
-        let scope = RequestScope::host(
+    fn scope() -> RequestScope {
+        RequestScope::host(
             RequestId([255; 16]),
             racer_io::Clock::host().now() + std::time::Duration::from_secs(5),
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    /// Maximum scalar widths and full samples stay bounded and private.
+    #[test]
+    fn flight_expiry_event_is_bounded_and_private() {
+        let captured = crate::telemetry::capture();
+        let failures = Failures::default();
+        let observer = failures.observer(WorkerId(u16::MAX));
         let facts = FlightExpiry {
             observed_unix_ms: u64::MAX,
             overshoot_us: u64::MAX,
@@ -1180,7 +1124,7 @@ mod gate_event_tests {
             waiter_limit: usize::MAX,
             entries: [Some(FlightExpiryEntry {
                 age_us: u64::MAX,
-                lifecycle: crate::read::flight::FlightState::RetryPending,
+                lifecycle: crate::read::flight::FlightState::Acquiring,
                 stage: Some(crate::read::flight::DriverStage::CandidateCompositeCall),
                 stage_age_us: Some(u64::MAX),
                 cancel_request_seen_age_us: Some(u64::MAX),
@@ -1190,34 +1134,23 @@ mod gate_event_tests {
                 completing: usize::MAX,
             }); 6],
         };
-        for _ in 0..17 {
-            observer.flight_expiry(&scope, u64::MAX, facts);
-        }
-        let mut text = String::new();
-        failures.write_flight_expiry(&mut text).unwrap();
-        assert!(text.contains("total=17 retained=16 overwritten=1"));
-        assert_eq!(text.lines().count(), 17);
+        observer.flight_expiry(&scope(), u64::MAX, facts);
+        let text = captured.text();
+        assert!(text.contains("stage=flight-expiry"), "{text}");
+        assert!(text.contains("truncated=true"), "{text}");
+        assert!(text.contains("entry0=[age_us="), "{text}");
+        assert!(!text.contains("object="), "{text}");
+        assert!(!text.contains("key="), "{text}");
         assert!(text.len() < MAX_RESPONSE_BYTES - 256, "{}", text.len());
-        assert!(text.contains("selection=index_order_not_oldest"));
-        assert!(text.contains("truncated=true"));
-        assert!(!text.contains("object="));
-        assert!(!text.contains("key="));
-        text.clear();
-        failures.write_gate_events(&mut text).unwrap();
-        assert!(text.contains("schema_version=1 counter_rows=58"));
-        assert!(text.contains("total=0 retained=0 overwritten=0"));
     }
 
     #[test]
-    fn gate_events_wrap_without_losing_counts_or_accepting_noise() {
+    fn gate_events_are_traced_with_facts() {
+        let captured = crate::telemetry::capture();
         let failures = Failures::default();
         let observer = failures.observer(WorkerId(u16::MAX));
-        let scope = RequestScope::host(
-            RequestId([255; 16]),
-            racer_io::Clock::host().now() + std::time::Duration::from_secs(5),
-        )
-        .unwrap();
-        for _ in 0..65 {
+        let scope = scope();
+        for _ in 0..3 {
             observer.gate_rejection(
                 &scope,
                 Some(u64::MAX),
@@ -1230,52 +1163,36 @@ mod gate_event_tests {
                 },
             );
         }
-        for _ in 0..4096 {
-            observer.record(Failure::new(Stage::Admission, Error::Overloaded));
-        }
-        let mut output = String::new();
-        failures.write_gate_events(&mut output).unwrap();
-        assert!(output.contains("total=65 retained=64 overwritten=1 capacity=64"));
-        assert!(output.contains("schema_version=1 counter_rows=58"));
-        assert_eq!(
-            output
-                .lines()
-                .filter(|line| line.starts_with("counter="))
-                .count(),
-            58
+        observer.gate_rejection(
+            &scope,
+            Some(u64::MAX),
+            GateFacts::Reactor(racer_io::scoped::SubmissionRejection {
+                reason: racer_io::scoped::RejectionReason::SubmissionQueueFull,
+                kind: racer_io::scoped::SubmissionKind::Readiness,
+                reserved: true,
+                used: Some(usize::MAX),
+                limit: Some(usize::MAX),
+                requested: usize::MAX,
+            }),
         );
-        assert!(output.contains("counter=42 reason=QueueFull kind=Join events=0"));
-        assert!(output.contains("counter=53 reason=Canceled kind=JoinCopy events=0"));
-        assert!(output.contains("reason=EntryCap kind=Join events=65"));
-        assert!(output.contains("terminal_cause=false operation_identity=not_recorded"));
-        assert!(output.contains("request=ffffffffffffffffffffffffffffffff"));
-        assert!(output.len() < MAX_RESPONSE_BYTES - 256);
-        for _ in 0..64 {
-            observer.gate_rejection(
-                &scope,
-                Some(u64::MAX),
-                GateFacts::Reactor(racer_io::scoped::SubmissionRejection {
-                    reason: racer_io::scoped::RejectionReason::SubmissionQueueFull,
-                    kind: racer_io::scoped::SubmissionKind::Readiness,
-                    reserved: true,
-                    used: Some(usize::MAX),
-                    limit: Some(usize::MAX),
-                    requested: usize::MAX,
-                }),
-            );
-        }
-        output.clear();
-        failures.write_gate_events(&mut output).unwrap();
-        assert!(output.contains("total=129 retained=64 overwritten=65"));
-        assert!(output.len() + 64 * 20 < MAX_RESPONSE_BYTES - 256);
+        let text = captured.text();
+        assert_eq!(text.matches("stage=gate-event").count(), 4, "{text}");
+        assert!(text.contains("gate=EntryCap"), "{text}");
+        assert!(
+            text.contains("request=ffffffffffffffffffffffffffffffff"),
+            "{text}"
+        );
+        assert!(text.contains("SubmissionQueueFull"), "{text}");
     }
 }
 
 #[cfg(test)]
 mod protected_failure_tests {
     use super::*;
+
     #[test]
-    fn candidate_final_retention_is_independent_bounded_and_nonconsuming() {
+    fn candidate_final_events_preserve_trails_and_ignore_terminal_noise() {
+        let captured = crate::telemetry::capture();
         let telemetry = Telemetry::default();
         let observer = telemetry.failures.observer(WorkerId(u16::MAX));
         let mut trail = CandidateTrail::default();
@@ -1316,47 +1233,21 @@ mod protected_failure_tests {
             observer.record(Failure::new(Stage::Admission, Error::Overloaded));
             observer.record(Failure::new(Stage::CandidateExchange, Error::Io));
         }
-        struct Output<'a> {
-            failures: &'a Failures,
-            text: String,
-            fail: bool,
-        }
-        impl std::fmt::Write for Output<'_> {
-            fn write_str(&mut self, text: &str) -> std::fmt::Result {
-                assert!(self.failures.candidates.try_snapshot().is_some());
-                if self.fail {
-                    return Err(std::fmt::Error);
-                }
-                self.text.push_str(text);
-                Ok(())
-            }
-        }
-        let mut out = Output {
-            failures: &telemetry.failures,
-            text: String::new(),
-            fail: true,
-        };
-        assert!(get(&telemetry, "/debug/candidate-final", true, &mut out).is_err());
-        out.fail = false;
-        get(&telemetry, "/debug/candidate-final", true, &mut out).unwrap();
-        assert!(
-            out.text
-                .contains("total=17 retained=16 overwritten=1 capacity=16")
-        );
-        assert!(out.text.contains("coverage=candidate_operation_final"));
-        assert_eq!(out.text.matches(" omitted=2").count(), 16);
-        assert_eq!(out.text.matches(" candidate=").count(), 64);
-        assert!(out.text.len() + 512 < MAX_RESPONSE_BYTES);
-        assert!(!out.text.contains("Admission"));
+        let text = captured.text();
+        assert_eq!(text.matches("stage=candidate-final").count(), 17, "{text}");
+        assert_eq!(text.matches(" candidate=").count(), 17 * 4, "{text}");
+        assert!(text.contains(" omitted=2"), "{text}");
+        assert!(!text.contains("stage=Admission"), "{text}");
         let mut terminal = String::new();
-        telemetry
-            .failures
-            .write_protected(false, &mut terminal)
-            .unwrap();
-        assert!(terminal.contains("total=1 retained=1 overwritten=0"));
+        telemetry.failures.write_protected(&mut terminal).unwrap();
+        assert!(
+            terminal.contains("total=1 retained=1 overwritten=0"),
+            "{terminal}"
+        );
     }
+
     #[test]
-    fn protected_endpoints_preserve_records_and_format_outside_locks() {
+    fn protected_endpoint_preserves_records_and_format_outside_locks() {
         let telemetry = Telemetry::default();
         let observer = telemetry.failures.observer(WorkerId(3));
         observer.record(Failure::new(Stage::ClientWrite, Error::Io));
@@ -1370,7 +1261,6 @@ mod protected_failure_tests {
                 assert!(self.failures.terminal.try_snapshot().is_some());
                 assert!(self.failures.aead.try_snapshot().is_some());
                 assert!(self.failures.protected.try_snapshot().is_some());
-                assert!(self.failures.admission.try_snapshot().is_some());
                 if self.fail {
                     return Err(std::fmt::Error);
                 }
@@ -1389,9 +1279,10 @@ mod protected_failure_tests {
         assert!(out.text.contains("schema_version=1 total=1 retained=1"));
         assert!(out.text.contains("stage=ClientWrite error=Io"));
         assert!(out.text.contains("facts=unknown"));
-        out.text.clear();
-        get(&telemetry, "/debug/admission-final", true, &mut out).unwrap();
-        assert!(out.text.contains("total=0 retained=0"));
+        assert!(matches!(
+            get(&telemetry, "/debug/admission-final", true, &mut out),
+            Ok(Response::NotFound)
+        ));
         for _ in 0..64 {
             observer.record(Failure::new(Stage::ClientRead, Error::Unavailable));
         }
@@ -1400,8 +1291,10 @@ mod protected_failure_tests {
         assert!(out.text.contains("total=65 retained=64 overwritten=1"));
         assert!(!out.text.contains("stage=ClientWrite"));
     }
+
     #[test]
-    fn terminal_and_final_fill_survive_noise_and_wrap_independently() {
+    fn terminal_and_final_fill_events_survive_noise_independently() {
+        let captured = crate::telemetry::capture();
         let failures = Failures::default();
         let observer = failures.observer(WorkerId(u16::MAX));
         let scope = RequestScope::host(
@@ -1435,16 +1328,13 @@ mod protected_failure_tests {
         for _ in 0..4096 {
             observer.record(Failure::new(Stage::Admission, Error::Overloaded));
         }
-        for admission in [false, true] {
-            let mut output = String::new();
-            failures.write_protected(admission, &mut output).unwrap();
-            assert!(output.contains("total=1 retained=1 overwritten=0 capacity=64"));
-            assert!(output.contains(if admission {
-                "class: Plaintext"
-            } else {
-                "stage=NextSlice"
-            }));
-        }
+        let mut output = String::new();
+        failures.write_protected(&mut output).unwrap();
+        assert!(output.contains("total=1 retained=1 overwritten=0 capacity=64"));
+        assert!(output.contains("stage=NextSlice"));
+        let text = captured.text();
+        assert!(text.contains("stage=admission-final"), "{text}");
+        assert!(text.contains("class: Plaintext"), "{text}");
         for _ in 0..64 {
             observer.final_fill_admission(
                 &scope,
@@ -1453,13 +1343,11 @@ mod protected_failure_tests {
                 Some(detail),
             );
         }
+        let text = captured.text();
+        assert_eq!(text.matches("stage=admission-final").count(), 65, "{text}");
+        assert!(text.contains("site=DiskCiphertext"), "{text}");
         let mut output = String::new();
-        failures.write_protected(true, &mut output).unwrap();
-        assert!(output.contains("total=65 retained=64 overwritten=1 capacity=64"));
-        assert_eq!(output.lines().count(), 65);
-        assert!(output.len() + 64 * 20 < MAX_RESPONSE_BYTES - 256);
-        output.clear();
-        failures.write_protected(false, &mut output).unwrap();
+        failures.write_protected(&mut output).unwrap();
         assert!(output.contains("total=1 retained=1 overwritten=0"));
     }
 }

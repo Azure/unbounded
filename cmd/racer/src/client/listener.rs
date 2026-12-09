@@ -6,7 +6,6 @@ use super::DisconnectWatch;
 use super::RequestParser;
 use super::Responses;
 use super::handle_read_result;
-use crate::admission::AdmissionPolicy;
 use crate::error::Error;
 use crate::error::Operation;
 use crate::error::Result;
@@ -177,7 +176,7 @@ pub struct ClientListeners {
     pub(super) parser: RequestParser,
     pub(super) responses: Rc<Responses>,
     pub(super) io: Rc<HttpIo>,
-    pub(super) admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
+    pub(super) admission: Rc<crate::admission::Quotas>,
     pub(super) listeners: Rc<RefCell<BTreeMap<CacheId, Rc<BoundListener>>>>,
     pub(super) preparing: Rc<Cell<bool>>,
     cleanup: Rc<RefCell<VecDeque<Rc<BoundListener>>>>,
@@ -200,7 +199,7 @@ impl ClientListeners {
         parser: RequestParser,
         responses: Rc<Responses>,
         io: Rc<HttpIo>,
-        admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
+        admission: Rc<crate::admission::Quotas>,
     ) -> Self {
         Self {
             generation: Rc::new(Cell::new(0)),
@@ -930,7 +929,7 @@ async fn serve_connection(
     reads: &Coordinator,
     responses: &Responses,
     io: &HttpIo,
-    admission: &flow_control::Quotas<AdmissionPolicy>,
+    admission: &crate::admission::Quotas,
     cancellation: Cancellation,
     retired: Arc<std::sync::atomic::AtomicBool>,
     idle: Rc<Cell<bool>>,

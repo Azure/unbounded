@@ -23,7 +23,7 @@ use std::sync::PoisonError;
 use std::time::Duration;
 use std::time::Instant;
 
-/// Signed `Accept` extension naming the receiver's RDMA window.
+/// Authenticated `Accept` extension naming the receiver's RDMA window.
 pub const GRANT_HEADER: &str = "racer-rdma-grant";
 
 /// Page buffer length: `MAX_CIPHERTEXT` rounded up to 2 MiB.
@@ -934,7 +934,7 @@ impl Links {
         }
     }
 
-    /// Initiator: finish with the responder's signed setup and binding.
+    /// Initiator: finish with the responder's authenticated setup and binding.
     #[allow(clippy::too_many_arguments)] // Setup evidence is checked together.
     pub async fn connect(
         &self,
@@ -1205,7 +1205,7 @@ fn grant_value(link: u64, tag: u32, length: u32, rail: RailId, rkey: u32, addr: 
     bytes
 }
 
-/// A receiver's granted window, named in the signed request.
+/// A receiver's granted window, named in the authenticated request.
 pub struct PendingReceive {
     metrics: Option<crate::telemetry::Metrics>,
     retry: Rc<NativeRetry>,
@@ -1228,11 +1228,11 @@ impl PendingReceive {
         self.rail
     }
 
-    /// Check the signed completion against this grant and the envelope.
+    /// Check the authenticated completion against this grant and the envelope.
     fn check_completion(&self, head: &VerifiedHead, envelope: &PageEnvelope) -> Result<u32> {
         validate_envelope(envelope)?;
         let length = envelope.ciphertext_length;
-        if signed_value(head, COMPLETION_HEADER, COMPLETE_LEN)?
+        if verified_value(head, COMPLETION_HEADER, COMPLETE_LEN)?
             != completion_value(self.link, self.tag, length, self.transfer)
             || length > self.length
         {
@@ -1241,7 +1241,7 @@ impl PendingReceive {
         Ok(length)
     }
 
-    /// Base64 value of the signed `GRANT_HEADER` extension.
+    /// Base64 value of the authenticated `GRANT_HEADER` extension.
     pub fn header_value(&self) -> Vec<u8> {
         STANDARD
             .encode(grant_value(
@@ -1265,9 +1265,9 @@ impl PendingReceive {
         self.tag
     }
 
-    /// Requires the signed `COMPLETION_HEADER` to name this link, tag, transfer,
+    /// Requires the authenticated `COMPLETION_HEADER` to name this link, tag, transfer,
     /// and the envelope's length, then waits for the page. A failed arrival after
-    /// a signed completion is `Io`: the HTTP body was never sent.
+    /// a authenticated completion is `Io`: the HTTP body was never sent.
     ///
     /// The ciphertext stays in registered memory; retaining paths copy it out
     /// (`BufferPool::retainable`).
@@ -1292,7 +1292,7 @@ impl PendingReceive {
             .await
     }
 
-    /// The page length a signed completion names, after checking that it names
+    /// The page length a authenticated completion names, after checking that it names
     /// this link, tag, transfer, and the envelope's length.
     pub fn completion_length(&self, head: &VerifiedHead, envelope: &PageEnvelope) -> Result<u32> {
         self.check_completion(head, envelope)
@@ -1343,7 +1343,7 @@ impl PendingReceive {
     }
 }
 
-/// A grant named in a verified, explicitly signed request extension.
+/// A grant named in a verified, explicitly authenticated request extension.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AuthenticatedGrant {
     pub link: u64,
@@ -1356,10 +1356,10 @@ pub struct AuthenticatedGrant {
 }
 
 impl AuthenticatedGrant {
-    /// Decode the signed `GRANT_HEADER` for the request's transfer and rail.
+    /// Decode the authenticated `GRANT_HEADER` for the request's transfer and rail.
     pub fn from_verified(head: &VerifiedHead, rail: RailId, transfer: TransferId) -> Result<Self> {
         Self::decode(
-            &signed_value(head, GRANT_HEADER, GRANT_LEN)?,
+            &verified_value(head, GRANT_HEADER, GRANT_LEN)?,
             rail,
             transfer,
         )
@@ -1395,7 +1395,7 @@ pub struct NativeSent {
 }
 
 impl NativeSent {
-    /// Base64 value of the signed `COMPLETION_HEADER` extension.
+    /// Base64 value of the authenticated `COMPLETION_HEADER` extension.
     pub fn header_value(&self) -> Vec<u8> {
         STANDARD.encode(&self.value).into_bytes()
     }

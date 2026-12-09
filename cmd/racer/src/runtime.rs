@@ -4,7 +4,6 @@
 //! helper thread per registration, so activating many devices costs the
 //! slowest registration instead of their sum.
 
-use crate::admission::AdmissionPolicy;
 use crate::admission::ConnectionReservation;
 use crate::admission::ResourceClass;
 use crate::admission::reserve_connection;
@@ -436,7 +435,7 @@ impl crate::control::rest::Scope for RequestScope {
 /// ```
 pub struct Reactor {
     core: racer_io::scoped::Reactor<RequestScope>,
-    admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
+    admission: Rc<crate::admission::Quotas>,
 }
 impl Deref for Reactor {
     type Target = racer_io::scoped::Reactor<RequestScope>;
@@ -446,11 +445,11 @@ impl Deref for Reactor {
 }
 impl Reactor {
     /// The worker's admission quotas.
-    pub(crate) fn admission(&self) -> &Rc<flow_control::Quotas<AdmissionPolicy>> {
+    pub(crate) fn admission(&self) -> &Rc<crate::admission::Quotas> {
         &self.admission
     }
     /// Build a worker reactor on `env`'s backend and context.
-    pub fn new(admission: Rc<flow_control::Quotas<AdmissionPolicy>>, env: &racer_io::Env) -> Self {
+    pub fn new(admission: Rc<crate::admission::Quotas>, env: &racer_io::Env) -> Self {
         let diagnostics = admission.clone();
         Self {
             core: racer_io::scoped::Reactor::new(
@@ -496,8 +495,8 @@ impl Reactor {
     }
     pub(crate) fn reserve_submissions(
         &self,
-        slots: flow_control::Charge<AdmissionPolicy>,
-        memory: flow_control::Charge<AdmissionPolicy>,
+        slots: crate::admission::Charge,
+        memory: crate::admission::Charge,
     ) -> Result<Rc<SubmissionCapacity>> {
         let capacity = slots.amount();
         slots.validate(ResourceClass::ControlProgress, capacity)?;
@@ -987,7 +986,9 @@ mod tests {
             #[test]
             fn direct_filesystem_buffers_preserve_nonempty_boundary() {
                 let env = racer_io::Env::host();
-                let admission = Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(limits(4))));
+                let admission = Rc::new(flow_control::Quotas::new(
+                    crate::admission::AdmissionPolicy::new(limits(4)),
+                ));
                 let reactor = Reactor::new(admission.clone(), &env);
                 assert!(matches!(
                     reactor.file_buffer(0),
@@ -1029,7 +1030,9 @@ mod tests {
                     let buffer = finish();
                     assert_eq!(buffer.bytes().unwrap(), &[0, 7, 0]);
                 }
-                let admission = Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(limits(4))));
+                let admission = Rc::new(flow_control::Quotas::new(
+                    crate::admission::AdmissionPolicy::new(limits(4)),
+                ));
                 check(OwnedBuffer::new(&crate::http::HttpContext(admission.clone()), 3).unwrap());
                 let pool = BufferPool::new(admission.clone());
                 check(WireBuffer::unkeyed(&pool, &admission, 3).unwrap());
@@ -1093,9 +1096,9 @@ mod tests {
                     Err(error) => panic!("unexpected io_uring setup failure: {error}"),
                 }
                 let reactor = Reactor::new(
-                    Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(limits(
-                        capacity,
-                    )))),
+                    Rc::new(flow_control::Quotas::new(
+                        crate::admission::AdmissionPolicy::new(limits(capacity)),
+                    )),
                     env,
                 );
                 reactor.init().unwrap();
@@ -1119,7 +1122,9 @@ mod tests {
                 let sim = simulation::SimOs::new();
                 let env = racer_io::Env::sim(&sim, racer_io::WorkerCtx::host());
                 let reactor = Reactor::new(
-                    Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(limits(4)))),
+                    Rc::new(flow_control::Quotas::new(
+                        crate::admission::AdmissionPolicy::new(limits(4)),
+                    )),
                     &env,
                 );
                 sim.write_file(std::path::Path::new("/one"), b"one")
@@ -1160,7 +1165,9 @@ mod tests {
                 let sim = simulation::SimOs::new();
                 let env = racer_io::Env::sim(&sim, racer_io::WorkerCtx::host());
                 let reactor = Reactor::new(
-                    Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(limits(1)))),
+                    Rc::new(flow_control::Quotas::new(
+                        crate::admission::AdmissionPolicy::new(limits(1)),
+                    )),
                     &env,
                 );
                 let request = scope();
@@ -1183,9 +1190,12 @@ mod tests {
             }
             #[test]
             fn gate_events_use_late_observer_and_actual_readiness_rejection() {
+                let captured = crate::telemetry::capture();
                 let sim = simulation::SimOs::new();
                 let env = racer_io::Env::sim(&sim, racer_io::WorkerCtx::host());
-                let admission = Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(limits(1))));
+                let admission = Rc::new(flow_control::Quotas::new(
+                    crate::admission::AdmissionPolicy::new(limits(1)),
+                ));
                 let reactor = Reactor::new(admission.clone(), &env);
                 let failures = crate::telemetry::Failures::default();
                 admission
@@ -1202,14 +1212,11 @@ mod tests {
                     Poll::Ready(Err(Error::Overloaded))
                 ));
                 assert_eq!(reactor.in_flight(), 1);
-                let mut output = String::new();
-                failures.write_gate_events(&mut output).unwrap();
-                assert!(
-                    output.contains("reason=OrdinaryFull kind=Readiness events=1"),
-                    "{output}"
-                );
-                assert!(output.contains("worker=7"));
-                assert!(output.contains("used: Some(1), limit: Some(1)"));
+                let output = captured.text();
+                assert!(output.contains("reason: OrdinaryFull"), "{output}");
+                assert!(output.contains("kind: Readiness"), "{output}");
+                assert!(output.contains("worker=7"), "{output}");
+                assert!(output.contains("used: Some(1), limit: Some(1)"), "{output}");
                 drop((first, second));
                 drive(&reactor, reactor.drain()).unwrap();
                 assert_eq!(reactor.in_flight(), 0);
@@ -1264,11 +1271,8 @@ mod tests {
             mod reserved_submission_tests {
                 use super::*;
                 fn reserve(
-                    admission: &flow_control::Quotas<AdmissionPolicy>,
-                ) -> (
-                    flow_control::Charge<AdmissionPolicy>,
-                    flow_control::Charge<AdmissionPolicy>,
-                ) {
+                    admission: &crate::admission::Quotas,
+                ) -> (crate::admission::Charge, crate::admission::Charge) {
                     (
                         admission
                             .reserve(None, ResourceClass::ControlProgress, 1)
@@ -1280,6 +1284,7 @@ mod tests {
                 }
                 #[test]
                 fn provenance_capacity_and_completion_ownership() {
+                    let captured = crate::telemetry::capture();
                     let env = racer_io::Env::host();
                     let reactor =
                         kernel_reactor(&env, 2).expect("real io_uring reserved submissions");
@@ -1289,7 +1294,9 @@ mod tests {
                         .policy()
                         .set_observer(failures.observer(crate::model::WorkerId(8)));
                     let request = scope();
-                    let foreign = flow_control::Quotas::new(AdmissionPolicy::new(limits(2)));
+                    let foreign = flow_control::Quotas::new(
+                        crate::admission::AdmissionPolicy::new(limits(2)),
+                    );
                     let (slots, memory) = reserve(&foreign);
                     assert!(matches!(
                         reactor.reserve_submissions(slots, memory),
@@ -1330,16 +1337,11 @@ mod tests {
                         Poll::Ready(Err(Error::Overloaded))
                     ));
                     assert!(matches!(poll(&mut send), Poll::Ready(Ok(_))));
-                    let mut events = String::new();
-                    failures.write_gate_events(&mut events).unwrap();
-                    assert!(
-                        events.contains("reason=OrdinaryFull kind=Readiness events=1"),
-                        "{events}"
-                    );
-                    assert!(
-                        events.contains("reason=ReservedFull kind=OtherIo events=1"),
-                        "{events}"
-                    );
+                    let events = captured.text();
+                    assert!(events.contains("reason: OrdinaryFull"), "{events}");
+                    assert!(events.contains("kind: Readiness"), "{events}");
+                    assert!(events.contains("reason: ReservedFull"), "{events}");
+                    assert!(events.contains("kind: OtherIo"), "{events}");
                     drop(send);
                     // Successful admission below asserts the previous reply released its slot.
                     let mut receive =
@@ -1422,7 +1424,7 @@ mod tests {
                 use page_alloc::Alignment;
                 use racer_io::ring::IoBuffer;
                 struct View {
-                    buffer: AlignedBuffer<flow_control::Charge<AdmissionPolicy>>,
+                    buffer: AlignedBuffer<crate::admission::Charge>,
                     start: usize,
                     length: usize,
                 }
@@ -1650,7 +1652,7 @@ mod tests {
                 let sim = SimOs::new();
                 let env = racer_io::Env::sim(&sim, racer_io::WorkerCtx::host());
                 let r = Rc::new(reactor(&env));
-                let slabs = Slab::<flow_control::Charge<AdmissionPolicy>>::new(
+                let slabs = Slab::<crate::admission::Charge>::new(
                     "/slabs/worker-0-slab-0.dat".into(),
                     64 * 1024 * 1024,
                     32 * 1024 * 1024,
@@ -1658,7 +1660,7 @@ mod tests {
                 );
                 slabs.simulate_in(sim.clone());
                 assert!(slabs.open_now().is_ok());
-                let other = Slab::<flow_control::Charge<AdmissionPolicy>>::new(
+                let other = Slab::<crate::admission::Charge>::new(
                     "/slabs/worker-0-slab-0.dat".into(),
                     64 * 1024 * 1024,
                     32 * 1024 * 1024,
@@ -1823,8 +1825,7 @@ mod tests {
             wire
         );
         assert_eq!(
-            crate::peer::protocol::decode_deadline(&env.ctx.clock, wire)
-                .unwrap()
+            racer_io::deadline::Deadline(peer_wire::decode_deadline(&env.ctx.clock, wire).unwrap())
                 .0,
             scope.deadline.0
         );

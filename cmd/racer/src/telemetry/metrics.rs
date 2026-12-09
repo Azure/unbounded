@@ -241,10 +241,6 @@ const HOST_READ_MAPPING_LINES: usize = 5;
 
 // Declaration order is the counter index; names are the exported wire contract.
 metrics! { Event, EVENTS, EVENT_COUNT;
-            Self::PageHedgeStarted => "racer_page_hedges_started_total",
-            Self::PageHedgeWon => "racer_page_hedges_won_total",
-            Self::PageHedgeSuppressed => "racer_page_hedges_suppressed_total",
-            Self::PageHedgeDuplicateBytes => "racer_page_hedge_duplicate_reserved_bytes_total",
             Self::PeerAdmissionAccepted => "racer_peer_admission_accepted_total",
             Self::PeerAdmissionRejected => "racer_peer_admission_rejected_total",
             Self::PeerCircuitRejected => "racer_peer_circuit_rejected_total",
@@ -367,7 +363,6 @@ metrics! { Event, EVENTS, EVENT_COUNT;
             Self::RdmaPlanHttpNoRail => "racer_rdma_plan_http_total" { "reason=\"no_rail\"" },
             Self::RdmaPlanHttpIneligible => "racer_rdma_plan_http_total" { "reason=\"ineligible\"" },
             Self::RdmaPlanHttpOverflow => "racer_rdma_plan_http_total" { "reason=\"overflow\"" },
-            Self::RdmaPlanHttpDirect => "racer_rdma_plan_http_total" { "reason=\"direct_http\"" },
             Self::RdmaSendDeclinedNotPage => "racer_rdma_send_declined_total" { "reason=\"not_page\"" },
             Self::RdmaSendDeclinedPlan => "racer_rdma_send_declined_total" { "reason=\"plan_mismatch\"" },
             Self::RdmaActivationFailure => "racer_rdma_activation_failures_total",
@@ -406,8 +401,6 @@ metrics! { Event, EVENTS, EVENT_COUNT;
             Self::FillPeerResponseNs => "racer_fill_peer_response_nanoseconds_sum",
             Self::FillPeerDecryptCount => "racer_fill_peer_decrypt_nanoseconds_count",
             Self::FillPeerDecryptNs => "racer_fill_peer_decrypt_nanoseconds_sum",
-            Self::FillHedgeCount => "racer_fill_hedge_nanoseconds_count",
-            Self::FillHedgeNs => "racer_fill_hedge_nanoseconds_sum",
             Self::FillPublishCount => "racer_fill_publish_nanoseconds_count",
             Self::FillPublishNs => "racer_fill_publish_nanoseconds_sum",
             Self::FillDecryptCount => "racer_fill_decrypt_nanoseconds_count",
@@ -421,14 +414,7 @@ metrics! { Event, EVENTS, EVENT_COUNT;
             Self::FillTagCheckCount => "racer_fill_tag_check_nanoseconds_count",
             Self::FillTagCheckNs => "racer_fill_tag_check_nanoseconds_sum",
             Self::DiagnosticHardware => "racer_diagnostic_hardware_total",
-            Self::SuccessorHint => "racer_successor_hints_total",
-            Self::SuccessorDeferral => "racer_successor_deferrals_total",
             Self::CopyJoinDeclined => "racer_copy_join_declined_total",
-            Self::OrphanNotice => "racer_orphan_notices_total",
-            Self::OrphanOfferSent => "racer_orphan_offers_sent_total",
-            Self::OrphanOfferDelivered => "racer_orphan_offers_delivered_total",
-            Self::OrphanOfferFailed => "racer_orphan_offers_failed_total",
-            Self::OrphanOfferNoted => "racer_orphan_offers_noted_total",
             Self::SilencePingSent => "racer_silence_pings_sent_total",
             Self::SilencePingAnswered => "racer_silence_pings_answered_total",
             Self::SilencePeerSilent => "racer_silence_peers_silent_total",
@@ -482,7 +468,6 @@ metrics! { Event, EVENTS, EVENT_COUNT;
             Self::CheckpointEncodeNs => "racer_checkpoint_encode_nanoseconds_sum",
             Self::OriginWalkRank0Self => "racer_origin_walk_reasons_total" { "reason=\"rank0_self\"" },
             Self::OriginWalkRank0Miss => "racer_origin_walk_reasons_total" { "reason=\"rank0_miss\"" },
-            Self::OriginWalkRank0Overdue => "racer_origin_walk_reasons_total" { "reason=\"rank0_overdue\"" },
             Self::OriginWalkRank0Failed => "racer_origin_walk_reasons_total" { "reason=\"rank0_failed\"" },
             Self::OriginWalkRank0Shed => "racer_origin_walk_reasons_total" { "reason=\"rank0_shed\"" },
             Self::OriginWalkRank0Unreachable => "racer_origin_walk_reasons_total" { "reason=\"rank0_unreachable\"" },
@@ -498,7 +483,6 @@ pub(crate) fn origin_walk_event(reason: racer_core::read::walk::OriginReason) ->
     match reason {
         R::Rank0Self => Event::OriginWalkRank0Self,
         R::Rank0Miss => Event::OriginWalkRank0Miss,
-        R::Rank0Overdue => Event::OriginWalkRank0Overdue,
         R::Rank0Failed => Event::OriginWalkRank0Failed,
         R::Rank0Shed => Event::OriginWalkRank0Shed,
         R::Rank0Unreachable => Event::OriginWalkRank0Unreachable,
@@ -980,15 +964,9 @@ impl Metrics {
     pub fn gpu_shared(&self) -> Arc<crate::gpu_telemetry::GpuTelemetry> {
         self.gpu.clone()
     }
-    pub(crate) fn writer_shard(&self) -> usize {
-        self.shard
-    }
     #[cfg(test)]
     pub(crate) fn writer_count(&self, event: Event) -> u64 {
         self.core.count_on(self.shard, event)
-    }
-    pub(crate) fn record_on(&self, shard: usize, event: Event, amount: u64) {
-        self.core.add_on(shard, event, amount);
     }
     pub fn count(&self, event: Event) -> u64 {
         self.core.count(event)

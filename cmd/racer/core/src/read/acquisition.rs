@@ -1,19 +1,10 @@
-//! `PageAcquisition`: one page read's acquisition as a sans-IO machine.
-//!
-//! It wraps the candidate walk [`Fill`] with the state the dataplane kept beside it (the rankings
-//! the walk refers to, the memberships a refresh or fallback adopts, the answer awaiting
-//! validation, the outstanding probe's destination, the phase and the origin authority) and the
-//! outer hedge, origin and publish loop. The caller performs [`Effect`]s and answers each with an
-//! [`Input`] carrying the same [`EffectId`]; at most one effect is outstanding at a time.
-//!
-//! Payloads stay with the interpreter: `R` is a ranking (the dataplane's candidate list), `M` a
-//! membership handle and `A` an authenticated peer answer. The acquired page itself is never held
-//! here; the machine only tracks whether the interpreter holds one.
+//! The effects and inputs of [`Fill`], and how it turns each walk step into effects: rankings
+//! to compute, probes to send, answers to validate, origin fetches and publication.
 
 use super::effect::{EffectId, EffectIds, Stale};
 use super::walk::{
-    Action, ArrayVec, Event, Evidence, Fill, FillConfig, HedgeEnd, MAX_HANDOFF, Notes, Probe,
-    Rank0State, Ranked, Ranking, RemainingEnd, Reply,
+    Action, ArrayVec, Event, Evidence, Fill, MAX_HANDOFF, Notes, Probe, Ranked, Ranking,
+    RemainingEnd, Reply,
 };
 use super::{AcquisitionBudget, Error, ProbeOutcome, Source};
 use std::time::Instant;
@@ -21,7 +12,7 @@ use std::time::Instant;
 /// Which part of the acquisition runs.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Phase {
-    /// The candidate walk (and the hedge before it).
+    /// The candidate walk.
     Walk,
     /// This owner fetches from origin.
     Origin,
@@ -72,20 +63,11 @@ pub enum Io<R, M, A> {
         ranking: Ranking,
         basis: RankBasis<R, M>,
     },
-    /// Report successor hints and rank 0's state under `version`; answer [`Input::Hints`].
-    Hints { id: EffectId, version: u64 },
-    /// Race a hedge if enabled, eligible and admitted; answer [`Input::Hedged`].
-    Hedge {
-        id: EffectId,
-        eligible: bool,
-        first: usize,
-        second: usize,
-    },
     /// Report the newest adopted membership and version - 1 of `version` when recent and listing
     /// this node; answer [`Input::Membership`].
     Refresh { id: EffectId, version: u64 },
     /// Send `probe` to member position `dest` of `version` on
-    /// [`PageAcquisition::request_budget`]; answer [`Input::Replied`].
+    /// [`Fill::request_budget`]; answer [`Input::Replied`].
     Send {
         id: EffectId,
         probe: Probe,
@@ -151,10 +133,6 @@ pub enum Report {
         version: u64,
         sent: Instant,
     },
-    /// An origin fetch under `authority` succeeded: the interpreter notes orphaned predecessors.
-    OriginFetched { authority: Authority },
-    /// An origin fetch failed for a reason other than a version miss.
-    OriginFailed { authority: Authority, error: Error },
 }
 
 /// How the acquisition ended.
@@ -179,17 +157,6 @@ pub enum Input<R, M, A> {
     Ranked {
         id: EffectId,
         result: Result<RankAnswer<R, M>, Error>,
-    },
-    Hints {
-        id: EffectId,
-        hints: Vec<u32>,
-        rank0: Rank0State,
-    },
-    /// `copy`: the interpreter holds the hedge's validated page.
-    Hedged {
-        id: EffectId,
-        end: HedgeEnd,
-        copy: bool,
     },
     Membership {
         id: EffectId,
@@ -235,8 +202,6 @@ impl<R, M, A> Input<R, M, A> {
         match self {
             Input::Start { .. } | Input::Cancel(_) => None,
             Input::Ranked { id, .. }
-            | Input::Hints { id, .. }
-            | Input::Hedged { id, .. }
             | Input::Membership { id, .. }
             | Input::Replied { id, .. }
             | Input::Validated { id, .. }
@@ -250,7 +215,7 @@ impl<R, M, A> Input<R, M, A> {
 
 /// A ranking with the facts the walk took from it.
 #[derive(Clone, Debug)]
-struct Held<R> {
+pub(crate) struct Held<R> {
     version: u64,
     owners: ArrayVec<u32, MAX_HANDOFF>,
     rank: Option<usize>,
@@ -258,10 +223,8 @@ struct Held<R> {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Pending {
+pub(crate) enum Awaiting {
     Rank(Ranking),
-    Hints,
-    Hedge,
     Refresh,
     Send,
     Validate,
@@ -272,70 +235,21 @@ enum Pending {
 }
 
 /// Whether `input` is the kind of answer `kind` waits for.
-fn answers<R, M, A>(kind: Pending, input: &Input<R, M, A>) -> bool {
+fn answers<R, M, A>(kind: Awaiting, input: &Input<R, M, A>) -> bool {
     matches!(
         (kind, input),
-        (Pending::Rank(_), Input::Ranked { .. })
-            | (Pending::Hints, Input::Hints { .. })
-            | (Pending::Hedge, Input::Hedged { .. })
-            | (Pending::Refresh, Input::Membership { .. })
-            | (Pending::Send, Input::Replied { .. })
-            | (Pending::Validate, Input::Validated { .. })
-            | (Pending::Batch, Input::Batched { .. })
-            | (Pending::Sleep, Input::Timer { .. })
-            | (Pending::Origin, Input::Origin { .. })
-            | (Pending::Publish, Input::Published { .. })
+        (Awaiting::Rank(_), Input::Ranked { .. })
+            | (Awaiting::Refresh, Input::Membership { .. })
+            | (Awaiting::Send, Input::Replied { .. })
+            | (Awaiting::Validate, Input::Validated { .. })
+            | (Awaiting::Batch, Input::Batched { .. })
+            | (Awaiting::Sleep, Input::Timer { .. })
+            | (Awaiting::Origin, Input::Origin { .. })
+            | (Awaiting::Publish, Input::Published { .. })
     )
 }
 
-/// The acquisition machine. See the module docs.
-pub struct PageAcquisition<R, M, A> {
-    fill: Fill,
-    scope: Instant,
-    initial: Option<R>,
-    current: Option<Held<R>>,
-    fallback: Option<Held<R>>,
-    latest: Option<M>,
-    previous: Option<M>,
-    stale_previous: Option<M>,
-    answer: Option<A>,
-    dest: u32,
-    sent: Instant,
-    phase: Phase,
-    authority: Option<Authority>,
-    /// The interpreter holds an acquired page.
-    copy: bool,
-    walk_only: bool,
-    pending: Option<(EffectId, Pending)>,
-    started: bool,
-    done: Option<Done>,
-}
-
-impl<R: Clone, M, A> PageAcquisition<R, M, A> {
-    /// An acquisition starting from the caller's ranking `initial`.
-    pub fn new(config: FillConfig, initial: R, now: Instant) -> Self {
-        Self {
-            fill: Fill::new(config),
-            scope: config.scope,
-            initial: Some(initial),
-            current: None,
-            fallback: None,
-            latest: None,
-            previous: None,
-            stale_previous: None,
-            answer: None,
-            dest: 0,
-            sent: now,
-            phase: Phase::Walk,
-            authority: None,
-            copy: false,
-            walk_only: config.walk_only,
-            pending: None,
-            started: false,
-            done: None,
-        }
-    }
-
+impl<R: Clone, M, A> Fill<R, M, A> {
     pub fn phase(&self) -> Phase {
         self.phase
     }
@@ -347,7 +261,7 @@ impl<R: Clone, M, A> PageAcquisition<R, M, A> {
 
     /// Version - 1 while recent and listing this node, after a `Previous` ranking.
     pub fn previous(&self) -> Option<&M> {
-        self.previous.as_ref()
+        self.recent_previous.as_ref()
     }
 
     pub fn authority(&self) -> Option<&Authority> {
@@ -361,19 +275,6 @@ impl<R: Clone, M, A> PageAcquisition<R, M, A> {
 
     pub fn done(&self) -> Option<Done> {
         self.done
-    }
-
-    /// The walk state, read-only (diagnostics and handoff target kinds).
-    pub fn fill(&self) -> &Fill {
-        &self.fill
-    }
-
-    /// The budget the outstanding [`Io::Send`] spends.
-    pub fn request_budget<'a>(
-        &'a mut self,
-        budget: &'a mut AcquisitionBudget,
-    ) -> &'a mut AcquisitionBudget {
-        self.fill.request_budget(budget)
     }
 
     /// Feed one input; effects are appended to `out`. An input for an effect the machine is not
@@ -406,28 +307,14 @@ impl<R: Clone, M, A> PageAcquisition<R, M, A> {
             self.started = true;
         }
         self.pending = None;
-        let hints;
         let event = match input {
             Input::Start { local_hit } => Event::Start { local_hit },
             Input::Cancel(error) => Event::Abort(error),
             Input::Ranked { result, .. } => {
-                let Some(Pending::Rank(ranking)) = kind else {
+                let Some(Awaiting::Rank(ranking)) = kind else {
                     unreachable!("checked by answers()");
                 };
-                Event::Ranked(self.ranked(ranking, result))
-            }
-            Input::Hints {
-                hints: h, rank0, ..
-            } => {
-                hints = h;
-                Event::Hints {
-                    hints: &hints,
-                    rank0,
-                }
-            }
-            Input::Hedged { end, copy, .. } => {
-                self.copy = copy;
-                Event::Hedge(end)
+                Event::Ranked(self.hold_ranking(ranking, result))
             }
             Input::Membership {
                 latest,
@@ -437,7 +324,7 @@ impl<R: Clone, M, A> PageAcquisition<R, M, A> {
                 Err(error) => Event::Abort(error),
                 Ok(latest) => {
                     let version = latest.as_ref().map(|(v, _)| *v);
-                    self.latest = latest.map(|(_, m)| m);
+                    self.latest_membership = latest.map(|(_, m)| m);
                     let previous_recent_member = recent_previous.is_some();
                     self.stale_previous = recent_previous;
                     Event::Membership {
@@ -468,18 +355,8 @@ impl<R: Clone, M, A> PageAcquisition<R, M, A> {
                 Err(error) => Event::Abort(error),
             },
             Input::Origin { result, .. } => {
-                let authority = self.authority.clone().expect("origin authority");
-                match result {
-                    Ok(()) => {
-                        self.copy = true;
-                        out.push(Effect::Report(Report::OriginFetched {
-                            authority: authority.clone(),
-                        }));
-                    }
-                    Err(error) if error != Error::VersionUnavailable => {
-                        out.push(Effect::Report(Report::OriginFailed { authority, error }));
-                    }
-                    Err(_) => {}
+                if result.is_ok() {
+                    self.copy = true;
                 }
                 Event::Origin(result)
             }
@@ -489,7 +366,7 @@ impl<R: Clone, M, A> PageAcquisition<R, M, A> {
         Ok(())
     }
 
-    fn ranked(
+    fn hold_ranking(
         &mut self,
         ranking: Ranking,
         result: Result<RankAnswer<R, M>, Error>,
@@ -510,12 +387,12 @@ impl<R: Clone, M, A> PageAcquisition<R, M, A> {
                 };
                 if ranking == Ranking::Current {
                     self.current = Some(held);
-                    self.previous = None;
+                    self.recent_previous = None;
                 } else {
                     self.fallback = Some(held);
                 }
             }
-            Ranking::Previous => self.previous = answer.recent,
+            Ranking::Previous => self.recent_previous = answer.recent,
             Ranking::Authority => {}
         }
         Ok(ranked)
@@ -523,19 +400,19 @@ impl<R: Clone, M, A> PageAcquisition<R, M, A> {
 
     fn advance(
         &mut self,
-        mut event: Event<'_>,
+        mut event: Event,
         budget: &mut AcquisitionBudget,
         now: Instant,
         ids: &mut EffectIds,
         out: &mut Vec<Effect<R, M, A>>,
     ) {
         loop {
-            let (action, evidence) = self.fill.on(event, budget, now);
+            let (action, evidence) = self.step(event, budget, now);
             // The walk took the previous membership's ranking.
             if self
                 .fallback
                 .as_ref()
-                .is_some_and(|held| held.version == self.fill.version)
+                .is_some_and(|held| held.version == self.version)
             {
                 self.current = self.fallback.take();
             }
@@ -556,7 +433,7 @@ impl<R: Clone, M, A> PageAcquisition<R, M, A> {
             let next = match action {
                 Action::Rank { ranking, version } => match self.rank_basis(ranking, version) {
                     Ok(Some(basis)) => {
-                        let id = self.expect(ids, Pending::Rank(ranking));
+                        let id = self.expect(ids, Awaiting::Rank(ranking));
                         out.push(Effect::Io(Io::Rank { id, ranking, basis }));
                         return;
                     }
@@ -567,38 +444,18 @@ impl<R: Clone, M, A> PageAcquisition<R, M, A> {
                     Ok(None) => Event::Ranked(Ok(self.authority_ranking())),
                     Err(error) => Event::Ranked(Err(error)),
                 },
-                Action::Hints => {
-                    let version = self.fill.version;
-                    let id = self.expect(ids, Pending::Hints);
-                    out.push(Effect::Io(Io::Hints { id, version }));
-                    return;
-                }
-                Action::Hedge {
-                    eligible,
-                    first,
-                    second,
-                } => {
-                    let id = self.expect(ids, Pending::Hedge);
-                    out.push(Effect::Io(Io::Hedge {
-                        id,
-                        eligible,
-                        first,
-                        second,
-                    }));
-                    return;
-                }
                 Action::Refresh => {
                     let version = self.walked_version();
-                    let id = self.expect(ids, Pending::Refresh);
+                    let id = self.expect(ids, Awaiting::Refresh);
                     out.push(Effect::Io(Io::Refresh { id, version }));
                     return;
                 }
                 Action::Probe(probe) => {
-                    let dest = self.fill.dest(&probe);
+                    let dest = self.dest(&probe);
                     self.dest = dest;
                     self.sent = now;
-                    let version = self.fill.version;
-                    let id = self.expect(ids, Pending::Send);
+                    let version = self.version;
+                    let id = self.expect(ids, Awaiting::Send);
                     out.push(Effect::Io(Io::Send {
                         id,
                         probe,
@@ -609,7 +466,7 @@ impl<R: Clone, M, A> PageAcquisition<R, M, A> {
                 }
                 Action::Validate => match self.answer.take() {
                     Some(answer) => {
-                        let id = self.expect(ids, Pending::Validate);
+                        let id = self.expect(ids, Awaiting::Validate);
                         out.push(Effect::Io(Io::Validate { id, answer }));
                         return;
                     }
@@ -621,9 +478,9 @@ impl<R: Clone, M, A> PageAcquisition<R, M, A> {
                     count,
                     remaining_opportunities,
                 } => {
-                    let targets = self.fill.handoff[first..first + count].to_vec();
-                    let version = self.fill.version;
-                    let id = self.expect(ids, Pending::Batch);
+                    let targets = self.handoff[first..first + count].to_vec();
+                    let version = self.version;
+                    let id = self.expect(ids, Awaiting::Batch);
                     out.push(Effect::Io(Io::Batch {
                         id,
                         version,
@@ -633,7 +490,7 @@ impl<R: Clone, M, A> PageAcquisition<R, M, A> {
                     return;
                 }
                 Action::Wait(wait) => {
-                    let id = self.expect(ids, Pending::Sleep);
+                    let id = self.expect(ids, Awaiting::Sleep);
                     out.push(Effect::Io(Io::Sleep {
                         id,
                         until: now + wait,
@@ -651,13 +508,13 @@ impl<R: Clone, M, A> PageAcquisition<R, M, A> {
                     self.authority = Some(authority.clone());
                     // A walk-only acquisition hands the authority to its caller, who funds the
                     // origin attempt.
-                    if !self.walk_only
-                        && let Err(error) = budget.begin_attempt(now, self.scope)
+                    if !self.config.walk_only
+                        && let Err(error) = budget.begin_attempt(now, self.config.scope)
                     {
                         self.finish(Err(error), evidence, budget, now, out);
                         return;
                     }
-                    let id = self.expect(ids, Pending::Origin);
+                    let id = self.expect(ids, Awaiting::Origin);
                     out.push(Effect::Io(Io::Origin {
                         id,
                         authority: authority.clone(),
@@ -668,7 +525,7 @@ impl<R: Clone, M, A> PageAcquisition<R, M, A> {
                     if !self.copy {
                         Event::Published(Err(Error::Internal))
                     } else {
-                        let id = self.expect(ids, Pending::Publish);
+                        let id = self.expect(ids, Awaiting::Publish);
                         out.push(Effect::Io(Io::Publish { id, source }));
                         return;
                     }
@@ -690,12 +547,10 @@ impl<R: Clone, M, A> PageAcquisition<R, M, A> {
     }
 
     fn walked_version(&self) -> u64 {
-        self.current
-            .as_ref()
-            .map_or(self.fill.version, |h| h.version)
+        self.current.as_ref().map_or(self.version, |h| h.version)
     }
 
-    fn expect(&mut self, ids: &mut EffectIds, kind: Pending) -> EffectId {
+    fn expect(&mut self, ids: &mut EffectIds, kind: Awaiting) -> EffectId {
         let id = ids.allocate();
         self.pending = Some((id, kind));
         id
@@ -711,7 +566,7 @@ impl<R: Clone, M, A> PageAcquisition<R, M, A> {
             Ranking::Current => match (version, self.initial.take()) {
                 (None, Some(initial)) => Ok(Some(RankBasis::Verify(initial))),
                 _ => self
-                    .latest
+                    .latest_membership
                     .take()
                     .map(|m| Some(RankBasis::Latest(m)))
                     .ok_or(Error::Unavailable),
@@ -761,8 +616,8 @@ impl<R: Clone, M, A> PageAcquisition<R, M, A> {
             result,
             phase: self.phase,
             exhausted,
-            funding: self.fill.funding,
-            remaining: self.fill.remaining_end,
+            funding: self.funding,
+            remaining: self.remaining_end,
             notes: evidence.notes,
         };
         self.pending = None;

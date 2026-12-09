@@ -91,7 +91,7 @@ impl origin::Origin for GeneratedOrigin {
         authority: &'a read::candidates::OriginAuthority,
         context: &'a OriginContext,
         page: &'a PageId,
-        reservation: flow_control::Charge<AdmissionPolicy>,
+        reservation: crate::admission::Charge,
         scope: &'a RequestScope,
     ) -> Operation<'a, origin::OriginPage> {
         Box::pin(async move {
@@ -116,21 +116,6 @@ impl origin::Origin for GeneratedOrigin {
 }
 struct NoPeer;
 impl NoPeer {
-    fn direct_hedge_available(
-        &self,
-        _: &std::sync::Arc<crate::topology::Membership>,
-        _: &racer_wire::control::NodeId,
-    ) -> bool {
-        false
-    }
-    fn request_direct<'a>(
-        &'a self,
-        _: peer::protocol::PeerRequest,
-        _: std::sync::Arc<crate::topology::Membership>,
-        _: &'a RequestScope,
-    ) -> Operation<'a, peer::forwarding::VerifiedResponse> {
-        panic!("single-node fixture must not hedge to a peer")
-    }
     fn request<'a>(
         &'a self,
         _: peer::protocol::PeerRequest,
@@ -164,7 +149,7 @@ struct SubscriptionFixture {
     reactor: Rc<Reactor>,
     writer: Rc<store::StoreWriter>,
     memory: Rc<memory::MemoryCache>,
-    admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
+    admission: Rc<crate::admission::Quotas>,
     cache: racer_wire::control::CacheDefinition,
     scope: RequestScope,
 }
@@ -299,9 +284,7 @@ impl SubscriptionFixture {
         let peers = peer::Requester::scripted(
             reactor.ctx().clock.clone(),
             Rc::new(NoPeer),
-            NoPeer::direct_hedge_available,
             NoPeer::request,
-            NoPeer::request_direct,
         );
         let drivers = Rc::new(crate::drivers::DriverQueue::new(1024));
         let candidates = Rc::new(CandidatePolicy::new(

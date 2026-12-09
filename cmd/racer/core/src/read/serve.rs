@@ -235,7 +235,16 @@ mod tests {
             Step::Decided(Decision::CopyOnly { join: false })
         );
         assert_eq!(
-            m.decide(&1, request(OperationKind::Subscribe, false, false, false)),
+            m.decide(
+                &1,
+                ServeRequest {
+                    facts: ServeFacts {
+                        object_matches: false,
+                        ..page().facts
+                    },
+                    ..page()
+                }
+            ),
             Step::Decided(Decision::Reject(Error::InvalidRequest))
         );
         let mut miss = page();

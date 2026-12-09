@@ -282,7 +282,7 @@ impl AffinityPlan {
 /// ```
 pub struct WorkerRuntime {
     pub reactor: Rc<Reactor>,
-    pub admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
+    pub admission: Rc<crate::admission::Quotas>,
     pub crypto: Rc<CryptoClient>,
 }
 /// Send endpoint is moved before construction on the crypto thread. No I/O

@@ -1,6 +1,6 @@
-//! [`MetadataCohort`]: sans-IO metadata refresh cohorts on a [`FlightTable`].
+//! [`MetadataCohort`]: sans-IO metadata refresh cohorts.
 //!
-//! Mirrors the dataplane refresh cohort (`src/read/metadata.rs`, `resolve_inner` and `refresh`):
+//! Mirrors the dataplane refresh cohort (`resolve_inner` and `refresh` in the read path):
 //!
 //! - **Purpose**: callers coalesce only with the same object and [`RefreshPurpose`], so a pin
 //!   never shares a leader with a current observation.
@@ -9,8 +9,8 @@
 //!   never observes an earlier cohort's result. Readers already attached still observe it. At most
 //!   `cohorts` keys admit at a time, and at most `cohorts * MAX_WAITERS` waiters are attached
 //!   across open and settled cohorts.
-//! - **Election**: the first eligible waiter leads, with at most `generations_per_flight`
-//!   attempts per cohort; a leader needs a nonzero attempt budget.
+//! - **Election**: the first eligible waiter leads, with at most [`MAX_REFRESH_ATTEMPTS`]
+//!   elections per cohort; a leader needs a nonzero attempt budget.
 //! - **Settlement** ([`refresh_settlement`]): a credential-specific origin rejection or a failure
 //!   of the leader's own budget fails only the leader and lets another waiter retry; any other
 //!   failure, or a success, finishes the cohort for every waiter.
@@ -22,16 +22,37 @@
 //! carry them in `M` (for example `Result<Observation, DriverError>`) and settle with
 //! [`MetadataCohort::finish`] and [`MetadataCohort::retry`] instead of [`MetadataCohort::settle`].
 
-use super::flight::{FlightLimits, FlightTable, Joined, Settled, Ticket, Token, Wait};
 use super::{
-    Error, FailureKind, MAX_REFRESH_ATTEMPTS, MAX_WAITERS, RefreshPurpose, Result, Settlement,
+    Error, MAX_REFRESH_ATTEMPTS, MAX_WAITERS, RefreshPurpose, Result, Settlement,
     refresh_settlement,
 };
-use crate::flow::coalesce::flight::state::Published;
-use std::collections::HashMap;
-use std::collections::hash_map::RandomState;
-use std::hash::{BuildHasher, Hash};
+use indexmap::IndexMap;
+use std::collections::BTreeMap;
+use std::hash::{BuildHasherDefault, Hash};
 use std::time::Instant;
+
+/// Fixed-seed hashing: cohort iteration order is insertion order in production
+/// and simulation alike.
+type FixedHash = BuildHasherDefault<std::collections::hash_map::DefaultHasher>;
+
+/// Opaque wake target chosen by the driver (for example, a simulated task id).
+pub type Token = u64;
+
+/// A [`std::task::Waker`] as a cohort wake target.
+#[derive(Clone, Debug)]
+pub struct WakeTarget(pub std::task::Waker);
+
+impl WakeTarget {
+    pub fn wake(self) {
+        self.0.wake();
+    }
+}
+
+impl PartialEq for WakeTarget {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.will_wake(&other.0)
+    }
+}
 
 /// Credential-free cohort identity: object plus purpose.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -44,6 +65,13 @@ pub struct CohortKey<Obj> {
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct Member {
     pub cohort: u64,
+    pub waiter: u64,
+}
+
+/// Capability of one elected leader: its election within the cohort and its waiter id.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Ticket {
+    pub generation: u64,
     pub waiter: u64,
 }
 
@@ -83,70 +111,147 @@ pub enum Outcome {
     Retry,
 }
 
-fn complete<M>(metadata: M) -> Published<M, M> {
-    Published::Complete(metadata)
+/// One attached caller.
+struct Waiter<T> {
+    deadline: Instant,
+    /// Whether this caller already had its election.
+    issued: bool,
+    /// Sticky failure of this caller alone.
+    error: Option<Error>,
+    waker: Option<T>,
 }
 
-/// Per-cohort bounds matching the dataplane: `MAX_WAITERS` per cohort and `MAX_REFRESH_ATTEMPTS`
-/// elections per cohort. `entries` bounds every live cohort, open or settled.
-pub fn cohort_limits(entries: usize) -> FlightLimits {
-    FlightLimits {
-        entries,
-        waiters_per_flight: MAX_WAITERS,
-        operations_per_flight: 1,
-        generations_per_flight: MAX_REFRESH_ATTEMPTS as u64,
+impl<T> Waiter<T> {
+    fn eligible(&self) -> bool {
+        !self.issued && self.error.is_none()
     }
 }
 
-type Key<Obj> = (CohortKey<Obj>, u64);
+enum Phase<M> {
+    /// No leader runs; the next eligible waiter to poll leads.
+    Electing,
+    /// Waiter `leader` runs election `generation`.
+    Leading(u64),
+    Complete(M),
+    Failed(Error),
+}
+
+struct Cohort<M, T> {
+    phase: Phase<M>,
+    waiters: BTreeMap<u64, Waiter<T>>,
+    /// Elections so far.
+    generation: u64,
+}
+
+impl<M, T> Cohort<M, T> {
+    fn settled(&self) -> bool {
+        matches!(self.phase, Phase::Complete(_) | Phase::Failed(_))
+    }
+
+    fn notify(&mut self, wakes: &mut Vec<T>) {
+        wakes.extend(self.waiters.values_mut().filter_map(|w| w.waker.take()));
+    }
+
+    /// Fail the running leader with `error` and let another waiter lead.
+    fn release(&mut self, error: Error, wakes: &mut Vec<T>) {
+        if let Phase::Leading(leader) = self.phase {
+            if let Some(waiter) = self.waiters.get_mut(&leader) {
+                waiter.error = Some(error);
+            }
+            self.phase = Phase::Electing;
+            self.notify(wakes);
+        }
+        self.refresh(None, wakes);
+    }
+
+    /// Release a leader that left or expired, and fail a cohort no waiter can lead any more.
+    fn refresh(&mut self, now: Option<Instant>, wakes: &mut Vec<T>) {
+        if let Phase::Leading(leader) = self.phase {
+            let live = self.waiters.get(&leader).is_some_and(|waiter| {
+                waiter.error.is_none() && now.is_none_or(|now| now < waiter.deadline)
+            });
+            if !live {
+                self.release(Error::Canceled, wakes);
+                return;
+            }
+        }
+        if matches!(self.phase, Phase::Electing) && !self.waiters.values().any(Waiter::eligible) {
+            self.phase = Phase::Failed(Error::Unavailable);
+            self.notify(wakes);
+        }
+    }
+}
+
+/// A joining caller's budget must be able to lead.
+fn budget_gate(now: Instant, deadline: Instant, attempts: u32) -> Result<()> {
+    if now >= deadline {
+        return Err(Error::DeadlineExceeded);
+    }
+    if attempts == 0 {
+        return Err(Error::Unavailable);
+    }
+    Ok(())
+}
 
 /// Worker-local metadata refresh cohorts. `M` is the shared observation.
-pub struct MetadataCohort<Obj, M, S = RandomState, T = Token> {
-    table: FlightTable<Key<Obj>, M, M, M, S, T>,
+pub struct MetadataCohort<Obj, M, T = Token> {
+    cohorts: IndexMap<(CohortKey<Obj>, u64), Cohort<M, T>, FixedHash>,
     /// The cohort still admitting callers for each key.
-    open: HashMap<CohortKey<Obj>, u64, S>,
+    open: IndexMap<CohortKey<Obj>, u64, FixedHash>,
     /// Maximum keys admitting at once.
-    cohorts: usize,
+    limit: usize,
     /// Waiters attached across open and settled cohorts.
     attached: usize,
     next_cohort: u64,
+    next_waiter: u64,
     epoch: u64,
+    /// Wake targets replaced or detached since the last [`Self::take_retired`], when retained.
+    retired: Option<Vec<T>>,
 }
 
-impl<Obj, M, S, T> MetadataCohort<Obj, M, S, T>
+impl<Obj, M, T> MetadataCohort<Obj, M, T>
 where
     Obj: Eq + Hash + Clone,
     M: Clone,
-    S: BuildHasher + Clone,
-    T: Clone + PartialEq,
 {
     /// At most `cohorts` keys admit at a time and at most `cohorts * MAX_WAITERS` waiters are
     /// attached.
-    pub fn with_limits(cohorts: usize, now: Instant, hasher: S) -> Self {
-        let entries = cohorts.saturating_mul(MAX_WAITERS);
+    pub fn with_limits(cohorts: usize, _now: Instant) -> Self {
         Self {
-            table: FlightTable::new(cohort_limits(entries), complete, now, hasher.clone()),
-            open: HashMap::with_hasher(hasher),
-            cohorts,
+            cohorts: IndexMap::with_hasher(FixedHash::default()),
+            open: IndexMap::with_hasher(FixedHash::default()),
+            limit: cohorts,
             attached: 0,
             next_cohort: 0,
+            next_waiter: 0,
             epoch: 0,
+            retired: None,
         }
     }
 
-    /// See [`FlightTable::retain_retired`].
+    /// Hand replaced and detached wake targets to [`Self::take_retired`] instead of dropping them
+    /// inside the cohorts, so a driver whose targets run code on drop (a `Waker`) can drop them
+    /// after releasing its borrow.
     pub fn retain_retired(mut self) -> Self {
-        self.table = self.table.retain_retired();
+        self.retired = Some(Vec::new());
         self
     }
 
-    /// See [`FlightTable::take_retired`].
+    /// Wake targets retired since the last call; empty unless [`Self::retain_retired`].
     pub fn take_retired(&mut self) -> Vec<T> {
-        self.table.take_retired()
+        self.retired
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
     }
 
-    pub fn table(&self) -> &FlightTable<Key<Obj>, M, M, M, S, T> {
-        &self.table
+    /// Live cohorts, open or settled.
+    pub fn len(&self) -> usize {
+        self.cohorts.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.cohorts.is_empty()
     }
 
     /// Keys still admitting callers.
@@ -161,7 +266,9 @@ where
 
     /// Waiters still attached to `member`'s cohort.
     pub fn waiters(&self, key: &CohortKey<Obj>, member: Member) -> usize {
-        self.table.waiters(&(key.clone(), member.cohort))
+        self.cohorts
+            .get(&(key.clone(), member.cohort))
+            .map_or(0, |cohort| cohort.waiters.len())
     }
 
     /// Current clock epoch.
@@ -179,15 +286,14 @@ where
     fn sync(&mut self, key: &CohortKey<Obj>, cohort: u64) {
         if self.open.get(key) == Some(&cohort) {
             let k = (key.clone(), cohort);
-            if !self.table.contains(&k) || self.table.settled(&k) {
-                self.open.remove(key);
+            if self.cohorts.get(&k).is_none_or(Cohort::settled) {
+                self.open.shift_remove(key);
             }
         }
     }
 
     /// Join `key`'s open cohort, starting one if none admits. `Overloaded` past the cohort or
     /// waiter bounds; `FlightFull` when the open cohort holds `MAX_WAITERS` waiters.
-    #[allow(clippy::too_many_arguments)] // Mirrors the flight table join.
     pub fn join(
         &mut self,
         key: &CohortKey<Obj>,
@@ -196,37 +302,66 @@ where
         attempts: u32,
         wakes: &mut Vec<T>,
     ) -> Result<Member> {
-        if self.attached >= self.cohorts.saturating_mul(MAX_WAITERS) {
+        if self.attached >= self.limit.saturating_mul(MAX_WAITERS) {
             return Err(Error::Overloaded);
         }
         if let Some(&cohort) = self.open.get(key) {
-            self.table.refresh(&(key.clone(), cohort), now, wakes);
+            if let Some(entry) = self.cohorts.get_mut(&(key.clone(), cohort)) {
+                entry.refresh(Some(now), wakes);
+            }
             self.sync(key, cohort);
         }
-        let cohort = match self.open.get(key) {
-            Some(&cohort) => cohort,
+        let k = match self.open.get(key) {
+            Some(&cohort) => {
+                let k = (key.clone(), cohort);
+                if self
+                    .cohorts
+                    .get(&k)
+                    .is_some_and(|c| c.waiters.len() >= MAX_WAITERS)
+                {
+                    return Err(Error::FlightFull);
+                }
+                k
+            }
             None => {
-                if self.open.len() >= self.cohorts {
+                if self.open.len() >= self.limit {
                     return Err(Error::Overloaded);
                 }
+                budget_gate(now, deadline, attempts)?;
                 let cohort = self.next_cohort;
                 self.next_cohort += 1;
                 self.open.insert(key.clone(), cohort);
-                cohort
+                let k = (key.clone(), cohort);
+                self.cohorts.insert(
+                    k.clone(),
+                    Cohort {
+                        phase: Phase::Electing,
+                        waiters: BTreeMap::new(),
+                        generation: 0,
+                    },
+                );
+                k
             }
         };
-        let joined = self
-            .table
-            .join(&(key.clone(), cohort), now, deadline, attempts, true, wakes);
-        self.sync(key, cohort);
-        match joined? {
-            Joined::Waiter(waiter) => {
-                self.attached += 1;
-                Ok(Member { cohort, waiter })
-            }
-            // An open cohort has not settled.
-            Joined::Settled(_) | Joined::Miss => Err(Error::Internal),
-        }
+        budget_gate(now, deadline, attempts)?;
+        let waiter = self.next_waiter;
+        self.next_waiter += 1;
+        let cohort = k.1;
+        self.cohorts
+            .get_mut(&k)
+            .expect("open cohort")
+            .waiters
+            .insert(
+                waiter,
+                Waiter {
+                    deadline,
+                    issued: false,
+                    error: None,
+                    waker: None,
+                },
+            );
+        self.attached += 1;
+        Ok(Member { cohort, waiter })
     }
 
     /// Poll `member`. A leader needs a nonzero attempt budget.
@@ -239,24 +374,102 @@ where
         token: T,
         wakes: &mut Vec<T>,
     ) -> Result<Step<M>> {
-        let k = (key.clone(), member.cohort);
-        let polled = self
-            .table
-            .poll(&k, member.waiter, now, attempts, token, wakes);
+        let epoch = self.epoch;
+        let entry = self
+            .cohorts
+            .get_mut(&(key.clone(), member.cohort))
+            .ok_or(Error::Internal)?;
+        let waiter = entry
+            .waiters
+            .get_mut(&member.waiter)
+            .ok_or(Error::Internal)?;
+        if waiter.error == Some(Error::Canceled) {
+            return Ok(Step::Failed(Error::Canceled));
+        }
+        if now >= waiter.deadline {
+            waiter.error = Some(Error::DeadlineExceeded);
+            entry.refresh(Some(now), wakes);
+            self.sync(key, member.cohort);
+            return Ok(Step::Failed(Error::DeadlineExceeded));
+        }
+        entry.refresh(Some(now), wakes);
+        let (step, replaced) = Self::step(
+            entry,
+            member.waiter,
+            attempts,
+            epoch,
+            member.cohort,
+            token,
+            wakes,
+        );
+        if let (Some(retired), Some(replaced)) = (&mut self.retired, replaced) {
+            retired.push(replaced);
+        }
         self.sync(key, member.cohort);
-        Ok(match polled? {
-            Wait::Lead => Step::Lead(Started {
-                cohort: member.cohort,
-                ticket: self
-                    .table
-                    .ticket(&k, member.waiter)
-                    .ok_or(Error::Internal)?,
-                epoch: self.epoch,
-            }),
-            Wait::Ready(Settled::Complete(m) | Settled::Partial(m)) => Step::Ready(m),
-            Wait::Failed(error) => Step::Failed(error),
-            Wait::Pending => Step::Pending,
-        })
+        Ok(step)
+    }
+
+    /// The next step of a refreshed cohort's waiter `id`, and the wake target it replaced.
+    fn step(
+        entry: &mut Cohort<M, T>,
+        id: u64,
+        attempts: u32,
+        epoch: u64,
+        cohort: u64,
+        token: T,
+        wakes: &mut Vec<T>,
+    ) -> (Step<M>, Option<T>) {
+        let waiter = entry.waiters.get_mut(&id).expect("attached waiter");
+        if let Some(error) = waiter.error {
+            return (Step::Failed(error), None);
+        }
+        match &entry.phase {
+            Phase::Complete(result) => return (Step::Ready(result.clone()), None),
+            Phase::Failed(error) => return (Step::Failed(*error), None),
+            Phase::Electing if !waiter.issued => {
+                if attempts == 0 {
+                    waiter.error = Some(Error::Unavailable);
+                    entry.refresh(None, wakes);
+                    return (Step::Failed(Error::Unavailable), None);
+                }
+                if entry.generation >= MAX_REFRESH_ATTEMPTS as u64 {
+                    entry.phase = Phase::Failed(Error::Unavailable);
+                    entry.notify(wakes);
+                    return (Step::Failed(Error::Unavailable), None);
+                }
+                waiter.issued = true;
+                entry.generation += 1;
+                entry.phase = Phase::Leading(id);
+                let ticket = Ticket {
+                    generation: entry.generation,
+                    waiter: id,
+                };
+                return (
+                    Step::Lead(Started {
+                        cohort,
+                        ticket,
+                        epoch,
+                    }),
+                    None,
+                );
+            }
+            _ => {}
+        }
+        (Step::Pending, waiter.waker.replace(token))
+    }
+
+    /// The cohort `started` still leads.
+    fn leading(&mut self, key: &CohortKey<Obj>, started: Started) -> Result<&mut Cohort<M, T>> {
+        let entry = self
+            .cohorts
+            .get_mut(&(key.clone(), started.cohort))
+            .ok_or(Error::Internal)?;
+        if !matches!(entry.phase, Phase::Leading(id) if id == started.ticket.waiter)
+            || entry.generation != started.ticket.generation
+        {
+            return Err(Error::Internal);
+        }
+        Ok(entry)
     }
 
     /// Finish the cohort for every waiter with `metadata`, closing admission. `Internal` for a
@@ -268,12 +481,12 @@ where
         metadata: M,
         wakes: &mut Vec<T>,
     ) -> Result<()> {
-        self.settle_with(key, started, Ok(metadata), wakes)
+        self.settle_with(key, started, Phase::Complete(metadata), wakes)
     }
 
     /// Fail only the leader so another waiter may lead. A credential-specific rejection
-    /// (`OriginRejected`, `OriginForbidden`) fails the leader with it; any other error revokes it.
-    /// `Internal` for a stale leader.
+    /// (`OriginRejected`, `OriginForbidden`) fails the leader with it; any other error cancels
+    /// it. `Internal` for a stale leader.
     pub fn retry(
         &mut self,
         key: &CohortKey<Obj>,
@@ -281,20 +494,11 @@ where
         error: Error,
         wakes: &mut Vec<T>,
     ) -> Result<()> {
-        let k = (key.clone(), started.cohort);
-        self.table.validate(&k, &started.ticket)?;
-        let leader = started.ticket.waiter;
-        match error {
-            Error::OriginRejected => {
-                self.table
-                    .finish(&k, leader, Err(FailureKind::OriginRejected), wakes)?
-            }
-            Error::OriginForbidden => {
-                self.table
-                    .finish(&k, leader, Err(FailureKind::OriginForbidden), wakes)?
-            }
-            _ => self.table.cancel(&k, leader, wakes),
-        }
+        let error = match error {
+            Error::OriginRejected | Error::OriginForbidden => error,
+            _ => Error::Canceled,
+        };
+        self.leading(key, started)?.release(error, wakes);
         self.sync(key, started.cohort);
         Ok(())
     }
@@ -303,14 +507,14 @@ where
         &mut self,
         key: &CohortKey<Obj>,
         started: Started,
-        result: std::result::Result<M, FailureKind>,
+        phase: Phase<M>,
         wakes: &mut Vec<T>,
     ) -> Result<()> {
-        let k = (key.clone(), started.cohort);
-        self.table.validate(&k, &started.ticket)?;
-        let finished = self.table.finish(&k, started.ticket.waiter, result, wakes);
+        let entry = self.leading(key, started)?;
+        entry.phase = phase;
+        entry.notify(wakes);
         self.sync(key, started.cohort);
-        finished
+        Ok(())
     }
 
     /// Settle the leader's attempt by [`refresh_settlement`]. `remaining` is the leader's attempt
@@ -340,20 +544,30 @@ where
                     Ok(Outcome::Retry)
                 }
                 Settlement::Finish => {
-                    self.settle_with(key, started, Err(FailureKind::Terminal(error)), wakes)?;
+                    self.settle_with(key, started, Phase::Failed(error), wakes)?;
                     Ok(Outcome::Finished(None))
                 }
             },
         }
     }
 
-    /// Detach `member` (completion or caller drop), removing a quiescent cohort.
+    /// Detach `member` (completion or caller drop), removing a cohort without waiters.
     pub fn detach(&mut self, key: &CohortKey<Obj>, member: Member, wakes: &mut Vec<T>) {
         let k = (key.clone(), member.cohort);
-        if self.table.attached(&k, member.waiter) {
+        let Some(entry) = self.cohorts.get_mut(&k) else {
+            return;
+        };
+        if let Some(mut waiter) = entry.waiters.remove(&member.waiter) {
             self.attached -= 1;
+            if let Some(retired) = &mut self.retired {
+                retired.extend(waiter.waker.take());
+            }
         }
-        self.table.detach(&k, member.waiter, wakes);
+        if entry.waiters.is_empty() {
+            self.cohorts.shift_remove(&k);
+        } else {
+            entry.refresh(None, wakes);
+        }
         self.sync(key, member.cohort);
     }
 }
@@ -376,7 +590,7 @@ mod tests {
     fn fx() -> Fx {
         let at = Instant::now();
         Fx {
-            c: MetadataCohort::with_limits(4, at, RandomState::new()),
+            c: MetadataCohort::with_limits(4, at),
             at,
             wakes: Vec::new(),
         }
@@ -416,7 +630,7 @@ mod tests {
         // Each purpose elects its own leader.
         f.lead(&current, ids[0]);
         f.lead(&pinned, ids[1]);
-        assert_eq!(f.c.table().len(), 2);
+        assert_eq!(f.c.len(), 2);
         assert_eq!(f.c.open(), 2);
     }
 
@@ -513,7 +727,7 @@ mod tests {
         assert_eq!(f.poll(&k, b), Step::Failed(Error::Unavailable));
         f.c.detach(&k, a, &mut f.wakes);
         f.c.detach(&k, b, &mut f.wakes);
-        assert!(f.c.table().is_empty());
+        assert!(f.c.is_empty());
     }
 
     #[test]
@@ -559,7 +773,7 @@ mod tests {
     fn opaque_payloads_finish_and_retry() {
         let at = Instant::now();
         let mut c: MetadataCohort<u32, std::result::Result<u64, &'static str>> =
-            MetadataCohort::with_limits(4, at, RandomState::new());
+            MetadataCohort::with_limits(4, at);
         let mut wakes = Vec::new();
         let k = key(RefreshPurpose::Current);
         let deadline = at + Duration::from_secs(10);
@@ -591,13 +805,13 @@ mod tests {
         c.detach(&k, b, &mut wakes);
         c.detach(&k, b, &mut wakes);
         assert_eq!(c.attached(), 0);
-        assert!(c.table().is_empty());
+        assert!(c.is_empty());
     }
 
     #[test]
     fn cohort_and_waiter_bounds() {
         let at = Instant::now();
-        let mut c: Cohorts = MetadataCohort::with_limits(1, at, RandomState::new());
+        let mut c: Cohorts = MetadataCohort::with_limits(1, at);
         let mut wakes = Vec::new();
         let deadline = at + Duration::from_secs(10);
         let k = key(RefreshPurpose::Current);
@@ -626,8 +840,7 @@ mod tests {
     fn retained_targets_are_handed_back() {
         let at = Instant::now();
         let deadline = at + Duration::from_secs(10);
-        let mut c: Cohorts =
-            MetadataCohort::with_limits(1, at, RandomState::new()).retain_retired();
+        let mut c: Cohorts = MetadataCohort::with_limits(1, at).retain_retired();
         let mut wakes = Vec::new();
         let k = key(RefreshPurpose::Current);
         let a = c.join(&k, at, deadline, 1, &mut wakes).unwrap();

@@ -7,7 +7,6 @@
 
 use super::azure::{AzureOrigin, AzureTokenSource, AzureTransport};
 use super::{MetadataReply, Origin, OriginPage};
-use crate::admission::AdmissionPolicy;
 use crate::control::Snapshot;
 use crate::control::cell::PublicationCell;
 use crate::error::{Error, Operation};
@@ -67,7 +66,7 @@ impl<U: Origin, T: AzureTransport, K: AzureTokenSource> Origin for OriginRouter<
         authority: &'a OriginAuthority,
         context: &'a OriginContext,
         page: &'a PageId,
-        reservation: flow_control::Charge<AdmissionPolicy>,
+        reservation: crate::admission::Charge,
         scope: &'a RequestScope,
     ) -> Operation<'a, OriginPage> {
         let Some((azure, snapshot, index)) = self.native(&context.object) else {

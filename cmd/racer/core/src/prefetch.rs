@@ -162,17 +162,13 @@ pub fn results_answer(results: &[PageResult], pages: usize, probe: bool) -> bool
         })
 }
 
-/// Retry delay for attempt `attempt` (1 for the first retry): 100 ms base,
-/// doubling, 10 s cap, full jitter from `unit` in `[0, 1)`, and never less
-/// than the owner's `retry_after`.
+/// Retry delay for attempt `attempt` (1 for the first retry): the
+/// [`Backoff::REMOTE`](crate::backoff::Backoff::REMOTE) curve jittered by `unit` in `[0, 1)`, and
+/// never less than the owner's `retry_after`.
 pub fn backoff(attempt: u32, unit: f64, retry_after: Option<Duration>) -> Duration {
-    let base = Duration::from_millis(100);
-    let cap = Duration::from_secs(10);
-    let ceiling = base
-        .checked_mul(1u32 << attempt.saturating_sub(1).min(16))
-        .unwrap_or(cap)
-        .min(cap);
-    let jittered = ceiling.mul_f64(unit.clamp(0.0, 1.0));
+    // Saturating float-to-int cast: any unit gives a valid seed.
+    let seed = (unit.clamp(0.0, 1.0) * u64::MAX as f64) as u64;
+    let jittered = crate::backoff::Backoff::REMOTE.jittered(attempt, seed);
     match retry_after {
         Some(after) if after > jittered => after,
         _ => jittered,
@@ -563,20 +559,19 @@ mod tests {
 
     #[test]
     fn backoff_doubles_caps_and_honors_retry_after() {
-        assert_eq!(backoff(1, 1.0, None), Duration::from_millis(100));
-        assert_eq!(backoff(2, 1.0, None), Duration::from_millis(200));
-        assert_eq!(backoff(4, 1.0, None), Duration::from_millis(800));
-        assert_eq!(backoff(30, 1.0, None), Duration::from_secs(10));
-        assert_eq!(backoff(3, 0.5, None), Duration::from_millis(200));
-        assert_eq!(backoff(3, 0.0, None), Duration::ZERO);
+        let ms = Duration::from_millis;
+        for (attempt, full) in [(1, ms(100)), (2, ms(200)), (4, ms(800)), (30, ms(10_000))] {
+            for unit in [0.0, 0.5, 1.0, -1.0, f64::NAN] {
+                let delay = backoff(attempt, unit, None);
+                assert!(delay >= full / 2 && delay <= full, "{attempt} {unit}");
+            }
+        }
         assert_eq!(
             backoff(1, 1.0, Some(Duration::from_secs(2))),
             Duration::from_secs(2)
         );
-        assert_eq!(
-            backoff(5, 1.0, Some(Duration::from_millis(1))),
-            Duration::from_millis(1600)
-        );
+        let delay = backoff(5, 1.0, Some(Duration::from_millis(1)));
+        assert!(delay >= ms(800) && delay <= ms(1600));
     }
 
     #[test]

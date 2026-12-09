@@ -364,7 +364,7 @@ ETag resolution at submit uses the normal metadata path with the ticket's
 
 New operation, replacing `warm`:
 
-Request headers (signed, same envelope as other operations):
+Request headers (authenticated, same envelope as other operations):
 
 | Header | Value |
 |--------|-------|
@@ -399,7 +399,7 @@ Over `RACER_PREFETCH_CONCURRENT_FILLS` or the byte token bucket, reply
 
 An old owner that cannot decode `prefetch` returns a decode error or unknown
 response; the coordinator retries per the budget and then fails the ref
-`peer_unsupported`. Peer wire `VERSION` does not change, as with warm.
+`peer_unsupported`. Peer wire version 6 carries this operation.
 
 ### Demand interaction
 

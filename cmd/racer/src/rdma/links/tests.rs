@@ -454,7 +454,7 @@ fn setup_page_both_directions() {
 }
 
 #[test]
-fn signed_grant_carries_the_rkey_and_remote_address() {
+fn authenticated_grant_carries_the_rkey_and_remote_address() {
     let mut w = world();
     let env = w.env.clone();
     link_up(&env, &mut w);

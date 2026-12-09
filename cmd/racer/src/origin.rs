@@ -7,7 +7,6 @@ pub mod azure;
 pub mod azure_auth;
 pub mod router;
 
-use crate::admission::AdmissionPolicy;
 use crate::admission::ResourceClass;
 use crate::control::Snapshot;
 use crate::control::cell::PublicationCell;
@@ -54,7 +53,7 @@ pub trait Origin {
         authority: &'a OriginAuthority,
         context: &'a OriginContext,
         page: &'a PageId,
-        reservation: flow_control::Charge<AdmissionPolicy>,
+        reservation: crate::admission::Charge,
         scope: &'a RequestScope,
     ) -> Operation<'a, OriginPage>;
     fn metadata<'a>(
@@ -80,7 +79,7 @@ pub struct OriginClient {
     snapshots: std::sync::Arc<PublicationCell<Snapshot>>,
     pool: Rc<HttpPool>,
     io: Rc<HttpIo>,
-    admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
+    admission: Rc<crate::admission::Quotas>,
     buffers: BufferPool,
     socket_root: PathBuf,
 }
@@ -95,7 +94,7 @@ impl OriginClient {
         snapshots: std::sync::Arc<PublicationCell<Snapshot>>,
         pool: Rc<HttpPool>,
         io: Rc<HttpIo>,
-        admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
+        admission: Rc<crate::admission::Quotas>,
         buffers: BufferPool,
         root: impl Into<PathBuf>,
     ) -> Result<Self> {
@@ -191,7 +190,7 @@ impl OriginClient {
         endpoint: &Endpoint,
         context: &OriginContext,
         page: &PageId,
-        reservation: flow_control::Charge<AdmissionPolicy>,
+        reservation: crate::admission::Charge,
         scope: &RequestScope,
     ) -> Result<OriginPage> {
         scope.check()?;
@@ -235,7 +234,7 @@ impl OriginClient {
     /// Check the supplied full-page plaintext charge without taking ownership.
     fn validate_reservation(
         &self,
-        reservation: &flow_control::Charge<AdmissionPolicy>,
+        reservation: &crate::admission::Charge,
         context: &OriginContext,
     ) -> Result<()> {
         reservation.validate(ResourceClass::Plaintext, self.page_size()?.get() as usize)?;
@@ -323,7 +322,7 @@ impl Origin for OriginClient {
         authority: &'a OriginAuthority,
         context: &'a OriginContext,
         page: &'a PageId,
-        reservation: flow_control::Charge<AdmissionPolicy>,
+        reservation: crate::admission::Charge,
         scope: &'a RequestScope,
     ) -> Operation<'a, OriginPage> {
         Box::pin(async move {

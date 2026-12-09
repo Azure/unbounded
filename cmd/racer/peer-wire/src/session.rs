@@ -1,11 +1,18 @@
-//! Socket-owned ordered sessions and the mutually authenticated challenge exchange.
+//! Socket-owned ordered sessions and the mutually authenticated handshake.
+//!
+//! The handshake signs both ends' heads with their Ed25519 node identities.
+//! Each end's challenge is a fresh X25519 public key; the shared secret and a
+//! hash of the full transcript derive one HMAC-SHA256 key per direction, and
+//! every later head on the socket carries a MAC under its sender's key.
 
 use crate::*;
+use aws_lc_rs::{agreement, hkdf, hmac};
 use http1::connection::{ConnectionLease, HttpIo};
 use racer_io::Scope;
+use zeroize::Zeroizing;
 
 const SESSION_TARGET: &str = "/racer/peer/v1/session";
-const SESSION_DOMAIN: &[u8] = b"racer-peer-v1/connection\0";
+const SESSION_DOMAIN: &[u8] = b"racer-peer-v6/session\0";
 
 /// Application hooks needed by the generic handshake driver.
 pub trait Context: http1::connection::Context {
@@ -32,29 +39,63 @@ pub struct Session {
 
 /// Session state is only exposed by the optional adapter test helpers.
 pub struct SessionState {
-    /// Fixture signing authority.
+    /// Local identity and clock.
     pub signatures: Rc<Signatures>,
 
-    /// Fixture immediate peer.
-    pub peer: NodeId,
+    /// Authenticated immediate peer.
+    pub peer: Peer,
 
-    /// Fixture transcript identifier.
+    /// Handshake transcript hash, read by test helpers.
+    #[cfg_attr(not(any(test, feature = "test-util")), allow(dead_code))]
     pub id: [u8; 32],
 
-    /// Fixture sending direction.
-    pub direction: u8,
+    /// HMAC key for heads this end sends.
+    send: hmac::Key,
 
-    /// Last emitted fixture sequence.
+    /// HMAC key for heads this end receives.
+    receive: hmac::Key,
+
+    /// Last emitted sequence.
     pub tx: u64,
 
-    /// Last admitted fixture sequence.
+    /// Last admitted sequence.
     pub rx: u64,
 
-    /// Fixture monotonic expiry.
+    /// MAC of the last head this end sent; the peer's next head must cover it.
+    pub sent: [u8; 32],
+
+    /// MAC of the last head this end admitted; this end's next head covers it.
+    pub received: [u8; 32],
+
+    /// Monotonic expiry.
     pub expires: std::time::Instant,
 
-    /// Chains each side has admitted from the other on this session.
-    chains: crate::chains::SessionChains,
+    /// The peer's last handshake signature, verified again when trust rotates.
+    proof: Proof,
+
+    /// Trust roots the peer's identity was last verified under.
+    roots: std::cell::RefCell<Arc<Vec<Vec<u8>>>>,
+}
+
+/// A verified handshake signature retained for trust rotation.
+pub(crate) struct Proof {
+    pub(crate) signer: NodeId,
+    pub(crate) chain: Arc<Chain>,
+    pub(crate) base: Vec<u8>,
+    pub(crate) signature: Vec<u8>,
+}
+
+impl Proof {
+    fn from_head(head: &MessageHead) -> Result<Self> {
+        Ok(Self {
+            signer: node_field(head, "racer-signer")?,
+            chain: Chain::decode(&decode_binary(
+                field(head, "racer-certificates")?.as_bytes(),
+            )?)?,
+            base: signature_base(head)?,
+            signature: signature(head)?,
+        })
+    }
 }
 
 #[cfg(feature = "test-util")]
@@ -73,168 +114,161 @@ impl std::ops::DerefMut for Session {
     }
 }
 
+/// Directional HMAC-SHA256 keys of one session: client to server, then
+/// server to client. Zeroized on drop.
+type Keys = Zeroizing<([u8; 32], [u8; 32])>;
+
 impl Session {
     fn new(
         signatures: Rc<Signatures>,
-        peer: NodeId,
+        peer: Peer,
+        proof: Proof,
         id: [u8; 32],
-        direction: u8,
-        peer_chain: Arc<Chain>,
-        local_chain: [u8; 32],
-    ) -> Self {
-        crate::chains::remember(&peer_chain);
-        Self {
+        keys: &Keys,
+        client: bool,
+    ) -> Result<Self> {
+        let roots = signatures.trust_roots()?;
+        let (send, receive) = if client {
+            (&keys.0, &keys.1)
+        } else {
+            (&keys.1, &keys.0)
+        };
+        Ok(Self {
             state: SessionState {
                 peer,
                 id,
-                direction,
+                send: hmac::Key::new(hmac::HMAC_SHA256, send),
+                receive: hmac::Key::new(hmac::HMAC_SHA256, receive),
                 tx: 0,
                 rx: 0,
+                sent: [0; 32],
+                received: [0; 32],
                 expires: signatures.ctx().clock.now() + Duration::from_secs(3600),
+                proof,
+                roots: std::cell::RefCell::new(roots),
                 signatures,
-                chains: crate::chains::SessionChains::new(peer_chain, local_chain),
             },
-        }
+        })
     }
 
     /// Return the authenticated immediate peer.
     pub fn peer(&self) -> &NodeId {
-        &self.state.peer
+        self.state.peer.node()
     }
 
-    /// Fail closed on expiry, or when a session's chain sets could overflow on
-    /// the next message, so pooled reuse reconnects instead.
+    /// Fail closed on expiry, so pooled reuse reconnects instead, and when
+    /// the peer's identity no longer verifies under rotated trust roots.
     fn check(&self) -> Result<()> {
-        self.check_live()?;
-        if !self.state.chains.has_room() {
+        let state = &self.state;
+        if state.signatures.ctx().clock.now() >= state.expires {
             return Err(Error::DeadlineExceeded);
+        }
+        let roots = state
+            .signatures
+            .trust_roots()
+            .map_err(|_| Error::Unauthorized)?;
+        if !Arc::ptr_eq(&roots, &state.roots.borrow()) {
+            state
+                .signatures
+                .reverify(&state.proof)
+                .map_err(|_| Error::Unauthorized)?;
+            *state.roots.borrow_mut() = roots;
         }
         Ok(())
     }
 
-    /// Fail closed on expiry only.
-    fn check_live(&self) -> Result<()> {
-        if self.state.signatures.ctx().clock.now() >= self.state.expires {
-            return Err(Error::DeadlineExceeded);
-        }
-        Ok(())
-    }
-
-    /// Sign the next outer head, advancing only after successful construction.
+    /// Authenticate the next outgoing head, advancing only after success.
     ///
-    /// Chains the peer has not yet admitted on this session, for the outer signer
-    /// and every proof signer, ride in one signed `racer-chains` field. They count
-    /// as sent once signing succeeds: like the sequence number, a send that fails
-    /// after this point leaves the connection unusable, never reused.
-    pub fn sign(&mut self, mut head: MessageHead) -> Result<MessageHead> {
-        // Only our own send set gates signing: a peer that filled our received
-        // set must still get the response to the request that filled it.
-        self.check_live()?;
-        if !self.state.chains.can_send() {
-            return Err(Error::DeadlineExceeded);
-        }
-        let mut signers = Vec::new();
-        if let Some(index) = head
-            .headers
-            .iter()
-            .position(|h| h.name.eq_ignore_ascii_case(crate::PROOF_SIGNERS))
-        {
-            signers = crate::proof_signers(&head.headers.remove(index).value)?;
-        }
+    /// The MAC covers the head's start line and every field in order, this
+    /// head's sequence number, and the MAC of the last head admitted from the
+    /// peer, so a response is bound to the request it answers. Like the
+    /// sequence number, a send that fails after this point leaves the
+    /// connection unusable, never reused.
+    pub fn authenticate(&mut self, mut head: MessageHead) -> Result<MessageHead> {
+        self.check()?;
         if head.headers.iter().any(|h| is_auth_field(&h.name)) {
             return Err(Error::Unauthorized);
         }
         let next = self.state.tx.checked_add(1).ok_or(Error::Replay)?;
-        let identity = self.state.signatures.keys.signing_identity()?;
-        let local = self.state.signatures.local_chain(&identity)?;
-        let mut attach: Vec<Arc<Chain>> = Vec::new();
-        for fingerprint in std::iter::once(*local.fingerprint()).chain(signers) {
-            if self.state.chains.sent(&fingerprint)
-                || attach.iter().any(|c| *c.fingerprint() == fingerprint)
-            {
-                continue;
-            }
-            attach.push(if fingerprint == *local.fingerprint() {
-                local.clone()
-            } else {
-                crate::chains::recall(&fingerprint).ok_or(Error::Unauthorized)?
-            });
-        }
-        push(&mut head, "racer-receiver", &self.state.peer.0);
-        push_binary(&mut head, "racer-session", &self.state.id);
-        push(&mut head, "racer-direction", self.state.direction);
         push(&mut head, "racer-sequence", next);
-        if !attach.is_empty() {
-            push(
-                &mut head,
-                "racer-chains",
-                crate::chains::encode_attachment(&attach)?,
-            );
-        }
-        let signed = self.state.signatures.sign_fields(head)?;
+        let tag = mac_input(next, &self.state.received, &head)
+            .map(|input| hmac::sign(&self.state.send, &input))?;
+        let tag: [u8; 32] = tag.as_ref().try_into().map_err(|_| Error::Unauthorized)?;
+        push_binary(&mut head, "racer-mac", &tag);
         self.state.tx = next;
-        self.state
-            .chains
-            .mark_sent(attach.iter().map(|c| *c.fingerprint()));
-        Ok(signed.head)
+        self.state.sent = tag;
+        Ok(head)
     }
 
-    /// Authenticate and admit exactly the next frame before exposing its fields.
-    ///
-    /// Attached chains are parsed first, so a rotated outer signer can name its
-    /// new chain in the same frame, but they enter the session only after the
-    /// frame authenticates.
-    pub fn admit(&mut self, head: MessageHead) -> Result<MessageHead> {
-        // SessionChains::admit enforces the received cap exactly; our send set
-        // never limits what we may receive.
-        self.check_live()?;
-        let attached = match head.unique("racer-chains")? {
-            Some(value) => crate::chains::decode_attachment(value)?,
-            None => Vec::new(),
-        };
-        let mut signed = signed(head)?;
-        let outer = fingerprint(&signed.head)?;
-        signed.chain = Some(match self.state.chains.received(&outer) {
-            Some(chain) => chain.clone(),
-            None => attached
-                .iter()
-                .find(|c| *c.fingerprint() == outer)
-                .cloned()
-                .ok_or(Error::InvalidRequest)?,
-        });
-        let verified = self.state.signatures.verify_proof(signed)?;
-        let mut head = verified.signed.head;
+    /// Authenticate and admit exactly the next head before exposing its fields.
+    pub fn admit(&mut self, mut head: MessageHead) -> Result<MessageHead> {
+        self.check()?;
+        let tag = decode_binary(head.unique("racer-mac")?.ok_or(Error::Unauthorized)?)?;
+        head.headers
+            .retain(|h| !h.name.eq_ignore_ascii_case("racer-mac"));
+        let tag: [u8; 32] = tag.try_into().map_err(|_| Error::Unauthorized)?;
+        let sequence = number(&head, "racer-sequence")?;
+        hmac::verify(
+            &self.state.receive,
+            &mac_input(sequence, &self.state.sent, &head)?,
+            &tag,
+        )
+        .map_err(|_| Error::Unauthorized)?;
         let next = self.state.rx.checked_add(1).ok_or(Error::Replay)?;
-        if verified.peer.node() != &self.state.peer
-            || session_array::<32>(&head, "racer-session")? != self.state.id
-            || number(&head, "racer-direction")? != u64::from(1 - self.state.direction)
-            || number(&head, "racer-sequence")? != next
-        {
+        if sequence != next {
             return Err(Error::Replay);
         }
-        // Exchanges are direct: the proof's signer is the session peer.
-        if let Some(proof) = head.unique("racer-original")? {
-            let proof = decode_signed(proof)?;
-            if node_field(&proof.head, "racer-signer")? != self.state.peer
-                || receiver(&proof.head)? != *self.state.signatures.node()
-            {
-                return Err(Error::Unauthorized);
-            }
-        }
-        for chain in &attached {
-            crate::chains::remember(chain);
-        }
-        self.state.chains.admit(attached)?;
         head.headers.retain(|h| !is_auth_field(&h.name));
         self.state.rx = next;
+        self.state.received = tag;
         Ok(head)
     }
 }
 
-impl Chains for Session {
-    fn chain(&self, fingerprint: &[u8; 32]) -> Option<Arc<Chain>> {
-        self.state.chains.received(fingerprint).cloned()
+impl Carrier for Session {
+    fn attribute(&self, signer: &NodeId) -> Option<Peer> {
+        (signer == self.state.peer.node()).then(|| self.state.peer.clone())
     }
+}
+
+const MAC_DOMAIN: &[u8] = b"racer-peer-v6/head\0";
+
+/// Unambiguous MAC input: domain, sequence, the peer MAC this head answers,
+/// the start line, then every field in order with length-prefixed name and
+/// value. Names keep their case; any change to the head changes the input.
+fn mac_input(sequence: u64, bound: &[u8; 32], head: &MessageHead) -> Result<Vec<u8>> {
+    fn put(out: &mut Vec<u8>, bytes: &[u8]) -> Result<()> {
+        let len = u32::try_from(bytes.len()).map_err(|_| Error::HeaderTooLarge)?;
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(bytes);
+        Ok(())
+    }
+    let mut out = Vec::with_capacity(
+        96 + head
+            .headers
+            .iter()
+            .map(|h| h.name.len() + h.value.len() + 8)
+            .sum::<usize>(),
+    );
+    out.extend_from_slice(MAC_DOMAIN);
+    out.extend_from_slice(&sequence.to_be_bytes());
+    out.extend_from_slice(bound);
+    match &head.start {
+        StartLine::Request { method, target } => {
+            out.push(0);
+            put(&mut out, method.as_bytes())?;
+            put(&mut out, target.as_bytes())?;
+        }
+        StartLine::Response { status } => {
+            out.push(1);
+            out.extend_from_slice(&status.to_be_bytes());
+        }
+    }
+    for h in &head.headers {
+        put(&mut out, h.name.as_bytes())?;
+        put(&mut out, &h.value)?;
+    }
+    Ok(out)
 }
 
 /// Install once on a live exclusive lease, marking the handshake as unfinished I/O.
@@ -278,7 +312,7 @@ where
     }
     let scope = C::handshake_scope(parent)?;
     let io = &io.capped(65536);
-    let a = random(&signatures.ctx().rng)?;
+    let (private, a) = ephemeral(&signatures.ctx().rng)?;
     let response = io
         .exchange_head(
             connection,
@@ -293,7 +327,7 @@ where
         connection.poison();
         return Err(Error::Runtime(racer_io::Error::Overloaded).into());
     }
-    let (_, echoed, b, _) =
+    let (_, echoed, b) =
         verify_session(&signatures, &response.value, Some(peer), "challenge", true)?;
     drop(response.value);
     if echoed != a || b == [0; 32] {
@@ -302,27 +336,22 @@ where
     connection = response.connection;
     connection.next_round()?;
     let finish = session_head(&signatures, peer, "finish", &a, &b, false)?;
-    let local_chain = fingerprint(&finish)?;
     let response = io.exchange_head(connection, finish, &scope).await?;
-    let (_, echoed, remote, peer_chain) =
+    let (remote, echoed, server) =
         verify_session(&signatures, &response.value, Some(peer), "ready", true)?;
+    let proof = Proof::from_head(&response.value)?;
     drop(response.value);
-    if echoed != a || remote != b {
+    if echoed != a || server != b {
         return Err(Error::Unauthorized.into());
     }
     scope.check()?;
+    let id = transcript(signatures.node(), peer, &a, &b);
+    let keys = keys(&*agree(&private, &b)?, &id)?;
     connection = response.connection;
     connection.next_round()?;
     install_session(
         &mut connection,
-        Session::new(
-            signatures.clone(),
-            peer.clone(),
-            transcript(signatures.node(), peer, &a, &b),
-            0,
-            peer_chain,
-            local_chain,
-        ),
+        Session::new(signatures.clone(), remote, proof, id, &keys, true)?,
     )?;
     Ok(connection)
 }
@@ -349,17 +378,17 @@ where
     let io = &io.capped(65536);
     let incoming = io.receive_head(connection, &scope).await?;
     scope.check()?;
-    let (peer, a, zero, _) = verify_session(&signatures, &incoming.value, None, "hello", false)?;
+    let (peer, a, zero) = verify_session(&signatures, &incoming.value, None, "hello", false)?;
     drop(incoming.value);
     if a == [0; 32] || zero != [0; 32] {
         return Err(Error::Unauthorized.into());
     }
     scope.check()?;
-    let b = random(&signatures.ctx().rng)?;
+    let (private, b) = ephemeral(&signatures.ctx().rng)?;
     connection = io
         .send_head(
             incoming.connection,
-            session_head(&signatures, &peer, "challenge", &a, &b, true)?,
+            session_head(&signatures, peer.node(), "challenge", &a, &b, true)?,
             &scope,
         )
         .await?
@@ -367,25 +396,31 @@ where
     connection.next_round()?;
     let incoming = io.receive_head(connection, &scope).await?;
     scope.check()?;
-    let (_, echoed, remote, peer_chain) =
-        verify_session(&signatures, &incoming.value, Some(&peer), "finish", false)?;
+    let (_, echoed, remote) = verify_session(
+        &signatures,
+        &incoming.value,
+        Some(peer.node()),
+        "finish",
+        false,
+    )?;
+    let proof = Proof::from_head(&incoming.value)?;
     drop(incoming.value);
     if echoed != a || remote != b {
         return Err(Error::Unauthorized.into());
     }
     scope.check()?;
-    let ready = session_head(&signatures, &peer, "ready", &a, &b, true)?;
-    let local_chain = fingerprint(&ready)?;
+    let id = transcript(peer.node(), signatures.node(), &a, &b);
+    let keys = keys(&*agree(&private, &a)?, &id)?;
+    let ready = session_head(&signatures, peer.node(), "ready", &a, &b, true)?;
     connection = io
         .send_head(incoming.connection, ready, &scope)
         .await?
         .connection;
     scope.check()?;
     connection.next_round()?;
-    let id = transcript(&peer, signatures.node(), &a, &b);
     install_session(
         &mut connection,
-        Session::new(signatures, peer, id, 1, peer_chain, local_chain),
+        Session::new(signatures, peer, proof, id, &keys, false)?,
     )?;
     Ok(connection)
 }
@@ -394,14 +429,6 @@ fn session_array<const N: usize>(head: &MessageHead, name: &str) -> Result<[u8; 
     decode_binary(field(head, name)?.as_bytes())?
         .try_into()
         .map_err(|_| Error::Unauthorized)
-}
-
-fn signed(head: MessageHead) -> Result<SignedHead> {
-    Ok(SignedHead {
-        signature: signature(&head)?,
-        head,
-        chain: None,
-    })
 }
 
 fn signature(head: &MessageHead) -> Result<Vec<u8>> {
@@ -419,14 +446,77 @@ fn random(rng: &racer_io::Rng) -> Result<[u8; 32]> {
     Ok(bytes)
 }
 
+/// A fresh X25519 key from the worker's entropy, and its public key, which is
+/// also this end's handshake challenge.
+fn ephemeral(rng: &racer_io::Rng) -> Result<(agreement::PrivateKey, [u8; 32])> {
+    let seed = Zeroizing::new(random(rng)?);
+    let private = agreement::PrivateKey::from_private_key(&agreement::X25519, &*seed)
+        .map_err(|_| Error::Unavailable)?;
+    let public = private
+        .compute_public_key()
+        .map_err(|_| Error::Unavailable)?
+        .as_ref()
+        .try_into()
+        .map_err(|_| Error::Unavailable)?;
+    Ok((private, public))
+}
+
+/// X25519 with the peer's challenge. A low-order peer key fails here. The
+/// shared secret is zeroized on drop.
+fn agree(private: &agreement::PrivateKey, peer: &[u8; 32]) -> Result<Zeroizing<[u8; 32]>> {
+    agreement::agree(
+        private,
+        agreement::UnparsedPublicKey::new(&agreement::X25519, peer),
+        Error::Unauthorized,
+        |secret| {
+            let secret =
+                Zeroizing::new(<[u8; 32]>::try_from(secret).map_err(|_| Error::Unauthorized)?);
+            if *secret == [0; 32] {
+                return Err(Error::Unauthorized);
+            }
+            Ok(secret)
+        },
+    )
+}
+
+/// Hash of everything both ends signed: protocol label and version, both
+/// identities, and both challenges, which are the ephemeral public keys.
 fn transcript(client: &NodeId, server: &NodeId, a: &[u8; 32], b: &[u8; 32]) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(SESSION_DOMAIN);
-    h.update(client.0.as_bytes());
-    h.update(server.0.as_bytes());
+    h.update(VERSION.as_bytes());
+    h.update(b"\0");
+    for node in [client, server] {
+        h.update((node.0.len() as u32).to_be_bytes());
+        h.update(node.0.as_bytes());
+    }
     h.update(a);
     h.update(b);
     h.finalize().into()
+}
+
+struct KeyLength;
+
+impl hkdf::KeyType for KeyLength {
+    fn len(&self) -> usize {
+        32
+    }
+}
+
+/// HKDF-SHA256 over the shared secret, salted with the transcript hash.
+fn keys(secret: &[u8; 32], transcript: &[u8; 32]) -> Result<Keys> {
+    let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, transcript).extract(secret);
+    let mut keys = Zeroizing::new(([0; 32], [0; 32]));
+    let (client, server) = &mut *keys;
+    for (label, key) in [
+        (&b"racer-peer-v6 client to server"[..], client),
+        (&b"racer-peer-v6 server to client"[..], server),
+    ] {
+        prk.expand(&[label], KeyLength)
+            .and_then(|okm| okm.fill(key))
+            .map_err(|_| Error::Unauthorized)?;
+    }
+    Ok(keys)
 }
 
 fn session_head(
@@ -456,11 +546,11 @@ fn session_head(
     push(&mut h, "racer-handshake", phase);
     push_binary(&mut h, "racer-client-challenge", a);
     push_binary(&mut h, "racer-server-challenge", b);
-    Ok(signatures.sign_handshake(h)?.head)
+    signatures.sign_handshake(h)
 }
 
-/// Verified handshake peer, client and server challenges, and the peer's chain.
-type Handshake = (NodeId, [u8; 32], [u8; 32], Arc<Chain>);
+/// Verified handshake peer and its client and server challenges.
+type Handshake = (Peer, [u8; 32], [u8; 32]);
 
 fn verify_session(
     signatures: &Signatures,
@@ -470,7 +560,7 @@ fn verify_session(
     response: bool,
 ) -> Result<Handshake> {
     let chain = Chain::decode(&decode_binary(field(h, "racer-certificates")?.as_bytes())?)?;
-    let verified = signatures.verify_signed_age(h, &signature(h)?, Some(&chain), true)?;
+    let verified = signatures.verify_handshake(h, &signature(h)?, &chain)?;
     if receiver(h)? != *signatures.node() {
         return Err(Error::Unauthorized);
     }
@@ -502,10 +592,9 @@ fn verify_session(
         }
     }
     Ok((
-        verified.node().clone(),
+        Peer::new(verified.node().clone()),
         session_array(h, "racer-client-challenge")?,
         session_array(h, "racer-server-challenge")?,
-        chain,
     ))
 }
 
@@ -513,35 +602,32 @@ fn verify_session(
 pub mod test_util {
     use super::*;
 
-    /// Create deterministic socket state for adapter fault-injection tests,
-    /// seeded as if the handshake had exchanged both identities' chains.
+    /// Create deterministic socket state for adapter fault-injection tests.
+    /// Both ends given the same `id` derive the same keys; direction 0 is the
+    /// client.
     pub fn session(
         signatures: Rc<Signatures>,
         peer: &Signatures,
         id: [u8; 32],
         direction: u8,
     ) -> Session {
-        let local = local_chain(&signatures);
+        let keys = super::keys(&id, &id).unwrap();
         Session::new(
-            signatures,
-            peer.node().clone(),
+            signatures.clone(),
+            Peer::new(peer.node().clone()),
+            proof(peer, signatures.node()),
             id,
-            direction,
-            local_chain(peer),
-            *local.fingerprint(),
+            &keys,
+            direction == 0,
         )
+        .unwrap()
     }
 
-    /// The signer's current chain, as its handshake would carry it.
-    pub fn local_chain(signatures: &Signatures) -> Arc<Chain> {
-        signatures
-            .local_chain(&signatures.keys.signing_identity().unwrap())
-            .unwrap()
-    }
-
-    /// Chains this session has sent and received, including handshake seeds.
-    pub fn chain_counts(session: &Session) -> (usize, usize) {
-        session.state.chains.counts()
+    /// A handshake signature by `signer` addressed to `receiver`.
+    pub(crate) fn proof(signer: &Signatures, receiver: &NodeId) -> Proof {
+        let head =
+            super::session_head(signer, receiver, "ready", &[1; 32], &[2; 32], true).unwrap();
+        Proof::from_head(&head).unwrap()
     }
 
     /// Generate one challenge from operating-system entropy.
@@ -575,7 +661,7 @@ pub mod test_util {
         response: bool,
     ) -> Result<(NodeId, [u8; 32], [u8; 32])> {
         super::verify_session(signatures, &head, peer, phase, response)
-            .map(|(n, a, b, _)| (n, a, b))
+            .map(|(n, a, b)| (n.node().clone(), a, b))
     }
 }
 
@@ -583,271 +669,4 @@ pub mod test_util {
 mod handshake_tests;
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn frame() -> MessageHead {
-        MessageHead {
-            start: StartLine::Request {
-                method: "POST".into(),
-                target: REQUEST_TARGET.into(),
-            },
-            headers: vec![
-                Header::new("host", b""),
-                Header::new("content-length", b"0"),
-            ],
-        }
-    }
-
-    fn copy(head: &MessageHead) -> MessageHead {
-        let codec = Codec::new(MAX_ENVELOPE_HEAD);
-        codec
-            .decode_head(&codec.encode_head(head).unwrap())
-            .unwrap()
-            .unwrap()
-            .0
-    }
-
-    #[test]
-    fn handshake_accepts_header_case_but_rejects_unknown_fields() {
-        let n = crate::tests::network(2, &racer_io::WorkerCtx::host());
-        for response in [false, true] {
-            let phase = if response { "challenge" } else { "hello" };
-            let mut head =
-                session_head(&n[0], n[1].node(), phase, &[1; 32], &[2; 32], response).unwrap();
-            for field in &mut head.headers {
-                field.name = field.name.to_ascii_uppercase();
-            }
-            let (peer, a, b, _) =
-                verify_session(&n[1], &head, Some(n[0].node()), phase, response).unwrap();
-            assert_eq!(&peer, n[0].node());
-            assert_eq!(a, [1; 32]);
-            assert_eq!(b, [2; 32]);
-
-            head.headers.retain(|h| {
-                !is_auth_field(&h.name) || h.name.eq_ignore_ascii_case("racer-receiver")
-            });
-            push(&mut head, "x-unknown", "value");
-            let signed = n[0].sign(head).unwrap();
-            assert!(matches!(
-                verify_session(&n[1], &signed.head, Some(n[0].node()), phase, response),
-                Err(Error::Unauthorized)
-            ));
-        }
-    }
-
-    #[test]
-    fn duplicate_wrong_session_direction_identity_and_forged_high_sequence() {
-        let n = crate::tests::network(2, &racer_io::WorkerCtx::host());
-        let id = test_util::random().unwrap();
-        let mut a = test_util::session(n[0].clone(), &n[1], id, 0);
-        let mut b = test_util::session(n[1].clone(), &n[0], id, 1);
-        let valid = a.sign(frame()).unwrap();
-        for name in [
-            "racer-sequence",
-            "racer-session",
-            "racer-direction",
-            "racer-signer",
-        ] {
-            let mut bad = copy(&valid);
-            bad.headers
-                .iter_mut()
-                .find(|h| h.name == name)
-                .unwrap()
-                .value = b"18446744073709551615".to_vec();
-            assert!(b.admit(bad).is_err());
-            assert_eq!(b.state.rx, 0, "forged {name} advanced sequence");
-        }
-        for mutation in 0..4 {
-            let mut bad = test_util::session(n[0].clone(), &n[1], id, 0);
-            match mutation {
-                0 => bad.state.id[0] ^= 1,
-                1 => bad.state.direction = 1,
-                2 => bad.state.signatures = n[1].clone(),
-                _ => bad.state.tx = 9000,
-            }
-            assert!(b.admit(bad.sign(frame()).unwrap()).is_err());
-            assert_eq!(b.state.rx, 0);
-        }
-        b.admit(copy(&valid)).unwrap();
-        assert!(matches!(b.admit(valid), Err(Error::Replay)));
-        assert_eq!(b.state.rx, 1);
-        b.admit(a.sign(frame()).unwrap()).unwrap();
-    }
-
-    #[test]
-    fn reconnect_restart_expiry_and_counter_overflow_fail_closed() {
-        let n = crate::tests::network(2, &racer_io::WorkerCtx::host());
-        let id = test_util::random().unwrap();
-        let mut a = test_util::session(n[0].clone(), &n[1], id, 0);
-        let mut b = test_util::session(n[1].clone(), &n[0], id, 1);
-        let old = a.sign(frame()).unwrap();
-        let mut reconnected =
-            test_util::session(n[1].clone(), &n[0], test_util::random().unwrap(), 1);
-        assert!(reconnected.admit(copy(&old)).is_err());
-        assert_eq!(reconnected.state.rx, 0);
-        b.state.expires = b.state.signatures.ctx().clock.now();
-        assert!(matches!(b.admit(old), Err(Error::DeadlineExceeded)));
-        a.state.tx = u64::MAX;
-        assert!(matches!(a.sign(frame()), Err(Error::Replay)));
-        reconnected.state.rx = u64::MAX;
-        let mut sender = test_util::session(n[0].clone(), &n[1], reconnected.state.id, 0);
-        assert!(matches!(
-            reconnected.admit(sender.sign(frame()).unwrap()),
-            Err(Error::Replay)
-        ));
-    }
-}
-
-#[cfg(test)]
-mod chain_tests {
-    use super::*;
-
-    /// Envelope frame carrying `original`.
-    fn envelope(original: SignedHead) -> MessageHead {
-        encode_envelope(
-            &ForwardedHead {
-                original: Arc::new(original),
-            },
-            false,
-            0,
-        )
-        .unwrap()
-    }
-
-    fn proof(signer: &Signatures, receiver: &NodeId) -> SignedHead {
-        let mut head = MessageHead {
-            start: StartLine::Request {
-                method: "POST".into(),
-                target: "/racer/peer/v1".into(),
-            },
-            headers: vec![],
-        };
-        push(&mut head, "host", "");
-        push(&mut head, "content-length", 0);
-        push(&mut head, "racer-kind", "test");
-        push(&mut head, "racer-receiver", &receiver.0);
-        signer.sign(head).unwrap()
-    }
-
-    fn pair(n: &[Rc<Signatures>]) -> (Session, Session) {
-        let id = test_util::random().unwrap();
-        (
-            test_util::session(n[1].clone(), &n[2], id, 0),
-            test_util::session(n[2].clone(), &n[1], id, 1),
-        )
-    }
-
-    #[test]
-    fn unknown_chain_attachments_fail_closed() {
-        let n = crate::tests::network(3, &racer_io::WorkerCtx::host());
-        // A sender cannot attach a chain no live proof holds.
-        let (mut sender, _) = pair(&n);
-        let mut head = envelope(proof(&n[1], n[2].node()));
-        head.headers
-            .iter_mut()
-            .find(|h| h.name == crate::PROOF_SIGNERS)
-            .unwrap()
-            .value = binary(&[7; 32]).into_bytes();
-        assert_eq!(sender.sign(head).err(), Some(Error::Unauthorized));
-        assert_eq!(sender.state.tx, 0);
-        assert_eq!(test_util::chain_counts(&sender), (1, 1));
-    }
-
-    /// Report steady-state head bytes and sign/admit/verify cost. Run with
-    /// `cargo test --release -p peer-wire --features test-util head_cost -- --ignored --nocapture`.
-    #[test]
-    #[ignore = "measurement"]
-    fn head_cost() {
-        let n = crate::tests::network(3, &racer_io::WorkerCtx::host());
-        let codec = Codec::new(MAX_ENVELOPE_HEAD);
-        {
-            let name = "direct";
-            let (mut sender, mut receiver) = pair(&n);
-            let make = || envelope(proof(&n[1], n[2].node()));
-            let first = sender.sign(make()).unwrap();
-            let first_bytes = codec.encode_head(&first).unwrap().len();
-            receiver.admit(first).unwrap();
-            let steady = sender.sign(make()).unwrap();
-            let steady_bytes = codec.encode_head(&steady).unwrap().len();
-            receiver.admit(steady).unwrap();
-            let rounds = 2000;
-            let heads: Vec<_> = (0..rounds).map(|_| make()).collect();
-            let start = std::time::Instant::now();
-            let signed: Vec<_> = heads.into_iter().map(|h| sender.sign(h).unwrap()).collect();
-            let sign = start.elapsed() / rounds;
-            let start = std::time::Instant::now();
-            let mut proofs = Vec::new();
-            for head in signed {
-                let head = receiver.admit(head).unwrap();
-                proofs.push(decode_envelope(head, false, &receiver).unwrap().0);
-            }
-            let admit = start.elapsed() / rounds;
-            let start = std::time::Instant::now();
-            for proof in &proofs {
-                n[2].verify_historical(&proof.original).unwrap();
-            }
-            let verify = start.elapsed() / rounds;
-            println!(
-                "{name}: first={first_bytes}B steady={steady_bytes}B sign={sign:?} admit+decode={admit:?} verify-proof={verify:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn full_received_set_still_allows_signing_the_response() {
-        let n = crate::tests::network(3, &racer_io::WorkerCtx::host());
-        let (mut client, mut server) = pair(&n);
-        let fake = |i: u32| {
-            let mut bytes = 4u32.to_be_bytes().to_vec();
-            bytes.extend_from_slice(&i.to_be_bytes());
-            Chain::decode(&bytes).unwrap()
-        };
-        let mut i = 0;
-        while server.state.chains.admit(vec![fake(i)]).is_ok() {
-            i += 1;
-        }
-        assert!(!server.state.chains.can_receive());
-        assert!(server.state.chains.can_send());
-        let request = client.sign(envelope(proof(&n[1], n[2].node()))).unwrap();
-        server.admit(request).unwrap();
-        let response = server
-            .sign(envelope(proof(&n[2], n[1].node())))
-            .expect("a full received set must not block the response");
-        client.admit(response).unwrap();
-        assert!(server.check().is_err(), "pooled reuse still stops");
-    }
-
-    #[test]
-    fn session_chain_cap_is_a_protocol_error_and_stops_reuse() {
-        let peer = Chain::decode(&[0, 0, 0, 1, 0]).unwrap();
-        let mut chains = crate::chains::SessionChains::new(peer, [0; 32]);
-        let fake = |i: u32| {
-            let mut bytes = 4u32.to_be_bytes().to_vec();
-            bytes.extend_from_slice(&i.to_be_bytes());
-            Chain::decode(&bytes).unwrap()
-        };
-        let mut i = 0;
-        while chains.has_room() {
-            chains.admit(vec![fake(i)]).unwrap();
-            i += 1;
-        }
-        assert_eq!(
-            i as usize + 1,
-            MAX_SESSION_CHAINS - MAX_CHAINS_PER_MESSAGE + 1
-        );
-        assert_eq!(
-            chains.admit(vec![fake(0)]),
-            Err(Error::InvalidRequest),
-            "a repeated chain is a protocol error"
-        );
-        while chains.admit(vec![fake(i)]).is_ok() {
-            i += 1;
-        }
-        assert_eq!(i as usize + 1, MAX_SESSION_CHAINS);
-        assert_eq!(
-            chains.admit(vec![fake(u32::MAX)]),
-            Err(Error::InvalidRequest)
-        );
-    }
-}
+mod tests;

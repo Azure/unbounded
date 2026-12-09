@@ -12,7 +12,6 @@
 //! are read and dropped; larger ones abandon the connection.
 
 use super::{AzureExchange, AzureTransport};
-use crate::admission::AdmissionPolicy;
 use crate::error::{Error, Operation, Result};
 use crate::http::{ConnectionLease, Endpoint, HttpIo, HttpPool, exchange_head};
 use crate::memory::PlaintextBuffer;
@@ -297,7 +296,7 @@ pub struct PoolExchange {
     /// Admission charge for the decoded header storage owned by `head`. It
     /// lives exactly as long as the exchange holds the head, so headers stay
     /// inside the RequestContext budget through `read_body` and `discard`.
-    _decoded: Option<flow_control::Charge<AdmissionPolicy>>,
+    _decoded: Option<crate::admission::Charge>,
     io: Rc<HttpIo>,
     is_head: bool,
 }

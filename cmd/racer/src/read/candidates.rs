@@ -31,43 +31,18 @@ use crate::telemetry::{
 use crate::topology::Candidates;
 use crate::topology::Placement;
 use crate::topology::RouteBudget;
-use racer_core::read::hints::OfferEnd;
 use racer_io::deadline::Deadline;
 use racer_wire::control::NodeId;
-use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::task::Context;
-use std::task::Poll;
-use std::time::Duration;
 #[cfg(test)]
 use std::time::Instant;
-
-fn reserve_hedge_pages(
-    admission: &flow_control::Quotas<crate::admission::AdmissionPolicy>,
-    cache: &racer_wire::control::CacheId,
-    page_bytes: usize,
-    pages: usize,
-) -> Result<(
-    flow_control::Charge<crate::admission::AdmissionPolicy>,
-    flow_control::Charge<crate::admission::AdmissionPolicy>,
-)> {
-    use crate::admission::ResourceClass;
-    let (plaintext, ciphertext) = racer_core::read::hedge_page_charges(page_bytes, pages);
-    let plaintext = admission.reserve(Some(cache), ResourceClass::Plaintext, plaintext)?;
-    let ciphertext = admission.reserve(Some(cache), ResourceClass::Ciphertext, ciphertext)?;
-    Ok((plaintext, ciphertext))
-}
 
 pub struct OriginAuthority {
     diagnostic: CandidateTrail,
     membership: std::sync::Arc<crate::topology::Membership>,
     node: NodeId,
     object: ObjectId,
-    /// The page's ranked owners under `membership`, which `rank` indexes.
-    /// A walk that refreshed its membership grants authority under the
-    /// newer ranking, not the caller's.
-    owners: Vec<NodeId>,
     page: PageNumber,
     predecessor_evidence: Vec<ProbeOutcome>,
     rank: usize,
@@ -76,25 +51,25 @@ pub struct OriginAuthority {
     local: bool,
 }
 use racer_core::read::acquisition::{
-    Effect as AcqEffectOf, Input as AcqInputOf, Io, PageAcquisition, Phase as AcqPhase, RankAnswer,
-    RankBasis, Report as AcqReport, Terminal,
+    Effect as AcqEffectOf, Input as AcqInputOf, Io, Phase as AcqPhase, RankAnswer, RankBasis,
+    Report as AcqReport, Terminal,
 };
 use racer_core::read::effect::EffectIds;
 use racer_core::read::walk::{
-    ArrayVec, FillConfig, HedgeEnd, MAX_HANDOFF, Mode as WalkMode, NOT_MEMBER, Notes,
-    Outcome as WalkOutcome, Probe, Rank0Note, Ranked, RemainingEnd, RemainingWalk,
-    Reply as FillReply, RouteMode, SilenceNote,
+    ArrayVec, FillConfig, MAX_HANDOFF, Mode as WalkMode, NOT_MEMBER, Notes, Outcome as WalkOutcome,
+    Probe, Ranked, RemainingEnd, RemainingWalk, Reply as FillReply, RouteMode, SilenceNote,
 };
 pub use racer_core::read::{ProbeOutcome, ReplicaSelection};
 pub(crate) use racer_core::read::{VisitOrder, replica_score, visit_order};
 
-type Machine = PageAcquisition<Candidates, Arc<crate::topology::Membership>, VerifiedResponse>;
+type Machine =
+    racer_core::read::walk::Fill<Candidates, Arc<crate::topology::Membership>, VerifiedResponse>;
 type AcqEffect = AcqEffectOf<Candidates, Arc<crate::topology::Membership>, VerifiedResponse>;
 pub(crate) type AcqInput =
     AcqInputOf<Candidates, Arc<crate::topology::Membership>, VerifiedResponse>;
 pub(crate) type AcqIo = Io<Candidates, Arc<crate::topology::Membership>, VerifiedResponse>;
 
-/// One read's acquisition: the racer-core [`PageAcquisition`] that decides it,
+/// One read's acquisition: the racer-core acquisition machine (`racer_core::read::walk::Fill`) that decides it,
 /// and what only the dataplane holds while performing its effects.
 pub(crate) struct Acquisition {
     machine: Machine,
@@ -124,7 +99,7 @@ impl Acquisition {
 
     /// Why the walk that last ended at origin had authority.
     pub(crate) fn origin_reason(&self) -> Option<racer_core::read::walk::OriginReason> {
-        self.machine.fill().origin_reason
+        self.machine.origin_reason
     }
 
     /// The ranking the walk probes.
@@ -183,12 +158,39 @@ fn positions(candidates: &Candidates) -> ArrayVec<u32, MAX_HANDOFF> {
         .collect()
 }
 
+/// How an exchange ended before classification, for the candidate trail.
+fn raw_outcome(response: &Result<VerifiedResponse>) -> CandidateOutcome {
+    match response {
+        Err(error) => CandidateOutcome::Error(*error),
+        Ok(response) => match response.response() {
+            PeerResponse::Miss => CandidateOutcome::Miss,
+            response => match super::response_error(response) {
+                Some(error) => CandidateOutcome::ResponseError(error),
+                None => CandidateOutcome::Success,
+            },
+        },
+    }
+}
+
+/// The scope of one peer attempt under `plan`. A child, not a clone: a clone shares
+/// cancellation, so timing it out would cancel the caller too.
+fn attempt_scope(
+    scope: &RequestScope,
+    plan: &racer_core::read::walk::AttemptPlan,
+) -> Result<RequestScope> {
+    let mut attempt_scope = scope.child(scope.request, plan.overall)?;
+    attempt_scope.set_candidate_idle(plan.idle)?;
+    attempt_scope.set_candidate_total(plan.attempt_end)?;
+    attempt_scope.body_deadlines = Some((plan.overall, plan.share));
+    attempt_scope.set_candidate_body_budget(plan.observation, plan.complete_by)?;
+    Ok(attempt_scope)
+}
+
 pub struct CandidatePolicy {
     /// Time and entropy for this worker's candidate walks.
     ctx: racer_io::WorkerCtx,
     /// This worker's detached driver queue, shared with its other owners.
     drivers: Rc<crate::drivers::DriverQueue>,
-    hedge: Option<Arc<Hedges>>,
     replica_selection: ReplicaSelection,
     attempt_timeout: std::time::Duration,
     observer: Observer,
@@ -197,489 +199,39 @@ pub struct CandidatePolicy {
     peers: Rc<Requester>,
     credentials: Rc<CredentialCrypto>,
     published: Arc<crate::control::cell::PublicationCell<crate::control::Snapshot>>,
-    single_flight: RefCell<SingleFlightPeers>,
     /// Timer for waiting on a destination that is behind. Without one, the walk skips it as before.
     reactor: Option<Rc<crate::runtime::Reactor>>,
     /// Test only: wait without a timer, returning at once.
     #[cfg(test)]
     pub(crate) instant_stale_wait: std::cell::Cell<bool>,
-    /// Owners this node answered a page probe without a copy, by page (see
-    /// `racer_core::read::hints`). The coordinator notes and defers on them; an owner walk asks
-    /// them before origin.
-    pub(crate) successors: RefCell<Successors>,
-    /// Pages this node fetched from origin as an owner after rank 0, to offer to rank 0 later (see
-    /// `racer_core::read::hints`).
-    pub(crate) notices: RefCell<Notices>,
-    /// Copy offers in flight ([`MAX_OFFERS_IN_FLIGHT`]).
-    offers: Rc<std::cell::Cell<usize>>,
     /// Silence pings in flight ([`MAX_PINGS_IN_FLIGHT`]).
     pub(crate) pings: Rc<std::cell::Cell<usize>>,
-    /// Pages whose rank 0 this node, as an owner above it, found fetching (a probe timed out) or
-    /// overdue (it missed that request's deadline); see `racer_core::liveness`.
-    pub(crate) rank0_watch: RefCell<Rank0Watch>,
 }
 
-/// Counts one copy offer in flight until its task ends or is dropped.
-struct OfferFlight(Rc<std::cell::Cell<usize>>);
+/// Counts one silence ping in flight until its task ends or is dropped.
+struct PingFlight(Rc<std::cell::Cell<usize>>);
 
-impl OfferFlight {
+impl PingFlight {
     fn new(count: Rc<std::cell::Cell<usize>>) -> Self {
         count.set(count.get() + 1);
         Self(count)
     }
 }
 
-impl Drop for OfferFlight {
+impl Drop for PingFlight {
     fn drop(&mut self) {
         self.0.set(self.0.get().saturating_sub(1));
     }
 }
 
-/// Orphan notices grouped by their target's site. Keyed by page and the target's owner rank.
-pub(crate) type Notices =
-    racer_core::read::hints::OrphanNotices<(crate::model::PageId, u8), NodeId, String>;
-
-pub(crate) use racer_core::liveness::{MAX_OFFERS_IN_FLIGHT, MAX_PINGS_IN_FLIGHT};
-
-/// When each of the page's owners arrived in this node's membership chain (`Membership::since`),
-/// for lineage targets.
-pub(crate) type Rank0Watch = racer_core::liveness::Rank0Watch<crate::model::PageId, NodeId>;
-
-pub(crate) type Successors = racer_core::read::hints::SuccessorHints<crate::model::PageId, NodeId>;
-
-/// How long a provider stays single-flight after a refused multi-flight
-/// Subscribe. An upgraded provider is asked again after this.
-const SINGLE_FLIGHT_TTL: Duration = Duration::from_secs(300);
-
-/// Most providers remembered as single-flight. The oldest is forgotten first.
-const MAX_SINGLE_FLIGHT_PEERS: usize = 1024;
-
-/// Providers that refused `Subscription::flights`, presumably because they
-/// predate it, with when to try the field again.
-#[derive(Default)]
-struct SingleFlightPeers(std::collections::HashMap<NodeId, std::time::Instant>);
-
-impl SingleFlightPeers {
-    fn contains(&mut self, peer: &NodeId, now: std::time::Instant) -> bool {
-        match self.0.get(peer) {
-            Some(until) if *until > now => true,
-            Some(_) => {
-                self.0.remove(peer);
-                false
-            }
-            None => false,
-        }
-    }
-
-    fn insert(&mut self, peer: NodeId, now: std::time::Instant) {
-        if !self.0.contains_key(&peer) && self.0.len() >= MAX_SINGLE_FLIGHT_PEERS {
-            self.0.retain(|_, until| *until > now);
-            if self.0.len() >= MAX_SINGLE_FLIGHT_PEERS
-                && let Some(oldest) = self
-                    .0
-                    .iter()
-                    .min_by_key(|(_, until)| **until)
-                    .map(|(peer, _)| peer.clone())
-            {
-                self.0.remove(&oldest);
-            }
-        }
-        self.0.insert(peer, now + SINGLE_FLIGHT_TTL);
-    }
-}
-
-/// Result of one provider selection request.
-pub(crate) enum ProviderSelection {
-    /// This node is the provider for the first demanded page; fetch locally.
-    Local,
-    /// No page this time: the provider missed, was overloaded or unreachable.
-    /// The caller may retry with a new sequence.
-    Skipped,
-    /// The provider refused a multi-flight request without a signed response,
-    /// as a provider predating `Subscription::flights` does. It is now
-    /// single-flight for `SINGLE_FLIGHT_TTL`, so retrying with a new sequence
-    /// omits the field. A transport failure on a multi-flight request looks the
-    /// same and is treated the same; it only costs concurrency, never pages.
-    Refused { provider: NodeId },
-    /// One verified page. `flights` is how many selections the caller may keep
-    /// pending on this contract from now on (the provider's grant, or 1).
-    Selected {
-        provider: NodeId,
-        response: Box<VerifiedResponse>,
-        flights: u16,
-    },
-}
+pub(crate) use racer_core::liveness::MAX_PINGS_IN_FLIGHT;
 
 #[derive(Clone, Copy)]
 enum RequestMode {
     SharedRoute,
     FundedRoute,
-    DirectHedge,
 }
 impl CandidatePolicy {
-    #[cfg(test)]
-    pub(crate) fn hedge_owner(&self) -> Option<&Arc<Hedges>> {
-        self.hedge.as_ref()
-    }
-    /// Only Fill's plaintext fixed-page path calls this. Direct HTTP destinations
-    /// prove independent first hops. Drain both attempts before releasing escrow.
-    /// Hedge a page request while sharing its acquisition budget and validation.
-    #[allow(clippy::too_many_arguments)] // The hedge borrows the caller's distinct policy inputs.
-    pub(crate) async fn hedge_page<'a>(
-        &'a self,
-        candidates: &Candidates,
-        (first, second, eligible): (usize, usize, bool),
-        context: &'a OriginContext,
-        operation: &PeerOperation,
-        scope: &RequestScope,
-        budget: &mut AcquisitionBudget,
-        admission: &Rc<flow_control::Quotas<crate::admission::AdmissionPolicy>>,
-        page_bytes: usize,
-        validate: impl Fn(VerifiedResponse, RequestScope) -> Operation<'a, crate::memory::PageResult>,
-    ) -> Result<(Option<crate::memory::PageResult>, HedgeEnd)> {
-        let Some(hedges) = self.hedge.as_ref().filter(|h| h.enabled()) else {
-            return Ok((None, HedgeEnd::NotStarted));
-        };
-        // The hedge primary and duplicate are the first two owners in the
-        // visit order the walk uses (`HedgeEnd::Lost` skips the primary). A
-        // pinned direct exchange carries one link, so its receiver cannot
-        // probe predecessors; racer-core keeps one cold fallback fundable.
-        let eligible = eligible
-            && [first, second].iter().all(|rank| {
-                self.peers
-                    .direct_hedge_available(&candidates.membership, &candidates.ordered[*rank])
-            });
-        if !eligible {
-            hedges.suppressed();
-            return Ok((None, HedgeEnd::NotStarted));
-        }
-        check_budget(scope, budget)?;
-        let reservation = (|| {
-            let slot = hedges.acquire(page_bytes)?;
-            let escrow = reserve_hedge_pages(admission, &context.object.cache, page_bytes, 1)?;
-            // The caller already holds its serial plaintext page. Escrow is
-            // additional accounting, not a buffer consumed by either validator.
-            // Fund BOTH contenders before spending credits or changing routing.
-            let working = reserve_hedge_pages(admission, &context.object.cache, page_bytes, 2)?;
-            drop(working);
-            Ok::<_, Error>((slot, escrow))
-        })();
-        let Ok((slot, _escrow)) = reservation else {
-            hedges.suppressed();
-            return Ok((None, HedgeEnd::NotStarted));
-        };
-        // Pinned direct exchanges consume exactly one link each. Reserve the
-        // remaining original links for serial candidates or one epoch refresh.
-        let (mut secondary_budget, mut primary_budget) =
-            racer_core::read::walk::hedge_budgets(budget)?;
-        let primary_scope = scope.child(scope.request, scope.deadline.0.min(budget.deadline()))?;
-        let secondary_scope = scope.child(scope.request, primary_scope.deadline.0)?;
-        let stale = std::cell::Cell::new(false);
-        let primary_outcome = std::cell::Cell::new(None);
-        let primary = async {
-            let response = self
-                .request_mode(
-                    &candidates.membership,
-                    &candidates.ordered[first],
-                    context,
-                    operation,
-                    FetchMode::Acquire,
-                    &primary_scope,
-                    &mut primary_budget,
-                    3,
-                    RequestMode::DirectHedge,
-                )
-                .await?;
-            if matches!(response.response(), PeerResponse::StaleMembership) {
-                stale.set(true);
-                return Err(Error::Unavailable);
-            }
-            match classify(response.response(), operation, true)? {
-                Some(outcome) => {
-                    primary_outcome.set(Some(outcome));
-                    Err(Error::Unavailable)
-                }
-                None => {
-                    let result = validate(response, primary_scope.clone()).await;
-                    if matches!(result, Err(Error::CorruptRecord | Error::MissingKey)) {
-                        primary_outcome.set(Some(ProbeOutcome::UnusableCopy));
-                    }
-                    result
-                }
-            }
-        };
-        let secondary = async {
-            if !self
-                .peers
-                .direct_hedge_available(&candidates.membership, &candidates.ordered[second])
-            {
-                hedges.suppressed();
-                return Err(Error::Overloaded);
-            }
-            // Recheck local headroom after the delay. The escrow remains held;
-            // these trial reservations do not replace actual receive/crypto quota.
-            let capacity = reserve_hedge_pages(admission, &context.object.cache, page_bytes, 1);
-            let Ok(capacity) = capacity else {
-                hedges.suppressed();
-                return Err(Error::Overloaded);
-            };
-            drop(capacity);
-            slot.started();
-            let response = self
-                .request_mode(
-                    &candidates.membership,
-                    &candidates.ordered[second],
-                    context,
-                    operation,
-                    FetchMode::CopyOnly,
-                    &secondary_scope,
-                    &mut secondary_budget,
-                    3,
-                    RequestMode::DirectHedge,
-                )
-                .await?;
-            if matches!(response.response(), PeerResponse::StaleMembership) {
-                stale.set(true);
-                return Err(Error::Unavailable);
-            }
-            match classify(response.response(), operation, false)? {
-                Some(_) => Err(Error::Unavailable),
-                None => validate(response, secondary_scope.clone()).await,
-            }
-        };
-        let result = race(
-            primary,
-            secondary,
-            &primary_scope,
-            &secondary_scope,
-            scope,
-            &slot,
-        )
-        .await;
-        budget.reunite(primary_budget)?;
-        budget.reunite(secondary_budget)?;
-        check_budget(scope, budget)?;
-        let lost = HedgeEnd::Lost {
-            stale: stale.get(),
-            primary: primary_outcome.get(),
-            error: None,
-        };
-        match result {
-            Ok(result) => Ok((Some(result), HedgeEnd::Won)),
-            Err(error) if racer_core::read::walk::hedge_fallback(peer_core_error(error)) => {
-                Ok((None, lost))
-            }
-            Err(error) => Err(error),
-        }
-    }
-    /// One admitted selection, one transfer grant. Routing chooses the primary of
-    /// the oldest demanded page; the provider can choose any demanded page for
-    /// which it is also primary. Backups are not speculatively contacted.
-    /// Subscribe to candidate copies under the caller's demand and route budget.
-    #[allow(clippy::too_many_arguments)] // Keep demand, validation, and budget inputs explicit.
-    pub(crate) async fn subscribe(
-        &self,
-        selection: &super::range_stream::Selection,
-        flights: u16,
-        membership: std::sync::Arc<crate::topology::Membership>,
-        context: &OriginContext,
-        scope: &RequestScope,
-        budget: &mut AcquisitionBudget,
-    ) -> Result<Option<VerifiedResponse>> {
-        let first = selection
-            .demand
-            .intervals()
-            .first()
-            .ok_or(Error::InvalidRequest)?
-            .start;
-        let deadline = scope.deadline.0.min(budget.deadline());
-        let scheduler = &selection.scheduler;
-        let result = self
-            .subscribe_provider(
-                &selection.version.object,
-                PageNumber(first),
-                flights,
-                |provider, requested| {
-                    scheduler.contract(
-                        selection,
-                        membership.version,
-                        provider.clone(),
-                        requested,
-                        deadline,
-                    )
-                },
-                membership.clone(),
-                context,
-                scope,
-                budget,
-            )
-            .await?;
-        Ok(match result {
-            ProviderSelection::Selected {
-                provider,
-                response,
-                flights,
-            } => {
-                scheduler.granted(selection, &provider, flights);
-                Some(*response)
-            }
-            ProviderSelection::Refused { provider } => {
-                scheduler.refused(selection, &provider);
-                None
-            }
-            ProviderSelection::Local | ProviderSelection::Skipped => None,
-        })
-    }
-
-    /// Request one selection from the provider of `first`, asking it to allow
-    /// up to `flights` selections pending at once on the caller's contract.
-    ///
-    /// `contract(provider, flights)` builds the Subscribe for the chosen
-    /// provider; `flights` is what to put in `Subscription::flights` (`None`
-    /// when `flights <= 1` or the provider is known to be single-flight). It
-    /// returns the subscription and the deadline to sign.
-    ///
-    /// Sequencing contract for concurrent selections. The provider keys one
-    /// contract by (membership, receiver node, subscription id) and allows only
-    /// one live contract per (membership, receiver node, version). Callers must:
-    ///
-    /// 1. Use one subscription id per (version, membership, provider) and run
-    ///    every concurrent selection on that contract through this method.
-    /// 2. Allocate each request's sequence and budgets atomically inside
-    ///    `contract`: the sequence strictly greater than every sequence sent
-    ///    on the contract, never reused even if the request fails, and the
-    ///    page and byte budgets debited by one page (`PAGE_BYTES + 16`) per
-    ///    allocation, never raised. The deadline never increases either.
-    /// 3. Keep at most `granted` requests outstanding on the contract, where
-    ///    `granted` starts at 1 and becomes the `flights` of the last
-    ///    `Selected` result. With more outstanding, the provider supersedes
-    ///    the oldest unselected request (a skipped selection) or refuses with
-    ///    Overloaded. Sequences may reach the provider out of order; it accepts
-    ///    a lower one once while it is within `granted` of the highest.
-    /// 4. Send the full current demand on every request. Each request selects
-    ///    only from its own demand, and the provider never selects a page the
-    ///    contract already has in flight or completed, so concurrent requests
-    ///    return distinct pages.
-    /// 5. On `Refused`, drop back to one outstanding request on that provider
-    ///    and retry with a new sequence. The provider may keep the old
-    ///    contract's budgets, so continuing the same contract is valid.
-    #[allow(clippy::too_many_arguments)] // Keep demand, validation, and budget inputs explicit.
-    pub(crate) async fn subscribe_provider(
-        &self,
-        object: &ObjectId,
-        first: PageNumber,
-        flights: u16,
-        contract: impl FnOnce(
-            &NodeId,
-            Option<u16>,
-        )
-            -> Result<(crate::peer::subscriptions::Subscription, std::time::Instant)>,
-        membership: std::sync::Arc<crate::topology::Membership>,
-        context: &OriginContext,
-        scope: &RequestScope,
-        budget: &mut AcquisitionBudget,
-    ) -> Result<ProviderSelection> {
-        let rank = self
-            .candidates_scoped(membership.clone(), object, first, scope)
-            .await?;
-        let destination = rank.ordered.first().ok_or(Error::Unavailable)?;
-        if destination == &self.node {
-            return Ok(ProviderSelection::Local);
-        }
-        let requested = self.requested_flights(destination, flights);
-        let (mut subscription, deadline) = contract(destination, requested)?;
-        subscription.flights = requested;
-        let mut selected_scope = scope.clone();
-        selected_scope.deadline.0 = deadline;
-        let operation = PeerOperation::Subscribe {
-            subscription,
-            mode: FetchMode::Acquire,
-        };
-        let skipped = || ProviderSelection::Skipped;
-        let response = match self
-            .request(
-                &membership,
-                destination,
-                context,
-                &operation,
-                FetchMode::Acquire,
-                &selected_scope,
-                budget,
-                2,
-            )
-            .await
-        {
-            Ok(response) => response,
-            Err(error @ (Error::Unavailable | Error::Io | Error::Os(_) | Error::Overloaded)) => {
-                // A provider predating the field drops the exchange without a
-                // signed response; it cannot answer in a way we can tell apart.
-                if requested.is_some() && !matches!(error, Error::Overloaded) {
-                    self.single_flight
-                        .borrow_mut()
-                        .insert(destination.clone(), self.ctx.now());
-                    return Ok(ProviderSelection::Refused {
-                        provider: destination.clone(),
-                    });
-                }
-                return Ok(skipped());
-            }
-            Err(error) => return Err(error),
-        };
-        match classify(response.response(), &operation, true)? {
-            None => {
-                let PeerResponse::Selected { grant, .. } = response.response() else {
-                    return Err(Error::CorruptRecord);
-                };
-                let actual = self
-                    .candidates_scoped(
-                        membership,
-                        &grant.page.version.object,
-                        grant.page.number,
-                        scope,
-                    )
-                    .await?;
-                if actual.ordered.first() != Some(destination) {
-                    return Err(Error::Unauthorized);
-                }
-                let flights = grant.flights.unwrap_or(1);
-                Ok(ProviderSelection::Selected {
-                    provider: destination.clone(),
-                    response: Box::new(response),
-                    flights,
-                })
-            }
-            // A relay signs `Unavailable` when the next hop drops the
-            // exchange, which is how an older provider behind a relay refuses
-            // the field. Downgrade exactly as for a direct transport failure.
-            Some(_)
-                if requested.is_some()
-                    && matches!(response.response(), PeerResponse::Unavailable) =>
-            {
-                self.single_flight
-                    .borrow_mut()
-                    .insert(destination.clone(), self.ctx.now());
-                Ok(ProviderSelection::Refused {
-                    provider: destination.clone(),
-                })
-            }
-            Some(_) => Ok(skipped()),
-        }
-    }
-
-    /// The flight count to request from `provider`, or `None` to send the
-    /// original single-flight Subscribe.
-    fn requested_flights(&self, provider: &NodeId, flights: u16) -> Option<u16> {
-        if flights <= 1
-            || self
-                .single_flight
-                .borrow_mut()
-                .contains(provider, self.ctx.now())
-        {
-            return None;
-        }
-        Some(flights.min(crate::peer::subscriptions::MAX_SUBSCRIPTION_FLIGHTS))
-    }
-
     pub fn new(
         node: NodeId,
         placement: Rc<Placement>,
@@ -692,7 +244,6 @@ impl CandidatePolicy {
         Self {
             ctx,
             drivers,
-            hedge: None,
             // Low-level construction keeps canonical order; the service reads
             // its selection from configuration (default `Spread`).
             replica_selection: ReplicaSelection::Primary,
@@ -703,50 +254,11 @@ impl CandidatePolicy {
             peers,
             credentials,
             published,
-            single_flight: RefCell::default(),
             reactor: None,
             #[cfg(test)]
             instant_stale_wait: std::cell::Cell::new(false),
-            successors: RefCell::new(Successors::new(
-                racer_core::read::hints::HINT_CAPACITY,
-                racer_core::read::hints::HINT_TTL,
-            )),
-            notices: RefCell::new(Notices::new(racer_core::read::hints::NOTICE_CAPACITY)),
-            offers: Rc::default(),
             pings: Rc::default(),
-            rank0_watch: RefCell::new(Rank0Watch::new(
-                racer_core::liveness::WATCH_CAPACITY,
-                racer_core::liveness::WATCH_TTL,
-                racer_core::liveness::HANG_AFTER,
-            )),
         }
-    }
-
-    /// Feed a walk probe's route evidence to the orphan notices' cut groups: a transport failure or
-    /// timeout toward `destination` holds offers to its site, an answer signed by it releases them.
-    /// Answers that a relay may have signed say nothing.
-    fn observe_route(
-        &self,
-        membership: &crate::topology::Membership,
-        destination: &NodeId,
-        outcome: &WalkOutcome,
-    ) {
-        let cut = match outcome {
-            WalkOutcome::Transport(_) | WalkOutcome::TimedOut => true,
-            WalkOutcome::Copy
-            | WalkOutcome::Shed
-            | WalkOutcome::Fetching
-            | WalkOutcome::Failed
-            | WalkOutcome::Probe(ProbeOutcome::CopyMiss | ProbeOutcome::VersionUnavailable) => {
-                false
-            }
-            _ => return,
-        };
-        let site = membership
-            .member(destination)
-            .map(|m| m.site.clone())
-            .unwrap_or_default();
-        self.notices.borrow_mut().observe(site, cut, self.ctx.now());
     }
 
     /// Whether this policy can wait for a destination that is behind.
@@ -790,10 +302,6 @@ impl CandidatePolicy {
 
     pub(crate) fn with_observer(mut self, observer: Observer) -> Self {
         self.observer = observer;
-        self
-    }
-    pub(crate) fn with_hedges(mut self, hedges: Arc<Hedges>) -> Self {
-        self.hedge = Some(hedges);
         self
     }
 
@@ -846,21 +354,9 @@ impl CandidatePolicy {
         racer_core::read::demote_unanswered(order, |rank| health.answering(&ordered[rank]))
     }
 
-    /// Bound each local peer exchange independently of the signed operation ceiling.
+    /// Bound each local peer exchange independently of the authenticated operation ceiling.
     pub(crate) fn with_attempt_timeout(mut self, timeout: std::time::Duration) -> Self {
         self.attempt_timeout = timeout;
-        self
-    }
-
-    /// How long rank 0 may stay silent on a page after an owner's probe of
-    /// it timed out before the owner presumes it hung (half the client
-    /// request timeout; see `racer_core::liveness`).
-    pub(crate) fn with_rank0_hang_after(self, hang_after: std::time::Duration) -> Self {
-        *self.rank0_watch.borrow_mut() = Rank0Watch::new(
-            racer_core::liveness::WATCH_CAPACITY,
-            racer_core::liveness::WATCH_TTL,
-            hang_after,
-        );
         self
     }
 
@@ -912,17 +408,6 @@ impl CandidatePolicy {
             })
         })
     }
-    /// Whether `node` owns `page` under `membership`.
-    pub(crate) fn owns(
-        &self,
-        membership: &crate::topology::Membership,
-        page: &crate::model::PageId,
-        node: &NodeId,
-    ) -> bool {
-        self.placement
-            .is_owner(membership, &page.version.object, page.number, node)
-    }
-
     /// Retention is a hint from CURRENT publication, not the read's leased route.
     /// Ownership is computed on demand and contributes no storage pin.
     pub(super) fn owns_current(&self, page: &crate::model::PageId) -> bool {
@@ -989,7 +474,7 @@ impl CandidatePolicy {
         mut validate: impl FnMut(VerifiedResponse) -> Operation<'a, T> + 'a,
     ) -> Operation<'a, CandidateResolution<T>> {
         Box::pin(async move {
-            let mut a = self.acquisition(candidates, &operation, scope, false, true);
+            let mut a = self.acquisition(candidates, &operation, scope, true);
             let mut copy = None;
             a.feed(
                 AcqInputOf::Start { local_hit: false },
@@ -999,7 +484,7 @@ impl CandidatePolicy {
             loop {
                 match a.next()?.split() {
                     Err(Terminal::Report(report)) => {
-                        self.report(&a, report, &operation, scope, budget);
+                        self.report(&a, report, &operation);
                     }
                     Err(Terminal::Done(done)) => {
                         return match done.result {
@@ -1018,8 +503,8 @@ impl CandidatePolicy {
                             a.authority.take().expect("origin authority"),
                         ));
                     }
-                    Ok(Io::Hedge { .. } | Io::Publish { .. }) => {
-                        unreachable!("a walk-only acquisition neither hedges nor publishes")
+                    Ok(Io::Publish { .. }) => {
+                        unreachable!("a walk-only acquisition never publishes")
                     }
                     Ok(io) => {
                         let input = self
@@ -1042,26 +527,24 @@ impl CandidatePolicy {
     }
 
     /// A read's acquisition over the caller's ranking `candidates`: the walk
-    /// alone (`walk_only`), or the whole fill with a hedge when `hedge`.
+    /// alone (`walk_only`), or the whole fill.
     pub(crate) fn acquisition(
         &self,
         candidates: Candidates,
         operation: &PeerOperation,
         scope: &RequestScope,
-        hedge: bool,
         walk_only: bool,
     ) -> Acquisition {
         // Without a timer, the walk skips a destination that is behind instead of waiting for it.
         let config = FillConfig {
             operation: operation_kind(operation),
-            hedge,
             walk_only,
             scope: scope.deadline.0,
             stale_wait: self.can_wait(),
         };
         Acquisition {
             membership: candidates.membership.version.0,
-            machine: PageAcquisition::new(config, candidates, self.ctx.now()),
+            machine: Machine::new(config, candidates, self.ctx.now()),
             ids: EffectIds::new(),
             out: Default::default(),
             acquire: false,
@@ -1073,7 +556,7 @@ impl CandidatePolicy {
     }
 
     /// Perform one effect the machine planned and return its answer. The
-    /// caller performs hedges, origin fetches and publications itself; a
+    /// caller performs origin fetches and publications itself; a
     /// validated copy lands in `copy`.
     #[allow(clippy::too_many_arguments)] // The interpreter borrows the read's distinct inputs.
     pub(crate) async fn perform<'a, T: 'a>(
@@ -1094,34 +577,10 @@ impl CandidatePolicy {
         match io {
             Io::Rank { id, basis, .. } => {
                 let result = self
-                    .rank_for(a, basis, context, object, page, operation, scope, budget)
+                    .rank_for(a, basis, context, object, page, scope, budget)
                     .await
                     .map_err(|error| a.core_error(error));
                 AcqInputOf::Ranked { id, result }
-            }
-            Io::Hints { id, .. } => {
-                let PeerOperation::Page { page: page_id, .. } = operation else {
-                    unreachable!("only page owners ask for hints");
-                };
-                let current = a.candidates();
-                let membership = &current.membership;
-                let hints: Vec<u32> = self
-                    .successors
-                    .borrow_mut()
-                    .probe(page_id, now())
-                    .iter()
-                    .filter_map(|node| membership.position(node).ok())
-                    .map(|p| p as u32)
-                    .collect();
-                let rank0 = match a.machine.fill().rank {
-                    Some(rank) if rank > 0 => {
-                        self.rank0_watch
-                            .borrow()
-                            .state(page_id, &current.ordered[0], now())
-                    }
-                    _ => racer_core::liveness::Rank0State::Unknown,
-                };
-                AcqInputOf::Hints { id, hints, rank0 }
             }
             Io::Refresh { id, .. } => {
                 let latest = match self.published.current() {
@@ -1218,8 +677,8 @@ impl CandidatePolicy {
                     .map_err(|error| a.core_error(error));
                 AcqInputOf::Timer { id, result }
             }
-            Io::Hedge { .. } | Io::Origin { .. } | Io::Publish { .. } => {
-                unreachable!("the caller performs hedges, origin fetches and publications")
+            Io::Origin { .. } | Io::Publish { .. } => {
+                unreachable!("the caller performs origin fetches and publications")
             }
         }
     }
@@ -1233,11 +692,9 @@ impl CandidatePolicy {
         context: &OriginContext,
         object: &ObjectId,
         page: PageNumber,
-        operation: &PeerOperation,
         scope: &RequestScope,
         budget: &AcquisitionBudget,
     ) -> Result<RankAnswer<Candidates, Arc<crate::topology::Membership>>> {
-        let page_operation = matches!(operation, PeerOperation::Page { .. });
         let candidates = match basis {
             RankBasis::Verify(candidates) => {
                 check_budget(scope, budget)?;
@@ -1315,21 +772,15 @@ impl CandidatePolicy {
             return Err(Error::IncompatibleMembership);
         }
         Ok(RankAnswer {
-            ranked: self.ranked(&candidates, object, page, page_operation),
+            ranked: self.ranked(&candidates, object, page),
             ranking: Some(candidates),
             recent: None,
         })
     }
 
     /// What the walk needs from `candidates`: the owners as member
-    /// positions, arrivals, the visit order, and the demoted members.
-    fn ranked(
-        &self,
-        candidates: &Candidates,
-        object: &ObjectId,
-        page: PageNumber,
-        page_operation: bool,
-    ) -> Ranked {
+    /// positions and a non-owner's visit order.
+    fn ranked(&self, candidates: &Candidates, object: &ObjectId, page: PageNumber) -> Ranked {
         let membership = &candidates.membership;
         let rank = candidates
             .ordered
@@ -1337,29 +788,8 @@ impl CandidatePolicy {
             .position(|node| node == &self.node);
         let mut ranked = Ranked::new(membership.version.0, &positions(candidates), rank);
         ranked.members = membership.pool_size(&object.cache);
-        // Arrival order of the page's owners in this node's membership chain.
-        for (since, node) in ranked.since.iter_mut().zip(&candidates.ordered) {
-            *since = membership.since(node);
-        }
-        match rank {
-            None => ranked.order = self.visit_order(candidates, object, page),
-            Some(_) if page_operation => {
-                // Members ranked just below the owners that were owners when they arrived (from the
-                // cached ranking only). Arrivals at generation 0 are unknown: present since this
-                // node's chain began.
-                let demoted = self.placement.demoted(membership, object, page);
-                for node in demoted.iter() {
-                    let Ok(p) = membership.position(node) else {
-                        continue;
-                    };
-                    let index = ranked.demoted.len();
-                    if ranked.demoted.try_push(p as u32).is_ok() {
-                        ranked.demoted_since[index] = membership.since(node);
-                    }
-                }
-                ranked.oldest = Some(0);
-            }
-            Some(_) => {}
+        if rank.is_none() {
+            ranked.order = self.visit_order(candidates, object, page);
         }
         ranked
     }
@@ -1413,12 +843,15 @@ impl CandidatePolicy {
         let mut answer = None;
         let reply = match response {
             Ok(response) => {
-                let signed = response.origin().node() == &destination;
+                let authenticated = response.origin().node() == &destination;
                 let kind = response.response().kind();
                 if kind.has_payload() {
                     answer = Some(response);
                 }
-                FillReply::Answer { kind, signed }
+                FillReply::Answer {
+                    kind,
+                    authenticated,
+                }
             }
             // Sent but unanswered within the attempt's own bound.
             Err(_) if exchanged.timed_out && !remaining => FillReply::TimedOut,
@@ -1433,25 +866,15 @@ impl CandidatePolicy {
         AcqInputOf::Replied { id, reply, answer }
     }
 
-    /// Apply what the machine reported: silence, rank 0 and route evidence.
-    /// Origin outcomes are recorded where the caller performs the fetch.
-    pub(crate) fn report(
-        &self,
-        a: &Acquisition,
-        report: AcqReport,
-        operation: &PeerOperation,
-        scope: &RequestScope,
-        budget: &AcquisitionBudget,
-    ) {
+    /// Apply what the machine reported: silence evidence. Origin outcomes are recorded where
+    /// the caller performs the fetch.
+    pub(crate) fn report(&self, a: &Acquisition, report: AcqReport, operation: &PeerOperation) {
         let AcqReport::Evidence {
             evidence,
             dest,
             sent,
             ..
-        } = report
-        else {
-            return;
-        };
+        } = report;
         let Some(current) = a.machine.current() else {
             return;
         };
@@ -1474,40 +897,6 @@ impl CandidatePolicy {
             }
             _ => {}
         }
-        // Any answer the destination signed, shed included, shows it alive: a page whose rank 0
-        // is the destination and was refused only for load keeps waiting on it.
-        if matches!(
-            evidence.silence,
-            Some(SilenceNote::Answered | SilenceNote::Shed)
-        ) {
-            self.rank0_watch
-                .borrow_mut()
-                .alive(destination.clone(), self.ctx.now());
-        }
-        // Update the rank 0 watch from this owner's page probe of rank 0: a timeout notes the page
-        // with the request's deadline, an answer signed by rank 0 itself forgets it.
-        if let (Some(note), Some(id)) = (evidence.rank0, page) {
-            let mut watch = self.rank0_watch.borrow_mut();
-            match note {
-                Rank0Note::TimedOut => watch.timed_out(
-                    id.clone(),
-                    destination.clone(),
-                    self.ctx.now(),
-                    budget.deadline().min(scope.deadline.0),
-                ),
-                Rank0Note::Busy => watch.busy(
-                    id.clone(),
-                    destination.clone(),
-                    self.ctx.now(),
-                    budget.deadline().min(scope.deadline.0),
-                ),
-                Rank0Note::Failed => watch.answered_failure(id, destination),
-                Rank0Note::Answered => watch.answered(id, destination),
-            }
-        }
-        if let Some(Ok(outcome)) = &evidence.outcome {
-            self.observe_route(&current.membership, destination, outcome);
-        }
     }
 
     /// Record why the read failed and return the dataplane error. `notes`
@@ -1522,7 +911,7 @@ impl CandidatePolicy {
         budget: &AcquisitionBudget,
     ) -> Error {
         let phase = a.machine.phase();
-        if phase == AcqPhase::Walk && a.machine.fill().funding {
+        if phase == AcqPhase::Walk && a.machine.funding {
             a.trail.site = CandidateSite::Funding;
         }
         if notes & (Notes::EXHAUSTED | Notes::EXHAUSTED_FUNDING) != 0
@@ -1552,7 +941,7 @@ impl CandidatePolicy {
                 error,
                 std::mem::take(&mut a.trail),
             ),
-            AcqPhase::Remaining => match (a.machine.fill().remaining_end, &a.authority) {
+            AcqPhase::Remaining => match (a.machine.remaining_end, &a.authority) {
                 (Some(RemainingEnd::None), Some(authority)) => {
                     // Record the miss diagnostic; the walk classifies it.
                     self.final_origin_miss(authority, operation, scope, budget);
@@ -1585,7 +974,7 @@ impl CandidatePolicy {
         operation: &PeerOperation,
     ) -> &'a OriginAuthority {
         let (object, page) = operation_identity(operation);
-        if a.machine.fill().funding {
+        if a.machine.funding {
             a.trail.site = CandidateSite::Funding;
         }
         let current = a.machine.current().expect("ranked");
@@ -1594,9 +983,8 @@ impl CandidatePolicy {
             membership: current.membership.clone(),
             node: self.node.clone(),
             object: object.clone(),
-            owners: current.ordered.clone(),
             page,
-            predecessor_evidence: a.machine.fill().evidence.to_vec(),
+            predecessor_evidence: a.machine.evidence.to_vec(),
             rank,
             local: false,
         })
@@ -1620,7 +1008,6 @@ impl CandidatePolicy {
             membership,
             node: self.node.clone(),
             object: object.clone(),
-            owners: vec![self.node.clone()],
             page,
             predecessor_evidence: Vec::new(),
             rank: 0,
@@ -1967,7 +1354,6 @@ impl CandidatePolicy {
                     route: match request_mode {
                         RequestMode::SharedRoute => RouteMode::SharedRoute,
                         RequestMode::FundedRoute => RouteMode::FundedRoute,
-                        RequestMode::DirectHedge => RouteMode::DirectHedge,
                     },
                     mode: if matches!(mode, FetchMode::Acquire) {
                         WalkMode::Acquire
@@ -1980,7 +1366,7 @@ impl CandidatePolicy {
             let overall = plan.overall;
             let attempt_end = plan.attempt_end;
             let attempts = plan.remote_attempts;
-            // The local exchange may time out before the signed contract. Shortening
+            // The local exchange may time out before the authenticated contract. Shortening
             // the latter per attempt would make a later update renew provider authority.
             let signed_deadline = overall;
             if trail.is_some() {
@@ -1988,12 +1374,7 @@ impl CandidatePolicy {
                 facts.share = crate::telemetry::timestamp(scope.clock(), plan.share);
                 facts.cap = crate::telemetry::timestamp(scope.clock(), attempt_end);
             }
-            // A clone shares cancellation: timing it out would cancel the caller too.
-            let mut attempt_scope = scope.child(scope.request, overall)?;
-            attempt_scope.set_candidate_idle(plan.idle)?;
-            attempt_scope.set_candidate_total(attempt_end)?;
-            attempt_scope.body_deadlines = Some((overall, plan.share));
-            attempt_scope.set_candidate_body_budget(plan.observation, plan.complete_by)?;
+            let attempt_scope = attempt_scope(scope, &plan)?;
             let mut bytes = [0; 16];
             self.ctx
                 .rng
@@ -2025,13 +1406,8 @@ impl CandidatePolicy {
             };
             let registration = scope.cancellation.subscribe()?;
             let mut exchange: Operation<'_, VerifiedResponse> =
-                if matches!(request_mode, RequestMode::DirectHedge) {
-                    self.peers
-                        .request_direct(request, membership.clone(), &attempt_scope)
-                } else {
-                    self.peers
-                        .request(request, membership.clone(), &attempt_scope)
-                };
+                self.peers
+                    .request(request, membership.clone(), &attempt_scope);
             let mut stopped = None;
             facts.site = CandidateSite::Exchange;
             exchanged.sent = true;
@@ -2050,51 +1426,8 @@ impl CandidatePolicy {
                 exchange.as_mut().poll(cx)
             })
             .await;
-            facts.raw = Some(match &response {
-                Err(error) => CandidateOutcome::Error(*error),
-                Ok(response) => match response.response() {
-                    PeerResponse::Miss => CandidateOutcome::Miss,
-                    response => match super::response_error(response) {
-                        Some(error) => CandidateOutcome::ResponseError(error),
-                        None => CandidateOutcome::Success,
-                    },
-                },
-            });
-            match &response {
-                Err(error) => self.observer.record(
-                    Failure::new(Stage::CandidateExchange, *error)
-                        .request(scope)
-                        .attempt(attempt)
-                        .detail(Detail::Budget {
-                            attempts: budget.remaining_attempts(),
-                        }),
-                ),
-                Ok(response) => {
-                    let error = match response.response() {
-                        PeerResponse::Miss => None,
-                        response => match super::response_error(response) {
-                            Some(
-                                error @ (Error::Overloaded
-                                | Error::FlightFull
-                                | Error::Unavailable
-                                | Error::VersionUnavailable
-                                | Error::IncompatibleMembership),
-                            ) => Some(error),
-                            _ => None,
-                        },
-                    };
-                    if let Some(error) = error {
-                        self.observer.record(
-                            Failure::new(Stage::CandidateResponse, error)
-                                .request(scope)
-                                .attempt(attempt)
-                                .detail(Detail::Budget {
-                                    attempts: budget.remaining_attempts(),
-                                }),
-                        );
-                    }
-                }
-            }
+            facts.raw = Some(raw_outcome(&response));
+            self.observe_exchange(&response, scope, attempt, budget);
             // A verified `StaleMembership` comes from a node that could not resolve this request's
             // membership, so the remote credits it carried were never used: return them.
             if let Ok(response) = &response
@@ -2133,135 +1466,37 @@ impl CandidatePolicy {
         result
     }
 
-    /// This node fetched `page` from origin at `rank` among `owners`: when that is after rank 0,
-    /// remember to offer rank 0 the copy later (`racer_core::read::hints`). Returns whether a
-    /// notice was noted.
-    pub(crate) fn note_orphan(
+    /// Record a failed exchange, or a response that refused the request for load or membership.
+    fn observe_exchange(
         &self,
-        page: &crate::model::PageId,
-        owners: &[NodeId],
-        rank: usize,
-        evidence: &[ProbeOutcome],
-    ) -> bool {
-        use racer_core::read::hints::{notice_indexes, should_notice};
-        if !should_notice(Some(rank)) || owners.get(rank) != Some(&self.node) {
-            return false;
-        }
-        let now = self.ctx.now();
-        let mut noted = false;
-        // Rank 0 and, for a holder at rank 2, rank 1 unless it answered this owner's walk.
-        for index in notice_indexes(Some(rank), evidence) {
-            let Some(target) = owners.get(usize::from(index)) else {
-                continue;
-            };
-            if target == &self.node {
-                continue;
-            }
-            self.notices
-                .borrow_mut()
-                .note((page.clone(), index), target.clone(), now);
-            noted = true;
-        }
-        noted
-    }
-
-    /// This node's own origin request for `page`, made with authority at `rank` among `owners`,
-    /// failed with `error`: above rank 0, leave retries after rank 0's own failures to rank 0 for a
-    /// while (`racer_core::liveness`). Terminal origin answers (a missing version, rejected or
-    /// forbidden credentials) are not failures of origin and are ignored.
-    pub(crate) fn note_origin_failure(
-        &self,
-        page: &crate::model::PageId,
-        owners: &[NodeId],
-        rank: usize,
-        error: &Error,
+        response: &Result<VerifiedResponse>,
+        scope: &RequestScope,
+        attempt: AttemptId,
+        budget: &AcquisitionBudget,
     ) {
-        if rank == 0
-            || owners.get(rank) != Some(&self.node)
-            || matches!(
-                error,
-                Error::VersionUnavailable
-                    | Error::OriginRejected
-                    | Error::OriginForbidden
-                    | Error::NotFound
-            )
-        {
-            return;
-        }
-        let Some(rank0) = owners.first() else {
-            return;
-        };
-        self.rank0_watch
-            .borrow_mut()
-            .failed(page.clone(), rank0.clone(), self.ctx.now());
-    }
-
-    /// Send due copy offers, at most [`MAX_OFFERS_IN_FLIGHT`] at a time, each on its own detached
-    /// driver task and fixed route grant (never a reader's budget). `holds` reports whether this
-    /// node still holds a page; a page it lost is dropped. Best effort: an offer that is not
-    /// answered `Miss` by its destination is tried again on the notice's schedule or expires, and
-    /// never reaches a reader. Call once per worker service turn.
-    pub(crate) fn poll_offers(
-        self: &Rc<Self>,
-        now: std::time::Instant,
-        holds: impl Fn(&crate::model::PageId) -> bool,
-        metrics: &Metrics,
-    ) {
-        let membership = self
-            .published
-            .current()
-            .ok()
-            .flatten()
-            .map(|published| published.membership.clone());
-        // Offers are held per target site while a cut lasts; members without a site, or unknown,
-        // share one group.
-        let site = move |node: &NodeId| -> String {
-            membership
-                .as_ref()
-                .and_then(|m| m.member(node).ok())
-                .map(|m| m.site.clone())
-                .unwrap_or_default()
-        };
-        while self.offers.get() < MAX_OFFERS_IN_FLIGHT {
-            let Some(due) = self.notices.borrow_mut().pop_open(now, &site) else {
-                return;
-            };
-            let group = site(&due.target);
-            if !holds(&due.key.0) {
-                self.notices.borrow_mut().release(&group);
-                continue;
-            }
-            let Ok(permit) = self.drivers.reserve() else {
-                // No driver slot this turn: count it as a failed offer
-                // (local, so not a cut).
-                let _ = self
-                    .notices
-                    .borrow_mut()
-                    .offer_result(due, OfferEnd::Refused, group, now);
-                return;
-            };
-            let flight = OfferFlight::new(self.offers.clone());
-            let policy = self.clone();
-            let metrics = metrics.clone();
-            permit.submit_detached(Box::pin(async move {
-                let _flight = flight;
-                metrics.record(Event::OrphanOfferSent, 1);
-                let end = policy.offer(&due).await.unwrap_or(OfferEnd::Cut);
-                let now = policy.ctx.now();
-                match end {
-                    OfferEnd::Dropped => {}
-                    OfferEnd::Delivered => metrics.record(Event::OrphanOfferDelivered, 1),
-                    OfferEnd::Refused | OfferEnd::Cut => {
-                        metrics.record(Event::OrphanOfferFailed, 1);
-                    }
+        let (stage, error) = match response {
+            Err(error) => (Stage::CandidateExchange, *error),
+            Ok(response) => match super::response_error(response.response()) {
+                Some(
+                    error @ (Error::Overloaded
+                    | Error::FlightFull
+                    | Error::Unavailable
+                    | Error::VersionUnavailable
+                    | Error::IncompatibleMembership),
+                ) if !matches!(response.response(), PeerResponse::Miss) => {
+                    (Stage::CandidateResponse, error)
                 }
-                let _ = policy
-                    .notices
-                    .borrow_mut()
-                    .offer_result(due, end, group, now);
-                Ok::<(), Error>(())
-            }));
-        }
+                _ => return,
+            },
+        };
+        self.observer.record(
+            Failure::new(stage, error)
+                .request(scope)
+                .attempt(attempt)
+                .detail(Detail::Budget {
+                    attempts: budget.remaining_attempts(),
+                }),
+        );
     }
 
     /// This worker's link health (tests set its silence timing).
@@ -2285,7 +1520,7 @@ impl CandidatePolicy {
                 // the next timeout asks again.
                 return;
             };
-            let flight = OfferFlight::new(self.pings.clone());
+            let flight = PingFlight::new(self.pings.clone());
             let policy = self.clone();
             let metrics = metrics.clone();
             let health = health.clone();
@@ -2348,69 +1583,6 @@ impl CandidatePolicy {
         })
     }
 
-    /// Send one copy offer for `due` to the page's current rank 0, and
-    /// classify how it ended. Errors before sending are cut evidence too
-    /// (membership or route lookup).
-    async fn offer(
-        &self,
-        due: &racer_core::read::hints::Due<(crate::model::PageId, u8), NodeId>,
-    ) -> Result<OfferEnd> {
-        use racer_core::read::hints::notice_target;
-        let (page, index) = (&due.key.0, due.key.1);
-        let ctx = self.ctx.clone();
-        let deadline = ctx.now() + self.attempt_timeout;
-        let mut id = [0; 16];
-        ctx.rng.fill(&mut id).map_err(|_| Error::Unavailable)?;
-        let scope = RequestScope::with_clock(crate::model::RequestId(id), deadline, ctx.clock)?;
-        let membership = self
-            .published
-            .current()?
-            .ok_or(Error::Unavailable)?
-            .membership
-            .clone();
-        let mut owners = self
-            .candidates_scoped(
-                membership.clone(),
-                &page.version.object,
-                page.number,
-                &scope,
-            )
-            .await?
-            .ordered;
-        owners.truncate(3);
-        let Some(target) = notice_target(&self.node, &owners, true, index) else {
-            return Ok(OfferEnd::Dropped);
-        };
-        let context = OriginContext {
-            object: page.version.object.clone(),
-            metadata: None,
-            authorization: None,
-        };
-        let operation = PeerOperation::Page {
-            page: page.clone(),
-            mode: FetchMode::Offer,
-        };
-        // A fresh grant: one local exchange and no remote attempts.
-        let mut budget = AcquisitionBudget::new(deadline, 1);
-        let response = self
-            .request_mode(
-                &membership,
-                &target,
-                &context,
-                &operation,
-                FetchMode::Offer,
-                &scope,
-                &mut budget,
-                1,
-                RequestMode::FundedRoute,
-            )
-            .await;
-        Ok(OfferEnd::of(response.ok().and_then(|response| {
-            (response.origin().node() == &target)
-                .then(|| matches!(response.response(), PeerResponse::Miss))
-        })))
-    }
-
     pub fn origin_miss_error(&self, authority: &OriginAuthority) -> Error {
         racer_core::read::origin_miss_error(&authority.predecessor_evidence).into()
     }
@@ -2446,7 +1618,6 @@ impl CandidatePolicy {
         let kind = match operation {
             PeerOperation::Page { .. } => CandidateOperation::Page,
             PeerOperation::Metadata { .. } => CandidateOperation::Metadata,
-            PeerOperation::Subscribe { .. } => CandidateOperation::Subscribe,
             PeerOperation::Prefetch { .. } => CandidateOperation::Page,
         };
         self.observer.candidate_final(CandidateFinal {
@@ -2574,19 +1745,9 @@ impl OriginAuthority {
         self
     }
     /// The canonical rank this authority was granted at.
+    #[cfg(test)]
     pub(crate) fn rank(&self) -> usize {
         self.rank
-    }
-
-    /// The page's ranked owners `rank` indexes: those of the membership the
-    /// walk ended under, which may be newer than the caller's.
-    pub(crate) fn owners(&self) -> &[NodeId] {
-        &self.owners
-    }
-
-    /// The predecessors' answers this authority rests on, in rank order.
-    pub(crate) fn predecessor_evidence(&self) -> &[ProbeOutcome] {
-        &self.predecessor_evidence
     }
 
     pub fn validate(&self, object: &ObjectId, page: PageNumber) -> Result<()> {
@@ -2608,16 +1769,6 @@ impl OriginAuthority {
 
 fn operation_identity(operation: &PeerOperation) -> (&ObjectId, PageNumber) {
     match operation {
-        PeerOperation::Subscribe { subscription, .. } => (
-            &subscription.version.object,
-            PageNumber(
-                subscription
-                    .demand
-                    .intervals()
-                    .first()
-                    .map_or(0, |i| i.start),
-            ),
-        ),
         PeerOperation::Page { page, .. } => (&page.version.object, page.number),
         PeerOperation::Metadata { object, .. } => (object, PageNumber(0)),
         PeerOperation::Prefetch { version, action } => (
@@ -2628,10 +1779,6 @@ fn operation_identity(operation: &PeerOperation) -> (&ObjectId, PageNumber) {
 }
 fn copy_operation(operation: &PeerOperation, mode: FetchMode) -> PeerOperation {
     match operation {
-        PeerOperation::Subscribe { subscription, .. } => PeerOperation::Subscribe {
-            subscription: subscription.clone(),
-            mode,
-        },
         PeerOperation::Page { page, .. } => PeerOperation::Page {
             page: page.clone(),
             mode,
@@ -2654,7 +1801,6 @@ fn copy_operation(operation: &PeerOperation, mode: FetchMode) -> PeerOperation {
 pub(crate) fn operation_kind(operation: &PeerOperation) -> racer_core::read::OperationKind {
     use racer_core::read::OperationKind;
     match operation {
-        PeerOperation::Subscribe { .. } => OperationKind::Subscribe,
         PeerOperation::Page { .. } => OperationKind::Page,
         PeerOperation::Metadata { selector, .. } => OperationKind::Metadata {
             fresh: matches!(selector, MetadataSelector::Fresh),
@@ -2681,23 +1827,6 @@ fn classify(
 fn validate_payload(response: &PeerResponse, operation: &PeerOperation) -> Result<()> {
     match (response, operation) {
         (
-            PeerResponse::Selected {
-                metadata,
-                ciphertext,
-                grant,
-            },
-            PeerOperation::Subscribe { subscription, .. },
-        ) if grant.page.version == subscription.version
-            && subscription.demand.contains(grant.page.number.0)
-            && ciphertext.envelope().page == grant.page
-            && metadata.version == subscription.version =>
-        {
-            metadata
-                .immutable()
-                .validate_page(ciphertext.envelope())
-                .map_err(Error::from)
-        }
-        (
             PeerResponse::Page {
                 metadata,
                 ciphertext,
@@ -2722,164 +1851,6 @@ fn validate_payload(response: &PeerResponse, operation: &PeerOperation) -> Resul
         }
         _ => Err(Error::CorruptRecord),
     }
-}
-
-// Node-shared speculative page hedging, on by default with one slot (`RACER_PAGE_HEDGE_SLOTS=0`
-// disables it; `RACER_PAGE_HEDGE_DELAY_MS` defaults to 100, `RACER_PAGE_HEDGE_BYTES` to one
-// duplicate plaintext+ciphertext pair). Only non-owner plaintext page reads with two direct healthy owners
-// race, over pinned first hops. Credits are partitioned, never replenished; duplicate escrow is held
-// on top of buffer quota, and admission preflights both contender buffers before spending credits,
-// so low quotas fall back to the serial walk. The serial continuation skips the consumed primary.
-// A winner waits for the loser's exchange and crypto fence before returning.
-
-/// Duplicate bytes for the largest page size. This is the upper bound a
-/// single hedge can charge, so it sizes the default and the validation
-/// floor of `RACER_PAGE_HEDGE_BYTES`; each hedge charges
-/// `duplicate_bytes` at the published page size.
-pub const DUPLICATE_BYTES: usize =
-    racer_core::read::duplicate_bytes(crate::model::PAGE_BYTES as usize);
-#[derive(Clone, Copy)]
-pub struct HedgeConfig {
-    pub delay: Duration,
-    pub slots: usize,
-    pub bytes: usize,
-}
-impl Default for HedgeConfig {
-    fn default() -> Self {
-        Self {
-            delay: Duration::from_millis(100),
-            slots: 1,
-            bytes: DUPLICATE_BYTES,
-        }
-    }
-}
-impl HedgeConfig {
-    pub fn validate(self) -> Result<()> {
-        if self.slots > 32
-            || self.delay.is_zero()
-            || self.delay > Duration::from_secs(30)
-            || self.bytes > DUPLICATE_BYTES * 32
-            || (self.slots > 0 && self.bytes < DUPLICATE_BYTES)
-        {
-            return Err(Error::InvalidConfiguration);
-        }
-        Ok(())
-    }
-}
-pub(crate) struct Hedges {
-    config: HedgeConfig,
-    capacity: Arc<flow_control::Hedges>,
-    metrics: Metrics,
-    clock: racer_io::Clock,
-}
-pub(crate) struct Permit {
-    owner: Arc<Hedges>,
-    capacity: flow_control::HedgePermit,
-    bytes: usize,
-}
-impl Hedges {
-    pub(crate) fn for_worker(&self, metrics: Metrics) -> Arc<Self> {
-        Arc::new(Self {
-            config: self.config,
-            capacity: self.capacity.clone(),
-            metrics,
-            clock: self.clock.clone(),
-        })
-    }
-    pub(crate) fn new(
-        config: HedgeConfig,
-        metrics: Metrics,
-        clock: racer_io::Clock,
-    ) -> Result<Arc<Self>> {
-        config.validate()?;
-        Ok(Arc::new(Self {
-            config,
-            metrics,
-            clock,
-            capacity: flow_control::Hedges::new(config.slots, config.bytes),
-        }))
-    }
-    pub(crate) fn enabled(&self) -> bool {
-        self.config.slots > 0
-    }
-    pub(crate) fn suppressed(&self) {
-        self.metrics.record(Event::PageHedgeSuppressed, 1);
-    }
-    /// Acquires a slot and one duplicate's bytes at `page_bytes`, the
-    /// published page size.
-    pub(crate) fn acquire(self: &Arc<Self>, page_bytes: usize) -> Result<Permit> {
-        let bytes = racer_core::read::duplicate_bytes(page_bytes);
-        let capacity = self
-            .capacity
-            .acquire(bytes, self.clock.now() + self.config.delay)?;
-        Ok(Permit {
-            owner: self.clone(),
-            capacity,
-            bytes,
-        })
-    }
-    pub(crate) fn poll(&self) {
-        self.capacity.poll(self.clock.now());
-    }
-}
-impl Permit {
-    pub(crate) fn delay(&self, cx: &mut Context<'_>) -> Poll<()> {
-        self.capacity.delay(self.owner.clock.now(), cx)
-    }
-    pub(crate) fn started(&self) {
-        self.owner.metrics.record(Event::PageHedgeStarted, 1);
-        self.owner
-            .metrics
-            .record(Event::PageHedgeDuplicateBytes, self.bytes as u64);
-    }
-    pub(crate) fn won(&self) {
-        self.owner.metrics.record(Event::PageHedgeWon, 1);
-    }
-}
-impl crate::drivers::HedgeScope for RequestScope {
-    fn cancel(&self) {
-        let _ = RequestScope::cancel(self);
-    }
-}
-impl crate::drivers::HedgePolicy<Error> for &Permit {
-    fn delay(&mut self, cx: &mut Context<'_>) -> Poll<()> {
-        Permit::delay(self, cx)
-    }
-    fn recoverable(&self, error: Error) -> bool {
-        recoverable(error)
-    }
-    fn failure(&mut self) -> Error {
-        Error::Unavailable
-    }
-    fn won(&mut self, contender: crate::drivers::Contender) {
-        if contender == crate::drivers::Contender::Secondary {
-            Permit::won(self);
-        }
-    }
-}
-
-/// Validation is inside each future. Cancellation is requested, never mistaken
-/// for completion: even a validated winner waits for the losing exchange fence.
-pub(crate) async fn race(
-    primary: impl std::future::Future<Output = Result<crate::memory::PageResult>>,
-    secondary: impl std::future::Future<Output = Result<crate::memory::PageResult>>,
-    primary_scope: &crate::runtime::RequestScope,
-    secondary_scope: &crate::runtime::RequestScope,
-    parent: &crate::runtime::RequestScope,
-    permit: &Permit,
-) -> Result<crate::memory::PageResult> {
-    crate::drivers::race(
-        primary,
-        secondary,
-        primary_scope,
-        secondary_scope,
-        parent,
-        permit,
-    )
-    .await
-}
-fn recoverable(error: Error) -> bool {
-    racer_core::read::Error::try_from(error).is_ok_and(racer_core::read::recoverable)
 }
 
 /// How far one peer exchange got.
@@ -2914,26 +1885,12 @@ pub(super) mod tests {
     use crate::model::ObjectVersion;
     use crate::model::StrongEtag;
     use racer_wire::control::CacheId;
+    use std::cell::RefCell;
     #[test]
     fn candidate_failure_routes_spend_initial_allowance() {
         let env = racer_io::Env::host();
         struct Routes(RefCell<Vec<u32>>);
         impl Routes {
-            fn direct_hedge_available(
-                &self,
-                _: &std::sync::Arc<crate::topology::Membership>,
-                _: &NodeId,
-            ) -> bool {
-                false
-            }
-            fn request_direct<'a>(
-                &'a self,
-                _: PeerRequest,
-                _: std::sync::Arc<crate::topology::Membership>,
-                _: &'a RequestScope,
-            ) -> Operation<'a, VerifiedResponse> {
-                panic!("route-budget fixture does not admit direct hedges")
-            }
             fn request<'a>(
                 &'a self,
                 request: PeerRequest,
@@ -2949,13 +1906,7 @@ pub(super) mod tests {
         let policy = CandidatePolicy::new(
             NodeId("outside".into()),
             placement,
-            Requester::scripted(
-                env.ctx.clock.clone(),
-                peers.clone(),
-                Routes::direct_hedge_available,
-                Routes::request,
-                Routes::request_direct,
-            ),
+            Requester::scripted(env.ctx.clock.clone(), peers.clone(), Routes::request),
             credentials,
             Arc::new(crate::control::cell::PublicationCell::new(
                 crate::control::Snapshot::retention(2),
@@ -2994,21 +1945,6 @@ pub(super) mod tests {
         error: Error,
     }
     impl ProbePeer {
-        fn direct_hedge_available(
-            &self,
-            _: &std::sync::Arc<crate::topology::Membership>,
-            _: &NodeId,
-        ) -> bool {
-            false
-        }
-        fn request_direct<'a>(
-            &'a self,
-            _: PeerRequest,
-            _: std::sync::Arc<crate::topology::Membership>,
-            _: &'a RequestScope,
-        ) -> Operation<'a, VerifiedResponse> {
-            panic!("probe fixture does not admit direct hedges")
-        }
         fn request<'a>(
             &'a self,
             request: PeerRequest,
@@ -3302,13 +2238,7 @@ pub(super) mod tests {
                 let policy = CandidatePolicy::new(
                     local.clone(),
                     Rc::new(Placement::new(8)),
-                    Requester::scripted(
-                        env.ctx.clock.clone(),
-                        peers.clone(),
-                        FundedPeer::direct_hedge_available,
-                        FundedPeer::request,
-                        FundedPeer::request_direct,
-                    ),
+                    Requester::scripted(env.ctx.clock.clone(), peers.clone(), FundedPeer::request),
                     probe.credentials.clone(),
                     probe.published.clone(),
                     racer_io::WorkerCtx::host(),
@@ -3379,21 +2309,6 @@ pub(super) mod tests {
         calls: RefCell<Vec<(NodeId, bool, u32)>>,
     }
     impl FundedPeer {
-        fn direct_hedge_available(
-            &self,
-            _: &std::sync::Arc<crate::topology::Membership>,
-            _: &NodeId,
-        ) -> bool {
-            false
-        }
-        fn request_direct<'a>(
-            &'a self,
-            _: PeerRequest,
-            _: std::sync::Arc<crate::topology::Membership>,
-            _: &'a RequestScope,
-        ) -> Operation<'a, VerifiedResponse> {
-            panic!("funding fixture does not admit direct hedges")
-        }
         fn request<'a>(
             &'a self,
             request: PeerRequest,
@@ -3435,13 +2350,7 @@ pub(super) mod tests {
         let policy = CandidatePolicy::new(
             ordered[2].clone(),
             placement,
-            Requester::scripted(
-                env.ctx.clock.clone(),
-                peer.clone(),
-                ProbePeer::direct_hedge_available,
-                ProbePeer::request,
-                ProbePeer::request_direct,
-            ),
+            Requester::scripted(env.ctx.clock.clone(), peer.clone(), ProbePeer::request),
             credentials,
             Arc::new(crate::control::cell::PublicationCell::new(
                 crate::control::Snapshot::retention(2),
@@ -3491,13 +2400,7 @@ pub(super) mod tests {
         let policy = CandidatePolicy::new(
             ordered[1].clone(),
             placement.clone(),
-            Requester::scripted(
-                env.ctx.clock.clone(),
-                peer.clone(),
-                ProbePeer::direct_hedge_available,
-                ProbePeer::request,
-                ProbePeer::request_direct,
-            ),
+            Requester::scripted(env.ctx.clock.clone(), peer.clone(), ProbePeer::request),
             credentials.clone(),
             Arc::new(crate::control::cell::PublicationCell::new(
                 crate::control::Snapshot::retention(2),
@@ -3535,13 +2438,7 @@ pub(super) mod tests {
         let policy = CandidatePolicy::new(
             NodeId("outside".into()),
             placement,
-            Requester::scripted(
-                env.ctx.clock.clone(),
-                peer.clone(),
-                ProbePeer::direct_hedge_available,
-                ProbePeer::request,
-                ProbePeer::request_direct,
-            ),
+            Requester::scripted(env.ctx.clock.clone(), peer.clone(), ProbePeer::request),
             credentials,
             Arc::new(crate::control::cell::PublicationCell::new(
                 crate::control::Snapshot::retention(2),
@@ -3589,13 +2486,7 @@ pub(super) mod tests {
             let policy = CandidatePolicy::new(
                 NodeId("outside".into()),
                 placement,
-                Requester::scripted(
-                    env.ctx.clock.clone(),
-                    peer.clone(),
-                    ProbePeer::direct_hedge_available,
-                    ProbePeer::request,
-                    ProbePeer::request_direct,
-                ),
+                Requester::scripted(env.ctx.clock.clone(), peer.clone(), ProbePeer::request),
                 credentials,
                 Arc::new(crate::control::cell::PublicationCell::new(
                     crate::control::Snapshot::retention(2),
@@ -3631,13 +2522,7 @@ pub(super) mod tests {
         let policy = CandidatePolicy::new(
             NodeId("outside".into()),
             placement,
-            Requester::scripted(
-                env.ctx.clock.clone(),
-                peer.clone(),
-                ProbePeer::direct_hedge_available,
-                ProbePeer::request,
-                ProbePeer::request_direct,
-            ),
+            Requester::scripted(env.ctx.clock.clone(), peer.clone(), ProbePeer::request),
             credentials,
             Arc::new(crate::control::cell::PublicationCell::new(
                 crate::control::Snapshot::retention(2),
@@ -3674,13 +2559,7 @@ pub(super) mod tests {
         let policy = CandidatePolicy::new(
             NodeId("outside".into()),
             placement,
-            Requester::scripted(
-                env.ctx.clock.clone(),
-                peer.clone(),
-                ProbePeer::direct_hedge_available,
-                ProbePeer::request,
-                ProbePeer::request_direct,
-            ),
+            Requester::scripted(env.ctx.clock.clone(), peer.clone(), ProbePeer::request),
             credentials,
             Arc::new(crate::control::cell::PublicationCell::new(
                 crate::control::Snapshot::retention(2),
@@ -3801,21 +2680,6 @@ pub(super) mod tests {
         error: Error,
     }
     impl RecordedPeer {
-        fn direct_hedge_available(
-            &self,
-            _: &std::sync::Arc<crate::topology::Membership>,
-            _: &NodeId,
-        ) -> bool {
-            false
-        }
-        fn request_direct<'a>(
-            &'a self,
-            _: PeerRequest,
-            _: std::sync::Arc<crate::topology::Membership>,
-            _: &'a RequestScope,
-        ) -> Operation<'a, VerifiedResponse> {
-            panic!("candidate-recording fixture does not admit direct hedges")
-        }
         fn request<'a>(
             &'a self,
             request: PeerRequest,
@@ -3824,9 +2688,7 @@ pub(super) mod tests {
         ) -> Operation<'a, VerifiedResponse> {
             Box::pin(async move {
                 let copy = match request.operation {
-                    PeerOperation::Subscribe { mode, .. }
-                    | PeerOperation::Page { mode, .. }
-                    | PeerOperation::Metadata { mode, .. } => {
+                    PeerOperation::Page { mode, .. } | PeerOperation::Metadata { mode, .. } => {
                         matches!(mode, FetchMode::CopyOnly)
                     }
                     PeerOperation::Prefetch { .. } => false,
@@ -3875,13 +2737,7 @@ pub(super) mod tests {
         CandidatePolicy::new(
             node,
             Rc::new(Placement::new(8)),
-            Requester::scripted(
-                env.ctx.clock.clone(),
-                peers,
-                RecordedPeer::direct_hedge_available,
-                RecordedPeer::request,
-                RecordedPeer::request_direct,
-            ),
+            Requester::scripted(env.ctx.clock.clone(), peers, RecordedPeer::request),
             Rc::new(CredentialCrypto::new(
                 keys,
                 admission,
@@ -4162,7 +3018,6 @@ pub(super) mod tests {
             membership,
             node: ranked.ordered[1].clone(),
             object: object(),
-            owners: ranked.ordered.clone(),
             page: PageNumber(0),
             predecessor_evidence: vec![ProbeOutcome::Unreachable],
             rank: 1,
@@ -4174,458 +3029,5 @@ pub(super) mod tests {
             policy.origin_miss_error(&authority),
             Error::VersionUnavailable
         );
-    }
-
-    mod hedging {
-        use super::*;
-        const MAX_PAGE: usize = crate::model::PAGE_BYTES as usize;
-
-        #[test]
-        fn small_pages_charge_duplicates_at_the_published_page_size() {
-            let page = 64 * 1024;
-            let duplicate = racer_core::read::duplicate_bytes(page);
-            let metrics = Metrics::default();
-            // A budget of one max-size duplicate funds many small-page hedges.
-            let owner = Hedges::new(
-                HedgeConfig {
-                    slots: 4,
-                    bytes: DUPLICATE_BYTES,
-                    delay: Duration::from_millis(1),
-                },
-                metrics.clone(),
-                racer_io::Clock::host(),
-            )
-            .unwrap();
-            let permits: Vec<_> = (0..4).map(|_| owner.acquire(page).unwrap()).collect();
-            permits[0].started();
-            assert_eq!(
-                metrics.writer_count(Event::PageHedgeDuplicateBytes),
-                duplicate as u64
-            );
-            drop(permits);
-            // At the largest page, the same budget funds only one duplicate.
-            let first = owner.acquire(MAX_PAGE).unwrap();
-            assert!(matches!(owner.acquire(MAX_PAGE), Err(Error::Overloaded)));
-            drop(first);
-        }
-
-        #[test]
-        fn small_pages_reserve_hedge_buffers_at_the_published_page_size() {
-            use crate::admission::ResourceClass;
-            let page = 64 * 1024;
-            let mut limits = crate::test_support::cluster::config(false).limits;
-            limits.plaintext_bytes = std::num::NonZeroUsize::new(4 * page).unwrap();
-            limits.ciphertext_bytes = std::num::NonZeroUsize::new(4 * (page + 16)).unwrap();
-            let admission =
-                flow_control::Quotas::new(crate::admission::AdmissionPolicy::new(limits));
-            let cache = racer_wire::control::CacheId(crate::test_support::security::CACHE.into());
-            let (plaintext, ciphertext) = reserve_hedge_pages(&admission, &cache, page, 2).unwrap();
-            assert_eq!(admission.used(ResourceClass::Plaintext), 2 * page);
-            assert_eq!(admission.used(ResourceClass::Ciphertext), 2 * (page + 16));
-            drop((plaintext, ciphertext));
-            assert!(reserve_hedge_pages(&admission, &cache, MAX_PAGE, 1).is_err());
-        }
-        #[test]
-        fn worker_handles_share_capacity_but_not_counter_shards() {
-            let metrics = Metrics::for_workers(2).unwrap();
-            let first = Hedges::new(
-                HedgeConfig {
-                    slots: 1,
-                    bytes: DUPLICATE_BYTES,
-                    delay: Duration::from_millis(1),
-                },
-                metrics[0].clone(),
-                racer_io::Clock::host(),
-            )
-            .unwrap();
-            let second = first.for_worker(metrics[1].clone());
-            let permit = second.acquire(MAX_PAGE).unwrap();
-            assert!(matches!(first.acquire(MAX_PAGE), Err(Error::Overloaded)));
-            first.suppressed();
-            permit.started();
-            permit.won();
-            for event in [
-                Event::PageHedgeStarted,
-                Event::PageHedgeWon,
-                Event::PageHedgeDuplicateBytes,
-            ] {
-                assert_eq!(metrics[0].writer_count(event), 0);
-                assert!(metrics[1].writer_count(event) > 0);
-            }
-            assert_eq!(metrics[0].writer_count(Event::PageHedgeSuppressed), 1);
-            assert_eq!(metrics[1].writer_count(Event::PageHedgeSuppressed), 0);
-            drop(permit);
-            assert!(first.acquire(MAX_PAGE).is_ok());
-        }
-        use crate::model::RequestId;
-        use crate::read::tests::page;
-        use crate::runtime::RequestScope;
-        use std::cell::Cell;
-        use std::future::Future;
-        use std::rc::Rc;
-        fn scope(env: &racer_io::Env) -> RequestScope {
-            RequestScope::on(
-                &env.ctx.clock,
-                RequestId([1; 16]),
-                env.ctx.now() + Duration::from_secs(10),
-            )
-            .unwrap()
-        }
-        fn controller(env: &racer_io::Env, slots: usize, bytes: usize) -> Arc<Hedges> {
-            Hedges::new(
-                HedgeConfig {
-                    slots,
-                    bytes,
-                    delay: Duration::from_millis(10),
-                },
-                Metrics::default(),
-                env.ctx.clock.clone(),
-            )
-            .unwrap()
-        }
-        #[test]
-        fn malformed_speculative_http_and_wire_heads_do_not_veto_valid_primary() {
-            for kind in ["invalid", "large", "wire"] {
-                for same_poll in [false, true] {
-                    let clock = racer_io::SimClock::new(933);
-                    let env = racer_io::Env::new(racer_io::Driver::Uring, clock.ctx(0));
-                    let owner = controller(&env, 1, DUPLICATE_BYTES);
-                    let permit = owner.acquire(MAX_PAGE).unwrap();
-                    let a = scope(&env);
-                    let b = scope(&env);
-                    let parent = scope(&env);
-                    let ready = Cell::new(false);
-                    let malformed_ready = Cell::new(false);
-                    let primary = std::future::poll_fn(|_| {
-                        if ready.get() {
-                            Poll::Ready(Ok(page(42)))
-                        } else {
-                            Poll::Pending
-                        }
-                    });
-                    let secondary = async {
-                        std::future::poll_fn(|_| {
-                            if malformed_ready.get() {
-                                Poll::Ready(())
-                            } else {
-                                Poll::Pending
-                            }
-                        })
-                        .await;
-                        let codec = crate::http::Codec::new(if kind == "large" { 8 } else { 4096 });
-                        let bytes: &[u8] = if kind == "invalid" {
-                            b"not-http\r\n\r\n"
-                        } else {
-                            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
-                        };
-                        let parsed = codec.decode_head(bytes);
-                        let error = match parsed {
-                            Err(e) => Error::from(e),
-                            Ok(Some((head, _))) => crate::peer::protocol::decode_envelope(
-                                head,
-                                true,
-                                &peer_wire::test_util::AnyChain,
-                            )
-                            .err()
-                            .expect("missing signed wire envelope"),
-                            _ => panic!("complete malformed frame"),
-                        };
-                        assert!(matches!(
-                            error,
-                            Error::InvalidRequest | Error::HeaderTooLarge
-                        ));
-                        Err(error)
-                    };
-                    let mut work = Box::pin(race(primary, secondary, &a, &b, &parent, &permit));
-                    let mut cx = Context::from_waker(futures::task::noop_waker_ref());
-                    assert!(work.as_mut().poll(&mut cx).is_pending());
-                    clock.advance(Duration::from_millis(10));
-                    // Start both contenders and park them before the readiness turn.
-                    assert!(work.as_mut().poll(&mut cx).is_pending());
-                    malformed_ready.set(true);
-                    if same_poll {
-                        ready.set(true);
-                    }
-                    let result = work.as_mut().poll(&mut cx);
-                    if same_poll {
-                        assert!(
-                            matches!(result, Poll::Ready(Ok(page)) if page.plaintext.bytes() == [42])
-                        );
-                    } else {
-                        assert!(result.is_pending());
-                        assert!(!a.cancellation.is_canceled());
-                        ready.set(true);
-                        assert!(
-                            matches!(work.as_mut().poll(&mut cx), Poll::Ready(Ok(page)) if page.plaintext.bytes() == [42])
-                        );
-                    }
-                }
-            }
-        }
-        #[test]
-        fn fast_primary_never_launches_secondary_or_records_duplicate_bytes() {
-            let env = racer_io::Env::host();
-            let owner = controller(&env, 1, DUPLICATE_BYTES);
-            let permit = owner.acquire(MAX_PAGE).unwrap();
-            let a = scope(&env);
-            let b = scope(&env);
-            let parent = scope(&env);
-            let result = futures::executor::block_on(race(
-                async { Ok(page(1)) },
-                async {
-                    panic!("unexpected speculative launch");
-                    #[allow(unreachable_code)]
-                    Ok(page(2))
-                },
-                &a,
-                &b,
-                &parent,
-                &permit,
-            ));
-            assert_eq!(result.unwrap().plaintext.bytes(), &[1]);
-            assert_eq!(owner.metrics.count(Event::PageHedgeStarted), 0);
-            assert_eq!(owner.metrics.count(Event::PageHedgeDuplicateBytes), 0);
-        }
-        #[test]
-        fn canceled_parent_never_polls_unlaunched_attempts() {
-            let env = racer_io::Env::host();
-            let owner = controller(&env, 1, DUPLICATE_BYTES);
-            let permit = owner.acquire(MAX_PAGE).unwrap();
-            let a = scope(&env);
-            let b = scope(&env);
-            let parent = scope(&env);
-            parent.cancel().unwrap();
-            let never = || async {
-                panic!("canceled parent submitted work");
-                #[allow(unreachable_code)]
-                Ok::<_, Error>(page(0))
-            };
-            assert_eq!(
-                futures::executor::block_on(race(never(), never(), &a, &b, &parent, &permit)).err(),
-                Some(Error::Canceled)
-            );
-        }
-        #[test]
-        fn worker_owned_race_keeps_permit_after_caller_detaches_until_loser_fence() {
-            let clock = racer_io::SimClock::new(906);
-            let env = racer_io::Env::new(racer_io::Driver::Uring, clock.ctx(0));
-            let owner = controller(&env, 1, DUPLICATE_BYTES);
-            let permit = owner.acquire(MAX_PAGE).unwrap();
-            let queue = Rc::new(crate::drivers::DriverQueue::new(1024));
-            let (send, receive) = futures::channel::oneshot::channel();
-            let fence = Rc::new(Cell::new(false));
-            let primary_fence = fence.clone();
-            let completion = Rc::new(Cell::new(false));
-            let done = completion.clone();
-            queue
-                .reserve()
-                .unwrap()
-                .submit_detached(Box::pin(async move {
-                    let a = scope(&env);
-                    let b = scope(&env);
-                    let parent = scope(&env);
-                    let primary = std::future::poll_fn(|cx| {
-                        if primary_fence.get() {
-                            Poll::Ready(Err(Error::Canceled))
-                        } else {
-                            cx.waker().wake_by_ref();
-                            Poll::Pending
-                        }
-                    });
-                    let result =
-                        race(primary, async { Ok(page(3)) }, &a, &b, &parent, &permit).await;
-                    drop(permit);
-                    done.set(true);
-                    let _ = send.send(result);
-                    Ok::<_, Error>(())
-                }));
-            let mut cx = Context::from_waker(futures::task::noop_waker_ref());
-            queue.poll(&mut cx, 4);
-            clock.advance(Duration::from_millis(10));
-            queue.poll(&mut cx, 4);
-            drop(receive);
-            assert!(!completion.get());
-            assert!(matches!(owner.acquire(MAX_PAGE), Err(Error::Overloaded)));
-            fence.set(true);
-            queue.poll(&mut cx, 4);
-            assert!(completion.get());
-            assert!(owner.acquire(MAX_PAGE).is_ok());
-            assert_eq!(queue.pending(), 0);
-        }
-        #[test]
-        fn shared_slots_bytes_and_alarm_wake_are_bounded() {
-            let clock = racer_io::SimClock::new(901);
-            let sim_env = clock.ctx(0);
-            let env = racer_io::Env::new(racer_io::Driver::Uring, sim_env.clone());
-            let sim_ctx = sim_env.clone();
-            let owner = controller(&env, 2, DUPLICATE_BYTES);
-            let permit = owner.acquire(MAX_PAGE).unwrap();
-            assert!(matches!(
-                owner.clone().acquire(MAX_PAGE),
-                Err(Error::Overloaded)
-            ));
-            let wake = std::sync::Arc::new(crate::test_support::WakeCounter::default());
-            let waker = std::task::Waker::from(wake.clone());
-            let mut cx = Context::from_waker(&waker);
-            assert!(permit.delay(&mut cx).is_pending());
-            clock.advance(Duration::from_millis(10));
-            owner.poll();
-            assert_eq!(wake.count(), 1);
-            owner.poll();
-            assert_eq!(wake.count(), 1);
-            assert!(permit.delay(&mut cx).is_ready());
-            drop(permit);
-            assert!(owner.acquire(MAX_PAGE).is_ok());
-            assert!(
-                Hedges::new(
-                    HedgeConfig::default(),
-                    Metrics::default(),
-                    sim_ctx.clock.clone()
-                )
-                .unwrap()
-                .enabled()
-            );
-            assert!(
-                !Hedges::new(
-                    HedgeConfig {
-                        slots: 0,
-                        ..HedgeConfig::default()
-                    },
-                    Metrics::default(),
-                    sim_ctx.clock.clone()
-                )
-                .unwrap()
-                .enabled()
-            );
-        }
-        #[test]
-        fn validated_secondary_waits_for_primary_fence_and_keeps_slot() {
-            let clock = racer_io::SimClock::new(902);
-            let env = racer_io::Env::new(racer_io::Driver::Uring, clock.ctx(0));
-            let owner = controller(&env, 1, DUPLICATE_BYTES);
-            let permit = owner.acquire(MAX_PAGE).unwrap();
-            let a = scope(&env);
-            let b = scope(&env);
-            let parent = scope(&env);
-            let fence = Rc::new(Cell::new(false));
-            let primary = std::future::poll_fn(|_| {
-                if fence.get() {
-                    Poll::Ready(Err(Error::Canceled))
-                } else {
-                    Poll::Pending
-                }
-            });
-            let mut race = Box::pin(race(
-                primary,
-                async { Ok(page(42)) },
-                &a,
-                &b,
-                &parent,
-                &permit,
-            ));
-            let mut cx = Context::from_waker(futures::task::noop_waker_ref());
-            assert!(race.as_mut().poll(&mut cx).is_pending());
-            clock.advance(Duration::from_millis(10));
-            assert!(race.as_mut().poll(&mut cx).is_pending());
-            assert!(a.cancellation.is_canceled());
-            assert!(!parent.cancellation.is_canceled());
-            assert!(matches!(owner.acquire(MAX_PAGE), Err(Error::Overloaded)));
-            fence.set(true);
-            assert!(
-                matches!(race.as_mut().poll(&mut cx), Poll::Ready(Ok(page)) if page.plaintext.bytes() == [42])
-            );
-            drop(race);
-            drop(permit);
-            assert!(owner.acquire(MAX_PAGE).is_ok());
-        }
-        #[test]
-        fn invalid_fast_copy_does_not_displace_valid_slow_primary() {
-            let clock = racer_io::SimClock::new(903);
-            let env = racer_io::Env::new(racer_io::Driver::Uring, clock.ctx(0));
-            let owner = controller(&env, 1, DUPLICATE_BYTES);
-            let permit = owner.acquire(MAX_PAGE).unwrap();
-            let a = scope(&env);
-            let b = scope(&env);
-            let parent = scope(&env);
-            let ready = Cell::new(false);
-            let primary = std::future::poll_fn(|_| {
-                if ready.get() {
-                    Poll::Ready(Ok(page(7)))
-                } else {
-                    Poll::Pending
-                }
-            });
-            let mut race = Box::pin(race(
-                primary,
-                async { Err(Error::CorruptRecord) },
-                &a,
-                &b,
-                &parent,
-                &permit,
-            ));
-            let mut cx = Context::from_waker(futures::task::noop_waker_ref());
-            assert!(race.as_mut().poll(&mut cx).is_pending());
-            clock.advance(Duration::from_millis(10));
-            assert!(race.as_mut().poll(&mut cx).is_pending());
-            assert!(!a.cancellation.is_canceled());
-            ready.set(true);
-            assert!(
-                matches!(race.as_mut().poll(&mut cx), Poll::Ready(Ok(page)) if page.plaintext.bytes() == [7])
-            );
-            assert_eq!(owner.metrics.count(Event::PageHedgeWon), 0);
-        }
-        #[test]
-        fn parent_cancellation_drains_both_and_never_returns_a_winner() {
-            let clock = racer_io::SimClock::new(904);
-            let env = racer_io::Env::new(racer_io::Driver::Uring, clock.ctx(0));
-            let owner = controller(&env, 1, DUPLICATE_BYTES);
-            let permit = owner.acquire(MAX_PAGE).unwrap();
-            let a = scope(&env);
-            let b = scope(&env);
-            let parent = scope(&env);
-            let fence = Cell::new(false);
-            let child = || {
-                std::future::poll_fn(|_| {
-                    if fence.get() {
-                        Poll::Ready(Ok(page(9)))
-                    } else {
-                        Poll::Pending
-                    }
-                })
-            };
-            let mut race = Box::pin(race(child(), child(), &a, &b, &parent, &permit));
-            let mut cx = Context::from_waker(futures::task::noop_waker_ref());
-            assert!(race.as_mut().poll(&mut cx).is_pending());
-            clock.advance(Duration::from_millis(10));
-            assert!(race.as_mut().poll(&mut cx).is_pending());
-            parent.cancel().unwrap();
-            assert!(race.as_mut().poll(&mut cx).is_pending());
-            assert!(a.cancellation.is_canceled() && b.cancellation.is_canceled());
-            assert!(matches!(owner.acquire(MAX_PAGE), Err(Error::Overloaded)));
-            fence.set(true);
-            assert!(matches!(
-                race.as_mut().poll(&mut cx),
-                Poll::Ready(Err(Error::Canceled))
-            ));
-        }
-    }
-
-    #[test]
-    fn single_flight_peers_expire_and_stay_bounded() {
-        let mut peers = super::SingleFlightPeers::default();
-        let now = std::time::Instant::now();
-        let a = NodeId("a".into());
-        assert!(!peers.contains(&a, now));
-        peers.insert(a.clone(), now);
-        assert!(peers.contains(&a, now + super::SINGLE_FLIGHT_TTL / 2));
-        assert!(!peers.contains(&a, now + super::SINGLE_FLIGHT_TTL));
-        assert!(peers.0.is_empty(), "expired entries are forgotten");
-        for i in 0..super::MAX_SINGLE_FLIGHT_PEERS + 10 {
-            let at = now + std::time::Duration::from_millis(i as u64);
-            peers.insert(NodeId(i.to_string()), at);
-        }
-        assert_eq!(peers.0.len(), super::MAX_SINGLE_FLIGHT_PEERS);
-        assert!(!peers.0.contains_key(&NodeId("0".into())), "oldest evicted");
-        assert!(peers.contains(&NodeId("1033".into()), now));
     }
 }

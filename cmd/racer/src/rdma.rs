@@ -56,29 +56,21 @@ use retry::NativeRetry;
 // Public contracts always compile; native FFI is gated by `rdma`. The node owner
 // runs on its own thread (`rdma_verbs::OwnerRole`); I/O workers use `Links`.
 
-/// Signed setup extension of an `RdmaLink` request and response.
+/// Setup extension of an `RdmaLink` request and response.
 pub const SETUP_HEADER: &str = "racer-rdma-setup";
 pub const SETUP_BINDING_HEADER: &str = "racer-rdma-setup-binding";
-/// Signed `Complete` extension naming the written grant.
+/// `Complete` extension naming the written grant.
 pub const COMPLETION_HEADER: &str = "racer-rdma-complete";
-/// The security owner must cover these extension headers in the signature's
-/// component list. VerifiedHead establishes identity and freshness; the connection
-/// session performs replay admission before native control dispatch.
-pub(crate) fn signed_value(head: &VerifiedHead, name: &str, bound: usize) -> Result<Vec<u8>> {
-    let value = head.signed.head.unique(name)?.ok_or(Error::Unauthorized)?;
+/// One bounded base64 extension of an attributed proof. The carrying session
+/// MAC authenticates every field of the head and admits it exactly once.
+pub(crate) fn verified_value(head: &VerifiedHead, name: &str, bound: usize) -> Result<Vec<u8>> {
+    let value = head
+        .authenticated()
+        .head
+        .unique(name)?
+        .ok_or(Error::Unauthorized)?;
     if value.len() > bound * 2 {
         return Err(Error::InvalidRequest);
-    }
-    // Require the extension to be explicitly signed, not merely present in a
-    // verified message. The signature-input grammar uses quoted component names.
-    let input = head
-        .signed
-        .head
-        .unique("signature-input")?
-        .ok_or(Error::Unauthorized)?;
-    let quoted = format!("\"{name}\"");
-    if !input.windows(quoted.len()).any(|w| w == quoted.as_bytes()) {
-        return Err(Error::Unauthorized);
     }
     let bytes = STANDARD.decode(value).map_err(|_| Error::InvalidRequest)?;
     if bytes.len() > bound || STANDARD.encode(&bytes).as_bytes() != value {
@@ -186,8 +178,6 @@ pub enum HttpPlanReason {
     Ineligible,
     /// The hop qualifies by Site and rail but is not an RDMA edge.
     Overflow,
-    /// The exchange was sent directly over HTTP by request.
-    DirectHttp,
 }
 
 impl HttpPlanReason {
@@ -198,7 +188,6 @@ impl HttpPlanReason {
             Self::NoRail => Event::RdmaPlanHttpNoRail,
             Self::Ineligible => Event::RdmaPlanHttpIneligible,
             Self::Overflow => Event::RdmaPlanHttpOverflow,
-            Self::DirectHttp => Event::RdmaPlanHttpDirect,
         }
     }
 }
@@ -211,16 +200,12 @@ pub fn http_plan_reason(
     page: &PageId,
     local: &racer_wire::control::NodeId,
     peer: &racer_wire::control::NodeId,
-    direct_http: bool,
 ) -> Option<HttpPlanReason> {
     let (Ok(a), Ok(b)) = (membership.member(local), membership.member(peer)) else {
         return None;
     };
     if a.rails.is_empty() {
         return None;
-    }
-    if direct_http {
-        return Some(HttpPlanReason::DirectHttp);
     }
     if a.site.is_empty() || a.site != b.site || b.rails.is_empty() {
         return Some(HttpPlanReason::Ineligible);
@@ -395,7 +380,7 @@ fn rail_plan(
 }
 
 /// Whether a hop planned as `plan` may carry its page on `chosen`, the rail
-/// the receiver named in its signed `Accept`: the plan is RDMA and both ends
+/// the receiver named in its authenticated `Accept`: the plan is RDMA and both ends
 /// publish `chosen` in the membership's rail domain. The receiver picks the
 /// rail (see [`receiver_rail`]), so `chosen` need not be the page's hashed
 /// rail.
@@ -449,9 +434,9 @@ pub(crate) mod tests {
     pub(crate) mod session_tests {
         use super::*;
         #[test]
-        fn real_signed_setup_rejects_tampering_and_replay() {
+        fn setup_proof_values_are_bounded_and_attributed() {
+            use crate::peer::protocol::AuthenticatedHead;
             use crate::peer::protocol::Signatures;
-            use crate::peer::protocol::SignedHead;
             use crate::test_support::security::CLUSTER;
             use crate::test_support::security::NODE;
             use crate::test_support::security::issued;
@@ -521,41 +506,33 @@ pub(crate) mod tests {
                 ],
             };
             let verified = signatures
-                .verify_proof(signatures.sign(head()).unwrap())
+                .verify_proof(signatures.authenticate(head()).unwrap())
                 .unwrap();
-            let signed = signed_value(&verified, SETUP_HEADER, 128).unwrap();
-            assert_eq!(signed, setup);
-            assert_eq!(link_setup::rail_of(&signed).unwrap(), RailId(9));
-            assert!(link_setup::Setup::decode(&signed, RailId(8)).is_err());
+            let authenticated = verified_value(&verified, SETUP_HEADER, 128).unwrap();
+            assert_eq!(authenticated, setup);
+            assert_eq!(link_setup::rail_of(&authenticated).unwrap(), RailId(9));
+            assert!(link_setup::Setup::decode(&authenticated, RailId(8)).is_err());
             assert_eq!(
-                signed_value(&verified, SETUP_BINDING_HEADER, 32).unwrap(),
+                verified_value(&verified, SETUP_BINDING_HEADER, 32).unwrap(),
                 Sha256::digest(&setup).as_slice()
             );
-            // A value present in the verified head but outside the signature's
-            // component list is refused.
+            // An absent extension is refused.
             assert_eq!(
-                signed_value(&verified, "racer-unsigned", 32),
+                verified_value(&verified, "racer-unsigned", 32),
                 Err(Error::Unauthorized)
             );
             assert_eq!(
-                signed_value(&verified, SETUP_HEADER, 8),
+                verified_value(&verified, SETUP_HEADER, 8),
                 Err(Error::InvalidRequest)
             );
-            let replay = SignedHead {
-                head: verified.signed.head,
-                signature: verified.signed.signature,
-                chain: verified.signed.chain,
+            let (authenticated, _) = verified.into_parts();
+            let mut copy = AuthenticatedHead {
+                head: authenticated.head,
+                peer: None,
             };
-            signatures.verify_proof(replay).unwrap();
-            let mut tampered = signatures.sign(head()).unwrap();
-            tampered
-                .head
-                .headers
-                .iter_mut()
-                .find(|h| h.name == SETUP_HEADER)
-                .unwrap()
-                .value[0] = b'A';
-            assert!(signatures.verify_proof(tampered).is_err());
+            assert!(signatures.verify_historical(&copy).is_err(), "unattributed");
+            copy.peer = authenticated.peer;
+            signatures.verify_proof(copy).unwrap();
         }
     }
 
@@ -1186,7 +1163,7 @@ pub(crate) mod tests {
                         assert_eq!(plan, TransportPlan::Http);
                         assert!(is_overflow(&membership, &page(0), a, b));
                         assert_eq!(
-                            http_plan_reason(&membership, &page(0), a, b, false),
+                            http_plan_reason(&membership, &page(0), a, b),
                             Some(HttpPlanReason::Overflow)
                         );
                     }
@@ -1284,30 +1261,14 @@ pub(crate) mod tests {
             let partial = by_rails(1, "site1");
             let bare = by_rails(0, "site1");
             let remote = by_rails(2, "site2");
-            let reason = |a: &NodeId, b: &NodeId, direct| {
-                http_plan_reason(&membership, &page(0), a, b, direct)
-            };
+            let reason = |a: &NodeId, b: &NodeId| http_plan_reason(&membership, &page(0), a, b);
             assert_eq!(hop(&membership, &local, &partial), TransportPlan::Http);
-            assert_eq!(
-                reason(&local, &partial, false),
-                Some(HttpPlanReason::NoRail)
-            );
-            assert_eq!(
-                reason(&local, &bare, false),
-                Some(HttpPlanReason::Ineligible)
-            );
-            assert_eq!(
-                reason(&local, &remote, false),
-                Some(HttpPlanReason::Ineligible)
-            );
-            assert_eq!(
-                reason(&local, &partial, true),
-                Some(HttpPlanReason::DirectHttp)
-            );
+            assert_eq!(reason(&local, &partial), Some(HttpPlanReason::NoRail));
+            assert_eq!(reason(&local, &bare), Some(HttpPlanReason::Ineligible));
+            assert_eq!(reason(&local, &remote), Some(HttpPlanReason::Ineligible));
             // A node without rails expects HTTP and counts nothing.
-            assert_eq!(reason(&bare, &local, false), None);
-            assert_eq!(reason(&bare, &local, true), None);
-            assert_eq!(reason(&local, &NodeId("unknown".into()), false), None);
+            assert_eq!(reason(&bare, &local), None);
+            assert_eq!(reason(&local, &NodeId("unknown".into())), None);
             assert_eq!(
                 HttpPlanReason::NoRail.event(),
                 crate::telemetry::Event::RdmaPlanHttpNoRail

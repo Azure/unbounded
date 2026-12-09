@@ -2,7 +2,6 @@
 //!
 //! Wire values follow pkg/racersdk: canonical lowercase keys, quoted strong pins,
 //! signed-63-bit decimal ranges, and byte-preserving opaque context.
-use crate::admission::AdmissionPolicy;
 use crate::error::Error;
 use crate::error::Operation;
 use crate::error::Result;
@@ -169,7 +168,7 @@ async fn handle_read_result(
     object: &ObjectId,
     read_result: Result<ReadResponse>,
     responses: &Responses,
-    admission: &flow_control::Quotas<AdmissionPolicy>,
+    admission: &crate::admission::Quotas,
     scope: &RequestScope,
     observation: &mut crate::telemetry::RequestMetrics,
     timeout: Duration,

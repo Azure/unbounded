@@ -119,7 +119,6 @@ impl std::ops::Deref for WorkerDirectory {
 pub struct NodeDirectory {
     /// Node-wide prefetch tickets, scheduler, and owner budget.
     pub prefetch: Arc<crate::prefetch::service::Prefetch>,
-    pub(crate) subscriptions: Arc<super::range_stream::Scheduler>,
     map: Arc<WorkerMap>,
     mailboxes: Vec<Arc<Mailbox>>,
     sequence: AtomicU64,
@@ -136,23 +135,10 @@ enum Work {
     ),
     /// Whether this worker's disk index holds the page.
     Probe(PageId),
-    Select(
-        ObjectVersion,
-        super::range_stream::Selection,
-        std::sync::Arc<crate::topology::Membership>,
-        ChargedOriginContext,
-    ),
-    Selected(crate::memory::CiphertextCopy),
     Cached(PageId),
-    Observed(PageResult),
     Resolve(
         MetadataSelector,
         std::sync::Arc<crate::topology::Membership>,
-        ChargedOriginContext,
-    ),
-    AcquireUnobserved(
-        PageId,
-        Arc<crate::topology::Membership>,
         ChargedOriginContext,
     ),
     /// One read window page through ordinary Fill.
@@ -227,51 +213,6 @@ pub struct WorkerEndpoint {
 }
 
 impl WorkerDirectory {
-    #[cfg(test)]
-    pub(super) fn test_observation_mailbox(&self) -> usize {
-        for mailbox in &self.mailboxes {
-            if !mailbox.has_queued() && mailbox.outstanding() == 0 {
-                let _ = mailbox.install();
-            }
-        }
-        self.mailboxes
-            .iter()
-            .map(|mailbox| mailbox.outstanding())
-            .sum()
-    }
-    /// Scheduler fanout bypasses Fill flights. Count each consuming subscription
-    /// on the stable page owner, retaining its original verified ciphertext.
-    /// A full mailbox only loses an optional retention hint, never a page read.
-    pub(crate) fn observe_verified(
-        &self,
-        drivers: &std::rc::Rc<crate::drivers::DriverQueue>,
-        page: PageResult,
-        scope: &RequestScope,
-    ) {
-        let Ok(owner) = self.page_owner(page.plaintext.page()) else {
-            return;
-        };
-        // Reserve bounded worker-owned progress BEFORE retaining a mailbox
-        // receipt. Dropping or delaying this optional task cannot hold delivery.
-        let Ok(permit) = drivers.reserve() else {
-            return;
-        };
-        if self.is_local(owner) {
-            if let Ok(local) = self.local() {
-                let fill = local.fill.clone();
-                let scope = scope.clone();
-                permit.submit_detached(Box::pin(async move {
-                    fill.observe_verified_scoped(&page, &scope).await;
-                    Ok::<(), Error>(())
-                }));
-            }
-        } else if let Ok(receipt) = self.submit(owner, Work::Observed(page), scope, None) {
-            permit.submit_detached(Box::pin(async move {
-                let _ = receipt.await;
-                Ok::<(), Error>(())
-            }));
-        }
-    }
     pub(crate) async fn cached_page(
         &self,
         page: PageId,
@@ -291,59 +232,6 @@ impl WorkerDirectory {
             },
         )
         .await
-    }
-    pub(crate) fn start_selection(
-        &self,
-        version: ObjectVersion,
-        selection: super::range_stream::Selection,
-        membership: std::sync::Arc<crate::topology::Membership>,
-        context: &OriginContext,
-        scope: &RequestScope,
-        budget: AcquisitionBudget,
-    ) -> Result<Operation<'static, PageResult>> {
-        // Always use the owned worker driver, even for local ingress. Detaching the
-        // stream must not free the provider contract before accepted I/O fences.
-        let owner = self.metadata_owner(&version.object)?;
-        let receipt = self.submit(
-            owner,
-            Work::Select(
-                version,
-                selection,
-                membership,
-                self.context(context, scope)?,
-            ),
-            scope,
-            Some(budget),
-        )?;
-        Ok(Box::pin(async move {
-            match receipt.await?.value? {
-                Value::Page(result) => Ok(result),
-                _ => Err(Error::StaleFlight),
-            }
-        }))
-    }
-    pub(crate) async fn accept_selected(
-        &self,
-        copy: crate::memory::CiphertextCopy,
-        scope: &RequestScope,
-    ) -> Result<PageResult> {
-        let owner = self.page_owner(&copy.ciphertext.envelope().page)?;
-        if self.is_local(owner) {
-            return self
-                .local()?
-                .fill
-                .accept_selected_unobserved(copy, scope)
-                .await;
-        }
-        let receipt = self.submit(owner, Work::Selected(copy), scope, None)?;
-        // Cancellation notifies the owner, but the selection keeps its provider
-        // contract until its accepted crypto and publication work completes.
-        let completion = std::future::poll_fn(|cx| receipt.poll_completion(cx)).await?;
-        scope.check()?;
-        match completion.value? {
-            Value::Page(result) => Ok(result),
-            _ => Err(Error::StaleFlight),
-        }
     }
     /// A simulated process loss discards queued messages and their producer permits.
     /// Remaining receipts observe producer loss, not successful completion fences.
@@ -594,51 +482,6 @@ impl WorkerDirectory {
             .await
         })
     }
-    pub(crate) async fn acquire_unobserved(
-        &self,
-        page: PageId,
-        membership: Arc<crate::topology::Membership>,
-        context: &OriginContext,
-        scope: &RequestScope,
-        budget: &mut AcquisitionBudget,
-    ) -> Result<PageResult> {
-        let owner = self.page_owner(&page)?;
-        let work_page = page.clone();
-        let work_membership = membership.clone();
-        let local_page = page;
-        let local_membership = membership;
-        self.dispatch(
-            owner,
-            scope,
-            Some(budget),
-            move || {
-                Ok(Work::AcquireUnobserved(
-                    work_page,
-                    work_membership,
-                    self.context(context, scope)?,
-                ))
-            },
-            move |local, budget| {
-                Box::pin(async move {
-                    local
-                        .fill
-                        .acquire_unobserved(
-                            local_page,
-                            local_membership,
-                            context,
-                            scope,
-                            budget.ok_or(Error::StaleFlight)?,
-                        )
-                        .await
-                })
-            },
-            |value| match value {
-                Value::Page(page) => Ok(page),
-                _ => Err(Error::StaleFlight),
-            },
-        )
-        .await
-    }
     /// Fetch one read window page on its owner. Always enqueue, including local
     /// ingress, so the owner's worker keeps accepted work fenced after the
     /// caller detaches.
@@ -846,10 +689,6 @@ impl WorkerDirectory {
     ) -> Operation<'a, PeerResponse> {
         Box::pin(async move {
             let owner = match &request.request().operation {
-                // PeerServer must authenticate and project a provider selection.
-                crate::peer::protocol::Operation::Subscribe { .. } => {
-                    return Err(Error::InvalidRequest);
-                }
                 crate::peer::protocol::Operation::Page { page, .. } => self.page_owner(page)?,
                 crate::peer::protocol::Operation::Metadata { object, .. } => {
                     self.metadata_owner(object)?
@@ -1047,33 +886,6 @@ async fn execute(
                 racer_core::prefetch::PageResult::Admitted,
             ))
         }
-        Work::Observed(page) => {
-            local.fill.observe_verified_scoped(&page, scope).await;
-            Ok(Value::Published)
-        }
-        Work::Select(version, selection, membership, envelope) => {
-            if selection.version != version {
-                return Err(Error::InvalidRequest);
-            }
-            let context = envelope;
-            let page = local
-                .fill
-                .select_subscription(
-                    &selection,
-                    membership,
-                    &context,
-                    scope,
-                    budget.ok_or(Error::StaleFlight)?,
-                )
-                .await?;
-            selection.complete(page.clone())?;
-            Ok(Value::Page(page))
-        }
-        Work::Selected(copy) => local
-            .fill
-            .accept_selected_unobserved(copy, scope)
-            .await
-            .map(Value::Page),
         Work::Cached(page) => local.fill.cached_page(&page, scope).map(Value::Cached),
         Work::Resolve(selector, membership, envelope) => {
             let context = envelope;
@@ -1088,20 +900,6 @@ async fn execute(
                 )
                 .await
                 .map(Value::Metadata)
-        }
-        Work::AcquireUnobserved(page, membership, envelope) => {
-            let context = envelope;
-            local
-                .fill
-                .acquire_unobserved(
-                    page,
-                    membership,
-                    &context,
-                    scope,
-                    budget.ok_or(Error::StaleFlight)?,
-                )
-                .await
-                .map(Value::Page)
         }
         Work::Fetch(page, membership, envelope) => {
             // A demand read joining a prefetch flight promotes it.
@@ -1141,12 +939,9 @@ async fn execute(
             Ok(Value::Published)
         }
         Work::Publish(metadata) => {
-            // A fill queued while the cache was cached may arrive after the
-            // switch to passthrough and its one-time purge. Drop it so the
-            // catalog never retains passthrough metadata.
-            if !local.fill.passthrough(&metadata.version.object.cache) {
-                local.metadata.publish_version(metadata)?;
-            }
+            // The catalog drops passthrough metadata itself, including a fill
+            // queued before a switch to passthrough.
+            local.metadata.publish_version(metadata)?;
             Ok(Value::Published)
         }
         Work::Retained(version) => local
@@ -1178,11 +973,7 @@ impl NodeDirectory {
             return Err(Error::InvalidConfiguration);
         }
         Ok(Self {
-            prefetch: Arc::new(crate::prefetch::service::Prefetch::new(ctx.clone())),
-            subscriptions: super::range_stream::Scheduler::new(
-                capacity.saturating_mul(workers.len()),
-                ctx,
-            ),
+            prefetch: Arc::new(crate::prefetch::service::Prefetch::new(ctx)),
             map,
             mailboxes: workers
                 .into_iter()
@@ -1532,126 +1323,6 @@ mod tests {
     }
 
     #[test]
-    fn selected_owner_cancellation_waits_for_actual_completion() {
-        let directory = directory(1);
-        let scope = scope();
-        let admission = Rc::new(flow_control::Quotas::new(
-            crate::admission::AdmissionPolicy::new(
-                crate::test_support::cluster::config(false).limits,
-            ),
-        ));
-        let page = crate::memory::tests::bundle_for(
-            &admission,
-            VersionMetadata {
-                version: version(),
-                length: 3,
-                content_type: None,
-            },
-        );
-        let owner = directory.page_owner(page.plaintext.page()).unwrap();
-        let mut selected = Box::pin(directory.accept_selected(page.copy(), &scope));
-        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
-        assert!(selected.as_mut().poll(&mut cx).is_pending());
-        let command = directory.mailbox(owner).unwrap().pop().unwrap();
-        assert!(
-            matches!(&command.work, Work::Selected(copy) if copy.metadata.version == version())
-        );
-        scope.cancel().unwrap();
-        assert!(selected.as_mut().poll(&mut cx).is_pending());
-        assert_eq!(directory.mailbox(owner).unwrap().outstanding(), 1);
-        command
-            .reply
-            .complete(
-                command.generation,
-                Completion {
-                    value: Err(Error::Canceled),
-                    budget: None,
-                },
-            )
-            .unwrap();
-        assert!(matches!(
-            selected.as_mut().poll(&mut cx),
-            Poll::Ready(Err(Error::Canceled))
-        ));
-        drop((selected, command));
-        assert_eq!(directory.mailbox(owner).unwrap().outstanding(), 0);
-    }
-
-    #[test]
-    fn expired_drain_completes_queued_selected_waiters_and_reclaims_ciphertext() {
-        use crate::admission::ResourceClass;
-        let env = racer_io::Env::host();
-        for cancel_caller in [false, true] {
-            let directory = Rc::new(directory(1));
-            let caller = scope();
-            let admission = Rc::new(flow_control::Quotas::new(
-                crate::admission::AdmissionPolicy::new(
-                    crate::test_support::cluster::config(false).limits,
-                ),
-            ));
-            let page = crate::memory::tests::bundle_for(
-                &admission,
-                VersionMetadata {
-                    version: version(),
-                    length: 3,
-                    content_type: None,
-                },
-            );
-            let owner = directory.page_owner(page.plaintext.page()).unwrap();
-            let mailbox = directory.mailbox(owner).unwrap().clone();
-            let mut endpoint = WorkerEndpoint {
-                mailbox: mailbox.clone(),
-                directory: directory.clone(),
-                local: crate::test_support::wake_test_coordinator(&env),
-                active: Executor::default(),
-            };
-            // Model ingress on the other worker so the real selected handoff is used.
-            let _ingress =
-                directory.simulation_scope(Some((WorkerId(1 - owner.0), endpoint.local.clone())));
-            let mut selected = Box::pin(directory.accept_selected(page.copy(), &caller));
-            drop(page);
-            let count = Arc::new(crate::test_support::WakeCounter::default());
-            let waker = Waker::from(count.clone());
-            let mut cx = Context::from_waker(&waker);
-            assert!(selected.as_mut().poll(&mut cx).is_pending());
-            assert!(mailbox.has_queued());
-            assert_eq!(mailbox.outstanding(), 1);
-            assert_eq!(
-                admission.used(ResourceClass::Ciphertext),
-                page_alloc::buf::GRANULE
-            );
-            if cancel_caller {
-                caller.cancel().unwrap();
-                assert!(selected.as_mut().poll(&mut cx).is_pending());
-            }
-            let shutdown = RequestScope::host(RequestId([2; 16]), Instant::now()).unwrap();
-            assert_eq!(shutdown.check(), Err(Error::DeadlineExceeded));
-            let mut drain = endpoint.drain(&shutdown);
-            let before = count.count();
-            assert!(drain.as_mut().poll(&mut cx).is_pending());
-            assert!(
-                count.count() > before,
-                "queued completion must wake its waiter"
-            );
-            assert!(!mailbox.has_queued());
-            assert_eq!(admission.used(ResourceClass::Ciphertext), 0);
-            assert_eq!(mailbox.outstanding(), 1, "unread receipt retains its slot");
-            assert!(matches!(
-                selected.as_mut().poll(&mut cx),
-                Poll::Ready(Err(Error::Canceled))
-            ));
-            assert_eq!(mailbox.outstanding(), 0);
-            assert_eq!(drain.as_mut().poll(&mut cx), Poll::Ready(Ok(())));
-            drop(drain);
-            assert!(
-                endpoint.active.is_empty(),
-                "queued work was never submitted"
-            );
-            endpoint.uninstall().unwrap();
-        }
-    }
-
-    #[test]
     fn expired_drain_returns_queued_budget_and_reclaims_detached_receipts() {
         let env = racer_io::Env::host();
         for detach in [false, true] {
@@ -1894,7 +1565,7 @@ mod tests {
         let mut waiting = directory
             .submit(
                 WorkerId(0),
-                Work::AcquireUnobserved(page.clone(), membership, envelope),
+                Work::Fetch(page.clone(), membership, envelope),
                 &caller,
                 Some(AcquisitionBudget::new(caller.deadline.0, 4)),
             )

@@ -1,6 +1,5 @@
 //! Racer policy adapters for the standalone fixed-length HTTP implementation.
 
-use crate::admission::AdmissionPolicy;
 use crate::admission::ConnectionReservation;
 use crate::admission::ResourceClass;
 use crate::error::Error;
@@ -101,17 +100,17 @@ pub type HttpIo = http1::connection::HttpIo<HttpContext>;
 pub type HttpPool = http1::connection::HttpPool<HttpContext>;
 
 /// HTTP's application context, separate from the generic quota authority.
-pub struct HttpContext(pub(crate) Rc<flow_control::Quotas<AdmissionPolicy>>);
+pub struct HttpContext(pub(crate) Rc<crate::admission::Quotas>);
 impl http1::connection::Context for HttpContext {
     type Error = Error;
     type Scope = RequestScope;
     type Reactor = Reactor;
-    type Charge = flow_control::Charge<AdmissionPolicy>;
+    type Charge = crate::admission::Charge;
     type Slot = ConnectionReservation;
     type Opaque = RacerOpaque;
     type State = State;
     type Endpoint = Endpoint;
-    fn charge(&self, bytes: usize) -> Result<flow_control::Charge<AdmissionPolicy>> {
+    fn charge(&self, bytes: usize) -> Result<crate::admission::Charge> {
         self.0
             .reserve(None, ResourceClass::RequestContext, bytes)
             .map_err(Into::into)
@@ -136,20 +135,20 @@ pub struct State {
 
     pub(crate) session: Option<crate::peer::protocol::Session>,
 
-    pub(crate) control_reservation: Option<flow_control::Charge<AdmissionPolicy>>,
+    pub(crate) control_reservation: Option<crate::admission::Charge>,
 }
 
 /// Checkout permits remain owned until the connection reaches its fence.
 #[derive(Default)]
 pub(crate) struct PeerExchange {
-    pub(crate) admission: Option<std::sync::Arc<crate::peer::Permit>>,
+    pub(crate) admission: Option<Rc<crate::peer::Permit>>,
 
     pub(crate) connect_failure: Option<Rc<std::cell::Cell<bool>>>,
 }
 
 impl PeerExchange {
     pub(crate) fn new(
-        admission: Option<std::sync::Arc<crate::peer::Permit>>,
+        admission: Option<Rc<crate::peer::Permit>>,
         connect_failure: Option<Rc<std::cell::Cell<bool>>>,
     ) -> Self {
         Self {
@@ -181,7 +180,7 @@ impl http1::connection::State<Error> for State {
 
     fn sign(&mut self, head: MessageHead) -> Result<MessageHead> {
         match &mut self.session {
-            Some(session) => session.sign(head).map_err(Into::into),
+            Some(session) => session.authenticate(head).map_err(Into::into),
             None => Ok(head),
         }
     }
@@ -206,7 +205,7 @@ impl http1::connection::State<Error> for State {
 }
 pub fn from_accepted(
     fd: Descriptor,
-    admission: &flow_control::Quotas<AdmissionPolicy>,
+    admission: &crate::admission::Quotas,
 ) -> Result<ConnectionLease> {
     from_reserved(
         fd,
@@ -248,7 +247,7 @@ impl peer_wire::Context for HttpContext {
 pub fn new_io(
     reactor: Rc<Reactor>,
     codec: Codec,
-    admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
+    admission: Rc<crate::admission::Quotas>,
     body_limit: u64,
 ) -> HttpIo {
     HttpIo::new(
@@ -259,10 +258,7 @@ pub fn new_io(
         body_limit,
     )
 }
-pub fn client_io(
-    reactor: Rc<Reactor>,
-    admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
-) -> HttpIo {
+pub fn client_io(reactor: Rc<Reactor>, admission: Rc<crate::admission::Quotas>) -> HttpIo {
     HttpIo::new(
         reactor,
         Codec::new(
@@ -338,7 +334,7 @@ impl http1::connection::Endpoint<Error> for Endpoint {
 pub const MAX_ENDPOINTS: usize = crate::topology::LINK_HEALTH_CAPACITY + 64;
 pub fn new_pool(
     reactor: Rc<Reactor>,
-    admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
+    admission: Rc<crate::admission::Quotas>,
     per_endpoint: usize,
 ) -> HttpPool {
     pool_with_limits(
@@ -351,7 +347,7 @@ pub fn new_pool(
 }
 pub fn pool_with_limits(
     reactor: Rc<Reactor>,
-    admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
+    admission: Rc<crate::admission::Quotas>,
     per_endpoint: usize,
     max_endpoints: usize,
     idle_timeout: Duration,
@@ -373,7 +369,7 @@ pub fn pool_with_limits(
 pub(crate) fn checkout_peer<'a>(
     pool: &'a HttpPool,
     endpoint: &'a Endpoint,
-    peer: Option<std::sync::Arc<crate::peer::Permit>>,
+    peer: Option<Rc<crate::peer::Permit>>,
     failure: Option<Rc<std::cell::Cell<bool>>>,
     scope: &'a RequestScope,
 ) -> Operation<'a, ConnectionLease> {
@@ -697,7 +693,6 @@ pub(crate) mod tests {
         let degree = (2.83 * 100_000f64.sqrt()).ceil() as usize;
         assert!(4 * degree <= crate::topology::LINK_HEALTH_CAPACITY);
         const {
-            assert!(crate::peer::CAPACITY >= crate::topology::LINK_HEALTH_CAPACITY);
             assert!(MAX_ENDPOINTS > crate::topology::LINK_HEALTH_CAPACITY);
         }
     }
@@ -739,20 +734,25 @@ pub(crate) mod tests {
         use http1::connection::State as _;
         for adaptive in [false, true] {
             let metrics = Metrics::default();
-            let peers = crate::peer::AdaptivePeers::new(
+            let peers = crate::topology::LinkHealth::new(
+                crate::topology::LINK_HEALTH_CAPACITY,
+                racer_io::Clock::host(),
+            )
+            .with_limits(
                 crate::peer::Config {
                     total: 1,
                     per_peer: 1,
                     ..Default::default()
-                },
+                }
+                .per_worker(1),
                 metrics.clone(),
-                racer_io::Clock::host(),
-            )
-            .unwrap();
+            );
             let peer = adaptive.then(|| {
-                peers
-                    .acquire(&racer_wire::control::NodeId("peer".into()))
-                    .unwrap()
+                Rc::new(
+                    peers
+                        .acquire(&racer_wire::control::NodeId("peer".into()))
+                        .unwrap(),
+                )
             });
             let mut state = State::default();
             state.attach(State {
@@ -833,7 +833,7 @@ pub(crate) mod tests {
         use std::task::Context;
         use std::task::Poll;
         use std::time::Instant;
-        fn admission() -> Rc<flow_control::Quotas<AdmissionPolicy>> {
+        fn admission() -> Rc<crate::admission::Quotas> {
             let small = std::num::NonZeroUsize::new(8).unwrap();
             let bytes = std::num::NonZeroUsize::new(32 * 1024 * 1024).unwrap();
             Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(
@@ -860,11 +860,7 @@ pub(crate) mod tests {
         fn setup(
             env: &racer_io::Env,
             stall: Duration,
-        ) -> (
-            Rc<flow_control::Quotas<AdmissionPolicy>>,
-            Rc<Reactor>,
-            Delivery,
-        ) {
+        ) -> (Rc<crate::admission::Quotas>, Rc<Reactor>, Delivery) {
             let admission = admission();
             let reactor = Rc::new(Reactor::new(admission.clone(), env));
             (admission, reactor.clone(), Delivery::new(reactor, stall))
@@ -881,7 +877,7 @@ pub(crate) mod tests {
                 holds_receive: false,
             }
         }
-        fn page(admission: &flow_control::Quotas<AdmissionPolicy>, bytes: Vec<u8>) -> VerifiedPage {
+        fn page(admission: &crate::admission::Quotas, bytes: Vec<u8>) -> VerifiedPage {
             VerifiedPage {
                 inner: Arc::new(VerifiedBytes {
                     page: PageId {
@@ -907,7 +903,7 @@ pub(crate) mod tests {
         }
         fn connection(
             socket: Descriptor,
-            admission: &flow_control::Quotas<AdmissionPolicy>,
+            admission: &crate::admission::Quotas,
             length: u64,
         ) -> ConnectionLease {
             let mut connection = crate::http::from_accepted(socket, admission).unwrap();
@@ -915,7 +911,7 @@ pub(crate) mod tests {
             connection
         }
         fn blocked_reader(
-            admission: &flow_control::Quotas<AdmissionPolicy>,
+            admission: &crate::admission::Quotas,
             delivery: &Delivery,
         ) -> (
             ReaderLease,
@@ -1755,18 +1751,14 @@ pub(crate) mod tests {
             )
             .unwrap()
         }
-        fn setup(
-            env: &racer_io::Env,
-        ) -> (
-            Rc<flow_control::Quotas<AdmissionPolicy>>,
-            Rc<Reactor>,
-            HttpPool,
-        ) {
+        fn setup(env: &racer_io::Env) -> (Rc<crate::admission::Quotas>, Rc<Reactor>, HttpPool) {
             let mut limits = crate::test_support::cluster::config(false).limits;
             limits.queue_entries = std::num::NonZeroUsize::new(2).unwrap();
             // A small outbound budget keeps quota-filling tests short.
             limits.outbound_connections = std::num::NonZeroUsize::new(8).unwrap();
-            let admission = Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(limits)));
+            let admission = Rc::new(flow_control::Quotas::new(
+                crate::admission::AdmissionPolicy::new(limits),
+            ));
             let reactor = Rc::new(Reactor::new(admission.clone(), env));
             reactor.init().unwrap();
             let mut pool = new_pool(reactor.clone(), admission.clone(), 1);
@@ -1778,7 +1770,7 @@ pub(crate) mod tests {
             env: &racer_io::Env,
             pool: &HttpPool,
             reactor: &Rc<Reactor>,
-            admission: &Rc<flow_control::Quotas<AdmissionPolicy>>,
+            admission: &Rc<crate::admission::Quotas>,
             endpoint: &Endpoint,
             listener: &Listener,
         ) -> (ConnectionLease, ConnectionLease) {
@@ -1789,7 +1781,7 @@ pub(crate) mod tests {
             env: &racer_io::Env,
             pool: &HttpPool,
             reactor: &Rc<Reactor>,
-            admission: &Rc<flow_control::Quotas<AdmissionPolicy>>,
+            admission: &Rc<crate::admission::Quotas>,
             endpoint: &Endpoint,
             listener: &Listener,
             metadata: bool,
@@ -2202,9 +2194,11 @@ pub(crate) mod tests {
         #[test]
         fn staging_and_connection_reservations_survive_reactor_abandonment() {
             let env = racer_io::Env::host();
-            let admission = Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(
-                crate::test_support::cluster::config(false).limits,
-            )));
+            let admission = Rc::new(flow_control::Quotas::new(
+                crate::admission::AdmissionPolicy::new(
+                    crate::test_support::cluster::config(false).limits,
+                ),
+            ));
             let reactor = Rc::new(Reactor::new(admission.clone(), &env));
             reactor.init().unwrap();
             let baseline = admission.used(ResourceClass::RequestContext);
@@ -2261,24 +2255,29 @@ pub(crate) mod tests {
             ] {
                 let simulation = SimOs::new();
                 let env = racer_io::Env::sim(&simulation, racer_io::WorkerCtx::host());
-                let admission = Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(
-                    crate::test_support::cluster::config(false).limits,
-                )));
+                let admission = Rc::new(flow_control::Quotas::new(
+                    crate::admission::AdmissionPolicy::new(
+                        crate::test_support::cluster::config(false).limits,
+                    ),
+                ));
                 let reactor = Rc::new(Reactor::new(admission.clone(), &env));
                 let pool = new_pool(reactor.clone(), admission, 1);
                 let metrics = Metrics::default();
-                let peers = crate::peer::AdaptivePeers::new(
+                let peers = crate::topology::LinkHealth::new(
+                    crate::topology::LINK_HEALTH_CAPACITY,
+                    racer_io::Clock::host(),
+                )
+                .with_limits(
                     crate::peer::Config {
                         total: 1,
                         per_peer: 1,
                         ..Default::default()
-                    },
+                    }
+                    .per_worker(1),
                     metrics.clone(),
-                    racer_io::Clock::host(),
-                )
-                .unwrap();
+                );
                 let node = racer_wire::control::NodeId("peer".into());
-                let permit = peers.acquire(&node).unwrap();
+                let permit = Rc::new(peers.acquire(&node).unwrap());
                 let failure = Rc::new(std::cell::Cell::new(false));
                 let scope = RequestScope::host(
                     crate::model::RequestId([88; 16]),
@@ -2307,7 +2306,7 @@ pub(crate) mod tests {
                 drop(checkout);
                 drop(permit);
                 assert_eq!(failure.get(), blame);
-                assert_eq!(peers.available(&node), !blame);
+                assert_eq!(peers.available(&node).unwrap(), !blame);
                 assert_eq!(metrics.count(Event::PeerLinkFailure), u64::from(blame));
                 assert_eq!(metrics.gauge(Gauge::PeerExchanges), 0);
             }
@@ -2317,14 +2316,16 @@ pub(crate) mod tests {
     fn setup(
         env: &racer_io::Env,
     ) -> (
-        Rc<flow_control::Quotas<AdmissionPolicy>>,
+        Rc<crate::admission::Quotas>,
         Rc<Reactor>,
         HttpIo,
         RequestScope,
     ) {
-        let admission = Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(
-            crate::test_support::cluster::config(false).limits,
-        )));
+        let admission = Rc::new(flow_control::Quotas::new(
+            crate::admission::AdmissionPolicy::new(
+                crate::test_support::cluster::config(false).limits,
+            ),
+        ));
         let reactor = Rc::new(Reactor::new(admission.clone(), env));
         let io = new_io(
             reactor.clone(),

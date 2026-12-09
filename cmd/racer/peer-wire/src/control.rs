@@ -1,9 +1,9 @@
-//! Signed control-phase chains; native transport state and policy remain outside.
+//! Control-phase proof chains; native transport state and policy remain outside.
 
 use crate::*;
 use racer_wire::control::RailId;
 
-/// Exact signed correlation fields shared by every phase of a payload exchange.
+/// Exact correlation fields shared by every phase of a payload exchange.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Binding {
     /// Digest of the complete request proof envelope.
@@ -18,7 +18,7 @@ pub struct Binding {
     /// Nonzero authenticated membership epoch.
     pub membership: u64,
 
-    /// Absolute signed deadline in milliseconds.
+    /// Absolute authenticated deadline in milliseconds.
     pub deadline: u64,
 
     /// Selected transport rail.
@@ -121,9 +121,9 @@ impl Binding {
         Ok(h)
     }
 
-    /// Sign the next phase against the previous exact signed-head digest.
+    /// Stamp the next phase against the previous exact proof digest.
     #[allow(clippy::too_many_arguments)]
-    pub fn sign(
+    pub fn authenticate(
         &self,
         signatures: &Signatures,
         to: &NodeId,
@@ -131,10 +131,10 @@ impl Binding {
         previous: &[u8; 32],
         length: usize,
         extensions: Vec<Header>,
-    ) -> Result<SignedHead> {
+    ) -> Result<AuthenticatedHead> {
         let mut h = self.head(&signatures.ctx().clock, phase, previous, length, extensions)?;
         push(&mut h, "racer-receiver", &to.0);
-        signatures.sign(h)
+        signatures.authenticate(h)
     }
 
     /// Check deadline, phase, exact correlation fields, signer, and proof in order.
@@ -144,7 +144,7 @@ impl Binding {
         &self,
         signatures: &Signatures,
         from: &NodeId,
-        signed: SignedHead,
+        authenticated: AuthenticatedHead,
         allowed: &[Phase],
         previous: &[u8; 32],
         length: usize,
@@ -153,7 +153,7 @@ impl Binding {
         {
             return Err(Error::DeadlineExceeded);
         }
-        let kind = field(&signed.head, "racer-kind")?;
+        let kind = field(&authenticated.head, "racer-kind")?;
         let phase = *allowed
             .iter()
             .find(|phase| kind == format!("payload-v1-{}", phase.name()))
@@ -164,29 +164,32 @@ impl Binding {
             .map(|name| {
                 Ok(Header::new(
                     *name,
-                    signed.head.unique(name)?.ok_or(Error::Unauthorized)?,
+                    authenticated
+                        .head
+                        .unique(name)?
+                        .ok_or(Error::Unauthorized)?,
                 ))
             })
             .collect::<Result<Vec<_>>>()?;
         agrees(
-            &signed.head,
+            &authenticated.head,
             &self.head(&signatures.ctx().clock, phase, previous, length, extensions)?,
             false,
         )?;
-        if node_field(&signed.head, "racer-signer")? != *from {
+        if node_field(&authenticated.head, "racer-signer")? != *from {
             return Err(Error::Unauthorized);
         }
-        Ok((signatures.verify_proof(signed)?, phase))
+        Ok((signatures.verify_proof(authenticated)?, phase))
     }
 
     /// Parse unverified acceptance fields; parsing alone grants no authority.
-    pub fn parse_accept(signed: &SignedHead) -> Result<Self> {
+    pub fn parse_accept(authenticated: &AuthenticatedHead) -> Result<Self> {
         fn a<const N: usize>(h: &MessageHead, n: &str) -> Result<[u8; N]> {
             decode_binary(field(h, n)?.as_bytes())?
                 .try_into()
                 .map_err(|_| Error::InvalidRequest)
         }
-        let h = &signed.head;
+        let h = &authenticated.head;
         Ok(Self {
             request: a(h, "racer-payload-request")?,
             response: a(h, "racer-payload-response")?,
@@ -206,6 +209,6 @@ impl Binding {
 pub fn envelope_digest(auth: &ForwardedHead) -> Result<[u8; 32]> {
     let mut hash = Sha256::new();
     hash.update(b"racer-peer-v4/payload-envelope\0");
-    hash.update(signed_digest(&auth.original)?);
+    hash.update(proof_digest(&auth.original)?);
     Ok(hash.finalize().into())
 }

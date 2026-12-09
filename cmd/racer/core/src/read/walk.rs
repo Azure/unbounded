@@ -1,7 +1,8 @@
 //! Sans-IO acquisition of one page: [`Fill`] drives one `CandidateWalk`
 //! per membership epoch, and the caller performs each [`Action`].
 
-pub use crate::liveness::Rank0State;
+use super::acquisition::{Authority, Awaiting, Done, Held, Phase};
+use super::effect::EffectId;
 use crate::read::budget::AcquisitionBudget;
 use crate::read::{
     Error, OperationKind, ProbeOutcome, ResponseKind, Result, Source, VisitOrder, classify,
@@ -24,16 +25,11 @@ pub enum RouteMode {
     SharedRoute,
     /// The probe owns a partitioned child budget and forwards all of it.
     FundedRoute,
-    /// A pinned single-link direct exchange used by hedging.
-    DirectHedge,
 }
 
-/// Carry-over from a completed hedge, or from a stale-membership retry.
+/// Carry-over from a stale-membership retry.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Continuation {
-    /// The first visited owner was already asked by the hedge primary.
-    pub primary_consumed: bool,
-    pub primary_outcome: Option<ProbeOutcome>,
     /// Every probe uses a bounded, partitioned route.
     pub bounded_routes: bool,
 }
@@ -56,41 +52,28 @@ pub(crate) struct WalkConfig {
     /// Predecessors (bit `c` for rank `c`) asked under version - 1, where they held the same rank,
     /// so one that has not adopted the current version still serves.
     pub previous: u8,
-    /// Lineage targets per owner rank, funded from slack only: without slack the walk funds exactly
-    /// as before.
-    pub lineage: [u8; MAX_HANDOFF],
-    /// The first `granted` handoff targets (successors, then lineage) are asked copy-only on their
-    /// own grant, never the walk's budget, so a delegated rank 0 keeps its origin credit.
+    /// The first `granted` handoff targets are asked copy-only on their own grant, never the
+    /// walk's budget, so a delegated rank 0 keeps its origin credit.
     pub granted: usize,
     /// Send a run of granted probes at once ([`Step::Granted`]). Only a copy changes the walk, so their order cannot matter.
     pub parallel_granted: bool,
-    /// What this owner knows about rank 0's acquisition: `Overdue` makes a rank 0 timeout grant
-    /// authority, `Failed` makes [`Outcome::Failed`] withhold it.
-    pub rank0: Rank0State,
 }
 
-/// Attempts granted to one successor probe.
-pub const SUCCESSOR_GRANT_ATTEMPTS: u32 = 1;
+/// Attempts granted to one granted handoff probe.
+pub const GRANT_ATTEMPTS: u32 = 1;
 
-/// Divides a successor probe's time share so it takes at most a fifth.
-pub(crate) const SUCCESSOR_SHARE_DIVISOR: u32 = 4;
+/// Divides a granted probe's time share so it takes at most a fifth.
+pub(crate) const GRANT_SHARE_DIVISOR: u32 = 4;
 
 /// Most previous-membership owners one walk asks (the replica count).
 pub const MAX_HANDOFF: usize = 3;
 
-/// Most lineage targets one owner walk asks. Granted probes go out at once, so more targets add
-/// exchanges, not latency.
-pub const MAX_LINEAGE: usize = 6;
-
-/// Most handoff targets: successor targets plus lineage targets.
-pub(crate) const MAX_TARGETS: usize = REPLICAS_BELOW + MAX_LINEAGE;
-
-/// Later owners an owner can have (successor targets).
-const REPLICAS_BELOW: usize = MAX_HANDOFF - 1;
+/// Most handoff targets.
+pub(crate) const MAX_TARGETS: usize = MAX_HANDOFF;
 
 /// The fresh grant a granted probe spends.
 pub fn granted_budget(deadline: Instant) -> AcquisitionBudget {
-    AcquisitionBudget::new(deadline, SUCCESSOR_GRANT_ATTEMPTS)
+    AcquisitionBudget::new(deadline, GRANT_ATTEMPTS)
 }
 
 /// Fewest attempts a non-owner funds an out-of-order Acquire to `canonical`
@@ -153,98 +136,6 @@ fn handoff_targets<N: PartialEq + Copy + Default>(
         .collect()
 }
 
-/// Later owners that arrived before the owner at `rank`. Under rendezvous hashing they could only
-/// have outranked it, and fetched the page, before it arrived. Equal or unknown arrivals never
-/// qualify.
-fn lineage_targets<N: Copy + Default>(
-    owners: &[N],
-    since: &[Option<u32>],
-    rank: usize,
-) -> ArrayVec<N, MAX_HANDOFF> {
-    let Some(Some(mine)) = since.get(rank).copied() else {
-        return ArrayVec::new();
-    };
-    owners
-        .iter()
-        .zip(since)
-        .skip(rank + 1)
-        .filter(|(_, s)| s.is_some_and(|s| s < mine))
-        .map(|(n, _)| *n)
-        .take(MAX_HANDOFF)
-        .collect()
-}
-
-/// Demoted members (ranked just below the owners) that arrived before the owner at `rank` and were
-/// owners then: fewer than [`MAX_HANDOFF`] members above them had arrived. Unknown arrivals count
-/// as present; members whose arrival is `oldest` (the chain start) always qualify.
-fn demoted_targets<N: Copy + Default>(
-    since: &[Option<u32>],
-    demoted: &[N],
-    demoted_since: &[Option<u32>],
-    rank: usize,
-    oldest: Option<u32>,
-) -> ArrayVec<N, MAX_LINEAGE> {
-    let Some(Some(mine)) = since.get(rank).copied() else {
-        return ArrayVec::new();
-    };
-    let above = |k: usize, arrival: u32| {
-        since
-            .iter()
-            .chain(&demoted_since[..k])
-            .filter(|s| s.is_none_or(|s| s <= arrival))
-            .count()
-    };
-    demoted
-        .iter()
-        .zip(demoted_since)
-        .enumerate()
-        .filter_map(|(k, (n, s))| {
-            let arrival = (*s)?;
-            let unknown = oldest == Some(arrival);
-            (arrival < mine && (unknown || above(k, arrival) < MAX_HANDOFF)).then_some(*n)
-        })
-        .take(MAX_LINEAGE)
-        .collect()
-}
-
-/// How many leading `handoff` targets are in `granted`.
-fn granted_prefix<N: PartialEq>(handoff: &[N], granted: &[N]) -> usize {
-    handoff.iter().take_while(|n| granted.contains(n)).count()
-}
-
-/// [`lineage_targets`] counts for every owner rank.
-fn lineage_counts(since: &[Option<u32>]) -> [u8; MAX_HANDOFF] {
-    let mut counts = [0; MAX_HANDOFF];
-    for (rank, count) in counts.iter_mut().enumerate() {
-        if let Some(Some(mine)) = since.get(rank) {
-            *count = since[rank + 1..]
-                .iter()
-                .filter(|s| s.is_some_and(|s| s < *mine))
-                .count()
-                .min(MAX_HANDOFF) as u8;
-        }
-    }
-    counts
-}
-
-/// Lineage targets first, then version - 1 targets while fewer than [`MAX_HANDOFF`] are listed
-/// (those spend the walk's budget).
-fn merge_handoff<N: PartialEq + Copy + Default>(
-    previous: &[N],
-    lineage: &[N],
-) -> ArrayVec<N, MAX_TARGETS> {
-    let mut targets: ArrayVec<N, MAX_TARGETS> = lineage.iter().take(MAX_LINEAGE).copied().collect();
-    for n in previous {
-        if targets.len() >= MAX_HANDOFF {
-            break;
-        }
-        if !targets.contains(n) {
-            let _ = targets.try_push(*n);
-        }
-    }
-    targets
-}
-
 /// One probe the caller must perform.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Probe {
@@ -298,8 +189,6 @@ pub enum OriginReason {
     Rank0Self,
     /// Rank 0 answered that it holds no copy (or not this version).
     Rank0Miss,
-    /// Rank 0 timed out or was refused for load, and its watch is overdue.
-    Rank0Overdue,
     /// Rank 0 answered that its own acquisition failed.
     Rank0Failed,
     /// Rank 0 itself shed the probe.
@@ -320,7 +209,6 @@ impl OriginReason {
         match self {
             Self::Rank0Self => "rank0_self",
             Self::Rank0Miss => "rank0_miss",
-            Self::Rank0Overdue => "rank0_overdue",
             Self::Rank0Failed => "rank0_failed",
             Self::Rank0Shed => "rank0_shed",
             Self::Rank0Unreachable => "rank0_unreachable",
@@ -331,12 +219,13 @@ impl OriginReason {
     }
 
     /// The reason a rank 0 probe ending in `outcome` gives, before the walk normalizes it.
-    fn of(outcome: Outcome) -> Self {
-        match outcome {
+    /// `None` for outcomes that withhold origin authority (rank 0 is busy or unanswered).
+    fn of(outcome: Outcome) -> Option<Self> {
+        Some(match outcome {
             Outcome::TimedOut
             | Outcome::Fetching
             | Outcome::Probe(ProbeOutcome::Overloaded)
-            | Outcome::Transport(ProbeOutcome::Overloaded) => Self::Rank0Overdue,
+            | Outcome::Transport(ProbeOutcome::Overloaded) => return None,
             Outcome::Failed => Self::Rank0Failed,
             Outcome::Shed => Self::Rank0Shed,
             Outcome::Copy
@@ -349,7 +238,7 @@ impl OriginReason {
             Outcome::Probe(ProbeOutcome::UnusableCopy)
             | Outcome::Transport(ProbeOutcome::UnusableCopy) => Self::Rank0Unusable,
             Outcome::StaleMembership | Outcome::StaleDestination => Self::Rank0Stale,
-        }
+        })
     }
 }
 
@@ -466,7 +355,6 @@ impl CandidateWalk {
     fn start(&mut self, budget: &AcquisitionBudget) {
         if self.config.rank.is_none()
             && !self.config.continuation.bounded_routes
-            && !self.config.continuation.primary_consumed
             && self.order.get(0).is_some_and(|first| {
                 first > 0 && budget.remaining_attempts() < owner_funding_min(first)
             })
@@ -485,7 +373,7 @@ impl CandidateWalk {
             .sum()
     }
 
-    /// What every later visit needs to still reach origin; lineage credits are slack beyond this.
+    /// What every later visit needs to still reach origin.
     fn later_reserve(&self, index: usize) -> u32 {
         (index + 1..self.count)
             .filter_map(|later| self.target(later))
@@ -511,184 +399,178 @@ impl CandidateWalk {
             self.started = true;
             self.start(budget);
         }
-        let rank = self.config.rank;
-        let continuation = self.config.continuation;
-        while let Some(canonical) = self.target(self.index) {
+        if let Some(canonical) = self.target(self.index) {
             let index = self.index;
             let handoff = canonical >= self.config.owners;
             let granted = handoff && canonical - self.config.owners < self.config.granted;
             if granted && self.config.parallel_granted {
-                // Every granted target from here on, at once.
-                let remaining_opportunities =
-                    (self.count - index + 1) as u32 + SUCCESSOR_SHARE_DIVISOR;
-                let mut probes = Vec::new();
-                while let Some(canonical) = self.target(self.index)
-                    && canonical >= self.config.owners
-                    && canonical - self.config.owners < self.config.granted
-                {
-                    probes.push(Probe {
-                        index: self.index,
-                        canonical,
-                        mode: Mode::CopyOnly,
-                        remaining_opportunities,
-                        route: RouteMode::FundedRoute,
-                        previous: false,
-                    });
-                    self.index += 1;
-                }
-                self.batch = probes.len();
-                return Ok(Step::Granted(probes));
+                return Ok(self.granted_batch(index));
             }
             if granted {
-                // A successor probe spends its own grant, never the walk's.
-                let child = AcquisitionBudget::new(budget.deadline(), SUCCESSOR_GRANT_ATTEMPTS);
-                self.pending = Some(Pending {
-                    bounded: Some(child),
-                    handoff: true,
-                    delegated: false,
-                    rank0: false,
-                    previous: false,
-                    granted: true,
-                });
-                return Ok(Step::Probe(Probe {
-                    index,
-                    canonical,
-                    mode: Mode::CopyOnly,
-                    // A short time share: the requester waits on this.
-                    remaining_opportunities: (self.count - index + 1) as u32
-                        + SUCCESSOR_SHARE_DIVISOR,
-                    route: RouteMode::FundedRoute,
-                    previous: false,
-                }));
+                return Ok(self.granted_probe(budget, index, canonical));
             }
-            // The delegation leaves one credit per later predecessor and one for this owner's
-            // origin; handoff probes reserve none.
-            let left = rank.map_or(0, |rank| rank.min(2).saturating_sub(index)) as u32;
-            if handoff && budget.remaining_attempts() < 2 {
-                break;
+            if let Some(step) = self.probe(budget, index, canonical, handoff)? {
+                return Ok(step);
             }
-            // A predecessor that held the same rank under the previous membership is asked under
-            // it.
-            let previous = !handoff
-                && rank.is_some()
-                && self.config.page_operation
-                && canonical < 8
-                && self.config.previous & (1 << canonical) != 0;
-            // An owner above rank 0 asks rank 0 to acquire, so concurrent misses coalesce in rank
-            // 0's flight; it costs the exchange plus rank 0's origin credit ([`owner_funding`]).
-            let delegated = rank.is_some_and(|rank| rank > 0)
-                && canonical == 0
-                && self.config.page_operation
-                && budget.remaining_attempts() >= left + 2;
-            if continuation.primary_consumed && index == 0 {
-                let outcome = continuation
-                    .primary_outcome
-                    .unwrap_or(ProbeOutcome::Unreachable);
-                self.saw_version |= outcome == ProbeOutcome::VersionUnavailable;
-                self.saw_transient |= transient(outcome);
-                self.index += 1;
-                continue;
-            }
-            // With only the sender attempt left, a page Acquire would carry zero remote credits and
-            // reject before checking disk/pending copies. Spend the last route on local copies,
-            // never new acquisition.
-            let copy_only = (rank.is_some() && !delegated)
-                || (!continuation.bounded_routes
-                    && budget.remaining_attempts() == 1
-                    && self.config.page_operation);
-            let mode = if copy_only {
-                Mode::CopyOnly
-            } else {
-                Mode::Acquire
-            };
-            let count = self.count;
-            // A delegating owner with handoff or lineage targets forwards spare credits so rank 0
-            // can ask them too.
-            let spare_for = if self.config.handoff > 0 {
-                MAX_HANDOFF as u32
-            } else {
-                u32::from(self.config.lineage[0])
-            };
-            let spare = if delegated && spare_for > 0 {
-                (budget.remaining_attempts() - (left + 2)).min(spare_for)
-            } else {
-                0
-            };
-            let owner_attempts = 1 + u32::from(delegated) + spare;
-            let bounded = if delegated {
-                // The delegation decides whether rank 0 fetches for everyone.
-                Some(budget.partition(owner_attempts)?)
-            } else if continuation.bounded_routes
-                || (rank.is_none()
-                    && !copy_only
-                    && (canonical > index
-                        || (shared_share_short(budget, canonical, count - index)
-                            && !self.saw_busy))
-                    && budget.remaining_attempts() >= owner_funding_min(canonical))
-            {
-                // Fund by the destination's canonical rank, preferring the funding that lets it
-                // delegate (plus lineage credits), but only from slack so later visits keep their
-                // credits.
-                let lineage = self
-                    .config
-                    .lineage
-                    .get(canonical)
-                    .map_or(0, |n| u32::from(*n))
-                    + if canonical > 0 {
-                        u32::from(self.config.lineage[0])
-                    } else {
-                        0
-                    };
-                let attempts = if rank.is_some() {
-                    owner_attempts
-                } else if lineage > 0
-                    && budget.remaining_attempts()
-                        >= owner_funding(canonical) + lineage + self.later_reserve(index)
-                {
-                    owner_funding(canonical) + lineage
-                } else if budget.remaining_attempts()
-                    >= owner_funding(canonical) + self.later_minimum(index)
-                {
-                    owner_funding(canonical)
-                } else {
-                    owner_funding_min(canonical)
-                };
-                if budget.remaining_attempts() < attempts {
-                    // Never send an Acquire whose receiver cannot probe its
-                    // predecessors and still exercise origin authority.
-                    self.saw_transient = true;
-                    self.funding = true;
-                    break;
-                }
-                Some(budget.partition(attempts)?)
-            } else {
-                None
-            };
-            let funded =
-                continuation.bounded_routes || delegated || (rank.is_none() && bounded.is_some());
-            self.pending = Some(Pending {
-                bounded,
-                handoff,
-                delegated,
-                rank0: rank.is_some() && canonical == 0 && !handoff && self.config.page_operation,
-                previous,
-                granted: false,
-            });
-            return Ok(Step::Probe(Probe {
-                index,
-                canonical,
-                mode,
-                remaining_opportunities: (count - index + usize::from(rank.is_some())) as u32,
-                route: if funded {
-                    RouteMode::FundedRoute
-                } else {
-                    RouteMode::SharedRoute
-                },
-                previous,
-            }));
         }
         self.done = true;
         Ok(Step::End(self.finish()))
+    }
+
+    /// Every granted target from `index` on, at once.
+    fn granted_batch(&mut self, index: usize) -> Step {
+        let remaining_opportunities = (self.count - index + 1) as u32 + GRANT_SHARE_DIVISOR;
+        let mut probes = Vec::new();
+        while let Some(canonical) = self.target(self.index)
+            && canonical >= self.config.owners
+            && canonical - self.config.owners < self.config.granted
+        {
+            probes.push(Probe {
+                index: self.index,
+                canonical,
+                mode: Mode::CopyOnly,
+                remaining_opportunities,
+                route: RouteMode::FundedRoute,
+                previous: false,
+            });
+            self.index += 1;
+        }
+        self.batch = probes.len();
+        Step::Granted(probes)
+    }
+
+    /// One granted target, probed on its own grant.
+    fn granted_probe(
+        &mut self,
+        budget: &AcquisitionBudget,
+        index: usize,
+        canonical: usize,
+    ) -> Step {
+        // A successor probe spends its own grant, never the walk's.
+        let child = AcquisitionBudget::new(budget.deadline(), GRANT_ATTEMPTS);
+        self.pending = Some(Pending {
+            bounded: Some(child),
+            handoff: true,
+            delegated: false,
+            rank0: false,
+            previous: false,
+            granted: true,
+        });
+        Step::Probe(Probe {
+            index,
+            canonical,
+            mode: Mode::CopyOnly,
+            // A short time share: the requester waits on this.
+            remaining_opportunities: (self.count - index + 1) as u32 + GRANT_SHARE_DIVISOR,
+            route: RouteMode::FundedRoute,
+            previous: false,
+        })
+    }
+
+    /// An owner or handoff probe funded from `budget`, or `None` when the walk cannot fund it.
+    fn probe(
+        &mut self,
+        budget: &mut AcquisitionBudget,
+        index: usize,
+        canonical: usize,
+        handoff: bool,
+    ) -> Result<Option<Step>> {
+        let rank = self.config.rank;
+        let continuation = self.config.continuation;
+        // The delegation leaves one credit per later predecessor and one for this owner's
+        // origin; handoff probes reserve none.
+        let left = rank.map_or(0, |rank| rank.min(2).saturating_sub(index)) as u32;
+        if handoff && budget.remaining_attempts() < 2 {
+            return Ok(None);
+        }
+        // A predecessor that held the same rank under the previous membership is asked under
+        // it.
+        let previous = !handoff
+            && rank.is_some()
+            && self.config.page_operation
+            && canonical < 8
+            && self.config.previous & (1 << canonical) != 0;
+        // An owner above rank 0 asks rank 0 to acquire, so concurrent misses coalesce in rank
+        // 0's flight; it costs the exchange plus rank 0's origin credit ([`owner_funding`]).
+        let delegated = rank.is_some_and(|rank| rank > 0)
+            && canonical == 0
+            && self.config.page_operation
+            && budget.remaining_attempts() >= left + 2;
+        // With only the sender attempt left, a page Acquire would carry zero remote credits and
+        // reject before checking disk/pending copies. Spend the last route on local copies,
+        // never new acquisition.
+        let copy_only = (rank.is_some() && !delegated)
+            || (!continuation.bounded_routes
+                && budget.remaining_attempts() == 1
+                && self.config.page_operation);
+        let mode = if copy_only {
+            Mode::CopyOnly
+        } else {
+            Mode::Acquire
+        };
+        let count = self.count;
+        // A delegating owner with handoff targets forwards spare credits so rank 0 can ask
+        // them too.
+        let spare = if delegated && self.config.handoff > 0 {
+            (budget.remaining_attempts() - (left + 2)).min(MAX_HANDOFF as u32)
+        } else {
+            0
+        };
+        let owner_attempts = 1 + u32::from(delegated) + spare;
+        let bounded = if delegated {
+            // The delegation decides whether rank 0 fetches for everyone.
+            Some(budget.partition(owner_attempts)?)
+        } else if continuation.bounded_routes
+            || (rank.is_none()
+                && !copy_only
+                && (canonical > index
+                    || (shared_share_short(budget, canonical, count - index) && !self.saw_busy))
+                && budget.remaining_attempts() >= owner_funding_min(canonical))
+        {
+            // Fund by the destination's canonical rank, preferring the funding that lets it
+            // delegate, but only from slack so later visits keep their credits.
+            let attempts = if rank.is_some() {
+                owner_attempts
+            } else if budget.remaining_attempts()
+                >= owner_funding(canonical) + self.later_minimum(index)
+            {
+                owner_funding(canonical)
+            } else {
+                owner_funding_min(canonical)
+            };
+            if budget.remaining_attempts() < attempts {
+                // Never send an Acquire whose receiver cannot probe its
+                // predecessors and still exercise origin authority.
+                self.saw_transient = true;
+                self.funding = true;
+                return Ok(None);
+            }
+            Some(budget.partition(attempts)?)
+        } else {
+            None
+        };
+        let funded =
+            continuation.bounded_routes || delegated || (rank.is_none() && bounded.is_some());
+        self.pending = Some(Pending {
+            bounded,
+            handoff,
+            delegated,
+            rank0: rank.is_some() && canonical == 0 && !handoff && self.config.page_operation,
+            previous,
+            granted: false,
+        });
+        Ok(Some(Step::Probe(Probe {
+            index,
+            canonical,
+            mode,
+            remaining_opportunities: (count - index + usize::from(rank.is_some())) as u32,
+            route: if funded {
+                RouteMode::FundedRoute
+            } else {
+                RouteMode::SharedRoute
+            },
+            previous,
+        })))
     }
 
     /// Budget the pending probe spends: its bounded child, or the caller's.
@@ -766,7 +648,7 @@ impl CandidateWalk {
     ) -> Result<Option<End>> {
         let pending = self.pending.take().expect("no pending probe");
         if pending.rank0 {
-            self.rank0_seen = Some(OriginReason::of(outcome));
+            self.rank0_seen = OriginReason::of(outcome);
         }
         // A successor's grant is dropped: the walk's budget never grows.
         if let Some(bounded) = pending.bounded
@@ -777,13 +659,10 @@ impl CandidateWalk {
         let outcome = match outcome {
             Outcome::TimedOut => {
                 self.saw_busy |= !pending.handoff;
-                self.rank0_unanswered |= pending.rank0 && self.config.rank0 != Rank0State::Overdue;
+                self.rank0_unanswered |= pending.rank0;
                 Outcome::Transport(ProbeOutcome::Unreachable)
             }
-            Outcome::Failed => {
-                self.rank0_unanswered |= pending.rank0 && self.config.rank0 == Rank0State::Failed;
-                Outcome::Probe(ProbeOutcome::Unreachable)
-            }
+            Outcome::Failed => Outcome::Probe(ProbeOutcome::Unreachable),
             outcome => outcome,
         };
         if !pending.handoff
@@ -797,8 +676,8 @@ impl CandidateWalk {
             // not a missing owner ([`shared_share_short`]).
             self.saw_busy = true;
             // A congested route to rank 0 says nothing about rank 0's own fetch: like a timeout,
-            // leave the fetch to rank 0 unless it is overdue, so origin is not asked twice.
-            self.rank0_unanswered |= pending.rank0 && self.config.rank0 != Rank0State::Overdue;
+            // leave the fetch to rank 0, so origin is not asked twice.
+            self.rank0_unanswered |= pending.rank0;
         }
         self.index += 1;
         match outcome {
@@ -841,8 +720,7 @@ impl CandidateWalk {
             }
             // The route worked; the destination is busy.
             Outcome::Shed | Outcome::Fetching => {
-                // Rank 0 proved its fetch is running: leave it to rank 0, whatever its watch
-                // says (`Overdue` is about silence, which this answer disproves).
+                // Rank 0 proved its fetch is running: leave it to rank 0.
                 self.rank0_unanswered |= outcome == Outcome::Fetching && pending.rank0;
                 self.saw_busy = true;
                 self.saw_transient = true;
@@ -1042,14 +920,7 @@ pub fn plan_attempt(budget: &mut AcquisitionBudget, inputs: AttemptInputs) -> Re
     // Share bounds idle fallback. A separate nonrenewable local cap bounds every
     // exchange, even when no alternative is affordable.
     let share = now + (overall - now) / opportunities;
-    let attempt_end = now
-        + inputs
-            .attempt_timeout
-            .min(if inputs.route == RouteMode::DirectHedge {
-                (overall - now) / 3
-            } else {
-                overall - now
-            });
+    let attempt_end = now + inputs.attempt_timeout.min(overall - now);
     let idle = (share - now).min(attempt_end - now);
     let remote_attempts = if inputs.mode == Mode::Acquire {
         let credits = if inputs.route == RouteMode::FundedRoute {
@@ -1081,50 +952,6 @@ pub fn plan_attempt(budget: &mut AcquisitionBudget, inputs: AttemptInputs) -> Re
         complete_by,
         observation,
     })
-}
-
-/// Whether to hedge before direct-link availability is checked: a reader's
-/// page fill with two distinct owners visited first, and credits to spare.
-fn hedge_eligible(
-    page: bool,
-    owner: bool,
-    owners: &[u32],
-    first: usize,
-    second: usize,
-    budget: &AcquisitionBudget,
-) -> bool {
-    page && !owner
-        && owners.len() >= 2
-        && first == 0
-        && owners[first] != owners[second]
-        && budget.remaining_attempts() >= 3 + owner_funding_min(second)
-}
-
-/// Split the hedge's pinned direct budgets: (secondary, primary).
-pub fn hedge_budgets(
-    budget: &mut AcquisitionBudget,
-) -> Result<(AcquisitionBudget, AcquisitionBudget)> {
-    let secondary = budget.partition(1)?;
-    let primary = budget.partition(2)?;
-    Ok((secondary, primary))
-}
-
-/// Hedge race errors that fall back to the serial walk.
-pub fn hedge_fallback(error: Error) -> bool {
-    matches!(
-        error,
-        Error::Unavailable
-            | Error::Io
-            | Error::Os(_)
-            | Error::Overloaded
-            | Error::FlightFull
-            | Error::CorruptRecord
-            | Error::MissingKey
-            | Error::InvalidRequest
-            | Error::HeaderTooLarge
-            | Error::Unauthorized
-            | Error::Internal
-    )
 }
 
 #[cfg(test)]
@@ -1163,21 +990,16 @@ fn previous_fallback(owner: bool, retried: bool, previous_recent_member: bool) -
     !owner && !retried && previous_recent_member
 }
 
-// [`Fill`]: one read's acquisition as a sans-IO state machine. Production drives it from
-// `src/read/candidates.rs`, the simulator from `sim/src/node/world.rs`.
+// [`Fill`]: one read's acquisition as a sans-IO state machine, driven by the dataplane's
+// candidate policy.
 
 /// Previous owners that are not current members ([`Ranking::Previous`]).
 pub const NOT_MEMBER: u32 = u32::MAX;
-
-/// Members ranked just below the owners ([`Ranked::demoted`]).
-pub const DEMOTED: usize = topology::RETAINED_DEPTH - topology::REPLICAS;
 
 /// Inputs fixed for one [`Fill`].
 #[derive(Clone, Copy, Debug)]
 pub struct FillConfig {
     pub operation: OperationKind,
-    /// The fill races a hedge before its first walk (plaintext page fills).
-    pub hedge: bool,
     /// Stop after the walk: a copy is [`Action::Done`], origin authority is
     /// [`Action::Origin`], with no origin, remaining-copy or publish steps.
     pub walk_only: bool,
@@ -1209,17 +1031,9 @@ pub struct Ranked {
     pub owners: ArrayVec<u32, MAX_HANDOFF>,
     /// This node's canonical rank among `owners`, if it is one.
     pub rank: Option<usize>,
-    /// When each owner arrived in this node's membership chain.
-    pub since: [Option<u32>; MAX_HANDOFF],
     /// A non-owner's visit order (`visit_order`, `lineage_first`,
     /// `demote_unanswered`); ignored for owners.
     pub order: VisitOrder,
-    /// For an owner: members ranked just below the owners, and their
-    /// arrivals (empty without `demoted_targets`).
-    pub demoted: ArrayVec<u32, DEMOTED>,
-    pub demoted_since: [Option<u32>; DEMOTED],
-    /// The generation this node's membership chain began at (`demoted_targets`).
-    pub oldest: Option<u32>,
     /// Members of `version`.
     pub members: usize,
     /// [`Ranking::Previous`]: this node may ask predecessors under it.
@@ -1233,39 +1047,22 @@ impl Ranked {
             version,
             owners: owners.iter().copied().take(MAX_HANDOFF).collect(),
             rank,
-            since: [None; MAX_HANDOFF],
             order: VisitOrder::canonical(owners.len()),
-            demoted: ArrayVec::new(),
-            demoted_since: [None; DEMOTED],
-            oldest: None,
             members: 0,
             recent_member: false,
         }
     }
 }
 
-/// How a speculative hedge ended ([`Event::Hedge`]).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum HedgeEnd {
-    /// Not raced (disabled, ineligible, or not admitted).
-    NotStarted,
-    /// A contender returned a validated page.
-    Won,
-    /// Neither won: whether a contender was stale, the primary's outcome,
-    /// and the terminal error, if any.
-    Lost {
-        stale: bool,
-        primary: Option<ProbeOutcome>,
-        error: Option<Error>,
-    },
-}
-
 /// A peer's answer to [`Action::Probe`], before payload validation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Reply {
-    /// An authenticated response; `signed` when the destination itself, not
-    /// the destination itself signed it.
-    Answer { kind: ResponseKind, signed: bool },
+    /// An authenticated response; `authenticated` when the destination itself, not
+    /// the destination itself authenticated it.
+    Answer {
+        kind: ResponseKind,
+        authenticated: bool,
+    },
     /// Sent, but unanswered within the attempt's own time bound while the
     /// request's scope still runs.
     TimedOut,
@@ -1277,22 +1074,15 @@ pub enum Reply {
     },
 }
 
-/// What the caller learned, for [`Fill::on`].
+/// What the caller learned, for [`Fill::step`].
 #[derive(Clone, Debug)]
-pub enum Event<'a> {
+pub enum Event {
     /// The local tiers were checked.
     Start {
         local_hit: bool,
     },
     /// The ranking [`Action::Rank`] asked for.
     Ranked(Result<Ranked, Error>),
-    /// [`Action::Hints`]: successor hints for the page (oldest first) and
-    /// what this owner knows about rank 0's acquisition of it.
-    Hints {
-        hints: &'a [u32],
-        rank0: Rank0State,
-    },
-    Hedge(HedgeEnd),
     Reply(Reply),
     /// [`Action::Validate`]: `Ok(None)` for a usable copy.
     Validated(Result<Option<ProbeOutcome>, Error>),
@@ -1321,14 +1111,6 @@ pub enum Action {
     Rank {
         ranking: Ranking,
         version: Option<u64>,
-    },
-    /// Answer [`Event::Hints`].
-    Hints,
-    /// Race a hedge if enabled, `eligible`, and admitted.
-    Hedge {
-        eligible: bool,
-        first: usize,
-        second: usize,
     },
     /// Report the newest adopted membership; answer [`Event::Membership`].
     Refresh,
@@ -1369,21 +1151,7 @@ pub enum SilenceNote {
     },
 }
 
-/// What a probe of rank 0 says about its acquisition ([`crate::liveness::Rank0Watch`]).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Rank0Note {
-    Answered,
-    Failed,
-    TimedOut,
-    /// The exchange with rank 0 was refused for load (this node's peer admission or
-    /// connection cap, receive memory, or a transport `Overloaded`). Like `TimedOut` for this page,
-    /// so a page refused past its deadline still reaches origin, but never evidence that rank 0
-    /// itself is silent: it must not mark rank 0 overdue for every other page
-    /// ([`crate::liveness::Rank0Watch::busy`]).
-    Busy,
-}
-
-/// Facts from one [`Fill::on`] call for the caller's own state and counters.
+/// Facts from one [`Fill::step`] call for the caller's own state and counters.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Evidence {
     /// How the probe the event answered ended, when it was sent.
@@ -1392,7 +1160,6 @@ pub struct Evidence {
     pub granted: bool,
     pub rank0_probe: bool,
     pub silence: Option<SilenceNote>,
-    pub rank0: Option<Rank0Note>,
     /// [`Notes`] bits.
     pub notes: u16,
 }
@@ -1426,50 +1193,39 @@ impl Notes {
     pub const REMAINING: u16 = 1 << 12;
 }
 
-/// A handoff target's kind ([`Fill::target_kind`]).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum TargetKind {
-    Successor,
-    Lineage,
-    Demoted,
-    Handoff,
-}
-
 enum Walking {
     None,
     Candidates(CandidateWalk),
     Remaining(RemainingWalk),
 }
 
-/// Sans-IO state of one read's acquisition ([`Action`], [`Event`]).
-pub struct Fill {
-    config: FillConfig,
-    /// The plan still races a hedge before the first walk.
-    hedge: bool,
+/// One page read's acquisition as a sans-IO machine: the candidate walk, the rankings it refers
+/// to, the memberships a refresh or fallback adopts, the answer awaiting validation, and the
+/// outer origin and publish loop. The caller performs [`Effect`]s and answers each with an
+/// [`Input`] carrying the same [`EffectId`]; at most one effect is outstanding at a time.
+///
+/// Payloads stay with the interpreter: `R` is a ranking (the dataplane's candidate list), `M` a
+/// membership handle and `A` an authenticated peer answer. The acquired page itself is never held
+/// here; the machine only tracks whether the interpreter holds one.
+pub struct Fill<R = (), M = (), A = ()> {
+    pub(super) config: FillConfig,
     ranking: Ranking,
-    /// The pending [`Action::Refresh`] follows a lost hedge, not a probe.
-    hedge_refresh: bool,
     /// The walked ranking. Public fields are read-only to callers.
     pub version: u64,
     pub owners: ArrayVec<u32, MAX_HANDOFF>,
     pub rank: Option<usize>,
     order: VisitOrder,
     members: usize,
-    lineage: [u8; MAX_HANDOFF],
-    lineage_targets: ArrayVec<u32, MAX_LINEAGE>,
-    demoted: ArrayVec<u32, MAX_LINEAGE>,
     pub handoff: ArrayVec<u32, MAX_TARGETS>,
-    successors: usize,
     granted: usize,
     previous: u8,
-    rank0: Rank0State,
     /// This epoch's walk funds every probe on a bounded route.
     bounded: bool,
     continuation: Continuation,
     walk: Walking,
     probe: Option<Probe>,
-    /// The last answer was signed by its destination.
-    signed: bool,
+    /// The last answer was authenticated by its destination.
+    authenticated: bool,
     /// Across epochs. `funding`: the last walk could not fund a probe.
     pub retried: bool,
     pub fell_back: bool,
@@ -1494,33 +1250,51 @@ pub struct Fill {
     busy: u32,
     other: u32,
     out: Evidence,
+    /// The caller's ranking, until the walk verifies it.
+    pub(super) initial: Option<R>,
+    /// The walked ranking.
+    pub(super) current: Option<Held<R>>,
+    /// The previous membership's ranking a stale fallback walks.
+    pub(super) fallback: Option<Held<R>>,
+    /// The membership a refresh adopted.
+    pub(super) latest_membership: Option<M>,
+    /// Version - 1 while recent and listing this node, after a `Previous` ranking.
+    pub(super) recent_previous: Option<M>,
+    /// Version - 1 a refresh reported for a stale fallback.
+    pub(super) stale_previous: Option<M>,
+    /// The answer awaiting validation.
+    pub(super) answer: Option<A>,
+    /// Destination and send time of the outstanding probe.
+    pub(super) dest: u32,
+    pub(super) sent: Instant,
+    pub(super) phase: Phase,
+    pub(super) authority: Option<Authority>,
+    /// The interpreter holds an acquired page.
+    pub(super) copy: bool,
+    pub(super) pending: Option<(EffectId, Awaiting)>,
+    pub(super) started: bool,
+    pub(super) done: Option<Done>,
 }
 
-impl Fill {
-    pub fn new(config: FillConfig) -> Self {
+impl<R, M, A> Fill<R, M, A> {
+    /// An acquisition starting from the caller's ranking `initial`.
+    pub fn new(config: FillConfig, initial: R, now: Instant) -> Self {
         Self {
             config,
-            hedge: config.hedge && !config.walk_only,
             ranking: Ranking::Current,
-            hedge_refresh: false,
             version: 0,
             owners: ArrayVec::new(),
             rank: None,
             order: VisitOrder::canonical(0),
             members: 0,
-            lineage: [0; MAX_HANDOFF],
-            lineage_targets: ArrayVec::new(),
-            demoted: ArrayVec::new(),
             handoff: ArrayVec::new(),
-            successors: 0,
             granted: 0,
             previous: 0,
-            rank0: Rank0State::Unknown,
             bounded: false,
             continuation: Continuation::default(),
             walk: Walking::None,
             probe: None,
-            signed: false,
+            authenticated: false,
             retried: false,
             fell_back: false,
             fallback_denied: false,
@@ -1538,6 +1312,21 @@ impl Fill {
             busy: 0,
             other: 0,
             out: Evidence::default(),
+            initial: Some(initial),
+            current: None,
+            fallback: None,
+            latest_membership: None,
+            recent_previous: None,
+            stale_previous: None,
+            answer: None,
+            dest: 0,
+            sent: now,
+            phase: Phase::Walk,
+            authority: None,
+            copy: false,
+            pending: None,
+            started: false,
+            done: None,
         }
     }
 
@@ -1557,9 +1346,9 @@ impl Fill {
 
     /// Feed one event; returns the next action and what the event showed.
     #[inline]
-    pub fn on(
+    pub(super) fn step(
         &mut self,
-        event: Event<'_>,
+        event: Event,
         budget: &mut AcquisitionBudget,
         now: Instant,
     ) -> (Action, Evidence) {
@@ -1595,19 +1384,6 @@ impl Fill {
         }
     }
 
-    /// The kind of handoff target `i`.
-    pub fn target_kind(&self, i: usize) -> TargetKind {
-        if i < self.successors {
-            TargetKind::Successor
-        } else if i < self.granted && self.demoted.contains(&self.handoff[i]) {
-            TargetKind::Demoted
-        } else if i < self.granted && self.lineage_targets.contains(&self.handoff[i]) {
-            TargetKind::Lineage
-        } else {
-            TargetKind::Handoff
-        }
-    }
-
     fn page(&self) -> bool {
         self.config.operation == OperationKind::Page
     }
@@ -1623,7 +1399,7 @@ impl Fill {
 
     fn handle(
         &mut self,
-        event: Event<'_>,
+        event: Event,
         budget: &mut AcquisitionBudget,
         now: Instant,
     ) -> Result<Action> {
@@ -1631,7 +1407,7 @@ impl Fill {
             Event::Start { local_hit: true } => Ok(Action::Done(Ok(Source::Local))),
             Event::Start { .. } => Ok(self.rank_next(Ranking::Current, None)),
             Event::Ranked(ranked) => match self.ranking {
-                Ranking::Current => self.ranked(ranked?, budget),
+                Ranking::Current => self.on_ranked(ranked?, budget),
                 Ranking::Previous => {
                     if let (Ok(previous), Some(rank)) = (ranked, self.rank) {
                         let targets = handoff_targets(&previous.owners, &self.owners, rank);
@@ -1645,9 +1421,9 @@ impl Fill {
                             self.previous =
                                 same_rank_previous(&previous.owners, &self.owners, rank);
                         }
-                        self.handoff = merge_handoff(&targets, &self.lineage_targets);
+                        self.handoff = targets.iter().copied().collect();
                     }
-                    self.targets(budget)
+                    self.start_walk(budget)
                 }
                 Ranking::Fallback => self.fallback_ranked(ranked, budget, now),
                 Ranking::Authority => {
@@ -1660,55 +1436,12 @@ impl Fill {
                     })
                 }
             },
-            Event::Hints { hints, rank0 } => {
-                if let Some(rank) = self.rank {
-                    let targets = crate::read::hints::successor_targets(hints, &self.owners, rank);
-                    if !targets.is_empty() {
-                        (self.handoff, self.successors) =
-                            crate::read::hints::with_successors(&targets, &self.handoff);
-                    }
-                }
-                self.rank0 = rank0;
-                self.walk_or_hedge(budget)
-            }
-            Event::Hedge(end) => {
-                self.hedge = false;
-                match end {
-                    HedgeEnd::NotStarted => self.start_walk(budget),
-                    HedgeEnd::Won => Ok(self.walked(Source::Hedge)),
-                    HedgeEnd::Lost {
-                        stale,
-                        primary,
-                        error,
-                    } => {
-                        if let Some(error) = error
-                            && !hedge_fallback(error)
-                        {
-                            return Err(error);
-                        }
-                        // The lost race is evidence about the peers it asked.
-                        self.other = self.other.saturating_add(1);
-                        self.continuation = Continuation {
-                            primary_consumed: !stale,
-                            primary_outcome: (!stale)
-                                .then(|| primary.unwrap_or(ProbeOutcome::Unreachable)),
-                            bounded_routes: true,
-                        };
-                        if stale {
-                            // Refresh, or walk this epoch with bounded routes.
-                            self.hedge_refresh = true;
-                            return Ok(Action::Refresh);
-                        }
-                        self.start_walk(budget)
-                    }
-                }
-            }
             Event::Reply(reply) => self.reply(reply, budget),
             Event::Validated(result) => match result {
                 Ok(None) => self.complete(Outcome::Copy, budget),
                 Ok(Some(outcome)) => self.complete(Outcome::Probe(outcome), budget),
                 Err(error) => {
-                    self.pending();
+                    self.pending_probe();
                     self.out.outcome = Some(Err(error));
                     Err(error)
                 }
@@ -1753,12 +1486,11 @@ impl Fill {
 
     /// The page is ranked under the membership this read walks: build the
     /// owner's targets, then walk.
-    fn ranked(&mut self, ranked: Ranked, budget: &mut AcquisitionBudget) -> Result<Action> {
+    fn on_ranked(&mut self, ranked: Ranked, budget: &mut AcquisitionBudget) -> Result<Action> {
         if ranked.owners.is_empty() {
             return Err(Error::Unavailable);
         }
         let page = self.page();
-        let since = &ranked.since[..ranked.owners.len()];
         self.version = ranked.version;
         self.owners = ranked.owners.clone();
         self.rank = ranked.rank;
@@ -1768,101 +1500,27 @@ impl Fill {
         } else {
             ranked.order
         };
-        // Owners may ask later owners that arrived before them.
-        self.lineage = if !page {
-            [0; MAX_HANDOFF]
-        } else {
-            lineage_counts(since)
-        };
-        // Later owners that arrived earlier, then demoted members that were owners when they
-        // arrived.
-        self.lineage_targets = ArrayVec::new();
-        self.demoted = ArrayVec::new();
-        if let (Some(rank), true) = (ranked.rank, page) {
-            self.lineage_targets = lineage_targets(&ranked.owners, since, rank)
-                .iter()
-                .copied()
-                .take(MAX_LINEAGE)
-                .collect();
-            self.demoted = demoted_targets(
-                since,
-                &ranked.demoted,
-                &ranked.demoted_since[..ranked.demoted.len()],
-                rank,
-                ranked.oldest,
-            );
-            for n in self.demoted.iter() {
-                if !self.lineage_targets.contains(n) && self.lineage_targets.len() < MAX_LINEAGE {
-                    let _ = self.lineage_targets.try_push(*n);
-                }
-            }
-        }
-        self.handoff = self
-            .lineage_targets
-            .iter()
-            .copied()
-            .take(MAX_TARGETS)
-            .collect();
-        self.successors = 0;
+        self.handoff = ArrayVec::new();
         self.previous = 0;
         self.stale = 0;
-        self.rank0 = Rank0State::Unknown;
         // An owner also ranks the page under membership version - 1.
         if let (Some(_), true, Some(previous)) = (ranked.rank, page, ranked.version.checked_sub(1))
         {
             return Ok(self.rank_next(Ranking::Previous, Some(previous)));
         }
-        self.targets(budget)
-    }
-
-    /// The handoff targets are known: an owner adds its successor targets.
-    fn targets(&mut self, budget: &mut AcquisitionBudget) -> Result<Action> {
-        if self.rank.is_some() && self.page() {
-            return Ok(Action::Hints);
-        }
-        self.walk_or_hedge(budget)
-    }
-
-    fn walk_or_hedge(&mut self, budget: &mut AcquisitionBudget) -> Result<Action> {
-        if !self.hedge {
-            return self.start_walk(budget);
-        }
-        // The hedge asks the walk's first two owners, so `primary_consumed`
-        // skips exactly that owner.
-        let (first, second) = (
-            self.order.get(0).unwrap_or(0),
-            self.order.get(1).unwrap_or(0),
-        );
-        Ok(Action::Hedge {
-            eligible: hedge_eligible(
-                self.page(),
-                self.rank.is_some(),
-                &self.owners,
-                first,
-                second,
-                budget,
-            ),
-            first,
-            second,
-        })
+        self.start_walk(budget)
     }
 
     fn start_walk(&mut self, budget: &mut AcquisitionBudget) -> Result<Action> {
         let page = self.page();
-        // Successor targets come first, then lineage targets, each on its own
-        // grant; version - 1 targets after them spend the walk's credits, except at rank 0.
+        // Version - 1 targets spend the walk's credits, except at rank 0: rank 0 fetches for
+        // every owner that delegated to it, and a delegation carries only rank 0's origin
+        // credit, so every previous owner is asked on its own grant and a page that moved to
+        // newly joined owners is copied before origin is asked again.
         self.granted = if self.rank == Some(0) && page {
-            // Rank 0 fetches for every owner that delegated to it, and a delegation carries
-            // only rank 0's origin credit: every previous owner is asked on its own grant, so a
-            // page that moved to newly joined owners is copied before origin is asked again.
             self.handoff.len()
         } else {
-            self.successors
-                + if self.rank.is_some() {
-                    granted_prefix(&self.handoff[self.successors..], &self.lineage_targets)
-                } else {
-                    0
-                }
+            0
         };
         let continuation = std::mem::take(&mut self.continuation);
         self.bounded = continuation.bounded_routes;
@@ -1874,10 +1532,8 @@ impl Fill {
             continuation,
             handoff: self.handoff.len(),
             previous: self.previous,
-            lineage: self.lineage,
             granted: self.granted,
             parallel_granted: true,
-            rank0: self.rank0,
         }));
         self.next(budget)
     }
@@ -1912,13 +1568,16 @@ impl Fill {
     fn reply(&mut self, reply: Reply, budget: &mut AcquisitionBudget) -> Result<Action> {
         let probe = self.probe.expect("no probe outstanding");
         let page = self.page();
-        let no_refresh = self.pending();
+        let no_refresh = self.pending_probe();
         let remaining = matches!(self.walk, Walking::Remaining(_));
-        self.signed = false;
+        self.authenticated = false;
         let outcome = match reply {
-            Reply::Answer { kind, signed } => {
-                self.signed = signed;
-                if signed {
+            Reply::Answer {
+                kind,
+                authenticated,
+            } => {
+                self.authenticated = authenticated;
+                if authenticated {
                     // The destination answered this node: it is not hung. One that shed the request
                     // is busy.
                     let busy = matches!(kind, ResponseKind::Overloaded | ResponseKind::FlightFull);
@@ -1930,9 +1589,9 @@ impl Fill {
                 }
                 match kind {
                     // The destination itself shed the request (for example a hot-page owner).
-                    ResponseKind::Overloaded if signed => Outcome::Shed,
+                    ResponseKind::Overloaded if authenticated => Outcome::Shed,
                     // The destination is fetching the page and its flight is full.
-                    ResponseKind::FlightFull if signed => Outcome::Fetching,
+                    ResponseKind::FlightFull if authenticated => Outcome::Fetching,
                     ResponseKind::StaleMembership if remaining => {
                         self.out.outcome = Some(Err(Error::IncompatibleMembership));
                         return Err(Error::IncompatibleMembership);
@@ -1940,13 +1599,12 @@ impl Fill {
                     // A handoff target or a predecessor asked under the
                     // previous membership never refreshes.
                     ResponseKind::StaleMembership if no_refresh => Outcome::StaleMembership,
-                    ResponseKind::StaleMembership => {
-                        self.hedge_refresh = false;
-                        return Ok(Action::Refresh);
-                    }
+                    ResponseKind::StaleMembership => return Ok(Action::Refresh),
                     // Rank 0 itself answered that its own acquisition failed: leave the next
                     // attempt to it.
-                    ResponseKind::Unavailable if signed && self.out.rank0_probe => Outcome::Failed,
+                    ResponseKind::Unavailable if authenticated && self.out.rank0_probe => {
+                        Outcome::Failed
+                    }
                     kind if kind.has_payload() => return Ok(Action::Validate),
                     kind => match classify(
                         kind,
@@ -2028,7 +1686,7 @@ impl Fill {
 
     /// Note what the outstanding probe asked; true when a `StaleMembership`
     /// answer must not refresh.
-    fn pending(&mut self) -> bool {
+    fn pending_probe(&mut self) -> bool {
         match &self.walk {
             Walking::Candidates(walk) => {
                 let p = walk.pending.as_ref();
@@ -2063,34 +1721,8 @@ impl Fill {
         outcome: Outcome,
         budget: &mut AcquisitionBudget,
     ) -> Result<Action> {
-        self.pending();
+        self.pending_probe();
         self.out.outcome = Some(Ok(outcome));
-        // Only rank 0's own answer (or its silence) says anything about rank 0. An overload on
-        // the route to rank 0 (or by rank 0) withholds origin like a timeout does
-        // ([`CandidateWalk::complete`]), so it feeds the watch like a timeout too: otherwise
-        // repeated overloads would never advance the page to `Overdue` and origin would never be
-        // asked.
-        let overloaded = matches!(
-            outcome,
-            Outcome::Probe(ProbeOutcome::Overloaded) | Outcome::Transport(ProbeOutcome::Overloaded)
-        );
-        if self.out.rank0_probe && (self.signed || outcome == Outcome::TimedOut || overloaded) {
-            self.out.rank0 = match outcome {
-                Outcome::TimedOut => Some(Rank0Note::TimedOut),
-                Outcome::Probe(ProbeOutcome::Overloaded)
-                | Outcome::Transport(ProbeOutcome::Overloaded) => Some(Rank0Note::Busy),
-                Outcome::Failed => Some(Rank0Note::Failed),
-                // Rank 0 answered and is fetching: alive.
-                Outcome::Fetching => Some(Rank0Note::Answered),
-                Outcome::Copy
-                | Outcome::Probe(
-                    ProbeOutcome::CopyMiss
-                    | ProbeOutcome::VersionUnavailable
-                    | ProbeOutcome::Unreachable,
-                ) => Some(Rank0Note::Answered),
-                _ => None,
-            };
-        }
         self.walk_complete(outcome, budget)
     }
 
@@ -2141,29 +1773,18 @@ impl Fill {
         let action = match stale_action(self.retried, self.version, latest) {
             Ok(action) => action,
             Err(error) => {
-                if !self.hedge_refresh {
-                    self.pending();
-                    self.out.outcome = Some(Err(error));
-                }
+                self.pending_probe();
+                self.out.outcome = Some(Err(error));
                 return Err(error);
             }
         };
         let latest = latest.unwrap_or_default();
-        match (self.hedge_refresh, action) {
-            (true, StaleAction::Refresh) => {
-                self.note(Notes::REFRESH);
-                self.retried = true;
-                Ok(self.rank_next(Ranking::Current, Some(latest)))
-            }
-            (true, StaleAction::Skip) => {
-                self.note(Notes::STALE_SKIP);
-                self.start_walk(budget)
-            }
-            (false, StaleAction::Refresh) => {
+        match action {
+            StaleAction::Refresh => {
                 self.latest = latest;
                 self.complete(Outcome::StaleMembership, budget)
             }
-            (false, StaleAction::Skip) => {
+            StaleAction::Skip => {
                 let owner = self.rank.is_some();
                 // Fall back to version - 1 once, ranking it first: a node that owns the page there
                 // may not walk it, and keeps its wait.
@@ -2194,7 +1815,7 @@ impl Fill {
             // An owner's predecessor is behind.
             self.note(Notes::OWNER_STALE_SKIP);
         }
-        self.pending();
+        self.pending_probe();
         self.out.outcome = Some(Ok(Outcome::StaleDestination));
         let Walking::Candidates(walk) = &mut self.walk else {
             return Ok(Action::Idle);
@@ -2244,7 +1865,7 @@ impl Fill {
             let ranked = ranked.expect("allowed");
             self.stale += 1;
             self.note(Notes::STALE_SKIP | Notes::FALLBACK);
-            self.pending();
+            self.pending_probe();
             self.out.outcome = Some(Ok(Outcome::StaleDestination));
             if let Walking::Candidates(walk) = &mut self.walk {
                 walk.complete(budget, Outcome::StaleDestination)?;
@@ -2254,7 +1875,7 @@ impl Fill {
             self.walk = Walking::None;
             self.retried = true;
             self.continuation = Continuation::default();
-            return self.ranked(ranked, budget);
+            return self.on_ranked(ranked, budget);
         }
         let denied = ranked.is_ok();
         if denied {
@@ -2296,7 +1917,6 @@ impl Fill {
                 self.retried = true;
                 self.continuation = Continuation {
                     bounded_routes: self.bounded,
-                    ..Continuation::default()
                 };
                 Ok(self.rank_next(Ranking::Current, Some(self.latest)))
             }

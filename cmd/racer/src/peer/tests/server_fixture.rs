@@ -4,10 +4,10 @@ use crate::http::HttpIo;
 use crate::model::ExpiresAt;
 use crate::model::ObjectMetadata;
 use crate::model::PageEnvelope;
-use crate::peer::protocol as connection;
 use crate::runtime::Reactor;
 use crate::topology::Member;
 use crate::topology::Membership;
+use peer_wire as connection;
 use racer_crypto::{TAG_LEN, seal};
 use racer_wire::control::CacheId;
 use std::net::TcpListener;
@@ -178,7 +178,7 @@ fn send_tag_http_success_failure_drop_do_not_wait_for_crypto() {
             page: f.page.envelope().page.clone(),
             mode: protocol::FetchMode::CopyOnly,
         };
-        let (signed, _) = a.sign_request(local).unwrap();
+        let (signed, _) = a.authenticate_request(local).unwrap();
         let admitted = b.verify_request(signed).unwrap();
         let mut page = f.page.clone();
         page.provenance = Some(crate::telemetry::PeerProvenance {
@@ -188,7 +188,7 @@ fn send_tag_http_success_failure_drop_do_not_wait_for_crypto() {
             remote: C.as_bytes().try_into().unwrap(),
         });
         let response = b
-            .sign_response(
+            .authenticate_response(
                 admitted.binding(),
                 PeerResponse::Page {
                     metadata: f.metadata.clone(),

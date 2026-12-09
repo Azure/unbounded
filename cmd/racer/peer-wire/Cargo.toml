@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
 publish = false
-description = "Signed peer heads, ordered sessions, and forwarding proofs"
+description = "Peer heads, MAC-authenticated sessions, and exchange proofs"
 
 [features]
 test-util = []
@@ -14,8 +14,10 @@ http1 = { path = "../http" }
 racer-crypto = { path = "../crypto" }
 racer-wire = { path = "../wire" }
 racer-io = { path = "../io" }
+aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys"] }
 base64 = "0.22"
 sha2 = { version = "0.10", features = ["asm"] }
+zeroize = "1"
 
 [dev-dependencies]
 racer-crypto = { path = "../crypto", features = ["test-util"] }

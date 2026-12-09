@@ -99,7 +99,6 @@ pub mod cluster {
         Config {
             prefetch: Default::default(),
             send_tag_pair: None,
-            page_hedge: Default::default(),
             replica_selection: Default::default(),
             peer_admission: Default::default(),
             disk_page_entries: NonZeroUsize::new(65536),
@@ -160,22 +159,6 @@ pub mod cluster {
             origin: Default::default(),
             authority: None,
         }
-    }
-}
-
-/// Re-encodes a signed head so tests can mutate a private copy.
-pub(crate) fn clone_head(
-    head: &crate::peer::protocol::SignedHead,
-) -> crate::peer::protocol::SignedHead {
-    use crate::http::Codec;
-    use crate::peer::protocol;
-    use crate::peer::protocol::SignedHead;
-    let codec = Codec::new(protocol::MAX_HEAD);
-    let encoded = codec.encode_head(&head.head).unwrap();
-    SignedHead {
-        head: codec.decode_head(&encoded).unwrap().unwrap().0,
-        signature: head.signature.clone(),
-        chain: head.chain.clone(),
     }
 }
 
@@ -279,7 +262,6 @@ pub const SCENARIOS: &[&str] = &[
     "native-faults-warmed-peers",
     "refused-peer-connect-fallback",
     "shutdown-checkpoint-async-io",
-    "worker-subscriptions-contend",
     "completed-peer-dispatches-cancellation",
     "healthy-wide-page-reads",
     "listeners-survive-queue-pressure",
@@ -327,9 +309,6 @@ pub fn run(name: &str, seed: u64, steps: usize) -> std::result::Result<Run, Stri
             "shutdown-checkpoint-async-io" => {
                 fixed(dst_shutdown_checkpoint_uses_async_io_and_releases_all_shards)
             }
-            "worker-subscriptions-contend" => fixed(
-                scenarios::worker_subscriptions_contend_across_servers_and_recover_after_release,
-            ),
             "completed-peer-dispatches-cancellation" => {
                 fixed(scenarios::completed_peer_dispatches_do_not_exhaust_worker_cancellation)
             }

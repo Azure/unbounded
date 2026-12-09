@@ -48,7 +48,7 @@ impl Coverage {
                     "wall-jump",
                     "malformed-client",
                     "peer-replay",
-                    "peer-signature-corruption",
+                    "peer-mac-forgery",
                     "disk-corruption",
                     "verified-disk-hit",
                     "verified-memory-hit",

@@ -1395,9 +1395,9 @@ fn composes_http_and_optional_rdma_without_operational_side_effects() {
         );
         assert_eq!(
             Rc::strong_count(&crypto),
-            5,
-            "runtime, page facade, forwarding, and host-read delivery share one local crypto \
-             client; RDMA holds none"
+            4,
+            "runtime, page facade, and host-read delivery share one local crypto client; \
+             forwarding and RDMA hold none"
         );
         let second_admission = Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(
             config.limits.clone(),
@@ -3947,20 +3947,33 @@ fn assembly_applies_configured_client_request_timeout() {
             std::thread::yield_now();
         }
         assert_eq!(app.clients.active_connections(), 0);
+        // The close can also trail the connection count on a loaded host.
         let mut byte = [0];
-        assert_eq!(std::io::Read::read(&mut client, &mut byte).unwrap(), 0);
+        let read = loop {
+            match std::io::Read::read(&mut client, &mut byte) {
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        && std::time::Instant::now() < deadline =>
+                {
+                    runtime.reactor.poll_budgeted(64).unwrap();
+                    std::thread::yield_now();
+                }
+                result => break result.unwrap(),
+            }
+        };
+        assert_eq!(read, 0);
     }
 }
 
 #[test]
-fn worker_requesters_share_configured_admission_and_production_metrics() {
+fn worker_requesters_split_configured_admission_and_record_production_metrics() {
     use crate::telemetry::Event;
     use crate::telemetry::Gauge;
     let env = racer_io::Env::host();
     let mut config = crate::test_support::cluster::config(false);
     config.peer_admission = crate::peer::Config {
         total: 2,
-        per_peer: 1,
+        per_peer: 2,
         ..Default::default()
     };
     let node = Arc::new(
@@ -3974,12 +3987,14 @@ fn worker_requesters_share_configured_admission_and_production_metrics() {
     );
     let (first, _, _) = local_worker(&env, &config, &node, 0);
     let (second, _, _) = local_worker(&env, &config, &node, 1);
-    let a = first.peer_requester.admission();
-    let b = second.peer_requester.admission();
+    let a = first.peer_requester.link_health();
+    let b = second.peer_requester.link_health();
     let peer = NodeId("test-peer".into());
+    // Each worker admits its own share: one exchange per peer and in total.
     let permit = a.acquire(&peer).unwrap();
-    assert!(matches!(b.acquire(&peer), Err(Error::Overloaded)));
-    assert_eq!(node.metrics[1].1.count(Event::PeerAdmissionAccepted), 1);
+    assert!(matches!(a.acquire(&peer), Err(Error::Overloaded)));
+    let other = b.acquire(&peer).unwrap();
+    assert_eq!(node.metrics[1].1.count(Event::PeerAdmissionAccepted), 2);
     assert_eq!(node.metrics[1].1.count(Event::PeerAdmissionRejected), 1);
     assert_eq!(
         node.metrics[0].1.writer_count(Event::PeerAdmissionAccepted),
@@ -3987,23 +4002,21 @@ fn worker_requesters_share_configured_admission_and_production_metrics() {
     );
     assert_eq!(
         node.metrics[1].1.writer_count(Event::PeerAdmissionAccepted),
-        0
+        1
     );
     assert_eq!(
         node.metrics[0].1.writer_count(Event::PeerAdmissionRejected),
-        0
-    );
-    assert_eq!(
-        node.metrics[1].1.writer_count(Event::PeerAdmissionRejected),
         1
     );
-    assert_eq!(node.metrics[1].1.gauge(Gauge::PeerExchanges), 1);
+    assert_eq!(node.metrics[1].1.gauge(Gauge::PeerExchanges), 2);
     assert_eq!(node.metrics[1].1.gauge(Gauge::PeerAdmissionLimit), 2);
     permit.observe(crate::peer::Outcome::PeerFailure);
     assert_eq!(node.metrics[0].1.writer_count(Event::PeerLinkFailure), 1);
     assert_eq!(node.metrics[1].1.writer_count(Event::PeerLinkFailure), 0);
-    assert!(!b.available(&peer));
-    drop(permit);
+    // Workers keep separate peer health.
+    assert!(!a.available(&peer).unwrap());
+    assert!(b.available(&peer).unwrap());
+    drop((permit, other));
     assert_eq!(node.metrics[1].1.gauge(Gauge::PeerExchanges), 0);
 }
 
@@ -4022,46 +4035,6 @@ fn disabled_rdma_turn_does_not_refresh_inventory() {
     app.poll_native(&mut Context::from_waker(futures::task::noop_waker_ref()))
         .unwrap();
     assert_eq!(app.inventory_generation, generation);
-}
-
-#[test]
-fn workers_share_configured_page_hedge_slots_and_bytes() {
-    let clock = racer_io::SimClock::new(907);
-    let env = racer_io::Env::new(racer_io::Driver::Uring, clock.ctx(0));
-    let mut config = crate::test_support::cluster::config(false);
-    config.page_hedge.slots = 1;
-    let node = Arc::new(NodeState::on(env.ctx.clone()));
-    let (first, _, _) = local_worker(&env, &config, &node, 0);
-    let owner = first.coordinator.hedge_owner().unwrap();
-    let (mut second, _, _) = local_worker(&env, &config, &node, 1);
-    let permit = owner.acquire(crate::model::PAGE_BYTES as usize).unwrap();
-    let wake = Arc::new(crate::test_support::WakeCounter::default());
-    let waker = std::task::Waker::from(wake.clone());
-    let mut cx = Context::from_waker(&waker);
-    assert!(permit.delay(&mut cx).is_pending());
-    clock.advance(config.page_hedge.delay);
-    // No listener/checkpoint startup in this composition-only fixture. Alarms
-    // must still wake before unrelated unstarted services report unavailable.
-    assert_eq!(second.poll_services(&mut cx, 1), Err(Error::Unavailable));
-    assert!(wake.count() > 0);
-    assert!(permit.delay(&mut cx).is_ready());
-    assert!(matches!(
-        second
-            .coordinator
-            .hedge_owner()
-            .unwrap()
-            .acquire(crate::model::PAGE_BYTES as usize),
-        Err(Error::Overloaded)
-    ));
-    drop(permit);
-    assert!(
-        second
-            .coordinator
-            .hedge_owner()
-            .unwrap()
-            .acquire(crate::model::PAGE_BYTES as usize)
-            .is_ok()
-    );
 }
 
 #[test]

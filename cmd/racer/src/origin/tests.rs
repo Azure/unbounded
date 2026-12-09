@@ -64,7 +64,7 @@ impl OriginClient {
         &self,
         endpoint: &Endpoint,
         context: &OriginContext,
-        reservation: flow_control::Charge<AdmissionPolicy>,
+        reservation: crate::admission::Charge,
         scope: &RequestScope,
     ) -> Result<MetadataReply> {
         scope.check()?;
@@ -142,9 +142,7 @@ impl OriginClient {
             .await
     }
 }
-fn credentials(
-    admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
-) -> Rc<crate::security::CredentialCrypto> {
+fn credentials(admission: Rc<crate::admission::Quotas>) -> Rc<crate::security::CredentialCrypto> {
     use crate::security::CredentialCrypto;
     use racer_crypto::identity::KeyEpochs;
     use racer_crypto::identity::Keyring;
@@ -160,13 +158,7 @@ fn credentials(
         racer_io::WorkerCtx::host().rng,
     ))
 }
-fn client(
-    env: &racer_io::Env,
-) -> (
-    OriginClient,
-    Rc<flow_control::Quotas<AdmissionPolicy>>,
-    Rc<Reactor>,
-) {
+fn client(env: &racer_io::Env) -> (OriginClient, Rc<crate::admission::Quotas>, Rc<Reactor>) {
     let n = NonZeroUsize::new(32).unwrap();
     let bytes = NonZeroUsize::new(4 * PAGE_BYTES as usize).unwrap();
     let limits = Limits {
@@ -187,7 +179,9 @@ fn client(
         retained_snapshots: n,
         metadata_entries: n,
     };
-    let admission = Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(limits)));
+    let admission = Rc::new(flow_control::Quotas::new(
+        crate::admission::AdmissionPolicy::new(limits),
+    ));
     let reactor = Rc::new(Reactor::new(admission.clone(), env));
     let pool = Rc::new(crate::http::new_pool(reactor.clone(), admission.clone(), 2));
     let io = Rc::new(crate::http::new_io(
@@ -217,7 +211,7 @@ fn published_client(
     env: &racer_io::Env,
 ) -> (
     OriginClient,
-    Rc<flow_control::Quotas<AdmissionPolicy>>,
+    Rc<crate::admission::Quotas>,
     Rc<Reactor>,
     std::sync::Arc<crate::control::Snapshot>,
 ) {

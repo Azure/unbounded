@@ -39,12 +39,16 @@ mod health;
 mod metrics;
 pub mod primitives;
 mod samples;
+mod tracing;
 
 pub use diagnostics::*;
 pub use forensics::*;
 pub use health::*;
 pub use metrics::*;
 pub use samples::*;
+#[cfg(test)]
+pub(crate) use tracing::capture;
+pub use tracing::init as init_tracing;
 
 pub use server::CONNECTION_TIMEOUT;
 pub use server::MAX_CONNECTIONS;
@@ -165,7 +169,7 @@ impl Telemetry {
     pub fn attach_io(
         &self,
         reactor: Rc<Reactor>,
-        admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
+        admission: Rc<crate::admission::Quotas>,
     ) -> Result<()> {
         if self.io.get().is_some() {
             return Err(Error::InvalidConfiguration);

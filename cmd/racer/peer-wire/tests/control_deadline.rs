@@ -85,7 +85,7 @@ fn head_and_sign_reject_unmappable_deadlines() {
     let signatures = signatures_with(sim.ctx(0));
     let clock = signatures.ctx().clock.clone();
     binding(wall_seconds * 1000)
-        .sign(
+        .authenticate(
             &signatures,
             signatures.node(),
             Phase::Finish,
@@ -105,7 +105,7 @@ fn head_and_sign_reject_unmappable_deadlines() {
             Err(Error::Runtime(racer_io::Error::InvalidInput))
         ));
         assert!(matches!(
-            binding.sign(
+            binding.authenticate(
                 &signatures,
                 signatures.node(),
                 Phase::Finish,
@@ -136,7 +136,7 @@ fn representable_deadline_boundaries_preserve_verification_policy() {
             Some(deadline.to_string().as_bytes())
         );
         let signed = binding
-            .sign(
+            .authenticate(
                 &signatures,
                 signatures.node(),
                 Phase::Finish,
@@ -172,7 +172,7 @@ fn future_deadline_signs_and_verifies() {
         .unwrap(),
     );
     let signed = binding
-        .sign(
+        .authenticate(
             &signatures,
             signatures.node(),
             Phase::Finish,

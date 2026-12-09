@@ -13,7 +13,7 @@ impl server::Scope for RequestScope {
 /// abandoned connection futures because the reactor retains their buffers.
 pub struct DiagnosticIo {
     pub(crate) reactor: Rc<Reactor>,
-    admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
+    admission: Rc<crate::admission::Quotas>,
     /// `/debug/hardware` working set, helper stack, and result (`HARDWARE_BYTES` of
     /// `RESERVED_BYTES`). Each helper and its session share this charge, so it is
     /// returned only after this owner, every helper, and every response drop it.
@@ -22,7 +22,7 @@ pub struct DiagnosticIo {
 }
 
 /// Thread-safe hardware memory charge shared with detached discovery helpers.
-pub(crate) type HardwareCharge = Arc<flow_control::Charge<AdmissionPolicy>>;
+pub(crate) type HardwareCharge = Arc<crate::admission::Charge>;
 
 /// Portion of `RESERVED_BYTES` funding one hardware discovery, its helper
 /// stack, and its result.
@@ -31,16 +31,13 @@ pub(super) const HARDWARE_BYTES: usize =
 impl DiagnosticIo {
     /// Explicit startup acquisition, using the worker's already-budgeted reactor.
     /// Must run before ordinary request admission fills the memory quota.
-    pub fn attach(
-        reactor: Rc<Reactor>,
-        admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
-    ) -> Result<Self> {
+    pub fn attach(reactor: Rc<Reactor>, admission: Rc<crate::admission::Quotas>) -> Result<Self> {
         Self::attach_configured(reactor, admission, false)
     }
 
     pub(super) fn attach_configured(
         reactor: Rc<Reactor>,
-        admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
+        admission: Rc<crate::admission::Quotas>,
         binary: bool,
     ) -> Result<Self> {
         let slots = CONTROL_SLOTS
@@ -100,7 +97,7 @@ pub(super) fn serve<'a>(
 
 struct DiagnosticHandler<'a> {
     telemetry: &'a Telemetry,
-    admission: &'a flow_control::Quotas<AdmissionPolicy>,
+    admission: &'a crate::admission::Quotas,
     hardware: &'a HardwareCharge,
 }
 impl Handler for DiagnosticHandler<'_> {
@@ -492,11 +489,7 @@ pub(super) fn get(
         | "/debug/aead"
         | "/debug/decrypt-failures"
         | "/debug/send-tag"
-        | "/debug/terminal"
-        | "/debug/gate-events"
-        | "/debug/flight-expiry"
-        | "/debug/admission-final"
-        | "/debug/candidate-final" => (Response::Text, "", Event::DiagnosticFailures),
+        | "/debug/terminal" => (Response::Text, "", Event::DiagnosticFailures),
         _ => return Ok(Response::NotFound),
     };
     telemetry.metrics.record(event, 1);
@@ -517,16 +510,8 @@ pub(super) fn get(
         telemetry.failures.write_aead(&mut output)?;
     } else if path == "/debug/decrypt-failures" {
         telemetry.failures.write_decrypt(&mut output)?;
-    } else if path == "/debug/candidate-final" {
-        telemetry.failures.write_candidate_final(&mut output)?;
-    } else if path == "/debug/gate-events" {
-        telemetry.failures.write_gate_events(&mut output)?;
-    } else if path == "/debug/flight-expiry" {
-        telemetry.failures.write_flight_expiry(&mut output)?;
     } else if path == "/debug/terminal" {
-        telemetry.failures.write_protected(false, &mut output)?;
-    } else if path == "/debug/admission-final" {
-        telemetry.failures.write_protected(true, &mut output)?;
+        telemetry.failures.write_protected(&mut output)?;
     } else if path == "/debug/failures" {
         telemetry.failures.write(&mut output)?;
     } else {
@@ -674,11 +659,7 @@ mod tests {
         }
         fn setup(
             env: &racer_io::Env,
-        ) -> (
-            Rc<flow_control::Quotas<AdmissionPolicy>>,
-            Rc<Reactor>,
-            Rc<DiagnosticIo>,
-        ) {
+        ) -> (Rc<crate::admission::Quotas>, Rc<Reactor>, Rc<DiagnosticIo>) {
             let admission = Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(
                 crate::test_support::cluster::config(false).limits,
             )));
@@ -1585,8 +1566,8 @@ mod tests {
         }
 
         #[test]
-        fn candidate_final_raw_endpoint_does_not_echo_request_secrets() {
-            let env = racer_io::Env::host();
+        fn candidate_final_event_does_not_echo_request_secrets() {
+            let captured = crate::telemetry::capture();
             let telemetry = Telemetry::default();
             let observer = telemetry.failures.observer(crate::model::WorkerId(2));
             observer.candidate_final(CandidateFinal {
@@ -1596,11 +1577,8 @@ mod tests {
                 membership: 7,
                 trail: CandidateTrail::default(),
             });
-            let text = diagnostic_text(&env, &telemetry, "/debug/candidate-final");
-            assert!(
-                text.contains("coverage=candidate_operation_final"),
-                "{text}"
-            );
+            let text = captured.text();
+            assert!(text.contains("stage=candidate-final"), "{text}");
             assert!(
                 text.contains("operation=Page page=1 membership=7"),
                 "{text}"

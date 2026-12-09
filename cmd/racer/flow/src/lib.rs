@@ -11,25 +11,19 @@
 //! Application authentication, error
 //! classification, request deadlines, and cancellation policy stay with callers.
 //!
-//! Endpoint circuits, adaptive admission, handoffs, and hedge alarms use distinct
-//! ownership rules.
-//!
-//! [`coalesce`] provides worker-local flight state; the keyed table that drives it
-//! lives in racer-core. Callers retain execution, admission, and result policy;
-//! cancellation never substitutes for real operation completion.
+//! Handoffs use their own ownership rules.
 #![deny(unsafe_op_in_unsafe_fn)]
 
-pub use racer_flow_core::{Class, Error, Result, coalesce, progress, subscriptions};
+/// Progress prediction and bounded synchronous reclamation.
+pub mod progress;
 
+mod handoff;
 mod pool_account;
 
+pub use handoff::{Admission as HandoffAdmission, Admitted, Handoff, Offer};
 pub use page_alloc::PoolStats;
 pub use pool_account::QuotaPoolAccount;
-pub use racer_flow_core::admission::{
-    Adaptive, Admitted, Circuits, Config as AdaptiveConfig, Event as AdaptiveEvent, Handoff,
-    HandoffAdmission, HedgePermit, Hedges, Observer as AdaptiveObserver, Offer,
-    Outcome as AdaptiveOutcome, Permit as AdaptivePermit, Probe,
-};
+pub use racer_core::flow::{Class, Error, Result};
 
 use std::{
     cell::{Cell, RefCell},

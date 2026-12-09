@@ -161,7 +161,6 @@ pub mod clock {
 pub mod origin {
     //! Controllable adapter boundary shared by read and client scenarios.
     //! The client, HTTP parser, reactor, and plaintext admission remain production code.
-    use crate::admission::AdmissionPolicy;
     use crate::control::publication::PublicationTarget;
     use crate::http::Codec;
     use crate::memory::BufferPool;
@@ -195,7 +194,7 @@ pub mod origin {
         pub fn client(
             &self,
             snapshots: Rc<PublicationTarget>,
-            admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
+            admission: Rc<crate::admission::Quotas>,
             reactor: Rc<Reactor>,
             buffers: BufferPool,
         ) -> Rc<OriginClient> {
@@ -260,25 +259,8 @@ impl NoPeers {
         crate::peer::Requester::scripted(
             env.ctx.clock.clone(),
             std::rc::Rc::new(Self),
-            Self::direct_hedge_available,
             Self::request,
-            Self::request_direct,
         )
-    }
-    fn direct_hedge_available(
-        &self,
-        _: &std::sync::Arc<crate::topology::Membership>,
-        _: &racer_wire::control::NodeId,
-    ) -> bool {
-        false
-    }
-    fn request_direct<'a>(
-        &'a self,
-        _: crate::peer::protocol::PeerRequest,
-        _: std::sync::Arc<crate::topology::Membership>,
-        _: &'a crate::runtime::RequestScope,
-    ) -> crate::error::Operation<'a, crate::peer::forwarding::VerifiedResponse> {
-        panic!("local origin scenario must not hedge to a peer")
     }
     fn request<'a>(
         &'a self,
@@ -427,7 +409,7 @@ pub(crate) struct ReadWorker {
     writer: Rc<StoreWriter>,
     memory: Rc<MemoryCache>,
     cache: racer_wire::control::CacheId,
-    admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
+    admission: Rc<crate::admission::Quotas>,
     clock: Rc<SegmentClock>,
     reactor: Rc<Reactor>,
     metrics: crate::telemetry::Metrics,
@@ -456,7 +438,7 @@ impl ReadWorker {
         env: &racer_io::Env,
         cache: CacheDefinition,
         metadata: ObjectMetadata,
-        admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
+        admission: Rc<crate::admission::Quotas>,
         reactor: Rc<Reactor>,
         delivery: Rc<Delivery>,
         window: usize,
@@ -908,7 +890,20 @@ pub(crate) mod security {
         keys[0].key.cache = CacheId(cache.into());
         keys
     }
-    pub(crate) use crate::app::dst::clone_head;
+    /// Re-encodes a proof so tests can mutate a private copy.
+    pub(crate) fn clone_head(
+        head: &crate::peer::protocol::AuthenticatedHead,
+    ) -> crate::peer::protocol::AuthenticatedHead {
+        use crate::http::Codec;
+        use crate::peer::protocol;
+        use crate::peer::protocol::AuthenticatedHead;
+        let codec = Codec::new(protocol::MAX_HEAD);
+        let encoded = codec.encode_head(&head.head).unwrap();
+        AuthenticatedHead {
+            head: codec.decode_head(&encoded).unwrap().unwrap().0,
+            peer: head.peer.clone(),
+        }
+    }
     pub fn identities(
         env: &racer_io::Env,
         cluster: ClusterId,

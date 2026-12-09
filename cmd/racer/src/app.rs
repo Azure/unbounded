@@ -154,11 +154,8 @@ pub struct NodeState {
 
     profiling: std::sync::OnceLock<Arc<crate::profiling::ProfilingController>>,
 
-    hedges: std::sync::OnceLock<Arc<crate::read::candidates::Hedges>>,
-
-    peer_admission: Arc<crate::peer::AdaptivePeers>,
-
-    subscriptions: Arc<crate::peer::subscriptions::Subscriptions>,
+    /// Each worker's share of the node's peer admission limits.
+    peer_limits: crate::topology::PeerLimits,
 
     ingress: Arc<crate::admission::Ingress>,
 
@@ -237,10 +234,14 @@ impl NodeState {
         let count = workers.len();
         let map = Arc::new(WorkerMap::new(workers.clone())?);
         let metrics = crate::telemetry::Metrics::for_workers(count)?;
-        let peer_admission =
-            crate::peer::AdaptivePeers::new(peer_config, metrics[0].clone(), clock.clone())?;
+        peer_config.validate()?;
+        // The total is a fixed cap, published once for dashboards.
+        metrics[0].set_gauge(
+            crate::telemetry::Gauge::PeerAdmissionLimit,
+            peer_config.total as u64,
+        );
         Ok(Self {
-            peer_admission,
+            peer_limits: peer_config.per_worker(count),
             devices: None,
             gpu: Default::default(),
             inventory: Arc::new(crate::rdma::Inventory::default()),
@@ -248,12 +249,8 @@ impl NodeState {
             sizing: Arc::from(""),
             send_tag: Default::default(),
             profiling: Default::default(),
-            hedges: std::sync::OnceLock::new(),
             ingress: Arc::new(crate::admission::Ingress::new(&workers)),
             peer_ingress: Arc::new(crate::admission::Ingress::for_peers(&workers)),
-            subscriptions: Arc::new(crate::peer::subscriptions::Subscriptions::new(
-                Default::default(),
-            )?),
             publications: Arc::new(PublicationCell::new(Snapshot::retention(2))),
             metrics: workers.iter().copied().zip(metrics).collect(),
             failures: crate::telemetry::Failures::with_clock(clock.clone()),
@@ -1178,7 +1175,7 @@ const HOLDER_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Record one ciphertext holder sample for the worker `admission` admits for.
 fn sample_ciphertext_holders(
-    admission: &flow_control::Quotas<AdmissionPolicy>,
+    admission: &crate::admission::Quotas,
     memory: &MemoryCache,
     writer: &StoreWriter,
 ) {
@@ -1225,18 +1222,6 @@ impl WorkerApplication {
             .set_failure_observer(node.failures.observer(worker));
         let drivers = Rc::new(crate::drivers::DriverQueue::new(1024));
         let admission = runtime.admission.clone();
-        config.page_hedge.validate()?;
-        let hedges = node
-            .hedges
-            .get_or_init(|| {
-                crate::read::candidates::Hedges::new(
-                    config.page_hedge,
-                    node.metrics[0].1.clone(),
-                    node.clock.clone(),
-                )
-                .expect("validated hedge config")
-            })
-            .for_worker(metrics.clone());
         admission
             .policy()
             .set_observer(node.failures.observer(worker));
@@ -1265,10 +1250,7 @@ impl WorkerApplication {
             certificates.clone(),
             reactor.ctx().clone(),
         ));
-        let forwarding = Rc::new(Forwarding::with_crypto(
-            signatures.clone(),
-            runtime.crypto.clone(),
-        ));
+        let forwarding = Rc::new(Forwarding::new(signatures.clone()));
         let credentials = Rc::new(CredentialCrypto::new(
             keys.clone(),
             admission.clone(),
@@ -1363,20 +1345,18 @@ impl WorkerApplication {
             None
         };
 
-        let paths = Rc::new(
-            Paths::new(
-                // Silence: the rank 0 watch's
-                // allowance, and one peer attempt per ping.
-                Rc::new(
-                    LinkHealth::new(
-                        crate::topology::LINK_HEALTH_CAPACITY,
-                        runtime.reactor.ctx().clock.clone(),
-                    )
-                    .with_silence(config.request_timeout / 2, config.peer_attempt_timeout),
-                ),
-            )
-            .with_peer_admission(node.peer_admission.for_worker(&metrics)),
-        );
+        let paths = Rc::new(Paths::new(
+            // Silence: the rank 0 watch's
+            // allowance, and one peer attempt per ping.
+            Rc::new(
+                LinkHealth::new(
+                    crate::topology::LINK_HEALTH_CAPACITY,
+                    runtime.reactor.ctx().clock.clone(),
+                )
+                .with_silence(config.request_timeout / 2, config.peer_attempt_timeout)
+                .with_limits(node.peer_limits, metrics.clone()),
+            ),
+        ));
         let placement = Rc::new(Placement::new(0));
         let network = Rc::new(crate::peer::PeerNetwork::new(
             config.node.clone(),
@@ -1424,11 +1404,9 @@ impl WorkerApplication {
                 reactor.ctx().clone(),
                 drivers.clone(),
             )
-            .with_hedges(hedges)
             .with_reactor(reactor.clone())
             .with_replica_selection(config.replica_selection)
             .with_attempt_timeout(config.peer_attempt_timeout)
-            .with_rank0_hang_after(config.request_timeout / 2)
             .with_observer(admission.policy().observer().clone()),
         );
         let origin_io = Rc::new(
@@ -1510,7 +1488,6 @@ impl WorkerApplication {
             network.clone(),
             wire,
             signatures,
-            node.subscriptions.clone(),
             transfers,
             crate::peer::server::Settings {
                 tcp_nodelay: config.peer_tcp_nodelay,
@@ -1898,7 +1875,7 @@ impl WorkerApplication {
     /// pooled buffers are charged to the Pool class, not Ciphertext, so they
     /// are left to the pool's own sizing.
     fn ciphertext_reclaimer(
-        admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
+        admission: Rc<crate::admission::Quotas>,
         memory: Rc<MemoryCache>,
         writer: Rc<StoreWriter>,
     ) -> impl Fn(&racer_wire::control::CacheId, usize) {
@@ -2003,15 +1980,12 @@ impl WorkerApplication {
         if work_budget == 0 {
             return Ok(());
         }
-        if let Some(hedges) = self.node.hedges.get().filter(|hedges| hedges.enabled()) {
-            hedges.poll();
-        }
         let worker = self.worker;
         let budget = work_budget.min(64);
         stage_result(worker, "native", self.poll_native(cx))?;
         let now = self.ctx().now();
         if !self.stopping {
-            self.coordinator.poll_offers(now);
+            self.coordinator.poll_pings(now);
         }
         stage_result(worker, "checkpoint", self.poll_checkpoint(cx))?;
         stage_result(worker, "ingress", self.poll_ingress(cx, budget))?;
@@ -2526,14 +2500,10 @@ impl crate::lifecycle::Factory for Application {
 
 impl crate::lifecycle::Service for WorkerApplication {
     fn wait_timeout(&self, maximum: Duration) -> Duration {
-        self.flights
-            .next_deadline()
+        self.endpoint
+            .as_ref()
+            .and_then(WorkerEndpoint::next_deadline)
             .into_iter()
-            .chain(
-                self.endpoint
-                    .as_ref()
-                    .and_then(WorkerEndpoint::next_deadline),
-            )
             // An idle worker must still renew its health observation before
             // it lapses, or the node reports not ready while serving.
             .chain(Some(self.next_health))

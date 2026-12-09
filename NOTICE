@@ -874,6 +874,15 @@ notices:
         link: https://docs.rs/crate/httparse/1.10.1/source/LICENSE-APACHE
       - name: MIT License
         link: https://docs.rs/crate/httparse/1.10.1/source/LICENSE-MIT
+  - dependency: indexmap
+    ecosystem: cargo
+    copyright:
+      - Copyright (c) 2016--2017
+    license:
+      - name: Apache License, Version 2.0
+        link: https://docs.rs/crate/indexmap/2.14.2/source/LICENSE-APACHE
+      - name: MIT License
+        link: https://docs.rs/crate/indexmap/2.14.2/source/LICENSE-MIT
   - dependency: io-uring
     ecosystem: cargo
     copyright:
@@ -1118,6 +1127,13 @@ notices:
         link: https://docs.rs/crate/toml/0.9.12+spec-1.1.0/source/LICENSE-APACHE
       - name: MIT License
         link: https://docs.rs/crate/toml/0.9.12+spec-1.1.0/source/LICENSE-MIT
+  - dependency: tracing
+    ecosystem: cargo
+    copyright:
+      - Copyright (c) 2019 Tokio Contributors
+    license:
+      - name: MIT License
+        link: https://docs.rs/crate/tracing/0.1.44/source/LICENSE
   - dependency: x509-parser
     ecosystem: cargo
     copyright:
