@@ -299,7 +299,7 @@ class GpuAllocation:
     """Exportable device memory, mapped read-write in this process.
 
     ``size`` is the size passed to cuMemCreate, rounded up to the allocation
-    granularity. It is what gpu-read sends as Racer-Allocation-Size.
+    granularity. ``export_fd`` shares the whole allocation.
 
     The object implements ``__cuda_array_interface__`` (a flat uint8 array),
     so torch, CuPy and Numba can wrap it without a copy. Any wrapper must keep
@@ -340,7 +340,7 @@ class GpuAllocation:
                 raise
 
     def gpu_uuid(self) -> str:
-        """The UUID of the GPU that holds the allocation, sent with gpu-read."""
+        """The UUID of the GPU that holds the allocation."""
         return device_uuid(self.device)
 
     def export_fd(self) -> int:

@@ -500,7 +500,8 @@ def iter_weights(
     where = "cpu" if cpu else f"cuda:{device}"
 
     def new_buffer(size):
-        # Exportable cuMemCreate memory allows gpu-read; torch memory needs host-read.
+        # Stage in exportable cuMemCreate memory when allowed, else in torch
+        # memory of the same device.
         nonlocal use_vmm
         if use_vmm and not cpu:
             try:
@@ -508,7 +509,7 @@ def iter_weights(
                 return {"target": alloc, "flat": rtensors.as_tensor(alloc), "event": None}
             except racer.RacerError as exc:
                 log.warning(
-                    "racer: exportable GPU memory unavailable (%s: %s); using torch memory, so reads use host-read",
+                    "racer: exportable GPU memory unavailable (%s: %s); staging in torch memory",
                     type(exc).__name__,
                     exc,
                 )
@@ -675,7 +676,7 @@ def summary(stats: dict, seconds: float, uri) -> str:
     rate = total / seconds if seconds > 0 else 0.0
     modes = " ".join(
         f"{m}={stats['reads'][m]} ({stats['bytes'][m] / (1 << 30):.2f} GiB)"
-        for m in (racer.GPU, racer.HOST, racer.STREAM)
+        for m in (racer.HOST, racer.STREAM)
     )
     text = (
         f"racer: loaded {stats['files']} files, {total:.2f} GiB in {seconds:.2f}s ({rate:.2f} GiB/s) "
@@ -983,7 +984,7 @@ def register() -> None:
             select = None
             if not o["sharded_state"]:
                 select = tensor_filter(o["tensor_include"], o["tensor_exclude"], model, self.draft)
-            stats = {"files": len(files), "reads": dict.fromkeys((racer.GPU, racer.HOST, racer.STREAM), 0)}
+            stats = {"files": len(files), "reads": dict.fromkeys((racer.HOST, racer.STREAM), 0)}
             stats["bytes"] = dict(stats["reads"])
             stats.update(skipped_tensors=0, skipped_bytes=0, skipped_files=0)
             with client:

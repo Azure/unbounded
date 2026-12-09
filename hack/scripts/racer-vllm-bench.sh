@@ -64,12 +64,11 @@ RACER_METRICS_URL="${RACER_METRICS_URL:-}"
 LABEL="${LABEL:-}"
 
 HEADER="started,label,phase,concurrency,staging_bytes,use_vmm,status,wall_s"
-HEADER+=",ranks,load_s,total_gib,agg_gibps,min_rank_gibps,max_rank_gibps,reads,gpu_gib,host_gib,stream_gib"
+HEADER+=",ranks,load_s,total_gib,agg_gibps,min_rank_gibps,max_rank_gibps,reads,host_gib,stream_gib"
 HEADER+=",peak_gpu_mib,peak_host_mib"
-HEADER+=",dp_host_reads,dp_host_read_ms,dp_host_first_page_ms,dp_gpu_reads,dp_gpu_read_ms,dp_gpu_first_page_ms"
-HEADER+=",dp_gpu_read_refused,dp_gpu_pages_cpu_decrypt,log_dir"
+HEADER+=",dp_host_reads,dp_host_read_ms,dp_host_first_page_ms,log_dir"
 
-METRICS_EMPTY=",,,,,,,"
+METRICS_EMPTY=",,"
 
 VLLM_PID=
 SAMPLERS=()
@@ -137,11 +136,11 @@ EOF
 }
 
 # parse_summary log -> ranks,load_s,total_gib,agg_gibps,min_rank_gibps,
-# max_rank_gibps,reads,gpu_gib,host_gib,stream_gib from the first $RANKS
+# max_rank_gibps,reads,host_gib,stream_gib from the first $RANKS
 # "racer: loaded N files, X GiB in Ys (Z GiB/s) from ...; reads by delivery
-# mode: gpu=.. (.. GiB) host=.. (.. GiB) stream=.. (.. GiB)" lines. A worker
-# loads the draft after its target, so lines with the same pid= add up as one
-# rank. Lines without a pid count as ranks of their own.
+# mode: host=.. (.. GiB) stream=.. (.. GiB)" lines. A worker loads the draft
+# after its target, so lines with the same pid= add up as one rank. Lines
+# without a pid count as ranks of their own.
 parse_summary() {
     awk -v want="$RANKS" '
         /racer: loaded / && n < want {
@@ -156,7 +155,7 @@ parse_summary() {
             gib[key] += $3
             total += $3
             for (i = 8; i < NF; i++) {
-                if ($i ~ /^(gpu|host|stream)=[0-9]+$/) {
+                if ($i ~ /^(host|stream)=[0-9]+$/) {
                     split($i, kv, "=")
                     reads += kv[2]
                     b = $(i + 1); sub(/^\(/, "", b)
@@ -165,7 +164,7 @@ parse_summary() {
             }
         }
         END {
-            if (n == 0) { print ",,,,,,,,,"; exit }
+            if (n == 0) { print ",,,,,,,,"; exit }
             first = 1
             for (k in secs) {
                 if (secs[k] > load) load = secs[k]
@@ -175,12 +174,12 @@ parse_summary() {
                 first = 0
             }
             agg = load > 0 ? total / load : 0
-            printf "%d,%.2f,%.2f,%.2f,%.2f,%.2f,%d,%.2f,%.2f,%.2f\n", ranks, load, total, agg, lo, hi, reads, mode["gpu"], mode["host"], mode["stream"]
+            printf "%d,%.2f,%.2f,%.2f,%.2f,%.2f,%d,%.2f,%.2f\n", ranks, load, total, agg, lo, hi, reads, mode["host"], mode["stream"]
         }' "$1"
 }
 
-# metrics_delta before after -> the dp_* columns. Series are summed over
-# their labels, except the ones split by outcome or decrypt below.
+# metrics_delta before after -> the dp_* columns. Series are summed over their
+# labels.
 metrics_delta() {
     awk '
         function ms(p) { return d[p "_count"] > 0 ? sprintf("%.3f", d[p "_sum"] / d[p "_count"] / 1e6) : "" }
@@ -188,17 +187,12 @@ metrics_delta() {
         {
             split($1, a, "{")
             n = a[1]
-            if (n == "racer_gpu_read_requests_total") n = n (index($1, "outcome=\"gpu\"") ? ":gpu" : ":refused")
-            if (n == "racer_gpu_read_pages_total") n = n ":cpu"
             d[n] += FILENAME == ARGV[1] ? -$2 : $2
         }
         END {
             h = "racer_host_read_"
-            g = "racer_gpu_read_"
-            printf "%.0f,%s,%s,%.0f,%s,%s,%.0f,%.0f\n",
-                d[h "request_nanoseconds_count"], ms(h "request_nanoseconds"), ms(h "first_page_nanoseconds"),
-                d[g "requests_total:gpu"], ms(g "request_nanoseconds"), ms(g "first_page_nanoseconds"),
-                d[g "requests_total:refused"], d[g "pages_total:cpu"]
+            printf "%.0f,%s,%s\n",
+                d[h "request_nanoseconds_count"], ms(h "request_nanoseconds"), ms(h "first_page_nanoseconds")
         }' "$1" "$2"
 }
 

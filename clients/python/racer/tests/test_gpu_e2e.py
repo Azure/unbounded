@@ -1,6 +1,6 @@
 # Copyright (c) Microsoft Corporation.
 # SPDX-License-Identifier: Apache-2.0
-"""gpu-read against a live dataplane on a real GPU.
+"""Reads into GPU memory against a live dataplane on a real GPU.
 
 Runs only when RACER_GPU_E2E_SOCKET names a running dataplane's client
 socket, RACER_GPU_E2E_KEY is the 64-hex-digit key of an object it can serve
@@ -43,17 +43,13 @@ def live():
 
 
 @pytest.mark.gpu
-def test_gpu_read_matches_stream_read(live):
+def test_read_into_gpu_matches_stream_read(live):
     client, request = live
     expected = client.read(request)
     assert expected, "the object is empty"
     offset = 4096
     with cuda.GpuAllocation(offset + len(expected)) as g:
-        fd = g.export_fd()
-        try:
-            result = client.gpu_read(request, fd, g.size, offset, len(expected))
-        finally:
-            os.close(fd)
+        result = client.read_into_gpu(request, g, offset)
         assert result.length == len(expected)
         out = bytearray(len(expected))
         g.copy_to_host(offset, out)

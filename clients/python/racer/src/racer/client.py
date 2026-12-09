@@ -3,8 +3,7 @@
 """Racer client over the node-local Unix socket.
 
 Request heads and response checks mirror pkg/racersdk (client.go, object.go)
-and pkg/racersdk/internal/wire/wire.go. The host-read and gpu-read RPCs follow
-designs/racer-gpudirect.md.
+and pkg/racersdk/internal/wire/wire.go.
 """
 
 from __future__ import annotations
@@ -13,7 +12,6 @@ import array
 import json
 import logging
 import os
-import re
 import socket
 import threading
 import time
@@ -28,7 +26,6 @@ from .keys import Request
 
 OnPage = Optional[Callable[[int, int], None]]
 
-GPU = "gpu"
 HOST = "host"
 STREAM = "stream"
 
@@ -56,30 +53,6 @@ def _dest_device(dest) -> int | None:
         return device
     index = getattr(device, "index", None)
     return index if isinstance(index, int) else None
-
-
-_UUID = re.compile(r"GPU-[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
-
-
-def _dest_uuid(dest) -> str | None:
-    """Return the GPU UUID of a gpu-read destination, or None if unknown.
-
-    The dataplane uses it to pick its context for the client's GPU, because
-    device ordinals differ between containers. Without it the dataplane tries
-    each GPU, so failing to learn the UUID is never an error.
-    """
-    get = getattr(dest, "gpu_uuid", None)
-    if get is None:
-        return None
-    try:
-        uuid = get() if callable(get) else get
-    except Exception:
-        return None
-    if not isinstance(uuid, str):
-        return None
-    if not uuid.upper().startswith("GPU-"):
-        uuid = "GPU-" + uuid
-    return uuid if _UUID.fullmatch(uuid) else None
 
 
 def socket_path_for(cache: str | None = None, socket_path: str | None = None) -> str:
@@ -564,9 +537,9 @@ class Client:
             wire.check_error_status(h, (200, 206))
             meta, first, end = self._check_get(h, offset, length, if_match)
             if max_length is not None and end - first > max_length:
-                # An earlier direct mode may have refused this read with 400
-                # for the same reason; that refusal says nothing about support
-                # (designs/racer-gpudirect.md, Fallback), so do not confirm it.
+                # host-read may have refused this read with 400 for the same
+                # reason; that refusal says nothing about support, so do not
+                # confirm it.
                 raise RacerError("destination is smaller than the range")
             if on_head:
                 on_head()
@@ -608,13 +581,11 @@ class Client:
         fd: int,
         dest_offset: int,
         dest_length: int,
-        allocation_size: int | None,
         offset: int,
         length: int | None,
         if_match: str | None,
         on_frame: Callable[[int, int], None] | None,
         on_head: Callable[[], None] | None = None,
-        gpu_uuid: str | None = None,
     ) -> ReadResult:
         if dest_offset < 0 or dest_length <= 0:
             raise RacerError("invalid destination window")
@@ -624,12 +595,6 @@ class Client:
             wire.validate_etag(if_match)
             head += "If-Match: " + if_match + "\r\n"
         head += f"Racer-Destination-Offset: {dest_offset}\r\nRacer-Destination-Length: {dest_length}\r\n"
-        if allocation_size is not None:
-            head += f"Racer-Allocation-Size: {allocation_size}\r\n"
-        if gpu_uuid is not None:
-            if not _UUID.fullmatch(gpu_uuid):
-                raise RacerError("invalid GPU UUID")
-            head += f"Racer-Gpu-Uuid: {gpu_uuid}\r\n"
         head += self._context_headers(request) + "\r\n"
         conn = self._connect()
         try:
@@ -673,43 +638,7 @@ class Client:
         on_page: OnPage = None,
     ) -> ReadResult:
         """One host-read RPC with no fallback. fd is a regular file, normally a memfd."""
-        return self._rpc(HOST, request, fd, dest_offset, dest_length, None, offset, length, if_match, on_page)
-
-    def gpu_read(
-        self,
-        request: Request,
-        fd: int,
-        allocation_size: int,
-        dest_offset: int,
-        dest_length: int,
-        *,
-        offset: int = 0,
-        length: int | None = None,
-        if_match: str | None = None,
-        on_page: OnPage = None,
-        gpu_uuid: str | None = None,
-    ) -> ReadResult:
-        """One gpu-read RPC with no fallback. fd comes from cuMemExportToShareableHandle.
-
-        gpu_uuid (``GPU-xxxxxxxx-...``, see racer.cuda.device_uuid) names the
-        GPU that holds the allocation. Send it when the process sees more than
-        one GPU or its device numbers may differ from the host's.
-        """
-        if dest_offset + dest_length > allocation_size:
-            raise RacerError("destination window is outside the allocation")
-        return self._rpc(
-            GPU,
-            request,
-            fd,
-            dest_offset,
-            dest_length,
-            allocation_size,
-            offset,
-            length,
-            if_match,
-            on_page,
-            gpu_uuid=gpu_uuid,
-        )
+        return self._rpc(HOST, request, fd, dest_offset, dest_length, offset, length, if_match, on_page)
 
     # Fallback driver -------------------------------------------------------
 
@@ -726,8 +655,6 @@ class Client:
                 continue
             try:
                 result = run(lambda: None)
-            except _Skip:
-                continue
             except StatusError as exc:
                 if mode == STREAM or exc.status != 501:
                     raise
@@ -769,7 +696,7 @@ class Client:
                 (
                     HOST,
                     lambda ok: self._rpc(
-                        HOST, request, dest.fileno(), dest_offset, window, None, offset, length, if_match, on_page, ok
+                        HOST, request, dest.fileno(), dest_offset, window, offset, length, if_match, on_page, ok
                     ),
                 )
             )
@@ -804,11 +731,10 @@ class Client:
         """Read a range into GPU memory at dest_offset.
 
         dest is a racer.cuda.GpuAllocation, a racer.tensors.TensorTarget, or
-        any object with ``size``, ``copy_from_host(offset, data)`` and
-        optionally ``export_fd()`` and ``gpu_uuid()``. Modes: gpu-read, then
+        any object with ``size`` and ``copy_from_host(offset, data)``. Modes:
         host-read into a pinned staging memfd plus a host-to-device copy, then
-        stream into the staging buffer plus a copy. on_page(object_offset, length) runs once a
-        page is in GPU memory.
+        stream into the staging buffer plus a copy. on_page(object_offset,
+        length) runs once a page is in GPU memory.
         """
         window = dest.size - dest_offset
         if dest_offset < 0 or window <= 0:
@@ -816,36 +742,20 @@ class Client:
         if length and length > window:
             raise RacerError("destination is smaller than the range")
 
-        attempts: list = []
-        if hasattr(dest, "export_fd"):
-
-            def gpu(ok):
-                try:
-                    fd = dest.export_fd()
-                except NotImplementedError:
-                    raise _Skip() from None
-                try:
-                    return self._rpc(
-                        GPU,
-                        request,
-                        fd,
-                        dest_offset,
-                        window,
-                        dest.size,
-                        offset,
-                        length,
-                        if_match,
-                        on_page,
-                        ok,
-                        gpu_uuid=_dest_uuid(dest),
-                    )
-                finally:
-                    os.close(fd)
-
-            attempts.append((GPU, gpu))
-        attempts.append((HOST, lambda ok: self._gpu_via_host(request, dest, dest_offset, window, offset, length, if_match, on_page, ok)))
-        attempts.append((STREAM, lambda ok: self._gpu_via_stream(request, dest, dest_offset, window, offset, length, if_match, on_page, ok)))
-
+        attempts = [
+            (
+                HOST,
+                lambda ok: self._gpu_via_host(
+                    request, dest, dest_offset, window, offset, length, if_match, on_page, ok
+                ),
+            ),
+            (
+                STREAM,
+                lambda ok: self._gpu_via_stream(
+                    request, dest, dest_offset, window, offset, length, if_match, on_page, ok
+                ),
+            ),
+        ]
         return self._run_modes(attempts)
 
     def _gpu_via_host(self, request, dest, dest_offset, window, offset, length, if_match, on_page, ok) -> ReadResult:
@@ -865,7 +775,7 @@ class Client:
                 if total > window:
                     raise RacerError("destination is smaller than the range")
                 if total == 0:
-                    return self._rpc(HOST, request, staging.fileno(), 0, chunk, None, offset, None, if_match, None, ok)
+                    return self._rpc(HOST, request, staging.fileno(), 0, chunk, offset, None, if_match, None, ok)
             first_result = None
             pos = 0
             pages = 0
@@ -878,7 +788,7 @@ class Client:
                     if on_page:
                         on_page(o, size)
 
-                r = self._rpc(HOST, request, staging.fileno(), 0, n, None, base, n, if_match, frame, ok)
+                r = self._rpc(HOST, request, staging.fileno(), 0, n, base, n, if_match, frame, ok)
                 if first_result is None:
                     first_result = r
                     if_match = r.metadata.etag
@@ -899,7 +809,3 @@ class Client:
             return self._stream(request, offset, length, if_match, staging.view, write, on_page, window, ok)
         finally:
             self._give_staging(staging)
-
-
-class _Skip(Exception):
-    """The destination cannot use this mode. Nothing is remembered."""

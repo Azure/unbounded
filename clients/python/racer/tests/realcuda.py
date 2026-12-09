@@ -76,7 +76,7 @@ def registered(addr, size, device=0) -> bool:
 
 @contextlib.contextmanager
 def imported(fd, size, device=0):
-    """Map an exported allocation at a second address, as the dataplane does for gpu-read."""
+    """Map an exported allocation at a second address, as a dataplane copy would."""
     lib = cuda._load()
     imp = _fn(
         "cuMemImportFromShareableHandle",
@@ -126,12 +126,3 @@ def read(fd, size, offset, n, device=0) -> bytes:
     with imported(fd, size, device) as ptr:
         _check("cuMemcpyDtoH_v2", cuda._load().cuMemcpyDtoH_v2(out, ptr + offset, n))
     return out.raw
-
-
-def gpu_writer(device=0):
-    """A FakeRacer.gpu_write that writes pages into the real allocation, so gpu-read delivers."""
-
-    def gpu_write(fd, offset, data, allocation_size):
-        write(fd, allocation_size, offset, data, device)
-
-    return gpu_write

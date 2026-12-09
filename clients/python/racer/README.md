@@ -36,17 +36,13 @@ client.read_into_gpu(request, alloc)
 t = tensors.as_tensor(alloc)  # uint8 CUDA tensor, no copy
 ```
 
-Modes are tried in order: `gpu-read`, then `host-read` into a pinned staging
-buffer plus a copy to the GPU, then the stream plus a copy. HTTP 501 means the
-dataplane does not support the mode: the client remembers that on this
-`Client`, logs one warning (logger `racer.client`), and falls back. Other
-statuses are request or object errors and are raised. The mode is tried again
-after `mode_retry_seconds` (default 300; `None` never retries on that client).
-A new `Client` probes the dataplane again.
-
-`gpu-read` sends the GPU's UUID (`cuda.device_uuid`) so the dataplane finds
-the right GPU even when device numbers in this container differ from the
-host's. A custom destination can provide it with a `gpu_uuid()` method.
+Modes are tried in order: `host-read` into a pinned staging buffer plus a copy
+to the GPU, then the stream plus a copy. HTTP 501 means the dataplane does not
+support the mode: the client remembers that on this `Client`, logs one warning
+(logger `racer.client`), and falls back. Other statuses are request or object
+errors and are raised. The mode is tried again after `mode_retry_seconds`
+(default 300; `None` never retries on that client). A new `Client` probes the
+dataplane again.
 
 `GpuAllocation` uses the CUDA driver API (`libcuda.so.1`, through ctypes).
 Set `RACER_LIBCUDA` to load a different library. torch is needed only for

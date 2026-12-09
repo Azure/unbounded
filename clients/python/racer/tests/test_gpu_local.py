@@ -1,11 +1,10 @@
 # Copyright (c) Microsoft Corporation.
 # SPDX-License-Identifier: Apache-2.0
-"""racer.cuda, pinned host buffers and GPU reads on a real GPU, with the fake server.
+"""racer.cuda, pinned host buffers and reads into GPU memory on a real GPU, with the fake server.
 
 These need libcuda and a GPU, and the tensor tests torch with CUDA; see the
-gpu fixtures in conftest.py. The fake server emulates gpu-read by importing
-the exported allocation and writing through a second mapping, as the
-dataplane does.
+gpu fixtures in conftest.py. The fake server writes host-read pages into the
+client's staging memfd, as the dataplane does.
 """
 
 import ctypes
@@ -21,7 +20,7 @@ import realcuda
 from fakeserver import Obj
 from test_host import mapped, memfds
 
-from racer import GPU, HOST, STREAM, Client, HostBuffer, RacerError, Request, cuda, object_request, tensors
+from racer import HOST, STREAM, Client, HostBuffer, RacerError, Request, cuda, object_request, tensors
 
 pytestmark = pytest.mark.gpu
 
@@ -37,12 +36,9 @@ def add(server, data=DATA):
     return req
 
 
-def deliver(server, mode, device=0):
+def deliver(server, mode):
     """Make the fake server's reads end in delivery mode."""
-    if mode == GPU:
-        server.gpu_status = 200
-        server.gpu_write = realcuda.gpu_writer(device)
-    elif mode == STREAM:
+    if mode == STREAM:
         server.host_status = 501
 
 
@@ -135,7 +131,7 @@ def test_close_and_collection_free_device_memory(gpu, server):
     size = 128 * MiB
     slack = 64 * MiB
     req = add(server)
-    deliver(server, GPU)
+    deliver(server, HOST)
     cuda.GpuAllocation(size).close()  # the driver's own first-use allocations
     baseline, _ = realcuda.mem_get_info()
     with cuda.GpuAllocation(size):
@@ -151,8 +147,7 @@ def test_close_and_collection_free_device_memory(gpu, server):
             os.close(b.export_fd())
             del b
             with cuda.GpuAllocation(size) as d:
-                # gpu-read sends an exported fd; the client must close its copy.
-                assert c.read_into_gpu(req, d, 7).delivery == GPU
+                assert c.read_into_gpu(req, d, 7).delivery == HOST
     # The fake server may still hold its copy of the last fd for a moment.
     free = wait_for_free(baseline, slack)
     assert free >= baseline - slack, f"{(baseline - free) / MiB:.0f} MiB of device memory not freed"
@@ -220,7 +215,7 @@ def test_pinned_host_buffer_unpins_before_unmapping(gpu, monkeypatch, release):
 # Reads into GPU memory
 
 
-@pytest.mark.parametrize("mode", [GPU, HOST, STREAM])
+@pytest.mark.parametrize("mode", [HOST, STREAM])
 @pytest.mark.parametrize(
     "dest_offset,offset,length",
     [
@@ -249,10 +244,7 @@ def test_read_into_gpu(gpu, server, mode, dest_offset, offset, length):
         lo = max(0, dest_offset - 64)
         got = contents(a, lo, dest_offset - lo + len(want) + 64)
         assert got == bytes([FILL]) * (dest_offset - lo) + want + bytes([FILL]) * 64
-        if mode == GPU:
-            (rpc,) = [s for s in server.seen if s.target.endswith("/gpu-read")]
-            assert rpc.headers["racer-allocation-size"] == str(a.size)
-            assert rpc.headers["racer-gpu-uuid"] == a.gpu_uuid()
+        assert not any("/gpu-read" in s.target for s in server.seen)
     # Every byte was reported once, in order.
     pos = offset
     for o, n in pages:
@@ -261,12 +253,11 @@ def test_read_into_gpu(gpu, server, mode, dest_offset, offset, length):
     assert pos == offset + len(want)
 
 
-@pytest.mark.parametrize("mode", [GPU, HOST])
-def test_read_into_second_gpu(gpu, server, mode):
+def test_read_into_second_gpu(gpu, server):
     if realcuda.device_count() < 2:
         pytest.skip("needs two GPUs")
     req = add(server)
-    deliver(server, mode, device=1)
+    deliver(server, HOST)
     with cuda.GpuAllocation(PAGE, 0) as a0, cuda.GpuAllocation(len(DATA), 1) as a1, client(server) as c:
         assert a1.gpu_uuid() != a0.gpu_uuid()
         a0.copy_from_host(0, b"zero")
@@ -274,7 +265,7 @@ def test_read_into_second_gpu(gpu, server, mode):
             # Copies and reads bind the allocation's context and restore this one.
             r = c.read_into_gpu(req, a1, 0)
             assert realcuda.current_context() == cuda._primary_context(0).value
-        assert r.delivery == mode
+        assert r.delivery == HOST
         assert contents(a1, 0, len(DATA)) == DATA
         assert contents(a0, 0, 4) == b"zero"
 

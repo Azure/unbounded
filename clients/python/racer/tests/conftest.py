@@ -31,23 +31,18 @@ def server(tmp_path, small_pages):
 
 
 class FakeGpu:
-    """A GPU destination backed by a memfd, so the fake server can write it."""
+    """A GPU destination backed by a memfd, so host-read staging can be copied into it."""
 
-    def __init__(self, size, exportable=True, uuid=None):
+    def __init__(self, size):
         self.size = size
         self.device = 0
         self.fd = os.memfd_create("fake-gpu")
         os.ftruncate(self.fd, size)
         self.copies = 0
-        if not exportable:
-            self.export_fd = self._no_export
-        if uuid is not None:
-            self.gpu_uuid = uuid if callable(uuid) else (lambda: uuid)
-
-    def _no_export(self):
-        raise NotImplementedError
+        self.exports = 0
 
     def export_fd(self):
+        self.exports += 1
         return os.dup(self.fd)
 
     def copy_from_host(self, offset, data):
@@ -59,14 +54,6 @@ class FakeGpu:
 
     def close(self):
         os.close(self.fd)
-
-
-@pytest.fixture
-def gpu_writer():
-    def write(fd, offset, data, allocation_size):
-        os.pwrite(fd, data, offset)
-
-    return write
 
 
 # Real-GPU tests (marker gpu). They skip without a GPU, or without torch for

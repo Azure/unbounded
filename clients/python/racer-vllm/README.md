@@ -81,7 +81,7 @@ Extra config keys, all optional:
 | `concurrency` | 4 | Staging buffers, and reads in flight. |
 | `clone` | true | Copy each tensor out of staging before handing it to vLLM. `sharded_state` loads never clone, because they copy each tensor into the model at once. |
 | `socket` | none | Client socket path. |
-| `use_vmm` | true | Allow exportable `cuMemCreate` staging, needed for `gpu-read`. |
+| `use_vmm` | true | Use exportable `cuMemCreate` staging buffers instead of torch memory. |
 | `mode_retry_seconds` | 300 | Retry a delivery mode the dataplane refused after this many seconds. `null` never retries on the same client. |
 | `sharded_state` | false | Read a vLLM `sharded_state` checkpoint; each rank reads only its files. |
 | `pattern` | as vLLM | File name pattern for `sharded_state`, such as `model-rank-{rank}-part-{part}.safetensors`. |
@@ -119,10 +119,10 @@ hold selected tensors; a ticket covers whole files.
    ends on a Racer page boundary (16 MiB), so no page is read twice. A tensor
    that crosses the boundary is split across two ranges and joined again
    before vLLM sees it. Skipped tensors end a range, so their bytes are never
-   read. Read each range into
-   GPU memory with `gpu-read`. If the dataplane cannot do that, use
-   `host-read` into pinned memory and copy, else the normal stream. With
-   `tensor_device` set to `cpu`, read into host memory with `host-read`.
+   read. Read each range with `host-read` into pinned staging memory and copy
+   it into GPU memory; a dataplane without `host-read` falls back to the normal
+   stream. With `tensor_device` set to `cpu`, read the range into host memory
+   with `host-read`.
 5. Give each tensor (right dtype and shape) to `model.load_weights`. While
    vLLM uses one buffer, the next range is read into another.
 
@@ -132,7 +132,7 @@ After each load the loader logs one line (logger `vllm.racer_vllm.loader`,
 so it uses vLLM's log format) such as:
 
 ```
-racer: loaded 4 files, 14.96 GiB in 9.12s (1.64 GiB/s) from racer://models/llama/Llama-3.1-8B-Instruct; reads by delivery mode: gpu=60 (14.96 GiB) host=0 (0.00 GiB) stream=0 (0.00 GiB)
+racer: loaded 4 files, 14.96 GiB in 9.12s (1.64 GiB/s) from racer://models/llama/Llama-3.1-8B-Instruct; reads by delivery mode: host=60 (14.96 GiB) stream=0 (0.00 GiB)
 ```
 
 The counts cover tensor data reads. Safetensors header reads use the stream
@@ -141,14 +141,14 @@ with, for example, `; skipped 12 tensors (1.50 GiB) and 1 whole files by
 tensor selection`, and the file count leaves out the skipped files.
 
 If exportable GPU memory (`cuMemCreate`) is not available, the loader logs a
-warning with the CUDA error and stages in torch memory, which rules out
-`gpu-read` for the rest of the load.
+warning with the CUDA error and stages in torch memory for the rest of the
+load.
 
 When the dataplane refuses a mode, the client logs one warning (logger
 `racer.client`) with the status, for example
-`racer: gpu-read is not available from /run/racer/models/client/socket
-(status 501: ...); falling back to host mode ...`. It warns again only after the
-mode is retried and refused again.
+`racer: host-read is not available from /run/racer/models/client/socket
+(status 501: ...); falling back to stream mode ...`. It warns again only after
+the mode is retried and refused again.
 
 ## Tensor parallelism
 
@@ -196,9 +196,9 @@ need a second model-sized GPU allocation and run out of memory.
 For such models, set `tensor_device` to `cpu`. The loader then stages in host
 memory with `host-read` and hands vLLM CPU tensors that share no staging
 buffer, as vLLM's default loader does; the model copies each one to the GPU.
-This costs a host copy per tensor and does not use `gpu-read`, so keep the
-default for models that copy each weight at once. It is the supported
-replacement for patching the loader to stage in host memory.
+This costs a host copy per tensor, so keep the default for models that copy
+each weight at once. It is the supported replacement for patching the loader
+to stage in host memory.
 
 ## Tensor selection
 

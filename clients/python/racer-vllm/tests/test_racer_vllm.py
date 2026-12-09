@@ -64,7 +64,7 @@ def weights(c, uri, depth=2, **kw):
     return rv.iter_weights(c, uri, chunks_for(c, uri), 400, depth, use_vmm=False, **kw)
 
 
-# Stream reads are GET; host-read and gpu-read are POST.
+# Stream reads are GET; host-read is POST.
 DATA_METHODS = ("GET", "POST")
 
 
@@ -384,7 +384,7 @@ def test_iter_weights_falls_back_from_vmm(server, uri, torch, monkeypatch, caplo
 
 def test_iter_weights_on_cpu(server, uri, torch):
     setup_model(server, uri)
-    stats = {"reads": dict.fromkeys((racer.GPU, racer.HOST, racer.STREAM), 0)}
+    stats = {"reads": dict.fromkeys((racer.HOST, racer.STREAM), 0)}
     stats["bytes"] = dict(stats["reads"])
     c = client(server)
     got = dict(rv.iter_weights(c, uri, chunks_for(c, uri), 400, 2, stats=stats, tensor_device="cpu"))
@@ -392,18 +392,18 @@ def test_iter_weights_on_cpu(server, uri, torch):
     assert all(t.device.type == "cpu" for t in got.values())
     # Each tensor is a copy, so none keeps a staging buffer.
     assert got["w1"].buf is not got["w2"].buf
-    assert stats["reads"][racer.HOST] >= 2 and stats["reads"][racer.GPU] == 0
+    assert stats["reads"][racer.HOST] >= 2 and stats["reads"][racer.STREAM] == 0
     assert not torch.events
 
 
 def test_iter_weights_counts_reads(server, uri, torch):
     setup_model(server, uri)
-    stats = {"reads": dict.fromkeys((racer.GPU, racer.HOST, racer.STREAM), 0)}
+    stats = {"reads": dict.fromkeys((racer.HOST, racer.STREAM), 0)}
     stats["bytes"] = dict(stats["reads"])
     assert {n: t.bytes() for n, t in weights(client(server), uri, stats=stats)} == ALL
     assert sum(stats["bytes"].values()) == sum(len(v) for v in ALL.values())
-    # Fake torch memory cannot be exported, so host-read is used.
-    assert stats["reads"][racer.HOST] >= 2 and stats["reads"][racer.GPU] == 0
+    # Fake torch memory is staged through host-read.
+    assert stats["reads"][racer.HOST] >= 2 and stats["reads"][racer.STREAM] == 0
 
 
 @pytest.mark.parametrize("stop", ["w1", "w3", None])
@@ -442,11 +442,11 @@ def test_model_changes_mid_load(server, uri, torch, stop):
 
 
 def test_summary():
-    stats = {"files": 2, "reads": {racer.GPU: 1, racer.HOST: 0, racer.STREAM: 1}}
-    stats["bytes"] = {racer.GPU: 1 << 30, racer.HOST: 0, racer.STREAM: 1 << 29}
+    stats = {"files": 2, "reads": {racer.HOST: 1, racer.STREAM: 1}}
+    stats["bytes"] = {racer.HOST: 1 << 30, racer.STREAM: 1 << 29}
     text = rv.summary(stats, 2.0, "racer://c/b/p")
     assert "loaded 2 files, 1.50 GiB in 2.00s (0.75 GiB/s) from racer://c/b/p" in text
-    assert "gpu=1 (1.00 GiB) host=0 (0.00 GiB) stream=1 (0.50 GiB)" in text
+    assert "host=1 (1.00 GiB) stream=1 (0.50 GiB)" in text
     assert "skipped" not in text
     assert "(0.00 GiB/s)" in rv.summary(stats, 0.0, "x")
     stats.update(skipped_tensors=3, skipped_bytes=1 << 31, skipped_files=1)
@@ -884,7 +884,7 @@ def test_loader_tensor_device_cpu(server, uri, torch, monkeypatch, caplog):
         inst.load_weights(m, types.SimpleNamespace(model="/unused", quantization=None))
     assert m.got == ALL and set(devices.values()) == {"cpu"}
     loaded = [r.getMessage() for r in caplog.records if "loaded 2 files" in r.getMessage()]
-    assert "gpu=0 (0.00 GiB)" in loaded[0] and "stream=0 (0.00 GiB)" in loaded[0]
+    assert "host=" in loaded[0] and "stream=0 (0.00 GiB)" in loaded[0] and "gpu=" not in loaded[0]
     assert not torch.events
     # Copies into CPU tensors need no page-locked staging on a GPU.
     assert made[0]["pin_staging"] is False

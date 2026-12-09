@@ -4,8 +4,8 @@
 
 tensor_device "cpu" needs only torch; "cuda" needs torch with CUDA and a GPU.
 See the gpu fixtures in ../../racer/tests/conftest.py for when these skip or
-fail. The fake server emulates gpu-read by importing the exported staging
-allocation, as the dataplane does.
+fail. The fake server writes host-read pages into the client's staging memfd,
+as the dataplane does.
 """
 
 import copy
@@ -16,7 +16,6 @@ import types
 import weakref
 
 import pytest
-import realcuda
 from conftest import make_safetensors
 from test_racer_vllm import Model, make_loader, model_config, put, spec_config
 
@@ -59,11 +58,11 @@ FILES = {
     ],
 }
 SHARDS = {"a.safetensors": "model-rank-0-part-0.safetensors", "b.safetensors": "model-rank-0-part-1.safetensors"}
-MODES = {racer.GPU: 0, racer.HOST: 0, racer.STREAM: 0}
+MODES = {racer.HOST: 0, racer.STREAM: 0}
 
-# (tensor_device, use_vmm, delivery). gpu-read needs exportable (VMM) memory.
+# (tensor_device, use_vmm, delivery). use_vmm changes the staging buffer, not
+# the delivery mode: both host-read and stream copies work with either kind.
 PATHS = [
-    ("cuda", True, racer.GPU),
     ("cuda", True, racer.HOST),
     ("cuda", True, racer.STREAM),
     ("cuda", False, racer.HOST),
@@ -145,10 +144,7 @@ def put_checkpoint(torch, server, uri, sharded=False):
 
 def deliver(server, mode):
     """Make the fake server's reads end in delivery mode."""
-    if mode == racer.GPU:
-        server.gpu_status = 200
-        server.gpu_write = realcuda.gpu_writer()
-    elif mode == racer.STREAM:
+    if mode == racer.STREAM:
         server.host_status = 501
 
 
@@ -333,7 +329,7 @@ def test_load_weights(
         ),
     ],
 )
-@pytest.mark.parametrize("tensor_device,use_vmm,mode", [PATHS[0], PATHS[3], PATHS[5]])
+@pytest.mark.parametrize("tensor_device,use_vmm,mode", [PATHS[0], PATHS[2], PATHS[4]])
 def test_tensor_selection(
     request, server, uri, monkeypatch, plan_pages, summaries, tensor_device, use_vmm, mode, extra, select
 ):
@@ -353,7 +349,7 @@ def test_tensor_selection(
     assert sum(stats["bytes"].values()) == stats["bytes"][mode] == nbytes(want[n] for n in names)
 
 
-@pytest.mark.parametrize("tensor_device,use_vmm,mode", [PATHS[0], PATHS[3], PATHS[5]])
+@pytest.mark.parametrize("tensor_device,use_vmm,mode", [PATHS[0], PATHS[2], PATHS[4]])
 def test_dspark_draft_reads_only_mtp_tensors(
     request, server, uri, monkeypatch, plan_pages, summaries, tensor_device, use_vmm, mode
 ):

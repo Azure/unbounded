@@ -48,6 +48,7 @@ class TensorTarget:
         self.device = index if isinstance(index, int) else None
 
     def export_fd(self) -> int:
+        """Always raises NotImplementedError: torch memory cannot be exported."""
         raise NotImplementedError("torch memory cannot be exported")
 
     def copy_from_host(self, offset: int, data) -> None:
