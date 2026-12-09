@@ -27,8 +27,8 @@ var (
 	blockedGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "centerpivot_updates_blocked",
 		Help: "1 when a Site's due nodes can't start updating, by Site and reason: held, while a hold stops their app; " +
-			"unavailable, while nodes that aren't updating use every slot; invalid_settings, while the Site's settings " +
-			"don't fit Nebraska's update timeout.",
+			"unavailable, while nodes that aren't updating use every slot; ending_grants, while a node has a grant left " +
+			"to end on the Site's Nebraska; invalid_settings, while the Site's settings aren't valid.",
 	}, []string{"site", "reason"})
 )
 

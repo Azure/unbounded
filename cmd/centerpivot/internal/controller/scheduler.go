@@ -123,11 +123,18 @@ func (s *Scheduler) Schedule(ctx context.Context) error {
 	// heldApps is keyed by app ID in lower case: Nebraska compares app IDs
 	// regardless of case, so a hold does too.
 	heldApps := map[string]string{}
+	// ending holds the Nebraska servers on which a node has a grant left to
+	// end.
+	ending := map[string]bool{}
 
 	for i := range machines.Items {
 		machine := &machines.Items[i]
 
 		state := StateOf(machine)
+		if state.EndGrant != nil {
+			ending[state.EndGrant.Server] = true
+		}
+
 		if state.Phase != PhaseHeld || sites[siteOf(nodes[machine.NodeName()], machine)] == nil {
 			continue
 		}
@@ -228,7 +235,19 @@ func (s *Scheduler) Schedule(ctx context.Context) error {
 
 		if slots.invalid != nil {
 			blockedGauge.WithLabelValues(siteName, "invalid_settings").Set(1)
-			log.FromContext(ctx).Error(slots.invalid, "No update starts in a Site whose settings don't fit Nebraska's update timeout", "site", siteName)
+			log.FromContext(ctx).Error(slots.invalid, "No update starts in a Site whose settings aren't valid", "site", siteName)
+
+			continue
+		}
+
+		// A grant left to end on the Site's Nebraska may mean it isn't
+		// answering, as after a check whose answer was lost: no node starts
+		// there until the grant is ended, or let go, so an outage doesn't
+		// leave a grant to end on every node in turn.
+		if ending[slots.settings.Server] {
+			if len(slots.due) > 0 {
+				blockedGauge.WithLabelValues(siteName, "ending_grants").Set(1)
+			}
 
 			continue
 		}

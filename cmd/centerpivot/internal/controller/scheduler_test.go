@@ -336,6 +336,26 @@ func TestScheduleWaitsForAGrantToEnd(t *testing.T) {
 	assert.Empty(t, checking(t, c, "due"))
 }
 
+// TestScheduleStartsNothingFromANebraskaWithAGrantToEnd checks that a grant
+// left to end on a Site's Nebraska, which may mean it isn't answering, keeps
+// any node from starting an update from it, but not from another Nebraska,
+// so an outage doesn't leave a grant to end on every node in turn.
+func TestScheduleStartsNothingFromANebraskaWithAGrantToEnd(t *testing.T) {
+	t.Parallel()
+
+	core := testSite("core", ptr.To(intstr.FromInt32(2)))
+	core.Spec.Components.CenterPivot.NebraskaURL = "https://nebraska.other.example.com/v1/update"
+
+	c := schedule(t, testSite("edge", ptr.To(intstr.FromInt32(2))), core,
+		testNode(t, "ending", "edge", running), testMachine(t, "ending", &State{
+			Phase: PhaseIdle, LastCheck: start, EndGrant: &Grant{Server: "https://nebraska.example.com/v1/update", AppID: aclApp},
+		}),
+		testNode(t, "due", "edge", running), testMachine(t, "due", nil),
+		testNode(t, "elsewhere", "core", running), testMachine(t, "elsewhere", nil))
+
+	assert.Equal(t, []string{"elsewhere"}, checking(t, c, "due", "elsewhere"))
+}
+
 func TestScheduleGivesNoSlotsWithSettingsThatDontFit(t *testing.T) {
 	t.Parallel()
 

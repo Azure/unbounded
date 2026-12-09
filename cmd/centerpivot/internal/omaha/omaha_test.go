@@ -4,8 +4,11 @@
 package omaha
 
 import (
+	"context"
 	"encoding/xml"
+	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -302,6 +305,91 @@ func TestUpdateCheckAnswers(t *testing.T) {
 
 			require.NoError(t, err)
 			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+// TestFailuresThatCouldntHaveTakenAGrant checks which failed requests show
+// that they couldn't have taken a grant: those never sent, and those answered
+// by something other than Nebraska's Omaha endpoint. Any other failure may
+// have reached Nebraska, with its answer lost.
+func TestFailuresThatCouldntHaveTakenAGrant(t *testing.T) {
+	t.Parallel()
+
+	closed := httptest.NewServer(http.NotFoundHandler())
+	closedURL := closed.URL
+	closed.Close()
+
+	tests := []struct {
+		name string
+		// server returns the URL to send to, and the client to send with.
+		server  func(t *testing.T) (string, *http.Client)
+		notSent bool
+		noOmaha bool
+	}{
+		{
+			name: "connection refused",
+			server: func(*testing.T) (string, *http.Client) {
+				return closedURL, http.DefaultClient
+			},
+			notSent: true,
+		},
+		{
+			name: "a name that doesn't resolve",
+			server: func(*testing.T) (string, *http.Client) {
+				lookup := &http.Transport{DialContext: func(_ context.Context, _, address string) (net.Conn, error) {
+					return nil, &net.OpError{Op: "dial", Net: "tcp", Err: &net.DNSError{Err: "no such host", Name: address, IsNotFound: true}}
+				}}
+
+				return "https://nebraska.invalid/v1/update", &http.Client{Transport: lookup}
+			},
+			notSent: true,
+		},
+		{
+			name: "a certificate the client doesn't trust",
+			server: func(t *testing.T) (string, *http.Client) {
+				return serve(t, http.StatusOK, "", nil).URL, http.DefaultClient
+			},
+			notSent: true,
+		},
+		{
+			name: "not found, as at a wrong path",
+			server: func(t *testing.T) (string, *http.Client) {
+				server := serve(t, http.StatusNotFound, "not found", nil)
+
+				return server.URL, server.Client()
+			},
+			noOmaha: true,
+		},
+		{
+			name: "a web page, as Nebraska's UI at a wrong path",
+			server: func(t *testing.T) (string, *http.Client) {
+				server := serve(t, http.StatusOK, "<!doctype html><html><body>Nebraska</body></html>", nil)
+
+				return server.URL, server.Client()
+			},
+			noOmaha: true,
+		},
+		{
+			name: "a server error, which may come after Nebraska answered",
+			server: func(t *testing.T) (string, *http.Client) {
+				server := serve(t, http.StatusBadGateway, "", nil)
+
+				return server.URL, server.Client()
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			url, httpClient := tt.server(t)
+
+			_, err := (&Client{HTTP: httpClient}).UpdateCheck(t.Context(), check(url))
+			require.Error(t, err)
+			assert.Equal(t, tt.notSent, errors.Is(err, ErrNotSent), "not sent: %v", err)
+			assert.Equal(t, tt.noOmaha, errors.Is(err, ErrNotOmaha), "not Omaha: %v", err)
+			assert.Equal(t, tt.notSent || tt.noOmaha, NoGrant(err))
 		})
 	}
 }

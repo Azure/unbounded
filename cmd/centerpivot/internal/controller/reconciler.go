@@ -80,12 +80,16 @@ type Reconciler struct {
 	Recorder  events.EventRecorder
 	// Wake runs the scheduler when a slot frees.
 	Wake Wakeup
+	// Workers is how many nodes are reconciled at once; one if zero.
+	Workers int
 }
 
 // SetupWithManager runs the reconciler for every Node, and for the Node of
-// every Machine whose state changes. One node is reconciled at a time, and a
-// pass that fails is tried again within retryMax, so its deadlines still hold
-// inside the grant's margin.
+// every Machine whose state changes. Each node has one pass at a time, and
+// Workers nodes have theirs at once, so a call to a Nebraska that's slow to
+// answer doesn't hold up other nodes' deadlines. A pass that fails is tried
+// again within retryMax, so its deadlines still hold inside the grant's
+// margin.
 func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		Named("centerpivot").
@@ -101,7 +105,7 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 			},
 		)).
 		WithOptions(controller.Options{
-			MaxConcurrentReconciles: 1,
+			MaxConcurrentReconciles: max(1, r.Workers),
 			RateLimiter:             workqueue.NewTypedItemExponentialFailureRateLimiter[reconcile.Request](retryBase, retryMax),
 		}).
 		Complete(r)
@@ -169,12 +173,14 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	if machine.DeletionTimestamp.IsZero() {
 		next, after, err = r.advance(ctx, p)
 	} else {
-		next, endErr = r.deleting(p, endErr)
+		next = r.deleting(p)
 	}
 
 	if err != nil {
 		return reconcile.Result{}, err
 	}
+
+	next.endingSince(before, p.now)
 
 	if next.Phase != before.Phase {
 		log.FromContext(ctx).Info("Node moved to a new phase", "from", before.Phase, "to", next.Phase,
@@ -326,6 +332,17 @@ func (r *Reconciler) sendCheck(ctx context.Context, p *pass, s State) (State, ti
 
 	result, err := r.updateCheck(ctx, p, check)
 	if err != nil {
+		if omaha.NoGrant(err) {
+			// The check never reached Nebraska's Omaha endpoint, as when
+			// the Site names a wrong URL, so it took no grant.
+			reason := "the update check didn't reach Nebraska: " + err.Error()
+			r.event(p, corev1.EventTypeWarning, "NebraskaUnreachable", reason)
+
+			s.Grant = nil
+
+			return s.idle(p.now, reason), 0, nil
+		}
+
 		// The check may have reached Nebraska and taken a grant, though its
 		// answer was lost. Ending a grant that wasn't taken does nothing.
 		return s.idle(p.now, "the update check failed: "+err.Error()), 0, nil
@@ -801,10 +818,8 @@ func waitForStatus(p *pass, status *contract.Status, deadline time.Duration, kee
 
 // deleting ends the update of a Machine being deleted: the node is going, and
 // the state that records its grant goes with the Machine, which its
-// GrantFinalizer keeps until the grant is ended. A grant that can't be ended is
-// let go once it's older than the Site's update timeout, by when Nebraska
-// counts it as timed out anyway, so the Machine is never kept for good.
-func (r *Reconciler) deleting(p *pass, endErr error) (State, error) {
+// GrantFinalizer keeps until the grant is ended, or let go (endGrant).
+func (r *Reconciler) deleting(p *pass) State {
 	s := p.state
 	if s.Phase.Updating() {
 		s = s.idle(p.now, "the Machine is being deleted")
@@ -813,15 +828,7 @@ func (r *Reconciler) deleting(p *pass, endErr error) (State, error) {
 	s.Workloads = nil
 	s.RecoveredAt = time.Time{}
 
-	if endErr != nil && s.EndGrant != nil && p.now.Sub(s.EndGrant.At) > p.settings.UpdateTimeout {
-		r.event(p, corev1.EventTypeWarning, "GrantNotEnded", fmt.Sprintf(
-			"the Machine is being deleted, and its Nebraska grant couldn't be ended before Nebraska's update timeout: %v", endErr))
-
-		s.EndGrant = nil
-		endErr = nil
-	}
-
-	return s, endErr
+	return s
 }
 
 // releaseDeleted lets a Machine being deleted go, if it has the GrantFinalizer:
@@ -845,13 +852,38 @@ func (r *Reconciler) releaseDeleted(ctx context.Context, machine *unboundedv1alp
 }
 
 // endGrant ends the grant the state has left to end, by telling Nebraska its
-// update failed, as the node.
+// update failed, as the node. One that can't be ended is let go once it's
+// older than the Site's update timeout: Nebraska has counted it as timed out
+// by then, and the node's next check, if it reaches the same server, finds the
+// update still in progress and ends it then. So a grant on a server that's
+// gone, or was never Nebraska, doesn't keep the node, or its Machine, waiting
+// for good.
 func (r *Reconciler) endGrant(ctx context.Context, p *pass) error {
 	grant := p.state.EndGrant
 	if grant == nil {
 		return nil
 	}
 
+	err := r.reportFailure(ctx, p, grant)
+	if err == nil {
+		p.state.EndGrant = nil
+		r.event(p, corev1.EventTypeNormal, "UpdateEnded", "reported the node's update to Nebraska as failed, which ends its grant")
+
+		return nil
+	}
+
+	if p.now.Sub(grant.At) > p.settings.UpdateTimeout {
+		p.state.EndGrant = nil
+		r.event(p, corev1.EventTypeWarning, "GrantNotEnded", fmt.Sprintf(
+			"the node's Nebraska grant couldn't be ended before Nebraska's update timeout, so it's let go: %v", err))
+
+		return nil
+	}
+
+	return err
+}
+
+func (r *Reconciler) reportFailure(ctx context.Context, p *pass, grant *Grant) error {
 	ca, err := r.ca(ctx, p.settings)
 	if err != nil {
 		return err
@@ -860,10 +892,6 @@ func (r *Reconciler) endGrant(ctx context.Context, p *pass) error {
 	if err := r.Nebraska.ReportFailure(ctx, ca, grant.check()); err != nil {
 		return fmt.Errorf("end the update grant of Machine %s: %w", p.machine.Name, err)
 	}
-
-	p.state.EndGrant = nil
-
-	r.event(p, corev1.EventTypeNormal, "UpdateEnded", "reported the node's update to Nebraska as failed, which ends its grant")
 
 	return nil
 }

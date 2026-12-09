@@ -4,8 +4,10 @@
 package centerpivot
 
 import (
+	"fmt"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -201,6 +203,74 @@ func TestPlanReportsHolds(t *testing.T) {
 			if !tt.wantReady {
 				assert.Equal(t, ReasonUpdatesHeld, result.Reason)
 			}
+
+			for _, want := range tt.want {
+				assert.Contains(t, result.Message, want)
+			}
+		})
+	}
+}
+
+// TestPlanReportsGrantsNotEnded checks that a grant centerpivot hasn't been
+// able to end for a while makes the condition false, naming the Machine and
+// the server's host, but not its URL, which may carry Nebraska's secret, and
+// that one still being ended is looked at again when it would have taken too
+// long.
+func TestPlanReportsGrantsNotEnded(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 11, 18, 10, 0, 0, 0, time.UTC)
+	ending := func(since time.Time) string {
+		return fmt.Sprintf(`{"phase":"Idle","endGrant":{"server":"https://nebraska.example.com/v1/update?secret=s"},"endingSince":%q}`,
+			since.Format(time.RFC3339))
+	}
+
+	tests := []struct {
+		name        string
+		state       string
+		wantReady   bool
+		wantReason  string
+		want        []string
+		wantRecheck time.Duration
+	}{
+		{
+			name:       "not ended for a while",
+			state:      ending(now.Add(-15 * time.Minute)),
+			wantReason: ReasonGrantsNotEnded,
+			want:       []string{"Machine acl-1's Nebraska grant on nebraska.example.com since 2026-11-18T09:45:00Z"},
+		},
+		{
+			name:        "being ended",
+			state:       ending(now.Add(-time.Minute)),
+			wantReady:   true,
+			wantReason:  component.ReasonReconciled,
+			wantRecheck: 9 * time.Minute,
+		},
+		{
+			name:       "a hold that stops an app comes first",
+			state:      `{"phase":"Held","heldApp":"acl-app","reason":"the node didn't boot","endGrant":{"server":"https://n.example.com/u"},"endingSince":"2026-11-18T09:00:00Z"}`,
+			wantReason: ReasonUpdatesHeld,
+			want:       []string{"no update of app acl-app starts"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			machine := &unboundedv1alpha3.Machine{ObjectMeta: metav1.ObjectMeta{
+				Name:        "acl-1",
+				Labels:      map[string]string{unboundedv1alpha3.MachineSiteLabelKey: "edge"},
+				Annotations: map[string]string{operatorapi.StateAnnotation: tt.state},
+			}}
+
+			c := Component{now: func() time.Time { return now }}
+
+			_, result, err := c.Plan(t.Context(), testEnv(t, machine), []unboundedv1alpha3.Site{site("edge", true)})
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantReady, result.Ready)
+			assert.Equal(t, tt.wantReason, result.Reason)
+			assert.Equal(t, tt.wantRecheck, result.RequeueAfter)
+			assert.NotContains(t, result.Message, "secret")
 
 			for _, want := range tt.want {
 				assert.Contains(t, result.Message, want)

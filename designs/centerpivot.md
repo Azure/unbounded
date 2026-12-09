@@ -177,7 +177,8 @@ node shutdown (section 4.6) there.
    Once its moved workloads have recovered, a held node uses no slot, even
    while it keeps its taint.
 4. A node whose last update left a grant to end gets no slot until it's ended
-   (section 4.7).
+   (section 4.7), and no node gets one to update from the same Nebraska
+   meanwhile.
 5. Among the nodes due for a check, nodes labeled canary go first, then the
    node checked longest ago.
 6. Slots are given out as soon as one frees, and every 30 seconds.
@@ -253,7 +254,11 @@ than reading it once.
    Nebraska records the service's IP address for the node until the agent's
    next check. With no update, or a refusal, it gives the slot back. With
    "update in progress", it ends that update (section 4.7) and gives the slot
-   back.
+   back. A check that never reached Nebraska's Omaha endpoint took no grant,
+   so it gives the slot back with none to end: the server's name didn't
+   resolve, the connection or TLS failed, or what answered was an HTTP 4xx or
+   not an Omaha response, as at a wrong URL. Any other failure may have
+   reached Nebraska, so it ends whatever grant the check may have taken.
 4. **Stage.** With a grant for version V, it writes a `stage` request at once.
    The agent's own check gets the same grant, and it downloads V into the
    unused copy while the node keeps running.
@@ -427,10 +432,22 @@ The service ends a grant when:
    rebuilt or gone;
 4. it holds the node;
 5. its update check finds "update in progress", from an update interrupted
-   earlier, or gets no answer, in case the check reached Nebraska;
+   earlier, or gets no answer after it may have reached Nebraska;
 6. its check after the restart finds that the agent's report of the update's
    end took the node's next grant (section 4.4), or isn't answered before the
    node finishes recovering, in case it took one.
+
+A grant Nebraska never acknowledges ending, as on a server that's gone or was
+never Nebraska, is let go once it's older than the Site's `updateTimeout`:
+Nebraska counts it as timed out by then, and the node's next check, if it
+reaches the same server, finds the update still in progress and ends it. So
+it doesn't keep its node, or a deleted Machine (section 4.10), waiting for
+good. While any node has a grant left to end on a Nebraska, no node starts an
+update from it, so an outage doesn't leave a grant to end on every node in
+turn. The service doesn't wait on a Nebraska that didn't answer: it doesn't
+send it requests for a while, longer each time it still doesn't, and
+reconciles several nodes at once, so one that's slow to answer doesn't hold up
+other nodes' deadlines.
 
 Each ended grant is recorded in Nebraska as a failed update of that node
 (section 5.3). For a grant the agent's report took, that's a failed update of
@@ -514,15 +531,18 @@ To make a stop visible:
 
 1. The component's `CenterPivotReady` condition on each Site turns false with
    reason `UpdatesHeld` while a hold stops an app, naming the node and why. A
-   node held on its own is named in the condition's message.
+   node held on its own is named in the condition's message. It also turns
+   false, with reason `GrantsNotEnded`, while a grant hasn't been ended for 10
+   minutes, naming the node and the Nebraska's host.
 2. The service exports metrics: nodes per app and version
    (`centerpivot_nodes`), updates under way (`centerpivot_updating_nodes`),
    held nodes (`centerpivot_held_nodes`), and why a Site's due nodes can't
    start (`centerpivot_updates_blocked`, by Site: `held`; `unavailable`, when
-   nodes that aren't updating use every slot; or `invalid_settings`). It also
-   exports how long each phase of an update took (`centerpivot_phase_seconds`),
-   by the phase that followed, so a drain that missed its deadline stands
-   apart from one that finished.
+   nodes that aren't updating use every slot; `ending_grants`, while a node
+   has a grant left to end on the Site's Nebraska; or `invalid_settings`). It
+   also exports how long each phase of an update took
+   (`centerpivot_phase_seconds`), by the phase that followed, so a drain that
+   missed its deadline stands apart from one that finished.
 
 ### 4.10 Restarts, rebuilds, and other maintenance
 
@@ -812,7 +832,7 @@ From the Site's `spec.components.centerPivot`. The component is off unless
 
 | Field | Default | Meaning |
 |---|---|---|
-| `nebraskaURL` | none | Where to check. It must be `https`. |
+| `nebraskaURL` | none | Where to check. It must be an `https` URL with a host. |
 | `apps` | none | The Nebraska applications the Site's nodes run, one for each image flavor, such as ACL with NVIDIA drivers and ACL with AMD drivers. Each has a `name`, an `appID`, and an optional `defaultTrack` for its nodes without a track label. A node runs the app its `app` label names, or the only app when there is one. A node whose app can't be told isn't updated. |
 | `caConfigMap` | the image's certificates | A ConfigMap in Unbounded's namespace whose `ca.crt` signs Nebraska's certificate. While the ConfigMap it names, or its `ca.crt`, is missing, no node is checked, so no grant is taken that couldn't be ended. |
 | `maxUnavailable` | 1 | Update slots per Site: a number, or a percentage of its managed nodes that gives at least 1 unless it's `0%`. `0` and `0%` stop updates. |
@@ -887,7 +907,8 @@ An example `state`, with the request the agent is carrying out:
 `grant` is the update check that took the grant, which the event that ends it
 repeats. `confirm`, in the same form, is the check after the restart that
 confirms how Nebraska recorded the update's end (section 4.4). `endGrant` is a
-grant still to end, and `heldApp` is the app ID a hold stops.
+grant still to end, and `endingSince` when the service began trying. `heldApp`
+is the app ID a hold stops.
 
 ### Permissions
 

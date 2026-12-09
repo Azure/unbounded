@@ -5,6 +5,7 @@ package operatorapi
 
 import (
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -88,6 +89,46 @@ func TestHoldOfAgreesWithTheController(t *testing.T) {
 			assert.Equal(t, held, controller.StateOf(machine).Phase == controller.PhaseHeld, "the controller reads the same state")
 		})
 	}
+}
+
+func TestGrantToEndOfAgreesWithTheController(t *testing.T) {
+	t.Parallel()
+
+	since := time.Date(2026, 11, 18, 10, 0, 0, 0, time.UTC)
+
+	for name, tt := range map[string]struct {
+		state controller.State
+		want  GrantToEnd
+		ok    bool
+	}{
+		"none": {state: controller.State{Phase: controller.PhaseIdle}},
+		"one being ended": {
+			state: controller.State{
+				Phase: controller.PhaseIdle, EndGrant: &controller.Grant{Server: "https://nebraska.example.com/v1/update"}, EndingSince: since,
+			},
+			want: GrantToEnd{Server: "https://nebraska.example.com/v1/update", Since: since},
+			ok:   true,
+		},
+		"held, while one is ended": {
+			state: controller.State{Phase: controller.PhaseHeld, EndGrant: &controller.Grant{Server: "https://n.example.com/u"}},
+			want:  GrantToEnd{Server: "https://n.example.com/u"},
+			ok:    true,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			value, err := tt.state.Marshal()
+			require.NoError(t, err)
+
+			got, ok := GrantToEndOf(map[string]string{StateAnnotation: value})
+			assert.Equal(t, tt.ok, ok)
+			assert.Equal(t, tt.want, got)
+		})
+	}
+
+	_, ok := GrantToEndOf(map[string]string{StateAnnotation: "not json"})
+	assert.False(t, ok)
 }
 
 func TestSetAllowedSources(t *testing.T) {

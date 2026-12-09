@@ -44,7 +44,21 @@ func TestCenterPivotCRDValidation(t *testing.T) {
 		{
 			name:        "an http URL",
 			centerPivot: `{nebraskaURL: "http://nebraska.example.com/v1/update"}`,
-			want:        []string{"spec.components.centerPivot.nebraskaURL"},
+			want:        []string{"spec.components.centerPivot.nebraskaURL", "must be an https URL with a host"},
+		},
+		{
+			name:        "an https URL without a host",
+			centerPivot: `{nebraskaURL: "https:///v1/update"}`,
+			want:        []string{"spec.components.centerPivot.nebraskaURL", "must be an https URL with a host"},
+		},
+		{
+			name:        "not a URL",
+			centerPivot: `{nebraskaURL: "nebraska.example.com/v1/update"}`,
+			want:        []string{"spec.components.centerPivot.nebraskaURL", "must be an https URL with a host"},
+		},
+		{
+			name:        "an https URL with a port and a query",
+			centerPivot: `{nebraskaURL: "https://nebraska.example.com:8443/v1/update?secret=s"}`,
 		},
 		{
 			name:        "two apps with one name",

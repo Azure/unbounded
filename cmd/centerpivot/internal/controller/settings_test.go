@@ -104,6 +104,13 @@ func TestValidate(t *testing.T) {
 			},
 			wantErr: "maxUnavailable",
 		},
+		{
+			name: "a Nebraska URL without a host",
+			change: func(spec *unboundedv1alpha3.CenterPivotComponentSpec) {
+				spec.NebraskaURL = "https:///v1/update"
+			},
+			wantErr: "isn't an https URL with a host",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

@@ -73,6 +73,8 @@ type State struct {
 	// update failed. Every update that stops without finishing leaves one.
 	// The node gets no slot until it is ended.
 	EndGrant *Grant `json:"endGrant,omitempty"`
+	// EndingSince is when the service began trying to end EndGrant.
+	EndingSince time.Time `json:"endingSince,omitzero"`
 	// Request is the request the node's agent is asked to carry out.
 	Request *contract.Request `json:"request,omitempty"`
 	// RequestedAt is when Request was written, for the status deadlines.
@@ -118,6 +120,25 @@ func grantOf(check omaha.Check, at time.Time) *Grant {
 // check returns the check that took the grant.
 func (g Grant) check() omaha.Check {
 	return omaha.Check{Server: g.Server, AppID: g.AppID, Track: g.Track, MachineID: g.MachineID, Version: g.Version, Arch: g.Arch}
+}
+
+// same reports whether g and other are one grant.
+func (g Grant) same(other Grant) bool {
+	return g.check() == other.check() && g.At.Equal(other.At)
+}
+
+// endingSince keeps EndingSince in step with EndGrant: when the service began
+// trying to end it, as before recorded, or now, for a grant before didn't
+// have left to end.
+func (s *State) endingSince(before State, now time.Time) {
+	switch {
+	case s.EndGrant == nil:
+		s.EndingSince = time.Time{}
+	case before.EndGrant == nil || !before.EndGrant.same(*s.EndGrant) || before.EndingSince.IsZero():
+		s.EndingSince = now
+	default:
+		s.EndingSince = before.EndingSince
+	}
 }
 
 // StateOf returns the Machine's state. A Machine without one is Idle; one

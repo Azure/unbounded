@@ -5,6 +5,7 @@ package controller
 
 import (
 	"fmt"
+	"net/url"
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -144,10 +145,16 @@ func (s Settings) FinalizeDeadline() time.Duration {
 	return names.AgentFinalizeTimeout + s.StatusDeadline
 }
 
-// Validate checks that every update can end its grant in time: staging, the
-// drain, finalizing, and the restart, each to its deadline, and grantMargin,
-// must fit in the update timeout. The Site's CRD checks the same.
+// Validate checks the settings a Site's CRD checks too: an https Nebraska URL
+// with a host, a maxUnavailable that parses, and deadlines that let every
+// update end its grant in time: staging, the drain, finalizing, and the
+// restart, each to its deadline, and grantMargin, must fit in the update
+// timeout.
 func (s Settings) Validate() error {
+	if server, err := url.Parse(s.Server); err != nil || server.Scheme != "https" || server.Host == "" {
+		return fmt.Errorf("nebraskaURL %q isn't an https URL with a host", s.Server)
+	}
+
 	if _, err := intstr.GetScaledValueFromIntOrPercent(&s.MaxUnavailable, 100, false); err != nil {
 		return fmt.Errorf("maxUnavailable: %w", err)
 	}

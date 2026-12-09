@@ -179,8 +179,11 @@ spec:
                         description: |-
                           NebraskaURL is Nebraska's update endpoint, such as
                           https://nebraska.example.com/v1/update. Required when enabled.
-                        pattern: ^https://
                         type: string
+                        x-kubernetes-validations:
+                        - message: must be an https URL with a host, such as https://nebraska.example.com/v1/update
+                          rule: isURL(self) && url(self).getScheme() == 'https' &&
+                            url(self).getHostname() != ''
                       recoveryDeadline:
                         description: |-
                           RecoveryDeadline is how long the workloads moved off a node have to

@@ -13,10 +13,13 @@ package omaha
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 
@@ -30,6 +33,50 @@ const (
 	statusUpdateInProgress = "error-updateInProgressOnInstance"
 	maxResponseBytes       = 1 << 20
 )
+
+// Requests to Nebraska that fail in a way that shows they couldn't have taken a
+// grant carry one of these, which errors.Is finds; NoGrant reports either.
+// Every other failure may have reached Nebraska, with its answer lost.
+var (
+	// ErrNotSent marks a request that never left: the server's name didn't
+	// resolve, the connection was refused or timed out, or TLS failed before
+	// anything was sent.
+	ErrNotSent = errors.New("the request wasn't sent")
+	// ErrNotOmaha marks an answer from something other than Nebraska's Omaha
+	// endpoint: an HTTP 4xx, or a body that isn't an Omaha response, as from a
+	// wrong path.
+	ErrNotOmaha = errors.New("the server isn't an Omaha endpoint")
+)
+
+// NoGrant reports whether err shows that its request couldn't have taken a
+// grant: it never reached a server, or what answered isn't Omaha.
+func NoGrant(err error) bool {
+	return errors.Is(err, ErrNotSent) || errors.Is(err, ErrNotOmaha)
+}
+
+// notSent reports whether a failed HTTP request failed before any of it was
+// sent: resolving the server, connecting to it, or setting up TLS.
+func notSent(err error) bool {
+	var (
+		dnsErr      *net.DNSError
+		opErr       *net.OpError
+		verifyErr   *tls.CertificateVerificationError
+		headerErr   tls.RecordHeaderError
+		unknownErr  x509.UnknownAuthorityError
+		hostnameErr x509.HostnameError
+		invalidErr  x509.CertificateInvalidError
+	)
+
+	switch {
+	case errors.As(err, &dnsErr), errors.As(err, &verifyErr), errors.As(err, &headerErr),
+		errors.As(err, &unknownErr), errors.As(err, &hostnameErr), errors.As(err, &invalidErr):
+		return true
+	case errors.As(err, &opErr):
+		return opErr.Op == "dial"
+	default:
+		return false
+	}
+}
 
 // Check is one node's update check: the node's identity as the agent reports
 // it, and the server, application, and track to check. ReportFailure takes
@@ -149,11 +196,18 @@ func (c *Client) post(ctx context.Context, server string, body []byte) ([]byte, 
 
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
+		if notSent(err) {
+			return nil, fmt.Errorf("send request: %w: %w", ErrNotSent, err)
+		}
+
 		return nil, fmt.Errorf("send request: %w", err)
 	}
 	defer resp.Body.Close() //nolint:errcheck // Best-effort close of HTTP response body.
 
-	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+	switch {
+	case resp.StatusCode >= 400 && resp.StatusCode < 500:
+		return nil, fmt.Errorf("HTTP %d: %w", resp.StatusCode, ErrNotOmaha)
+	case resp.StatusCode < 200 || resp.StatusCode > 299:
 		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
 
@@ -239,7 +293,8 @@ func requestBody(check Check, ev *event) ([]byte, error) {
 }
 
 type response struct {
-	Apps []appResponse `xml:"app"`
+	XMLName xml.Name      `xml:"response"`
+	Apps    []appResponse `xml:"app"`
 }
 
 type appResponse struct {
@@ -316,11 +371,12 @@ func acknowledged(data []byte, appID string) error {
 	return errors.New("the event wasn't acknowledged")
 }
 
-// appOf returns the response's one app, which must be appID.
+// appOf returns the response's one app, which must be appID. A body that isn't
+// an Omaha response didn't come from Nebraska's Omaha endpoint.
 func appOf(data []byte, appID string) (appResponse, error) {
 	var resp response
 	if err := xml.Unmarshal(data, &resp); err != nil {
-		return appResponse{}, fmt.Errorf("decode the response: %w", err)
+		return appResponse{}, fmt.Errorf("decode the response: %w: %w", ErrNotOmaha, err)
 	}
 
 	if len(resp.Apps) != 1 || !strings.EqualFold(resp.Apps[0].AppID, appID) {

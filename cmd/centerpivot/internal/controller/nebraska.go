@@ -8,6 +8,8 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"fmt"
+	"net"
 	"net/http"
 	"sync"
 	"time"
@@ -24,44 +26,135 @@ type Nebraska interface {
 	ReportSuccess(ctx context.Context, ca string, check omaha.Check, from string) error
 }
 
-// nebraskaTimeout bounds one request.
-const nebraskaTimeout = 30 * time.Second
+const (
+	// nebraskaTimeout bounds one request, and connectTimeout connecting
+	// to a server and setting up TLS with it.
+	nebraskaTimeout = 30 * time.Second
+	connectTimeout  = 5 * time.Second
+	// unreachableMin and unreachableMax bound how long a server that didn't
+	// answer isn't tried again, doubling each time it doesn't.
+	unreachableMin = 10 * time.Second
+	unreachableMax = 5 * time.Minute
+)
 
 // HTTPNebraska talks to Nebraska over HTTPS, with one client per set of CA
-// certificates.
+// certificates. A server that couldn't be reached, or didn't answer in time,
+// isn't tried again for a while, so one that's down costs the reconciler's
+// workers little: its requests fail at once, without being sent.
 type HTTPNebraska struct {
+	// Now is the clock for when servers are tried again; time.Now if nil.
+	Now func() time.Time
+
 	mu      sync.Mutex
 	clients map[string]*omaha.Client
+	down    map[string]unreachable
+}
+
+// unreachable is when to try a server that didn't answer again, and how long
+// the wait was.
+type unreachable struct {
+	until time.Time
+	wait  time.Duration
 }
 
 // UpdateCheck implements Nebraska.
 func (n *HTTPNebraska) UpdateCheck(ctx context.Context, ca string, check omaha.Check) (omaha.Result, error) {
-	client, err := n.client(ca)
-	if err != nil {
-		return omaha.Result{}, err
-	}
+	var result omaha.Result
 
-	return client.UpdateCheck(ctx, check)
+	err := n.send(ca, check.Server, func(client *omaha.Client) error {
+		var err error
+
+		result, err = client.UpdateCheck(ctx, check)
+
+		return err
+	})
+
+	return result, err
 }
 
 // ReportFailure implements Nebraska.
 func (n *HTTPNebraska) ReportFailure(ctx context.Context, ca string, check omaha.Check) error {
-	client, err := n.client(ca)
-	if err != nil {
-		return err
-	}
-
-	return client.ReportFailure(ctx, check)
+	return n.send(ca, check.Server, func(client *omaha.Client) error {
+		return client.ReportFailure(ctx, check)
+	})
 }
 
 // ReportSuccess implements Nebraska.
 func (n *HTTPNebraska) ReportSuccess(ctx context.Context, ca string, check omaha.Check, from string) error {
+	return n.send(ca, check.Server, func(client *omaha.Client) error {
+		return client.ReportSuccess(ctx, check, from)
+	})
+}
+
+// send makes one request to server, unless it didn't answer recently, and
+// records whether it did.
+func (n *HTTPNebraska) send(ca, server string, request func(*omaha.Client) error) error {
+	if until, ok := n.unreachableUntil(server); ok {
+		return fmt.Errorf("%w: %s didn't answer recently, and isn't tried again until %s",
+			omaha.ErrNotSent, server, until.Format(time.RFC3339))
+	}
+
 	client, err := n.client(ca)
 	if err != nil {
 		return err
 	}
 
-	return client.ReportSuccess(ctx, check, from)
+	err = request(client)
+	n.record(server, err)
+
+	return err
+}
+
+func (n *HTTPNebraska) now() time.Time {
+	if n.Now != nil {
+		return n.Now()
+	}
+
+	return time.Now()
+}
+
+// unreachableUntil returns when server, which didn't answer recently, is tried
+// again, if that's later than now.
+func (n *HTTPNebraska) unreachableUntil(server string) (time.Time, bool) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+
+	down, ok := n.down[server]
+	if !ok || !n.now().Before(down.until) {
+		return time.Time{}, false
+	}
+
+	return down.until, true
+}
+
+// record notes whether server answered: a request that couldn't reach it, or
+// that it didn't answer in time, keeps it from being tried for a while, longer
+// each time.
+func (n *HTTPNebraska) record(server string, err error) {
+	var netErr net.Error
+
+	didntAnswer := errors.Is(err, omaha.ErrNotSent) || errors.Is(err, context.DeadlineExceeded) ||
+		(errors.As(err, &netErr) && netErr.Timeout())
+
+	n.mu.Lock()
+	defer n.mu.Unlock()
+
+	if !didntAnswer {
+		delete(n.down, server)
+
+		return
+	}
+
+	wait := unreachableMin
+	if down, ok := n.down[server]; ok {
+		wait = min(2*down.wait, unreachableMax)
+	}
+
+	if n.down == nil {
+		n.down = map[string]unreachable{}
+	}
+
+	n.down[server] = unreachable{until: n.now().Add(wait), wait: wait}
 }
 
 // certPool returns the PEM certificates in ca as a pool.
@@ -88,6 +181,8 @@ func (n *HTTPNebraska) client(ca string) (*omaha.Client, error) {
 	}
 
 	transport = transport.Clone()
+	transport.DialContext = (&net.Dialer{Timeout: connectTimeout, KeepAlive: 30 * time.Second}).DialContext
+	transport.TLSHandshakeTimeout = connectTimeout
 
 	if ca != "" {
 		pool, err := certPool(ca)

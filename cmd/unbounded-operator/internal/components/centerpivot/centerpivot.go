@@ -7,13 +7,16 @@
 package centerpivot
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"slices"
 	"strings"
+	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -38,10 +41,21 @@ const (
 	// ReasonUpdatesHeld reports that no update of an app starts while a node
 	// that restarted into a new version of it is held.
 	ReasonUpdatesHeld = "UpdatesHeld"
+	// ReasonGrantsNotEnded reports that centerpivot hasn't been able to end a
+	// node's Nebraska grant for a while, which keeps any update from
+	// starting from that Nebraska.
+	ReasonGrantsNotEnded = "GrantsNotEnded"
+
+	// grantsStuckAfter is how long centerpivot may try to end a grant before
+	// the condition reports it: one is normally ended at the next pass.
+	grantsStuckAfter = 10 * time.Minute
 )
 
 // Component reconciles the centerpivot cluster singleton.
-type Component struct{}
+type Component struct {
+	// now is the clock for how long a grant has been ended; time.Now if nil.
+	now func() time.Time
+}
 
 // New returns the centerpivot cluster component.
 func New() component.ClusterComponent { return Component{} }
@@ -82,7 +96,7 @@ func (c Component) Plan(ctx context.Context, env *component.Env, sites []unbound
 		return nil, component.Result{}, err
 	}
 
-	result, err := heldResult(ctx, env, sites)
+	result, err := c.statusResult(ctx, env, sites)
 	if err != nil {
 		return nil, component.Result{}, err
 	}
@@ -153,11 +167,13 @@ func (c Component) installPlan(env *component.Env, sources []operatorapi.Source)
 	return plan, nil
 }
 
-// heldResult reports the nodes held in Sites that enable centerpivot. A hold
-// that stops an app, because a node restarted into a version that may be bad,
-// makes the condition false; one that holds only its node is named in the
-// message.
-func heldResult(ctx context.Context, env *component.Env, sites []unboundedv1alpha3.Site) (component.Result, error) {
+// statusResult reports the nodes held, and the grants centerpivot hasn't been
+// able to end for a while, in Sites that enable centerpivot. A hold that stops
+// an app, because a node restarted into a version that may be bad, makes the
+// condition false, and so does a grant not ended, which keeps any update from
+// starting from its Nebraska; a hold of a node alone is named in the message.
+// A grant being ended is looked at again when it would have taken too long.
+func (c Component) statusResult(ctx context.Context, env *component.Env, sites []unboundedv1alpha3.Site) (component.Result, error) {
 	enabled := map[string]bool{}
 
 	for i := range sites {
@@ -173,7 +189,16 @@ func heldResult(ctx context.Context, env *component.Env, sites []unboundedv1alph
 		return component.Result{}, fmt.Errorf("list Machines: %w", err)
 	}
 
-	var holds []hold
+	now := time.Now()
+	if c.now != nil {
+		now = c.now()
+	}
+
+	var (
+		holds   []hold
+		stuck   []stuckGrant
+		recheck time.Duration
+	)
 
 	for _, machine := range machines.Items {
 		if !enabled[machine.Labels[unboundedv1alpha3.MachineSiteLabelKey]] {
@@ -183,10 +208,39 @@ func heldResult(ctx context.Context, env *component.Env, sites []unboundedv1alph
 		if h, ok := operatorapi.HoldOf(machine.Annotations); ok {
 			holds = append(holds, hold{Hold: h, machine: machine.Name})
 		}
+
+		grant, ok := operatorapi.GrantToEndOf(machine.Annotations)
+		if !ok || grant.Since.IsZero() {
+			continue
+		}
+
+		if wait := grant.Since.Add(grantsStuckAfter).Sub(now); wait > 0 {
+			if recheck == 0 || wait < recheck {
+				recheck = wait
+			}
+
+			continue
+		}
+
+		stuck = append(stuck, stuckGrant{GrantToEnd: grant, machine: machine.Name})
 	}
 
+	result := heldResult(holds)
+
+	if result.Ready && len(stuck) > 0 {
+		result = stuckResult(stuck)
+	}
+
+	result.RequeueAfter = recheck
+
+	return result, nil
+}
+
+// heldResult reports the held nodes: the first that stops an app, or else
+// the first held alone.
+func heldResult(holds []hold) component.Result {
 	if len(holds) == 0 {
-		return component.Reconciled(), nil
+		return component.Reconciled()
 	}
 
 	// App holds first, then by Machine.
@@ -226,7 +280,7 @@ func heldResult(ctx context.Context, env *component.Env, sites []unboundedv1alph
 		return component.NotReady(ReasonUpdatesHeld, fmt.Sprintf(
 			"no update of app %s starts while Machine %s is held (%d held): %s. %s",
 			first.App, first.machine, len(holds), first.Reason, clearHold,
-		)), nil
+		))
 	}
 
 	return component.Result{
@@ -234,13 +288,42 @@ func heldResult(ctx context.Context, env *component.Env, sites []unboundedv1alph
 		Reason: component.ReasonReconciled,
 		Message: fmt.Sprintf("Machine %s isn't updated while it's held (%d held): %s. %s",
 			first.machine, len(holds), first.Reason, clearHold),
-	}, nil
+	}
 }
 
 // hold is a held node's Machine, and its hold.
 type hold struct {
 	operatorapi.Hold
 	machine string
+}
+
+// stuckGrant is a grant centerpivot hasn't been able to end for a while, and
+// its Machine.
+type stuckGrant struct {
+	operatorapi.GrantToEnd
+	machine string
+}
+
+// stuckResult reports the grants centerpivot hasn't been able to end for a
+// while, naming the oldest.
+func stuckResult(stuck []stuckGrant) component.Result {
+	slices.SortFunc(stuck, func(a, b stuckGrant) int {
+		return cmp.Or(a.Since.Compare(b.Since), strings.Compare(a.machine, b.machine))
+	})
+
+	first := stuck[0]
+
+	// The URL may carry Nebraska's Omaha secret, so only its host is named.
+	server := "its Nebraska"
+	if parsed, err := url.Parse(first.Server); err == nil && parsed.Host != "" {
+		server = parsed.Host
+	}
+
+	return component.NotReady(ReasonGrantsNotEnded, fmt.Sprintf(
+		"centerpivot hasn't been able to end Machine %s's Nebraska grant on %s since %s (%d not ended): "+
+			"no update starts from that Nebraska until it's ended, or until centerpivot lets it go once Nebraska "+
+			"counts it as timed out. Check that %s answers update requests",
+		first.machine, server, first.Since.UTC().Format(time.RFC3339), len(stuck), server))
 }
 
 func cleanupPlan(namespace string) *component.Plan {
@@ -281,7 +364,8 @@ func cleanupPlan(namespace string) *component.Plan {
 }
 
 // SetupWatches reconciles drift and deletion of the managed workloads and
-// config, and a node becoming held or no longer held.
+// config, a node becoming held or no longer held, and a grant to end appearing
+// or going.
 func (Component) SetupWatches(b *builder.Builder, env *component.Env) {
 	b.Watches(&appsv1.Deployment{}, env.RequestSingleton(),
 		builder.WithPredicates(env.ManagedWorkloadPredicate(env.InNamespaceNamed(name))))
@@ -294,15 +378,20 @@ func (Component) SetupWatches(b *builder.Builder, env *component.Env) {
 }
 
 // heldChanged passes Machine events that change whether, or why, a node is
-// held.
+// held, or whether, and since when, it has a grant to end.
 func heldChanged() predicate.Predicate {
 	held := func(obj client.Object) string {
-		h, ok := operatorapi.HoldOf(obj.GetAnnotations())
-		if !ok {
-			return ""
+		var key string
+
+		if h, ok := operatorapi.HoldOf(obj.GetAnnotations()); ok {
+			key = fmt.Sprintf("held: %s: %t: %t: %s", h.App, h.EndingGrant, h.Recovering, h.Reason)
 		}
 
-		return fmt.Sprintf("held: %s: %t: %t: %s", h.App, h.EndingGrant, h.Recovering, h.Reason)
+		if grant, ok := operatorapi.GrantToEndOf(obj.GetAnnotations()); ok {
+			key += "; ending since " + grant.Since.UTC().Format(time.RFC3339)
+		}
+
+		return key
 	}
 
 	return predicate.Funcs{

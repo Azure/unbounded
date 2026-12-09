@@ -4,6 +4,8 @@
 package cmd
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -11,6 +13,27 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
+
+func TestLoadConfig(t *testing.T) {
+	t.Parallel()
+
+	write := func(t *testing.T, content string) string {
+		t.Helper()
+
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
+
+		return path
+	}
+
+	cfg, err := LoadConfig(write(t, "enableLeaderElection: true\n"))
+	require.NoError(t, err)
+	assert.Equal(t, Config{MetricsAddr: ":8080", ProbeAddr: ":8081", EnableLeaderElection: true, Workers: defaultWorkers}, cfg)
+
+	cfg, err = LoadConfig(write(t, "workers: 8\n"))
+	require.NoError(t, err)
+	assert.Equal(t, 8, cfg.Workers)
+}
 
 func TestTrimNodeKeepsWhatTheControllerReads(t *testing.T) {
 	t.Parallel()

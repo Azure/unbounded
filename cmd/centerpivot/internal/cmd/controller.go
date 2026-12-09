@@ -39,11 +39,16 @@ type Config struct {
 	MetricsAddr          string `yaml:"metricsAddr"`
 	ProbeAddr            string `yaml:"probeAddr"`
 	EnableLeaderElection bool   `yaml:"enableLeaderElection"`
+	// Workers is how many nodes are reconciled at once.
+	Workers int `yaml:"workers"`
 }
+
+// defaultWorkers is how many nodes are reconciled at once by default.
+const defaultWorkers = 4
 
 // LoadConfig reads the configuration file at path, over the defaults.
 func LoadConfig(path string) (Config, error) {
-	cfg := Config{MetricsAddr: ":8080", ProbeAddr: ":8081"}
+	cfg := Config{MetricsAddr: ":8080", ProbeAddr: ":8081", Workers: defaultWorkers}
 
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -127,6 +132,7 @@ func runController(ctx context.Context, cfg Config) error {
 		Clock:     clock.RealClock{},
 		Recorder:  mgr.GetEventRecorder("centerpivot"),
 		Wake:      wake,
+		Workers:   cfg.Workers,
 	}).SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("set up the node reconciler: %w", err)
 	}

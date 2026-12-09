@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
@@ -76,6 +77,38 @@ func HoldOf(annotations map[string]string) (Hold, bool) {
 	}
 
 	return hold, state.Phase == "Held"
+}
+
+// GrantToEnd is a Nebraska grant centerpivot is still trying to end for a node.
+// The node gets no update slot meanwhile, and no node starts an update from
+// its Nebraska server.
+type GrantToEnd struct {
+	// Server is the Nebraska update URL the grant was taken from.
+	Server string
+	// Since is when centerpivot began trying to end it, or zero if its state
+	// doesn't say.
+	Since time.Time
+}
+
+// GrantToEndOf returns the grant a Machine's annotations say centerpivot is
+// still trying to end, if any.
+func GrantToEndOf(annotations map[string]string) (GrantToEnd, bool) {
+	value, ok := annotations[StateAnnotation]
+	if !ok {
+		return GrantToEnd{}, false
+	}
+
+	var state struct {
+		EndGrant *struct {
+			Server string `json:"server"`
+		} `json:"endGrant"`
+		EndingSince time.Time `json:"endingSince"`
+	}
+	if err := json.Unmarshal([]byte(value), &state); err != nil || state.EndGrant == nil {
+		return GrantToEnd{}, false
+	}
+
+	return GrantToEnd{Server: state.EndGrant.Server, Since: state.EndingSince}, true
 }
 
 // Source is a Nebraska update URL and one of the app IDs served from it, which

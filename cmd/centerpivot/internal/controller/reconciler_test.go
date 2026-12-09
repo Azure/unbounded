@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"math/big"
 	"slices"
 	"testing"
@@ -479,6 +480,25 @@ func TestCheckingGivesTheSlotBack(t *testing.T) {
 		assert.NotNil(t, state.EndGrant)
 	})
 
+	for name, err := range map[string]error{
+		"a check that was never sent":                 fmt.Errorf("send request: %w: connection refused", omaha.ErrNotSent),
+		"a check something other than Omaha answered": fmt.Errorf("HTTP 404: %w", omaha.ErrNotOmaha),
+	} {
+		t.Run(name+" took no grant", func(t *testing.T) {
+			t.Parallel()
+
+			h := newHarness(t)
+			h.nebraska.err = err
+			h.recordCheck()
+
+			state := h.reconcile()
+			assert.Equal(t, PhaseIdle, state.Phase)
+			assert.Contains(t, state.Reason, "didn't reach Nebraska")
+			assert.Nil(t, state.EndGrant, "a wrong URL doesn't leave a grant to end that never could be")
+			assert.Equal(t, start, state.LastCheck, "checked again a check interval later")
+		})
+	}
+
 	t.Run("an update in progress is ended", func(t *testing.T) {
 		t.Parallel()
 
@@ -746,15 +766,45 @@ func TestEndingAGrantIsTriedUntilNebraskaAcknowledgesIt(t *testing.T) {
 	h := newHarness(t)
 	h.runTo(PhaseStaging)
 	h.agentAnswers(Keys.Status, contract.CodeOperationFailed)
+
+	state := h.reconcile()
+	require.NotNil(t, state.EndGrant)
+	assert.Equal(t, start, state.EndingSince)
+
+	h.nebraska.reportErr = assert.AnError
+	h.wait(time.Minute)
+	require.Error(t, h.tryReconcile())
+
+	state = stateOf(t, h.client, "acl-1")
+	assert.NotNil(t, state.EndGrant)
+	assert.Equal(t, start, state.EndingSince, "when the service began trying")
+
+	h.nebraska.reportErr = nil
+	state = h.reconcile()
+	assert.Nil(t, state.EndGrant)
+	assert.Zero(t, state.EndingSince)
+	assert.Len(t, h.nebraska.failures, 2)
+}
+
+// TestAGrantThatCantBeEndedIsLetGo checks that a grant Nebraska never
+// acknowledges ending, as on a server that's gone, is let go once Nebraska
+// counts it as timed out, so it doesn't keep the node from updating for good.
+func TestAGrantThatCantBeEndedIsLetGo(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	h.runTo(PhaseStaging)
+	h.agentAnswers(Keys.Status, contract.CodeOperationFailed)
 	require.NotNil(t, h.reconcile().EndGrant)
 
 	h.nebraska.reportErr = assert.AnError
-	require.Error(t, h.tryReconcile())
-	assert.NotNil(t, stateOf(t, h.client, "acl-1").EndGrant)
+	h.wait(DefaultUpdateTimeout)
+	require.Error(t, h.tryReconcile(), "not yet timed out")
 
-	h.nebraska.reportErr = nil
-	assert.Nil(t, h.reconcile().EndGrant)
-	assert.Len(t, h.nebraska.failures, 2)
+	h.wait(time.Second)
+	state := h.reconcile()
+	assert.Nil(t, state.EndGrant)
+	assert.Zero(t, state.EndingSince)
 }
 
 func TestRebuilds(t *testing.T) {

@@ -247,7 +247,7 @@ type CenterPivotComponentSpec struct {
 
 	// NebraskaURL is Nebraska's update endpoint, such as
 	// https://nebraska.example.com/v1/update. Required when enabled.
-	// +kubebuilder:validation:Pattern=`^https://`
+	// +kubebuilder:validation:XValidation:rule="isURL(self) && url(self).getScheme() == 'https' && url(self).getHostname() != ''",message="must be an https URL with a host, such as https://nebraska.example.com/v1/update"
 	// +optional
 	NebraskaURL string `json:"nebraskaURL,omitempty"`
 
