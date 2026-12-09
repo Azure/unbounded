@@ -174,6 +174,7 @@ spec:
       credential:
         workloadIdentity:
           clientID: 00000000-0000-0000-0000-000000000000
+          tenantID: 00000000-0000-0000-0000-000000000000
 ```
 
 | Field | Meaning |
@@ -185,7 +186,13 @@ spec:
 | `azure.containerURL` | Required. The one blob container the cache may read, as `<account URL>/<container>`, for example `https://account.blob.core.windows.net/models`. `http` or `https`, no credentials, query, fragment, or trailing slash. The container name follows Azure rules: 3 to 63 lowercase letters, digits, and single hyphens. Azurite-style URLs may include one account path segment. Immutable |
 | `azure.credential` | Optional. Omit for anonymous reads. Set exactly one of `default` or `workloadIdentity`; either requires `https` |
 | `azure.credential.default` | The node's managed identity, through the Azure Instance Metadata Service (IMDS). Optional `clientID` selects a user-assigned identity |
-| `azure.credential.workloadIdentity` | Microsoft Entra Workload ID for the `racer` ServiceAccount. Requires `clientID`; optional `tenantID`, otherwise discovered from the storage account |
+| `azure.credential.workloadIdentity` | Microsoft Entra Workload ID for the `racer` ServiceAccount. Requires `clientID` and `tenantID` |
+
+`tenantID` is required to serve a workload-identity cache, and the dataplane
+does not discover it. The CRD keeps it optional so a ClusterCache stored by an
+older release without it stays readable and updatable. Such a cache is left out of the catalog on its own:
+the operator reports `RacerReady=False` with reason `MissingTenantID`, and
+other caches continue to publish. Add `tenantID` to the cache to serve it.
 
 All caches on a node share one dataplane pod, so every credential runs as that
 pod:
@@ -355,7 +362,7 @@ error that names the variable, the value, and the rule.
 
 | Variable | Default | Accepted | Description |
 | --- | --- | --- | --- |
-| `RACER_MAX_THREADS` | Unset: no cap | 3..2^64-1 | Total I/O, crypto, job, RDMA owner (when RDMA is enabled), and managed control threads. The one job thread encodes checkpoints. Managed deployments raise a lower cap to 5, or 4 when `RACER_ENABLE_RDMA` is `false`, and log a warning. Kernel io_uring workers are not counted. |
+| `RACER_MAX_THREADS` | Unset: no cap | 3..2^64-1 | Total I/O, crypto, job, Azure token, RDMA owner (when RDMA is enabled), and managed control threads. The one job thread encodes checkpoints and the Azure token thread refreshes node-wide credentials. The table minimum is the lowest cap an earlier release accepted, so an old value passes validation; managed deployments raise a lower cap to 6, or 5 when `RACER_ENABLE_RDMA` is `false`, and log a warning. Kernel io_uring workers are not counted. |
 | `RACER_DISK_PERCENT` | Unset: automatic | 1..95 % | Percentage of the slab directory's filesystem the file-mode cache may use, reduced so the filesystem stays at most 95% full. Unset sizes it automatically: a filesystem mounted at the slab directory itself may fill to 95%; on any other filesystem the cache takes at most 50% and keeps it at most 75% full, below the kubelet's default image garbage collection (85%) and eviction (90%) thresholds. A restart keeps the current slab size while it fits, unless the new size is at least 25% larger. Ignored in device mode. |
 | `RACER_ENABLE_RDMA` | `auto` | `auto`, `true`, `false` | `auto` uses native RDMA when built in and ports exist at startup; `true` reserves RDMA resources even without ports; `false` turns it off. A device lost after startup stays disabled until the process restarts. |
 | `RACER_ENABLE_GPU` | `auto` | `auto`, `true`, `false` | `auto` turns GPU reads on at the first `gpu-read` if a usable GPU is found; `true` sets GPUs up at startup and fails without one; `false` turns them off. |
@@ -373,8 +380,6 @@ error that names the variable, the value, and the rule.
 | `RACER_POD_UID` | Pod UID. |
 | `RACER_NODE_NAME` | Kubernetes Node name. |
 | `RACER_POD_IP` | Primary Pod IP (`status.podIP`). |
-| `RACER_POD_IPS` | Every Pod IP (`status.podIPs`), led by `RACER_POD_IP`, at most one per family. The webhook also serves the other family. |
-| `RACER_OBJECT_IMAGE` | Image injected as the object sidecar. |
 | `KUBERNETES_SERVICE_HOST` | Kubernetes API host, set by the kubelet. |
 | `KUBERNETES_SERVICE_PORT` | Kubernetes API port, set by the kubelet. |
 
@@ -392,9 +397,10 @@ the submitting I/O worker's own on the same node, and
 another node.
 
 Automatic sizing considers CPU affinity, quota, NUMA locality, and progress reserves.
-Without `RACER_MAX_THREADS`, one unpinned control thread runs alongside the
-automatically sized I/O and crypto workers. With a cap, it consumes one slot.
-Node-wide budgets divide by final I/O worker count, not crypto thread count.
+Without `RACER_MAX_THREADS`, one unpinned control thread, the checkpoint job
+thread, and the Azure token refresher run alongside the automatically sized
+I/O and crypto workers. With a cap, each consumes one slot. Node-wide budgets
+divide by final I/O worker count, not crypto thread count.
 File-backed storage is sized from the slab filesystem and, like raw-device
 capacity, divided among them. Admission budgets are not RSS limits: allocator,
 TLS, and filesystem cache are additional.
@@ -1225,12 +1231,15 @@ that sent traffic renews the backoff.
 `racer` is both the cache daemon and the control-plane binary. There is
 no `racer-controller` Deployment, image, or control Service. Pods elect control
 seats with Leases named `racer-seat-0` through `racer-seat-15`. One seat also
-holds `racer-primary` and commits membership, catalog, keyring, and trust changes.
+holds `racer-primary` and commits membership, catalog, and keyring changes.
 
-Clients discover the seats through the Kubernetes API and verify their pinned
-TLS certificates before sending credentials. They try another seat if one is
-unavailable. They do not depend on a fixed controller DNS name or an
-operator-generated serving CA.
+The first primary creates one cluster CA and stores its certificate and key in
+the `racer-state` Secret. Every seat signs its control serving certificate and
+the node certificates it issues with that CA. The primary Lease publishes the
+CA certificate. Clients discover the seats through the Kubernetes API and
+verify that a seat's certificate chains to the CA and names the seat's IP before
+they send credentials. They try another seat if one is unavailable. The CA is
+never rotated; it is valid for ten years from cluster creation.
 
 During managed startup, election keeps running while enrollment and the first
 goal state retry with bounded control requests. The pod stays unready while
@@ -1240,14 +1249,13 @@ how long startup can wait for the control plane. SIGTERM stops startup.
 ```bash
 kubectl -n unbounded-system get leases -l racer.unbounded-cloud.io/control=true
 kubectl -n unbounded-system get daemonset racer
-kubectl -n unbounded-system get endpointslice racer-webhook
 ```
 
 The `racer-state` Secret holds durable control state. Its UID is the cluster ID.
 Do not delete, replace, or clear it to repair a running installation. The
 operator creates it only for a new installation; it does not generate keys or
 reconcile the runtime's state back to an empty manifest. Back it up securely.
-Never log its data: it contains cache encryption keys.
+Never log its data: it contains cache encryption keys and the cluster CA key.
 
 When a new installation uses a new cluster ID, nodes automatically re-enroll
 and delete their old managed enrollment state. This happens only after cluster
@@ -1257,8 +1265,12 @@ Replacing the Secret alone does not pass this check.
 Each cache has one active page key. Key rotation keeps the replaced page key as
 a decrypt-only key, so cached pages stay readable for six more rotations (seven
 readable page keys in total) before their key is dropped. Origin credential keys
-are replaced without a decrypt-only history. Upgrading to the keyring bundle
-format version 3 needs a cold restart of every seat and node.
+are replaced without a decrypt-only history. State record version 2 replaced
+per-seat issuer roots with the cluster CA. When the primary finds a record from
+an older release, it discards it and starts the control state fresh under the
+same cluster ID: a new cluster CA and new cache keys, committed under its own
+term. Older releases refuse the newer record, so they cannot write over it. A
+record from a newer release still fails closed. See [Upgrading](#upgrading).
 
 Seats publish only committed state. A primary change preserves publication and
 keyring counters. Losing serving authority withdraws the seat rather than
@@ -1268,14 +1280,20 @@ reset state or mint a new cluster.
 
 Every dataplane pod can become a control seat and therefore has the Kubernetes
 permissions needed for that role. Lease ownership is a coordination rule, not
-an RBAC boundary. Treat compromise of a privileged dataplane node as compromise
-of Racer's cluster-wide control state and cache keys.
+an RBAC boundary. Every dataplane pod can read `racer-state`, and with it the
+cluster CA key, so it can issue a certificate for any node. Treat compromise of
+a privileged dataplane node as compromise of Racer's cluster-wide control state,
+node identities, and cache keys.
 
-Allow dataplane-to-seat HTTPS on port 8443 and API-server-to-seat webhook
-traffic on port 9443. Preserve peer traffic, diagnostics, DNS, and Kubernetes
-API access. The `racer-webhook` Service has no selector; the primary maintains
-its EndpointSlice and the injector's CA bundle. NetworkPolicy behavior depends
-on the CNI, especially with host-network Pods.
+Allow dataplane-to-seat HTTPS on port 8443. Preserve peer traffic, diagnostics,
+DNS, and Kubernetes API access. NetworkPolicy behavior depends on the CNI,
+especially with host-network Pods.
+
+The operator, not the dataplane, serves the object sidecar admission webhook,
+on every operator replica behind the `unbounded-operator-webhook` Service on
+port 443 (container port 9445). It keeps the webhook's serving CA in Secret
+`unbounded-operator-webhook-cert` and sets the configuration's caBundle. Allow
+API-server-to-operator traffic on port 9445.
 
 The control protocol keeps its existing byte limits: 64 KiB for bootstrap,
 768 KiB for keyring bundles, and 64 MiB for publications. These are document
@@ -1285,7 +1303,7 @@ limits, not process memory limits.
 
 When any `ClusterCache` exists, the operator installs DaemonSet `racer`
 with its ServiceAccount, restricted RBAC, election Leases, initial state Secret,
-webhook resources, and ConfigMap `racer-settings`. The ConfigMap is seeded
+the webhook configuration, and ConfigMap `racer-settings`. The ConfigMap is seeded
 only when absent. The DaemonSet uses the operator's registry and tag and imports
 the ConfigMap with `envFrom`. A pod-template annotation carries its payload hash,
 so edits roll out.
@@ -1330,7 +1348,7 @@ Automatic ServiceAccount token mounting remains disabled. Node identity comes
 from verified enrollment and local recovery, not a caller-supplied Node UID.
 
 Managed dataplanes bind every listener to the Pod IP at fixed ports: peer 8082,
-diagnostics 9090, control 8443, and webhook 9443. Standalone control with a
+diagnostics 9090, and control 8443. Standalone control with a
 static endpoint is for tests only.
 
 ### Membership and credential reconciliation
@@ -1341,10 +1359,16 @@ administrator Node annotation overrides them. ClusterCache UIDs remain cache ide
 the local socket paths.
 
 Seats authenticate enrollment with TokenReview and live Pod, ServiceAccount,
-DaemonSet, and Node checks. Node private keys stay on the node. Issuer roots and
-cache keys are rotated without resetting version counters. Retired roots stay
-in durable state until certificates they could have issued expire. Keep node
-clocks synchronized.
+DaemonSet, and Node checks. Node private keys stay on the node. Cache keys are
+rotated without resetting version counters. Seats renew their serving
+certificates in place, since clients trust the CA rather than a pinned
+certificate. Keep node clocks synchronized.
+
+A node certificate is accepted only when it is an Ed25519 leaf, not a CA, with
+key usage of exactly digitalSignature, extended key usage of exactly
+clientAuth, and exactly one URI SAN `spiffe://<cluster>/node/<node>`, chained to
+the cluster CA. Its lifetime is cut to the earliest NotAfter in the chain and
+the CA. Seats and dataplanes apply the same rule.
 
 ## Diagnostics and metrics
 
@@ -1591,6 +1615,39 @@ recovery rejects the previous format and a different cluster ID rather than
 restoring entries under unrelated keys. Origins must remain available while
 caches refill. Never clear raw-device guards or unrelated host files as part of
 this upgrade.
+
+### Upgrading
+
+Upgrade by updating the operator; it renders the new dataplane DaemonSet. Most
+releases roll the dataplane one Pod at a time. A release that changes how
+dataplanes share the control plane (the control state record, keyring,
+control wire schema, cluster CA, or seat Leases) raises the protocol epoch the
+operator stamps on the Pod template as `unbounded-cloud.io/racer-protocol-epoch`.
+Pods without it, such as v0.27.0 Pods, belong to an earlier epoch.
+
+When dataplane Pods of an earlier epoch remain, the operator does a cold
+cutover with no manual step:
+
+1. It applies the new DaemonSet and waits until the DaemonSet controller has
+   observed it.
+2. It deletes every dataplane Pod of an earlier epoch at once, whatever the
+   DaemonSet `updateStrategy` (including a workload override). The DaemonSet
+   recreates them from the new template.
+3. The new Pods wait until the old seat and primary Leases are released or
+   expire, elect a primary, and become ready.
+
+The decision is read from the live DaemonSet and Pods on every pass, so an
+operator restart or leader change during the cutover finishes it. Later
+releases of the same epoch keep the rolling update. The operator needs `delete`
+on Pods in its namespace for this.
+
+Expect a Racer outage from the old Pods' termination until the new primary is
+elected and seats are ready, usually under a minute (the old Leases last 30
+seconds when a Pod cannot release them). The cutover discards the control state of the
+earlier release: the new primary replaces the `racer-state` record with a
+fresh cluster CA and fresh cache keys under the same cluster ID, so cached
+pages and checkpoints are lost and caches refill from origins. Nodes enroll
+again with the new CA.
 
 The operator refuses migration if the old `racer-config` requests a non-default
 peer port, a diagnostics port, host networking, a pod-network node split, or a

@@ -15,7 +15,6 @@ use racer_io::exec::Next;
 use serde_json::json;
 use std::{
     cell::RefCell,
-    net::SocketAddr,
     rc::Rc,
     sync::{
         Arc, Condvar, Mutex,
@@ -70,7 +69,7 @@ pub struct Handle {
 }
 
 /// Most tasks on the control thread: connections plus fixed tasks.
-const MAX_TASKS: usize = limits::MAX_CONTROL_CONNECTIONS + limits::MAX_WEBHOOK_CONNECTIONS + 64;
+const MAX_TASKS: usize = limits::MAX_CONTROL_CONNECTIONS + 64;
 
 /// Bounded wait for the thread to stop. If it is exceeded the thread is
 /// detached; it still exits on its own once its tasks next yield, because the
@@ -144,8 +143,8 @@ fn run(
     }
 }
 
-/// One Pod's control plane role: seat lottery, primary, control API and
-/// webhook servers, and its Kubernetes API clients, on one reactor.
+/// One Pod's control plane role: seat lottery, primary, control API server,
+/// and its Kubernetes API clients, on one reactor.
 ///
 /// [`start`] runs one on a dedicated thread over `io_uring`. A deterministic
 /// simulation builds one with `Authority::simulated` and steps it with
@@ -206,18 +205,9 @@ impl Authority {
                 Rc::new(Kube::new(kube.clone()).map_err(|_| Error::InvalidConfiguration)?);
             let api = Rc::new(Kube::new(kube).map_err(|_| Error::InvalidConfiguration)?);
             let control = Listener::bind(config.control_listen).map_err(|_| Error::Io)?;
-            let webhook = Listener::bind(config.webhook_listen).map_err(|_| Error::Io)?;
             // Port 0 binds an ephemeral port; advertise the real one.
             let mut config = config;
             config.control_listen = control.local_addr().map_err(|_| Error::Io)?;
-            config.webhook_listen = webhook.local_addr().map_err(|_| Error::Io)?;
-            // Serve the webhook on the other Pod IP family on the same port, so
-            // either family of the racer-webhook Service can reach it.
-            let webhook_alternate = config
-                .webhook_alternate
-                .map(|ip| Listener::bind(SocketAddr::new(ip, config.webhook_listen.port())))
-                .transpose()
-                .map_err(|_| Error::Io)?;
             let mut nonce = [0u8; 8];
             rng.fill(&mut nonce).map_err(|_| Error::Io)?;
             let nonce: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
@@ -254,8 +244,6 @@ impl Authority {
             ))?;
             rt::spawn(seat::lottery(shared.clone(), primary_changed))?;
             rt::spawn(server::Server::new(shared.clone()).run(control))?;
-            // One budget across both Pod IP families.
-            server::spawn_webhooks(&shared, std::iter::once(webhook).chain(webhook_alternate))?;
             rt::spawn(reporter(
                 shared.clone(),
                 outer.clone(),

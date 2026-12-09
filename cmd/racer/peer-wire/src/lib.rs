@@ -18,7 +18,7 @@ pub use chains::{Carrier, Chain, MAX_CHAIN_BYTES, fingerprint, resolve};
 pub use session::{Context, Session, accept, connect, install_session};
 
 /// Test-only inspection and malformed-frame construction for adapter regressions.
-#[cfg(feature = "test-util")]
+#[cfg(any(test, feature = "test-util"))]
 pub mod test_util {
     use super::*;
 
@@ -109,7 +109,7 @@ impl From<racer_io::Error> for Error {
 pub struct Opaque;
 
 impl http1::Opaque for Opaque {
-    const NAMES: &'static [&'static str] = &["authorization", "racer-metadata"];
+    const NAMES: &'static [&'static str] = http1::OPAQUE_FIELDS;
 }
 
 type Codec = http1::Codec<Opaque>;

@@ -1348,8 +1348,9 @@ mod tests {
         config.limits = crate::sizing::scale(&config.limits, plan.pairs.len()).unwrap();
         let limits = size_workers(&config.limits, &mut plan, true).unwrap();
         assert_eq!(plan.pairs.len(), 5);
-        // Threads of the budget are kept for the job thread and RDMA owner.
-        assert_eq!(plan.max_threads, usize::MAX - 2);
+        // Threads of the budget are kept for the job thread, the Azure token
+        // refresher, and the RDMA owner.
+        assert_eq!(plan.max_threads, usize::MAX - 3);
         for (worker, pair) in plan.pairs.iter().enumerate() {
             assert_eq!(pair.worker, WorkerId(worker as u16));
         }
@@ -1534,7 +1535,7 @@ mod tests {
                 "RACER_CLUSTER_ID" => Some("00000000-0000-4000-8000-000000000001".into()),
                 "RACER_CONTROL_ENDPOINT" => Some("https://control.example".into()),
                 "RACER_ENABLE_RDMA" => Some("true".into()),
-                "RACER_MAX_THREADS" => Some("3".into()),
+                "RACER_MAX_THREADS" => Some("4".into()),
                 _ => None,
             })
         })

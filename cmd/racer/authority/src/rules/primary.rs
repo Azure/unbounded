@@ -5,18 +5,18 @@
 //! committed record, the previous image) into the next record, the prepared
 //! image, the desired seat count, and whether a commit is needed.
 //! [`discovery`] computes the primary Lease annotations and the ready seats.
-//! Production performs the reads, the CAS write, and the Lease and webhook
-//! writes around these calls.
+//! Production performs the reads, the CAS write, and the Lease writes around
+//! these calls.
 
 use crate::{
     DiscoveredEndpoint, SeatPolicy, annotations,
     entropy::Entropy,
-    limits, pki,
-    primary::{WebhookSeat, seat_ready, webhook_ips},
+    limits,
+    primary::seat_ready,
     rules::{
         catalog::{self, CacheInfo},
         election::{self, LeaseObservation, Observer},
-        keyring::{self, Offer, Policy},
+        keyring::{self, Policy},
         members::{self, NodeInfo, Ownership, PodInfo},
         pools,
         publication::{self, Image, Record},
@@ -26,7 +26,7 @@ use crate::{
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     time::{Duration, Instant},
 };
 
@@ -70,9 +70,6 @@ pub struct PassInputs<'a> {
     pub previous_image: Option<&'a Image>,
     /// Live seats by index.
     pub live: &'a BTreeMap<usize, LeaseObservation>,
-    /// Seats whose Lease could not be read this pass. While any is unread,
-    /// `live` may miss a live seat, so keyring roots are not evicted.
-    pub unread: &'a BTreeSet<usize>,
     pub writer: &'a Writer,
     /// Wall clock, Unix seconds.
     pub wall_unix: u64,
@@ -110,13 +107,8 @@ pub struct PassPlan {
     pub desired: usize,
     pub eligible: usize,
     pub changed: bool,
-    /// Root offers refused because offered roots fill every keyring root slot,
-    /// or because eviction waits for every seat Lease to be read.
-    pub refused_roots: usize,
-    /// Unoffered roots evicted to admit offers when the root slots were full.
-    pub evicted_roots: usize,
     /// Names of ClusterCaches left out for an invalid `spec.nodeSelector` or
-    /// a node pool larger than a full mesh allows.
+    /// `spec.origin`, or a node pool larger than a full mesh allows.
     pub rejected_caches: Vec<String>,
     /// Page size published; differs from [`PassInputs::page_size`] when the
     /// cluster was created with another size.
@@ -131,21 +123,6 @@ fn record_of(r: Option<&StateRecord>) -> Record {
         membership_hash: r.membership_hash.clone(),
     })
     .unwrap_or_default()
-}
-
-/// Root offers from live seats.
-pub fn offers(live: &BTreeMap<usize, LeaseObservation>) -> Vec<Offer> {
-    live.iter()
-        .filter_map(|(i, o)| {
-            Some(Offer {
-                der: STANDARD
-                    .decode(o.annotations.get(annotations::ISSUER_CERTIFICATE)?)
-                    .ok()?,
-                seat: *i as u8,
-                holder: o.annotations.get(annotations::HOLDER_UID)?.clone(),
-            })
-        })
-        .collect()
 }
 
 /// Plan one pass. Errors are the same `StateError`s production returns:
@@ -218,16 +195,8 @@ pub fn plan_pass(i: &PassInputs<'_>, rng: &mut dyn Entropy) -> Result<PassPlan, 
         .as_ref()
         .map(|(caches, _)| caches.clone())
         .or_else(|| previous_image.map(|im| im.publication.caches.clone()));
-    let plan = keyring::plan_unread(
-        i.policy,
-        &durable,
-        catalog.as_deref(),
-        &offers(i.live),
-        i.unread,
-        i.wall_unix,
-        rng,
-    )
-    .map_err(|_| StateError::TooLarge)?;
+    let plan = keyring::plan_with(i.policy, &durable, catalog.as_deref(), i.wall_unix, rng)
+        .map_err(|_| StateError::TooLarge)?;
 
     // Without a full observation, keep the committed publication.
     let (member_count, prepared) = match (&members, i.synced, &catalog) {
@@ -330,8 +299,6 @@ pub fn plan_pass(i: &PassInputs<'_>, rng: &mut dyn Entropy) -> Result<PassPlan, 
         desired,
         eligible,
         changed,
-        refused_roots: plan.refused_roots,
-        evicted_roots: plan.evicted_roots,
         rejected_caches,
         page_size,
     })
@@ -357,17 +324,18 @@ pub struct Discovery {
     /// Ready seat indexes, ascending.
     pub ready: Vec<usize>,
     pub endpoints: Vec<DiscoveredEndpoint>,
-    pub webhooks: Vec<WebhookSeat>,
 }
 
 /// Compute discovery for the committed `sequence`. `previous` is the
-/// replaced sequence still accepted during the ready floor grace.
+/// replaced sequence still accepted during the ready floor grace. `ca` is
+/// the committed cluster CA; without it no endpoint is listed.
 pub fn discovery(
     live: &BTreeMap<usize, LeaseObservation>,
     desired: usize,
     eligible: usize,
     sequence: Option<u64>,
     previous: Option<u64>,
+    ca: Option<&[u8]>,
 ) -> Discovery {
     let width = desired.max(live.keys().next_back().map_or(0, |i| i + 1));
     let nodes: Vec<String> = (0..width)
@@ -391,17 +359,10 @@ pub fn discovery(
     let endpoints: Vec<DiscoveredEndpoint> = ready
         .iter()
         .filter_map(|(i, o)| {
-            let cert = STANDARD
-                .decode(o.annotations.get(annotations::SERVING_CERTIFICATE)?)
-                .ok()?;
             Some(DiscoveredEndpoint {
                 url: o.annotations.get(annotations::ENDPOINT)?.clone(),
-                generation: format!(
-                    "{i}-{}-{}",
-                    o.spec.transitions,
-                    &pki::fingerprint(&cert)[..16]
-                ),
-                certificate: cert,
+                generation: format!("{i}-{}", o.spec.transitions),
+                ca: ca?.to_vec(),
             })
         })
         .collect();
@@ -416,32 +377,13 @@ pub fn discovery(
         Some((eligible as u64 / 50).clamp(10, 600).to_string()),
     );
     extra.insert(annotations::ENDPOINTS, Some(encode_endpoints(&endpoints)));
+    extra.insert(annotations::CLUSTER_CA, ca.map(|c| STANDARD.encode(c)));
     // Wakes seat followers on a commit (they watch this Lease).
     extra.insert(annotations::SEQUENCE, sequence.map(|s| s.to_string()));
-    let webhooks: Vec<WebhookSeat> = ready
-        .iter()
-        .filter_map(|(_, o)| {
-            let url = o.annotations.get(annotations::ENDPOINT)?;
-            let ip = url
-                .strip_prefix("https://")?
-                .parse::<core::net::SocketAddr>()
-                .ok()?
-                .ip();
-            Some(WebhookSeat {
-                pod: o.spec.holder.clone()?,
-                uid: o.annotations.get(annotations::HOLDER_UID)?.clone(),
-                ips: webhook_ips(o.annotations.get(annotations::WEBHOOK_ADDRESSES), ip),
-                ca: STANDARD
-                    .decode(o.annotations.get(annotations::WEBHOOK_CERTIFICATE)?)
-                    .ok()?,
-            })
-        })
-        .collect();
     Discovery {
         extra,
         ready: ready.iter().map(|(i, _)| *i).collect(),
         endpoints,
-        webhooks,
     }
 }
 
@@ -571,7 +513,6 @@ mod tests {
                 current,
                 previous_image: image,
                 live: &live,
-                unread: &BTreeSet::new(),
                 writer: &w,
                 wall_unix: NOW,
                 membership_changed_unix: changed,
@@ -912,7 +853,7 @@ mod tests {
     fn incomplete_observation_keeps_publication() {
         let mut inv = inventory(2);
         inv.pods_synced = false;
-        let p = pass(&inv, None, None, &mut Failing).unwrap();
+        let p = pass(&inv, None, None, &mut SplitMix64::new(1)).unwrap();
         assert!(p.image.is_none());
         assert_eq!(p.next.sequence, 0);
         // Term change alone still needs a commit.
@@ -944,14 +885,6 @@ mod tests {
                 annotations::ENDPOINT.to_owned(),
                 format!("https://10.0.0.{}:8443", i + 1),
             ),
-            (
-                annotations::SERVING_CERTIFICATE.to_owned(),
-                STANDARD.encode([i as u8; 8]),
-            ),
-            (
-                annotations::WEBHOOK_CERTIFICATE.to_owned(),
-                STANDARD.encode([i as u8; 4]),
-            ),
         ]);
         if let Some(r) = ready {
             a.insert(annotations::READY.to_owned(), r.to_owned());
@@ -975,10 +908,9 @@ mod tests {
             (2, seat(2, "n2", Some("4"))),
             (4, seat(4, "n4", None)),
         ]);
-        let d = discovery(&live, 3, 1000, Some(5), None);
+        let d = discovery(&live, 3, 1000, Some(5), None, Some(b"ca"));
         assert_eq!(d.ready, vec![0]);
         assert_eq!(d.endpoints.len(), 1);
-        assert_eq!(d.webhooks.len(), 1);
         assert_eq!(d.extra[annotations::SEATS].as_deref(), Some("3"));
         assert_eq!(
             d.extra[annotations::SEAT_NODES].as_deref(),
@@ -988,10 +920,10 @@ mod tests {
         // The committed sequence, so a commit rewrites the Lease and wakes
         // the seat followers watching it.
         assert_eq!(d.extra[annotations::SEQUENCE].as_deref(), Some("5"));
-        let d = discovery(&live, 3, 1000, None, None);
+        let d = discovery(&live, 3, 1000, None, None, Some(b"ca"));
         assert_eq!(d.extra[annotations::SEQUENCE], None);
         // During the ready floor grace, the replaced sequence still counts.
-        let d = discovery(&live, 3, 0, Some(5), Some(4));
+        let d = discovery(&live, 3, 0, Some(5), Some(4), Some(b"ca"));
         assert_eq!(d.ready, vec![0, 2]);
         assert_eq!(d.extra[annotations::CLAIM_WINDOW].as_deref(), Some("10"));
     }

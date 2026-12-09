@@ -33,9 +33,9 @@ const (
 	dataplaneConfigHash    = "unbounded-cloud.io/racer-settings-hash"
 
 	// minThreads covers one I/O worker, one crypto helper, the job
-	// thread, and the dedicated control plane thread. It applies only when
-	// RACER_ENABLE_RDMA is false.
-	minThreads = 4
+	// thread, the Azure token refresher, and the dedicated control plane
+	// thread. It applies only when RACER_ENABLE_RDMA is false.
+	minThreads = 5
 
 	// minThreadsRDMA adds the RDMA owner thread, which the dataplane
 	// reserves whenever RACER_ENABLE_RDMA is auto (with hardware present)
@@ -181,7 +181,7 @@ func planDataplane(ctx context.Context, env *component.Env, plan *component.Plan
 
 	plan.Add(op)
 
-	cfg := workload.DefaultConfig(env.Namespace, env.Config.Image(dataplaneImageName), env.Config.Image(objectImageName))
+	cfg := workload.DefaultConfig(env.Namespace, env.Config.Image(dataplaneImageName))
 	// The NVIDIA mode changes the Pod shape, not only its environment, so it
 	// is read here rather than left to the ConfigMap import.
 	cfg.NVIDIA = workload.NVIDIAInjection(config.Data[workload.NVIDIAKey])
@@ -198,6 +198,7 @@ func planDataplane(ctx context.Context, env *component.Env, plan *component.Plan
 
 	ds.Spec.Template.Annotations[dataplaneConfigHash] = confighash.Sum(config)
 	ds.Spec.Template.Annotations[nativeOriginAnnotation] = "true"
+	ds.Spec.Template.Annotations[protocolEpochAnnotation] = protocolEpoch
 
 	container := &ds.Spec.Template.Spec.Containers[0]
 	// Explicit env wiring wins over these imports.

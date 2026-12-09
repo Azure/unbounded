@@ -267,14 +267,14 @@ impl OriginClient {
             .map_err(response_error)?;
             match crate::http::exchange_head(&self.io, connection, head, scope, 32 * 1024).await {
                 Ok(response) => return Ok(response),
-                Err(failure) if failure.stale && scope.check().is_ok() => {
-                    let Some(again) = retry.take() else {
-                        return Err(response_error(failure.error));
-                    };
-                    self.pool.discard_idle(endpoint);
-                    head = again;
-                }
-                Err(failure) => return Err(response_error(failure.error)),
+                Err(failure) => match crate::http::stale_retry(&mut retry, &failure, scope) {
+                    Ok(Some(again)) => {
+                        self.pool.discard_idle_class(endpoint, metadata);
+                        head = again;
+                    }
+                    Ok(None) => return Err(response_error(failure.error)),
+                    Err(error) => return Err(response_error(error)),
+                },
             }
         }
     }

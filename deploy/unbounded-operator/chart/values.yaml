@@ -28,6 +28,11 @@ apiServerEndpoint: ""
 # and reap the pre-consolidation namespaces.
 reapLegacyResources: true
 
+# Operator replicas. Every replica serves the admission webhook and one,
+# chosen by leader election, runs the controllers. With host networking each
+# replica needs its own node.
+replicas: 2
+
 resources:
   requests:
     cpu: 50m

@@ -471,6 +471,7 @@ impl Application {
 
     /// Discover resources, enroll the node, and run its worker group until shutdown.
     pub fn run(mut self) -> Result<()> {
+        http1::tls::probe_kernel_tls();
         self.discovered_nics = crate::rdma::inventory();
         let mut plan = AffinityPlan::discover(&self.config)?;
         log_worker_plan("planned", &plan);
@@ -523,7 +524,11 @@ impl Application {
             self.ctx.clone(),
         )?;
         node.sizing = Arc::from(sizing.json());
-        node.azure = crate::origin::azure::AzureNode::new(&self.config.origin);
+        node.azure = crate::origin::azure::AzureNode::new(
+            &self.config.origin,
+            &self.limits,
+            self.ctx.clone(),
+        );
         self.node = Arc::new(node);
         self.node.workers.prefetch.configure(self.config.prefetch)?;
         Arc::get_mut(&mut self.node)
@@ -625,6 +630,17 @@ impl Application {
             workers.run(&self)
         };
         drop(workers);
+        // The token refresher is node-wide, so it stops after the worker
+        // group has released the caches. A slow token request is bounded by
+        // its own deadline; detach if it outlasts the teardown budget.
+        if !self
+            .node
+            .azure
+            .tokens
+            .shutdown(teardown_budget(self.config.shutdown_timeout))
+        {
+            eprintln!("racer: stage=azure-token-refresher state=detached");
+        }
         let stopped = owner.map_or(Ok(()), native::OwnerThread::shutdown);
         drop(signals);
         result.and(stopped)
@@ -3679,7 +3695,7 @@ mod lifecycle_policy_tests {
         .unwrap();
         config.io_workers = Some(20);
         config.crypto_helpers = Some(20);
-        config.max_threads = 41;
+        config.max_threads = 42;
         let mut plan = AffinityPlan::from_topology(
             &config,
             crate::affinity::EffectiveTopology {
@@ -3716,7 +3732,7 @@ mod lifecycle_policy_tests {
                     "RACER_CLUSTER_ID" => Some("00000000-0000-4000-8000-000000000001".into()),
                     "RACER_CONTROL_ENDPOINT" => Some("https://control.example".into()),
                     "RACER_ENABLE_RDMA" => Some("false".into()),
-                    "RACER_MAX_THREADS" => Some((21 + helpers).to_string()),
+                    "RACER_MAX_THREADS" => Some((22 + helpers).to_string()),
                     "RACER_PLAINTEXT_BYTES" => Some("4294967296".into()),
                     "RACER_CIPHERTEXT_BYTES" => Some("8589934592".into()),
                     "RACER_DIRTY_BYTES" => Some("1073741824".into()),
@@ -3823,7 +3839,7 @@ mod lifecycle_policy_tests {
                 "RACER_CLUSTER_ID" => Some("00000000-0000-4000-8000-000000000001".into()),
                 "RACER_CONTROL_ENDPOINT" => Some("https://control.example".into()),
                 "RACER_ENABLE_RDMA" => Some("false".into()),
-                "RACER_MAX_THREADS" => Some("16".into()),
+                "RACER_MAX_THREADS" => Some("17".into()),
                 "RACER_PLAINTEXT_BYTES" | "RACER_CIPHERTEXT_BYTES" => Some("8589934592".into()),
                 "RACER_DIRTY_BYTES" => Some("1073741824".into()),
                 "RACER_REQUEST_CONTEXT_BYTES" => Some("268435456".into()),

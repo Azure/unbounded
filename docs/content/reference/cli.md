@@ -139,7 +139,9 @@ kubectl -n "$NS" get configmap unbounded-operator-config -o yaml
 kubectl -n "$NS" delete deployment/unbounded-operator serviceaccount/unbounded-operator \
   configmap/unbounded-operator-config \
   role/unbounded-operator-registry-auth-migration \
-  rolebinding/unbounded-operator-registry-auth-migration
+  rolebinding/unbounded-operator-registry-auth-migration \
+  role/unbounded-operator-racer-cutover \
+  rolebinding/unbounded-operator-racer-cutover
 kubectl delete clusterrolebinding/unbounded-operator clusterrole/unbounded-operator
 # Do not delete the namespace.
 ```

@@ -20,10 +20,9 @@ The table puts every variable in one of three tiers:
   operator), and `RACER_PPROF_ENABLED`. Everything else is sized or detected on
   each node; `/debug/config` on the diagnostics listener shows the result.
 - **Wiring**, which the operator and kubelet set on the Pod: `RACER_NAMESPACE`,
-  `RACER_POD_NAME`, `RACER_POD_UID`, `RACER_NODE_NAME`, `RACER_POD_IP`,
-  `RACER_POD_IPS`, `RACER_OBJECT_IMAGE`, and `KUBERNETES_SERVICE_HOST` and
-  `_PORT`. In managed mode the listeners bind `RACER_POD_IP` at fixed ports
-  (peer 8082, diagnostics 9090, control 8443, webhook 9443), and the token,
+  `RACER_POD_NAME`, `RACER_POD_UID`, `RACER_NODE_NAME`, `RACER_POD_IP`, and
+  `KUBERNETES_SERVICE_HOST` and `_PORT`. In managed mode the listeners bind `RACER_POD_IP` at fixed ports
+  (peer 8082, diagnostics 9090, control 8443), and the token,
   identity, slab, and device paths are the operator's mount points.
 - **Hidden** test and benchmark overrides: every other table entry, such as the
   budgets, timeouts, listener addresses, and standalone control

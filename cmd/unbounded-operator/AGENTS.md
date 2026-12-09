@@ -8,14 +8,17 @@ installs the CRDs it owns. Its legacy reaper migrates state from the namespaces 
 ## Layout
 
 - `main.go` - the `unbounded-operator` binary. It bootstraps the CRDs, then starts the CRD controller, gantry's
-  registry auth reconciler, the Site reconciler and the legacy reaper. `--reap-legacy-resources=false`, or
+  registry auth reconciler, the Site reconciler, the legacy reaper and the Racer object sidecar admission webhook.
+  Controllers run on the leader only; every replica serves the webhook. `--reap-legacy-resources=false`, or
   `UNBOUNDED_REAP_LEGACY_RESOURCES=false` without the flag, turns the reaper off.
 - `internal/operator/` - the Site reconciler and its component registry, the CRD bootstrap and controller, and the
   legacy reaper.
 - `internal/component/` - the contract every component implements, `ClusterComponent` or `SiteComponent`, and the
   shared apply, status and watch machinery.
 - `internal/components/<name>/` - one package per component it installs. `internal/racer/workload` builds the racer
-  dataplane DaemonSet.
+  dataplane DaemonSet, and `internal/racer/injector` is the Racer object sidecar and client socket admission handler.
+- `internal/webhookcert/` - the webhook's serving certificate: a self-signed CA and serving key pair kept in a Secret,
+  shared by every replica, and the controller that sets the webhook configuration's caBundle.
 - `e2e/` - kind-based tests of the legacy reaper and migration, and of component workload overrides, behind the `e2e`
   build tag.
 - `deploy/unbounded-operator/` - the Helm chart. `make unbounded-operator-manifests` renders it into

@@ -17,7 +17,6 @@ use crate::runtime::Cancellation;
 use crate::runtime::RequestScope;
 #[cfg(test)]
 pub(super) use crate::uds_endpoint::file_path;
-use crate::uds_endpoint::publication::{Endpoint, Publication, Rename, Replacement};
 #[cfg(test)]
 pub(super) use crate::uds_endpoint::same_inode;
 use racer_io::scoped::ready_set::ReadySet;
@@ -71,8 +70,8 @@ pub(super) struct BoundListener {
     pub(super) owner: Option<Rc<EndpointOwner>>,
 }
 
-// UnixListener's backlog is bounded by the kernel. Also cap total attempts so a
-// privileged peer using an old witness cannot keep a retired listener alive.
+// UnixListener's backlog is bounded by the kernel. Also cap total attempts so
+// clients of a retired socket cannot keep its listener alive.
 const RETIRE_ACCEPT_LIMIT: usize = 256;
 pub(super) const MAX_RETIRING_LISTENERS: usize = 64;
 
@@ -142,6 +141,7 @@ impl Drop for BoundListener {
 }
 
 impl BoundListener {
+    #[cfg(any(test, feature = "dst"))]
     fn set_mode(&self, mode: u32) -> std::io::Result<()> {
         #[cfg(test)]
         if FAIL_CHMOD.with(|fail| fail.replace(false)) {
@@ -151,6 +151,26 @@ impl BoundListener {
             Listener::Real(socket) => socket.set_mode(mode),
             #[cfg(any(test, feature = "dst"))]
             Listener::Sim(socket) => socket.set_mode(mode),
+        }
+    }
+
+    /// Restrict a retired listener. Once a replacement has taken the canonical
+    /// name the old socket is unlinked, so a simulated listener has no path to
+    /// chmod; its inode can no longer receive new clients.
+    fn restrict_retired(&self) -> std::io::Result<()> {
+        #[cfg(test)]
+        if FAIL_CHMOD.with(|fail| fail.replace(false)) {
+            return Err(std::io::Error::other("injected chmod failure"));
+        }
+        match &self.listener {
+            Listener::Real(socket) => socket.set_mode(0),
+            #[cfg(any(test, feature = "dst"))]
+            Listener::Sim(socket) => {
+                if socket.owns(&socket.basename()) {
+                    socket.set_mode(0)?;
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -385,7 +405,7 @@ impl ClientListeners {
                 definitions: definitions.to_vec(),
                 target: self.listeners.clone(),
                 next: BTreeMap::new(),
-                publication: Publication::default(),
+                pending: BTreeMap::new(),
                 preparing: self.preparing.clone(),
                 accepting: self.accepting.clone(),
                 cleanup: self.cleanup.clone(),
@@ -457,7 +477,6 @@ impl ClientListeners {
                 .borrow_mut()
                 .try_reserve(old.len())
                 .map_err(|_| Error::Overloaded)?;
-            let mut pending = Vec::new();
             // Bind and chmod every changed socket before touching any active pathname.
             for definition in definitions {
                 scope.check()?;
@@ -495,14 +514,8 @@ impl ClientListeners {
                     eprintln!("racer: stage=client-endpoint operation=bind cache={} path={} error={error}",
                         definition.id.0, self.root.join(&definition.name).join("client").display());
                 })?);
-                let replacement = Replacement::prepare(
-                    next.clone(),
-                    previous,
-                    temporary,
-                    endpoint_layout()?.canonical().into(),
-                )?;
                 prepared.next.insert(definition.id.clone(), next.clone());
-                pending.push(replacement);
+                prepared.pending.insert(definition.id.clone(), previous);
                 let mut yielded = false;
                 std::future::poll_fn(|cx| {
                     if yielded {
@@ -514,10 +527,6 @@ impl ClientListeners {
                     }
                 })
                 .await;
-            }
-            for replacement in pending {
-                scope.check()?;
-                prepared.publication.publish(replacement)?;
             }
             scope.check()?;
             Ok(prepared)
@@ -710,10 +719,10 @@ impl ClientListeners {
             return;
         }
         if !entry.restricted {
-            // The witness is another hard link to this same pinned inode. Restrict
-            // both names before draining; root/same-UID peers remain outside the
-            // endpoint security boundary, so the attempt/deadline bounds still apply.
-            if let Err(error) = entry.listener.set_mode(0) {
+            // Restrict the retired inode before draining. A replacement may own the
+            // canonical name; root/same-UID peers remain outside the endpoint
+            // security boundary, so the attempt/deadline bounds still apply.
+            if let Err(error) = entry.listener.restrict_retired() {
                 self.retirement_error(&entry, "restrict", error);
                 return;
             }
@@ -1186,8 +1195,8 @@ impl ReadyListeners {
     }
 }
 
-/// Owns prepared paths and sockets. Keep this on the listener's worker. Drop
-/// rolls back; commit performs no filesystem or network operations.
+/// Owns prepared paths and sockets. Keep this on the listener's worker. Commit
+/// publishes each changed cache independently; a failure keeps that cache's/// previous listener and does not roll back other caches.
 pub struct PreparedListeners {
     /// Retirement deadlines.
     clock: racer_io::Clock,
@@ -1195,7 +1204,9 @@ pub struct PreparedListeners {
     definitions: Vec<CacheDefinition>,
     target: Rc<RefCell<BTreeMap<CacheId, Rc<BoundListener>>>>,
     next: BTreeMap<CacheId, Rc<BoundListener>>,
-    publication: Publication<BoundListener>,
+    /// Changed cache IDs and the listener currently published under the same
+    /// cache name, if any. These are renamed at commit.
+    pending: BTreeMap<CacheId, Option<Rc<BoundListener>>>,
     preparing: Rc<Cell<bool>>,
     accepting: Rc<Cell<bool>>,
     cleanup: Rc<RefCell<VecDeque<Rc<BoundListener>>>>,
@@ -1217,6 +1228,40 @@ impl PreparedListeners {
     /// Worker polling performs deferred pathname cleanup after this returns.
     pub fn commit(mut self) {
         self.generation.set(self.generation.get().wrapping_add(1));
+        // Publish each changed cache on its own. A failure leaves that cache
+        // on its previous listener; other caches are unaffected.
+        let mut published = BTreeSet::new();
+        if self.accepting.get() {
+            for (id, previous) in std::mem::take(&mut self.pending) {
+                let Some(listener) = self.next.get(&id).cloned() else {
+                    continue;
+                };
+                match listener.publish(previous.as_deref()) {
+                    Ok(()) => {
+                        if let Some(previous) = &previous {
+                            published.insert(previous.definition.id.clone());
+                        }
+                    }
+                    Err(error) => {
+                        eprintln!(
+                            "racer: stage=client-endpoint operation=publish cache={} error={error}",
+                            id.0
+                        );
+                        match previous {
+                            Some(previous) => {
+                                self.next.insert(id, previous);
+                            }
+                            None => {
+                                self.next.remove(&id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.exchanged = published;
+        self.new_records
+            .retain(|record| self.exchanged.contains(&record.cache));
         let mut target = self.target.borrow_mut();
         let mut cleanup = self.cleanup.borrow_mut();
         self.retirement_records.borrow_mut().retain(|record| {
@@ -1270,11 +1315,6 @@ impl PreparedListeners {
             }
         } else {
             // Shutdown may overtake preparation, but must never revive admission.
-            // stop_admission's cleanup may already have been polled. The journal
-            // can be the last owner of an exchanged old socket; defer it too.
-            for previous in self.publication.previous() {
-                cleanup.push_back(previous.clone());
-            }
             for (_, listener) in std::mem::take(&mut self.next) {
                 listener
                     .retired
@@ -1282,7 +1322,6 @@ impl PreparedListeners {
                 cleanup.push_back(listener);
             }
         }
-        self.publication.commit();
     }
 }
 
@@ -1294,7 +1333,6 @@ impl crate::control::CacheTransition for PreparedListeners {
 
 impl Drop for PreparedListeners {
     fn drop(&mut self) {
-        self.publication.rollback();
         self.preparing.set(false);
     }
 }
@@ -1447,50 +1485,8 @@ fn bind(
     Ok(bound)
 }
 
-impl Endpoint for BoundListener {
-    type Error = Error;
-
-    fn ownership_error() -> Error {
-        directory_error(<crate::uds_endpoint::BoundSocket as Endpoint>::ownership_error())
-    }
-
-    fn owns(&self, basename: &str) -> bool {
-        match &self.listener {
-            Listener::Real(socket) => socket
-                .owns_checked(basename)
-                .map_err(directory_error)
-                .unwrap_or(false),
-            #[cfg(any(test, feature = "dst"))]
-            Listener::Sim(socket) => socket.owns(basename),
-        }
-    }
-
-    fn absent(&self, basename: &str) -> bool {
-        match &self.listener {
-            Listener::Real(socket) => socket
-                .absent_checked(basename)
-                .map_err(directory_error)
-                .unwrap_or(false),
-            #[cfg(any(test, feature = "dst"))]
-            Listener::Sim(socket) => socket.absent(basename),
-        }
-    }
-
-    fn same_directory(&self, other: &Self) -> Result<bool> {
-        match (&self.listener, &other.listener) {
-            (Listener::Real(first), Listener::Real(second)) => {
-                first.same_directory(second).map_err(directory_error)
-            }
-            #[cfg(any(test, feature = "dst"))]
-            (Listener::Sim(first), Listener::Sim(second)) => {
-                first.same_directory(second).map_err(|_| Error::Io)
-            }
-            #[cfg(any(test, feature = "dst"))]
-            _ => Ok(false),
-        }
-    }
-
-    fn rename(&self, from: &str, to: &str, mode: Rename) -> Result<()> {
+impl BoundListener {
+    fn publish(&self, previous: Option<&BoundListener>) -> Result<()> {
         #[cfg(test)]
         if FAIL_RENAME_AFTER.with(|remaining| match remaining.get() {
             Some(0) => {
@@ -1505,72 +1501,51 @@ impl Endpoint for BoundListener {
         }) {
             return Err(Error::Io);
         }
-        match &self.listener {
-            Listener::Real(socket) => socket.rename(from, to, mode).map_err(directory_error),
+        #[cfg(any(test, feature = "dst"))]
+        let canonical = endpoint_layout()?.canonical();
+        match (&self.listener, previous.map(|p| &p.listener)) {
+            (Listener::Real(socket), None) => socket.publish(None).map_err(directory_error),
+            (Listener::Real(socket), Some(Listener::Real(previous))) => {
+                socket.publish(Some(previous)).map_err(directory_error)
+            }
             #[cfg(any(test, feature = "dst"))]
-            Listener::Sim(socket) => socket.rename(from, to, mode).map_err(|_| Error::Io),
+            (Listener::Sim(socket), None) => socket.publish(None, canonical).map_err(|_| Error::Io),
+            #[cfg(any(test, feature = "dst"))]
+            (Listener::Sim(socket), Some(Listener::Sim(previous))) => socket
+                .publish(Some(previous), canonical)
+                .map_err(|_| Error::Io),
+            #[cfg(any(test, feature = "dst"))]
+            _ => Err(Error::Io),
         }
     }
 
-    fn set_basename(&self, basename: String) {
+    #[cfg(any(test, feature = "dst"))]
+    fn owns(&self, basename: &str) -> bool {
         match &self.listener {
-            Listener::Real(socket) => socket.set_basename(basename),
+            Listener::Real(socket) => socket.owns(basename).unwrap_or(false),
             #[cfg(any(test, feature = "dst"))]
-            Listener::Sim(socket) => socket.set_basename(basename),
+            Listener::Sim(socket) => socket.owns(basename),
         }
     }
 
     fn owns_checked(&self, basename: &str) -> Result<bool> {
         match &self.listener {
-            Listener::Real(socket) => socket.owns_checked(basename).map_err(directory_error),
+            Listener::Real(socket) => socket.owns(basename).map_err(directory_error),
             #[cfg(any(test, feature = "dst"))]
             Listener::Sim(_) => Ok(self.owns(basename)),
         }
     }
 
-    fn absent_checked(&self, basename: &str) -> Result<bool> {
-        match &self.listener {
-            Listener::Real(socket) => socket.absent_checked(basename).map_err(directory_error),
-            #[cfg(any(test, feature = "dst"))]
-            Listener::Sim(_) => Ok(self.absent(basename)),
-        }
-    }
-
-    fn validate_names(&self, temporary: &str, canonical: &str) -> Result<()> {
-        match &self.listener {
-            Listener::Real(socket) => socket
-                .validate_names(temporary, canonical)
-                .map_err(directory_error),
-            #[cfg(any(test, feature = "dst"))]
-            Listener::Sim(_)
-                if temporary_name(temporary) && canonical == endpoint_layout()?.canonical() =>
-            {
-                Ok(())
-            }
-            #[cfg(any(test, feature = "dst"))]
-            Listener::Sim(_) => Err(Self::ownership_error()),
-        }
-    }
-
-    fn allocation_error() -> Error {
-        Error::Overloaded
-    }
-
-    fn completed_error() -> Error {
-        directory_error(<crate::uds_endpoint::BoundSocket as Endpoint>::completed_error())
+    fn ownership_error() -> Error {
+        Error::Io
     }
 }
 
 // Persistent per-endpoint ownership. Never remove the lock inode, even on clean
-// shutdown. Socket hard links are crash witnesses, not connect-failure heuristics.
+// shutdown. Staged temporary sockets are crash evidence, not connect heuristics.
 fn endpoint_layout() -> Result<crate::uds_endpoint::Layout> {
-    crate::uds_endpoint::Layout::new(
-        ".racer-client.lock",
-        "socket",
-        ".racer-owned-",
-        temporary_name,
-    )
-    .map_err(directory_error)
+    crate::uds_endpoint::Layout::new(".racer-client.lock", "socket", temporary_name)
+        .map_err(directory_error)
 }
 
 pub(super) struct EndpointOwner(Rc<crate::uds_endpoint::EndpointOwner>);

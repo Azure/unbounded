@@ -21,6 +21,11 @@ pub(super) const MAX_ENTRIES: u64 = 1_048_576;
 /// A stored record: one page, its AEAD tag, and the largest record header.
 pub(super) const RECORD_BYTES: u64 =
     crate::model::PAGE_BYTES + 16 + crate::store::MAX_HEADER_BYTES as u64;
+/// Lowest RACER_MAX_THREADS cap an earlier release accepted. The table keeps
+/// it below the managed floor so an old racer-settings value passes
+/// validation and managed mode can raise it with a warning instead of
+/// failing the upgrade.
+const MIN_THREAD_CAP: u64 = 3;
 
 const fn uint(min: u64, max: u64, unit: Unit) -> Kind {
     Kind::Unsigned {
@@ -146,6 +151,9 @@ pub(super) const RETIRED: &[&str] = &[
     "RACER_PAGE_HEDGE_DELAY_MS",
     "RACER_PAGE_HEDGE_SLOTS",
     "RACER_PAGE_HEDGE_BYTES",
+    "RACER_POD_IPS",
+    "RACER_OBJECT_IMAGE",
+    "RACER_WEBHOOK_LISTEN",
 ];
 
 /// Every accepted variable.
@@ -153,9 +161,9 @@ pub static TABLE: &[Var] = &[
     // Administrator settings.
     setting(var(
         "RACER_MAX_THREADS",
-        uint(3, u64::MAX, COUNT),
+        uint(MIN_THREAD_CAP, u64::MAX, COUNT),
         Unset("no cap"),
-        "Total I/O, crypto, job, RDMA owner (when RDMA is enabled), and managed control threads. The one job thread encodes checkpoints. Managed deployments raise a lower cap to 5, or 4 when `RACER_ENABLE_RDMA` is `false`, and log a warning. Kernel io_uring workers are not counted.",
+        "Total I/O, crypto, job, Azure token, RDMA owner (when RDMA is enabled), and managed control threads. The one job thread encodes checkpoints and the Azure token thread refreshes node-wide credentials. The table minimum is the lowest cap an earlier release accepted, so an old value passes validation; managed deployments raise a lower cap to 6, or 5 when `RACER_ENABLE_RDMA` is `false`, and log a warning. Kernel io_uring workers are not counted.",
     )),
     setting(var(
         "RACER_DISK_PERCENT",
@@ -232,18 +240,6 @@ pub static TABLE: &[Var] = &[
         text(TextKind::Ip),
         Unset("required in managed mode"),
         "Primary Pod IP (`status.podIP`).",
-    )),
-    wiring(var(
-        "RACER_POD_IPS",
-        text(TextKind::IpList),
-        Unset("single stack"),
-        "Every Pod IP (`status.podIPs`), led by `RACER_POD_IP`, at most one per family. The webhook also serves the other family.",
-    )),
-    wiring(var(
-        "RACER_OBJECT_IMAGE",
-        text(TextKind::Image),
-        Unset("webhook serving off"),
-        "Image injected as the object sidecar.",
     )),
     wiring(var(
         "KUBERNETES_SERVICE_HOST",
@@ -535,12 +531,6 @@ pub static TABLE: &[Var] = &[
         text(TextKind::Address),
         Unset("`[RACER_POD_IP]:8443`"),
         "Control seat listener. `:port` binds every IPv4 address.",
-    )),
-    control(var(
-        "RACER_WEBHOOK_LISTEN",
-        text(TextKind::Address),
-        Unset("`[RACER_POD_IP]:9443`"),
-        "Object sidecar admission webhook listener. `:port` binds every IPv4 address.",
     )),
     control(var(
         "RACER_RETAINED_PAGE_KEYS",

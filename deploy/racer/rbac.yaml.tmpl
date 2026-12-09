@@ -13,13 +13,11 @@ kind: ClusterRole
 metadata:
   name: racer
 rules:
-  # Membership is computed from Nodes. Seats also GET the Node a pod is bound
-  # to by spec.nodeName during admission. No Node writes.
+  # Membership is computed from Nodes. No Node writes.
   - apiGroups: [""]
     resources: ["nodes"]
     verbs: ["get", "list", "watch"]
-  # The primary watches ClusterCaches. Seats GET one per admission review to
-  # check that it exists and read its nodeSelector.
+  # The primary watches ClusterCaches.
   - apiGroups: ["racer.unbounded-cloud.io"]
     resources: ["clustercaches"]
     verbs: ["get", "list", "watch"]
@@ -27,11 +25,6 @@ rules:
   - apiGroups: ["authentication.k8s.io"]
     resources: ["tokenreviews"]
     verbs: ["create"]
-  # The primary publishes only caBundle; admission rejects any other change.
-  - apiGroups: ["admissionregistration.k8s.io"]
-    resources: ["mutatingwebhookconfigurations"]
-    resourceNames: ["racer-object-sidecar-injector"]
-    verbs: ["get", "patch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -83,11 +76,6 @@ rules:
     resources: ["serviceaccounts"]
     resourceNames: ["racer"]
     verbs: ["get"]
-  # Ready seat webhook endpoints, published by the primary.
-  - apiGroups: ["discovery.k8s.io"]
-    resources: ["endpointslices"]
-    resourceNames: ["racer-webhook"]
-    verbs: ["get", "update"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

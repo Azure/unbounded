@@ -492,14 +492,14 @@ fn control_tls() -> (
     roots.add(ca.der().clone()).unwrap();
     let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
         Arc::new(roots),
-        Arc::new(rustls::crypto::ring::default_provider()),
+        Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
     )
     .allow_unauthenticated()
     .build()
     .unwrap();
     let tls = Arc::new(
         rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_safe_default_protocol_versions()
         .unwrap()
@@ -604,7 +604,7 @@ fn control_fixture_survives_request_abandoned_mid_body() {
     }
     let client = Arc::new(
         rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_safe_default_protocol_versions()
         .unwrap()
@@ -1097,7 +1097,7 @@ fn worker_sizing_rejects_four_queue_entries_with_two_threads() {
             "RACER_CONTROL_ENDPOINT" => Some("https://control.example".into()),
             "RACER_ENABLE_RDMA" => Some("false".into()),
             "RACER_QUEUE_ENTRIES" => Some("4".into()),
-            "RACER_MAX_THREADS" => Some("3".into()),
+            "RACER_MAX_THREADS" => Some("4".into()),
             _ => None,
         })
     })
@@ -4158,7 +4158,7 @@ fn peer_worker_partition_rejects_underfunding_and_reduces_worker_count() {
     use crate::affinity::CpuLocation;
     use crate::affinity::EffectiveTopology;
     let mut config = crate::test_support::cluster::config(false);
-    config.max_threads = 5;
+    config.max_threads = 6;
     config.limits.range_window_pages = NonZeroUsize::new(1).unwrap();
     config.limits.connections_per_neighbor = NonZeroUsize::new(1).unwrap();
     // Fund control progress on all three planned shards so only context bytes

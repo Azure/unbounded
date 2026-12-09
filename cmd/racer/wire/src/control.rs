@@ -49,9 +49,11 @@ use std::time::Duration;
 /// Current control record schema version.
 pub const SCHEMA_VERSION: u32 = 2;
 
-/// Keyring bundle schema version. Version 3 carries the compact key table and
-/// decrypt keys; it is incompatible with version 2 (flag day).
-pub const KEYRING_SCHEMA_VERSION: u32 = 3;
+/// Keyring bundle schema version. Version 3 carried the compact key table and
+/// decrypt keys. Version 4 carries the cluster CA as the only peer trust
+/// root instead of per-seat issuer roots; it is incompatible with version 3
+/// (flag day).
+pub const KEYRING_SCHEMA_VERSION: u32 = 4;
 
 /// Current incremental publication format version.
 pub const DELTA_VERSION: u32 = 2;
@@ -64,6 +66,10 @@ pub const SNAPSHOT_PATH: &str = "/v1/snapshot";
 
 /// Key epoch distribution endpoint.
 pub const KEYRING_PATH: &str = "/v1/keyring";
+
+/// Snapshot request header carrying the content hash of the client's
+/// retained delta base.
+pub const DELTA_BASE_HEADER: &str = "X-Racer-Delta-Base";
 
 /// Projected bearer token audience used by control callers.
 pub const TOKEN_AUDIENCE: &str = "racer-control";
@@ -475,18 +481,18 @@ pub struct ErrorResponse {
 }
 
 /// Pure identities, records, and syntax validation without runtime policy.
-/// One elected controller endpoint and the exact certificate it must present.
+/// One control seat endpoint and the CA its serving certificate must chain to.
 ///
-/// Discovery publishes these from coordination state. The certificate is
-/// both the sole trust anchor and the only accepted end-entity certificate,
-/// so hostname, validity, and signature checks still apply to the pin.
+/// Discovery publishes these from coordination state. The server
+/// certificate is verified with WebPKI against `ca` as the only trust
+/// anchor, for the IP address in `url`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DiscoveredEndpoint {
     /// HTTPS authority without a path, query, or credentials.
     pub url: String,
 
-    /// DER self-signed serving certificate pinned for this endpoint.
-    pub certificate: Vec<u8>,
+    /// DER of the cluster CA certificate.
+    pub ca: Vec<u8>,
 
     /// Opaque election generation; a change invalidates pooled connections.
     pub generation: String,
@@ -1414,8 +1420,8 @@ mod codec {
             #[serde(rename = "clientID")]
             client_id: String,
 
-            #[serde(rename = "tenantID", default, skip_serializing_if = "Option::is_none")]
-            tenant_id: Option<String>,
+            #[serde(rename = "tenantID")]
+            tenant_id: String,
         },
     }
 
@@ -2456,7 +2462,7 @@ mod codec {
                 },
                 crate::control::AzureCredential::WorkloadIdentity {
                     client_id: guid.clone(),
-                    tenant_id: Some(guid.clone()),
+                    tenant_id: guid.clone(),
                 },
             ] {
                 let mut next = p.clone();
@@ -2480,12 +2486,12 @@ mod codec {
                 url.clone(),
                 crate::control::AzureCredential::WorkloadIdentity {
                     client_id: guid.clone(),
-                    tenant_id: None,
+                    tenant_id: guid.clone(),
                 },
             ));
             let text = String::from_utf8(encode_publication(&next).unwrap()).unwrap();
             let exact = format!(
-                "\"origin\":{{\"azure\":{{\"containerURL\":\"https://acct.blob.core.windows.net/models\",\"credential\":{{\"workloadIdentity\":{{\"clientID\":\"{guid}\"}}}}}},\"metadataTTLMillis\":3600000,\"requestTimeoutMillis\":60000,\"maxConcurrentRequests\":512}}"
+                "\"origin\":{{\"azure\":{{\"containerURL\":\"https://acct.blob.core.windows.net/models\",\"credential\":{{\"workloadIdentity\":{{\"clientID\":\"{guid}\",\"tenantID\":\"{guid}\"}}}}}},\"metadataTTLMillis\":3600000,\"requestTimeoutMillis\":60000,\"maxConcurrentRequests\":512}}"
             );
             assert!(text.contains(&exact), "{text}");
             // Not opted in: the flag is omitted and older parsers accept it.
@@ -3442,7 +3448,7 @@ mod codec {
                     r#""generation":"18446744073709551615""#,
                     r#""generation":"01""#,
                 ),
-                (r#""schema_version":3,"#, ""),
+                (r#""schema_version":4,"#, ""),
             ] {
                 let malformed = BUNDLE.replacen(old, new, 1);
                 assert_ne!(malformed, BUNDLE);

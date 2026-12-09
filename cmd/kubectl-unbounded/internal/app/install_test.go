@@ -373,12 +373,12 @@ func TestInstallMergesLiveReaperConfig(t *testing.T) {
 			strategyType, found, err := unstructured.NestedString(captured.deployment.Object, "spec", "strategy", "type")
 			require.NoError(t, err)
 			require.True(t, found)
-			require.Equal(t, "Recreate", strategyType)
+			require.Equal(t, "RollingUpdate", strategyType)
 
-			rollingUpdate, found, err := unstructured.NestedFieldNoCopy(captured.deployment.Object, "spec", "strategy", "rollingUpdate")
+			rollingUpdate, found, err := unstructured.NestedMap(captured.deployment.Object, "spec", "strategy", "rollingUpdate")
 			require.NoError(t, err)
 			require.True(t, found, "rollingUpdate must remain explicit through manifest apply conversion")
-			require.Nil(t, rollingUpdate)
+			require.Equal(t, map[string]any{"maxSurge": int64(0), "maxUnavailable": int64(1)}, rollingUpdate)
 		})
 	}
 }
@@ -967,6 +967,75 @@ func TestDeploymentRolloutComplete(t *testing.T) {
 	}
 }
 
+func TestDeploymentAvailable(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		replicas int32
+		status   appsv1.DeploymentStatus
+		want     bool
+	}{
+		{
+			name:     "complete: every replica updated and available",
+			replicas: 2,
+			status:   appsv1.DeploymentStatus{ObservedGeneration: 2, Replicas: 2, UpdatedReplicas: 2, AvailableReplicas: 2},
+			want:     true,
+		},
+		{
+			// A host-networked replica needs its own node, so a single-node
+			// cluster leaves the second pod Pending while one replica serves.
+			name:     "single node: one of two updated replicas available",
+			replicas: 2,
+			status:   appsv1.DeploymentStatus{ObservedGeneration: 2, Replicas: 2, UpdatedReplicas: 2, AvailableReplicas: 1},
+			want:     true,
+		},
+		{
+			// The old ReplicaSet is still available while the new one has not
+			// produced a single available replica.
+			name:     "upgrade in progress: old available, new not ready",
+			replicas: 2,
+			status:   appsv1.DeploymentStatus{ObservedGeneration: 2, Replicas: 2, UpdatedReplicas: 1, AvailableReplicas: 1},
+			want:     false,
+		},
+		{
+			name:     "new generation not yet observed",
+			replicas: 2,
+			status:   appsv1.DeploymentStatus{ObservedGeneration: 1, Replicas: 2, UpdatedReplicas: 2, AvailableReplicas: 1},
+			want:     false,
+		},
+		{
+			name:     "updated but no replica available",
+			replicas: 2,
+			status:   appsv1.DeploymentStatus{ObservedGeneration: 2, Replicas: 2, UpdatedReplicas: 2, AvailableReplicas: 0},
+			want:     false,
+		},
+		{
+			name:     "old replica still present",
+			replicas: 2,
+			status:   appsv1.DeploymentStatus{ObservedGeneration: 2, Replicas: 3, UpdatedReplicas: 2, AvailableReplicas: 1},
+			want:     false,
+		},
+		{
+			name:     "fresh install not yet rolled out",
+			replicas: 2,
+			status:   appsv1.DeploymentStatus{},
+			want:     false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			deploy := operatorDeployment(tt.status)
+			deploy.Spec.Replicas = &tt.replicas
+
+			require.Equal(t, tt.want, deploymentAvailable(deploy))
+		})
+	}
+}
+
 func TestWaitForOperatorRejectsIncompleteRollout(t *testing.T) {
 	t.Parallel()
 
@@ -1012,6 +1081,58 @@ func TestWaitForOperatorSucceedsOnCompleteRollout(t *testing.T) {
 	}
 
 	require.NoError(t, h.waitForOperator(context.Background()))
+}
+
+func TestWaitForOperatorSucceedsOnSingleNode(t *testing.T) {
+	t.Parallel()
+
+	// The second replica is Pending because host networking gives it the same
+	// host ports as the replica already running on the only node.
+	replicas := int32(2)
+	deploy := operatorDeployment(appsv1.DeploymentStatus{
+		ObservedGeneration: 2,
+		Replicas:           2,
+		UpdatedReplicas:    2,
+		AvailableReplicas:  1,
+	})
+	deploy.Spec.Replicas = &replicas
+
+	cli := fakeclient.NewClientBuilder().WithObjects(deploy).Build()
+
+	h := installHandler{
+		namespace:        "unbounded-system",
+		timeout:          5 * time.Second,
+		kubeResourcesCli: cli,
+		logger:           discardLogger(),
+	}
+
+	require.NoError(t, h.waitForOperator(context.Background()))
+}
+
+func TestWaitForOperatorRejectsNoAvailableReplica(t *testing.T) {
+	t.Parallel()
+
+	replicas := int32(2)
+	deploy := operatorDeployment(appsv1.DeploymentStatus{
+		ObservedGeneration: 2,
+		Replicas:           2,
+		UpdatedReplicas:    2,
+		AvailableReplicas:  0,
+	})
+	deploy.Spec.Replicas = &replicas
+
+	cli := fakeclient.NewClientBuilder().WithObjects(deploy).Build()
+
+	h := installHandler{
+		namespace:        "unbounded-system",
+		timeout:          200 * time.Millisecond,
+		kubeResourcesCli: cli,
+		logger:           discardLogger(),
+	}
+
+	err := h.waitForOperator(context.Background())
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "unbounded-operator rollout")
 }
 
 // TestOperatorConfigHashMatchesChart checks that install hashes the operator's

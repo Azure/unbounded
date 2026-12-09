@@ -38,9 +38,6 @@ pub const API: &str = "10.0.0.1:443";
 /// Control API port of every Pod.
 pub const CONTROL_PORT: u16 = 8443;
 
-/// Webhook port of every Pod.
-pub const WEBHOOK_PORT: u16 = 9443;
-
 /// Directory of the API server's CA and token files on the simulated disk.
 pub const API_DIR: &str = "/api";
 
@@ -88,9 +85,6 @@ pub fn pod_config(os: &SimOs, i: usize, token_exp: u64) -> std::io::Result<Confi
         pod_ip: pod_ip(i),
         seats: SeatPolicy::Auto,
         control_listen: SocketAddr::new(pod_ip(i), CONTROL_PORT),
-        webhook_listen: SocketAddr::new(pod_ip(i), WEBHOOK_PORT),
-        webhook_alternate: None,
-        object_image: Some("example.com/racer-object:1".into()),
         api_server: API.into(),
         api_ca: api.join("ca.crt"),
         api_token: api.join("token"),

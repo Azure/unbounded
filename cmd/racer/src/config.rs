@@ -57,16 +57,20 @@ pub const AZURE_FEDERATED_TOKEN_FILE: &str = "/var/run/secrets/azure/tokens/azur
 pub const MANAGED_PEER_PORT: u16 = 8082;
 pub const MANAGED_DIAGNOSTICS_PORT: u16 = 9090;
 pub const CONTROL_PORT: u16 = 8443;
-pub const WEBHOOK_PORT: u16 = 9443;
 /// Smallest explicit thread cap in managed mode: I/O, crypto, the job
-/// thread, and cluster control.
-pub const MANAGED_MIN_THREADS: usize = 4;
+/// thread, the Azure token refresher, and cluster control.
+pub const MANAGED_MIN_THREADS: usize = 5;
 const MIB: u64 = 1024 * 1024;
 
-/// Threads of the cap outside the worker group: the shared job thread, and
+/// Threads outside the worker group that every plan funds: the shared job
+/// thread (checkpoint encoding) and the Azure token refresher.
+pub const AUXILIARY_THREADS: usize =
+    racer_io::xthread::job::THREADS + crate::origin::azure::tokens::THREADS;
+
+/// Threads of the cap outside the worker group: [`AUXILIARY_THREADS`], and
 /// the RDMA owner when RDMA is enabled.
-fn job_threads(enable_rdma: bool) -> usize {
-    racer_io::xthread::job::THREADS + usize::from(enable_rdma)
+fn auxiliary_threads(enable_rdma: bool) -> usize {
+    AUXILIARY_THREADS + usize::from(enable_rdma)
 }
 
 /// Disk retention policy only; never changes request admission or authorization.
@@ -150,7 +154,7 @@ pub struct Config {
     pub memory_pressure: bool,
     pub pprof_enabled: bool,
     /// Static standalone controller URL. `None` selects managed mode, where
-    /// elected endpoints and their pinned certificates come from cluster control.
+    /// elected endpoints and their cluster CA come from cluster control.
     pub control_endpoint: Option<String>,
     /// Managed-mode endpoints and report sink, attached after control bootstrap.
     pub managed_control: Option<crate::control::Managed>,
@@ -478,24 +482,25 @@ impl Config {
                         "crypto helpers must not outnumber I/O workers",
                     );
                 }
-                // The job thread, and with RDMA on the RDMA owner, take
-                // threads of the cap.
+                // The job thread, Azure token refresher, and with RDMA on the
+                // RDMA owner, take threads of the cap.
                 if io
                     .checked_add(helpers)
-                    .and_then(|n| n.checked_add(job_threads(self.enable_rdma)))
+                    .and_then(|n| n.checked_add(auxiliary_threads(self.enable_rdma)))
                     .is_none_or(|n| n > self.max_threads)
                 {
                     return rule(
                         "io_workers, crypto_helpers, RACER_ENABLE_RDMA, RACER_MAX_THREADS",
-                        "I/O workers plus crypto helpers, the job thread, and the RDMA owner thread when RDMA is enabled, must fit the thread cap",
+                        "I/O workers plus crypto helpers, the job and Azure token threads, and the RDMA owner thread when RDMA is enabled, must fit the thread cap",
                     );
                 }
             }
         }
         // Managed mode withholds one thread for control; the rest must still
-        // hold an I/O worker, a crypto helper, and the RDMA owner when enabled.
-        // A cap below that floor is raised in reserve_control_thread, so an
-        // old racer-settings value cannot stop startup.
+        // hold an I/O worker, a crypto helper, the job and Azure token
+        // threads, and the RDMA owner when enabled. A cap below that floor is
+        // raised in reserve_control_thread, so an old racer-settings value
+        // cannot stop startup.
         if self.prefetch.default_pending_bytes > self.prefetch.max_pending_bytes {
             return rule(
                 "RACER_PREFETCH_DEFAULT_PENDING_BYTES, RACER_PREFETCH_MAX_PENDING_BYTES",
@@ -689,9 +694,11 @@ impl Config {
     /// The control thread is unpinned and mostly blocked on network I/O. With
     /// no explicit cap, worker sizing is already bounded by eligible CPUs, so
     /// nothing is withheld. An explicit cap must leave at least one I/O, one
-    /// crypto, and the job thread, plus the RDMA owner when RDMA is enabled.
-    /// A cap below that floor is raised to it with a warning, so a setting
-    /// left by an earlier release cannot stop the dataplane from starting.
+    /// crypto, the job and Azure token threads, plus the RDMA owner when RDMA
+    /// is enabled, so managed mode requires a cap of at least five, or six
+    /// with RDMA. A cap below that floor is raised to it with a warning, so a
+    /// setting left by an earlier release cannot stop the dataplane from
+    /// starting.
     pub fn reserve_control_thread(&mut self) -> Result<()> {
         if !self.managed() {
             return Err(Error::InvalidConfiguration);
@@ -712,7 +719,7 @@ impl Config {
         if let (Some(io), Some(helpers)) = (self.io_workers, self.crypto_helpers)
             && io
                 .checked_add(helpers)
-                .and_then(|n| n.checked_add(job_threads(self.enable_rdma)))
+                .and_then(|n| n.checked_add(auxiliary_threads(self.enable_rdma)))
                 .is_none_or(|n| n > reserved)
         {
             return Err(Error::InvalidConfiguration);
@@ -852,23 +859,6 @@ fn authority(
     }
     let node_name = need("RACER_NODE_NAME")?;
     let pod_ip = ip("RACER_POD_IP", &need("RACER_POD_IP")?)?;
-    let mut pod_ips = Vec::new();
-    let listed = v.text("RACER_POD_IPS").unwrap_or_default();
-    for value in listed.split(',').filter(|v| !v.is_empty()) {
-        pod_ips.push(ip("RACER_POD_IPS", value)?);
-    }
-    // Kubernetes reports at most one Pod IP per family, primary first.
-    if !pod_ips.is_empty()
-        && (pod_ips[0] != pod_ip
-            || pod_ips.len() > 2
-            || (pod_ips.len() == 2 && pod_ips[0].is_ipv6() == pod_ips[1].is_ipv6()))
-    {
-        return Err(ConfigError::value(
-            "RACER_POD_IPS",
-            listed,
-            "must start with RACER_POD_IP and hold at most one address per family",
-        ));
-    }
     let seats = match v.text("RACER_CONTROL_SEATS").unwrap_or("auto") {
         "auto" => SeatPolicy::Auto,
         value => match spec::unsigned(value) {
@@ -895,21 +885,6 @@ fn authority(
             .ok_or_else(|| ConfigError::value(name, raw, "must be ip:port, [ip]:port, or :port"))
     };
     let control_listen = address("RACER_CONTROL_LISTEN", CONTROL_PORT)?;
-    let webhook_listen = address("RACER_WEBHOOK_LISTEN", WEBHOOK_PORT)?;
-    if control_listen.port() != 0 && control_listen.port() == webhook_listen.port() {
-        return Err(ConfigError::new(
-            "RACER_CONTROL_LISTEN, RACER_WEBHOOK_LISTEN",
-            "the listeners must use different ports",
-        ));
-    }
-    let webhook_alternate = (webhook_listen.ip() == pod_ip)
-        .then(|| {
-            pod_ips
-                .iter()
-                .copied()
-                .find(|ip| ip.is_ipv6() != pod_ip.is_ipv6())
-        })
-        .flatten();
     let host = need("KUBERNETES_SERVICE_HOST")?;
     let port = v.unsigned("KUBERNETES_SERVICE_PORT").expect("defaulted");
     let api_server = if host.contains(':') {
@@ -925,9 +900,6 @@ fn authority(
         pod_ip,
         seats,
         control_listen,
-        webhook_listen,
-        webhook_alternate,
-        object_image: v.text("RACER_OBJECT_IMAGE").map(str::to_owned),
         api_server,
         api_ca: v.text("RACER_KUBE_API_CA").expect("defaulted").into(),
         api_token: v.text("RACER_KUBE_API_TOKEN").expect("defaulted").into(),
@@ -1275,8 +1247,6 @@ mod tests {
                 "RACER_POD_UID",
                 "RACER_NODE_NAME",
                 "RACER_POD_IP",
-                "RACER_POD_IPS",
-                "RACER_OBJECT_IMAGE",
                 "KUBERNETES_SERVICE_HOST",
                 "KUBERNETES_SERVICE_PORT",
             ]
@@ -1404,10 +1374,10 @@ mod tests {
             config.validate().is_ok()
         };
         for (io, helpers, cap, valid) in [
-            ("20", "10", "31", true),
-            ("20", "10", "30", false),
-            ("20", "20", "41", true),
-            ("20", "20", "31", false),
+            ("20", "10", "32", true),
+            ("20", "10", "31", false),
+            ("20", "20", "42", true),
+            ("20", "20", "41", false),
             ("0", "1", "40", false),
             ("20", "0", "40", false),
             ("10", "20", "40", false),
@@ -1417,9 +1387,9 @@ mod tests {
         ] {
             assert_eq!(check(io, helpers, cap, "false"), valid, "{io} {helpers}");
         }
-        // The job thread takes one thread of the cap, and with RDMA on the
-        // owner thread takes another.
-        for (cap, valid) in [("31", false), ("32", true)] {
+        // The job and Azure token threads take two threads of the cap, and
+        // with RDMA on the owner thread takes another.
+        for (cap, valid) in [("32", false), ("33", true)] {
             assert_eq!(check("20", "10", cap, "true"), valid, "{cap}");
         }
         let mut config = parse(&[]).unwrap();
@@ -1870,55 +1840,112 @@ mod tests {
         let mut unlimited = parse_managed(&[]).unwrap();
         unlimited.reserve_control_thread().unwrap();
         assert_eq!(unlimited.max_threads, DEFAULT_MAX_THREADS);
-        let mut capped = parse_managed(&[("RACER_MAX_THREADS", "4")]).unwrap();
+        let mut capped = parse_managed(&[("RACER_MAX_THREADS", "5")]).unwrap();
         capped.reserve_control_thread().unwrap();
-        assert_eq!(capped.max_threads, 3);
+        assert_eq!(capped.max_threads, 4);
         // A cap below the managed floor is raised to it, not rejected. The
         // exact pair only fits after the raise, which proves the clamp.
-        let mut raised = parse_managed(&[("RACER_MAX_THREADS", "3")]).unwrap();
+        let mut raised = parse_managed(&[("RACER_MAX_THREADS", "4")]).unwrap();
         raised.io_workers = Some(1);
         raised.crypto_helpers = Some(1);
         raised.reserve_control_thread().unwrap();
-        assert_eq!(raised.max_threads, 3);
+        assert_eq!(raised.max_threads, 4);
         // An exact pair that no longer fits after reservation is rejected unchanged.
-        let mut exact = parse_managed(&[("RACER_MAX_THREADS", "5")]).unwrap();
+        let mut exact = parse_managed(&[("RACER_MAX_THREADS", "6")]).unwrap();
         exact.io_workers = Some(2);
         exact.crypto_helpers = Some(2);
         assert!(exact.reserve_control_thread().is_err());
-        assert_eq!(exact.max_threads, 5);
+        assert_eq!(exact.max_threads, 6);
         // The RDMA owner also needs its thread beside the control thread.
-        let mut rdma =
-            parse_managed(&[("RACER_MAX_THREADS", "6"), ("RACER_ENABLE_RDMA", "true")]).unwrap();
-        rdma.io_workers = Some(2);
-        rdma.crypto_helpers = Some(2);
-        assert!(rdma.reserve_control_thread().is_err());
         let mut rdma =
             parse_managed(&[("RACER_MAX_THREADS", "7"), ("RACER_ENABLE_RDMA", "true")]).unwrap();
         rdma.io_workers = Some(2);
         rdma.crypto_helpers = Some(2);
+        assert!(rdma.reserve_control_thread().is_err());
+        let mut rdma =
+            parse_managed(&[("RACER_MAX_THREADS", "8"), ("RACER_ENABLE_RDMA", "true")]).unwrap();
+        rdma.io_workers = Some(2);
+        rdma.crypto_helpers = Some(2);
         rdma.reserve_control_thread().unwrap();
-        assert_eq!(rdma.max_threads, 6);
+        assert_eq!(rdma.max_threads, 7);
         assert!(parse(&[]).unwrap().reserve_control_thread().is_err());
     }
 
-    /// The RDMA owner needs a thread beside I/O, crypto, the job thread, and
-    /// managed control, so a lower cap is raised to five.
+    /// v0.27.0 accepted a cap of 3 without RDMA and 4 with it. Managed mode
+    /// must still parse those values and raise them to the current floor, so
+    /// an old racer-settings cannot stop the upgrade.
     #[test]
-    fn managed_rdma_needs_five_threads() {
+    fn managed_mode_accepts_v027_thread_caps() {
+        for rdma in [false, true] {
+            let floor = MANAGED_MIN_THREADS + usize::from(rdma);
+            for cap in 3..=floor {
+                let mut config = parse_managed(&[
+                    ("RACER_MAX_THREADS", &cap.to_string()),
+                    ("RACER_ENABLE_RDMA", if rdma { "true" } else { "false" }),
+                ])
+                .unwrap();
+                config.reserve_control_thread().unwrap();
+                // One thread of the raised cap is withheld for control.
+                assert_eq!(config.max_threads, floor - 1, "rdma={rdma} cap={cap}");
+            }
+        }
+    }
+
+    /// Standalone mode has no control thread to reserve. A cap below the job,
+    /// Azure token, I/O, and crypto threads it needs fails worker planning
+    /// with a configuration error rather than a panic.
+    #[test]
+    fn unmanaged_cap_below_worker_needs_is_a_clean_error() {
+        let config = parse(&[("RACER_MAX_THREADS", "3"), ("RACER_ENABLE_RDMA", "false")]).unwrap();
+        assert!(!config.managed());
+        let topology = crate::affinity::EffectiveTopology {
+            cpus: (0..2)
+                .map(|cpu| crate::affinity::CpuLocation {
+                    cpu,
+                    package: 0,
+                    core: cpu,
+                    numa_node: Some(0),
+                })
+                .collect(),
+            quota: None,
+            nics: vec![],
+        };
+        assert!(matches!(
+            crate::worker::AffinityPlan::from_topology(&config, topology, &[]),
+            Err(Error::InvalidConfiguration)
+        ));
+    }
+
+    /// The RDMA owner needs a thread beside I/O, crypto, the job thread, the
+    /// Azure token refresher, and managed control, so a lower cap is raised
+    /// to six.
+    #[test]
+    fn managed_rdma_needs_six_threads() {
         let mut rdma =
-            parse_managed(&[("RACER_MAX_THREADS", "4"), ("RACER_ENABLE_RDMA", "true")]).unwrap();
+            parse_managed(&[("RACER_MAX_THREADS", "5"), ("RACER_ENABLE_RDMA", "true")]).unwrap();
         rdma.io_workers = Some(1);
         rdma.crypto_helpers = Some(1);
         rdma.reserve_control_thread().unwrap();
-        assert_eq!(rdma.max_threads, 4);
+        assert_eq!(rdma.max_threads, 5);
         let mut rdma =
-            parse_managed(&[("RACER_MAX_THREADS", "5"), ("RACER_ENABLE_RDMA", "true")]).unwrap();
+            parse_managed(&[("RACER_MAX_THREADS", "6"), ("RACER_ENABLE_RDMA", "true")]).unwrap();
         rdma.reserve_control_thread().unwrap();
-        assert_eq!(rdma.max_threads, 4);
+        assert_eq!(rdma.max_threads, 5);
         let mut plain =
-            parse_managed(&[("RACER_MAX_THREADS", "4"), ("RACER_ENABLE_RDMA", "false")]).unwrap();
+            parse_managed(&[("RACER_MAX_THREADS", "5"), ("RACER_ENABLE_RDMA", "false")]).unwrap();
         plain.reserve_control_thread().unwrap();
-        assert_eq!(plain.max_threads, 3);
+        assert_eq!(plain.max_threads, 4);
+    }
+
+    #[test]
+    fn thread_cap_funds_the_job_and_azure_token_threads() {
+        let mut config = parse(&[]).unwrap();
+        config.io_workers = Some(1);
+        config.crypto_helpers = Some(1);
+        config.max_threads = AUXILIARY_THREADS + 2;
+        config.validate().unwrap();
+        config.max_threads = AUXILIARY_THREADS + 1;
+        assert!(config.validate().is_err());
     }
 
     fn parse(overrides: &[(&str, &str)]) -> Parsed {
@@ -2479,10 +2506,12 @@ mod tests {
         for value in ["TRUE", "1", "yes", " false"] {
             assert!(parse(&[("RACER_ENABLE_RDMA", value)]).is_err());
         }
+        // The table keeps the lowest cap an earlier release accepted, so
+        // only 0 through 2 are below it.
         for value in ["0", "1", "2"] {
             assert!(parse(&[("RACER_MAX_THREADS", value)]).is_err());
         }
-        for value in [3, 7, 257, usize::MAX] {
+        for value in [3, 4, 7, 257, usize::MAX] {
             assert_eq!(
                 parse(&[("RACER_MAX_THREADS", &value.to_string())])
                     .unwrap()
@@ -2819,7 +2848,6 @@ mod tests {
         // Every listener binds the Pod IP at its fixed port.
         let pod_ip: IpAddr = "10.0.0.5".parse().unwrap();
         assert_eq!(c.control_listen, SocketAddr::new(pod_ip, 8443));
-        assert_eq!(c.webhook_listen, SocketAddr::new(pod_ip, 9443));
         assert_eq!(config.peer_listen, SocketAddr::new(pod_ip, 8082));
         assert_eq!(config.diagnostics_listen, SocketAddr::new(pod_ip, 9090));
         assert_eq!(
@@ -2831,7 +2859,6 @@ mod tests {
             Some(PathBuf::from(AZURE_FEDERATED_TOKEN_FILE))
         );
         assert_eq!(c.api_server, "10.96.0.1:443");
-        assert!(c.object_image.is_none());
         assert_eq!(c.daemonset, "racer");
         // One control token serves the dataplane and control seats.
         assert_eq!(c.control_token, config.service_account_token);
@@ -2848,11 +2875,6 @@ mod tests {
         assert_eq!(v6.peer_listen, "[fd00::5]:8082".parse().unwrap());
         let c = v6.authority.unwrap();
         assert_eq!(c.control_listen, "[fd00::5]:8443".parse().unwrap());
-        assert_eq!(c.webhook_listen, "[fd00::5]:9443".parse().unwrap());
-        // Kubernetes may expand absent fields to empty strings.
-        let c = control(&[("RACER_OBJECT_IMAGE", ""), ("RACER_POD_IPS", "")]);
-        assert!(c.object_image.is_none());
-        assert!(c.webhook_alternate.is_none());
     }
 
     #[test]
@@ -2915,46 +2937,12 @@ mod tests {
     fn authority_listeners_accept_both_pod_ip_families() {
         for ip in ["10.244.2.3", "fd00:10:244::3"] {
             let control_listen = format!("[{ip}]:8443");
-            let webhook = format!("[{ip}]:9443");
             let c = control(&[
                 ("RACER_POD_IP", ip),
                 ("RACER_CONTROL_LISTEN", &control_listen),
-                ("RACER_WEBHOOK_LISTEN", &webhook),
             ]);
             let ip: IpAddr = ip.parse().unwrap();
             assert_eq!(c.control_listen, SocketAddr::new(ip, 8443));
-            assert_eq!(c.webhook_listen, SocketAddr::new(ip, 9443));
-        }
-    }
-
-    #[test]
-    fn authority_webhook_also_serves_the_other_pod_ip_family() {
-        let webhook = "[10.0.0.5]:9443";
-        let c = |ips: &str, listen: &str| {
-            managed_env(&[("RACER_POD_IPS", ips), ("RACER_WEBHOOK_LISTEN", listen)])
-        };
-        let alt = |ips, listen| c(ips, listen).unwrap().authority.unwrap().webhook_alternate;
-        assert_eq!(
-            alt("10.0.0.5,fd00::5", webhook),
-            Some("fd00::5".parse().unwrap())
-        );
-        // Single stack, absent, or not listening on the Pod IP: none.
-        assert_eq!(alt("10.0.0.5", webhook), None);
-        assert_eq!(alt("10.0.0.5,fd00::5", "127.0.0.1:9443"), None);
-        // Malformed, not led by status.podIP, duplicate, or same family: rejected.
-        for bad in [
-            "10.0.0.5,nope",
-            "10.0.0.6,fd00::5",
-            "fd00::5,10.0.0.5",
-            "10.0.0.5,10.0.0.5",
-            "10.0.0.5,10.0.0.6",
-            "10.0.0.5,fd00::5,fd00::6",
-        ] {
-            assert_eq!(
-                c(bad, webhook).err().unwrap().name,
-                "RACER_POD_IPS",
-                "{bad}"
-            );
         }
     }
 
@@ -2975,13 +2963,12 @@ mod tests {
             "[]:8443",
             "fd00:10:244::3:8443",
         ] {
-            for name in ["RACER_CONTROL_LISTEN", "RACER_WEBHOOK_LISTEN"] {
-                assert_eq!(
-                    managed_env(&[(name, bad)]).err().unwrap().name,
-                    name,
-                    "{name}={bad}"
-                );
-            }
+            let name = "RACER_CONTROL_LISTEN";
+            assert_eq!(
+                managed_env(&[(name, bad)]).err().unwrap().name,
+                name,
+                "{name}={bad}"
+            );
         }
     }
 

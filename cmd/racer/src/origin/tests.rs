@@ -801,8 +801,14 @@ fn real_uds_bootstrap_head_and_pinned_page_reuse_without_context_retention() {
     let env = racer_io::Env::host();
     let (_path, listener, endpoint) = listen();
     let server = thread::spawn(move || {
-        // All three exchanges must use this one accepted connection.
+        // Bulk pages use one connection; the metadata HEAD uses its own.
         let mut stream = accept(&listener);
+        let metadata_listener = listener.try_clone().unwrap();
+        let metadata = thread::spawn(move || {
+            let mut stream = accept(&metadata_listener);
+            check_request(&receive(&mut stream), "HEAD", Some(b"\"v\""), None, false);
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nRacer-Content-Type: text/plain\r\nETag: \"v\"\r\nRacer-Expires-At: 1234\r\n\r\n").unwrap();
+        });
         check_request(
             &receive(&mut stream),
             "GET",
@@ -813,8 +819,6 @@ fn real_uds_bootstrap_head_and_pinned_page_reuse_without_context_retention() {
         stream.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Length: 3\r\nContent-Type: application/octet-stream\r\nRacer-Content-Type: text/plain\r\nContent-Range: bytes 0-2/3\r\nETag: \"v\"\r\nRacer-Expires-At: 1234\r\n\r\na").unwrap();
         thread::sleep(Duration::from_millis(10));
         stream.write_all(b"bc").unwrap();
-        check_request(&receive(&mut stream), "HEAD", Some(b"\"v\""), None, false);
-        stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nRacer-Content-Type: text/plain\r\nETag: \"v\"\r\nRacer-Expires-At: 1234\r\n\r\n").unwrap();
         check_request(
             &receive(&mut stream),
             "GET",
@@ -825,6 +829,7 @@ fn real_uds_bootstrap_head_and_pinned_page_reuse_without_context_retention() {
         stream.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Length: 3\r\nContent-Type: application/octet-stream\r\nRacer-Content-Type: text/plain\r\nContent-Range: bytes 0-2/3\r\nETag: \"v\"\r\nRacer-Expires-At: 1234\r\n\r\nab").unwrap();
         thread::sleep(Duration::from_millis(10));
         stream.write_all(b"c").unwrap();
+        metadata.join().unwrap();
     });
     let (client, admission, reactor) = client(&env);
     let mut context = context();

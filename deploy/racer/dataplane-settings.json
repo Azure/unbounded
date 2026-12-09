@@ -12,8 +12,6 @@
   {"name": "RACER_POD_UID", "owner": "authority", "scope": "node", "kind": "text", "default": null, "empty_unset": true, "operator_set": true},
   {"name": "RACER_NODE_NAME", "owner": "authority", "scope": "node", "kind": "text", "default": null, "empty_unset": true, "operator_set": true},
   {"name": "RACER_POD_IP", "owner": "authority", "scope": "node", "kind": "text", "default": null, "empty_unset": true, "operator_set": true},
-  {"name": "RACER_POD_IPS", "owner": "authority", "scope": "node", "kind": "text", "default": null, "empty_unset": true, "operator_set": true},
-  {"name": "RACER_OBJECT_IMAGE", "owner": "authority", "scope": "node", "kind": "text", "default": null, "empty_unset": true, "operator_set": true},
   {"name": "KUBERNETES_SERVICE_HOST", "owner": "authority", "scope": "node", "kind": "text", "default": null, "empty_unset": true},
   {"name": "KUBERNETES_SERVICE_PORT", "owner": "authority", "scope": "node", "kind": "unsigned", "min": "1", "max": "65535", "step": "1", "default": "443", "empty_unset": true},
   {"name": "RACER_CLUSTER_ID", "retired": true},
@@ -62,7 +60,6 @@
   {"name": "RACER_READER_STALL_TIMEOUT_MS", "retired": true},
   {"name": "RACER_SHUTDOWN_TIMEOUT_MS", "retired": true},
   {"name": "RACER_CONTROL_LISTEN", "retired": true},
-  {"name": "RACER_WEBHOOK_LISTEN", "retired": true},
   {"name": "RACER_RETAINED_PAGE_KEYS", "retired": true},
   {"name": "RACER_KUBE_API_CA", "retired": true},
   {"name": "RACER_KUBE_API_TOKEN", "retired": true},
@@ -128,5 +125,8 @@
   {"name": "RACER_SERVICE_ACCOUNT", "retired": true},
   {"name": "RACER_PAGE_HEDGE_DELAY_MS", "retired": true},
   {"name": "RACER_PAGE_HEDGE_SLOTS", "retired": true},
-  {"name": "RACER_PAGE_HEDGE_BYTES", "retired": true}
+  {"name": "RACER_PAGE_HEDGE_BYTES", "retired": true},
+  {"name": "RACER_POD_IPS", "retired": true},
+  {"name": "RACER_OBJECT_IMAGE", "retired": true},
+  {"name": "RACER_WEBHOOK_LISTEN", "retired": true}
 ]

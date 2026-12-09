@@ -90,7 +90,7 @@ func TestOriginCachesNeedNoOriginWorkloads(t *testing.T) {
 		nil,
 		{Default: &racerv1.AzureDefaultCredential{}},
 		{Default: &racerv1.AzureDefaultCredential{ClientID: "00000000-0000-4000-8000-000000000001"}},
-		{WorkloadIdentity: &racerv1.AzureWorkloadIdentityCredential{ClientID: "00000000-0000-4000-8000-000000000001"}},
+		{WorkloadIdentity: &racerv1.AzureWorkloadIdentityCredential{ClientID: "00000000-0000-4000-8000-000000000001", TenantID: "00000000-0000-4000-8000-000000000001"}},
 	}
 
 	caches := []client.Object{cacheObject("plain")}
@@ -240,6 +240,24 @@ func TestOriginInvalidCacheIsReported(t *testing.T) {
 	dataplaneOp(t, plan)
 }
 
+func TestWorkloadIdentityMissingTenantIsReported(t *testing.T) {
+	bad := originCache("no-tenant", &racerv1.AzureCredential{
+		WorkloadIdentity: &racerv1.AzureWorkloadIdentityCredential{ClientID: "00000000-0000-4000-8000-000000000001"},
+	})
+	env := testEnv(t, bad, originCache("good", nil))
+	initialize(t, env)
+	persist(t, env, planPass(t, env))
+
+	plan, result := planResult(t, env)
+	require.False(t, result.Ready)
+	require.Equal(t, "MissingTenantID", result.Reason)
+	require.Contains(t, result.Message, "no-tenant (")
+	require.NotContains(t, result.Message, "good")
+
+	// The cache without tenantID does not withhold the dataplane or other caches.
+	dataplaneOp(t, plan)
+}
+
 func TestOriginTerminatingCacheIsNotReported(t *testing.T) {
 	cache := originCache("held", nil)
 	cache.Finalizers = []string{"test/hold"}
@@ -277,6 +295,9 @@ func TestValidateOriginRejectsInvalidSpecs(t *testing.T) {
 		{"wi-no-client", func(o *racerv1.ObjectOrigin) {
 			o.Azure.Credential = &racerv1.AzureCredential{WorkloadIdentity: &racerv1.AzureWorkloadIdentityCredential{}}
 		}, "clientID is required"},
+		{"wi-no-tenant", func(o *racerv1.ObjectOrigin) {
+			o.Azure.Credential = &racerv1.AzureCredential{WorkloadIdentity: &racerv1.AzureWorkloadIdentityCredential{ClientID: "c"}}
+		}, "tenantID is required"},
 		{"default-secret-ref", func(o *racerv1.ObjectOrigin) {
 			o.Azure.Credential = &racerv1.AzureCredential{Default: &racerv1.AzureDefaultCredential{SecretRef: &racerv1.SecretReference{Name: "s"}}}
 		}, "secretRef is no longer supported"},

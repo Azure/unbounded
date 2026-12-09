@@ -5,7 +5,8 @@
 // Every dataplane Pod runs the Racer control plane, so the operator only
 // installs static objects: the DaemonSet, its identity, RBAC, admission
 // policies, the webhook configuration, and empty runtime state. It holds no
-// keys, certificates, or authority state.
+// Racer keys, certificates, or authority state. The operator itself serves
+// the object sidecar webhook.
 package racer
 
 import (
@@ -28,14 +29,21 @@ import (
 	manifests "github.com/Azure/unbounded/deploy/racer"
 )
 
+// WebhookConfiguration names the MutatingWebhookConfiguration this component
+// installs. The operator serves it and keeps its caBundle.
+const WebhookConfiguration = "racer-object-sidecar-injector"
+
+// ObjectImage is the racer-object sidecar image the webhook injects.
+func ObjectImage(cfg component.Config) string { return cfg.Image(objectImageName) }
+
 const (
-	name                = "racer"
-	webhookConfigName   = "racer-object-sidecar-injector"
-	pendingRequeue      = 5 * time.Second
-	reasonMigrating     = "MigratingController"
-	reasonGuards        = "AdmissionGuardUnavailable"
-	reasonInitializing  = "Initializing"
-	reasonOriginInvalid = "OriginInvalid"
+	name                  = "racer"
+	pendingRequeue        = 5 * time.Second
+	reasonMigrating       = "MigratingController"
+	reasonGuards          = "AdmissionGuardUnavailable"
+	reasonInitializing    = "Initializing"
+	reasonOriginInvalid   = "OriginInvalid"
+	reasonMissingTenantID = "MissingTenantID"
 )
 
 // Component owns the Racer dataplane workloads and their inputs.
@@ -175,6 +183,10 @@ func planInstall(ctx context.Context, env *component.Env, plan *component.Plan, 
 		plan.Add(op)
 	}
 
+	if err := planRetiredWebhookCleanup(ctx, env, plan); err != nil {
+		return nil, component.Result{}, err
+	}
+
 	recorded, err := recordedStateUID(ctx, env)
 	if err != nil {
 		return nil, component.Result{}, err
@@ -224,13 +236,32 @@ func planInstall(ctx context.Context, env *component.Env, plan *component.Plan, 
 		return nil, component.Result{}, err
 	}
 
+	cutover, err := planCutover(ctx, env, plan)
+	if err != nil {
+		return nil, component.Result{}, err
+	}
+
+	out, result, err := planInstallResult(ctx, env, plan, cleaning, withWarning)
+	if cutover && err == nil && result.RequeueAfter > pendingRequeue {
+		// Pods are not watched, so the cutover is re-checked soon.
+		result.RequeueAfter = pendingRequeue
+		if result.Ready {
+			result.Message = "Racer dataplane installation reconciled; replacing dataplane Pods of an earlier protocol epoch"
+		}
+	}
+
+	return out, result, err
+}
+
+// planInstallResult adds the origin plan and reports the installation result.
+func planInstallResult(ctx context.Context, env *component.Env, plan *component.Plan, cleaning bool, withWarning func(string) string) (*component.Plan, component.Result, error) {
 	invalid, originsWaiting, err := planOrigins(ctx, env, plan)
 	if err != nil {
 		return nil, component.Result{}, err
 	}
 
 	if len(invalid) != 0 {
-		return plan, component.NotReadyAfter(reasonOriginInvalid, withWarning("Racer origins invalid for ClusterCache "+strings.Join(invalid, "; ")), time.Minute), nil
+		return plan, invalidOriginsResult(invalid, withWarning), nil
 	}
 
 	oversized, err := oversizedPools(ctx, env)
@@ -258,10 +289,29 @@ func planInstall(ctx context.Context, env *component.Env, plan *component.Plan, 
 	return plan, component.ReconciledAfter(withWarning("Racer dataplane installation reconciled"), time.Hour), nil
 }
 
+// invalidOriginsResult reports every unservable cache. A cache that only
+// lacks tenantID gets its own reason; any other origin error uses the
+// general origin reason. The returned plan still carries the dataplane
+// operations, so valid caches keep converging.
+func invalidOriginsResult(invalid []invalidOrigin, withWarning func(string) string) component.Result {
+	reason := reasonMissingTenantID
+	details := make([]string, 0, len(invalid))
+
+	for _, inv := range invalid {
+		if inv.reason != reasonMissingTenantID {
+			reason = reasonOriginInvalid
+		}
+
+		details = append(details, inv.String())
+	}
+
+	return component.NotReadyAfter(reason, withWarning("Racer origins invalid for ClusterCache "+strings.Join(details, "; ")), time.Minute)
+}
+
 func (Component) SetupWatches(b *builder.Builder, env *component.Env) {
 	b.Watches(&admissionv1.ValidatingAdmissionPolicy{}, env.RequestSingleton(), builder.WithPredicates(guardPredicate()))
 	b.Watches(&admissionv1.ValidatingAdmissionPolicyBinding{}, env.RequestSingleton(), builder.WithPredicates(guardPredicate()))
-	b.Watches(&admissionv1.MutatingWebhookConfiguration{}, env.RequestSingleton(), builder.WithPredicates(predicate.NewPredicateFuncs(func(obj client.Object) bool { return obj.GetName() == webhookConfigName })))
+	b.Watches(&admissionv1.MutatingWebhookConfiguration{}, env.RequestSingleton(), builder.WithPredicates(predicate.NewPredicateFuncs(func(obj client.Object) bool { return obj.GetName() == WebhookConfiguration })))
 	b.Watches(&racerv1.ClusterCache{}, env.RequestSingleton(), builder.WithPredicates(clusterCachePredicate()))
 	b.Watches(&appsv1.Deployment{}, env.RequestSingleton(), builder.WithPredicates(env.ManagedWorkloadPredicate(env.InNamespaceNamed(legacyController))))
 	b.Watches(&appsv1.DaemonSet{}, env.RequestSingleton(), builder.WithPredicates(env.ManagedWorkloadPredicate(runtimeWorkload(env))))

@@ -130,9 +130,10 @@ binary. It:
 Some dataplane pods also hold **control seats**, elected through Kubernetes
 Leases. One seat is the **primary**. It builds the member list and cache catalog
 and commits their versions and encryption keys to Kubernetes. The seats serve
-that committed state, enroll dataplane pods, and run the object-sidecar webhook.
-Every node discovers seats through the Leases and connects to them directly.
-There is no separate controller Deployment or controller image.
+that committed state and enroll dataplane pods. Every node discovers seats
+through the Leases and connects to them directly. There is no separate
+controller Deployment or controller image. The unbounded operator serves the
+object-sidecar webhook.
 
 Apps and origins use the Go SDK (`pkg/racersdk`). It provides a `Client` for
 reads and `ServeOrigin` for origins.
@@ -289,7 +290,9 @@ protections:
 - **Enrollment** -- Each dataplane pod proves its identity to a control seat
   with a projected ServiceAccount token. The seat checks that the pod
   belongs to the Racer DaemonSet, then issues a short-lived certificate
-  (24 hours by default).
+  (24 hours by default) from the cluster CA. The first primary creates that CA
+  and keeps it in the `racer-state` Secret; seats also sign their serving
+  certificates with it, and nodes trust only it.
 - **Encryption** -- Pages are encrypted and authenticated (XAES-256-GCM) with
   a per-cache key, both between nodes and on disk. The elected control plane
   creates and rotates these keys.
