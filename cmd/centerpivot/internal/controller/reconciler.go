@@ -588,6 +588,16 @@ func (r *Reconciler) restarting(p *pass) (State, time.Duration, error) {
 	} else {
 		commit := answer(p.node, Keys.CommitStatus, s.Request)
 
+		// The agent reports the finalize a success before it restarts the
+		// node, and replaces that with a failure if the restart fails. The
+		// node may then start from the new version at its next restart, so
+		// it's held, keeping its taint; nothing says the version is bad.
+		if status := answer(p.node, Keys.Status, s.Request); commit == nil && status != nil &&
+			status.Code.Final() && status.Code != contract.CodeSuccess {
+			return s.held(p.now, fmt.Sprintf("the node didn't restart into %s after its finalize: %s: %s",
+				s.TargetVersion, status.Code, status.Message), true), 0, nil
+		}
+
 		switch {
 		case commit == nil || !commit.Code.Final():
 			missing = append(missing, "the commit status")

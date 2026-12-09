@@ -602,6 +602,14 @@ func TestFailures(t *testing.T) {
 			want: PhaseHeld, endsGrant: true, holdsApp: true, waitsForWorkloads: true,
 		},
 		{
+			// The agent reports the finalize a success, then replaces it
+			// when the restart fails.
+			name: "the restart after the finalize fails",
+			at:   PhaseRestarting,
+			fail: func(h *harness) { h.agentAnswers(Keys.Status, contract.CodeAgentInternalError) },
+			want: PhaseHeld, tainted: true, endsGrant: true, waitsForWorkloads: true,
+		},
+		{
 			name: "the node doesn't come back Ready",
 			at:   PhaseRestarting,
 			fail: func(h *harness) {

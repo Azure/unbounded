@@ -490,6 +490,7 @@ that happens only if the service itself stopped for a while.
 | `finalize` reports `AgentInternalError` or `InvalidRequest` | Holds the node and keeps the taint. After `AgentInternalError`, the node may be set to start from the new copy at its next restart. | The node |
 | `finalize` reports `NotStaged` | The agent lost what it staged. Removes the taint, back to Idle; counts an attempt. Staging again within the grant would let pods back onto the drained node and drain it twice, and the grant's time covers one stage and one drain. | The node, after 3 attempts |
 | `finalize` reports `AlreadyAtTarget` | The node already runs V, so no restart follows: it removes the taint, and waits for the workloads, as after a restart. Nothing reports the update to Nebraska, so it ends the grant. | |
+| `finalize` reports `Success`, then a failure, with no commit | The agent reports the finalize a success before it restarts the node, and replaces that when the restart fails. Holds the node and keeps the taint: it may start from the new copy at its next restart, and nothing says the version is bad. | The node |
 | No status within the status deadline | The agent isn't answering: holds the node. | The node |
 | `InProgress` past the stage or finalize deadline | The agent is stuck, or keeps restarting, since it writes `InProgress` again each time it starts: holds the node. | The node |
 | The Node is gone past the restart deadline, before the restart | Holds the node. | The node |
