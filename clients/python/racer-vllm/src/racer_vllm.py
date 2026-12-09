@@ -42,8 +42,12 @@ MAX_HEADER_BYTES = 100 * 1024 * 1024
 MAX_PARTS = 100_000
 TP_ONLY_PATTERN = "model-rank-{rank}-part-{part}.safetensors"
 PP_AND_TP_PATTERN = "model-pp-{pp_rank}-tp-{tp_rank}-part-{part}.safetensors"
-TENSOR_DEVICES = ("cuda", "cpu")
 SHARDED_STATE_SCRIPT = "examples/features/sharded_state/save_sharded_state_offline.py"
+
+# Options that configured the removed GPU staging path. Old configs are
+# accepted: a value that matches the current behavior is silent, and any other
+# value logs one warning and is ignored.
+RETIRED_OPTIONS = ("use_vmm", "tensor_device")
 
 # Small files vLLM and transformers read to build the model and tokenizer.
 CONFIG_FILES = (
@@ -475,68 +479,40 @@ def iter_weights(
     staging_bytes: int,
     concurrency: int,
     clone=True,
-    use_vmm=True,
     stats=None,
-    tensor_device="cuda",
 ):
-    """Yield (name, tensor) for every tensor in chunks.
+    """Yield (name, tensor) for every tensor in chunks, as host tensors.
 
-    Up to concurrency chunks are read ahead, each into its own staging
+    Up to concurrency chunks are read ahead, each into its own host staging
     buffer. A buffer is reused only after the consumer has moved past its
-    tensors and the GPU work queued on it has finished (a CUDA event). Every
-    buffer is fenced before it is dropped, also on early close or error.
-    stats, a dict, gets counts and bytes of reads per delivery mode.
-    With tensor_device "cpu", staging buffers and tensors are in host memory,
-    reads use host-read, and no CUDA event is needed.
+    tensors. With clone (the default), each tensor is copied out of staging,
+    so the consumer may keep it. Without clone, a tensor views staging memory
+    and must be consumed before the loader advances past the buffer's last
+    tensor; sharded_state loads work that way because they copy each tensor
+    into the model at once. A dedicated buffer closes its descriptor once its
+    read completes, so a tensor that keeps the mapping does not keep a
+    descriptor.
+
+    Reads use host-read into a staging memfd and fall back to the stream when
+    the dataplane refuses host-read. stats, a dict, gets counts and bytes of
+    reads per delivery mode.
     """
     import torch
-    import racer.cuda as rcuda
-    import racer.tensors as rtensors
+    from racer import HostBuffer
 
     if concurrency < 1:
         raise ValueError("concurrency must be at least 1")
-    cpu = tensor_device == "cpu"
-    device = None if cpu else torch.cuda.current_device()
-    where = "cpu" if cpu else f"cuda:{device}"
 
     def new_buffer(size):
-        # Exportable cuMemCreate memory allows gpu-read; torch memory needs host-read.
-        nonlocal use_vmm
-        if use_vmm and not cpu:
-            try:
-                alloc = rcuda.GpuAllocation(size, device)
-                return {"target": alloc, "flat": rtensors.as_tensor(alloc), "event": None}
-            except racer.RacerError as exc:
-                log.warning(
-                    "racer: exportable GPU memory unavailable (%s: %s); using torch memory, so reads use host-read",
-                    type(exc).__name__,
-                    exc,
-                )
-                use_vmm = False
-        flat = torch.empty(size, dtype=torch.uint8, device=where)
-        return {"target": rtensors.TensorTarget(flat), "flat": flat, "event": None}
-
-    def done(buf):
-        if cpu:
-            return  # host copies are done when they return
-        # Record on the target device's stream; this thread's device may differ.
-        with torch.cuda.device(device):
-            buf["event"] = torch.cuda.Event()
-            buf["event"].record(torch.cuda.current_stream(device))
-
-    def wait(buf):
-        if buf["event"] is not None:
-            buf["event"].synchronize()
-            buf["event"] = None
+        return HostBuffer(size, "racer-staging")
 
     def read(chunk, buf):
-        wait(buf)
         if chunk.end == chunk.start:
             return None
         try:
-            return client.read_into_gpu(
+            return client.read_into_host(
                 uri.request(chunk.file),
-                buf["target"],
+                buf,
                 0,
                 offset=chunk.start,
                 length=chunk.end - chunk.start,
@@ -544,6 +520,10 @@ def iter_weights(
             )
         except (racer.VersionUnavailable, racer.NotFound):
             raise _changed(uri, chunk.file, chunk.etag) from None
+
+    def staging(buf):
+        # A 1-D uint8 tensor over the staging memfd; slices share its memory.
+        return torch.frombuffer(buf.view, dtype=torch.uint8)
 
     def tensor(t, raw):
         dtype = getattr(torch, DTYPES[t.dtype][1])
@@ -553,7 +533,6 @@ def iter_weights(
     todo = collections.deque(chunks)
     inflight = collections.deque()
     joined = {}
-    active = None
     pool = ThreadPoolExecutor(max_workers=concurrency, thread_name_prefix="racer-read")
     try:
         while todo or inflight:
@@ -566,12 +545,14 @@ def iter_weights(
             if result is not None and stats is not None:
                 stats["reads"][result.delivery] += 1
                 stats["bytes"][result.delivery] += result.length
-            active = buf
-            flat = buf["flat"]
+            if chunk.dedicated:
+                # The read is done, so only its mapping is still needed.
+                buf.close_descriptor()
+            flat = staging(buf)
             for t in chunk.tensors:
                 size = t.end - t.start
                 if size == 0:
-                    yield t.name, torch.empty(t.shape, dtype=getattr(torch, DTYPES[t.dtype][1]), device=where)
+                    yield t.name, torch.empty(t.shape, dtype=getattr(torch, DTYPES[t.dtype][1]), device="cpu")
                     continue
                 rel = t.start - chunk.start
                 raw = flat[rel : rel + size]
@@ -581,26 +562,17 @@ def iter_weights(
                 yield t.name, tensor(t, raw)
             for t, offset, length in chunk.parts:
                 if offset == 0:
-                    joined[t.name] = torch.empty(t.end - t.start, dtype=torch.uint8, device=where)
+                    joined[t.name] = torch.empty(t.end - t.start, dtype=torch.uint8, device="cpu")
                 rel = t.start + offset - chunk.start
                 joined[t.name][offset : offset + length].copy_(flat[rel : rel + length])
                 if offset + length == t.end - t.start:
                     yield t.name, tensor(t, joined.pop(t.name))
-            active = None
-            done(buf)
-            if chunk.dedicated:
-                wait(buf)  # then drop it; tensors handed out keep their own reference
-            else:
+            if not chunk.dedicated:
                 free.append(buf)
     finally:
         for fut, _, _ in inflight:
             fut.cancel()
         pool.shutdown(wait=True)
-        if active is not None:
-            done(active)
-        # Reads have stopped; wait for queued GPU work before buffers are dropped.
-        for buf in free + [b for _, _, b in inflight] + ([active] if active else []):
-            wait(buf)
 
 
 def prefetch_id(uri: ModelURI, pinned: list) -> str:
@@ -675,7 +647,7 @@ def summary(stats: dict, seconds: float, uri) -> str:
     rate = total / seconds if seconds > 0 else 0.0
     modes = " ".join(
         f"{m}={stats['reads'][m]} ({stats['bytes'][m] / (1 << 30):.2f} GiB)"
-        for m in (racer.GPU, racer.HOST, racer.STREAM)
+        for m in (racer.HOST, racer.STREAM)
     )
     text = (
         f"racer: loaded {stats['files']} files, {total:.2f} GiB in {seconds:.2f}s ({rate:.2f} GiB/s) "
@@ -869,28 +841,45 @@ def _patterns(extra: dict, key: str) -> list:
         raise ValueError(f"{key}: bad regular expression: {exc}") from None
 
 
+def _retired_options(extra: dict) -> None:
+    """Accept the removed GPU staging options, warning when a value would have changed behavior."""
+    if "tensor_device" in extra:
+        device = extra["tensor_device"]
+        if not isinstance(device, str):
+            raise ValueError(f"tensor_device must be a string, not {device!r}")
+        if device != "cpu":
+            log.warning(
+                "racer: tensor_device was removed and is ignored: %r selected GPU staging, but weights are "
+                "always staged in host memory and vLLM copies them to the GPU",
+                device,
+            )
+    if "use_vmm" in extra:
+        vmm = _bool_option(extra, "use_vmm", False)
+        if vmm:
+            log.warning(
+                "racer: use_vmm was removed and is ignored: weights are always staged in host memory and "
+                "vLLM copies them to the GPU"
+            )
+
+
 def settings(extra: dict) -> dict:
     """Loader options from model_loader_extra_config, with defaults."""
+    _retired_options(extra)
     retry = extra.get("mode_retry_seconds", racer.DEFAULT_MODE_RETRY_SECONDS)
     prefetch_ttl = _int_option(extra, "prefetch_ttl_seconds", DEFAULT_PREFETCH_TTL_SECONDS)
     if prefetch_ttl < 0:
         raise ValueError("prefetch_ttl_seconds must be at least 0")
-    device = extra.get("tensor_device", TENSOR_DEVICES[0])
-    if device not in TENSOR_DEVICES:
-        raise ValueError(f"tensor_device must be one of {', '.join(TENSOR_DEVICES)}, not {device!r}")
     return {
         "uri": extra.get("uri"),
         "staging_bytes": int(extra.get("staging_bytes", DEFAULT_STAGING_BYTES)),
         "concurrency": int(extra.get("concurrency", DEFAULT_CONCURRENCY)),
         "clone": bool(extra.get("clone", True)),
         "socket": extra.get("socket"),
-        "use_vmm": bool(extra.get("use_vmm", True)),
         "mode_retry_seconds": None if retry is None else float(retry),
         "sharded_state": bool(extra.get("sharded_state", False)),
         "pattern": extra.get("pattern"),
         "prefetch": _bool_option(extra, "prefetch", DEFAULT_PREFETCH),
         "prefetch_ttl_seconds": prefetch_ttl,
-        "tensor_device": device,
         "tensor_include": _patterns(extra, "tensor_include"),
         "tensor_exclude": _patterns(extra, "tensor_exclude"),
     }
@@ -951,9 +940,7 @@ def register() -> None:
             client = racer.Client(
                 cache=uri.cache,
                 socket_path=o["socket"],
-                staging_bytes=o["staging_bytes"],
                 mode_retry_seconds=o["mode_retry_seconds"],
-                pin_staging=o["tensor_device"] == "cuda",
             )
             try:
                 if o["sharded_state"]:
@@ -983,7 +970,7 @@ def register() -> None:
             select = None
             if not o["sharded_state"]:
                 select = tensor_filter(o["tensor_include"], o["tensor_exclude"], model, self.draft)
-            stats = {"files": len(files), "reads": dict.fromkeys((racer.GPU, racer.HOST, racer.STREAM), 0)}
+            stats = {"files": len(files), "reads": dict.fromkeys((racer.HOST, racer.STREAM), 0)}
             stats["bytes"] = dict(stats["reads"])
             stats.update(skipped_tensors=0, skipped_bytes=0, skipped_files=0)
             with client:
@@ -1019,9 +1006,7 @@ def register() -> None:
                     o["staging_bytes"],
                     o["concurrency"],
                     clone,
-                    o["use_vmm"],
                     stats,
-                    o["tensor_device"],
                 )
                 try:
                     if o["sharded_state"]:

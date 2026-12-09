@@ -121,15 +121,6 @@ notices:
         link: https://docs.rs/crate/crossbeam-queue/0.3.14/source/LICENSE-APACHE
       - name: MIT License
         link: https://docs.rs/crate/crossbeam-queue/0.3.14/source/LICENSE-MIT
-  - dependency: cudarc
-    ecosystem: cargo
-    copyright:
-      - See LICENSE file
-    license:
-      - name: Apache License, Version 2.0
-        link: https://docs.rs/crate/cudarc/0.19.10/source/LICENSE-APACHE
-      - name: MIT License
-        link: https://docs.rs/crate/cudarc/0.19.10/source/LICENSE-MIT
   - dependency: d3-scale
     ecosystem: npm
     copyright:

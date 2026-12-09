@@ -16,9 +16,8 @@ The table puts every variable in one of three tiers:
 
 - **Settings**, which administrators set in `racer-settings`:
   `RACER_MAX_THREADS`, `RACER_DISK_PERCENT`, `RACER_ENABLE_RDMA`,
-  `RACER_ENABLE_GPU`, `RACER_CONTROL_SEATS`, and `RACER_NVIDIA` (read only by
-  the operator). Everything else is sized or detected on
-  each node; `/debug/config` on the diagnostics listener shows the result.
+  `RACER_CONTROL_SEATS`, and `RACER_LOG`. Everything else is sized or detected
+  on each node; `/debug/config` on the diagnostics listener shows the result.
 - **Wiring**, which the operator and kubelet set on the Pod: `RACER_NAMESPACE`,
   `RACER_POD_NAME`, `RACER_POD_UID`, `RACER_NODE_NAME`, `RACER_POD_IP`, and
   `KUBERNETES_SERVICE_HOST` and `_PORT`. In managed mode the listeners bind `RACER_POD_IP` at fixed ports
@@ -29,9 +28,9 @@ The table puts every variable in one of three tiers:
   (`RACER_CLUSTER_ID`, `RACER_CONTROL_ENDPOINT`). Debug builds honor them. A
   release build honors them only when `RACER_TEST_OVERRIDES=1`; otherwise it
   logs `racer: ignoring internal setting RACER_X` and uses the default. They are
-  not documented, and the operator's JSON marks them retired so it drops them
-  from `racer-settings`. `RACER_TEST_OVERRIDES` itself is not in that JSON, so
-  the operator rejects it in `racer-settings`.
+  not documented, and the operator's JSON marks them retired so it warns about
+  them and leaves them in `racer-settings`. `RACER_TEST_OVERRIDES` itself is
+  not in that JSON, so the operator rejects it in `racer-settings`.
 
 Other rules:
 
@@ -42,7 +41,8 @@ Other rules:
   `RETIRED` in `src/config/table.rs`. Every build logs and ignores them, so an
   `racer-settings` from the previous release never stops a Pod from starting.
   Any other `RACER_*` name fails startup, including the names releases before
-  that renamed; the operator removes those from `racer-settings`. Test harness knobs therefore use other prefixes (for
+  that renamed; the operator warns about retired names and leaves them in
+  `racer-settings`. Test harness knobs therefore use other prefixes (for
   example `DST_SEEDS`).
 - Errors name the variable, its value, and the rule it broke, for example
   `RACER_RANGE_WINDOW_PAGES="65": must be from 1 to 64`.

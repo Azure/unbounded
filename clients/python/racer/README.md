@@ -25,32 +25,14 @@ with racer.HostBuffer(meta.size) as buf:
 `HostBuffer` is a `memfd`. The client passes it to the dataplane with
 `SCM_RIGHTS` (`host-read`), and the dataplane writes straight into it. Older
 dataplanes do not know `host-read`; the client then uses the normal stream.
+Any other writable buffer, such as a `bytearray`, reads with the stream only.
 
-## Reading into GPU memory
-
-```python
-from racer import cuda, tensors
-
-alloc = cuda.GpuAllocation(meta.size, device=0)
-client.read_into_gpu(request, alloc)
-t = tensors.as_tensor(alloc)  # uint8 CUDA tensor, no copy
-```
-
-Modes are tried in order: `gpu-read`, then `host-read` into a pinned staging
-buffer plus a copy to the GPU, then the stream plus a copy. HTTP 501 means the
+Modes are tried in order: `host-read`, then the stream. HTTP 501 means the
 dataplane does not support the mode: the client remembers that on this
 `Client`, logs one warning (logger `racer.client`), and falls back. Other
 statuses are request or object errors and are raised. The mode is tried again
 after `mode_retry_seconds` (default 300; `None` never retries on that client).
 A new `Client` probes the dataplane again.
-
-`gpu-read` sends the GPU's UUID (`cuda.device_uuid`) so the dataplane finds
-the right GPU even when device numbers in this container differ from the
-host's. A custom destination can provide it with a `gpu_uuid()` method.
-
-`GpuAllocation` uses the CUDA driver API (`libcuda.so.1`, through ctypes).
-Set `RACER_LIBCUDA` to load a different library. torch is needed only for
-`racer.tensors`. A tensor from `as_tensor` keeps the allocation alive.
 
 ## Prefetching
 
@@ -87,3 +69,6 @@ racer-object sidecar's Rust identity implementation.
 ```
 make racer-python-test
 ```
+
+The target installs CPU-only torch, and the real-torch tests fail rather than
+skip when it is missing.

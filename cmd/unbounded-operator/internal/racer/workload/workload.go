@@ -63,34 +63,6 @@ const (
 	APITokenPath = "/var/run/secrets/kubernetes.io/serviceaccount"
 )
 
-// NVIDIAInjection selects how the dataplane asks the container runtime for
-// the host NVIDIA driver libraries. No mode requests nvidia.com/gpu.
-type NVIDIAInjection string
-
-const (
-	// NVIDIAOff adds no NVIDIA env or CDI annotation.
-	NVIDIAOff NVIDIAInjection = "off"
-	// NVIDIAEnv sets NVIDIA_VISIBLE_DEVICES and NVIDIA_DRIVER_CAPABILITIES.
-	// The NVIDIA container runtime acts on the variables; runc ignores them, so they
-	// are harmless on nodes without NVIDIA.
-	NVIDIAEnv NVIDIAInjection = "env"
-	// NVIDIACDI also adds the CDI pod annotation. containerd fails container
-	// creation when a CDI device cannot be resolved, so use this only when
-	// every dataplane node has an NVIDIA CDI spec.
-	NVIDIACDI NVIDIAInjection = "cdi"
-)
-
-const (
-	// NVIDIAKey selects the NVIDIAInjection mode, read from
-	// racer-settings by the operator. Unset selects NVIDIAEnv.
-	NVIDIAKey = "RACER_NVIDIA"
-	// CDIAnnotation requests the NVIDIA CDI device on the dataplane Pod.
-	// containerd treats every key with the cdi.k8s.io/ prefix as a CDI request.
-	CDIAnnotation = "cdi.k8s.io/racer"
-	// CDIAllGPUs is the fully qualified CDI name for every GPU on the node.
-	CDIAllGPUs = "nvidia.com/gpu=all"
-)
-
 // ErrInvalid reports an invalid workload configuration.
 var ErrInvalid = errors.New("invalid racer dataplane configuration")
 
@@ -98,8 +70,6 @@ var ErrInvalid = errors.New("invalid racer dataplane configuration")
 type Config struct {
 	Namespace      string
 	DataplaneImage string
-	// Empty selects NVIDIAEnv.
-	NVIDIA NVIDIAInjection
 }
 
 // DefaultConfig returns the managed defaults for a namespace and images.
@@ -107,7 +77,7 @@ func DefaultConfig(namespace, dataplaneImage string) Config {
 	return Config{Namespace: namespace, DataplaneImage: dataplaneImage}
 }
 
-// Validate checks names, images, and the NVIDIA injection mode.
+// Validate checks names and images.
 func (c Config) Validate() error {
 	if len(validation.IsDNS1123Label(c.Namespace)) != 0 {
 		return fmt.Errorf("namespace %q: %w", c.Namespace, ErrInvalid)
@@ -117,19 +87,7 @@ func (c Config) Validate() error {
 		return fmt.Errorf("dataplane image is required: %w", ErrInvalid)
 	}
 
-	if mode := c.nvidiaMode(); mode != NVIDIAOff && mode != NVIDIAEnv && mode != NVIDIACDI {
-		return fmt.Errorf("NVIDIA injection must be off, env, or cdi: %w", ErrInvalid)
-	}
-
 	return nil
-}
-
-func (c Config) nvidiaMode() NVIDIAInjection {
-	if c.NVIDIA == "" {
-		return NVIDIAEnv
-	}
-
-	return c.NVIDIA
 }
 
 // Labels are the immutable selector labels of the dataplane Pods.
@@ -141,11 +99,6 @@ func Labels() map[string]string {
 func DaemonSet(c Config) (*appsv1.DaemonSet, error) {
 	if err := c.Validate(); err != nil {
 		return nil, err
-	}
-
-	var annotations map[string]string
-	if c.nvidiaMode() == NVIDIACDI {
-		annotations = map[string]string{CDIAnnotation: CDIAllGPUs}
 	}
 
 	return &appsv1.DaemonSet{
@@ -162,7 +115,7 @@ func DaemonSet(c Config) (*appsv1.DaemonSet, error) {
 			},
 			// Require sustained readiness across probe periods before advancing a rollout.
 			MinReadySeconds: 10,
-			Template:        corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: Labels(), Annotations: annotations}, Spec: dataplanePod(c)},
+			Template:        corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: Labels()}, Spec: dataplanePod(c)},
 		},
 	}, nil
 }
@@ -297,7 +250,7 @@ func dataplaneContainer(c Config) corev1.Container {
 		ImagePullPolicy:          corev1.PullIfNotPresent,
 		TerminationMessagePath:   corev1.TerminationMessagePathDefault,
 		TerminationMessagePolicy: corev1.TerminationMessageReadFile,
-		Env:                      dataplaneEnvironment(c),
+		Env:                      dataplaneEnvironment(),
 		Ports: []corev1.ContainerPort{
 			{Name: "peer", ContainerPort: PeerPort, Protocol: corev1.ProtocolTCP},
 			{Name: "diagnostics", ContainerPort: DiagnosticsPort, Protocol: corev1.ProtocolTCP},
@@ -328,7 +281,7 @@ func fieldEnv(name, path string) corev1.EnvVar {
 // dataplaneEnvironment sets the Pod's identity and addresses. The dataplane
 // binds its listeners on RACER_POD_IP at fixed ports and uses fixed paths
 // for the volumes mounted below.
-func dataplaneEnvironment(c Config) []corev1.EnvVar {
+func dataplaneEnvironment() []corev1.EnvVar {
 	env := []corev1.EnvVar{
 		fieldEnv("RACER_NAMESPACE", "metadata.namespace"),
 		fieldEnv("RACER_POD_NAME", "metadata.name"),
@@ -336,15 +289,6 @@ func dataplaneEnvironment(c Config) []corev1.EnvVar {
 		fieldEnv("RACER_NODE_NAME", "spec.nodeName"),
 		// This is only a bind address, never an authority for node identity.
 		fieldEnv("RACER_POD_IP", "status.podIP"),
-	}
-
-	// Ask the NVIDIA runtime for driver libraries only. The privileged
-	// container already sees /dev/nvidia*, so no GPU resource is requested.
-	if c.nvidiaMode() != NVIDIAOff {
-		env = append(env,
-			corev1.EnvVar{Name: "NVIDIA_VISIBLE_DEVICES", Value: "all"},
-			corev1.EnvVar{Name: "NVIDIA_DRIVER_CAPABILITIES", Value: "compute,utility"},
-		)
 	}
 
 	return env

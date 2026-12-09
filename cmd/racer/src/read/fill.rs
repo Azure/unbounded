@@ -923,8 +923,7 @@ impl Fill {
     }
 
     /// Acquire one page for a host-read sink that verifies and decrypts it on
-    /// the CPU. GPU reads no longer use sealed pages: the read path verifies
-    /// them first and delivers plaintext, so only host targets call this.
+    /// the CPU. Only host targets ask for sealed pages.
     pub(crate) async fn acquire_sealed(
         &self,
         page: PageId,

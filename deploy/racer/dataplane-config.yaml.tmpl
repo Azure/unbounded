@@ -14,14 +14,11 @@
 #   RACER_DISK_PERCENT   Percent of local disk the cache may use, 1 to 95.
 #                        Unset: automatic.
 #   RACER_ENABLE_RDMA    auto (default), true, or false.
-#   RACER_ENABLE_GPU     auto (default), true, or false.
 #   RACER_CONTROL_SEATS  auto (default) or a fixed count from 1 to 16.
-#   RACER_NVIDIA         How the dataplane gets NVIDIA driver libraries: off,
-#                        env (default), or cdi. cdi fails Pods on nodes
-#                        without an NVIDIA CDI spec.
 #
-# Any other RACER_* key fails the operator plan. The operator removes keys
-# that earlier releases accepted.
+# An unknown RACER_* key fails the operator plan. Keys that earlier releases
+# accepted are retired: the operator warns about them, and the dataplane logs
+# and ignores them.
 apiVersion: v1
 kind: ConfigMap
 metadata:

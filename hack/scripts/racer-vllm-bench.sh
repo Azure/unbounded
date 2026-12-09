@@ -7,10 +7,10 @@
 #
 # Run it inside a vLLM container that has racer-vllm installed and the Racer
 # client socket mounted, after racer-vllm-fetch has written the model
-# directory. For each combination of concurrency, staging_bytes and use_vmm it
-# starts `vllm serve <model-dir> --load-format racer`, waits until every rank
-# has logged its `racer: loaded ...` line, stops vLLM, and appends one CSV row
-# to $OUT. KV cache setup and CUDA graph capture are not measured.
+# directory. For each combination of concurrency and staging_bytes it starts
+# `vllm serve <model-dir> --load-format racer`, waits until every rank has
+# logged its `racer: loaded ...` line, stops vLLM, and appends one CSV row to
+# $OUT. KV cache setup and graph capture are not measured.
 #
 # Usage:
 #   racer-vllm-bench.sh [-h] <model-dir> [vllm serve args...]
@@ -23,7 +23,6 @@
 #   CONCURRENCY         Loader concurrency values (default: "2 4 8")
 #   STAGING_BYTES       Loader staging_bytes values; K, M and G are binary
 #                       (default: "256M 512M 1G")
-#   USE_VMM             Loader use_vmm values (default: "true false")
 #   EXTRA_CONFIG        JSON object merged into every
 #                       --model-loader-extra-config (default: {})
 #   REPEAT              Runs per combination (default: 1)
@@ -52,7 +51,6 @@ TP="${TP:-1}"
 RANKS="${RANKS:-$TP}"
 CONCURRENCY="${CONCURRENCY:-2 4 8}"
 STAGING_BYTES="${STAGING_BYTES:-256M 512M 1G}"
-USE_VMM="${USE_VMM:-true false}"
 EXTRA_CONFIG="${EXTRA_CONFIG:-}"
 REPEAT="${REPEAT:-1}"
 WARMUP="${WARMUP:-1}"
@@ -63,13 +61,12 @@ LOG_DIR="${LOG_DIR:-${OUT%.csv}-logs}"
 RACER_METRICS_URL="${RACER_METRICS_URL:-}"
 LABEL="${LABEL:-}"
 
-HEADER="started,label,phase,concurrency,staging_bytes,use_vmm,status,wall_s"
-HEADER+=",ranks,load_s,total_gib,agg_gibps,min_rank_gibps,max_rank_gibps,reads,gpu_gib,host_gib,stream_gib"
-HEADER+=",peak_gpu_mib,peak_host_mib"
-HEADER+=",dp_host_reads,dp_host_read_ms,dp_host_first_page_ms,dp_gpu_reads,dp_gpu_read_ms,dp_gpu_first_page_ms"
-HEADER+=",dp_gpu_read_refused,dp_gpu_pages_cpu_decrypt,log_dir"
+HEADER="started,label,phase,concurrency,staging_bytes,status,wall_s"
+HEADER+=",ranks,load_s,total_gib,agg_gibps,min_rank_gibps,max_rank_gibps,reads,host_gib,stream_gib"
+HEADER+=",peak_host_mib"
+HEADER+=",dp_host_reads,dp_host_read_ms,dp_host_first_page_ms,log_dir"
 
-METRICS_EMPTY=",,,,,,,"
+METRICS_EMPTY=",,"
 
 VLLM_PID=
 SAMPLERS=()
@@ -111,15 +108,15 @@ check_count() { # name value min
     fi
 }
 
-# loader_config concurrency staging_bytes use_vmm -> the extra config JSON.
+# loader_config concurrency staging_bytes -> the extra config JSON.
 loader_config() {
-    python3 - "$EXTRA_CONFIG" "$1" "$2" "$3" <<'EOF'
+    python3 - "$EXTRA_CONFIG" "$1" "$2" <<'EOF'
 import json, sys
 
 extra = json.loads(sys.argv[1] or "{}")
 if not isinstance(extra, dict):
     sys.exit("EXTRA_CONFIG must be a JSON object")
-extra.update(concurrency=int(sys.argv[2]), staging_bytes=int(sys.argv[3]), use_vmm=sys.argv[4] == "true")
+extra.update(concurrency=int(sys.argv[2]), staging_bytes=int(sys.argv[3]))
 print(json.dumps(extra))
 EOF
 }
@@ -137,11 +134,11 @@ EOF
 }
 
 # parse_summary log -> ranks,load_s,total_gib,agg_gibps,min_rank_gibps,
-# max_rank_gibps,reads,gpu_gib,host_gib,stream_gib from the first $RANKS
+# max_rank_gibps,reads,host_gib,stream_gib from the first $RANKS
 # "racer: loaded N files, X GiB in Ys (Z GiB/s) from ...; reads by delivery
-# mode: gpu=.. (.. GiB) host=.. (.. GiB) stream=.. (.. GiB)" lines. A worker
-# loads the draft after its target, so lines with the same pid= add up as one
-# rank. Lines without a pid count as ranks of their own.
+# mode: host=.. (.. GiB) stream=.. (.. GiB)" lines. A worker loads the draft
+# after its target, so lines with the same pid= add up as one rank. Lines
+# without a pid count as ranks of their own.
 parse_summary() {
     awk -v want="$RANKS" '
         /racer: loaded / && n < want {
@@ -156,7 +153,7 @@ parse_summary() {
             gib[key] += $3
             total += $3
             for (i = 8; i < NF; i++) {
-                if ($i ~ /^(gpu|host|stream)=[0-9]+$/) {
+                if ($i ~ /^(host|stream)=[0-9]+$/) {
                     split($i, kv, "=")
                     reads += kv[2]
                     b = $(i + 1); sub(/^\(/, "", b)
@@ -165,7 +162,7 @@ parse_summary() {
             }
         }
         END {
-            if (n == 0) { print ",,,,,,,,,"; exit }
+            if (n == 0) { print ",,,,,,,,"; exit }
             first = 1
             for (k in secs) {
                 if (secs[k] > load) load = secs[k]
@@ -175,12 +172,12 @@ parse_summary() {
                 first = 0
             }
             agg = load > 0 ? total / load : 0
-            printf "%d,%.2f,%.2f,%.2f,%.2f,%.2f,%d,%.2f,%.2f,%.2f\n", ranks, load, total, agg, lo, hi, reads, mode["gpu"], mode["host"], mode["stream"]
+            printf "%d,%.2f,%.2f,%.2f,%.2f,%.2f,%d,%.2f,%.2f\n", ranks, load, total, agg, lo, hi, reads, mode["host"], mode["stream"]
         }' "$1"
 }
 
-# metrics_delta before after -> the dp_* columns. Series are summed over
-# their labels, except the ones split by outcome or decrypt below.
+# metrics_delta before after -> the dp_* columns. Series are summed over their
+# labels.
 metrics_delta() {
     awk '
         function ms(p) { return d[p "_count"] > 0 ? sprintf("%.3f", d[p "_sum"] / d[p "_count"] / 1e6) : "" }
@@ -188,17 +185,12 @@ metrics_delta() {
         {
             split($1, a, "{")
             n = a[1]
-            if (n == "racer_gpu_read_requests_total") n = n (index($1, "outcome=\"gpu\"") ? ":gpu" : ":refused")
-            if (n == "racer_gpu_read_pages_total") n = n ":cpu"
             d[n] += FILENAME == ARGV[1] ? -$2 : $2
         }
         END {
             h = "racer_host_read_"
-            g = "racer_gpu_read_"
-            printf "%.0f,%s,%s,%.0f,%s,%s,%.0f,%.0f\n",
-                d[h "request_nanoseconds_count"], ms(h "request_nanoseconds"), ms(h "first_page_nanoseconds"),
-                d[g "requests_total:gpu"], ms(g "request_nanoseconds"), ms(g "first_page_nanoseconds"),
-                d[g "requests_total:refused"], d[g "pages_total:cpu"]
+            printf "%.0f,%s,%s\n",
+                d[h "request_nanoseconds_count"], ms(h "request_nanoseconds"), ms(h "first_page_nanoseconds")
         }' "$1" "$2"
 }
 
@@ -207,10 +199,6 @@ peak() { # file divisor -> the largest sample divided by divisor, or nothing
 }
 
 start_samplers() { # dir
-    if command -v nvidia-smi >/dev/null 2>&1; then
-        nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits -lms 500 >"$1/gpu-mib.txt" 2>/dev/null &
-        SAMPLERS+=("$!")
-    fi
     if [[ -n $CGROUP_MEM ]]; then
         while cat "$CGROUP_MEM"; do sleep 0.5; done >"$1/host-bytes.txt" 2>/dev/null &
         SAMPLERS+=("$!")
@@ -243,16 +231,16 @@ stop_run() {
     stop_samplers
 }
 
-run_one() { # phase concurrency staging_bytes use_vmm
-    local phase=$1 conc=$2 staging=$3 vmm=$4
-    local cfg started dir t0 t1 n status=ok metrics_ok='' metrics summary wall gpu host
+run_one() { # phase concurrency staging_bytes
+    local phase=$1 conc=$2 staging=$3
+    local cfg started dir t0 t1 n status=ok metrics_ok='' metrics summary wall host
     local ranks load total agg lo hi deadline
 
-    cfg=$(loader_config "$conc" "$staging" "$vmm")
+    cfg=$(loader_config "$conc" "$staging")
     started=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-    dir="$LOG_DIR/$(date -u +%Y%m%dT%H%M%S)-c$conc-s$((staging >> 20))M-vmm-$vmm"
+    dir="$LOG_DIR/$(date -u +%Y%m%dT%H%M%S)-c$conc-s$((staging >> 20))M"
     mkdir -p "$dir"
-    log "$phase: concurrency=$conc staging_bytes=$staging use_vmm=$vmm ($dir)"
+    log "$phase: concurrency=$conc staging_bytes=$staging ($dir)"
 
     if [[ -n $RACER_METRICS_URL ]]; then
         if scrape "$dir/metrics-before.txt"; then
@@ -296,13 +284,12 @@ run_one() { # phase concurrency staging_bytes use_vmm
 
     wall=$(awk -v a="$t0" -v b="$t1" 'BEGIN { printf "%.1f", b - a }')
     summary=$(parse_summary "$dir/vllm.log")
-    gpu=$(peak "$dir/gpu-mib.txt" 1)
     host=$(peak "$dir/host-bytes.txt" 1048576)
     metrics=$METRICS_EMPTY
     if [[ -n $metrics_ok ]]; then
         metrics=$(metrics_delta "$dir/metrics-before.txt" "$dir/metrics-after.txt")
     fi
-    printf '%s\n' "$started,$LABEL,$phase,$conc,$staging,$vmm,$status,$wall,$summary,$gpu,$host,$metrics,$dir" >>"$OUT"
+    printf '%s\n' "$started,$LABEL,$phase,$conc,$staging,$status,$wall,$summary,$host,$metrics,$dir" >>"$OUT"
 
     IFS=, read -r ranks load total agg lo hi _ <<<"$summary"
     if [[ $status == ok ]]; then
@@ -333,8 +320,7 @@ LABEL=${LABEL//,/;}
 
 read -r -a CONCURRENCY_LIST <<<"$CONCURRENCY"
 read -r -a STAGING_RAW <<<"$STAGING_BYTES"
-read -r -a VMM_LIST <<<"$USE_VMM"
-((${#CONCURRENCY_LIST[@]} && ${#STAGING_RAW[@]} && ${#VMM_LIST[@]})) || die "CONCURRENCY, STAGING_BYTES and USE_VMM must not be empty"
+((${#CONCURRENCY_LIST[@]} && ${#STAGING_RAW[@]})) || die "CONCURRENCY and STAGING_BYTES must not be empty"
 for c in "${CONCURRENCY_LIST[@]}"; do
     check_count CONCURRENCY "$c" 1
 done
@@ -343,10 +329,7 @@ for s in "${STAGING_RAW[@]}"; do
     b=$(to_bytes "$s")
     STAGING_LIST+=("$b")
 done
-for v in "${VMM_LIST[@]}"; do
-    [[ $v == true || $v == false ]] || die "USE_VMM values must be true or false, not '$v'"
-done
-loader_config 1 1 true >/dev/null || die "EXTRA_CONFIG must be a JSON object"
+loader_config 1 1 >/dev/null || die "EXTRA_CONFIG must be a JSON object"
 
 if [[ ! -f $MODEL/racer-model.json ]]; then
     log "warning: no racer-model.json in $MODEL; run racer-vllm-fetch first, or set uri in EXTRA_CONFIG"
@@ -370,16 +353,14 @@ fi
 trap stop_run EXIT
 trap 'exit 130' INT TERM
 
-log "$((${#CONCURRENCY_LIST[@]} * ${#STAGING_LIST[@]} * ${#VMM_LIST[@]} * REPEAT + WARMUP)) runs; appending to $OUT"
+log "$((${#CONCURRENCY_LIST[@]} * ${#STAGING_LIST[@]} * REPEAT + WARMUP)) runs; appending to $OUT"
 for ((i = 0; i < WARMUP; i++)); do
-    run_one warmup "${CONCURRENCY_LIST[0]}" "${STAGING_LIST[0]}" "${VMM_LIST[0]}"
+    run_one warmup "${CONCURRENCY_LIST[0]}" "${STAGING_LIST[0]}"
 done
 for ((r = 0; r < REPEAT; r++)); do
     for c in "${CONCURRENCY_LIST[@]}"; do
         for s in "${STAGING_LIST[@]}"; do
-            for v in "${VMM_LIST[@]}"; do
-                run_one measure "$c" "$s" "$v"
-            done
+            run_one measure "$c" "$s"
         done
     done
 done

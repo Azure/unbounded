@@ -1460,9 +1460,8 @@ pub const MAX_RAW_HEADER_BYTES: usize = 16384;
 pub const MAX_HEADER_BYTES: usize = MAX_RAW_HEADER_BYTES + 4096;
 /// Smallest record unit; every stored `header_len` is a multiple of it.
 const MIN_RECORD_UNIT: usize = 512;
-/// Ciphertext alignment used by direct record reads. A record
-/// whose ciphertext starts at a multiple of this on the device can be read
-/// straight into GPU memory; others are read through host memory.
+/// Ciphertext alignment used by the record layout. Header blocks are padded
+/// so the ciphertext starts at a multiple of this alignment.
 pub const CIPHERTEXT_ALIGNMENT: usize = 4096;
 
 /// Ciphertext body that can be written in place, without a staging copy.
@@ -1553,9 +1552,8 @@ pub struct DecodedRecord {
     pub ciphertext: std::ops::Range<usize>,
 }
 impl DecodedRecord {
-    /// Ciphertext byte range relative to the record start, if the record's
-    /// header block places the ciphertext at a CIPHERTEXT_ALIGNMENT boundary
-    /// and so supports direct-to-GPU reads.
+    /// Ciphertext byte range relative to the record start, when the record's
+    /// header block places the ciphertext at a CIPHERTEXT_ALIGNMENT boundary.
     pub fn direct_range(&self) -> Option<std::ops::Range<u64>> {
         (self.header.format_version == FORMAT_VERSION
             && self.ciphertext.start.is_multiple_of(CIPHERTEXT_ALIGNMENT))
@@ -1575,8 +1573,7 @@ struct RecordLayout {
 /// Record unit: a multiple of the extent granularity, so every in-record
 /// offset that is a multiple of it is both offset- and length-aligned on disk.
 /// It is at least CIPHERTEXT_ALIGNMENT, so header blocks and record extents are
-/// 4 KiB multiples and ciphertext stays eligible for direct-to-GPU reads on
-/// devices with smaller sectors.
+/// 4 KiB multiples.
 fn record_unit(alignment: Alignment) -> Result<usize> {
     let unit = alignment.extent(0, 1)?.length();
     if !unit.is_multiple_of(MIN_RECORD_UNIT) {
@@ -1825,10 +1822,8 @@ pub fn parse_bytes(bytes: &[u8], extent: Extent) -> Result<DecodedRecord> {
 }
 /// Parse and validate a record header from a prefix of the record at `extent`,
 /// without touching the ciphertext. The prefix must cover the whole header
-/// block; reading min(MAX_HEADER_BYTES, extent length) bytes always does. This
-/// lets a direct-to-GPU reader validate framing through host memory and then
-/// transfer only `DecodedRecord::ciphertext`. The ciphertext AEAD tag is not
-/// verified here.
+/// block; reading min(MAX_HEADER_BYTES, extent length) bytes always does. The
+/// ciphertext AEAD tag is not verified here.
 pub fn parse_prefix(prefix: &[u8], extent: Extent) -> Result<DecodedRecord> {
     if prefix.len() > extent.length() {
         return Err(Error::CorruptRecord);

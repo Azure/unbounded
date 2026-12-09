@@ -1,33 +1,30 @@
 # Copyright (c) Microsoft Corporation.
 # SPDX-License-Identifier: Apache-2.0
-"""The weight pipeline and loader with real torch, against the fake server.
+"""The weight pipeline and loader with real CPU torch, against the fake server.
 
-tensor_device "cpu" needs only torch; "cuda" needs torch with CUDA and a GPU.
-See the gpu fixtures in ../../racer/tests/conftest.py for when these skip or
-fail. The fake server emulates gpu-read by importing the exported staging
-allocation, as the dataplane does.
+These tests skip when torch is not installed, and fail instead when
+RACER_TORCH_TESTS=require. The fake server writes host-read pages into the
+loader's staging memfd, as the dataplane does.
 """
 
 import copy
 import ctypes
 import gc
 import json
+import os
 import types
-import weakref
 
 import pytest
-import realcuda
-from conftest import make_safetensors
+from conftest import import_torch, make_safetensors
 from test_racer_vllm import Model, make_loader, model_config, put, spec_config
 
 import racer
-import racer.cuda as rcuda
 import racer_vllm as rv
 
-pytestmark = pytest.mark.gpu
+torch = import_torch(allow_module_level=True)
 
 STAGING = 4096  # loader staging; smaller than a.big
-CLIENT_STAGING = 8192  # host-read staging; also smaller than a.big
+CLIENT_STAGING = 8192  # larger than the loader staging, so a.big gets its own buffer
 PLAN_PAGE = 1536  # chunk ends fall on these, so tensors split across chunks
 
 # (name, safetensors dtype, shape), stored in this order. The odd sizes leave
@@ -59,46 +56,18 @@ FILES = {
     ],
 }
 SHARDS = {"a.safetensors": "model-rank-0-part-0.safetensors", "b.safetensors": "model-rank-0-part-1.safetensors"}
-MODES = {racer.GPU: 0, racer.HOST: 0, racer.STREAM: 0}
-
-# (tensor_device, use_vmm, delivery). gpu-read needs exportable (VMM) memory.
-PATHS = [
-    ("cuda", True, racer.GPU),
-    ("cuda", True, racer.HOST),
-    ("cuda", True, racer.STREAM),
-    ("cuda", False, racer.HOST),
-    ("cuda", False, racer.STREAM),
-    ("cpu", False, racer.HOST),
-    ("cpu", False, racer.STREAM),
-]
+MODES = (racer.HOST, racer.STREAM)
+ZERO = {racer.HOST: 0, racer.STREAM: 0}
 
 
 @pytest.fixture
 def uri():
-    return rv.parse_uri("racer://cache1/models/org/gpu")
+    return rv.parse_uri("racer://cache1/models/org/cpu")
 
 
 @pytest.fixture
 def plan_pages(monkeypatch):
     monkeypatch.setattr(racer, "PAGE_SIZE", PLAN_PAGE)
-
-
-@pytest.fixture
-def vmm(monkeypatch):
-    """Weak references to every GpuAllocation made during the test."""
-    made = []
-
-    class Tracked(rcuda.GpuAllocation):
-        def __init__(self, *args, **kwargs):
-            super().__init__(*args, **kwargs)
-            made.append(weakref.ref(self))
-
-    monkeypatch.setattr(rcuda, "GpuAllocation", Tracked)
-    return made
-
-
-def torch_for(request, tensor_device):
-    return request.getfixturevalue("cuda_torch" if tensor_device == "cuda" else "real_torch")
 
 
 def raw(t):
@@ -108,14 +77,8 @@ def raw(t):
     return ctypes.string_at(t.data_ptr(), n) if n else b""
 
 
-def block(t):
-    """Bytes the CUDA caching allocator counts for a tensor of its own (512-byte blocks)."""
-    n = t.numel() * t.element_size()
-    return -(-n // 512) * 512
-
-
-def put_checkpoint(torch, server, uri, sharded=False):
-    """Store FILES (or the same tensors as a sharded_state rank) with an index. Returns {name: CPU tensor}."""
+def put_checkpoint(server, uri, sharded=False):
+    """Store FILES (or the same tensors as a sharded_state rank) with an index. Returns {name: tensor}."""
     gen = torch.Generator().manual_seed(1234)
     want = {}
     weight_map = {}
@@ -145,18 +108,15 @@ def put_checkpoint(torch, server, uri, sharded=False):
 
 def deliver(server, mode):
     """Make the fake server's reads end in delivery mode."""
-    if mode == racer.GPU:
-        server.gpu_status = 200
-        server.gpu_write = realcuda.gpu_writer()
-    elif mode == racer.STREAM:
+    if mode == racer.STREAM:
         server.host_status = 501
 
 
-def check(got, want, tensor_device):
+def check(got, want):
     assert sorted(got) == sorted(want)
     for name, t in got.items():
         w = want[name]
-        assert (t.dtype, tuple(t.shape), t.device.type) == (w.dtype, tuple(w.shape), tensor_device), name
+        assert (t.dtype, tuple(t.shape), t.device.type) == (w.dtype, tuple(w.shape), "cpu"), name
         assert raw(t) == raw(w), name
 
 
@@ -173,9 +133,29 @@ def plan(c, uri, select=None):
     return rv.read_chunks(c, uri, pinned, STAGING, select)
 
 
-def test_layout_covers_the_cases(real_torch, server, uri, plan_pages):
+def memfds():
+    """Open memfds named by the loader's staging buffers."""
+    n = 0
+    for fd in os.listdir("/proc/self/fd"):
+        try:
+            if "racer-staging" in os.readlink(f"/proc/self/fd/{fd}"):
+                n += 1
+        except OSError:
+            # The descriptor may close between listing and readlink, including the
+            # listdir descriptor itself, so skip it.
+            continue
+    return n
+
+
+def mappings():
+    """Mapped regions of the loader's staging buffers."""
+    with open("/proc/self/maps") as f:
+        return sum("racer-staging" in line for line in f)
+
+
+def test_layout_covers_the_cases(server, uri, plan_pages):
     # The other tests rely on FILES producing each of these.
-    put_checkpoint(real_torch, server, uri)
+    put_checkpoint(server, uri)
     with racer.Client(socket_path=server.path) as c:
         chunks = plan(c, uri)
     size = {t: rv.DTYPES[d][0] for specs in FILES.values() for t, d, _ in specs}
@@ -187,51 +167,22 @@ def test_layout_covers_the_cases(real_torch, server, uri, plan_pages):
 
 
 @pytest.mark.parametrize("clone", [True, False])
-@pytest.mark.parametrize("tensor_device,use_vmm,mode", PATHS)
-def test_iter_weights(request, server, uri, plan_pages, vmm, caplog, tensor_device, use_vmm, mode, clone):
-    torch = torch_for(request, tensor_device)
-    on_gpu = tensor_device == "cuda"
-    want = put_checkpoint(torch, server, uri)
+@pytest.mark.parametrize("mode", MODES)
+def test_iter_weights(server, uri, plan_pages, caplog, mode, clone):
+    want = put_checkpoint(server, uri)
     deliver(server, mode)
-    stats = {"reads": dict(MODES), "bytes": dict(MODES)}
-    if on_gpu:
-        torch.cuda.synchronize()
-        base = torch.cuda.memory_allocated()
+    stats = {"reads": dict(ZERO), "bytes": dict(ZERO)}
     got = {}
-    with racer.Client(socket_path=server.path, staging_bytes=CLIENT_STAGING, pin_staging=on_gpu) as c:
+    with racer.Client(socket_path=server.path) as c:
         chunks = plan(c, uri)
-        weights = rv.iter_weights(c, uri, chunks, STAGING, 2, clone, use_vmm, stats, tensor_device)
+        weights = rv.iter_weights(c, uri, chunks, STAGING, 2, clone, stats)
         for name, t in weights:
             # Without clone a tensor may view a staging buffer that a later chunk reuses.
             got[name] = t if clone else t.clone()
-        del t
-    check(got, want, tensor_device)
+    check(got, want)
     data = [c for c in chunks if c.end > c.start]
-    assert stats["reads"] == {**MODES, mode: len(data)}
-    assert stats["bytes"] == {**MODES, mode: nbytes(want.values())}
-    assert not messages(caplog, "exportable GPU memory unavailable")
-    if on_gpu:
-        gc.collect()
-        torch.cuda.synchronize()
-        alive = [a for a in (r() for r in vmm) if a is not None]
-        if use_vmm:
-            assert vmm
-            # Only dedicated buffers stay, while the tensors over them do.
-            assert len(alive) == (sum(c.dedicated for c in chunks) if clone else 0)
-
-        def in_vmm(t):
-            p = t.untyped_storage().data_ptr()
-            return any(a.ptr <= p < a.ptr + a.size for a in alive)
-
-        # Staging buffers are freed; what remains is the loaded weights.
-        assert torch.cuda.memory_allocated() - base <= sum(block(t) for t in got.values() if not in_vmm(t))
-        del alive, in_vmm
-    del got
-    gc.collect()
-    assert all(r() is None for r in vmm)
-    if on_gpu:
-        assert torch.cuda.memory_allocated() == base
-    assert not messages(caplog, "leaking GPU allocation")
+    assert stats["reads"] == {**ZERO, mode: len(data)}
+    assert stats["bytes"] == {**ZERO, mode: nbytes(want.values())}
 
 
 class TorchModel(Model):
@@ -270,56 +221,32 @@ def summaries(monkeypatch):
 
 
 @pytest.mark.parametrize("sharded,clone", [(False, True), (False, False), (True, True)])
-@pytest.mark.parametrize("tensor_device,use_vmm,mode", [p for p in PATHS if p[2] != racer.STREAM])
-def test_load_weights(
-    request, server, uri, monkeypatch, plan_pages, vmm, summaries, caplog, tensor_device, use_vmm, mode, sharded, clone
-):
-    torch = torch_for(request, tensor_device)
-    on_gpu = tensor_device == "cuda"
-    want = put_checkpoint(torch, server, uri, sharded)
+@pytest.mark.parametrize("mode", MODES)
+def test_load_weights(server, uri, monkeypatch, plan_pages, summaries, mode, sharded, clone):
+    want = put_checkpoint(server, uri, sharded)
     deliver(server, mode)
     inst = make_loader(
         monkeypatch,
         server,
         uri=str(uri),
         staging_bytes=STAGING,
-        use_vmm=use_vmm,
         clone=clone,
         sharded_state=sharded,
-        tensor_device=tensor_device,
     )
     mc = types.SimpleNamespace(model="/unused", quantization=None)
     if sharded:
-        params = {n: torch.zeros_like(t, device=tensor_device) for n, t in want.items()}
-    if on_gpu:
-        torch.cuda.synchronize()
-        base = torch.cuda.memory_allocated()
-    if sharded:
+        params = {n: torch.zeros_like(t) for n, t in want.items()}
         inst.load_weights(StateDict(params), mc)
         got = params
     else:
         model = TorchModel(tuple(want))
         inst.load_weights(model, mc)
         got = model.got
-    check(got, want, tensor_device)
+    check(got, want)
     (stats,) = summaries
     assert stats["files"] == 2
-    assert stats["bytes"] == {**MODES, mode: nbytes(want.values())}
+    assert stats["bytes"] == {**ZERO, mode: nbytes(want.values())}
     assert stats["reads"][mode] > 0 and sum(stats["reads"].values()) == stats["reads"][mode]
-    assert not messages(caplog, "exportable GPU memory unavailable")
-    if use_vmm and on_gpu:
-        assert vmm
-    gc.collect()
-    assert all(r() is None for r in vmm)
-    if on_gpu:
-        torch.cuda.synchronize()
-        # Staging is freed: only the copies the model kept remain.
-        assert torch.cuda.memory_allocated() - base <= (0 if sharded else sum(block(t) for t in got.values()))
-        if not sharded:
-            del got, model
-            gc.collect()
-            assert torch.cuda.memory_allocated() == base
-    assert not messages(caplog, "leaking GPU allocation")
 
 
 @pytest.mark.parametrize(
@@ -333,18 +260,15 @@ def test_load_weights(
         ),
     ],
 )
-@pytest.mark.parametrize("tensor_device,use_vmm,mode", [PATHS[0], PATHS[3], PATHS[5]])
-def test_tensor_selection(
-    request, server, uri, monkeypatch, plan_pages, summaries, tensor_device, use_vmm, mode, extra, select
-):
-    torch = torch_for(request, tensor_device)
-    want = put_checkpoint(torch, server, uri)
+@pytest.mark.parametrize("mode", MODES)
+def test_tensor_selection(server, uri, monkeypatch, plan_pages, summaries, mode, extra, select):
+    want = put_checkpoint(server, uri)
     deliver(server, mode)
     names = tuple(n for n in want if select(n))
     model = TorchModel(names)
-    opts = {"staging_bytes": STAGING, "use_vmm": use_vmm, "tensor_device": tensor_device, **extra}
+    opts = {"staging_bytes": STAGING, **extra}
     make_loader(monkeypatch, server, uri=str(uri), **opts).load_weights(model, model_config("/unused", Model, ()))
-    check(model.got, {n: want[n] for n in names}, tensor_device)
+    check(model.got, {n: want[n] for n in names})
     (stats,) = summaries
     skipped = [t for n, t in want.items() if n not in names]
     assert (stats["skipped_tensors"], stats["skipped_bytes"]) == (len(skipped), nbytes(skipped))
@@ -353,22 +277,79 @@ def test_tensor_selection(
     assert sum(stats["bytes"].values()) == stats["bytes"][mode] == nbytes(want[n] for n in names)
 
 
-@pytest.mark.parametrize("tensor_device,use_vmm,mode", [PATHS[0], PATHS[3], PATHS[5]])
-def test_dspark_draft_reads_only_mtp_tensors(
-    request, server, uri, monkeypatch, plan_pages, summaries, tensor_device, use_vmm, mode
-):
-    torch = torch_for(request, tensor_device)
-    want = put_checkpoint(torch, server, uri)
+@pytest.mark.parametrize("mode", MODES)
+def test_dspark_draft_reads_only_mtp_tensors(server, uri, monkeypatch, plan_pages, summaries, mode):
+    want = put_checkpoint(server, uri)
     deliver(server, mode)
-    opts = {"staging_bytes": STAGING, "use_vmm": use_vmm, "tensor_device": tensor_device}
-    target_loader = make_loader(monkeypatch, server, uri=str(uri), **opts)
+    target_loader = make_loader(monkeypatch, server, uri=str(uri), staging_bytes=STAGING)
     draft_loader = type(target_loader)(target_loader.load_config)
     mtp = tuple(n for n in want if n.startswith("mtp."))
     target = model_config("/models/m", TorchModel, tuple(want))
     draft = model_config("/models/m", DSparkDeepseekV4Torch, mtp)
     vc = spec_config(target, draft, draft_load_config=None)
-    check(target_loader.load_model(vllm_config=vc, model_config=target).got, want, tensor_device)
-    check(draft_loader.load_model(vllm_config=vc, model_config=draft).got, {n: want[n] for n in mtp}, tensor_device)
+    check(target_loader.load_model(vllm_config=vc, model_config=target).got, want)
+    check(draft_loader.load_model(vllm_config=vc, model_config=draft).got, {n: want[n] for n in mtp})
     stats = summaries[-1]
     assert stats["files"] == 1 and stats["skipped_files"] == 1
     assert sum(stats["bytes"].values()) == nbytes(want[n] for n in mtp)
+
+
+@pytest.mark.parametrize("clone", [True, False])
+def test_staging_lifetime(server, uri, plan_pages, clone):
+    put_checkpoint(server, uri)
+    base_fds, base_maps = memfds(), mappings()
+    with racer.Client(socket_path=server.path) as c:
+        chunks = plan(c, uri)
+        got = {n: t for n, t in rv.iter_weights(c, uri, chunks, STAGING, 2, clone)}
+        gc.collect()
+        dedicated = sum(c.dedicated for c in chunks)
+        assert dedicated
+        if clone:
+            # Cloned tensors copy out of the shared staging buffers, so live
+            # dedicated tensors keep their mappings but no descriptors.
+            assert memfds() - base_fds == 0
+            assert mappings() - base_maps == dedicated
+        else:
+            # Views keep the reusable staging buffers mapped, but after the
+            # generator is exhausted their descriptors are gone: the views
+            # keep only the mappings.
+            assert memfds() - base_fds == 0
+            assert mappings() - base_maps == dedicated + 2
+    del got
+    gc.collect()
+    assert memfds() == base_fds
+    assert mappings() == base_maps
+
+
+@pytest.mark.parametrize("clone", [True, False])
+def test_dedicated_staging_closes_descriptor_before_yield(server, uri, plan_pages, clone):
+    want = put_checkpoint(server, uri)
+    base_fds, base_maps = memfds(), mappings()
+    with racer.Client(socket_path=server.path) as c:
+        chunks = plan(c, uri)
+        dedicated = {t.name for chunk in chunks if chunk.dedicated for t in chunk.tensors}
+        assert dedicated
+        # One chunk at a time, so the only memfd that may be open while the
+        # generator is suspended is the single reusable staging buffer.
+        reusable = 1
+        weights = rv.iter_weights(c, uri, chunks, STAGING, reusable, clone)
+        seen = set()
+        for name, t in weights:
+            assert memfds() - base_fds == reusable, name
+            if name in dedicated:
+                # The generator is suspended at its yield and still references
+                # the dedicated HostBuffer, so the read has completed and its
+                # descriptor must already be closed. Only the mapping remains,
+                # which keeps the tensor's bytes readable.
+                buf = weights.gi_frame.f_locals["buf"]
+                assert buf.size > STAGING, name
+                with pytest.raises(racer.RacerError, match="closed"):
+                    buf.fileno()
+                assert mappings() - base_maps == reusable + 1, name
+                assert raw(t) == raw(want[name]), name
+            seen.add(name)
+    assert seen == set(want)
+    del buf, t
+    gc.collect()
+    assert memfds() == base_fds
+    assert mappings() == base_maps

@@ -79,17 +79,21 @@ Extra config keys, all optional:
 | `uri` | from `racer-model.json` | The `racer://` model location. |
 | `staging_bytes` | 256 MiB | Size of each staging buffer. |
 | `concurrency` | 4 | Staging buffers, and reads in flight. |
-| `clone` | true | Copy each tensor out of staging before handing it to vLLM. `sharded_state` loads never clone, because they copy each tensor into the model at once. |
+| `clone` | true | Copy each tensor out of the staging buffer before handing it to vLLM. `sharded_state` loads never clone, because they copy each tensor into the model at once. |
 | `socket` | none | Client socket path. |
-| `use_vmm` | true | Allow exportable `cuMemCreate` staging, needed for `gpu-read`. |
 | `mode_retry_seconds` | 300 | Retry a delivery mode the dataplane refused after this many seconds. `null` never retries on the same client. |
 | `sharded_state` | false | Read a vLLM `sharded_state` checkpoint; each rank reads only its files. |
 | `pattern` | as vLLM | File name pattern for `sharded_state`, such as `model-rank-{rank}-part-{part}.safetensors`. |
 | `prefetch` | true | Ask the dataplane to fill the weight pages in the background before the loader reads them. |
 | `prefetch_ttl_seconds` | 3600 | Ticket lifetime. `0` uses the dataplane's default. Each load renews the ticket. |
-| `tensor_device` | `cuda` | Where staging buffers and the tensors handed to vLLM live: `cuda` (GPU) or `cpu` (host memory). See [Host memory tensors](#host-memory-tensors). |
 | `tensor_include` | none | Regular expressions (a list, or one string). With any set, read only the tensors whose name matches one (`re.search`). Regular checkpoints only. |
 | `tensor_exclude` | none | Regular expressions. Skip the tensors whose name matches one. Regular checkpoints only. |
+
+The retired options `use_vmm` and `tensor_device` are ignored, so an old
+config that sets `use_vmm: false` or `tensor_device: "cpu"` still loads
+silently. Any other value logs one warning. The loader always stages in host
+memory and hands vLLM CPU tensors, which vLLM's weight loaders copy to the
+device themselves.
 
 With `prefetch` on, the loader submits a ticket for every weight file once it
 has stat'ed them. A read that needs a page being prefetched joins that fill,
@@ -119,20 +123,19 @@ hold selected tensors; a ticket covers whole files.
    ends on a Racer page boundary (16 MiB), so no page is read twice. A tensor
    that crosses the boundary is split across two ranges and joined again
    before vLLM sees it. Skipped tensors end a range, so their bytes are never
-   read. Read each range into
-   GPU memory with `gpu-read`. If the dataplane cannot do that, use
-   `host-read` into pinned memory and copy, else the normal stream. With
-   `tensor_device` set to `cpu`, read into host memory with `host-read`.
-5. Give each tensor (right dtype and shape) to `model.load_weights`. While
+   read. Read each range with `host-read` into a staging memfd; a dataplane
+   without `host-read` falls back to the normal stream.
+5. Give each tensor (right dtype and shape) to `model.load_weights` as a CPU
+   tensor. vLLM's weight loaders copy it to where the parameter lives. While
    vLLM uses one buffer, the next range is read into another.
 
-A tensor bigger than a staging buffer gets its own allocation.
+A tensor bigger than a staging buffer gets its own buffer.
 
 After each load the loader logs one line (logger `vllm.racer_vllm.loader`,
 so it uses vLLM's log format) such as:
 
 ```
-racer: loaded 4 files, 14.96 GiB in 9.12s (1.64 GiB/s) from racer://models/llama/Llama-3.1-8B-Instruct; reads by delivery mode: gpu=60 (14.96 GiB) host=0 (0.00 GiB) stream=0 (0.00 GiB)
+racer: loaded 4 files, 14.96 GiB in 9.12s (1.64 GiB/s) from racer://models/llama/Llama-3.1-8B-Instruct; reads by delivery mode: host=60 (14.96 GiB) stream=0 (0.00 GiB)
 ```
 
 The counts cover tensor data reads. Safetensors header reads use the stream
@@ -140,15 +143,11 @@ and are not counted. When the tensor selection skips tensors, the line ends
 with, for example, `; skipped 12 tensors (1.50 GiB) and 1 whole files by
 tensor selection`, and the file count leaves out the skipped files.
 
-If exportable GPU memory (`cuMemCreate`) is not available, the loader logs a
-warning with the CUDA error and stages in torch memory, which rules out
-`gpu-read` for the rest of the load.
-
 When the dataplane refuses a mode, the client logs one warning (logger
 `racer.client`) with the status, for example
-`racer: gpu-read is not available from /run/racer/models/client/socket
-(status 501: ...); falling back to host mode ...`. It warns again only after the
-mode is retried and refused again.
+`racer: host-read is not available from /run/racer/models/client/socket
+(status 501: ...); falling back to stream mode ...`. It warns again only after
+the mode is retried and refused again.
 
 ## Tensor parallelism
 
@@ -179,26 +178,13 @@ parts. Each rank then loads only the parts pinned there; a new, missing, or
 replaced part fails with `ModelChangedError`. Without `racer-model.json`, each
 rank pins its own files at the ETags seen when its load starts.
 
-With `clone` set to false, tensors are views into staging memory. They stay
-valid only until vLLM asks for the next tensors after the buffer's last one.
-Only use this when the model copies each weight at once. `sharded_state`
-loads always work this way, since they copy each tensor into the model before
-reading the next.
-
-## Host memory tensors
-
-By default, tensors are read into GPU staging buffers and handed to vLLM as
-GPU tensors. Some vLLM models keep references to the tensors they are given
-while they build fused parameters, for example DeepSeek-V4 and GLM. A kept
-tensor keeps its staging memory (or its clone) on the GPU, so the load can
-need a second model-sized GPU allocation and run out of memory.
-
-For such models, set `tensor_device` to `cpu`. The loader then stages in host
-memory with `host-read` and hands vLLM CPU tensors that share no staging
-buffer, as vLLM's default loader does; the model copies each one to the GPU.
-This costs a host copy per tensor and does not use `gpu-read`, so keep the
-default for models that copy each weight at once. It is the supported
-replacement for patching the loader to stage in host memory.
+With `clone` set to false, tensors are views into the staging buffer. They
+stay valid only until vLLM asks for the next tensors after the buffer's last
+one, so only use this when the model copies each weight at once.
+`sharded_state` loads always work this way, since they copy each tensor into
+the model before reading the next. The default, `clone` true, copies every
+tensor out of staging, so a model that keeps references while it builds fused
+parameters (for example DeepSeek-V4 and GLM) cannot pin staging memory.
 
 ## Tensor selection
 
@@ -247,3 +233,6 @@ loader tells the draft load apart from the target load:
 ```
 make racer-python-test
 ```
+
+The target installs CPU-only torch, and the real-torch tests fail rather than
+skip when it is missing.

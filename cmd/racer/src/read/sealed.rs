@@ -22,6 +22,9 @@ use crate::model::PageId;
 use crate::store::ReadToken;
 use std::sync::Arc;
 
+/// Largest page AAD accepted by the sealed-page format.
+const MAX_AAD: usize = 4096;
+
 /// Where a host-read sink decrypts sealed pages on the CPU.
 #[derive(Clone)]
 pub struct SealedTarget {
@@ -167,7 +170,7 @@ impl SealedPage {
                 .immutable()
                 .page_length_in(page, self.envelope.page_size)?
                 != self.envelope.plaintext_length
-            || self.aad.len() > racer_gpu::MAX_AAD
+            || self.aad.len() > MAX_AAD
         {
             return Err(Error::CorruptRecord);
         }
@@ -239,7 +242,7 @@ pub(crate) mod tests {
         other.number = crate::model::PageNumber(1);
         assert_eq!(sealed.validate_for(&other), Err(Error::CorruptRecord));
 
-        sealed.aad = vec![0; racer_gpu::MAX_AAD + 1];
+        sealed.aad = vec![0; MAX_AAD + 1];
         assert_eq!(sealed.validate_for(&page), Err(Error::CorruptRecord));
 
         let mut sealed = self::sealed(&result);

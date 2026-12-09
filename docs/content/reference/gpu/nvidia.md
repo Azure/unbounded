@@ -226,8 +226,8 @@ cat /proc/driver/nvidia-fs/stats
 
 The agent lists device nodes when it writes the machine configuration, so load
 `nvidia-fs` before that. The modules-load.d entry loads it at boot. A module
-loaded later on a running node is not visible in the machine or the Racer
-dataplane Pod until the configuration is written again and they restart.
+loaded later on a running node is not visible in the machine configuration
+until the agent writes it again.
 
 ## Troubleshooting
 

@@ -38,9 +38,6 @@ pub struct Metrics {
     memory: Arc<MemoryShards>,
     cache_disks: crate::telemetry::primitives::SnapshotShards<Vec<CacheDiskUsage>>,
 
-    /// GPU sources, shared by every worker.
-    gpu: Arc<crate::gpu_telemetry::GpuTelemetry>,
-
     /// This worker's handle on the prefetch registry.
     prefetch: Arc<crate::prefetch::metrics::PrefetchMetrics>,
 
@@ -420,16 +417,6 @@ metrics! { Event, EVENTS, EVENT_COUNT;
             Self::HostReadFusedNumaDestinationLocal => "racer_host_read_fused_numa_pages_total" { "buffer=\"destination\",locality=\"local\"" },
             Self::HostReadFusedNumaDestinationRemote => "racer_host_read_fused_numa_pages_total" { "buffer=\"destination\",locality=\"remote\"" },
             Self::HostReadFusedNumaDestinationUnknown => "racer_host_read_fused_numa_pages_total" { "buffer=\"destination\",locality=\"unknown\"" },
-            Self::GpuReadGpu => "racer_gpu_read_requests_total" { "outcome=\"gpu\"" },
-            Self::GpuReadNotEnabled => "racer_gpu_read_requests_total" { "outcome=\"not_enabled\"" },
-            Self::GpuReadWrongDevice => "racer_gpu_read_requests_total" { "outcome=\"wrong_device\"" },
-            Self::GpuReadBusy => "racer_gpu_read_requests_total" { "outcome=\"busy\"" },
-            Self::GpuReadInvalid => "racer_gpu_read_requests_total" { "outcome=\"invalid\"" },
-            Self::GpuReadFailed => "racer_gpu_read_requests_total" { "outcome=\"failed\"" },
-            Self::GpuReadRequestCount => "racer_gpu_read_request_nanoseconds_count",
-            Self::GpuReadRequestNs => "racer_gpu_read_request_nanoseconds_sum",
-            Self::GpuReadFirstPageCount => "racer_gpu_read_first_page_nanoseconds_count",
-            Self::GpuReadFirstPageNs => "racer_gpu_read_first_page_nanoseconds_sum",
             Self::DirtyDiscardPressure => "racer_dirty_discard_reasons_total" { "reason=\"memory_pressure\"" },
             Self::DirtyDiscardWriteFailed => "racer_dirty_discard_reasons_total" { "reason=\"write_failed\"" },
             Self::DirtyDiscardWriteFailedNoSpace => "racer_dirty_discard_reasons_total" { "reason=\"write_failed_no_space\"" },
@@ -466,18 +453,6 @@ pub(crate) fn origin_walk_event(reason: racer_core::read::walk::OriginReason) ->
     }
 }
 
-/// The labeled request counter for one `gpu-read` outcome.
-fn gpu_read_event(outcome: crate::gpu_telemetry::GpuReadOutcome) -> Event {
-    use crate::gpu_telemetry::GpuReadOutcome as O;
-    match outcome {
-        O::Gpu => Event::GpuReadGpu,
-        O::NotEnabled => Event::GpuReadNotEnabled,
-        O::WrongDevice => Event::GpuReadWrongDevice,
-        O::Busy => Event::GpuReadBusy,
-        O::Invalid => Event::GpuReadInvalid,
-        O::Failed => Event::GpuReadFailed,
-    }
-}
 metrics! { Gauge, GAUGES, GAUGE_COUNT;
             Self::PeerAdmissionLimit => "racer_peer_admission_limit",
             Self::PeerExchanges => "racer_peer_exchanges_active",
@@ -851,7 +826,6 @@ impl Metrics {
             process: crate::telemetry::primitives::SnapshotShards::new(1),
         });
         let cache_disks = crate::telemetry::primitives::SnapshotShards::new(count);
-        let gpu = Arc::new(crate::gpu_telemetry::GpuTelemetry::default());
         let prefetch = crate::prefetch::metrics::PrefetchMetrics::shards(count);
         Ok(crate::telemetry::primitives::Metrics::shards(count)
             .into_iter()
@@ -864,7 +838,6 @@ impl Metrics {
                 disks: disks.clone(),
                 memory: memory.clone(),
                 cache_disks: cache_disks.clone(),
-                gpu: gpu.clone(),
                 prefetch: Arc::new(prefetch),
                 shard,
             })
@@ -900,23 +873,6 @@ impl Metrics {
         let elapsed = now.saturating_duration_since(start);
         self.record(sum, u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX));
         self.record(count, 1);
-    }
-    /// GPU metric sources shared by every worker.
-    /// Count one `gpu-read` request head on this worker's shard.
-    pub(crate) fn record_gpu_request(&self, outcome: crate::gpu_telemetry::GpuReadOutcome) {
-        self.record(gpu_read_event(outcome), 1);
-    }
-    /// `gpu-read` request heads counted with `outcome` across workers.
-    #[cfg(test)]
-    pub(crate) fn gpu_requests(&self, outcome: crate::gpu_telemetry::GpuReadOutcome) -> u64 {
-        self.count(gpu_read_event(outcome))
-    }
-    pub fn gpu(&self) -> &crate::gpu_telemetry::GpuTelemetry {
-        &self.gpu
-    }
-    /// A shared handle to the GPU metric sources, for the lazy GPU start.
-    pub fn gpu_shared(&self) -> Arc<crate::gpu_telemetry::GpuTelemetry> {
-        self.gpu.clone()
     }
     #[cfg(test)]
     pub(crate) fn writer_count(&self, event: Event) -> u64 {
@@ -1055,7 +1011,7 @@ impl Exposition<'_> {
     /// Fixed sections before the per-cache series.
     const HEAD: usize = 5;
     /// Fixed sections after the per-cache series.
-    const TAIL: usize = 3;
+    const TAIL: usize = 2;
 
     /// Write the next piece; `Ok(true)` while more remain.
     pub(crate) fn next(
@@ -1086,8 +1042,7 @@ impl Exposition<'_> {
                     Metrics::write_cache_disk(out, item)?;
                 } else {
                     match cache - 1 - caches.len() {
-                        0 => metrics.gpu.write_raw(out)?,
-                        1 => metrics.prefetch.write_raw(out)?,
+                        0 => metrics.prefetch.write_raw(out)?,
                         _ => metrics.write_quotas(out)?,
                     }
                 }
@@ -1837,7 +1792,6 @@ mod tests {
                     + HOST_READ_MAPPING_LINES
                     + crate::prefetch::metrics::SAMPLE_LINES
                     + DISK_CLASS_METRICS.len() * 2
-                    + crate::gpu_telemetry::BASE_SERIES
             );
             assert_only_disk_class_labels(&output);
             assert!(output.len() < 64 * 1024);
@@ -1911,7 +1865,6 @@ mod tests {
                             + HOST_READ_MAPPING_LINES
                             + crate::prefetch::metrics::SAMPLE_LINES
                             + DISK_CLASS_METRICS.len() * 2
-                            + crate::gpu_telemetry::BASE_SERIES
                     );
                     assert_only_disk_class_labels(&output);
                 }
@@ -1939,7 +1892,6 @@ mod tests {
                 .lines()
                 .filter(|line| {
                     line.contains('{')
-                        && !line.starts_with("racer_gpu_read_requests_total{")
                         && !line.starts_with("racer_rdma_link_breaks_total{")
                         && !line.starts_with("racer_peer_connection_closes_total{")
                         && !line.starts_with("racer_rdma_link_setups_total{")

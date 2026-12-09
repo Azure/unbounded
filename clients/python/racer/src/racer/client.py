@@ -3,8 +3,7 @@
 """Racer client over the node-local Unix socket.
 
 Request heads and response checks mirror pkg/racersdk (client.go, object.go)
-and pkg/racersdk/internal/wire/wire.go. The host-read and gpu-read RPCs follow
-designs/racer-gpudirect.md.
+and pkg/racersdk/internal/wire/wire.go.
 """
 
 from __future__ import annotations
@@ -13,7 +12,6 @@ import array
 import json
 import logging
 import os
-import re
 import socket
 import threading
 import time
@@ -28,11 +26,8 @@ from .keys import Request
 
 OnPage = Optional[Callable[[int, int], None]]
 
-GPU = "gpu"
 HOST = "host"
 STREAM = "stream"
-
-DEFAULT_STAGING_BYTES = 4 * wire.PAGE_SIZE
 
 # Seconds before a mode remembered as unsupported is tried again.
 DEFAULT_MODE_RETRY_SECONDS = 300.0
@@ -47,39 +42,6 @@ log = logging.getLogger(__name__)
 class _ModeEntry:
     state: str
     since: float  # clock() when the state was recorded
-
-
-def _dest_device(dest) -> int | None:
-    """Return the CUDA device ordinal of a read destination, if it has one."""
-    device = getattr(dest, "device", None)
-    if isinstance(device, int) and not isinstance(device, bool):
-        return device
-    index = getattr(device, "index", None)
-    return index if isinstance(index, int) else None
-
-
-_UUID = re.compile(r"GPU-[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
-
-
-def _dest_uuid(dest) -> str | None:
-    """Return the GPU UUID of a gpu-read destination, or None if unknown.
-
-    The dataplane uses it to pick its context for the client's GPU, because
-    device ordinals differ between containers. Without it the dataplane tries
-    each GPU, so failing to learn the UUID is never an error.
-    """
-    get = getattr(dest, "gpu_uuid", None)
-    if get is None:
-        return None
-    try:
-        uuid = get() if callable(get) else get
-    except Exception:
-        return None
-    if not isinstance(uuid, str):
-        return None
-    if not uuid.upper().startswith("GPU-"):
-        uuid = "GPU-" + uuid
-    return uuid if _UUID.fullmatch(uuid) else None
 
 
 def socket_path_for(cache: str | None = None, socket_path: str | None = None) -> str:
@@ -200,17 +162,11 @@ class Client:
         cache: str | None = None,
         socket_path: str | None = None,
         timeout: float | None = 60.0,
-        staging_bytes: int = DEFAULT_STAGING_BYTES,
-        pin_staging: bool = True,
         mode_retry_seconds: float | None = DEFAULT_MODE_RETRY_SECONDS,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.socket_path = socket_path_for(cache, socket_path)
         self.timeout = timeout
-        if staging_bytes <= 0:
-            raise RacerError("staging_bytes must be positive")
-        self.staging_bytes = staging_bytes
-        self.pin_staging = pin_staging
         if mode_retry_seconds is not None and mode_retry_seconds < 0:
             raise RacerError("mode_retry_seconds must not be negative")
         # None keeps an unsupported mode for the life of this Client.
@@ -218,8 +174,6 @@ class Client:
         self._clock = clock
         self._modes: dict[str, _ModeEntry] = {}
         self._mode_lock = threading.Lock()
-        self._pool: list = []
-        self._pool_lock = threading.Lock()
 
     # Mode memory -----------------------------------------------------------
 
@@ -260,28 +214,12 @@ class Client:
         elif state == _SUPPORTED and prev is not None and prev.state == _UNSUPPORTED:
             log.info("racer: %s-read is available again from %s", mode, self.socket_path)
 
-    # Staging pool ----------------------------------------------------------
-
-    def _take_staging(self, device: int | None = None):
-        from .host import HostBuffer
-
-        with self._pool_lock:
-            if self._pool:
-                return self._pool.pop()
-        buf = HostBuffer(self.staging_bytes, "racer-staging")
-        if self.pin_staging:
-            buf.pin(0 if device is None else device)
-        return buf
-
-    def _give_staging(self, buf) -> None:
-        with self._pool_lock:
-            self._pool.append(buf)
-
     def close(self) -> None:
-        with self._pool_lock:
-            pool, self._pool = self._pool, []
-        for b in pool:
-            b.close()
+        """Release client resources.
+
+        Each read opens its own connection, so nothing is held between reads
+        and this only exists to make Client usable as a context manager.
+        """
 
     def __enter__(self) -> "Client":
         return self
@@ -564,9 +502,9 @@ class Client:
             wire.check_error_status(h, (200, 206))
             meta, first, end = self._check_get(h, offset, length, if_match)
             if max_length is not None and end - first > max_length:
-                # An earlier direct mode may have refused this read with 400
-                # for the same reason; that refusal says nothing about support
-                # (designs/racer-gpudirect.md, Fallback), so do not confirm it.
+                # host-read may have refused this read with 400 for the same
+                # reason; that refusal says nothing about support, so do not
+                # confirm it.
                 raise RacerError("destination is smaller than the range")
             if on_head:
                 on_head()
@@ -608,13 +546,11 @@ class Client:
         fd: int,
         dest_offset: int,
         dest_length: int,
-        allocation_size: int | None,
         offset: int,
         length: int | None,
         if_match: str | None,
         on_frame: Callable[[int, int], None] | None,
         on_head: Callable[[], None] | None = None,
-        gpu_uuid: str | None = None,
     ) -> ReadResult:
         if dest_offset < 0 or dest_length <= 0:
             raise RacerError("invalid destination window")
@@ -624,12 +560,6 @@ class Client:
             wire.validate_etag(if_match)
             head += "If-Match: " + if_match + "\r\n"
         head += f"Racer-Destination-Offset: {dest_offset}\r\nRacer-Destination-Length: {dest_length}\r\n"
-        if allocation_size is not None:
-            head += f"Racer-Allocation-Size: {allocation_size}\r\n"
-        if gpu_uuid is not None:
-            if not _UUID.fullmatch(gpu_uuid):
-                raise RacerError("invalid GPU UUID")
-            head += f"Racer-Gpu-Uuid: {gpu_uuid}\r\n"
         head += self._context_headers(request) + "\r\n"
         conn = self._connect()
         try:
@@ -673,43 +603,7 @@ class Client:
         on_page: OnPage = None,
     ) -> ReadResult:
         """One host-read RPC with no fallback. fd is a regular file, normally a memfd."""
-        return self._rpc(HOST, request, fd, dest_offset, dest_length, None, offset, length, if_match, on_page)
-
-    def gpu_read(
-        self,
-        request: Request,
-        fd: int,
-        allocation_size: int,
-        dest_offset: int,
-        dest_length: int,
-        *,
-        offset: int = 0,
-        length: int | None = None,
-        if_match: str | None = None,
-        on_page: OnPage = None,
-        gpu_uuid: str | None = None,
-    ) -> ReadResult:
-        """One gpu-read RPC with no fallback. fd comes from cuMemExportToShareableHandle.
-
-        gpu_uuid (``GPU-xxxxxxxx-...``, see racer.cuda.device_uuid) names the
-        GPU that holds the allocation. Send it when the process sees more than
-        one GPU or its device numbers may differ from the host's.
-        """
-        if dest_offset + dest_length > allocation_size:
-            raise RacerError("destination window is outside the allocation")
-        return self._rpc(
-            GPU,
-            request,
-            fd,
-            dest_offset,
-            dest_length,
-            allocation_size,
-            offset,
-            length,
-            if_match,
-            on_page,
-            gpu_uuid=gpu_uuid,
-        )
+        return self._rpc(HOST, request, fd, dest_offset, dest_length, offset, length, if_match, on_page)
 
     # Fallback driver -------------------------------------------------------
 
@@ -726,8 +620,6 @@ class Client:
                 continue
             try:
                 result = run(lambda: None)
-            except _Skip:
-                continue
             except StatusError as exc:
                 if mode == STREAM or exc.status != 501:
                     raise
@@ -757,7 +649,13 @@ class Client:
         dest is a HostBuffer (host-read, then stream) or any writable buffer
         (stream only). Object offset o lands at dest_offset + (o - offset).
         """
-        view = memoryview(dest.view if hasattr(dest, "view") else dest).cast("B")
+        if hasattr(dest, "view"):
+            if dest.view is None:
+                raise RacerError("buffer closed")
+            source = dest.view
+        else:
+            source = dest
+        view = memoryview(source).cast("B")
         window = len(view) - dest_offset
         if dest_offset < 0 or window <= 0:
             raise RacerError("invalid destination window")
@@ -769,7 +667,7 @@ class Client:
                 (
                     HOST,
                     lambda ok: self._rpc(
-                        HOST, request, dest.fileno(), dest_offset, window, None, offset, length, if_match, on_page, ok
+                        HOST, request, dest.fileno(), dest_offset, window, offset, length, if_match, on_page, ok
                     ),
                 )
             )
@@ -787,119 +685,3 @@ class Client:
             return self._run_modes(attempts)
         finally:
             view.release()
-
-    # High level: GPU -------------------------------------------------------
-
-    def read_into_gpu(
-        self,
-        request: Request,
-        dest,
-        dest_offset: int = 0,
-        *,
-        offset: int = 0,
-        length: int | None = None,
-        if_match: str | None = None,
-        on_page: OnPage = None,
-    ) -> ReadResult:
-        """Read a range into GPU memory at dest_offset.
-
-        dest is a racer.cuda.GpuAllocation, a racer.tensors.TensorTarget, or
-        any object with ``size``, ``copy_from_host(offset, data)`` and
-        optionally ``export_fd()`` and ``gpu_uuid()``. Modes: gpu-read, then
-        host-read into a pinned staging memfd plus a host-to-device copy, then
-        stream into the staging buffer plus a copy. on_page(object_offset, length) runs once a
-        page is in GPU memory.
-        """
-        window = dest.size - dest_offset
-        if dest_offset < 0 or window <= 0:
-            raise RacerError("invalid destination window")
-        if length and length > window:
-            raise RacerError("destination is smaller than the range")
-
-        attempts: list = []
-        if hasattr(dest, "export_fd"):
-
-            def gpu(ok):
-                try:
-                    fd = dest.export_fd()
-                except NotImplementedError:
-                    raise _Skip() from None
-                try:
-                    return self._rpc(
-                        GPU,
-                        request,
-                        fd,
-                        dest_offset,
-                        window,
-                        dest.size,
-                        offset,
-                        length,
-                        if_match,
-                        on_page,
-                        ok,
-                        gpu_uuid=_dest_uuid(dest),
-                    )
-                finally:
-                    os.close(fd)
-
-            attempts.append((GPU, gpu))
-        attempts.append((HOST, lambda ok: self._gpu_via_host(request, dest, dest_offset, window, offset, length, if_match, on_page, ok)))
-        attempts.append((STREAM, lambda ok: self._gpu_via_stream(request, dest, dest_offset, window, offset, length, if_match, on_page, ok)))
-
-        return self._run_modes(attempts)
-
-    def _gpu_via_host(self, request, dest, dest_offset, window, offset, length, if_match, on_page, ok) -> ReadResult:
-        staging = self._take_staging(_dest_device(dest))
-        try:
-            chunk = staging.size
-            if length:
-                total = length
-            else:
-                # Resolve the size once so every chunk reads the same version.
-                meta = self.stat(request, if_match=if_match)
-                if offset > meta.size:
-                    raise UnsatisfiableRange(416)
-                total = meta.size - offset
-                if_match = meta.etag
-                ok()
-                if total > window:
-                    raise RacerError("destination is smaller than the range")
-                if total == 0:
-                    return self._rpc(HOST, request, staging.fileno(), 0, chunk, None, offset, None, if_match, None, ok)
-            first_result = None
-            pos = 0
-            pages = 0
-            while pos < total:
-                n = min(chunk, total - pos)
-                base = offset + pos
-
-                def frame(o: int, size: int, base=base) -> None:
-                    dest.copy_from_host(dest_offset + (o - offset), staging.view[o - base : o - base + size])
-                    if on_page:
-                        on_page(o, size)
-
-                r = self._rpc(HOST, request, staging.fileno(), 0, n, None, base, n, if_match, frame, ok)
-                if first_result is None:
-                    first_result = r
-                    if_match = r.metadata.etag
-                pages += r.pages
-                pos += n
-            assert first_result is not None
-            return ReadResult(first_result.metadata, offset, offset + total, HOST, pages)
-        finally:
-            self._give_staging(staging)
-
-    def _gpu_via_stream(self, request, dest, dest_offset, window, offset, length, if_match, on_page, ok) -> ReadResult:
-        staging = self._take_staging(_dest_device(dest))
-        try:
-
-            def write(o: int, piece: memoryview) -> None:
-                dest.copy_from_host(dest_offset + (o - offset), piece)
-
-            return self._stream(request, offset, length, if_match, staging.view, write, on_page, window, ok)
-        finally:
-            self._give_staging(staging)
-
-
-class _Skip(Exception):
-    """The destination cannot use this mode. Nothing is remembered."""

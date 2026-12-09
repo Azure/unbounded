@@ -160,10 +160,8 @@ func v027SettingValue(name string) string {
 	switch name {
 	case "RACER_MAX_THREADS":
 		return "8"
-	case "RACER_ENABLE_RDMA", "RACER_ENABLE_GPU", "RACER_CONTROL_SEATS":
+	case "RACER_ENABLE_RDMA", "RACER_CONTROL_SEATS":
 		return "auto"
-	case "RACER_NVIDIA":
-		return "env"
 	default:
 		return "1"
 	}

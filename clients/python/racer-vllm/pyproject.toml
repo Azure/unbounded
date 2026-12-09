@@ -4,14 +4,14 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "racer-vllm"
-version = "0.2.0"
+version = "0.3.0"
 description = "vLLM model loader that reads weights from a Racer cache"
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 requires-python = ">=3.10"
 authors = [{ name = "Microsoft Corporation" }]
-keywords = ["racer", "unbounded", "kubernetes", "cache", "gpu"]
+keywords = ["racer", "unbounded", "kubernetes", "cache"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",
@@ -23,7 +23,7 @@ classifiers = [
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
 ]
-dependencies = ["racer-client>=0.2.0,<0.3"]
+dependencies = ["racer-client>=0.3,<0.4"]
 
 [project.urls]
 Homepage = "https://github.com/Azure/unbounded"
@@ -46,6 +46,3 @@ package-dir = {"" = "src"}
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-markers = [
-    "gpu: needs real torch, and torch with CUDA and a GPU for tensor_device cuda (see the gpu fixtures in ../racer/tests/conftest.py)",
-]

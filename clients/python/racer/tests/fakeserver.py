@@ -37,23 +37,19 @@ class Seen:
 
 
 class FakeRacer:
-    """Serves HEAD, stream Get, host-read, gpu-read, and prefetch on a Unix socket.
+    """Serves HEAD, stream Get, host-read, and prefetch on a Unix socket.
 
     Prefetch tickets live in self.prefetches (see fakeprefetch.FakePrefetches).
 
-    old=True mimics a dataplane that does not implement host-read/gpu-read: the
-    new paths get 501. gpu_status is the answer to gpu-read
-    (501 by default, the "no usable GPU" case). gpu_write, when set, is
-    called as gpu_write(fd, dest_offset, bytes, allocation_size) to emulate
-    the GPU write.
+    old=True mimics a dataplane that does not implement host-read: the path
+    gets 501. Any other read mode is rejected with 400, as the dataplane does
+    for an unknown object key suffix.
     """
 
     def __init__(self, path: str) -> None:
         self.path = path
         self.objects: dict[str, Obj] = {}
         self.old = False
-        self.gpu_status = 501
-        self.gpu_write = None
         self.host_status: int | None = None
         self.truncate = False
         self.seen: list[Seen] = []
@@ -169,7 +165,10 @@ class FakeRacer:
             return
         tail = target[len(wire.OBJECT_PREFIX) :]
         key, _, mode = tail.partition("/")
-        if mode and (self.old or mode not in ("host-read", "gpu-read")):
+        if mode and mode != "host-read":
+            self._error(conn, 400)
+            return
+        if mode and self.old:
             self._error(conn, 501)
             return
         # Order follows the dataplane: RequestParser::parse
@@ -185,11 +184,10 @@ class FakeRacer:
             try:
                 off = wire.decimal(headers.get("racer-destination-offset"))
                 length = wire.decimal(headers.get("racer-destination-length"))
-                alloc = wire.decimal(headers.get("racer-allocation-size")) if mode == "gpu-read" else None
             except racer.RacerError:
                 self._error(conn, 400)
                 return
-            if length == 0 or off + length > wire.MAX_WIRE_INTEGER or (alloc is not None and off + length > alloc):
+            if length == 0 or off + length > wire.MAX_WIRE_INTEGER:
                 self._error(conn, 400)
                 return
         if fds and not mode:
@@ -197,9 +195,6 @@ class FakeRacer:
             return
         if mode and len(fds) != 1:
             self._error(conn, 400)
-            return
-        if mode == "gpu-read" and self.gpu_status != 200:
-            self._error(conn, self.gpu_status)
             return
         if mode == "host-read" and self.host_status:
             self._error(conn, self.host_status)
@@ -265,16 +260,13 @@ class FakeRacer:
                 200,
                 sel
                 + [
-                    ("Racer-Delivery", "host" if mode == "host-read" else "gpu"),
+                    ("Racer-Delivery", "host"),
                     ("Content-Length", str(wire.FRAME_SIZE * (pages + 1))),
                 ],
             )
             for f in self._page_frames(first, end):
                 chunk = obj.data[f.offset : f.offset + f.length]
-                if mode == "host-read":
-                    os.pwrite(fds[0], chunk, off + f.offset - first)
-                else:
-                    self.gpu_write(fds[0], off + f.offset - first, chunk, alloc)
+                os.pwrite(fds[0], chunk, off + f.offset - first)
                 conn.sendall(wire.encode_frame(f.kind, f.number, f.offset, f.length))
             if self.truncate:
                 return

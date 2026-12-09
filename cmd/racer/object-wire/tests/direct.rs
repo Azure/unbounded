@@ -1,4 +1,4 @@
-//! Direct-read (`host-read`, `gpu-read`) request parsing and response heads.
+//! Direct-read (`host-read`) request parsing and response heads.
 
 use racer_object_wire::CacheId;
 use racer_object_wire::http::{Header, MessageHead, StartLine};
@@ -75,167 +75,50 @@ fn host_read_parses_range_pin_and_destination() {
 }
 
 #[test]
-fn gpu_read_requires_allocation_that_holds_the_window() {
-    let parsed = parse(&direct(
+fn gpu_read_path_is_rejected_as_a_bad_request() {
+    let head = direct(
         "POST",
         "gpu-read",
         &[DEST[0], DEST[1], ("Racer-Allocation-Size", "4196")],
-    ))
-    .unwrap();
-    assert_eq!(
-        parsed,
-        ReadKind::GpuRead {
-            pin: None,
-            range: None,
-            destination: Destination {
-                offset: 4096,
-                length: 100
-            },
-            allocation_size: 4196,
-            gpu_uuid: None,
-        }
     );
-    assert_eq!(parsed.direct(), Some(DirectDelivery::Gpu));
-    for extra in [
-        &[DEST[0], DEST[1]][..],
-        &[DEST[0], DEST[1], ("Racer-Allocation-Size", "4195")],
-        &[DEST[0], DEST[1], ("Racer-Allocation-Size", "-1")],
-        &[
-            DEST[0],
-            DEST[1],
-            ("Racer-Allocation-Size", "9999"),
-            ("Racer-Allocation-Size", "9999"),
-        ],
-    ] {
-        assert_eq!(
-            parse(&direct("POST", "gpu-read", extra)),
-            Err(Error::InvalidRequest),
-            "{extra:?}"
-        );
-    }
-}
-
-#[test]
-fn gpu_read_parses_an_optional_gpu_uuid() {
-    let mut expected = [0u8; 16];
-    expected[0] = 0x01;
-    expected[15] = 0xef;
-    for value in [
-        "GPU-01000000-0000-0000-0000-0000000000ef",
-        "gpu-01000000-0000-0000-0000-0000000000EF",
-        "01000000-0000-0000-0000-0000000000ef",
-        " GPU-01000000-0000-0000-0000-0000000000ef ",
-    ] {
-        let parsed = parse(&direct(
-            "POST",
-            "gpu-read",
-            &[
-                DEST[0],
-                DEST[1],
-                ("Racer-Allocation-Size", "4196"),
-                ("Racer-Gpu-Uuid", value),
-            ],
-        ))
-        .unwrap();
-        let ReadKind::GpuRead { gpu_uuid, .. } = parsed else {
-            panic!("{parsed:?}");
-        };
-        assert_eq!(gpu_uuid, Some(expected), "{value}");
-    }
-    for value in [
-        "",
-        "GPU-",
-        "GPU-01000000-0000-0000-0000-0000000000e",
-        "GPU-01000000-0000-0000-0000-0000000000eff",
-        "GPU-0100000000-00-0000-0000-0000000000ef",
-        "GPU-01000000-0000-0000-0000-0000000000eg",
-        "MIG-01000000-0000-0000-0000-0000000000ef",
-    ] {
-        assert_eq!(
-            parse(&direct(
-                "POST",
-                "gpu-read",
-                &[
-                    DEST[0],
-                    DEST[1],
-                    ("Racer-Allocation-Size", "4196"),
-                    ("Racer-Gpu-Uuid", value),
-                ],
-            )),
-            Err(Error::InvalidRequest),
-            "{value:?}"
-        );
-    }
-    let uuid = ("Racer-Gpu-Uuid", "GPU-01000000-0000-0000-0000-0000000000ef");
-    assert_eq!(
-        parse(&direct(
-            "POST",
-            "gpu-read",
-            &[
-                DEST[0],
-                DEST[1],
-                ("Racer-Allocation-Size", "4196"),
-                uuid,
-                uuid
-            ],
-        )),
-        Err(Error::InvalidRequest)
-    );
-    // Ignored on host-read, like the allocation size.
-    assert!(matches!(
-        parse(&direct(
-            "POST",
-            "host-read",
-            &[DEST[0], DEST[1], ("Racer-Gpu-Uuid", "x")]
-        )),
-        Ok(ReadKind::HostRead { .. })
-    ));
+    assert_eq!(parse(&head), Err(Error::InvalidRequest));
 }
 
 #[test]
 fn destination_fields_are_required_canonical_unique_and_bounded() {
     let max = i64::MAX.to_string();
-    for suffix in ["host-read", "gpu-read"] {
-        let size = ("Racer-Allocation-Size", max.as_str());
-        for extra in [
-            &[size][..],
-            &[size, DEST[0]],
-            &[size, DEST[1]],
-            &[size, DEST[0], ("Racer-Destination-Length", "0")],
-            &[size, DEST[0], ("Racer-Destination-Length", "01")],
-            &[size, DEST[1], ("Racer-Destination-Offset", " 1")],
-            &[
-                size,
-                DEST[1],
-                ("Racer-Destination-Offset", "9223372036854775808"),
-            ],
-            &[size, DEST[0], DEST[1], DEST[1]],
-            &[size, DEST[0], DEST[0], DEST[1]],
-            // offset + length must stay inside a wire integer.
-            &[
-                size,
-                ("Racer-Destination-Offset", max.as_str()),
-                ("Racer-Destination-Length", "1"),
-            ],
-        ] {
-            assert_eq!(
-                parse(&direct("POST", suffix, extra)),
-                Err(Error::InvalidRequest),
-                "{suffix} {extra:?}"
-            );
-        }
-        let ok = parse(&direct(
-            "POST",
-            suffix,
-            &[
-                size,
-                ("Racer-Destination-Offset", "0"),
-                ("Racer-Destination-Length", max.as_str()),
-            ],
-        ))
-        .unwrap();
-        assert_eq!(ok.destination().unwrap().end(), i64::MAX as u64);
+    for extra in [
+        &[][..],
+        &[DEST[0]],
+        &[DEST[1]],
+        &[DEST[0], ("Racer-Destination-Length", "0")],
+        &[DEST[0], ("Racer-Destination-Length", "01")],
+        &[DEST[1], ("Racer-Destination-Offset", " 1")],
+        &[DEST[1], ("Racer-Destination-Offset", "9223372036854775808")],
+        &[DEST[0], DEST[1], DEST[1]],
+        &[DEST[0], DEST[0], DEST[1]],
+        // offset + length must stay inside a wire integer.
+        &[
+            ("Racer-Destination-Offset", max.as_str()),
+            ("Racer-Destination-Length", "1"),
+        ],
+    ] {
+        assert_eq!(
+            parse(&direct("POST", "host-read", extra)),
+            Err(Error::InvalidRequest),
+            "{extra:?}"
+        );
     }
+    let ok = parse(&direct(
+        "POST",
+        "host-read",
+        &[
+            ("Racer-Destination-Offset", "0"),
+            ("Racer-Destination-Length", max.as_str()),
+        ],
+    ))
+    .unwrap();
+    assert_eq!(ok.destination().unwrap().end(), i64::MAX as u64);
 }
 
 #[test]
@@ -306,7 +189,7 @@ fn direct_head_counts_only_frames_and_names_delivery() {
         (Some((0, length)), DirectDelivery::Host, 3),
         (
             Some((PAGE_BYTES - 1, PAGE_BYTES + 1)),
-            DirectDelivery::Gpu,
+            DirectDelivery::Host,
             2,
         ),
         (Some((3, 4)), DirectDelivery::Host, 1),

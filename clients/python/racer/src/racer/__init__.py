@@ -3,7 +3,6 @@
 """Python client for Racer, the Unbounded node-local object cache."""
 
 from .client import (
-    GPU,
     HOST,
     STREAM,
     DEFAULT_MODE_RETRY_SECONDS,
@@ -37,7 +36,6 @@ from .keys import Request, canonical_json, object_key, object_request
 
 __all__ = [
     "DEFAULT_MODE_RETRY_SECONDS",
-    "GPU",
     "HOST",
     "PAGE_SIZE",
     "STREAM",

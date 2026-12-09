@@ -1,9 +1,9 @@
 # Copyright (c) Microsoft Corporation.
 # SPDX-License-Identifier: Apache-2.0
+import importlib
 import os
 
 import pytest
-from conftest import FakeGpu
 from fakeserver import Obj
 
 import racer
@@ -20,8 +20,14 @@ def add(server, data=DATA, etag='"v1"', name="obj"):
 
 
 def client(server, **kw):
-    kw.setdefault("staging_bytes", 3 * 4096)
     return racer.Client(socket_path=server.path, **kw)
+
+
+def test_gpu_api_is_removed():
+    assert not hasattr(racer, "cuda") and not hasattr(racer, "tensors")
+    assert not hasattr(racer.Client, "read_into_gpu")
+    with pytest.raises(ImportError):
+        importlib.import_module("racer.cuda")
 
 
 def test_socket_path(monkeypatch):
@@ -200,115 +206,6 @@ def test_destination_too_small(server):
         client(server).read_into_host(req, out)
 
 
-def test_gpu_read_success(server, gpu_writer):
-    req = add(server)
-    server.gpu_status = 200
-    server.gpu_write = gpu_writer
-    g = FakeGpu(len(DATA) + 100)
-    try:
-        r = client(server).read_into_gpu(req, g, 100)
-        assert r.delivery == racer.GPU
-        assert g.read(100, len(DATA)) == DATA
-        seen = server.seen[-1]
-        assert seen.target.endswith("/gpu-read") and seen.fds == 1
-        assert seen.headers["racer-allocation-size"] == str(g.size)
-        assert seen.headers["racer-destination-length"] == str(len(DATA))
-        assert g.copies == 0
-    finally:
-        g.close()
-
-
-UUID = "GPU-00112233-4455-6677-8899-aabbccddeeff"
-
-
-def _boom():
-    raise RuntimeError("no uuid")
-
-
-@pytest.mark.parametrize(
-    "uuid, sent",
-    [
-        (None, None),  # older destinations: no header, the dataplane tries each GPU
-        (UUID, UUID),
-        (UUID[4:], UUID),  # torch prints the UUID without the GPU- prefix
-        ("MIG-00112233-4455-6677-8899-aabbccddeeff", None),
-        ("junk", None),
-        (_boom, None),  # a failed lookup never fails the read
-    ],
-)
-def test_gpu_read_sends_gpu_uuid(server, gpu_writer, uuid, sent):
-    req = add(server)
-    server.gpu_status = 200
-    server.gpu_write = gpu_writer
-    g = FakeGpu(len(DATA), uuid=uuid)
-    try:
-        r = client(server).read_into_gpu(req, g)
-        assert r.delivery == racer.GPU
-        assert server.seen[-1].headers.get("racer-gpu-uuid") == sent
-    finally:
-        g.close()
-
-
-def test_gpu_read_unknown_uuid_falls_back_to_host(server):
-    # The dataplane answers 501 for a GPU it cannot use.
-    req = add(server)
-    server.gpu_status = 501
-    g = FakeGpu(len(DATA), uuid=UUID)
-    try:
-        c = client(server)
-        r = c.read_into_gpu(req, g)
-        assert r.delivery == racer.HOST
-        assert g.read(0, len(DATA)) == DATA
-        assert c.mode_state(racer.GPU) == "unsupported"
-    finally:
-        g.close()
-
-
-def test_gpu_falls_back_to_host_chunks(server):
-    req = add(server)
-    g = FakeGpu(len(DATA))
-    pages = []
-    try:
-        c = client(server)
-        r = c.read_into_gpu(req, g, on_page=lambda o, n: pages.append((o, n)))
-        assert r.delivery == racer.HOST and (r.first, r.end, r.pages) == (0, len(DATA), 4)
-        assert g.read(0, len(DATA)) == DATA
-        assert c.mode_state(racer.GPU) == "unsupported"
-        assert pages == [(0, 4096), (4096, 4096), (8192, 4096), (12288, 512)]
-        reads = [s for s in server.seen if s.target.endswith("/host-read")]
-        # Staging holds 3 pages, so the object takes two host-reads.
-        assert len(reads) == 2 and reads[1].headers["if-match"] == '"v1"'
-    finally:
-        g.close()
-
-
-def test_gpu_falls_back_to_stream_on_old_dataplane(server):
-    req = add(server)
-    server.old = True
-    g = FakeGpu(len(DATA))
-    try:
-        c = client(server)
-        r = c.read_into_gpu(req, g, offset=10, length=9000)
-        assert r.delivery == racer.STREAM
-        assert g.read(0, 9000) == DATA[10:9010]
-        assert c.mode_state(racer.GPU) == "unsupported"
-        assert c.mode_state(racer.HOST) == "unsupported"
-    finally:
-        g.close()
-
-
-def test_gpu_not_exportable_skips_without_memory(server):
-    req = add(server)
-    g = FakeGpu(len(DATA), exportable=False)
-    try:
-        c = client(server)
-        r = c.read_into_gpu(req, g)
-        assert r.delivery == racer.HOST
-        assert c.mode_state(racer.GPU) is None
-    finally:
-        g.close()
-
-
 def test_modes_remembered_per_client(server):
     req = add(server)
     server.old = True
@@ -339,12 +236,6 @@ def test_send_fd_with_head(server):
     c.host_read(req, fd, 0, len(DATA))
     os.fstat(fd)
     os.close(fd)
-
-
-def test_gpu_read_window_check(server):
-    req = add(server)
-    with pytest.raises(racer.RacerError):
-        client(server).gpu_read(req, 0, 100, 50, 60)
 
 
 def test_frame_sequence_rules(small_pages):
@@ -433,26 +324,24 @@ def test_negative_retry_rejected(server):
 
 def test_fallback_warns_once_per_transition(server, caplog):
     req = add(server)
-    g = FakeGpu(len(DATA))
+    server.old = True
     clock = FakeClock()
-    try:
-        c = client(server, mode_retry_seconds=10, clock=clock)
+    c = client(server, mode_retry_seconds=10, clock=clock)
+    with racer.HostBuffer(len(DATA)) as buf:
         with caplog.at_level("WARNING", logger="racer.client"):
             for _ in range(3):
-                assert c.read_into_gpu(req, g).delivery == racer.HOST
+                assert c.read_into_host(req, buf).delivery == racer.STREAM
         warns = [r for r in caplog.records if r.levelname == "WARNING"]
         assert len(warns) == 1
         msg = warns[0].getMessage()
-        assert "gpu-read" in msg and "status 501" in msg and "host mode" in msg
+        assert "host-read" in msg and "status 501" in msg and "stream mode" in msg
         # After expiry the mode is retried; a second refusal warns again.
         clock.now += 10
         caplog.clear()
         with caplog.at_level("WARNING", logger="racer.client"):
-            c.read_into_gpu(req, g)
-            c.read_into_gpu(req, g)
+            c.read_into_host(req, buf)
+            c.read_into_host(req, buf)
         assert len([r for r in caplog.records if r.levelname == "WARNING"]) == 1
-    finally:
-        g.close()
 
 
 def test_host_to_stream_fallback_warns_with_reason(server, caplog):

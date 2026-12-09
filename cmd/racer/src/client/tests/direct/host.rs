@@ -329,7 +329,7 @@ fn tampered_ciphertext_fails_without_a_page_frame_or_plaintext() {
 fn without_crypto_sealed_memfd_keeps_positioned_writes() {
     let env = racer_io::Env::host();
     let data = body(5000);
-    let fixture = direct_fixture(&env, data.clone(), None);
+    let fixture = direct_fixture(&env, data.clone());
     worker(&fixture).retain(true);
     let mut memfd = sealed_memfd(5000, 0, libc::F_SEAL_SHRINK);
     let (head, frames) = host_read(&fixture, &memfd, None, 0, 5000);

@@ -1149,9 +1149,7 @@ impl Fixture {
     /// per pass, so connections that become ready together submit their I/O
     /// one at a time and the reactor reaps it before the next connection runs.
     ///
-    /// The deadline only catches hangs. Simulated GPU copies run the
-    /// bit-serial host GCM emulation on the GPU executor thread, roughly
-    /// 0.4-0.7s per page on one CPU, so a multi-page exchange on a shared CI
+    /// The deadline only catches hangs. A multi-page exchange on a shared CI
     /// runner can legitimately take several seconds.
     fn receive_budgeted(&self, socket: &mut UnixStream, eof: bool, budget: usize) -> Vec<u8> {
         let deadline = Instant::now() + Duration::from_secs(60);

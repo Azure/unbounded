@@ -91,7 +91,7 @@ func TestApplyRacerEnvironmentParity(t *testing.T) {
 	}{
 		{name: "resources and security", container: map[string]any{"resources": map[string]any{"limits": map[string]any{"memory": "512Mi"}}, "securityContext": map[string]any{"runAsNonRoot": true}}},
 		{name: "identical environment", container: map[string]any{"env": env, "envFrom": envFrom}},
-		{name: "added env", container: map[string]any{"env": []any{map[string]any{"name": "RACER_ENABLE_GPU", "value": "false"}}}},
+		{name: "added env", container: map[string]any{"env": []any{map[string]any{"name": "RACER_DISK_PERCENT", "value": "80"}}}},
 		{name: "unknown env", container: map[string]any{"env": []any{map[string]any{"name": "RACER_EXTRA", "value": "1"}}}, wantError: "RACER_EXTRA"},
 		{name: "explicit env", container: map[string]any{"env": []any{map[string]any{"name": "RACER_CONTROL_SEATS", "value": "16"}}}, wantError: "env"},
 		{name: "env field source", container: map[string]any{"env": []any{map[string]any{"name": "POD_NAMESPACE", "valueFrom": map[string]any{"fieldRef": map[string]any{"fieldPath": "metadata.name"}}}}}, wantError: "env"},
@@ -213,7 +213,7 @@ func TestApplyRacerManifestEnvironmentParity(t *testing.T) {
 		wantError bool
 	}{
 		{name: "valid resources", field: "resources", value: map[string]any{"limits": map[string]any{"memory": "512Mi"}}},
-		{name: "added env", field: "env", value: []any{map[string]any{"name": "RACER_ENABLE_GPU", "value": "false"}}, wantEnv: map[string]string{"RACER_ENABLE_GPU": "false"}},
+		{name: "added env", field: "env", value: []any{map[string]any{"name": "RACER_DISK_PERCENT", "value": "80"}}, wantEnv: map[string]string{"RACER_DISK_PERCENT": "80"}},
 		{name: "retired env", field: "env", value: []any{map[string]any{"name": "RACER_SHARES", "value": "4"}}, wantEnv: map[string]string{"RACER_SHARES": "4"}},
 		{name: "unknown env", field: "env", value: []any{map[string]any{"name": "RACER_EXTRA", "value": "1"}}, wantError: true},
 		{name: "explicit env override", field: "env", value: []any{map[string]any{"name": "RACER_CONTROL_SEATS", "value": "16"}}, wantError: true},

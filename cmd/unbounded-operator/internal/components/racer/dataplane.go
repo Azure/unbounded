@@ -124,9 +124,6 @@ func planDataplane(ctx context.Context, env *component.Env, plan *component.Plan
 	plan.Add(op)
 
 	cfg := workload.DefaultConfig(env.Namespace, env.Config.Image(dataplaneImageName))
-	// The NVIDIA mode changes the Pod shape, not only its environment, so it
-	// is read here rather than left to the ConfigMap import.
-	cfg.NVIDIA = workload.NVIDIAInjection(config.Data[workload.NVIDIAKey])
 
 	ds, err := workload.DaemonSet(cfg)
 	if err != nil {
@@ -284,9 +281,9 @@ func ValidateDataplaneOverride(original, candidate *unstructured.Unstructured) e
 			return fmt.Errorf("racer DaemonSet container dataplane env %s is set more than once; tune ConfigMap %s instead", envName, dataplaneConfigName)
 		}
 
-		// The operator reads these from the ConfigMap, so env must not
+		// The operator reads this from the ConfigMap, so env must not
 		// disagree with it.
-		if envName == workload.ControlSeatsKey || envName == workload.NVIDIAKey {
+		if envName == workload.ControlSeatsKey {
 			return fmt.Errorf("racer DaemonSet container dataplane env %s would shadow ConfigMap %s; tune it there instead", envName, dataplaneConfigName)
 		}
 
