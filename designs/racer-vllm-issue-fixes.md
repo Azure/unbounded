@@ -1,7 +1,8 @@
 > Historical note: this issue log describes the removed GPU decryption,
 > GPUDirect Storage, GPU staging, and GPU peer-sharing design. It is kept for
 > history. The GPU design in [racer-gpudirect.md](racer-gpudirect.md) is also
-> historical.
+> historical. The loader later removed its `tensor_device` and `use_vmm`
+> options, and the benchmark matrix no longer sweeps VMM.
 
 # Racer vLLM loader issue fixes
 
@@ -164,10 +165,12 @@ chosen by delivery mode, so a read is never counted in both.
 matrix of `concurrency`, `staging_bytes` and `use_vmm` (plus free-form extra
 config), waits for each rank's load summary, and writes one CSV row per run
 with load time, throughput, peak GPU and host memory and, when
-`RACER_METRICS_URL` is set, dataplane counter deltas. The racer-vllm guide
-documents how to run it and has a tuning table to fill from measured runs. The
-validation baseline was 475.24 GiB at TP=4 with `concurrency=2` and
-`use_vmm=false`: about 11.93 GiB/s aggregate and 3.01 to 3.48 GiB/s per rank.
+`RACER_METRICS_URL` is set, dataplane counter deltas. The current script sweeps
+only `concurrency` and `staging_bytes` and no longer records peak GPU memory.
+The racer-vllm guide documents how to run it and has a tuning table to fill
+from measured runs. The validation baseline was 475.24 GiB at TP=4 with
+`concurrency=2` and `use_vmm=false`: about 11.93 GiB/s aggregate and 3.01 to
+3.48 GiB/s per rank.
 
 ## Cluster follow-ups after the release
 

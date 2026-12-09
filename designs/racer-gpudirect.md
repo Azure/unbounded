@@ -1,10 +1,10 @@
 > Historical note: this design describes the removed `gpu-read` route and its
 > host-to-device staging. The route, its request headers, its metrics, and the
 > client `gpu-read` mode are gone, and the dataplane answers that path with
-> 400. What remains is the GPU helper: driver loading, device discovery,
-> contexts, and CUDA VMM import of exported client allocations for a future
-> GPU request route, with `RACER_ENABLE_GPU` and `RACER_NVIDIA` as settings.
-> Clients now use `host-read` and copy the bytes into GPU memory themselves.
+> 400. All GPU support was later removed from Racer: the GPU helper, its
+> metrics, the `cuda` build feature, and the `RACER_ENABLE_GPU` and
+> `RACER_NVIDIA` settings are gone. Clients read into host memory with
+> `host-read` and copy the bytes to the GPU themselves.
 
 # Racer GPU reads
 

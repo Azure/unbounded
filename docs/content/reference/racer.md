@@ -343,10 +343,10 @@ DaemonSet keeps its current configuration until the ConfigMap is fixed. Limits
 that depend on the node, such as CPU count or memory, are still checked only by
 the dataplane at startup. A `RACER_MAX_THREADS` below the managed floor is not
 invalid: the operator warns and the dataplane raises it to the floor at startup,
-so an old setting cannot stop the DaemonSet from rolling. The operator removes
-keys that earlier releases accepted from `racer-settings`; a dataplane that
-still sees a key the previous release accepted logs that it is ignoring it and
-starts.
+so an old setting cannot stop the DaemonSet from rolling. The operator leaves
+keys that earlier releases accepted in `racer-settings`. It warns about names
+the current dataplane retires, and the dataplane logs that it is ignoring them
+and starts.
 
 ### Environment variables
 
@@ -364,9 +364,7 @@ error that names the variable, the value, and the rule.
 | `RACER_MAX_THREADS` | Unset: no cap | 3..2^64-1 | Total I/O, crypto, job, Azure token, diagnostics, RDMA owner (when RDMA is enabled), and managed control threads. The one job thread encodes checkpoints, the Azure token thread refreshes node-wide credentials, and the diagnostics thread serves HTTP. The table minimum is the lowest cap an earlier release accepted, so an old value passes validation; managed deployments raise a lower cap to 7, or 6 when `RACER_ENABLE_RDMA` is `false`, and log a warning. Kernel io_uring workers are not counted. |
 | `RACER_DISK_PERCENT` | Unset: automatic | 1..95 % | Percentage of each slab directory's filesystem the cache may use, reduced so the filesystem stays at most 95% full. Unset sizes it automatically: a filesystem mounted at the slab directory itself may fill to 95%; on any other filesystem the cache takes at most 50% and keeps it at most 75% full, below the kubelet's default image garbage collection (85%) and eviction (90%) thresholds. A restart keeps the current slab size while it fits, unless the new size is at least 25% larger. |
 | `RACER_ENABLE_RDMA` | `auto` | `auto`, `true`, `false` | `auto` uses native RDMA when built in and ports exist at startup; `true` reserves RDMA resources even without ports; `false` turns it off. A device lost after startup stays disabled until the process restarts. |
-| `RACER_ENABLE_GPU` | `auto` | `auto`, `true`, `false` | `auto` keeps the GPU helper in standby until a request needs a GPU; `true` sets GPUs up at startup and fails without one; `false` turns them off. |
 | `RACER_CONTROL_SEATS` | `auto` | text | `auto` runs 2 seats up to 64 members, 3 up to 2,304, then `ceil(sqrt(members) / 16)` up to 16, and shrinks only once 25% more members would still need fewer; a decimal from 1 to 16 fixes the count. |
-| `RACER_NVIDIA` | Unset: `env` | `off`, `env`, `cdi` | How the operator asks the container runtime for NVIDIA driver libraries. Read by the operator from `racer-settings`; the dataplane ignores it. |
 | `RACER_LOG` | `info` | `off`, `error`, `warn`, `info`, `debug`, `trace` | Maximum level for diagnostic events on stderr. `debug` adds flight, candidate and admission forensics; `trace` also adds per-gate events. Operational logs are always written. |
 
 #### Set by the operator
@@ -964,8 +962,8 @@ the ref, so later reads select the same version.
 #### Prefetch settings
 
 Prefetch limits are fixed. The old `RACER_WARM_*` and `RACER_PREFETCH_*`
-settings are retired; the operator removes them from `racer-settings` on
-upgrade.
+settings are retired; the operator warns about them on upgrade, and the
+dataplane logs and ignores them.
 
 #### Prefetch metrics
 
@@ -1256,12 +1254,10 @@ revokes dataplane permissions and repairs the guards. It restores permissions
 only when a cache exists again.
 
 Earlier releases named these objects `racer-dataplane`, with ConfigMap
-`racer-dataplane-config`. On upgrade the operator seeds `racer-settings` from
-`racer-dataplane-config`, renaming `RACER_DATAPLANE_NVIDIA` to `RACER_NVIDIA`.
-Once the new DaemonSet is applied, it deletes the old objects it created: the
-DaemonSet, ServiceAccount, RBAC, and ConfigMap first, then the old admission
-policies. Old and new Pods may run side by side briefly. It leaves alone any
-old-named object it did not create.
+`racer-dataplane-config`. The operator does not migrate or delete those old
+objects; remove them yourself during an upgrade. The operator warns about
+retired names in `racer-settings`, including the old GPU and NVIDIA keys, and
+the dataplane logs and ignores them.
 
 Set `RACER_CONTROL_SEATS` in `racer-settings` to `auto` (the default) or
 an integer from 1 to 16. `auto` runs 2 seats for up to 64 members, 3 for up to
@@ -1479,26 +1475,6 @@ Persist scrape configuration on workload templates or supported overrides, not o
 |--------|------|---------|
 | `racer_failed_verdicts_dropped_total` | counter | Failed host-read verdicts lost because the owner worker was far behind. The owner keeps serving the rejected copy, so a nonzero value means corrupt copies may stay eligible. |
 
-### GPU helper metrics
-
-`/metrics` also reports GPU helper state. Labels have fixed values or come
-from the GPUs the helper found. The dataplane has no client route that uses
-the helper in this release, so `auto` mode leaves it on standby.
-
-| Metric | Type | Meaning |
-|--------|------|---------|
-| `racer_gpu_enabled` | gauge | 1 when the GPU helper is running and found a usable GPU, else 0. |
-| `racer_gpu_standby` | gauge | 1 while `auto` mode waits to start the helper, else 0. |
-
-The rest are reported only when `racer_gpu_enabled` is 1:
-
-| Metric | Type | Meaning |
-|--------|------|---------|
-| `racer_gpu_executor_queued{ordinal}` | gauge | Control messages queued for the GPU's executor. |
-| `racer_gpu_executor_queue_full_total` | counter | Control messages refused because the GPU's executor queue was full. |
-| `racer_gpu_open_requests` | gauge | Imported GPU allocations held now. |
-| `racer_gpu_leaked_resources` | gauge | GPU resources leaked on purpose after a failed release. |
-
 ## Upgrade and recovery
 
 Keep the operator, dataplane, SDK, and origin adapters on matching
@@ -1564,6 +1540,30 @@ pin the dataplane image to an earlier release with a workload override.
 Expect a cold cache after changing device layout,
 worker count, or storage geometry. Recovery does not scan payloads to rebuild
 the cache. Make sure origins can serve the resulting misses.
+
+### Upgrading from GPU support
+
+All GPU support is removed from Racer. The dataplane no longer loads a GPU
+helper, the operator no longer sets NVIDIA environment variables or the CDI
+annotation on the dataplane Pod, and the `cuda` image build argument is gone.
+`RACER_ENABLE_GPU`, `RACER_NVIDIA`, and the retired GPU tuning settings are
+logged and ignored, so a stale `racer-settings` does not stop a Pod from
+starting.
+
+The Python client and the vLLM plugin no longer offer a GPU destination. They
+read into host memory, and the vLLM plugin hands vLLM CPU tensors that vLLM
+copies to the device. Callers that read straight into GPU memory must read into
+host memory and copy to the GPU themselves.
+
+The `gpu-read` route and the `Racer-Delivery: gpu` response are gone. The
+dataplane does not parse that route, so a `POST /v1/objects/<key>/gpu-read`
+request gets 400, not a 501 stub. Deploy the updated Python client and vLLM
+images before the new dataplane: an earlier client sends `gpu-read` first and
+falls back to host-read only on 501, so against the new dataplane it fails
+instead of falling back. Clients that only support `gpu-read` keep failing
+until they are upgraded.
+
+See [Load vLLM models from Racer]({{< relref "guides/racer-vllm" >}}).
 
 ## Go SDK
 
@@ -1680,94 +1680,6 @@ This label works alone or with `object-sidecar`. When both name the same cache,
 the pod gets one shared volume. The webhook rejects the pod when the cache name
 is missing or invalid, when a listed container does not exist, or when a
 container already sets `RACER_SOCKET` or mounts that path.
-
-## GPU helper
-
-The dataplane can prepare a GPU helper, but this release has no client route
-that uses it. Clients read through host-read and copy the bytes into GPU
-memory themselves. The GPU helper remains for a future GPU request route.
-
-The helper needs:
-
-- A dataplane image built with the `cuda` feature. The released `racer` image
-  is, so no setup is needed. It runs on nodes without GPUs too. An image built
-  with `--build-arg RACER_NATIVE_CUDA=false` has no helper.
-- An NVIDIA node set up by the unbounded agent, which installs the NVIDIA
-  container runtime and a CDI spec.
-- `RACER_ENABLE_GPU` in `racer-settings`. `auto`, the default, does not touch
-  any GPU at startup. The helper starts when a request needs a GPU, but this
-  release has no route that sends one, so `auto` leaves it on standby:
-  `racer_gpu_standby` is 1 and no GPU is used. `true` sets up the
-  GPUs at startup and makes startup fail when there is no usable GPU. `false`
-  turns it off. After a failed start, `auto` does not try again until the pod
-  restarts.
-
-When it sets up the GPUs, the dataplane logs each GPU it finds: ordinal, UUID,
-PCI address, NUMA node, compute mode, and whether it can use it. It skips GPUs
-in `EXCLUSIVE_PROCESS` or `PROHIBITED` mode. One coordinator thread loads the
-driver, discovers GPUs, retains a context on each usable one, and imports
-client allocations. One executor thread per GPU adopts and releases imports.
-Each executor accepts 128 queued control messages by default.
-
-The dataplane does not request `nvidia.com/gpu`. It is privileged, so it
-already sees `/dev/nvidia*`. It only needs the host driver libraries.
-`RACER_NVIDIA` in `racer-settings` controls how it asks for them.
-The operator reads it and changes the DaemonSet:
-
-| `RACER_NVIDIA` | Behavior |
-|----------------|----------|
-| `env` (default) | Sets `NVIDIA_VISIBLE_DEVICES=all` and `NVIDIA_DRIVER_CAPABILITIES=compute,utility` on the dataplane container. The NVIDIA runtime injects the driver libraries. Other runtimes ignore these variables, so nodes without NVIDIA are not affected |
-| `cdi` | Everything `env` adds, plus the Pod annotation `cdi.k8s.io/racer: nvidia.com/gpu=all`. containerd fails to create the container on any node that cannot resolve this CDI device, so use it only when every dataplane node has an NVIDIA CDI spec |
-| `off` | Adds neither the variables nor the CDI annotation. Without driver libraries there is no GPU |
-
-On nodes set up by the unbounded agent, the NVIDIA runtime is the default
-containerd runtime and runs in CDI mode, so `env` is enough there. These env
-entries are operator wiring: workload overrides cannot change them.
-
-### Testing on GPUs
-
-Regular CI has no GPU. It compiles the GPU crate's native and simulation
-backends and runs the simulation tests. On a machine with an NVIDIA driver and
-Rust, run:
-
-```sh
-make racer-gpu-test
-```
-
-This runs the GPU crate's hardware tests: driver load, device discovery,
-import of an exported client allocation inside its window, and events, fences,
-and host callbacks. Without `RACER_GPU_TESTS` they skip; set
-`RACER_GPU_TESTS=require` to fail instead of skipping when no GPU is found.
-
-It then runs the Python tests marked `gpu` in a separate virtual environment
-(`tmp/racer-python-gpu-venv`) with torch from `RACER_TORCH_INDEX` (CUDA 12.8
-wheels by default): Racer GPU allocations, exports, pinned host buffers,
-`read_into_gpu` with host-read and stream delivery against a fake dataplane,
-and the vLLM loader reading safetensors into CUDA and CPU tensors. Without
-torch with CUDA these fail; pass `RACER_GPU_TORCH=1` to skip them instead. To
-also test `read_into_gpu` end to end from the Python client, set
-`RACER_GPU_E2E_SOCKET` to a running dataplane's client socket and
-`RACER_GPU_E2E_KEY` to the hex key of an object it can serve
-(`RACER_GPU_E2E_METADATA` and `RACER_GPU_E2E_AUTHORIZATION` are optional).
-Without the socket, that test is skipped; set `RACER_GPU_E2E=require` to make
-it a failure.
-
-The `racer gpu` workflow (`.github/workflows/racer-gpu.yaml`) runs this target
-nightly and on demand. It runs only when the repository variable
-`RACER_GPU_RUNNER` holds the GPU runner labels as a JSON array, for example
-`["self-hosted", "linux", "gpu"]`.
-
-### Upgrading from GPU reads
-
-The `gpu-read` route and the `Racer-Delivery: gpu` response are gone. The
-dataplane does not parse that route, so a `POST /v1/objects/<key>/gpu-read`
-request gets 400, not a 501 stub. Deploy the updated Python client and vLLM
-images before the new dataplane: an earlier client sends `gpu-read` first and
-falls back to host-read only on 501, so against the new dataplane it fails
-instead of falling back. Clients that only support `gpu-read` keep failing
-until they are upgraded.
-
-See [Load vLLM models from Racer]({{< relref "guides/racer-vllm" >}}).
 
 ## RDMA
 
