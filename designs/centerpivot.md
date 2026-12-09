@@ -567,8 +567,12 @@ whether the first version needs it.
    - The problem: if the node falls back to the old copy during the restart,
      the agent still reports the commit as a success, and tells Nebraska the
      update finished.
-   - Until then: the service accepts a commit only once `agent-info` shows the
-     new version, and holds the node otherwise (section 4.9).
+   - What we know: Trident 0.31.0, in the ACL builds tested from November 28,
+     detects the fallback: the agent reports the commit failed because the
+     host booted from the old copy's partition.
+   - Until every image has it: the service accepts a commit only once
+     `agent-info` shows the new version, and holds the node otherwise
+     (section 4.9).
    - The first version needs it: no.
 5. **Fix [microsoft/trident#957](https://github.com/microsoft/trident/issues/957).**
    - The problem: the agent writes no status for a request it can't parse,

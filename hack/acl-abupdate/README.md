@@ -218,10 +218,12 @@ Nebraska starts empty at each `run`.
 | `boot-failure` | The canary node's first boot of the new version fails, with `abupdate.py fail-next-boot`, and the firmware falls back to the old one. | The canary is held, which stops its app; it runs the old version; the other node gets no slot. |
 | `rebuild` | A new version of the nodes' MachineConfiguration differs in one label. The other node is assigned it, and its Node deleted, before centerpivot is on; the canary is assigned it, and its Node deleted, while it stages. Each repaves into a new nspawn machine. | While the other node's Machine has no Node, the canary gets no slot; the canary's update ends when its Node is rebuilt, its grant is ended, and its new Node never gets the old request; both nodes then update from their new machines, and `trident-acl-agent` reads each new machine's kubelet certificate. |
 
-With Trident 0.30.0, the fallback isn't detected (microsoft/trident#956):
-`trident-acl-agent` reports the commit a success. centerpivot then holds the
-node at the restart deadline, since `agent-info` still shows the old version,
-which `boot-failure` accepts too.
+Trident 0.30.0 didn't detect the fallback (microsoft/trident#956):
+`trident-acl-agent` reported the commit a success, and centerpivot held the
+node at the restart deadline, since `agent-info` still showed the old version.
+Trident 0.31.0, in the ACL builds from November 28, detects it: the agent
+reports that the host booted from the old copy's partition, and centerpivot
+holds the node at once. `boot-failure` accepts both.
 
 Cases that need many nodes, apps, or channel moves, such as rollout limits,
 floors, and several apps, are unit tests of centerpivot's controller.

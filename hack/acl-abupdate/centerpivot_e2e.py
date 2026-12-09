@@ -1479,7 +1479,7 @@ def boot_failure(ctx: Context) -> None:
     view = held["nodes"][ctx.a.name]
     # Trident 0.30.0 doesn't see the fallback on ACL, and the agent reports the commit a success
     # (microsoft/trident#956). agent-info then shows the old version at the restart deadline, which
-    # holds the app too (designs/centerpivot.md, section 4.9).
+    # holds the app too (designs/centerpivot.md, section 4.9). Trident 0.31.0 sees it.
     detected = "didn't boot" in view["reason"]
     ctx.expect(detected or f"agent-info showing {ctx.target}" in view["reason"],
                f"{ctx.a.name} is held because it didn't boot {ctx.target}", view["reason"])
