@@ -97,6 +97,12 @@ type State struct {
 	// node restarted into a version that may be bad. A hold without it holds
 	// only its node.
 	HeldApp string `json:"heldApp,omitempty"`
+	// LateReport is the node as Nebraska knows it at the version it was asked
+	// to finalize, kept while it's held after the finalize was requested. The
+	// agent may still finish the finalize and restart the node, and its report
+	// of the update's end carries an update check that can take the node's
+	// next grant. A commit status that says it did has that grant ended, once.
+	LateReport *Grant `json:"lateReport,omitempty"`
 	// Reason says why the node is held, or what its last check found.
 	Reason string `json:"reason,omitempty"`
 }
@@ -234,7 +240,8 @@ func (s State) idle(now time.Time, reason string) State {
 
 // held returns the state with only the node held, until a person clears it:
 // its update stopped before it restarted, so nothing says the version is bad.
-// A grant the update still holds is left to end.
+// A grant the update still holds is left to end. A node held after its
+// finalize was requested keeps what a late report of the update's end needs.
 func (s State) held(now time.Time, reason string, keepTaint bool) State {
 	s.Phase = PhaseHeld
 	s.Since = now
@@ -242,6 +249,11 @@ func (s State) held(now time.Time, reason string, keepTaint bool) State {
 	s.Reason = reason
 	s.KeepTaint = keepTaint
 	s.HeldApp = ""
+
+	if s.Request != nil && s.Request.Operation == contract.OperationFinalize {
+		s.LateReport = s.confirmation()
+	}
+
 	s.EndGrant, s.Grant, s.Confirm = s.grantToEnd(), nil, nil
 
 	return s

@@ -622,12 +622,15 @@ func (r *Reconciler) finalizing(_ context.Context, p *pass) (State, time.Duratio
 func (r *Reconciler) restarting(p *pass) (State, time.Duration, error) {
 	s := p.state
 
-	var missing []string
+	var (
+		missing []string
+		commit  *contract.Status
+	)
 
 	if p.node == nil {
 		missing = append(missing, "the Node")
 	} else {
-		commit := answer(p.node, Keys.CommitStatus, s.Request)
+		commit = answer(p.node, Keys.CommitStatus, s.Request)
 
 		// The agent reports the finalize a success before it restarts the
 		// node, and replaces that with a failure if the restart fails. The
@@ -643,9 +646,11 @@ func (r *Reconciler) restarting(p *pass) (State, time.Duration, error) {
 		case commit == nil || !commit.Code.Final():
 			missing = append(missing, "the commit status")
 		case commit.Code == contract.CodeTargetBootFailed:
-			return s.heldApp(p.now, fmt.Sprintf("the node didn't boot %s, and went back to its old version: %s", s.TargetVersion, commit.Message)), 0, nil
+			return committed(s.heldApp(p.now, fmt.Sprintf("the node didn't boot %s, and went back to its old version: %s",
+				s.TargetVersion, commit.Message))), 0, nil
 		case commit.Code != contract.CodeSuccess:
-			return s.heldApp(p.now, fmt.Sprintf("committing %s failed: %s: %s", s.TargetVersion, commit.Code, commit.Message)), 0, nil
+			return committed(s.heldApp(p.now, fmt.Sprintf("committing %s failed: %s: %s",
+				s.TargetVersion, commit.Code, commit.Message))), 0, nil
 		}
 
 		if info, err := agentInfoOf(p.node); err != nil || info.CurrentVersion != s.TargetVersion {
@@ -671,10 +676,25 @@ func (r *Reconciler) restarting(p *pass) (State, time.Duration, error) {
 	}
 
 	if p.now.Sub(s.Since) > p.settings.RestartDeadline {
-		return s.heldApp(p.now, "the node didn't come back in time, without "+strings.Join(missing, ", ")), 0, nil
+		held := s.heldApp(p.now, "the node didn't come back in time, without "+strings.Join(missing, ", "))
+		if commit != nil && commit.Code.Final() {
+			held = committed(held)
+		}
+
+		return held, 0, nil
 	}
 
 	return s, pollInterval, nil
+}
+
+// committed returns a node held once its commit status is final, without its
+// LateReport: no later commit status follows, and the agent reports the
+// update's end before its commit status, so the report that ends the update's
+// grant also ends any grant the agent's report took.
+func committed(held State) State {
+	held.LateReport = nil
+
+	return held
 }
 
 // recovering confirms how Nebraska recorded the update's end, and waits for
@@ -776,10 +796,12 @@ func (r *Reconciler) confirm(ctx context.Context, p *pass, s *State) error {
 // afterStop keeps the slot of an Idle or Held node whose update stopped after
 // its drain began, until the workloads the drain moved have recovered and the
 // settle time has passed, as after an update that finished. If they don't
-// recover in time, it gives the slot back anyway: the update didn't finish,
-// so nothing says its version is to blame.
+// recover in time, the update didn't finish, so nothing says its version is
+// to blame, and a node that doesn't keep its taint gives the slot back anyway.
 func (r *Reconciler) afterStop(ctx context.Context, p *pass) (State, time.Duration, error) {
 	s := p.state
+	r.lateReport(p, &s)
+
 	if len(s.Workloads) == 0 {
 		return s, 0, nil
 	}
@@ -801,6 +823,31 @@ func (r *Reconciler) afterStop(ctx context.Context, p *pass) (State, time.Durati
 	s.RecoveredAt = time.Time{}
 
 	return s, 0, nil
+}
+
+// lateReport ends any grant the agent's report of the update's end took, when
+// a node held after its finalize was requested restarted into the new version
+// anyway: the report carries an update check that can take the node's next
+// grant, which nothing would finish. The failure report that ends it is an
+// event, which can't take another. It's dated now, so it has the Site's whole
+// update timeout to be acknowledged. The hold stays.
+func (r *Reconciler) lateReport(p *pass, s *State) {
+	if s.Phase != PhaseHeld || s.LateReport == nil {
+		return
+	}
+
+	commit := answer(p.node, Keys.CommitStatus, s.Request)
+	if commit == nil || commit.Code != contract.CodeSuccess {
+		return
+	}
+
+	late := *s.LateReport
+	late.At = p.now
+	s.EndGrant, s.LateReport = &late, nil
+
+	r.event(p, corev1.EventTypeNormal, "LateUpdateEnded", fmt.Sprintf(
+		"the node restarted into %s after it was held; any grant the agent's report of the update's end took is ended",
+		s.TargetVersion))
 }
 
 // settleOutcome is where waiting for moved workloads stands.

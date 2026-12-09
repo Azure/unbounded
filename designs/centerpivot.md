@@ -456,7 +456,10 @@ The service ends a grant when:
 6. its check after the restart finds that the agent's report of the update's
    end took the node's next grant (section 4.4), or isn't answered, or is
    refused before Nebraska looks at the node, until the node finishes
-   recovering, in case it took one.
+   recovering, in case it took one;
+7. a node held after its `finalize` was requested reports a commit later, in
+   case the agent's report of the update's end took the next grant
+   (section 4.9).
 
 A grant Nebraska never acknowledges ending, as on a server that's gone or was
 never Nebraska, is let go once it's older than the Site's `updateTimeout`:
@@ -525,6 +528,14 @@ unless the node may be set to start from the new copy, ends its grant, and
 records the reason in the Machine's `state`. After a drain, the node keeps its
 slot until the moved workloads recover, and, while it keeps its taint, until
 the hold is cleared (section 4.2).
+
+A node held after its `finalize` was requested, before its commit status was
+final, may still restart into the new version later: the agent resumes a
+finalize it began when it starts again. Its report of the update's end then
+carries an update check that can take the node's next grant (section 2.2).
+So the state keeps the node's identity at the new version, and once a commit
+status reports `Success`, the service ends that grant, once, with the
+failure event alone, which can't take another. The node stays held.
 
 1. **A hold after the node restarted into the new version stops its app.** No
    node of that app gets a slot, in any Site, since the version may be bad.
@@ -941,7 +952,10 @@ versions bootstrapped. `grant` is the update check that took the grant, which
 the event that ends it repeats. `confirm`, in the same form, is the check after
 the restart that confirms how Nebraska recorded the update's end (section
 4.4). `endGrant` is a grant still to end, and `endingSince` when the service
-began trying. `heldApp` is the app ID a hold stops.
+began trying. `heldApp` is the app ID a hold stops. `lateReport`, in the same
+form as `grant`, is the node at the new version while it's held after its
+`finalize` was requested, in case it restarts into that version later
+(section 4.9).
 
 ### Permissions
 

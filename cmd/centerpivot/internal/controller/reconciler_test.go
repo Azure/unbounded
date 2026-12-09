@@ -1327,6 +1327,56 @@ func TestKarpenterLeavesANodeAloneWhileItUpdates(t *testing.T) {
 	})
 }
 
+// TestALateRestartEndsTheGrantTheAgentsReportTook checks that a node held
+// after its finalize was requested, which restarts into the new version
+// anyway, has the grant its agent's report of the update's end may take ended,
+// once, with an event rather than a check, while it stays held.
+func TestALateRestartEndsTheGrantTheAgentsReportTook(t *testing.T) {
+	t.Parallel()
+
+	for name, tt := range map[string]struct {
+		phase Phase
+		hold  func(*harness)
+	}{
+		"held at the restart deadline": {
+			phase: PhaseRestarting, hold: func(h *harness) { h.wait(h.settings().RestartDeadline + time.Second) },
+		},
+		"held before the finalize was seen to finish": {
+			phase: PhaseFinalizing, hold: func(h *harness) { h.wait(h.settings().StatusDeadline) },
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			h := newHarness(t)
+			h.runTo(tt.phase)
+			finalize := h.request()
+
+			tt.hold(h)
+			require.Equal(t, PhaseHeld, h.reconcile().Phase)
+			require.Nil(t, h.reconcile().EndGrant, "the update's grant is ended")
+			require.Len(t, h.nebraska.failures, 1)
+
+			// The node restarts into the new version anyway, and the agent's
+			// report of the update's end may take a grant of the next.
+			h.wait(time.Hour)
+			h.agentRestartsAfter(finalize, newer, contract.CodeSuccess)
+
+			state := h.reconcile()
+			assert.Equal(t, PhaseHeld, state.Phase, "the hold stays until a person clears it")
+			require.NotNil(t, state.EndGrant)
+			assert.Equal(t, newer, state.EndGrant.Version, "as the node at the version it runs")
+			assert.True(t, state.EndGrant.At.Equal(h.clock.Now()), "with the Site's whole update timeout to be acknowledged")
+
+			assert.Nil(t, h.reconcile().EndGrant)
+			h.reconcile()
+			require.Len(t, h.nebraska.failures, 2, "once")
+			assert.Equal(t, newer, h.nebraska.failures[1].Version)
+			assert.Len(t, h.nebraska.checks, 1, "no update check, which could take another grant")
+		})
+	}
+}
+
 // TestACheckWhoseResultIsLostIsRepeated checks that a check sent in a pass
 // whose result wasn't written is sent again unchanged, as a repeat Nebraska
 // answers with the same grant, and keeps the time recorded before the first.
