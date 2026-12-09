@@ -319,3 +319,37 @@ def test_staging_lifetime(server, uri, plan_pages, clone):
     gc.collect()
     assert memfds() == base_fds
     assert mappings() == base_maps
+
+
+@pytest.mark.parametrize("clone", [True, False])
+def test_dedicated_staging_closes_descriptor_before_yield(server, uri, plan_pages, clone):
+    want = put_checkpoint(server, uri)
+    base_fds, base_maps = memfds(), mappings()
+    with racer.Client(socket_path=server.path) as c:
+        chunks = plan(c, uri)
+        dedicated = {t.name for chunk in chunks if chunk.dedicated for t in chunk.tensors}
+        assert dedicated
+        # One chunk at a time, so the only memfd that may be open while the
+        # generator is suspended is the single reusable staging buffer.
+        reusable = 1
+        weights = rv.iter_weights(c, uri, chunks, STAGING, reusable, clone)
+        seen = set()
+        for name, t in weights:
+            assert memfds() - base_fds == reusable, name
+            if name in dedicated:
+                # The generator is suspended at its yield and still references
+                # the dedicated HostBuffer, so the read has completed and its
+                # descriptor must already be closed. Only the mapping remains,
+                # which keeps the tensor's bytes readable.
+                buf = weights.gi_frame.f_locals["buf"]
+                assert buf.size > STAGING, name
+                with pytest.raises(racer.RacerError, match="closed"):
+                    buf.fileno()
+                assert mappings() - base_maps == reusable + 1, name
+                assert raw(t) == raw(want[name]), name
+            seen.add(name)
+    assert seen == set(want)
+    del buf, t
+    gc.collect()
+    assert memfds() == base_fds
+    assert mappings() == base_maps
