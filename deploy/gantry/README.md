@@ -419,7 +419,7 @@ reader and snapshotter.
 | Artifact contract | OverlayBD v0.1.0 annotations and sealed LSMT layers | ACR |
 | Kernel backend | `nbd`, ext4, and EROFS when selected by the image | Node image |
 | Snapshotter selection | CRI selects `gantry-overlaybd`; AKS's native `overlaybd` registration remains intact | Gantry |
-| containerd | Reads `/etc/containerd/certs.d`; Unbounded-managed nodes pin 2.1.8 | Unbounded / AKS |
+| containerd | Reads `/etc/containerd/certs.d`; Unbounded-managed nodes default to 2.3.7 | Unbounded / AKS |
 | Host config written | import for `/etc/containerd/conf.d/*.toml`, `proxy_plugins.gantry-overlaybd`, and the CRI snapshotter selection | Gantry |
 
 Every other containerd setting is preserved, and rollback restores the original
