@@ -1,6 +1,7 @@
 > Historical note: this issue log describes the removed GPU decryption,
 > GPUDirect Storage, GPU staging, and GPU peer-sharing design. It is kept for
-> history. The current GPU design is [racer-gpudirect.md](racer-gpudirect.md).
+> history. The GPU design in [racer-gpudirect.md](racer-gpudirect.md) is also
+> historical.
 
 # Racer vLLM loader issue fixes
 

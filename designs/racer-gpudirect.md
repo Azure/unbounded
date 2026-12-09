@@ -1,3 +1,11 @@
+> Historical note: this design describes the removed `gpu-read` route and its
+> host-to-device staging. The route, its request headers, its metrics, and the
+> client `gpu-read` mode are gone, and the dataplane answers that path with
+> 400. What remains is the GPU helper: driver loading, device discovery,
+> contexts, and CUDA VMM import of exported client allocations for a future
+> GPU request route, with `RACER_ENABLE_GPU` and `RACER_NVIDIA` as settings.
+> Clients now use `host-read` and copy the bytes into GPU memory themselves.
+
 # Racer GPU reads
 
 Let a client on a node read a Racer object straight into its own GPU memory.
@@ -5,7 +13,7 @@ The dataplane verifies and decrypts every page on the CPU, then copies the
 plaintext into the client's exported GPU allocation. The GPU never sees
 ciphertext and there is no direct disk-to-GPU path.
 
-This document describes the current design. The code is authoritative.
+This document describes the removed design. The code is authoritative.
 
 ## Protocol
 
@@ -165,5 +173,3 @@ The following are gone and have no compatibility shims:
 - `RACER_GPU_STAGING_BYTES`, `RACER_GPU_LANDING_BYTES`,
   `RACER_GPU_PCI_P2PDMA`, and `RACER_GPU_PEER`.
 - The associated metrics, logs, docs, and CI steps.
-
-[crates]: ../cmd/racer/src/client/direct.rs

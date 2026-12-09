@@ -64,8 +64,9 @@ another fetch.
   effort and does not pin pages.
 - **Consistent versions.** Every page of a read comes from the same version.
   Readers never get a mix of old and new bytes while the source changes.
-- **Fast paths for GPU nodes.** Racer can move pages over RDMA within a Site
-  and write objects straight into NVIDIA GPU memory.
+- **Fast paths for GPU nodes.** Racer can move pages over RDMA within a Site.
+  Clients read through host-read and copy the bytes into NVIDIA GPU memory
+  themselves.
 
 ## When to Choose Racer
 
@@ -81,7 +82,7 @@ scale with the cluster instead of running a separate cache tier.
 | Rate-limited, throttled, or costly sources | Only page owners read from the source, and Racer does not silently send reads to the source when the cache fails. Source load stays bounded during both rollouts and failures. |
 | Data that must stay encrypted and verified | Pages are encrypted on node disks and on the wire, and a read only completes if every page passed checks. |
 | Container images, models, and datasets in one cluster | One cache layer serves all three. Priority decides how they share node capacity. |
-| Fast model loads on NVIDIA GPU nodes | The [vLLM integration]({{< relref "guides/racer-vllm" >}}) reads weights straight into GPU memory, and RDMA speeds node-to-node transfers. |
+| Fast model loads on NVIDIA GPU nodes | The [vLLM integration]({{< relref "guides/racer-vllm" >}}) reads weights through host-read and copies them into GPU memory, and RDMA speeds node-to-node transfers. |
 
 ### Racer Compared With a Dedicated Cache Tier
 

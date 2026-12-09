@@ -364,7 +364,7 @@ error that names the variable, the value, and the rule.
 | `RACER_MAX_THREADS` | Unset: no cap | 3..2^64-1 | Total I/O, crypto, job, Azure token, diagnostics, RDMA owner (when RDMA is enabled), and managed control threads. The one job thread encodes checkpoints, the Azure token thread refreshes node-wide credentials, and the diagnostics thread serves HTTP. The table minimum is the lowest cap an earlier release accepted, so an old value passes validation; managed deployments raise a lower cap to 7, or 6 when `RACER_ENABLE_RDMA` is `false`, and log a warning. Kernel io_uring workers are not counted. |
 | `RACER_DISK_PERCENT` | Unset: automatic | 1..95 % | Percentage of each slab directory's filesystem the cache may use, reduced so the filesystem stays at most 95% full. Unset sizes it automatically: a filesystem mounted at the slab directory itself may fill to 95%; on any other filesystem the cache takes at most 50% and keeps it at most 75% full, below the kubelet's default image garbage collection (85%) and eviction (90%) thresholds. A restart keeps the current slab size while it fits, unless the new size is at least 25% larger. |
 | `RACER_ENABLE_RDMA` | `auto` | `auto`, `true`, `false` | `auto` uses native RDMA when built in and ports exist at startup; `true` reserves RDMA resources even without ports; `false` turns it off. A device lost after startup stays disabled until the process restarts. |
-| `RACER_ENABLE_GPU` | `auto` | `auto`, `true`, `false` | `auto` turns GPU reads on at the first `gpu-read` if a usable GPU is found; `true` sets GPUs up at startup and fails without one; `false` turns them off. |
+| `RACER_ENABLE_GPU` | `auto` | `auto`, `true`, `false` | `auto` keeps the GPU helper in standby until a request needs a GPU; `true` sets GPUs up at startup and fails without one; `false` turns them off. |
 | `RACER_CONTROL_SEATS` | `auto` | text | `auto` runs 2 seats up to 64 members, 3 up to 2,304, then `ceil(sqrt(members) / 16)` up to 16, and shrinks only once 25% more members would still need fewer; a decimal from 1 to 16 fixes the count. |
 | `RACER_NVIDIA` | Unset: `env` | `off`, `env`, `cdi` | How the operator asks the container runtime for NVIDIA driver libraries. Read by the operator from `racer-settings`; the dataplane ignores it. |
 | `RACER_LOG` | `info` | `off`, `error`, `warn`, `info`, `debug`, `trace` | Maximum level for diagnostic events on stderr. `debug` adds flight, candidate and admission forensics; `trace` also adds per-gate events. Operational logs are always written. |
@@ -537,7 +537,7 @@ Racer-Read-Ahead: <pages>           optional, 1 to 64, default 2
   once the socket accepted all of it. The client sends nothing after the
   request head.
 - `POST` on this path is `405` with `Allow: GET, HEAD, POST`; `POST` is only
-  used for host reads and GPU reads.
+  used for host reads.
 
 Errors have an empty body (`Content-Length: 0`): `400` for a malformed request,
 `401` and `403` from the origin, `404`, `405`, `412` when the `If-Match` version
@@ -629,8 +629,8 @@ Racer-Destination-Length: <length>
   decrypted without the fused pass, by `reason`: `not_registered` (the page
   came from memory, disk, or HTTP rather than an RDMA receive buffer, which
   is expected for local hits), `retained` (another reader already copied the
-  page out of the receive buffer, for example a plaintext or GPU read of the
-  same page), `reservation` (ciphertext admission refused the copy, so the
+  page out of the receive buffer, for example a plaintext read of the same
+  page), `reservation` (ciphertext admission refused the copy, so the
   page is copied out before the decrypt instead), or `pool_low` (see below).
   Pages of a host read are delivered in order, so a page fetched ahead of
   the first undelivered page of its window waits there, and a fused page
@@ -708,34 +708,6 @@ Racer-Destination-Length: <length>
   `racer_host_read_first_page_nanoseconds_count` time the same start to the
   first page being ready, before the response head is sent. The difference
   is time spent delivering pages and sending frames.
-
-`POST /v1/objects/<key>/gpu-read` writes into GPU memory. It works like
-`host-read`, with these differences:
-
-- The descriptor comes from `cuMemExportToShareableHandle` with the POSIX file
-  descriptor handle type. `Racer-Allocation-Size` is required and must be the
-  size passed to `cuMemCreate`.
-- `Racer-Gpu-Uuid` is optional: the UUID of the GPU that holds the memory, as
-  `nvidia-smi` prints it (`GPU-xxxxxxxx-...`). Device numbers in the client's
-  container can differ from the dataplane's, so the dataplane uses the UUID to
-  find the GPU. Without it, the dataplane tries each GPU. The Python client
-  sends it.
-- The answer is 501 when GPU mode is off or the memory is on a GPU the
-  dataplane did not find, including an unknown `Racer-Gpu-Uuid`. It is 400 when the size does not match the memory or
-  the window does not fit in it.
-- A success has `Racer-Delivery: gpu`. A page frame means the GPU copy of that
-  page is complete.
-- When the read ends for any reason, the dataplane waits for its GPU work,
-  then releases the memory. See [GPU reads](#gpu-reads).
-- `racer_gpu_read_request_nanoseconds_sum` and
-  `racer_gpu_read_request_nanoseconds_count` time each successful gpu-read
-  from the start of its delivery (after the request is parsed and the memory
-  imported on a GPU) to the final frame.
-  `racer_gpu_read_first_page_nanoseconds_sum` and
-  `racer_gpu_read_first_page_nanoseconds_count` time the same start to the
-  first page being ready, before the response head is sent, including reads
-  that fail later. The difference is time spent writing pages to the GPU and
-  sending frames. The host-read latency series do not include gpu-reads.
 
 ### Prefetch
 
@@ -1501,28 +1473,30 @@ before sending its request, or after a complete bodiless answer such as a peer's
 The diagnostics listener uses port 9090 by default.
 Persist scrape configuration on workload templates or supported overrides, not only live Pods.
 
-### GPU metrics
-
-`/metrics` also reports `gpu-read` state. Labels have fixed values or come
-from the GPUs the dataplane found.
+### Host-read and direct-read metrics
 
 | Metric | Type | Meaning |
 |--------|------|---------|
-| `racer_gpu_read_requests_total{outcome}` | counter | `gpu-read` requests by how the dataplane opened them: `gpu` (imported on a GPU; the read can still fail later), `not_enabled` (501, `gpu-read` is off), `wrong_device` (501, the memory is on a GPU the dataplane cannot use, or the `Racer-Gpu-Uuid` header names a GPU it did not find), `busy` (503), `invalid` (400), or `failed`. Requests the parser rejects before it knows the mode are not counted. |
-| `racer_gpu_read_request_nanoseconds_sum`, `racer_gpu_read_request_nanoseconds_count` | counter | Time from the start of delivery to the final frame, and the count, of successful `gpu-read` requests. See [Host reads](#host-reads). |
-| `racer_gpu_read_first_page_nanoseconds_sum`, `racer_gpu_read_first_page_nanoseconds_count` | counter | Time from the start of delivery to the first page being ready, and the count, of `gpu-read` requests that reached their first page. |
-| `racer_gpu_enabled` | gauge | 1 when `gpu-read` is on and found a usable GPU, else 0. |
-| `racer_gpu_standby` | gauge | 1 while `auto` mode waits for the first `gpu-read` before it touches a GPU, else 0. |
+| `racer_failed_verdicts_dropped_total` | counter | Failed host-read verdicts lost because the owner worker was far behind. The owner keeps serving the rejected copy, so a nonzero value means corrupt copies may stay eligible. |
+
+### GPU helper metrics
+
+`/metrics` also reports GPU helper state. Labels have fixed values or come
+from the GPUs the helper found. The dataplane has no client route that uses
+the helper in this release, so `auto` mode leaves it on standby.
+
+| Metric | Type | Meaning |
+|--------|------|---------|
+| `racer_gpu_enabled` | gauge | 1 when the GPU helper is running and found a usable GPU, else 0. |
+| `racer_gpu_standby` | gauge | 1 while `auto` mode waits to start the helper, else 0. |
 
 The rest are reported only when `racer_gpu_enabled` is 1:
 
 | Metric | Type | Meaning |
 |--------|------|---------|
-| `racer_gpu_executor_queued{ordinal}` | gauge | Pages queued or running on the GPU's executor. |
-| `racer_gpu_read_pages_total` | counter | Verified pages copied from host memory into GPU memory. |
-| `racer_gpu_executor_queue_full_total` | counter | Pages refused because their GPU's executor queue was full. The read fails as overloaded. |
-| `racer_failed_verdicts_dropped_total` | counter | Failed host-read verdicts lost because the owner worker was far behind. The owner keeps serving the rejected copy, so a nonzero value means corrupt copies may stay eligible. |
-| `racer_gpu_open_requests` | gauge | `gpu-read` requests that hold GPU resources now. |
+| `racer_gpu_executor_queued{ordinal}` | gauge | Control messages queued for the GPU's executor. |
+| `racer_gpu_executor_queue_full_total` | counter | Control messages refused because the GPU's executor queue was full. |
+| `racer_gpu_open_requests` | gauge | Imported GPU allocations held now. |
 | `racer_gpu_leaked_resources` | gauge | GPU resources leaked on purpose after a failed release. |
 
 ## Upgrade and recovery
@@ -1707,39 +1681,33 @@ the pod gets one shared volume. The webhook rejects the pod when the cache name
 is missing or invalid, when a listed container does not exist, or when a
 container already sets `RACER_SOCKET` or mounts that path.
 
-## GPU reads
+## GPU helper
 
-GPU reads let a client on the node read an object straight into its own NVIDIA
-GPU memory. They need:
+The dataplane can prepare a GPU helper, but this release has no client route
+that uses it. Clients read through host-read and copy the bytes into GPU
+memory themselves. The GPU helper remains for a future GPU request route.
+
+The helper needs:
 
 - A dataplane image built with the `cuda` feature. The released `racer` image
   is, so no setup is needed. It runs on nodes without GPUs too. An image built
-  with `--build-arg RACER_NATIVE_CUDA=false` has no GPU reads.
+  with `--build-arg RACER_NATIVE_CUDA=false` has no helper.
 - An NVIDIA node set up by the unbounded agent, which installs the NVIDIA
   container runtime and a CDI spec.
-- `RACER_ENABLE_GPU` in `racer-settings`. `auto`, the default, does
-  not touch any GPU until a client sends the first `gpu-read`. Only then does
-  the dataplane load the CUDA driver, look for GPUs, and turn GPU mode on, or
-  off if it finds no usable GPU. It does not try again until the pod restarts.
-  `true` sets up the GPUs at startup and makes startup fail when there is no
-  usable GPU. `false` turns it off.
+- `RACER_ENABLE_GPU` in `racer-settings`. `auto`, the default, does not touch
+  any GPU at startup. The helper starts when a request needs a GPU, but this
+  release has no route that sends one, so `auto` leaves it on standby:
+  `racer_gpu_standby` is 1 and no GPU is used. `true` sets up the
+  GPUs at startup and makes startup fail when there is no usable GPU. `false`
+  turns it off. After a failed start, `auto` does not try again until the pod
+  restarts.
 
 When it sets up the GPUs, the dataplane logs each GPU it finds: ordinal, UUID,
 PCI address, NUMA node, compute mode, and whether it can use it. It skips GPUs
 in `EXCLUSIVE_PROCESS` or `PROHIBITED` mode. One coordinator thread loads the
-driver, discovers GPUs, and imports client allocations, and one executor
-thread per GPU copies pages into them. At most 256 GPU reads run at once; more
-get 503.
-
-The CPU verifies and decrypts every page exactly as for a host read or a plain
-`GET`, then copies the verified plaintext into the client's GPU allocation.
-This covers pages already plaintext in memory, pages fetched from an origin or
-peer, and pages read from local disk. There is no GPU decryption, no direct
-disk-to-GPU path (GPUDirect Storage), and no GPU-to-GPU ciphertext sharing.
-The GPU sees only verified plaintext.
-
-A GPU read fetches its whole range window directly, so more reads in flight
-from the client keep more page fetches in flight.
+driver, discovers GPUs, retains a context on each usable one, and imports
+client allocations. One executor thread per GPU adopts and releases imports.
+Each executor accepts 128 queued control messages by default.
 
 The dataplane does not request `nvidia.com/gpu`. It is privileged, so it
 already sees `/dev/nvidia*`. It only needs the host driver libraries.
@@ -1766,32 +1734,38 @@ Rust, run:
 make racer-gpu-test
 ```
 
-This runs the hardware tests in `cmd/racer/gpu/tests/hardware.rs`: driver
-load, device discovery, import of an exported client allocation, host-to-GPU
-copies, fences, callbacks, and pinned host memory. It fails when no GPU is
-found; pass `RACER_GPU_TESTS=1` to skip instead.
-
-Next it runs the dataplane's GPU tests (`gpu::hardware::` in the `racer`
-crate, built with the `cuda` feature): CPU-verified plaintext copies into an
-exported allocation and a `gpu-read` over the client socket from origin,
-memory, and disk, including its latency metrics.
+This runs the GPU crate's hardware tests: driver load, device discovery,
+import of an exported client allocation inside its window, and events, fences,
+and host callbacks. Without `RACER_GPU_TESTS` they skip; set
+`RACER_GPU_TESTS=require` to fail instead of skipping when no GPU is found.
 
 It then runs the Python tests marked `gpu` in a separate virtual environment
 (`tmp/racer-python-gpu-venv`) with torch from `RACER_TORCH_INDEX` (CUDA 12.8
 wheels by default): Racer GPU allocations, exports, pinned host buffers,
-`read_into_gpu` in each delivery mode against a fake dataplane, and the vLLM
-loader reading safetensors into CUDA and CPU tensors. Without torch with CUDA
-these fail; pass `RACER_GPU_TORCH=1` to skip them instead. To also test
-`gpu-read` end to end from the Python client, set `RACER_GPU_E2E_SOCKET` to a
-running dataplane's client socket and `RACER_GPU_E2E_KEY` to the hex key of an
-object it can serve (`RACER_GPU_E2E_METADATA` and
-`RACER_GPU_E2E_AUTHORIZATION` are optional). Without the socket, that test is
-skipped; set `RACER_GPU_E2E=require` to make it a failure.
+`read_into_gpu` with host-read and stream delivery against a fake dataplane,
+and the vLLM loader reading safetensors into CUDA and CPU tensors. Without
+torch with CUDA these fail; pass `RACER_GPU_TORCH=1` to skip them instead. To
+also test `read_into_gpu` end to end from the Python client, set
+`RACER_GPU_E2E_SOCKET` to a running dataplane's client socket and
+`RACER_GPU_E2E_KEY` to the hex key of an object it can serve
+(`RACER_GPU_E2E_METADATA` and `RACER_GPU_E2E_AUTHORIZATION` are optional).
+Without the socket, that test is skipped; set `RACER_GPU_E2E=require` to make
+it a failure.
 
 The `racer gpu` workflow (`.github/workflows/racer-gpu.yaml`) runs this target
 nightly and on demand. It runs only when the repository variable
 `RACER_GPU_RUNNER` holds the GPU runner labels as a JSON array, for example
 `["self-hosted", "linux", "gpu"]`.
+
+### Upgrading from GPU reads
+
+The `gpu-read` route and the `Racer-Delivery: gpu` response are gone. The
+dataplane does not parse that route, so a `POST /v1/objects/<key>/gpu-read`
+request gets 400, not a 501 stub. Deploy the updated Python client and vLLM
+images before the new dataplane: an earlier client sends `gpu-read` first and
+falls back to host-read only on 501, so against the new dataplane it fails
+instead of falling back. Clients that only support `gpu-read` keep failing
+until they are upgraded.
 
 See [Load vLLM models from Racer]({{< relref "guides/racer-vllm" >}}).
 

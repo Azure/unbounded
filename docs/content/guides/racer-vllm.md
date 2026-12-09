@@ -1,7 +1,7 @@
 ---
 title: "Load vLLM Models from Racer"
 weight: 11
-description: "Load model weights from a Racer cache straight into GPU memory with vLLM."
+description: "Load model weights from a Racer cache into GPU memory with vLLM."
 ---
 
 {{< callout type="warning" >}}
@@ -10,9 +10,9 @@ migration path. See the [Racer reference]({{< relref "reference/racer" >}}).
 {{< /callout >}}
 
 This guide loads vLLM model weights from a Racer cache. The `racer` load format
-reads each safetensors file through the local Racer dataplane. When GPU mode is
-on, the dataplane writes the bytes straight into GPU memory. Otherwise the
-client falls back to host memory, then to a plain stream.
+reads each safetensors file through the local Racer dataplane with `host-read`,
+then copies the bytes into GPU memory. If the dataplane does not support
+`host-read`, the client falls back to a plain stream.
 
 This helps most when many vLLM replicas start at once. Each page of the
 weights comes from the source only a few times, and the replicas share the
@@ -26,36 +26,7 @@ pages among themselves instead of each downloading the full model.
   prefix `Llama-3.1-8B-Instruct`.
 - NVIDIA nodes set up by the unbounded agent.
 
-## 1. Check GPU Mode
-
-GPU mode is on by default. The `racer` image is built with CUDA, and
-`RACER_ENABLE_GPU` is `auto`. The dataplane does not touch the GPUs until the
-first GPU read, so vLLM's first load turns GPU mode on. After a load, check a
-dataplane log on the GPU node:
-
-```bash
-kubectl -n unbounded-system logs <dataplane-pod> | grep 'stage=gpu state='
-```
-
-`state=enabled` means GPU mode is on. `state=disabled` gives the reason.
-`state=standby` means no GPU read has come in yet.
-
-To make the dataplane set up the GPUs at startup and fail when it finds none,
-so a broken setup is not silent, set `RACER_ENABLE_GPU` to `true`:
-
-```bash
-kubectl -n unbounded-system patch configmap racer-settings \
-  --type merge -p '{"data":{"RACER_ENABLE_GPU":"true"}}'
-```
-
-GPU reads use the CUDA driver, which the dataplane loads at runtime. Disk
-reads always go through host memory; there is no GPUDirect Storage path.
-
-The dataplane gets the NVIDIA driver libraries without requesting a GPU. This
-is on by default (`RACER_NVIDIA: env` in `racer-settings`). See
-[GPU reads]({{< relref "reference/racer" >}}#gpu-reads).
-
-## 2. Deploy vLLM
+## 1. Deploy vLLM
 
 Add the client socket label and the cache annotation to the vLLM pod:
 
@@ -95,7 +66,7 @@ add `racer.unbounded-cloud.io/client-containers: vllm`. Init containers get
 the mount too, so `racer-vllm-fetch` can run in an init container that writes
 to the shared `emptyDir`.
 
-## 3. Install racer-vllm
+## 2. Install racer-vllm
 
 Release and nightly builds publish the image `racer-vllm` next to the other
 images, at the same registry and tag. It is `vllm/vllm-openai:v0.33.0` with
@@ -143,7 +114,7 @@ pip install ./clients/python/racer ./clients/python/racer-vllm
 `racer-vllm` registers the `racer` load format with vLLM through a plugin entry
 point. No other code change is needed.
 
-## 4. Run
+## 3. Run
 
 vLLM reads the model config and tokenizer before it loads weights, so loading
 takes two steps:
@@ -165,10 +136,10 @@ takes two steps:
 
 After each load, vLLM's log shows one `racer: loaded ...` line with the file
 count, bytes, time, throughput, the number of reads in each delivery mode
-(`gpu`, `host`, `stream`), and any tensors the load skipped. When the
-dataplane refuses a mode with HTTP 501, the client logs a warning with the
-reason once, then retries the mode after `mode_retry_seconds` (default 300)
-on that client.
+(`host`, `stream`), and any tensors the load skipped. When the dataplane
+refuses a mode with HTTP 501, the client logs a warning with the reason once,
+then retries the mode after `mode_retry_seconds` (default 300) on that
+client.
 
 With tensor parallelism, each rank reads every weight file of a regular
 checkpoint. Ranks on one node share the dataplane, so repeat reads come from
@@ -194,8 +165,9 @@ the bytes it reads again.
 Some models, such as DeepSeek-V4 and GLM, keep references to the weight
 tensors they are given while they load. If such a model runs out of GPU
 memory during the load, set `tensor_device` to `cpu` in
-`--model-loader-extra-config`. The loader then hands vLLM CPU tensors, as
-vLLM's default loader does, at the cost of `gpu-read`.
+`--model-loader-extra-config`. The loader then reads into host memory with
+`host-read` and hands vLLM CPU tensors, as vLLM's default loader does, at the
+cost of a host copy per tensor.
 
 See the `racer-vllm` README for all loader options, such as `staging_bytes`.
 
@@ -217,7 +189,7 @@ graph capture are not part of the numbers.
 
 ### Run the Benchmark
 
-Run the script in a vLLM pod set up as in steps 2 and 3, with as many GPUs as
+Run the script in a vLLM pod set up as in steps 1 and 2, with as many GPUs as
 the tensor parallel size. Give the pod a command that keeps it idle, such as
 `sleep infinity`, so the benchmark's vLLM is the only one on its GPUs. Fetch
 the model first:
@@ -266,16 +238,10 @@ Leave it unset if a network policy blocks the port.
 ### Change Dataplane Settings
 
 The dataplane sizes its read window and its memory budgets by itself. They are
-not settings, so there is nothing to tune for them.
-The settings in `racer-settings`, such as `RACER_ENABLE_GPU`, cannot be
-changed from the vLLM pod. Change them between invocations, wait for the
-dataplane to restart, and run the script again with a `LABEL` that matches:
-
-```bash
-kubectl -n unbounded-system patch configmap racer-settings --type merge \
-  -p '{"data":{"RACER_ENABLE_GPU":"true"}}'
-kubectl -n unbounded-system rollout status daemonset/racer
-```
+not settings, so there is nothing to tune for them. No `racer-settings` value
+changes whether a vLLM load uses `host-read` or the stream. If you change
+them between runs, wait for the dataplane to restart and run the script again
+with a `LABEL` that matches.
 
 A restarted dataplane pod may have a new IP, so check `RACER_METRICS_URL`. It
 also starts with an empty memory cache, so keep `WARMUP` at 1 or more.
@@ -296,15 +262,11 @@ also starts with an empty memory cache, so keep `WARMUP` at 1 or more.
 | `agg_gibps` | `total_gib` divided by `load_s`. |
 | `min_rank_gibps`, `max_rank_gibps` | The slowest and fastest rank's throughput: its data over its load time. |
 | `reads` | Range reads by all ranks. |
-| `gpu_gib`, `host_gib`, `stream_gib` | Data by delivery mode: the delivery mix. |
+| `host_gib`, `stream_gib` | Data by delivery mode: the delivery mix. |
 | `peak_gpu_mib` | Highest `memory.used` that `nvidia-smi` reported for any one GPU of the pod, sampled every 500 ms until the last load line. It includes memory other processes hold. |
 | `peak_host_mib` | Highest memory use of the pod's container (cgroup `memory.current`), sampled every 500 ms until the last load line. It includes page cache, but not the dataplane pod's memory. |
 | `dp_host_reads` | Successful `host-read` requests (`racer_host_read_request_nanoseconds_count`). |
 | `dp_host_read_ms`, `dp_host_first_page_ms` | Mean `host-read` time to the final frame and to the first page, in milliseconds. |
-| `dp_gpu_reads` | `gpu-read` requests imported on a GPU (`racer_gpu_read_requests_total{outcome="gpu"}`). |
-| `dp_gpu_read_ms`, `dp_gpu_first_page_ms` | The same means for `gpu-read`. Empty when the dataplane has no `racer_gpu_read_request_nanoseconds_*` series. |
-| `dp_gpu_read_refused` | `gpu-read` requests with any other outcome, such as `not_enabled` or `busy`. |
-| `dp_gpu_pages_cpu_decrypt` | Verified pages copied into GPU memory after CPU decryption. |
 | `log_dir` | The run's directory, with `vllm.log`, the memory samples, and the metrics scrapes. |
 
 The `dp_*` columns are the change in dataplane counters between a scrape just
@@ -339,18 +301,17 @@ result yet.
   `staging_bytes` per request (a larger tensor gets a read of its own) and
   keeps `concurrency` requests in flight per rank. Small buffers mean many
   small reads, and each pays a fixed cost for the request and its first page
-  (`dp_host_first_page_ms`, `dp_gpu_first_page_ms`). More of them in flight
-  share the same dataplane windows and GPU executor queues. Look for `reads`
-  going up without `agg_gibps` following. Each rank also holds `concurrency`
-  staging buffers of `staging_bytes` each, so 8 buffers of 1 GiB cost 8 GiB
-  per rank (`peak_gpu_mib`, or `peak_host_mib` with `tensor_device` `cpu`).
-- **`use_vmm` false on nodes where VMM works.** The loader then stages in
-  torch memory, which cannot be exported, so reads use `host-read` into a
-  pinned host buffer and a copy to the GPU instead of `gpu-read`. The data
-  moves from `gpu_gib` to `host_gib`, and each rank can hold up to
-  `concurrency` pinned host buffers of `staging_bytes` (`peak_host_mib`). With
-  `use_vmm` true the loader falls back to torch memory by itself, with a
-  warning, when exportable GPU memory is not available, so leave it on.
-- **High `concurrency` against the dataplane's read windows.** Each GPU read
+  (`dp_host_first_page_ms`). More of them in flight share the same dataplane
+  read windows. Look for `reads` going up without `agg_gibps` following. Each
+  rank also holds `concurrency` staging buffers of `staging_bytes` each, so 8
+  buffers of 1 GiB cost 8 GiB per rank (`peak_gpu_mib`, or `peak_host_mib`
+  with `tensor_device` `cpu`).
+- **`use_vmm` false on nodes where VMM works.** The loader stages in torch
+  memory instead of an exportable CUDA VMM allocation. Reads still use
+  `host-read` and a host-to-device copy, so the delivery mix does not change.
+  With `use_vmm` true the loader falls back to torch memory by itself, with a
+  warning, when exportable GPU memory is not available, so leave it on for
+  consistent staging.
+- **High `concurrency` against the dataplane's read windows.** Each host-read
   fetches several pages ahead. More reads in flight share the same dataplane
   windows, so raising `concurrency` does not always raise throughput.
