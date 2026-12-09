@@ -42,21 +42,6 @@ pub enum ReadKind {
 
         destination: Destination,
     },
-    /// Write the plaintext into a client GPU allocation.
-    GpuRead {
-        pin: Option<StrongEtag>,
-
-        range: Option<ByteRange>,
-
-        destination: Destination,
-
-        /// The size the client passed to `cuMemCreate`.
-        allocation_size: u64,
-
-        /// The UUID of the GPU that holds the allocation, from
-        /// `Racer-Gpu-Uuid`. Absent from older clients.
-        gpu_uuid: Option<[u8; 16]>,
-    },
 }
 
 /// The client window `[offset, offset + length)` that a direct read may write.
@@ -79,7 +64,6 @@ impl Destination {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DirectDelivery {
     Host,
-    Gpu,
 }
 
 impl DirectDelivery {
@@ -87,7 +71,6 @@ impl DirectDelivery {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Host => "host",
-            Self::Gpu => "gpu",
         }
     }
 }
@@ -102,9 +85,7 @@ impl ReadKind {
     pub fn pin(&self) -> Option<&StrongEtag> {
         match self {
             Self::HeadPinned { etag } => Some(etag),
-            Self::Get { pin, .. } | Self::HostRead { pin, .. } | Self::GpuRead { pin, .. } => {
-                pin.as_ref()
-            }
+            Self::Get { pin, .. } | Self::HostRead { pin, .. } => pin.as_ref(),
             _ => None,
         }
     }
@@ -112,9 +93,7 @@ impl ReadKind {
     /// The requested range of a body read, if any.
     pub fn range(&self) -> Option<ByteRange> {
         match self {
-            Self::Get { range, .. }
-            | Self::HostRead { range, .. }
-            | Self::GpuRead { range, .. } => *range,
+            Self::Get { range, .. } | Self::HostRead { range, .. } => *range,
             _ => None,
         }
     }
@@ -124,7 +103,6 @@ impl ReadKind {
     pub fn direct(&self) -> Option<DirectDelivery> {
         match self {
             Self::HostRead { .. } => Some(DirectDelivery::Host),
-            Self::GpuRead { .. } => Some(DirectDelivery::Gpu),
             _ => None,
         }
     }
@@ -132,9 +110,7 @@ impl ReadKind {
     /// The destination window of a direct read.
     pub fn destination(&self) -> Option<Destination> {
         match self {
-            Self::HostRead { destination, .. } | Self::GpuRead { destination, .. } => {
-                Some(*destination)
-            }
+            Self::HostRead { destination, .. } => Some(*destination),
             _ => None,
         }
     }
@@ -180,17 +156,14 @@ impl RequestParser {
         let path = target
             .strip_prefix("/v1/objects/")
             .ok_or(Error::InvalidRequest)?;
-        // Only the exact suffixes select a direct read; anything else keeps the
+        // Only the exact suffix selects a direct read; anything else keeps the
         // plain object path and its existing key validation.
         let (key_text, direct) = match path.split_once('/') {
             Some((key, "host-read")) => (key, Some(DirectDelivery::Host)),
-            Some((key, "gpu-read")) => (key, Some(DirectDelivery::Gpu)),
             _ => (path, None),
         };
         let mut destination_offset = None;
         let mut destination_length = None;
-        let mut allocation_size = None;
-        let mut gpu_uuid = None;
         let mut seen = HashSet::new();
         let mut host = None;
         let mut pin = None;
@@ -277,15 +250,6 @@ impl RequestParser {
                 "racer-destination-length" if direct.is_some() => {
                     once(&mut destination_length, parse_decimal(value)?)?;
                 }
-                "racer-allocation-size" if direct == Some(DirectDelivery::Gpu) => {
-                    once(&mut allocation_size, parse_decimal(value)?)?;
-                }
-                "racer-gpu-uuid" if direct == Some(DirectDelivery::Gpu) => {
-                    if gpu_uuid.is_some() {
-                        return Err(Error::InvalidRequest);
-                    }
-                    gpu_uuid = Some(parse_gpu_uuid(trim_ows(value))?);
-                }
                 "racer-metadata" => {
                     validate_opaque(value)?;
                     metadata = Some(value);
@@ -324,18 +288,6 @@ impl RequestParser {
                         range,
                         destination,
                     },
-                    DirectDelivery::Gpu => {
-                        let allocation_size = allocation_size
-                            .filter(|&size| destination.end() <= size)
-                            .ok_or(Error::InvalidRequest)?;
-                        ReadKind::GpuRead {
-                            pin,
-                            range,
-                            destination,
-                            allocation_size,
-                            gpu_uuid,
-                        }
-                    }
                 }
             }
             (_, Some(_)) => return Err(Error::MethodNotAllowed),
@@ -363,32 +315,6 @@ impl RequestParser {
 }
 
 /// Store a destination field, rejecting a repeated one.
-/// Parse a GPU UUID as `nvidia-smi` prints it, `GPU-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`.
-/// The `GPU-` prefix is optional and hex digits may be either case.
-pub fn parse_gpu_uuid(value: &[u8]) -> Result<[u8; 16]> {
-    let value = match value.get(..4) {
-        Some(prefix) if prefix.eq_ignore_ascii_case(b"GPU-") => &value[4..],
-        _ => value,
-    };
-    if value.len() != 36 {
-        return Err(Error::InvalidRequest);
-    }
-    let mut uuid = [0; 16];
-    let mut digits = 0;
-    for (i, &b) in value.iter().enumerate() {
-        if matches!(i, 8 | 13 | 18 | 23) {
-            if b != b'-' {
-                return Err(Error::InvalidRequest);
-            }
-            continue;
-        }
-        let nibble = (b as char).to_digit(16).ok_or(Error::InvalidRequest)? as u8;
-        uuid[digits / 2] |= if digits % 2 == 0 { nibble << 4 } else { nibble };
-        digits += 1;
-    }
-    Ok(uuid)
-}
-
 fn once(slot: &mut Option<u64>, value: u64) -> Result<()> {
     if slot.replace(value).is_some() {
         return Err(Error::InvalidRequest);

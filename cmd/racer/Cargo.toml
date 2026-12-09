@@ -14,7 +14,7 @@ description = "Racer node-local read-through cache dataplane"
 default = []
 # Enables the separately loaded native verbs adapter; unavailable hardware uses HTTP.
 rdma = ["rdma-verbs/native"]
-# Enables the runtime-loaded CUDA driver backend; without a GPU, gpu-read is unavailable.
+# Enables the runtime-loaded CUDA driver backend; without a GPU, the helper is unavailable.
 cuda = ["racer-gpu/native"]
 # Test-only Go SDK launcher; keeps crate-private fixture assembly out of default builds.
 subscription-interop = []

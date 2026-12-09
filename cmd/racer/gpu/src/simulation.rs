@@ -1,9 +1,8 @@
 //! Fake GPUs for tests. No CUDA, driver or hardware needed.
 //!
 //! The simulation implements the same small backend table as the native
-//! CUDA backend. Client allocations are memfds, and copies run immediately
-//! when queued, so tests can check the bytes without timing. One-shot faults
-//! and a call trace keep failure paths testable.
+//! CUDA backend. Client allocations are memfds. One-shot faults and a call
+//! trace keep failure paths testable.
 //!
 //! 1. Create a [`Simulation`] with [`SimDevice`]s and [`Simulation::enter`] it.
 //! 2. [`crate::Gpu::load`] now uses it.
@@ -79,15 +78,12 @@ pub enum Operation {
     StreamFree,
     Import,
     ImportFree,
-    CopyH2d,
     Event,
     EventFree,
     EventRecord,
     EventQuery,
     EventSync,
     LaunchHost,
-    HostAlloc,
-    HostFree,
 }
 
 /// One call in the trace.
@@ -110,7 +106,6 @@ pub struct Live {
     pub streams: usize,
     pub imports: usize,
     pub events: usize,
-    pub host: usize,
 }
 
 /// A simulated set of GPUs, shared by clones. Deterministic.
@@ -134,18 +129,10 @@ struct SimContext {
     ordinal: i32,
 }
 
-struct SimStream {
-    context: usize,
-}
+struct SimStream;
 
 struct SimImport {
-    context: usize,
-    file: File,
-    size: u64,
-}
-
-struct HostMemory {
-    _bytes: Box<[u8]>,
+    _file: File,
 }
 
 #[derive(Default)]
@@ -156,7 +143,6 @@ struct World {
     streams: BTreeMap<usize, SimStream>,
     imports: BTreeMap<usize, SimImport>,
     events: BTreeMap<usize, ()>,
-    host: BTreeMap<usize, HostMemory>,
     allocations: BTreeMap<(u64, u64), i32>,
     faults: BTreeMap<Operation, VecDeque<c_int>>,
     trace: Vec<Event>,
@@ -217,7 +203,6 @@ impl Simulation {
             streams: world.streams.len(),
             imports: world.imports.len(),
             events: world.events.len(),
-            host: world.host.len(),
         }
     }
 
@@ -338,12 +323,7 @@ unsafe extern "C" fn stream(context: *mut c_void, out: Out) -> c_int {
         return record(&mut world, Operation::Stream, 0, code::EINVAL);
     }
     let handle = id(&mut world);
-    world.streams.insert(
-        handle,
-        SimStream {
-            context: context as usize,
-        },
-    );
+    world.streams.insert(handle, SimStream);
     unsafe { *out = handle as *mut c_void };
     record(&mut world, Operation::Stream, handle, code::OK)
 }
@@ -408,14 +388,7 @@ unsafe extern "C" fn import(context: *mut c_void, fd: c_int, size: u64, out: Out
         return record(&mut world, Operation::Import, 0, code::EDEVICE);
     }
     let handle = id(&mut world);
-    world.imports.insert(
-        handle,
-        SimImport {
-            context: context as usize,
-            file,
-            size,
-        },
-    );
+    world.imports.insert(handle, SimImport { _file: file });
     unsafe { *out = handle as *mut c_void };
     record(&mut world, Operation::Import, handle, code::OK)
 }
@@ -432,48 +405,6 @@ unsafe extern "C" fn import_free(import: *mut c_void) -> c_int {
         code::EINVAL
     };
     record(&mut world, Operation::ImportFree, handle, result)
-}
-
-unsafe extern "C" fn copy_h2d(
-    stream: *mut c_void,
-    destination: *mut c_void,
-    offset: u64,
-    source: *const c_void,
-    length: u64,
-) -> c_int {
-    let mut world = lock();
-    if let Some(code) = fault(&mut world, Operation::CopyH2d, destination as usize) {
-        return code;
-    }
-    let Some(stream_context) = world
-        .streams
-        .get(&(stream as usize))
-        .map(|stream| stream.context)
-    else {
-        return record(&mut world, Operation::CopyH2d, 0, code::EINVAL);
-    };
-    let valid_context = world
-        .contexts
-        .get(&stream_context)
-        .is_some_and(|context| context.ordinal >= 0);
-    if !valid_context {
-        return record(&mut world, Operation::CopyH2d, 0, code::EDEVICE);
-    }
-    let Some(import) = world.imports.get_mut(&(destination as usize)) else {
-        return record(&mut world, Operation::CopyH2d, 0, code::EINVAL);
-    };
-    if import.context != stream_context {
-        return record(&mut world, Operation::CopyH2d, 0, code::EDEVICE);
-    }
-    if length == 0 || offset > import.size || length > import.size - offset {
-        return record(&mut world, Operation::CopyH2d, 0, code::ERANGE);
-    }
-    let bytes = unsafe { std::slice::from_raw_parts(source.cast::<u8>(), length as usize) };
-    let result = match import.file.write_all_at(bytes, offset) {
-        Ok(()) => code::OK,
-        Err(_) => code::EUNAVAILABLE,
-    };
-    record(&mut world, Operation::CopyH2d, destination as usize, result)
 }
 
 unsafe extern "C" fn event(context: *mut c_void, out: Out) -> c_int {
@@ -565,34 +496,6 @@ unsafe extern "C" fn launch_host(
     record(&mut world, Operation::LaunchHost, stream as usize, code::OK)
 }
 
-unsafe extern "C" fn host_alloc(context: *mut c_void, size: u64, out: Out) -> c_int {
-    let mut world = lock();
-    if let Some(code) = fault(&mut world, Operation::HostAlloc, context as usize) {
-        return code;
-    }
-    if !world.contexts.contains_key(&(context as usize)) || size == 0 {
-        return record(&mut world, Operation::HostAlloc, 0, code::EINVAL);
-    }
-    let bytes = vec![0u8; size as usize].into_boxed_slice();
-    let pointer = bytes.as_ptr() as usize;
-    world.host.insert(pointer, HostMemory { _bytes: bytes });
-    unsafe { *out = pointer as *mut c_void };
-    record(&mut world, Operation::HostAlloc, pointer, code::OK)
-}
-
-unsafe extern "C" fn host_free(_context: *mut c_void, pointer: *mut c_void) -> c_int {
-    let mut world = lock();
-    if let Some(code) = fault(&mut world, Operation::HostFree, pointer as usize) {
-        return code;
-    }
-    let result = if world.host.remove(&(pointer as usize)).is_some() {
-        code::OK
-    } else {
-        code::EINVAL
-    };
-    record(&mut world, Operation::HostFree, pointer as usize, result)
-}
-
 /// The simulation's backend table.
 pub(crate) fn api() -> Api {
     Api {
@@ -606,15 +509,12 @@ pub(crate) fn api() -> Api {
         stream_free,
         import,
         import_free,
-        copy_h2d,
         event,
         event_free,
         event_record,
         event_query,
         event_sync,
         launch_host,
-        host_alloc,
-        host_free,
     }
 }
 

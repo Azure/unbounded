@@ -1,73 +1,17 @@
-//! Prometheus metrics for `gpu-read`.
+//! Prometheus metrics for the GPU helper.
 //!
 //! The GPU helper keeps its own counters and state. [`GpuTelemetry`] holds a
 //! handle to it, attached once at startup, and reads it when `/metrics`
-//! renders. Request outcomes are counted by the client listener, including
-//! on nodes with no GPU helper.
+//! renders.
 
-use crate::error::Error;
 use crate::gpu::GpuHelper;
 use std::fmt::Write;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::Ordering;
 
-/// How the dataplane answered a `gpu-read` request head.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum GpuReadOutcome {
-    /// The allocation was imported on a GPU and the read proceeds.
-    Gpu,
-    /// `gpu-read` is off on this node (501).
-    NotEnabled,
-    /// The allocation is on a GPU the dataplane cannot use, or the
-    /// `Racer-Gpu-Uuid` header names a GPU it did not find (501).
-    WrongDevice,
-    /// Too many open requests or no GPU memory (503).
-    Busy,
-    /// The request or its handle was invalid (400).
-    Invalid,
-    /// Any other failure.
-    Failed,
-}
-
-impl GpuReadOutcome {
-    pub const ALL: [Self; 6] = [
-        Self::Gpu,
-        Self::NotEnabled,
-        Self::WrongDevice,
-        Self::Busy,
-        Self::Invalid,
-        Self::Failed,
-    ];
-
-    /// Metric label value.
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Gpu => "gpu",
-            Self::NotEnabled => "not_enabled",
-            Self::WrongDevice => "wrong_device",
-            Self::Busy => "busy",
-            Self::Invalid => "invalid",
-            Self::Failed => "failed",
-        }
-    }
-
-    /// Classify the result of opening a `gpu-read` sink. `gpu` says whether
-    /// this node serves `gpu-read` at all.
-    pub fn classify(result: Result<(), Error>, gpu: bool) -> Self {
-        match result {
-            Ok(()) => Self::Gpu,
-            Err(Error::NotImplemented) if !gpu => Self::NotEnabled,
-            Err(Error::NotImplemented) => Self::WrongDevice,
-            Err(Error::Overloaded) => Self::Busy,
-            Err(Error::InvalidRequest | Error::InvalidRange) => Self::Invalid,
-            Err(_) => Self::Failed,
-        }
-    }
-}
-
 /// Samples written without a GPU helper: `racer_gpu_enabled` and
-/// `racer_gpu_standby`. Request outcomes are worker-sharded `Event` counters.
+/// `racer_gpu_standby`.
 pub const BASE_SERIES: usize = 2;
 
 /// GPU metric sources shared by every worker's metrics handle.
@@ -83,9 +27,8 @@ impl GpuTelemetry {
         let _ = self.helper.set(helper);
     }
 
-    /// Report the helper in `slot` once it starts, and standby until the
-    /// first `gpu-read` resolves it. Reading never starts it. Later calls are
-    /// ignored.
+    /// Report the helper in `slot` once it starts, and standby until a
+    /// request needs it. Reading never starts it. Later calls are ignored.
     pub fn attach_slot(&self, slot: Arc<crate::gpu_slot::GpuSlot>) {
         let _ = self.slot.set(slot);
     }
@@ -109,8 +52,8 @@ impl GpuTelemetry {
             "# TYPE racer_gpu_enabled gauge\nracer_gpu_enabled {}",
             u8::from(helper.is_some())
         )?;
-        // 1 while `RACER_ENABLE_GPU=auto` waits for the first `gpu-read`
-        // before touching any GPU; 0 once that start resolves either way.
+        // 1 while `RACER_ENABLE_GPU=auto` waits for a request that needs a
+        // GPU; 0 once that start resolves either way.
         writeln!(
             out,
             "# TYPE racer_gpu_standby gauge\nracer_gpu_standby {}",
@@ -130,11 +73,6 @@ impl GpuTelemetry {
         }
         let counters = helper.counters();
         for (name, kind, value) in [
-            (
-                "racer_gpu_read_pages_total",
-                "counter",
-                counters.plaintext.load(Ordering::Relaxed),
-            ),
             (
                 "racer_gpu_executor_queue_full_total",
                 "counter",
@@ -164,28 +102,9 @@ mod tests {
     }
 
     #[test]
-    fn classify_maps_errors_to_bounded_outcomes() {
-        use GpuReadOutcome as O;
-        assert_eq!(O::classify(Ok(()), true), O::Gpu);
-        assert_eq!(
-            O::classify(Err(Error::NotImplemented), false),
-            O::NotEnabled
-        );
-        assert_eq!(
-            O::classify(Err(Error::NotImplemented), true),
-            O::WrongDevice
-        );
-        assert_eq!(O::classify(Err(Error::Overloaded), true), O::Busy);
-        assert_eq!(O::classify(Err(Error::InvalidRequest), true), O::Invalid);
-        assert_eq!(O::classify(Err(Error::InvalidRange), true), O::Invalid);
-        assert_eq!(O::classify(Err(Error::Unavailable), true), O::Failed);
-    }
-
-    #[test]
     fn without_a_helper_only_enabled_and_standby_render() {
         let telemetry = GpuTelemetry::default();
         let text = render(&telemetry);
-        assert!(!text.contains("racer_gpu_read_requests_total"));
         assert!(text.contains("racer_gpu_enabled 0\n"));
         assert!(text.contains("racer_gpu_standby 0\n"));
         assert_eq!(text.matches("# TYPE").count(), 2);
@@ -219,50 +138,21 @@ mod tests {
         let text = render(&telemetry);
         assert!(text.contains("racer_gpu_enabled 1\n"));
         assert!(text.contains("racer_gpu_standby 0\n"));
-        assert!(text.contains("racer_gpu_read_pages_total"));
         assert_eq!(calls.load(Ordering::Relaxed), 1);
-    }
-
-    #[test]
-    fn request_outcomes_are_labeled_worker_counters_that_wrap() {
-        let workers = crate::telemetry::Metrics::for_workers(2).unwrap();
-        for outcome in GpuReadOutcome::ALL {
-            workers[0].record_gpu_request(outcome);
-            workers[1].record_gpu_request(outcome);
-            workers[1].record_gpu_request(outcome);
-        }
-        let mut text = String::new();
-        workers[0].write_prometheus(&mut text).unwrap();
-        assert_eq!(
-            text.matches("# TYPE racer_gpu_read_requests_total counter\n")
-                .count(),
-            1
-        );
-        for outcome in GpuReadOutcome::ALL {
-            assert_eq!(workers[0].gpu_requests(outcome), 3);
-            assert!(text.contains(&format!(
-                "racer_gpu_read_requests_total{{outcome=\"{}\"}} 3\n",
-                outcome.label()
-            )));
-        }
-        workers[0].record_gpu_request(GpuReadOutcome::Busy);
-        workers[1].record(crate::telemetry::Event::GpuReadBusy, u64::MAX - 3);
-        assert_eq!(workers[0].gpu_requests(GpuReadOutcome::Busy), 0);
     }
 
     #[test]
     fn with_a_helper_every_gpu_series_renders() {
         let helper = crate::gpu::testing::helper(&[None]);
-        helper.counters().plaintext.fetch_add(2, Ordering::Relaxed);
         helper.counters().queue_full.fetch_add(1, Ordering::Relaxed);
         let telemetry = GpuTelemetry::default();
-        telemetry.attach_helper(helper);
+        telemetry.attach_helper(helper.clone());
+        let (id, fd) = crate::gpu::testing::import(&helper, 0);
         let text = render(&telemetry);
         for name in [
             "racer_gpu_enabled",
             "racer_gpu_standby",
             "racer_gpu_executor_queued",
-            "racer_gpu_read_pages_total",
             "racer_gpu_executor_queue_full_total",
             "racer_gpu_open_requests",
             "racer_gpu_leaked_resources",
@@ -270,7 +160,13 @@ mod tests {
             assert!(text.contains(&format!("# TYPE {name} ")), "{name}\n{text}");
         }
         assert!(text.contains("racer_gpu_enabled 1\n"));
-        assert!(text.contains("racer_gpu_read_pages_total 2\n"));
         assert!(text.contains("racer_gpu_executor_queue_full_total 1\n"));
+        assert!(text.contains("racer_gpu_open_requests 1\n"), "{text}");
+        let (reply, done) = futures::channel::oneshot::channel();
+        helper.release(id, Some(reply)).unwrap();
+        assert_eq!(futures::executor::block_on(done).unwrap(), Ok(()));
+        let text = render(&telemetry);
+        assert!(text.contains("racer_gpu_open_requests 0\n"), "{text}");
+        drop(fd);
     }
 }

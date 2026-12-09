@@ -2282,7 +2282,7 @@ fn ahead_host_read_page_leaves_its_receive_buffer_when_the_pool_is_low() {
     drop(probe);
     drop(sealed);
 
-    // A non-host (GPU) seal ignores the ahead flag.
+    // A seal without a host destination ignores the ahead flag.
     let page = receive(&mut w);
     let sealed = host.seal_for(&f.page, page, None, true).unwrap();
     assert!(sealed.fused_store.is_none());
@@ -2436,8 +2436,8 @@ fn host_read_fused_store_refused_by_admission_is_counted() {
     drop(held);
 }
 
-/// Sealed reads for host-read sinks after the GPU sealed-fetch path was
-/// removed. The CPU authenticates and decrypts them into the client mapping.
+/// Sealed reads for host-read sinks. The CPU authenticates and decrypts them
+/// into the client mapping.
 mod sealed_passthrough {
     use super::*;
     use crate::read::sealed::Fetched;

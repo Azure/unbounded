@@ -398,37 +398,6 @@ unsafe extern "C" fn import_free(import: *mut c_void) -> c_int {
     }
 }
 
-unsafe extern "C" fn copy_h2d(
-    stream: *mut c_void,
-    destination: *mut c_void,
-    offset: u64,
-    source: *const c_void,
-    length: u64,
-) -> c_int {
-    let Some(stream) = (unsafe { stream.cast::<NativeStream>().as_ref() }) else {
-        return code::EINVAL;
-    };
-    let Some(destination) = (unsafe { destination.cast::<NativeImport>().as_ref() }) else {
-        return code::EINVAL;
-    };
-    if length == 0 || offset > destination.size || length > destination.size - offset {
-        return code::ERANGE;
-    }
-    match unsafe {
-        in_context(stream.context.cast(), |_| {
-            cu(sys::cuMemcpyHtoDAsync_v2(
-                destination.base + offset,
-                source,
-                length as usize,
-                stream.stream,
-            ))
-        })
-    } {
-        Ok(()) => code::OK,
-        Err(code) => code,
-    }
-}
-
 unsafe extern "C" fn event(context: *mut c_void, out: Out) -> c_int {
     if context.is_null() || out.is_null() {
         return code::EINVAL;
@@ -519,39 +488,6 @@ unsafe extern "C" fn launch_host(
     }
 }
 
-unsafe extern "C" fn host_alloc(context: *mut c_void, size: u64, out: Out) -> c_int {
-    if context.is_null() || out.is_null() || size == 0 {
-        return code::EINVAL;
-    }
-    match unsafe {
-        in_context(context, |_| {
-            let mut pointer = ptr::null_mut();
-            cu(sys::cuMemHostAlloc(
-                &mut pointer,
-                size as usize,
-                sys::CU_MEMHOSTALLOC_PORTABLE,
-            ))?;
-            Ok(pointer)
-        })
-    } {
-        Ok(pointer) => {
-            unsafe { *out = pointer };
-            code::OK
-        }
-        Err(code) => code,
-    }
-}
-
-unsafe extern "C" fn host_free(context: *mut c_void, pointer: *mut c_void) -> c_int {
-    if context.is_null() || pointer.is_null() {
-        return code::EINVAL;
-    }
-    match unsafe { in_context(context, |_| cu(sys::cuMemFreeHost(pointer))) } {
-        Ok(()) => code::OK,
-        Err(code) => code,
-    }
-}
-
 /// Whether `libcuda.so.1` can be loaded. Checking first keeps cudarc's
 /// dynamic loader from panicking on a node with no driver.
 fn driver_present() -> bool {
@@ -581,15 +517,12 @@ pub(crate) fn api() -> crate::Result<Api> {
             stream_free,
             import,
             import_free,
-            copy_h2d,
             event,
             event_free,
             event_record,
             event_query,
             event_sync,
             launch_host,
-            host_alloc,
-            host_free,
         }),
         _ => Err(Error::Unavailable),
     }

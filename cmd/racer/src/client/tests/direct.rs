@@ -1,9 +1,5 @@
-//! `host-read` and `gpu-read` over the real client socket with a fake origin.
+//! `host-read` over the real client socket with a fake origin.
 use super::*;
-use crate::client::direct::Destination;
-use crate::client::direct::DirectPage;
-use crate::client::direct::DirectSink;
-use crate::client::direct::GpuService;
 use crate::model::CacheKey;
 use crate::model::ObjectId;
 use crate::model::PAGE_BYTES;
@@ -99,11 +95,8 @@ fn direct_request(suffix: &str, fields: &str) -> Vec<u8> {
 }
 
 /// A fixture whose fake origin serves `body` as version "v1".
-fn direct_fixture(env: &racer_io::Env, body: Vec<u8>, gpu: Option<Rc<dyn GpuService>>) -> Fixture {
-    direct_fixture_with(env, body, |responses| match gpu {
-        Some(gpu) => responses.with_gpu(gpu),
-        None => responses,
-    })
+fn direct_fixture(env: &racer_io::Env, body: Vec<u8>) -> Fixture {
+    direct_fixture_with(env, body, |responses| responses)
 }
 
 /// A fixture whose fake origin serves `body`, with `setup` applied to the
@@ -217,7 +210,7 @@ fn settle(fixture: &Fixture) {
 #[test]
 fn host_read_writes_the_range_at_the_destination_offset() {
     let env = racer_io::Env::host();
-    let fixture = direct_fixture(&env, b"hello".to_vec(), None);
+    let fixture = direct_fixture(&env, b"hello".to_vec());
     let mut memfd = Memfd::new();
     memfd.file.write_all(&[b'.'; 16]).unwrap();
     let output = exchange(
@@ -248,7 +241,7 @@ fn host_read_spans_pages_and_whole_objects() {
     let env = racer_io::Env::host();
     let length = PAGE_BYTES as usize + 3;
     let body: Vec<u8> = (0..length).map(|i| (i % 251) as u8).collect();
-    let fixture = direct_fixture(&env, body.clone(), None);
+    let fixture = direct_fixture(&env, body.clone());
     let mut memfd = Memfd::new();
     let output = exchange(
         &fixture,
@@ -275,10 +268,48 @@ fn host_read_spans_pages_and_whole_objects() {
 }
 
 #[test]
+fn auto_gpu_slot_stays_standby_for_host_reads_and_metrics() {
+    let env = racer_io::Env::host();
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let telemetry = std::sync::Arc::new(crate::gpu_telemetry::GpuTelemetry::default());
+    let mut config = crate::test_support::cluster::config(false);
+    config.enable_gpu = crate::config::GpuMode::Auto;
+    let slot = crate::app::gpu_slot(
+        &config,
+        true,
+        telemetry.clone(),
+        crate::gpu::testing::counted_loader(1, &calls),
+    )
+    .unwrap();
+    telemetry.attach_slot(slot.clone());
+    assert!(slot.standby());
+    assert!(slot.get().is_none());
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    let fixture = direct_fixture(&env, b"hello".to_vec());
+    let memfd = Memfd::new();
+    let output = exchange(
+        &fixture,
+        &direct_request(
+            "host-read",
+            "Racer-Destination-Offset: 0\r\nRacer-Destination-Length: 5\r\nRacer-Read-Ahead: 0\r\n",
+        ),
+        &[memfd.file.as_raw_fd()],
+    );
+    assert!(split(&output).0.starts_with("http/1.1 200"));
+    settle(&fixture);
+    let mut text = String::new();
+    telemetry.write(&mut text).unwrap();
+    assert!(text.contains("racer_gpu_standby 1\n"), "{text}");
+    assert!(text.contains("racer_gpu_enabled 0\n"), "{text}");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[test]
 fn host_read_descriptor_errors_are_400_and_close_descriptors() {
     let env = racer_io::Env::host();
     let fields = "Racer-Destination-Offset: 0\r\nRacer-Destination-Length: 5\r\n";
-    let fixture = direct_fixture(&env, b"hello".to_vec(), None);
+    let fixture = direct_fixture(&env, b"hello".to_vec());
     let memfd = Memfd::new();
     let fd = memfd.file.as_raw_fd();
     let plain = request("GET", "");
@@ -294,6 +325,15 @@ fn host_read_descriptor_errors_are_400_and_close_descriptors() {
         // Missing destination field.
         (
             direct_request("host-read", "Racer-Destination-Offset: 0\r\n"),
+            vec![fd],
+        ),
+        // The removed gpu-read route: the descriptor is claimed and closed.
+        (
+            direct_request(
+                "gpu-read",
+                "Racer-Destination-Offset: 0\r\nRacer-Destination-Length: 5\r\n\
+                 Racer-Allocation-Size: 5\r\n",
+            ),
             vec![fd],
         ),
     ] {
@@ -322,7 +362,7 @@ fn host_read_descriptor_errors_are_400_and_close_descriptors() {
 fn host_read_rejects_non_regular_and_read_only_descriptors() {
     let env = racer_io::Env::host();
     let fields = "Racer-Destination-Offset: 0\r\nRacer-Destination-Length: 5\r\n";
-    let fixture = direct_fixture(&env, b"hello".to_vec(), None);
+    let fixture = direct_fixture(&env, b"hello".to_vec());
     let mut fds = [0; 2];
     assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
     let mut read = unsafe { File::from_raw_fd(fds[0]) };
@@ -355,7 +395,7 @@ fn host_read_rejects_non_regular_and_read_only_descriptors() {
 #[test]
 fn host_read_range_and_version_errors_keep_get_statuses() {
     let env = racer_io::Env::host();
-    let fixture = direct_fixture(&env, b"hello".to_vec(), None);
+    let fixture = direct_fixture(&env, b"hello".to_vec());
     let mut memfd = Memfd::new();
     for (fields, status) in [
         // Destination smaller than the range.
@@ -390,7 +430,7 @@ fn host_read_range_and_version_errors_keep_get_statuses() {
 fn host_read_client_disconnect_closes_descriptor_and_releases_pages() {
     let env = racer_io::Env::host();
     let length = 2 * PAGE_BYTES as usize + 1;
-    let fixture = direct_fixture(&env, vec![b'x'; length], None);
+    let fixture = direct_fixture(&env, vec![b'x'; length]);
     let memfd = Memfd::new();
     let mut socket = fixture.connect();
     send_with_fds(
@@ -409,223 +449,6 @@ fn host_read_client_disconnect_closes_descriptor_and_releases_pages() {
     assert_no_body_leases(&fixture);
 }
 
-#[test]
-fn gpu_read_is_validated_then_501_without_a_backend() {
-    let env = racer_io::Env::host();
-    let fixture = direct_fixture(&env, b"hello".to_vec(), None);
-    let memfd = Memfd::new();
-    let fd = memfd.file.as_raw_fd();
-    for (fields, fds, status) in [
-        (
-            "Racer-Destination-Offset: 0\r\nRacer-Destination-Length: 5\r\nRacer-Allocation-Size: 5\r\n",
-            vec![fd],
-            "501",
-        ),
-        // Validation precedes the 501.
-        (
-            "Racer-Destination-Offset: 1\r\nRacer-Destination-Length: 5\r\nRacer-Allocation-Size: 5\r\n",
-            vec![fd],
-            "400",
-        ),
-        (
-            "Racer-Destination-Offset: 0\r\nRacer-Destination-Length: 5\r\nRacer-Allocation-Size: 5\r\n",
-            vec![],
-            "400",
-        ),
-    ] {
-        let output = exchange(&fixture, &direct_request("gpu-read", fields), &fds);
-        let (head, body) = split(&output);
-        assert!(head.starts_with(&format!("http/1.1 {status}")), "{head}");
-        assert!(body.is_empty());
-        settle(&fixture);
-        assert_eq!(memfd.open_copies(), 1);
-    }
-    use crate::gpu_telemetry::GpuReadOutcome;
-    assert_eq!(
-        fixture
-            .listeners
-            .metrics
-            .gpu_requests(GpuReadOutcome::NotEnabled),
-        1
-    );
-    // A head the parser rejects is not known to be a gpu-read: only the
-    // missing descriptor counts.
-    assert_eq!(
-        fixture
-            .listeners
-            .metrics
-            .gpu_requests(GpuReadOutcome::Invalid),
-        1
-    );
-    assert_eq!(
-        fixture.listeners.metrics.gpu_requests(GpuReadOutcome::Gpu),
-        0
-    );
-}
-
-/// Records what a GPU backend would be asked to do.
-#[derive(Default)]
-struct Recorded {
-    opened: Vec<(Destination, u64)>,
-    uuids: Vec<Option<[u8; 16]>>,
-    writes: Vec<(u64, Vec<u8>)>,
-    finished: usize,
-}
-
-struct FakeGpu(Rc<RefCell<Recorded>>);
-
-struct FakeSink(Rc<RefCell<Recorded>>, #[allow(dead_code)] OwnedFd);
-
-impl GpuService for FakeGpu {
-    fn open(
-        &self,
-        descriptor: OwnedFd,
-        destination: Destination,
-        allocation_size: u64,
-        gpu_uuid: Option<[u8; 16]>,
-    ) -> Result<Box<dyn DirectSink>> {
-        let mut recorded = self.0.borrow_mut();
-        recorded.opened.push((destination, allocation_size));
-        recorded.uuids.push(gpu_uuid);
-        drop(recorded);
-        Ok(Box::new(FakeSink(self.0.clone(), descriptor)))
-    }
-}
-
-impl DirectSink for FakeSink {
-    fn deliver<'a>(
-        &'a mut self,
-        page: DirectPage<'a>,
-        destination_offset: u64,
-        _scope: &'a RequestScope,
-    ) -> crate::error::Operation<'a, ()> {
-        let DirectPage::Plaintext(reader) = page else {
-            panic!("fake sink asks for plaintext only");
-        };
-        let bytes = reader.slice_bytes().to_vec();
-        let recorded = self.0.clone();
-        Box::pin(async move {
-            // Complete on a later poll, as a helper thread would.
-            let mut ready = false;
-            std::future::poll_fn(|cx| {
-                if std::mem::replace(&mut ready, true) {
-                    Poll::Ready(())
-                } else {
-                    cx.waker().wake_by_ref();
-                    Poll::Pending
-                }
-            })
-            .await;
-            recorded
-                .borrow_mut()
-                .writes
-                .push((destination_offset, bytes));
-            Ok(())
-        })
-    }
-
-    fn finish<'a>(&'a mut self, _scope: &'a RequestScope) -> crate::error::Operation<'a, ()> {
-        self.0.borrow_mut().finished += 1;
-        Box::pin(async { Ok(()) })
-    }
-}
-
-#[test]
-fn gpu_read_delivers_pages_through_the_backend_seam() {
-    let env = racer_io::Env::host();
-    let recorded = Rc::new(RefCell::new(Recorded::default()));
-    let fixture = direct_fixture(
-        &env,
-        b"hello".to_vec(),
-        Some(Rc::new(FakeGpu(recorded.clone()))),
-    );
-    let memfd = Memfd::new();
-    let output = exchange(
-        &fixture,
-        &direct_request(
-            "gpu-read",
-            "Range: bytes=2-\r\nRacer-Destination-Offset: 100\r\n\
-             Racer-Destination-Length: 3\r\nRacer-Allocation-Size: 4096\r\n",
-        ),
-        &[memfd.file.as_raw_fd()],
-    );
-    let (head, body) = split(&output);
-    assert!(head.starts_with("http/1.1 200"), "{head}");
-    assert!(head.contains("racer-delivery: gpu\r\n"), "{head}");
-    assert_eq!(frames(body), [(1, 0, 2, 3), (2, 1, 3, 0)]);
-    {
-        let recorded = recorded.borrow();
-        assert_eq!(
-            recorded.opened,
-            [(
-                Destination {
-                    offset: 100,
-                    length: 3
-                },
-                4096
-            )]
-        );
-        assert_eq!(recorded.writes, [(100, b"llo".to_vec())]);
-        assert_eq!(recorded.finished, 1);
-        // An older client sends no GPU UUID.
-        assert_eq!(recorded.uuids, [None]);
-    }
-    settle(&fixture);
-    assert_eq!(memfd.open_copies(), 1);
-}
-
-#[test]
-fn gpu_read_passes_the_client_gpu_uuid_to_the_backend() {
-    let env = racer_io::Env::host();
-    let recorded = Rc::new(RefCell::new(Recorded::default()));
-    let fixture = direct_fixture(
-        &env,
-        b"hello".to_vec(),
-        Some(Rc::new(FakeGpu(recorded.clone()))),
-    );
-    let memfd = Memfd::new();
-    let output = exchange(
-        &fixture,
-        &direct_request(
-            "gpu-read",
-            "Racer-Destination-Offset: 0\r\nRacer-Destination-Length: 5\r\n\
-             Racer-Allocation-Size: 4096\r\n\
-             Racer-Gpu-Uuid: GPU-03030303-0303-0303-0303-030303030303\r\n",
-        ),
-        &[memfd.file.as_raw_fd()],
-    );
-    let (head, _) = split(&output);
-    assert!(head.starts_with("http/1.1 200"), "{head}");
-    assert_eq!(recorded.borrow().uuids, [Some([3; 16])]);
-    settle(&fixture);
-}
-
-#[test]
-fn gpu_read_rejects_a_malformed_gpu_uuid() {
-    let env = racer_io::Env::host();
-    let recorded = Rc::new(RefCell::new(Recorded::default()));
-    let fixture = direct_fixture(
-        &env,
-        b"hello".to_vec(),
-        Some(Rc::new(FakeGpu(recorded.clone()))),
-    );
-    let memfd = Memfd::new();
-    let output = exchange(
-        &fixture,
-        &direct_request(
-            "gpu-read",
-            "Racer-Destination-Offset: 0\r\nRacer-Destination-Length: 5\r\n\
-             Racer-Allocation-Size: 4096\r\nRacer-Gpu-Uuid: 0\r\n",
-        ),
-        &[memfd.file.as_raw_fd()],
-    );
-    let (head, _) = split(&output);
-    assert!(head.starts_with("http/1.1 400"), "{head}");
-    assert!(recorded.borrow().opened.is_empty());
-    settle(&fixture);
-}
-
-mod gpu;
 mod host;
 
 /// A plain HEAD pipelined ahead of a host-read on one connection: one receive
@@ -636,7 +459,7 @@ mod host;
 #[test]
 fn pipelined_head_then_host_read_serves_the_head_and_closes_the_descriptor() {
     let env = racer_io::Env::host();
-    let fixture = direct_fixture(&env, b"hello".to_vec(), None);
+    let fixture = direct_fixture(&env, b"hello".to_vec());
     let mut memfd = Memfd::new();
     memfd.file.write_all(&[b'.'; 8]).unwrap();
     let mut socket = fixture.connect();

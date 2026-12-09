@@ -1,12 +1,10 @@
 //! Direct reads write object plaintext into a client descriptor, not the socket.
 //!
 //! `host-read` writes into a regular file (normally a memfd) with positioned
-//! io_uring writes. `gpu-read` hands each page to a [`GpuService`] backend. Both
-//! share one request path through the [`DirectSink`] seam: the client code
-//! resolves the range, gets each verified page from the Get read path, and asks
-//! the sink to deliver it at a destination offset. The sink resolves the future
-//! only when the bytes are visible to the client, so the next page frame can
-//! go out.
+//! io_uring writes. The client code resolves the range, gets each verified page
+//! from the Get read path, and asks the [`DirectSink`] to deliver it at a
+//! destination offset. The sink resolves the future only when the bytes are
+//! visible to the client, so the next page frame can go out.
 //!
 //! The client sends exactly one descriptor with the request head. Any other
 //! count, a descriptor on another request, or truncated ancillary data is a 400.
@@ -85,16 +83,9 @@ impl DirectPage<'_> {
 /// [`Self::deliver_sealed_detached`]. It calls [`Self::finish`] once after the last
 /// page, and on a best-effort basis after a failure, before the kind 2 frame.
 /// A sink may be dropped without `finish`, for example when the client
-/// disconnects; its `Drop` must then keep any resource that a device may still
-/// write rather than free it.
+/// disconnects; its `Drop` must then keep any resource that pending work may
+/// still write rather than free it.
 pub trait DirectSink {
-    /// Finish any setup that can still fail the request with an error status,
-    /// such as importing a GPU allocation. Awaited once before the read starts
-    /// and before the response head is sent.
-    fn ready<'a>(&'a mut self, _scope: &'a RequestScope) -> Operation<'a, ()> {
-        Box::pin(async { Ok(()) })
-    }
-
     /// Write `page` at `destination_offset` in the client's destination. The
     /// caller guarantees the bytes fall inside the request's destination
     /// window. Resolve only when the bytes are visible to the client.
@@ -134,22 +125,6 @@ pub trait DirectSink {
 /// A page delivery that owns everything it needs, from
 /// [`DirectSink::deliver_sealed_detached`].
 pub type DetachedDelivery = std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>>>>;
-
-/// A GPU backend for `gpu-read`. Without one, `gpu-read` answers 501.
-pub trait GpuService {
-    /// Import the client's exported allocation and return a sink for one
-    /// request. Called after the request is validated and before any read.
-    /// Return [`Error::NotImplemented`] when the allocation is on a GPU the
-    /// dataplane cannot use; [`Error::InvalidRequest`] for a bad handle.
-    /// `gpu_uuid` names the client's GPU when the client sent it.
-    fn open(
-        &self,
-        descriptor: OwnedFd,
-        destination: Destination,
-        allocation_size: u64,
-        gpu_uuid: Option<[u8; 16]>,
-    ) -> Result<Box<dyn DirectSink>>;
-}
 
 /// Writes pages into a client file with positioned io_uring writes, or, for a
 /// memfd sealed against shrinking, decrypts sealed pages straight into a
@@ -304,7 +279,6 @@ pub(crate) fn open_sink(
     kind: &ReadKind,
     received: ReceivedDescriptors,
     delivery: &Rc<Delivery>,
-    gpu: Option<&Rc<dyn GpuService>>,
     crypto: Option<&Rc<crate::security::CryptoClient>>,
 ) -> Result<Option<Box<dyn DirectSink>>> {
     let ReceivedDescriptors {
@@ -325,24 +299,12 @@ pub(crate) fn open_sink(
         return Err(Error::InvalidRequest);
     };
     let destination = kind.destination().ok_or(Error::Internal)?;
-    match (mode, kind) {
-        (DirectDelivery::Host, _) => Ok(Some(Box::new(HostSink::open(
+    match mode {
+        DirectDelivery::Host => Ok(Some(Box::new(HostSink::open(
             descriptor,
             destination,
             delivery.clone(),
             crypto,
         )?))),
-        (
-            DirectDelivery::Gpu,
-            ReadKind::GpuRead {
-                allocation_size,
-                gpu_uuid,
-                ..
-            },
-        ) => gpu
-            .ok_or(Error::NotImplemented)?
-            .open(descriptor, destination, *allocation_size, *gpu_uuid)
-            .map(Some),
-        _ => Err(Error::Internal),
     }
 }

@@ -1,10 +1,8 @@
-//! CUDA support for `gpu-read`.
+//! CUDA support for the dataplane's GPU helper.
 //!
-//! The dataplane verifies and decrypts pages on the CPU, then copies the
-//! plaintext into a client's GPU allocation. This crate provides the small
-//! amount of CUDA that needs: discovery, primary contexts, importing a
-//! client's exported allocation, page-locked host buffers, streams, copies
-//! and fences.
+//! This crate provides the small amount of CUDA the helper needs: discovery,
+//! primary contexts, importing a client's exported allocation, streams,
+//! fences and completion callbacks.
 //!
 //! The `native` backend calls the CUDA driver through [`cudarc`] with
 //! `dynamic-loading`, so building needs no CUDA toolkit and a node without
@@ -12,10 +10,8 @@
 //! in-process fake for tests. Handles are `Send` and `Sync` except [`Stream`],
 //! which is only `Send`: one thread drives a stream at a time.
 //!
-//! A stream keeps every buffer and host source it touched until a successful
-//! synchronize, so an import is never unmapped while queued work may write
-//! it. A failed free or synchronize leaks the resource on purpose and counts
-//! it in [`Gpu::leaked`].
+//! A failed free or synchronize leaks the resource on purpose and counts it
+//! in [`Gpu::leaked`].
 //!
 //! Hardware-free tests: `cargo test -p racer-gpu --features dst`.
 //! Real GPU tests: `make racer-gpu-test`.
@@ -37,13 +33,10 @@ use std::{
     os::fd::{AsRawFd, OwnedFd},
     ptr::NonNull,
     sync::{
-        Arc, Mutex, MutexGuard,
-        atomic::{AtomicU32, AtomicU64, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
     },
 };
-
-/// Largest page AAD accepted by the sealed-page format.
-pub const MAX_AAD: usize = 4096;
 
 /// Result type for this crate.
 pub type Result<T> = std::result::Result<T, Error>;
@@ -330,20 +323,6 @@ impl Context {
         self.0.shared.leaks.load(Ordering::Relaxed)
     }
 
-    /// Allocate `size` bytes of page-locked host memory.
-    pub fn pinned(&self, size: u64) -> Result<PinnedBuffer> {
-        let shared = &self.0.shared;
-        let raw = create(shared, |out| unsafe {
-            (shared.api.host_alloc)(self.0.raw.as_ptr(), size, out)
-        })?;
-        Ok(PinnedBuffer(Arc::new(PinnedInner {
-            context: self.clone(),
-            raw: raw.cast(),
-            size: usize::try_from(size).map_err(|_| Error::InvalidRequest)?,
-            in_flight: AtomicU32::new(0),
-        })))
-    }
-
     /// A pool of reusable events for [`Stream::fence_in`].
     pub fn event_pool(&self, limit: usize) -> EventPool {
         EventPool(Arc::new(EventPoolInner {
@@ -363,7 +342,6 @@ impl Context {
         Ok(Stream {
             context: self.clone(),
             raw,
-            retained: Mutex::new(Vec::new()),
         })
     }
 
@@ -429,110 +407,6 @@ impl ImportedAllocation {
     /// The GPU it lives on.
     pub fn ordinal(&self) -> i32 {
         self.0.context.ordinal()
-    }
-}
-
-/// Page-locked host memory from [`Context::pinned`]. Clones share it.
-#[derive(Clone)]
-pub struct PinnedBuffer(Arc<PinnedInner>);
-
-struct PinnedInner {
-    context: Context,
-    raw: NonNull<u8>,
-    size: usize,
-    in_flight: AtomicU32,
-}
-
-impl Drop for PinnedInner {
-    fn drop(&mut self) {
-        let shared = &self.context.0.shared;
-        if unsafe { (shared.api.host_free)(self.context.0.raw.as_ptr(), self.raw.as_ptr().cast()) }
-            != 0
-        {
-            shared.leak();
-            std::mem::forget(self.context.clone());
-        }
-    }
-}
-
-unsafe impl Send for PinnedInner {}
-unsafe impl Sync for PinnedInner {}
-
-impl PinnedBuffer {
-    /// Bytes.
-    pub fn len(&self) -> usize {
-        self.0.size
-    }
-
-    /// Never true.
-    pub fn is_empty(&self) -> bool {
-        self.0.size == 0
-    }
-
-    /// Whether queued GPU work may still read or write it.
-    pub fn in_flight(&self) -> bool {
-        self.0.in_flight.load(Ordering::Acquire) > 0
-    }
-
-    fn idle(&self, offset: usize, length: usize) -> Result<()> {
-        if self.in_flight() {
-            return Err(Error::Busy);
-        }
-        match offset.checked_add(length) {
-            Some(end) if end <= self.0.size => Ok(()),
-            _ => Err(Error::InvalidRange),
-        }
-    }
-
-    /// Copy `bytes` in at `offset`. [`Error::Busy`] while GPU work uses it.
-    pub fn write(&self, offset: usize, bytes: &[u8]) -> Result<()> {
-        self.idle(offset, bytes.len())?;
-        // SAFETY: in range, and no GPU work or other writer uses it.
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                bytes.as_ptr(),
-                self.0.raw.as_ptr().add(offset),
-                bytes.len(),
-            )
-        };
-        Ok(())
-    }
-
-    /// Copy out `out.len()` bytes at `offset`. [`Error::Busy`] while GPU work
-    /// uses it.
-    pub fn read(&self, offset: usize, out: &mut [u8]) -> Result<()> {
-        self.idle(offset, out.len())?;
-        // SAFETY: as for write.
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                self.0.raw.as_ptr().add(offset),
-                out.as_mut_ptr(),
-                out.len(),
-            )
-        };
-        Ok(())
-    }
-}
-
-/// Where a stream writes.
-#[derive(Clone, Copy)]
-pub enum Destination<'a> {
-    /// A client allocation, limited to its window.
-    Import(&'a ImportedAllocation),
-}
-
-/// Something a stream keeps alive until synchronized.
-enum Retained {
-    Import(#[allow(dead_code)] Arc<ImportInner>),
-    Host(#[allow(dead_code)] Box<dyn AsRef<[u8]> + Send>),
-    Pinned(Arc<PinnedInner>),
-}
-
-impl Drop for Retained {
-    fn drop(&mut self) {
-        if let Self::Pinned(inner) = self {
-            inner.in_flight.fetch_sub(1, Ordering::AcqRel);
-        }
     }
 }
 
@@ -622,22 +496,19 @@ impl Drop for EventPoolInner {
     }
 }
 
-/// A point in a stream's queued work. It owns the holds that work needs and
-/// releases them once the work completes.
+/// A point in a stream's queued work.
 pub struct Fence {
     context: Context,
     raw: NonNull<c_void>,
-    holds: Mutex<Vec<Retained>>,
     pool: Option<EventPool>,
 }
 
-// SAFETY: a fence owns a backend event and moves its holds behind a mutex.
+// SAFETY: a fence owns a backend event shared through a context.
 unsafe impl Send for Fence {}
 unsafe impl Sync for Fence {}
 
 impl Fence {
-    /// Whether the captured work has completed. Releases the holds when it
-    /// has. Never blocks.
+    /// Whether the captured work has completed. Never blocks.
     pub fn poll(&self) -> Result<bool> {
         let shared = &self.context.0.shared;
         let code = unsafe { (shared.api.event_query)(self.raw.as_ptr()) };
@@ -645,28 +516,18 @@ impl Fence {
             return Ok(false);
         }
         shared.check(code)?;
-        self.release();
         Ok(true)
     }
 
-    /// Wait for the captured work, then release the holds.
+    /// Wait for the captured work.
     pub fn wait(&self) -> Result<()> {
         let shared = &self.context.0.shared;
-        shared.check(unsafe { (shared.api.event_sync)(self.raw.as_ptr()) })?;
-        self.release();
-        Ok(())
+        shared.check(unsafe { (shared.api.event_sync)(self.raw.as_ptr()) })
     }
 
     /// The GPU of the stream it marks.
     pub fn ordinal(&self) -> i32 {
         self.context.ordinal()
-    }
-
-    fn release(&self) {
-        self.holds
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear();
     }
 }
 
@@ -675,30 +536,15 @@ impl Drop for Fence {
         let shared = self.context.0.shared.clone();
         if let Some(pool) = self.pool.take() {
             if unsafe { (shared.api.event_sync)(self.raw.as_ptr()) } == 0 {
-                self.release();
                 pool.give(self.raw);
                 return;
             }
             shared.leak();
-            let holds = std::mem::take(
-                &mut *self
-                    .holds
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()),
-            );
-            std::mem::forget(holds);
             std::mem::forget(self.context.clone());
             return;
         }
         if unsafe { (shared.api.event_free)(self.raw.as_ptr()) } != 0 {
             shared.leak();
-            let holds = std::mem::take(
-                &mut *self
-                    .holds
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()),
-            );
-            std::mem::forget(holds);
             std::mem::forget(self.context.clone());
         }
     }
@@ -738,124 +584,17 @@ unsafe extern "C" fn host_callback(data: *mut c_void) {
 pub struct Stream {
     context: Context,
     raw: NonNull<c_void>,
-    retained: Mutex<Vec<Retained>>,
 }
 
 // SAFETY: one thread drives a stream at a time.
 unsafe impl Send for Stream {}
 
 impl Stream {
-    fn held(&self) -> MutexGuard<'_, Vec<Retained>> {
-        self.retained
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
     fn shared(&self) -> &Arc<Shared> {
         &self.context.0.shared
     }
 
-    fn destination(
-        &self,
-        dst: Destination<'_>,
-        offset: u64,
-        length: u64,
-    ) -> Result<(*mut c_void, Retained)> {
-        let end = offset.checked_add(length).ok_or(Error::InvalidRange)?;
-        match dst {
-            Destination::Import(import) => {
-                let inner = &import.0;
-                if !Arc::ptr_eq(&inner.context.0, &self.context.0) {
-                    return Err(Error::WrongDevice);
-                }
-                if offset < inner.window.start || end > inner.window.end {
-                    return Err(Error::InvalidRange);
-                }
-                Ok((inner.raw.as_ptr(), Retained::Import(inner.clone())))
-            }
-        }
-    }
-
-    fn retain(&self, holds: impl IntoIterator<Item = Retained>) {
-        self.held().extend(holds);
-    }
-
-    /// Queue a copy of host bytes. The stream takes ownership of `bytes` and
-    /// holds it until [`Stream::synchronize`] succeeds, because CUDA may keep
-    /// reading page-locked or pageable memory after this call returns.
-    pub fn copy_from_host<S>(&self, dst: Destination<'_>, offset: u64, bytes: S) -> Result<()>
-    where
-        S: AsRef<[u8]> + Send + 'static,
-    {
-        let source: Box<dyn AsRef<[u8]> + Send> = Box::new(bytes);
-        let slice = (*source).as_ref();
-        let (pointer, length) = (slice.as_ptr(), slice.len() as u64);
-        if length == 0 {
-            return Err(Error::InvalidRange);
-        }
-        let (raw, hold) = self.destination(dst, offset, length)?;
-        let code = unsafe {
-            (self.shared().api.copy_h2d)(self.raw.as_ptr(), raw, offset, pointer.cast(), length)
-        };
-        self.retain([hold, Retained::Host(source)]);
-        self.shared().check(code)
-    }
-
-    /// Number of host sources held for queued copies. Test helper.
-    #[doc(hidden)]
-    pub fn retained_host_sources(&self) -> usize {
-        self.held()
-            .iter()
-            .filter(|hold| matches!(hold, Retained::Host(_)))
-            .count()
-    }
-
-    fn pinned(
-        &self,
-        buffer: &PinnedBuffer,
-        offset: u64,
-        length: u64,
-    ) -> Result<(*mut u8, Retained)> {
-        let inner = &buffer.0;
-        if !Arc::ptr_eq(&inner.context.0.shared, self.shared()) || length == 0 {
-            return Err(Error::InvalidRequest);
-        }
-        let end = offset.checked_add(length).ok_or(Error::InvalidRange)?;
-        if end > inner.size as u64 {
-            return Err(Error::InvalidRange);
-        }
-        inner.in_flight.fetch_add(1, Ordering::AcqRel);
-        // SAFETY: offset is inside the allocation.
-        let pointer = unsafe { inner.raw.as_ptr().add(offset as usize) };
-        Ok((pointer, Retained::Pinned(inner.clone())))
-    }
-
-    /// Queue a DMA copy from page-locked host memory. The buffer is held (and
-    /// [`PinnedBuffer::write`] refuses it) until the work completes.
-    pub fn copy_from_pinned(
-        &self,
-        dst: Destination<'_>,
-        dst_offset: u64,
-        src: &PinnedBuffer,
-        src_offset: u64,
-        length: u64,
-    ) -> Result<()> {
-        let (pointer, src_hold) = self.pinned(src, src_offset, length)?;
-        let (raw, dst_hold) = match self.destination(dst, dst_offset, length) {
-            Ok(found) => found,
-            Err(error) => {
-                drop(src_hold);
-                return Err(error);
-            }
-        };
-        let code = unsafe {
-            (self.shared().api.copy_h2d)(self.raw.as_ptr(), raw, dst_offset, pointer.cast(), length)
-        };
-        self.retain([dst_hold, src_hold]);
-        self.shared().check(code)
-    }
-
-    /// Mark everything queued so far. The holds move to the returned fence.
+    /// Mark everything queued so far.
     pub fn fence(&self) -> Result<Fence> {
         let shared = self.shared();
         let raw = create(shared, |out| unsafe {
@@ -876,15 +615,9 @@ impl Stream {
     fn record(&self, raw: NonNull<c_void>, pool: Option<EventPool>) -> Result<Fence> {
         let shared = self.shared();
         let code = unsafe { (shared.api.event_record)(raw.as_ptr(), self.raw.as_ptr()) };
-        let holds = if code == 0 {
-            std::mem::take(&mut *self.held())
-        } else {
-            Vec::new()
-        };
         let fence = Fence {
             context: self.context.clone(),
             raw,
-            holds: Mutex::new(holds),
             pool,
         };
         shared.check(code)?;
@@ -909,12 +642,10 @@ impl Stream {
         self.context.ordinal()
     }
 
-    /// Wait for all queued work, then release holds on the buffers it used.
+    /// Wait for all queued work.
     pub fn synchronize(&self) -> Result<()> {
         self.shared()
-            .check(unsafe { (self.shared().api.stream_sync)(self.raw.as_ptr()) })?;
-        self.held().clear();
-        Ok(())
+            .check(unsafe { (self.shared().api.stream_sync)(self.raw.as_ptr()) })
     }
 }
 
@@ -923,7 +654,6 @@ impl Drop for Stream {
         let shared = self.context.0.shared.clone();
         if unsafe { (shared.api.stream_free)(self.raw.as_ptr()) } != 0 {
             shared.leak();
-            std::mem::forget(std::mem::take(&mut *self.held()));
             std::mem::forget(self.context.clone());
         }
     }

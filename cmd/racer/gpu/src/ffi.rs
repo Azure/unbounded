@@ -85,15 +85,12 @@ api! {
     stream_free: unsafe extern "C" fn(*mut c_void) -> c_int,
     import: unsafe extern "C" fn(*mut c_void, c_int, u64, Out) -> c_int,
     import_free: unsafe extern "C" fn(*mut c_void) -> c_int,
-    copy_h2d: unsafe extern "C" fn(*mut c_void, *mut c_void, u64, *const c_void, u64) -> c_int,
     event: unsafe extern "C" fn(*mut c_void, Out) -> c_int,
     event_free: unsafe extern "C" fn(*mut c_void) -> c_int,
     event_record: unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int,
     event_query: unsafe extern "C" fn(*mut c_void) -> c_int,
     event_sync: unsafe extern "C" fn(*mut c_void) -> c_int,
     launch_host: unsafe extern "C" fn(*mut c_void, HostFn, *mut c_void) -> c_int,
-    host_alloc: unsafe extern "C" fn(*mut c_void, u64, Out) -> c_int,
-    host_free: unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int,
 }
 
 impl Api {

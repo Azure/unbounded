@@ -193,7 +193,7 @@ pub static TABLE: &[Var] = &[
         "RACER_ENABLE_GPU",
         Kind::Enum(&["auto", "true", "false"]),
         Value("auto"),
-        "`auto` turns GPU reads on at the first `gpu-read` if a usable GPU is found; `true` sets GPUs up at startup and fails without one; `false` turns them off.",
+        "`auto` keeps the GPU helper in standby until a request needs a GPU; `true` sets GPUs up at startup and fails without one; `false` turns them off.",
     )),
     setting(control(var(
         "RACER_CONTROL_SEATS",

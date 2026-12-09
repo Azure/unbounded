@@ -94,7 +94,7 @@ pub enum Effect {
 pub enum Fetched {
     /// Plaintext (or a sealed read's plaintext from memory).
     Page,
-    /// Ciphertext for the GPU, already validated by the interpreter.
+    /// Ciphertext for a host-read sink, already validated by the interpreter.
     Sealed,
 }
 

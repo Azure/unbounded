@@ -1,14 +1,11 @@
 //! The GPU helper on real GPUs, through the CUDA driver.
 //!
-//! Covers importing an exported client allocation and copying CPU-verified
-//! plaintext into it. Gated by `RACER_GPU_TESTS`: without it every test
-//! returns early; `require` makes a missing driver or GPU a failure.
+//! Covers importing an exported client allocation and releasing it.
+//! Gated by `RACER_GPU_TESTS`: without it every test returns early; `require`
+//! makes a missing driver or GPU a failure.
 use super::*;
 use std::ffi::{CStr, c_int, c_uint, c_void};
 use std::os::fd::FromRawFd;
-
-/// What a fresh allocation holds, so stray writes show.
-pub(crate) const FILL: u8 = 0xa5;
 
 /// Whether hardware is mandatory for this run.
 fn required() -> bool {
@@ -77,13 +74,9 @@ pub(crate) fn rig(test: &str) -> Option<Rig> {
             return None;
         }
     };
-    let helper = GpuHelper::start_with_options(
-        GpuMode::Required,
-        GpuOptions::default(),
-        Box::new(racer_gpu::Gpu::load),
-    )
-    .expect("the helper starts on a usable GPU")
-    .expect("required mode starts the helper");
+    let helper = GpuHelper::start_with(GpuMode::Required, Box::new(racer_gpu::Gpu::load))
+        .expect("the helper starts on a usable GPU")
+        .expect("required mode starts the helper");
     Some(Rig {
         helper,
         gpu,
@@ -120,45 +113,35 @@ pub(crate) fn assert_bytes(what: &str, actual: &[u8], expected: &[u8]) {
     );
 }
 
-/// The GPU telemetry renders the helper's core series.
-pub(crate) fn assert_telemetry(helper: &Arc<GpuHelper>) {
-    let telemetry = crate::gpu_telemetry::GpuTelemetry::default();
-    telemetry.attach_helper(helper.clone());
-    let mut text = String::new();
-    telemetry.write(&mut text).unwrap();
-    assert!(text.contains("racer_gpu_enabled 1\n"), "{text}");
-    assert!(text.contains("racer_gpu_read_pages_total "), "{text}");
-}
-
 #[test]
-/// CPU-verified plaintext is copied into an exported allocation at the
-/// requested offset, and the bytes around it are untouched.
-fn plaintext_copies_into_an_imported_allocation() {
-    const TEST: &str = "plaintext_copies_into_an_imported_allocation";
+/// A real client allocation imports, is released, and leaves no live or
+/// leaked GPU resources.
+fn imported_allocation_is_released() {
+    const TEST: &str = "imported_allocation_is_released";
     let Some(rig) = rig(TEST) else {
         return;
     };
-    let length = 70_001;
-    let at = 4096;
-    let mut expected = vec![FILL; length + 2 * at];
-    let plaintext: Vec<u8> = (0..length).map(|i| (i % 251) as u8).collect();
-    expected[at..at + length].copy_from_slice(&plaintext);
-    let allocation = rig.allocate(expected.len() as u64);
+    let allocation = rig.allocate(1 << 20);
     let size = allocation.size();
-    let fd = allocation.export();
-    crate::gpu::testing::write_bytes(
-        &rig.helper,
-        1,
-        rig.ordinal(),
-        fd,
-        size,
-        at as u64,
-        &plaintext,
-    )
-    .unwrap();
-    assert_bytes(TEST, &allocation.read(0, expected.len()), &expected);
+    let mut before = vec![0; size as usize];
+    allocation.read(0, &mut before);
+    let (id, answer) = rig
+        .helper
+        .import(allocation.export(), size, 0..size, Some(rig.device.uuid))
+        .unwrap();
+    assert_eq!(
+        futures::executor::block_on(answer).unwrap(),
+        Ok(rig.ordinal())
+    );
+    assert_eq!(rig.helper.open_requests(), 1);
+    let (reply, done) = futures::channel::oneshot::channel();
+    rig.helper.release(id, Some(reply)).unwrap();
+    assert_eq!(futures::executor::block_on(done).unwrap(), Ok(()));
+    assert_eq!(rig.helper.open_requests(), 0);
+    let mut after = vec![0; size as usize];
+    allocation.read(0, &mut after);
+    assert_bytes(TEST, &after, &before);
     assert_nothing_held(&rig.helper);
-    assert_telemetry(&rig.helper);
     drop(allocation);
     assert_eq!(rig.gpu.leaked(), 0);
 }
@@ -316,8 +299,7 @@ impl Allocation<'_> {
     }
 
     /// Map the allocation and copy `out.len()` bytes at `offset` to the host.
-    pub(crate) fn read(&self, offset: u64, length: usize) -> Vec<u8> {
-        let mut out = vec![0; length];
+    pub(crate) fn read(&self, offset: u64, out: &mut [u8]) {
         let cuda = self.cuda;
         cuda.bind(self.ordinal);
         let size = self.size as usize;
@@ -343,7 +325,6 @@ impl Allocation<'_> {
         check("cuMemAddressFree", unsafe {
             (cuda.address_free)(pointer, size)
         });
-        out
     }
 }
 

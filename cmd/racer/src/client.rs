@@ -32,9 +32,7 @@ use http1::MessageHead;
 use http1::StartLine;
 use racer_wire::control::CacheId;
 use std::collections::VecDeque;
-use std::future::Future;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::task::Context;
 use std::task::Poll;
 use std::time::Duration;
@@ -85,7 +83,6 @@ pub use direct::DIRECT_WINDOW_PAGES;
 use direct::DetachedDelivery;
 use direct::DirectPage;
 use direct::DirectSink;
-use direct::GpuService;
 
 /// A sealed page whose detached delivery is running.
 struct InFlightPage {
@@ -298,13 +295,6 @@ pub struct Responses {
 
     delivery: Rc<Delivery>,
 
-    /// The `gpu-read` backend once known. Filled from `lazy_gpu` when the
-    /// first `gpu-read` on this worker starts (or finds) the GPU helper.
-    gpu: std::cell::RefCell<Option<Rc<dyn GpuService>>>,
-
-    /// The process GPU slot while it waits for its first `gpu-read`.
-    lazy_gpu: Option<Arc<crate::gpu_slot::GpuSlot>>,
-
     /// The worker's crypto client. With it, a `host-read` into a memfd
     /// sealed against shrinking decrypts pages straight into the memfd.
     host_crypto: Option<Rc<crate::security::CryptoClient>>,
@@ -489,7 +479,7 @@ impl Responses {
                 )
                 .await;
             if result.is_err() {
-                // Give device work a short, independent bound to settle.
+                // Give pending delivery work a short, independent bound to settle.
                 if let Ok(final_scope) =
                     scope.child(scope.request, scope.clock().now() + Duration::from_secs(1))
                 {
@@ -524,20 +514,12 @@ impl Responses {
             .unwrap_or(u64::MAX)
         };
         let delivery = kind.direct().ok_or(Error::Internal)?;
-        let (first_page_ns, first_page_count, request_ns, request_count) = match delivery {
-            racer_wire::object::client::DirectDelivery::Host => (
-                Event::HostReadFirstPageNs,
-                Event::HostReadFirstPageCount,
-                Event::HostReadRequestNs,
-                Event::HostReadRequestCount,
-            ),
-            racer_wire::object::client::DirectDelivery::Gpu => (
-                Event::GpuReadFirstPageNs,
-                Event::GpuReadFirstPageCount,
-                Event::GpuReadRequestNs,
-                Event::GpuReadRequestCount,
-            ),
-        };
+        let (first_page_ns, first_page_count, request_ns, request_count) = (
+            Event::HostReadFirstPageNs,
+            Event::HostReadFirstPageCount,
+            Event::HostReadRequestNs,
+            Event::HostReadRequestCount,
+        );
         let destination = kind.destination().ok_or(Error::Internal)?;
         let head = racer_wire::object::client::direct_head(
             &response.metadata,
@@ -821,8 +803,6 @@ impl Responses {
             io,
             delivery,
             observer: Observer::default(),
-            gpu: Default::default(),
-            lazy_gpu: None,
             host_crypto: None,
         }
     }
@@ -833,71 +813,13 @@ impl Responses {
         self
     }
 
-    /// Serve `gpu-read` with this backend. Without one, `gpu-read` is 501.
-    pub fn with_gpu(mut self, gpu: Rc<dyn GpuService>) -> Self {
-        self.gpu = std::cell::RefCell::new(Some(gpu));
-        self
-    }
-
-    /// Serve `gpu-read` with the helper in `slot`, starting it on the first
-    /// `gpu-read` (see [`Self::prepare_gpu`]).
-    pub fn with_lazy_gpu(mut self, slot: Arc<crate::gpu_slot::GpuSlot>) -> Self {
-        self.lazy_gpu = Some(slot);
-        self
-    }
-
-    /// Before opening a `gpu-read` sink: start the GPU helper if this is the
-    /// process's first `gpu-read`, or pick up one another worker started.
-    /// Awaits without blocking the worker. Other requests never call this,
-    /// so nothing else touches a GPU.
-    ///
-    /// The wait honors `scope`: an expired or canceled request stops waiting
-    /// and releases its connection, while the shared start keeps running for
-    /// later requests.
-    pub(crate) async fn prepare_gpu(&self, scope: &RequestScope) -> Result<()> {
-        if self.gpu.borrow().is_some() {
-            return Ok(());
-        }
-        let Some(slot) = &self.lazy_gpu else {
-            return Ok(());
-        };
-        let cancellation = scope.cancellation.subscribe()?;
-        let mut start = std::pin::pin!(slot.get_or_start());
-        let started = std::future::poll_fn(|cx| {
-            cancellation.register(cx.waker());
-            scope.check()?;
-            start.as_mut().poll(cx).map(Ok::<_, Error>)
-        })
-        .await?;
-        let Some(helper) = started else {
-            return Ok(());
-        };
-        let mut gpu = self.gpu.borrow_mut();
-        if gpu.is_none() {
-            *gpu = Some(Rc::new(crate::gpu::GpuClient::new(helper)));
-        }
-        Ok(())
-    }
-
-    /// Whether this worker serves `gpu-read`.
-    pub(crate) fn has_gpu(&self) -> bool {
-        self.gpu.borrow().is_some()
-    }
-
     /// Check the descriptors that came with a request and open its sink.
     pub(crate) fn open_sink(
         &self,
         kind: &ReadKind,
         received: http1::connection::ReceivedDescriptors,
     ) -> Result<Option<Box<dyn DirectSink>>> {
-        let gpu = self.gpu.borrow().clone();
-        direct::open_sink(
-            kind,
-            received,
-            &self.delivery,
-            gpu.as_ref(),
-            self.host_crypto.as_ref(),
-        )
+        direct::open_sink(kind, received, &self.delivery, self.host_crypto.as_ref())
     }
 
     /// Route detailed delivery failures to the worker's observer.
@@ -961,9 +883,6 @@ impl Responses {
                 return Ok(());
             }
             ReadKind::HostRead {
-                range, destination, ..
-            }
-            | ReadKind::GpuRead {
                 range, destination, ..
             } => {
                 let expected = expected_range(*range, response)?;

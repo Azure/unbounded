@@ -420,16 +420,6 @@ metrics! { Event, EVENTS, EVENT_COUNT;
             Self::HostReadFusedNumaDestinationLocal => "racer_host_read_fused_numa_pages_total" { "buffer=\"destination\",locality=\"local\"" },
             Self::HostReadFusedNumaDestinationRemote => "racer_host_read_fused_numa_pages_total" { "buffer=\"destination\",locality=\"remote\"" },
             Self::HostReadFusedNumaDestinationUnknown => "racer_host_read_fused_numa_pages_total" { "buffer=\"destination\",locality=\"unknown\"" },
-            Self::GpuReadGpu => "racer_gpu_read_requests_total" { "outcome=\"gpu\"" },
-            Self::GpuReadNotEnabled => "racer_gpu_read_requests_total" { "outcome=\"not_enabled\"" },
-            Self::GpuReadWrongDevice => "racer_gpu_read_requests_total" { "outcome=\"wrong_device\"" },
-            Self::GpuReadBusy => "racer_gpu_read_requests_total" { "outcome=\"busy\"" },
-            Self::GpuReadInvalid => "racer_gpu_read_requests_total" { "outcome=\"invalid\"" },
-            Self::GpuReadFailed => "racer_gpu_read_requests_total" { "outcome=\"failed\"" },
-            Self::GpuReadRequestCount => "racer_gpu_read_request_nanoseconds_count",
-            Self::GpuReadRequestNs => "racer_gpu_read_request_nanoseconds_sum",
-            Self::GpuReadFirstPageCount => "racer_gpu_read_first_page_nanoseconds_count",
-            Self::GpuReadFirstPageNs => "racer_gpu_read_first_page_nanoseconds_sum",
             Self::DirtyDiscardPressure => "racer_dirty_discard_reasons_total" { "reason=\"memory_pressure\"" },
             Self::DirtyDiscardWriteFailed => "racer_dirty_discard_reasons_total" { "reason=\"write_failed\"" },
             Self::DirtyDiscardWriteFailedNoSpace => "racer_dirty_discard_reasons_total" { "reason=\"write_failed_no_space\"" },
@@ -466,18 +456,6 @@ pub(crate) fn origin_walk_event(reason: racer_core::read::walk::OriginReason) ->
     }
 }
 
-/// The labeled request counter for one `gpu-read` outcome.
-fn gpu_read_event(outcome: crate::gpu_telemetry::GpuReadOutcome) -> Event {
-    use crate::gpu_telemetry::GpuReadOutcome as O;
-    match outcome {
-        O::Gpu => Event::GpuReadGpu,
-        O::NotEnabled => Event::GpuReadNotEnabled,
-        O::WrongDevice => Event::GpuReadWrongDevice,
-        O::Busy => Event::GpuReadBusy,
-        O::Invalid => Event::GpuReadInvalid,
-        O::Failed => Event::GpuReadFailed,
-    }
-}
 metrics! { Gauge, GAUGES, GAUGE_COUNT;
             Self::PeerAdmissionLimit => "racer_peer_admission_limit",
             Self::PeerExchanges => "racer_peer_exchanges_active",
@@ -902,15 +880,6 @@ impl Metrics {
         self.record(count, 1);
     }
     /// GPU metric sources shared by every worker.
-    /// Count one `gpu-read` request head on this worker's shard.
-    pub(crate) fn record_gpu_request(&self, outcome: crate::gpu_telemetry::GpuReadOutcome) {
-        self.record(gpu_read_event(outcome), 1);
-    }
-    /// `gpu-read` request heads counted with `outcome` across workers.
-    #[cfg(test)]
-    pub(crate) fn gpu_requests(&self, outcome: crate::gpu_telemetry::GpuReadOutcome) -> u64 {
-        self.count(gpu_read_event(outcome))
-    }
     pub fn gpu(&self) -> &crate::gpu_telemetry::GpuTelemetry {
         &self.gpu
     }
@@ -1939,7 +1908,6 @@ mod tests {
                 .lines()
                 .filter(|line| {
                     line.contains('{')
-                        && !line.starts_with("racer_gpu_read_requests_total{")
                         && !line.starts_with("racer_rdma_link_breaks_total{")
                         && !line.starts_with("racer_peer_connection_closes_total{")
                         && !line.starts_with("racer_rdma_link_setups_total{")

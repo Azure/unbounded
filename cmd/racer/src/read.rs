@@ -278,9 +278,7 @@ impl Coordinator {
             let directory = self.streams.directory();
             let ClientRequest { kind, origin } = request;
             let selector = match &kind {
-                ReadKind::Get { pin, .. }
-                | ReadKind::HostRead { pin, .. }
-                | ReadKind::GpuRead { pin, .. } => pin
+                ReadKind::Get { pin, .. } | ReadKind::HostRead { pin, .. } => pin
                     .clone()
                     .map_or(MetadataSelector::Fresh, MetadataSelector::Pinned),
                 ReadKind::Head => MetadataSelector::Fresh,
@@ -301,13 +299,11 @@ impl Coordinator {
             // releases each page once it is written.
             let direct_window = crate::client::DIRECT_WINDOW_PAGES.max(self.streams.window_pages());
             let kind = match kind {
-                ReadKind::HostRead { range, .. } | ReadKind::GpuRead { range, .. } => {
-                    ReadKind::Get {
-                        pin: None,
-                        range,
-                        read_ahead: direct_window,
-                    }
-                }
+                ReadKind::HostRead { range, .. } => ReadKind::Get {
+                    pin: None,
+                    range,
+                    read_ahead: direct_window,
+                },
                 kind => kind,
             };
             match kind {
@@ -343,7 +339,7 @@ impl Coordinator {
                     payload: ReadPayload::Empty,
                 }),
                 // Mapped to Get above.
-                ReadKind::HostRead { .. } | ReadKind::GpuRead { .. } => Err(Error::Internal),
+                ReadKind::HostRead { .. } => Err(Error::Internal),
             }
         })
     }

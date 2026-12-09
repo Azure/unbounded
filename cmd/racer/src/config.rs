@@ -142,7 +142,7 @@ pub struct Config {
     /// Longest one page's RDMA grant or write may take before the page goes
     /// over HTTP.
     pub rdma_page_timeout: Duration,
-    /// `gpu-read` support. Resolved against hardware at startup, on the GPU
+    /// GPU helper support. Resolved against hardware at startup, on the GPU
     /// helper thread, because GPU handles cannot move between threads.
     pub enable_gpu: GpuMode,
     /// Peer-only TCP_NODELAY. Peer exchanges are strictly request/response with
@@ -786,14 +786,15 @@ impl Config {
     }
 }
 
-/// How `RACER_ENABLE_GPU` asks for `gpu-read`.
+/// How `RACER_ENABLE_GPU` asks for the GPU helper.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GpuMode {
-    /// Serve `gpu-read` when built with `cuda` and a usable GPU is found.
+    /// Keep the helper in standby until a request needs a GPU, when built
+    /// with `cuda`.
     Auto,
     /// Fail startup unless a usable GPU is found.
     Required,
-    /// Never serve `gpu-read`; answer 501.
+    /// Never start the helper.
     Disabled,
 }
 

@@ -1,15 +1,13 @@
 //! The process-wide GPU helper slot.
 //!
-//! `RACER_ENABLE_GPU=auto` must not touch a GPU until a user asks for one, so
-//! the helper starts on the first `gpu-read` request head instead of at
-//! startup. [`GpuSlot::get`] never starts it; only [`GpuSlot::get_or_start`]
-//! does, and only the `gpu-read` path calls that.
+//! `RACER_ENABLE_GPU=auto` must not touch a GPU until a request needs one, so
+//! the helper stays in standby instead of starting at startup.
+//! [`GpuSlot::get`] never starts it; only [`GpuSlot::get_or_start`] does.
 //!
-//! The start runs once per process on its own thread: concurrent first
-//! requests all wait on that one start, and no I/O worker blocks on it. The
-//! outcome is final. A start that fails or finds no usable GPU leaves GPU
-//! mode off for the life of the process; it is not retried, so a bad node
-//! pays the probe cost once and every later `gpu-read` gets 501 at once.
+//! The start runs once per process on its own thread: concurrent callers all
+//! wait on that one start, and no I/O worker blocks on it. The outcome is
+//! final. A start that fails or finds no usable GPU leaves GPU mode off for
+//! the life of the process; it is not retried.
 
 use crate::gpu::GpuHelper;
 use futures::channel::oneshot;
@@ -117,7 +115,7 @@ impl GpuSlot {
         self.inner.helper.get().and_then(Option::as_ref)
     }
 
-    /// Whether the slot still waits for its first `gpu-read`.
+    /// Whether the slot still waits for a request that needs a GPU.
     pub fn standby(&self) -> bool {
         self.inner.helper.get().is_none()
     }

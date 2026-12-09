@@ -628,12 +628,6 @@ impl ReadWorker {
         self.crypto.clone()
     }
 
-    /// CPU page decryptions started on this worker's crypto engine.
-    pub fn cpu_decrypts(&self) -> u64 {
-        self.metrics
-            .count(crate::telemetry::Event::CryptoDecryptStarted)
-    }
-
     /// This worker's count of `event`.
     pub fn metric(&self, event: crate::telemetry::Event) -> u64 {
         self.metrics.count(event)
@@ -681,18 +675,6 @@ impl ReadWorker {
             );
             std::thread::yield_now();
         }
-    }
-
-    /// The published disk location of a page, if any.
-    pub fn disk_location(
-        &self,
-        page: &crate::model::PageId,
-    ) -> Option<crate::store::page_table::RecordLocation> {
-        self.writer
-            .index()
-            .lookup(page)
-            .unwrap()
-            .map(|entry| entry.location)
     }
 
     /// The origin's directory by its real path. The slab refuses to open

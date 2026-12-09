@@ -6,7 +6,7 @@
 //! or GPU into a failure for dedicated GPU runners.
 #![cfg(all(feature = "native", target_os = "linux"))]
 
-use racer_gpu::{ComputeMode, Destination, Error, Gpu, flag};
+use racer_gpu::{ComputeMode, Error, Gpu, flag};
 use std::{
     ffi::{CStr, c_int, c_uint, c_void},
     os::fd::{FromRawFd, OwnedFd},
@@ -51,17 +51,6 @@ fn setup(test: &str) -> Option<(Gpu, i32)> {
             skip(test, format_args!("device discovery failed ({error})"));
             None
         }
-    }
-}
-
-/// Deterministic xorshift bytes.
-fn fill(seed: u64, out: &mut [u8]) {
-    let mut state = seed | 1;
-    for chunk in out.chunks_mut(8) {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        chunk.copy_from_slice(&state.to_le_bytes()[..chunk.len()]);
     }
 }
 
@@ -111,10 +100,10 @@ fn devices_are_enumerated() {
 }
 
 #[test]
-/// An exported allocation imports, accepts copies inside its window, and
-/// rejects writes outside it.
-fn exported_allocation_imports_and_receives_copies() {
-    const TEST: &str = "exported_allocation_imports_and_receives_copies";
+/// An exported allocation imports inside its window, and imports outside it
+/// or at a bad size are rejected.
+fn exported_allocation_imports_inside_its_window() {
+    const TEST: &str = "exported_allocation_imports_inside_its_window";
     let Some((gpu, ordinal)) = setup(TEST) else {
         return;
     };
@@ -146,68 +135,31 @@ fn exported_allocation_imports_and_receives_copies() {
     );
 
     let window = granule - 8195..granule + 8197;
-    let span = (window.end - window.start) as usize;
-    let mut before = vec![0; span + 32];
-    allocation.read(window.start - 16, &mut before);
+    let mut before = vec![0; size as usize];
+    allocation.read(0, &mut before);
     let import = context
         .import(allocation.export(), size, window.clone())
         .unwrap();
+    assert_eq!(import.size(), size);
     assert_eq!(import.window(), window);
     assert_eq!(import.ordinal(), ordinal);
-    let destination = Destination::Import(&import);
-    let stream = context.stream().unwrap();
-
-    let mut expected = vec![0; span];
-    fill(81, &mut expected);
-    stream
-        .copy_from_host(destination, window.start, expected.clone())
-        .unwrap();
-    for (offset, length) in [(window.start - 1, 2), (window.end - 1, 2), (window.end, 1)] {
-        assert_eq!(
-            stream.copy_from_host(destination, offset, vec![0xffu8; length]),
-            Err(Error::InvalidRange),
-            "{offset}+{length}"
-        );
-    }
-    stream.synchronize().unwrap();
-
-    let mut after = vec![0; span + 32];
-    allocation.read(window.start - 16, &mut after);
-    assert_eq!(&after[16..16 + span], &expected[..]);
-    assert_eq!(after[..16], before[..16], "bytes below the window changed");
-    assert_eq!(
-        after[16 + span..],
-        before[16 + span..],
-        "bytes above the window changed"
-    );
     drop(import);
-
-    // An early unmap would fault the queued copy.
-    let late = context.import(allocation.export(), size, 0..16).unwrap();
-    stream
-        .copy_from_host(Destination::Import(&late), 0, *b"0123456789abcdef")
-        .unwrap();
-    drop(late);
-    stream.synchronize().unwrap();
-    let mut head = [0; 16];
-    allocation.read(0, &mut head);
-    assert_eq!(&head, b"0123456789abcdef");
-    drop((stream, context));
+    let mut after = vec![0; size as usize];
+    allocation.read(0, &mut after);
+    assert_eq!(before, after, "import changed allocation bytes");
+    drop(context);
     assert_eq!(gpu.leaked(), 0);
 }
 
 #[test]
-/// Events, fences, host callbacks and pinned host memory work on a real GPU.
-fn fences_callbacks_and_pinned_copies_round_trip() {
-    const TEST: &str = "fences_callbacks_and_pinned_copies_round_trip";
+/// Events, fences and host callbacks work on a real GPU.
+fn fences_and_callbacks_round_trip() {
+    const TEST: &str = "fences_and_callbacks_round_trip";
     let Some((gpu, ordinal)) = setup(TEST) else {
         return;
     };
     let context = gpu.context(ordinal).unwrap();
-    let pinned = context.pinned(1 << 20).unwrap();
     let stream = context.stream().unwrap();
-    let bytes: Vec<u8> = (0..1 << 20).map(|i| (i % 253) as u8).collect();
-    pinned.write(0, &bytes).unwrap();
     let (sender, receiver) = mpsc::channel();
     stream
         .on_complete(Box::new(move || {
@@ -220,16 +172,8 @@ fn fences_callbacks_and_pinned_copies_round_trip() {
         .recv_timeout(Duration::from_secs(10))
         .expect("host callback ran");
     drop(fence);
-
-    // Copy host -> import through the pinned buffer is covered by the
-    // simulation tests; here check the pinned allocation itself round-trips
-    // bytes and becomes writable again after the stream synchronizes.
-    pinned.write(0, &vec![0; 1 << 20]).unwrap();
     stream.synchronize().unwrap();
-    let mut out = vec![0; 1 << 20];
-    pinned.read(0, &mut out).unwrap();
-    assert_eq!(out, vec![0; 1 << 20]);
-    drop((pinned, stream, context));
+    drop((stream, context));
     assert_eq!(gpu.leaked(), 0);
 }
 

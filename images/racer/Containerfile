@@ -9,10 +9,10 @@ FROM ${RUST_IMAGE} AS builder
 ARG RACER_NATIVE_RDMA=true
 # Build the `cuda` feature. On by default so one image serves GPU and CPU
 # nodes. The CUDA driver is loaded at runtime through cudarc, so the build
-# needs no CUDA toolkit and a node without a driver simply has no GPU reads.
+# needs no CUDA toolkit and a node without a driver simply has no GPU support.
 # With RACER_ENABLE_GPU=auto (the default), the dataplane touches no GPU until
-# the first gpu-read, and turns GPU reads off then if no GPU is usable. Set
-# false for a smaller image without GPU reads.
+# a request needs one, and turns the helper off then if no GPU is usable. Set
+# false for a smaller image without the GPU helper.
 ARG RACER_NATIVE_CUDA=true
 ENV RUSTFLAGS="-C force-frame-pointers=yes"
 WORKDIR /src

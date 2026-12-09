@@ -413,7 +413,7 @@ pub fn open(
 
 /// The AES-256-GCM key and 96-bit nonce that XAES-256-GCM uses for one
 /// 24-byte nonce. Lets a page be decrypted by a plain AES-256-GCM
-/// implementation, such as the GPU kernels. The key is wiped on drop.
+/// implementation, such as the sealed-page host decrypt. The key is wiped on drop.
 /// Intentionally does not implement Debug or Clone.
 pub struct DerivedPageKey {
     key: Zeroizing<[u8; 32]>,
@@ -1466,8 +1466,8 @@ pub mod identity {
                 .map_err(|_| Error::CorruptRecord)
         }
 
-        /// Derive the per-page AES-256-GCM key and nonce for offloaded page
-        /// decryption (the GPU path). Checks cache, key ID and purpose like
+        /// Derive the per-page AES-256-GCM key and nonce for a sealed-page
+        /// host decrypt. Checks cache, key ID and purpose like
         /// [`Self::open_page`]. Never exposes the epoch key itself; the
         /// derived key is valid for this one XAES nonce and wiped on drop.
         pub fn derive_page_subkey(
