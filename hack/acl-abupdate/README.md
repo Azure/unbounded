@@ -267,6 +267,72 @@ The `ACL_AB_` settings of [The images](#the-images) apply too.
 4. On a VM, `sudo /opt/unbounded/agent/bin/unbounded-agent exec -- CMD` runs a
    command in the node's nspawn machine.
 
+## Demo centerpivot by hand
+
+Run the interactive tool from the demo branch:
+
+```bash
+hack/acl-abupdate/pivot.py
+```
+
+The menu opens without a cluster. Start with **Environment > status**. On a
+free host, use **up** if you need to build and join the two VMs. With an
+existing environment, set `CP_E2E_STATE_DIR` to its **absolute** state
+directory and use its port settings. Use the same settings in every terminal.
+Run the demo when the end-to-end runner is idle: both use the same cluster,
+VMs, bridge, and Nebraska, even in different worktrees.
+
+Select **Environment > serve** once. It serves the update COSI and proxies
+Omaha using the CA the VMs already trust. It reuses a healthy Nebraska or
+creates a new pod if none exists. It won't replace a stopped or unhealthy pod.
+Leave the menu open to keep the front running. For your first walkthrough,
+choose **Walkthroughs > rolling**. Open `pivot.py watch` in a second terminal
+to follow the rollout while the first terminal runs it.
+
+| Menu | What to try |
+|---|---|
+| **Environment** | `status`, `up`, `serve`, `down`. Quitting stops a front this menu started. `down` also removes the VMs and snapshots, kind, and Nebraska; saved runs stay. |
+| **Site and nodes** | `site` prints the settings. `enable rolling` grants one slot with test timings; `enable rebuild` allows a longer restart; `enable paused` allows no new slots but keeps the reconciler running. `disable` turns the component off. `labels` and `label` show or edit managed, canary, paused, app, and track. A live Node label edit does not change its MachineConfiguration. |
+| **Observe** | `view` takes a sample; `watch` repeats it until Ctrl-C. Read the reason alongside the phase, updating taint, request, grant, hold scope, and workload availability. Match the node to its Nebraska instance. `CenterPivotReady` may be absent because the harness installs centerpivot directly. The blocked metric shows active reasons. `omaha` shows the last five request/response pairs; pick a saved run or change the limit. |
+| **Walkthroughs** | Choose any of the [seven scenarios](#scenarios). Enter takes the next step; `v` samples the rollout; `o` shows Omaha; `q` stops at that checkpoint. A wait for a short phase and the injection that depends on it run together. The controller keeps running while the menu waits. The Site and any remaining holds are left for inspection. |
+| **Recovery** | `agent 1 start` restarts the runtime-masked Trident agent; `budget release` reopens the demo PDB. After fixing the cause, `clear-hold 1` shows the reason and scope before removing the Machine state. `channel later` offers the same COSI under a later version for the next-grant demo; pause new slots first. `channel update` restores the real update version. |
+
+For example, the `silent-agent` walk ends with the canary held. Start its
+agent, inspect the node-only hold with `view`, then clear it and watch it
+retry. For a boot-failure hold, inspect the update and channel before clearing:
+that hold stops the app in every Site.
+
+### Driving the same demo from a script
+
+After `up`, keep `hack/acl-abupdate/pivot.py serve` running in one terminal.
+From the repository root in another:
+
+```bash
+pivot=hack/acl-abupdate/pivot.py
+"$pivot" enable paused                # configure the Site without starting new updates
+"$pivot" label 1 canary true
+"$pivot" label 2 track e2e
+"$pivot" labels
+"$pivot" enable rolling                # reuse the app and open the slot
+"$pivot" watch --count 3 --interval 5
+"$pivot" label 2 track -               # remove the override
+"$pivot" omaha --list                  # also works after down
+"$pivot" omaha --limit 10              # or --file PATH from the listing
+```
+
+`walk finalize-hold` prompts before restoring the joined snapshots and before
+clearing the hold. `walk finalize-hold --yes` authorizes the whole scenario,
+including the restore and recovery, and skips all pauses. Walks save the usual
+timeline, Omaha, Nebraska, and check results under `runs/`. On interruption,
+inspect the partial results and use Recovery or start a fresh walk. An
+unrecognized Node UID prevents a snapshot restore; check `status` before
+recreating that environment.
+
+`up`, `down`, and `clear-hold NODE` also require confirmation or `--yes`.
+Hold removal refuses a pending grant or unrecovered workloads and checks that
+the hold is still the one you confirmed. Stop a separately running `serve`
+before `down`. For each action's arguments, run `pivot.py COMMAND --help`.
+
 ## A/B updates by hand
 
 `abupdate.py` installs a base build of ACL in a VM, then drives Trident A/B
