@@ -489,7 +489,9 @@ def iter_weights(
     so the consumer may keep it. Without clone, a tensor views staging memory
     and must be consumed before the loader advances past the buffer's last
     tensor; sharded_state loads work that way because they copy each tensor
-    into the model at once.
+    into the model at once. A dedicated buffer closes its descriptor once its
+    read completes, so a tensor that keeps the mapping does not keep a
+    descriptor.
 
     Reads use host-read into a staging memfd and fall back to the stream when
     the dataplane refuses host-read. stats, a dict, gets counts and bytes of
@@ -543,6 +545,9 @@ def iter_weights(
             if result is not None and stats is not None:
                 stats["reads"][result.delivery] += 1
                 stats["bytes"][result.delivery] += result.length
+            if chunk.dedicated:
+                # The read is done, so only its mapping is still needed.
+                buf.close_descriptor()
             flat = staging(buf)
             for t in chunk.tensors:
                 size = t.end - t.start
@@ -552,9 +557,15 @@ def iter_weights(
                 rel = t.start - chunk.start
                 raw = flat[rel : rel + size]
                 # Realign odd offsets; copy out of staging unless clone is off.
-                if rel % DTYPES[t.dtype][0] or (clone and not chunk.dedicated):
+                cloned = rel % DTYPES[t.dtype][0] or (clone and not chunk.dedicated)
+                if cloned:
                     raw = raw.clone()
-                yield t.name, tensor(t, raw)
+                out = tensor(t, raw)
+                if not cloned and not chunk.dedicated:
+                    # A view keeps its staging buffer alive, and with it the
+                    # descriptor used to read into the buffer again.
+                    out._racer_staging = buf
+                yield t.name, out
             for t, offset, length in chunk.parts:
                 if offset == 0:
                     joined[t.name] = torch.empty(t.end - t.start, dtype=torch.uint8, device="cpu")

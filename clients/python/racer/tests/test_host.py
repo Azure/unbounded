@@ -72,13 +72,72 @@ def test_close_twice():
     b.close()
     b.close()
     assert memfds("racer-test-close") == []
-    assert b._map.closed
+    assert not mapped("racer-test-close")
     with pytest.raises(RacerError, match="closed"):
         b.fileno()
     with HostBuffer(4096, "racer-test-close") as b:
         pass
     b.close()
     assert memfds("racer-test-close") == []
+    assert not mapped("racer-test-close")
+
+
+def test_close_descriptor_keeps_the_mapping():
+    b = HostBuffer(4096, "racer-test-descriptor")
+    fd = b.fileno()
+    b.view[:3] = b"abc"
+    b.close_descriptor()
+    assert fd not in memfds("racer-test-descriptor")
+    assert memfds("racer-test-descriptor") == []
+    assert mapped("racer-test-descriptor")
+    assert bytes(b.view[:3]) == b"abc"
+    b.view[3:6] = b"def"
+    assert bytes(b.view[3:6]) == b"def"
+    with pytest.raises(RacerError, match="closed"):
+        b.fileno()
+    # Closing the descriptor again leaves the mapping alone.
+    b.close_descriptor()
+    assert memfds("racer-test-descriptor") == []
+    assert mapped("racer-test-descriptor")
+    b.close()
+    assert not mapped("racer-test-descriptor")
+    b.close()
+
+
+def test_close_descriptor_then_collection_keeps_the_mapping():
+    b = HostBuffer(4096, "racer-test-descriptor-gc")
+    view = b.view
+    view[:3] = b"abc"
+    b.close_descriptor()
+    assert memfds("racer-test-descriptor-gc") == []
+    del b
+    gc.collect()
+    assert bytes(view[:3]) == b"abc" and mapped("racer-test-descriptor-gc")
+    del view
+    gc.collect()
+    assert not mapped("racer-test-descriptor-gc")
+
+
+@pytest.mark.parametrize("release", ["close", "collect"])
+def test_closed_descriptor_is_not_closed_twice(release):
+    b = HostBuffer(4096, "racer-test-reuse")
+    fd = b.fileno()
+    b.close_descriptor()
+    other = os.memfd_create("racer-test-reuse-other", os.MFD_CLOEXEC)
+    try:
+        # Put a descriptor back at the old number, so a second close hits it.
+        os.dup2(other, fd)
+        if release == "close":
+            b.close()
+        del b
+        gc.collect()
+        assert os.fstat(fd)
+    finally:
+        for x in {fd, other}:
+            try:
+                os.close(x)
+            except OSError:
+                pass
 
 
 @pytest.mark.parametrize("collect", [False, True])

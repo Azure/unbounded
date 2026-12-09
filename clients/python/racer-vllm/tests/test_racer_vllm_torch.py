@@ -305,15 +305,15 @@ def test_staging_lifetime(server, uri, plan_pages, clone):
         dedicated = sum(c.dedicated for c in chunks)
         assert dedicated
         if clone:
-            # Cloned tensors copy out of the shared staging buffers, so only the
-            # dedicated buffers remain mapped while the tensors live.
-            assert memfds() - base_fds == dedicated
+            # Cloned tensors copy out of the shared staging buffers, so live
+            # dedicated tensors keep their mappings but no descriptors.
+            assert memfds() - base_fds == 0
             assert mappings() - base_maps == dedicated
         else:
-            # Views keep the reusable staging buffers mapped as well.
-            live = dedicated + 2
-            assert memfds() - base_fds == live
-            assert mappings() - base_maps == live
+            # Views keep the reusable staging buffers and their descriptors,
+            # but dedicated tensors keep only their mappings.
+            assert memfds() - base_fds == 2
+            assert mappings() - base_maps == dedicated + 2
     del got
     gc.collect()
     assert memfds() == base_fds
