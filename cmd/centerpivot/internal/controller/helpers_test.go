@@ -144,18 +144,29 @@ func stateOf(t *testing.T, c client.Client, name string) State {
 	return StateOf(machineOf(t, c, name))
 }
 
-// fakeNebraska answers every update check with result, and every report of a
-// failed update with reportErr.
+// fakeNebraska answers every update check with result, as Nebraska would: a
+// grant of the version the node already runs is no update. It answers every
+// report of a failed update with reportErr, and of a finished one with
+// successErr.
 type fakeNebraska struct {
-	result    omaha.Result
-	err       error
-	checks    []omaha.Check
-	reportErr error
-	failures  []omaha.Check
+	result     omaha.Result
+	err        error
+	checks     []omaha.Check
+	reportErr  error
+	failures   []omaha.Check
+	successErr error
+	// successes are the reports of finished updates, and successFrom the
+	// version each reports the node updated from.
+	successes   []omaha.Check
+	successFrom []string
 }
 
 func (f *fakeNebraska) UpdateCheck(_ context.Context, _ string, check omaha.Check) (omaha.Result, error) {
 	f.checks = append(f.checks, check)
+
+	if f.err == nil && f.result.Kind == omaha.Granted && f.result.Version == check.Version {
+		return omaha.Result{Kind: omaha.NoUpdate}, nil
+	}
 
 	return f.result, f.err
 }
@@ -164,6 +175,13 @@ func (f *fakeNebraska) ReportFailure(_ context.Context, _ string, check omaha.Ch
 	f.failures = append(f.failures, check)
 
 	return f.reportErr
+}
+
+func (f *fakeNebraska) ReportSuccess(_ context.Context, _ string, check omaha.Check, from string) error {
+	f.successes = append(f.successes, check)
+	f.successFrom = append(f.successFrom, from)
+
+	return f.successErr
 }
 
 // fakeDrainer drains as told: its node's pods belong to workloads, and

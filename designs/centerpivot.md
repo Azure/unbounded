@@ -81,6 +81,13 @@ points at a version, and has rollout settings (Nebraska's
    `0.0.0`, which is always offered an update. Semver ignores build metadata
    when comparing, so the part that changes with each build must be in the
    main version or the prerelease, not after a `+`.
+7. **The end of an update can take the next grant.** After the restart, the
+   agent reports the update finished and checks for an update in one request
+   (`complete_after_reboot` in Trident's `core/nebraska/client.rs`). Nebraska
+   records the end first, then answers the check, so if the node reached a
+   floor, or the channel moved during the update, that check takes the node's
+   next grant. The agent doesn't act on it, and doesn't stop if the report
+   can't be delivered.
 
 So anyone who sends a check on a node's behalf must send exactly what the
 node's agent sends, and must act on a grant right away.
@@ -241,11 +248,12 @@ than reading it once.
    records it in the node's state, with the time, before sending it; if the
    result is lost, it sends the same check again, which Nebraska answers with
    the same grant, and keeps the recorded time. It never sends pings or
-   progress events; the only event it sends is the one that ends a grant
-   (section 4.7). Nebraska records the service's IP address for the node until
-   the agent's next check. With no update, or a refusal, it gives the slot
-   back. With "update in progress", it ends that update (section 4.7) and
-   gives the slot back.
+   progress events; the only events it sends are the one that ends a grant
+   (section 4.7), and the end of an update the agent's report missed (step 9).
+   Nebraska records the service's IP address for the node until the agent's
+   next check. With no update, or a refusal, it gives the slot back. With
+   "update in progress", it ends that update (section 4.7) and gives the slot
+   back.
 4. **Stage.** With a grant for version V, it writes a `stage` request at once.
    The agent's own check gets the same grant, and it downloads V into the
    unused copy while the node keeps running.
@@ -259,10 +267,18 @@ than reading it once.
    the restart (section 4.8), it writes `finalize`. Otherwise it ends the
    grant instead.
 7. **Restart.** The agent restarts the node into V, commits, writes
-   `update-commit-status`, and tells Nebraska the update finished.
+   `update-commit-status`, and tells Nebraska the update finished, with an
+   update check of its own (section 2.2).
 8. **Check.** The service waits until the commit status is `Success`, the
    node's `agent-info` shows V, and the Node is Ready.
-9. **Recover.** It removes its taint, then waits until the Deployments,
+9. **Recover.** It removes its taint, and confirms how Nebraska recorded the
+   update's end, with one more check as the node, at V, recorded before it's
+   sent as in step 3. With no update, Nebraska recorded it. With a grant, the
+   agent's report took the node's next update, which nothing would finish, so
+   the service ends it (section 4.7); the node is checked again when it's due.
+   With "update in progress", the agent's report didn't reach Nebraska, so the
+   service reports the update finished itself, with the agent's event but
+   without its check. Then it waits until the Deployments,
    StatefulSets, and ReplicaSets whose pods it moved have as many pods
    available as before the drain, or as many as they now want, if that's
    fewer, as after a scale-down. Then it waits a settle time, and gives the
@@ -286,8 +302,9 @@ sequenceDiagram
     Service->>API: 6. finalize request (V)
     Note over Agent: 7. the node restarts into V
     Agent->>API: agent-info (V), commit Success
-    Agent->>Nebraska: update finished
+    Agent->>Nebraska: update finished, and an update check
     Service->>API: 8. check commit, version, Ready
+    Service->>Nebraska: 9. update check as the node, at V
     Service->>API: 9. remove the taint, wait for workloads, free the slot
 ```
 
@@ -329,7 +346,7 @@ stateDiagram-v2
 | Draining | Taints the node, and evicts its pods. | All pods moved and time left: Finalizing. | At the drain deadline, or with too little time left: removes the taint, and goes back to Idle. |
 | Finalizing | Writes `finalize`. | `Success`: Restarting. `AlreadyAtTarget`: Recovering. A failure, including `NotStaged`: Idle. | As in Staging, with the finalize deadline; holds the node, keeping the taint. |
 | Restarting | Waits for the commit, the version, and Ready. | All three: Recovering. | At the restart deadline: holds the node, and stops its app. |
-| Recovering | Removes its taint, and waits for the moved workloads, then the settle time. | Both: Idle, and the slot frees. | At the recovery deadline: holds the node, and stops its app. |
+| Recovering | Removes its taint, confirms the update's end with Nebraska (section 4.4), and waits for the moved workloads, then the settle time. | Both: Idle, and the slot frees. | At the recovery deadline: holds the node, and stops its app. |
 | Held | As Idle. | A person clears the hold. | As Idle. |
 
 Every way back to Idle or Held, except a finished update, ends the node's
@@ -410,10 +427,15 @@ The service ends a grant when:
    rebuilt or gone;
 4. it holds the node;
 5. its update check finds "update in progress", from an update interrupted
-   earlier, or gets no answer, in case the check reached Nebraska.
+   earlier, or gets no answer, in case the check reached Nebraska;
+6. its check after the restart finds that the agent's report of the update's
+   end took the node's next grant (section 4.4), or isn't answered before the
+   node finishes recovering, in case it took one.
 
 Each ended grant is recorded in Nebraska as a failed update of that node
-(section 5.3).
+(section 5.3). For a grant the agent's report took, that's a failed update of
+the next version, and in safe mode Nebraska counts it as that version's first
+attempt, which lifts safe mode's one-at-a-time limit for it (section 5.1).
 
 ### 4.8 Timing
 
@@ -580,6 +602,23 @@ whether the first version needs it.
    - Until then: the service checks each request the way the agent does
      before writing it, and the status deadline catches anything else.
    - The first version needs it: no.
+6. **Report an update's end without an update check.**
+   - The ask: in annotation mode, report the update finished without the
+     update check `complete_after_reboot` sends with it, and report the commit
+     `Success` only once Nebraska has acknowledged the end, or say in the
+     commit status that it didn't.
+   - Why: the check can take the node's next grant, at a floor or when the
+     channel moved during the update, which nothing finishes; the node may
+     wait for its Site's slot longer than Nebraska's update timeout, and in
+     safe mode a timeout can turn the group's updates off in every cluster. A
+     report that never reaches Nebraska leaves the update in progress, with
+     the same risk.
+   - Until then: the service confirms each update's end with a check of its
+     own, ends a grant the report took, and reports an end Nebraska missed
+     (section 4.4). Nebraska records each grant ended this way as a failed
+     update of the next version, and safe mode counts it as that version's
+     first attempt (section 4.7).
+   - The first version needs it: yes, where groups use floors or safe mode.
 
 ### 5.2 ACL images
 
@@ -691,6 +730,9 @@ whether the first version needs it.
    6. **Rebuild:** a Machine whose Node is gone uses a slot, a node rebuilt
       while it stages starts its update over, and both update from their new
       machines.
+   7. **Next grant:** the channel moves to a later version while a node
+      finalizes, so the agent's report that it updated takes a grant of that
+      version, which the service ends.
 
    Rolling also checks that a held MachineOperation doesn't keep a node from
    updating, and an unfinished one uses a slot, so with `maxUnavailable` 1 no
@@ -699,8 +741,8 @@ whether the first version needs it.
    Each also checks Nebraska: the service's check and the agent's are one
    instance per node, and a grant the service ends shows as a failure, not a
    timeout.
-3. **Cases that need many nodes, apps, or channel moves**, such as rollout
-   limits, floors, and several apps, are unit tests, with the fakes of item 1.
+3. **Cases that need many nodes or apps**, such as rollout limits, floors, and
+   several apps, are unit tests, with the fakes of item 1.
 
 ## 7. Open questions
 
@@ -827,8 +869,9 @@ An example `state`, with the request the agent is carrying out:
 ```
 
 `grant` is the update check that took the grant, which the event that ends it
-repeats. `endGrant`, in the same form, is a grant still to end, and `heldApp`
-is the app ID a hold stops.
+repeats. `confirm`, in the same form, is the check after the restart that
+confirms how Nebraska recorded the update's end (section 4.4). `endGrant` is a
+grant still to end, and `heldApp` is the app ID a hold stops.
 
 ### Permissions
 

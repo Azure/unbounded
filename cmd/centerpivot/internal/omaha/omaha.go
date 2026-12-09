@@ -5,9 +5,9 @@
 // exactly like trident-acl-agent's own (its core/nebraska/wire.rs), so
 // Nebraska sees one instance per node, whichever of the two sends them.
 //
-// It sends two requests: an update check, which in Nebraska grants the node
-// an update when there is one, and the agent's report that an update failed,
-// which ends that grant. Pings and progress events belong to the agent.
+// It sends an update check, which in Nebraska grants the node an update when
+// there is one, and the agent's reports that an update failed, which ends that
+// grant, or finished. Pings and progress events belong to the agent.
 package omaha
 
 import (
@@ -117,6 +117,28 @@ func (c *Client) ReportFailure(ctx context.Context, check Check) error {
 	return acknowledged(data, check.AppID)
 }
 
+// ReportSuccess tells Nebraska that the update the node was granted finished,
+// with the node now running check's version, upgraded from version from. It
+// sends the event the agent sends after its restart (complete_after_reboot in
+// its core/nebraska/client.rs), but without the update check the agent sends
+// with it, which could take the node's next grant.
+//
+// As with ReportFailure, Nebraska records the event only while the node has an
+// update in progress.
+func (c *Client) ReportSuccess(ctx context.Context, check Check, from string) error {
+	body, err := requestBody(check, &event{Type: eventTypeUpdateComplete, Result: eventResultSuccessReboot, PreviousVersion: from})
+	if err != nil {
+		return err
+	}
+
+	data, err := c.post(ctx, check.Server, body)
+	if err != nil {
+		return fmt.Errorf("report a finished update: %w", err)
+	}
+
+	return acknowledged(data, check.AppID)
+}
+
 func (c *Client) post(ctx context.Context, server string, body []byte) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, server, bytes.NewReader(body))
 	if err != nil {
@@ -143,11 +165,12 @@ func (c *Client) post(ctx context.Context, server string, body []byte) ([]byte, 
 	return data, nil
 }
 
-// The Omaha event that reports a failed update: update complete, with an
-// error result.
+// The Omaha events that report an update's end, as the agent writes them:
+// update complete, with an error result, or with a success after a restart.
 const (
-	eventTypeUpdateComplete = "3"
-	eventResultError        = "0"
+	eventTypeUpdateComplete  = "3"
+	eventResultError         = "0"
+	eventResultSuccessReboot = "2"
 )
 
 type event struct {

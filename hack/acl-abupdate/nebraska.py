@@ -253,6 +253,19 @@ class Nebraska:
         return App(id=app_id, name=name, track=track, group_id=group["id"], channel_id=channel["id"],
                    package_id=package["id"], version=version)
 
+    def add_package(self, app: App, *, version: str, base_url: str, filename: str, size: int, sha384: str) -> str:
+        """Another package of the app's, as version, which its channel offers only once
+        point_channel points it there. Returns the package's ID."""
+        package = self.request("POST", f"/api/apps/{app.id}/packages", package_payload(
+            app.id, version=version, base_url=base_url, filename=filename, size=size, sha384=sha384))
+        self.log(f"Nebraska app {app.name} has a package of {version} too")
+        return str(package["id"])
+
+    def point_channel(self, app: App, package_id: str) -> None:
+        """Point the app's channel at the package, which its nodes are then offered."""
+        self.request("PUT", f"/api/apps/{app.id}/channels/{app.channel_id}",
+                     channel_payload(app.id, app.name, package_id))
+
     def instances(self, app: App) -> list[dict[str, Any]]:
         """The group's instances: each node that sent an update check, the service's or its agent's.
         The list has a row for each app an instance checked in to, so only the app's own are kept."""

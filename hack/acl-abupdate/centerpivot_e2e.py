@@ -276,6 +276,16 @@ def image_version(row: dict[str, Any]) -> str:
     return f"3.{row['tag']}" if BUILD_TAG.fullmatch(str(row.get("tag", ""))) else ""
 
 
+def later_version(version: str) -> str:
+    """A version Nebraska orders after version, for a package no node installs: its patch number,
+    a build's number that day, plus 1000."""
+    core = version.split("+", 1)[0].split("-", 1)[0]
+    parts = core.split(".")
+    if len(parts) != 3 or not all(part.isdigit() for part in parts):
+        raise StepError(f"{version!r} isn't a semver version")
+    return f"{parts[0]}.{parts[1]}.{int(parts[2]) + 1000}"
+
+
 def center_pivot(server: str, app_id: str, settings: dict[str, Any]) -> dict[str, Any]:
     return {"enabled": True, "nebraskaURL": server, "caConfigMap": CA_CONFIGMAP,
             "apps": [{"name": APP_NAME, "appID": app_id, "defaultTrack": TRACK}], **settings}
@@ -385,6 +395,7 @@ def node_view(node: dict[str, Any] | None, machine: dict[str, Any] | None) -> di
         "attempts": state.get("attempts", 0),
         "heldApp": state.get("heldApp", ""),
         "grant": bool(state.get("grant")),
+        "confirm": bool(state.get("confirm")),
         "endGrant": bool(state.get("endGrant")),
         "workloads": len(state.get("workloads") or []),
         "uid": (node or {}).get("metadata", {}).get("uid", ""),
@@ -1533,6 +1544,42 @@ def rebuild(ctx: Context) -> None:
         ctx.check_updated(vm)
         ctx.check_agent_follows(vm, machines[vm.name])
     ctx.check_one_instance_each([ctx.a, ctx.b])
+
+
+@scenario("next-grant", "The agent's report that a node updated takes a grant of the version the channel moved to "
+                        "meanwhile, which centerpivot ends, without updating the node again")
+def next_grant(ctx: Context) -> None:
+    # Only the first node updates, and only once: it's paused as it finalizes, so no slot starts an
+    # update to the later version, which no image has.
+    ctx.label(ctx.b, PAUSED_LABEL)
+    ctx.enable()
+    assert ctx.app is not None
+    later = later_version(ctx.target)
+    with Monitor(ctx.e2e) as ctx.monitor:
+        ctx.wait(f"{ctx.a.name} to finalize", ctx.phase(ctx.a, "Finalizing", "Restarting"))
+        ctx.label(ctx.a, PAUSED_LABEL)
+        package = ctx.e2e.nebraska.add_package(
+            ctx.app, version=later, base_url=ctx.front.image_url(""), filename=ctx.update["filename"],
+            size=ctx.update["size"], sha384=ctx.update["sha384"])
+        ctx.e2e.nebraska.point_channel(ctx.app, package)
+        log(f"the channel offers {later} now, so the agent's report that {ctx.a.name} updated takes a grant of it")
+        ctx.wait(f"{ctx.a.name} to update", ctx.updated(ctx.a))
+    view = ctx.monitor.latest()["nodes"][ctx.a.name]
+    ctx.expect(ctx.a.version() == ctx.target, f"{ctx.a.name} booted {ctx.target}", f"it runs {ctx.a.version()}")
+    ctx.expect(not view["grant"] and not view["confirm"] and not view["endGrant"],
+               f"{ctx.a.name} has no grant left, and none to end", str(view))
+    history = ctx.instances().get(view["machineId"], {}).get("history", [])
+    names = str([nebraska.status_name(status) for status in history])
+    after = history[history.index(nebraska.STATUS_COMPLETE) + 1:] if nebraska.STATUS_COMPLETE in history else []
+    ctx.expect(nebraska.STATUS_UPDATE_GRANTED in after,
+               f"the agent's report that {ctx.a.name} updated took a grant of {later}", names)
+    ctx.expect(after[-1:] == [nebraska.STATUS_ERROR], "centerpivot ended that grant, which Nebraska has as failed", names)
+    ended = ctx.e2e.kubectl_json("get", "events", "-A", "--field-selector", "reason=NextGrantEnded")
+    ctx.expect(any((event.get("involvedObject") or {}).get("name") == ctx.a.name for event in ended.get("items", [])),
+               f"an Event on {ctx.a.name} says why its grant was ended", "")
+    seen = phases_seen(ctx.monitor.all(), ctx.b.name)
+    ctx.expect(not set(seen) & UPDATING_PHASES, f"the paused {ctx.b.name} got no slot", str(seen))
+    ctx.check_one_instance_each([ctx.a])
 
 
 # ---------------------------------------------------------------------------------------------

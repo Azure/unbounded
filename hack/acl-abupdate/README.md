@@ -217,6 +217,7 @@ Nebraska starts empty at each `run`.
 | `finalize-hold` | Once the canary stages, its PodDisruptionBudget holds the drain up while its `trident-acl-agent` is stopped, then lets it go, so the finalize goes unanswered. The hold is cleared, as a person would, while the other node stages. | The canary is held, alone, keeping its taint, without a request, and its grant is ended; it keeps its slot until the workloads it moved recover, and then the other node gets one though the canary is still held; once cleared, the canary updates too; the Deployment stays available. |
 | `boot-failure` | The canary node's first boot of the new version fails, with `abupdate.py fail-next-boot`, and the firmware falls back to the old one. | The canary is held, which stops its app; it runs the old version; the other node gets no slot. |
 | `rebuild` | A new version of the nodes' MachineConfiguration differs in one label. The other node is assigned it, and its Node deleted, before centerpivot is on; the canary is assigned it, and its Node deleted, while it stages. Each repaves into a new nspawn machine. | While the other node's Machine has no Node, the canary gets no slot; the canary's update ends when its Node is rebuilt, its grant is ended, and its new Node never gets the old request; both nodes then update from their new machines, and `trident-acl-agent` reads each new machine's kubelet certificate. |
+| `next-grant` | While the first node finalizes, Nebraska's channel moves to a later version, with a package no node installs, and the node is paused so it doesn't update again. The other node is paused. | The agent's report that the node updated takes a grant of the later version, after Nebraska has the update `Complete`; centerpivot's check after the restart finds it and ends it, which Nebraska has as failed, with an Event on the node; the node runs the update and has no grant left; the paused node gets no slot. |
 
 Trident 0.30.0 didn't detect the fallback (microsoft/trident#956):
 `trident-acl-agent` reported the commit a success, and centerpivot held the
@@ -225,8 +226,8 @@ Trident 0.31.0, in the ACL builds from November 28, detects it: the agent
 reports that the host booted from the old copy's partition, and centerpivot
 holds the node at once. `boot-failure` accepts both.
 
-Cases that need many nodes, apps, or channel moves, such as rollout limits,
-floors, and several apps, are unit tests of centerpivot's controller.
+Cases that need many nodes or apps, such as rollout limits, floors, and several
+apps, are unit tests of centerpivot's controller.
 
 ### Artifacts
 

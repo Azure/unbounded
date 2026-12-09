@@ -58,9 +58,16 @@ type State struct {
 	TargetVersion string `json:"targetVersion,omitempty"`
 	// Attempts counts the failed attempts at TargetVersion.
 	Attempts int `json:"attempts,omitempty"`
-	// Grant is the Nebraska grant the update holds, until the agent reports
-	// the update finished.
+	// Grant is the Nebraska grant the update holds, until Nebraska is seen to
+	// have recorded the update's end.
 	Grant *Grant `json:"grant,omitempty"`
+	// Confirm is the check, as the node at the version it restarted into,
+	// that finds how Nebraska recorded the update's end. trident-acl-agent
+	// reports the update finished together with an update check of its own,
+	// which can take the node's next grant, and a report that doesn't reach
+	// Nebraska leaves the update in progress. It's recorded before it's sent,
+	// since it can take a grant too.
+	Confirm *Grant `json:"confirm,omitempty"`
 	// EndGrant is a grant the service still has to end, by reporting its
 	// update failed. Every update that stops without finishing leaves one.
 	// The node gets no slot until it is ended.
@@ -200,7 +207,7 @@ func (s State) held(now time.Time, reason string, keepTaint bool) State {
 	s.Reason = reason
 	s.KeepTaint = keepTaint
 	s.HeldApp = ""
-	s.EndGrant, s.Grant = s.grantToEnd(), nil
+	s.EndGrant, s.Grant, s.Confirm = s.grantToEnd(), nil, nil
 
 	return s
 }
@@ -216,12 +223,34 @@ func (s State) heldApp(now time.Time, reason string) State {
 	return s
 }
 
+// grantToEnd returns the grant an update that stops now leaves to end. A
+// confirmation not yet sent comes first: it's the node's check at the version
+// it restarted into, and Nebraska ends whatever update the node has in
+// progress, whichever version the report names.
 func (s State) grantToEnd() *Grant {
-	if s.Grant != nil {
-		return s.Grant
+	for _, grant := range []*Grant{s.Confirm, s.Grant, s.EndGrant} {
+		if grant != nil {
+			return grant
+		}
 	}
 
-	return s.EndGrant
+	return nil
+}
+
+// confirmation returns the check that confirms how Nebraska recorded the end of
+// the update: the grant's, as the node at the version it restarted into. Its
+// time is when the finalize was requested, which is before any grant the
+// agent's report of the update's end can take.
+func (s State) confirmation() *Grant {
+	if s.Grant == nil {
+		return nil
+	}
+
+	confirm := *s.Grant
+	confirm.Version = s.TargetVersion
+	confirm.At = s.RequestedAt
+
+	return &confirm
 }
 
 // grantedAt returns when the update's grant was taken, or the zero time,

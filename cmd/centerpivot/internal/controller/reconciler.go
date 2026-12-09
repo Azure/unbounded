@@ -573,10 +573,11 @@ func (r *Reconciler) restarting(p *pass) (State, time.Duration, error) {
 	if len(missing) == 0 {
 		r.event(p, corev1.EventTypeNormal, "Updated", "the node runs "+s.TargetVersion)
 
-		// The agent reported the update finished, which ended the grant.
+		// The agent reported the update finished, which ends the grant if
+		// the report reached Nebraska. Recovering confirms it.
 		s.Phase = PhaseRecovering
 		s.Since = p.now
-		s.Grant = nil
+		s.Confirm = s.confirmation()
 		s.Reason = ""
 
 		return s, 0, nil
@@ -589,10 +590,19 @@ func (r *Reconciler) restarting(p *pass) (State, time.Duration, error) {
 	return s, pollInterval, nil
 }
 
-// recovering waits for the workloads the drain moved to recover, and then
-// the settle time, before giving the slot back.
+// recovering confirms how Nebraska recorded the update's end, and waits for
+// the workloads the drain moved to recover, and then the settle time, before
+// giving the slot back. A confirmation Nebraska doesn't answer is tried again
+// at each pass meanwhile; one still not sent when the node leaves Recovering
+// is left to end, in case it holds a grant.
 func (r *Reconciler) recovering(ctx context.Context, p *pass) (State, time.Duration, error) {
 	s := p.state
+
+	if s.Confirm != nil {
+		if err := r.confirm(ctx, p, &s); err != nil {
+			log.FromContext(ctx).Error(err, "Confirming the update's end with Nebraska failed; trying again at the next pass")
+		}
+	}
 
 	outcome, wait, err := r.settle(ctx, p, &s)
 	if err != nil {
@@ -605,6 +615,10 @@ func (r *Reconciler) recovering(ctx context.Context, p *pass) (State, time.Durat
 
 		return s.heldApp(p.now, "the workloads moved off the node didn't recover in time"), 0, nil
 	case settling:
+		if s.Confirm != nil {
+			wait = min(wait, pollInterval)
+		}
+
 		return s, wait, nil
 	}
 
@@ -613,6 +627,51 @@ func (r *Reconciler) recovering(ctx context.Context, p *pass) (State, time.Durat
 	s.RecoveredAt = time.Time{}
 
 	return s.idle(p.now, "updated to "+s.TargetVersion), 0, nil
+}
+
+// confirm sends the check the restart recorded, and acts on Nebraska's
+// answer. With no update, Nebraska recorded the update's end. A grant means
+// the agent's own report of the end took the node's next update, which is
+// ended: the node is checked again when it's due, with a slot. An update still
+// in progress means the agent's report didn't reach Nebraska, so it's reported
+// finished.
+func (r *Reconciler) confirm(ctx context.Context, p *pass, s *State) error {
+	confirm := s.Confirm.check()
+
+	result, err := r.updateCheck(ctx, p, confirm)
+	if err != nil {
+		return fmt.Errorf("confirm the update's end: %w", err)
+	}
+
+	switch result.Kind {
+	case omaha.Granted:
+		r.event(p, corev1.EventTypeNormal, "NextGrantEnded", fmt.Sprintf(
+			"the agent's report that the node runs %s took a grant of %s, which is ended; the node is checked again when it's due",
+			s.TargetVersion, result.Version))
+
+		s.EndGrant = s.Confirm
+	case omaha.InProgress:
+		from := confirm.Version
+		if s.Grant != nil {
+			from = s.Grant.Version
+		}
+
+		ca, err := r.ca(ctx, p.settings)
+		if err != nil {
+			return err
+		}
+
+		if err := r.Nebraska.ReportSuccess(ctx, ca, confirm, from); err != nil {
+			return fmt.Errorf("report the update finished: %w", err)
+		}
+
+		r.event(p, corev1.EventTypeNormal, "UpdateReported",
+			"Nebraska still had the update in progress, as the agent's report didn't reach it, so it was reported finished")
+	}
+
+	s.Grant, s.Confirm = nil, nil
+
+	return nil
 }
 
 // afterStop keeps the slot of an Idle or Held node whose update stopped after

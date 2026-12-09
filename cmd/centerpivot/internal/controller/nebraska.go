@@ -16,11 +16,12 @@ import (
 )
 
 // Nebraska sends update checks, and reports failed updates to end their
-// grants. ca holds the PEM certificates that sign Nebraska's; with none, the
-// system's are used.
+// grants, and finished ones its agent couldn't report. ca holds the PEM
+// certificates that sign Nebraska's; with none, the system's are used.
 type Nebraska interface {
 	UpdateCheck(ctx context.Context, ca string, check omaha.Check) (omaha.Result, error)
 	ReportFailure(ctx context.Context, ca string, check omaha.Check) error
+	ReportSuccess(ctx context.Context, ca string, check omaha.Check, from string) error
 }
 
 // nebraskaTimeout bounds one request.
@@ -51,6 +52,16 @@ func (n *HTTPNebraska) ReportFailure(ctx context.Context, ca string, check omaha
 	}
 
 	return client.ReportFailure(ctx, check)
+}
+
+// ReportSuccess implements Nebraska.
+func (n *HTTPNebraska) ReportSuccess(ctx context.Context, ca string, check omaha.Check, from string) error {
+	client, err := n.client(ca)
+	if err != nil {
+		return err
+	}
+
+	return client.ReportSuccess(ctx, check, from)
 }
 
 // certPool returns the PEM certificates in ca as a pool.

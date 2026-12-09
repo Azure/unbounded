@@ -143,6 +143,46 @@ func TestReportFailureSendsTheAgentsFailedEvent(t *testing.T) {
 	assert.Equal(t, "202606.15.0", app.Events[0].PreviousVersion)
 }
 
+func TestReportSuccessSendsTheAgentsCompletedEventWithoutACheck(t *testing.T) {
+	t.Parallel()
+
+	var received []byte
+
+	server := serve(t, http.StatusOK, nebraskaResponse(`<app appid="`+appID+`" status="ok"><event status="ok"></event></app>`), &received)
+	client := &Client{HTTP: server.Client()}
+
+	updated := check(server.URL)
+	updated.Version = "202606.29.0"
+	require.NoError(t, client.ReportSuccess(t.Context(), updated, "202606.15.0"))
+
+	// The event the agent's complete_after_reboot sends, update complete with
+	// a success after a restart, but without its update check, which could
+	// take the node's next grant.
+	var got struct {
+		Apps []struct {
+			Version     string    `xml:"version,attr"`
+			UpdateCheck *struct{} `xml:"updatecheck"`
+			Ping        *struct{} `xml:"ping"`
+			Events      []struct {
+				Type            string `xml:"eventtype,attr"`
+				Result          string `xml:"eventresult,attr"`
+				PreviousVersion string `xml:"previousversion,attr"`
+			} `xml:"event"`
+		} `xml:"app"`
+	}
+	require.NoError(t, xml.Unmarshal(received, &got))
+	require.Len(t, got.Apps, 1)
+
+	app := got.Apps[0]
+	assert.Equal(t, "202606.29.0", app.Version, "the version the node runs now")
+	assert.Nil(t, app.UpdateCheck)
+	assert.Nil(t, app.Ping)
+	require.Len(t, app.Events, 1)
+	assert.Equal(t, "3", app.Events[0].Type)
+	assert.Equal(t, "2", app.Events[0].Result)
+	assert.Equal(t, "202606.15.0", app.Events[0].PreviousVersion)
+}
+
 func TestReportFailureAnswers(t *testing.T) {
 	t.Parallel()
 

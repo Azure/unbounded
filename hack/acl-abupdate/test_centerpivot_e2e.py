@@ -179,6 +179,7 @@ class SampleTest(unittest.TestCase):
                  "targetVersion": "3.0.2"}
         view = e2e.node_view(node(tainted=True), machine(state))
         self.assertEqual((view["phase"], view["attempts"], view["grant"], view["endGrant"]), ("Draining", 1, True, False))
+        self.assertFalse(view["confirm"])
         self.assertEqual(view["targetVersion"], "3.0.2")
         self.assertTrue(view["tainted"] and view["ready"])
         self.assertEqual((view["version"], view["machineId"]), ("3.0.1", "id-acl-e2e-1"))
@@ -243,6 +244,12 @@ class SampleTest(unittest.TestCase):
     def test_update_id(self) -> None:
         self.assertEqual(e2e.update_id(json.dumps({"nodeUpdateId": "u-1", "operation": "stage"})), "u-1")
         self.assertEqual(e2e.update_id(""), "")
+
+    def test_later_version(self) -> None:
+        self.assertEqual(e2e.later_version("3.20261129.1"), "3.20261129.1001")
+        self.assertEqual(e2e.later_version("3.20261129.1-rc.1+build"), "3.20261129.1001")
+        with self.assertRaises(StepError):
+            e2e.later_version("3.20261129")
         self.assertEqual(e2e.update_id("not json"), "")
         self.assertEqual(e2e.update_id("[]"), "")
 
@@ -262,7 +269,8 @@ class CommandTest(unittest.TestCase):
         self.assertEqual(parser.parse_args(["run", "rolling", "boot-failure"]).scenarios, ["rolling", "boot-failure"])
         self.assertTrue(parser.parse_args(["test", "--keep"]).keep)
         self.assertEqual(list(e2e.SCENARIOS),
-                         ["rolling", "silent-agent", "blocked-drain", "finalize-hold", "boot-failure", "rebuild"])
+                         ["rolling", "silent-agent", "blocked-drain", "finalize-hold", "boot-failure", "rebuild",
+                          "next-grant"])
         self.assertEqual(parser.parse_args(["run", "rebuild"]).scenarios, ["rebuild"])
 
     def test_vm(self) -> None:
@@ -410,6 +418,27 @@ class NebraskaPayloadTest(unittest.TestCase):
         server.request = lambda method, path, body=None: rows  # type: ignore[method-assign]
         app = nebraska.App(id="app-1", name="x", track="e2e", group_id="g", channel_id="c", package_id="p", version="1")
         self.assertEqual([(row["id"], row["application"]["status"]) for row in server.instances(app)], [("a", 3), ("b", 4)])
+
+    def test_moving_the_channel(self) -> None:
+        calls: list[tuple[str, str, dict | None]] = []
+
+        def request(method: str, path: str, body: dict | None = None) -> dict:
+            calls.append((method, path, body))
+            return {"id": "package-2"}
+
+        server = nebraska.Nebraska(name="neb", port=18000, work_dir=Path("/nonexistent"), run=subprocess.run,
+                                   log=lambda _: None)
+        server.request = request  # type: ignore[method-assign]
+        app = nebraska.App(id="app-1", name="x", track="e2e", group_id="g", channel_id="c", package_id="p", version="1")
+
+        package = server.add_package(app, version="3.20261129.1001", base_url="https://h:1/images/",
+                                     filename="acl.cosi", size=1, sha384=SHA384)
+        server.point_channel(app, package)
+
+        self.assertEqual([(method, path) for method, path, _ in calls],
+                         [("POST", "/api/apps/app-1/packages"), ("PUT", "/api/apps/app-1/channels/c")])
+        self.assertEqual(calls[0][2]["version"], "3.20261129.1001")  # type: ignore[index]
+        self.assertEqual(calls[1][2], nebraska.channel_payload("app-1", "x", "package-2"))
 
     def test_pod(self) -> None:
         calls: list[list[str]] = []

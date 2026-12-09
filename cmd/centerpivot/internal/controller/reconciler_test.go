@@ -316,10 +316,18 @@ func TestAnUpdateFromCheckToIdle(t *testing.T) {
 
 	state = h.runTo(PhaseRecovering)
 	assert.False(t, h.tainted(), "the taint goes before the workloads recover")
-	assert.Nil(t, state.Grant, "the agent's commit ended the grant")
+	assert.NotNil(t, state.Grant, "held until Nebraska is seen to have recorded the update's end")
+	require.NotNil(t, state.Confirm, "the check that confirms it is recorded before it's sent")
+	assert.Equal(t, newer, state.Confirm.Version, "as the node at the version it restarted into")
+	assert.Len(t, h.nebraska.checks, 1)
 	assert.Empty(t, h.r.Wake, "the node still uses its slot")
 
-	assert.Equal(t, PhaseRecovering, h.reconcile().Phase, "the workloads haven't recovered")
+	state = h.reconcile()
+	assert.Equal(t, PhaseRecovering, state.Phase, "the workloads haven't recovered")
+	require.Len(t, h.nebraska.checks, 2)
+	assert.Equal(t, newer, h.nebraska.checks[1].Version)
+	assert.Nil(t, state.Grant, "Nebraska has no update in progress, and grants none")
+	assert.Nil(t, state.Confirm)
 
 	h.drainer.recovered = true
 	state = h.reconcile()
@@ -334,8 +342,92 @@ func TestAnUpdateFromCheckToIdle(t *testing.T) {
 	assert.Zero(t, state.Attempts)
 	assert.Nil(t, state.EndGrant)
 	assert.Empty(t, h.nebraska.failures, "a finished update leaves no grant to end")
+	assert.Empty(t, h.nebraska.successes, "the agent reported it finished")
 	assert.NotContains(t, h.node().Annotations, Keys.Request, "an Idle node carries no request")
 	assert.Len(t, h.r.Wake, 1, "the freed slot wakes the scheduler")
+}
+
+// TestConfirmingTheUpdatesEnd checks what the check after the restart does
+// with each of Nebraska's answers: trident-acl-agent reports the update
+// finished together with an update check of its own, which can take the
+// node's next grant, and its report can fail to reach Nebraska.
+func TestConfirmingTheUpdatesEnd(t *testing.T) {
+	t.Parallel()
+
+	const next = "202607.13.0"
+
+	t.Run("the agent's report took the next grant", func(t *testing.T) {
+		t.Parallel()
+
+		h := newHarness(t)
+		h.runTo(PhaseRecovering)
+
+		// The channel moved during the update, or the node reached a floor.
+		h.nebraska.result = omaha.Result{Kind: omaha.Granted, Version: next}
+
+		state := h.reconcile()
+		assert.Equal(t, PhaseRecovering, state.Phase, "the workloads still recover")
+		assert.Nil(t, state.Grant)
+		assert.Nil(t, state.Confirm)
+		require.NotNil(t, state.EndGrant, "the grant nothing would finish is ended")
+		assert.Equal(t, newer, state.EndGrant.Version)
+
+		assert.Nil(t, h.reconcile().EndGrant)
+		require.Len(t, h.nebraska.failures, 1)
+		assert.Equal(t, h.nebraska.checks[1], h.nebraska.failures[0], "the report repeats the check")
+	})
+
+	t.Run("the agent's report didn't reach Nebraska", func(t *testing.T) {
+		t.Parallel()
+
+		h := newHarness(t)
+		h.runTo(PhaseRecovering)
+		h.nebraska.result = omaha.Result{Kind: omaha.InProgress}
+
+		state := h.reconcile()
+		assert.Nil(t, state.Grant)
+		assert.Nil(t, state.Confirm)
+		assert.Nil(t, state.EndGrant, "the update finished, so it isn't reported failed")
+		require.Len(t, h.nebraska.successes, 1)
+		assert.Equal(t, newer, h.nebraska.successes[0].Version)
+		assert.Equal(t, []string{running}, h.nebraska.successFrom)
+		assert.Empty(t, h.nebraska.failures)
+	})
+
+	t.Run("a finished update Nebraska doesn't acknowledge is reported again", func(t *testing.T) {
+		t.Parallel()
+
+		h := newHarness(t)
+		h.runTo(PhaseRecovering)
+		h.nebraska.result = omaha.Result{Kind: omaha.InProgress}
+		h.nebraska.successErr = assert.AnError
+
+		assert.NotNil(t, h.reconcile().Confirm)
+
+		h.nebraska.successErr = nil
+		assert.Nil(t, h.reconcile().Confirm)
+		assert.Len(t, h.nebraska.successes, 2)
+	})
+
+	t.Run("Nebraska doesn't answer until the node is done recovering", func(t *testing.T) {
+		t.Parallel()
+
+		h := newHarness(t)
+		h.runTo(PhaseRecovering)
+		h.nebraska.err = assert.AnError
+
+		state := h.reconcile()
+		assert.NotNil(t, state.Confirm, "tried again at the next pass")
+
+		h.drainer.recovered = true
+		require.Equal(t, PhaseRecovering, h.reconcile().Phase)
+		h.wait(DefaultSettleTime)
+
+		state = h.reconcile()
+		assert.Equal(t, PhaseIdle, state.Phase)
+		require.NotNil(t, state.EndGrant, "a check that may have taken a grant is ended")
+		assert.Equal(t, newer, state.EndGrant.Version)
+	})
 }
 
 func TestCheckingGivesTheSlotBack(t *testing.T) {

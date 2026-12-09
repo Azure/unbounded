@@ -35,7 +35,7 @@ reads it at the agent's `goalstates.HostMachineIDPath`.
 | `internal/cmd` | The command line: `controller`, `node-info`, and `version`. |
 | `internal/controller` | The scheduler that hands out update slots, and the node reconciler, which takes one step for one node per pass. |
 | `internal/drain` | `kubectl drain`'s rules, a step at a time, and whether the workloads moved off a node have recovered. |
-| `internal/omaha` | Nebraska's update check, and the failure report that ends a grant, both shaped like trident-acl-agent's own. |
+| `internal/omaha` | Nebraska's update check, and the reports of an update's end, failed or finished, all shaped like trident-acl-agent's own. |
 | `internal/identity` | The agent's Nebraska instance ID, os-release parsing, and the `agent-info` annotation. |
 | `internal/nodeinfo` | The node-info DaemonSet, which publishes `agent-info` until Trident does. |
 | `internal/contract` | trident-acl-agent's annotation contract: requests and statuses. |
