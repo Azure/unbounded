@@ -39,6 +39,11 @@ func (r *repaveReconciler) ReconcileRepave(ctx context.Context, _ string) (recon
 		return reconcile.Result{}, err
 	}
 
+	// A repave, a mode change, settling an interrupted one, or restoring the
+	// Node's registration renders the node stack from the goal state, without
+	// the managed registry-auth provider, so registry auth checks the node once
+	// the lock is released, whatever this reconcile did.
+	defer r.stackChanges.Notify()
 	defer releaseInstallationLock(r.log, lock)
 
 	active, err := r.nodeOperator.FindActiveMachine(r.log)

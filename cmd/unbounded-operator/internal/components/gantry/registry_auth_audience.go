@@ -38,7 +38,7 @@ const registryAuthBindingSize = 1000
 
 // RegistryAuthNodeSelector filters the central informer on the server.
 func RegistryAuthNodeSelector() map[string]string {
-	return map[string]string{"kubernetes.io/os": "linux", registryauth.FlexNodeLabel: registryauth.FlexNodeValue}
+	return registryauth.NodeSelector()
 }
 
 // RegistryAuthAudienceReconciler maintains grants independently of Site planning.
@@ -202,8 +202,7 @@ func registryAuthNodeEvents() predicate.Predicate {
 }
 
 func registryAuthEligibleNode(object client.Object) bool {
-	return object.GetDeletionTimestamp() == nil && object.GetLabels()["kubernetes.io/os"] == "linux" &&
-		object.GetLabels()[registryauth.FlexNodeLabel] == registryauth.FlexNodeValue
+	return object.GetDeletionTimestamp() == nil && registryauth.EligibleNode(object.GetLabels())
 }
 
 func registryAuthBindingName(name string) bool {

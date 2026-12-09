@@ -43,6 +43,7 @@ import (
 	"github.com/Azure/unbounded/cmd/unbounded-operator/internal/component"
 	"github.com/Azure/unbounded/cmd/unbounded-operator/internal/racer/workload"
 	gantrymanifests "github.com/Azure/unbounded/deploy/gantry"
+	"github.com/Azure/unbounded/internal/registryauth"
 )
 
 const (
@@ -100,10 +101,12 @@ type artifactStreamingConfig struct {
 }
 
 // Component reconciles the gantry cluster singleton.
-type Component struct{}
+type Component struct {
+	legacyRegistryAuth *legacyRetirement
+}
 
 // New returns the gantry cluster component.
-func New() component.ClusterComponent { return Component{} }
+func New() component.ClusterComponent { return Component{legacyRegistryAuth: &legacyRetirement{}} }
 
 // Name implements component.ClusterComponent.
 func (Component) Name() string { return "gantry" }
@@ -269,7 +272,7 @@ func (c Component) Plan(ctx context.Context, env *component.Env, sites []unbound
 		plan.Add(op)
 	}
 
-	authOperations, authResult, err := planRegistryAuth(ctx, env)
+	authOperations, authResult, err := planRegistryAuth(ctx, env, c.legacyRegistryAuth)
 	if err != nil {
 		return nil, component.Result{}, err
 	}
@@ -327,10 +330,19 @@ func (Component) SetupWatches(b *builder.Builder, env *component.Env) {
 	// the Sites as well would run one redundant pass per Site for a single
 	// ConfigMap edit.
 	b.Watches(&corev1.ConfigMap{}, env.RequestSingleton(),
-		builder.WithPredicates(env.ManagedConfigPredicate(env.InNamespaceNamed(configName, legacyNodeConfigName, registryAuthName))))
-	// The racer DaemonSet supplies the agent placement in Racer mode.
+		builder.WithPredicates(env.ManagedConfigPredicate(env.InNamespaceNamed(configName, legacyNodeConfigName, registryAuthName, registryauth.PolicyConfigMapName))))
+	// The racer DaemonSet supplies the agent placement in Racer mode. The
+	// retired gantry-acr-auth DaemonSet is no longer watched: the operator
+	// publishes the registry-auth policy for the node agents and reads their
+	// results from Node labels instead of installing a per-node DaemonSet.
 	b.Watches(&appsv1.DaemonSet{}, env.RequestSingleton(),
-		builder.WithPredicates(registryAuthWorkloadEvents(env, env.InNamespaceNamed(daemonSetName, legacyNodeConfigDaemonSetName, overlayBDConfigDaemonSetName, registryAuthName, workload.DataplaneDaemonSetName))))
+		builder.WithPredicates(env.ManagedWorkloadPredicate(env.InNamespaceNamed(daemonSetName, legacyNodeConfigDaemonSetName, overlayBDConfigDaemonSetName, workload.DataplaneDaemonSetName))))
+	// A Linux AKS Flex node joining or leaving, or reporting a new registry-auth
+	// state, re-reads the fleet's readiness. The watch is metadata-only and maps
+	// to the singleton request, so it neither caches full Nodes nor fans out per
+	// node, and reported states are coalesced into one pass.
+	b.WatchesMetadata(&corev1.Node{}, registryAuthNodeHandler(registryAuthStatusCoalesce),
+		builder.WithPredicates(registryAuthNodePredicate()))
 	b.Watches(&coordinationv1.Lease{}, env.RequestSingleton(),
 		builder.WithPredicates(chairLeaseDeletePredicate(env.Namespace)))
 	b.Watches(&racerv1.ClusterCache{}, env.RequestSingleton(), builder.WithPredicates(racerCachePredicate()))

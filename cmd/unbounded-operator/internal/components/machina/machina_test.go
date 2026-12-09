@@ -690,6 +690,8 @@ Apply ClusterRoleBinding/unbounded-bootstrapper-node
 Apply ClusterRoleBinding/unbounded-bootstrapper-node-autoapprove
 Apply ValidatingAdmissionPolicy/unbounded-daemon-machine-trust-restriction
 Apply ValidatingAdmissionPolicyBinding/unbounded-daemon-machine-trust-restriction
+Apply Role/unbounded-system/unbounded-node-registry-auth-policy
+Apply RoleBinding/unbounded-system/unbounded-node-registry-auth-policy
 `
 
 	if got := plan.Summary(); got != want {
@@ -728,6 +730,8 @@ Apply ClusterRoleBinding/machina-controller
 Apply ClusterRole/unbounded-daemon-controller-machine
 Apply ClusterRoleBinding/unbounded-bootstrapper-node
 Apply ClusterRoleBinding/unbounded-bootstrapper-node-autoapprove
+Apply Role/unbounded-system/unbounded-node-registry-auth-policy
+Apply RoleBinding/unbounded-system/unbounded-node-registry-auth-policy
 CreateIfAbsent ConfigMap/unbounded-system/machina-config
 Apply Service/unbounded-system/machina-controller
 Apply Deployment/unbounded-system/machina-controller

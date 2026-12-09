@@ -26,8 +26,8 @@ everything onto the unified `unbounded-system` namespace:
     controller dual-writes both during the label deprecation window),
   * unbounded-net-controller restarts cleanly (its hostNetwork Deployment uses
     maxSurge=0 so a rollout does not deadlock on host port 9999), and
-  * rerunning the identical current install repairs a deleted required CRD by
-    changing only the operator repair token and restarting the operator, and
+  * the running operator recreates a deleted required CRD without a rollout,
+    after which rerunning the identical install changes nothing, and
   * the legacy `unbounded-kube`/`unbounded-net` namespaces and the old
     `sites.net.unbounded-cloud.io` CRD are reaped.
 
@@ -97,7 +97,11 @@ REPAIR_CRD = "machineoperationcredentials.unbounded-cloud.io"
 NET_CONFIG_DATA_SENTINEL = "operator-upgrade-e2e-sentinel"
 NET_CONFIG_BINARY_SENTINEL = "operator-upgrade-e2e-sentinel.bin"
 
-PAUSE_IMAGE = "registry.k8s.io/pause:3.10"
+# The tag of every image the test builds. The operator runs each component image
+# from the install's registry at the operator's own version, so the operator is
+# built with this tag as its version.
+IMAGE_TAG = "e2e"
+OPERATOR_IMAGE_NAME = "unbounded-operator"
 
 # CIDRs for the Site spec. Because the old install uses --manage-cni-plugin=false
 # these are never applied to the kind node's CNI. The cluster Site's node CIDR is
@@ -249,10 +253,10 @@ def registry_host(port: int) -> str:
 def images(port: int) -> dict[str, str]:
     reg = registry_host(port)
     return {
-        "net_controller": f"{reg}/unbounded-net-controller:e2e",
-        "net_node": f"{reg}/unbounded-net-node:e2e",
-        "machina": f"{reg}/machina:e2e",
-        "operator": f"{reg}/unbounded-operator:e2e",
+        "net_controller": f"{reg}/unbounded-net-controller:{IMAGE_TAG}",
+        "net_node": f"{reg}/unbounded-net-node:{IMAGE_TAG}",
+        "machina": f"{reg}/machina:{IMAGE_TAG}",
+        "operator": f"{reg}/{OPERATOR_IMAGE_NAME}:{IMAGE_TAG}",
     }
 
 
@@ -424,15 +428,10 @@ def cmd_build_images(args: argparse.Namespace) -> None:
     make(["image-machina-local", f"MACHINA_IMAGE={imgs['machina']}", *eng])
     run([engine, "push", imgs["machina"]])
 
-    # The operator's embedded manifests must reference the registry-hosted
-    # component images (imagePullPolicy is Always and there is no runtime
-    # override), so bake those refs in at operator-build time.
     make([
         "image-unbounded-operator-local",
         f"UNBOUNDED_OPERATOR_IMAGE={imgs['operator']}",
-        f"NET_CONTROLLER_IMAGE={imgs['net_controller']}",
-        f"NET_NODE_IMAGE={imgs['net_node']}",
-        f"MACHINA_IMAGE={imgs['machina']}",
+        f"VERSION={IMAGE_TAG}",
         *eng,
     ])
     run([engine, "push", imgs["operator"]])
@@ -584,7 +583,6 @@ def cmd_install_old(args: argparse.Namespace) -> None:
 
 
 def _current_install_command(args: argparse.Namespace) -> list[str]:
-    imgs = images(args.registry_port)
     plugin = REPO_ROOT / "bin" / "kubectl-unbounded"
     if not plugin.exists():
         die(f"expected current plugin at {plugin}; run upgrade first")
@@ -592,8 +590,8 @@ def _current_install_command(args: argparse.Namespace) -> list[str]:
     return [
         str(plugin), "install",
         "--kubeconfig", str(KUBECONFIG),
-        "--operator-image", imgs["operator"],
-        "--metalman-image", PAUSE_IMAGE,
+        "--image-registry", registry_host(args.registry_port),
+        "--operator-image", f"{OPERATOR_IMAGE_NAME}:{IMAGE_TAG}",
         "--wait", "--timeout", "5m",
     ]
 
@@ -782,7 +780,7 @@ def cmd_verify(args: argparse.Namespace) -> None:
             log("PASS: " + msg)
             _assert_net_config_watch_rollout(expected_net_payload, args.verify_timeout)
             _assert_net_controller_restarts()
-            _assert_same_release_crd_repair(args)
+            _assert_operator_repairs_crd(args)
             return
         if msg != last:
             log("waiting: " + msg)
@@ -990,11 +988,19 @@ def _operator_state() -> tuple[str, str, str, str]:
     return image, config_hash, repair_token, active_uids[0]
 
 
-def _assert_same_release_crd_repair(args: argparse.Namespace) -> None:
+def _repair_crd_uid() -> str:
     crd = _resource_json(["crd", REPAIR_CRD])
-    if crd is None:
-        die(f"required repair-test CRD {REPAIR_CRD} is not readable")
-    old_crd_uid = crd.get("metadata", {}).get("uid", "")
+    return (crd or {}).get("metadata", {}).get("uid", "")
+
+
+def _assert_operator_repairs_crd(args: argparse.Namespace) -> None:
+    """Delete a required CRD while the operator runs, then rerun install.
+
+    The operator's CRD controller recreates the CRD itself, without a rollout.
+    Rerunning the identical install afterwards must leave the operator alone:
+    its image, config hash and repair token stay the same, and so does its Pod.
+    """
+    old_crd_uid = _repair_crd_uid()
     if (not old_crd_uid or not _crd_established(REPAIR_CRD)
             or not _crd_managed_by(REPAIR_CRD, "unbounded-operator")):
         die(f"repair-test CRD {REPAIR_CRD} lacks a valid established/operator-managed baseline")
@@ -1004,41 +1010,46 @@ def _assert_same_release_crd_repair(args: argparse.Namespace) -> None:
         f"config-hash={old_config_hash} repair-token={old_repair_token!r} "
         f"pod-uid={old_pod_uid} crd-uid={old_crd_uid}")
 
-    log(f"deleting unused required CRD {REPAIR_CRD} for same-release repair test")
+    log(f"deleting unused required CRD {REPAIR_CRD}; the running operator must recreate it")
     kubectl(["delete", "crd", REPAIR_CRD, "--wait=false"])
     deadline = time.time() + 120
-    while time.time() < deadline and resource_exists(["crd", REPAIR_CRD]):
+    new_crd_uid = ""
+    while time.time() < deadline:
+        uid = _repair_crd_uid()
+        if (uid and uid != old_crd_uid and _crd_established(REPAIR_CRD)
+                and _crd_managed_by(REPAIR_CRD, "unbounded-operator")):
+            new_crd_uid = uid
+            break
         time.sleep(2)
-    if resource_exists(["crd", REPAIR_CRD]):
-        die(f"CRD {REPAIR_CRD} did not become absent after deletion")
+    if not new_crd_uid:
+        _dump_diagnostics()
+        die(f"the operator did not recreate {REPAIR_CRD} as an established, "
+            f"operator-managed CRD within 120s (old uid {old_crd_uid})")
 
-    log("rerunning identical current install to repair the missing CRD")
+    log(f"PASS: the operator recreated {REPAIR_CRD} (uid {new_crd_uid})")
+
+    log("rerunning the identical current install; it must not change the operator")
     _run_current_install(args)
 
     new_image, new_config_hash, new_repair_token, new_pod_uid = _operator_state()
-    repaired = _resource_json(["crd", REPAIR_CRD])
-    new_crd_uid = (repaired or {}).get("metadata", {}).get("uid", "")
+    final_crd_uid = _repair_crd_uid()
     failures = []
     if new_image != old_image:
         failures.append(f"operator image changed: {old_image!r} -> {new_image!r}")
     if new_config_hash != old_config_hash:
         failures.append("operator config hash changed")
-    if not new_repair_token or new_repair_token == old_repair_token:
-        failures.append(f"repair token did not change to a nonempty value: "
-                        f"{old_repair_token!r} -> {new_repair_token!r}")
-    if new_pod_uid == old_pod_uid:
-        failures.append(f"operator Pod UID did not change from {old_pod_uid}")
-    if not new_crd_uid or new_crd_uid == old_crd_uid:
-        failures.append(f"CRD UID did not change: {old_crd_uid!r} -> {new_crd_uid!r}")
-    if not _crd_established(REPAIR_CRD):
-        failures.append("repaired CRD is not Established")
-    if not _crd_managed_by(REPAIR_CRD, "unbounded-operator"):
-        failures.append("repaired CRD is not managed by unbounded-operator")
+    if new_repair_token != old_repair_token:
+        failures.append(f"repair token changed: {old_repair_token!r} -> {new_repair_token!r}")
+    if new_pod_uid != old_pod_uid:
+        failures.append(f"operator Pod changed: {old_pod_uid} -> {new_pod_uid}")
+    if final_crd_uid != new_crd_uid:
+        failures.append(f"{REPAIR_CRD} uid changed during install: "
+                        f"{new_crd_uid} -> {final_crd_uid!r}")
     if failures:
         _dump_diagnostics()
-        die("same-release CRD repair failed: " + "; ".join(failures))
+        die("CRD repair test failed: " + "; ".join(failures))
 
-    log(f"PASS: identical install repaired {REPAIR_CRD} with new CRD/operator Pod UIDs")
+    log("PASS: the identical install left the operator and the repaired CRD unchanged")
 
 
 def cmd_cleanup(args: argparse.Namespace) -> None:
