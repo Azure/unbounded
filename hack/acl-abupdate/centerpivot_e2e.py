@@ -97,6 +97,8 @@ CONFIG_VERSION_LABEL = "e2e.unbounded-cloud.io/config-version"
 # Marks what the scenarios create, so reset removes it.
 E2E_LABEL = "e2e.unbounded-cloud.io/centerpivot"
 HOST_AGENT_DROP_IN = f"/etc/systemd/system/{TRIDENT_AGENT}.d/zz-unbounded-centerpivot.conf"
+# An ACL build tag, which names the build's IMAGE_VERSION: build 20261128.1 is 3.20261128.1.
+BUILD_TAG = re.compile(r"\d{8}\.\d+")
 UPDATING_PHASES = frozenset({"Checking", "Staging", "Draining", "Finalizing", "Restarting", "Recovering"})
 # An update's phases, each with the one that follows it.
 UPDATE_PATH = (("Checking", "Staging"), ("Staging", "Draining"), ("Draining", "Finalizing"),
@@ -262,6 +264,16 @@ def update_id(request: str) -> str:
     with contextlib.suppress(json.JSONDecodeError, AttributeError):
         return json.loads(request).get("nodeUpdateId", "") if request else ""
     return ""
+
+
+def image_version(row: dict[str, Any]) -> str:
+    """The IMAGE_VERSION of a COSI `abupdate.py image list` shows: its metadata's, or, since ACL's
+    builds leave it out of the metadata so far, the one its tag names, or "" without either. up
+    checks the base's against each VM it boots, and the scenarios the update's against each node
+    they update."""
+    if row.get("imageVersion"):
+        return str(row["imageVersion"])
+    return f"3.{row['tag']}" if BUILD_TAG.fullmatch(str(row.get("tag", ""))) else ""
 
 
 def center_pivot(server: str, app_id: str, settings: dict[str, Any]) -> dict[str, Any]:
@@ -509,8 +521,8 @@ class VM:
             raise StepError(f"copying {local.name} to {self.name} failed: {result.stderr.decode(errors='replace')[-500:]}")
 
     def version(self) -> str:
-        """The VERSION_ID the VM booted, which trident-acl-agent reports."""
-        return self.ssh(". /etc/os-release && echo \"$VERSION_ID\"").stdout.strip()
+        """The IMAGE_VERSION the VM booted, which trident-acl-agent reports."""
+        return self.ssh(". /etc/os-release && echo \"$IMAGE_VERSION\"").stdout.strip()
 
     def trust(self, ca: str) -> None:
         """Trust the harness's CA, as trident's tests do: in the system store, through
@@ -540,7 +552,8 @@ class VM:
             "unbounded-agent.log": "sudo journalctl -b -u 'unbounded-agent*' --no-pager -n 2000",
             "kubelet.log": "sudo /opt/unbounded/agent/bin/unbounded-agent logs --unit kubelet --lines 1000",
             "host-status.yaml": "sudo trident get status",
-            "boots.txt": "journalctl --list-boots --no-pager; . /etc/os-release; echo VERSION_ID=$VERSION_ID",
+            "boots.txt": "journalctl --list-boots --no-pager; . /etc/os-release; "
+                         "echo VERSION_ID=$VERSION_ID IMAGE_VERSION=$IMAGE_VERSION",
             "units.txt": f"systemctl status {TRIDENT_AGENT} 'unbounded-agent*' --no-pager -n 0 --all",
         }
         directory.mkdir(parents=True, exist_ok=True)
@@ -633,7 +646,7 @@ class E2E:
 
     def images(self) -> dict[str, Any]:
         """The base and the update, fetched into abupdate's cache: the update is what Nebraska
-        offers, as its os-release VERSION_ID."""
+        offers, as its os-release IMAGE_VERSION."""
         vm = self.vms[0]
         vm.abupdate("image", "fetch", timeout=3600, stream=True)
         listing = json.loads(vm.abupdate("--json", "image", "list").stdout)
@@ -642,11 +655,16 @@ class E2E:
         if tags["update"] not in found or tags["base"] not in found:
             raise StepError(f"abupdate has no COSI for {tags}; it lists {sorted(found)}")
         update, base = found[tags["update"]], found[tags["base"]]
-        if not base["versionId"] or not update["versionId"] or base["versionId"] == update["versionId"]:
-            raise StepError(f"the update's VERSION_ID {update['versionId']!r} has to differ from the base's "
-                            f"{base['versionId']!r}, and be newer")
+        versions = {"base": image_version(base), "update": image_version(update)}
+        for name, row in (("base", base), ("update", update)):
+            if not versions[name]:
+                raise StepError(f"the {name}, {row['tag']}, has no IMAGE_VERSION in its COSI's metadata, and its "
+                                "tag doesn't name one, as an ACL build's does")
+        if versions["base"] == versions["update"]:
+            raise StepError(f"the update's IMAGE_VERSION {versions['update']!r} has to differ from the base's "
+                            f"{versions['base']!r}, and be newer")
         return {"tag": update["tag"], "path": update["path"], "sha384": update["metadataSha384"],
-                "size": update["size"], "version": update["versionId"], "baseVersion": base["versionId"],
+                "size": update["size"], "version": versions["update"], "baseVersion": versions["base"],
                 "filename": f"acl-{update['tag']}.cosi"}
 
     # The control plane

@@ -202,7 +202,7 @@ They are in one annotation on the Node, `centerpivot.unbounded-cloud.io/agent-in
 {
   "schemaVersion": "1.0",
   "machineId": "ebb9a2bb-9365-d34e-133f-8da0664e7366",
-  "currentVersion": "3.0.20261106"
+  "currentVersion": "3.20261129.1"
 }
 ```
 
@@ -214,7 +214,8 @@ They are in one annotation on the Node, `centerpivot.unbounded-cloud.io/agent-in
    the nspawn machine, which has its own `/etc/machine-id`.
 2. `currentVersion` is the version the agent sends Nebraska, read from the
    running OS, and is left out if the agent couldn't read one. The service
-   checks nothing for a node without it.
+   checks nothing for a node without it, such as one whose image predates
+   `IMAGE_VERSION` (section 5.2).
 3. It is written when the node starts, and again when the values change.
 
 Until Trident provides these (section 5.1), the DaemonSet writes the same
@@ -223,7 +224,7 @@ read-only into an ACL node's nspawn machine at `/run/unbounded/host/machine-id`,
 not over the machine's own, and systemd-nspawn already binds the host's
 os-release at `/run/host/os-release`. The DaemonSet's pod reads both, computes
 the ID the way the agent does, and reads the version from the same os-release
-key as the agent, `VERSION_ID`. After a restart, the pod may write the new
+key as the agent, `IMAGE_VERSION`. After a restart, the pod may write the new
 version after the agent reports the commit, so the service waits for it rather
 than reading it once.
 
@@ -578,17 +579,31 @@ whether the first version needs it.
 
 ### 5.2 ACL images
 
-1. **Confirm that `VERSION_ID` differs for every released build, and only
-   increases.**
+1. **Confirm that `IMAGE_VERSION` differs for every released build, only
+   increases, and stays in every image.**
    - Why: the agent reports it to Nebraska as the node's version, and the
      service compares it with the granted version after the restart. If two
      released builds shared one, an update between them would look like a
-     failed update, and the node would be held.
-   - What we know: it's a date-based semver version, `3.0.20261104` and then
-     `3.0.20261106` in the builds tested. It isn't the build's own date, so two
-     builds might share one. ACL sets no `IMAGE_VERSION`, and its `BUILD_ID`,
-     such as `1244962`, isn't semver, so there's no other key to use.
+     failed update, and the node would be held. A node whose image doesn't
+     set it has no version, so the service leaves it alone.
+   - What we know: the builds tested from November 28 set it from the build's
+     date and its number that day: build 20261128.1 has `3.20261128.1`. It's
+     semver, and the drop-in those images ship for `trident-acl-agent`, for
+     AKS, has the agent report it too. The builds tested from early November,
+     20261105.1 and 20261106.1, don't set it, so their nodes have to move to a
+     build that does some other way before the service can update them.
+     `VERSION_ID`, such as `3.0.20261128`, is date-based but isn't the build's
+     own date, so two builds might share one.
    - The first version needs it: yes.
+2. **Record `IMAGE_VERSION` in each COSI's `metadata.json`.**
+   - Why: whoever publishes a build to Nebraska needs the version its nodes
+     will report before any node runs it. The COSI's `metadata.json` records
+     the image's os-release, but without `IMAGE_ID` and `IMAGE_VERSION`, which
+     the image's own `/usr/lib/os-release` has. Build 20261129.1's metadata
+     has `VERSION_ID=3.0.20261129` and no `IMAGE_VERSION`, while its image has
+     `IMAGE_VERSION="3.20261129.1"`. Until it does, the end-to-end test takes
+     the version the build's tag names.
+   - The first version needs it: no.
 
 ### 5.3 Nebraska
 
@@ -685,7 +700,8 @@ whether the first version needs it.
 ## 7. Open questions
 
 1. **Trident:** a `stage` without `targetVersion`, or `agent-info`?
-2. **ACL's version:** does `VERSION_ID` differ for every released build?
+2. **ACL's version:** does `IMAGE_VERSION` differ for every released build, and
+   will each COSI's metadata record it?
 3. **Graceful node shutdown:** does it work with kubelet in an nspawn machine,
    and in a container?
 4. **`container` isolation on ACL:** when it's validated, which parts of this
@@ -751,7 +767,7 @@ From the Site's `spec.components.centerPivot`. The component is off unless
 | `movePodsWithNoController` | off | `kubectl drain --force` |
 
 The DaemonSet and the host agent's drop-in both read the version from
-os-release's `VERSION_ID`. The DaemonSet's `--version-key` argument can be
+os-release's `IMAGE_VERSION`. The DaemonSet's `--version-key` argument can be
 changed with a workload override, but only together with the agent's.
 
 ### Labels, taints, and annotations
@@ -777,14 +793,14 @@ An example `state`, with the request the agent is carrying out:
   "since": "2026-11-18T10:31:00Z",
   "lastCheck": "2026-11-18T10:02:00Z",
   "nodeUid": "6f1c0a52-8d3e-4b7a-9c61-2f4e8a9b1d07",
-  "targetVersion": "3.0.20261106",
+  "targetVersion": "3.20261129.1",
   "attempts": 1,
   "grant": {
     "server": "https://nebraska.example.com/v1/update",
     "appId": "11111111-2222-3333-4444-555555555555",
     "track": "stable",
     "machineId": "ebb9a2bb-9365-d34e-133f-8da0664e7366",
-    "version": "3.0.20261104",
+    "version": "3.20261128.1",
     "arch": "amd64",
     "at": "2026-11-18T10:02:00Z"
   },
@@ -793,7 +809,7 @@ An example `state`, with the request the agent is carrying out:
     "nodeUpdateId": "550e8400-e29b-41d4-a716-446655440000",
     "operationId": "c9d6f0a2-3b41-4e8d-9f27-1a5b6c7d8e90",
     "operation": "finalize",
-    "targetVersion": "3.0.20261106",
+    "targetVersion": "3.20261129.1",
     "server": "https://nebraska.example.com/v1/update",
     "appId": "11111111-2222-3333-4444-555555555555",
     "track": "stable"
@@ -851,7 +867,7 @@ On Azure Container Linux hosts, Unbounded's host agent:
       `/var/lib/kubelet/pki` for the agent alone, where the link resolves.
    2. `/etc/systemd/system/trident-acl-agent.service.d/zz-unbounded-centerpivot.conf`
       sets annotation mode, the prefix, that kubeconfig, `kubelet-cert` to find
-      the Node's name, and `VERSION_ID`. It also sets the stage and finalize
+      the Node's name, and `IMAGE_VERSION`. It also sets the stage and finalize
       timeouts the service's deadlines build on (section 4.8), and makes the
       agent fail rather than report `0.0.0` when it can't read the version,
       since Nebraska always offers that an update. It turns on the agent's

@@ -490,6 +490,12 @@ def iso_volume_id(path: Path) -> str | None:
     return descriptor[40:72].decode("ascii", "replace").strip()
 
 
+# The os-release keys an image's info keeps, from its COSI's metadata.json. IMAGE_VERSION is the
+# version centerpivot and trident-acl-agent report, though ACL's builds leave it out of the metadata
+# so far, while the image's own os-release has it.
+OS_RELEASE_KEYS = ("NAME", "VERSION", "VERSION_ID", "IMAGE_VERSION", "BUILD_ID", "PRETTY_NAME")
+
+
 def read_cosi(path: Path) -> dict[str, Any]:
     """What the harness needs of a COSI (docs/Reference/Composable-OS-Image.md in Trident's
     repository): the SHA-384 of its metadata.json, which a Host Configuration's image.sha384
@@ -520,8 +526,7 @@ def read_cosi(path: Path) -> dict[str, Any]:
         "osArch": str(metadata.get("osArch", "")),
         "roothashes": roothashes,
         "roothash": roothashes.get("/usr") or roothashes.get("/", ""),
-        "osRelease": {key: os_release[key] for key in ("NAME", "VERSION", "VERSION_ID", "BUILD_ID", "PRETTY_NAME")
-                      if key in os_release},
+        "osRelease": {key: os_release[key] for key in OS_RELEASE_KEYS if key in os_release},
     }
 
 
@@ -2570,6 +2575,7 @@ def image_list(_: argparse.Namespace) -> None:
             if image:
                 rows.append({"kind": kind, "tag": image.name, "build": image.build, "os": image.version,
                              "versionId": str((image.info.get("osRelease") or {}).get("VERSION_ID", "")),
+                             "imageVersion": str((image.info.get("osRelease") or {}).get("IMAGE_VERSION", "")),
                              "roothash": image.roothash, "metadataSha384": image.sha384,
                              "size": int(image.info.get("size", 0)), "path": str(image.path)})
     builds = [{"name": image.name, "from": image.built.get("from", {}).get("name", ""),

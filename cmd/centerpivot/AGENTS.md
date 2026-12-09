@@ -40,7 +40,7 @@ reads it at the agent's `goalstates.HostMachineIDPath`.
 | `internal/nodeinfo` | The node-info DaemonSet, which publishes `agent-info` until Trident does. |
 | `internal/contract` | trident-acl-agent's annotation contract: requests and statuses. |
 | `internal/names` | The labels, taints, and annotations the parts agree on. |
-| `operatorapi` | What the operator reads from centerpivot, and the tests of the admission policies against the requests centerpivot writes. |
+| `operatorapi` | What the operator reads from centerpivot, and the tests of the rendered manifests against centerpivot's code: the admission policies against the requests centerpivot writes, and node-info's version key against the host agent's. |
 | `hostagent` | The host agent's part: trident-acl-agent's configuration. |
 
 Outside `cmd/centerpivot` are the parts that aren't Go code, or that aren't

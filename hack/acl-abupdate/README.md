@@ -67,10 +67,14 @@ identity can't pull from the repository.
 Local files can stand in for the downloads: `ACL_AB_BASE_ISO`,
 `ACL_AB_BASE_COSI`, and `ACL_AB_UPDATE_COSI`. With all three, `abupdate.py`
 needs no registry; the tags still name the builds. centerpivot's end-to-end
-test doesn't take local COSIs: it needs the registry settings, and finds the
-base's and the update's versions among the COSIs fetched from the registry
-into the cache. Unset `ACL_AB_BASE_COSI` and `ACL_AB_UPDATE_COSI` for it, or
-it may stage a cached COSI other than the file you named.
+test doesn't take local COSIs: it needs the registry settings, and works out
+the base's and the update's versions, the `IMAGE_VERSION` centerpivot reads,
+from the COSIs fetched from the registry into the cache. ACL's builds leave
+`IMAGE_VERSION` out of their COSI's `metadata.json`, though the image's own
+os-release has it, so the test takes the one the build's tag names: build
+20261128.1 is `3.20261128.1`. `up` checks the base's against each VM it boots.
+Unset `ACL_AB_BASE_COSI` and `ACL_AB_UPDATE_COSI` for it, or it may stage a
+cached COSI other than the file you named.
 
 The downloads, builds, and installed bases are kept in
 `.vm/acl-abupdate-cache`, or `ACL_AB_CACHE_DIR`, which both tools share. Each
@@ -180,7 +184,7 @@ system store, and centerpivot through the Site's `caConfigMap`.
    stale while the snapshot waited. A Node a rebuild left gone is registered
    again by restarting its kubelet.
 2. It makes a Nebraska app of the scenario's own, which offers the update COSI
-   at its `VERSION_ID`, on track `e2e`. The group's update timeout is 120
+   at its `IMAGE_VERSION`, on track `e2e`. The group's update timeout is 120
    minutes, longer than the Site's `updateTimeout`, and safe mode is off
    (designs/centerpivot.md, section 5.3).
 3. It sets centerpivot's admission policy to allow the app, and turns
@@ -624,10 +628,11 @@ of the serial log.
 3. **Trident's datastore:** a freshly installed image has no Host Status until
    its first update, so `status` shows none, and `trident get status` fails.
 4. **Tags:** a build tag isn't the OS's `VERSION_ID`: build 20261105.1 has
-   `3.0.20261104`. The installer ISO's image and its build's COSI have the same
-   `VERSION_ID` but different `/usr` root hashes, so an update from one to the
-   other leaves `/etc/os-release` as it was. The root hash shows which image
-   runs.
+   `3.0.20261104`. Newer builds also set `IMAGE_VERSION`, which centerpivot
+   reads: build 20261128.1 has `3.20261128.1`. The installer ISO's image and
+   its build's COSI have the same `VERSION_ID` but different `/usr` root
+   hashes, so an update from one to the other leaves `/etc/os-release` as it
+   was. The root hash shows which image runs.
 5. **Disk space in the VM:** COSIs are kept in `ACL_AB_GUEST_DIR` while there's
    room for the next one, so pingpong copies each only once.
 6. **The image's `sha384`** in the Host Configuration is the SHA-384 of the

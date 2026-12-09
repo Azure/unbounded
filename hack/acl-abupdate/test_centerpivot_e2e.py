@@ -260,6 +260,48 @@ class CommandTest(unittest.TestCase):
         self.assertEqual(vm.state_dir, e2e.STATE / "vm2")
 
 
+class ImagesTest(unittest.TestCase):
+    """up offers the update at its IMAGE_VERSION, the key centerpivot and trident-acl-agent read."""
+
+    def images(self, base: tuple[str, str], update: tuple[str, str]) -> dict:
+        """images() for a base and an update, each a tag and the IMAGE_VERSION its metadata has."""
+        rows = [{"kind": "iso", "tag": base[0], "imageVersion": ""}]
+        for tag, image_version in (base, update):
+            rows.append({"kind": "cosi", "tag": tag, "versionId": "3.0." + tag.split(".")[0],
+                         "imageVersion": image_version, "metadataSha384": SHA384, "size": 1,
+                         "path": f"/cache/{tag}.cosi"})
+
+        def abupdate(*args: str, **_: object) -> subprocess.CompletedProcess[str]:
+            listing = json.dumps({"images": rows}) if args[-2:] == ("image", "list") else ""
+            return subprocess.CompletedProcess(list(args), 0, listing, "")
+
+        environment = {"ACL_AB_BASE_TAG": base[0], "ACL_AB_UPDATE_TAG": update[0]}
+        with unittest.mock.patch.object(e2e.VM, "abupdate", side_effect=abupdate), \
+                unittest.mock.patch.dict(e2e.os.environ, environment):
+            return e2e.E2E(e2e.cluster.ClusterSpec(user="tester"), {}).images()
+
+    def test_the_tag_names_the_image_version(self) -> None:
+        # ACL's builds leave IMAGE_VERSION out of their COSI's metadata.
+        update = self.images(("20261128.1", ""), ("20261129.1", ""))
+        self.assertEqual((update["version"], update["baseVersion"]), ("3.20261129.1", "3.20261128.1"))
+        self.assertEqual((update["tag"], update["path"], update["filename"]),
+                         ("20261129.1", "/cache/20261129.1.cosi", "acl-20261129.1.cosi"))
+
+    def test_the_metadatas_image_version_comes_first(self) -> None:
+        update = self.images(("20261128.1", "3.20261128.7"), ("20261129.1", "3.20261129.7"))
+        self.assertEqual((update["version"], update["baseVersion"]), ("3.20261129.7", "3.20261128.7"))
+
+    def test_builds_need_an_image_version(self) -> None:
+        with self.assertRaisesRegex(StepError, "the base, hello, has no IMAGE_VERSION"):
+            self.images(("hello", ""), ("20261129.1", ""))
+        with self.assertRaisesRegex(StepError, "the update, latest, has no IMAGE_VERSION"):
+            self.images(("20261128.1", ""), ("latest", ""))
+
+    def test_the_update_needs_another_version(self) -> None:
+        with self.assertRaisesRegex(StepError, "has to differ"):
+            self.images(("20261128.1", "3.20261128.1"), ("20261129.1", "3.20261128.1"))
+
+
 class StateDirTest(unittest.TestCase):
     """up claims only a directory it can call its own, and down and test remove only what up made."""
 

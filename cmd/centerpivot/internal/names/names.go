@@ -43,9 +43,12 @@ const (
 )
 
 // VersionKey is the os-release key that holds an ACL image's version, such as
-// VERSION_ID=3.0.20261106. trident-acl-agent reports it to Nebraska, and
-// node-info publishes it, so the two must read the same key.
-const VersionKey = "VERSION_ID"
+// IMAGE_VERSION="3.20261128.1": the build's date and its number that day, so
+// two builds of a day differ, where VERSION_ID may not. trident-acl-agent
+// reports it to Nebraska, and node-info publishes it, so the two must read the
+// same key. Images that don't set it have no version, and their nodes aren't
+// updated.
+const VersionKey = "IMAGE_VERSION"
 
 // The timeouts the host agent sets for trident-acl-agent's Trident calls, its
 // own defaults, so the service's deadlines build on the agent's real ones.

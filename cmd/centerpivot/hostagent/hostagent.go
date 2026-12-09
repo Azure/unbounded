@@ -91,7 +91,7 @@ type configureTridentACLAgent struct {
 // ConfigureTridentACLAgent configures trident-acl-agent so centerpivot can
 // update the node: it watches the Node's centerpivot.unbounded-cloud.io
 // annotations with kubelet's credentials, and reports the version in
-// os-release's VERSION_ID. It runs only on an ACL host whose
+// os-release's IMAGE_VERSION. It runs only on an ACL host whose
 // MachineConfiguration labels the node managed, and undoes its configuration
 // when the label goes.
 func ConfigureTridentACLAgent(log *slog.Logger, goalState *goalstates.NodeStart) phases.Task {

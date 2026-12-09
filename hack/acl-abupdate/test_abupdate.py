@@ -101,7 +101,7 @@ def make_cosi(path: Path, metadata: dict, *, marker: bool = True) -> bytes:
 COSI_METADATA = {
     "version": "1.2",
     "osArch": "x86_64",
-    "osRelease": 'NAME="Azure Container Linux"\nVERSION="3.0.20261106"\nVERSION_ID="3.0"\n',
+    "osRelease": 'NAME="Azure Container Linux"\nVERSION="3.0.20261106"\nVERSION_ID="3.0"\nIMAGE_VERSION="3.20261106.1"\n',
     "images": [
         {"image": {"path": "images/esp.rawzst"}, "mountPoint": "/boot/efi", "verity": None},
         {"image": {"path": "images/usr.rawzst"}, "mountPoint": "/usr",
@@ -219,6 +219,7 @@ class FilesTest(unittest.TestCase):
         self.assertEqual(info["metadataSha384"], abupdate.hashlib.sha384(raw).hexdigest())
         self.assertEqual(info["roothash"], "feedface")
         self.assertEqual(info["osRelease"]["VERSION"], "3.0.20261106")
+        self.assertEqual(info["osRelease"]["IMAGE_VERSION"], "3.20261106.1")
         image = abupdate.Image("20261106.1", path, "cosi", abupdate.describe_file(path, "cosi"))
         self.assertEqual(image.version, "3.0.20261106")
 
