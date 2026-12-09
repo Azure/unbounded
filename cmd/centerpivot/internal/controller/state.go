@@ -340,8 +340,9 @@ func (s State) holdsGrant() bool {
 // writeState writes the state to the Machine, if it changed, with the
 // Machine's GrantFinalizer while the state records a grant. The patch carries
 // the Machine's resourceVersion, so two leaders can't both write. A Machine
-// being deleted can't be given the finalizer, but keeps one it has.
-func writeState(ctx context.Context, c client.Client, machine *unboundedv1alpha3.Machine, state State) error {
+// being deleted can't be given the finalizer, but keeps one it has. writes
+// remembers the write until the cache has seen it.
+func writeState(ctx context.Context, c client.Client, writes *Writes, machine *unboundedv1alpha3.Machine, state State) error {
 	value, err := state.Marshal()
 	if err != nil {
 		return err
@@ -371,6 +372,8 @@ func writeState(ctx context.Context, c client.Client, machine *unboundedv1alpha3
 	if err := c.Patch(ctx, patched, client.MergeFromWithOptions(machine, client.MergeFromWithOptimisticLock{})); err != nil {
 		return fmt.Errorf("write the state of Machine %s: %w", machine.Name, err)
 	}
+
+	writes.wrote(machine.Name, machine.ResourceVersion)
 
 	machine.Annotations = patched.Annotations
 	machine.Finalizers = patched.Finalizers

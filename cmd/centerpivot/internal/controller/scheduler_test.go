@@ -378,6 +378,53 @@ func TestScheduleIgnoresSitesWithoutCenterPivot(t *testing.T) {
 	assert.Empty(t, checking(t, c, "due"))
 }
 
+// TestScheduleCountsAStateFromBeforeItsWriteAsUnavailable checks that a
+// Machine the cache shows from before the service's last write of it, which
+// may have started its update, uses a slot, and isn't given one.
+func TestScheduleCountsAStateFromBeforeItsWriteAsUnavailable(t *testing.T) {
+	t.Parallel()
+
+	c := testClient(t, testSite("edge", nil),
+		testNode(t, "written", "edge", running), testMachine(t, "written", nil),
+		testNode(t, "due", "edge", running), testMachine(t, "due", &State{Phase: PhaseIdle, LastCheck: start.Add(-2 * time.Hour)}))
+
+	writes := &Writes{Now: func() time.Time { return start }}
+	written := machineOf(t, c, "written")
+	writes.wrote(written.Name, written.ResourceVersion)
+
+	scheduler := &Scheduler{Client: c, Clock: clocktesting.NewFakePassiveClock(start), Writes: writes}
+	require.NoError(t, scheduler.Schedule(t.Context()))
+
+	assert.Empty(t, checking(t, c, "written", "due"), "the written Machine uses the only slot")
+}
+
+func TestWritesForgetsAWriteTheCacheHasSeen(t *testing.T) {
+	t.Parallel()
+
+	now := start
+	writes := &Writes{Now: func() time.Time { return now }}
+	machine := &unboundedv1alpha3.Machine{ObjectMeta: metav1.ObjectMeta{Name: "acl-1", ResourceVersion: "7"}}
+
+	assert.False(t, writes.Stale(machine), "nothing written")
+
+	writes.wrote("acl-1", "7")
+	assert.True(t, writes.Stale(machine))
+
+	machine.ResourceVersion = "8"
+	assert.False(t, writes.Stale(machine), "the cache has seen the write")
+
+	machine.ResourceVersion = "7"
+	assert.False(t, writes.Stale(machine), "forgotten")
+
+	writes.wrote("acl-1", "7")
+
+	now = now.Add(staleFor)
+
+	assert.False(t, writes.Stale(machine), "a cache that far behind isn't waited for")
+
+	assert.False(t, (*Writes)(nil).Stale(machine))
+}
+
 func machineOperation(machine string) *unboundedv1alpha3.MachineOperation {
 	return &unboundedv1alpha3.MachineOperation{
 		ObjectMeta: metav1.ObjectMeta{Name: "reboot-" + machine},

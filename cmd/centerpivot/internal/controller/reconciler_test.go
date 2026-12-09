@@ -52,6 +52,9 @@ type harness struct {
 	// patchErr, when set, fails the patches it returns an error for, as the
 	// API server or an admission policy would.
 	patchErr func(client.Object) error
+	// cached, when set, is the Machine List returns, as a cache that hasn't
+	// seen the latest write would.
+	cached *unboundedv1alpha3.Machine
 }
 
 func newHarness(t *testing.T) *harness {
@@ -73,11 +76,22 @@ func newHarness(t *testing.T) *harness {
 
 			return c.Patch(ctx, obj, patch, opts...)
 		},
+		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			if err := c.List(ctx, list, opts...); err != nil {
+				return err
+			}
+
+			if machines, ok := list.(*unboundedv1alpha3.MachineList); ok && h.cached != nil {
+				machines.Items = []unboundedv1alpha3.Machine{*h.cached.DeepCopy()}
+			}
+
+			return nil
+		},
 	}, testSite("edge", nil), testNode(t, "acl-1", "edge", running), testMachine(t, "acl-1", &State{Phase: PhaseChecking}))
 	h.r = &Reconciler{
 		Client: h.client, Reader: h.client, Namespace: "unbounded-system",
 		Nebraska: h.nebraska, Drainer: h.drainer, Clock: h.clock, Recorder: events.NewFakeRecorder(100),
-		Wake: NewWakeup(),
+		Wake: NewWakeup(), Writes: &Writes{},
 	}
 
 	return h
@@ -694,7 +708,7 @@ func TestThreeFailedAttemptsHoldTheNode(t *testing.T) {
 
 			// The scheduler gives the node a slot again.
 			state.Phase = PhaseChecking
-			require.NoError(t, writeState(t.Context(), h.client, machineOf(t, h.client, "acl-1"), state))
+			require.NoError(t, writeState(t.Context(), h.client, nil, machineOf(t, h.client, "acl-1"), state))
 		} else {
 			assert.Equal(t, PhaseHeld, state.Phase)
 			assert.Contains(t, state.Reason, "3 attempts at "+newer)
@@ -1246,6 +1260,35 @@ func TestAStepPastItsDeadlineIsntRequested(t *testing.T) {
 	}
 
 	assert.NotContains(t, h.node().Annotations, Keys.Request)
+}
+
+// TestAPassDoesntActOnAStateFromBeforeItsWrite checks that a pass that reads a
+// Machine from before the service's last write of it, as when a Node's
+// update brings it before the cache has the Machine's, does nothing, rather
+// than take the Node back to the state the write replaced: here, removing
+// the taint from a node that has started to drain.
+func TestAPassDoesntActOnAStateFromBeforeItsWrite(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	h.runTo(PhaseStaging)
+	h.agentAnswers(Keys.Status, contract.CodeSuccess)
+
+	staging := machineOf(t, h.client, "acl-1")
+	require.Equal(t, PhaseDraining, h.reconcile().Phase)
+	require.True(t, h.tainted())
+
+	h.cached = staging
+
+	result, err := h.r.Reconcile(t.Context(), reconcile.Request{NamespacedName: types.NamespacedName{Name: "acl-1"}})
+	require.NoError(t, err)
+	assert.Equal(t, staleRetry, result.RequeueAfter, "tried again once the cache has the write")
+	assert.True(t, h.tainted(), "the Node isn't taken back to Staging")
+
+	h.cached = nil
+	h.drainer.left = 1
+	assert.Equal(t, PhaseDraining, h.reconcile().Phase)
+	assert.True(t, h.tainted())
 }
 
 // TestAStoppedUpdateKeepsItsSlotUntilItsWorkloadsRecover checks that an

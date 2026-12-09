@@ -1,0 +1,88 @@
+// Copyright (c) Microsoft Corporation.
+// SPDX-License-Identifier: Apache-2.0
+
+package controller
+
+import (
+	"sync"
+	"time"
+
+	unboundedv1alpha3 "github.com/Azure/unbounded/api/machina/v1alpha3"
+)
+
+// staleFor is how long a write is remembered. A cache that hasn't seen one by
+// then has fallen behind for some other reason, which a pass can't wait out.
+const staleFor = time.Minute
+
+// Writes remembers the Machines whose state this process wrote, until its
+// cache has seen each write. A pass that reads a Machine from before a write
+// would act on the state the write replaced: its Node patch, which carries the
+// Node's own resourceVersion, would succeed, and could take the Node back to
+// that state, as by removing the taint from a node that has started to drain,
+// before the pass's own write of the Machine fails. The reconciler and the
+// scheduler share one, since both write Machines. A nil Writes remembers
+// nothing.
+type Writes struct {
+	// Now is the clock for how long a write is remembered; time.Now if nil.
+	Now func() time.Time
+
+	mu      sync.Mutex
+	written map[string]written
+}
+
+// written is a Machine's resourceVersion before a write, and when it was
+// written.
+type written struct {
+	resourceVersion string
+	at              time.Time
+}
+
+func (w *Writes) now() time.Time {
+	if w.Now != nil {
+		return w.Now()
+	}
+
+	return time.Now()
+}
+
+// wrote records that the Machine name, at resourceVersion, was written.
+func (w *Writes) wrote(name, resourceVersion string) {
+	if w == nil {
+		return
+	}
+
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if w.written == nil {
+		w.written = map[string]written{}
+	}
+
+	w.written[name] = written{resourceVersion: resourceVersion, at: w.now()}
+}
+
+// Stale reports whether machine, as read, is from before a write this process
+// made. A Machine read at any other resourceVersion shows the cache has seen
+// the write, which is then forgotten. resourceVersions are compared only for
+// equality, as Kubernetes asks.
+func (w *Writes) Stale(machine *unboundedv1alpha3.Machine) bool {
+	if w == nil {
+		return false
+	}
+
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	write, ok := w.written[machine.Name]
+	if !ok {
+		return false
+	}
+
+	if write.resourceVersion == machine.ResourceVersion && w.now().Sub(write.at) < staleFor {
+		return true
+	}
+
+	delete(w.written, machine.Name)
+
+	return false
+}

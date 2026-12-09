@@ -30,6 +30,8 @@ type Scheduler struct {
 	Interval time.Duration
 	// Wake runs a pass before the next Interval, when a slot frees.
 	Wake Wakeup
+	// Writes is shared with the reconciler.
+	Writes *Writes
 }
 
 // Wakeup asks the scheduler for a pass. Asks made while one is pending are
@@ -189,11 +191,12 @@ func (s *Scheduler) Schedule(ctx context.Context) error {
 		}
 
 		// Each node unavailable for any reason uses one slot, including a
-		// Machine whose Node doesn't exist, or that's being deleted. A held
-		// node doesn't, even with its taint, once the workloads it moved have
-		// recovered.
-		unavailable := node == nil || !machine.DeletionTimestamp.IsZero() || state.UsesSlot() || !ready(node) ||
-			node.Spec.Unschedulable || busy[machine.Name]
+		// Machine whose Node doesn't exist, or that's being deleted, and one
+		// whose state the cache shows from before this process wrote it,
+		// since it may be updating. A held node doesn't, even with its taint,
+		// once the workloads it moved have recovered.
+		unavailable := node == nil || !machine.DeletionTimestamp.IsZero() || s.Writes.Stale(machine) ||
+			state.UsesSlot() || !ready(node) || node.Spec.Unschedulable || busy[machine.Name]
 		if unavailable {
 			slots.unavailable++
 		}
@@ -279,7 +282,7 @@ func (s *Scheduler) Schedule(ctx context.Context) error {
 			state.Phase = PhaseChecking
 			state.Since = now
 
-			err := writeState(ctx, s.Client, c.machine, state)
+			err := writeState(ctx, s.Client, s.Writes, c.machine, state)
 			if apierrors.IsConflict(err) {
 				continue
 			}

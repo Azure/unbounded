@@ -551,7 +551,10 @@ To make a stop visible:
    object's `resourceVersion`, so a new leader continues where the old one
    stopped, and two overlapping leaders can't both write a request. A request
    recorded by a pass whose Node write failed is written by a later pass only
-   once that pass finds it still within its deadlines.
+   once that pass finds it still within its deadlines. A pass that reads a
+   Machine from before the service's own last write of it, as when the Node's
+   change arrives before the Machine's, waits for its cache to catch up rather
+   than act on the state the write replaced.
 2. **Rebuilds.** Deleting a Node rebuilds the node's nspawn machine. The
    Machine's `state` survives, and `trident-acl-agent` waits for the Node to
    return. While the Node is gone, the Machine uses a slot. The service

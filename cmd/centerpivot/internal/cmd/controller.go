@@ -122,6 +122,7 @@ func runController(ctx context.Context, cfg Config) error {
 	}
 
 	wake := controller.NewWakeup()
+	writes := &controller.Writes{}
 
 	if err := (&controller.Reconciler{
 		Client:    mgr.GetClient(),
@@ -132,12 +133,15 @@ func runController(ctx context.Context, cfg Config) error {
 		Clock:     clock.RealClock{},
 		Recorder:  mgr.GetEventRecorder("centerpivot"),
 		Wake:      wake,
+		Writes:    writes,
 		Workers:   cfg.Workers,
 	}).SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("set up the node reconciler: %w", err)
 	}
 
-	if err := mgr.Add(&controller.Scheduler{Client: mgr.GetClient(), Clock: clock.RealClock{}, Interval: schedulerInterval, Wake: wake}); err != nil {
+	if err := mgr.Add(&controller.Scheduler{
+		Client: mgr.GetClient(), Clock: clock.RealClock{}, Interval: schedulerInterval, Wake: wake, Writes: writes,
+	}); err != nil {
 		return fmt.Errorf("add the scheduler: %w", err)
 	}
 

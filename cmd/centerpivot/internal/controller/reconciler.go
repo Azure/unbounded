@@ -64,6 +64,9 @@ const (
 	// default backoff reaches about 16 minutes, longer than grantMargin.
 	retryBase = time.Second
 	retryMax  = time.Minute
+	// staleRetry is how soon a pass that read a Machine from before this
+	// process's write of it is tried again, in case no event brings it.
+	staleRetry = time.Second
 )
 
 // Reconciler takes each node with an update slot through its update, one
@@ -80,6 +83,8 @@ type Reconciler struct {
 	Recorder  events.EventRecorder
 	// Wake runs the scheduler when a slot frees.
 	Wake Wakeup
+	// Writes is shared with the scheduler.
+	Writes *Writes
 	// Workers is how many nodes are reconciled at once; one if zero.
 	Workers int
 }
@@ -126,6 +131,12 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	machine, err := r.machineFor(ctx, req.Name)
 	if err != nil || machine == nil {
 		return reconcile.Result{}, err
+	}
+
+	// The cache hasn't seen this process's last write of the Machine: the
+	// state it shows is the one that write replaced.
+	if r.Writes.Stale(machine) {
+		return reconcile.Result{RequeueAfter: staleRetry}, nil
 	}
 
 	node := &corev1.Node{}
@@ -196,7 +207,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	// A Machine never given a slot keeps having no state. writeState also
 	// keeps the Machine's finalizer in step, when the state is unchanged.
 	if changed || before.holdsGrant() != controllerutil.ContainsFinalizer(machine, names.GrantFinalizer) {
-		if err := writeState(ctx, r.Client, machine, next); err != nil {
+		if err := writeState(ctx, r.Client, r.Writes, machine, next); err != nil {
 			return reconcile.Result{}, err
 		}
 	}
