@@ -364,7 +364,7 @@ error that names the variable, the value, and the rule.
 | `RACER_MAX_THREADS` | Unset: no cap | 3..2^64-1 | Total I/O, crypto, job, Azure token, diagnostics, RDMA owner (when RDMA is enabled), and managed control threads. The one job thread encodes checkpoints, the Azure token thread refreshes node-wide credentials, and the diagnostics thread serves HTTP. The table minimum is the lowest cap an earlier release accepted, so an old value passes validation; managed deployments raise a lower cap to 7, or 6 when `RACER_ENABLE_RDMA` is `false`, and log a warning. Kernel io_uring workers are not counted. |
 | `RACER_DISK_PERCENT` | Unset: automatic | 1..95 % | Percentage of each slab directory's filesystem the cache may use, reduced so the filesystem stays at most 95% full. Unset sizes it automatically: a filesystem mounted at the slab directory itself may fill to 95%; on any other filesystem the cache takes at most 50% and keeps it at most 75% full, below the kubelet's default image garbage collection (85%) and eviction (90%) thresholds. A restart keeps the current slab size while it fits, unless the new size is at least 25% larger. |
 | `RACER_ENABLE_RDMA` | `auto` | `auto`, `true`, `false` | `auto` uses native RDMA when built in and ports exist at startup; `true` reserves RDMA resources even without ports; `false` turns it off. A device lost after startup stays disabled until the process restarts. |
-| `RACER_ENABLE_GPU` | `auto` | `auto`, `true`, `false` | `auto` keeps the GPU helper in standby until a request needs a GPU; `true` sets GPUs up at startup and fails without one; `false` turns them off. |
+| `RACER_ENABLE_GPU` | `auto` | `auto`, `true`, `false` | `auto` keeps the GPU helper in standby until the first GPU copy request and serves GPU copies if a usable GPU is found; `true` sets GPUs up at startup and fails without one; `false` turns them off. |
 | `RACER_CONTROL_SEATS` | `auto` | text | `auto` runs 2 seats up to 64 members, 3 up to 2,304, then `ceil(sqrt(members) / 16)` up to 16, and shrinks only once 25% more members would still need fewer; a decimal from 1 to 16 fixes the count. |
 | `RACER_NVIDIA` | Unset: `env` | `off`, `env`, `cdi` | How the operator asks the container runtime for NVIDIA driver libraries. Read by the operator from `racer-settings`; the dataplane ignores it. |
 | `RACER_LOG` | `info` | `off`, `error`, `warn`, `info`, `debug`, `trace` | Maximum level for diagnostic events on stderr. `debug` adds flight, candidate and admission forensics; `trace` also adds per-gate events. Operational logs are always written. |
@@ -708,6 +708,96 @@ Racer-Destination-Length: <length>
   `racer_host_read_first_page_nanoseconds_count` time the same start to the
   first page being ready, before the response head is sent. The difference
   is time spent delivering pages and sending frames.
+
+### GPU copies
+
+A client on the node can ask the dataplane to copy bytes between two GPU
+allocations it exported, without staging the bytes through host memory:
+
+```
+POST /v1/gpu-copies HTTP/1.1
+Host: racer
+Content-Length: 0
+Racer-Source-Allocation-Size: <bytes>
+Racer-Source-Offset: <bytes>
+Racer-Destination-Allocation-Size: <bytes>
+Racer-Destination-Offset: <bytes>
+Racer-Copy-Length: <bytes>
+```
+
+- Send exactly two file descriptors with the request, as `SCM_RIGHTS` data on
+  the same `sendmsg` as the start of the request, source first and destination
+  second. Each must be a POSIX descriptor for a client-exported CUDA VMM
+  allocation (`cuMemExportToShareableHandle` with a POSIX fd handle type). Any
+  other descriptor, a missing or extra descriptor, or truncated ancillary data
+  is `400`.
+- Each allocation size is the size the client passed to `cuMemCreate`. The
+  header values are canonical decimal integers, at most `2^63-1` (`i64::MAX`),
+  each exactly once. `Racer-Copy-Length` is at least 1, and each
+  `Racer-<side>-Offset + Racer-Copy-Length` must fit that side's allocation.
+- The body is empty. Any body framing (`Transfer-Encoding`, `Content-Encoding`,
+  `Trailer`, or a nonzero `Content-Length`), `Expect`, or `Upgrade` is `400`.
+  A method other than `POST` is `405` with `Allow: POST`. Paths under
+  `/v1/gpu-copies/`, including a query string, are `400`.
+  `Authorization` and `Racer-Metadata` are validated as on object reads and
+  then ignored.
+- The copy runs on the destination GPU, on the same node. When the source and
+  destination allocations are on different GPUs, the destination GPU must be
+  able to access the source GPU. The cross-GPU read-only grant needs a CUDA
+  12.0 or later driver; on an older driver the grant fails and the copy is
+  `501 untouched` before any device work. Each allocation must be on a GPU the
+  helper uses. Both descriptors may refer to the same allocation. Overlapping
+  source and destination windows within one allocation give undefined bytes
+  even though the copy reports `done`; callers must not overlap them. The
+  dataplane cannot always detect two descriptors for one allocation, so it
+  does not reject overlap.
+- The dataplane closes both received descriptors on every path. It keeps its
+  own imports of the allocations until any device work that uses them
+  completes, even if the client disconnects after submitting the copy.
+
+Every response has an empty body, `Content-Length: 0`, `Connection: close`, and
+`Racer-Gpu-Copy`, which says what the destination holds:
+
+| Status | `Racer-Gpu-Copy` | Meaning |
+|--------|------------------|---------|
+| `200` | `done` | The copy completed, after a fence on the destination stream |
+| `400` | `untouched` | Malformed request, descriptors, or windows; nothing was submitted |
+| `405` | `untouched` | The method is not `POST`; `Allow: POST` |
+| `431` | `untouched` | The request head is too large |
+| `501` | `untouched` | The GPU helper is off or unavailable, an allocation is on an unmanaged GPU, or the destination GPU cannot access the source GPU or was refused read access |
+| `503` | `untouched` | Too many copies are open or queued, or the request expired or was canceled before the copy ran |
+| `500` | `unknown` | The copy was submitted and failed; the destination window holds unknown bytes |
+
+`untouched` means no device work was submitted, so the client can retry or fall
+back to another path, such as `host-read`. `unknown` means the copy may have
+run: retire the destination buffer instead of reading, reusing, or copying into
+it again. A failure after submission, including a dropped or timed-out
+connection, is `unknown` to the client even when the dataplane could not send a
+response. A request that fails before the route is selected, such as an HTTP
+framing error, has no `Racer-Gpu-Copy` header; treat a missing header as
+`untouched` and unsupported.
+
+For a client, map each ending precisely:
+
+- `untouched` with `400`, `405`, or `431` means the request was rejected;
+  nothing was submitted.
+- `501` means the copy is unsupported on this dataplane or hardware; nothing
+  was submitted.
+- `503` means the dataplane is busy or ended the request before the copy ran;
+  nothing was submitted, and the client may retry.
+- `500` or `unknown` means the copy was submitted and may have run; retire the
+  destination.
+- A response with no `Racer-Gpu-Copy` header, from an old dataplane or a
+  framing error before the route, means nothing was submitted.
+- A failure while sending the request head means nothing was submitted.
+- A disconnect after the head was sent means the outcome is unknown.
+
+A dataplane that predates this route does not recognize the path and answers
+`400` without `Racer-Gpu-Copy`, as it would for an invalid object key. Treat a
+missing header as an unsupported route, not as a rejected copy. Roll out the
+dataplane before relying on GPU copies: clients that use chunk sharing fall
+back to independent reads when the route is missing, so an older dataplane
+still works, but sharing starts only once both sides support it.
 
 ### Prefetch
 
@@ -1479,24 +1569,44 @@ Persist scrape configuration on workload templates or supported overrides, not o
 |--------|------|---------|
 | `racer_failed_verdicts_dropped_total` | counter | Failed host-read verdicts lost because the owner worker was far behind. The owner keeps serving the rejected copy, so a nonzero value means corrupt copies may stay eligible. |
 
-### GPU helper metrics
+### GPU copy and GPU helper metrics
+
+The client listener counts GPU copy requests on the worker that served them,
+including on nodes with no GPU helper. `Racer-Gpu-Copy` outcomes map to the
+`outcome` label:
+
+| `outcome` | Responses | Meaning |
+|-----------|-----------|---------|
+| `done` | `200 done` | The copy completed |
+| `invalid` | `400`, `405`, `431` | The request, its descriptors, or its allocations were invalid |
+| `unsupported` | `501` | The helper is off or unavailable, an allocation is on an unmanaged GPU, or the GPUs cannot reach each other |
+| `overloaded` | `503` | Too many copies were open or queued, or the helper could not take the copy before it started |
+| `canceled` | `503`, or none | The request expired or was canceled before the copy ran; no answer is sent when the client has already gone. A copy already on the GPU still finishes |
+| `unknown` | `500` | The copy was submitted and failed |
+
+| Metric | Type | Meaning |
+|--------|------|---------|
+| `racer_gpu_copies_total{outcome}` | counter | GPU copy requests by outcome |
+| `racer_gpu_copy_bytes_total` | counter | Bytes copied by `done` copies |
+| `racer_gpu_copy_nanoseconds_sum` | counter | Time from reading the request head to the answer, for `done` copies |
+| `racer_gpu_copy_nanoseconds_count` | counter | Number of `done` copies timed |
 
 `/metrics` also reports GPU helper state. Labels have fixed values or come
-from the GPUs the helper found. The dataplane has no client route that uses
-the helper in this release, so `auto` mode leaves it on standby.
+from the GPUs the helper found.
 
 | Metric | Type | Meaning |
 |--------|------|---------|
 | `racer_gpu_enabled` | gauge | 1 when the GPU helper is running and found a usable GPU, else 0. |
-| `racer_gpu_standby` | gauge | 1 while `auto` mode waits to start the helper, else 0. |
+| `racer_gpu_standby` | gauge | 1 while `auto` mode waits for the first GPU copy to start the helper, else 0. |
 
 The rest are reported only when `racer_gpu_enabled` is 1:
 
 | Metric | Type | Meaning |
 |--------|------|---------|
-| `racer_gpu_executor_queued{ordinal}` | gauge | Control messages queued for the GPU's executor. |
-| `racer_gpu_executor_queue_full_total` | counter | Control messages refused because the GPU's executor queue was full. |
-| `racer_gpu_open_requests` | gauge | Imported GPU allocations held now. |
+| `racer_gpu_executor_queued{ordinal}` | gauge | Imports and copies queued for the GPU's executor. |
+| `racer_gpu_executor_queue_full_total` | counter | Imports and copies refused because the GPU's executor queue was full. |
+| `racer_gpu_open_requests` | gauge | Imported GPU allocations held now, including the imports of open copies. |
+| `racer_gpu_open_copies` | gauge | Copies submitted and not yet released. |
 | `racer_gpu_leaked_resources` | gauge | GPU resources leaked on purpose after a failed release. |
 
 ## Upgrade and recovery
@@ -1683,9 +1793,13 @@ container already sets `RACER_SOCKET` or mounts that path.
 
 ## GPU helper
 
-The dataplane can prepare a GPU helper, but this release has no client route
-that uses it. Clients read through host-read and copy the bytes into GPU
-memory themselves. The GPU helper remains for a future GPU request route.
+The GPU helper serves `POST /v1/gpu-copies`: it copies bytes between two
+client-exported GPU allocations on the same node, on the same GPU or between
+two GPUs that can reach each other. It never decrypts object data and never
+reads cached pages. Clients still read objects through `host-read` or the
+stream and copy the bytes into GPU memory themselves; they can then use a GPU
+copy to share staged bytes with another local client, as the vLLM loader does
+for local tensor-parallel ranks.
 
 The helper needs:
 
@@ -1695,19 +1809,39 @@ The helper needs:
 - An NVIDIA node set up by the unbounded agent, which installs the NVIDIA
   container runtime and a CDI spec.
 - `RACER_ENABLE_GPU` in `racer-settings`. `auto`, the default, does not touch
-  any GPU at startup. The helper starts when a request needs a GPU, but this
-  release has no route that sends one, so `auto` leaves it on standby:
-  `racer_gpu_standby` is 1 and no GPU is used. `true` sets up the
-  GPUs at startup and makes startup fail when there is no usable GPU. `false`
-  turns it off. After a failed start, `auto` does not try again until the pod
-  restarts.
+  any GPU at startup. The first GPU copy starts the helper once, and later
+  copies reuse it. If that start fails or finds no usable GPU, every later GPU
+  copy is `501` until the pod restarts: `racer_gpu_standby` becomes 0 and no
+  further start is attempted. `true` sets up the GPUs at startup and makes
+  startup fail when there is no usable GPU. `false` turns them off.
 
 When it sets up the GPUs, the dataplane logs each GPU it finds: ordinal, UUID,
 PCI address, NUMA node, compute mode, and whether it can use it. It skips GPUs
 in `EXCLUSIVE_PROCESS` or `PROHIBITED` mode. One coordinator thread loads the
 driver, discovers GPUs, retains a context on each usable one, and imports
-client allocations. One executor thread per GPU adopts and releases imports.
-Each executor accepts 128 queued control messages by default.
+client allocations. One executor thread per GPU adopts imports and runs copies.
+Each GPU keeps four streams, accepts 128 queued imports and copies, and the
+process allows 256 open copies. More work is refused with `503` before any
+device work.
+
+A copy runs on the destination GPU's executor. When the two allocations are on
+different GPUs, the dataplane first checks that the destination GPU can access
+the source GPU, then grants the destination GPU read access to the source
+mapping. If the query or grant fails, the copy is `501 untouched` and nothing
+is submitted. The dataplane holds both imports until the copy's fence completes,
+even when the client disconnects after submitting it.
+
+Operational log lines beyond the per-GPU discovery lines are:
+
+| Log field | Meaning |
+|-----------|---------|
+| `start=first-gpu-copy` | `auto` mode is waiting for the first GPU copy to start the helper |
+| `state=copy-refused` | A cross-GPU copy was refused before submission, with the source and destination ordinals and the reason; logged once per ordered GPU pair |
+| `state=copy-failed` | A submitted copy failed, with the GPU ordinal, request id, and error |
+| `state=stream-failed` | An executor could not create a stream |
+
+The enabled line reports the usable GPU count plus `streams=4`,
+`queue_depth=128`, and `max_copies=256`.
 
 The dataplane does not request `nvidia.com/gpu`. It is privileged, so it
 already sees `/dev/nvidia*`. It only needs the host driver libraries.
@@ -1735,22 +1869,29 @@ make racer-gpu-test
 ```
 
 This runs the GPU crate's hardware tests: driver load, device discovery,
-import of an exported client allocation inside its window, and events, fences,
-and host callbacks. Without `RACER_GPU_TESTS` they skip; set
-`RACER_GPU_TESTS=require` to fail instead of skipping when no GPU is found.
+import of an exported client allocation inside its window, imports leaving no
+descriptors behind, device-to-device copies between imports, and events,
+fences, and host callbacks. It also serves `POST /v1/gpu-copies` over the real
+client socket against exported allocations. Cross-GPU copy cases run only when
+two usable GPUs can reach each other; otherwise the tests print a note and
+cover same-GPU copies only. Run them on a machine with two peer-capable GPUs
+to exercise the cross-GPU path. Without `RACER_GPU_TESTS` the hardware tests
+skip; set `RACER_GPU_TESTS=require` to fail instead of skipping when no GPU is
+found.
 
 It then runs the Python tests marked `gpu` in a separate virtual environment
 (`tmp/racer-python-gpu-venv`) with torch from `RACER_TORCH_INDEX` (CUDA 12.8
-wheels by default): Racer GPU allocations, exports, pinned host buffers,
-`read_into_gpu` with host-read and stream delivery against a fake dataplane,
-and the vLLM loader reading safetensors into CUDA and CPU tensors. Without
-torch with CUDA these fail; pass `RACER_GPU_TORCH=1` to skip them instead. To
-also test `read_into_gpu` end to end from the Python client, set
-`RACER_GPU_E2E_SOCKET` to a running dataplane's client socket and
-`RACER_GPU_E2E_KEY` to the hex key of an object it can serve
-(`RACER_GPU_E2E_METADATA` and `RACER_GPU_E2E_AUTHORIZATION` are optional).
-Without the socket, that test is skipped; set `RACER_GPU_E2E=require` to make
-it a failure.
+wheels by default): Racer GPU allocations, exports, pinned host buffers, GPU
+copies against a fake dataplane (the cross-GPU case skips without a
+peer-capable pair), `read_into_gpu` with host-read and stream delivery against
+a fake dataplane, and the vLLM loader reading safetensors into CUDA and CPU
+tensors. Without torch with CUDA these fail; pass `RACER_GPU_TORCH=1` to skip
+them instead. To also test `read_into_gpu` and `gpu_copy_allocations` end to
+end from the Python client, set `RACER_GPU_E2E_SOCKET` to a running
+dataplane's client socket and `RACER_GPU_E2E_KEY` to the hex key of an object
+it can serve (`RACER_GPU_E2E_METADATA` and `RACER_GPU_E2E_AUTHORIZATION` are
+optional). Without the socket, those tests are skipped; set
+`RACER_GPU_E2E=require` to make them failures.
 
 The `racer gpu` workflow (`.github/workflows/racer-gpu.yaml`) runs this target
 nightly and on demand. It runs only when the repository variable

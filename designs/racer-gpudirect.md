@@ -2,9 +2,12 @@
 > host-to-device staging. The route, its request headers, its metrics, and the
 > client `gpu-read` mode are gone, and the dataplane answers that path with
 > 400. What remains is the GPU helper: driver loading, device discovery,
-> contexts, and CUDA VMM import of exported client allocations for a future
-> GPU request route, with `RACER_ENABLE_GPU` and `RACER_NVIDIA` as settings.
-> Clients now use `host-read` and copy the bytes into GPU memory themselves.
+> contexts, and CUDA VMM import of exported client allocations. The helper now
+> serves the request-scoped GPU copy route described in
+> [Racer GPU copies](racer-gpu-copies.md), with `RACER_ENABLE_GPU` and
+> `RACER_NVIDIA` as settings. Clients read objects through `host-read` and copy
+> the bytes into GPU memory themselves; local ranks may then share staging
+> buffers through GPU copies.
 
 # Racer GPU reads
 
@@ -74,7 +77,8 @@ Storage (cuFile), GPUDirect RDMA landing, GPU staging, peer access and
 GPU-to-GPU copies. The settings `RACER_GPU_STAGING_BYTES`,
 `RACER_GPU_LANDING_BYTES`, `RACER_GPU_PCI_P2PDMA`, and `RACER_GPU_PEER` are
 retired and ignored like other removed settings. The Python client and vLLM
-plugin are unaffected: they still send an exported allocation to `gpu-read`.
+plugin no longer send an exported allocation to `gpu-read`; they use the GPU
+copy route for local sharing.
 
 ## CUDA backend
 

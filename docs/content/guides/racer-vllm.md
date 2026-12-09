@@ -12,7 +12,9 @@ migration path. See the [Racer reference]({{< relref "reference/racer" >}}).
 This guide loads vLLM model weights from a Racer cache. The `racer` load format
 reads each safetensors file through the local Racer dataplane with `host-read`,
 then copies the bytes into GPU memory. If the dataplane does not support
-`host-read`, the client falls back to a plain stream.
+`host-read`, the client falls back to a plain stream. With tensor parallelism,
+local ranks can share the staged chunks through the dataplane's GPU copy route,
+so the node reads each chunk once.
 
 This helps most when many vLLM replicas start at once. Each page of the
 weights comes from the source only a few times, and the replicas share the
@@ -141,17 +143,118 @@ refuses a mode with HTTP 501, the client logs a warning with the reason once,
 then retries the mode after `mode_retry_seconds` (default 300) on that
 client.
 
-With tensor parallelism, each rank reads every weight file of a regular
-checkpoint. Ranks on one node share the dataplane, so repeat reads come from
-its cache, not the origin, but they still cost client, dataplane and PCIe
-work: a 475.24 GiB checkpoint at `tensor_parallel_size=4` read 1.9 TiB on the
-node while each rank kept 80.77 GiB. The loader logs a warning with these
-numbers for regular checkpoints with a tensor parallel size above 1. To have
-each rank read only its own files, save a vLLM `sharded_state` checkpoint
+With tensor parallelism, a regular checkpoint makes every rank need every
+weight file. By default (`share_chunks: auto`), when the loader settings and
+dataplane allow it, ranks on the same node share chunks: the lowest local rank
+reads each chunk once and the other local ranks copy it into their own staging
+buffer with a GPU copy. The node then reads about the checkpoint once, though
+every rank still receives all of its bytes and the copies cost dataplane and
+PCIe work. Without sharing, for example against an older dataplane or with
+`share_chunks: false`, each rank reads the weights from the cache itself.
+Repeat reads are cache hits rather than origin reads, but they still cost
+client, dataplane and PCIe work: a 475.24 GiB checkpoint at
+`tensor_parallel_size=4` read 1.9 TiB on the node while each rank kept
+80.77 GiB. The loader logs a warning with these numbers for regular
+checkpoints with a tensor parallel size above 1. To have each rank read only
+its own files, save a vLLM `sharded_state` checkpoint
 (`examples/features/sharded_state/save_sharded_state_offline.py` in vLLM) and
 pass `--model-loader-extra-config '{"sharded_state": true}'`.
 `racer-vllm-fetch` records every rank's files; pass `--pattern` if the
 checkpoint uses a custom file name pattern.
+
+### Chunk sharing between local ranks
+
+A regular checkpoint stores the same weights for every tensor-parallel rank.
+`share_chunks` makes the local ranks share each staged chunk instead of each
+reading it from Racer:
+
+| Setting | Default | Meaning |
+|---------|---------|---------|
+| `share_chunks` | `auto` | `auto` shares when the loader settings and runtime allow it; `true` also shares but logs a warning when it cannot; `false` turns sharing off. A JSON boolean is accepted as `true` or `false` |
+| `share_wait_seconds` | `60` | The producer waits this long for consumers to connect and for each acknowledgment. A consumer waits this long for the next offer, and that wait restarts whenever any offer arrives. A finite number greater than 0 |
+
+Pass them in `--model-loader-extra-config`, for example:
+
+```sh
+--model-loader-extra-config '{"share_chunks": true, "share_wait_seconds": 30}'
+```
+
+Sharing applies only when all of these hold:
+
+- The checkpoint is regular, not `sharded_state`.
+- `tensor_device` is `cuda` and `use_vmm` is true, so staging memory can be
+  exported.
+- `torch.distributed` is available and initialized with a world size above 1.
+  vLLM initializes it for its workers.
+- All ranks use loader settings that make the same eligibility decision.
+- The ranks are on the same node and can reach the producer's socket. Ranks
+  group by host name and boot ID, then the consumer must open a job-private
+  Unix socket in the producer's `0700` temporary directory. Ranks in separate
+  containers normally need that directory on a shared volume; otherwise the
+  connection fails and they read independently.
+
+The dataplane that serves the ranks must support `POST /v1/gpu-copies` and
+must have a usable GPU helper. `RACER_NVIDIA` supplies the driver libraries,
+and `RACER_ENABLE_GPU` must be `auto` (the default, which starts the helper on
+the first GPU copy) or `true`. A dataplane without the route, a helper that is
+off, or a GPU pair that cannot reach each other makes the affected ranks fall
+back to independent reads. See [GPU copies]({{< relref "reference/racer" >}}#gpu-copies)
+for the wire protocol and its error semantics.
+
+Every eligible rank calls the same three `all_gather_object` calls on a CPU
+process group: vLLM's world CPU group when it exists, otherwise a new Gloo
+group. The records carry the host name, boot ID, rank, and a digest of the
+rank's planned chunk sequence. Ranks on one host and boot with the same digest
+form a group. The lowest global rank is the producer. It creates the private
+socket and publishes its path in the second collective; the other matching
+ranks connect and report whether they succeeded in the third. The producer
+waits only for the consumers that connected. When no consumer connects, the
+producer finishes the session and reads the checkpoint itself, so it does not
+synchronize the GPU before each chunk. The producer reads a chunk,
+exports its staging allocation, and sends the descriptor and chunk identity to
+each consumer over `SCM_RIGHTS`. Each consumer copies the chunk into its own
+exported staging allocation with `gpu_copy`, acknowledges it, and hands the
+buffer to vLLM. The producer recycles its staging buffer only after every
+consumer has acknowledged. When the tensors it hands to vLLM share that
+staging buffer, it waits for the acknowledgments before yielding them, so a
+weight loader cannot overwrite bytes a consumer is still copying. A rank whose
+planned chunks differ from the producer's reads independently.
+
+After the load, the summary line adds the sharing result:
+
+- A consumer adds `; shared <n> chunks (<GiB>) from a local rank, avoiding
+  those Racer reads`.
+- A producer adds `; served <n> chunks (<GiB>) to local ranks`.
+- `; share fallbacks: <reason>=<count>` lists fallbacks by reason.
+- `; retired <n> staging buffers` counts buffers that were not reused because
+  a copy outcome was unknown or a peer stalled.
+
+The loader's statistics use `share_role`, `share_copied`, `share_bytes`,
+`share_served`, `share_served_bytes`, `share_fallbacks`, and `share_retired`.
+
+Fallbacks are per chunk unless noted:
+
+- `unsupported`: the dataplane has no GPU copy route, or staging memory cannot
+  be exported. The consumer stops sharing and reads the rest independently.
+- `busy`, `rejected`, `untouched`, or `transport`: that chunk is read
+  independently and sharing continues. These cases leave the destination
+  unchanged.
+- `unknown`: the copy may have run, so the consumer retires the destination
+  buffer, reads the chunk into a fresh one, and continues.
+- `timeout`, `eof`, or `protocol`: the consumer stops waiting and reads
+  independently. A producer that does not get an acknowledgment within
+  `share_wait_seconds`, gets a malformed one, or closes the connection itself
+  before an acknowledgment stops offering chunks to that rank and retires the
+  buffer. An acknowledgment of `unknown` also retires the source buffer.
+- `connect` (whole load, not per chunk): the consumer could not reach the
+  producer's socket, so it reads the whole checkpoint independently.
+
+Sharing trades client socket reads for dataplane-mediated GPU copies. Set
+`share_chunks` to `false` when you want each rank to read from the cache
+directly, when the GPU copy work or the rendezvous overhead costs more than
+the reads it saves, or when the dataplane has no GPU helper. A `sharded_state`
+checkpoint remains better when the model supports it, because each rank then
+reads only its own shard instead of receiving a copy of every chunk.
 
 With speculative decoding, vLLM loads the draft model with the target's load
 config unless `--speculative-config` sets `draft_load_config`. The loader
