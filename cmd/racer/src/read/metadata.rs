@@ -988,8 +988,8 @@ pub(crate) mod tests {
     fn exhausted_supplier_credits_never_turn_protocol_failure_into_retry() {
         let now = Instant::now();
         let deadline = now + Duration::from_secs(10);
-        let mut supplier = AcquisitionBudget::new(deadline, 1, 0);
-        let mut next = AcquisitionBudget::new(deadline, 1, 1);
+        let mut supplier = AcquisitionBudget::new(deadline, 1);
+        let mut next = AcquisitionBudget::new(deadline, 1);
         supplier.begin_attempt(now, deadline).unwrap();
         assert!(caller_budget_failure(Error::Unavailable, &supplier));
         for error in [Error::Unauthorized, Error::CorruptRecord, Error::Replay] {

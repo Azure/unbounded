@@ -674,9 +674,8 @@ pub const DIRECT_AHEAD: usize = 1;
 /// share of the selectable holes.
 pub const SELECTIONS: usize = 4;
 
-/// Attempts and links each independently admitted page receives.
+/// Attempts each independently admitted page receives.
 pub const PAGE_ATTEMPTS: u32 = 8;
-pub const PAGE_LINKS: u8 = 16;
 
 /// Scheduling-relevant state of one window slot.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -802,16 +801,14 @@ impl PageBudget {
     /// Budget for the next independently admitted page at `now`.
     pub fn next_page(&self, now: Instant) -> Result<AcquisitionBudget> {
         match *self {
-            Self::Progressing { timeout } => Ok(AcquisitionBudget::new(
-                now + timeout,
-                PAGE_ATTEMPTS,
-                PAGE_LINKS,
-            )),
+            Self::Progressing { timeout } => {
+                Ok(AcquisitionBudget::new(now + timeout, PAGE_ATTEMPTS))
+            }
             Self::Client { deadline } => {
                 if now >= deadline {
                     return Err(Error::DeadlineExceeded);
                 }
-                Ok(AcquisitionBudget::new(deadline, PAGE_ATTEMPTS, PAGE_LINKS))
+                Ok(AcquisitionBudget::new(deadline, PAGE_ATTEMPTS))
             }
         }
     }
@@ -911,10 +908,7 @@ mod range_tests {
         .next_page(now)
         .unwrap();
         assert_eq!(budget.deadline(), now + Duration::from_secs(3));
-        assert_eq!(
-            (budget.remaining_attempts(), budget.remaining_links()),
-            (8, 16)
-        );
+        assert_eq!(budget.remaining_attempts(), 8);
         let client = PageBudget::Client { deadline: now };
         assert!(matches!(
             client.next_page(now),
@@ -1061,7 +1055,7 @@ pub enum ReplicaSelection {
     /// Visit owners in canonical rank order, so every remote read of a page
     /// lands on the primary owner first.
     Primary,
-    /// Visit owners that are direct overlay neighbors before owners that need a relay hop. Among
+    /// Visit owners that share a direct pool link before owners that do not. Among
     /// equally preferred owners, a rendezvous hash of requester and page picks a stable order, so
     /// one requester reuses a replica while different requesters spread the load.
     #[default]
@@ -1537,7 +1531,7 @@ mod candidates_tests {
             ranks(lineage_first(order(0), &since, |r| r != 1)),
             [2, 0, 1]
         );
-        // No neighbor first (all relayed): any older one may move.
+        // No neighbor first (no direct neighbors): any older one may move.
         assert_eq!(ranks(lineage_first(order(0), &since, |_| false)), [1, 0, 2]);
     }
 

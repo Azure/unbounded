@@ -40,8 +40,8 @@ NUMA node. The thread counts against `max_threads`. It runs
 `rdma_verbs::OwnerRole`, which parks on an eventfd (commands, closes, returned
 buffers, stop) and on `Owner::poll_fds` (completion and connection manager
 channels) with a timeout from `Owner::next_wake`; an idle owner has no periodic
-tick. Page and device pool registrations run on short-lived helper threads
-so the owner keeps serving. Otherwise the verbs adapter spawns no threads: in
+tick. Page pool registrations run on short-lived helper threads so the owner
+keeps serving. Otherwise the verbs adapter spawns no threads: in
 registration mode the RDMA
 connection manager is an event-driven state machine the owner advances on each
 poll. The owner thread starts before the worker group and stops after it
@@ -52,10 +52,8 @@ verbs operations.
 Each worker has a `Links` facade and a bounded command queue. Results return
 through one-shot `Op` cells. The owner publishes link snapshots by swapping
 an `Arc` with a generation counter; a worker read never reports `Idle`
-because of a concurrent publish, though it may lag the owner. A sender
-releases a peer's grant by link id, which the owner resolves, so a lagging
-snapshot never skips a `Release`. `LinkNode` holds the shared rail
-publication and the setup state machine.
+because of a concurrent publish, though it may lag the owner. `LinkNode`
+holds the shared rail publication and the setup state machine.
 
 Activation selects rails once for the node, using the owner's NUMA location.
 The registered-memory budget is split across the funded devices and rounded
@@ -81,7 +79,7 @@ nonempty Site and at least one rail. Each node ranks its eligible mesh edges
 (256). An edge is an RDMA edge only when both ends took it. Each membership
 caches these peer sets, computed on first use per node. A hop that qualifies
 by Site and rail but is not an RDMA edge sends its page over HTTP. The node
-that receives the page body on that hop, the requester or a relay, counts
+that receives the page body on that hop counts
 `racer_rdma_fallback_overflow_total` once the body arrives in full. Misses,
 signed overloads, and failed exchanges deliver no body and do not count.
 
@@ -91,15 +89,16 @@ background. That page uses HTTP instead of waiting for setup.
 The setup request is `POST /racer/v1/rdma/link`, kind `rdma-link-v1`, with an
 empty body. Both signed heads carry `racer-rdma-setup`. A successful response
 also carries `racer-rdma-setup-binding`, the SHA-256 of the initiator's setup.
-The binary setup is 78 bytes:
+The binary setup is 74 bytes:
 
 ```text
-"racer-rdma-setup-v2\0" | rail u16 | nonce [16] | endpoint [32]
-                      | recv_credits u32 | grants_per_link u32
+"racer-rdma-setup-v3\0" | rail u16 | nonce [16] | endpoint [32]
+                      | grants_per_link u32
 ```
 
 Integers use network byte order. Decoding checks the exact version and length,
-the expected rail, a nonzero nonce and credits, and a grant limit in 1..4096.
+the expected rail, a nonzero nonce, and a grant limit in 1..4096. The link's
+receive depth is derived from the grant limit, so there is no credit field.
 The link id is the first eight bytes of:
 
 ```text
@@ -151,10 +150,9 @@ compatibility with v1.
   error. A retained request binding keeps its resolved chain so it can be
   verified again later.
 - The sender keeps a sent-set of fingerprints per session. A chain the peer
-  has not yet seen, for the outer signer or any proof signer (original or
-  hop), rides once in a signed `racer-chains` field on the outer head. A
-  relay therefore forwards the chains of signers that are new to its
-  outbound session.
+  has not yet seen, for the outer signer or the proof signer, rides once in a
+  signed `racer-chains` field on the outer head. Exchanges are direct, so the
+  proof signer is the session peer.
 - A chain counts as sent once the head is signed for sending, as the
   sequence number does. A send that fails after signing leaves the
   connection unusable, so it is never reused. A session that could overflow
@@ -165,20 +163,56 @@ compatibility with v1.
   - A proof head is at most 32 KiB. The largest request proof, with 8 KiB
     of metadata, 8 KiB plus a tag of sealed authorization, and 256 prefetch
     pages, is over 22 KiB.
-  - `MAX_ENVELOPE_HEAD` covers nine proofs, the ten chains one message can
-    attach, and 16 KiB of outer fields. That is about 615 KiB, down from
-    1.125 MiB in v1.
+  - `MAX_ENVELOPE_HEAD` covers one proof, the two chains one message can
+    attach, and 16 KiB of outer fields: about 103 KiB. Peer wire version 4
+    carries direct exchanges only, so an envelope has no hop proofs.
   - `MIN_REQUEST_CONTEXT_BYTES` is eight times `MAX_ENVELOPE_HEAD`.
 - The crypto layer still caches chain validation, keyed by fingerprint. That
   cache is only an optimization. The session cache is the authority for
   which chain a fingerprint names.
 
+## Peer request authentication (peer wire 4)
+
+A peer request is authenticated by its Ed25519 proof, signed with the
+requester's node certificate, and by the session that carries it. It no longer
+carries a cache-key MAC (`racer-mac-key`, `racer-request-mac`). The MAC was an
+HMAC under a key derived from the cache's origin-credentials key, and it only
+proved that the requester held the cluster keyring. Every enrolled node holds
+the same keyring bundle: the control plane builds one bundle per generation and
+serves it to any node that presents a valid certificate or bearer token, with no
+per-cache or per-pool filtering. So the MAC added no authorization that the
+certificate does not.
+
+What is still checked for every request:
+
+- the Ed25519 signature over the canonical head, by a certificate that chains to
+  the cluster's current peer trust roots, for this cluster and profile;
+- the signer is the session peer, and the signed receiver and route destination
+  are this node;
+- the timestamp is fresh (60 s window) and the session sequence admits the head
+  once;
+- the requester is a member of the signed membership version (its endpoint
+  resolves), so a node that left the cluster is refused even while its
+  certificate is valid;
+- the origin credentials (`Authorization`, `Metadata`) stay sealed under the
+  cache key, so only a keyring holder can open them.
+
+What is lost:
+
+- Retiring a cache's origin-credentials key no longer invalidates outstanding
+  or retained requests for that cache. A retained subscription now stays valid
+  until its signed deadline, or until the trust roots rotate, instead of ending
+  at key retirement.
+- A node whose certificate is still valid but which has not installed the
+  current keyring can issue peer requests. It still cannot open sealed
+  credentials, and it must be a current member.
+
 ## Link table and state machine
 
 The owner reports `Idle`, `Connecting`, `Ready`, `Breaking`, and `Backoff`.
-The initiator becomes ready after connecting and queuing its credit hello.
-The responder becomes ready on its first receive completion. Receives are
-posted before either side can send.
+The initiator becomes ready after connecting and queuing its hello. The
+responder becomes ready on its first receive completion. Receives are posted
+before either side can send.
 
 - Setup times out after 5 seconds.
 - Error and timeout breaks back off from 1 second to 5 seconds, doubling
@@ -196,13 +230,13 @@ posted before either side can send.
 The HTTP requester receives the page; the HTTP responder sends it.
 
 1. The requester checks the membership lease, RDMA plan, and ready link. It
-   grants a receive window for `MAX_CIPHERTEXT`, with a native deadline capped
-   at 5 seconds and bounded by the request deadline. After the in-band `Grant`
-   is posted, the request carries a signed `Accept` control with:
+   binds a receive window for `MAX_CIPHERTEXT`, with a native deadline capped
+   at 5 seconds and bounded by the request deadline. The signed `Accept`
+   control then carries the bound window's rkey and remote address:
 
    ```text
-   racer-rdma-grant = "racer-rdma-grant-v2\0" | link_id u64
-                     | tag u32 | length u32 | rail u16
+   racer-rdma-grant = "racer-rdma-grant-v3\0" | link_id u64
+                     | tag u32 | length u32 | rail u16 | rkey u32 | addr u64
    ```
 
    The signed request already binds the transfer id. If no grant is available,
@@ -212,15 +246,16 @@ The HTTP requester receives the page; the HTTP responder sends it.
    rail. When that rail's NIC is not on the requesting worker's NUMA node and
    a rail on that node has a ready link to the responder, the requester picks
    one of those rails by a second hash of the page instead. The NIC then
-   writes, and the worker copies and decrypts, memory on one node. A GPU
-   landing grant keeps the hashed rail. Each rail's page pool is registered
+   writes, and the worker copies and decrypts, memory on one node. Each
+   rail's page pool is registered
    under a memory policy preferring its device's NUMA node.
 
 2. The responder verifies the request and grant, then rechecks the response's
    membership and transport plan. The plan must be RDMA and both nodes must
-   publish the granted rail. It need not be the page's hashed rail. It writes the immutable page with
-   `WRITE_WITH_IMM`, using the grant tag as the immediate. A write may wait for
-   the in-band grant if the HTTP request arrives first.
+   publish the granted rail. It need not be the page's hashed rail. It writes
+   the immutable page with `WRITE_WITH_IMM`, using the grant tag as the
+   immediate and the signed rkey and address as the destination. The write
+   does not wait for any in-band grant.
 
 3. After a successful send completion, the responder sends a signed,
    header-only `Complete` response:
@@ -247,22 +282,27 @@ to plaintext or encryption keys.
 
 ## Failure and cancellation
 
-The sender must write or release each grant unless the link breaks. A
-non-page response or changed transport plan releases the grant before taking
-the normal HTTP path. Signature, membership, or expired-request errors remain
-errors; they are not silently converted to successful HTTP responses.
+The sender writes each usable grant. A non-page response or changed transport
+plan takes the normal HTTP path without an in-band release; the receiver
+revokes the unused grant at its deadline. Signature, membership, or
+expired-request errors remain errors; they are not silently converted to
+successful HTTP responses.
 
 Before a grant is exposed, cancellation can invalidate it locally. Once it
 is exposed, dropping the arrival does not make its memory reusable. The owner
-waits for the peer's ordered write or release, followed by invalidation. An
-exposed grant that is still exposed 10 seconds past its deadline closes the
-link gracefully, without error backoff.
+waits for the peer's ordered write followed by invalidation, or revokes the
+grant at its deadline. A write that arrives after revocation may fail with a
+remote access error and break the link; that is the accepted cost of not
+keeping grants alive until the peer acknowledges them.
 
 If cancellation or a deadline wins after a write was submitted, `Links::send`
-breaks that epoch: the remote tag might already be consumed, so a later
-release cannot safely be assumed to complete. If a release cannot enter the
-worker queue, `Links::release` also breaks the epoch. Break requests have a
-separate shared path when the command queue is full.
+returns the error. The receiver's grant remains until its deadline, and the
+link is not deliberately broken. Break requests have a separate shared path
+when the command queue is full.
+
+A lost device disables RDMA for the rest of the process. The owner latches the
+lost state, so `Client::reopen` returns `Unavailable`; the node serves HTTP
+until the pod restarts.
 
 A signed `Complete` followed by a failed or lost arrival fails the request
 with `Io`. No HTTP body was sent, so that exchange cannot fall back in place.
@@ -277,8 +317,7 @@ abandoned when a request deadline expires.
 
 Direct sends hold a stable, immutable source until the NIC completes the
 write or the QP is successfully destroyed. Failed destruction keeps the source
-and registration alive. This also lets a relay send from a received page
-without an intermediate RDMA staging buffer.
+and registration alive.
 
 `CiphertextStorage::Registered` holds the completed receive buffer and its
 ciphertext admission charge. Decryption reads that storage directly, but
@@ -329,8 +368,8 @@ binding, replay, and malformed input. Link and transport tests cover both
 directions, setup races, stale guards and epochs, HTTP outcomes, bad completion
 metadata, cancellation, timeouts, and drain. Verbs tests cover required ODP,
 registration mode and its connection manager (both device profiles run the
-link contract tests), direct-source lifetimes, credits, revocation, faults,
-and failed destruction.
+link contract tests), direct-source lifetimes, fixed pools, revocation,
+faults, and failed destruction.
 Memory, read, and store tests cover copy-out sharing and admission failure.
 
 Simulation and the native fault adapter do not model hardware ODP page faults

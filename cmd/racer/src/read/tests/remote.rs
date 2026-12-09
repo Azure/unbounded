@@ -10,7 +10,6 @@ use crate::model::MetadataSelector;
 use crate::model::ObjectMetadata;
 use crate::model::*;
 use crate::peer::PeerNetwork;
-use crate::peer::Relay;
 use crate::peer::Requester;
 use crate::peer::forwarding::Forwarding;
 use crate::peer::forwarding::VerifiedRequest;
@@ -90,8 +89,7 @@ impl LocalPageService for CandidateService {
         Box::pin(async move {
             scope.check()?;
             let logical = request.request();
-            assert_eq!(logical.route.visited, vec![self.sender.clone()]);
-            assert_eq!(logical.route.remaining_links, 4);
+            assert_eq!(request.origin().node(), &self.sender);
             assert!(logical.route.remaining_attempts > 0);
             assert!(matches!(
                 logical.operation,
@@ -104,11 +102,6 @@ impl LocalPageService for CandidateService {
             assert_eq!(
                 inherited.remaining_attempts(),
                 logical.route.remaining_attempts
-            );
-            assert_eq!(
-                inherited.remaining_links(),
-                3,
-                "the final incoming link is charged exactly once"
             );
             self.calls.set(self.calls.get() + 1);
             if let Some(local) = &self.local {
@@ -233,8 +226,6 @@ fn coordinator_copy_miss_is_not_origin_absence_and_pinned_missing_is_412() {
                 request: scope.request,
                 attempt,
                 destination: node(1),
-                visited: vec![node(0)],
-                remaining_links: 4,
                 remaining_attempts: if acquire { 4 } else { 0 },
                 deadline: scope.deadline,
             },
@@ -387,20 +378,9 @@ fn remote_candidate_with_churn(
         )
         .unwrap(),
     );
-    let paths = Rc::new(Paths::new(
-        Rc::new(LinkHealth::on(env.ctx.clock.clone())),
-        8,
-    ));
+    let paths = Rc::new(Paths::new(Rc::new(LinkHealth::on(env.ctx.clock.clone()))));
     let auth = Rc::new(Forwarding::new(b.signatures.clone()));
-    let outbound =
-        crate::peer::tests::NoOutbound::new(env, b.signatures.clone(), destination_network.clone());
-    let relay = Rc::new(Relay::new(
-        paths.clone(),
-        auth.clone(),
-        outbound.requester.clone(),
-        admission.clone(),
-        destination_network.clone(),
-    ));
+    let relay = destination_network.clone();
     let calls = Rc::new(Cell::new(0));
     let metadata = ObjectMetadata {
         content_type: Some(
@@ -539,7 +519,7 @@ fn remote_candidate_with_churn(
     };
     let scope =
         RequestScope::host(RequestId([9; 16]), Instant::now() + Duration::from_secs(30)).unwrap();
-    let mut budget = AcquisitionBudget::new(scope.deadline.0, 16, 24);
+    let mut budget = AcquisitionBudget::new(scope.deadline.0, 16);
     let operation = protocol::Operation::Metadata {
         object,
         selector: if matches!(absence, Some(Absence::Pinned | Absence::CachedPin)) {
@@ -652,14 +632,6 @@ fn remote_candidate_with_churn(
                 10
             },
             "candidate sends and delegated credits remain spent"
-        );
-        assert_eq!(
-            budget.remaining_links(),
-            if matches!(absence, Some(Absence::Pinned)) {
-                12
-            } else {
-                20
-            }
         );
     }
     assert_eq!(

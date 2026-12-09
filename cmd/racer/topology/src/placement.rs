@@ -1,31 +1,21 @@
 //! Picks which members own a key, using weighted rendezvous hashing.
 
-use crate::{Error, MAX_INCREMENTAL_CHANGES, Member, MemberChange, Membership, hash};
+use crate::{Member, Membership, hash};
 
 use sha2::Digest;
 
-use std::{cell::RefCell, collections::BTreeMap, future::Future, rc::Rc, task::Poll};
+use std::future::Future;
 
 /// Most owners returned for one key.
 pub const REPLICAS: usize = 3;
 
-/// Exact scores kept per slot: the [`REPLICAS`] owners plus the best
-/// members ranked below them ([`Placement::demoted`]). A member that later
-/// arrivals pushed out of the owners keeps the copy it fetched while it was
-/// one, so owners can ask it before origin (Known issue 34). These follow
-/// the exact incremental update rule: a retained member that leaves or loses
-/// weight forces a rescore.
+/// Exact ranks retained for one slot: the [`REPLICAS`] owners plus the best
+/// members ranked below them ([`Placement::demoted`]).
 pub const RANKED_DEPTH: usize = REPLICAS + 2;
 
-/// Generous estimate of the bytes one cache entry uses.
-const RANKING_ENTRY_BYTES: usize = 1024;
-
-/// Scores kept per slot in all (Known issue 46): the [`RANKED_DEPTH`] exact
-/// ranks, then a best-effort tail. A tail member that leaves is dropped
-/// without a rescore, so the tail is an ordered subset of the members ranked
-/// below [`RANKED_DEPTH`] (it may skip some), and costs no rescore the five
-/// exact ranks would not cost. Scores are 16 bytes, so the whole vector
-/// stays within [`RANKING_ENTRY_BYTES`].
+/// Scores retained for one slot: the exact ranks plus a tail used for
+/// ownership hints. On-demand scoring computes the same ordered prefix as a
+/// full ranking.
 pub const RETAINED_DEPTH: usize = 12;
 
 /// Number of hash bits used to pick a key's slot.
@@ -34,155 +24,30 @@ pub const SLOT_BITS: u32 = 20;
 /// Number of slots. Keys in the same slot get the same owners.
 pub const SLOT_COUNT: u32 = 1 << SLOT_BITS;
 
-/// Most members scored in one poll or one maintenance step.
-const WORK_QUANTUM: usize = 256;
-
-/// Result of one [`Placement::maintain`] step.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Maintenance {
-    /// Nothing left to do.
-    Idle,
-
-    /// Some work was done. Call again.
-    Progress,
-
-    /// The next old entry is in use by a request. Try again later.
-    Blocked,
-}
-
-/// Picks owners for keys and caches the results.
+/// Picks owners for keys with weighted rendezvous hashing.
 ///
-/// Results are member positions. Requests for the same slot share one cache
-/// entry and its work. The cache uses CLOCK eviction.
+/// Scores are computed on demand. Pools are capped at
+/// [`crate::FULL_MESH_MAX`] members, so a lookup scores at most that many
+/// members and keeps no cross-request cache.
 ///
 /// Not thread-safe. Give each worker its own `Placement`.
-pub struct Placement {
-    /// Most cache entries kept. Zero turns caching off.
-    capacity: usize,
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Placement;
 
-    /// Cached rankings.
-    cache: RefCell<RankingCache>,
-
-    /// Progress of [`Placement::maintain`], kept between calls.
-    maintenance: RefCell<MaintenanceWork>,
-
-    /// One cold resident refresh, independent of foreground cache admission.
-    refresh: RefCell<Option<(CacheKey, Ranking)>>,
-}
-
-/// True when every member of `membership` has been scored into `entry`.
-fn complete<M: Member>(entry: &Ranking, membership: &Membership<M>) -> bool {
-    entry.cursor == membership.members().len()
-}
-
-/// Progress of moving cached entries from the old membership to the new one.
-#[derive(Default)]
-struct MaintenanceWork {
-    /// The new membership. Changing it restarts maintenance.
-    identity: Option<[u8; 32]>,
-
-    /// Last old entry moved. Kept after the scan finishes.
-    cursor: Option<CacheKey>,
-
-    /// A slot being fully rescored. Held so requests cannot evict it, and kept
-    /// when the scan restarts.
-    active: Option<(u32, Rc<RefCell<Ranking>>)>,
-
-    /// True when the scan is done. Cleared when an old entry is added or the
-    /// membership changes.
-    finished: bool,
-}
-
-/// Membership identity, then slot. Sorting this way keeps each membership's
-/// entries together.
-type CacheKey = ([u8; 32], u32);
-
-/// CLOCK cache of rankings.
-#[derive(Default)]
-struct RankingCache {
-    /// Rankings, sorted by membership and then slot.
-    entries: BTreeMap<CacheKey, Rc<RefCell<Ranking>>>,
-
-    /// Where the CLOCK hand last stopped. That entry may be gone.
-    hand: Option<CacheKey>,
-
-    /// The old membership that maintenance is moving away from.
-    predecessor: Option<[u8; 32]>,
-
-    /// Set when an entry is added for `predecessor`, so maintenance rescans.
-    predecessor_dirty: bool,
-}
-
-impl RankingCache {
-    /// Remove an entry. The CLOCK hand does not move.
-    fn remove(&mut self, key: &CacheKey) {
-        self.entries.remove(key);
-    }
-
-    /// Evict one entry that no request is using. Recently used entries get a
-    /// second chance first. Returns false if every entry is in use.
-    fn evict(&mut self) -> bool {
-        self.evict_bounded(self.entries.len().saturating_mul(2))
-    }
-
-    /// Advance CLOCK by at most `budget` entries, retaining the hand on failure.
-    fn evict_bounded(&mut self, budget: usize) -> bool {
-        // CLOCK gives referenced entries a second chance. Two full rotations
-        // find any unpinned entry, including one beyond 64 busy entries.
-        use std::ops::Bound::{Excluded, Unbounded};
-        for _ in 0..budget.min(self.entries.len().saturating_mul(2)) {
-            let next = self
-                .hand
-                .and_then(|key| self.entries.range((Excluded(key), Unbounded)).next())
-                .or_else(|| self.entries.first_key_value());
-            let (&key, ranking) = next.unwrap();
-            self.hand = Some(key);
-            let pinned = Rc::strong_count(ranking) != 1;
-            let referenced = std::mem::replace(&mut ranking.borrow_mut().referenced, false);
-            if !pinned && !referenced {
-                self.entries.remove(&key);
-                return true;
-            }
-        }
-        false
-    }
-}
-
-/// The best [`RETAINED_DEPTH`] scores for one slot, finished or still in
-/// progress. The first [`REPLICAS`] are the owners. Requests for the same
-/// slot share it.
+/// The best [`RETAINED_DEPTH`] scores for one slot.
 pub struct Ranking {
     /// Next member to score. Equals the member count when done.
     cursor: usize,
 
-    /// Up to [`RETAINED_DEPTH`] best scores (the first [`RANKED_DEPTH`]
-    /// exact). Allocated once at that capacity: an insert into a full
-    /// vector drops the worst score first, so it never reallocates.
+    /// Up to [`RETAINED_DEPTH`] best scores, best first.
     best: Vec<Score>,
-
-    /// CLOCK "recently used" bit. Set whenever a request finds this entry.
-    referenced: bool,
-
-    /// Test only: how many scores were computed, including cheap updates.
-    #[cfg(test)]
-    scored: usize,
-
-    /// Test only: true if this was built cheaply from the old membership.
-    #[cfg(test)]
-    incremental: bool,
 }
 
 impl Default for Ranking {
-    /// Start empty, with room for every retained score.
     fn default() -> Self {
         Self {
             cursor: 0,
             best: Vec::with_capacity(RETAINED_DEPTH),
-            referenced: true,
-            #[cfg(test)]
-            scored: 0,
-            #[cfg(test)]
-            incremental: false,
         }
     }
 }
@@ -245,18 +110,7 @@ fn exponential_cost(sample: u64) -> u64 {
 
 impl Ranking {
     /// Score one member for a slot.
-    #[cfg_attr(
-        not(test),
-        allow(
-            clippy::unused_self,
-            reason = "test builds count scoring work on this ranking"
-        )
-    )]
-    fn score<M: Member>(&mut self, membership: &Membership<M>, slot: u32, index: usize) -> Score {
-        #[cfg(test)]
-        {
-            self.scored += 1;
-        }
+    fn score<M: Member>(membership: &Membership<M>, slot: u32, index: usize) -> Score {
         let mut digest = hash::domain::<M>(b"/hrw/v1\0");
         digest.update(slot.to_be_bytes());
         hash::bytes(&mut digest, membership.id(index));
@@ -279,79 +133,6 @@ impl Ranking {
         }
     }
 
-    /// Build this slot's ranking for the new membership from the old one,
-    /// scoring only the changed members.
-    ///
-    /// Returns `None` when that could give a wrong answer and a full rescore is
-    /// needed: there is no change list, the old ranking is unfinished, or a
-    /// retained score's member left or lost weight (an unseen member could
-    /// move up).
-    #[must_use]
-    pub fn updated<M: Member>(&self, membership: &Membership<M>, slot: u32) -> Option<Self> {
-        let delta = membership.delta.as_ref()?;
-        debug_assert!(delta.changes.len() <= MAX_INCREMENTAL_CHANGES);
-        if self.cursor != delta.old_count {
-            return None;
-        }
-        let mut next = Self {
-            cursor: membership.members().len(),
-            ..Self::default()
-        };
-        for (depth, old) in self.best.iter().enumerate() {
-            let exact = depth < RANKED_DEPTH;
-            if let Some(change) = delta
-                .changes
-                .iter()
-                .find(|change| change.old_position() == Some(old.node as usize))
-            {
-                // A tail member that left is dropped: the tail is best
-                // effort (`RETAINED_DEPTH`), the exact ranks are not.
-                let Some(new) = change.new_position() else {
-                    if exact {
-                        return None;
-                    }
-                    continue;
-                };
-                // A worse retained score may expose an unretained node. In
-                // the tail it only moves down, which the rescore covers.
-                if exact && membership.weight(new).get() < old.shares {
-                    return None;
-                }
-                let score = next.score(membership, slot, new);
-                next.insert(score);
-            } else {
-                let removed = delta
-                    .changes
-                    .iter()
-                    .filter(|change| matches!(change, MemberChange::Removed { old: index } if *index < old.node as usize))
-                    .count();
-                let mut node = old.node as usize - removed;
-                for change in &delta.changes {
-                    if matches!(change, MemberChange::Added { new } if *new <= node) {
-                        node += 1;
-                    }
-                }
-                next.insert(Score {
-                    node: node as u32,
-                    ..*old
-                });
-            }
-        }
-        for change in &delta.changes {
-            if let Some(index) = change.new_position()
-                && !next.best.iter().any(|score| score.node as usize == index)
-            {
-                let score = next.score(membership, slot, index);
-                next.insert(score);
-            }
-        }
-        #[cfg(test)]
-        {
-            next.incremental = true;
-        }
-        Some(next)
-    }
-
     /// Score up to `work` more members, continuing where the last call stopped.
     pub fn advance<M: Member>(&mut self, membership: &Membership<M>, slot: u32, work: usize) {
         let end = self
@@ -359,7 +140,7 @@ impl Ranking {
             .saturating_add(work)
             .min(membership.members().len());
         for index in self.cursor..end {
-            let score = self.score(membership, slot, index);
+            let score = Self::score(membership, slot, index);
             self.insert(score);
         }
         self.cursor = end;
@@ -375,8 +156,7 @@ impl Ranking {
             .collect()
     }
 
-    /// Return the positions ranked just below the owners, best first: the
-    /// exact ranks up to [`RANKED_DEPTH`], then the best-effort tail.
+    /// Return the positions ranked just below the owners, best first.
     #[must_use]
     pub fn demoted(&self) -> Vec<usize> {
         self.best
@@ -401,13 +181,11 @@ impl Ranking {
 #[must_use]
 pub fn rank_of<M: Member>(membership: &Membership<M>, key: &[u8], position: usize) -> usize {
     let slot = slot::<M>(key);
-    let mut scratch = Ranking::default();
-    let target = scratch.score(membership, slot, position);
+    let target = Ranking::score(membership, slot, position);
     (0..membership.members().len())
         .filter(|index| *index != position)
         .filter(|index| {
-            scratch
-                .score(membership, slot, *index)
+            Ranking::score(membership, slot, *index)
                 .compare(&target)
                 .is_lt()
         })
@@ -415,552 +193,131 @@ pub fn rank_of<M: Member>(membership: &Membership<M>, key: &[u8], position: usiz
 }
 
 impl Placement {
-    /// Estimated bytes per cache entry.
+    /// Create an on-demand placement scorer.
     ///
-    /// This is a generous estimate of the map node, `Rc`, `RefCell`, and score
-    /// vector. It does not cover allocator overhead or fragmentation, which
-    /// vary by platform. Tests check that the real structures fit.
-    pub const ENTRY_BYTES: usize = RANKING_ENTRY_BYTES;
-
-    /// Create a placement that caches up to `capacity` entries.
-    ///
-    /// Zero turns caching off. Then concurrent [`Self::rank_async`] calls do
-    /// not share work, so callers must limit how many run at once.
+    /// `capacity` is ignored. It remains in the signature while callers move
+    /// away from cache-sized configuration.
     #[must_use]
-    pub fn new(capacity: usize) -> Self {
-        Self {
-            capacity,
-            cache: RefCell::default(),
-            maintenance: RefCell::default(),
-            refresh: RefCell::default(),
-        }
+    pub fn new(_capacity: usize) -> Self {
+        Self
     }
-}
 
-impl Placement {
-    /// Estimated bytes used, including this `Placement` itself. Does not count
-    /// returned vectors or uncached requests.
+    /// Estimated bytes used, including this `Placement` itself.
     #[must_use]
     pub fn retained_bytes(&self) -> usize {
-        let cache = self.cache.borrow();
-        std::mem::size_of::<Self>().saturating_add(
-            (cache.entries.len() + usize::from(self.refresh.borrow().is_some()))
-                .saturating_mul(RANKING_ENTRY_BYTES),
-        )
+        std::mem::size_of::<Self>()
     }
 
-    /// Observable cache state: each entry's key, whether it is complete for
-    /// `membership`, and its pin count, then the CLOCK hand and the maintenance
-    /// rescan flag.
-    #[doc(hidden)]
-    pub fn snapshot<M: Member>(&self, membership: &Membership<M>) -> Vec<(CacheKey, bool, usize)> {
-        let cache = self.cache.borrow();
-        let mut out: Vec<_> = cache
-            .entries
-            .iter()
-            .map(|(key, entry)| {
-                let complete =
-                    key.0 == membership.identity() && complete(&entry.borrow(), membership);
-                (*key, complete, Rc::strong_count(entry))
-            })
-            .collect();
-        out.push((cache.hand.unwrap_or_default(), cache.predecessor_dirty, 0));
-        out
+    fn ranking<M: Member>(&self, membership: &Membership<M>, key: &[u8]) -> Ranking {
+        let mut ranking = Ranking::default();
+        ranking.advance(membership, slot::<M>(key), usize::MAX);
+        ranking
     }
 
-    /// Look up completed current-placement owners without scoring, admission,
-    /// eviction, or refreshing CLOCK. Partial and obsolete rankings are misses.
+    /// Return up to [`REPLICAS`] owners for `key`, best first.
+    ///
+    /// An empty membership returns an empty list.
     #[must_use]
-    pub fn cached<M: Member>(&self, membership: &Membership<M>, key: &[u8]) -> Option<Vec<usize>> {
-        let cache = self.cache.borrow();
-        let slot = slot::<M>(key);
-        let ranking = cache.entries.get(&(membership.identity(), slot))?;
-        let ranking = ranking.borrow();
-        complete(&ranking, membership).then(|| ranking.candidates())
+    pub fn rank<M: Member>(&self, membership: &Membership<M>, key: &[u8]) -> Vec<usize> {
+        self.ranking(membership, key).candidates()
     }
 
-    /// Completed cached members ranked just below the owners, best first (at
-    /// most [`RETAINED_DEPTH`] - [`REPLICAS`]; exact through
-    /// [`RANKED_DEPTH`], then an ordered subset of the lower ranks), without scoring, admission,
-    /// eviction, or refreshing CLOCK. Partial and obsolete rankings are
-    /// misses. Owners ask these copy-only before origin: a member pushed out
-    /// of the owners by later arrivals may still hold a copy (Known issue
-    /// 34).
+    /// Return the members ranked just below the owners, best first.
     #[must_use]
-    pub fn demoted<M: Member>(&self, membership: &Membership<M>, key: &[u8]) -> Option<Vec<usize>> {
-        let cache = self.cache.borrow();
-        let slot = slot::<M>(key);
-        let ranking = cache.entries.get(&(membership.identity(), slot))?;
-        let ranking = ranking.borrow();
-        complete(&ranking, membership).then(|| ranking.demoted())
+    pub fn demoted<M: Member>(&self, membership: &Membership<M>, key: &[u8]) -> Vec<usize> {
+        self.ranking(membership, key).demoted()
     }
 
-    /// Test the first three cached owners without allocating a candidate list.
-    /// Missing, partial, and obsolete rankings return false.
+    /// Completed owners for `key`, computed on demand.
+    #[must_use]
+    /// Test the first three owners without allocating a candidate list.
     pub fn is_owner<M: Member>(
         &self,
         membership: &Membership<M>,
         key: &[u8],
         matches: impl Fn(usize) -> bool,
     ) -> bool {
-        let cache = self.cache.borrow();
-        let slot = slot::<M>(key);
-        let Some(ranking) = cache.entries.get(&(membership.identity(), slot)) else {
-            return false;
-        };
-        let ranking = ranking.borrow();
-        complete(&ranking, membership) && ranking.is_owner(matches)
+        self.ranking(membership, key).is_owner(matches)
     }
 
-    /// Refresh one resident key with at most 256 scores and 64 CLOCK visits.
-    /// Repeat with the same key until complete. Changing placement or key drops
-    /// obsolete partial work. No cache-sized scan or foreground admission pin is
-    /// needed; one extra ranking is retained outside the bounded cache.
-    ///
-    /// With caching disabled, completion is returned without installing a hint.
-    pub fn refresh<M: Member>(&self, membership: &Membership<M>, key: &[u8]) -> Option<Vec<usize>> {
-        let cache_key = (membership.identity(), slot::<M>(key));
-        let mut work = self.refresh.borrow_mut();
-        if let Some(candidates) = self.cached(membership, key) {
-            *work = None;
-            return Some(candidates);
-        }
-        if work.as_ref().is_none_or(|(key, _)| *key != cache_key) {
-            *work = Some((cache_key, Ranking::default()));
-        }
-        let (_, ranking) = work.as_mut().unwrap();
-        ranking.advance(membership, cache_key.1, WORK_QUANTUM);
-        if !complete(ranking, membership) {
-            return None;
-        }
-        let mut cache = self.cache.borrow_mut();
-        if self.capacity != 0
-            && !cache.entries.contains_key(&cache_key)
-            && cache.entries.len() >= self.capacity
-            && !cache.evict_bounded(64)
-        {
-            return None;
-        }
-        let (_, ranking) = work.take().unwrap();
-        let candidates = ranking.candidates();
-        if self.capacity != 0 {
-            if let Some(existing) = cache.entries.get(&cache_key) {
-                // A foreground request may hold this partial entry. Complete it
-                // in place, preserving sharing and the active-entry memory bound.
-                *existing.borrow_mut() = ranking;
-            } else {
-                cache
-                    .entries
-                    .insert(cache_key, Rc::new(RefCell::new(ranking)));
-            }
-            if cache.predecessor == Some(cache_key.0) {
-                cache.predecessor_dirty = true;
-            }
-        }
-        Some(candidates)
-    }
-
-    /// Find the cache entry for a slot, or add one. Never evicts an entry that
-    /// a request is using.
-    fn ranking<M: Member>(
-        &self,
-        membership: &Membership<M>,
-        slot: u32,
-    ) -> Result<Rc<RefCell<Ranking>>, Error> {
-        let key = (membership.identity(), slot);
-        let mut cache = self.cache.borrow_mut();
-        if let Some(ranking) = cache.entries.get(&key) {
-            ranking.borrow_mut().referenced = true;
-            return Ok(ranking.clone());
-        }
-        let delta = membership.delta.as_ref();
-        let predecessor = delta.map(|delta| (delta.base, slot));
-        let old = predecessor.and_then(|key| cache.entries.get(&key));
-        let updated = old.zip(delta).and_then(|(ranking, delta)| {
-            let ranking = ranking.borrow();
-            (ranking.cursor == delta.old_count)
-                .then(|| ranking.updated(membership, slot))
-                .flatten()
-        });
-        let replace = old.is_some_and(|ranking| Rc::strong_count(ranking) == 1);
-        // Replace this slot, never some other populated predecessor slot. An
-        // in-flight old request owns its immutable generation until it finishes.
-        if replace {
-            cache.remove(&predecessor.unwrap());
-        } else if self.capacity != 0
-            && cache.entries.len() == self.capacity
-            && (old.is_some() || !cache.evict())
-        {
-            return Err(Error::Overloaded);
-        }
-        let ranking = Rc::new(RefCell::new(updated.unwrap_or_default()));
-        if self.capacity != 0 {
-            cache.entries.insert(key, ranking.clone());
-            if cache.predecessor == Some(key.0) {
-                cache.predecessor_dirty = true;
-            }
-        }
-        Ok(ranking)
-    }
-
-    /// Return up to [`REPLICAS`] owners for `key`, best first.
-    ///
-    /// Does all the work before returning. If the cache is full of entries in
-    /// use, it skips the cache instead of failing. An empty membership returns
-    /// an empty list.
-    pub fn rank<M: Member>(&self, membership: &Membership<M>, key: &[u8]) -> Vec<usize> {
-        let slot = slot::<M>(key);
-        let ranking = self
-            .ranking(membership, slot)
-            .unwrap_or_else(|_| Rc::new(RefCell::new(Ranking::default())));
-        let mut ranking = ranking.borrow_mut();
-        ranking.advance(membership, slot, usize::MAX);
-        ranking.candidates()
-    }
-
-    /// Like [`Self::rank`], but yields so it does not block the executor.
-    ///
-    /// Each poll scores at most 256 members. Adding a cache entry may also do a
-    /// small update from the old membership and may scan the whole cache to
-    /// evict something. Requests for the same slot share work. Dropping the
-    /// future releases its hold on the entry but keeps the work done so far.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::Overloaded`] if the cache is full and cannot take this
-    /// request. That happens when every entry is in use, or when this slot's
-    /// old entry is in use and there is no room for a new one.
+    /// Like [`Self::rank`], as an immediately ready future.
     pub fn rank_async<'a, M: Member>(
         &'a self,
         membership: &'a Membership<M>,
         key: &[u8],
-    ) -> impl Future<Output = Result<Vec<usize>, Error>> + 'a + use<'a, M> {
-        let slot = slot::<M>(key);
-        async move {
-            let ranking = self.ranking(membership, slot)?;
-            std::future::poll_fn(|cx| {
-                let mut ranking = ranking.borrow_mut();
-                ranking.advance(membership, slot, WORK_QUANTUM);
-                if complete(&ranking, membership) {
-                    Poll::Ready(Ok(ranking.candidates()))
-                } else {
-                    cx.waker().wake_by_ref();
-                    Poll::Pending
-                }
-            })
-            .await
-        }
-    }
-
-    /// Do one step of moving cached entries from the old membership to
-    /// `membership`, so requests after a change still hit the cache.
-    ///
-    /// Each step either moves one old entry or scores up to 256 members for an
-    /// entry that needs a full rescore. Call it repeatedly:
-    ///
-    /// - [`Maintenance::Progress`]: work was done. Call again.
-    /// - [`Maintenance::Blocked`]: the next old entry is in use. Try later.
-    /// - [`Maintenance::Idle`]: done. Stays idle until a request adds another
-    ///   old entry, which restarts the scan.
-    ///
-    /// Partial rescore work is held between steps so requests cannot evict it,
-    /// and a restarted scan keeps it. Passing a different membership starts
-    /// over and drops that work.
-    pub fn maintain<M: Member>(&self, membership: &Membership<M>) -> Maintenance {
-        use std::ops::Bound::{Excluded, Unbounded};
-        let mut work = self.maintenance.borrow_mut();
-        let identity = membership.identity();
-        {
-            let mut cache = self.cache.borrow_mut();
-            let predecessor = membership.delta.as_ref().map(|delta| delta.base);
-            if work.identity != Some(identity) || cache.predecessor != predecessor {
-                *work = MaintenanceWork {
-                    identity: Some(identity),
-                    ..MaintenanceWork::default()
-                };
-                cache.predecessor = predecessor;
-                cache.predecessor_dirty = false;
-            } else if std::mem::take(&mut cache.predecessor_dirty) {
-                // Keep active work pinned; only restart the predecessor scan.
-                work.cursor = None;
-                work.finished = false;
-            }
-        }
-        if work.finished {
-            return Maintenance::Idle;
-        }
-        if let Some((slot, ranking)) = &work.active {
-            let mut entry = ranking.borrow_mut();
-            entry.advance(membership, *slot, WORK_QUANTUM);
-            let done = complete(&entry, membership);
-            drop(entry);
-            if done {
-                work.active = None;
-            }
-            return Maintenance::Progress;
-        }
-        let Some(delta) = &membership.delta else {
-            work.finished = true;
-            return Maintenance::Idle;
-        };
-        let next = {
-            let cache = self.cache.borrow();
-            match work.cursor {
-                Some(key) => cache.entries.range((Excluded(key), Unbounded)).next(),
-                None => cache.entries.range((delta.base, 0)..).next(),
-            }
-            .map(|(key, ranking)| (*key, Rc::strong_count(ranking) != 1))
-        };
-        let Some((key, pinned)) = next.filter(|(key, _)| key.0 == delta.base) else {
-            work.finished = true;
-            return Maintenance::Idle;
-        };
-        if pinned {
-            return Maintenance::Blocked;
-        }
-        let Ok(ranking) = self.ranking(membership, key.1) else {
-            return Maintenance::Blocked;
-        };
-        // If a foreground request already installed the new generation in spare
-        // capacity, remove its now-unpinned predecessor as part of this migration.
-        self.cache.borrow_mut().remove(&key);
-        work.cursor = Some(key);
-        if !complete(&ranking.borrow(), membership) {
-            work.active = Some((key.1, ranking));
-        }
-        Maintenance::Progress
+    ) -> impl Future<Output = Result<Vec<usize>, crate::Error>> + 'a {
+        let ranked = self.rank(membership, key);
+        async move { Ok(ranked) }
     }
 }
 
-/// Tests for scoring, caching, async progress, and membership changes.
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::num::NonZeroU32;
 
-    #[test]
-    fn cached_owner_matches_top_three_and_rejects_missing_partial_obsolete() {
-        let placement = Placement::new(4);
-        let members = membership(1000);
-        let key = b"owner";
-        assert!(!placement.is_owner(&members, key, |_| true));
-        let mut pending = Box::pin(placement.rank_async(&members, key));
-        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
-        assert!(pending.as_mut().poll(&mut cx).is_pending());
-        assert!(!placement.is_owner(&members, key, |_| true));
-        let ranked = futures::executor::block_on(pending).unwrap();
-        for index in 0..members.members().len() {
-            assert_eq!(
-                placement.is_owner(&members, key, |i| i == index),
-                ranked.iter().take(3).any(|i| *i == index)
-            );
-        }
-        assert!(!placement.is_owner(&membership(1001), key, |_| true));
-        let disabled = Placement::new(0);
-        disabled.rank(&members, key);
-        assert!(!disabled.is_owner(&members, key, |_| true));
-    }
-
-    /// Members ranked just below the owners come from complete cached
-    /// rankings only and match full scoring (Known issue 34).
-    #[test]
-    fn demoted_lists_the_next_ranks_from_complete_cached_rankings_only() {
-        let members = membership(1000);
-        let key = b"demoted";
-        let placement = Placement::new(4);
-        assert_eq!(placement.demoted(&members, key), None);
-        let mut pending = Box::pin(placement.rank_async(&members, key));
-        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
-        assert!(pending.as_mut().poll(&mut cx).is_pending());
-        assert_eq!(placement.demoted(&members, key), None, "partial");
-        let owners = futures::executor::block_on(pending).unwrap();
-        let demoted = placement.demoted(&members, key).unwrap();
-        assert_eq!(owners.len(), REPLICAS);
-        assert_eq!(demoted.len(), RETAINED_DEPTH - REPLICAS);
-        let mut scoring = Ranking::default();
-        let slot = slot::<TestMember>(key);
-        let mut all: Vec<_> = (0..members.members().len())
-            .map(|index| scoring.score(&members, slot, index))
-            .collect();
-        all.sort_by(Score::compare);
-        let order: Vec<_> = all.iter().map(|score| score.node as usize).collect();
-        assert_eq!(owners, order[..REPLICAS]);
-        assert_eq!(demoted, order[REPLICAS..RETAINED_DEPTH]);
-        for (rank, position) in order.iter().enumerate().take(40) {
-            assert_eq!(rank_of(&members, key, *position), rank);
-        }
-        assert_eq!(placement.demoted(&membership(1001), key), None, "obsolete");
-        // Small memberships list only who exists.
-        let small = membership(4);
-        placement.rank(&small, key);
-        assert_eq!(placement.demoted(&small, key).unwrap().len(), 1);
-        assert_eq!(Placement::new(0).demoted(&members, key), None, "uncached");
-    }
-
-    use std::{num::NonZeroU32, task::Context};
-
-    /// Test member with a string ID and a weight.
     #[derive(Clone, Debug)]
     struct TestMember(String, NonZeroU32);
 
     impl Member for TestMember {
         const DOMAIN: &'static str = "placement-tests";
 
-        /// Return the ID.
         fn id(&self) -> &[u8] {
             self.0.as_bytes()
         }
 
-        /// Return the weight.
         fn weight(&self) -> NonZeroU32 {
             self.1
         }
     }
 
-    /// Build a member whose ID sorts in index order.
     fn member(index: usize, weight: u32) -> TestMember {
         TestMember(format!("node-{index:06}"), NonZeroU32::new(weight).unwrap())
     }
 
-    /// Build `count` members with equal weights.
     fn membership(count: usize) -> Membership<TestMember> {
-        Membership::new((0..count).map(|i| member(i, 4)).collect()).unwrap()
+        Membership::with_pools((0..count).map(|i| member(i, 4)).collect(), Vec::new()).unwrap()
     }
 
-    /// Turn a number into a key.
     fn key(value: u64) -> [u8; 8] {
         value.to_be_bytes()
     }
 
-    /// Retention lookups never score, admit, or protect cache entries.
     #[test]
-    fn ownership_cached_misses_partial_and_obsolete_rankings_without_work() {
+    fn on_demand_ranking_matches_full_scoring() {
+        let members = membership(256);
         let placement = Placement::new(1);
-        let members = membership(1000);
-        assert!(placement.cached(&members, &key(0)).is_none());
-        assert!(placement.cache.borrow().entries.is_empty());
-        assert!(placement.refresh(&members, &key(0)).is_none());
-        for _ in 0..100 {
-            assert!(placement.cached(&members, &key(0)).is_none());
-        }
-        assert_eq!(placement.refresh.borrow().as_ref().unwrap().1.scored, 256);
-        for _ in 0..2 {
-            assert!(placement.refresh(&members, &key(0)).is_none());
-        }
-        let actual = placement.refresh(&members, &key(0)).unwrap();
-        assert_eq!(actual, Placement::new(0).rank(&members, &key(0)));
-        let cache_key = (members.identity(), slot::<TestMember>(&key(0)));
-        placement.cache.borrow().entries[&cache_key]
-            .borrow_mut()
-            .referenced = false;
-        for _ in 0..100 {
-            assert_eq!(placement.cached(&members, &key(0)), Some(actual.clone()));
-        }
-        assert!(
-            !placement.cache.borrow().entries[&cache_key]
-                .borrow()
-                .referenced
-        );
+        let key = b"owner";
+        let slot = slot::<TestMember>(key);
+        let mut scoring = Ranking::default();
+        scoring.advance(&members, slot, usize::MAX);
+        let mut all: Vec<_> = (0..members.members().len())
+            .map(|index| Ranking::score(&members, slot, index))
+            .collect();
+        all.sort_by(Score::compare);
+        let order: Vec<_> = all.iter().map(|score| score.node as usize).collect();
+        assert_eq!(placement.rank(&members, key), order[..REPLICAS]);
         assert_eq!(
-            placement.cache.borrow().entries[&cache_key].borrow().scored,
-            1000
+            placement.demoted(&members, key),
+            order[REPLICAS..RETAINED_DEPTH]
         );
-        assert!(placement.cached(&membership(999), &key(0)).is_none());
-    }
-
-    /// New topology work replaces, rather than finishes, an obsolete partial rank.
-    #[test]
-    fn ownership_refresh_restarts_obsolete_work_and_empty_membership_completes() {
-        let placement = Placement::new(2);
-        let old = membership(1000);
-        let next = membership(900);
-        assert!(placement.refresh(&old, &key(0)).is_none());
-        assert!(placement.refresh(&old, &key(0)).is_none());
-        assert!(placement.refresh(&next, &key(0)).is_none());
-        assert_eq!(placement.refresh.borrow().as_ref().unwrap().1.scored, 256);
-        for _ in 0..2 {
-            assert!(placement.refresh(&next, &key(0)).is_none());
+        assert!(placement.is_owner(&members, key, |index| index == order[0]));
+        for (rank, position) in order.iter().enumerate().take(40) {
+            assert_eq!(rank_of(&members, key, *position), rank);
         }
-        assert_eq!(
-            placement.refresh(&next, &key(0)),
-            Some(Placement::new(0).rank(&next, &key(0)))
-        );
-        assert!(placement.cached(&old, &key(0)).is_none());
-        assert_eq!(placement.refresh(&membership(0), &key(1)), Some(vec![]));
-        let disabled = Placement::new(0);
-        assert_eq!(disabled.refresh(&membership(1), &key(0)), Some(vec![0]));
-        assert!(disabled.cache.borrow().entries.is_empty());
-        assert!(disabled.refresh.borrow().is_none());
     }
 
-    /// CLOCK admission progresses in bounded turns even beyond 64 busy entries.
     #[test]
-    fn ownership_refresh_bounds_clock_and_never_pins_resident_rankings() {
-        let placement = Placement::new(200);
-        let members = membership(1);
-        let mut pinned = Vec::new();
-        for slot in 0..200 {
-            pinned.push(placement.ranking(&members, slot).unwrap());
+    fn small_memberships_list_only_who_exists() {
+        let placement = Placement::new(0);
+        for count in 0..=4 {
+            assert_eq!(
+                placement.rank(&membership(count), b"").len(),
+                count.min(REPLICAS)
+            );
         }
-        let target = key(0);
-        assert!(slot::<TestMember>(&target) >= 200);
-        for expected in [63, 127, 191, 55] {
-            assert!(placement.refresh(&members, &target).is_none());
-            assert_eq!(placement.cache.borrow().hand.unwrap().1, expected);
-            assert_eq!(placement.refresh.borrow().as_ref().unwrap().1.scored, 1);
-            assert_eq!(placement.cache.borrow().entries.len(), 200);
-        }
-        drop(pinned);
-        assert_eq!(placement.refresh(&members, &target), Some(vec![0]));
-        let cache_key = (members.identity(), slot::<TestMember>(&target));
-        assert_eq!(
-            Rc::strong_count(&placement.cache.borrow().entries[&cache_key]),
-            1
-        );
-        assert!(placement.refresh.borrow().is_none());
     }
 
-    /// Completing refresh preserves a foreground lease and its admission bound.
-    #[test]
-    fn ownership_refresh_completes_shared_partial_entry_without_replacing_lease() {
-        let placement = Placement::new(1);
-        let members = membership(1000);
-        let mut pending = Box::pin(placement.rank_async(&members, &key(0)));
-        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
-        assert!(pending.as_mut().poll(&mut cx).is_pending());
-        let cache_key = (members.identity(), slot::<TestMember>(&key(0)));
-        let shared = placement.cache.borrow().entries[&cache_key].clone();
-        assert!(placement.cached(&members, &key(0)).is_none());
-        for _ in 0..3 {
-            assert!(placement.refresh(&members, &key(0)).is_none());
-        }
-        let completed = placement.refresh(&members, &key(0)).unwrap();
-        assert!(Rc::ptr_eq(
-            &shared,
-            &placement.cache.borrow().entries[&cache_key]
-        ));
-        assert_eq!(pending.as_mut().poll(&mut cx), Poll::Ready(Ok(completed)));
-        assert_eq!(placement.cache.borrow().entries.len(), 1);
-    }
-
-    /// Weight-only changes invalidate hints even when all member IDs survive.
-    #[test]
-    fn ownership_weight_change_invalidates_hint_and_refresh_matches_oracle() {
-        let placement = Placement::new(2);
-        let old = membership(10);
-        let initial = placement.refresh(&old, &key(0)).unwrap();
-        let mut nodes = old.members().to_vec();
-        nodes[initial[0]].1 = NonZeroU32::new(1).unwrap();
-        nodes[initial[1]].1 = NonZeroU32::new(u32::MAX).unwrap();
-        let next = Membership::new(nodes).unwrap().with_predecessor(&old);
-        assert!(placement.cached(&next, &key(0)).is_none());
-        let updated = placement.refresh(&next, &key(0)).unwrap();
-        assert_ne!(initial, updated);
-        assert_eq!(updated, Placement::new(0).rank(&next, &key(0)));
-        assert_eq!(placement.cached(&old, &key(0)), Some(initial));
-        assert_eq!(placement.cached(&next, &key(0)), Some(updated));
-    }
-
-    /// Slots, rankings, and costs match known fixed values.
     #[test]
     fn golden_slot_and_weighted_ranking_vectors() {
         let members = Membership::new(
@@ -990,7 +347,6 @@ mod tests {
         }
     }
 
-    /// Cost math is right at the edges, and ties go to the lower ID.
     #[test]
     fn integer_log_edges_and_ties() {
         assert_eq!(exponential_cost(0), 64 << 32);
@@ -1027,17 +383,14 @@ mod tests {
         );
     }
 
-    /// First owners are spread in proportion to weight.
     #[test]
     fn weighted_distribution_without_share_expansion() {
-        let members = Membership::new(vec![member(0, 1), member(1, 3), member(2, 6)]).unwrap();
+        let members =
+            Membership::with_pools(vec![member(0, 1), member(1, 3), member(2, 6)], Vec::new())
+                .unwrap();
         let mut counts = [0usize; 3];
         for slot in 0..20_000 {
-            let mut ranking = Ranking {
-                cursor: 0,
-                best: vec![],
-                ..Ranking::default()
-            };
+            let mut ranking = Ranking::default();
             ranking.advance(&members, slot, usize::MAX);
             counts[ranking.best[0].node as usize] += 1;
             assert_eq!(ranking.best.len(), 3);
@@ -1045,84 +398,31 @@ mod tests {
         for (actual, expected) in counts.into_iter().zip([2000, 6000, 12000]) {
             assert!(actual.abs_diff(expected) < 400, "{counts:?}");
         }
-        let huge = Membership::new(vec![member(0, u32::MAX), member(1, 1)]).unwrap();
+        let huge =
+            Membership::with_pools(vec![member(0, u32::MAX), member(1, 1)], Vec::new()).unwrap();
         assert_eq!(Placement::new(1).rank(&huge, &key(0))[0], 0);
     }
 
-    /// Async requests share work, the cache stays bounded, and dropping a
-    /// request releases its entry.
     #[test]
-    fn cooperative_coalescing_bounded_cache_and_cancellation() {
-        let placement = Placement::new(1);
-        let members = membership(1000);
-        let mut first = Box::pin(placement.rank_async(&members, &key(0)));
-        let mut second = Box::pin(placement.rank_async(&members, &key(0)));
-        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
-        assert!(first.as_mut().poll(&mut cx).is_pending());
-        assert_eq!(
-            placement
-                .cache
-                .borrow()
-                .entries
-                .values()
-                .next()
-                .unwrap()
-                .borrow()
-                .cursor,
-            256
-        );
-        assert!(second.as_mut().poll(&mut cx).is_pending());
-        assert_eq!(
-            placement
-                .cache
-                .borrow()
-                .entries
-                .values()
-                .next()
-                .unwrap()
-                .borrow()
-                .cursor,
-            512
-        );
-        assert_eq!(
-            placement.rank(&members, &key(1)),
-            Placement::new(0).rank(&members, &key(1))
-        );
-        assert_eq!(
-            futures::executor::block_on(placement.rank_async(&members, &key(1))),
-            Err(Error::Overloaded)
-        );
-        drop(first);
-        let result = futures::executor::block_on(second).unwrap();
-        assert_eq!(result, placement.rank(&members, &key(0)));
-        placement.rank(&members, &key(1));
-        assert_eq!(placement.cache.borrow().entries.len(), 1);
-        let uncached = Placement::new(0);
-        uncached.rank(&members, &key(0));
-        assert!(uncached.cache.borrow().entries.is_empty());
-    }
-
-    /// Different domains never share slots or cached results.
-    #[test]
-    fn generic_domain_isolates_identity_slot_and_cached_scores() {
-        /// Same member data under another domain.
+    fn generic_domain_isolates_slots_and_scores() {
         struct Other(TestMember);
 
         impl Member for Other {
             const DOMAIN: &'static str = "object-store";
 
-            /// Return the wrapped ID.
             fn id(&self) -> &[u8] {
                 self.0.id()
             }
 
-            /// Return the wrapped weight.
             fn weight(&self) -> NonZeroU32 {
                 self.0.weight()
             }
         }
+
         let a = membership(30);
-        let b = Membership::new(a.members().iter().cloned().map(Other).collect()).unwrap();
+        let b =
+            Membership::with_pools(a.members().iter().cloned().map(Other).collect(), Vec::new())
+                .unwrap();
         assert_ne!(a.identity(), b.identity());
         assert_ne!(
             Membership::<TestMember>::new(vec![]).unwrap().identity(),
@@ -1133,317 +433,11 @@ mod tests {
             slot::<Other>(b"opaque\0key")
         );
         let placement = Placement::new(4);
-        placement.rank(&a, b"opaque\0key");
         assert_eq!(
             placement.rank(&b, b"opaque\0key"),
             Placement::new(0).rank(&b, b"opaque\0key")
         );
-        assert_eq!(placement.cache.borrow().entries.len(), 2);
-        for count in 0..=4 {
-            assert_eq!(
-                Placement::new(0).rank(&membership(count), b"").len(),
-                count.min(3)
-            );
-        }
     }
-
-    /// After many joins, leaves, and weight changes, cached results still
-    /// match a fresh computation.
-    #[test]
-    fn predecessor_maintenance_and_churn_match_cold_oracle() {
-        let placement = Placement::new(512);
-        let oracle = Placement::new(0);
-        let mut old = membership(80);
-        for generation in 2..42 {
-            for page in 0..40 {
-                placement.rank(&old, &key(page));
-            }
-            let mut members = old.members().to_vec();
-            members.remove(generation % members.len());
-            members.push(member(100 + generation, 4));
-            members[generation % 10].1 =
-                NonZeroU32::new(u32::try_from(generation % 7 + 1).unwrap()).unwrap();
-            let next = Membership::new(members).unwrap().with_predecessor(&old);
-            for _ in 0..100 {
-                placement.maintain(&next);
-            }
-            for page in 0..40 {
-                assert_eq!(
-                    placement.rank(&next, &key(page)),
-                    oracle.rank(&next, &key(page)),
-                    "generation {generation} page {page}"
-                );
-            }
-            old = next;
-        }
-    }
-
-    /// Run maintenance until idle. Fail if it blocks or takes too many steps.
-    fn warm_to_idle(placement: &Placement, members: &Membership<TestMember>, limit: usize) {
-        for _ in 0..limit {
-            match placement.maintain(members) {
-                Maintenance::Idle => return,
-                Maintenance::Progress => {}
-                Maintenance::Blocked => panic!("unexpected pinned predecessor"),
-            }
-        }
-        panic!("maintenance did not finish within bounded turns");
-    }
-
-    /// Maintenance keeps every cached slot, using both cheap updates and full
-    /// rescores.
-    #[test]
-    fn full_cache_warm_migration_retains_every_populated_slot() {
-        for cold in [false, true] {
-            let placement = Placement::new(32);
-            let old = membership(600);
-            for page in 0..32 {
-                placement.rank(&old, &key(page));
-            }
-            let slots: Vec<_> = placement
-                .cache
-                .borrow()
-                .entries
-                .keys()
-                .map(|key| key.1)
-                .collect();
-            assert_eq!(slots.len(), 32);
-            let mut values = old.members().to_vec();
-            if cold {
-                // A removed winner exposes an unretained candidate.
-                let winner = placement.rank(&old, &key(0))[0];
-                values.remove(winner);
-            } else {
-                values.push(member(9999, 4));
-            }
-            let next = Membership::new(values).unwrap().with_predecessor(&old);
-            warm_to_idle(&placement, &next, 200);
-            let cache = placement.cache.borrow();
-            assert_eq!(cache.entries.len(), slots.len());
-            let mut cold_slots = 0;
-            for slot in slots {
-                let ranking = cache
-                    .entries
-                    .get(&(next.identity(), slot))
-                    .expect("lost populated slot")
-                    .borrow();
-                assert_eq!(ranking.cursor, next.members().len());
-                let mut oracle = Ranking::default();
-                oracle.advance(&next, slot, usize::MAX);
-                assert_eq!(ranking.candidates(), oracle.candidates());
-                if ranking.incremental {
-                    assert!(ranking.scored <= MAX_INCREMENTAL_CHANGES + RETAINED_DEPTH);
-                } else {
-                    cold_slots += 1;
-                    assert_eq!(ranking.scored, next.members().len());
-                }
-            }
-            assert_eq!(cold_slots > 0, cold);
-            assert!(!cache.entries.keys().any(|key| key.0 == old.identity()));
-        }
-    }
-
-    /// A finished scan restarts only when an old entry is added.
-    #[test]
-    fn late_predecessor_admission_reopens_completed_scan_only_when_relevant() {
-        let placement = Placement::new(8);
-        let old = membership(20);
-        let next = membership(21).with_predecessor(&old);
-        placement.rank(&old, &key(0));
-        warm_to_idle(&placement, &next, 10);
-        let completed_cursor = placement.maintenance.borrow().cursor;
-        assert!(completed_cursor.is_some());
-        for value in 0..3 {
-            placement.rank(&next, &key(value));
-            assert!(!placement.cache.borrow().predecessor_dirty);
-            assert_eq!(placement.maintain(&next), Maintenance::Idle);
-            assert_eq!(placement.maintenance.borrow().cursor, completed_cursor);
-        }
-        let late_slot = slot::<TestMember>(&key(3));
-        placement.rank(&old, &key(3));
-        assert!(placement.cache.borrow().predecessor_dirty);
-        assert_eq!(placement.maintain(&next), Maintenance::Progress);
-        warm_to_idle(&placement, &next, 10);
-        let cache = placement.cache.borrow();
-        assert!(!cache.entries.contains_key(&(old.identity(), late_slot)));
-        let warmed = cache.entries[&(next.identity(), late_slot)].borrow();
-        assert!(warmed.incremental);
-        assert_eq!(warmed.candidates(), Placement::new(0).rank(&next, &key(3)));
-        drop(warmed);
-        drop(cache);
-        let completed_cursor = placement.maintenance.borrow().cursor;
-        for _ in 0..3 {
-            assert_eq!(placement.maintain(&next), Maintenance::Idle);
-            assert_eq!(placement.maintenance.borrow().cursor, completed_cursor);
-        }
-    }
-
-    /// Restarting the scan keeps partial work and waits for old requests that
-    /// are still running.
-    #[test]
-    fn late_predecessor_behind_cursor_preserves_active_work_and_grace_pins() {
-        let placement = Placement::new(4);
-        let old = membership(1000);
-        let mut keys = [key(0), key(1)];
-        keys.sort_by_key(|key| slot::<TestMember>(key));
-        let [late_key, active_key] = keys;
-        let late_slot = slot::<TestMember>(&late_key);
-        let active_slot = slot::<TestMember>(&active_key);
-        assert!(late_slot < active_slot);
-        let winner = placement.rank(&old, &active_key)[0];
-        let mut values = old.members().to_vec();
-        values.remove(winner);
-        let next = Membership::new(values).unwrap().with_predecessor(&old);
-        assert_eq!(placement.maintain(&next), Maintenance::Progress);
-        assert_eq!(placement.maintain(&next), Maintenance::Progress);
-        assert_eq!(
-            placement.maintenance.borrow().cursor,
-            Some((old.identity(), active_slot))
-        );
-        let active = placement.cache.borrow().entries[&(next.identity(), active_slot)].clone();
-        assert_eq!(active.borrow().cursor, WORK_QUANTUM);
-        let mut grace = Box::pin(placement.rank_async(&old, &late_key));
-        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
-        assert!(grace.as_mut().poll(&mut cx).is_pending());
-        assert!(placement.cache.borrow().predecessor_dirty);
-        assert_eq!(placement.maintain(&next), Maintenance::Progress);
-        assert!(placement.maintenance.borrow().cursor.is_none());
-        assert_eq!(active.borrow().cursor, 2 * WORK_QUANTUM);
-        assert!(Rc::ptr_eq(
-            &active,
-            &placement.maintenance.borrow().active.as_ref().unwrap().1
-        ));
-        for _ in 0..2 {
-            assert_eq!(placement.maintain(&next), Maintenance::Progress);
-        }
-        assert_eq!(active.borrow().scored, next.members().len());
-        assert_eq!(placement.maintain(&next), Maintenance::Blocked);
-        assert_eq!(
-            futures::executor::block_on(grace),
-            Ok(Placement::new(0).rank(&old, &late_key))
-        );
-        warm_to_idle(&placement, &next, 10);
-        let cache = placement.cache.borrow();
-        assert!(!cache.entries.contains_key(&(old.identity(), late_slot)));
-        assert_eq!(
-            cache.entries[&(next.identity(), late_slot)]
-                .borrow()
-                .candidates(),
-            Placement::new(0).rank(&next, &late_key)
-        );
-    }
-
-    /// An old entry in use blocks maintenance without losing its place.
-    #[test]
-    fn pinned_predecessor_blocks_without_losing_cursor_or_old_request() {
-        let placement = Placement::new(1);
-        let old = membership(1000);
-        let mut pending = Box::pin(placement.rank_async(&old, &key(0)));
-        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
-        assert!(pending.as_mut().poll(&mut cx).is_pending());
-        let mut values = old.members().to_vec();
-        values.push(member(9999, 4));
-        let next = Membership::new(values).unwrap().with_predecessor(&old);
-        assert_eq!(placement.maintain(&next), Maintenance::Blocked);
-        assert!(placement.maintenance.borrow().cursor.is_none());
-        assert_eq!(
-            placement.rank(&next, &key(0)),
-            Placement::new(0).rank(&next, &key(0))
-        );
-        assert_eq!(placement.maintain(&next), Maintenance::Blocked);
-        assert_eq!(
-            futures::executor::block_on(pending),
-            Ok(Placement::new(0).rank(&old, &key(0)))
-        );
-        warm_to_idle(&placement, &next, 10);
-        assert!(
-            placement
-                .cache
-                .borrow()
-                .entries
-                .contains_key(&(next.identity(), slot::<TestMember>(&key(0))))
-        );
-    }
-
-    /// Requests share maintenance's partial work and cannot evict it.
-    #[test]
-    fn cold_maintenance_progress_is_pinned_and_coalesces_with_requests() {
-        let placement = Placement::new(1);
-        let old = membership(1000);
-        let winner = placement.rank(&old, &key(0))[0];
-        let mut values = old.members().to_vec();
-        values.remove(winner);
-        let next = Membership::new(values).unwrap().with_predecessor(&old);
-        assert_eq!(placement.maintain(&next), Maintenance::Progress);
-        assert_eq!(placement.maintain(&next), Maintenance::Progress);
-        let cache_key = (next.identity(), slot::<TestMember>(&key(0)));
-        assert_eq!(
-            placement.cache.borrow().entries[&cache_key].borrow().cursor,
-            WORK_QUANTUM
-        );
-        let mut pending = Box::pin(placement.rank_async(&next, &key(0)));
-        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
-        assert!(pending.as_mut().poll(&mut cx).is_pending());
-        assert_eq!(
-            placement.cache.borrow().entries[&cache_key].borrow().cursor,
-            2 * WORK_QUANTUM
-        );
-        assert_eq!(
-            futures::executor::block_on(placement.rank_async(&next, &key(1))),
-            Err(Error::Overloaded)
-        );
-        assert_eq!(
-            placement.rank(&next, &key(1)),
-            Placement::new(0).rank(&next, &key(1))
-        );
-        drop(pending);
-        warm_to_idle(&placement, &next, 10);
-        assert_eq!(
-            placement.cache.borrow().entries[&cache_key].borrow().scored,
-            next.members().len()
-        );
-    }
-
-    /// CLOCK skips long runs of busy entries and gives recently used entries a
-    /// second chance.
-    #[test]
-    fn clock_rotation_inspects_more_than_64_busy_entries_and_refreshes_hits() {
-        let placement = Placement::new(80);
-        let members = membership(1);
-        let mut pinned = Vec::new();
-        for slot in 0..79 {
-            pinned.push(placement.ranking(&members, slot).unwrap());
-        }
-        drop(placement.ranking(&members, 79).unwrap());
-        drop(placement.ranking(&members, 80).unwrap());
-        assert!(
-            !placement
-                .cache
-                .borrow()
-                .entries
-                .contains_key(&(members.identity(), 79))
-        );
-        assert!(
-            placement
-                .cache
-                .borrow()
-                .entries
-                .contains_key(&(members.identity(), 80))
-        );
-        assert_eq!(placement.cache.borrow().entries.len(), 80);
-        drop(pinned);
-        let placement = Placement::new(3);
-        for slot in 0..3 {
-            drop(placement.ranking(&members, slot).unwrap());
-        }
-        drop(placement.ranking(&members, 3).unwrap()); // clears references, evicts 0
-        drop(placement.ranking(&members, 1).unwrap()); // refreshes reference on hit
-        drop(placement.ranking(&members, 4).unwrap()); // second chance saves 1
-        let cache = placement.cache.borrow();
-        assert!(cache.entries.contains_key(&(members.identity(), 1)));
-        assert!(!cache.entries.contains_key(&(members.identity(), 2)));
-    }
-
     /// Changing a record after it is frozen does not change results.
     #[test]
     fn scoring_uses_frozen_snapshots_not_live_member_accessors() {
@@ -1452,23 +446,21 @@ mod tests {
         /// Record whose ID and weight can change.
         struct Mutable {
             id: Cell<&'static [u8]>,
-
             weight: Cell<NonZeroU32>,
         }
 
         impl Member for Mutable {
             const DOMAIN: &'static str = "mutable-placement";
 
-            /// Return the current ID.
             fn id(&self) -> &[u8] {
                 self.id.get()
             }
 
-            /// Return the current weight.
             fn weight(&self) -> NonZeroU32 {
                 self.weight.get()
             }
         }
+
         let members = Membership::new(
             (0..4)
                 .map(|index| Mutable {
@@ -1493,9 +485,9 @@ mod tests {
         }
     }
 
-    /// Cheap updates and full rescores both match a plain sort of all scores.
+    /// On-demand rankings match a plain sort of every score.
     #[test]
-    fn randomized_incremental_diff_matches_full_sort_oracle() {
+    fn randomized_full_scoring_matches_sort_oracle() {
         let mut state = 0x1365_a739_2135_bcedu64;
         let mut draw = || {
             state ^= state << 13;
@@ -1503,66 +495,36 @@ mod tests {
             state ^= state << 17;
             state
         };
-        let mut fast = 0;
-        let mut cold = 0;
         for _ in 0..120 {
-            let mut before = Vec::new();
-            let mut after = Vec::new();
+            let mut records = Vec::new();
             for index in 0..40 {
                 let sample = draw();
                 if sample % 3 != 0 {
-                    before.push(member(
+                    records.push(member(
                         index,
                         u32::try_from((sample >> 32) % 20).unwrap() + 1,
                     ));
                 }
-                if sample % 5 != 0 {
-                    after.push(member(
-                        index,
-                        u32::try_from(((sample >> 16) & u64::from(u32::MAX)) % 20).unwrap() + 1,
-                    ));
-                }
             }
-            let old = Membership::new(before).unwrap();
-            let next = Membership::new(after).unwrap().with_predecessor(&old);
-            for slot in 0..16 {
-                let mut previous = Ranking::default();
-                previous.advance(&old, slot, usize::MAX);
-                let mut updated = previous.updated(&next, slot).unwrap_or_default();
-                if updated.incremental {
-                    fast += 1;
-                } else {
-                    cold += 1;
-                }
-                updated.advance(&next, slot, usize::MAX);
-                let mut scoring = Ranking::default();
-                let mut all: Vec<_> = (0..next.members().len())
-                    .map(|index| scoring.score(&next, slot, index))
+            let members = Membership::with_pools(records, Vec::new()).unwrap();
+            for page in 0..16u64 {
+                let key = key(page);
+                let slot = slot::<TestMember>(&key);
+                let mut all: Vec<_> = (0..members.members().len())
+                    .map(|index| Ranking::score(&members, slot, index))
                     .collect();
                 all.sort_by(Score::compare);
-                let expected: Vec<_> = all
-                    .iter()
-                    .take(REPLICAS)
-                    .map(|score| score.node as usize)
-                    .collect();
-                assert_eq!(updated.candidates(), expected);
-                let below: Vec<_> = all
-                    .iter()
-                    .skip(REPLICAS)
-                    .map(|score| score.node as usize)
-                    .collect();
-                // Ranks 4 and 5 are exact; the tail is an ordered subset
-                // of the lower ranks (Known issue 46).
-                let demoted = updated.demoted();
-                let exact = RANKED_DEPTH - REPLICAS;
-                assert_eq!(demoted[..exact], below[..exact]);
-                let mut rest = below[exact..].iter();
-                for node in &demoted[exact..] {
-                    assert!(rest.any(|n| n == node), "tail out of order");
-                }
+                let order: Vec<_> = all.iter().map(|score| score.node as usize).collect();
+                let placement = Placement::new(0);
+                assert_eq!(placement.rank(&members, &key), order[..REPLICAS]);
+                let demoted = placement.demoted(&members, &key);
+                assert_eq!(
+                    demoted,
+                    order[REPLICAS..RETAINED_DEPTH.min(order.len())],
+                    "slot {slot}"
+                );
             }
         }
-        assert!(fast > 0 && cold > 0, "fast={fast}, cold={cold}");
     }
 
     /// Cost never goes up as the sample goes up.
@@ -1586,74 +548,5 @@ mod tests {
         assert_eq!(exponential_cost(0), 64u64 << 32);
         assert_eq!(exponential_cost(u64::MAX), 1);
         assert_eq!(SLOT_COUNT, 1_048_576);
-    }
-
-    /// A tail member that leaves is dropped without a rescore, while a
-    /// member of the exact ranks that leaves still forces one (Known issue
-    /// 46).
-    #[test]
-    fn tail_departure_updates_incrementally_and_keeps_exact_ranks() {
-        let old = membership(300);
-        let slot = 7;
-        let mut previous = Ranking::default();
-        previous.advance(&old, slot, usize::MAX);
-        assert_eq!(previous.best.len(), RETAINED_DEPTH);
-        let leave = |depth: usize| {
-            let gone = previous.best[depth].node as usize;
-            let mut values = old.members().to_vec();
-            values.remove(gone);
-            (
-                gone,
-                Membership::new(values).unwrap().with_predecessor(&old),
-            )
-        };
-        // The worst exact rank leaving still rescores.
-        let (_, next) = leave(RANKED_DEPTH - 1);
-        assert!(previous.updated(&next, slot).is_none());
-        // A tail member leaving: incremental, one entry shorter, exact ranks
-        // equal full scoring, and the tail an ordered subset of the rest.
-        let (gone, next) = leave(RANKED_DEPTH + 2);
-        let updated = previous.updated(&next, slot).expect("incremental");
-        assert!(updated.incremental);
-        assert_eq!(updated.best.len(), RETAINED_DEPTH - 1);
-        let mut oracle = Ranking::default();
-        oracle.advance(&next, slot, usize::MAX);
-        let full: Vec<_> = oracle.best.iter().map(|s| s.node).collect();
-        let kept: Vec<_> = updated.best.iter().map(|s| s.node).collect();
-        assert_eq!(kept[..RANKED_DEPTH], full[..RANKED_DEPTH]);
-        let mut rest = full[RANKED_DEPTH..].iter();
-        for node in &kept[RANKED_DEPTH..] {
-            assert!(rest.any(|n| n == node), "tail out of order");
-        }
-        let gone = old.id(gone);
-        assert!(
-            updated
-                .best
-                .iter()
-                .all(|s| next.id(s.node as usize) != gone)
-        );
-        assert!(updated.best.capacity() <= RETAINED_DEPTH);
-    }
-
-    /// `ENTRY_BYTES` covers the real per-entry structures.
-    #[test]
-    fn entry_budget_covers_structures_and_dynamic_score_capacity() {
-        use std::mem::size_of;
-        let mut ranking = Ranking::default();
-        ranking.advance(&membership(100), 0, usize::MAX);
-        assert_eq!(ranking.best.capacity(), RETAINED_DEPTH);
-        assert_eq!(size_of::<Score>(), 16);
-        // Explicit standard-library layout assumptions, not an allocator contract.
-        let map_node = 11 * size_of::<(CacheKey, Rc<RefCell<Ranking>>)>()
-            + 12 * size_of::<usize>()
-            + 4 * size_of::<usize>();
-        let rc = 2 * size_of::<usize>() + size_of::<RefCell<Ranking>>();
-        let dynamic_scores = ranking.best.capacity() * size_of::<Score>();
-        let clock = size_of::<RankingCache>();
-        assert!(map_node + rc + dynamic_scores + clock <= Placement::ENTRY_BYTES);
-        let placement = Placement::new(1);
-        let empty_bytes = placement.retained_bytes();
-        placement.rank(&membership(4), b"key");
-        assert!(placement.retained_bytes() >= empty_bytes + Placement::ENTRY_BYTES);
     }
 }

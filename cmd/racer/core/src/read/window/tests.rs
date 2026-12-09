@@ -1,5 +1,5 @@
 use super::*;
-use crate::read::{PAGE_ATTEMPTS, PAGE_LINKS, SELECTIONS};
+use crate::read::{PAGE_ATTEMPTS, SELECTIONS};
 
 struct Harness {
     window: ReadWindow,
@@ -198,10 +198,7 @@ fn misses_fill_the_head_directly_and_select_the_rest() {
         Effect::Fetch { budget, .. } => Some(*budget),
         _ => None,
     });
-    assert_eq!(
-        budget.map(|b| (b.attempts, b.links)),
-        Some((PAGE_ATTEMPTS, PAGE_LINKS))
-    );
+    assert_eq!(budget.map(|b| b.attempts), Some(PAGE_ATTEMPTS));
     assert!(h.pump().is_empty(), "nothing more to plan");
 }
 

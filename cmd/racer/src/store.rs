@@ -307,140 +307,6 @@ impl StoreReader {
                 .map(|(copy, _)| copy))
         })
     }
-
-    /// Locate a published v2 record's ciphertext on its device for a direct
-    /// (cuFile) read, reading and validating only the header through host
-    /// memory. Returns None on a miss, for v1 records, and for any record
-    /// this read path would also treat as a miss. The ciphertext is not
-    /// verified here: the consumer must check the GCM tag (the GPU does)
-    /// before trusting the bytes.
-    pub(crate) fn direct_read<'a>(
-        &'a self,
-        page: &'a PageId,
-        scope: &'a RequestScope,
-        reserve: impl Fn(usize) -> Result<flow_control::Charge<AdmissionPolicy>> + 'a,
-    ) -> Operation<'a, Option<DirectRecord>> {
-        Box::pin(async move {
-            scope.check()?;
-            let Some(entry) = self.metrics.lookup(
-                crate::telemetry::LookupTier::DiskIndex,
-                self.index.lookup(page),
-            )?
-            else {
-                return Ok(None);
-            };
-            let location = entry.location.clone();
-            let token = ReadToken {
-                page: page.clone(),
-                location: location.clone(),
-            };
-            if self
-                .segments
-                .validate(location.segment, location.generation, &location.extent)
-                .is_err()
-            {
-                self.invalidate(&token)?;
-                return Ok(None);
-            }
-            // One lease rides with the header read; the other keeps the
-            // generation alive until the caller's direct transfer completes.
-            let (Ok(read_lease), Ok(hold)) = (
-                self.segments.lease(location.segment, location.generation),
-                self.segments.lease(location.segment, location.generation),
-            ) else {
-                self.invalidate(&token)?;
-                return Ok(None);
-            };
-            let prefix = location.extent.length().min(MAX_HEADER_BYTES);
-            let Ok(prefix_extent) = Extent::new(location.extent.offset(), prefix) else {
-                return Ok(None);
-            };
-            let mut reserved = reserve(prefix);
-            if matches!(reserved, Err(Error::Overloaded)) {
-                self.slabs.reclaim_idle();
-                reserved = reserve(prefix);
-            }
-            let reservation = reserved?;
-            let Ok(buffer) = self.slabs.allocate(prefix, reservation) else {
-                return Ok(None);
-            };
-            let buffer = match self
-                .slabs
-                .read(&self.reactor, prefix_extent, buffer, read_lease, scope)
-                .await
-            {
-                Ok(buffer) => buffer,
-                Err(
-                    Error::Io | Error::Os(_) | Error::CorruptRecord | Error::InvalidConfiguration,
-                ) => {
-                    return Ok(None);
-                }
-                Err(error) => return Err(error),
-            };
-            let decoded = match parse_prefix(buffer.bytes()?, location.extent) {
-                Ok(decoded) => decoded,
-                // A short prefix of a valid v1 record, another version, or
-                // damage: the host read path classifies and reports it.
-                Err(_) => return Ok(None),
-            };
-            drop(buffer);
-            if decoded.header.envelope.page != *page
-                || decoded.header.envelope.page_size != entry.page_size
-                || decoded.header.generation != location.generation
-                || decoded.header.metadata != entry.metadata
-                || decoded.header.envelope.key_id != entry.key_id
-            {
-                self.corrupt_miss();
-                self.invalidate(&token)?;
-                return Ok(None);
-            }
-            if self.index.lookup(page)?.is_none_or(|current| {
-                current.location != location || current.key_id != entry.key_id
-            }) {
-                return Ok(None);
-            }
-            let Some(ciphertext) = direct_ciphertext(&self.slabs, &location, &hold, &decoded)?
-            else {
-                return Ok(None);
-            };
-            // cuFile reads whole 4 KiB blocks. v2 extents are 4 KiB multiples
-            // and the ciphertext ends the record, so rounding up stays inside it.
-            let rounded = ciphertext.length.next_multiple_of(CIPHERTEXT_ALIGNMENT);
-            let read_length = if decoded.ciphertext.start + rounded <= location.extent.length() {
-                rounded
-            } else {
-                ciphertext.length
-            };
-            self.index.touch(page);
-            self.index.retention().disk_read(
-                page,
-                u64::from(entry.metadata.page_length_in(page, entry.page_size)?),
-            );
-            Ok(Some(DirectRecord {
-                token,
-                metadata: entry.metadata.for_pin(),
-                envelope: decoded.header.envelope,
-                ciphertext,
-                read_length,
-                lease: hold,
-            }))
-        })
-    }
-}
-
-/// A published v2 record located for a direct read by [`StoreReader::direct_read`].
-pub(crate) struct DirectRecord {
-    /// Invalidates exactly this mapping if the bytes fail verification.
-    pub token: ReadToken,
-    pub metadata: crate::model::ObjectMetadata,
-    pub envelope: PageEnvelope,
-    pub ciphertext: DirectCiphertext,
-    /// Bytes to transfer from `ciphertext.offset`: the ciphertext length
-    /// rounded up to whole 4 KiB blocks when the record holds them.
-    pub read_length: usize,
-    /// Keeps the segment generation, and so the bytes, from being recycled.
-    /// Hold it until the direct transfer completes.
-    pub lease: SegmentLease,
 }
 
 struct Dirty {
@@ -1828,7 +1694,7 @@ pub const MAX_RAW_HEADER_BYTES: usize = 16384;
 pub const MAX_HEADER_BYTES: usize = MAX_RAW_HEADER_BYTES + 4096;
 /// Smallest record unit; every stored `header_len` is a multiple of it.
 const MIN_RECORD_UNIT: usize = 512;
-/// Ciphertext alignment that cuFile needs for direct-to-GPU reads. A record
+/// Ciphertext alignment used by direct record reads. A record
 /// whose ciphertext starts at a multiple of this on the device can be read
 /// straight into GPU memory; others are read through host memory.
 pub const CIPHERTEXT_ALIGNMENT: usize = 4096;
@@ -1917,57 +1783,6 @@ impl DecodedRecord {
             && self.ciphertext.start.is_multiple_of(CIPHERTEXT_ALIGNMENT))
         .then_some(self.ciphertext.start as u64..self.ciphertext.end as u64)
     }
-}
-/// Where a published record's ciphertext lives on its backing file or device.
-/// Returned only when the header block is a multiple of CIPHERTEXT_ALIGNMENT.
-/// The descriptor is the worker-local O_DIRECT
-/// descriptor the slab reads through, suitable for registration with cuFile.
-pub struct DirectCiphertext {
-    pub descriptor: Rc<racer_io::ring::Descriptor>,
-    /// Absolute byte offset of the first ciphertext byte on `descriptor`.
-    pub offset: u64,
-    /// Ciphertext length in bytes, including the AEAD tag.
-    pub length: usize,
-    /// Whether `offset` is a multiple of CIPHERTEXT_ALIGNMENT. This holds for
-    /// every such record whose physical start is 4 KiB aligned. See
-    /// `direct_ciphertext` for when that is guaranteed.
-    pub aligned: bool,
-}
-/// Translate a parsed record into its absolute on-device ciphertext location.
-///
-/// Returns Ok(None) when the record's header block is not a multiple of
-/// CIPHERTEXT_ALIGNMENT; such records must be read through host memory.
-/// `lease` must be the lease for `location` and must stay alive until any
-/// direct transfer completes. Record extents and header blocks are multiples
-/// of the record unit, so the ciphertext is 4 KiB aligned on disk whenever the
-/// record unit is a multiple of 4 KiB and the segment's physical start is 4 KiB
-/// aligned. `aligned` reports the actual result rather than assuming it.
-pub fn direct_ciphertext(
-    slabs: &Slab<flow_control::Charge<AdmissionPolicy>>,
-    location: &catalog::RecordLocation,
-    lease: &SegmentLease,
-    record: &DecodedRecord,
-) -> Result<Option<DirectCiphertext>> {
-    if record.header.extent != location.extent
-        || lease.id() != location.segment
-        || lease.generation() != location.generation
-    {
-        return Err(Error::CorruptRecord);
-    }
-    let Some(range) = record.direct_range() else {
-        return Ok(None);
-    };
-    let (descriptor, physical) = slabs.locate(location.extent, lease)?;
-    let offset = physical
-        .offset()
-        .checked_add(range.start)
-        .ok_or(Error::CorruptRecord)?;
-    Ok(Some(DirectCiphertext {
-        descriptor,
-        offset,
-        length: (range.end - range.start) as usize,
-        aligned: offset.is_multiple_of(CIPHERTEXT_ALIGNMENT as u64),
-    }))
 }
 struct RecordLayout {
     /// Unpadded header length, including the digest.

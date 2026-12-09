@@ -788,8 +788,9 @@ impl Responses {
             return Err(Error::InvalidRequest);
         }
         let mut first = if let ReadPayload::Stream(stream) = &mut response.payload {
-            // A GPU sink that decrypts asks for sealed pages, so the CPU
-            // decrypts only pages it holds as plaintext anyway.
+            // A host sink that decrypts into a mapped file asks for sealed
+            // pages, so the CPU decrypts only pages it holds as plaintext
+            // anyway.
             if let Some(target) = sink.sealed_target() {
                 stream.set_sealed(target)?;
             }
@@ -1039,9 +1040,9 @@ impl Responses {
         drop(write);
         if let Some(mut report) = report {
             // Release a registered RDMA buffer the decrypt already copied
-            // out, before the owner persists. The owner drops a copy the GPU
-            // rejected, as it would after a failed CPU decrypt, and may
-            // persist one it accepted.
+            // out, before the owner persists. The owner drops a copy the
+            // decrypt rejected, as it would after a failed CPU decrypt, and
+            // may persist one it accepted.
             report.prefer_retained();
             match result {
                 Ok(()) => stream.report_sealed(report, true),

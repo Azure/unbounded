@@ -1,13 +1,9 @@
 //! Correlated logical requests with monotonic budgets, attempts, and cancellation.
 use self::forwarding::Forwarding;
-use self::forwarding::VerifiedRequest;
 use self::forwarding::VerifiedResponse;
 use self::protocol::PeerRequest;
 use self::protocol::SignedRequest;
-use self::protocol::SignedResponse;
 use self::transport::Transfers;
-use crate::admission::AdmissionPolicy;
-use crate::admission::ResourceClass;
 use crate::error::Error;
 use crate::error::Operation;
 use crate::error::Result;
@@ -62,7 +58,6 @@ impl<'a> PageTiming<'a> {
     }
     fn enable(&mut self, request: &PeerRequest, plan: TransportPlan) {
         self.active = matches!(plan, TransportPlan::Http)
-            && request.route.visited.len() == 1
             && matches!(request.operation, protocol::Operation::Page { .. });
         self.begin();
     }
@@ -335,138 +330,6 @@ pub(crate) fn check_membership(
     Ok(())
 }
 
-pub(crate) fn search_budget(
-    route: &crate::topology::RouteBudget,
-    local: &NodeId,
-) -> Result<crate::topology::RouteBudget> {
-    let (keep, remaining_links) =
-        racer_core::route::search_budget(&route.visited, route.remaining_links, local)?;
-    let mut budget = route.clone();
-    budget.visited.truncate(keep);
-    budget.remaining_links = remaining_links;
-    Ok(budget)
-}
-/// Opaque bounded transit with recorded reverse-path responses, never a page cache.
-/// No decryption service is injected. Reverse-link failure terminates the attempt;
-/// responses are not independently rerouted. Preserve encrypted credentials.
-pub struct Relay {
-    paths: Rc<Paths>,
-    forwarding: Rc<Forwarding>,
-    transport: Rc<Requester>,
-    admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
-    network: Rc<PeerNetwork>,
-}
-
-impl Relay {
-    pub fn new(
-        paths: Rc<Paths>,
-        forwarding: Rc<Forwarding>,
-        transport: Rc<Requester>,
-        admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
-        network: Rc<PeerNetwork>,
-    ) -> Self {
-        Self {
-            paths,
-            forwarding,
-            transport,
-            admission,
-            network,
-        }
-    }
-
-    /// Retain ingress binding and reverse path, append a signed request hop, and
-    /// exchange complete envelopes. Verify the downstream response against that
-    /// binding before appending a reverse hop. Never re-sign the original response.
-    ///
-    /// ```compile_fail,E0308
-    /// use racer::{peer::{Relay, protocol::SignedRequest},
-    ///     runtime::RequestScope, topology::Membership};
-    /// fn unverified(relay: &Relay, request: SignedRequest,
-    ///     membership: std::sync::Arc<Membership>, scope: &RequestScope) {
-    ///     relay.forward(request, membership, scope);
-    /// }
-    /// ```
-    pub fn forward<'a>(
-        &'a self,
-        request: VerifiedRequest,
-        membership: std::sync::Arc<crate::topology::Membership>,
-        scope: &'a RequestScope,
-    ) -> Operation<'a, SignedResponse> {
-        Box::pin(async move {
-            let scope = request_scope(request.request(), scope)?;
-            check_membership(request.request(), &membership)?;
-            let network = &self.network;
-            let budget = &request.request().route;
-            let remaining_links = racer_core::route::relay(
-                &budget.visited,
-                &budget.destination,
-                budget.remaining_links,
-                &network.local,
-            );
-            if remaining_links == Err(racer_core::route::RouteFault::Invalid) {
-                return Err(Error::InvalidRequest);
-            }
-            let _reservation = self.admission.reserve(None, ResourceClass::Relay, 1)?;
-            // A destination this node holds silent fails at once:
-            // signed `Unavailable`, as for no route.
-            if self.paths.link_health().silent(&budget.destination) {
-                return Err(Error::Unavailable);
-            }
-            let search_budget = search_budget(budget, &network.local)?;
-            let route = self
-                .paths
-                .shortest_async(membership.clone(), &network.local, &search_budget, &scope)
-                .await?;
-            let next = route.nodes.get(1).ok_or(Error::Unavailable)?;
-            let previous = request
-                .forwarders()
-                .last()
-                .unwrap_or(request.origin())
-                .node()
-                .clone();
-            let mut visited = budget.visited.clone();
-            visited.push(network.local.clone());
-            let remaining_links = remaining_links?;
-            let outbound_budget = crate::topology::RouteBudget {
-                membership: budget.membership,
-                request: budget.request,
-                attempt: budget.attempt,
-                destination: budget.destination.clone(),
-                visited,
-                remaining_links,
-                remaining_attempts: budget.remaining_attempts,
-                deadline: budget.deadline,
-            };
-            let outbound = self
-                .forwarding
-                .append_request(request, next, outbound_budget)?;
-            let response = self
-                .transport
-                .exchange_inner(outbound, membership, &scope)
-                .await?;
-            scope.check()?;
-            // The exchange verified every proof against the binding; only append.
-            match response {
-                transport::RelayResponse::Complete(response) => {
-                    self.forwarding.append_response(response, &previous)
-                }
-                // A relay never asks for landing.
-                transport::RelayResponse::Landed(_) => Err(Error::Internal),
-            }
-        })
-    }
-}
-
-/// What [`Requester::request_landing`] produced.
-#[allow(clippy::large_enum_variant)] // Short-lived, returned once per request.
-pub(crate) enum Delivered {
-    /// A verified response, as from [`Requester::request`].
-    Response(VerifiedResponse),
-
-    /// A verified page in a GPU landing buffer.
-    Landed(Box<transport::LandedResponse>),
-}
-
 /// Concrete candidate requester. Scripted outcomes exist only in unit tests and
 /// the subscription interoperability fixture, so cancellation and an adversarial
 /// late-success completion fence remain distinct.
@@ -513,18 +376,11 @@ pub enum Requester {
                 bool,
             ) -> Operation<'static, VerifiedResponse>,
         >,
-        /// Test-only GPU landing: the landing GPU, and a script that returns
-        /// a landed page for a request or None to answer it as a plain request.
-        #[cfg(test)]
-        landing: Option<(i32, ScriptedLanding)>,
         /// Silence state the candidate policy keeps for scripted peers.
         health: Rc<crate::topology::LinkHealth>,
     },
 }
 
-/// A scripted landed page for one request, or None.
-#[cfg(test)]
-pub(crate) type ScriptedLanding = Box<dyn Fn(&PeerRequest) -> Option<transport::LandedResponse>>;
 impl Requester {
     #[cfg(any(test, feature = "subscription-interop"))]
     pub(crate) fn scripted<T: 'static>(
@@ -565,26 +421,9 @@ impl Requester {
                     }
                 })
             }),
-            #[cfg(test)]
-            landing: None,
         })
     }
 
-    /// Test-only: let a scripted requester land pages on GPU `ordinal`.
-    #[cfg(test)]
-    pub(crate) fn with_scripted_landing(
-        self: Rc<Self>,
-        ordinal: i32,
-        land: ScriptedLanding,
-    ) -> Rc<Self> {
-        let mut requester = Rc::try_unwrap(self)
-            .ok()
-            .expect("unshared scripted requester");
-        if let Self::Scripted { landing, .. } = &mut requester {
-            *landing = Some((ordinal, land));
-        }
-        Rc::new(requester)
-    }
     pub fn new(
         paths: Rc<Paths>,
         forwarding: Rc<Forwarding>,
@@ -682,28 +521,21 @@ impl Requester {
         }
     }
 }
-/// Owned signed-envelope exchange shared by requesters and relays.
-/// Receiving a signed response does not authenticate it: callers must verify it
-/// against their retained request binding before use or reverse forwarding.
+/// Owned signed-envelope exchange. Receiving a signed response does not
+/// authenticate it: callers must verify it against their retained request
+/// binding before use.
 ///
 /// ```no_run
-/// use racer::{error::Result, peer::{Requester,
-///     Relay, server::PeerServer,
+/// use racer::{error::Result, peer::{Requester, server::PeerServer,
 ///     protocol::{PeerRequest, SignedRequest, SignedResponse}, forwarding::VerifiedResponse},
-///     runtime::RequestScope, peer::forwarding::Forwarding,
-///     topology::Membership};
+///     runtime::RequestScope, topology::Membership};
 /// async fn interfaces(
-///     client: &Requester, transport: &Requester,
-///     server: &PeerServer, relay: &Relay, auth: &Forwarding,
-///     local: PeerRequest, wire: SignedRequest, outbound: SignedRequest,
+///     client: &Requester, transport: &Requester, server: &PeerServer,
+///     local: PeerRequest, outbound: SignedRequest,
 ///     inbound: SignedRequest, membership: std::sync::Arc<Membership>, scope: &RequestScope,
 /// ) -> Result<()> {
 ///     let verified: VerifiedResponse = client.request(local, membership.clone(), scope).await?;
 ///     let _wire_response: SignedResponse = verified.into_signed();
-///     let admitted = auth.verify_request(wire)?;
-///     let reply = relay.forward(admitted, membership.clone(), scope).await?;
-///     let _retained_chain = reply.authentication;
-///     // Both network boundaries preserve envelopes in each direction.
 ///     let _exchange: VerifiedResponse = transport.exchange(outbound, membership, scope).await?;
 ///     let _dispatch: SignedResponse = server.dispatch(inbound, scope).await?;
 ///     Ok(())
@@ -736,14 +568,12 @@ impl Requester {
             if !self.direct_hedge_available(&membership, &next) {
                 return Err(Error::Overloaded);
             }
-            let (signed, _binding) = forwarding.sign_request_to(request, &next)?;
+            let (signed, _binding) = forwarding.sign_request(request)?;
             let mut timing = PageTiming::new(metrics, scope.clock().clone());
             let response = self
-                .exchange_inner_mode(signed, membership, &scope, true, Some(&mut timing), None)
+                .exchange_inner_mode(signed, membership, &scope, true, Some(&mut timing))
                 .await?;
-            let transport::RelayResponse::Complete(response) = response else {
-                return Err(Error::Internal);
-            };
+            let transport::RelayResponse::Complete(response) = response;
             scope.check()?;
             // Verified once by `exchange_inner_mode` against the binding from signing.
             timing.success(&response);
@@ -758,73 +588,6 @@ impl Requester {
         membership: std::sync::Arc<crate::topology::Membership>,
         scope: &'a RequestScope,
     ) -> Operation<'a, VerifiedResponse> {
-        Box::pin(async move {
-            match self
-                .request_network_landing(request, membership, None, scope)
-                .await?
-            {
-                Delivered::Response(response) => Ok(response),
-                Delivered::Landed(_) => Err(Error::Internal),
-            }
-        })
-    }
-
-    /// Like [`Self::request`] for one fixed page that a `gpu-read` will
-    /// decrypt on GPU `ordinal`. If the last hop is RDMA and this node has a
-    /// free landing slot on that GPU's rail, the page lands in GPU memory and
-    /// comes back as [`Delivered::Landed`]. Otherwise this is a plain request.
-    pub(crate) fn request_landing<'a>(
-        &'a self,
-        request: PeerRequest,
-        membership: std::sync::Arc<crate::topology::Membership>,
-        ordinal: i32,
-        scope: &'a RequestScope,
-    ) -> Operation<'a, Delivered> {
-        match self {
-            Self::Network { .. } => {
-                self.request_network_landing(request, membership, Some(ordinal), scope)
-            }
-            #[cfg(any(test, feature = "subscription-interop"))]
-            Self::Scripted {
-                request: script,
-                #[cfg(test)]
-                landing,
-                ..
-            } => {
-                #[cfg(test)]
-                if let Some((own, land)) = landing
-                    && *own == ordinal
-                    && let Some(landed) = land(&request)
-                {
-                    return Box::pin(async move { Ok(Delivered::Landed(Box::new(landed))) });
-                }
-                let response = script(request, membership, scope.clone(), false);
-                Box::pin(async move { response.await.map(Delivered::Response) })
-            }
-        }
-    }
-
-    /// Whether this node has a landing buffer for GPU `ordinal` on any rail.
-    pub(crate) fn landing_ready(&self, ordinal: i32) -> bool {
-        match self {
-            Self::Network { transfers, .. } => transfers.landing_ready(ordinal),
-            #[cfg(test)]
-            Self::Scripted {
-                landing: Some((own, _)),
-                ..
-            } => *own == ordinal,
-            #[cfg(any(test, feature = "subscription-interop"))]
-            Self::Scripted { .. } => false,
-        }
-    }
-
-    fn request_network_landing<'a>(
-        &'a self,
-        request: PeerRequest,
-        membership: std::sync::Arc<crate::topology::Membership>,
-        landing: Option<i32>,
-        scope: &'a RequestScope,
-    ) -> Operation<'a, Delivered> {
         let (network, paths, observer, forwarding, metrics) = match self {
             Self::Network {
                 network,
@@ -842,7 +605,6 @@ impl Requester {
         Box::pin(async move {
             let scope = request_scope(&request, scope)?;
             check_membership(&request, &membership)?;
-            let search_budget = search_budget(&request.route, &network.local)?;
             // An origin's own recovery ping may use the link to the peer it
             // holds silent; that link is what it tests.
             let ping = matches!(
@@ -855,40 +617,21 @@ impl Requester {
             let route = observer.result(
                 Stage::PeerRoute,
                 &scope,
-                paths
-                    .shortest_probe_async(
-                        membership.clone(),
-                        &network.local,
-                        &search_budget,
-                        &scope,
-                        ping,
-                    )
-                    .await,
+                paths.shortest_probe(membership.clone(), &network.local, &request.route, ping),
             )?;
-            let next = route.nodes.get(1).ok_or(Error::Unavailable)?;
-            let (signed, _binding) = forwarding.sign_request_to(request, next)?;
+            if route.nodes.len() != 2 {
+                return Err(Error::Unavailable);
+            }
+            let (signed, _binding) = forwarding.sign_request(request)?;
             let mut timing = PageTiming::new(metrics, scope.clock().clone());
             let response = self
-                .exchange_inner_mode(
-                    signed,
-                    membership,
-                    &scope,
-                    false,
-                    Some(&mut timing),
-                    landing,
-                )
+                .exchange_inner_mode(signed, membership, &scope, false, Some(&mut timing))
                 .await?;
             // Verified once by `exchange_inner_mode` against `binding`.
-            let response = match response {
-                transport::RelayResponse::Complete(response) => response,
-                transport::RelayResponse::Landed(landed) => {
-                    scope.check()?;
-                    return Ok(Delivered::Landed(landed));
-                }
-            };
+            let transport::RelayResponse::Complete(response) = response;
             scope.check()?;
             timing.success(&response);
-            Ok(Delivered::Response(response))
+            Ok(response)
         })
     }
 }
@@ -913,7 +656,6 @@ impl Requester {
         Box::pin(async move {
             match self.exchange_inner(request, membership, scope).await? {
                 transport::RelayResponse::Complete(response) => Ok(response),
-                _ => Err(Error::Internal),
             }
         })
     }
@@ -933,7 +675,7 @@ impl Requester {
         membership: std::sync::Arc<crate::topology::Membership>,
         scope: &'a RequestScope,
     ) -> Operation<'a, transport::VerifiedExchange> {
-        self.exchange_inner_mode(request, membership, scope, false, None, None)
+        self.exchange_inner_mode(request, membership, scope, false, None)
     }
     fn exchange_inner_mode<'a>(
         &'a self,
@@ -942,7 +684,6 @@ impl Requester {
         scope: &'a RequestScope,
         direct_http: bool,
         timing: Option<&'a mut PageTiming<'_>>,
-        landing: Option<i32>,
     ) -> Operation<'a, transport::VerifiedExchange> {
         let (network, paths, health, forwarding, transfers) = match self {
             Self::Network {
@@ -967,32 +708,25 @@ impl Requester {
             let scope = request_scope(&request.request, scope)?;
             check_membership(&request.request, &membership)?;
             let budget = &request.request.route;
-            let signed_head = request
-                .authentication
-                .hops
-                .last()
-                .unwrap_or(&request.authentication.original);
-            let next = crate::peer::protocol::receiver(&signed_head.head)?;
-            // A signature selects the next receiver. Never reroute this envelope
-            // independently after signing, even if link health changes.
+            let next = crate::peer::protocol::receiver(&request.authentication.original.head)?;
+            if next != budget.destination {
+                return Err(Error::InvalidRequest);
+            }
+            // The signature names the receiver. Never resend this envelope
+            // elsewhere after signing, even if link health changes.
             let endpoint = network.endpoint(&membership, &next)?;
             // The hint chooses a candidate rail, never the provider's page order.
             // The sender validates the actual selected page against that rail and
             // falls back to HTTP before exporting a window when they disagree.
             let rail_hint = rail_hint(&request.request.operation);
             let plan = if direct_http {
-                if next != budget.destination {
-                    return Err(Error::InvalidRequest);
-                }
                 crate::rdma::TransportPlan::Http
             } else if let Some(page) = &rail_hint {
-                let search = search_budget(budget, &network.local)?;
-                let route = paths
-                    .shortest_async(membership.clone(), &network.local, &search, &scope)
-                    .await?;
-                if route.nodes.get(1) != Some(&next) {
-                    return Err(Error::Unavailable);
-                }
+                // Routes are direct: the signed receiver is the only hop.
+                let route = crate::topology::Route {
+                    membership: membership.clone(),
+                    nodes: vec![network.local.clone(), next.clone()],
+                };
                 rdma::select_hop(&route, page, &network.local, &next)?
             } else {
                 crate::rdma::TransportPlan::Http
@@ -1010,12 +744,9 @@ impl Requester {
             {
                 metrics.record(reason.event(), 1);
             }
-            // The last link: this sender learns whether the destination
-            // answers.
+            // This sender learns whether the destination answers.
             let last_page = match &request.request.operation {
-                protocol::Operation::Page { page, .. } if next == budget.destination => {
-                    Some(page.clone())
-                }
+                protocol::Operation::Page { page, .. } => Some(page.clone()),
                 _ => None,
             };
             let probe = health.acquire(&next)?;
@@ -1040,7 +771,6 @@ impl Requester {
                     permit.clone(),
                     socket_failure.clone(),
                     timing,
-                    landing,
                     &scope,
                 )
                 .await;
@@ -1064,10 +794,6 @@ impl Requester {
                 Ok(transport::RelayResponse::Complete(response)) => route::Exchange::Complete {
                     overloaded: matches!(response.response(), protocol::PeerResponse::Overloaded),
                 },
-                // A landed page was verified by the transport, like a complete response.
-                Ok(transport::RelayResponse::Landed(_)) => {
-                    route::Exchange::Complete { overloaded: false }
-                }
                 Err(error) => route::Exchange::Failed {
                     fault: error.fault(),
                     socket_failure: socket_failure.get(),
@@ -1122,15 +848,6 @@ impl Requester {
                 .verify_response_async(response, binding, scope)
                 .await
                 .map(transport::RelayResponse::Complete),
-            transport::RelayResponse::Landed(landed) => {
-                forwarding.verify_landed(
-                    &landed.authentication,
-                    &landed.metadata,
-                    &landed.envelope,
-                    binding,
-                )?;
-                Ok(transport::RelayResponse::Landed(landed))
-            }
         }
     }
 }

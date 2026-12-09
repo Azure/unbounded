@@ -367,7 +367,6 @@ mod body_progress {
                 None,
                 Rc::new(Cell::new(false)),
                 Some(&mut timing),
-                None,
                 &scope,
             );
             let result = loop {
@@ -389,9 +388,7 @@ mod body_progress {
                 case,
                 "success" | "progress" | "reserved_progress" | "capped_progress"
             ) {
-                let transport::RelayResponse::Complete(response) = result.unwrap() else {
-                    panic!("requester must receive a complete HTTP body")
-                };
+                let transport::RelayResponse::Complete(response) = result.unwrap();
                 let response = auth.verify_response(response, &binding).unwrap();
                 timing.success(&response);
                 assert!(
@@ -534,10 +531,10 @@ mod destination_disconnect {
     use crate::read::flight::JoinedFlight;
     use crate::runtime::Reactor;
     use crate::security::OriginContext;
-    use crate::topology::LinkHealth;
+
     use crate::topology::Member;
     use crate::topology::Membership;
-    use crate::topology::Paths;
+
     use std::cell::Cell;
     use std::future::Future;
     use std::net::Shutdown;
@@ -752,16 +749,7 @@ mod destination_disconnect {
                 entered: Cell::new(0),
             });
             let outbound = NoOutbound::new(env, signers[2].clone(), network.clone());
-            let relay = Rc::new(Relay::new(
-                Rc::new(Paths::new(
-                    Rc::new(LinkHealth::on(env.ctx.clock.clone())),
-                    4,
-                )),
-                forwarding.clone(),
-                outbound.requester.clone(),
-                admission.clone(),
-                network.clone(),
-            ));
+            let relay = network.clone();
             let server = server::PeerServer::for_test(
                 io.clone(),
                 forwarding,
@@ -809,7 +797,7 @@ mod destination_disconnect {
                 metadata: None,
                 authorization: None,
             };
-            let mut budget = AcquisitionBudget::new(independent.deadline.0, 3, 8);
+            let mut budget = AcquisitionBudget::new(independent.deadline.0, 3);
             let JoinedFlight::Waiter(mut supplier) = flights
                 .join(page.clone(), membership, &origin, &independent, &mut budget)
                 .unwrap()
@@ -1346,7 +1334,6 @@ mod encrypted_http {
                         None,
                         Rc::new(Cell::new(false)),
                         None,
-                        None,
                         turn,
                     )
                     .await;
@@ -1356,9 +1343,7 @@ mod encrypted_http {
                     assert_eq!(metrics.count(Event::CryptoDecryptStarted), 0);
                     continue;
                 }
-                let transport::RelayResponse::Complete(response) = response? else {
-                    panic!("HTTP requester must materialize ciphertext")
-                };
+                let transport::RelayResponse::Complete(response) = response?;
                 let response = auth.verify_response(response, &binding)?;
                 let PeerResponse::Page { ciphertext, .. } = response.response() else {
                     panic!("page required")
@@ -1428,7 +1413,7 @@ mod encrypted_http {
     }
 }
 mod protocol_socket;
-mod relay;
+mod server_fixture;
 mod requester_safety {
     //! Real socket exchange with the adaptive controller attached to routing/requester.
     use crate::admission::AdmissionPolicy;
@@ -1470,12 +1455,12 @@ mod requester_safety {
     }
 
     #[test]
-    fn page_hedge_does_not_treat_multihop_destination_as_independent_first_hop() {
+    fn page_hedge_requires_a_direct_link() {
         let env = racer_io::Env::host();
         let members = Arc::new(
-            Membership::validate(
+            Membership::validate_with_pools(
                 MembershipVersion(1),
-                (0..1500)
+                (0..300)
                     .map(|i| Member {
                         node: racer_wire::control::NodeId(format!(
                             "{i:08x}-1111-4111-8111-111111111111"
@@ -1486,6 +1471,21 @@ mod requester_safety {
                         site: String::new(),
                     })
                     .collect(),
+                vec![
+                    racer_wire::control::Pool {
+                        id: racer_wire::control::PoolId("sel-left".into()),
+                        rank: 0,
+                        members: Some((0..200).collect()),
+                        caches: vec![],
+                    },
+                    racer_wire::control::Pool {
+                        id: racer_wire::control::PoolId("sel-right".into()),
+                        rank: 0,
+                        members: Some((150..300).collect()),
+                        caches: vec![],
+                    },
+                ],
+                None,
             )
             .unwrap(),
         );
@@ -1523,7 +1523,7 @@ mod requester_safety {
         let signers = crate::peer::tests::signers(&env);
         let requester = Requester::new(
             Rc::new(
-                Paths::new(Rc::new(LinkHealth::on(env.ctx.clock.clone())), 4)
+                Paths::new(Rc::new(LinkHealth::on(env.ctx.clock.clone())))
                     .with_peer_admission(adaptive),
             ),
             Rc::new(Forwarding::new(signers[0].clone())),
@@ -1587,7 +1587,7 @@ mod requester_safety {
             std::thread::sleep(Duration::from_millis(260));
         }
         let paths = Rc::new(
-            Paths::new(Rc::new(LinkHealth::on(env.ctx.clock.clone())), 4)
+            Paths::new(Rc::new(LinkHealth::on(env.ctx.clock.clone())))
                 .with_peer_admission(adaptive.clone()),
         );
         let forwarding = Rc::new(Forwarding::new(signers[0].clone()));
@@ -1720,7 +1720,6 @@ mod requester_safety {
                     matches!(response.response(), PeerResponse::Overloaded),
                     case == "overloaded"
                 ),
-                RelayResponse::Landed(_) => panic!("nothing asked for landing"),
             }
         }
         assert_eq!(metrics.count(Event::PeerProbe), u64::from(case != "direct"));
@@ -1751,8 +1750,7 @@ mod subscriptions {
     use crate::topology::Paths;
     use flow_control::subscriptions::Interval;
     use racer_core::subscriptions::Demand;
-    use racer_wire::control::BundleGeneration;
-    use racer_wire::control::KeyringBundle;
+
     use std::cell::Cell;
     use std::task::Context;
     use std::task::Poll;
@@ -1760,14 +1758,12 @@ mod subscriptions {
     fn subscribe(
         env: &racer_io::Env,
         admission: &flow_control::Quotas<AdmissionPolicy>,
-        sender: &str,
         id: u8,
         start: u64,
         mode: FetchMode,
     ) -> PeerRequest {
         let mut request = request(env, admission, id);
         request.origin.authorization = None;
-        request.route.visited = vec![NodeId(sender.into())];
         request.route.remaining_attempts = if matches!(mode, FetchMode::Acquire) {
             3
         } else {
@@ -1898,17 +1894,7 @@ mod subscriptions {
                 .unwrap(),
             );
             let destination = Rc::new(Forwarding::new(signers[2].clone()));
-            let outbound = NoOutbound::new(&env, signers[2].clone(), network.clone());
-            let relay = Rc::new(Relay::new(
-                Rc::new(Paths::new(
-                    Rc::new(LinkHealth::on(env.ctx.clock.clone())),
-                    4,
-                )),
-                destination.clone(),
-                outbound.requester.clone(),
-                admission.clone(),
-                network.clone(),
-            ));
+            let relay = network.clone();
             let service = Rc::new(Service {
                 admission: admission.clone(),
                 ready: Cell::new(false),
@@ -1930,7 +1916,7 @@ mod subscriptions {
                 signers[2].clone(),
             );
             let codec = codec(&admission);
-            let first = subscribe(&env, &admission, A, 1, 8, FetchMode::Acquire);
+            let first = subscribe(&env, &admission, 1, 8, FetchMode::Acquire);
             let first_scope = first.origin.scope().clone();
             let (first, first_binding) = senders[0].sign_request(first).unwrap();
             // Exercise the actual versioned wire and canonical logical decoding.
@@ -1945,7 +1931,7 @@ mod subscriptions {
             let mut cx = Context::from_waker(futures::task::noop_waker_ref());
             assert!(first.as_mut().poll(&mut cx).is_pending());
             assert!(first.as_mut().poll(&mut cx).is_pending());
-            let second = subscribe(&env, &admission, B, 2, 0, FetchMode::Acquire);
+            let second = subscribe(&env, &admission, 2, 0, FetchMode::Acquire);
             let second_scope = second.origin.scope().clone();
             let (second, second_binding) = senders[1].sign_request(second).unwrap();
             let mut second = server.dispatch(second, &second_scope);
@@ -2022,67 +2008,32 @@ mod subscriptions {
         )));
         // Full protocol membership; the local provider has negligible weight. The
         // signed unavailable response below proves all 64 endpoints were ineligible.
-        // Keep authenticated ingress A adjacent to C in the mesh v2 default pool:
-        // either A and C share a column, or no other member of A's column puts a
-        // ring point between C's delegate key and A's first point after it, so A
-        // is C's delegate in A's column. 100,000 members with one Site have 256
-        // columns.
-        let digest = |domain: &[u8], id: &str, point: Option<u32>| {
-            use sha2::Digest;
-            let mut hash = crate::topology::hash_domain(domain);
-            crate::topology::hash_bytes(&mut hash, id.as_bytes());
-            if let Some(point) = point {
-                hash.update(point.to_be_bytes());
-            }
-            u64::from_be_bytes(crate::topology::hash_finish(hash)[..8].try_into().unwrap())
+        // Placement ranks every member; one small pool links ingress A to C.
+        let members: Vec<Member> = (0..100_000)
+            .map(|i| Member {
+                node: NodeId(match i {
+                    0 => A.into(),
+                    1 => C.into(),
+                    _ => format!("member-{i:06}"),
+                }),
+                shares: std::num::NonZeroU32::new(if i == 1 { 1 } else { u32::MAX }).unwrap(),
+                peer_endpoint: "127.0.0.1:8000".into(),
+                rails: vec![],
+                site: String::new(),
+            })
+            .collect();
+        let mut sorted: Vec<&str> = members.iter().map(|m| m.node.0.as_str()).collect();
+        sorted.sort_unstable();
+        let index = |id: &str| sorted.binary_search(&id).unwrap() as u32;
+        let link = racer_wire::control::Pool {
+            id: racer_wire::control::PoolId("sel-link".into()),
+            rank: 0,
+            members: Some(vec![index(A).min(index(C)), index(A).max(index(C))]),
+            caches: vec![],
         };
-        let column = |id: &str| ::topology::jump(digest(b"racer/mesh/v2/column\0", id, None), 256);
-        let points = |id: &str| -> Vec<u64> {
-            (0..16u32)
-                .map(|v| digest(b"racer/mesh/v2/point\0", id, Some(v)))
-                .collect()
-        };
-        let key_c = digest(b"racer/mesh/v2/delegate\0", C, None);
-        let first_a = points(A)
-            .into_iter()
-            .filter(|&p| p >= key_c)
-            .min()
-            .unwrap_or_else(|| points(A).into_iter().min().unwrap());
-        let in_arc = |p: u64| {
-            if first_a >= key_c {
-                p >= key_c && p <= first_a
-            } else {
-                p >= key_c || p <= first_a
-            }
-        };
-        let same = column(A) == column(C);
         let membership = Arc::new(
-            Membership::validate(
-                MembershipVersion(1),
-                (0..)
-                    .filter(|i| {
-                        if *i < 2 || same {
-                            return true;
-                        }
-                        let id = format!("member-{i:06}");
-                        column(&id) != column(A) || !points(&id).into_iter().any(in_arc)
-                    })
-                    .take(100_000)
-                    .map(|i| Member {
-                        node: NodeId(match i {
-                            0 => A.into(),
-                            1 => C.into(),
-                            _ => format!("member-{i:06}"),
-                        }),
-                        shares: std::num::NonZeroU32::new(if i == 1 { 1 } else { u32::MAX })
-                            .unwrap(),
-                        peer_endpoint: "127.0.0.1:8000".into(),
-                        rails: vec![],
-                        site: String::new(),
-                    })
-                    .collect(),
-            )
-            .unwrap(),
+            Membership::validate_with_pools(MembershipVersion(1), members, vec![link], None)
+                .unwrap(),
         );
         assert!(
             membership
@@ -2099,17 +2050,7 @@ mod subscriptions {
             )
             .unwrap(),
         );
-        let outbound = NoOutbound::new(&env, signers[2].clone(), network.clone());
-        let relay = Rc::new(Relay::new(
-            Rc::new(Paths::new(
-                Rc::new(LinkHealth::on(env.ctx.clock.clone())),
-                4,
-            )),
-            destination.clone(),
-            outbound.requester.clone(),
-            admission.clone(),
-            network,
-        ));
+        let relay = network;
         let server = server::PeerServer::for_test(
             Rc::new(crate::http::new_io(
                 Rc::new(Reactor::new(admission.clone(), &env)),
@@ -2124,7 +2065,7 @@ mod subscriptions {
             Rc::new(codec(&admission)),
             signers[2].clone(),
         );
-        let mut request = subscribe(&env, &admission, A, 70, 0, FetchMode::Acquire);
+        let mut request = subscribe(&env, &admission, 70, 0, FetchMode::Acquire);
         let scope = RequestScope::host(
             RequestId([70; 16]),
             Instant::now() + Duration::from_secs(240),
@@ -2205,7 +2146,7 @@ mod subscriptions {
         // Resume the accepted contract with a new signed sequence and the original
         // deadline, then traverse every ineligible interval. Every poll is measured,
         // including rank completion and transition to the next endpoint.
-        let mut request = subscribe(&env, &admission, A, 72, 0, FetchMode::Acquire);
+        let mut request = subscribe(&env, &admission, 72, 0, FetchMode::Acquire);
         let resume_scope = RequestScope::host(scope.request, scope.deadline.0).unwrap();
         request.origin.scope = resume_scope.clone();
         request.origin.request = resume_scope.request;
@@ -2243,10 +2184,6 @@ mod subscriptions {
                 break result.unwrap();
             }
         };
-        assert!(
-            polls > 20_000,
-            "must actually traverse large cold membership"
-        );
         assert_eq!(
             scored_members() - start,
             0,
@@ -2259,9 +2196,9 @@ mod subscriptions {
                 .response(),
             PeerResponse::Unavailable
         ));
-        // Persistent cache avoids another full membership traversal for later updates.
+        // A later update ranks the same membership on demand.
         drop(work);
-        let mut request = subscribe(&env, &admission, A, 73, 0, FetchMode::Acquire);
+        let mut request = subscribe(&env, &admission, 73, 0, FetchMode::Acquire);
         request.origin.scope = resume_scope.clone();
         request.origin.request = resume_scope.request;
         request.route.request = resume_scope.request;
@@ -2302,7 +2239,7 @@ mod subscriptions {
         let admission = Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(
             crate::test_support::cluster::config(false).limits,
         )));
-        let local = subscribe(&env, &admission, A, 1, 0, FetchMode::CopyOnly);
+        let local = subscribe(&env, &admission, 1, 0, FetchMode::CopyOnly);
         let (signed, binding) = sender.sign_request(local).unwrap();
         let admitted = destination.verify_request(signed).unwrap();
         let Operation::Subscribe { subscription, .. } = &admitted.request().operation else {
@@ -2359,7 +2296,6 @@ mod subscriptions {
             let signed = protocol::SignedResponse {
                 authentication: crate::peer::forwarding::ForwardedHead {
                     original: Arc::new(signers[2].sign(head).unwrap()),
-                    hops: vec![],
                 },
                 response,
             };
@@ -2369,7 +2305,7 @@ mod subscriptions {
                 "case {case}"
             );
         }
-        let mut bad = subscribe(&env, &admission, A, 3, 0, FetchMode::CopyOnly);
+        let mut bad = subscribe(&env, &admission, 3, 0, FetchMode::CopyOnly);
         bad.origin.authorization = Some(EncryptedAuthorization {
             key_id: KeyId([1; 16]),
             nonce: Nonce([1; 24]),
@@ -2377,7 +2313,7 @@ mod subscriptions {
         });
         assert!(sender.sign_request(bad).is_err());
         let mut signed = sender
-            .sign_request(subscribe(&env, &admission, A, 4, 0, FetchMode::CopyOnly))
+            .sign_request(subscribe(&env, &admission, 4, 0, FetchMode::CopyOnly))
             .unwrap()
             .0;
         let Operation::Subscribe { subscription, .. } = &mut signed.request.operation else {
@@ -2405,7 +2341,7 @@ mod subscriptions {
                 };
                 subscription.flights = flights;
             };
-            let mut local = subscribe(&env, &admission, A, 1, 0, FetchMode::CopyOnly);
+            let mut local = subscribe(&env, &admission, 1, 0, FetchMode::CopyOnly);
             set(&mut local, requested);
             let head = protocol::request_head(&env.ctx.clock, &local).unwrap();
             assert_eq!(
@@ -2469,7 +2405,6 @@ mod subscriptions {
                 let signed = protocol::SignedResponse {
                     authentication: crate::peer::forwarding::ForwardedHead {
                         original: Arc::new(signers[2].sign(head).unwrap()),
-                        hops: vec![],
                     },
                     response,
                 };
@@ -2561,20 +2496,10 @@ mod subscriptions {
                 .unwrap(),
             )
         };
-        let paths = Rc::new(Paths::new(
-            Rc::new(LinkHealth::on(env.ctx.clock.clone())),
-            4,
-        ));
+        let paths = Rc::new(Paths::new(Rc::new(LinkHealth::on(env.ctx.clock.clone()))));
         let destination = Rc::new(Forwarding::new(signers[2].clone()));
         let local = Rc::new(Local(admission.clone()));
-        let outbound = NoOutbound::new(&env, signers[2].clone(), network(C));
-        let relay = Rc::new(Relay::new(
-            paths.clone(),
-            destination.clone(),
-            outbound.requester.clone(),
-            admission.clone(),
-            network(C),
-        ));
+        let relay = network(C);
         let server = server::PeerServer::for_test(
             io.clone(),
             destination,
@@ -2590,7 +2515,7 @@ mod subscriptions {
             transfers,
             network(A),
         );
-        let request = subscribe(&env, &admission, A, 1, 8, FetchMode::CopyOnly);
+        let request = subscribe(&env, &admission, 1, 8, FetchMode::CopyOnly);
         let scope = request.origin.scope().clone();
         let server_work = async {
             let fd = reactor
@@ -2626,41 +2551,6 @@ mod subscriptions {
         assert_eq!(grant.page.number.0, 8);
         assert_eq!(ciphertext.bytes(), &[3; 19]);
         assert_eq!(grant.remaining_page_budget, 1);
-    }
-    #[test]
-    fn retained_subscription_cannot_complete_after_request_mac_key_retirement() {
-        let env = racer_io::Env::host();
-        let (signers, discovery) = identities(&env);
-        let sender = Forwarding::new(signers[0].clone());
-        let destination = Forwarding::new(signers[2].clone());
-        let admission = Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(
-            crate::test_support::cluster::config(false).limits,
-        )));
-        let (request, _) = sender
-            .sign_request(subscribe(&env, &admission, A, 1, 0, FetchMode::CopyOnly))
-            .unwrap();
-        let admitted = destination.verify_request(request).unwrap();
-        let keys = &discovery[2].0;
-        let mut replacement = crate::test_support::security::mac_test_key(CACHE);
-        for key in &mut replacement {
-            key.key.id.0[4..12].copy_from_slice(&2u64.to_be_bytes());
-            let (reference, state, mut material) = key.clone().into_installation();
-            material[0] ^= 1;
-            *key = racer_wire::control::CacheEncryptionKey::new(reference, state, material);
-        }
-        keys.install(KeyringBundle {
-            schema_version: racer_wire::control::KEYRING_SCHEMA_VERSION,
-            cluster: ClusterId(CLUSTER.into()),
-            generation: BundleGeneration(2),
-            peer_trust_roots: (*keys.peer_trust_roots().unwrap()).clone(),
-            cache_keys: replacement,
-        })
-        .unwrap();
-        assert!(
-            destination
-                .sign_response(admitted.binding(), PeerResponse::Miss)
-                .is_err()
-        );
     }
 }
 mod timing {
@@ -2781,19 +2671,16 @@ mod timing {
     }
 
     #[test]
-    fn page_timing_excludes_metadata_transit_and_native() {
+    fn page_timing_excludes_metadata_and_native() {
         let env = racer_io::Env::host();
         let admission = flow_control::Quotas::new(AdmissionPolicy::new(
             crate::test_support::cluster::config(false).limits,
         ));
         let metrics = Metrics::default();
-        for case in ["metadata", "transit", "native"] {
+        for case in ["metadata", "native"] {
             let mut local = page_request(&env, &admission, 1);
             if case == "metadata" {
                 local = request(&env, &admission, 1);
-            }
-            if case == "transit" {
-                local.route.visited.push(NodeId(B.into()));
             }
             let plan = if case == "native" {
                 TransportPlan::Rdma { rail: RailId(0) }
@@ -2935,7 +2822,7 @@ mod timing {
         let metrics = Metrics::default();
         let requester = Requester::new(
             Rc::new(
-                Paths::new(Rc::new(LinkHealth::on(env.ctx.clock.clone())), 4).with_peer_admission(
+                Paths::new(Rc::new(LinkHealth::on(env.ctx.clock.clone()))).with_peer_admission(
                     crate::peer::AdaptivePeers::new(
                         Default::default(),
                         metrics.clone(),
@@ -3110,8 +2997,6 @@ pub(super) fn request(
         request: scope.request,
         attempt: AttemptId([attempt; 16]),
         destination: NodeId(C.into()),
-        visited: vec![NodeId(A.into())],
-        remaining_links: 4,
         remaining_attempts: 0,
         deadline: scope.deadline,
     };
@@ -3215,10 +3100,9 @@ impl NoOutbound {
     pub fn new(env: &racer_io::Env, signer: Rc<Signatures>, network: Rc<PeerNetwork>) -> Self {
         let socket = SocketFixture::new(env, 2);
         let requester = Rc::new(Requester::new(
-            Rc::new(crate::topology::Paths::new(
-                Rc::new(crate::topology::LinkHealth::on(env.ctx.clock.clone())),
-                4,
-            )),
+            Rc::new(crate::topology::Paths::new(Rc::new(
+                crate::topology::LinkHealth::on(env.ctx.clock.clone()),
+            ))),
             Rc::new(Forwarding::new(signer.clone())),
             socket.transfers(signer),
             network,

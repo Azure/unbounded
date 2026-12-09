@@ -9,7 +9,6 @@ use crate::model::AttemptId;
 use crate::model::MetadataSelector;
 use crate::model::ObjectId;
 use crate::model::PageNumber;
-use crate::peer::Delivered;
 use crate::peer::Requester;
 use crate::peer::forwarding::VerifiedResponse;
 use crate::peer::protocol::FetchMode;
@@ -103,8 +102,6 @@ pub(crate) struct Acquisition {
     out: std::collections::VecDeque<AcqEffect>,
     /// The caller's membership version (diagnostics).
     membership: u64,
-    /// The overflow helper the outstanding probe went to, if not a member.
-    helper: Option<NodeId>,
     /// Whether the outstanding probe acquires.
     acquire: bool,
     /// A dataplane error racer-core cannot represent, for its failure.
@@ -200,7 +197,6 @@ pub struct CandidatePolicy {
     peers: Rc<Requester>,
     credentials: Rc<CredentialCrypto>,
     published: Arc<crate::control::cell::PublicationCell<crate::control::Snapshot>>,
-    ownership_refresh: RefCell<OwnershipRefresh>,
     single_flight: RefCell<SingleFlightPeers>,
     /// Timer for waiting on a destination that is behind. Without one, the walk skips it as before.
     reactor: Option<Rc<crate::runtime::Reactor>>,
@@ -314,16 +310,6 @@ pub(crate) enum ProviderSelection {
     },
 }
 
-/// Most residents with an already cached current ranking that one ownership
-/// refresh turn completes. Each costs a cache lookup, not a member score.
-const OWNERSHIP_PAGES_PER_TURN: usize = 256;
-
-#[derive(Default)]
-struct OwnershipRefresh {
-    cursor: u64,
-    visited: usize,
-    active: Option<crate::model::PageId>,
-}
 #[derive(Clone, Copy)]
 enum RequestMode {
     SharedRoute,
@@ -625,7 +611,6 @@ impl CandidatePolicy {
         {
             Ok(response) => response,
             Err(error @ (Error::Unavailable | Error::Io | Error::Os(_) | Error::Overloaded)) => {
-                budget.note_route_failure();
                 // A provider predating the field drops the exchange without a
                 // signed response; it cannot answer in a way we can tell apart.
                 if requested.is_some() && !matches!(error, Error::Overloaded) {
@@ -718,7 +703,6 @@ impl CandidatePolicy {
             peers,
             credentials,
             published,
-            ownership_refresh: RefCell::default(),
             single_flight: RefCell::default(),
             reactor: None,
             #[cfg(test)]
@@ -928,9 +912,8 @@ impl CandidatePolicy {
             })
         })
     }
-    /// Whether `node` owns `page` under `membership` by a completed cached
-    /// ranking; never ranks (successor hints).
-    pub(crate) fn owns_cached(
+    /// Whether `node` owns `page` under `membership`.
+    pub(crate) fn owns(
         &self,
         membership: &crate::topology::Membership,
         page: &crate::model::PageId,
@@ -941,8 +924,7 @@ impl CandidatePolicy {
     }
 
     /// Retention is a hint from CURRENT publication, not the read's leased route.
-    /// This callback is lookup-only: no cold scoring or cache eviction. Missing
-    /// and obsolete results contribute no bonus, never a storage pin.
+    /// Ownership is computed on demand and contributes no storage pin.
     pub(super) fn owns_current(&self, page: &crate::model::PageId) -> bool {
         self.published
             .current()
@@ -958,95 +940,6 @@ impl CandidatePolicy {
             })
     }
 
-    /// Call once per worker service turn, also when no reads are arriving.
-    /// Walks indexed residents (including recovered idle pages) in order. Pages
-    /// whose current ranking is already cached complete without scoring, up to
-    /// [`OWNERSHIP_PAGES_PER_TURN`] per turn; the first page that needs cold
-    /// ranking spends this turn's single quantum (at most 256 member scores and
-    /// 64 ranking-cache CLOCK visits) and ends the turn. Batching warm pages
-    /// keeps a steady-state pass over a large resident set from waking the
-    /// worker once per page. A completed pass returns Idle; schedule another
-    /// pass on a bounded timer. Publication is reloaded every turn, so obsolete
-    /// partial results cannot classify the new topology. Foreground scoped
-    /// ranking warms the same cache.
-    pub fn refresh_ownership(
-        &self,
-        index: &crate::store::catalog::Index,
-    ) -> Result<crate::topology::Maintenance> {
-        let snapshot = self.published.current()?.ok_or(Error::Unavailable)?;
-        let mut work = self.ownership_refresh.borrow_mut();
-        for _ in 0..OWNERSHIP_PAGES_PER_TURN {
-            if work.active.is_none() {
-                // Continuous appends must not keep a pass chasing the moving tail
-                // forever while earlier residents retain missing topology hints.
-                if work.visited >= index.page_capacity() {
-                    work.cursor = 0;
-                    work.visited = 0;
-                    return Ok(crate::topology::Maintenance::Idle);
-                }
-                let (cursor, mut pages) = index.snapshot_pages(work.cursor, 1);
-                work.cursor = cursor;
-                work.active = pages.pop().map(|(page, _)| page);
-                work.visited += usize::from(work.active.is_some());
-            }
-            let Some(page) = &work.active else {
-                work.cursor = 0;
-                work.visited = 0;
-                return Ok(crate::topology::Maintenance::Idle);
-            };
-            if self
-                .placement
-                .cached(
-                    snapshot.membership.clone(),
-                    &page.version.object,
-                    page.number,
-                )
-                .is_some()
-            {
-                work.active = None;
-                continue;
-            }
-            if self
-                .placement
-                .refresh(
-                    snapshot.membership.clone(),
-                    &page.version.object,
-                    page.number,
-                )
-                .is_some()
-            {
-                work.active = None;
-            }
-            return Ok(crate::topology::Maintenance::Progress);
-        }
-        Ok(crate::topology::Maintenance::Progress)
-    }
-
-    /// Refresh accepted-current ownership before latching a read observation.
-    /// This does not replace the read's leased placement or mint origin authority.
-    pub(crate) fn refresh_ownership_scoped<'a>(
-        &'a self,
-        page: &crate::model::PageId,
-        scope: &'a RequestScope,
-    ) -> Operation<'a, ()> {
-        let membership = self
-            .published
-            .current()
-            .and_then(|s| s.map(|s| s.membership.clone()).ok_or(Error::Unavailable));
-        let object = page.version.object.clone();
-        let number = page.number;
-        Box::pin(async move {
-            self.candidates_scoped(membership?, &object, number, scope)
-                .await?;
-            Ok(())
-        })
-    }
-    pub fn maintain(
-        &self,
-        membership: &std::sync::Arc<crate::topology::Membership>,
-    ) -> crate::topology::Maintenance {
-        self.placement.maintain(membership)
-    }
     pub fn candidates_scoped<'a>(
         &'a self,
         membership: std::sync::Arc<crate::topology::Membership>,
@@ -1171,7 +1064,6 @@ impl CandidatePolicy {
             machine: PageAcquisition::new(config, candidates, self.ctx.now()),
             ids: EffectIds::new(),
             out: Default::default(),
-            helper: None,
             acquire: false,
             error: None,
             remaining: false,
@@ -1272,10 +1164,8 @@ impl CandidatePolicy {
             Io::Send {
                 id, probe, dest, ..
             } => {
-                self.probe(
-                    a, id, probe, dest, context, object, page, operation, scope, budget,
-                )
-                .await
+                self.probe(a, id, probe, dest, context, operation, scope, budget)
+                    .await
             }
             Io::Validate { id, answer } => {
                 let validated = validated_copy(answer, operation, a.acquire, validate).await;
@@ -1481,35 +1371,15 @@ impl CandidatePolicy {
         a: &mut Acquisition,
         id: racer_core::read::effect::EffectId,
         probe: Probe,
-        dest: Option<u32>,
+        dest: u32,
         context: &OriginContext,
-        object: &ObjectId,
-        page: PageNumber,
         operation: &PeerOperation,
         scope: &RequestScope,
         budget: &mut AcquisitionBudget,
     ) -> AcqInput {
         let current = a.candidates();
         let membership = current.membership.clone();
-        // Canonical ranks past the owners address handoff targets or, for a
-        // non-owner, the overflow helper.
-        let destination = match dest {
-            Some(p) => {
-                a.helper = None;
-                membership.members()[p as usize].node.clone()
-            }
-            None => match self.fanout_helper(current, object, page) {
-                Some(node) => {
-                    a.helper = Some(node.clone());
-                    node
-                }
-                // Every candidate helper is excluded: a miss.
-                None => {
-                    a.helper = None;
-                    return AcqInputOf::NoHelper { id };
-                }
-            },
-        };
+        let destination = membership.members()[dest as usize].node.clone();
         let request_membership = match (a.machine.previous(), probe.previous) {
             (Some(previous), true) => previous.clone(),
             _ => membership,
@@ -1585,11 +1455,7 @@ impl CandidatePolicy {
         let Some(current) = a.machine.current() else {
             return;
         };
-        let destination = match (dest, &a.helper) {
-            (Some(p), _) => &current.membership.members()[p as usize].node,
-            (None, Some(node)) => node,
-            (None, None) => return,
-        };
+        let destination = &current.membership.members()[dest as usize].node;
         let health = self.peers.link_health();
         let page = match operation {
             PeerOperation::Page { page, .. } => Some(page),
@@ -1673,7 +1539,6 @@ impl CandidatePolicy {
                         .request(scope)
                         .detail(Detail::Budget {
                             attempts: budget.remaining_attempts(),
-                            links: budget.remaining_links(),
                         }),
                 );
             }
@@ -1859,26 +1724,6 @@ impl CandidatePolicy {
         Ok(None)
     }
 
-    /// The member this non-owner asks to acquire `page` for it when an owner
-    /// sheds the request (`racer_core::read::budget::mesh_helper`): the middle
-    /// node of this node's primary mesh path to an owner, starting at a hashed
-    /// owner rank (`helper_start`) so readers spread over the owners' columns,
-    /// never an owner and never this node.
-    pub(crate) fn fanout_helper(
-        &self,
-        candidates: &Candidates,
-        object: &ObjectId,
-        _page: PageNumber,
-    ) -> Option<NodeId> {
-        let membership = &candidates.membership;
-        racer_core::read::budget::mesh_helper(
-            &candidates.ordered,
-            racer_core::read::budget::helper_start(self.node.0.as_bytes()),
-            |owner| membership.helper(&object.cache, &self.node, owner),
-            |node| node == &self.node || candidates.ordered.contains(node),
-        )
-    }
-
     /// After an origin version miss, old copies on later candidates remain useful.
     /// This path never asks another node to start acquisition.
     pub fn remaining_copy<'a>(
@@ -1951,7 +1796,7 @@ impl CandidatePolicy {
                             None => return Err(error),
                         },
                     };
-                    walk.complete(budget, outcome);
+                    walk.complete(outcome);
                 };
                 check_budget(scope, budget)?;
                 match end {
@@ -2046,69 +1891,23 @@ impl CandidatePolicy {
         trail: Option<(&mut CandidateTrail, u8)>,
         exchanged: &mut Exchanged,
     ) -> Result<VerifiedResponse> {
-        match self
-            .request_delivered(
-                membership,
-                destination,
-                context,
-                operation,
-                mode,
-                scope,
-                budget,
-                remaining_opportunities,
-                request_mode,
-                trail,
-                None,
-                exchanged,
-            )
-            .await?
-        {
-            Delivered::Response(response) => Ok(response),
-            Delivered::Landed(_) => Err(Error::Internal),
-        }
-    }
-
-    /// One CopyOnly page request for a `gpu-read` on GPU `ordinal`: the page
-    /// may land in a GPU landing buffer (see [`Requester::request_landing`]).
-    /// The caller sends it to one provider only.
-    #[allow(clippy::too_many_arguments)] // Same route inputs as a plain request.
-    pub(crate) async fn request_landing(
-        &self,
-        membership: &std::sync::Arc<crate::topology::Membership>,
-        destination: &NodeId,
-        context: &OriginContext,
-        page: &crate::model::PageId,
-        scope: &RequestScope,
-        budget: &mut AcquisitionBudget,
-        ordinal: i32,
-    ) -> Result<Delivered> {
-        let operation = PeerOperation::Page {
-            page: page.clone(),
-            mode: FetchMode::CopyOnly,
-        };
         self.request_delivered(
             membership,
             destination,
             context,
-            &operation,
-            FetchMode::CopyOnly,
+            operation,
+            mode,
             scope,
             budget,
-            2,
-            RequestMode::SharedRoute,
-            None,
-            Some(ordinal),
-            &mut Exchanged::default(),
+            remaining_opportunities,
+            request_mode,
+            trail,
+            exchanged,
         )
         .await
     }
 
-    /// Whether this node can land peer pages on GPU `ordinal`.
-    pub(crate) fn landing_ready(&self, ordinal: i32) -> bool {
-        self.peers.landing_ready(ordinal)
-    }
-
-    /// Request a peer copy, optionally into a GPU landing buffer.
+    /// Request a peer copy.
     #[allow(clippy::too_many_arguments)] // Keep the optional borrowed trace separate from route state.
     async fn request_delivered(
         &self,
@@ -2122,9 +1921,8 @@ impl CandidatePolicy {
         remaining_opportunities: u32,
         request_mode: RequestMode,
         trail: Option<(&mut CandidateTrail, u8)>,
-        landing: Option<i32>,
         exchanged: &mut Exchanged,
-    ) -> Result<Delivered> {
+    ) -> Result<VerifiedResponse> {
         *exchanged = Exchanged::default();
         let mut remote = [b'?'; 36];
         if trail.is_some() && racer_crypto::identity::canonical_uuid(&destination.0) {
@@ -2141,7 +1939,6 @@ impl CandidatePolicy {
             effective: None,
             stop: None,
             attempts: budget.remaining_attempts(),
-            links: budget.remaining_links(),
             overall: if trail.is_some() {
                 crate::telemetry::timestamp(scope.clock(), budget.deadline())
             } else {
@@ -2157,9 +1954,9 @@ impl CandidatePolicy {
             if !matches!(mode, FetchMode::Ping) && self.peers.link_health().silent(destination) {
                 return Err(Error::Unavailable);
             }
-            // racer-core reserves the complete route and remote credits before
-            // sending and derives the share, local cap, and body budget. Lost
-            // responses cannot refund forwarded links; no retry gets fresh credits.
+            // racer-core reserves the remote credits before sending and derives
+            // the share, local cap, and body budget. Lost responses cannot refund
+            // uncertain work; no retry gets fresh credits.
             let now = self.ctx.now();
             let plan = racer_core::read::walk::plan_attempt(
                 budget,
@@ -2178,10 +1975,8 @@ impl CandidatePolicy {
                         WalkMode::CopyOnly
                     },
                     attempt_timeout: self.attempt_timeout,
-                    failure_links: crate::topology::FAILURE_LINKS,
                 },
             )?;
-            let links = plan.links;
             let overall = plan.overall;
             let attempt_end = plan.attempt_end;
             let attempts = plan.remote_attempts;
@@ -2224,26 +2019,19 @@ impl CandidatePolicy {
                     request: scope.request,
                     attempt,
                     destination: destination.clone(),
-                    visited: vec![self.node.clone()],
-                    remaining_links: links,
                     remaining_attempts: attempts,
                     deadline: Deadline(signed_deadline),
                 },
             };
             let registration = scope.cancellation.subscribe()?;
-            let mut exchange: Operation<'_, Delivered> = if let Some(ordinal) = landing {
-                self.peers
-                    .request_landing(request, membership.clone(), ordinal, &attempt_scope)
-            } else {
-                let exchange = if matches!(request_mode, RequestMode::DirectHedge) {
+            let mut exchange: Operation<'_, VerifiedResponse> =
+                if matches!(request_mode, RequestMode::DirectHedge) {
                     self.peers
                         .request_direct(request, membership.clone(), &attempt_scope)
                 } else {
                     self.peers
                         .request(request, membership.clone(), &attempt_scope)
                 };
-                Box::pin(async move { exchange.await.map(Delivered::Response) })
-            };
             let mut stopped = None;
             facts.site = CandidateSite::Exchange;
             exchanged.sent = true;
@@ -2264,8 +2052,7 @@ impl CandidatePolicy {
             .await;
             facts.raw = Some(match &response {
                 Err(error) => CandidateOutcome::Error(*error),
-                Ok(Delivered::Landed(_)) => CandidateOutcome::Success,
-                Ok(Delivered::Response(response)) => match response.response() {
+                Ok(response) => match response.response() {
                     PeerResponse::Miss => CandidateOutcome::Miss,
                     response => match super::response_error(response) {
                         Some(error) => CandidateOutcome::ResponseError(error),
@@ -2280,11 +2067,9 @@ impl CandidatePolicy {
                         .attempt(attempt)
                         .detail(Detail::Budget {
                             attempts: budget.remaining_attempts(),
-                            links: budget.remaining_links(),
                         }),
                 ),
-                Ok(Delivered::Landed(_)) => {}
-                Ok(Delivered::Response(response)) => {
+                Ok(response) => {
                     let error = match response.response() {
                         PeerResponse::Miss => None,
                         response => match super::response_error(response) {
@@ -2305,23 +2090,17 @@ impl CandidatePolicy {
                                 .attempt(attempt)
                                 .detail(Detail::Budget {
                                     attempts: budget.remaining_attempts(),
-                                    links: budget.remaining_links(),
                                 }),
                         );
                     }
                 }
             }
             // A verified `StaleMembership` comes from a node that could not resolve this request's
-            // membership, so the remote credits it carried were never used: return them, and the
-            // links past the hops that carried it to that node.
-            if let Ok(Delivered::Response(response)) = &response
+            // membership, so the remote credits it carried were never used: return them.
+            if let Ok(response) = &response
                 && matches!(response.response(), PeerResponse::StaleMembership)
             {
                 budget.refund_remote(attempts)?;
-                budget.refund_links(racer_core::read::budget::stale_unused_links(
-                    links,
-                    response.forwarders().len() + 1,
-                ))?;
             }
             check_budget(scope, budget)?;
             let stop = stopped.or_else(|| attempt_scope.check().err());
@@ -2347,7 +2126,6 @@ impl CandidatePolicy {
         .await;
         facts.effective = result.as_ref().err().copied();
         facts.attempts = budget.remaining_attempts();
-        facts.links = budget.remaining_links();
         if let Some((trail, _)) = trail {
             trail.site = facts.site;
             trail.recent.push(facts);
@@ -2527,7 +2305,6 @@ impl CandidatePolicy {
     /// Ping `peer` about `page` (mode `ping`, answered `Miss` at once), and
     /// classify the result (`racer_core::liveness::ping_verdict`).
     async fn ping(&self, peer: &NodeId, page: &crate::model::PageId) -> Option<bool> {
-        use racer_core::read::hints::NOTICE_LINKS;
         let ctx = self.ctx.clone();
         let deadline = ctx.now() + self.attempt_timeout;
         let mut id = [0; 16];
@@ -2544,9 +2321,8 @@ impl CandidatePolicy {
             page: page.clone(),
             mode: FetchMode::Ping,
         };
-        // A fresh grant: one local exchange, no remote attempts, and
-        // `NOTICE_LINKS` route links.
-        let mut budget = AcquisitionBudget::new(deadline, 1, NOTICE_LINKS);
+        // A fresh grant: one local exchange and no remote attempts.
+        let mut budget = AcquisitionBudget::new(deadline, 1);
         let mut exchanged = Exchanged::default();
         let response = self
             .request_traced(
@@ -2579,7 +2355,7 @@ impl CandidatePolicy {
         &self,
         due: &racer_core::read::hints::Due<(crate::model::PageId, u8), NodeId>,
     ) -> Result<OfferEnd> {
-        use racer_core::read::hints::{NOTICE_LINKS, notice_target};
+        use racer_core::read::hints::notice_target;
         let (page, index) = (&due.key.0, due.key.1);
         let ctx = self.ctx.clone();
         let deadline = ctx.now() + self.attempt_timeout;
@@ -2614,9 +2390,8 @@ impl CandidatePolicy {
             page: page.clone(),
             mode: FetchMode::Offer,
         };
-        // A fresh grant: one local exchange, no remote attempts, and
-        // `NOTICE_LINKS` route links.
-        let mut budget = AcquisitionBudget::new(deadline, 1, NOTICE_LINKS);
+        // A fresh grant: one local exchange and no remote attempts.
+        let mut budget = AcquisitionBudget::new(deadline, 1);
         let response = self
             .request_mode(
                 &membership,
@@ -2679,7 +2454,6 @@ impl CandidatePolicy {
                 .request(scope)
                 .detail(Detail::Budget {
                     attempts: budget.remaining_attempts(),
-                    links: budget.remaining_links(),
                 }),
             operation: kind,
             page: operation_identity(operation).1.0,
@@ -2722,7 +2496,6 @@ fn candidate_final_validation_tail_preserves_identity_and_omissions() {
         effective: None,
         stop: None,
         attempts: 3,
-        links: 4,
         overall: 100,
         share: 50,
         cap: 75,
@@ -2743,7 +2516,7 @@ fn candidate_final_validation_tail_preserves_identity_and_omissions() {
         Some(CandidateOutcome::Error(Error::Unauthorized))
     ));
     assert_eq!(rejected.effective, Some(Error::Unauthorized));
-    assert_eq!((rejected.attempts, rejected.links), (3, 4));
+    assert_eq!(rejected.attempts, 3);
     for _ in 0..3 {
         trail.recent.push(facts);
     }
@@ -3142,9 +2915,9 @@ pub(super) mod tests {
     use crate::model::StrongEtag;
     use racer_wire::control::CacheId;
     #[test]
-    fn candidate_failure_routes_spend_initial_allowance_with_four_then_eight_link_ceiling() {
+    fn candidate_failure_routes_spend_initial_allowance() {
         let env = racer_io::Env::host();
-        struct Routes(RefCell<Vec<(u8, u32)>>);
+        struct Routes(RefCell<Vec<u32>>);
         impl Routes {
             fn direct_hedge_available(
                 &self,
@@ -3167,10 +2940,7 @@ pub(super) mod tests {
                 _: std::sync::Arc<crate::topology::Membership>,
                 _: &'a RequestScope,
             ) -> Operation<'a, VerifiedResponse> {
-                self.0.borrow_mut().push((
-                    request.route.remaining_links,
-                    request.route.remaining_attempts,
-                ));
+                self.0.borrow_mut().push(request.route.remaining_attempts);
                 Box::pin(async { Err(Error::Unavailable) })
             }
         }
@@ -3193,7 +2963,7 @@ pub(super) mod tests {
             racer_io::WorkerCtx::host(),
             std::rc::Rc::new(crate::drivers::DriverQueue::new(1024)),
         );
-        let mut budget = AcquisitionBudget::new(scope.deadline.0, 16, 24);
+        let mut budget = AcquisitionBudget::new(scope.deadline.0, 16);
         let result = futures::executor::block_on(policy.resolve_with_budget(
             policy.candidates(membership, &context.object, PageNumber(0)),
             &context,
@@ -3207,17 +2977,11 @@ pub(super) mod tests {
         ));
         assert!(matches!(result, Err(Error::Unavailable)));
         let routes = peers.0.borrow();
+        assert_eq!(routes.len(), 3);
         assert_eq!(
-            routes.iter().map(|(links, _)| *links).collect::<Vec<_>>(),
-            vec![4, 8, 8]
-        );
-        assert_eq!(
-            routes.iter().map(|(_, credits)| *credits).sum::<u32>()
-                + routes.len() as u32
-                + budget.remaining_attempts(),
+            routes.iter().sum::<u32>() + routes.len() as u32 + budget.remaining_attempts(),
             16
         );
-        assert_eq!(budget.remaining_links(), 4);
     }
     fn object() -> ObjectId {
         ObjectId {
@@ -3361,15 +3125,10 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn policy_visit_order_is_deterministic_and_neighbor_first_on_large_membership() {
+    fn policy_visit_order_is_deterministic_on_a_full_mesh() {
         let env = racer_io::Env::host();
-        // A 64 member full mesh limit, so 100 members make several columns.
-        let _mesh = ::topology::test_util::FullMeshMax::set(64);
         let membership = spread_membership(100);
         let placement = Placement::new(64);
-        let mut neighbor_first = 0;
-        let mut relayed_first_primary = 0;
-        let mut relayed_first_spread = 0;
         for requester in membership.members().iter().take(20) {
             let spread = spread_policy(&env, requester.node.clone(), ReplicaSelection::Spread);
             let primary = spread_policy(&env, requester.node.clone(), ReplicaSelection::Primary);
@@ -3391,26 +3150,15 @@ pub(super) mod tests {
                         .collect::<Vec<_>>(),
                     vec![0, 1, 2]
                 );
-                let near: Vec<bool> = order
-                    .ranks()
-                    .map(|rank| membership.is_neighbor(&requester.node, &candidates.ordered[rank]))
-                    .collect();
-                // Neighbors strictly precede non-neighbors.
-                assert!(near.windows(2).all(|w| w[0] || !w[1]), "{near:?}");
+                // Every owner is a neighbor in a full mesh.
+                assert!(order.ranks().all(|rank| {
+                    membership.is_neighbor(&requester.node, &candidates.ordered[rank])
+                }));
                 let mut ranks: Vec<_> = order.ranks().collect();
                 ranks.sort_unstable();
                 assert_eq!(ranks, vec![0, 1, 2]);
-                neighbor_first += usize::from(near[0]);
-                relayed_first_spread += usize::from(!near[0]);
-                relayed_first_primary +=
-                    usize::from(!membership.is_neighbor(&requester.node, &candidates.ordered[0]));
             }
         }
-        assert!(neighbor_first > 0);
-        assert!(
-            relayed_first_spread < relayed_first_primary,
-            "spread {relayed_first_spread} must relay less than primary {relayed_first_primary}"
-        );
     }
 
     /// A reader whose first choice arrived in the membership chain after a later owner visits that
@@ -3573,7 +3321,7 @@ pub(super) mod tests {
                     authorization: None,
                 };
                 let scope = scope();
-                let mut budget = AcquisitionBudget::new(scope.deadline.0, 32, 96);
+                let mut budget = AcquisitionBudget::new(scope.deadline.0, 32);
                 let operation = PeerOperation::Page {
                     page: crate::model::PageId {
                         version: crate::model::ObjectVersion {
@@ -3614,215 +3362,12 @@ pub(super) mod tests {
                     // Rank 2 visited first: it must be able to ask rank 0 to
                     // acquire, probe rank 1, and then reach origin itself, over
                     // failure routes (`owner_funding` less the exchange).
-                    let (_, _, attempts, links) = &calls[0];
+                    let (_, _, attempts) = &calls[0];
                     assert_eq!(*attempts, racer_core::read::walk::owner_funding(2) - 1);
-                    assert_eq!(*links, 8);
                 } else {
                     // Primary first: shared route, shared credits.
-                    assert_eq!(calls[0].3, 4);
+                    assert!(!calls.is_empty());
                 }
-            }
-        });
-    }
-
-    /// Signs every reply as its destination, answering `Overloaded` (owners
-    /// shedding a hot page) or `Miss` (the helper); records each request.
-    struct ShedPeer {
-        nodes: Vec<NodeId>,
-        signing: Vec<crate::peer::forwarding::Forwarding>,
-        local: usize,
-        owners: Vec<NodeId>,
-        /// Owners fail at the transport (no signed reply) instead.
-        transport: bool,
-        #[allow(clippy::type_complexity)]
-        calls: RefCell<Vec<(NodeId, bool, u32, u8)>>,
-    }
-    impl ShedPeer {
-        fn direct_hedge_available(
-            &self,
-            _: &std::sync::Arc<crate::topology::Membership>,
-            _: &NodeId,
-        ) -> bool {
-            false
-        }
-        fn request_direct<'a>(
-            &'a self,
-            _: PeerRequest,
-            _: std::sync::Arc<crate::topology::Membership>,
-            _: &'a RequestScope,
-        ) -> Operation<'a, VerifiedResponse> {
-            panic!("shed fixture does not admit direct hedges")
-        }
-        fn request<'a>(
-            &'a self,
-            request: PeerRequest,
-            _: std::sync::Arc<crate::topology::Membership>,
-            _: &'a RequestScope,
-        ) -> Operation<'a, VerifiedResponse> {
-            Box::pin(async move {
-                let destination = request.route.destination.clone();
-                let copy = matches!(
-                    request.operation,
-                    PeerOperation::Page {
-                        mode: FetchMode::CopyOnly,
-                        ..
-                    }
-                );
-                self.calls.borrow_mut().push((
-                    destination.clone(),
-                    copy,
-                    request.route.remaining_attempts,
-                    request.route.remaining_links,
-                ));
-                let owner = self.owners.contains(&destination);
-                if owner && self.transport {
-                    return Err(Error::Overloaded);
-                }
-                let remote = self.nodes.iter().position(|n| n == &destination).unwrap();
-                let (signed, binding) = self.signing[self.local].sign_request(request)?;
-                let admitted = self.signing[remote].verify_request(signed)?;
-                let response = if owner {
-                    PeerResponse::Overloaded
-                } else {
-                    PeerResponse::Miss
-                };
-                let response = self.signing[remote].sign_response(admitted.binding(), response)?;
-                self.signing[self.local].verify_response(response, &binding)
-            })
-        }
-    }
-
-    /// A non-owner whose owner itself sheds it (a signed `Overloaded` from the destination) asks
-    /// its mesh helper (the delegate in the owner's column) once, with an Acquire funded from what is left (too little for
-    /// the helper to ask another helper), then the remaining owners. A transport `Overloaded` (no
-    /// signed answer, as from a congested route or a holder that shed the request before
-    /// verifying it, `racer_core::route::unverified_failure`) does the same: the helper is the
-    /// way around a busy hop as well as a busy owner.
-    #[test]
-    fn shed_reader_asks_the_page_helper_once_then_the_other_owners() {
-        use crate::test_support::security::{network, node};
-        let env = racer_io::Env::host();
-        // A 64 member full mesh limit, so 100 members make several columns.
-        let _mesh = ::topology::test_util::FullMeshMax::set(64);
-        futures::executor::block_on(async {
-            // More than 64 members: several mesh columns, so readers outside
-            // the owners' columns have a helper.
-            let count = 100;
-            let nodes: Vec<NodeId> = (0..count).map(node).collect();
-            let membership = std::sync::Arc::new(
-                crate::topology::Membership::validate(
-                    racer_wire::control::MembershipVersion(1),
-                    nodes
-                        .iter()
-                        .enumerate()
-                        .map(|(i, n)| crate::topology::Member {
-                            node: n.clone(),
-                            shares: std::num::NonZeroU32::new(4).unwrap(),
-                            peer_endpoint: format!("127.0.0.1:{}", 8000 + i),
-                            rails: vec![],
-                            site: String::new(),
-                        })
-                        .collect(),
-                )
-                .unwrap(),
-            );
-            let placement = Placement::new(8);
-            let local = 0;
-            let probe = spread_policy(&env, nodes[local].clone(), ReplicaSelection::Primary);
-            let (page, candidates, helper) = (0..256)
-                .map(PageNumber)
-                .find_map(|page| {
-                    let candidates = placement.rank(membership.clone(), &object(), page);
-                    if candidates.ordered.contains(&nodes[local]) {
-                        return None;
-                    }
-                    let helper = probe.fanout_helper(&candidates, &object(), page)?;
-                    Some((page, candidates, helper))
-                })
-                .expect("some page has a helper");
-            assert!(!candidates.ordered.contains(&helper) && helper != nodes[local]);
-            for transport in [false, true] {
-                let peers = Rc::new(ShedPeer {
-                    nodes: nodes.clone(),
-                    signing: network(&env, count)
-                        .into_iter()
-                        .map(crate::peer::forwarding::Forwarding::new)
-                        .collect(),
-                    local,
-                    owners: candidates.ordered.clone(),
-                    transport,
-                    calls: RefCell::default(),
-                });
-                let policy = CandidatePolicy::new(
-                    nodes[local].clone(),
-                    Rc::new(Placement::new(8)),
-                    Requester::scripted(
-                        env.ctx.clock.clone(),
-                        peers.clone(),
-                        ShedPeer::direct_hedge_available,
-                        ShedPeer::request,
-                        ShedPeer::request_direct,
-                    ),
-                    probe.credentials.clone(),
-                    probe.published.clone(),
-                    racer_io::WorkerCtx::host(),
-                    std::rc::Rc::new(crate::drivers::DriverQueue::new(1024)),
-                );
-                let context = OriginContext {
-                    object: object(),
-                    metadata: None,
-                    authorization: None,
-                };
-                let scope = scope();
-                let mut budget = AcquisitionBudget::new(
-                    scope.deadline.0,
-                    racer_core::read::PAGE_ATTEMPTS,
-                    racer_core::read::PAGE_LINKS,
-                );
-                let operation = PeerOperation::Page {
-                    page: crate::model::PageId {
-                        version: crate::model::ObjectVersion {
-                            object: object(),
-                            etag: crate::model::StrongEtag::test_value("v1"),
-                        },
-                        number: page,
-                    },
-                    mode: FetchMode::Acquire,
-                };
-                let result = policy
-                    .resolve_with_budget(
-                        candidates.clone(),
-                        &context,
-                        operation,
-                        &scope,
-                        &mut budget,
-                    )
-                    .await;
-                assert!(
-                    matches!(result, Err(Error::Unavailable)),
-                    "{:?}",
-                    result.err()
-                );
-                let calls = peers.calls.borrow();
-                let visited: Vec<_> = calls.iter().map(|(to, ..)| to.clone()).collect();
-                assert_eq!(
-                    visited[..2],
-                    [candidates.ordered[0].clone(), helper.clone()]
-                );
-                assert_eq!(visited.iter().filter(|n| **n == helper).count(), 1);
-                assert!(visited[2..].iter().all(|n| candidates.ordered.contains(n)));
-                // The helper probe is an Acquire carrying fewer credits than a
-                // walk needs to ask a helper itself.
-                let (_, copy, attempts, links) = &calls[1];
-                assert!(!copy);
-                assert!(*attempts >= 1);
-                assert!(*attempts < racer_core::read::budget::HELPER_MIN_ATTEMPTS);
-                // It carries its whole funded envelope, not a normal four-link route, so the helper
-                // can still reach rank 0 through a relay.
-                assert!(
-                    *links > racer_core::read::budget::NORMAL_ROUTE_LINKS,
-                    "{links}"
-                );
             }
         });
     }
@@ -3831,7 +3376,7 @@ pub(super) mod tests {
     #[derive(Default)]
     struct FundedPeer {
         #[allow(clippy::type_complexity)]
-        calls: RefCell<Vec<(NodeId, bool, u32, u8)>>,
+        calls: RefCell<Vec<(NodeId, bool, u32)>>,
     }
     impl FundedPeer {
         fn direct_hedge_available(
@@ -3867,7 +3412,6 @@ pub(super) mod tests {
                     request.route.destination,
                     copy,
                     request.route.remaining_attempts,
-                    request.route.remaining_links,
                 ));
                 Err(Error::Unavailable)
             })
@@ -3906,7 +3450,7 @@ pub(super) mod tests {
             std::rc::Rc::new(crate::drivers::DriverQueue::new(1024)),
         );
         let candidates = policy.candidates(membership, &context.object, PageNumber(0));
-        let mut budget = AcquisitionBudget::new(scope.deadline.0, attempts, 8);
+        let mut budget = AcquisitionBudget::new(scope.deadline.0, attempts);
         let result = futures::executor::block_on(policy.resolve_with_budget(
             candidates,
             &context,
@@ -3928,7 +3472,6 @@ pub(super) mod tests {
             vec![(ordered[0].clone(), true), (ordered[1].clone(), true)]
         );
         assert_eq!(budget.remaining_attempts(), attempts - 2);
-        assert_eq!(budget.remaining_links(), 0);
         assert_eq!(
             authority.validate(&context.object, PageNumber(1)),
             Err(Error::Unauthorized)
@@ -3962,7 +3505,7 @@ pub(super) mod tests {
             racer_io::WorkerCtx::host(),
             std::rc::Rc::new(crate::drivers::DriverQueue::new(1024)),
         );
-        let mut budget = AcquisitionBudget::new(scope.deadline.0, 4, 8);
+        let mut budget = AcquisitionBudget::new(scope.deadline.0, 4);
         let result = futures::executor::block_on(policy.resolve_with_budget(
             policy.candidates(membership.clone(), &context.object, PageNumber(0)),
             &context,
@@ -4006,7 +3549,7 @@ pub(super) mod tests {
             racer_io::WorkerCtx::host(),
             std::rc::Rc::new(crate::drivers::DriverQueue::new(1024)),
         );
-        let mut budget = AcquisitionBudget::new(scope.deadline.0, 16, 24);
+        let mut budget = AcquisitionBudget::new(scope.deadline.0, 16);
         let result = futures::executor::block_on(policy.resolve_with_budget(
             policy.candidates(membership, &context.object, PageNumber(0)),
             &context,
@@ -4060,7 +3603,7 @@ pub(super) mod tests {
                 racer_io::WorkerCtx::host(),
                 std::rc::Rc::new(crate::drivers::DriverQueue::new(1024)),
             );
-            let mut budget = AcquisitionBudget::new(scope.deadline.0, 16, 24);
+            let mut budget = AcquisitionBudget::new(scope.deadline.0, 16);
             let result = futures::executor::block_on(policy.resolve_with_budget(
                 policy.candidates(membership, &context.object, PageNumber(0)),
                 &context,
@@ -4102,7 +3645,7 @@ pub(super) mod tests {
             racer_io::WorkerCtx::host(),
             std::rc::Rc::new(crate::drivers::DriverQueue::new(1024)),
         );
-        let mut budget = AcquisitionBudget::new(scope.deadline.0, 16, 24);
+        let mut budget = AcquisitionBudget::new(scope.deadline.0, 16);
         let result = futures::executor::block_on(policy.resolve_with_budget(
             policy.candidates(membership, &context.object, PageNumber(0)),
             &context,
@@ -4151,8 +3694,8 @@ pub(super) mod tests {
             selector: MetadataSelector::Fresh,
             mode: FetchMode::CopyOnly,
         };
-        let exchange = |links| {
-            let mut budget = AcquisitionBudget::new(scope.deadline.0, 4, links);
+        let exchange = || {
+            let mut budget = AcquisitionBudget::new(scope.deadline.0, 4);
             let mut exchanged = Exchanged::default();
             let result = futures::executor::block_on(policy.request_traced(
                 &membership,
@@ -4169,10 +3712,7 @@ pub(super) mod tests {
             ));
             (result.err(), exchanged.sent)
         };
-        // No links: planning fails locally, nothing is sent.
-        assert_eq!(exchange(0), (Some(Error::HopBudgetExhausted), false));
-        assert!(peer.calls.borrow().is_empty());
-        assert_eq!(exchange(8), (Some(Error::Unavailable), true));
+        assert_eq!(exchange(), (Some(Error::Unavailable), true));
         assert_eq!(peer.calls.borrow().len(), 1);
     }
 
@@ -4362,209 +3902,6 @@ pub(super) mod tests {
         .unwrap()
     }
     #[test]
-    fn ownership_refresh_recovers_idle_pages_and_rejects_obsolete_results() {
-        use crate::model::{PageId, VersionMetadata, WorkerId};
-        use crate::store::catalog::{Index, IndexSnapshot, IndexedPage, RecordLocation};
-        use crate::topology::tests::fixtures;
-        let env = racer_io::Env::host();
-        let members = fixtures::membership(1000);
-        let page = PageId {
-            version: ObjectVersion {
-                object: object(),
-                etag: StrongEtag::test_value("recovered"),
-            },
-            number: PageNumber(0),
-        };
-        let owner = Placement::new(0)
-            .rank(members.clone(), &page.version.object, page.number)
-            .ordered[0]
-            .clone();
-        let peers = Rc::new(RecordedPeer {
-            calls: RefCell::new(vec![]),
-            error: Error::Unavailable,
-        });
-        let mut policy = policy(&env, owner.clone(), peers.clone());
-        let index = Index::new(
-            WorkerId(0),
-            8,
-            crate::test_support::availability(&env),
-            racer_io::Clock::host(),
-        );
-        index.set_page_capacity(1).unwrap();
-        index
-            .restore(IndexSnapshot {
-                entries: vec![(
-                    page.clone(),
-                    IndexedPage {
-                        page_size: racer_wire::object::PageSize::DEFAULT,
-                        location: RecordLocation {
-                            segment: page_alloc::SegmentId(0),
-                            generation: page_alloc::Generation(1),
-                            extent: page_alloc::Extent::new(0, 512).unwrap(),
-                        },
-                        metadata: VersionMetadata {
-                            content_type: None,
-                            version: page.version.clone(),
-                            length: 1,
-                        },
-                        key_id: crate::model::key_id_from_generation(1, 1).unwrap(),
-                    },
-                )],
-                metadata: vec![],
-            })
-            .unwrap();
-        assert_eq!(index.snapshot_pages(0, 1).1.len(), 1);
-        assert!(!policy.owns_current(&page));
-        assert_eq!(policy.refresh_ownership(&index), Err(Error::Unavailable));
-        policy.published = crate::test_support::published_membership(members.clone());
-        for _ in 0..3 {
-            assert_eq!(
-                policy.refresh_ownership(&index),
-                Ok(crate::topology::Maintenance::Progress)
-            );
-            assert!(!policy.owns_current(&page));
-        }
-        policy.refresh_ownership(&index).unwrap();
-        assert!(policy.owns_current(&page));
-        assert_eq!(
-            policy.refresh_ownership(&index),
-            Ok(crate::topology::Maintenance::Idle)
-        );
-        let next = Arc::new(
-            crate::topology::Membership::validate(
-                racer_wire::control::MembershipVersion(2),
-                members
-                    .members()
-                    .iter()
-                    .filter(|m| m.node != owner)
-                    .cloned()
-                    .collect(),
-            )
-            .unwrap(),
-        );
-        policy.published = crate::test_support::published_membership(next);
-        assert!(!policy.owns_current(&page));
-        for _ in 0..4 {
-            policy.refresh_ownership(&index).unwrap();
-        }
-        assert!(!policy.owns_current(&page));
-        // Completing a leased obsolete foreground rank never restores ownership.
-        futures::executor::block_on(policy.candidates_scoped(
-            members,
-            &page.version.object,
-            page.number,
-            &scope(),
-        ))
-        .unwrap();
-        assert!(!policy.owns_current(&page));
-        assert!(peers.calls.borrow().is_empty());
-    }
-
-    #[test]
-    fn ownership_refresh_batches_cached_pages_and_ranks_one_cold_page_per_turn() {
-        use crate::model::{PageId, VersionMetadata, WorkerId};
-        use crate::store::catalog::{Index, IndexSnapshot, IndexedPage, RecordLocation};
-        const PAGES: usize = OWNERSHIP_PAGES_PER_TURN + 44;
-        let env = racer_io::Env::host();
-        let members = membership();
-        let peers = Rc::new(RecordedPeer {
-            calls: RefCell::new(vec![]),
-            error: Error::Unavailable,
-        });
-        let mut policy = policy(&env, members.members()[0].node.clone(), peers);
-        policy.placement = Rc::new(Placement::new(4 * PAGES));
-        policy.published = crate::test_support::published_membership(members);
-        let version = ObjectVersion {
-            object: object(),
-            etag: StrongEtag::test_value("batched"),
-        };
-        let index = Index::new(
-            WorkerId(0),
-            8,
-            crate::test_support::availability(&env),
-            racer_io::Clock::host(),
-        );
-        index.set_page_capacity(PAGES).unwrap();
-        let entries = (0..PAGES)
-            .map(|number| {
-                (
-                    PageId {
-                        version: version.clone(),
-                        number: PageNumber(number as u64),
-                    },
-                    IndexedPage {
-                        page_size: racer_wire::object::PageSize::DEFAULT,
-                        location: RecordLocation {
-                            segment: page_alloc::SegmentId(0),
-                            generation: page_alloc::Generation(1),
-                            extent: page_alloc::Extent::new(number as u64 * 512, 512).unwrap(),
-                        },
-                        metadata: VersionMetadata {
-                            content_type: None,
-                            version: version.clone(),
-                            length: 1 << 40,
-                        },
-                        key_id: crate::model::key_id_from_generation(1, 1).unwrap(),
-                    },
-                )
-            })
-            .collect();
-        index
-            .restore(IndexSnapshot {
-                entries,
-                metadata: vec![],
-            })
-            .unwrap();
-        assert_eq!(index.snapshot_pages(0, PAGES).1.len(), PAGES);
-        let pass = || {
-            (1..=4 * PAGES)
-                .find(|_| {
-                    policy.refresh_ownership(&index) == Ok(crate::topology::Maintenance::Idle)
-                })
-                .expect("ownership pass completes")
-        };
-        // Cold ranking spends at most one quantum per turn.
-        assert!(pass() > PAGES);
-        // A settled pass completes warm pages in batches, not one turn per page.
-        assert_eq!(pass(), PAGES.div_ceil(OWNERSHIP_PAGES_PER_TURN));
-    }
-
-    #[test]
-    fn ownership_scoped_refresh_warms_current_only_and_honors_cancellation() {
-        let env = racer_io::Env::host();
-        let members = membership();
-        let page = crate::model::PageId {
-            version: ObjectVersion {
-                object: object(),
-                etag: StrongEtag::test_value("v1"),
-            },
-            number: PageNumber(0),
-        };
-        let owner = Placement::new(0)
-            .rank(members.clone(), &object(), page.number)
-            .ordered[0]
-            .clone();
-        let peers = Rc::new(RecordedPeer {
-            calls: RefCell::new(vec![]),
-            error: Error::Unavailable,
-        });
-        let mut policy = policy(&env, owner, peers);
-        policy.published = crate::test_support::published_membership(members);
-        let canceled = scope();
-        canceled.cancel().unwrap();
-        assert_eq!(
-            futures::executor::block_on(policy.refresh_ownership_scoped(&page, &canceled)),
-            Err(Error::Canceled)
-        );
-        assert!(!policy.owns_current(&page));
-        futures::executor::block_on(policy.refresh_ownership_scoped(&page, &scope())).unwrap();
-        assert!(policy.owns_current(&page));
-        let mut version = page.clone();
-        version.version.etag = StrongEtag::test_value("v2");
-        assert!(policy.owns_current(&version));
-    }
-
-    #[test]
     fn ownership_weak_callback_releases_network_reclamation_graph_and_is_neutral_after_drop() {
         use crate::memory::{BufferPool, MemoryCache};
         use crate::peer::forwarding::Forwarding;
@@ -4663,10 +4000,9 @@ pub(super) mod tests {
                 }),
             );
             let requester = Rc::new(Requester::new(
-                Rc::new(crate::topology::Paths::new(
-                    Rc::new(crate::topology::LinkHealth::on(env.ctx.clock.clone())),
-                    1,
-                )),
+                Rc::new(crate::topology::Paths::new(Rc::new(
+                    crate::topology::LinkHealth::on(env.ctx.clock.clone()),
+                ))),
                 Rc::new(Forwarding::new(signatures)),
                 transfers,
                 Rc::new(
@@ -4703,8 +4039,6 @@ pub(super) mod tests {
                 },
                 number: PageNumber(0),
             };
-            assert!(!callback(&page));
-            futures::executor::block_on(policy.refresh_ownership_scoped(&page, &scope())).unwrap();
             assert!(callback(&page));
             let snapshot = policy.published.current().unwrap().unwrap();
             let snapshot_refs = Arc::strong_count(&snapshot);
@@ -4759,7 +4093,7 @@ pub(super) mod tests {
                 authorization: None,
             };
             let scope = scope();
-            let mut budget = AcquisitionBudget::new(scope.deadline.0, 16, 24);
+            let mut budget = AcquisitionBudget::new(scope.deadline.0, 16);
             let operation = PeerOperation::Metadata {
                 object: object(),
                 selector: MetadataSelector::Fresh,
@@ -4791,7 +4125,7 @@ pub(super) mod tests {
                 authorization: None,
             };
             let scope = scope();
-            let mut budget = AcquisitionBudget::new(scope.deadline.0, 3, 8);
+            let mut budget = AcquisitionBudget::new(scope.deadline.0, 3);
             let operation = PeerOperation::Metadata {
                 object: object(),
                 selector: MetadataSelector::Fresh,

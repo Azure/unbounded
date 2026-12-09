@@ -167,13 +167,8 @@ fn harness() -> Harness {
         outbound_connections: n,
         range_window_pages: n,
         header_bytes: NonZeroUsize::new(32768).unwrap(),
-        placement_cache_bytes: n,
-        path_cache_bytes: n,
-        active_path_searches: n,
-        cached_paths: n,
         retained_snapshots: n,
         metadata_entries: n,
-        relay_transfers: n,
     };
     let admission = Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(limits)));
     let fake = Rc::new(Fake::default());

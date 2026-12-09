@@ -173,7 +173,6 @@ impl Harness {
         let signed = signatures.sign(head).unwrap();
         let envelope = crate::peer::forwarding::ForwardedHead {
             original: Arc::new(signed),
-            hops: vec![],
         };
         let wire = encode_envelope(&envelope, false, 0).unwrap();
         let bytes = Codec::new(32768).encode_head(&wire).unwrap();
@@ -216,7 +215,6 @@ impl Harness {
             let wire = encode_envelope(
                 &crate::peer::forwarding::ForwardedHead {
                     original: Arc::new(signed),
-                    hops: vec![],
                 },
                 false,
                 0,

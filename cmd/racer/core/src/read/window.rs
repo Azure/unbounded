@@ -131,19 +131,11 @@ pub enum Effect {
 pub struct AcquisitionBudgetSpec {
     pub deadline: Instant,
     pub attempts: u32,
-    pub links: u8,
-    /// A route failure was observed (an inherited budget past the normal route links), so each
-    /// attempt may reserve the failure route ceiling.
-    pub route_failed: bool,
 }
 
 impl AcquisitionBudgetSpec {
     pub fn build(self) -> AcquisitionBudget {
-        let mut budget = AcquisitionBudget::new(self.deadline, self.attempts, self.links);
-        if self.route_failed {
-            budget.note_route_failure();
-        }
-        budget
+        AcquisitionBudget::new(self.deadline, self.attempts)
     }
 }
 
@@ -154,8 +146,6 @@ impl From<&AcquisitionBudget> for AcquisitionBudgetSpec {
         Self {
             deadline: budget.deadline(),
             attempts: budget.remaining_attempts(),
-            links: budget.remaining_links(),
-            route_failed: budget.route_failed(),
         }
     }
 }

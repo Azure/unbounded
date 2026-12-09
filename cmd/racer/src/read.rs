@@ -35,7 +35,6 @@ pub mod candidates;
 pub mod dispatch;
 pub mod fill;
 pub mod flight;
-pub(crate) mod gpu_copies;
 pub mod metadata;
 pub mod range_stream;
 pub mod sealed;
@@ -85,10 +84,10 @@ pub struct Coordinator {
 /// Metadata allowance. Normal pinned client ranges admit bounded page
 /// acquisitions separately; this is not a ceiling on successful pages delivered.
 pub(crate) fn default_budget(scope: &RequestScope) -> AcquisitionBudget {
-    AcquisitionBudget::new(scope.deadline.0, 32, 96)
+    AcquisitionBudget::new(scope.deadline.0, 32)
 }
 
-/// Inherit the peer's remaining route allowance without extending its deadline.
+/// Inherit the peer's remaining attempts without extending its deadline.
 pub(crate) fn inherited_budget(
     route: &crate::topology::RouteBudget,
     scope: &RequestScope,
@@ -98,8 +97,6 @@ pub(crate) fn inherited_budget(
         scope.deadline.0,
         route.deadline.0,
         route.remaining_attempts,
-        route.remaining_links,
-        route.visited.len(),
     )
     .map_err(Error::from)
 }
@@ -120,12 +117,6 @@ impl Coordinator {
     #[cfg(test)]
     pub(crate) fn streams(&self) -> &Rc<RangeStreams> {
         &self.streams
-    }
-
-    /// In-flight GPU fetches and requests joined to them, for tests.
-    #[cfg(test)]
-    pub(crate) fn gpu_flights(&self) -> (usize, usize) {
-        self.fill.gpu_copies.flights()
     }
 
     /// Assemble worker-local services without transferring their reactor ownership.
@@ -230,8 +221,7 @@ impl Coordinator {
         let candidates = &self.fill.dependencies.candidates;
         let local = &candidates.node;
         let owners = || {
-            candidates.owns_cached(membership, page, local)
-                && candidates.owns_cached(membership, page, requester)
+            candidates.owns(membership, page, local) && candidates.owns(membership, page, requester)
         };
         if local == requester || !(copy_only || owners()) {
             return;

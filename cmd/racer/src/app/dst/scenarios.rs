@@ -92,13 +92,11 @@ pub(super) fn worker_subscriptions_contend_across_servers_and_recover_after_rele
                 request: scope.request,
                 attempt,
                 destination: destination.clone(),
-                visited: vec![sender.config.node.clone()],
-                remaining_links: 4,
                 remaining_attempts: 0,
                 deadline: scope.deadline,
             },
         };
-        forwarding.sign_request_to(request, &destination).unwrap()
+        forwarding.sign_request(request).unwrap()
     };
     let (first, _) = signed(0);
     let (contending, binding) = signed(1);
@@ -205,7 +203,6 @@ pub(super) fn completed_peer_dispatches_do_not_exhaust_worker_cancellation() {
         sender.runtime.admission.clone(),
         env.ctx.clone().rng,
     );
-    let previous = harness.nodes[source].config.node.clone();
     for round in 0u64..1100 {
         let scope = RequestScope::on(
             &env.ctx.clock,
@@ -233,13 +230,11 @@ pub(super) fn completed_peer_dispatches_do_not_exhaust_worker_cancellation() {
                 request: scope.request,
                 attempt,
                 destination: destination.clone(),
-                visited: vec![previous.clone()],
-                remaining_links: 4,
                 remaining_attempts: 0,
                 deadline: scope.deadline,
             },
         };
-        let (request, binding) = forwarding.sign_request_to(request, &destination).unwrap();
+        let (request, binding) = forwarding.sign_request(request).unwrap();
         let mut effective = worker_scope.clone();
         effective.request = scope.request;
         effective.deadline = scope.deadline;
@@ -391,30 +386,23 @@ pub(super) fn listeners_survive_repeated_reactor_queue_pressure() {
     assert_eq!(reactor.in_flight(), 0);
 }
 
-/// Full mesh limit of relayed read scenarios. Production meshes are full up
-/// to [`topology::FULL_MESH_MAX`] members; a smaller limit keeps these
-/// scenarios multi-column with few simulated nodes. Every node runs on the
-/// harness thread, so all of them derive the same overlay.
-const RELAY_FULL_MESH_MAX: usize = 64;
+/// Cluster size for wide read scenarios: every node reads from peers
+/// directly over its pool's full mesh.
+const WIDE_NODES: usize = 65;
 
-/// Cluster size for relayed read scenarios: above [`RELAY_FULL_MESH_MAX`],
-/// so some reads need a relay.
-const RELAY_NODES: usize = RELAY_FULL_MESH_MAX + 1;
-
-/// Nodes that read in the healthy relayed scenario.
+/// Nodes that read in the healthy wide scenario.
 const READERS: usize = 40;
 
-pub(super) fn healthy_relayed_page_reads() {
+pub(super) fn healthy_wide_page_reads() {
     let sim = SimOs::new();
     let clock = racer_io::SimClock::new(71);
     let env = &racer_io::Env::sim(&sim, clock.ctx(0));
-    let _mesh = ::topology::test_util::FullMeshMax::set(RELAY_FULL_MESH_MAX);
     let mut harness = Harness::new(71, sim, clock, false);
     // Match the deployed 64 MiB per-worker payload budgets. A five-page layer
     // exceeds resident capacity and forces receive admission to reclaim idle data.
     harness.payload_regression = true;
     harness.update(1);
-    for _ in 0..RELAY_NODES {
+    for _ in 0..WIDE_NODES {
         harness.add(env, None);
     }
     for node in 0..READERS {
@@ -432,20 +420,18 @@ pub(super) fn healthy_relayed_page_reads() {
         harness.coverage.bytes,
         READERS * (4 * PAGE_BYTES as usize + 257)
     );
-    assert!(harness.coverage.relay_turns > 0);
 }
 
-pub(super) fn concurrent_relayed_layers_diagnose_receive_pressure_and_recover() {
+pub(super) fn concurrent_wide_layers_diagnose_receive_pressure_and_recover() {
     let sim = SimOs::new();
     let clock = racer_io::SimClock::new(73);
     let env = &racer_io::Env::sim(&sim, clock.ctx(0));
-    let _mesh = ::topology::test_util::FullMeshMax::set(RELAY_FULL_MESH_MAX);
     let mut harness = Harness::new(73, sim, clock, false);
     harness.concurrent_layers = true;
     for object in 1..=4 {
         harness.update(object);
     }
-    for _ in 0..RELAY_NODES {
+    for _ in 0..WIDE_NODES {
         harness.add(env, None);
     }
     // Exercise success, then controlled receive pressure after success headers,
@@ -531,7 +517,6 @@ pub(super) fn concurrent_relayed_layers_diagnose_receive_pressure_and_recover() 
         harness.settle();
     }
     assert!(harness.coverage.secondary_worker_turns > 0);
-    assert!(harness.coverage.relay_turns > 0);
     // Exact deterministic count under injected pressure. Delivery mode,
     // replica selection, receive charge sizes, and memory probes change turn
     // ordering, so this pins the default `spread` selection with aligned TCP

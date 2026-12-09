@@ -6,7 +6,7 @@
 //! ([`notice_indexes`]) a copy offer: a body-less, credential-less page request answered `Miss`,
 //! which the receiver notes as a hint ([`SuccessorHints::note_offer`]).
 //!
-//! Bounds: [`NOTICE_TRIES`] offers per notice on a fixed [`NOTICE_LINKS`] grant (never a reader's
+//! Bounds: [`NOTICE_TRIES`] offers per notice on a fixed one-attempt grant (never a reader's
 //! budget), [`NOTICE_CAPACITY`] pending per node. A holder that no longer holds or owns the page
 //! drops the notice ([`notice_target`]). An offer failing with cut evidence blocks its target's
 //! group ([`OrphanNotices::offer_result`]); read probes feed the same table ([`OrphanNotices::observe`]).
@@ -29,10 +29,6 @@ pub const NOTICE_TRIES: usize = NOTICE_DELAYS.len();
 
 /// Default bound on pending notices per node.
 pub const NOTICE_CAPACITY: usize = 1024;
-
-/// Route links granted to one offer (as many as a successor probe,
-/// [`crate::read::walk::SUCCESSOR_GRANT_LINKS`]). Offers carry no attempts.
-pub const NOTICE_LINKS: u8 = crate::read::walk::SUCCESSOR_GRANT_LINKS;
 
 /// How long a group stays held after its probe offer was sent, unless the
 /// offer is reported sooner (longer than any offer's attempt timeout).
@@ -123,7 +119,7 @@ impl<K: Eq + Hash + Clone, N: Clone, G: Eq + Hash + Clone> OrphanNotices<K, N, G
     }
 
     /// Another exchange of this node with a member of `group` ended: a route failure (`cut`: a
-    /// transport failure or a relay's answer) holds the group's offers for [`PROBE_HOLD`] (never
+    /// transport failure or a transport answer) holds the group's offers for [`PROBE_HOLD`] (never
     /// shortening a longer block); an answer signed by that member releases it. Only while notices
     /// are pending, so the table stays empty otherwise.
     pub fn observe(&mut self, group: G, cut: bool, now: Instant) {
@@ -149,7 +145,7 @@ impl<K: Eq + Hash + Clone, N: Clone, G: Eq + Hash + Clone> OrphanNotices<K, N, G
     /// `due`'s offer to a target in `group` ended with `end`; returns when the next offer for it is
     /// due. Delivered or dropped: release the group's probe hold. Refused (says nothing about the
     /// route): release it and schedule the next offer as [`Self::failed`] does. Cut (a transport
-    /// failure or a relay's answer): schedule the same way and block the group until it is due (or
+    /// failure or a transport answer): schedule the same way and block the group until it is due (or
     /// for the next retry delay, when the notice is done).
     pub fn offer_result(
         &mut self,
@@ -371,13 +367,13 @@ pub enum OfferEnd {
     Delivered,
     /// The target itself answered something else (shed, behind).
     Refused,
-    /// A transport failure or timeout, or a relay's answer: the route is cut.
+    /// A transport failure or timeout, or a transport answer: the route is cut.
     Cut,
 }
 
 impl OfferEnd {
     /// Classify an offer's answer: `Some(miss)` when the target itself signed it (`miss`: it
-    /// answered `Miss`), `None` for a transport failure, a timeout, or a relay's answer.
+    /// answered `Miss`), `None` for a transport failure, a timeout, or a transport answer.
     pub fn of(answer: Option<bool>) -> Self {
         match answer {
             Some(true) => Self::Delivered,

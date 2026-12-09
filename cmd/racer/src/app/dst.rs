@@ -121,10 +121,6 @@ pub mod cluster {
             enable_rdma,
             rdma_page_timeout: Duration::from_secs(5),
             enable_gpu: crate::config::GpuMode::Disabled,
-            gpu_staging_bytes: crate::config::DEFAULT_GPU_STAGING_BYTES,
-            gpu_landing_bytes: crate::config::DEFAULT_GPU_LANDING_BYTES,
-            gpu_pci_p2pdma: Some(false),
-            gpu_peer: true,
             control_endpoint: Some("https://control.invalid".into()),
             managed_control: None,
             enrollment_directory: None,
@@ -158,14 +154,8 @@ pub mod cluster {
                 outbound_connections: count,
                 range_window_pages: count,
                 header_bytes: NonZeroUsize::new(16 * 1024).unwrap(),
-                placement_cache_bytes: NonZeroUsize::new(16 * crate::topology::RANKING_BYTES)
-                    .unwrap(),
-                path_cache_bytes: NonZeroUsize::new(8 * 1024 * 1024).unwrap(),
-                active_path_searches: NonZeroUsize::new(8).unwrap(),
-                cached_paths: count,
                 retained_snapshots: count,
                 metadata_entries: count,
-                relay_transfers: count,
             },
             origin: Default::default(),
             authority: None,
@@ -291,9 +281,9 @@ pub const SCENARIOS: &[&str] = &[
     "shutdown-checkpoint-async-io",
     "worker-subscriptions-contend",
     "completed-peer-dispatches-cancellation",
-    "healthy-relayed-page-reads",
+    "healthy-wide-page-reads",
     "listeners-survive-queue-pressure",
-    "concurrent-relayed-layers",
+    "concurrent-wide-layers",
 ];
 
 /// Runs app scenario `name` (see [`SCENARIOS`]) with `seed` and up to
@@ -343,12 +333,12 @@ pub fn run(name: &str, seed: u64, steps: usize) -> std::result::Result<Run, Stri
             "completed-peer-dispatches-cancellation" => {
                 fixed(scenarios::completed_peer_dispatches_do_not_exhaust_worker_cancellation)
             }
-            "healthy-relayed-page-reads" => fixed(scenarios::healthy_relayed_page_reads),
+            "healthy-wide-page-reads" => fixed(scenarios::healthy_wide_page_reads),
             "listeners-survive-queue-pressure" => {
                 fixed(scenarios::listeners_survive_repeated_reactor_queue_pressure)
             }
-            "concurrent-relayed-layers" => {
-                fixed(scenarios::concurrent_relayed_layers_diagnose_receive_pressure_and_recover)
+            "concurrent-wide-layers" => {
+                fixed(scenarios::concurrent_wide_layers_diagnose_receive_pressure_and_recover)
             }
             other => panic!("unknown app scenario {other}"),
         }
@@ -488,7 +478,7 @@ const WEIGHTED_ACTIONS: &[Action] = &[
     Action::NativeFault,
 ];
 
-const CLASSES: [ResourceClass; 10] = [
+const CLASSES: [ResourceClass; 9] = [
     ResourceClass::Plaintext,
     ResourceClass::Ciphertext,
     ResourceClass::DirtyCiphertext,
@@ -498,7 +488,6 @@ const CLASSES: [ResourceClass; 10] = [
     ResourceClass::Waiter,
     ResourceClass::Connection,
     ResourceClass::ControlProgress,
-    ResourceClass::Relay,
 ];
 
 /// SplitMix64 is local to action generation; cryptographic entropy is a separate stream.
@@ -547,7 +536,6 @@ struct Coverage {
     failures: usize,
     bytes: usize,
     persisted: usize,
-    relay_turns: usize,
     secondary_worker_turns: usize,
     native_faults: BTreeMap<String, usize>,
     native_writes: usize,
@@ -1303,13 +1291,6 @@ impl Harness {
                         || w.app.store.writer.pending_count() != 0
                 })
                 .count();
-            self.coverage.relay_turns += usize::from(
-                self.nodes[index].workers[0]
-                    .runtime
-                    .admission
-                    .used(ResourceClass::Relay)
-                    > 0,
-            );
         }
         self.coverage.collect(&self.sim);
         self.coverage.collect_native(&self.fabric);
@@ -1619,7 +1600,7 @@ impl Harness {
     }
 
     fn ranked_nodes(&self, object: &ObjectId) -> Vec<usize> {
-        // Use a separate placement cache for fixture setup, not the byte oracle.
+        // Use a separate on-demand placement scorer for fixture setup, not the byte oracle.
         Placement::new(1)
             .rank(
                 self.nodes[0].workers[0]
@@ -1939,11 +1920,6 @@ pub(super) fn dst_refused_peer_connect_preserves_candidate_fallback() {
         assert_eq!(harness.coverage.observed.get("connect"), Some(&1));
         assert_eq!(harness.coverage.success, 1);
         assert_eq!(harness.coverage.failures, 0);
-        // A refused owner is routed around through another candidate; an exhausted local port
-        // range retries the same owner later.
-        if errno == libc::ECONNREFUSED {
-            assert!(harness.coverage.relay_turns > 0);
-        }
         while !harness.nodes.is_empty() {
             harness.remove(&env, 0);
         }

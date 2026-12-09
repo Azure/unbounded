@@ -71,10 +71,9 @@ const (
 type NVIDIAInjection string
 
 const (
-	// NVIDIAOff adds no NVIDIA env, CDI annotation, /run/udev mount, or cuFile log volume.
+	// NVIDIAOff adds no NVIDIA env or CDI annotation.
 	NVIDIAOff NVIDIAInjection = "off"
-	// NVIDIAEnv sets NVIDIA_VISIBLE_DEVICES and NVIDIA_DRIVER_CAPABILITIES and
-	// mounts /run/udev and a cuFile log emptyDir for cuFile.
+	// NVIDIAEnv sets NVIDIA_VISIBLE_DEVICES and NVIDIA_DRIVER_CAPABILITIES.
 	// The NVIDIA container runtime acts on the variables; runc ignores them, so they
 	// are harmless on nodes without NVIDIA.
 	NVIDIAEnv NVIDIAInjection = "env"
@@ -93,15 +92,6 @@ const (
 	CDIAnnotation = "cdi.k8s.io/racer"
 	// CDIAllGPUs is the fully qualified CDI name for every GPU on the node.
 	CDIAllGPUs = "nvidia.com/gpu=all"
-)
-
-const (
-	// CUFileLogDirectory is the logging.dir of the cufile.json in the
-	// dataplane image (images/racer/cufile.json).
-	CUFileLogDirectory = "/var/log/cufile"
-	// CUFileLogSizeLimit bounds the cuFile log emptyDir. cuFile logs at
-	// ERROR level only, so this is far above normal use.
-	CUFileLogSizeLimit = "64Mi"
 )
 
 // ErrInvalid reports an invalid workload configuration.
@@ -289,15 +279,6 @@ func dataplaneVolumes(c Config) []corev1.Volume {
 		volumes = append(volumes, corev1.Volume{Name: mount.name, VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: mount.path, Type: ptr.To(corev1.HostPathDirectoryOrCreate)}}})
 	}
 
-	// cuFile reads the filesystem type of each slab device from the udev
-	// database and refuses files it cannot classify.
-	if c.nvidiaMode() != NVIDIAOff {
-		volumes = append(volumes, corev1.Volume{Name: "udev", VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/run/udev", Type: ptr.To(corev1.HostPathDirectoryOrCreate)}}})
-		// The root filesystem is read-only, so cuFile writes its
-		// cufile_<pid>_<date>.log files here.
-		volumes = append(volumes, corev1.Volume{Name: "cufile-log", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{SizeLimit: ptr.To(resource.MustParse(CUFileLogSizeLimit))}}})
-	}
-
 	return volumes
 }
 
@@ -313,9 +294,6 @@ func dataplaneContainer(c Config) corev1.Container {
 		// from this privileged container.
 		{Name: "infiniband", MountPath: "/dev/infiniband", ReadOnly: true},
 		{Name: "devices", MountPath: "/host/dev", ReadOnly: true},
-	}
-	if c.nvidiaMode() != NVIDIAOff {
-		mounts = append(mounts, corev1.VolumeMount{Name: "udev", MountPath: "/run/udev", ReadOnly: true}, corev1.VolumeMount{Name: "cufile-log", MountPath: CUFileLogDirectory})
 	}
 
 	return corev1.Container{
@@ -371,9 +349,7 @@ func dataplaneEnvironment(c Config) []corev1.EnvVar {
 	}
 
 	// Ask the NVIDIA runtime for driver libraries only. The privileged
-	// container already sees /dev/nvidia*, including the GPUDirect Storage
-	// /dev/nvidia-fs* nodes that exist when the Pod starts, so NVIDIA_GDS is
-	// not needed. No GPU resource is requested.
+	// container already sees /dev/nvidia*, so no GPU resource is requested.
 	if c.nvidiaMode() != NVIDIAOff {
 		env = append(env,
 			corev1.EnvVar{Name: "NVIDIA_VISIBLE_DEVICES", Value: "all"},

@@ -115,7 +115,8 @@ pub struct PassPlan {
     pub refused_roots: usize,
     /// Unoffered roots evicted to admit offers when the root slots were full.
     pub evicted_roots: usize,
-    /// Names of ClusterCaches left out for an invalid `spec.nodeSelector`.
+    /// Names of ClusterCaches left out for an invalid `spec.nodeSelector` or
+    /// a node pool larger than a full mesh allows.
     pub rejected_caches: Vec<String>,
     /// Page size published; differs from [`PassInputs::page_size`] when the
     /// cluster was created with another size.
@@ -197,7 +198,7 @@ pub fn plan_pass(i: &PassInputs<'_>, rng: &mut dyn Entropy) -> Result<PassPlan, 
         .caches_synced
         .then(|| catalog::build(&catalog_input).ok())
         .flatten();
-    let rejected_caches = built
+    let mut rejected_caches = built
         .as_ref()
         .map(|c| c.rejected.clone())
         .unwrap_or_default();
@@ -233,6 +234,7 @@ pub fn plan_pass(i: &PassInputs<'_>, rng: &mut dyn Entropy) -> Result<PassPlan, 
         (Ok(m), true, Some(catalog)) => {
             // With a known catalog, evaluate selectors against member Node
             // labels. Otherwise keep the committed pools for current members.
+            let mut catalog = catalog.clone();
             let plans = match &admitted {
                 Some((caches, selectors)) => {
                     let labels: BTreeMap<&str, &BTreeMap<String, String>> = inv
@@ -241,7 +243,7 @@ pub fn plan_pass(i: &PassInputs<'_>, rng: &mut dyn Entropy) -> Result<PassPlan, 
                         .map(|n| (n.uid.as_str(), &n.labels))
                         .collect();
                     let empty = BTreeMap::new();
-                    pools::plan(
+                    let plans = pools::plan(
                         caches,
                         selectors,
                         m.members.keys().map(|uid| {
@@ -250,7 +252,17 @@ pub fn plan_pass(i: &PassInputs<'_>, rng: &mut dyn Entropy) -> Result<PassPlan, 
                                 labels.get(uid.as_str()).copied().unwrap_or(&empty),
                             )
                         }),
-                    )
+                    );
+                    // Every pool is a full mesh of at most 256 members. A
+                    // larger pool's caches are left out, never truncated.
+                    let (plans, oversized) = pools::cap(plans, m.members.len());
+                    for cache in oversized.iter().flat_map(|p| &p.caches) {
+                        if let Some(index) = catalog.iter().position(|c| &c.id == cache) {
+                            rejected_caches.push(catalog.remove(index).name);
+                        }
+                    }
+                    rejected_caches.sort();
+                    plans
                 }
                 None => previous_image
                     .map(|im| pools::from_publication(&im.publication))
@@ -260,7 +272,7 @@ pub fn plan_pass(i: &PassInputs<'_>, rng: &mut dyn Entropy) -> Result<PassPlan, 
                 &previous_record,
                 cluster,
                 m.members.values().cloned(),
-                catalog.clone(),
+                catalog,
                 &plans,
                 page_size,
             )
@@ -757,6 +769,36 @@ mod tests {
 
     fn pools_of(p: &PassPlan) -> Vec<racer_wire::control::Pool> {
         p.image.as_ref().unwrap().publication.pools.clone()
+    }
+
+    /// A pool over the full mesh limit leaves its caches out of the
+    /// publication: here the default pool of 300 members. A selector pool
+    /// within the limit is still published.
+    #[test]
+    fn caches_of_pools_over_the_limit_are_left_out() {
+        let mut inv = inventory(300);
+        add_cache(
+            &mut inv,
+            1,
+            json!({"nodeSelector": {"matchLabels": {"gpu": "yes"}}}),
+        );
+        add_cache(&mut inv, 2, json!({}));
+        for node in 0..10 {
+            label(&mut inv, node, "gpu", "yes");
+        }
+        let p = seeded(&inv, None, 1);
+        assert_eq!(p.rejected_caches, ["c2"]);
+        let image = p.image.clone().unwrap();
+        let names: Vec<_> = image
+            .publication
+            .caches
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        assert_eq!(names, ["c1"]);
+        let pools = pools_of(&p);
+        assert_eq!(pools.len(), 1);
+        assert_eq!(pools[0].members.as_ref().map(Vec::len), Some(10));
     }
 
     #[test]

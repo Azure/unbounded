@@ -38,7 +38,7 @@ pub struct Metrics {
     memory: Arc<MemoryShards>,
     cache_disks: crate::telemetry::primitives::SnapshotShards<Vec<CacheDiskUsage>>,
 
-    /// GPU, cuFile, and GPU landing sources, shared by every worker.
+    /// GPU sources, shared by every worker.
     gpu: Arc<crate::gpu_telemetry::GpuTelemetry>,
 
     /// This worker's handle on the prefetch registry.
@@ -82,7 +82,7 @@ impl From<&crate::pressure::MemorySample> for ProcessMemory {
 }
 
 /// Snake-case `class` label values for every admission class, in index order.
-const ADMISSION_CLASSES: [(crate::admission::ResourceClass, &str); 16] = {
+const ADMISSION_CLASSES: [(crate::admission::ResourceClass, &str); 15] = {
     use crate::admission::ResourceClass as C;
     [
         (C::Plaintext, "plaintext"),
@@ -94,7 +94,6 @@ const ADMISSION_CLASSES: [(crate::admission::ResourceClass, &str); 16] = {
         (C::Waiter, "waiter"),
         (C::Connection, "connection"),
         (C::ControlProgress, "control_progress"),
-        (C::Relay, "relay"),
         (C::IngressConnection, "ingress_connection"),
         (C::OutboundConnection, "outbound_connection"),
         (C::ControlConnection, "control_connection"),
@@ -341,7 +340,6 @@ metrics! { Event, EVENTS, EVENT_COUNT;
             Self::RdmaPrefetchFailed => "racer_rdma_prefetch_failures_total",
             Self::RdmaPagesReceived => "racer_rdma_pages_received_total",
             Self::RdmaReceivedBytes => "racer_rdma_received_bytes_total",
-            Self::RdmaPagesLanded => "racer_rdma_pages_landed_total",
             Self::RdmaHttpFallback => "racer_rdma_http_fallback_total",
             Self::RdmaFallbackNoLink => "racer_rdma_fallback_no_link_total",
             Self::RdmaFallbackGrant => "racer_rdma_fallback_grant_total",
@@ -354,8 +352,6 @@ metrics! { Event, EVENTS, EVENT_COUNT;
             Self::RdmaGrantAheadDeferred => "racer_rdma_grant_ahead_deferred_total",
             Self::RdmaOwnerPasses => "racer_rdma_owner_passes_total",
             Self::RdmaOwnerCommands => "racer_rdma_owner_commands_total",
-            Self::RdmaPoolRegistrations => "racer_rdma_pool_registrations_total",
-            Self::RdmaPoolDeregistrations => "racer_rdma_pool_deregistrations_total",
             Self::RdmaOwnerWakeCommands => "racer_rdma_owner_immediate_wakes_total" { "reason=\"commands\"" },
             Self::RdmaOwnerWakeCompletions => "racer_rdma_owner_immediate_wakes_total" { "reason=\"completions\"" },
             Self::RdmaPageTimeout => "racer_rdma_page_timeouts_total",
@@ -376,14 +372,12 @@ metrics! { Event, EVENTS, EVENT_COUNT;
             Self::RdmaSendDeclinedPlan => "racer_rdma_send_declined_total" { "reason=\"plan_mismatch\"" },
             Self::RdmaActivationFailure => "racer_rdma_activation_failures_total",
             Self::RdmaDeviceLoss => "racer_rdma_device_losses_total",
-            Self::RdmaDeviceReactivation => "racer_rdma_device_reactivations_total",
             Self::RdmaLinkBreakError => "racer_rdma_link_breaks_total" { "reason=\"error\"" },
             Self::RdmaLinkBreakTimeout => "racer_rdma_link_breaks_total" { "reason=\"timeout\"" },
             Self::RdmaLinkBreakPeerClosed => "racer_rdma_link_breaks_total" { "reason=\"peer_closed\"" },
             Self::RdmaLinkBreakClosed => "racer_rdma_link_breaks_total" { "reason=\"closed\"" },
             Self::RdmaLinkBreakAbandoned => "racer_rdma_link_breaks_total" { "reason=\"abandoned\"" },
             Self::RdmaLinkBreakDeclined => "racer_rdma_link_breaks_total" { "reason=\"declined\"" },
-            Self::RdmaLinkBreakGrantExpired => "racer_rdma_link_breaks_total" { "reason=\"grant_expired\"" },
             Self::RdmaLinkBreakDeviceLost => "racer_rdma_link_breaks_total" { "reason=\"device_lost\"" },
             Self::RdmaLinkSetupSuccess => "racer_rdma_link_setups_total" { "outcome=\"success\"" },
             Self::RdmaLinkSetupDeclined => "racer_rdma_link_setups_total" { "outcome=\"declined\"" },
@@ -427,8 +421,6 @@ metrics! { Event, EVENTS, EVENT_COUNT;
             Self::FillTagCheckCount => "racer_fill_tag_check_nanoseconds_count",
             Self::FillTagCheckNs => "racer_fill_tag_check_nanoseconds_sum",
             Self::DiagnosticHardware => "racer_diagnostic_hardware_total",
-            Self::GpuDirectDiskRead => "racer_gpu_direct_disk_reads_total",
-            Self::GpuDirectDiskReadBytes => "racer_gpu_direct_disk_read_bytes_total",
             Self::SuccessorHint => "racer_successor_hints_total",
             Self::SuccessorDeferral => "racer_successor_deferrals_total",
             Self::CopyJoinDeclined => "racer_copy_join_declined_total",
@@ -440,7 +432,6 @@ metrics! { Event, EVENTS, EVENT_COUNT;
             Self::SilencePingSent => "racer_silence_pings_sent_total",
             Self::SilencePingAnswered => "racer_silence_pings_answered_total",
             Self::SilencePeerSilent => "racer_silence_peers_silent_total",
-            Self::GpuDirectJoined => "racer_gpu_direct_joined_total",
             Self::PassthroughLocalOrigin => "racer_passthrough_local_origin_fills_total",
             Self::AheadPlaintextDeferred => "racer_ahead_plaintext_deferred_total",
             Self::HostReadDirectDecrypt => "racer_host_read_direct_decrypt_pages_total",
@@ -547,14 +538,6 @@ metrics! { Gauge, GAUGES, GAUGE_COUNT;
             Self::CheckpointSequence => "racer_checkpoint_sequence",
             Self::MemoryPressureLevel => "racer_memory_pressure_level",
             Self::RdmaFreeBuffers => "racer_rdma_free_buffers",
-            Self::RdmaPoolCapacityBytes => "racer_rdma_pool_capacity_bytes",
-            Self::RdmaPoolRegisteredBytes => "racer_rdma_pool_registered_bytes",
-            Self::RdmaPoolTargetBytes => "racer_rdma_pool_target_bytes",
-            Self::RdmaPoolInUseBytes => "racer_rdma_pool_in_use_bytes",
-            Self::RdmaPoolBlocks => "racer_rdma_pool_blocks",
-            Self::RdmaPoolDrainingBlocks => "racer_rdma_pool_draining_blocks",
-            Self::RdmaPoolRegisterNanoseconds => "racer_rdma_pool_register_nanoseconds",
-            Self::RdmaPoolHoldSeconds => "racer_rdma_pool_hold_seconds",
             Self::RdmaActive => "racer_rdma_active",
             Self::RdmaLinksReady => "racer_rdma_links_ready",
             Self::RdmaLinksConnecting => "racer_rdma_links_connecting",
@@ -562,8 +545,6 @@ metrics! { Gauge, GAUGES, GAUGE_COUNT;
             Self::RdmaLinksBreaking => "racer_rdma_links_breaking",
             Self::RdmaGrantWaiters => "racer_rdma_grant_waiters",
             Self::RdmaOwnerStalled => "racer_rdma_owner_stalled",
-            Self::RdmaWaitingDevice => "racer_rdma_reactivation_waiting_device",
-            Self::RdmaWaitingDrain => "racer_rdma_reactivation_waiting_drain",
 }
 /// One complete client head through final delivery, including cancellation/drop.
 /// Holds one worker-local lease, which is also its counter handle, so opening
@@ -1064,11 +1045,9 @@ impl Metrics {
         // Quota labels use runtime worker IDs. Read the authority's actual charge,
         // including pooled ciphertext capacity, without sampling on worker polls.
         // A stalled worker therefore remains observable from another worker.
-        const QUOTAS: crate::telemetry::primitives::metrics::LabeledGauges<4> =
+        const QUOTAS: crate::telemetry::primitives::metrics::LabeledGauges<2> =
             crate::telemetry::primitives::metrics::LabeledGauges::new(
                 [
-                    "racer_worker_relay_used",
-                    "racer_worker_relay_limit",
                     "racer_worker_ciphertext_used_bytes",
                     "racer_worker_ciphertext_limit_bytes",
                 ],
@@ -1078,10 +1057,6 @@ impl Metrics {
             QUOTAS.write_types(out)?;
             for shard in self.admission.iter() {
                 if let Some((worker, usage)) = shard.get() {
-                    let (relay_used, relay_limit) = (
-                        usage.used(crate::admission::ResourceClass::Relay),
-                        usage.limit(crate::admission::ResourceClass::Relay),
-                    );
                     let (ciphertext_used, ciphertext_limit) = (
                         usage.used(crate::admission::ResourceClass::Ciphertext),
                         usage.limit(crate::admission::ResourceClass::Ciphertext),
@@ -1089,8 +1064,7 @@ impl Metrics {
                     QUOTAS.write_sample(
                         out,
                         u64::from(worker.0),
-                        [relay_used, relay_limit, ciphertext_used, ciphertext_limit]
-                            .map(|value| value as u64),
+                        [ciphertext_used, ciphertext_limit].map(|value| value as u64),
                     )?;
                 }
             }
@@ -1566,13 +1540,10 @@ mod tests {
                 workers[1].write_prometheus(&mut output).unwrap();
                 output
             };
-            let relay_limit = admission.limit(ResourceClass::Relay);
             let ciphertext_limit = admission.limit(ResourceClass::Ciphertext);
             let idle = scrape();
             for worker in [7, 19] {
                 for (name, value) in [
-                    ("relay_used", 0),
-                    ("relay_limit", relay_limit),
                     ("ciphertext_used_bytes", 0),
                     ("ciphertext_limit_bytes", ciphertext_limit),
                 ] {
@@ -1581,26 +1552,17 @@ mod tests {
                     )));
                 }
             }
-            let relay = admission
-                .reserve(None, ResourceClass::Relay, relay_limit)
-                .unwrap();
             let mut ciphertext = admission
                 .reserve(None, ResourceClass::Ciphertext, ciphertext_limit)
                 .unwrap();
             let full = scrape();
-            for (name, value) in [
-                ("relay_used", relay_limit),
-                ("ciphertext_used_bytes", ciphertext_limit),
-            ] {
-                assert!(full.contains(&format!("racer_worker_{name}{{worker=\"7\"}} {value}\n")));
-                assert!(full.contains(&format!("racer_worker_{name}{{worker=\"19\"}} 0\n")));
-            }
-            for class in [ResourceClass::Relay, ResourceClass::Ciphertext] {
-                assert!(matches!(
-                    admission.reserve(None, class, 1),
-                    Err(flow_control::Error::Overloaded)
-                ));
-            }
+            let (name, value) = ("ciphertext_used_bytes", ciphertext_limit);
+            assert!(full.contains(&format!("racer_worker_{name}{{worker=\"7\"}} {value}\n")));
+            assert!(full.contains(&format!("racer_worker_{name}{{worker=\"19\"}} 0\n")));
+            assert!(matches!(
+                admission.reserve(None, ResourceClass::Ciphertext, 1),
+                Err(flow_control::Error::Overloaded)
+            ));
             assert_eq!(scrape(), full, "rejection must not change quota gauges");
             let split = ciphertext.split(8).unwrap();
             assert_eq!(scrape(), full, "splitting retains the total charge");
@@ -1610,9 +1572,7 @@ mod tests {
             admission.stop();
             drop(admission);
             assert!(scrape().contains("racer_worker_ciphertext_used_bytes{worker=\"7\"} 16\n"));
-            std::thread::spawn(move || drop((relay, ciphertext)))
-                .join()
-                .unwrap();
+            std::thread::spawn(move || drop(ciphertext)).join().unwrap();
             assert_eq!(
                 scrape(),
                 idle,
@@ -1620,17 +1580,16 @@ mod tests {
             );
             assert_eq!(
                 idle.lines()
-                    .filter(|line| line.starts_with("racer_worker_relay_")
-                        || line.starts_with("racer_worker_ciphertext_"))
+                    .filter(|line| line.starts_with("racer_worker_ciphertext_"))
                     .count(),
-                8
+                4
             );
-            // Four compatibility series per worker.
+            // Two compatibility series per worker.
             assert_eq!(
                 idle.lines()
                     .filter(|line| line.contains("{worker="))
                     .count(),
-                2 * (4 + crate::admission::CIPHERTEXT_HOLDERS.len() + 1)
+                2 * (2 + crate::admission::CIPHERTEXT_HOLDERS.len() + 1)
             );
             assert!(!idle.contains("request="));
         }
@@ -1740,7 +1699,6 @@ mod tests {
             let _ciphertext = quotas[0]
                 .reserve(None, ResourceClass::Ciphertext, 1 << 20)
                 .unwrap();
-            let _relay = quotas[1].reserve(None, ResourceClass::Relay, 1).unwrap();
             let staging = |entries, bytes, counter| flow_control::PoolStats {
                 entries,
                 bytes,
@@ -1767,12 +1725,7 @@ mod tests {
                 "# TYPE racer_admission_used gauge\n".to_string(),
                 "# TYPE racer_admission_limit gauge\n".to_string(),
                 format!("racer_admission_used{{class=\"ciphertext\"}} {ciphertext_used}\n"),
-                "racer_admission_used{class=\"relay\"} 1\n".to_string(),
                 "racer_admission_used{class=\"plaintext\"} 0\n".to_string(),
-                format!(
-                    "racer_admission_limit{{class=\"relay\"}} {}\n",
-                    sum(ResourceClass::Relay)
-                ),
                 format!(
                     "racer_admission_limit{{class=\"plaintext\"}} {}\n",
                     sum(ResourceClass::Plaintext)
@@ -1801,8 +1754,6 @@ mod tests {
                 "# TYPE racer_buffer_pool_unpooled_total counter\nracer_buffer_pool_unpooled_total 308\n"
                     .to_string(),
                 "racer_worker_buffer_pool_bytes{worker=\"3\"} 8192\n".to_string(),
-                // Compatibility series remain per worker.
-                "racer_worker_relay_used{worker=\"4\"} 1\n".to_string(),
             ] {
                 assert!(output.contains(&expected), "missing {expected:?}");
             }

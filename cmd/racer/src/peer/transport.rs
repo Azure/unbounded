@@ -179,7 +179,6 @@ fn frame(signed: SignedHead) -> Result<MessageHead> {
     encode_envelope(
         &ForwardedHead {
             original: Arc::new(signed),
-            hops: vec![],
         },
         response,
         0,
@@ -191,7 +190,7 @@ fn unframe(
     chains: &dyn peer_wire::Chains,
 ) -> Result<SignedHead> {
     let (auth, len) = decode_envelope(head, response, chains)?;
-    if len != 0 || !auth.hops.is_empty() {
+    if len != 0 {
         return Err(Error::InvalidRequest);
     }
     Arc::try_unwrap(auth.original).map_err(|_| Error::InvalidRequest)
@@ -225,37 +224,17 @@ fn native_scope_within(scope: &RequestScope, limit: Duration) -> RequestScope {
 /// `scope` bounded by the RDMA page timeout of `links`, for one page's grant
 /// or write: past it the page goes over HTTP.
 /// A native (RDMA) exchange the receiver granted: its binding, verified
-/// accept head, and grant. Dropped without [`Self::take`], it releases the
-/// grant, so a request that fails or answers over HTTP before
-/// [`Transfers::send_native`] runs does not leave the receiver's grant to
-/// expire and break its link.
-pub(super) struct AdmittedNative<'a> {
+/// accept head, and the signed grant naming the receiver's window.
+pub(super) struct AdmittedNative {
     binding: Binding,
     accept: VerifiedHead,
-    grant: GrantRelease<'a>,
+    grant: AuthenticatedGrant,
 }
 
-impl AdmittedNative<'_> {
-    /// Hand the grant to [`Transfers::send_native`], which releases it.
+impl AdmittedNative {
+    /// Hand the grant to [`Transfers::send_native`].
     pub(super) fn take(self) -> (Binding, VerifiedHead, AuthenticatedGrant) {
-        let mut guard = self.grant;
-        let grant = guard.grant.take().expect("an admitted grant is taken once");
-        (self.binding, self.accept, grant)
-    }
-}
-
-/// Releases a peer's grant on drop unless taken.
-struct GrantRelease<'a> {
-    links: &'a crate::rdma::Links,
-    peer: NodeId,
-    grant: Option<AuthenticatedGrant>,
-}
-
-impl Drop for GrantRelease<'_> {
-    fn drop(&mut self) {
-        if let Some(grant) = self.grant.take() {
-            self.links.release(&self.peer, &grant);
-        }
+        (self.binding, self.accept, self.grant)
     }
 }
 
@@ -310,8 +289,8 @@ fn native_failure(error: Error, scope: &RequestScope) -> bool {
     scope.check().is_ok() && (recoverable(error) || error == Error::DeadlineExceeded)
 }
 impl Transfers {
-    /// Bind the upgrade to the actual authenticated reverse hop, not a planned
-    /// route or a peer's claimed Site. Run before either end prepares a native QP.
+    /// Bind the upgrade to the authenticated response's two ends, not a
+    /// peer's claimed Site. Run before either end prepares a native QP.
     fn response_plan(
         &self,
         connection: &ConnectionLease,
@@ -328,40 +307,25 @@ impl Transfers {
             crate::peer::protocol::field(&authentication.original.head, "racer-response-path")?
                 .as_bytes(),
         )?;
-        let receiver_index = path
-            .len()
-            .checked_sub(authentication.hops.len() + 2)
-            .ok_or(Error::Unauthorized)?;
         let local = self.signatures.node();
         let (sender, receiver) = if sending {
             (local, peer)
         } else {
             (peer, local)
         };
-        if &path[receiver_index] != receiver || &path[receiver_index + 1] != sender {
+        if path.len() != 2 || &path[0] != receiver || &path[1] != sender {
             return Err(Error::Unauthorized);
         }
-        for (i, signed) in std::iter::once(authentication.original.as_ref())
-            .chain(authentication.hops.iter())
-            .enumerate()
-        {
-            let index = path
-                .len()
-                .checked_sub(i + 1)
-                .filter(|i| *i > 0)
-                .ok_or(Error::Unauthorized)?;
-            // Outgoing responses were signed here or verified once by the exchange
-            // that returned them; only unverified ingress needs signature checks.
-            let signer = if sending {
-                crate::peer::protocol::node_field(&signed.head, "racer-signer")?
-            } else {
-                self.signatures.verify_historical(signed)?.node().clone()
-            };
-            if signer != path[index]
-                || crate::peer::protocol::receiver(&signed.head)? != path[index - 1]
-            {
-                return Err(Error::Unauthorized);
-            }
+        let signed = authentication.original.as_ref();
+        // Outgoing responses were signed here or verified once by the exchange
+        // that returned them; only unverified ingress needs signature checks.
+        let signer = if sending {
+            crate::peer::protocol::node_field(&signed.head, "racer-signer")?
+        } else {
+            self.signatures.verify_historical(signed)?.node().clone()
+        };
+        if &signer != sender || crate::peer::protocol::receiver(&signed.head)? != *receiver {
+            return Err(Error::Unauthorized);
         }
         crate::rdma::select_hop(
             &crate::topology::Route {
@@ -382,10 +346,9 @@ impl Transfers {
     }
 
     /// Sender side of one page: write into the receiver's signed grant with
-    /// immediate, then send one signed response head, `Complete`, or release
-    /// the grant and fall back to the HTTP body (`designs/racer-rdma-sessions.md`,
-    /// "Per-page protocol"). Every granted tag gets exactly one write or release
-    /// unless the link breaks, which fences everything.
+    /// immediate, then send one signed response head, `Complete`, or fall
+    /// back to the HTTP body. A receiver that sees no write revokes the
+    /// grant at its deadline; a late write may break the link.
     pub(super) async fn send_native(
         &self,
         connection: ConnectionLease,
@@ -403,7 +366,6 @@ impl Transfers {
         let (PeerResponse::Page { ciphertext, .. } | PeerResponse::Selected { ciphertext, .. }) =
             &response.response
         else {
-            links.release(peer, &grant);
             links.record_send_declined(true);
             return Ok((connection, false));
         };
@@ -429,15 +391,11 @@ impl Transfers {
         })();
         let (bounded, plan) = match checked {
             Ok(checked) => checked,
-            Err(error) => {
-                links.release(peer, &grant);
-                return Err(error);
-            }
+            Err(error) => return Err(error),
         };
         let scope = &bounded;
         // The receiver chose the rail; it must be one both ends publish.
         if !crate::rdma::admits_rail(plan, membership, self.signatures.node(), peer, binding.rail) {
-            links.release(peer, &grant);
             links.record_send_declined(false);
             return Ok((connection, false));
         }
@@ -448,16 +406,12 @@ impl Transfers {
                 binding.response = response;
                 previous
             }
-            Err(error) => {
-                links.release(peer, &grant);
-                return Err(error);
-            }
+            Err(error) => return Err(error),
         };
-        // `Links::send` writes the page in place, or stages a copy without ODP.
-        // The write gets the page timeout, not the whole request: a write the
-        // link cannot finish by then goes over HTTP in this same exchange. The
-        // receiver's grant stays held until our release (or the link break)
-        // reaches it, so a late write cannot land in a reused buffer.
+        // `Links::send` writes the page in place. The write gets the page
+        // timeout, not the whole request: a write the link cannot finish by
+        // then goes over HTTP in this same exchange. The receiver revokes
+        // the grant at its deadline; a later write may break the link.
         let sending = scope.clock().now();
         let sent = links
             .send(peer, &grant, ciphertext, &page_scope(links, scope))
@@ -468,7 +422,6 @@ impl Transfers {
                 sent
             }
             Err(error) => {
-                links.release(peer, &grant);
                 if !native_failure(error, scope) {
                     return Err(error);
                 }
@@ -538,28 +491,15 @@ impl Transfers {
             count_page_timeout(links, *error);
         }
     }
-    /// Whether a rail of this node has a landing buffer on GPU `ordinal`.
-    pub(crate) fn landing_ready(&self, ordinal: i32) -> bool {
-        self.links.as_ref().is_some_and(|links| {
-            links
-                .active()
-                .iter()
-                .any(|rail| links.has_landing(rail.rail, ordinal))
-        })
-    }
     /// Receiver: when the hop plan is RDMA and the link is ready, grant a page
     /// window in-band and sign it into the request's `Accept` control. Any
     /// recoverable failure means a plain HTTP request.
     ///
-    /// With `landing`, the GPU of a `gpu-read` that asked for this fixed page,
-    /// the grant is over a slot of that GPU's landing buffer when this rail
-    /// has one and a slot is free. Otherwise it is a host grant as usual.
     pub(super) async fn accept_native(
         &self,
         request: &SignedRequest,
         plan: TransportPlan,
         membership: &crate::topology::Membership,
-        landing: Option<i32>,
         scope: &RequestScope,
     ) -> Result<Option<(Binding, SignedHead, NodeId, PendingReceive)>> {
         let TransportPlan::Rdma { rail } = plan else {
@@ -568,33 +508,21 @@ impl Transfers {
         let Some(links) = &self.links else {
             return Ok(None);
         };
-        let peer = crate::peer::protocol::receiver(
-            &request
-                .authentication
-                .hops
-                .last()
-                .unwrap_or(&request.authentication.original)
-                .head,
-        )?;
+        let peer = crate::peer::protocol::receiver(&request.authentication.original.head)?;
         // Land the page on a rail whose NIC shares the NUMA node of the
         // thread that reads it when one is ready, so the NIC writes and the
         // reader copies node-local memory. That is this worker, or for a host
         // read the requesting worker (`reader_numa`), whose crypto helpers
-        // decrypt the registered buffer. A GPU landing keeps the hashed rail,
-        // whose landing buffers were placed for that GPU.
-        let rail = if landing.is_none() {
-            let local: Vec<_> = links
-                .rails_on(&peer, scope.reader_numa.map(usize::from).or(links.numa()))
-                .into_iter()
-                .filter(|&r| {
-                    crate::rdma::admits_rail(plan, membership, self.signatures.node(), &peer, r)
-                })
-                .collect();
-            let page = super::rail_hint(&request.request.operation);
-            crate::rdma::receiver_rail(page.as_ref(), rail, &local)
-        } else {
-            rail
-        };
+        // decrypt the registered buffer.
+        let local: Vec<_> = links
+            .rails_on(&peer, scope.reader_numa.map(usize::from).or(links.numa()))
+            .into_iter()
+            .filter(|&r| {
+                crate::rdma::admits_rail(plan, membership, self.signatures.node(), &peer, r)
+            })
+            .collect();
+        let page = super::rail_hint(&request.request.operation);
+        let rail = crate::rdma::receiver_rail(page.as_ref(), rail, &local);
         if links.ready(&peer, rail).is_none() {
             links.record_fallback_no_link();
             return Ok(None);
@@ -611,8 +539,7 @@ impl Transfers {
         // takes no buffer and does not park behind heads for one: it fails
         // `Overloaded` before anything is sent, and the window fetches it
         // again later, by then possibly as its head.
-        if landing.is_none()
-            && scope.ahead
+        if scope.ahead
             && scope.holds_receive
             && matches!(
                 request.request.operation,
@@ -622,82 +549,39 @@ impl Transfers {
         {
             return Err(Error::Overloaded);
         }
-        let landed = match landing {
-            Some(ordinal)
-                if matches!(
-                    request.request.operation,
-                    crate::peer::protocol::Operation::Page { .. }
-                ) && links.has_landing(rail, ordinal) =>
-            {
-                match links
-                    .grant_landing(
-                        &peer,
-                        rail,
-                        binding.transfer,
-                        ordinal,
-                        &page_scope(links, scope),
-                    )
-                    .await
-                {
-                    Ok(pending) => Some(pending),
-                    // No free landing slot: grant host memory instead.
-                    Err(error) if native_failure(error, scope) => None,
-                    Err(error) => return Err(error),
+        // Take a free slot on the chosen rail, or else on another NUMA-local rail,
+        // then park on the chosen rail until a slot frees (oldest request first).
+        // Waiting costs nothing until a returned buffer wakes it; other NUMA
+        // nodes' rails would land the page in remote memory, and when one
+        // rail is out of buffers the rest usually are too.
+        let spares = spare_rails(rail, &links.local_rails(&peer), |r| {
+            links.ready(&peer, r).is_some()
+                && crate::rdma::admits_rail(plan, membership, self.signatures.node(), &peer, r)
+        });
+        let native = page_scope(links, scope);
+        let transfer = binding.transfer;
+        let mut granted = Err(Error::Overloaded);
+        if !spares.is_empty() {
+            for r in std::iter::once(rail).chain(spares) {
+                granted = links.grant(&peer, r, transfer, &native).await;
+                if !matches!(granted, Err(Error::Overloaded)) {
+                    break;
                 }
             }
-            _ => None,
-        };
-        let granted = match landed {
-            Some(pending) => Ok(pending),
-            None => {
-                // Take a free slot on the chosen rail, or else on another NUMA-local rail,
-                // then park on the chosen rail until a slot frees (oldest request first).
-                // Waiting costs nothing until a release wakes it; other NUMA nodes' rails
-                // would land the page in remote memory, and when one rail is out of
-                // buffers the rest usually are too.
-                let spares = if landing.is_none() {
-                    spare_rails(rail, &links.local_rails(&peer), |r| {
-                        links.ready(&peer, r).is_some()
-                            && crate::rdma::admits_rail(
-                                plan,
-                                membership,
-                                self.signatures.node(),
-                                &peer,
-                                r,
-                            )
-                    })
-                } else {
-                    Vec::new()
-                };
-                let native = page_scope(links, scope);
-                let transfer = binding.transfer;
-                let mut granted = Err(Error::Overloaded);
-                if !spares.is_empty() {
-                    for r in std::iter::once(rail).chain(spares) {
-                        granted = links.grant(&peer, r, transfer, &native).await;
-                        if !matches!(granted, Err(Error::Overloaded)) {
-                            break;
-                        }
-                    }
-                }
-                if matches!(granted, Err(Error::Overloaded)) {
-                    let until = crate::rdma::links::grant_wait_until(
-                        native.clock().now(),
-                        native.deadline.0,
-                    );
-                    let parked = links
-                        .grant_parked(&peer, rail, transfer, until, &native)
-                        .await;
-                    let waited = match &parked {
-                        Ok((_, waited)) => *waited,
-                        Err(error) => *error == Error::Overloaded,
-                    };
-                    links.record_grant_wait(waited, parked.is_ok());
-                    granted = parked.map(|(pending, _)| pending);
-                }
-                granted
-            }
-        };
+        }
+        if matches!(granted, Err(Error::Overloaded)) {
+            let until =
+                crate::rdma::links::grant_wait_until(native.clock().now(), native.deadline.0);
+            let parked = links
+                .grant_parked(&peer, rail, transfer, until, &native)
+                .await;
+            let waited = match &parked {
+                Ok((_, waited)) => *waited,
+                Err(error) => *error == Error::Overloaded,
+            };
+            links.record_grant_wait(waited, parked.is_ok());
+            granted = parked.map(|(pending, _)| pending);
+        }
         let page = matches!(
             request.request.operation,
             crate::peer::protocol::Operation::Page { .. }
@@ -734,10 +618,10 @@ impl Transfers {
         request: &SignedRequest,
         control: SignedHead,
         scope: &RequestScope,
-    ) -> Result<Option<AdmittedNative<'_>>> {
-        let Some(links) = &self.links else {
+    ) -> Result<Option<AdmittedNative>> {
+        if self.links.is_none() {
             return Ok(None);
-        };
+        }
         let signatures = &self.signatures;
         let binding = Binding::parse_accept(&control)?;
         if binding.request != envelope_digest(&request.authentication)?
@@ -752,12 +636,7 @@ impl Transfers {
             return Err(Error::Unauthorized);
         }
         let peer = crate::peer::protocol::node_field(
-            &request
-                .authentication
-                .hops
-                .last()
-                .unwrap_or(&request.authentication.original)
-                .head,
+            &request.authentication.original.head,
             "racer-signer",
         )?;
         let (verified, _) = binding.verify(
@@ -771,13 +650,9 @@ impl Transfers {
         )?;
         let grant = AuthenticatedGrant::from_verified(&verified, binding.rail, binding.transfer)?;
         Ok(Some(AdmittedNative {
-            grant: GrantRelease {
-                links,
-                peer: verified.peer.node().clone(),
-                grant: Some(grant),
-            },
             binding,
             accept: verified,
+            grant,
         }))
     }
     async fn read_ciphertext(
@@ -804,10 +679,8 @@ impl Transfers {
     }
     /// Receiver: read the sender's one signed outcome. `Complete` means the
     /// page is in the granted window; anything after that is `Io`, because
-    /// the HTTP body was never sent. `Finish` carries the HTTP body. A landing
-    /// grant ([`Self::accept_native`] with a GPU) whose page the sender wrote
-    /// comes back as [`RelayResponse::Landed`]; any other page as
-    /// [`RelayResponse::Complete`].
+    /// the HTTP body was never sent. `Finish` carries the HTTP body. A page
+    /// the sender wrote over RDMA comes back as [`RelayResponse::Complete`].
     #[allow(clippy::too_many_arguments)] // Preserve explicit authenticated transfer inputs.
     pub(super) async fn receive_native(
         &self,
@@ -858,7 +731,7 @@ impl Transfers {
             if let Some(links) = &self.links {
                 links.record_http_fallback();
             }
-            // The owner keeps the tag until the sender's release arrives.
+            // The owner keeps the grant until its deadline revokes it.
             drop(pending);
             return self
                 .receive_fallback(connection, authentication, length, scope, watch)
@@ -873,48 +746,6 @@ impl Transfers {
         let mut connection = connection;
         connection.finish_exchange()?;
         watch.settle(&connection);
-        if pending.is_landing() {
-            let landed = pending
-                .finish_landed(&verified, &envelope, &native_scope(scope))
-                .await;
-            self.native_outcome(&landed, scope);
-            let landed = landed?;
-            #[cfg(test)]
-            self.native_completions
-                .set(self.native_completions.get() + 1);
-            // Only a fixed page request asks for landing. The signed head must
-            // describe exactly this page; the requester verifies the chain
-            // against its binding, and the GPU checks the tag.
-            let original = &authentication.original.head;
-            if crate::peer::protocol::field(original, "racer-outcome")? != "page" {
-                return Err(Error::Unauthorized);
-            }
-            let request_digest = crate::peer::protocol::decode_binary(
-                crate::peer::protocol::field(original, "racer-request-binding")?.as_bytes(),
-            )?
-            .try_into()
-            .map_err(|_| Error::InvalidRequest)?;
-            let path = crate::peer::protocol::decode_nodes(
-                crate::peer::protocol::field(original, "racer-response-path")?.as_bytes(),
-            )?;
-            crate::peer::protocol::agrees(
-                original,
-                &crate::peer::protocol::landed_response_head(
-                    &metadata,
-                    &envelope,
-                    &request_digest,
-                    &path,
-                )?,
-                false,
-            )?;
-            drop(connection);
-            return Ok(RelayResponse::Landed(Box::new(LandedResponse {
-                authentication,
-                metadata,
-                envelope,
-                landed,
-            })));
-        }
         let (admission, _) = &self.wire;
         // The sender already wrote the page, so wait briefly for ciphertext budget
         // rather than discard a delivered page and send the walk around again.
@@ -1466,19 +1297,7 @@ fn observe_read(
     result
 }
 
-/// A peer page whose ciphertext a NIC wrote into a GPU landing buffer, with
-/// its signed response envelope. The requester verifies the signatures
-/// against its outstanding binding, as for any response, and the GPU checks
-/// the tag. There are no host bytes: this never reaches memory, disk, or
-/// another reader.
-pub struct LandedResponse {
-    pub authentication: crate::peer::forwarding::ForwardedHead,
-    pub metadata: crate::model::ObjectMetadata,
-    pub envelope: crate::model::PageEnvelope,
-    pub landed: crate::gpu::LandedCiphertext,
-}
-
-/// Internal transport result: a complete response, or a page landed in GPU memory.
+/// Internal transport result.
 ///
 /// The type parameter carries the proof state: the transport returns signed,
 /// unverified owners, and the requester converts them exactly once into
@@ -1486,11 +1305,6 @@ pub struct LandedResponse {
 #[allow(clippy::large_enum_variant)] // Keep completed delivery inline without another allocation.
 pub enum RelayResponse<C = SignedResponse> {
     Complete(C),
-
-    /// A page in a GPU landing buffer. Only a requester that asked for
-    /// landing gets this, and only that requester's sealed read uses it.
-    /// The transport verifies it against the request binding before returning.
-    Landed(Box<LandedResponse>),
 }
 
 /// An exchange whose response proofs were verified once against the request binding.
@@ -1675,7 +1489,6 @@ impl Transfers {
         peer_admission: Option<std::sync::Arc<super::Permit>>,
         failure: Rc<std::cell::Cell<bool>>,
         mut timing: Option<&'a mut super::PageTiming<'_>>,
-        landing: Option<i32>,
         scope: &'a RequestScope,
     ) -> Operation<'a, RelayResponse> {
         Box::pin(async move {
@@ -1683,13 +1496,15 @@ impl Transfers {
             let result = async {
                 scope.check()?;
                 let (admission, codec) = &self.wire;
-                let head_size = std::iter::once(request.authentication.original.as_ref())
-                    .chain(request.authentication.hops.iter())
-                    .try_fold(0usize, |total, signed| {
-                        signed.head.headers.iter().try_fold(total, |n, h| {
-                            n.checked_add(h.value.len() + h.name.len())
-                                .ok_or(Error::InvalidRequest)
-                        })
+                let head_size = request
+                    .authentication
+                    .original
+                    .head
+                    .headers
+                    .iter()
+                    .try_fold(0usize, |n, h| {
+                        n.checked_add(h.value.len() + h.name.len())
+                            .ok_or(Error::InvalidRequest)
                     })?;
                 let _head_reservation = admission.reserve(
                     None,
@@ -1701,14 +1516,7 @@ impl Transfers {
                 )?;
                 let mut head = encode_envelope(&request.authentication, false, 0)?;
                 let signatures = self.signatures.clone();
-                let peer = crate::peer::protocol::receiver(
-                    &request
-                        .authentication
-                        .hops
-                        .last()
-                        .unwrap_or(&request.authentication.original)
-                        .head,
-                )?;
+                let peer = crate::peer::protocol::receiver(&request.authentication.original.head)?;
                 let observer = admission.policy().observer();
                 if let Some(timing) = timing.as_deref_mut() {
                     timing.enable(&request.request, plan);
@@ -1777,7 +1585,7 @@ impl Transfers {
                 // Native response verification requires an authenticated membership lease.
                 let granting = scope.clock().now();
                 let native = if let Some(membership) = &membership {
-                    self.accept_native(&request, plan, membership, landing, scope)
+                    self.accept_native(&request, plan, membership, scope)
                         .await?
                 } else {
                     None
@@ -2738,24 +2546,6 @@ mod tests {
             assert_eq!(ours, theirs);
         }
 
-        /// An admitted grant dropped before `send_native` takes it (the
-        /// request failed, was shed, or answers over HTTP) is released, so
-        /// the receiver's grant does not expire and break its link.
-        #[test]
-        fn dropped_admitted_grant_is_released() {
-            use crate::rdma::links::tests::{grant_to_b, link_up, was_released, world};
-            let mut w = world();
-            let env = w.env.clone();
-            link_up(&env, &mut w);
-            let (pending, grant) = grant_to_b(&env, &mut w, 3);
-            drop(GrantRelease {
-                links: &w.b.links,
-                peer: w.a.links.local().clone(),
-                grant: Some(grant),
-            });
-            assert!(was_released(&mut w, &pending));
-        }
-
         #[test]
         fn native_subdeadline_preserves_parent_deadline_and_cancellation() {
             let scope =
@@ -2825,15 +2615,12 @@ mod tests {
         #[derive(Clone, Copy, Default)]
         struct PageCase {
             reverse: bool,
-            relayed: bool,
             /// The sender's membership puts the sender in this Site.
             sender_site: Option<&'static str>,
             /// The receiver's membership puts the sender in this Site.
             receiver_site: Option<&'static str>,
             /// The sender's link breaks before it writes.
             sender_down: bool,
-            /// The receiver grants a slot of a simulated GPU's landing buffer.
-            landing: bool,
             /// The receiver's ciphertext share for the page's cache is held in full
             /// until the end of the exchange.
             ciphertext_full: bool,
@@ -2844,8 +2631,6 @@ mod tests {
             result: Result<Vec<u8>>,
             /// The received ciphertext was still in registered memory.
             registered: bool,
-            /// The page landed in the GPU landing buffer.
-            landed: bool,
             /// Free buffers while the response was still held.
             held: (Option<usize>, Option<usize>),
             sent: Result<bool>,
@@ -2961,55 +2746,12 @@ mod tests {
                 },
                 ciphertext: page,
             };
-            let path = if case.relayed {
-                vec![
-                    signers[0].node().clone(),
-                    signers[2].node().clone(),
-                    signers[1].node().clone(),
-                ]
-            } else {
-                vec![
-                    signers[1].node().clone(),
-                    signers[0].node().clone(),
-                    signers[2].node().clone(),
-                ]
-            };
+            let path = vec![signers[0].node().clone(), signers[2].node().clone()];
             let mut head = p::response_head(&response, &[4; 32], &path).unwrap();
-            p::push(&mut head, "racer-receiver", &path[1].0);
-            let original = Arc::new(
-                signers[if case.relayed { 1 } else { 2 }]
-                    .sign(head)
-                    .unwrap(),
-            );
-            let mut hops = vec![];
-            if case.relayed {
-                let mut hop = MessageHead {
-                    start: StartLine::Request {
-                        method: "POST".into(),
-                        target: "/racer/peer/v1/hop".into(),
-                    },
-                    headers: vec![],
-                };
-                p::push(&mut hop, "racer-kind", "response-hop");
-                p::push(&mut hop, "content-length", 0);
-                p::push_binary(
-                    &mut hop,
-                    "racer-original",
-                    &signed_digest(&original).unwrap(),
-                );
-                p::push_binary(
-                    &mut hop,
-                    "racer-previous",
-                    &signed_digest(&original).unwrap(),
-                );
-                p::push_binary(&mut hop, "racer-request-binding", &[4; 32]);
-                p::push(&mut hop, "racer-response-path", p::nodes(&path).unwrap());
-                p::push(&mut hop, "racer-reverse-index", 0);
-                p::push(&mut hop, "racer-receiver", &signers[0].node().0);
-                hops.push(signers[2].sign(hop).unwrap());
-            }
+            p::push(&mut head, "racer-receiver", &path[0].0);
+            let original = Arc::new(signers[2].sign(head).unwrap());
             let response = SignedResponse {
-                authentication: ForwardedHead { original, hops },
+                authentication: ForwardedHead { original },
                 response,
             };
             let binding = Binding {
@@ -3022,26 +2764,12 @@ mod tests {
             };
             let sender_membership = page_membership(&signers, case.sender_site);
             let receiver_membership = page_membership(&signers, case.receiver_site);
-            let gpu = case.landing.then(|| {
-                let helper = crate::gpu::testing::helper(&[None]);
-                let bytes = (crate::rdma::BUFFER_LEN as u64)
-                    .next_multiple_of(crate::config::GPU_STAGING_UNIT);
-                crate::rdma::links::tests::attach_landing(&env, &mut w, &helper, bytes);
-                assert!(w.a.links.has_landing(RailId(7), 0));
-                helper
-            });
             // The receiver grants in-band and names the grant in its signed Accept.
             let links = receiver.links.as_ref().unwrap();
             let pending = crate::rdma::links::tests::drive(&mut w.a.owner, &mut w.b.owner, async {
-                if case.landing {
-                    links
-                        .grant_landing(signers[2].node(), RailId(7), binding.transfer, 0, &scope)
-                        .await
-                } else {
-                    links
-                        .grant(signers[2].node(), RailId(7), binding.transfer, &scope)
-                        .await
-                }
+                links
+                    .grant(signers[2].node(), RailId(7), binding.transfer, &scope)
+                    .await
             })
             .unwrap();
             let accept = binding
@@ -3109,9 +2837,9 @@ mod tests {
                         crate::peer::protocol::chains(&received.connection)?,
                     )?;
                     let Some(control) = control else {
-                        // Plain HTTP: the sender released the grant.
-                        let arrival = std::future::poll_fn(|cx| pending.poll_arrival(cx)).await;
-                        released.set(matches!(arrival, Ok(rdma_verbs::Arrival::Released)));
+                        // Plain HTTP: there is no in-band release. The
+                        // receiver revokes the grant at its deadline.
+                        released.set(false);
                         let (mut connection, body) = receiver
                             .read_ciphertext(received.connection, None, length, &scope)
                             .await?;
@@ -3219,35 +2947,17 @@ mod tests {
                     ..
                 })) if ciphertext.is_registered()
             );
-            let landed = matches!(&result, Ok(RelayResponse::Landed(_)));
             let result = result.map(|response| match response {
                 RelayResponse::Complete(SignedResponse {
                     response: PeerResponse::Page { ciphertext, .. },
                     ..
                 }) => ciphertext.bytes().to_vec(),
-                RelayResponse::Landed(landed) => {
-                    // Read what the NIC wrote, through the landing dma-buf.
-                    use std::os::unix::fs::FileExt;
-                    assert_eq!(landed.envelope.ciphertext_length, 144);
-                    let buffer = w.a.links.node().landing(RailId(7), 0).unwrap();
-                    let file = std::fs::File::from(
-                        rdma_verbs::DmabufMemory::fd(&*buffer)
-                            .try_clone_to_owned()
-                            .unwrap(),
-                    );
-                    let mut bytes = vec![0; landed.landed.len() as usize];
-                    file.read_exact_at(&mut bytes, landed.landed.offset())
-                        .unwrap();
-                    bytes
-                }
                 _ => panic!("expected page"),
             });
-            drop(gpu);
             crate::rdma::links::tests::pump(&mut w.a.owner, &mut w.b.owner);
             PageOutcome {
                 result,
                 registered,
-                landed,
                 held,
                 sent,
                 completed: sender.native_completed.get(),
@@ -3260,6 +2970,31 @@ mod tests {
                 ciphertext_waits: receiver_metrics
                     .count(crate::telemetry::Event::PeerReceiveCiphertextWaits),
             }
+        }
+
+        /// Complete the receiver's grant with a real write so its buffer is
+        /// free for the next case. A failed `finish` consumes the pending
+        /// receive, so this uses the signed grant header directly.
+        fn release_grant(
+            w: &mut crate::rdma::links::tests::World,
+            peer: &NodeId,
+            pending: &crate::rdma::PendingReceive,
+            transfer: TransferId,
+            scope: &RequestScope,
+        ) {
+            use base64::Engine;
+            let header = base64::engine::general_purpose::STANDARD
+                .decode(pending.header_value())
+                .unwrap();
+            let grant = crate::rdma::AuthenticatedGrant::decode(&header, RailId(7), transfer)
+                .expect("grant header");
+            let page = crate::rdma::links::tests::page(&w.b.admission, 35, 1);
+            let _ = crate::rdma::links::tests::drive(
+                &mut w.a.owner,
+                &mut w.b.owner,
+                w.b.links.send(peer, &grant, &page, scope),
+            );
+            crate::rdma::links::tests::pump(&mut w.a.owner, &mut w.b.owner);
         }
 
         fn page_bytes(result: &Result<Vec<u8>>) -> Vec<u8> {
@@ -3294,12 +3029,11 @@ mod tests {
         fn simulated_link_grant_in_request_and_complete_both_directions() {
             let env = racer_io::Env::host();
             for reverse in [false, true] {
-                for relayed in [false, true] {
+                {
                     let outcome = page_roundtrip(
                         &env,
                         PageCase {
                             reverse,
-                            relayed,
                             ..PageCase::default()
                         },
                     );
@@ -3323,65 +3057,14 @@ mod tests {
         }
 
         #[test]
-        /// A landing grant over a ready link: the sender writes into the
-        /// receiver's GPU landing buffer, the receiver checks the signed head
-        /// for exactly this page and returns it as landed, and no host buffer
-        /// is used on the receiver.
-        fn simulated_landing_grant_lands_the_page_in_gpu_memory() {
-            let env = racer_io::Env::host();
-            for reverse in [false, true] {
-                let outcome = page_roundtrip(
-                    &env,
-                    PageCase {
-                        reverse,
-                        landing: true,
-                        ..PageCase::default()
-                    },
-                );
-                assert_eq!(page_bytes(&outcome.result), vec![0x5a; 144]);
-                assert!(outcome.landed && !outcome.registered);
-                assert_eq!(outcome.sent, Ok(true));
-                assert_eq!(
-                    (outcome.completed, outcome.fallbacks, outcome.completions),
-                    (1, 0, 1)
-                );
-                // No host receive buffer was used.
-                assert_eq!(outcome.held, (Some(2), Some(2)));
-                assert_eq!(outcome.free, (Some(2), Some(2)));
-            }
-        }
-
-        #[test]
-        /// The sender may still answer a landing grant over HTTP (here its
-        /// link is down): the page arrives in host memory as usual.
-        fn simulated_landing_grant_falls_back_to_http() {
-            let env = racer_io::Env::host();
-            let outcome = page_roundtrip(
-                &env,
-                PageCase {
-                    landing: true,
-                    sender_down: true,
-                    ..PageCase::default()
-                },
-            );
-            assert_eq!(page_bytes(&outcome.result), vec![0x5a; 144]);
-            assert!(!outcome.landed);
-            assert_eq!(
-                (outcome.completed, outcome.fallbacks, outcome.completions),
-                (0, 1, 0)
-            );
-        }
-
-        #[test]
-        fn simulated_sender_rejects_cross_site_and_releases_the_grant() {
+        fn simulated_sender_rejects_cross_site_and_leaves_the_grant() {
             let env = racer_io::Env::host();
             for site in ["site2", ""] {
-                for (reverse, relayed) in [(false, false), (true, true)] {
+                for reverse in [false, true] {
                     let outcome = page_roundtrip(
                         &env,
                         PageCase {
                             reverse,
-                            relayed,
                             sender_site: Some(site),
                             ..PageCase::default()
                         },
@@ -3389,12 +3072,16 @@ mod tests {
                     assert_eq!(page_bytes(&outcome.result), vec![0x5a; 144]);
                     assert_eq!(outcome.sent, Ok(false));
                     assert_eq!(outcome.declined, 1, "the declined send is counted");
-                    assert!(outcome.released, "the receiver's grant is released");
+                    assert!(!outcome.released, "there is no in-band release");
                     assert_eq!(
                         (outcome.completed, outcome.fallbacks, outcome.completions),
                         (0, 0, 0)
                     );
-                    assert_eq!(outcome.free, (Some(2), Some(2)));
+                    assert_eq!(
+                        outcome.free,
+                        (Some(1), Some(2)),
+                        "grant held until deadline"
+                    );
                 }
             }
         }
@@ -3485,7 +3172,7 @@ mod tests {
             let accept = |w: &mut crate::rdma::links::tests::World, scope: &RequestScope| {
                 crate::rdma::links::tests::drive(&mut w.a.owner, &mut w.b.owner, async {
                     receiver
-                        .accept_native(&signed, plan, &membership, None, scope)
+                        .accept_native(&signed, plan, &membership, scope)
                         .await
                         .map(|native| native.map(|(_, _, _, pending)| pending))
                 })
@@ -3501,7 +3188,7 @@ mod tests {
             // None free: deferred without parking or taking a buffer.
             let mut cx = Context::from_waker(futures::task::noop_waker_ref());
             let mut deferred_accept =
-                Box::pin(receiver.accept_native(&signed, plan, &membership, None, &ahead));
+                Box::pin(receiver.accept_native(&signed, plan, &membership, &ahead));
             let Poll::Ready(result) = deferred_accept.as_mut().poll(&mut cx) else {
                 panic!("an ahead page must not park while the pool is low");
             };
@@ -3510,13 +3197,12 @@ mod tests {
             assert_eq!(deferred(), 1);
             assert_eq!(links.grant_waiters(), 0);
             // A head parks for a buffer instead.
-            let mut parked =
-                Box::pin(receiver.accept_native(&signed, plan, &membership, None, &head));
+            let mut parked = Box::pin(receiver.accept_native(&signed, plan, &membership, &head));
             assert!(parked.as_mut().poll(&mut cx).is_pending());
             drop(parked);
             // So does an ahead page that would not hold its buffer.
             let mut plain =
-                Box::pin(receiver.accept_native(&signed, plan, &membership, None, &ahead_plain));
+                Box::pin(receiver.accept_native(&signed, plan, &membership, &ahead_plain));
             assert!(plain.as_mut().poll(&mut cx).is_pending());
             drop(plain);
             assert_eq!(deferred(), 1);
@@ -3563,8 +3249,7 @@ mod tests {
                 queued.push(grant);
             }
             let plan = TransportPlan::Rdma { rail: RailId(7) };
-            let mut accept =
-                Box::pin(receiver.accept_native(&signed, plan, &membership, None, &scope));
+            let mut accept = Box::pin(receiver.accept_native(&signed, plan, &membership, &scope));
             let Poll::Ready(accepted) = accept.as_mut().poll(&mut cx) else {
                 panic!("a backed-up owner must not make the receiver wait");
             };
@@ -3689,14 +3374,8 @@ mod tests {
                         &scope,
                     )
                     .unwrap();
-                let grant = crate::rdma::AuthenticatedGrant {
-                    link: pending.link(),
-                    tag: pending.tag(),
-                    length: crate::rdma::MAX_CIPHERTEXT as u32,
-                    rail: RailId(7),
-                    transfer: binding.transfer,
-                };
                 if !reclaimed {
+                    release_grant(&mut w, &a, &pending, binding.transfer, &scope);
                     let result = drive(
                         &mut w.a.owner,
                         &mut w.b.owner,
@@ -3704,7 +3383,6 @@ mod tests {
                     );
                     assert!(matches!(result, Err(Error::Overloaded)));
                     assert_eq!(admission.used(ResourceClass::Ciphertext), used);
-                    w.b.links.release(&a, &grant);
                 } else {
                     // Admission passes; the lost arrival then fails `Io`.
                     let (epoch, _) = w.a.links.ready(&b, RailId(7)).unwrap();
@@ -3799,21 +3477,14 @@ mod tests {
                         &scope,
                     )
                     .unwrap();
-                let grant = crate::rdma::AuthenticatedGrant {
-                    link: pending.link(),
-                    tag: pending.tag(),
-                    length: crate::rdma::MAX_CIPHERTEXT as u32,
-                    rail: RailId(7),
-                    transfer: binding.transfer,
-                };
                 if mutation < 4 {
+                    release_grant(&mut w, &a, &pending, binding.transfer, &scope);
                     let result = drive(
                         &mut w.a.owner,
                         &mut w.b.owner,
                         pending.finish(&verified, envelope.clone(), &admission, None, &scope),
                     );
                     assert!(matches!(result, Err(Error::Unauthorized)), "{mutation}");
-                    w.b.links.release(&a, &grant);
                 } else {
                     // The link breaks after the sender's completion: the page is
                     // lost and the request fails with `Io`, never a fallback.

@@ -233,6 +233,15 @@ func planInstall(ctx context.Context, env *component.Env, plan *component.Plan, 
 		return plan, component.NotReadyAfter(reasonOriginInvalid, withWarning("Racer origins invalid for ClusterCache "+strings.Join(invalid, "; ")), time.Minute), nil
 	}
 
+	oversized, err := oversizedPools(ctx, env)
+	if err != nil {
+		return nil, component.Result{}, err
+	}
+
+	if len(oversized) != 0 {
+		return plan, component.NotReadyAfter(reasonPoolTooLarge, poolTooLargeMessage(oversized), time.Minute), nil
+	}
+
 	if originsWaiting {
 		// Legacy origin DaemonSets stay until every dataplane Pod reads
 		// origins in-process; their workloads are watched, but the rollout

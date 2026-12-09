@@ -22,15 +22,13 @@ use std::{
 };
 
 use futures::task::AtomicWaker;
-use page_alloc::{Pressure, SAMPLE_PERIOD};
 
 use crate::{
-    DeviceMemory, Endpoint, Error, Guard, GuardOwner, PortInfo, Result, Selection,
+    Endpoint, Error, Guard, GuardOwner, PortInfo, Result, Selection,
     channel::{self, Completer, Op, op},
     ffi::{self, Access, NativeDevice, NativeRegion, RegisterWake, Registering},
     link::{self, Break, Epoch, Granted, Limits, Link, Phase, Role, Source},
     pool::{BufferState, Pool, PoolShared, Tally},
-    sizing::{Growth, PoolSizing, PoolSizings, RailSizing, SizingStats},
 };
 
 /// Commands each worker may queue before [`Error::Overloaded`].
@@ -46,7 +44,7 @@ pub const BACKOFF_MAX: Duration = Duration::from_secs(5);
 /// A link ready this long resets its backoff.
 pub const BACKOFF_RESET: Duration = Duration::from_secs(60);
 
-pub use link::{EXPOSED_GRACE, SETUP_TIMEOUT};
+pub use link::SETUP_TIMEOUT;
 
 /// Why the owner tore down (or started closing) a link. Counted per node,
 /// see [`Client::link_breaks`].
@@ -74,27 +72,21 @@ pub enum BreakReason {
     /// overload). Retries after [`BACKOFF_MIN`] without escalating.
     Declined,
 
-    /// An exposed grant outlived its deadline plus [`EXPOSED_GRACE`], so the
-    /// link started a graceful `Close`. Also counted as [`Self::Closed`]
-    /// once the close finishes.
-    GrantExpired,
-
     /// The link's device was removed (for example an Azure VF hot-unplug).
-    /// The rail stays down for the rest of the round; no backoff, because
-    /// no new link starts on it until the caller reactivates.
+    /// The rail stays down for the rest of the process; no backoff, because
+    /// no new link starts on it.
     DeviceLost,
 }
 
 impl BreakReason {
     /// Every reason, in counter index order.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 7] = [
         Self::Error,
         Self::Timeout,
         Self::PeerClosed,
         Self::Closed,
         Self::Abandoned,
         Self::Declined,
-        Self::GrantExpired,
         Self::DeviceLost,
     ];
 
@@ -167,9 +159,6 @@ pub struct Setup {
     /// This QP's address.
     pub endpoint: Endpoint,
 
-    /// Receives the peer may consume before credits come back.
-    pub recv_credits: u32,
-
     /// Max grants the sender of this setup accepts on the link. Each side
     /// holds at most `min(local, peer)` outstanding grants.
     pub grants_per_link: u32,
@@ -211,28 +200,12 @@ pub struct NodeConfig {
     /// Max concurrent grants either side may hold, per link.
     pub grants_per_link: u32,
 
-    /// A ready link with no grant, write, or release this long closes.
+    /// A ready link with no grant or write this long closes.
     pub idle: Duration,
 
     /// Charged for every native object of this activation; leaks with any
-    /// leaked object. With [`NodeConfig::growth`] it covers only the first
-    /// block of each pool; later blocks carry their own charge.
+    /// leaked object.
     pub guard: Guard,
-
-    /// Size each device's pool to demand: register one block at activation
-    /// and add or drop blocks up to `pool_bytes` as demand changes. `None`
-    /// registers `pool_bytes` at activation and keeps it.
-    pub growth: Option<Growth>,
-}
-
-/// How a command names its link.
-#[derive(Clone, Copy)]
-enum LinkMatch {
-    /// The QP incarnation.
-    Epoch(Epoch),
-
-    /// The handshake link id.
-    Id(u64),
 }
 
 /// Owner commands.
@@ -257,18 +230,9 @@ enum Command {
         done: Completer<()>,
     },
 
-    AttachDevice {
-        rail: u16,
-        id: u32,
-        memory: DeviceMemory,
-        done: Completer<usize>,
-    },
-
     Grant {
         key: LinkKey,
         epoch: Epoch,
-        device: Option<u32>,
-        transfer: [u8; 16],
         length: u32,
         deadline: Instant,
         /// Park until then if every grant slot or buffer is held
@@ -281,15 +245,11 @@ enum Command {
         key: LinkKey,
         epoch: Epoch,
         tag: u32,
+        rkey: u32,
+        addr: u64,
+        remote_len: u32,
         source: Source,
         deadline: Instant,
-        done: Completer<()>,
-    },
-
-    Release {
-        key: LinkKey,
-        link: LinkMatch,
-        tag: u32,
         done: Completer<()>,
     },
 
@@ -348,45 +308,19 @@ struct Cached {
     links: Arc<LinkMap>,
 }
 
-fn pressure_code(pressure: Pressure) -> u8 {
-    match pressure {
-        Pressure::Normal => 0,
-        Pressure::Elevated => 1,
-        Pressure::Critical => 2,
-    }
-}
-
-fn pressure_of(code: u8) -> Pressure {
-    match code {
-        0 => Pressure::Normal,
-        1 => Pressure::Elevated,
-        _ => Pressure::Critical,
-    }
-}
-
 /// A rail's host page pool as clients see it.
 struct RailPool {
-    /// Free and total buffers of the active blocks, and the room to grow.
+    /// Free and total buffers.
     tally: Arc<Tally>,
 
-    /// Active blocks only: a draining block deregisters once nothing else
-    /// holds it.
-    blocks: Vec<Arc<PoolShared>>,
-
-    /// Set when the pool is sized to demand.
-    sizing: Option<Arc<SizingStats>>,
+    shared: Arc<PoolShared>,
 }
 
 impl RailPool {
-    fn of(pool: &Pool, sizing: Option<&RailSizing>) -> Self {
+    fn of(pool: &Pool) -> Self {
         Self {
             tally: pool.tally().clone(),
-            blocks: pool
-                .blocks()
-                .filter(|shared| !shared.is_draining())
-                .cloned()
-                .collect(),
-            sizing: sizing.map(|s| s.stats().clone()),
+            shared: pool.shared_arc(),
         }
     }
 }
@@ -395,19 +329,8 @@ impl RailPool {
 struct NodeShared {
     links: Snapshot,
 
-    /// Host page pools by rail, republished when blocks change.
+    /// Host page pools by rail.
     pools: RwLock<BTreeMap<u16, RailPool>>,
-
-    /// Activations whose [`Self::pools`] were installed, bumped under its
-    /// write lock, so a reader holding the read lock sees the round of the
-    /// table it reads.
-    pools_round: AtomicU64,
-
-    /// [`Client::set_pool_pressure`] as `Pressure as u8`.
-    pool_pressure: AtomicU8,
-
-    /// Device pools by rail and pool id, once attached.
-    device_pools: RwLock<BTreeMap<(u16, u32), Arc<PoolShared>>>,
 
     /// Write source prefetch by rail, for window-mode devices. The owner
     /// withdraws an entry under the write lock before dropping its implicit
@@ -427,6 +350,9 @@ struct NodeShared {
     /// Rails whose device was lost this round, cleared when the round's
     /// devices are freed.
     lost: Mutex<Vec<u16>>,
+
+    /// A device was lost: the node never reopens in this process.
+    disabled: AtomicBool,
 
     /// Rails a caller reported lost ([`Client::report_lost`]), not yet
     /// applied.
@@ -626,14 +552,12 @@ pub fn node(workers: usize) -> Result<(Vec<Client>, OwnerPort)> {
     let shared = Arc::new(NodeShared {
         links: Snapshot::new(),
         pools: RwLock::new(BTreeMap::new()),
-        pools_round: AtomicU64::new(0),
-        pool_pressure: AtomicU8::new(0),
-        device_pools: RwLock::new(BTreeMap::new()),
         prefetch: RwLock::new(BTreeMap::new()),
         breaks: Mutex::new(Vec::new()),
         break_counts: Default::default(),
         device_losses: AtomicU64::new(0),
         lost: Mutex::new(Vec::new()),
+        disabled: AtomicBool::new(false),
         reported_lost: Mutex::new(Vec::new()),
         retain: Mutex::new(None),
         closed: AtomicBool::new(false),
@@ -756,8 +680,7 @@ impl Client {
         counts
     }
 
-    /// Links broken (or, for [`BreakReason::GrantExpired`], closed) for
-    /// `reason` since the node started.
+    /// Links broken for `reason` since the node started.
     pub fn link_breaks(&self, reason: BreakReason) -> u64 {
         self.shared.break_counts[reason as usize].load(Ordering::Relaxed)
     }
@@ -808,21 +731,13 @@ impl Client {
         })
     }
 
-    /// Receiver: bind a window of `length` bytes over a free page buffer and
-    /// send `Grant`. Resolves once the `Grant` is posted.
-    pub fn grant(
-        &self,
-        key: LinkKey,
-        epoch: Epoch,
-        transfer: [u8; 16],
-        length: u32,
-        deadline: Instant,
-    ) -> Op<Granted> {
+    /// Receiver: bind a window of `length` bytes over a free page buffer.
+    /// Resolves once the bind completes, with the rkey and address the
+    /// signed HTTP grant must carry.
+    pub fn grant(&self, key: LinkKey, epoch: Epoch, length: u32, deadline: Instant) -> Op<Granted> {
         self.submit(|done| Command::Grant {
             key,
             epoch,
-            device: None,
-            transfer,
             length,
             deadline,
             park: None,
@@ -834,7 +749,7 @@ impl Client {
     /// or every buffer of its rail's pool is held, the request parks in the
     /// owner until one frees or `until` passes, instead of failing
     /// `Overloaded` at once. Parked requests are served in arrival order per
-    /// rail, from the owner's poll that sees the release, so a freed buffer
+    /// rail, from the owner's poll that sees the write, so a freed buffer
     /// goes to the oldest waiter that can use it. A request still parked at
     /// `until` fails `Overloaded`; one whose link broke fails `Unavailable`;
     /// dropping the op withdraws it without taking a buffer. The grant
@@ -844,7 +759,6 @@ impl Client {
         &self,
         key: LinkKey,
         epoch: Epoch,
-        transfer: [u8; 16],
         length: u32,
         deadline: Instant,
         until: Instant,
@@ -852,8 +766,6 @@ impl Client {
         self.submit(|done| Command::Grant {
             key,
             epoch,
-            device: None,
-            transfer,
             length,
             deadline,
             park: Some(until),
@@ -897,60 +809,18 @@ impl Client {
         self.worker.is_pending() && stats.since_pass() >= threshold
     }
 
-    /// Receiver: like [`Self::grant`], but over a free buffer of the rail's
-    /// device pool `id` (see [`Self::attach_device`]). The arrival is
-    /// [`crate::Arrival::Device`]. The fence is the same: the page is handed
-    /// out only after the peer's write completion and the window's signaled
-    /// invalidation, so the peer can no longer write it. Fails with
-    /// `Unavailable` if the rail has no device pool `id`, and `Overloaded`
-    /// if no buffer of it is free. Nothing falls back to host memory.
+    /// Sender: write `source` into the peer's signed grant with immediate.
+    /// Resolves on the send completion. Dropping the op does not cancel a
+    /// posted write.
     #[allow(clippy::too_many_arguments)]
-    pub fn grant_device(
-        &self,
-        key: LinkKey,
-        epoch: Epoch,
-        id: u32,
-        transfer: [u8; 16],
-        length: u32,
-        deadline: Instant,
-    ) -> Op<Granted> {
-        self.submit(|done| Command::Grant {
-            key,
-            epoch,
-            device: Some(id),
-            transfer,
-            length,
-            deadline,
-            park: None,
-            done,
-        })
-    }
-
-    /// Register `memory` (a dma-buf, such as GPU memory) on `rail` as its
-    /// device pool `id`, split into page buffers of the node's buffer
-    /// length. A rail may hold several device pools with different ids (one
-    /// per GPU, say); each id once per rail per round, after
-    /// [`Self::activate`]. Resolves to the number of device buffers. The
-    /// memory stays registered until the node drains, and the node holds
-    /// `memory` until then; it is never read or written by the CPU. The
-    /// registration runs on a helper thread; the owner keeps serving.
-    pub fn attach_device(&self, rail: u16, id: u32, memory: DeviceMemory) -> Op<usize> {
-        self.submit(|done| Command::AttachDevice {
-            rail,
-            id,
-            memory,
-            done,
-        })
-    }
-
-    /// Sender: write `source` into the peer's grant `tag` with immediate,
-    /// waiting for its `Grant` until `deadline`. Resolves on the send
-    /// completion. Dropping the op does not cancel a posted write.
     pub fn write(
         &self,
         key: LinkKey,
         epoch: Epoch,
         tag: u32,
+        rkey: u32,
+        addr: u64,
+        remote_len: u32,
         source: Source,
         deadline: Instant,
     ) -> Op<()> {
@@ -958,6 +828,9 @@ impl Client {
             key,
             epoch,
             tag,
+            rkey,
+            addr,
+            remote_len,
             source,
             deadline,
             done,
@@ -988,31 +861,6 @@ impl Client {
         // SAFETY: the owner withdraws the entry under the write lock before
         // it drops the region, and this read lock is held across the call.
         unsafe { prefetcher.run(bytes) }.map(|()| true)
-    }
-
-    /// Sender: decline the peer's grant `tag`. Resolves on the send
-    /// completion.
-    pub fn release(&self, key: LinkKey, epoch: Epoch, tag: u32) -> Op<()> {
-        self.submit(|done| Command::Release {
-            key,
-            link: LinkMatch::Epoch(epoch),
-            tag,
-            done,
-        })
-    }
-
-    /// Sender: decline the peer's grant `tag` on whichever current link of
-    /// `key` carries handshake id `link_id`, without consulting the
-    /// snapshot. The owner resolves the link, so a snapshot that lags a
-    /// just-ready link cannot skip the release. Fails `Unavailable` if no
-    /// ready link of `key` has that id.
-    pub fn release_link(&self, key: LinkKey, link_id: u64, tag: u32) -> Op<()> {
-        self.submit(|done| Command::Release {
-            key,
-            link: LinkMatch::Id(link_id),
-            tag,
-            done,
-        })
     }
 
     /// Break the link now (QP to ERR and destroy) and back off. Outstanding
@@ -1046,69 +894,27 @@ impl Client {
     pub fn buffers(&self, rail: u16, state: BufferState) -> Option<usize> {
         let pools = self.shared.pools.try_read().ok()?;
         let pool = pools.get(&rail)?;
-        Some(pool.blocks.iter().map(|block| block.count_in(state)).sum())
+        Some(pool.shared.count_in(state))
     }
 
     /// Free and total page buffers of `rail`'s host pool, a snapshot that may
-    /// be stale by the time it is used. Both include the buffers a pool sized
-    /// to demand may still register: up to its ceiling without pressure, at
-    /// most one block above use under [`Pressure::Elevated`], and none under
-    /// [`Pressure::Critical`] or while growth waits to retry. `None` without
-    /// that pool, or while the pool table is being changed.
+    /// be stale by the time it is used. `None` without that pool, or while
+    /// the pool table is being changed.
     pub fn free_buffers(&self, rail: u16) -> Option<(usize, usize)> {
         let pools = self.shared.pools.try_read().ok()?;
         Some(pools.get(&rail)?.tally.free_and_total())
     }
 
-    /// How `rail`'s host pool is sized to demand. `None` without that pool,
-    /// or when it was activated without [`NodeConfig::growth`].
-    pub fn pool_sizing(&self, rail: u16) -> Option<PoolSizing> {
-        let pools = self.shared.pools.try_read().ok()?;
-        Some(pools.get(&rail)?.sizing.as_ref()?.snapshot())
-    }
-
-    /// How every rail's host pool is sized to demand, from one read of the
-    /// pool table, so the rails and their round always belong together.
-    /// Rails activated without [`NodeConfig::growth`] are left out. `None`
-    /// while the pool table is being changed.
-    pub fn pool_sizings(&self) -> Option<PoolSizings> {
-        let pools = self.shared.pools.try_read().ok()?;
-        Some(PoolSizings {
-            round: self.shared.pools_round.load(Ordering::Relaxed),
-            rails: pools
-                .iter()
-                .filter_map(|(rail, pool)| Some((*rail, pool.sizing.as_ref()?.snapshot())))
-                .collect(),
-        })
-    }
-
-    /// Memory pressure for pools sized to demand: under pressure they keep
-    /// less spare capacity, release it sooner, and report less room to grow
-    /// in [`Self::free_buffers`]; the owner republishes it on its next pass.
-    pub fn set_pool_pressure(&self, pressure: Pressure) {
-        let code = pressure_code(pressure);
-        if self.shared.pool_pressure.swap(code, Ordering::Relaxed) != code {
-            self.shared.owner.wake();
-        }
-    }
-
-    /// Page buffers of `rail`'s device pool `id` in `state`, for
-    /// diagnostics. `None` without that device pool.
-    pub fn device_buffers(&self, rail: u16, id: u32, state: BufferState) -> Option<usize> {
-        let pools = self.shared.device_pools.try_read().ok()?;
-        Some(pools.get(&(rail, id))?.count_in(state))
-    }
-
     /// Devices lost since the node started: each one broke every link on its
     /// rail with [`BreakReason::DeviceLost`]. A caller that sees this grow
-    /// should [`Self::close`] the round and reactivate once the device is
-    /// back.
+    /// should [`Self::close`] the round. A lost device disables RDMA for the
+    /// rest of the process.
     pub fn device_losses(&self) -> u64 {
         self.shared.device_losses.load(Ordering::Relaxed)
     }
 
     /// Rails whose device was lost this round. New links on them fail with
-    /// [`Error::Unavailable`] until the round is closed and reactivated.
+    /// [`Error::Unavailable`] for the rest of the process.
     pub fn lost_rails(&self) -> Vec<u16> {
         self.shared
             .lost
@@ -1122,6 +928,7 @@ impl Client {
     /// own removal (see [`Self::device_losses`]). Report before
     /// [`Self::close`] so the round does not wait for pages no NIC can reach.
     pub fn report_lost(&self, rail: u16) {
+        self.shared.disabled.store(true, Ordering::Release);
         self.shared
             .reported_lost
             .lock()
@@ -1148,8 +955,8 @@ impl Client {
     }
 
     /// Why the closed round has not drained yet, or `None` when it has (or
-    /// is not closed). Lets a caller waiting to reactivate say what it is
-    /// waiting for.
+    /// is not closed). Lets a caller waiting to reactivate an
+    /// inventory-changed node say what it is waiting for.
     pub fn drain_blocker(&self) -> Option<DrainBlocker> {
         if !self.closed() || self.drained() {
             return None;
@@ -1158,9 +965,12 @@ impl Client {
     }
 
     /// Start a new round after [`Self::close`]. `Overloaded` until drained;
-    /// `Unavailable` once the owner is gone.
+    /// `Unavailable` once the owner is gone or a device was lost, because a
+    /// lost device is only recovered by restarting the process.
     pub fn reopen(&self) -> Result<()> {
-        if !self.shared.alive.load(Ordering::Acquire) {
+        if !self.shared.alive.load(Ordering::Acquire)
+            || self.shared.disabled.load(Ordering::Acquire)
+        {
             return Err(Error::Unavailable);
         }
 
@@ -1227,17 +1037,6 @@ struct Activation {
     done: Completer<Vec<Selection>>,
 }
 
-/// A device pool registration in flight.
-struct Attaching {
-    rail: u16,
-
-    id: u32,
-
-    registering: Option<Registering>,
-
-    done: Completer<usize>,
-}
-
 /// A link being destroyed.
 struct Dying {
     key: LinkKey,
@@ -1294,9 +1093,6 @@ pub struct Owner {
     /// An activation whose page pools are registering off this thread.
     activating: Option<Activation>,
 
-    /// Device pools registering off this thread.
-    attaching: Vec<Attaching>,
-
     backoff: BTreeMap<LinkKey, Backoff>,
 
     /// Rails whose device was removed this round.
@@ -1327,15 +1123,6 @@ pub struct Owner {
 
     /// No parked request expires before this; `None` with none parked.
     park_expiry: Option<Instant>,
-
-    /// Block size and charge of the round's pools when sized to demand.
-    growth: Option<Growth>,
-
-    /// Demand sizing of each rail's host pool, with [`Self::growth`].
-    sizing: BTreeMap<u16, RailSizing>,
-
-    /// Most buffers a pool sized to demand may hold.
-    pool_buffers: usize,
 }
 
 /// A grant request parked until a grant slot or page buffer frees.
@@ -1343,8 +1130,6 @@ struct Waiter {
     key: LinkKey,
 
     epoch: Epoch,
-
-    transfer: [u8; 16],
 
     length: u32,
 
@@ -1354,36 +1139,6 @@ struct Waiter {
     until: Instant,
 
     done: Completer<Granted>,
-}
-
-/// Parked requests in `queue` that a free buffer would let through: each
-/// ready link's live waiters, up to its free grant slots. A request blocked
-/// by its link's grant cap, or whose link is gone, would take no buffer.
-fn buffer_waiters(
-    queue: &VecDeque<Waiter>,
-    links: &BTreeMap<LinkKey, Link>,
-    now: Instant,
-) -> usize {
-    let mut slots: BTreeMap<LinkKey, usize> = BTreeMap::new();
-
-    queue
-        .iter()
-        .filter(|waiter| now < waiter.until && !waiter.done.is_abandoned())
-        .filter(|waiter| {
-            let Some(link) = links
-                .get(&waiter.key)
-                .filter(|link| link.epoch() == waiter.epoch && link.phase() == Phase::Ready)
-            else {
-                return false;
-            };
-            let free = slots
-                .entry(waiter.key)
-                .or_insert_with(|| link.free_grant_slots());
-            let counted = *free > 0;
-            *free = free.saturating_sub(1);
-            counted
-        })
-        .count()
 }
 
 impl Owner {
@@ -1409,7 +1164,6 @@ impl Owner {
             quota: None,
             settings: None,
             activating: None,
-            attaching: Vec::new(),
             backoff: BTreeMap::new(),
             lost: std::collections::BTreeSet::new(),
             next_epoch: 1,
@@ -1421,9 +1175,6 @@ impl Owner {
             commands: Vec::new(),
             waiters: BTreeMap::new(),
             park_expiry: None,
-            growth: None,
-            sizing: BTreeMap::new(),
-            pool_buffers: 0,
         }
     }
 
@@ -1499,16 +1250,6 @@ impl Owner {
         }
         if let Some(t) = self.park_expiry {
             at(t);
-        }
-        // Sizing samples demand while pools are in use or hold surplus.
-        // Finished registrations wake the owner; the sample timer backs
-        // that up.
-        if self.sizing.iter().any(|(rail, sizing)| {
-            self.devices
-                .get(rail)
-                .is_some_and(|device| sizing.busy(&device.pool))
-        }) {
-            at(now + SAMPLE_PERIOD);
         }
         next
     }
@@ -1587,14 +1328,10 @@ impl Owner {
             self.retain_links(&keep, now);
         }
 
-        self.advance_registrations();
+        self.advance_activation();
         self.progress(now);
         self.reap();
         self.serve_waiters(now);
-        if self.size_pools(now) {
-            // Blocks added or reactivated: serve who waits for them now.
-            self.serve_waiters(now);
-        }
         self.reap_retired();
 
         if self.closing {
@@ -1623,9 +1360,7 @@ impl Owner {
             || (self.closing && !self.leaked && !self.drained())
             || self.expiry.is_some()
             || !self.waiters.is_empty();
-        let external = self.activating.is_some()
-            || !self.attaching.is_empty()
-            || self.sizing.values().any(RailSizing::registering);
+        let external = self.activating.is_some();
         assert!(
             !missing_wake(pending, self.next_wake(), external),
             "rdma owner has pending work and no armed wake source"
@@ -1676,30 +1411,16 @@ impl Owner {
             } => {
                 let _ = done.complete(self.connect(key, epoch, remote, link_id, now));
             }
-            Command::AttachDevice {
-                rail,
-                id,
-                memory,
-                done,
-            } => {
-                if let Err((error, done)) = self.attach_device(rail, id, memory, done) {
-                    let _ = done.complete(Err(error));
-                }
-            }
             Command::Grant {
                 key,
                 epoch,
-                device,
-                transfer,
                 length,
                 deadline,
                 park,
                 done,
             } => {
-                // Host grants may park; device (landing) grants fall back to
-                // host memory instead. Behind older waiters on the rail, park
-                // without trying, so a buffer freed since goes to them first.
-                let park = park.filter(|_| device.is_none());
+                // Behind older waiters on the rail, park without trying, so a
+                // buffer freed since goes to them first.
                 let queued = park.is_some()
                     && self
                         .waiters
@@ -1712,8 +1433,7 @@ impl Owner {
                     }
                     Some(_) if queued => done,
                     Some((link, pool)) => {
-                        match link.grant(pool, device, transfer, length, deadline, false, done, now)
-                        {
+                        match link.grant(pool, length, deadline, false, done, now) {
                             Some(done) => done,
                             None => return,
                         }
@@ -1723,7 +1443,6 @@ impl Owner {
                     Some(until) if until > now => self.park(Waiter {
                         key,
                         epoch,
-                        transfer,
                         length,
                         deadline,
                         until,
@@ -1738,22 +1457,16 @@ impl Owner {
                 key,
                 epoch,
                 tag,
+                rkey,
+                addr,
+                remote_len,
                 source,
                 deadline,
                 done,
             } => match self.ready(key, epoch) {
-                Some((link, _)) => link.write(tag, source, deadline, done, now),
-                None => {
-                    let _ = done.complete(Err(Error::Unavailable));
+                Some((link, _)) => {
+                    link.write(tag, rkey, addr, remote_len, source, deadline, done, now)
                 }
-            },
-            Command::Release {
-                key,
-                link,
-                tag,
-                done,
-            } => match self.matching(key, link) {
-                Some((link, _)) => link.release(tag, done, now),
                 None => {
                     let _ = done.complete(Err(Error::Unavailable));
                 }
@@ -1784,7 +1497,7 @@ impl Owner {
     }
 
     /// Grant parked requests that a grant slot or buffer freed for, oldest
-    /// first per rail, after this poll's releases. A request that still finds
+    /// first per rail, after this poll's completions. A request that still finds
     /// its link's slots full stays parked without blocking the requests
     /// behind it (other links may have slots); one that finds the rail's pool
     /// empty stops the rail, so a later request never takes a buffer ahead
@@ -1838,16 +1551,7 @@ impl Owner {
                 let left = if exhausted || full {
                     Some(waiter.done)
                 } else {
-                    link.grant(
-                        pool,
-                        None,
-                        waiter.transfer,
-                        waiter.length,
-                        waiter.deadline,
-                        true,
-                        waiter.done,
-                        now,
-                    )
+                    link.grant(pool, waiter.length, waiter.deadline, true, waiter.done, now)
                 };
                 if let Some(done) = left {
                     // Slots full stays local to the link; an empty pool
@@ -1874,21 +1578,6 @@ impl Owner {
         self.count_waiters();
     }
 
-    /// The link for `key` named by `link`, and its pool.
-    fn matching(&mut self, key: LinkKey, link: LinkMatch) -> Option<(&mut Link, &Pool)> {
-        match link {
-            LinkMatch::Epoch(epoch) => self.ready(key, epoch),
-            LinkMatch::Id(id) => {
-                let link = self
-                    .links
-                    .get_mut(&key)
-                    .filter(|link| link.phase() == Phase::Ready && link.link_id() == id)?;
-                let device = self.devices.get(&key.rail)?;
-                Some((link, &device.pool))
-            }
-        }
-    }
-
     /// The link for `key` at `epoch` and its pool.
     fn ready(&mut self, key: LinkKey, epoch: Epoch) -> Option<(&mut Link, &Pool)> {
         let link = self
@@ -1907,7 +1596,6 @@ impl Owner {
             return;
         }
 
-        self.growth = None;
         if self
             .quota
             .take()
@@ -1921,175 +1609,6 @@ impl Owner {
     fn register_wake(&self) -> RegisterWake {
         let shared = self.shared.clone();
         Arc::new(move || shared.owner.wake())
-    }
-
-    /// Start registering `memory` as `rail`'s device pool `id`; `done`
-    /// completes once it is registered (see [`Self::advance_registrations`]).
-    #[allow(clippy::type_complexity)]
-    fn attach_device(
-        &mut self,
-        rail: u16,
-        id: u32,
-        memory: DeviceMemory,
-        done: Completer<usize>,
-    ) -> std::result::Result<(), (Error, Completer<usize>)> {
-        #[cfg(any(test, feature = "dst"))]
-        let _simulation = self
-            .simulation
-            .as_ref()
-            .map(crate::simulation::Simulation::enter);
-        let Some(quota) = self.quota.clone() else {
-            return Err((Error::InvalidRequest, done));
-        };
-        let wake = self.register_wake();
-        let Some(state) = self.devices.get(&rail) else {
-            return Err((Error::InvalidRequest, done));
-        };
-
-        if state.pool.device_shared(id).is_some()
-            || self.attaching.iter().any(|a| a.rail == rail && a.id == id)
-        {
-            return Err((Error::InvalidRequest, done));
-        }
-
-        match Registering::dmabuf(state.device.clone(), memory, quota, wake) {
-            Ok(registering) => {
-                self.attaching.push(Attaching {
-                    rail,
-                    id,
-                    registering: Some(registering),
-                    done,
-                });
-                Ok(())
-            }
-            Err(error) => Err((error, done)),
-        }
-    }
-
-    /// Finish registrations that completed off this thread: build the
-    /// activation's pools once all of them are in, and attach device pools.
-    fn advance_registrations(&mut self) {
-        if self.activating.is_none() && self.attaching.is_empty() {
-            return;
-        }
-
-        #[cfg(any(test, feature = "dst"))]
-        let _simulation = self
-            .simulation
-            .as_ref()
-            .map(crate::simulation::Simulation::enter);
-        self.advance_activation();
-
-        let mut index = 0;
-
-        while index < self.attaching.len() {
-            if !self.attaching[index]
-                .registering
-                .as_ref()
-                .is_some_and(Registering::ready)
-            {
-                index += 1;
-                continue;
-            }
-
-            let mut attaching = self.attaching.swap_remove(index);
-            let region = attaching.registering.take().expect("ready").finish();
-            let result =
-                region.and_then(|region| self.attach_region(attaching.rail, attaching.id, region));
-            let _ = attaching.done.complete(result);
-        }
-    }
-
-    /// Size each rail's host pool to its demand (see [`RailSizing`]): finish
-    /// block registrations, add or drain blocks, and deregister drained ones.
-    /// True if a rail gained buffers.
-    fn size_pools(&mut self, now: Instant) -> bool {
-        let Some(growth) = self.growth.as_mut() else {
-            return false;
-        };
-        if self.sizing.is_empty() {
-            return false;
-        }
-
-        #[cfg(any(test, feature = "dst"))]
-        let _simulation = self
-            .simulation
-            .as_ref()
-            .map(crate::simulation::Simulation::enter);
-        let wake = {
-            let shared = self.shared.clone();
-            Arc::new(move || shared.owner.wake()) as RegisterWake
-        };
-        let pressure = pressure_of(self.shared.pool_pressure.load(Ordering::Relaxed));
-        let mut grew = false;
-
-        for (rail, sizing) in &mut self.sizing {
-            let Some(device) = self.devices.get_mut(rail) else {
-                continue;
-            };
-            // A lost rail is not sized, but a registration in flight on it
-            // still has to finish: stepping it as closing drops the block.
-            let lost = self.lost.contains(rail);
-            let waiting = self
-                .waiters
-                .get(rail)
-                .map_or(0, |queue| buffer_waiters(queue, &self.links, now));
-            let capacity = device.pool.capacity();
-            let changes = sizing.step(
-                &mut device.pool,
-                &device.device,
-                &mut *growth.charge,
-                &wake,
-                waiting,
-                pressure,
-                self.closing || lost,
-                now,
-            );
-            if lost {
-                sizing.publish(&device.pool, pressure, true);
-                continue;
-            }
-            if changes.drained {
-                for (key, link) in &mut self.links {
-                    if key.rail == *rail {
-                        link.retire_windows(&device.pool);
-                    }
-                }
-            }
-            let reaped = sizing.reap(&mut device.pool);
-            if changes.blocks || reaped {
-                let mut pools = self
-                    .shared
-                    .pools
-                    .write()
-                    .unwrap_or_else(PoisonError::into_inner);
-                if let Some(entry) = pools.get_mut(rail) {
-                    *entry = RailPool::of(&device.pool, Some(sizing));
-                }
-            }
-            sizing.publish(&device.pool, pressure, self.closing);
-            grew |= device.pool.capacity() > capacity;
-        }
-        grew
-    }
-
-    /// Attach a registered dma-buf region as `rail`'s device pool `id`.
-    fn attach_region(&mut self, rail: u16, id: u32, region: Rc<NativeRegion>) -> Result<usize> {
-        if self.closing {
-            return Err(Error::Unavailable);
-        }
-
-        let state = self.devices.get_mut(&rail).ok_or(Error::Unavailable)?;
-        state.pool.attach_device(id, region)?;
-        // The driver waker reaches the device pool on its next registration.
-        let shared = state.pool.device_shared(id).expect("just attached").clone();
-        let count = shared.count();
-        self.shared
-            .device_pools
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert((rail, id), shared);
-        Ok(count)
     }
 
     /// Complete the activation once every page pool registration is done.
@@ -2154,18 +1673,11 @@ impl Owner {
 
         let quota = self.quota.clone().ok_or(Error::Unavailable)?;
         let mut built = BTreeMap::new();
-        let mut sizing = BTreeMap::new();
 
         for pending in devices {
             let region = pending.region.ok_or(Error::Unavailable)??;
             let implicit = pending.implicit.ok_or(Error::Unavailable)??;
             let pool = Pool::new(region, implicit, buffer_len, quota.clone())?;
-            if self.growth.is_some() {
-                sizing.insert(
-                    pending.tag,
-                    RailSizing::new(pool.capacity(), self.pool_buffers),
-                );
-            }
             built.insert(
                 pending.tag,
                 DeviceState {
@@ -2182,12 +1694,7 @@ impl Owner {
                 .write()
                 .unwrap_or_else(PoisonError::into_inner);
             pools.clear();
-            pools.extend(
-                built
-                    .iter()
-                    .map(|(rail, d)| (*rail, RailPool::of(&d.pool, sizing.get(rail)))),
-            );
-            self.shared.pools_round.fetch_add(1, Ordering::Relaxed);
+            pools.extend(built.iter().map(|(rail, d)| (*rail, RailPool::of(&d.pool))));
         }
 
         {
@@ -2205,14 +1712,7 @@ impl Owner {
             );
         }
 
-        let pressure = pressure_of(self.shared.pool_pressure.load(Ordering::Relaxed));
-        for (rail, rail_sizing) in &sizing {
-            if let Some(device) = built.get(rail) {
-                rail_sizing.publish(&device.pool, pressure, false);
-            }
-        }
         self.devices = built;
-        self.sizing = sizing;
         self.settings = Some(settings);
         Ok(())
     }
@@ -2244,7 +1744,7 @@ impl Owner {
     #[allow(clippy::type_complexity)]
     fn start_activation(
         &mut self,
-        mut config: NodeConfig,
+        config: NodeConfig,
     ) -> Result<(Vec<Selection>, Vec<PendingDevice>, usize, Settings)> {
         if self.settings.is_some() || !self.devices.is_empty() || self.activating.is_some() {
             return Err(Error::InvalidRequest);
@@ -2258,11 +1758,6 @@ impl Owner {
             || config.max_links == 0
             || link::depths(config.grants_per_link).is_none()
             || config.idle.is_zero()
-            || config.growth.as_ref().is_some_and(|growth| {
-                growth.block_bytes == 0
-                    || !growth.block_bytes.is_multiple_of(config.buffer_len)
-                    || growth.block_bytes > config.pool_bytes
-            })
         {
             return Err(Error::InvalidConfiguration);
         }
@@ -2314,13 +1809,7 @@ impl Owner {
         }
 
         let mut devices: Vec<Option<NativeDevice>> = discovered.into_iter().map(Some).collect();
-        let ceiling = config.pool_bytes / config.buffer_len;
-        // A pool sized to demand registers its first block now and grows
-        // later; otherwise the whole pool registers now.
-        let count = config
-            .growth
-            .as_ref()
-            .map_or(ceiling, |growth| growth.block_bytes / config.buffer_len);
+        let count = config.pool_bytes / config.buffer_len;
         let mut pending = Vec::new();
 
         for selection in &selected {
@@ -2404,8 +1893,6 @@ impl Owner {
             },
             max_links: config.max_links,
         };
-        self.growth = config.growth.take();
-        self.pool_buffers = ceiling;
         Ok((selected, pending, config.buffer_len, settings))
     }
 
@@ -2486,7 +1973,7 @@ impl Owner {
         initiator: bool,
         now: Instant,
     ) -> Result<Opened> {
-        if remote.recv_credits < 2 || remote.grants_per_link == 0 {
+        if remote.grants_per_link == 0 {
             return Err(Error::InvalidRequest);
         }
 
@@ -2507,13 +1994,7 @@ impl Owner {
                 return Err(error);
             }
         };
-        if let Err(error) = link.connect(
-            remote.endpoint,
-            remote.recv_credits,
-            remote.grants_per_link,
-            link_id,
-            now,
-        ) {
+        if let Err(error) = link.connect(remote.endpoint, remote.grants_per_link, link_id, now) {
             self.dying.push(Dying { key, link });
             self.back_off(key, false, now);
             self.dirty = true;
@@ -2546,13 +2027,7 @@ impl Owner {
             return Err(Error::InvalidRequest);
         }
 
-        let result = link.connect(
-            remote.endpoint,
-            remote.recv_credits,
-            remote.grants_per_link,
-            link_id,
-            now,
-        );
+        let result = link.connect(remote.endpoint, remote.grants_per_link, link_id, now);
 
         if result.is_err() {
             self.break_link(key, Break::Error, now);
@@ -2595,10 +2070,7 @@ impl Owner {
         self.count_break(reason);
 
         match reason {
-            BreakReason::PeerClosed
-            | BreakReason::Closed
-            | BreakReason::GrantExpired
-            | BreakReason::DeviceLost => {
+            BreakReason::PeerClosed | BreakReason::Closed | BreakReason::DeviceLost => {
                 self.backoff.remove(&key);
             }
             // Benign: retry soon, and forget any escalation.
@@ -2697,11 +2169,6 @@ impl Owner {
 
             let polled = link.poll(&device.pool, now);
 
-            if link.take_grant_expired() {
-                self.shared.break_counts[BreakReason::GrantExpired as usize]
-                    .fetch_add(1, Ordering::Relaxed);
-            }
-
             if let Err(reason) = polled {
                 broken.push((*key, reason));
             } else if link.phase() != phase {
@@ -2725,6 +2192,7 @@ impl Owner {
         if !self.lost.insert(rail) {
             return;
         }
+        self.shared.disabled.store(true, Ordering::Release);
         self.shared.device_losses.fetch_add(1, Ordering::Relaxed);
         self.shared
             .lost
@@ -2782,18 +2250,13 @@ impl Owner {
     /// A round that lost a device does not wait for received pages that
     /// higher layers still hold, nor for buffers its gone device leaked: no
     /// NIC can reach that memory any more. Those pools move to
-    /// [`Self::retired`] and are freed once idle, so the caller can
-    /// reactivate as soon as the device is back instead of waiting on
-    /// pages it may hold for as long as it likes.
+    /// [`Self::retired`] and are freed once idle.
     fn finish_shutdown(&mut self) {
         if self.shared.drained.load(Ordering::Acquire) {
             return;
         }
 
-        if self.activating.is_some()
-            || !self.attaching.is_empty()
-            || self.sizing.values().any(RailSizing::registering)
-        {
+        if self.activating.is_some() {
             self.block(DrainBlocker::Registering);
             return;
         }
@@ -2808,11 +2271,6 @@ impl Owner {
         // Readers hold these locks only to count buffers.
         self.shared
             .pools
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
-        self.shared
-            .device_pools
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
@@ -2842,8 +2300,6 @@ impl Owner {
             return;
         }
 
-        self.sizing.clear();
-        self.growth = None;
         for (_, device) in std::mem::take(&mut self.devices) {
             if !device.pool.idle() {
                 self.retired.push(device);
@@ -2964,11 +2420,6 @@ impl Drop for Owner {
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
-        self.shared
-            .device_pools
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
         // Before any implicit region can drop.
         self.shared
             .prefetch
@@ -2999,11 +2450,10 @@ fn fail(command: Command, error: Error) {
     match command {
         Command::Activate(_, done) => drop(done.complete(Err(error))),
         Command::Open(_, done) | Command::Accept { done, .. } => drop(done.complete(Err(error))),
-        Command::Connect { done, .. }
-        | Command::Write { done, .. }
-        | Command::Release { done, .. } => drop(done.complete(Err(error))),
+        Command::Connect { done, .. } | Command::Write { done, .. } => {
+            let _ = done.complete(Err(error));
+        }
         Command::Grant { done, .. } => drop(done.complete(Err(error))),
-        Command::AttachDevice { done, .. } => drop(done.complete(Err(error))),
         Command::Break(..) => {}
     }
 }
@@ -3013,7 +2463,6 @@ fn opened(link: &Link) -> Opened {
         epoch: link.epoch(),
         setup: Setup {
             endpoint: link.endpoint(),
-            recv_credits: link.recv_credits(),
             grants_per_link: link.grant_limit(),
         },
     }
@@ -3151,7 +2600,6 @@ mod tests {
             clients[0].open(key).poll(&mut cx).map(|r| r.err()),
             Poll::Ready(Some(Error::Unavailable))
         );
-        assert_eq!(clients[0].reopen(), Err(Error::Unavailable));
     }
 
     #[test]

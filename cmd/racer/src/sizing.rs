@@ -147,8 +147,6 @@ pub struct Floors {
     pub ciphertext_bytes: u64,
     pub dirty_bytes: u64,
     pub request_context_bytes: u64,
-    pub placement_cache_bytes: u64,
-    pub path_cache_bytes: u64,
     pub registered_bytes: u64,
     pub client_connections: u64,
     pub peer_connections: u64,
@@ -173,8 +171,6 @@ pub fn host_bytes(limits: &Limits, rdma: bool) -> u64 {
         n(limits.ciphertext_bytes),
         n(limits.dirty_bytes),
         n(limits.request_context_bytes),
-        n(limits.placement_cache_bytes),
-        n(limits.path_cache_bytes),
         if rdma { n(limits.registered_bytes) } else { 0 },
     ]
     .into_iter()
@@ -200,11 +196,7 @@ pub fn scale(per_worker: &Limits, workers: usize) -> Result<Limits> {
         &mut limits.client_connections,
         &mut limits.peer_connections,
         &mut limits.outbound_connections,
-        &mut limits.placement_cache_bytes,
-        &mut limits.cached_paths,
-        &mut limits.path_cache_bytes,
         &mut limits.metadata_entries,
-        &mut limits.relay_transfers,
         &mut limits.registered_bytes,
     ] {
         *value = value
@@ -283,12 +275,6 @@ fn cap_memory(limits: &mut Limits, rdma: bool, cap: u64, floors: &Floors) -> Opt
             &mut limits.request_context_bytes,
             floors.request_context_bytes,
         ),
-        (
-            true,
-            &mut limits.placement_cache_bytes,
-            floors.placement_cache_bytes,
-        ),
-        (true, &mut limits.path_cache_bytes, floors.path_cache_bytes),
         (rdma, &mut limits.registered_bytes, floors.registered_bytes),
     ]
     .into_iter()
@@ -359,8 +345,6 @@ pub struct Summary {
     pub ciphertext_bytes: usize,
     pub dirty_bytes: usize,
     pub request_context_bytes: usize,
-    pub placement_cache_bytes: usize,
-    pub path_cache_bytes: usize,
     /// None when RDMA is disabled and no pool is registered.
     pub registered_bytes: Option<usize>,
     /// Sum of the host byte budgets above, compared with the memory cap.
@@ -394,8 +378,6 @@ impl Summary {
             ciphertext_bytes: limits.ciphertext_bytes.get(),
             dirty_bytes: limits.dirty_bytes.get(),
             request_context_bytes: limits.request_context_bytes.get(),
-            placement_cache_bytes: limits.placement_cache_bytes.get(),
-            path_cache_bytes: limits.path_cache_bytes.get(),
             registered_bytes: rdma.then_some(limits.registered_bytes.get()),
             host_budget_bytes: host_bytes(limits, rdma),
             client_connections: limits.client_connections.get(),
@@ -448,8 +430,6 @@ mod tests {
             ciphertext_bytes: 40 * MIB * workers,
             dirty_bytes: 8 * MIB * workers,
             request_context_bytes: 4 * MIB * workers,
-            placement_cache_bytes: MIB * workers,
-            path_cache_bytes: workers,
             registered_bytes: 18 * MIB,
             client_connections: 12 * workers,
             peer_connections: workers,
@@ -569,7 +549,7 @@ mod tests {
         let mut limits = scaled(workers);
         let default = limits.clone();
         let total = host_bytes(&limits, false);
-        assert_eq!(total, 4 * (128 + 128 + 160 + 32 + 16 + 8) * MIB);
+        assert_eq!(total, 4 * (128 + 128 + 160 + 32) * MIB);
         let target = total / 2;
         let fitted = fit(
             &mut limits,
@@ -592,10 +572,6 @@ mod tests {
             default.plaintext_bytes.get() / 2
         );
         assert_eq!(limits.dirty_bytes.get(), default.dirty_bytes.get() / 2);
-        assert_eq!(
-            limits.path_cache_bytes.get(),
-            default.path_cache_bytes.get() / 2
-        );
         assert_eq!(limits.registered_bytes, default.registered_bytes);
         assert_eq!(limits.client_connections, default.client_connections);
     }
@@ -629,9 +605,7 @@ mod tests {
         let sum = floors.plaintext_bytes
             + floors.ciphertext_bytes
             + floors.dirty_bytes
-            + floors.request_context_bytes
-            + floors.placement_cache_bytes
-            + floors.path_cache_bytes;
+            + floors.request_context_bytes;
         assert_eq!(fitted.memory.unwrap().1, sum);
     }
 

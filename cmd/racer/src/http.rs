@@ -852,13 +852,8 @@ pub(crate) mod tests {
                     outbound_connections: small,
                     range_window_pages: small,
                     header_bytes: small,
-                    placement_cache_bytes: small,
-                    path_cache_bytes: small,
-                    active_path_searches: small,
-                    cached_paths: small,
                     retained_snapshots: small,
                     metadata_entries: small,
-                    relay_transfers: small,
                 },
             )))
         }

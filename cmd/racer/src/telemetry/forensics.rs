@@ -211,7 +211,6 @@ pub enum Detail {
     },
     Budget {
         attempts: u32,
-        links: u8,
     },
     Resource {
         class: ResourceClass,
@@ -553,7 +552,6 @@ pub(crate) struct CandidateAttempt {
     // Observed local stop, not a classification of idle versus ETA versus total cap.
     pub stop: Option<Error>,
     pub attempts: u32,
-    pub links: u8,
     pub overall: u64,
     pub share: u64,
     pub cap: u64,
@@ -824,16 +822,8 @@ impl Failures {
                 }
                 writeln!(
                     out,
-                    " site={:?} raw={:?} effective={:?} stop={:?} attempts={} links={} overall={} share={} cap={}",
-                    a.site,
-                    a.raw,
-                    a.effective,
-                    a.stop,
-                    a.attempts,
-                    a.links,
-                    a.overall,
-                    a.share,
-                    a.cap
+                    " site={:?} raw={:?} effective={:?} stop={:?} attempts={} overall={} share={} cap={}",
+                    a.site, a.raw, a.effective, a.stop, a.attempts, a.overall, a.share, a.cap
                 )?;
             }
         }
@@ -1303,17 +1293,13 @@ mod protected_failure_tests {
                 effective: Some(Error::UnsatisfiableRangeWithLength(u64::MAX)),
                 stop: Some(Error::UnsatisfiableRangeWithLength(u64::MAX)),
                 attempts: u32::MAX,
-                links: u8::MAX,
                 overall: u64::MAX,
                 share: u64::MAX,
                 cap: u64::MAX,
             });
         }
-        let mut failure =
-            Failure::new(Stage::CandidateExhausted, Error::Unavailable).detail(Detail::Budget {
-                attempts: u32::MAX,
-                links: u8::MAX,
-            });
+        let mut failure = Failure::new(Stage::CandidateExhausted, Error::Unavailable)
+            .detail(Detail::Budget { attempts: u32::MAX });
         failure.request = Some(RequestId([255; 16]));
         failure.unix_millis = u64::MAX;
         for _ in 0..17 {

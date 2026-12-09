@@ -27,9 +27,9 @@ pub const MAX_CHAIN_CERTS: usize = 8;
 /// Largest certificate that fits in a chain alone, after its 4-byte length.
 pub const MAX_CERT_BYTES: usize = MAX_CHAIN_BYTES - 4;
 
-/// Maximum distinct chains attached to one message: every proof signer of an
-/// envelope (original and [`MAX_HOPS`] hops) plus the outer session signer.
-pub const MAX_CHAINS_PER_MESSAGE: usize = MAX_HOPS + 2;
+/// Maximum distinct chains attached to one message: the envelope's proof
+/// signer plus the outer session signer.
+pub const MAX_CHAINS_PER_MESSAGE: usize = 2;
 
 /// Hard cap on chains a session admits. Both ends track the same set, so the
 /// sender stops reusing a session before it could push the receiver over it.

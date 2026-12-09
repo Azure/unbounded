@@ -329,13 +329,8 @@ trait FaultRecipe: Sync {
             outbound_connections: n(128),
             range_window_pages: n(2),
             header_bytes: n(32768),
-            placement_cache_bytes: n(128 * crate::topology::RANKING_BYTES),
-            path_cache_bytes: n(8 * 1024 * 1024),
-            active_path_searches: n(8),
-            cached_paths: n(128),
             retained_snapshots: n(2),
             metadata_entries: n(1024),
-            relay_transfers: n(16),
         }
     }
     fn build(&self, worker: WorkerId, runtime: WorkerRuntime) -> Result<Box<dyn Service>>;

@@ -70,7 +70,11 @@ type ClusterCacheSpec struct {
 	// and read this cache. When unset or empty, every Racer node does.
 	// Changing it moves the cache to a new pool of nodes with no migration:
 	// pages are refilled from the origin. The Racer admission webhook
-	// restricts client pods that use this cache to matching nodes.
+	// restricts client pods that use this cache to matching nodes. A pool
+	// holds at most 256 Racer nodes, meaning Nodes that run a Racer dataplane
+	// pod: the dataplane leaves a cache whose pool is larger out, and the
+	// operator reports it as PoolTooLarge, so a cluster with more than 256
+	// Racer nodes needs a selector.
 	// +optional
 	NodeSelector *metav1.LabelSelector `json:"nodeSelector,omitempty"`
 }

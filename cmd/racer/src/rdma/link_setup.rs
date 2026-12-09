@@ -1,6 +1,5 @@
-//! Version 2 link setup codec, link id derivation, and simultaneous-setup
-//! tie-break for persistent RDMA links (`designs/racer-rdma-sessions.md`,
-//! "Link setup over HTTP" and "Link table and state machine").
+//! Link setup codec, link id derivation, and simultaneous-setup tie-break
+//! for persistent RDMA links.
 //!
 //! Pure code: no verbs or HTTP state. The endpoint is carried as opaque bytes
 //! so this module does not depend on verbs-crate types.
@@ -12,24 +11,23 @@ use racer_wire::control::RailId;
 use sha2::Digest;
 use sha2::Sha256;
 
-/// Version tag that starts every v2 setup value.
-pub(crate) const SETUP_PREFIX: &[u8] = b"racer-rdma-setup-v2\0";
+/// Version tag that starts every setup value.
+pub(crate) const SETUP_PREFIX: &[u8] = b"racer-rdma-setup-v3\0";
 
 /// Encoded endpoint length (`rdma_verbs::Endpoint::ENCODED_LEN`).
 pub(crate) const ENDPOINT_LEN: usize = 32;
 
 /// Exact encoded setup length.
-pub(crate) const SETUP_LEN: usize = SETUP_PREFIX.len() + 2 + 16 + ENDPOINT_LEN + 4 + 4;
+pub(crate) const SETUP_LEN: usize = SETUP_PREFIX.len() + 2 + 16 + ENDPOINT_LEN + 4;
 
 const LINK_ID_DOMAIN: &[u8] = b"racer-rdma-session-v2\0";
 
-/// Decoded v2 setup value.
+/// Decoded setup value.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Setup {
     pub rail: RailId,
     pub nonce: [u8; 16],
     pub endpoint: [u8; ENDPOINT_LEN],
-    pub recv_credits: u32,
     pub grants_per_link: u32,
 }
 
@@ -38,7 +36,6 @@ impl Setup {
     pub fn new(
         rail: RailId,
         endpoint: [u8; ENDPOINT_LEN],
-        recv_credits: u32,
         grants_per_link: u32,
         rng: &racer_io::Rng,
     ) -> Result<Self> {
@@ -48,7 +45,6 @@ impl Setup {
             rail,
             nonce,
             endpoint,
-            recv_credits,
             grants_per_link,
         };
         setup.validate()?;
@@ -57,7 +53,6 @@ impl Setup {
 
     fn validate(&self) -> Result<()> {
         if self.nonce == [0; 16]
-            || self.recv_credits == 0
             || self.grants_per_link == 0
             || self.grants_per_link > MAX_GRANTS_PER_LINK
         {
@@ -73,13 +68,12 @@ impl Setup {
         out.extend_from_slice(&self.rail.0.to_be_bytes());
         out.extend_from_slice(&self.nonce);
         out.extend_from_slice(&self.endpoint);
-        out.extend_from_slice(&self.recv_credits.to_be_bytes());
         out.extend_from_slice(&self.grants_per_link.to_be_bytes());
         out
     }
 
-    /// Decode exact v2 bytes for the expected rail. Rejects other versions,
-    /// trailing or missing bytes, a zero nonce, and zero credit limits.
+    /// Decode exact bytes for the expected rail. Rejects other versions,
+    /// trailing or missing bytes, a zero nonce, and an invalid grant limit.
     pub fn decode(bytes: &[u8], rail: RailId) -> Result<Self> {
         if bytes.len() != SETUP_LEN || !bytes.starts_with(SETUP_PREFIX) {
             return Err(Error::InvalidRequest);
@@ -90,8 +84,7 @@ impl Setup {
             rail: RailId(u16::from_be_bytes([b[0], b[1]])),
             nonce: b[2..18].try_into().unwrap(),
             endpoint: b[18..18 + ENDPOINT_LEN].try_into().unwrap(),
-            recv_credits: u32_at(18 + ENDPOINT_LEN),
-            grants_per_link: u32_at(22 + ENDPOINT_LEN),
+            grants_per_link: u32_at(18 + ENDPOINT_LEN),
         };
         if setup.rail != rail {
             return Err(Error::InvalidRequest);
@@ -181,7 +174,6 @@ mod tests {
             rail: RailId(rail),
             nonce: [n; 16],
             endpoint: [n.wrapping_add(1); ENDPOINT_LEN],
-            recv_credits: 64,
             grants_per_link: 16,
         }
     }
@@ -191,22 +183,20 @@ mod tests {
         let s = setup(3, 7);
         let bytes = s.encode();
         assert_eq!(bytes.len(), SETUP_LEN);
-        assert_eq!(SETUP_LEN, 78);
+        assert_eq!(SETUP_LEN, 74);
         assert!(bytes.starts_with(SETUP_PREFIX));
         assert_eq!(&bytes[20..22], &[0, 3]);
-        assert_eq!(&bytes[70..74], &64u32.to_be_bytes());
-        assert_eq!(&bytes[74..78], &16u32.to_be_bytes());
+        assert_eq!(&bytes[70..74], &16u32.to_be_bytes());
         assert_eq!(Setup::decode(&bytes, RailId(3)).unwrap(), s);
     }
 
     #[test]
     fn new_draws_nonzero_distinct_nonces_and_rejects_zero_limits() {
-        let a = Setup::new(RailId(1), [2; 32], 8, 4, &racer_io::Rng::os()).unwrap();
-        let b = Setup::new(RailId(1), [2; 32], 8, 4, &racer_io::Rng::os()).unwrap();
+        let a = Setup::new(RailId(1), [2; 32], 4, &racer_io::Rng::os()).unwrap();
+        let b = Setup::new(RailId(1), [2; 32], 4, &racer_io::Rng::os()).unwrap();
         assert_ne!(a.nonce, [0; 16]);
         assert_ne!(a.nonce, b.nonce);
-        assert!(Setup::new(RailId(1), [2; 32], 0, 4, &racer_io::Rng::os()).is_err());
-        assert!(Setup::new(RailId(1), [2; 32], 8, 0, &racer_io::Rng::os()).is_err());
+        assert!(Setup::new(RailId(1), [2; 32], 0, &racer_io::Rng::os()).is_err());
     }
 
     #[test]
@@ -225,8 +215,8 @@ mod tests {
         assert!(Setup::decode(&v1, RailId(1)).is_err());
         // Rail mismatch.
         assert!(Setup::decode(&good, RailId(2)).is_err());
-        // Zero nonce, zero credits, zero grants.
-        for (range, _) in [(22..38, "nonce"), (70..74, "credits"), (74..78, "grants")] {
+        // Zero nonce, zero grants.
+        for (range, _) in [(22..38, "nonce"), (70..74, "grants")] {
             let mut bad = good.clone();
             bad[range].fill(0);
             assert!(Setup::decode(&bad, RailId(1)).is_err());
@@ -234,7 +224,6 @@ mod tests {
         // Maximum field values are accepted.
         let max = Setup {
             rail: RailId(u16::MAX),
-            recv_credits: u32::MAX,
             grants_per_link: MAX_GRANTS_PER_LINK,
             ..setup(0, 9)
         };
@@ -246,7 +235,7 @@ mod tests {
                 ..setup(0, 9)
             };
             assert!(Setup::decode(&over.encode(), RailId(0)).is_err());
-            assert!(Setup::new(RailId(0), [2; 32], 8, grants, &racer_io::Rng::os()).is_err());
+            assert!(Setup::new(RailId(0), [2; 32], grants, &racer_io::Rng::os()).is_err());
         }
     }
 

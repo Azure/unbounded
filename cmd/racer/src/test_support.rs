@@ -713,11 +713,6 @@ impl ReadWorker {
             .map(|entry| entry.location)
     }
 
-    /// The slab file backing this worker's disk.
-    pub fn slab_path(&self) -> std::path::PathBuf {
-        Self::disk_root(&self.origin).join("slabs/worker-0-slab-0.dat")
-    }
-
     /// The origin's directory by its real path. The slab refuses to open
     /// through the `/proc` symlink that `root` is.
     fn disk_root(origin: &AdapterOrigin) -> std::path::PathBuf {
@@ -967,8 +962,6 @@ pub(crate) mod security {
     }
     #[cfg(test)]
     mod tests {
-        use super::*;
-        use racer_crypto::identity::KeyPurpose;
         #[test]
         fn complete_component_error_mapping_preserves_application_meanings() {
             use crate::error::Error as App;
@@ -983,31 +976,6 @@ pub(crate) mod security {
             ] {
                 assert_eq!(App::from(component), application);
             }
-        }
-        #[test]
-        fn request_key_purpose_separation() {
-            let env = racer_io::Env::host();
-            let keys = keys(&env);
-            let cache = CacheId(CACHE.into());
-            let mut tag = [0; 32];
-            assert!(
-                keys.active(&cache, KeyPurpose::Page)
-                    .unwrap()
-                    .request_mac(&cache, b"request", &mut tag)
-                    .is_err()
-            );
-            let credential = keys.active(&cache, KeyPurpose::OriginCredentials).unwrap();
-            credential
-                .request_mac(&cache, b"request", &mut tag)
-                .unwrap();
-            credential
-                .verify_request_mac(&cache, credential.id(), b"request", &tag)
-                .unwrap();
-            assert!(
-                credential
-                    .verify_request_mac(&cache, credential.id(), b"changed", &tag)
-                    .is_err()
-            );
         }
     }
 }

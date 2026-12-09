@@ -12,11 +12,14 @@ a receive buffer to the CPU while the NIC may still write it.
 
 A transfer has four steps:
 
-1. Grant remote write to a free receive buffer and send a `Grant`.
-2. The peer writes with immediate, or sends an ordered `Release`.
+1. Bind a free receive buffer for remote write and name its rkey and address
+   in the caller's signed HTTP grant.
+2. The peer writes with immediate.
 3. Observe the receive completion and revoke the grant.
-4. After successful revocation, return `Arrival::Page` or free a released
-   buffer. Abnormal paths require successful QP destruction before reuse.
+4. After successful revocation, return `Arrival::Page`. Abnormal paths
+   require successful QP destruction before reuse. A grant the peer never
+   writes is revoked at its deadline; a write that arrives after revocation
+   may break the link.
 
 Send sources are immutable and read in place by the NIC. There is no
 copied-send mode, send-buffer pool, per-transfer QP API, or plain-write API.
@@ -101,11 +104,11 @@ without waiting on the fds still works.
 | File | Responsibility |
 |---|---|
 | `src/node.rs` | Owner, clients, activation, link table, backoff, shutdown |
-| `src/link.rs` | Per-QP grants, writes, credits, timers, and completion handling |
+| `src/link.rs` | Per-QP grants, writes, timers, and completion handling |
 | `src/pool.rs` | Registered receive buffers and ownership states |
 | `src/channel.rs` | Bounded worker command queues and one-shot results |
 | `src/discovery.rs` | Raw port enumeration helpers: device name checks and sysfs PCI and NUMA normalization. Rail labels, the journal, and selection are Racer policy in `src/rdma/discovery.rs` |
-| `src/control.rs` | Fixed-size in-band control codec |
+| `src/control.rs` | Fixed-size in-band close and hello codec |
 | `src/ffi.rs` | Native resource ownership, mode choice, the work request ledger, bounds checks, and completion validation |
 | `src/registration.rs` | Registration mode: per-grant and per-write registrations, connection manager state machine |
 | `native/verbs.c` | Thin libibverbs and librdmacm wrappers |
@@ -120,13 +123,12 @@ without waiting on the fds still works.
 `OwnerRole::new` wraps it as a `racer_io::exec::Role` for a dedicated thread;
 `OwnerStop::stop` closes it, and the role finishes once the owner drained.
 
-Activation, block growth, and `attach_device` pin and register large buffers, which can
-block for a long time. The owner runs only that native call (`ibv_reg_mr` of
-a page pool, `ibv_reg_dmabuf_mr` of a device pool) on a short-lived helper
-thread (`Registering` in `src/ffi.rs`) and keeps serving commands and
-completions; the helper wakes the owner when done, and the op resolves then.
-Shutdown waits for registrations in flight. If the owner is dropped while a
-helper runs, the device, dma-buf owner, and charge leak (the charge is
+Activation pins and registers the fixed pool, which can block for a long
+time. The owner runs only that native call (`ibv_reg_mr` of a page pool) on a
+short-lived helper thread (`Registering` in `src/ffi.rs`) and keeps serving
+commands and completions; the helper wakes the owner when done, and the op
+resolves then. Shutdown waits for registrations in flight. If the owner is
+dropped while a helper runs, the device and charge leak (the charge is
 quarantined), so nothing the helper may still use is freed. The simulation
 runs registrations inline, and `Simulation::hold_registrations` keeps them
 pending.
@@ -136,8 +138,6 @@ new table and swaps an `Arc` under a mutex held only for the swap, bumping a
 generation counter; a worker reuses its cached table while the generation is
 unchanged. A read never reports `Idle` because of a concurrent publish, and a
 publish never fails, so the owner needs no retry timer for it.
-`Client::release_link` names the link by handshake id so the owner, not a
-possibly stale snapshot, resolves it.
 Clients are `Send`; they contain shared handles, not native resources.
 
 Each worker has a FIFO command queue with capacity 64. The owner drains them
@@ -151,7 +151,7 @@ whose one-shot results become `Canceled`.
 returns an unread value to the owner so it can release any acquired resources.
 
 `Client::activate` returns selected rails asynchronously. Link operations are
-`open`, `accept`, `connect`, `grant`, `write`, and `release`. Local epochs
+`open`, `accept`, `connect`, `grant`, and `write`. Local epochs
 prevent commands from acting on replacement links. `break_link` cannot be
 lost to a full command queue; it also has a shared break list. Link snapshots
 use a try-read lock, and a contended read reports `Idle`.
@@ -162,12 +162,12 @@ polls even when no worker command is pending.
 
 ## Page buffer pool
 
-Each selected device owns page regions (blocks, see below), each split into
-fixed-size receive buffers. In window mode a region is registered `LOCAL_WRITE | MW_BIND`, not
-with broad remote-write access, and a bound memory window grants remote write
-only to its selected range. In registration mode it is registered
-`LOCAL_WRITE`, and each grant registers its buffer for remote write. Control
-regions use `LOCAL_WRITE` only.
+Each selected device owns one fixed page region, split into fixed-size
+receive buffers. In window mode the region is registered
+`LOCAL_WRITE | MW_BIND`, not with broad remote-write access, and a bound
+memory window grants remote write only to its selected range. In registration
+mode it is registered `LOCAL_WRITE`, and each grant registers its buffer for
+remote write. Control regions use `LOCAL_WRITE` only.
 
 In window mode each device also needs an implicit ODP region for local write
 sources. It is not a remote-write region and cannot be used for receives or
@@ -188,7 +188,7 @@ The receive-buffer states are:
 |---|---|---|
 | `Free` | Pool | None |
 | `Binding` | Link posting `BIND_MW` | None |
-| `Exposed` | Link after posting `Grant` | None |
+| `Exposed` | Link named by the signed HTTP grant | None |
 | `Invalidating` | Link waiting for `LOCAL_INV` | None |
 | `Owned` | `RegisteredPage` | Immutable bytes |
 | `Quarantined` | Link awaiting QP destruction | None |
@@ -200,65 +200,19 @@ The normal receive path is:
 Free -> Binding -> Exposed -> Invalidating -> Owned -> Free
 ```
 
-A released or abandoned page goes from `Invalidating` to `Free` without CPU
-access. An unexposed grant can be canceled after its bind completes. An
-exposed grant cannot be reclaimed merely by dropping its arrival operation;
-it needs an ordered receive and invalidate, or a link break.
+An abandoned page goes from `Invalidating` to `Free` without CPU access. An
+unexposed grant can be canceled after its bind completes. An exposed grant
+cannot be reclaimed merely by dropping its arrival operation; it needs an
+ordered receive and invalidate, a deadline revocation, or a link break.
 
-A rail's host pool is a list of blocks, each its own registered region with
-its own free list. Without `NodeConfig::growth`, activation registers the
-whole pool as one block. With it, activation registers only the first block,
-which stays for the round, and the owner sizes the rail to demand in whole
-blocks (`src/sizing.rs`, see `designs/racer-pool-control.md`): a grant that
-finds the rail empty, or rising demand, starts registering one more block on a
-helper thread, charged through `Growth::charge` when it starts; a falling
-demand marks the newest block draining, so it hands out no more buffers, and
-`Pool::reap` deregisters it on the owner thread once every buffer is free and
-no window holds its region. A later demand rise reactivates a draining block
-before registering a new one. Takes prefer the oldest active block, so the
-newest drains first. `Client::free_buffers` counts the buffers the owner may
-still register as free, so callers that ration buffers see the room growth
-would fill, not only the current registration. That room shrinks under memory
-pressure, to one block above use under `Elevated` and to none under
-`Critical`, and is none while growth waits to retry (see
-`designs/racer-pool-control.md`).
+A rail's host pool is one fixed registered region, sized at activation from
+the node-wide registered budget. It never grows, shrinks, or reaps blocks.
+`Client::free_buffers` reports the free and total buffers of that fixed pool.
 
 Only `RegisteredPage` exposes receive memory. Its drop can run on another
 thread and returns the buffer to the pool. Dropping a pool with held,
 quarantined, or leaked buffers keeps the region and charge alive rather than
 deregistering memory prematurely.
-
-## Device page pools
-
-A rail can also hold one device pool: caller memory that the NIC reaches
-through a Linux dma-buf, such as GPU memory. The caller passes an owner that
-implements `DmabufMemory` (descriptor, offset, length, and the NIC address of
-the first byte) to `Client::attach_device`, once per rail per round, after
-activation, in window mode only. A short-lived helper thread registers it with
-`ibv_reg_dmabuf_mr` (`LOCAL_WRITE | MW_BIND`) while the owner keeps serving;
-the owner then splits it into buffers of the node's buffer
-length. The crate does not depend on any GPU library.
-
-`Client::grant_device` grants a device buffer. It uses the same states, the
-same window bind, and the same fence as a host grant: the arrival resolves
-only after the peer's write completion and a successful `LOCAL_INV`, so the
-peer can no longer write the buffer. The arrival is `Arrival::Device` with a
-`DevicePage`, which names the memory owner, the offset, and the length, and
-holds the buffer until it is dropped. A device grant fails with `Unavailable`
-when the rail has no device pool and `Overloaded` when no device buffer is
-free; it never falls back to host memory. A window stays tied to the region
-it first binds, so a link makes device windows on first use and keeps them
-apart from host windows, at most one per concurrent grant. Host blocks after
-the first get their own window lists the same way, and a link frees a draining
-block's windows so they release its region.
-
-The CPU never maps or copies device memory. `DevicePage` has no byte API, the
-region reports a null pointer, and sends, writes, and receives that name a
-device region are rejected in Rust, in the C adapter, and in the simulation.
-If deregistration fails, the region leaks with its memory owner and the node
-guard, so the memory is never freed while the NIC might write it. The
-simulation maps a memfd in place of the dma-buf (`MemfdMemory`), and traces
-and faults the registration as `Operation::RegisterDmabuf`.
 
 ## Links
 
@@ -277,40 +231,26 @@ registration mode, queued until the connection manager creates the QP).
 All counted send-queue work is signaled; registration-mode write pieces
 before the last are not.
 
-On connect, the issued-grant cap becomes `min(local, peer)`. Incoming grants
-must fit the local advertised limit. A receiver also needs a free pool buffer;
-exhaustion returns `Overloaded`. Writes do not need local receive-pool space.
+On connect, the issued-grant cap becomes `min(local, peer)`. A receiver also
+needs a free pool buffer; exhaustion returns `Overloaded`. Writes do not need
+local receive-pool space.
 
 Grant tags are nonzero 24-bit values and skip outstanding tags. Window rkeys
 advance their low-byte generation after a successful bind post. Generation
 values can wrap; they are not permanent identities. Racer's signed metadata
-also binds the link, tag, length, and transfer id.
+binds the link, tag, length, rail, rkey, remote address, and transfer id.
 
-## Credits and queues
+## Writes and revocation
 
-Every `SEND` or `WRITE_WITH_IMM` consumes one peer receive credit. Data work
-(`Grant`, `Release`, and write) needs at least two credits, keeping one reserved
-for `Credit` or `Close`. Bind and invalidate need no receive credit.
+A write posts as soon as the caller has the signed grant: it does not wait for
+an in-band grant. There is no in-band release. A grant the peer never writes
+is revoked at its deadline; a write that arrives after revocation may fail
+with a remote access error and break the link. This is the accepted cost of
+not keeping a grant alive until the peer acknowledges it.
 
-Each receive is reposted immediately and increases the credits owed to the
-peer. Control messages return owed credits. A standalone `Credit` is queued
-at half receive depth when no other control can return them, including when
-data is blocked on credits. `Credit`, `Close`, binds, and invalidates can pass
-blocked data in the outbox; data work keeps its order.
-
-A write or release whose grant has not arrived waits separately, with at most
-`2 * g` waiters. A release replaces a waiting write for that tag and cancels
-the write. A write larger than its grant fails without consuming the grant.
-Unposted work can expire and return its unused grant. An exposed receive
-grant that expires stays exposed for `EXPOSED_GRACE` (10 seconds) more, in
-case the peer's write or release is late, and then the link sends `Close`
-without error backoff. The protocol has no grantor-side revoke, so only the
-QP teardown fences the grant; its buffer stays exposed until then.
-
-Credit overruns, excess or duplicate grants, invalid releases, unknown or
-duplicate immediates, bad lengths, malformed controls, and failed posts or
-completions break the link. QPs use `rnr_retry = 0`: a missing posted receive
-fails instead of hiding a credit bug behind retries.
+Unknown or duplicate immediates, bad lengths, malformed controls, and failed
+posts or completions break the link. QPs use `rnr_retry = 0`: a missing posted
+receive fails instead of hiding a queue bug behind retries.
 
 ## Control messages
 
@@ -319,22 +259,15 @@ Control messages are exactly 64 bytes in network byte order:
 | Offset | Bytes | Field |
 |---|---|---|
 | 0 | 1 | Version, currently 1 |
-| 1 | 1 | Kind: `Grant` = 1, `Release` = 2, `Credit` = 3, `Close` = 4 |
+| 1 | 1 | Kind: `Close` = 4, `Hello` = 5 |
 | 2 | 2 | Reserved, zero |
-| 4 | 4 | Credits returned |
+| 4 | 4 | Reserved, zero |
 | 8 | 8 | Signed-handshake link id, not the local epoch |
-| 16 | 4 | Tag |
-| 20 | 4 | Rkey, `Grant` only |
-| 24 | 8 | Remote address, `Grant` only |
-| 32 | 4 | Granted length, `Grant` only |
-| 36 | 4 | Reserved, zero |
-| 40 | 16 | Transfer id, `Grant` and `Release` |
-| 56 | 8 | Reserved, zero |
+| 16 | 48 | Reserved, zero |
 
-The codec rejects wrong lengths, versions, kinds, reserved bytes, link ids,
-and fields that do not belong to a kind. Grants need a nonzero tag and a
-length within the pool's buffer size. Releases need a nonzero tag. Link state
-checks catch unknown and duplicate tags and incorrect transfer ids.
+The codec rejects wrong lengths, versions, kinds, reserved bytes, and link
+ids. `Hello` is the initiator's first message and makes the responder ready.
+`Close` starts an orderly close.
 
 The immediate contains only the grant tag. The signed HTTP response, outside
 this crate, remains the authoritative page outcome. There is no in-band
@@ -342,13 +275,13 @@ this crate, remains the authoritative page outcome. There is no in-band
 
 ## Native ABI and completion checks
 
-The adapter ABI is version 7. Version 7 moved registration mode, the
-connection manager state machine, and the work request ledger from C to Rust;
-the adapter is now a set of thin wrappers: discovery facts, open and close,
-`query_caps`, completion channels (`comp_channel`, `req_notify`,
-`get_cq_event`, `ack_cq_events`), `cq_create` (separate from QP creation),
-QP creation, connect, `qp_error`, and `qp_free`, region registration
-(`register`, `register_implicit`, `register_dmabuf`, `reg_mr`, `dereg_mr`),
+The adapter ABI is version 11. Version 11 removed dma-buf device pools.
+Version 7 moved registration mode, the connection manager state machine, and
+the work request ledger from C to Rust; the adapter is now a set of thin
+wrappers: discovery facts, open and close, `query_caps`, completion channels
+(`comp_channel`, `req_notify`, `get_cq_event`, `ack_cq_events`), `cq_create`
+(separate from QP creation), QP creation, connect, `qp_error`, and `qp_free`,
+region registration (`register`, `register_implicit`, `reg_mr`, `dereg_mr`),
 windows, bind, invalidate, scatter-gather posts (`post_write` with up to four
 entries and immediate and signaled flags, `post_send`, `post_recv`), `poll`
 on a CQ, and connection manager primitives (`cm_channel`, `cm_listen`,
@@ -402,7 +335,9 @@ Normal page transfers do not destroy QPs. Error, timeout, idle close, and
 shutdown do. A broken link quarantines buffers and retains direct sources
 until QP destruction succeeds. Destruction is retried while the owner runs.
 If the owner must drop resources that cannot be made safe, it leaks those
-resources and their admission guard. A leak prevents a later reopen.
+resources and their admission guard. A leak prevents a later reopen. A lost
+device latches the node off: `Client::reopen` returns `Unavailable` for the
+rest of the process, so RDMA resumes only after a restart.
 
 Ready links send `Close` during shutdown; other links break immediately.
 Draining waits for links, pending destruction, and held pages, then withdraws
@@ -428,9 +363,9 @@ duplicate immediates, or alter reported lengths.
 
 An implicit simulated region reads the direct source address, so tests check
 source ownership through completion, cancellation, and failed destruction.
-They also check unavailable ODP, both directions on one link, credit progress,
-grant limits, stale epochs, abandoned operations, cross-thread page return,
-shutdown, reopen, and leak accounting. The native fault adapter
+They also check unavailable ODP, both directions on one link, grant limits,
+fixed pools, revocation, stale epochs, abandoned operations, cross-thread page
+return, shutdown, reopen, and leak accounting. The native fault adapter
 (`native/discovery_faults.c`, over mocked libibverbs and librdmacm calls)
 covers bind and invalidate flags, discovery and open cleanup failures, and
 the thin wrappers: scatter-gather bounds, write flags and immediates,

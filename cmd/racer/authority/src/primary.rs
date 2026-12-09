@@ -1378,7 +1378,8 @@ fn log_refused_roots(refused: usize) {
     }
 }
 
-/// Report ClusterCaches left out for an invalid `spec.nodeSelector`, once per
+/// Report ClusterCaches left out for an invalid `spec.nodeSelector` or an
+/// oversized pool, once per
 /// change of the set so a steady state does not repeat on every pass.
 fn log_rejected_caches(rejected: &[String]) {
     thread_local! {
@@ -1387,7 +1388,10 @@ fn log_rejected_caches(rejected: &[String]) {
     LAST.with_borrow_mut(|last| {
         if last.as_slice() != rejected {
             for name in rejected.iter().filter(|n| !last.contains(n)) {
-                eprintln!("racer: ClusterCache {name} left out: invalid spec.nodeSelector");
+                eprintln!(
+                    "racer: ClusterCache {name} left out: invalid spec.nodeSelector or more than {} nodes selected",
+                    crate::rules::pools::MAX_POOL_MEMBERS
+                );
             }
             *last = rejected.to_vec();
         }

@@ -89,15 +89,6 @@ notices:
         link: https://docs.rs/crate/base64/0.22.1/source/LICENSE-APACHE
       - name: MIT License
         link: https://docs.rs/crate/base64/0.22.1/source/LICENSE-MIT
-  - dependency: cc
-    ecosystem: cargo
-    copyright:
-      - Copyright (c) 2014 Alex Crichton
-    license:
-      - name: Apache License, Version 2.0
-        link: https://docs.rs/crate/cc/1.5.1/source/LICENSE-APACHE
-      - name: MIT License
-        link: https://docs.rs/crate/cc/1.5.1/source/LICENSE-MIT
   - dependency: chacha20poly1305
     ecosystem: cargo
     copyright:
@@ -116,6 +107,29 @@ notices:
         link: https://docs.rs/crate/cipher/0.5.2/source/LICENSE-APACHE
       - name: MIT License
         link: https://docs.rs/crate/cipher/0.5.2/source/LICENSE-MIT
+  - dependency: crossbeam-channel
+    ecosystem: cargo
+    copyright:
+      - Copyright (c) 2019 The Crossbeam Project Developers
+      - Copyright (c) 2009 The Go Authors. All rights reserved.
+    license:
+      - name: Apache License, Version 2.0
+        link: https://docs.rs/crate/crossbeam-channel/0.5.17/source/LICENSE-APACHE
+      - name: MIT License
+        link: https://docs.rs/crate/crossbeam-channel/0.5.17/source/LICENSE-MIT
+      - name: Creative Commons Attribution 3.0
+        link: https://docs.rs/crate/crossbeam-channel/0.5.17/source/LICENSE-THIRD-PARTY
+      - name: BSD 3-Clause License
+        link: https://docs.rs/crate/crossbeam-channel/0.5.17/source/LICENSE-THIRD-PARTY
+  - dependency: cudarc
+    ecosystem: cargo
+    copyright:
+      - See LICENSE file
+    license:
+      - name: Apache License, Version 2.0
+        link: https://docs.rs/crate/cudarc/0.19.10/source/LICENSE-APACHE
+      - name: MIT License
+        link: https://docs.rs/crate/cudarc/0.19.10/source/LICENSE-MIT
   - dependency: d3-scale
     ecosystem: npm
     copyright:

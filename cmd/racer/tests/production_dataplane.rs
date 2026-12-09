@@ -157,13 +157,8 @@ fn limits_for(pages: usize, page_size: PageSize) -> Limits {
         outbound_connections: n,
         range_window_pages: nz(2),
         header_bytes: nz(32768),
-        placement_cache_bytes: n,
-        path_cache_bytes: n,
-        active_path_searches: n,
-        cached_paths: n,
         retained_snapshots: n,
         metadata_entries: n,
-        relay_transfers: n,
     }
 }
 
@@ -601,13 +596,10 @@ impl Rig {
             signatures,
         ));
         let peers = Rc::new(Requester::new(
-            Rc::new(Paths::new(
-                Rc::new(LinkHealth::new(
-                    racer::topology::LINK_HEALTH_CAPACITY,
-                    reactor.ctx().clock.clone(),
-                )),
-                64,
-            )),
+            Rc::new(Paths::new(Rc::new(LinkHealth::new(
+                racer::topology::LINK_HEALTH_CAPACITY,
+                reactor.ctx().clock.clone(),
+            )))),
             forwarding.clone(),
             transfers,
             network,

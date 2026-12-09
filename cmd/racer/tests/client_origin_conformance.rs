@@ -76,13 +76,8 @@ impl Rig {
             outbound_connections: n,
             range_window_pages: n,
             header_bytes: NonZeroUsize::new(LIMIT).unwrap(),
-            placement_cache_bytes: n,
-            path_cache_bytes: n,
-            active_path_searches: n,
-            cached_paths: n,
             retained_snapshots: n,
             metadata_entries: n,
-            relay_transfers: n,
         })));
         let reactor = Rc::new(Reactor::new(admission.clone(), &racer_io::Env::host()));
         let io = Rc::new(racer::http::new_io(

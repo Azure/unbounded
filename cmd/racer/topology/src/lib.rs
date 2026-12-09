@@ -3,7 +3,8 @@
 //! This crate answers two questions for the Racer dataplane:
 //!
 //! - **Which members store this key?** [`Placement`] picks up to three.
-//! - **How do I get from one member to another?** [`Paths`] picks a short route.
+//! - **How do I get from one member to another?** [`Membership::route`]: by a
+//!   direct link, if both share a pool.
 //!
 //! It does no I/O and has no timers. The caller owns networking, timeouts,
 //! cancellation, health checks, and when to publish a new membership.
@@ -12,7 +13,8 @@
 //!
 //! 1. Implement [`Member`] for your member type.
 //! 2. Build a [`Membership`] from a list of members. It sorts them by ID.
-//! 3. Ask [`Placement`] or [`Paths`]. Answers are positions in that sorted list.
+//! 3. Ask [`Placement`] or [`Membership::route`]. Answers are positions in
+//!    that sorted list.
 //!
 //! A position only has meaning for the membership that produced it.
 //!
@@ -20,7 +22,7 @@
 //!
 //! ```
 //! use std::num::NonZeroU32;
-//! use topology::{Error, Member, Membership, PathQuery, Paths, Placement};
+//! use topology::{Error, Member, Membership, Placement};
 //!
 //! struct Node {
 //!     id: &'static [u8],
@@ -50,39 +52,14 @@
 //! assert_eq!(owners.len(), 2); // Up to three owners, never repeated.
 //! assert!(owners.contains(&a) && owners.contains(&b));
 //!
-//! // Cache up to 16 routes or 1 MiB, and run up to 2 searches at once.
-//! let paths = Paths::with_limits(16, 1024 * 1024, 2);
-//! futures::executor::block_on(async {
-//!     let query = PathQuery {
-//!         from: a,
-//!         to: b,
-//!         links: 1,
-//!         visited: &[],
-//!         blocked: &[],
-//!         seed: b"request seed",
-//!     };
-//!     assert_eq!(paths.route(&members, query).await?, vec![a, b]);
-//!     assert_eq!(
-//!         paths.route(&members, PathQuery { links: 0, ..query }).await,
-//!         Err(Error::Unreachable),
-//!     );
-//!
-//!     // A route to yourself always works, even with no search slots.
-//!     let no_searches = Paths::with_limits(0, 0, 0);
-//!     let self_query = PathQuery { to: a, links: 0, ..query };
-//!     assert_eq!(no_searches.route(&members, self_query).await?, vec![a]);
-//!     // But the query is still checked.
-//!     assert_eq!(
-//!         no_searches.route(&members, PathQuery { visited: &[a], ..self_query }).await,
-//!         Err(Error::InvalidQuery),
-//!     );
-//!     Ok::<(), Error>(())
-//! })?;
+//! assert_eq!(members.route(a, b, |_| false)?, vec![a, b]);
+//! // A blocked direct link is not routed around.
+//! assert_eq!(members.route(a, b, |p| p == b), Err(Error::Unreachable));
+//! // A route to yourself always works.
+//! assert_eq!(members.route(a, a, |_| true)?, vec![a]);
 //! # Ok(())
 //! # }
 //! ```
-//!
-//! The example uses a simple test executor. Real callers use their own.
 //!
 //! # Membership and pools
 //!
@@ -91,82 +68,47 @@
 //! membership is allowed, but has nothing to route between.
 //!
 //! Members are grouped into pools ([`PoolSpec`], [`Pool`]). Pools may overlap.
-//! [`Membership::new`] makes one default pool of every member. Each pool has
-//! its own mesh, and the membership's graph is the union of the pool meshes.
-//!
-//! A pool of up to [`FULL_MESH_MAX`] members is a full mesh. A larger pool is
-//! split into columns, mostly by Site. Members of a column are all linked,
-//! and each member links to one delegate in every other column. So any two
-//! members of a pool are at most 2 links apart, with two disjoint 2-link
-//! paths. A member of a pool of `k` members has about `2.83 * sqrt(k)`
-//! neighbors in it. One join or leave changes O(sqrt(k)) edges. Weights and
-//! pool IDs do not affect the mesh. See `designs/racer-mesh-v2.md`.
-//!
-//! Neighbor lists are not stored. Each pool keeps the column of each member,
-//! the members of each column, one hash ring per column (16 points per
-//! member), and its members sorted by delegate key: about 230 bytes per
-//! member. Building takes O(k log k) time per pool. [`Membership::neighbors`]
-//! computes a list on demand; [`Membership::is_neighbor`] is a few binary
-//! searches per shared pool.
+//! [`Membership::new`] makes one default pool of every member. Every pool is a
+//! full mesh of at most [`FULL_MESH_MAX`] members; building a membership with
+//! a larger pool fails with [`Error::PoolTooLarge`]. Two members are linked
+//! when they share a pool. There are no relays: members that share no pool
+//! cannot reach each other. Weights and pool IDs do not affect links.
 //!
 //! When membership changes, build the new one with
 //! [`Membership::new_with_predecessor`] or
-//! [`Membership::with_pools_and_predecessor`]. They reuse old pool meshes
-//! when IDs, Sites, and the pool's members are the same, and help
-//! [`Placement`] update its cache cheaply.
+//! [`Membership::with_pools_and_predecessor`]. They reuse old pool member
+//! lists when IDs and the pool's members are the same.
 //!
-//! # Threads and caches
+//! # Threads and scoring
 //!
-//! A [`Membership`] can be shared across threads. [`Placement`] and [`Paths`]
-//! cannot: make one per worker thread. Async placement scoring and route searches
-//! advance incrementally across polls. Cache admission and other synchronous work
-//! do not have a fixed per-poll latency bound: placement admission may scan the
-//! whole cache before scoring starts.
-//!
-//! Every cache has a size limit. Byte counts are estimates, not hard memory
-//! limits. [`Membership::retained_bytes`] counts a shared mesh in full for
-//! every membership that uses it, so adding them up overcounts.
+//! A [`Membership`] can be shared across threads. [`Placement`] cannot: make
+//! one per worker thread. Placement scores each key on demand over at most
+//! [`FULL_MESH_MAX`] members and keeps no cross-request cache.
 //!
 //! # Compatibility
 //!
-//! Every node in a cluster must agree on placement and routing. Placement
+//! Every node in a cluster must agree on placement and links. Placement
 //! depends on [`Member::DOMAIN`], member IDs, weights, and this crate's hash
-//! formats. The mesh also depends on Sites and pool members, and routes on
-//! pool ranks.
+//! formats. Links depend on pool members, and RDMA peers on pool ranks.
 //!
-//! - Changing a domain changes the hashes; placement and routes may move.
+//! - Changing a domain changes the hashes; placement may move.
 //! - Hash formats are versioned (`/slot/v1`, `/hrw/v1`,
-//!   `/placement-identity/v1`, `/next-hop/v1`, `/mesh/v2/column`,
-//!   `/mesh/v2/delegate`, `/mesh/v2/point`, `/mesh/v2/edge`, and
-//!   `/topology-identity/mesh/v2`). Changing one needs a planned
-//!   cluster-wide rollout. Nothing here detects a mismatch.
+//!   `/placement-identity/v1`, and `/mesh/v2/edge`). Changing one needs a
+//!   planned cluster-wide rollout. Nothing here detects a mismatch.
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
 /// The per-pool mesh.
 mod mesh;
 
-/// Routing between members.
-mod paths;
-
 /// Choosing which members store a key.
 mod placement;
 
-#[cfg(feature = "test-util")]
-pub use mesh::test_util;
-pub use mesh::{
-    EdgeKind, FULL_MESH_MAX, POINTS, Pool, PoolSpec, RDMA_PEERS, full_mesh_max, jump,
-    target_columns,
-};
-
-pub use paths::{
-    Alternatives, DEFAULT_SEARCH_QUEUE, Exhaustive, MAX_BLOCKED, MeshSearch, PathKey, PathQuery,
-    Paths, Searches,
-};
+pub use mesh::{FULL_MESH_MAX, Pool, PoolSpec, RDMA_PEERS};
 
 pub use placement::{
-    Maintenance, Placement, RANKED_DEPTH, REPLICAS, RETAINED_DEPTH, Ranking, SLOT_BITS, SLOT_COUNT,
-    rank_of, slot,
+    Placement, RANKED_DEPTH, REPLICAS, RETAINED_DEPTH, Ranking, SLOT_BITS, SLOT_COUNT, rank_of,
+    slot,
 };
 
 use sha2::Digest;
@@ -215,13 +157,16 @@ pub enum Error {
     /// an ID.
     InvalidPool,
 
+    /// A pool has more than [`FULL_MESH_MAX`] members.
+    PoolTooLarge,
+
     /// A query has a bad position or breaks a limit.
     InvalidQuery,
 
     /// Too much work is already running.
     Overloaded,
 
-    /// No route fits within the allowed hops.
+    /// The members share no pool, or the direct link is blocked.
     Unreachable,
 
     /// Weighted random picking ran out of tries. Very rare.
@@ -236,8 +181,9 @@ impl std::fmt::Display for Error {
             Self::InvalidDomain => "member domain must not contain NUL",
             Self::InvalidMember => "member identity exceeds the hash length limit",
             Self::InvalidPool => "invalid pool",
+            Self::PoolTooLarge => "pool has more members than a full mesh allows",
             Self::InvalidQuery => "invalid topology query",
-            Self::Overloaded => "topology placement or route search overloaded",
+            Self::Overloaded => "topology placement overloaded",
             Self::Unreachable => "destination unreachable",
             Self::SamplingExhausted => "weighted selection retry budget exhausted",
         })
@@ -245,13 +191,6 @@ impl std::fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
-
-/// Most member changes [`Membership::with_predecessor`] will track. Bigger
-/// changes are handled by recomputing from scratch.
-pub const MAX_INCREMENTAL_CHANGES: usize = 64;
-
-/// Hash prefix for [`Membership::topology_identity`].
-const TOPOLOGY_IDENTITY_DOMAIN: &[u8] = b"/topology-identity/mesh/v2\0";
 
 /// A fixed set of members, sorted by ID, and their pools.
 ///
@@ -274,18 +213,12 @@ pub struct Membership<M: Member> {
     /// Hash of the domain, IDs, and weights.
     identity: [u8; 32],
 
-    /// Hash of the domain, IDs, Sites, and pools. Used as the route cache key.
-    topology_identity: [u8; 32],
-
-    /// Pools sorted by ID. Meshes are shared with equal pools and
+    /// Pools sorted by ID. Member lists are shared with equal pools and
     /// predecessors.
     pools: Arc<[Pool]>,
 
-    /// Estimated bytes, measured once at build time. Excludes `delta`.
+    /// Estimated bytes, measured once at build time.
     owned_bytes: usize,
-
-    /// What changed since the previous membership, if known.
-    delta: Option<MembershipDelta>,
 
     /// Position in the chain of memberships built with
     /// [`Self::with_predecessor`]: 0 for one built without a predecessor,
@@ -298,56 +231,6 @@ pub struct Membership<M: Member> {
     /// a membership built without a predecessor all have 0 (unknown, at
     /// least as old as the chain).
     since: Vec<u32>,
-}
-
-/// One member that changed, with its position in the old and new lists.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum MemberChange {
-    /// The member left.
-    Removed { old: usize },
-
-    /// The member joined.
-    Added { new: usize },
-
-    /// The member stayed but its weight changed.
-    Reweighted {
-        /// Position in the old list.
-        old: usize,
-
-        /// Position in the new list.
-        new: usize,
-    },
-}
-
-impl MemberChange {
-    /// Position in the old list, if the member was there.
-    fn old_position(self) -> Option<usize> {
-        match self {
-            Self::Removed { old } | Self::Reweighted { old, .. } => Some(old),
-            Self::Added { .. } => None,
-        }
-    }
-
-    /// Position in the new list, if the member is there.
-    fn new_position(self) -> Option<usize> {
-        match self {
-            Self::Added { new } | Self::Reweighted { new, .. } => Some(new),
-            Self::Removed { .. } => None,
-        }
-    }
-}
-
-/// Changes from one previous membership, in ID order.
-#[derive(Debug)]
-struct MembershipDelta {
-    /// [`Membership::identity`] of the previous membership.
-    base: [u8; 32],
-
-    /// Member count of the previous membership.
-    old_count: usize,
-
-    /// The changes, in ID order.
-    changes: Vec<MemberChange>,
 }
 
 impl<M: Member> Membership<M> {
@@ -454,18 +337,15 @@ impl<M: Member> Membership<M> {
             weights.push(weight);
             sites.push(site);
         }
-        let pools = Self::build_pools(&ids, &sites, pools, old)?;
-        let topology_identity = topology_identity::<M>(&ids, &sites, &pools);
+        let pools = Self::build_pools(&ids, pools, old)?;
         let mut membership = Self {
             members,
             ids,
             weights,
             sites,
             identity: hash::finish(digest),
-            topology_identity,
             pools: pools.into(),
             owned_bytes: 0,
-            delta: None,
             generation: 0,
             since: Vec::new(),
         };
@@ -474,10 +354,9 @@ impl<M: Member> Membership<M> {
         Ok(membership)
     }
 
-    /// Resolve pool specs to positions and build (or reuse) their meshes.
+    /// Resolve pool specs to positions, reusing equal member lists.
     fn build_pools(
         ids: &[Box<[u8]>],
-        sites: &[Box<[u8]>],
         specs: Vec<PoolSpec>,
         old: Option<&Self>,
     ) -> Result<Vec<Pool>, Error> {
@@ -501,77 +380,38 @@ impl<M: Member> Membership<M> {
                     positions
                 }
             };
+            if positions.len() > FULL_MESH_MAX {
+                return Err(Error::PoolTooLarge);
+            }
             resolved.push((spec.id, spec.rank, positions));
         }
         resolved.sort_by(|a, b| a.0.cmp(&b.0));
         if resolved.windows(2).any(|pair| pair[0].0 == pair[1].0) {
             return Err(Error::InvalidPool);
         }
-        let reusable = old.filter(|old| old.ids == ids && old.sites == sites);
+        let reusable = old.filter(|old| old.ids == ids);
         let mut pools: Vec<Pool> = Vec::with_capacity(resolved.len());
         for (id, rank, positions) in resolved {
             let shared = pools
                 .iter()
                 .chain(reusable.iter().flat_map(|old| old.pools.iter()))
                 .find(|pool| pool.members() == positions.as_slice())
-                .map(|pool| Arc::clone(pool.mesh()));
-            let mesh =
-                shared.unwrap_or_else(|| Arc::new(mesh::Mesh::build::<M>(positions, ids, sites)));
-            pools.push(Pool::new(id, rank, mesh));
+                .map(|pool| Arc::clone(pool.shared_members()));
+            pools.push(Pool::new(
+                id,
+                rank,
+                shared.unwrap_or_else(|| positions.into()),
+            ));
         }
         Ok(pools)
     }
 
-    /// Record what changed since `old`, so [`Placement`] can update cheaply.
-    ///
-    /// Only up to [`MAX_INCREMENTAL_CHANGES`] changes are recorded. With more,
-    /// nothing is recorded and placement recomputes from scratch. Replaces any
-    /// earlier record. Does not keep `old` alive or change the mesh.
-    ///
-    /// Also continues `old`'s lineage ([`Self::since`]): members that `old`
-    /// listed keep their arrival generation, the others arrive now.
+    /// Continue `old`'s lineage ([`Self::since`]): members that `old` listed
+    /// keep their arrival generation, the others arrive now. Does not keep
+    /// `old` alive or change the mesh.
     #[must_use]
     pub fn with_predecessor(mut self, old: &Self) -> Self {
-        // Identical or over-budget replacements must not retain a stale hint.
-        self.delta = None;
         self.inherit_lineage(old);
-        if self.identity == old.identity {
-            return self;
-        }
-        let mut changes = Vec::new();
-        let (mut a, mut b) = (0, 0);
-        while a < old.members.len() || b < self.members.len() {
-            let order = match (old.ids.get(a), self.ids.get(b)) {
-                (Some(a), Some(b)) => a.cmp(b),
-                (Some(_), None) => std::cmp::Ordering::Less,
-                _ => std::cmp::Ordering::Greater,
-            };
-            match order {
-                std::cmp::Ordering::Less => {
-                    changes.push(MemberChange::Removed { old: a });
-                    a += 1;
-                }
-                std::cmp::Ordering::Greater => {
-                    changes.push(MemberChange::Added { new: b });
-                    b += 1;
-                }
-                std::cmp::Ordering::Equal => {
-                    if old.weight(a) != self.weight(b) {
-                        changes.push(MemberChange::Reweighted { old: a, new: b });
-                    }
-                    a += 1;
-                    b += 1;
-                }
-            }
-            if changes.len() > MAX_INCREMENTAL_CHANGES {
-                return self;
-            }
-        }
-        self.delta = Some(MembershipDelta {
-            base: old.identity,
-            old_count: old.members.len(),
-            changes,
-        });
         self
     }
 
@@ -645,16 +485,6 @@ impl<M: Member> Membership<M> {
         self.weights[position]
     }
 
-    /// Hash of the domain, IDs, Sites, and pools (ID, rank, members).
-    /// Weights are left out.
-    ///
-    /// This is the graph identity that route cache keys use
-    /// ([`PathKey::topology`]).
-    #[must_use]
-    pub fn topology_identity(&self) -> [u8; 32] {
-        self.topology_identity
-    }
-
     /// The pools, sorted by ID.
     #[must_use]
     pub fn pools(&self) -> &[Pool] {
@@ -668,11 +498,6 @@ impl<M: Member> Membership<M> {
             .binary_search_by(|pool| pool.id().cmp(id))
             .ok()
             .map(|index| &self.pools[index])
-    }
-
-    /// A shared handle to the pools.
-    pub(crate) fn shared_pools(&self) -> Arc<[Pool]> {
-        Arc::clone(&self.pools)
     }
 
     /// Neighbors of a member: the sorted union over its pools. Empty if the
@@ -701,64 +526,52 @@ impl<M: Member> Membership<M> {
             .min(self.ids.len().saturating_sub(1))
     }
 
-    /// Whether two members share a mesh edge in any pool. Does not allocate:
-    /// a few binary searches per pool. False when either position is out of
-    /// range or both positions are the same member.
+    /// Whether two members share a pool. Does not allocate: a few binary
+    /// searches per pool. False when either position is out of range or both
+    /// positions are the same member.
     #[must_use]
     pub fn is_neighbor(&self, position: usize, other: usize) -> bool {
-        position != other
-            && self
-                .pools
-                .iter()
-                .any(|pool| pool.edge(position, other).is_some())
+        position != other && self.pools.iter().any(|pool| pool.edge(position, other))
     }
 
-    /// First hops to add to [`PathQuery::blocked`] so a route from `from`
-    /// to `to` skips relays that may have failed it, by detour `level`:
+    /// The route from `from` to `to`: `[from]` to itself, `[from, to]` when
+    /// they share a pool and `blocked(to)` is false.
     ///
-    /// - 0: none. The route takes the primary path.
-    /// - 1: the primary relay ([`Pool::primary`]) of each pool that has both
-    ///   ends. The route takes the alternate path ([`Pool::alternate`]),
-    ///   whose relay is never the primary one, or else a 3-link fallback.
-    /// - 2 or more: the alternate relays too, leaving the 3-link fallbacks.
-    ///
-    /// Never contains `to`, so a direct link is never detoured. Sorted, no
-    /// repeats.
-    #[must_use]
-    pub fn detour(&self, from: usize, to: usize, level: u8) -> Vec<usize> {
-        let mut hops = Vec::new();
-        if level == 0 || from == to {
-            return hops;
+    /// # Errors
+    /// - [`Error::InvalidQuery`] if a position is out of range.
+    /// - [`Error::Unreachable`] if they share no pool or the link is blocked.
+    pub fn route(
+        &self,
+        from: usize,
+        to: usize,
+        blocked: impl FnOnce(usize) -> bool,
+    ) -> Result<Vec<usize>, Error> {
+        if from >= self.ids.len() || to >= self.ids.len() {
+            return Err(Error::InvalidQuery);
         }
-        for pool in self
-            .pools
-            .iter()
-            .filter(|p| p.contains(from) && p.contains(to))
-        {
-            hops.extend(pool.primary(from, to));
-            if level >= 2 {
-                hops.extend(pool.alternate(from, to));
-            }
+        if from == to {
+            return Ok(vec![from]);
         }
-        hops.retain(|&h| h != from && h != to);
-        hops.sort_unstable();
-        hops.dedup();
-        hops
+        if !self.is_neighbor(from, to) || blocked(to) {
+            return Err(Error::Unreachable);
+        }
+        Ok(vec![from, to])
     }
 
-    /// Best `(pool rank, edge kind)` over pools that have the edge.
-    fn edge_rank(&self, a: usize, b: usize) -> Option<(u64, EdgeKind)> {
+    /// Highest rank of a pool that has both members.
+    fn edge_rank(&self, a: usize, b: usize) -> Option<u64> {
         self.pools
             .iter()
-            .filter_map(|pool| pool.edge(a, b).map(|kind| (pool.rank(), kind)))
+            .filter(|pool| pool.edge(a, b))
+            .map(Pool::rank)
             .max()
     }
 
     /// The member's RDMA peers: its top `budget` neighbors `q` with
     /// `eligible(position, q)`, best first.
     ///
-    /// Edges rank by the highest rank of a pool that has the edge, then
-    /// column edge before delegate edge, then the symmetric hash
+    /// Edges rank by the highest rank of a pool that has the edge, then the
+    /// symmetric hash
     /// `H("/mesh/v2/edge\0", min id, max id)` (lower first). Both ends compute
     /// the same rank. `eligible` must be symmetric, for example "same
     /// nonempty Site and a shared rail". Production uses [`RDMA_PEERS`].
@@ -774,14 +587,14 @@ impl<M: Member> Membership<M> {
             .into_iter()
             .filter(|&other| eligible(position, other))
             .filter_map(|other| {
-                let (rank, kind) = self.edge_rank(position, other)?;
+                let rank = self.edge_rank(position, other)?;
                 let tie = mesh::edge_hash::<M>(self.id(position), self.id(other));
-                Some((std::cmp::Reverse(rank), std::cmp::Reverse(kind), tie, other))
+                Some((std::cmp::Reverse(rank), tie, other))
             })
             .collect();
         ranked.sort_unstable();
         ranked.truncate(budget);
-        ranked.into_iter().map(|entry| entry.3).collect()
+        ranked.into_iter().map(|entry| entry.2).collect()
     }
 
     /// Whether the edge uses RDMA: both ends took it in
@@ -802,17 +615,11 @@ impl<M: Member> Membership<M> {
 
     /// Estimated heap bytes used by this membership. Fast to call.
     ///
-    /// Counts every mesh in full, even when it is shared with another pool
+    /// Counts every pool in full, even when it is shared with another pool
     /// or membership. Does not count heap memory owned by your records.
     #[must_use]
     pub fn retained_bytes(&self) -> usize {
         self.owned_bytes
-            .saturating_add(self.delta.as_ref().map_or(0, |delta| {
-                delta
-                    .changes
-                    .capacity()
-                    .saturating_mul(size_of::<MemberChange>())
-            }))
     }
 
     /// Measure the fixed part of [`Self::retained_bytes`].
@@ -834,7 +641,7 @@ impl<M: Member> Membership<M> {
         for pool in self.pools.iter() {
             bytes = bytes
                 .saturating_add(pool.id().len())
-                .saturating_add(pool.mesh().bytes());
+                .saturating_add(pool.bytes());
         }
         bytes
     }
@@ -849,30 +656,6 @@ pub(crate) fn union_neighbors(pools: &[Pool], position: usize) -> Vec<usize> {
     out.sort_unstable();
     out.dedup();
     out
-}
-
-/// Hash the domain, IDs, Sites, and pools (ID, rank, member positions).
-fn topology_identity<M: Member>(
-    ids: &[Box<[u8]>],
-    sites: &[Box<[u8]>],
-    pools: &[Pool],
-) -> [u8; 32] {
-    let mut digest = hash::domain::<M>(TOPOLOGY_IDENTITY_DOMAIN);
-    digest.update((ids.len() as u64).to_be_bytes());
-    for (id, site) in ids.iter().zip(sites) {
-        hash::bytes(&mut digest, id);
-        hash::bytes(&mut digest, site);
-    }
-    digest.update((pools.len() as u64).to_be_bytes());
-    for pool in pools {
-        hash::bytes(&mut digest, pool.id());
-        digest.update(pool.rank().to_be_bytes());
-        digest.update((pool.members().len() as u64).to_be_bytes());
-        for &position in pool.members() {
-            digest.update((position as u64).to_be_bytes());
-        }
-    }
-    hash::finish(digest)
 }
 
 /// Reject IDs longer than `u32::MAX` bytes.
@@ -1013,9 +796,9 @@ mod tests {
     }
 
     impl<M: Member> Membership<M> {
-        /// The default pool's shared mesh.
-        fn graph(&self) -> Arc<mesh::Mesh> {
-            Arc::clone(self.pools()[0].mesh())
+        /// The default pool's shared member list.
+        fn graph(&self) -> Arc<[usize]> {
+            Arc::clone(self.pools()[0].shared_members())
         }
 
         /// Every member's neighbor list.
@@ -1152,7 +935,6 @@ mod tests {
         assert_eq!(members.identity(), reordered.identity());
     }
 
-    /// Changes keep both positions and stop being tracked above 64.
     #[test]
     fn lineage_records_arrival_generations() {
         let since = |m: &Membership<BinaryMember>, id: &[u8]| m.since(m.position(id).unwrap());
@@ -1191,65 +973,6 @@ mod tests {
         assert_eq!(same.generation(), 4);
         assert_eq!(since(&same, b"a"), Some(3));
         assert_eq!(since(&same, b"c"), Some(0));
-        // More changes than the incremental budget still continue the chain.
-        let many: Vec<_> = (0..=MAX_INCREMENTAL_CHANGES as u32 + 1)
-            .map(|i| member(&i.to_be_bytes(), 1))
-            .chain([member(b"c", 3)])
-            .collect();
-        let big = Membership::new_with_predecessor(many, &same).unwrap();
-        assert!(big.delta.is_none());
-        assert_eq!(since(&big, b"c"), Some(0));
-        assert_eq!(since(&big, &0u32.to_be_bytes()), Some(5));
-    }
-
-    #[test]
-    fn predecessor_delta_preserves_indices_and_caps_changes() {
-        let old = Membership::new(vec![member(b"a", 1), member(b"c", 1), member(b"d", 1)]).unwrap();
-        let new = Membership::new(vec![member(b"b", 1), member(b"c", 2), member(b"d", 1)])
-            .unwrap()
-            .with_predecessor(&old);
-        let delta = new.delta.unwrap();
-        assert_eq!(delta.base, old.identity());
-        assert_eq!(delta.old_count, 3);
-        assert_eq!(
-            delta.changes,
-            vec![
-                MemberChange::Removed { old: 0 },
-                MemberChange::Added { new: 0 },
-                MemberChange::Reweighted { old: 1, new: 1 }
-            ]
-        );
-        let unchanged = Membership::new(old.members().to_vec())
-            .unwrap()
-            .with_predecessor(&old);
-        assert!(unchanged.delta.is_none());
-        let empty = Membership::new(vec![]).unwrap();
-        for count in [64, 65] {
-            let new = Membership::new((0..count).map(|i| member(&[i], 1)).collect())
-                .unwrap()
-                .with_predecessor(&empty);
-            assert_eq!(
-                new.delta.is_some(),
-                usize::from(count) == MAX_INCREMENTAL_CHANGES
-            );
-        }
-    }
-
-    /// Each change kind reports only the positions it has.
-    #[test]
-    fn member_changes_expose_only_present_positions() {
-        for (change, old, new) in [
-            (MemberChange::Removed { old: 7 }, Some(7), None),
-            (MemberChange::Added { new: 3 }, None, Some(3)),
-            (
-                MemberChange::Reweighted { old: 7, new: 3 },
-                Some(7),
-                Some(3),
-            ),
-        ] {
-            assert_eq!(change.old_position(), old);
-            assert_eq!(change.new_position(), new);
-        }
     }
 
     /// Changing a record after build does not change the membership.
@@ -1286,7 +1009,6 @@ mod tests {
         }])
         .unwrap();
         let placement_identity = frozen.identity();
-        let topology_identity = frozen.topology_identity();
         let graph = frozen.graph();
         id.set(b"z");
         weight.set(NonZeroU32::new(99).unwrap());
@@ -1297,23 +1019,12 @@ mod tests {
         assert_eq!(frozen.position(b"a"), Some(0));
         assert_eq!(frozen.position(b"z"), None);
         assert_eq!(frozen.identity(), placement_identity);
-        assert_eq!(frozen.topology_identity(), topology_identity);
         assert!(Arc::ptr_eq(&graph, &frozen.graph()));
-        let replacement = Membership::new(vec![Mutable { id, weight }])
-            .unwrap()
-            .with_predecessor(&frozen);
-        assert_eq!(
-            replacement.delta.unwrap().changes,
-            vec![
-                MemberChange::Removed { old: 0 },
-                MemberChange::Added { new: 0 }
-            ]
-        );
     }
 
-    /// Placement identity matches a fixed vector; graph hash ignores weights.
+    /// Placement identity matches a fixed vector; links ignore weights.
     #[test]
-    fn placement_identity_matches_vector_and_topology_ignores_weights() {
+    fn placement_identity_matches_vector_and_links_ignore_weights() {
         let old = Membership::new(vec![member(b"b", 9), member(b"a", 1)]).unwrap();
         let expected: [u8; 32] = sha2::Sha256::digest(
             b"binary-store/placement-identity/v1\0\0\0\0\x01a\0\0\0\x01\0\0\0\x01b\0\0\0\x09",
@@ -1322,106 +1033,7 @@ mod tests {
         assert_eq!(old.identity(), expected);
         let changed = Membership::new(vec![member(b"b", u32::MAX), member(b"a", 2)]).unwrap();
         assert_ne!(old.identity(), changed.identity());
-        assert_eq!(old.topology_identity(), changed.topology_identity());
         assert_eq!(old.adjacency(), changed.adjacency());
-        let removed = Membership::new(vec![member(b"a", 1)]).unwrap();
-        assert_ne!(old.topology_identity(), removed.topology_identity());
-        domain_member!(OtherDomain, "another-domain");
-        let other = Membership::new(vec![
-            OtherDomain(member(b"a", 1)),
-            OtherDomain(member(b"b", 9)),
-        ])
-        .unwrap();
-        assert_ne!(old.topology_identity(), other.topology_identity());
-    }
-
-    /// An identical or too-different predecessor clears old change records.
-    #[test]
-    fn replacing_predecessor_clears_stale_delta() {
-        let old = Membership::new(vec![member(b"a", 1)]).unwrap();
-        let identical = Membership::new(vec![member(b"b", 1)]).unwrap();
-        let new = Membership::new(vec![member(b"b", 1)])
-            .unwrap()
-            .with_predecessor(&old)
-            .with_predecessor(&identical);
-        assert!(new.delta.is_none());
-        let large = Membership::new((0..100).map(|i| member(&[i], 1)).collect()).unwrap();
-        let new = Membership::new(vec![member(b"b", 1)])
-            .unwrap()
-            .with_predecessor(&old)
-            .with_predecessor(&large);
-        assert!(new.delta.is_none());
-    }
-
-    /// Random change lists match a simple map-based reference.
-    #[test]
-    fn randomized_diff_matches_independent_id_map() {
-        use std::collections::{BTreeMap, BTreeSet};
-        let mut state = 0x3d89_720a_481c_652fu64;
-        let mut draw = || {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state
-        };
-        let mut incremental_cases = 0;
-        let mut cold_cases = 0;
-        for iteration in 0..64 {
-            let mut make = || {
-                let mut values = Vec::new();
-                for id in 0..if iteration % 2 == 0 { 24u8 } else { 96u8 } {
-                    let sample = draw();
-                    if sample % 3 != 0 {
-                        values.push(member(&[id], (sample >> 32) as u32 | 1));
-                    }
-                }
-                Membership::new(values).unwrap()
-            };
-            let old = make();
-            let new = make();
-            let map =
-                |members: &Membership<BinaryMember>| -> BTreeMap<Vec<u8>, (usize, NonZeroU32)> {
-                    members
-                        .members()
-                        .iter()
-                        .enumerate()
-                        .map(|(position, value)| (value.id().to_vec(), (position, value.weight())))
-                        .collect()
-                };
-            let before = map(&old);
-            let after = map(&new);
-            let ids: BTreeSet<_> = before.keys().chain(after.keys()).collect();
-            let expected: Vec<_> = ids
-                .into_iter()
-                .filter_map(|id| {
-                    let a = before.get(id);
-                    let b = after.get(id);
-                    if a.map(|v| v.1) == b.map(|v| v.1) {
-                        None
-                    } else {
-                        Some((a.map(|v| v.0), b.map(|v| v.0)))
-                    }
-                })
-                .collect();
-            let new = new.with_predecessor(&old);
-            if expected.is_empty() || expected.len() > MAX_INCREMENTAL_CHANGES {
-                cold_cases += 1;
-                assert!(new.delta.is_none());
-            } else {
-                incremental_cases += 1;
-                let delta = new.delta.unwrap();
-                assert_eq!(delta.base, old.identity());
-                assert_eq!(delta.old_count, old.members().len());
-                let actual: Vec<_> = delta
-                    .changes
-                    .iter()
-                    .map(|change| (change.old_position(), change.new_position()))
-                    .collect();
-                assert_eq!(actual, expected);
-            }
-        }
-        assert!(incremental_cases > 0);
-        assert!(cold_cases > 0);
     }
 
     /// Byte estimate matches a hand count, including the shared graph.
@@ -1437,11 +1049,10 @@ mod tests {
             + new.weights.capacity() * size_of::<NonZeroU32>()
             + new.sites.capacity() * size_of::<Box<[u8]>>()
             + new.since.capacity() * size_of::<u32>()
-            + new.delta.as_ref().unwrap().changes.capacity() * size_of::<MemberChange>()
             + 2 * size_of::<usize>()
             + size_of::<Pool>()
             + b"default".len()
-            + new.graph().bytes();
+            + new.pools()[0].bytes();
         assert_eq!(new.retained_bytes(), expected);
         let shared = new.graph();
         assert_eq!(new.retained_bytes(), expected);
@@ -1487,7 +1098,6 @@ mod tests {
             Membership::new_with_predecessor(vec![member(b"b", 9), member(b"a", 7)], &old).unwrap();
         assert!(Arc::ptr_eq(&old.graph(), &same.graph()));
         assert_ne!(old.identity(), same.identity());
-        assert_eq!(same.delta.as_ref().unwrap().changes.len(), 2);
         let changed =
             Membership::new_with_predecessor(vec![member(b"a", 1), member(b"c", 2)], &old).unwrap();
         assert!(!Arc::ptr_eq(&old.graph(), &changed.graph()));
@@ -1502,10 +1112,10 @@ mod tests {
         );
     }
 
-    /// Pool meshes are shared within a membership and with a predecessor
-    /// only when IDs, Sites, and pool members match.
+    /// Pool member lists are shared within a membership and with a
+    /// predecessor only when IDs and pool members match.
     #[test]
-    fn pool_meshes_shared_only_for_equal_ids_sites_and_members() {
+    fn pool_members_shared_only_for_equal_ids_and_members() {
         /// Member with a Site.
         #[derive(Clone)]
         struct Sited(Vec<u8>, Vec<u8>);
@@ -1552,35 +1162,26 @@ mod tests {
         let old = Membership::with_pools(input(b"x"), pools()).unwrap();
         let (a, b, default) = (&old.pools()[0], &old.pools()[1], &old.pools()[2]);
         assert_eq!(default.id(), b"default");
-        assert!(Arc::ptr_eq(a.mesh(), b.mesh()));
-        assert!(!Arc::ptr_eq(a.mesh(), default.mesh()));
-        let same = Membership::with_pools_and_predecessor(input(b"x"), pools(), &old).unwrap();
+        assert!(Arc::ptr_eq(a.shared_members(), b.shared_members()));
+        assert!(!Arc::ptr_eq(a.shared_members(), default.shared_members()));
+        // Sites do not affect links.
+        let same = Membership::with_pools_and_predecessor(input(b"y"), pools(), &old).unwrap();
         for (x, y) in old.pools().iter().zip(same.pools()) {
-            assert!(Arc::ptr_eq(x.mesh(), y.mesh()));
+            assert!(Arc::ptr_eq(x.shared_members(), y.shared_members()));
         }
         assert_eq!(same.generation(), 1);
-        let moved = Membership::with_pools_and_predecessor(input(b"y"), pools(), &old).unwrap();
-        for (x, y) in old.pools().iter().zip(moved.pools()) {
-            assert!(!Arc::ptr_eq(x.mesh(), y.mesh()));
-        }
-        assert_ne!(old.topology_identity(), moved.topology_identity());
-        assert_eq!(old.identity(), moved.identity());
+        let mut fewer = input(b"x");
+        fewer.pop();
+        let moved = Membership::with_pools_and_predecessor(fewer, pools(), &old).unwrap();
+        assert!(!Arc::ptr_eq(
+            old.pools()[2].shared_members(),
+            moved.pools()[2].shared_members()
+        ));
+        assert!(!Arc::ptr_eq(
+            old.pools()[0].shared_members(),
+            moved.pools()[0].shared_members()
+        ));
+        assert_ne!(old.identity(), moved.identity());
         assert_eq!(Error::InvalidPool.to_string(), "invalid pool");
-    }
-
-    /// `retained_bytes` uses the stored measure plus the change list.
-    #[test]
-    fn retained_bytes_uses_cached_storage_and_bounded_delta_capacity() {
-        let old = Membership::new(vec![member(b"a", 1)]).unwrap();
-        let mut current = Membership::new_with_predecessor(vec![member(b"a", 2)], &old).unwrap();
-        assert_eq!(current.owned_bytes, current.measure_owned_bytes());
-        let delta_bytes =
-            current.delta.as_ref().unwrap().changes.capacity() * size_of::<MemberChange>();
-        assert_eq!(current.retained_bytes(), current.owned_bytes + delta_bytes);
-        current.owned_bytes = 17;
-        assert_eq!(current.retained_bytes(), 17 + delta_bytes);
-        let identical = Membership::new(vec![member(b"a", 2)]).unwrap();
-        current = current.with_predecessor(&identical);
-        assert_eq!(current.retained_bytes(), 17);
     }
 }

@@ -739,8 +739,8 @@ jobs:
             file: images/gantry/Containerfile
             platforms: linux/amd64,linux/arm64
             trivy: true
-          # Includes GPU reads (CUDA shim and cuFile). The dataplane touches no
-          # GPU until a client sends the first gpu-read.
+          # Includes GPU reads through the runtime-loaded CUDA driver. The
+          # dataplane touches no GPU until a client sends the first gpu-read.
           - name: racer
             file: images/racer/Containerfile
             platforms: linux/amd64,linux/arm64

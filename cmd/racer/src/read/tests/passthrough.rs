@@ -9,12 +9,12 @@ use racer_wire::control::CacheMode;
 const MODES: [CacheMode; 2] = [CacheMode::PassthroughPeers, CacheMode::PassthroughLocal];
 
 fn acquire_plain(f: &mut Fixture) -> Result<PageResult> {
-    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 4, 8);
+    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 4);
     acquire(f, &mut budget)
 }
 
 fn acquire_cipher(f: &mut Fixture) -> Result<crate::memory::CiphertextCopy> {
-    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 4, 8);
+    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 4);
     drive(
         f.fill.acquire_ciphertext(
             f.page.clone(),
@@ -98,7 +98,7 @@ fn passthrough_concurrent_reads_coalesce_into_one_origin_call() {
         f.set_mode(&env, mode);
         f.origin.blocked_pages.borrow_mut().insert(0);
         let mut budgets: Vec<_> = (0..3)
-            .map(|_| AcquisitionBudget::new(f.scope.deadline.0, 4, 8))
+            .map(|_| AcquisitionBudget::new(f.scope.deadline.0, 4))
             .collect();
         let [a, b, c] = &mut budgets[..] else {
             unreachable!()
@@ -638,7 +638,7 @@ fn passthrough_pinned_origin_miss_keeps_transient_predecessors_retryable() {
                 )
                 .unwrap()
                 .with_predecessor_evidence(evidence.clone());
-            let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 4, 8);
+            let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 4);
             let result = drive_io(
                 service.copy_after_origin_miss(
                     &authority,

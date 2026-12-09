@@ -212,7 +212,7 @@ impl WorkerApplication {
         self.links.is_some() && self.node.native.owner_worker() == Some(self.worker)
     }
     /// Close the node's links. Only the owner's worker closes: every worker sees
-    /// the same inventory and publication, and the owner reactivates.
+    /// the same inventory and publication, and the owner drains.
     pub(super) fn close_native(&mut self) {
         if self.native_owner()
             && let Some(links) = &self.links
@@ -233,14 +233,17 @@ impl WorkerApplication {
                 // renewal) changed this node's ports. Say so, or RDMA could
                 // go inactive here without a trace.
                 eprintln!(
-                    "racer: stage=rdma-inventory state=changed generation={} rails={}; reactivating RDMA",
+                    "racer: stage=rdma-inventory state=changed generation={} rails={}; restarting RDMA activation",
                     snapshot.generation,
                     snapshot.nics.len()
                 );
             }
+            let active = !self.actual_rails.is_empty() || self.native_task.is_some();
             self.native_task.take();
-            self.close_native();
-            self.actual_rails.clear();
+            if active {
+                self.close_native();
+                self.actual_rails.clear();
+            }
             self.discovered_nics = snapshot.nics;
             self.inventory_generation = snapshot.generation;
             self.native_retry = self.ctx().now();
@@ -301,48 +304,24 @@ impl WorkerApplication {
             // An activation that selected no rail is a failure too: counted,
             // logged, and retried, never a silent idle round.
             let result = match result {
-                Ok(rails) if rails.is_empty() && !self.attaching_landings => {
+                Ok(rails) if rails.is_empty() => {
                     eprintln!("racer: stage=rdma-activation step=settle reason=no_rail_selected");
                     Err(Error::Unavailable)
                 }
                 result => result,
             };
-            self.attaching_landings = false;
             match &result {
                 Err(error) => {
-                    links.close();
                     self.native_failures = self.native_failures.saturating_add(1);
                     self.native_activation_failed(*error);
-                    if self.rdma_lost.is_some() {
-                        self.reactivation_attempt_failed()?;
-                    }
                 }
                 Ok(rails) if !rails.is_empty() => {
                     self.native_failures = 0;
                     self.native_activation_succeeded();
-                    if let Some(lost) = self.rdma_lost.take() {
-                        self.telemetry
-                            .metrics
-                            .record(crate::telemetry::Event::RdmaDeviceReactivation, 1);
-                        eprintln!(
-                            "racer: stage=rdma-device state=reactivated rails={} lost={}",
-                            rails.len(),
-                            lost.len()
-                        );
-                    }
                 }
                 Ok(_) => {}
             }
-            // After a device loss, attempts are bounded by
-            // `REACTIVATION_ATTEMPTS`, so they retry at the probe interval
-            // rather than backing off: a process that cannot reopen the
-            // device then restarts within seconds, not minutes.
-            let delay = if self.rdma_lost.is_some() {
-                RAIL_PROBE
-            } else {
-                activation_retry_delay(self.native_failures)
-            };
-            self.native_retry = self.ctx().now() + delay;
+            self.native_retry = self.ctx().now() + activation_retry_delay(self.native_failures);
         }
         self.actual_rails = links.active();
         if self.native_owner() {
@@ -364,21 +343,8 @@ impl WorkerApplication {
             );
             links.sync_link_metrics();
         }
-        // The GPU helper started lazily after these rails activated: attach
-        // its landing buffers to them now. Only the owner registers memory.
-        if self.native_owner()
-            && self.native_task.is_none()
-            && !self.actual_rails.is_empty()
-            && links.node().take_landing_pending()
-        {
-            let rails = self.actual_rails.clone();
-            self.attaching_landings = true;
-            let turn = scope(&self.ctx().clock, Duration::from_secs(5))?;
-            self.native_task = Some(Box::pin(async move {
-                links.attach_landings(&rails, &turn).await;
-                Ok(rails)
-            }));
-            cx.waker().wake_by_ref();
+        if self.rdma_lost.is_some() {
+            // RDMA stays off until the process restarts.
             return Ok(());
         }
         if !self.native_owner()
@@ -386,16 +352,6 @@ impl WorkerApplication {
             || !self.actual_rails.is_empty()
             || self.ctx().now() < self.native_retry
         {
-            return Ok(());
-        }
-        if self.rdma_lost.is_some() && !self.lost_devices_back(&links) {
-            // Only a device sysfs shows discoverable (a valid GID) that
-            // this process still cannot list counts toward a restart; a
-            // missing, inactive, or settling device waits indefinitely.
-            if self.rdma_waiting.as_deref() == Some("device_undiscovered") {
-                self.reactivation_attempt_failed()?;
-            }
-            self.native_retry = self.ctx().now() + RAIL_PROBE;
             return Ok(());
         }
         let publication = match self.native_publication() {
@@ -412,16 +368,10 @@ impl WorkerApplication {
             Ok(publication) => publication,
         };
         if publication.is_empty() {
-            if self.rdma_lost.is_some() {
-                self.native_retry = self.ctx().now() + RAIL_PROBE;
-            }
             self.note_waiting(Some(format!(
                 "publication_empty:discovered={}",
                 self.discovered_nics.len()
             )));
-            if self.rdma_lost.is_none() && self.rescan_devices() {
-                cx.waker().wake_by_ref();
-            }
             return Ok(());
         }
         self.note_waiting(None);
@@ -484,7 +434,6 @@ impl WorkerApplication {
                 startup.check()?;
             }
             Err(error) => {
-                links.close();
                 self.native_activation_failed(error);
             }
         }
@@ -528,8 +477,8 @@ impl WorkerApplication {
             .record(crate::telemetry::Event::RdmaActivationFailure, 1);
         if self.rdma_withdrawn {
             // Retries log too, on the 1st, 2nd, 4th, 8th, ... consecutive
-            // failure, so a reactivation that keeps failing stays visible
-            // without one line per retry.
+            // failure, so a retry that keeps failing stays visible without
+            // one line per retry.
             if self.native_failures.is_power_of_two() {
                 eprintln!(
                     "racer: stage=rdma-activation state=failed error={error:?} failures={}; RDMA rails stay withdrawn, retrying",
@@ -563,22 +512,8 @@ impl WorkerApplication {
 }
 
 /// How often the owner worker checks sysfs that every active rail's device
-/// is still there, and, after a loss, whether it came back.
+/// is still there.
 pub(crate) const RAIL_PROBE: Duration = Duration::from_secs(2);
-
-/// How long the device names at a lost device's address must hold still
-/// before reactivation lists devices, so udev's rename of a replugged VF
-/// lands first.
-pub(crate) const RAIL_SETTLE: Duration = Duration::from_secs(5);
-
-/// How often a process with no usable discovered rail rescans sysfs for
-/// RDMA devices: one that started while a device was unbound, or on a node
-/// that gained one, activates once it appears.
-pub(crate) const RDMA_RESCAN: Duration = Duration::from_secs(10);
-
-/// Reactivation attempts, after a lost device is back and settled, before
-/// the process restarts to rebuild its verbs device list.
-pub(crate) const REACTIVATION_ATTEMPTS: u32 = 6;
 
 impl WorkerApplication {
     /// Close the round when an active rail's device is gone: the owner saw
@@ -618,65 +553,6 @@ impl WorkerApplication {
         }
     }
 
-    /// Rescan for RDMA devices when no rail is discovered, at most every
-    /// [`RDMA_RESCAN`]. Sysfs is read first (cheap, no verbs call); only
-    /// when it shows a discoverable, active device the inventory lacks are
-    /// the verbs character device nodes refreshed and the inventory
-    /// rediscovered (verbs port discovery, no connection manager listener).
-    /// Each change in what sysfs shows is logged once, and the devices must
-    /// stay unchanged for [`RAIL_SETTLE`] before they are opened: a device
-    /// that just returned may still be renamed by udev (for example
-    /// `mana_0` to `roceP...`), and activating under the old name would
-    /// look like a fresh device loss. Returns whether the inventory changed,
-    /// so activation should be tried now.
-    fn rescan_devices(&mut self) -> bool {
-        let now = self.ctx().now();
-        if now < self.rdma_rescan {
-            return false;
-        }
-        self.rdma_rescan = now + RDMA_RESCAN;
-        let found = crate::rdma::discoverable_devices(&self.rdma_sysfs);
-        if self.rdma_rescan_seen.as_ref() != Some(&found) {
-            eprintln!("racer: stage=rdma-rescan state=sysfs devices={found:?}");
-            self.rdma_rescan_seen = Some(found.clone());
-            self.rdma_rescan_changed = now;
-        }
-        let settled = self.rdma_rescan_changed + RAIL_SETTLE;
-        if now < settled {
-            self.rdma_rescan = self.rdma_rescan.min(settled);
-            return false;
-        }
-        if !found
-            .iter()
-            .any(|name| !self.discovered_nics.iter().any(|n| &n.device == name))
-        {
-            return false;
-        }
-        self.refresh_char_devices_if_stale();
-        let before = self.inventory_generation;
-        if let Err(error) = self
-            .node
-            .inventory
-            .refresh()
-            .and_then(|_| self.refresh_inventory())
-        {
-            eprintln!("racer: stage=rdma-rescan state=failed error={error:?}");
-            return false;
-        }
-        if self.inventory_generation == before || self.discovered_nics.is_empty() {
-            return false;
-        }
-        eprintln!(
-            "racer: stage=rdma-rescan state=discovered rails={}; activating",
-            self.discovered_nics.len()
-        );
-        // This node advertised no rails: activate on the discovered ones,
-        // and advertise them once activation succeeds.
-        self.rdma_withdrawn = true;
-        self.native_retry = now;
-        true
-    }
-
     /// `(device, hardware key)` of each active rail.
     fn rail_keys(&self) -> Vec<(String, String)> {
         self.actual_rails
@@ -699,7 +575,7 @@ impl WorkerApplication {
     fn native_device_lost(&mut self, links: &crate::rdma::Links) {
         let lost = self.rail_keys();
         eprintln!(
-            "racer: stage=rdma-device state=lost devices={:?}; using HTTP until the device is back",
+            "racer: stage=rdma-device state=lost devices={:?}; RDMA disabled until process restart, using HTTP",
             lost.iter().map(|(device, _)| device).collect::<Vec<_>>()
         );
         self.telemetry
@@ -716,53 +592,8 @@ impl WorkerApplication {
         }
         self.rdma_lost = Some(lost);
         self.rdma_waiting = None;
-        self.rdma_settle = None;
-        self.rdma_attempts = 0;
-        self.rdma_char_refreshed = None;
         self.native_failures = 0;
         self.native_retry = self.ctx().now() + RAIL_PROBE;
-    }
-
-    /// Whether every lost device is back and the old round drained, so a
-    /// new activation can start. A device back under a new name (a VF
-    /// replug) refreshes the inventory first, so activation finds it.
-    ///
-    /// Each change in what it waits for is logged once and shown by the
-    /// `racer_rdma_reactivation_waiting_*` gauges, and a failed inventory
-    /// refresh is logged and retried, so a stalled reactivation is visible.
-    fn lost_devices_back(&mut self, links: &crate::rdma::Links) -> bool {
-        let waiting = self.reactivation_waiting(links);
-        let metrics = &self.telemetry.metrics;
-        metrics.set_gauge(
-            crate::telemetry::Gauge::RdmaWaitingDevice,
-            u64::from(matches!(&waiting, Some(w) if w.starts_with("device"))),
-        );
-        metrics.set_gauge(
-            crate::telemetry::Gauge::RdmaWaitingDrain,
-            u64::from(matches!(&waiting, Some(w) if w.starts_with("drain"))),
-        );
-        let clear = waiting.is_none();
-        if !clear {
-            self.note_waiting(waiting);
-        }
-        clear
-    }
-
-    /// Count a reactivation attempt that found the device back but could not
-    /// use it. After [`REACTIVATION_ATTEMPTS`] of them the process's verbs
-    /// device list is taken to be stale (see [`Self::reactivation_waiting`]),
-    /// which only a restart clears: fail the worker, so the process exits and
-    /// its supervisor restarts it with RDMA. HTTP serves meanwhile.
-    fn reactivation_attempt_failed(&mut self) -> Result<()> {
-        self.rdma_attempts = self.rdma_attempts.saturating_add(1);
-        if self.rdma_attempts < REACTIVATION_ATTEMPTS {
-            return Ok(());
-        }
-        eprintln!(
-            "racer: stage=rdma-device state=restarting reason=device_unusable attempts={}; the device is back but this process cannot open it",
-            self.rdma_attempts
-        );
-        Err(Error::Unavailable)
     }
 
     /// Log once per change why RDMA is not activating: after a device loss,
@@ -784,145 +615,6 @@ impl WorkerApplication {
             None => eprintln!("racer: stage={stage} state=ready; activating"),
         }
         self.rdma_waiting = waiting;
-    }
-
-    /// Create fresh verbs character device nodes when sysfs lists other
-    /// numbers than the last refresh did, or one of their nodes is missing
-    /// or stale. A refresh that ran while the device was still unbound
-    /// (it may return with a new minor) is therefore redone once it is
-    /// back. Cheap when nothing changed: one sysfs read and a `stat` per
-    /// node. Each refresh is logged.
-    fn refresh_char_devices_if_stale(&mut self) {
-        let Some((sysfs, dir)) = &self.rdma_char_devices else {
-            return;
-        };
-        let current = crate::rdma::verbs_char_devices(sysfs);
-        if let Some((last, ok)) = &self.rdma_char_refreshed
-            && *last == current
-            && (!*ok || crate::rdma::char_devices_present(dir, &current))
-        {
-            return;
-        }
-        let refreshed = crate::rdma::refresh_char_devices(sysfs, dir);
-        match &refreshed {
-            Ok(count) => eprintln!(
-                "racer: stage=rdma-device state=char-devices-refreshed count={count} devices={current:?} dir={}",
-                dir.display()
-            ),
-            // Reopening may still work; a restart covers it if not.
-            Err(error) => eprintln!(
-                "racer: stage=rdma-device state=char-devices-failed dir={} error={error}",
-                dir.display()
-            ),
-        }
-        // Recorded even on failure, so a failing refresh is not retried and
-        // logged on every probe; a change in sysfs retries it.
-        self.rdma_char_refreshed = Some((current, refreshed.is_ok()));
-    }
-
-    /// What reactivation after a device loss waits for, or `None` once it
-    /// may start: `device_missing:<name>`, `device_inactive:<name>`,
-    /// `device_settling`, `drain_<blocker>`
-    /// (see [`rdma_verbs::DrainBlocker`]), `inventory_refresh:<error>`, or
-    /// `device_undiscovered`.
-    ///
-    /// libibverbs keeps a device it listed once under the name it had then,
-    /// even after udev renames it (an Azure VF comes back as `mana_0` and
-    /// becomes `roceP30832p0s0` moments later), and it cannot be opened
-    /// under that stale name for the life of the process. So nothing lists
-    /// devices until the names at every lost device's address held still
-    /// for [`RAIL_SETTLE`].
-    fn reactivation_waiting(&mut self, links: &crate::rdma::Links) -> Option<String> {
-        let lost = self.rdma_lost.clone()?;
-        let mut renamed = false;
-        let mut names = Vec::with_capacity(lost.len());
-        for (device, key) in &lost {
-            match crate::rdma::rail_presence(&self.rdma_sysfs, device, key) {
-                crate::rdma::RailPresence::Present => {}
-                crate::rdma::RailPresence::Renamed => renamed = true,
-                // A name-keyed rail cannot be found by address: try anyway.
-                crate::rdma::RailPresence::Missing if !key.starts_with("pci:") => {}
-                crate::rdma::RailPresence::Missing => {
-                    self.rdma_settle = None;
-                    return Some(format!("device_missing:{device}"));
-                }
-            }
-            let at = crate::rdma::rail_devices(&self.rdma_sysfs, key);
-            if key.starts_with("pci:")
-                && !at
-                    .iter()
-                    .any(|name| crate::rdma::device_discoverable(&self.rdma_sysfs, name))
-            {
-                // Only a device discovery drops is at the address, such as
-                // a MANA VF's null-GID `rdmaP...` twin while the RoCE
-                // device is unbound: still missing, however long it takes.
-                self.rdma_settle = None;
-                return Some(format!("device_missing:{device}"));
-            }
-            if !at.is_empty()
-                && !at
-                    .iter()
-                    .any(|name| crate::rdma::device_active(&self.rdma_sysfs, name))
-            {
-                // Back, but no port is up yet: not an attempt.
-                self.rdma_settle = None;
-                return Some(format!("device_inactive:{device}"));
-            }
-            names.push(at);
-        }
-        let now = self.ctx().now();
-        match &self.rdma_settle {
-            Some((_, seen)) if *seen == names => {}
-            _ => self.rdma_settle = Some((now, names.clone())),
-        }
-        if self
-            .rdma_settle
-            .as_ref()
-            .is_some_and(|(since, _)| now < *since + self.rail_settle)
-        {
-            return Some("device_settling".into());
-        }
-        if !links.drained() {
-            let blocker = links
-                .drain_blocker()
-                .map_or("pending", rdma_verbs::DrainBlocker::as_str);
-            return Some(format!("drain_{blocker}"));
-        }
-        self.refresh_char_devices_if_stale();
-        // A device back under its old name still needs a refresh when the
-        // inventory dropped it meanwhile: a re-enrollment refreshes the
-        // shared inventory while the device is gone, and nothing else
-        // rediscovers it, so activation would find no rail forever.
-        let undiscovered = |nics: &[racer_wire::control::RailMapping]| {
-            lost.iter().zip(&names).any(|((device, _), names)| {
-                // A listed name sysfs no longer shows is a stale one.
-                !nics.iter().any(|n| {
-                    if names.is_empty() {
-                        &n.device == device
-                    } else {
-                        names.contains(&n.device)
-                    }
-                })
-            })
-        };
-        if renamed || undiscovered(&self.discovered_nics) {
-            // Opens the devices: only once they are all back.
-            if let Err(error) = self
-                .node
-                .inventory
-                .refresh()
-                .and_then(|_| self.refresh_inventory())
-            {
-                return Some(format!("inventory_refresh:{error:?}"));
-            }
-            if undiscovered(&self.discovered_nics) {
-                // Opening may have failed on a node refreshed while the
-                // device was still gone: the next attempt checks again.
-                self.refresh_char_devices_if_stale();
-                return Some("device_undiscovered".into());
-            }
-        }
-        None
     }
 }
 
@@ -1425,7 +1117,6 @@ mod tests {
             config.limits = crate::sizing::scale(&config.limits, plan.pairs.len()).unwrap();
             config.limits.plaintext_bytes = NonZeroUsize::new(4 * 1024 * 1024 * 1024).unwrap();
             config.limits.ciphertext_bytes = NonZeroUsize::new(4 * 1024 * 1024 * 1024).unwrap();
-            config.limits.relay_transfers = NonZeroUsize::new(256).unwrap();
             config.limits.client_connections = NonZeroUsize::new(2048).unwrap();
             config.limits.queue_entries = NonZeroUsize::new(1024).unwrap();
             let limits = size_workers(&config.limits, &mut plan, config.enable_rdma).unwrap();
@@ -1433,7 +1124,6 @@ mod tests {
             for (partition, node) in [
                 (limits.plaintext_bytes, 4usize * 1024 * 1024 * 1024),
                 (limits.ciphertext_bytes, 4usize * 1024 * 1024 * 1024),
-                (limits.relay_transfers, 256),
                 (limits.client_connections, 2048),
                 (limits.queue_entries, 1024),
             ] {
@@ -1455,7 +1145,6 @@ mod tests {
                 result.unwrap()
             };
             assert_eq!(limits.plaintext_bytes.get(), floor);
-            assert_eq!(limits.relay_transfers.get(), 128);
             assert_eq!(plan.crypto_groups().len(), if allow_smt { 3 } else { 1 });
             assert!(
                 plan.pairs
@@ -1675,14 +1364,7 @@ mod tests {
             (limits.flights, config.limits.flights),
             (limits.queue_entries, config.limits.queue_entries),
             (limits.client_connections, config.limits.client_connections),
-            (
-                limits.placement_cache_bytes,
-                config.limits.placement_cache_bytes,
-            ),
-            (limits.path_cache_bytes, config.limits.path_cache_bytes),
-            (limits.cached_paths, config.limits.cached_paths),
             (limits.metadata_entries, config.limits.metadata_entries),
-            (limits.relay_transfers, config.limits.relay_transfers),
         ] {
             assert_eq!(partition.get(), node.get() / plan.pairs.len());
             assert!(partition.get() * plan.pairs.len() <= node.get());
@@ -1765,8 +1447,8 @@ mod tests {
                 config.limits.plaintext_bytes.get() / 5
             );
             // Native sizing must still honor all the existing non-native floors.
-            let relay_transfers = config.limits.relay_transfers;
-            config.limits.relay_transfers = NonZeroUsize::new(2).unwrap();
+            let metadata_entries = config.limits.metadata_entries;
+            config.limits.metadata_entries = NonZeroUsize::new(2).unwrap();
             for rdma in [false, true] {
                 if rdma && budget == 1 {
                     continue;
@@ -1778,9 +1460,9 @@ mod tests {
                 ));
                 assert_eq!(plan.pairs.len(), 5);
                 let limits = super::super::partition_limits(&config.limits, 2, rdma).unwrap();
-                assert_eq!(limits.relay_transfers.get(), 1);
+                assert_eq!(limits.metadata_entries.get(), 1);
             }
-            config.limits.relay_transfers = relay_transfers;
+            config.limits.metadata_entries = metadata_entries;
         }
     }
 
@@ -1815,9 +1497,9 @@ mod tests {
             racer_io::WorkerCtx::host(),
         );
         let admission = flow_control::Quotas::new(AdmissionPolicy::new(limits.clone()));
-        // Activation registers only the first block of each rail, so hold
-        // enough that even that block does not fit.
-        let first = crate::rdma::block_buffers(4) * crate::rdma::BUFFER_LEN;
+        // Activation registers the whole pool of each rail, so hold enough
+        // that it does not fit.
+        let first = 4 * crate::rdma::BUFFER_LEN;
         let held_bytes = limits.registered_bytes.get() - first + 1;
         let held = admission
             .reserve(None, ResourceClass::Registered, held_bytes)
@@ -1899,7 +1581,6 @@ mod tests {
         )
         .unwrap();
         worker.discovered_nics = app.discovered_nics.clone();
-        // Tests never rescan the host's sysfs; each sets its own tree.
         worker.rdma_sysfs = std::path::PathBuf::from("/nonexistent-racer-test-sysfs");
         worker
             .snapshots
@@ -2024,7 +1705,7 @@ mod tests {
     /// published rail number differs from the inventory's reservation for
     /// its device (the inventory also holds ports the mapping excludes,
     /// sorted first). The probe used to read another device's key by rail
-    /// number and looped between lost and reactivated forever.
+    /// number and looped between lost and active forever.
     fn healthy_device_with_shifted_inventory_rail_is_not_lost() {
         use crate::telemetry::Event;
         use rdma_verbs::simulation::Device;
@@ -2072,7 +1753,6 @@ mod tests {
             .unwrap();
         let (mut worker, engine) = worker(&env, &app, true, true);
         worker.rdma_sysfs = root.clone();
-        worker.rail_settle = Duration::ZERO;
         let mut service = test_owner(&app, engine);
         let mut run = |worker: &mut WorkerApplication| {
             let mut cx = Context::from_waker(futures::task::noop_waker_ref());
@@ -2175,107 +1855,6 @@ mod tests {
         );
     }
 
-    #[test]
-    /// A rail whose device leaves sysfs (an Azure VF hot-unplug) closes the
-    /// round at once so reads use HTTP, activation waits while the device is
-    /// missing, and RDMA reactivates by itself once it is back.
-    fn lost_device_falls_back_and_reactivates_when_back() {
-        use crate::telemetry::{Event, Gauge};
-        use rdma_verbs::simulation::Device;
-        use rdma_verbs::simulation::Simulation;
-        use std::os::unix::fs::symlink;
-        struct Scratch(std::path::PathBuf);
-        impl Drop for Scratch {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-        let dir = Scratch(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("target")
-                .join(format!("lost-device-{}", std::process::id())),
-        );
-        let root = dir.0.join("infiniband");
-        let pci = dir.0.join("7870:00:00.0");
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::create_dir_all(&pci).unwrap();
-        let plug = || {
-            std::fs::create_dir_all(root.join("test-device")).unwrap();
-            symlink(&pci, root.join("test-device").join("device")).unwrap();
-        };
-        plug();
-        let sim = Simulation::new();
-        let simulated = sim
-            .with_devices(vec![Device::new("test-device", [1; 16])])
-            .unwrap();
-        let _devices = simulated.enter();
-        let env = racer_io::Env::host();
-        let mut app = configured();
-        app.discovered_nics[0].device = "test-device".into();
-        app.discovered_nics[0].rail = RailId(0);
-        app.node
-            .inventory
-            .update_keyed(vec![(
-                app.discovered_nics[0].clone(),
-                Some("7870:00:00.0".into()),
-            )])
-            .unwrap();
-        let (mut worker, engine) = worker(&env, &app, true, true);
-        worker.rdma_sysfs = root.clone();
-        worker.rail_settle = Duration::ZERO;
-        let mut service = test_owner(&app, engine);
-        let mut run = |worker: &mut WorkerApplication| {
-            let mut cx = Context::from_waker(futures::task::noop_waker_ref());
-            for _ in 0..20 {
-                worker.poll_native(&mut cx).unwrap();
-                service.poll_budgeted(&mut cx, 64).unwrap();
-            }
-        };
-        run(&mut worker);
-        let links = worker.links.clone().unwrap();
-        assert!(links.rail_ready(RailId(0)));
-        let metrics = worker.telemetry.metrics.clone();
-        // Unplug: the next probe closes the round.
-        std::fs::remove_dir_all(root.join("test-device")).unwrap();
-        worker.rail_probe = worker.ctx().now();
-        run(&mut worker);
-        assert!(!links.rail_ready(RailId(0)), "reads fall back to HTTP");
-        assert!(worker.actual_rails.is_empty());
-        assert!(worker.rdma_lost.is_some());
-        assert_eq!(metrics.count(Event::RdmaDeviceLoss), 1);
-        assert_eq!(metrics.count(Event::RdmaActivationFailure), 0);
-        // The owner learns of the loss sysfs showed, so the round drains
-        // without waiting for pages no NIC can reach.
-        assert_eq!(links.device_losses(), 1);
-        // Still missing: no activation is attempted.
-        worker.native_retry = worker.ctx().now();
-        run(&mut worker);
-        assert!(worker.native_task.is_none());
-        assert!(!links.rail_ready(RailId(0)));
-        assert_eq!(
-            worker.rdma_waiting.as_deref(),
-            Some("device_missing:test-device")
-        );
-        assert_eq!(metrics.gauge(Gauge::RdmaWaitingDevice), 1);
-        assert_eq!(metrics.gauge(Gauge::RdmaWaitingDrain), 0);
-        assert_eq!(metrics.count(Event::RdmaActivationFailure), 0);
-        // Replug: activation resumes and the rail is ready again.
-        plug();
-        worker.native_retry = worker.ctx().now();
-        run(&mut worker);
-        assert!(links.rail_ready(RailId(0)));
-        assert!(worker.rdma_lost.is_none());
-        assert_eq!(worker.rdma_waiting, None);
-        assert_eq!(metrics.gauge(Gauge::RdmaWaitingDevice), 0);
-        assert_eq!(metrics.count(Event::RdmaDeviceReactivation), 1);
-        assert_eq!(metrics.count(Event::RdmaDeviceLoss), 1);
-        // Healthy probes change nothing.
-        worker.rail_probe = worker.ctx().now();
-        run(&mut worker);
-        assert!(links.rail_ready(RailId(0)));
-        assert_eq!(metrics.count(Event::RdmaDeviceLoss), 1);
-    }
-
     /// Apply a publication listing this node with `rails`.
     fn publish_rails(
         worker: &mut WorkerApplication,
@@ -2305,692 +1884,6 @@ mod tests {
                 .with_default_pool(),
             )
             .unwrap();
-    }
-
-    #[test]
-    /// A device back before the old round drained waits for the drain,
-    /// says so in the log and the `racer_rdma_reactivation_waiting_drain`
-    /// gauge, and reactivates once the owner drains.
-    fn lost_device_waits_for_drain_then_reactivates() {
-        use crate::telemetry::{Event, Gauge};
-        use rdma_verbs::simulation::Device;
-        use rdma_verbs::simulation::Simulation;
-        use std::os::unix::fs::symlink;
-        struct Scratch(std::path::PathBuf);
-        impl Drop for Scratch {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-        let dir = Scratch(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("target")
-                .join(format!("undrained-device-{}", std::process::id())),
-        );
-        let root = dir.0.join("infiniband");
-        let pci = dir.0.join("7870:00:00.0");
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::create_dir_all(&pci).unwrap();
-        let plug = || {
-            std::fs::create_dir_all(root.join("mana_0")).unwrap();
-            symlink(&pci, root.join("mana_0").join("device")).unwrap();
-        };
-        plug();
-        let sim = Simulation::new();
-        let simulated = sim
-            .with_devices(vec![Device::new("mana_0", [1; 16])])
-            .unwrap();
-        let _devices = simulated.enter();
-        let env = racer_io::Env::host();
-        let mut app = configured();
-        app.discovered_nics[0].device = "mana_0".into();
-        app.discovered_nics[0].rail = RailId(0);
-        app.node
-            .inventory
-            .update_keyed(vec![(
-                app.discovered_nics[0].clone(),
-                Some("7870:00:00.0".into()),
-            )])
-            .unwrap();
-        let (mut worker, engine) = worker(&env, &app, true, true);
-        worker.rdma_sysfs = root.clone();
-        worker.rail_settle = Duration::ZERO;
-        let mut service = test_owner(&app, engine);
-        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
-        for _ in 0..20 {
-            worker.poll_native(&mut cx).unwrap();
-            service.poll_budgeted(&mut cx, 64).unwrap();
-        }
-        let links = worker.links.clone().unwrap();
-        assert!(links.rail_ready(RailId(0)));
-        let metrics = worker.telemetry.metrics.clone();
-        // Unplug and replug before the owner runs: the round is closed but
-        // not drained.
-        std::fs::remove_dir_all(root.join("mana_0")).unwrap();
-        worker.rail_probe = worker.ctx().now();
-        worker.poll_native(&mut cx).unwrap();
-        assert!(worker.rdma_lost.is_some());
-        plug();
-        worker.native_retry = worker.ctx().now();
-        worker.poll_native(&mut cx).unwrap();
-        assert!(
-            worker.native_task.is_none(),
-            "activation waits for the drain"
-        );
-        assert!(
-            worker
-                .rdma_waiting
-                .as_deref()
-                .is_some_and(|w| w.starts_with("drain_")),
-            "{:?}",
-            worker.rdma_waiting
-        );
-        assert_eq!(metrics.gauge(Gauge::RdmaWaitingDrain), 1);
-        assert_eq!(metrics.gauge(Gauge::RdmaWaitingDevice), 0);
-        for _ in 0..20 {
-            service.poll_budgeted(&mut cx, 64).unwrap();
-            worker.native_retry = worker.ctx().now();
-            worker.poll_native(&mut cx).unwrap();
-        }
-        assert!(links.rail_ready(RailId(0)), "RDMA reactivates");
-        assert!(worker.rdma_lost.is_none());
-        assert_eq!(worker.rdma_waiting, None);
-        assert_eq!(metrics.gauge(Gauge::RdmaWaitingDrain), 0);
-        assert_eq!(metrics.count(Event::RdmaDeviceReactivation), 1);
-    }
-
-    #[test]
-    /// Regression (live on Azure MANA): a re-enrollment refreshed the shared
-    /// inventory while the device was unbound, so it listed no rail. The
-    /// device came back under the same name, and reactivation found an
-    /// empty publication forever. It now rediscovers the device.
-    fn lost_device_reactivates_after_inventory_dropped_it() {
-        use crate::telemetry::Event;
-        use rdma_verbs::simulation::Device;
-        use rdma_verbs::simulation::Simulation;
-        use std::os::unix::fs::symlink;
-        struct Scratch(std::path::PathBuf);
-        impl Drop for Scratch {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-        let dir = Scratch(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("target")
-                .join(format!("dropped-device-{}", std::process::id())),
-        );
-        let root = dir.0.join("infiniband");
-        let pci = dir.0.join("7870:00:00.0");
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::create_dir_all(&pci).unwrap();
-        let plug = || {
-            std::fs::create_dir_all(root.join("mana_0")).unwrap();
-            symlink(&pci, root.join("mana_0").join("device")).unwrap();
-        };
-        plug();
-        let sim = Simulation::new();
-        let simulated = sim
-            .with_devices(vec![Device::new("mana_0", [1; 16])])
-            .unwrap();
-        let _devices = simulated.enter();
-        let env = racer_io::Env::host();
-        let mut app = configured();
-        app.discovered_nics[0].device = "mana_0".into();
-        app.discovered_nics[0].rail = RailId(0);
-        app.node
-            .inventory
-            .update_keyed(vec![(
-                app.discovered_nics[0].clone(),
-                Some("7870:00:00.0".into()),
-            )])
-            .unwrap();
-        let (mut worker, engine) = worker(&env, &app, true, true);
-        worker.rdma_sysfs = root.clone();
-        worker.rail_settle = Duration::ZERO;
-        let mut service = test_owner(&app, engine);
-        let mut run = |worker: &mut WorkerApplication| {
-            let mut cx = Context::from_waker(futures::task::noop_waker_ref());
-            for _ in 0..20 {
-                worker.poll_native(&mut cx).unwrap();
-                service.poll_budgeted(&mut cx, 64).unwrap();
-            }
-        };
-        run(&mut worker);
-        let links = worker.links.clone().unwrap();
-        assert!(links.rail_ready(RailId(0)));
-        let metrics = worker.telemetry.metrics.clone();
-        std::fs::remove_dir_all(root.join("mana_0")).unwrap();
-        worker.rail_probe = worker.ctx().now();
-        run(&mut worker);
-        assert!(worker.rdma_lost.is_some());
-        // The inventory refreshes while the device is gone.
-        app.node.inventory.update(Vec::new()).unwrap();
-        worker.native_retry = worker.ctx().now();
-        run(&mut worker);
-        assert!(worker.discovered_nics.is_empty());
-        plug();
-        worker.native_retry = worker.ctx().now();
-        run(&mut worker);
-        assert!(links.rail_ready(RailId(0)), "RDMA reactivates");
-        assert!(worker.rdma_lost.is_none());
-        assert_eq!(worker.rdma_waiting, None);
-        assert_eq!(metrics.count(Event::RdmaDeviceReactivation), 1);
-    }
-
-    #[test]
-    /// A replugged device is not listed until its names held still for
-    /// `RAIL_SETTLE`: libibverbs would keep a name udev is about to change.
-    fn lost_device_reactivates_only_once_its_names_settle() {
-        use crate::telemetry::Event;
-        use rdma_verbs::simulation::Device;
-        use rdma_verbs::simulation::Simulation;
-        use std::os::unix::fs::symlink;
-        struct Scratch(std::path::PathBuf);
-        impl Drop for Scratch {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-        let dir = Scratch(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("target")
-                .join(format!("settling-device-{}", std::process::id())),
-        );
-        let root = dir.0.join("infiniband");
-        let pci = dir.0.join("7870:00:00.0");
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::create_dir_all(&pci).unwrap();
-        let plug = || {
-            std::fs::create_dir_all(root.join("mana_0")).unwrap();
-            symlink(&pci, root.join("mana_0").join("device")).unwrap();
-        };
-        plug();
-        let sim = Simulation::new();
-        let simulated = sim
-            .with_devices(vec![Device::new("mana_0", [1; 16])])
-            .unwrap();
-        let _devices = simulated.enter();
-        let env = racer_io::Env::host();
-        let mut app = configured();
-        app.discovered_nics[0].device = "mana_0".into();
-        app.discovered_nics[0].rail = RailId(0);
-        app.node
-            .inventory
-            .update_keyed(vec![(
-                app.discovered_nics[0].clone(),
-                Some("7870:00:00.0".into()),
-            )])
-            .unwrap();
-        let (mut worker, engine) = worker(&env, &app, true, true);
-        worker.rdma_sysfs = root.clone();
-        worker.rdma_char_devices = Some((dir.0.join("infiniband_verbs"), dir.0.join("char")));
-        let mut service = test_owner(&app, engine);
-        let mut run = |worker: &mut WorkerApplication| {
-            let mut cx = Context::from_waker(futures::task::noop_waker_ref());
-            for _ in 0..20 {
-                worker.poll_native(&mut cx).unwrap();
-                service.poll_budgeted(&mut cx, 64).unwrap();
-            }
-        };
-        run(&mut worker);
-        let links = worker.links.clone().unwrap();
-        assert!(links.rail_ready(RailId(0)));
-        let metrics = worker.telemetry.metrics.clone();
-        std::fs::remove_dir_all(root.join("mana_0")).unwrap();
-        worker.rail_probe = worker.ctx().now();
-        run(&mut worker);
-        assert!(worker.rdma_lost.is_some());
-        // The inventory refreshes while the device is gone.
-        app.node.inventory.update(Vec::new()).unwrap();
-        worker.native_retry = worker.ctx().now();
-        run(&mut worker);
-        assert!(worker.discovered_nics.is_empty());
-        plug();
-        worker.native_retry = worker.ctx().now();
-        run(&mut worker);
-        assert_eq!(worker.rdma_waiting.as_deref(), Some("device_settling"));
-        assert!(!links.rail_ready(RailId(0)));
-        // udev renames it: settling starts over.
-        std::fs::rename(root.join("mana_0"), root.join("roceP0")).unwrap();
-        worker.rdma_settle.as_mut().unwrap().0 -= RAIL_SETTLE;
-        worker.native_retry = worker.ctx().now();
-        run(&mut worker);
-        assert_eq!(worker.rdma_waiting.as_deref(), Some("device_settling"));
-        std::fs::rename(root.join("roceP0"), root.join("mana_0")).unwrap();
-        worker.native_retry = worker.ctx().now();
-        run(&mut worker);
-        worker.rdma_settle.as_mut().unwrap().0 -= RAIL_SETTLE;
-        worker.native_retry = worker.ctx().now();
-        run(&mut worker);
-        assert!(links.rail_ready(RailId(0)), "RDMA reactivates");
-        assert!(
-            worker.rdma_char_refreshed.is_some(),
-            "fresh character device nodes before reopening"
-        );
-        assert_eq!(metrics.count(Event::RdmaDeviceReactivation), 1);
-    }
-
-    #[test]
-    /// Regression (live on Azure MANA, `mana_ib` unbind for 15 s): the
-    /// character device nodes were refreshed once while the device was
-    /// still gone, and never again once it came back with new numbers, so
-    /// opening it failed with ENOENT until the process restarted. A refresh
-    /// now follows the device's current sysfs numbers and missing nodes.
-    fn char_devices_refresh_again_when_the_device_returns_changed() {
-        use std::os::unix::fs::MetadataExt;
-        struct Scratch(std::path::PathBuf);
-        impl Drop for Scratch {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-        let dir = Scratch(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("target")
-                .join(format!("char-refresh-{}", std::process::id())),
-        );
-        let sysfs = dir.0.join("infiniband_verbs");
-        let char_dir = dir.0.join("char");
-        let set = |minor: Option<u32>| {
-            let _ = std::fs::remove_dir_all(&sysfs);
-            std::fs::create_dir_all(&sysfs).unwrap();
-            if let Some(minor) = minor {
-                std::fs::create_dir_all(sysfs.join("uverbs0")).unwrap();
-                std::fs::write(sysfs.join("uverbs0").join("dev"), format!("231:{minor}\n"))
-                    .unwrap();
-            }
-        };
-        let env = racer_io::Env::host();
-        let app = configured();
-        let (mut worker, _engine) = worker(&env, &app, true, true);
-        worker.rdma_char_devices = Some((sysfs.clone(), char_dir.clone()));
-        // Refreshed while the device is unbound: nothing listed.
-        set(None);
-        worker.refresh_char_devices_if_stale();
-        assert_eq!(worker.rdma_char_refreshed, Some((Vec::new(), true)));
-        // Back with a verbs device: refreshed again.
-        set(Some(192));
-        worker.refresh_char_devices_if_stale();
-        let (devices, ok) = worker.rdma_char_refreshed.clone().unwrap();
-        assert_eq!(devices, vec![(231, 192)]);
-        // Back again with a new minor: refreshed for the new numbers.
-        set(Some(193));
-        worker.refresh_char_devices_if_stale();
-        assert_eq!(
-            worker.rdma_char_refreshed.as_ref().unwrap().0,
-            vec![(231, 193)]
-        );
-        if ok {
-            // With CAP_MKNOD: the node exists, and a missing one is recreated.
-            let node = char_dir.join("231:193");
-            assert_eq!(
-                std::fs::metadata(&node).unwrap().rdev(),
-                libc::makedev(231, 193)
-            );
-            std::fs::remove_file(&node).unwrap();
-            worker.refresh_char_devices_if_stale();
-            assert!(node.exists(), "a missing node is recreated");
-        } else {
-            // Without it: an unchanged failing refresh is not retried.
-            worker.refresh_char_devices_if_stale();
-            assert_eq!(worker.rdma_char_refreshed, Some((vec![(231, 193)], false)));
-        }
-    }
-
-    #[test]
-    /// Regression (live on Azure MANA): the device came back, but this
-    /// process's verbs device list kept it under the name it had before udev
-    /// renamed it, so discovery never listed it again. After
-    /// `REACTIVATION_ATTEMPTS` the worker fails, so the process restarts.
-    fn lost_device_that_stays_undiscovered_restarts_the_process() {
-        use crate::telemetry::Event;
-        use rdma_verbs::simulation::Device;
-        use rdma_verbs::simulation::Simulation;
-        use std::os::unix::fs::symlink;
-        struct Scratch(std::path::PathBuf);
-        impl Drop for Scratch {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-        let dir = Scratch(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("target")
-                .join(format!("stale-device-{}", std::process::id())),
-        );
-        let root = dir.0.join("infiniband");
-        let pci = dir.0.join("7870:00:00.0");
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::create_dir_all(&pci).unwrap();
-        let plug = || {
-            std::fs::create_dir_all(root.join("mana_0")).unwrap();
-            symlink(&pci, root.join("mana_0").join("device")).unwrap();
-        };
-        plug();
-        let sim = Simulation::new();
-        let simulated = sim
-            .with_devices(vec![Device::new("mana_0", [1; 16])])
-            .unwrap();
-        let _devices = simulated.enter();
-        let env = racer_io::Env::host();
-        let mut app = configured();
-        app.discovered_nics[0].device = "mana_0".into();
-        app.discovered_nics[0].rail = RailId(0);
-        app.node
-            .inventory
-            .update_keyed(vec![(
-                app.discovered_nics[0].clone(),
-                Some("7870:00:00.0".into()),
-            )])
-            .unwrap();
-        let (mut worker, engine) = worker(&env, &app, true, true);
-        worker.rdma_sysfs = root.clone();
-        worker.rail_settle = Duration::ZERO;
-        let mut service = test_owner(&app, engine);
-        let mut run = |worker: &mut WorkerApplication| {
-            let mut cx = Context::from_waker(futures::task::noop_waker_ref());
-            for _ in 0..20 {
-                worker.poll_native(&mut cx).unwrap();
-                service.poll_budgeted(&mut cx, 64).unwrap();
-            }
-        };
-        run(&mut worker);
-        let links = worker.links.clone().unwrap();
-        assert!(links.rail_ready(RailId(0)));
-        let metrics = worker.telemetry.metrics.clone();
-        std::fs::remove_dir_all(root.join("mana_0")).unwrap();
-        worker.rail_probe = worker.ctx().now();
-        run(&mut worker);
-        assert!(worker.rdma_lost.is_some());
-        // The inventory refreshes while the device is gone.
-        app.node.inventory.update(Vec::new()).unwrap();
-        worker.native_retry = worker.ctx().now();
-        run(&mut worker);
-        assert!(worker.discovered_nics.is_empty());
-        // Back under a name verbs does not list.
-        std::fs::create_dir_all(root.join("roceP0")).unwrap();
-        std::os::unix::fs::symlink(&pci, root.join("roceP0").join("device")).unwrap();
-        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
-        let mut result = Ok(());
-        for _ in 0..REACTIVATION_ATTEMPTS * 2 {
-            service.poll_budgeted(&mut cx, 64).unwrap();
-            worker.native_retry = worker.ctx().now();
-            result = worker.poll_native(&mut cx);
-            if result.is_err() {
-                break;
-            }
-        }
-        assert_eq!(result, Err(Error::Unavailable));
-        assert_eq!(worker.rdma_attempts, REACTIVATION_ATTEMPTS);
-        assert_eq!(worker.rdma_waiting.as_deref(), Some("device_undiscovered"));
-        assert!(!links.rail_ready(RailId(0)));
-        assert_eq!(metrics.count(Event::RdmaDeviceReactivation), 0);
-    }
-
-    #[test]
-    /// A MANA VF whose RoCE device is unbound leaves its null-GID `rdmaP...`
-    /// twin at the same PCI address. However long that lasts, the device
-    /// stays missing and no attempt counts toward a restart; once the RoCE
-    /// device is back, RDMA reactivates.
-    fn lost_device_with_only_null_gid_twin_waits_without_restarting() {
-        use crate::telemetry::Event;
-        use rdma_verbs::simulation::{Device, Simulation};
-        use std::os::unix::fs::symlink;
-        struct Scratch(std::path::PathBuf);
-        impl Drop for Scratch {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-        let dir = Scratch(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("target")
-                .join(format!("null-gid-twin-{}", std::process::id())),
-        );
-        let root = dir.0.join("infiniband");
-        let pci = dir.0.join("7870:00:00.0");
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::create_dir_all(&pci).unwrap();
-        let plug = |name: &str, gid: &str| {
-            let port = root.join(name).join("ports").join("1");
-            std::fs::create_dir_all(port.join("gids")).unwrap();
-            std::fs::write(port.join("state"), "4: ACTIVE\n").unwrap();
-            std::fs::write(port.join("gids").join("0"), gid).unwrap();
-            symlink(&pci, root.join(name).join("device")).unwrap();
-        };
-        const NULL: &str = "0000:0000:0000:0000:0000:0000:0000:0000\n";
-        const ROCE: &str = "fe80:0000:0000:0000:0000:0000:0000:0001\n";
-        plug("roceP0", ROCE);
-        plug("rdmaP0", NULL);
-        let sim = Simulation::new();
-        let simulated = sim
-            .with_devices(vec![Device::new("roceP0", [1; 16])])
-            .unwrap();
-        let _devices = simulated.enter();
-        let env = racer_io::Env::host();
-        let mut app = configured();
-        app.discovered_nics[0].device = "roceP0".into();
-        app.discovered_nics[0].rail = RailId(0);
-        app.node
-            .inventory
-            .update_keyed(vec![(
-                app.discovered_nics[0].clone(),
-                Some("7870:00:00.0".into()),
-            )])
-            .unwrap();
-        let (mut worker, engine) = worker(&env, &app, true, true);
-        worker.rdma_sysfs = root.clone();
-        worker.rail_settle = Duration::ZERO;
-        let mut service = test_owner(&app, engine);
-        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
-        for _ in 0..20 {
-            worker.poll_native(&mut cx).unwrap();
-            service.poll_budgeted(&mut cx, 64).unwrap();
-        }
-        let links = worker.links.clone().unwrap();
-        assert!(links.rail_ready(RailId(0)));
-        let metrics = worker.telemetry.metrics.clone();
-        // Unbind the RoCE device; its twin stays.
-        std::fs::remove_dir_all(root.join("roceP0")).unwrap();
-        worker.rail_probe = worker.ctx().now();
-        for _ in 0..REACTIVATION_ATTEMPTS * 3 {
-            service.poll_budgeted(&mut cx, 64).unwrap();
-            worker.native_retry = worker.ctx().now();
-            worker.poll_native(&mut cx).unwrap();
-        }
-        assert!(worker.rdma_lost.is_some());
-        assert_eq!(worker.rdma_attempts, 0);
-        assert_eq!(
-            worker.rdma_waiting.as_deref(),
-            Some("device_missing:roceP0")
-        );
-        // Bound again: RDMA reactivates.
-        plug("roceP0", ROCE);
-        for _ in 0..40 {
-            service.poll_budgeted(&mut cx, 64).unwrap();
-            worker.native_retry = worker.ctx().now();
-            worker.poll_native(&mut cx).unwrap();
-        }
-        assert!(worker.rdma_lost.is_none());
-        assert!(links.rail_ready(RailId(0)));
-        assert_eq!(metrics.count(Event::RdmaDeviceReactivation), 1);
-    }
-
-    #[test]
-    /// A process that started with no RDMA device (one was unbound) rescans
-    /// sysfs and activates once a device appears; with none, it does not
-    /// rediscover, and a twin with only a null GID does not count.
-    fn rescan_activates_a_device_that_appears_after_start() {
-        use rdma_verbs::simulation::{Device, Simulation};
-        struct Scratch(std::path::PathBuf);
-        impl Drop for Scratch {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-        let dir = Scratch(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("target")
-                .join(format!("rescan-{}", std::process::id())),
-        );
-        let root = dir.0.join("infiniband");
-        std::fs::create_dir_all(&root).unwrap();
-        let twin = root.join("rdmaP0").join("ports").join("1");
-        std::fs::create_dir_all(twin.join("gids")).unwrap();
-        std::fs::write(twin.join("state"), "4: ACTIVE\n").unwrap();
-        std::fs::write(
-            twin.join("gids").join("0"),
-            "0000:0000:0000:0000:0000:0000:0000:0000\n",
-        )
-        .unwrap();
-        let sim = Simulation::new();
-        let simulated = sim
-            .with_devices(vec![Device::new("test-device", [1; 16])])
-            .unwrap();
-        let _devices = simulated.enter();
-        let env = racer_io::Env::host();
-        let mut app = configured();
-        app.node.inventory.update(Vec::new()).unwrap();
-        app.discovered_nics.clear();
-        let (mut worker, engine) = worker(&env, &app, true, true);
-        worker.rdma_sysfs = root.clone();
-        let mut service = test_owner(&app, engine);
-        let generation = app.node.inventory.generation();
-        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
-        let mut run = |worker: &mut WorkerApplication| {
-            for _ in 0..20 {
-                let now = worker.ctx().now();
-                worker.rdma_rescan = now;
-                // Devices that changed have settled.
-                worker.rdma_rescan_changed = now - RAIL_SETTLE;
-                worker.poll_native(&mut cx).unwrap();
-                service.poll_budgeted(&mut cx, 64).unwrap();
-            }
-        };
-        run(&mut worker);
-        assert!(worker.actual_rails.is_empty());
-        assert_eq!(
-            worker.rdma_waiting.as_deref(),
-            Some("publication_empty:discovered=0")
-        );
-        // Only the null-GID twin: no verbs rediscovery at all.
-        assert_eq!(app.node.inventory.generation(), generation);
-        assert_eq!(worker.rdma_rescan_seen, Some(Vec::new()));
-        // The device appears; it is not opened until it has settled.
-        std::fs::create_dir_all(root.join("test-device")).unwrap();
-        worker.rdma_rescan = worker.ctx().now();
-        let mut cx2 = Context::from_waker(futures::task::noop_waker_ref());
-        worker.poll_native(&mut cx2).unwrap();
-        assert!(worker.discovered_nics.is_empty());
-        assert_eq!(app.node.inventory.generation(), generation);
-        assert_eq!(
-            worker.rdma_rescan_seen,
-            Some(vec!["test-device".to_string()])
-        );
-        run(&mut worker);
-        assert_eq!(worker.discovered_nics.len(), 1);
-        assert!(!worker.actual_rails.is_empty());
-        assert!(
-            worker
-                .links
-                .as_ref()
-                .unwrap()
-                .rail_ready(worker.actual_rails[0].rail)
-        );
-    }
-
-    #[test]
-    /// Regression: after a VF unplug and replug, when membership has already
-    /// dropped the withdrawn rails, RDMA still reactivates from the
-    /// discovered rails, and stays active until membership lists them again.
-    /// (Renamed replugs are covered by `vf_replug_with_null_gid_twin_keeps_rail`
-    /// and `lost_devices_back`; the simulated owner cannot rename devices.)
-    fn lost_device_reactivates_after_membership_withdrawal() {
-        use crate::telemetry::Event;
-        use rdma_verbs::simulation::Device;
-        use rdma_verbs::simulation::Simulation;
-        use std::os::unix::fs::symlink;
-        struct Scratch(std::path::PathBuf);
-        impl Drop for Scratch {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-        let dir = Scratch(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("target")
-                .join(format!("withdrawn-device-{}", std::process::id())),
-        );
-        let root = dir.0.join("infiniband");
-        let pci = dir.0.join("7870:00:00.0");
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::create_dir_all(&pci).unwrap();
-        let plug = || {
-            std::fs::create_dir_all(root.join("mana_0")).unwrap();
-            symlink(&pci, root.join("mana_0").join("device")).unwrap();
-        };
-        plug();
-        let sim = Simulation::new();
-        let simulated = sim
-            .with_devices(vec![Device::new("mana_0", [1; 16])])
-            .unwrap();
-        let _devices = simulated.enter();
-        let env = racer_io::Env::host();
-        let mut app = configured();
-        app.discovered_nics[0].device = "mana_0".into();
-        app.discovered_nics[0].rail = RailId(0);
-        app.node
-            .inventory
-            .update_keyed(vec![(
-                app.discovered_nics[0].clone(),
-                Some("7870:00:00.0".into()),
-            )])
-            .unwrap();
-        let (mut worker, engine) = worker(&env, &app, true, true);
-        worker.rdma_sysfs = root.clone();
-        worker.rail_settle = Duration::ZERO;
-        let mut service = test_owner(&app, engine);
-        let mut run = |worker: &mut WorkerApplication| {
-            let mut cx = Context::from_waker(futures::task::noop_waker_ref());
-            for _ in 0..20 {
-                worker.poll_native(&mut cx).unwrap();
-                service.poll_budgeted(&mut cx, 64).unwrap();
-            }
-        };
-        run(&mut worker);
-        let links = worker.links.clone().unwrap();
-        assert!(links.rail_ready(RailId(0)));
-        let metrics = worker.telemetry.metrics.clone();
-        // Unplug, and the controller republishes the withdrawn (empty) rails.
-        std::fs::remove_dir_all(root.join("mana_0")).unwrap();
-        worker.rail_probe = worker.ctx().now();
-        run(&mut worker);
-        assert!(worker.rdma_lost.is_some());
-        assert!(worker.rdma_withdrawn);
-        publish_rails(&mut worker, &app, 2, Vec::new());
-        plug();
-        worker.native_retry = worker.ctx().now();
-        run(&mut worker);
-        assert!(links.rail_ready(RailId(0)), "RDMA reactivates");
-        assert!(worker.rdma_lost.is_none());
-        assert!(!worker.rdma_withdrawn);
-        assert!(worker.rdma_readvertised);
-        assert_eq!(metrics.count(Event::RdmaDeviceReactivation), 1);
-        // Membership still lists no rails: the active rails stay compatible.
-        let startup = scope(&racer_io::Clock::host(), Duration::from_secs(1)).unwrap();
-        worker.refresh_snapshot(&startup).unwrap();
-        run(&mut worker);
-        assert!(links.rail_ready(RailId(0)));
-        // The controller republishes the advertised rails.
-        let mut advertised = worker.discovered_nics.clone();
-        advertised[0].numa_node = None;
-        publish_rails(&mut worker, &app, 3, advertised);
-        worker.refresh_snapshot(&startup).unwrap();
-        run(&mut worker);
-        assert!(!worker.rdma_readvertised);
-        assert!(links.rail_ready(RailId(0)));
-        assert_eq!(metrics.count(Event::RdmaDeviceLoss), 1);
     }
 
     #[test]
@@ -3326,7 +2219,7 @@ mod tests {
 
     #[cfg(feature = "rdma")]
     #[test]
-    #[ignore = "requires actual ABI v10 libibverbs adapter and zero usable type-2B ports"]
+    #[ignore = "requires actual ABI v11 libibverbs adapter and zero usable type-2B ports"]
     fn configured_native_no_device_activation_keeps_http_available() {
         // Enforce the environment before testing app fallback; missing libraries
         // or a hardware-capable host must not masquerade as no-device coverage.
@@ -3342,7 +2235,7 @@ mod tests {
             let abi: unsafe extern "C" fn() -> u32 = std::mem::transmute(abi);
             let discover: unsafe extern "C" fn(*mut libc::c_void, u32) -> libc::c_int =
                 std::mem::transmute(discover);
-            assert_eq!(abi(), 10, "native adapter ABI");
+            assert_eq!(abi(), 11, "native adapter ABI");
             assert_eq!(
                 discover(std::ptr::null_mut(), 0),
                 0,

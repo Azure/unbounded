@@ -201,10 +201,7 @@ open flavor supports Turing and later GPUs only.
   images do not install `nvidia-fs`; its repository has no package for it.
   The Ubuntu NVSwitch host image does not install it either; see
   [GPUDirect Storage]({{< relref "reference/gpu/nvswitch-host-image#gpudirect-storage" >}}).
-  cuFile uses P2PDMA only when asked. Racer asks when the node has no
-  `nvidia-fs*` device. On GB200 also mount an ext4 cache filesystem with an
-  explicit `data=ordered` option; see
-  [cuFile troubleshooting]({{< relref "reference/racer#cufile-troubleshooting" >}}).
+  cuFile uses P2PDMA only when the workload asks for it.
 
 On Ubuntu Azure VMs, `hack/agent/azure-gpu-vm/install-nvidia-drivers.sh`
 installs `nvidia-fs` when you pass `--gds`:
