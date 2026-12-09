@@ -99,8 +99,10 @@ class GpuCopyRejected(GpuCopyUntouched):
 class GpuCopyUnknown(GpuCopyError):
     """The copy may have run. Destination window contents are unknown.
 
-    Retire the destination buffer instead of reading it, and do not copy into
-    it again until the caller reinitializes it.
+    Retire the destination allocation and never read, reuse, or copy into it
+    again: a copy the dataplane already submitted may still write to it after
+    the call returns. Freeing it is safe, because the dataplane keeps the
+    physical memory alive until its copy drains.
     """
 
 
