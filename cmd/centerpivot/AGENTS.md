@@ -91,7 +91,9 @@ that need many nodes or apps belong in the controller's unit tests.
    to be called again; long waits are deadlines kept in the node's state.
 2. A node's state lives in its Machine's `centerpivot.unbounded-cloud.io/state`
    annotation, written with the Machine's `resourceVersion`, so two leaders
-   can't both act.
+   can't both act. While the state records a Nebraska grant, the Machine keeps
+   the `centerpivot.unbounded-cloud.io/grant` finalizer, written in the same
+   patch, so deleting the Machine doesn't lose the grant before it's ended.
 3. Requests carry exactly the contract's fields, because trident-acl-agent
    refuses unknown ones. They're written as compact JSON, and the admission
    policy matches `"server":"..."` and `"appId":"..."` in that text, so change

@@ -14,6 +14,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"math/big"
+	"slices"
 	"testing"
 	"time"
 
@@ -26,6 +27,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
 	clocktesting "k8s.io/utils/clock/testing"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -931,6 +933,150 @@ func nodeOf(t *testing.T, c client.Client, name string) *corev1.Node {
 	require.NoError(t, c.Get(t.Context(), client.ObjectKey{Name: name}, &node))
 
 	return &node
+}
+
+// TestAMachineDeletedDuringItsUpdate checks that a Machine deleted while its
+// state records a Nebraska grant is kept until the grant is ended, since the
+// record goes with it, and then let go.
+func TestAMachineDeletedDuringItsUpdate(t *testing.T) {
+	t.Parallel()
+
+	deleted := func(t *testing.T, h *harness) bool {
+		t.Helper()
+
+		err := h.client.Get(t.Context(), client.ObjectKey{Name: "acl-1"}, &unboundedv1alpha3.Machine{})
+		if apierrors.IsNotFound(err) {
+			return true
+		}
+
+		require.NoError(t, err)
+
+		return false
+	}
+
+	t.Run("its grant is ended, then it goes", func(t *testing.T) {
+		t.Parallel()
+
+		h := newHarness(t)
+		h.runTo(PhaseDraining)
+		require.Contains(t, machineOf(t, h.client, "acl-1").Finalizers, names.GrantFinalizer)
+		require.NoError(t, h.client.Delete(t.Context(), machineOf(t, h.client, "acl-1")))
+
+		state := h.reconcile()
+		assert.Equal(t, PhaseIdle, state.Phase)
+		assert.Contains(t, state.Reason, "being deleted")
+		assert.Empty(t, state.Workloads, "the node is going, so nothing waits for them")
+		require.NotNil(t, state.EndGrant)
+		assert.Contains(t, machineOf(t, h.client, "acl-1").Finalizers, names.GrantFinalizer, "kept until the grant is ended")
+		assert.False(t, h.tainted())
+		assert.NotContains(t, h.node().Annotations, Keys.Request)
+
+		require.NoError(t, h.tryReconcile())
+		assert.Len(t, h.nebraska.failures, 1)
+		assert.True(t, deleted(t, h))
+	})
+
+	t.Run("a grant that can't be ended lets it go once Nebraska has timed it out", func(t *testing.T) {
+		t.Parallel()
+
+		h := newHarness(t)
+		h.runTo(PhaseDraining)
+		require.NoError(t, h.client.Delete(t.Context(), machineOf(t, h.client, "acl-1")))
+		h.nebraska.reportErr = assert.AnError
+
+		require.NoError(t, h.tryReconcile())
+		require.Error(t, h.tryReconcile())
+		assert.False(t, deleted(t, h))
+
+		h.wait(DefaultUpdateTimeout + time.Second)
+		require.NoError(t, h.tryReconcile())
+		assert.True(t, deleted(t, h))
+	})
+
+	t.Run("a Site that no longer enables centerpivot lets it go", func(t *testing.T) {
+		t.Parallel()
+
+		h := newHarness(t)
+		h.runTo(PhaseDraining)
+		require.NoError(t, h.client.Delete(t.Context(), machineOf(t, h.client, "acl-1")))
+
+		var site unboundedv1alpha3.Site
+		require.NoError(t, h.client.Get(t.Context(), client.ObjectKey{Name: "edge"}, &site))
+		site.Spec.Components.CenterPivot.Enabled = ptr.To(false)
+		require.NoError(t, h.client.Update(t.Context(), &site))
+
+		require.NoError(t, h.tryReconcile())
+		assert.True(t, deleted(t, h))
+	})
+}
+
+func TestTheMachineKeepsAFinalizerWhileItsStateRecordsAGrant(t *testing.T) {
+	t.Parallel()
+
+	finalized := func(h *harness) bool {
+		return slices.Contains(machineOf(t, h.client, "acl-1").Finalizers, names.GrantFinalizer)
+	}
+
+	h := newHarness(t)
+	assert.False(t, finalized(h), "a slot takes no grant")
+
+	h.recordCheck()
+	assert.True(t, finalized(h), "from before the check is sent")
+
+	h.runTo(PhaseRecovering)
+	assert.True(t, finalized(h), "until Nebraska is seen to have recorded the update's end")
+
+	require.Nil(t, h.reconcile().Grant)
+	assert.False(t, finalized(h))
+}
+
+// TestKarpenterLeavesANodeAloneWhileItUpdates checks that a node updating
+// carries Karpenter's do-not-disrupt, since a drained node is empty, which
+// consolidation looks for, and that the service removes only one it set.
+func TestKarpenterLeavesANodeAloneWhileItUpdates(t *testing.T) {
+	t.Parallel()
+
+	blocked := func(h *harness) (string, bool) {
+		value, ok := h.node().Annotations[names.KarpenterDoNotDisrupt]
+
+		return value, ok
+	}
+
+	t.Run("set while it updates", func(t *testing.T) {
+		t.Parallel()
+
+		h := newHarness(t)
+		h.runTo(PhaseStaging)
+
+		value, ok := blocked(h)
+		assert.True(t, ok)
+		assert.Equal(t, "true", value)
+
+		h.runTo(PhaseRecovering)
+		h.drainer.recovered = true
+		h.reconcile()
+		h.wait(DefaultSettleTime)
+		require.Equal(t, PhaseIdle, h.reconcile().Phase)
+
+		_, ok = blocked(h)
+		assert.False(t, ok)
+		assert.NotContains(t, h.node().Annotations, names.DoNotDisruptAnnotation)
+	})
+
+	t.Run("one something else set stays", func(t *testing.T) {
+		t.Parallel()
+
+		h := newHarness(t)
+		h.updateNode(func(node *corev1.Node) { node.Annotations[names.KarpenterDoNotDisrupt] = "true" })
+		h.nebraska.result = omaha.Result{Kind: omaha.NoUpdate}
+		h.recordCheck()
+		require.Equal(t, PhaseIdle, h.reconcile().Phase)
+
+		value, ok := blocked(h)
+		assert.True(t, ok)
+		assert.Equal(t, "true", value)
+		assert.NotContains(t, h.node().Annotations, names.DoNotDisruptAnnotation)
+	})
 }
 
 // TestACheckWhoseResultIsLostIsRepeated checks that a check sent in a pass

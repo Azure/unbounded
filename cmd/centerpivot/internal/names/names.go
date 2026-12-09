@@ -40,6 +40,16 @@ const (
 	// StateAnnotation is the Machine annotation with the node's state. It is
 	// on the Machine so it survives the Node being deleted to rebuild it.
 	StateAnnotation = Prefix + "/state"
+	// GrantFinalizer keeps a Machine whose state records a Nebraska grant
+	// until the grant is ended, since the record goes with the Machine.
+	GrantFinalizer = Prefix + "/grant"
+	// KarpenterDoNotDisrupt keeps Karpenter from choosing to disrupt a node,
+	// when "true". A drained node is empty, which consolidation looks for, so
+	// the service sets it while a node updates.
+	KarpenterDoNotDisrupt = "karpenter.sh/do-not-disrupt"
+	// DoNotDisruptAnnotation marks a KarpenterDoNotDisrupt the service set,
+	// so it removes only its own.
+	DoNotDisruptAnnotation = Prefix + "/do-not-disrupt"
 )
 
 // VersionKey is the os-release key that holds an ACL image's version, such as

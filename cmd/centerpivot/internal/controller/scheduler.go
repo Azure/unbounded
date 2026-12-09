@@ -182,9 +182,11 @@ func (s *Scheduler) Schedule(ctx context.Context) error {
 		}
 
 		// Each node unavailable for any reason uses one slot, including a
-		// Machine whose Node doesn't exist. A held node doesn't, even with
-		// its taint, once the workloads it moved have recovered.
-		unavailable := node == nil || state.UsesSlot() || !ready(node) || node.Spec.Unschedulable || busy[machine.Name]
+		// Machine whose Node doesn't exist, or that's being deleted. A held
+		// node doesn't, even with its taint, once the workloads it moved have
+		// recovered.
+		unavailable := node == nil || !machine.DeletionTimestamp.IsZero() || state.UsesSlot() || !ready(node) ||
+			node.Spec.Unschedulable || busy[machine.Name]
 		if unavailable {
 			slots.unavailable++
 		}

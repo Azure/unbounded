@@ -186,6 +186,17 @@ func TestNodePolicy(t *testing.T) {
 		return map[string]any{names.AgentInfoAnnotation: "{}", controller.Keys.Request: value}
 	}
 
+	// with returns info's annotations with pairs, a key then its value, added.
+	with := func(pairs ...string) map[string]any {
+		annotations := map[string]any{names.AgentInfoAnnotation: "{}"}
+		for i := 0; i+1 < len(pairs); i += 2 {
+			annotations[pairs[i]] = pairs[i+1]
+		}
+
+		return annotations
+	}
+	blocked := with(names.KarpenterDoNotDisrupt, "true", names.DoNotDisruptAnnotation, "true")
+
 	tests := []struct {
 		name           string
 		user           string
@@ -208,6 +219,24 @@ func TestNodePolicy(t *testing.T) {
 		{name: "a request mixing two Sites' Nebraska", before: node(info), after: node(withRequest(request(t, server, otherAppID)))},
 		{name: "a request to a lookalike URL", before: node(info), after: node(withRequest(request(t, server+".evil.example.com", appID)))},
 		{name: "another annotation", before: node(info), after: node(map[string]any{names.AgentInfoAnnotation: "forged"})},
+		{name: "keep Karpenter from disrupting the node", before: node(info), after: node(blocked), wantAdmitted: true},
+		{name: "let Karpenter disrupt it again", before: node(blocked), after: node(info), wantAdmitted: true},
+		{
+			name:   "Karpenter's do-not-disrupt without its marker",
+			before: node(info), after: node(with(names.KarpenterDoNotDisrupt, "true")),
+		},
+		{
+			name:   "Karpenter's do-not-disrupt set to anything but true",
+			before: node(info), after: node(with(names.KarpenterDoNotDisrupt, "false", names.DoNotDisruptAnnotation, "true")),
+		},
+		{
+			name:   "remove a do-not-disrupt something else set",
+			before: node(with(names.KarpenterDoNotDisrupt, "true")), after: node(info),
+		},
+		{
+			name:   "claim a do-not-disrupt something else set",
+			before: node(with(names.KarpenterDoNotDisrupt, "true")), after: node(blocked),
+		},
 		{
 			name: "a label", before: node(info), after: node(info),
 			changeMetadata: func(metadata map[string]any) { metadata["labels"] = map[string]any{"kubernetes.io/arch": "arm64"} },
@@ -262,6 +291,20 @@ func TestMachinePolicy(t *testing.T) {
 	finalized := machine(map[string]any{"owner": "machina"}, "acl")
 	finalized["metadata"].(map[string]any)["finalizers"] = []any{"example.com/keep"} //nolint:errcheck
 	assert.False(t, admits(t, policy, serviceUser, "", before, finalized), "a finalizer")
+
+	// withFinalizers returns before, with finalizers.
+	withFinalizers := func(finalizers ...any) map[string]any {
+		finalized := machine(map[string]any{"owner": "machina"}, "acl")
+		finalized["metadata"].(map[string]any)["finalizers"] = finalizers //nolint:errcheck
+
+		return finalized
+	}
+	allocated := withFinalizers("unbounded-cloud.io/machineallocation")
+	kept := withFinalizers("unbounded-cloud.io/machineallocation", names.GrantFinalizer)
+
+	assert.True(t, admits(t, policy, serviceUser, "", allocated, kept), "its own finalizer, while the state records a grant")
+	assert.True(t, admits(t, policy, serviceUser, "", kept, allocated), "and without it again")
+	assert.False(t, admits(t, policy, serviceUser, "", kept, withFinalizers(names.GrantFinalizer)), "another's finalizer")
 }
 
 func TestNodeInfoPolicy(t *testing.T) {

@@ -12,6 +12,7 @@ import (
 
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	unboundedv1alpha3 "github.com/Azure/unbounded/api/machina/v1alpha3"
 	"github.com/Azure/unbounded/cmd/centerpivot/internal/contract"
@@ -309,15 +310,26 @@ func differs(a, b State) (bool, error) {
 	return before != after, nil
 }
 
-// writeState writes the state to the Machine, if it changed. The patch
-// carries the Machine's resourceVersion, so two leaders can't both write.
+// holdsGrant reports whether the state records a Nebraska grant: one the
+// update holds, a confirmation that may have taken one, or one left to end.
+func (s State) holdsGrant() bool {
+	return s.Grant != nil || s.Confirm != nil || s.EndGrant != nil
+}
+
+// writeState writes the state to the Machine, if it changed, with the
+// Machine's GrantFinalizer while the state records a grant. The patch carries
+// the Machine's resourceVersion, so two leaders can't both write. A Machine
+// being deleted can't be given the finalizer, but keeps one it has.
 func writeState(ctx context.Context, c client.Client, machine *unboundedv1alpha3.Machine, state State) error {
 	value, err := state.Marshal()
 	if err != nil {
 		return err
 	}
 
-	if machine.Annotations[names.StateAnnotation] == value {
+	keep := state.holdsGrant()
+	finalized := controllerutil.ContainsFinalizer(machine, names.GrantFinalizer)
+
+	if machine.Annotations[names.StateAnnotation] == value && (keep == finalized || (keep && !machine.DeletionTimestamp.IsZero())) {
 		return nil
 	}
 
@@ -328,11 +340,19 @@ func writeState(ctx context.Context, c client.Client, machine *unboundedv1alpha3
 
 	patched.Annotations[names.StateAnnotation] = value
 
+	switch {
+	case keep && machine.DeletionTimestamp.IsZero():
+		controllerutil.AddFinalizer(patched, names.GrantFinalizer)
+	case !keep:
+		controllerutil.RemoveFinalizer(patched, names.GrantFinalizer)
+	}
+
 	if err := c.Patch(ctx, patched, client.MergeFromWithOptions(machine, client.MergeFromWithOptimisticLock{})); err != nil {
 		return fmt.Errorf("write the state of Machine %s: %w", machine.Name, err)
 	}
 
 	machine.Annotations = patched.Annotations
+	machine.Finalizers = patched.Finalizers
 	machine.ResourceVersion = patched.ResourceVersion
 
 	return nil

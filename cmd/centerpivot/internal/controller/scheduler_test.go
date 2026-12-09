@@ -89,12 +89,20 @@ func TestScheduleCountsUnavailableNodes(t *testing.T) {
 	cordoned := testNode(t, "cordoned", "edge", running)
 	cordoned.Spec.Unschedulable = true
 
+	// The fake client keeps an object with a deletion timestamp only while
+	// a finalizer holds it. Checked recently, it isn't due itself.
+	deleting := testMachine(t, "deleting", &State{Phase: PhaseIdle, LastCheck: start})
+	deleting.DeletionTimestamp = &metav1.Time{Time: start}
+	deleting.Finalizers = []string{"unbounded-cloud.io/machineallocation"}
+
 	for name, unavailable := range map[string][]client.Object{
 		"updating":  {testNode(t, "busy", "edge", running), testMachine(t, "busy", &State{Phase: PhaseRestarting})},
 		"cordoned":  {cordoned, testMachine(t, "cordoned", nil)},
 		"operation": {testNode(t, "busy", "edge", running), testMachine(t, "busy", nil), machineOperation("busy")},
 		// A Machine whose Node is gone, as while it's rebuilt.
 		"no Node": {testMachine(t, "gone", nil)},
+		// A Machine being deleted, as when its host is released.
+		"being deleted": {testNode(t, "deleting", "edge", running), deleting},
 		// An update that stopped after its drain began, before its moved
 		// workloads recovered.
 		"stopped, its workloads recovering": {

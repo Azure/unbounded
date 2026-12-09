@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"strings"
 	"time"
 
@@ -19,6 +20,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -134,8 +136,14 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	site := siteOf(node, machine)
 
 	settings, ok, err := r.settingsFor(ctx, site)
-	if err != nil || !ok {
+	if err != nil {
 		return reconcile.Result{}, err
+	}
+
+	if !ok {
+		// Nothing ends the grant of a Machine whose Site doesn't enable
+		// centerpivot, so it isn't kept from being deleted for it.
+		return reconcile.Result{}, r.releaseDeleted(ctx, machine)
 	}
 
 	before := StateOf(machine)
@@ -153,7 +161,17 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	// Nebraska acknowledges it. The node's next step doesn't wait for it.
 	endErr := r.endGrant(ctx, p)
 
-	next, after, err := r.advance(ctx, p)
+	var (
+		next  State
+		after time.Duration
+	)
+
+	if machine.DeletionTimestamp.IsZero() {
+		next, after, err = r.advance(ctx, p)
+	} else {
+		next, endErr = r.deleting(p, endErr)
+	}
+
 	if err != nil {
 		return reconcile.Result{}, err
 	}
@@ -168,16 +186,17 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 		return reconcile.Result{}, err
 	}
 
-	// A Machine never given a slot keeps having no state.
-	if changed {
+	// A Machine never given a slot keeps having no state. writeState also
+	// keeps the Machine's finalizer in step, when the state is unchanged.
+	if changed || before.holdsGrant() != controllerutil.ContainsFinalizer(machine, names.GrantFinalizer) {
 		if err := writeState(ctx, r.Client, machine, next); err != nil {
 			return reconcile.Result{}, err
 		}
+	}
 
-		// After the write, so a pass that's tried again doesn't count twice.
-		if spent, left := phaseTime(before, next, p.now); left {
-			phaseSeconds.WithLabelValues(site, appName(p), string(before.Phase), string(next.Phase)).Observe(spent.Seconds())
-		}
+	// After the write, so a pass that's tried again doesn't count twice.
+	if spent, left := phaseTime(before, next, p.now); changed && left {
+		phaseSeconds.WithLabelValues(site, appName(p), string(before.Phase), string(next.Phase)).Observe(spent.Seconds())
 	}
 
 	if before.UsesSlot() && !next.UsesSlot() {
@@ -780,6 +799,51 @@ func waitForStatus(p *pass, status *contract.Status, deadline time.Duration, kee
 	}
 }
 
+// deleting ends the update of a Machine being deleted: the node is going, and
+// the state that records its grant goes with the Machine, which its
+// GrantFinalizer keeps until the grant is ended. A grant that can't be ended is
+// let go once it's older than the Site's update timeout, by when Nebraska
+// counts it as timed out anyway, so the Machine is never kept for good.
+func (r *Reconciler) deleting(p *pass, endErr error) (State, error) {
+	s := p.state
+	if s.Phase.Updating() {
+		s = s.idle(p.now, "the Machine is being deleted")
+	}
+
+	s.Workloads = nil
+	s.RecoveredAt = time.Time{}
+
+	if endErr != nil && s.EndGrant != nil && p.now.Sub(s.EndGrant.At) > p.settings.UpdateTimeout {
+		r.event(p, corev1.EventTypeWarning, "GrantNotEnded", fmt.Sprintf(
+			"the Machine is being deleted, and its Nebraska grant couldn't be ended before Nebraska's update timeout: %v", endErr))
+
+		s.EndGrant = nil
+		endErr = nil
+	}
+
+	return s, endErr
+}
+
+// releaseDeleted lets a Machine being deleted go, if it has the GrantFinalizer:
+// nothing ends the grant of a Machine whose Site doesn't enable centerpivot.
+func (r *Reconciler) releaseDeleted(ctx context.Context, machine *unboundedv1alpha3.Machine) error {
+	if machine.DeletionTimestamp.IsZero() || !controllerutil.ContainsFinalizer(machine, names.GrantFinalizer) {
+		return nil
+	}
+
+	patched := machine.DeepCopy()
+	controllerutil.RemoveFinalizer(patched, names.GrantFinalizer)
+
+	if err := r.Client.Patch(ctx, patched, client.MergeFromWithOptions(machine, client.MergeFromWithOptimisticLock{})); err != nil {
+		return fmt.Errorf("let Machine %s go: %w", machine.Name, err)
+	}
+
+	log.FromContext(ctx).Info("Let a Machine being deleted go without ending its Nebraska grant: its Site doesn't enable centerpivot",
+		"machine", machine.Name)
+
+	return nil
+}
+
 // endGrant ends the grant the state has left to end, by telling Nebraska its
 // update failed, as the node.
 func (r *Reconciler) endGrant(ctx context.Context, p *pass) error {
@@ -876,6 +940,9 @@ func (r *Reconciler) ca(ctx context.Context, settings Settings) (string, error) 
 // the next: the agent's statuses refer to it. A request goes only to the Node
 // its update started on: a Node rebuilt since may report the update's commit,
 // but must not be asked to carry out a step its predecessor was drained for.
+// While an update is under way, the Node also carries Karpenter's
+// do-not-disrupt, unless something else set it, which the service then leaves
+// alone.
 func (r *Reconciler) syncNode(ctx context.Context, node *corev1.Node, state State) error {
 	if node == nil {
 		return nil
@@ -883,6 +950,10 @@ func (r *Reconciler) syncNode(ctx context.Context, node *corev1.Node, state Stat
 
 	patched := node.DeepCopy()
 	setTaint(patched, state.Tainted())
+
+	if patched.Annotations == nil {
+		patched.Annotations = map[string]string{}
+	}
 
 	switch request := state.RequestToWrite(); {
 	case request != nil && state.NodeUID != "" && node.UID != state.NodeUID:
@@ -893,13 +964,21 @@ func (r *Reconciler) syncNode(ctx context.Context, node *corev1.Node, state Stat
 			return err
 		}
 
-		if patched.Annotations == nil {
-			patched.Annotations = map[string]string{}
-		}
-
 		patched.Annotations[Keys.Request] = value
 	case state.Phase == PhaseIdle || state.Phase == PhaseHeld:
 		delete(patched.Annotations, Keys.Request)
+	}
+
+	_, karpenters := patched.Annotations[names.KarpenterDoNotDisrupt]
+	_, ours := patched.Annotations[names.DoNotDisruptAnnotation]
+
+	switch {
+	case state.Phase.Updating() && !karpenters:
+		patched.Annotations[names.KarpenterDoNotDisrupt] = "true"
+		patched.Annotations[names.DoNotDisruptAnnotation] = "true"
+	case !state.Phase.Updating() && ours:
+		delete(patched.Annotations, names.KarpenterDoNotDisrupt)
+		delete(patched.Annotations, names.DoNotDisruptAnnotation)
 	}
 
 	return r.patchNode(ctx, node, patched)
@@ -908,7 +987,7 @@ func (r *Reconciler) syncNode(ctx context.Context, node *corev1.Node, state Stat
 // patchNode writes the changes from node to patched, if any. The patch
 // carries the Node's resourceVersion.
 func (r *Reconciler) patchNode(ctx context.Context, node, patched *corev1.Node) error {
-	if patched.Annotations[Keys.Request] == node.Annotations[Keys.Request] && hasTaint(patched) == hasTaint(node) {
+	if maps.Equal(patched.Annotations, node.Annotations) && hasTaint(patched) == hasTaint(node) {
 		return nil
 	}
 

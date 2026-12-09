@@ -164,8 +164,8 @@ node shutdown (section 4.6) there.
    hold: the update didn't finish, so nothing points at its version.
 2. Nodes already unavailable for other reasons use slots too, each counted
    once: nodes that are not Ready, nodes someone else cordoned, and nodes whose
-   Machine has an unfinished MachineOperation or no Node, as while it's
-   rebuilt. A Machine without its Node counts when the labels kubelet will
+   Machine has an unfinished MachineOperation, is being deleted, or has no
+   Node, as while it's rebuilt. A Machine without its Node counts when the labels kubelet will
    register it with mark it managed: its MachineConfigurationVersion's, or its
    own. Every node labeled managed counts toward the Site's managed nodes, and
    so toward a percentage, and uses a slot while unavailable, even while it
@@ -542,13 +542,26 @@ To make a stop visible:
 3. **Other maintenance.** Unbounded has no shared way yet for components that
    restart or replace nodes to claim a node. Until it does, the service skips
    nodes whose Machine has an unfinished MachineOperation that isn't held, or
-   is being rebuilt.
+   is being rebuilt or deleted. While a node updates, its Node carries
+   Karpenter's `karpenter.sh/do-not-disrupt`, since a drained node is empty,
+   which consolidation looks for; the service sets it with a marker of its
+   own, and removes only one it set.
    When Unbounded defines such a claim, the service takes it for each update,
    and Unbounded's Karpenter plugin should respect it.
-4. **Turning the component off.** Updates past `finalize` finish on the node.
+4. **Deleted Machines.** The grant an update holds, or has left to end, is
+   recorded in the Machine's `state`, so a finalizer,
+   `centerpivot.unbounded-cloud.io/grant`, keeps the Machine while the state
+   records one. A Machine being deleted ends its update at once, as a rebuilt
+   Node does, and its finalizer goes when the grant is ended, or once the
+   grant is older than the Site's `updateTimeout`, when Nebraska counts it as
+   timed out anyway, so a deletion is never kept waiting for good. A Machine
+   whose Site no longer enables the service isn't kept.
+5. **Turning the component off.** Updates past `finalize` finish on the node.
    The service's taint stays on a node it was draining until the component is
    turned on again or a person removes it, and grants left to end are ended
-   then, so turn it off when no update is under way.
+   then, so turn it off when no update is under way. A Machine whose update
+   was under way keeps its finalizer meanwhile; one deleted while the
+   component is off waits until a person removes it.
 
 ## 5. Work needed from other teams
 
@@ -830,7 +843,10 @@ changed with a workload override, but only together with the agent's.
 | `centerpivot.unbounded-cloud.io/update-request` | Node annotation | the service | Trident's contract |
 | `centerpivot.unbounded-cloud.io/update-status`, `update-commit-status` | Node annotations | the agent | Trident's contract |
 | `centerpivot.unbounded-cloud.io/agent-info` | Node annotation | the agent, or the temporary DaemonSet | Section 4.3 |
+| `karpenter.sh/do-not-disrupt` | Node annotation | the service, while the node updates | Karpenter doesn't choose to disrupt the node (section 4.10). |
+| `centerpivot.unbounded-cloud.io/do-not-disrupt` | Node annotation | the service | It set `karpenter.sh/do-not-disrupt`, so it removes it when the update ends. |
 | `centerpivot.unbounded-cloud.io/state` | Machine annotation | the service | The node's state (section 4.5) |
+| `centerpivot.unbounded-cloud.io/grant` | Machine finalizer | the service | The state records a Nebraska grant (section 4.10). |
 
 An example `state`, with the request the agent is carrying out:
 
@@ -882,8 +898,9 @@ grant still to end, and `heldApp` is the app ID a hold stops.
    StatefulSets; create Events; get ConfigMaps and use a Lease in its own
    namespace. The DaemonSet's account can get and patch Nodes.
 2. Admission policies narrow what can be written:
-   1. The service's account may change only its taint and `update-request` on
-      Nodes, and `state` on Machines. A request must name the Nebraska URL and
+   1. The service's account may change only its taint, `update-request`, and
+      Karpenter's `do-not-disrupt`, with its own marker, on Nodes, and `state`
+      and its finalizer on Machines. A request must name the Nebraska URL and
       one of the app IDs of a Site that enables the service.
    2. The DaemonSet's account may change only `agent-info`, on its own Node,
       checked with the node name and UID in the pod's token, as
