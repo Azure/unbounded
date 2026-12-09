@@ -475,31 +475,40 @@ func TestScheduleCountsAStateFromBeforeItsWriteAsUnavailable(t *testing.T) {
 	assert.Empty(t, checking(t, c, "written", "due"), "the written Machine uses the only slot")
 }
 
-func TestWritesForgetsAWriteTheCacheHasSeen(t *testing.T) {
+// TestWritesRemembersEachVersionAWriteReplaced checks that a Machine read at a
+// resourceVersion a write replaced is stale until the write is forgotten,
+// even after a later version was read, as by a pass that read the Machine
+// before another pass saw the write, and after a second write.
+func TestWritesRemembersEachVersionAWriteReplaced(t *testing.T) {
 	t.Parallel()
 
 	now := start
 	writes := &Writes{Now: func() time.Time { return now }}
-	machine := &unboundedv1alpha3.Machine{ObjectMeta: metav1.ObjectMeta{Name: "acl-1", ResourceVersion: "7"}}
+	at := func(resourceVersion string) *unboundedv1alpha3.Machine {
+		return &unboundedv1alpha3.Machine{ObjectMeta: metav1.ObjectMeta{Name: "acl-1", ResourceVersion: resourceVersion}}
+	}
 
-	assert.False(t, writes.Stale(machine), "nothing written")
-
-	writes.wrote("acl-1", "7")
-	assert.True(t, writes.Stale(machine))
-
-	machine.ResourceVersion = "8"
-	assert.False(t, writes.Stale(machine), "the cache has seen the write")
-
-	machine.ResourceVersion = "7"
-	assert.False(t, writes.Stale(machine), "forgotten")
+	assert.False(t, writes.Stale(at("7")), "nothing written")
 
 	writes.wrote("acl-1", "7")
+	assert.True(t, writes.Stale(at("7")))
+	assert.False(t, writes.Stale(at("8")), "the cache has seen the write")
+	assert.True(t, writes.Stale(at("7")), "a pass that read the Machine before then")
+
+	writes.wrote("acl-1", "8")
+	assert.True(t, writes.Stale(at("7")), "after a second write")
+	assert.True(t, writes.Stale(at("8")))
+	assert.False(t, writes.Stale(at("9")))
+	assert.False(t, writes.Stale(&unboundedv1alpha3.Machine{ObjectMeta: metav1.ObjectMeta{Name: "acl-2", ResourceVersion: "7"}}))
 
 	now = now.Add(staleFor)
 
-	assert.False(t, writes.Stale(machine), "a cache that far behind isn't waited for")
+	assert.False(t, writes.Stale(at("7")), "a cache that far behind isn't waited for")
 
-	assert.False(t, (*Writes)(nil).Stale(machine))
+	writes.wrote("acl-2", "3")
+	assert.NotContains(t, writes.written, "acl-1", "forgotten")
+
+	assert.False(t, (*Writes)(nil).Stale(at("7")))
 }
 
 func machineOperation(machine string) *unboundedv1alpha3.MachineOperation {
