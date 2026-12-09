@@ -149,6 +149,8 @@ def test_closed_descriptor_is_not_closed_twice(release):
             try:
                 os.close(x)
             except OSError:
+                # The descriptor may already be closed, or its number reused.
+                # Cleanup is best-effort, so ignore the error and continue.
                 pass
 
 
