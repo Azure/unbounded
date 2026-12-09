@@ -5,6 +5,7 @@ import logging
 import os
 import struct
 import sys
+import threading
 import types
 
 import pytest
@@ -51,7 +52,23 @@ def setup_model(server, uri, index=True):
 
 
 def client(server):
-    return racer.Client(socket_path=server.path, staging_bytes=4096)
+    return racer.Client(socket_path=server.path)
+
+
+class TrackingClient:
+    """Counts reads that started and finished, so a test can show none is in flight."""
+
+    def __init__(self, inner):
+        self.inner = inner
+        self.started = 0
+        self.finished = 0
+
+    def read_into_host(self, *args, **kwargs):
+        self.started += 1
+        try:
+            return self.inner.read_into_host(*args, **kwargs)
+        finally:
+            self.finished += 1
 
 
 def chunks_for(c, uri, staging=400, pins=None):
@@ -61,7 +78,7 @@ def chunks_for(c, uri, staging=400, pins=None):
 
 
 def weights(c, uri, depth=2, **kw):
-    return rv.iter_weights(c, uri, chunks_for(c, uri), 400, depth, use_vmm=False, **kw)
+    return rv.iter_weights(c, uri, chunks_for(c, uri), 400, depth, **kw)
 
 
 # Stream reads are GET; host-read is POST.
@@ -335,10 +352,9 @@ def test_iter_weights(server, uri, torch, depth):
     got = {n: t for n, t in weights(c, uri, depth)}
     assert {n: t.bytes() for n, t in got.items()} == ALL
     assert got["w4"].dtype == "float32" and got["w4"].shape == (2,)
+    assert all(t.device.type == "cpu" for t in got.values())
     # w3 is larger than staging, so it was read on its own.
     assert 900 in [last + 1 - first for _, first, last in range_reads(server)]
-    # Every recorded event was waited on before its buffer was reused or dropped.
-    assert torch.events and all(e.synced for e in torch.events)
 
 
 def test_iter_weights_reads_each_page_once(server, uri, torch, monkeypatch):
@@ -361,39 +377,22 @@ def test_iter_weights_reads_each_page_once(server, uri, torch, monkeypatch):
 def test_iter_weights_clone_off_gives_staging_views(server, uri, torch):
     setup_model(server, uri)
     c = client(server)
-    got = dict(rv.iter_weights(c, uri, chunks_for(c, uri), 400, 1, clone=False, use_vmm=False))
+    got = dict(rv.iter_weights(c, uri, chunks_for(c, uri), 400, 1, clone=False))
     # w1 and w2 share one staging buffer; with clone=True they would not.
     assert got["w1"].buf is got["w2"].buf
 
 
-def test_iter_weights_falls_back_from_vmm(server, uri, torch, monkeypatch, caplog):
-    def no_vmm(size, device):
-        raise racer.RacerError("no VMM")
-
-    monkeypatch.setattr("racer.cuda.GpuAllocation", no_vmm)
-    setup_model(server, uri)
-    c = client(server)
-    with caplog.at_level(logging.INFO, logger="vllm.racer_vllm.loader"):
-        got = {n: t.bytes() for n, t in rv.iter_weights(c, uri, chunks_for(c, uri), 400, 2)}
-    assert got == ALL
-    fallback = [r for r in caplog.records if "exportable GPU memory unavailable" in r.getMessage()]
-    assert len(fallback) == 1 and fallback[0].levelno == logging.WARNING
-    # The underlying error is in the message.
-    assert "RacerError: no VMM" in fallback[0].getMessage()
-
-
-def test_iter_weights_on_cpu(server, uri, torch):
+def test_iter_weights_copies_out_of_staging(server, uri, torch):
     setup_model(server, uri)
     stats = {"reads": dict.fromkeys((racer.HOST, racer.STREAM), 0)}
     stats["bytes"] = dict(stats["reads"])
     c = client(server)
-    got = dict(rv.iter_weights(c, uri, chunks_for(c, uri), 400, 2, stats=stats, tensor_device="cpu"))
+    got = dict(rv.iter_weights(c, uri, chunks_for(c, uri), 400, 2, stats=stats))
     assert {n: t.bytes() for n, t in got.items()} == ALL
     assert all(t.device.type == "cpu" for t in got.values())
     # Each tensor is a copy, so none keeps a staging buffer.
     assert got["w1"].buf is not got["w2"].buf
     assert stats["reads"][racer.HOST] >= 2 and stats["reads"][racer.STREAM] == 0
-    assert not torch.events
 
 
 def test_iter_weights_counts_reads(server, uri, torch):
@@ -402,14 +401,28 @@ def test_iter_weights_counts_reads(server, uri, torch):
     stats["bytes"] = dict(stats["reads"])
     assert {n: t.bytes() for n, t in weights(client(server), uri, stats=stats)} == ALL
     assert sum(stats["bytes"].values()) == sum(len(v) for v in ALL.values())
-    # Fake torch memory is staged through host-read.
     assert stats["reads"][racer.HOST] >= 2 and stats["reads"][racer.STREAM] == 0
 
 
-@pytest.mark.parametrize("stop", ["w1", "w3", None])
-def test_iter_weights_fences_on_early_close_and_error(server, uri, torch, stop):
+def test_iter_weights_falls_back_to_stream(server, uri, torch):
     setup_model(server, uri)
-    gen = weights(client(server), uri)
+    server.old = True
+    stats = {"reads": dict.fromkeys((racer.HOST, racer.STREAM), 0)}
+    stats["bytes"] = dict(stats["reads"])
+    c = client(server)
+    got = dict(rv.iter_weights(c, uri, chunks_for(c, uri), 400, 2, stats=stats))
+    assert {n: t.bytes() for n, t in got.items()} == ALL
+    assert c.mode_state(racer.HOST) == "unsupported"
+    assert stats["reads"][racer.STREAM] > 0 and sum(stats["reads"].values()) == stats["reads"][racer.STREAM]
+    assert stats["bytes"][racer.STREAM] == sum(len(v) for v in ALL.values())
+
+
+@pytest.mark.parametrize("stop", ["w1", "w3", None])
+def test_iter_weights_stops_on_early_close_and_error(server, uri, torch, stop):
+    setup_model(server, uri)
+    c = client(server)
+    tracked = TrackingClient(c)
+    gen = rv.iter_weights(tracked, uri, chunks_for(c, uri), 400, 2)
     if stop is None:
         next(gen)
         with pytest.raises(RuntimeError):
@@ -419,7 +432,12 @@ def test_iter_weights_fences_on_early_close_and_error(server, uri, torch, stop):
             if name == stop:
                 break
         gen.close()
-    assert torch.events and all(e.synced for e in torch.events)
+    # The generator was closed or raised, so every read it started has finished
+    # and its worker threads have stopped.
+    assert tracked.started > 0
+    assert tracked.started == tracked.finished
+    assert gen.gi_frame is None
+    assert not [t for t in threading.enumerate() if t.name.startswith("racer-read")]
 
 
 def test_iter_weights_rejects_zero_concurrency(server, uri, torch):
@@ -597,7 +615,7 @@ def make_loader(monkeypatch, server, **extra):
     rv.register()
     assert registry["calls"] == ["racer"]
     monkeypatch.setenv("RACER_SOCKET", server.path)
-    extra = {"staging_bytes": 400, "concurrency": 2, "use_vmm": False, **extra}
+    extra = {"staging_bytes": 400, "concurrency": 2, **extra}
     return registry["racer"](types.SimpleNamespace(model_loader_extra_config=extra))
 
 
@@ -630,6 +648,18 @@ def test_loader_loads_logs_and_uses_pins(server, uri, torch, monkeypatch, tmp_pa
     with pytest.raises(rv.ModelChangedError, match="racer-vllm-fetch"):
         inst.load_weights(Model(), mc)
     assert len(range_reads(server)) == before
+
+
+def test_loader_falls_back_to_stream(server, uri, torch, monkeypatch, caplog):
+    setup_model(server, uri)
+    server.old = True
+    inst = make_loader(monkeypatch, server, uri=str(uri))
+    m = Model()
+    with caplog.at_level(logging.INFO, logger="vllm.racer_vllm.loader"):
+        inst.load_weights(m, types.SimpleNamespace(model="/unused", quantization=None))
+    assert m.got == ALL
+    (summary,) = loader_messages(caplog, "racer: loaded")
+    assert "host=0 (0.00 GiB) stream=" in summary
 
 
 def test_loader_stats_every_file_before_data_reads(server, uri, torch, monkeypatch):
@@ -858,13 +888,11 @@ def test_loader_clones_only_regular_checkpoints(server, uri, torch, monkeypatch,
     params = {"w0": ft(b"\0" * 2), "w1": ft(b"\0" * 2)}
     inst.load_weights(StateDict(params), mc)
     assert params["w0"].bytes() == b"\x0a\x0a" and params["w1"].bytes() == b"\x0b\x0b"
-    # load_state copies each view out of staging before the next one, so nothing is cloned,
-    # and every buffer was fenced after those copies before its reuse or release.
+    # load_state copies each view out of staging before the next one, so nothing is cloned.
     assert clones == []
-    assert torch.events and all(e.synced for e in torch.events)
 
 
-def test_loader_tensor_device_cpu(server, uri, torch, monkeypatch, caplog):
+def test_loader_hands_vllm_host_tensors(server, uri, torch, monkeypatch, caplog):
     setup_model(server, uri)
     made = []
     real_client = racer.Client
@@ -878,16 +906,15 @@ def test_loader_tensor_device_cpu(server, uri, torch, monkeypatch, caplog):
                 self.got[name] = t.bytes()
             return set(self.got)
 
-    inst = make_loader(monkeypatch, server, uri=str(uri), tensor_device="cpu")
+    inst = make_loader(monkeypatch, server, uri=str(uri))
     m = Recorder()
     with caplog.at_level(logging.INFO, logger="vllm.racer_vllm.loader"):
         inst.load_weights(m, types.SimpleNamespace(model="/unused", quantization=None))
     assert m.got == ALL and set(devices.values()) == {"cpu"}
     loaded = [r.getMessage() for r in caplog.records if "loaded 2 files" in r.getMessage()]
-    assert "host=" in loaded[0] and "stream=0 (0.00 GiB)" in loaded[0] and "gpu=" not in loaded[0]
-    assert not torch.events
-    # Copies into CPU tensors need no page-locked staging on a GPU.
-    assert made[0]["pin_staging"] is False
+    assert "host=" in loaded[0] and "stream=0 (0.00 GiB)" in loaded[0]
+    # The client needs no GPU staging options.
+    assert "pin_staging" not in made[0] and "staging_bytes" not in made[0]
 
 
 # Tensor selection and speculative decoding drafts
@@ -1136,10 +1163,9 @@ def test_tp_size_outside_vllm(monkeypatch):
 
 def test_settings():
     s = rv.settings({})
-    assert (s["staging_bytes"], s["concurrency"], s["clone"], s["use_vmm"], s["sharded_state"]) == (
+    assert (s["staging_bytes"], s["concurrency"], s["clone"], s["sharded_state"]) == (
         256 << 20,
         4,
-        True,
         True,
         False,
     )
@@ -1158,17 +1184,51 @@ def test_settings():
             rv.settings({"prefetch_ttl_seconds": bad})
     with pytest.raises(ValueError, match="prefetch_ttl_seconds"):
         rv.settings({"prefetch_ttl_seconds": -1})
-    assert s["tensor_device"] == "cuda" and s["tensor_include"] == [] and s["tensor_exclude"] == []
-    assert rv.settings({"tensor_device": "cpu"})["tensor_device"] == "cpu"
-    for bad in ("gpu", "CUDA", "cuda:0", None):
-        with pytest.raises(ValueError, match="tensor_device"):
-            rv.settings({"tensor_device": bad})
+    assert s["tensor_include"] == [] and s["tensor_exclude"] == []
     s = rv.settings({"tensor_include": ["^mtp\\.", "norm"], "tensor_exclude": "bias$"})
     assert [p.pattern for p in s["tensor_include"]] == ["^mtp\\.", "norm"]
     assert [p.pattern for p in s["tensor_exclude"]] == ["bias$"]
     for bad in ("(", ["ok", "["], [1], {"a": 1}):
         with pytest.raises(ValueError, match="tensor_include"):
             rv.settings({"tensor_include": bad})
+
+
+# Retired GPU staging options
+
+
+@pytest.mark.parametrize(
+    "key,value",
+    [("tensor_device", "cpu"), ("use_vmm", False), ("use_vmm", "false")],
+)
+def test_settings_accepts_retired_option_defaults(caplog, key, value):
+    with caplog.at_level(logging.WARNING, logger="vllm.racer_vllm.loader"):
+        s = rv.settings({key: value})
+    assert key not in s
+    assert not caplog.records
+
+
+@pytest.mark.parametrize(
+    "key,value",
+    [("tensor_device", "cuda"), ("use_vmm", True), ("use_vmm", "true")],
+)
+def test_settings_warns_for_retired_option_changes(caplog, key, value):
+    with caplog.at_level(logging.WARNING, logger="vllm.racer_vllm.loader"):
+        s = rv.settings({key: value})
+    assert key not in s
+    (record,) = [r for r in caplog.records if r.name == "vllm.racer_vllm.loader"]
+    assert record.levelno == logging.WARNING
+    message = record.getMessage()
+    assert key in message and "removed" in message and "ignored" in message
+    assert "host memory" in message
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [{"tensor_device": 1}, {"tensor_device": None}, {"use_vmm": "yes"}, {"use_vmm": 1}],
+)
+def test_settings_rejects_bad_retired_option_types(extra):
+    with pytest.raises(ValueError, match=next(iter(extra))):
+        rv.settings(extra)
 
 
 # Packaging
@@ -1185,8 +1245,9 @@ def test_pyproject():
     assert vllm_proj["scripts"] == {"racer-vllm-fetch": "racer_vllm:main"}
     assert proj["tool"]["setuptools"]["py-modules"] == ["racer_vllm"]
     # racer-vllm needs the racer-client release built from the same tree.
+    major_minor = ".".join(client_proj["version"].split(".")[:2])
     assert [d for d in vllm_proj["dependencies"] if d.startswith("racer-client")] == [
-        f"racer-client>={client_proj['version']},<0.3"
+        f"racer-client>={major_minor},<0.4"
     ]
     for p in (vllm_proj, client_proj):
         assert p["license"] == "Apache-2.0" and p["license-files"] == ["LICENSE"]

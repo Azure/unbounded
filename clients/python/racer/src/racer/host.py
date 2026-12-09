@@ -34,10 +34,9 @@ class HostBuffer:
     The memfd is sealed against shrinking (``F_SEAL_SHRINK``), so the
     dataplane may map it and decrypt pages straight into it instead of using
     positional writes. Writes are not sealed. ``view`` is a writable memoryview over the mapping, so the
-    buffer also works as a stream-mode destination. Call ``pin()`` to register
-    the mapping with CUDA for faster host-to-device copies. A buffer dropped
-    without ``close()`` closes its memfd when it is garbage collected, and is
-    unpinned and unmapped once nothing references ``view``.
+    buffer also works as a stream-mode destination. A buffer dropped without
+    ``close()`` closes its memfd when it is garbage collected, and is unmapped
+    once nothing references ``view``.
     """
 
     def __init__(self, size: int, name: str = "racer-host") -> None:
@@ -53,29 +52,12 @@ class HostBuffer:
             os.close(self._fd)
             raise
         self.view = memoryview(self._map)
-        self._pins = []
-        self._finalizer = weakref.finalize(self, _collect, self._fd, self._pins, self._map, self.view)
+        self._finalizer = weakref.finalize(self, _collect, self._fd, self._map, self.view)
 
     def fileno(self) -> int:
         if self._fd < 0:
             raise RacerError("buffer closed")
         return self._fd
-
-    @property
-    def pinned(self) -> bool:
-        return bool(self._pins)
-
-    def pin(self, device: int = 0) -> bool:
-        """Register the mapping with CUDA in ``device``'s context. Returns False when CUDA is missing."""
-        if self._pins:
-            return True
-        from . import cuda
-
-        try:
-            self._pins.append(cuda.host_register(self.view, device))
-        except cuda.CudaUnavailable:
-            return False
-        return True
 
     def close(self) -> None:
         """Release the buffer. Safe to call more than once."""
@@ -83,7 +65,7 @@ class HostBuffer:
             return
         os.close(self._fd)
         self._fd = -1
-        _unmap(self._pins, self._map, self.view)
+        _unmap(self._map, self.view)
 
     def __enter__(self) -> "HostBuffer":
         return self
@@ -92,21 +74,19 @@ class HostBuffer:
         self.close()
 
 
-def _collect(fd: int, pins: list, mapping: mmap.mmap, view: memoryview) -> None:
+def _collect(fd: int, mapping: mmap.mmap, view: memoryview) -> None:
     """Release a HostBuffer that was garbage collected without close().
 
-    The memfd closes now. Unpinning and unmapping wait until the last
-    reference to view goes: torch.frombuffer keeps the view without holding a
-    buffer export, so the tensor may still read the mapping or copy from it.
+    The memfd closes now. Unmapping waits until the last reference to view
+    goes: torch.frombuffer keeps the view without holding a buffer export, so
+    the tensor may still read the mapping or copy from it.
     """
     os.close(fd)
-    weakref.finalize(view, _unmap, pins, mapping)
+    weakref.finalize(view, _unmap, mapping)
 
 
-def _unmap(pins: list, mapping: mmap.mmap, view: memoryview | None = None) -> None:
-    """Unpin, then unmap. A mapping that still has a buffer export stays mapped until the export goes."""
-    while pins:
-        pins.pop().close()
+def _unmap(mapping: mmap.mmap, view: memoryview | None = None) -> None:
+    """Unmap. A mapping that still has a buffer export stays mapped until the export goes."""
     try:
         if view is not None:
             view.release()

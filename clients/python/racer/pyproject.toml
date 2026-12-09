@@ -4,14 +4,14 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "racer-client"
-version = "0.2.0"
+version = "0.3.0"
 description = "Python client for the Racer node-local object cache"
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 requires-python = ">=3.10"
 authors = [{ name = "Microsoft Corporation" }]
-keywords = ["racer", "unbounded", "kubernetes", "cache", "gpu"]
+keywords = ["racer", "unbounded", "kubernetes", "cache"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",
@@ -32,7 +32,6 @@ Source = "https://github.com/Azure/unbounded/tree/main/clients/python/racer"
 Issues = "https://github.com/Azure/unbounded/issues"
 
 [project.optional-dependencies]
-torch = ["torch"]
 test = ["pytest"]
 
 [tool.setuptools.packages.find]
@@ -40,6 +39,3 @@ where = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-markers = [
-    "gpu: needs a real GPU, and torch with CUDA for tensor tests (see the gpu fixtures in tests/conftest.py); tests/test_gpu_e2e.py also needs a live dataplane",
-]
