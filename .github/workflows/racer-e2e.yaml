@@ -129,8 +129,8 @@ jobs:
           use: false
 
       # mode=max keeps the builder stage, which holds the cargo build and
-      # the CUDA and rdma-core setup. The entry is about 1 GB, most of it the
-      # rust base image layers. Only push runs write it.
+      # the rdma-core setup. The entry is about 1 GB, most of it the rust base
+      # image layers. Only push runs write it.
       - name: Build racer image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:

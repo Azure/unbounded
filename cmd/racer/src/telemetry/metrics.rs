@@ -38,9 +38,6 @@ pub struct Metrics {
     memory: Arc<MemoryShards>,
     cache_disks: crate::telemetry::primitives::SnapshotShards<Vec<CacheDiskUsage>>,
 
-    /// GPU sources, shared by every worker.
-    gpu: Arc<crate::gpu_telemetry::GpuTelemetry>,
-
     /// This worker's handle on the prefetch registry.
     prefetch: Arc<crate::prefetch::metrics::PrefetchMetrics>,
 
@@ -829,7 +826,6 @@ impl Metrics {
             process: crate::telemetry::primitives::SnapshotShards::new(1),
         });
         let cache_disks = crate::telemetry::primitives::SnapshotShards::new(count);
-        let gpu = Arc::new(crate::gpu_telemetry::GpuTelemetry::default());
         let prefetch = crate::prefetch::metrics::PrefetchMetrics::shards(count);
         Ok(crate::telemetry::primitives::Metrics::shards(count)
             .into_iter()
@@ -842,7 +838,6 @@ impl Metrics {
                 disks: disks.clone(),
                 memory: memory.clone(),
                 cache_disks: cache_disks.clone(),
-                gpu: gpu.clone(),
                 prefetch: Arc::new(prefetch),
                 shard,
             })
@@ -878,14 +873,6 @@ impl Metrics {
         let elapsed = now.saturating_duration_since(start);
         self.record(sum, u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX));
         self.record(count, 1);
-    }
-    /// GPU metric sources shared by every worker.
-    pub fn gpu(&self) -> &crate::gpu_telemetry::GpuTelemetry {
-        &self.gpu
-    }
-    /// A shared handle to the GPU metric sources, for the lazy GPU start.
-    pub fn gpu_shared(&self) -> Arc<crate::gpu_telemetry::GpuTelemetry> {
-        self.gpu.clone()
     }
     #[cfg(test)]
     pub(crate) fn writer_count(&self, event: Event) -> u64 {
@@ -1024,7 +1011,7 @@ impl Exposition<'_> {
     /// Fixed sections before the per-cache series.
     const HEAD: usize = 5;
     /// Fixed sections after the per-cache series.
-    const TAIL: usize = 3;
+    const TAIL: usize = 2;
 
     /// Write the next piece; `Ok(true)` while more remain.
     pub(crate) fn next(
@@ -1055,8 +1042,7 @@ impl Exposition<'_> {
                     Metrics::write_cache_disk(out, item)?;
                 } else {
                     match cache - 1 - caches.len() {
-                        0 => metrics.gpu.write_raw(out)?,
-                        1 => metrics.prefetch.write_raw(out)?,
+                        0 => metrics.prefetch.write_raw(out)?,
                         _ => metrics.write_quotas(out)?,
                     }
                 }
@@ -1806,7 +1792,6 @@ mod tests {
                     + HOST_READ_MAPPING_LINES
                     + crate::prefetch::metrics::SAMPLE_LINES
                     + DISK_CLASS_METRICS.len() * 2
-                    + crate::gpu_telemetry::BASE_SERIES
             );
             assert_only_disk_class_labels(&output);
             assert!(output.len() < 64 * 1024);
@@ -1880,7 +1865,6 @@ mod tests {
                             + HOST_READ_MAPPING_LINES
                             + crate::prefetch::metrics::SAMPLE_LINES
                             + DISK_CLASS_METRICS.len() * 2
-                            + crate::gpu_telemetry::BASE_SERIES
                     );
                     assert_only_disk_class_labels(&output);
                 }

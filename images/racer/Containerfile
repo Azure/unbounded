@@ -7,13 +7,6 @@ ARG RUNTIME_IMAGE=ubuntu:noble
 # Build on the target platform: both Rust and the verbs adapter use its ABI.
 FROM ${RUST_IMAGE} AS builder
 ARG RACER_NATIVE_RDMA=true
-# Build the `cuda` feature. On by default so one image serves GPU and CPU
-# nodes. The CUDA driver is loaded at runtime through cudarc, so the build
-# needs no CUDA toolkit and a node without a driver simply has no GPU support.
-# With RACER_ENABLE_GPU=auto (the default), the dataplane touches no GPU until
-# a request needs one, and turns the helper off then if no GPU is usable. Set
-# false for a smaller image without the GPU helper.
-ARG RACER_NATIVE_CUDA=true
 ENV RUSTFLAGS="-C force-frame-pointers=yes"
 WORKDIR /src
 
@@ -71,8 +64,6 @@ COPY cmd/racer/crypto/src ./crypto/src
 COPY cmd/racer/verbs/Cargo.toml ./verbs/Cargo.toml
 COPY cmd/racer/verbs/src ./verbs/src
 COPY cmd/racer/verbs/native/verbs.c ./verbs/native/verbs.c
-COPY cmd/racer/gpu/Cargo.toml ./gpu/
-COPY cmd/racer/gpu/src ./gpu/src
 COPY cmd/racer/http/Cargo.toml ./http/Cargo.toml
 COPY cmd/racer/http/src ./http/src
 COPY cmd/racer/http/tests ./http/tests
@@ -86,7 +77,6 @@ RUN set -eu; \
     mkdir -p /out/unbounded/bin /out/usr/local/lib; \
     features=; \
     if [ "$RACER_NATIVE_RDMA" = true ]; then features=rdma; fi; \
-    if [ "$RACER_NATIVE_CUDA" = true ]; then features="${features:+$features,}cuda"; fi; \
     cargo build --locked --release --bin racer --no-default-features ${features:+--features "$features"}; \
     if [ "$RACER_NATIVE_RDMA" = true ]; then \
         sh ./build-native.sh verbs/native/verbs.c /out/usr/local/lib/librdma_verbs.so.1; \

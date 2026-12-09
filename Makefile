@@ -396,7 +396,6 @@ help: ## Show this help
 	@echo "  racer-fmt                        Format the Rust Racer workspace"
 	@echo "  racer-lint                       Check Rust formatting, workspace Clippy, and Racer purity"
 	@echo "  racer-purity-graph               Fail when a pure Racer crate depends on an IO crate"
-	@echo "  racer-gpu-test                   Run GPU hardware tests (needs a GPU)"
 	@echo "  racer-fuzz                       Run each Racer libFuzzer target briefly (FUZZ_SECONDS, default 30)"
 	@echo "  racer-dst                        Run the Racer DST seed set twice each (DST_SEEDS, DST_STEPS, DST_FILTER)"
 	@echo "  racer-envtest                    Run Racer and node RBAC API-server tests with KUBEBUILDER_ASSETS"
@@ -666,26 +665,6 @@ racer-fuzz: ## Run each Racer libFuzzer target for FUZZ_SECONDS (default 30)
 	cd cmd/racer/fuzz && for target in $(RACER_FUZZ_TARGETS); do \
 		timeout --signal=TERM --kill-after=10s 1500s env RUSTC_BOOTSTRAP=1 cargo +$(RACER_RUST_TOOLCHAIN) fuzz run "$$target" "corpus/$$target" -- -max_total_time=$(FUZZ_SECONDS) || exit 1; \
 	done
-
-# 1 skips when no GPU is found; require fails instead (dedicated GPU runners).
-RACER_GPU_TESTS ?= require
-# The same for the Python tensor tests when torch with CUDA is missing.
-RACER_GPU_TORCH ?= $(RACER_GPU_TESTS)
-RACER_PY_GPU_VENV ?= $(CURDIR)/tmp/racer-python-gpu-venv
-# cu128 wheels need driver 570 or later and exist for x86_64 and aarch64.
-RACER_TORCH_INDEX ?= https://download.pytorch.org/whl/cu128
-
-.PHONY: racer-gpu-test
-racer-gpu-test: ## Run GPU hardware tests (needs a GPU)
-	RACER_GPU_TESTS=$(RACER_GPU_TESTS) timeout --signal=TERM --kill-after=10s 900s cargo test --locked --manifest-path cmd/racer/Cargo.toml -p racer-gpu --no-default-features --features native --test hardware -- --nocapture --test-threads=1
-	RACER_GPU_TESTS=$(RACER_GPU_TESTS) timeout --signal=TERM --kill-after=10s 1800s cargo test --locked --manifest-path cmd/racer/Cargo.toml -p racer --features cuda --lib gpu::hardware:: -- --nocapture --test-threads=1
-	@test -x "$(RACER_PY_GPU_VENV)/bin/pytest" || { timeout --signal=TERM --kill-after=10s 120s python3 -m venv "$(RACER_PY_GPU_VENV)" && \
-		timeout --signal=TERM --kill-after=10s 1200s "$(RACER_PY_GPU_VENV)/bin/pip" install -q torch --index-url "$(RACER_TORCH_INDEX)" && \
-		timeout --signal=TERM --kill-after=10s 300s "$(RACER_PY_GPU_VENV)/bin/pip" install -q pytest numpy; }
-	cd clients/python/racer && RACER_GPU_TESTS=$(RACER_GPU_TESTS) RACER_GPU_TORCH=$(RACER_GPU_TORCH) PYTHONPATH=src \
-		timeout --signal=TERM --kill-after=10s 600s "$(RACER_PY_GPU_VENV)/bin/pytest" -q -p no:cacheprovider -m gpu -rs
-	cd clients/python/racer-vllm && RACER_GPU_TESTS=$(RACER_GPU_TESTS) RACER_GPU_TORCH=$(RACER_GPU_TORCH) PYTHONPATH=src:../racer/src \
-		timeout --signal=TERM --kill-after=10s 600s "$(RACER_PY_GPU_VENV)/bin/pytest" -q -p no:cacheprovider -m gpu -rs
 
 RACER_PY_VENV ?= $(CURDIR)/tmp/racer-python-venv
 

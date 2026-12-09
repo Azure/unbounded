@@ -98,9 +98,6 @@ pub enum Owner {
     Dataplane,
     /// Embedded cluster control, in managed deployments.
     Authority,
-    /// The operator. The dataplane accepts and ignores it, because the
-    /// operator's settings ConfigMap reaches the Pod environment whole.
-    Operator,
 }
 
 /// Who may set a variable.
@@ -110,9 +107,9 @@ pub enum Tier {
     Setting,
     /// Pod wiring the operator or kubelet sets. Documented as such.
     Wiring,
-    /// A test and benchmark override. Not documented; the operator drops it as
-    /// retired. Honored only by debug builds or with [`TEST_OVERRIDES`] set to
-    /// `1`; otherwise a set value is logged and ignored.
+    /// A test and benchmark override. Not documented; the operator warns about
+    /// it as retired. Honored only by debug builds or with [`TEST_OVERRIDES`]
+    /// set to `1`; otherwise a set value is logged and ignored.
     Hidden,
 }
 
@@ -492,14 +489,14 @@ fn json_string(text: &str) -> String {
 /// Machine-readable table for out-of-process validators such as the operator.
 /// Settings and wiring carry their rules; wiring is marked `operator_set`.
 /// Hidden variables and `retired` names carry only their name, marked
-/// `retired`, so the operator drops them from `racer-settings`.
+/// `retired`, so the operator warns about them and leaves them in
+/// `racer-settings`.
 pub fn json(table: &[Var], retired: &[&str], empty_unset: &dyn Fn(&str) -> bool) -> String {
     let mut entries = Vec::new();
     for var in table.iter().filter(|var| var.tier != Tier::Hidden) {
         let owner = match var.owner {
             Owner::Dataplane => "dataplane",
             Owner::Authority => "authority",
-            Owner::Operator => "operator",
         };
         let scope = match var.scope {
             Scope::Node => "node",

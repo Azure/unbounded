@@ -212,7 +212,7 @@ impl NodeState {
     fn build(
         workers: Vec<WorkerId>,
         capacity: usize,
-        setup: NodeSetup<'_>,
+        setup: NodeSetup,
         ctx: racer_io::WorkerCtx,
     ) -> Result<Self> {
         let clock = ctx.clock.clone();
@@ -226,10 +226,6 @@ impl NodeState {
             crate::telemetry::Gauge::PeerAdmissionLimit,
             peer_config.total as u64,
         );
-        if let Some(start) = setup.gpu {
-            let gpu = start(metrics[0].gpu_shared())?;
-            metrics[0].gpu().attach_slot(gpu);
-        }
         Ok(Self {
             peer_limits: peer_config.per_worker(count),
             inventory: Arc::new(crate::rdma::Inventory::default()),
@@ -259,14 +255,8 @@ impl NodeState {
     }
 }
 
-/// Starts the process GPU slot from the node's GPU telemetry.
-type GpuStart<'a> = Box<
-    dyn FnOnce(Arc<crate::gpu_telemetry::GpuTelemetry>) -> Result<Arc<crate::gpu_slot::GpuSlot>>
-        + 'a,
->;
-
 /// Node-wide settings that startup fixes before the node is shared.
-struct NodeSetup<'a> {
+struct NodeSetup {
     peer_admission: crate::peer::Config,
 
     /// Publications the shared publication cell retains.
@@ -276,19 +266,15 @@ struct NodeSetup<'a> {
     sizing: Arc<str>,
 
     azure: crate::origin::azure::AzureNode,
-
-    /// Starts the GPU slot; `None` leaves the default (disabled) slot.
-    gpu: Option<GpuStart<'a>>,
 }
 
-impl Default for NodeSetup<'_> {
+impl Default for NodeSetup {
     fn default() -> Self {
         Self {
             peer_admission: Default::default(),
             retained_snapshots: 2,
             sizing: Arc::from(""),
             azure: crate::origin::azure::AzureNode::unconfigured(),
-            gpu: None,
         }
     }
 }
@@ -561,14 +547,6 @@ impl Application {
                 retained_snapshots: config.limits.retained_snapshots.get(),
                 sizing: Arc::from(sized.summary.json()),
                 azure: crate::origin::azure::AzureNode::new(&config.origin, &limits, ctx.clone()),
-                gpu: Some(Box::new(|telemetry| {
-                    gpu_slot(
-                        &config,
-                        cfg!(feature = "cuda"),
-                        telemetry,
-                        Box::new(racer_gpu::Gpu::load),
-                    )
-                })),
             },
             ctx.clone(),
         )?;
@@ -3420,126 +3398,6 @@ impl WorkerPressure {
             samples_memory: sampler,
             next_memory_sample: now,
         }
-    }
-}
-
-/// Resolve `RACER_ENABLE_GPU` into the process GPU slot. `built` says
-/// whether the binary has the `cuda` feature; `loader` loads the driver.
-///
-/// - `false`: off; nothing GPU-related runs.
-/// - `true`: an explicit request. Start the helper now and fail startup when
-///   no GPU is usable.
-/// - `auto` with `cuda`: do not touch a GPU at startup. The helper stays in
-///   standby until a request needs a GPU, starts once per process, and stays
-///   off if that start fails or finds no usable GPU.
-/// - `auto` without `cuda`: off, logged as `reason=not-built`.
-pub(crate) fn gpu_slot(
-    config: &Config,
-    built: bool,
-    telemetry: Arc<crate::gpu_telemetry::GpuTelemetry>,
-    loader: crate::gpu::Loader,
-) -> Result<Arc<crate::gpu_slot::GpuSlot>> {
-    use crate::config::GpuMode;
-    let on_start = move |gpu: &Arc<crate::gpu::GpuHelper>| {
-        telemetry.attach_helper(gpu.clone());
-    };
-    let mode = config.enable_gpu;
-    let options = crate::gpu::GpuOptions::default();
-    if mode == GpuMode::Auto && built {
-        eprintln!("racer: stage=gpu state=standby start=on-demand");
-        return Ok(Arc::new(crate::gpu_slot::GpuSlot::lazy(
-            Box::new(move || crate::gpu::GpuHelper::start_built(mode, built, options, loader)),
-            Box::new(on_start),
-        )));
-    }
-    let gpu = crate::gpu::GpuHelper::start_built(mode, built, options, loader)?;
-    if let Some(gpu) = &gpu {
-        on_start(gpu);
-    }
-    Ok(Arc::new(crate::gpu_slot::GpuSlot::ready(gpu)))
-}
-
-#[cfg(test)]
-mod gpu_start_tests {
-    //! Startup modes resolve the GPU helper eagerly, never, or in standby.
-    use super::*;
-    use crate::config::GpuMode;
-    use crate::gpu::testing::counted_loader;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    fn calls_now(calls: &AtomicUsize) -> usize {
-        calls.load(Ordering::SeqCst)
-    }
-
-    fn render(telemetry: &crate::gpu_telemetry::GpuTelemetry) -> String {
-        let mut out = String::new();
-        telemetry.write(&mut out).unwrap();
-        out
-    }
-
-    /// The process GPU slot for `mode` in a `cuda` build, as the app makes it.
-    fn slot(
-        mode: GpuMode,
-        loader: crate::gpu::Loader,
-        telemetry: Arc<crate::gpu_telemetry::GpuTelemetry>,
-    ) -> crate::error::Result<Arc<crate::gpu_slot::GpuSlot>> {
-        let mut config = crate::test_support::cluster::config(false);
-        config.enable_gpu = mode;
-        gpu_slot(&config, true, telemetry, loader)
-    }
-
-    #[test]
-    /// `true` starts eagerly and fails startup without a usable GPU; `false`
-    /// and an `auto` build without `cuda` never load a driver.
-    fn required_starts_eagerly_and_off_modes_never_load() {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let telemetry = Arc::new(crate::gpu_telemetry::GpuTelemetry::default());
-        let required = slot(
-            GpuMode::Required,
-            counted_loader(1, &calls),
-            telemetry.clone(),
-        )
-        .unwrap();
-        assert_eq!(calls_now(&calls), 1);
-        assert!(!required.standby());
-        assert!(required.get().is_some());
-        assert!(render(&telemetry).contains("racer_gpu_enabled 1\n"));
-        {
-            let none = Arc::new(AtomicUsize::new(0));
-            assert!(
-                slot(
-                    GpuMode::Required,
-                    counted_loader(0, &none),
-                    Default::default(),
-                )
-                .is_err()
-            );
-            assert_eq!(calls_now(&none), 1);
-        }
-        assert!(
-            slot(
-                GpuMode::Required,
-                Box::new(|| Err(racer_gpu::Error::Unavailable)),
-                Default::default(),
-            )
-            .is_err()
-        );
-        let off = Arc::new(AtomicUsize::new(0));
-        let disabled = slot(
-            GpuMode::Disabled,
-            counted_loader(1, &off),
-            Default::default(),
-        )
-        .unwrap();
-        assert!(!disabled.standby());
-        assert!(disabled.get().is_none());
-        let mut config = crate::test_support::cluster::config(false);
-        config.enable_gpu = GpuMode::Auto;
-        let unbuilt =
-            gpu_slot(&config, false, Default::default(), counted_loader(1, &off)).unwrap();
-        assert!(!unbuilt.standby());
-        assert!(futures::executor::block_on(unbuilt.get_or_start()).is_none());
-        assert_eq!(calls_now(&off), 0);
     }
 }
 

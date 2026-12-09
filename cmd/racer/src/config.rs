@@ -142,9 +142,6 @@ pub struct Config {
     /// Longest one page's RDMA grant or write may take before the page goes
     /// over HTTP.
     pub rdma_page_timeout: Duration,
-    /// GPU helper support. Resolved against hardware at startup, on the GPU
-    /// helper thread, because GPU handles cannot move between threads.
-    pub enable_gpu: GpuMode,
     /// Peer-only TCP_NODELAY. Peer exchanges are strictly request/response with
     /// multi-segment signed heads, so Nagle stalls every round on a delayed ACK.
     /// Defaults on; set false only to reproduce the pre-nodelay socket behavior.
@@ -283,11 +280,6 @@ impl Config {
             }
             value => value == "true",
         };
-        let enable_gpu = match word("RACER_ENABLE_GPU") {
-            "auto" => GpuMode::Auto,
-            "true" => GpuMode::Required,
-            _ => GpuMode::Disabled,
-        };
         let cluster_id = v.text("RACER_CLUSTER_ID").map(str::to_owned);
         let control_endpoint = v.text("RACER_CONTROL_ENDPOINT").map(str::to_owned);
         // Standalone mode needs both static values; managed mode must set neither.
@@ -382,7 +374,6 @@ impl Config {
             allow_smt: false,
             enable_rdma,
             rdma_page_timeout: Duration::from_millis(5000),
-            enable_gpu,
             peer_tcp_nodelay: true,
             memory_pressure: true,
             control_endpoint,
@@ -786,18 +777,6 @@ impl Config {
     }
 }
 
-/// How `RACER_ENABLE_GPU` asks for the GPU helper.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum GpuMode {
-    /// Keep the helper in standby until a request needs a GPU, when built
-    /// with `cuda`.
-    Auto,
-    /// Fail startup unless a usable GPU is found.
-    Required,
-    /// Never start the helper.
-    Disabled,
-}
-
 /// Read every `RACER_*` variable and every other table name from the process
 /// environment. Non-Unicode names are skipped, since no table name can match
 /// one; a non-Unicode value of a candidate name is an error naming it.
@@ -1156,8 +1135,6 @@ mod tests {
             ("DST_SEEDS", "1"),
         ])
         .unwrap();
-        // The operator's key reaches the Pod through envFrom and is accepted.
-        parse(&[("RACER_NVIDIA", "cdi")]).unwrap();
     }
 
     #[test]
@@ -1187,8 +1164,8 @@ mod tests {
             error.to_string(),
             "RACER_RANGE_WINDOW_PAGES=\"65\": must be from 1 to 64"
         );
-        let error = parse(&[("RACER_ENABLE_GPU", "yes")]).err().unwrap();
-        assert_eq!(error.name, "RACER_ENABLE_GPU");
+        let error = parse(&[("RACER_ENABLE_RDMA", "yes")]).err().unwrap();
+        assert_eq!(error.name, "RACER_ENABLE_RDMA");
         assert!(error.reason.contains("auto, true, false"), "{error}");
         // Cross-variable rules name every field involved.
         let mut config = parse(&[]).unwrap();
@@ -1264,9 +1241,7 @@ mod tests {
                 "RACER_MAX_THREADS",
                 "RACER_DISK_PERCENT",
                 "RACER_ENABLE_RDMA",
-                "RACER_ENABLE_GPU",
                 "RACER_CONTROL_SEATS",
-                "RACER_NVIDIA",
                 "RACER_LOG",
             ]
         );
@@ -1316,8 +1291,8 @@ mod tests {
             7
         );
         assert_eq!(
-            release(&[("RACER_ENABLE_GPU", "yes")]).err().unwrap().name,
-            "RACER_ENABLE_GPU"
+            release(&[("RACER_ENABLE_RDMA", "yes")]).err().unwrap().name,
+            "RACER_ENABLE_RDMA"
         );
         // RACER_TEST_OVERRIDES=1 honors hidden variables, checks included.
         let mut overridden = standalone.to_vec();
@@ -1747,27 +1722,10 @@ mod tests {
     }
 
     #[test]
-    fn gpu_mode_parses_and_validates() {
-        let config = parse(&[]).unwrap();
-        assert_eq!(config.enable_gpu, GpuMode::Auto);
-        for (value, mode) in [
-            ("auto", GpuMode::Auto),
-            ("true", GpuMode::Required),
-            ("false", GpuMode::Disabled),
-        ] {
-            assert_eq!(
-                parse(&[("RACER_ENABLE_GPU", value)]).unwrap().enable_gpu,
-                mode
-            );
-        }
-        for value in ["TRUE", "1", "yes", "", " auto"] {
-            assert!(parse(&[("RACER_ENABLE_GPU", value)]).is_err(), "{value:?}");
-        }
-    }
-
-    #[test]
-    fn gpu_direct_settings_are_retired() {
+    fn gpu_settings_are_retired() {
         for name in [
+            "RACER_ENABLE_GPU",
+            "RACER_NVIDIA",
             "RACER_GPU_STAGING_BYTES",
             "RACER_GPU_LANDING_BYTES",
             "RACER_GPU_PCI_P2PDMA",

@@ -114,7 +114,6 @@ pub mod cluster {
             memory_pressure: true,
             enable_rdma,
             rdma_page_timeout: Duration::from_secs(5),
-            enable_gpu: crate::config::GpuMode::Disabled,
             control_endpoint: Some("https://control.invalid".into()),
             managed_control: None,
             enrollment_directory: None,

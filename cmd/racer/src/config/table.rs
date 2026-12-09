@@ -85,9 +85,11 @@ const fn control(mut v: Var) -> Var {
 
 /// Names earlier releases accepted that nothing reads now. The dataplane logs
 /// and ignores them, so a stale `racer-settings` cannot stop a Pod from
-/// starting, and the operator drops them.
+/// starting, and the operator warns about them but leaves them in place.
 pub(super) const RETIRED: &[&str] = &[
     "RACER_SHARES",
+    "RACER_ENABLE_GPU",
+    "RACER_NVIDIA",
     "RACER_GPU_STAGING_BYTES",
     "RACER_GPU_LANDING_BYTES",
     "RACER_GPU_PCI_P2PDMA",
@@ -189,27 +191,12 @@ pub static TABLE: &[Var] = &[
         Value("auto"),
         "`auto` uses native RDMA when built in and ports exist at startup; `true` reserves RDMA resources even without ports; `false` turns it off. A device lost after startup stays disabled until the process restarts.",
     )),
-    setting(var(
-        "RACER_ENABLE_GPU",
-        Kind::Enum(&["auto", "true", "false"]),
-        Value("auto"),
-        "`auto` keeps the GPU helper in standby until a request needs a GPU; `true` sets GPUs up at startup and fails without one; `false` turns them off.",
-    )),
     setting(control(var(
         "RACER_CONTROL_SEATS",
         text(TextKind::Other),
         Value("auto"),
         "`auto` runs 2 seats up to 64 members, 3 up to 2,304, then `ceil(sqrt(members) / 16)` up to 16, and shrinks only once 25% more members would still need fewer; a decimal from 1 to 16 fixes the count.",
     ))),
-    Var {
-        name: "RACER_NVIDIA",
-        kind: Kind::Enum(&["off", "env", "cdi"]),
-        default: Unset("`env`"),
-        scope: Scope::Node,
-        owner: Owner::Operator,
-        tier: Tier::Setting,
-        doc: "How the operator asks the container runtime for NVIDIA driver libraries. Read by the operator from `racer-settings`; the dataplane ignores it.",
-    },
     setting(var(
         "RACER_LOG",
         Kind::Enum(&["off", "error", "warn", "info", "debug", "trace"]),

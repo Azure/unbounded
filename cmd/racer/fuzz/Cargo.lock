@@ -256,15 +256,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "cudarc"
-version = "0.19.10"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7359bf1de037ddada72729c3acec9b040f3468400c6e9e740b01ba0cd2e89562"
-dependencies = [
- "libloading",
-]
-
-[[package]]
 name = "curve25519-dalek"
 version = "4.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -649,16 +640,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "libloading"
-version = "0.9.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a1832accd5a4ca2795ace4d05d15c4039be15b62d3b950eff99746a990e3cc10"
-dependencies = [
- "cfg-if",
- "windows-link",
-]
-
-[[package]]
 name = "lock_api"
 version = "0.4.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -903,7 +884,6 @@ dependencies = [
  "racer-authority",
  "racer-core",
  "racer-crypto",
- "racer-gpu",
  "racer-io",
  "racer-wire",
  "rcgen",
@@ -985,14 +965,6 @@ dependencies = [
  "peer-wire",
  "racer",
  "racer-wire",
-]
-
-[[package]]
-name = "racer-gpu"
-version = "0.1.0"
-dependencies = [
- "cudarc",
- "libc",
 ]
 
 [[package]]

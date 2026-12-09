@@ -5,6 +5,7 @@ package workload
 
 import (
 	"errors"
+	"strings"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
@@ -63,14 +64,39 @@ func TestDaemonSetRuntimeContract(t *testing.T) {
 		"RACER_POD_IPS", "RACER_OBJECT_IMAGE",
 		"RACER_CONTROL_TOKEN", "RACER_AZURE_FEDERATED_TOKEN_FILE", "RACER_IDENTITY_DIRECTORY",
 		"RACER_SLAB_DIRECTORY", "RACER_DEVICE_DIRECTORY",
+		"NVIDIA_VISIBLE_DEVICES", "NVIDIA_DRIVER_CAPABILITIES",
 	} {
 		if _, ok := env[name]; ok {
 			t.Fatalf("obsolete env %s present", name)
 		}
 	}
 
-	if len(env) != 7 {
-		t.Fatalf("env = %v, want the 5 RACER_* wiring variables and 2 NVIDIA variables", env)
+	if len(env) != 5 {
+		t.Fatalf("env = %v, want the 5 RACER_* wiring variables", env)
+	}
+
+	// Racer no longer uses GPUs. The dataplane stays privileged for RDMA
+	// and host device access, but it must not request a GPU, carry NVIDIA
+	// wiring, or ask the runtime for a CDI device.
+	for name := range env {
+		if strings.HasPrefix(name, "NVIDIA_") {
+			t.Fatalf("NVIDIA env %s present", name)
+		}
+	}
+
+	if _, ok := ds.Spec.Template.Annotations["cdi.k8s.io/racer"]; ok {
+		t.Fatal("CDI annotation must not be set")
+	}
+
+	container := pod.Containers[0]
+	if container.SecurityContext == nil || container.SecurityContext.Privileged == nil || !*container.SecurityContext.Privileged {
+		t.Fatal("dataplane must be privileged for RDMA and host device access")
+	}
+
+	for _, list := range []corev1.ResourceList{container.Resources.Requests, container.Resources.Limits} {
+		if _, ok := list["nvidia.com/gpu"]; ok {
+			t.Fatal("dataplane must not request nvidia.com/gpu")
+		}
 	}
 
 	volumes := map[string]corev1.Volume{}
@@ -186,77 +212,5 @@ func TestDaemonSetRequestsMemoryWithoutLimit(t *testing.T) {
 
 	if len(resources.Limits) != 0 {
 		t.Fatalf("dataplane must not set a default limit, got %v", resources.Limits)
-	}
-}
-
-func TestNVIDIAInjectionModes(t *testing.T) {
-	for _, tc := range []struct {
-		name    string
-		mode    NVIDIAInjection
-		wantEnv bool
-		wantCDI bool
-	}{
-		{name: "default", wantEnv: true},
-		{name: "off", mode: NVIDIAOff},
-		{name: "env", mode: NVIDIAEnv, wantEnv: true},
-		{name: "cdi", mode: NVIDIACDI, wantEnv: true, wantCDI: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			cfg := testConfig()
-			cfg.NVIDIA = tc.mode
-
-			ds, err := DaemonSet(cfg)
-			if err != nil {
-				t.Fatal(err)
-			}
-
-			template := ds.Spec.Template
-			container := template.Spec.Containers[0]
-			env := envMap(t, container)
-
-			devices, hasDevices := env["NVIDIA_VISIBLE_DEVICES"]
-			caps, hasCaps := env["NVIDIA_DRIVER_CAPABILITIES"]
-
-			if hasDevices != tc.wantEnv || hasCaps != tc.wantEnv {
-				t.Fatalf("NVIDIA env present = %v/%v, want %v", hasDevices, hasCaps, tc.wantEnv)
-			}
-
-			if tc.wantEnv && (devices.Value != "all" || caps.Value != "compute,utility") {
-				t.Fatalf("NVIDIA env = %q/%q", devices.Value, caps.Value)
-			}
-
-			value, hasCDI := template.Annotations[CDIAnnotation]
-			if hasCDI != tc.wantCDI || (hasCDI && value != "nvidia.com/gpu=all") {
-				t.Fatalf("CDI annotation = %q (present %v), want present %v", value, hasCDI, tc.wantCDI)
-			}
-
-			// The NVIDIA devices reach the container through privileged mode,
-			// not the runtime's NVIDIA_GDS hook.
-			if _, ok := env["NVIDIA_GDS"]; ok {
-				t.Fatal("NVIDIA_GDS must not be set")
-			}
-
-			if container.SecurityContext == nil || container.SecurityContext.Privileged == nil || !*container.SecurityContext.Privileged {
-				t.Fatal("dataplane must be privileged to see /dev/nvidia-fs*")
-			}
-
-			// GPU libraries must never come from a GPU resource request.
-			for _, list := range []corev1.ResourceList{container.Resources.Requests, container.Resources.Limits} {
-				if _, ok := list["nvidia.com/gpu"]; ok {
-					t.Fatal("dataplane must not request nvidia.com/gpu")
-				}
-			}
-		})
-	}
-}
-
-func TestNVIDIAInjectionRejectsUnknownMode(t *testing.T) {
-	for _, mode := range []NVIDIAInjection{"true", "auto", "CDI"} {
-		cfg := testConfig()
-		cfg.NVIDIA = mode
-
-		if _, err := DaemonSet(cfg); !errors.Is(err, ErrInvalid) {
-			t.Fatalf("mode %q: err = %v, want ErrInvalid", mode, err)
-		}
 	}
 }

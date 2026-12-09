@@ -31,7 +31,6 @@ import (
 
 	racerv1 "github.com/Azure/unbounded/api/racer/v1alpha1"
 	"github.com/Azure/unbounded/cmd/unbounded-operator/internal/component"
-	"github.com/Azure/unbounded/cmd/unbounded-operator/internal/racer/workload"
 )
 
 func testEnv(t *testing.T, objects ...client.Object) *component.Env {
@@ -518,37 +517,30 @@ func TestDataplaneConfig(t *testing.T) {
 	}
 }
 
-func TestDataplaneNVIDIAConfig(t *testing.T) {
+// A racer-settings from an earlier release may still name the retired GPU
+// settings. The operator accepts and ignores them, and the DaemonSet carries no
+// NVIDIA wiring.
+func TestRetiredNVIDIASettingsAreIgnored(t *testing.T) {
 	env := testEnv(t, cacheObject("cache"))
 	initialize(t, env)
 
-	// The default asks the NVIDIA runtime for driver libraries through env only.
-	ds := liveDataplane(t, env)
-	values := map[string]string{}
-
-	for _, e := range ds.Spec.Template.Spec.Containers[0].Env {
-		values[e.Name] = e.Value
-	}
-
-	require.Equal(t, "all", values["NVIDIA_VISIBLE_DEVICES"])
-	require.Equal(t, "compute,utility", values["NVIDIA_DRIVER_CAPABILITIES"])
-	require.NotContains(t, ds.Spec.Template.Annotations, workload.CDIAnnotation)
-
 	config := &corev1.ConfigMap{}
 	require.NoError(t, env.Client.Get(t.Context(), objectKey(env, dataplaneConfigName), config))
-	config.Data = map[string]string{workload.NVIDIAKey: "cdi"}
+	config.Data = map[string]string{"RACER_ENABLE_GPU": "true", "RACER_NVIDIA": "cdi"}
 	require.NoError(t, env.Client.Update(t.Context(), config))
+
 	persist(t, env, planPass(t, env))
-	require.Equal(t, workload.CDIAllGPUs, liveDataplane(t, env).Spec.Template.Annotations[workload.CDIAnnotation])
 
-	// A present but empty value is not the default; only an absent key is.
-	for _, value := range []string{"auto", "", "true", "CDI"} {
-		require.NoError(t, env.Client.Get(t.Context(), objectKey(env, dataplaneConfigName), config))
-		config.Data[workload.NVIDIAKey] = value
-		require.NoError(t, env.Client.Update(t.Context(), config))
+	require.NoError(t, env.Client.Get(t.Context(), objectKey(env, dataplaneConfigName), config))
+	require.Equal(t, "true", config.Data["RACER_ENABLE_GPU"])
+	require.Equal(t, "cdi", config.Data["RACER_NVIDIA"])
 
-		_, _, err := (Component{}).Plan(t.Context(), env, nil)
-		require.ErrorContains(t, err, workload.NVIDIAKey, "value %q", value)
+	ds := liveDataplane(t, env)
+	require.NotContains(t, ds.Spec.Template.Annotations, "cdi.k8s.io/racer")
+
+	for _, e := range ds.Spec.Template.Spec.Containers[0].Env {
+		require.NotEqual(t, "NVIDIA_VISIBLE_DEVICES", e.Name)
+		require.NotEqual(t, "NVIDIA_DRIVER_CAPABILITIES", e.Name)
 	}
 }
 
@@ -694,7 +686,7 @@ func TestOverrideCannotShadowOrDuplicateEnv(t *testing.T) {
 	}
 
 	require.NoError(t, ValidateDataplaneOverride(original, withEnv(map[string]any{"name": "RUST_LOG", "value": "debug"})))
-	require.NoError(t, ValidateDataplaneOverride(original, withEnv(map[string]any{"name": "RACER_ENABLE_GPU", "value": "false"})))
+	require.NoError(t, ValidateDataplaneOverride(original, withEnv(map[string]any{"name": "RACER_DISK_PERCENT", "value": "80"})))
 	require.NoError(t, ValidateDataplaneOverride(original, withEnv(
 		map[string]any{"name": "RACER_MAX_THREADS", "value": "6"}, map[string]any{"name": "RACER_ENABLE_RDMA", "value": "false"})))
 	// racer-settings may set RACER_ENABLE_RDMA=false, so a lone override
@@ -705,7 +697,10 @@ func TestOverrideCannotShadowOrDuplicateEnv(t *testing.T) {
 	require.NoError(t, ValidateDataplaneOverride(original, withEnv(map[string]any{"name": "RACER_PEER_LISTEN", "value": "[::]:1"})))
 	require.NoError(t, ValidateDataplaneOverride(original, withEnv(map[string]any{"name": "RACER_PLAINTEXT_BYTES_PER_WORKER", "value": "1"})))
 	require.ErrorContains(t, ValidateDataplaneOverride(original, withEnv(map[string]any{"name": "RACER_CONTROL_SEATS", "value": "16"})), "shadow")
-	require.ErrorContains(t, ValidateDataplaneOverride(original, withEnv(map[string]any{"name": "RACER_NVIDIA", "value": "off"})), "shadow")
+	// RACER_NVIDIA is retired, so an override left over from an earlier
+	// release is accepted and ignored rather than shadowing the ConfigMap.
+	require.NoError(t, ValidateDataplaneOverride(original, withEnv(map[string]any{"name": "RACER_NVIDIA", "value": "off"})))
+	require.NoError(t, ValidateDataplaneOverride(original, withEnv(map[string]any{"name": "RACER_NVIDIA", "value": ""})))
 	require.ErrorContains(t, ValidateDataplaneOverride(original, withEnv(map[string]any{"name": "RACER_POD_IP", "value": "10.0.0.1"})), "more than once")
 	require.ErrorContains(t, ValidateDataplaneOverride(original, withEnv(map[string]any{"name": "RUST_LOG", "value": "1"}, map[string]any{"name": "RUST_LOG", "value": "2"})), "more than once")
 

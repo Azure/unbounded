@@ -268,44 +268,6 @@ fn host_read_spans_pages_and_whole_objects() {
 }
 
 #[test]
-fn auto_gpu_slot_stays_standby_for_host_reads_and_metrics() {
-    let env = racer_io::Env::host();
-    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let telemetry = std::sync::Arc::new(crate::gpu_telemetry::GpuTelemetry::default());
-    let mut config = crate::test_support::cluster::config(false);
-    config.enable_gpu = crate::config::GpuMode::Auto;
-    let slot = crate::app::gpu_slot(
-        &config,
-        true,
-        telemetry.clone(),
-        crate::gpu::testing::counted_loader(1, &calls),
-    )
-    .unwrap();
-    telemetry.attach_slot(slot.clone());
-    assert!(slot.standby());
-    assert!(slot.get().is_none());
-    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
-
-    let fixture = direct_fixture(&env, b"hello".to_vec());
-    let memfd = Memfd::new();
-    let output = exchange(
-        &fixture,
-        &direct_request(
-            "host-read",
-            "Racer-Destination-Offset: 0\r\nRacer-Destination-Length: 5\r\nRacer-Read-Ahead: 0\r\n",
-        ),
-        &[memfd.file.as_raw_fd()],
-    );
-    assert!(split(&output).0.starts_with("http/1.1 200"));
-    settle(&fixture);
-    let mut text = String::new();
-    telemetry.write(&mut text).unwrap();
-    assert!(text.contains("racer_gpu_standby 1\n"), "{text}");
-    assert!(text.contains("racer_gpu_enabled 0\n"), "{text}");
-    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
-}
-
-#[test]
 fn host_read_descriptor_errors_are_400_and_close_descriptors() {
     let env = racer_io::Env::host();
     let fields = "Racer-Destination-Offset: 0\r\nRacer-Destination-Length: 5\r\n";

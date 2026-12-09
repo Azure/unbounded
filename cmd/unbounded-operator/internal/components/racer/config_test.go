@@ -18,14 +18,13 @@ import (
 func TestValidateDataplaneConfigAccepts(t *testing.T) {
 	for name, data := range map[string]map[string]string{
 		"empty":                      {},
-		"gpu":                        {"RACER_ENABLE_GPU": "true", "RACER_NVIDIA": "cdi"},
-		"booleans and enums":         {"RACER_ENABLE_RDMA": "false", "RACER_ENABLE_GPU": "auto", "RACER_NVIDIA": "off"},
+		"booleans and enums":         {"RACER_ENABLE_RDMA": "false"},
 		"leading zeros":              {"RACER_MAX_THREADS": "0007", "RACER_DISK_PERCENT": "050"},
 		"lowest accepted cap":        {"RACER_MAX_THREADS": "3"},
 		"below managed floor":        {"RACER_MAX_THREADS": "5"},
 		"disk percent bounds":        {"RACER_DISK_PERCENT": "1"},
 		"disk percent maximum":       {"RACER_DISK_PERCENT": "95"},
-		"every setting":              {"RACER_MAX_THREADS": "8", "RACER_DISK_PERCENT": "80", "RACER_ENABLE_RDMA": "true", "RACER_ENABLE_GPU": "false", "RACER_CONTROL_SEATS": "3", "RACER_NVIDIA": "env"},
+		"every setting":              {"RACER_MAX_THREADS": "8", "RACER_DISK_PERCENT": "80", "RACER_ENABLE_RDMA": "true", "RACER_CONTROL_SEATS": "3"},
 		"keys of others are ignored": {"OTHER_SETTING": "x", "DST_SEEDS": "1", "KUBERNETES_SERVICE_HOST": "x"},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -36,12 +35,7 @@ func TestValidateDataplaneConfigAccepts(t *testing.T) {
 
 func TestValidateDataplaneConfigRejects(t *testing.T) {
 	for _, tc := range []struct{ key, value, want string }{
-		{"RACER_ENABLE_GPU", "TRUE", "must be one of"},
-		{"RACER_ENABLE_GPU", " auto", "must be one of"},
-		{"RACER_ENABLE_GPU", "", "must not be empty"},
 		{"RACER_ENABLE_RDMA", "yes", "must be one of"},
-		{"RACER_NVIDIA", "on", "must be one of"},
-		{"RACER_NVIDIA", "", "must not be empty"},
 		{"RACER_DISK_PERCENT", "0", "from 1 to 95"},
 		{"RACER_DISK_PERCENT", "96", "from 1 to 95"},
 		{"RACER_DISK_PERCENT", "50%", "from 1 to 95"},
@@ -80,6 +74,8 @@ func TestValidateDataplaneConfigIgnoresRetired(t *testing.T) {
 		"RACER_PPROF_ENABLED",
 		"RACER_PREFETCH_MAX_ATTEMPTS",
 		"RACER_PAGE_HEDGE_DELAY_MS",
+		"RACER_ENABLE_GPU",
+		"RACER_NVIDIA",
 		"RACER_GPU_STAGING_BYTES",
 		"RACER_GPU_LANDING_BYTES",
 		"RACER_GPU_PCI_P2PDMA",
@@ -275,9 +271,9 @@ func TestInvalidMaxThreadsStillRejected(t *testing.T) {
 
 func TestValidateDataplaneConfigReportsEveryProblem(t *testing.T) {
 	err := validateDataplaneConfig(map[string]string{
-		"RACER_ENABLE_GPU": "maybe", "RACER_DISK_PERCENT": "100", "RACER_CONTROL_SEATS": "0",
+		"RACER_ENABLE_RDMA": "maybe", "RACER_DISK_PERCENT": "100", "RACER_CONTROL_SEATS": "0",
 	})
-	require.ErrorContains(t, err, "RACER_ENABLE_GPU")
+	require.ErrorContains(t, err, "RACER_ENABLE_RDMA")
 	require.ErrorContains(t, err, "RACER_DISK_PERCENT")
 	require.ErrorContains(t, err, "RACER_CONTROL_SEATS")
 }
@@ -299,9 +295,9 @@ func TestInvalidDataplaneConfigKeepsDaemonSet(t *testing.T) {
 	require.Equal(t, before, liveDataplane(t, env).Spec.Template.Annotations[dataplaneConfigHash])
 }
 
-// One image serves GPU and CPU nodes, so no ConfigMap key selects another
-// image. An unknown key such as RACER_CUDA, the renamed RACER_DATAPLANE_CUDA,
-// fails the plan, since the dataplane would refuse it, and the image stays.
+// One image serves every node, so no ConfigMap key selects another image. An
+// unknown key such as RACER_CUDA, the renamed RACER_DATAPLANE_CUDA, fails the
+// plan, since the dataplane would refuse it, and the image stays.
 func TestDataplaneImage(t *testing.T) {
 	env := testEnv(t, cacheObject("cache"))
 	initialize(t, env)
@@ -322,15 +318,16 @@ func TestDataplaneImage(t *testing.T) {
 }
 
 func TestDataplaneSettingsTableIsEmbedded(t *testing.T) {
-	require.Contains(t, dataplaneSettings, workload.NVIDIAKey)
 	require.Contains(t, dataplaneSettings, workload.ControlSeatsKey)
-	require.Equal(t, "operator", dataplaneSettings[workload.NVIDIAKey].Owner)
+	require.Equal(t, "authority", dataplaneSettings[workload.ControlSeatsKey].Owner)
 	require.True(t, dataplaneSettings["RACER_POD_IP"].OperatorSet)
 	require.False(t, dataplaneSettings["RACER_MAX_THREADS"].OperatorSet)
 	require.NotContains(t, dataplaneSettings, "RACER_PEER_LISTEN")
 	require.NotContains(t, dataplaneSettings, "RACER_SHARES")
 	require.True(t, retiredDataplaneSettings["RACER_PEER_LISTEN"])
 	require.True(t, retiredDataplaneSettings["RACER_SHARES"])
+	require.True(t, retiredDataplaneSettings["RACER_ENABLE_GPU"])
+	require.True(t, retiredDataplaneSettings["RACER_NVIDIA"])
 	require.False(t, retiredDataplaneSettings["RACER_CUDA"])
 }
 
@@ -350,8 +347,8 @@ func TestDataplaneSettingsSurface(t *testing.T) {
 	}
 
 	require.ElementsMatch(t, []string{
-		"RACER_MAX_THREADS", "RACER_DISK_PERCENT", "RACER_ENABLE_RDMA", "RACER_ENABLE_GPU",
-		"RACER_CONTROL_SEATS", "RACER_NVIDIA", "RACER_LOG",
+		"RACER_MAX_THREADS", "RACER_DISK_PERCENT", "RACER_ENABLE_RDMA",
+		"RACER_CONTROL_SEATS", "RACER_LOG",
 	}, settings)
 
 	ds, err := workload.DaemonSet(workload.DefaultConfig("custom-system", "racer:v1"))
