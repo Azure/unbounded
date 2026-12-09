@@ -25,3 +25,20 @@ def server(tmp_path, small_pages):
     s = FakeRacer(str(tmp_path / "s"))
     yield s
     s.close()
+
+
+def import_torch(*, allow_module_level=False):
+    """Return the torch package, or fail instead of skipping when required.
+
+    Real-torch tests skip when torch is not installed. Set
+    RACER_TORCH_TESTS=require to make a missing installation fail, so CI
+    cannot pass without running them.
+    """
+    try:
+        import torch
+    except ImportError as exc:
+        why = f"torch is not importable: {exc}"
+        if os.environ.get("RACER_TORCH_TESTS") == "require":
+            pytest.fail(f"RACER_TORCH_TESTS=require but {why}", pytrace=False)
+        pytest.skip(why, allow_module_level=allow_module_level)
+    return torch

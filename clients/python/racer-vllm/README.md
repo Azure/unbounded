@@ -233,3 +233,6 @@ loader tells the draft load apart from the target load:
 ```
 make racer-python-test
 ```
+
+The target installs CPU-only torch, and the real-torch tests fail rather than
+skip when it is missing.

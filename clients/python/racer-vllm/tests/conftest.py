@@ -21,6 +21,7 @@ _fixtures = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_fixtures)
 server = _fixtures.server
 small_pages = _fixtures.small_pages
+import_torch = _fixtures.import_torch
 
 
 def make_safetensors(tensors, metadata=None, pad=0):

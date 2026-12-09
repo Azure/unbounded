@@ -69,3 +69,6 @@ racer-object sidecar's Rust identity implementation.
 ```
 make racer-python-test
 ```
+
+The target installs CPU-only torch, and the real-torch tests fail rather than
+skip when it is missing.

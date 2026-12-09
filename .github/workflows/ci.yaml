@@ -642,13 +642,13 @@ jobs:
   racer-python:
     name: Racer Python Client
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Run Python client and vLLM plugin tests
-        run: timeout --signal=TERM --kill-after=10s 540s make racer-python-test
+        run: timeout --signal=TERM --kill-after=10s 900s make racer-python-test
 
   # ---------- Orca Integration Tests ----------
   # Spins up Garage and Azurite via testcontainers-go and runs the

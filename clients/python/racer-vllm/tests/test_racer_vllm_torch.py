@@ -2,8 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """The weight pipeline and loader with real CPU torch, against the fake server.
 
-These tests skip when torch is not installed. The fake server writes host-read
-pages into the loader's staging memfd, as the dataplane does.
+These tests skip when torch is not installed, and fail instead when
+RACER_TORCH_TESTS=require. The fake server writes host-read pages into the
+loader's staging memfd, as the dataplane does.
 """
 
 import copy
@@ -14,13 +15,13 @@ import os
 import types
 
 import pytest
-from conftest import make_safetensors
+from conftest import import_torch, make_safetensors
 from test_racer_vllm import Model, make_loader, model_config, put, spec_config
 
 import racer
 import racer_vllm as rv
 
-torch = pytest.importorskip("torch")
+torch = import_torch(allow_module_level=True)
 
 STAGING = 4096  # loader staging; smaller than a.big
 CLIENT_STAGING = 8192  # larger than the loader staging, so a.big gets its own buffer

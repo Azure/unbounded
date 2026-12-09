@@ -667,13 +667,17 @@ racer-fuzz: ## Run each Racer libFuzzer target for FUZZ_SECONDS (default 30)
 	done
 
 RACER_PY_VENV ?= $(CURDIR)/tmp/racer-python-venv
+# The real-torch tests skip when torch is missing; require fails instead.
+RACER_TORCH_TESTS ?= require
 
 .PHONY: racer-python-test
-racer-python-test: ## Run the Racer Python client and vLLM plugin tests (no GPU needed)
+racer-python-test: ## Run the Racer Python client and vLLM plugin tests with CPU torch
 	@test -x "$(RACER_PY_VENV)/bin/pytest" || { timeout --signal=TERM --kill-after=10s 120s python3 -m venv "$(RACER_PY_VENV)" && \
 		timeout --signal=TERM --kill-after=10s 300s "$(RACER_PY_VENV)/bin/pip" install -q pytest; }
-	cd clients/python/racer && PYTHONPATH=src timeout --signal=TERM --kill-after=10s 300s "$(RACER_PY_VENV)/bin/pytest" -q -p no:cacheprovider
-	cd clients/python/racer-vllm && PYTHONPATH=src:../racer/src timeout --signal=TERM --kill-after=10s 300s "$(RACER_PY_VENV)/bin/pytest" -q -p no:cacheprovider
+	@test -x "$(RACER_PY_VENV)/bin/python" && "$(RACER_PY_VENV)/bin/python" -c 'import torch' 2>/dev/null || \
+		timeout --signal=TERM --kill-after=10s 600s "$(RACER_PY_VENV)/bin/pip" install -q torch --index-url https://download.pytorch.org/whl/cpu
+	cd clients/python/racer && RACER_TORCH_TESTS=$(RACER_TORCH_TESTS) PYTHONPATH=src timeout --signal=TERM --kill-after=10s 300s "$(RACER_PY_VENV)/bin/pytest" -q -p no:cacheprovider
+	cd clients/python/racer-vllm && RACER_TORCH_TESTS=$(RACER_TORCH_TESTS) PYTHONPATH=src:../racer/src timeout --signal=TERM --kill-after=10s 300s "$(RACER_PY_VENV)/bin/pytest" -q -p no:cacheprovider
 
 .PHONY: racer-python-dist
 racer-python-dist: ## Build sdists and wheels for racer-client and racer-vllm into tmp/racer-python-dist

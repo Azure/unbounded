@@ -6,6 +6,7 @@ import os
 
 import pytest
 
+from conftest import import_torch
 from racer import HostBuffer, RacerError
 
 
@@ -52,7 +53,7 @@ def test_retained_view_outlives_collection():
 
 
 def test_torch_tensor_outlives_collection():
-    torch = pytest.importorskip("torch")
+    torch = import_torch()
     b = HostBuffer(4096, "racer-test-torch")
     fd = b.fileno()
     t = torch.frombuffer(b.view, dtype=torch.uint8)
